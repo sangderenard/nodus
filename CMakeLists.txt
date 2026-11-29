@@ -1833,11 +1833,13 @@ add_executable(test_repo_package
   tests/repo_package_test.cpp
 )
 target_link_libraries(test_repo_package PRIVATE canvas_tables_static)
+add_dependencies(test_repo_package file_read)
 target_compile_definitions(test_repo_package PRIVATE
   NODUS_REPO_ROOT="${NODUS_REPO_ROOT_PATH}"
   NODUS_BUILD_DIR="${NODUS_BUILD_DIR_PATH}"
 )
 add_test(NAME repo_package_test COMMAND test_repo_package)
+add_test(NAME repo_prebuilt_tools_test COMMAND test_repo_package --prebuilt $<TARGET_FILE:file_read>)
 
 add_executable(test_kpath_raster_tool
   tests/kpath_raster_tool_test.cpp

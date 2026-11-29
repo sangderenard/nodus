@@ -319,6 +319,21 @@ int gp_repo_package_ingest(const GP_RepoPackage& package, void* host) {
     return 1;
 }
 
+int gp_repo_package_ingest_prebuilt_tools(const char* path, std::string& loaded_owner) {
+    GP_RepoPackage package;
+    if (!path || !gp_repo_package_read_from_file(path, &package) || package.tools.empty() ||
+        !package.contracts.empty()) return 0;
+    for (const auto& tool : package.tools) {
+        const fs::path binary = resolve_path(package.root_dir, tool.source_or_dll_path);
+        std::error_code error;
+        if (binary.extension() != repo_platform::shared_library_suffix() ||
+            !fs::is_regular_file(binary, error)) return 0;
+    }
+    if (!gp_repo_package_ingest(package)) return 0;
+    loaded_owner = package.owner;
+    return 1;
+}
+
 int gp_repo_package_ingest_from_file(const char* path, void* host) {
     GP_RepoPackage package{};
     if (!gp_repo_package_read_from_file(path, &package)) return 0;

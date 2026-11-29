@@ -9,6 +9,7 @@
 // The command line is run_canvas's, in its "--name value" form or the shell's "--name=value":
 //   --canvas PATH (host mode)  --rate F (60)  --ticks N  --acquire PREFIX:CAPACITY[:LOAN_TICKS]  (repeatable)
 //   --compile-host PREFIX:HOST_ID:JOBS_DIR  --compile-python EXE  --turing-root DIR  --module-library-root DIR
+//   --prebuilt-tools NODUSPKG  register a tools-only binary package before loading the canvas (repeatable)
 //   --compile-adopt  --cron PREFIX:ENGINE_ID:JOBS_DIR  --link-host ID:PREFIX:PORT:KEYFILE  (repeatable)
 //   --console-port N  --console-token-file PATH   the canvas console on 127.0.0.1 (tools/native_console.h; 0: the system
 //                     picks the port, reported as console_port in the ready line)
@@ -76,6 +77,7 @@ struct Options {
     std::vector<CompileHost> compile_hosts;
     std::vector<Cron> crons;
     std::vector<LinkHost> link_hosts;
+    std::vector<std::string> prebuilt_tool_packages;
     std::string compile_python, turing_root, module_library_root, nodus_root = NODUS_REPO_ROOT;
     bool compile_adopt = false;
     std::string link_route_map;           // --link-route-map: the front's route map for routed links (LINK_HOST flag 1)
@@ -163,7 +165,7 @@ inline std::string json_string(const std::string& s) {
 inline bool parse(int argc, char** argv, Options& o) {
     static const std::set<std::string> kValued = {"--canvas", "--rate", "--ticks", "--acquire", "--compile-host", "--cron",
         "--link-host", "--compile-python", "--turing-root", "--module-library-root", "--console-port", "--console-token-file",
-        "--nodus-root", "--link-route-map"};
+        "--nodus-root", "--link-route-map", "--prebuilt-tools"};
     static const std::set<std::string> kFlags = {"--compile-adopt", "--offscreen"};
     bool any = false;
     for (int i = 1; i < argc; ++i) {
@@ -193,6 +195,7 @@ inline bool parse(int argc, char** argv, Options& o) {
         else if (name == "--nodus-root") o.nodus_root = value;
         else if (name == "--console-port") o.console_port = std::stoll(value);
         else if (name == "--link-route-map") o.link_route_map = value;
+        else if (name == "--prebuilt-tools") o.prebuilt_tool_packages.push_back(value);
         else o.console_token_file = value;
     }
     if (!o.enabled) {
@@ -267,6 +270,10 @@ public:
             if (!o_.link_route_map.empty()) nodus_headless_set_link_route_map(o_.link_route_map.c_str());   // before LINK_HOST loads
             g_ = nodus_headless_create();
             if (!g_) throw std::runtime_error("native graph creation failed");
+            for (const auto& package : o_.prebuilt_tool_packages) {
+                if (!nodus_headless_ingest_prebuilt_tools(g_, package.c_str()))
+                    throw std::runtime_error("prebuilt tool package refused: " + package);
+            }
             if (!nodus_headless_set_scheduler_mode(g_, 1)) throw std::runtime_error("native scheduler mode refused");
             for (const auto& a : o_.acquires) {
                 const int32_t ok = a.loan ? nodus_headless_acquire_contract_pair_with_loan(a.prefix.c_str(), a.capacity, a.loan)

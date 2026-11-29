@@ -13,6 +13,7 @@
 #include "table_abi.h"
 #include "value_types.h"
 #include "plugin_manager.h"
+#include "repo_package.h"
 #include "artifact_importer.h"
 
 #include <algorithm>
@@ -64,6 +65,7 @@ struct NodusHeadlessGraph {
     std::unordered_map<std::string, PortBinding> input_ports;
     std::unordered_map<std::string, PortBinding> output_ports;
     std::vector<EdgeBinding> edges;
+    std::vector<std::string> prebuilt_packages;
     std::vector<std::string> registered_tcp_stream_rows;
     std::vector<std::string> registered_links;  // nodus::link endpoints (two rows each)
     gp_mem_backend_handle_t vulkan_backend = nullptr;
@@ -337,6 +339,14 @@ extern "C" int32_t nodus_headless_deploy_python_row(
         out_staged_wrapper, out_staged_wrapper_cap);
 }
 
+extern "C" int32_t nodus_headless_ingest_prebuilt_tools(NodusHeadlessGraph* g, const char* path) {
+    if (!g || !g->ctx) return 0;
+    std::string owner;
+    if (!gp_repo_package_ingest_prebuilt_tools(path, owner)) return 0;
+    g->prebuilt_packages.push_back(owner);
+    return 1;
+}
+
 extern "C" int32_t nodus_headless_unload_plugin(const char* tool_id) {
     return gp_plugin_unload(tool_id);
 }
@@ -422,6 +432,8 @@ extern "C" void nodus_headless_destroy(NodusHeadlessGraph* g) {
     for (const auto& id : g->registered_links)
         nodus::link::unregister_link(tool_registry_global(), id);
     if (g->vulkan_backend) gp_mem_backend_release(g->vulkan_backend);
+    for (auto it = g->prebuilt_packages.rbegin(); it != g->prebuilt_packages.rend(); ++it)
+        gp_repo_package_unload(*it);
     delete g;
 }
 

@@ -103,6 +103,9 @@ NODUS_HEADLESS_API void nodus_headless_destroy(NodusHeadlessGraph* g);
 // canvas module-library root there for the duration of the call and restore
 // the previous root afterward, so nothing is written to or read from the cwd.
 NODUS_HEADLESS_API int32_t nodus_headless_load_file(NodusHeadlessGraph* g, const char* path);
+// Load a tools-only NODUSPKG into this headless image's registry before loading its canvas.
+// Each tool must be a prebuilt library for this platform. Its package is unloaded after the graph.
+NODUS_HEADLESS_API int32_t nodus_headless_ingest_prebuilt_tools(NodusHeadlessGraph* g, const char* path);
 NODUS_HEADLESS_API int32_t nodus_headless_save_file(NodusHeadlessGraph* g, const char* path);
 // Export one module's concrete table serialization under
 // <output_root>/serialized/module_<index>.gpmod.

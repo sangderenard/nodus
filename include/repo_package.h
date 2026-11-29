@@ -59,6 +59,9 @@ int gp_repo_package_read_from_file(const char* path, GP_RepoPackage* out_package
 // behind.
 int gp_repo_package_ingest(const GP_RepoPackage& package, void* host = nullptr);
 int gp_repo_package_ingest_from_file(const char* path, void* host = nullptr);
+// Ingest an operator-selected NODUSPKG of existing native tool libraries only.
+// Refuse the entire package before ingestion if any entry would invoke a build.
+int gp_repo_package_ingest_prebuilt_tools(const char* path, std::string& loaded_owner);
 
 // Unload every tool/contract `owner`'s package loaded, together. Returns 1
 // on success, 0 if `owner` isn't a currently-ingested package.

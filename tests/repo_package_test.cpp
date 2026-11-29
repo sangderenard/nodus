@@ -1,3 +1,4 @@
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -65,7 +66,36 @@ extern "C" NODUS_PLUGIN_EXPORT void NODUS_PLUGIN_DESTROY_NAME(ITool* t) { delete
 extern "C" NODUS_PLUGIN_EXPORT const char* NODUS_PLUGIN_SOURCE_NAME() { return __FILE__; }
 )";
 
-int main() {
+int main(int argc, char** argv) {
+    // This path exercises the platform's actual prebuilt row without compiling a test plugin.
+    if (argc == 3 && std::string(argv[1]) == "--prebuilt") {
+        const fs::path binary = fs::absolute(argv[2]);
+        const fs::path folder = fs::temp_directory_path() / ("nodus_prebuilt_pkg_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        fs::create_directory(folder);
+        const auto manifest = (folder / "rows.noduspkg").string();
+        GP_RepoPackage package{};
+        package.owner = "test.prebuilt";
+        package.root_dir = binary.parent_path().string();
+        GP_RepoPackageTool row{};
+        row.id = "file_read";
+        row.name = "File reader";
+        row.source_or_dll_path = binary.filename().string();
+        package.tools.push_back(row);
+        std::string owner;
+        bool ok = gp_repo_package_write_to_file(package, manifest.c_str()) &&
+                  gp_repo_package_ingest_prebuilt_tools(manifest.c_str(), owner) && owner == package.owner &&
+                  gp_repo_package_unload(owner);
+        package.tools.front().source_or_dll_path = "row.cpp";
+        ok = ok && gp_repo_package_write_to_file(package, manifest.c_str()) &&
+             !gp_repo_package_ingest_prebuilt_tools(manifest.c_str(), owner);
+        package.tools.front() = row;
+        package.contracts.push_back({"contract.cpp"});
+        ok = ok && gp_repo_package_write_to_file(package, manifest.c_str()) &&
+             !gp_repo_package_ingest_prebuilt_tools(manifest.c_str(), owner);
+        fs::remove(manifest);
+        fs::remove(folder);
+        return ok ? 0 : 1;
+    }
 #ifndef _WIN32
     std::cerr << "repo_package_test skipped: repo package ingestion only implemented on Windows.\n";
     return 0;
