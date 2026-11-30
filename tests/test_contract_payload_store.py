@@ -25,5 +25,48 @@ class PayloadTests(unittest.TestCase):
    with self.assertRaises(ValueError):store.read('../config',{})
    with self.assertRaises(ValueError):store.publish({'a':1},float('nan'))
    with self.assertRaises(ValueError):store.publish({'a':1},'x'*80)
+class ReplicaTests(unittest.TestCase):
+    def test_writer_handle_survives_delivery_and_replay(self):
+        with tempfile.TemporaryDirectory() as root:
+            owner = PayloadStore(Path(root) / "owner")
+            replica = PayloadStore(Path(root) / "replica", max_items=1)
+            identity = {"engine": 1, "revision": 2}
+            product = {"name": "scene"}
+            handle, digest = owner.publish(identity, product)
+            raw = owner.export(handle, identity, digest=digest)
+
+            for _ in range(2):
+                replica.receive(handle, identity, raw, digest=digest)
+            self.assertEqual(replica.read(handle, identity, digest=digest), product)
+            another_handle, another_digest = owner.publish(identity, {"name": "different"})
+            other = owner.export(another_handle, identity)
+            with self.assertRaisesRegex(ValueError, "different envelope"):
+                replica.receive(handle, identity, other, digest=another_digest)
+            with self.assertRaises(BufferError):
+                replica.receive(another_handle, identity, other, digest=another_digest)
+            self.assertEqual(replica.export(handle, identity), raw)
+            replica.release(handle)
+            self.assertEqual(owner.read(handle, identity), product)
+
+    def test_refused_envelope_never_becomes_visible(self):
+        with tempfile.TemporaryDirectory() as root:
+            owner = PayloadStore(Path(root) / "owner")
+            replica = PayloadStore(Path(root) / "replica", max_bytes=128)
+            identity = {"host": 1, "generation": 2}
+            handle, digest = owner.publish(identity, "ok")
+            raw = owner.export(handle, identity)
+            for expected, data, checksum in (
+                ({"host": 2, "generation": 2}, raw, digest),
+                ({"host": True, "generation": 2}, raw, digest),
+                (identity, raw, None),
+                (identity, raw, "0" * 64),
+                (identity, raw + b" ", digest),
+                (identity, b"x" * 129, digest),
+            ):
+                with self.subTest(identity=expected, bytes=len(data), digest=checksum):
+                    with self.assertRaises(ValueError):
+                        replica.receive(handle, expected, data, digest=checksum)
+            self.assertEqual(list(replica.directory.iterdir()), [])
+
 if __name__=='__main__':unittest.main()
 

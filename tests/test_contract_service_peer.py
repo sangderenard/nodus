@@ -149,6 +149,37 @@ class EngineProtocolTests(unittest.TestCase):
         self.assertEqual(read_frames(b), [(DECISION, (11, 0, 0, 0, 3, 0, 0, 2))])
         peer.close(); b.close()
 
+    def test_exact_held_result_can_finish_after_an_arrival(self):
+        peer, producer, b = self.make([0, 1])
+        with b:
+            try:
+                self.assertFalse(peer.reconsider(self.RESULT))
+                b.sendall(encode_route(self.RESULT))
+                peer.poll()
+                self.assertEqual(read_frames(b)[0][1][-1], 0)
+                stale = (*self.RESULT[:4], 99, *self.RESULT[5:])
+                self.assertFalse(peer.reconsider(stale))
+                self.assertTrue(peer.reconsider(self.RESULT))
+                self.assertFalse(peer.reconsider(self.RESULT))
+                peer.poll()
+                self.assertEqual(read_frames(b)[0][1][-1], 1)
+                self.assertEqual(producer.routed, [self.RESULT, self.RESULT])
+            finally:
+                peer.close()
+
+    def test_uncertain_exception_is_not_reconsidered(self):
+        peer, producer, b = self.make([])
+        with b:
+            try:
+                b.sendall(encode_route(self.RESULT))
+                peer.poll()
+                self.assertEqual(read_frames(b)[0][1][-1], 0)
+                self.assertTrue(peer.errors)
+                self.assertFalse(peer.reconsider(self.RESULT))
+                self.assertEqual(producer.routed, [self.RESULT])
+            finally:
+                peer.close()
+
     def test_partial_frame_retained_and_wrong_direction_stops(self):
         peer, producer, b = self.make([1])
         frame = encode_route(self.RESULT)

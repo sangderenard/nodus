@@ -13,8 +13,8 @@ transport authentication belong to the host; this adapter creates neither.
 
 EnginePeer is the producer side: it submits contracts, and answers native ROUTE
 frames with the producer's own commit disposition. A DECISION of hold only says
-"alive, undecided"; nothing is resent except that a ROUTE the native side repeats
-is re-asked of the producer. A SUBMIT is sent once per id until ADMITTED.
+"alive, undecided". The owner can ask again after a known prerequisite arrives.
+A SUBMIT is sent once per id until ADMITTED.
 """
 from __future__ import annotations
 from concurrent.futures import Executor
@@ -207,6 +207,7 @@ class EnginePeer:
         self.outgoing = bytearray()
         self.pending = set()      # submitted, not yet ADMITTED
         self.errors = []          # producer exceptions; answered with hold
+        self.held_result = None   # the current FIFO head explicitly held by the producer
         self.closed = False
         self.error = None
 
@@ -270,15 +271,25 @@ class EnginePeer:
         except Exception as exc:
             self.errors.append(exc)
 
+    def reconsider(self, result):
+        """Revisit the exact explicitly held ROUTE on the peer's polling thread."""
+        if self.closed or self.error is not None or self.held_result is None or result != self.held_result:
+            return False
+        self._route(self.held_result)
+        return True
+
     def _route(self, result):
-        # A repeated ROUTE (native re-asks while held) re-asks the producer.
+        # Reserve room before invoking a callback that may commit a side effect.
+        if len(self.outgoing) >= MAX_OUTGOING_FRAMES * FRAME.size:
+            raise OverflowError('engine peer outgoing queue full')
+        self.held_result = None
         disposition = self._guard(self.producer.route, result)
+        if type(disposition) is int and disposition == 0:
+            self.held_result = result
         decision = {1: DECISION_COMMIT, 0: DECISION_HOLD, -1: DECISION_REJECT}.get(disposition)
         if decision is None:
             self.errors.append(ValueError('invalid commit disposition'))
             decision = DECISION_HOLD
-        if len(self.outgoing) >= MAX_OUTGOING_FRAMES * FRAME.size:
-            raise OverflowError('engine peer outgoing queue full')
         self.outgoing.extend(encode_decision(result[0], result[4], decision))
 
     def close(self):
