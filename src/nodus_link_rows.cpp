@@ -162,13 +162,22 @@ bool register_link_route(ToolRegistry& registry, const std::string& id, const st
     return true;
 }
 
+static std::shared_ptr<LinkEndpoint> find_endpoint(const std::string& id) {
+    std::lock_guard<std::mutex> g(endpoints_mutex());
+    auto it = endpoints().find(id);
+    return it == endpoints().end() ? nullptr : it->second;
+}
+
+bool renew_link_dialer(const std::string& id, const TicketBytes& control, const TicketBytes& bulk) {
+    auto ep = find_endpoint(id);
+    if (!ep) return false;
+    std::lock_guard<std::mutex> g(ep->mutex());
+    return ep->renew(control, bulk);
+}
+
 bool link_endpoint_report(const std::string& id, EndpointReport* out) {
-    std::shared_ptr<LinkEndpoint> ep;
-    {
-        std::lock_guard<std::mutex> g(endpoints_mutex());
-        auto it = endpoints().find(id); if (it == endpoints().end()) return false;
-        ep = it->second;
-    }
+    auto ep = find_endpoint(id);
+    if (!ep) return false;
     std::lock_guard<std::mutex> g(ep->mutex());
     if (out) *out = ep->report();
     return true;

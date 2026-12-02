@@ -119,8 +119,28 @@ int main(int argc, char** argv) {
     const auto link = nodus::link::new_link_id();
     const auto ct = nodus::link::sign_ticket(nodus::link::make_ticket(nodus::link::Channel::Control, nodus::link::Role::Dialer, link, "mesh-lk", 7, now, life), key);
     const auto bt = nodus::link::sign_ticket(nodus::link::make_ticket(nodus::link::Channel::Bulk, nodus::link::Role::Dialer, link, "mesh-lk", 7, now, life), key);
-    CHECK(nodus_headless_register_link_dialer(c, "dl", "127.0.0.1", uint16_t(reloaded), "mesh-lk", ct.data(), bt.data(), 10000, 0));
+    const auto expired = nodus::link::new_link_id();
+    const auto stale = [&](nodus::link::Channel channel) {
+        return nodus::link::sign_ticket(nodus::link::make_ticket(channel, nodus::link::Role::Dialer,
+                expired, "mesh-lk", 7, now - 3600, 1), key);
+    };
+    const auto old_control = stale(nodus::link::Channel::Control), old_bulk = stale(nodus::link::Channel::Bulk);
+    CHECK(nodus_headless_register_link_dialer(c, "dl", "127.0.0.1", uint16_t(reloaded), "mesh-lk",
+                                              old_control.data(), old_bulk.data(), 5000, 0));
     CHECK(nodus_headless_compose_link_tables(c, "dl", 0));
+    check_tables(c, "dl", false, false);
+    CHECK(!nodus_headless_renew_link_dialer(c, "dl", ct.data(), bt.data()));  // still waiting
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    while (state_of("dl") < 2 && std::chrono::steady_clock::now() < deadline) {
+        nodus_headless_step(c, 1.0 / 60.0);
+        nodus_headless_step(b, 1.0 / 60.0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    CHECK(state_of("dl") == 2 || state_of("dl") == 3);
+    CHECK(!nodus_headless_renew_link_dialer(b, "dl", ct.data(), bt.data()));  // another graph's dialer
+    CHECK(!nodus_headless_renew_link_dialer(b, "lk", ct.data(), bt.data()));  // listener
+    CHECK(nodus_headless_renew_link_dialer(c, "dl", ct.data(), bt.data()));
+    CHECK(state_of("dl") == 0);
     check_tables(c, "dl", false, false);
     const int alive_before = live_tensors();
     const uint64_t shape[1] = {4096};
@@ -140,6 +160,7 @@ int main(int argc, char** argv) {
     }
     std::printf("dialer dl %d, host lk %d (1 = linked); arrived handle %llu\n", state_of("dl"), state_of("lk"), static_cast<unsigned long long>(arrived));
     CHECK(state_of("dl") == 1 && state_of("lk") == 1);
+    CHECK(!nodus_headless_renew_link_dialer(c, "dl", ct.data(), bt.data()));  // live session
     CHECK(arrived != 0);
     if (arrived) {
         NodusTensorDesc d{};

@@ -507,6 +507,21 @@ extern "C" int32_t nodus_headless_register_link_dialer(
     return 1;
 }
 
+extern "C" int32_t nodus_headless_renew_link_dialer(
+    NodusHeadlessGraph* g, const char* tool_id, const uint8_t* control_ticket128, const uint8_t* bulk_ticket128) {
+    if (!g || !g->ctx || !tool_id || !control_ticket128 || !bulk_ticket128 ||
+        std::find(g->registered_links.begin(), g->registered_links.end(), tool_id) == g->registered_links.end()) return 0;
+    nodus::link::TicketBytes control{}, bulk{};
+    std::memcpy(control.data(), control_ticket128, control.size());
+    std::memcpy(bulk.data(), bulk_ticket128, bulk.size());
+    try {
+        return nodus::link::renew_link_dialer(tool_id, control, bulk) ? 1 : 0;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "nodus_headless_renew_link_dialer: %s: %s\n", tool_id, error.what());
+        return 0;
+    }
+}
+
 extern "C" int32_t nodus_headless_register_link_wss_dialer(
     NodusHeadlessGraph* g, const char* tool_id, const char* host, uint16_t port, const char* path_base,
     const char* prefix, int32_t secure, const uint8_t* pin32, const uint8_t* control_ticket128,

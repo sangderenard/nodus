@@ -148,6 +148,9 @@ NODUS_HEADLESS_API int32_t nodus_headless_register_link_dialer(
     NodusHeadlessGraph* g, const char* tool_id, const char* host, uint16_t port, const char* prefix,
     const uint8_t* control_ticket128, const uint8_t* bulk_ticket128, int32_t timeout_ms,
     uint64_t maximum_bulk_bytes);
+// Renew a terminal dialer already owned by this graph. Rows and target stay bound.
+NODUS_HEADLESS_API int32_t nodus_headless_renew_link_dialer(
+    NodusHeadlessGraph* g, const char* tool_id, const uint8_t* control_ticket128, const uint8_t* bulk_ticket128);
 // Dialer through WinHTTP (stage 4): `host` is a name or an address, `path_base` the public path before the prefix
 // (null = "/ws/link/"), secure 1 = wss:// (0 = ws://). pin32: SHA-256 of the server certificate's DER, or null for
 // Windows certificate validation. Nothing blocks; the rows advance the dial. 1 on success.

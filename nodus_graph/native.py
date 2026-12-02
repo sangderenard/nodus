@@ -1359,6 +1359,10 @@ class Graph:
                 ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint16, ctypes.c_char_p,
                 ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int32, ctypes.c_uint64)
             lib.nodus_headless_link_report.restype = ctypes.c_int32
+        if hasattr(lib, "nodus_headless_renew_link_dialer"):
+            lib.nodus_headless_renew_link_dialer.restype = ctypes.c_int32
+            lib.nodus_headless_renew_link_dialer.argtypes = (
+                ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p)
         lib._link_udp_abi = lib._link_abi and hasattr(lib, "nodus_headless_register_link_udp_dialer")
         if lib._link_udp_abi:
             lib.nodus_headless_register_link_udp_dialer.restype = ctypes.c_int32
@@ -1409,6 +1413,17 @@ class Graph:
                 self._handle, tool_id.encode("utf-8"), host.encode("utf-8"), int(port), prefix.encode("utf-8"),
                 bytes(control_ticket), bytes(bulk_ticket), int(timeout_ms), int(maximum_bulk_bytes)):
             raise RuntimeError(f"native link dialer registration refused: {tool_id}")
+
+    def renew_link_dialer(self, tool_id: str, control_ticket: bytes, bulk_ticket: bytes) -> None:
+        """Reconnect this graph's terminal ticket dialer on its original transport and target."""
+        lib = self._link_lib()
+        if not hasattr(lib, "nodus_headless_renew_link_dialer"):
+            raise RuntimeError("this nodus_headless library has no ticket renewal")
+        if len(control_ticket) != 128 or len(bulk_ticket) != 128:
+            raise ValueError("each link ticket is 128 bytes")
+        if not lib.nodus_headless_renew_link_dialer(
+                self._handle, tool_id.encode("utf-8"), bytes(control_ticket), bytes(bulk_ticket)):
+            raise RuntimeError(f"native link renewal requires a terminal ticket dialer: {tool_id}")
 
     def register_link_wss_dialer(self, tool_id: str, host: str, port: int, prefix: str, control_ticket: bytes,
                                  bulk_ticket: bytes, *, secure: bool = True, pin_sha256: Optional[bytes] = None,

@@ -46,10 +46,24 @@ public:
         listener_ = std::make_unique<LinkListener>(std::move(lc));
         report_.listen_port = listener_->port();
     }
-    explicit LinkEndpoint(LinkDialConfig c) : maximum_(c.maximum_bulk_bytes) {
+    explicit LinkEndpoint(LinkDialConfig c) : maximum_(c.maximum_bulk_bytes), target_(std::move(c.target)), wss_target_(std::move(c.wss_target)) {
         if (c.udp) udp_ = std::make_unique<UdpDialer>(c.udp_target);
-        else if (c.wss) wss_ = std::make_unique<WssDialer>(c.wss_target, c.control_ticket, c.bulk_ticket);
-        else dialer_ = std::make_unique<LinkDialer>(c.target, c.control_ticket, c.bulk_ticket);
+        else if (c.wss) wss_ = std::make_unique<WssDialer>(wss_target_, c.control_ticket, c.bulk_ticket);
+        else dialer_ = std::make_unique<LinkDialer>(target_, c.control_ticket, c.bulk_ticket);
+    }
+    // The caller holds mutex(). Existing rows retain this endpoint and completed tensors.
+    bool renew(const TicketBytes& control, const TicketBytes& bulk) {
+        if (report_.state != EndpointState::Closed && report_.state != EndpointState::Failed) return false;
+        if (dialer_) dialer_ = std::make_unique<LinkDialer>(target_, control, bulk);
+        else if (wss_) wss_ = std::make_unique<WssDialer>(wss_target_, control, bulk);
+        else return false;
+        link_.reset();
+        drop_partials();
+        out_.clear();
+        report_.state = EndpointState::Waiting;
+        report_.account = 0;
+        report_.reason.clear();
+        return true;
     }
     ~LinkEndpoint() {
         for (auto& p : partial_) nodus_tensor_destroy(p.second.handle);
@@ -158,6 +172,8 @@ private:
 
     std::mutex mutex_;
     uint64_t maximum_;
+    DialTarget target_;
+    WssTarget wss_target_;
     std::unique_ptr<LinkListener> listener_;
     std::unique_ptr<LinkDialer> dialer_;
     std::unique_ptr<WssDialer> wss_;

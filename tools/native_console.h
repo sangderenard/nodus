@@ -1343,7 +1343,7 @@ private:
             const int32_t r = nodus_headless_ui_key(c_.g, int32_t(values[0].i), int32_t(values[1].i), int32_t(values[2].i), int32_t(values[3].i));
             if (r < 0) throw RuntimeError("native canvas UI key could not synchronize edges");
             handled = r != 0;
-        } else if (op == "link_host" || op == "link_dial" || op == "link_udp" || op == "link_send" || op == "link_report") {
+        } else if (op == "link_host" || op == "link_dial" || op == "link_udp" || op == "link_send" || op == "link_report" || op == "link_renew") {
             const Json* idv = request.get("id");
             static const auto valid = [](const std::string& s) {
                 if (s.empty() || s.size() > 60) return false;
@@ -1352,6 +1352,21 @@ private:
             };
             if (!idv || idv->t != Json::T::Str || !valid(idv->s)) throw ValueError("link id: 1-60 of A-Z a-z 0-9 . _ -");
             const std::string id = idv->s;
+            if (op == "link_renew") {
+                if (!exactly({"op", "expected_revision", "id", "control_ticket", "bulk_ticket"}))
+                    throw ValueError("link_renew takes op, expected_revision, id, control_ticket, bulk_ticket");
+                const Json& ct = *request.get("control_ticket");
+                const Json& bt = *request.get("bulk_ticket");
+                std::string control, bulk;
+                if (ct.t != Json::T::Str || bt.t != Json::T::Str || !decode_base64(ct.s, control) ||
+                    !decode_base64(bt.s, bulk) || control.size() != 128 || bulk.size() != 128)
+                    throw ValueError("each link ticket is 128 bytes encoded as base64");
+                if (!nodus_headless_renew_link_dialer(c_.g, id.c_str(),
+                        reinterpret_cast<const uint8_t*>(control.data()), reinterpret_cast<const uint8_t*>(bulk.data())))
+                    throw ValueError("renewal requires a closed or failed ticket dialer on this canvas");
+                return Json::object().set("handled", Json::boolean(true)).set("revision", Json::integer(revision_))
+                    .set("canvas", Json::string(c_.canvas_name)).set("link", link_report(id));
+            }
             if (op == "link_report") {
                 if (!exactly({"op", "expected_revision", "id"})) throw ValueError("link_report takes op, expected_revision, id");
                 return Json::object().set("handled", Json::boolean(true)).set("revision", Json::integer(revision_))

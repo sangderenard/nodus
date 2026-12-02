@@ -130,6 +130,8 @@ bool register_link_route(ToolRegistry& registry, const std::string& id, const st
                          std::string* error = nullptr);
 // State and counters of a registered endpoint (by the id given at registration).
 bool link_endpoint_report(const std::string& id, EndpointReport* out);
+// Renew a closed or failed ticket dialer on its original transport, peer and prefix.
+bool renew_link_dialer(const std::string& id, const TicketBytes& control, const TicketBytes& bulk);
 // The meta-edge channel group the NEXT "<id>.metrics" row created for this link starts with (0 = none, the default):
 // the row then appends the meta-edge observations of that channel to its samples (module_library/source/tools/link_metrics.cpp).
 // A row already created keeps its own (saved state); a canvas-loaded copy takes it from its saved state.
