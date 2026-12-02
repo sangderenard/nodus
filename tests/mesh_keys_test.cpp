@@ -331,6 +331,16 @@ int main(int argc, char** argv) {
     CHECK(read_text(B / "force-current") == after_f4);
     CHECK(row(B, NODUS_MESH_VERIFY, from_d, checked) && !checked.empty());
     CHECK(!op({"accept", B.string(), f4.string()}));
+    // A crash may leave the accepted generation but not its replay marker.
+    // A temporarily unreadable pointer in that state must refuse, never
+    // return to the legacy suite/peer policy.
+    fs::remove(B / "records" / "force");
+    fs::remove(B / "force-current");
+    CHECK(row(B, NODUS_MESH_VERIFY, env, checked) && checked.empty());
+    CHECK(row(B, NODUS_MESH_VERIFY, from_d, checked) && checked.empty());
+    { std::ofstream pointer(B / "force-current"); pointer << after_f4; }
+    CHECK(op({"accept", B.string(), f4.string()}));
+    CHECK(row(B, NODUS_MESH_VERIFY, from_d, checked) && !checked.empty());
     std::printf("force: one complete policy during concurrent verification; both interrupted switch positions recovered\n");
 
     if (failures) { std::fprintf(stderr, "%d check(s) failed\n", failures); return 1; }

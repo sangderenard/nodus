@@ -495,6 +495,16 @@ struct Folder {
         std::set<Bytes> revoked;
         std::vector<Bytes> replacements;
     };
+    bool published_force_generation() const {
+        std::error_code ec;
+        const fs::path generations = root / "force-policies";
+        if (!fs::exists(generations, ec)) return static_cast<bool>(ec);
+        for (fs::directory_iterator it(generations, ec), end; !ec && it != end; it.increment(ec)) {
+            const std::string name = it->path().filename().string();
+            if (!name.empty() && name.find_first_not_of("0123456789") == std::string::npos) return true;
+        }
+        return static_cast<bool>(ec);
+    }
     // The pointer names one complete immutable force generation. A missing
     // pointer means the legacy policy; a damaged pointer must fail closed.
     bool policy(Policy& out) const {
@@ -506,7 +516,8 @@ struct Folder {
                 // A holder with a completed force marker must never fall back
                 // to its legacy per-file policy while the pointer is being
                 // replaced (Windows readers can briefly miss that rename).
-                if (!ec && !fs::exists(root / "records" / "force", ec) && !ec) {
+                if (!ec && !fs::exists(root / "records" / "force", ec) && !ec &&
+                    !published_force_generation()) {
                     out.allowed = suites(root / "suites");
                     return true;
                 }
