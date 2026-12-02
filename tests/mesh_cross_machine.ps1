@@ -74,7 +74,7 @@ function Invoke-Pair([string]$name, [bool]$windowsWrites, [string]$writerKid, [s
         }
     } finally {
         foreach ($p in $localProc, $remoteProc) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
-        try { Invoke-Remote "pkill -u $RemoteUser -f mesh_secure_test.*$Port || true" | Out-Null } catch { Write-Host "  remote cleanup: $_" }
+        try { Invoke-Remote "pkill -u $RemoteUser -f `"[m]esh_secure_test.*[[:space:]]$Port([[:space:]]|$)`" || true" | Out-Null } catch { Write-Host "  remote cleanup: $_" }
         Remove-Item Env:MESH_TEST_LINK -ErrorAction SilentlyContinue
     }
     foreach ($f in "$work\$name.writer.txt", $readerOut) {    # each change of link state, with the endpoint's reason
