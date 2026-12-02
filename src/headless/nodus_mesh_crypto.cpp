@@ -19,6 +19,8 @@
 //                 key set, the old or the new (review eba4505a). Earlier epochs stay to open data sealed to them.
 //   peers/<kid>.pub   known public blocks   revoked/<kid>   refused at once   cutover/<kid>   refused after (ns)
 //   root.pub      the site root's public block   suites   allowed suite ids, one per line (default 1)
+//   force-policies/<stamp>/   immutable record, suites, packed revoked kids, packed replacement public blocks
+//   force-current             one atomic switch to a complete force-policy generation
 //   records/<kind>    the newest record time applied per kind; written last, so an interrupted accept is retried
 //   rotation-<n>.rec  the record that made epoch n
 //
@@ -56,6 +58,7 @@
 #include <set>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 #if NODUS_MESH_CRYPTO
@@ -466,9 +469,7 @@ struct Folder {
         std::sort(out.rbegin(), out.rend());
         return out;
     }
-    std::set<uint16_t> suites() const {
-        std::string t;
-        if (!read_text(root / "suites", t)) return {kSuite};
+    std::set<uint16_t> suites_from_text(const std::string& t) const {
         std::set<uint16_t> out;
         size_t at = 0;
         while (at < t.size()) {
@@ -483,22 +484,81 @@ struct Folder {
         }
         return out;
     }
+    std::set<uint16_t> suites(const fs::path& path) const {
+        std::string t;
+        return read_text(path, t) ? suites_from_text(t) : std::set<uint16_t>{kSuite};
+    }
+    struct Policy {
+        std::set<uint16_t> allowed;
+        fs::path generation;
+        uint64_t stamp = 0;
+        std::set<Bytes> revoked;
+        std::vector<Bytes> replacements;
+    };
+    // The pointer names one complete immutable force generation. A missing
+    // pointer means the legacy policy; a damaged pointer must fail closed.
+    bool policy(Policy& out) const {
+        const fs::path pointer = root / "force-current";
+        std::string name;
+        for (int attempt = 0; attempt < 16; ++attempt) {
+            std::error_code ec;
+            if (!fs::exists(pointer, ec)) {
+                // A holder with a completed force marker must never fall back
+                // to its legacy per-file policy while the pointer is being
+                // replaced (Windows readers can briefly miss that rename).
+                if (!ec && !fs::exists(root / "records" / "force", ec) && !ec) {
+                    out.allowed = suites(root / "suites");
+                    return true;
+                }
+            } else if (read_text(pointer, name) && !name.empty()) {
+                break;
+            }
+            if (attempt == 15) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (name.size() > 20 ||
+            name.find_first_not_of("0123456789") != std::string::npos) return false;
+        std::error_code ec;
+        try { out.stamp = std::stoull(name); } catch (...) { return false; }
+        if (std::to_string(out.stamp) != name) return false;
+        out.generation = root / "force-policies" / name;
+        if (!fs::is_regular_file(out.generation / "record", ec) || ec ||
+            !fs::is_regular_file(out.generation / "suites", ec) || ec) return false;
+        std::string allowed_text;
+        if (!read_text(out.generation / "suites", allowed_text)) return false;
+        out.allowed = suites_from_text(allowed_text);
+        Bytes revoked, replacements;
+        if (!read_all(out.generation / "revoked", revoked) || revoked.size() % kKid ||
+            !read_all(out.generation / "peers", replacements) || replacements.size() % kPubBytes) return false;
+        for (size_t at = 0; at < revoked.size(); at += kKid)
+            out.revoked.insert(slice(revoked, at, kKid));
+        for (size_t at = 0; at < replacements.size(); at += kPubBytes)
+            out.replacements.push_back(slice(replacements, at, kPubBytes));
+        return true;
+    }
     // A key this node trusts now: one of its own epochs or a peer's, of an allowed suite, not revoked, not past cutover.
-    bool known(const Bytes& kid, Public& out, bool ignore_cutover = false) const {
+    bool known(const Bytes& kid, Public& out, const Policy& policy, bool ignore_cutover = false) const {
         std::error_code ec;
         const std::string k = hex(kid);
         if (fs::exists(root / "revoked" / k, ec)) return false;
+        if (policy.revoked.count(kid)) return false;
         std::string cut;
         if (!ignore_cutover && read_text(root / "cutover" / k, cut) && !cut.empty() &&
             cut.find_first_not_of("0123456789") == std::string::npos && now_ns() > std::stoull(cut)) return false;
-        const std::set<uint16_t> allowed = suites();
         std::vector<fs::path> candidates;
         for (uint32_t e : held()) candidates.push_back(epochs() / std::to_string(e) / "node.pub");
         candidates.push_back(root / "peers" / (k + ".pub"));
         for (const auto& p : candidates) {
             Public pub;
             if (load_public(p, pub) && pub.kid == kid) {
-                if (!allowed.count(pub.suite)) return false;
+                if (!policy.allowed.count(pub.suite)) return false;
+                out = std::move(pub);
+                return true;
+            }
+        }
+        for (const Bytes& block : policy.replacements) {
+            Public pub;
+            if (pub.parse(block) && pub.kid == kid && policy.allowed.count(pub.suite)) {
                 out = std::move(pub);
                 return true;
             }
@@ -506,7 +566,7 @@ struct Folder {
         return false;
     }
     // A lineage's newest trusted key: the one a writer seals to.
-    bool current_of(const Bytes& lineage, Public& best) const {
+    bool current_of(const Bytes& lineage, Public& best, const Policy& policy) const {
         bool found = false;
         std::vector<fs::path> candidates;
         for (uint32_t e : held()) candidates.push_back(epochs() / std::to_string(e) / "node.pub");
@@ -515,7 +575,12 @@ struct Folder {
             if (it->path().extension() == ".pub") candidates.push_back(it->path());
         for (const auto& p : candidates) {
             Public pub, trusted;
-            if (!load_public(p, pub) || pub.lineage != lineage || !known(pub.kid, trusted)) continue;
+            if (!load_public(p, pub) || pub.lineage != lineage || !known(pub.kid, trusted, policy)) continue;
+            if (!found || pub.epoch > best.epoch) { best = std::move(pub); found = true; }
+        }
+        for (const Bytes& block : policy.replacements) {
+            Public pub, trusted;
+            if (!pub.parse(block) || pub.lineage != lineage || !known(pub.kid, trusted, policy)) continue;
             if (!found || pub.epoch > best.epoch) { best = std::move(pub); found = true; }
         }
         return found;
@@ -550,14 +615,15 @@ std::string accept(const Folder& f, const Bytes& r, bool& ok) {
         uint64_t effective = 0, grace = 0;
         get(r, 6 + kKid + kPubBytes, effective);
         get(r, 6 + kKid + kPubBytes + 8, grace);
-        if (!f.suites().count(suite)) return "rotation from a key this node does not trust now";
+        Folder::Policy policy;
+        if (!f.policy(policy) || !policy.allowed.count(suite)) return "rotation from a key this node does not trust now";
         bool late_retry = false;
-        if (!f.known(old_kid, old)) {
+        if (!f.known(old_kid, old, policy)) {
             // Only a cutover already written by this same incomplete record can admit its expired old key.
             // Revocation, suite and exact stored-key checks still apply through known().
             std::string cut;
             if (!read_text(f.root / "cutover" / hex(old_kid), cut) ||
-                cut != std::to_string(effective + grace) || !f.known(old_kid, old, true))
+                cut != std::to_string(effective + grace) || !f.known(old_kid, old, policy, true))
                 return "rotation from a key this node does not trust now";
             late_retry = true;
         }
@@ -618,16 +684,62 @@ std::string accept(const Folder& f, const Bytes& r, bool& ok) {
         if (has_replacement && (message.size() != at + kPubBytes || !replacement.parse(slice(message, at, kPubBytes))))
             return "malformed force record";
         if (!has_replacement && message.size() != at) return "malformed force record";
-        if (!f.newer("force", stamp)) return "an old or replayed force record";
-        for (const Bytes& kid : revoked)
-            if (!write_replace(f.root / "revoked" / hex(kid), std::to_string(stamp))) return "could not write a revocation";
-        if (has_allow) {
-            std::string text;
-            for (uint16_t s : allow) text += std::to_string(s) + "\n";
-            if (!write_replace(f.root / "suites", text)) return "could not write the suites";
+        Folder::Policy policy;
+        if (!f.policy(policy)) return "could not read the force policy";
+        if (!policy.generation.empty() && stamp <= policy.stamp) {
+            Bytes published;
+            // The pointer may have switched just before an interrupted marker
+            // write. Only the identical signed record may finish that retry.
+            if (stamp != policy.stamp || !read_all(policy.generation / "record", published) ||
+                published != r || !f.newer("force", stamp)) return "an old or replayed force record";
+            if (!f.applied("force", stamp)) return "could not record the force";
+            ok = true;
+            return "force: completed interrupted policy marker";
         }
-        if (has_replacement && !write_replace(f.root / "peers" / (hex(replacement.kid) + ".pub"), replacement.block))
-            return "could not write the replacement";
+        if (!f.newer("force", stamp)) return "an old or replayed force record";
+
+        const fs::path generations = f.root / "force-policies";
+        const fs::path target = generations / std::to_string(stamp);
+        std::error_code ec;
+        fs::create_directories(generations, ec);
+        if (ec) return "could not prepare force policy generations";
+        if (fs::exists(target, ec)) {
+            Bytes staged_record;
+            if (ec || !read_all(target / "record", staged_record) || staged_record != r)
+                return "force policy generation conflicts with signed record";
+        } else {
+            const fs::path staging = generations / (".staging-" + random_tag());
+            fs::create_directory(staging, ec);
+            if (ec) return "could not stage the force policy";
+            for (const Bytes& kid : revoked) policy.revoked.insert(kid);
+            Bytes revoked_blob, peer_blob;
+            for (const Bytes& kid : policy.revoked) append(revoked_blob, kid);
+            for (const Bytes& block : policy.replacements) append(peer_blob, block);
+            if (has_replacement) append(peer_blob, replacement.block);
+            std::string allowed;
+            if (has_allow) {
+                for (uint16_t s : allow) allowed += std::to_string(s) + "\n";
+            } else {
+                for (uint16_t s : policy.allowed) allowed += std::to_string(s) + "\n";
+            }
+            const bool complete = write_replace(staging / "revoked", revoked_blob) &&
+                                  write_replace(staging / "peers", peer_blob) &&
+                                  write_replace(staging / "suites", allowed) &&
+                                  write_replace(staging / "record", r);
+            if (!complete) { fs::remove_all(staging, ec); return "could not stage the complete force policy"; }
+            platform::sync_dir(staging);
+            fs::rename(staging, target, ec);
+            if (ec) { fs::remove_all(staging, ec); return "could not publish the force policy generation"; }
+            platform::sync_dir(generations);
+        }
+        // This one rename is the only live-policy change. Readers already
+        // holding the old generation finish against its immutable files.
+        bool switched = false;
+        for (int attempt = 0; attempt < 64 && !switched; ++attempt) {
+            switched = write_replace(f.root / "force-current", std::to_string(stamp));
+            if (!switched) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (!switched) return "could not switch the force policy";
         if (!f.applied("force", stamp)) return "could not record the force";
         ok = true;
         std::string what = "force: " + std::to_string(n) + " revoked";
@@ -664,6 +776,8 @@ Bytes seal(const Bytes& in) {
     fs::path keys;
     if (!keys_folder(keys)) return {};
     const Folder f(keys);
+    Folder::Policy policy;
+    if (!f.policy(policy)) return {};
     const Bytes content_key = random_bytes(32), nonce = random_bytes(12), zero(12, 0);
     if (content_key.empty() || nonce.empty()) return {};
     Bytes header;
@@ -672,7 +786,7 @@ Bytes seal(const Bytes& in) {
     put(header, n);
     for (uint32_t i = 0; i < n; ++i) {
         Public reader;
-        if (!f.current_of(slice(in, 8 + i * kKid, kKid), reader)) return {};   // a named reader with no trusted key
+        if (!f.current_of(slice(in, 8 + i * kKid, kKid), reader, policy)) return {};   // a named reader with no trusted key
         Pkey eph(EVP_PKEY_Q_keygen(nullptr, nullptr, "X25519"));
         Bytes ct, kem_shared;
         if (!eph || !kem_encapsulate(reader.kem.get(), ct, kem_shared)) return {};
@@ -732,9 +846,10 @@ Bytes verify(const Bytes& env) {
     get(env, 4, suite);
     get(env, 6 + kKid, generation);
     get(env, 6 + kKid + 8, length);
-    if (!f.suites().count(suite) || length > env.size() || env.size() != head + length + kSigs) return {};
+    Folder::Policy policy;
+    if (!f.policy(policy) || !policy.allowed.count(suite) || length > env.size() || env.size() != head + length + kSigs) return {};
     Public writer;
-    if (!f.known(slice(env, 6, kKid), writer) || writer.suite != suite) return {};
+    if (!f.known(slice(env, 6, kKid), writer, policy) || writer.suite != suite) return {};
     if (!writer.verify(env.data() + head + length, slice(env, 0, head + static_cast<size_t>(length)))) return {};
     Bytes out;
     append(out, reinterpret_cast<const uint8_t*>("NMV1"), 4);

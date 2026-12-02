@@ -236,13 +236,102 @@ int main(int argc, char** argv) {
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
     CHECK(op({"force", ROOT.string(), f2.string(), "--suites", "1"}));
     CHECK(op({"accept", B.string(), f1.string()}));
-    CHECK(read_text(B / "suites") == "2");
+    CHECK(read_text(B / "force-policies" / read_text(B / "force-current") / "suites") == "2");
     CHECK(carry(A, B, {lineage_b}, "suite 1") == -1);                     // A's suite-1 envelope: refused
     CHECK(row(B, NODUS_MESH_SEAL, request({lineage_a}, "to A"), sealed) && sealed.empty());   // nor sealed to it
     CHECK(op({"accept", B.string(), f2.string()}));
     CHECK(!op({"accept", B.string(), f1.string()}));                      // the older one, again: refused
     CHECK(carry(A, B, {lineage_b}, "suite 1 again", &opened) == 1 && opened == "suite 1 again");
     std::printf("suites: suite 1 refused under a force allowing only 2, back under a newer one; the older refused\n");
+
+    // A whole multi-kid + suite + replacement policy is built before its
+    // pointer switches. Poll the pointer and its immutable contents while a
+    // concurrent verifier keeps using its own one-generation view.
+    const fs::path E = work / "E";
+    CHECK(op({"keygen", E.string()}, &said));
+    const std::string kid_d = word_after(said, "kid");
+    CHECK(kid_d.size() == 64);
+    const Bytes replacement_block = current_block(E);
+    Bytes from_d, checked;
+    CHECK(row(E, NODUS_MESH_SIGN, Bytes{'N', 'M', 'C', '0', 'd'}, from_d));
+    CHECK(row(B, NODUS_MESH_VERIFY, from_d, checked) && checked.empty());
+    const fs::path f3 = work / "force-3.rec", f4 = work / "force-4.rec";
+    std::vector<std::string> force_args = {"force", ROOT.string(), f3.string(), kid[0], kid[2]};
+    for (unsigned i = 0; i < 128; ++i) {
+        char dummy[65] = {};
+        std::snprintf(dummy, sizeof(dummy), "%064x", i + 1);
+        force_args.emplace_back(dummy);
+    }
+    force_args.insert(force_args.end(), {"--suites", "2", "--replace", (E / "epochs" / "0" / "node.pub").string()});
+    CHECK(op(force_args));
+    const std::string prior_policy = read_text(B / "force-current");
+    std::atomic<bool> polling{true};
+    std::atomic<int> old_observed{0}, observed{0}, bad_policy{0}, verified{0}, bad_verify{0};
+    std::thread observer([&] {
+        while (polling) {
+            std::string pointer;
+            for (int attempt = 0; attempt < 16; ++attempt) {
+                pointer = read_text(B / "force-current");
+                if (!pointer.empty()) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            const fs::path generation = B / "force-policies" / pointer;
+            const bool complete = !pointer.empty() && !read_file(generation / "record").empty() &&
+                                  fs::is_regular_file(generation / "suites");
+            if (!complete || (pointer != prior_policy &&
+                (read_text(generation / "suites") != "2" ||
+                 read_file(generation / "revoked").size() != 130 * 32 ||
+                 read_file(generation / "peers") != replacement_block))) {
+                ++bad_policy;
+            }
+            if (pointer != prior_policy) {
+                ++observed;
+            } else ++old_observed;
+        }
+    });
+    std::thread verifier([&] {
+        while (polling) {
+            Bytes result;
+            if (row(B, NODUS_MESH_VERIFY, env, result)) {
+                ++verified;
+                if (!result.empty() && (result.size() < 36 ||
+                    std::memcmp(result.data(), "NMV1", 4) != 0 ||
+                    Bytes(result.begin() + 4, result.begin() + 36) != lineage_a)) ++bad_verify;
+            }
+        }
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    CHECK(op({"accept", B.string(), f3.string()}));
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    polling = false;
+    observer.join();
+    verifier.join();
+    std::printf("force concurrent samples: old=%d new=%d bad_policy=%d verified=%d bad_verify=%d\n",
+                old_observed.load(), observed.load(), bad_policy.load(), verified.load(), bad_verify.load());
+    CHECK(bad_policy == 0 && bad_verify == 0 && old_observed > 0 && observed > 0 && verified > 0);
+    CHECK(read_text(B / "force-policies" / read_text(B / "force-current") / "suites") == "2");
+    CHECK(row(B, NODUS_MESH_VERIFY, from_d, checked) && checked.empty());
+    fs::remove(B / "records" / "force");
+    CHECK(op({"accept", B.string(), f3.string()}));  // pointer switched, marker interrupted
+    CHECK(!op({"accept", B.string(), f3.string()})); // completed record is a replay
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    CHECK(op({"force", ROOT.string(), f4.string(), "--suites", "1"}));
+    const std::string before_f4 = read_text(B / "force-current");
+    CHECK(op({"accept", B.string(), f4.string()}));
+    const std::string after_f4 = read_text(B / "force-current");
+    CHECK(before_f4 != after_f4);
+    CHECK(row(B, NODUS_MESH_VERIFY, from_d, checked) && !checked.empty());
+    // Recreate the durable state of a stop after generation publication but
+    // before the pointer switch: the prior pointer and no applied marker.
+    { std::ofstream pointer(B / "force-current", std::ios::trunc); pointer << before_f4; }
+    fs::remove(B / "records" / "force");
+    CHECK(row(B, NODUS_MESH_VERIFY, from_d, checked) && checked.empty());
+    CHECK(op({"accept", B.string(), f4.string()}));
+    CHECK(read_text(B / "force-current") == after_f4);
+    CHECK(row(B, NODUS_MESH_VERIFY, from_d, checked) && !checked.empty());
+    CHECK(!op({"accept", B.string(), f4.string()}));
+    std::printf("force: one complete policy during concurrent verification; both interrupted switch positions recovered\n");
 
     if (failures) { std::fprintf(stderr, "%d check(s) failed\n", failures); return 1; }
     std::printf("OK\n");
