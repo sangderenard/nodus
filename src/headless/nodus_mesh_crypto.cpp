@@ -484,13 +484,13 @@ struct Folder {
         return out;
     }
     // A key this node trusts now: one of its own epochs or a peer's, of an allowed suite, not revoked, not past cutover.
-    bool known(const Bytes& kid, Public& out) const {
+    bool known(const Bytes& kid, Public& out, bool ignore_cutover = false) const {
         std::error_code ec;
         const std::string k = hex(kid);
         if (fs::exists(root / "revoked" / k, ec)) return false;
         std::string cut;
-        if (read_text(root / "cutover" / k, cut) && !cut.empty() && cut.find_first_not_of("0123456789") == std::string::npos &&
-            now_ns() > std::stoull(cut)) return false;
+        if (!ignore_cutover && read_text(root / "cutover" / k, cut) && !cut.empty() &&
+            cut.find_first_not_of("0123456789") == std::string::npos && now_ns() > std::stoull(cut)) return false;
         const std::set<uint16_t> allowed = suites();
         std::vector<fs::path> candidates;
         for (uint32_t e : held()) candidates.push_back(epochs() / std::to_string(e) / "node.pub");
@@ -550,18 +550,38 @@ std::string accept(const Folder& f, const Bytes& r, bool& ok) {
         uint64_t effective = 0, grace = 0;
         get(r, 6 + kKid + kPubBytes, effective);
         get(r, 6 + kKid + kPubBytes + 8, grace);
-        if (!f.suites().count(suite) || !f.known(old_kid, old)) return "rotation from a key this node does not trust now";
+        if (!f.suites().count(suite)) return "rotation from a key this node does not trust now";
+        bool late_retry = false;
+        if (!f.known(old_kid, old)) {
+            // Only a cutover already written by this same incomplete record can admit its expired old key.
+            // Revocation, suite and exact stored-key checks still apply through known().
+            std::string cut;
+            if (!read_text(f.root / "cutover" / hex(old_kid), cut) ||
+                cut != std::to_string(effective + grace) || !f.known(old_kid, old, true))
+                return "rotation from a key this node does not trust now";
+            late_retry = true;
+        }
         if (next.lineage != old.lineage || next.epoch != old.epoch + 1 || next.suite != suite)
             return "the new key is not that lineage's next epoch";
         if (!old.verify(r.data() + head, message) || !next.verify(r.data() + head + kSigs, message))
             return "rotation signatures do not hold";
         const std::string kind = "rotation-" + hex(old.lineage);
-        if (!f.newer(kind, effective)) return "an old or replayed rotation record";
-        // Each change in one rename, the marker last: an interrupted accept is applied again whole.
         Public mine;
         bool own = false;
         for (uint32_t e : f.held()) own = own || (load_public(f.epochs() / std::to_string(e) / "node.pub", mine) && mine.kid == next.kid);
-        if (!own && !write_replace(f.root / "peers" / (hex(next.kid) + ".pub"), next.block)) return "could not write the new key";
+        const fs::path peer_path = f.root / "peers" / (hex(next.kid) + ".pub");
+        if (late_retry) {
+            std::error_code ec;
+            Bytes staged;
+            // A completed marker is a replay, and the next block must already have been
+            // staged before the cutover write. These are not permissions for a new rotation.
+            if (fs::exists(f.root / "records" / kind, ec) || ec ||
+                (!own && (!read_all(peer_path, staged) || staged != next.block)))
+                return "rotation retry has no incomplete staged record";
+        }
+        if (!f.newer(kind, effective)) return "an old or replayed rotation record";
+        // Each change in one rename, the marker last: an interrupted accept is applied again whole.
+        if (!own && !write_replace(peer_path, next.block)) return "could not write the new key";
         if (!write_replace(f.root / "cutover" / hex(old_kid), std::to_string(effective + grace))) return "could not write the cutover";
         if (!f.applied(kind, effective)) return "could not record the rotation";
         ok = true;

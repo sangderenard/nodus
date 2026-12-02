@@ -188,6 +188,46 @@ int main(int argc, char** argv) {
           Bytes(v.begin() + 4, v.begin() + 36) == lineage_a);              // epoch 4 is still A
     std::printf("accept: retried after an interruption, a replay refused; A's epoch 4 is A to B\n");
 
+    // A zero-grace record exercises the same interrupted accept after its old key has expired.
+    const fs::path L = work / "late-A", R = work / "late-B";
+    CHECK(op({"keygen", L.string()}, &said));
+    const std::string late_kid = word_after(said, "kid");
+    CHECK(op({"keygen", R.string()}));
+    know(R, L, late_kid);
+    CHECK(op({"rotate", L.string(), "0"}, &said));
+    const std::string next_kid = word_after(said, "kid");
+    const fs::path late_rec = L / "rotation-1.rec";
+    CHECK(op({"accept", R.string(), late_rec.string()}));
+    const fs::path late_marker = R / "records" / ("rotation-" + late_kid);
+    const fs::path late_cutover = R / "cutover" / late_kid;
+    const std::string cutover = read_text(late_cutover);
+    CHECK(fs::remove(late_marker));
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    { std::ofstream out(late_cutover, std::ios::trunc); out << "0"; }
+    CHECK(!op({"accept", R.string(), late_rec.string()}));             // a different cutover is not this record
+    { std::ofstream out(late_cutover, std::ios::trunc); out << cutover; }
+    const Bytes late_bytes = read_file(late_rec);
+    Bytes tampered = late_bytes;
+    tampered.back() ^= 1;
+    const fs::path tampered_rec = work / "late-tampered.rec";
+    { std::ofstream out(tampered_rec, std::ios::binary); out.write(reinterpret_cast<const char*>(tampered.data()), tampered.size()); }
+    CHECK(!op({"accept", R.string(), tampered_rec.string()}));         // signatures remain mandatory
+    const fs::path late_peer = R / "peers" / (next_kid + ".pub");
+    const fs::path saved_peer = work / "late-peer.pub";
+    CHECK(fs::copy_file(late_peer, saved_peer));
+    fs::copy_file(C / "epochs" / "0" / "node.pub", late_peer, fs::copy_options::overwrite_existing);
+    CHECK(!op({"accept", R.string(), late_rec.string()}));             // the next block must be staged exactly
+    fs::copy_file(saved_peer, late_peer, fs::copy_options::overwrite_existing);
+    { std::ofstream out(R / "revoked" / late_kid); out << "1"; }
+    CHECK(!op({"accept", R.string(), late_rec.string()}));             // a force-revoked old key stays revoked
+    fs::remove(R / "revoked" / late_kid);
+    { std::ofstream out(R / "suites"); out << "2\n"; }
+    CHECK(!op({"accept", R.string(), late_rec.string()}));             // suite policy still applies
+    fs::remove(R / "suites");
+    CHECK(op({"accept", R.string(), late_rec.string()}));              // only the incomplete record is retried
+    CHECK(!op({"accept", R.string(), late_rec.string()}));             // its completed marker refuses replay
+    std::printf("accept: expired cutover recovered only for the signed incomplete rotation\n");
+
     // suites: a forced crypto change under the site root
     CHECK(op({"root-keygen", ROOT.string()}));
     fs::copy_file(ROOT / "epochs" / "0" / "node.pub", B / "root.pub");
