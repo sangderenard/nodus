@@ -2,7 +2,7 @@
 
 Research case 98d49cb8: neither process is started for linking. Host B accepts links (link_host), host A dials it
 (link_dial) with tickets issued by the meowdoku ticket code from the shared key, over ws:// to B's listener (the same
-socket Apache proxies /ws/link/ to). Both report linked; then each canvas is saved and still loads.
+socket Apache proxies /ws/link/ to). Both report linked; one U8 tensor crosses the bulk rows; then each canvas is saved and still loads.
 
 Needs a nodus_headless library with the link ABI (NODUS_HEADLESS_TEST_DLL) and the turing checkout beside this repo.
 """
@@ -123,6 +123,18 @@ class RunCanvasLinkTest(unittest.TestCase):
                 time.sleep(0.2)
             self.assertEqual({k: v and v["state"] for k, v in states.items()}, {"a": "linked", "b": "linked"}, states)
             print("linked:", json.dumps(states))
+            answer = a[3].action(op="link_send", id="peer", bytes=17, fill=42)
+            self.assertTrue(answer.get("handled"), answer)
+            deadline = time.monotonic() + 20.0
+            while time.monotonic() < deadline:
+                sent = a[3].action(op="link_report", id="peer")["link"]
+                received = b[3].action(op="link_report", id="peer")["link"]
+                if sent["bulk_tensors_sent"] >= 1 and received["bulk_tensors_received"] >= 1:
+                    break
+                time.sleep(0.2)
+            self.assertEqual(sent["bulk_bytes_sent"], 17, sent)
+            self.assertEqual(received["bulk_bytes_received"], 17, received)
+            self.assertEqual(received["bulk_tensors_received"], 1, received)
         finally:
             for host in (a, b):
                 if host:

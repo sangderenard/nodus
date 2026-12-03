@@ -31,10 +31,9 @@ started:
   {"op": "link_send", "id", "bytes"[, "fill"]}               a U8 [bytes] tensor (every byte `fill`) into the table's
         Input row through the declared port <id>.send; the bulk row sends it over the link
   {"op": "link_report", "id"}                                the endpoint's state and counters
-link_host and link_dial put the rows <id>.control and <id>.bulk on the canvas table "link <id>" (made once, kept with
-the canvas), so the canvas polls the link every step. Any of link_host / link_dial / link_udp may add "metrics": true (and
-"metrics_channel": <meta channel group>) to put the row <id>.metrics on that table as well: it publishes the link's
-counters (and, with a channel, the traffic of the meta edges on that channel) as a float64 matrix on its row port "metrics".
+link_host, link_dial and link_udp compose the native link tables: separate control/bulk send and receive duties,
+with declared input/output ports and return-to-trash edges. The canvas polls them each step. They may add
+"metrics": true (and "metrics_channel": <meta channel group>) to include the native <id>.metrics table.
 
 Meta edges listen to their member edges (nodus_headless_abi.h "Meta edges"): every scheduler tick a meta group records
 what its member edges are doing (occupancy, sequences, refusals). Edges are named by canvas edge index or by
@@ -67,7 +66,7 @@ import time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from nodus_graph import Graph  # noqa: E402
-from nodus_graph.native import CanvasEdgeDesc, CanvasModuleDesc, _NativeFifoConfig, _NativeRow  # noqa: E402
+from nodus_graph.native import CanvasEdgeDesc, CanvasModuleDesc, _NativeFifoConfig  # noqa: E402
 from nodus_graph import console_views  # noqa: E402
 
 _stop = False
@@ -385,30 +384,9 @@ class ConsoleServer:
 
     @staticmethod
     def _bind_link_table(graph, link_id: str, metrics: bool = False) -> None:
-        """The canvas table "link <id>" holds the link's rows: Input (fed by the declared port <id>.send), <id>.bulk, which
-        sends what the Input row pushes, and <id>.control; with `metrics`, also <id>.metrics (it only reads: its matrix
-        leaves on its row port "metrics"). Made once, rebound when the canvas already has it."""
-        lib, label = graph.lib, f"link {link_id}"
-        index = -1
-        for i in range(max(0, int(lib.nodus_headless_get_module_count(graph._handle)))):
-            desc = CanvasModuleDesc()
-            if not lib.nodus_headless_get_module_desc(graph._handle, i, ctypes.byref(desc)):
-                continue
-            if bytes(desc.label).split(b"\0", 1)[0].decode("utf-8", "replace") == label:
-                index = i
-                break
-        if index < 0:
-            index = graph.add_module(label, x=40, y=40).index
-        names = [f"{link_id}.bulk".encode("utf-8"), f"{link_id}.control".encode("utf-8")]
-        if metrics:
-            names.append(f"{link_id}.metrics".encode("utf-8"))
-        rows = (_NativeRow * (1 + len(names)))(_NativeRow(0, 0, 1, 0, None), *[_NativeRow(1, 0, 0, 1, name) for name in names])
-        if not lib.nodus_headless_set_module_rows(graph._handle, index, rows, 1 + len(names)):
-            raise RuntimeError(f"the link rows of {link_id} could not be placed")
-        if not lib.nodus_headless_set_module_stack_contract(graph._handle, index, 1):
-            raise RuntimeError("the link table's stack contract was refused")
-        fifo = _NativeFifoConfig(8, 4, 0, graph.abstract_tensor_type_id, 2, 16, 0)     # one tensor handle a token, lossless
-        lib.nodus_headless_declare_input_port_ex(graph._handle, f"{link_id}.send".encode("utf-8"), index, 0, ctypes.byref(fifo))
+        # The native composer owns four separate FIFO duties, their ports,
+        # stack loopbacks, and return-to-trash edges.
+        graph.compose_link_tables(link_id, 2 if metrics else 0)
 
     def _build(self, graph, wanted=frozenset()):
         path = os.path.join(self._tmp, "snapshot.nodus.txt")

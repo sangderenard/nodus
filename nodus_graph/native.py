@@ -1350,6 +1350,10 @@ class Graph:
         # The Nodus link rows (research case 98d49cb8520e44d092c5d134c37c3c32) arrived after the cron tool; an older library
         # still serves everything else and refuses only register_link_host/register_link_dialer/link_report, by name.
         lib._link_abi = hasattr(lib, "nodus_headless_register_link_host")
+        lib._link_table_abi = lib._link_abi and hasattr(lib, "nodus_headless_compose_link_tables")
+        if lib._link_table_abi:
+            lib.nodus_headless_compose_link_tables.restype = ctypes.c_int32
+            lib.nodus_headless_compose_link_tables.argtypes = (ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int32)
         if lib._link_abi:
             lib.nodus_headless_register_link_host.restype = ctypes.c_int32
             lib.nodus_headless_register_link_host.argtypes = (
@@ -1391,6 +1395,16 @@ class Graph:
         if not lib._link_abi:
             raise RuntimeError("this nodus_headless library has no link rows (nodus_headless_register_link_host)")
         return lib
+
+    def compose_link_tables(self, tool_id: str, flags: int = 0) -> None:
+        """Bind the native link's separate control/bulk send and receive tables and their ports."""
+        lib = self._link_lib()
+        if not lib._link_table_abi:
+            raise RuntimeError("this nodus_headless library has no link table composer")
+        if type(flags) is not int or flags not in (0, 1, 2, 3):
+            raise ValueError("link table flags must be 0..3")
+        if not lib.nodus_headless_compose_link_tables(self._handle, tool_id.encode("utf-8"), flags):
+            raise RuntimeError(f"native link table composition refused: {tool_id}")
 
     def register_link_host(self, tool_id: str, prefix: str, key: bytes, port: int = 0, maximum_bulk_bytes: int = 0) -> int:
         """Admit <tool_id>.control and <tool_id>.bulk over a 127.0.0.1 link listener; returns the bound port.
