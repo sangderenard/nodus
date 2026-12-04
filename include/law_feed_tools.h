@@ -80,6 +80,7 @@ public:
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
     void execute_stack(ToolStackContext&) override;
+    ToolTensorRole tensor_role() const override { return ToolTensorRole::Borrower; }   // reads its packet, never frees it
 private:
     TensorStateLibraryTool* library_ = nullptr;
     LawFeedSettings settings_;
@@ -107,6 +108,7 @@ public:
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
     void execute_stack(ToolStackContext&) override;
+    ToolTensorRole tensor_role() const override { return ToolTensorRole::Borrower; }   // reads its receipt, never frees it
 private:
     TensorStateLibraryTool* library_ = nullptr;
     LawFeedSettings settings_;

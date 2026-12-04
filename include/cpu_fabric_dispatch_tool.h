@@ -71,6 +71,8 @@ public:
     void tick(double,HostAPI&) override {}
     void render(RenderContext&) override {}
     void execute_stack(ToolStackContext&) override;
+    // It only reads the work token it pops; the table's returns row hands it on to the mint (tool_api.h).
+    ToolTensorRole tensor_role() const override {return ToolTensorRole::Borrower;}
 private:
     TensorStateLibraryTool* library_=nullptr;
     CpuLawSettings settings_;

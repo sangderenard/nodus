@@ -47,8 +47,7 @@ void LawFeedReadTool::execute_stack(ToolStackContext& context) {
         raw_stack_push_abstract_tensor(stack, receipt);
         return;
     }
-    nodus_tensor_destroy(receipt.id);   // consumed
-    context.succeeded = true;
+    context.succeeded = true;   // a Borrower: the receipt goes back through the table's returns row
 }
 }  // namespace nodus::gpu
 
