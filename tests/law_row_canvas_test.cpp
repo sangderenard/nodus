@@ -4,14 +4,15 @@
 //   feed write:  Input(1) | <law>.feed.write | tensor_returns | Output(1)   F64 packet -> the sample input feeds
 //   law:         Input(1) | <law>            | tensor_returns | Output(1)   work token -> `steps` serial steps
 //   feed read:   Input(1) | <law>.feed.read  | tensor_returns | Output(1)   receipt -> F64 [outputs, steps * batch]
-//   canvas mint: Input(24) | tensor_mint x 5, greedy, mixed sizes (one table holds every size):
-//     row 1 F64 [outputs, steps * batch]  blank0 -> feed read.1:blank
-//     row 2 U64 [4] work token            blank0 -> feed write.1:blank
-//     row 3 F64 [sample inputs, steps * batch]  blank0 -> canvas port "blanks" (out)
-//     row 4 U64 [9] receipt               blank0 -> law.1:blank
-//     row 5 no size: the trash for sizes no row keeps
+//   mint bin: tensor_mint x 5, greedy, mixed sizes (one table holds every size), pushed by the Plugin-menu operator
+//   and cloned by the clone operator; the run uses the clone:
+//     row 0 F64 [outputs, steps * batch]  blank0 -> feed read.1:blank
+//     row 1 U64 [4] work token            blank0 -> feed write.1:blank
+//     row 2 F64 [sample inputs, steps * batch]  blank0 -> canvas port "blanks" (out)
+//     row 3 U64 [9] receipt               blank0 -> law.1:blank
+//     row 4 no size: the trash for sizes no row keeps
 //   edges: feed write -> law -> feed read (lossless tensor FIFOs); ports "samples" (in), "outputs" (out);
-//          every return enters at canvas mint.1:returned: the three tables' returns rows and canvas port "spent" (in).
+//          every return enters at the clone's row 0 "returned": the three tables' returns rows and canvas port "spent" (in).
 //
 // Every tensor of the run is a mint blank (tensor_mint.cpp, owner 2026-11-19; mint_blank.h): the three law rows are
 // Borrowers and take their outputs from their "blank" ports; what they pop goes back through their table's returns
@@ -212,34 +213,53 @@ int main(int argc, char** argv) {
     };
     const int w = table("feed write", 0, write.id), l = table("law", 480, law.id), r = table("feed read", 960, read.id);
     if (w < 0 || l < 0 || r < 0) return fail("tables");
-    // One table of greedy mints (tensor_mint.cpp, owner 2026-12-04), sizes mixed in no particular order:
-    //   Input(24) | mint: output | mint: token | mint: sample | mint: receipt | mint: no size (the trash)
-    // Each mint row takes the six numbers on top on its first tick, so row 1 is sized by Input ports 18-23, row 2 by
-    // 12-17, row 3 by 6-11 and row 4 by 0-5. Every return enters at row 1; each row keeps its size and passes the rest.
-    const int mint = [&] {
+    // One table of greedy mints (tensor_mint.cpp, owner 2026-12-04), sizes mixed in no particular order, built and
+    // expanded only through the canvas operators (nodus_headless_push_plugin_row, nodus_headless_module_action):
+    //   tensor_mint: output | token | sample | receipt | no size (the trash)
+    // Each row's size is its saved state, set as a size class's default parameters would be. The table is then cloned
+    // (parallel expansion: the clone carries its rows' states) and the run uses the clone; every return enters at its
+    // row 0.
+    const int template_mint = [&] {
         GP_CanvasModuleDesc desc{};
         desc.x = 0; desc.y = 400; desc.w = 420; desc.h = 480;
-        std::snprintf(desc.label, sizeof(desc.label), "%s", "canvas mint");
+        std::snprintf(desc.label, sizeof(desc.label), "%s", "mint bin");
         const int idx = nodus_headless_add_module(graph, &desc);
-        GP_CanvasModuleRowDesc rows[] = {{0, 0, 24, 0, nullptr}, {1, 0, 0, 1, mint_id}, {1, 0, 0, 1, mint_id},
-                                         {1, 0, 0, 1, mint_id}, {1, 0, 0, 1, mint_id}, {1, 0, 0, 1, mint_id}};
-        if (idx < 0 || !nodus_headless_set_module_rows(graph, idx, rows, 6) ||
+        GP_CanvasModuleRowDesc rows[] = {{1, 0, 0, 1, mint_id}};
+        if (idx < 0 || !nodus_headless_set_module_rows(graph, idx, rows, 1) ||
             !nodus_headless_set_module_stack_contract(graph, idx, 1)) return -1;
+        for (int k = 0; k < 4; ++k)
+            if (nodus_headless_push_plugin_row(graph, idx, mint_id) != k + 1) return -1;
         return idx;
     }();
-    if (mint < 0) return fail("mint table");
-    constexpr int kOutputRow = 1, kTokenRow = 2, kSampleRow = 3, kReceiptRow = 4;
-    const float sizes[24] = {
-        float(NODUS_DTYPE_U64), 9, 0, 0, 0, 8,                                          // row 4: receipt U64[9]
-        float(NODUS_DTYPE_F64), float(sample_inputs.size()), float(per_packet), 0, 0, 8, // row 3: sample packet
-        float(NODUS_DTYPE_U64), 4, 0, 0, 0, 8,                                          // row 2: token U64[4]
-        float(NODUS_DTYPE_F64), float(outputs.size()), float(per_packet), 0, 0, 8};      // row 1: output packet
-    NodusHeadlessFifoConfig scalar{4, 4, 1, -1, 2, 0, 0};
-    for (int k = 0; k < 24; ++k) {
-        const std::string port = "mint size " + std::to_string(k);
-        if (!nodus_headless_declare_input_port_ex(graph, port.c_str(), mint, k, &scalar)) return fail("mint ports");
-        nodus_headless_push_token(graph, port.c_str(), &sizes[k], sizeof(float));
+    if (template_mint < 0) return fail("mint table through the canvas operators");
+    constexpr int kOutputRow = 0, kTokenRow = 1, kSampleRow = 2, kReceiptRow = 3;
+    auto mint_state = [](int dtype, std::uint64_t d0, std::uint64_t d1) {   // tensor_mint.cpp "MNT1" v1
+        std::vector<std::uint8_t> b(8 + 8 + 32 + 8);
+        const std::uint32_t head[2] = {0x31544E4Du, 1};
+        const std::int32_t kind[2] = {dtype, d1 ? 2 : 1};
+        const std::uint64_t shape[4] = {d0, d1, 0, 0}, depth = 8;
+        std::memcpy(b.data(), head, 8); std::memcpy(b.data() + 8, kind, 8);
+        std::memcpy(b.data() + 16, shape, 32); std::memcpy(b.data() + 48, &depth, 8);
+        return b;
+    };
+    const std::pair<int, std::vector<std::uint8_t>> classes[4] = {
+        {kOutputRow, mint_state(NODUS_DTYPE_F64, outputs.size(), per_packet)},
+        {kTokenRow, mint_state(NODUS_DTYPE_U64, 4, 0)},
+        {kSampleRow, mint_state(NODUS_DTYPE_F64, sample_inputs.size(), per_packet)},
+        {kReceiptRow, mint_state(NODUS_DTYPE_U64, 9, 0)}};
+    for (const auto& [row, state] : classes)
+        if (!nodus_headless_set_row_state(graph, template_mint, row, state.data(), state.size())) return fail("mint size");
+    const int mint = nodus_headless_module_action(graph, template_mint, GP_CANVAS_ACTION_MODULE_CLONE);
+    if (mint < 0 || mint == template_mint) return fail("clone through the canvas operator");
+    for (const auto& [row, state] : classes) {   // the clone carries the sizes
+        std::vector<std::uint8_t> got(state.size() + 16);
+        std::size_t size = 0;
+        if (!nodus_headless_get_row_state(graph, mint, row, got.data(), got.size(), &size) || size != state.size() ||
+            std::memcmp(got.data(), state.data(), size) != 0) return fail("the clone did not carry a mint's size");
     }
+    std::printf("mint bin: 4 of its 5 rows pushed by the Plugin-menu operator, cloned by the clone operator (table %d -> %d)\n",
+                template_mint, mint);
+    const std::string M = "#" + std::to_string(mint);
     const int tensor_type = nodus_headless_abstract_tensor_type_id();
     NodusHeadlessFifoConfig lossless{8, 4, 0, tensor_type, 2, 16, 0};
     auto edge = [&](int a, int b) {   // contact 1 is a table's output, contact 0 its input
@@ -263,11 +283,11 @@ int main(int argc, char** argv) {
         return idx;
     };
     for (const char* t : {"feed write", "law", "feed read"})
-        if (pair(std::string(t) + ".2:returns > canvas mint.1:returned", returns) < 0) return fail("returns port pair");
+        if (pair(std::string(t) + ".2:returns > " + M + ".0:returned", returns) < 0) return fail("returns port pair");
     std::vector<int> blank_edges;   // drained by this host at the end: blanks lent and never taken
     for (const auto& [row, borrower] : {std::pair{kTokenRow, "feed write"}, std::pair{kReceiptRow, "law"},
                                         std::pair{kOutputRow, "feed read"}}) {
-        const int idx = pair("canvas mint." + std::to_string(row) + ":blank0 > " + borrower + ".1:blank", lossless);
+        const int idx = pair(M + "." + std::to_string(row) + ":blank0 > " + borrower + ".1:blank", lossless);
         if (idx < 0) return fail("blank port pair");
         blank_edges.push_back(idx);
     }
@@ -286,7 +306,7 @@ int main(int argc, char** argv) {
         if (idx < 0 || !nodus_headless_configure_edge_fifo(graph, idx, &lossless)) return fail("blanks port");
         GP_CanvasEdgeDesc back{};
         back.a_module = root; back.a_contact_idx = spent;
-        back.b_module = mint; back.b_contact_idx = kRowPortBase + 1 * kRowPortStride + 0;
+        back.b_module = mint; back.b_contact_idx = kRowPortBase + 0 * kRowPortStride + 0;
         const int bidx = nodus_headless_add_edge(graph, &back, 0);
         if (bidx < 0 || !nodus_headless_configure_edge_fifo(graph, bidx, &returns)) return fail("spent outputs port");
     }

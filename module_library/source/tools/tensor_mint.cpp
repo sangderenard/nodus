@@ -43,6 +43,7 @@
 namespace {
 
 constexpr int32_t kBlankPorts = 8;
+constexpr uint32_t kMintMagic = 0x31544E4D;   // "MNT1"
 constexpr const char* kBlankNames[kBlankPorts] = {"blank0", "blank1", "blank2", "blank3",
                                                    "blank4", "blank5", "blank6", "blank7"};
 
@@ -83,6 +84,30 @@ public:
     }
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
+    // Saved state: the row's size (magic "MNT1", version 1: dtype, rank, four dims, depth), not its stock. A table cloned
+    // by the parallel-expansion hook (gp_canvas_module_action) carries its mints' sizes this way.
+    bool serialize(OutputArchive& out) const override {
+        const uint32_t head[2] = {kMintMagic, 1};
+        const int32_t kind[2] = {dtype_, rank_};
+        const uint64_t depth = depth_;
+        return out.write(head, sizeof(head)) && out.write(kind, sizeof(kind)) &&
+               out.write(shape_.data(), sizeof(uint64_t) * shape_.size()) && out.write(&depth, sizeof(depth));
+    }
+    bool deserialize(InputArchive& in) override {
+        uint32_t head[2] = {};
+        int32_t kind[2] = {};
+        std::array<uint64_t, 4> shape{};
+        uint64_t depth = 0;
+        if (!in.read(head, sizeof(head)) || head[0] != kMintMagic || head[1] != 1 || !in.read(kind, sizeof(kind)) ||
+            !in.read(shape.data(), sizeof(uint64_t) * shape.size()) || !in.read(&depth, sizeof(depth)) ||
+            kind[1] < 0 || kind[1] > 4 || depth == 0)
+            return false;
+        dtype_ = kind[0];
+        rank_ = kind[1];
+        shape_ = shape;
+        depth_ = static_cast<size_t>(depth);
+        return true;
+    }
     int32_t port_count() const override { return 1; }
     ToolPortSpec port_spec(int32_t idx) const override {
         if (idx == 0) return ToolPortSpec{ToolPortKind::Argument, 6};

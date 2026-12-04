@@ -401,6 +401,13 @@ int gp_canvas_port_publish(GP_CanvasContext* ctx, const char* name, const void* 
 // 1 when the port's edge carries AbstractTensor handles, 0 raw tokens, -1 no such port or edge.
 int gp_canvas_port_carries_tensors(GP_CanvasContext* ctx, const char* name);
 int gp_canvas_resolve_port_pair(GP_CanvasContext* ctx, const char* pair, GP_CanvasEdgeDesc* out_desc, char* error, int error_capacity);
+// Canvas operators (owner, 2026-12-04): code acts on a table through the handlers the UI's buttons run, so live
+// optimization and a person at the canvas take one path. module_action focuses the table and dispatches a root action;
+// it returns the focused table afterwards (for a clone, the new one), or -1. A clone carries its rows' saved state.
+// push_plugin_row is the Plugin menu's action: one more row of that plugin on the table; it returns the row, or -1.
+#define GP_CANVAS_ACTION_MODULE_CLONE 2073
+int gp_canvas_module_action(GP_CanvasContext* ctx, int module_idx, int action_id);
+int gp_canvas_module_push_plugin_row(GP_CanvasContext* ctx, int module_idx, const char* plugin_id);
 int gp_canvas_apply_port_pair(GP_CanvasContext* ctx, const char* pair, char* error, int error_capacity);
 
 // Set the module's supported input/output type lists. Each type id is an int.

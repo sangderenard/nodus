@@ -263,6 +263,12 @@ NODUS_HEADLESS_API int32_t nodus_headless_add_edge(NodusHeadlessGraph* g, const 
 // A port pair "<table>.<row>:<port> > <table>.<row>:<port>" (gp_canvas_resolve_port_pair), applied as the move: the
 // edge between two ports the rows declare, bound as nodus_headless_add_edge binds it. Edge index, or -1 (error says why).
 NODUS_HEADLESS_API int32_t nodus_headless_apply_port_pair(NodusHeadlessGraph* g, const char* pair, char* error, int32_t error_capacity);
+// Canvas operators (canvas_abi.h gp_canvas_module_action): the UI's own handlers, called by code. module_action focuses
+// the table and dispatches a root action (GP_CANVAS_ACTION_MODULE_CLONE 2073: a clone carrying its rows' saved state);
+// it returns the focused table afterwards, or -1. push_plugin_row adds one row of that plugin (the Plugin menu's
+// action); it returns the row, or -1.
+NODUS_HEADLESS_API int32_t nodus_headless_module_action(NodusHeadlessGraph* g, int32_t module_idx, int32_t action_id);
+NODUS_HEADLESS_API int32_t nodus_headless_push_plugin_row(NodusHeadlessGraph* g, int32_t module_idx, const char* plugin_id);
 // Drive the same canvas UI handlers used by the GUI, on the graph's owning
 // thread. Mouse kinds: 0 click, 1 down, 2 up, 3 move, 4 scroll.
 NODUS_HEADLESS_API int32_t nodus_headless_ui_viewport(NodusHeadlessGraph* g, int32_t width, int32_t height);

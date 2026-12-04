@@ -1156,6 +1156,17 @@ extern "C" int32_t nodus_headless_add_edge(NodusHeadlessGraph* g, const GP_Canva
     return attach_edge_binding(g, *desc, canvas_edge_idx);
 }
 
+// The canvas operators (gp_canvas_module_action, gp_canvas_module_push_plugin_row): the UI's handlers, on this graph.
+extern "C" int32_t nodus_headless_module_action(NodusHeadlessGraph* g, int32_t module_idx, int32_t action_id) {
+    if (!g || !g->ctx) return -1;
+    return gp_canvas_module_action(g->ctx, module_idx, action_id);
+}
+
+extern "C" int32_t nodus_headless_push_plugin_row(NodusHeadlessGraph* g, int32_t module_idx, const char* plugin_id) {
+    if (!g || !g->ctx) return -1;
+    return gp_canvas_module_push_plugin_row(g->ctx, module_idx, plugin_id);
+}
+
 // A port pair applied as the move (gp_canvas_resolve_port_pair), then added and bound as nodus_headless_add_edge is.
 extern "C" int32_t nodus_headless_apply_port_pair(NodusHeadlessGraph* g, const char* pair, char* error, int32_t error_capacity) {
     if (!g || !g->ctx || !pair) return -1;
