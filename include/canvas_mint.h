@@ -7,8 +7,10 @@
 // set of classes is constant. Each class table runs in stack loopback, and its row 0 is a mint with no size, the gate:
 // it takes the returns that arrive on its "returned" port onto the table's stack, where the sized mints below it take
 // those of their size (greedy), and hands on, on its "passed" port, what is still on the stack a tick later. The gates
-// chain class 0 -> 1 -> ... -> 4; the last gate's "passed" is not connected, so a size no class holds is destroyed
-// there (the place a learning step will listen).
+// chain class 0 -> 1 -> ... -> 4. With a learner (mint_learner.cpp), the last gate hands on to it: a size no class
+// holds makes the learner ask the canvas, through the nested canvas's hook port (canvas_hook.h), to push a mint row
+// of that size onto its class table, then hand the tensors back to the first gate. Without one, the last gate's
+// "passed" is not connected and such a size is destroyed there.
 //
 // A table expands down: a new size is a tensor_mint row pushed onto its class table through the Plugin-menu operator
 // (nodus_headless_push_plugin_row), its size the class's default parameters. Nothing is rewired when it grows. The
@@ -27,6 +29,8 @@ inline constexpr const char* kMintLabel = "canvas mint";
 inline constexpr const char* kClassLabelPrefix = "mint class ";
 inline constexpr const char* kReturnedPort = "returned";
 inline constexpr const char* kSupplyPortPrefix = "supply";
+inline constexpr const char* kLearnerLabel = "mint learner";
+inline constexpr const char* kHookPort = "hooks";
 
 // Size classes by a tensor's byte count, each with its defaults: the depth a mint of that size keeps (deep for small
 // tensors, shallow for large) and the slots of the FIFO a blank stream of that size is lent on.
@@ -84,6 +88,19 @@ inline bool mint_state_is_size(const uint8_t* b, size_t size, int32_t dtype, uin
     for (uint32_t a = 0; a < 4; ++a)
         if (dims[a] != (a < rank ? shape[a] : 0)) return false;
     return true;
+}
+
+// The learner's saved state, "MLN1" v1 (mint_learner.cpp): u32 {magic, version}, i32 the class tables, u32 the mint
+// plugin id's length, the id.
+inline std::vector<uint8_t> learner_state(const int32_t (&tables)[kSizeClassCount], const char* mint_id) {
+    const uint32_t head[2] = {0x314E4C4Du, 1};
+    const uint32_t id_bytes = static_cast<uint32_t>(std::strlen(mint_id));
+    std::vector<uint8_t> b(8 + sizeof(tables) + 4 + id_bytes);
+    std::memcpy(b.data(), head, 8);
+    std::memcpy(b.data() + 8, tables, sizeof(tables));
+    std::memcpy(b.data() + 8 + sizeof(tables), &id_bytes, 4);
+    std::memcpy(b.data() + 12 + sizeof(tables), mint_id, id_bytes);
+    return b;
 }
 
 }  // namespace nodus::canvas_mint

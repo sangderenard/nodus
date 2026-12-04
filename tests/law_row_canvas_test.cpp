@@ -212,8 +212,9 @@ int main(int argc, char** argv) {
     if (w < 0 || l < 0 || r < 0) return fail("tables");
     // The canvas mint (include/canvas_mint.h), made on first use: every blank stream is a supply from it, every return
     // a drain into it. Each size lands in its class table as a tensor_mint row pushed by the Plugin-menu operator.
-    char canvas_row_id[1024] = {};
-    if (!build_row("canvas_row", canvas_row_id)) return fail("build canvas row");
+    char canvas_row_id[1024] = {}, learner_id[1024] = {};
+    if (!build_row("canvas_row", canvas_row_id) || !build_row("mint_learner", learner_id))
+        return fail("build canvas row / mint learner");
     const int tensor_type = nodus_headless_abstract_tensor_type_id();
     NodusHeadlessFifoConfig lossless{8, 4, 0, tensor_type, 2, 16, 0};
     auto edge = [&](int a, int b) {   // contact 1 is a table's output, contact 0 its input
@@ -230,7 +231,7 @@ int main(int argc, char** argv) {
     // Each table's tensor_returns row (row 2, its port "returns") drains into the mint; each law row's "blank" (row 1,
     // port 0) is supplied by it.
     for (const int t : {w, l, r})
-        if (nodus_headless_canvas_mint_drain(graph, canvas_row_id, mint_id, t, row_contact(2, 0)) < 0)
+        if (nodus_headless_canvas_mint_drain(graph, canvas_row_id, mint_id, learner_id, t, row_contact(2, 0)) < 0)
             return fail("drain a returns row into the canvas mint");
     std::vector<int> blank_edges;   // drained by this host at the end: blanks lent and never taken
     struct Supply { int table; int dtype; std::uint32_t rank; std::uint64_t shape[2]; };
@@ -238,7 +239,7 @@ int main(int argc, char** argv) {
                                {l, NODUS_DTYPE_U64, 1, {9, 0}},                                    // receipt
                                {r, NODUS_DTYPE_F64, 2, {outputs.size(), per_packet}}};             // output packet
     for (const auto& s : supplies) {
-        const int idx = nodus_headless_canvas_mint_supply(graph, canvas_row_id, mint_id, s.table, row_contact(1, 0),
+        const int idx = nodus_headless_canvas_mint_supply(graph, canvas_row_id, mint_id, learner_id, s.table, row_contact(1, 0),
                                                           s.dtype, s.rank, s.shape);
         if (idx < 0) return fail("supply a law row from the canvas mint");
         blank_edges.push_back(idx);
@@ -251,14 +252,14 @@ int main(int argc, char** argv) {
     if (blanks < 0 || spent < 0 || root < 0) return fail("canvas ports");
     {
         const std::uint64_t shape[2] = {sample_inputs.size(), per_packet};
-        if (nodus_headless_canvas_mint_supply(graph, canvas_row_id, mint_id, root, blanks, NODUS_DTYPE_F64, 2, shape) < 0)
+        if (nodus_headless_canvas_mint_supply(graph, canvas_row_id, mint_id, learner_id, root, blanks, NODUS_DTYPE_F64, 2, shape) < 0)
             return fail("supply the sample blanks");
-        if (nodus_headless_canvas_mint_drain(graph, canvas_row_id, mint_id, root, spent) < 0)
+        if (nodus_headless_canvas_mint_drain(graph, canvas_row_id, mint_id, learner_id, root, spent) < 0)
             return fail("drain the spent outputs");
     }
-    const int mint = nodus_headless_canvas_mint(graph, canvas_row_id, mint_id);
+    const int mint = nodus_headless_canvas_mint(graph, canvas_row_id, mint_id, learner_id);
     NodusHeadlessGraph* mint_canvas = mint >= 0 ? nodus_headless_row_canvas(graph, mint, 0) : nullptr;
-    if (!mint_canvas || nodus_headless_canvas_mint(graph, canvas_row_id, mint_id) != mint) return fail("one canvas mint");
+    if (!mint_canvas || nodus_headless_canvas_mint(graph, canvas_row_id, mint_id, learner_id) != mint) return fail("one canvas mint");
     {
         int sized = 0, classes = 0;
         const std::string prefix = nodus::canvas_mint::kClassLabelPrefix;
@@ -352,6 +353,66 @@ int main(int argc, char** argv) {
                 (unsigned long long)created);
     std::printf("sample packets: %d pushed in %zu distinct mint blanks; output packets: %d read in %zu distinct\n",
                 pushed, used.size(), pulled, outs.size());
+    // The learner: a returned tensor of a size no class holds (F64[3]) reaches it past the last gate; it asks the mint
+    // canvas, through its hook port, for a mint row of that size in class 0, and hands the tensor back to the first
+    // gate, where the new row keeps it.
+    auto class_rows = [&](NodusHeadlessGraph* c, int k, int32_t dtype, std::uint32_t rank, const std::uint64_t* shape) {
+        const int t = [&] {
+            for (int i = 0; i < nodus_headless_get_module_count(c); ++i) {
+                GP_CanvasModuleDesc d{};
+                if (nodus_headless_get_module_desc(c, i, &d) &&
+                    std::string(d.label) == std::string(nodus::canvas_mint::kClassLabelPrefix) + std::to_string(k))
+                    return i;
+            }
+            return -1;
+        }();
+        int n = 0;
+        for (int row = 0; t >= 0 && row < nodus_headless_get_module_row_count(c, t); ++row) {
+            std::uint8_t state[nodus::canvas_mint::kMintStateBytes + 8] = {};
+            std::size_t size = 0;
+            if (nodus_headless_get_row_state(c, t, row, state, sizeof(state), &size) &&
+                nodus::canvas_mint::mint_state_is_size(state, size, dtype, rank, shape)) ++n;
+        }
+        return n;
+    };
+    const std::uint64_t probe_shape[1] = {3};
+    const auto probe = nodus_tensor_create(NODUS_DTYPE_F64, 1, probe_shape);
+    if (!probe || class_rows(mint_canvas, 0, NODUS_DTYPE_F64, 1, probe_shape) != 0) return fail("probe size is new");
+    if (!nodus_headless_canvas_port_publish(graph, "spent", &probe, sizeof(probe))) return fail("return the probe");
+    int learned_at = -1;
+    for (int k = 0; k < 64 && learned_at < 0; ++k) {
+        if (!nodus_headless_step(graph, 1.0 / 60.0)) return fail("step");
+        if (class_rows(mint_canvas, 0, NODUS_DTYPE_F64, 1, probe_shape) == 1) learned_at = k + 1;
+    }
+    for (int k = 0; k < 8; ++k) if (!nodus_headless_step(graph, 1.0 / 60.0)) return fail("step");
+    NodusTensorDesc probe_desc{};
+    const bool probe_kept = nodus_tensor_describe(probe, &probe_desc) == NODUS_OK;
+    std::printf("mint learner: an F64[3] mint row in class 0 after %d ticks; the probe tensor %s\n", learned_at,
+                probe_kept ? "kept" : "gone");
+    if (learned_at < 0 || class_rows(mint_canvas, 0, NODUS_DTYPE_F64, 1, probe_shape) != 1)
+        return fail("the learner did not push a mint row for the new size");
+    if (!probe_kept) return fail("the probe tensor was destroyed, not kept by its new mint row");
+    // The learned row is the canvas's: a mint table reloaded from the canvas row's saved state has it.
+    {
+        std::size_t bytes = 0;
+        nodus_headless_get_row_state(graph, mint, 0, nullptr, 0, &bytes);
+        std::vector<std::uint8_t> saved(bytes);
+        if (!bytes || !nodus_headless_get_row_state(graph, mint, 0, saved.data(), saved.size(), &bytes))
+            return fail("save the mint canvas");
+        auto* again = nodus_headless_create();
+        GP_CanvasModuleDesc d{};
+        d.w = 420; d.h = 160;
+        std::snprintf(d.label, sizeof(d.label), "%s", nodus::canvas_mint::kMintLabel);
+        const int t = again ? nodus_headless_add_module(again, &d) : -1;
+        const GP_CanvasModuleRowDesc rows[] = {{1, 0, 0, 1, canvas_row_id}};
+        NodusHeadlessGraph* reloaded = t >= 0 && nodus_headless_set_module_rows(again, t, rows, 1) &&
+                                               nodus_headless_set_row_state(again, t, 0, saved.data(), saved.size())
+                                           ? nodus_headless_row_canvas(again, t, 0) : nullptr;
+        const int rows_again = reloaded ? class_rows(reloaded, 0, NODUS_DTYPE_F64, 1, probe_shape) : -1;
+        std::printf("reloaded mint canvas: %d F64[3] mint row(s) in class 0\n", rows_again);
+        if (again) nodus_headless_destroy(again);
+        if (rows_again != 1) return fail("the learned mint row did not survive a save and reload");
+    }
     // The blanks still on the "blanks" edge were lent to this host and never used: it frees them, as an upper layer
     // that stops reading must (a canvas does not free the handles queued on its edges when it is destroyed).
     int unused = held ? 1 : 0;
@@ -380,7 +441,8 @@ int main(int argc, char** argv) {
     using nodus::canvas_mint::kSizeClasses;
     const std::uint64_t sample_depth = kSizeClasses[class_of(8ull * sample_inputs.size() * per_packet)].depth;
     const std::uint64_t stock_bound = kSizeClasses[class_of(8 * 4)].depth + kSizeClasses[class_of(8 * 9)].depth +
-                                      kSizeClasses[class_of(8ull * outputs.size() * per_packet)].depth + sample_depth;
+                                      kSizeClasses[class_of(8ull * outputs.size() * per_packet)].depth + sample_depth +
+                                      1;   // the probe, kept by its learned mint row
     int stock = 0;
     for (const auto id : used) { NodusTensorDesc d{}; if (nodus_tensor_describe(id, &d) == NODUS_OK) ++stock; }
     std::printf("live tensors before the canvas %llu, after it was destroyed %llu (the four mints' stock, at most %llu; "

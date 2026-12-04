@@ -16,6 +16,7 @@
 #include "repo_package.h"
 #include "artifact_importer.h"
 #include "canvas_mint.h"
+#include "canvas_hook.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -1991,6 +1992,80 @@ extern "C" int32_t nodus_headless_get_contract_port_at(
     return 1;
 }
 
+namespace {
+// Canvas hook ports (include/canvas_hook.h): after the tick, every waiting request is run on this canvas with the
+// canvas operators, and its result goes out on the port's result edge (destroyed if that edge refuses it).
+int32_t run_hook_request(NodusHeadlessGraph* g, const nodus::canvas_hook::RequestHead& h, const std::string& text,
+                         const uint8_t* data) {
+    using nodus::canvas_hook::Op;
+    const int32_t modules = nodus_headless_get_module_count(g);
+    if (h.module < 0 || h.module >= modules) return -1;
+    int32_t mode = -1;
+    if (nodus_headless_get_module_exec_mode(g, h.module, &mode) && mode == 3) return -1;   // free-running: not quiescent
+    switch (static_cast<Op>(h.op)) {
+    case Op::PushRow: {
+        const int32_t row = text.empty() ? -1 : nodus_headless_push_plugin_row(g, h.module, text.c_str());
+        if (row >= 0 && h.data_bytes && !nodus_headless_set_row_state(g, h.module, row, data, h.data_bytes)) return -1;
+        return row;
+    }
+    case Op::SetRowState:
+        return nodus_headless_set_row_state(g, h.module, h.row, data, h.data_bytes) ? 1 : -1;
+    case Op::ModuleAction:
+        return nodus_headless_module_action(g, h.module, h.a);
+    case Op::AddEdge: {
+        if (h.a < 0 || h.a >= modules) return -1;
+        GP_CanvasEdgeDesc e{};
+        e.a_module = h.module; e.a_contact_idx = h.row; e.b_module = h.a; e.b_contact_idx = h.b;
+        const int32_t idx = nodus_headless_add_edge(g, &e, 0);
+        if (idx >= 0 && h.data_bytes == sizeof(NodusHeadlessFifoConfig)) {
+            NodusHeadlessFifoConfig fifo{};
+            std::memcpy(&fifo, data, sizeof(fifo));
+            if (!nodus_headless_configure_edge_fifo(g, idx, &fifo)) return -1;
+        }
+        return idx;
+    }
+    }
+    return -1;
+}
+
+void serve_hook_ports(NodusHeadlessGraph* g) {
+    const int32_t ports = gp_canvas_port_count(g->ctx);
+    for (int32_t i = 0; i < ports; ++i) {
+        char name[128] = {};
+        int direction = 0, contact = 0, up = 0;
+        if (!gp_canvas_port_at(g->ctx, i, name, sizeof(name), &direction, &contact, &up) || direction != GP_CANVAS_PORT_HOOK)
+            continue;
+        for (;;) {
+            uint64_t handle = 0;
+            int written = 0;
+            if (!gp_canvas_hook_consume(g->ctx, name, &handle, sizeof(handle), &written) || written != sizeof(handle)) break;
+            nodus::canvas_hook::Result result;
+            NodusTensorDesc d{};
+            if (handle && nodus_tensor_describe(handle, &d) == NODUS_OK && d.dtype == NODUS_DTYPE_U8 && d.rank == 1) {
+                std::vector<uint8_t> bytes(static_cast<size_t>(d.shape[0]));
+                nodus::canvas_hook::RequestHead h;
+                std::string text;
+                const uint8_t* data = nullptr;
+                if (nodus_tensor_read(handle, 0, bytes.data(), bytes.size()) == static_cast<int64_t>(bytes.size()) &&
+                    nodus::canvas_hook::parse(bytes.data(), bytes.size(), h, text, data)) {
+                    result.op = h.op;
+                    result.tag = h.tag;
+                    result.value = run_hook_request(g, h, text, data);
+                    result.status = result.value >= 0 ? 1 : 0;
+                }
+            }
+            if (handle) nodus_tensor_destroy(handle);
+            const uint64_t shape[1] = {sizeof(result)};
+            const uint64_t out = nodus_tensor_create(NODUS_DTYPE_U8, 1, shape);
+            if (!out) continue;
+            if (nodus_tensor_write(out, 0, &result, sizeof(result)) != static_cast<int64_t>(sizeof(result)) ||
+                !gp_canvas_hook_publish(g->ctx, name, &out, sizeof(out)))
+                nodus_tensor_destroy(out);
+        }
+    }
+}
+} // namespace
+
 extern "C" int32_t nodus_headless_step(NodusHeadlessGraph* g, double dt) {
     if (!g || !g->ctx) return 0;
     g->contract_ports.pre_step();
@@ -2000,6 +2075,7 @@ extern "C" int32_t nodus_headless_step(NodusHeadlessGraph* g, double dt) {
     // must be able to pull values produced by this tick when it returns.
     if (rc) rc = gp_canvas_wait_for_thread_manager(g->ctx);
     if (rc) ++g->tick_id;
+    if (rc) serve_hook_ports(g);      // the quiescent boundary: the tick has run, the next has not begun
     g->contract_ports.post_step();
     return rc;
 }
@@ -2117,20 +2193,31 @@ bool mint_canvas_state(std::vector<uint8_t>& state) {
     return true;
 }
 
-// The canvas mint's ordinal of a nested canvas port: its row port on the mint table's row 0.
-int32_t mint_port_ordinal(NodusHeadlessGraph* child, const char* name) {
+// A nested canvas port's ordinal (canvas_port_at), its contact, and its row port on the mint table's row 0: the
+// canvas row's ports are the nested canvas's ports less its hook ports, in declaration order.
+struct MintPort { int32_t ordinal = -1, contact = -1, row_port = -1; };
+MintPort mint_port(NodusHeadlessGraph* child, const char* name) {
+    MintPort out;
     const int32_t n = nodus_headless_canvas_port_count(child);
+    int32_t row_ports = 0;
     for (int32_t i = 0; i < n; ++i) {
         char got[128] = {};
         int32_t direction = 0, contact = 0, up = 0;
-        if (nodus_headless_canvas_port_at(child, i, got, sizeof(got), &direction, &contact, &up) &&
-            std::strcmp(got, name) == 0) return i;
+        if (!nodus_headless_canvas_port_at(child, i, got, sizeof(got), &direction, &contact, &up)) continue;
+        if (std::strcmp(got, name) == 0) {
+            out.ordinal = i;
+            out.contact = contact;
+            out.row_port = direction == GP_CANVAS_PORT_HOOK ? -1 : row_ports;
+            return out;
+        }
+        if (direction != GP_CANVAS_PORT_HOOK) ++row_ports;
     }
-    return -1;
+    return out;
 }
 } // namespace
 
-extern "C" int32_t nodus_headless_canvas_mint(NodusHeadlessGraph* g, const char* canvas_row_id, const char* mint_id) {
+extern "C" int32_t nodus_headless_canvas_mint(NodusHeadlessGraph* g, const char* canvas_row_id, const char* mint_id,
+                                              const char* learner_id) {
     using namespace nodus::canvas_mint;
     if (!g || !g->ctx || !canvas_row_id || !mint_id) return -1;
     int32_t m = module_by_label(g, kMintLabel);
@@ -2149,30 +2236,46 @@ extern "C" int32_t nodus_headless_canvas_mint(NodusHeadlessGraph* g, const char*
     // "returned" -> gate 0, gate k "passed" -> gate k+1 "returned".
     NodusHeadlessGraph* child = nodus_headless_row_canvas(g, m, 0);
     const int32_t root = child ? nodus_headless_canvas_root_module(child) : -1;
-    const int32_t ordinal = child ? mint_port_ordinal(child, kReturnedPort) : -1;
-    char name[128] = {};
-    int32_t direction = 0, returned = -1, up = 0;
-    if (root < 0 || ordinal < 0 ||
-        !nodus_headless_canvas_port_at(child, ordinal, name, sizeof(name), &direction, &returned, &up)) return -1;
+    const MintPort returned = child ? mint_port(child, kReturnedPort) : MintPort{};
+    if (root < 0 || returned.contact < 0) return -1;
     int32_t table[kSizeClassCount] = {}, gate[kSizeClassCount] = {};
     for (int k = 0; k < kSizeClassCount; ++k) {
         table[k] = module_by_label(child, std::string(kClassLabelPrefix) + std::to_string(k));
         gate[k] = table[k] >= 0 ? nodus_headless_push_plugin_row(child, table[k], mint_id) : -1;
         if (gate[k] < 0) return -1;
     }
-    if (mint_edge(child, root, returned, table[0], mint_row_contact(gate[0], 0), kReturnedSlots) < 0) return -1;
+    if (mint_edge(child, root, returned.contact, table[0], mint_row_contact(gate[0], 0), kReturnedSlots) < 0) return -1;
     for (int k = 0; k + 1 < kSizeClassCount; ++k)
         if (mint_edge(child, table[k], mint_row_contact(gate[k], kMintPassedPort), table[k + 1],
                       mint_row_contact(gate[k + 1], 0), kReturnedSlots) < 0) return -1;
+    // The learner (mint_learner.cpp), in a table of its own: the last gate hands on to its "unknown"; its "hooks" end
+    // at the nested canvas's hook port, whose results come back on its "results"; its "passed" goes to the first gate.
+    if (learner_id && *learner_id) {
+        constexpr int32_t kUnknown = 0, kHooks = 1, kResults = 2, kPassed = 3;   // mint_learner.cpp's row ports
+        GP_CanvasModuleDesc ld{};
+        ld.x = kSizeClassCount * 460; ld.y = 0; ld.w = 420; ld.h = 240;
+        std::snprintf(ld.label, sizeof(ld.label), "%s", kLearnerLabel);
+        const int32_t lt = nodus_headless_add_module(child, &ld);
+        const int32_t hook = nodus_headless_declare_canvas_port(child, kHookPort, GP_CANVAS_PORT_HOOK, 0);
+        const int32_t lr = lt >= 0 ? nodus_headless_push_plugin_row(child, lt, learner_id) : -1;
+        const std::vector<uint8_t> ls = learner_state(table, mint_id);
+        if (hook < 0 || lr < 0 || !nodus_headless_set_row_state(child, lt, lr, ls.data(), ls.size()) ||
+            mint_edge(child, table[kSizeClassCount - 1], mint_row_contact(gate[kSizeClassCount - 1], kMintPassedPort), lt,
+                      mint_row_contact(lr, kUnknown), kReturnedSlots) < 0 ||
+            mint_edge(child, lt, mint_row_contact(lr, kHooks), root, hook, kReturnedSlots) < 0 ||
+            mint_edge(child, root, hook, lt, mint_row_contact(lr, kResults), kReturnedSlots) < 0 ||
+            mint_edge(child, lt, mint_row_contact(lr, kPassed), table[0], mint_row_contact(gate[0], 0), kReturnedSlots) < 0)
+            return -1;
+    }
     return nodus_headless_row_canvas(g, m, 0) ? m : -1;
 }
 
 extern "C" int32_t nodus_headless_canvas_mint_supply(NodusHeadlessGraph* g, const char* canvas_row_id,
-                                                     const char* mint_id, int32_t module, int32_t contact,
-                                                     int32_t dtype, uint32_t rank, const uint64_t* shape) {
+                                                     const char* mint_id, const char* learner_id, int32_t module,
+                                                     int32_t contact, int32_t dtype, uint32_t rank, const uint64_t* shape) {
     using namespace nodus::canvas_mint;
     if (rank == 0 || rank > 4 || !shape) return -1;
-    const int32_t m = nodus_headless_canvas_mint(g, canvas_row_id, mint_id);
+    const int32_t m = nodus_headless_canvas_mint(g, canvas_row_id, mint_id, learner_id);
     NodusHeadlessGraph* child = m >= 0 ? nodus_headless_row_canvas(g, m, 0) : nullptr;
     if (!child) return -1;
     uint64_t bytes = nodus_tensor_dtype_size(dtype);
@@ -2199,22 +2302,24 @@ extern "C" int32_t nodus_headless_canvas_mint_supply(NodusHeadlessGraph* g, cons
         port = 1;
     }
     // A nested canvas port for this stream, fed by that blank port; the canvas row takes it up as its next row port.
-    const int32_t ordinal = nodus_headless_canvas_port_count(child);
-    const std::string name = std::string(kSupplyPortPrefix) + std::to_string(ordinal);
+    const std::string name = std::string(kSupplyPortPrefix) + std::to_string(nodus_headless_canvas_port_count(child));
     const int32_t out = nodus_headless_declare_canvas_port(child, name.c_str(), 0, 1);
     const int32_t root = nodus_headless_canvas_root_module(child);
     if (out < 0 || root < 0 || mint_edge(child, bin, mint_row_contact(row, port), root, out, kSizeClasses[k].slots) < 0)
         return -1;
-    if (!nodus_headless_row_canvas(g, m, 0) || mint_port_ordinal(child, name.c_str()) != ordinal) return -1;
-    return mint_edge(g, m, mint_row_contact(0, ordinal), module, contact, kSizeClasses[k].slots);
+    if (!nodus_headless_row_canvas(g, m, 0)) return -1;
+    const MintPort supply = mint_port(child, name.c_str());
+    if (supply.row_port < 0) return -1;
+    return mint_edge(g, m, mint_row_contact(0, supply.row_port), module, contact, kSizeClasses[k].slots);
 }
 
 extern "C" int32_t nodus_headless_canvas_mint_drain(NodusHeadlessGraph* g, const char* canvas_row_id,
-                                                    const char* mint_id, int32_t module, int32_t contact) {
+                                                    const char* mint_id, const char* learner_id, int32_t module,
+                                                    int32_t contact) {
     using namespace nodus::canvas_mint;
-    const int32_t m = nodus_headless_canvas_mint(g, canvas_row_id, mint_id);
+    const int32_t m = nodus_headless_canvas_mint(g, canvas_row_id, mint_id, learner_id);
     NodusHeadlessGraph* child = m >= 0 ? nodus_headless_row_canvas(g, m, 0) : nullptr;
-    const int32_t ordinal = child ? mint_port_ordinal(child, kReturnedPort) : -1;
-    if (ordinal < 0) return -1;
-    return mint_edge(g, module, contact, m, mint_row_contact(0, ordinal), kReturnedSlots);
+    const MintPort returned = child ? mint_port(child, kReturnedPort) : MintPort{};
+    if (returned.row_port < 0) return -1;
+    return mint_edge(g, module, contact, m, mint_row_contact(0, returned.row_port), kReturnedSlots);
 }

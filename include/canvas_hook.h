@@ -1,0 +1,83 @@
+#pragma once
+// Canvas hook ports (canvas_abi.h GP_CANVAS_PORT_HOOK): a row asks its own canvas to run the canvas operators -- the
+// UI's handlers (add a plugin row, set a row's saved state, a table action such as clone, draw an edge) -- by
+// publishing a request on an edge that ends at the canvas's hook port. After each tick, at the quiescent boundary, the
+// host (nodus_headless_step) takes every waiting request, runs it on that canvas, and puts one result per request on
+// the edge that starts at the hook port. Owner, 2026-12-04: the dynamic canvas operators are hooks tied into the UI
+// actions live optimization performs; the canvas mint's learner is their first user (canvas_mint.h).
+//
+// Requests and results ride tensor edges as U8 tensors (the token is the handle). The host destroys a request once
+// read; the reader of a result destroys it. A request's table must step on the canvas's tick: a table that free-runs
+// on its own worker (exec mode 3) is refused, since it is not quiescent between ticks.
+//
+// Request "NHK1" v1, little endian:
+//   u32 magic, u32 version, u32 op, u32 text_bytes, u64 tag, i32 module, i32 row, i32 a, i32 b, u32 data_bytes,
+//   u32 reserved, then text_bytes of text, then data_bytes of data.
+// Result "NHR1": u32 magic, u32 op, u64 tag, i32 status (1 done, 0 refused), i32 value.
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace nodus::canvas_hook {
+
+inline constexpr uint32_t kRequestMagic = 0x314B484Eu;   // "NHK1"
+inline constexpr uint32_t kResultMagic = 0x3152484Eu;    // "NHR1"
+inline constexpr uint32_t kVersion = 1;
+
+enum class Op : uint32_t {
+    PushRow = 1,       // module; text = plugin id; data = the new row's saved state (optional). value = the new row.
+    SetRowState = 2,   // module, row; data = the saved state. value = 1.
+    ModuleAction = 3,  // module, a = the action (GP_CANVAS_ACTION_*, e.g. MODULE_CLONE 2073). value = the focused table.
+    AddEdge = 4,       // module = a_module, row = a_contact, a = b_module, b = b_contact; data = a NodusHeadlessFifoConfig
+                       // (optional). value = the edge's index.
+};
+
+struct RequestHead {
+    uint32_t magic = kRequestMagic;
+    uint32_t version = kVersion;
+    uint32_t op = 0;
+    uint32_t text_bytes = 0;
+    uint64_t tag = 0;
+    int32_t module = -1, row = -1, a = -1, b = -1;
+    uint32_t data_bytes = 0;
+    uint32_t reserved = 0;
+};
+static_assert(sizeof(RequestHead) == 48, "NHK1 head is 48 bytes");
+
+struct Result {
+    uint32_t magic = kResultMagic;
+    uint32_t op = 0;
+    uint64_t tag = 0;
+    int32_t status = 0;
+    int32_t value = -1;
+};
+static_assert(sizeof(Result) == 24, "NHR1 is 24 bytes");
+
+inline std::vector<uint8_t> request(Op op, uint64_t tag, int32_t module, int32_t row, int32_t a, int32_t b,
+                                    const std::string& text, const void* data, size_t data_bytes) {
+    RequestHead h;
+    h.op = static_cast<uint32_t>(op);
+    h.tag = tag;
+    h.module = module; h.row = row; h.a = a; h.b = b;
+    h.text_bytes = static_cast<uint32_t>(text.size());
+    h.data_bytes = static_cast<uint32_t>(data_bytes);
+    std::vector<uint8_t> out(sizeof(h) + text.size() + data_bytes);
+    std::memcpy(out.data(), &h, sizeof(h));
+    if (!text.empty()) std::memcpy(out.data() + sizeof(h), text.data(), text.size());
+    if (data_bytes) std::memcpy(out.data() + sizeof(h) + text.size(), data, data_bytes);
+    return out;
+}
+
+// The request's head, text and data, or false when it is not a whole NHK1 v1 request.
+inline bool parse(const uint8_t* bytes, size_t size, RequestHead& h, std::string& text, const uint8_t*& data) {
+    if (size < sizeof(RequestHead)) return false;
+    std::memcpy(&h, bytes, sizeof(h));
+    if (h.magic != kRequestMagic || h.version != kVersion) return false;
+    if (static_cast<uint64_t>(h.text_bytes) + h.data_bytes != size - sizeof(h)) return false;
+    text.assign(reinterpret_cast<const char*>(bytes + sizeof(h)), h.text_bytes);
+    data = bytes + sizeof(h) + h.text_bytes;
+    return true;
+}
+
+}  // namespace nodus::canvas_hook
