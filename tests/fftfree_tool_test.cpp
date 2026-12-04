@@ -85,7 +85,7 @@ int main(int argc,char** argv){
     std::array<std::uint64_t,FftFreeTool::kConfigWords> config{};
     config[0]=1;config[1]=8;config[2]=1;config[3]=1;
     config[5]=1;config[6]=2;config[16]=2;
-    config[17]=8;config[18]=8;config[19]=1;
+    config[17]=8;config[18]=8;
     config[20]=1;config[23]=1;
     std::array<std::uint64_t,FftFreeTool::kWorkWords> work{};
     work[0]=1;work[1]=card;work[2]=101;

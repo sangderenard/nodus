@@ -91,7 +91,7 @@ public:
         const uint64_t n = c.fft_size;
         config[0] = 1; config[1] = n; config[2] = 1; config[3] = 2;
         config[5] = 1; config[6] = 2; config[16] = 2;
-        config[17] = n; config[18] = n; config[19] = 1;
+        config[17] = n; config[18] = n;
         config[20] = 1; config[23] = 1;
         // fftfree's optional vectored crash hook is process-global and cannot
         // outlive a dynamically loaded row DLL in this long-running host.

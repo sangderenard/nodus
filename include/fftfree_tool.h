@@ -13,9 +13,10 @@ class ToolRegistry;
 
 namespace nodus::gpu {
 
-// The configuration words mirror fft_cffi.hpp::fft_init_full_v2 arguments.
+// The configuration words mirror fft_cffi.hpp::fft_init_full_v3 arguments.
 // Enum-valued controls are passed to fftfree, not reinterpreted by Nodus.
 // Word 0 is schema version 1; words 8..15 are a mixed-radix pattern.
+// Word 19 is reserved and must be 0: it held stft_mode, which fftfree removed.
 // Floating window parameters in words 32,33,35,36 use the low 32-bit IEEE
 // float representation. Word 39 requests fftfree's experimental backup path.
 // All other words are integer arguments in the order documented below.
@@ -57,7 +58,7 @@ private:
     bool cached_valid_=false;
     using Init=void* (*)(std::size_t,int,int,int,int,int,const int*,
         std::size_t,int,int,int,int,int,int,int,int,int,int,int,int,int,int,
-        int,int,float,float,int,float,float,int,int);
+        int,float,float,int,float,float,int,int);
     using ExecuteReal=std::size_t (*)(void*,const float*,std::size_t,
         float*,float*,float*,int,int,std::size_t);
     using ExecuteComplex=std::size_t (*)(void*,const float*,const float*,

@@ -123,7 +123,7 @@ void FftFreeTool::initialize(const ToolInitContext& ctx){
     if(module_||dll_.empty())return;
     module_=platform_library_open(dll_.c_str());
     if(!module_)return;
-    init_=reinterpret_cast<Init>(symbol(module_,"fft_init_full_v2"));
+    init_=reinterpret_cast<Init>(symbol(module_,"fft_init_full_v3"));
     execute_real_=reinterpret_cast<ExecuteReal>(symbol(module_,"fft_execute_batched"));
     execute_complex_=reinterpret_cast<ExecuteComplex>(symbol(module_,"fft_execute_complex_batched"));
     plan_size_=reinterpret_cast<decltype(plan_size_)>(symbol(module_,"fft_ctx_size"));
@@ -175,7 +175,7 @@ void FftFreeTool::execute_stack(ToolStackContext& context){
            std::isfinite(float_word(c[35]))&&
            std::isfinite(float_word(c[36]))&&
            c[2]>=1&&c[2]<=64&&c[3]>=1&&c[3]<=65536&&
-           c[17]<=n&&c[18]<=n&&c[19]<=2&&c[39]<=1 &&
+           c[17]<=n&&c[18]<=n&&c[19]==0&&c[39]<=1 &&
            w[8]<=std::numeric_limits<std::size_t>::max()/n){
             std::lock_guard<std::mutex> lock(mutex_);
             if(module_&&init_&&execute_real_&&execute_complex_){
@@ -191,7 +191,7 @@ void FftFreeTool::execute_stack(ToolStackContext& context){
                         static_cast<int>(c[6]),c[7]?pattern:nullptr,
                         static_cast<std::size_t>(c[7]),
                         static_cast<int>(c[16]),static_cast<int>(c[17]),
-                        static_cast<int>(c[18]),static_cast<int>(c[19]),
+                        static_cast<int>(c[18]),// word 19 is reserved (was stft_mode)
                         static_cast<int>(c[20]),static_cast<int>(c[21]),
                         static_cast<int>(c[22]),static_cast<int>(c[23]),
                         static_cast<int>(c[24]),static_cast<int>(c[25]),

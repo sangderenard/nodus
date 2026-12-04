@@ -14,10 +14,14 @@ outliving the library it borrows from.
 The configuration is U64[40]. Word 0 is schema version 1. Words 1–7 are FFT
 size, threads, lanes, inverse, kernel, radix, and radix-pattern length.
 Words 8–15 contain up to eight radix-pattern entries. Words 16–31 match
-`fft_init_full_v2` from fftfree in this order: padding, window size, hop,
-STFT mode, transform, reduce magnitude, store polar, half spectrum, outer
-parallel, inner parallel, inner threads, save crash logs, silent crash
-reports, apply windows, overlap-add, analysis-window kind. Words 32 and 33
+`fft_init_full_v3` from fftfree in this order: padding, window size, hop,
+(word 19 reserved, must be 0), transform, reduce magnitude, store polar, half
+spectrum, outer parallel, inner parallel, inner threads, save crash logs,
+silent crash reports, apply windows, overlap-add, analysis-window kind.
+Word 19 held `stft_mode` until fftfree removed that argument (`564448b`);
+the export was then renamed `fft_init_full_v3`, and the row looks up only
+that name, so a DLL with the old argument list is refused at load instead of
+receiving every argument after hop one position late. Words 32 and 33
 are analysis-window float parameters (IEEE F32 bits in the low word).
 Word 34 is synthesis-window kind; 35 and 36 are its two F32 parameters.
 Words 37 and 38 are window normalization and COLA mode. Word 39 is the

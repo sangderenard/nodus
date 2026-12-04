@@ -326,7 +326,7 @@ int test(int argc, char** argv) {
             w.puts.push_back({b, tensor1<float>(NODUS_DTYPE_F32, input)});
             for (uint64_t a = b + 1; a <= b + 3; ++a) w.puts.push_back({a, tensor1<float>(NODUS_DTYPE_F32, std::vector<float>(5, 0.f))});
             std::vector<uint64_t> wk(10, 0); wk[0] = 1; wk[1] = kCard; wk[2] = b; wk[4] = b + 1; wk[5] = b + 2; wk[6] = b + 3; wk[7] = 8; wk[8] = 1; wk[9] = 7001 + uint64_t(k);
-            std::vector<uint64_t> cfg(40, 0); cfg[0] = 1; cfg[1] = 8; cfg[2] = 1; cfg[3] = 1; cfg[5] = 1; cfg[6] = 2; cfg[16] = 2; cfg[17] = 8; cfg[18] = 8; cfg[19] = 1; cfg[20] = 1; cfg[23] = 1;
+            std::vector<uint64_t> cfg(40, 0); cfg[0] = 1; cfg[1] = 8; cfg[2] = 1; cfg[3] = 1; cfg[5] = 1; cfg[6] = 2; cfg[16] = 2; cfg[17] = 8; cfg[18] = 8; cfg[20] = 1; cfg[23] = 1;
             w.inputs = {tensor1<uint64_t>(NODUS_DTYPE_U64, wk), tensor1<uint64_t>(NODUS_DTYPE_U64, cfg)}; w.outputs = {b + 1, b + 2, b + 3}; add(DefFftfree, w);
         }
         auto bits = [](double v) { uint64_t u; std::memcpy(&u, &v, 8); return u; };
