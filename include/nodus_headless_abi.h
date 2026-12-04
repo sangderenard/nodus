@@ -453,6 +453,22 @@ NODUS_HEADLESS_API int32_t nodus_headless_get_row_state(NodusHeadlessGraph* g, i
                                                         uint8_t* out, size_t capacity, size_t* out_size);
 NODUS_HEADLESS_API int32_t nodus_headless_set_row_state(NodusHeadlessGraph* g, int32_t module_idx, int32_t row,
                                                         const uint8_t* bytes, size_t size);
+// The canvas mint (include/canvas_mint.h; owner 2026-12-04): every canvas's multisize tensor mint, made on first use.
+// The ids are the canvas row's and tensor_mint's plugin ids, already registered. canvas_mint returns its table ("canvas
+// mint"), making it the first time. supply lends blanks of exactly one size: in that size's class table it finds the
+// mint row of the size (or pushes one, sized by the class defaults) and a blank port of it not yet lent, declares a
+// nested canvas port "supply<n>" fed by it, and draws the edge from the mint table's row port to (module, contact).
+// drain draws the edge from (module, contact) to the mint's "returned" port, which takes any size. Both return the
+// edge's index, or -1. At a quiescent boundary.
+NODUS_HEADLESS_API int32_t nodus_headless_canvas_mint(NodusHeadlessGraph* g, const char* canvas_row_id, const char* mint_id);
+NODUS_HEADLESS_API int32_t nodus_headless_canvas_mint_supply(NodusHeadlessGraph* g, const char* canvas_row_id,
+                                                             const char* mint_id, int32_t module, int32_t contact,
+                                                             int32_t dtype, uint32_t rank, const uint64_t* shape);
+NODUS_HEADLESS_API int32_t nodus_headless_canvas_mint_drain(NodusHeadlessGraph* g, const char* canvas_row_id,
+                                                            const char* mint_id, int32_t module, int32_t contact);
+// The canvas a row holds (a canvas row's; gp_canvas_row_nested_canvas), owned by the row, or null. At a quiescent
+// boundary; call again after changing it, and the row takes up the canvas ports declared since.
+NODUS_HEADLESS_API NodusHeadlessGraph* nodus_headless_row_canvas(NodusHeadlessGraph* g, int32_t module_idx, int32_t row);
 NODUS_HEADLESS_API int32_t nodus_headless_canvas_port_at(NodusHeadlessGraph* g, int32_t ordinal, char* out_name,
                                                           int32_t out_name_capacity, int32_t* out_direction,
                                                           int32_t* out_contact, int32_t* out_up);

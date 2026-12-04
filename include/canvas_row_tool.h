@@ -69,6 +69,10 @@ public:
 
     // The canvas it holds (null until a saved canvas is given to it).
     NodusHeadlessGraph* canvas() const { return canvas_; }
+    // ITool::nested_canvas: a host canvas; canvas ports declared on it since are appended to the row's ports, in
+    // declaration order, up to 63. A row with a publish interval does not grow: its "state" port follows the canvas
+    // ports, and growing would move it under its edge. A replica holds another node's canvas: null.
+    void* nested_canvas() override;
 
 private:
     struct Port {

@@ -60,3 +60,12 @@ extern "C" int gp_canvas_row_state_set(GP_CanvasContext* ctx_, int module_idx, i
     MemoryInputArchive in(state);
     try { return insts[static_cast<size_t>(row)]->deserialize(in) ? 1 : 0; } catch (...) { return 0; }
 }
+
+extern "C" void* gp_canvas_row_nested_canvas(GP_CanvasContext* ctx_, int module_idx, int row) {
+    auto* c = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!c || module_idx < 0 || row < 0 || module_idx >= static_cast<int>(c->module_plugin_instances.size()))
+        return nullptr;
+    auto& insts = c->module_plugin_instances[static_cast<size_t>(module_idx)];
+    if (row >= static_cast<int>(insts.size()) || !insts[static_cast<size_t>(row)]) return nullptr;
+    return insts[static_cast<size_t>(row)]->nested_canvas();
+}

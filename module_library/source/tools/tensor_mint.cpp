@@ -27,6 +27,12 @@
 //   returns: a sized row keeps those of its size and leaves the others on the stack, oldest at the bottom, under any
 //     size information it left; a row with no size is a plain trash, as before (owner, 2026-11-21).
 // So a table of greedy mints ends with a mint row given no size, the trash for sizes no row keeps.
+//
+// A bin's gate (the canvas mint, include/canvas_mint.h): a mint row with no size whose port "passed" is connected is
+// no trash. Its table is in stack loopback, so what the rows below it left on the stack last tick is still there: the
+// gate hands that on, on "passed", to the next bin (what "passed" refuses stays for the next tick), then takes the
+// returns waiting on "returned" and pushes them for the rows below it. New sizes are rows pushed below; nothing is
+// rewired as a bin grows down.
 #include "tool_api.h"
 #include "value_types.h"
 #include "common/tensors/abstraction/abstract_tensor_handle.h"
@@ -44,6 +50,7 @@ namespace {
 
 constexpr int32_t kBlankPorts = 8;
 constexpr uint32_t kMintMagic = 0x31544E4D;   // "MNT1"
+constexpr int32_t kPassedPort = 1 + kBlankPorts;   // after "returned" and blank0..blank7
 constexpr const char* kBlankNames[kBlankPorts] = {"blank0", "blank1", "blank2", "blank3",
                                                    "blank4", "blank5", "blank6", "blank7"};
 
@@ -113,13 +120,14 @@ public:
         if (idx == 0) return ToolPortSpec{ToolPortKind::Argument, 6};
         return ToolPortSpec{};
     }
-    int32_t row_port_count() const override { return 1 + kBlankPorts; }
+    int32_t row_port_count() const override { return 2 + kBlankPorts; }
     ToolRowPort row_port(int32_t idx) const override {
         if (idx == 0) return ToolRowPort{ToolPortKind::Argument, 0.0f, 0.5f, "returned", 8};
         if (idx >= 1 && idx <= kBlankPorts) {
             const float x = 0.30f + 0.70f * static_cast<float>(idx - 1) / static_cast<float>(kBlankPorts - 1);
             return ToolRowPort{ToolPortKind::Return, x, 1.0f, kBlankNames[idx - 1], 8};
         }
+        if (idx == kPassedPort) return ToolRowPort{ToolPortKind::Return, 1.0f, 0.5f, "passed", 8};
         return ToolRowPort{};
     }
     void execute_stack(ToolStackContext& ctx) override {
@@ -155,6 +163,34 @@ public:
         }
         if (p[5] > 0.0) depth_ = static_cast<size_t>(std::llround(p[5]));
         const bool sized = dtype_ > 0 && rank_ > 0;
+
+        // A bin's gate: hand last tick's leftovers on, then put this tick's returns on the stack for the rows below.
+        const ToolRowPortAccess* rp = ctx.row_ports;
+        if (!sized && rp && rp->connected && rp->connected(rp->host, kPassedPort)) {
+            std::vector<uint64_t> left;
+            for (;;) {
+                nodus::tensors::AbstractTensorHandle h{};
+                ValueTypeId tid = kInvalidValueTypeId;
+                if (!raw_stack_peek_type(frame, tid) || tid != ValueTypeRegistry::global().builtin(VT_ABSTRACT_TENSOR)) break;
+                if (!raw_stack_pop_abstract_tensor(frame, h)) break;
+                left.push_back(h.id);
+            }
+            std::vector<uint64_t> kept_back;
+            for (auto it = left.rbegin(); it != left.rend(); ++it)   // oldest first
+                if (*it && !(rp->publish && rp->publish(rp->host, kPassedPort, &*it, sizeof(uint64_t))))
+                    kept_back.push_back(*it);
+            for (uint64_t id : kept_back)
+                if (!raw_stack_push_abstract_tensor(frame, {id})) nodus_tensor_destroy(id);
+            if (rp->consume) {
+                for (;;) {
+                    uint64_t id = 0;
+                    size_t written = 0;
+                    if (!rp->consume(rp->host, 0, &id, sizeof(id), &written) || written != sizeof(id)) break;
+                    if (id && !raw_stack_push_abstract_tensor(frame, {id})) nodus_tensor_destroy(id);
+                }
+            }
+            return;
+        }
 
         // Returns: from under the parameters and from the "returned" port. Kept if this row's size; another size is
         // left for the next row when this row has a size, and trashed when it has none.

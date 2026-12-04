@@ -4,19 +4,15 @@
 //   feed write:  Input(1) | <law>.feed.write | tensor_returns | Output(1)   F64 packet -> the sample input feeds
 //   law:         Input(1) | <law>            | tensor_returns | Output(1)   work token -> `steps` serial steps
 //   feed read:   Input(1) | <law>.feed.read  | tensor_returns | Output(1)   receipt -> F64 [outputs, steps * batch]
-//   mint bin: tensor_mint x 5, greedy, mixed sizes (one table holds every size), pushed by the Plugin-menu operator
-//   and cloned by the clone operator; the run uses the clone:
-//     row 0 F64 [outputs, steps * batch]  blank0 -> feed read.1:blank
-//     row 1 U64 [4] work token            blank0 -> feed write.1:blank
-//     row 2 F64 [sample inputs, steps * batch]  blank0 -> canvas port "blanks" (out)
-//     row 3 U64 [9] receipt               blank0 -> law.1:blank
-//     row 4 no size: the trash for sizes no row keeps
+//   canvas mint (include/canvas_mint.h): made on first use; each blank stream is a supply from it, by size:
+//     U64 [4] work token -> feed write.1:blank      U64 [9] receipt -> law.1:blank
+//     F64 [outputs, steps * batch] -> feed read.1:blank      F64 [sample inputs, steps * batch] -> canvas port "blanks"
 //   edges: feed write -> law -> feed read (lossless tensor FIFOs); ports "samples" (in), "outputs" (out);
-//          every return enters at the clone's row 0 "returned": the three tables' returns rows and canvas port "spent" (in).
+//          every return drains into the canvas mint's "returned": the three tables' returns rows and canvas port "spent".
 //
 // Every tensor of the run is a mint blank (tensor_mint.cpp, owner 2026-11-19; mint_blank.h): the three law rows are
 // Borrowers and take their outputs from their "blank" ports; what they pop goes back through their table's returns
-// row to the mint table, where the row of its size keeps it, zeroes it and lends it again. This host, the canvas's upper layer, takes sample
+// row to the canvas mint, where the row of its size keeps it, zeroes it and lends it again. This host, the canvas's upper layer, takes sample
 // blanks from "blanks", copies a packet of samples into each and pushes it on "samples"; it reads each output packet
 // and hands it back on "spent". The law's state lives in the library between packets. Every output is
 // compared with an expected stream; once the mints are primed the run must allocate fewer tensors than it has packets,
@@ -28,6 +24,7 @@
 //   inputs.f64    float64, [sample input][sample][lane] in manifest order
 //   expected.f64  float64, [output][sample][lane] in manifest order
 #include "kernel_library_session.h"
+#include "canvas_mint.h"
 #include "nodus_headless_abi.h"
 #include "value_types.h"
 
@@ -192,8 +189,8 @@ int main(int argc, char** argv) {
     auto* graph = nodus_headless_create();
     if (!graph) return fail("nodus_headless_create");
     if (!nodus_headless_set_scheduler_mode(graph, 1)) return fail("scheduler");
-    // The mint table's return path (tool_api.h ToolTensorRole): the three rows are Borrowers, so each table gets a
-    // tensor_returns row, whose "returns" port feeds the mint table's "returned" port.
+    // The mint's return path (tool_api.h ToolTensorRole): the three rows are Borrowers, so each table gets a
+    // tensor_returns row, whose "returns" port drains into the canvas mint's "returned" port.
     char mint_id[1024] = {}, returns_id[1024] = {};
     auto build_row = [&](const char* name, char* id) {
         const std::string source = library_root + "/source/tools/" + name + ".cpp";
@@ -213,53 +210,10 @@ int main(int argc, char** argv) {
     };
     const int w = table("feed write", 0, write.id), l = table("law", 480, law.id), r = table("feed read", 960, read.id);
     if (w < 0 || l < 0 || r < 0) return fail("tables");
-    // One table of greedy mints (tensor_mint.cpp, owner 2026-12-04), sizes mixed in no particular order, built and
-    // expanded only through the canvas operators (nodus_headless_push_plugin_row, nodus_headless_module_action):
-    //   tensor_mint: output | token | sample | receipt | no size (the trash)
-    // Each row's size is its saved state, set as a size class's default parameters would be. The table is then cloned
-    // (parallel expansion: the clone carries its rows' states) and the run uses the clone; every return enters at its
-    // row 0.
-    const int template_mint = [&] {
-        GP_CanvasModuleDesc desc{};
-        desc.x = 0; desc.y = 400; desc.w = 420; desc.h = 480;
-        std::snprintf(desc.label, sizeof(desc.label), "%s", "mint bin");
-        const int idx = nodus_headless_add_module(graph, &desc);
-        GP_CanvasModuleRowDesc rows[] = {{1, 0, 0, 1, mint_id}};
-        if (idx < 0 || !nodus_headless_set_module_rows(graph, idx, rows, 1) ||
-            !nodus_headless_set_module_stack_contract(graph, idx, 1)) return -1;
-        for (int k = 0; k < 4; ++k)
-            if (nodus_headless_push_plugin_row(graph, idx, mint_id) != k + 1) return -1;
-        return idx;
-    }();
-    if (template_mint < 0) return fail("mint table through the canvas operators");
-    constexpr int kOutputRow = 0, kTokenRow = 1, kSampleRow = 2, kReceiptRow = 3;
-    auto mint_state = [](int dtype, std::uint64_t d0, std::uint64_t d1) {   // tensor_mint.cpp "MNT1" v1
-        std::vector<std::uint8_t> b(8 + 8 + 32 + 8);
-        const std::uint32_t head[2] = {0x31544E4Du, 1};
-        const std::int32_t kind[2] = {dtype, d1 ? 2 : 1};
-        const std::uint64_t shape[4] = {d0, d1, 0, 0}, depth = 8;
-        std::memcpy(b.data(), head, 8); std::memcpy(b.data() + 8, kind, 8);
-        std::memcpy(b.data() + 16, shape, 32); std::memcpy(b.data() + 48, &depth, 8);
-        return b;
-    };
-    const std::pair<int, std::vector<std::uint8_t>> classes[4] = {
-        {kOutputRow, mint_state(NODUS_DTYPE_F64, outputs.size(), per_packet)},
-        {kTokenRow, mint_state(NODUS_DTYPE_U64, 4, 0)},
-        {kSampleRow, mint_state(NODUS_DTYPE_F64, sample_inputs.size(), per_packet)},
-        {kReceiptRow, mint_state(NODUS_DTYPE_U64, 9, 0)}};
-    for (const auto& [row, state] : classes)
-        if (!nodus_headless_set_row_state(graph, template_mint, row, state.data(), state.size())) return fail("mint size");
-    const int mint = nodus_headless_module_action(graph, template_mint, GP_CANVAS_ACTION_MODULE_CLONE);
-    if (mint < 0 || mint == template_mint) return fail("clone through the canvas operator");
-    for (const auto& [row, state] : classes) {   // the clone carries the sizes
-        std::vector<std::uint8_t> got(state.size() + 16);
-        std::size_t size = 0;
-        if (!nodus_headless_get_row_state(graph, mint, row, got.data(), got.size(), &size) || size != state.size() ||
-            std::memcmp(got.data(), state.data(), size) != 0) return fail("the clone did not carry a mint's size");
-    }
-    std::printf("mint bin: 4 of its 5 rows pushed by the Plugin-menu operator, cloned by the clone operator (table %d -> %d)\n",
-                template_mint, mint);
-    const std::string M = "#" + std::to_string(mint);
+    // The canvas mint (include/canvas_mint.h), made on first use: every blank stream is a supply from it, every return
+    // a drain into it. Each size lands in its class table as a tensor_mint row pushed by the Plugin-menu operator.
+    char canvas_row_id[1024] = {};
+    if (!build_row("canvas_row", canvas_row_id)) return fail("build canvas row");
     const int tensor_type = nodus_headless_abstract_tensor_type_id();
     NodusHeadlessFifoConfig lossless{8, 4, 0, tensor_type, 2, 16, 0};
     auto edge = [&](int a, int b) {   // contact 1 is a table's output, contact 0 its input
@@ -271,44 +225,61 @@ int main(int argc, char** argv) {
     if (!edge(w, l) || !edge(l, r)) return fail("edges");
     if (!nodus_headless_declare_input_port_ex(graph, "samples", w, 0, &lossless)) return fail("samples port");
     if (!nodus_headless_declare_output_port_ex(graph, "outputs", r, 1, &lossless, 1)) return fail("outputs port");
-    NodusHeadlessFifoConfig returns = lossless;
-    returns.slots = 16;   // a whole tick of a table's returns
-    auto pair = [&](const std::string& text, const NodusHeadlessFifoConfig& fifo) {
-        char error[512] = {};
-        const int idx = nodus_headless_apply_port_pair(graph, text.c_str(), error, sizeof(error));
-        if (idx < 0 || !nodus_headless_configure_edge_fifo(graph, idx, &fifo)) {
-            std::printf("port pair %s: %s\n", text.c_str(), error);
-            return -1;
-        }
-        return idx;
-    };
-    for (const char* t : {"feed write", "law", "feed read"})
-        if (pair(std::string(t) + ".2:returns > " + M + ".0:returned", returns) < 0) return fail("returns port pair");
+    constexpr int kRowPortBase = 20000, kRowPortStride = 64;   // canvas_abi.h GP_CANVAS_ROW_PORT_*
+    auto row_contact = [](int row, int port) { return kRowPortBase + row * kRowPortStride + port; };
+    // Each table's tensor_returns row (row 2, its port "returns") drains into the mint; each law row's "blank" (row 1,
+    // port 0) is supplied by it.
+    for (const int t : {w, l, r})
+        if (nodus_headless_canvas_mint_drain(graph, canvas_row_id, mint_id, t, row_contact(2, 0)) < 0)
+            return fail("drain a returns row into the canvas mint");
     std::vector<int> blank_edges;   // drained by this host at the end: blanks lent and never taken
-    for (const auto& [row, borrower] : {std::pair{kTokenRow, "feed write"}, std::pair{kReceiptRow, "law"},
-                                        std::pair{kOutputRow, "feed read"}}) {
-        const int idx = pair(M + "." + std::to_string(row) + ":blank0 > " + borrower + ".1:blank", lossless);
-        if (idx < 0) return fail("blank port pair");
+    struct Supply { int table; int dtype; std::uint32_t rank; std::uint64_t shape[2]; };
+    const Supply supplies[] = {{w, NODUS_DTYPE_U64, 1, {4, 0}},                                    // work token
+                               {l, NODUS_DTYPE_U64, 1, {9, 0}},                                    // receipt
+                               {r, NODUS_DTYPE_F64, 2, {outputs.size(), per_packet}}};             // output packet
+    for (const auto& s : supplies) {
+        const int idx = nodus_headless_canvas_mint_supply(graph, canvas_row_id, mint_id, s.table, row_contact(1, 0),
+                                                          s.dtype, s.rank, s.shape);
+        if (idx < 0) return fail("supply a law row from the canvas mint");
         blank_edges.push_back(idx);
     }
-    // This host's two canvas ports: the sample blanks come out on "blanks" (the sample row's port 1, "blank0"); the
-    // output packets it has read go back on "spent" to the mint table's row 1 (its port 0, "returned").
-    constexpr int kRowPortBase = 20000, kRowPortStride = 64;   // canvas_abi.h GP_CANVAS_ROW_PORT_*
+    // This host's two canvas ports: the sample blanks come out on "blanks", supplied by the mint; the output packets
+    // it has read go back on "spent", drained into it.
     const int blanks = nodus_headless_declare_canvas_port(graph, "blanks", 0, 1);
     const int spent = nodus_headless_declare_canvas_port(graph, "spent", 1, 1);
     const int root = nodus_headless_canvas_root_module(graph);
     if (blanks < 0 || spent < 0 || root < 0) return fail("canvas ports");
     {
-        GP_CanvasEdgeDesc e{};
-        e.a_module = mint; e.a_contact_idx = kRowPortBase + kSampleRow * kRowPortStride + 1;
-        e.b_module = root; e.b_contact_idx = blanks;
-        const int idx = nodus_headless_add_edge(graph, &e, 0);
-        if (idx < 0 || !nodus_headless_configure_edge_fifo(graph, idx, &lossless)) return fail("blanks port");
-        GP_CanvasEdgeDesc back{};
-        back.a_module = root; back.a_contact_idx = spent;
-        back.b_module = mint; back.b_contact_idx = kRowPortBase + 0 * kRowPortStride + 0;
-        const int bidx = nodus_headless_add_edge(graph, &back, 0);
-        if (bidx < 0 || !nodus_headless_configure_edge_fifo(graph, bidx, &returns)) return fail("spent outputs port");
+        const std::uint64_t shape[2] = {sample_inputs.size(), per_packet};
+        if (nodus_headless_canvas_mint_supply(graph, canvas_row_id, mint_id, root, blanks, NODUS_DTYPE_F64, 2, shape) < 0)
+            return fail("supply the sample blanks");
+        if (nodus_headless_canvas_mint_drain(graph, canvas_row_id, mint_id, root, spent) < 0)
+            return fail("drain the spent outputs");
+    }
+    const int mint = nodus_headless_canvas_mint(graph, canvas_row_id, mint_id);
+    NodusHeadlessGraph* mint_canvas = mint >= 0 ? nodus_headless_row_canvas(graph, mint, 0) : nullptr;
+    if (!mint_canvas || nodus_headless_canvas_mint(graph, canvas_row_id, mint_id) != mint) return fail("one canvas mint");
+    {
+        int sized = 0, classes = 0;
+        const std::string prefix = nodus::canvas_mint::kClassLabelPrefix;
+        for (int t = 0; t < nodus_headless_get_module_count(mint_canvas); ++t) {
+            GP_CanvasModuleDesc d{};
+            if (!nodus_headless_get_module_desc(mint_canvas, t, &d) || std::string(d.label).rfind(prefix, 0) != 0) continue;
+            ++classes;
+            for (int row = 0; row < nodus_headless_get_module_row_count(mint_canvas, t); ++row) {
+                std::uint8_t state[nodus::canvas_mint::kMintStateBytes + 8] = {};
+                std::size_t size = 0;
+                std::int32_t dtype = 0;
+                if (nodus_headless_get_row_state(mint_canvas, t, row, state, sizeof(state), &size) &&
+                    size == nodus::canvas_mint::kMintStateBytes) {
+                    std::memcpy(&dtype, state + 8, sizeof(dtype));
+                    if (dtype > 0) ++sized;   // a gate has no size
+                }
+            }
+        }
+        std::printf("canvas mint: table %d, %d sized mint rows across %d class tables, %d nested canvas ports\n", mint,
+                    sized, classes, nodus_headless_canvas_port_count(mint_canvas));
+        if (classes != nodus::canvas_mint::kSizeClassCount || sized != 4) return fail("the canvas mint's class tables");
     }
 
     // Live tensors: the arena's leases. Every tensor of the run is a mint blank and goes back to its mint.
@@ -403,13 +374,20 @@ int main(int argc, char** argv) {
     std::printf("unused blanks freed at the end %d; output packets not returned %d\n", unused, unreturned);
     nodus_headless_destroy(graph);
     const auto end = live();
-    // What may outlive the canvas is the mints' stock: blanks each zeroed and keeps (at most its depth, 8), freed when
-    // its row is unregistered. A handle lost per packet would show as more than that, and as allocations in the run.
+    // What may outlive the canvas is the mints' stock: blanks each zeroed and keeps (at most its class's depth), freed
+    // when its row is unregistered. A handle lost per packet would show as more than that, and as allocations in the run.
+    using nodus::canvas_mint::class_of;
+    using nodus::canvas_mint::kSizeClasses;
+    const std::uint64_t sample_depth = kSizeClasses[class_of(8ull * sample_inputs.size() * per_packet)].depth;
+    const std::uint64_t stock_bound = kSizeClasses[class_of(8 * 4)].depth + kSizeClasses[class_of(8 * 9)].depth +
+                                      kSizeClasses[class_of(8ull * outputs.size() * per_packet)].depth + sample_depth;
     int stock = 0;
     for (const auto id : used) { NodusTensorDesc d{}; if (nodus_tensor_describe(id, &d) == NODUS_OK) ++stock; }
-    std::printf("live tensors before the canvas %llu, after it was destroyed %llu (the four mints' stock; the sample "
-                "mint's %d)\n", (unsigned long long)start.active_leases, (unsigned long long)end.active_leases, stock);
-    if (end.active_leases - start.active_leases > 4 * 8 || stock > 8) return fail("tensor handles leaked");
+    std::printf("live tensors before the canvas %llu, after it was destroyed %llu (the four mints' stock, at most %llu; "
+                "the sample mint's %d)\n",(unsigned long long)start.active_leases, (unsigned long long)end.active_leases,
+                (unsigned long long)stock_bound, stock);
+    if (end.active_leases - start.active_leases > stock_bound || static_cast<std::uint64_t>(stock) > sample_depth)
+        return fail("tensor handles leaked");
     if (created >= static_cast<std::uint64_t>(packets)) return fail("the run creates tensors per packet");
     std::printf("packets pushed %d pulled %d of %d (%u samples x %llu lanes each)\n", pushed, pulled, packets, steps,
                 static_cast<unsigned long long>(m.batch));

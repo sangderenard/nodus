@@ -145,6 +145,9 @@ struct ToolRowPortAccess {
     // 1 when the edge at this (output) port can take `count` more tokens without dropping; 0 otherwise or no edge.
     // Trailing: hosts that do not fill it leave it null.
     int32_t (*can_publish)(void* host, int32_t port, int32_t count) = nullptr;
+    // 1 when an edge starts at this (output) port, full or not; 0 when none does. Trailing, as can_publish: a mint row
+    // with no size is a bin's gate when its "passed" port is connected, and a plain trash when not (tensor_mint.cpp).
+    int32_t (*connected)(void* host, int32_t port) = nullptr;
 };
 
 enum class ToolTensorRole : uint8_t { Owner = 0, Borrower = 1, Returns = 2 };
@@ -390,6 +393,12 @@ struct ITool {
     //              A handle a Borrower row pops that no stack entry still names is used up: the host records it.
     //   Returns  : the row hands the table's used-up handles on (ToolStackContext::returns) to the mint table.
     virtual ToolTensorRole tensor_role() const { return ToolTensorRole::Owner; }
+
+    // The canvas this row holds (a canvas row's NodusHeadlessGraph*), or null. Appended after tensor_role so the order
+    // above is unchanged. Called by the host at a quiescent boundary (as row state is set): the caller may change the
+    // nested canvas -- add tables, rows, edges, canvas ports -- and calls again afterwards, and the row takes up any
+    // canvas port declared since (appended to its row ports, never reordered).
+    virtual void* nested_canvas() { return nullptr; }
 };
 
 #if defined(_WIN32)
