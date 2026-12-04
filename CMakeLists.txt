@@ -442,6 +442,10 @@ add_library(nodus_tensor_core SHARED
   # generic_object: one C++ shell type any foreign class becomes, filled from
   # a transportable schema -- no per-class codegen, no SSA class table.
   src/generic_object.cpp
+  # The tool registry: one per process, like the tensor singletons above. A host that links canvas_tables_static and
+  # a nodus_headless.dll it loads (a canvas row's nested canvas) must find the same plugin rows; with a copy in each
+  # image, rows registered on one side were unknown to the other.
+  src/tool_registry.cpp
 )
 target_include_directories(nodus_tensor_core PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}"

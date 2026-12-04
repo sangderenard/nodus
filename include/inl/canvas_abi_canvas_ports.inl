@@ -31,7 +31,7 @@ extern "C" int gp_canvas_root_module_of(GP_CanvasContext* ctx_) {
 extern "C" int gp_canvas_declare_port(GP_CanvasContext* ctx_, const char* name, int direction, int up) {
     auto* c = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
     if (!c || !canvas_port_name_ok(name)) return -1;
-    if (direction != GP_CANVAS_PORT_OUT && direction != GP_CANVAS_PORT_IN) return -1;
+    if (direction != GP_CANVAS_PORT_OUT && direction != GP_CANVAS_PORT_IN && direction != GP_CANVAS_PORT_HOOK) return -1;
     const int existing = canvas_port_index(c, name);
     if (existing >= 0) {
         auto& p = c->canvas_ports[static_cast<size_t>(existing)];
@@ -69,15 +69,16 @@ extern "C" int gp_canvas_port_at(GP_CanvasContext* ctx_, int ordinal, char* out_
     return 1;
 }
 
-// The root-table FIFO of the canvas edge that ends at (OUT) or starts at (IN) this port, by the canonical composed
-// pair canvas edge creation stores it under (canvas_abi_table_step.inl, root-table edge resolution).
-static bool canvas_port_edge(GP_CanvasContextImpl* c, const GP_CanvasContextImpl::CanvasPortDecl& p,
-                             GP_TableContext** out_table, int32_t* out_edge_idx, uint64_t* out_key) {
+// The root-table FIFO of a canvas edge that ends at (OUT) or starts at (IN) this port, by the canonical composed
+// pair canvas edge creation stores it under (canvas_abi_table_step.inl, root-table edge resolution). `ending` picks
+// which end (a HOOK port has both); `skip` passes over that many such edges first.
+static bool canvas_port_edge_at(GP_CanvasContextImpl* c, const GP_CanvasContextImpl::CanvasPortDecl& p, bool ending,
+                                int skip, GP_TableContext** out_table, int32_t* out_edge_idx, uint64_t* out_key) {
     const int root_mod = gp_canvas_root_module_of(reinterpret_cast<GP_CanvasContext*>(c));
     GP_TableContext* root = canvas_ensure_root_table(c);
     if (root_mod < 0 || !root) return false;
     for (const auto& e : c->edges) {
-        const bool here = p.direction == GP_CANVAS_PORT_OUT
+        const bool here = ending
             ? (e.desc.b_module == root_mod && e.desc.b_contact_idx == p.contact)
             : (e.desc.a_module == root_mod && e.desc.a_contact_idx == p.contact);
         if (!here) continue;
@@ -87,12 +88,18 @@ static bool canvas_port_edge(GP_CanvasContextImpl* c, const GP_CanvasContextImpl
                             (static_cast<uint64_t>(static_cast<uint32_t>(e.desc.b_contact_idx)) << 16);
         int32_t idx = -1;
         if (!gp_table_edge_index_for_pair(root, ka, kb, &idx) || idx < 0) continue;
+        if (skip-- > 0) continue;
         *out_table = root;
         *out_edge_idx = idx;
-        *out_key = p.direction == GP_CANVAS_PORT_OUT ? kb : ka;   // the port's own end: composed (ROOT, contact)
+        *out_key = ending ? kb : ka;   // the port's own end: composed (ROOT, contact)
         return true;
     }
     return false;
+}
+
+static bool canvas_port_edge(GP_CanvasContextImpl* c, const GP_CanvasContextImpl::CanvasPortDecl& p,
+                             GP_TableContext** out_table, int32_t* out_edge_idx, uint64_t* out_key) {
+    return canvas_port_edge_at(c, p, p.direction != GP_CANVAS_PORT_IN, 0, out_table, out_edge_idx, out_key);
 }
 
 extern "C" int gp_canvas_port_consume(GP_CanvasContext* ctx_, const char* name, void* out_bytes, int capacity,
@@ -141,6 +148,45 @@ extern "C" int gp_canvas_port_publish(GP_CanvasContext* ctx_, const char* name, 
     uint64_t key = 0;
     if (!canvas_port_edge(c, p, &table, &edge_idx, &key)) return 0;
     if (!gp_table_edge_can_publish(table, edge_idx, 1)) return 0;   // lossless: full means refused, never dropped
+    int32_t dropped = 0;
+    return gp_table_edge_publish(table, edge_idx, key, bytes, len, &dropped) ? 1 : 0;
+}
+
+// HOOK ports (canvas_abi.h GP_CANVAS_PORT_HOOK): requests from every edge that ends at the port, in edge order; results
+// onto the edge that starts at it.
+extern "C" int gp_canvas_hook_consume(GP_CanvasContext* ctx_, const char* name, void* out_bytes, int capacity,
+                                      int* out_written) {
+    if (out_written) *out_written = 0;
+    auto* c = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    const int i = canvas_port_index(c, name);
+    if (i < 0 || !out_bytes || capacity <= 0) return 0;
+    const auto& p = c->canvas_ports[static_cast<size_t>(i)];
+    if (p.direction != GP_CANVAS_PORT_HOOK) return 0;
+    GP_TableContext* table = nullptr;
+    int32_t edge_idx = -1;
+    uint64_t key = 0;
+    for (int skip = 0; canvas_port_edge_at(c, p, true, skip, &table, &edge_idx, &key); ++skip) {
+        gp_table_edge_subscribe_ex(table, edge_idx, key, /*start_at_head=*/1);
+        int32_t got = 0;
+        if (gp_table_edge_consume(table, edge_idx, key, out_bytes, capacity, &got) && got > 0) {
+            if (out_written) *out_written = got;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+extern "C" int gp_canvas_hook_publish(GP_CanvasContext* ctx_, const char* name, const void* bytes, int len) {
+    auto* c = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    const int i = canvas_port_index(c, name);
+    if (i < 0 || !bytes || len <= 0) return 0;
+    const auto& p = c->canvas_ports[static_cast<size_t>(i)];
+    if (p.direction != GP_CANVAS_PORT_HOOK) return 0;
+    GP_TableContext* table = nullptr;
+    int32_t edge_idx = -1;
+    uint64_t key = 0;
+    if (!canvas_port_edge_at(c, p, false, 0, &table, &edge_idx, &key)) return 0;
+    if (!gp_table_edge_can_publish(table, edge_idx, 1)) return 0;
     int32_t dropped = 0;
     return gp_table_edge_publish(table, edge_idx, key, bytes, len, &dropped) ? 1 : 0;
 }

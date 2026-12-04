@@ -382,6 +382,10 @@ int gp_canvas_add_edge_with_type(GP_CanvasContext* ctx, const GP_CanvasEdgeDesc*
 #define GP_CANVAS_PORT_MAX 256
 #define GP_CANVAS_PORT_OUT 0
 #define GP_CANVAS_PORT_IN 1
+// HOOK: the canvas is the port's reader and writer (include/canvas_hook.h). Edges inside the canvas END at it carrying
+// operator requests, and the edge that STARTS at it carries their results. The host serves it after each tick, at the
+// quiescent boundary, with the canvas operators (the UI's own handlers). A row wired to it can change this canvas.
+#define GP_CANVAS_PORT_HOOK 2
 // The contact of the port (>= GP_CANVAS_PORT_CONTACT_BASE), or -1. Declaring an existing name again updates `up` and
 // returns its contact; a different direction for an existing name is refused. Names: 1-63 bytes, no whitespace.
 int gp_canvas_declare_port(GP_CanvasContext* ctx, const char* name, int direction, int up);
@@ -403,6 +407,10 @@ int gp_canvas_port_consume(GP_CanvasContext* ctx, const char* name, void* out_by
 int gp_canvas_port_publish(GP_CanvasContext* ctx, const char* name, const void* bytes, int len);
 // 1 when the port's edge carries AbstractTensor handles, 0 raw tokens, -1 no such port or edge.
 int gp_canvas_port_carries_tensors(GP_CanvasContext* ctx, const char* name);
+// HOOK port: take the next request from any edge that ends at it (1 and *out_written > 0 when one was taken), and write
+// one result onto the edge that starts at it (1 when accepted; 0 when full or unconnected).
+int gp_canvas_hook_consume(GP_CanvasContext* ctx, const char* name, void* out_bytes, int capacity, int* out_written);
+int gp_canvas_hook_publish(GP_CanvasContext* ctx, const char* name, const void* bytes, int len);
 int gp_canvas_resolve_port_pair(GP_CanvasContext* ctx, const char* pair, GP_CanvasEdgeDesc* out_desc, char* error, int error_capacity);
 // Canvas operators (owner, 2026-12-04): code acts on a table through the handlers the UI's buttons run, so live
 // optimization and a person at the canvas take one path. module_action focuses the table and dispatches a root action;

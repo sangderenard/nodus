@@ -228,6 +228,7 @@ bool CanvasRow::adopt(const std::vector<uint8_t>& snap) {
             char name[128] = {};
             int32_t direction = 0, contact = 0, up = 0;
             if (!nodus_headless_canvas_port_at(graph, i, name, sizeof(name), &direction, &contact, &up)) continue;
+            if (direction == 2) continue;       // GP_CANVAS_PORT_HOOK: the canvas's own, served by its host; no row port
             Port p;
             p.name = name;
             p.into_canvas = direction == 1;     // GP_CANVAS_PORT_IN
@@ -239,6 +240,7 @@ bool CanvasRow::adopt(const std::vector<uint8_t>& snap) {
     release();
     canvas_ = graph;
     ports_ = std::move(ports);
+    ports_seen_ = role_ == CanvasRowRole::Host ? nodus_headless_canvas_port_count(graph) : 0;
     held_snapshot_ = snap;
     return true;
 }
@@ -247,10 +249,11 @@ void* CanvasRow::nested_canvas() {
     if (role_ != CanvasRowRole::Host || !canvas_) return nullptr;
     if (publish_every_) return canvas_;     // "state" follows the canvas ports: they stay as adopted
     const int32_t n = nodus_headless_canvas_port_count(canvas_);
-    for (int32_t i = static_cast<int32_t>(ports_.size()); i < n && ports_.size() < 63; ++i) {
+    for (; ports_seen_ < n && ports_.size() < 63; ++ports_seen_) {
         char name[128] = {};
         int32_t direction = 0, contact = 0, up = 0;
-        if (!nodus_headless_canvas_port_at(canvas_, i, name, sizeof(name), &direction, &contact, &up)) break;
+        if (!nodus_headless_canvas_port_at(canvas_, ports_seen_, name, sizeof(name), &direction, &contact, &up)) break;
+        if (direction == 2) continue;       // GP_CANVAS_PORT_HOOK: no row port
         Port p;
         p.name = name;
         p.into_canvas = direction == 1;     // GP_CANVAS_PORT_IN

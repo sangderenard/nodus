@@ -441,7 +441,9 @@ NODUS_HEADLESS_API int32_t nodus_headless_publish_output_token(
 NODUS_HEADLESS_API int32_t nodus_headless_pull_token(NodusHeadlessGraph* g, const char* port_name, void* out_bytes, size_t cap, size_t* out_written);
 // Canvas ports (canvas_abi.h GP_CANVAS_PORT_*): the canvas's own boundary, contacts of its ROOT module, saved with the
 // canvas. declare returns the port's ROOT contact (draw an edge to or from (root module, contact)), or -1.
-// direction 0 = OUT (an inside edge ends there; consume reads it), 1 = IN (publish writes it; an inside edge starts there).
+// direction 0 = OUT (an inside edge ends there; consume reads it), 1 = IN (publish writes it; an inside edge starts there),
+// 2 = HOOK (include/canvas_hook.h: requests on the edges that end there, results on the edge that starts there, served by
+// nodus_headless_step after each tick with the canvas operators).
 NODUS_HEADLESS_API int32_t nodus_headless_declare_canvas_port(NodusHeadlessGraph* g, const char* name, int32_t direction,
                                                                int32_t up);
 NODUS_HEADLESS_API int32_t nodus_headless_canvas_root_module(NodusHeadlessGraph* g);
@@ -459,13 +461,18 @@ NODUS_HEADLESS_API int32_t nodus_headless_set_row_state(NodusHeadlessGraph* g, i
 // mint row of the size (or pushes one, sized by the class defaults) and a blank port of it not yet lent, declares a
 // nested canvas port "supply<n>" fed by it, and draws the edge from the mint table's row port to (module, contact).
 // drain draws the edge from (module, contact) to the mint's "returned" port, which takes any size. Both return the
-// edge's index, or -1. At a quiescent boundary.
-NODUS_HEADLESS_API int32_t nodus_headless_canvas_mint(NodusHeadlessGraph* g, const char* canvas_row_id, const char* mint_id);
+// edge's index, or -1. At a quiescent boundary. learner_id (mint_learner's plugin id, or null for none) is used when the
+// mint is made: the learner then takes the sizes no class holds and asks, through the nested canvas's hook port
+// "hooks", for a mint row of each.
+NODUS_HEADLESS_API int32_t nodus_headless_canvas_mint(NodusHeadlessGraph* g, const char* canvas_row_id, const char* mint_id,
+                                                      const char* learner_id);
 NODUS_HEADLESS_API int32_t nodus_headless_canvas_mint_supply(NodusHeadlessGraph* g, const char* canvas_row_id,
-                                                             const char* mint_id, int32_t module, int32_t contact,
-                                                             int32_t dtype, uint32_t rank, const uint64_t* shape);
+                                                             const char* mint_id, const char* learner_id, int32_t module,
+                                                             int32_t contact, int32_t dtype, uint32_t rank,
+                                                             const uint64_t* shape);
 NODUS_HEADLESS_API int32_t nodus_headless_canvas_mint_drain(NodusHeadlessGraph* g, const char* canvas_row_id,
-                                                            const char* mint_id, int32_t module, int32_t contact);
+                                                            const char* mint_id, const char* learner_id, int32_t module,
+                                                            int32_t contact);
 // The canvas a row holds (a canvas row's; gp_canvas_row_nested_canvas), owned by the row, or null. At a quiescent
 // boundary; call again after changing it, and the row takes up the canvas ports declared since.
 NODUS_HEADLESS_API NodusHeadlessGraph* nodus_headless_row_canvas(NodusHeadlessGraph* g, int32_t module_idx, int32_t row);

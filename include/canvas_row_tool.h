@@ -70,7 +70,7 @@ public:
     // The canvas it holds (null until a saved canvas is given to it).
     NodusHeadlessGraph* canvas() const { return canvas_; }
     // ITool::nested_canvas: a host canvas; canvas ports declared on it since are appended to the row's ports, in
-    // declaration order, up to 63. A row with a publish interval does not grow: its "state" port follows the canvas
+    // declaration order, up to 63. Hook ports (GP_CANVAS_PORT_HOOK) are the canvas's own and never row ports. A row with a publish interval does not grow: its "state" port follows the canvas
     // ports, and growing would move it under its edge. A replica holds another node's canvas: null.
     void* nested_canvas() override;
 
@@ -104,6 +104,7 @@ private:
     std::vector<uint8_t> held_snapshot_;    // the snapshot as last given (a replica's state; a host's if it cannot save)
     uint64_t held_state_ = 0;               // a snapshot tensor the "state" edge refused, offered again
     std::vector<Port> ports_;
+    int32_t ports_seen_ = 0;                // host: canvas ports taken up so far (hook ports are seen, never row ports)
     bool mesh_ = false;                     // host: "state" carries "NRS1" (readers + snapshot) for the seal row
     std::vector<uint8_t> readers_;          // host: reader kids, 32 bytes each (none = public)
     std::vector<uint8_t> writer_;           // replica: the one writer's kid (32 bytes), or empty (unsecured)

@@ -669,7 +669,7 @@ extern "C" int gp_canvas_load_from_file(GP_CanvasContext* ctx_, const char* path
             GP_CanvasContextImpl::CanvasPortDecl p;
             if (ss >> p.contact >> p.direction >> p.up >> p.name && canvas_port_name_ok(p.name.c_str()) &&
                 p.contact >= GP_CANVAS_PORT_CONTACT_BASE && p.contact < GP_CANVAS_PORT_CONTACT_BASE + GP_CANVAS_PORT_MAX &&
-                (p.direction == GP_CANVAS_PORT_OUT || p.direction == GP_CANVAS_PORT_IN))
+                (p.direction == GP_CANVAS_PORT_OUT || p.direction == GP_CANVAS_PORT_IN || p.direction == GP_CANVAS_PORT_HOOK))
                 saved_ports.push_back(p);
         } else if (tag == "ROOT_MODULE") {
             ss >> saved_root_module_idx;

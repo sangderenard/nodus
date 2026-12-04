@@ -40,6 +40,8 @@ if(NODUS_CANVAS_SOURCES)
   # research/12_substrate_blocker.md for the diagnosis.
   list(FILTER NODUS_CANVAS_SOURCES EXCLUDE REGEX "[/\\\\]src[/\\\\]common[/\\\\]tensors[/\\\\]abstraction[/\\\\](tensor_registry|in_memory_backend|tensor_abi|abstract_tensor|abstract_tensor_pool|tensor_math|tensor_calculator_bridge)\\.cpp$")
   list(FILTER NODUS_CANVAS_SOURCES EXCLUDE REGEX "[/\\\\]src[/\\\\]common[/\\\\]thread_pool\\.cpp$")
+  # The tool registry likewise lives once, in nodus_tensor_core.
+  list(FILTER NODUS_CANVAS_SOURCES EXCLUDE REGEX "[/\\\\]src[/\\\\]tool_registry\\.cpp$")
   list(FILTER NODUS_CANVAS_SOURCES EXCLUDE REGEX "[/\\\\]src[/\\\\]mem_backend_(host|opengl)\\.cpp$")
   list(FILTER NODUS_CANVAS_SOURCES EXCLUDE REGEX "[/\\\\]src[/\\\\]spirv_translation\\.cpp$")
   list(FILTER NODUS_CANVAS_SOURCES EXCLUDE REGEX "[/\\\\]src[/\\\\]kernels[/\\\\](kernel_spirv|kernel_ir_text|kernel_vulkan|kernel_opengl|kernel_eigen)\\.cpp$")
