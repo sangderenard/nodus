@@ -394,6 +394,9 @@ int gp_canvas_root_module_of(GP_CanvasContext* ctx);
 // boundary. get reports the size in *out_size and returns 0 when `capacity` is too small. 1 on success.
 int gp_canvas_row_state_get(GP_CanvasContext* ctx, int module_idx, int row, uint8_t* out, int capacity, int* out_size);
 int gp_canvas_row_state_set(GP_CanvasContext* ctx, int module_idx, int row, const uint8_t* bytes, int size);
+// The canvas a row holds (ITool::nested_canvas, a NodusHeadlessGraph*), or null; at a quiescent boundary. Call again
+// after changing it: the row takes up the canvas ports declared since.
+void* gp_canvas_row_nested_canvas(GP_CanvasContext* ctx, int module_idx, int row);
 // OUT port: take the next sample of the edge that ends at it. 1 and *out_written > 0 when one was taken.
 int gp_canvas_port_consume(GP_CanvasContext* ctx, const char* name, void* out_bytes, int capacity, int* out_written);
 // IN port: write one sample onto the edge that starts at it. 1 when accepted; 0 when full or unconnected.
@@ -401,6 +404,13 @@ int gp_canvas_port_publish(GP_CanvasContext* ctx, const char* name, const void* 
 // 1 when the port's edge carries AbstractTensor handles, 0 raw tokens, -1 no such port or edge.
 int gp_canvas_port_carries_tensors(GP_CanvasContext* ctx, const char* name);
 int gp_canvas_resolve_port_pair(GP_CanvasContext* ctx, const char* pair, GP_CanvasEdgeDesc* out_desc, char* error, int error_capacity);
+// Canvas operators (owner, 2026-12-04): code acts on a table through the handlers the UI's buttons run, so live
+// optimization and a person at the canvas take one path. module_action focuses the table and dispatches a root action;
+// it returns the focused table afterwards (for a clone, the new one), or -1. A clone carries its rows' saved state.
+// push_plugin_row is the Plugin menu's action: one more row of that plugin on the table; it returns the row, or -1.
+#define GP_CANVAS_ACTION_MODULE_CLONE 2073
+int gp_canvas_module_action(GP_CanvasContext* ctx, int module_idx, int action_id);
+int gp_canvas_module_push_plugin_row(GP_CanvasContext* ctx, int module_idx, const char* plugin_id);
 int gp_canvas_apply_port_pair(GP_CanvasContext* ctx, const char* pair, char* error, int error_capacity);
 
 // Set the module's supported input/output type lists. Each type id is an int.

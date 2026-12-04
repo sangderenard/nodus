@@ -985,16 +985,46 @@ static int canvas_clone_module(GP_CanvasContextImpl* ctx, int module_idx) {
         dst.table_alpha_ray = src.table_alpha_ray;
         dst.header_margin_px = src.header_margin_px;
     }
+    // The rows themselves (module_io_rows), not their drawn layout (module_table_rows): the layout splits a wide IO
+    // row into several and is rebuilt only when the table is laid out, so a row just added (the Plugin menu's action)
+    // is not in it yet.
     const std::vector<ModuleIORow>* rows_ptr = nullptr;
-    if (module_idx < static_cast<int>(ctx->module_table_rows.size()) &&
-        !ctx->module_table_rows[module_idx].empty()) {
-        rows_ptr = &ctx->module_table_rows[module_idx];
-    } else if (module_idx < static_cast<int>(ctx->module_io_rows.size())) {
+    if (module_idx < static_cast<int>(ctx->module_io_rows.size()) && !ctx->module_io_rows[module_idx].empty()) {
         rows_ptr = &ctx->module_io_rows[module_idx];
+    } else if (module_idx < static_cast<int>(ctx->module_table_rows.size())) {
+        rows_ptr = &ctx->module_table_rows[module_idx];
     }
     if (rows_ptr) {
-        canvas_apply_io_rows(ctx, new_idx, *rows_ptr);
+        const std::vector<ModuleIORow> rows_copy = *rows_ptr;   // apply_io_rows may grow the vectors rows_ptr is in
+        canvas_apply_io_rows(ctx, new_idx, rows_copy);
         sync_module_table_io_layout(ctx, new_idx);
+    }
+    // The clone carries its table's modes: stack contract, stack loopback, exec mode.
+    auto copy_mode = [&](auto& v, auto fill) {
+        if (module_idx >= static_cast<int>(v.size())) return;
+        if (new_idx >= static_cast<int>(v.size())) v.resize(static_cast<size_t>(new_idx) + 1, fill);
+        v[static_cast<size_t>(new_idx)] = v[static_cast<size_t>(module_idx)];
+    };
+    if (ctx->graph) {
+        copy_mode(ctx->graph->module_stack_contract, ModuleStackContract::Opaque);
+        copy_mode(ctx->graph->module_stack_loopback, static_cast<uint8_t>(0));
+    }
+    copy_mode(ctx->module_exec_mode, -1);
+    // The clone carries each row's saved state (ITool::serialize), so a cloned table is configured as its source is:
+    // parallel expansion of tables (owner, 2026-12-04) copies a working table, not a blank one.
+    if (module_idx < static_cast<int>(ctx->module_plugin_instances.size()) &&
+        new_idx < static_cast<int>(ctx->module_plugin_instances.size())) {
+        const auto& from = ctx->module_plugin_instances[static_cast<size_t>(module_idx)];
+        auto& to = ctx->module_plugin_instances[static_cast<size_t>(new_idx)];
+        for (size_t row = 0; row < from.size() && row < to.size(); ++row) {
+            if (!from[row] || !to[row]) continue;
+            MemoryOutputArchive state;
+            bool saved = false;
+            try { saved = from[row]->serialize(state); } catch (...) { saved = false; }
+            if (!saved) continue;
+            MemoryInputArchive in(state.bytes);
+            try { (void)to[row]->deserialize(in); } catch (...) {}
+        }
     }
     return new_idx;
 }
@@ -5761,6 +5791,29 @@ static void canvas_push_plugin_tool_to_focused(GP_CanvasContextImpl* ctx, const 
 
     auto &tools = ctx->module_tool_stack[focused];
     tools.clear();
+}
+
+// The canvas operators (owner, 2026-12-04: "make the dynamic canvas operator hooks tied into the ui action that we need to
+// perform live optimization"): code acts on a table through the same handlers the UI's buttons run. module_action
+// focuses the table and dispatches a root action (GP_CANVAS_ACTION_MODULE_CLONE: parallel expansion, a configured copy of
+// the table); push_plugin_row is the Plugin menu's action (expansion down: one more row of that plugin).
+extern "C" int gp_canvas_module_action(GP_CanvasContext* ctx_, int module_idx, int action_id) {
+    auto* c = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!c || module_idx < 0 || module_idx >= static_cast<int>(c->modules.size())) return -1;
+    c->focused_module = module_idx;
+    if (!canvas_dispatch_root_action(c, action_id)) return -1;
+    return c->focused_module;
+}
+
+extern "C" int gp_canvas_module_push_plugin_row(GP_CanvasContext* ctx_, int module_idx, const char* plugin_id) {
+    auto* c = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!c || !plugin_id || !plugin_id[0] || module_idx < 0 || module_idx >= static_cast<int>(c->modules.size())) return -1;
+    c->focused_module = module_idx;
+    canvas_push_plugin_tool_to_focused(c, plugin_id);
+    if (module_idx >= static_cast<int>(c->module_io_rows.size()) || c->module_io_rows[module_idx].empty()) return -1;
+    const auto& rows = c->module_io_rows[static_cast<size_t>(module_idx)];
+    if (rows.back().plugin_id != plugin_id) return -1;
+    return static_cast<int>(rows.size()) - 1;
 }
 
 // Programmatic counterparts to canvas_push_tool_to_focused/canvas_push_plugin_tool_to_focused

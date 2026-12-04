@@ -243,6 +243,23 @@ bool CanvasRow::adopt(const std::vector<uint8_t>& snap) {
     return true;
 }
 
+void* CanvasRow::nested_canvas() {
+    if (role_ != CanvasRowRole::Host || !canvas_) return nullptr;
+    if (publish_every_) return canvas_;     // "state" follows the canvas ports: they stay as adopted
+    const int32_t n = nodus_headless_canvas_port_count(canvas_);
+    for (int32_t i = static_cast<int32_t>(ports_.size()); i < n && ports_.size() < 63; ++i) {
+        char name[128] = {};
+        int32_t direction = 0, contact = 0, up = 0;
+        if (!nodus_headless_canvas_port_at(canvas_, i, name, sizeof(name), &direction, &contact, &up)) break;
+        Port p;
+        p.name = name;
+        p.into_canvas = direction == 1;     // GP_CANVAS_PORT_IN
+        p.tensor = nodus_headless_canvas_port_carries_tensors(canvas_, name) == 1;
+        ports_.push_back(std::move(p));
+    }
+    return canvas_;
+}
+
 bool CanvasRow::serialize(OutputArchive& out) const {
     // Rebuilt from the canvas held, a replica's too: its meta groups hold the records the snapshot carried. A replica
     // that has received nothing yet saves its role alone.

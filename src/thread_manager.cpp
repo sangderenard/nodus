@@ -226,17 +226,27 @@ static int32_t row_port_can_publish(void* host, int32_t port, int32_t count) {
     }
     return 0;
 }
+static int32_t row_port_connected(void* host, int32_t port) {
+    auto* b = static_cast<RowPortBinding*>(host);
+    if (!b || !b->req || port < 0 || port >= GP_CANVAS_ROW_PORT_STRIDE) return 0;
+    const int contact = row_port_contact(b->row, port);
+    for (const auto& e : b->req->edges)
+        if (e.a_module == b->mod_idx && e.a_contact_idx == contact) return 1;
+    return 0;
+}
 static int32_t row_port_consume(void* host, int32_t port, void* out, size_t capacity, size_t* written) {
     auto* b = static_cast<RowPortBinding*>(host);
     if (written) *written = 0;
     if (!b || !b->req || !b->fifo_table || !out || port < 0 || port >= GP_CANVAS_ROW_PORT_STRIDE) return 0;
     const int contact = row_port_contact(b->row, port);
+    // An input port may have several edges ending at it (a mint's "returned" taking every table's returns): the next
+    // waiting token of any of them, an empty edge passing to the next one.
     for (const auto& e : b->req->edges) {
         if (e.b_module != b->mod_idx || e.b_contact_idx != contact) continue;
         const uint64_t reader = canvas_contact_key(tick_canvas(*b->req), b->mod_idx, contact);
         gp_table_edge_subscribe_ex(b->fifo_table, e.edge_idx, reader, /*start_at_head=*/1);
         int32_t got = 0;
-        if (!gp_table_edge_consume(b->fifo_table, e.edge_idx, reader, out, static_cast<int32_t>(capacity), &got) || got <= 0) return 0;
+        if (!gp_table_edge_consume(b->fifo_table, e.edge_idx, reader, out, static_cast<int32_t>(capacity), &got) || got <= 0) continue;
         if (written) *written = static_cast<size_t>(got);
         return 1;
     }
@@ -1132,6 +1142,7 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                             row_port_access.publish = &row_port_publish;
                             row_port_access.consume = &row_port_consume;
                             row_port_access.can_publish = &row_port_can_publish;
+                            row_port_access.connected = &row_port_connected;
                             tctx.row_ports = &row_port_access;
                         }
                         ToolInputState tinp;
