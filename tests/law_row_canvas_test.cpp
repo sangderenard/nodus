@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -304,6 +305,11 @@ int main(int argc, char** argv) {
     std::vector<std::uint64_t> outs;   // the distinct output packets it read
     std::uint64_t held = 0;            // a filled blank the samples port refused, pushed again next tick
     int unreturned = 0;                // output packets the "spent" port refused
+    // Speed: the packet loop's wall time and ticks, and the most tensors live at once (the arena's leases, sampled
+    // after every tick: blanks in flight plus every mint's stock).
+    std::uint64_t peak_live = live().active_leases;
+    int ticks = 0;
+    const auto t0 = std::chrono::steady_clock::now();
     for (int tick = 0; tick < 100000 && pulled < packets; ++tick) {
         while (pushed < packets) {
             std::uint64_t packet = held;
@@ -328,6 +334,8 @@ int main(int argc, char** argv) {
             ++pushed;
         }
         if (!nodus_headless_step(graph, 1.0 / 60.0)) return fail("step");
+        ++ticks;
+        peak_live = std::max<std::uint64_t>(peak_live, live().active_leases);
         std::uint64_t out = 0;
         std::size_t written = 0;
         while (pulled < packets && nodus_headless_pull_token(graph, "outputs", &out, sizeof(out), &written) && written == 8) {
@@ -345,6 +353,10 @@ int main(int argc, char** argv) {
             ++pulled;
         }
     }
+    const double loop_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("SPEED packets %d ticks %d wall %.1f us per packet %.1f us per tick %.1f us; peak live tensors %llu\n",
+                pulled, ticks, loop_us, loop_us / std::max(pulled, 1), loop_us / std::max(ticks, 1),
+                (unsigned long long)peak_live);
     for (int k = 0; k < 16; ++k) if (!nodus_headless_step(graph, 1.0 / 60.0)) return fail("step");   // returns drain
     const auto after = live();
     const auto created = probe_id() - id_before - 1;
