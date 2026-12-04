@@ -17,11 +17,22 @@
 // are lossless (top_k = 0), so a full edge refuses and the tensor stays here: the loans are bounded by the edges' slots.
 // The row's buffer holds depth tensors; the newest arrivals that do not fit are killed (owner, 2026-11-19).
 // The returns edge feeding "returned" must hold a whole tick of the borrowing table's returns, or its backlog grows.
+//
+// Greedy mints (owner, 2026-12-04: "tables would hold many tensor mints that would all respond greedily to matching size
+// information, they could be mixed anywhere"). A table may hold many mint rows of mixed sizes; each takes what matches
+// it and leaves the rest on the stack for the rows after it:
+//   size information: the six numbers on top. A row takes them when it has no size yet, when they name no size (dtype
+//     and dims 0: the idle Input row's zeros, or a depth alone), or when they name its own size; six numbers naming
+//     another size stay on top for the next row.
+//   returns: a sized row keeps those of its size and leaves the others on the stack, oldest at the bottom, under any
+//     size information it left; a row with no size is a plain trash, as before (owner, 2026-11-21).
+// So a table of greedy mints ends with a mint row given no size, the trash for sizes no row keeps.
 #include "tool_api.h"
 #include "value_types.h"
 #include "common/tensors/abstraction/abstract_tensor_handle.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -98,6 +109,19 @@ public:
             if (!pop_number(frame, v)) break;
             p[static_cast<size_t>(i)] = v;
         }
+        // Greedy: six numbers naming another size than this row's are left for the next row.
+        const bool names_size = p[0] > 0.0 && (p[1] > 0.0 || p[2] > 0.0 || p[3] > 0.0 || p[4] > 0.0);
+        bool pass_params = false;
+        if (names_size && dtype_ > 0 && rank_ > 0) {
+            int32_t rank = 0;
+            std::array<uint64_t, 4> shape{};
+            for (int a = 0; a < 4 && p[static_cast<size_t>(1 + a)] > 0.0; ++a)
+                shape[static_cast<size_t>(rank++)] = static_cast<uint64_t>(std::llround(p[static_cast<size_t>(1 + a)]));
+            pass_params = static_cast<int32_t>(std::lround(p[0])) != dtype_ || rank != rank_ ||
+                          !std::equal(shape.begin(), shape.begin() + rank, shape_.begin());
+        }
+        const std::array<double, 6> given = p;
+        if (pass_params) p = {};
         if (p[0] > 0.0) dtype_ = static_cast<int32_t>(std::lround(p[0]));
         if (p[1] > 0.0 || p[2] > 0.0 || p[3] > 0.0 || p[4] > 0.0) {
             rank_ = 0;
@@ -107,11 +131,19 @@ public:
         if (p[5] > 0.0) depth_ = static_cast<size_t>(std::llround(p[5]));
         const bool sized = dtype_ > 0 && rank_ > 0;
 
-        // Returns: from under the parameters and from the "returned" port. Kept if this row's size, else trash.
+        // Returns: from under the parameters and from the "returned" port. Kept if this row's size; another size is
+        // left for the next row when this row has a size, and trashed when it has none.
+        std::vector<uint64_t> passed;
         auto take = [&](uint64_t id) {
             if (!id) return;
-            if (sized && is_my_size(id) && nodus_tensor_zero(id, 0, 0) == NODUS_OK) kept_.push_back(id);
-            else nodus_tensor_destroy(id);
+            if (sized && is_my_size(id)) {
+                if (nodus_tensor_zero(id, 0, 0) == NODUS_OK) kept_.push_back(id);
+                else nodus_tensor_destroy(id);
+            } else if (sized) {
+                passed.push_back(id);
+            } else {
+                nodus_tensor_destroy(id);
+            }
         };
         std::vector<uint64_t> from_stack;
         for (;;) {
@@ -129,6 +161,14 @@ public:
                 if (!ctx.row_ports->consume(ctx.row_ports->host, 0, &id, sizeof(id), &written) || written != sizeof(id)) break;
                 take(id);
             }
+        }
+
+        // What this row left: the other sizes' returns (oldest at the bottom), then the size information it passed.
+        for (uint64_t id : passed)
+            if (!raw_stack_push_abstract_tensor(frame, {id})) nodus_tensor_destroy(id);
+        if (pass_params) {
+            const ValueTypeId f64 = ValueTypeRegistry::global().builtin(VT_FLOAT64);
+            for (int i = 0; i < 6; ++i) raw_stack_push_typed(frame, &given[static_cast<size_t>(i)], f64);
         }
 
         // Loans: keep every wired blank port full.
