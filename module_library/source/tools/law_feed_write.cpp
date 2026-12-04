@@ -3,6 +3,7 @@
 // DLL, and the image registers it from it (src/law_feed_tools.cpp). Its settings are its saved state; a row with no
 // library refuses.
 #include "law_feed_tools.h"
+#include "mint_blank.h"
 
 #include <array>
 #include <cstring>
@@ -40,7 +41,7 @@ void LawFeedWriteTool::execute_stack(ToolStackContext& context) {
     if (ok) {
         const std::uint64_t shape[1] = {4};
         const std::array<std::uint64_t, 4> work{s.card, s.base, s.batch, ++packets_};
-        token = nodus_tensor_create(NODUS_DTYPE_U64, 1, shape);
+        token = nodus::mint_blank_or_create(context, 0, NODUS_DTYPE_U64, 1, shape);
         ok = token && nodus_tensor_write(token, 0, work.data(), sizeof(work)) == sizeof(work) &&
              raw_stack_push_abstract_tensor(stack, {token});
     }

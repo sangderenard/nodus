@@ -81,6 +81,11 @@ public:
     void render(RenderContext&) override {}
     void execute_stack(ToolStackContext&) override;
     ToolTensorRole tensor_role() const override { return ToolTensorRole::Borrower; }   // reads its packet, never frees it
+    // Its output comes from the mint on its own port "blank" when one of the right size is lent (mint_blank.h).
+    int32_t row_port_count() const override { return 1; }
+    ToolRowPort row_port(int32_t index) const override {
+        return index == 0 ? ToolRowPort{ToolPortKind::Argument, 0.0f, 0.5f, "blank", 8} : ToolRowPort{};
+    }
 private:
     TensorStateLibraryTool* library_ = nullptr;
     LawFeedSettings settings_;
@@ -109,6 +114,11 @@ public:
     void render(RenderContext&) override {}
     void execute_stack(ToolStackContext&) override;
     ToolTensorRole tensor_role() const override { return ToolTensorRole::Borrower; }   // reads its receipt, never frees it
+    // Its output comes from the mint on its own port "blank" when one of the right size is lent (mint_blank.h).
+    int32_t row_port_count() const override { return 1; }
+    ToolRowPort row_port(int32_t index) const override {
+        return index == 0 ? ToolRowPort{ToolPortKind::Argument, 0.0f, 0.5f, "blank", 8} : ToolRowPort{};
+    }
 private:
     TensorStateLibraryTool* library_ = nullptr;
     LawFeedSettings settings_;

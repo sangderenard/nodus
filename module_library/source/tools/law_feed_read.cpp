@@ -3,6 +3,7 @@
 // and the image registers it from it (src/law_feed_tools.cpp). Its settings are its saved state; a row with no
 // library refuses.
 #include "law_feed_tools.h"
+#include "mint_blank.h"
 
 #include <array>
 #include <cstring>
@@ -34,7 +35,7 @@ void LawFeedReadTool::execute_stack(ToolStackContext& context) {
               desc.shape[0] == r.size() && nodus_tensor_read(receipt.id, 0, r.data(), sizeof(r)) == sizeof(r) &&
               r[0] == 0 && r[2] == s.batch && r[5] == s.base && r[8] == s.steps;
     const std::uint64_t shape[2] = {s.feeds.size(), count};
-    std::uint64_t packet = ok ? nodus_tensor_create(NODUS_DTYPE_F64, 2, shape) : 0;
+    std::uint64_t packet = ok ? nodus::mint_blank_or_create(context, 0, NODUS_DTYPE_F64, 2, shape) : 0;
     ok = ok && packet;
     for (std::size_t j = 0; ok && j < s.feeds.size(); ++j) {
         auto loan = library_->borrow_cpu(s.card, s.base + s.feeds[j], false);

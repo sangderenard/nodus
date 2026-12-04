@@ -4,6 +4,7 @@
 // plugin DLL, and the image registers it from it (src/cpu_fabric_dispatch_tool.cpp).
 // Its settings are its saved state (serialize/deserialize); a row with no library refuses.
 #include "cpu_fabric_dispatch_tool.h"
+#include "mint_blank.h"
 
 #include <algorithm>
 #include <array>
@@ -303,7 +304,7 @@ void CpuFabricDispatchTool::execute_stack(ToolStackContext& context){
     const std::array<std::uint64_t,9> receipt{
         status,UINT64_MAX,request[2],elapsed_ns,request[3],request[1],lease_ns,total_ns,
         status==0?steps:0};
-    const auto output=nodus_tensor_create(NODUS_DTYPE_U64,1,shape);
+    const auto output=nodus::mint_blank_or_create(context,0,NODUS_DTYPE_U64,1,shape);
     if(!output||nodus_tensor_write(output,0,receipt.data(),sizeof(receipt))!=sizeof(receipt)||
        !raw_stack_push_abstract_tensor(stack,{output})){
         if(output)nodus_tensor_destroy(output);
