@@ -1,9 +1,11 @@
-// cpu_fabric_dispatch: a CPU fabric law dispatch row over the tensor state library (include/cpu_fabric_dispatch_tool.h).
+// cpu_fabric_dispatch: the CPU law row over the tensor state library (include/cpu_fabric_dispatch_tool.h): a Turing
+// LLVM law product run over library feeds, the spring fabric being one layout of it (CpuLawLayout::spring()).
 // The row tool's source, in the module library: the Menu lists it, the canvas compiler inlines it, it builds as its own
 // plugin DLL, and the image registers it from it (src/cpu_fabric_dispatch_tool.cpp).
 // Its settings are its saved state (serialize/deserialize); a row with no library refuses.
 #include "cpu_fabric_dispatch_tool.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdio>
@@ -38,21 +40,67 @@ void platform_library_close(void* module){if(module)dlclose(module);}
 // ---- end platform region ----
 
 namespace nodus::gpu {
+namespace {
+constexpr std::uint32_t kSpringControlFeed=26;
+constexpr std::uint32_t kLayoutFeedLimit=1u<<20;
+constexpr std::size_t kLayoutListLimit=4096;
+bool contains(const std::vector<std::uint32_t>& list,std::uint32_t feed){
+    return std::find(list.begin(),list.end(),feed)!=list.end();
+}
+}
+CpuLawLayout CpuLawLayout::spring(){
+    CpuLawLayout layout;
+    layout.kind=Kind::Spring;
+    for(std::uint32_t i=0;i<24;i++)layout.inputs.push_back(i);
+    layout.outputs={24,25};
+    layout.state={{24,17},{25,23}};
+    return layout;
+}
+bool CpuLawLayout::valid() const{
+    if(kind==Kind::Spring){
+        const auto s=spring();
+        return inputs==s.inputs&&outputs==s.outputs&&state==s.state&&per_sample.empty();
+    }
+    if(kind!=Kind::Law||inputs.empty()||outputs.empty()||inputs.size()>kLayoutListLimit||
+       outputs.size()>kLayoutListLimit||per_sample.size()>kLayoutListLimit||state.size()>kLayoutListLimit)return false;
+    std::vector<std::uint32_t> all(inputs);
+    all.insert(all.end(),outputs.begin(),outputs.end());
+    std::vector<std::uint32_t> sorted(all);
+    std::sort(sorted.begin(),sorted.end());
+    if(std::adjacent_find(sorted.begin(),sorted.end())!=sorted.end()||sorted.back()>=kLayoutFeedLimit)return false;
+    for(const auto feed:per_sample)if(!contains(all,feed))return false;
+    std::vector<std::uint32_t> targets;
+    for(const auto& [out,in]:state){
+        if(!contains(outputs,out)||!contains(inputs,in)||contains(per_sample,in)||contains(targets,in))return false;
+        targets.push_back(in);
+    }
+    return true;
+}
+
 CpuFabricDispatchTool::CpuFabricDispatchTool(
     TensorStateLibraryTool& library,std::string dll,std::string entry,
     std::uint64_t batch,std::uint32_t steps_per_loadout,
-    std::uint64_t program_id):library_(&library),
-    dll_(std::move(dll)),entry_name_(std::move(entry)),batch_(batch),
-    steps_per_loadout_(steps_per_loadout),program_id_(program_id){}
+    std::uint64_t program_id):library_(&library){
+    configure(std::move(dll),std::move(entry),batch,steps_per_loadout,program_id);
+}
+CpuFabricDispatchTool::CpuFabricDispatchTool(TensorStateLibraryTool& library,CpuLawSettings settings)
+    :library_(&library){configure(std::move(settings));}
 CpuFabricDispatchTool::CpuFabricDispatchTool()=default;
 void CpuFabricDispatchTool::configure(std::string dll,std::string entry,
     std::uint64_t batch,std::uint32_t steps_per_loadout,std::uint64_t program_id){
-    dll_=std::move(dll);entry_name_=std::move(entry);batch_=batch;
-    steps_per_loadout_=steps_per_loadout;program_id_=program_id;
+    settings_.dll=std::move(dll);settings_.entry=std::move(entry);settings_.batch=batch;
+    settings_.steps=steps_per_loadout;settings_.program_id=program_id;
+    settings_.layout=CpuLawLayout::spring();
 }
-// Saved state: the row's settings (magic "CFD1", version 1, DLL path, entry name, batch, steps per loadout, program ID).
+bool CpuFabricDispatchTool::configure(CpuLawSettings settings){
+    if(settings.id.empty()||!settings.layout.valid())return false;
+    settings_=std::move(settings);
+    return true;
+}
+// Saved state: the row's settings. Version 1 (magic "CFD1"): DLL path, entry name, batch, steps per loadout, program
+// ID, the spring layout. Version 2 adds the row id and the layout: kind, inputs, outputs, per-sample feeds, state pairs.
 namespace {
-constexpr std::uint32_t kCpuFabricSettingsMagic=0x31444643,kCpuFabricSettingsVersion=1;
+constexpr std::uint32_t kCpuFabricSettingsMagic=0x31444643,kCpuFabricSettingsVersion=2;
 }
 bool CpuFabricDispatchTool::serialize(OutputArchive& out) const{
     auto u32=[&](std::uint32_t v){return out.write(&v,sizeof(v));};
@@ -63,9 +111,13 @@ bool CpuFabricDispatchTool::serialize(OutputArchive& out) const{
         for(const auto x:v)if(!u64(static_cast<std::uint64_t>(x)))return false;
         return true;
     };
-    (void)str;(void)vec;
-    return u32(kCpuFabricSettingsMagic)&&u32(kCpuFabricSettingsVersion)&&str(dll_)&&str(entry_name_)&&
-           u64(batch_)&&u64(steps_per_loadout_)&&u64(program_id_);
+    const auto& s=settings_;
+    if(!(u32(kCpuFabricSettingsMagic)&&u32(kCpuFabricSettingsVersion)&&str(s.id)&&str(s.dll)&&str(s.entry)&&
+         u64(s.batch)&&u64(s.steps)&&u64(s.program_id)&&u32(static_cast<std::uint32_t>(s.layout.kind))&&
+         vec(s.layout.inputs)&&vec(s.layout.outputs)&&vec(s.layout.per_sample)&&u64(s.layout.state.size())))
+        return false;
+    for(const auto& [from,to]:s.layout.state)if(!u64(from)||!u64(to))return false;
+    return true;
 }
 bool CpuFabricDispatchTool::deserialize(InputArchive& in){
     auto u32=[&](std::uint32_t& v){return in.read(&v,sizeof(v));};
@@ -88,14 +140,26 @@ bool CpuFabricDispatchTool::deserialize(InputArchive& in){
         }
         return true;
     };
-    (void)str;(void)vec;
     std::uint32_t magic=0,version=0;
-    std::string dll,entry;
-    std::uint64_t batch=0,steps=0,program=0;
-    if(!u32(magic)||!u32(version)||magic!=kCpuFabricSettingsMagic||version!=kCpuFabricSettingsVersion||
-       !str(dll,4096)||!str(entry,4096)||!u64(batch)||!u64(steps)||steps>4096||!u64(program))return false;
-    configure(std::move(dll),std::move(entry),batch,static_cast<std::uint32_t>(steps),program);
-    return true;
+    CpuLawSettings s;
+    std::uint64_t steps=0;
+    if(!u32(magic)||!u32(version)||magic!=kCpuFabricSettingsMagic||(version!=1&&version!=2))return false;
+    if(version==2&&!str(s.id,4096))return false;
+    if(!str(s.dll,4096)||!str(s.entry,4096)||!u64(s.batch)||!u64(steps)||steps>4096||!u64(s.program_id))return false;
+    s.steps=static_cast<std::uint32_t>(steps);
+    if(version==2){
+        std::uint32_t kind=0;std::uint64_t pairs=0;
+        if(!u32(kind)||!vec(s.layout.inputs,kLayoutListLimit)||!vec(s.layout.outputs,kLayoutListLimit)||
+           !vec(s.layout.per_sample,kLayoutListLimit)||!u64(pairs)||pairs>kLayoutListLimit)return false;
+        s.layout.kind=static_cast<CpuLawLayout::Kind>(kind);
+        s.layout.state.resize(static_cast<std::size_t>(pairs));
+        for(auto& [from,to]:s.layout.state){
+            std::uint64_t a=0,b=0;
+            if(!u64(a)||!u64(b)||a>=kLayoutFeedLimit||b>=kLayoutFeedLimit)return false;
+            from=static_cast<std::uint32_t>(a);to=static_cast<std::uint32_t>(b);
+        }
+    }
+    return configure(std::move(s));
 }
 void CpuFabricDispatchTool::initialize(const ToolInitContext& ctx){
     if(ctx.serialized_path&&ctx.serialized_path[0]!='\0'){
@@ -103,10 +167,10 @@ void CpuFabricDispatchTool::initialize(const ToolInitContext& ctx){
         if(in.ok())deserialize(in);
     }
     if(module_)return;
-    module_=platform_library_open(dll_.c_str());
+    module_=platform_library_open(settings_.dll.c_str());
     if(!module_)return;
     entry_=reinterpret_cast<void (*)(void**,int32_t*)>(
-        platform_library_symbol(module_,entry_name_.c_str()));
+        platform_library_symbol(module_,settings_.entry.c_str()));
     reset_=reinterpret_cast<void (*)()>(platform_library_symbol(module_,"turing_validation_error_reset"));
     take_=reinterpret_cast<std::uint32_t (*)()>(
         platform_library_symbol(module_,"turing_validation_error_take"));
@@ -123,24 +187,39 @@ void CpuFabricDispatchTool::execute_stack(ToolStackContext& context){
     nodus::tensors::AbstractTensorHandle input{};
     if(!raw_stack_pop_abstract_tensor(stack,input))return;
     const auto total_started=std::chrono::steady_clock::now();
+    const auto& layout=settings_.layout;
+    const auto batch=settings_.batch;
+    const auto steps=settings_.steps;
+    const bool spring=layout.kind==CpuLawLayout::Kind::Spring;
+    // A law carries its state after every step; the spring only between its own loadout steps (steps > 1), its
+    // single step's feedback being the fabric's feedback stage.
+    const bool carry=!spring||steps>1;
+    // The leased feeds, ascending: every input and output feed, and the spring's control word.
+    std::vector<std::uint32_t> feeds(layout.inputs);
+    feeds.insert(feeds.end(),layout.outputs.begin(),layout.outputs.end());
+    std::sort(feeds.begin(),feeds.end());
+    if(spring)feeds.push_back(kSpringControlFeed);
     std::array<std::uint64_t,4> request{};
     NodusTensorDesc desc{};
     std::uint64_t status=1,elapsed_ns=0,lease_ns=0;
-    if(entry_&&nodus_tensor_describe(input.id,&desc)==NODUS_OK&&
+    if(entry_&&!feeds.empty()&&nodus_tensor_describe(input.id,&desc)==NODUS_OK&&
        desc.dtype==NODUS_DTYPE_U64&&desc.rank==1&&desc.shape[0]==request.size()&&
        nodus_tensor_read(input.id,0,request.data(),sizeof(request))==sizeof(request)&&
-       request[0]&&request[1]&&request[2]==batch_&&request[1]<=UINT64_MAX-25){
+       request[0]&&request[1]&&request[2]==batch&&request[1]<=UINT64_MAX-feeds.back()){
         const auto lease_started=std::chrono::steady_clock::now();
         std::vector<TensorStateLibraryTool::CpuLoan> leases;
-        leases.reserve(27);
-        std::array<void*,26> buffers{};
+        leases.reserve(feeds.size());
+        std::vector<double*> feed_data(feeds.size(),nullptr);
         std::uint32_t row_stride=0;
         bool admitted=true;
-        for(std::uint64_t i=0;i<27;i++){
-            auto lease=library_->borrow_cpu(request[0],request[1]+i,
-                                           i==24||i==25||
-                                           (steps_per_loadout_>1&&(i==17||i==23)));
-            const auto expected=i==26?sizeof(std::uint32_t):batch_*sizeof(double);
+        for(std::size_t j=0;j<feeds.size();j++){
+            const auto i=feeds[j];
+            const bool control=spring&&i==kSpringControlFeed;
+            const bool sampled=contains(layout.per_sample,i);
+            bool writable=contains(layout.outputs,i);
+            if(carry)for(const auto& pair:layout.state)if(pair.second==i)writable=true;
+            auto lease=library_->borrow_cpu(request[0],request[1]+i,writable);
+            const auto expected=control?sizeof(std::uint32_t):(sampled?std::uint64_t(steps):1)*batch*sizeof(double);
             if(!lease||lease.bytes()<expected){
                 std::fprintf(stderr,"CPU fabric lease refused base=%llu feed=%llu bytes=%zu expected=%llu\n",
                     static_cast<unsigned long long>(request[1]),
@@ -148,51 +227,66 @@ void CpuFabricDispatchTool::execute_stack(ToolStackContext& context){
                     static_cast<unsigned long long>(expected));
                 admitted=false;break;
             }
-            if(i==26){
-                if(steps_per_loadout_>1){
+            if(control){
+                if(steps>1){
                     if(lease.bytes()<2*sizeof(std::uint32_t)){
                         admitted=false;break;
                     }
                     row_stride=static_cast<const std::uint32_t*>(lease.data())[1];
-                    if(row_stride<3||row_stride>batch_){admitted=false;break;}
+                    if(row_stride<3||row_stride>batch){admitted=false;break;}
                 }
-            }else buffers[i]=lease.data();
+            }else feed_data[j]=static_cast<double*>(lease.data());
             leases.push_back(std::move(lease));
         }
         lease_ns=static_cast<std::uint64_t>(std::chrono::duration_cast<
             std::chrono::nanoseconds>(std::chrono::steady_clock::now()-lease_started).count());
+        auto feed=[&](std::uint32_t i){
+            return feed_data[static_cast<std::size_t>(std::lower_bound(feeds.begin(),feeds.end(),i)-feeds.begin())];
+        };
         if(admitted){
+            // Buffers in the law's order: its inputs, then its outputs.
+            std::vector<std::uint32_t> slots(layout.inputs);
+            slots.insert(slots.end(),layout.outputs.begin(),layout.outputs.end());
+            std::vector<double*> base(slots.size());
+            std::vector<std::uint8_t> sampled(slots.size());
+            for(std::size_t s=0;s<slots.size();s++){
+                base[s]=feed(slots[s]);sampled[s]=contains(layout.per_sample,slots[s]);
+            }
+            std::vector<void*> buffers(slots.size());
             const auto started=std::chrono::steady_clock::now();
             std::uint32_t validation=0;
-            for(std::uint32_t step=0;step<steps_per_loadout_;step++){
-                if(steps_per_loadout_>1){
-                    auto* position=static_cast<const double*>(buffers[17]);
-                    const auto* left=static_cast<const double*>(buffers[5]);
-                    const auto* right=static_cast<const double*>(buffers[6]);
-                    const auto* up=static_cast<const double*>(buffers[7]);
-                    const auto* down=static_cast<const double*>(buffers[8]);
-                    auto* neighbor_left=static_cast<double*>(buffers[11]);
-                    auto* neighbor_right=static_cast<double*>(buffers[12]);
-                    auto* neighbor_up=static_cast<double*>(buffers[13]);
-                    auto* neighbor_down=static_cast<double*>(buffers[14]);
-                    for(std::uint64_t lane=0;lane<batch_;lane++){
+            for(std::uint32_t step=0;step<steps;step++){
+                if(spring&&steps>1){
+                    auto* position=static_cast<const double*>(feed(17));
+                    const auto* left=static_cast<const double*>(feed(5));
+                    const auto* right=static_cast<const double*>(feed(6));
+                    const auto* up=static_cast<const double*>(feed(7));
+                    const auto* down=static_cast<const double*>(feed(8));
+                    auto* neighbor_left=feed(11);
+                    auto* neighbor_right=feed(12);
+                    auto* neighbor_up=feed(13);
+                    auto* neighbor_down=feed(14);
+                    for(std::uint64_t lane=0;lane<batch;lane++){
                         neighbor_left[lane]=left[lane]!=0&&lane>=3?
                             position[lane-3]:0;
-                        neighbor_right[lane]=right[lane]!=0&&lane+3<batch_?
+                        neighbor_right[lane]=right[lane]!=0&&lane+3<batch?
                             position[lane+3]:0;
                         neighbor_up[lane]=up[lane]!=0&&lane>=row_stride?
                             position[lane-row_stride]:0;
-                        neighbor_down[lane]=down[lane]!=0&&lane+row_stride<batch_?
+                        neighbor_down[lane]=down[lane]!=0&&lane+row_stride<batch?
                             position[lane+row_stride]:0;
                     }
                 }
+                const std::uint64_t element=std::uint64_t(step)*batch;
+                for(std::size_t s=0;s<slots.size();s++)buffers[s]=sampled[s]?base[s]+element:base[s];
                 if(reset_)reset_();
                 entry_(buffers.data(),nullptr);
                 validation=take_?take_():0;
                 if(validation)break;
-                if(steps_per_loadout_>1){
-                    std::memcpy(buffers[17],buffers[24],batch_*sizeof(double));
-                    std::memcpy(buffers[23],buffers[25],batch_*sizeof(double));
+                if(carry)for(const auto& [from,to]:layout.state){
+                    const double* next=feed(from);
+                    if(contains(layout.per_sample,from))next+=element;
+                    std::memcpy(feed(to),next,batch*sizeof(double));
                 }
             }
             elapsed_ns=static_cast<std::uint64_t>(std::chrono::duration_cast<
@@ -203,12 +297,12 @@ void CpuFabricDispatchTool::execute_stack(ToolStackContext& context){
     const auto total_ns=static_cast<std::uint64_t>(std::chrono::duration_cast<
         std::chrono::nanoseconds>(std::chrono::steady_clock::now()-total_started).count());
     if(status==0)library_->record_work_completion(
-        TensorStateLibraryTool::ExecutionApi::Cpu,0,program_id_,request[2],
+        TensorStateLibraryTool::ExecutionApi::Cpu,0,settings_.program_id,request[2],
         lease_ns,elapsed_ns,total_ns);
     const std::uint64_t shape[1]={9};
     const std::array<std::uint64_t,9> receipt{
         status,UINT64_MAX,request[2],elapsed_ns,request[3],request[1],lease_ns,total_ns,
-        status==0?steps_per_loadout_:0};
+        status==0?steps:0};
     const auto output=nodus_tensor_create(NODUS_DTYPE_U64,1,shape);
     if(!output||nodus_tensor_write(output,0,receipt.data(),sizeof(receipt))!=sizeof(receipt)||
        !raw_stack_push_abstract_tensor(stack,{output})){

@@ -1,25 +1,64 @@
 #pragma once
 // The row's source: module_library/source/tools/cpu_fabric_dispatch.cpp.
+//
+// The CPU law row: a Turing LLVM law product (`void entry(void** buffers, int32_t* extents)`, positional f64 column
+// buffers) run over feeds of the tensor state library. Its settings name the law's feeds:
+//   inputs      the feed (base + index) of each input buffer, in the law's argument order
+//   outputs     the feed of each output buffer, in the law's output order (buffers = inputs, then outputs)
+//   state       next-state pairs: output feed -> the state input feed it is carried back into after each step
+//   per_sample  feeds holding steps * batch elements: step k reads / writes element k (k * batch .. k * batch + batch)
+//   batch, steps, program id, DLL path and entry, and the row's registered id (one id per program).
+// A work token U64[4] {card, base, batch, tag} runs `steps` serial steps in one call and answers a U64[9] receipt
+// {status, UINT64_MAX, batch, dispatch ns, tag, base, lease ns, total ns, steps run}.
+//
+// The spring fabric is one layout of this row (CpuLawLayout::spring()): 27 feeds, feed 26 the u32 control word (and
+// the row stride when steps > 1), inputs 0..23, outputs 24/25, and, when steps > 1 only, the neighbour gather over
+// 5-8/11-14/17 before each step and the feedback 24 -> 17, 25 -> 23 after it. A law layout carries its state after
+// every step, so the state lives in the library between jobs.
 #include "tensor_state_library_tool.h"
 #include "tool_registry.h"
 
 #include <cstdint>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace nodus::gpu {
+struct CpuLawLayout {
+    enum class Kind : std::uint32_t { Spring = 0, Law = 1 };
+    Kind kind = Kind::Spring;
+    std::vector<std::uint32_t> inputs, outputs, per_sample;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> state;   // output feed -> state input feed
+    static CpuLawLayout spring();
+    bool valid() const;
+};
+struct CpuLawSettings {
+    std::string id = "nodus.fabric.dispatch.cpu";
+    std::string dll, entry;
+    std::uint64_t batch = 0;
+    std::uint32_t steps = 1;
+    std::uint64_t program_id = 1;
+    CpuLawLayout layout = CpuLawLayout::spring();
+};
+
 class CpuFabricDispatchTool final : public ITool {
 public:
     CpuFabricDispatchTool(TensorStateLibraryTool& library,std::string dll,
                           std::string entry,std::uint64_t batch,
                           std::uint32_t steps_per_loadout=1,
                           std::uint64_t program_id=1);
+    CpuFabricDispatchTool(TensorStateLibraryTool& library,CpuLawSettings settings);
     CpuFabricDispatchTool();                  // no library: the row refuses until a host gives it one; settings from configure()/saved state
     void configure(std::string dll,std::string entry,std::uint64_t batch,
                    std::uint32_t steps_per_loadout=1,std::uint64_t program_id=1);
+    bool configure(CpuLawSettings settings);
+    const CpuLawSettings& settings() const noexcept {return settings_;}
     bool serialize(OutputArchive& out) const override;
     bool deserialize(InputArchive& in) override;
-    const char* id_cstr() const noexcept override {return "nodus.fabric.dispatch.cpu";}
-    const char* name_cstr() const noexcept override {return "CPU fabric dispatch";}
+    const char* id_cstr() const noexcept override {return settings_.id.c_str();}
+    const char* name_cstr() const noexcept override {
+        return settings_.layout.kind==CpuLawLayout::Kind::Spring?"CPU fabric dispatch":"CPU law";
+    }
     ToolCaps caps() const override {return ToolCaps::None;}
     int32_t port_count() const override {return 2;}
     ToolPortSpec port_spec(int32_t index) const override {
@@ -34,17 +73,17 @@ public:
     void execute_stack(ToolStackContext&) override;
 private:
     TensorStateLibraryTool* library_=nullptr;
-    std::string dll_,entry_name_;
-    std::uint64_t batch_=0;
-    std::uint32_t steps_per_loadout_=1;
-    std::uint64_t program_id_=1;
+    CpuLawSettings settings_;
     void* module_=nullptr;
     void (*entry_)(void**,int32_t*)=nullptr;
     void (*reset_)()=nullptr;
     std::uint32_t (*take_)()=nullptr;
 };
+// The spring layout under the id nodus.fabric.dispatch.cpu.
 bool register_cpu_fabric_dispatcher(ToolRegistry& registry,
     TensorStateLibraryTool& library,const std::string& dll,
     const std::string& entry,std::uint64_t batch,
     std::uint32_t steps_per_loadout=1,std::uint64_t program_id=1);
+// Any layout under its own id (settings.id): one registered row per program.
+bool register_cpu_law_row(ToolRegistry& registry,TensorStateLibraryTool& library,const CpuLawSettings& settings);
 } // namespace nodus::gpu

@@ -1,6 +1,8 @@
 #pragma once
 
+#include "cpu_fabric_dispatch_tool.h"
 #include "gpu_shader_job_tool.h"
+#include "law_feed_tools.h"
 #include "gpu_fabric_dispatch_tool.h"
 #include "fabric_spring_state_tool.h"
 #include "fftfree_tool.h"
@@ -147,6 +149,27 @@ public:
         if(!library_||registry_.find(id)||
            !register_kernel_pipeline(registry_,id,std::move(components)))return false;
         registered_.push_back(std::move(id));
+        return true;
+    }
+
+    // A CPU law program on this library (cpu_fabric_dispatch_tool.h, law_feed_tools.h): the law row `law.id`, and, when
+    // their ids are set, its feed write and feed read rows; unregistered with the session like the other rows.
+    bool register_law_program(const CpuLawSettings& law,const LawFeedSettings& write,const LawFeedSettings& read){
+        if(!library_||registry_.find(law.id)||(!write.id.empty()&&registry_.find(write.id))||
+           (!read.id.empty()&&registry_.find(read.id)))return false;
+        std::vector<std::string> ids;
+        auto undo=[&]{for(auto it=ids.rbegin();it!=ids.rend();++it)registry_.unregister_tool(*it);return false;};
+        if(!register_cpu_law_row(registry_,*library_,law))return false;
+        ids.push_back(law.id);
+        if(!write.id.empty()){
+            if(!register_law_feed_write(registry_,*library_,write))return undo();
+            ids.push_back(write.id);
+        }
+        if(!read.id.empty()){
+            if(!register_law_feed_read(registry_,*library_,read))return undo();
+            ids.push_back(read.id);
+        }
+        registered_.insert(registered_.end(),ids.begin(),ids.end());
         return true;
     }
 
