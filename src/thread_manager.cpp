@@ -8,6 +8,7 @@
 #include "table_tensor_tool.h"
 #include "value_types.h"
 #include "common/tensors/abstraction/abstract_tensor.h"
+#include "common/tensors/abstraction/tensor_abi.h"
 #include "common/tensors/abstraction/in_memory_backend.h"
 #include "common/tensors/abstraction/tensor_registry.h"
 #include "common/tensors/abstraction/tensor_types.h"
@@ -1687,6 +1688,27 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
         raw_stack_to_float_values(*module_stack, stack_default_type, stack_snapshot);
         const float* tail_ptr = stack_snapshot.empty() ? nullptr : stack_snapshot.data();
         canvas_set_module_stack_tail(tick_canvas(req), mod_idx, tail_ptr, static_cast<int>(stack_snapshot.size()));
+        // The stack's top tensor is the module's image when it is a rank-2
+        // F64 field. Copy before the stack or mint can reclaim its handle.
+        nodus::tensors::AbstractTensorHandle preview_handle{};
+        NodusTensorDesc preview_desc{};
+        if (raw_stack_peek_abstract_tensor(*module_stack, preview_handle) &&
+            nodus_tensor_describe(preview_handle.id, &preview_desc) == NODUS_OK &&
+            preview_desc.dtype == NODUS_DTYPE_F64 && preview_desc.rank == 2 &&
+            preview_desc.shape[0] <= 4096 && preview_desc.shape[1] <= 4096 &&
+            preview_desc.element_count <= 1048576 &&
+            preview_desc.total_bytes == preview_desc.element_count * sizeof(double)) {
+            std::vector<double> preview_values(static_cast<size_t>(preview_desc.element_count));
+            if (nodus_tensor_read(preview_handle.id, 0, preview_values.data(), preview_desc.total_bytes) ==
+                static_cast<int64_t>(preview_desc.total_bytes)) {
+                gp_canvas_set_module_tensor_preview(tick_canvas(req), mod_idx, preview_values.data(),
+                    static_cast<int>(preview_desc.shape[1]), static_cast<int>(preview_desc.shape[0]));
+            } else {
+                gp_canvas_set_module_tensor_preview(tick_canvas(req), mod_idx, nullptr, 0, 0);
+            }
+        } else {
+            gp_canvas_set_module_tensor_preview(tick_canvas(req), mod_idx, nullptr, 0, 0);
+        }
         if (_tm_enabled) {
             auto _tm_end = std::chrono::high_resolution_clock::now();
             _tm_last_run_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(

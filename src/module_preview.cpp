@@ -17,6 +17,27 @@ void gp_module_preview_build(const GP_ModulePreviewInput* input, GP_ModulePrevie
     const int out_w = output->width_px;
     const int out_pitch = output->pitch_bytes;
 
+    if (input && input->tensor_values && input->tensor_width > 0 && input->tensor_height > 0) {
+        for (int y = 0; y < out_h; ++y) {
+            uint8_t* dst = output->rgba + y * out_pitch;
+            const int sy = std::min(input->tensor_height - 1,
+                static_cast<int>((static_cast<int64_t>(y) * input->tensor_height) / out_h));
+            for (int x = 0; x < out_w; ++x) {
+                const int sx = std::min(input->tensor_width - 1,
+                    static_cast<int>((static_cast<int64_t>(x) * input->tensor_width) / out_w));
+                const double value = input->tensor_values[static_cast<size_t>(sy) * input->tensor_width + sx];
+                const uint8_t intensity = std::isfinite(value)
+                    ? static_cast<uint8_t>(std::lround(std::clamp(value, 0.0, 1.0) * 255.0)) : 0;
+                const int i = x * 4;
+                dst[i + 0] = intensity;
+                dst[i + 1] = intensity;
+                dst[i + 2] = intensity;
+                dst[i + 3] = 255;
+            }
+        }
+        return;
+    }
+
     // If no stack data, draw a checker pattern so the preview region is visible.
     if (!input || input->stack_tail_count <= 0) {
         const int tile = 8;

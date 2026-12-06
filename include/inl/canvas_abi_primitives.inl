@@ -461,6 +461,13 @@ struct ModulePreviewBuffer {
     int pitch_bytes = 0;
 };
 
+struct ModuleTensorPreview {
+    std::mutex mutex;
+    std::vector<double> values;
+    int width = 0;
+    int height = 0;
+};
+
 struct ModuleStackTail {
     std::array<float, 64> values{};
     std::atomic<int> count{0};

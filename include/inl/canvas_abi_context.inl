@@ -94,6 +94,7 @@ struct GP_CanvasContextImpl {
     std::vector<ModuleFrameLedGroup> module_frame_leds;
     std::vector<ModuleFrameLink> module_frame_links;
     std::vector<ModulePreviewBuffer> module_preview_buffers;
+    std::vector<std::unique_ptr<ModuleTensorPreview>> module_tensor_preview;
     std::vector<ModuleStackTail> module_stack_tail;
     std::vector<std::unordered_map<int, std::vector<float>>> module_stack_snapshots;
     // Per-module per-row stack item metadata: pair(type_id, element_count)

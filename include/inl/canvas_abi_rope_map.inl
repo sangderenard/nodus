@@ -689,6 +689,26 @@ void canvas_set_module_stack_tail(GP_CanvasContext* canvas_, int module_idx, con
     module_stack_tail_write(owner, module_idx, values, count);
 }
 
+extern "C" int gp_canvas_set_module_tensor_preview(
+    GP_CanvasContext* canvas_, int module_idx, const double* values, int width, int height) {
+    auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(canvas_);
+    if (!ctx || module_idx < 0 || module_idx >= static_cast<int>(ctx->module_tensor_preview.size()) ||
+        width < 0 || height < 0 || width > 4096 || height > 4096 ||
+        static_cast<int64_t>(width) * height > 1048576 ||
+        (width && height && !values)) return 0;
+    auto& image = *ctx->module_tensor_preview[module_idx];
+    std::lock_guard<std::mutex> lock(image.mutex);
+    if (width && height) {
+        image.values.assign(values, values + static_cast<size_t>(width) * height);
+        image.width = width;
+        image.height = height;
+    } else {
+        image.values.clear();
+        image.width = image.height = 0;
+    }
+    return 1;
+}
+
 static bool module_has_tool(const GP_CanvasContextImpl* ctx, int module_idx, ModuleToolKind tool) {
     if (!ctx) return false;
     if (module_idx >= 0 && module_idx < static_cast<int>(ctx->module_io_rows.size())) {
@@ -896,6 +916,7 @@ static void canvas_clear_workspace(GP_CanvasContextImpl* ctx) {
     ctx->module_frame_leds.clear();
     ctx->module_frame_links.clear();
     ctx->module_preview_buffers.clear();
+    ctx->module_tensor_preview.clear();
     ctx->module_stack_tail.clear();
     ctx->module_stack_snapshots.clear();
     ctx->module_tool_stack.clear();
@@ -953,6 +974,7 @@ static void canvas_clear_module_table(GP_CanvasContextImpl* ctx, int module_idx)
         tail.count.store(0);
         tail.seq.store(tail.seq.load() + 1);
     }
+    gp_canvas_set_module_tensor_preview(reinterpret_cast<GP_CanvasContext*>(ctx), module_idx, nullptr, 0, 0);
     if (module_idx < static_cast<int>(ctx->module_chat_text.size())) ctx->module_chat_text[module_idx].clear();
     if (module_idx < static_cast<int>(ctx->module_chat_ttl.size())) ctx->module_chat_ttl[module_idx] = 0;
 }
@@ -1137,6 +1159,7 @@ static void canvas_destroy_module(GP_CanvasContextImpl* ctx, int module_idx) {
     erase_at(ctx->module_frame_leds);
     erase_at(ctx->module_frame_links);
     erase_at(ctx->module_preview_buffers);
+    erase_at(ctx->module_tensor_preview);
     erase_at(ctx->module_stack_tail);
     erase_at(ctx->module_stack_snapshots);
     erase_at(ctx->module_tool_stack);

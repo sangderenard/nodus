@@ -102,6 +102,10 @@ int gp_canvas_get_module_stack_tail(
 // Apply scheduler inspection values to a read-only mirror of this canvas.
 int gp_canvas_set_module_stack_tail(
     GP_CanvasContext* ctx, int module_idx, const float* values, int count);
+// Copy a completed rank-2 F64 stack tensor for the module preview. Empty
+// dimensions clear the image. The canvas owns the copy across UI ticks.
+int gp_canvas_set_module_tensor_preview(
+    GP_CanvasContext* ctx, int module_idx, const double* values, int width, int height);
 
 // rasterize into RGBA buffer sized width*height*4; returns 1 on success
 int gp_canvas_raster_rgba(GP_CanvasContext* ctx, uint8_t* out_rgba, int32_t out_len_bytes);

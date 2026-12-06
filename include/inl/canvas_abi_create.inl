@@ -148,6 +148,7 @@ extern "C" int gp_canvas_add_module(GP_CanvasContext* ctx_, const GP_CanvasModul
     c->module_frame_links.emplace_back();
     c->module_uuids.push_back(0ull);
     c->module_preview_buffers.emplace_back();
+    c->module_tensor_preview.emplace_back(std::make_unique<ModuleTensorPreview>());
     c->module_stack_tail.emplace_back();
     c->module_stack_snapshots.emplace_back();
     c->module_tool_stack.emplace_back();

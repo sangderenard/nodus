@@ -19,6 +19,11 @@ typedef struct GP_ModulePreviewInput {
     const void* receive_ptrs[16];
     float stack_tail[64];
     int32_t stack_tail_count;
+    // Owned by the canvas for this render call: row-major F64 image from the
+    // top AbstractTensor on the module stack.
+    const double* tensor_values;
+    int32_t tensor_width;
+    int32_t tensor_height;
     // Optional pointer to the module-local raw stack (typed values).
     RawStackFrame* raw_stack;
 } GP_ModulePreviewInput;

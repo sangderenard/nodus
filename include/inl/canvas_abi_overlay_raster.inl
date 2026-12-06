@@ -2291,6 +2291,15 @@ extern "C" int gp_canvas_raster_rgba(GP_CanvasContext* ctx_, uint8_t* out_rgba, 
             if (preview.hitboxes.size() < 1024) preview.hitboxes.resize(1024);
             GP_ModulePreviewInput input{};
             build_module_preview_input(ctx, mi, input);
+            std::vector<double> tensor_values;
+            if (mi < static_cast<int>(ctx->module_tensor_preview.size())) {
+                auto& image = *ctx->module_tensor_preview[mi];
+                std::lock_guard<std::mutex> lock(image.mutex);
+                tensor_values = image.values;
+                input.tensor_width = image.width;
+                input.tensor_height = image.height;
+                input.tensor_values = tensor_values.data();
+            }
             GP_ModulePreviewOutput output{};
             output.rgba = preview.rgba.data();
             output.width_px = preview.width_px;
