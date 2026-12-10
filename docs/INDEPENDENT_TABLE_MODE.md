@@ -103,6 +103,13 @@ ordered tokens with full-buffer refusals and retries. Fan-out, seeded cycles,
 dynamic edits, and a blocked-worker shutdown under an atomic wait remain to
 be qualified before a production KPN claim.
 
+A seeded cycle runs (2026-12-10): `tests/machine_bench_test.cpp` on the
+racked CRT bench, nine machine tables in mode 3 with a loop through the A/V
+receiver's tape monitor return, its edge seeded with one silent packet before
+the first step (`add_machine_bench`, the machine table's `delayed` line).
+Over 16 frames it matches the web runtime's run of the same bench sample for
+sample.
+
 The 2026-11-12 user-filespace CPU profile compares independent mode with
 max-rate synchronous scheduled ticks, three alternating 500 ms repetitions.
 Median row runs/s: one table at 0/100/1000/5000 us work was 7,944,520 /
