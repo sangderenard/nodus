@@ -158,6 +158,7 @@ int main(int argc, char** argv) {
                 frames, (unsigned long long)S, exec_mode, ahead, us, us / frames, (double(frames) * S / bench.rate) / (us * 1e-6),
                 double(steps) / frames);
     for (const auto h : silence) nodus_tensor_destroy(h);
+    for (const auto h : made.primed) nodus_tensor_destroy(h);
 
     // The web's: landing.f64 [frame][column][sample]; audio_<channel>.f32 [frame][sample], played as float32.
     const auto ref_landing = read_as<double>(args[1] + "/landing.f64");

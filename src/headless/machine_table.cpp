@@ -159,6 +159,11 @@ bool read_machine_table(const std::string& path, MachineTable& t, std::string* e
             std::string a, b;
             if (!(s >> a >> b)) return refuse(error, path + ": " + line);
             (key == "input" ? t.inputs : key == "output" ? t.outputs : t.previous).push_back({a, b});
+        } else if (key == "delayed") {
+            std::string socket;
+            int frames = 0;
+            if (!(s >> socket >> frames) || frames < 1) return refuse(error, path + ": " + line);
+            t.delayed[socket] = frames;
         } else if (key == "value") {
             std::string name, text;
             if (!(s >> name >> text)) return refuse(error, path + ": " + line);
@@ -321,6 +326,19 @@ bool add_machine_bench(NodusHeadlessGraph* graph, const MachineBench& bench, int
             return refuse(error, "the cable " + c.from + "/" + c.from_socket + " > " + c.to + "/" + c.to_socket);
         fed[{c.to, c.to_socket}] = true;
         leaves[{c.from, c.from_socket}] = true;
+        const auto late = b->delayed.find(c.to_socket);
+        for (int k = 0; late != b->delayed.end() && k < late->second; ++k) {
+            const std::uint64_t shape[1] = {b->frame};
+            const std::uint64_t h = nodus_tensor_create(NODUS_DTYPE_F64, 1, shape);
+            nodus_tensor_zero(h, 0, 0);
+            NodusHeadlessPublishResult res{};
+            if (!h || !nodus_headless_publish_edge_token(graph, e, &h, sizeof(h), &res) || !res.accepted) {
+                if (h) nodus_tensor_destroy(h);
+                return refuse(error, "the delayed cable " + c.from + "/" + c.from_socket + " > " + c.to + "/" +
+                                         c.to_socket + " could not start with its silence");
+            }
+            out.primed.push_back(h);
+        }
     }
     for (const auto& m : bench.machines) {
         const MachineTable& table = bench.kinds.at(m.kind);

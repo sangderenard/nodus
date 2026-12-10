@@ -45,6 +45,7 @@ struct MachineTable {
     std::vector<LawStage> stages;
     std::vector<std::pair<std::string, std::string>> inputs, outputs;   // (socket or name, field)
     std::vector<std::pair<std::string, std::string>> previous;          // (field, of)
+    std::map<std::string, int> delayed;   // input socket -> the frames late it reads its cable (a tape monitor's return)
     std::map<std::string, double> values;
 };
 
@@ -91,10 +92,15 @@ bool read_machine_bench(const std::string& path, MachineBench& out, std::string*
 struct BenchGraph {
     std::map<std::string, int32_t> module;   // placement -> table
     std::vector<std::string> inputs, outputs;
+    // The silent packets each edge into a delayed input started with (its frames of delay): the host destroys them
+    // when it is done with the bench.
+    std::vector<std::uint64_t> primed;
 };
 
 // Register every kind's rows, add every machine as one table (exec mode `exec_mode`, or the default when < 0), connect
-// every cable as a lossless edge of `slots` tensor packets, and declare the ports. Returns false with the reason.
+// every cable as a lossless edge of `slots` tensor packets, and declare the ports. A cable into a delayed input starts
+// with that many frames of silence on its edge, so it may close a loop of machines; a loop with no delayed input is
+// refused by the bench's composer before it gets here. Returns false with the reason.
 bool add_machine_bench(NodusHeadlessGraph* graph, const MachineBench& bench, int32_t exec_mode, int32_t slots,
                        BenchGraph& out, std::string* error);
 
