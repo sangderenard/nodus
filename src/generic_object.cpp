@@ -77,10 +77,26 @@ std::vector<std::string> ClassBinding::unbound_methods() const {
 }
 
 GenericObject::GenericObject(const ClassBinding& binding)
-    : GenericObject(binding, std::make_shared<nodus::TableObject>(binding.table_class())) {}
+    : GenericObject(binding, std::make_shared<nodus::TableObject>(binding.table_class())) {
+    owns_ = true;
+}
+
+GenericObject::GenericObject(const GenericObject& other)
+    : binding_(other.binding_),
+      object_(other.owns_ ? std::make_shared<nodus::TableObject>(*other.object_) : other.object_),
+      owns_(other.owns_),
+      slots_(other.slots_) {}
+
+GenericObject& GenericObject::operator=(const GenericObject& other) {
+    if (this != &other) {
+        GenericObject copy(other);
+        *this = std::move(copy);
+    }
+    return *this;
+}
 
 GenericObject::GenericObject(const ClassBinding& binding, std::shared_ptr<nodus::TableObject> object)
-    : binding_(&binding), object_(std::move(object)) {
+    : binding_(&binding), object_(std::move(object)), owns_(false) {
     if (!object_ || !object_->table_class().same_layout(binding.table_class())) {
         throw std::runtime_error("object of " + binding.identity() + ": the object is not laid out as its class");
     }

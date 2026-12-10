@@ -281,6 +281,34 @@ int main(int argc, char** argv) {
         bool refused = false;
         try { GenericObject wrong(tone, std::make_shared<nodus::TableObject>(other)); } catch (const std::exception&) { refused = true; }
         check(refused, "an object of another layout is refused");
+
+        // Copies: an owned object's copy has its own fields with the same values; a view's copy views the same table.
+        GenericObject owned(tone);
+        *static_cast<double*>(owned.data("phase")) = 7.0;
+        GenericObject owned_copy(owned);
+        check(owned.owns_storage() && owned_copy.owns_storage() && owned_copy.data("phase") != owned.data("phase") &&
+              *static_cast<double*>(owned_copy.data("phase")) == 7.0, "an owned object's copy has its own fields");
+        *static_cast<double*>(owned_copy.data("phase")) = 8.0;
+        check(*static_cast<double*>(owned.data("phase")) == 7.0, "writing the copy leaves the original");
+        GenericObject view_copy(over);
+        check(!over.owns_storage() && !view_copy.owns_storage() && view_copy.object() == table_object &&
+              view_copy.data("phase") == table_object->field("phase"), "a view's copy views the same table");
+        GenericObject assigned(tone);
+        assigned = owned;
+        check(assigned.owns_storage() && assigned.data("phase") != owned.data("phase") &&
+              *static_cast<double*>(assigned.data("phase")) == 7.0, "assignment copies an owned object's fields");
+        assigned = over;
+        check(!assigned.owns_storage() && assigned.object() == table_object, "assignment of a view views the table");
+        // A typed field's copy is its values; a handle slot is copied by value in both.
+        ClassSchema with_slot = from_table;
+        with_slot.fields.push_back({"label", "unknown", -1, 1, false});
+        ClassBinding slotted(with_slot);
+        GenericObject a1(slotted);
+        a1.field("label")->kind = SlotKind::Scalar;
+        a1.field("label")->scalar = 4.0;
+        GenericObject a2(a1);
+        a2.field("label")->scalar = 5.0;
+        check(a1.field("label")->scalar == 4.0 && a2.field("label")->scalar == 5.0, "handle slots copy by value");
     }
 
     if (failures) {

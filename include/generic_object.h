@@ -141,6 +141,17 @@ public:
     // Throws when it does not.
     GenericObject(const ClassBinding& binding, std::shared_ptr<nodus::TableObject> object);
 
+    // Copying: an object that owns its storage (the first constructor) copies it -- the copy has its own fields with
+    // the same values, as a copy duplicated every slot before fields were laid out. An object over another owner's
+    // storage (a table's) is a view of it, and its copy is another view of the same storage: copying a view never
+    // takes a table's state away from its table. Handle slots are copied by value in both.
+    GenericObject(const GenericObject& other);
+    GenericObject& operator=(const GenericObject& other);
+    GenericObject(GenericObject&&) noexcept = default;
+    GenericObject& operator=(GenericObject&&) noexcept = default;
+    // Whether this object owns its storage (a copy of it copies the fields) or views another owner's.
+    bool owns_storage() const { return owns_; }
+
     const ClassBinding& binding() const { return *binding_; }
     const std::string& identity() const { return binding_->identity(); }
 
@@ -170,6 +181,7 @@ public:
 private:
     const ClassBinding* binding_;
     std::shared_ptr<nodus::TableObject> object_;
+    bool owns_ = true;
     std::vector<SlotValue> slots_;
 };
 
