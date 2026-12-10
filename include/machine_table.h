@@ -100,7 +100,9 @@ struct BenchGraph {
 // Register every kind's rows, add every machine as one table (exec mode `exec_mode`, or the default when < 0), connect
 // every cable as a lossless edge of `slots` tensor packets, and declare the ports. A cable into a delayed input starts
 // with that many frames of silence on its edge, so it may close a loop of machines; a loop with no delayed input is
-// refused by the bench's composer before it gets here. Returns false with the reason.
+// refused by the bench's composer before it gets here. A bench with such a seeded cable runs in Free only
+// (exec_mode 3): in any other mode, the default included, it is refused before the graph changes, since a scheduled
+// mode subscribes Input at the newest packet and would skip the silence. Returns false with the reason.
 bool add_machine_bench(NodusHeadlessGraph* graph, const MachineBench& bench, int32_t exec_mode, int32_t slots,
                        BenchGraph& out, std::string* error);
 
