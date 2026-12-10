@@ -222,8 +222,10 @@ bool CpuFabricDispatchTool::run_on_object(ToolStackContext& context){
         const char* storage=nullptr;
         base[s]=static_cast<double*>(object.field(object.host,settings_.columns[s].c_str(),&count,&storage));
         const std::uint64_t want=sampled[s]?std::uint64_t(steps)*batch:batch;
-        if(!base[s]||!storage||std::strcmp(storage,"float64")!=0||count!=want){
-            std::fprintf(stderr,"CPU law %s: table field %s is not float64[%llu]\n",settings_.id.c_str(),
+        // A field may hold more than this law reads (a parameter a frame stage also reads holds a frame of copies;
+        // a previous-sample column its carry after the frame): the law reads its leading values.
+        if(!base[s]||!storage||std::strcmp(storage,"float64")!=0||count<want){
+            std::fprintf(stderr,"CPU law %s: table field %s is not float64[>= %llu]\n",settings_.id.c_str(),
                 settings_.columns[s].c_str(),static_cast<unsigned long long>(want));
             return false;
         }

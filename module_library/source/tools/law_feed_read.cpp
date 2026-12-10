@@ -40,7 +40,10 @@ bool read_columns(ToolStackContext& context, const LawFeedSettings& s) {
         if (packet) packets.push_back(packet);
     }
     std::size_t pushed = 0;
-    for (; ok && pushed < packets.size(); ++pushed) ok = raw_stack_push_abstract_tensor(stack, {packets[pushed]});
+    // The last column first, so columns[0] is on top: a table's Output rows take them in column order, as its Input
+    // rows give feed write its packets in column order.
+    for (; ok && pushed < packets.size(); ++pushed)
+        ok = raw_stack_push_abstract_tensor(stack, {packets[packets.size() - 1 - pushed]});
     if (!ok) {
         for (std::size_t k = 0; k < pushed; ++k) {
             nodus::tensors::AbstractTensorHandle back{};

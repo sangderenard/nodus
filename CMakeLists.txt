@@ -442,6 +442,9 @@ add_library(nodus_tensor_core SHARED
   # generic_object: one C++ shell type any foreign class becomes, filled from
   # a transportable schema -- no per-class codegen, no SSA class table.
   src/generic_object.cpp
+  # table_object: a stateful table's object (one per table, shared by its rows), the storage generic_object's fields
+  # take. One copy, here, for the canvas and the generic object alike.
+  src/table_object.cpp
   # The tool registry: one per process, like the tensor singletons above. A host that links canvas_tables_static and
   # a nodus_headless.dll it loads (a canvas row's nested canvas) must find the same plugin rows; with a copy in each
   # image, rows registered on one side were unknown to the other.
@@ -1072,7 +1075,7 @@ target_link_libraries(test_volunteer_cycle_link PRIVATE ${NODUS_LINK_LIBS})
 #   test_law_row_canvas <manifest> <inputs.f64> <expected.f64> <steps per packet> <nodus root> <module library root>
 #                       <row build root> [tolerance]
 # A machine as one stateful table: feed write, the CPU law row and feed read sharing the table's object.
-#   machine_table_test <manifest> <inputs.f64> <expected.f64> <steps per packet> <nodus root> <module library root> <row build root>
+#   machine_table_test <machine table> <inputs.f64> <expected.f64> [values] [tolerance]  (turing tools/build_machine_table.py)
 add_executable(machine_table_test tests/machine_table_test.cpp src/headless/nodus_headless_abi.cpp)
 target_compile_definitions(machine_table_test PRIVATE NODUS_HEADLESS_BUILD=1 NOMINMAX)
 target_link_libraries(machine_table_test PRIVATE canvas_tables_static nodus_runtime)

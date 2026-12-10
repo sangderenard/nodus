@@ -45,7 +45,7 @@ if(NODUS_CANVAS_SOURCES)
   list(FILTER NODUS_CANVAS_SOURCES EXCLUDE REGEX "[/\\\\]src[/\\\\]mem_backend_(host|opengl)\\.cpp$")
   list(FILTER NODUS_CANVAS_SOURCES EXCLUDE REGEX "[/\\\\]src[/\\\\]spirv_translation\\.cpp$")
   list(FILTER NODUS_CANVAS_SOURCES EXCLUDE REGEX "[/\\\\]src[/\\\\]kernels[/\\\\](kernel_spirv|kernel_ir_text|kernel_vulkan|kernel_opengl|kernel_eigen)\\.cpp$")
-  list(FILTER NODUS_CANVAS_SOURCES EXCLUDE REGEX "[/\\\\]src[/\\\\](vocabulary_actualizer|artifact_importer|generic_object)\\.cpp$")
+  list(FILTER NODUS_CANVAS_SOURCES EXCLUDE REGEX "[/\\\\]src[/\\\\](vocabulary_actualizer|artifact_importer|generic_object|table_object)\\.cpp$")
   # kernel_torch.cpp and mem_backend_torch.cpp include <torch/torch.h> unconditionally.
   # A NODUS_ENABLE_TORCH=OFF image (the Torch-free service build) leaves them out;
   # the Torch build keeps them. Both configurations must build.

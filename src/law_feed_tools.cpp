@@ -14,6 +14,13 @@
 #define NODUS_PLUGIN_DESTROY_NAME nodus_law_feed_read_destroy
 #define NODUS_PLUGIN_SOURCE_NAME nodus_law_feed_read_source
 #include "../module_library/source/tools/law_feed_read.cpp"
+#undef NODUS_PLUGIN_FACTORY_NAME
+#undef NODUS_PLUGIN_DESTROY_NAME
+#undef NODUS_PLUGIN_SOURCE_NAME
+#define NODUS_PLUGIN_FACTORY_NAME nodus_law_feed_previous_create
+#define NODUS_PLUGIN_DESTROY_NAME nodus_law_feed_previous_destroy
+#define NODUS_PLUGIN_SOURCE_NAME nodus_law_feed_previous_source
+#include "../module_library/source/tools/law_feed_previous.cpp"
 
 #include <functional>
 #include <memory>
@@ -60,6 +67,17 @@ bool register_law_feed_read(ToolRegistry& registry, const LawFeedSettings& setti
     item.factory = [settings] {
         return std::unique_ptr<ITool, std::function<void(ITool*)>>(new LawFeedReadTool(settings),
                                                                    [](ITool* t) { nodus_law_feed_read_destroy(t); });
+    };
+    return registry.register_tool(std::move(item));
+}
+bool register_law_feed_previous(ToolRegistry& registry, const LawFeedSettings& settings) {
+    if (!settings.valid() || !settings.object_mode() || settings.columns.size() % 2) return false;
+    ToolRegistry::Entry item;
+    item.id = settings.id; item.name = "Law feed previous"; item.caps = ToolCaps::None;
+    item.source_path = nodus_law_feed_previous_source();
+    item.factory = [settings] {
+        return std::unique_ptr<ITool, std::function<void(ITool*)>>(new LawFeedPreviousTool(settings),
+                                                                   [](ITool* t) { nodus_law_feed_previous_destroy(t); });
     };
     return registry.register_tool(std::move(item));
 }

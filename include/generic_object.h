@@ -22,11 +22,22 @@
 // backend group supplies it (inmemory, eigen, torch, onnx, a compiled
 // artifact) is the binder's choice, and the same schema binds against any of
 // them.
+//
+// Field storage follows the stateful table (table_object.h, owner 2026-12-10), which is the precedent: a field whose
+// type is one of Turing's C lane storage classes is laid out exactly as a table class lays it out -- `count` elements
+// of that storage class in one aligned block -- and lives in a TableObject. A generic object can be built over a
+// stateful table's own object, so the methods bound to its class act on the state every row of that table shares.
+// A class arriving as a table class (the C-friendly object the Turing compiler prints, nodus.table-class.v1) is a
+// schema with those fields and no methods yet. A field whose type is no storage class (a source type left
+// "unknown", say) has no layout: it keeps a handle slot, and the binding names it, as it names unbound methods.
 #pragma once
+
+#include "table_object.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -38,8 +49,9 @@ namespace nodus::oop {
 // producer needs nothing but the ability to write lines.
 struct FieldSchema {
     std::string name;
-    std::string type_name;      // canonical spelling, or "unknown"
+    std::string type_name;      // canonical spelling, or "unknown"; a C lane storage class lays the field out
     std::int32_t slot = -1;     // -1 => the destination assigns one
+    std::uint64_t count = 1;    // elements of type_name the field holds (a table class field's count)
     bool readonly = false;
 };
 
@@ -105,10 +117,17 @@ public:
     // methods is usable, and says exactly where it is not.
     std::vector<std::string> unbound_methods() const;
 
+    // The table class of the fields that have a storage class, laid out by table_object.h, and the fields that have
+    // none (they keep handle slots).
+    const nodus::TableClass& table_class() const { return table_class_; }
+    const std::vector<std::string>& unlaid_fields() const { return unlaid_; }
+
 private:
     ClassSchema schema_;
     std::unordered_map<std::string, std::int32_t> slots_;
     std::unordered_map<std::string, BoundMethod> methods_;
+    nodus::TableClass table_class_;
+    std::vector<std::string> unlaid_;
 };
 
 // An instance: a reference to its class binding plus its own slot storage.
@@ -116,20 +135,27 @@ private:
 // determined by the binding it points at.
 class GenericObject {
 public:
+    // Its own object, zeroed.
     explicit GenericObject(const ClassBinding& binding);
+    // Over an object another owner holds -- a stateful table's: the object must have the binding's table class.
+    // Throws when it does not.
+    GenericObject(const ClassBinding& binding, std::shared_ptr<nodus::TableObject> object);
 
     const ClassBinding& binding() const { return *binding_; }
     const std::string& identity() const { return binding_->identity(); }
+
+    // A laid-out field's elements by name (its storage class and count in *out_field), or nullptr when the class lays
+    // out no such field.
+    void* data(const std::string& name, const nodus::TableClassField** out_field = nullptr);
+    const std::shared_ptr<nodus::TableObject>& object() const { return object_; }
 
     SlotValue& at(std::int32_t slot) { return slots_[static_cast<std::size_t>(slot)]; }
     const SlotValue& at(std::int32_t slot) const {
         return slots_[static_cast<std::size_t>(slot)];
     }
 
-    // Field access by name, for callers that have a name rather than a slot.
-    // Returns nullptr when the class declares no such field -- never a
-    // default-constructed slot, which would read as "the field exists and is
-    // empty".
+    // An unlaid field's handle slot by name. Returns nullptr when the class declares no such field, or lays it out
+    // (read it with data()) -- never a default-constructed slot, which would read as "the field exists and is empty".
     SlotValue* field(const std::string& name);
     const SlotValue* field(const std::string& name) const;
 
@@ -143,6 +169,7 @@ public:
 
 private:
     const ClassBinding* binding_;
+    std::shared_ptr<nodus::TableObject> object_;
     std::vector<SlotValue> slots_;
 };
 
@@ -156,10 +183,14 @@ private:
 //   base Module
 //   field W float32 0
 //   field b float32 1 readonly
+//   field history float64 2 count 1024
 //   method forward abstract_tensor.matmul 1
 //
-// Parsing refuses a malformed document by line rather than guessing.
+// A field's `count N` (default 1) is its elements. Parsing refuses a malformed document by line rather than guessing.
 ClassSchema parse_class_schema(const std::string& text);
 std::string serialize_class_schema(const ClassSchema& schema);
+// A table class (the Turing-passed object) as a schema: its fields in order, their storage classes and counts, no
+// methods; origin "table".
+ClassSchema class_schema_from_table_class(const nodus::TableClass& cls);
 
 } // namespace nodus::oop

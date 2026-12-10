@@ -14,7 +14,7 @@
 // On a stateful table (table_object.h) with `columns` set, the rows work on the table's object instead of the library:
 //   feed write   Arguments: one F64 packet per column, columns[0] deepest, each as many values as its field holds;
 //                each is written into its field of the table's object. Returns nothing.
-//   feed read    No argument. Returns one F64 packet per column, columns[0] first pushed, each its field's values.
+//   feed read    No argument. Returns one F64 packet per column, columns[0] on top, each its field's values.
 // The table's rows then share the machine's state through those fields: no work token, receipt or library between
 // them, and any row can be replaced while the object keeps the state.
 #include "tensor_state_library_tool.h"
@@ -154,9 +154,35 @@ private:
     LawFeedSettings settings_;
 };
 
+// law_feed_previous (module_library/source/tools/law_feed_previous.cpp): the previous-sample columns of a stateful
+// table. Its columns are pairs (field, of): field holds steps + 1 values, of steps; field[k] = of[k - 1] and field[0]
+// is the carry, field[steps], which becomes of[steps - 1] for the next frame. It runs after the feed write that fills
+// `of` and before the laws that read `field`. No argument, no return; object mode only.
+class LawFeedPreviousTool final : public ITool {
+public:
+    LawFeedPreviousTool() = default;
+    explicit LawFeedPreviousTool(LawFeedSettings settings) : settings_(std::move(settings)) {}
+    const LawFeedSettings& settings() const noexcept { return settings_; }
+    bool serialize(OutputArchive& out) const override;
+    bool deserialize(InputArchive& in) override;
+    const char* id_cstr() const noexcept override { return settings_.id.empty() ? "nodus.law.feed.previous" : settings_.id.c_str(); }
+    const char* name_cstr() const noexcept override { return "Law feed previous"; }
+    ToolCaps caps() const override { return ToolCaps::None; }
+    int32_t port_count() const override { return 0; }
+    ToolPortSpec port_spec(int32_t) const override { return {}; }
+    void initialize(const ToolInitContext&) override;
+    void shutdown() override {}
+    void tick(double, HostAPI&) override {}
+    void render(RenderContext&) override {}
+    void execute_stack(ToolStackContext&) override;
+private:
+    LawFeedSettings settings_;
+};
+
 bool register_law_feed_write(ToolRegistry& registry, TensorStateLibraryTool& library, const LawFeedSettings& settings);
 bool register_law_feed_read(ToolRegistry& registry, TensorStateLibraryTool& library, const LawFeedSettings& settings);
 // Object-mode feed rows (settings.columns set) under their own ids: they work on their stateful table's fields.
 bool register_law_feed_write(ToolRegistry& registry, const LawFeedSettings& settings);
 bool register_law_feed_read(ToolRegistry& registry, const LawFeedSettings& settings);
+bool register_law_feed_previous(ToolRegistry& registry, const LawFeedSettings& settings);
 }  // namespace nodus::gpu
