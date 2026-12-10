@@ -150,6 +150,17 @@ struct ToolRowPortAccess {
     int32_t (*connected)(void* host, int32_t port) = nullptr;
 };
 
+// The table's object (include/table_object.h), for a table given a representative class: every row of the table reads
+// and writes the same fields, by name, during its execute_stack. A field is the object's own memory, never a copy.
+struct ToolTableObject {
+    void* host = nullptr;
+    // The class's identity.
+    const char* (*identity)(void* host) = nullptr;
+    // The field `name`: its bytes, with its element count and Turing storage class ("float64", ...); null when the
+    // class declares no such field.
+    void* (*field)(void* host, const char* name, uint64_t* out_count, const char** out_storage) = nullptr;
+};
+
 enum class ToolTensorRole : uint8_t { Owner = 0, Borrower = 1, Returns = 2 };
 
 // The table's used-up AbstractTensor handles, oldest first, offered to a Returns row (ITool::tensor_role). Every use
@@ -180,6 +191,8 @@ struct ToolStackContext {
     // mode. Trailing.
     double dt = 0.0;
     uint64_t tick_id = 0;
+    // The table's object when the table has a representative class; null for a table with none. Trailing.
+    const ToolTableObject* object = nullptr;
 };
 
 inline float tool_stack_pop(ToolStackFrame& frame) {

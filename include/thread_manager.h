@@ -10,6 +10,7 @@
 #include <vector>
 #include <memory>
 #include <string>
+#include "table_object.h"
 #include <array>
 #include <functional>
 #include "edge_reader_registry.h"
@@ -153,6 +154,7 @@ public:
             ExecMode exec_mode = ExecMode::Pooled;
             ModuleStackContract stack_contract = ModuleStackContract::Opaque;
             uint8_t stack_loopback = 0;  // 1 = the table keeps its stack from tick to tick (GraphRuntime)
+            std::shared_ptr<nodus::TableObject> object;  // the table's object when it has a class (GraphRuntime)
         };
 
     struct EdgeContract {

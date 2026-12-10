@@ -912,6 +912,7 @@ static void canvas_clear_workspace(GP_CanvasContextImpl* ctx) {
     ctx->module_io_rows.clear();
     ctx->graph->module_stack_contract.clear();
     ctx->graph->module_stack_loopback.clear();
+    ctx->graph->module_object.clear();
     ctx->module_table_rows.clear();
     ctx->module_frame_leds.clear();
     ctx->module_frame_links.clear();
@@ -1030,6 +1031,13 @@ static int canvas_clone_module(GP_CanvasContextImpl* ctx, int module_idx) {
     if (ctx->graph) {
         copy_mode(ctx->graph->module_stack_contract, ModuleStackContract::Opaque);
         copy_mode(ctx->graph->module_stack_loopback, static_cast<uint8_t>(0));
+        // A stateful table's clone holds its own object: the same class, the same values, not shared.
+        auto& objects = ctx->graph->module_object;
+        if (module_idx < static_cast<int>(objects.size()) && objects[static_cast<size_t>(module_idx)]) {
+            if (new_idx >= static_cast<int>(objects.size())) objects.resize(static_cast<size_t>(new_idx) + 1);
+            objects[static_cast<size_t>(new_idx)] =
+                std::make_shared<nodus::TableObject>(*objects[static_cast<size_t>(module_idx)]);
+        }
     }
     copy_mode(ctx->module_exec_mode, -1);
     // The clone carries each row's saved state (ITool::serialize), so a cloned table is configured as its source is:
@@ -1155,6 +1163,7 @@ static void canvas_destroy_module(GP_CanvasContextImpl* ctx, int module_idx) {
     erase_at(ctx->module_io_rows);
     erase_at(ctx->graph->module_stack_contract);
     erase_at(ctx->graph->module_stack_loopback);
+    erase_at(ctx->graph->module_object);
     erase_at(ctx->module_table_rows);
     erase_at(ctx->module_frame_leds);
     erase_at(ctx->module_frame_links);
@@ -6064,6 +6073,55 @@ extern "C" int gp_canvas_get_module_stack_loopback(GP_CanvasContext* ctx_, int m
     *out_on = module_idx < static_cast<int>(ctx->graph->module_stack_loopback.size())
         ? ctx->graph->module_stack_loopback[static_cast<size_t>(module_idx)] : 0;
     return 1;
+}
+
+extern "C" int gp_canvas_set_module_class(GP_CanvasContext* ctx_, int module_idx, const char* class_text) {
+    auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!ctx || module_idx < 0 || module_idx >= static_cast<int>(ctx->modules.size())) return 0;
+    auto& objects = ctx->graph->module_object;
+    if (module_idx >= static_cast<int>(objects.size())) objects.resize(static_cast<size_t>(module_idx) + 1);
+    auto& slot = objects[static_cast<size_t>(module_idx)];
+    if (!class_text || !*class_text) {
+        slot.reset();
+        return 1;
+    }
+    nodus::TableClass cls;
+    std::string error;
+    if (!nodus::parse_table_class(class_text, &cls, &error)) {
+        fprintf(stderr, "gp_canvas_set_module_class: table %d: %s\n", module_idx, error.c_str());
+        return 0;
+    }
+    if (slot && slot->table_class().same_layout(cls)) return 1;   // the same class: the object and its values stay
+    slot = std::make_shared<nodus::TableObject>(std::move(cls));
+    return 1;
+}
+
+extern "C" int gp_canvas_get_module_class(GP_CanvasContext* ctx_, int module_idx, char* out, int capacity,
+                                          int* out_needed) {
+    auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!ctx || !out_needed || module_idx < 0 || module_idx >= static_cast<int>(ctx->modules.size())) return 0;
+    const auto& objects = ctx->graph->module_object;
+    const auto* object = module_idx < static_cast<int>(objects.size()) ? objects[static_cast<size_t>(module_idx)].get()
+                                                                       : nullptr;
+    const std::string text = object ? nodus::serialize_table_class(object->table_class()) : std::string();
+    *out_needed = static_cast<int>(text.size() + 1);
+    if (!out || capacity < *out_needed) return 0;
+    std::memcpy(out, text.c_str(), text.size() + 1);
+    return 1;
+}
+
+extern "C" void* gp_canvas_module_object_field(GP_CanvasContext* ctx_, int module_idx, const char* name,
+                                               unsigned long long* out_count, const char** out_storage) {
+    auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!ctx || !name || module_idx < 0 || module_idx >= static_cast<int>(ctx->graph->module_object.size())) return nullptr;
+    auto* object = ctx->graph->module_object[static_cast<size_t>(module_idx)].get();
+    if (!object) return nullptr;
+    const nodus::TableClassField* f = nullptr;
+    void* data = object->field(name, &f);
+    if (!data) return nullptr;
+    if (out_count) *out_count = f->count;
+    if (out_storage) *out_storage = f->storage.c_str();
+    return data;
 }
 
 extern "C" int gp_canvas_get_module_stack_contract(GP_CanvasContext* ctx_, int module_idx,

@@ -859,6 +859,7 @@ extern "C" int32_t nodus_headless_load_file(NodusHeadlessGraph* g, const char* p
     struct ModulePolicy { int32_t module; int32_t exec; int32_t stack; };
     std::vector<ModulePolicy> trailer_policies;
     std::vector<std::pair<int32_t, int32_t>> trailer_loopbacks;  // MODULE_STACK_LOOPBACK module on
+    std::map<int32_t, std::string> trailer_classes;               // MODULE_CLASS / MODULE_CLASS_FIELD, per module
     std::vector<nodus::contracts::CanvasContractPorts::Record> trailer_contract_ports;
     {
         std::ifstream ifs(path);
@@ -903,6 +904,16 @@ extern "C" int32_t nodus_headless_load_file(NodusHeadlessGraph* g, const char* p
                     return 0;
                 }
                 trailer_loopbacks.emplace_back(module, on);
+            } else if (tag == "MODULE_CLASS" || tag == "MODULE_CLASS_FIELD") {
+                int32_t module = -1;
+                std::string rest;
+                if (!(ss >> module) || module < 0 || !std::getline(ss, rest) ||
+                    (tag == "MODULE_CLASS" ? trailer_classes.count(module) != 0 : trailer_classes.count(module) == 0)) {
+                    std::fprintf(stderr, "nodus_headless_load_file: malformed record: %s\n", line.c_str());
+                    return 0;
+                }
+                if (tag == "MODULE_CLASS") trailer_classes[module] = "nodus.table-class.v1\nclass" + rest + "\n";
+                else trailer_classes[module] += "field" + rest + "\n";
             }
         }
     }
@@ -911,6 +922,12 @@ extern "C" int32_t nodus_headless_load_file(NodusHeadlessGraph* g, const char* p
         if (!nodus_headless_set_module_exec_mode(g, policy.module, policy.exec) ||
             !nodus_headless_set_module_stack_contract(g, policy.module, policy.stack)) {
             std::fprintf(stderr, "nodus_headless_load_file: cannot restore MODULE_POLICY %d\n", policy.module);
+            return 0;
+        }
+    }
+    for (const auto& cls : trailer_classes) {
+        if (!nodus_headless_set_module_class(g, cls.first, cls.second.c_str())) {
+            std::fprintf(stderr, "nodus_headless_load_file: cannot restore MODULE_CLASS %d\n", cls.first);
             return 0;
         }
     }
@@ -1007,6 +1024,19 @@ extern "C" int32_t nodus_headless_save_file(NodusHeadlessGraph* g, const char* p
         int32_t loopback = 0;
         if (!nodus_headless_get_module_stack_loopback(g, module, &loopback)) return 0;
         if (loopback) trailer << "MODULE_STACK_LOOPBACK " << module << " 1\n";
+        int32_t needed = 0;
+        nodus_headless_get_module_class(g, module, nullptr, 0, &needed);
+        if (needed > 1) {
+            std::string text(static_cast<size_t>(needed), '\0');
+            if (!nodus_headless_get_module_class(g, module, text.data(), needed, &needed)) return 0;
+            std::istringstream lines(text.c_str());
+            std::string line;
+            std::getline(lines, line);                                   // nodus.table-class.v1
+            while (std::getline(lines, line)) {
+                if (line.rfind("class ", 0) == 0) trailer << "MODULE_CLASS " << module << " " << line.substr(6) << "\n";
+                else if (line.rfind("field ", 0) == 0) trailer << "MODULE_CLASS_FIELD " << module << " " << line.substr(6) << "\n";
+            }
+        }
     }
     for (const auto& e : g->edges) {
         if (!e.configured) continue;
@@ -1139,6 +1169,30 @@ extern "C" int32_t nodus_headless_get_module_stack_loopback(
     NodusHeadlessGraph* g, int32_t module_idx, int32_t* out_on) {
     if (!g || !g->ctx) return 0;
     return gp_canvas_get_module_stack_loopback(g->ctx, module_idx, out_on);
+}
+
+extern "C" int32_t nodus_headless_set_module_class(
+    NodusHeadlessGraph* g, int32_t module_idx, const char* class_text) {
+    if (!g || !g->ctx) return 0;
+    return gp_canvas_set_module_class(g->ctx, module_idx, class_text);
+}
+
+extern "C" int32_t nodus_headless_get_module_class(
+    NodusHeadlessGraph* g, int32_t module_idx, char* out, int32_t capacity, int32_t* out_needed) {
+    if (!g || !g->ctx || !out_needed) return 0;
+    int needed = 0;
+    const int ok = gp_canvas_get_module_class(g->ctx, module_idx, out, capacity, &needed);
+    *out_needed = needed;
+    return ok;
+}
+
+extern "C" void* nodus_headless_module_object_field(
+    NodusHeadlessGraph* g, int32_t module_idx, const char* name, uint64_t* out_count, const char** out_storage) {
+    if (!g || !g->ctx) return nullptr;
+    unsigned long long count = 0;
+    void* data = gp_canvas_module_object_field(g->ctx, module_idx, name, &count, out_storage);
+    if (data && out_count) *out_count = count;
+    return data;
 }
 
 extern "C" int32_t nodus_headless_set_module_exec_mode(

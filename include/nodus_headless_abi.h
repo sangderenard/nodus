@@ -217,6 +217,16 @@ NODUS_HEADLESS_API int32_t nodus_headless_set_module_stack_loopback(
     NodusHeadlessGraph* g, int32_t module_idx, int32_t on);
 NODUS_HEADLESS_API int32_t nodus_headless_get_module_stack_loopback(
     NodusHeadlessGraph* g, int32_t module_idx, int32_t* out_on);
+// A stateful table (include/table_object.h): its representative class, a nodus.table-class.v1 document; the table
+// then holds one object whose fields all its rows share. Saved with the canvas (MODULE_CLASS, MODULE_CLASS_FIELD).
+// null or "" leaves the table with no class. See gp_canvas_set_module_class / gp_canvas_get_module_class.
+NODUS_HEADLESS_API int32_t nodus_headless_set_module_class(
+    NodusHeadlessGraph* g, int32_t module_idx, const char* class_text);
+NODUS_HEADLESS_API int32_t nodus_headless_get_module_class(
+    NodusHeadlessGraph* g, int32_t module_idx, char* out, int32_t capacity, int32_t* out_needed);
+// A field of the table's object, the host's own access to it (the object's memory, never a copy); null for none.
+NODUS_HEADLESS_API void* nodus_headless_module_object_field(
+    NodusHeadlessGraph* g, int32_t module_idx, const char* name, uint64_t* out_count, const char** out_storage);
 NODUS_HEADLESS_API int32_t nodus_headless_set_module_exec_mode(
     NodusHeadlessGraph* g, int32_t module_idx, int32_t mode);
 NODUS_HEADLESS_API int32_t nodus_headless_get_module_exec_mode(

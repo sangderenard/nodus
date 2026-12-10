@@ -41,4 +41,26 @@ bool register_law_feed_read(ToolRegistry& registry, TensorStateLibraryTool& libr
     };
     return registry.register_tool(std::move(item));
 }
+bool register_law_feed_write(ToolRegistry& registry, const LawFeedSettings& settings) {
+    if (!settings.valid() || !settings.object_mode()) return false;
+    ToolRegistry::Entry item;
+    item.id = settings.id; item.name = "Law feed write"; item.caps = ToolCaps::None;
+    item.source_path = nodus_law_feed_write_source();
+    item.factory = [settings] {
+        return std::unique_ptr<ITool, std::function<void(ITool*)>>(new LawFeedWriteTool(settings),
+                                                                   [](ITool* t) { nodus_law_feed_write_destroy(t); });
+    };
+    return registry.register_tool(std::move(item));
+}
+bool register_law_feed_read(ToolRegistry& registry, const LawFeedSettings& settings) {
+    if (!settings.valid() || !settings.object_mode()) return false;
+    ToolRegistry::Entry item;
+    item.id = settings.id; item.name = "Law feed read"; item.caps = ToolCaps::None;
+    item.source_path = nodus_law_feed_read_source();
+    item.factory = [settings] {
+        return std::unique_ptr<ITool, std::function<void(ITool*)>>(new LawFeedReadTool(settings),
+                                                                   [](ITool* t) { nodus_law_feed_read_destroy(t); });
+    };
+    return registry.register_tool(std::move(item));
+}
 }  // namespace nodus::gpu

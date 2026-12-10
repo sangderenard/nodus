@@ -562,6 +562,16 @@ int gp_canvas_get_module_stack_contract(GP_CanvasContext* ctx, int module_idx, i
 // Stack loopback: 1 = the table keeps its stack from tick to tick (a refused tensor stays on it), 0 = reset each tick.
 int gp_canvas_set_module_stack_loopback(GP_CanvasContext* ctx, int module_idx, int on);
 int gp_canvas_get_module_stack_loopback(GP_CanvasContext* ctx, int module_idx, int* out_on);
+// A stateful table (include/table_object.h): give the table a representative class (a nodus.table-class.v1 document)
+// and it holds one object of it, whose fields all its rows share. The same class again keeps the object and its
+// values; another class makes a new, zeroed object; null or "" leaves the table with no class. 0 on a refused class.
+int gp_canvas_set_module_class(GP_CanvasContext* ctx, int module_idx, const char* class_text);
+// The table's class document into out (capacity bytes, NUL-terminated); *out_needed is its size with the NUL, 1 for a
+// table with no class. 0 when out is too small (and *out_needed says how large).
+int gp_canvas_get_module_class(GP_CanvasContext* ctx, int module_idx, char* out, int capacity, int* out_needed);
+// A field of the table's object, as the host sees it (its own memory, never a copy); null for no such field or class.
+void* gp_canvas_module_object_field(GP_CanvasContext* ctx, int module_idx, const char* name,
+                                    unsigned long long* out_count, const char** out_storage);
 // Per-module execution mode: -1 inherits the canvas choice, 0 sequential,
 // 1 pooled, 2 slip, 3 independent Free table worker. Set before stepping or
 // at a quiescent graph-edit boundary.

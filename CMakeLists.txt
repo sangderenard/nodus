@@ -1071,6 +1071,27 @@ target_link_libraries(test_volunteer_cycle_link PRIVATE ${NODUS_LINK_LIBS})
 # state carried in the tensor state library between packets (include/cpu_fabric_dispatch_tool.h, law_feed_tools.h).
 #   test_law_row_canvas <manifest> <inputs.f64> <expected.f64> <steps per packet> <nodus root> <module library root>
 #                       <row build root> [tolerance]
+# A machine as one stateful table: feed write, the CPU law row and feed read sharing the table's object.
+#   machine_table_test <manifest> <inputs.f64> <expected.f64> <steps per packet> <nodus root> <module library root> <row build root>
+add_executable(machine_table_test tests/machine_table_test.cpp src/headless/nodus_headless_abi.cpp)
+target_compile_definitions(machine_table_test PRIVATE NODUS_HEADLESS_BUILD=1 NOMINMAX)
+target_link_libraries(machine_table_test PRIVATE canvas_tables_static nodus_runtime)
+target_compile_features(machine_table_test PRIVATE cxx_std_20)
+if(WIN32)
+  target_link_libraries(machine_table_test PRIVATE ${NODUS_NET_LIBS})
+endif()
+
+# A stateful table: a table given a representative class holds one object whose fields its rows share
+# (include/table_object.h).
+add_executable(table_object_test tests/table_object_test.cpp src/headless/nodus_headless_abi.cpp)
+target_compile_definitions(table_object_test PRIVATE NODUS_HEADLESS_BUILD=1 NOMINMAX)
+target_link_libraries(table_object_test PRIVATE canvas_tables_static nodus_runtime)
+target_compile_features(table_object_test PRIVATE cxx_std_20)
+if(WIN32)
+  target_link_libraries(table_object_test PRIVATE ${NODUS_NET_LIBS})
+endif()
+add_test(NAME table_object_test COMMAND table_object_test)
+
 add_executable(test_law_row_canvas tests/law_row_canvas_test.cpp src/headless/nodus_headless_abi.cpp)
 target_compile_definitions(test_law_row_canvas PRIVATE NODUS_HEADLESS_BUILD=1 NOMINMAX)
 target_link_libraries(test_law_row_canvas PRIVATE canvas_tables_static nodus_runtime)

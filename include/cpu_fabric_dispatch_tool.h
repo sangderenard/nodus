@@ -15,6 +15,10 @@
 // the row stride when steps > 1), inputs 0..23, outputs 24/25, and, when steps > 1 only, the neighbour gather over
 // 5-8/11-14/17 before each step and the feedback 24 -> 17, 25 -> 23 after it. A law layout carries its state after
 // every step, so the state lives in the library between jobs.
+//
+// On a stateful table (table_object.h) a law row with `columns` set runs on the table's object instead: buffer i is
+// the field columns[i] (inputs, then outputs), a per-sample buffer's field holding steps * batch values and any other
+// batch. It takes nothing from the stack and leaves nothing on it: the table's rows share the state through its fields.
 #include "tensor_state_library_tool.h"
 #include "tool_registry.h"
 
@@ -39,6 +43,8 @@ struct CpuLawSettings {
     std::uint32_t steps = 1;
     std::uint64_t program_id = 1;
     CpuLawLayout layout = CpuLawLayout::spring();
+    std::vector<std::string> columns;   // the table object's field for each buffer, inputs then outputs (object mode)
+    bool object_mode() const { return !columns.empty(); }
 };
 
 class CpuFabricDispatchTool final : public ITool {
@@ -60,8 +66,9 @@ public:
         return settings_.layout.kind==CpuLawLayout::Kind::Spring?"CPU fabric dispatch":"CPU law";
     }
     ToolCaps caps() const override {return ToolCaps::None;}
-    int32_t port_count() const override {return 2;}
+    int32_t port_count() const override {return settings_.object_mode()?0:2;}
     ToolPortSpec port_spec(int32_t index) const override {
+        if(settings_.object_mode())return {};   // no stack argument or return: it works on the table's fields
         if(index==0)return {ToolPortKind::Argument,1};
         if(index==1)return {ToolPortKind::Return,1};
         return {};
@@ -79,6 +86,8 @@ public:
         return index==0?ToolRowPort{ToolPortKind::Argument,0.0f,0.5f,"blank",8}:ToolRowPort{};
     }
 private:
+    bool run_on_object(ToolStackContext& context);
+    void open_program();   // loads settings_.dll and its entry, once a configuration names them
     TensorStateLibraryTool* library_=nullptr;
     CpuLawSettings settings_;
     void* module_=nullptr;
@@ -93,4 +102,7 @@ bool register_cpu_fabric_dispatcher(ToolRegistry& registry,
     std::uint32_t steps_per_loadout=1,std::uint64_t program_id=1);
 // Any layout under its own id (settings.id): one registered row per program.
 bool register_cpu_law_row(ToolRegistry& registry,TensorStateLibraryTool& library,const CpuLawSettings& settings);
+// An object-mode law row (settings.columns set) under its own id: it runs on its stateful table's fields and needs no
+// library.
+bool register_cpu_law_row(ToolRegistry& registry,const CpuLawSettings& settings);
 } // namespace nodus::gpu

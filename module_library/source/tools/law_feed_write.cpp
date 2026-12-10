@@ -21,9 +21,46 @@ void LawFeedWriteTool::initialize(const ToolInitContext& ctx) {
         if (in.ok()) deserialize(in);
     }
 }
+namespace {
+// Object mode: each column's packet into its field of the table's object. Packets are popped last column first; on a
+// refusal every packet popped goes back, in order, and nothing has been written.
+bool write_columns(ToolStackContext& context, const LawFeedSettings& s) {
+    auto& stack = *context.stack.raw;
+    const auto& object = *context.object;
+    std::vector<nodus::tensors::AbstractTensorHandle> packets(s.columns.size());
+    std::size_t popped = 0;
+    std::vector<std::pair<void*, std::uint64_t>> fields(s.columns.size());
+    bool ok = true;
+    for (std::size_t k = s.columns.size(); ok && k-- > 0;) {
+        ok = raw_stack_pop_abstract_tensor(stack, packets[k]);
+        if (ok) ++popped;
+        uint64_t count = 0;
+        const char* storage = nullptr;
+        void* field = ok ? object.field(object.host, s.columns[k].c_str(), &count, &storage) : nullptr;
+        NodusTensorDesc desc{};
+        ok = ok && field && storage && std::strcmp(storage, "float64") == 0 &&
+             nodus_tensor_describe(packets[k].id, &desc) == NODUS_OK && desc.dtype == NODUS_DTYPE_F64 &&
+             desc.total_bytes == count * sizeof(double);
+        if (ok) fields[k] = {field, count * sizeof(double)};
+    }
+    for (std::size_t k = 0; ok && k < s.columns.size(); ++k)
+        ok = nodus_tensor_read(packets[k].id, 0, fields[k].first, fields[k].second) == static_cast<int64_t>(fields[k].second);
+    if (!ok) {
+        for (std::size_t k = s.columns.size() - popped; k < s.columns.size(); ++k) raw_stack_push_abstract_tensor(stack, packets[k]);
+        return false;
+    }
+    return true;   // a Borrower: the packets go back through the table's returns row
+}
+}  // namespace
+
 void LawFeedWriteTool::execute_stack(ToolStackContext& context) {
     context.succeeded = false;
-    if (!context.stack.raw || !library_ || !settings_.valid()) return;
+    if (!context.stack.raw || !settings_.valid()) return;
+    if (settings_.object_mode()) {
+        context.succeeded = context.object && write_columns(context, settings_);
+        return;
+    }
+    if (!library_) return;
     auto& stack = *context.stack.raw;
     nodus::tensors::AbstractTensorHandle packet{};
     if (!raw_stack_pop_abstract_tensor(stack, packet)) return;

@@ -193,6 +193,20 @@ static uint64_t canvas_contact_key(GP_CanvasContext* cvs, int module_idx, int co
     return trid;
 }
 
+// A stateful table's object, as its rows see it (ToolTableObject): the table's fields, by name.
+static const char* table_object_identity(void* host) {
+    return static_cast<nodus::TableObject*>(host)->table_class().identity.c_str();
+}
+static void* table_object_field(void* host, const char* name, uint64_t* out_count, const char** out_storage) {
+    if (!host || !name) return nullptr;
+    const nodus::TableClassField* f = nullptr;
+    void* data = static_cast<nodus::TableObject*>(host)->field(name, &f);
+    if (!data) return nullptr;
+    if (out_count) *out_count = f->count;
+    if (out_storage) *out_storage = f->storage.c_str();
+    return data;
+}
+
 // A row's authority over its own ports during its tick (research case 075069677cb74e3f9794914c9009cec5). The row's port
 // p is the contact GP_CANVAS_ROW_PORT_CONTACT_BASE + row x GP_CANVAS_ROW_PORT_STRIDE + p; its edge is found and keyed
 // exactly as an Output row (writer) or Input row (reader) finds and keys the edge at its contact.
@@ -541,7 +555,7 @@ bool ThreadManager::free_request_matches(const TickRequest& req) const {
         if (a.module_idx != b.module_idx || a.table != b.table || a.in_count != b.in_count ||
             a.out_count != b.out_count || a.sim_enabled != b.sim_enabled ||
             a.module_skip != b.module_skip || a.exec_skip_count != b.exec_skip_count ||
-            a.exec_mode != b.exec_mode || a.stack_contract != b.stack_contract) return false;
+            a.exec_mode != b.exec_mode || a.stack_contract != b.stack_contract || a.object != b.object) return false;
     }
     for (size_t i = 0; i < req.edges.size(); ++i) {
         const auto& a = old.edges[i];
@@ -876,6 +890,13 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
             (stack_type_info && stack_type_info->size > 0 ? stack_type_info->size : sizeof(double));
         // A table set in stack loopback keeps its stack: what a row refused is still on it this tick.
         if (!mod.stack_loopback) reset_module_tool_stack(*module_stack);
+        // A stateful table: every row of this tick shares the table's object.
+        ToolTableObject table_object;
+        if (mod.object) {
+            table_object.host = mod.object.get();
+            table_object.identity = &table_object_identity;
+            table_object.field = &table_object_field;
+        }
         std::vector<float> stack_snapshot;
         auto push_value = [&](float value) {
             double dv = static_cast<double>(value);
@@ -1131,6 +1152,7 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                         tctx.stack = frame;
                         tctx.dt = req.dt;
                         tctx.tick_id = req.tick_id;
+                        tctx.object = mod.object ? &table_object : nullptr;
                         // The row's own ports, if it declares any: it reads and writes them itself during this tick.
                         RowPortBinding row_port_binding;
                         ToolRowPortAccess row_port_access;

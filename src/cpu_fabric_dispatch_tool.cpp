@@ -23,6 +23,22 @@ bool register_cpu_law_row(ToolRegistry& registry,TensorStateLibraryTool& library
     };
     return registry.register_tool(std::move(item));
 }
+bool register_cpu_law_row(ToolRegistry& registry,const CpuLawSettings& settings){
+    if(!settings.object_mode()||settings.dll.empty()||settings.entry.empty()||!settings.batch||!settings.steps||
+       settings.steps>4096||!settings.layout.valid())return false;
+    ToolRegistry::Entry item;
+    item.id=settings.id;
+    item.name="CPU law";
+    item.caps=ToolCaps::None;
+    item.source_path=nodus_cpu_fabric_dispatch_source();
+    item.factory=[settings]{
+        auto* row=new CpuFabricDispatchTool();
+        row->configure(settings);
+        return std::unique_ptr<ITool,std::function<void(ITool*)>>(
+            row,[](ITool* value){nodus_cpu_fabric_dispatch_destroy(value);});
+    };
+    return registry.register_tool(std::move(item));
+}
 bool register_cpu_fabric_dispatcher(ToolRegistry& registry,
     TensorStateLibraryTool& library,const std::string& dll,
     const std::string& entry,std::uint64_t batch,

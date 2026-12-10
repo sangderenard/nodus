@@ -21,9 +21,46 @@ void LawFeedReadTool::initialize(const ToolInitContext& ctx) {
         if (in.ok()) deserialize(in);
     }
 }
+namespace {
+// Object mode: one F64 packet per column from its field of the table's object, columns[0] pushed first. On a refusal
+// the packets made are destroyed and the stack is as it was.
+bool read_columns(ToolStackContext& context, const LawFeedSettings& s) {
+    auto& stack = *context.stack.raw;
+    const auto& object = *context.object;
+    std::vector<std::uint64_t> packets;
+    bool ok = true;
+    for (std::size_t k = 0; ok && k < s.columns.size(); ++k) {
+        uint64_t count = 0;
+        const char* storage = nullptr;
+        const void* field = object.field(object.host, s.columns[k].c_str(), &count, &storage);
+        ok = field && storage && std::strcmp(storage, "float64") == 0;
+        const std::uint64_t shape[1] = {count};
+        const std::uint64_t packet = ok ? nodus::mint_blank_or_create(context, 0, NODUS_DTYPE_F64, 1, shape) : 0;
+        ok = ok && packet && nodus_tensor_write(packet, 0, field, count * sizeof(double)) == static_cast<int64_t>(count * sizeof(double));
+        if (packet) packets.push_back(packet);
+    }
+    std::size_t pushed = 0;
+    for (; ok && pushed < packets.size(); ++pushed) ok = raw_stack_push_abstract_tensor(stack, {packets[pushed]});
+    if (!ok) {
+        for (std::size_t k = 0; k < pushed; ++k) {
+            nodus::tensors::AbstractTensorHandle back{};
+            raw_stack_pop_abstract_tensor(stack, back);
+        }
+        for (const auto p : packets) nodus_tensor_destroy(p);
+        return false;
+    }
+    return true;
+}
+}  // namespace
+
 void LawFeedReadTool::execute_stack(ToolStackContext& context) {
     context.succeeded = false;
-    if (!context.stack.raw || !library_ || !settings_.valid()) return;
+    if (!context.stack.raw || !settings_.valid()) return;
+    if (settings_.object_mode()) {
+        context.succeeded = context.object && read_columns(context, settings_);
+        return;
+    }
+    if (!library_) return;
     auto& stack = *context.stack.raw;
     nodus::tensors::AbstractTensorHandle receipt{};
     if (!raw_stack_pop_abstract_tensor(stack, receipt)) return;
