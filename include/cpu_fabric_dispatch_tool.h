@@ -36,6 +36,23 @@ struct CpuLawLayout {
     static CpuLawLayout spring();
     bool valid() const;
 };
+// A lookup (object mode): before each step the row reads a medium at a position the table's fields give, into a
+// field the law reads, as the web's host does between samples. The medium is loaded whole: a field of the table
+// (storage uint64) holds the handle of a tensor with all of it, F32 or F64, any size; a handle of 0 is no medium and
+// reads 0.
+//   image  tensor [height, width] of luminance; at = (pixel, line), grid = (pixels, lines): pixel and line are floored,
+//          0 outside the grid, else the medium's texel at ((pixel + 0.5) / pixels * width, (line + 0.5) / lines *
+//          height), floored and clamped to the medium.
+//   audio  tensor [channels, samples]; at = (time in seconds), rate = the field holding the medium's sample rate:
+//          channel min(channel, channels - 1), sample floor(time * rate), 0 outside the medium.
+// A position, grid or rate field holding a frame of values is read at the step; one holding a single value, at it.
+struct CpuLawLookup {
+    enum class Kind : std::uint32_t { Image = 0, Audio = 1 };
+    Kind kind = Kind::Image;
+    std::string target, medium, rate;
+    std::vector<std::string> at, grid;
+    std::uint32_t channel = 0;
+};
 struct CpuLawSettings {
     std::string id = "nodus.fabric.dispatch.cpu";
     std::string dll, entry;
@@ -44,6 +61,7 @@ struct CpuLawSettings {
     std::uint64_t program_id = 1;
     CpuLawLayout layout = CpuLawLayout::spring();
     std::vector<std::string> columns;   // the table object's field for each buffer, inputs then outputs (object mode)
+    std::vector<CpuLawLookup> lookups;  // read before each step (object mode)
     bool object_mode() const { return !columns.empty(); }
 };
 

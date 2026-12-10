@@ -1,0 +1,101 @@
+// machine_table.h -- a machine as one stateful table, from the files Turing prints for it (owner design, 2026-12-10).
+//
+// Turing (tools/build_machine_table.py) prints a machine kind's class (nodus.table-class.v1, include/table_object.h)
+// and its table (nodus.machine-table.v1): the stages in order, each a CPU law row (nodus.cpu-law-row.v1), the input
+// and output sockets with their fields, the previous-sample columns and the values. A host reads the table, registers
+// its rows once per kind, and adds the machine to a graph as one table:
+//
+//   Input x inputs | feed write | feed previous | <stage law> x stages | feed read | Output x outputs
+//
+// All rows share the table's object; nothing passes between them on the stack. The table's contacts are its Input
+// rows' (the input sockets, in order) and then its Output rows' (the output sockets, then the screen's landings).
+//
+// Compiled with the headless ABI into the program that uses it (src/headless/), as the ABI itself is.
+#pragma once
+
+#include "cpu_fabric_dispatch_tool.h"
+#include "nodus_headless_abi.h"
+
+#include <cstdint>
+#include <map>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace nodus::machine {
+
+struct LawColumn {
+    std::uint32_t buffer = 0;
+    std::string name, role;
+};
+
+struct LawStage {
+    std::string run, manifest, dll, entry, name;
+    std::uint32_t steps = 1;
+    std::uint64_t batch = 1;
+    std::vector<LawColumn> inputs, outputs;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> state;   // output buffer -> state input buffer
+    std::map<std::string, std::string> bind;                       // column -> field it reads
+    std::vector<nodus::gpu::CpuLawLookup> lookups;                 // read before each step
+};
+
+struct MachineTable {
+    std::string machine, class_path, class_text;
+    std::uint64_t frame = 0;
+    std::vector<LawStage> stages;
+    std::vector<std::pair<std::string, std::string>> inputs, outputs;   // (socket or name, field)
+    std::vector<std::pair<std::string, std::string>> previous;          // (field, of)
+    std::map<std::string, double> values;
+};
+
+// Read a machine table and its stages' manifests and class. On refusal returns false with the reason in *error.
+bool read_machine_table(const std::string& path, MachineTable& out, std::string* error);
+
+// Register the table's rows in the process's tool registry, under ids "nodus.machine.<machine>.*". Once per kind:
+// every table of the kind uses the same rows.
+bool register_machine_rows(const MachineTable& table, std::string* error);
+
+// Add one machine of the kind to `graph` as one stateful table: its rows, its class, each row's settings, and its
+// values (the table's own, then `values` over them; each written into every value of its field). Returns the module
+// index, or -1 with the reason in *error.
+int32_t add_machine_table(NodusHeadlessGraph* graph, const MachineTable& table, const std::string& label,
+                          const std::map<std::string, double>& values, std::string* error);
+
+// The contact of a socket of the table (an input's or an output's name), or -1.
+int32_t machine_contact(const MachineTable& table, const std::string& socket);
+
+// A bench (nodus.machine-bench.v1, turing tools/build_machine_bench.py): every machine of an origin, each one table
+// of its kind, its settings, the media it starts with, and the cables between the tables.
+struct MachineBench {
+    struct Machine {
+        std::string placement, kind, table_path;
+        std::map<std::string, double> values;
+    };
+    struct Medium { std::string placement, field, kind, path; };
+    struct Cable { std::string from, from_socket, to, to_socket; };
+    std::string identity;
+    std::uint64_t frame = 0;
+    double rate = 0;
+    std::vector<Machine> machines;
+    std::vector<Medium> media;
+    std::vector<Cable> cables;
+    std::map<std::string, MachineTable> kinds;   // each kind's table, read once
+};
+
+// Read a bench and every kind's table. On refusal returns false with the reason in *error.
+bool read_machine_bench(const std::string& path, MachineBench& out, std::string* error);
+
+// What add_machine_bench made: each machine's table, and the ports a host uses. An input socket no cable reaches is
+// an input port "<placement>/<socket>" (the host feeds it; silence is a packet of zeros), and every output that is not
+// a socket (a screen's landing "screen.<column>", a speaker's "audio.<column>") an output port "<placement>/<name>".
+struct BenchGraph {
+    std::map<std::string, int32_t> module;   // placement -> table
+    std::vector<std::string> inputs, outputs;
+};
+
+// Register every kind's rows, add every machine as one table (exec mode `exec_mode`, or the default when < 0), connect
+// every cable as a lossless edge of `slots` tensor packets, and declare the ports. Returns false with the reason.
+bool add_machine_bench(NodusHeadlessGraph* graph, const MachineBench& bench, int32_t exec_mode, int32_t slots,
+                       BenchGraph& out, std::string* error);
+
+}  // namespace nodus::machine

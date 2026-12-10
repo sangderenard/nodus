@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -97,14 +98,20 @@ bool CpuFabricDispatchTool::configure(CpuLawSettings settings){
     if(settings.id.empty()||!settings.layout.valid())return false;
     if(settings.object_mode()&&(settings.layout.kind!=CpuLawLayout::Kind::Law||
        settings.columns.size()!=settings.layout.inputs.size()+settings.layout.outputs.size()))return false;
+    for(const auto& l:settings.lookups){
+        const bool image=l.kind==CpuLawLookup::Kind::Image;
+        if(!settings.object_mode()||l.target.empty()||l.medium.empty()||l.at.size()!=(image?2u:1u)||
+           l.grid.size()!=(image?2u:0u)||(!image&&l.rate.empty()))return false;
+    }
     settings_=std::move(settings);
     return true;
 }
 // Saved state: the row's settings. Version 1 (magic "CFD1"): DLL path, entry name, batch, steps per loadout, program
 // ID, the spring layout. Version 2 adds the row id and the layout: kind, inputs, outputs, per-sample feeds, state pairs.
-// Version 3 adds the table object's field for each buffer (object mode; none otherwise).
+// Version 3 adds the table object's field for each buffer (object mode; none otherwise). Version 4 adds the lookups:
+// kind, target, medium, rate, the position fields, the grid fields, the channel.
 namespace {
-constexpr std::uint32_t kCpuFabricSettingsMagic=0x31444643,kCpuFabricSettingsVersion=3;
+constexpr std::uint32_t kCpuFabricSettingsMagic=0x31444643,kCpuFabricSettingsVersion=4;
 }
 bool CpuFabricDispatchTool::serialize(OutputArchive& out) const{
     auto u32=[&](std::uint32_t v){return out.write(&v,sizeof(v));};
@@ -123,6 +130,15 @@ bool CpuFabricDispatchTool::serialize(OutputArchive& out) const{
     for(const auto& [from,to]:s.layout.state)if(!u64(from)||!u64(to))return false;
     if(!u64(s.columns.size()))return false;
     for(const auto& c:s.columns)if(!str(c))return false;
+    if(!u64(s.lookups.size()))return false;
+    for(const auto& l:s.lookups){
+        if(!u32(static_cast<std::uint32_t>(l.kind))||!str(l.target)||!str(l.medium)||!str(l.rate)||!u64(l.at.size()))
+            return false;
+        for(const auto& c:l.at)if(!str(c))return false;
+        if(!u64(l.grid.size()))return false;
+        for(const auto& c:l.grid)if(!str(c))return false;
+        if(!u32(l.channel))return false;
+    }
     return true;
 }
 bool CpuFabricDispatchTool::deserialize(InputArchive& in){
@@ -149,7 +165,7 @@ bool CpuFabricDispatchTool::deserialize(InputArchive& in){
     std::uint32_t magic=0,version=0;
     CpuLawSettings s;
     std::uint64_t steps=0;
-    if(!u32(magic)||!u32(version)||magic!=kCpuFabricSettingsMagic||version<1||version>3)return false;
+    if(!u32(magic)||!u32(version)||magic!=kCpuFabricSettingsMagic||version<1||version>4)return false;
     if(version>=2&&!str(s.id,4096))return false;
     if(!str(s.dll,4096)||!str(s.entry,4096)||!u64(s.batch)||!u64(steps)||steps>4096||!u64(s.program_id))return false;
     s.steps=static_cast<std::uint32_t>(steps);
@@ -165,11 +181,28 @@ bool CpuFabricDispatchTool::deserialize(InputArchive& in){
             from=static_cast<std::uint32_t>(a);to=static_cast<std::uint32_t>(b);
         }
     }
-    if(version==3){
+    if(version>=3){
         std::uint64_t n=0;
         if(!u64(n)||n>2*kLayoutListLimit)return false;
         s.columns.resize(static_cast<std::size_t>(n));
         for(auto& c:s.columns)if(!str(c,4096)||c.empty())return false;
+    }
+    if(version>=4){
+        std::uint64_t n=0;
+        if(!u64(n)||n>kLayoutListLimit)return false;
+        s.lookups.resize(static_cast<std::size_t>(n));
+        for(auto& l:s.lookups){
+            std::uint32_t kind=0;std::uint64_t count=0;
+            if(!u32(kind)||kind>1||!str(l.target,4096)||!str(l.medium,4096)||!str(l.rate,4096)||!u64(count)||count>2)
+                return false;
+            l.kind=static_cast<CpuLawLookup::Kind>(kind);
+            l.at.resize(static_cast<std::size_t>(count));
+            for(auto& c:l.at)if(!str(c,4096))return false;
+            if(!u64(count)||count>2)return false;
+            l.grid.resize(static_cast<std::size_t>(count));
+            for(auto& c:l.grid)if(!str(c,4096))return false;
+            if(!u32(l.channel))return false;
+        }
     }
     // A row configured from saved state (a canvas file's ROW_STATE, nodus_headless_set_row_state) runs the program it
     // names: a different program than the one loaded replaces it.
@@ -230,19 +263,93 @@ bool CpuFabricDispatchTool::run_on_object(ToolStackContext& context){
             return false;
         }
     }
+    // The lookups: each field resolved once, each medium mapped for the frame.
+    struct Read{const double* p=nullptr;std::uint64_t count=0;};
+    struct Lookup{
+        const CpuLawLookup* spec=nullptr;double* target=nullptr;std::uint64_t target_count=0;
+        Read at[2],grid[2],rate;
+        std::uint64_t handle=0;const void* data=nullptr;bool f32=false;std::uint64_t rows=0,cols=0;
+    };
+    std::vector<Lookup> lookups;
+    auto field=[&](const std::string& name,Read& out){
+        uint64_t count=0;const char* storage=nullptr;
+        out.p=static_cast<const double*>(object.field(object.host,name.c_str(),&count,&storage));
+        out.count=count;
+        if(!out.p||!storage||std::strcmp(storage,"float64")!=0){
+            std::fprintf(stderr,"CPU law %s: lookup field %s is not float64\n",settings_.id.c_str(),name.c_str());
+            return false;
+        }
+        return true;
+    };
+    bool ok=true;
+    for(const auto& l:settings_.lookups){
+        Lookup k;k.spec=&l;
+        Read t;
+        if(!field(l.target,t)||t.count<std::uint64_t(steps)*batch){ok=false;break;}
+        k.target=const_cast<double*>(t.p);k.target_count=t.count;
+        for(std::size_t i=0;i<l.at.size();i++)if(!field(l.at[i],k.at[i]))ok=false;
+        for(std::size_t i=0;i<l.grid.size();i++)if(!field(l.grid[i],k.grid[i]))ok=false;
+        if(!l.rate.empty()&&!field(l.rate,k.rate))ok=false;
+        uint64_t count=0;const char* storage=nullptr;
+        const auto* h=static_cast<const std::uint64_t*>(object.field(object.host,l.medium.c_str(),&count,&storage));
+        if(!h||!storage||std::strcmp(storage,"uint64")!=0){
+            std::fprintf(stderr,"CPU law %s: medium field %s is not uint64\n",settings_.id.c_str(),l.medium.c_str());
+            ok=false;break;
+        }
+        k.handle=*h;
+        if(k.handle){
+            NodusTensorDesc d{};
+            void* data=nullptr;std::uint64_t bytes=0;
+            if(nodus_tensor_describe(k.handle,&d)!=NODUS_OK||d.rank!=2||
+               (d.dtype!=NODUS_DTYPE_F32&&d.dtype!=NODUS_DTYPE_F64)||
+               nodus_tensor_map(k.handle,&data,&bytes)!=NODUS_OK){
+                std::fprintf(stderr,"CPU law %s: medium %s is not a rank-2 F32/F64 tensor\n",settings_.id.c_str(),
+                    l.medium.c_str());
+                ok=false;break;
+            }
+            k.data=data;k.f32=d.dtype==NODUS_DTYPE_F32;k.rows=d.shape[0];k.cols=d.shape[1];
+        }
+        if(!ok)break;
+        lookups.push_back(k);
+    }
+    auto unmap=[&]{for(const auto& k:lookups)if(k.data)nodus_tensor_unmap(k.handle);};
+    if(!ok){unmap();return false;}
+    auto value=[](const Read& r,std::uint64_t element){return r.p[r.count>element?element:0];};
+    auto texel=[](const Lookup& k,std::uint64_t i){
+        return k.f32?double(static_cast<const float*>(k.data)[i]):static_cast<const double*>(k.data)[i];
+    };
     std::vector<void*> buffers(slots.size());
     for(std::uint32_t step=0;step<steps;step++){
         const std::uint64_t element=std::uint64_t(step)*batch;
+        for(const auto& k:lookups){
+            double v=0;
+            if(k.data&&k.spec->kind==CpuLawLookup::Kind::Image){
+                const double gw=value(k.grid[0],element),gh=value(k.grid[1],element);
+                const double px=std::floor(value(k.at[0],element)),ln=std::floor(value(k.at[1],element));
+                if(px>=0&&ln>=0&&px<gw&&ln<gh){
+                    const double W=double(k.cols),H=double(k.rows);
+                    const auto x=static_cast<std::uint64_t>((std::min)(W-1,std::floor(((px+0.5)/gw)*W)));
+                    const auto y=static_cast<std::uint64_t>((std::min)(H-1,std::floor(((ln+0.5)/gh)*H)));
+                    v=texel(k,y*k.cols+x);
+                }
+            }else if(k.data){
+                const auto channel=(std::min<std::uint64_t>)(k.spec->channel,k.rows-1);
+                const double i=std::floor(value(k.at[0],element)*value(k.rate,element));
+                if(i>=0&&i<double(k.cols))v=texel(k,channel*k.cols+static_cast<std::uint64_t>(i));
+            }
+            k.target[k.target_count>element?element:0]=v;
+        }
         for(std::size_t s=0;s<slots.size();s++)buffers[s]=sampled[s]?base[s]+element:base[s];
         if(reset_)reset_();
         entry_(buffers.data(),nullptr);
-        if(take_&&take_())return false;
+        if(take_&&take_()){unmap();return false;}
         for(const auto& [from,to]:layout.state){
             const std::size_t f=slot_of(from);
             const double* next=base[f]+(sampled[f]?element:0);
             std::memcpy(base[slot_of(to)],next,batch*sizeof(double));
         }
     }
+    unmap();
     return true;
 }
 void CpuFabricDispatchTool::execute_stack(ToolStackContext& context){
