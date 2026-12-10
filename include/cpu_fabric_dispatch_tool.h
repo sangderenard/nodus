@@ -40,9 +40,10 @@ struct CpuLawLayout {
 // field the law reads, as the web's host does between samples. The medium is loaded whole: a field of the table
 // (storage uint64) holds the handle of a tensor with all of it, F32 or F64, any size; a handle of 0 is no medium and
 // reads 0.
-//   image  tensor [height, width] of luminance; at = (pixel, line), grid = (pixels, lines): pixel and line are floored,
-//          0 outside the grid, else the medium's texel at ((pixel + 0.5) / pixels * width, (line + 0.5) / lines *
-//          height), floored and clamped to the medium.
+//   image  tensor [channels, height, width] (a picture's R, G, B and alpha) or, one channel, [height, width]; at =
+//          (pixel, line), grid = (pixels, lines): pixel and line are floored, 0 outside the grid, else channel
+//          min(channel, channels - 1)'s texel at ((pixel + 0.5) / pixels * width, (line + 0.5) / lines * height),
+//          floored and clamped to the medium.
 //   audio  tensor [channels, samples]; at = (time in seconds), rate = the field holding the medium's sample rate:
 //          channel min(channel, channels - 1), sample floor(time * rate), 0 outside the medium.
 // A position, grid or rate field holding a frame of values is read at the step; one holding a single value, at it.

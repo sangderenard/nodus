@@ -1960,3 +1960,13 @@ if(ENABLE_EIGEN_SIM)
 endif()
 # include auto-discovered sources
 include(cmake/auto_sources.cmake)
+
+# Host programs that import Nodus: a program of its own (a shell with its window, input, sound and files) that links
+# the engine in and runs its canvases inside it. Each directory named in NODUS_HOSTS holds a CMakeLists.txt that adds
+# the host's executable and links canvas_tables_static and nodus_runtime; it is built in this tree, with this tree's
+# targets, flags and dependencies (SDL3, OpenGL). turing's machine desktop target names its shell here.
+set(NODUS_HOSTS "" CACHE STRING "Directories of host programs that import Nodus (';'-separated)")
+foreach(host_dir IN LISTS NODUS_HOSTS)
+  get_filename_component(host_name "${host_dir}" NAME)
+  add_subdirectory("${host_dir}" "${CMAKE_BINARY_DIR}/hosts/${host_name}")
+endforeach()

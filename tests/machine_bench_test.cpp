@@ -5,7 +5,7 @@
 // frames (bench_host.Host, every machine on one host).
 //
 // Usage: machine_bench_test <bench> <reference dir> <frames> [--mode=sequential|pooled|slip|free] [--ahead=K]
-//                           [--medium=<placement>/<field>,<float32 file>,<rows>,<columns>]...
+//                           [--medium=<placement>/<field>,<float32 file>,<channels>,<rows>,<columns>]...
 //   reference dir: landing.f64 ([frame][landing column][sample]), audio_left.f32, audio_right.f32
 #include "machine_table.h"
 #include "nodus_headless_abi.h"
@@ -43,7 +43,7 @@ int fail(const std::string& what) {
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     int exec_mode = -1, ahead = 1;
-    struct Medium { std::string placement, field, path; std::uint64_t rows = 0, cols = 0; };
+    struct Medium { std::string placement, field, path; std::uint64_t channels = 1, rows = 0, cols = 0; };
     std::vector<Medium> media;
     std::vector<std::string> args;
     for (int k = 1; k < argc; ++k) {
@@ -57,10 +57,11 @@ int main(int argc, char** argv) {
         } else if (a.rfind("--medium=", 0) == 0) {
             Medium m;
             std::istringstream in(a.substr(9));
-            std::string where, rows, cols;
-            if (!std::getline(in, where, ',') || !std::getline(in, m.path, ',') || !std::getline(in, rows, ',') ||
-                !std::getline(in, cols, ',') || where.find('/') == std::string::npos)
-                return fail("--medium=<placement>/<field>,<float32 file>,<rows>,<columns>");
+            std::string where, channels, rows, cols;
+            if (!std::getline(in, where, ',') || !std::getline(in, m.path, ',') || !std::getline(in, channels, ',') ||
+                !std::getline(in, rows, ',') || !std::getline(in, cols, ',') || where.find('/') == std::string::npos)
+                return fail("--medium=<placement>/<field>,<float32 file>,<channels>,<rows>,<columns>");
+            m.channels = std::strtoull(channels.c_str(), nullptr, 10);
             m.placement = where.substr(0, where.find('/'));
             m.field = where.substr(where.find('/') + 1);
             m.rows = std::strtoull(rows.c_str(), nullptr, 10);
@@ -83,9 +84,9 @@ int main(int argc, char** argv) {
     // The media: each loaded whole into a tensor whose handle the machine's field holds.
     for (const auto& m : media) {
         const auto b = bytes_of(m.path);
-        if (b.size() != m.rows * m.cols * sizeof(float)) return fail("medium size " + m.path);
-        const std::uint64_t shape[2] = {m.rows, m.cols};
-        const auto h = nodus_tensor_create(NODUS_DTYPE_F32, 2, shape);
+        if (b.size() != m.channels * m.rows * m.cols * sizeof(float)) return fail("medium size " + m.path);
+        const std::uint64_t shape[3] = {m.channels, m.rows, m.cols};
+        const auto h = nodus_tensor_create(NODUS_DTYPE_F32, 3, shape);
         nodus_tensor_write(h, 0, b.data(), b.size());
         unsigned long long count = 0;
         const char* storage = nullptr;
@@ -178,7 +179,12 @@ int main(int argc, char** argv) {
         }
         std::printf("%-34s max relative %.3e (max abs %.3e at frame %llu sample %llu)\n", name.c_str(), worst, worst_abs,
                     (unsigned long long)(at / S), (unsigned long long)(at % S));
-        if (!(worst <= 1e-12)) ++bad;
+        if (!(worst <= 1e-12)) {
+            ++bad;
+            std::printf("    first samples, here / web:");
+            for (std::uint64_t i = 0; i < 4 && i < frames * S; ++i) std::printf(" %.6g/%.6g", g[i], expected_at(i));
+            std::printf("\n");
+        }
     };
     for (std::size_t w = 0; w < landing.size(); ++w)
         report(landing[w], [&](std::uint64_t i) { return ref_landing[(i / S) * landing.size() * S + w * S + i % S]; }, got[w], false);

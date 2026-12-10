@@ -145,7 +145,8 @@ bool read_machine_table(const std::string& path, MachineTable& t, std::string* e
                 l.kind = nodus::gpu::CpuLawLookup::Kind::Image;
                 l.at.resize(2);
                 l.grid.resize(2);
-                if (!(s >> l.at[0] >> l.at[1] >> l.grid[0] >> l.grid[1])) return refuse(error, path + ": " + line);
+                if (!(s >> l.channel >> l.at[0] >> l.at[1] >> l.grid[0] >> l.grid[1]))
+                    return refuse(error, path + ": " + line);
             } else if (kind == "audio") {
                 l.kind = nodus::gpu::CpuLawLookup::Kind::Audio;
                 l.at.resize(1);
@@ -304,7 +305,8 @@ bool add_machine_bench(NodusHeadlessGraph* graph, const MachineBench& bench, int
             if (m.placement == placement) return &bench.kinds.at(m.kind);
         return nullptr;
     };
-    std::map<std::pair<std::string, std::string>, bool> fed;   // (placement, input socket) a cable reaches
+    std::map<std::pair<std::string, std::string>, bool> fed;      // (placement, input socket) a cable reaches
+    std::map<std::pair<std::string, std::string>, bool> leaves;   // (placement, output socket) a cable leaves
     for (const auto& c : bench.cables) {
         const MachineTable* a = kind_of(c.from);
         const MachineTable* b = kind_of(c.to);
@@ -318,6 +320,7 @@ bool add_machine_bench(NodusHeadlessGraph* graph, const MachineBench& bench, int
         if (e < 0 || !nodus_headless_configure_edge_fifo(graph, e, &fifo))
             return refuse(error, "the cable " + c.from + "/" + c.from_socket + " > " + c.to + "/" + c.to_socket);
         fed[{c.to, c.to_socket}] = true;
+        leaves[{c.from, c.from_socket}] = true;
     }
     for (const auto& m : bench.machines) {
         const MachineTable& table = bench.kinds.at(m.kind);
@@ -329,9 +332,12 @@ bool add_machine_bench(NodusHeadlessGraph* graph, const MachineBench& bench, int
                 return refuse(error, "the input port " + name);
             out.inputs.push_back(name);
         }
+        // Every output no cable leaves is an output port: an output row with nothing to deliver to would leave its
+        // packet on the table's stack for the next output row to take, so each must have somewhere to go. The host
+        // reads the ones it uses (the screen's landings, the speakers) and drains the rest.
         for (std::size_t k = 0; k < table.outputs.size(); ++k) {
             const std::string& o = table.outputs[k].first;
-            if (o.rfind("screen.", 0) != 0 && o.rfind("audio.", 0) != 0) continue;
+            if (leaves.count({m.placement, o})) continue;
             const std::string name = m.placement + "/" + o;
             if (!nodus_headless_declare_output_port_ex(graph, name.c_str(), t,
                                                        static_cast<int32_t>(table.inputs.size() + k), &fifo, 1))

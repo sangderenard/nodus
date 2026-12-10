@@ -269,6 +269,7 @@ bool CpuFabricDispatchTool::run_on_object(ToolStackContext& context){
         const CpuLawLookup* spec=nullptr;double* target=nullptr;std::uint64_t target_count=0;
         Read at[2],grid[2],rate;
         std::uint64_t handle=0;const void* data=nullptr;bool f32=false;std::uint64_t rows=0,cols=0;
+        std::uint64_t plane=0;   // an image's first element of the lookup's channel
     };
     std::vector<Lookup> lookups;
     auto field=[&](const std::string& name,Read& out){
@@ -300,14 +301,19 @@ bool CpuFabricDispatchTool::run_on_object(ToolStackContext& context){
         if(k.handle){
             NodusTensorDesc d{};
             void* data=nullptr;std::uint64_t bytes=0;
-            if(nodus_tensor_describe(k.handle,&d)!=NODUS_OK||d.rank!=2||
+            // audio [channels, samples]; an image [channels, height, width] (its channels R, G, B, alpha) or,
+            // with one channel, [height, width]
+            const bool image=l.kind==CpuLawLookup::Kind::Image;
+            if(nodus_tensor_describe(k.handle,&d)!=NODUS_OK||!(d.rank==2||(image&&d.rank==3))||
                (d.dtype!=NODUS_DTYPE_F32&&d.dtype!=NODUS_DTYPE_F64)||
                nodus_tensor_map(k.handle,&data,&bytes)!=NODUS_OK){
-                std::fprintf(stderr,"CPU law %s: medium %s is not a rank-2 F32/F64 tensor\n",settings_.id.c_str(),
-                    l.medium.c_str());
+                std::fprintf(stderr,"CPU law %s: medium %s is not a rank-%s F32/F64 tensor\n",settings_.id.c_str(),
+                    l.medium.c_str(),image?"2 or 3":"2");
                 ok=false;break;
             }
-            k.data=data;k.f32=d.dtype==NODUS_DTYPE_F32;k.rows=d.shape[0];k.cols=d.shape[1];
+            k.data=data;k.f32=d.dtype==NODUS_DTYPE_F32;
+            k.rows=d.shape[d.rank-2];k.cols=d.shape[d.rank-1];
+            if(d.rank==3)k.plane=(std::min<std::uint64_t>)(l.channel,d.shape[0]-1)*k.rows*k.cols;
         }
         if(!ok)break;
         lookups.push_back(k);
@@ -330,7 +336,7 @@ bool CpuFabricDispatchTool::run_on_object(ToolStackContext& context){
                     const double W=double(k.cols),H=double(k.rows);
                     const auto x=static_cast<std::uint64_t>((std::min)(W-1,std::floor(((px+0.5)/gw)*W)));
                     const auto y=static_cast<std::uint64_t>((std::min)(H-1,std::floor(((ln+0.5)/gh)*H)));
-                    v=texel(k,y*k.cols+x);
+                    v=texel(k,k.plane+y*k.cols+x);
                 }
             }else if(k.data){
                 const auto channel=(std::min<std::uint64_t>)(k.spec->channel,k.rows-1);
