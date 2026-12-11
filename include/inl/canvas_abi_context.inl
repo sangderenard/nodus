@@ -30,6 +30,9 @@ struct GP_CanvasContextImpl {
         // overlays created by `gp_canvas_create_overlay_with_leds`.
         unsigned long long overlay_key_a = 0ull;
         unsigned long long overlay_key_b = 0ull;
+        // The edge's declared delay, in packets (owner, 2026-12-11): the seed packets it holds before the first
+        // tick. A scheduled tick's order is built without it: a cycle breaks at its delayed edges.
+        int32_t delay_frames = 0;
     };
     std::vector<EdgeInfo> edges;
     // optional attached table per module (aligned with `modules` by index)

@@ -302,6 +302,9 @@ extern "C" int gp_canvas_step(GP_CanvasContext* ctx_, float dt) {
                 mod.stack_loopback =
                     (mi >= 0 && mi < static_cast<int>(c->graph->module_stack_loopback.size()))
                     ? c->graph->module_stack_loopback[static_cast<size_t>(mi)] : 0;
+                mod.empty_input =
+                    (mi >= 0 && mi < static_cast<int>(c->graph->module_empty_input.size()))
+                    ? c->graph->module_empty_input[static_cast<size_t>(mi)] : 0;
                 if (mi >= 0 && mi < static_cast<int>(c->graph->module_object.size()))
                     mod.object = c->graph->module_object[static_cast<size_t>(mi)];
                         // propagate per-module sim-enabled flag (default to enabled)
@@ -399,6 +402,7 @@ extern "C" int gp_canvas_step(GP_CanvasContext* ctx_, float dt) {
                 e.a_contact_idx = c->edges[ei].desc.a_contact_idx;
                 e.b_module = c->edges[ei].desc.b_module;
                 e.b_contact_idx = c->edges[ei].desc.b_contact_idx;
+                e.delay_frames = c->edges[ei].delay_frames;
                 req.edges.push_back(e);
             }
             // Populate stage tasks so ThreadManager can run stage work before table steps.

@@ -154,6 +154,7 @@ public:
             ExecMode exec_mode = ExecMode::Pooled;
             ModuleStackContract stack_contract = ModuleStackContract::Opaque;
             uint8_t stack_loopback = 0;  // 1 = the table keeps its stack from tick to tick (GraphRuntime)
+            uint8_t empty_input = 0;     // scheduled tick, an empty input edge: 0 = reads zero, 1 = the table waits
             std::shared_ptr<nodus::TableObject> object;  // the table's object when it has a class (GraphRuntime)
         };
 
@@ -164,6 +165,7 @@ public:
         int32_t a_contact_idx = -1;
         int32_t b_module = -1;
         int32_t b_contact_idx = -1;
+        int32_t delay_frames = 0;   // declared delay: not a precedence edge of a scheduled tick's order
     };
 
     struct StageContract {

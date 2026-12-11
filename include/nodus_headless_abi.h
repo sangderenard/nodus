@@ -103,6 +103,12 @@ NODUS_HEADLESS_API void nodus_headless_destroy(NodusHeadlessGraph* g);
 // canvas module-library root there for the duration of the call and restore
 // the previous root afterward, so nothing is written to or read from the cwd.
 NODUS_HEADLESS_API int32_t nodus_headless_load_file(NodusHeadlessGraph* g, const char* path);
+// Unite a saved canvas into this graph's canvas (gp_canvas_union_from_file): its modules are added after the ones
+// here and everything it names (edges, rows, row state, nodes, and the trailer's EDGE_FIFO, PORT, MODULE_POLICY,
+// MODULE_STACK_LOOPBACK, MODULE_CLASS and CONTRACT_PORT records) is shifted to follow them; nothing here is dropped.
+// It becomes an independent subgraph of this canvas, scheduled with it; each of its tables keeps its own exec mode.
+// A file with a root module, canvas ports or canvas overlay groups is refused. Returns 1 on success.
+NODUS_HEADLESS_API int32_t nodus_headless_union_file(NodusHeadlessGraph* g, const char* path);
 // Load a tools-only NODUSPKG into this headless image's registry before loading its canvas.
 // Each tool must be a prebuilt library for this platform. Its package is unloaded after the graph.
 NODUS_HEADLESS_API int32_t nodus_headless_ingest_prebuilt_tools(NodusHeadlessGraph* g, const char* path);
@@ -213,6 +219,14 @@ NODUS_HEADLESS_API int32_t nodus_headless_set_module_stack_contract(
 NODUS_HEADLESS_API int32_t nodus_headless_get_module_stack_contract(
     NodusHeadlessGraph* g, int32_t module_idx, int32_t* out_contract);
 // Stack loopback (1) or the per-tick stack reset (0, the default); saved with the canvas (MODULE_STACK_LOOPBACK).
+// A table's empty-input policy in a scheduled tick: 0 = an Input row whose edge holds no packet reads zero (the
+// default), 1 = the table waits, running only when every Input row's edge holds a packet. Saved with the canvas.
+NODUS_HEADLESS_API int32_t nodus_headless_set_module_empty_input(NodusHeadlessGraph* g, int32_t module_idx, int32_t policy);
+NODUS_HEADLESS_API int32_t nodus_headless_get_module_empty_input(NodusHeadlessGraph* g, int32_t module_idx, int32_t* out_policy);
+// An edge's declared delay in packets (its seed packets): a scheduled tick orders its tables without this edge, so a
+// cycle breaks at its delayed edges. 0 = an ordinary edge (the default). Saved with the canvas.
+NODUS_HEADLESS_API int32_t nodus_headless_set_edge_delay(NodusHeadlessGraph* g, int32_t canvas_edge_idx, int32_t frames);
+NODUS_HEADLESS_API int32_t nodus_headless_get_edge_delay(NodusHeadlessGraph* g, int32_t canvas_edge_idx, int32_t* out_frames);
 NODUS_HEADLESS_API int32_t nodus_headless_set_module_stack_loopback(
     NodusHeadlessGraph* g, int32_t module_idx, int32_t on);
 NODUS_HEADLESS_API int32_t nodus_headless_get_module_stack_loopback(

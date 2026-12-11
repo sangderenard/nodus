@@ -119,3 +119,89 @@ Eight independent tables at the same work sizes gave 1,409,020 / 79,381 /
 graphs have no edges; the connected edge test proves backpressure behavior,
 not transfer throughput. Raw profile receipts live in the user build area at
 `C:/Users/alber/nodus-build/profile/free_mode_profile_results.csv`.
+
+## Run-mode measurements on the CRT cabinet bench (2026-12-11)
+
+`tests/machine_bench_test.cpp` on the cabinet bench: nine machine tables, 23
+cables, one seeded loop (the A/V receiver's tape monitor return, one silent
+packet), 1024-sample frames, the raster source's frame store given
+(`--medium`). The rack's power canvas (nine inlet tables and the strip, frame
+of one sample, every inlet's supply seeded) is united into the same graph
+(`--unite`), with its own exec mode (`--unite-mode`). `--switch` changes modes
+live at a frame (a graph edit: free workers stop between row sequences and
+restart), optionally for one placement. `--save` writes a run's landings and
+audio in the reference layout, so one mode can be checked against another.
+192 frames, three runs each, a quiet machine (us per frame; power ticks per
+frame):
+
+| bench / power | us per frame | power ticks |
+|---|---|---|
+| sequential / sequential | 1527-1581 | 1.0 |
+| pooled / pooled | 1518-1570 | 1.0 |
+| free / free | 3505-3626 | 4.2-4.6 |
+| free / sequential | 3040-3481 | 2.6-2.9 |
+| sequential / free | 3147-3547 | 1.0 |
+| one sequential frame, then free / free | 1648-1829 | 2.0-2.2 |
+| one sequential frame, then free / sequential | 1211-1552 | 1.1-1.2 |
+
+The bench alone: sequential 1318-1393, free 2305-2509, one sequential frame
+then free 1025-1090. The united power canvas costs about 0.3 ms per frame
+scheduled and 0.9-1.1 ms free; every power field matches engine_toy's
+circuit solve to 4.0e-14 in every row of the table.
+
+What the rows above meant: they were measured before the two settings below
+existed. Free from the start matched the web runtime to 1e-15 (landings) and
+exactly (audio): the KPN result. Sequential, pooled, and one sequential frame
+followed by free gave bitwise-identical outputs to one another and differed
+from the web from frame 0. A scheduled tick on a graph with a cycle ordered
+its tables by the ASAP/ALAP slack heuristic, which cannot see which edge of
+the cycle holds the seed, and a table whose input edge was empty read zero
+and ran. So the fast "primed" free rows were not free mode made faster: they
+carried on a state the scheduled tick left, which was not the KPN one.
+
+### Two settings: an edge's delay, a table's empty-input policy
+
+- **Edge delay** (`nodus_headless_set_edge_delay`, canvas `delay_frames`,
+  saved as `EDGE_DELAY`): the number of seed packets the edge was declared
+  with. A scheduled tick builds its order without delayed edges, so a cycle
+  breaks there and the reader of the seeded edge runs after its other inputs'
+  writers. `add_machine_bench` and `start_machine_bench` declare it on every
+  cable into a machine's `delayed` socket.
+- **Empty-input policy** (`nodus_headless_set_module_empty_input`, saved as
+  `MODULE_EMPTY_INPUT`): 0, the default, an Input row whose edge holds no
+  packet reads zero and the table runs; 1, the table does not run this tick
+  until every Input row's edge holds a packet. A free table always waits.
+
+The cabinet bench against the web runtime's 64 frames
+(`--no-delay` clears the declared delays, `--wait-empty` sets policy 1):
+
+| run | screen_x | speakers |
+|---|---|---|
+| sequential, no delay declared | 1.6e-01 | 1.5 |
+| sequential | 1.6e-15 | exact |
+| sequential, waits | 1.6e-15 | exact |
+| sequential, no delay declared, waits | 1.6e-15 | exact |
+| pooled, waits | 1.6e-15 | exact |
+| free | 1.6e-15 | exact |
+
+Either setting alone gives the KPN result. With the power canvas united and
+checked (all rows ok, 17 power fields to 4.0e-14), 64 frames, three runs, two
+compiles running on the same machine (not quiet numbers): sequential
+3630-4045 us, pooled 2423-2528, pooled waiting 2482-2915, sequential waiting
+3176-3729, free 3321-3428, one sequential frame then free 3348-3462 (now the
+same as free: the earlier speed-up is gone with the wrong state), pooled
+waiting with the power canvas free 4220-4362.
+
+Why free costs what it does: per-iteration row time is the same in every
+mode (scope 1048-1066 us, raster 239-241, receiver 245-249, A/B 97-108, tones
+103-114, speakers 68-72 per frame); free workers are never restarted between
+ticks; every worker's idle polls are waits on input. With one seed on the
+monitor loop the frames pass the loop one at a time, so free costs about the
+sum of the stages on the loop. Seeding two packets does not change that cost
+(2194-2370 us), so the loop's depth alone is not what limits it.
+
+What a supervisor shadowing the data flow would read: the harness's per-phase
+time, each united canvas's ticks per frame, each worker's idle polls, and a
+saved reference (`--save`) to score a configuration's loss against. The
+fastest configuration measured before these settings computed a different
+result, and only the reference caught it.

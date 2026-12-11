@@ -503,12 +503,19 @@ static void canvas_adopt_legacy_root_module_by_label(GP_CanvasContextImpl* c, in
     if (std::strncmp(label, "ROOT", sizeof(label)) == 0) c->root_module_idx = prev_root;
 }
 
-extern "C" int gp_canvas_load_from_file(GP_CanvasContext* ctx_, const char* path) {
+// Load a canvas file. `append` false: the canvas is cleared and becomes the file's (gp_canvas_load_from_file).
+// `append` true: the file's canvas is united into this one (gp_canvas_union_from_file): nothing is cleared, the
+// file's modules are added after the ones here, and every module index the file names is shifted by the number of
+// modules here; the file's own node ids follow this canvas's. A united canvas is an independent subgraph of this
+// one; what belongs to the top canvas alone (a ROOT_MODULE, CANVAS_PORT records, overlay META_GROUPs, the
+// container table) is refused, and this canvas's size and offset are kept.
+static int canvas_load_impl(GP_CanvasContext* ctx_, const char* path, bool append) {
     gp_canvas_module_root(reinterpret_cast<GP_CanvasContextImpl*>(ctx_), true);
     if (!ctx_ || !path) return 0;
     auto *c = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
     std::ifstream ifs(path);
     if (!ifs.good()) return 0;
+    const int base = append ? static_cast<int>(c->modules.size()) : 0;   // a module index in the file -> here
     struct ModuleSnapshot {
         GP_CanvasModuleDesc desc{};
         int in_count = 0;
@@ -619,6 +626,7 @@ extern "C" int gp_canvas_load_from_file(GP_CanvasContext* ctx_, const char* path
             RowSnapshot rs{};
             int row_count = 0;
             ss >> rs.module_idx >> row_count;
+            rs.module_idx += base;
             for (int i = 0; i < row_count; ++i) {
                 int kind_int = 0;
                 int tool_int = 0;
@@ -644,6 +652,8 @@ extern "C" int gp_canvas_load_from_file(GP_CanvasContext* ctx_, const char* path
         } else if (tag == "EDGE") {
             EdgeSnapshot es{};
             ss >> es.desc.a_module >> es.desc.a_contact_idx >> es.desc.b_module >> es.desc.b_contact_idx >> es.type_id;
+            es.desc.a_module += base;
+            es.desc.b_module += base;
             if (version >= 3) {
                 ss >> es.subgroup_flags;
             } else if (ss.good()) {
@@ -654,18 +664,24 @@ extern "C" int gp_canvas_load_from_file(GP_CanvasContext* ctx_, const char* path
         } else if (tag == "FRAMELED") {
             FrameLedSnapshot fs{};
             ss >> fs.module_idx >> fs.row >> fs.idx >> fs.flags >> fs.reserved0;
+            fs.module_idx += base;
             frame_leds.push_back(std::move(fs));
         } else if (tag == "FRAMEPORTUUID") {
-            FramePortSnapshot fps{}; ss >> fps.module_idx >> fps.row >> fps.idx >> fps.port_uuid; frame_port_uuids.push_back(std::move(fps));
+            FramePortSnapshot fps{}; ss >> fps.module_idx >> fps.row >> fps.idx >> fps.port_uuid; fps.module_idx += base; frame_port_uuids.push_back(std::move(fps));
         } else if (tag == "NODE") {
             GraphRuntime::NodeContract nc{};
             ss >> nc.node_id >> nc.module_idx;
+            nc.module_idx += base;
             int in_count = 0; ss >> in_count;
             for (int i = 0; i < in_count; ++i) { int t; ss >> t; nc.input_types.push_back(t); }
             int out_count = 0; ss >> out_count;
             for (int i = 0; i < out_count; ++i) { int t; ss >> t; nc.output_types.push_back(t); }
             nodes.push_back(std::move(nc));
         } else if (tag == "CANVAS_PORT") {
+            if (append) {
+                fprintf(stderr, "gp_canvas_union_from_file: %s declares canvas ports; only the top canvas has them\n", path);
+                return 0;
+            }
             GP_CanvasContextImpl::CanvasPortDecl p;
             if (ss >> p.contact >> p.direction >> p.up >> p.name && canvas_port_name_ok(p.name.c_str()) &&
                 p.contact >= GP_CANVAS_PORT_CONTACT_BASE && p.contact < GP_CANVAS_PORT_CONTACT_BASE + GP_CANVAS_PORT_MAX &&
@@ -673,10 +689,15 @@ extern "C" int gp_canvas_load_from_file(GP_CanvasContext* ctx_, const char* path
                 saved_ports.push_back(p);
         } else if (tag == "ROOT_MODULE") {
             ss >> saved_root_module_idx;
+            if (append && saved_root_module_idx >= 0) {
+                fprintf(stderr, "gp_canvas_union_from_file: %s declares a root module; only the top canvas has one\n", path);
+                return 0;
+            }
         } else if (tag == "ROW_STATE") {
             RowStateSnapshot rs;
             std::string hex;
             if (ss >> rs.module_idx >> rs.row >> hex && rs.module_idx >= 0 && rs.row >= 0) {
+                rs.module_idx += base;
                 auto nib = [](char ch) -> int {
                     if (ch >= '0' && ch <= '9') return ch - '0';
                     if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
@@ -699,6 +720,11 @@ extern "C" int gp_canvas_load_from_file(GP_CanvasContext* ctx_, const char* path
             // META_GROUP header: module_idx mgi channel_group anchor_uid anchor_v subgroup_flags ring_mode ring_u oka okb confinement mgid dangling_len overlay_x1 overlay_y1 overlay_x2 overlay_y2
             int module_idx = -1; int mgi = -1; int channel_group = 0; uint64_t anchor_uid = 0ull; int anchor_v = -1; unsigned int sgflags = 0; int ring_mode = 0; float ring_u = 0.0f; unsigned long long oka = 0ull, okb = 0ull; float conf = 0.0f; unsigned long long mgid = 0ull; float dang_len = 0.0f; float ox1 = 0.0f, oy1 = 0.0f, ox2 = 0.0f, oy2 = 0.0f;
             ss >> module_idx >> mgi >> channel_group >> anchor_uid >> anchor_v >> sgflags >> ring_mode >> ring_u >> oka >> okb >> conf >> mgid >> dang_len >> ox1 >> oy1 >> ox2 >> oy2;
+            if (append && module_idx < 0) {
+                fprintf(stderr, "gp_canvas_union_from_file: %s has a canvas overlay group; only the top canvas has them\n", path);
+                return 0;
+            }
+            if (module_idx >= 0) module_idx += base;
             // read lasso line
             std::string lasso_line;
             if (!std::getline(ifs, lasso_line)) break;
@@ -747,12 +773,14 @@ extern "C" int gp_canvas_load_from_file(GP_CanvasContext* ctx_, const char* path
     }
 
     const int prev_root_module_idx = c->root_module_idx;  // canvas_clear_workspace forgets it
-    canvas_clear_workspace(c);
-    c->width = file_w;
-    c->height = file_h;
-    c->control_bar_h = std::max(file_cbh, 56);
-    c->offset_x = file_offx;
-    c->offset_y = file_offy;
+    if (!append) {
+        canvas_clear_workspace(c);
+        c->width = file_w;
+        c->height = file_h;
+        c->control_bar_h = std::max(file_cbh, 56);
+        c->offset_x = file_offx;
+        c->offset_y = file_offy;
+    }
 
     std::unordered_map<int, std::vector<ModuleIORow>> row_map;
     for (const auto &rs : row_sets) {
@@ -812,7 +840,7 @@ extern "C" int gp_canvas_load_from_file(GP_CanvasContext* ctx_, const char* path
             if (snap.module_uuid != 0ull) {
                 gp_canvas_set_module_uuid(reinterpret_cast<GP_CanvasContext*>(c), new_idx, snap.module_uuid);
             }
-            auto it = row_map.find(static_cast<int>(i));
+            auto it = row_map.find(base + static_cast<int>(i));
             if (it != row_map.end()) {
                 canvas_apply_io_rows(c, new_idx, it->second);
             } else {
@@ -831,15 +859,18 @@ extern "C" int gp_canvas_load_from_file(GP_CanvasContext* ctx_, const char* path
     // Root-reflection module: adopt the index the file declares (ROOT_MODULE record, written by save only when a
     // root exists). Files that predate the record go through the legacy fallback. Anything else leaves -1, so
     // the index never names an ordinary module (a headless graph has no root module).
-    if (saved_root_module_idx >= 0) {
+    if (append) {
+        // the top canvas keeps its own root module
+    } else if (saved_root_module_idx >= 0) {
         if (saved_root_module_idx < static_cast<int>(c->modules.size())) c->root_module_idx = saved_root_module_idx;
     } else {
         canvas_adopt_legacy_root_module_by_label(c, prev_root_module_idx);
     }
 
     // Load the root/container table blob so canvas-level ropes/overlays regain
-    // their rope_id bindings before overlays and meta-groups are recreated.
-    {
+    // their rope_id bindings before overlays and meta-groups are recreated. A united canvas has no container of its
+    // own: the top canvas's stays.
+    if (!append) {
         std::string root = gp_canvas_module_root(c, false);
         std::string rel = gp_module_library_module_serialized_path(std::string(), "container");
         std::filesystem::path full = std::filesystem::path(root) / rel;
@@ -888,11 +919,19 @@ extern "C" int gp_canvas_load_from_file(GP_CanvasContext* ctx_, const char* path
         if (fps.port_uuid != 0ull) c->module_port_uuid_map[fps.port_uuid] = {fps.module_idx, fps.row, fps.idx};
     }
 
-    c->nodes.clear();
-    c->module_node_id.assign(c->modules.size(), -1);
+    // A united canvas's nodes follow this canvas's: their ids are shifted past every id here.
     int max_node_id = 0;
+    if (append) {
+        const int shift = c->next_node_id;
+        for (auto &nc : nodes) nc.node_id += shift;
+        for (const auto &n : c->nodes) max_node_id = std::max(max_node_id, n.node_id);
+        c->module_node_id.resize(c->modules.size(), -1);
+    } else {
+        c->nodes.clear();
+        c->module_node_id.assign(c->modules.size(), -1);
+    }
     for (auto &nc : nodes) {
-        if (nc.module_idx >= 0 && nc.module_idx < static_cast<int>(c->modules.size())) {
+        if (nc.module_idx >= base && nc.module_idx < static_cast<int>(c->modules.size())) {
             c->module_node_id[nc.module_idx] = nc.node_id;
             max_node_id = std::max(max_node_id, nc.node_id);
             c->nodes.push_back(std::move(nc));
@@ -920,7 +959,7 @@ extern "C" int gp_canvas_load_from_file(GP_CanvasContext* ctx_, const char* path
         }
     }
     // Canvas ports belong to the ROOT module the file declared; without one they have nothing to be contacts of.
-    if (c->root_module_idx >= 0) c->canvas_ports = saved_ports;
+    if (!append && c->root_module_idx >= 0) c->canvas_ports = saved_ports;
     // Rows get their saved state back once the canvas around them exists (ROW_STATE, written by save).
     for (const auto& rs : row_states) {
         if (rs.module_idx >= static_cast<int>(c->module_plugin_instances.size())) continue;
@@ -1465,10 +1504,18 @@ extern "C" int gp_canvas_load_from_file(GP_CanvasContext* ctx_, const char* path
 
     // Every table is built from the row program the file defines, not only the focused one: its rows, their ports'
     // LEDs, and so the ropes between them, are there as soon as the canvas is open.
-    for (int mi = 0; mi < static_cast<int>(c->modules.size()); ++mi) canvas_build_module_table(c, mi);
+    for (int mi = base; mi < static_cast<int>(c->modules.size()); ++mi) canvas_build_module_table(c, mi);
 
     update_canvas_scroll_state(c, /*pull_from_container=*/false);
     return 1;
+}
+
+extern "C" int gp_canvas_load_from_file(GP_CanvasContext* ctx_, const char* path) {
+    return canvas_load_impl(ctx_, path, false);
+}
+
+extern "C" int gp_canvas_union_from_file(GP_CanvasContext* ctx_, const char* path) {
+    return canvas_load_impl(ctx_, path, true);
 }
 
 extern "C" int gp_canvas_export_module_library(GP_CanvasContext* ctx_, const char* path) {

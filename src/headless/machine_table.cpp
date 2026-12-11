@@ -327,6 +327,9 @@ bool add_machine_bench(NodusHeadlessGraph* graph, const MachineBench& bench, int
         fed[{c.to, c.to_socket}] = true;
         leaves[{c.from, c.from_socket}] = true;
         const auto late = b->delayed.find(c.to_socket);
+        // The cable is declared delayed: a scheduled tick orders the tables without it, so its loop breaks here.
+        if (late != b->delayed.end() && late->second > 0 && !nodus_headless_set_edge_delay(graph, e, late->second))
+            return refuse(error, "the delayed cable " + c.from + "/" + c.from_socket + " > " + c.to + ": its delay");
         for (int k = 0; late != b->delayed.end() && k < late->second; ++k) {
             const std::uint64_t shape[1] = {b->frame};
             const std::uint64_t h = nodus_tensor_create(NODUS_DTYPE_F64, 1, shape);
@@ -361,6 +364,62 @@ bool add_machine_bench(NodusHeadlessGraph* graph, const MachineBench& bench, int
                                                        static_cast<int32_t>(table.inputs.size() + k), &fifo, 1))
                 return refuse(error, "the output port " + name);
             out.outputs.push_back(name);
+        }
+    }
+    return true;
+}
+
+bool start_machine_bench(NodusHeadlessGraph* graph, const MachineBench& bench, BenchGraph& out, std::string* error) {
+    for (const auto& m : bench.machines) {
+        const MachineTable& table = bench.kinds.at(m.kind);
+        const auto at = out.module.find(m.placement);
+        if (at == out.module.end()) return refuse(error, m.placement + ": no table");
+        std::map<std::string, double> all = table.values;
+        for (const auto& [name, value] : m.values) all[name] = value;
+        for (const auto& [name, value] : all) {
+            unsigned long long count = 0;
+            auto* f = static_cast<double*>(nodus_headless_module_object_field(graph, at->second, name.c_str(), &count,
+                                                                               nullptr));
+            if (f) std::fill(f, f + count, value);
+        }
+    }
+    auto kind_of = [&](const std::string& placement) -> const MachineTable* {
+        for (const auto& m : bench.machines)
+            if (m.placement == placement) return &bench.kinds.at(m.kind);
+        return nullptr;
+    };
+    const int32_t edges = nodus_headless_get_edge_count(graph);
+    for (const auto& c : bench.cables) {
+        const MachineTable* a = kind_of(c.from);
+        const MachineTable* b = kind_of(c.to);
+        if (!a || !b) return refuse(error, "a cable of an unknown machine: " + c.from + " > " + c.to);
+        const auto late = b->delayed.find(c.to_socket);
+        if (late == b->delayed.end() || late->second <= 0) continue;
+        const GP_CanvasEdgeDesc want{out.module.at(c.from), machine_contact(*a, c.from_socket), out.module.at(c.to),
+                                     machine_contact(*b, c.to_socket)};
+        int32_t e = -1;
+        for (int32_t k = 0; k < edges && e < 0; ++k) {
+            GP_CanvasEdgeDesc d{};
+            int32_t type = 0;
+            if (nodus_headless_get_edge(graph, k, &d, &type) && d.a_module == want.a_module &&
+                d.a_contact_idx == want.a_contact_idx && d.b_module == want.b_module &&
+                d.b_contact_idx == want.b_contact_idx)
+                e = k;
+        }
+        if (e < 0) return refuse(error, "no edge for the delayed cable " + c.from + "/" + c.from_socket + " > " + c.to);
+        if (!nodus_headless_set_edge_delay(graph, e, late->second))
+            return refuse(error, "the delayed cable " + c.from + "/" + c.from_socket + " > " + c.to + ": its delay");
+        for (int k = 0; k < late->second; ++k) {
+            const std::uint64_t shape[1] = {b->frame};
+            const std::uint64_t h = nodus_tensor_create(NODUS_DTYPE_F64, 1, shape);
+            nodus_tensor_zero(h, 0, 0);
+            NodusHeadlessPublishResult res{};
+            if (!h || !nodus_headless_publish_edge_token(graph, e, &h, sizeof(h), &res) || !res.accepted) {
+                if (h) nodus_tensor_destroy(h);
+                return refuse(error, "the delayed cable " + c.from + "/" + c.from_socket + " > " + c.to +
+                                         " could not start with its silence");
+            }
+            out.primed.push_back(h);
         }
     }
     return true;

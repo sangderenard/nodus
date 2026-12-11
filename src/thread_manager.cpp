@@ -878,6 +878,32 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
         // for all 4 modules of a real bridge-generated canvas while
         // io_rows.size() correctly read 4/5/4/17, matching the source file's
         // real row counts exactly.
+        // A table that waits on empty inputs (its empty-input policy) runs only when every Input row's edge holds a
+        // packet; otherwise it does not run this tick and its edges keep what they hold. The edge is found as the
+        // consuming loop below finds it: the canvas edge into this contact, else the headless port's self-keyed edge.
+        if (mod.empty_input == 1) {
+            GP_TableContext* wait_table = req.root_table ? req.root_table : mod.table;
+            GP_CanvasContext* wait_canvas = tick_canvas(req);
+            for (const auto& meta : io_rows) {
+                if (meta.kind != ModuleRowKind::Input) continue;
+                for (int ai = 0; ai < std::max(1, meta.attachment_count); ++ai) {
+                    const int contact_idx = meta.contact_idx + ai;
+                    int edge_idx = -1;
+                    for (const auto& e : req.edges)
+                        if (e.b_module == mod_idx && e.b_contact_idx == contact_idx) { edge_idx = e.edge_idx; break; }
+                    if (edge_idx < 0 && wait_table && wait_canvas) {
+                        const uint64_t port_key = gp_canvas_get_tool_row_id(wait_canvas, mod_idx, contact_idx);
+                        if (port_key != 0ull) gp_table_edge_index_for_key(wait_table, port_key, &edge_idx);
+                    }
+                    if (edge_idx < 0 || !wait_table) continue;   // no edge: nothing to wait on
+                    uint64_t reader_key = canvas_contact_key(wait_canvas, mod_idx, contact_idx);
+                    if (reader_key == 0) reader_key = 0x8000000000000000ull;
+                    gp_table_edge_subscribe_ex(wait_table, edge_idx, reader_key, /*start_at_head=*/1);
+                    int32_t unread = 0;
+                    if (!gp_table_edge_unread(wait_table, edge_idx, reader_key, &unread) || unread < 1) return;
+                }
+            }
+        }
         int row_count = static_cast<int>(io_rows.size());
         RawStackFrame* module_stack = (mod.module_idx >= 0) ? ensure_module_tool_stack(mod.module_idx) : nullptr;
         if (!module_stack) return;
@@ -1779,6 +1805,9 @@ void ThreadManager::run_scheduled_tick(const TickRequest& req, bool preserve_fre
     // table FIFOs (pointer-mode). They are consumed during the normal per-row
     // FIFO consumption below; the legacy canvas pop-queue path was removed.
     for (const auto& e : req.edges) {
+        // A delayed edge (its declared seed packets) is no precedence edge: the reader takes this tick what the writer
+        // wrote a tick or more ago, so a cycle through it breaks there (owner, 2026-12-11).
+        if (e.delay_frames > 0) continue;
         if (e.a_module >= 0 && e.a_module < N && e.b_module >= 0 && e.b_module < N) {
             succ[e.a_module].push_back(e.b_module);
         }
