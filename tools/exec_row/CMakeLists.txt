@@ -22,6 +22,8 @@ foreach(target exec_row_tool exec_row_test)
   target_link_libraries(${target} PRIVATE "${NODUS_TENSOR_CORE_DIR}/nodus_tensor_core.lib")
   target_compile_definitions(${target} PRIVATE NOMINMAX)
 endforeach()
+# The row built here carries the test's fault switch (exec_row_fail_empty_answers); the Nodus image's row does not.
+target_compile_definitions(exec_row_tool PRIVATE NODUS_EXEC_ROW_FAULTS)
 
 # The row as it sits in the tool registry: the registration source and the real registry, compiled here by
 # themselves, so the registration is proven without building the canvas image.

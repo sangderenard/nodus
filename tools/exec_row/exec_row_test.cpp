@@ -10,7 +10,7 @@
 #if defined(_WIN32)
 static void* test_library_open(const char* path) { return reinterpret_cast<void*>(LoadLibraryA(path)); }
 static void* test_library_symbol(void* lib, const char* name) { return reinterpret_cast<void*>(GetProcAddress(reinterpret_cast<HMODULE>(lib), name)); }
-static unsigned long test_last_error() { return test_last_error(); }
+static unsigned long test_last_error() { return GetLastError(); }
 static void test_set_env(const char* name, const char* value) { SetEnvironmentVariableA(name, value); }
 static unsigned long test_process_id() { return GetCurrentProcessId(); }
 #else
@@ -313,6 +313,63 @@ int main(int argc, char** argv) {
         uint64_t back = unpacker.tick({packed});
         if (!back) back = unpacker.wait_for_span(30000);
         check(back != 0 && bytes_of(back) == "still working", "the row that saw the failure handles the next span");
+    }
+
+    // When even the empty answer cannot be made, the failed span keeps its place: the good span behind it does not
+    // overtake it, the empty answer comes once it can be made, nothing more comes after, and the host log says
+    // "could not be made" once for that span however often the row is ticked.
+    {
+        auto fail_empty = reinterpret_cast<void (*)(int)>(test_library_symbol(module, "exec_row_fail_empty_answers"));
+        check(fail_empty != nullptr, "the row built here has the empty-answer fault switch");
+        Row packer4(pack, file), unpacker(unpack, file);
+        uint64_t packed_a = 0, packed_b = 0;
+        { const uint64_t a = tensor_of("first"); packed_a = packer4.tick({a}); nodus_tensor_destroy(a);
+          if (!packed_a) packed_a = packer4.wait_for_span(30000); }
+        { const uint64_t b = tensor_of("third"); packed_b = packer4.tick({b}); nodus_tensor_destroy(b);
+          if (!packed_b) packed_b = packer4.wait_for_span(30000); }
+        const uint64_t bad = tensor_of("not compressed either, and never will be");
+        host.lines.clear();
+        if (fail_empty) fail_empty(1 << 30);
+        NodusTensorDesc desc{};
+        auto answer_of = [&](uint64_t got) {
+            const std::string text = bytes_of(got) + "|" +
+                std::to_string(nodus_tensor_describe(got, &desc) == NODUS_OK ? desc.total_bytes : 99);
+            nodus_tensor_destroy(got);
+            return text;
+        };
+        std::vector<std::string> answers;
+        if (const uint64_t got = unpacker.tick({packed_a, bad, packed_b})) answers.push_back(answer_of(got));
+        nodus_tensor_destroy(bad);
+        // Tick until the row says the empty answer is owed, then go on ticking long enough for the good span behind
+        // it to have finished: only the answer in front of the failure may come back meanwhile.
+        auto said_owed = [&] { size_t n = 0; for (const std::string& l : host.lines) n += l.find("no empty answer could be made") != std::string::npos; return n; };
+        const auto owed_deadline = Clock::now() + std::chrono::seconds(30);
+        while (said_owed() == 0 && Clock::now() < owed_deadline) {
+            if (const uint64_t got = unpacker.tick({})) answers.push_back(answer_of(got));
+            else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        check(said_owed() == 1, "the host log says the empty answer could not be made");
+        const auto hold_until = Clock::now() + std::chrono::milliseconds(1500);
+        while (Clock::now() < hold_until) {
+            if (const uint64_t got = unpacker.tick({})) answers.push_back(answer_of(got));
+            else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        check(answers.size() == 1 && answers[0] == "first|5", "while the empty answer is owed, the good span behind it waits");
+        check(said_owed() == 1, "and the log says so once, however often the row is ticked");
+        if (fail_empty) fail_empty(0);
+        const auto rest_deadline = Clock::now() + std::chrono::seconds(30);
+        while (answers.size() < 3 && Clock::now() < rest_deadline) {
+            if (const uint64_t got = unpacker.tick({})) answers.push_back(answer_of(got));
+            else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        check(answers.size() == 3 && answers[0] == "first|5" && answers[1] == "|0" && answers[2] == "third|5",
+              "once it can be made, the owed empty answer comes in its place, then the good one");
+        check(unpacker.wait_for_span(300) == 0, "and no fourth answer comes");
+        size_t exit_lines = 0;
+        for (const std::string& l : host.lines) exit_lines += l.find("exit code") != std::string::npos;
+        check(exit_lines == 1, "the failure itself is reported once");
+        if (packed_a) nodus_tensor_destroy(packed_a);
+        if (packed_b) nodus_tensor_destroy(packed_b);
     }
 
     // The settings are the tool's saved state.
