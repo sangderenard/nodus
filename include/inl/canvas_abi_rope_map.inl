@@ -912,6 +912,7 @@ static void canvas_clear_workspace(GP_CanvasContextImpl* ctx) {
     ctx->module_io_rows.clear();
     ctx->graph->module_stack_contract.clear();
     ctx->graph->module_stack_loopback.clear();
+    ctx->graph->module_empty_input.clear();
     ctx->graph->module_object.clear();
     ctx->module_table_rows.clear();
     ctx->module_frame_leds.clear();
@@ -1031,6 +1032,7 @@ static int canvas_clone_module(GP_CanvasContextImpl* ctx, int module_idx) {
     if (ctx->graph) {
         copy_mode(ctx->graph->module_stack_contract, ModuleStackContract::Opaque);
         copy_mode(ctx->graph->module_stack_loopback, static_cast<uint8_t>(0));
+        copy_mode(ctx->graph->module_empty_input, static_cast<uint8_t>(0));
         // A stateful table's clone holds its own object: the same class, the same values, not shared.
         auto& objects = ctx->graph->module_object;
         if (module_idx < static_cast<int>(objects.size()) && objects[static_cast<size_t>(module_idx)]) {
@@ -1163,6 +1165,7 @@ static void canvas_destroy_module(GP_CanvasContextImpl* ctx, int module_idx) {
     erase_at(ctx->module_io_rows);
     erase_at(ctx->graph->module_stack_contract);
     erase_at(ctx->graph->module_stack_loopback);
+    erase_at(ctx->graph->module_empty_input);
     erase_at(ctx->graph->module_object);
     erase_at(ctx->module_table_rows);
     erase_at(ctx->module_frame_leds);
@@ -6055,6 +6058,39 @@ extern "C" int gp_canvas_set_module_stack_contract(GP_CanvasContext* ctx_, int m
     }
     ctx->graph->module_stack_contract[static_cast<size_t>(module_idx)] =
         static_cast<ModuleStackContract>(contract);
+    return 1;
+}
+
+extern "C" int gp_canvas_set_module_empty_input(GP_CanvasContext* ctx_, int module_idx, int policy) {
+    auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!ctx || !ctx->graph || module_idx < 0 || module_idx >= static_cast<int>(ctx->modules.size()) ||
+        (policy != 0 && policy != 1)) return 0;
+    if (module_idx >= static_cast<int>(ctx->graph->module_empty_input.size()))
+        ctx->graph->module_empty_input.resize(static_cast<size_t>(module_idx) + 1, 0);
+    ctx->graph->module_empty_input[static_cast<size_t>(module_idx)] = static_cast<uint8_t>(policy);
+    return 1;
+}
+
+extern "C" int gp_canvas_get_module_empty_input(GP_CanvasContext* ctx_, int module_idx, int* out_policy) {
+    auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!ctx || !ctx->graph || !out_policy || module_idx < 0 || module_idx >= static_cast<int>(ctx->modules.size()))
+        return 0;
+    *out_policy = module_idx < static_cast<int>(ctx->graph->module_empty_input.size())
+        ? ctx->graph->module_empty_input[static_cast<size_t>(module_idx)] : 0;
+    return 1;
+}
+
+extern "C" int gp_canvas_set_edge_delay(GP_CanvasContext* ctx_, int edge_idx, int frames) {
+    auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!ctx || edge_idx < 0 || edge_idx >= static_cast<int>(ctx->edges.size()) || frames < 0) return 0;
+    ctx->edges[static_cast<size_t>(edge_idx)].delay_frames = frames;
+    return 1;
+}
+
+extern "C" int gp_canvas_get_edge_delay(GP_CanvasContext* ctx_, int edge_idx, int* out_frames) {
+    auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!ctx || !out_frames || edge_idx < 0 || edge_idx >= static_cast<int>(ctx->edges.size())) return 0;
+    *out_frames = ctx->edges[static_cast<size_t>(edge_idx)].delay_frames;
     return 1;
 }
 

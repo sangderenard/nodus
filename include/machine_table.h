@@ -106,4 +106,10 @@ struct BenchGraph {
 bool add_machine_bench(NodusHeadlessGraph* graph, const MachineBench& bench, int32_t exec_mode, int32_t slots,
                        BenchGraph& out, std::string* error);
 
+// A bench's run-start state, which a canvas file does not carry (live samples are never saved, and a field's values
+// are the run's): every machine's values into its fields, and every edge into a delayed input started with its frames
+// of silence (out.primed). For a bench united into a graph from its saved canvas (nodus_headless_union_file):
+// `out.module` names its tables there. add_machine_bench does the same for a bench it builds.
+bool start_machine_bench(NodusHeadlessGraph* graph, const MachineBench& bench, BenchGraph& out, std::string* error);
+
 }  // namespace nodus::machine

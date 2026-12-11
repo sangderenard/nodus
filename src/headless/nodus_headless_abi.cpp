@@ -805,8 +805,13 @@ struct ScopedModuleRoot {
 
 } // namespace
 
-extern "C" int32_t nodus_headless_load_file(NodusHeadlessGraph* g, const char* path) {
+// Load a saved canvas (`append` false: nodus_headless_load_file) or unite one into this graph's canvas (`append`
+// true: nodus_headless_union_file). United, the file's modules follow the ones here and every module index its
+// records name (the canvas body's and the trailer's: EDGE_FIFO, PORT, MODULE_POLICY, MODULE_STACK_LOOPBACK,
+// MODULE_CLASS, CONTRACT_PORT) is shifted by their number; nothing here is dropped.
+static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool append) {
     if (!g || !g->ctx || !path) return 0;
+    const int32_t base = append ? gp_canvas_get_module_count(g->ctx) : 0;
     // LINK_HOST records first: the link's endpoint and rows are registered before the canvas body loads, so the rows
     // its tables name resolve as they load (run_canvas registered --link-host before its load for the same reason).
     std::vector<NodusHeadlessGraph::LinkHostRecord> trailer_links;
@@ -840,25 +845,36 @@ extern "C" int32_t nodus_headless_load_file(NodusHeadlessGraph* g, const char* p
     int32_t rc;
     {
         ScopedModuleRoot root(g->ctx, std::string(path) + ".modules", false);
-        rc = gp_canvas_load_from_file(g->ctx, path);
+        rc = append ? gp_canvas_union_from_file(g->ctx, path) : gp_canvas_load_from_file(g->ctx, path);
     }
     if (!rc) return 0;
-    g->link_hosts = std::move(trailer_links);
-    g->table = gp_canvas_get_container_table(g->ctx);
-    // Port and edge bindings are process-local host views; CANVAS V4 does not
-    // carry them. Drop stale ones, then restore from the trailer records
-    // written by nodus_headless_save_file (absent in plain V4 files).
-    g->input_ports.clear();
-    g->output_ports.clear();
-    g->edges.clear();
-    g->contract_ports.clear();
-    g->next_port_declaration_order = 0;
+    if (append) {
+        for (auto& r : trailer_links) {
+            bool held = false;
+            for (const auto& h : g->link_hosts) held = held || h.id == r.id;
+            if (!held) g->link_hosts.push_back(std::move(r));
+        }
+    } else {
+        g->link_hosts = std::move(trailer_links);
+        g->table = gp_canvas_get_container_table(g->ctx);
+        // Port and edge bindings are process-local host views; CANVAS V4 does not
+        // carry them. Drop stale ones, then restore from the trailer records
+        // written by nodus_headless_save_file (absent in plain V4 files).
+        g->input_ports.clear();
+        g->output_ports.clear();
+        g->edges.clear();
+        g->contract_ports.clear();
+        g->next_port_declaration_order = 0;
+    }
 
     std::vector<TrailerEdge> trailer_edges;
     std::vector<TrailerPort> trailer_ports;
     struct ModulePolicy { int32_t module; int32_t exec; int32_t stack; };
     std::vector<ModulePolicy> trailer_policies;
     std::vector<std::pair<int32_t, int32_t>> trailer_loopbacks;  // MODULE_STACK_LOOPBACK module on
+    std::vector<std::pair<int32_t, int32_t>> trailer_empty_inputs;  // MODULE_EMPTY_INPUT module policy
+    struct EdgeDelay { GP_CanvasEdgeDesc desc; int32_t frames; };
+    std::vector<EdgeDelay> trailer_delays;                         // EDGE_DELAY a_module a_contact b_module b_contact frames
     std::map<int32_t, std::string> trailer_classes;               // MODULE_CLASS / MODULE_CLASS_FIELD, per module
     std::vector<nodus::contracts::CanvasContractPorts::Record> trailer_contract_ports;
     {
@@ -875,6 +891,8 @@ extern "C" int32_t nodus_headless_load_file(NodusHeadlessGraph* g, const char* p
                     std::fprintf(stderr, "nodus_headless_load_file: malformed record: %s\n", line.c_str());
                     return 0;
                 }
+                te.desc.a_module += base;
+                te.desc.b_module += base;
                 trailer_edges.push_back(te);
             } else if (tag == "PORT") {
                 TrailerPort tp;
@@ -886,6 +904,7 @@ extern "C" int32_t nodus_headless_load_file(NodusHeadlessGraph* g, const char* p
                     return 0;
                 }
                 tp.is_output = dir == "out" ? 1 : 0;
+                tp.module_idx += base;
                 std::getline(ss, tp.name);
                 if (!tp.name.empty() && tp.name[0] == ' ') tp.name.erase(0, 1);
                 trailer_ports.push_back(std::move(tp));
@@ -896,6 +915,7 @@ extern "C" int32_t nodus_headless_load_file(NodusHeadlessGraph* g, const char* p
                     std::fprintf(stderr, "nodus_headless_load_file: malformed record: %s\n", line.c_str());
                     return 0;
                 }
+                policy.module += base;
                 trailer_policies.push_back(policy);
             } else if (tag == "MODULE_STACK_LOOPBACK") {
                 int32_t module = -1, on = 0;
@@ -903,17 +923,34 @@ extern "C" int32_t nodus_headless_load_file(NodusHeadlessGraph* g, const char* p
                     std::fprintf(stderr, "nodus_headless_load_file: malformed record: %s\n", line.c_str());
                     return 0;
                 }
-                trailer_loopbacks.emplace_back(module, on);
+                trailer_loopbacks.emplace_back(module + base, on);
+            } else if (tag == "MODULE_EMPTY_INPUT") {
+                int32_t module = -1, policy = 0;
+                if (!(ss >> module >> policy) || module < 0 || (policy != 0 && policy != 1)) {
+                    std::fprintf(stderr, "nodus_headless_load_file: malformed record: %s\n", line.c_str());
+                    return 0;
+                }
+                trailer_empty_inputs.emplace_back(module + base, policy);
+            } else if (tag == "EDGE_DELAY") {
+                EdgeDelay d{};
+                if (!(ss >> d.desc.a_module >> d.desc.a_contact_idx >> d.desc.b_module >> d.desc.b_contact_idx >>
+                      d.frames) || d.frames < 0) {
+                    std::fprintf(stderr, "nodus_headless_load_file: malformed record: %s\n", line.c_str());
+                    return 0;
+                }
+                d.desc.a_module += base;
+                d.desc.b_module += base;
+                trailer_delays.push_back(d);
             } else if (tag == "MODULE_CLASS" || tag == "MODULE_CLASS_FIELD") {
                 int32_t module = -1;
                 std::string rest;
                 if (!(ss >> module) || module < 0 || !std::getline(ss, rest) ||
-                    (tag == "MODULE_CLASS" ? trailer_classes.count(module) != 0 : trailer_classes.count(module) == 0)) {
+                    (tag == "MODULE_CLASS" ? trailer_classes.count(module + base) != 0 : trailer_classes.count(module + base) == 0)) {
                     std::fprintf(stderr, "nodus_headless_load_file: malformed record: %s\n", line.c_str());
                     return 0;
                 }
-                if (tag == "MODULE_CLASS") trailer_classes[module] = "nodus.table-class.v1\nclass" + rest + "\n";
-                else trailer_classes[module] += "field" + rest + "\n";
+                if (tag == "MODULE_CLASS") trailer_classes[module + base] = "nodus.table-class.v1\nclass" + rest + "\n";
+                else trailer_classes[module + base] += "field" + rest + "\n";
             }
         }
     }
@@ -931,6 +968,12 @@ extern "C" int32_t nodus_headless_load_file(NodusHeadlessGraph* g, const char* p
             return 0;
         }
     }
+    for (const auto& ei : trailer_empty_inputs) {
+        if (!nodus_headless_set_module_empty_input(g, ei.first, ei.second)) {
+            std::fprintf(stderr, "nodus_headless_load_file: cannot restore MODULE_EMPTY_INPUT %d\n", ei.first);
+            return 0;
+        }
+    }
     for (const auto& lb : trailer_loopbacks) {
         if (!nodus_headless_set_module_stack_loopback(g, lb.first, lb.second)) {
             std::fprintf(stderr, "nodus_headless_load_file: cannot restore MODULE_STACK_LOOPBACK %d\n", lb.first);
@@ -944,6 +987,10 @@ extern "C" int32_t nodus_headless_load_file(NodusHeadlessGraph* g, const char* p
             std::fprintf(stderr, "nodus_headless_load_file: %s\n", perr.c_str());
             return 0;
         }
+        for (auto& cp : trailer_contract_ports) {
+            cp.desc.a_module += base;
+            cp.desc.b_module += base;
+        }
     }
 
     for (const auto& te : trailer_edges) {
@@ -953,6 +1000,14 @@ extern "C" int32_t nodus_headless_load_file(NodusHeadlessGraph* g, const char* p
             !nodus_headless_configure_edge_fifo(g, canvas_edge_idx, &te.config)) {
             std::fprintf(stderr, "nodus_headless_load_file: cannot restore EDGE_FIFO %d %d %d %d\n",
                          te.desc.a_module, te.desc.a_contact_idx, te.desc.b_module, te.desc.b_contact_idx);
+            return 0;
+        }
+    }
+    for (const auto& d : trailer_delays) {
+        const int32_t canvas_edge_idx = gp_canvas_find_edge(g->ctx, &d.desc);
+        if (canvas_edge_idx < 0 || !gp_canvas_set_edge_delay(g->ctx, canvas_edge_idx, d.frames)) {
+            std::fprintf(stderr, "nodus_headless_load_file: cannot restore EDGE_DELAY %d %d %d %d\n",
+                         d.desc.a_module, d.desc.a_contact_idx, d.desc.b_module, d.desc.b_contact_idx);
             return 0;
         }
     }
@@ -1003,6 +1058,14 @@ extern "C" int32_t nodus_headless_load_file(NodusHeadlessGraph* g, const char* p
     return rc;
 }
 
+extern "C" int32_t nodus_headless_load_file(NodusHeadlessGraph* g, const char* path) {
+    return headless_load_impl(g, path, false);
+}
+
+extern "C" int32_t nodus_headless_union_file(NodusHeadlessGraph* g, const char* path) {
+    return headless_load_impl(g, path, true);
+}
+
 extern "C" int32_t nodus_headless_save_file(NodusHeadlessGraph* g, const char* path) {
     if (!g || !g->ctx || !path) return 0;
     // Collect trailer state first so a refusal leaves no file behind.
@@ -1024,6 +1087,9 @@ extern "C" int32_t nodus_headless_save_file(NodusHeadlessGraph* g, const char* p
         int32_t loopback = 0;
         if (!nodus_headless_get_module_stack_loopback(g, module, &loopback)) return 0;
         if (loopback) trailer << "MODULE_STACK_LOOPBACK " << module << " 1\n";
+        int32_t empty_input = 0;
+        if (!nodus_headless_get_module_empty_input(g, module, &empty_input)) return 0;
+        if (empty_input) trailer << "MODULE_EMPTY_INPUT " << module << " " << empty_input << "\n";
         int32_t needed = 0;
         nodus_headless_get_module_class(g, module, nullptr, 0, &needed);
         if (needed > 1) {
@@ -1050,6 +1116,11 @@ extern "C" int32_t nodus_headless_save_file(NodusHeadlessGraph* g, const char* p
                 << e.desc.b_module << " " << e.desc.b_contact_idx << " ";
         write_config_fields(trailer, c);
         trailer << "\n";
+        int32_t delay = 0;
+        const int32_t canvas_edge_idx = gp_canvas_find_edge(g->ctx, &e.desc);
+        if (canvas_edge_idx >= 0 && gp_canvas_get_edge_delay(g->ctx, canvas_edge_idx, &delay) && delay > 0)
+            trailer << "EDGE_DELAY " << e.desc.a_module << " " << e.desc.a_contact_idx << " "
+                    << e.desc.b_module << " " << e.desc.b_contact_idx << " " << delay << "\n";
     }
     for (const auto& p : ports) {
         if (p.name->find_first_of("\r\n") != std::string::npos) {
@@ -1157,6 +1228,26 @@ extern "C" int32_t nodus_headless_get_module_stack_contract(
     NodusHeadlessGraph* g, int32_t module_idx, int32_t* out_contract) {
     if (!g || !g->ctx) return 0;
     return gp_canvas_get_module_stack_contract(g->ctx, module_idx, out_contract);
+}
+
+extern "C" int32_t nodus_headless_set_module_empty_input(NodusHeadlessGraph* g, int32_t module_idx, int32_t policy) {
+    if (!g || !g->ctx) return 0;
+    return gp_canvas_set_module_empty_input(g->ctx, module_idx, policy);
+}
+
+extern "C" int32_t nodus_headless_get_module_empty_input(NodusHeadlessGraph* g, int32_t module_idx, int32_t* out_policy) {
+    if (!g || !g->ctx) return 0;
+    return gp_canvas_get_module_empty_input(g->ctx, module_idx, out_policy);
+}
+
+extern "C" int32_t nodus_headless_set_edge_delay(NodusHeadlessGraph* g, int32_t canvas_edge_idx, int32_t frames) {
+    if (!g || !g->ctx) return 0;
+    return gp_canvas_set_edge_delay(g->ctx, canvas_edge_idx, frames);
+}
+
+extern "C" int32_t nodus_headless_get_edge_delay(NodusHeadlessGraph* g, int32_t canvas_edge_idx, int32_t* out_frames) {
+    if (!g || !g->ctx) return 0;
+    return gp_canvas_get_edge_delay(g->ctx, canvas_edge_idx, out_frames);
 }
 
 extern "C" int32_t nodus_headless_set_module_stack_loopback(

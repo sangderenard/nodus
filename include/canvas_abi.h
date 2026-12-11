@@ -461,6 +461,11 @@ int gp_canvas_get_table_local_edges_and_rope_ids(GP_CanvasContext* ctx, GP_Table
 // Persist/restore canvas state to a simple text file. Returns 1 on success.
 int gp_canvas_save_to_file(GP_CanvasContext* ctx, const char* path);
 int gp_canvas_load_from_file(GP_CanvasContext* ctx, const char* path);
+// Unite a canvas file into this canvas: its modules are added after the ones here (every module index it names
+// shifted by their number), its edges, rows, row state and nodes with them; nothing here is cleared. The united
+// canvas is an independent subgraph of this one, scheduled with it. A file that declares a root module, canvas ports
+// or canvas overlay groups is refused (those are the top canvas's). Returns 1 on success.
+int gp_canvas_union_from_file(GP_CanvasContext* ctx, const char* path);
 // Export a module library serialization with tool/source references. Returns 1 on success.
 int gp_canvas_export_module_library(GP_CanvasContext* ctx, const char* path);
 
@@ -562,6 +567,14 @@ int gp_canvas_get_module_stack_contract(GP_CanvasContext* ctx, int module_idx, i
 // Stack loopback: 1 = the table keeps its stack from tick to tick (a refused tensor stays on it), 0 = reset each tick.
 int gp_canvas_set_module_stack_loopback(GP_CanvasContext* ctx, int module_idx, int on);
 int gp_canvas_get_module_stack_loopback(GP_CanvasContext* ctx, int module_idx, int* out_on);
+// Empty-input policy in a scheduled tick: 0 = an Input row with no packet on its edge reads zero (default),
+// 1 = the table waits (does not run this tick) until every Input row's edge holds a packet.
+int gp_canvas_set_module_empty_input(GP_CanvasContext* ctx, int module_idx, int policy);
+int gp_canvas_get_module_empty_input(GP_CanvasContext* ctx, int module_idx, int* out_policy);
+// An edge's declared delay in packets (the seed packets it starts with): a scheduled tick orders its tables without
+// the edge, so a cycle breaks at its delayed edges. 0 (default) = an ordinary edge.
+int gp_canvas_set_edge_delay(GP_CanvasContext* ctx, int edge_idx, int frames);
+int gp_canvas_get_edge_delay(GP_CanvasContext* ctx, int edge_idx, int* out_frames);
 // A stateful table (include/table_object.h): give the table a representative class (a nodus.table-class.v1 document)
 // and it holds one object of it, whose fields all its rows share. The same class again keeps the object and its
 // values; another class makes a new, zeroed object; null or "" leaves the table with no class. 0 on a refused class.

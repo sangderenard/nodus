@@ -304,6 +304,106 @@ static void test_save_load_persists_ports_and_edge_fifo() {
     std::printf("test_save_load_persists_ports_and_edge_fifo: OK\n");
 }
 
+// A canvas united into another (nodus_headless_union_file): its modules follow the ones there, and every module
+// index its records name -- edges, their FIFO configuration, ports, exec modes -- follows them; the top canvas keeps
+// everything it had, and the two run together as independent subgraphs.
+#define UNION_CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); std::exit(1); } } while (0)
+static void test_union_unites_an_independent_subgraph() {
+    namespace fs = std::filesystem;
+    const fs::path top = fs::temp_directory_path() / "nodus_headless_union_top.txt";
+    const fs::path sub = fs::temp_directory_path() / "nodus_headless_union_sub.txt";
+    NodusHeadlessFifoConfig cfg{};
+    cfg.token_bytes = 16; cfg.slots = 6; cfg.top_k = 2;
+    cfg.type_id = nodus_headless_abstract_tensor_type_id();
+    NodusHeadlessFifoConfig sub_cfg = cfg;
+    sub_cfg.slots = 11;
+
+    NodusHeadlessGraph* a = nodus_headless_create();
+    UNION_CHECK(a);
+    int32_t ma, ra, mb, rb;
+    int32_t e = build_two_module_graph(a, &ma, &ra, &mb, &rb);
+    UNION_CHECK(nodus_headless_configure_edge_fifo(a, e, &cfg));
+    UNION_CHECK(nodus_headless_declare_input_port_ex(a, "feed", ma, ra, &cfg));
+    UNION_CHECK(nodus_headless_declare_output_port_ex(a, "result", mb, rb, &cfg, 0));
+    UNION_CHECK(nodus_headless_set_module_exec_mode(a, ma, 3));
+    UNION_CHECK(nodus_headless_set_module_empty_input(a, mb, 1));
+    UNION_CHECK(nodus_headless_save_file(a, top.string().c_str()));
+    nodus_headless_destroy(a);
+
+    NodusHeadlessGraph* b = nodus_headless_create();
+    UNION_CHECK(b);
+    int32_t sa, sra, sb, srb;
+    e = build_two_module_graph(b, &sa, &sra, &sb, &srb);
+    UNION_CHECK(nodus_headless_configure_edge_fifo(b, e, &sub_cfg));
+    UNION_CHECK(nodus_headless_declare_input_port_ex(b, "power feed", sa, sra, &sub_cfg));
+    UNION_CHECK(nodus_headless_declare_output_port_ex(b, "power out", sb, srb, &sub_cfg, 0));
+    UNION_CHECK(nodus_headless_set_module_exec_mode(b, sb, 3));
+    UNION_CHECK(nodus_headless_set_edge_delay(b, e, 2));
+    UNION_CHECK(nodus_headless_set_module_empty_input(b, sa, 1));
+    UNION_CHECK(nodus_headless_save_file(b, sub.string().c_str()));
+    nodus_headless_destroy(b);
+
+    NodusHeadlessGraph* g = nodus_headless_create();
+    UNION_CHECK(g);
+    UNION_CHECK(nodus_headless_load_file(g, top.string().c_str()));
+    int32_t top_b_mode = -9;
+    UNION_CHECK(nodus_headless_get_module_exec_mode(g, mb, &top_b_mode));
+    UNION_CHECK(nodus_headless_union_file(g, sub.string().c_str()));
+    const int32_t base = 2;
+    UNION_CHECK(nodus_headless_get_module_count(g) == 4);
+    GP_CanvasModuleDesc d{};
+    UNION_CHECK(nodus_headless_get_module_desc(g, base + sa, &d) && std::strcmp(d.label, "alloc") == 0);
+    UNION_CHECK(nodus_headless_get_module_desc(g, base + sb, &d) && std::strcmp(d.label, "tool") == 0);
+    // the top canvas is as it was
+    int32_t mode = -9;
+    UNION_CHECK(nodus_headless_get_module_exec_mode(g, ma, &mode) && mode == 3);
+    UNION_CHECK(nodus_headless_get_module_exec_mode(g, mb, &mode) && mode == top_b_mode);
+    UNION_CHECK(nodus_headless_get_module_exec_mode(g, base + sb, &mode) && mode == 3);
+    UNION_CHECK(nodus_headless_get_module_row_count(g, base + sa) == nodus_headless_get_module_row_count(g, ma));
+    // the edges: the top's, then the united one's, its ends shifted, its FIFO with it
+    UNION_CHECK(nodus_headless_get_edge_count(g) == 2);
+    GP_CanvasEdgeDesc ed{};
+    int32_t type_id = 0;
+    UNION_CHECK(nodus_headless_get_edge(g, 0, &ed, &type_id) && ed.a_module == ma && ed.b_module == mb);
+    UNION_CHECK(nodus_headless_get_edge(g, 1, &ed, &type_id) && ed.a_module == base + sa && ed.a_contact_idx == sra &&
+           ed.b_module == base + sb && ed.b_contact_idx == srb);
+    NodusHeadlessFifoConfig got{};
+    UNION_CHECK(nodus_headless_get_edge_fifo_config(g, 0, &got) && same_config(got, cfg));
+    UNION_CHECK(nodus_headless_get_edge_fifo_config(g, 1, &got) && same_config(got, sub_cfg));
+    // the edge's delay and each table's empty-input policy follow their modules too
+    int32_t delay = -1, policy = -1;
+    UNION_CHECK(nodus_headless_get_edge_delay(g, 0, &delay) && delay == 0);
+    UNION_CHECK(nodus_headless_get_edge_delay(g, 1, &delay) && delay == 2);
+    UNION_CHECK(nodus_headless_get_module_empty_input(g, mb, &policy) && policy == 1);
+    UNION_CHECK(nodus_headless_get_module_empty_input(g, ma, &policy) && policy == 0);
+    UNION_CHECK(nodus_headless_get_module_empty_input(g, base + sa, &policy) && policy == 1);
+    UNION_CHECK(nodus_headless_get_module_empty_input(g, base + sb, &policy) && policy == 0);
+    // the ports: both canvases', the united one's on its own modules
+    UNION_CHECK(nodus_headless_get_port_count(g, 0) == 2 && nodus_headless_get_port_count(g, 1) == 2);
+    char name[64];
+    int32_t mod = -1, contact = -1, start = -1;
+    bool feed = false, power_feed = false, result = false, power_out = false;
+    for (int32_t i = 0; i < 2; ++i) {
+        UNION_CHECK(nodus_headless_get_port_at(g, 0, i, name, sizeof(name), &mod, &contact, &start, &got));
+        if (std::strcmp(name, "feed") == 0) feed = mod == ma && contact == ra && same_config(got, cfg);
+        if (std::strcmp(name, "power feed") == 0) power_feed = mod == base + sa && contact == sra && same_config(got, sub_cfg);
+        UNION_CHECK(nodus_headless_get_port_at(g, 1, i, name, sizeof(name), &mod, &contact, &start, &got));
+        if (std::strcmp(name, "result") == 0) result = mod == mb && contact == rb;
+        if (std::strcmp(name, "power out") == 0) power_out = mod == base + sb && contact == srb && same_config(got, sub_cfg);
+    }
+    UNION_CHECK(feed && power_feed && result && power_out);
+    // both subgraphs are scheduled together by the one canvas
+    UNION_CHECK(nodus_headless_run_to_quiescence(g, 1.0 / 60.0, 240) == 1);
+    nodus_headless_destroy(g);
+
+    std::error_code ec;
+    for (const auto& f : {top, sub}) {
+        fs::remove(f, ec);
+        fs::remove_all(fs::path(f.string() + ".modules"), ec);
+    }
+    std::printf("test_union_unites_an_independent_subgraph: OK\n");
+}
+
 // ---- Contract port: loopback socket transport owned by the canvas ----------
 // The negotiator pair is process-owned (acquired through the ABI; the
 // registry itself lives inside the DLL image). Participants reach it only
@@ -656,6 +756,7 @@ int main() {
     test_quiescence_and_event();
     test_save_load_round_trip();
     test_save_load_persists_ports_and_edge_fifo();
+    test_union_unites_an_independent_subgraph();
     test_overflow_event();
     test_duplicate_module_uuid_is_refused();
     test_unregistered_plugin_row_is_refused();
