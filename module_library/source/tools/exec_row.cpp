@@ -19,7 +19,9 @@
 // The program is held to the rules in exec_pipe.h (never Git, never a working directory inside the core) against the
 // core the HOST declared (exec_row.h), and a refused or missing program refuses the span: the handle is put back and
 // ToolStackContext::succeeded is cleared, so the rows after this one do not take the stack for a result. A child that
-// fails makes no span; the tick that finds it is refused the same way and the reason goes to the host log.
+// fails is answered with an empty span (a rank-1 U8 tensor of zero bytes) in its place, so every span that went in
+// gets exactly one answer, in order; the tick that finds the failure is refused the same way and the reason goes to
+// the host log, and the empty span is pushed on a later tick.
 //
 // Settings are the tool's own saved state (exec_row.h), read from ToolInitContext::serialized_path.
 // Windows only, as exec_pipe.h is.
@@ -205,8 +207,13 @@ private:
                 ready_.push_back(made);
             } else {
                 all_good = false;
-                report(code == 0 ? "the result could not be made into a tensor"
-                                 : "the program ended with exit code " + std::to_string(code) + "; its span is lost");
+                report(code == 0 ? "the result could not be made into a tensor; its span comes back empty"
+                                 : "the program ended with exit code " + std::to_string(code) + "; its span comes back empty");
+                // The span still gets its one answer, in its place: zero bytes. Whoever waits on it (a decoder's
+                // caller, a consumer pairing answers with requests) learns now that nothing was made, instead of
+                // waiting for an answer that never comes.
+                const uint64_t none[1] = {0};
+                if (const uint64_t empty = nodus_tensor_create(NODUS_DTYPE_U8, 1, none)) ready_.push_back(empty);
             }
             working_.pop_front();
         }

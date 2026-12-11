@@ -255,22 +255,56 @@ int main(int argc, char** argv) {
         nodus_tensor_destroy(span);
     }
 
-    // A program that fails loses its span, says so, and the row goes on working.
+    // A program that fails answers its span with an empty one, says so, and the row goes on working.
     {
         Row unpacker(unpack, file);
         host.lines.clear();
         const uint64_t junk = tensor_of("this is not a compressed span at all, not even a little");
         unpacker.tick({junk});
         nodus_tensor_destroy(junk);
-        bool refused_once = false, succeeded = true, left_a_span = false;
+        bool refused_once = false, succeeded = true, early_span = false;
         const auto deadline = Clock::now() + std::chrono::seconds(30);
         while (!refused_once && Clock::now() < deadline) {
-            left_a_span = left_a_span || unpacker.tick({}, &succeeded) != 0;
+            early_span = early_span || unpacker.tick({}, &succeeded) != 0;
             refused_once = !succeeded;
             if (!refused_once) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-        check(!left_a_span, "a failed program leaves no span");
+        check(!early_span, "no span comes back before the failed program has ended");
         check(refused_once && host.said("exit code"), "the tick that finds the failure is refused and the host log has the exit code");
+        const uint64_t answer = unpacker.wait_for_span(2000);
+        NodusTensorDesc desc{};
+        check(answer != 0 && nodus_tensor_describe(answer, &desc) == NODUS_OK && desc.total_bytes == 0 &&
+                  desc.rank == 1 && desc.dtype == NODUS_DTYPE_U8,
+              "the failed span is answered with one empty U8 span");
+        if (answer) nodus_tensor_destroy(answer);
+        check(unpacker.wait_for_span(200) == 0, "and with only one");
+
+        // In order: a failure between two good spans is answered between their answers.
+        Row packer2(pack, file);
+        uint64_t packed_a = 0, packed_b = 0;
+        { const uint64_t a = tensor_of("first"); packed_a = packer2.tick({a}); nodus_tensor_destroy(a);
+          if (!packed_a) packed_a = packer2.wait_for_span(30000); }
+        { const uint64_t b = tensor_of("third"); packed_b = packer2.tick({b}); nodus_tensor_destroy(b);
+          if (!packed_b) packed_b = packer2.wait_for_span(30000); }
+        const uint64_t bad = tensor_of("not compressed either, and never will be");
+        std::vector<std::string> answers;
+        uint64_t first = unpacker.tick({packed_a, bad, packed_b});
+        nodus_tensor_destroy(bad);
+        if (first) answers.push_back(bytes_of(first) + "|" + std::to_string(nodus_tensor_describe(first, &desc) == NODUS_OK ? desc.total_bytes : 99));
+        const auto order_deadline = Clock::now() + std::chrono::seconds(30);
+        while (answers.size() < 3 && Clock::now() < order_deadline) {
+            if (const uint64_t got = unpacker.tick({})) {
+                answers.push_back(bytes_of(got) + "|" + std::to_string(nodus_tensor_describe(got, &desc) == NODUS_OK ? desc.total_bytes : 99));
+                nodus_tensor_destroy(got);
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+        if (first) nodus_tensor_destroy(first);
+        if (packed_a) nodus_tensor_destroy(packed_a);
+        if (packed_b) nodus_tensor_destroy(packed_b);
+        check(answers.size() == 3 && answers[0] == "first|5" && answers[1] == "|0" && answers[2] == "third|5",
+              "a failed span between two good ones is answered empty, between their answers");
         Row packer(pack, file);
         const uint64_t fresh = tensor_of("still working");
         uint64_t packed = packer.tick({fresh});
