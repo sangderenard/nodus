@@ -758,6 +758,11 @@ def _buffer_abi(
                 if shape else ""
             )
         )
+    # The column each value is: a table with a representative class gives the row the object's field of that name
+    # (artifact_importer's object mode), so the row reads and writes the table's state in place.
+    for buffer in buffers:
+        if buffer["column"]:
+            lines.append(f"COLUMN {_quoted(_ssa_spelling(buffer['ssa_value_id']))} {_quoted(buffer['column'])}")
     for value_id in order:
         lines.append(f"BUFFER {_quoted(_ssa_spelling(value_id))}")
     for value_id, kind, axis in descriptor["extent_order"]:

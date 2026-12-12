@@ -130,6 +130,7 @@ struct BufferValue {
     std::vector<bool> dynamic_shape;
     std::vector<std::string> shape_source;
     std::vector<uint32_t> shape_source_axis;
+    std::string column;   // the request's column this value is (a COLUMN record), empty when none was given
 };
 
 struct BufferExtent {
@@ -286,6 +287,18 @@ bool parse_buffer_abi(const fs::path& path, BufferAbiDoc* out, std::string* err)
                 return false;
             }
             doc.values.push_back(std::move(value));
+        } else if (tag == "COLUMN") {
+            // COLUMN "<ssa id>" "<column name>": which named column a value is. A table given a representative class
+            // gives the row the object's field of that name (the wrapper's object mode).
+            std::string id, column;
+            ss >> std::quoted(id) >> std::quoted(column);
+            BufferValue* value = find_buffer_value(doc, id);
+            std::string trailing;
+            if (!ss || column.empty() || !value || !value->column.empty() || (ss >> trailing)) {
+                *err = "line " + std::to_string(line_no) + ": malformed COLUMN (it follows its VALUE, once)";
+                return false;
+            }
+            value->column = column;
         } else if (tag == "BUFFER") {
             std::string id;
             ss >> std::quoted(id);
@@ -1020,6 +1033,153 @@ std::string generate_wrapper_source(const ApiDoc& doc,
 // (module_library/products/<entry>/backend/...). The wrapper is installed in <root>/bin, so at run time it resolves
 // the product as <its own directory>/../<library_relative>: the module library can move with its products. The
 // absolute path stays as the fallback (a wrapper compiled into another image is not in <root>/bin).
+// The table-object storage class of a buffer dtype (Turing's C lane storage classes, table_object.h).
+const char* object_storage(int32_t nodus_dtype, uint64_t* itemsize) {
+    switch (nodus_dtype) {
+        case 1: *itemsize = 4; return "float32";
+        case 2: *itemsize = 8; return "float64";
+        case 3: *itemsize = 1; return "int8";
+        case 4: *itemsize = 2; return "int16";
+        case 5: *itemsize = 4; return "int32";
+        case 6: *itemsize = 8; return "int64";
+        case 7: *itemsize = 1; return "uint8";
+        case 12: *itemsize = 2; return "uint16";
+        case 13: *itemsize = 4; return "uint32";
+        case 14: *itemsize = 8; return "uint64";
+        case 15: *itemsize = 1; return "bool";
+        default: *itemsize = 0; return nullptr;
+    }
+}
+
+// Object mode (owner design 2026-12-10, table_object.h): every row of a table with a representative class reads and
+// writes the object's fields by name. A compiled row whose every value is a named column of fixed shape (and needs
+// no workspace) can run on those fields in place: value i is the field named by its column, or by the name the
+// row's saved state binds it to (a machine table's `bind`). A row in a table whose object has none of these fields
+// runs on the stack as before; one with only some of them is refused. An output whose field is also an input's is
+// written to scratch and copied after the call, so a state column carried back (`heat_next` bound to `heat`) never
+// aliases the input it is computed from. Every other row gets run_on_object returning 0: the stack form.
+void emit_object_mode(std::ostringstream& ss, const BufferAbiDoc& doc, const std::vector<size_t>& buffer_indices,
+                      const std::string& sym) {
+    bool eligible = !doc.values.empty();
+    for (const auto& value : doc.values) {
+        uint64_t itemsize = 0;
+        eligible = eligible && !value.column.empty() && value.role != BufferValue::Role::Workspace &&
+                   object_storage(value.nodus_dtype, &itemsize) != nullptr;
+        for (bool dynamic : value.dynamic_shape) eligible = eligible && !dynamic;
+    }
+    if (!eligible) {
+        ss << "    int run_on_object(ToolStackContext&) { return 0; }\n";
+        return;
+    }
+    const size_t n = doc.values.size();
+    ss << "    static constexpr uint32_t kObjectFieldsMagic = 0x464F424Eu;  // 'NBOF': the fields this row's values are\n";
+    // The row's saved state: (column, field) pairs, one for each column whose field is not its own name.
+    ss << "    static constexpr std::array<const char*, " << n << "> kColumns = {";
+    for (size_t i = 0; i < n; ++i) ss << (i ? ", " : "") << "\"" << escape_cpp_string(doc.values[i].column) << "\"";
+    ss << "};\n";
+    ss << "    std::array<std::string, " << n << "> fields_ = {";
+    for (size_t i = 0; i < n; ++i) ss << (i ? ", " : "") << "\"" << escape_cpp_string(doc.values[i].column) << "\"";
+    ss << "};\n";
+    ss << "    bool serialize(OutputArchive& out) const override {\n"
+          "        auto str = [&](const std::string& v) { uint32_t len = static_cast<uint32_t>(v.size());\n"
+          "            return out.write(&len, sizeof(len)) && (len == 0 || out.write(v.data(), len)); };\n"
+          "        uint32_t magic = kObjectFieldsMagic, count = 0;\n"
+          "        for (size_t i = 0; i < fields_.size(); ++i) count += fields_[i] != kColumns[i];\n"
+          "        if (!out.write(&magic, sizeof(magic)) || !out.write(&count, sizeof(count))) return false;\n"
+          "        for (size_t i = 0; i < fields_.size(); ++i)\n"
+          "            if (fields_[i] != kColumns[i] && !(str(kColumns[i]) && str(fields_[i]))) return false;\n"
+          "        return true;\n    }\n";
+    ss << "    bool deserialize(InputArchive& in) override {\n"
+          "        auto str = [&](std::string& v) { uint32_t len = 0;\n"
+          "            if (!in.read(&len, sizeof(len)) || len == 0 || len > 4096) return false;\n"
+          "            v.resize(len); return in.read(v.data(), len); };\n"
+          "        uint32_t magic = 0, count = 0;\n"
+          "        if (!in.read(&magic, sizeof(magic)) || magic != kObjectFieldsMagic || !in.read(&count, sizeof(count)) ||\n"
+          "            count > " << n << ") return false;\n"
+          "        std::array<std::string, " << n << "> fields;\n"
+          "        for (size_t i = 0; i < fields.size(); ++i) fields[i] = kColumns[i];\n"
+          "        for (uint32_t k = 0; k < count; ++k) {\n"
+          "            std::string column, field;\n"
+          "            if (!str(column) || !str(field)) return false;\n"
+          "            size_t i = 0;\n"
+          "            while (i < fields.size() && column != kColumns[i]) ++i;\n"
+          "            if (i == fields.size()) return false;   // not a column of this row\n"
+          "            fields[i] = field;\n        }\n"
+          "        fields_ = fields;\n        return true;\n    }\n";
+    ss << "    int run_on_object(ToolStackContext& ctx) {\n";
+    ss << "        const ToolTableObject& object = *ctx.object;\n";
+    ss << "        static constexpr std::array<const char*, " << n << "> kStorage = {";
+    for (size_t i = 0; i < n; ++i) {
+        uint64_t itemsize = 0;
+        ss << (i ? ", " : "") << "\"" << object_storage(doc.values[i].nodus_dtype, &itemsize) << "\"";
+    }
+    ss << "};\n";
+    ss << "        static constexpr std::array<uint64_t, " << n << "> kCount = {";
+    for (size_t i = 0; i < n; ++i) {
+        uint64_t count = 1;
+        for (auto extent : doc.values[i].shape) count *= extent;
+        ss << (i ? ", " : "") << count << "ull";
+    }
+    ss << "};\n";
+    ss << "        static constexpr std::array<uint64_t, " << n << "> kItem = {";
+    for (size_t i = 0; i < n; ++i) {
+        uint64_t itemsize = 0;
+        object_storage(doc.values[i].nodus_dtype, &itemsize);
+        ss << (i ? ", " : "") << itemsize << "ull";
+    }
+    ss << "};\n";
+    ss << "        static constexpr std::array<bool, " << n << "> kOutput = {";
+    for (size_t i = 0; i < n; ++i) ss << (i ? ", " : "") << (doc.values[i].role == BufferValue::Role::Output ? "true" : "false");
+    ss << "};\n";
+    ss << "        std::array<void*, " << n << "> data{};\n"
+          "        size_t found = 0;\n"
+          "        for (size_t i = 0; i < data.size(); ++i) {\n"
+          "            uint64_t count = 0; const char* storage = nullptr;\n"
+          "            data[i] = object.field(object.host, fields_[i].c_str(), &count, &storage);\n"
+          "            if (!data[i]) continue;\n"
+          "            ++found;\n"
+          "            if (!storage || std::strcmp(storage, kStorage[i]) != 0 || count < kCount[i]) {\n"
+          "                fprintf(stderr, \"[imported-buffer:" << sym << "] table field %s is not %s[>= %llu]\\n\", fields_[i].c_str(),\n"
+          "                        kStorage[i], static_cast<unsigned long long>(kCount[i]));\n"
+          "                return -1;\n            }\n        }\n"
+          "        if (found == 0) return 0;\n"
+          "        if (found != data.size()) {\n"
+          "            for (size_t i = 0; i < data.size(); ++i) if (!data[i])\n"
+          "                fprintf(stderr, \"[imported-buffer:" << sym << "] the table's object has no field %s\\n\", fields_[i].c_str());\n"
+          "            return -1;\n        }\n"
+          "        if (!entry_) return -1;\n"
+          "        std::array<void*, " << n << "> target = data;\n"
+          "        std::array<std::vector<unsigned char>, " << n << "> scratch;\n"
+          "        for (size_t i = 0; i < data.size(); ++i) {\n"
+          "            if (!kOutput[i]) continue;\n"
+          "            for (size_t j = 0; j < data.size(); ++j) if (!kOutput[j] && data[j] == target[i]) {\n"
+          "                scratch[i].resize(static_cast<size_t>(kCount[i] * kItem[i])); data[i] = scratch[i].data(); break; }\n"
+          "        }\n";
+    ss << "        std::array<void*, " << buffer_indices.size() << "> buffers = {";
+    for (size_t i = 0; i < buffer_indices.size(); ++i) ss << (i ? ", " : "") << "data[" << buffer_indices[i] << "]";
+    ss << "};\n";
+    ss << "        std::array<Extent, " << doc.extent_order.size() << "> extents = {";
+    for (size_t i = 0; i < doc.extent_order.size(); ++i) {
+        const auto& extent = doc.extent_order[i];
+        const auto& value = doc.values[buffer_value_index(doc, extent.ssa_id)];
+        uint64_t v = value.shape.size();
+        if (extent.kind == BufferExtent::Kind::Axis) v = value.shape[extent.axis];
+        else if (extent.kind == BufferExtent::Kind::ElementCount) {
+            v = 1;
+            for (auto e : value.shape) v *= e;
+        }
+        ss << (i ? ", " : "") << "static_cast<Extent>(" << v << "ull)";
+    }
+    ss << "};\n";
+    ss << "        if (validation_reset_) validation_reset_();\n"
+          "        entry_(buffers.data(), extents.empty() ? nullptr : extents.data());\n"
+          "        if (validation_take_) { const uint32_t code = validation_take_(); if (code != 0) {\n"
+          "            fprintf(stderr, \"[imported-buffer:" << sym << "] runtime validation failed with code %u\\n\", code); return -1; } }\n"
+          "        for (size_t i = 0; i < data.size(); ++i)\n"
+          "            if (!scratch[i].empty()) std::memcpy(target[i], scratch[i].data(), scratch[i].size());\n"
+          "        return 1;\n    }\n";
+}
+
 std::string generate_buffer_wrapper_source(const BufferAbiDoc& doc,
                                            const fs::path& artifact_path,
                                            const fs::path& library_relative = {}) {
@@ -1051,7 +1211,7 @@ std::string generate_buffer_wrapper_source(const BufferAbiDoc& doc,
     ss << "#include \"value_types.h\"\n";
     ss << "#include \"common/tensors/abstraction/abstract_tensor_handle.h\"\n";
     ss << "#include \"common/tensors/abstraction/tensor_abi.h\"\n";
-    ss << "#include <array>\n#include <cstdint>\n#include <cstdio>\n\n";
+    ss << "#include <array>\n#include <cstdint>\n#include <cstdio>\n#include <cstring>\n#include <vector>\n\n";
     ss << "#include <string>\n";
     ss << "#if defined(_WIN32)\n#ifndef WIN32_LEAN_AND_MEAN\n#define WIN32_LEAN_AND_MEAN\n#endif\n#include <windows.h>\n#else\n#include <dlfcn.h>\n#endif\n\n";
     ss << "namespace {\n";
@@ -1110,6 +1270,10 @@ std::string generate_buffer_wrapper_source(const BufferAbiDoc& doc,
     // A compiled row succeeds only after every output is published. Missing
     // entry/input previously inherited success=true and advanced an idle row.
     ss << "        ctx.succeeded = false;\n";
+    // Object mode first: in a table with a representative class whose fields are this row's columns, the row reads
+    // and writes those fields in place and the stack is untouched (table_object.h).
+    ss << "        if (ctx.object && ctx.object->field) { const int ran = run_on_object(ctx); "
+          "if (ran != 0) { ctx.succeeded = ran > 0; return; } }\n";
     ss << "        if (!ctx.stack.raw || !entry_) return;\n";
     ss << "        RawStackFrame& frame = *ctx.stack.raw;\n";
     ss << "        std::array<nodus::tensors::AbstractTensorHandle, " << doc.values.size() << "> handles{};\n";
@@ -1271,6 +1435,7 @@ std::string generate_buffer_wrapper_source(const BufferAbiDoc& doc,
           "        }\n"
           "        ctx.succeeded = true;\n"
           "    }\n";
+    emit_object_mode(ss, doc, buffer_indices, sym);
     ss << "private:\n    void* module_ = nullptr;\n    EntryFn entry_ = nullptr;\n"
           "    ValidationResetFn validation_reset_ = nullptr;\n"
           "    ValidationTakeFn validation_take_ = nullptr;\n};\n} // namespace\n\n";

@@ -5,7 +5,12 @@
 // and output sockets with their fields, the previous-sample columns and the values. A host reads the table, registers
 // its rows once per kind, and adds the machine to a graph as one table:
 //
-//   Input x inputs | feed write | feed previous | <stage law> x stages | feed read | Output x outputs
+//   Input x inputs | feed write | feed previous | <stage> x stages | feed read | Output x outputs
+//
+// A stage is a CPU law row (a `stage` line: nodus.cpu-law-row.v1) or a compiled row tool (a `tool` line: the receipt
+// of a product of tools/turing_row_tool_compiler.py). A row tool is adopted (turing_product_adopter.h) when its rows
+// are registered, its wrapper built into the product's own module_library; in the table it runs in object mode,
+// reading and writing the object's fields named by its columns (`bind` renames a column's field, as for a law).
 //
 // All rows share the table's object; nothing passes between them on the stack. The table's contacts are its Input
 // rows' (the input sockets, in order) and then its Output rows' (the output sockets, then the screen's landings).
@@ -31,6 +36,7 @@ struct LawColumn {
 
 struct LawStage {
     std::string run, manifest, dll, entry, name;
+    std::string receipt;   // a row tool's product receipt (a `tool` line); empty for a CPU law row
     std::uint32_t steps = 1;
     std::uint64_t batch = 1;
     std::vector<LawColumn> inputs, outputs;
@@ -47,6 +53,11 @@ struct MachineTable {
     std::vector<std::pair<std::string, std::string>> previous;          // (field, of)
     std::map<std::string, int> delayed;   // input socket -> the frames late it reads its cable (a tape monitor's return)
     std::map<std::string, double> values;
+    // The table's scheduling contract (a `schedule` line, from the kind's origin): its class (realtime, normal,
+    // background), its period and its deadline in seconds. Carried, not yet enforced: Nodus has no table class or
+    // deadline scheduler, and a table runs every tick of its canvas.
+    std::string schedule_class;
+    double period_s = 0, deadline_s = 0;
 };
 
 // Read a machine table and its stages' manifests and class. On refusal returns false with the reason in *error.
@@ -73,7 +84,11 @@ struct MachineBench {
         std::map<std::string, double> values;
     };
     struct Medium { std::string placement, field, kind, path; };
-    struct Cable { std::string from, from_socket, to, to_socket; };
+    struct Cable {
+        std::string from, from_socket, to, to_socket;
+        int32_t slots = 0;   // the edge's packets; 0: the host's `slots`
+        int32_t keep = 0;    // the edge's top_k: 0 lossless with backpressure, k > 0 the newest k (the oldest dropped)
+    };
     std::string identity;
     std::uint64_t frame = 0;
     double rate = 0;
@@ -98,7 +113,9 @@ struct BenchGraph {
 };
 
 // Register every kind's rows, add every machine as one table (exec mode `exec_mode`, or the default when < 0), connect
-// every cable as a lossless edge of `slots` tensor packets, and declare the ports. A cable into a delayed input starts
+// every cable as an edge of `slots` tensor packets (a cable's own slots and keep when its line declares them: keep is
+// the edge's top_k, so a slow or background reader takes the newest packets and never holds its writer back), and
+// declare the ports. A cable into a delayed input starts
 // with that many frames of silence on its edge, so it may close a loop of machines; a loop with no delayed input is
 // refused by the bench's composer before it gets here. A bench with such a seeded cable runs in Free only
 // (exec_mode 3): in any other mode, the default included, it is refused before the graph changes, since a scheduled

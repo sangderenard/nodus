@@ -1078,7 +1078,8 @@ target_link_libraries(test_volunteer_cycle_link PRIVATE ${NODUS_LINK_LIBS})
 #   machine_table_test <machine table> <inputs.f64> <expected.f64> [values] [tolerance]  (turing tools/build_machine_table.py)
 add_executable(machine_table_test tests/machine_table_test.cpp src/headless/nodus_headless_abi.cpp
                src/headless/machine_table.cpp)
-target_compile_definitions(machine_table_test PRIVATE NODUS_HEADLESS_BUILD=1 NOMINMAX)
+target_compile_definitions(machine_table_test PRIVATE NODUS_HEADLESS_BUILD=1 NOMINMAX
+  NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")  # a `tool` stage is adopted: its wrapper built against this tree
 target_link_libraries(machine_table_test PRIVATE canvas_tables_static nodus_runtime)
 target_compile_features(machine_table_test PRIVATE cxx_std_20)
 if(WIN32)
@@ -1090,7 +1091,8 @@ endif()
 #   machine_bench_test <bench> <reference dir> <frames> [--mode=...] [--ahead=K] [--medium=<placement>/<field>,...]
 add_executable(machine_bench_test tests/machine_bench_test.cpp src/headless/nodus_headless_abi.cpp
                src/headless/machine_table.cpp)
-target_compile_definitions(machine_bench_test PRIVATE NODUS_HEADLESS_BUILD=1 NOMINMAX)
+target_compile_definitions(machine_bench_test PRIVATE NODUS_HEADLESS_BUILD=1 NOMINMAX
+  NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")  # a `tool` stage is adopted: its wrapper built against this tree
 target_link_libraries(machine_bench_test PRIVATE canvas_tables_static nodus_runtime)
 target_compile_features(machine_bench_test PRIVATE cxx_std_20)
 if(WIN32)

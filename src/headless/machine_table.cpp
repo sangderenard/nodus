@@ -4,12 +4,15 @@
 #include "cpu_fabric_dispatch_tool.h"
 #include "law_feed_tools.h"
 #include "tool_registry.h"
+#include "turing_product_adopter.h"
 #include "value_types.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 
 namespace nodus::machine {
@@ -21,6 +24,48 @@ constexpr std::uint32_t kLawFeedWriteMagic = 0x3157464C, kLawFeedReadMagic = 0x3
 bool refuse(std::string* error, const std::string& why) {
     if (error) *error = why;
     return false;
+}
+
+// The tool id each adopted row tool's receipt was loaded as, once per process.
+std::mutex adopted_mutex;
+std::map<std::string, std::string> adopted;
+
+std::string adopted_tool(const std::string& receipt) {
+    std::lock_guard<std::mutex> lock(adopted_mutex);
+    auto it = adopted.find(receipt);
+    return it == adopted.end() ? std::string() : it->second;
+}
+
+// Adopt a row tool product: its wrapper generated and built into the product's own module_library, then loaded.
+bool adopt_row_tool(const std::string& receipt, std::string* error) {
+    if (!adopted_tool(receipt).empty()) return true;
+#ifdef NODUS_REPO_ROOT
+    const std::string nodus_root = NODUS_REPO_ROOT;
+#else
+    return refuse(error, receipt + ": this program was built without NODUS_REPO_ROOT, so it adopts no row tool");
+#endif
+    const auto library = (std::filesystem::path(receipt).parent_path() / "module_library").string();
+    GP_TuringProductAdoptionReport report{};
+    char id[1024] = {}, staged[4096] = {};
+    if (!gp_turing_product_adopt_and_load(receipt.c_str(), nodus_root.c_str(), library.c_str(), &report, id,
+                                          sizeof(id), staged, sizeof(staged)))
+        return refuse(error, receipt + ": adoption failed (receipt " + std::to_string(report.receipt_validated) +
+                                 ", wrapper " + std::to_string(report.wrapper_imported) + ", built and loaded " +
+                                 std::to_string(report.plugin_loaded) + ")");
+    std::lock_guard<std::mutex> lock(adopted_mutex);
+    adopted[receipt] = id;
+    return true;
+}
+
+// A row tool's saved state: the (column, field) pairs its `bind` lines give (the wrapper's object mode, 'NBOF').
+std::vector<std::uint8_t> tool_fields(const std::map<std::string, std::string>& bind) {
+    MemoryOutputArchive out;
+    auto u32 = [&](std::uint32_t v) { out.write(&v, sizeof(v)); };
+    auto str = [&](const std::string& v) { u32(static_cast<std::uint32_t>(v.size())); out.write(v.data(), v.size()); };
+    u32(0x464F424Eu);
+    u32(static_cast<std::uint32_t>(bind.size()));
+    for (const auto& [column, field] : bind) { str(column); str(field); }
+    return out.bytes;
 }
 
 std::vector<std::string> lines_of(const std::string& path) {
@@ -78,6 +123,7 @@ Rows rows_of(const MachineTable& table) {
         r.previous.columns.push_back(of);
     }
     for (const auto& st : table.stages) {
+        if (!st.receipt.empty()) continue;   // a row tool: adopted, not a law row
         nodus::gpu::CpuLawSettings law;
         law.id = prefix + "." + st.name;
         law.dll = st.dll;
@@ -125,11 +171,27 @@ bool read_machine_table(const std::string& path, MachineTable& t, std::string* e
         if (key == "machine") s >> t.machine;
         else if (key == "frame") s >> t.frame;
         else if (key == "class") std::getline(s >> std::ws, t.class_path);
+        else if (key == "schedule") {
+            std::string period, deadline;   // strtod, so a deadline of none reads as Python writes it ("inf")
+            if (!(s >> t.schedule_class >> period >> deadline)) return refuse(error, path + ": " + line);
+            t.period_s = std::strtod(period.c_str(), nullptr);
+            t.deadline_s = std::strtod(deadline.c_str(), nullptr);
+            if (t.period_s < 0 || t.deadline_s < 0 ||
+                (t.schedule_class != "realtime" && t.schedule_class != "normal" && t.schedule_class != "background"))
+                return refuse(error, path + ": " + line);
+        }
         else if (key == "stage") {
             LawStage st;
             if (!(s >> st.run >> st.steps >> st.batch) || !std::getline(s >> std::ws, st.manifest))
                 return refuse(error, path + ": " + line);
             if (!read_stage(st, error)) return false;
+            t.stages.push_back(std::move(st));
+        } else if (key == "tool") {
+            // tool <name> <receipt>: a compiled row tool, adopted when the rows are registered
+            LawStage st;
+            if (!(s >> st.name) || !std::getline(s >> std::ws, st.receipt) || st.receipt.empty())
+                return refuse(error, path + ": " + line);
+            if (!std::filesystem::is_regular_file(st.receipt)) return refuse(error, path + ": no receipt " + st.receipt);
             t.stages.push_back(std::move(st));
         } else if (key == "bind") {
             std::string stage, column, field;
@@ -185,6 +247,8 @@ bool register_machine_rows(const MachineTable& table, std::string* error) {
         return refuse(error, table.machine + ": the feed rows");
     for (const auto& law : r.laws)
         if (!nodus::gpu::register_cpu_law_row(registry, law)) return refuse(error, table.machine + ": law row " + law.id);
+    for (const auto& st : table.stages)
+        if (!st.receipt.empty() && !adopt_row_tool(st.receipt, error)) return false;
     return true;
 }
 
@@ -203,8 +267,21 @@ int32_t add_machine_table(NodusHeadlessGraph* graph, const MachineTable& table, 
     rows.push_back({1, 0, 0, 1, r.write.id.c_str()});
     const int previous_row = r.previous.columns.empty() ? -1 : static_cast<int>(rows.size());
     if (previous_row >= 0) rows.push_back({1, 0, 0, 1, r.previous.id.c_str()});
-    const int first_law = static_cast<int>(rows.size());
-    for (const auto& law : r.laws) rows.push_back({1, 0, 0, 1, law.id.c_str()});
+    // The stages in the table's order: each law row, or each row tool by the id its adoption loaded it as.
+    std::vector<std::string> tool_ids;
+    tool_ids.reserve(table.stages.size());
+    std::vector<int> law_row, tool_row;
+    for (const auto& st : table.stages) {
+        if (st.receipt.empty()) {
+            law_row.push_back(static_cast<int>(rows.size()));
+            rows.push_back({1, 0, 0, 1, r.laws[law_row.size() - 1].id.c_str()});
+            continue;
+        }
+        tool_ids.push_back(adopted_tool(st.receipt));
+        if (tool_ids.back().empty()) return refuse(error, label + ": row tool " + st.name + " is not adopted"), -1;
+        tool_row.push_back(static_cast<int>(rows.size()));
+        rows.push_back({1, 0, 0, 1, tool_ids.back().c_str()});
+    }
     const int read_row = static_cast<int>(rows.size());
     rows.push_back({1, 0, 0, 1, r.read.id.c_str()});
     for (std::size_t k = 0; k < table.outputs.size(); ++k) rows.push_back({2, 0, 1, 0, nullptr});
@@ -225,8 +302,15 @@ int32_t add_machine_table(NodusHeadlessGraph* graph, const MachineTable& table, 
         return refuse(error, label + ": feed row settings"), -1;
     for (std::size_t k = 0; k < r.laws.size(); ++k) {
         nodus::gpu::CpuFabricDispatchTool row;
-        if (!row.configure(r.laws[k]) || !set_state(first_law + static_cast<int>(k), saved(row)))
+        if (!row.configure(r.laws[k]) || !set_state(law_row[k], saved(row)))
             return refuse(error, label + ": law row settings " + r.laws[k].id), -1;
+    }
+    std::size_t tool = 0;
+    for (const auto& st : table.stages) {
+        if (st.receipt.empty()) continue;
+        if (!st.bind.empty() && !set_state(tool_row[tool], tool_fields(st.bind)))
+            return refuse(error, label + ": row tool fields " + st.name), -1;
+        ++tool;
     }
     // The values: the table's own, then the instance's over them, each into every value of its field. A value no
     // stage of this table reads has no field and is skipped.
@@ -278,6 +362,13 @@ bool read_machine_bench(const std::string& path, MachineBench& b, std::string* e
         } else if (key == "cable") {
             MachineBench::Cable c;
             if (!(s >> c.from >> c.from_socket >> c.to >> c.to_socket)) return refuse(error, path + ": " + line);
+            // [slots <n> keep <k>]: the cable's edge contract
+            for (std::string word; s >> word;) {
+                int32_t v = -1;
+                if (!(s >> v) || v < 0 || (word != "slots" && word != "keep")) return refuse(error, path + ": " + line);
+                (word == "slots" ? c.slots : c.keep) = v;
+            }
+            if (c.keep > 0 && c.slots > 0 && c.keep > c.slots) return refuse(error, path + ": keep above slots: " + line);
             b.cables.push_back(std::move(c));
         }
     }
@@ -337,7 +428,12 @@ bool add_machine_bench(NodusHeadlessGraph* graph, const MachineBench& bench, int
                                      "/" + c.to_socket);
         GP_CanvasEdgeDesc d{out.module.at(c.from), ac, out.module.at(c.to), bc};
         const int32_t e = nodus_headless_add_edge(graph, &d, 0);
-        if (e < 0 || !nodus_headless_configure_edge_fifo(graph, e, &fifo))
+        NodusHeadlessFifoConfig cable_fifo = fifo;
+        if (c.slots > 0) cable_fifo.slots = c.slots;
+        cable_fifo.top_k = c.keep;
+        if (cable_fifo.top_k > cable_fifo.slots)
+            return refuse(error, "the cable " + c.from + "/" + c.from_socket + " > " + c.to + ": keep above its slots");
+        if (e < 0 || !nodus_headless_configure_edge_fifo(graph, e, &cable_fifo))
             return refuse(error, "the cable " + c.from + "/" + c.from_socket + " > " + c.to + "/" + c.to_socket);
         fed[{c.to, c.to_socket}] = true;
         leaves[{c.from, c.from_socket}] = true;
