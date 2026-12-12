@@ -42,8 +42,9 @@ share its fields, its logical flow rows included (ToolFlow, include/tool_api.h; 
               {"flow": "continue", "condition": "odd"}, ...]}
 
 Each product row is called on the fields its columns name (COLUMN records; `bind` renames them, as the table's tool
-row state does), and a row may not write a field it also reads (a loop-carried value is an `_next` field committed by
-the Loop's phi). The flow rows pair as the table pairs them (include/table_flow.h) and become the joined entry's own
+row state does). An output whose field is also one of the row's inputs (a state column carried back, `heat_next` bound
+to `heat`) is written to scratch and copied after the call, as the row tool's wrapper does in the table
+(src/artifact_importer.cpp, object mode), so it never aliases the input it is computed from. The flow rows pair as the table pairs them (include/table_flow.h) and become the joined entry's own
 control flow: a condition is the first value of its field; a phi or merge commit copies one field into another; a
 once-per-turn Loop ("loop": 1 then on, 2 then the turn ends) keeps its suspended flag in the field its "state" names,
 and a top-level Break returns (the turn ends). The entry takes one buffer per field, in field order, each VALUE OUTPUT
@@ -321,11 +322,22 @@ def object_table_llvm(table: str, fields: list[Value], rows: list[dict], calls: 
             out.append(f"r{r}:")
             c = t()
             out.append(f"  {c} = alloca [{len(args)} x ptr], align 8")
-            for k, v in enumerate(args):
+            read = {v.name for vid, v in zip(abi.buffers, args) if abi.values[vid][0] == "INPUT"}
+            copies = []
+            for k, (vid, v) in enumerate(zip(abi.buffers, args)):
+                where = f"%f{slot[v.name]}"
+                if abi.values[vid][0] == "OUTPUT" and v.name in read:   # carried back: scratch, copied after
+                    _role, dtype, shape = abi.values[vid]
+                    size = _count(shape) * _LL[dtype][1]
+                    where = t()
+                    out.append(f"  {where} = alloca [{size} x i8], align 8")
+                    copies.append((slot[v.name], where, size))
                 g = t()
                 out.append(f"  {g} = getelementptr [{len(args)} x ptr], ptr {c}, i64 0, i64 {k}")
-                out.append(f"  store ptr %f{slot[v.name]}, ptr {g}, align 8")
+                out.append(f"  store ptr {where}, ptr {g}, align 8")
             out.append(f"  call void @{abi.entry}(ptr {c}, ptr null)")
+            for field_slot, scratch, size in copies:
+                out.append(f"  call void @llvm.memmove.p0.p0.i64(ptr %f{field_slot}, ptr {scratch}, i64 {size}, i1 false)")
             out.append(f"  br label %{fall(r + 1)}")
         elif f == "loop":
             m = mode(r)
@@ -464,7 +476,7 @@ def plan_object_table(spec: dict, products: Path):
             abis[str(root / pid)] = abi
         columns = read_row_columns(abi.descriptor)
         bind = {str(k): str(v) for k, v in (row.get("bind") or {}).items()}
-        args, read, wrote = [], set(), set()
+        args = []
         for vid in abi.buffers:
             role, dtype, shape = abi.values[vid]
             if role == "WORKSPACE":
@@ -478,12 +490,7 @@ def plan_object_table(spec: dict, products: Path):
             if (v.dtype, _count(v.shape)) != (dtype, _count(shape)) and _count(v.shape) < _count(shape):
                 raise TableError(f"row {r} ({pid}): field {name!r} is {v.dtype}{list(v.shape)}; "
                                  f"the row's {columns[vid]!r} is {dtype}{list(shape)}")
-            (read if role == "INPUT" else wrote).add(name)
             args.append(v)
-        both = read & wrote
-        if both:
-            raise TableError(f"row {r} ({pid}) writes the field(s) it reads: {sorted(both)} (carry them through an "
-                             "_next field and the Loop's phi)")
         calls[r] = (abi, args)
     return fields, calls, abis
 
