@@ -53,6 +53,9 @@ struct MachineTable {
     std::vector<std::pair<std::string, std::string>> previous;          // (field, of)
     std::map<std::string, int> delayed;   // input socket -> the frames late it reads its cable (a tape monitor's return)
     std::map<std::string, double> values;
+    // A field's values one by one (a `values <field> <v0> <v1> ...` line): a constant row such as a tone row's harmonic
+    // numbers. Written after `values`, from the field's first value; a shorter list leaves the rest as they are.
+    std::map<std::string, std::vector<double>> vectors;
     // The table's scheduling contract (a `schedule` line, from the kind's origin): its class (realtime, normal,
     // background), its period and its deadline in seconds. Carried, not yet enforced: Nodus has no table class or
     // deadline scheduler, and a table runs every tick of its canvas.

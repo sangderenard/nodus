@@ -230,6 +230,12 @@ bool read_machine_table(const std::string& path, MachineTable& t, std::string* e
             std::string name, text;
             if (!(s >> name >> text)) return refuse(error, path + ": " + line);
             t.values[name] = std::strtod(text.c_str(), nullptr);
+        } else if (key == "values") {
+            std::string name, text;
+            if (!(s >> name)) return refuse(error, path + ": " + line);
+            auto& list = t.vectors[name];
+            while (s >> text) list.push_back(std::strtod(text.c_str(), nullptr));
+            if (list.empty()) return refuse(error, path + ": no values: " + line);
         }
     }
     if (!t.frame || t.class_path.empty() || t.stages.empty() || t.outputs.empty())
@@ -250,6 +256,15 @@ bool register_machine_rows(const MachineTable& table, std::string* error) {
     for (const auto& st : table.stages)
         if (!st.receipt.empty() && !adopt_row_tool(st.receipt, error)) return false;
     return true;
+}
+
+// A table's `values` lines into their fields, value by value (at most the field's count).
+static void write_vectors(NodusHeadlessGraph* graph, int32_t t, const MachineTable& table) {
+    for (const auto& [name, list] : table.vectors) {
+        unsigned long long count = 0;
+        auto* f = static_cast<double*>(nodus_headless_module_object_field(graph, t, name.c_str(), &count, nullptr));
+        if (f) std::copy(list.begin(), list.begin() + static_cast<std::ptrdiff_t>(std::min<unsigned long long>(count, list.size())), f);
+    }
 }
 
 int32_t add_machine_table(NodusHeadlessGraph* graph, const MachineTable& table, const std::string& label,
@@ -321,6 +336,7 @@ int32_t add_machine_table(NodusHeadlessGraph* graph, const MachineTable& table, 
         auto* f = static_cast<double*>(nodus_headless_module_object_field(graph, t, name.c_str(), &count, nullptr));
         if (f) std::fill(f, f + count, value);
     }
+    write_vectors(graph, t, table);
     return t;
 }
 
@@ -493,6 +509,7 @@ bool start_machine_bench(NodusHeadlessGraph* graph, const MachineBench& bench, B
                                                                                nullptr));
             if (f) std::fill(f, f + count, value);
         }
+        write_vectors(graph, at->second, table);
     }
     auto kind_of = [&](const std::string& placement) -> const MachineTable* {
         for (const auto& m : bench.machines)
