@@ -3,6 +3,7 @@
 #include "graph_runtime.h"
 #include "table_abi.h"
 #include "stage_abi.h"
+#include "table_flow.h"
 #include "canvas_abi.h"
 #include "tool_api.h"
 #include "table_tensor_tool.h"
@@ -1035,7 +1036,40 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
             stack_tensor_ids(module_stack, tensors_before);
             tensor_waiting = !tensors_before.empty();
         }
+        // The table's logical flow rows (ToolFlow): their blocks paired from the declared roles, as brackets.
+        TableFlow flow;
+        if (graph_runtime_ && mod_idx >= 0 &&
+            mod_idx < static_cast<int>(graph_runtime_->module_plugin_instances.size())) {
+            const auto& insts = graph_runtime_->module_plugin_instances[static_cast<size_t>(mod_idx)];
+            std::vector<ToolFlow> roles(static_cast<size_t>(row_count), ToolFlow::None);
+            std::vector<double> cases(static_cast<size_t>(row_count), 0.0);
+            std::vector<ToolFlowLoop> loops(static_cast<size_t>(row_count), ToolFlowLoop::Run);
+            std::vector<int8_t*> memory(static_cast<size_t>(row_count), nullptr);
+            for (int r = 0; r < row_count && r < static_cast<int>(insts.size()); ++r) {
+                const ModuleIORow m = (r < (int)io_rows.size()) ? io_rows[r] : ModuleIORow{ModuleRowKind::Tool, r, ModuleToolKind::None, 0};
+                if (m.kind != ModuleRowKind::Tool || m.tool_origin != ModuleToolOrigin::Plugin || !insts[static_cast<size_t>(r)]) continue;
+                roles[static_cast<size_t>(r)] = insts[static_cast<size_t>(r)]->flow_role();
+                cases[static_cast<size_t>(r)] = insts[static_cast<size_t>(r)]->flow_case();
+                loops[static_cast<size_t>(r)] = insts[static_cast<size_t>(r)]->flow_loop();
+                if (loops[static_cast<size_t>(r)] != ToolFlowLoop::Run)
+                    memory[static_cast<size_t>(r)] = insts[static_cast<size_t>(r)]->flow_suspended();
+            }
+            std::string why;
+            if (!flow.pair(std::move(roles), std::move(cases), std::move(loops), &why)) {
+                fprintf(stderr, "[thread_manager] table %d: its flow rows do not pair (%s); the table does not run\n",
+                             mod_idx, why.c_str());
+                return;
+            }
+            flow.memory = std::move(memory);
+            if (flow.any) flow.resume();
+        }
         for (int row = 0; row < row_count; ++row) {
+            // An Else, Case or Default row reached from the arm above goes to its block's End row.
+            if (flow.any && row < (int)flow.role.size() &&
+                (flow.role[row] == ToolFlow::Else || flow.role[row] == ToolFlow::Case || flow.role[row] == ToolFlow::Default)) {
+                row = flow.end_of_block(row) - 1;
+                continue;
+            }
             ModuleIORow meta = (row < (int)io_rows.size()) ? io_rows[row] : ModuleIORow{ModuleRowKind::Tool, row, ModuleToolKind::None, 0};
             if (meta.kind == ModuleRowKind::Input) {
                 // Consume from FIFO for this input contact
@@ -1179,6 +1213,7 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                         tctx.dt = req.dt;
                         tctx.tick_id = req.tick_id;
                         tctx.object = mod.object ? &table_object : nullptr;
+                        tctx.flow_arrival = flow.any ? flow.arrival_at(row) : 0;
                         // The row's own ports, if it declares any: it reads and writes them itself during this tick.
                         RowPortBinding row_port_binding;
                         ToolRowPortAccess row_port_access;
@@ -1244,6 +1279,11 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                         // A refusing row restores its input to the stack by contract, and the table goes on: the rows
                         // after it run, so a refused tensor stays on the stack for them (owner, 2026-11-19: a table
                         // never stops at a refusal; the filter send and governed intake rows loop it back up).
+                        // A logical flow row: where the turn goes next (ToolFlow, include/tool_api.h).
+                        if (flow.any && row < (int)flow.role.size() && flow.role[row] != ToolFlow::None) {
+                            const int next = flow.after(row, tctx.flow_taken, tctx.flow_value, row_count);
+                            row = next - 1;
+                        }
                         continue; // plugin handled this row
                     }
                 }
@@ -1730,6 +1770,8 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                 }
             }
         }
+        // A once-per-turn loop in the middle of its iterations resumes there next turn.
+        if (flow.any) flow.suspend();
         if (input_state_used) {
             canvas_clear_module_input_pulses(tick_canvas(req), mod_idx);
         }

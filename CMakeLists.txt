@@ -807,6 +807,14 @@ foreach(row file_read file_write tensor_mint tensor_returns)
   endif()
 endforeach()
 
+# Logical flow rows (ToolFlow: loop with its phi, if/else with its merge, switch, break, continue) in one stateful table.
+# Its rows are built from module_library sources at run time. Run it with a work folder.
+add_executable(flow_rows_test tests/flow_rows_test.cpp)
+target_include_directories(flow_rows_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(flow_rows_test PRIVATE nodus_headless)
+target_compile_definitions(flow_rows_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
+target_compile_features(flow_rows_test PUBLIC cxx_std_20)
+
 add_executable(frame_compression_pipeline_test tests/frame_compression_pipeline_test.cpp)
 target_include_directories(frame_compression_pipeline_test PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)

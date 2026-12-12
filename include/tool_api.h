@@ -172,6 +172,38 @@ struct ToolReturnedTensors {
     size_t taken = 0;
 };
 
+// A logical flow row's role (ITool::flow_role): the table stack's control half, the blocks of Turing's dual IR control
+// program (src/compiler/control_source.py) written as rows between the operator rows. Owner, 2026-12-11: "if nodus gets
+// logical flow rows we have it really really well ready to be complete if we can compile that effectively ... it makes
+// more sense to allow logic in a table stack".
+//
+//   Loop      LoopBlock / WhileBlock header. Its phi: arriving from above (arrival 0) or back from its End or a Continue
+//             (arrival 1), the row commits that arrival's carried values (the dual IR's carried_aliases).
+//   If        ConditionalBlock: the true arm follows when the row's condition is taken, else the false arm (after the
+//             Else row) or the End row.
+//   Else      the false arm's start; reached from the true arm it goes to the End row.
+//   Switch    StateMachineTick: goes to the Case whose value (ITool::flow_case) equals the row's selector, else Default,
+//             else End. Case / Default reached from the arm above go to the End row (no fall through).
+//   End       closes the nearest open Loop, If or Switch. A Loop's End goes back to its header (arrival 1). An If's End
+//             commits the merge (arrival 0: the true arm ran, 1: the false arm).
+//   Break     LoopControlBlock break: when taken, past its enclosing Loop's End; with no enclosing Loop, the table's turn
+//             ends here (the rows below do not run, the stack kept, the next turn starting at the first row).
+//   Continue  LoopControlBlock continue: when taken, back to its enclosing Loop's header (arrival 1); with no enclosing
+//             Loop, back to the table's first row in this same turn.
+// The table pairs its blocks from the declared roles each turn (as brackets: nothing is found by name); a table whose
+// blocks do not pair does not run.
+enum class ToolFlow : uint8_t { None = 0, Loop, If, Else, Switch, Case, Default, End, Break, Continue };
+
+// A Loop's turn mode (ITool::flow_loop). Owner, 2026-12-11: "all the loops need the option to run in a special nodus
+// relevant only mode where the loop only runs once per table turn, either continuing after but still iterating this
+// way, or else they can break the table ... so non blocking recursion can be smeared across ticks".
+//   Run           the loop iterates within the turn until a Break leaves it (the dual IR's loop).
+//   OnceThenOn    one iteration per table turn: at its End (or a taken Continue) the turn goes on below the loop, and
+//                 the next turn arrives at the header from its back edge (arrival 1), resuming the iteration.
+//   OnceThenStop  the same, but the table's turn ends at the loop's End (or a taken Continue).
+// A taken Break leaves the loop for good: the next turn enters it from above (arrival 0).
+enum class ToolFlowLoop : uint8_t { Run = 0, OnceThenOn = 1, OnceThenStop = 2 };
+
 struct ToolStackContext {
     ToolStackFrame stack{};
     const ToolInputState* input = nullptr;
@@ -193,6 +225,12 @@ struct ToolStackContext {
     uint64_t tick_id = 0;
     // The table's object when the table has a representative class; null for a table with none. Trailing.
     const ToolTableObject* object = nullptr;
+    // Logical flow (ITool::flow_role). In: how the table arrived at this row (a Loop header: 0 from above, 1 back from
+    // its End or a Continue; an If's End: 0 the true arm ran, 1 the false arm). Out: whether the row's condition is
+    // taken (If, Break, Continue), and the selector (Switch). Trailing, so every existing row is unaffected.
+    int32_t flow_arrival = 0;
+    bool flow_taken = true;
+    double flow_value = 0.0;
 };
 
 inline float tool_stack_pop(ToolStackFrame& frame) {
@@ -412,6 +450,15 @@ struct ITool {
     // nested canvas -- add tables, rows, edges, canvas ports -- and calls again afterwards, and the row takes up any
     // canvas port declared since (appended to its row ports, never reordered).
     virtual void* nested_canvas() { return nullptr; }
+
+    // The row's logical flow role (ToolFlow) and, for a Case row, its value. Appended after nested_canvas so the order
+    // above is unchanged. Every operator row is None.
+    virtual ToolFlow flow_role() const { return ToolFlow::None; }
+    virtual double flow_case() const { return 0.0; }
+    virtual ToolFlowLoop flow_loop() const { return ToolFlowLoop::Run; }
+    // A once-per-turn Loop's own memory between turns: 1 while it is in the middle of its iterations (the next turn
+    // arrives from its back edge). The row owns it; only its table's turn reads and writes it. Null for every other row.
+    virtual int8_t* flow_suspended() { return nullptr; }
 };
 
 #if defined(_WIN32)
