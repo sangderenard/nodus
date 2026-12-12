@@ -815,6 +815,17 @@ target_link_libraries(flow_rows_test PRIVATE nodus_headless)
 target_compile_definitions(flow_rows_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
 target_compile_features(flow_rows_test PUBLIC cxx_std_20)
 
+# A table of flow rows and row tools, run as rows and as one row compiled from it (tools/compile_row_table.py).
+add_executable(compiled_table_test tests/compiled_table_test.cpp src/headless/nodus_headless_abi.cpp)
+target_include_directories(compiled_table_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_definitions(compiled_table_test PRIVATE NODUS_HEADLESS_BUILD=1 NOMINMAX
+  NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(compiled_table_test PRIVATE canvas_tables_static nodus_runtime)
+target_compile_features(compiled_table_test PRIVATE cxx_std_20)
+if(WIN32)
+  target_link_libraries(compiled_table_test PRIVATE ${NODUS_NET_LIBS})
+endif()
+
 add_executable(frame_compression_pipeline_test tests/frame_compression_pipeline_test.cpp)
 target_include_directories(frame_compression_pipeline_test PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
