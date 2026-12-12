@@ -1097,6 +1097,18 @@ if(WIN32)
   target_link_libraries(machine_bench_test PRIVATE ${NODUS_NET_LIBS})
 endif()
 
+# A seeded machine bench (a cable into a delayed input) runs in Free only: add_machine_bench refuses it in any other
+# exec mode, before it changes the graph.
+#   machine_bench_seed_mode_test   (no arguments)
+add_executable(machine_bench_seed_mode_test tests/machine_bench_seed_mode_test.cpp src/headless/nodus_headless_abi.cpp
+               src/headless/machine_table.cpp)
+target_compile_definitions(machine_bench_seed_mode_test PRIVATE NODUS_HEADLESS_BUILD=1 NOMINMAX)
+target_link_libraries(machine_bench_seed_mode_test PRIVATE canvas_tables_static nodus_runtime)
+target_compile_features(machine_bench_seed_mode_test PRIVATE cxx_std_20)
+if(WIN32)
+  target_link_libraries(machine_bench_seed_mode_test PRIVATE ${NODUS_NET_LIBS})
+endif()
+
 # A stateful table: a table given a representative class holds one object whose fields its rows share
 # (include/table_object.h).
 add_executable(table_object_test tests/table_object_test.cpp src/headless/nodus_headless_abi.cpp)

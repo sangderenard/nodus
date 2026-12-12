@@ -294,6 +294,21 @@ bool read_machine_bench(const std::string& path, MachineBench& b, std::string* e
 
 bool add_machine_bench(NodusHeadlessGraph* graph, const MachineBench& bench, int32_t exec_mode, int32_t slots,
                        BenchGraph& out, std::string* error) {
+    // A seeded bench runs in Free only: a scheduled mode subscribes Input at the newest packet, so the silence a cable
+    // into a delayed input starts with would be skipped and the loop it closes would starve. Refused before the graph
+    // changes (docs/INDEPENDENT_TABLE_MODE.md; turing docs/MACHINE_PRODUCT_CONTRACT.md).
+    if (exec_mode != 3) {
+        for (const auto& c : bench.cables) {
+            for (const auto& m : bench.machines) {
+                if (m.placement != c.to) continue;
+                const auto kind = bench.kinds.find(m.kind);
+                if (kind != bench.kinds.end() && kind->second.delayed.count(c.to_socket))
+                    return refuse(error, "a seeded bench runs in Free only (exec mode 3, not " + std::to_string(exec_mode) +
+                                             "): the delayed cable " + c.from + "/" + c.from_socket + " > " + c.to + "/" +
+                                             c.to_socket);
+            }
+        }
+    }
     for (const auto& [kind, table] : bench.kinds)
         if (!register_machine_rows(table, error)) return false;
     for (const auto& m : bench.machines) {

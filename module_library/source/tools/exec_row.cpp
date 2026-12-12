@@ -19,7 +19,11 @@
 // The program is held to the rules in exec_pipe.h (never Git, never a working directory inside the core) against the
 // core the HOST declared (exec_row.h), and a refused or missing program refuses the span: the handle is put back and
 // ToolStackContext::succeeded is cleared, so the rows after this one do not take the stack for a result. A child that
-// fails makes no span; the tick that finds it is refused the same way and the reason goes to the host log.
+// fails is answered with an empty span (a rank-1 U8 tensor of zero bytes) in its place, so every span that went in
+// gets exactly one answer, in order; the tick that finds the failure is refused the same way and the reason goes to
+// the host log, and the empty span is pushed on a later tick. If even the empty span cannot be made (the tensor
+// arena refuses it), the failed span keeps its place at the front and the next tick tries again; the spans behind it
+// wait, so the answers stay in order, and the host log says so once for that span, however often the row is ticked.
 //
 // Settings are the tool's own saved state (exec_row.h), read from ToolInitContext::serialized_path.
 // Windows only, as exec_pipe.h is.
@@ -39,6 +43,21 @@
 namespace {
 
 HostAPI* g_host = nullptr;
+
+#if defined(NODUS_EXEC_ROW_FAULTS)
+// Fault injection, compiled only into the exec_row test project (tools/exec_row): while it is above zero, making an
+// empty answer fails as an arena that is out of room would.
+int g_fail_empty_answers = 0;
+#endif
+
+// The answer to a span whose program failed: a rank-1 U8 tensor of zero bytes; 0 when it cannot be made.
+uint64_t make_empty_answer() {
+#if defined(NODUS_EXEC_ROW_FAULTS)
+    if (g_fail_empty_answers > 0) { --g_fail_empty_answers; return 0; }
+#endif
+    const uint64_t none[1] = {0};
+    return nodus_tensor_create(NODUS_DTYPE_U8, 1, none);
+}
 
 class ExecRowTool : public ITool {
 public:
@@ -124,6 +143,8 @@ private:
     struct Work {
         std::unique_ptr<nodus::exec::Child> child;
         std::string out;
+        bool failed = false;     // its answer is the empty span; the failure is in the host log already
+        bool owed_said = false;  // the host log already says that its empty answer could not be made yet
     };
 
     // A child started and waiting on its input, so a span never waits for a process to start.
@@ -183,7 +204,9 @@ private:
         }
     }
 
-    // False when a child failed: its span is lost and the reason is reported.
+    // False when this call found a child that failed; the reason is reported once. A failed span is answered with an
+    // empty span in its place. When even that cannot be made, the span stays at the front, owed its answer, and the
+    // next call tries again; the spans behind it wait, so every span gets exactly one answer, in order.
     bool collect() {
         bool all_good = true;
         for (Work& work : working_) work.child->take(work.out);
@@ -192,7 +215,7 @@ private:
             done.child->take(done.out);
             const int code = done.child->exit_code();
             uint64_t made = 0;
-            if (code == 0) {
+            if (!done.failed && code == 0) {
                 const uint64_t shape[1] = {static_cast<uint64_t>(done.out.size())};
                 made = nodus_tensor_create(NODUS_DTYPE_U8, 1, shape);
                 if (made && !done.out.empty() &&
@@ -201,13 +224,26 @@ private:
                     made = 0;
                 }
             }
-            if (made) {
-                ready_.push_back(made);
-            } else {
+            if (!made && !done.failed) {
+                done.failed = true;
                 all_good = false;
-                report(code == 0 ? "the result could not be made into a tensor"
-                                 : "the program ended with exit code " + std::to_string(code) + "; its span is lost");
+                report(code == 0 ? "the result could not be made into a tensor; its span is answered empty"
+                                 : "the program ended with exit code " + std::to_string(code) + "; its span is answered empty");
             }
+            if (!made) {
+                // The span still gets its one answer, in its place: zero bytes. Whoever waits on it (a decoder's
+                // caller, a consumer pairing answers with requests) learns that nothing was made, instead of waiting
+                // for an answer that never comes.
+                made = make_empty_answer();
+                if (!made) {
+                    if (!done.owed_said) {
+                        done.owed_said = true;
+                        report("no empty answer could be made yet; the failed span keeps its place and is answered on a later tick");
+                    }
+                    break;      // the spans behind it wait: answers stay in order
+                }
+            }
+            ready_.push_back(made);
             working_.pop_front();
         }
         feed();
@@ -232,6 +268,10 @@ private:
 extern "C" NODUS_PLUGIN_EXPORT ITool* NODUS_PLUGIN_FACTORY_NAME() { return new ExecRowTool(); }
 extern "C" NODUS_PLUGIN_EXPORT void NODUS_PLUGIN_DESTROY_NAME(ITool* tool) { delete tool; }
 extern "C" NODUS_PLUGIN_EXPORT const char* NODUS_PLUGIN_SOURCE_NAME() { return __FILE__; }
+#if defined(NODUS_EXEC_ROW_FAULTS)
+// Test only: the next `count` empty answers fail to be made (0 clears it).
+extern "C" NODUS_PLUGIN_EXPORT void exec_row_fail_empty_answers(int count) { g_fail_empty_answers = count; }
+#endif
 #if !defined(NODUS_PLUGIN_COMPOSITE)
 extern "C" NODUS_PLUGIN_EXPORT int plugin_init(HostAPI* host) { g_host = host; return 1; }
 extern "C" NODUS_PLUGIN_EXPORT void plugin_shutdown() { g_host = nullptr; }
