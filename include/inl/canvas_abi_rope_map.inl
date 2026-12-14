@@ -1042,6 +1042,7 @@ static int canvas_clone_module(GP_CanvasContextImpl* ctx, int module_idx) {
         }
     }
     copy_mode(ctx->module_exec_mode, -1);
+    copy_mode(ctx->module_exec_skip_count, 0);
     // The clone carries each row's saved state (ITool::serialize), so a cloned table is configured as its source is:
     // parallel expansion of tables (owner, 2026-12-04) copies a working table, not a blank one.
     if (module_idx < static_cast<int>(ctx->module_plugin_instances.size()) &&
@@ -1166,6 +1167,7 @@ static void canvas_destroy_module(GP_CanvasContextImpl* ctx, int module_idx) {
     erase_at(ctx->graph->module_stack_contract);
     erase_at(ctx->graph->module_stack_loopback);
     erase_at(ctx->graph->module_empty_input);
+    erase_at(ctx->module_exec_skip_count);
     erase_at(ctx->graph->module_object);
     erase_at(ctx->module_table_rows);
     erase_at(ctx->module_frame_leds);
@@ -6185,6 +6187,23 @@ extern "C" int gp_canvas_get_module_exec_mode(GP_CanvasContext* ctx_, int module
     if (!ctx || !out_mode || module_idx < 0 || module_idx >= static_cast<int>(ctx->modules.size())) return 0;
     *out_mode = module_idx < static_cast<int>(ctx->module_exec_mode.size())
         ? ctx->module_exec_mode[static_cast<size_t>(module_idx)] : -1;
+    return 1;
+}
+
+extern "C" int gp_canvas_set_module_exec_skip_count(GP_CanvasContext* ctx_, int module_idx, int count) {
+    auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!ctx || module_idx < 0 || module_idx >= static_cast<int>(ctx->modules.size()) || count < 0) return 0;
+    const auto index = static_cast<std::size_t>(module_idx);
+    if (index >= ctx->module_exec_skip_count.size()) ctx->module_exec_skip_count.resize(index + 1, 0);
+    ctx->module_exec_skip_count[index] = count;
+    return 1;
+}
+
+extern "C" int gp_canvas_get_module_exec_skip_count(GP_CanvasContext* ctx_, int module_idx, int* out_count) {
+    auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!ctx || !out_count || module_idx < 0 || module_idx >= static_cast<int>(ctx->modules.size())) return 0;
+    const auto index = static_cast<std::size_t>(module_idx);
+    *out_count = index < ctx->module_exec_skip_count.size() ? ctx->module_exec_skip_count[index] : 0;
     return 1;
 }
 

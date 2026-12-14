@@ -597,6 +597,9 @@ void* gp_canvas_module_object_field(GP_CanvasContext* ctx, int module_idx, const
 // at a quiescent graph-edit boundary.
 int gp_canvas_set_module_exec_mode(GP_CanvasContext* ctx, int module_idx, int mode);
 int gp_canvas_get_module_exec_mode(GP_CanvasContext* ctx, int module_idx, int* out_mode);
+// Number of execution opportunities skipped between runs of this table. Zero runs every time.
+int gp_canvas_set_module_exec_skip_count(GP_CanvasContext* ctx, int module_idx, int count);
+int gp_canvas_get_module_exec_skip_count(GP_CanvasContext* ctx, int module_idx, int* out_count);
 int gp_canvas_autobind_keyboard_ports(GP_CanvasContext* ctx, int module_idx, int max_ports);
 
 // Thread manager / scheduler mode (0 = free-spinning, 1 = scheduled).
