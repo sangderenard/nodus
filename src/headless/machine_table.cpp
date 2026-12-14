@@ -284,9 +284,9 @@ bool register_machine_rows(const MachineTable& table, std::string* error) {
 // A table's `values` lines into their fields, value by value (at most the field's count).
 static void write_vectors(NodusHeadlessGraph* graph, int32_t t, const MachineTable& table) {
     for (const auto& [name, list] : table.vectors) {
-        unsigned long long count = 0;
+        std::uint64_t count = 0;
         auto* f = static_cast<double*>(nodus_headless_module_object_field(graph, t, name.c_str(), &count, nullptr));
-        if (f) std::copy(list.begin(), list.begin() + static_cast<std::ptrdiff_t>(std::min<unsigned long long>(count, list.size())), f);
+        if (f) std::copy(list.begin(), list.begin() + static_cast<std::ptrdiff_t>(std::min<std::uint64_t>(count, list.size())), f);
     }
 }
 
@@ -295,7 +295,7 @@ static void write_values(NodusHeadlessGraph* graph, int32_t t, const MachineTabl
     auto values = table.values;
     for (const auto& [name,value] : overrides) values[name] = value;
     for (const auto& [name,value] : values) {
-        unsigned long long count = 0;
+        std::uint64_t count = 0;
         auto* field = static_cast<double*>(nodus_headless_module_object_field(graph,t,name.c_str(),&count,nullptr));
         if (field) std::fill(field,field+count,value);
     }
@@ -573,7 +573,7 @@ bool start_machine_bench(NodusHeadlessGraph* graph, const MachineBench& bench, B
         std::map<std::string, double> all = table.values;
         for (const auto& [name, value] : m.values) all[name] = value;
         for (const auto& [name, value] : all) {
-            unsigned long long count = 0;
+            std::uint64_t count = 0;
             auto* f = static_cast<double*>(nodus_headless_module_object_field(graph, at->second, name.c_str(), &count,
                                                                                nullptr));
             if (f) std::fill(f, f + count, value);
