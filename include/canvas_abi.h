@@ -82,6 +82,8 @@ int gp_canvas_move_module(GP_CanvasContext* ctx, int module_idx, int x, int y);
 
 // add edge, returns edge index or -1
 int gp_canvas_add_edge(GP_CanvasContext* ctx, const GP_CanvasEdgeDesc* desc);
+// Remove a connected cable and its table FIFO at a graph-edit boundary.
+int gp_canvas_remove_edge(GP_CanvasContext* ctx, int edge_idx);
 // Inspect restored topology without inventing a second graph representation.
 int gp_canvas_get_edge_count(GP_CanvasContext* ctx);
 int gp_canvas_find_edge(GP_CanvasContext* ctx, const GP_CanvasEdgeDesc* desc);
@@ -421,6 +423,11 @@ int gp_canvas_resolve_port_pair(GP_CanvasContext* ctx, const char* pair, GP_Canv
 // it returns the focused table afterwards (for a clone, the new one), or -1. A clone carries its rows' saved state.
 // push_plugin_row is the Plugin menu's action: one more row of that plugin on the table; it returns the row, or -1.
 #define GP_CANVAS_ACTION_MODULE_CLONE 2073
+// The module buttons select an override. Selecting an already active override clears it.
+#define GP_CANVAS_ACTION_MODULE_EXEC_SEQUENTIAL 2095
+#define GP_CANVAS_ACTION_MODULE_EXEC_POOLED 2096
+#define GP_CANVAS_ACTION_MODULE_EXEC_SLIP 2097
+#define GP_CANVAS_ACTION_MODULE_EXEC_FREE 2098
 int gp_canvas_module_action(GP_CanvasContext* ctx, int module_idx, int action_id);
 int gp_canvas_module_push_plugin_row(GP_CanvasContext* ctx, int module_idx, const char* plugin_id);
 int gp_canvas_apply_port_pair(GP_CanvasContext* ctx, const char* pair, char* error, int error_capacity);

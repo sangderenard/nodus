@@ -7,6 +7,8 @@
 
 #include "value_types.h"
 
+struct ToolTableObject;
+
 #if defined(_WIN32)
 #  if defined(NODUS_PYTHON_ROW_BUILD)
 #    define NODUS_PYTHON_ROW_API __declspec(dllexport)
@@ -100,6 +102,8 @@ NODUS_PYTHON_ROW_API bool write_plugin_source(const Descriptor& descriptor,
 
 class NODUS_PYTHON_ROW_API Interpreter {
 public:
+    enum class TableResult { Unbound, Executed, Refused };
+
     explicit Interpreter(Descriptor descriptor);
     ~Interpreter();
     Interpreter(const Interpreter&) = delete;
@@ -113,6 +117,9 @@ public:
     // scalar bridge preserves that transport so an interpreted row and its
     // Turing-translated replacement have the same stack ABI.
     bool execute_tensor_stack(RawStackFrame& stack, std::string* error = nullptr);
+    // A representative class may supply the row's declared ports as fields.
+    // State shared by an input and output stays on the table between ticks.
+    TableResult execute_table(const ToolTableObject& object, std::string* error = nullptr);
     // Primitive execution remains available for embedding and focused ABI
     // tests; generated ITool plugins use execute_tensor_stack().
     bool execute(RawStackFrame& stack, std::string* error = nullptr);

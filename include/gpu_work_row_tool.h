@@ -22,7 +22,7 @@ namespace nodus::gpu {
 //   0  null sentinel (an empty slot)
 //   7  work packet: card, base, invocations, work id, Y invocations (0 = one-dimensional), target, program
 //   9  receipt: the job row's receipt U64[9], unchanged
-// A target names a device as device + 1; 0 asks the library to choose (rule 1). The program is the job contract's
+// A target names a Vulkan device as device + 1, UINT64_MAX for CPU, or 0 for library choice. The program is the job contract's
 // program_id (owner, 2026-11-19: "Yes, add it"), so one device takes mixed jobs; 0 = any program on that device.
 // The batch is a tensor the tensor mint lends; it travels library -> work -> library on two lossless edges.
 struct VolunteerSlots {
@@ -39,7 +39,7 @@ struct VolunteerSlots {
 class GpuWorkRowTool final : public ITool {
 public:
     using JobRow = std::unique_ptr<ITool, std::function<void(ITool*)>>;
-    GpuWorkRowTool(std::string id, JobRow job, std::size_t device, std::uint64_t program, std::size_t capacity);
+    GpuWorkRowTool(std::string id, JobRow job, std::uint64_t target, std::uint64_t program, std::size_t capacity);
     GpuWorkRowTool();  // no job row: the row passes batches through untouched
     ~GpuWorkRowTool() override;
     const char* id_cstr() const noexcept override { return id_.c_str(); }
@@ -68,7 +68,8 @@ private:
 
     std::string id_ = "nodus.volunteer.work";
     JobRow job_;
-    std::size_t device_ = 0, capacity_ = 4;
+    std::uint64_t target_ = 1;
+    std::size_t capacity_ = 4;
     std::uint64_t program_ = 0;
     mutable std::mutex mutex_;
     std::condition_variable wake_;
@@ -85,5 +86,9 @@ private:
 // taking the work slots for `program` (the job contract's program_id).
 bool register_volunteer_work_rows(ToolRegistry& registry, const std::string& job_id, std::uint64_t program,
                                   std::size_t devices, std::size_t capacity, std::vector<std::string>* registered);
+bool register_volunteer_cpu_row(ToolRegistry& registry, const std::string& job_id, std::uint64_t program,
+                               std::size_t capacity, std::vector<std::string>* registered);
+bool register_volunteer_gpu_row(ToolRegistry& registry, const std::string& job_id, std::uint64_t program,
+                                     std::size_t device, std::size_t capacity, std::vector<std::string>* registered);
 
 }  // namespace nodus::gpu

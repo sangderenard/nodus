@@ -10,7 +10,8 @@
 namespace nodus::gpu {
 
 bool register_kernel_pipeline(ToolRegistry& registry,std::string id,
-                              std::vector<KernelPipelineComponent> components){
+                              std::vector<KernelPipelineComponent> components,
+                              TensorStateLibraryTool* library,std::size_t device){
     if(id.empty()||components.empty()||components.size()>kMaximumRows)return false;
     for(const auto& component:components){
         // OpenGL rows require an owning current context and a process-local
@@ -22,9 +23,9 @@ bool register_kernel_pipeline(ToolRegistry& registry,std::string id,
     ToolRegistry::Entry item;
     item.id=id;item.name="Kernel pipeline";item.caps=ToolCaps::None;
     item.source_path=nodus_kernel_pipeline_source();
-    item.factory=[&registry,id,components]{
+    item.factory=[&registry,id,components,library,device]{
         return std::unique_ptr<ITool,std::function<void(ITool*)>>(
-            new KernelPipelineTool(id,components,registry),
+            new KernelPipelineTool(id,components,registry,library,device),
             [](ITool* value){nodus_kernel_pipeline_destroy(value);});
     };
     return registry.register_tool(std::move(item));

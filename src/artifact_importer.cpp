@@ -1556,15 +1556,16 @@ extern "C" int gp_artifact_import(const char* api_yaml_path,
     return 1;
 }
 
-extern "C" int gp_artifact_import_buffer_abi(const char* descriptor_path,
-                                               const char* artifact_path,
-                                               const char* output_root,
-                                               GP_ArtifactImportReport* report,
-                                               char* out_wrapper_path,
-                                               int32_t out_wrapper_cap,
-                                               char* out_package_path,
-                                               int32_t out_package_cap) {
-    if (!descriptor_path || !artifact_path || !output_root) return 0;
+int nodus::artifact::import_buffer_abi(const char* descriptor_path,
+                                       const char* artifact_path,
+                                       const char* output_root,
+                                       const char* load_root,
+                                       GP_ArtifactImportReport* report,
+                                       char* out_wrapper_path,
+                                       int32_t out_wrapper_cap,
+                                       char* out_package_path,
+                                       int32_t out_package_cap) {
+    if (!descriptor_path || !artifact_path || !output_root || !load_root) return 0;
     GP_ArtifactImportReport local{};
     local.entry_points_seen = 1;
     BufferAbiDoc doc;
@@ -1589,7 +1590,7 @@ extern "C" int gp_artifact_import_buffer_abi(const char* descriptor_path,
     fs::path library_relative;
     {
         std::error_code ec;
-        const fs::path abs_root = fs::weakly_canonical(fs::absolute(root), ec);
+        const fs::path abs_root = fs::weakly_canonical(fs::absolute(load_root), ec);
         const fs::path abs_artifact = fs::weakly_canonical(fs::absolute(artifact_path), ec);
         const fs::path rel = abs_artifact.lexically_relative(abs_root);
         if (!rel.empty() && *rel.begin() != "..") library_relative = rel;
@@ -1623,4 +1624,17 @@ extern "C" int gp_artifact_import_buffer_abi(const char* descriptor_path,
     std::cerr << "artifact_importer: wrapped buffer entry " << doc.entry << " as "
               << doc.tool_id << " (group compiled-" << doc.backend << ")\n";
     return 1;
+}
+
+extern "C" int gp_artifact_import_buffer_abi(const char* descriptor_path,
+                                               const char* artifact_path,
+                                               const char* output_root,
+                                               GP_ArtifactImportReport* report,
+                                               char* out_wrapper_path,
+                                               int32_t out_wrapper_cap,
+                                               char* out_package_path,
+                                               int32_t out_package_cap) {
+    return nodus::artifact::import_buffer_abi(descriptor_path, artifact_path, output_root, output_root,
+                                             report, out_wrapper_path, out_wrapper_cap,
+                                             out_package_path, out_package_cap);
 }

@@ -2,6 +2,7 @@
 
 #include "common/tensors/abstraction/abstract_tensor_handle.h"
 #include "common/tensors/abstraction/tensor_abi.h"
+#include "tool_api.h"
 
 #include <Python.h>
 
@@ -16,6 +17,7 @@
 #include <limits>
 #include <mutex>
 #include <sstream>
+#include <span>
 #include <utility>
 
 namespace nodus::python_row {
@@ -611,9 +613,20 @@ bool generate_plugin_source(const Descriptor& descriptor, std::string* source, s
     out << "        if (i == 1) return ToolPortSpec{ToolPortKind::Return, " << static_cast<int32_t>(descriptor.outputs.size()) << "};\n";
     out << "        return ToolPortSpec{};\n    }\n";
     out << "    void execute_stack(ToolStackContext& c) override {\n";
-    out << "        if (!c.stack.raw) return; std::string e; if (!interpreter_.execute_tensor_stack(*c.stack.raw, &e)) { c.succeeded = false; std::fprintf(stderr, \"python row "
-        << cpp_escape(descriptor.tool_id) << ": %s\\n\", e.c_str()); }\n    }\n";
-    out << "private:\n    nodus::python_row::Interpreter interpreter_;\n};\n} // namespace\n\n";
+    out << "        std::string e;\n"
+           "        if (c.object && (!c.stack.raw || !c.stack.raw->byte_count)) {\n"
+           "            const auto result = interpreter_.execute_table(*c.object, &e);\n"
+           "            using Result = nodus::python_row::Interpreter::TableResult;\n"
+           "            if (result == Result::Executed) return;\n"
+           "            if (result == Result::Refused) { fail(c, e); return; }\n"
+           "        }\n"
+           "        if (c.stack.raw && !interpreter_.execute_tensor_stack(*c.stack.raw, &e)) fail(c, e);\n"
+           "    }\n";
+    out << "private:\n"
+           "    static void fail(ToolStackContext& c, const std::string& e) {\n"
+           "        c.succeeded = false; std::fprintf(stderr, \"python row "
+        << cpp_escape(descriptor.tool_id) << ": %s\\n\", e.c_str());\n    }\n";
+    out << "    nodus::python_row::Interpreter interpreter_;\n};\n} // namespace\n\n";
     out << "extern \"C\" NODUS_PLUGIN_EXPORT ITool* NODUS_PLUGIN_FACTORY_NAME() { return new " << class_name << "(); }\n";
     out << "extern \"C\" NODUS_PLUGIN_EXPORT void NODUS_PLUGIN_DESTROY_NAME(ITool* t) { delete t; }\n";
     out << "extern \"C\" NODUS_PLUGIN_EXPORT const char* NODUS_PLUGIN_SOURCE_NAME() { return \""
@@ -928,52 +941,33 @@ bool Interpreter::execute_tensor_stack(RawStackFrame& stack, std::string* error)
     return true;
 }
 
-// ABI v2: the callable takes and returns bytes (and scalars) directly; tensors are read and made here, under the GIL
-// only for the Python call. Refusal (an error) leaves the stack for the caller to restore.
-bool Interpreter::execute_bytes(const std::vector<nodus::tensors::AbstractTensorHandle>& inputs, RawStackFrame& stack,
-                                std::string* error) {
-    const auto& d = impl_->descriptor;
-    std::vector<std::vector<uint8_t>> input_bytes(inputs.size());
-    std::vector<NativeValue> input_values(inputs.size());
-    for (size_t i = 0; i < inputs.size(); ++i) {
-        NodusTensorDesc t{};
-        if (!inputs[i].id || nodus_tensor_describe(inputs[i].id, &t) != NODUS_OK) {
-            set_error(error, "interpreted Python row input " + d.inputs[i].name + " is not a tensor");
-            return false;
-        }
-        if (is_bytes(d.inputs[i].type)) {
-            if (t.dtype != NODUS_DTYPE_U8) { set_error(error, "bytes input " + d.inputs[i].name + " is not a U8 tensor"); return false; }
-            input_bytes[i].resize(static_cast<size_t>(t.total_bytes));
-            if (t.total_bytes && nodus_tensor_read(inputs[i].id, 0, input_bytes[i].data(), input_bytes[i].size()) !=
-                                     static_cast<int64_t>(input_bytes[i].size())) {
-                set_error(error, "could not read bytes input " + d.inputs[i].name);
-                return false;
-            }
-        } else {
-            const size_t n = primitive_bytes(d.inputs[i].type);
-            input_values[i].type = d.inputs[i].type;
-            if (t.dtype != tensor_dtype(d.inputs[i].type) || t.element_count != 1 ||
-                nodus_tensor_read(inputs[i].id, 0, input_values[i].bytes.data(), n) != static_cast<int64_t>(n)) {
-                set_error(error, "scalar input " + d.inputs[i].name + " is not one value of its declared dtype");
-                return false;
-            }
-        }
-    }
+// The ABI v2 bridge also serves table fields. It reads every argument before
+// entering Python and converts every result before the caller publishes any.
+static bool call_values(PyObject* callable, const Descriptor& d,
+                        const std::vector<std::span<const uint8_t>>& inputs,
+                        std::vector<std::vector<uint8_t>>& outputs, std::string* error) {
     const size_t output_count = d.outputs.size();
-    std::vector<std::vector<uint8_t>> output_bytes(output_count);
-    std::vector<NativeValue> output_values(output_count);
+    outputs.resize(output_count);
     PyGILState_STATE gil = PyGILState_Ensure();
     PyObject* args = PyTuple_New(static_cast<Py_ssize_t>(inputs.size()));
     bool ok = args != nullptr;
     for (size_t i = 0; ok && i < inputs.size(); ++i) {
-        PyObject* v = is_bytes(d.inputs[i].type)
-            ? PyBytes_FromStringAndSize(reinterpret_cast<const char*>(input_bytes[i].data()),
-                                        static_cast<Py_ssize_t>(input_bytes[i].size()))
-            : to_python(input_values[i]);
+        const auto type = d.inputs[i].type;
+        auto payload = inputs[i];
+        PyObject* v = nullptr;
+        if (is_bytes(type)) {
+            v = PyBytes_FromStringAndSize(reinterpret_cast<const char*>(payload.data()),
+                                         static_cast<Py_ssize_t>(payload.size()));
+        } else {
+            NativeValue value{};
+            value.type = type;
+            std::memcpy(value.bytes.data(), payload.data(), payload.size());
+            v = to_python(value);
+        }
         if (!v) { ok = false; break; }
         PyTuple_SET_ITEM(args, static_cast<Py_ssize_t>(i), v);   // steals v
     }
-    PyObject* result = ok ? PyObject_CallObject(impl_->callable, args) : nullptr;
+    PyObject* result = ok ? PyObject_CallObject(callable, args) : nullptr;
     Py_XDECREF(args);
     if (!result) {
         set_error(error, python_error_text());
@@ -981,7 +975,13 @@ bool Interpreter::execute_bytes(const std::vector<nodus::tensors::AbstractTensor
         return false;
     }
     auto take = [&](PyObject* object, size_t i) -> bool {
-        if (!is_bytes(d.outputs[i].type)) return from_python(object, d.outputs[i].type, output_values[i], error);
+        const auto type = d.outputs[i].type;
+        if (!is_bytes(type)) {
+            NativeValue value{};
+            if (!from_python(object,type,value,error)) return false;
+            outputs[i].assign(value.bytes.data(),value.bytes.data()+primitive_bytes(type));
+            return true;
+        }
         Py_buffer view{};
         if (PyObject_GetBuffer(object, &view, PyBUF_SIMPLE) != 0) {
             PyErr_Clear();
@@ -989,7 +989,7 @@ bool Interpreter::execute_bytes(const std::vector<nodus::tensors::AbstractTensor
             return false;
         }
         const auto* p = static_cast<const uint8_t*>(view.buf);
-        output_bytes[i].assign(p, p + view.len);
+        if (view.len) outputs[i].assign(p,p+view.len);
         PyBuffer_Release(&view);
         return true;
     };
@@ -1006,22 +1006,96 @@ bool Interpreter::execute_bytes(const std::vector<nodus::tensors::AbstractTensor
     }
     Py_DECREF(result);
     PyGILState_Release(gil);
-    if (!ok) return false;
+    return ok;
+}
+
+Interpreter::TableResult Interpreter::execute_table(const ToolTableObject& object, std::string* error) {
+    if (!object.field) return TableResult::Unbound;
+    const auto& d = impl_->descriptor;
+    size_t found = 0;
+    auto field = [&](const Port& port) -> std::span<uint8_t> {
+        uint64_t count = 0;
+        const char* storage = nullptr;
+        auto* data = static_cast<uint8_t*>(object.field(object.host,port.name.c_str(),&count,&storage));
+        if (!data) return {};
+        ++found;
+        if (is_bytes(port.type)) {
+            if (!storage || std::strcmp(storage,"uint8") || count > std::numeric_limits<Py_ssize_t>::max())
+                return {};
+            return {data,static_cast<size_t>(count)};
+        }
+        if (!storage || std::strcmp(storage,primitive_type_name(port.type)) || count != 1) return {};
+        return {data,primitive_bytes(port.type)};
+    };
+    std::vector<std::span<const uint8_t>> inputs;
+    std::vector<std::span<uint8_t>> outputs;
+    for (const auto& port : d.inputs) inputs.push_back(field(port));
+    for (const auto& port : d.outputs) outputs.push_back(field(port));
+    if (!found) return TableResult::Unbound;
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        if (!inputs[i].empty()) continue;
+        set_error(error,"missing or incompatible table input " + d.inputs[i].name);
+        return TableResult::Refused;
+    }
+    for (size_t i = 0; i < outputs.size(); ++i) {
+        if (!outputs[i].empty()) continue;
+        set_error(error,"missing or incompatible table output " + d.outputs[i].name);
+        return TableResult::Refused;
+    }
+    std::vector<std::vector<uint8_t>> values;
+    if (!initialize(error) || !call_values(impl_->callable,d,inputs,values,error)) return TableResult::Refused;
+    for (size_t i = 0; i < outputs.size(); ++i) {
+        if (values[i].size() == outputs[i].size()) continue;
+        set_error(error,"Python row result does not fit table field " + d.outputs[i].name);
+        return TableResult::Refused;
+    }
+    for (size_t i = 0; i < outputs.size(); ++i)
+        std::memcpy(outputs[i].data(),values[i].data(),values[i].size());
+    return TableResult::Executed;
+}
+
+// ABI v2 reads the borrowed tensors and returns whole new tensors. Refusal
+// leaves the stack for the caller to restore.
+bool Interpreter::execute_bytes(const std::vector<nodus::tensors::AbstractTensorHandle>& inputs, RawStackFrame& stack,
+                                std::string* error) {
+    const auto& d = impl_->descriptor;
+    std::vector<std::vector<uint8_t>> input_bytes(inputs.size());
+    std::vector<std::span<const uint8_t>> views;
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        NodusTensorDesc t{};
+        if (!inputs[i].id || nodus_tensor_describe(inputs[i].id, &t) != NODUS_OK) {
+            set_error(error,"interpreted Python row input " + d.inputs[i].name + " is not a tensor");
+            return false;
+        }
+        const auto type = d.inputs[i].type;
+        const bool bytes = is_bytes(type);
+        if (t.dtype != tensor_dtype(type) ||
+            (bytes ? t.total_bytes > std::numeric_limits<Py_ssize_t>::max() : t.element_count != 1)) {
+            set_error(error,"tensor input " + d.inputs[i].name + " does not match its declared type");
+            return false;
+        }
+        auto& payload = input_bytes[i];
+        payload.resize(bytes ? static_cast<size_t>(t.total_bytes) : primitive_bytes(type));
+        if (!payload.empty() && nodus_tensor_read(inputs[i].id,0,payload.data(),payload.size()) !=
+                                static_cast<int64_t>(payload.size())) {
+            set_error(error,"could not read tensor input " + d.inputs[i].name);
+            return false;
+        }
+        views.emplace_back(payload);
+    }
+    std::vector<std::vector<uint8_t>> output_bytes;
+    if (!call_values(impl_->callable,d,views,output_bytes,error)) return false;
     std::vector<nodus::tensors::AbstractTensorHandle> outputs;
-    for (size_t i = 0; i < output_count; ++i) {
-        uint64_t id = 0;
-        if (is_bytes(d.outputs[i].type)) {
-            if (output_bytes[i].empty()) continue;                    // an empty result pushes nothing
-            const uint64_t shape[1] = {static_cast<uint64_t>(output_bytes[i].size())};
-            id = nodus_tensor_create(NODUS_DTYPE_U8, 1, shape);
-            if (id && nodus_tensor_write(id, 0, output_bytes[i].data(), output_bytes[i].size()) !=
-                          static_cast<int64_t>(output_bytes[i].size())) { nodus_tensor_destroy(id); id = 0; }
-        } else {
-            const size_t n = primitive_bytes(d.outputs[i].type);
-            id = nodus_tensor_create(tensor_dtype(d.outputs[i].type), 0, nullptr);
-            if (id && nodus_tensor_write(id, 0, output_values[i].bytes.data(), n) != static_cast<int64_t>(n)) {
-                nodus_tensor_destroy(id); id = 0;
-            }
+    for (size_t i = 0; i < output_bytes.size(); ++i) {
+        const auto& payload = output_bytes[i];
+        if (payload.empty()) continue;                    // an empty bytes result pushes nothing
+        const auto type = d.outputs[i].type;
+        const uint64_t shape[1] = {static_cast<uint64_t>(payload.size())};
+        uint64_t id = is_bytes(type) ? nodus_tensor_create(NODUS_DTYPE_U8,1,shape)
+                                     : nodus_tensor_create(tensor_dtype(type),0,nullptr);
+        if (id && nodus_tensor_write(id,0,payload.data(),payload.size()) != static_cast<int64_t>(payload.size())) {
+            nodus_tensor_destroy(id);
+            id = 0;
         }
         if (!id) {
             for (auto& o : outputs) nodus_tensor_destroy(o.id);

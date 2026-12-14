@@ -19,6 +19,9 @@ namespace nodus::gpu {
 // with the registered component. It carries no shader source or duplicate
 // transport implementation. Its receipt is U64[N+1,9]: a summary row,
 // followed by each existing component receipt in execution order.
+// A worker-bound row also accepts the normal work ticket U64[4]. Its state
+// address names the same U64[N,7/8] schedule in the Tensor State Library.
+// On that path it returns one U64[9] completion to the volunteer cycle.
 struct KernelPipelineComponent {
     std::string tool_id;
     TensorStateLibraryTool::ExecutionApi api;
@@ -28,7 +31,8 @@ struct KernelPipelineComponent {
 class KernelPipelineTool final : public ITool {
 public:
     KernelPipelineTool(std::string id,std::vector<KernelPipelineComponent> components,
-                       ToolRegistry& registry);
+                       ToolRegistry& registry,TensorStateLibraryTool* library=nullptr,
+                       std::size_t device=0);
     KernelPipelineTool();                     // no registry: the row refuses until a host gives it one; settings from configure()/saved state
     void configure(std::string id,std::vector<KernelPipelineComponent> components);
     bool serialize(OutputArchive& out) const override;
@@ -52,11 +56,14 @@ private:
     std::string id_;
     std::vector<KernelPipelineComponent> components_;
     ToolRegistry* registry_=nullptr;
+    TensorStateLibraryTool* library_=nullptr;
+    std::size_t device_=0;
     std::vector<ToolPtr> tools_;
     void build_tools();
 };
 
 bool register_kernel_pipeline(ToolRegistry& registry,std::string id,
-                              std::vector<KernelPipelineComponent> components);
+                              std::vector<KernelPipelineComponent> components,
+                              TensorStateLibraryTool* library=nullptr,std::size_t device=0);
 
 } // namespace nodus::gpu

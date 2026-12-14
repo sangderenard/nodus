@@ -105,4 +105,12 @@ int gp_artifact_import_buffer_abi(const char* descriptor_path,
 
 #ifdef __cplusplus
 }
+
+namespace nodus::artifact {
+// The importer may stage a revision separately from the library that loads it.
+int import_buffer_abi(const char* descriptor_path, const char* artifact_path,
+                      const char* output_root, const char* load_root,
+                      GP_ArtifactImportReport* report, char* out_wrapper_path,
+                      int32_t out_wrapper_cap, char* out_package_path, int32_t out_package_cap);
+}
 #endif

@@ -1360,6 +1360,18 @@ static int32_t sync_ui_edges(NodusHeadlessGraph* g) {
     return 1;
 }
 
+extern "C" int32_t nodus_headless_remove_edge(NodusHeadlessGraph* g, int32_t canvas_edge_idx) {
+    if (!g || canvas_edge_idx < 0 || static_cast<size_t>(canvas_edge_idx) >= g->edges.size()) return 0;
+    const auto removed = g->edges[static_cast<size_t>(canvas_edge_idx)].table_edge_idx;
+    if (removed < 0 || !gp_canvas_remove_edge(g->ctx,canvas_edge_idx)) return 0;
+    for (auto* ports : {&g->input_ports,&g->output_ports}) {
+        for (auto& [name,port] : *ports) {
+            if (port.edge_idx > removed) --port.edge_idx;
+        }
+    }
+    return sync_ui_edges(g);
+}
+
 extern "C" GP_CanvasContext* nodus_headless_canvas_context(NodusHeadlessGraph* g) {
     return g ? g->ctx : nullptr;
 }

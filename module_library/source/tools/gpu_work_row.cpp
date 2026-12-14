@@ -11,9 +11,9 @@
 
 namespace nodus::gpu {
 
-GpuWorkRowTool::GpuWorkRowTool(std::string id, JobRow job, std::size_t device, std::uint64_t program,
+GpuWorkRowTool::GpuWorkRowTool(std::string id, JobRow job, std::uint64_t target, std::uint64_t program,
                                std::size_t capacity)
-    : id_(std::move(id)), job_(std::move(job)), device_(device), capacity_(capacity ? capacity : 1),
+    : id_(std::move(id)), job_(std::move(job)), target_(target), capacity_(capacity ? capacity : 1),
       program_(program) {}
 GpuWorkRowTool::GpuWorkRowTool() = default;
 GpuWorkRowTool::~GpuWorkRowTool() { shutdown(); }
@@ -46,7 +46,7 @@ void GpuWorkRowTool::run() {
         {
             std::unique_lock<std::mutex> lock(mutex_);
             wake_.wait(lock, [&] { return stop_ || !pending_.empty(); });
-            if (stop_) return;
+            if (stop_) break;
             packet = pending_.front();
             pending_.pop_front();
             ++running_;
@@ -59,12 +59,14 @@ void GpuWorkRowTool::run() {
             ++counts_.finished;
         }
     }
+    job_->shutdown();
 }
 
 // The job row's own work token (U64[4], or U64[5] with Y invocations) in, its receipt U64[9] out. A job row that
 // refuses leaves its token on the stack; the receipt then says so (status 4) with the work id, so the library retries.
 GpuWorkRowTool::Receipt GpuWorkRowTool::dispatch(const Packet& p) {
-    Receipt refused{4, static_cast<std::uint64_t>(device_), p[2], 0, p[3], p[1], 0, 0, 0};
+    const auto device = target_ == UINT64_MAX ? UINT64_MAX : target_ - 1;
+    Receipt refused{4, device, p[2], 0, p[3], p[1], 0, 0, 0};
     const std::uint64_t words = p[4] ? 5 : 4;
     const std::uint64_t shape[1] = {words};
     const std::uint64_t token = nodus_tensor_create(NODUS_DTYPE_U64, 1, shape);
@@ -121,7 +123,7 @@ void GpuWorkRowTool::execute_stack(ToolStackContext& context) {
         std::lock_guard<std::mutex> lock(mutex_);
         for (std::size_t s = 0; s < slots; ++s) {
             std::uint64_t* slot = &words[s * VolunteerSlots::kWords];
-            if (slot[0] != VolunteerSlots::kWork || slot[6] != device_ + 1) continue;
+            if (slot[0] != VolunteerSlots::kWork || slot[6] != target_) continue;
             if (slot[7] && slot[7] != program_) continue;  // another program's work on this device: its own row's
             if (!job_ || pending_.size() + running_ >= capacity_) break;  // no room: the slot stays for a later pass
             pending_.push_back({slot[1], slot[2], slot[3], slot[4], slot[5], slot[6], slot[7]});

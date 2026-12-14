@@ -69,8 +69,8 @@ int main() {
 #else
     const fs::path repo = fs::path(NODUS_REPO_ROOT);
     const fs::path test_root = repo / "module_library" / "test_build" / "turing_product_adopter_test";
-    const fs::path product = test_root / "product";
     const fs::path module_library = test_root / "module_library";
+    const fs::path product = module_library / "products" / "fixture";
     std::error_code ec;
     fs::remove_all(test_root, ec);
     fs::create_directories(product / "backend");
@@ -159,6 +159,27 @@ extern "C" __declspec(dllexport) void row_entry(void** buffers, int64_t* extents
         std::cerr << "adoption did not retain source, plugin binary, or products\n";
         return 1;
     }
+    std::ifstream source(expected_source);
+    std::stringstream wrapper;
+    wrapper << source.rdbuf();
+    if (wrapper.str().find("_anchor()") == std::string::npos) {
+        std::cerr << "wrapper lost the path relative to the module library\n";
+        return 1;
+    }
+
+    // Reprogramming the same entry must leave the earlier loaded tool usable.
+    char next_id[1024] = {};
+    char next_source[2048] = {};
+    if (!gp_turing_product_adopt_and_load(
+            (product / "nodus-row-tool-product.receipt").string().c_str(),
+            repo.string().c_str(), module_library.string().c_str(), &report,
+            next_id, sizeof(next_id), next_source, sizeof(next_source)) ||
+        report.plugin_loaded != 1 || std::string(next_id) == loaded_id ||
+        fs::path(next_source) == expected_source || !fs::is_regular_file(next_source) ||
+        !fs::is_regular_file(module_library / "bin" / (fs::path(next_source).stem().string() + ".dll"))) {
+        std::cerr << "a later revision did not load alongside the first\n";
+        return 1;
+    }
 
     auto tool = tool_registry_global().create(loaded_id);
     if (!tool || tool->port_spec(0).count != 1 || tool->port_spec(1).count != 1) {
@@ -189,8 +210,8 @@ extern "C" __declspec(dllexport) void row_entry(void** buffers, int64_t* extents
         std::cerr << "loaded row tool returned the wrong numerical result\n";
         return 1;
     }
-    if (!gp_plugin_unload(loaded_id)) {
-        std::cerr << "loaded row tool could not be unloaded\n";
+    if (!gp_plugin_unload(next_id) || !gp_plugin_unload(loaded_id)) {
+        std::cerr << "loaded row tools could not be unloaded\n";
         return 1;
     }
 

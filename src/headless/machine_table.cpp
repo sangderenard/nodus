@@ -87,7 +87,11 @@ bool read_stage(LawStage& st, std::string* error) {
         std::string key;
         if (!(s >> key)) continue;
         if (key == "law") s >> st.name;
-        else if (key == "dll") std::getline(s >> std::ws, st.dll);
+        else if (key == "dll") {
+            std::getline(s >> std::ws, st.dll);
+            if (st.dll.starts_with("./"))
+                st.dll = (std::filesystem::path(st.manifest).parent_path() / st.dll).lexically_normal().string();
+        }
         else if (key == "entry") s >> st.entry;
         else if (key == "input" || key == "output") {
             std::uint32_t feed = 0;
@@ -164,13 +168,23 @@ std::vector<std::uint8_t> saved(const ITool& tool) {
 bool read_machine_table(const std::string& path, MachineTable& t, std::string* error) {
     const auto lines = lines_of(path);
     if (lines.empty() || lines[0] != "nodus.machine-table.v1") return refuse(error, "not a machine table: " + path);
+    // An explicit ./ keeps a packaged table and its products together when the host moves the package.
+    // Existing bare relative paths retain their working-directory interpretation.
+    const auto directory = std::filesystem::absolute(path).parent_path();
+    const auto resolve = [&](std::string& name) {
+        if (name.starts_with("./"))
+            name = (directory / std::filesystem::path(name)).lexically_normal().string();
+    };
     for (const auto& line : lines) {
         std::istringstream s(line);
         std::string key;
         if (!(s >> key)) continue;
         if (key == "machine") s >> t.machine;
         else if (key == "frame") s >> t.frame;
-        else if (key == "class") std::getline(s >> std::ws, t.class_path);
+        else if (key == "class") {
+            std::getline(s >> std::ws, t.class_path);
+            resolve(t.class_path);
+        }
         else if (key == "schedule") {
             std::string period, deadline;   // strtod, so a deadline of none reads as Python writes it ("inf")
             if (!(s >> t.schedule_class >> period >> deadline)) return refuse(error, path + ": " + line);
@@ -184,13 +198,20 @@ bool read_machine_table(const std::string& path, MachineTable& t, std::string* e
             LawStage st;
             if (!(s >> st.run >> st.steps >> st.batch) || !std::getline(s >> std::ws, st.manifest))
                 return refuse(error, path + ": " + line);
+            resolve(st.manifest);
             if (!read_stage(st, error)) return false;
+            t.stages.push_back(std::move(st));
+        } else if (key == "socket") {
+            LawStage st;
+            if (!(s >> st.name)) return refuse(error,path + ": " + line);
+            st.socketed = true;
             t.stages.push_back(std::move(st));
         } else if (key == "tool") {
             // tool <name> <receipt>: a compiled row tool, adopted when the rows are registered
             LawStage st;
             if (!(s >> st.name) || !std::getline(s >> std::ws, st.receipt) || st.receipt.empty())
                 return refuse(error, path + ": " + line);
+            resolve(st.receipt);
             if (!std::filesystem::is_regular_file(st.receipt)) return refuse(error, path + ": no receipt " + st.receipt);
             t.stages.push_back(std::move(st));
         } else if (key == "bind") {
@@ -246,6 +267,8 @@ bool read_machine_table(const std::string& path, MachineTable& t, std::string* e
 }
 
 bool register_machine_rows(const MachineTable& table, std::string* error) {
+    if (std::any_of(table.stages.begin(),table.stages.end(),[](const auto& stage) { return stage.socketed; }))
+        return refuse(error,table.machine + ": use its chip socket to bind the installed row");
     auto& registry = tool_registry_global();
     const Rows r = rows_of(table);
     if (!nodus::gpu::register_law_feed_write(registry, r.write) || !nodus::gpu::register_law_feed_read(registry, r.read) ||
@@ -267,8 +290,61 @@ static void write_vectors(NodusHeadlessGraph* graph, int32_t t, const MachineTab
     }
 }
 
+static void write_values(NodusHeadlessGraph* graph, int32_t t, const MachineTable& table,
+                         const std::map<std::string, double>& overrides) {
+    auto values = table.values;
+    for (const auto& [name,value] : overrides) values[name] = value;
+    for (const auto& [name,value] : values) {
+        unsigned long long count = 0;
+        auto* field = static_cast<double*>(nodus_headless_module_object_field(graph,t,name.c_str(),&count,nullptr));
+        if (field) std::fill(field,field+count,value);
+    }
+    write_vectors(graph,t,table);
+}
+
+int32_t add_socketed_machine_table(NodusHeadlessGraph* graph, const MachineTable& table,
+                                   const std::string& label, std::string* error) {
+    if (table.stages.size() != 1 || !table.stages.front().socketed)
+        return refuse(error,label + ": expected one chip socket"), -1;
+    GP_CanvasModuleDesc desc{};
+    desc.w = 520;
+    desc.h = 720;
+    std::snprintf(desc.label,sizeof(desc.label),"%s",label.c_str());
+    const auto t = nodus_headless_add_module(graph,&desc);
+    if (t < 0 || !nodus_headless_set_module_rows(graph,t,nullptr,0) ||
+        !nodus_headless_set_module_stack_contract(graph,t,1) ||
+        !nodus_headless_set_module_class(graph,t,table.class_text.c_str()))
+        return refuse(error,label + ": cannot instantiate the socketed table"), -1;
+    write_values(graph,t,table,{});
+    return t;
+}
+
+bool bind_machine_socket(NodusHeadlessGraph* graph, int32_t module, const MachineTable& table,
+                         const std::string& receipt, std::string* error) {
+    if (table.stages.size() != 1 || !table.stages.front().socketed)
+        return refuse(error,table.machine + ": expected one chip socket");
+    if (receipt.empty()) return nodus_headless_set_module_rows(graph,module,nullptr,0) != 0;
+    char id[1024]{};
+    if (!gp_turing_product_loaded_tool(receipt.c_str(),id,sizeof(id)))
+        return refuse(error,receipt + ": no adopted chip in this process");
+    GP_CanvasModuleRowDesc row{1,0,0,1,id};
+    if (!nodus_headless_set_module_rows(graph,module,&row,1))
+        return refuse(error,table.machine + ": cannot bind the adopted chip");
+    const auto& bind = table.stages.front().bind;
+    if (!bind.empty()) {
+        const auto bytes = tool_fields(bind);
+        if (!nodus_headless_set_row_state(graph,module,0,bytes.data(),bytes.size())) {
+            nodus_headless_set_module_rows(graph,module,nullptr,0);
+            return refuse(error,table.machine + ": chip pin binding failed");
+        }
+    }
+    return true;
+}
+
 int32_t add_machine_table(NodusHeadlessGraph* graph, const MachineTable& table, const std::string& label,
                           const std::map<std::string, double>& values, std::string* error) {
+    if (std::any_of(table.stages.begin(),table.stages.end(),[](const auto& stage) { return stage.socketed; }))
+        return refuse(error,label + ": use the socketed table entry"), -1;
     const Rows r = rows_of(table);
     GP_CanvasModuleDesc desc{};
     desc.w = 520;
@@ -329,14 +405,7 @@ int32_t add_machine_table(NodusHeadlessGraph* graph, const MachineTable& table, 
     }
     // The values: the table's own, then the instance's over them, each into every value of its field. A value no
     // stage of this table reads has no field and is skipped.
-    std::map<std::string, double> all = table.values;
-    for (const auto& [name, value] : values) all[name] = value;
-    for (const auto& [name, value] : all) {
-        unsigned long long count = 0;
-        auto* f = static_cast<double*>(nodus_headless_module_object_field(graph, t, name.c_str(), &count, nullptr));
-        if (f) std::fill(f, f + count, value);
-    }
-    write_vectors(graph, t, table);
+    write_values(graph,t,table,values);
     return t;
 }
 

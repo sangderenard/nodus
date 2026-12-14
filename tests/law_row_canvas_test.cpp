@@ -281,7 +281,10 @@ int main(int argc, char** argv) {
         }
         std::printf("canvas mint: table %d, %d sized mint rows across %d class tables, %d nested canvas ports\n", mint,
                     sized, classes, nodus_headless_canvas_port_count(mint_canvas));
-        if (classes != nodus::canvas_mint::kSizeClassCount || sized != 4) return fail("the canvas mint's class tables");
+        // The input and output packet routes share a mint row when their typed shapes match.
+        const int expected_sizes = std::size(supplies) + (sample_inputs.size() != outputs.size());
+        if (classes != nodus::canvas_mint::kSizeClassCount || sized != expected_sizes)
+            return fail("the canvas mint's class tables");
     }
 
     // Live tensors: the arena's leases. Every tensor of the run is a mint blank and goes back to its mint.

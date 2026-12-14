@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -56,8 +58,10 @@ bool execute_component(ITool& tool,const WorkRow& row,Receipt& receipt){
 }
 
 KernelPipelineTool::KernelPipelineTool(std::string id,
-    std::vector<KernelPipelineComponent> components,ToolRegistry& registry)
-    :id_(std::move(id)),components_(std::move(components)),registry_(&registry){
+    std::vector<KernelPipelineComponent> components,ToolRegistry& registry,
+    TensorStateLibraryTool* library,std::size_t device)
+    :id_(std::move(id)),components_(std::move(components)),registry_(&registry),
+     library_(library),device_(device){
     build_tools();
 }
 KernelPipelineTool::KernelPipelineTool()=default;
@@ -162,19 +166,50 @@ void KernelPipelineTool::execute_stack(ToolStackContext& context){
     nodus::tensors::AbstractTensorHandle input{};
     if(!raw_stack_pop_abstract_tensor(stack,input))return;
     NodusTensorDesc desc{};
-    if(nodus_tensor_describe(input.id,&desc)!=NODUS_OK||
-       desc.dtype!=NODUS_DTYPE_U64||desc.rank!=2||
-       (desc.shape[1]!=kLegacyRowWords&&desc.shape[1]!=kRowWords)||
-       desc.shape[0]==0||
-       desc.shape[0]>kMaximumRows){
+    if(nodus_tensor_describe(input.id,&desc)!=NODUS_OK||desc.dtype!=NODUS_DTYPE_U64){
         raw_stack_push_abstract_tensor(stack,input);return;
     }
-    const auto n=static_cast<std::size_t>(desc.shape[0]);
-    const auto stride=static_cast<std::size_t>(desc.shape[1]);
-    std::vector<std::uint64_t> flat(n*stride);
-    if(nodus_tensor_read(input.id,0,flat.data(),flat.size()*sizeof(std::uint64_t))!=
-       flat.size()*sizeof(std::uint64_t)){
+    const bool resident=library_&&desc.rank==1&&desc.shape[0]==4;
+    std::array<std::uint64_t,4> ticket{};
+    if(resident&&nodus_tensor_read(input.id,0,ticket.data(),sizeof(ticket))!=sizeof(ticket)){
         raw_stack_push_abstract_tensor(stack,input);return;
+    }
+    const std::uint64_t worker_shape[]{kReceiptWords};
+    const auto worker_output=resident?nodus_tensor_create(NODUS_DTYPE_U64,1,worker_shape):0;
+    if(resident&&!worker_output){raw_stack_push_abstract_tensor(stack,input);return;}
+    const auto started=std::chrono::steady_clock::now();
+    const auto publish_worker_receipt=[&](std::uint64_t status,std::uint64_t dispatch_ns,
+                                          std::uint64_t lease_ns){
+        const auto elapsed=std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now()-started).count();
+        const Receipt receipt{status,device_,ticket[2],dispatch_ns,ticket[3],ticket[1],
+                              lease_ns,static_cast<std::uint64_t>(elapsed),status==0?1ull:0ull};
+        if(nodus_tensor_write(worker_output,0,receipt.data(),sizeof(receipt))==sizeof(receipt)&&
+           raw_stack_push_abstract_tensor(stack,{worker_output}))context.succeeded=true;
+        else nodus_tensor_destroy(worker_output);
+    };
+    const auto refuse=[&]{
+        if(resident)publish_worker_receipt(TensorStateLibraryTool::kTerminalWorkFailure,0,0);
+        else raw_stack_push_abstract_tensor(stack,input);
+    };
+    const auto plan=resident?library_->describe_state(ticket[0],ticket[1]):std::nullopt;
+    if(resident&&(!plan||plan->shape.size()!=2||plan->dtype!=nodus::tensors::TensorDType::U64)){
+        refuse();return;
+    }
+    if(!resident&&desc.rank!=2){refuse();return;}
+    const auto n=resident?plan->shape[0]:desc.shape[0];
+    const auto stride=resident?plan->shape[1]:desc.shape[1];
+    if(!n||n>kMaximumRows||(stride!=kLegacyRowWords&&stride!=kRowWords)){
+        refuse();return;
+    }
+    std::vector<std::uint64_t> flat(n*stride);
+    const auto bytes=flat.size()*sizeof(std::uint64_t);
+    if(resident){
+        const auto loan=library_->borrow_cpu(ticket[0],ticket[1],false);
+        if(!loan||loan.bytes()!=bytes){refuse();return;}
+        std::memcpy(flat.data(),loan.data(),bytes);
+    }else if(nodus_tensor_read(input.id,0,flat.data(),bytes)!=bytes){
+        refuse();return;
     }
     std::vector<WorkRow> work(n);
     for(std::size_t i=0;i<n;i++)
@@ -183,14 +218,15 @@ void KernelPipelineTool::execute_stack(ToolStackContext& context){
     for(const auto& row:work){
         if(row[0]>=tools_.size()||row[3]==0||row[4]==0||row[5]==0||
            row[1]!=static_cast<std::uint64_t>(components_[row[0]].api)||
-           row[2]!=components_[row[0]].program_id){
-            raw_stack_push_abstract_tensor(stack,input);return;
+           row[2]!=components_[row[0]].program_id||
+           (resident&&(row[3]!=ticket[0]||row[4]==ticket[1]))){
+            refuse();return;
         }
     }
     const std::uint64_t result_shape[2]={static_cast<std::uint64_t>(n+1),
                                          kReceiptWords};
-    const auto output=nodus_tensor_create(NODUS_DTYPE_U64,2,result_shape);
-    if(!output){raw_stack_push_abstract_tensor(stack,input);return;}
+    const auto output=resident?0:nodus_tensor_create(NODUS_DTYPE_U64,2,result_shape);
+    if(!resident&&!output){refuse();return;}
     std::vector<Receipt> receipts(n+1);
     receipts[0][0]=0;receipts[0][1]=n;
     receipts[0][4]=std::numeric_limits<std::uint64_t>::max();
@@ -202,6 +238,16 @@ void KernelPipelineTool::execute_stack(ToolStackContext& context){
             break; // Never replay a component whose submission may have run.
         }
         receipts[0][3]++;
+    }
+    if(resident){
+        std::uint64_t dispatch_ns=0,lease_ns=0;
+        for(std::size_t i=1;i<=receipts[0][3];++i){
+            dispatch_ns+=receipts[i][3];
+            lease_ns+=receipts[i][6];
+        }
+        publish_worker_receipt(receipts[0][0]?TensorStateLibraryTool::kTerminalWorkFailure:0,
+                              dispatch_ns,lease_ns);
+        return;
     }
     if(nodus_tensor_write(output,0,receipts.data(),
                           receipts.size()*sizeof(Receipt))!=

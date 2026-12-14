@@ -1,11 +1,13 @@
 #include "tensor_state_library_tool.h"
 #include "gpu_shader_job_tool.h"
 #include "kernel_pipeline_tool.h"
+#include "kernel_library_session.h"
 #include "tool_registry.h"
 
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <cmath>
@@ -13,10 +15,13 @@
 #include <future>
 #include <iostream>
 #include <iterator>
+#include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
 constexpr std::uint64_t card_id=501,base=31000;
+constexpr std::uint64_t pipeline_program=0x7433706970657435ull;
 bool call_library(ITool& tool,const std::array<std::uint64_t,12>& words,
                   std::uint64_t payload){
     const std::uint64_t shape[1]={words.size()};
@@ -52,9 +57,42 @@ bool put(ITool& tool,std::uint64_t address,const std::vector<std::uint32_t>& val
     nodus_tensor_destroy(tensor);
     return okay;
 }
+bool run_worker(ITool& library,ITool& worker,std::size_t device,std::uint64_t address,
+                std::uint64_t plan,std::uint64_t generation){
+    using nodus::gpu::VolunteerSlots;
+    if(!call_library(library,{2,card_id,0,address},plan))return false;
+    const std::uint64_t shape[]{1,VolunteerSlots::kWords};
+    std::array<std::uint64_t,VolunteerSlots::kWords> words{
+        VolunteerSlots::kWork,card_id,address,64,generation,0,device+1,pipeline_program};
+    const auto batch=nodus_tensor_create(NODUS_DTYPE_U64,2,shape);
+    if(!batch)return false;
+    RawStackFrame frame{};
+    const bool ready=raw_stack_init_frame(frame,4096)&&
+        nodus_tensor_write(batch,0,words.data(),sizeof(words))==sizeof(words)&&
+        raw_stack_push_abstract_tensor(frame,{batch});
+    ToolStackContext context{};
+    context.stack.raw=&frame;
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(30);
+    bool completed=false;
+    while(ready&&std::chrono::steady_clock::now()<deadline){
+        worker.execute_stack(context);
+        if(!context.succeeded||nodus_tensor_read(batch,0,words.data(),sizeof(words))!=sizeof(words))break;
+        if(words[0]==VolunteerSlots::kReceipt){
+            completed=words[1]==0&&words[2]==device&&words[5]==generation&&words[6]==address&&words[9]==1;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    nodus_tensor_destroy(batch);
+    raw_stack_free_mask(frame);
+    if(frame.backend)gp_mem_backend_release(frame.backend);
+    return completed;
+}
 }
 
 int main(int argc,char** argv){
+    const bool queued=argc>1&&std::string_view(argv[argc-1])=="--worker";
+    if(queued)--argc;
     const bool generated_records=argc==7;
     if(argc!=6&&!generated_records)return 2;
     std::array<std::vector<std::uint32_t>,5> programs;
@@ -73,11 +111,10 @@ int main(int argc,char** argv){
         t3_program.resize(bytes.size()/4);
         std::memcpy(t3_program.data(),bytes.data(),bytes.size());
     }
-    auto tool=tool_registry_global().create("nodus.tensor.state.library");
-    if(!tool)return 3;
-    tool->initialize({});
-    auto* library=dynamic_cast<nodus::gpu::TensorStateLibraryTool*>(tool.get());
-    if(!library||library->device_count()<3)return 3;
+    nodus::gpu::KernelLibrarySession session(tool_registry_global());
+    if(!session||session.library().device_count()<3)return 3;
+    auto* tool=&session.library_row();
+    auto* library=&session.library();
     std::array<std::uint64_t,12> card{};
     card[0]=1;card[1]=card_id;card[2]=64;card[4]=1<<20;
     card[5]=card[6]=card[7]=1<<20;
@@ -259,8 +296,9 @@ int main(int argc,char** argv){
         components.push_back({"nodus.shader.spectral.t5.scatter.pdf"+suffix,
                               vk,0x7363617474350002ull});
         components.push_back({contract.id+suffix,vk,contract.program_id});
-        if(!nodus::gpu::register_kernel_pipeline(tool_registry_global(),pipeline_id,
-                                                 components))return 7;
+        if(queued){
+            if(!session.register_worker_pipeline(pipeline_id,pipeline_program,components,device))return 7;
+        }else if(!session.register_pipeline(pipeline_id,components))return 7;
         device_components[device]=std::move(components);
     }
     const auto run_device=[&](std::size_t device,std::size_t job_id)->int{
@@ -284,7 +322,7 @@ int main(int argc,char** argv){
         const auto pipeline_id="nodus.pipeline.spectral.t5."+
                                std::to_string(device);
         const auto& components=device_components[device];
-        auto pipeline=tool_registry_global().create(pipeline_id);
+        auto pipeline=tool_registry_global().create(queued?"nodus.volunteer.work."+pipeline_id:pipeline_id);
         if(!pipeline)return 8;
         const std::uint64_t shape[2]={components.size(),8};
         auto request=nodus_tensor_create(NODUS_DTYPE_U64,2,shape);
@@ -300,16 +338,23 @@ int main(int argc,char** argv){
         }
         nodus_tensor_write(request,0,rows.data(),rows.size()*8);
         RawStackFrame frame{};
-        if(!raw_stack_init_frame(frame,4096))return 9;
-        raw_stack_push_abstract_tensor(frame,{request});
-        ToolStackContext context{};context.stack.raw=&frame;
-        pipeline->execute_stack(context);
         nodus::tensors::AbstractTensorHandle result{};
-        std::vector<std::uint64_t> receipt((components.size()+1)*9);
-        if(!context.succeeded||!raw_stack_pop_abstract_tensor(frame,result)||
-           nodus_tensor_read(result.id,0,receipt.data(),receipt.size()*8)!=
-               receipt.size()*8||receipt[0]!=0||
-           receipt[3]!=components.size())return 10;
+        if(queued){
+            pipeline->initialize({});
+            if(!run_worker(*tool,*pipeline,device,base+80,request,job_id+1))return 10;
+            pipeline->shutdown();
+            if(generated_records&&library->resident_bytes(card_id,base+63,device)!=t3_tri.size()*4)
+                return 33;
+        }else{
+            if(!raw_stack_init_frame(frame,4096))return 9;
+            raw_stack_push_abstract_tensor(frame,{request});
+            ToolStackContext context{};context.stack.raw=&frame;
+            pipeline->execute_stack(context);
+            std::vector<std::uint64_t> receipt((components.size()+1)*9);
+            if(!context.succeeded||!raw_stack_pop_abstract_tensor(frame,result)||
+               nodus_tensor_read(result.id,0,receipt.data(),receipt.size()*8)!=
+                   receipt.size()*8||receipt[0]!=0||receipt[3]!=components.size())return 10;
+        }
         auto debug=library->borrow_cpu(card_id,base+9,false);
         if(!debug)return 11;
         const auto count=static_cast<const std::uint32_t*>(debug.data())[0];
@@ -320,7 +365,7 @@ int main(int argc,char** argv){
         const float green=std::bit_cast<float>(pixel_words[1]);
         const float blue=std::bit_cast<float>(pixel_words[2]);
         std::cout<<"t5_device="<<device<<" job="<<job_id<<" pairs="<<count
-                 <<" stages="<<receipt[3]<<" rgb="<<red<<","<<green
+                 <<" stages="<<components.size()<<" worker="<<queued<<" rgb="<<red<<","<<green
                  <<","<<blue;
         auto light=library->borrow_cpu(card_id,base+0,false);
         auto camera=library->borrow_cpu(card_id,base+1,false);
@@ -372,10 +417,12 @@ int main(int argc,char** argv){
             static_cast<const std::uint32_t*>(debug.data())[5]!=1024)||
            static_cast<const std::uint32_t*>(debug.data())[8]!=1024)
             return 15;
-        nodus_tensor_destroy(result.id);nodus_tensor_destroy(request);
-        raw_stack_free_mask(frame);
-        if(frame.backend)gp_mem_backend_release(frame.backend);
-        pipeline->shutdown();
+        if(result.id)nodus_tensor_destroy(result.id);
+        nodus_tensor_destroy(request);
+        if(frame.backend){
+            raw_stack_free_mask(frame);
+            gp_mem_backend_release(frame.backend);
+        }
         // The next device reads the same library state with a fresh counter.
         debug={};
         auto clear=library->borrow_cpu(card_id,base+9,true);
@@ -415,6 +462,5 @@ int main(int argc,char** argv){
         }
     }
     nodus_tensor_destroy(dummy);
-    tool->shutdown();
     return 0;
 }

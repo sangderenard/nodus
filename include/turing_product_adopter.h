@@ -62,6 +62,9 @@ int gp_turing_product_adopt_and_load(
     char* out_staged_source,
     int32_t out_staged_source_cap);
 
+// The plug-in already adopted for this exact receipt in the current process.
+int gp_turing_product_loaded_tool(const char* receipt, char* out_tool_id, int32_t capacity);
+
 // Launch the Nodus-owned compiler driver with an explicit Python executable,
 // request, Turing root, and product directory; then adopt its completed
 // `nodus-row-tool-product.receipt`. No shell is used to launch the process.

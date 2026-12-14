@@ -3,6 +3,7 @@
 #include "tensor_state_library.h"
 #include "tool_api.h"
 #include "common/tensors/abstraction/tensor_abi.h"
+#include "mem_backend_opengl.h"
 
 #include <array>
 #include <cstdint>
@@ -46,6 +47,7 @@ public:
         DeviceUnavailable=5, LibraryUnavailable=6, NoCandidate=7
     };
     static constexpr std::size_t kRequestWords=12, kReceiptWords=32;
+    static constexpr std::uint64_t kCpuTarget = UINT64_MAX;
     // Request U64[12]: op, card, process, address, RAM quota, GPU0 quota,
     // GPU1 quota, GPU2 quota, flags, reserved... . Put reads its second
     // Argument port as an ordinary typed tensor. ChooseResident takes U64[N,2]
@@ -77,16 +79,25 @@ public:
     //   when set ahead of time and otherwise chosen by the library's metrics (rule 1).
     // Empty batches come from the tensor mint on the row's own port "blank"; a batch with nothing left to carry goes
     // back on "spent". At most one batch leaves per step, on the table's Output row, to the work table.
-    int32_t row_port_count() const override {return 2;}
+    // A placed optical backplane can give each worker its own return port.
+    // An empty list keeps the single circulating Output row.
+    void configure_worker_ports(std::vector<std::uint64_t> targets);
+    int32_t row_port_count() const override {return 2+static_cast<int32_t>(worker_ports_.size());}
     ToolRowPort row_port(int32_t index) const override {
         if(index==0)return ToolRowPort{ToolPortKind::Argument,0.0f,0.5f,"blank",8};
         if(index==1)return ToolRowPort{ToolPortKind::Return,1.0f,0.5f,"spent",8};
+        if(index>=2&&static_cast<std::size_t>(index-2)<worker_ports_.size())
+            return ToolRowPort{ToolPortKind::Return,1.0f,(index-1.f)/(worker_ports_.size()+1),worker_ports_[index-2].c_str(),8};
         return ToolRowPort{};
     }
     struct CycleCounts {
         std::uint64_t queued=0,outstanding=0,completed=0,retried=0,batches_in_hand=0;
         std::array<std::uint64_t,4> completed_by_device{};  // by the receipt's device word (first four devices)
+        std::uint64_t completed_by_cpu = 0;
+        std::uint64_t failed = 0;
     };
+    // A failed sequence may have written state in an earlier stage.
+    static constexpr std::uint64_t kTerminalWorkFailure = 5;
     CycleCounts cycle_counts() const;
 
     class GpuLoan {
@@ -138,6 +149,23 @@ public:
     bool pin_gpu(std::uint64_t card,std::uint64_t address,
                  std::size_t device,bool pinned);
     CpuLoan borrow_cpu(std::uint64_t card,std::uint64_t address,bool writable);
+    // Render state on an existing graphics worker's current context.
+    // The returned range stays resident until this bank is released on that lane.
+    class OpenGLBank {
+    public:
+        OpenGLBank(TensorStateLibraryTool& library,std::uint64_t card,std::size_t device,
+                   const gp_gl_compute_context& context,const gp_mem_backend_opengl_limits& limits);
+        ~OpenGLBank();
+        gp_gl_storage_binding view(std::uint64_t address);
+        void update(std::uint64_t address,std::size_t offset,std::span<const std::byte> changed);
+    private:
+        using Buffer=std::unique_ptr<void,decltype(&gp_mem_backend_release)>;
+        TensorStateLibraryTool& library_;
+        std::uint64_t card_;
+        std::size_t device_, reserved_;
+        Buffer owner_;
+        std::unordered_map<std::uint64_t,Buffer> buffers_;
+    };
     std::optional<TensorStateLibrary::Spec> describe_state(
         std::uint64_t card,std::uint64_t address) const;
     struct Candidate { std::uint64_t base=0, fields=0; };
@@ -176,6 +204,7 @@ public:
     std::optional<WorkPerformance> work_performance(ExecutionApi api,
         std::size_t device,std::uint64_t program,std::uint64_t lanes) const;
     std::size_t device_count() const;
+    std::string device_name(std::size_t device) const;
 
 private:
     struct Card {
@@ -222,7 +251,10 @@ private:
     std::unordered_map<std::uint64_t,WorkPacket> outstanding_;  // work id -> the packet as queued
     std::vector<std::uint64_t> inflight_by_device_;
     std::deque<std::uint64_t> batches_;                          // batches in hand, oldest first
-    std::uint64_t completed_=0,retried_=0;
+    std::vector<std::uint64_t> worker_targets_;
+    std::vector<std::string> worker_ports_;
+    std::size_t next_worker_=0;
+    std::uint64_t completed_=0,retried_=0,completed_by_cpu_=0,failed_=0;
     std::array<std::uint64_t,4> completed_by_device_{};
 };
 

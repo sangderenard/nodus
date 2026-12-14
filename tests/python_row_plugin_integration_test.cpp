@@ -1,5 +1,6 @@
 #include "plugin_manager.h"
 #include "python_row_tool.h"
+#include "table_object.h"
 #include "tool_registry.h"
 
 #include "common/tensors/abstraction/abstract_tensor_handle.h"
@@ -65,7 +66,9 @@ int main() {
     if (!write_text(
             python_source,
             "def calculate(left, right):\n"
-            "    return left * 2.0 + right, int(left - right)\n")) {
+            "    return left * 2.0 + right, int(left - right)\n\n"
+            "def advance(cursor, base):\n"
+            "    return cursor + 1, base[::-1]\n")) {
         std::cerr << "could not retain authored Python source\n";
         return 1;
     }
@@ -163,6 +166,64 @@ int main() {
     if (combined_handle.id) nodus_tensor_destroy(combined_handle.id);
     if (left_tensor) nodus_tensor_destroy(left_tensor);
     if (right_tensor) nodus_tensor_destroy(right_tensor);
+
+    nodus::TableClass table_class;
+    if (!nodus::parse_table_class("nodus.table-class.v1\nclass Arithmetic\n"
+                                  "field left float64 1\nfield right int32 1\n"
+                                  "field combined float64 1\nfield difference int64 1\n",
+                                  &table_class,&error)) {
+        std::cerr << error << "\n";
+        return 1;
+    }
+    nodus::TableObject table(std::move(table_class));
+    *static_cast<double*>(table.field("left")) = left;
+    *static_cast<int32_t*>(table.field("right")) = right;
+    ToolTableObject object{};
+    object.host = &table;
+    object.field = [](void* host, const char* name, uint64_t* count, const char** storage) {
+        const nodus::TableClassField* field = nullptr;
+        auto* data = static_cast<nodus::TableObject*>(host)->field(name,&field);
+        if (field) {
+            *count = field->count;
+            *storage = field->storage.c_str();
+        }
+        return data;
+    };
+    ToolStackContext object_tick{};
+    object_tick.object = &object;
+    tool->execute_stack(object_tick);
+    if (!object_tick.succeeded || *static_cast<double*>(table.field("combined")) != 23. ||
+        *static_cast<int64_t*>(table.field("difference")) != 5) {
+        std::cerr << "registered interpreted row did not write its table fields\n";
+        return 1;
+    }
+
+    descriptor.callable_name = "advance";
+    descriptor.inputs = {Port{"cursor",PrimitiveType::Int32}, Port{"base",PrimitiveType::Bytes}};
+    descriptor.outputs = {Port{"cursor",PrimitiveType::Int32}, Port{"pos",PrimitiveType::Bytes}};
+    nodus::python_row::Interpreter motion(descriptor);
+    for (const auto width : {4,3}) {
+        if (!nodus::parse_table_class("nodus.table-class.v1\nclass Motion\n"
+                                      "field cursor int32 1\nfield base uint8 4\nfield pos uint8 " +
+                                      std::to_string(width) + "\n",
+                                      &table_class,&error)) return 1;
+        nodus::TableObject state(std::move(table_class));
+        ToolTableObject fields = object;
+        fields.host = &state;
+        auto& cursor = *static_cast<int32_t*>(state.field("cursor"));
+        auto* base = static_cast<uint8_t*>(state.field("base"));
+        auto* pos = static_cast<uint8_t*>(state.field("pos"));
+        for (uint8_t i = 0; i < 4; ++i) base[i] = i+1;
+        cursor = 4;
+        const auto result = motion.execute_table(fields,&error);
+        using Result = nodus::python_row::Interpreter::TableResult;
+        if (width == 4 ? (result != Result::Executed || cursor != 5 || pos[0] != 4 || pos[3] != 1)
+                       : (result != Result::Refused || cursor != 4 || pos[0] != 0)) {
+            std::cerr << "interpreted row did not carry its scalar and byte state: " << error << "\n";
+            return 1;
+        }
+    }
+
     raw_stack_free_mask(raw);
     if (raw.backend) {
         gp_mem_backend_release(raw.backend);

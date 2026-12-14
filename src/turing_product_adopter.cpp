@@ -13,11 +13,17 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <map>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <vector>
 
 namespace fs = std::filesystem;
+namespace {
+std::mutex loaded_products_mutex;
+std::map<fs::path,std::string> loaded_products;
+}
 // ---------------------------------------------------------------------------
 // Platform region: every OS call in this file (child process, library naming) lives here.
 // run_process runs one program to completion in `cwd`; with a cancel token it polls every 20 ms and, when a cancel is
@@ -530,12 +536,27 @@ extern "C" int gp_turing_product_adopt_and_load(
     const fs::path module_root = fs::absolute(module_library_root);
     std::error_code ec;
     fs::create_directories(module_root / "source" / "tools", ec);
-    fs::create_directories(module_root / "bin", ec);
+    if (!ec) fs::create_directories(module_root / "bin", ec);
+    if (!ec) fs::create_directories(module_root / "imports", ec);
     if (ec) {
         std::cerr << "turing_product_adopter: cannot create module-library directories\n";
         if (report) *report = local;
         return 0;
     }
+
+    // Each importer invocation retains its own wrapper and package. Reimporting
+    // an entry must not rewrite the source of a revision already loaded.
+    const auto now = std::chrono::system_clock::now().time_since_epoch().count();
+    fs::path import_root;
+    std::size_t sequence = 0;
+    do {
+        import_root = module_root / "imports" / (std::to_string(now) + "_" + std::to_string(sequence++));
+        if (fs::create_directory(import_root, ec)) break;
+        if (ec) {
+            std::cerr << "turing_product_adopter: cannot reserve import directory\n";
+            return 0;
+        }
+    } while (true);
 
     GP_ArtifactImportReport import_report{};
     char wrapper_buffer[4096] = {};
@@ -543,11 +564,12 @@ extern "C" int gp_turing_product_adopt_and_load(
     int imported = 0;
     if (receipt.backend == "fortran") {
         imported = gp_artifact_import(abi.string().c_str(), binary.string().c_str(),
-                                      module_root.string().c_str(), &import_report,
+                                      import_root.string().c_str(), &import_report,
                                       package_buffer, sizeof(package_buffer));
     } else {
-        imported = gp_artifact_import_buffer_abi(
-            abi.string().c_str(), binary.string().c_str(), module_root.string().c_str(),
+        imported = nodus::artifact::import_buffer_abi(
+            abi.string().c_str(), binary.string().c_str(), import_root.string().c_str(),
+            module_root.string().c_str(),
             &import_report, wrapper_buffer, sizeof(wrapper_buffer),
             package_buffer, sizeof(package_buffer));
     }
@@ -565,35 +587,43 @@ extern "C" int gp_turing_product_adopt_and_load(
         if (report) *report = local;
         return 0;
     }
-    if (imported_source.is_relative()) imported_source = module_root / imported_source;
+    if (imported_source.is_relative()) imported_source = import_root / imported_source;
     if (!fs::is_regular_file(imported_source)) {
         std::cerr << "turing_product_adopter: imported wrapper source is missing\n";
         if (report) *report = local;
         return 0;
     }
     const std::string stem = qualified_stem(package_tool_id, receipt.backend);
-    const fs::path staged_source = module_root / "source" / "tools" / (stem + ".cpp");
-    if (fs::absolute(imported_source).lexically_normal() !=
-        fs::absolute(staged_source).lexically_normal()) {
-        fs::copy_file(imported_source, staged_source, fs::copy_options::overwrite_existing, ec);
-        if (ec) {
-            std::cerr << "turing_product_adopter: failed to stage direct wrapper source\n";
-            if (report) *report = local;
-            return 0;
-        }
+    const auto tools = module_root / "source" / "tools";
+    const auto bin = module_root / "bin";
+    const auto binary_name = [](const std::string& name) {
+        return adopter_platform::shared_library_prefix() + name + adopter_platform::shared_library_suffix();
+    };
+    fs::path staged_source = tools / (stem + ".cpp");
+    // Reserve the original stem for the first revision. Later revisions need
+    // their own DLL path so earlier tools can continue using their loaded code.
+    if (fs::exists(bin / binary_name(stem)) ||
+        !fs::copy_file(imported_source, staged_source, fs::copy_options::skip_existing, ec)) {
+        staged_source = tools / (stem + "_" + import_root.filename().string() + ".cpp");
+        fs::copy_file(imported_source, staged_source, fs::copy_options::none, ec);
+    }
+    if (ec) {
+        std::cerr << "turing_product_adopter: failed to stage direct wrapper source\n";
+        if (report) *report = local;
+        return 0;
     }
     local.wrapper_staged = 1;
 
     char loaded_id[1024] = {};
     if (!gp_plugin_build_module_and_load(
             staged_source.string().c_str(), nodus.string().c_str(),
-            (module_root / "bin").string().c_str(), nullptr,
+            bin.string().c_str(), nullptr,
             loaded_id, sizeof(loaded_id))) {
         std::cerr << "turing_product_adopter: wrapper build/load failed\n";
         if (report) *report = local;
         return 0;
     }
-    const fs::path retained_binary = module_root / "bin" / (adopter_platform::shared_library_prefix() + staged_source.stem().string() + adopter_platform::shared_library_suffix());
+    const fs::path retained_binary = bin / binary_name(staged_source.stem().string());
     if (!fs::is_regular_file(retained_binary)) {
         std::cerr << "turing_product_adopter: plugin loaded but retained same-stem binary is missing\n";
         gp_plugin_unload(loaded_id);
@@ -601,9 +631,25 @@ extern "C" int gp_turing_product_adopt_and_load(
         return 0;
     }
     local.plugin_loaded = 1;
+    {
+        std::lock_guard lock(loaded_products_mutex);
+        loaded_products[fs::absolute(receipt_file).lexically_normal()] = loaded_id;
+    }
     copy_out(loaded_id, out_tool_id, out_tool_id_cap);
     copy_out(staged_source.generic_string(), out_staged_source, out_staged_source_cap);
     if (report) *report = local;
+    return 1;
+}
+
+extern "C" int gp_turing_product_loaded_tool(const char* receipt, char* out_tool_id, int32_t capacity) {
+    if (!receipt || !out_tool_id || capacity < 1) return 0;
+    std::error_code ec;
+    const auto key = fs::absolute(fs::path(receipt),ec).lexically_normal();
+    if (ec) return 0;
+    std::lock_guard lock(loaded_products_mutex);
+    const auto it = loaded_products.find(key);
+    if (it == loaded_products.end() || it->second.size() >= static_cast<std::size_t>(capacity)) return 0;
+    copy_out(it->second,out_tool_id,capacity);
     return 1;
 }
 

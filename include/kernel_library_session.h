@@ -125,6 +125,11 @@ public:
                                             capacity,&registered_);
     }
 
+    bool register_volunteer_cpu(const CpuLawSettings& law, std::size_t capacity=4) {
+        return register_volunteer_library() && register_law_program(law, {}, {}) &&
+               register_volunteer_cpu_row(registry_, law.id, law.program_id, capacity, &registered_);
+    }
+
     // The library row alone (nodus.volunteer.library, this session's own row), for a host whose work runs elsewhere:
     // the server's side of the cycle across the link. Registered once; true when it is registered.
     bool register_volunteer_library(){
@@ -150,6 +155,36 @@ public:
            !register_kernel_pipeline(registry_,id,std::move(components)))return false;
         registered_.push_back(std::move(id));
         return true;
+    }
+
+    // The same pipeline row can run as work on a single device's existing
+    // volunteer queue. All of its component rows belong to that device.
+    bool register_worker_pipeline(const std::string& id, std::uint64_t program,
+                                  const std::vector<KernelPipelineComponent>& components,
+                                  std::size_t device, std::size_t capacity=4){
+        if (!library_ || !program || device>=library_->device_count() ||
+            registry_.find(id) || !register_volunteer_library()) return false;
+        const std::string suffix=".vulkan."+std::to_string(device);
+        for (const auto& component : components)
+            if (component.api!=TensorStateLibraryTool::ExecutionApi::Vulkan ||
+                !component.tool_id.ends_with(suffix)) return false;
+        if (!register_kernel_pipeline(registry_,id,components,library_,device)) return false;
+        registered_.push_back(id);
+        if (register_volunteer_gpu_row(registry_,id,program,device,capacity,&registered_)) return true;
+        registered_.pop_back();
+        registry_.unregister_tool(id);
+        return false;
+    }
+
+    bool register_gpu_work(ToolRegistry::Entry job,std::uint64_t program,std::size_t device){
+        if(!library_||!program||device>=library_->device_count()||!register_volunteer_library())return false;
+        const auto id=job.id;
+        if(!registry_.register_tool(std::move(job)))return false;
+        registered_.push_back(id);
+        if(register_volunteer_gpu_row(registry_,id,program,device,1,&registered_))return true;
+        registered_.pop_back();
+        registry_.unregister_tool(id);
+        return false;
     }
 
     // A CPU law program on this library (cpu_fabric_dispatch_tool.h, law_feed_tools.h): the law row `law.id`, and, when

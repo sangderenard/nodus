@@ -768,6 +768,13 @@ extern "C" int gp_canvas_get_edge_count(GP_CanvasContext* ctx_) {
     return static_cast<int>(c->edges.size());
 }
 
+extern "C" int gp_canvas_remove_edge(GP_CanvasContext* ctx_, int edge_idx) {
+    auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!ctx || edge_idx < 0 || static_cast<size_t>(edge_idx) >= ctx->edges.size()) return 0;
+    canvas_remove_edge_at(ctx,edge_idx);
+    return 1;
+}
+
 extern "C" int gp_canvas_find_edge(GP_CanvasContext* ctx_, const GP_CanvasEdgeDesc* desc) {
     if (!ctx_ || !desc) return -1;
     auto* c = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
