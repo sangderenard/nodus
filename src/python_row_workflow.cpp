@@ -37,6 +37,15 @@ std::string json_string(const std::string& value) {
     return output.str();
 }
 
+// CMake's default shared-library prefix: the built wrapper is lib<stem>.so on Linux and macOS, <stem>.dll on Windows.
+const char* shared_library_prefix() {
+#ifdef _WIN32
+    return "";
+#else
+    return "lib";
+#endif
+}
+
 const char* shared_library_extension() {
 #ifdef _WIN32
     return ".dll";
@@ -211,7 +220,7 @@ extern "C" int gp_python_row_deploy_and_load(
             return 0;
         }
         const fs::path binary = module_root / "bin" /
-                                (wrapper.stem().string() + shared_library_extension());
+                                (shared_library_prefix() + wrapper.stem().string() + shared_library_extension());
         if (!fs::is_regular_file(binary)) {
             gp_plugin_unload(loaded_id);
             std::cerr << "python_row_workflow: CPython wrapper binary was not retained\n";
