@@ -58,6 +58,28 @@ int32_t build_two_module_graph(NodusHeadlessGraph* g, int32_t* out_module_a, int
 }
 } // namespace
 
+static void test_module_timing_is_per_canvas_and_optional() {
+    auto* measured=nodus_headless_create();
+    auto* quiet=nodus_headless_create();
+    assert(measured && quiet);
+    int32_t a{},ar{},b{},br{};
+    build_two_module_graph(measured,&a,&ar,&b,&br);
+    int32_t other{},other_row{};
+    build_two_module_graph(quiet,&other,&other_row,&b,&br);
+    uint64_t runs{};
+    double seconds{};
+    assert(!nodus_headless_get_module_timing(measured,a,&runs,&seconds));
+    assert(nodus_headless_set_module_timing_enabled(measured,1));
+    assert(nodus_headless_step(measured,1./60.));
+    assert(nodus_headless_get_module_timing(measured,a,&runs,&seconds));
+    assert(runs>0 && seconds>=0.);
+    assert(!nodus_headless_get_module_timing(quiet,other,&runs,&seconds));
+    assert(nodus_headless_set_module_timing_enabled(measured,0));
+    assert(!nodus_headless_get_module_timing(measured,a,&runs,&seconds));
+    nodus_headless_destroy(quiet);
+    nodus_headless_destroy(measured);
+}
+
 static void test_quiescence_and_event() {
     NodusHeadlessGraph* g = nodus_headless_create();
     assert(g);
@@ -753,6 +775,7 @@ int main() {
         nodus_headless_destroy(scheduler);
     }
     test_partial_cycle_freespinning_completes();
+    test_module_timing_is_per_canvas_and_optional();
     test_quiescence_and_event();
     test_save_load_round_trip();
     test_save_load_persists_ports_and_edge_fifo();

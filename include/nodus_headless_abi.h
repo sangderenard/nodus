@@ -626,6 +626,10 @@ NODUS_HEADLESS_API int32_t nodus_headless_get_stack_tail(
 // Scheduling. Both drive the real ThreadManager frontier via gp_canvas_step
 // -- never a hand-written per-tool tick loop.
 NODUS_HEADLESS_API int32_t nodus_headless_step(NodusHeadlessGraph* g, double dt);
+// Wall-time counters remain disabled until enabled for this canvas.
+NODUS_HEADLESS_API int32_t nodus_headless_set_module_timing_enabled(NodusHeadlessGraph* g, int32_t enabled);
+NODUS_HEADLESS_API int32_t nodus_headless_get_module_timing(NodusHeadlessGraph* g, int32_t module,
+    uint64_t* run_count, double* total_wall_seconds);
 NODUS_HEADLESS_API int32_t nodus_headless_run_to_quiescence(NodusHeadlessGraph* g, double dt, int32_t max_ticks);
 NODUS_HEADLESS_API int32_t nodus_headless_is_quiescent(const NodusHeadlessGraph* g);
 

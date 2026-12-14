@@ -1636,6 +1636,15 @@ extern "C" int32_t nodus_headless_get_scheduler_mode(
     return gp_canvas_get_thread_manager_mode(g->ctx, out_mode);
 }
 
+extern "C" int32_t nodus_headless_set_module_timing_enabled(NodusHeadlessGraph* g, int32_t enabled) {
+    return g && gp_canvas_set_module_timing_enabled(g->ctx,enabled);
+}
+
+extern "C" int32_t nodus_headless_get_module_timing(NodusHeadlessGraph* g, int32_t module,
+                                                   uint64_t* run_count, double* total_wall_seconds) {
+    return g && gp_canvas_get_module_timing(g->ctx,module,run_count,total_wall_seconds);
+}
+
 extern "C" int32_t nodus_headless_set_persistent_workers(
     NodusHeadlessGraph* g, int32_t enabled) {
     if (!g || !g->ctx) return 0;

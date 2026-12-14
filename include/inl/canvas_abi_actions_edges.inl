@@ -635,6 +635,26 @@ extern "C" int gp_canvas_wait_for_thread_manager(GP_CanvasContext* ctx_) {
     return c->thread_mgr->wait_for_submitted_ticks() ? 1 : 0;
 }
 
+extern "C" int gp_canvas_set_module_timing_enabled(GP_CanvasContext* ctx_, int enabled) {
+    if (!ctx_) return 0;
+    auto* c = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!c->thread_mgr) return 0;
+    c->thread_mgr->set_timing_enabled(enabled != 0);
+    return 1;
+}
+
+extern "C" int gp_canvas_get_module_timing(GP_CanvasContext* ctx_, int module, uint64_t* run_count,
+                                           double* total_wall_seconds) {
+    if (!ctx_ || !run_count || !total_wall_seconds) return 0;
+    auto* c = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    ThreadManager::ModuleTiming timing{};
+    if (!c->thread_mgr || !c->thread_mgr->timing_enabled() ||
+        !c->thread_mgr->get_module_timing(module,&timing)) return 0;
+    *run_count=timing.run_count;
+    *total_wall_seconds=timing.total_run_wall_time;
+    return 1;
+}
+
 extern "C" int gp_canvas_get_thread_manager_paused(GP_CanvasContext* ctx_, int* out_paused) {
     if (!ctx_ || !out_paused) return 0;
     auto *c = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);

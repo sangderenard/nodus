@@ -616,6 +616,10 @@ int gp_canvas_get_persistent_workers(GP_CanvasContext* ctx, int* out_enabled);
 int gp_canvas_set_parallel_worker_limit(GP_CanvasContext* ctx, int limit);
 int gp_canvas_get_parallel_worker_limit(GP_CanvasContext* ctx, int* out_limit);
 int gp_canvas_wait_for_thread_manager(GP_CanvasContext* ctx);
+// Optional per-canvas timing. Reading a sample does not step the graph.
+int gp_canvas_set_module_timing_enabled(GP_CanvasContext* ctx, int enabled);
+int gp_canvas_get_module_timing(GP_CanvasContext* ctx, int module, uint64_t* run_count,
+                                double* total_wall_seconds);
 int gp_canvas_get_thread_manager_paused(GP_CanvasContext* ctx, int* out_paused);
 int gp_canvas_set_thread_manager_paused(GP_CanvasContext* ctx, int paused);
 
