@@ -11,6 +11,7 @@
 #include <cctype>
 #include <cstring>
 #include <cstdio>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -651,9 +652,119 @@ bool write_plugin_source(const Descriptor& descriptor, const std::string& output
     return true;
 }
 
+namespace {
+
+struct BoundTableCall {
+    TableCall binding;
+    const ToolTableObject* table = nullptr;
+    unsigned long thread = 0;
+};
+
+using TableCallRef = std::shared_ptr<BoundTableCall>;
+constexpr char table_call_capsule[] = "nodus.python_row.table_call";
+
+struct CallField {
+    std::span<uint8_t> bytes;
+    bool scalar = false;
+};
+
+CallField call_field(const ToolTableObject& table, const TableCall::Field& port) {
+    uint64_t count = 0;
+    const char* storage = nullptr;
+    auto* data = static_cast<uint8_t*>(table.field(table.host, port.name.c_str(), &count, &storage));
+    const bool bytes = is_bytes(port.type);
+    const auto width = bytes ? 1 : primitive_bytes(port.type);
+    const char* expected = bytes ? "uint8" : primitive_type_name(port.type);
+    if (!data || !storage || std::strcmp(storage, expected) || count < port.count ||
+        port.count > static_cast<uint64_t>(PY_SSIZE_T_MAX) / width) {
+        throw std::runtime_error("missing or incompatible board field " + port.name);
+    }
+    return {{data, static_cast<size_t>(port.count * width)}, !bytes && port.count == 1};
+}
+
+PyObject* invoke_table_call(PyObject* capsule, PyObject* args) {
+    auto* ref = static_cast<TableCallRef*>(PyCapsule_GetPointer(capsule, table_call_capsule));
+    if (!ref) return nullptr;
+    const auto& call = **ref;
+    if (!call.table || call.thread != PyThread_get_thread_ident()) {
+        PyErr_SetString(PyExc_RuntimeError, "board call is outside its Python table turn");
+        return nullptr;
+    }
+    if (PyTuple_GET_SIZE(args) != static_cast<Py_ssize_t>(call.binding.inputs.size())) {
+        PyErr_SetString(PyExc_TypeError, "board call argument count disagrees with its input pins");
+        return nullptr;
+    }
+    try {
+        std::vector<CallField> inputs, outputs;
+        for (const auto& port : call.binding.inputs) inputs.push_back(call_field(*call.table, port));
+        for (const auto& port : call.binding.outputs) outputs.push_back(call_field(*call.table, port));
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            const auto& field = inputs[i];
+            auto* arg = PyTuple_GET_ITEM(args, static_cast<Py_ssize_t>(i));
+            if (field.scalar) {
+                std::string error;
+                NativeValue value;
+                if (!from_python(arg, call.binding.inputs[i].type, value, &error))
+                    throw std::runtime_error(call.binding.inputs[i].name + ": " + error);
+                std::memcpy(field.bytes.data(), value.bytes.data(), field.bytes.size());
+                continue;
+            }
+            Py_buffer view{};
+            if (PyObject_GetBuffer(arg, &view, PyBUF_CONTIG_RO) != 0) return nullptr;
+            const bool fits = static_cast<size_t>(view.len) == field.bytes.size();
+            if (fits) std::memcpy(field.bytes.data(), view.buf, field.bytes.size());
+            PyBuffer_Release(&view);
+            if (!fits) throw std::runtime_error("board argument size disagrees with field " + call.binding.inputs[i].name);
+        }
+        call.binding.invoke(*call.table);
+        auto* result = PyTuple_New(static_cast<Py_ssize_t>(outputs.size()));
+        if (!result) return nullptr;
+        for (size_t i = 0; i < outputs.size(); ++i) {
+            const auto& field = outputs[i];
+            PyObject* value = nullptr;
+            if (field.scalar) {
+                NativeValue number;
+                number.type = call.binding.outputs[i].type;
+                std::memcpy(number.bytes.data(), field.bytes.data(), field.bytes.size());
+                value = to_python(number);
+            } else {
+                value = PyBytes_FromStringAndSize(reinterpret_cast<const char*>(field.bytes.data()),
+                                                 static_cast<Py_ssize_t>(field.bytes.size()));
+            }
+            if (!value) { Py_DECREF(result); return nullptr; }
+            PyTuple_SET_ITEM(result, static_cast<Py_ssize_t>(i), value);
+        }
+        return result;
+    } catch (const std::exception& error) {
+        PyErr_SetString(PyExc_RuntimeError, error.what());
+    } catch (...) {
+        PyErr_SetString(PyExc_RuntimeError, "native board call failed");
+    }
+    return nullptr;
+}
+
+bool install_table_call(PyObject* module, const TableCallRef& ref) {
+    static PyMethodDef method = {"table_call", invoke_table_call, METH_VARARGS, nullptr};
+    auto holder = std::make_unique<TableCallRef>(ref);
+    auto* capsule = PyCapsule_New(holder.get(), table_call_capsule, [](PyObject* object) {
+        delete static_cast<TableCallRef*>(PyCapsule_GetPointer(object, table_call_capsule));
+    });
+    if (!capsule) return false;
+    holder.release();
+    auto* callable = PyCFunction_New(&method, capsule);
+    Py_DECREF(capsule);
+    if (!callable) return false;
+    const bool ok = PyObject_SetAttrString(module, ref->binding.name.c_str(), callable) == 0;
+    Py_DECREF(callable);
+    return ok;
+}
+
+} // namespace
+
 struct Interpreter::Impl {
     explicit Impl(Descriptor d) : descriptor(std::move(d)) {}
     Descriptor descriptor;
+    std::vector<TableCallRef> calls;
     PyObject* module = nullptr;
     PyObject* callable = nullptr;
     bool initialized = false;
@@ -663,6 +774,23 @@ Interpreter::Interpreter(Descriptor descriptor) : impl_(new Impl(std::move(descr
 Interpreter::~Interpreter() { shutdown(); }
 Interpreter::Interpreter(Interpreter&&) noexcept = default;
 Interpreter& Interpreter::operator=(Interpreter&&) noexcept = default;
+
+bool Interpreter::bind_table_call(TableCall call, std::string* error) {
+    const auto valid_port = [](const TableCall::Field& port) {
+        return !port.name.empty() && port.count && supported_type(port.type);
+    };
+    if (impl_->initialized || !valid_identifier(call.name) || call.name == impl_->descriptor.callable_name ||
+        !call.invoke || !std::all_of(call.inputs.begin(), call.inputs.end(), valid_port) ||
+        !std::all_of(call.outputs.begin(), call.outputs.end(), valid_port) ||
+        std::any_of(impl_->calls.begin(), impl_->calls.end(), [&](const auto& item) {
+            return item->binding.name == call.name;
+        })) {
+        set_error(error, "invalid or duplicate Python table call " + call.name);
+        return false;
+    }
+    impl_->calls.push_back(std::make_shared<BoundTableCall>(BoundTableCall{std::move(call)}));
+    return true;
+}
 
 bool Interpreter::initialize(std::string* error) {
     if (impl_->initialized) return true;
@@ -675,7 +803,10 @@ bool Interpreter::initialize(std::string* error) {
     PyObject* module_factory = util ? PyObject_GetAttrString(util, "module_from_spec") : nullptr;
     PyObject* module = (module_factory && spec) ? PyObject_CallOneArg(module_factory, spec) : nullptr;
     PyObject* loader = spec ? PyObject_GetAttrString(spec, "loader") : nullptr;
-    PyObject* executed = (loader && module) ? PyObject_CallMethod(loader, "exec_module", "O", module) : nullptr;
+    const bool bindings_ok = module && std::all_of(impl_->calls.begin(), impl_->calls.end(), [&](const auto& ref) {
+        return install_table_call(module, ref);
+    });
+    PyObject* executed = (loader && bindings_ok) ? PyObject_CallMethod(loader, "exec_module", "O", module) : nullptr;
     PyObject* callable = (executed && module)
         ? PyObject_GetAttrString(module, impl_->descriptor.callable_name.c_str()) : nullptr;
     bool ok = callable && PyCallable_Check(callable);
@@ -1043,7 +1174,25 @@ Interpreter::TableResult Interpreter::execute_table(const ToolTableObject& objec
         return TableResult::Refused;
     }
     std::vector<std::vector<uint8_t>> values;
-    if (!initialize(error) || !call_values(impl_->callable,d,inputs,values,error)) return TableResult::Refused;
+    if (!initialize(error)) return TableResult::Refused;
+    bool ok = false;
+    if (impl_->calls.empty()) {
+        ok = call_values(impl_->callable,d,inputs,values,error);
+    } else {
+        PyGILState_STATE gil = PyGILState_Ensure();
+        if (impl_->calls.front()->table) {
+            set_error(error, "Python row already has an active table turn");
+        } else {
+            for (const auto& ref : impl_->calls) {
+                ref->table = &object;
+                ref->thread = PyThread_get_thread_ident();
+            }
+            ok = call_values(impl_->callable,d,inputs,values,error);
+            for (const auto& ref : impl_->calls) ref->table = nullptr;
+        }
+        PyGILState_Release(gil);
+    }
+    if (!ok) return TableResult::Refused;
     for (size_t i = 0; i < outputs.size(); ++i) {
         if (values[i].size() == outputs[i].size()) continue;
         set_error(error,"Python row result does not fit table field " + d.outputs[i].name);

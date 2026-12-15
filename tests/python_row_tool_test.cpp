@@ -1,4 +1,5 @@
 #include "python_row_tool.h"
+#include "tool_api.h"
 
 #include <cassert>
 #include <cmath>
@@ -60,8 +61,51 @@ void write_python_source(const fs::path& path) {
         "def wrong_arity(left, right):\n"
         "    return left - right\n\n"
         "def wrong_type(left, right):\n"
-        "    return 'not-a-number', int(left + right)\n";
+        "    return 'not-a-number', int(left + right)\n\n"
+        "def on_board(left, right):\n"
+        "    combined, = native_row(left, right)\n"
+        "    return combined, int(combined)\n";
     assert(stream.good());
+}
+
+void test_synchronous_table_call(const fs::path& source) {
+    struct Fields {
+        double left = 4.5, difference = 0, argument = 0, result = 0;
+        int32_t right = 3, offset = 0;
+        int64_t sum = 0;
+    } fields;
+    ToolTableObject object{};
+    object.host = &fields;
+    object.field = [](void* host, const char* name, uint64_t* count, const char** storage) -> void* {
+        auto& f = *static_cast<Fields*>(host);
+        const std::string_view key(name);
+        *count = 1;
+        *storage = "float64";
+        if (key == "left") return &f.left;
+        if (key == "difference") return &f.difference;
+        if (key == "signal") return &f.argument;
+        if (key == "response") return &f.result;
+        *storage = "int32";
+        if (key == "right") return &f.right;
+        if (key == "offset") return &f.offset;
+        *storage = "int64";
+        if (key == "sum") return &f.sum;
+        return nullptr;
+    };
+    Interpreter interpreter(descriptor_for(source, "on_board"));
+    std::string error;
+    assert(interpreter.bind_table_call({"native_row",
+        {{"signal", PrimitiveType::Float64}, {"offset", PrimitiveType::Int32}},
+        {{"response", PrimitiveType::Float64}},
+        [](const ToolTableObject& table) {
+            auto& f = *static_cast<Fields*>(table.host);
+            f.result = f.argument + f.offset;
+        }}, &error));
+    assert(interpreter.execute_table(object, &error) == Interpreter::TableResult::Executed);
+    assert(fields.argument == 4.5 && fields.offset == 3 && fields.difference == 7.5 && fields.sum == 7);
+    fields.left = 7.5;
+    assert(interpreter.execute_table(object, &error) == Interpreter::TableResult::Executed);
+    assert(fields.difference == 10.5 && fields.sum == 10);
 }
 
 void release_stack(RawStackFrame& stack) {
@@ -184,6 +228,7 @@ int main() {
 
     test_descriptor_and_generation(source);
     test_order_and_multiple_returns(source);
+    test_synchronous_table_call(source);
     test_stack_type_refusal_is_non_mutating(source);
     test_python_failure_restores_inputs(source, "raises", "deliberate python row failure");
     test_python_failure_restores_inputs(source, "wrong_arity", "tuple arity");

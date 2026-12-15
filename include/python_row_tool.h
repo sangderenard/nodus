@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -78,6 +79,20 @@ struct Descriptor {
     std::vector<Port> outputs;
 };
 
+// The ports name fields of the caller's table after applying the board's binds.
+// A call runs on that object during the Python row's turn.
+struct TableCall {
+    struct Field {
+        std::string name;
+        PrimitiveType type = PrimitiveType::Float64;
+        uint64_t count = 1;
+    };
+    std::string name;
+    std::vector<Field> inputs;
+    std::vector<Field> outputs;
+    std::function<void(const ToolTableObject&)> invoke;
+};
+
 NODUS_PYTHON_ROW_API ValueTypeBuiltin builtin_type(PrimitiveType type);
 NODUS_PYTHON_ROW_API const char* primitive_type_name(PrimitiveType type);
 NODUS_PYTHON_ROW_API bool validate_descriptor(const Descriptor& descriptor,
@@ -112,6 +127,7 @@ public:
     Interpreter& operator=(Interpreter&&) noexcept;
 
     bool initialize(std::string* error = nullptr);
+    bool bind_table_call(TableCall call, std::string* error = nullptr);
     void shutdown() noexcept;
     // Ordinary Nodus row plugins exchange AbstractTensor handles.  This
     // scalar bridge preserves that transport so an interpreted row and its
