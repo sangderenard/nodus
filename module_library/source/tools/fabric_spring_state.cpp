@@ -204,7 +204,12 @@ private:
     // The library row's own Card and Put requests, the same the shader and T4 rows' callers make.
     bool library_request(std::uint64_t op, std::uint64_t address, std::uint64_t payload) {
         std::array<std::uint64_t, 12> q{}; q[0] = op; q[1] = card_; q[2] = 1907; q[3] = address;
-        if (op == 1) { q[4] = 64ull << 20; q[5] = q[6] = q[7] = 64ull << 20; }
+        if (op == 1) {
+            q[4] = 64ull << 20;
+            if (gpu_)
+                for (std::size_t device = 0; device < std::min<std::size_t>(3, library_->device_count()); ++device)
+                    q[5 + device] = 64ull << 20;
+        }
         const std::uint64_t shape12[1] = {12}, shape1[1] = {1};
         const auto command = nodus_tensor_create(NODUS_DTYPE_U64, 1, shape12);
         const bool own = !payload; if (own) payload = nodus_tensor_create(NODUS_DTYPE_U64, 1, shape1);
