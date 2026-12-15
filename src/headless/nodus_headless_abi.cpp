@@ -1485,6 +1485,29 @@ extern "C" int32_t nodus_headless_consume_edge_token(
     return consumed;
 }
 
+extern "C" int32_t nodus_headless_consume_latest_edge_token(
+    NodusHeadlessGraph* g, int32_t edge_idx, void* bytes, size_t capacity,
+    size_t* written) {
+    if (written) *written = 0;
+    if (!bytes || !written || capacity > INT32_MAX) return 0;
+    NodusHeadlessFifoConfig config{};
+    if (!nodus_headless_get_edge_fifo_config(g, edge_idx, &config) ||
+        capacity < static_cast<size_t>(config.token_bytes) ||
+        config.type_id == nodus_headless_abstract_tensor_type_id() ||
+        config.dtype == static_cast<int32_t>(nodus::tensors::TensorDType::Ptr)) return 0;
+
+    int32_t unread = 0;
+    if (!nodus_headless_get_edge_unread(g, edge_idx, &unread) || unread == 0) return 0;
+    for (int32_t packet = 0; packet < unread; ++packet) {
+        if (!nodus_headless_consume_edge_token(g, edge_idx, bytes, capacity, written) ||
+            *written != static_cast<size_t>(config.token_bytes)) {
+            *written = 0;
+            return 0;
+        }
+    }
+    return 1;
+}
+
 extern "C" int32_t nodus_headless_get_edge_unread(
     NodusHeadlessGraph* g, int32_t canvas_edge_idx, int32_t* out_unread) {
     if (!g || !g->table || !out_unread || canvas_edge_idx < 0 ||

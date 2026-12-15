@@ -333,6 +333,13 @@ NODUS_HEADLESS_API int32_t nodus_headless_publish_edge_token(
 NODUS_HEADLESS_API int32_t nodus_headless_consume_edge_token(
     NodusHeadlessGraph* g, int32_t edge_idx, void* bytes, size_t capacity,
     size_t* written);
+// Drain the destination's queued inline values and return the last delivered value.
+// A full-size destination is required. Returns 0 with *written == 0 for an empty
+// edge. Excludes pointer and tensor-handle edges, whose consumers own cleanup.
+// Like consume_edge_token, call from an ordered row or completed-step boundary.
+NODUS_HEADLESS_API int32_t nodus_headless_consume_latest_edge_token(
+    NodusHeadlessGraph* g, int32_t edge_idx, void* bytes, size_t capacity,
+    size_t* written);
 // ---- Meta edges: listening groups over edges (table_abi.h "Meta edges listen to their member edges") --------------
 // A meta group is made over canvas edges (the indices nodus_headless_add_edge returns) with a channel group. Every
 // scheduler tick it appends one fixed-size observation record per member edge to its own FIFO (GP_MetaRecordWord); it

@@ -426,11 +426,50 @@ static void test_union_unites_an_independent_subgraph() {
     std::printf("test_union_unites_an_independent_subgraph: OK\n");
 }
 
+#define REQUIRE(x) do{if(!(x)){std::fprintf(stderr,"FAIL line %d: %s\n",__LINE__,#x);std::exit(1);}}while(0)
+
+static void test_latest_edge_token() {
+    auto* graph = nodus_headless_create();
+    REQUIRE(graph);
+    int32_t source, source_row, destination, destination_row;
+    const int32_t edge = build_two_module_graph(graph, &source, &source_row, &destination, &destination_row);
+    const NodusHeadlessFifoConfig fifo{sizeof(uint64_t), 3, 3, -1, 2, 0, 0};
+    REQUIRE(nodus_headless_configure_edge_fifo(graph, edge, &fifo));
+
+    for (uint64_t sample = 1; sample <= 4; ++sample) {
+        NodusHeadlessPublishResult result{};
+        REQUIRE(nodus_headless_publish_edge_token(graph, edge, &sample, sizeof(sample), &result));
+        REQUIRE(result.accepted && result.dropped == (sample == 4));
+    }
+    uint64_t value = 0;
+    size_t written = 0;
+    REQUIRE(nodus_headless_consume_edge_token(graph, edge, &value, sizeof(value), &written));
+    REQUIRE(value == 2 && written == sizeof(value));
+
+    REQUIRE(!nodus_headless_consume_latest_edge_token(graph, edge, &value, sizeof(value)-1, &written));
+    int32_t unread = 0;
+    REQUIRE(nodus_headless_get_edge_unread(graph, edge, &unread) && unread == 2 && written == 0);
+    REQUIRE(nodus_headless_consume_latest_edge_token(graph, edge, &value, sizeof(value), &written));
+    REQUIRE(value == 4 && written == sizeof(value));
+    REQUIRE(!nodus_headless_consume_latest_edge_token(graph, edge, &value, sizeof(value), &written));
+    REQUIRE(value == 4 && written == 0);
+
+    for (uint64_t sample = 5; sample <= 6; ++sample) {
+        NodusHeadlessPublishResult result{};
+        REQUIRE(nodus_headless_publish_edge_token(graph, edge, &sample, sizeof(sample), &result));
+        REQUIRE(result.accepted && !result.dropped);
+    }
+    REQUIRE(nodus_headless_consume_latest_edge_token(graph, edge, &value, sizeof(value), &written));
+    REQUIRE(value == 6 && written == sizeof(value));
+    REQUIRE(nodus_headless_get_edge_unread(graph, edge, &unread) && unread == 0);
+    nodus_headless_destroy(graph);
+    std::printf("test_latest_edge_token: OK\n");
+}
+
 // ---- Contract port: loopback socket transport owned by the canvas ----------
 // The negotiator pair is process-owned (acquired through the ABI; the
 // registry itself lives inside the DLL image). Participants reach it only
 // through the listener the canvas opens and the headless step.
-#define REQUIRE(x) do{if(!(x)){std::fprintf(stderr,"FAIL line %d: %s\n",__LINE__,#x);std::exit(1);}}while(0)
 using namespace nodus::contracts;
 
 static SOCKET contract_connect(uint16_t port) {
@@ -779,6 +818,7 @@ int main() {
     test_quiescence_and_event();
     test_save_load_round_trip();
     test_save_load_persists_ports_and_edge_fifo();
+    test_latest_edge_token();
     test_union_unites_an_independent_subgraph();
     test_overflow_event();
     test_duplicate_module_uuid_is_refused();
