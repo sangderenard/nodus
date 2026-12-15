@@ -254,6 +254,20 @@ def test_request_requires_explicit_extraction_contract(tmp_path):
         compile_row_tool(malformed, compiler=FakeCompiler())
 
 
+def test_llvm_reduction_rejects_a_native_port_dtype_mismatch(tmp_path):
+    compiler = FakeCompiler()
+    emit = compiler.emit_llvm
+
+    def wrong_dtype(*args, **kwargs):
+        artifact = emit(*args, **kwargs)
+        artifact.buffer_element_dtypes = ("float64","i64","i64","float64")
+        return artifact
+
+    compiler.emit_llvm = wrong_dtype
+    with pytest.raises(ProductError, match="backend dtype 'i64' disagrees with column 'right'"):
+        compile_row_tool(request(tmp_path,"llvm"),compiler=compiler)
+
+
 def test_fortran_product_retains_turing_api_descriptor(tmp_path):
     manifest = compile_row_tool(request(tmp_path, "fortran"), compiler=FakeCompiler())
     assert manifest["loadable"] is True

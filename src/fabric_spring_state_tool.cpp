@@ -43,9 +43,16 @@ bool register_fabric_spring(ToolRegistry& registry, TensorStateLibraryTool& libr
         ids.push_back(id);
     }
     // The law: Turing's LLVM product as the existing CPU row, and its GLSL/glslang product as a shader job per device.
-    if (!registry.find("nodus.fabric.dispatch.cpu")) {
-        if (!register_cpu_fabric_dispatcher(registry, library, products.llvm_dll, products.llvm_entry, std::uint64_t(kFabricBatch), 1, kLawProgram)) return undo();
-        ids.push_back("nodus.fabric.dispatch.cpu");
+    constexpr char cpu_law[] = "nodus.fabric.spring.law.cpu";
+    if (!registry.find(cpu_law)) {
+        CpuLawSettings settings;
+        settings.id = cpu_law;
+        settings.dll = products.llvm_dll;
+        settings.entry = products.llvm_entry;
+        settings.batch = kFabricBatch;
+        settings.program_id = kLawProgram;
+        if (!register_cpu_law_row(registry,library,settings)) return undo();
+        ids.push_back(cpu_law);
     }
     GpuShaderJobContract contract;
     contract.id = "nodus.shader.turing.spring_network_step"; contract.program_id = kLawProgram; contract.spirv = products.vulkan_spirv;
@@ -58,7 +65,7 @@ bool register_fabric_spring(ToolRegistry& registry, TensorStateLibraryTool& libr
         for (std::size_t d = 0; d < library.device_count(); d++) ids.push_back(contract.id + ".vulkan." + std::to_string(d));
     }
     const bool gpu = backend.rfind("vulkan.", 0) == 0;
-    const std::string law = gpu ? contract.id + "." + backend : std::string("nodus.fabric.dispatch.cpu");
+    const std::string law = gpu ? contract.id + "." + backend : std::string(cpu_law);
     const auto cpu = TensorStateLibraryTool::ExecutionApi::Cpu;
     const std::string pipeline = "nodus.pipeline.fabric.spring." + backend;
     if (!registry.find(pipeline)) {

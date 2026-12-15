@@ -618,6 +618,12 @@ def _buffer_abi(
         artifact_shape = _normalize_shape(shapes[index]) if shapes else []
         column_name = output_names.get(value_id, input_names.get(value_id))
         column = columns_by_name.get(column_name) if column_name else None
+        dtype = _nodus_dtype(dtypes[index] if dtypes else "float64")
+        if column is not None and dtype != _nodus_dtype(column.dtype):
+            raise ProductError(
+                f"backend dtype {dtype!r} disagrees with column "
+                f"{column.name!r} dtype {column.dtype!r}"
+            )
         shape_sources: list[dict[str, int] | None] = []
         if column is None:
             if any(extent <= 0 for extent in artifact_shape):
@@ -685,7 +691,7 @@ def _buffer_abi(
             "ssa_value_id": value_id,
             "role": role,
             "column": column_name,
-            "dtype": _nodus_dtype(dtypes[index] if dtypes else "float64"),
+            "dtype": dtype,
             "rank": rank,
             "shape": shape,
             "shape_sources": shape_sources,
