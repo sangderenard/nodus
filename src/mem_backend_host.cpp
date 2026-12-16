@@ -2,6 +2,17 @@
 #include "mem_backend.h"
 #include "mem_backend_registry_internal.h"
 #include <cstdlib>
+#include <cstdio>
+
+// Buffer lifetime tracing. Off unless NODUS_MEM_LOG is set: these calls run on row threads
+// for every buffer a row allocates and frees, and an unbuffered stderr write per call is
+// far slower than the allocation it reports.
+static bool mem_log_enabled() {
+    static const bool on = [] { const char* v = std::getenv("NODUS_MEM_LOG"); return v && *v && *v != '0'; }();
+    return on;
+}
+#define MEM_LOG(...) do { if (mem_log_enabled()) std::fprintf(stderr, __VA_ARGS__); } while (0)
+#include <cstdlib>
 #include <cstring>
 #include "spirv_translation.h"
 #include <mutex>
@@ -41,7 +52,7 @@ static int cpu_dispatch_kernel(gp_mem_backend_handle_t backend_h, const nodus::s
     SpirvCompileOptions opts;
     SpirvTranslator translator(opts);
     auto result = translator.translate_kernel_to_spirv(*kernel_ir);
-    std::fprintf(stderr, "[mem_backend] cpu_dispatch_kernel: translated kernel '%s' to SPIR-V (%zu words)\n", kernel_ir->name.c_str(), result.spirv.words.size());
+    MEM_LOG("[mem_backend] cpu_dispatch_kernel: translated kernel '%s' to SPIR-V (%zu words)\n", kernel_ir->name.c_str(), result.spirv.words.size());
     return 1;
 }
 
@@ -518,7 +529,7 @@ static gp_mem_backend_handle_t fs_alloc(gp_mem_backend_handle_t backend_h, size_
     std::lock_guard<std::mutex> lk(g_vt_mu);
     g_handle_vtables[reinterpret_cast<gp_mem_backend_handle_t>(b)] = &g_fs_vtable;
     g_handle_types[reinterpret_cast<gp_mem_backend_handle_t>(b)] = (int)GP_MEM_BACKEND_SHARED_MEM;
-    std::fprintf(stderr, "[mem_backend] fs_alloc: path=%s size=%zu handle=%p\n", b->path.c_str(), b->size, (void*)b);
+    MEM_LOG("[mem_backend] fs_alloc: path=%s size=%zu handle=%p\n", b->path.c_str(), b->size, (void*)b);
     return reinterpret_cast<gp_mem_backend_handle_t>(b);
 }
 
@@ -552,7 +563,7 @@ static void fs_free(gp_mem_backend_handle_t buffer_h) {
     if (!buffer_h) return;
     FileBuffer* b = reinterpret_cast<FileBuffer*>(buffer_h);
     int prev = b->refs.fetch_sub(1);
-    std::fprintf(stderr, "[mem_backend] fs_free: handle=%p prev_refs=%d\n", (void*)b, prev);
+    MEM_LOG("[mem_backend] fs_free: handle=%p prev_refs=%d\n", (void*)b, prev);
     if (prev <= 1) {
         std::lock_guard<std::mutex> lk(g_vt_mu);
         auto it = g_handle_vtables.find(buffer_h);
@@ -560,7 +571,7 @@ static void fs_free(gp_mem_backend_handle_t buffer_h) {
         if (b->f) { std::fclose(b->f); b->f = nullptr; }
         if (!b->path.empty()) { /* keep files for persistence; do not unlink */ }
         if (b->native_path_cstr) std::free(b->native_path_cstr);
-        std::fprintf(stderr, "[mem_backend] fs_free: deleting handle=%p\n", (void*)b);
+        MEM_LOG("[mem_backend] fs_free: deleting handle=%p\n", (void*)b);
         delete b;
     }
 }
@@ -631,7 +642,7 @@ extern "C" gp_mem_backend_handle_t gp_mem_backend_create_filesystem(const char* 
     g_handle_vtables[reinterpret_cast<gp_mem_backend_handle_t>(ctx)] = &g_fs_vtable;
     g_handle_types[reinterpret_cast<gp_mem_backend_handle_t>(ctx)] = (int)GP_MEM_BACKEND_SHARED_MEM;
     g_backend_contexts.insert(reinterpret_cast<gp_mem_backend_handle_t>(ctx));
-    std::fprintf(stderr, "[mem_backend] gp_mem_backend_create_filesystem: ctx=%p base_dir=%s\n", (void*)ctx, ctx->base_dir.c_str());
+    MEM_LOG("[mem_backend] gp_mem_backend_create_filesystem: ctx=%p base_dir=%s\n", (void*)ctx, ctx->base_dir.c_str());
     (void)initial_bytes; // initial is applied per-allocated buffer
     return reinterpret_cast<gp_mem_backend_handle_t>(ctx);
 }
@@ -681,7 +692,7 @@ extern "C" void gp_mem_backend_release(gp_mem_backend_handle_t h) {
     if (is_backend_context) {
         // filesystem backend context
         FsBackendCtx* ctx = reinterpret_cast<FsBackendCtx*>(h);
-        std::fprintf(stderr, "[mem_backend] gp_mem_backend_release: deleting backend ctx=%p base_dir=%s\n", (void*)ctx, ctx->base_dir.c_str());
+        MEM_LOG("[mem_backend] gp_mem_backend_release: deleting backend ctx=%p base_dir=%s\n", (void*)ctx, ctx->base_dir.c_str());
         delete ctx;
         return;
     }
@@ -689,22 +700,22 @@ extern "C" void gp_mem_backend_release(gp_mem_backend_handle_t h) {
         if (registered_vtable && registered_vtable->free) registered_vtable->free(h);
         return;
     }
-    std::fprintf(stderr, "[mem_backend] gp_mem_backend_release: handle=%p type=%d\n", (void*)h, t);
+    MEM_LOG("[mem_backend] gp_mem_backend_release: handle=%p type=%d\n", (void*)h, t);
     if (t == (int)GP_MEM_BACKEND_CPU) {
         CpuBackend* b = reinterpret_cast<CpuBackend*>(h);
         int prev = 0;
         try { prev = b->refs.fetch_sub(1); } catch (...) { return; }
-        std::fprintf(stderr, "[mem_backend] gp_mem_backend_release: CPU handle=%p prev_refs=%d\n", (void*)b, prev);
-        if (prev <= 1) { std::fprintf(stderr, "[mem_backend] gp_mem_backend_release: deleting CPU handle=%p\n", (void*)b); delete b; return; }
+        MEM_LOG("[mem_backend] gp_mem_backend_release: CPU handle=%p prev_refs=%d\n", (void*)b, prev);
+        if (prev <= 1) { MEM_LOG("[mem_backend] gp_mem_backend_release: deleting CPU handle=%p\n", (void*)b); delete b; return; }
         return;
     }
     if (t == (int)GP_MEM_BACKEND_SHARED_MEM) {
         FileBuffer* fb = reinterpret_cast<FileBuffer*>(h);
         int prev = 0;
         try { prev = fb->refs.fetch_sub(1); } catch (...) { return; }
-        std::fprintf(stderr, "[mem_backend] gp_mem_backend_release: FILE handle=%p prev_refs=%d path=%s\n", (void*)fb, prev, fb->path.c_str());
+        MEM_LOG("[mem_backend] gp_mem_backend_release: FILE handle=%p prev_refs=%d path=%s\n", (void*)fb, prev, fb->path.c_str());
         if (prev <= 1) {
-            std::fprintf(stderr, "[mem_backend] gp_mem_backend_release: deleting FILE handle=%p\n", (void*)fb);
+            MEM_LOG("[mem_backend] gp_mem_backend_release: deleting FILE handle=%p\n", (void*)fb);
             delete fb;
         }
         return;
@@ -893,7 +904,7 @@ static gp_mem_backend_handle_t fs_import_buffer_from_path(const std::string &pat
     std::lock_guard<std::mutex> lk(g_vt_mu);
     g_handle_vtables[reinterpret_cast<gp_mem_backend_handle_t>(b)] = &g_fs_vtable;
     g_handle_types[reinterpret_cast<gp_mem_backend_handle_t>(b)] = (int)GP_MEM_BACKEND_SHARED_MEM;
-    std::fprintf(stderr, "[mem_backend] fs_import_buffer_from_path: imported path=%s handle=%p size=%zu\n", b->path.c_str(), (void*)b, b->size);
+    MEM_LOG("[mem_backend] fs_import_buffer_from_path: imported path=%s handle=%p size=%zu\n", b->path.c_str(), (void*)b, b->size);
     return reinterpret_cast<gp_mem_backend_handle_t>(b);
 }
 
@@ -917,7 +928,7 @@ extern "C" int gp_mem_backend_write_manifest(const char* manifest_path, gp_mem_b
         const char* path = reinterpret_cast<const char*>(native);
         size_t sz = gp_mem_backend_size(h);
         out << path << " " << sz << "\n";
-        std::fprintf(stderr, "[mem_backend] gp_mem_backend_write_manifest: entry path=%s size=%zu handle=%p\n", path, sz, (void*)h);
+        MEM_LOG("[mem_backend] gp_mem_backend_write_manifest: entry path=%s size=%zu handle=%p\n", path, sz, (void*)h);
         if (!out) { out.close(); return 0; }
     }
     out.close();
@@ -954,7 +965,7 @@ extern "C" int gp_mem_backend_read_manifest_and_allocate(gp_mem_backend_handle_t
         return 0;
     }
     for (size_t i = 0; i < n; ++i) arr[i] = tmp[i];
-    std::fprintf(stderr, "[mem_backend] gp_mem_backend_read_manifest_and_allocate: allocated arr=%p count=%zu\n", (void*)arr, n);
+    MEM_LOG("[mem_backend] gp_mem_backend_read_manifest_and_allocate: allocated arr=%p count=%zu\n", (void*)arr, n);
     *out_buffers = arr; *out_count = n;
     return 1;
 }
