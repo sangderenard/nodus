@@ -649,6 +649,8 @@ typedef struct NodusHeadlessStepCensus {
     uint64_t calls;
     double dt_sum;
     uint64_t in_rows;
+    uint64_t runtimes_live;   // graph runtimes alive now: each is its own ThreadManager with its own threads
+    uint64_t runtimes_made;   // graph runtimes created since the process started
 } NodusHeadlessStepCensus;
 NODUS_HEADLESS_API void nodus_headless_step_census(NodusHeadlessStepCensus* out);
 

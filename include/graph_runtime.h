@@ -35,6 +35,10 @@
 #include "thread_manager.h"
 #include "tool_api.h"
 
+// Every GraphRuntime is a whole scheduler (its own ThreadManager and threads). Counted process-wide.
+uint64_t nodus_graph_runtimes_live();
+uint64_t nodus_graph_runtimes_made();
+
 class GraphRuntime {
 public:
     GraphRuntime();

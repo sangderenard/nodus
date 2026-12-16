@@ -23,6 +23,7 @@
 #include <atomic>
 #include <cstdlib>
 #include "thread_manager.h"
+#include "graph_runtime.h"
 #include <cstring>
 #include <cctype>
 #include <deque>
@@ -2275,6 +2276,8 @@ extern "C" void nodus_headless_step_census(NodusHeadlessStepCensus* out) {
     out->calls = g_step_calls.load(std::memory_order_relaxed);
     out->dt_sum = g_step_dt.load(std::memory_order_relaxed);
     out->in_rows = g_step_in_rows.load(std::memory_order_relaxed);
+    out->runtimes_live = nodus_graph_runtimes_live();
+    out->runtimes_made = nodus_graph_runtimes_made();
 }
 
 extern "C" int32_t nodus_headless_step(NodusHeadlessGraph* g, double dt) {
