@@ -78,12 +78,22 @@ bool register_machine_rows(const MachineTable& table, std::string* error);
 int32_t add_machine_table(NodusHeadlessGraph* graph, const MachineTable& table, const std::string& label,
                           const std::map<std::string, double>& values, std::string* error);
 
-// A socketed single-chip table has its normal class and settings with an empty chip socket at boot.
+// A socketed single-chip table has its normal class and settings with an empty chip socket at boot. It has no
+// contacts: its fields are its only pins.
 int32_t add_socketed_machine_table(NodusHeadlessGraph* graph, const MachineTable& table,
                                    const std::string& label, std::string* error);
-// Bind the already-adopted product, or clear the socket with an empty receipt. The table object stays in place.
+// The same socket with a machine table's contacts: an Input row per input socket, feed write, the chip when one is
+// fitted, feed read, an Output row per output. Cables go on its contacts (machine_contact) once and stay there as
+// chips are fitted and removed. It runs when every input holds a packet, and puts one packet on every output.
+int32_t add_cabled_machine_socket(NodusHeadlessGraph* graph, const MachineTable& table,
+                                  const std::string& label, std::string* error);
+// Bind the already-adopted product, or clear the socket with an empty receipt. The table object, its contacts and
+// the cables on them stay in place.
 bool bind_machine_socket(NodusHeadlessGraph* graph, int32_t module, const MachineTable& table,
                          const std::string& receipt, std::string* error);
+// The same, by the registered id of the chip's row tool (empty clears the socket).
+bool bind_machine_socket_tool(NodusHeadlessGraph* graph, int32_t module, const MachineTable& table,
+                              const std::string& tool, std::string* error);
 
 // The contact of a socket of the table (an input's or an output's name), or -1.
 int32_t machine_contact(const MachineTable& table, const std::string& socket);
