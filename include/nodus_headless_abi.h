@@ -678,14 +678,12 @@ NODUS_HEADLESS_API int32_t nodus_mesh_row(int32_t op, const uint8_t* in, size_t 
 // what it did, or why not, in `report`.
 NODUS_HEADLESS_API int32_t nodus_mesh_operator(int32_t argc, const char* const* argv, char* report, size_t cap);
 
-// The air: a paired radio's FIFO, addressed by its channel, between any two rows of the process whatever canvas each
-// stands in (owner, 2026-12-16: a cordless tool is one edge to the device it is paired with, not a cable through the
-// rooms). One token is the bytes a row sends (an AbstractTensor handle: its custody moves with it). A channel is
-// made on first use with `slots` places; a full channel refuses. room: free places (slots when it does not exist yet).
-// Rows: nodus.air.transmit / nodus.air.receive (module_library/source/tools/air_*.cpp).
-NODUS_HEADLESS_API int32_t nodus_headless_air_room(const char* channel, int32_t slots);
-NODUS_HEADLESS_API int32_t nodus_headless_air_send(const char* channel, int32_t slots, const void* bytes, size_t len);
-NODUS_HEADLESS_API int32_t nodus_headless_air_receive(const char* channel, void* out, size_t cap, size_t* written);
+// A cable between two canvases, however they are nested: the output contact (from_module, from_contact) of a table in
+// `from` and the input contact (to_module, to_contact) of a table in `to` share one FIFO. Each canvas holds the edge at
+// its own end; neither canvas between them holds anything. Returns 1, or 0.
+NODUS_HEADLESS_API int32_t nodus_headless_join(NodusHeadlessGraph* from, int32_t from_module, int32_t from_contact,
+                                               NodusHeadlessGraph* to, int32_t to_module, int32_t to_contact,
+                                               const NodusHeadlessFifoConfig* config);
 
 #ifdef __cplusplus
 }

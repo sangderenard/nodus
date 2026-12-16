@@ -147,6 +147,10 @@ struct BenchGraph {
     // the bench's own graph and is not listed.
     std::map<std::string, NodusHeadlessGraph*> place;
     std::map<std::string, NodusHeadlessGraph*> standing;
+    // A bench with places: each `port` line's canvas, where the host pushes or pulls it by name.
+    std::map<std::string, NodusHeadlessGraph*> port_graph;
+    struct WantedPort { std::string name, placement; int32_t contact = -1; bool input = true; };
+    std::vector<WantedPort> ports_wanted;
     // The silent packets each edge into a delayed input started with (its frames of delay): the host destroys them
     // when it is done with the bench.
     std::vector<std::uint64_t> primed;
@@ -158,13 +162,11 @@ struct BenchGraph {
 // declare the ports.
 //
 // A bench with places (docs: a place is a canvas; a room is a place) nests them first, each place a canvas held by a
-// canvas row ("nodus.canvas_row", which the host has registered) of its parent. A machine stands in its `at` place. A
-// cable between machines in different places is one edge per canvas it passes through, joined by canvas ports named
-// after the cable, so a packet crosses every boundary on real edges. A radio cable (medium bluetooth, wifi or radio)
-// does not pass through the places: it is an edge into a transmitter row (nodus.air.transmit) beside its source, the
-// air between the pair, and an edge from a receiver row (nodus.air.receive) beside its input. A kind whose table is a chip socket is added as
-// a cabled socket, and a `chip` line fits its chip. In a bench with places only the `port` lines are host ports
-// (named ports of `graph`); a placed machine's socket that nothing reaches is simply not plugged in, and its outputs
+// canvas row ("nodus.canvas_row", which the host has registered) of its parent. A machine stands in its `at` place.
+// A cable between machines in one place is an edge of its canvas; between places it is one FIFO the two canvases
+// share (nodus_headless_join), whatever places lie between: the nesting decides who ticks whom, never where a cable
+// may go. A kind whose table is a chip socket is added as a cabled socket, and a `chip` line fits its chip. In a bench with places only the `port` lines reach the host, as
+// host ports of the canvas their machine stands in (out.port_graph); a placed machine's socket that nothing reaches is simply not plugged in, and its outputs
 // that go nowhere drain into a one-packet port of its own place. A cable into a delayed input starts
 // with that many frames of silence on its edge, so it may close a loop of machines; a loop with no delayed input is
 // refused by the bench's composer before it gets here. A bench with such a seeded cable runs in Free only

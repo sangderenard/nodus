@@ -2549,43 +2549,21 @@ extern "C" int32_t nodus_headless_canvas_mint_drain(NodusHeadlessGraph* g, const
     return mint_edge(g, module, contact, m, mint_row_contact(0, returned.row_port), kReturnedSlots);
 }
 
-namespace {
-struct AirChannel {
-    std::deque<std::vector<uint8_t>> tokens;
-    int32_t slots = 1;
-};
-std::mutex& air_lock() { static std::mutex m; return m; }
-std::unordered_map<std::string, AirChannel>& air() { static std::unordered_map<std::string, AirChannel> a; return a; }
-}  // namespace
-
-extern "C" int32_t nodus_headless_air_room(const char* channel, int32_t slots) {
-    if (!channel || !*channel || slots < 1) return 0;
-    std::lock_guard<std::mutex> lock(air_lock());
-    const auto it = air().find(channel);
-    if (it == air().end()) return slots;
-    return std::max<int32_t>(0, it->second.slots - static_cast<int32_t>(it->second.tokens.size()));
-}
-
-extern "C" int32_t nodus_headless_air_send(const char* channel, int32_t slots, const void* bytes, size_t len) {
-    if (!channel || !*channel || slots < 1 || !bytes || !len) return 0;
-    std::lock_guard<std::mutex> lock(air_lock());
-    auto& c = air().try_emplace(channel).first->second;
-    c.slots = std::max(c.slots, slots);
-    if (static_cast<int32_t>(c.tokens.size()) >= c.slots) return 0;
-    const auto* b = static_cast<const uint8_t*>(bytes);
-    c.tokens.emplace_back(b, b + len);
-    return 1;
-}
-
-extern "C" int32_t nodus_headless_air_receive(const char* channel, void* out, size_t cap, size_t* written) {
-    if (written) *written = 0;
-    if (!channel || !*channel || !out) return 0;
-    std::lock_guard<std::mutex> lock(air_lock());
-    const auto it = air().find(channel);
-    if (it == air().end() || it->second.tokens.empty() || it->second.tokens.front().size() > cap) return 0;
-    auto& t = it->second.tokens.front();
-    std::memcpy(out, t.data(), t.size());
-    if (written) *written = t.size();
-    it->second.tokens.pop_front();
-    return 1;
+extern "C" int32_t nodus_headless_join(NodusHeadlessGraph* from, int32_t from_module, int32_t from_contact,
+                                       NodusHeadlessGraph* to, int32_t to_module, int32_t to_contact,
+                                       const NodusHeadlessFifoConfig* config) {
+    if (!from || !to || !from->table || !to->table || !config || from == to) return 0;
+    const auto end = [&](NodusHeadlessGraph* g, int32_t module, int32_t contact) -> int32_t {
+        const auto key = resolve_row_key(g, module, contact);
+        int32_t edge = -1;
+        if (!gp_table_edge_index_for_key(g->table, key, &edge) || edge < 0) {
+            gp_table_add_edge(g->table, key, key);
+            if (!gp_table_edge_index_for_key(g->table, key, &edge)) edge = -1;
+        }
+        return edge >= 0 && configure_table_edge(g, edge, *config) ? edge : -1;
+    };
+    const int32_t a = end(from, from_module, from_contact);
+    const int32_t b = end(to, to_module, to_contact);
+    if (a < 0 || b < 0 || !gp_table_edge_share(to->table, b, from->table, a)) return 0;
+    return gp_table_edge_subscribe_ex(to->table, b, scalar_reader_key(to_module, to_contact), /*start_at_head=*/1) ? 1 : 0;
 }

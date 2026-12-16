@@ -12,24 +12,6 @@
 #define NODUS_PLUGIN_DESTROY_NAME machine_socket_test_canvas_row_destroy
 #define NODUS_PLUGIN_SOURCE_NAME machine_socket_test_canvas_row_source
 #include "../module_library/source/tools/canvas_row.cpp"
-#undef NODUS_PLUGIN_FACTORY_NAME
-#undef NODUS_PLUGIN_DESTROY_NAME
-#undef NODUS_PLUGIN_SOURCE_NAME
-#define NODUS_PLUGIN_FACTORY_NAME machine_socket_test_air_tx_create
-#define NODUS_PLUGIN_DESTROY_NAME machine_socket_test_air_tx_destroy
-#define NODUS_PLUGIN_SOURCE_NAME machine_socket_test_air_tx_source
-namespace air_tx {
-#include "../module_library/source/tools/air_transmit.cpp"
-}
-#undef NODUS_PLUGIN_FACTORY_NAME
-#undef NODUS_PLUGIN_DESTROY_NAME
-#undef NODUS_PLUGIN_SOURCE_NAME
-#define NODUS_PLUGIN_FACTORY_NAME machine_socket_test_air_rx_create
-#define NODUS_PLUGIN_DESTROY_NAME machine_socket_test_air_rx_destroy
-#define NODUS_PLUGIN_SOURCE_NAME machine_socket_test_air_rx_source
-namespace air_rx {
-#include "../module_library/source/tools/air_receive.cpp"
-}
 
 #include <array>
 #include <cstdio>
@@ -145,7 +127,7 @@ int main() {
     sent.clear();
 
     // Places: the shed is a place in the yard, the lab another place of the house. The tool in the shed adds a and b;
-    // its sum crosses out of the shed and the yard into the lab, where the relay adds c. Every crossing is an edge.
+    // its sum goes to the lab, where the relay adds c: one FIFO from the tool to the relay, none through the yard.
     CHECK(tool_registry_global().register_tool({nodus::canvas_row::kCanvasRowToolId, "Canvas row", ToolCaps::None, {}, [] {
         return ToolRegistry::Factory::result_type(new nodus::canvas_row::CanvasRow, [](ITool* tool) { delete tool; });
     }}));
@@ -168,12 +150,15 @@ int main() {
     CHECK(made);
     if (!made) std::fprintf(stderr, "%s\n", why.c_str());
     CHECK(built.place.size() == 3 && built.standing.size() == 2);
+    // Nothing crosses a wall: no place holds a port; each cable is one FIFO shared by its two ends' canvases.
+    for (const auto& [id, canvas] : built.place) CHECK(nodus_headless_canvas_port_count(canvas) <= 0);
     const auto give = [&](const char* port, double v) {
         const std::uint64_t shape[1] = {1};
         const auto h = nodus_tensor_create(NODUS_DTYPE_F64, 1, shape);
         nodus_tensor_write(h, 0, &v, sizeof(v));
         sent.push_back(h);
-        return nodus_headless_canvas_port_publish(house, port, &h, sizeof(h)) != 0;
+        NodusHeadlessPublishResult r{};
+        return nodus_headless_push_token_ex(built.port_graph.at(port), port, &h, sizeof(h), &r) && r.accepted;
     };
     std::vector<double> totals;
     if (made) {
@@ -184,7 +169,7 @@ int main() {
             for (;;) {
                 std::uint64_t h = 0;
                 std::size_t n = 0;
-                if (!nodus_headless_canvas_port_consume(house, "total", &h, sizeof(h), &n) || n != sizeof(h)) break;
+                if (!nodus_headless_pull_token(built.port_graph.at("total"), "total", &h, sizeof(h), &n) || n != sizeof(h)) break;
                 double v = 0;
                 if (nodus_tensor_read(h, 0, &v, sizeof(v)) == sizeof(v)) totals.push_back(v);
                 nodus_tensor_destroy(h);
@@ -192,46 +177,7 @@ int main() {
         }
     }
     CHECK(totals.size() == 2 && totals[0] == 9. && totals[1] == 60.);
-    std::printf("places: %zu totals through shed > yard > house > lab\n", totals.size());
-    nodus_headless_destroy(house);
-    house = nullptr;
-
-    // The same bench with the tool's sum sent by Bluetooth: no port is declared on the shed, the yard or the lab; the
-    // pair is an edge into the transmitter, the air, and an edge out of the receiver.
-    CHECK(tool_registry_global().register_tool({"nodus.air.transmit", "Air transmit", ToolCaps::None, {}, [] {
-        return ToolRegistry::Factory::result_type(air_tx::machine_socket_test_air_tx_create(), [](ITool* t) { delete t; });
-    }}));
-    CHECK(tool_registry_global().register_tool({"nodus.air.receive", "Air receive", ToolCaps::None, {}, [] {
-        return ToolRegistry::Factory::result_type(air_rx::machine_socket_test_air_rx_create(), [](ITool* t) { delete t; });
-    }}));
-    bench.identity = "radio";
-    bench.cables[0].medium = "bluetooth";
-    house = nodus_headless_create();
-    CHECK(house && nodus_headless_set_scheduler_mode(house, 1));
-    nodus::machine::BenchGraph paired;
-    const bool radio = nodus::machine::add_machine_bench(house, bench, -1, 8, paired, &why);
-    CHECK(radio);
-    if (!radio) std::fprintf(stderr, "%s\n", why.c_str());
-    CHECK(nodus_headless_canvas_port_count(paired.place["shed"]) == 2);   // a and b come in; the sum goes by air
-    CHECK(nodus_headless_canvas_port_count(paired.place["lab"]) == 2);    // c in, total out
-    totals.clear();
-    if (radio) {
-        CHECK(give("a", 1) && give("b", 2) && give("c", 3));
-        CHECK(give("a", 100) && give("b", 200) && give("c", 300));
-        for (int tick = 0; tick < 64 && totals.size() < 2; ++tick) {
-            CHECK(nodus_headless_step(house, 1. / 60.));
-            for (;;) {
-                std::uint64_t h = 0;
-                std::size_t n = 0;
-                if (!nodus_headless_canvas_port_consume(house, "total", &h, sizeof(h), &n) || n != sizeof(h)) break;
-                double v = 0;
-                if (nodus_tensor_read(h, 0, &v, sizeof(v)) == sizeof(v)) totals.push_back(v);
-                nodus_tensor_destroy(h);
-            }
-        }
-    }
-    CHECK(totals.size() == 2 && totals[0] == 6. && totals[1] == 600.);
-    std::printf("radio: %zu totals over the paired air\n", totals.size());
+    std::printf("places: %zu totals from the shed to the lab on one FIFO\n", totals.size());
     for (const auto h : sent) nodus_tensor_destroy(h);
     nodus_headless_destroy(house);
     std::printf("%s\n", failures ? "machine_socket_test: FAILED" : "machine_socket_test: ok");

@@ -760,53 +760,17 @@ static bool add_placed_bench(NodusHeadlessGraph* graph, const MachineBench& benc
     };
     std::map<std::string, std::vector<Edge>> edges;   // by place
     const NodusHeadlessFifoConfig tensor{8, slots, 0, nodus_headless_abstract_tensor_type_id(), 2, 16, 0};
-    // A port of a place's canvas: its root contact, and the row port its canvas row will give it (row 0 of the holder).
-    std::map<std::string, int32_t> row_ports;   // place -> ports declared so far, hook ports aside
-    const auto declare = [&](const std::string& place, const std::string& name, bool into,
-                             int32_t& contact, int32_t& row_contact) {
-        Canvas& c = canvases.at(place);
-        contact = nodus_headless_declare_canvas_port(c.graph, name.c_str(), into ? 1 : 0, 1);
-        const int32_t index = row_ports[place]++;
-        row_contact = GP_CANVAS_ROW_PORT_CONTACT_BASE + index;
-        if (contact < 0) return refuse(error, "the place " + place + ": the port " + name);
-        if (index >= GP_CANVAS_ROW_PORT_STRIDE - 1)
-            return refuse(error, "the place " + place + ": more than " + std::to_string(GP_CANVAS_ROW_PORT_STRIDE - 1) +
-                                     " cables cross its walls");
-        return true;
-    };
     struct End { std::string place; int32_t module = -1, contact = -1; };
-    // One route from a source to a sink through the places between: up out of the source's place to the place the two
-    // share, then down into the sink's. Each boundary a pair of canvas ports named `name`.
+    // One cable: an edge when both ends stand in one canvas, else one FIFO the two canvases share (nodus_headless_join),
+    // whatever places lie between them. Joins are made once every canvas's edges are drawn.
+    struct Join { End from, to; NodusHeadlessFifoConfig fifo{}; int delay = 0; std::uint64_t frame = 0; std::string what; };
+    std::vector<Join> joins;
     const auto route = [&](End from, const End& to, const NodusHeadlessFifoConfig& fifo, int delay,
-                           std::uint64_t frame, const std::string& name, const std::string& what) {
-        std::vector<std::string> up_chain, down_chain;
-        for (std::string p = from.place; !p.empty(); p = canvases.at(p).parent) up_chain.push_back(p);
-        for (std::string p = to.place; !p.empty(); p = canvases.at(p).parent) down_chain.push_back(p);
-        std::string shared;
-        for (const auto& p : up_chain)
-            if (std::find(down_chain.begin(), down_chain.end(), p) != down_chain.end()) { shared = p; break; }
-        for (const auto& p : up_chain) {
-            if (p == shared) break;
-            int32_t contact = -1, row = -1;
-            if (!declare(p, name, false, contact, row)) return false;
-            const Canvas& c = canvases.at(p);
-            edges[p].push_back({{from.module, from.contact, nodus_headless_canvas_root_module(c.graph), contact}, fifo, 0, 0,
-                                what});
-            from = {c.parent, c.holder, row};
-        }
-        std::vector<std::string> into;
-        for (const auto& p : down_chain) {
-            if (p == shared) break;
-            into.push_back(p);
-        }
-        for (auto it = into.rbegin(); it != into.rend(); ++it) {
-            int32_t contact = -1, row = -1;
-            if (!declare(*it, name, true, contact, row)) return false;
-            const Canvas& c = canvases.at(*it);
-            edges[c.parent].push_back({{from.module, from.contact, c.holder, row}, fifo, 0, 0, what});
-            from = {*it, nodus_headless_canvas_root_module(c.graph), contact};
-        }
-        edges[to.place].push_back({{from.module, from.contact, to.module, to.contact}, fifo, delay, frame, what});
+                           std::uint64_t frame, const std::string&, const std::string& what) {
+        if (from.place == to.place)
+            edges[to.place].push_back({{from.module, from.contact, to.module, to.contact}, fifo, delay, frame, what});
+        else
+            joins.push_back({from, to, fifo, delay, frame, what});
         return true;
     };
 
@@ -827,44 +791,13 @@ static bool add_placed_bench(NodusHeadlessGraph* graph, const MachineBench& benc
         const auto late = b->delayed.find(c.to_socket);
         const std::string what = c.from + "/" + c.from_socket + " > " + c.to + "/" + c.to_socket +
                                  (c.medium.empty() ? "" : " (" + c.medium + ")");
-        if (c.medium == "bluetooth" || c.medium == "wifi" || c.medium == "radio") {
-            // A paired radio: one edge from the source into its transmitter, the air between the pair, one edge from
-            // the receiver into the input. It does not pass through the places between: they hold nothing of it.
-            const std::string channel = bench.identity + "/" + c.from + "/" + c.from_socket;
-            const auto radio = [&](const std::string& place, const char* tool, const std::string& label) {
-                NodusHeadlessGraph* g = canvases.at(place).graph;
-                GP_CanvasModuleDesc desc{};
-                desc.w = 160;
-                desc.h = 80;
-                std::snprintf(desc.label, sizeof(desc.label), "%s", label.c_str());
-                const int32_t t = nodus_headless_add_module(g, &desc);
-                const int32_t row = t < 0 ? -1 : nodus_headless_bind_plugin_tool(g, t, tool);
-                MemoryOutputArchive state;
-                const std::uint32_t magic = 0x5249414Eu, size = static_cast<std::uint32_t>(channel.size());
-                const std::int32_t places = fifo.slots;
-                if (row != 0 || channel.size() > 255 || !state.write(&magic, 4) || !state.write(&places, 4) ||
-                    !state.write(&size, 4) || !state.write(channel.data(), size) ||
-                    !nodus_headless_set_row_state(g, t, row, state.bytes.data(), state.bytes.size()))
-                    return -1;
-                if (exec_mode >= 0) nodus_headless_set_module_exec_mode(g, t, exec_mode);
-                return t;
-            };
-            const int32_t tx = radio(place_of(c.from), "nodus.air.transmit", c.from + "/" + c.from_socket + " tx");
-            const int32_t rx = radio(place_of(c.to), "nodus.air.receive", c.to + "/" + c.to_socket + " rx");
-            if (tx < 0 || rx < 0) return refuse(error, "the radio of " + what + " (are nodus.air.* registered?)");
-            edges[place_of(c.from)].push_back({{out.module.at(c.from), ac, tx, GP_CANVAS_ROW_PORT_CONTACT_BASE}, fifo,
-                                               0, 0, what});
-            edges[place_of(c.to)].push_back({{rx, GP_CANVAS_ROW_PORT_CONTACT_BASE, out.module.at(c.to), bc}, fifo,
-                                             late == b->delayed.end() ? 0 : late->second, b->frame, what});
-            leaves[{c.from, c.from_socket}] = true;
-            continue;
-        }
         if (!route({place_of(c.from), out.module.at(c.from), ac}, {place_of(c.to), out.module.at(c.to), bc}, fifo,
                    late == b->delayed.end() ? 0 : late->second, b->frame, "w" + std::to_string(wire++), what))
             return false;
         leaves[{c.from, c.from_socket}] = true;
     }
-    // The bench's own ports: canvas ports of `graph`, reached through every place between.
+    // The bench's own ports: host ports on the canvas their machine stands in (nodus_headless_push_token_ex /
+    // pull_token on out.port_graph[name]); they pass through no place.
     for (const auto& p : bench.ports) {
         const MachineTable* k = kind_of(p.placement);
         if (!k) return refuse(error, "the port " + p.name + " of an unknown machine " + p.placement);
@@ -872,14 +805,7 @@ static bool add_placed_bench(NodusHeadlessGraph* graph, const MachineBench& benc
         if (contact < 0 || p.input != (contact < static_cast<int32_t>(k->inputs.size())))
             return refuse(error, "the port " + p.name + ": " + p.placement + " has no such " +
                                      (p.input ? "input " : "output ") + p.socket);
-        const int32_t top = nodus_headless_declare_canvas_port(graph, p.name.c_str(), p.input ? 1 : 0, 1);
-        if (top < 0) return refuse(error, "the port " + p.name);
-        const End machine{place_of(p.placement), out.module.at(p.placement), contact};
-        const End outside{"", nodus_headless_canvas_root_module(graph), top};
-        if (!(p.input ? route(outside, machine, tensor, 0, 0, p.name, "port " + p.name)
-                      : route(machine, outside, tensor, 0, 0, p.name, "port " + p.name)))
-            return false;
-        (p.input ? out.inputs : out.outputs).push_back(p.name);
+        out.ports_wanted.push_back({p.name, p.placement, contact, p.input});
         if (!p.input) leaves[{p.placement, p.socket}] = true;
     }
 
@@ -912,6 +838,22 @@ static bool add_placed_bench(NodusHeadlessGraph* graph, const MachineBench& benc
                 out.primed.push_back(h);
             }
         }
+    }
+    for (const auto& w : out.ports_wanted) {
+        NodusHeadlessGraph* g = canvases.at(place_of(w.placement)).graph;
+        if (!(w.input ? nodus_headless_declare_input_port_ex(g, w.name.c_str(), out.module.at(w.placement), w.contact, &tensor)
+                      : nodus_headless_declare_output_port_ex(g, w.name.c_str(), out.module.at(w.placement), w.contact,
+                                                              &tensor, 1)))
+            return refuse(error, "the port " + w.name);
+        out.port_graph[w.name] = g;
+        (w.input ? out.inputs : out.outputs).push_back(w.name);
+    }
+    for (const auto& j : joins) {
+        if (j.delay > 0) return refuse(error, "the delayed cable " + j.what + " joins two places: not yet supported");
+        if (!nodus_headless_join(canvases.at(j.from.place).graph, j.from.module, j.from.contact,
+                                 canvases.at(j.to.place).graph, j.to.module, j.to.contact, &j.fifo))
+            return refuse(error, "the cable " + j.what + ": joining " + (j.from.place.empty() ? "the bench" : j.from.place) +
+                                     " to " + (j.to.place.empty() ? "the bench" : j.to.place));
     }
     // An output that goes nowhere still needs somewhere to put its packet: a one-packet port of its own canvas that
     // keeps only the newest, so the table never waits on it.

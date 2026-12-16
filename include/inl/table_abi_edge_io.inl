@@ -676,6 +676,16 @@ int32_t gp_table_edge_get_tensor_spec(GP_TableContext* ctx, int32_t edge_idx, GP
     return 1;
 }
 
+int32_t gp_table_edge_share(GP_TableContext* ctx, int32_t edge_idx, GP_TableContext* from, int32_t from_edge) {
+    if (!ctx || !from) return 0;
+    ensure_edge_fifos(ctx);
+    ensure_edge_fifos(from);
+    if (edge_idx < 0 || edge_idx >= static_cast<int32_t>(ctx->edge_fifos.size()) || from_edge < 0 ||
+        from_edge >= static_cast<int32_t>(from->edge_fifos.size())) return 0;
+    ctx->edge_fifos.share(static_cast<size_t>(edge_idx), from->edge_fifos.held(static_cast<size_t>(from_edge)));
+    return 1;
+}
+
 int32_t gp_table_edge_subscribe(GP_TableContext* ctx, int32_t edge_idx, unsigned long long subscriber_key) {
     if (!ctx) return 0;
     return gp_table_edge_subscribe_ex(ctx, edge_idx, subscriber_key, /*start_at_head=*/1);

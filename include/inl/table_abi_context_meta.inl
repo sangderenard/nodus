@@ -1,5 +1,6 @@
 // Stateful context ----------------------------------------------------------
 #include "console_logger.h"
+#include "edge_fifo_array.h"
 #ifndef printf
 #define printf(...) CONSOLE_PRINTF(__VA_ARGS__)
 #endif
@@ -29,7 +30,7 @@ struct GP_TableContext {
     std::unordered_map<uint64_t, float> led_glow_strength;
     std::unordered_map<uint64_t, float> led_flow_glow_strength;
     std::vector<std::pair<uint64_t,uint64_t>> edges;
-    std::vector<EdgeTensorFifo> edge_fifos; // companion FIFO per rope edge
+    EdgeFifoArray edge_fifos; // companion FIFO per rope edge, held by reference (include/edge_fifo_array.h)
     std::vector<uint64_t> edge_last_write_seq;
     std::vector<float> edge_flow_phase;
     std::vector<GP_TableEdgeBatchMetadata> edge_batch_metadata;

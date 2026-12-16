@@ -473,6 +473,9 @@ int32_t gp_table_edge_subscribe(GP_TableContext* ctx, int32_t edge_idx, unsigned
 // begins at the current write head (new samples only). If zero, it begins at the
 // earliest sample still addressable within the ring capacity (best-effort).
 int32_t gp_table_edge_subscribe_ex(GP_TableContext* ctx, int32_t edge_idx, unsigned long long subscriber_key, int32_t start_at_head);
+// Edge `edge_idx` of `ctx` holds the very FIFO of edge `from_edge` of `from` (another table, in any canvas): one ring,
+// written at one end and read at the other. Returns 1, or 0 on a bad index.
+int32_t gp_table_edge_share(GP_TableContext* ctx, int32_t edge_idx, GP_TableContext* from, int32_t from_edge);
 int32_t gp_table_edge_unsubscribe(GP_TableContext* ctx, int32_t edge_idx, unsigned long long subscriber_key);
 // Typed byte-oriented FIFO APIs. Samples are passed as raw bytes and lengths
 // are in bytes. Callers must ensure the provided byte length matches the
