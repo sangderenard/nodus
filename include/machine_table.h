@@ -160,7 +160,9 @@ struct BenchGraph {
 // A bench with places (docs: a place is a canvas; a room is a place) nests them first, each place a canvas held by a
 // canvas row ("nodus.canvas_row", which the host has registered) of its parent. A machine stands in its `at` place. A
 // cable between machines in different places is one edge per canvas it passes through, joined by canvas ports named
-// after the cable, so a packet crosses every boundary on real edges. A kind whose table is a chip socket is added as
+// after the cable, so a packet crosses every boundary on real edges. A radio cable (medium bluetooth, wifi or radio)
+// does not pass through the places: it is an edge into a transmitter row (nodus.air.transmit) beside its source, the
+// air between the pair, and an edge from a receiver row (nodus.air.receive) beside its input. A kind whose table is a chip socket is added as
 // a cabled socket, and a `chip` line fits its chip. In a bench with places only the `port` lines are host ports
 // (named ports of `graph`); a placed machine's socket that nothing reaches is simply not plugged in, and its outputs
 // that go nowhere drain into a one-packet port of its own place. A cable into a delayed input starts

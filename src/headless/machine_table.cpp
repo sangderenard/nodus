@@ -827,6 +827,38 @@ static bool add_placed_bench(NodusHeadlessGraph* graph, const MachineBench& benc
         const auto late = b->delayed.find(c.to_socket);
         const std::string what = c.from + "/" + c.from_socket + " > " + c.to + "/" + c.to_socket +
                                  (c.medium.empty() ? "" : " (" + c.medium + ")");
+        if (c.medium == "bluetooth" || c.medium == "wifi" || c.medium == "radio") {
+            // A paired radio: one edge from the source into its transmitter, the air between the pair, one edge from
+            // the receiver into the input. It does not pass through the places between: they hold nothing of it.
+            const std::string channel = bench.identity + "/" + c.from + "/" + c.from_socket;
+            const auto radio = [&](const std::string& place, const char* tool, const std::string& label) {
+                NodusHeadlessGraph* g = canvases.at(place).graph;
+                GP_CanvasModuleDesc desc{};
+                desc.w = 160;
+                desc.h = 80;
+                std::snprintf(desc.label, sizeof(desc.label), "%s", label.c_str());
+                const int32_t t = nodus_headless_add_module(g, &desc);
+                const int32_t row = t < 0 ? -1 : nodus_headless_bind_plugin_tool(g, t, tool);
+                MemoryOutputArchive state;
+                const std::uint32_t magic = 0x5249414Eu, size = static_cast<std::uint32_t>(channel.size());
+                const std::int32_t places = fifo.slots;
+                if (row != 0 || channel.size() > 255 || !state.write(&magic, 4) || !state.write(&places, 4) ||
+                    !state.write(&size, 4) || !state.write(channel.data(), size) ||
+                    !nodus_headless_set_row_state(g, t, row, state.bytes.data(), state.bytes.size()))
+                    return -1;
+                if (exec_mode >= 0) nodus_headless_set_module_exec_mode(g, t, exec_mode);
+                return t;
+            };
+            const int32_t tx = radio(place_of(c.from), "nodus.air.transmit", c.from + "/" + c.from_socket + " tx");
+            const int32_t rx = radio(place_of(c.to), "nodus.air.receive", c.to + "/" + c.to_socket + " rx");
+            if (tx < 0 || rx < 0) return refuse(error, "the radio of " + what + " (are nodus.air.* registered?)");
+            edges[place_of(c.from)].push_back({{out.module.at(c.from), ac, tx, GP_CANVAS_ROW_PORT_CONTACT_BASE}, fifo,
+                                               0, 0, what});
+            edges[place_of(c.to)].push_back({{rx, GP_CANVAS_ROW_PORT_CONTACT_BASE, out.module.at(c.to), bc}, fifo,
+                                             late == b->delayed.end() ? 0 : late->second, b->frame, what});
+            leaves[{c.from, c.from_socket}] = true;
+            continue;
+        }
         if (!route({place_of(c.from), out.module.at(c.from), ac}, {place_of(c.to), out.module.at(c.to), bc}, fifo,
                    late == b->delayed.end() ? 0 : late->second, b->frame, "w" + std::to_string(wire++), what))
             return false;
