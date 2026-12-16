@@ -506,17 +506,59 @@ bool read_machine_bench(const std::string& path, MachineBench& b, std::string* e
         } else if (key == "cable") {
             MachineBench::Cable c;
             if (!(s >> c.from >> c.from_socket >> c.to >> c.to_socket)) return refuse(error, path + ": " + line);
-            // [slots <n> keep <k>]: the cable's edge contract
+            // [slots <n> keep <k>]: the cable's edge contract; [medium <word>]: what carries it
             for (std::string word; s >> word;) {
+                if (word == "medium") {
+                    if (!(s >> c.medium)) return refuse(error, path + ": " + line);
+                    continue;
+                }
                 int32_t v = -1;
                 if (!(s >> v) || v < 0 || (word != "slots" && word != "keep")) return refuse(error, path + ": " + line);
                 (word == "slots" ? c.slots : c.keep) = v;
             }
             if (c.keep > 0 && c.slots > 0 && c.keep > c.slots) return refuse(error, path + ": keep above slots: " + line);
             b.cables.push_back(std::move(c));
+        } else if (key == "place") {
+            MachineBench::Place p;
+            if (!(s >> p.id)) return refuse(error, path + ": " + line);
+            s >> p.parent;
+            b.places.push_back(std::move(p));
+        } else if (key == "at") {
+            std::string placement, place;
+            if (!(s >> placement >> place)) return refuse(error, path + ": " + line);
+            b.at[placement] = place;
+        } else if (key == "chip") {
+            std::string placement, chip;
+            if (!(s >> placement) || !std::getline(s >> std::ws, chip) || chip.empty())
+                return refuse(error, path + ": " + line);
+            if (chip.starts_with("./"))
+                chip = (std::filesystem::absolute(path).parent_path() / chip).lexically_normal().string();
+            b.chips[placement] = chip;
+        } else if (key == "port") {
+            MachineBench::Port p;
+            std::string direction;
+            if (!(s >> direction >> p.name >> p.placement >> p.socket) || (direction != "in" && direction != "out"))
+                return refuse(error, path + ": " + line);
+            p.input = direction == "in";
+            b.ports.push_back(std::move(p));
         }
     }
     if (!b.frame || b.machines.empty()) return refuse(error, path + ": incomplete machine bench");
+    // Every place's parent is a place named before it, so the places nest in the order they are written.
+    for (std::size_t k = 0; k < b.places.size(); ++k) {
+        const auto& p = b.places[k];
+        const auto named = [&](const std::string& id) {
+            return std::find_if(b.places.begin(), b.places.begin() + static_cast<std::ptrdiff_t>(k),
+                                [&](const MachineBench::Place& q) { return q.id == id; }) !=
+                   b.places.begin() + static_cast<std::ptrdiff_t>(k);
+        };
+        if (named(p.id)) return refuse(error, path + ": the place " + p.id + " is named twice");
+        if (!p.parent.empty() && !named(p.parent))
+            return refuse(error, path + ": the place " + p.id + " is in " + p.parent + ", which is not a place before it");
+    }
+    for (const auto& [placement, place] : b.at)
+        if (std::none_of(b.places.begin(), b.places.end(), [&](const MachineBench::Place& p) { return p.id == place; }))
+            return refuse(error, path + ": " + placement + " stands in " + place + ", which is not a place");
     for (const auto& m : b.machines) {
         if (b.kinds.count(m.kind)) continue;
         MachineTable t;
@@ -527,8 +569,16 @@ bool read_machine_bench(const std::string& path, MachineBench& b, std::string* e
     return true;
 }
 
+static bool add_placed_bench(NodusHeadlessGraph* graph, const MachineBench& bench, int32_t exec_mode, int32_t slots,
+                             BenchGraph& out, std::string* error);
+
+static bool socket_kind(const MachineTable& table) {
+    return table.stages.size() == 1 && table.stages.front().socketed;
+}
+
 bool add_machine_bench(NodusHeadlessGraph* graph, const MachineBench& bench, int32_t exec_mode, int32_t slots,
                        BenchGraph& out, std::string* error) {
+    if (!bench.places.empty()) return add_placed_bench(graph, bench, exec_mode, slots, out, error);
     // A seeded bench runs in Free only: a scheduled mode subscribes Input at the newest packet, so the silence a cable
     // into a delayed input starts with would be skipped and the loop it closes would starve. Refused before the graph
     // changes (docs/INDEPENDENT_TABLE_MODE.md; turing docs/MACHINE_PRODUCT_CONTRACT.md).
@@ -624,7 +674,234 @@ bool add_machine_bench(NodusHeadlessGraph* graph, const MachineBench& bench, int
     return true;
 }
 
+// A bench with places. Each place is a canvas held by a canvas row of its parent's canvas; each machine is a table in
+// its place's canvas; a cable is an edge in every canvas it passes through, joined at canvas ports.
+static bool add_placed_bench(NodusHeadlessGraph* graph, const MachineBench& bench, int32_t exec_mode, int32_t slots,
+                             BenchGraph& out, std::string* error) {
+    struct Canvas {
+        NodusHeadlessGraph* graph = nullptr;
+        std::string parent;       // the place holding it; "" the bench's own graph
+        int32_t holder = -1;      // its canvas row's table in the parent's canvas
+        int depth = 0;
+    };
+    std::map<std::string, Canvas> canvases;   // "" is the bench's own graph
+    canvases[""] = {graph, "", -1, 0};
+    for (const auto& p : bench.places) {
+        Canvas& up = canvases.at(p.parent);
+        GP_CanvasModuleDesc desc{};
+        desc.w = 420;
+        desc.h = 320;
+        std::snprintf(desc.label, sizeof(desc.label), "%s", p.id.c_str());
+        const int32_t holder = nodus_headless_add_module(up.graph, &desc);
+        const int32_t row = holder < 0 ? -1 : nodus_headless_bind_plugin_tool(up.graph, holder, "nodus.canvas_row");
+        // The canvas row's saved state: NCR1 v1, then an empty canvas file.
+        static constexpr char empty[] = "CANVAS V4\n1280 720 48\nOFFSET 0 0\n";
+        MemoryOutputArchive state;
+        const std::uint32_t head[2] = {0x3152434E, 1};
+        const std::uint64_t bytes = sizeof(empty) - 1;
+        if (row != 0 || !state.write(head, sizeof(head)) || !state.write(&bytes, sizeof(bytes)) ||
+            !state.write(empty, bytes) ||
+            !nodus_headless_set_row_state(up.graph, holder, row, state.bytes.data(), state.bytes.size()))
+            return refuse(error, "the place " + p.id + ": its canvas row (is nodus.canvas_row registered?)");
+        auto* child = nodus_headless_row_canvas(up.graph, holder, row);
+        if (!child) return refuse(error, "the place " + p.id + ": no canvas");
+        canvases[p.id] = {child, p.parent, holder, up.depth + 1};
+        out.place[p.id] = child;
+    }
+    const auto place_of = [&](const std::string& placement) {
+        const auto it = bench.at.find(placement);
+        return it == bench.at.end() ? std::string() : it->second;
+    };
+    const auto kind_of = [&](const std::string& placement) -> const MachineTable* {
+        for (const auto& m : bench.machines)
+            if (m.placement == placement) return &bench.kinds.at(m.kind);
+        return nullptr;
+    };
+    for (const auto& [kind, table] : bench.kinds)
+        if (!socket_kind(table) && !register_machine_rows(table, error)) return false;
+    for (const auto& m : bench.machines) {
+        const MachineTable& table = bench.kinds.at(m.kind);
+        Canvas& c = canvases.at(place_of(m.placement));
+        int32_t t = -1;
+        if (socket_kind(table)) {
+            t = add_cabled_machine_socket(c.graph, table, m.placement, error);
+            if (t < 0) return false;
+            write_values(c.graph, t, table, m.values);
+            const auto chip = bench.chips.find(m.placement);
+            if (chip != bench.chips.end()) {
+                const bool receipt = chip->second.find('/') != std::string::npos ||
+                                     chip->second.find('\\') != std::string::npos;
+                if (!(receipt ? bind_machine_socket(c.graph, t, table, chip->second, error)
+                              : bind_machine_socket_tool(c.graph, t, table, chip->second, error)))
+                    return false;
+            }
+        } else {
+            t = add_machine_table(c.graph, table, m.placement, m.values, error);
+            if (t < 0) return false;
+        }
+        if (exec_mode >= 0 && !nodus_headless_set_module_exec_mode(c.graph, t, exec_mode))
+            return refuse(error, m.placement + ": exec mode");
+        out.module[m.placement] = t;
+        if (c.graph != graph) out.standing[m.placement] = c.graph;
+    }
+    for (const auto& [placement, chip] : bench.chips) {
+        const MachineTable* k = kind_of(placement);
+        if (!k || !socket_kind(*k)) return refuse(error, "a chip for " + placement + ", which has no chip socket");
+    }
+
+    // The edges, gathered per canvas, then made deepest canvas first: a canvas row takes up the ports of its canvas
+    // once the edges inside it are there, and only then are its row ports drawn in its parent.
+    struct Edge {
+        GP_CanvasEdgeDesc desc{};
+        NodusHeadlessFifoConfig fifo{};
+        int delay = 0;
+        std::uint64_t frame = 0;
+        std::string what;
+    };
+    std::map<std::string, std::vector<Edge>> edges;   // by place
+    const NodusHeadlessFifoConfig tensor{8, slots, 0, nodus_headless_abstract_tensor_type_id(), 2, 16, 0};
+    // A port of a place's canvas: its root contact, and the row port its canvas row will give it (row 0 of the holder).
+    std::map<std::string, int32_t> row_ports;   // place -> ports declared so far, hook ports aside
+    const auto declare = [&](const std::string& place, const std::string& name, bool into,
+                             int32_t& contact, int32_t& row_contact) {
+        Canvas& c = canvases.at(place);
+        contact = nodus_headless_declare_canvas_port(c.graph, name.c_str(), into ? 1 : 0, 1);
+        const int32_t index = row_ports[place]++;
+        row_contact = GP_CANVAS_ROW_PORT_CONTACT_BASE + index;
+        if (contact < 0) return refuse(error, "the place " + place + ": the port " + name);
+        if (index >= GP_CANVAS_ROW_PORT_STRIDE - 1)
+            return refuse(error, "the place " + place + ": more than " + std::to_string(GP_CANVAS_ROW_PORT_STRIDE - 1) +
+                                     " cables cross its walls");
+        return true;
+    };
+    struct End { std::string place; int32_t module = -1, contact = -1; };
+    // One route from a source to a sink through the places between: up out of the source's place to the place the two
+    // share, then down into the sink's. Each boundary a pair of canvas ports named `name`.
+    const auto route = [&](End from, const End& to, const NodusHeadlessFifoConfig& fifo, int delay,
+                           std::uint64_t frame, const std::string& name, const std::string& what) {
+        std::vector<std::string> up_chain, down_chain;
+        for (std::string p = from.place; !p.empty(); p = canvases.at(p).parent) up_chain.push_back(p);
+        for (std::string p = to.place; !p.empty(); p = canvases.at(p).parent) down_chain.push_back(p);
+        std::string shared;
+        for (const auto& p : up_chain)
+            if (std::find(down_chain.begin(), down_chain.end(), p) != down_chain.end()) { shared = p; break; }
+        for (const auto& p : up_chain) {
+            if (p == shared) break;
+            int32_t contact = -1, row = -1;
+            if (!declare(p, name, false, contact, row)) return false;
+            const Canvas& c = canvases.at(p);
+            edges[p].push_back({{from.module, from.contact, nodus_headless_canvas_root_module(c.graph), contact}, fifo, 0, 0,
+                                what});
+            from = {c.parent, c.holder, row};
+        }
+        std::vector<std::string> into;
+        for (const auto& p : down_chain) {
+            if (p == shared) break;
+            into.push_back(p);
+        }
+        for (auto it = into.rbegin(); it != into.rend(); ++it) {
+            int32_t contact = -1, row = -1;
+            if (!declare(*it, name, true, contact, row)) return false;
+            const Canvas& c = canvases.at(*it);
+            edges[c.parent].push_back({{from.module, from.contact, c.holder, row}, fifo, 0, 0, what});
+            from = {*it, nodus_headless_canvas_root_module(c.graph), contact};
+        }
+        edges[to.place].push_back({{from.module, from.contact, to.module, to.contact}, fifo, delay, frame, what});
+        return true;
+    };
+
+    std::map<std::pair<std::string, std::string>, bool> leaves;
+    int wire = 0;
+    for (const auto& c : bench.cables) {
+        const MachineTable* a = kind_of(c.from);
+        const MachineTable* b = kind_of(c.to);
+        if (!a || !b) return refuse(error, "a cable of an unknown machine: " + c.from + " > " + c.to);
+        const int32_t ac = machine_contact(*a, c.from_socket), bc = machine_contact(*b, c.to_socket);
+        if (ac < static_cast<int32_t>(a->inputs.size()) || bc < 0 || bc >= static_cast<int32_t>(b->inputs.size()))
+            return refuse(error, "a cable not from an output to an input: " + c.from + "/" + c.from_socket + " > " + c.to +
+                                     "/" + c.to_socket);
+        NodusHeadlessFifoConfig fifo = tensor;
+        if (c.slots > 0) fifo.slots = c.slots;
+        fifo.top_k = c.keep;
+        if (fifo.top_k > fifo.slots) return refuse(error, "the cable " + c.from + " > " + c.to + ": keep above its slots");
+        const auto late = b->delayed.find(c.to_socket);
+        const std::string what = c.from + "/" + c.from_socket + " > " + c.to + "/" + c.to_socket +
+                                 (c.medium.empty() ? "" : " (" + c.medium + ")");
+        if (!route({place_of(c.from), out.module.at(c.from), ac}, {place_of(c.to), out.module.at(c.to), bc}, fifo,
+                   late == b->delayed.end() ? 0 : late->second, b->frame, "w" + std::to_string(wire++), what))
+            return false;
+        leaves[{c.from, c.from_socket}] = true;
+    }
+    // The bench's own ports: canvas ports of `graph`, reached through every place between.
+    for (const auto& p : bench.ports) {
+        const MachineTable* k = kind_of(p.placement);
+        if (!k) return refuse(error, "the port " + p.name + " of an unknown machine " + p.placement);
+        const int32_t contact = machine_contact(*k, p.socket);
+        if (contact < 0 || p.input != (contact < static_cast<int32_t>(k->inputs.size())))
+            return refuse(error, "the port " + p.name + ": " + p.placement + " has no such " +
+                                     (p.input ? "input " : "output ") + p.socket);
+        const int32_t top = nodus_headless_declare_canvas_port(graph, p.name.c_str(), p.input ? 1 : 0, 1);
+        if (top < 0) return refuse(error, "the port " + p.name);
+        const End machine{place_of(p.placement), out.module.at(p.placement), contact};
+        const End outside{"", nodus_headless_canvas_root_module(graph), top};
+        if (!(p.input ? route(outside, machine, tensor, 0, 0, p.name, "port " + p.name)
+                      : route(machine, outside, tensor, 0, 0, p.name, "port " + p.name)))
+            return false;
+        (p.input ? out.inputs : out.outputs).push_back(p.name);
+        if (!p.input) leaves[{p.placement, p.socket}] = true;
+    }
+
+    // Deepest canvas first.
+    std::vector<std::string> order;
+    for (const auto& [id, _] : canvases) order.push_back(id);
+    std::stable_sort(order.begin(), order.end(),
+                     [&](const std::string& x, const std::string& y) { return canvases.at(x).depth > canvases.at(y).depth; });
+    for (const auto& id : order) {
+        Canvas& c = canvases.at(id);
+        // The child places' canvas rows take up the ports declared in them, now that their inside edges are drawn.
+        for (const auto& [child, k] : canvases)
+            if (!child.empty() && k.parent == id && !nodus_headless_row_canvas(c.graph, k.holder, 0))
+                return refuse(error, "the place " + child + ": its canvas row");
+        for (const auto& e : edges[id]) {
+            const int32_t index = nodus_headless_add_edge(c.graph, &e.desc, 0);
+            if (index < 0 || !nodus_headless_configure_edge_fifo(c.graph, index, &e.fifo))
+                return refuse(error, "the cable " + e.what + (id.empty() ? "" : " in " + id));
+            if (e.delay > 0 && !nodus_headless_set_edge_delay(c.graph, index, e.delay))
+                return refuse(error, "the delayed cable " + e.what + ": its delay");
+            for (int k = 0; k < e.delay; ++k) {
+                const std::uint64_t shape[1] = {e.frame};
+                const std::uint64_t h = nodus_tensor_create(NODUS_DTYPE_F64, 1, shape);
+                nodus_tensor_zero(h, 0, 0);
+                NodusHeadlessPublishResult res{};
+                if (!h || !nodus_headless_publish_edge_token(c.graph, index, &h, sizeof(h), &res) || !res.accepted) {
+                    if (h) nodus_tensor_destroy(h);
+                    return refuse(error, "the delayed cable " + e.what + " could not start with its silence");
+                }
+                out.primed.push_back(h);
+            }
+        }
+    }
+    // An output that goes nowhere still needs somewhere to put its packet: a one-packet port of its own canvas that
+    // keeps only the newest, so the table never waits on it.
+    NodusHeadlessFifoConfig drain = tensor;
+    drain.slots = 1;
+    drain.top_k = 1;
+    for (const auto& m : bench.machines) {
+        const MachineTable& table = bench.kinds.at(m.kind);
+        NodusHeadlessGraph* g = canvases.at(place_of(m.placement)).graph;
+        for (std::size_t k = 0; k < table.outputs.size(); ++k) {
+            if (leaves.count({m.placement, table.outputs[k].first})) continue;
+            const std::string name = m.placement + "/" + table.outputs[k].first;
+            if (!nodus_headless_declare_output_port_ex(g, name.c_str(), out.module.at(m.placement),
+                                                       static_cast<int32_t>(table.inputs.size() + k), &drain, 1))
+                return refuse(error, "the unplugged output " + name);
+        }
+    }
+    return true;
+}
+
 bool start_machine_bench(NodusHeadlessGraph* graph, const MachineBench& bench, BenchGraph& out, std::string* error) {
+    if (!bench.places.empty()) return refuse(error, "a bench with places is built with add_machine_bench, not united");
     for (const auto& m : bench.machines) {
         const MachineTable& table = bench.kinds.at(m.kind);
         const auto at = out.module.find(m.placement);

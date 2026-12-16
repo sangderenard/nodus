@@ -7,6 +7,11 @@
 #include "machine_table.h"
 #include "nodus_headless_abi.h"
 #include "tool_registry.h"
+#define NODUS_PLUGIN_COMPOSITE 1
+#define NODUS_PLUGIN_FACTORY_NAME machine_socket_test_canvas_row_create
+#define NODUS_PLUGIN_DESTROY_NAME machine_socket_test_canvas_row_destroy
+#define NODUS_PLUGIN_SOURCE_NAME machine_socket_test_canvas_row_source
+#include "../module_library/source/tools/canvas_row.cpp"
 
 #include <array>
 #include <cstdio>
@@ -119,6 +124,59 @@ int main() {
 
     for (const auto h : sent) nodus_tensor_destroy(h);
     nodus_headless_destroy(graph);
+    sent.clear();
+
+    // Places: the shed is a place in the yard, the lab another place of the house. The tool in the shed adds a and b;
+    // its sum crosses out of the shed and the yard into the lab, where the relay adds c. Every crossing is an edge.
+    CHECK(tool_registry_global().register_tool({nodus::canvas_row::kCanvasRowToolId, "Canvas row", ToolCaps::None, {}, [] {
+        return ToolRegistry::Factory::result_type(new nodus::canvas_row::CanvasRow, [](ITool* tool) { delete tool; });
+    }}));
+    nodus::machine::MachineBench bench;
+    bench.identity = "places";
+    bench.frame = 1;
+    bench.kinds["adder"] = table;
+    bench.machines.push_back({"tool", "adder", "", {}});
+    bench.machines.push_back({"relay", "adder", "", {}});
+    bench.places = {{"yard", ""}, {"shed", "yard"}, {"lab", ""}};
+    bench.at = {{"tool", "shed"}, {"relay", "lab"}};
+    bench.chips = {{"tool", "test.socket.adder"}, {"relay", "test.socket.adder"}};
+    bench.cables.push_back({"tool", "sum", "relay", "a", 0, 0, "bluetooth"});
+    bench.ports = {{"a", "tool", "a", true}, {"b", "tool", "b", true}, {"c", "relay", "b", true},
+                   {"total", "relay", "sum", false}};
+    auto* house = nodus_headless_create();
+    CHECK(house && nodus_headless_set_scheduler_mode(house, 1));
+    nodus::machine::BenchGraph built;
+    const bool made = nodus::machine::add_machine_bench(house, bench, -1, 8, built, &why);
+    CHECK(made);
+    if (!made) std::fprintf(stderr, "%s\n", why.c_str());
+    CHECK(built.place.size() == 3 && built.standing.size() == 2);
+    const auto give = [&](const char* port, double v) {
+        const std::uint64_t shape[1] = {1};
+        const auto h = nodus_tensor_create(NODUS_DTYPE_F64, 1, shape);
+        nodus_tensor_write(h, 0, &v, sizeof(v));
+        sent.push_back(h);
+        return nodus_headless_canvas_port_publish(house, port, &h, sizeof(h)) != 0;
+    };
+    std::vector<double> totals;
+    if (made) {
+        CHECK(give("a", 2) && give("b", 3) && give("c", 4));
+        CHECK(give("a", 10) && give("b", 20) && give("c", 30));
+        for (int tick = 0; tick < 64 && totals.size() < 2; ++tick) {
+            CHECK(nodus_headless_step(house, 1. / 60.));
+            for (;;) {
+                std::uint64_t h = 0;
+                std::size_t n = 0;
+                if (!nodus_headless_canvas_port_consume(house, "total", &h, sizeof(h), &n) || n != sizeof(h)) break;
+                double v = 0;
+                if (nodus_tensor_read(h, 0, &v, sizeof(v)) == sizeof(v)) totals.push_back(v);
+                nodus_tensor_destroy(h);
+            }
+        }
+    }
+    CHECK(totals.size() == 2 && totals[0] == 9. && totals[1] == 60.);
+    std::printf("places: %zu totals through shed > yard > house > lab\n", totals.size());
+    for (const auto h : sent) nodus_tensor_destroy(h);
+    nodus_headless_destroy(house);
     std::printf("%s\n", failures ? "machine_socket_test: FAILED" : "machine_socket_test: ok");
     return failures ? 1 : 0;
 }

@@ -110,6 +110,16 @@ struct MachineBench {
         std::string from, from_socket, to, to_socket;
         int32_t slots = 0;   // the edge's packets; 0: the host's `slots`
         int32_t keep = 0;    // the edge's top_k: 0 lossless with backpressure, k > 0 the newest k (the oldest dropped)
+        std::string medium;  // what carries it (ribbon, bluetooth, wifi, ethernet, ...): a label, an edge either way
+    };
+    // A place (a `place <id> [<parent>]` line): a canvas held by a row of its parent place's canvas, or of the bench's
+    // own graph when it names no parent. A house is a place, a room is a place in it, a shed is a place in a yard.
+    struct Place { std::string id, parent; };
+    // A port of the bench itself (a `port in|out <name> <placement> <socket>` line): the socket reached from outside
+    // the bench, through every place between.
+    struct Port {
+        std::string name, placement, socket;
+        bool input = true;
     };
     std::string identity;
     std::uint64_t frame = 0;
@@ -117,6 +127,10 @@ struct MachineBench {
     std::vector<Machine> machines;
     std::vector<Medium> media;
     std::vector<Cable> cables;
+    std::vector<Place> places;
+    std::map<std::string, std::string> at;     // placement -> the place it stands in (an `at <placement> <place>` line)
+    std::map<std::string, std::string> chips;  // placement -> the chip in its socket (a `chip <placement> <tool id or receipt>` line)
+    std::vector<Port> ports;
     std::map<std::string, MachineTable> kinds;   // each kind's table, read once
 };
 
@@ -127,8 +141,12 @@ bool read_machine_bench(const std::string& path, MachineBench& out, std::string*
 // an input port "<placement>/<socket>" (the host feeds it; silence is a packet of zeros), and every output that is not
 // a socket (a screen's landing "screen.<column>", a speaker's "audio.<column>") an output port "<placement>/<name>".
 struct BenchGraph {
-    std::map<std::string, int32_t> module;   // placement -> table
+    std::map<std::string, int32_t> module;   // placement -> table, in graph_of(placement)
     std::vector<std::string> inputs, outputs;
+    // A bench with places: each place's canvas, and the canvas each machine stands in. A machine in no place stands in
+    // the bench's own graph and is not listed.
+    std::map<std::string, NodusHeadlessGraph*> place;
+    std::map<std::string, NodusHeadlessGraph*> standing;
     // The silent packets each edge into a delayed input started with (its frames of delay): the host destroys them
     // when it is done with the bench.
     std::vector<std::uint64_t> primed;
@@ -137,7 +155,15 @@ struct BenchGraph {
 // Register every kind's rows, add every machine as one table (exec mode `exec_mode`, or the default when < 0), connect
 // every cable as an edge of `slots` tensor packets (a cable's own slots and keep when its line declares them: keep is
 // the edge's top_k, so a slow or background reader takes the newest packets and never holds its writer back), and
-// declare the ports. A cable into a delayed input starts
+// declare the ports.
+//
+// A bench with places (docs: a place is a canvas; a room is a place) nests them first, each place a canvas held by a
+// canvas row ("nodus.canvas_row", which the host has registered) of its parent. A machine stands in its `at` place. A
+// cable between machines in different places is one edge per canvas it passes through, joined by canvas ports named
+// after the cable, so a packet crosses every boundary on real edges. A kind whose table is a chip socket is added as
+// a cabled socket, and a `chip` line fits its chip. In a bench with places only the `port` lines are host ports
+// (named ports of `graph`); a placed machine's socket that nothing reaches is simply not plugged in, and its outputs
+// that go nowhere drain into a one-packet port of its own place. A cable into a delayed input starts
 // with that many frames of silence on its edge, so it may close a loop of machines; a loop with no delayed input is
 // refused by the bench's composer before it gets here. A bench with such a seeded cable runs in Free only
 // (exec_mode 3): in any other mode, the default included, it is refused before the graph changes, since a scheduled

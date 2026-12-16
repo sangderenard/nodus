@@ -206,7 +206,7 @@ int main(int argc, char** argv) {
         const std::uint64_t shape[3] = {m.channels, m.rows, m.cols};
         const auto h = nodus_tensor_create(NODUS_DTYPE_F32, 3, shape);
         nodus_tensor_write(h, 0, b.data(), b.size());
-        unsigned long long count = 0;
+        uint64_t count = 0;
         const char* storage = nullptr;
         auto* f = static_cast<std::uint64_t*>(nodus_headless_module_object_field(graph, made.module.at(m.placement),
                                                                                   m.field.c_str(), &count, &storage));
@@ -351,7 +351,7 @@ int main(int argc, char** argv) {
         auto snapshot = [&] {
             std::vector<double> v;
             for (const auto& [module, column] : watched) {
-                unsigned long long count = 0;
+                uint64_t count = 0;
                 const auto* f = static_cast<const double*>(
                     nodus_headless_module_object_field(graph, module, column.c_str(), &count, nullptr));
                 v.push_back(f && count ? f[count - 1] : 0.0);
@@ -388,7 +388,7 @@ int main(int argc, char** argv) {
             }
             const auto it = of ? of->module.find(who) : made.module.end();
             const bool found = of && it != of->module.end();
-            unsigned long long count = 0;
+            uint64_t count = 0;
             const char* storage = nullptr;
             const auto* f = !found ? nullptr : static_cast<const double*>(
                 nodus_headless_module_object_field(graph, it->second, column.c_str(), &count, &storage));
