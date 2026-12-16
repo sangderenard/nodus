@@ -20,6 +20,9 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <atomic>
+#include <cstdlib>
+#include "thread_manager.h"
 #include <cstring>
 #include <cctype>
 #include <deque>
@@ -2255,8 +2258,38 @@ void serve_hook_ports(NodusHeadlessGraph* g) {
 }
 } // namespace
 
+namespace {
+std::atomic<uint64_t> g_step_calls{0}, g_step_in_rows{0};
+std::atomic<double> g_step_dt{0.0};
+int step_guard_level() {
+    static const int level = [] {
+        const char* v = std::getenv("NODUS_STEP_GUARD");
+        return v ? std::atoi(v) : 0;
+    }();
+    return level;
+}
+}  // namespace
+
+extern "C" void nodus_headless_step_census(NodusHeadlessStepCensus* out) {
+    if (!out) return;
+    out->calls = g_step_calls.load(std::memory_order_relaxed);
+    out->dt_sum = g_step_dt.load(std::memory_order_relaxed);
+    out->in_rows = g_step_in_rows.load(std::memory_order_relaxed);
+}
+
 extern "C" int32_t nodus_headless_step(NodusHeadlessGraph* g, double dt) {
     if (!g || !g->ctx) return 0;
+    g_step_calls.fetch_add(1, std::memory_order_relaxed);
+    { double cur = g_step_dt.load(std::memory_order_relaxed);
+      while (!g_step_dt.compare_exchange_weak(cur, cur + dt, std::memory_order_relaxed)) {} }
+    if (nodus_current_thread_runs_tables()) {
+        const uint64_t n = g_step_in_rows.fetch_add(1, std::memory_order_relaxed) + 1;
+        const int level = step_guard_level();
+        if (level >= 1 && (n <= 8 || (n & (n - 1)) == 0))
+            std::fprintf(stderr, "[nodus step guard] step #%llu taken from inside a running row (dt=%g)\n",
+                         static_cast<unsigned long long>(n), dt);
+        if (level >= 2) std::abort();
+    }
     g->contract_ports.pre_step();
     int32_t rc = gp_canvas_step(g->ctx, static_cast<float>(dt));
     // gp_canvas_step intentionally remains asynchronous for the interactive

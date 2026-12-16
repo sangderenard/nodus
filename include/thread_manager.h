@@ -20,6 +20,9 @@
 struct GP_TableContext;
 struct GP_CanvasContext;
 class ThreadManager;
+
+// True on a thread that runs table rows (manager, pool and Free lanes).
+bool nodus_current_thread_runs_tables();
 // A canvas's own scheduler, and its sim frame skip setting and frame count (canvas_abi_nesting.inl).
 ThreadManager* canvas_thread_manager(GP_CanvasContext* canvas);
 void canvas_sim_frame_state(GP_CanvasContext* canvas, int* out_skip_count, uint64_t* out_tick);

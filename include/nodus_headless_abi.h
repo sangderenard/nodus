@@ -640,6 +640,18 @@ NODUS_HEADLESS_API int32_t nodus_headless_get_module_timing(NodusHeadlessGraph* 
 NODUS_HEADLESS_API int32_t nodus_headless_run_to_quiescence(NodusHeadlessGraph* g, double dt, int32_t max_ticks);
 NODUS_HEADLESS_API int32_t nodus_headless_is_quiescent(const NodusHeadlessGraph* g);
 
+// Step census: every nodus_headless_step since the process started, process-wide.
+//   calls     steps taken by anyone
+//   dt_sum    the dt they handed the graph, summed
+//   in_rows   steps taken on a thread that runs table rows: content stepping its own runtime
+// Set NODUS_STEP_GUARD=1 to log each in-row step to stderr; =2 to also abort on it.
+typedef struct NodusHeadlessStepCensus {
+    uint64_t calls;
+    double dt_sum;
+    uint64_t in_rows;
+} NodusHeadlessStepCensus;
+NODUS_HEADLESS_API void nodus_headless_step_census(NodusHeadlessStepCensus* out);
+
 // Event polling. Events are queued internally as they occur and drained
 // here explicitly -- never delivered via a direct callback from the
 // scheduler thread, so Python callers never need to acquire the GIL from a

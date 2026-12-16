@@ -51,6 +51,14 @@ extern void canvas_set_module_stack_snapshot(GP_CanvasContext* canvas, int modul
 extern void canvas_set_module_stack_snapshot_meta(GP_CanvasContext* canvas, int module_idx, int row_idx, const int* types, const int* counts, int count);
 
 namespace {
+// Set on every thread that runs a table's rows: the manager lane, pool lanes, Free lanes.
+// A graph step taken on such a thread is content stepping its own runtime.
+thread_local bool tl_table_worker = false;
+}  // namespace
+
+bool nodus_current_thread_runs_tables() { return tl_table_worker; }
+
+namespace {
 GP_TableTensorToolState* get_tensor_tool_state() {
     static GP_TableTensorToolState* state = gp_table_tensor_tool_create(nullptr);
     return state;
@@ -488,6 +496,7 @@ void ThreadManager::ensure_pool_workers(size_t count) {
 }
 
 void ThreadManager::pool_worker_loop(size_t index, uint64_t seen_generation) {
+    tl_table_worker = true;
     for (;;) {
         std::function<void()> task;
         {
@@ -663,6 +672,7 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
     free_running_.store(true, std::memory_order_release);
     for (auto& set : channels) {
         free_workers_.emplace_back([this, set = std::move(set), snapshot = free_request_]() {
+            tl_table_worker = true;
             TickRequest local = *snapshot;
             auto channels_ready = [&]() {
                 for (const auto& input : set.inputs) {
@@ -704,6 +714,7 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
 }
 
 void ThreadManager::run_loop() {
+    tl_table_worker = true;
     for (;;) {
         TickRequest req;
         {
@@ -2135,7 +2146,8 @@ void ThreadManager::run_scheduled_tick(const TickRequest& req, bool preserve_fre
             // Debug path: reproduce the former per-tick construction/join.
             std::vector<std::thread> workers;
             workers.reserve(thread_count);
-            for (int ti = 0; ti < thread_count; ++ti) workers.emplace_back(worker, false);
+            for (int ti = 0; ti < thread_count; ++ti)
+                workers.emplace_back([&worker]() { tl_table_worker = true; worker(false); });
             worker(true);
             for (auto& lane : workers) if (lane.joinable()) lane.join();
         }
