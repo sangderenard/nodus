@@ -581,6 +581,9 @@ int gp_canvas_get_module_empty_input(GP_CanvasContext* ctx, int module_idx, int*
 // An edge's declared delay in packets (the seed packets it starts with): a scheduled tick orders its tables without
 // the edge, so a cycle breaks at its delayed edges. 0 (default) = an ordinary edge.
 int gp_canvas_set_edge_delay(GP_CanvasContext* ctx, int edge_idx, int frames);
+// On-change (the edge tool's "Edge On-Change"): the edge's FIFO advances only when a write differs from the last
+// one it took; on an edge of tensor handles, by dtype, shape and payload. Returns 1 on success.
+int gp_canvas_set_edge_on_change(GP_CanvasContext* ctx, int edge_idx, int on);
 int gp_canvas_get_edge_delay(GP_CanvasContext* ctx, int edge_idx, int* out_frames);
 // A stateful table (include/table_object.h): give the table a representative class (a nodus.table-class.v1 document)
 // and it holds one object of it, whose fields all its rows share. The same class again keeps the object and its

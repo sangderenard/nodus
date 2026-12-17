@@ -227,6 +227,9 @@ NODUS_HEADLESS_API int32_t nodus_headless_get_module_empty_input(NodusHeadlessGr
 // cycle breaks at its delayed edges. 0 = an ordinary edge (the default). Saved with the canvas.
 NODUS_HEADLESS_API int32_t nodus_headless_set_edge_delay(NodusHeadlessGraph* g, int32_t canvas_edge_idx, int32_t frames);
 NODUS_HEADLESS_API int32_t nodus_headless_get_edge_delay(NodusHeadlessGraph* g, int32_t canvas_edge_idx, int32_t* out_frames);
+// On-change: the edge advances only when a write differs from the last one it took (for tensor handles, by dtype,
+// shape and payload). Set it after configuring the edge's FIFO.
+NODUS_HEADLESS_API int32_t nodus_headless_set_edge_on_change(NodusHeadlessGraph* g, int32_t canvas_edge_idx, int32_t on);
 NODUS_HEADLESS_API int32_t nodus_headless_set_module_stack_loopback(
     NodusHeadlessGraph* g, int32_t module_idx, int32_t on);
 NODUS_HEADLESS_API int32_t nodus_headless_get_module_stack_loopback(

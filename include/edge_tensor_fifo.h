@@ -5,6 +5,7 @@
 #include "common/tensors/abstraction/in_memory_backend.h"
 #include "common/tensors/abstraction/abstract_tensor.h"
 #include "common/tensors/abstraction/tensor_backend.h"
+#include "common/tensors/abstraction/tensor_abi.h"
 #include "mem_backend.h"
 #include "value_types.h"
 
@@ -92,6 +93,10 @@ struct EdgeTensorFifo {
     std::vector<uint8_t> last_sample_bytes;
     bool last_sample_valid = false;
     bool last_sample_bytes_valid = false;
+    // On-change on an edge of tensor handles: the last pushed tensor's dtype, shape and payload, so an identical
+    // tensor is recognised by what it holds, not by its handle.
+    std::vector<uint8_t> last_tensor_content;
+    bool last_tensor_valid = false;
     bool delta_mode = false;
     nodus::tensors::AbstractTensorHandle tensor_storage{};
     nodus::tensors::TensorBackend* tensor_storage_backend = nullptr;
@@ -340,7 +345,26 @@ struct EdgeTensorFifo {
 
     size_t elem_count() const { return impl ? impl->stride : 0; }
 
-    void set_delta_mode(bool enabled) { delta_mode = enabled; }
+    void set_delta_mode(bool enabled) {
+        delta_mode = enabled;
+        last_tensor_valid = false;
+        last_sample_bytes_valid = false;
+    }
+    bool delta_mode_enabled() const { return delta_mode; }
+    // A tensor's dtype, rank, shape and payload as one byte string, for on-change comparison.
+    static bool tensor_content_of(uint64_t id, std::vector<uint8_t>& out) {
+        NodusTensorDesc desc{};
+        if (nodus_tensor_describe(id, &desc) != NODUS_OK) return false;
+        void* data = nullptr;
+        uint64_t bytes = 0;
+        if (nodus_tensor_map(id, &data, &bytes) != NODUS_OK) return false;
+        const auto* head = reinterpret_cast<const uint8_t*>(&desc);
+        out.assign(head, head + sizeof(desc));
+        const auto* payload = static_cast<const uint8_t*>(data);
+        if (payload && bytes) out.insert(out.end(), payload, payload + bytes);
+        nodus_tensor_unmap(id);
+        return true;
+    }
     void set_delta_sparse_mode(bool enabled, bool accumulate, float threshold) {
         delta_sparse_mode = enabled;
         delta_sparse_accumulate = enabled && accumulate;
@@ -951,6 +975,32 @@ public:
             }
         }
 
+        // On-change: a sample equal to the last one written is accepted and not advanced. On an edge of tensor
+        // handles "equal" means the same dtype, shape and payload; the unused handle goes to the overwritten list,
+        // which the reading table returns, exactly as for a handle a wheel overwrote.
+        std::vector<uint8_t> tensor_content;
+        bool tensor_compared = false;
+        if (delta_mode) {
+            static const ValueTypeId tensor_type = ValueTypeRegistry::global().builtin(VT_ABSTRACT_TENSOR);
+            if (impl->type_id == tensor_type && sample_len_bytes == sizeof(uint64_t)) {
+                uint64_t id = 0;
+                std::memcpy(&id, sample_bytes, sizeof(id));
+                tensor_compared = id && tensor_content_of(id, tensor_content);
+                if (tensor_compared && last_tensor_valid && tensor_content == last_tensor_content) {
+                    {
+                        std::lock_guard<std::mutex> lk(impl->overwritten_mu);
+                        impl->overwritten.push_back(id);
+                    }
+                    if (out_dropped) *out_dropped = 0;
+                    return true;
+                }
+            } else if (impl->elem_size != sizeof(float) && last_sample_bytes_valid &&
+                       last_sample_bytes.size() == sample_len_bytes &&
+                       std::memcmp(last_sample_bytes.data(), sample_bytes, sample_len_bytes) == 0) {
+                if (out_dropped) *out_dropped = 0;
+                return true;
+            }
+        }
         if (delta_mode && last_sample_valid) {
             size_t byte_count = impl->stride * impl->elem_size;
             if (last_sample.size() * sizeof(float) == byte_count) {
@@ -997,6 +1047,13 @@ public:
         impl->slot_seq[slot].store(seq + 1, std::memory_order_release);
         impl->write_seq.store(seq + 1, std::memory_order_release);
         note_activity(seq + 1, impl->last_write_seq, impl->last_write_region, impl->write_friction, impl->write_phase);
+        if (tensor_compared) {
+            last_tensor_content = std::move(tensor_content);
+            last_tensor_valid = true;
+        } else if (delta_mode && impl->elem_size != sizeof(float)) {
+            last_sample_bytes.assign(sample_bytes_u, sample_bytes_u + sample_len_bytes);
+            last_sample_bytes_valid = true;
+        }
         if (!order_history.empty()) {
             size_t base = static_cast<size_t>(order_history_cursor) * impl->stride;
             if (impl->elem_size == sizeof(float)) std::memcpy(order_history.data() + base, sample_bytes, impl->stride * impl->elem_size);

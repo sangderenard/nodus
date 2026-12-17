@@ -6089,6 +6089,13 @@ extern "C" int gp_canvas_set_edge_delay(GP_CanvasContext* ctx_, int edge_idx, in
     return 1;
 }
 
+extern "C" int gp_canvas_set_edge_on_change(GP_CanvasContext* ctx_, int edge_idx, int on) {
+    auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!ctx || edge_idx < 0 || edge_idx >= static_cast<int>(ctx->edges.size()) || (on != 0 && on != 1)) return 0;
+    canvas_set_delta_mode_for_edge(ctx, ctx->edges[static_cast<size_t>(edge_idx)].desc, on != 0);
+    return 1;
+}
+
 extern "C" int gp_canvas_get_edge_delay(GP_CanvasContext* ctx_, int edge_idx, int* out_frames) {
     auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
     if (!ctx || !out_frames || edge_idx < 0 || edge_idx >= static_cast<int>(ctx->edges.size())) return 0;

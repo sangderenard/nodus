@@ -1249,6 +1249,14 @@ extern "C" int32_t nodus_headless_set_edge_delay(NodusHeadlessGraph* g, int32_t 
     return gp_canvas_set_edge_delay(g->ctx, canvas_edge_idx, frames);
 }
 
+extern "C" int32_t nodus_headless_set_edge_on_change(NodusHeadlessGraph* g, int32_t canvas_edge_idx, int32_t on) {
+    if (!g || !g->table || canvas_edge_idx < 0 || static_cast<size_t>(canvas_edge_idx) >= g->edges.size() ||
+        (on != 0 && on != 1)) return 0;
+    const auto& edge = g->edges[static_cast<size_t>(canvas_edge_idx)];
+    if (!edge.configured) return 0;   // configuring the FIFO rebuilds it, so on-change is set after
+    return gp_table_edge_set_delta_mode(g->table, edge.table_edge_idx, on);
+}
+
 extern "C" int32_t nodus_headless_get_edge_delay(NodusHeadlessGraph* g, int32_t canvas_edge_idx, int32_t* out_frames) {
     if (!g || !g->ctx) return 0;
     return gp_canvas_get_edge_delay(g->ctx, canvas_edge_idx, out_frames);
