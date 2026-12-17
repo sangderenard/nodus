@@ -94,6 +94,12 @@ bool bind_machine_socket(NodusHeadlessGraph* graph, int32_t module, const Machin
 // The same, by the registered id of the chip's row tool (empty clears the socket).
 bool bind_machine_socket_tool(NodusHeadlessGraph* graph, int32_t module, const MachineTable& table,
                               const std::string& tool, std::string* error);
+// A bare socket with gate rows: each gate (a registered row tool id) runs, in order, before the chip on every run of
+// the table; a gate that is a Break row and declines the flow skips the rest of the table on that tick (a timing card
+// on the board decides whether the chip runs and writes its time step). The gates are bound with or without a chip,
+// and stay in place as chips are fitted and removed: pass the same gates on every bind. Refused on a cabled socket.
+bool bind_machine_socket_gated(NodusHeadlessGraph* graph, int32_t module, const MachineTable& table,
+                               const std::string& tool, const std::vector<std::string>& gates, std::string* error);
 
 // The contact of a socket of the table (an input's or an output's name), or -1.
 int32_t machine_contact(const MachineTable& table, const std::string& socket);

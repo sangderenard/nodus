@@ -366,29 +366,57 @@ int32_t add_cabled_machine_socket(NodusHeadlessGraph* graph, const MachineTable&
     return add_socket(graph,table,label,true,error);
 }
 
+// A cabled socket has its feed write row whether or not a chip is fitted; a bare one never has it.
+static bool cabled_socket(NodusHeadlessGraph* graph, int32_t module, const MachineTable& table) {
+    const std::string write = rows_of(table).write.id;
+    const int32_t count = nodus_headless_get_module_row_count(graph,module);
+    for (int32_t row = 0; row < count; ++row) {
+        GP_CanvasModuleRowInfo info{};
+        char id[1024]{};
+        if (nodus_headless_get_module_row(graph,module,row,&info,id,sizeof(id)) && write == id) return true;
+    }
+    return false;
+}
+
+static bool set_bare_socket_rows(NodusHeadlessGraph* graph, int32_t module, const MachineTable& table,
+                                 const std::string& tool, const std::vector<std::string>& gates, std::string* error) {
+    std::vector<GP_CanvasModuleRowDesc> rows;
+    for (const auto& gate : gates) rows.push_back({1,0,0,1,gate.c_str()});
+    const int chip_row = tool.empty() ? -1 : static_cast<int>(rows.size());
+    if (chip_row >= 0) rows.push_back({1,0,0,1,tool.c_str()});
+    if (!nodus_headless_set_module_rows(graph,module,rows.empty() ? nullptr : rows.data(),static_cast<int32_t>(rows.size())))
+        return refuse(error,table.machine + ": cannot bind the adopted chip");
+    const auto& bind = table.stages.front().bind;
+    if (chip_row >= 0 && !bind.empty()) {
+        const auto bytes = tool_fields(bind);
+        if (!nodus_headless_set_row_state(graph,module,chip_row,bytes.data(),bytes.size())) {
+            rows.pop_back();
+            nodus_headless_set_module_rows(graph,module,rows.empty() ? nullptr : rows.data(),static_cast<int32_t>(rows.size()));
+            return refuse(error,table.machine + ": chip pin binding failed");
+        }
+    }
+    return true;
+}
+
 bool bind_machine_socket_tool(NodusHeadlessGraph* graph, int32_t module, const MachineTable& table,
                               const std::string& tool, std::string* error) {
     if (table.stages.size() != 1 || !table.stages.front().socketed)
         return refuse(error,table.machine + ": expected one chip socket");
     // A cabled socket has its feed rows and contacts whether or not a chip is fitted; a bare one only its chip.
-    if (nodus_headless_get_module_row_count(graph,module) >= 2) {
+    if (cabled_socket(graph,module,table)) {
         if (set_socket_rows(graph,module,table,tool,error)) return true;
         set_socket_rows(graph,module,table,{},nullptr);
         return false;
     }
-    if (tool.empty()) return nodus_headless_set_module_rows(graph,module,nullptr,0) != 0;
-    GP_CanvasModuleRowDesc row{1,0,0,1,tool.c_str()};
-    if (!nodus_headless_set_module_rows(graph,module,&row,1))
-        return refuse(error,table.machine + ": cannot bind the adopted chip");
-    const auto& bind = table.stages.front().bind;
-    if (!bind.empty()) {
-        const auto bytes = tool_fields(bind);
-        if (!nodus_headless_set_row_state(graph,module,0,bytes.data(),bytes.size())) {
-            nodus_headless_set_module_rows(graph,module,nullptr,0);
-            return refuse(error,table.machine + ": chip pin binding failed");
-        }
-    }
-    return true;
+    return set_bare_socket_rows(graph,module,table,tool,{},error);
+}
+
+bool bind_machine_socket_gated(NodusHeadlessGraph* graph, int32_t module, const MachineTable& table,
+                               const std::string& tool, const std::vector<std::string>& gates, std::string* error) {
+    if (table.stages.size() != 1 || !table.stages.front().socketed)
+        return refuse(error,table.machine + ": expected one chip socket");
+    if (cabled_socket(graph,module,table)) return refuse(error,table.machine + ": gates go on a bare socket");
+    return set_bare_socket_rows(graph,module,table,tool,gates,error);
 }
 
 bool bind_machine_socket(NodusHeadlessGraph* graph, int32_t module, const MachineTable& table,
