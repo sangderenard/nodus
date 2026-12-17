@@ -97,7 +97,9 @@ struct NodusHeadlessGraph {
     struct TreeWireEnds {
         NodusHeadlessGraph* from = nullptr; int32_t from_module = -1, from_contact = -1;
         NodusHeadlessGraph* to = nullptr; int32_t to_module = -1, to_contact = -1;
-        bool plugged = true;
+        int32_t edge = -1;   // the FIFO in the wire table; a reseated wire gets a fresh one
+        uint32_t generation = 0;
+        bool plugged = true, on_change = false;
     };
     std::vector<TreeWireEnds> tree_wire_ends;
 };
@@ -1873,9 +1875,13 @@ extern "C" int32_t nodus_headless_connect_across(NodusHeadlessGraph* from, int32
     if (!gp_canvas_add_tree_wire(from->ctx, from_module, from_contact, 1, top->tree_wires, edge) ||
         !gp_canvas_add_tree_wire(to->ctx, to_module, to_contact, 0, top->tree_wires, edge))
         return fail("cannot bind the wire's ends");
-    if (top->tree_wire_ends.size() <= static_cast<size_t>(edge)) top->tree_wire_ends.resize(static_cast<size_t>(edge) + 1);
-    top->tree_wire_ends[static_cast<size_t>(edge)] = {from, from_module, from_contact, to, to_module, to_contact, true};
-    return edge;
+    const auto wire = static_cast<int32_t>(top->tree_wire_ends.size());
+    NodusHeadlessGraph::TreeWireEnds ends;
+    ends.from = from; ends.from_module = from_module; ends.from_contact = from_contact;
+    ends.to = to; ends.to_module = to_module; ends.to_contact = to_contact;
+    ends.edge = edge;
+    top->tree_wire_ends.push_back(ends);
+    return wire;
 }
 
 static NodusHeadlessGraph* tree_top(NodusHeadlessGraph* g) {
@@ -1893,7 +1899,10 @@ extern "C" int32_t nodus_headless_wire_plugged(NodusHeadlessGraph* tree, int32_t
 extern "C" int32_t nodus_headless_set_wire_on_change(NodusHeadlessGraph* tree, int32_t wire, int32_t on) {
     auto* top = tree_top(tree);
     if (nodus_headless_wire_plugged(tree, wire) < 0 || (on != 0 && on != 1)) return 0;
-    return gp_table_edge_set_delta_mode(top->tree_wires, wire, on);
+    auto& ends = top->tree_wire_ends[static_cast<size_t>(wire)];
+    if (!gp_table_edge_set_delta_mode(top->tree_wires, ends.edge, on)) return 0;
+    ends.on_change = on != 0;
+    return 1;
 }
 
 extern "C" int32_t nodus_headless_set_wire_plugged(NodusHeadlessGraph* tree, int32_t wire, int32_t plugged) {
@@ -1902,11 +1911,23 @@ extern "C" int32_t nodus_headless_set_wire_plugged(NodusHeadlessGraph* tree, int
     auto& ends = top->tree_wire_ends[static_cast<size_t>(wire)];
     if (ends.plugged == (plugged != 0)) return 1;
     if (plugged) {
-        if (!gp_canvas_add_tree_wire(ends.from->ctx, ends.from_module, ends.from_contact, 1, top->tree_wires, wire) ||
-            !gp_canvas_add_tree_wire(ends.to->ctx, ends.to_module, ends.to_contact, 0, top->tree_wires, wire)) return 0;
+        // A cable pulled lost what was on it: reseated, the wire runs on a fresh FIFO with the same configuration
+        // (a FIFO's configuration is fixed once it has carried a signal).
+        GP_TableEdgeTensorSpecTyped spec{};
+        if (!gp_table_edge_get_tensor_spec(top->tree_wires, ends.edge, &spec)) return 0;
+        const int32_t fresh = gp_table_get_edge_count(top->tree_wires);
+        const uint64_t generation = ++ends.generation & 0xFFFFu;
+        if (!gp_table_add_edge(top->tree_wires, tree_wire_key(ends.from_module, ends.from_contact) | generation,
+                               tree_wire_key(ends.to_module, ends.to_contact) | generation) ||
+            gp_table_get_edge_count(top->tree_wires) != fresh + 1 ||
+            !gp_table_edge_set_tensor_spec(top->tree_wires, fresh, &spec) ||
+            (ends.on_change && !gp_table_edge_set_delta_mode(top->tree_wires, fresh, 1))) return 0;
+        ends.edge = fresh;
+        if (!gp_canvas_add_tree_wire(ends.from->ctx, ends.from_module, ends.from_contact, 1, top->tree_wires, fresh) ||
+            !gp_canvas_add_tree_wire(ends.to->ctx, ends.to_module, ends.to_contact, 0, top->tree_wires, fresh)) return 0;
     } else {
-        gp_canvas_remove_tree_wire(ends.from->ctx, top->tree_wires, wire);
-        gp_canvas_remove_tree_wire(ends.to->ctx, top->tree_wires, wire);
+        gp_canvas_remove_tree_wire(ends.from->ctx, top->tree_wires, ends.edge);
+        gp_canvas_remove_tree_wire(ends.to->ctx, top->tree_wires, ends.edge);
     }
     ends.plugged = plugged != 0;
     return 1;

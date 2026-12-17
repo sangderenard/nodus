@@ -521,10 +521,10 @@ NODUS_HEADLESS_API NodusHeadlessGraph* nodus_headless_canvas_parent(NodusHeadles
 // contact) reads, both straight on one FIFO that the top of the tree owns. No canvas port is declared and no holder
 // row relays it; the canvases between them never see it. *fifo configures it (CPU only). `name` is unused. At a
 // quiescent boundary. Row ports only (a plugin row's or a canvas row's), not Input/Output rows. Not saved with the
-// canvas: whoever builds the tree wires it again. Returns the wire's index in the top's wire table, or -1 (error says
+// canvas: whoever builds the tree wires it again. Returns the wire's number in its tree (for the wire calls below), or -1 (error says
 // why).
 // A direct wire unplugged and plugged back (a cable pulled and reseated): unplugging unbinds both ends, so the writer's
-// port is no longer connected and the reader reads nothing; the FIFO keeps what it held. `tree` is any canvas of the
+// port is no longer connected and the reader reads nothing; plugged back, the wire starts empty. `tree` is any canvas of the
 // tree. 1 on success; connected is 1 when plugged, 0 unplugged, -1 no such wire.
 NODUS_HEADLESS_API int32_t nodus_headless_set_wire_plugged(NodusHeadlessGraph* tree, int32_t wire, int32_t plugged);
 NODUS_HEADLESS_API int32_t nodus_headless_wire_plugged(NodusHeadlessGraph* tree, int32_t wire);
