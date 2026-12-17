@@ -193,6 +193,9 @@ public:
                             description.shape[2] == kFabricFields;
         if (config) okay = configure(input.id, output.id);
         else if (description.rank == 0 && ready_) { publish_frame = !frozen_; okay = advance(input.id, output.id); }
+        else if (description.rank == 2 && description.shape[0] == 6 && description.shape[1] == std::uint64_t(kFabricBatch) && ready_) {
+            publish_frame = !frozen_; okay = rails(input.id, output.id);
+        }
         else if (description.rank == 1 && description.shape[0] == 2 && ready_) okay = control(input.id, output.id);
         else if (description.rank == 1 && description.shape[0] == 6 && ready_) { publish_frame = false; okay = table_contact(input.id, output.id); }
         if (!okay || !raw_stack_push_abstract_tensor(stack, output)) { nodus_tensor_destroy(output.id); restore(); return; }
@@ -327,6 +330,31 @@ private:
         if (nodus_tensor_write(output, 0, columns[17].data(), kFabricBatch * sizeof(double)) != kFabricBatch * int64_t(sizeof(double))) return false;
         max_dt_ = limit; fabric_ids_ = fabric_ids; frozen_ = false; ready_ = true;
         return true;
+    }
+    // A tick with its rails: row 0 holds dt in its first element; rows 1..5 the anchor (binding 0) and the four rest
+    // offsets (18..21), one value per node axis, NaN where the column keeps its value. The rails are written to the
+    // card's own columns, then the tick runs as a rank-0 dt command does.
+    bool rails(std::uint64_t input, std::uint64_t output) {
+        std::vector<double> all(std::size_t(6) * kFabricBatch);
+        const auto bytes = int64_t(all.size() * sizeof(double));
+        if (nodus_tensor_read(input, 0, all.data(), bytes) != bytes) return false;
+        constexpr std::uint64_t bindings[5] = {0, 18, 19, 20, 21};
+        for (int row = 0; row < 5; ++row) {
+            auto column = read(bindings[row]);
+            if (column.size() != std::size_t(kFabricBatch)) return false;
+            const double* given = all.data() + std::size_t(row + 1) * kFabricBatch;
+            for (int i = 0; i < kFabricBatch; ++i) if (!std::isnan(given[i])) column[std::size_t(i)] = given[i];
+            if (!put(bindings[row], NODUS_DTYPE_F64, column.data(), kFabricBatch, sizeof(double))) return false;
+        }
+        const std::uint64_t one[1] = {1};
+        nodus::tensors::AbstractTensorHandle dt{nodus_tensor_create(NODUS_DTYPE_F64, 0, one)};
+        if (!dt.id || nodus_tensor_write(dt.id, 0, all.data(), sizeof(double)) != int64_t(sizeof(double))) {
+            if (dt.id) nodus_tensor_destroy(dt.id);
+            return false;
+        }
+        const bool okay = advance(dt.id, output);
+        nodus_tensor_destroy(dt.id);
+        return okay;
     }
     bool advance(std::uint64_t input, std::uint64_t output) {
         double dt = 0;
