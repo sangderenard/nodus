@@ -517,12 +517,12 @@ NODUS_HEADLESS_API NodusHeadlessGraph* nodus_headless_row_canvas(NodusHeadlessGr
 // may be null.
 NODUS_HEADLESS_API NodusHeadlessGraph* nodus_headless_canvas_parent(NodusHeadlessGraph* g, int32_t* out_module,
                                                                      int32_t* out_row);
-// One wire between contacts on two canvases of the same tree. The wiring is the tree's, not the canvases': it climbs
-// from `from` to the two canvases' nearest common ancestor, declaring an OUT canvas port named `name` on each canvas it
-// leaves, and descends to `to`, declaring an IN canvas port `name` on each canvas it enters. It draws one edge in each
-// canvas it crosses, every one configured with *fifo (null: the canvas defaults). The holder rows take up the new
-// ports. Each canvas on the path must not already have a port `name`. At a quiescent boundary. Returns the edge's
-// index in the common ancestor, or -1 (error says why).
+// One direct wire between row ports on two canvases of the same tree: `from` (module, contact) writes, `to` (module,
+// contact) reads, both straight on one FIFO that the top of the tree owns. No canvas port is declared and no holder
+// row relays it; the canvases between them never see it. *fifo configures it (CPU only). `name` is unused. At a
+// quiescent boundary. Row ports only (a plugin row's or a canvas row's), not Input/Output rows. Not saved with the
+// canvas: whoever builds the tree wires it again. Returns the wire's index in the top's wire table, or -1 (error says
+// why).
 NODUS_HEADLESS_API int32_t nodus_headless_connect_across(NodusHeadlessGraph* from, int32_t from_module,
                                                           int32_t from_contact, NodusHeadlessGraph* to,
                                                           int32_t to_module, int32_t to_contact, const char* name,

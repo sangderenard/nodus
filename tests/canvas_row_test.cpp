@@ -199,16 +199,8 @@ void run_case(const char* tool_id, const std::filesystem::path& dir, int32_t exe
 
 }
 
-// A canvas holding only a pass table "pass" and no ports, as a canvas row's saved state.
-std::vector<uint8_t> pass_canvas_state(const std::filesystem::path& dir, const char* label) {
-    NodusHeadlessGraph* child = nodus_headless_create();
-    CHECK(child != nullptr);
-    if (!child) return {};
-    CHECK(pass_table(child, "pass") >= 0);
-    const auto path = dir / (std::string("across_") + label + ".nodus.txt");
-    CHECK(nodus_headless_save_file(child, path.string().c_str()));
-    nodus_headless_destroy(child);
-    const std::vector<uint8_t> canvas = read_file(path);
+// A canvas row's saved state for a canvas file's bytes (NCR1 v1, byte count, bytes).
+std::vector<uint8_t> row_state_of(const std::vector<uint8_t>& canvas) {
     std::vector<uint8_t> state;
     const uint32_t head[2] = {0x3152434E, 1};
     const uint64_t size = canvas.size();
@@ -218,52 +210,76 @@ std::vector<uint8_t> pass_canvas_state(const std::filesystem::path& dir, const c
     return state;
 }
 
-// Wires across the tree (nodus_headless_connect_across): the parent's feed table into canvas A's pass table (down one
-// level), A's pass table into sibling canvas B's (up to the parent and down again), and B's pass table out to the
-// parent's canvas port "result" (up). No port is declared by hand; the values arrive in order.
+// A direct wire across the tree (nodus_headless_connect_across). The top T holds canvases P and Q; P holds A and Q
+// holds B, each A and B the pass child ("in" -> pass -> "out"). One wire runs from A's holder row port "out" in P to
+// B's holder row port "in" in Q: one FIFO the top owns, no canvas port declared on P, Q or T. Values pushed on A's
+// "in" come out of B's "out" in order.
 void across_case(const char* tool_id, const std::filesystem::path& dir) {
-    NodusHeadlessGraph* parent = nodus_headless_create();
-    CHECK(parent != nullptr);
-    if (!parent) return;
-    const int32_t feed = pass_table(parent, "feed");
-    const NodusHeadlessFifoConfig fifo = float_fifo();
-    CHECK(nodus_headless_declare_input_port_ex(parent, "feed", feed, 0, &fifo));
-    NodusHeadlessGraph* canvases[2] = {};
-    for (int i = 0; i < 2; ++i) {
-        const auto state = pass_canvas_state(dir, i ? "b" : "a");
-        const int32_t holder = add_module(parent, i ? "b" : "a");
-        const int32_t row = holder < 0 ? -1 : nodus_headless_bind_plugin_tool(parent, holder, tool_id);
-        CHECK(row >= 0 && nodus_headless_set_row_state(parent, holder, row, state.data(), state.size()));
-        canvases[i] = nodus_headless_row_canvas(parent, holder, row);
-        CHECK(canvases[i] != nullptr);
-        int32_t module = -1, held = -1;
-        CHECK(canvases[i] && nodus_headless_canvas_parent(canvases[i], &module, &held) == parent && module == holder &&
-              held == row);
-    }
-    if (!canvases[0] || !canvases[1]) { nodus_headless_destroy(parent); return; }
-    CHECK(nodus_headless_canvas_parent(parent, nullptr, nullptr) == nullptr);
-    const int32_t result = nodus_headless_declare_canvas_port(parent, "result", kCanvasPortOut, 1);
-    const int32_t root = nodus_headless_canvas_root_module(parent);
-    const int32_t pass = 0;   // the pass table, each child canvas's first table after its root
-    const int32_t pass_a = nodus_headless_canvas_root_module(canvases[0]) == 0 ? 1 : pass;
-    const int32_t pass_b = nodus_headless_canvas_root_module(canvases[1]) == 0 ? 1 : pass;
-    char error[256] = {};
-    const auto wired = [&](int32_t edge) {
-        if (edge < 0) std::fprintf(stderr, "connect_across: %s\n", error);
-        return edge >= 0;
+    const std::vector<uint8_t> child = child_canvas_state(dir, -1);
+    // P and Q: a canvas holding one canvas row with the pass child.
+    const auto holder_canvas = [&](const char* label, int32_t& holder, int32_t& row) {
+        NodusHeadlessGraph* g = nodus_headless_create();
+        holder = add_module(g, label);
+        row = nodus_headless_bind_plugin_tool(g, holder, tool_id);
+        CHECK(row >= 0 && nodus_headless_set_row_state(g, holder, row, child.data(), child.size()));
+        const auto path = dir / (std::string("across_") + label + ".nodus.txt");
+        CHECK(nodus_headless_save_file(g, path.string().c_str()));
+        nodus_headless_destroy(g);
+        return row_state_of(read_file(path));
     };
-    CHECK(wired(nodus_headless_connect_across(parent, feed, 1, canvases[0], pass_a, 0, "down", &fifo, error, sizeof(error))));
-    CHECK(wired(nodus_headless_connect_across(canvases[0], pass_a, 1, canvases[1], pass_b, 0, "across", &fifo, error,
-                                              sizeof(error))));
-    CHECK(wired(nodus_headless_connect_across(canvases[1], pass_b, 1, parent, root, result, "up", &fifo, error,
-                                              sizeof(error))));
+    int32_t holder_a = -1, row_a = -1, holder_b = -1, row_b = -1;
+    const auto p_state = holder_canvas("p", holder_a, row_a);
+    const auto q_state = holder_canvas("q", holder_b, row_b);
+    NodusHeadlessGraph* top = nodus_headless_create();
+    CHECK(top != nullptr);
+    if (!top) return;
+    NodusHeadlessGraph* mid[2] = {};
+    for (int i = 0; i < 2; ++i) {
+        const int32_t holder = add_module(top, i ? "q" : "p");
+        const int32_t row = nodus_headless_bind_plugin_tool(top, holder, tool_id);
+        const auto& state = i ? q_state : p_state;
+        CHECK(row >= 0 && nodus_headless_set_row_state(top, holder, row, state.data(), state.size()));
+        mid[i] = nodus_headless_row_canvas(top, holder, row);
+        int32_t module = -1, held = -1;
+        CHECK(mid[i] && nodus_headless_canvas_parent(mid[i], &module, &held) == top && module == holder && held == row);
+    }
+    NodusHeadlessGraph* a = mid[0] ? nodus_headless_row_canvas(mid[0], holder_a, row_a) : nullptr;
+    NodusHeadlessGraph* b = mid[1] ? nodus_headless_row_canvas(mid[1], holder_b, row_b) : nullptr;
+    CHECK(a && b && nodus_headless_canvas_parent(top, nullptr, nullptr) == nullptr);
+    if (!a || !b) { nodus_headless_destroy(top); return; }
+    const int32_t ports_before[3] = {nodus_headless_canvas_port_count(top), nodus_headless_canvas_port_count(mid[0]),
+                                     nodus_headless_canvas_port_count(mid[1])};
+    const NodusHeadlessFifoConfig fifo = float_fifo();
+    char error[256] = {};
+    const int32_t wire = nodus_headless_connect_across(mid[0], holder_a, kRowPortBase + row_a * kRowPortStride + 1,
+                                                       mid[1], holder_b, kRowPortBase + row_b * kRowPortStride + 0,
+                                                       "a_to_b", &fifo, error, sizeof(error));
+    if (wire < 0) std::fprintf(stderr, "connect_across: %s\n", error);
+    CHECK(wire >= 0);
+    CHECK(nodus_headless_canvas_port_count(top) == ports_before[0] &&
+          nodus_headless_canvas_port_count(mid[0]) == ports_before[1] &&
+          nodus_headless_canvas_port_count(mid[1]) == ports_before[2]);
+    std::vector<float> got;
+    int next = 1;
+    for (int tick = 0; tick < 2000 && got.size() < 12; ++tick) {
+        if (next <= 12) {
+            const float v = static_cast<float>(next);
+            if (nodus_headless_canvas_port_publish(a, "in", &v, sizeof(v))) ++next;
+        }
+        nodus_headless_step(top, 1.0 / 60.0);
+        for (;;) {
+            float v = 0.0f;
+            size_t w = 0;
+            if (!nodus_headless_canvas_port_consume(b, "out", &v, sizeof(v), &w) || w != sizeof(v)) break;
+            if (v != 0.0f) got.push_back(v);
+        }
+    }
     std::vector<float> wanted;
     for (int i = 1; i <= 12; ++i) wanted.push_back(static_cast<float>(i));
-    const std::vector<float> got = carry(parent, 12);
     CHECK(got == wanted);
-    std::printf("across the tree: %zu of %zu values arrived in order through two nested canvases\n", got.size(),
+    std::printf("direct wire across the tree: %zu of %zu values arrived in order, no canvas port declared\n", got.size(),
                 wanted.size());
-    nodus_headless_destroy(parent);
+    nodus_headless_destroy(top);
 }
 
 // Exactly once across a save (review f1a3eb8f). A canvas row takes a token from one side only when the other side has

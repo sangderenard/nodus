@@ -92,6 +92,8 @@ struct NodusHeadlessGraph {
     // Its place in the tree: the canvas holding it and the holder row (set by nodus_headless_row_canvas). Null: top.
     NodusHeadlessGraph* parent = nullptr;
     int32_t parent_module = -1, parent_row = -1;
+    // At the top of a tree: the FIFOs of the tree's direct wires (nodus_headless_connect_across), one edge each.
+    GP_TableContext* tree_wires = nullptr;
 };
 
 namespace {
@@ -437,6 +439,7 @@ extern "C" void nodus_headless_destroy(NodusHeadlessGraph* g) {
     // process-owned and are deliberately NOT released here.
     g->contract_ports.clear();
     if (g->ctx) gp_canvas_destroy(g->ctx);
+    if (g->tree_wires) gp_table_destroy(g->tree_wires);
     for (const auto& id : g->registered_tcp_stream_rows)
         tool_registry_global().unregister_tool(id);
     for (const auto& id : g->registered_links)
@@ -1820,24 +1823,11 @@ extern "C" NodusHeadlessGraph* nodus_headless_canvas_parent(NodusHeadlessGraph* 
     return g ? g->parent : nullptr;
 }
 
-namespace {
-
-// The holder row's port for a canvas port: the canvas row counts its non-hook ports in declaration order.
-int32_t holder_pin_of(NodusHeadlessGraph* g, int32_t ordinal) {
-    int32_t pin = 0;
-    for (int32_t i = 0; i < ordinal; ++i) {
-        char name[128] = {};
-        int32_t direction = 0, contact = 0, up = 0;
-        if (nodus_headless_canvas_port_at(g, i, name, sizeof(name), &direction, &contact, &up) && direction != 2) ++pin;
-    }
-    return pin;
+// The key the scheduler gives a row port as writer or reader (thread_manager.cpp canvas_contact_key's composition).
+static uint64_t tree_wire_key(int32_t module, int32_t contact) {
+    return (static_cast<uint64_t>(static_cast<uint32_t>(module)) << 32) |
+           (static_cast<uint64_t>(static_cast<uint32_t>(contact)) << 16);
 }
-
-int32_t holder_contact(int32_t row, int32_t pin) {
-    return GP_CANVAS_ROW_PORT_CONTACT_BASE + row * GP_CANVAS_ROW_PORT_STRIDE + pin;
-}
-
-}  // namespace
 
 extern "C" int32_t nodus_headless_connect_across(NodusHeadlessGraph* from, int32_t from_module, int32_t from_contact,
                                                  NodusHeadlessGraph* to, int32_t to_module, int32_t to_contact,
@@ -1847,57 +1837,37 @@ extern "C" int32_t nodus_headless_connect_across(NodusHeadlessGraph* from, int32
         if (error && error_capacity > 0) std::snprintf(error, static_cast<size_t>(error_capacity), "%s", why.c_str());
         return int32_t{-1};
     };
+    (void)name;
     if (!from || !to || !from->ctx || !to->ctx) return fail("no canvas");
-    if (!name || !*name) return fail("the wire needs a port name");
-    std::vector<NodusHeadlessGraph*> up_from, up_to;
-    for (auto* g = from; g; g = g->parent) up_from.push_back(g);
-    for (auto* g = to; g; g = g->parent) up_to.push_back(g);
-    NodusHeadlessGraph* common = nullptr;
-    size_t to_depth = 0;
-    for (auto* g : up_from) {
-        const auto at = std::find(up_to.begin(), up_to.end(), g);
-        if (at != up_to.end()) { common = g; to_depth = static_cast<size_t>(at - up_to.begin()); break; }
-    }
-    if (!common) return fail("the canvases are not in one tree (a nested canvas learns its parent from row_canvas)");
-    const auto draw = [&](NodusHeadlessGraph* g, int32_t am, int32_t ac, int32_t bm, int32_t bc) {
-        const GP_CanvasEdgeDesc desc{am, ac, bm, bc};
-        const int32_t edge = nodus_headless_add_edge(g, &desc, 0);
-        if (edge >= 0 && fifo && !nodus_headless_configure_edge_fifo(g, edge, fifo)) return int32_t{-1};
-        return edge;
-    };
-    // Up from `from`: leave each canvas below the common ancestor through an OUT port.
-    auto* g = from;
-    int32_t module = from_module, contact = from_contact;
-    while (g != common) {
-        const int32_t ordinal = nodus_headless_canvas_port_count(g);
-        const int32_t port = nodus_headless_declare_canvas_port(g, name, 0, 1);
-        if (port < 0) return fail(std::string("cannot declare OUT port ") + name);
-        if (draw(g, module, contact, nodus_headless_canvas_root_module(g), port) < 0)
-            return fail(std::string("cannot draw the edge out to ") + name);
-        auto* parent = g->parent;
-        module = g->parent_module;
-        contact = holder_contact(g->parent_row, holder_pin_of(g, ordinal));
-        nodus_headless_row_canvas(parent, g->parent_module, g->parent_row);   // the holder takes up the port
-        g = parent;
-    }
-    // Down to `to`: enter each canvas below the common ancestor through an IN port.
-    int32_t edge_in_common = -1;
-    for (size_t depth = to_depth; depth-- > 0;) {
-        auto* child = up_to[depth];
-        const int32_t ordinal = nodus_headless_canvas_port_count(child);
-        const int32_t port = nodus_headless_declare_canvas_port(child, name, 1, 1);
-        if (port < 0) return fail(std::string("cannot declare IN port ") + name);
-        nodus_headless_row_canvas(child->parent, child->parent_module, child->parent_row);
-        const int32_t edge = draw(child->parent, module, contact, child->parent_module,
-                                  holder_contact(child->parent_row, holder_pin_of(child, ordinal)));
-        if (edge < 0) return fail(std::string("cannot draw the edge in to ") + name);
-        if (child->parent == common) edge_in_common = edge;
-        module = nodus_headless_canvas_root_module(child);
-        contact = port;
-    }
-    const int32_t last = draw(to, module, contact, to_module, to_contact);
-    if (last < 0) return fail("cannot draw the edge to the destination");
-    return to == common ? last : edge_in_common;
+    if (!fifo || fifo->token_bytes <= 0 || fifo->slots <= 0 || fifo->top_k < 0 || fifo->top_k > fifo->slots ||
+        fifo->backend_type != GP_MEM_BACKEND_CPU)
+        return fail("a direct wire needs a CPU FIFO configuration");
+    auto* top = from;
+    while (top->parent) top = top->parent;
+    auto* other = to;
+    while (other->parent) other = other->parent;
+    if (top != other) return fail("the canvases are not in one tree (a nested canvas learns its parent from row_canvas)");
+    // The wire belongs to the top of the tree: one FIFO in its wire table, no canvas port on any canvas.
+    if (!top->tree_wires) top->tree_wires = gp_table_create(nullptr);
+    if (!top->tree_wires) return fail("cannot make the tree's wire table");
+    const int32_t edge = gp_table_get_edge_count(top->tree_wires);
+    if (!gp_table_add_edge(top->tree_wires, tree_wire_key(from_module, from_contact), tree_wire_key(to_module, to_contact)) ||
+        gp_table_get_edge_count(top->tree_wires) != edge + 1)
+        return fail("cannot add the wire's FIFO");
+    GP_TableEdgeTensorSpecTyped spec{};
+    spec.dims[0] = fifo->token_bytes;
+    spec.dim_count = 1;
+    spec.slots = fifo->slots;
+    spec.top_k = fifo->top_k;
+    spec.elem_size = 1;
+    spec.type_id = fifo->type_id;
+    spec.layout = fifo->layout;
+    spec.dtype = fifo->dtype;
+    if (!gp_table_edge_set_tensor_spec(top->tree_wires, edge, &spec)) return fail("cannot configure the wire's FIFO");
+    if (!gp_canvas_add_tree_wire(from->ctx, from_module, from_contact, 1, top->tree_wires, edge) ||
+        !gp_canvas_add_tree_wire(to->ctx, to_module, to_contact, 0, top->tree_wires, edge))
+        return fail("cannot bind the wire's ends");
+    return edge;
 }
 
 extern "C" int32_t nodus_headless_canvas_root_module(NodusHeadlessGraph* g) {

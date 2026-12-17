@@ -349,6 +349,10 @@ struct GP_CanvasContextImpl {
         int contact = 0;     // GP_CANVAS_PORT_CONTACT_BASE + index
     };
     std::vector<CanvasPortDecl> canvas_ports;
+    // Tree wires (gp_canvas_add_tree_wire): a row port of this canvas bound straight to one FIFO the top of the tree
+    // owns, shared with a row port on another canvas of the tree. No canvas port, no holder relay.
+    struct TreeWire { int module = -1, contact = -1, writer = 0; GP_TableContext* table = nullptr; int edge = -1; };
+    std::vector<TreeWire> tree_wires;
 
     bool thread_mgr_paused = true;
     int thread_mgr_delay_ms = 0;

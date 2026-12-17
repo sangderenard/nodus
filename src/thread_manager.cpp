@@ -238,6 +238,13 @@ static int32_t row_port_publish(void* host, int32_t port, const void* bytes, siz
         return gp_table_edge_publish(b->fifo_table, e.edge_idx, canvas_contact_key(tick_canvas(*b->req), b->mod_idx, contact), bytes,
                                      static_cast<int32_t>(len), &dropped) ? 1 : 0;
     }
+    GP_TableContext* wire = nullptr;
+    int wire_edge = -1;
+    if (gp_canvas_find_tree_wire(tick_canvas(*b->req), b->mod_idx, contact, 1, &wire, &wire_edge)) {
+        int32_t dropped = 0;
+        return gp_table_edge_publish(wire, wire_edge, canvas_contact_key(tick_canvas(*b->req), b->mod_idx, contact), bytes,
+                                     static_cast<int32_t>(len), &dropped) ? 1 : 0;
+    }
     return 0;
 }
 static int32_t row_port_can_publish(void* host, int32_t port, int32_t count) {
@@ -248,6 +255,10 @@ static int32_t row_port_can_publish(void* host, int32_t port, int32_t count) {
         if (e.a_module != b->mod_idx || e.a_contact_idx != contact) continue;
         return gp_table_edge_can_publish(b->fifo_table, e.edge_idx, count) ? 1 : 0;
     }
+    GP_TableContext* wire = nullptr;
+    int wire_edge = -1;
+    if (gp_canvas_find_tree_wire(tick_canvas(*b->req), b->mod_idx, contact, 1, &wire, &wire_edge))
+        return gp_table_edge_can_publish(wire, wire_edge, count) ? 1 : 0;
     return 0;
 }
 static int32_t row_port_connected(void* host, int32_t port) {
@@ -256,7 +267,7 @@ static int32_t row_port_connected(void* host, int32_t port) {
     const int contact = row_port_contact(b->row, port);
     for (const auto& e : b->req->edges)
         if (e.a_module == b->mod_idx && e.a_contact_idx == contact) return 1;
-    return 0;
+    return gp_canvas_find_tree_wire(tick_canvas(*b->req), b->mod_idx, contact, 1, nullptr, nullptr) ? 1 : 0;
 }
 static int32_t row_port_consume(void* host, int32_t port, void* out, size_t capacity, size_t* written) {
     auto* b = static_cast<RowPortBinding*>(host);
@@ -273,6 +284,17 @@ static int32_t row_port_consume(void* host, int32_t port, void* out, size_t capa
         if (!gp_table_edge_consume(b->fifo_table, e.edge_idx, reader, out, static_cast<int32_t>(capacity), &got) || got <= 0) continue;
         if (written) *written = static_cast<size_t>(got);
         return 1;
+    }
+    GP_TableContext* wire = nullptr;
+    int wire_edge = -1;
+    if (gp_canvas_find_tree_wire(tick_canvas(*b->req), b->mod_idx, contact, 0, &wire, &wire_edge)) {
+        const uint64_t reader = canvas_contact_key(tick_canvas(*b->req), b->mod_idx, contact);
+        gp_table_edge_subscribe_ex(wire, wire_edge, reader, /*start_at_head=*/1);
+        int32_t got = 0;
+        if (gp_table_edge_consume(wire, wire_edge, reader, out, static_cast<int32_t>(capacity), &got) && got > 0) {
+            if (written) *written = static_cast<size_t>(got);
+            return 1;
+        }
     }
     return 0;
 }

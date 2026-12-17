@@ -398,6 +398,12 @@ int gp_canvas_declare_port(GP_CanvasContext* ctx, const char* name, int directio
 int gp_canvas_port_count(GP_CanvasContext* ctx);
 int gp_canvas_port_at(GP_CanvasContext* ctx, int ordinal, char* out_name, int out_name_capacity, int* out_direction,
                       int* out_contact, int* out_up);
+// Tree wires: a row port (module, contact) of this canvas bound directly to edge `edge` of `table`, a FIFO the top of
+// the canvas tree owns, as its writer (writer 1) or reader (0). The scheduler's row port access finds it when the
+// canvas has no edge at that contact. Set at a quiescent boundary. add returns 1; find returns 1 and the binding.
+int gp_canvas_add_tree_wire(GP_CanvasContext* ctx, int module, int contact, int writer, GP_TableContext* table, int edge);
+int gp_canvas_find_tree_wire(GP_CanvasContext* ctx, int module, int contact, int writer, GP_TableContext** out_table,
+                             int* out_edge);
 // This canvas's ROOT module index (the context-taking form of gp_canvas_get_root_module_idx), or -1.
 int gp_canvas_root_module_of(GP_CanvasContext* ctx);
 // A row's saved state (ITool::serialize / deserialize), the bytes a ROW_STATE record carries; set it at a quiescent

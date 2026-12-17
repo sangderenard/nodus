@@ -50,6 +50,27 @@ extern "C" int gp_canvas_declare_port(GP_CanvasContext* ctx_, const char* name, 
     return d.contact;
 }
 
+extern "C" int gp_canvas_add_tree_wire(GP_CanvasContext* ctx_, int module, int contact, int writer, GP_TableContext* table,
+                                       int edge) {
+    auto* c = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!c || !table || module < 0 || contact < 0 || edge < 0) return 0;
+    c->tree_wires.push_back({module, contact, writer ? 1 : 0, table, edge});
+    return 1;
+}
+
+extern "C" int gp_canvas_find_tree_wire(GP_CanvasContext* ctx_, int module, int contact, int writer,
+                                        GP_TableContext** out_table, int* out_edge) {
+    auto* c = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!c) return 0;
+    for (const auto& w : c->tree_wires)
+        if (w.module == module && w.contact == contact && w.writer == (writer ? 1 : 0)) {
+            if (out_table) *out_table = w.table;
+            if (out_edge) *out_edge = w.edge;
+            return 1;
+        }
+    return 0;
+}
+
 extern "C" int gp_canvas_port_count(GP_CanvasContext* ctx_) {
     auto* c = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
     return c ? static_cast<int>(c->canvas_ports.size()) : -1;
