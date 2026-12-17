@@ -523,6 +523,14 @@ NODUS_HEADLESS_API NodusHeadlessGraph* nodus_headless_canvas_parent(NodusHeadles
 // quiescent boundary. Row ports only (a plugin row's or a canvas row's), not Input/Output rows. Not saved with the
 // canvas: whoever builds the tree wires it again. Returns the wire's index in the top's wire table, or -1 (error says
 // why).
+// A direct wire unplugged and plugged back (a cable pulled and reseated): unplugging unbinds both ends, so the writer's
+// port is no longer connected and the reader reads nothing; the FIFO keeps what it held. `tree` is any canvas of the
+// tree. 1 on success; connected is 1 when plugged, 0 unplugged, -1 no such wire.
+NODUS_HEADLESS_API int32_t nodus_headless_set_wire_plugged(NodusHeadlessGraph* tree, int32_t wire, int32_t plugged);
+NODUS_HEADLESS_API int32_t nodus_headless_wire_plugged(NodusHeadlessGraph* tree, int32_t wire);
+// Edge On-Change for a direct wire (as nodus_headless_set_edge_on_change for a canvas edge): an unchanged send does not
+// advance it. 1 on success.
+NODUS_HEADLESS_API int32_t nodus_headless_set_wire_on_change(NodusHeadlessGraph* tree, int32_t wire, int32_t on);
 NODUS_HEADLESS_API int32_t nodus_headless_connect_across(NodusHeadlessGraph* from, int32_t from_module,
                                                           int32_t from_contact, NodusHeadlessGraph* to,
                                                           int32_t to_module, int32_t to_contact, const char* name,

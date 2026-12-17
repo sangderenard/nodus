@@ -279,6 +279,28 @@ void across_case(const char* tool_id, const std::filesystem::path& dir) {
     CHECK(got == wanted);
     std::printf("direct wire across the tree: %zu of %zu values arrived in order, no canvas port declared\n", got.size(),
                 wanted.size());
+    // Unplugged, the wire carries nothing; plugged back, the next value arrives.
+    const auto pass_one = [&](float v) {
+        nodus_headless_canvas_port_publish(a, "in", &v, sizeof(v));
+        float seen = 0.0f;
+        for (int tick = 0; tick < 200 && seen == 0.0f; ++tick) {
+            nodus_headless_step(top, 1.0 / 60.0);
+            for (;;) {
+                float out = 0.0f;
+                size_t w = 0;
+                if (!nodus_headless_canvas_port_consume(b, "out", &out, sizeof(out), &w) || w != sizeof(out)) break;
+                if (out != 0.0f) seen = out;
+            }
+        }
+        return seen;
+    };
+    CHECK(nodus_headless_wire_plugged(a, wire) == 1);
+    CHECK(nodus_headless_set_wire_plugged(b, wire, 0) && nodus_headless_wire_plugged(top, wire) == 0);
+    CHECK(pass_one(13.0f) == 0.0f);
+    CHECK(nodus_headless_set_wire_plugged(mid[0], wire, 1) && nodus_headless_wire_plugged(top, wire) == 1);
+    const float after = pass_one(14.0f);
+    CHECK(after == 13.0f || after == 14.0f);
+    std::printf("unplugged: nothing arrived; plugged back: %g arrived\n", after);
     nodus_headless_destroy(top);
 }
 

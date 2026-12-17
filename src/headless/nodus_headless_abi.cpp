@@ -94,6 +94,12 @@ struct NodusHeadlessGraph {
     int32_t parent_module = -1, parent_row = -1;
     // At the top of a tree: the FIFOs of the tree's direct wires (nodus_headless_connect_across), one edge each.
     GP_TableContext* tree_wires = nullptr;
+    struct TreeWireEnds {
+        NodusHeadlessGraph* from = nullptr; int32_t from_module = -1, from_contact = -1;
+        NodusHeadlessGraph* to = nullptr; int32_t to_module = -1, to_contact = -1;
+        bool plugged = true;
+    };
+    std::vector<TreeWireEnds> tree_wire_ends;
 };
 
 namespace {
@@ -1867,7 +1873,43 @@ extern "C" int32_t nodus_headless_connect_across(NodusHeadlessGraph* from, int32
     if (!gp_canvas_add_tree_wire(from->ctx, from_module, from_contact, 1, top->tree_wires, edge) ||
         !gp_canvas_add_tree_wire(to->ctx, to_module, to_contact, 0, top->tree_wires, edge))
         return fail("cannot bind the wire's ends");
+    if (top->tree_wire_ends.size() <= static_cast<size_t>(edge)) top->tree_wire_ends.resize(static_cast<size_t>(edge) + 1);
+    top->tree_wire_ends[static_cast<size_t>(edge)] = {from, from_module, from_contact, to, to_module, to_contact, true};
     return edge;
+}
+
+static NodusHeadlessGraph* tree_top(NodusHeadlessGraph* g) {
+    while (g && g->parent) g = g->parent;
+    return g;
+}
+
+extern "C" int32_t nodus_headless_wire_plugged(NodusHeadlessGraph* tree, int32_t wire) {
+    auto* top = tree_top(tree);
+    if (!top || wire < 0 || static_cast<size_t>(wire) >= top->tree_wire_ends.size() ||
+        !top->tree_wire_ends[static_cast<size_t>(wire)].from) return -1;
+    return top->tree_wire_ends[static_cast<size_t>(wire)].plugged ? 1 : 0;
+}
+
+extern "C" int32_t nodus_headless_set_wire_on_change(NodusHeadlessGraph* tree, int32_t wire, int32_t on) {
+    auto* top = tree_top(tree);
+    if (nodus_headless_wire_plugged(tree, wire) < 0 || (on != 0 && on != 1)) return 0;
+    return gp_table_edge_set_delta_mode(top->tree_wires, wire, on);
+}
+
+extern "C" int32_t nodus_headless_set_wire_plugged(NodusHeadlessGraph* tree, int32_t wire, int32_t plugged) {
+    auto* top = tree_top(tree);
+    if (nodus_headless_wire_plugged(tree, wire) < 0) return 0;
+    auto& ends = top->tree_wire_ends[static_cast<size_t>(wire)];
+    if (ends.plugged == (plugged != 0)) return 1;
+    if (plugged) {
+        if (!gp_canvas_add_tree_wire(ends.from->ctx, ends.from_module, ends.from_contact, 1, top->tree_wires, wire) ||
+            !gp_canvas_add_tree_wire(ends.to->ctx, ends.to_module, ends.to_contact, 0, top->tree_wires, wire)) return 0;
+    } else {
+        gp_canvas_remove_tree_wire(ends.from->ctx, top->tree_wires, wire);
+        gp_canvas_remove_tree_wire(ends.to->ctx, top->tree_wires, wire);
+    }
+    ends.plugged = plugged != 0;
+    return 1;
 }
 
 extern "C" int32_t nodus_headless_canvas_root_module(NodusHeadlessGraph* g) {
