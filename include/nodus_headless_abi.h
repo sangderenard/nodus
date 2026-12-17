@@ -665,6 +665,19 @@ NODUS_HEADLESS_API int32_t nodus_headless_set_module_timing_enabled(NodusHeadles
 NODUS_HEADLESS_API int32_t nodus_headless_get_module_timing(NodusHeadlessGraph* g, int32_t module,
     uint64_t* run_count, double* total_wall_seconds);
 NODUS_HEADLESS_API int32_t nodus_headless_run_to_quiescence(NodusHeadlessGraph* g, double dt, int32_t max_ticks);
+
+// The graph's own clock. Only the top of a tree has one (a nested canvas runs on its holder row's ticks).
+// Started, the runtime ticks the canvas on its own thread every `period_s`, handing each tick the real time
+// since the last one, capped at `max_dt_s`. It submits a tick only when the previous one has completed, so
+// ticks never pile up: a slow tick makes the next one's dt longer, it never queues a backlog. Hook ports and
+// contract ports are served at each boundary, as nodus_headless_step serves them.
+// While the clock runs, nodus_headless_step and nodus_headless_run_to_quiescence refuse (return 0): nothing
+// outside the runtime advances the graph. Callers put input on ports and take output off them.
+// start returns 0 on a nested canvas, a bad period, or a clock already running.
+NODUS_HEADLESS_API int32_t nodus_headless_clock_start(NodusHeadlessGraph* g, double period_s, double max_dt_s);
+NODUS_HEADLESS_API int32_t nodus_headless_clock_stop(NodusHeadlessGraph* g);
+// Ticks the clock has completed since it started (0 if it never ran).
+NODUS_HEADLESS_API uint64_t nodus_headless_clock_ticks(const NodusHeadlessGraph* g);
 NODUS_HEADLESS_API int32_t nodus_headless_is_quiescent(const NodusHeadlessGraph* g);
 
 // Step census: every nodus_headless_step since the process started, process-wide.

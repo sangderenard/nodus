@@ -29,6 +29,8 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <chrono>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -214,6 +216,64 @@ std::vector<uint8_t> row_state_of(const std::vector<uint8_t>& canvas) {
 // holds B, each A and B the pass child ("in" -> pass -> "out"). One wire runs from A's holder row port "out" in P to
 // B's holder row port "in" in Q: one FIFO the top owns, no canvas port declared on P, Q or T. Values pushed on A's
 // "in" come out of B's "out" in order.
+// The same nested canvas, run by the graph's own clock: this thread only puts values on "feed" and takes them off
+// "result", never stepping. A step taken while the clock runs is refused; the nested canvas inside the canvas row is
+// refused a clock of its own (it runs on its holder row's ticks).
+void clock_case(const char* tool_id, const std::filesystem::path& dir) {
+    const std::vector<uint8_t> state = child_canvas_state(dir, -1);
+    NodusHeadlessGraph* parent = nodus_headless_create();
+    CHECK(parent != nullptr);
+    if (!parent) return;
+    const int32_t feed = pass_table(parent, "feed");
+    const NodusHeadlessFifoConfig fifo = float_fifo();
+    CHECK(nodus_headless_declare_input_port_ex(parent, "feed", feed, 0, &fifo));
+    const int32_t holder = add_module(parent, "holder");
+    const int32_t row = nodus_headless_bind_plugin_tool(parent, holder, tool_id);
+    CHECK(row >= 0);
+    CHECK(nodus_headless_set_row_state(parent, holder, row, state.data(), state.size()));
+    const int32_t result = nodus_headless_declare_canvas_port(parent, "result", kCanvasPortOut, 1);
+    const int32_t root = nodus_headless_canvas_root_module(parent);
+    CHECK(edge(parent, feed, 1, holder, kRowPortBase + row * kRowPortStride + 0));
+    CHECK(edge(parent, holder, kRowPortBase + row * kRowPortStride + 1, root, result));
+    CHECK(nodus_headless_step(parent, 1.0 / 60.0));   // the canvas row opens its canvas on its first tick
+
+    NodusHeadlessGraph* nested = nodus_headless_row_canvas(parent, holder, row);
+    CHECK(nested != nullptr && !nodus_headless_clock_start(nested, 1.0 / 120.0, 0.1));
+    CHECK(!nodus_headless_clock_start(parent, 0.0, 0.1));
+    CHECK(nodus_headless_clock_start(parent, 1.0 / 240.0, 0.1));
+    CHECK(!nodus_headless_clock_start(parent, 1.0 / 240.0, 0.1));   // one clock
+    CHECK(!nodus_headless_step(parent, 1.0 / 60.0));
+
+    std::vector<float> got;
+    int next = 1;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (static_cast<int>(got.size()) < 12 && std::chrono::steady_clock::now() < deadline) {
+        if (next <= 12) {
+            const float v = static_cast<float>(next);
+            NodusHeadlessPublishResult r{};
+            if (nodus_headless_push_token_ex(parent, "feed", &v, sizeof(v), &r) && r.accepted) ++next;
+        }
+        for (;;) {
+            float v = 0.0f;
+            size_t w = 0;
+            if (!nodus_headless_canvas_port_consume(parent, "result", &v, sizeof(v), &w) || w != sizeof(v)) break;
+            if (v != 0.0f) got.push_back(v);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const uint64_t ticks = nodus_headless_clock_ticks(parent);
+    CHECK(nodus_headless_clock_stop(parent));
+    CHECK(!nodus_headless_clock_stop(parent));
+    CHECK(nodus_headless_step(parent, 1.0 / 60.0));   // stopped, the graph may be stepped again
+    std::vector<float> wanted;
+    for (int i = 1; i <= 12; ++i) wanted.push_back(static_cast<float>(i));
+    CHECK(got == wanted);
+    CHECK(ticks > 0);
+    std::printf("own clock: %zu of %zu values arrived in order over %llu clock ticks, no step taken\n", got.size(),
+                wanted.size(), static_cast<unsigned long long>(ticks));
+    nodus_headless_destroy(parent);
+}
+
 void across_case(const char* tool_id, const std::filesystem::path& dir) {
     const std::vector<uint8_t> child = child_canvas_state(dir, -1);
     // P and Q: a canvas holding one canvas row with the pass child.
@@ -600,6 +660,7 @@ int main(int argc, char** argv) {
     path_case(dir);
     tensor_custody_case(dir);
     across_case(tool_id, dir);
+    clock_case(tool_id, dir);
 
     if (failures) { std::fprintf(stderr, "%d check(s) failed\n", failures); return 1; }
     std::printf("OK\n");

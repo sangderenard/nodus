@@ -31,7 +31,10 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <chrono>
+#include <condition_variable>
 #include <mutex>
+#include <thread>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -88,6 +91,14 @@ struct NodusHeadlessGraph {
     // Hosted links of this canvas: LINK_HOST records, written by a save (nodus_headless_open_link_host, load).
     struct LinkHostRecord { std::string id, name; uint16_t port = 0; int32_t flags = 0; std::string key_file; };
     std::vector<LinkHostRecord> link_hosts;
+
+    // The graph's own clock (nodus_headless_clock_start): a runtime thread ticking the top canvas in real time.
+    std::thread clock;
+    std::mutex clock_mu;
+    std::condition_variable clock_cv;
+    bool clock_stop = false;
+    std::atomic<bool> clock_running{false};
+    std::atomic<uint64_t> clock_ticks{0};
 
     // Its place in the tree: the canvas holding it and the holder row (set by nodus_headless_row_canvas). Null: top.
     NodusHeadlessGraph* parent = nullptr;
@@ -443,6 +454,7 @@ extern "C" void nodus_headless_tensor_destroy(uint64_t handle) {
 
 extern "C" void nodus_headless_destroy(NodusHeadlessGraph* g) {
     if (!g) return;
+    nodus_headless_clock_stop(g);
     // Listeners and sockets go before the graph. The negotiators are
     // process-owned and are deliberately NOT released here.
     g->contract_ports.clear();
@@ -2431,6 +2443,7 @@ extern "C" int32_t nodus_headless_step(NodusHeadlessGraph* g, double dt) {
                          static_cast<unsigned long long>(n), dt);
         if (level >= 2) std::abort();
     }
+    if (g->clock_running.load(std::memory_order_acquire)) return 0;   // the graph's own clock advances it
     g->contract_ports.pre_step();
     int32_t rc = gp_canvas_step(g->ctx, static_cast<float>(dt));
     // gp_canvas_step intentionally remains asynchronous for the interactive
@@ -2462,6 +2475,73 @@ extern "C" int32_t nodus_headless_is_quiescent(const NodusHeadlessGraph* g) {
         }
     }
     return 1;
+}
+
+extern "C" int32_t nodus_headless_clock_start(NodusHeadlessGraph* g, double period_s, double max_dt_s) {
+    if (!g || !g->ctx || g->parent || !(period_s > 0.0) || !(max_dt_s >= period_s)) return 0;
+    if (g->clock_running.exchange(true, std::memory_order_acq_rel)) return 0;
+    // Whatever was submitted before the clock is finished first, so its first boundary starts clean.
+    gp_canvas_wait_for_thread_manager(g->ctx);
+    {
+        std::lock_guard<std::mutex> lk(g->clock_mu);
+        g->clock_stop = false;
+    }
+    g->clock_ticks.store(0, std::memory_order_relaxed);
+    g->clock = std::thread([g, period_s, max_dt_s] {
+        using clock = std::chrono::steady_clock;
+        const auto period = std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(period_s));
+        auto last = clock::now();
+        auto next = last + period;
+        bool submitted = false;
+        std::unique_lock<std::mutex> lk(g->clock_mu);
+        while (!g->clock_stop) {
+            lk.unlock();
+            if (gp_canvas_ticks_in_flight(g->ctx) == 0) {
+                if (submitted) {
+                    // The boundary between ticks: the one submitted has run, the next has not begun.
+                    ++g->tick_id;
+                    g->clock_ticks.fetch_add(1, std::memory_order_relaxed);
+                    serve_hook_ports(g);
+                    g->contract_ports.post_step();
+                }
+                const auto now = clock::now();
+                const double dt = std::min(std::chrono::duration<double>(now - last).count(), max_dt_s);
+                last = now;
+                g->contract_ports.pre_step();
+                submitted = gp_canvas_step(g->ctx, static_cast<float>(dt)) != 0;
+                if (!submitted) g->contract_ports.post_step();
+            }
+            lk.lock();
+            // Until the next period; a tick still running is looked at again then, its dt growing meanwhile.
+            g->clock_cv.wait_until(lk, next, [g] { return g->clock_stop; });
+            next = std::max(next + period, clock::now());
+        }
+        lk.unlock();
+        if (submitted) {
+            gp_canvas_wait_for_thread_manager(g->ctx);
+            ++g->tick_id;
+            g->clock_ticks.fetch_add(1, std::memory_order_relaxed);
+            serve_hook_ports(g);
+            g->contract_ports.post_step();
+        }
+    });
+    return 1;
+}
+
+extern "C" int32_t nodus_headless_clock_stop(NodusHeadlessGraph* g) {
+    if (!g || !g->clock.joinable()) return 0;
+    {
+        std::lock_guard<std::mutex> lk(g->clock_mu);
+        g->clock_stop = true;
+    }
+    g->clock_cv.notify_all();
+    g->clock.join();
+    g->clock_running.store(false, std::memory_order_release);
+    return 1;
+}
+
+extern "C" uint64_t nodus_headless_clock_ticks(const NodusHeadlessGraph* g) {
+    return g ? g->clock_ticks.load(std::memory_order_relaxed) : 0;
 }
 
 extern "C" int32_t nodus_headless_run_to_quiescence(NodusHeadlessGraph* g, double dt, int32_t max_ticks) {
