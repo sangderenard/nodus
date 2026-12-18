@@ -1387,8 +1387,14 @@ extern "C" int32_t nodus_headless_set_edge_delay(NodusHeadlessGraph* g, int32_t 
     return gp_canvas_set_edge_delay(g->ctx, canvas_edge_idx, frames);
 }
 
+static int32_t move_row_impl(NodusHeadlessGraph* g, int32_t module, int32_t from, int32_t to, char* error,
+                             int32_t error_capacity, bool through_io);
 extern "C" int32_t nodus_headless_move_row(NodusHeadlessGraph* g, int32_t module, int32_t from, int32_t to, char* error,
                                            int32_t error_capacity) {
+    return move_row_impl(g, module, from, to, error, error_capacity, false);
+}
+static int32_t move_row_impl(NodusHeadlessGraph* g, int32_t module, int32_t from, int32_t to, char* error,
+                             int32_t error_capacity, bool through_io) {
     auto fail = [&](const std::string& why) {
         if (error && error_capacity > 0) std::snprintf(error, static_cast<size_t>(error_capacity), "%s", why.c_str());
         return 0;
@@ -1439,7 +1445,8 @@ extern "C" int32_t nodus_headless_move_row(NodusHeadlessGraph* g, int32_t module
     }
     for (auto it = cut.rbegin(); it != cut.rend(); ++it)
         if (!nodus_headless_remove_edge(g, *it)) return fail("cannot unplug edge " + std::to_string(*it));
-    if (!gp_canvas_move_module_row(g->ctx, module, from, to)) return fail("only Tool rows move, past no Input or Output row");
+    if (!gp_canvas_move_module_row_ex(g->ctx, module, from, to, through_io ? 1 : 0))
+        return fail("only Tool rows move, past no Input or Output row");
     auto renumber = [&](int contact) {
         int r = 0, p = 0;
         if (!shifted(contact, &r, &p)) return contact;
@@ -1510,6 +1517,22 @@ extern "C" int32_t nodus_headless_add_rack(NodusHeadlessGraph* g, const char* id
             return -1;
     }
     return rack;
+}
+
+extern "C" int32_t nodus_headless_add_rack_machine(NodusHeadlessGraph* g, int32_t rack, const char* canvas_row_id,
+                                                   char* error, int32_t error_capacity) {
+    auto fail = [&](const char* why) {
+        if (error && error_capacity > 0) std::snprintf(error, static_cast<size_t>(error_capacity), "%s", why);
+        return -1;
+    };
+    if (!g || !g->ctx || !canvas_row_id) return fail("no canvas");
+    const int32_t rows = nodus_headless_get_module_row_count(g, rack);
+    if (rows < 4) return fail("not a rack");
+    // RING IN | unpack | machines | [ring controller] | pack | RING OUT: the controller is there when the rack is addressed.
+    const bool controlled = nodus_headless_get_module_row_addresses(g, rack, nullptr, 0, nullptr) >= 0;
+    const int32_t at = rows - 2 - (controlled ? 1 : 0);
+    if (gp_canvas_module_push_plugin_row(g->ctx, rack, canvas_row_id) < 0) return fail("the canvas row did not mount");
+    return move_row_impl(g, rack, rows, at, error, error_capacity, true) ? at : -1;
 }
 
 extern "C" int32_t nodus_headless_set_port_empty(NodusHeadlessGraph* g, int32_t module, int32_t contact, int32_t setting) {

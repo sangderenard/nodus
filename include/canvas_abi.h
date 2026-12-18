@@ -571,6 +571,9 @@ typedef struct GP_CanvasModuleRowDesc {
 // numbered by row, so this moves no cable: the caller re-lays what was plugged into a shifted row's ports
 // (nodus_headless_move_row does). Input and Output rows are not moved, and no row passes one. 1 on success.
 int gp_canvas_move_module_row(GP_CanvasContext* ctx, int module_idx, int from, int to);
+// The same, and with through_io a Tool row may pass Input and Output rows (a rack placing a new machine ahead of its
+// RING OUT; an Input or Output row itself never moves).
+int gp_canvas_move_module_row_ex(GP_CanvasContext* ctx, int module_idx, int from, int to, int through_io);
 int gp_canvas_set_module_rows(GP_CanvasContext* ctx, int module_idx,
                               const GP_CanvasModuleRowDesc* rows, int row_count);
 // Read one materialized semantic row.  Plugin stack effects are obtained from

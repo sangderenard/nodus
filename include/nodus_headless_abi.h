@@ -277,6 +277,10 @@ NODUS_HEADLESS_API int32_t nodus_headless_move_row(NodusHeadlessGraph* g, int32_
 // after its machines and before the pack: the table is addressed, and the controller's hooks go to this canvas's hook
 // port "<identity>.hooks", its results back. A machine's ring card (ring_card.cpp) addressed to the controller's row
 // (nodus_headless_row_address) puts its requests on the ring, and the canvas applies them.
+// One more machine in a rack made by nodus_headless_add_rack: a canvas row (canvas_row_id) after the rack's last
+// machine, ahead of its ring controller and pack. Returns the new machine's row, or -1 with a reason.
+NODUS_HEADLESS_API int32_t nodus_headless_add_rack_machine(NodusHeadlessGraph* g, int32_t rack, const char* canvas_row_id,
+                                                           char* error, int32_t error_capacity);
 NODUS_HEADLESS_API int32_t nodus_headless_add_rack(NodusHeadlessGraph* g, const char* identity, int32_t machines,
                                                    const char* unpack_id, const char* canvas_row_id, const char* pack_id);
 NODUS_HEADLESS_API int32_t nodus_headless_set_port_empty(NodusHeadlessGraph* g, int32_t module, int32_t contact, int32_t setting);

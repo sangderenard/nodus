@@ -5958,6 +5958,10 @@ extern "C" int gp_canvas_bind_plugin_tool(GP_CanvasContext* ctx_, int module_idx
 }
 
 extern "C" int gp_canvas_move_module_row(GP_CanvasContext* ctx_, int module_idx, int from, int to) {
+    return gp_canvas_move_module_row_ex(ctx_, module_idx, from, to, 0);
+}
+
+extern "C" int gp_canvas_move_module_row_ex(GP_CanvasContext* ctx_, int module_idx, int from, int to, int through_io) {
     GP_CanvasContextImpl* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
     if (!ctx || module_idx < 0 || module_idx >= static_cast<int>(ctx->modules.size())) return 0;
     ensure_module_row_order(ctx, module_idx);
@@ -5967,8 +5971,9 @@ extern "C" int gp_canvas_move_module_row(GP_CanvasContext* ctx_, int module_idx,
     if (from < 0 || to < 0 || from >= n || to >= n) return 0;
     if (from == to) return 1;
     const int lo = std::min(from, to), hi = std::max(from, to);
-    for (int r = lo; r <= hi; ++r)
-        if (rows[static_cast<size_t>(r)].kind != ModuleRowKind::Tool) return 0;   // no IO row moves, none is passed
+    if (rows[static_cast<size_t>(from)].kind != ModuleRowKind::Tool) return 0;   // no IO row moves
+    for (int r = lo; r <= hi && !through_io; ++r)
+        if (rows[static_cast<size_t>(r)].kind != ModuleRowKind::Tool) return 0;   // none is passed
     if (module_idx >= static_cast<int>(ctx->module_plugin_instances.size())) ctx->module_plugin_instances.resize(module_idx + 1);
     auto& insts = ctx->module_plugin_instances[module_idx];
     if (insts.size() < rows.size()) insts.resize(rows.size());

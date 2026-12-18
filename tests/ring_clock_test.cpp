@@ -299,6 +299,20 @@ int main(int argc, char** argv) {
                 setting == nodus::kPortEmptyHold ? "ok  " : "FAIL");
     nodus_headless_destroy(room);
 
+    // A machine added to a rack after it was made: it goes after the last machine, ahead of the ring controller.
+    {
+        NodusHeadlessGraph* g = nodus_headless_create();
+        const int r = nodus_headless_add_rack(g, "late-rack", 1, unpack_id.c_str(), row_id.c_str(), pack_id.c_str());
+        char error[256] = {};
+        const int added = nodus_headless_add_rack_machine(g, r, row_id.c_str(), error, sizeof(error));
+        CHECK(r >= 0 && added == 3 && nodus_headless_get_module_row_count(g, r) == 7);
+        CHECK(nodus_headless_set_row_state(g, r, added, state.data(), state.size()) &&
+              nodus_headless_row_canvas(g, r, added) != nullptr && nodus_headless_row_address(g, r, added) != 0);
+        std::printf("%s a machine added to a made rack is row %d of 7, addressed, holding its canvas %s\n",
+                    added == 3 ? "ok  " : "FAIL", added, error);
+        nodus_headless_destroy(g);
+    }
+
     // A table's skip count and pause are saved with its canvas.
     {
         NodusHeadlessGraph* g = nodus_headless_create();
