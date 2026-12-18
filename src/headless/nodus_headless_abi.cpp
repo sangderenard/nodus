@@ -110,6 +110,11 @@ struct NodusHeadlessGraph {
     std::unordered_map<int32_t, std::string> module_identity;
     // Row addresses set by hand on addressed tables (nodus_headless_set_row_address): table -> row -> address.
     std::unordered_map<int32_t, std::map<int32_t, uint64_t>> row_address_set;
+    // Hook requests for tables that were running Free (canvas_hook.h): each such table is switched to Sequential, so the
+    // next tick stops and joins its Free worker and runs it on the tick; at the boundary after that tick its requests
+    // are run and it goes back to Free. Port name and request bytes, in arrival order; the tables to put back.
+    std::vector<std::pair<std::string, std::vector<uint8_t>>> hook_parked;
+    std::vector<int32_t> hook_refree;
     // Its place in the tree: the canvas holding it and the holder row (set by nodus_headless_row_canvas). Null: top.
     NodusHeadlessGraph* parent = nullptr;
     int32_t parent_module = -1, parent_row = -1;
@@ -2884,7 +2889,7 @@ int32_t run_hook_request(NodusHeadlessGraph* g, const nodus::canvas_hook::Reques
     const int32_t modules = nodus_headless_get_module_count(g);
     if (h.module < 0 || h.module >= modules) return -1;
     int32_t mode = -1;
-    if (nodus_headless_get_module_exec_mode(g, h.module, &mode) && mode == 3) return -1;   // free-running: not quiescent
+    if (nodus_headless_get_module_exec_mode(g, h.module, &mode) && mode == 3) return -1;   // free-running: parked first
     switch (static_cast<Op>(h.op)) {
     case Op::PushRow: {
         const int32_t row = text.empty() ? -1 : nodus_headless_push_plugin_row(g, h.module, text.c_str());
@@ -2931,7 +2936,35 @@ int32_t run_hook_request(NodusHeadlessGraph* g, const nodus::canvas_hook::Reques
     return -1;
 }
 
+// One request's bytes run on the canvas and its result put on the hook port's result edge (destroyed if refused).
+void answer_hook_request(NodusHeadlessGraph* g, const char* name, const std::vector<uint8_t>& bytes) {
+    nodus::canvas_hook::Result result;
+    nodus::canvas_hook::RequestHead h;
+    std::string text;
+    const uint8_t* data = nullptr;
+    if (nodus::canvas_hook::parse(bytes.data(), bytes.size(), h, text, data)) {
+        result.op = h.op;
+        result.tag = h.tag;
+        result.value = run_hook_request(g, h, text, data);
+        result.status = result.value >= 0 ? 1 : 0;
+    }
+    const uint64_t shape[1] = {sizeof(result)};
+    const uint64_t out = nodus_tensor_create(NODUS_DTYPE_U8, 1, shape);
+    if (!out) return;
+    if (nodus_tensor_write(out, 0, &result, sizeof(result)) != static_cast<int64_t>(sizeof(result)) ||
+        !gp_canvas_hook_publish(g->ctx, name, &out, sizeof(out)))
+        nodus_tensor_destroy(out);
+}
+
 void serve_hook_ports(NodusHeadlessGraph* g) {
+    // The requests parked for tables that were Free: those tables ran this tick Sequential, so they are quiescent now.
+    if (!g->hook_parked.empty()) {
+        auto parked = std::move(g->hook_parked);
+        g->hook_parked.clear();
+        for (const auto& [name, bytes] : parked) answer_hook_request(g, name.c_str(), bytes);
+        for (int32_t m : g->hook_refree) nodus_headless_set_module_exec_mode(g, m, 3);
+        g->hook_refree.clear();
+    }
     const int32_t ports = gp_canvas_port_count(g->ctx);
     for (int32_t i = 0; i < ports; ++i) {
         char name[128] = {};
@@ -2942,28 +2975,28 @@ void serve_hook_ports(NodusHeadlessGraph* g) {
             uint64_t handle = 0;
             int written = 0;
             if (!gp_canvas_hook_consume(g->ctx, name, &handle, sizeof(handle), &written) || written != sizeof(handle)) break;
-            nodus::canvas_hook::Result result;
+            std::vector<uint8_t> bytes;
             NodusTensorDesc d{};
             if (handle && nodus_tensor_describe(handle, &d) == NODUS_OK && d.dtype == NODUS_DTYPE_U8 && d.rank == 1) {
-                std::vector<uint8_t> bytes(static_cast<size_t>(d.shape[0]));
-                nodus::canvas_hook::RequestHead h;
-                std::string text;
-                const uint8_t* data = nullptr;
-                if (nodus_tensor_read(handle, 0, bytes.data(), bytes.size()) == static_cast<int64_t>(bytes.size()) &&
-                    nodus::canvas_hook::parse(bytes.data(), bytes.size(), h, text, data)) {
-                    result.op = h.op;
-                    result.tag = h.tag;
-                    result.value = run_hook_request(g, h, text, data);
-                    result.status = result.value >= 0 ? 1 : 0;
-                }
+                bytes.resize(static_cast<size_t>(d.shape[0]));
+                if (nodus_tensor_read(handle, 0, bytes.data(), bytes.size()) != static_cast<int64_t>(bytes.size()))
+                    bytes.clear();
             }
             if (handle) nodus_tensor_destroy(handle);
-            const uint64_t shape[1] = {sizeof(result)};
-            const uint64_t out = nodus_tensor_create(NODUS_DTYPE_U8, 1, shape);
-            if (!out) continue;
-            if (nodus_tensor_write(out, 0, &result, sizeof(result)) != static_cast<int64_t>(sizeof(result)) ||
-                !gp_canvas_hook_publish(g->ctx, name, &out, sizeof(out)))
-                nodus_tensor_destroy(out);
+            // A request for a Free table: switch the table to Sequential and park the request for the next boundary.
+            nodus::canvas_hook::RequestHead h;
+            std::string text;
+            const uint8_t* data = nullptr;
+            int32_t mode = -1;
+            if (nodus::canvas_hook::parse(bytes.data(), bytes.size(), h, text, data) && h.module >= 0 &&
+                h.module < nodus_headless_get_module_count(g) && nodus_headless_get_module_exec_mode(g, h.module, &mode) &&
+                mode == 3) {
+                nodus_headless_set_module_exec_mode(g, h.module, 0);
+                g->hook_refree.push_back(h.module);
+                g->hook_parked.emplace_back(name, std::move(bytes));
+                continue;
+            }
+            answer_hook_request(g, name, bytes);
         }
     }
 }

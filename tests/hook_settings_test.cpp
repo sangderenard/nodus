@@ -88,6 +88,16 @@ int main() {
     CHECK(nodus_headless_get_edge_contract(g, c, &now) && now.on_change == 1);
     std::printf("%s a contract for an edge the named table does not read is refused\n", now.on_change == 1 ? "ok  " : "FAIL");
 
+    // A Free table: the hook switches it to Sequential for one tick, applies the request, and puts it back in Free.
+    CHECK(nodus_headless_set_module_exec_mode(g, target, 3));
+    for (int k = 0; k < 2; ++k) nodus_headless_step(g, 1.0 / 60.0);
+    ask(g, nodus::canvas_hook::Op::SetPortEmpty, target, 0, nodus::kPortEmptySkip, nullptr, 0);
+    int32_t mode = -1;
+    CHECK(nodus_headless_get_port_empty(g, target, 0, &setting, report) && setting == nodus::kPortEmptySkip);
+    CHECK(nodus_headless_get_module_exec_mode(g, target, &mode) && mode == 3);
+    std::printf("%s a Free table's setting applied through the hook, and the table back in Free\n",
+                setting == nodus::kPortEmptySkip && mode == 3 ? "ok  " : "FAIL");
+
     nodus_headless_destroy(g);
     std::printf("%d failures\n", failures);
     return failures ? 1 : 0;

@@ -7,8 +7,9 @@
 // actions live optimization performs; the canvas mint's learner is their first user (canvas_mint.h).
 //
 // Requests and results ride tensor edges as U8 tensors (the token is the handle). The host destroys a request once
-// read; the reader of a result destroys it. A request's table must step on the canvas's tick: a table that free-runs
-// on its own worker (exec mode 3) is refused, since it is not quiescent between ticks.
+// read; the reader of a result destroys it. A request for a table that free-runs on its own worker (exec mode 3) waits
+// one tick: the table is switched to Sequential, so the next tick stops and joins its worker and runs it on the tick;
+// at the boundary after that tick the request is run, its result sent, and the table goes back to Free.
 //
 // Request "NHK1" v1, little endian:
 //   u32 magic, u32 version, u32 op, u32 text_bytes, u64 tag, i32 module, i32 row, i32 a, i32 b, u32 data_bytes,
