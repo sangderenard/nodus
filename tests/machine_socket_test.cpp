@@ -140,7 +140,14 @@ int main() {
     bench.places = {{"yard", ""}, {"shed", "yard"}, {"lab", ""}};
     bench.at = {{"tool", "shed"}, {"relay", "lab"}};
     bench.chips = {{"tool", "test.socket.adder"}, {"relay", "test.socket.adder"}};
-    bench.cables.push_back({"tool", "sum", "relay", "a", 0, 0, "ribbon"});
+    {
+        nodus::machine::MachineBench::Cable cable{"tool", "sum", "relay", "a"};
+        cable.contract.plugged = 1;
+        char contract_error[128] = {};
+        CHECK(nodus_cable_contract_parse("slots 6 on_change 1 medium ribbon", &cable.contract, contract_error,
+                                         sizeof(contract_error)));
+        bench.cables.push_back(cable);
+    }
     bench.ports = {{"a", "tool", "a", true}, {"b", "tool", "b", true}, {"c", "relay", "b", true},
                    {"total", "relay", "sum", false}};
     auto* house = nodus_headless_create();
@@ -150,6 +157,11 @@ int main() {
     CHECK(made);
     if (!made) std::fprintf(stderr, "%s\n", why.c_str());
     CHECK(built.place.size() == 3 && built.standing.size() == 2);
+    // The cable between the shed and the lab is a direct wire carrying its whole contract.
+    CHECK(built.wires.size() == 1);
+    NodusCableContract laid{};
+    CHECK(made && built.wires.size() == 1 && nodus_headless_get_wire_contract(house, built.wires.begin()->second, &laid) &&
+          laid.fifo.slots == 6 && laid.on_change == 1 && laid.plugged == 1 && std::string(laid.medium) == "ribbon");
     // Nothing crosses a wall: no place holds a port; each cable is one FIFO shared by its two ends' canvases.
     for (const auto& [id, canvas] : built.place) CHECK(nodus_headless_canvas_port_count(canvas) <= 0);
     const auto give = [&](const char* port, double v) {

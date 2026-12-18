@@ -119,6 +119,10 @@ struct NodusHeadlessGraph {
         float sparse_threshold = 0.0f;
         int32_t order = 0;
         std::string medium;
+        // A joined wire (nodus_headless_join_wire): two ordinary table contacts in two canvases sharing one FIFO, held
+        // by `from`'s table at from_edge and shared into `to`'s at to_edge. It stays seated.
+        bool joined = false;
+        int32_t from_edge = -1, to_edge = -1;
     };
     std::vector<TreeWireEnds> tree_wire_ends;
 };
@@ -1916,11 +1920,19 @@ extern "C" int32_t nodus_headless_wire_plugged(NodusHeadlessGraph* tree, int32_t
     return top->tree_wire_ends[static_cast<size_t>(wire)].plugged ? 1 : 0;
 }
 
+// The table and edge holding a wire's FIFO: the tree's wire table, or a joined wire's `from` table.
+static GP_TableContext* wire_fifo(NodusHeadlessGraph* top, const NodusHeadlessGraph::TreeWireEnds& ends, int32_t* edge) {
+    *edge = ends.joined ? ends.from_edge : ends.edge;
+    return ends.joined ? ends.from->table : top->tree_wires;
+}
+
 extern "C" int32_t nodus_headless_set_wire_on_change(NodusHeadlessGraph* tree, int32_t wire, int32_t on) {
     auto* top = tree_top(tree);
     if (nodus_headless_wire_plugged(tree, wire) < 0 || (on != 0 && on != 1)) return 0;
     auto& ends = top->tree_wire_ends[static_cast<size_t>(wire)];
-    if (!gp_table_edge_set_delta_mode(top->tree_wires, ends.edge, on)) return 0;
+    int32_t fifo_edge = -1;
+    GP_TableContext* fifo_table = wire_fifo(top, ends, &fifo_edge);
+    if (!gp_table_edge_set_delta_mode(fifo_table, fifo_edge, on)) return 0;
     ends.on_change = on != 0;
     return 1;
 }
@@ -1930,6 +1942,7 @@ extern "C" int32_t nodus_headless_set_wire_plugged(NodusHeadlessGraph* tree, int
     if (nodus_headless_wire_plugged(tree, wire) < 0) return 0;
     auto& ends = top->tree_wire_ends[static_cast<size_t>(wire)];
     if (ends.plugged == (plugged != 0)) return 1;
+    if (ends.joined) return 0;   // a joined wire stays seated
     if (plugged) {
         // A cable pulled lost what was on it: reseated, the wire runs on a fresh FIFO with the same configuration
         // (a FIFO's configuration is fixed once it has carried a signal).
@@ -2003,8 +2016,10 @@ extern "C" int32_t nodus_headless_get_wire_contract(NodusHeadlessGraph* tree, in
     if (!out || nodus_headless_wire_plugged(tree, wire) < 0) return 0;
     const auto& ends = top->tree_wire_ends[static_cast<size_t>(wire)];
     NodusCableContract c{};
-    if (!read_table_edge_config(top->tree_wires, ends.edge, &c.fifo) ||
-        !gp_table_edge_get_modes(top->tree_wires, ends.edge, &c.on_change, &c.sparse, &c.sparse_accumulate,
+    int32_t fifo_edge = -1;
+    GP_TableContext* fifo_table = wire_fifo(top, ends, &fifo_edge);
+    if (!read_table_edge_config(fifo_table, fifo_edge, &c.fifo) ||
+        !gp_table_edge_get_modes(fifo_table, fifo_edge, &c.on_change, &c.sparse, &c.sparse_accumulate,
                                  &c.sparse_threshold, &c.order)) return 0;
     c.delay = 0;
     c.plugged = ends.plugged ? 1 : 0;
@@ -2019,7 +2034,14 @@ extern "C" int32_t nodus_headless_set_wire_contract(NodusHeadlessGraph* tree, in
     if (!c || c->delay != 0 || (c->plugged != 0 && c->plugged != 1) || c->sparse_threshold < 0.0f ||
         !nodus_headless_get_wire_contract(tree, wire, &now)) return 0;
     auto& ends = top->tree_wire_ends[static_cast<size_t>(wire)];
-    if (!same_fifo(now.fifo, c->fifo)) {
+    if (ends.joined && !same_fifo(now.fifo, c->fifo)) {
+        // A joined wire's FIFO remade: both ends configured afresh and shared again.
+        if (c->plugged != 1 || !configure_table_edge(ends.from, ends.from_edge, c->fifo) ||
+            !configure_table_edge(ends.to, ends.to_edge, c->fifo) ||
+            !gp_table_edge_share(ends.to->table, ends.to_edge, ends.from->table, ends.from_edge) ||
+            !gp_table_edge_subscribe_ex(ends.to->table, ends.to_edge, scalar_reader_key(ends.to_module, ends.to_contact), 1))
+            return 0;
+    } else if (!same_fifo(now.fifo, c->fifo)) {
         const auto& f = c->fifo;
         if (f.token_bytes <= 0 || f.slots <= 0 || f.top_k < 0 || f.top_k > f.slots || f.backend_type != GP_MEM_BACKEND_CPU)
             return 0;
@@ -2055,10 +2077,13 @@ extern "C" int32_t nodus_headless_set_wire_contract(NodusHeadlessGraph* tree, in
     ends.sparse_threshold = c->sparse_threshold;
     ends.order = c->order;
     ends.medium.assign(c->medium, strnlen(c->medium, sizeof(c->medium)));
-    if (!gp_table_edge_set_delta_mode(top->tree_wires, ends.edge, ends.on_change ? 1 : 0) ||
-        !gp_table_edge_set_delta_sparse_mode(top->tree_wires, ends.edge, ends.sparse, ends.sparse_accumulate,
+    int32_t fifo_edge = -1;
+    GP_TableContext* fifo_table = wire_fifo(top, ends, &fifo_edge);
+    if (!gp_table_edge_set_delta_mode(fifo_table, fifo_edge, ends.on_change ? 1 : 0) ||
+        !gp_table_edge_set_delta_sparse_mode(fifo_table, fifo_edge, ends.sparse, ends.sparse_accumulate,
                                              ends.sparse_threshold) ||
-        !gp_table_edge_set_order_mode(top->tree_wires, ends.edge, ends.order)) return 0;
+        !gp_table_edge_set_order_mode(fifo_table, fifo_edge, ends.order)) return 0;
+    if (ends.joined) return c->plugged == 1 ? 1 : 0;
     return nodus_headless_set_wire_plugged(tree, wire, c->plugged);
 }
 
@@ -2969,5 +2994,27 @@ extern "C" int32_t nodus_headless_join(NodusHeadlessGraph* from, int32_t from_mo
     const int32_t a = end(from, from_module, from_contact);
     const int32_t b = end(to, to_module, to_contact);
     if (a < 0 || b < 0 || !gp_table_edge_share(to->table, b, from->table, a)) return 0;
-    return gp_table_edge_subscribe_ex(to->table, b, scalar_reader_key(to_module, to_contact), /*start_at_head=*/1) ? 1 : 0;
+    if (!gp_table_edge_subscribe_ex(to->table, b, scalar_reader_key(to_module, to_contact), /*start_at_head=*/1)) return 0;
+    // Kept as a wire of the tree, so its contract can be read and put like a direct wire's.
+    auto* top = tree_top(from);
+    if (top != tree_top(to)) return 1;
+    NodusHeadlessGraph::TreeWireEnds ends;
+    ends.from = from; ends.from_module = from_module; ends.from_contact = from_contact;
+    ends.to = to; ends.to_module = to_module; ends.to_contact = to_contact;
+    ends.joined = true;
+    ends.from_edge = a;
+    ends.to_edge = b;
+    top->tree_wire_ends.push_back(ends);
+    return 1;
+}
+
+extern "C" int32_t nodus_headless_join_wire(NodusHeadlessGraph* from, int32_t from_module, int32_t from_contact,
+                                            NodusHeadlessGraph* to, int32_t to_module, int32_t to_contact,
+                                            const NodusHeadlessFifoConfig* config) {
+    auto* top = tree_top(from);
+    if (!top || top != tree_top(to)) return -1;
+    const auto before = top->tree_wire_ends.size();
+    if (!nodus_headless_join(from, from_module, from_contact, to, to_module, to_contact, config) ||
+        top->tree_wire_ends.size() != before + 1) return -1;
+    return static_cast<int32_t>(before);
 }

@@ -772,6 +772,11 @@ NODUS_HEADLESS_API int32_t nodus_mesh_operator(int32_t argc, const char* const* 
 NODUS_HEADLESS_API int32_t nodus_headless_join(NodusHeadlessGraph* from, int32_t from_module, int32_t from_contact,
                                                NodusHeadlessGraph* to, int32_t to_module, int32_t to_contact,
                                                const NodusHeadlessFifoConfig* config);
+// nodus_headless_join, kept as a wire of the tree: its index for nodus_headless_get/set_wire_contract (a joined wire
+// stays seated), or -1. Both canvases must be of one tree.
+NODUS_HEADLESS_API int32_t nodus_headless_join_wire(NodusHeadlessGraph* from, int32_t from_module, int32_t from_contact,
+                                                    NodusHeadlessGraph* to, int32_t to_module, int32_t to_contact,
+                                                    const NodusHeadlessFifoConfig* config);
 
 #ifdef __cplusplus
 }

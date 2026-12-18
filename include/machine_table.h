@@ -156,6 +156,9 @@ struct BenchGraph {
     std::map<std::string, NodusHeadlessGraph*> standing;
     // A bench with places: each `port` line's canvas, where the host pushes or pulls it by name.
     std::map<std::string, NodusHeadlessGraph*> port_graph;
+    // A bench with places: each cable between places, by its name, as the direct wire it is (its contract is read and
+    // put with nodus_headless_get/set_wire_contract on any canvas of the tree).
+    std::map<std::string, int32_t> wires;
     struct WantedPort { std::string name, placement; int32_t contact = -1; bool input = true; };
     std::vector<WantedPort> ports_wanted;
     // The silent packets each edge into a delayed input started with (its frames of delay): the host destroys them

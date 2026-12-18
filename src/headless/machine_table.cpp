@@ -374,12 +374,6 @@ static NodusHeadlessFifoConfig cable_fifo_of(const MachineBench::Cable& c, Nodus
     if (k.given & NODUS_CABLE_BACKEND) fifo.backend_type = k.fifo.backend_type;
     return fifo;
 }
-// A cable's modes: what its contract names; a cable between places carries its FIFO only.
-static bool cable_has_modes(const MachineBench::Cable& c) {
-    return (c.contract.given & (NODUS_CABLE_ON_CHANGE | NODUS_CABLE_SPARSE | NODUS_CABLE_ACCUMULATE | NODUS_CABLE_THRESHOLD |
-                                NODUS_CABLE_ORDER)) != 0 ||
-           ((c.contract.given & NODUS_CABLE_PLUGGED) && !c.contract.plugged);
-}
 
 int32_t add_cabled_machine_socket(NodusHeadlessGraph* graph, const MachineTable& table,
                                   const std::string& label, std::string* error) {
@@ -820,16 +814,25 @@ static bool add_placed_bench(NodusHeadlessGraph* graph, const MachineBench& benc
     std::map<std::string, std::vector<Edge>> edges;   // by place
     const NodusHeadlessFifoConfig tensor{8, slots, 0, nodus_headless_abstract_tensor_type_id(), 2, 16, 0};
     struct End { std::string place; int32_t module = -1, contact = -1; };
-    // One cable: an edge when both ends stand in one canvas, else one FIFO the two canvases share (nodus_headless_join),
-    // whatever places lie between them. Joins are made once every canvas's edges are drawn.
-    struct Join { End from, to; NodusHeadlessFifoConfig fifo{}; int delay = 0; std::uint64_t frame = 0; std::string what; };
+    // One cable: an edge when both ends stand in one canvas, else one FIFO the two canvases share
+    // (nodus_headless_join_wire), whatever places lie between them, with no port on any. Its whole contract goes on it.
+    // Those are laid once every canvas's edges are drawn.
+    struct Join {
+        End from, to;
+        NodusHeadlessFifoConfig fifo{};
+        int delay = 0;
+        std::uint64_t frame = 0;
+        std::string name, what;
+        const MachineBench::Cable* cable = nullptr;
+    };
     std::vector<Join> joins;
+    const MachineBench::Cable* routing = nullptr;   // the cable being routed, for its contract
     const auto route = [&](End from, const End& to, const NodusHeadlessFifoConfig& fifo, int delay,
-                           std::uint64_t frame, const std::string&, const std::string& what) {
+                           std::uint64_t frame, const std::string& name, const std::string& what) {
         if (from.place == to.place)
             edges[to.place].push_back({{from.module, from.contact, to.module, to.contact}, fifo, delay, frame, what});
         else
-            joins.push_back({from, to, fifo, delay, frame, what});
+            joins.push_back({from, to, fifo, delay, frame, name, what, routing});
         return true;
     };
 
@@ -845,8 +848,9 @@ static bool add_placed_bench(NodusHeadlessGraph* graph, const MachineBench& benc
                                      "/" + c.to_socket);
         const NodusHeadlessFifoConfig fifo = cable_fifo_of(c, tensor);
         if (fifo.top_k > fifo.slots) return refuse(error, "the cable " + c.from + " > " + c.to + ": keep above its slots");
-        if (cable_has_modes(c) || (c.contract.given & NODUS_CABLE_DELAY))
-            return refuse(error, "the cable " + c.from + " > " + c.to + ": a cable between places carries its FIFO only");
+        if (c.contract.given & NODUS_CABLE_DELAY)
+            return refuse(error, "the cable " + c.from + " > " + c.to + ": its delay is its input's (the kind's `delayed`)");
+        routing = &c;
         const auto late = b->delayed.find(c.to_socket);
         const std::string what = c.from + "/" + c.from_socket + " > " + c.to + "/" + c.to_socket +
                                  (c.contract.medium[0] ? " (" + std::string(c.contract.medium) + ")" : "");
@@ -908,11 +912,28 @@ static bool add_placed_bench(NodusHeadlessGraph* graph, const MachineBench& benc
         (w.input ? out.inputs : out.outputs).push_back(w.name);
     }
     for (const auto& j : joins) {
-        if (j.delay > 0) return refuse(error, "the delayed cable " + j.what + " joins two places: not yet supported");
-        if (!nodus_headless_join(canvases.at(j.from.place).graph, j.from.module, j.from.contact,
-                                 canvases.at(j.to.place).graph, j.to.module, j.to.contact, &j.fifo))
-            return refuse(error, "the cable " + j.what + ": joining " + (j.from.place.empty() ? "the bench" : j.from.place) +
+        if (j.delay > 0) return refuse(error, "the delayed cable " + j.what + " crosses two places: not yet supported");
+        NodusHeadlessGraph* from = canvases.at(j.from.place).graph;
+        const int32_t wire = nodus_headless_join_wire(from, j.from.module, j.from.contact, canvases.at(j.to.place).graph,
+                                                      j.to.module, j.to.contact, &j.fifo);
+        if (wire < 0)
+            return refuse(error, "the cable " + j.what + ": crossing " + (j.from.place.empty() ? "the bench" : j.from.place) +
                                      " to " + (j.to.place.empty() ? "the bench" : j.to.place));
+        if (j.cable) {
+            NodusCableContract put{};
+            if (!nodus_headless_get_wire_contract(from, wire, &put)) return refuse(error, "the cable " + j.what + ": its contract");
+            const auto& k = j.cable->contract;
+            put.on_change = k.on_change;
+            put.sparse = k.sparse;
+            put.sparse_accumulate = k.sparse_accumulate;
+            put.sparse_threshold = k.sparse_threshold;
+            put.order = k.order;
+            put.plugged = (k.given & NODUS_CABLE_PLUGGED) ? k.plugged : 1;
+            std::memcpy(put.medium, k.medium, sizeof(put.medium));
+            if (!nodus_headless_set_wire_contract(from, wire, &put))
+                return refuse(error, "the cable " + j.what + ": its contract");
+        }
+        out.wires[j.name] = wire;
     }
     // An output that goes nowhere still needs somewhere to put its packet: a one-packet port of its own canvas that
     // keeps only the newest, so the table never waits on it.
