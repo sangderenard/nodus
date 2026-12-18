@@ -815,6 +815,13 @@ target_link_libraries(stack_loopback_test PRIVATE nodus_headless nodus_tensor_co
 target_compile_features(stack_loopback_test PUBLIC cxx_std_20)
 target_compile_definitions(stack_loopback_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
 
+# A rack (nodus_headless_add_rack): its stack down machines that are canvas rows, through the ones on the ring.
+add_executable(rack_ring_test tests/rack_ring_test.cpp)
+target_include_directories(rack_ring_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(rack_ring_test PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
+target_compile_features(rack_ring_test PUBLIC cxx_std_20)
+target_compile_definitions(rack_ring_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
+
 # Taps inside one table and Input ports' empty settings (include/port_empty.h): forward and backward taps, zero, skip,
 # hold, wait, saving, and a cable contract's "empty". Run it with a work folder.
 add_executable(stack_tap_test tests/stack_tap_test.cpp)

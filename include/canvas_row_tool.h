@@ -40,6 +40,7 @@
 
 #include <cstdint>
 #include <string>
+#include <cstring>
 #include <vector>
 
 struct NodusHeadlessGraph;
@@ -104,7 +105,14 @@ private:
     std::vector<uint8_t> held_snapshot_;    // the snapshot as last given (a replica's state; a host's if it cannot save)
     uint64_t held_state_ = 0;               // a snapshot tensor the "state" edge refused, offered again
     std::vector<Port> ports_;
-    int32_t ports_seen_ = 0;                // host: canvas ports taken up so far (hook ports are seen, never row ports)
+    int32_t ports_seen_ = 0;
+    uint64_t ring_refused_ = 0;             // stacks the canvas could not take, or that came back unreadable
+    // A canvas's ring ports are the stack's way in and out of the row (owner, 2026-12-18: the 8228's lobe into each
+    // machine): IN "ring_in" takes the table's stack packed, OUT "ring_out" gives the canvas's stack back. Neither is a
+    // row port.
+    static bool is_ring_port(const char* name) {
+        return std::strcmp(name, "ring_in") == 0 || std::strcmp(name, "ring_out") == 0;
+    }                // host: canvas ports taken up so far (hook ports are seen, never row ports)
     bool mesh_ = false;                     // host: "state" carries "NRS1" (readers + snapshot) for the seal row
     std::vector<uint8_t> readers_;          // host: reader kids, 32 bytes each (none = public)
     std::vector<uint8_t> writer_;           // replica: the one writer's kid (32 bytes), or empty (unsecured)

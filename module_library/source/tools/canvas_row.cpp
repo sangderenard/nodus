@@ -3,6 +3,7 @@
 // docs/MESH_CANVAS_UP_PORTS_2026-11-21.md, stage 3.
 #include "canvas_row_tool.h"
 #include "nodus_headless_abi.h"
+#include "stack_pack.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 
 #include <algorithm>
@@ -229,6 +230,7 @@ bool CanvasRow::adopt(const std::vector<uint8_t>& snap) {
             int32_t direction = 0, contact = 0, up = 0;
             if (!nodus_headless_canvas_port_at(graph, i, name, sizeof(name), &direction, &contact, &up)) continue;
             if (direction == 2) continue;       // GP_CANVAS_PORT_HOOK: the canvas's own, served by its host; no row port
+            if (is_ring_port(name)) continue;   // the stack's way in and out (ring_in, ring_out): no row port
             Port p;
             p.name = name;
             p.into_canvas = direction == 1;     // GP_CANVAS_PORT_IN
@@ -254,6 +256,7 @@ void* CanvasRow::nested_canvas() {
         int32_t direction = 0, contact = 0, up = 0;
         if (!nodus_headless_canvas_port_at(canvas_, ports_seen_, name, sizeof(name), &direction, &contact, &up)) break;
         if (direction == 2) continue;       // GP_CANVAS_PORT_HOOK: no row port
+        if (is_ring_port(name)) continue;   // the stack's way in and out: no row port
         Port p;
         p.name = name;
         p.into_canvas = direction == 1;     // GP_CANVAS_PORT_IN
@@ -471,6 +474,22 @@ void CanvasRow::execute_stack(ToolStackContext& context) {
 
 void CanvasRow::host(ToolStackContext& context) {
     const ToolRowPortAccess* rp = context.row_ports;
+    // The table's stack into the canvas (its ring_in): packed whole, one tensor, as an 8228 lobe hands a machine the
+    // ring. A canvas with no ring ports is not on the ring: the stack goes on past this row untouched.
+    RawStackFrame* stack = context.stack.raw;
+    const bool ring = stack && nodus_headless_canvas_port_carries_tensors(canvas_, "ring_in") == 1 &&
+                      nodus_headless_canvas_port_carries_tensors(canvas_, "ring_out") == 1;
+    if (ring) {
+        uint64_t packed = 0;
+        std::string why;
+        if (nodus::stack_pack::pack(*stack, packed, why) &&
+            !nodus_headless_canvas_port_publish(canvas_, "ring_in", &packed, sizeof(packed))) {
+            // The machine cannot take it this tick: the stack stays as it was and goes on.
+            if (!nodus::stack_pack::unpack(*stack, packed, why)) return;
+            nodus_tensor_destroy(packed);
+            ++ring_refused_;
+        }
+    }
     // Into the canvas: what waits on each Argument port, while the canvas takes it.
     for (size_t i = 0; i < ports_.size(); ++i) {
         Port& p = ports_[i];
@@ -491,6 +510,21 @@ void CanvasRow::host(ToolStackContext& context) {
     // if their exec mode is Free (the canvas's own choice, saved with it). The step returns once that tick has run.
     if (!nodus_headless_step(canvas_, context.dt)) return;
     ++executions_;
+    // The canvas's stack back onto the table's (its ring_out), in the order it left; a machine that runs Free hands it
+    // back on a later tick. Each packed tensor is the row's once taken, and destroyed once unpacked.
+    if (ring) {
+        for (;;) {
+            uint64_t packed = 0;
+            size_t got = 0;
+            if (!nodus_headless_canvas_port_consume(canvas_, "ring_out", &packed, sizeof(packed), &got) ||
+                got != sizeof(packed))
+                break;
+            if (!packed) continue;
+            std::string why;
+            if (!nodus::stack_pack::unpack(*stack, packed, why)) { ++ring_refused_; continue; }
+            nodus_tensor_destroy(packed);
+        }
+    }
     // Out of the canvas: what reached each OUT port, while the row's Return port edge can take it.
     for (size_t i = 0; i < ports_.size(); ++i) {
         Port& p = ports_[i];

@@ -258,6 +258,23 @@ NODUS_HEADLESS_API int32_t nodus_headless_set_module_empty_input(NodusHeadlessGr
 NODUS_HEADLESS_API int32_t nodus_headless_get_module_empty_input(NodusHeadlessGraph* g, int32_t module_idx, int32_t* out_policy);
 // An Input port's own empty setting (port_empty.h: 0 table, 1 zero, 2 wait, 3 hold, 4 skip), saved with the canvas. A
 // cable's contract ("empty ...") sets the port it plugs into. report3: the table's holds, skips and waits.
+// A rack (owner, 2026-12-18: "a rack so of course it has the ibm ring machine by default, and it's going to auto wire
+// the stack"): one table whose rows are RING IN (an Input row, contact 0), stack_unpack, one canvas row per machine in
+// stack order, stack_pack, RING OUT (an Output row, contact 1). Its stack runs straight down its machines: each machine
+// is a canvas row, and a machine whose canvas declares ring_in and ring_out takes the stack through its own canvas
+// (module_library/source/tools/canvas_row.cpp). RING IN pushes nothing when nothing arrives (port_empty.h skip). The
+// rows' tool ids are the caller's registered ones. Returns the table; machine k is row k + 2 (fill it with
+// nodus_headless_set_row_state, reach it with nodus_headless_row_canvas), or -1.
+// A machine taken out and put back elsewhere in its rack (owner, 2026-12-18: "upon reinstallation ... the IBM cables
+// would self organize to go from the machine above to the new, and from it to the one below"): Tool row `from` of the
+// table moves to `to` with its instance, and the stack runs in the new order. Every cable plugged into a shifted row's
+// own ports is re-laid to the same port at its new row with the same contract; what was waiting on it is lost, as a
+// cable unplugged. A direct wire to another canvas on a shifted row's port is refused (error says which): unplug it
+// first. Row addresses are taken again. 1, or 0 with a reason.
+NODUS_HEADLESS_API int32_t nodus_headless_move_row(NodusHeadlessGraph* g, int32_t module, int32_t from, int32_t to,
+                                                   char* error, int32_t error_capacity);
+NODUS_HEADLESS_API int32_t nodus_headless_add_rack(NodusHeadlessGraph* g, const char* identity, int32_t machines,
+                                                   const char* unpack_id, const char* canvas_row_id, const char* pack_id);
 NODUS_HEADLESS_API int32_t nodus_headless_set_port_empty(NodusHeadlessGraph* g, int32_t module, int32_t contact, int32_t setting);
 NODUS_HEADLESS_API int32_t nodus_headless_get_port_empty(NodusHeadlessGraph* g, int32_t module, int32_t contact,
                                                          int32_t* setting, uint64_t* report3);

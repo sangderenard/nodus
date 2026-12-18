@@ -563,6 +563,11 @@ typedef struct GP_CanvasModuleRowDesc {
     int32_t tool_origin;       // ModuleToolOrigin
     const char* plugin_id;
 } GP_CanvasModuleRowDesc;
+// Move one Tool row of a table from `from` to `to` (row indices), keeping every row's instance (a canvas row keeps its
+// canvas): the rows between shift by one. The table's stack follows the new order by itself. Its rows' own ports are
+// numbered by row, so this moves no cable: the caller re-lays what was plugged into a shifted row's ports
+// (nodus_headless_move_row does). Input and Output rows are not moved, and no row passes one. 1 on success.
+int gp_canvas_move_module_row(GP_CanvasContext* ctx, int module_idx, int from, int to);
 int gp_canvas_set_module_rows(GP_CanvasContext* ctx, int module_idx,
                               const GP_CanvasModuleRowDesc* rows, int row_count);
 // Read one materialized semantic row.  Plugin stack effects are obtained from

@@ -5957,6 +5957,37 @@ extern "C" int gp_canvas_bind_plugin_tool(GP_CanvasContext* ctx_, int module_idx
     return new_row_idx;
 }
 
+extern "C" int gp_canvas_move_module_row(GP_CanvasContext* ctx_, int module_idx, int from, int to) {
+    GP_CanvasContextImpl* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!ctx || module_idx < 0 || module_idx >= static_cast<int>(ctx->modules.size())) return 0;
+    ensure_module_row_order(ctx, module_idx);
+    if (module_idx >= static_cast<int>(ctx->module_io_rows.size())) return 0;
+    auto& rows = ctx->module_io_rows[module_idx];
+    const int n = static_cast<int>(rows.size());
+    if (from < 0 || to < 0 || from >= n || to >= n) return 0;
+    if (from == to) return 1;
+    const int lo = std::min(from, to), hi = std::max(from, to);
+    for (int r = lo; r <= hi; ++r)
+        if (rows[static_cast<size_t>(r)].kind != ModuleRowKind::Tool) return 0;   // no IO row moves, none is passed
+    if (module_idx >= static_cast<int>(ctx->module_plugin_instances.size())) ctx->module_plugin_instances.resize(module_idx + 1);
+    auto& insts = ctx->module_plugin_instances[module_idx];
+    if (insts.size() < rows.size()) insts.resize(rows.size());
+    auto rotate = [&](auto& v) {
+        if (from < to) std::rotate(v.begin() + from, v.begin() + from + 1, v.begin() + to + 1);
+        else std::rotate(v.begin() + to, v.begin() + from, v.begin() + from + 1);
+    };
+    rotate(rows);
+    rotate(insts);
+    if (module_idx < static_cast<int>(ctx->module_tool_stack.size())) {
+        auto& tools = ctx->module_tool_stack[module_idx];
+        tools.clear();
+        for (const auto& r : rows)
+            if (r.kind == ModuleRowKind::Tool) tools.push_back(r.tool);
+    }
+    sync_module_table_io_layout(ctx, module_idx);
+    return 1;
+}
+
 extern "C" int gp_canvas_set_module_rows(GP_CanvasContext* ctx_, int module_idx,
                                            const GP_CanvasModuleRowDesc* row_descs,
                                            int row_count) {

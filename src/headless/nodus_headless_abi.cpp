@@ -1382,6 +1382,106 @@ extern "C" int32_t nodus_headless_set_edge_delay(NodusHeadlessGraph* g, int32_t 
     return gp_canvas_set_edge_delay(g->ctx, canvas_edge_idx, frames);
 }
 
+extern "C" int32_t nodus_headless_move_row(NodusHeadlessGraph* g, int32_t module, int32_t from, int32_t to, char* error,
+                                           int32_t error_capacity) {
+    auto fail = [&](const std::string& why) {
+        if (error && error_capacity > 0) std::snprintf(error, static_cast<size_t>(error_capacity), "%s", why.c_str());
+        return 0;
+    };
+    if (!g || !g->ctx) return fail("no canvas");
+    const int32_t rows = nodus_headless_get_module_row_count(g, module);
+    if (from < 0 || to < 0 || from >= rows || to >= rows) return fail("no such row");
+    if (from == to) return 1;
+    const int lo = std::min(from, to), hi = std::max(from, to);
+    // Where each shifted row goes.
+    auto moved = [&](int row) {
+        if (row == from) return to;
+        if (from < to && row > from && row <= to) return row - 1;
+        if (from > to && row >= to && row < from) return row + 1;
+        return row;
+    };
+    auto shifted = [&](int contact, int* row, int* port) {
+        if (contact < GP_CANVAS_ROW_PORT_CONTACT_BASE) return false;
+        const int at = contact - GP_CANVAS_ROW_PORT_CONTACT_BASE;
+        *row = at / GP_CANVAS_ROW_PORT_STRIDE;
+        *port = at % GP_CANVAS_ROW_PORT_STRIDE;
+        return *row >= lo && *row <= hi;
+    };
+    int row = 0, port = 0;
+    for (int r = lo; r <= hi; ++r)
+        for (int p = 0; p < GP_CANVAS_ROW_PORT_STRIDE; ++p)
+            for (int writer : {0, 1})
+                if (gp_canvas_find_tree_wire(g->ctx, module,
+                                             GP_CANVAS_ROW_PORT_CONTACT_BASE + r * GP_CANVAS_ROW_PORT_STRIDE + p, writer,
+                                             nullptr, nullptr))
+                    return fail("row " + std::to_string(r) + " port " + std::to_string(p) +
+                                " has a direct wire to another canvas: unplug it first");
+    struct Laid { GP_CanvasEdgeDesc desc; int32_t type; NodusCableContract contract; bool has_contract; };
+    std::vector<Laid> laid;
+    std::vector<int32_t> cut;
+    const int32_t edges = nodus_headless_get_edge_count(g);
+    for (int32_t e = 0; e < edges; ++e) {
+        GP_CanvasEdgeDesc d{};
+        int32_t type = 0;
+        if (!nodus_headless_get_edge(g, e, &d, &type)) continue;
+        const bool a = d.a_module == module && shifted(d.a_contact_idx, &row, &port);
+        const bool b = d.b_module == module && shifted(d.b_contact_idx, &row, &port);
+        if (!a && !b) continue;
+        Laid l{d, type, {}, false};
+        l.has_contract = nodus_headless_get_edge_contract(g, e, &l.contract) != 0;
+        laid.push_back(l);
+        cut.push_back(e);
+    }
+    for (auto it = cut.rbegin(); it != cut.rend(); ++it)
+        if (!nodus_headless_remove_edge(g, *it)) return fail("cannot unplug edge " + std::to_string(*it));
+    if (!gp_canvas_move_module_row(g->ctx, module, from, to)) return fail("only Tool rows move, past no Input or Output row");
+    auto renumber = [&](int contact) {
+        int r = 0, p = 0;
+        if (!shifted(contact, &r, &p)) return contact;
+        return GP_CANVAS_ROW_PORT_CONTACT_BASE + moved(r) * GP_CANVAS_ROW_PORT_STRIDE + p;
+    };
+    std::string lost;
+    for (auto& l : laid) {
+        if (l.desc.a_module == module) l.desc.a_contact_idx = renumber(l.desc.a_contact_idx);
+        if (l.desc.b_module == module) l.desc.b_contact_idx = renumber(l.desc.b_contact_idx);
+        const int32_t e = nodus_headless_add_edge(g, &l.desc, l.type);
+        if (e < 0 || (l.has_contract && !nodus_headless_set_edge_contract(g, e, &l.contract)))
+            lost += (lost.empty() ? "" : ", ") + std::to_string(l.desc.a_module) + ":" + std::to_string(l.desc.a_contact_idx);
+    }
+    refresh_row_addresses(g, module);
+    if (!lost.empty()) return fail("moved, but cables not re-laid: " + lost);
+    return 1;
+}
+
+extern "C" int32_t nodus_headless_add_rack(NodusHeadlessGraph* g, const char* identity, int32_t machines,
+                                           const char* unpack_id, const char* canvas_row_id, const char* pack_id) {
+    if (!g || !g->ctx || !identity || !*identity || machines < 0 || machines > 252 || !unpack_id || !canvas_row_id ||
+        !pack_id) return -1;
+    for (const char* id : {unpack_id, canvas_row_id, pack_id})
+        if (!tool_registry_global().find(id)) return -1;   // a rack's rows are all registered before it is made
+    GP_CanvasModuleDesc desc{};
+    const int32_t count = nodus_headless_get_module_count(g);
+    desc.x = 28 + 450 * (count % 2);
+    desc.y = 112 + 350 * (count / 2);
+    desc.w = 420;
+    desc.h = 320;
+    std::snprintf(desc.label, sizeof(desc.label), "%s", identity);
+    const int32_t rack = nodus_headless_add_module(g, &desc);
+    if (rack < 0) return -1;
+    std::vector<GP_CanvasModuleRowDesc> rows;
+    rows.push_back({0, 0, 1, 0, nullptr});                     // RING IN
+    rows.push_back({1, 0, 0, 1, unpack_id});
+    for (int32_t k = 0; k < machines; ++k) rows.push_back({1, 0, 0, 1, canvas_row_id});
+    rows.push_back({1, 0, 0, 1, pack_id});
+    rows.push_back({2, 0, 1, 0, nullptr});                     // RING OUT
+    if (!nodus_headless_set_module_identity(g, rack, identity) ||
+        !nodus_headless_set_module_rows(g, rack, rows.data(), static_cast<int32_t>(rows.size())) ||
+        !nodus_headless_set_module_stack_contract(g, rack, 1) ||
+        !nodus_headless_set_port_empty(g, rack, 0, nodus::kPortEmptySkip))
+        return -1;
+    return rack;
+}
+
 extern "C" int32_t nodus_headless_set_port_empty(NodusHeadlessGraph* g, int32_t module, int32_t contact, int32_t setting) {
     if (!g || !g->ctx) return 0;
     return gp_canvas_set_module_port_empty(g->ctx, module, contact, setting);
