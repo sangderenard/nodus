@@ -12,6 +12,7 @@
 //   class <identity>
 //   field <name> <storage class> <count>
 //
+// A field's name may be quoted ("a name"), as a name with whitespace must be.
 // Storage classes are Turing's C lane storage classes: bool uint8 int8 int16 uint16 int32 uint32 int64 uint64
 // float16 float32 float64. Field names are unique; a malformed document is refused by line, never guessed at.
 // The object is one block of memory, each field at its own 64-byte aligned offset, zeroed when the object is made.

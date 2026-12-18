@@ -282,6 +282,15 @@ int main(int argc, char** argv) {
         try { GenericObject wrong(tone, std::make_shared<nodus::TableObject>(other)); } catch (const std::exception&) { refused = true; }
         check(refused, "an object of another layout is refused");
 
+        // A field named with whitespace is quoted, and reads and writes back the same.
+        nodus::TableClass named;
+        check(nodus::parse_table_class("nodus.table-class.v1\nclass av-receiver\nfield \"screen_AUDIO IN_top\" int32 3\n"
+                                       "field case int32 3\n", &named, &why) &&
+              named.fields.size() == 2 && named.fields[0].name == "screen_AUDIO IN_top", "a quoted field name: " + why);
+        nodus::TableClass again;
+        check(nodus::parse_table_class(nodus::serialize_table_class(named), &again, &why) && again.same_layout(named),
+              "a quoted field name writes back the same");
+
         // Copies: an owned object's copy has its own fields with the same values; a view's copy views the same table.
         GenericObject owned(tone);
         *static_cast<double*>(owned.data("phase")) = 7.0;

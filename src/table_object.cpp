@@ -2,6 +2,7 @@
 #include "table_object.h"
 
 #include <cstring>
+#include <iomanip>
 #include <new>
 #include <sstream>
 #include <unordered_set>
@@ -59,7 +60,9 @@ bool parse_table_class(const std::string& text, TableClass* out, std::string* er
             TableClassField f;
             std::string rest;
             if (!named) return refuse(number, "field before class");
-            if (!(ss >> f.name >> f.storage >> f.count) || ss >> rest) return refuse(number, "expected field <name> <storage> <count>");
+            if (!(ss >> std::quoted(f.name) >> f.storage >> f.count) || ss >> rest)
+                return refuse(number, "expected field <name> <storage> <count>");
+            if (f.name.empty()) return refuse(number, "a field has a name");
             f.itemsize = table_storage_itemsize(f.storage);
             if (!f.itemsize) return refuse(number, "unknown storage class " + f.storage);
             if (f.count == 0) return refuse(number, "a field has at least one element");
@@ -81,7 +84,13 @@ bool parse_table_class(const std::string& text, TableClass* out, std::string* er
 std::string serialize_table_class(const TableClass& cls) {
     std::ostringstream o;
     o << "nodus.table-class.v1\nclass " << cls.identity << "\n";
-    for (const auto& f : cls.fields) o << "field " << f.name << " " << f.storage << " " << f.count << "\n";
+    // A name with whitespace or a quote is written quoted; any other is written as it is.
+    for (const auto& f : cls.fields) {
+        o << "field ";
+        if (f.name.find_first_of(" \t\"\\") != std::string::npos) o << std::quoted(f.name);
+        else o << f.name;
+        o << " " << f.storage << " " << f.count << "\n";
+    }
     return o.str();
 }
 
