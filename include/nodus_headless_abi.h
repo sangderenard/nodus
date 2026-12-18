@@ -567,6 +567,13 @@ NODUS_HEADLESS_API int32_t nodus_headless_get_edge_contract(NodusHeadlessGraph* 
                                                             NodusCableContract* out_contract);
 NODUS_HEADLESS_API int32_t nodus_headless_set_edge_contract(NodusHeadlessGraph* g, int32_t canvas_edge_idx,
                                                             const NodusCableContract* contract);
+// The tree's wires between canvases (direct and joined), for finding a cable by its ends: how many, and one's ends
+// (canvas, table, contact each). Any out may be null. 1 on success.
+NODUS_HEADLESS_API int32_t nodus_headless_wire_count(NodusHeadlessGraph* tree);
+NODUS_HEADLESS_API int32_t nodus_headless_wire_ends(NodusHeadlessGraph* tree, int32_t wire, NodusHeadlessGraph** out_from,
+                                                    int32_t* out_from_module, int32_t* out_from_contact,
+                                                    NodusHeadlessGraph** out_to, int32_t* out_to_module,
+                                                    int32_t* out_to_contact);
 NODUS_HEADLESS_API int32_t nodus_headless_get_wire_contract(NodusHeadlessGraph* tree, int32_t wire,
                                                             NodusCableContract* out_contract);
 NODUS_HEADLESS_API int32_t nodus_headless_set_wire_contract(NodusHeadlessGraph* tree, int32_t wire,

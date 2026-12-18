@@ -2011,6 +2011,26 @@ extern "C" int32_t nodus_headless_set_edge_contract(NodusHeadlessGraph* g, int32
     return 1;
 }
 
+extern "C" int32_t nodus_headless_wire_count(NodusHeadlessGraph* tree) {
+    auto* top = tree_top(tree);
+    return top ? static_cast<int32_t>(top->tree_wire_ends.size()) : 0;
+}
+
+extern "C" int32_t nodus_headless_wire_ends(NodusHeadlessGraph* tree, int32_t wire, NodusHeadlessGraph** from,
+                                            int32_t* from_module, int32_t* from_contact, NodusHeadlessGraph** to,
+                                            int32_t* to_module, int32_t* to_contact) {
+    auto* top = tree_top(tree);
+    if (nodus_headless_wire_plugged(tree, wire) < 0) return 0;
+    const auto& e = top->tree_wire_ends[static_cast<size_t>(wire)];
+    if (from) *from = e.from;
+    if (from_module) *from_module = e.from_module;
+    if (from_contact) *from_contact = e.from_contact;
+    if (to) *to = e.to;
+    if (to_module) *to_module = e.to_module;
+    if (to_contact) *to_contact = e.to_contact;
+    return 1;
+}
+
 extern "C" int32_t nodus_headless_get_wire_contract(NodusHeadlessGraph* tree, int32_t wire, NodusCableContract* out) {
     auto* top = tree_top(tree);
     if (!out || nodus_headless_wire_plugged(tree, wire) < 0) return 0;
