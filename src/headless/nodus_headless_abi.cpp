@@ -3055,45 +3055,97 @@ static int32_t module_labelled(NodusHeadlessGraph* g, const std::string& label) 
     return found;
 }
 
-extern "C" int32_t nodus_headless_find_place(NodusHeadlessGraph* tree, const char* place, NodusHeadlessGraph** out_canvas) {
-    if (out_canvas) *out_canvas = nullptr;
-    if (!tree || !tree->ctx || !place || !*place) return -1;
-    auto* g = tree;
-    std::string path = place;
-    for (;;) {
-        const auto bar = path.find('|');
-        const auto segment = path.substr(0, bar);
-        const int32_t module = module_labelled(g, segment);
-        if (module < 0) return -1;
-        if (bar == std::string::npos) {
-            if (out_canvas) *out_canvas = g;
-            return module;
-        }
-        NodusHeadlessGraph* nested = nullptr;
-        const int32_t rows = nodus_headless_get_module_row_count(g, module);
-        for (int32_t r = 0; r < rows && !nested; ++r) {
-            auto* held = nodus_headless_row_canvas(g, module, r);
-            if (held && held != g) nested = held;
-        }
-        if (!nested) return -1;
-        g = nested;
-        path = path.substr(bar + 1);
+static NodusHeadlessGraph* held_canvas(NodusHeadlessGraph* g, int32_t module) {
+    const int32_t rows = nodus_headless_get_module_row_count(g, module);
+    for (int32_t r = 0; r < rows; ++r)
+        if (auto* held = nodus_headless_row_canvas(g, module, r); held && held != g) return held;
+    return nullptr;
+}
+
+// Every canvas of the tree below `g` (and g), depth first.
+static void canvases_of(NodusHeadlessGraph* g, std::vector<NodusHeadlessGraph*>& out) {
+    out.push_back(g);
+    const int32_t modules = nodus_headless_get_module_count(g);
+    for (int32_t m = 0; m < modules; ++m) {
+        const int32_t rows = nodus_headless_get_module_row_count(g, m);
+        for (int32_t r = 0; r < rows; ++r)
+            if (auto* held = nodus_headless_row_canvas(g, m, r); held && held != g) canvases_of(held, out);
     }
 }
 
-extern "C" int32_t nodus_headless_lay_cable(NodusHeadlessGraph* tree, const char* from, int32_t from_row,
-                                           int32_t from_pin, const char* to, int32_t to_row, int32_t to_pin,
-                                           const char* contract_text, int32_t* out_kind, char* error,
-                                           int32_t error_capacity) {
+extern "C" int32_t nodus_headless_find_place(NodusHeadlessGraph* tree, const char* place, NodusHeadlessGraph** out_canvas) {
+    if (out_canvas) *out_canvas = nullptr;
+    if (!tree || !tree->ctx || !place || !*place) return -1;
+    std::string path = place;
+    auto bar = path.find('|');
+    std::string segment = path.substr(0, bar);
+    NodusHeadlessGraph* g = tree;
+    int32_t module = module_labelled(g, segment);
+    if (module == -1) {   // not on the tree's own canvas: the one table of that name anywhere below
+        std::vector<NodusHeadlessGraph*> all;
+        canvases_of(tree, all);
+        g = nullptr;
+        for (auto* canvas : all) {
+            const int32_t at = module_labelled(canvas, segment);
+            if (at == -2 || (at >= 0 && g)) return -1;
+            if (at >= 0) { g = canvas; module = at; }
+        }
+        if (!g) return -1;
+    }
+    if (module < 0) return -1;
+    while (bar != std::string::npos) {
+        g = held_canvas(g, module);
+        if (!g) return -1;
+        path = path.substr(bar + 1);
+        bar = path.find('|');
+        module = module_labelled(g, path.substr(0, bar));
+        if (module < 0) return -1;
+    }
+    if (out_canvas) *out_canvas = g;
+    return module;
+}
+
+// One end "<place>.<row>:<port>": its canvas, table and contact.
+static bool cable_end(NodusHeadlessGraph* tree, const std::string& end, bool producer, NodusHeadlessGraph*& canvas,
+                      int32_t& module, int32_t& contact, std::string& why) {
+    std::string text = end;
+    while (!text.empty() && (text.front() == ' ' || text.front() == '\t')) text.erase(text.begin());
+    while (!text.empty() && (text.back() == ' ' || text.back() == '\t')) text.pop_back();
+    const auto colon = text.rfind(':');
+    const auto dot = colon == std::string::npos ? std::string::npos : text.rfind('.', colon);
+    if (dot == std::string::npos) { why = "'" + text + "' is not '<place>.<row>:<port>'"; return false; }
+    const std::string place = text.substr(0, dot);
+    NodusHeadlessGraph* at = nullptr;
+    const int32_t table = nodus_headless_find_place(tree, place.c_str(), &at);
+    if (table < 0) { why = "no single table at " + place; return false; }
+    const auto last = place.rfind('|');
+    const std::string local = "#" + std::to_string(table) + text.substr(dot);
+    (void)last;
+    char error[256]{};
+    int module_out = -1, contact_out = -1;
+    if (!gp_canvas_resolve_port_ref(at->ctx, local.c_str(), producer ? 1 : 0, &module_out, &contact_out, error,
+                                    sizeof(error))) {
+        why = place + ": " + error;
+        return false;
+    }
+    canvas = at;
+    module = module_out;
+    contact = contact_out;
+    return true;
+}
+
+extern "C" int32_t nodus_headless_lay_cable(NodusHeadlessGraph* tree, const char* pair, const char* contract_text,
+                                           int32_t* out_kind, char* error, int32_t error_capacity) {
     const auto fail = [&](const std::string& why) {
         if (error && error_capacity > 0) std::snprintf(error, static_cast<size_t>(error_capacity), "%s", why.c_str());
         return int32_t{-1};
     };
     if (out_kind) *out_kind = -1;
-    if (!tree || !from || !to || !contract_text) return fail("a cable needs its tree, both ends and its contract");
-    if (from_row < 0 || to_row < 0 || from_pin < 0 || to_pin < 0 || from_pin >= GP_CANVAS_ROW_PORT_STRIDE ||
-        to_pin >= GP_CANVAS_ROW_PORT_STRIDE)
-        return fail("a cable end names no row port");
+    if (!tree || !pair || !contract_text) return fail("a cable needs its tree, its pair and its contract");
+    const std::string text = pair;
+    const auto gt = text.find('>');
+    if (gt == std::string::npos || text.find('>', gt + 1) != std::string::npos)
+        return fail("a cable is '<place>.<row>:<port> > <place>.<row>:<port>'");
     NodusCableContract contract{};
     contract.fifo.type_id = -1;
     contract.fifo.layout = 2;
@@ -3105,12 +3157,11 @@ extern "C" int32_t nodus_headless_lay_cable(NodusHeadlessGraph* tree, const char
     if (!(contract.given & NODUS_CABLE_BYTES) || !(contract.given & NODUS_CABLE_SLOTS))
         return fail("the cable's contract names no bytes or slots");
     NodusHeadlessGraph *a = nullptr, *b = nullptr;
-    const int32_t from_module = nodus_headless_find_place(tree, from, &a);
-    if (from_module < 0) return fail(std::string("no single table at ") + from);
-    const int32_t to_module = nodus_headless_find_place(tree, to, &b);
-    if (to_module < 0) return fail(std::string("no single table at ") + to);
-    const int32_t from_contact = GP_CANVAS_ROW_PORT_CONTACT_BASE + from_row * GP_CANVAS_ROW_PORT_STRIDE + from_pin;
-    const int32_t to_contact = GP_CANVAS_ROW_PORT_CONTACT_BASE + to_row * GP_CANVAS_ROW_PORT_STRIDE + to_pin;
+    int32_t from_module = -1, from_contact = -1, to_module = -1, to_contact = -1;
+    std::string reason;
+    if (!cable_end(tree, text.substr(0, gt), true, a, from_module, from_contact, reason) ||
+        !cable_end(tree, text.substr(gt + 1), false, b, to_module, to_contact, reason))
+        return fail(reason);
     if (a == b) {
         const GP_CanvasEdgeDesc ends{from_module, from_contact, to_module, to_contact};
         const int32_t edge = nodus_headless_add_edge(a, &ends, 0);
@@ -3121,7 +3172,7 @@ extern "C" int32_t nodus_headless_lay_cable(NodusHeadlessGraph* tree, const char
         return edge;
     }
     if (contract.delay) return fail("a cable between canvases has no delay");
-    const int32_t wire = nodus_headless_connect_across(a, from_module, from_contact, b, to_module, to_contact, from,
+    const int32_t wire = nodus_headless_connect_across(a, from_module, from_contact, b, to_module, to_contact, pair,
                                                        &contract.fifo, why, sizeof(why));
     if (wire < 0) return fail(std::string("cannot lay the cable: ") + why);
     if (!nodus_headless_set_wire_contract(a, wire, &contract)) return fail("cannot put the contract on the cable");

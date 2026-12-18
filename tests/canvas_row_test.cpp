@@ -315,12 +315,16 @@ void declared_case(const char* tool_id, const std::filesystem::path& dir) {
     CHECK(nodus_headless_find_place(top, "q|nowhere", &found) < 0);
     char error[256] = {};
     int32_t kind = -1;
-    CHECK(nodus_headless_lay_cable(top, "p|p", row_a, 1, "q|q", row_b, 0, "slots 4", &kind, error, sizeof(error)) < 0);
-    CHECK(nodus_headless_lay_cable(top, "p|nowhere", row_a, 1, "q|q", row_b, 0, "bytes 4 slots 4", &kind, error,
-                                   sizeof(error)) < 0);
-    const int32_t wire = nodus_headless_lay_cable(top, "p|p", row_a, 1, "q|q", row_b, 0,
-                                                  "bytes 4 slots 6 on_change 0 medium invisible", &kind, error,
-                                                  sizeof(error));
+    const std::string pair = "p|p." + std::to_string(row_a) + ":1 > q|q." + std::to_string(row_b) + ":0";
+    const std::string backwards = "q|q." + std::to_string(row_b) + ":0 > p|p." + std::to_string(row_a) + ":1";
+    CHECK(nodus_headless_lay_cable(top, pair.c_str(), "slots 4", &kind, error, sizeof(error)) < 0);
+    CHECK(nodus_headless_lay_cable(top, ("p|nowhere.0:1 > q|q." + std::to_string(row_b) + ":0").c_str(),
+                                   "bytes 4 slots 4", &kind, error, sizeof(error)) < 0);
+    CHECK(nodus_headless_lay_cable(top, backwards.c_str(), "bytes 4 slots 4", &kind, error, sizeof(error)) < 0);
+    // The first place found anywhere in the tree: q is on top, but a table named only below is found too.
+    CHECK(nodus_headless_find_place(top, "p", &found) >= 0 && found == top);
+    const int32_t wire = nodus_headless_lay_cable(top, pair.c_str(), "bytes 4 slots 6 on_change 0 medium invisible",
+                                                  &kind, error, sizeof(error));
     if (wire < 0) std::fprintf(stderr, "lay_cable: %s\n", error);
     CHECK(wire >= 0 && kind == 1);
     NodusCableContract read{};

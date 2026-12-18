@@ -426,6 +426,10 @@ int gp_canvas_port_carries_tensors(GP_CanvasContext* ctx, const char* name);
 int gp_canvas_hook_consume(GP_CanvasContext* ctx, const char* name, void* out_bytes, int capacity, int* out_written);
 int gp_canvas_hook_publish(GP_CanvasContext* ctx, const char* name, const void* bytes, int len);
 int gp_canvas_resolve_port_pair(GP_CanvasContext* ctx, const char* pair, GP_CanvasEdgeDesc* out_desc, char* error, int error_capacity);
+// One end of a pair, "<table>.<row>:<port>": the table and the row port's contact. producer 1: the port must be out of
+// its row; 0: into it. 1, or 0 with the reason in error.
+int gp_canvas_resolve_port_ref(GP_CanvasContext* ctx, const char* end, int producer, int* out_module, int* out_contact,
+                               char* error, int error_capacity);
 // Canvas operators (owner, 2026-12-04): code acts on a table through the handlers the UI's buttons run, so live
 // optimization and a person at the canvas take one path. module_action focuses the table and dispatches a root action;
 // it returns the focused table afterwards (for a clone, the new one), or -1. A clone carries its rows' saved state.

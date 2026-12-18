@@ -1022,6 +1022,17 @@ static bool canvas_port_ref(const GP_CanvasContextImpl* c, const std::string& te
     return true;
 }
 
+extern "C" int gp_canvas_resolve_port_ref(GP_CanvasContext* ctx_, const char* end, int producer, int* out_module,
+                                          int* out_contact, char* error, int error_capacity) {
+    if (!ctx_ || !end || !out_module || !out_contact) return 0;
+    std::string why;
+    if (!canvas_port_ref(reinterpret_cast<GP_CanvasContextImpl*>(ctx_), end, producer != 0, *out_module, *out_contact, why)) {
+        if (error && error_capacity > 0) std::snprintf(error, static_cast<size_t>(error_capacity), "%s", why.c_str());
+        return 0;
+    }
+    return 1;
+}
+
 extern "C" int gp_canvas_resolve_port_pair(GP_CanvasContext* ctx_, const char* pair, GP_CanvasEdgeDesc* out_desc,
                                            char* error, int error_capacity) {
     auto fail = [&](const std::string& why) {
