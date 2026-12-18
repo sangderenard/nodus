@@ -349,6 +349,24 @@ void declared_case(const char* tool_id, const std::filesystem::path& dir) {
                                                           sizeof(why));
             if (laid < 0) std::fprintf(stderr, "sized lay_cable: %s\n", why);
             CHECK(laid >= 0 && how == 0);
+            // A table's stack is its bus card: its Input row's slot is "bus:in", its Output row's slot "bus:out".
+            const int32_t stack = add_module(top, "stacked");
+            const GP_CanvasModuleRowDesc rows[]{{0, 0, 1, 0, nullptr}, {2, 0, 1, 0, nullptr}};
+            CHECK(stack >= 0 && nodus_headless_set_module_rows(top, stack, rows, 2));
+            CHECK(nodus_headless_lay_cable(top, "sized_from.*:out > stacked.bus:in 1", "slots 2", &how, why, sizeof(why)) < 0);
+            CHECK(nodus_headless_lay_cable(top, "sized_from.*:out > stacked.bus:out", "slots 2", &how, why, sizeof(why)) < 0);
+            CHECK(nodus_headless_lay_cable(top, "sized_from.*:out > stacked.bus:side", "slots 2", &how, why, sizeof(why)) < 0);
+            const int32_t into = nodus_headless_lay_cable(top, "sized_from.*:out > stacked.bus:in", "slots 2", &how, why,
+                                                          sizeof(why));
+            if (into < 0) std::fprintf(stderr, "bus in: %s\n", why);
+            const int32_t onward = nodus_headless_lay_cable(top, "stacked.bus:out > sized_to.*:wide", "bytes 16 slots 2", &how,
+                                                            why, sizeof(why));
+            if (onward < 0) std::fprintf(stderr, "bus out: %s\n", why);
+            GP_CanvasEdgeDesc in_desc{}, out_desc{};
+            int32_t type = 0;
+            CHECK(into >= 0 && onward >= 0 && nodus_headless_get_edge(top, into, &in_desc, &type) &&
+                  nodus_headless_get_edge(top, onward, &out_desc, &type) && in_desc.b_module == stack &&
+                  in_desc.b_contact_idx == 0 && out_desc.a_module == stack && out_desc.a_contact_idx == 1);
         }
         const int32_t chair_a = add_module(top, "chair"), chair_b = add_module(top, "chair");
         CHECK(nodus_headless_find_place(top, "chair", &found) < 0);

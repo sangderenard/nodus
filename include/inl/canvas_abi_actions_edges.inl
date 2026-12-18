@@ -981,6 +981,8 @@ extern "C" int gp_canvas_get_module_node_id(GP_CanvasContext* ctx_, int module_i
 // spaces) or #<module index>; <row> is the row's index in the module's row program, or * for whichever row declares
 // the one port of that name and direction; <port> is a declared row port's name or index. Both ports must be declared by the rows (ToolRowPort); the first must be out of its row (Return), the
 // second into its row (Argument). The result is the edge the GUI's connect move would make between those two LEDs.
+// The row "bus" is the table's stack, its bus card: port "in" (or "in <slot>") is a slot of its Input row, where the
+// daisy-chained stack comes in; "out" (or "out <slot>") a slot of its Output row, where it continues.
 static bool canvas_port_ref(const GP_CanvasContextImpl* c, const std::string& text, bool producer, int& module, int& contact,
                             std::string& why) {
     std::string t = text;
@@ -999,6 +1001,26 @@ static bool canvas_port_ref(const GP_CanvasContextImpl* c, const std::string& te
             if (table == c->modules[static_cast<size_t>(mi)].label) { module = mi; break; }
     }
     if (module < 0 || module >= static_cast<int>(c->modules.size())) { why = "no table '" + table + "'"; return false; }
+    if (row_text == "bus") {
+        // The table's bus card: its Input row's slots in, its Output row's slots out (contacts in_count + slot).
+        const bool in = port_text == "in" || port_text.rfind("in ", 0) == 0;
+        const bool out = port_text == "out" || port_text.rfind("out ", 0) == 0;
+        if (!in && !out) { why = "the bus of '" + table + "' has connectors 'in' and 'out', not '" + port_text + "'"; return false; }
+        if (out != producer) { why = "the bus's '" + port_text + "' is " + (out ? "out of" : "into") + " its table; the pair is producer > consumer"; return false; }
+        int slot = 0;
+        const std::string number = port_text.substr(in ? 2 : 3);
+        if (!number.empty()) {
+            try { size_t used = 0; slot = std::stoi(number, &used); if (used != number.size()) slot = -1; } catch (...) { slot = -1; }
+        }
+        const int ins = module < static_cast<int>(c->module_io_in_count.size()) ? c->module_io_in_count[static_cast<size_t>(module)] : 0;
+        const int outs = module < static_cast<int>(c->module_io_out_count.size()) ? c->module_io_out_count[static_cast<size_t>(module)] : 0;
+        if (slot < 0 || slot >= (in ? ins : outs)) {
+            why = "the bus of '" + table + "' has " + std::to_string(in ? ins : outs) + " '" + (in ? "in" : "out") + "' slots";
+            return false;
+        }
+        contact = in ? slot : ins + slot;
+        return true;
+    }
     if (row_text == "*") {
         // Any row: the one port of the table, over all its tool rows, with that name and that direction.
         int found_row = -1, found_port = -1, matches = 0;
