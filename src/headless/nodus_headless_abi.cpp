@@ -3038,3 +3038,93 @@ extern "C" int32_t nodus_headless_join_wire(NodusHeadlessGraph* from, int32_t fr
         top->tree_wire_ends.size() != before + 1) return -1;
     return static_cast<int32_t>(before);
 }
+
+// ---- Declared cables (nodus_headless_lay_cable) ----
+
+static int32_t module_labelled(NodusHeadlessGraph* g, const std::string& label) {
+    const int32_t count = gp_canvas_get_module_count(g->ctx);
+    int32_t found = -1;
+    for (int32_t m = 0; m < count; ++m) {
+        GP_CanvasModuleDesc desc{};
+        if (!gp_canvas_get_module_desc(g->ctx, m, &desc)) continue;
+        if (label == desc.label) {
+            if (found >= 0) return -2;   // two tables answer to one name: the place is ambiguous
+            found = m;
+        }
+    }
+    return found;
+}
+
+extern "C" int32_t nodus_headless_find_place(NodusHeadlessGraph* tree, const char* place, NodusHeadlessGraph** out_canvas) {
+    if (out_canvas) *out_canvas = nullptr;
+    if (!tree || !tree->ctx || !place || !*place) return -1;
+    auto* g = tree;
+    std::string path = place;
+    for (;;) {
+        const auto bar = path.find('|');
+        const auto segment = path.substr(0, bar);
+        const int32_t module = module_labelled(g, segment);
+        if (module < 0) return -1;
+        if (bar == std::string::npos) {
+            if (out_canvas) *out_canvas = g;
+            return module;
+        }
+        NodusHeadlessGraph* nested = nullptr;
+        const int32_t rows = nodus_headless_get_module_row_count(g, module);
+        for (int32_t r = 0; r < rows && !nested; ++r) {
+            auto* held = nodus_headless_row_canvas(g, module, r);
+            if (held && held != g) nested = held;
+        }
+        if (!nested) return -1;
+        g = nested;
+        path = path.substr(bar + 1);
+    }
+}
+
+extern "C" int32_t nodus_headless_lay_cable(NodusHeadlessGraph* tree, const char* from, int32_t from_row,
+                                           int32_t from_pin, const char* to, int32_t to_row, int32_t to_pin,
+                                           const char* contract_text, int32_t* out_kind, char* error,
+                                           int32_t error_capacity) {
+    const auto fail = [&](const std::string& why) {
+        if (error && error_capacity > 0) std::snprintf(error, static_cast<size_t>(error_capacity), "%s", why.c_str());
+        return int32_t{-1};
+    };
+    if (out_kind) *out_kind = -1;
+    if (!tree || !from || !to || !contract_text) return fail("a cable needs its tree, both ends and its contract");
+    if (from_row < 0 || to_row < 0 || from_pin < 0 || to_pin < 0 || from_pin >= GP_CANVAS_ROW_PORT_STRIDE ||
+        to_pin >= GP_CANVAS_ROW_PORT_STRIDE)
+        return fail("a cable end names no row port");
+    NodusCableContract contract{};
+    contract.fifo.type_id = -1;
+    contract.fifo.layout = 2;
+    contract.fifo.backend_type = GP_MEM_BACKEND_CPU;
+    contract.plugged = 1;
+    char why[256]{};
+    if (!nodus_cable_contract_parse(contract_text, &contract, why, sizeof(why)))
+        return fail(std::string("the cable's contract: ") + why);
+    if (!(contract.given & NODUS_CABLE_BYTES) || !(contract.given & NODUS_CABLE_SLOTS))
+        return fail("the cable's contract names no bytes or slots");
+    NodusHeadlessGraph *a = nullptr, *b = nullptr;
+    const int32_t from_module = nodus_headless_find_place(tree, from, &a);
+    if (from_module < 0) return fail(std::string("no single table at ") + from);
+    const int32_t to_module = nodus_headless_find_place(tree, to, &b);
+    if (to_module < 0) return fail(std::string("no single table at ") + to);
+    const int32_t from_contact = GP_CANVAS_ROW_PORT_CONTACT_BASE + from_row * GP_CANVAS_ROW_PORT_STRIDE + from_pin;
+    const int32_t to_contact = GP_CANVAS_ROW_PORT_CONTACT_BASE + to_row * GP_CANVAS_ROW_PORT_STRIDE + to_pin;
+    if (a == b) {
+        const GP_CanvasEdgeDesc ends{from_module, from_contact, to_module, to_contact};
+        const int32_t edge = nodus_headless_add_edge(a, &ends, 0);
+        if (edge < 0) return fail("cannot add the cable's edge");
+        if (!nodus_headless_configure_edge_fifo(a, edge, &contract.fifo) || !nodus_headless_set_edge_contract(a, edge, &contract))
+            return fail("cannot put the contract on the cable's edge");
+        if (out_kind) *out_kind = 0;
+        return edge;
+    }
+    if (contract.delay) return fail("a cable between canvases has no delay");
+    const int32_t wire = nodus_headless_connect_across(a, from_module, from_contact, b, to_module, to_contact, from,
+                                                       &contract.fifo, why, sizeof(why));
+    if (wire < 0) return fail(std::string("cannot lay the cable: ") + why);
+    if (!nodus_headless_set_wire_contract(a, wire, &contract)) return fail("cannot put the contract on the cable");
+    if (out_kind) *out_kind = 1;
+    return wire;
+}

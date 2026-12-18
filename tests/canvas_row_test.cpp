@@ -274,6 +274,81 @@ void clock_case(const char* tool_id, const std::filesystem::path& dir) {
     nodus_headless_destroy(parent);
 }
 
+void declared_case(const char* tool_id, const std::filesystem::path& dir) {
+    const std::vector<uint8_t> child = child_canvas_state(dir, -1);
+    // P and Q: a canvas holding one canvas row with the pass child.
+    const auto holder_canvas = [&](const char* label, int32_t& holder, int32_t& row) {
+        NodusHeadlessGraph* g = nodus_headless_create();
+        holder = add_module(g, label);
+        row = nodus_headless_bind_plugin_tool(g, holder, tool_id);
+        CHECK(row >= 0 && nodus_headless_set_row_state(g, holder, row, child.data(), child.size()));
+        const auto path = dir / (std::string("declared_") + label + ".nodus.txt");
+        CHECK(nodus_headless_save_file(g, path.string().c_str()));
+        nodus_headless_destroy(g);
+        return row_state_of(read_file(path));
+    };
+    int32_t holder_a = -1, row_a = -1, holder_b = -1, row_b = -1;
+    const auto p_state = holder_canvas("p", holder_a, row_a);
+    const auto q_state = holder_canvas("q", holder_b, row_b);
+    NodusHeadlessGraph* top = nodus_headless_create();
+    CHECK(top != nullptr);
+    if (!top) return;
+    NodusHeadlessGraph* mid[2] = {};
+    for (int i = 0; i < 2; ++i) {
+        const int32_t holder = add_module(top, i ? "q" : "p");
+        const int32_t row = nodus_headless_bind_plugin_tool(top, holder, tool_id);
+        const auto& state = i ? q_state : p_state;
+        CHECK(row >= 0 && nodus_headless_set_row_state(top, holder, row, state.data(), state.size()));
+        mid[i] = nodus_headless_row_canvas(top, holder, row);
+        int32_t module = -1, held = -1;
+        CHECK(mid[i] && nodus_headless_canvas_parent(mid[i], &module, &held) == top && module == holder && held == row);
+    }
+    NodusHeadlessGraph* a = mid[0] ? nodus_headless_row_canvas(mid[0], holder_a, row_a) : nullptr;
+    NodusHeadlessGraph* b = mid[1] ? nodus_headless_row_canvas(mid[1], holder_b, row_b) : nullptr;
+    CHECK(a && b && nodus_headless_canvas_parent(top, nullptr, nullptr) == nullptr);
+    if (!a || !b) { nodus_headless_destroy(top); return; }
+    const int32_t ports_before[3] = {nodus_headless_canvas_port_count(top), nodus_headless_canvas_port_count(mid[0]),
+                                     nodus_headless_canvas_port_count(mid[1])};
+    // The cable as the graph's description declares it: its ends by place, its whole contract as text.
+    NodusHeadlessGraph* found = nullptr;
+    CHECK(nodus_headless_find_place(top, "p|p", &found) == holder_a && found == mid[0]);
+    CHECK(nodus_headless_find_place(top, "q|nowhere", &found) < 0);
+    char error[256] = {};
+    int32_t kind = -1;
+    CHECK(nodus_headless_lay_cable(top, "p|p", row_a, 1, "q|q", row_b, 0, "slots 4", &kind, error, sizeof(error)) < 0);
+    CHECK(nodus_headless_lay_cable(top, "p|nowhere", row_a, 1, "q|q", row_b, 0, "bytes 4 slots 4", &kind, error,
+                                   sizeof(error)) < 0);
+    const int32_t wire = nodus_headless_lay_cable(top, "p|p", row_a, 1, "q|q", row_b, 0,
+                                                  "bytes 4 slots 6 on_change 0 medium invisible", &kind, error,
+                                                  sizeof(error));
+    if (wire < 0) std::fprintf(stderr, "lay_cable: %s\n", error);
+    CHECK(wire >= 0 && kind == 1);
+    NodusCableContract read{};
+    CHECK(nodus_headless_get_wire_contract(top, wire, &read) && read.fifo.slots == 6 && read.fifo.token_bytes == 4 &&
+          std::string(read.medium) == "invisible" && read.plugged == 1);
+    std::vector<float> got;
+    int next = 1;
+    for (int tick = 0; tick < 2000 && got.size() < 8; ++tick) {
+        if (next <= 8) {
+            const float v = static_cast<float>(next);
+            if (nodus_headless_canvas_port_publish(a, "in", &v, sizeof(v))) ++next;
+        }
+        nodus_headless_step(top, 1.0 / 60.0);
+        for (;;) {
+            float v = 0.0f;
+            size_t w = 0;
+            if (!nodus_headless_canvas_port_consume(b, "out", &v, sizeof(v), &w) || w != sizeof(v)) break;
+            if (v != 0.0f) got.push_back(v);
+        }
+    }
+    std::vector<float> wanted;
+    for (int i = 1; i <= 8; ++i) wanted.push_back(static_cast<float>(i));
+    CHECK(got == wanted);
+    std::printf("declared cable p|p -> q|q (medium %s): %zu of %zu values arrived in order\n", read.medium, got.size(),
+                wanted.size());
+    nodus_headless_destroy(top);
+}
+
 void across_case(const char* tool_id, const std::filesystem::path& dir) {
     const std::vector<uint8_t> child = child_canvas_state(dir, -1);
     // P and Q: a canvas holding one canvas row with the pass child.
@@ -687,6 +762,7 @@ int main(int argc, char** argv) {
     path_case(dir);
     tensor_custody_case(dir);
     across_case(tool_id, dir);
+    declared_case(tool_id, dir);
     clock_case(tool_id, dir);
 
     if (failures) { std::fprintf(stderr, "%d check(s) failed\n", failures); return 1; }

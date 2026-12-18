@@ -773,6 +773,23 @@ NODUS_HEADLESS_API int32_t nodus_mesh_row(int32_t op, const uint8_t* in, size_t 
 // what it did, or why not, in `report`.
 NODUS_HEADLESS_API int32_t nodus_mesh_operator(int32_t argc, const char* const* argv, char* report, size_t cap);
 
+// A cable the graph's own description declares (a house names its machines' cables; nobody outside the graph lays
+// them). Each end is a place and a row port: `from` and `to` are paths of table labels from `tree` down, separated by
+// '|' -- every segment but the last a table holding a canvas row (the canvas it holds is the next step), the last the
+// table itself -- and (row, pin) is that table's row and its port. Ends on one canvas make a canvas edge; ends on two
+// canvases of the tree a direct wire. `contract` is the cable's whole contract as text (nodus_cable_contract_parse;
+// bytes and slots at least). Medium "invisible" is a cable that exists and carries but is never drawn: the many private
+// edges of a faculty held in one place (a store taking every object's announcements), never a machine's own cable.
+// At a quiescent boundary. Returns the canvas edge's index (ends on one canvas) or the tree wire's number, and in
+// *out_kind 0 for an edge, 1 for a wire; -1 with the reason in `error`.
+NODUS_HEADLESS_API int32_t nodus_headless_lay_cable(NodusHeadlessGraph* tree, const char* from, int32_t from_row,
+                                                    int32_t from_pin, const char* to, int32_t to_row, int32_t to_pin,
+                                                    const char* contract, int32_t* out_kind, char* error,
+                                                    int32_t error_capacity);
+// The table at a place (a path as nodus_headless_lay_cable's) and the canvas holding it, or -1.
+NODUS_HEADLESS_API int32_t nodus_headless_find_place(NodusHeadlessGraph* tree, const char* place,
+                                                     NodusHeadlessGraph** out_canvas);
+
 // A cable between two canvases, however they are nested: the output contact (from_module, from_contact) of a table in
 // `from` and the input contact (to_module, to_contact) of a table in `to` share one FIFO. Each canvas holds the edge at
 // its own end; neither canvas between them holds anything. Returns 1, or 0.
