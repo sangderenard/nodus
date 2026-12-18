@@ -2907,6 +2907,26 @@ int32_t run_hook_request(NodusHeadlessGraph* g, const nodus::canvas_hook::Reques
         }
         return idx;
     }
+    case Op::SetEdgeContract: {
+        GP_CanvasEdgeDesc e{};
+        int32_t type = 0;
+        if (h.data_bytes != sizeof(NodusCableContract) || !nodus_headless_get_edge(g, h.a, &e, &type) ||
+            e.b_module != h.module)
+            return -1;
+        NodusCableContract contract{};
+        std::memcpy(&contract, data, sizeof(contract));
+        return nodus_headless_set_edge_contract(g, h.a, &contract) ? 1 : -1;
+    }
+    case Op::SetPortEmpty:
+        return nodus_headless_set_port_empty(g, h.module, h.a, h.b) ? 1 : -1;
+    case Op::SetLoopback: {
+        if (h.data_bytes && h.data_bytes != sizeof(NodusHeadlessLoopbackPolicy)) return -1;
+        if (!nodus_headless_set_module_stack_loopback(g, h.module, h.a ? 1 : 0)) return -1;
+        if (!h.data_bytes) return 1;
+        NodusHeadlessLoopbackPolicy policy{};
+        std::memcpy(&policy, data, sizeof(policy));
+        return nodus_headless_set_module_loopback_policy(g, h.module, &policy) ? 1 : -1;
+    }
     }
     return -1;
 }

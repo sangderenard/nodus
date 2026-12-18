@@ -31,6 +31,12 @@ enum class Op : uint32_t {
     ModuleAction = 3,  // module, a = the action (GP_CANVAS_ACTION_*, e.g. MODULE_CLONE 2073). value = the focused table.
     AddEdge = 4,       // module = a_module, row = a_contact, a = b_module, b = b_contact; data = a NodusHeadlessFifoConfig
                        // (optional). value = the edge's index.
+    // The settings a table's consumers depend on (owner, 2026-12-18: a ring's controller dictates, by the canvas's own
+    // operators, what its consumers demand). module is the table the setting belongs to.
+    SetEdgeContract = 5,  // module = the edge's reading table, a = the edge's index; data = a NodusCableContract. value = 1.
+    SetPortEmpty = 6,     // module, a = the Input contact, b = the setting (port_empty.h: 0 table .. 4 skip). value = 1.
+    SetLoopback = 7,      // module, a = stack loopback on (1) or off (0); data = a NodusHeadlessLoopbackPolicy
+                          // (optional). value = 1.
 };
 
 struct RequestHead {
