@@ -31,6 +31,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "stack_address.h"
 #include "table_object.h"
 #include "thread_manager.h"
 #include "tool_api.h"
@@ -88,6 +89,8 @@ public:
     // Stack loopback (owner design, 2026-11-19): a table set in stack loopback keeps its stack from tick to tick; a
     // refused tensor stays on the stack. 0 = the stack is reset every tick (the default), 1 = stack loopback.
     std::vector<uint8_t> module_stack_loopback;
+    // Row addressing (stack_address.h): null = off (the default), else the table's row addresses and counts.
+    std::vector<std::shared_ptr<nodus::StackAddressing>> module_addressing;
     // A table's empty-input policy in a scheduled tick (owner, 2026-12-11): 0 = an Input row whose edge holds no
     // packet reads zero and the table runs (the default), 1 = the table waits: it does not run this tick until every
     // Input row's edge holds a packet. A free table always waits on its inputs.

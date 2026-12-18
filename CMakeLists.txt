@@ -807,6 +807,14 @@ foreach(row file_read file_write tensor_mint tensor_returns)
   endif()
 endforeach()
 
+# Row addressing on a table's stack (include/stack_address.h): routing, broadcast, unclaimed, identity, saving,
+# packed crossing, and the cost of the mode profiled. Run it with a work folder.
+add_executable(stack_address_test tests/stack_address_test.cpp)
+target_include_directories(stack_address_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(stack_address_test PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
+target_compile_features(stack_address_test PUBLIC cxx_std_20)
+target_compile_definitions(stack_address_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
+
 # A whole stack as one value (include/stack_pack.h): mixed stacks pack and unpack whole; two tables joined by one tensor
 # edge, stack_pack above the sender's Output row and stack_unpack below the receiver's Input row. Run it with a work folder.
 add_executable(stack_pack_test tests/stack_pack_test.cpp)

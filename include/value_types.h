@@ -48,6 +48,7 @@ enum ValueTypeBuiltin : int {
     VT_TORCH_TENSOR,
     VT_UTF16_VIEW,
     VT_ABSTRACT_TENSOR,
+    VT_ROW_ADDRESS,   // a row's address on an addressed table's stack (stack_address.h)
     VT_BUILTIN_COUNT
 };
 static constexpr int kValueTypePlaceholderCount = 16; // reserved slots for dynamic type building
@@ -155,8 +156,10 @@ private:
         builtin_ids_[VT_TORCH_TENSOR] = register_primitive("torch_tensor_ptr", static_cast<uint32_t>(sizeof(void*)));
         builtin_ids_[VT_UTF16_VIEW] = register_primitive("utf16_view", static_cast<uint32_t>(sizeof(void*)));
         builtin_ids_[VT_ABSTRACT_TENSOR] = register_primitive("abstract_tensor_handle", static_cast<uint32_t>(sizeof(nodus::tensors::AbstractTensorHandle)));
-        // Reserve some placeholder entries for dynamic types (names are not meaningful for lookup)
-        for (int i = 0; i < kValueTypePlaceholderCount; ++i) {
+        builtin_ids_[VT_ROW_ADDRESS] = register_primitive("row_address", static_cast<uint32_t>(sizeof(uint64_t)));
+        // Reserve some placeholder entries for dynamic types (names are not meaningful for lookup). row_address took
+        // one of them, so every type registered after the placeholders keeps the id it had.
+        for (int i = 0; i < kValueTypePlaceholderCount - 1; ++i) {
             char tmp[32];
             std::snprintf(tmp, sizeof(tmp), "_ph%d", i);
             register_primitive(tmp, 1);

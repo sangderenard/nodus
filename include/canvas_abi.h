@@ -589,6 +589,11 @@ int gp_canvas_get_module_stack_contract(GP_CanvasContext* ctx, int module_idx, i
 // Stack loopback: 1 = the table keeps its stack from tick to tick (a refused tensor stays on it), 0 = reset each tick.
 int gp_canvas_set_module_stack_loopback(GP_CanvasContext* ctx, int module_idx, int on);
 int gp_canvas_get_module_stack_loopback(GP_CanvasContext* ctx, int module_idx, int* out_on);
+// Row addressing (stack_address.h): count < 0 turns it off; else the rows answer to `addresses`. The getter returns
+// the address count or -1 when off, and with `report` (4 values) delivered, skipped, broadcast, unclaimed.
+int gp_canvas_set_module_row_addresses(GP_CanvasContext* ctx, int module_idx, const uint64_t* addresses, int count);
+int gp_canvas_get_module_row_addresses(GP_CanvasContext* ctx, int module_idx, uint64_t* out, int capacity,
+                                       uint64_t* report);
 // Empty-input policy in a scheduled tick: 0 = an Input row with no packet on its edge reads zero (default),
 // 1 = the table waits (does not run this tick) until every Input row's edge holds a packet.
 int gp_canvas_set_module_empty_input(GP_CanvasContext* ctx, int module_idx, int policy);

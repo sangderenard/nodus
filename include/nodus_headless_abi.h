@@ -264,6 +264,22 @@ NODUS_HEADLESS_API int32_t nodus_headless_set_module_stack_loopback(
     NodusHeadlessGraph* g, int32_t module_idx, int32_t on);
 NODUS_HEADLESS_API int32_t nodus_headless_get_module_stack_loopback(
     NodusHeadlessGraph* g, int32_t module_idx, int32_t* out_on);
+// Row addressing (include/stack_address.h): an addressed table's rows each answer to an address, and an item of type
+// row_address (nodus_headless_row_address_type_id, 8 bytes) on top of its stack goes to the row it names: that row
+// runs on what is under it, the rows above it do not run, and the broadcast address (~0) reaches every row. Off (the
+// default) costs nothing. A row's address comes from its table's place (nodus_headless_place_of) and its row, unless
+// set by hand; it follows the table's rows and identity. Saved with the canvas (MODULE_STACK_ADDRESSED,
+// MODULE_ROW_ADDRESS).
+NODUS_HEADLESS_API int32_t nodus_headless_set_module_stack_addressed(NodusHeadlessGraph* g, int32_t module, int32_t on);
+NODUS_HEADLESS_API int32_t nodus_headless_get_module_stack_addressed(NodusHeadlessGraph* g, int32_t module, int32_t* out_on);
+// A row's address set by hand on an addressed table (0 returns it to the one from its place). Not broadcast.
+NODUS_HEADLESS_API int32_t nodus_headless_set_row_address(NodusHeadlessGraph* g, int32_t module, int32_t row, uint64_t address);
+// The address a row answers to, or 0 (addressing off, or no such row).
+NODUS_HEADLESS_API uint64_t nodus_headless_row_address(NodusHeadlessGraph* g, int32_t module, int32_t row);
+// An addressed table's counts since its addresses were last set: delivered, skipped, broadcast, unclaimed (at its
+// Output rows). Returns 0 when addressing is off.
+NODUS_HEADLESS_API int32_t nodus_headless_module_address_report(NodusHeadlessGraph* g, int32_t module, uint64_t* out4);
+NODUS_HEADLESS_API int32_t nodus_headless_row_address_type_id(void);
 // A stateful table (include/table_object.h): its representative class, a nodus.table-class.v1 document; the table
 // then holds one object whose fields all its rows share. Saved with the canvas (MODULE_CLASS, MODULE_CLASS_FIELD).
 // null or "" leaves the table with no class. See gp_canvas_set_module_class / gp_canvas_get_module_class.

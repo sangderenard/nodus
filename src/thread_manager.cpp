@@ -1237,6 +1237,29 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                         row < static_cast<int>(graph_runtime_->module_plugin_instances[static_cast<size_t>(mod_idx)].size())) {
                         inst = graph_runtime_->module_plugin_instances[static_cast<size_t>(mod_idx)][static_cast<size_t>(row)].get();
                     }
+                    // Row addressing (stack_address.h): one type compare on the top of the stack, only when it is on.
+                    bool lifted_broadcast = false;
+                    if (inst && mod.addressing && module_stack) {
+                        static const ValueTypeId address_type = ValueTypeRegistry::global().builtin(VT_ROW_ADDRESS);
+                        ValueTypeId top = kInvalidValueTypeId;
+                        uint64_t address = 0;
+                        if (raw_stack_peek_type(*module_stack, top) && top == address_type &&
+                            raw_stack_peek_known_type(*module_stack, &address, address_type, sizeof(address))) {
+                            const auto& rows_of = mod.addressing->row_address;
+                            const uint64_t mine = row < static_cast<int>(rows_of.size()) ? rows_of[static_cast<size_t>(row)] : 0;
+                            if (address == nodus::kStackBroadcastAddress) {
+                                raw_stack_pop_known_type(*module_stack, &address, address_type, sizeof(address), false);
+                                lifted_broadcast = true;
+                                mod.addressing->broadcast.fetch_add(1, std::memory_order_relaxed);
+                            } else if (mine && address == mine) {
+                                raw_stack_pop_known_type(*module_stack, &address, address_type, sizeof(address), false);
+                                mod.addressing->delivered.fetch_add(1, std::memory_order_relaxed);
+                            } else {
+                                mod.addressing->skipped.fetch_add(1, std::memory_order_relaxed);
+                                inst = nullptr;   // not this row's: it does not run, the stack goes on as it is
+                            }
+                        }
+                    }
                     if (inst) {
                         ToolStackFrame frame{};
                         frame.raw = module_stack;
@@ -1294,6 +1317,11 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                             inst->execute_stack(tctx);
                         } catch (...) {
                             tctx.succeeded = false;
+                        }
+                        if (lifted_broadcast) {
+                            const uint64_t broadcast = nodus::kStackBroadcastAddress;
+                            raw_stack_push_known_type(*module_stack, &broadcast, ValueTypeRegistry::global().builtin(VT_ROW_ADDRESS),
+                                                      sizeof(broadcast));
                         }
                         if (tctx.returns) {
                             const size_t taken = std::min(returns_view.taken, pending_returns->size());
@@ -1707,6 +1735,16 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                 }
             }
             if (meta.kind == ModuleRowKind::Output) {
+                // An address on top here leaves the table with its stack: no row of this table answered to it.
+                if (mod.addressing && module_stack) {
+                    static const ValueTypeId address_type = ValueTypeRegistry::global().builtin(VT_ROW_ADDRESS);
+                    ValueTypeId top = kInvalidValueTypeId;
+                    uint64_t address = 0;
+                    if (raw_stack_peek_type(*module_stack, top) && top == address_type &&
+                        raw_stack_peek_known_type(*module_stack, &address, address_type, sizeof(address)) &&
+                        address != nodus::kStackBroadcastAddress)
+                        mod.addressing->unclaimed.fetch_add(1, std::memory_order_relaxed);
+                }
                 // Output row: publish from stack to FIFO
                 int attachments = std::max(1, meta.attachment_count);
                 for (int ai = 0; ai < attachments; ++ai) {

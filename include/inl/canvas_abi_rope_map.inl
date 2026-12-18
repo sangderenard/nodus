@@ -912,6 +912,7 @@ static void canvas_clear_workspace(GP_CanvasContextImpl* ctx) {
     ctx->module_io_rows.clear();
     ctx->graph->module_stack_contract.clear();
     ctx->graph->module_stack_loopback.clear();
+    ctx->graph->module_addressing.clear();
     ctx->graph->module_empty_input.clear();
     ctx->graph->module_object.clear();
     ctx->module_table_rows.clear();
@@ -1166,6 +1167,7 @@ static void canvas_destroy_module(GP_CanvasContextImpl* ctx, int module_idx) {
     erase_at(ctx->module_io_rows);
     erase_at(ctx->graph->module_stack_contract);
     erase_at(ctx->graph->module_stack_loopback);
+    erase_at(ctx->graph->module_addressing);
     erase_at(ctx->graph->module_empty_input);
     erase_at(ctx->module_exec_skip_count);
     erase_at(ctx->graph->module_object);
@@ -6110,6 +6112,38 @@ extern "C" int gp_canvas_set_module_stack_loopback(GP_CanvasContext* ctx_, int m
         ctx->graph->module_stack_loopback.resize(static_cast<size_t>(module_idx) + 1, 0);
     ctx->graph->module_stack_loopback[static_cast<size_t>(module_idx)] = static_cast<uint8_t>(on);
     return 1;
+}
+
+// Row addressing (stack_address.h): `count` < 0 turns it off; else the table's rows answer to `addresses` (count of
+// them; rows past them answer to none) and its counts start at zero. A clone of a table does not copy its addressing.
+extern "C" int gp_canvas_set_module_row_addresses(GP_CanvasContext* ctx_, int module_idx, const uint64_t* addresses,
+                                                  int count) {
+    auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!ctx || module_idx < 0 || module_idx >= static_cast<int>(ctx->modules.size()) || (count > 0 && !addresses))
+        return 0;
+    auto& v = ctx->graph->module_addressing;
+    if (module_idx >= static_cast<int>(v.size())) v.resize(static_cast<size_t>(module_idx) + 1);
+    if (count < 0) { v[static_cast<size_t>(module_idx)].reset(); return 1; }
+    auto a = std::make_shared<nodus::StackAddressing>();
+    a->row_address.assign(addresses, addresses + count);
+    v[static_cast<size_t>(module_idx)] = std::move(a);   // a running tick keeps the one it started with
+    return 1;
+}
+
+// Returns the number of row addresses (written to `out`, up to `capacity`), or -1 when addressing is off. With
+// `report` (4 values), also its counts: delivered, skipped, broadcast, unclaimed.
+extern "C" int gp_canvas_get_module_row_addresses(GP_CanvasContext* ctx_, int module_idx, uint64_t* out, int capacity,
+                                                  uint64_t* report) {
+    auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!ctx || module_idx < 0 || module_idx >= static_cast<int>(ctx->graph->module_addressing.size())) return -1;
+    const auto& a = ctx->graph->module_addressing[static_cast<size_t>(module_idx)];
+    if (!a) return -1;
+    for (int i = 0; out && i < capacity && i < static_cast<int>(a->row_address.size()); ++i) out[i] = a->row_address[i];
+    if (report) {
+        report[0] = a->delivered.load(); report[1] = a->skipped.load();
+        report[2] = a->broadcast.load(); report[3] = a->unclaimed.load();
+    }
+    return static_cast<int>(a->row_address.size());
 }
 
 extern "C" int gp_canvas_get_module_stack_loopback(GP_CanvasContext* ctx_, int module_idx, int* out_on) {

@@ -105,6 +105,8 @@ struct NodusHeadlessGraph {
 
     // Its tables' identities (nodus_headless_set_module_identity): the name each table answers to, unique in its tree.
     std::unordered_map<int32_t, std::string> module_identity;
+    // Row addresses set by hand on addressed tables (nodus_headless_set_row_address): table -> row -> address.
+    std::unordered_map<int32_t, std::map<int32_t, uint64_t>> row_address_set;
     // Its place in the tree: the canvas holding it and the holder row (set by nodus_headless_row_canvas). Null: top.
     NodusHeadlessGraph* parent = nullptr;
     int32_t parent_module = -1, parent_row = -1;
@@ -360,6 +362,10 @@ extern "C" NodusHeadlessGraph* nodus_headless_create(void) {
         return nullptr;
     }
     return g;
+}
+
+extern "C" int32_t nodus_headless_row_address_type_id(void) {
+    return static_cast<int32_t>(ValueTypeRegistry::global().builtin(VT_ROW_ADDRESS));
 }
 
 extern "C" int32_t nodus_headless_abstract_tensor_type_id(void) {
@@ -917,6 +923,9 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
     struct ModulePolicy { int32_t module; int32_t exec; int32_t stack; };
     std::vector<ModulePolicy> trailer_policies;
     std::vector<std::pair<int32_t, int32_t>> trailer_loopbacks;  // MODULE_STACK_LOOPBACK module on
+    std::vector<int32_t> trailer_addressed;                       // MODULE_STACK_ADDRESSED module 1
+    struct RowAddress { int32_t module, row; uint64_t address; };
+    std::vector<RowAddress> trailer_row_addresses;                 // MODULE_ROW_ADDRESS module row address
     std::vector<std::pair<int32_t, int32_t>> trailer_empty_inputs;  // MODULE_EMPTY_INPUT module policy
     struct EdgeDelay { GP_CanvasEdgeDesc desc; int32_t frames; };
     std::vector<EdgeDelay> trailer_delays;                         // EDGE_DELAY a_module a_contact b_module b_contact frames
@@ -962,6 +971,21 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
                 }
                 policy.module += base;
                 trailer_policies.push_back(policy);
+            } else if (tag == "MODULE_STACK_ADDRESSED") {
+                int32_t module = -1, on = 0;
+                if (!(ss >> module >> on) || module < 0 || on != 1) {
+                    std::fprintf(stderr, "nodus_headless_load_file: malformed record: %s\n", line.c_str());
+                    return 0;
+                }
+                trailer_addressed.push_back(module + base);
+            } else if (tag == "MODULE_ROW_ADDRESS") {
+                int32_t module = -1, row = -1;
+                uint64_t address = 0;
+                if (!(ss >> module >> row >> address) || module < 0 || row < 0 || !address) {
+                    std::fprintf(stderr, "nodus_headless_load_file: malformed record: %s\n", line.c_str());
+                    return 0;
+                }
+                trailer_row_addresses.push_back({module + base, row, address});
             } else if (tag == "MODULE_STACK_LOOPBACK") {
                 int32_t module = -1, on = 0;
                 if (!(ss >> module >> on) || module < 0 || (on != 0 && on != 1)) {
@@ -1025,6 +1049,16 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
             return 0;
         }
     }
+    for (const int32_t m : trailer_addressed)
+        if (!nodus_headless_set_module_stack_addressed(g, m, 1)) {
+            std::fprintf(stderr, "nodus_headless_load_file: cannot restore MODULE_STACK_ADDRESSED %d\n", m);
+            return 0;
+        }
+    for (const auto& ra : trailer_row_addresses)
+        if (!nodus_headless_set_row_address(g, ra.module, ra.row, ra.address)) {
+            std::fprintf(stderr, "nodus_headless_load_file: cannot restore MODULE_ROW_ADDRESS %d %d\n", ra.module, ra.row);
+            return 0;
+        }
 
     {
         std::string perr;
@@ -1132,6 +1166,13 @@ extern "C" int32_t nodus_headless_save_file(NodusHeadlessGraph* g, const char* p
         int32_t loopback = 0;
         if (!nodus_headless_get_module_stack_loopback(g, module, &loopback)) return 0;
         if (loopback) trailer << "MODULE_STACK_LOOPBACK " << module << " 1\n";
+        int32_t addressed = 0;
+        if (!nodus_headless_get_module_stack_addressed(g, module, &addressed)) return 0;
+        if (addressed) {
+            trailer << "MODULE_STACK_ADDRESSED " << module << " 1\n";
+            if (const auto set = g->row_address_set.find(module); set != g->row_address_set.end())
+                for (const auto& [r, a] : set->second) trailer << "MODULE_ROW_ADDRESS " << module << " " << r << " " << a << "\n";
+        }
         int32_t empty_input = 0;
         if (!nodus_headless_get_module_empty_input(g, module, &empty_input)) return 0;
         if (empty_input) trailer << "MODULE_EMPTY_INPUT " << module << " " << empty_input << "\n";
@@ -1241,11 +1282,14 @@ extern "C" int32_t nodus_headless_bind_plugin_tool(NodusHeadlessGraph* g, int32_
     return gp_canvas_bind_plugin_tool(g->ctx, module_idx, plugin_id);
 }
 
+static int32_t refresh_row_addresses(NodusHeadlessGraph* g, int32_t module);
+
 extern "C" int32_t nodus_headless_set_module_rows(
     NodusHeadlessGraph* g, int32_t module_idx,
     const GP_CanvasModuleRowDesc* rows, int32_t row_count) {
     if (!g || !g->ctx) return 0;
-    return gp_canvas_set_module_rows(g->ctx, module_idx, rows, row_count);
+    if (!gp_canvas_set_module_rows(g->ctx, module_idx, rows, row_count)) return 0;
+    return refresh_row_addresses(g, module_idx);
 }
 
 extern "C" int32_t nodus_headless_get_module_row_count(
@@ -1313,6 +1357,56 @@ extern "C" int32_t nodus_headless_get_module_stack_loopback(
     NodusHeadlessGraph* g, int32_t module_idx, int32_t* out_on) {
     if (!g || !g->ctx) return 0;
     return gp_canvas_get_module_stack_loopback(g->ctx, module_idx, out_on);
+}
+
+// An addressed table's row addresses from its place and rows, with those set by hand; its counts start again.
+static int32_t refresh_row_addresses(NodusHeadlessGraph* g, int32_t module) {
+    if (gp_canvas_get_module_row_addresses(g->ctx, module, nullptr, 0, nullptr) < 0) return 1;   // off
+    char place[1024] = {};
+    if (nodus_headless_place_of(g, module, place, static_cast<int32_t>(sizeof(place))) < 0) return 0;
+    const int32_t rows = nodus_headless_get_module_row_count(g, module);
+    std::vector<uint64_t> addresses(static_cast<size_t>(std::max(0, rows)));
+    for (int32_t r = 0; r < rows; ++r) addresses[static_cast<size_t>(r)] = nodus::stack_row_address(place, r);
+    if (const auto set = g->row_address_set.find(module); set != g->row_address_set.end())
+        for (const auto& [r, a] : set->second)
+            if (r < rows) addresses[static_cast<size_t>(r)] = a;
+    return gp_canvas_set_module_row_addresses(g->ctx, module, addresses.data(), static_cast<int>(addresses.size()));
+}
+
+extern "C" int32_t nodus_headless_set_module_stack_addressed(NodusHeadlessGraph* g, int32_t module, int32_t on) {
+    if (!g || !g->ctx || module < 0 || module >= gp_canvas_get_module_count(g->ctx) || (on != 0 && on != 1)) return 0;
+    if (!on) return gp_canvas_set_module_row_addresses(g->ctx, module, nullptr, -1);
+    if (gp_canvas_get_module_row_addresses(g->ctx, module, nullptr, 0, nullptr) < 0 &&
+        !gp_canvas_set_module_row_addresses(g->ctx, module, nullptr, 0)) return 0;
+    return refresh_row_addresses(g, module);
+}
+
+extern "C" int32_t nodus_headless_get_module_stack_addressed(NodusHeadlessGraph* g, int32_t module, int32_t* out_on) {
+    if (!g || !g->ctx || !out_on || module < 0 || module >= gp_canvas_get_module_count(g->ctx)) return 0;
+    *out_on = gp_canvas_get_module_row_addresses(g->ctx, module, nullptr, 0, nullptr) >= 0 ? 1 : 0;
+    return 1;
+}
+
+extern "C" int32_t nodus_headless_set_row_address(NodusHeadlessGraph* g, int32_t module, int32_t row, uint64_t address) {
+    if (!g || !g->ctx || row < 0 || row >= nodus_headless_get_module_row_count(g, module) ||
+        address == nodus::kStackBroadcastAddress) return 0;
+    if (gp_canvas_get_module_row_addresses(g->ctx, module, nullptr, 0, nullptr) < 0) return 0;   // addressing is off
+    auto& set = g->row_address_set[module];
+    if (address) set[row] = address;
+    else set.erase(row);
+    return refresh_row_addresses(g, module);
+}
+
+extern "C" uint64_t nodus_headless_row_address(NodusHeadlessGraph* g, int32_t module, int32_t row) {
+    if (!g || !g->ctx || row < 0) return 0;
+    std::vector<uint64_t> addresses(static_cast<size_t>(std::max(0, nodus_headless_get_module_row_count(g, module))));
+    const int n = gp_canvas_get_module_row_addresses(g->ctx, module, addresses.data(), static_cast<int>(addresses.size()), nullptr);
+    return row < n ? addresses[static_cast<size_t>(row)] : 0;
+}
+
+extern "C" int32_t nodus_headless_module_address_report(NodusHeadlessGraph* g, int32_t module, uint64_t* out4) {
+    if (!g || !g->ctx || !out4) return 0;
+    return gp_canvas_get_module_row_addresses(g->ctx, module, nullptr, 0, out4) >= 0 ? 1 : 0;
 }
 
 extern "C" int32_t nodus_headless_set_module_class(
@@ -3085,7 +3179,7 @@ extern "C" int32_t nodus_headless_set_module_identity(NodusHeadlessGraph* g, int
     for (const auto& [other, name] : g->module_identity)
         if (other != module && name == id) return 0;
     g->module_identity[module] = id;
-    return 1;
+    return refresh_row_addresses(g, module);   // an addressed table's rows answer by its place
 }
 
 extern "C" int32_t nodus_headless_module_identity(NodusHeadlessGraph* g, int32_t module, char* out, int32_t capacity) {
