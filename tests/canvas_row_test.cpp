@@ -12,6 +12,7 @@
 #include "canvas_abi.h"
 #include "nodus_headless_abi.h"
 #include "headless_rows.h"
+#include "tool_registry.h"
 // The canvas row itself, compiled in for the custody case (its exports renamed, as the image composes a plugin source).
 #define NODUS_PLUGIN_COMPOSITE 1
 #define NODUS_PLUGIN_FACTORY_NAME canvas_row_test_create
@@ -274,6 +275,22 @@ void clock_case(const char* tool_id, const std::filesystem::path& dir) {
     nodus_headless_destroy(parent);
 }
 
+// A row whose ports declare their bytes: out "out" 12, in "in" 12, in "wide" 16.
+class SizedPorts final : public ITool {
+public:
+    void initialize(const ToolInitContext&) override {}
+    void shutdown() override {}
+    void tick(double, HostAPI&) override {}
+    void render(RenderContext&) override {}
+    const char* id_cstr() const noexcept override { return "test.cable.sized"; }
+    int32_t row_port_count() const override { return 3; }
+    ToolRowPort row_port(int32_t i) const override {
+        if (i == 0) return ToolRowPort{ToolPortKind::Return, 1.0f, 0.5f, "out", 12};
+        if (i == 1) return ToolRowPort{ToolPortKind::Argument, 0.0f, 0.3f, "in", 12};
+        return ToolRowPort{ToolPortKind::Argument, 0.0f, 0.7f, "wide", 16};
+    }
+};
+
 void declared_case(const char* tool_id, const std::filesystem::path& dir) {
     const std::vector<uint8_t> child = child_canvas_state(dir, -1);
     // P and Q: a canvas holding one canvas row with the pass child.
@@ -317,6 +334,22 @@ void declared_case(const char* tool_id, const std::filesystem::path& dir) {
     CHECK(nodus_headless_place_of(mid[1], holder_b, place, sizeof(place)) > 0 && std::string(place) == "q|q");
     // Identities: two tables of one label (the chairs around a table) are each their own place by identity.
     {
+        // A contract without bytes: the byte FIFO takes its ends' declared bytes, and two that differ lay nothing.
+        {
+            static const bool sized = tool_registry_global().register_tool({"test.cable.sized", "Sized", ToolCaps::None, {},
+                [] { return ToolRegistry::Factory::result_type(new SizedPorts, [](ITool* t) { delete t; }); }});
+            const int32_t from = add_module(top, "sized_from"), to = add_module(top, "sized_to");
+            CHECK(sized && nodus_headless_bind_plugin_tool(top, from, "test.cable.sized") >= 0 &&
+                  nodus_headless_bind_plugin_tool(top, to, "test.cable.sized") >= 0);
+            char why[256] = {};
+            int32_t how = -1;
+            CHECK(nodus_headless_lay_cable(top, "sized_from.*:out > sized_to.*:wide", "slots 2", &how, why, sizeof(why)) < 0 &&
+                  std::string(why).find("12 and 16") != std::string::npos);
+            const int32_t laid = nodus_headless_lay_cable(top, "sized_from.*:out > sized_to.*:in", "slots 2", &how, why,
+                                                          sizeof(why));
+            if (laid < 0) std::fprintf(stderr, "sized lay_cable: %s\n", why);
+            CHECK(laid >= 0 && how == 0);
+        }
         const int32_t chair_a = add_module(top, "chair"), chair_b = add_module(top, "chair");
         CHECK(nodus_headless_find_place(top, "chair", &found) < 0);
         CHECK(nodus_headless_set_module_identity(top, chair_a, "office/chair_1"));
@@ -336,7 +369,9 @@ void declared_case(const char* tool_id, const std::filesystem::path& dir) {
     // The rows' own port names, row by number on one end and found by name (*) on the other.
     const std::string pair = "p|p." + std::to_string(row_a) + ":1 > q|q.*:in";
     const std::string backwards = "q|q." + std::to_string(row_b) + ":0 > p|p." + std::to_string(row_a) + ":1";
-    CHECK(nodus_headless_lay_cable(top, pair.c_str(), "slots 4", &kind, error, sizeof(error)) < 0);
+    // No bytes in the contract: the cable takes its ends' declared bytes; a canvas row's ports declare none.
+    CHECK(nodus_headless_lay_cable(top, pair.c_str(), "slots 4", &kind, error, sizeof(error)) < 0 &&
+          std::string(error).find("declare none") != std::string::npos);
     CHECK(nodus_headless_lay_cable(top, ("p|nowhere.0:1 > q|q." + std::to_string(row_b) + ":0").c_str(),
                                    "bytes 4 slots 4", &kind, error, sizeof(error)) < 0);
     CHECK(nodus_headless_lay_cable(top, backwards.c_str(), "bytes 4 slots 4", &kind, error, sizeof(error)) < 0);

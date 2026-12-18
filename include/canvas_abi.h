@@ -428,6 +428,9 @@ int gp_canvas_hook_publish(GP_CanvasContext* ctx, const char* name, const void* 
 int gp_canvas_resolve_port_pair(GP_CanvasContext* ctx, const char* pair, GP_CanvasEdgeDesc* out_desc, char* error, int error_capacity);
 // One end of a pair, "<table>.<row>:<port>": the table and the row port's contact. producer 1: the port must be out of
 // its row; 0: into it. 1, or 0 with the reason in error.
+// The bytes per token a row's port declares (ToolRowPort::token_bytes) at a contact of a table, or 0 (none declared,
+// or not a row's own port).
+int gp_canvas_row_port_token_bytes(GP_CanvasContext* ctx, int module, int contact);
 int gp_canvas_resolve_port_ref(GP_CanvasContext* ctx, const char* end, int producer, int* out_module, int* out_contact,
                                char* error, int error_capacity);
 // Canvas operators (owner, 2026-12-04): code acts on a table through the handlers the UI's buttons run, so live

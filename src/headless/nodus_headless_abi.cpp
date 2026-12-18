@@ -3223,14 +3223,23 @@ extern "C" int32_t nodus_headless_lay_cable(NodusHeadlessGraph* tree, const char
     char why[256]{};
     if (!nodus_cable_contract_parse(contract_text, &contract, why, sizeof(why)))
         return fail(std::string("the cable's contract: ") + why);
-    if (!(contract.given & NODUS_CABLE_BYTES) || !(contract.given & NODUS_CABLE_SLOTS))
-        return fail("the cable's contract names no bytes or slots");
+    if (!(contract.given & NODUS_CABLE_SLOTS)) return fail("the cable's contract names no slots");
     NodusHeadlessGraph *a = nullptr, *b = nullptr;
     int32_t from_module = -1, from_contact = -1, to_module = -1, to_contact = -1;
     std::string reason;
     if (!cable_end(tree, text.substr(0, gt), true, a, from_module, from_contact, reason) ||
         !cable_end(tree, text.substr(gt + 1), false, b, to_module, to_contact, reason))
         return fail(reason);
+    if (!(contract.given & NODUS_CABLE_BYTES)) {
+        // No bytes in the contract: the byte FIFO is sized by its ends' rows' declared port bytes, the producer's
+        // else the consumer's; two that differ lay no cable.
+        const int sent = gp_canvas_row_port_token_bytes(a->ctx, from_module, from_contact);
+        const int taken = gp_canvas_row_port_token_bytes(b->ctx, to_module, to_contact);
+        if (sent > 0 && taken > 0 && sent != taken)
+            return fail("its ends declare " + std::to_string(sent) + " and " + std::to_string(taken) + " bytes");
+        contract.fifo.token_bytes = sent > 0 ? sent : taken;
+        if (contract.fifo.token_bytes <= 0) return fail("the cable's contract names no bytes, and its ends declare none");
+    }
     if (a == b) {
         const GP_CanvasEdgeDesc ends{from_module, from_contact, to_module, to_contact};
         const int32_t edge = nodus_headless_add_edge(a, &ends, 0);

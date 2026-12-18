@@ -1058,6 +1058,16 @@ extern "C" int gp_canvas_resolve_port_ref(GP_CanvasContext* ctx_, const char* en
     return 1;
 }
 
+extern "C" int gp_canvas_row_port_token_bytes(GP_CanvasContext* ctx_, int module, int contact) {
+    if (!ctx_ || contact < kModuleRowPortContactBase) return 0;
+    auto* c = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    const int at = contact - kModuleRowPortContactBase;
+    ITool* tool = canvas_row_tool(c, module, at / kModuleRowPortStride);
+    const int port = at % kModuleRowPortStride;
+    if (!tool || port >= tool->row_port_count()) return 0;
+    return static_cast<int>(tool->row_port(port).token_bytes);
+}
+
 extern "C" int gp_canvas_resolve_port_pair(GP_CanvasContext* ctx_, const char* pair, GP_CanvasEdgeDesc* out_desc,
                                            char* error, int error_capacity) {
     auto fail = [&](const std::string& why) {
