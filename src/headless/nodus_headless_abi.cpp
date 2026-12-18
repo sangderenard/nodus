@@ -3223,13 +3223,23 @@ extern "C" int32_t nodus_headless_lay_cable(NodusHeadlessGraph* tree, const char
     char why[256]{};
     if (!nodus_cable_contract_parse(contract_text, &contract, why, sizeof(why)))
         return fail(std::string("the cable's contract: ") + why);
-    if (!(contract.given & NODUS_CABLE_SLOTS)) return fail("the cable's contract names no slots");
     NodusHeadlessGraph *a = nullptr, *b = nullptr;
     int32_t from_module = -1, from_contact = -1, to_module = -1, to_contact = -1;
     std::string reason;
     if (!cable_end(tree, text.substr(0, gt), true, a, from_module, from_contact, reason) ||
         !cable_end(tree, text.substr(gt + 1), false, b, to_module, to_contact, reason))
         return fail(reason);
+    // A stack cable: the stack itself, from one table's stack out to the next's stack in. It invokes no FIFO and lays
+    // nothing: the stack already runs that way. (A stack in a topology other than the tables' own order is for the flow
+    // resolver, from the tables' flow and Input and Output rows; until it exists, no stack cable lays a FIFO.)
+    const bool stack_out = from_contact < 0, stack_in = to_contact < 0;
+    if (std::string(contract.medium) == "stack" || stack_out || stack_in) {
+        if (std::string(contract.medium) != "stack" || !stack_out || !stack_in)
+            return fail("a stack cable runs from a stack's 'out' to a stack's 'in', and its contract is 'medium stack'");
+        if (out_kind) *out_kind = 2;
+        return 0;
+    }
+    if (!(contract.given & NODUS_CABLE_SLOTS)) return fail("the cable's contract names no slots");
     if (!(contract.given & NODUS_CABLE_BYTES)) {
         // No bytes in the contract: the byte FIFO is sized by its ends' rows' declared port bytes, the producer's
         // else the consumer's; two that differ lay no cable.
