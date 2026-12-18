@@ -89,7 +89,8 @@ typedef struct NodusHeadlessFifoConfig {
 } NodusHeadlessFifoConfig;
 
 // A cable's contract: every setting of the wire it is, in one record. A canvas edge and a direct wire both have one.
-//   fifo      the FIFO: packet bytes, slots, keep (top_k: 0 lossless with backpressure, k > 0 the newest k), type id,
+//   fifo      the FIFO: packet bytes, slots, keep (top_k: 0 lossless with backpressure, k > 0 the newest k), type id
+//             (as text a number, or abstract-tensor for a tensor handle wire),
 //             layout, dtype, backend (CPU or Vulkan; a direct wire is CPU)
 //   delay     packets of silence the edge starts with, so a loop breaks there (a canvas edge; a direct wire has none)
 //   on_change the wire advances only on a packet that differs from the last it took

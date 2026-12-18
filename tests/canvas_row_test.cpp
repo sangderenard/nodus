@@ -454,6 +454,9 @@ void across_case(const char* tool_id, const std::filesystem::path& dir) {
           changed.given == (NODUS_CABLE_SLOTS | NODUS_CABLE_ON_CHANGE | NODUS_CABLE_MEDIUM));
     CHECK(!nodus_cable_contract_parse("slots 2 keep 3", &made, contract_error, sizeof(contract_error)));
     CHECK(!nodus_cable_contract_parse("gauge 4", &made, contract_error, sizeof(contract_error)));
+    NodusCableContract tensor{};
+    CHECK(nodus_cable_contract_parse("bytes 8 slots 2 type abstract-tensor", &tensor, contract_error, sizeof(contract_error)) &&
+          tensor.fifo.type_id == nodus_headless_abstract_tensor_type_id() && (tensor.given & NODUS_CABLE_TYPE));
     CHECK(nodus_headless_set_wire_contract(mid[1], wire, &changed));
     NodusCableContract read{};
     CHECK(nodus_headless_get_wire_contract(a, wire, &read) && read.fifo.slots == 8 && read.on_change == 1 &&

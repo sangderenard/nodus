@@ -2142,7 +2142,10 @@ extern "C" int32_t nodus_cable_contract_parse(const char* text, NodusCableContra
         if (key == "bytes") ok = integer(1, INT32_MAX, next.fifo.token_bytes, NODUS_CABLE_BYTES);
         else if (key == "slots") ok = integer(1, INT32_MAX, next.fifo.slots, NODUS_CABLE_SLOTS);
         else if (key == "keep") ok = integer(0, INT32_MAX, next.fifo.top_k, NODUS_CABLE_KEEP);
-        else if (key == "type") ok = integer(-1, INT32_MAX, next.fifo.type_id, NODUS_CABLE_TYPE);
+        else if (key == "type" && value == "abstract-tensor") {   // a tensor handle wire, by name: its id is the run's
+            next.fifo.type_id = nodus_headless_abstract_tensor_type_id();
+            next.given |= NODUS_CABLE_TYPE;
+        } else if (key == "type") ok = integer(-1, INT32_MAX, next.fifo.type_id, NODUS_CABLE_TYPE);
         else if (key == "layout") ok = integer(0, INT32_MAX, next.fifo.layout, NODUS_CABLE_LAYOUT);
         else if (key == "dtype") ok = integer(0, INT32_MAX, next.fifo.dtype, NODUS_CABLE_DTYPE);
         else if (key == "backend") {
