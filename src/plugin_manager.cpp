@@ -313,7 +313,7 @@ int gp_plugin_build_module_and_load(const char* module_src,
                 }
             }
         }
-        cm << "set_target_properties(" << module_name << " PROPERTIES CXX_STANDARD 17)\n";
+        cm << "set_target_properties(" << module_name << " PROPERTIES CXX_STANDARD 20)\n";
 
         fs::path cmake_file = scratch / "CMakeLists.txt";
         {
