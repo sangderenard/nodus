@@ -845,6 +845,13 @@ target_link_libraries(rack_ring_test PRIVATE nodus_headless nodus_tensor_core ca
 target_compile_features(rack_ring_test PUBLIC cxx_std_20)
 target_compile_definitions(rack_ring_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
 
+# The clock on the ring: tick contracts on change to a machine's timing mezzanine; quiet clocks; settings inside.
+add_executable(ring_clock_test tests/ring_clock_test.cpp)
+target_include_directories(ring_clock_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(ring_clock_test PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
+target_compile_features(ring_clock_test PUBLIC cxx_std_20)
+target_compile_definitions(ring_clock_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
+
 # A machine asks its rack over the ring: ring card to the rack's ring controller to the canvas hook port.
 add_executable(ring_controller_test tests/ring_controller_test.cpp)
 target_include_directories(ring_controller_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
