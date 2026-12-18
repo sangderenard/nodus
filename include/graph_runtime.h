@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "stack_address.h"
+#include "stack_loopback.h"
 #include "table_object.h"
 #include "thread_manager.h"
 #include "tool_api.h"
@@ -91,6 +92,8 @@ public:
     std::vector<uint8_t> module_stack_loopback;
     // Row addressing (stack_address.h): null = off (the default), else the table's row addresses and counts.
     std::vector<std::shared_ptr<nodus::StackAddressing>> module_addressing;
+    // Stack loopback options (stack_loopback.h): null = the plain loopback (the default).
+    std::vector<std::shared_ptr<nodus::StackLoopbackState>> module_loopback;
     // A table's empty-input policy in a scheduled tick (owner, 2026-12-11): 0 = an Input row whose edge holds no
     // packet reads zero and the table runs (the default), 1 = the table waits: it does not run this tick until every
     // Input row's edge holds a packet. A free table always waits on its inputs.

@@ -913,6 +913,7 @@ static void canvas_clear_workspace(GP_CanvasContextImpl* ctx) {
     ctx->graph->module_stack_contract.clear();
     ctx->graph->module_stack_loopback.clear();
     ctx->graph->module_addressing.clear();
+    ctx->graph->module_loopback.clear();
     ctx->graph->module_empty_input.clear();
     ctx->graph->module_object.clear();
     ctx->module_table_rows.clear();
@@ -1033,6 +1034,14 @@ static int canvas_clone_module(GP_CanvasContextImpl* ctx, int module_idx) {
     if (ctx->graph) {
         copy_mode(ctx->graph->module_stack_contract, ModuleStackContract::Opaque);
         copy_mode(ctx->graph->module_stack_loopback, static_cast<uint8_t>(0));
+        // Its loopback policy too, with ages and counts of its own.
+        auto& lbs = ctx->graph->module_loopback;
+        if (module_idx < static_cast<int>(lbs.size()) && lbs[static_cast<size_t>(module_idx)]) {
+            if (new_idx >= static_cast<int>(lbs.size())) lbs.resize(static_cast<size_t>(new_idx) + 1);
+            auto st = std::make_shared<nodus::StackLoopbackState>();
+            st->policy = lbs[static_cast<size_t>(module_idx)]->policy;
+            lbs[static_cast<size_t>(new_idx)] = std::move(st);
+        }
         copy_mode(ctx->graph->module_empty_input, static_cast<uint8_t>(0));
         // A stateful table's clone holds its own object: the same class, the same values, not shared.
         auto& objects = ctx->graph->module_object;
@@ -1168,6 +1177,7 @@ static void canvas_destroy_module(GP_CanvasContextImpl* ctx, int module_idx) {
     erase_at(ctx->graph->module_stack_contract);
     erase_at(ctx->graph->module_stack_loopback);
     erase_at(ctx->graph->module_addressing);
+    erase_at(ctx->graph->module_loopback);
     erase_at(ctx->graph->module_empty_input);
     erase_at(ctx->module_exec_skip_count);
     erase_at(ctx->graph->module_object);
@@ -6144,6 +6154,41 @@ extern "C" int gp_canvas_get_module_row_addresses(GP_CanvasContext* ctx_, int mo
         report[2] = a->broadcast.load(); report[3] = a->unclaimed.load();
     }
     return static_cast<int>(a->row_address.size());
+}
+
+// A table's loopback options (stack_loopback.h); the plain policy removes them. Ages and counts start again.
+extern "C" int gp_canvas_set_module_loopback_policy(GP_CanvasContext* ctx_, int module_idx, int order, int wait,
+                                                    unsigned expire_ticks, double expire_seconds) {
+    auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!ctx || module_idx < 0 || module_idx >= static_cast<int>(ctx->modules.size()) || (order != 0 && order != 1) ||
+        (wait != 0 && wait != 1) || !(expire_seconds >= 0.0)) return 0;
+    nodus::StackLoopbackPolicy p;
+    p.order = static_cast<uint8_t>(order); p.wait = static_cast<uint8_t>(wait);
+    p.expire_ticks = expire_ticks; p.expire_seconds = expire_seconds;
+    auto& v = ctx->graph->module_loopback;
+    if (module_idx >= static_cast<int>(v.size())) v.resize(static_cast<size_t>(module_idx) + 1);
+    if (p.plain()) { v[static_cast<size_t>(module_idx)].reset(); return 1; }
+    auto st = std::make_shared<nodus::StackLoopbackState>();
+    st->policy = p;
+    v[static_cast<size_t>(module_idx)] = std::move(st);   // a running tick keeps the one it started with
+    return 1;
+}
+
+// The table's loopback options (the plain policy when none are set) and, with `report` (2 values), its counts:
+// items expired, ticks held.
+extern "C" int gp_canvas_get_module_loopback_policy(GP_CanvasContext* ctx_, int module_idx, int* order, int* wait,
+                                                    unsigned* expire_ticks, double* expire_seconds, uint64_t* report) {
+    auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!ctx || module_idx < 0 || module_idx >= static_cast<int>(ctx->modules.size())) return 0;
+    const auto& v = ctx->graph->module_loopback;
+    const nodus::StackLoopbackState* st = module_idx < static_cast<int>(v.size()) ? v[static_cast<size_t>(module_idx)].get() : nullptr;
+    const nodus::StackLoopbackPolicy p = st ? st->policy : nodus::StackLoopbackPolicy{};
+    if (order) *order = p.order;
+    if (wait) *wait = p.wait;
+    if (expire_ticks) *expire_ticks = p.expire_ticks;
+    if (expire_seconds) *expire_seconds = p.expire_seconds;
+    if (report) { report[0] = st ? st->expired.load() : 0; report[1] = st ? st->held.load() : 0; }
+    return 1;
 }
 
 extern "C" int gp_canvas_get_module_stack_loopback(GP_CanvasContext* ctx_, int module_idx, int* out_on) {

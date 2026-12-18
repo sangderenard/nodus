@@ -950,6 +950,52 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
             (stack_type_info && stack_type_info->size > 0 ? stack_type_info->size : sizeof(double));
         // A table set in stack loopback keeps its stack: what a row refused is still on it this tick.
         if (!mod.stack_loopback) reset_module_tool_stack(*module_stack);
+        // Loopback options (stack_loopback.h): expiry, then the wait, then the order. Nothing here with the plain policy.
+        nodus::StackLoopbackState* loopback = mod.stack_loopback ? mod.loopback.get() : nullptr;
+        bool inputs_held = false, carried_lifted = false;
+        std::vector<uint8_t> lifted_bytes;
+        std::vector<nodus::StackItem> lifted_items;
+        std::vector<nodus::StackItemAge> carried_ages;   // this tick's carried items, at from the carried base
+        size_t carried_base = 0, carried_top = 0, carried_low = 0;
+        const bool track_ages = loopback && loopback->policy.expires();
+        if (loopback) {
+            const nodus::StackLoopbackPolicy& policy = loopback->policy;
+            std::vector<nodus::StackItem> items;
+            if (track_ages && nodus::stack_items(*module_stack, items)) {
+                // Last tick's ages, if they still describe this stack; anything else starts at age 0.
+                const auto& last = loopback->ages;
+                std::vector<char> keep(items.size(), 1);
+                size_t dropped = 0;
+                for (size_t i = 0; i < items.size(); ++i) {
+                    nodus::StackItemAge age{items[i].at, items[i].bytes, 0, 0.0};
+                    if (i < last.size() && last[i].at == items[i].at && last[i].bytes == items[i].bytes) age = last[i];
+                    age.ticks += 1;
+                    age.seconds += req.dt;
+                    if ((policy.expire_ticks && age.ticks > policy.expire_ticks) ||
+                        (policy.expire_seconds > 0.0 && age.seconds > policy.expire_seconds)) {
+                        keep[i] = 0;
+                        ++dropped;
+                        continue;
+                    }
+                    carried_ages.push_back(age);
+                }
+                if (dropped) {
+                    std::vector<uint8_t> bytes;
+                    std::vector<nodus::StackItem> all;
+                    if (nodus::stack_take_all(*module_stack, bytes, all)) nodus::stack_put(*module_stack, bytes, all, &keep);
+                    size_t at = 0;
+                    for (auto& a : carried_ages) { a.at = at; at += a.bytes; }
+                    loopback->expired.fetch_add(dropped, std::memory_order_relaxed);
+                }
+            }
+            if (policy.wait && module_stack->byte_count) {
+                inputs_held = true;
+                loopback->held.fetch_add(1, std::memory_order_relaxed);
+            } else if (policy.order == nodus::kNewUnderCarried && module_stack->byte_count) {
+                carried_lifted = nodus::stack_take_all(*module_stack, lifted_bytes, lifted_items);
+            }
+            carried_top = carried_low = module_stack->byte_count;   // the carried stack when it is not lifted
+        }
         // A stateful table: every row of this tick shares the table's object.
         ToolTableObject table_object;
         if (mod.object) {
@@ -1104,6 +1150,17 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                 continue;
             }
             ModuleIORow meta = (row < (int)io_rows.size()) ? io_rows[row] : ModuleIORow{ModuleRowKind::Tool, row, ModuleToolKind::None, 0};
+            if (loopback) {
+                // New under carried: the carried stack goes back on top before the first row that is not an Input row.
+                if (carried_lifted && meta.kind != ModuleRowKind::Input) {
+                    carried_base = module_stack->byte_count;
+                    nodus::stack_put(*module_stack, lifted_bytes, lifted_items);
+                    carried_lifted = false;
+                    carried_top = carried_low = module_stack->byte_count;
+                }
+                if (track_ages && !carried_lifted) carried_low = std::min(carried_low, module_stack->byte_count);
+                if (inputs_held && meta.kind == ModuleRowKind::Input) continue;   // no input until the stack is empty
+            }
             if (meta.kind == ModuleRowKind::Input) {
                 // Consume from FIFO for this input contact
                 int attachments = std::max(1, meta.attachment_count);
@@ -1843,6 +1900,36 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
         }
         // A once-per-turn loop in the middle of its iterations resumes there next turn.
         if (flow.any) flow.suspend();
+        if (loopback) {
+            if (carried_lifted) {   // a table of Input rows only: the carried stack goes back on top here
+                carried_base = module_stack->byte_count;
+                nodus::stack_put(*module_stack, lifted_bytes, lifted_items);
+                carried_top = carried_low = module_stack->byte_count;
+            }
+            if (track_ages) {
+                // The carried items below the lowest the stack reached keep their ages; everything else is new.
+                carried_low = std::min(carried_low, module_stack->byte_count);
+                const size_t standing = std::min(carried_low, carried_top);
+                std::vector<nodus::StackItem> items;
+                std::vector<nodus::StackItemAge> ages;
+                if (nodus::stack_items(*module_stack, items)) {
+                    size_t k = 0;
+                    for (const auto& it : items) {
+                        nodus::StackItemAge age{it.at, it.bytes, 0, 0.0};
+                        if (it.at >= carried_base && it.at + it.bytes <= standing) {
+                            const size_t rel = it.at - carried_base;
+                            while (k < carried_ages.size() && carried_ages[k].at < rel) ++k;
+                            if (k < carried_ages.size() && carried_ages[k].at == rel && carried_ages[k].bytes == it.bytes) {
+                                age.ticks = carried_ages[k].ticks;
+                                age.seconds = carried_ages[k].seconds;
+                            }
+                        }
+                        ages.push_back(age);
+                    }
+                }
+                loopback->ages = std::move(ages);
+            }
+        }
         if (input_state_used) {
             canvas_clear_module_input_pulses(tick_canvas(req), mod_idx);
         }

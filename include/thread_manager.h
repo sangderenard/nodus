@@ -11,6 +11,7 @@
 #include <memory>
 #include <string>
 #include "stack_address.h"
+#include "stack_loopback.h"
 #include "table_object.h"
 #include <array>
 #include <functional>
@@ -161,6 +162,7 @@ public:
             uint8_t empty_input = 0;     // scheduled tick, an empty input edge: 0 = reads zero, 1 = the table waits
             std::shared_ptr<nodus::TableObject> object;  // the table's object when it has a class (GraphRuntime)
             std::shared_ptr<nodus::StackAddressing> addressing;  // row addressing, null = off (stack_address.h)
+            std::shared_ptr<nodus::StackLoopbackState> loopback;  // loopback options, null = plain (stack_loopback.h)
         };
 
     struct EdgeContract {

@@ -924,6 +924,7 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
     std::vector<ModulePolicy> trailer_policies;
     std::vector<std::pair<int32_t, int32_t>> trailer_loopbacks;  // MODULE_STACK_LOOPBACK module on
     std::vector<int32_t> trailer_addressed;                       // MODULE_STACK_ADDRESSED module 1
+    std::vector<std::pair<int32_t, NodusHeadlessLoopbackPolicy>> trailer_loopback_policies;   // MODULE_LOOPBACK_POLICY
     struct RowAddress { int32_t module, row; uint64_t address; };
     std::vector<RowAddress> trailer_row_addresses;                 // MODULE_ROW_ADDRESS module row address
     std::vector<std::pair<int32_t, int32_t>> trailer_empty_inputs;  // MODULE_EMPTY_INPUT module policy
@@ -971,6 +972,14 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
                 }
                 policy.module += base;
                 trailer_policies.push_back(policy);
+            } else if (tag == "MODULE_LOOPBACK_POLICY") {
+                int32_t module = -1;
+                NodusHeadlessLoopbackPolicy p{};
+                if (!(ss >> module >> p.order >> p.wait >> p.expire_ticks >> p.expire_seconds) || module < 0) {
+                    std::fprintf(stderr, "nodus_headless_load_file: malformed record: %s\n", line.c_str());
+                    return 0;
+                }
+                trailer_loopback_policies.emplace_back(module + base, p);
             } else if (tag == "MODULE_STACK_ADDRESSED") {
                 int32_t module = -1, on = 0;
                 if (!(ss >> module >> on) || module < 0 || on != 1) {
@@ -1049,6 +1058,11 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
             return 0;
         }
     }
+    for (const auto& [m, p] : trailer_loopback_policies)
+        if (!nodus_headless_set_module_loopback_policy(g, m, &p)) {
+            std::fprintf(stderr, "nodus_headless_load_file: cannot restore MODULE_LOOPBACK_POLICY %d\n", m);
+            return 0;
+        }
     for (const int32_t m : trailer_addressed)
         if (!nodus_headless_set_module_stack_addressed(g, m, 1)) {
             std::fprintf(stderr, "nodus_headless_load_file: cannot restore MODULE_STACK_ADDRESSED %d\n", m);
@@ -1166,6 +1180,15 @@ extern "C" int32_t nodus_headless_save_file(NodusHeadlessGraph* g, const char* p
         int32_t loopback = 0;
         if (!nodus_headless_get_module_stack_loopback(g, module, &loopback)) return 0;
         if (loopback) trailer << "MODULE_STACK_LOOPBACK " << module << " 1\n";
+        NodusHeadlessLoopbackPolicy lbp{};
+        if (!nodus_headless_get_module_loopback_policy(g, module, &lbp)) return 0;
+        if (lbp.order || lbp.wait || lbp.expire_ticks || lbp.expire_seconds > 0.0) {
+            std::ostringstream secs;
+            secs.precision(17);
+            secs << lbp.expire_seconds;
+            trailer << "MODULE_LOOPBACK_POLICY " << module << " " << lbp.order << " " << lbp.wait << " " << lbp.expire_ticks
+                    << " " << secs.str() << "\n";
+        }
         int32_t addressed = 0;
         if (!nodus_headless_get_module_stack_addressed(g, module, &addressed)) return 0;
         if (addressed) {
@@ -1371,6 +1394,28 @@ static int32_t refresh_row_addresses(NodusHeadlessGraph* g, int32_t module) {
         for (const auto& [r, a] : set->second)
             if (r < rows) addresses[static_cast<size_t>(r)] = a;
     return gp_canvas_set_module_row_addresses(g->ctx, module, addresses.data(), static_cast<int>(addresses.size()));
+}
+
+extern "C" int32_t nodus_headless_set_module_loopback_policy(NodusHeadlessGraph* g, int32_t module,
+                                                             const NodusHeadlessLoopbackPolicy* p) {
+    if (!g || !g->ctx || !p) return 0;
+    return gp_canvas_set_module_loopback_policy(g->ctx, module, p->order, p->wait, p->expire_ticks, p->expire_seconds);
+}
+
+extern "C" int32_t nodus_headless_get_module_loopback_policy(NodusHeadlessGraph* g, int32_t module,
+                                                             NodusHeadlessLoopbackPolicy* out) {
+    if (!g || !g->ctx || !out) return 0;
+    int order = 0, wait = 0;
+    unsigned ticks = 0;
+    double seconds = 0.0;
+    if (!gp_canvas_get_module_loopback_policy(g->ctx, module, &order, &wait, &ticks, &seconds, nullptr)) return 0;
+    out->order = order; out->wait = wait; out->expire_ticks = ticks; out->expire_seconds = seconds;
+    return 1;
+}
+
+extern "C" int32_t nodus_headless_module_loopback_report(NodusHeadlessGraph* g, int32_t module, uint64_t* out2) {
+    if (!g || !g->ctx || !out2) return 0;
+    return gp_canvas_get_module_loopback_policy(g->ctx, module, nullptr, nullptr, nullptr, nullptr, out2);
 }
 
 extern "C" int32_t nodus_headless_set_module_stack_addressed(NodusHeadlessGraph* g, int32_t module, int32_t on) {

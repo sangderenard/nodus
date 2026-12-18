@@ -264,6 +264,23 @@ NODUS_HEADLESS_API int32_t nodus_headless_set_module_stack_loopback(
     NodusHeadlessGraph* g, int32_t module_idx, int32_t on);
 NODUS_HEADLESS_API int32_t nodus_headless_get_module_stack_loopback(
     NodusHeadlessGraph* g, int32_t module_idx, int32_t* out_on);
+// Stack loopback options (include/stack_loopback.h), for a table in stack loopback: how a tick takes its carried
+// stack with what comes in. order 0 = carried under new (the default), 1 = new under carried; wait 1 = no input until
+// the carried stack is empty; an item carried more than expire_ticks ticks, or longer than expire_seconds of its ticks'
+// dt, is dropped at the start of a tick (0 = never). All zero is the plain loopback. Saved with the canvas
+// (MODULE_LOOPBACK_POLICY).
+typedef struct NodusHeadlessLoopbackPolicy {
+    int32_t order;
+    int32_t wait;
+    uint32_t expire_ticks;
+    double expire_seconds;
+} NodusHeadlessLoopbackPolicy;
+NODUS_HEADLESS_API int32_t nodus_headless_set_module_loopback_policy(NodusHeadlessGraph* g, int32_t module,
+                                                                     const NodusHeadlessLoopbackPolicy* policy);
+NODUS_HEADLESS_API int32_t nodus_headless_get_module_loopback_policy(NodusHeadlessGraph* g, int32_t module,
+                                                                     NodusHeadlessLoopbackPolicy* out_policy);
+// Its counts since the policy was set: [0] items expired, [1] ticks whose Input rows waited.
+NODUS_HEADLESS_API int32_t nodus_headless_module_loopback_report(NodusHeadlessGraph* g, int32_t module, uint64_t* out2);
 // Row addressing (include/stack_address.h): an addressed table's rows each answer to an address, and an item of type
 // row_address (nodus_headless_row_address_type_id, 8 bytes) on top of its stack goes to the row it names: that row
 // runs on what is under it, the rows above it do not run, and the broadcast address (~0) reaches every row. Off (the

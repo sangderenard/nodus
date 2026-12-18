@@ -144,6 +144,7 @@ extern "C" int gp_canvas_add_module(GP_CanvasContext* ctx_, const GP_CanvasModul
     c->graph->module_stack_contract.push_back(ModuleStackContract::Opaque);
     c->graph->module_stack_loopback.resize(c->graph->module_stack_contract.size(), 0);
     c->graph->module_addressing.resize(c->graph->module_stack_contract.size());
+    c->graph->module_loopback.resize(c->graph->module_stack_contract.size());
     c->graph->module_empty_input.resize(c->graph->module_stack_contract.size(), 0);
     c->graph->module_object.resize(c->graph->module_stack_contract.size());
     c->module_table_rows.emplace_back();

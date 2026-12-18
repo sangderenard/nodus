@@ -807,6 +807,14 @@ foreach(row file_read file_write tensor_mint tensor_returns)
   endif()
 endforeach()
 
+# Stack loopback options (include/stack_loopback.h): order, no input until empty, expiry by ticks and by time, saving.
+# Run it with a work folder.
+add_executable(stack_loopback_test tests/stack_loopback_test.cpp)
+target_include_directories(stack_loopback_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(stack_loopback_test PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
+target_compile_features(stack_loopback_test PUBLIC cxx_std_20)
+target_compile_definitions(stack_loopback_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
+
 # Row addressing on a table's stack (include/stack_address.h): routing, broadcast, unclaimed, identity, saving,
 # packed crossing, and the cost of the mode profiled. Run it with a work folder.
 add_executable(stack_address_test tests/stack_address_test.cpp)

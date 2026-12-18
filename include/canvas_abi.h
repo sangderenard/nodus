@@ -591,6 +591,12 @@ int gp_canvas_set_module_stack_loopback(GP_CanvasContext* ctx, int module_idx, i
 int gp_canvas_get_module_stack_loopback(GP_CanvasContext* ctx, int module_idx, int* out_on);
 // Row addressing (stack_address.h): count < 0 turns it off; else the rows answer to `addresses`. The getter returns
 // the address count or -1 when off, and with `report` (4 values) delivered, skipped, broadcast, unclaimed.
+// Stack loopback options (stack_loopback.h): order 0 carried under new, 1 new under carried; wait 1 = no input until
+// the carried stack is empty; an item carried more than expire_ticks ticks or expire_seconds of dt is dropped (0 never).
+int gp_canvas_set_module_loopback_policy(GP_CanvasContext* ctx, int module_idx, int order, int wait,
+                                         unsigned expire_ticks, double expire_seconds);
+int gp_canvas_get_module_loopback_policy(GP_CanvasContext* ctx, int module_idx, int* order, int* wait,
+                                         unsigned* expire_ticks, double* expire_seconds, uint64_t* report);
 int gp_canvas_set_module_row_addresses(GP_CanvasContext* ctx, int module_idx, const uint64_t* addresses, int count);
 int gp_canvas_get_module_row_addresses(GP_CanvasContext* ctx, int module_idx, uint64_t* out, int capacity,
                                        uint64_t* report);

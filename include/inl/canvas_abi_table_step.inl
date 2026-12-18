@@ -309,6 +309,8 @@ extern "C" int gp_canvas_step(GP_CanvasContext* ctx_, float dt) {
                     mod.object = c->graph->module_object[static_cast<size_t>(mi)];
                 if (mi >= 0 && mi < static_cast<int>(c->graph->module_addressing.size()))
                     mod.addressing = c->graph->module_addressing[static_cast<size_t>(mi)];
+                if (mi >= 0 && mi < static_cast<int>(c->graph->module_loopback.size()))
+                    mod.loopback = c->graph->module_loopback[static_cast<size_t>(mi)];
                         // propagate per-module sim-enabled flag (default to enabled)
                         if (mi >= 0 && mi < static_cast<int>(c->module_sim_enabled.size())) mod.sim_enabled = c->module_sim_enabled[mi];
                         else mod.sim_enabled = 1;
