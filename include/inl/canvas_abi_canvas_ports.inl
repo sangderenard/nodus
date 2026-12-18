@@ -187,7 +187,13 @@ extern "C" int gp_canvas_port_publish(GP_CanvasContext* ctx_, const char* name, 
 // onto the edge that starts at it.
 extern "C" int gp_canvas_hook_consume(GP_CanvasContext* ctx_, const char* name, void* out_bytes, int capacity,
                                       int* out_written) {
+    return gp_canvas_hook_consume_from(ctx_, name, out_bytes, capacity, out_written, nullptr);
+}
+
+extern "C" int gp_canvas_hook_consume_from(GP_CanvasContext* ctx_, const char* name, void* out_bytes, int capacity,
+                                           int* out_written, int* out_from_module) {
     if (out_written) *out_written = 0;
+    if (out_from_module) *out_from_module = -1;
     auto* c = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
     const int i = canvas_port_index(c, name);
     if (i < 0 || !out_bytes || capacity <= 0) return 0;
@@ -201,6 +207,12 @@ extern "C" int gp_canvas_hook_consume(GP_CanvasContext* ctx_, const char* name, 
         int32_t got = 0;
         if (gp_table_edge_consume(table, edge_idx, key, out_bytes, capacity, &got) && got > 0) {
             if (out_written) *out_written = got;
+            if (out_from_module) {   // the edge's other end: the table that sent the request
+                int seen = 0;
+                for (const auto& e : c->edges)
+                    if (e.desc.b_module == gp_canvas_root_module_of(ctx_) && e.desc.b_contact_idx == p.contact &&
+                        seen++ == skip) { *out_from_module = e.desc.a_module; break; }
+            }
             return 1;
         }
     }

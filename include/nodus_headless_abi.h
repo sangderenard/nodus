@@ -340,6 +340,37 @@ NODUS_HEADLESS_API int32_t nodus_headless_set_module_exec_mode(
     NodusHeadlessGraph* g, int32_t module_idx, int32_t mode);
 NODUS_HEADLESS_API int32_t nodus_headless_get_module_exec_mode(
     NodusHeadlessGraph* g, int32_t module_idx, int32_t* out_mode);
+// The rest of the canvas's own table and runtime settings (canvas_abi.h), the same calls the full canvas has. A canvas
+// with a GUI also has drawing, mouse, overlay and window calls; those are the Nodus GUI's and have no headless form.
+// Ticks skipped between runs of the table: the scheduler runs it once every count + 1 ticks (0 = every tick). Saved.
+NODUS_HEADLESS_API int32_t nodus_headless_set_module_exec_skip_count(NodusHeadlessGraph* g, int32_t module_idx,
+                                                                     int32_t count);
+NODUS_HEADLESS_API int32_t nodus_headless_get_module_exec_skip_count(NodusHeadlessGraph* g, int32_t module_idx,
+                                                                     int32_t* out_count);
+NODUS_HEADLESS_API int32_t nodus_headless_set_module_paused(NodusHeadlessGraph* g, int32_t module_idx, int32_t paused);
+NODUS_HEADLESS_API int32_t nodus_headless_get_module_paused(NodusHeadlessGraph* g, int32_t module_idx,
+                                                            int32_t* out_paused);
+NODUS_HEADLESS_API int32_t nodus_headless_set_thread_manager_paused(NodusHeadlessGraph* g, int32_t paused);
+NODUS_HEADLESS_API int32_t nodus_headless_get_thread_manager_paused(NodusHeadlessGraph* g, int32_t* out_paused);
+NODUS_HEADLESS_API int32_t nodus_headless_get_parallel_worker_limit(NodusHeadlessGraph* g, int32_t* out_limit);
+NODUS_HEADLESS_API int32_t nodus_headless_set_module_row_addresses(NodusHeadlessGraph* g, int32_t module_idx,
+                                                                   const uint64_t* addresses, int32_t count);
+NODUS_HEADLESS_API int32_t nodus_headless_get_module_row_addresses(NodusHeadlessGraph* g, int32_t module_idx,
+                                                                   uint64_t* out, int32_t capacity, uint64_t* report);
+NODUS_HEADLESS_API int32_t nodus_headless_list_port_empty(NodusHeadlessGraph* g, int32_t module_idx, int32_t* contacts,
+                                                          int32_t* settings, int32_t capacity);
+NODUS_HEADLESS_API int32_t nodus_headless_move_module(NodusHeadlessGraph* g, int32_t module_idx, int32_t x, int32_t y);
+NODUS_HEADLESS_API int32_t nodus_headless_move_module_row(NodusHeadlessGraph* g, int32_t module_idx, int32_t from,
+                                                          int32_t to);
+NODUS_HEADLESS_API int32_t nodus_headless_module_push_plugin_row(NodusHeadlessGraph* g, int32_t module_idx,
+                                                                 const char* plugin_id);
+NODUS_HEADLESS_API int32_t nodus_headless_find_edge(NodusHeadlessGraph* g, const GP_CanvasEdgeDesc* desc);
+NODUS_HEADLESS_API int32_t nodus_headless_set_module_io_types(NodusHeadlessGraph* g, int32_t module_idx,
+                                                              const int32_t* input_types, int32_t input_count,
+                                                              const int32_t* output_types, int32_t output_count);
+NODUS_HEADLESS_API int32_t nodus_headless_get_module_node_id(NodusHeadlessGraph* g, int32_t module_idx);
+NODUS_HEADLESS_API int32_t nodus_headless_set_debug_flags(NodusHeadlessGraph* g, uint32_t flags);
+NODUS_HEADLESS_API int32_t nodus_headless_get_debug_flags(NodusHeadlessGraph* g, uint32_t* out_flags);
 
 // Register the native Radio source and UDP broadcast rows. Configure before
 // binding either row. Both rows belong to one Opaque Free table, in that

@@ -1,6 +1,6 @@
-// ring_clock: the master clock's chip on the IBM ring (include/ring_clock.h). What the clock dispenses arrives on
-// "contracts": a U8 tensor, the destination machine's address (u64, its row on its rack) then the payload, a tick
-// contract (TCK1) or a canvas hook request (NHK1). Only a change is sent: a payload the same as the last one sent to
+// ring_clock: the master clock's chip on the IBM ring (include/ring_clock.h, docs/TIME_AND_DT.md). What the clock
+// dispenses arrives on "contracts": a U8 tensor, the destination machine's address (u64, its row on its rack) then the
+// payload, a timing contract (TCK1) or a canvas hook request (NHK1). Only a change is sent: a payload the same as the last one sent to
 // that machine is dropped. One a tick goes on the stack, the payload under its address, so it goes down the ring and
 // is delivered to that machine. A machine on another rack is reached through RING OUT.
 //

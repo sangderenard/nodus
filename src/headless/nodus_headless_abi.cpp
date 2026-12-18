@@ -1657,6 +1657,82 @@ extern "C" int32_t nodus_headless_get_module_exec_mode(
     return g && g->ctx ? gp_canvas_get_module_exec_mode(g->ctx, module_idx, out_mode) : 0;
 }
 
+extern "C" int32_t nodus_headless_set_module_exec_skip_count(NodusHeadlessGraph* g, int32_t module_idx, int32_t count) {
+    return g && g->ctx && count >= 0 ? gp_canvas_set_module_exec_skip_count(g->ctx, module_idx, count) : 0;
+}
+extern "C" int32_t nodus_headless_get_module_exec_skip_count(NodusHeadlessGraph* g, int32_t module_idx,
+                                                             int32_t* out_count) {
+    int count = 0;
+    if (!g || !g->ctx || !out_count || !gp_canvas_get_module_exec_skip_count(g->ctx, module_idx, &count)) return 0;
+    *out_count = count;
+    return 1;
+}
+extern "C" int32_t nodus_headless_set_module_paused(NodusHeadlessGraph* g, int32_t module_idx, int32_t paused) {
+    return g && g->ctx ? gp_canvas_set_module_paused(g->ctx, module_idx, paused) : 0;
+}
+extern "C" int32_t nodus_headless_get_module_paused(NodusHeadlessGraph* g, int32_t module_idx, int32_t* out_paused) {
+    int paused = 0;
+    if (!g || !g->ctx || !out_paused || !gp_canvas_get_module_paused(g->ctx, module_idx, &paused)) return 0;
+    *out_paused = paused;
+    return 1;
+}
+extern "C" int32_t nodus_headless_set_thread_manager_paused(NodusHeadlessGraph* g, int32_t paused) {
+    return g && g->ctx ? gp_canvas_set_thread_manager_paused(g->ctx, paused) : 0;
+}
+extern "C" int32_t nodus_headless_get_thread_manager_paused(NodusHeadlessGraph* g, int32_t* out_paused) {
+    int paused = 0;
+    if (!g || !g->ctx || !out_paused || !gp_canvas_get_thread_manager_paused(g->ctx, &paused)) return 0;
+    *out_paused = paused;
+    return 1;
+}
+extern "C" int32_t nodus_headless_get_parallel_worker_limit(NodusHeadlessGraph* g, int32_t* out_limit) {
+    int limit = 0;
+    if (!g || !g->ctx || !out_limit || !gp_canvas_get_parallel_worker_limit(g->ctx, &limit)) return 0;
+    *out_limit = limit;
+    return 1;
+}
+extern "C" int32_t nodus_headless_set_module_row_addresses(NodusHeadlessGraph* g, int32_t module_idx,
+                                                           const uint64_t* addresses, int32_t count) {
+    return g && g->ctx ? gp_canvas_set_module_row_addresses(g->ctx, module_idx, addresses, count) : 0;
+}
+extern "C" int32_t nodus_headless_get_module_row_addresses(NodusHeadlessGraph* g, int32_t module_idx, uint64_t* out,
+                                                           int32_t capacity, uint64_t* report) {
+    return g && g->ctx ? gp_canvas_get_module_row_addresses(g->ctx, module_idx, out, capacity, report) : -1;
+}
+extern "C" int32_t nodus_headless_list_port_empty(NodusHeadlessGraph* g, int32_t module_idx, int32_t* contacts,
+                                                  int32_t* settings, int32_t capacity) {
+    return g && g->ctx ? gp_canvas_list_module_port_empty(g->ctx, module_idx, contacts, settings, capacity) : -1;
+}
+extern "C" int32_t nodus_headless_move_module(NodusHeadlessGraph* g, int32_t module_idx, int32_t x, int32_t y) {
+    return g && g->ctx ? gp_canvas_move_module(g->ctx, module_idx, x, y) : 0;
+}
+extern "C" int32_t nodus_headless_move_module_row(NodusHeadlessGraph* g, int32_t module_idx, int32_t from, int32_t to) {
+    return g && g->ctx ? gp_canvas_move_module_row(g->ctx, module_idx, from, to) : 0;
+}
+extern "C" int32_t nodus_headless_module_push_plugin_row(NodusHeadlessGraph* g, int32_t module_idx,
+                                                         const char* plugin_id) {
+    return g && g->ctx && plugin_id ? gp_canvas_module_push_plugin_row(g->ctx, module_idx, plugin_id) : -1;
+}
+extern "C" int32_t nodus_headless_find_edge(NodusHeadlessGraph* g, const GP_CanvasEdgeDesc* desc) {
+    return g && g->ctx && desc ? gp_canvas_find_edge(g->ctx, desc) : -1;
+}
+extern "C" int32_t nodus_headless_set_module_io_types(NodusHeadlessGraph* g, int32_t module_idx,
+                                                      const int32_t* input_types, int32_t input_count,
+                                                      const int32_t* output_types, int32_t output_count) {
+    return g && g->ctx ? gp_canvas_set_module_io_types(g->ctx, module_idx, input_types, input_count, output_types,
+                                                       output_count)
+                       : 0;
+}
+extern "C" int32_t nodus_headless_get_module_node_id(NodusHeadlessGraph* g, int32_t module_idx) {
+    return g && g->ctx ? gp_canvas_get_module_node_id(g->ctx, module_idx) : -1;
+}
+extern "C" int32_t nodus_headless_set_debug_flags(NodusHeadlessGraph* g, uint32_t flags) {
+    return g && g->ctx ? gp_canvas_set_debug_flags(g->ctx, flags) : 0;
+}
+extern "C" int32_t nodus_headless_get_debug_flags(NodusHeadlessGraph* g, uint32_t* out_flags) {
+    return g && g->ctx && out_flags ? gp_canvas_get_debug_flags(g->ctx, out_flags) : 0;
+}
+
 extern "C" int32_t nodus_headless_add_edge(NodusHeadlessGraph* g, const GP_CanvasEdgeDesc* desc, int32_t type_id) {
     if (!g || !g->ctx || !desc) return -1;
     int32_t canvas_edge_idx = gp_canvas_add_edge_with_type(g->ctx, desc, type_id);
@@ -2957,6 +3033,10 @@ int32_t run_hook_request(NodusHeadlessGraph* g, const nodus::canvas_hook::Reques
         std::memcpy(&policy, data, sizeof(policy));
         return nodus_headless_set_module_loopback_policy(g, h.module, &policy) ? 1 : -1;
     }
+    case Op::SetSkipCount:
+        return h.a >= 0 && nodus_headless_set_module_exec_skip_count(g, h.module, h.a) ? 1 : -1;
+    case Op::SetPaused:
+        return nodus_headless_set_module_paused(g, h.module, h.a ? 1 : 0) ? 1 : -1;
     }
     return -1;
 }
@@ -2998,8 +3078,10 @@ void serve_hook_ports(NodusHeadlessGraph* g) {
             continue;
         for (;;) {
             uint64_t handle = 0;
-            int written = 0;
-            if (!gp_canvas_hook_consume(g->ctx, name, &handle, sizeof(handle), &written) || written != sizeof(handle)) break;
+            int written = 0, from = -1;
+            if (!gp_canvas_hook_consume_from(g->ctx, name, &handle, sizeof(handle), &written, &from) ||
+                written != sizeof(handle))
+                break;
             std::vector<uint8_t> bytes;
             NodusTensorDesc d{};
             if (handle && nodus_tensor_describe(handle, &d) == NODUS_OK && d.dtype == NODUS_DTYPE_U8 && d.rank == 1) {
@@ -3008,6 +3090,13 @@ void serve_hook_ports(NodusHeadlessGraph* g) {
                     bytes.clear();
             }
             if (handle) nodus_tensor_destroy(handle);
+            // Table -1 is the table that sent the request (canvas_hook.h).
+            if (bytes.size() >= sizeof(nodus::canvas_hook::RequestHead) && from >= 0) {
+                int32_t module = 0;
+                std::memcpy(&module, bytes.data() + offsetof(nodus::canvas_hook::RequestHead, module), sizeof(module));
+                if (module == -1) std::memcpy(bytes.data() + offsetof(nodus::canvas_hook::RequestHead, module), &from,
+                                              sizeof(from));
+            }
             // A request for a Free table: switch the table to Sequential and park the request for the next boundary.
             nodus::canvas_hook::RequestHead h;
             std::string text;

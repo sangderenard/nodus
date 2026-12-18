@@ -6382,6 +6382,23 @@ extern "C" int gp_canvas_get_module_exec_skip_count(GP_CanvasContext* ctx_, int 
     return 1;
 }
 
+extern "C" int gp_canvas_set_module_paused(GP_CanvasContext* ctx_, int module_idx, int paused) {
+    auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!ctx || module_idx < 0 || module_idx >= static_cast<int>(ctx->modules.size())) return 0;
+    const auto index = static_cast<std::size_t>(module_idx);
+    if (index >= ctx->module_skip.size()) ctx->module_skip.resize(index + 1, 0);
+    ctx->module_skip[index] = paused ? 1 : 0;
+    return 1;
+}
+
+extern "C" int gp_canvas_get_module_paused(GP_CanvasContext* ctx_, int module_idx, int* out_paused) {
+    auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!ctx || !out_paused || module_idx < 0 || module_idx >= static_cast<int>(ctx->modules.size())) return 0;
+    const auto index = static_cast<std::size_t>(module_idx);
+    *out_paused = index < ctx->module_skip.size() && ctx->module_skip[index] ? 1 : 0;
+    return 1;
+}
+
 static int canvas_handle_module_counter_hit(GP_CanvasContextImpl* ctx, int module_idx, const GP_TableHitBox& found) {
     if (!ctx) return 0;
     if (found.part != GP_TABLE_HIT_COUNTER_DEC && found.part != GP_TABLE_HIT_COUNTER_INC) return 0;

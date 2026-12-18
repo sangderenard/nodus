@@ -38,7 +38,13 @@ enum class Op : uint32_t {
     SetPortEmpty = 6,     // module, a = the Input contact, b = the setting (port_empty.h: 0 table .. 4 skip). value = 1.
     SetLoopback = 7,      // module, a = stack loopback on (1) or off (0); data = a NodusHeadlessLoopbackPolicy
                           // (optional). value = 1.
+    // A table's own execution settings (the timing gate's, owner 2026-12-18: "make the timing cards interface with the
+    // real settings").
+    SetSkipCount = 8,     // module, a = the ticks the table skips between runs (0 = every tick). value = 1.
+    SetPaused = 9,        // module, a = 1 paused (the table does no work), 0 running. value = 1.
 };
+// In every request, module -1 is the table whose edge carried the request to the hook port: a row asks about its own
+// table without knowing its index.
 
 struct RequestHead {
     uint32_t magic = kRequestMagic;

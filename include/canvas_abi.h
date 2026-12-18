@@ -424,6 +424,9 @@ int gp_canvas_port_carries_tensors(GP_CanvasContext* ctx, const char* name);
 // HOOK port: take the next request from any edge that ends at it (1 and *out_written > 0 when one was taken), and write
 // one result onto the edge that starts at it (1 when accepted; 0 when full or unconnected).
 int gp_canvas_hook_consume(GP_CanvasContext* ctx, const char* name, void* out_bytes, int capacity, int* out_written);
+// The same, also giving the table whose edge carried the request (*out_from_module), so a request can name "my table".
+int gp_canvas_hook_consume_from(GP_CanvasContext* ctx, const char* name, void* out_bytes, int capacity,
+                                int* out_written, int* out_from_module);
 int gp_canvas_hook_publish(GP_CanvasContext* ctx, const char* name, const void* bytes, int len);
 int gp_canvas_resolve_port_pair(GP_CanvasContext* ctx, const char* pair, GP_CanvasEdgeDesc* out_desc, char* error, int error_capacity);
 // One end of a pair, "<table>.<row>:<port>": the table and the row port's contact. producer 1: the port must be out of
@@ -638,6 +641,9 @@ int gp_canvas_get_module_exec_mode(GP_CanvasContext* ctx, int module_idx, int* o
 // Number of execution opportunities skipped between runs of this table. Zero runs every time.
 int gp_canvas_set_module_exec_skip_count(GP_CanvasContext* ctx, int module_idx, int count);
 int gp_canvas_get_module_exec_skip_count(GP_CanvasContext* ctx, int module_idx, int* out_count);
+// A paused table does no work at all on any tick (the table's pause button: its module skip flag). Saved.
+int gp_canvas_set_module_paused(GP_CanvasContext* ctx, int module_idx, int paused);
+int gp_canvas_get_module_paused(GP_CanvasContext* ctx, int module_idx, int* out_paused);
 int gp_canvas_autobind_keyboard_ports(GP_CanvasContext* ctx, int module_idx, int max_ports);
 
 // Thread manager / scheduler mode (0 = free-spinning, 1 = scheduled).

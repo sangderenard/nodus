@@ -132,6 +132,15 @@ extern "C" int gp_canvas_save_to_file(GP_CanvasContext* ctx_, const char* path) 
         }
         ofs << "\n";
     }
+    // Each table's execution settings: its mode (-1 inherits the canvas's), the ticks it skips between runs, and whether
+    // it is paused. Written only for a table that differs from the defaults.
+    for (size_t i = 0; i < c->modules.size(); ++i) {
+        const int exec = i < c->module_exec_mode.size() ? c->module_exec_mode[i] : -1;
+        const int skip = i < c->module_exec_skip_count.size() ? c->module_exec_skip_count[i] : 0;
+        const int paused = i < c->module_skip.size() && c->module_skip[i] ? 1 : 0;
+        if (exec != -1 || skip != 0 || paused)
+            ofs << "MODULE_EXEC " << static_cast<int>(i) << " " << exec << " " << skip << " " << paused << "\n";
+    }
     // emit module UUIDs
     for (size_t i = 0; i < c->module_uuids.size(); ++i) {
         uint64_t mid = c->module_uuids[i];
@@ -587,6 +596,8 @@ static int canvas_load_impl(GP_CanvasContext* ctx_, const char* path, bool appen
     std::vector<GP_CanvasContextImpl::CanvasPortDecl> saved_ports;   // CANVAS_PORT records, restored after the edges
     struct RowStateSnapshot { int module_idx = -1; int row = -1; std::vector<uint8_t> bytes; };
     std::vector<RowStateSnapshot> row_states;                       // ROW_STATE records, handed to the rows last
+    struct ModuleExecRecord { int module_idx = -1; int exec = -1; int skip = 0; int paused = 0; };
+    std::vector<ModuleExecRecord> exec_records;                     // MODULE_EXEC records, applied once tables exist
     while (std::getline(ifs, line)) {
         if (line.empty()) continue;
         std::istringstream ss(line);
@@ -612,6 +623,15 @@ static int canvas_load_impl(GP_CanvasContext* ctx_, const char* path, bool appen
             std::memset(snap.desc.label, 0, sizeof(snap.desc.label));
             std::memcpy(snap.desc.label, lbl.c_str(), std::min<size_t>(lbl.size(), sizeof(snap.desc.label)-1));
             modules.push_back(std::move(snap));
+        } else if (tag == "MODULE_EXEC") {
+            ModuleExecRecord r;
+            if (ss >> r.module_idx >> r.exec >> r.skip >> r.paused && r.module_idx >= 0 && r.exec >= -1 && r.exec <= 3 &&
+                r.skip >= 0) {
+                r.module_idx += base;
+                exec_records.push_back(r);
+            } else {
+                fprintf(stderr, "gp_canvas_load_from_file: malformed MODULE_EXEC record: %s\n", line.c_str());
+            }
         } else if (tag == "MODULE_UUID") {
             int midx = -1; uint64_t mu = 0ull; ss >> midx >> mu;
             if (midx >= 0) {
@@ -960,6 +980,12 @@ static int canvas_load_impl(GP_CanvasContext* ctx_, const char* path, bool appen
     }
     // Canvas ports belong to the ROOT module the file declared; without one they have nothing to be contacts of.
     if (!append && c->root_module_idx >= 0) c->canvas_ports = saved_ports;
+    for (const auto& r : exec_records) {
+        if (r.module_idx >= static_cast<int>(c->modules.size())) continue;
+        gp_canvas_set_module_exec_mode(ctx_, r.module_idx, r.exec);
+        gp_canvas_set_module_exec_skip_count(ctx_, r.module_idx, r.skip);
+        gp_canvas_set_module_paused(ctx_, r.module_idx, r.paused);
+    }
     // Rows get their saved state back once the canvas around them exists (ROW_STATE, written by save).
     for (const auto& rs : row_states) {
         if (rs.module_idx >= static_cast<int>(c->module_plugin_instances.size())) continue;
