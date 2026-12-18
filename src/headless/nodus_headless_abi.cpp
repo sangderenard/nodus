@@ -3229,17 +3229,15 @@ extern "C" int32_t nodus_headless_lay_cable(NodusHeadlessGraph* tree, const char
     if (!cable_end(tree, text.substr(0, gt), true, a, from_module, from_contact, reason) ||
         !cable_end(tree, text.substr(gt + 1), false, b, to_module, to_contact, reason))
         return fail(reason);
-    // A stack cable: the stack running from one table's Output row to the next's Input row, laid as a lossless FIFO
-    // of tensor handles (the handle moves; the tensor is not copied). Its contract may give slots (4 when not).
-    const bool stack_cable = std::string(contract.medium) == "stack";
-    if (stack_cable) {
-        if ((contract.given & NODUS_CABLE_BYTES) && contract.fifo.token_bytes != 8)
-            return fail("a stack cable carries 8-byte tensor handles");
-        contract.fifo.token_bytes = 8;
-        contract.fifo.type_id = nodus_headless_abstract_tensor_type_id();
-        contract.fifo.top_k = 0;
-        if (!(contract.given & NODUS_CABLE_SLOTS)) contract.fifo.slots = 4;
-        contract.given |= NODUS_CABLE_BYTES | NODUS_CABLE_SLOTS;
+    // A stack cable: the stack itself, from one table's stack out to the next's stack in. It invokes no FIFO and lays
+    // nothing: the stack already runs that way. (A stack in a topology other than the tables' own order is for the flow
+    // resolver, from the tables' flow and Input and Output rows; until it exists, no stack cable lays a FIFO.)
+    const bool stack_out = from_contact < 0, stack_in = to_contact < 0;
+    if (std::string(contract.medium) == "stack" || stack_out || stack_in) {
+        if (std::string(contract.medium) != "stack" || !stack_out || !stack_in)
+            return fail("a stack cable runs from a stack's 'out' to a stack's 'in', and its contract is 'medium stack'");
+        if (out_kind) *out_kind = 2;
+        return 0;
     }
     if (!(contract.given & NODUS_CABLE_SLOTS)) return fail("the cable's contract names no slots");
     if (!(contract.given & NODUS_CABLE_BYTES)) {

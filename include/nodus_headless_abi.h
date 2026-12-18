@@ -782,8 +782,8 @@ NODUS_HEADLESS_API int32_t nodus_mesh_operator(int32_t argc, const char* const* 
 // Ends on one canvas make a canvas edge; ends on two canvases of the tree a direct wire. `contract` is the cable's
 // whole contract as text (nodus_cable_contract_parse; bytes and slots at least). Medium "invisible" is a cable that
 // exists and carries but is never drawn: the many private edges of a faculty held in one place, never a machine's own
-// cable. Medium "stack" is a stack cable: "<table>.stack:out > <table>.stack:in", one table's Output row to the next's
-// Input row, laid as a lossless FIFO of tensor handles (bytes 8, slots 4 unless given). At a quiescent boundary. Returns the canvas
+// cable. Medium "stack" is a stack cable: "<table>.stack:out > <table>.stack:in", the stack itself running from one table
+// to the next; it is no FIFO and lays nothing (*out_kind 2, returns 0). At a quiescent boundary. Returns the canvas
 // edge's index or the tree wire's number, with *out_kind 0 for an edge and 1 for a wire; -1 with the reason in `error`.
 NODUS_HEADLESS_API int32_t nodus_headless_lay_cable(NodusHeadlessGraph* tree, const char* pair, const char* contract,
                                                     int32_t* out_kind, char* error, int32_t error_capacity);
