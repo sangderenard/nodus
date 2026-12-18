@@ -40,7 +40,7 @@ public:
     bool deserialize(InputArchive& in) override;
     enum class Operation : std::uint64_t {
         Card=1, Put=2, Remove=3, Status=4, ChooseResident=5,
-        Pin=6, Unpin=7
+        Pin=6, Unpin=7, Write=8
     };
     enum class Result : std::uint64_t {
         Ok=0, Invalid=1, CardUnknown=2, Quota=3, StateConflict=4,
@@ -54,7 +54,14 @@ public:
     // candidate rows {base_address, field_count}, device in request[5], and
     // selects the warmest admissible candidate; equal scores keep FIFO order.
     // Pin and Unpin use address in request[3], device in request[5], and
-    // reserve/release that card's GPU quota. Other operations ignore payload.
+    // reserve/release that card's GPU quota. Write is Put for an address not yet held, and otherwise copies the
+    // payload's bytes over the held state, which must be the card's and of the same size. Other operations ignore
+    // payload.
+    //
+    // A request may also arrive as one token on the table's Input row, a request packet: a U8[96+n] tensor whose
+    // first 96 bytes are the U64[12] request and whose n remaining bytes are its payload (a U8[n] tensor). A machine
+    // sending its states on the same wire as its work has them applied in the order it sent them, before the work
+    // that reads them. A packet's result leaves on the "settled" pin as {card, address, 0, result}.
     const char* id_cstr() const noexcept override {return "nodus.tensor.state.library";}
     const char* name_cstr() const noexcept override {return "Tensor state library";}
     ToolCaps caps() const override {return ToolCaps::None;}
@@ -82,12 +89,17 @@ public:
     // A placed optical backplane can give each worker its own return port.
     // An empty list keeps the single circulating Output row.
     void configure_worker_ports(std::vector<std::uint64_t> targets);
-    int32_t row_port_count() const override {return 2+static_cast<int32_t>(worker_ports_.size());}
+    // Settled: each finished work packet {card, base, work id, status} (status 0 done, otherwise the terminal
+    // failure), and each request packet's {card, address, 0, result}, for whoever ordered it.
+    using Settled = std::array<std::uint64_t,4>;
+    int32_t settled_pin() const {return 2+static_cast<int32_t>(worker_ports_.size());}
+    int32_t row_port_count() const override {return 3+static_cast<int32_t>(worker_ports_.size());}
     ToolRowPort row_port(int32_t index) const override {
         if(index==0)return ToolRowPort{ToolPortKind::Argument,0.0f,0.5f,"blank",8};
         if(index==1)return ToolRowPort{ToolPortKind::Return,1.0f,0.5f,"spent",8};
         if(index>=2&&static_cast<std::size_t>(index-2)<worker_ports_.size())
             return ToolRowPort{ToolPortKind::Return,1.0f,(index-1.f)/(worker_ports_.size()+1),worker_ports_[index-2].c_str(),8};
+        if(index==settled_pin())return ToolRowPort{ToolPortKind::Return,1.0f,0.95f,"settled",sizeof(Settled)};
         return ToolRowPort{};
     }
     struct CycleCounts {
@@ -247,6 +259,7 @@ private:
     std::uint64_t choose_target_locked(std::uint64_t program,std::uint64_t lanes);
     void fill_and_settle_locked(std::vector<std::uint64_t>& words);
     mutable std::mutex cycle_mutex_;
+    std::deque<Settled> settled_;  // waiting for room on the settled pin
     std::deque<WorkPacket> work_queue_;
     std::unordered_map<std::uint64_t,WorkPacket> outstanding_;  // work id -> the packet as queued
     std::vector<std::uint64_t> inflight_by_device_;

@@ -1,0 +1,109 @@
+// The tensor state library's request packets and settled pin (include/tensor_state_library_tool.h).
+//
+// A machine sends its states as request packets, U8[96+n] (the U64[12] request, then n payload bytes), on the same
+// wire as its work, so each state is in place before the work that reads it. The library answers each packet, and
+// each finished work packet, on its "settled" pin. Passes when: a Card packet opens the card; a Write packet puts an
+// address that is not held and overwrites one that is; a Write of another size is refused; the results arrive on the
+// settled pin in the order the packets came; packets and pads mixed on one stack are all taken.
+#include "tensor_state_library_tool.h"
+#include "tool_registry.h"
+
+#include <array>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <vector>
+
+namespace {
+using Library = nodus::gpu::TensorStateLibraryTool;
+constexpr std::uint64_t kCard = 31, kAddress = 4001;
+
+struct Pins {
+    std::deque<Library::Settled> settled;
+    int32_t settled_pin{};
+};
+int32_t publish(void* host, int32_t pin, const void* data, std::size_t bytes) {
+    auto& pins = *static_cast<Pins*>(host);
+    if (pin != pins.settled_pin || bytes != sizeof(Library::Settled)) return false;
+    Library::Settled value{};
+    std::memcpy(value.data(), data, bytes);
+    pins.settled.push_back(value);
+    return true;
+}
+int32_t consume(void*, int32_t, void*, std::size_t, std::size_t*) { return 0; }
+int32_t can_publish(void*, int32_t, int32_t) { return 1; }
+
+std::uint64_t packet(std::uint64_t op, std::uint64_t address, const std::vector<std::uint8_t>& payload) {
+    std::array<std::uint64_t, 12> request{};
+    request[0] = op; request[1] = kCard; request[2] = 1; request[3] = address;
+    if (op == 1) request[4] = 1 << 20;
+    const std::uint64_t shape[1] = {sizeof(request) + payload.size()};
+    const auto h = nodus_tensor_create(NODUS_DTYPE_U8, 1, shape);
+    nodus_tensor_write(h, 0, request.data(), sizeof(request));
+    if (!payload.empty()) nodus_tensor_write(h, sizeof(request), payload.data(), payload.size());
+    return h;
+}
+
+int failures = 0;
+void check(bool ok, const char* what) {
+    std::printf("%s %s\n", ok ? "PASS" : "FAIL", what);
+    failures += !ok;
+}
+}  // namespace
+
+int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    auto made = tool_registry_global().create("nodus.tensor.state.library");
+    auto* library = dynamic_cast<Library*>(made.get());
+    if (!library) { std::printf("FAIL no library row\n"); return 1; }
+    library->configure(64ull << 20, {}, false);
+    library->initialize({});
+    Pins pins;
+    pins.settled_pin = library->settled_pin();
+    ToolRowPortAccess ports{&pins, publish, consume, can_publish, nullptr};
+    check(library->row_port(pins.settled_pin).name && std::strcmp(library->row_port(pins.settled_pin).name, "settled") == 0,
+          "the settled pin is named and placed after the worker pins");
+
+    auto run = [&](const std::vector<std::uint64_t>& tokens) {
+        RawStackFrame frame{};
+        raw_stack_init_frame(frame, 4096);
+        for (const auto t : tokens) raw_stack_push_abstract_tensor(frame, {t});
+        ToolStackContext context{};
+        context.stack.raw = &frame;
+        context.row_ports = &ports;
+        library->execute_stack(context);
+        const bool ok = context.succeeded;
+        raw_stack_free_mask(frame);
+        if (frame.backend) gp_mem_backend_release(frame.backend);
+        return ok;
+    };
+
+    const std::vector<std::uint8_t> first{1, 2, 3, 4, 5, 6, 7, 8}, second{9, 9, 9, 9, 9, 9, 9, 9}, wrong{1, 2, 3};
+    // Pushed bottom first; the library takes the top first, so the stack holds them last to first.
+    check(run({packet(8, kAddress, first), 0, packet(1, 0, {})}), "a stack of packets and a pad is taken in one turn");
+    check(pins.settled.size() == 2 && pins.settled[0][3] == 0 && pins.settled[1][1] == kAddress && pins.settled[1][3] == 0,
+          "Card then Write(put) settle Ok, in the order taken");
+    {
+        auto loan = library->borrow_cpu(kCard, kAddress, false);
+        check(loan && loan.bytes() == first.size() && std::memcmp(loan.data(), first.data(), first.size()) == 0,
+              "the written state holds the payload");
+    }
+    pins.settled.clear();
+    check(run({packet(8, kAddress, second)}), "a second Write is taken");
+    {
+        auto loan = library->borrow_cpu(kCard, kAddress, false);
+        check(pins.settled.size() == 1 && pins.settled[0][3] == 0 && loan &&
+              std::memcmp(loan.data(), second.data(), second.size()) == 0, "Write overwrites a held address");
+    }
+    pins.settled.clear();
+    run({packet(8, kAddress, wrong)});
+    check(pins.settled.size() == 1 && pins.settled[0][3] == std::uint64_t(Library::Result::Invalid),
+          "Write of another size is refused and settled with its result");
+    pins.settled.clear();
+    run({packet(2, kAddress, second)});
+    check(pins.settled.size() == 1 && pins.settled[0][3] == std::uint64_t(Library::Result::StateConflict),
+          "Put of a held address still conflicts");
+    library->shutdown();
+    std::printf("%d failures\n", failures);
+    return failures;
+}

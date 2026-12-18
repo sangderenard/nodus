@@ -314,6 +314,22 @@ TensorStateLibraryTool::Result TensorStateLibraryTool::handle(
         address_card_[address]=card_id;address_bytes_[address]=bytes;
         return Result::Ok;
     }
+    if(op==Operation::Write&&!address_card_.count(address)){
+        std::array<std::uint64_t,kRequestWords> put=request;
+        put[0]=static_cast<std::uint64_t>(Operation::Put);
+        return handle(put,payload,receipt);
+    }
+    if(op==Operation::Write){
+        if(address_card_[address]!=card_id)return Result::CardUnknown;
+        NodusTensorDesc desc{};
+        if(nodus_tensor_describe(payload,&desc)!=NODUS_OK||desc.total_bytes!=address_bytes_[address])
+            return Result::Invalid;
+        auto lease=library_->lease_cpu(address,true);
+        if(!lease||lease.bytes()!=desc.total_bytes)return Result::StateConflict;
+        if(nodus_tensor_read(payload,0,lease.data(),desc.total_bytes)!=static_cast<int64_t>(desc.total_bytes))
+            return Result::Invalid;
+        return Result::Ok;
+    }
     if(op==Operation::Remove){
         if(!address_card_.count(address)||address_card_[address]!=card_id)
             return Result::CardUnknown;
@@ -435,6 +451,9 @@ void TensorStateLibraryTool::fill_and_settle_locked(std::vector<std::uint64_t>& 
             }
             else if (receipt[0] == kTerminalWorkFailure) ++failed_;
             else{++retried_;work_queue_.push_front(found->second);}
+            if(receipt[0]==0&&completed)settled_.push_back({found->second[0],found->second[1],found->second[3],0});
+            else if(receipt[0]==kTerminalWorkFailure)
+                settled_.push_back({found->second[0],found->second[1],found->second[3],kTerminalWorkFailure});
             outstanding_.erase(found);
         }
         std::fill(slot,slot+kSlotWords,0);
@@ -462,7 +481,8 @@ bool TensorStateLibraryTool::cycle_step(ToolStackContext& context) {
     auto& stack=*context.stack.raw;
     const ValueTypeId tensor_type=ValueTypeRegistry::global().builtin(VT_ABSTRACT_TENSOR);
     // 0 nothing on the stack, 1 work packet, 2 batch, 3 anything else (an ordinary library request), 4 the 0 an
-    // Input row pushes for an empty edge (its pad: nothing arrived there; the mint reads a 0 the same way).
+    // Input row pushes for an empty edge (its pad: nothing arrived there; the mint reads a 0 the same way),
+    // 5 a request packet (U8[96+n]: the request, then its payload).
     auto top=[&](std::uint64_t& id)->int{
         ValueTypeId tid=kInvalidValueTypeId;
         if(!raw_stack_peek_type(stack,tid))return 0;
@@ -481,6 +501,8 @@ bool TensorStateLibraryTool::cycle_step(ToolStackContext& context) {
         NodusTensorDesc d{};
         if(!raw_stack_peek_abstract_tensor(stack,h))return 3;
         if(!h.id)return 4;  // in a tensor table the Input row's pad for an empty edge is the null handle
+        if(nodus_tensor_describe(h.id,&d)==NODUS_OK&&d.dtype==NODUS_DTYPE_U8&&d.rank==1&&
+           d.shape[0]>=kRequestWords*sizeof(std::uint64_t)){id=h.id;return 5;}
         if(nodus_tensor_describe(h.id,&d)!=NODUS_OK||d.dtype!=NODUS_DTYPE_U64)return 3;
         id=h.id;
         if(d.rank==1&&(d.shape[0]==6||d.shape[0]==7))return 1;  // U64[6]: no program word (program 0)
@@ -491,8 +513,8 @@ bool TensorStateLibraryTool::cycle_step(ToolStackContext& context) {
     int kind=top(id);
     std::lock_guard<std::mutex> lock(cycle_mutex_);
     if(kind==3)return false;
-    if(kind==0&&work_queue_.empty()&&batches_.empty()&&outstanding_.empty())return false;
-    while(kind==1||kind==2||kind==4){
+    if(kind==0&&work_queue_.empty()&&batches_.empty()&&outstanding_.empty()&&settled_.empty())return false;
+    while(kind==1||kind==2||kind==4||kind==5){
         if(kind==4){
             ValueTypeId tid=kInvalidValueTypeId;
             const ValueType* vt=raw_stack_peek_type(stack,tid)?ValueTypeRegistry::global().get(tid):nullptr;
@@ -503,6 +525,33 @@ bool TensorStateLibraryTool::cycle_step(ToolStackContext& context) {
         }
         nodus::tensors::AbstractTensorHandle h{};
         if(!raw_stack_pop_abstract_tensor(stack,h))break;
+        if(kind==5){
+            NodusTensorDesc pd{};
+            std::array<std::uint64_t,kRequestWords> request{};
+            std::vector<std::uint8_t> bytes;
+            if(nodus_tensor_describe(h.id,&pd)==NODUS_OK){
+                bytes.resize(static_cast<std::size_t>(pd.shape[0]));
+                if(nodus_tensor_read(h.id,0,bytes.data(),bytes.size())!=static_cast<std::int64_t>(bytes.size()))
+                    bytes.clear();
+            }
+            nodus_tensor_destroy(h.id);
+            Result result=Result::Invalid;
+            if(!bytes.empty()){
+                std::memcpy(request.data(),bytes.data(),sizeof(request));
+                const std::uint64_t n=bytes.size()-sizeof(request);
+                const std::uint64_t shape[1]={n?n:1};
+                const auto payload=nodus_tensor_create(NODUS_DTYPE_U8,1,shape);
+                if(payload&&(!n||nodus_tensor_write(payload,0,bytes.data()+sizeof(request),n)==static_cast<std::int64_t>(n))){
+                    std::array<std::uint64_t,kReceiptWords> receipt{};
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    result=handle(request,payload,receipt);
+                }
+                if(payload)nodus_tensor_destroy(payload);
+            }
+            settled_.push_back({request[1],request[3],0,static_cast<std::uint64_t>(result)});
+            kind=top(id);
+            continue;
+        }
         if(kind==1){
             WorkPacket packet{};  // a U64[6] packet leaves the program word 0
             NodusTensorDesc pd{};
@@ -587,6 +636,11 @@ bool TensorStateLibraryTool::cycle_step(ToolStackContext& context) {
         kept.push_back(batch);
     }
     batches_=std::move(kept);
+    if(context.row_ports&&context.row_ports->publish)
+        while(!settled_.empty()&&context.row_ports->publish(context.row_ports->host,settled_pin(),
+                                                            settled_.front().data(),sizeof(Settled)))
+            settled_.pop_front();
+    if(settled_.size()>4096)settled_.erase(settled_.begin(),settled_.end()-4096);  // nobody is listening
     context.succeeded=true;
     return true;
 }
