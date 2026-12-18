@@ -846,6 +846,13 @@ target_compile_features(rack_ring_test PUBLIC cxx_std_20)
 target_compile_definitions(rack_ring_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
 
 # The clock on the ring: tick contracts on change to a machine's timing mezzanine; quiet clocks; settings inside.
+# A power board's latch and its BIOS procedure (module_library/source/tools/power_latch.cpp).
+add_executable(power_latch_test tests/power_latch_test.cpp)
+target_include_directories(power_latch_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(power_latch_test PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
+target_compile_features(power_latch_test PUBLIC cxx_std_20)
+target_compile_definitions(power_latch_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
+
 add_executable(ring_clock_test tests/ring_clock_test.cpp)
 target_include_directories(ring_clock_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(ring_clock_test PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
