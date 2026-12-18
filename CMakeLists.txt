@@ -807,6 +807,14 @@ foreach(row file_read file_write tensor_mint tensor_returns)
   endif()
 endforeach()
 
+# A whole stack as one value (include/stack_pack.h): mixed stacks pack and unpack whole; two tables joined by one tensor
+# edge, stack_pack above the sender's Output row and stack_unpack below the receiver's Input row. Run it with a work folder.
+add_executable(stack_pack_test tests/stack_pack_test.cpp)
+target_include_directories(stack_pack_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(stack_pack_test PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
+target_compile_features(stack_pack_test PUBLIC cxx_std_20)
+target_compile_definitions(stack_pack_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
+
 # Logical flow rows (ToolFlow: loop with its phi, if/else with its merge, switch, break, continue) in one stateful table.
 # Its rows are built from module_library sources at run time. Run it with a work folder.
 add_executable(flow_rows_test tests/flow_rows_test.cpp)
