@@ -853,6 +853,13 @@ target_link_libraries(house_rows_test PRIVATE nodus_headless nodus_tensor_core c
 target_compile_features(house_rows_test PUBLIC cxx_std_20)
 target_compile_definitions(house_rows_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
 
+# A canvas save keeps identities, cable contracts and the wires between canvases, at every depth.
+add_executable(canvas_save_whole_test tests/canvas_save_whole_test.cpp)
+target_include_directories(canvas_save_whole_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(canvas_save_whole_test PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
+target_compile_features(canvas_save_whole_test PUBLIC cxx_std_20)
+target_compile_definitions(canvas_save_whole_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
+
 # A power board's latch and its BIOS procedure (module_library/source/tools/power_latch.cpp).
 add_executable(power_latch_test tests/power_latch_test.cpp)
 target_include_directories(power_latch_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)

@@ -34,6 +34,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <map>
 #include <memory>
 #include <chrono>
@@ -941,6 +942,11 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
     std::vector<EdgeDelay> trailer_delays;                         // EDGE_DELAY a_module a_contact b_module b_contact frames
     std::map<int32_t, std::string> trailer_classes;               // MODULE_CLASS / MODULE_CLASS_FIELD, per module
     std::vector<nodus::contracts::CanvasContractPorts::Record> trailer_contract_ports;
+    std::vector<std::pair<int32_t, std::string>> trailer_identities;   // MODULE_IDENTITY module identity
+    struct EdgeContract { GP_CanvasEdgeDesc desc; std::string text; };
+    std::vector<EdgeContract> trailer_edge_contracts;                  // EDGE_CONTRACT a_module a_contact b_module b_contact text
+    struct TreeWire { std::string from, to; int32_t from_contact, to_contact; std::string text; };
+    std::vector<TreeWire> trailer_wires;                               // TREE_WIRE "from" contact "to" contact text
     {
         std::ifstream ifs(path);
         std::string line;
@@ -1035,6 +1041,32 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
                 d.desc.a_module += base;
                 d.desc.b_module += base;
                 trailer_delays.push_back(d);
+            } else if (tag == "MODULE_IDENTITY") {
+                int32_t module = -1;
+                std::string id;
+                if (!(ss >> module >> std::quoted(id)) || module < 0 || id.empty()) {
+                    std::fprintf(stderr, "nodus_headless_load_file: malformed record: %s\n", line.c_str());
+                    return 0;
+                }
+                trailer_identities.emplace_back(module + base, std::move(id));
+            } else if (tag == "EDGE_CONTRACT") {
+                EdgeContract c{};
+                if (!(ss >> c.desc.a_module >> c.desc.a_contact_idx >> c.desc.b_module >> c.desc.b_contact_idx) ||
+                    !std::getline(ss, c.text)) {
+                    std::fprintf(stderr, "nodus_headless_load_file: malformed record: %s\n", line.c_str());
+                    return 0;
+                }
+                c.desc.a_module += base;
+                c.desc.b_module += base;
+                trailer_edge_contracts.push_back(std::move(c));
+            } else if (tag == "TREE_WIRE") {
+                TreeWire w{};
+                if (!(ss >> std::quoted(w.from) >> w.from_contact >> std::quoted(w.to) >> w.to_contact) ||
+                    !std::getline(ss, w.text)) {
+                    std::fprintf(stderr, "nodus_headless_load_file: malformed record: %s\n", line.c_str());
+                    return 0;
+                }
+                trailer_wires.push_back(std::move(w));
             } else if (tag == "MODULE_CLASS" || tag == "MODULE_CLASS_FIELD") {
                 int32_t module = -1;
                 std::string rest;
@@ -1049,6 +1081,11 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
         }
     }
 
+    for (const auto& [module, id] : trailer_identities)
+        if (!nodus_headless_set_module_identity(g, module, id.c_str())) {
+            std::fprintf(stderr, "nodus_headless_load_file: cannot restore MODULE_IDENTITY %d %s\n", module, id.c_str());
+            return 0;
+        }
     for (const auto& policy : trailer_policies) {
         if (!nodus_headless_set_module_exec_mode(g, policy.module, policy.exec) ||
             !nodus_headless_set_module_stack_contract(g, policy.module, policy.stack)) {
@@ -1169,6 +1206,50 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
             return 0;
         }
     }
+    // Each edge's whole cable contract (its modes, medium and empty setting), over the FIFO restored above.
+    for (const auto& ec : trailer_edge_contracts) {
+        int32_t edge_id = -1;
+        for (size_t i = 0; i < g->edges.size() && edge_id < 0; ++i) {
+            const auto& e = g->edges[i];
+            if (e.configured && e.desc.a_module == ec.desc.a_module && e.desc.a_contact_idx == ec.desc.a_contact_idx &&
+                e.desc.b_module == ec.desc.b_module && e.desc.b_contact_idx == ec.desc.b_contact_idx)
+                edge_id = static_cast<int32_t>(i);
+        }
+        NodusCableContract c{};
+        char why[256] = {};
+        if (edge_id < 0 || !nodus_headless_get_edge_contract(g, edge_id, &c) ||
+            !nodus_cable_contract_parse(ec.text.c_str(), &c, why, sizeof(why)) ||
+            !nodus_headless_set_edge_contract(g, edge_id, &c)) {
+            std::fprintf(stderr, "nodus_headless_load_file: cannot restore EDGE_CONTRACT %d %d %d %d %s\n",
+                         ec.desc.a_module, ec.desc.a_contact_idx, ec.desc.b_module, ec.desc.b_contact_idx, why);
+            return 0;
+        }
+    }
+    // The wires between canvases, which the top of the tree owns: laid again by their ends' places, once every canvas
+    // of the tree is loaded (the nested ones loaded with their holders' rows, above).
+    for (const auto& w : trailer_wires) {
+        NodusHeadlessGraph* from = nullptr;
+        NodusHeadlessGraph* to = nullptr;
+        const int32_t fm = nodus_headless_find_place(g, w.from.c_str(), &from);
+        const int32_t tm = nodus_headless_find_place(g, w.to.c_str(), &to);
+        NodusCableContract c{};
+        char why[256] = {};
+        if (fm < 0 || tm < 0 || !nodus_cable_contract_parse(w.text.c_str(), &c, why, sizeof(why))) {
+            std::fprintf(stderr, "nodus_headless_load_file: cannot restore TREE_WIRE %s > %s %s\n", w.from.c_str(),
+                         w.to.c_str(), why);
+            return 0;
+        }
+        const int32_t wire = nodus_headless_connect_across(from, fm, w.from_contact, to, tm, w.to_contact, "", &c.fifo,
+                                                           why, sizeof(why));
+        const int32_t plugged = c.plugged;
+        c.plugged = 1;
+        if (wire < 0 || !nodus_headless_set_wire_contract(g, wire, &c) ||
+            (!plugged && !nodus_headless_set_wire_plugged(g, wire, 0))) {
+            std::fprintf(stderr, "nodus_headless_load_file: cannot restore TREE_WIRE %s > %s %s\n", w.from.c_str(),
+                         w.to.c_str(), why);
+            return 0;
+        }
+    }
     return rc;
 }
 
@@ -1226,6 +1307,9 @@ extern "C" int32_t nodus_headless_save_file(NodusHeadlessGraph* g, const char* p
             if (const auto set = g->row_address_set.find(module); set != g->row_address_set.end())
                 for (const auto& [r, a] : set->second) trailer << "MODULE_ROW_ADDRESS " << module << " " << r << " " << a << "\n";
         }
+        if (const auto id = g->module_identity.find(module); id != g->module_identity.end()) {
+            trailer << "MODULE_IDENTITY " << module << " " << std::quoted(id->second) << "\n";
+        }
         int32_t empty_input = 0;
         if (!nodus_headless_get_module_empty_input(g, module, &empty_input)) return 0;
         if (empty_input) trailer << "MODULE_EMPTY_INPUT " << module << " " << empty_input << "\n";
@@ -1260,6 +1344,38 @@ extern "C" int32_t nodus_headless_save_file(NodusHeadlessGraph* g, const char* p
         if (canvas_edge_idx >= 0 && gp_canvas_get_edge_delay(g->ctx, canvas_edge_idx, &delay) && delay > 0)
             trailer << "EDGE_DELAY " << e.desc.a_module << " " << e.desc.a_contact_idx << " "
                     << e.desc.b_module << " " << e.desc.b_contact_idx << " " << delay << "\n";
+        NodusCableContract contract{};
+        char text[512] = {};
+        const auto index = static_cast<int32_t>(&e - g->edges.data());
+        if (!nodus_headless_get_edge_contract(g, index, &contract) ||
+            nodus_cable_contract_format(&contract, text, sizeof(text)) < 0) {
+            std::fprintf(stderr, "nodus_headless_save_file: cannot read the contract of edge %d %d %d %d\n",
+                         e.desc.a_module, e.desc.a_contact_idx, e.desc.b_module, e.desc.b_contact_idx);
+            return 0;
+        }
+        trailer << "EDGE_CONTRACT " << e.desc.a_module << " " << e.desc.a_contact_idx << " "
+                << e.desc.b_module << " " << e.desc.b_contact_idx << " " << text << "\n";
+    }
+    // The wires between canvases belong to the top of the tree, so the top's file holds them, by their ends' places.
+    if (!nodus_headless_canvas_parent(g, nullptr, nullptr)) {
+        const int32_t wires = nodus_headless_wire_count(g);
+        for (int32_t w = 0; w < wires; ++w) {
+            NodusHeadlessGraph* from = nullptr;
+            NodusHeadlessGraph* to = nullptr;
+            int32_t fm = -1, fc = -1, tm = -1, tc = -1;
+            NodusCableContract contract{};
+            char from_place[512] = {}, to_place[512] = {}, text[512] = {};
+            if (!nodus_headless_wire_ends(g, w, &from, &fm, &fc, &to, &tm, &tc)) continue;   // a wire taken out
+            if (nodus_headless_place_of(from, fm, from_place, sizeof(from_place)) < 0 ||
+                nodus_headless_place_of(to, tm, to_place, sizeof(to_place)) < 0 ||
+                !nodus_headless_get_wire_contract(g, w, &contract) ||
+                nodus_cable_contract_format(&contract, text, sizeof(text)) < 0) {
+                std::fprintf(stderr, "nodus_headless_save_file: cannot record wire %d\n", w);
+                return 0;
+            }
+            trailer << "TREE_WIRE " << std::quoted(std::string(from_place)) << " " << fc << " "
+                    << std::quoted(std::string(to_place)) << " " << tc << " " << text << "\n";
+        }
     }
     for (const auto& p : ports) {
         if (p.name->find_first_of("\r\n") != std::string::npos) {
