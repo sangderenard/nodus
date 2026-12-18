@@ -317,7 +317,8 @@ void declared_case(const char* tool_id, const std::filesystem::path& dir) {
     CHECK(nodus_headless_place_of(mid[1], holder_b, place, sizeof(place)) > 0 && std::string(place) == "q|q");
     char error[256] = {};
     int32_t kind = -1;
-    const std::string pair = "p|p." + std::to_string(row_a) + ":1 > q|q." + std::to_string(row_b) + ":0";
+    // The rows' own port names, row by number on one end and found by name (*) on the other.
+    const std::string pair = "p|p." + std::to_string(row_a) + ":1 > q|q.*:in";
     const std::string backwards = "q|q." + std::to_string(row_b) + ":0 > p|p." + std::to_string(row_a) + ":1";
     CHECK(nodus_headless_lay_cable(top, pair.c_str(), "slots 4", &kind, error, sizeof(error)) < 0);
     CHECK(nodus_headless_lay_cable(top, ("p|nowhere.0:1 > q|q." + std::to_string(row_b) + ":0").c_str(),

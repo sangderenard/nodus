@@ -978,8 +978,8 @@ extern "C" int gp_canvas_get_module_node_id(GP_CanvasContext* ctx_, int module_i
 
 // ---- Port pairs: an edge is a move (research case 075069677cb74e3f9794914c9009cec5) ----------------------------------
 // "<table>.<row>:<port> > <table>.<row>:<port>", producer first. <table> is a module label (it may contain dots and
-// spaces) or #<module index>; <row> is the row's index in the module's row program; <port> is a declared row port's
-// name or index. Both ports must be declared by the rows (ToolRowPort); the first must be out of its row (Return), the
+// spaces) or #<module index>; <row> is the row's index in the module's row program, or * for whichever row declares
+// the one port of that name and direction; <port> is a declared row port's name or index. Both ports must be declared by the rows (ToolRowPort); the first must be out of its row (Return), the
 // second into its row (Argument). The result is the edge the GUI's connect move would make between those two LEDs.
 static bool canvas_port_ref(const GP_CanvasContextImpl* c, const std::string& text, bool producer, int& module, int& contact,
                             std::string& why) {
@@ -999,6 +999,31 @@ static bool canvas_port_ref(const GP_CanvasContextImpl* c, const std::string& te
             if (table == c->modules[static_cast<size_t>(mi)].label) { module = mi; break; }
     }
     if (module < 0 || module >= static_cast<int>(c->modules.size())) { why = "no table '" + table + "'"; return false; }
+    if (row_text == "*") {
+        // Any row: the one port of the table, over all its tool rows, with that name and that direction.
+        int found_row = -1, found_port = -1, matches = 0;
+        const int rows = module < static_cast<int>(c->module_plugin_instances.size())
+                             ? static_cast<int>(c->module_plugin_instances[static_cast<size_t>(module)].size()) : 0;
+        for (int r = 0; r < rows; ++r) {
+            ITool* tool = canvas_row_tool(c, module, r);
+            if (!tool) continue;
+            const int ports = std::min(tool->row_port_count(), kModuleRowPortStride);
+            for (int p = 0; p < ports; ++p) {
+                const ToolRowPort rp = tool->row_port(p);
+                if (!rp.name || port_text != rp.name || (rp.kind == ToolPortKind::Return) != producer) continue;
+                found_row = r;
+                found_port = p;
+                ++matches;
+            }
+        }
+        if (matches != 1) {
+            why = "'" + table + "' has " + std::to_string(matches) + " " + (producer ? "output" : "input") +
+                  " ports named '" + port_text + "'";
+            return false;
+        }
+        contact = canvas_row_port_contact(found_row, found_port);
+        return true;
+    }
     int row = -1;
     try { size_t used = 0; row = std::stoi(row_text, &used); if (used != row_text.size()) row = -1; } catch (...) { row = -1; }
     ITool* tool = canvas_row_tool(c, module, row);
