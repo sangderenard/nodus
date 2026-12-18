@@ -1,0 +1,35 @@
+#pragma once
+// What a table's Input row port does when its FIFO holds nothing this tick (owner, 2026-12-18: "there is a what to do
+// when the fifo is empty option"). It is the reading port's, set from the cable's contract ("empty <setting>").
+//   table  the table's own empty-input setting decides (zero, or the table waits)
+//   zero   the port pushes zero (a typed port pushes nothing, as before)
+//   wait   the table does not run this tick until this port's FIFO holds a packet; a port fed by an Output row of the
+//          same table never holds it back (the row before it fills it within the tick)
+//   hold   the port pushes again the last packet it took (never a tensor handle: a handle has one owner)
+//   skip   the port pushes nothing: the row is inert this tick
+#include <atomic>
+#include <cstdint>
+#include <unordered_map>
+#include <vector>
+
+namespace nodus {
+
+enum PortEmpty : int8_t { kPortEmptyTable = 0, kPortEmptyZero = 1, kPortEmptyWait = 2, kPortEmptyHold = 3,
+                          kPortEmptySkip = 4 };
+
+struct PortEmptyHeld {
+    int32_t type = -1;            // the value type of the last packet (-1 none; a scalar port's is its float)
+    std::vector<uint8_t> bytes;
+};
+
+struct PortEmptyState {
+    std::unordered_map<int32_t, int8_t> by_contact;       // a contact with no entry: kPortEmptyTable
+    std::unordered_map<int32_t, PortEmptyHeld> held;      // hold ports' last packets, kept by the table's own runs
+    std::atomic<uint64_t> holds{0}, skips{0}, waits{0};   // ticks a port pushed its held packet, pushed nothing, waited
+    int8_t of(int32_t contact) const {
+        const auto found = by_contact.find(contact);
+        return found == by_contact.end() ? kPortEmptyTable : found->second;
+    }
+};
+
+}  // namespace nodus

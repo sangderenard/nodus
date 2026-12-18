@@ -98,13 +98,15 @@ typedef struct NodusHeadlessFifoConfig {
 //   order     the order mode of a float wire (gp_table_edge_set_order_mode)
 //   plugged   1 seated, 0 pulled (a direct wire; a canvas edge is always seated)
 //   medium    what carries it: a label (fiber, ribbon, ethernet, bluetooth...)
+//   empty     what its reading port does when it holds nothing (port_empty.h): table, zero, wait, hold or skip;
+//             it is the reading port's setting, so it goes with the port the cable plugs into
 // given: which settings a parsed contract named (NODUS_CABLE_* bits); set and get ignore it.
 enum {
     NODUS_CABLE_BYTES = 1u << 0, NODUS_CABLE_SLOTS = 1u << 1, NODUS_CABLE_KEEP = 1u << 2, NODUS_CABLE_TYPE = 1u << 3,
     NODUS_CABLE_LAYOUT = 1u << 4, NODUS_CABLE_DTYPE = 1u << 5, NODUS_CABLE_BACKEND = 1u << 6,
     NODUS_CABLE_DELAY = 1u << 7, NODUS_CABLE_ON_CHANGE = 1u << 8, NODUS_CABLE_SPARSE = 1u << 9,
     NODUS_CABLE_ACCUMULATE = 1u << 10, NODUS_CABLE_THRESHOLD = 1u << 11, NODUS_CABLE_ORDER = 1u << 12,
-    NODUS_CABLE_PLUGGED = 1u << 13, NODUS_CABLE_MEDIUM = 1u << 14
+    NODUS_CABLE_PLUGGED = 1u << 13, NODUS_CABLE_MEDIUM = 1u << 14, NODUS_CABLE_EMPTY = 1u << 15
 };
 typedef struct NodusCableContract {
     NodusHeadlessFifoConfig fifo;
@@ -116,6 +118,7 @@ typedef struct NodusCableContract {
     int32_t plugged;
     char medium[32];
     uint32_t given;
+    int32_t empty;      // 0 table, 1 zero, 2 wait, 3 hold, 4 skip (port_empty.h)
 } NodusCableContract;
 
 typedef struct NodusHeadlessPublishResult {
@@ -253,6 +256,11 @@ NODUS_HEADLESS_API int32_t nodus_headless_get_module_stack_contract(
 // default), 1 = the table waits, running only when every Input row's edge holds a packet. Saved with the canvas.
 NODUS_HEADLESS_API int32_t nodus_headless_set_module_empty_input(NodusHeadlessGraph* g, int32_t module_idx, int32_t policy);
 NODUS_HEADLESS_API int32_t nodus_headless_get_module_empty_input(NodusHeadlessGraph* g, int32_t module_idx, int32_t* out_policy);
+// An Input port's own empty setting (port_empty.h: 0 table, 1 zero, 2 wait, 3 hold, 4 skip), saved with the canvas. A
+// cable's contract ("empty ...") sets the port it plugs into. report3: the table's holds, skips and waits.
+NODUS_HEADLESS_API int32_t nodus_headless_set_port_empty(NodusHeadlessGraph* g, int32_t module, int32_t contact, int32_t setting);
+NODUS_HEADLESS_API int32_t nodus_headless_get_port_empty(NodusHeadlessGraph* g, int32_t module, int32_t contact,
+                                                         int32_t* setting, uint64_t* report3);
 // An edge's declared delay in packets (its seed packets): a scheduled tick orders its tables without this edge, so a
 // cycle breaks at its delayed edges. 0 = an ordinary edge (the default). Saved with the canvas.
 NODUS_HEADLESS_API int32_t nodus_headless_set_edge_delay(NodusHeadlessGraph* g, int32_t canvas_edge_idx, int32_t frames);

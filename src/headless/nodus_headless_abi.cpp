@@ -6,6 +6,9 @@
 #include "tcp_byte_stream_tool.h"
 #include "nodus_link_rows.h"
 #include "nodus_headless_abi.h"
+#include "port_empty.h"
+
+#include <array>
 
 #include "common/tensors/abstraction/abstract_tensor_graph_ir.h"
 #include "tool_registry.h"
@@ -925,6 +928,7 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
     std::vector<std::pair<int32_t, int32_t>> trailer_loopbacks;  // MODULE_STACK_LOOPBACK module on
     std::vector<int32_t> trailer_addressed;                       // MODULE_STACK_ADDRESSED module 1
     std::vector<std::pair<int32_t, NodusHeadlessLoopbackPolicy>> trailer_loopback_policies;   // MODULE_LOOPBACK_POLICY
+    std::vector<std::array<int32_t, 3>> trailer_port_empty;   // MODULE_PORT_EMPTY: module, contact, setting
     struct RowAddress { int32_t module, row; uint64_t address; };
     std::vector<RowAddress> trailer_row_addresses;                 // MODULE_ROW_ADDRESS module row address
     std::vector<std::pair<int32_t, int32_t>> trailer_empty_inputs;  // MODULE_EMPTY_INPUT module policy
@@ -980,6 +984,13 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
                     return 0;
                 }
                 trailer_loopback_policies.emplace_back(module + base, p);
+            } else if (tag == "MODULE_PORT_EMPTY") {
+                int32_t module = -1, contact = -1, setting = -1;
+                if (!(ss >> module >> contact >> setting) || module < 0 || contact < 0 || setting < 1 || setting > 4) {
+                    std::fprintf(stderr, "nodus_headless_load_file: malformed record: %s\n", line.c_str());
+                    return 0;
+                }
+                trailer_port_empty.push_back({module + base, contact, setting});
             } else if (tag == "MODULE_STACK_ADDRESSED") {
                 int32_t module = -1, on = 0;
                 if (!(ss >> module >> on) || module < 0 || on != 1) {
@@ -1058,6 +1069,11 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
             return 0;
         }
     }
+    for (const auto& pe : trailer_port_empty)
+        if (!nodus_headless_set_port_empty(g, pe[0], pe[1], pe[2])) {
+            std::fprintf(stderr, "nodus_headless_load_file: cannot restore MODULE_PORT_EMPTY %d\n", pe[0]);
+            return 0;
+        }
     for (const auto& [m, p] : trailer_loopback_policies)
         if (!nodus_headless_set_module_loopback_policy(g, m, &p)) {
             std::fprintf(stderr, "nodus_headless_load_file: cannot restore MODULE_LOOPBACK_POLICY %d\n", m);
@@ -1180,6 +1196,15 @@ extern "C" int32_t nodus_headless_save_file(NodusHeadlessGraph* g, const char* p
         int32_t loopback = 0;
         if (!nodus_headless_get_module_stack_loopback(g, module, &loopback)) return 0;
         if (loopback) trailer << "MODULE_STACK_LOOPBACK " << module << " 1\n";
+        {
+            const int count = gp_canvas_list_module_port_empty(g->ctx, module, nullptr, nullptr, 0);
+            if (count < 0) return 0;
+            std::vector<int> contacts(static_cast<size_t>(count)), settings(static_cast<size_t>(count));
+            if (count) gp_canvas_list_module_port_empty(g->ctx, module, contacts.data(), settings.data(), count);
+            for (int k = 0; k < count; ++k)
+                trailer << "MODULE_PORT_EMPTY " << module << " " << contacts[static_cast<size_t>(k)] << " "
+                        << settings[static_cast<size_t>(k)] << "\n";
+        }
         NodusHeadlessLoopbackPolicy lbp{};
         if (!nodus_headless_get_module_loopback_policy(g, module, &lbp)) return 0;
         if (lbp.order || lbp.wait || lbp.expire_ticks || lbp.expire_seconds > 0.0) {
@@ -1355,6 +1380,20 @@ extern "C" int32_t nodus_headless_get_module_empty_input(NodusHeadlessGraph* g, 
 extern "C" int32_t nodus_headless_set_edge_delay(NodusHeadlessGraph* g, int32_t canvas_edge_idx, int32_t frames) {
     if (!g || !g->ctx) return 0;
     return gp_canvas_set_edge_delay(g->ctx, canvas_edge_idx, frames);
+}
+
+extern "C" int32_t nodus_headless_set_port_empty(NodusHeadlessGraph* g, int32_t module, int32_t contact, int32_t setting) {
+    if (!g || !g->ctx) return 0;
+    return gp_canvas_set_module_port_empty(g->ctx, module, contact, setting);
+}
+
+extern "C" int32_t nodus_headless_get_port_empty(NodusHeadlessGraph* g, int32_t module, int32_t contact,
+                                                 int32_t* setting, uint64_t* report3) {
+    if (!g || !g->ctx) return 0;
+    int value = 0;
+    if (!gp_canvas_get_module_port_empty(g->ctx, module, contact, &value, report3)) return 0;
+    if (setting) *setting = value;
+    return 1;
 }
 
 extern "C" int32_t nodus_headless_set_edge_on_change(NodusHeadlessGraph* g, int32_t canvas_edge_idx, int32_t on) {
@@ -2131,8 +2170,22 @@ extern "C" int32_t nodus_headless_get_edge_contract(NodusHeadlessGraph* g, int32
                                  &c.sparse_threshold, &c.order)) return 0;
     c.plugged = 1;
     set_medium(c.medium, edge.medium);
+    int setting = 0;
+    if (!gp_canvas_get_module_port_empty(g->ctx, edge.desc.b_module, edge.desc.b_contact_idx, &setting, nullptr)) return 0;
+    c.empty = setting;
     *out = c;
     return 1;
+}
+
+// A cable's empty setting goes on the port it plugs into (port_empty.h). A hold port never holds a tensor handle.
+static bool set_port_empty(GP_CanvasContext* ctx, int32_t module, int32_t contact, const NodusCableContract* c,
+                           const NodusHeadlessFifoConfig&) {
+    if (c->empty < 0 || c->empty > nodus::kPortEmptySkip) return false;
+    if (c->empty == nodus::kPortEmptyHold && c->fifo.type_id >= 0 &&
+        c->fifo.type_id == nodus_headless_abstract_tensor_type_id()) return false;
+    int now = 0;
+    if (!gp_canvas_get_module_port_empty(ctx, module, contact, &now, nullptr)) return false;
+    return now == c->empty || gp_canvas_set_module_port_empty(ctx, module, contact, c->empty);
 }
 
 extern "C" int32_t nodus_headless_set_edge_contract(NodusHeadlessGraph* g, int32_t index, const NodusCableContract* c) {
@@ -2147,7 +2200,8 @@ extern "C" int32_t nodus_headless_set_edge_contract(NodusHeadlessGraph* g, int32
         !gp_table_edge_set_delta_mode(g->table, edge.table_edge_idx, c->on_change ? 1 : 0) ||
         !gp_table_edge_set_delta_sparse_mode(g->table, edge.table_edge_idx, c->sparse ? 1 : 0,
                                              c->sparse_accumulate ? 1 : 0, c->sparse_threshold) ||
-        !gp_table_edge_set_order_mode(g->table, edge.table_edge_idx, c->order)) return 0;
+        !gp_table_edge_set_order_mode(g->table, edge.table_edge_idx, c->order) ||
+        !set_port_empty(g->ctx, edge.desc.b_module, edge.desc.b_contact_idx, c, now.fifo)) return 0;
     edge.medium.assign(c->medium, strnlen(c->medium, sizeof(c->medium)));
     return 1;
 }
@@ -2185,6 +2239,9 @@ extern "C" int32_t nodus_headless_get_wire_contract(NodusHeadlessGraph* tree, in
     c.delay = 0;
     c.plugged = ends.plugged ? 1 : 0;
     set_medium(c.medium, ends.medium);
+    int setting = 0;
+    if (!gp_canvas_get_module_port_empty(ends.to->ctx, ends.to_module, ends.to_contact, &setting, nullptr)) return 0;
+    c.empty = setting;
     *out = c;
     return 1;
 }
@@ -2243,7 +2300,8 @@ extern "C" int32_t nodus_headless_set_wire_contract(NodusHeadlessGraph* tree, in
     if (!gp_table_edge_set_delta_mode(fifo_table, fifo_edge, ends.on_change ? 1 : 0) ||
         !gp_table_edge_set_delta_sparse_mode(fifo_table, fifo_edge, ends.sparse, ends.sparse_accumulate,
                                              ends.sparse_threshold) ||
-        !gp_table_edge_set_order_mode(fifo_table, fifo_edge, ends.order)) return 0;
+        !gp_table_edge_set_order_mode(fifo_table, fifo_edge, ends.order) ||
+        !set_port_empty(ends.to->ctx, ends.to_module, ends.to_contact, c, now.fifo)) return 0;
     if (ends.joined) return c->plugged == 1 ? 1 : 0;
     return nodus_headless_set_wire_plugged(tree, wire, c->plugged);
 }
@@ -2252,11 +2310,12 @@ extern "C" int32_t nodus_cable_contract_format(const NodusCableContract* c, char
     if (!c || !out || capacity <= 0) return -1;
     const int n = std::snprintf(out, static_cast<size_t>(capacity),
         "bytes %d slots %d keep %d type %d layout %d dtype %d backend %s delay %d on_change %d sparse %d accumulate %d "
-        "threshold %g order %d plugged %d medium %s",
+        "threshold %g order %d plugged %d medium %s empty %s",
         c->fifo.token_bytes, c->fifo.slots, c->fifo.top_k, c->fifo.type_id, c->fifo.layout, c->fifo.dtype,
         c->fifo.backend_type == GP_MEM_BACKEND_VULKAN ? "vulkan" : "cpu", c->delay, c->on_change, c->sparse,
         c->sparse_accumulate, static_cast<double>(c->sparse_threshold), c->order, c->plugged,
-        c->medium[0] ? c->medium : "-");
+        c->medium[0] ? c->medium : "-",
+        c->empty == 1 ? "zero" : c->empty == 2 ? "wait" : c->empty == 3 ? "hold" : c->empty == 4 ? "skip" : "table");
     return n < 0 || n >= capacity ? -1 : n;
 }
 
@@ -2307,6 +2366,12 @@ extern "C" int32_t nodus_cable_contract_parse(const char* text, NodusCableContra
             ok = end && !*end && v >= 0.0f && std::isfinite(v);
             if (ok) next.sparse_threshold = v;
             next.given |= NODUS_CABLE_THRESHOLD;
+        } else if (key == "empty") {
+            static const char* const names[] = {"table", "zero", "wait", "hold", "skip"};
+            ok = false;
+            for (int k = 0; k < 5; ++k)
+                if (value == names[k]) { next.empty = k; ok = true; }
+            next.given |= NODUS_CABLE_EMPTY;
         } else if (key == "medium") {
             ok = value.size() < sizeof(next.medium);
             if (ok) set_medium(next.medium, value == "-" ? std::string() : value);

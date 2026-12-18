@@ -914,6 +914,7 @@ static void canvas_clear_workspace(GP_CanvasContextImpl* ctx) {
     ctx->graph->module_stack_loopback.clear();
     ctx->graph->module_addressing.clear();
     ctx->graph->module_loopback.clear();
+    ctx->graph->module_port_empty.clear();
     ctx->graph->module_empty_input.clear();
     ctx->graph->module_object.clear();
     ctx->module_table_rows.clear();
@@ -1043,6 +1044,14 @@ static int canvas_clone_module(GP_CanvasContextImpl* ctx, int module_idx) {
             lbs[static_cast<size_t>(new_idx)] = std::move(st);
         }
         copy_mode(ctx->graph->module_empty_input, static_cast<uint8_t>(0));
+        // Its ports' empty settings too; what a hold port held is its own.
+        auto& pes = ctx->graph->module_port_empty;
+        if (module_idx < static_cast<int>(pes.size()) && pes[static_cast<size_t>(module_idx)]) {
+            if (new_idx >= static_cast<int>(pes.size())) pes.resize(static_cast<size_t>(new_idx) + 1);
+            auto st = std::make_shared<nodus::PortEmptyState>();
+            st->by_contact = pes[static_cast<size_t>(module_idx)]->by_contact;
+            pes[static_cast<size_t>(new_idx)] = std::move(st);
+        }
         // A stateful table's clone holds its own object: the same class, the same values, not shared.
         auto& objects = ctx->graph->module_object;
         if (module_idx < static_cast<int>(objects.size()) && objects[static_cast<size_t>(module_idx)]) {
@@ -1178,6 +1187,7 @@ static void canvas_destroy_module(GP_CanvasContextImpl* ctx, int module_idx) {
     erase_at(ctx->graph->module_stack_loopback);
     erase_at(ctx->graph->module_addressing);
     erase_at(ctx->graph->module_loopback);
+    erase_at(ctx->graph->module_port_empty);
     erase_at(ctx->graph->module_empty_input);
     erase_at(ctx->module_exec_skip_count);
     erase_at(ctx->graph->module_object);
@@ -6171,6 +6181,54 @@ extern "C" int gp_canvas_set_module_loopback_policy(GP_CanvasContext* ctx_, int 
     auto st = std::make_shared<nodus::StackLoopbackState>();
     st->policy = p;
     v[static_cast<size_t>(module_idx)] = std::move(st);   // a running tick keeps the one it started with
+    return 1;
+}
+
+// What a table's Input port `contact` does when its FIFO is empty (port_empty.h): nodus::kPortEmptyTable .. Skip.
+// Setting it starts the table's held packets and counts again; with no port left off the table's own, none is kept.
+extern "C" int gp_canvas_set_module_port_empty(GP_CanvasContext* ctx_, int module_idx, int contact, int setting) {
+    auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!ctx || module_idx < 0 || module_idx >= static_cast<int>(ctx->modules.size()) || contact < 0 ||
+        setting < nodus::kPortEmptyTable || setting > nodus::kPortEmptySkip) return 0;
+    auto& v = ctx->graph->module_port_empty;
+    if (module_idx >= static_cast<int>(v.size())) v.resize(static_cast<size_t>(module_idx) + 1);
+    auto st = std::make_shared<nodus::PortEmptyState>();
+    if (v[static_cast<size_t>(module_idx)]) st->by_contact = v[static_cast<size_t>(module_idx)]->by_contact;
+    if (setting == nodus::kPortEmptyTable) st->by_contact.erase(contact);
+    else st->by_contact[contact] = static_cast<int8_t>(setting);
+    if (st->by_contact.empty()) v[static_cast<size_t>(module_idx)].reset();
+    else v[static_cast<size_t>(module_idx)] = std::move(st);   // a running tick keeps the one it started with
+    return 1;
+}
+
+// The table's ports that have their own empty setting: up to `capacity` contacts and settings; returns how many.
+extern "C" int gp_canvas_list_module_port_empty(GP_CanvasContext* ctx_, int module_idx, int* contacts, int* settings,
+                                                int capacity) {
+    auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!ctx || module_idx < 0 || module_idx >= static_cast<int>(ctx->modules.size())) return -1;
+    const auto& v = ctx->graph->module_port_empty;
+    const nodus::PortEmptyState* st = module_idx < static_cast<int>(v.size()) ? v[static_cast<size_t>(module_idx)].get() : nullptr;
+    if (!st) return 0;
+    std::vector<std::pair<int32_t, int8_t>> sorted(st->by_contact.begin(), st->by_contact.end());
+    std::sort(sorted.begin(), sorted.end());
+    for (int i = 0; i < capacity && i < static_cast<int>(sorted.size()); ++i) {
+        if (contacts) contacts[i] = sorted[static_cast<size_t>(i)].first;
+        if (settings) settings[i] = sorted[static_cast<size_t>(i)].second;
+    }
+    return static_cast<int>(sorted.size());
+}
+
+// The port's empty setting, and with `report` (3 values) the table's counts: holds, skips, waits.
+extern "C" int gp_canvas_get_module_port_empty(GP_CanvasContext* ctx_, int module_idx, int contact, int* setting,
+                                               uint64_t* report) {
+    auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!ctx || module_idx < 0 || module_idx >= static_cast<int>(ctx->modules.size())) return 0;
+    const auto& v = ctx->graph->module_port_empty;
+    const nodus::PortEmptyState* st = module_idx < static_cast<int>(v.size()) ? v[static_cast<size_t>(module_idx)].get() : nullptr;
+    if (setting) *setting = st ? st->of(contact) : nodus::kPortEmptyTable;
+    if (report) {
+        report[0] = st ? st->holds.load() : 0; report[1] = st ? st->skips.load() : 0; report[2] = st ? st->waits.load() : 0;
+    }
     return 1;
 }
 

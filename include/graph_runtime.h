@@ -33,6 +33,7 @@
 
 #include "stack_address.h"
 #include "stack_loopback.h"
+#include "port_empty.h"
 #include "table_object.h"
 #include "thread_manager.h"
 #include "tool_api.h"
@@ -94,6 +95,7 @@ public:
     std::vector<std::shared_ptr<nodus::StackAddressing>> module_addressing;
     // Stack loopback options (stack_loopback.h): null = the plain loopback (the default).
     std::vector<std::shared_ptr<nodus::StackLoopbackState>> module_loopback;
+    std::vector<std::shared_ptr<nodus::PortEmptyState>> module_port_empty;   // per port empty settings (port_empty.h)
     // A table's empty-input policy in a scheduled tick (owner, 2026-12-11): 0 = an Input row whose edge holds no
     // packet reads zero and the table runs (the default), 1 = the table waits: it does not run this tick until every
     // Input row's edge holds a packet. A free table always waits on its inputs.

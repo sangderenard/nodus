@@ -915,16 +915,29 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
         // A table that waits on empty inputs (its empty-input policy) runs only when every Input row's edge holds a
         // packet; otherwise it does not run this tick and its edges keep what they hold. The edge is found as the
         // consuming loop below finds it: the canvas edge into this contact, else the headless port's self-keyed edge.
-        if (mod.empty_input == 1) {
+        // Each Input port waits by its own empty setting (port_empty.h), else by the table's. A port fed by an Output row
+        // of this same table never waits: a row before it fills it within the tick.
+        const auto port_waits = [&](int contact) {
+            const int8_t own = mod.port_empty ? mod.port_empty->of(contact) : nodus::kPortEmptyTable;
+            return own == nodus::kPortEmptyTable ? mod.empty_input == 1 : own == nodus::kPortEmptyWait;
+        };
+        if (mod.empty_input == 1 || mod.port_empty) {
             GP_TableContext* wait_table = req.root_table ? req.root_table : mod.table;
             GP_CanvasContext* wait_canvas = tick_canvas(req);
             for (const auto& meta : io_rows) {
                 if (meta.kind != ModuleRowKind::Input) continue;
                 for (int ai = 0; ai < std::max(1, meta.attachment_count); ++ai) {
                     const int contact_idx = meta.contact_idx + ai;
+                    if (!port_waits(contact_idx)) continue;
                     int edge_idx = -1;
+                    bool self_fed = false;
                     for (const auto& e : req.edges)
-                        if (e.b_module == mod_idx && e.b_contact_idx == contact_idx) { edge_idx = e.edge_idx; break; }
+                        if (e.b_module == mod_idx && e.b_contact_idx == contact_idx) {
+                            edge_idx = e.edge_idx;
+                            self_fed = e.a_module == mod_idx;
+                            break;
+                        }
+                    if (self_fed) continue;
                     if (edge_idx < 0 && wait_table && wait_canvas) {
                         const uint64_t port_key = gp_canvas_get_tool_row_id(wait_canvas, mod_idx, contact_idx);
                         if (port_key != 0ull) gp_table_edge_index_for_key(wait_table, port_key, &edge_idx);
@@ -934,7 +947,10 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                     if (reader_key == 0) reader_key = 0x8000000000000000ull;
                     gp_table_edge_subscribe_ex(wait_table, edge_idx, reader_key, /*start_at_head=*/1);
                     int32_t unread = 0;
-                    if (!gp_table_edge_unread(wait_table, edge_idx, reader_key, &unread) || unread < 1) return;
+                    if (!gp_table_edge_unread(wait_table, edge_idx, reader_key, &unread) || unread < 1) {
+                        if (mod.port_empty) mod.port_empty->waits.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
                 }
             }
         }
@@ -1167,7 +1183,9 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                 for (int ai = 0; ai < attachments; ++ai) {
                     float val = 0.0f;
                     bool typed_input = false;
+                    bool took = false;
                     int contact_idx = meta.contact_idx + ai;
+                    const int8_t empty_setting = mod.port_empty ? mod.port_empty->of(contact_idx) : nodus::kPortEmptyTable;
                     // Find the edge index for this input (mod_idx is the consumer)
                     int edge_idx = -1;
                     uint64_t reader_key = canvas_contact_key(tick_canvas(req), mod_idx, contact_idx);
@@ -1229,8 +1247,19 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                                 static const int32_t tensor_edge_type =
                                     static_cast<int32_t>(ValueTypeRegistry::global().builtin(VT_ABSTRACT_TENSOR));
                                 if (!tensor_waiting || edge_spec.type_id != tensor_edge_type)
-                                    (void)gp_table_edge_consume_into_frame(
-                                        fifo_table, edge_idx, reader_key, module_stack, edge_spec.type_id);
+                                    took = gp_table_edge_consume_into_frame(
+                                        fifo_table, edge_idx, reader_key, module_stack, edge_spec.type_id) != 0;
+                                // A hold port keeps what it took (never a tensor handle: it has one owner).
+                                if (took && empty_setting == nodus::kPortEmptyHold && edge_spec.type_id != tensor_edge_type) {
+                                    const ValueType* info = ValueTypeRegistry::global().get(edge_spec.type_id);
+                                    if (info && info->size > 0) {
+                                        auto& held = mod.port_empty->held[contact_idx];
+                                        held.bytes.resize(info->size);
+                                        if (raw_stack_peek_known_type(*module_stack, held.bytes.data(), edge_spec.type_id,
+                                                                      info->size))
+                                            held.type = edge_spec.type_id;
+                                    }
+                                }
                             } else {
                                 // Legacy pointer-mode marker for EventPayload delivery.
                                 GP_TableRow tbl_row{};
@@ -1275,9 +1304,36 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                                     int32_t written = 0;
                                     if (gp_table_edge_consume(fifo_table, edge_idx, reader_key, sample, static_cast<int32_t>(sizeof(float)), &written) && written > 0) {
                                         val = sample[0];
+                                        took = true;
+                                        if (empty_setting == nodus::kPortEmptyHold) {
+                                            auto& held = mod.port_empty->held[contact_idx];
+                                            held.type = -1;
+                                            held.bytes.assign(reinterpret_cast<const uint8_t*>(&val),
+                                                              reinterpret_cast<const uint8_t*>(&val) + sizeof(float));
+                                        }
                                     }
                                 }
                             }
+                        }
+                    }
+                    // Nothing taken: the port's empty setting (port_empty.h). Zero, wait and the table's own push zero
+                    // on a scalar port and nothing on a typed one, as before; skip pushes nothing; hold its last packet.
+                    if (!took && empty_setting == nodus::kPortEmptySkip) {
+                        mod.port_empty->skips.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    if (!took && empty_setting == nodus::kPortEmptyHold) {
+                        const auto found = mod.port_empty->held.find(contact_idx);
+                        if (found != mod.port_empty->held.end() && !found->second.bytes.empty()) {
+                            mod.port_empty->holds.fetch_add(1, std::memory_order_relaxed);
+                            if (found->second.type < 0) {
+                                std::memcpy(&val, found->second.bytes.data(), sizeof(float));
+                                if (!typed_input) push_value(val);
+                            } else {
+                                raw_stack_push_known_type(*module_stack, found->second.bytes.data(), found->second.type,
+                                                          found->second.bytes.size());
+                            }
+                            continue;
                         }
                     }
                     if (!typed_input) push_value(val);
@@ -2008,6 +2064,9 @@ void ThreadManager::run_scheduled_tick(const TickRequest& req, bool preserve_fre
         // A delayed edge (its declared seed packets) is no precedence edge: the reader takes this tick what the writer
         // wrote a tick or more ago, so a cycle through it breaks there (owner, 2026-12-11).
         if (e.delay_frames > 0) continue;
+        // A table's FIFO to itself (a tap from one of its Output rows to one of its Input rows) is no precedence edge:
+        // its own row order decides it, and it must not make the whole canvas look cyclic.
+        if (e.a_module == e.b_module) continue;
         if (e.a_module >= 0 && e.a_module < N && e.b_module >= 0 && e.b_module < N) {
             succ[e.a_module].push_back(e.b_module);
         }
