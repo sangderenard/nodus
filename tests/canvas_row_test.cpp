@@ -313,6 +313,8 @@ void declared_case(const char* tool_id, const std::filesystem::path& dir) {
     NodusHeadlessGraph* found = nullptr;
     CHECK(nodus_headless_find_place(top, "p|p", &found) == holder_a && found == mid[0]);
     CHECK(nodus_headless_find_place(top, "q|nowhere", &found) < 0);
+    char place[128] = {};
+    CHECK(nodus_headless_place_of(mid[1], holder_b, place, sizeof(place)) > 0 && std::string(place) == "q|q");
     char error[256] = {};
     int32_t kind = -1;
     const std::string pair = "p|p." + std::to_string(row_a) + ":1 > q|q." + std::to_string(row_b) + ":0";

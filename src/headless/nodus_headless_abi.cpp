@@ -3105,6 +3105,29 @@ extern "C" int32_t nodus_headless_find_place(NodusHeadlessGraph* tree, const cha
     return module;
 }
 
+extern "C" int32_t nodus_headless_place_of(NodusHeadlessGraph* g, int32_t module, char* out, int32_t capacity) {
+    if (!g || !g->ctx || module < 0) return -1;
+    const auto label = [](NodusHeadlessGraph* canvas, int32_t m, std::string& text) {
+        GP_CanvasModuleDesc desc{};
+        if (!gp_canvas_get_module_desc(canvas->ctx, m, &desc)) return false;
+        text = desc.label;
+        return true;
+    };
+    std::string place;
+    if (!label(g, module, place)) return -1;
+    for (NodusHeadlessGraph* canvas = g;;) {
+        int32_t holder = -1;
+        NodusHeadlessGraph* parent = nodus_headless_canvas_parent(canvas, &holder, nullptr);
+        if (!parent) break;
+        std::string above;
+        if (!label(parent, holder, above)) return -1;
+        place = above + "|" + place;
+        canvas = parent;
+    }
+    if (out && capacity > 0) std::snprintf(out, static_cast<size_t>(capacity), "%s", place.c_str());
+    return static_cast<int32_t>(place.size());
+}
+
 // One end "<place>.<row>:<port>": its canvas, table and contact.
 static bool cable_end(NodusHeadlessGraph* tree, const std::string& end, bool producer, NodusHeadlessGraph*& canvas,
                       int32_t& module, int32_t& contact, std::string& why) {

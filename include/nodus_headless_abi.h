@@ -788,6 +788,9 @@ NODUS_HEADLESS_API int32_t nodus_headless_lay_cable(NodusHeadlessGraph* tree, co
 // The table at a place (a path as nodus_headless_lay_cable's) and the canvas holding it, or -1.
 NODUS_HEADLESS_API int32_t nodus_headless_find_place(NodusHeadlessGraph* tree, const char* place,
                                                      NodusHeadlessGraph** out_canvas);
+// The place of a table, from its tree's top: the labels of the tables holding each canvas down to it, then its own,
+// '|'-separated (the inverse of nodus_headless_find_place). Returns the length written (without the NUL), or -1.
+NODUS_HEADLESS_API int32_t nodus_headless_place_of(NodusHeadlessGraph* g, int32_t module, char* out, int32_t capacity);
 
 // A cable between two canvases, however they are nested: the output contact (from_module, from_contact) of a table in
 // `from` and the input contact (to_module, to_contact) of a table in `to` share one FIFO. Each canvas holds the edge at
