@@ -349,18 +349,28 @@ void declared_case(const char* tool_id, const std::filesystem::path& dir) {
                                                           sizeof(why));
             if (laid < 0) std::fprintf(stderr, "sized lay_cable: %s\n", why);
             CHECK(laid >= 0 && how == 0);
-            // A stack cable: the stack itself, one table's stack out to the next's stack in. No FIFO, nothing laid.
-            const int32_t above = add_module(top, "stacked_above"), below = add_module(top, "stacked_below");
-            const int32_t edges_before = nodus_headless_get_edge_count(top);
-            CHECK(above >= 0 && below >= 0 &&
-                  nodus_headless_lay_cable(top, "stacked_above.stack:out > stacked_below.stack:in", "medium stack", &how, why,
-                                           sizeof(why)) == 0 && how == 2 && nodus_headless_get_edge_count(top) == edges_before);
-            CHECK(nodus_headless_lay_cable(top, "stacked_above.stack:out > stacked_below.stack:in", "slots 2", &how, why,
-                                           sizeof(why)) < 0);  // a stack is no FIFO
-            CHECK(nodus_headless_lay_cable(top, "stacked_above.stack:in > stacked_below.stack:in", "medium stack", &how, why,
-                                           sizeof(why)) < 0);
-            CHECK(nodus_headless_lay_cable(top, "sized_from.*:out > stacked_below.stack:in", "medium stack", &how, why,
-                                           sizeof(why)) < 0);
+            // A stack cable: one table's Output row to the next's Input row, a lossless FIFO of tensor handles.
+            const int32_t above = add_module(top, "stacked_above"), below = add_module(top, "stacked_below"),
+                          bare = add_module(top, "stacked_bare");
+            const GP_CanvasModuleRowDesc rows[]{{0, 0, 1, 0, nullptr}, {2, 0, 1, 0, nullptr}};
+            CHECK(nodus_headless_set_module_rows(top, above, rows, 2) && nodus_headless_set_module_rows(top, below, rows, 2));
+            const int32_t chained = nodus_headless_lay_cable(top, "stacked_above.stack:out > stacked_below.stack:in",
+                                                             "medium stack", &how, why, sizeof(why));
+            if (chained < 0) std::fprintf(stderr, "stack cable: %s\n", why);
+            GP_CanvasEdgeDesc stack_ends{};
+            NodusCableContract stack_contract{};
+            int32_t stack_type = 0;
+            CHECK(chained >= 0 && how == 0 && nodus_headless_get_edge(top, chained, &stack_ends, &stack_type) &&
+                  stack_ends.a_module == above && stack_ends.a_contact_idx == 1 && stack_ends.b_module == below &&
+                  stack_ends.b_contact_idx == 0 && nodus_headless_get_edge_contract(top, chained, &stack_contract) &&
+                  stack_contract.fifo.token_bytes == 8 && stack_contract.fifo.slots == 4 && stack_contract.fifo.top_k == 0 &&
+                  stack_contract.fifo.type_id == nodus_headless_abstract_tensor_type_id());
+            CHECK(nodus_headless_lay_cable(top, "stacked_above.stack:out > stacked_bare.stack:in", "medium stack", &how,
+                                           why, sizeof(why)) < 0);  // no Input row: no stack in
+            CHECK(nodus_headless_lay_cable(top, "stacked_above.stack:in > stacked_below.stack:in", "medium stack", &how,
+                                           why, sizeof(why)) < 0);
+            CHECK(nodus_headless_lay_cable(top, "stacked_above.stack:out > stacked_below.stack:in",
+                                           "medium stack bytes 16", &how, why, sizeof(why)) < 0);
             CHECK(nodus_headless_lay_cable(top, "stacked_above.stack:side > stacked_below.stack:in", "medium stack", &how,
                                            why, sizeof(why)) < 0);
         }
