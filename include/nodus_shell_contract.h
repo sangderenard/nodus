@@ -1,0 +1,100 @@
+// nodus_shell_contract.h -- what any shell gives a Nodus core: a few canvas ports with fixed names and records.
+//
+// A shell is a bridge to the operating system and nothing else. It never steps the graph, never lays an edge, and
+// never reads or writes a machine. It finds these canvas ports wherever they are declared in the canvas tree (a
+// machine that takes a system service declares the port on its own canvas and draws its own edge to it), publishes
+// what the system reports on the IN ports, and drains the OUT ports to the system. Every name and record here is
+// about the system, not about any one graph: a game, a lab bench and a synthesiser use the same ports.
+//
+// Each port is declared at most once in a tree. A port nobody declared is a service nobody takes: the shell skips it.
+#pragma once
+
+#include "nodus_headless_abi.h"
+
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <vector>
+
+// IN: the input devices once a frame, as the system reports them.
+inline constexpr char nodus_shell_input[] = "shell.input";
+// IN: the window: its drawable size, whether it has focus and is visible, the display's refresh.
+inline constexpr char nodus_shell_display_info[] = "shell.display_info";
+// OUT: frames for the window. The newest one waiting is shown.
+inline constexpr char nodus_shell_display[] = "shell.display";
+// IN: the wall clock, once a frame.
+inline constexpr char nodus_shell_clock[] = "shell.clock";
+// IN: the graphics adapter the shell opened, once.
+inline constexpr char nodus_shell_gpu[] = "shell.gpu";
+// IN: how long the shell's last present and the device's last work took.
+inline constexpr char nodus_shell_timing[] = "shell.timing";
+
+extern "C" {
+
+// One gamepad: present (0/1), sticks -1..1, triggers 0..1, buttons held one bit each (SDL gamepad button order).
+struct NodusShellPad {
+    double present, left_x, left_y, right_x, right_y, left_trigger, right_trigger, buttons;
+};
+// The input devices: keys held one bit per USB HID scancode 0..511; mouse motion since the last record in counts and
+// whether the shell holds the pointer captured; the first two gamepads.
+struct NodusShellInput {
+    std::uint64_t keys[8];
+    double mouse_dx, mouse_dy, mouse_captured;
+    NodusShellPad pads[2];
+};
+
+struct NodusShellDisplayInfo {
+    std::uint32_t width, height;   // drawable pixels
+    std::uint32_t focused, visible;
+    double refresh_hz;             // 0 when unknown
+};
+
+// A frame for the window: a texture of the shell's graphics device, its size, and the frame's own sequence.
+struct NodusShellFrame {
+    std::uint64_t sequence;
+    std::uint32_t texture, width, height, source;
+};
+
+struct NodusShellClock {
+    std::int64_t unix_ns;      // wall time since 1970-01-01 UTC
+    std::uint64_t monotonic_ns;
+};
+
+struct NodusShellGpu {
+    char adapter[120];         // the adapter's name as the system reports it, NUL-terminated
+    std::uint32_t vendor, device;
+};
+
+// Seconds each; -1 when the shell did not measure it.
+struct NodusShellTiming {
+    double present_s, device_s, frame_s, reserved;
+};
+
+}  // extern "C"
+
+namespace nodus::shell {
+
+// Where a contract port is: the canvas declaring it. Null when no canvas of the tree declares it.
+inline NodusHeadlessGraph* find_port(NodusHeadlessGraph* tree, const char* name) {
+    if (!tree) return nullptr;
+    std::vector<NodusHeadlessGraph*> open{tree};
+    char seen[128];
+    while (!open.empty()) {
+        auto* g = open.back();
+        open.pop_back();
+        const int32_t ports = nodus_headless_canvas_port_count(g);
+        for (int32_t i = 0; i < ports; ++i)
+            if (nodus_headless_canvas_port_at(g, i, seen, sizeof(seen), nullptr, nullptr, nullptr) &&
+                std::strcmp(seen, name) == 0)
+                return g;
+        const int32_t modules = nodus_headless_get_module_count(g);
+        for (int32_t m = 0; m < modules; ++m) {
+            const int32_t rows = nodus_headless_get_module_row_count(g, m);
+            for (int32_t r = 0; r < rows; ++r)
+                if (auto* nested = nodus_headless_row_canvas(g, m, r); nested && nested != g) open.push_back(nested);
+        }
+    }
+    return nullptr;
+}
+
+}  // namespace nodus::shell
