@@ -1538,6 +1538,20 @@ void gp_table_edge_free_sparse(void* sparse) {
     delete ptr;
 }
 
+int32_t gp_table_edge_get_modes(GP_TableContext* ctx, int32_t edge_idx, int32_t* out_delta, int32_t* out_sparse,
+                                int32_t* out_accumulate, float* out_threshold, int32_t* out_order) {
+    if (!ctx) return 0;
+    ensure_edge_fifos(ctx);
+    if (edge_idx < 0 || edge_idx >= static_cast<int32_t>(ctx->edge_fifos.size())) return 0;
+    const auto& fifo = ctx->edge_fifos[static_cast<size_t>(edge_idx)];
+    if (out_delta) *out_delta = fifo.delta_mode ? 1 : 0;
+    if (out_sparse) *out_sparse = fifo.delta_sparse_mode ? 1 : 0;
+    if (out_accumulate) *out_accumulate = fifo.delta_sparse_accumulate ? 1 : 0;
+    if (out_threshold) *out_threshold = fifo.delta_sparse_threshold;
+    if (out_order) *out_order = fifo.order_mode;
+    return 1;
+}
+
 int32_t gp_table_edge_set_order_mode(GP_TableContext* ctx, int32_t edge_idx, int32_t order_mode) {
     if (!ctx) return 0;
     ensure_edge_fifos(ctx);

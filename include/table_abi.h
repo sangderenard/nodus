@@ -540,6 +540,9 @@ int32_t gp_table_edge_index_for_key(GP_TableContext* ctx, unsigned long long led
 int32_t gp_table_edge_index_for_pair(GP_TableContext* ctx, unsigned long long a, unsigned long long b, int32_t* out_edge_idx);
 int32_t gp_table_edge_set_delta_mode(GP_TableContext* ctx, int32_t edge_idx, int32_t delta_mode);
 int32_t gp_table_edge_set_order_mode(GP_TableContext* ctx, int32_t edge_idx, int32_t order_mode);
+// An edge's FIFO modes as set: on-change (delta), sparse delta (accumulate, threshold), and order. Any out may be null.
+int32_t gp_table_edge_get_modes(GP_TableContext* ctx, int32_t edge_idx, int32_t* out_delta, int32_t* out_sparse,
+                                int32_t* out_accumulate, float* out_threshold, int32_t* out_order);
 int32_t gp_table_edge_set_delta_sparse_mode(GP_TableContext* ctx,
                                             int32_t edge_idx,
                                             int32_t delta_sparse_mode,

@@ -114,9 +114,10 @@ struct MachineBench {
     struct Medium { std::string placement, field, kind, path; };
     struct Cable {
         std::string from, from_socket, to, to_socket;
-        int32_t slots = 0;   // the edge's packets; 0: the host's `slots`
-        int32_t keep = 0;    // the edge's top_k: 0 lossless with backpressure, k > 0 the newest k (the oldest dropped)
-        std::string medium;  // what carries it (ribbon, bluetooth, wifi, ethernet, ...): a label, an edge either way
+        // The cable's contract (NodusCableContract), as its line names it after the sockets: any of bytes slots keep
+        // type layout dtype backend delay on_change sparse accumulate threshold order plugged medium. What it does not
+        // name (contract.given) is the host's: its FIFO, no delay beyond the input's own, every mode off.
+        NodusCableContract contract{};
     };
     // A place (a `place <id> [<parent>]` line): a canvas held by a row of its parent place's canvas, or of the bench's
     // own graph when it names no parent. A house is a place, a room is a place in it, a shed is a place in a yard.

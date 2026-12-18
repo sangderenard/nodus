@@ -88,6 +88,35 @@ typedef struct NodusHeadlessFifoConfig {
     int32_t backend_type; // GP_MemBackendType; CPU or Vulkan in graph-definition v1
 } NodusHeadlessFifoConfig;
 
+// A cable's contract: every setting of the wire it is, in one record. A canvas edge and a direct wire both have one.
+//   fifo      the FIFO: packet bytes, slots, keep (top_k: 0 lossless with backpressure, k > 0 the newest k), type id,
+//             layout, dtype, backend (CPU or Vulkan; a direct wire is CPU)
+//   delay     packets of silence the edge starts with, so a loop breaks there (a canvas edge; a direct wire has none)
+//   on_change the wire advances only on a packet that differs from the last it took
+//   sparse    sparse delta: only the changed elements travel; accumulate folds them; threshold is the least change
+//   order     the order mode of a float wire (gp_table_edge_set_order_mode)
+//   plugged   1 seated, 0 pulled (a direct wire; a canvas edge is always seated)
+//   medium    what carries it: a label (fiber, ribbon, ethernet, bluetooth...)
+// given: which settings a parsed contract named (NODUS_CABLE_* bits); set and get ignore it.
+enum {
+    NODUS_CABLE_BYTES = 1u << 0, NODUS_CABLE_SLOTS = 1u << 1, NODUS_CABLE_KEEP = 1u << 2, NODUS_CABLE_TYPE = 1u << 3,
+    NODUS_CABLE_LAYOUT = 1u << 4, NODUS_CABLE_DTYPE = 1u << 5, NODUS_CABLE_BACKEND = 1u << 6,
+    NODUS_CABLE_DELAY = 1u << 7, NODUS_CABLE_ON_CHANGE = 1u << 8, NODUS_CABLE_SPARSE = 1u << 9,
+    NODUS_CABLE_ACCUMULATE = 1u << 10, NODUS_CABLE_THRESHOLD = 1u << 11, NODUS_CABLE_ORDER = 1u << 12,
+    NODUS_CABLE_PLUGGED = 1u << 13, NODUS_CABLE_MEDIUM = 1u << 14
+};
+typedef struct NodusCableContract {
+    NodusHeadlessFifoConfig fifo;
+    int32_t delay;
+    int32_t on_change;
+    int32_t sparse, sparse_accumulate;
+    float sparse_threshold;
+    int32_t order;
+    int32_t plugged;
+    char medium[32];
+    uint32_t given;
+} NodusCableContract;
+
 typedef struct NodusHeadlessPublishResult {
     int32_t accepted;
     int32_t dropped;
@@ -531,6 +560,25 @@ NODUS_HEADLESS_API int32_t nodus_headless_wire_plugged(NodusHeadlessGraph* tree,
 // Edge On-Change for a direct wire (as nodus_headless_set_edge_on_change for a canvas edge): an unchanged send does not
 // advance it. 1 on success.
 NODUS_HEADLESS_API int32_t nodus_headless_set_wire_on_change(NodusHeadlessGraph* tree, int32_t wire, int32_t on);
+// A cable's whole contract (NodusCableContract), read from or put on a canvas edge or a direct wire. Putting a contract
+// whose FIFO differs from the wire's makes a fresh FIFO (what was on the old one is lost, as a cable swapped): at a
+// quiescent boundary. A canvas edge refuses plugged 0; a direct wire refuses a delay. 1 on success.
+NODUS_HEADLESS_API int32_t nodus_headless_get_edge_contract(NodusHeadlessGraph* g, int32_t canvas_edge_idx,
+                                                            NodusCableContract* out_contract);
+NODUS_HEADLESS_API int32_t nodus_headless_set_edge_contract(NodusHeadlessGraph* g, int32_t canvas_edge_idx,
+                                                            const NodusCableContract* contract);
+NODUS_HEADLESS_API int32_t nodus_headless_get_wire_contract(NodusHeadlessGraph* tree, int32_t wire,
+                                                            NodusCableContract* out_contract);
+NODUS_HEADLESS_API int32_t nodus_headless_set_wire_contract(NodusHeadlessGraph* tree, int32_t wire,
+                                                            const NodusCableContract* contract);
+// A contract as text, every setting named: "bytes 8 slots 4 keep 0 type 3 layout 2 dtype 16 backend cpu delay 0
+// on_change 0 sparse 0 accumulate 0 threshold 0 order 0 plugged 1 medium fiber". Returns the characters written (without
+// the terminator), or -1 when `capacity` is short.
+NODUS_HEADLESS_API int32_t nodus_cable_contract_format(const NodusCableContract* contract, char* out, int32_t capacity);
+// Read named settings into *contract (the rest stay as they were), marking each in `given`. A name it does not know, a
+// value out of range or keep above slots is refused, with the reason in `error`. 1 on success.
+NODUS_HEADLESS_API int32_t nodus_cable_contract_parse(const char* text, NodusCableContract* contract, char* error,
+                                                      int32_t error_capacity);
 NODUS_HEADLESS_API int32_t nodus_headless_connect_across(NodusHeadlessGraph* from, int32_t from_module,
                                                           int32_t from_contact, NodusHeadlessGraph* to,
                                                           int32_t to_module, int32_t to_contact, const char* name,

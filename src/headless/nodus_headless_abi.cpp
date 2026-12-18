@@ -18,6 +18,8 @@
 #include "canvas_mint.h"
 #include "canvas_hook.h"
 
+#include <climits>
+#include <cmath>
 #include <algorithm>
 #include <cstdio>
 #include <atomic>
@@ -63,6 +65,7 @@ struct EdgeBinding {
     GP_CanvasEdgeDesc desc{};
     int32_t table_edge_idx = -1;
     int32_t configured = 0;
+    std::string medium;   // the cable's contract: what carries it
 };
 
 } // namespace
@@ -111,6 +114,11 @@ struct NodusHeadlessGraph {
         int32_t edge = -1;   // the FIFO in the wire table; a reseated wire gets a fresh one
         uint32_t generation = 0;
         bool plugged = true, on_change = false;
+        // The rest of the cable's contract, put back on a fresh FIFO when the wire is reseated.
+        bool sparse = false, sparse_accumulate = false;
+        float sparse_threshold = 0.0f;
+        int32_t order = 0;
+        std::string medium;
     };
     std::vector<TreeWireEnds> tree_wire_ends;
 };
@@ -1933,7 +1941,10 @@ extern "C" int32_t nodus_headless_set_wire_plugged(NodusHeadlessGraph* tree, int
                                tree_wire_key(ends.to_module, ends.to_contact) | generation) ||
             gp_table_get_edge_count(top->tree_wires) != fresh + 1 ||
             !gp_table_edge_set_tensor_spec(top->tree_wires, fresh, &spec) ||
-            (ends.on_change && !gp_table_edge_set_delta_mode(top->tree_wires, fresh, 1))) return 0;
+            (ends.on_change && !gp_table_edge_set_delta_mode(top->tree_wires, fresh, 1)) ||
+            !gp_table_edge_set_delta_sparse_mode(top->tree_wires, fresh, ends.sparse, ends.sparse_accumulate,
+                                                 ends.sparse_threshold) ||
+            !gp_table_edge_set_order_mode(top->tree_wires, fresh, ends.order)) return 0;
         ends.edge = fresh;
         if (!gp_canvas_add_tree_wire(ends.from->ctx, ends.from_module, ends.from_contact, 1, top->tree_wires, fresh) ||
             !gp_canvas_add_tree_wire(ends.to->ctx, ends.to_module, ends.to_contact, 0, top->tree_wires, fresh)) return 0;
@@ -1942,6 +1953,181 @@ extern "C" int32_t nodus_headless_set_wire_plugged(NodusHeadlessGraph* tree, int
         gp_canvas_remove_tree_wire(ends.to->ctx, top->tree_wires, ends.edge);
     }
     ends.plugged = plugged != 0;
+    return 1;
+}
+
+// ---- Cable contracts ----------------------------------------------------------------------------------------------
+namespace {
+bool same_fifo(const NodusHeadlessFifoConfig& a, const NodusHeadlessFifoConfig& b) {
+    return a.token_bytes == b.token_bytes && a.slots == b.slots && a.top_k == b.top_k && a.type_id == b.type_id &&
+           a.layout == b.layout && a.dtype == b.dtype && a.backend_type == b.backend_type;
+}
+void set_medium(char (&out)[32], const std::string& medium) {
+    std::snprintf(out, sizeof(out), "%s", medium.c_str());
+}
+}
+
+extern "C" int32_t nodus_headless_get_edge_contract(NodusHeadlessGraph* g, int32_t index, NodusCableContract* out) {
+    if (!g || !g->table || !out || index < 0 || static_cast<size_t>(index) >= g->edges.size()) return 0;
+    const auto& edge = g->edges[static_cast<size_t>(index)];
+    NodusCableContract c{};
+    if (!edge.configured || !read_table_edge_config(g->table, edge.table_edge_idx, &c.fifo) ||
+        !nodus_headless_get_edge_delay(g, index, &c.delay) ||
+        !gp_table_edge_get_modes(g->table, edge.table_edge_idx, &c.on_change, &c.sparse, &c.sparse_accumulate,
+                                 &c.sparse_threshold, &c.order)) return 0;
+    c.plugged = 1;
+    set_medium(c.medium, edge.medium);
+    *out = c;
+    return 1;
+}
+
+extern "C" int32_t nodus_headless_set_edge_contract(NodusHeadlessGraph* g, int32_t index, const NodusCableContract* c) {
+    if (!g || !g->table || !c || index < 0 || static_cast<size_t>(index) >= g->edges.size() || c->plugged != 1 ||
+        c->delay < 0 || c->sparse_threshold < 0.0f) return 0;
+    NodusCableContract now{};
+    const bool configured = nodus_headless_get_edge_contract(g, index, &now) != 0;
+    // A different FIFO is a fresh one: configuring rebuilds it, and the modes go on after.
+    if ((!configured || !same_fifo(now.fifo, c->fifo)) && !nodus_headless_configure_edge_fifo(g, index, &c->fifo)) return 0;
+    auto& edge = g->edges[static_cast<size_t>(index)];
+    if (!nodus_headless_set_edge_delay(g, index, c->delay) ||
+        !gp_table_edge_set_delta_mode(g->table, edge.table_edge_idx, c->on_change ? 1 : 0) ||
+        !gp_table_edge_set_delta_sparse_mode(g->table, edge.table_edge_idx, c->sparse ? 1 : 0,
+                                             c->sparse_accumulate ? 1 : 0, c->sparse_threshold) ||
+        !gp_table_edge_set_order_mode(g->table, edge.table_edge_idx, c->order)) return 0;
+    edge.medium.assign(c->medium, strnlen(c->medium, sizeof(c->medium)));
+    return 1;
+}
+
+extern "C" int32_t nodus_headless_get_wire_contract(NodusHeadlessGraph* tree, int32_t wire, NodusCableContract* out) {
+    auto* top = tree_top(tree);
+    if (!out || nodus_headless_wire_plugged(tree, wire) < 0) return 0;
+    const auto& ends = top->tree_wire_ends[static_cast<size_t>(wire)];
+    NodusCableContract c{};
+    if (!read_table_edge_config(top->tree_wires, ends.edge, &c.fifo) ||
+        !gp_table_edge_get_modes(top->tree_wires, ends.edge, &c.on_change, &c.sparse, &c.sparse_accumulate,
+                                 &c.sparse_threshold, &c.order)) return 0;
+    c.delay = 0;
+    c.plugged = ends.plugged ? 1 : 0;
+    set_medium(c.medium, ends.medium);
+    *out = c;
+    return 1;
+}
+
+extern "C" int32_t nodus_headless_set_wire_contract(NodusHeadlessGraph* tree, int32_t wire, const NodusCableContract* c) {
+    auto* top = tree_top(tree);
+    NodusCableContract now{};
+    if (!c || c->delay != 0 || (c->plugged != 0 && c->plugged != 1) || c->sparse_threshold < 0.0f ||
+        !nodus_headless_get_wire_contract(tree, wire, &now)) return 0;
+    auto& ends = top->tree_wire_ends[static_cast<size_t>(wire)];
+    if (!same_fifo(now.fifo, c->fifo)) {
+        const auto& f = c->fifo;
+        if (f.token_bytes <= 0 || f.slots <= 0 || f.top_k < 0 || f.top_k > f.slots || f.backend_type != GP_MEM_BACKEND_CPU)
+            return 0;
+        // A different FIFO is a different cable: pulled, the wire gets a fresh FIFO of the new contract, and is
+        // reseated if it was seated.
+        const bool seated = ends.plugged;
+        if (seated && !nodus_headless_set_wire_plugged(tree, wire, 0)) return 0;
+        GP_TableEdgeTensorSpecTyped spec{};
+        spec.dims[0] = f.token_bytes;
+        spec.dim_count = 1;
+        spec.slots = f.slots;
+        spec.top_k = f.top_k;
+        spec.elem_size = 1;
+        spec.type_id = f.type_id;
+        spec.layout = f.layout;
+        spec.dtype = f.dtype;
+        const int32_t fresh = gp_table_get_edge_count(top->tree_wires);
+        const uint64_t generation = ++ends.generation & 0xFFFFu;
+        if (!gp_table_add_edge(top->tree_wires, tree_wire_key(ends.from_module, ends.from_contact) | generation,
+                               tree_wire_key(ends.to_module, ends.to_contact) | generation) ||
+            gp_table_get_edge_count(top->tree_wires) != fresh + 1 ||
+            !gp_table_edge_set_tensor_spec(top->tree_wires, fresh, &spec)) return 0;
+        ends.edge = fresh;
+        if (seated) {
+            if (!gp_canvas_add_tree_wire(ends.from->ctx, ends.from_module, ends.from_contact, 1, top->tree_wires, fresh) ||
+                !gp_canvas_add_tree_wire(ends.to->ctx, ends.to_module, ends.to_contact, 0, top->tree_wires, fresh)) return 0;
+            ends.plugged = true;
+        }
+    }
+    ends.on_change = c->on_change != 0;
+    ends.sparse = c->sparse != 0;
+    ends.sparse_accumulate = c->sparse != 0 && c->sparse_accumulate != 0;
+    ends.sparse_threshold = c->sparse_threshold;
+    ends.order = c->order;
+    ends.medium.assign(c->medium, strnlen(c->medium, sizeof(c->medium)));
+    if (!gp_table_edge_set_delta_mode(top->tree_wires, ends.edge, ends.on_change ? 1 : 0) ||
+        !gp_table_edge_set_delta_sparse_mode(top->tree_wires, ends.edge, ends.sparse, ends.sparse_accumulate,
+                                             ends.sparse_threshold) ||
+        !gp_table_edge_set_order_mode(top->tree_wires, ends.edge, ends.order)) return 0;
+    return nodus_headless_set_wire_plugged(tree, wire, c->plugged);
+}
+
+extern "C" int32_t nodus_cable_contract_format(const NodusCableContract* c, char* out, int32_t capacity) {
+    if (!c || !out || capacity <= 0) return -1;
+    const int n = std::snprintf(out, static_cast<size_t>(capacity),
+        "bytes %d slots %d keep %d type %d layout %d dtype %d backend %s delay %d on_change %d sparse %d accumulate %d "
+        "threshold %g order %d plugged %d medium %s",
+        c->fifo.token_bytes, c->fifo.slots, c->fifo.top_k, c->fifo.type_id, c->fifo.layout, c->fifo.dtype,
+        c->fifo.backend_type == GP_MEM_BACKEND_VULKAN ? "vulkan" : "cpu", c->delay, c->on_change, c->sparse,
+        c->sparse_accumulate, static_cast<double>(c->sparse_threshold), c->order, c->plugged,
+        c->medium[0] ? c->medium : "-");
+    return n < 0 || n >= capacity ? -1 : n;
+}
+
+extern "C" int32_t nodus_cable_contract_parse(const char* text, NodusCableContract* c, char* error, int32_t error_capacity) {
+    const auto fail = [&](const std::string& why) {
+        if (error && error_capacity > 0) std::snprintf(error, static_cast<size_t>(error_capacity), "%s", why.c_str());
+        return int32_t{0};
+    };
+    if (!text || !c) return fail("no contract");
+    NodusCableContract next = *c;
+    std::istringstream in(text);
+    for (std::string key; in >> key;) {
+        std::string value;
+        if (!(in >> value)) return fail("the setting " + key + " has no value");
+        const auto integer = [&](int32_t low, int32_t high, int32_t& into, uint32_t bit) {
+            char* end = nullptr;
+            const long v = std::strtol(value.c_str(), &end, 10);
+            if (!end || *end || v < low || v > high) return false;
+            into = static_cast<int32_t>(v);
+            next.given |= bit;
+            return true;
+        };
+        bool ok = true;
+        if (key == "bytes") ok = integer(1, INT32_MAX, next.fifo.token_bytes, NODUS_CABLE_BYTES);
+        else if (key == "slots") ok = integer(1, INT32_MAX, next.fifo.slots, NODUS_CABLE_SLOTS);
+        else if (key == "keep") ok = integer(0, INT32_MAX, next.fifo.top_k, NODUS_CABLE_KEEP);
+        else if (key == "type") ok = integer(-1, INT32_MAX, next.fifo.type_id, NODUS_CABLE_TYPE);
+        else if (key == "layout") ok = integer(0, INT32_MAX, next.fifo.layout, NODUS_CABLE_LAYOUT);
+        else if (key == "dtype") ok = integer(0, INT32_MAX, next.fifo.dtype, NODUS_CABLE_DTYPE);
+        else if (key == "backend") {
+            if (value == "cpu") next.fifo.backend_type = GP_MEM_BACKEND_CPU;
+            else if (value == "vulkan") next.fifo.backend_type = GP_MEM_BACKEND_VULKAN;
+            else ok = false;
+            next.given |= NODUS_CABLE_BACKEND;
+        }
+        else if (key == "delay") ok = integer(0, INT32_MAX, next.delay, NODUS_CABLE_DELAY);
+        else if (key == "on_change") ok = integer(0, 1, next.on_change, NODUS_CABLE_ON_CHANGE);
+        else if (key == "sparse") ok = integer(0, 1, next.sparse, NODUS_CABLE_SPARSE);
+        else if (key == "accumulate") ok = integer(0, 1, next.sparse_accumulate, NODUS_CABLE_ACCUMULATE);
+        else if (key == "order") ok = integer(INT32_MIN, INT32_MAX, next.order, NODUS_CABLE_ORDER);
+        else if (key == "plugged") ok = integer(0, 1, next.plugged, NODUS_CABLE_PLUGGED);
+        else if (key == "threshold") {
+            char* end = nullptr;
+            const float v = std::strtof(value.c_str(), &end);
+            ok = end && !*end && v >= 0.0f && std::isfinite(v);
+            if (ok) next.sparse_threshold = v;
+            next.given |= NODUS_CABLE_THRESHOLD;
+        } else if (key == "medium") {
+            ok = value.size() < sizeof(next.medium);
+            if (ok) set_medium(next.medium, value == "-" ? std::string() : value);
+            next.given |= NODUS_CABLE_MEDIUM;
+        } else return fail("a cable contract has no setting " + key);
+        if (!ok) return fail("the setting " + key + " cannot be " + value);
+    }
+    if (next.fifo.top_k > next.fifo.slots && (next.given & (NODUS_CABLE_KEEP | NODUS_CABLE_SLOTS)))
+        return fail("keep above slots");
+    *c = next;
     return 1;
 }
 

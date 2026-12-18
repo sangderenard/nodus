@@ -7,6 +7,7 @@
 #include "turing_product_adopter.h"
 #include "value_types.h"
 
+#include <cstring>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -361,6 +362,25 @@ int32_t add_socketed_machine_table(NodusHeadlessGraph* graph, const MachineTable
     return add_socket(graph,table,label,false,error);
 }
 
+// A cable's FIFO: the host's, with what the cable's contract names in place of it.
+static NodusHeadlessFifoConfig cable_fifo_of(const MachineBench::Cable& c, NodusHeadlessFifoConfig fifo) {
+    const auto& k = c.contract;
+    if (k.given & NODUS_CABLE_BYTES) fifo.token_bytes = k.fifo.token_bytes;
+    if (k.given & NODUS_CABLE_SLOTS) fifo.slots = k.fifo.slots;
+    fifo.top_k = (k.given & NODUS_CABLE_KEEP) ? k.fifo.top_k : 0;
+    if (k.given & NODUS_CABLE_TYPE) fifo.type_id = k.fifo.type_id;
+    if (k.given & NODUS_CABLE_LAYOUT) fifo.layout = k.fifo.layout;
+    if (k.given & NODUS_CABLE_DTYPE) fifo.dtype = k.fifo.dtype;
+    if (k.given & NODUS_CABLE_BACKEND) fifo.backend_type = k.fifo.backend_type;
+    return fifo;
+}
+// A cable's modes: what its contract names; a cable between places carries its FIFO only.
+static bool cable_has_modes(const MachineBench::Cable& c) {
+    return (c.contract.given & (NODUS_CABLE_ON_CHANGE | NODUS_CABLE_SPARSE | NODUS_CABLE_ACCUMULATE | NODUS_CABLE_THRESHOLD |
+                                NODUS_CABLE_ORDER)) != 0 ||
+           ((c.contract.given & NODUS_CABLE_PLUGGED) && !c.contract.plugged);
+}
+
 int32_t add_cabled_machine_socket(NodusHeadlessGraph* graph, const MachineTable& table,
                                   const std::string& label, std::string* error) {
     return add_socket(graph,table,label,true,error);
@@ -534,17 +554,13 @@ bool read_machine_bench(const std::string& path, MachineBench& b, std::string* e
         } else if (key == "cable") {
             MachineBench::Cable c;
             if (!(s >> c.from >> c.from_socket >> c.to >> c.to_socket)) return refuse(error, path + ": " + line);
-            // [slots <n> keep <k>]: the cable's edge contract; [medium <word>]: what carries it
-            for (std::string word; s >> word;) {
-                if (word == "medium") {
-                    if (!(s >> c.medium)) return refuse(error, path + ": " + line);
-                    continue;
-                }
-                int32_t v = -1;
-                if (!(s >> v) || v < 0 || (word != "slots" && word != "keep")) return refuse(error, path + ": " + line);
-                (word == "slots" ? c.slots : c.keep) = v;
-            }
-            if (c.keep > 0 && c.slots > 0 && c.keep > c.slots) return refuse(error, path + ": keep above slots: " + line);
+            // The rest of the line is the cable's contract.
+            std::string rest;
+            std::getline(s, rest);
+            c.contract.plugged = 1;
+            char why[160] = {};
+            if (!nodus_cable_contract_parse(rest.c_str(), &c.contract, why, sizeof(why)))
+                return refuse(error, path + ": " + why + ": " + line);
             b.cables.push_back(std::move(c));
         } else if (key == "place") {
             MachineBench::Place p;
@@ -650,16 +666,31 @@ bool add_machine_bench(NodusHeadlessGraph* graph, const MachineBench& bench, int
                                      "/" + c.to_socket);
         GP_CanvasEdgeDesc d{out.module.at(c.from), ac, out.module.at(c.to), bc};
         const int32_t e = nodus_headless_add_edge(graph, &d, 0);
-        NodusHeadlessFifoConfig cable_fifo = fifo;
-        if (c.slots > 0) cable_fifo.slots = c.slots;
-        cable_fifo.top_k = c.keep;
+        const NodusHeadlessFifoConfig cable_fifo = cable_fifo_of(c, fifo);
         if (cable_fifo.top_k > cable_fifo.slots)
             return refuse(error, "the cable " + c.from + "/" + c.from_socket + " > " + c.to + ": keep above its slots");
         if (e < 0 || !nodus_headless_configure_edge_fifo(graph, e, &cable_fifo))
             return refuse(error, "the cable " + c.from + "/" + c.from_socket + " > " + c.to + "/" + c.to_socket);
+        if (c.contract.given & NODUS_CABLE_PLUGGED && !c.contract.plugged)
+            return refuse(error, "the cable " + c.from + " > " + c.to + ": a cable in one place is always seated");
+        {
+            NodusCableContract put{};
+            put.fifo = cable_fifo;
+            put.plugged = 1;
+            put.on_change = c.contract.on_change;
+            put.sparse = c.contract.sparse;
+            put.sparse_accumulate = c.contract.sparse_accumulate;
+            put.sparse_threshold = c.contract.sparse_threshold;
+            put.order = c.contract.order;
+            std::memcpy(put.medium, c.contract.medium, sizeof(put.medium));
+            if (!nodus_headless_set_edge_contract(graph, e, &put))
+                return refuse(error, "the cable " + c.from + "/" + c.from_socket + " > " + c.to + ": its contract");
+        }
         fed[{c.to, c.to_socket}] = true;
         leaves[{c.from, c.from_socket}] = true;
-        const auto late = b->delayed.find(c.to_socket);
+        auto late = b->delayed.find(c.to_socket);
+        if (c.contract.given & NODUS_CABLE_DELAY)
+            return refuse(error, "the cable " + c.from + " > " + c.to + ": its delay is its input's (the kind's `delayed`)");
         // The cable is declared delayed: a scheduled tick orders the tables without it, so its loop breaks here.
         if (late != b->delayed.end() && late->second > 0 && !nodus_headless_set_edge_delay(graph, e, late->second))
             return refuse(error, "the delayed cable " + c.from + "/" + c.from_socket + " > " + c.to + ": its delay");
@@ -812,13 +843,13 @@ static bool add_placed_bench(NodusHeadlessGraph* graph, const MachineBench& benc
         if (ac < static_cast<int32_t>(a->inputs.size()) || bc < 0 || bc >= static_cast<int32_t>(b->inputs.size()))
             return refuse(error, "a cable not from an output to an input: " + c.from + "/" + c.from_socket + " > " + c.to +
                                      "/" + c.to_socket);
-        NodusHeadlessFifoConfig fifo = tensor;
-        if (c.slots > 0) fifo.slots = c.slots;
-        fifo.top_k = c.keep;
+        const NodusHeadlessFifoConfig fifo = cable_fifo_of(c, tensor);
         if (fifo.top_k > fifo.slots) return refuse(error, "the cable " + c.from + " > " + c.to + ": keep above its slots");
+        if (cable_has_modes(c) || (c.contract.given & NODUS_CABLE_DELAY))
+            return refuse(error, "the cable " + c.from + " > " + c.to + ": a cable between places carries its FIFO only");
         const auto late = b->delayed.find(c.to_socket);
         const std::string what = c.from + "/" + c.from_socket + " > " + c.to + "/" + c.to_socket +
-                                 (c.medium.empty() ? "" : " (" + c.medium + ")");
+                                 (c.contract.medium[0] ? " (" + std::string(c.contract.medium) + ")" : "");
         if (!route({place_of(c.from), out.module.at(c.from), ac}, {place_of(c.to), out.module.at(c.to), bc}, fifo,
                    late == b->delayed.end() ? 0 : late->second, b->frame, "w" + std::to_string(wire++), what))
             return false;

@@ -361,6 +361,33 @@ void across_case(const char* tool_id, const std::filesystem::path& dir) {
     const float after = pass_one(14.0f);
     CHECK(after == 13.0f || after == 14.0f);
     std::printf("unplugged: nothing arrived; plugged back: %g arrived\n", after);
+    // The wire's contract: read as made, put back changed (a fresh FIFO of 8 slots, on-change, its medium), read again.
+    NodusCableContract made{};
+    CHECK(nodus_headless_get_wire_contract(top, wire, &made) && made.fifo.slots == fifo.slots &&
+          made.fifo.token_bytes == fifo.token_bytes && made.plugged == 1 && made.delay == 0 && made.on_change == 0);
+    NodusCableContract changed = made;
+    char contract_error[128] = {};
+    CHECK(nodus_cable_contract_parse("slots 8 on_change 1 medium fiber", &changed, contract_error, sizeof(contract_error)) &&
+          changed.fifo.slots == 8 && changed.on_change == 1 &&
+          changed.given == (NODUS_CABLE_SLOTS | NODUS_CABLE_ON_CHANGE | NODUS_CABLE_MEDIUM));
+    CHECK(!nodus_cable_contract_parse("slots 2 keep 3", &made, contract_error, sizeof(contract_error)));
+    CHECK(!nodus_cable_contract_parse("gauge 4", &made, contract_error, sizeof(contract_error)));
+    CHECK(nodus_headless_set_wire_contract(mid[1], wire, &changed));
+    NodusCableContract read{};
+    CHECK(nodus_headless_get_wire_contract(a, wire, &read) && read.fifo.slots == 8 && read.on_change == 1 &&
+          read.plugged == 1 && std::string(read.medium) == "fiber");
+    const float through = pass_one(15.0f);
+    CHECK(through == 15.0f);
+    char text[256] = {};
+    CHECK(nodus_cable_contract_format(&read, text, sizeof(text)) > 0);
+    NodusCableContract again{};
+    CHECK(nodus_cable_contract_parse(text, &again, contract_error, sizeof(contract_error)) &&
+          again.fifo.slots == read.fifo.slots && again.fifo.token_bytes == read.fifo.token_bytes &&
+          again.on_change == read.on_change && std::string(again.medium) == "fiber");
+    NodusCableContract delayed = read;
+    delayed.delay = 1;
+    CHECK(!nodus_headless_set_wire_contract(top, wire, &delayed));
+    std::printf("contract: %s; carried %g after the change\n", text, through);
     nodus_headless_destroy(top);
 }
 
