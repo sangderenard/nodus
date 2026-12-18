@@ -103,6 +103,8 @@ struct NodusHeadlessGraph {
     std::atomic<bool> clock_running{false};
     std::atomic<uint64_t> clock_ticks{0};
 
+    // Its tables' identities (nodus_headless_set_module_identity): the name each table answers to, unique in its tree.
+    std::unordered_map<int32_t, std::string> module_identity;
     // Its place in the tree: the canvas holding it and the holder row (set by nodus_headless_row_canvas). Null: top.
     NodusHeadlessGraph* parent = nullptr;
     int32_t parent_module = -1, parent_row = -1;
@@ -3076,9 +3078,45 @@ static void canvases_of(NodusHeadlessGraph* g, std::vector<NodusHeadlessGraph*>&
     }
 }
 
+extern "C" int32_t nodus_headless_set_module_identity(NodusHeadlessGraph* g, int32_t module, const char* identity) {
+    if (!g || !g->ctx || !identity || !*identity || module < 0 || module >= gp_canvas_get_module_count(g->ctx)) return 0;
+    const std::string id = identity;
+    if (id.find_first_of("|>:@") != std::string::npos) return 0;
+    for (const auto& [other, name] : g->module_identity)
+        if (other != module && name == id) return 0;
+    g->module_identity[module] = id;
+    return 1;
+}
+
+extern "C" int32_t nodus_headless_module_identity(NodusHeadlessGraph* g, int32_t module, char* out, int32_t capacity) {
+    if (!g) return -1;
+    const auto found = g->module_identity.find(module);
+    if (found == g->module_identity.end()) return -1;
+    if (out && capacity > 0) std::snprintf(out, static_cast<size_t>(capacity), "%s", found->second.c_str());
+    return static_cast<int32_t>(found->second.size());
+}
+
+// The one table of the tree with this identity, or -1 (none, or two: the tree then has no single place by it).
+static int32_t identified(NodusHeadlessGraph* tree, const std::string& id, NodusHeadlessGraph** out_canvas) {
+    std::vector<NodusHeadlessGraph*> all;
+    canvases_of(tree, all);
+    NodusHeadlessGraph* at = nullptr;
+    int32_t module = -1;
+    for (auto* canvas : all)
+        for (const auto& [m, name] : canvas->module_identity) {
+            if (name != id) continue;
+            if (at) return -1;
+            at = canvas;
+            module = m;
+        }
+    if (out_canvas) *out_canvas = at;
+    return module;
+}
+
 extern "C" int32_t nodus_headless_find_place(NodusHeadlessGraph* tree, const char* place, NodusHeadlessGraph** out_canvas) {
     if (out_canvas) *out_canvas = nullptr;
     if (!tree || !tree->ctx || !place || !*place) return -1;
+    if (place[0] == '@') return identified(tree, place + 1, out_canvas);
     std::string path = place;
     auto bar = path.find('|');
     std::string segment = path.substr(0, bar);
@@ -3110,6 +3148,11 @@ extern "C" int32_t nodus_headless_find_place(NodusHeadlessGraph* tree, const cha
 
 extern "C" int32_t nodus_headless_place_of(NodusHeadlessGraph* g, int32_t module, char* out, int32_t capacity) {
     if (!g || !g->ctx || module < 0) return -1;
+    if (const auto found = g->module_identity.find(module); found != g->module_identity.end()) {
+        const std::string place = "@" + found->second;
+        if (out && capacity > 0) std::snprintf(out, static_cast<size_t>(capacity), "%s", place.c_str());
+        return static_cast<int32_t>(place.size());
+    }
     const auto label = [](NodusHeadlessGraph* canvas, int32_t m, std::string& text) {
         GP_CanvasModuleDesc desc{};
         if (!gp_canvas_get_module_desc(canvas->ctx, m, &desc)) return false;

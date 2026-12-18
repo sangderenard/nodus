@@ -786,11 +786,18 @@ NODUS_HEADLESS_API int32_t nodus_mesh_operator(int32_t argc, const char* const* 
 // edge and 1 for a wire; -1 with the reason in `error`.
 NODUS_HEADLESS_API int32_t nodus_headless_lay_cable(NodusHeadlessGraph* tree, const char* pair, const char* contract,
                                                     int32_t* out_kind, char* error, int32_t error_capacity);
-// The table at a place (a path as nodus_headless_lay_cable's) and the canvas holding it, or -1.
+// A table's identity: the name it answers to, unique in its tree (no two tables of one canvas share one; a place by an
+// identity two canvases' tables share finds none). Cables name it as the place "@<identity>", so tables of one label (the
+// chairs around a table) are each their own place. Without '|', '>', ':' or '@'. Returns 1, or 0 when refused.
+NODUS_HEADLESS_API int32_t nodus_headless_set_module_identity(NodusHeadlessGraph* g, int32_t module, const char* identity);
+// A table's identity, written to `out`; returns its length, or -1 when it has none.
+NODUS_HEADLESS_API int32_t nodus_headless_module_identity(NodusHeadlessGraph* g, int32_t module, char* out,
+                                                          int32_t capacity);
+// The table at a place (a path as nodus_headless_lay_cable's, or "@<identity>") and the canvas holding it, or -1.
 NODUS_HEADLESS_API int32_t nodus_headless_find_place(NodusHeadlessGraph* tree, const char* place,
                                                      NodusHeadlessGraph** out_canvas);
-// The place of a table, from its tree's top: the labels of the tables holding each canvas down to it, then its own,
-// '|'-separated (the inverse of nodus_headless_find_place). Returns the length written (without the NUL), or -1.
+// The place of a table: "@<identity>" when it has one, else, from its tree's top, the labels of the tables holding each
+// canvas down to it, then its own, '|'-separated (the inverse of nodus_headless_find_place). Returns the length written (without the NUL), or -1.
 NODUS_HEADLESS_API int32_t nodus_headless_place_of(NodusHeadlessGraph* g, int32_t module, char* out, int32_t capacity);
 
 // A cable between two canvases, however they are nested: the output contact (from_module, from_contact) of a table in

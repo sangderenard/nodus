@@ -315,6 +315,22 @@ void declared_case(const char* tool_id, const std::filesystem::path& dir) {
     CHECK(nodus_headless_find_place(top, "q|nowhere", &found) < 0);
     char place[128] = {};
     CHECK(nodus_headless_place_of(mid[1], holder_b, place, sizeof(place)) > 0 && std::string(place) == "q|q");
+    // Identities: two tables of one label (the chairs around a table) are each their own place by identity.
+    {
+        const int32_t chair_a = add_module(top, "chair"), chair_b = add_module(top, "chair");
+        CHECK(nodus_headless_find_place(top, "chair", &found) < 0);
+        CHECK(nodus_headless_set_module_identity(top, chair_a, "office/chair_1"));
+        CHECK(nodus_headless_set_module_identity(top, chair_b, "office/chair_2"));
+        CHECK(!nodus_headless_set_module_identity(top, chair_b, "office/chair_1"));
+        CHECK(!nodus_headless_set_module_identity(top, chair_b, "bad|name"));
+        CHECK(nodus_headless_find_place(top, "@office/chair_2", &found) == chair_b && found == top);
+        CHECK(nodus_headless_place_of(top, chair_a, place, sizeof(place)) > 0 && std::string(place) == "@office/chair_1");
+        // An identity shared by tables of two canvases names no single place.
+        CHECK(nodus_headless_set_module_identity(mid[0], holder_a, "office/chair_1"));
+        CHECK(nodus_headless_find_place(top, "@office/chair_1", &found) < 0);
+        CHECK(nodus_headless_set_module_identity(mid[0], holder_a, "p/holder"));
+        CHECK(nodus_headless_find_place(top, "@p/holder", &found) == holder_a && found == mid[0]);
+    }
     char error[256] = {};
     int32_t kind = -1;
     // The rows' own port names, row by number on one end and found by name (*) on the other.
