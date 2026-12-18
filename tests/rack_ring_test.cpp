@@ -95,7 +95,7 @@ std::vector<uint32_t> values_of(uint64_t packed) {
     return out;
 }
 
-void cases() {
+void cases(const fs::path& work_dir) {
     NodusHeadlessGraph* room = nodus_headless_create();
     nodus_headless_set_scheduler_mode(room, 1);
     CHECK(nodus_headless_add_rack(room, "bad", 2, "no.such.row", row_id.c_str(), pack_id.c_str()) == -1);
@@ -198,7 +198,42 @@ void cases() {
     }
     CHECK(found);
     if (found) std::printf("ok   a cable on a moved machine's port is re-laid at its new row, contract kept\n");
+
+    // A rack's save is the canvas's save: saved and loaded into a fresh canvas, it is the same rack -- its machines
+    // in their order, their boards, its ring -- and the stack runs through it as before.
+    const std::string file = (fs::path(work_dir) / "rack_room.canvas").string();
+    CHECK(nodus_headless_save_file(room, file.c_str()));
     nodus_headless_destroy(room);
+    NodusHeadlessGraph* again = nodus_headless_create();
+    nodus_headless_set_scheduler_mode(again, 1);
+    CHECK(nodus_headless_load_file(again, file.c_str()));
+    int loaded = -1;
+    for (int m = 0; m < nodus_headless_get_module_count(again); ++m) {
+        GP_CanvasModuleDesc d{};
+        if (nodus_headless_get_module_desc(again, m, &d) && std::string(d.label) == "rack") loaded = m;
+    }
+    CHECK(loaded >= 0 && nodus_headless_get_module_row_count(again, loaded) == 7);
+    CHECK(nodus_headless_declare_input_port_ex(again, "ri", loaded, 0, &fifo));
+    CHECK(nodus_headless_declare_output_port_ex(again, "ro", loaded, 1, &fifo, 1));
+    got.clear();
+    for (uint32_t v : {50u, 60u}) {
+        const uint64_t t = packed_of(v);
+        CHECK(nodus_headless_push_token(again, "ri", &t, sizeof(t)));
+        nodus_headless_step(again, kDt);
+        uint64_t out = 0;
+        size_t w = 0;
+        if (nodus_headless_pull_token(again, "ro", &out, sizeof(out), &w) && w == sizeof(out) && out) {
+            const auto values = values_of(out);
+            got.insert(got.end(), values.begin(), values.end());
+        }
+    }
+    if (got != std::vector<uint32_t>{52, 62}) {
+        std::printf("FAIL after save and load:");
+        for (auto v : got) std::printf(" %u", v);
+        std::printf(" (want 52 62)\n");
+        ++failures;
+    } else std::printf("ok   a rack saved and loaded is the same rack: 52 62\n");
+    nodus_headless_destroy(again);
 }
 }  // namespace
 
@@ -215,7 +250,7 @@ int main(int argc, char** argv) {
         std::printf("FAIL a row did not build\n");
         return 1;
     }
-    cases();
+    cases(work);
     std::printf("%d failures\n", failures);
     return failures ? 1 : 0;
 }
