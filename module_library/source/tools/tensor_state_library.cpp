@@ -397,8 +397,12 @@ void TensorStateLibraryTool::configure_worker_ports(std::vector<std::uint64_t> t
     worker_targets_=std::move(targets);
     worker_ports_.clear();
     for(const auto target:worker_targets_)
-        worker_ports_.push_back(target==kCpuTarget ? "cpu_work" : "gpu_"+std::to_string(target-1)+"_work");
+        worker_ports_.push_back(target==kCpuTarget ? "cpu_0_work" : "gpu_"+std::to_string(target-1)+"_work");
     next_worker_=0;
+}
+
+void TensorStateLibraryTool::configure_order_ports(std::vector<std::string> names) {
+    order_ports_=std::move(names);
 }
 
 std::string TensorStateLibraryTool::device_name(std::size_t device) const {
@@ -509,32 +513,47 @@ bool TensorStateLibraryTool::cycle_step(ToolStackContext& context) {
         if(d.rank==2&&d.shape[1]==kSlotWords&&d.shape[0])return 2;
         return 3;
     };
+    // What a handle carries: 1 work packet, 2 batch, 5 request packet, 3 anything else.
+    auto kind_of=[&](std::uint64_t handle)->int{
+        NodusTensorDesc d{};
+        if(!handle||nodus_tensor_describe(handle,&d)!=NODUS_OK)return 3;
+        if(d.dtype==NODUS_DTYPE_U8&&d.rank==1&&d.shape[0]>=kRequestWords*sizeof(std::uint64_t))return 5;
+        if(d.dtype!=NODUS_DTYPE_U64)return 3;
+        if(d.rank==1&&(d.shape[0]==6||d.shape[0]==7))return 1;
+        if(d.rank==2&&d.shape[1]==kSlotWords&&d.shape[0])return 2;
+        return 3;
+    };
     std::uint64_t id=0;
     int kind=top(id);
     std::lock_guard<std::mutex> lock(cycle_mutex_);
-    if(kind==3)return false;
-    if(kind==0&&work_queue_.empty()&&batches_.empty()&&outstanding_.empty()&&settled_.empty())return false;
-    while(kind==1||kind==2||kind==4||kind==5){
-        if(kind==4){
-            ValueTypeId tid=kInvalidValueTypeId;
-            const ValueType* vt=raw_stack_peek_type(stack,tid)?ValueTypeRegistry::global().get(tid):nullptr;
-            std::uint64_t scratch=0;
-            if(!vt||!raw_stack_pop_known_type(stack,&scratch,tid,vt->size,true))break;
-            kind=top(id);
-            continue;
+    // The order ports, in port order, before the stack: what arrives on them is taken as from the Input row.
+    std::deque<std::pair<int,std::uint64_t>> ordered;
+    if(context.row_ports&&context.row_ports->consume)
+        for(std::size_t i=0;i<order_ports_.size();++i){
+            const auto port=static_cast<int32_t>(settled_pin()+1+i);
+            for(std::uint64_t handle=0;;handle=0){
+                std::size_t written=0;
+                if(!context.row_ports->consume(context.row_ports->host,port,&handle,sizeof(handle),&written)||
+                   written!=sizeof(handle))break;
+                const int k=kind_of(handle);
+                if(k==3){if(handle)nodus_tensor_destroy(handle);continue;}  // a port carries packets and batches only
+                ordered.emplace_back(k,handle);
+            }
         }
-        nodus::tensors::AbstractTensorHandle h{};
-        if(!raw_stack_pop_abstract_tensor(stack,h))break;
-        if(kind==5){
+    if(kind==3&&ordered.empty())return false;
+    if(kind==0&&ordered.empty()&&work_queue_.empty()&&batches_.empty()&&outstanding_.empty()&&settled_.empty())
+        return false;
+    auto absorb_locked=[&](int k,std::uint64_t token){
+        if(k==5){
             NodusTensorDesc pd{};
             std::array<std::uint64_t,kRequestWords> request{};
             std::vector<std::uint8_t> bytes;
-            if(nodus_tensor_describe(h.id,&pd)==NODUS_OK){
+            if(nodus_tensor_describe(token,&pd)==NODUS_OK){
                 bytes.resize(static_cast<std::size_t>(pd.shape[0]));
-                if(nodus_tensor_read(h.id,0,bytes.data(),bytes.size())!=static_cast<std::int64_t>(bytes.size()))
+                if(nodus_tensor_read(token,0,bytes.data(),bytes.size())!=static_cast<std::int64_t>(bytes.size()))
                     bytes.clear();
             }
-            nodus_tensor_destroy(h.id);
+            nodus_tensor_destroy(token);
             Result result=Result::Invalid;
             if(!bytes.empty()){
                 std::memcpy(request.data(),bytes.data(),sizeof(request));
@@ -549,22 +568,50 @@ bool TensorStateLibraryTool::cycle_step(ToolStackContext& context) {
                 if(payload)nodus_tensor_destroy(payload);
             }
             settled_.push_back({request[1],request[3],0,static_cast<std::uint64_t>(result)});
-            kind=top(id);
-            continue;
+            return;
         }
-        if(kind==1){
+        if(k==1){
             WorkPacket packet{};  // a U64[6] packet leaves the program word 0
             NodusTensorDesc pd{};
-            const auto bytes=nodus_tensor_describe(h.id,&pd)==NODUS_OK?
+            const auto bytes=nodus_tensor_describe(token,&pd)==NODUS_OK?
                 static_cast<std::int64_t>(pd.shape[0]*sizeof(std::uint64_t)):0;
-            if(bytes&&nodus_tensor_read(h.id,0,packet.data(),bytes)==bytes&&
+            if(bytes&&nodus_tensor_read(token,0,packet.data(),bytes)==bytes&&
                packet[0]&&packet[2]&&packet[3]&&
                (packet[5]==kCpuTarget ? packet[4]==0 : packet[5]<=device_count())&&
                (!packet[5]||worker_targets_.empty()||
                 std::find(worker_targets_.begin(),worker_targets_.end(),packet[5])!=worker_targets_.end()))
                 work_queue_.push_back(packet);
-            nodus_tensor_destroy(h.id);  // the packet is read into the queue; the library keeps nothing else of it
-        }else batches_.push_back(h.id);
+            nodus_tensor_destroy(token);  // the packet is read into the queue; the library keeps nothing else of it
+        }else batches_.push_back(token);
+    };
+    // Ported orders first, then the stack's.
+    auto next=[&](nodus::tensors::AbstractTensorHandle& h)->int{
+        if(!ordered.empty()){
+            const auto [k,token]=ordered.front();
+            ordered.pop_front();
+            h={token};
+            return k;
+        }
+        return 0;
+    };
+    for(nodus::tensors::AbstractTensorHandle h{};;){
+        const int k=next(h);
+        if(!k)break;
+        absorb_locked(k,h.id);
+    }
+    if(kind==3)kind=0;  // an ordinary request waits on the stack for execute_stack
+    while(kind==1||kind==2||kind==4||kind==5){
+        if(kind==4){
+            ValueTypeId tid=kInvalidValueTypeId;
+            const ValueType* vt=raw_stack_peek_type(stack,tid)?ValueTypeRegistry::global().get(tid):nullptr;
+            std::uint64_t scratch=0;
+            if(!vt||!raw_stack_pop_known_type(stack,&scratch,tid,vt->size,true))break;
+            kind=top(id);
+            continue;
+        }
+        nodus::tensors::AbstractTensorHandle h{};
+        if(!raw_stack_pop_abstract_tensor(stack,h))break;
+        absorb_locked(kind,h.id);
         kind=top(id);
     }
     // Work waits and no batch is in hand: borrow an empty one from the mint.

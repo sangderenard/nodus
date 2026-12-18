@@ -21,6 +21,7 @@ constexpr std::uint64_t kCard = 31, kAddress = 4001;
 struct Pins {
     std::deque<Library::Settled> settled;
     int32_t settled_pin{};
+    std::array<std::deque<std::uint64_t>, 64> waiting;  // what each order port has to give
 };
 int32_t publish(void* host, int32_t pin, const void* data, std::size_t bytes) {
     auto& pins = *static_cast<Pins*>(host);
@@ -30,7 +31,15 @@ int32_t publish(void* host, int32_t pin, const void* data, std::size_t bytes) {
     pins.settled.push_back(value);
     return true;
 }
-int32_t consume(void*, int32_t, void*, std::size_t, std::size_t*) { return 0; }
+int32_t consume(void* host, int32_t pin, void* data, std::size_t capacity, std::size_t* written) {
+    auto& pins = *static_cast<Pins*>(host);
+    if (pin < 0 || pin >= static_cast<int32_t>(pins.waiting.size()) || pins.waiting[pin].empty() ||
+        capacity < sizeof(std::uint64_t)) return 0;
+    std::memcpy(data, &pins.waiting[pin].front(), sizeof(std::uint64_t));
+    pins.waiting[pin].pop_front();
+    *written = sizeof(std::uint64_t);
+    return 1;
+}
 int32_t can_publish(void*, int32_t, int32_t) { return 1; }
 
 std::uint64_t packet(std::uint64_t op, std::uint64_t address, const std::vector<std::uint8_t>& payload) {
@@ -57,6 +66,7 @@ int main() {
     auto* library = dynamic_cast<Library*>(made.get());
     if (!library) { std::printf("FAIL no library row\n"); return 1; }
     library->configure(64ull << 20, {}, false);
+    library->configure_order_ports({"order_0", "order_1"});
     library->initialize({});
     Pins pins;
     pins.settled_pin = library->settled_pin();
@@ -94,6 +104,24 @@ int main() {
         auto loan = library->borrow_cpu(kCard, kAddress, false);
         check(pins.settled.size() == 1 && pins.settled[0][3] == 0 && loan &&
               std::memcmp(loan.data(), second.data(), second.size()) == 0, "Write overwrites a held address");
+    }
+    // The library's own order ports: each drained in port order, before the stack.
+    {
+        const auto first_port = pins.settled_pin + 1;
+        check(library->row_port(first_port).name && std::strcmp(library->row_port(first_port).name, "order_0") == 0 &&
+              library->row_port(first_port + 1).kind == ToolPortKind::Argument &&
+              std::strcmp(library->row_port(first_port + 1).name, "order_1") == 0,
+              "the order ports are named, into the row, after settled");
+        pins.settled.clear();
+        constexpr std::uint64_t kOther = 4002;
+        pins.waiting[first_port + 1].push_back(packet(8, kOther, first));
+        pins.waiting[first_port].push_back(packet(8, kAddress, first));
+        run({packet(8, kOther, second)});
+        auto loan = library->borrow_cpu(kCard, kOther, false);
+        check(pins.settled.size() == 3 && pins.settled[0][1] == kAddress && pins.settled[1][1] == kOther &&
+              pins.settled[2][1] == kOther && pins.waiting[first_port].empty() && pins.waiting[first_port + 1].empty() &&
+              loan && std::memcmp(loan.data(), second.data(), second.size()) == 0,
+              "ported packets are taken in port order, then the stack's");
     }
     pins.settled.clear();
     run({packet(8, kAddress, wrong)});

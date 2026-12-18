@@ -89,17 +89,26 @@ public:
     // A placed optical backplane can give each worker its own return port.
     // An empty list keeps the single circulating Output row.
     void configure_worker_ports(std::vector<std::uint64_t> targets);
+    // The library is one closed board: besides its Input row it takes work packets, request packets and returning
+    // batches on its own named order ports (after "settled"), each drained in port order before the stack.
+    void configure_order_ports(std::vector<std::string> names);
     // Settled: each finished work packet {card, base, work id, status} (status 0 done, otherwise the terminal
     // failure), and each request packet's {card, address, 0, result}, for whoever ordered it.
     using Settled = std::array<std::uint64_t,4>;
     int32_t settled_pin() const {return 2+static_cast<int32_t>(worker_ports_.size());}
-    int32_t row_port_count() const override {return 3+static_cast<int32_t>(worker_ports_.size());}
+    int32_t row_port_count() const override {
+        return 3+static_cast<int32_t>(worker_ports_.size()+order_ports_.size());
+    }
     ToolRowPort row_port(int32_t index) const override {
         if(index==0)return ToolRowPort{ToolPortKind::Argument,0.0f,0.5f,"blank",8};
         if(index==1)return ToolRowPort{ToolPortKind::Return,1.0f,0.5f,"spent",8};
         if(index>=2&&static_cast<std::size_t>(index-2)<worker_ports_.size())
             return ToolRowPort{ToolPortKind::Return,1.0f,(index-1.f)/(worker_ports_.size()+1),worker_ports_[index-2].c_str(),8};
         if(index==settled_pin())return ToolRowPort{ToolPortKind::Return,1.0f,0.95f,"settled",sizeof(Settled)};
+        if(index>settled_pin()&&static_cast<std::size_t>(index-settled_pin()-1)<order_ports_.size())
+            return ToolRowPort{ToolPortKind::Argument,0.0f,
+                               (index-settled_pin()+0.f)/(order_ports_.size()+1),
+                               order_ports_[index-settled_pin()-1].c_str(),8};
         return ToolRowPort{};
     }
     struct CycleCounts {
@@ -266,6 +275,7 @@ private:
     std::deque<std::uint64_t> batches_;                          // batches in hand, oldest first
     std::vector<std::uint64_t> worker_targets_;
     std::vector<std::string> worker_ports_;
+    std::vector<std::string> order_ports_;
     std::size_t next_worker_=0;
     std::uint64_t completed_=0,retried_=0,completed_by_cpu_=0,failed_=0;
     std::array<std::uint64_t,4> completed_by_device_{};
