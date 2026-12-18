@@ -845,6 +845,13 @@ target_link_libraries(rack_ring_test PRIVATE nodus_headless nodus_tensor_core ca
 target_compile_features(rack_ring_test PUBLIC cxx_std_20)
 target_compile_definitions(rack_ring_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
 
+# A machine asks its rack over the ring: ring card to the rack's ring controller to the canvas hook port.
+add_executable(ring_controller_test tests/ring_controller_test.cpp)
+target_include_directories(ring_controller_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(ring_controller_test PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
+target_compile_features(ring_controller_test PUBLIC cxx_std_20)
+target_compile_definitions(ring_controller_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
+
 # Taps inside one table and Input ports' empty settings (include/port_empty.h): forward and backward taps, zero, skip,
 # hold, wait, saving, and a cable contract's "empty". Run it with a work folder.
 add_executable(stack_tap_test tests/stack_tap_test.cpp)

@@ -1477,6 +1477,9 @@ extern "C" int32_t nodus_headless_add_rack(NodusHeadlessGraph* g, const char* id
     rows.push_back({0, 0, 1, 0, nullptr});                     // RING IN
     rows.push_back({1, 0, 0, 1, unpack_id});
     for (int32_t k = 0; k < machines; ++k) rows.push_back({1, 0, 0, 1, canvas_row_id});
+    // The rack's ring controller, when that row is registered: after the machines, before the pack (ring_controller.cpp).
+    const bool controlled = tool_registry_global().find("ring_controller") != nullptr;
+    if (controlled) rows.push_back({1, 0, 0, 1, "ring_controller"});
     rows.push_back({1, 0, 0, 1, pack_id});
     rows.push_back({2, 0, 1, 0, nullptr});                     // RING OUT
     if (!nodus_headless_set_module_identity(g, rack, identity) ||
@@ -1484,6 +1487,28 @@ extern "C" int32_t nodus_headless_add_rack(NodusHeadlessGraph* g, const char* id
         !nodus_headless_set_module_stack_contract(g, rack, 1) ||
         !nodus_headless_set_port_empty(g, rack, 0, nodus::kPortEmptySkip))
         return -1;
+    if (controlled) {
+        // Addressed, so a request addressed to the controller is delivered to it; its hooks to this canvas's hook port
+        // and the results back; the rack's table in its state, for requests that name the rack as table -1.
+        const int32_t row = 2 + machines;
+        const std::string hook = std::string(identity) + ".hooks";
+        const int32_t contact = nodus_headless_declare_canvas_port(g, hook.c_str(), 2, 0);
+        const int32_t root = nodus_headless_canvas_root_module(g);
+        const uint32_t head[2] = {0x31544352u, 1};
+        uint8_t state[12];
+        std::memcpy(state, head, sizeof(head));
+        std::memcpy(state + sizeof(head), &rack, sizeof(rack));
+        const NodusHeadlessFifoConfig fifo{8, 8, 0, nodus_headless_abstract_tensor_type_id(), 2, 0, 0};
+        const int32_t port = GP_CANVAS_ROW_PORT_CONTACT_BASE + row * GP_CANVAS_ROW_PORT_STRIDE;
+        const GP_CanvasEdgeDesc out{rack, port + 0, root, contact}, back{root, contact, rack, port + 1};
+        if (contact < 0 || root < 0 || !nodus_headless_set_module_stack_addressed(g, rack, 1) ||
+            !nodus_headless_set_row_state(g, rack, row, state, sizeof(state)))
+            return -1;
+        const int32_t e1 = nodus_headless_add_edge(g, &out, 0), e2 = nodus_headless_add_edge(g, &back, 0);
+        if (e1 < 0 || e2 < 0 || !nodus_headless_configure_edge_fifo(g, e1, &fifo) ||
+            !nodus_headless_configure_edge_fifo(g, e2, &fifo))
+            return -1;
+    }
     return rack;
 }
 
