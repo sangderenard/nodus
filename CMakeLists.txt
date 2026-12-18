@@ -815,6 +815,18 @@ target_link_libraries(stack_loopback_test PRIVATE nodus_headless nodus_tensor_co
 target_compile_features(stack_loopback_test PUBLIC cxx_std_20)
 target_compile_definitions(stack_loopback_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
 
+# A machine bench with a rack: the rack a table in its place, its machines its canvas rows.
+add_executable(bench_rack_test tests/bench_rack_test.cpp src/headless/nodus_headless_abi.cpp
+               src/headless/machine_table.cpp)
+target_compile_definitions(bench_rack_test PRIVATE NODUS_HEADLESS_BUILD=1 NOMINMAX
+  NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
+target_include_directories(bench_rack_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(bench_rack_test PRIVATE canvas_tables_static nodus_runtime)
+target_compile_features(bench_rack_test PRIVATE cxx_std_20)
+if(WIN32)
+  target_link_libraries(bench_rack_test PRIVATE ${NODUS_NET_LIBS})
+endif()
+
 # A rack (nodus_headless_add_rack): its stack down machines that are canvas rows, through the ones on the ring.
 add_executable(rack_ring_test tests/rack_ring_test.cpp)
 target_include_directories(rack_ring_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)

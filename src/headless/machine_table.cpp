@@ -556,10 +556,11 @@ bool read_machine_bench(const std::string& path, MachineBench& b, std::string* e
             if (!nodus_cable_contract_parse(rest.c_str(), &c.contract, why, sizeof(why)))
                 return refuse(error, path + ": " + why + ": " + line);
             b.cables.push_back(std::move(c));
-        } else if (key == "place") {
+        } else if (key == "place" || key == "rack") {
             MachineBench::Place p;
             if (!(s >> p.id)) return refuse(error, path + ": " + line);
             s >> p.parent;
+            p.rack = key == "rack";
             b.places.push_back(std::move(p));
         } else if (key == "at") {
             std::string placement, place;
@@ -593,10 +594,20 @@ bool read_machine_bench(const std::string& path, MachineBench& b, std::string* e
         if (named(p.id)) return refuse(error, path + ": the place " + p.id + " is named twice");
         if (!p.parent.empty() && !named(p.parent))
             return refuse(error, path + ": the place " + p.id + " is in " + p.parent + ", which is not a place before it");
+        const auto parent = std::find_if(b.places.begin(), b.places.end(),
+                                         [&](const MachineBench::Place& q) { return q.id == p.parent; });
+        if (p.rack && parent != b.places.end() && parent->rack)
+            return refuse(error, path + ": the rack " + p.id + " is in the rack " + p.parent + ": a rack holds machines");
     }
-    for (const auto& [placement, place] : b.at)
-        if (std::none_of(b.places.begin(), b.places.end(), [&](const MachineBench::Place& p) { return p.id == place; }))
+    for (const auto& [placement, place] : b.at) {
+        const auto it = std::find_if(b.places.begin(), b.places.end(),
+                                     [&](const MachineBench::Place& p) { return p.id == place; });
+        if (it == b.places.end())
             return refuse(error, path + ": " + placement + " stands in " + place + ", which is not a place");
+        if (it->rack)
+            return refuse(error, path + ": " + placement + " stands in the rack " + place +
+                                     ": a machine is a place in a rack, and stands in that place");
+    }
     for (const auto& m : b.machines) {
         if (b.kinds.count(m.kind)) continue;
         MachineTable t;
@@ -736,10 +747,42 @@ static bool add_placed_bench(NodusHeadlessGraph* graph, const MachineBench& benc
         std::string parent;       // the place holding it; "" the bench's own graph
         int32_t holder = -1;      // its canvas row's table in the parent's canvas
         int depth = 0;
+        int32_t row = 0;          // its canvas row in that table (a rack's machine: its row in the rack)
     };
     std::map<std::string, Canvas> canvases;   // "" is the bench's own graph
-    canvases[""] = {graph, "", -1, 0};
+    canvases[""] = {graph, "", -1, 0, 0};
+    struct Rack { std::string parent; int32_t table = -1, next = 2; };   // machines from row 2: RING IN, unpack first
+    std::map<std::string, Rack> racks;
     for (const auto& p : bench.places) {
+        if (p.rack) {
+            Canvas& up = canvases.at(p.parent);
+            const auto machines = std::count_if(bench.places.begin(), bench.places.end(),
+                                                [&](const MachineBench::Place& q) { return q.parent == p.id; });
+            const int32_t table = nodus_headless_add_rack(up.graph, p.id.c_str(), static_cast<int32_t>(machines),
+                                                          "stack_unpack", "nodus.canvas_row", "stack_pack");
+            if (table < 0)
+                return refuse(error, "the rack " + p.id + ": its table (are stack_unpack, nodus.canvas_row and stack_pack "
+                                     "registered?)");
+            racks[p.id] = {p.parent, table, 2};
+            continue;
+        }
+        static constexpr char empty[] = "CANVAS V4\n1280 720 48\nOFFSET 0 0\n";
+        MemoryOutputArchive state;
+        const std::uint32_t head[2] = {0x3152434E, 1};
+        const std::uint64_t bytes = sizeof(empty) - 1;
+        if (const auto rack = racks.find(p.parent); rack != racks.end()) {
+            // A machine in a rack: one of the rack table's canvas rows, in the order the rack's places are written.
+            Canvas& up = canvases.at(rack->second.parent);
+            const int32_t row = rack->second.next++;
+            if (!state.write(head, sizeof(head)) || !state.write(&bytes, sizeof(bytes)) || !state.write(empty, bytes) ||
+                !nodus_headless_set_row_state(up.graph, rack->second.table, row, state.bytes.data(), state.bytes.size()))
+                return refuse(error, "the machine " + p.id + " in the rack " + p.parent + ": its canvas row");
+            auto* child = nodus_headless_row_canvas(up.graph, rack->second.table, row);
+            if (!child) return refuse(error, "the machine " + p.id + ": no canvas");
+            canvases[p.id] = {child, rack->second.parent, rack->second.table, up.depth + 1, row};
+            out.place[p.id] = child;
+            continue;
+        }
         Canvas& up = canvases.at(p.parent);
         GP_CanvasModuleDesc desc{};
         desc.w = 420;
@@ -748,17 +791,13 @@ static bool add_placed_bench(NodusHeadlessGraph* graph, const MachineBench& benc
         const int32_t holder = nodus_headless_add_module(up.graph, &desc);
         const int32_t row = holder < 0 ? -1 : nodus_headless_bind_plugin_tool(up.graph, holder, "nodus.canvas_row");
         // The canvas row's saved state: NCR1 v1, then an empty canvas file.
-        static constexpr char empty[] = "CANVAS V4\n1280 720 48\nOFFSET 0 0\n";
-        MemoryOutputArchive state;
-        const std::uint32_t head[2] = {0x3152434E, 1};
-        const std::uint64_t bytes = sizeof(empty) - 1;
         if (row != 0 || !state.write(head, sizeof(head)) || !state.write(&bytes, sizeof(bytes)) ||
             !state.write(empty, bytes) ||
             !nodus_headless_set_row_state(up.graph, holder, row, state.bytes.data(), state.bytes.size()))
             return refuse(error, "the place " + p.id + ": its canvas row (is nodus.canvas_row registered?)");
         auto* child = nodus_headless_row_canvas(up.graph, holder, row);
         if (!child) return refuse(error, "the place " + p.id + ": no canvas");
-        canvases[p.id] = {child, p.parent, holder, up.depth + 1};
+        canvases[p.id] = {child, p.parent, holder, up.depth + 1, row};
         out.place[p.id] = child;
     }
     const auto place_of = [&](const std::string& placement) {
@@ -881,7 +920,7 @@ static bool add_placed_bench(NodusHeadlessGraph* graph, const MachineBench& benc
         Canvas& c = canvases.at(id);
         // The child places' canvas rows take up the ports declared in them, now that their inside edges are drawn.
         for (const auto& [child, k] : canvases)
-            if (!child.empty() && k.parent == id && !nodus_headless_row_canvas(c.graph, k.holder, 0))
+            if (!child.empty() && k.parent == id && !nodus_headless_row_canvas(c.graph, k.holder, k.row))
                 return refuse(error, "the place " + child + ": its canvas row");
         for (const auto& e : edges[id]) {
             const int32_t index = nodus_headless_add_edge(c.graph, &e.desc, 0);

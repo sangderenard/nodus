@@ -121,7 +121,11 @@ struct MachineBench {
     };
     // A place (a `place <id> [<parent>]` line): a canvas held by a row of its parent place's canvas, or of the bench's
     // own graph when it names no parent. A house is a place, a room is a place in it, a shed is a place in a yard.
-    struct Place { std::string id, parent; };
+    // A rack (a `rack <id> [<parent>]` line; owner, 2026-12-18: "a rack so of course it has the ibm ring machine by
+    // default, and it's going to auto wire the stack"): a table in its parent place (nodus_headless_add_rack), whose
+    // machines are the places named in it, each a canvas row of the rack's table in the order written, the rack's
+    // stack running down them. A rack holds no machine itself: a machine stands in one of its places.
+    struct Place { std::string id, parent; bool rack = false; };
     // A port of the bench itself (a `port in|out <name> <placement> <socket>` line): the socket reached from outside
     // the bench, through every place between.
     struct Port {
