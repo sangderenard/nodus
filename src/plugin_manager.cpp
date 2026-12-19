@@ -407,14 +407,17 @@ int gp_plugin_build_module_and_load(const char* module_src,
             const fs::path dest = dest_dir ? fs::path(dest_dir) : fs::path(".");
             keyed = dest / (module_name + "-" + hex + ext);
             std::error_code ec;
-            if (fs::is_regular_file(cached, ec)) {
+            // The build of this key is either in the cache or already in the destination library: the library's own
+            // keyed file outlasts the cache, which lives in the temporary folder (a host may give each run its own).
+            const bool in_library = fs::is_regular_file(keyed, ec);
+            if (in_library || fs::is_regular_file(cached, ec)) {
                 fs::remove_all(scratch, ec);
                 fs::create_directories(dest, ec);
                 std::string id = g_plugin_loader.loaded_id_for_path(keyed.string());
                 if (id.empty()) {
-                    if (!fs::is_regular_file(keyed, ec)) fs::copy_file(cached, keyed, fs::copy_options::overwrite_existing, ec);
+                    if (!in_library) fs::copy_file(cached, keyed, fs::copy_options::overwrite_existing, ec);
                     // The plain <module> file too, for whoever looks for the row by its module name; in use, it stays.
-                    fs::copy_file(cached, dest / (module_name + ext), fs::copy_options::overwrite_existing, ec);
+                    fs::copy_file(keyed, dest / (module_name + ext), fs::copy_options::overwrite_existing, ec);
                     id = g_plugin_loader.load_module(keyed.string(), host);
                 }
                 if (id.empty()) return 0;
