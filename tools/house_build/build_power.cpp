@@ -284,13 +284,19 @@ int lay_card(HouseBuild& h, NodusHeadlessGraph* canvas, int table, const std::st
 // A Python chip from its descriptor (nodus_headless_deploy_python_row, target "cpython"), bound in the table.
 int python_chip(HouseBuild& h, NodusHeadlessGraph* canvas, int table, const std::string& descriptor,
                 const std::string& board) {
-    GP_PythonRowDeploymentReport report{};
-    char tool[1024]{};
+    // A chip is made once: a second card with the same chip binds the tool already deployed.
+    static std::map<std::string, std::string> deployed;
     const auto path = h.packaged(descriptor).string();
-    if (!nodus_headless_deploy_python_row(path.c_str(), "cpython", nullptr, nullptr, nullptr, nullptr, NODUS_REPO_ROOT,
-                                          h.library.string().c_str(), &report, tool, sizeof(tool), nullptr, 0, nullptr, 0))
-        throw std::runtime_error("Cannot deploy the Python chip on " + board);
-    const int row = nodus_headless_bind_plugin_tool(canvas, table, tool);
+    auto& tool = deployed[path];
+    if (tool.empty()) {
+        GP_PythonRowDeploymentReport report{};
+        char id[1024]{};
+        if (!nodus_headless_deploy_python_row(path.c_str(), "cpython", nullptr, nullptr, nullptr, nullptr, NODUS_REPO_ROOT,
+                                              h.library.string().c_str(), &report, id, sizeof(id), nullptr, 0, nullptr, 0))
+            throw std::runtime_error("Cannot deploy the Python chip on " + board);
+        tool = id;
+    }
+    const int row = nodus_headless_bind_plugin_tool(canvas, table, tool.c_str());
     if (row < 0) throw std::runtime_error("Cannot put the Python chip of " + board + " in its table");
     return row;
 }

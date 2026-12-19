@@ -120,7 +120,11 @@ int main(int argc, char** argv) {
         auto& target = raster.prepare(raster.feed_target(0,1),w,h,GL_RGBA8);
         DrawRequest request;
         request.target = &target; request.width = w; request.height = h;
-        request.eye = {0.,2.,5.}; request.direction = {0.,-.1,-1.}; request.fov = 55.;
+        // Outdoors, above the scene's highest point and back from its far edge, looking a little down across it: the top
+        // of the frame is sky, the rest the scene, wherever the house's rooms are.
+        const auto& bounds = studio->scene();
+        request.eye = {.5*(bounds.minimum[0]+bounds.maximum[0]),bounds.maximum[1]+3.,bounds.maximum[2]+8.};
+        request.direction = {0.,-.25,-1.}; request.fov = 55.;
         request.feed = 0; request.changed = true; request.fallback_samples = 4;
         request.plan.present = true;
         request.plan.visible.assign(studio->scene().placements.size(),1.);
