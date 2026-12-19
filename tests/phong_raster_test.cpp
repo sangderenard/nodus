@@ -83,5 +83,88 @@ int main(int argc, char** argv) {
     const bool lit_scene = scene_pixels > std::size_t(width)*height/4 && varying > std::size_t(width)*height/10 && peak > .05;
     std::printf("%s phong_raster studio: %zu of %d pixels are scene, %zu vary, peak %.3f\n",lit_scene ? "ok  " : "FAIL",
                 scene_pixels,width*height,varying,peak);
-    return lit_scene ? 0 : 1;
+    if (!lit_scene) return 1;
+
+    // Everything the row's ports bring, on the same package: the sky and clouds, the lens, live point shadows, the wall
+    // projector, the screens, the key lamps and the mesh updates. Each must draw without an OpenGL error, and the sky
+    // must be in the picture where the room is not.
+    using namespace studio::machines;
+    Raster raster;
+    std::string why;
+    if (!raster.open("",why)) { std::printf("FAIL full draw: %s\n",why.c_str()); return 1; }
+    try {
+        PhongRasterScene extended = scene;
+        extended.property +=
+            "minimum -6 0 -6\nmaximum 6 6 6\nphong_led 1\nlight_mesh_center 0 1 0 3\n"
+            "emissive_light 2 2 1 1 .8 .6 3 \"Lamp\" \"Hall\"\n"
+            "grouped_emissive_light 0 3 0 1 1 1 5 \"Lamps\" \"All\"\n"
+            "monitor 0 64 36 0 1 -3 1 0 0 0 1 0 0 0 1\n"
+            "monitor_roster 32 18 0 1 -3 1 0 0 0 1 0 0 0 1\n"
+            "light_profile_display 0 64 36 1 1 -3 1 0 0 0 1 0 0 0 1\n"
+            "lab_tv 0 64 36 2 1 -3 1 0 0 0 1 0 0 0 1\n"
+            "hdr_monitor linear 0 64 36 3 1 -3 1 0 0 0 1 0 0 0 1\n"
+            "hdr_monitor hdr 0 64 36 4 1 -3 1 0 0 0 1 0 0 0 1\n"
+            "blueprint_screen 0 64 36 5 1 -3 1 0 0 0 1 0 0 0 1\n"
+            "wall_projector 64 36 0 3 -5 0 1.5 -1 1.5 .85\n";
+        raster.load_studio(package.string(),extended);
+        auto* studio = raster.studio();
+        constexpr int w = 320, h = 180;
+        auto& target = raster.prepare(raster.feed_target(0,1),w,h,GL_RGBA8);
+        DrawRequest request;
+        request.target = &target; request.width = w; request.height = h;
+        request.eye = {0.,2.,5.}; request.direction = {0.,-.1,-1.}; request.fov = 55.;
+        request.feed = 0; request.changed = true; request.fallback_samples = 4;
+        request.plan.present = true;
+        request.plan.visible.assign(studio->scene().placements.size(),1.);
+        request.plan.revision = 1.;
+        studio->draw(request);
+        const auto before = raster.read8(target);
+        auto& in = studio->inputs();
+        in.sky_texture = std::make_shared<SkyTexture>();
+        auto& sky_texture = *in.sky_texture;
+        sky_texture.revision = 1.;
+        for (int r = 0; r < SkyTexture::height; ++r) for (int c = 0; c < SkyTexture::width; ++c) {
+            sky_texture.rgb[r][c][0] = .3f+.4f*float(r)/SkyTexture::height; sky_texture.rgb[r][c][1] = .5f; sky_texture.rgb[r][c][2] = .9f;
+        }
+        sky_texture.irradiance_up[0] = .3f; sky_texture.irradiance_up[1] = .4f; sky_texture.irradiance_up[2] = .6f;
+        sky_texture.irradiance_down[0] = sky_texture.irradiance_down[1] = sky_texture.irradiance_down[2] = .1f;
+        in.clouds = std::make_shared<CloudTexture>();
+        in.clouds->revision = 1.;
+        for (auto& row : in.clouds->texel) for (auto& texel : row) { texel[0] = .4f; texel[1] = .3f; texel[2] = .7f; }
+        in.clouds->sky_through = .7f; in.clouds->sun_scattered = .2f;
+        SkyState sky{};
+        sky.revision = 1.; sky.sun[0] = .3; sky.sun[1] = .8; sky.sun[2] = .5;
+        sky.light[0] = -.3; sky.light[1] = -.8; sky.light[2] = -.5; sky.light_intensity = 1.;
+        sky.moon[1] = -1.;
+        in.sky = sky;
+        in.lanes[0] = {0.,1.,true,4,false};
+        in.have_lanes = true;
+        for (std::size_t i = 0; i < in.digits.size(); ++i) in.digits[i] = int(i%10);
+        std::vector<std::uint8_t> frame(64*36*4,200);
+        for (const auto which : {Screen::projector,Screen::lab_tv,Screen::console_overlay,Screen::blueprint,Screen::light_profile,
+                                 Screen::hdr_linear,Screen::hdr_display}) studio->set_screen(which,frame.data(),64,36);
+        studio->set_screen(Screen::console_roster,frame.data(),32,18);
+        const std::vector<float> patch(6*3,.5f);
+        studio->update_mesh(0,3,1,patch.data());
+        in.lamps["probe"] = {1.,1.,0.,0.};
+        request.plan.has_optics = true;
+        request.plan.optics = {50.,4.,2.8,.036,.024,.0517,.009,1.};
+        request.plan.revision = 2.;
+        studio->draw(request);
+        const auto after = raster.read8(target);
+        std::size_t sky_top = 0, changed = 0;
+        for (int x = 0; x < w; ++x) {
+            const auto* a = &after[std::size_t(x)*4];
+            const auto* b = &before[std::size_t(x)*4];
+            if (std::abs(int(a[0])-int(b[0]))+std::abs(int(a[1])-int(b[1]))+std::abs(int(a[2])-int(b[2])) > 30) ++sky_top;
+        }
+        for (std::size_t i = 0; i < before.size(); ++i) if (before[i] != after[i]) ++changed;
+        const bool full = sky_top > std::size_t(w)/2 && changed > before.size()/10;
+        std::printf("%s phong_raster full: sky replaces the clear colour on %zu of %d top pixels, %zu bytes differ with sky, lens, shadows, screens\n",
+                    full ? "ok  " : "FAIL",sky_top,w,changed);
+        return full ? 0 : 1;
+    } catch (const std::exception& e) {
+        std::printf("FAIL full draw: %s\n",e.what());
+        return 1;
+    }
 }

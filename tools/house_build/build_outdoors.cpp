@@ -624,6 +624,27 @@ void build_outdoors_cards(HouseBuild& h) {
         h.cable(socket(cloud_card, "light_loss") + " > @Heavens clouds.heavens_clouds_in:1", packets);
         h.cable(socket(cloud_card, "rain_mm_h") + " > @Heavens clouds.heavens_clouds_in:2", packets);
     }
+    // The heavens' sky texture, cloud texture and sky state reach the Phong raster row on its ports 13, 14 and 15: the row sits on
+    // the first GPU worker board (build_compute.cpp's raster board).
+    {
+        std::string raster_board;
+        bool has_phong = false;
+        for (auto& line : h.lines_of("map_compute_board")) {
+            std::string name, tool;
+            line >> std::quoted(name) >> std::quoted(tool);
+            has_phong = has_phong || tool.find("phong") != std::string::npos;
+            if (raster_board.empty() && tool == "nodus.volunteer.work") raster_board = name;
+        }
+        if (has_phong && !raster_board.empty()) {
+            const std::string frames = "bytes 8 slots 2 type abstract-tensor dtype 16";
+            const std::string raster = "@" + raster_board + ".phong_raster:";
+            if (heavens.atmosphere >= 0) {
+                h.cable("@Heavens atmosphere.heavens_atmosphere_out:3 > " + raster + "13", frames);
+                h.cable("@Heavens atmosphere.heavens_atmosphere_out:2 > " + raster + "15", frames);
+            }
+            if (heavens.clouds >= 0) h.cable("@Heavens clouds.heavens_clouds_out:3 > " + raster + "14", frames);
+        }
+    }
     int pin = 4;
     for (std::size_t i = 0; i < soil_boards.size(); ++i) {
         const auto& board = soil_boards[i];

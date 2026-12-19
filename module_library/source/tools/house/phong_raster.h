@@ -22,7 +22,15 @@
 // Frames leave on row ports 0..3, one per video feed (player, studio, map, slime), as pixels: one token each, the handle of
 // a U8 tensor [height, width, 4] (RGBA, top row first), so the video matrix, the VCR and the antenna transmitter carry the
 // picture itself.
-// Row ports: 0..3 video out (feeds 0..3), 4 still preview out, 5 inputs mirror in, 6 scene in, 7 mesh in, 8..12 material tables in.
+// Row ports: 0..3 video out (feeds 0..3), 4 still preview out, 5 inputs mirror in, 6 scene in, 7 mesh in, 8..12 material tables in,
+// then (each a token = a tensor handle, the newest kept): 13 sky texture (SkyTexture, U8), 14 cloud texture (CloudTexture, U8),
+// 15 sky state (SkyState, U8) - the heavens' 'to Phong' pins; 16 wall projector frame, 17 Lab TV frame, 18 console overlay,
+// 19 console roster, 22 blueprint frame, 23 light profile frame, 24 linear HDR monitor frame, 25 HDR monitor frame (U8 [h,w,4] or
+// [h,w,3], top row first); 20 console view (F64[6]: crop x y w h, inset x y, the shader's uniforms), 21 map player pixel (F64[2]);
+// 26 key lamps (text lines: "key" active r g b), 27 transfer throws (text lines: "panel" position), 28 mesh updates (u32 first,
+// u32 vertices, u64 revision, then six floats a vertex: the sheets, panel mounts and curtain frames), 29 curtain samples (F64 a
+// curtain: the sample of its pose track). The camera feeds read view slot feed+1 and draw at the request's size; video_width and
+// video_height are not used by them.
 // Settings (magic 'HPRR', version 2): the Phong addresses and glyphs (PhongSettings), the built-in room's geometry file
 // (float32 position + normal, six floats a vertex; empty: the row's built-in test room, drawn only when no scene is in), the
 // shaders' folder, the still's default size, the video feeds' size, the multisample count, and the slime's material.
