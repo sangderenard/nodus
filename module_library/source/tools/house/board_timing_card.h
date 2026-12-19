@@ -1,27 +1,37 @@
 #pragma once
-// A board's timing card: the first row of the board's table, ahead of its chip. Built in the machine target: it reads
-// only its pin (its room's clock) and its own table (the board's time step field), and runs its compiled card law on
-// its own fields. On a turn its gate grants, it writes the clock's seconds since the board last ran into the step
-// field ("dt" on a socketed board, "period_s" on a panel card) and lets the chip run; any other turn skips the board.
+// A board's timing card: three rows ahead of the board's chip, in the board's table. Built in the machine target: they
+// read only their pin (the board's room clock) and the table's own fields.
+//   board_timing_clock  takes a clock reading off its pin (0, "room clock", ClockSample) into the table's fields
+//                       clock_seconds and opportunity_index, and sets sample_present to 1 (else 0). Settings: none.
+//   (the card's law)    the CPU law row (cpu_fabric_dispatch, object mode) behind a flow_if on sample_present; its
+//                       columns are clock_seconds, opportunity_index, ... run, elapsed (the law's own names), its
+//                       state pairs carry the card's retained columns.
+//   board_timing_card   a Break row: on a turn the law's run column grants, it writes elapsed (the clock's seconds
+//                       since the board last ran) into the step field ("dt" on a socketed board, "period_s" on a panel
+//                       card) and lets the chip run; any other turn skips the rest of the table. Settings: the step
+//                       field name (magic 'BTCD').
+// One reading is taken per turn; a second waits in the pin's FIFO for the next turn.
+#include "tool_api.h"
+
 #include <cstdint>
+#include <cstring>
 #include <string>
-#include <utility>
-#include <vector>
 
 struct ITool;
 
 namespace studio::machines {
-// The card's compiled law and where its columns live in the card's own fields.
-struct TimingCardLayout {
-    using Law = void (*)(void**, const int32_t*);
-    Law law{};
-    std::vector<int> buffer_slot;               // law buffer -> field slot
-    std::vector<double> initial;                // each slot's value when the card is fitted
-    std::vector<std::pair<int,int>> retained;   // (state slot, its next slot): carried after each decision
-    int clock{-1}, opportunity{-1}, run{-1}, elapsed{-1};
-    int frequency{-1}, divisor{-1}, due{-1}, give_back{-1};   // a gate card's knobs and its turn's verdicts
-};
 // A clock reading on the card's pin: the seconds of the board's room clock, and the turn it was offered on.
 struct ClockSample { double seconds{}, opportunity{}; };
-ITool* make_board_timing_card(std::string id, TimingCardLayout layout, std::string step_field = "dt");
+
+// A float64 field of the table's object holding at least `count` values, or null.
+inline double* table_doubles(const ToolStackContext& context, const char* name, std::uint64_t count = 1) {
+    if (!context.object || !context.object->field) return nullptr;
+    std::uint64_t have{};
+    const char* storage{};
+    auto* data = context.object->field(context.object->host, name, &have, &storage);
+    return data && storage && !std::strcmp(storage, "float64") && have >= count ? static_cast<double*>(data) : nullptr;
+}
+
+ITool* make_board_timing_clock();   // row "board_timing_clock": no settings
+ITool* make_board_timing_card();    // row "board_timing_card": settings = the step field's name
 }

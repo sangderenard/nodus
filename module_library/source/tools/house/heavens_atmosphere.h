@@ -1,6 +1,6 @@
 #pragma once
 // The heavens' atmosphere board: the sky's radiance over the dome, and the colour the sun's (or moon's) light has
-// after its path through the air. Machine code: it reads only its pins and runs its two compiled SymPy laws
+// after its path through the air. Machine code: it reads only its pins; its two compiled SymPy laws run as CPU law rows in the same table
 // (engine_toy/atmosphere.py: single scattering, Rayleigh, Mie and ozone over a spherical planet) on its own fields.
 // The sky law is the view ray's integrand at one point; the board integrates it along each texel's ray, a midpoint
 // sum of view_steps steps with the optical depth accumulated as it goes (atmosphere.radiance is the same sum).
@@ -35,19 +35,12 @@ struct SkyTexture {
     float irradiance_up[3]{}, irradiance_down[3]{};
     float rgb[height][width][3]{};
 };
-struct AtmosphereLayout {
-    using Law = void (*)(void**, const int32_t*);
-    Law sky{}, sun{};
-    std::vector<int> sky_buffer_slot, sun_buffer_slot;  // law buffer -> field slot, one field block per law
-    int sky_slots{}, sun_slots{};
-    int mu{-1}, mu_s{-1}, nu{-1}, aerosol{-1}, fraction{-1}, ray{-1};
-    int scatter[3]{-1, -1, -1}, extinction[3]{-1, -1, -1}, ground[3]{-1, -1, -1};
-    int sun_mu_s{-1}, sun_aerosol{-1}, sun_r{-1}, sun_g{-1}, sun_b{-1};
-};
 struct AtmosphereSetup {
     double aerosol{1.};                      // the aerosol amount, in units of the reference model's
     double threshold_deg{.05};               // refill the texture when the body has moved this far in elevation
     int view_steps{8};                       // midpoint steps along each view ray (atmosphere.VIEW_STEPS)
 };
-ITool* make_heavens_atmosphere(std::string id, AtmosphereLayout layout, AtmosphereSetup setup);
+// The row "heavens_atmosphere"; its settings are an AtmosphereSetup (magic 'HATM'). Its two laws run as two CPU law
+// rows in its table, over the table object's fields (see heavens_atmosphere.cpp).
+ITool* make_heavens_atmosphere();
 }

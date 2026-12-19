@@ -15,7 +15,6 @@ namespace studio::machines {
 inline constexpr int light_adjustment_count = 8;
 using LightKnobs = std::array<double,light_adjustment_count>;
 using LightServoLanes = std::array<double,16>;
-using LightLaw = void (*)(const double*, double*);
 enum LightSlot : int { light_slot_rate, light_slot_heat, light_slot_cooling, light_slot_diffusion, light_slot_contrast,
                        light_slot_gain, light_slot_hull, light_slot_refresh };
 enum LightSourceCommand : std::int64_t { light_source_select, light_source_adjust, light_source_falloff,
@@ -42,30 +41,34 @@ struct LightState {
 };
 
 struct LightConfig {
-    LightLaw thermal{};
-    std::array<std::size_t,7> input_slots{};
-    bool expanded{};
     std::uint32_t map_seed{};
     std::int64_t ethernet_address{};
-    std::int64_t scene_limits{}, exposure_limits{};   // how many stops each has
+    std::int64_t scene_limits{1}, exposure_limits{1};   // how many stops each has
     std::vector<std::pair<std::string,std::string>> sources;   // (profile, group), sorted
     std::array<std::vector<std::string>,2> source_lists;       // profiles, groups
 };
 
+// Row "light" (settings 'LITE': map seed, Ethernet address, scene and exposure stops, sources, source lists).
+// The thermal law is its own CPU law row after it in the table, behind a flow_if on thermal_ready (48 steps of
+// batch 1: per-sample columns temperature, thermal_neighbors, thermal_load, thermal_radius in; thermal_next out;
+// thermal_dt, thermal_diffusion, thermal_cooling single values). The row writes those fields, and takes thermal_next
+// into temperature at the start of its next turn, so its published state shows the temperatures one turn behind.
 // Pins: 0 ray in, 1 ray work out (tensors), 2 route order out, 3 route reply in, 4 panel in (LightPanelOut),
 // 5 rate in (double), 6 hold in (uint8), 7 link in (uint8), 8 seed in (uint32), 9 limits in (LightLimitControl),
 // 10 state out (LightState), 11 source mix out (F64 [3*sources] tensor, when it changes),
 // 12 lighting out to the Phong board (U8 tensor: the LightState, then the source mix), when either changes.
-ITool* make_light(std::string id, LightConfig config);
+ITool* make_light();
 
-struct LightPanelKnob { double low{}, high{}, initial{}, step{}; };
+struct LightPanelKnob { double low{}, high{1.}, initial{}, step{1.}; };
 struct LightPanelConfig {
-    LightLaw servo{};
-    std::array<std::size_t,19> slots{};
     std::array<LightPanelKnob,light_adjustment_count> knobs{};
 };
+// Row "light_panel" (settings 'LPAN': the knobs' travel). The servo law is its own CPU law row after it in the table,
+// behind a flow_if on servo_ready (8 steps of batch 1: per-sample columns servo_channel (knob number), position in;
+// servo_next out; servo_dt and servo_lane_1_channel, servo_lane_1_value ... servo_lane_8_value single values). The
+// row writes those fields and takes servo_next into position at the start of its next turn.
 // Pins: 0 automation in (LightServoLanes), 1 out to Light (LightPanelOut), 2..9 knob positions in (double),
 // 10..15 source commands in (int64 steps), 16 positions out (LightKnobs).
-ITool* make_light_panel(std::string id, LightPanelConfig config);
+ITool* make_light_panel();
 
 } // namespace studio::machines

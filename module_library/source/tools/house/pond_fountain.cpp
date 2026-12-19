@@ -1,6 +1,7 @@
 // The pond's fountain. Machine code: compiled with STUDIO_MACHINE_ROW, so no shell header opens here.
 #include "pond_fountain.h"
 #include "board_timing_card.h"
+#include "row_settings.h"
 
 #include "tool_api.h"
 #include "common/tensors/abstraction/tensor_abi.h"
@@ -10,6 +11,7 @@
 #include <deque>
 #include <numbers>
 #include <span>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -18,7 +20,19 @@ namespace {
 
 class PondFountain final : public ITool {
 public:
-    PondFountain(std::string id, PondSetup setup) : id_(std::move(id)), setup_(setup) {
+    PondFountain() {
+        constexpr const char* names[4]{"aperture", "flow", "level", "float"};
+        for (std::size_t k = 0; k < setup_.laws.size(); ++k) {
+            auto& law = setup_.laws[k];
+            law.columns = int(std::min<std::size_t>(4, k + 2));
+            for (int i = 0; i < law.columns; ++i) law.inputs.push_back(std::string("pond_") + names[k] + "_in" + std::to_string(i));
+            law.output = std::string("pond_") + names[k] + "_out";
+        }
+        setup_.initial = 0.;
+        layout();
+    }
+    // The pins follow the card slots: five fixed, then per carded stage its values out and its answer in.
+    void layout() {
         s_.liters = setup_.initial;
         int pin = 5;
         for (std::size_t k = 0; k < setup_.laws.size(); ++k) {
@@ -29,7 +43,47 @@ public:
         }
         pins_ = pin;
     }
-    const char* id_cstr() const noexcept override { return id_.c_str(); }
+    static constexpr std::uint32_t kMagic = house::magic("PFTN");
+    bool serialize(OutputArchive& out) const override {
+        house::Writer w{out};
+        if (!house::open_settings(w, kMagic, 1)) return false;
+        w(setup_.length)(setup_.initial)(setup_.capacity)(setup_.area)(setup_.angle)(setup_.fill_length)
+            (setup_.fill_low)(setup_.fill_high)(std::uint8_t(setup_.float_switch))(std::uint8_t(setup_.fill_wired));
+        for (const auto& law : setup_.laws)
+            w(std::int32_t(law.columns))(std::uint8_t(law.carded))(law.inputs)(law.output);
+        return w.ok;
+    }
+    bool deserialize(InputArchive& in) override {
+        house::Reader r{in};
+        if (!house::open_settings(r, kMagic, 1)) return false;
+        PondSetup next;
+        std::uint8_t float_switch{}, fill_wired{};
+        r(next.length)(next.initial)(next.capacity)(next.area)(next.angle)(next.fill_length)(next.fill_low)
+            (next.fill_high)(float_switch)(fill_wired);
+        next.float_switch = float_switch != 0;
+        next.fill_wired = fill_wired != 0;
+        for (auto& law : next.laws) {
+            std::int32_t columns{};
+            std::uint8_t carded{};
+            r(columns)(carded)(law.inputs)(law.output);
+            law.columns = columns;
+            law.carded = carded != 0;
+        }
+        if (!r.ok) return false;
+        for (const auto& v : {next.length, next.initial, next.capacity, next.area, next.angle, next.fill_length,
+                              next.fill_low, next.fill_high})
+            if (!std::isfinite(v)) return false;
+        if (next.capacity < 0. || next.initial < 0. || next.initial > next.capacity) return false;
+        for (const auto& law : next.laws)
+            if (law.columns < 1 || law.columns > 4 || law.inputs.size() != std::size_t(law.columns) || law.output.empty())
+                return false;
+        setup_ = std::move(next);
+        s_ = PondState{};
+        phase_ = Phase::idle;
+        layout();
+        return true;
+    }
+    const char* id_cstr() const noexcept override { return "pond_fountain"; }
     const char* name_cstr() const noexcept override { return "Pond fountain"; }
     void initialize(const ToolInitContext&) override {}
     void shutdown() override {}
@@ -92,10 +146,8 @@ public:
             last_clock_ = sample.seconds;
             have_clock_ = true;
         }
-        if (pending_ >= .125) {
-            step(std::exchange(pending_, 0.));
-            changed = true;
-        }
+        if (phase_ == Phase::idle && pending_ >= .125 && laws_wired(context.object)) begin(std::exchange(pending_, 0.));
+        if (phase_ != Phase::idle && advance(context.object)) changed = true;
         // The questions of this step to the fitted cards.
         for (auto& question : questions_) {
             const auto& [stage, values] = question;
@@ -161,33 +213,63 @@ private:
             break;
         }
     }
-    // A stage's value: its card's answer to the same question last step, when a card is fitted and has answered;
-    // otherwise its compiled law. A fitted card is asked every time.
-    double evaluate(std::size_t stage, std::span<const double> values) {
-        const auto& law = setup_.laws[stage];
-        const auto use = uses_[stage]++;
-        if (law.carded && fitted_[stage]) {
-            std::array<double,4> question{};
-            for (std::size_t i = 0; i < values.size() && i < 4; ++i) question[i] = values[i];
-            questions_.emplace_back(int(stage), question);
-            if (stage == 0) s_.asked = question;
-            if (use < answers_[stage].size()) {
-                s_.card_used[stage] = true;
-                if (stage == 0) {
-                    s_.answered_aperture = answers_[stage][use];
-                    s_.answered_question = last_asked_;
-                }
-                return answers_[stage][use];
-            }
-        }
-        s_.card_used[stage] = false;
-        double inputs[4]{}, result{};
-        for (std::size_t i = 0; i < values.size(); ++i) inputs[law.inputs[i]] = values[i];
-        law.call(inputs, &result);
-        return result;
+    static double* field(const ToolTableObject* object, const std::string& name) {
+        if (!object || !object->field) return nullptr;
+        std::uint64_t count{};
+        const char* storage{};
+        auto* data = object->field(object->host, name.c_str(), &count, &storage);
+        return data && count >= 1 && storage && std::string_view(storage) == "float64" ? static_cast<double*>(data) : nullptr;
     }
-    // An eighth of a second or more of the fountain: the shell's step, moved here unchanged.
-    void step(double elapsed) {
+    bool wired(const ToolTableObject* object, std::size_t stage) const {
+        const auto& law = setup_.laws[stage];
+        if (!field(object, law.output)) return false;
+        for (const auto& name : law.inputs) if (!field(object, name)) return false;
+        return true;
+    }
+    bool laws_wired(const ToolTableObject* object) const {
+        return wired(object, 0) && wired(object, 1) && wired(object, 2) && (!setup_.float_switch || wired(object, 3));
+    }
+    // A stage's value: its card's answer to the same question last step, when a card is fitted and has answered;
+    // otherwise its compiled law, run as its own row after this one: the stage's values are written to the law's
+    // columns on one tick and its answer read on the next. A fitted card is asked every time (once per value).
+    bool evaluate(const ToolTableObject* object, std::size_t stage, std::span<const double> values, double& result) {
+        const auto& law = setup_.laws[stage];
+        if (!started_) {
+            started_ = true;
+            use_ = uses_[stage]++;
+            if (law.carded && fitted_[stage]) {
+                std::array<double,4> question{};
+                for (std::size_t i = 0; i < values.size() && i < 4; ++i) question[i] = values[i];
+                questions_.emplace_back(int(stage), question);
+                if (stage == 0) s_.asked = question;
+                if (use_ < answers_[stage].size()) {
+                    s_.card_used[stage] = true;
+                    if (stage == 0) {
+                        s_.answered_aperture = answers_[stage][use_];
+                        s_.answered_question = last_asked_;
+                    }
+                    result = answers_[stage][use_];
+                    started_ = false;
+                    return true;
+                }
+            }
+            s_.card_used[stage] = false;
+        }
+        if (!waiting_) {
+            if (!wired(object, stage)) return false;
+            for (std::size_t i = 0; i < values.size(); ++i) *field(object, law.inputs[i]) = values[i];
+            waiting_ = true;
+            return false;
+        }
+        const auto* out = field(object, law.output);
+        if (!out) return false;
+        result = *out;
+        waiting_ = started_ = false;
+        return true;
+    }
+    // An eighth of a second or more of the fountain: the shell's step, moved here unchanged, resumed where a law's
+    // answer is awaited.
+    void begin(double elapsed) {
         auto& p = s_;
         last_asked_ = p.asked;
         // Last step's questions were answered in order: this step's uses read those answers.
@@ -196,34 +278,70 @@ private:
             received_[k].clear();
             uses_[k] = 0;
         }
+        step_elapsed_ = elapsed;
+        started_ = waiting_ = false;
         p.clock += elapsed;
         const bool waiting = tone_mode_ == 1;
         const auto rate = tone_mode_ == 2 ? std::clamp(tone_hz_ / 880., .125, 3.) : .46;
         if (!waiting) p.phase = std::fmod(p.phase + 2. * std::numbers::pi * rate * elapsed, 2. * std::numbers::pi);
         p.gate = waiting ? 0. : .60 + .38 * std::sin(p.phase);
-        p.aperture = std::clamp(evaluate(0, std::array{p.gate, setup_.angle}), 0., 1.);
-        p.flow = p.supply ? std::clamp(evaluate(1, std::array{250000., p.aperture, setup_.length}), 0., 1.) : 0.;
-        if (setup_.float_switch) {
-            p.float_contact = evaluate(3, std::array{p.liters, setup_.fill_low, setup_.fill_high,
-                                                     double(p.float_contact)}) > .5;
+        phase_ = Phase::aperture;
+    }
+    // Runs the step as far as it can; true when it finished.
+    bool advance(const ToolTableObject* object) {
+        auto& p = s_;
+        double v{};
+        for (;;) switch (phase_) {
+        case Phase::idle:
+            return false;
+        case Phase::aperture:
+            if (!evaluate(object, 0, std::array{p.gate, setup_.angle}, v)) return false;
+            p.aperture = std::clamp(v, 0., 1.);
+            phase_ = Phase::flow;
+            break;
+        case Phase::flow:
+            if (p.supply) {
+                if (!evaluate(object, 1, std::array{250000., p.aperture, setup_.length}, v)) return false;
+                p.flow = std::clamp(v, 0., 1.);
+            } else p.flow = 0.;
+            phase_ = setup_.float_switch ? Phase::contact : Phase::level;
+            break;
+        case Phase::contact:
+            if (!evaluate(object, 3, std::array{p.liters, setup_.fill_low, setup_.fill_high,
+                                               double(p.float_contact)}, v)) return false;
+            p.float_contact = v > .5;
             // The fill valve's coil follows the contact the float sent it last step.
-            const bool fill = setup_.fill_wired && coil_;
+            fill_ = setup_.fill_wired && coil_;
             coil_ = p.float_contact;
-            p.fill_flow = p.supply && fill ?
-                std::clamp(evaluate(1, std::array{250000., .40, setup_.fill_length}), 0., .5) : 0.;
-        }
-        p.liters = std::clamp(evaluate(2, std::array{p.liters, p.flow + p.fill_flow, elapsed, setup_.capacity}), 0.,
-                              setup_.capacity);
-        save_elapsed_ += elapsed;
-        if (save_elapsed_ >= 5.) {
-            save_elapsed_ = 0.;
-            p.save_due = true;
+            if (p.supply && fill_) phase_ = Phase::fill;
+            else { p.fill_flow = 0.; phase_ = Phase::level; }
+            break;
+        case Phase::fill:
+            if (!evaluate(object, 1, std::array{250000., .40, setup_.fill_length}, v)) return false;
+            p.fill_flow = std::clamp(v, 0., .5);
+            phase_ = Phase::level;
+            break;
+        case Phase::level:
+            if (!evaluate(object, 2, std::array{p.liters, p.flow + p.fill_flow, step_elapsed_, setup_.capacity}, v))
+                return false;
+            p.liters = std::clamp(v, 0., setup_.capacity);
+            save_elapsed_ += step_elapsed_;
+            if (save_elapsed_ >= 5.) {
+                save_elapsed_ = 0.;
+                p.save_due = true;
+            }
+            phase_ = Phase::idle;
+            return true;
         }
     }
 
-    std::string id_;
+    enum class Phase { idle, aperture, flow, contact, fill, level };
     PondSetup setup_;
     PondState s_, outbox_;
+    Phase phase_{Phase::idle};
+    bool started_{}, waiting_{}, fill_{};
+    std::size_t use_{};
+    double step_elapsed_{};
     std::array<int,4> first_pin_{};
     int pins_{5};
     double drawn_{};
@@ -240,6 +358,6 @@ private:
 
 }
 
-ITool* make_pond_fountain(std::string id, PondSetup setup) { return new PondFountain(std::move(id), setup); }
+ITool* make_pond_fountain() { return new PondFountain(); }
 
 }

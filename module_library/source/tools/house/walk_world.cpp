@@ -1,11 +1,13 @@
-// The walker's world and its walk. The vertical step is the compiled law the world was booted with.
+// The walker's world and its walk. The vertical step is the compiled law, run as its own law row on the walker's table fields.
 #include "walk_world.h"
+#include "tool_api.h"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <numbers>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 namespace studio {
@@ -146,7 +148,7 @@ int WalkWorld::apply(const WalkCommand& command) {
         break;
     }
     case WalkOperation::stop: velocity = {}; break;
-    case WalkOperation::place: position = {p[0], p[1], p[2]}; break;
+    case WalkOperation::place: position = {p[0], p[1], p[2]}; physics_pending = false; break;
     case WalkOperation::dial: {
         const auto index = static_cast<std::size_t>(p[0]);
         if (index >= curtains.size() || curtains[index].dial_owner.empty()) return 0;
@@ -189,6 +191,7 @@ void WalkWorld::reset() {
     pitch = std::asin(unit(start_direction)[1]);
     velocity = {};
     vertical_velocity = 0;
+    physics_pending = false;
     grounded = true;
     contacts.assign(colliders.size(), Collider::none);
 }
@@ -348,7 +351,19 @@ void WalkWorld::vertical(double dt) {
     input("position_x", position[0]); input("position_y", position[1]); input("position_z", position[2]);
     input("velocity_y", vertical_velocity);
     input("minimum_y",minimum[1]+height()-radius);
-    physics(inputs.data(), outputs.data());
+    if (!physics_object || !physics_object->field) return;
+    const auto column = [&](const std::string& name) {
+        std::uint64_t count{};
+        const char* storage{};
+        auto* data = physics_object->field(physics_object->host, name.c_str(), &count, &storage);
+        return data && count >= 1 && storage && std::string_view(storage) == "float64" ? static_cast<double*>(data) : nullptr;
+    };
+    for (const auto& [name, i] : physics_in) if (!column(name)) return;
+    for (const auto& [name, i] : physics_out) if (!column(name)) return;
+    for (const auto& [name, i] : physics_in) *column(name) = inputs[i];
+    const bool answered = std::exchange(physics_pending, true);
+    if (!answered) return;
+    for (const auto& [name, i] : physics_out) outputs[i] = *column(name);
     const double next = outputs[physics_out.at("position_y_next")];
     vertical_velocity = outputs[physics_out.at("velocity_y_next")];
     if (!std::isfinite(next) || !std::isfinite(vertical_velocity))

@@ -8,7 +8,8 @@
 //   - its utility supply is the backbone's volts at the house transformer's secondary (240 V, so 120 V a leg), on a
 //     wire, and it sends the backbone what it draws there as a Norton pair (its real and reactive power at those volts);
 //   - the game's hands (breakers, the transfer switch, cards, the meter) arrive as orders on a wire;
-//   - everything it knows goes out as one state on a wire, which the shell takes off its port to show and to save.
+//   - its compiled kernels are law rows of their own in its table, not called from here; everything it knows is fields
+//     of the table's object (listed in house_power_core.cpp), which the readers take to show and to save.
 #include "board_timing_card.h"
 #include "estate_backbone.h"
 
@@ -60,11 +61,10 @@ struct HousePowerModel {
         double secondary_v{}, secondary_a{}, load_ohm{}, work_fraction{}, field_bytes{};
         bool card_installed{}, timing{};
     };
+    // A compiled law's column schema. The law is not called from here: it is a row of its own (the CPU law row) in the
+    // power machine's table, over the table object's fields named by these columns (see house_power_core.cpp).
     struct Kernel {
-        void (*call)(const double*,double*){};
         std::vector<std::string> inputs, outputs;
-        std::vector<double> feed, result;
-        void run(Columns& state, const Columns& override = {});
     };
     struct Rack {
         struct Outlet {
@@ -115,28 +115,6 @@ struct HousePowerModel {
     void restore(const std::string& text);
 };
 
-class HousePowerCore {
-public:
-    explicit HousePowerCore(HousePowerModel model) : m(std::move(model)) {}
-    HousePowerModel m;
-    void step(double seconds);
-    void apply();
-    HousePowerModel::Reading detect(double volts,double active,double reactive,double leakage,double offset=0.);
-    HousePowerModel::Reading measure(const HousePowerModel::Breaker& branch,bool outlet,double offset);
-    void take_probe();
-    void switch_branch(HousePowerModel::Breaker& branch);
-    void test_ground(HousePowerModel::Breaker& branch);
-    void reset_ground(HousePowerModel::Breaker& branch);
-    void set_leakage(HousePowerModel::Breaker& branch,double amps);
-    void adjust_reactive(HousePowerModel::Breaker& branch,double delta);
-    void select_supply(const std::string& id,HousePowerModel::Supply source);
-    void switch_panel(std::string_view panel);
-    void swap_card(HousePowerModel::Breaker& branch);
-    void adjust_card(HousePowerModel::Breaker& branch,double delta);
-    void export_contract(bool enabled,double rate);
-    void set_sunlight_fraction(double fraction);
-};
-
 // An order from the game's hands, on the house power's order wire.
 struct HousePowerOrder {
     enum Kind : std::int32_t {
@@ -149,12 +127,18 @@ struct HousePowerOrder {
     double value[8]{};
 };
 
-// Pins: 0 room clock, 1 service volts (the backbone's volts at the house transformer), 2 orders; outputs 3 service
-// Norton (to the backbone), 4 state (an owned HousePowerModel*, the reader deletes it).
 // The house's small generator card and the house power machine, on wires: the card's reading in, the run and
 // demand back out to it.
 struct GeneratorLinkReading { double rpm{}, crank_angle_deg{}, phase_v{}, line_v{}, frequency_hz{}, output_w{}, fuel_frac{}, running{}; };
 struct GeneratorLinkRequest { double start{}, demand_w{}; };
 
-ITool* make_house_power(std::string id, HousePowerCore core);
+// The power machine is a run of rows in one table, with the compiled laws as law rows (the CPU law row, object mode)
+// among them and flow rows around the repeated ones; see the opening of house_power_core.cpp for the order and for
+// the table object's fields. Every row's saved settings are the machine's structure (magic 'HPWR'). Rows, in order:
+enum class PowerStage {
+    in, detect_out, pre, supply_in, supply_out, transformer_in, transformer_out, branch_in, branch_room_in, branch_out,
+    rack_in, rack_out, close, meter_out, probe_in, publish
+};
+// The row "house_power_<stage>" (house_power_in, house_power_detect_out, ...), made with no arguments.
+ITool* make_house_power(PowerStage stage);
 }

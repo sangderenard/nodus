@@ -1,7 +1,8 @@
 #pragma once
 // The heavens' ephemeris board: where the sun and the moon stand over the property, from its place on Earth (the
 // weather vane's heading, latitude and longitude) and the moment (the real date at the game's start plus game time).
-// Machine code: it reads only its pins and runs its compiled SymPy law (engine_toy/heavens.py) on its own fields.
+// Machine code: it reads only its pins; its compiled SymPy law (engine_toy/heavens.py) runs as the CPU law row in
+// the same table, on the table object's fields.
 //
 // Pins:  0 game clock in    the house clock's game seconds (ClockSample)
 //        1 vane in          VaneSettings, newest wins
@@ -35,21 +36,13 @@ struct SkyState {
     double cloud_cover{}, rain_mm_h{};
     double revision{};
 };
-struct EphemerisLayout {
-    using Law = void (*)(void**, const int32_t*);
-    Law law{};
-    std::vector<int> buffer_slot;           // law buffer -> field slot
-    int latitude{-1}, longitude{-1}, heading{-1}, days{-1};
-    int sun_x{-1}, sun_y{-1}, sun_z{-1}, sun_elevation{-1}, sun_azimuth{-1}, sun_declination{-1};
-    int moon_x{-1}, moon_y{-1}, moon_z{-1}, moon_elevation{-1}, moon_azimuth{-1}, moon_illuminated{-1};
-    int sidereal{-1};
-    int slots{};
-};
 struct EphemerisSetup {
     VaneSettings vane{};
     double epoch_days{};                    // until the epoch pin speaks
     double period_s{.25};                   // at most one evaluation per this many game seconds
     double rated_sun_sine{1.};              // the sine of the sun elevation the solar array was rated under
 };
-ITool* make_heavens_ephemeris(std::string id, EphemerisLayout layout, EphemerisSetup setup);
+// The row "heavens_ephemeris"; its settings are an EphemerisSetup (magic 'HEPH'). Its law runs as the CPU law row in
+// its table, over the table object's fields named by the law's columns (see heavens_ephemeris.cpp).
+ITool* make_heavens_ephemeris();
 }

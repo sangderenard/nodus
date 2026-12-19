@@ -1,6 +1,6 @@
 #pragma once
 // The heavens' cloud board: a cloud layer over the property, carried by the wind. Machine code: it reads only its
-// pins and runs its compiled SymPy law (engine_toy/clouds.py) on its own fields.
+// pins; its compiled SymPy law (engine_toy/clouds.py) runs as the CPU law row in the same table.
 //
 // The field is the board's own: a fractal value noise in the house frame's ground plane, moved by the wind and slowly
 // changing in game time. The roof station's cloud card (a cabled socket) says how much of the sky it covers and how
@@ -43,14 +43,6 @@ struct CloudTexture {
     float sky_through{1.f}, sun_scattered{};
     float texel[height][width][4]{};          // lit, ambient, transmittance, 0
 };
-struct CloudLayout {
-    using Law = void (*)(void**, const int32_t*);
-    Law law{};
-    std::vector<int> buffer_slot;             // law buffer -> field slot
-    int slots{};
-    int noise{-1}, cover{-1}, rain{-1}, mu{-1}, mu_s{-1}, nu{-1};
-    int transmittance{-1}, sun_transmittance{-1}, lit{-1}, ambient{-1};
-};
 struct CloudSetup {
     double base_m{1500.};                     // the layer's height above the house (clouds.BASE_M)
     double wind[2]{4., 1.5};                  // the wind at the layer, m/s, along the house frame's x and z
@@ -60,5 +52,7 @@ struct CloudSetup {
     double refill_s{.5};                      // how often the texture follows the wind, game seconds
     double fade_m{150000.};                   // distant clouds fade into the haze over this distance
 };
-ITool* make_heavens_clouds(std::string id, CloudLayout layout, CloudSetup setup);
+// The row "heavens_clouds"; its settings are a CloudSetup (magic 'HCLD'). Its law runs as the CPU law row in its table,
+// over the table object's fields named by the law's columns (see heavens_clouds.cpp).
+ITool* make_heavens_clouds();
 }

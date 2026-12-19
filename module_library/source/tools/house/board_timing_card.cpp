@@ -1,71 +1,96 @@
 // A board's timing card. Machine code: compiled with STUDIO_MACHINE_ROW, so no shell header opens here.
 #include "board_timing_card.h"
 
-#include "tool_api.h"
+#include "row_settings.h"
 
 #include <algorithm>
 #include <string_view>
 
 namespace studio::machines {
 namespace {
-class BoardTimingCard final : public ITool {
+class BoardTimingClock final : public ITool {
 public:
-    BoardTimingCard(std::string id, TimingCardLayout layout, std::string step_field)
-        : id_(std::move(id)), step_field_(std::move(step_field)), layout_(std::move(layout)), fields_(layout_.initial) {
-        buffers_.reserve(layout_.buffer_slot.size());
-        for (const int slot : layout_.buffer_slot) buffers_.push_back(&fields_.at(static_cast<std::size_t>(slot)));
-    }
-    const char* id_cstr() const noexcept override { return id_.c_str(); }
-    const char* name_cstr() const noexcept override { return "Board timing card"; }
+    const char* id_cstr() const noexcept override { return "board_timing_clock"; }
+    const char* name_cstr() const noexcept override { return "Board timing clock"; }
     void initialize(const ToolInitContext&) override {}
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    // A Break row: a turn it declines skips the rest of the board's table.
-    ToolFlow flow_role() const override { return ToolFlow::Break; }
+    // Settings: none (magic 'BTCK', version 1).
+    bool serialize(OutputArchive& out) const override {
+        house::Writer w{out};
+        return house::open_settings(w, house::magic("BTCK"), 1);
+    }
+    bool deserialize(InputArchive& in) override {
+        house::Reader r{in};
+        return house::open_settings(r, house::magic("BTCK"), 1);
+    }
     int32_t row_port_count() const override { return 1; }
     ToolRowPort row_port(int32_t) const override {
         return {ToolPortKind::Argument, 0.f, .5f, "room clock", static_cast<std::uint32_t>(sizeof(ClockSample))};
     }
     void execute_stack(ToolStackContext& context) override {
-        context.flow_taken = true;
         context.succeeded = true;
-        if (!context.row_ports || !layout_.law) return;
+        auto* present = table_doubles(context, "sample_present");
+        auto* clock = table_doubles(context, "clock_seconds");
+        auto* opportunity = table_doubles(context, "opportunity_index");
+        if (!present) return;
+        *present = 0.;
+        if (!clock || !opportunity || !context.row_ports) return;
         const auto& ports = *context.row_ports;
-        double step{};
-        bool granted{};
         std::size_t used{};
         for (ClockSample sample{}; ports.consume(ports.host, 0, &sample, sizeof(sample), &used);) {
             if (used != sizeof(sample)) continue;
-            field(layout_.clock) = sample.seconds;
-            field(layout_.opportunity) = sample.opportunity;
-            const int32_t scalar_extent{};
-            layout_.law(buffers_.data(), &scalar_extent);
-            for (const auto& [state, next] : layout_.retained) field(state) = field(next);
-            if (field(layout_.run) != 0.) {
-                granted = true;
-                step += field(layout_.elapsed);
-            }
+            *clock = sample.seconds;
+            *opportunity = sample.opportunity;
+            *present = 1.;
+            break;
         }
-        if (!granted || !context.object) return;
-        const auto& table = *context.object;
+    }
+};
+
+class BoardTimingCard final : public ITool {
+public:
+    const char* id_cstr() const noexcept override { return "board_timing_card"; }
+    const char* name_cstr() const noexcept override { return "Board timing card"; }
+    void initialize(const ToolInitContext&) override {}
+    void shutdown() override {}
+    void tick(double, HostAPI&) override {}
+    void render(RenderContext&) override {}
+    // Settings: the step field's name (magic 'BTCD', version 1).
+    bool serialize(OutputArchive& out) const override {
+        house::Writer w{out};
+        return house::open_settings(w, house::magic("BTCD"), 1) && w(step_field_).ok;
+    }
+    bool deserialize(InputArchive& in) override {
+        house::Reader r{in};
+        std::string field;
+        if (!house::open_settings(r, house::magic("BTCD"), 1) || !r(field).ok || field.empty() || field.size() > 256)
+            return false;
+        step_field_ = std::move(field);
+        return true;
+    }
+    // A Break row: a turn it declines skips the rest of the board's table.
+    ToolFlow flow_role() const override { return ToolFlow::Break; }
+    void execute_stack(ToolStackContext& context) override {
+        context.flow_taken = true;
+        context.succeeded = true;
+        const auto* present = table_doubles(context, "sample_present");
+        const auto* run = table_doubles(context, "run");
+        const auto* elapsed = table_doubles(context, "elapsed");
+        if (!present || !run || !elapsed || *present == 0. || *run == 0.) return;
         std::uint64_t count{};
         const char* storage{};
-        auto* dt = static_cast<double*>(table.field(table.host, step_field_.c_str(), &count, &storage));
+        auto* dt = static_cast<double*>(context.object->field(context.object->host, step_field_.c_str(), &count, &storage));
         if (!dt || !storage || std::string_view(storage) != "float64") return;
-        std::fill(dt, dt + count, step);
+        std::fill(dt, dt + count, *elapsed);
         context.flow_taken = false;
     }
 private:
-    double& field(int slot) { return fields_.at(static_cast<std::size_t>(slot)); }
-    std::string id_, step_field_;
-    TimingCardLayout layout_;
-    std::vector<double> fields_;
-    std::vector<void*> buffers_;
+    std::string step_field_ = "dt";
 };
 }  // namespace
 
-ITool* make_board_timing_card(std::string id, TimingCardLayout layout, std::string step_field) {
-    return new BoardTimingCard(std::move(id), std::move(layout), std::move(step_field));
-}
+ITool* make_board_timing_clock() { return new BoardTimingClock(); }
+ITool* make_board_timing_card() { return new BoardTimingCard(); }
 }

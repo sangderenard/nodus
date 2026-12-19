@@ -1,0 +1,41 @@
+// The house's power, below its transformer. Machine code: compiled with STUDIO_MACHINE_ROW, so no shell header opens
+// here. The simulation below is the one studio_house_power.cpp stepped in the shell, moved unchanged.
+#include "house_power_core.h"
+
+#include "tool_api.h"
+
+#include <algorithm>
+#include <cmath>
+#include <iomanip>
+#include <sstream>
+#include <stdexcept>
+#include <utility>
+
+namespace studio::machines {
+
+using Model = HousePowerModel;
+
+double Model::read(std::string_view column) const {
+    const auto value=state.find(column);
+    return value==state.end()?0.:value->second;
+}
+
+Model::Supply Model::supply(const std::string& id) const {
+    if (id=="utility") return Supply::utility;
+    if (feeders.empty()) return id=="transfer"?Supply::battery:Supply::utility;
+    auto it=std::ranges::find(feeders,id,&Feeder::id);
+    return it==feeders.end()?Supply::off:it->source;
+}
+
+bool Model::panel_closed(std::string_view panel) const {
+    const auto& own=panels.at(std::string(panel));
+    return (own.service_only || transfer_closed) && own.closed && !own.tripped;
+}
+
+double Model::branch_feed(const Breaker& branch) const {
+    if ((branch.ground_open && !branch.outlet_open()) || !branch.closed || branch.tripped || !panel_closed(branch.panel) || supply(branch.feeder)==Supply::off) return 0.;
+    const auto f=std::ranges::find(feeders,branch.feeder,&Feeder::id);
+    const auto source_v=read(supply(branch.feeder)==Supply::battery?"panel_v":"mains_v");
+    return std::max(0.,source_v-(f==feeders.end()?0.:f->drop_v));
+}
+

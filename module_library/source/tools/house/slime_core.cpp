@@ -1,8 +1,20 @@
 // The DT rack's Slime Core and DT System boards. Machine code: compiled with STUDIO_MACHINE_ROW, so no shell header
 // opens here.
+//
+// Neither row calls a law or runs a chip. The compiled slime laws are CPU law rows (cpu_fabric_dispatch) and the
+// integrator and the dt policy are deployed Python rows (python_row_workflow.h), all in the same table as these two
+// rows; the rows share the table object's fields. Request now, read later: a row writes a law's or chip's input
+// fields and raises its guard field, and reads the outputs on its next turn (the law or chip row, placed after it in
+// the table, has run in between). The guard fields (int64, optional: with none declared the rows simply run every
+// turn) are what a flow_if row's `condition` names, so the law and chip rows run only on the turn they were asked:
+//   slime_core   chip_run         the integrator row (state, controls, reset, step_s -> state, peak_speed)
+//                law_run          the scalar law row (strand, or each particle lane when the card is scalar)
+//                batch_law_run    the batch law row (the particle card)
+//   dt_system    chip_run         the dt policy row (step_s, peak_speed, step_limit_s, reset, window_s -> next_dt_s)
+// Table order: [house row] [flow_if .. law / chip row .. flow_end]. The law columns are the table's fields by the
+// names the settings' law_bind give each port; the particle columns are fields too (65536 values each, reset_vx 1).
 #include "slime_core.h"
-
-#include "python_row_tool.h"
+#include "row_settings.h"
 
 #include <algorithm>
 #include <cmath>
@@ -49,111 +61,74 @@ int64_t& step_reset(const ToolTableObject& table) {
     return *static_cast<int64_t*>(field);
 }
 
-void run_timing_chip(nodus::python_row::Interpreter& row,const ToolTableObject& table) {
-    std::string error;
-    if (row.execute_table(table,&error)!=nodus::python_row::Interpreter::TableResult::Executed)
-        throw std::runtime_error(error);
+// A guard field: int64, optional.
+void set_guard(const ToolTableObject& table,const char* name,int64_t value) {
+    uint64_t size{};
+    const char* storage{};
+    auto* field=table.field(table.host,name,&size,&storage);
+    if (field && size>=1 && storage && std::string_view(storage)=="int64") *static_cast<int64_t*>(field)=value;
 }
 
-class SlimeLawChip {
-public:
-    explicit SlimeLawChip(const std::filesystem::path& source) : row_(descriptor(source)) {}
+double* f64_field(const ToolTableObject& table,const std::string& name,std::uint64_t need) {
+    uint64_t size{};
+    const char* storage{};
+    auto* field=table.field(table.host,name.c_str(),&size,&storage);
+    if (!field || size<need || !storage || std::string_view(storage)!="float64") return nullptr;
+    return static_cast<double*>(field);
+}
 
-    void bind(nodus::python_row::TableCall call) {
-        std::string error;
-        if (!row_.bind_table_call(std::move(call),&error)) throw std::runtime_error(error);
-    }
-
-    double advance(const ToolTableObject& table,std::span<double> state,
-                   std::span<const double> controls,bool reset,double seconds) {
-        struct Fields {
-            const ToolTableObject& table;
-            uint64_t state_bytes, control_bytes;
-        } fields{table,state.size_bytes(),controls.size_bytes()};
-        ToolTableObject view{};
-        view.host=&fields;
-        view.field=[](void* host,const char* name,uint64_t* count,const char** storage) -> void* {
-            auto& fields=*static_cast<Fields*>(host);
-            auto* data=fields.table.field(fields.table.host,name,count,storage);
-            const std::string_view key(name);
-            const uint64_t used=key=="state" ? fields.state_bytes : key=="controls" ? fields.control_bytes : 0;
-            if (used) {
-                if (!data || *count<used || !*storage || std::string_view(*storage)!="uint8") return nullptr;
-                *count=used;
-            }
-            return data;
-        };
-        uint64_t size{};
-        const char* storage{};
-        auto* state_field=view.field(view.host,"state",&size,&storage);
-        auto* control_field=view.field(view.host,"controls",&size,&storage);
-        if (!state_field || !control_field) throw std::runtime_error("Missing Slime law buffers");
-        std::memcpy(state_field,state.data(),state.size_bytes());
-        std::memcpy(control_field,controls.data(),controls.size_bytes());
-        step_reset(view)=reset;
-        step_field(view,"step_s")=seconds;
-        run_timing_chip(row_,view);
-        std::memcpy(state.data(),state_field,state.size_bytes());
-        return step_field(view,"peak_speed");
-    }
-
-private:
-    static nodus::python_row::Descriptor descriptor(const std::filesystem::path& source) {
-        using namespace nodus::python_row;
-        Descriptor d;
-        d.tool_id="nodus.studio.slime.law";
-        d.tool_name="Slime law step";
-        d.source_path=source.string();
-        d.module_name="_nodus_slime_law";
-        d.callable_name="advance";
-        d.inputs={{"state",PrimitiveType::Bytes},{"controls",PrimitiveType::Bytes},
-                  {"reset",PrimitiveType::Int64},{"step_s",PrimitiveType::Float64}};
-        d.outputs={{"state",PrimitiveType::Bytes},{"peak_speed",PrimitiveType::Float64}};
-        return d;
-    }
-    nodus::python_row::Interpreter row_;
-};
+bool valid_order(const std::vector<std::string>& order) {
+    std::set<std::string> seen;
+    for (const auto& pin : order)
+        if (std::ranges::find(slime_ports,pin)==slime_ports.end() || !seen.insert(pin).second) return false;
+    return order.size()<=slime_ports.size();
+}
 
 struct DtSystem {
     using Range = DtRange;
 
-    DtSystem(const std::filesystem::path& source,double window,double limit,Range window_range,Range limit_range)
-        : chip(descriptor(source)), window(window), limit(limit),
-          window_range(window_range), limit_range(limit_range) {}
-
-    void steer(const ToolTableObject& table,double used,double speed,bool reset) {
+    void request_steer(const ToolTableObject& table,double used,double speed,bool reset) {
         step_reset(table)=reset;
         step_field(table,"step_s")=used;
         step_field(table,"peak_speed")=speed;
         step_field(table,"window_s")=window;
         step_field(table,"step_limit_s")=limit;
-        run_timing_chip(chip,table);
+        set_guard(table,"chip_run",1);
+    }
+
+    void take_steer(const ToolTableObject& table) {
+        steering=false;
         next=step_field(table,"next_dt_s");
         if (!(next>0.) || !std::isfinite(next)) throw std::runtime_error("Invalid managed dt proposal");
     }
 
-    static nodus::python_row::Descriptor descriptor(const std::filesystem::path& source) {
-        using namespace nodus::python_row;
-        Descriptor d;
-        d.tool_id="nodus.studio.dt.policy";
-        d.tool_name="Managed dt policy";
-        d.source_path=source.string();
-        d.module_name="_nodus_dt_policy";
-        d.callable_name="steer";
-        d.inputs={{"step_s",PrimitiveType::Float64},{"peak_speed",PrimitiveType::Float64},
-                  {"step_limit_s",PrimitiveType::Float64},{"reset",PrimitiveType::Int64}};
-        d.outputs={{"next_dt_s",PrimitiveType::Float64}};
-        return d;
+    // What follows a window's policy answer.
+    void settle(const LawMetrics& metrics) {
+        if (metrics.advanced) {
+            last_step_s=pending->seconds;
+            ++substeps;
+        }
+        if (!metrics.advanced && metrics.reset) {
+            // The law reset before committing this window. Retry its
+            // outstanding time at the cap, with a fresh controller.
+            next=0.;
+            remaining=0.;
+        } else if (pending->finish || !metrics.advanced) {
+            if (manual_window) --manual;
+            else elapsed-=active_window;
+            remaining=0.;
+            last_substeps=substeps;
+        } else remaining-=pending->seconds;
+        pending.reset();
     }
 
-    nodus::python_row::Interpreter chip;
-    int module{-1};
-    double window,limit,next{};
-    Range window_range,limit_range;
+    double window{1./60.},limit{1./240.},next{};
+    Range window_range{1./1000.,1.,1./1000.},limit_range{1.e-5,1./60.,1.e-5};
     double elapsed{},remaining{},active_window{};
     std::uint64_t request_id{};
     std::optional<LawStep> pending;
-    bool running{true}, manual_window{}, room_scheduled{};
+    bool running{true}, manual_window{}, room_scheduled{}, steering{};
+    LawMetrics held_metrics{};
     unsigned manual{},substeps{},last_substeps{};
     std::uint64_t clock_due{},clock_returned{},clock_runs{},clock_offers{};
     double last_step_s{}, last_clock{};
@@ -162,6 +137,12 @@ struct DtSystem {
     void execute(ToolStackContext& context) {
         const auto& ports=*context.row_ports;
         const auto& table=*context.object;
+        set_guard(table,"chip_run",0);
+        if (steering) {
+            // The policy row ran after the request: read its answer.
+            take_steer(table);
+            settle(held_metrics);
+        }
         bool granted=false;
         RoomTurn turn;
         while (slime_receive(context,turn,3)) {
@@ -192,27 +173,15 @@ struct DtSystem {
             }
         }
         LawMetrics metrics;
-        while (slime_receive(context,metrics,2)) {
+        while (!steering && slime_receive(context,metrics,2)) {
             if (!pending || pending->id!=metrics.id) continue;
             if (metrics.advanced) {
-                steer(table,pending->seconds,metrics.peak_speed,metrics.reset);
-                last_step_s=pending->seconds;
-                ++substeps;
-            }
-            if (!metrics.advanced && metrics.reset) {
-                // The law reset before committing this window. Retry its
-                // outstanding time at the cap, with a fresh controller.
-                next=0.;
-                remaining=0.;
-            } else if (pending->finish || !metrics.advanced) {
-                if (manual_window) --manual;
-                else elapsed-=active_window;
-                remaining=0.;
-                last_substeps=substeps;
-            } else remaining-=pending->seconds;
-            pending.reset();
+                request_steer(table,pending->seconds,metrics.peak_speed,metrics.reset);
+                held_metrics=metrics;
+                steering=true;
+            } else settle(metrics);
         }
-        if (pending || !ports.can_publish(ports.host,1,1)) return;
+        if (steering || pending || !ports.can_publish(ports.host,1,1)) return;
 
         const bool begin=remaining<=0.;
         if (begin && !(running && (room_scheduled ? granted : elapsed>=window)) && !manual) return;
@@ -233,47 +202,48 @@ struct DtSystem {
 };
 
 struct SlimeCore {
-    using Law = SlimeLaw;
     std::array<SlimeDial,slime_dials.size()> dials{};
-    std::unique_ptr<SlimeLawChip> law_chip;
     bool reset_dt{true};
     std::optional<LawMetrics> law_reply;
     std::vector<double> next_state, tick_controls;
     std::vector<std::string> order, batch_order;
-    Law batch_law{}, law{};
+    std::array<std::size_t,slime_ports.size()> port_indices{};
+    std::map<std::string,std::string> law_bind;
     enum Card { empty, scalar, batch };
     Card card=scalar;
-    struct Particles {
-        std::array<std::vector<double>,SL_COLUMNS> columns;
-        std::vector<uint8_t> events;
-        SlimeParticleColumns view{};
-        std::array<void*,SL_COLUMNS> buffers{};
-        explicit Particles(const std::vector<std::string>& order) : events(SLIME_PARTICLE_COUNT) {
-            view.count=SLIME_PARTICLE_COUNT;
-            view.broken=events.data();
-            for (std::size_t i=0;i<columns.size();++i) {
-                columns[i].resize(i==SL_RESET_VX ? 1 : view.count);
-                view.port[i]=columns[i].data();
-            }
-            std::set<std::size_t> seen;
-            for (std::size_t i=0;i<order.size();++i) {
-                const auto pin=std::ranges::find(slime_ports,order[i]);
-                const auto index=std::size_t(pin-slime_ports.begin());
-                if (pin==slime_ports.end() || !seen.insert(index).second)
-                    throw std::runtime_error("Invalid Slime particle card port");
-                buffers[i]=view.port[index];
-            }
-        }
-    };
-    std::unique_ptr<Particles> particles;
+
+    // The particle columns: fields of the table's object, named by law_bind; a column no law names is kept here.
+    bool has_particles{};
+    std::array<std::vector<double>,SL_COLUMNS> spare;
+    std::vector<uint8_t> events;
+    SlimeParticleColumns view{};
+    bool attached{}, seed_pending{};
+    double particle_x0{};
+
     SlimeState state;
     double fill{};
     int held_drop{-1};
     bool held{}, dirty{true};
     std::size_t next_drop{};
     std::uint64_t steps{}, splits{};
-    std::array<std::size_t,slime_ports.size()> port_indices{};
-    std::array<double,slime_ports.size()> fields{};
+    std::array<double,slime_ports.size()> own_fields{};
+    std::array<double*,slime_ports.size()> fields{};
+
+    // The step in flight: asked of the chip, then of the law, until its metrics can be answered.
+    enum class Phase { idle, chip, strand_law, strand_event, cloud_law, cloud_event };
+    struct Active { LawStep step{}; bool reset{}; std::size_t lanes{}; unsigned events{}; };
+    Phase phase=Phase::idle;
+    Active active;
+
+    const std::string& bound(std::size_t pin) const {
+        const auto found=law_bind.find(slime_ports[pin]);
+        return found==law_bind.end() ? names[pin] : found->second;
+    }
+    std::array<std::string,slime_ports.size()> names=[] {
+        std::array<std::string,slime_ports.size()> n;
+        for (std::size_t i=0;i<n.size();++i) n[i]=slime_ports[i];
+        return n;
+    }();
 
     bool has_event_card() const { return order.size()==slime_ports.size(); }
 
@@ -281,23 +251,30 @@ struct SlimeCore {
         return has_event_card() ? SlimeBreakMode(int(dials[slime_original_dials].value)) : SlimeBreakMode::detach_drop;
     }
 
+    void configure(std::array<SlimeDial,slime_dials.size()> new_dials,std::vector<std::string> new_order,
+                   std::vector<std::string> new_batch_order,std::map<std::string,std::string> binds) {
+        dials=new_dials;
+        order=std::move(new_order);
+        batch_order=std::move(new_batch_order);
+        law_bind=std::move(binds);
+        for (std::size_t i=0;i<order.size();++i)
+            port_indices[i]=std::size_t(std::ranges::find(slime_ports,order[i])-slime_ports.begin());
+        has_particles=!batch_order.empty();
+        events.assign(has_particles ? SLIME_PARTICLE_COUNT : 0,0);
+        card=scalar;
+        reset();
+    }
+
     void reset() {
         reset_dt=true;
-        const int scene=int(dials[slime_scene_dial].value);
-        state.cloud.count=particles && scene ? SLIME_PARTICLE_COUNT : 0;
-        if (state.cloud.count) {
-            auto& view=particles->view;
-            slime_seed(&view,scene);
-            for (unsigned i=0;i<view.count;++i) {
-                view.port[SL_X][i]+=dials[0].value-48.;
-                view.port[SL_Y][i]+=dials[1].value-125.;
-                view.port[SL_VX][i]+=dials[2].value-100.;
-                view.port[SL_VY][i]+=dials[3].value;
-                view.port[SL_FILL][i]*=dials[4].value;
-                view.port[SL_SIZE][i]*=dials[5].value/21.;
-                view.port[SL_LENGTH][i]*=dials[6].value/185.;
-            }
+        if (phase!=Phase::idle) {
+            // Abandon the step in flight; the dt board retries its time with a fresh controller.
+            law_reply=LawMetrics{active.step.id,0.,false,true};
+            phase=Phase::idle;
         }
+        const int scene=int(dials[slime_scene_dial].value);
+        state.cloud.count=has_particles && scene ? SLIME_PARTICLE_COUNT : 0;
+        seed_pending=state.cloud.count!=0;
         state.strand = {dials[0].value,dials[1].value,dials[2].value,dials[3].value,dials[5].value};
         state.drops = {};
         state.rest_length=dials[6].value;
@@ -307,176 +284,246 @@ struct SlimeCore {
         dirty=true;
     }
 
-    void bind_law(const std::map<std::string, std::string>& binds, unsigned width, const char* name) {
-        using nodus::python_row::PrimitiveType;
-        constexpr std::array input_names{"x","y","vx","vy","fill","size","length","pointer_x","pointer_y",
-            "held","drop","break_margin","drop_scale","drop_carry","reset_scale","reset_kick","refill_after_break"};
-        // dx_dt and dy_dt are aliases in the baked ABI.
-        constexpr std::array output_names{"vx","vy","dvx_dt","dvy_dt","dfill_dt"};
-        nodus::python_row::TableCall call;
-        call.name = name;
-        for (auto pin : input_names) call.inputs.push_back({binds.at(pin), PrimitiveType::Float64, width});
-        for (auto pin : output_names) call.outputs.push_back({binds.at(pin), PrimitiveType::Float64, width});
-        call.invoke = [this, binds, width](const ToolTableObject& object) {
-            const bool batched = card == batch;
-            if (card == empty || (batched && width != SLIME_PARTICLE_COUNT))
-                throw std::runtime_error("The seated law chip cannot serve this dt board call");
-            const auto& ordered = batched ? batch_order : order;
-            std::array<double*,slime_ports.size()> data{};
-            for (std::size_t i=0; i<ordered.size(); ++i) {
-                uint64_t count{};
-                const char* storage{};
-                data[i] = static_cast<double*>(object.field(object.host, binds.at(ordered[i]).c_str(), &count, &storage));
-                const auto need = ordered[i] == "reset_vx" ? 1u : width;
-                if (!data[i] || count < need || !storage || std::string_view(storage) != "float64")
-                    throw std::runtime_error("Incompatible native law bind for " + ordered[i]);
-            }
-            std::array<void*,slime_ports.size()> buffers{};
-            const std::int32_t extent{};
-            const auto call_count = batched ? 1u : width;
-            for (unsigned lane=0; lane<call_count; ++lane) {
-                for (std::size_t i=0; i<ordered.size(); ++i)
-                    buffers[i]=data[i]+(ordered[i]=="reset_vx" ? 0 : lane);
-                (batched ? batch_law : law)(buffers.data(),&extent);
-            }
-        };
-        law_chip->bind(std::move(call));
+    // Takes the table's fields for the law ports (scalar) and, in a cloud, the particle columns.
+    void attach(const ToolTableObject& table) {
+        const std::set<std::string_view> scalar_pins(order.begin(),order.end());
+        for (std::size_t pin=0;pin<fields.size();++pin) {
+            fields[pin]=&own_fields[pin];
+            if (!scalar_pins.contains(slime_ports[pin])) continue;
+            fields[pin]=f64_field(table,bound(pin),1);
+            if (!fields[pin]) throw std::runtime_error("Missing Slime law field "+bound(pin));
+        }
+        attached=false;
+        if (!state.cloud.count) return;
+        const std::set<std::string_view> batch_pins(batch_order.begin(),batch_order.end());
+        view.count=SLIME_PARTICLE_COUNT;
+        view.broken=events.data();
+        for (std::size_t pin=0;pin<SL_COLUMNS;++pin) {
+            const auto need=pin==SL_RESET_VX ? 1u : view.count;
+            view.port[pin]=f64_field(table,bound(pin),need);
+            if (view.port[pin]) continue;
+            if (batch_pins.contains(slime_ports[pin])) throw std::runtime_error("Missing Slime particle column "+bound(pin));
+            spare[pin].resize(need);
+            view.port[pin]=spare[pin].data();
+        }
+        attached=true;
+        particle_x0=view.port[SL_X][0];
     }
 
-    void evaluate(const SlimeParticle& particle, bool grabbed, bool drop) {
+    void seed() {
+        const int scene=int(dials[slime_scene_dial].value);
+        slime_seed(&view,scene);
+        for (unsigned i=0;i<view.count;++i) {
+            view.port[SL_X][i]+=dials[0].value-48.;
+            view.port[SL_Y][i]+=dials[1].value-125.;
+            view.port[SL_VX][i]+=dials[2].value-100.;
+            view.port[SL_VY][i]+=dials[3].value;
+            view.port[SL_FILL][i]*=dials[4].value;
+            view.port[SL_SIZE][i]*=dials[5].value/21.;
+            view.port[SL_LENGTH][i]*=dials[6].value/185.;
+        }
+        particle_x0=view.port[SL_X][0];
+    }
+
+    // The scalar law's inputs for a strand or drop, written to its fields; the law row answers by next turn.
+    void evaluate(const ToolTableObject& table,const SlimeParticle& particle,bool grabbed,bool drop) {
         const std::array inputs{particle.x,particle.y,particle.vx,particle.vy,fill,dials[5].value,
             dials[6].value,dials[7].value,dials[8].value,grabbed ? 1. : 0.,drop ? 1. : 0.};
-        std::ranges::copy(inputs,fields.begin());
-        std::array<void*,slime_ports.size()> buffers{};
+        for (std::size_t i=0;i<inputs.size();++i) *fields[i]=inputs[i];
         if (has_event_card()) {
             // The event settings follow the mode dial in the authored panel.
             for (std::size_t i=0;i<slime_event_inputs;++i)
-                fields[slime_original_ports+i]=dials[slime_original_dials+1+i].value;
+                *fields[slime_original_ports+i]=dials[slime_original_dials+1+i].value;
         }
-        for (std::size_t i=0;i<order.size();++i) buffers[i]=&fields[port_indices[i]];
-        const std::int32_t scalar_extent{};
-        law(buffers.data(),&scalar_extent);
+        set_guard(table,"law_run",1);
     }
 
-    void evaluate_particles() {
-        auto& p=*particles;
-        const std::int32_t extent{};
-        if (card==batch) {
-            batch_law(p.buffers.data(),&extent);
-            return;
-        }
-        std::array<void*,slime_ports.size()> buffers{};
-        for (unsigned lane=0;lane<p.view.count;++lane) {
-            for (std::size_t i=0;i<order.size();++i) {
-                const auto pin=port_indices[i];
-                buffers[i]=p.view.port[pin]+(pin==SL_RESET_VX ? 0 : lane);
-            }
-            law(buffers.data(),&extent);
-        }
+    void ask_particle_law(const ToolTableObject& table) {
+        set_guard(table,card==batch ? "batch_law_run" : "law_run",1);
     }
 
-    double integrate_particles(const ToolTableObject& table,const LawStep& step) {
-        auto& p=*particles;
-        const auto lanes=p.view.count;
-        if (step.begin) {
-            slime_force(&p.view,dials[7].value,dials[8].value,held);
-            for (std::size_t pin=0;pin<slime_event_inputs;++pin)
-                std::fill_n(p.view.port[SL_MARGIN+pin],p.view.count,dials[slime_original_dials+1+pin].value);
-            next_state.resize(5 * std::size_t(lanes));
-            tick_controls.resize(12 * std::size_t(lanes));
-            for (std::size_t i=0; i<5; ++i)
-                std::copy_n(p.view.port[i],lanes,next_state.data()+i*lanes);
-            for (std::size_t i=0; i<6; ++i) {
-                std::copy_n(p.view.port[SL_SIZE+i],lanes,tick_controls.data()+i*lanes);
-                std::copy_n(p.view.port[SL_MARGIN+i],lanes,tick_controls.data()+(i+6)*lanes);
-            }
-        }
-        const auto speed=law_chip->advance(table,next_state,tick_controls,reset_dt,step.seconds);
-        reset_dt=false;
-        if (!step.finish) return speed;
-        for (std::size_t i=0; i<4; ++i)
-            std::copy_n(next_state.data()+i*lanes,lanes,p.view.port[i]);
-        evaluate_particles();
-        const int mode=int(break_mode());
-        const auto events=slime_finish_tick(&p.view,mode,next_state.data()+4*lanes);
-        if (events) {
-            evaluate_particles();
-            slime_apply_events(&p.view,mode);
-        }
-        splits+=events;
-        ++steps;
-        dirty=true;
-        return speed;
-    }
-
-    void sample_particles() {
-        if (!state.cloud.count) return;
-        const auto& view=particles->view;
-        for (unsigned i=0;i<view.count;++i)
-            state.cloud.points[i]={float(view.port[SL_X][i]),float(view.port[SL_Y][i]),float(view.port[SL_DROP][i])};
-    }
-
-    LawMetrics integrate(const ToolTableObject& table,const LawStep& step) {
-        if (card==empty) return {step.id,0.,false,false};
-        if (reset_dt && !step.initial_proposal) return {step.id,0.,false,true};
-        const bool reset=reset_dt;
-        if (state.cloud.count)
-            return {step.id,integrate_particles(table,step),true,reset};
-        auto& strand = state.strand;
-        std::array<SlimeParticle*, SlimeGeometry::drops + 1> points{&strand};
-        std::array<bool, SlimeGeometry::drops + 1> grabbed{held && held_drop<0};
+    // The points the integrator moves: the strand, then each live drop.
+    std::size_t collect(std::array<SlimeParticle*,SlimeGeometry::drops+1>& points,
+                        std::array<bool,SlimeGeometry::drops+1>& grabbed) {
+        points={&state.strand};
+        grabbed={};
+        grabbed[0]=held && held_drop<0;
         std::size_t lanes=1;
         for (std::size_t i=0;i<state.drops.size();++i) {
             if (!state.drops[i].radius) continue;
             grabbed[lanes]=held && int(i)==held_drop;
             points[lanes++]=&state.drops[i];
         }
+        return lanes;
+    }
+
+    // The integrator row's fields. Its row takes the bytes it is sent, so only the used part is written.
+    void ask_chip(const ToolTableObject& table) {
+        const auto state_bytes=next_state.size()*sizeof(double), control_bytes=tick_controls.size()*sizeof(double);
+        uint64_t size{};
+        const char* storage{};
+        auto* state_field=static_cast<uint8_t*>(table.field(table.host,"state",&size,&storage));
+        if (!state_field || size<state_bytes || !storage || std::string_view(storage)!="uint8")
+            throw std::runtime_error("Missing Slime law buffers");
+        auto* control_field=static_cast<uint8_t*>(table.field(table.host,"controls",&size,&storage));
+        if (!control_field || size<control_bytes || !storage || std::string_view(storage)!="uint8")
+            throw std::runtime_error("Missing Slime law buffers");
+        std::memcpy(state_field,next_state.data(),state_bytes);
+        std::memcpy(control_field,tick_controls.data(),control_bytes);
+        step_reset(table)=active.reset;
+        step_field(table,"step_s")=active.step.seconds;
+        set_guard(table,"chip_run",1);
+    }
+
+    double read_chip(const ToolTableObject& table) {
+        const auto state_bytes=next_state.size()*sizeof(double);
+        uint64_t size{};
+        const char* storage{};
+        auto* state_field=static_cast<uint8_t*>(table.field(table.host,"state",&size,&storage));
+        if (!state_field || size<state_bytes) throw std::runtime_error("Missing Slime law buffers");
+        std::memcpy(next_state.data(),state_field,state_bytes);
+        return step_field(table,"peak_speed");
+    }
+
+    void sample_particles() {
+        if (!state.cloud.count || !attached) return;
+        for (unsigned i=0;i<view.count;++i)
+            state.cloud.points[i]={float(view.port[SL_X][i]),float(view.port[SL_Y][i]),float(view.port[SL_DROP][i])};
+    }
+
+    // A step arrives: its metrics at once when nothing is asked of the chip, else once the chip and law have answered.
+    std::optional<LawMetrics> begin_step(const ToolTableObject& table,const LawStep& step) {
+        if (card==empty) return LawMetrics{step.id,0.,false,false};
+        if (reset_dt && !step.initial_proposal) return LawMetrics{step.id,0.,false,true};
+        active={step,reset_dt,0,0};
         if (step.begin) {
-            next_state.resize(5*lanes);
-            tick_controls.resize(12*lanes);
-            for (std::size_t i=0; i<lanes; ++i) {
-                const auto& point=*points[i];
-                const std::array values{point.x,point.y,point.vx,point.vy,fill};
-                const std::array controls{dials[5].value,dials[6].value,dials[7].value,dials[8].value,
-                    grabbed[i] ? 1. : 0., i ? 1. : 0.,
-                    dials[10].value,dials[11].value,dials[12].value,dials[13].value,dials[14].value,dials[15].value};
-                for (std::size_t col=0; col<values.size(); ++col) next_state[col*lanes+i]=values[col];
-                for (std::size_t col=0; col<controls.size(); ++col) tick_controls[col*lanes+i]=controls[col];
+            if (state.cloud.count) {
+                const auto lanes=std::size_t(view.count);
+                slime_force(&view,dials[7].value,dials[8].value,held);
+                for (std::size_t pin=0;pin<slime_event_inputs;++pin)
+                    std::fill_n(view.port[SL_MARGIN+pin],view.count,dials[slime_original_dials+1+pin].value);
+                next_state.resize(5*lanes);
+                tick_controls.resize(12*lanes);
+                for (std::size_t i=0; i<5; ++i)
+                    std::copy_n(view.port[i],lanes,next_state.data()+i*lanes);
+                for (std::size_t i=0; i<6; ++i) {
+                    std::copy_n(view.port[SL_SIZE+i],lanes,tick_controls.data()+i*lanes);
+                    std::copy_n(view.port[SL_MARGIN+i],lanes,tick_controls.data()+(i+6)*lanes);
+                }
+            } else {
+                std::array<SlimeParticle*,SlimeGeometry::drops+1> points{};
+                std::array<bool,SlimeGeometry::drops+1> grabbed{};
+                const auto lanes=collect(points,grabbed);
+                next_state.resize(5*lanes);
+                tick_controls.resize(12*lanes);
+                for (std::size_t i=0; i<lanes; ++i) {
+                    const auto& point=*points[i];
+                    const std::array values{point.x,point.y,point.vx,point.vy,fill};
+                    const std::array controls{dials[5].value,dials[6].value,dials[7].value,dials[8].value,
+                        grabbed[i] ? 1. : 0., i ? 1. : 0.,
+                        dials[10].value,dials[11].value,dials[12].value,dials[13].value,dials[14].value,dials[15].value};
+                    for (std::size_t col=0; col<values.size(); ++col) next_state[col*lanes+i]=values[col];
+                    for (std::size_t col=0; col<controls.size(); ++col) tick_controls[col*lanes+i]=controls[col];
+                }
             }
         }
-        const auto speed=law_chip->advance(table,next_state,tick_controls,reset,step.seconds);
-        reset_dt=false;
-        if (!step.finish) return {step.id,speed,true,reset};
-        for (std::size_t i=0; i<lanes; ++i) {
-            auto& point=*points[i];
-            point.x=next_state[i]; point.y=next_state[lanes+i];
-            point.vx=next_state[2*lanes+i]; point.vy=next_state[3*lanes+i];
-            if (i && !grabbed[i] && point.y+point.radius>=330.) point={};
+        active.lanes=next_state.size()/5;
+        ask_chip(table);
+        phase=Phase::chip;
+        return std::nullopt;
+    }
+
+    LawMetrics answer(double speed) {
+        phase=Phase::idle;
+        return {active.step.id,speed,true,active.reset};
+    }
+
+    // One turn on: what the chip or the law row left in the fields since the request.
+    std::optional<LawMetrics> continue_step(const ToolTableObject& table) {
+        const auto step=active.step;
+        const auto lanes=active.lanes;
+        switch (phase) {
+        case Phase::chip: {
+            speed=read_chip(table);
+            reset_dt=false;
+            if (!step.finish) return answer(speed);
+            if (state.cloud.count) {
+                for (std::size_t i=0; i<4; ++i)
+                    std::copy_n(next_state.data()+i*lanes,lanes,view.port[i]);
+                ask_particle_law(table);
+                phase=Phase::cloud_law;
+                return std::nullopt;
+            }
+            std::array<SlimeParticle*,SlimeGeometry::drops+1> points{};
+            std::array<bool,SlimeGeometry::drops+1> grabbed{};
+            const auto count=collect(points,grabbed);
+            for (std::size_t i=0; i<count; ++i) {
+                auto& point=*points[i];
+                point.x=next_state[i]; point.y=next_state[count+i];
+                point.vx=next_state[2*count+i]; point.vy=next_state[3*count+i];
+                if (i && !grabbed[i] && point.y+point.radius>=330.) point={};
+            }
+            evaluate(table,state.strand,grabbed[0],false);
+            phase=Phase::strand_law;
+            return std::nullopt;
         }
-        evaluate(strand,grabbed[0],false);
-        strand.y=std::max(fields[14],strand.y);
-        strand.radius=dials[5].value;
-        state.rest_length=dials[6].value;
-        const auto mode=break_mode();
-        if (mode!=SlimeBreakMode::disabled && std::hypot(strand.x,strand.y)>fields[15]) {
-            // Evaluate the event at the integrated tip with the pre-step fill.
-            evaluate(strand,held && held_drop<0,false);
-            if (mode==SlimeBreakMode::detach_drop) {
+        case Phase::strand_law: {
+            auto& strand=state.strand;
+            strand.y=std::max(*fields[14],strand.y);
+            strand.radius=dials[5].value;
+            state.rest_length=dials[6].value;
+            const auto mode=break_mode();
+            if (mode!=SlimeBreakMode::disabled && std::hypot(strand.x,strand.y)>*fields[15]) {
+                // Evaluate the event at the integrated tip with the pre-step fill.
+                evaluate(table,strand,held && held_drop<0,false);
+                phase=Phase::strand_event;
+                return std::nullopt;
+            }
+            fill=std::min(1.,next_state[4*lanes]);
+            ++steps;
+            dirty=true;
+            return answer(speed);
+        }
+        case Phase::strand_event: {
+            auto& strand=state.strand;
+            if (break_mode()==SlimeBreakMode::detach_drop) {
                 std::size_t slot=next_drop;
                 if (held && int(slot)==held_drop) slot=(slot+1)%state.drops.size();
                 next_drop=(slot+1)%state.drops.size();
-                const auto drop_vx=has_event_card() ? fields[slime_drop_vx] : strand.vx*.5;
-                const auto drop_vy=has_event_card() ? fields[slime_drop_vy] : strand.vy*.5;
-                state.drops[slot]={strand.x,strand.y,drop_vx,drop_vy,fields[16]};
+                const auto drop_vx=has_event_card() ? *fields[slime_drop_vx] : strand.vx*.5;
+                const auto drop_vy=has_event_card() ? *fields[slime_drop_vy] : strand.vy*.5;
+                state.drops[slot]={strand.x,strand.y,drop_vx,drop_vy,*fields[16]};
             }
-            strand={fields[17],fields[18],fields[19],fields[20],strand.radius};
-            fill=has_event_card() ? fields[slime_reset_fill] : 0.;
+            strand={*fields[17],*fields[18],*fields[19],*fields[20],strand.radius};
+            fill=has_event_card() ? *fields[slime_reset_fill] : 0.;
             ++splits;
-        } else fill=std::min(1.,next_state[4*lanes]);
-        ++steps;
-        dirty=true;
-        return {step.id,speed,true,reset};
+            ++steps;
+            dirty=true;
+            return answer(speed);
+        }
+        case Phase::cloud_law: {
+            const int mode=int(break_mode());
+            active.events=slime_finish_tick(&view,mode,next_state.data()+4*lanes);
+            if (active.events) {
+                ask_particle_law(table);
+                phase=Phase::cloud_event;
+                return std::nullopt;
+            }
+            ++steps;
+            dirty=true;
+            return answer(speed);
+        }
+        case Phase::cloud_event:
+            slime_apply_events(&view,int(break_mode()));
+            splits+=active.events;
+            ++steps;
+            dirty=true;
+            return answer(speed);
+        case Phase::idle: break;
+        }
+        return std::nullopt;
     }
+    double speed{};
 
     void command(const SlimeCommand& order) {
         if (order.dial>=0 && order.dial<int(dials.size())) {
@@ -506,27 +553,42 @@ struct SlimeCore {
 
 class SlimeCoreRow final : public ITool {
 public:
-    SlimeCoreRow(const char* id, SlimeCoreConfig config) : id_(id) {
-        auto& c = core_;
-        c.dials = config.dials;
-        c.order = std::move(config.order);
-        c.batch_order = std::move(config.batch_order);
-        c.port_indices = config.port_indices;
-        c.law = config.law;
-        c.batch_law = config.batch_law;
-        const bool has_particles = config.batch_law != nullptr;
-        if (has_particles) c.particles = std::make_unique<Particles>(c.batch_order);
-        c.law_chip = std::make_unique<SlimeLawChip>(config.law_program);
-        c.bind_law(config.law_bind,1,"law_scalar");
-        if (has_particles) c.bind_law(config.law_bind,SLIME_PARTICLE_COUNT,"law_batch");
-        c.reset();
-    }
-    const char* id_cstr() const noexcept override { return id_; }
-    const char* name_cstr() const noexcept override { return id_; }
+    SlimeCoreRow() { core_.configure(core_.dials,{},{},{}); }
+    const char* id_cstr() const noexcept override { return "slime_core"; }
+    const char* name_cstr() const noexcept override { return "Slime core"; }
     void initialize(const ToolInitContext&) override {}
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
+    // Settings: the dials, the scalar and batch law's port order, and the table field each law port is (magic 'HSLC',
+    // version 1).
+    bool serialize(OutputArchive& out) const override {
+        house::Writer w{out};
+        std::vector<std::string> pins, fields;
+        for (const auto& [pin,field] : core_.law_bind) { pins.push_back(pin); fields.push_back(field); }
+        return house::open_settings(w, house::magic("HSLC"), 1) &&
+               w(core_.dials)(core_.order)(core_.batch_order)(pins)(fields).ok;
+    }
+    bool deserialize(InputArchive& in) override {
+        house::Reader r{in};
+        std::array<SlimeDial,slime_dials.size()> dials{};
+        std::vector<std::string> order, batch_order, pins, fields;
+        if (!house::open_settings(r, house::magic("HSLC"), 1) || !r(dials)(order)(batch_order)(pins)(fields).ok ||
+            !valid_order(order) || !valid_order(batch_order) || pins.size()!=fields.size() ||
+            (!order.empty() && order.size()!=slime_original_ports && order.size()!=slime_ports.size()))
+            return false;
+        std::map<std::string,std::string> binds;
+        for (std::size_t i=0;i<pins.size();++i) {
+            if (std::ranges::find(slime_ports,pins[i])==slime_ports.end() || fields[i].empty() ||
+                !binds.emplace(pins[i],fields[i]).second) return false;
+        }
+        for (const auto& dial : dials)
+            if (!std::isfinite(dial.value) || !std::isfinite(dial.low) || !std::isfinite(dial.high) ||
+                !std::isfinite(dial.step) || dial.low>dial.high) return false;
+        core_.configure(dials,std::move(order),std::move(batch_order),std::move(binds));
+        published_=false;
+        return true;
+    }
     int32_t row_port_count() const override { return 6; }
     ToolRowPort row_port(int32_t pin) const override {
         const auto at = .22f+.13f*pin;
@@ -544,11 +606,16 @@ public:
         if (!context.row_ports || !context.object) return;
         auto& core = core_;
         const auto& ports = *context.row_ports;
+        const auto& table = *context.object;
         try {
+            // The law and chip rows ran since the last turn: their guards are spent.
+            set_guard(table,"chip_run",0);
+            set_guard(table,"law_run",0);
+            set_guard(table,"batch_law_run",0);
             bool changed = !published_;
             for (SlimeCard seated; slime_receive(context,seated,4);) {
                 const auto card = seated == SlimeCard::empty ? SlimeCore::empty :
-                    seated == SlimeCard::batch && core.particles ? SlimeCore::batch : SlimeCore::scalar;
+                    seated == SlimeCard::batch && core.has_particles ? SlimeCore::batch : SlimeCore::scalar;
                 if (card == core.card) continue;
                 core.card = card;
                 changed = true;
@@ -564,10 +631,18 @@ public:
                     dial.value = std::clamp(order.elapsed,dial.low,dial.high);
                 } else core.command(order);
             }
-            if (!core.law_reply && ports.can_publish(ports.host,3,1)) {
+            core.attach(table);
+            if (core.seed_pending && core.attached) {
+                core.seed();
+                core.seed_pending = false;
+            }
+            if (core.phase != SlimeCore::Phase::idle) {
+                core.law_reply = core.continue_step(table);
+                changed = true;
+            } else if (!core.law_reply && ports.can_publish(ports.host,3,1)) {
                 LawStep step;
                 if (slime_receive(context,step,2)) {
-                    core.law_reply = core.integrate(*context.object,step);
+                    core.law_reply = core.begin_step(table,step);
                     changed = true;
                 }
             }
@@ -584,7 +659,7 @@ public:
                 auto& s = status_;
                 for (std::size_t i = 0; i < s.dials.size(); ++i) s.dials[i] = core.dials[i].value;
                 s.fill = core.fill;
-                s.particle_x0 = core.particles ? core.particles->view.port[SL_X][0] : 0.;
+                s.particle_x0 = core.particle_x0;
                 s.steps = core.steps;
                 s.splits = core.splits;
                 s.revision = core.state.revision;
@@ -602,8 +677,6 @@ public:
         }
     }
 private:
-    using Particles = SlimeCore::Particles;
-    const char* id_;
     SlimeCore core_;
     SlimeCoreStatus status_;
     bool published_{};
@@ -611,14 +684,35 @@ private:
 
 class DtSystemRow final : public ITool {
 public:
-    DtSystemRow(const char* id, DtConfig config)
-        : id_(id), dt_(config.program,config.window,config.limit,config.window_range,config.limit_range) {}
-    const char* id_cstr() const noexcept override { return id_; }
-    const char* name_cstr() const noexcept override { return id_; }
+    const char* id_cstr() const noexcept override { return "dt_system"; }
+    const char* name_cstr() const noexcept override { return "DT system"; }
     void initialize(const ToolInitContext&) override {}
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
+    // Settings: the window and step limit and their dial ranges (magic 'HDTS', version 1).
+    bool serialize(OutputArchive& out) const override {
+        house::Writer w{out};
+        return house::open_settings(w, house::magic("HDTS"), 1) &&
+               w(dt_.window)(dt_.limit)(dt_.window_range)(dt_.limit_range).ok;
+    }
+    bool deserialize(InputArchive& in) override {
+        house::Reader r{in};
+        double window{}, limit{};
+        DtRange window_range{}, limit_range{};
+        if (!house::open_settings(r, house::magic("HDTS"), 1) || !r(window)(limit)(window_range)(limit_range).ok ||
+            !(window>0.) || !(limit>0.) || !std::isfinite(window) || !std::isfinite(limit) ||
+            !(window_range.low<=window_range.high) || !(limit_range.low<=limit_range.high) ||
+            !std::isfinite(window_range.step) || !std::isfinite(limit_range.step) ||
+            !std::isfinite(window_range.low) || !std::isfinite(window_range.high) ||
+            !std::isfinite(limit_range.low) || !std::isfinite(limit_range.high))
+            return false;
+        dt_.window=window;
+        dt_.limit=limit;
+        dt_.window_range=window_range;
+        dt_.limit_range=limit_range;
+        return true;
+    }
     int32_t row_port_count() const override { return 6; }
     ToolRowPort row_port(int32_t pin) const override {
         const auto at = .22f+.13f*pin;
@@ -647,12 +741,11 @@ public:
         }
     }
 private:
-    const char* id_;
     DtSystem dt_;
     DtStatus status_{-1.};
 };
 } // namespace
 
-ITool* make_slime_core(const char* id, SlimeCoreConfig config) { return new SlimeCoreRow(id,std::move(config)); }
-ITool* make_dt_system(const char* id, DtConfig config) { return new DtSystemRow(id,std::move(config)); }
+ITool* make_slime_core() { return new SlimeCoreRow(); }
+ITool* make_dt_system() { return new DtSystemRow(); }
 } // namespace studio::machines

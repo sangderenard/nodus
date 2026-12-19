@@ -1,6 +1,7 @@
 // Light and Light Controls. Machine code: compiled with STUDIO_MACHINE_ROW, so no shell header opens here.
 #include "light_board.h"
 
+#include "row_settings.h"
 #include "tool_api.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 
@@ -31,9 +32,34 @@ double table_dt(const ToolTableObject& table) {
 
 class Light final : public ITool {
 public:
-    Light(std::string id, LightConfig config) : id_(std::move(id)), c_(std::move(config)), observed_seed_(c_.map_seed) {}
+    Light() = default;
     ~Light() override { if (pending_) nodus_tensor_destroy(pending_); }
-    const char* id_cstr() const noexcept override { return id_.c_str(); }
+    const char* id_cstr() const noexcept override { return "light"; }
+    // Settings: the map seed, Ethernet address, stops, sources and source lists (magic 'LITE', version 1).
+    bool serialize(OutputArchive& out) const override {
+        house::Writer w{out};
+        if (!house::open_settings(w,house::magic("LITE"),1) ||
+            !w(c_.map_seed)(c_.ethernet_address)(c_.scene_limits)(c_.exposure_limits)(std::uint64_t(c_.sources.size())).ok)
+            return false;
+        for (const auto& source : c_.sources) w(source.first)(source.second);
+        return w(c_.source_lists[0])(c_.source_lists[1]).ok;
+    }
+    bool deserialize(InputArchive& in) override {
+        house::Reader r{in};
+        LightConfig c;
+        std::uint64_t count{};
+        if (!house::open_settings(r,house::magic("LITE"),1) ||
+            !r(c.map_seed)(c.ethernet_address)(c.scene_limits)(c.exposure_limits)(count).ok ||
+            c.scene_limits < 1 || c.exposure_limits < 1 || count > 4096)
+            return false;
+        c.sources.resize(std::size_t(count));
+        for (auto& source : c.sources) r(source.first)(source.second);
+        if (!r(c.source_lists[0])(c.source_lists[1]).ok) return false;
+        if (!c.sources.empty() && (c.source_lists[0].empty() || c.source_lists[1].empty())) return false;
+        c_ = std::move(c);
+        observed_seed_ = c_.map_seed;
+        return true;
+    }
     const char* name_cstr() const noexcept override { return "Light"; }
     void initialize(const ToolInitContext&) override {}
     void shutdown() override {}
@@ -62,8 +88,16 @@ public:
         if (!context.row_ports || !context.object) return;
         const auto& port = *context.row_ports;
         const auto& table = *context.object;
+        std::uint64_t probe{};
+        const char* kind{};
+        if (!table.field(table.host,"adjustments",&probe,&kind)) return;   // not Light's table: nothing to do
         try {
             if (!started_) start(table);
+            // The thermal law's answer from the last turn.
+            if (auto& ready = *columns<double>(table,"thermal_ready"); ready != 0.) {
+                std::copy_n(columns<double>(table,"thermal_next",48),48,columns<double>(table,"temperature",48));
+                ready = 0.;
+            }
             bool sent = false, changed = false;
             std::size_t size{};
             if (!pending_) port.consume(port.host,0,&pending_,sizeof(pending_),&size);
@@ -233,24 +267,27 @@ private:
         auto& phase = *columns<double>(table,"phase");
         if (!*columns<std::int64_t>(table,"hold")) phase = std::fmod(phase+dt*setting[light_slot_rate],6.283185307179586);
         auto* previous = columns<double>(table,"temperature",48);
-        std::array<double,48> next{};
+        auto* neighbor_in = columns<double>(table,"thermal_neighbors",48);
+        auto* load_in = columns<double>(table,"thermal_load",48);
+        auto* radius_in = columns<double>(table,"thermal_radius",48);
+        *columns<double>(table,"thermal_dt") = dt;
+        *columns<double>(table,"thermal_diffusion") = setting[light_slot_diffusion];
+        *columns<double>(table,"thermal_cooling") = setting[light_slot_cooling];
         for (int ring=0; ring<3; ++ring) for (int sector=0; sector<16; ++sector) {
             const auto i = ring*16+sector;
             const double neighbors = .25*(previous[ring*16+(sector+15)%16]+previous[ring*16+(sector+1)%16]+
                                           previous[std::max(0,ring-1)*16+sector]+previous[std::min(2,ring+1)*16+sector]);
             const double spot = .5+.5*std::cos(sector*.392699081698724-phase);
             const auto hotspot = .975 + setting[light_slot_contrast]*(.55+.85*spot-.975);
-            const double values[]{previous[i],neighbors,(170.+540.*load)*hotspot*setting[light_slot_heat],
-                                  ring*.5,dt,setting[light_slot_diffusion],setting[light_slot_cooling]};
-            std::array<double,7> inputs{};
-            for (std::size_t k = 0; k < (c_.expanded ? 7u : 5u); ++k) inputs[c_.input_slots[k]] = values[k];
-            c_.thermal(inputs.data(),&next[i]);
+            neighbor_in[i] = neighbors;
+            load_in[i] = (170.+540.*load)*hotspot*setting[light_slot_heat];
+            radius_in[i] = ring*.5;
         }
-        std::copy(next.begin(),next.end(),previous);
+        // The law row after this one computes thermal_next; it is taken into temperature next turn.
+        *columns<double>(table,"thermal_ready") = 1.;
         return true;
     }
 
-    std::string id_;
     LightConfig c_;
     std::uint64_t pending_{};
     std::uint32_t observed_seed_{};
@@ -266,8 +303,28 @@ private:
 
 class Panel final : public ITool {
 public:
-    Panel(std::string id, LightPanelConfig config) : id_(std::move(id)), c_(config) {}
-    const char* id_cstr() const noexcept override { return id_.c_str(); }
+    Panel() = default;
+    const char* id_cstr() const noexcept override { return "light_panel"; }
+    // Settings: each knob's low, high, initial and step (magic 'LPAN', version 1).
+    bool serialize(OutputArchive& out) const override {
+        house::Writer w{out};
+        if (!house::open_settings(w,house::magic("LPAN"),1)) return false;
+        for (const auto& knob : c_.knobs) w(knob.low)(knob.high)(knob.initial)(knob.step);
+        return w.ok;
+    }
+    bool deserialize(InputArchive& in) override {
+        house::Reader r{in};
+        LightPanelConfig c;
+        if (!house::open_settings(r,house::magic("LPAN"),1)) return false;
+        for (auto& knob : c.knobs) r(knob.low)(knob.high)(knob.initial)(knob.step);
+        if (!r.ok) return false;
+        for (const auto& knob : c.knobs)
+            if (!(knob.low < knob.high) || knob.initial < knob.low || knob.initial > knob.high || !(knob.step > 0.))
+                return false;
+        c_ = c;
+        started_ = false;
+        return true;
+    }
     const char* name_cstr() const noexcept override { return "Light Controls"; }
     void initialize(const ToolInitContext&) override {}
     void shutdown() override {}
@@ -287,8 +344,21 @@ public:
         if (!context.row_ports || !context.object) return;
         const auto& port = *context.row_ports;
         const auto& table = *context.object;
+        std::uint64_t probe{};
+        const char* kind{};
+        if (!table.field(table.host,"position",&probe,&kind)) return;   // not Light Controls' table: nothing to do
         try {
             auto* position = columns<double>(table,"position",light_adjustment_count);
+            if (auto& ready = *columns<double>(table,"servo_ready"); ready != 0.) {
+                // The servo law's answer from the last turn.
+                const auto* next = columns<double>(table,"servo_next",light_adjustment_count);
+                for (int i = 0; i < light_adjustment_count; ++i) {
+                    const auto value = std::clamp(next[i],0.,1.);
+                    changed_ = changed_ || value != position[i];
+                    position[i] = value;
+                }
+                ready = 0.;
+            }
             if (!started_) {
                 for (int i=0; i<light_adjustment_count; ++i) {
                     const auto& k = c_.knobs[std::size_t(i)];
@@ -308,7 +378,7 @@ public:
                     changed_ = true;
                 }
             }
-            step(position,table_dt(table));
+            step(table,table_dt(table));
             if (changed_ && port.can_publish(port.host,2+light_adjustment_count+light_source_commands,1)) {
                 LightKnobs out{};
                 std::copy_n(position,light_adjustment_count,out.begin());
@@ -331,22 +401,16 @@ public:
         }
     }
 private:
-    void step(double* position, double dt) {
+    void step(const ToolTableObject& table, double dt) {
         if (!dt || std::all_of(lanes_.begin(),lanes_.end(),[](double item) { return item == 0.; })) return;
-        std::array<double,19> input{};
-        input[c_.slots[0]] = dt;
-        for (std::size_t lane=0; lane<lanes_.size(); ++lane) input[c_.slots[lane+3]] = lanes_[lane];
-        for (std::size_t i=0; i<c_.knobs.size(); ++i) {
-            input[c_.slots[1]] = double(i+1);
-            input[c_.slots[2]] = position[i];
-            double next{};
-            c_.servo(input.data(),&next);
-            next = std::clamp(next,0.,1.);
-            changed_ = changed_ || next != position[i];
-            position[i] = next;
-        }
+        *columns<double>(table,"servo_dt") = dt;
+        auto* channel = columns<double>(table,"servo_channel",light_adjustment_count);
+        for (int i = 0; i < light_adjustment_count; ++i) channel[i] = double(i+1);
+        for (std::size_t lane=0; lane<lanes_.size(); ++lane)
+            *columns<double>(table,("servo_lane_"+std::to_string(lane/2+1)+(lane%2 ? "_value" : "_channel")).c_str()) = lanes_[lane];
+        // The law row after this one computes servo_next for every knob; it is taken into position next turn.
+        *columns<double>(table,"servo_ready") = 1.;
     }
-    std::string id_;
     LightPanelConfig c_;
     LightServoLanes lanes_{};
     bool started_{}, changed_{true};
@@ -354,7 +418,7 @@ private:
 
 } // namespace
 
-ITool* make_light(std::string id, LightConfig config) { return new Light(std::move(id), std::move(config)); }
-ITool* make_light_panel(std::string id, LightPanelConfig config) { return new Panel(std::move(id), config); }
+ITool* make_light() { return new Light(); }
+ITool* make_light_panel() { return new Panel(); }
 
 } // namespace studio::machines

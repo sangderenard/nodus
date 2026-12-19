@@ -5,28 +5,72 @@
 
 #include "tool_api.h"
 #include "record_out.h"
+#include "row_settings.h"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <string_view>
 
 namespace studio::machines {
 namespace {
+// The law's columns are fields of the table's object, float64: inputs latitude_deg, longitude_deg, heading_deg, days;
+// outputs sun_x, sun_y, sun_z, sun_elevation_deg, sun_azimuth_deg, sun_declination_deg, moon_x, moon_y, moon_z,
+// moon_elevation_deg, moon_azimuth_deg, moon_illuminated, local_sidereal_deg. The CPU law row (object mode, batch 1,
+// steps 1) follows this row in the table. This row writes the inputs on one tick and reads the outputs on the next:
+// the sky is one tick behind the moment it was worked out for.
+struct Fields {
+    double *latitude{}, *longitude{}, *heading{}, *days{};
+    double *sun_x{}, *sun_y{}, *sun_z{}, *sun_elevation{}, *sun_azimuth{}, *sun_declination{};
+    double *moon_x{}, *moon_y{}, *moon_z{}, *moon_elevation{}, *moon_azimuth{}, *moon_illuminated{}, *sidereal{};
+    bool resolve(const ToolTableObject* object) {
+        if (!object || !object->field) return false;
+        const auto get = [&](const char* name, double*& out) {
+            std::uint64_t count{};
+            const char* storage{};
+            out = static_cast<double*>(object->field(object->host, name, &count, &storage));
+            if (!out || !storage || std::string_view(storage) != "float64" || count < 1) out = nullptr;
+            return out != nullptr;
+        };
+        return get("latitude_deg", latitude) & get("longitude_deg", longitude) & get("heading_deg", heading) &
+               get("days", days) & get("sun_x", sun_x) & get("sun_y", sun_y) & get("sun_z", sun_z) &
+               get("sun_elevation_deg", sun_elevation) & get("sun_azimuth_deg", sun_azimuth) &
+               get("sun_declination_deg", sun_declination) & get("moon_x", moon_x) & get("moon_y", moon_y) &
+               get("moon_z", moon_z) & get("moon_elevation_deg", moon_elevation) &
+               get("moon_azimuth_deg", moon_azimuth) & get("moon_illuminated", moon_illuminated) &
+               get("local_sidereal_deg", sidereal);
+    }
+};
+
 class HeavensEphemeris final : public ITool {
 public:
-    HeavensEphemeris(std::string id, EphemerisLayout layout, EphemerisSetup setup)
-        : id_(std::move(id)), layout_(std::move(layout)), setup_(setup), fields_(std::size_t(layout_.slots), 0.) {
-        buffers_.reserve(layout_.buffer_slot.size());
-        for (const int slot : layout_.buffer_slot) buffers_.push_back(&fields_.at(std::size_t(slot)));
-        vane_ = setup_.vane;
-        epoch_ = setup_.epoch_days;
-    }
-    const char* id_cstr() const noexcept override { return id_.c_str(); }
+    HeavensEphemeris() { vane_ = setup_.vane; epoch_ = setup_.epoch_days; }
+    const char* id_cstr() const noexcept override { return "heavens_ephemeris"; }
     const char* name_cstr() const noexcept override { return "Heavens ephemeris"; }
     void initialize(const ToolInitContext&) override {}
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
+    // Settings: the vane, the epoch until the shell clock speaks, the evaluation period and the rated sun (magic 'HEPH').
+    bool serialize(OutputArchive& out) const override {
+        house::Writer w{out};
+        return house::open_settings(w, house::magic("HEPH"), 1) && w(setup_.vane)(setup_.epoch_days)(setup_.period_s)(
+            setup_.rated_sun_sine).ok;
+    }
+    bool deserialize(InputArchive& in) override {
+        house::Reader r{in};
+        EphemerisSetup s;
+        if (!house::open_settings(r, house::magic("HEPH"), 1) ||
+            !r(s.vane)(s.epoch_days)(s.period_s)(s.rated_sun_sine).ok || !std::isfinite(s.vane.heading_deg) ||
+            !std::isfinite(s.vane.latitude_deg) || !std::isfinite(s.vane.longitude_deg) ||
+            !std::isfinite(s.epoch_days) || !std::isfinite(s.period_s) || s.period_s < 0. ||
+            !std::isfinite(s.rated_sun_sine) || s.rated_sun_sine <= 0.)
+            return false;
+        setup_ = s;
+        vane_ = s.vane;
+        if (!epoch_taken_) epoch_ = s.epoch_days;
+        return true;
+    }
     int32_t row_port_count() const override { return 8; }
     ToolRowPort row_port(int32_t pin) const override {
         switch (pin) {
@@ -42,7 +86,8 @@ public:
     }
     void execute_stack(ToolStackContext& context) override {
         context.succeeded = true;
-        if (!context.row_ports || !layout_.law) return;
+        Fields fields;
+        if (!context.row_ports || !fields.resolve(context.object)) return;
         const auto& ports = *context.row_ports;
         std::size_t used{};
         bool moved = false;
@@ -65,35 +110,38 @@ public:
         bool timed = false;
         for (ClockSample sample{}; ports.consume(ports.host, 0, &sample, sizeof(sample), &used);)
             if (used == sizeof(sample)) { seconds_ = sample.seconds; timed = true; }
+        // What the law worked out since the last tick (the law row ran after this row).
+        if (pending_) {
+            if (!ports.can_publish(ports.host, 3, 1)) return;
+            collect(ports, fields);
+            pending_ = false;
+        }
         if (!timed && !moved) return;
         if (!moved && evaluated_ && seconds_ - last_ < setup_.period_s) return;
         if (!ports.can_publish(ports.host, 3, 1)) return;
-        evaluate(ports);
+        *fields.latitude = vane_.latitude_deg;
+        *fields.longitude = vane_.longitude_deg;
+        *fields.heading = vane_.heading_deg;
+        *fields.days = epoch_ + seconds_ / 86400.;
+        vane_asked_ = vane_;
+        last_ = seconds_;
+        evaluated_ = pending_ = true;
     }
 private:
-    double& field(int slot) { return fields_.at(std::size_t(slot)); }
-    void evaluate(const ToolRowPortAccess& ports) {
-        field(layout_.latitude) = vane_.latitude_deg;
-        field(layout_.longitude) = vane_.longitude_deg;
-        field(layout_.heading) = vane_.heading_deg;
-        field(layout_.days) = epoch_ + seconds_ / 86400.;
-        const int32_t scalar_extent{};
-        layout_.law(buffers_.data(), &scalar_extent);
-        last_ = seconds_;
-        evaluated_ = true;
+    void collect(const ToolRowPortAccess& ports, const Fields& f) {
         SkyState sky{};
-        sky.days = field(layout_.days);
-        sky.sun[0] = field(layout_.sun_x); sky.sun[1] = field(layout_.sun_y); sky.sun[2] = field(layout_.sun_z);
-        sky.sun_elevation_deg = field(layout_.sun_elevation);
-        sky.sun_azimuth_deg = field(layout_.sun_azimuth);
-        sky.sun_declination_deg = field(layout_.sun_declination);
-        sky.moon[0] = field(layout_.moon_x); sky.moon[1] = field(layout_.moon_y); sky.moon[2] = field(layout_.moon_z);
-        sky.moon_elevation_deg = field(layout_.moon_elevation);
-        sky.moon_azimuth_deg = field(layout_.moon_azimuth);
-        sky.moon_illuminated = field(layout_.moon_illuminated);
-        sky.local_sidereal_deg = field(layout_.sidereal);
-        sky.latitude_deg = vane_.latitude_deg;
-        sky.heading_deg = vane_.heading_deg;
+        sky.days = *f.days;
+        sky.sun[0] = *f.sun_x; sky.sun[1] = *f.sun_y; sky.sun[2] = *f.sun_z;
+        sky.sun_elevation_deg = *f.sun_elevation;
+        sky.sun_azimuth_deg = *f.sun_azimuth;
+        sky.sun_declination_deg = *f.sun_declination;
+        sky.moon[0] = *f.moon_x; sky.moon[1] = *f.moon_y; sky.moon[2] = *f.moon_z;
+        sky.moon_elevation_deg = *f.moon_elevation;
+        sky.moon_azimuth_deg = *f.moon_azimuth;
+        sky.moon_illuminated = *f.moon_illuminated;
+        sky.local_sidereal_deg = *f.sidereal;
+        sky.latitude_deg = vane_asked_.latitude_deg;
+        sky.heading_deg = vane_asked_.heading_deg;
         // The outdoor light: the sun while it is up, with a short ramp through the last degrees above the horizon;
         // the moon, at its lit fraction of a full moon's share, while the sun is down and the moon is up.
         const double sun_up = std::clamp(sky.sun_elevation_deg / 3., 0., 1.);
@@ -112,27 +160,21 @@ private:
         sky.revision = ++revision_;
         ports.publish(ports.host, 3, &sky, sizeof(sky));
         publish_record(ports, 7, &sky, sizeof(sky));
-        if (vane_.heading_deg != heading_sent_ && ports.can_publish(ports.host, 6, 1) &&
-            ports.publish(ports.host, 6, &vane_.heading_deg, sizeof(double)))
-            heading_sent_ = vane_.heading_deg;
+        if (vane_asked_.heading_deg != heading_sent_ && ports.can_publish(ports.host, 6, 1) &&
+            ports.publish(ports.host, 6, &vane_asked_.heading_deg, sizeof(double)))
+            heading_sent_ = vane_asked_.heading_deg;
         if (sky.sunlight_fraction != sunlight_ && ports.can_publish(ports.host, 4, 1) &&
             ports.publish(ports.host, 4, &sky.sunlight_fraction, sizeof(double)))
             sunlight_ = sky.sunlight_fraction;
     }
-    std::string id_;
-    EphemerisLayout layout_;
     EphemerisSetup setup_;
-    std::vector<double> fields_;
-    std::vector<void*> buffers_;
-    VaneSettings vane_{};
+    VaneSettings vane_{}, vane_asked_{};
     SkyWeather weather_{};
     bool epoch_taken_{};
     double epoch_{}, seconds_{}, last_{}, sunlight_{-1.}, revision_{}, heading_sent_{std::numeric_limits<double>::quiet_NaN()};
-    bool evaluated_{};
+    bool evaluated_{}, pending_{};
 };
 }
 
-ITool* make_heavens_ephemeris(std::string id, EphemerisLayout layout, EphemerisSetup setup) {
-    return new HeavensEphemeris(std::move(id), std::move(layout), setup);
-}
+ITool* make_heavens_ephemeris() { return new HeavensEphemeris(); }
 }

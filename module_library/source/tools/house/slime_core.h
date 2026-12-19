@@ -13,7 +13,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <filesystem>
 #include <map>
 #include <string>
 #include <vector>
@@ -57,17 +56,7 @@ inline constexpr int slime_toggle_room_scheduling=int(slime_dials.size())+4, sli
 using namespace slime_names;
 
 struct SlimeDial { double value{}, low{}, high{}, step{}; bool installed{}; };
-using SlimeLaw = void (*)(void**, const std::int32_t*);
 enum class SlimeCard : std::uint32_t { empty, scalar, batch };
-
-struct SlimeCoreConfig {
-    std::array<SlimeDial,slime_dials.size()> dials{};
-    std::vector<std::string> order, batch_order;
-    std::array<std::size_t,slime_ports.size()> port_indices{};
-    SlimeLaw law{}, batch_law{};
-    std::filesystem::path law_program;
-    std::map<std::string,std::string> law_bind;
-};
 
 struct SlimeCoreStatus {
     std::array<double,slime_dials.size()> dials{};
@@ -81,18 +70,17 @@ struct SlimeCoreStatus {
 };
 
 struct DtRange { double low, high, step; };
-struct DtConfig {
-    std::filesystem::path program;
-    double window{}, limit{};
-    DtRange window_range{}, limit_range{};
-};
-
 struct DtStatus {
     double window{}, limit{}, next{}, last_step_s{};
     std::uint64_t clock_due{}, clock_returned{}, clock_runs{}, clock_offers{};
     std::uint32_t running{1}, room_scheduled{}, last_substeps{};
 };
 
-ITool* make_slime_core(const char* id, SlimeCoreConfig config);
-ITool* make_dt_system(const char* id, DtConfig config);
+// Row "slime_core": settings (magic 'HSLC'): dials, order, batch_order, law_bind (pin -> table field). No law is
+// called and no chip run here: the compiled laws are CPU law rows and the integrator a deployed Python row, in the
+// same table (see slime_core.cpp).
+ITool* make_slime_core();
+// Row "dt_system": settings (magic 'HDTS'): window, limit and their dial ranges. Its policy chip is a deployed
+// Python row in the same table.
+ITool* make_dt_system();
 } // namespace studio::machines

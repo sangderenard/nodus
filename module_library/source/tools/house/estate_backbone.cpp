@@ -7,9 +7,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <sstream>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 namespace studio::machines {
 
@@ -83,81 +86,173 @@ namespace {
 constexpr double closed_s = 1e6;
 constexpr double floor_s = 1e-12;
 
+// Both backbone rows: the one set of settings, the package, and the one set of boundaries.
+enum class BackboneStage { in, out };
+
 class EstateBackbone final : public ITool {
 public:
-    EstateBackbone(std::string id, BackbonePackage package) : id_(std::move(id)), package_(std::move(package)) {
-        order_ = package_.boundaries();
-        for (const auto& boundary : order_)
-            if (boundary != "recloser") inputs_.push_back(boundary);
-        held_.resize(inputs_.size());
-        have_.assign(inputs_.size(), false);
-        for (std::size_t slot = 0; slot < package_.buffers.size(); ++slot) {
-            storage_.emplace_back(package_.doubles[slot], 0.);
-            if (package_.buffers[slot] == "matrix") matrix_ = slot;
-            if (package_.buffers[slot] == "rhs") rhs_ = slot;
-        }
-        pointers_.resize(storage_.size());
-        for (std::size_t slot = 0; slot < storage_.size(); ++slot) pointers_[slot] = storage_[slot].data();
+    explicit EstateBackbone(BackboneStage stage) : stage_(stage) { arrange(); }
+    const char* id_cstr() const noexcept override {
+        return stage_ == BackboneStage::in ? "estate_backbone_in" : "estate_backbone_out";
     }
-    const char* id_cstr() const noexcept override { return id_.c_str(); }
-    const char* name_cstr() const noexcept override { return "Estate backbone"; }
+    const char* name_cstr() const noexcept override {
+        return stage_ == BackboneStage::in ? "Estate backbone in" : "Estate backbone out";
+    }
     void initialize(const ToolInitContext&) override {}
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return int32_t(inputs_.size() + 1 + order_.size() + 1); }
-    ToolRowPort row_port(int32_t pin) const override {
-        const auto in_count = int32_t(inputs_.size());
-        if (pin < in_count) {
-            names_[std::size_t(pin)] = "norton " + inputs_[std::size_t(pin)];
-            return {ToolPortKind::Argument, 0.f, float(pin + 1) / float(in_count + 2), names_[std::size_t(pin)].c_str(),
-                    std::uint32_t(sizeof(BoundaryNorton))};
+    // Settings: the package (magic 'HEBB', version 1): hz, ports, admittance, and the solve's library, entry,
+    // buffers, sizes and extents (the law row's, for whoever sets it up).
+    bool serialize(OutputArchive& out) const override {
+        house::Writer w{out};
+        if (!house::open_settings(w, house::magic("HEBB"), 1) || !w(package_.hz)(std::uint64_t(package_.ports.size())).ok)
+            return false;
+        for (const auto& port : package_.ports)
+            if (!w(port.name)(port.boundary)(port.scale).ok) return false;
+        w(std::uint64_t(package_.admittance.size()));
+        for (const auto& y : package_.admittance) w(y.real())(y.imag());
+        w(package_.library)(package_.entry)(package_.buffers);
+        w(std::uint64_t(package_.doubles.size()));
+        for (const auto n : package_.doubles) w(std::uint64_t(n));
+        return w(package_.extents).ok;
+    }
+    bool deserialize(InputArchive& in) override {
+        house::Reader r{in};
+        BackbonePackage p;
+        std::uint64_t count{};
+        if (!house::open_settings(r, house::magic("HEBB"), 1) || !r(p.hz)(count).ok || count > 4096 ||
+            !std::isfinite(p.hz) || p.hz <= 0.)
+            return false;
+        for (std::uint64_t k = 0; k < count; ++k) {
+            BackbonePort port;
+            if (!r(port.name)(port.boundary)(port.scale).ok || port.name.empty() || port.boundary.empty() ||
+                !std::isfinite(port.scale) || port.scale == 0.)
+                return false;
+            p.ports.push_back(std::move(port));
         }
-        if (pin == in_count)
+        if (!r(count).ok || count != std::uint64_t(p.ports.size()) * p.ports.size()) return false;
+        p.admittance.resize(std::size_t(count));
+        for (auto& y : p.admittance) {
+            double re{}, im{};
+            if (!r(re)(im).ok || !std::isfinite(re) || !std::isfinite(im)) return false;
+            y = {re, im};
+        }
+        if (!r(p.library)(p.entry)(p.buffers)(count).ok || count != p.buffers.size()) return false;
+        for (std::uint64_t k = 0; k < count; ++k) {
+            std::uint64_t n{};
+            if (!r(n).ok || n > (1u << 26)) return false;
+            p.doubles.push_back(std::size_t(n));
+        }
+        if (!r(p.extents).ok) return false;
+        if (!p.ports.empty())
+            for (const char* name : {"matrix", "rhs"})
+                if (std::ranges::find(p.buffers, name) == p.buffers.end()) return false;
+        package_ = std::move(p);
+        arrange();
+        solved_ = false;
+        return true;
+    }
+    int32_t row_port_count() const override {
+        return stage_ == BackboneStage::in ? int32_t(inputs_.size() + 1) : int32_t(order_.size() + 1);
+    }
+    ToolRowPort row_port(int32_t pin) const override {
+        if (stage_ == BackboneStage::in) {
+            const auto in_count = int32_t(inputs_.size());
+            if (pin < in_count) {
+                names_[std::size_t(pin)] = "norton " + inputs_[std::size_t(pin)];
+                return {ToolPortKind::Argument, 0.f, float(pin + 1) / float(in_count + 2), names_[std::size_t(pin)].c_str(),
+                        std::uint32_t(sizeof(BoundaryNorton))};
+            }
             return {ToolPortKind::Argument, 0.f, float(in_count + 1) / float(in_count + 2), "recloser",
                     std::uint32_t(sizeof(double))};
-        const auto out = std::size_t(pin - in_count - 1);
-        if (out == order_.size())
-            return {ToolPortKind::Return, 1.f, 1.f, "meter", std::uint32_t(sizeof(BackboneMeter))};
-        names_[std::size_t(pin)] = "volts " + order_[out];
-        return {ToolPortKind::Return, 1.f, float(out + 1) / float(order_.size() + 1), names_[std::size_t(pin)].c_str(),
+        }
+        const auto out = std::size_t(pin);
+        if (out == order_.size()) return {ToolPortKind::Return, 1.f, 1.f, "meter", std::uint32_t(sizeof(BackboneMeter))};
+        names_[out] = "volts " + order_[out];
+        return {ToolPortKind::Return, 1.f, float(out + 1) / float(order_.size() + 1), names_[out].c_str(),
                 std::uint32_t(sizeof(BoundaryVolts))};
     }
     void execute_stack(ToolStackContext& context) override {
         context.succeeded = true;
-        if (!context.row_ports || !package_.solve) return;
-        const auto& ports = *context.row_ports;
+        if (!context.row_ports || !context.object || package_.ports.empty()) return;
+        Fields f{*context.object};
+        if (!f.resolve(*this)) return;
+        if (stage_ == BackboneStage::in) take_in(*context.row_ports, f);
+        else give_out(*context.row_ports, f);
+    }
+private:
+    // The table object's fields this row works on, resolved by name each turn: a table without them gets nothing done.
+    struct Fields {
+        const ToolTableObject& object;
+        double* matrix = nullptr;
+        double* rhs = nullptr;
+        double* changed = nullptr;
+        double* recloser_open = nullptr;
+        std::vector<double*> norton, have, buffers;
+        double* find(const std::string& name, std::uint64_t at_least) const {
+            std::uint64_t count{};
+            const char* storage{};
+            auto* p = static_cast<double*>(object.field(object.host, name.c_str(), &count, &storage));
+            return p && storage && std::string_view(storage) == "float64" && count >= at_least ? p : nullptr;
+        }
+        bool resolve(const EstateBackbone& row) {
+            const auto& pk = row.package_;
+            const auto n = std::uint64_t(pk.ports.size());
+            changed = find("backbone_changed", 1);
+            recloser_open = find("recloser_open", 1);
+            for (std::size_t slot = 0; slot < pk.buffers.size(); ++slot) {
+                buffers.push_back(find(pk.buffers[slot], std::max<std::uint64_t>(pk.doubles[slot], 1)));
+                if (!buffers.back()) return false;
+                if (pk.buffers[slot] == "matrix") matrix = buffers.back();
+                if (pk.buffers[slot] == "rhs") rhs = buffers.back();
+            }
+            if (matrix && find("matrix", 4 * n * n) != matrix) return false;
+            if (rhs && find("rhs", 2 * n) != rhs) return false;
+            for (const auto& boundary : row.inputs_) {
+                norton.push_back(find("norton_" + boundary, 12));
+                have.push_back(find("norton_" + boundary + "_have", 1));
+                if (!norton.back() || !have.back()) return false;
+            }
+            return changed && recloser_open && matrix && rhs;
+        }
+    };
+
+    void arrange() {
+        order_ = package_.boundaries();
+        inputs_.clear();
+        for (const auto& boundary : order_)
+            if (boundary != "recloser") inputs_.push_back(boundary);
+        names_.assign(std::max<std::size_t>(order_.size(), inputs_.size()) + 2, std::string());
+        sent_.assign(order_.size(), true);
+        volts_.assign(order_.size(), {});
+        metered_ = true;
+    }
+    static BoundaryNorton norton_of(const double* p) {
+        BoundaryNorton norton;
+        std::memcpy(&norton, p, sizeof(norton));
+        return norton;
+    }
+
+    // Before the solve: take the boundaries' words, and when anything changed set the port equations into the law's
+    // buffers (as mv_backbone_model.port_system builds them, on the real block form [[G,-B],[B,G]]).
+    void take_in(const ToolRowPortAccess& ports, Fields& f) {
         const auto in_count = int32_t(inputs_.size());
         bool changed = !solved_;
         std::size_t used{};
         for (int32_t pin = 0; pin < in_count; ++pin)
             for (BoundaryNorton norton{}; ports.consume(ports.host, pin, &norton, sizeof(norton), &used);)
                 if (used == sizeof(norton)) {
-                    held_[std::size_t(pin)] = norton;
-                    have_[std::size_t(pin)] = true;
+                    std::memcpy(f.norton[std::size_t(pin)], &norton, sizeof(norton));
+                    *f.have[std::size_t(pin)] = 1.;
                     changed = true;
                 }
         for (double closed{}; ports.consume(ports.host, in_count, &closed, sizeof(closed), &used);)
-            if (used == sizeof(closed) && (closed != 0.) != closed_) {
-                closed_ = closed != 0.;
+            if (used == sizeof(closed) && (closed != 0.) != (*f.recloser_open == 0.)) {
+                *f.recloser_open = closed != 0. ? 0. : 1.;
                 changed = true;
             }
-        if (changed) solve();
-        for (std::size_t out = 0; out < order_.size(); ++out) {
-            const auto pin = in_count + 1 + int32_t(out);
-            if (sent_[out] || !ports.can_publish(ports.host, pin, 1)) continue;
-            ports.publish(ports.host, pin, &volts_[out], sizeof(BoundaryVolts));
-            sent_[out] = true;
-        }
-        const auto meter_pin = in_count + 1 + int32_t(order_.size());
-        if (!metered_ && ports.can_publish(ports.host, meter_pin, 1)) {
-            ports.publish(ports.host, meter_pin, &meter_, sizeof(meter_));
-            metered_ = true;
-        }
-    }
-private:
-    // The port equations, as mv_backbone_model.port_system builds them, on the real block form [[G,-B],[B,G]].
-    void solve() {
+        if (!changed) return;
         const auto n = package_.ports.size();
         std::vector<std::complex<double>> y = package_.admittance, current(n);
         for (std::size_t k = 0; k < n; ++k) {
@@ -166,15 +261,15 @@ private:
             const auto at = std::ranges::find(inputs_, port.boundary);
             if (at == inputs_.end()) continue;
             const auto slot = std::size_t(at - inputs_.begin());
-            if (!have_[slot]) continue;
+            if (*f.have[slot] == 0.) continue;
             const auto phase = phase_of(k);
-            const auto& norton = held_[slot];
+            const auto norton = norton_of(f.norton[slot]);
             const std::complex<double> admittance{norton.admittance_re[phase], norton.admittance_im[phase]};
             const std::complex<double> injected{norton.current_re[phase], norton.current_im[phase]};
             y[k * n + k] += admittance / (port.scale * port.scale);
             current[k] += injected / port.scale;
         }
-        if (closed_)
+        if (*f.recloser_open == 0.)
             for (const char phase : {'A', 'B', 'C'}) {
                 const auto a = index_of(std::string("svc.") + phase), b = index_of(std::string("p1.") + phase);
                 if (a >= n || b >= n) continue;
@@ -184,55 +279,72 @@ private:
                 y[b * n + a] -= closed_s;
             }
         const auto real = 2 * n;
-        auto& matrix = storage_[matrix_];
-        auto& rhs = storage_[rhs_];
-        for (auto& buffer : storage_) std::ranges::fill(buffer, 0.);
+        for (std::size_t slot = 0; slot < f.buffers.size(); ++slot)
+            std::fill_n(f.buffers[slot], package_.doubles[slot], 0.);
         for (std::size_t i = 0; i < n; ++i) {
             for (std::size_t j = 0; j < n; ++j) {
                 const auto value = y[i * n + j];
-                matrix[i * real + j] = value.real();
-                matrix[i * real + n + j] = -value.imag();
-                matrix[(n + i) * real + j] = value.imag();
-                matrix[(n + i) * real + n + j] = value.real();
+                f.matrix[i * real + j] = value.real();
+                f.matrix[i * real + n + j] = -value.imag();
+                f.matrix[(n + i) * real + j] = value.imag();
+                f.matrix[(n + i) * real + n + j] = value.real();
             }
-            rhs[i] = current[i].real();
-            rhs[n + i] = current[i].imag();
+            f.rhs[i] = current[i].real();
+            f.rhs[n + i] = current[i].imag();
         }
-        package_.solve(pointers_.data(), package_.extents.empty() ? nullptr : package_.extents.data());
-        volts_.assign(order_.size(), {});
-        for (std::size_t k = 0; k < n; ++k) {
-            const auto& port = package_.ports[k];
-            const auto out = std::size_t(std::ranges::find(order_, port.boundary) - order_.begin());
-            const auto phase = phase_of(k);
-            volts_[out].re[phase] = rhs[k] / port.scale;
-            volts_[out].im[phase] = rhs[n + k] / port.scale;
-        }
-        sent_.assign(order_.size(), false);
-        // What each boundary takes from the backbone: S = V conj(Y V - I) per phase, its load |V|^2 conj(Y) and its
-        // source V conj(I). The city's is what it delivers into the estate, with the sign turned.
-        meter_ = {};
-        for (std::size_t slot = 0; slot < inputs_.size(); ++slot) {
-            if (!have_[slot]) continue;
-            const auto out = std::size_t(std::ranges::find(order_, inputs_[slot]) - order_.begin());
-            const auto& norton = held_[slot];
-            for (int phase = 0; phase < 3; ++phase) {
-                const std::complex<double> v{volts_[out].re[phase], volts_[out].im[phase]};
-                const std::complex<double> y{norton.admittance_re[phase], norton.admittance_im[phase]};
-                const std::complex<double> i{norton.current_re[phase], norton.current_im[phase]};
-                const auto load = std::norm(v) * std::conj(y), source = v * std::conj(i);
-                if (inputs_[slot] == "city") {
-                    meter_.service_w += (source - load).real();
-                    meter_.service_var += (source - load).imag();
-                } else {
-                    meter_.load_w += load.real();
-                    meter_.load_var += load.imag();
-                    meter_.generation_w += source.real();
-                    meter_.generation_var += source.imag();
+        *f.changed = 1.;
+        solved_ = true;
+    }
+
+    // After the solve: when the law has answered, each boundary's port volts and the meter, held until they are sent.
+    void give_out(const ToolRowPortAccess& ports, Fields& f) {
+        if (*f.changed != 0.) {
+            const auto n = package_.ports.size();
+            volts_.assign(order_.size(), {});
+            for (std::size_t k = 0; k < n; ++k) {
+                const auto& port = package_.ports[k];
+                const auto out = std::size_t(std::ranges::find(order_, port.boundary) - order_.begin());
+                const auto phase = phase_of(k);
+                volts_[out].re[phase] = f.rhs[k] / port.scale;
+                volts_[out].im[phase] = f.rhs[n + k] / port.scale;
+            }
+            sent_.assign(order_.size(), false);
+            // What each boundary takes from the backbone: S = V conj(Y V - I) per phase, its load |V|^2 conj(Y) and
+            // its source V conj(I). The city's is what it delivers into the estate, with the sign turned.
+            meter_ = {};
+            for (std::size_t slot = 0; slot < inputs_.size(); ++slot) {
+                if (*f.have[slot] == 0.) continue;
+                const auto out = std::size_t(std::ranges::find(order_, inputs_[slot]) - order_.begin());
+                const auto norton = norton_of(f.norton[slot]);
+                for (int phase = 0; phase < 3; ++phase) {
+                    const std::complex<double> v{volts_[out].re[phase], volts_[out].im[phase]};
+                    const std::complex<double> y{norton.admittance_re[phase], norton.admittance_im[phase]};
+                    const std::complex<double> i{norton.current_re[phase], norton.current_im[phase]};
+                    const auto load = std::norm(v) * std::conj(y), source = v * std::conj(i);
+                    if (inputs_[slot] == "city") {
+                        meter_.service_w += (source - load).real();
+                        meter_.service_var += (source - load).imag();
+                    } else {
+                        meter_.load_w += load.real();
+                        meter_.load_var += load.imag();
+                        meter_.generation_w += source.real();
+                        meter_.generation_var += source.imag();
+                    }
                 }
             }
+            metered_ = false;
+            *f.changed = 0.;
         }
-        metered_ = false;
-        solved_ = true;
+        for (std::size_t out = 0; out < order_.size(); ++out) {
+            if (sent_[out] || !ports.can_publish(ports.host, int32_t(out), 1)) continue;
+            ports.publish(ports.host, int32_t(out), &volts_[out], sizeof(BoundaryVolts));
+            sent_[out] = true;
+        }
+        const auto meter_pin = int32_t(order_.size());
+        if (!metered_ && ports.can_publish(ports.host, meter_pin, 1)) {
+            ports.publish(ports.host, meter_pin, &meter_, sizeof(meter_));
+            metered_ = true;
+        }
     }
     std::size_t index_of(const std::string& name) const {
         for (std::size_t k = 0; k < package_.ports.size(); ++k)
@@ -246,18 +358,17 @@ private:
         return letter >= 'A' && letter <= 'C' ? std::size_t(letter - 'A') : 0;
     }
 
-    std::string id_;
+    BackboneStage stage_;
     BackbonePackage package_;
     std::vector<std::string> order_, inputs_;
-    mutable std::vector<std::string> names_ = std::vector<std::string>(64);
-    std::vector<BoundaryNorton> held_;
-    std::vector<bool> have_, sent_;
+    mutable std::vector<std::string> names_;
+    // out: what a solve produced and what of it is still to be sent
     std::vector<BoundaryVolts> volts_;
-    std::vector<std::vector<double>> storage_;
-    std::vector<void*> pointers_;
-    std::size_t matrix_{}, rhs_{};
+    std::vector<bool> sent_;
     BackboneMeter meter_{};
-    bool closed_ = true, solved_ = false, metered_ = true;
+    bool metered_ = true;
+    // in: whether the first solve has been asked for
+    bool solved_ = false;
 };
 class CityService final : public ITool {
 public:
@@ -322,7 +433,6 @@ private:
 
 ITool* make_city_service() { return new CityService(); }
 
-ITool* make_estate_backbone(std::string id, BackbonePackage package) {
-    return new EstateBackbone(std::move(id), std::move(package));
-}
+ITool* make_estate_backbone_in() { return new EstateBackbone(BackboneStage::in); }
+ITool* make_estate_backbone_out() { return new EstateBackbone(BackboneStage::out); }
 }  // namespace studio::machines

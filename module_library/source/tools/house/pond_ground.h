@@ -48,11 +48,6 @@ struct GroundModel {
         TerrainGeometry packet{};
         bool dirty{true};
     };
-    struct Law {
-        void (*run)(const double*, double*){};
-        std::vector<std::size_t> inputs, outputs;
-        void evaluate(std::span<const double> input, std::span<double> output) const;
-    };
     struct Stack {
         double radius{}, height{}, tank{}, depth{}, collar{}, piston{}, stroke{}, aperture{}, seal{}, grate{};
         std::array<int,2> doors{-1,-1};   // the walker's door indices of the top and bottom gates
@@ -78,7 +73,6 @@ struct GroundModel {
     std::map<Address,std::size_t> leaves;
     std::set<std::size_t> frontier;
     std::size_t publish_cursor{}, water_cursor{}, soil_cursor{};
-    std::array<Law,3> laws;               // pore exchange, slump, airlock flow
     int spill_steps{};
     Point center{};
     std::array<TerrainClock,2> clocks;
@@ -102,12 +96,13 @@ struct GroundModel {
     bool supported(const Address& at) const;
 };
 
+// The ground's state wire: what happened since the last state. The cells and the model themselves leave as tensors
+// (see the pins): the cell grid, and the rest of the model.
 struct GroundState {
-    GroundModel model;
-    std::vector<std::size_t> changed;     // cells whose water or soil moved since the last state
-    bool visibility{};                    // a cell entered or left the exposed frontier
-    bool airlock{};                       // the airlock's water or piston moved
-    bool caved{}, hatch_failed{}, save_due{};
+    std::uint64_t changed{};              // cells whose water or soil moved since the last state (their indices on pin 17)
+    std::uint8_t visibility{};            // a cell entered or left the exposed frontier
+    std::uint8_t airlock{};               // the airlock's water or piston moved
+    std::uint8_t caved{}, hatch_failed{}, save_due{};
     std::uint64_t answered{};             // the newest order applied
     std::uint64_t aquarium_check{};       // the order whose aquarium check was answered
     double aquarium_utilization{};        // and its answer
@@ -115,29 +110,42 @@ struct GroundState {
 
 struct GroundOrder {
     enum Kind : int { restore, open_liner, dig, spill, clock, piston, shore, cut, fitted, aquarium_check };
-    // restore: model (heap, the machine takes it); dig: cell; spill: steps; clock: which, interval, step;
+    // restore: adopt the cell grid and the model waiting on pins 15 and 16; dig: cell; spill: steps; clock: which, interval, step;
     // piston: target; shore: which, foot, span; cut: on; fitted: card, on; aquarium_check: the five inputs.
     int kind{}, which{}, steps{};
     std::array<int,3> foot{};
     std::array<double,5> value{};
     std::size_t cell{};
-    GroundModel* model{};
     std::uint64_t ticket{};
 };
 
 using GroundLevel = PondLevel;
 struct WalkerPlace { double x{}, y{}, z{}, height{}; };
 
+// The three laws run as their own CPU law rows (object mode) in the ground's table after the ground's row, on the table
+// object's fields; the ground writes a law's inputs to the input fields and, on the next row run, reads its answer from
+// the output fields. In a flow loop (flow_loop ... flow_end) over [ground, laws], each pass takes one law call, the
+// ground clearing "pond_ground_busy" (when the table has it) once its step has finished. Outside a loop, one law call
+// is taken per tick. A table without a law's fields has no step.
+struct GroundLaw {
+    std::vector<std::string> inputs, outputs;           // the law's column names, in the call's value order
+};
 struct GroundSetup {
     std::array<int,2> card_inputs{}, card_outputs{};   // the integrity and breakage cards' contacts, 0 without a card
     bool gated_turns{};                                 // the desk's timers send the structure turns
     double walker_radius{};
+    std::array<GroundLaw,3> laws;                       // pore exchange (7 in, 4 out), slump (9, 3), airlock flow (8, 2)
+    std::string busy = "pond_ground_busy";              // 1 while a step awaits a law's answer
 };
 
-// Pins: 0 room clock, 1 orders, 2 state (GroundState*, the shell owns it), 3 pond level (GroundLevel), 4 pond draw
+// Row "pond_ground": no arguments; settings (magic PGRD) are the GroundSetup.
+// Pins: 0 room clock, 1 orders, 2 state (GroundState), 3 pond level (GroundLevel), 4 pond draw
 // (double litres, negative taken), 5 walker (WalkerPlace), 6 door openings (f64 tensor), 7 geometry out, 8 pond
 // receiver, 9 soil receiver (TerrainGeometry), 10 integrity turn, 11 breakage turn (uint8), 12 hatch (int32 door to
-// open), then per structure card its inputs out and its results in (one-value f64 tensors).
-ITool* make_pond_ground(std::string id, GroundSetup setup);
+// open), 13 cells out (f64 tensor [N,8]: mass, height, pore, standing, x, y, z, region: the ground's grid, for a
+// tensor library feed), 14 model out (u8 tensor: everything else of the model), 15 cells in, 16 model in (the same two,
+// for a restore order), 17 changed cells out (u64 tensor of cell indices), then per structure card its inputs out and
+// its results in (one-value f64 tensors).
+ITool* make_pond_ground();
 
 }

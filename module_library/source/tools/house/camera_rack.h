@@ -129,7 +129,8 @@ ITool* make_rack_pose();
 // 6 shadow views out, 7 shadow masks in, 8 importance in, 9 Phong importance out, 10 display in (NodusShellDisplayInfo),
 // 11 walker in, 12 geometry pose out, 13 orders in, 14 status out, 15 planned view out, 16 replies out, 17 status out to the Phong board, 18 frame order out (FrameOrder), 19 fault out.
 ITool* make_rack_camera();
-// The row "rack_filter", made with no arguments. Settings: the instance count (no sampled-visibility chip).
+// The row "rack_filter", made with no arguments. Settings: the instance count and the Blueprint folder for the sampled
+// visibility chip (the table's Python row, house/rack_sampled_visibility.pyrow). Pin 16 "sample_mask" takes its mask.
 // Geometry Filter pins: 0 bounds in, 1 pose in, 2 view in, 3 plan out, 4 override out, 5 emissive result in,
 // 6 emissive view out, 7 group mask in, 8 shadow views in, 9 shadow masks out, 10 importance out, 11 room proximity in,
 // 12 orders in (F64 [1, emitters present] or [2, group count, each group's room]), 13 mesh in (F32),

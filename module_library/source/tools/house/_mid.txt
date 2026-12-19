@@ -1,0 +1,94 @@
+std::string Model::save_text() const {
+    std::ostringstream out;
+    out << "house-power-v1\n" << std::setprecision(17)
+        << "service " << utility_closed << ' ' << read("gen_mode") << ' ' << read("utility_kwh") << ' ' << read("battery_soc") << '\n';
+    out << "export " << read("contract_active") << ' ' << read("contract_rate") << ' '
+        << read("export_kwh") << ' ' << read("export_credit") << '\n';
+    out << "disconnect " << transfer_closed << '\n';
+    for (const auto& [id,panel]:panels) out << "panel " << id << ' ' << panel.closed << ' ' << panel.tripped << '\n';
+    for (const auto& feed:feeders) out << "feeder " << feed.id << ' ' << int(feed.source) << '\n';
+    for (const auto& row:branches) out << "branch " << row.id << ' ' << row.closed << ' ' << row.tripped
+        << ' ' << row.card_installed << ' ' << row.card_w << ' ' << row.card_var
+        << ' ' << row.ground_open << ' ' << row.leakage_a << '\n';
+    for (const auto& unit:transformers) out << "transformer " << unit.id << ' ' << unit.card_installed << ' ' << unit.timing << '\n';
+    return out.str();
+}
+
+void Model::restore(const std::string& text) {
+    std::istringstream in(text);
+    std::string line;
+    if (!std::getline(in,line) || line!="house-power-v1") return;
+    while (std::getline(in,line)) {
+        std::istringstream row(line);
+        std::string type,id;
+        row >> type;
+        if (type=="service") {
+            bool utility{};
+            double mode{},kwh{},soc{};
+            if (row >> utility >> mode >> kwh >> soc && mode>=0 && mode<=2 && std::floor(mode)==mode &&
+                std::isfinite(kwh) && kwh>=0. && soc>=0. && soc<=1.) {
+                utility_closed=utility;
+                state["gen_mode"]=mode;
+                state["utility_kwh"]=kwh;
+                state["battery_soc"]=soc;
+                state["bank_ocv"]=41.6+12.8*soc;
+            }
+        } else if (type=="export") {
+            double enabled{},rate{},sold{},credit{};
+            if (row>>enabled>>rate>>sold>>credit && rate>=0 && sold>=0 && credit>=0 &&
+                std::isfinite(rate+sold+credit)) {
+                state["contract_active"]=enabled>.5?1.:0.;
+                state["contract_rate"]=rate;
+                state["export_kwh"]=sold;
+                state["export_credit"]=credit;
+            }
+        } else if (type=="disconnect") {
+            bool closed{};
+            if (row>>closed) transfer_closed=closed;
+        } else if (type=="panel") {
+            bool closed{},tripped{};
+            if (!(row >> id >> closed >> tripped)) continue;
+            // Earlier house saves called the existing clinical panel "grotto-panel".
+            if (id=="grotto-panel" && !panels.contains(id)) id="clinical-panel";
+            if (id=="branch-transfer") transfer_closed=closed && !tripped;
+            else if (panels.contains(id)) {
+                panels.at(id).closed=closed; panels.at(id).tripped=tripped;
+            }
+        } else if (type=="transformer") {
+            bool card{},timing{};
+            if (row >> id >> card >> timing) {
+                const auto unit=std::ranges::find(transformers,id,&Transformer::id);
+                if (unit!=transformers.end()) {
+                    unit->card_installed=card;
+                    unit->timing=timing;
+                }
+            }
+        } else if (type=="feeder") {
+            int position{};
+            if (row>>id>>position && position>=-1 && position<=1) {
+                auto it=std::ranges::find(feeders,id,&Feeder::id);
+                if (it!=feeders.end()) it->source=static_cast<Supply>(position);
+            }
+        } else if (type=="branch") {
+            bool closed{},tripped{},card{};
+            double demand{};
+            if (!(row >> id >> closed >> tripped >> card >> demand)) continue;
+            const auto branch=std::find_if(branches.begin(),branches.end(),[&](const auto& b){return b.id==id;});
+            if (branch==branches.end() || !std::isfinite(demand)) continue;
+            branch->closed=closed;
+            branch->tripped=tripped;
+            branch->card_installed=card && !branch->card.empty();
+            branch->card_w=std::clamp(demand,0.,240.*branch->rating);
+            double vars{},leakage{};
+            bool ground{};
+            if (row>>vars>>ground>>leakage && std::isfinite(vars) && std::isfinite(leakage)) {
+                branch->card_var=std::clamp(vars,0.,240.*branch->rating);
+                if (branch->protection!=Protection::none) {
+                    branch->ground_open=ground;
+                    branch->leakage_a=std::max(0.,leakage);
+                }
+            }
+        }
+    }
+}
+

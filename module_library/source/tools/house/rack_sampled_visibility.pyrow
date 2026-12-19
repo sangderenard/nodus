@@ -1,0 +1,14 @@
+NODUSPYROW 1
+MODE INTERPRETED
+TOOL_ID "nodus.studio.geometry.sampled_visibility"
+TOOL_NAME "Geometry Filter visibility chip"
+SOURCE "C:/dev/Powershell/turing/src/compiler/machine_desktop_runtime/studio_sampled_visibility.py"
+MODULE "_nodus_studio_sampled_visibility"
+CALLABLE "sample"
+INPUT "folder" bytes
+INPUT "mesh" bytes
+INPUT "layout" bytes
+INPUT "poses" bytes
+INPUT "view" bytes
+INPUT "allowed" bytes
+OUTPUT "mask" bytes

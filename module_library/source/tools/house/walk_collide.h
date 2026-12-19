@@ -121,6 +121,7 @@ public:
     void execute_stack(ToolStackContext& context) override {
         const auto world = world_;
         if (!world || !context.object) return;
+        world->physics_object = context.object;   // the vertical law's fields (WalkState::physics_object)
         if (const auto* ports = context.row_ports) {
             std::size_t used{};
             for (Edit edit{}; ports->consume(ports->host,edit_pin,&edit,sizeof(edit),&used);)

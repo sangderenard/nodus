@@ -1,15 +1,22 @@
 // The ground under the pond. Machine code: compiled with STUDIO_MACHINE_ROW, so no shell header opens here.
 #include "pond_ground.h"
 #include "board_timing_card.h"
+#include "row_settings.h"
 
 #include "tool_api.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 
 #include <algorithm>
+#include <coroutine>
+#include <exception>
 #include <cmath>
 #include <deque>
+#include <initializer_list>
 #include <limits>
 #include <numbers>
+#include <stdexcept>
+#include <string_view>
+#include <cstring>
 #include <tuple>
 #include <utility>
 
@@ -18,12 +25,6 @@ namespace studio::machines {
 using Address = GroundModel::Address;
 using Point = GroundModel::Point;
 
-void GroundModel::Law::evaluate(std::span<const double> input, std::span<double> output) const {
-    std::array<double,9> fields{}, result{};
-    for (std::size_t pin = 0; pin < input.size(); ++pin) fields[inputs[pin]] = input[pin];
-    run(fields.data(), result.data());
-    for (std::size_t pin = 0; pin < output.size(); ++pin) output[pin] = result[outputs[pin]];
-}
 double GroundModel::Stack::area() const { return std::numbers::pi * tank * tank; }
 double GroundModel::Stack::displacement() const { return std::numbers::pi * piston * piston * extension; }
 double GroundModel::Stack::capacity() const { return 1000. * area() * depth; }
@@ -141,12 +142,190 @@ bool GroundModel::supported(const Address& at) const {
 
 namespace {
 
-constexpr int kFixedPins = 13;
+// A step of the ground waits on its laws' answers, which come from law rows run after the ground's row. The step is
+// written as it always was, a coroutine that awaits each law call; the ground's row resumes it as the answers arrive.
+template<class T>
+class Task {
+public:
+    struct promise_type {
+        T value{};
+        std::exception_ptr error;
+        std::coroutine_handle<> continuation;
+        Task get_return_object() { return Task{std::coroutine_handle<promise_type>::from_promise(*this)}; }
+        std::suspend_always initial_suspend() noexcept { return {}; }
+        struct Final {
+            bool await_ready() const noexcept { return false; }
+            std::coroutine_handle<> await_suspend(std::coroutine_handle<promise_type> h) const noexcept {
+                return h.promise().continuation ? h.promise().continuation : std::noop_coroutine();
+            }
+            void await_resume() const noexcept {}
+        };
+        Final final_suspend() noexcept { return {}; }
+        void return_value(T v) { value = std::move(v); }
+        void unhandled_exception() { error = std::current_exception(); }
+    };
+    using Handle = std::coroutine_handle<promise_type>;
+    explicit Task(Handle h = {}) : handle_(h) {}
+    Task(Task&& other) noexcept : handle_(std::exchange(other.handle_, {})) {}
+    Task& operator=(Task&& other) noexcept {
+        if (this != &other) { reset(); handle_ = std::exchange(other.handle_, {}); }
+        return *this;
+    }
+    ~Task() { reset(); }
+    void reset() { if (handle_) handle_.destroy(); handle_ = {}; }
+    Handle handle() const { return handle_; }
+    bool done() const { return !handle_ || handle_.done(); }
+    T result() {
+        if (handle_.promise().error) std::rethrow_exception(handle_.promise().error);
+        return std::move(handle_.promise().value);
+    }
+    bool await_ready() const noexcept { return false; }
+    std::coroutine_handle<> await_suspend(std::coroutine_handle<> caller) noexcept {
+        handle_.promise().continuation = caller;
+        return handle_;
+    }
+    T await_resume() { return result(); }
+private:
+    Handle handle_;
+};
+
+// The model's bytes: everything of it the cell grid does not carry.
+struct Bytes final : OutputArchive, InputArchive {
+    std::vector<std::uint8_t> data;
+    std::size_t at = 0;
+    bool write(const void* p, std::size_t n) override {
+        const auto* b = static_cast<const std::uint8_t*>(p);
+        data.insert(data.end(), b, b + n);
+        return true;
+    }
+    bool read(void* p, std::size_t n) override {
+        if (n > data.size() - at) return false;
+        std::memcpy(p, data.data() + at, n);
+        at += n;
+        return true;
+    }
+};
+
+constexpr std::uint32_t kModelMagic = house::magic("PGMD");
+constexpr std::size_t kCellValues = 8;
+
+template<class W, class T> void put_optional(W& w, const std::optional<T>& v) {
+    w(std::uint8_t(v.has_value()));
+    if (v) w(*v);
+}
+
+// The cell grid [N,8] and the rest of the model as bytes.
+std::vector<double> pack_cells(const GroundModel& m) {
+    std::vector<double> grid(m.cells.size() * kCellValues);
+    for (std::size_t i = 0; i < m.cells.size(); ++i) {
+        const auto& c = m.cells[i];
+        const double row[kCellValues]{c.mass, c.height, c.pore, c.standing, double(c.at[0]), double(c.at[1]),
+                                      double(c.at[2]), double(c.region)};
+        std::memcpy(grid.data() + i * kCellValues, row, sizeof(row));
+    }
+    return grid;
+}
+
+std::vector<std::uint8_t> pack_model(const GroundModel& m) {
+    Bytes bytes;
+    house::Writer w{bytes};
+    house::open_settings(w, kModelMagic, 1);
+    w(m.geometry)(std::int32_t(m.leaf_side))(m.regions);
+    w(std::vector<std::uint64_t>(m.frontier.begin(), m.frontier.end()));
+    w(std::uint64_t(m.publish_cursor))(std::uint64_t(m.water_cursor))(std::uint64_t(m.soil_cursor))
+        (std::int32_t(m.spill_steps))(m.center)(m.clocks);
+    w(std::uint8_t(m.aquarium.has_value()));
+    if (m.aquarium) {
+        const auto& a = *m.aquarium;
+        w(std::uint8_t(a.installed))(a.allowable)(a.clearance_y)(a.anchor)(std::int32_t(a.hatch_door));
+        w(std::uint8_t(a.stack.has_value()));
+        if (a.stack) w(*a.stack);
+    }
+    w(m.shores)(m.intake_radius)(m.porosity)(m.strength)(m.spoil)(m.damage)(m.shell_damage)(m.structural_elapsed)(m.pond_area);
+    put_optional(w, m.ground_utilization);
+    put_optional(w, m.shell_utilization);
+    w(std::uint8_t(m.open))(std::uint8_t(m.pending))(std::uint8_t(m.cut));
+    return std::move(bytes.data);
+}
+
+bool unpack_model(const std::vector<double>& grid, const std::vector<std::uint8_t>& blob, GroundModel& out) {
+    if (grid.size() % kCellValues) return false;
+    Bytes bytes;
+    bytes.data = blob;
+    house::Reader r{bytes};
+    if (!house::open_settings(r, kModelMagic, 1)) return false;
+    GroundModel m;
+    std::int32_t leaf_side{}, spill_steps{}, hatch_door{};
+    std::vector<std::uint64_t> frontier;
+    std::uint64_t publish{}, water{}, soil{};
+    r(m.geometry)(leaf_side)(m.regions)(frontier)(publish)(water)(soil)(spill_steps)(m.center)(m.clocks);
+    std::uint8_t has_aquarium{};
+    r(has_aquarium);
+    if (has_aquarium) {
+        auto& a = m.aquarium.emplace();
+        std::uint8_t installed{}, has_stack{};
+        r(installed)(a.allowable)(a.clearance_y)(a.anchor)(hatch_door)(has_stack);
+        a.installed = installed != 0;
+        a.hatch_door = hatch_door;
+        if (has_stack) r(a.stack.emplace());
+    }
+    r(m.shores)(m.intake_radius)(m.porosity)(m.strength)(m.spoil)(m.damage)(m.shell_damage)(m.structural_elapsed)(m.pond_area);
+    for (auto* v : {&m.ground_utilization, &m.shell_utilization}) {
+        std::uint8_t has{};
+        r(has);
+        if (has) r(v->emplace());
+    }
+    std::uint8_t open{}, pending{}, cut{};
+    r(open)(pending)(cut);
+    if (!r.ok || bytes.at != blob.size()) return false;
+    m.leaf_side = leaf_side;
+    m.spill_steps = spill_steps;
+    m.publish_cursor = std::size_t(publish);
+    m.water_cursor = std::size_t(water);
+    m.soil_cursor = std::size_t(soil);
+    m.open = open != 0;
+    m.pending = pending != 0;
+    m.cut = cut != 0;
+    const std::size_t count = grid.size() / kCellValues;
+    m.cells.resize(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const double* row = grid.data() + i * kCellValues;
+        auto& c = m.cells[i];
+        c.mass = row[0]; c.height = row[1]; c.pore = row[2]; c.standing = row[3];
+        c.at = {int(row[4]), int(row[5]), int(row[6])};
+        if (!(row[7] >= 0.) || std::size_t(row[7]) >= m.regions.size()) return false;
+        c.region = std::size_t(row[7]);
+    }
+    for (std::size_t page = 0; page < m.regions.size(); ++page) {
+        const auto& region = m.regions[page];
+        if (region.first > count || region.packet.cells() > count - region.first) return false;
+        m.leaves.emplace(region.base, page);
+    }
+    for (auto i : frontier) {
+        if (i >= count) return false;
+        m.frontier.insert(std::size_t(i));
+    }
+    out = std::move(m);
+    return true;
+}
+
+constexpr int kFixedPins = 18;
 enum Ask : int { ask_ground, ask_shell, ask_check };
 
 class PondGround final : public ITool {
 public:
-    PondGround(std::string id, GroundSetup setup) : id_(std::move(id)), setup_(setup) {
+    PondGround() {
+        constexpr const char* names[3]{"balance", "collapse", "port"};
+        constexpr std::size_t in[3]{7, 9, 8}, out[3]{4, 3, 2};
+        for (std::size_t k = 0; k < 3; ++k) {
+            for (std::size_t i = 0; i < in[k]; ++i)
+                setup_.laws[k].inputs.push_back(std::string("pond_ground_") + names[k] + "_in" + std::to_string(i));
+            for (std::size_t i = 0; i < out[k]; ++i)
+                setup_.laws[k].outputs.push_back(std::string("pond_ground_") + names[k] + "_out" + std::to_string(i));
+        }
+        layout();
+    }
+    void layout() {
         int pin = kFixedPins;
         for (int c = 0; c < 2; ++c) {
             first_[c] = pin;
@@ -154,7 +333,38 @@ public:
         }
         pins_ = pin;
     }
-    const char* id_cstr() const noexcept override { return id_.c_str(); }
+    static constexpr std::uint32_t kMagic = house::magic("PGRD");
+    bool serialize(OutputArchive& out) const override {
+        house::Writer w{out};
+        if (!house::open_settings(w, kMagic, 1)) return false;
+        w(std::int32_t(setup_.card_inputs[0]))(std::int32_t(setup_.card_inputs[1]))(std::int32_t(setup_.card_outputs[0]))
+            (std::int32_t(setup_.card_outputs[1]))(std::uint8_t(setup_.gated_turns))(setup_.walker_radius)(setup_.busy);
+        for (const auto& law : setup_.laws) w(law.inputs)(law.outputs);
+        return w.ok;
+    }
+    bool deserialize(InputArchive& in) override {
+        house::Reader r{in};
+        if (!house::open_settings(r, kMagic, 1)) return false;
+        GroundSetup next;
+        std::int32_t card_in[2]{}, card_out[2]{};
+        std::uint8_t gated{};
+        r(card_in[0])(card_in[1])(card_out[0])(card_out[1])(gated)(next.walker_radius)(next.busy);
+        for (auto& law : next.laws) r(law.inputs)(law.outputs);
+        if (!r.ok || !std::isfinite(next.walker_radius) || next.walker_radius < 0.) return false;
+        constexpr std::size_t in_count[3]{7, 9, 8}, out_count[3]{4, 3, 2};
+        for (std::size_t k = 0; k < 3; ++k)
+            if (next.laws[k].inputs.size() != in_count[k] || next.laws[k].outputs.size() != out_count[k]) return false;
+        for (int c = 0; c < 2; ++c) {
+            if (card_in[c] < 0 || card_in[c] > 16 || card_out[c] < 0 || card_out[c] > 16) return false;
+            next.card_inputs[c] = card_in[c];
+            next.card_outputs[c] = card_out[c];
+        }
+        next.gated_turns = gated != 0;
+        setup_ = std::move(next);
+        layout();
+        return true;
+    }
+    const char* id_cstr() const noexcept override { return "pond_ground"; }
     const char* name_cstr() const noexcept override { return "Pond ground"; }
     void initialize(const ToolInitContext&) override {}
     void shutdown() override {}
@@ -172,7 +382,7 @@ public:
         switch (pin) {
         case 0: return in("room clock", sizeof(ClockSample));
         case 1: return in("orders", sizeof(GroundOrder));
-        case 2: return out("state", sizeof(GroundState*));
+        case 2: return out("state", sizeof(GroundState));
         case 3: return in("pond level", sizeof(GroundLevel));
         case 4: return out("pond draw", sizeof(double));
         case 5: return in("walker", sizeof(WalkerPlace));
@@ -183,6 +393,11 @@ public:
         case 10: return in("integrity turn", 1);
         case 11: return in("breakage turn", 1);
         case 12: return out("hatch", sizeof(std::int32_t));
+        case 13: return out("cells", sizeof(std::uint64_t));
+        case 14: return out("model", sizeof(std::uint64_t));
+        case 15: return in("cells in", sizeof(std::uint64_t));
+        case 16: return in("model in", sizeof(std::uint64_t));
+        case 17: return out("changed cells", sizeof(std::uint64_t));
         default: break;
         }
         for (int c = 0; c < 2; ++c) {
@@ -201,14 +416,17 @@ public:
         ports_ = &ports;
         std::size_t used{};
         bool changed_state = false;
-        for (GroundOrder order{}; ports.consume(ports.host, 1, &order, sizeof(order), &used);) {
-            if (used != sizeof(order)) continue;
-            obey(order);
-            answered_ = std::max(answered_, order.ticket);
-            changed_state = true;
+        // A step in flight holds the model and the pond's level: orders and levels wait on their wires until it is done.
+        if (!running_) {
+            for (GroundOrder order{}; ports.consume(ports.host, 1, &order, sizeof(order), &used);) {
+                if (used != sizeof(order)) continue;
+                obey(order);
+                answered_ = std::max(answered_, order.ticket);
+                changed_state = true;
+            }
+            for (GroundLevel level{}; ports.consume(ports.host, 3, &level, sizeof(level), &used);)
+                if (used == sizeof(level) && std::isfinite(level.liters)) level_ = level.liters - (sent_ - level.drawn);
         }
-        for (GroundLevel level{}; ports.consume(ports.host, 3, &level, sizeof(level), &used);)
-            if (used == sizeof(level) && std::isfinite(level.liters)) level_ = level.liters - (sent_ - level.drawn);
         for (WalkerPlace place{}; ports.consume(ports.host, 5, &place, sizeof(place), &used);)
             if (used == sizeof(place)) walker_ = place;
         for (std::uint64_t packet{}; ports.consume(ports.host, 6, &packet, sizeof(packet), &used);) {
@@ -230,6 +448,7 @@ public:
             for (std::uint8_t pulse{}; ports.consume(ports.host, 10 + turn, &pulse, sizeof(pulse), &used);)
                 if (used == sizeof(pulse)) turns_[turn] = true;
         collect_answers(changed_state);
+        if (restore_due_ && !running_ && take_restore(ports)) changed_state = true;
         if (have_model_) {
             publish_regions();
             for (ClockSample sample{}; ports.consume(ports.host, 0, &sample, sizeof(sample), &used);) {
@@ -237,7 +456,14 @@ public:
                 const double elapsed = have_clock_ ? std::max(0., sample.seconds - last_clock_) : 0.;
                 last_clock_ = sample.seconds;
                 have_clock_ = true;
-                if (elapsed > 0. && step(std::min(elapsed, 1.))) changed_state = true;
+                if (elapsed > 0. && steps_.size() < 64) steps_.push_back(std::min(elapsed, 1.));
+            }
+            try { run_steps(context.object, changed_state); }
+            catch (const std::exception&) {
+                step_.reset();
+                running_ = false;
+                request_ = nullptr;
+                context.succeeded = false;
             }
         } else for (ClockSample sample{}; ports.consume(ports.host, 0, &sample, sizeof(sample), &used);) {}
         if (changed_state || events_) publish_state();
@@ -248,13 +474,7 @@ private:
         auto& m = model_;
         switch (order.kind) {
         case GroundOrder::restore:
-            if (order.model) {
-                model_ = std::move(*order.model);
-                delete order.model;
-                have_model_ = true;
-                received_[0].clear();
-                received_[1].clear();
-            }
+            restore_due_ = true;
             break;
         case GroundOrder::open_liner:
             m.open = true;
@@ -427,11 +647,11 @@ private:
     }
 
     // The airlock between the aquarium's lock and the pond and the dug landing: the shell's step, unchanged.
-    bool step_airlock(double dt, double& reservoir) {
+    Task<bool> step_airlock(double dt, double& reservoir) {
         auto& t = model_;
-        if (!(dt > 0.) || !t.aquarium) return false;
+        if (!(dt > 0.) || !t.aquarium) co_return false;
         auto& a = *t.aquarium;
-        if (!a.installed || !a.stack) return false;
+        if (!a.installed || !a.stack) co_return false;
         auto& s = *a.stack;
         const auto opening = [&](int door) {
             return door >= 0 && std::size_t(door) < doors_.size() ? std::clamp(doors_[std::size_t(door)], 0., 1.) : 0.;
@@ -439,12 +659,13 @@ private:
         const auto before = std::array{s.tank_l, s.lock_l, s.extension};
         const double pi = std::numbers::pi, area = pi * s.aperture * s.aperture;
         const double lock_area = pi * s.radius * s.radius, capacity = 1000. * lock_area * s.height;
-        const auto flow = [&](double source, double space, double head, double aperture, double fraction, double backing) {
-            std::array<double,2> out{};
-            t.laws[2].evaluate(std::array{source, std::max(0., space), std::max(0., head), aperture, dt, fraction, s.seal, backing}, out);
-            return out[0];
+        const auto flow = [&](double source, double space, double head, double aperture, double fraction,
+                              double backing) -> Task<double> {
+            const auto out = co_await law(2, {source, std::max(0., space), std::max(0., head), aperture, dt, fraction,
+                                              s.seal, backing});
+            co_return out[0];
         };
-        const auto fill = flow(reservoir, capacity - s.lock_l, reservoir / (1000. * t.pond_area), area, opening(s.doors[0]), 1.);
+        const auto fill = co_await flow(reservoir, capacity - s.lock_l, reservoir / (1000. * t.pond_area), area, opening(s.doors[0]), 1.);
         reservoir -= fill;
         s.lock_l += fill;
         // The piston enters from the sump. A shut outlet hydraulically limits its travel.
@@ -455,12 +676,12 @@ private:
         else if (s.extension < s.target) {
             const auto wanted = std::min(s.target - s.extension, dt * .4) * stroke_l;
             const auto excess = std::max(0., wanted - available);
-            const auto lift = flow(std::min(excess, s.tank_l), capacity - s.lock_l, excess / (1000. * s.area()), area, bottom, s.grate);
+            const auto lift = co_await flow(std::min(excess, s.tank_l), capacity - s.lock_l, excess / (1000. * s.area()), area, bottom, s.grate);
             s.tank_l -= lift;
             s.lock_l += lift;
             s.extension += std::min(wanted, std::max(0., available + lift)) / stroke_l;
         }
-        const auto down = flow(s.lock_l, s.capacity() - s.tank_l - 1000. * s.displacement(),
+        const auto down = co_await flow(s.lock_l, s.capacity() - s.tank_l - 1000. * s.displacement(),
                                s.lock_l / (1000. * lock_area), area, bottom, s.grate);
         s.tank_l += down;
         s.lock_l -= down;
@@ -482,26 +703,27 @@ private:
             if (seat < t.cells.size()) {
                 auto& cell = t.cells[seat];
                 const double head = s.lock_l / (1000. * lock_area) - cell.standing / (1000. * side * side);
-                const auto spill = head > 0. ? flow(s.lock_l, 1000. * side * side * side - cell.standing, head, side * side, lateral, 1.) :
-                    -flow(cell.standing, capacity - s.lock_l, -head, side * side, lateral, 1.);
+                const auto spill = head > 0. ?
+                    co_await flow(s.lock_l, 1000. * side * side * side - cell.standing, head, side * side, lateral, 1.) :
+                    -co_await flow(cell.standing, capacity - s.lock_l, -head, side * side, lateral, 1.);
                 cell.standing += spill;
                 s.lock_l -= spill;
                 if (spill != 0.) changed_.insert(seat);
             }
         }
-        if (before == std::array{s.tank_l, s.lock_l, s.extension}) return false;
+        if (before == std::array{s.tank_l, s.lock_l, s.extension}) co_return false;
         airlock_ = true;
-        return true;
+        co_return true;
     }
 
     // The shell's step, unchanged but for its inputs: the receivers' deliveries, the pond level, the walker's place.
-    bool step(double elapsed) {
+    Task<bool> step(double elapsed) {
         auto& terrain = model_;
         auto& frame = terrain.geometry;
-        if (!terrain.open && !terrain.cut && !terrain.spoil && terrain.frontier.empty()) return false;
+        if (!terrain.open && !terrain.cut && !terrain.spoil && terrain.frontier.empty()) co_return false;
         const auto water_dt = terrain.clocks[0].advance(elapsed);
         const auto soil_dt = terrain.clocks[1].advance(elapsed);
-        if (water_dt == 0. && soil_dt == 0.) return false;
+        if (water_dt == 0. && soil_dt == 0.) co_return false;
         const auto [nx, ny, nz] = frame.dimensions;
         const auto side = frame.spacing;
         const auto volume = 1000. * side * side * side;
@@ -529,19 +751,18 @@ private:
                 changed_.insert(i);
             }
         };
-        const auto accept = [&](std::size_t i, double incoming) {
+        const auto accept = [&](std::size_t i, double incoming) -> Task<double> {
             auto& cell = terrain.cells[i];
-            std::array<double,4> result{};
-            terrain.laws[0].evaluate(std::array{cell.pore, cell.standing, cell.mass * terrain.porosity * volume,
-                incoming, water_dt * 8., 0., (1. - cell.height) * volume}, result);
+            const auto result = co_await law(0, {cell.pore, cell.standing, cell.mass * terrain.porosity * volume,
+                incoming, water_dt * 8., 0., (1. - cell.height) * volume});
             if (cell.pore != result[0] || cell.standing != result[1]) changed.insert(i);
             cell.pore = result[0];
             cell.standing = result[1];
-            return result[2] + result[3];
+            co_return result[2] + result[3];
         };
         double reservoir = level_;
         const bool active_stack = terrain.aquarium && terrain.aquarium->installed && terrain.aquarium->stack;
-        const bool chamber_changed = step_airlock(water_dt, reservoir);
+        const bool chamber_changed = co_await step_airlock(water_dt, reservoir);
         if (water_dt > 0. && terrain.spill_steps) {
             for (std::size_t x = 0; x < nx; ++x) for (std::size_t z = 0; z < nz; ++z) {
                 if (!terrain.open || !water[0] || (active_stack && terrain.shell_damage < 1.)) continue;
@@ -551,21 +772,22 @@ private:
                 if (dx * dx + dz * dz > terrain.intake_radius * terrain.intake_radius || !accessible(water, i)) continue;
                 const auto inlet = TerrainGeometry::contains(water[0]->solid, i) ? .35 : 55.;
                 const auto offered = std::min(reservoir, water_dt * inlet);
-                if (offered > 0.) reservoir += accept(i, offered) - offered;
+                if (offered > 0.) reservoir += co_await accept(i, offered) - offered;
             }
             int steps{};
-            const auto transfer = [&](std::size_t from, std::size_t to, bool downward) {
-                if (steps >= terrain.spill_steps || !accessible(water, to)) return;
+            const auto transfer = [&](std::size_t from, std::size_t to, bool downward) -> Task<bool> {
+                if (steps >= terrain.spill_steps || !accessible(water, to)) co_return false;
                 auto& source = terrain.cells[from];
-                if (!downward && source.standing <= terrain.cells[to].standing + 1e-6) return;
+                if (!downward && source.standing <= terrain.cells[to].standing + 1e-6) co_return false;
                 const auto offered = std::min(source.standing, water_dt * (downward ? 55. : 18.));
-                if (offered <= 1e-6) return;
-                const auto accepted = offered - accept(to, offered);
+                if (offered <= 1e-6) co_return false;
+                const auto accepted = offered - co_await accept(to, offered);
                 if (std::abs(accepted) > 1e-6) {
                     source.standing -= accepted;
                     changed.insert(from);
                     ++steps;
                 }
+                co_return true;
             };
             std::vector<std::size_t> sources;
             for (const auto i : terrain.frontier)
@@ -575,7 +797,7 @@ private:
             std::ranges::sort(sources, order);
             for (std::size_t n = 0; n < sources.size() && steps < terrain.spill_steps; ++n) {
                 const auto i = sources[terrain.water_cursor++ % sources.size()];
-                for (int face = 0; face < 5; ++face) transfer(i, terrain.neighbor(i, face), face == 0);
+                for (int face = 0; face < 5; ++face) co_await transfer(i, terrain.neighbor(i, face), face == 0);
             }
         }
         // What the airlock and the spill took from the pond, or returned to it, goes to the fountain.
@@ -586,7 +808,7 @@ private:
         }
         if (soil_dt == 0.) {
             finish();
-            return chamber_changed || !changed.empty();
+            co_return chamber_changed || !changed.empty();
         }
         double head{}, overburden{};
         const auto surface = terrain.center[1] + reservoir / (1000. * terrain.pond_area);
@@ -628,39 +850,38 @@ private:
                 ask(1, {*terrain.shell_utilization, terrain.shell_damage, damage_window, 8.}, ask_shell);
         }
 
-        const auto collapse = [&](std::size_t from, std::size_t to, bool vertical) {
-            if (!accessible(soil, from) || !accessible(soil, to)) return false;
+        const auto collapse = [&](std::size_t from, std::size_t to, bool vertical) -> Task<bool> {
+            if (!accessible(soil, from) || !accessible(soil, to)) co_return false;
             const auto page = terrain.cells[from].region;
-            if (!TerrainGeometry::contains(soil[page]->solid, from - terrain.regions[page].first)) return false;
+            if (!TerrainGeometry::contains(soil[page]->solid, from - terrain.regions[page].first)) co_return false;
             auto& donor = terrain.cells[from];
             auto& receiver = terrain.cells[to];
-            if (receiver.mass >= 1. - 1e-6 || (vertical && receiver.mass > 1e-6) || donor.mass <= 1e-6) return false;
+            if (receiver.mass >= 1. - 1e-6 || (vertical && receiver.mass > 1e-6) || donor.mass <= 1e-6) co_return false;
             const auto c = terrain.cell_center(to);
             const double dx = walker_.x - c[0], dy = walker_.y - c[1], dz = walker_.z - c[2];
             if (std::abs(dx) < side * .5 + setup_.walker_radius && std::abs(dz) < side * .5 + setup_.walker_radius &&
-                dy > -side * .5 && dy < side * .5 + walker_.height) return false;
-            std::array<double,3> result{};
+                dy > -side * .5 && dy < side * .5 + walker_.height) co_return false;
             // The cap carries only this overhead face. Horizontal wet slumps and water exchange retain their ordinary
             // paths through the bay.
             const bool braced = vertical && terrain.supported(receiver.at);
-            terrain.laws[1].evaluate(std::array{donor.mass, donor.pore, donor.mass * terrain.porosity * volume,
+            const auto result = co_await law(1, {donor.mass, donor.pore, donor.mass * terrain.porosity * volume,
                 receiver.mass, double(vertical && !braced), double(!braced), .70 - .32 * terrain.damage,
-                (.52 + terrain.damage * .80) * soil_dt, .18}, result);
-            if (result[0] <= 1e-6) return false;
+                (.52 + terrain.damage * .80) * soil_dt, .18});
+            if (result[0] <= 1e-6) co_return false;
             donor.height *= (donor.mass - result[0]) / donor.mass;
             donor.mass -= result[0];
             donor.pore = std::max(0., donor.pore - result[1]);
             receiver.mass += result[0];
             receiver.height += result[2];
             receiver.pore += result[1];
-            receiver.standing += accept(to, 0.);
+            receiver.standing += co_await accept(to, 0.);
             changed.insert(from);
             changed.insert(to);
             terrain.regions[donor.region].dirty = true;
             terrain.regions[receiver.region].dirty = true;
             caved_ = true;
             events_ = true;
-            return true;
+            co_return true;
         };
         // Visit exposed receivers instead of sweeping every untouched rock column.
         std::vector<std::size_t> sinks;
@@ -669,42 +890,184 @@ private:
         bool moved = false;
         for (std::size_t n = 0; n < sinks.size() && !moved; ++n) {
             const auto to = sinks[terrain.soil_cursor++ % sinks.size()];
-            for (int face : {5, 1, 2, 3, 4}) if (collapse(terrain.neighbor(to, face), to, face == 5)) {
+            for (int face : {5, 1, 2, 3, 4}) if (co_await collapse(terrain.neighbor(to, face), to, face == 5)) {
                 moved = true;
                 break;
             }
         }
         finish();
         save_elapsed_ += elapsed;
-        return chamber_changed || !changed.empty();
+        co_return chamber_changed || !changed.empty();
+    }
+
+    // The newest cell grid and model waiting on the restore pins; the order stays due until both are there.
+    bool take_restore(const ToolRowPortAccess& ports) {
+        const auto newest = [&](int pin, std::uint64_t& handle) {
+            std::size_t used{};
+            for (std::uint64_t packet{}; ports.consume(ports.host, pin, &packet, sizeof(packet), &used);) {
+                if (used != sizeof(packet) || !packet) continue;
+                if (handle) nodus_tensor_destroy(handle);
+                handle = packet;
+            }
+        };
+        newest(15, restore_cells_);
+        newest(16, restore_model_);
+        if (!restore_cells_ || !restore_model_) return false;
+        std::vector<double> grid;
+        std::vector<std::uint8_t> blob;
+        NodusTensorDesc d{};
+        if (nodus_tensor_describe(restore_cells_, &d) == NODUS_OK && d.dtype == NODUS_DTYPE_F64) {
+            grid.resize(std::size_t(d.element_count));
+            if (nodus_tensor_read(restore_cells_, 0, grid.data(), int64_t(grid.size() * sizeof(double))) !=
+                int64_t(grid.size() * sizeof(double))) grid.clear();
+        }
+        if (nodus_tensor_describe(restore_model_, &d) == NODUS_OK && d.dtype == NODUS_DTYPE_U8) {
+            blob.resize(std::size_t(d.element_count));
+            if (nodus_tensor_read(restore_model_, 0, blob.data(), int64_t(blob.size())) != int64_t(blob.size()))
+                blob.clear();
+        }
+        nodus_tensor_destroy(restore_cells_);
+        nodus_tensor_destroy(restore_model_);
+        restore_cells_ = restore_model_ = 0;
+        restore_due_ = false;
+        GroundModel model;
+        if (!unpack_model(grid, blob, model)) return false;
+        model_ = std::move(model);
+        have_model_ = true;
+        received_[0].clear();
+        received_[1].clear();
+        return true;
+    }
+
+    template<class T> static std::uint64_t make_tensor(int dtype, const std::vector<T>& values) {
+        const std::uint64_t shape[1]{values.size()};
+        const auto packet = nodus_tensor_create(dtype, 1, shape);
+        const auto bytes = int64_t(values.size() * sizeof(T));
+        if (packet && (!bytes || nodus_tensor_write(packet, 0, values.data(), bytes) == bytes)) return packet;
+        if (packet) nodus_tensor_destroy(packet);
+        return 0;
     }
 
     void publish_state() {
         const auto& ports = *ports_;
-        if (!ports.can_publish(ports.host, 2, 1)) return;
-        auto state = std::make_unique<GroundState>();
-        state->model = model_;
-        state->changed.assign(changed_.begin(), changed_.end());
-        state->visibility = visibility_;
-        state->airlock = airlock_;
-        state->caved = caved_;
-        state->hatch_failed = hatch_failed_;
+        if (!ports.can_publish(ports.host, 2, 1) || !ports.can_publish(ports.host, 13, 1) ||
+            !ports.can_publish(ports.host, 14, 1) || !ports.can_publish(ports.host, 17, 1)) return;
+        // The model leaves as tensors for a library feed: the cell grid, the rest of the model, the changed cells.
+        auto cells = make_tensor(NODUS_DTYPE_F64, pack_cells(model_));
+        auto model = make_tensor(NODUS_DTYPE_U8, pack_model(model_));
+        auto changed = make_tensor(NODUS_DTYPE_U64, std::vector<std::uint64_t>(changed_.begin(), changed_.end()));
+        const auto release = [&] { for (auto handle : {cells, model, changed}) if (handle) nodus_tensor_destroy(handle); };
+        if (!cells || !model || !changed) { release(); return; }
+        GroundState state{};
+        state.changed = changed_.size();
+        state.visibility = visibility_;
+        state.airlock = airlock_;
+        state.caved = caved_;
+        state.hatch_failed = hatch_failed_;
         if (save_elapsed_ >= 5.) { save_ = true; save_elapsed_ = 0.; }
-        state->save_due = save_;
-        state->answered = answered_;
-        state->aquarium_check = aquarium_check_.first;
-        state->aquarium_utilization = aquarium_check_.second;
-        auto* pointer = state.get();
-        if (!ports.publish(ports.host, 2, &pointer, sizeof(pointer))) return;
-        state.release();
+        state.save_due = save_;
+        state.answered = answered_;
+        state.aquarium_check = aquarium_check_.first;
+        state.aquarium_utilization = aquarium_check_.second;
+        if (!ports.publish(ports.host, 13, &cells, sizeof(cells))) { release(); return; }
+        cells = 0;
+        if (!ports.publish(ports.host, 14, &model, sizeof(model))) { release(); return; }
+        model = 0;
+        if (!ports.publish(ports.host, 17, &changed, sizeof(changed))) { release(); return; }
+        changed = 0;
+        if (!ports.publish(ports.host, 2, &state, sizeof(state))) return;
         changed_.clear();
         visibility_ = airlock_ = caved_ = hatch_failed_ = save_ = events_ = false;
         aquarium_check_ = {};
     }
 
-    std::string id_;
+    // A law call of the step: its values out to the law row's fields, its answer back from them on the next run.
+    struct LawCall {
+        PondGround* ground;
+        int which;
+        std::array<double,9> values{};
+        std::size_t count{};
+        std::array<double,4> out{};
+        bool await_ready() const noexcept { return false; }
+        void await_suspend(std::coroutine_handle<> caller) noexcept {
+            ground->request_ = this;
+            ground->leaf_ = caller;
+        }
+        std::array<double,4> await_resume() const noexcept { return out; }
+    };
+    LawCall law(int which, std::initializer_list<double> values) {
+        LawCall call{this, which};
+        for (const auto v : values) call.values[call.count++] = v;
+        return call;
+    }
+    static double* field(const ToolTableObject* object, const std::string& name) {
+        if (!object || !object->field) return nullptr;
+        std::uint64_t count{};
+        const char* storage{};
+        auto* data = object->field(object->host, name.c_str(), &count, &storage);
+        return data && count >= 1 && storage && std::string_view(storage) == "float64" ? static_cast<double*>(data) : nullptr;
+    }
+    bool laws_wired(const ToolTableObject* object) const {
+        for (const auto& law : setup_.laws) {
+            for (const auto& name : law.inputs) if (!field(object, name)) return false;
+            for (const auto& name : law.outputs) if (!field(object, name)) return false;
+        }
+        return true;
+    }
+    void busy(const ToolTableObject* object, bool value) {
+        if (auto* flag = field(object, setup_.busy)) *flag = value ? 1. : 0.;
+    }
+    // Runs the steps as far as the laws' answers allow: a step that needs a law writes its call and waits for the law
+    // row to run; the call's answer is read here on the next run, and the step goes on to its next call.
+    void run_steps(const ToolTableObject* object, bool& changed_state) {
+        for (;;) {
+            if (!running_) {
+                if (steps_.empty()) { busy(object, false); return; }
+                if (!laws_wired(object)) { steps_.clear(); return; }
+                step_ = step(steps_.front());
+                steps_.pop_front();
+                running_ = true;
+                request_ = nullptr;
+                step_.handle().resume();
+            } else {
+                if (!request_) return;
+                const auto& law = setup_.laws[std::size_t(request_->which)];
+                for (std::size_t i = 0; i < law.outputs.size() && i < 4; ++i) {
+                    const auto* out = field(object, law.outputs[i]);
+                    if (!out) return;
+                    request_->out[i] = *out;
+                }
+                request_ = nullptr;
+                leaf_.resume();
+            }
+            if (step_.done()) {
+                const bool changed = step_.result();
+                step_.reset();
+                running_ = false;
+                changed_state |= changed;
+                continue;
+            }
+            if (!request_) throw std::runtime_error("The ground's step stopped without a law call");
+            const auto& law = setup_.laws[std::size_t(request_->which)];
+            if (law.inputs.size() < request_->count) throw std::runtime_error("The ground's law call is too wide");
+            for (std::size_t i = 0; i < law.inputs.size(); ++i) {
+                auto* in = field(object, law.inputs[i]);
+                if (!in) { request_ = nullptr; step_.reset(); running_ = false; return; }
+                *in = request_->values[i];
+            }
+            busy(object, true);
+            return;
+        }
+    }
+
     GroundSetup setup_;
     GroundModel model_;
+    Task<bool> step_;
+    bool running_{}, restore_due_{};
+    LawCall* request_{};
+    std::coroutine_handle<> leaf_;
+    std::deque<double> steps_;
+    std::uint64_t restore_cells_{}, restore_model_{};
     bool have_model_{};
     const ToolRowPortAccess* ports_{};
     int pins_{kFixedPins};
@@ -725,6 +1088,6 @@ private:
 
 }
 
-ITool* make_pond_ground(std::string id, GroundSetup setup) { return new PondGround(std::move(id), setup); }
+ITool* make_pond_ground() { return new PondGround(); }
 
 }

@@ -41,17 +41,18 @@ struct BackbonePackage {
     double hz = 60.;
     std::vector<BackbonePort> ports;
     std::vector<std::complex<double>> admittance;   // ports x ports, row-major
-    // the native solve: Y V = I on the real block form, its buffers in call order
+    // the compiled solve (Y V = I on the real block form) is not called by the backbone: it is a law row of its own
+    // (the CPU law row) in the backbone's table, running over the table object's fields named by `buffers`, in call
+    // order, each at least `doubles` long. These say which law the backbone is set up for.
     std::string library, entry;
     std::vector<std::string> buffers;
     std::vector<std::size_t> doubles;
     std::vector<std::int32_t> extents;
-    void (*solve)(void**, const std::int32_t*) = nullptr;
     // the boundaries in pin order: "city" first, then the recloser, then each transformer
     std::vector<std::string> boundaries() const;
 };
 
-// Read the package's text; the caller loads its library and sets `solve`.
+// Read the package's text (an authoring tool: the rows take the package as their saved settings).
 bool read_backbone_package(const std::string& path, BackbonePackage& package, std::string* error);
 
 // The city at the service point: its 12.47 kV source behind the impedance its short-circuit capacity and X/R state,
@@ -60,8 +61,16 @@ bool read_backbone_package(const std::string& path, BackbonePackage& package, st
 // The row "city_service", made with no arguments: its line kV, short-circuit MVA and X/R are its saved settings.
 ITool* make_city_service();
 
-// Pins: one Norton input per boundary that has one (every boundary but the recloser), then the recloser's command
-// (a double, nonzero closed), then one volts output per boundary, in boundaries() order, then the meter
-// (BackboneMeter).
-ITool* make_estate_backbone(std::string id, BackbonePackage package);
+// The backbone is two rows of one table with the solve's law row between them (a flow If on "backbone_changed" may
+// wrap the law row so it runs only when the inputs changed):
+//   estate_backbone_in   Pins: one Norton input per boundary that has one (every boundary but the recloser), then the
+//                        recloser's command (a double, nonzero closed). Writes the table object's fields: the law's
+//                        buffers (package.buffers, zeroed, "matrix" and "rhs" filled), "backbone_changed",
+//                        "recloser_open" (0 closed) and, per input boundary B, "norton_B" (float64[12]: admittance
+//                        re[3] im[3], current re[3] im[3]) with "norton_B_have".
+//   estate_backbone_out  Pins: one volts output per boundary, in boundaries() order, then the meter (BackboneMeter).
+//                        Reads the solved "rhs" and the held nortons, publishes, clears "backbone_changed".
+// Both rows' saved settings are the package (magic 'HEBB').
+ITool* make_estate_backbone_in();
+ITool* make_estate_backbone_out();
 }

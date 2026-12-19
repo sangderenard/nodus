@@ -3,11 +3,12 @@
 // owns one; the shell's mirror of its state wire is a copy.
 #include <array>
 #include <cstdint>
-#include <filesystem>
 #include <map>
 #include <optional>
 #include <string>
 #include <vector>
+
+struct ToolTableObject;
 
 namespace studio {
 using Vec = std::array<double, 3>;
@@ -82,8 +83,6 @@ struct Collider {
     void update(const Mat& matrix);
 };
 
-using PhysicsLaw = void (*)(const double*, double*);
-
 enum class WalkOperation : std::int64_t { reset = 1, look, use, doors, walk, stop, place, open_door, spawn, dial };
 enum class WalkStance { standing, bend, crouch };
 struct WalkCommand {
@@ -104,7 +103,7 @@ struct WalkActor {
 };
 
 // The walker's world as data: what Walk / Collide owns and what it sends on its state wire. Copyable, so a reader
-// keeps its own mirror; the physics law it was loaded with is named so a copy can load its own.
+// keeps its own mirror.
 struct WalkState : WalkActor {
     Vec minimum, maximum, spawn, start_direction;
     double move_speed{}, run_multiplier{}, jump_speed{}, sensitivity{};
@@ -125,10 +124,13 @@ struct WalkState : WalkActor {
     int vane_pose{};
     Vec vane_pivot{};
     double vane_built_heading{}, vane_heading{};
-    std::filesystem::path physics_file;
-    std::string physics_entry;
-    // The compiled vertical law, loaded by whoever booted the world; a copy shares the same law.
-    PhysicsLaw physics{};
+    // The compiled vertical law runs as its own CPU law row in the walker's table, after the walker's row, on the
+    // table object's fields named by physics_in (the law's inputs) and physics_out (its outputs). The walker's row
+    // sets physics_object on each of its ticks; the law's answer is read on the tick after its inputs are written, so
+    // a vertical step applies the answer to the previous tick's inputs (physics_pending: inputs are out, no answer
+    // yet). A table without those fields has no vertical step.
+    const ToolTableObject* physics_object{};
+    bool physics_pending{};
 };
 
 struct WalkWorld : WalkState {
