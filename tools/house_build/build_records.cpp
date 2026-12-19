@@ -177,12 +177,14 @@ void build_records(HouseBuild& h) {
     find_rows(h.top, known->second, registers);
     if (registers.size() != 1) throw std::runtime_error("The records cabinet needs the one unit register");
     const auto& reg = registers.front();
-    std::uint8_t state[1 << 16];
+    // The register's state carries its whole book of issued units: its size is asked first.
     std::size_t size{};
     std::uint32_t lanes{};
-    if (!nodus_headless_get_row_state(reg.graph, reg.table, reg.row, state, sizeof(state), &size) || size < 12)
+    (void)nodus_headless_get_row_state(reg.graph, reg.table, reg.row, nullptr, 0, &size);
+    std::vector<std::uint8_t> state(size);
+    if (size < 12 || !nodus_headless_get_row_state(reg.graph, reg.table, reg.row, state.data(), state.size(), &size))
         throw std::runtime_error("Cannot read the unit register's lanes");
-    std::memcpy(&lanes, state + 8, 4);   // 'UNIT', version 2, lanes
+    std::memcpy(&lanes, state.data() + 8, 4);   // 'UNIT', version 2, lanes
     if (lanes < 1 || lanes > unit_register_max_lanes) throw std::runtime_error("The unit register has no lanes");
     const auto fifo = packets(int(sizeof(CabinetRecord)), 64);
     char error[256]{};
