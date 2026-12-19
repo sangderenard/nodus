@@ -2,6 +2,7 @@
 // tables, rows and plugin rows. Rows whose tool the load could not make are reported by the load itself (stderr
 // "no registered tool"). Usage: nodus_house_load <house.canvas>
 #include "nodus_headless_abi.h"
+#include "nodus_shell_contract.h"
 
 #include <chrono>
 #include <cstdio>
@@ -37,5 +38,15 @@ int main(int argc, char** argv) {
     walk(top, c);
     std::printf("house load: %.1f s; %d canvases, %d tables, %d rows, %d plugin rows of %zu tools, %d wires\n", seconds,
                 c.canvases, c.tables, c.rows, c.plugin_rows, c.plugins.size(), nodus_headless_wire_count(top));
-    return 0;
+    // The shell contract's ports, wherever the tree declares them (the shell finds them the same way).
+    // shell.input and shell.display are what makes it a game the shell can play; the others are optional.
+    int missing = 0;
+    for (const char* port : {nodus_shell_input, nodus_shell_display_info, nodus_shell_display, nodus_shell_clock,
+                             nodus_shell_gpu, nodus_shell_timing, nodus_shell_audio}) {
+        const bool declared = nodus::shell::find_port(top, port) != nullptr;
+        std::printf("house load: %-18s %s\n", port, declared ? "declared" : "not declared");
+        if (!declared && (port == nodus_shell_input || port == nodus_shell_display)) ++missing;
+    }
+    if (missing) std::fprintf(stderr, "house load: the house declares no %s\n", "shell.input or shell.display");
+    return missing ? 1 : 0;
 }
