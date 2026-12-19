@@ -40,14 +40,14 @@ struct UnitOrder {
     std::int64_t ticket{};
     double made{};                      // game time it is made
     char object[128]{};                 // the object's path, without its unit segment
-    char make[24]{}, model[32]{}, version[16]{}, lot[24]{}, batch[24]{};
+    char make[24]{}, model[64]{}, version[16]{}, lot[24]{}, batch[24]{};
     char made_by[64]{};                 // the machine that makes it (its identity in the house)
     char order[32]{};                   // the order that asked
 };
 struct UnitReceipt {
     std::int64_t ticket{}, result{};    // result: 0 issued, 1 refused (a field is empty or not a token), 2 book full
     std::uint64_t serial{};             // 0 unless issued
-    char code[112]{};                   // the unit code, to be put after '@' in the object's last segment
+    char code[160]{};                   // the unit code, to be put after '@' in the object's last segment
 };
 inline constexpr std::uint64_t unit_book_capacity = 1u << 20;
 

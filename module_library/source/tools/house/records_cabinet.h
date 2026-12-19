@@ -95,7 +95,7 @@ struct CabinetRecord {
     double made{};                      // unit: game time made; stock: game time received
     double quantity{};                  // stock: sheets, spools, wafers, metres ...
     char object[256]{};                 // a unit: the object's path with its unit segment; stock: where it is held
-    char make[24]{}, model[32]{}, version[16]{}, lot[24]{}, batch[24]{};
+    char make[24]{}, model[64]{}, version[16]{}, lot[24]{}, batch[24]{};
     char made_by[64]{}, order[32]{}, descr[32]{};
     char element[cabinet_elements][4]{};
     double fraction[cabinet_elements]{};

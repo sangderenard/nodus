@@ -24,7 +24,7 @@ struct DecalHeader {
     std::uint64_t serial{};
     double made{};
     char strategy[32]{};
-    char code[112]{};
+    char code[160]{};
     char object[128]{};
     std::int32_t width{}, height{};
 };

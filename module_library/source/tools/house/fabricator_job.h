@@ -25,8 +25,8 @@ struct ITool;
 namespace studio::machines {
 struct FabricatorOrder {
     std::int64_t ticket{};
-    char recipe[48]{};             // the recipe the order asks for
-    char model[32]{};              // the model, for a product whose model is the class ("*")
+    char recipe[80]{};             // the recipe the order asks for (a product key: an engine is "engine/<identity>")
+    char model[64]{};              // the model, for a product whose model is the class ("*")
     char lot[24]{};                // the stock lot the job draws on, when it is not the product's
     char order[32]{};              // the order document
     std::uint64_t count{1};        // pieces

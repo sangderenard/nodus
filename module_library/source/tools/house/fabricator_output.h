@@ -36,8 +36,8 @@ struct ITool;
 namespace studio::machines {
 struct FabricatorJobDone {
     std::int64_t ticket{};
-    char product[48]{};            // the product's key in this row's product table
-    char model[32]{};              // the model, for a product whose model is the class ("*")
+    char product[80]{};            // the product's key in this row's product table
+    char model[64]{};              // the model, for a product whose model is the class ("*")
     char lot[24]{};                // the stock lot the job drew on, when it is not the product's
     char order[32]{};              // the order document
     std::uint64_t count{1};        // pieces the job made (one batch)
@@ -47,7 +47,7 @@ struct FabricatorMark {
     std::uint64_t serial{};
     double made{};
     char strategy[32]{};           // the machine's marking
-    char code[112]{};              // the unit code to mark
+    char code[160]{};              // the unit code to mark
     char object[128]{};            // the object the part is of
 };
 struct FabricatorProduct { std::string key, make, model, version, lot, revision; };
