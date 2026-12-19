@@ -68,6 +68,12 @@ struct MachineTable {
 // On refusal returns false with the reason in *error.
 bool read_machine_table(const std::string& path, MachineTable& out, std::string* error);
 
+// Where a row tool product a table names is built: by default the product's own folder (<receipt folder>/module_library).
+// A host whose products sit in a folder it will replace (a game's install) names a library root instead; each product
+// is built under <root>/<the receipt's content hash>/, a folder that outlasts the install and is the same for the same
+// product. Set before the first table that adopts.
+void set_adoption_library(const std::string& root);
+
 // Register the table's rows in the process's tool registry, under ids "nodus.machine.<machine>.*". Once per kind:
 // every table of the kind uses the same rows.
 bool register_machine_rows(const MachineTable& table, std::string* error);

@@ -101,7 +101,7 @@ void build_machines(HouseBuild& h) {
     // into the product's own module library).
     {
         const auto product = h.packaged(receipt);
-        const auto library = product.parent_path();
+        const auto library = h.built(product.parent_path());
         GP_TuringProductAdoptionReport report{};
         char tool[1024]{}, source[4096]{};
         if (!gp_turing_product_adopt_and_load(product.string().c_str(), NODUS_REPO_ROOT, library.string().c_str(),

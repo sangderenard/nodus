@@ -1582,7 +1582,7 @@ void lay_view(HouseBuild& h, const Rack& rack) {
             char tool[512]{}, source[4096]{};
             GP_TuringProductAdoptionReport adoption{};
             if (!gp_turing_product_loaded_tool(receipt.string().c_str(), tool, sizeof(tool)) &&
-                !gp_turing_product_adopt_and_load(receipt.string().c_str(), NODUS_REPO_ROOT, product.string().c_str(), &adoption, tool,
+                !gp_turing_product_adopt_and_load(receipt.string().c_str(), NODUS_REPO_ROOT, h.built(product).string().c_str(), &adoption, tool,
                                                   sizeof(tool), source, sizeof(source)))
                 throw std::runtime_error("Cannot adopt the Geometry Filter's emissive sphere chip");
             h.tool_ids[tool] = tool;
@@ -1802,7 +1802,7 @@ void lay_resident(HouseBuild& h) {
     const auto schema = read_text(h.packaged(service_schema));
     if (schema.empty()) throw std::runtime_error("Cannot read the SpeakToMe service schema " + service_schema);
     const auto descriptor = h.packaged(service_descriptor);
-    const auto chip = deploy_chip(h, descriptor, descriptor.parent_path() / "module_library", "the SpeakToMe Bridge");
+    const auto chip = deploy_chip(h, descriptor, h.built(descriptor.parent_path()) / "module_library", "the SpeakToMe Bridge");
     Layout spec;
     spec.work.push_back(row_of("speaktome_bridge_io", studio::machines::SpeakToMeBridgeSettings{bridge_ip, bridge_port}));
     spec.work.push_back({chip, {}});

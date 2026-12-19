@@ -52,6 +52,15 @@ struct HouseBuild {
     // draw is a cable to its ports.
     std::string raster_board() const;
     std::filesystem::path packaged(const std::string& relative) const { return package / relative; }
+    // Where a library built from a packaged folder lives: under the module library, never in the package. The package
+    // is an install's, replaced by the next one; a saved house names its libraries' files, so they must outlast it.
+    // module_library/products/house/<the folder's path in the package>.
+    std::filesystem::path built(const std::filesystem::path& packaged_folder) const {
+        const auto relative = packaged_folder.lexically_relative(package);
+        if (relative.empty() || *relative.begin() == "..")
+            throw std::runtime_error("Not a packaged folder: " + packaged_folder.string());
+        return library / "products" / "house" / relative;
+    }
 
     // A table on a canvas: its label and identity `name`, under the stack contract (row ports). Throws when refused.
     int table(NodusHeadlessGraph* canvas, const std::string& name);

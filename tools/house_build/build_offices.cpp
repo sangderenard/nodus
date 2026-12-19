@@ -169,7 +169,7 @@ std::string python_chip(HouseBuild& h, const std::string& relative, bool isolate
     const auto descriptor = h.packaged(relative);
     auto& id = deployed[descriptor.string()];
     if (!id.empty()) return id;
-    auto library = descriptor.parent_path() / "module_library";
+    auto library = h.built(descriptor.parent_path()) / "module_library";
     if (isolate) library /= descriptor.filename();
     GP_PythonRowDeploymentReport report{};
     char tool[1024]{};

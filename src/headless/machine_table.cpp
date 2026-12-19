@@ -30,6 +30,7 @@ bool refuse(std::string* error, const std::string& why) {
 
 // The tool id each adopted row tool's receipt was loaded as, once per process.
 std::mutex adopted_mutex;
+std::string adoption_root;   // set_adoption_library; empty: the product's own folder
 std::map<std::string, std::string> adopted;
 
 std::string adopted_tool(const std::string& receipt) {
@@ -46,7 +47,19 @@ bool adopt_row_tool(const std::string& receipt, std::string* error) {
 #else
     return refuse(error, receipt + ": this program was built without NODUS_REPO_ROOT, so it adopts no row tool");
 #endif
-    const auto library = (std::filesystem::path(receipt).parent_path() / "module_library").string();
+    std::string library = (std::filesystem::path(receipt).parent_path() / "module_library").string();
+    {
+        std::lock_guard<std::mutex> lock(adopted_mutex);
+        if (!adoption_root.empty()) {
+            std::ifstream in(receipt, std::ios::binary);
+            const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            uint64_t h = 1469598103934665603ull;
+            for (unsigned char ch : bytes) { h ^= ch; h *= 1099511628211ull; }
+            char name[17];
+            std::snprintf(name, sizeof(name), "%016llx", static_cast<unsigned long long>(h));
+            library = (std::filesystem::path(adoption_root) / name / "module_library").string();
+        }
+    }
     GP_TuringProductAdoptionReport report{};
     char id[1024] = {}, staged[4096] = {};
     if (!gp_turing_product_adopt_and_load(receipt.c_str(), nodus_root.c_str(), library.c_str(), &report, id,
@@ -441,6 +454,11 @@ bool bind_machine_socket(NodusHeadlessGraph* graph, int32_t module, const Machin
     if (!gp_turing_product_loaded_tool(receipt.c_str(),id,sizeof(id)))
         return refuse(error,receipt + ": no adopted chip in this process");
     return bind_machine_socket_tool(graph,module,table,id,error);
+}
+
+void set_adoption_library(const std::string& root) {
+    std::lock_guard<std::mutex> lock(adopted_mutex);
+    adoption_root = root;
 }
 
 int32_t add_machine_table(NodusHeadlessGraph* graph, const MachineTable& table, const std::string& label,

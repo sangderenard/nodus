@@ -1,6 +1,7 @@
 // nodus_house_build <scene file> <package folder> <module library root> <out canvas>
 // See house_build.h.
 #include "house_build.h"
+#include "machine_table.h"
 #include "../../tests/headless_rows.h"
 #include "exec_row_registry.h"
 #include "tool_registry.h"
@@ -204,6 +205,8 @@ int main(int argc, char** argv) {
         HouseBuild h;
         h.package = argv[2];
         h.library = argv[3];
+        // The machine tables' row products are built under the module library too, not in the package.
+        nodus::machine::set_adoption_library((h.library / "products" / "house" / "machine-tables").string());
         std::ifstream scene(argv[1]);
         if (!scene) throw std::runtime_error(std::string("Cannot read ") + argv[1]);
         for (std::string line; std::getline(scene, line);) {
@@ -282,6 +285,13 @@ int main(int argc, char** argv) {
             carry_outdoors(h, c, restore);
             carry_walk(h, c, restore);
         };
+        // The saved house carries the key of everything it was laid from (<house>.key): the same key, nothing to lay.
+        const fs::path house_key = fs::path(std::string(argv[4]) + ".key");
+        if (fs::is_regular_file(argv[4]) && read_all(house_key) == keys[count - 1]) {
+            std::printf("house unchanged: %s\n", argv[4]);
+            return 0;
+        }
+        fs::remove(house_key);
         std::size_t first = 0;
         for (std::size_t k = count; k-- > 0;) {
             if (read_all(checkpoint(k, ".key")) != keys[k] || !fs::is_regular_file(checkpoint(k, ".canvas"))) continue;
@@ -323,6 +333,7 @@ int main(int argc, char** argv) {
                          std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
         }
         if (!nodus_headless_save_file(h.top, argv[4])) throw std::runtime_error(std::string("Cannot save ") + argv[4]);
+        std::ofstream(house_key, std::ios::binary | std::ios::trunc) << keys[count - 1];
         nodus_headless_destroy(h.top);
         std::printf("house laid and saved: %s\n", argv[4]);
         return 0;
