@@ -94,15 +94,17 @@ void edge(NodusHeadlessGraph* canvas, int from, int from_contact, int to, int to
 // A named port of the canvas's own boundary and the edge from (in) or to (out) a row's port.
 void boundary_in(NodusHeadlessGraph* canvas, const std::string& name, int table, int contact, std::size_t bytes,
                  int slots, bool latest) {
-    const auto root = nodus_headless_canvas_root_module(canvas);
+    // The port first: the canvas's root module is made by its first port.
     const auto p = nodus_headless_declare_canvas_port(canvas, name.c_str(), 1, 1);
+    const auto root = nodus_headless_canvas_root_module(canvas);
     if (root < 0 || p < 0) throw std::runtime_error("Cannot expose the port " + name);
     edge(canvas, root, p, table, contact, bytes, slots, latest, name);
 }
 void boundary_out(NodusHeadlessGraph* canvas, const std::string& name, int table, int contact, std::size_t bytes,
                   int slots, bool latest) {
-    const auto root = nodus_headless_canvas_root_module(canvas);
+    // The port first: the canvas's root module is made by its first port.
     const auto p = nodus_headless_declare_canvas_port(canvas, name.c_str(), 0, 1);
+    const auto root = nodus_headless_canvas_root_module(canvas);
     if (root < 0 || p < 0) throw std::runtime_error("Cannot expose the port " + name);
     edge(canvas, table, contact, root, p, bytes, slots, latest, name);
 }
@@ -570,8 +572,11 @@ void lay_terrain_fibers(HouseBuild& h) {
     auto* canvas = h.machine(h.house, "Terrain Geometry fibers");
     if (!nodus_headless_set_scheduler_mode(canvas, 1)) throw std::runtime_error("Cannot schedule the terrain fibers");
     constexpr std::size_t bytes = sizeof(studio::TerrainGeometry);
+    // A fiber table is the fiber's relay for a board, not the board itself (the Geometry Filter's own table holds that
+    // identity): it is named <board>/terrain_fiber.
+    const auto relay = [](const std::string& board) { return board + "/terrain_fiber"; };
     const auto board = [&](const std::string& name, bool receiver, bool forward) {
-        const auto t = h.table(canvas, name);
+        const auto t = h.table(canvas, relay(name));
         h.table_class(canvas, t, ClassText{"TerrainFiber"}.text());
         h.power_board(canvas, t, always_on(), {});
         const auto r = h.row(canvas, t, "terrain_relay", saved(TerrainRelaySettings{std::uint32_t(bytes), receiver, forward}));
@@ -589,12 +594,12 @@ void lay_terrain_fibers(HouseBuild& h) {
     }
     // The ground's geometry to the publisher, and the pond and soil receivers' deliveries back to the ground.
     if (ground_table >= 0) {
-        h.cable("@Pond ground.pond_ground:7 > @" + publisher + ".terrain_relay:0", "bytes 832 slots 1 keep 1");
+        h.cable("@Pond ground.pond_ground:7 > @" + relay(publisher) + ".terrain_relay:0", "bytes 832 slots 1 keep 1");
         constexpr std::array<std::size_t, 2> roles{std::size_t(studio::TerrainReceiver::pond),
                                                    std::size_t(studio::TerrainReceiver::soil)};
         for (std::size_t r = 0; r < 2; ++r)
             if (!fibers[roles[r]].receiver.empty())
-                h.cable("@" + fibers[roles[r]].receiver + ".terrain_relay:1 > @Pond ground.pond_ground:" +
+                h.cable("@" + relay(fibers[roles[r]].receiver) + ".terrain_relay:1 > @Pond ground.pond_ground:" +
                             std::to_string(8 + r),
                         "bytes 832 slots 8 keep 8");
     }
@@ -615,7 +620,12 @@ void build_outdoors(HouseBuild& h) {
 // called once everything is laid (from main after build_objects, or by build_cables).
 void build_outdoors_cards(HouseBuild& h) {
     const std::string packets = "bytes 8 slots 4 type abstract-tensor dtype 16";
-    const auto socket = [&](const std::string& board, const std::string& contact) { return "@" + board + ".*:" + contact; };
+    // A card's socket is one of its board's contacts: "@<board>.io:<n>", numbered as its machine table numbers them.
+    const auto socket = [&](const std::string& board, const std::string& contact) {
+        const auto n = nodus::machine::machine_contact(card_design(h, board), contact);
+        if (n < 0) throw std::runtime_error("The card on " + board + " has no socket " + contact);
+        return "@" + board + ".io:" + std::to_string(n);
+    };
     if (heavens.clouds >= 0 && !cloud_card.empty()) {
         const auto card = card_design(h, cloud_card);
         (void)card;
@@ -675,6 +685,40 @@ void build_outdoors_cards(HouseBuild& h) {
             h.cable(socket(ground_cards[c], name) + " > @Pond ground.pond_ground:" + std::to_string(pin++),
                     stage_packets);
     }
+}
+
+void carry_outdoors(HouseBuild&, Carry& c, bool restore) {
+    const std::pair<const char*, int*> numbers[] = {
+        {"heavens.ephemeris", &heavens.ephemeris}, {"heavens.atmosphere", &heavens.atmosphere},
+        {"heavens.clouds", &heavens.clouds}, {"heavens.ephemeris_in", &heavens.ephemeris_in},
+        {"heavens.ephemeris_out", &heavens.ephemeris_out}, {"heavens.atmosphere_in", &heavens.atmosphere_in},
+        {"heavens.atmosphere_out", &heavens.atmosphere_out}, {"heavens.clouds_in", &heavens.clouds_in},
+        {"heavens.clouds_out", &heavens.clouds_out}, {"irrigation_table", &irrigation_table}, {"pond_table", &pond_table},
+        {"ground_table", &ground_table}, {"pond_row", &pond_row}, {"ground_row", &ground_row},
+        {"irrigation_row", &irrigation_row}};
+    for (const auto& [key, value] : numbers) {
+        const std::string k = std::string("outdoors.") + key;
+        if (restore) *value = int(c.number(k, -1));
+        else c.put(k, (long long)*value);
+    }
+    const auto strings = [&](const std::string& key, std::string* first, std::size_t count) {
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto k = "outdoors." + key + "." + std::to_string(i);
+            if (restore) first[i] = c.text(k);
+            else c.put(k, first[i]);
+        }
+    };
+    for (std::size_t k = 0; k < pond_columns.size(); ++k) {
+        const std::string key = "outdoors.pond_columns." + std::to_string(k);
+        if (restore) pond_columns[k] = int(c.number(key, 0));
+        else c.put(key, (long long)pond_columns[k]);
+    }
+    strings("cloud_card", &cloud_card, 1);
+    strings("pond_cards", pond_cards.data(), pond_cards.size());
+    strings("ground_cards", ground_cards.data(), ground_cards.size());
+    if (restore) soil_boards.assign(std::size_t(c.number("outdoors.soil_boards", 0)), {});
+    else c.put("outdoors.soil_boards", (long long)soil_boards.size());
+    strings("soil_board", soil_boards.data(), soil_boards.size());
 }
 
 }  // namespace house_build

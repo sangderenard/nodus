@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -199,8 +201,18 @@ extern "C" int gp_python_row_deploy_and_load(
              out_retained_python_cap);
 
     if (selected == "cpython") {
-        const fs::path wrapper = tool_source_root /
-                                 (descriptor.module_name + "_cpython.cpp");
+        // The wrapper is the row: one per tool id. Two chips made from the same Python source (two engine cards) are two
+        // rows with their own libraries; a library named by the source alone would be rebuilt over the one already loaded.
+        // Named by a short hash of the tool id: the full id would push the build's object paths past the path limit.
+        std::string row_name = descriptor.module_name;
+        if (!descriptor.tool_id.empty()) {
+            std::uint32_t h = 2166136261u;                                   // FNV-1a
+            for (const char c : descriptor.tool_id) { h ^= static_cast<unsigned char>(c); h *= 16777619u; }
+            char hex[16];
+            std::snprintf(hex, sizeof(hex), "%08x", h);
+            row_name += std::string("__") + hex;
+        }
+        const fs::path wrapper = tool_source_root / (row_name + "_cpython.cpp");
         if (!nodus::python_row::write_plugin_source(
                 descriptor, wrapper.generic_string(), &error)) {
             std::cerr << "python_row_workflow: " << error << '\n';

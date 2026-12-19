@@ -344,6 +344,7 @@ struct GP_CanvasContextImpl {
     // Canvas ports (canvas_abi.h GP_CANVAS_PORT_*): named contacts on the ROOT module, in declaration order.
     struct CanvasPortDecl {
         std::string name;
+        std::uint64_t hash = 0;   // nodus::name_hash(name): the port is found by it (include/nodus_names.h)
         int direction = 0;   // GP_CANVAS_PORT_OUT / _IN / _HOOK
         int up = 0;          // carried to the upper layer (stage 2)
         int contact = 0;     // GP_CANVAS_PORT_CONTACT_BASE + index

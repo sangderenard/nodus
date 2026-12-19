@@ -898,6 +898,12 @@ NODUS_HEADLESS_API int32_t nodus_headless_lay_cable(NodusHeadlessGraph* tree, co
 // identity two canvases' tables share finds none). Cables name it as the place "@<identity>", so tables of one label (the
 // chairs around a table) are each their own place. Without '|', '>', ':' or '@'. Returns 1, or 0 when refused.
 NODUS_HEADLESS_API int32_t nodus_headless_set_module_identity(NodusHeadlessGraph* g, int32_t module, const char* identity);
+// Give the table the identity it asks for, or, when another table of its tree (from the top canvas down) already
+// answers to it, the first free "<identity>#2", "#3"... An identity names one table in the tree, so a clash is renamed,
+// never refused. The identity given is written to out (its length returned), or 0 on a refusal (no table, an identity
+// holding '|', '>', ':' or '@').
+NODUS_HEADLESS_API int32_t nodus_headless_claim_module_identity(NodusHeadlessGraph* g, int32_t module, const char* identity,
+                                                                char* out, int32_t capacity);
 // A table's identity, written to `out`; returns its length, or -1 when it has none.
 NODUS_HEADLESS_API int32_t nodus_headless_module_identity(NodusHeadlessGraph* g, int32_t module, char* out,
                                                           int32_t capacity);

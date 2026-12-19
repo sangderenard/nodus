@@ -19,6 +19,10 @@ public:
         ToolCaps caps = ToolCaps::None;
         std::string source_path;
         Factory factory;
+        // The catalogue row this tool is a configured instance of, for a tool registered in memory from settings (a
+        // machine's law or feed row): a canvas saves the row under this id, and the row's saved state (ROW_STATE) makes
+        // the blank row of that category this tool again. Empty for a tool that is its own row.
+        std::string category;
         int auto_mouse_ports = 0;
         int auto_keyboard_ports = 0;
     };

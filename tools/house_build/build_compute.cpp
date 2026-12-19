@@ -955,7 +955,8 @@ Matrix lay_matrix(HouseBuild& h, NodusHeadlessGraph* parent, const std::string& 
     Layout spec;
     spec.work.push_back(row_of("video_switch", config));
     int first = 0;
-    m.table = board(h, m.canvas, "Video matrix board", cls("VideoMatrix"), spec, &first);
+    // The switch board is its own matrix's: "<matrix>/Video matrix board" (the house has more than one matrix).
+    m.table = board(h, m.canvas, name + "/Video matrix board", cls("VideoMatrix"), spec, &first);
     m.chip = first;
     const auto frame = tensor_fifo(std::max(2, slots));
     for (int f = 0; f < m.sources; ++f) {

@@ -12,6 +12,7 @@
 #include <iomanip>
 #include <stdexcept>
 #include <string>
+#include <iostream>
 #include <vector>
 
 namespace house_build {
@@ -49,19 +50,53 @@ void check_crossings(HouseBuild& h) {
             throw std::runtime_error("Compiler-emitted traversal differs from " + name);
         ++index;
     }
-    if (index != nodus_headless_get_edge_count(canvas))
-        throw std::runtime_error("Compiled canvas does not match the map machine's traversal graph");
+    // The crossings are the edges from place to place; the map machine's own tables (its chip, its wires) add edges of
+    // their own after the places, which are not crossings.
+    const int places_count = static_cast<int>(places.size());
+    int crossings = 0;
+    for (int e = 0, n = nodus_headless_get_edge_count(canvas); e < n; ++e) {
+        GP_CanvasEdgeDesc edge{};
+        int type = 0;
+        if (nodus_headless_get_edge(canvas, e, &edge, &type) && edge.a_module >= 0 && edge.a_module < places_count &&
+            edge.b_module >= 0 && edge.b_module < places_count)
+            ++crossings;
+    }
+    if (index != crossings) throw std::runtime_error("Compiled canvas does not match the map machine's traversal graph");
 }
 
 }  // namespace
 
 void build_cables(HouseBuild& h) {
     check_crossings(h);
+    // The House Clock is not laid by this build (build_timing.cpp): a cable with an end on its board waits for it, and is
+    // listed, not laid.
+    std::string clock;
+    for (auto& r : h.lines_of("map_room_timing")) r >> std::quoted(clock);
+    const auto on_clock = [&](const std::string& pair) {
+        if (clock.empty()) return false;
+        const std::string at = "@" + clock + ".";
+        return pair.rfind(at, 0) == 0 || pair.find("> " + at) != std::string::npos;
+    };
+    // Every declared cable is tried; the ones refused are reported together, so one build shows them all.
+    std::vector<std::string> refused;
     for (auto& row : h.lines_of("map_cable")) {
         std::string pair, contract, name;
         if (!(row >> std::quoted(pair) >> std::quoted(contract))) throw std::runtime_error("Invalid declared cable");
         if (row >> std::ws && !row.eof()) row >> std::quoted(name);
-        h.cable(pair, contract);
+        if (on_clock(pair)) {
+            std::cerr << "house build: waits for the House Clock, not laid: " << pair << "\n";
+            continue;
+        }
+        try {
+            h.cable(pair, contract);
+        } catch (const std::exception& e) {
+            refused.push_back(e.what());
+        }
+    }
+    if (!refused.empty()) {
+        std::string all = std::to_string(refused.size()) + " declared cables refused:";
+        for (const auto& r : refused) all += "\n  " + r;
+        throw std::runtime_error(all);
     }
 }
 

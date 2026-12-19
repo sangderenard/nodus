@@ -7,15 +7,18 @@
 
 static int canvas_port_index(const GP_CanvasContextImpl* c, const char* name) {
     if (!c || !name) return -1;
-    for (size_t i = 0; i < c->canvas_ports.size(); ++i)
-        if (c->canvas_ports[i].name == name) return static_cast<int>(i);
+    const std::uint64_t h = nodus::name_hash(name);
+    for (size_t i = 0; i < c->canvas_ports.size(); ++i) {
+        const auto& p = c->canvas_ports[i];
+        if ((p.hash ? p.hash : nodus::name_hash(p.name)) == h && p.name == name) return static_cast<int>(i);
+    }
     return -1;
 }
 
 static bool canvas_port_name_ok(const char* name) {
     if (!name) return false;
     const size_t n = std::strlen(name);
-    if (n == 0 || n > 63) return false;
+    if (n == 0) return false;   // any length: the name is interned (include/nodus_names.h)
     for (size_t i = 0; i < n; ++i)
         if (std::isspace(static_cast<unsigned char>(name[i])) || static_cast<unsigned char>(name[i]) < 0x21) return false;
     return true;
@@ -43,6 +46,7 @@ extern "C" int gp_canvas_declare_port(GP_CanvasContext* ctx_, const char* name, 
     if (canvas_ensure_root_module(c) < 0) return -1;   // a headless canvas has none until its first port
     GP_CanvasContextImpl::CanvasPortDecl d;
     d.name = name;
+    d.hash = nodus::name_hash(d.name);
     d.direction = direction;
     d.up = up ? 1 : 0;
     d.contact = GP_CANVAS_PORT_CONTACT_BASE + static_cast<int>(c->canvas_ports.size());

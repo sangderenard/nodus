@@ -21,6 +21,10 @@ public:
 
     // List loaded module ids.
     std::vector<std::string> loaded_modules() const;
+    // The tool id of the module loaded from this library file, or "" (the same file loaded once is one row).
+    std::string loaded_id_for_path(const std::string& path) const;
+    // The library file a loaded tool id (or its base id) came from, or "".
+    std::string path_of(const std::string& tool_id) const;
 
 private:
     std::unordered_map<std::string, std::unique_ptr<LoadedModuleInfo>> modules_;

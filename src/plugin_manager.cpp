@@ -14,6 +14,9 @@
 #include <ctime>
 #include <cstdlib>
 #include <atomic>
+#include <set>
+#include <unordered_map>
+#include <mutex>
 #include <regex>
 #include <ctime>
 #include <filesystem>
@@ -105,6 +108,14 @@ int gp_plugin_load_from_path_with_host(const char* path, void* host, char* out_i
     std::memcpy(out_id, id.c_str(), static_cast<size_t>(copy_len));
     out_id[copy_len] = '\0';
     return 1;
+}
+
+int gp_plugin_library_path(const char* id, char* out, int out_capacity) {
+    if (!id) return 0;
+    const std::string path = g_plugin_loader.path_of(id);
+    if (path.empty()) return 0;
+    if (out && out_capacity > 0) std::snprintf(out, static_cast<size_t>(out_capacity), "%s", path.c_str());
+    return static_cast<int>(path.size());
 }
 
 int gp_plugin_unload(const char* id) {
@@ -336,46 +347,76 @@ int gp_plugin_build_module_and_load(const char* module_src,
         }
         cm << "set_target_properties(" << module_name << " PROPERTIES CXX_STANDARD 20)\n";
 
-        // A row is made once: its build is cached under the key of everything it is made from (its source, the
-        // build description, and the newest of the headers and libraries it can reach). A cached build is loaded as is.
+        // A row is made once: its build is cached under the key of everything it is made from: the content of its source
+        // and of every file it includes by quoted name (followed through), the build description and the libraries it
+        // names. Each build is its own library file, <module>-<key>, so a library a loaded canvas holds is never written
+        // over: the same key is the same file, already loaded or loaded as is.
         const std::string description = cm.str();
         const fs::path cache_dir = fs::temp_directory_path() / "nodus_row_cache";
-        fs::path cached;
+        const fs::path repo = resolve_repo_root(abs_src);
+        fs::path cached, keyed;
+        char hex[32] = {};
         {
-            std::error_code ec;
-            std::ifstream in(abs_src, std::ios::binary);
-            std::string text{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
-            fs::file_time_type newest{};
-            auto consider = [&](const fs::path& p) {
+            static std::mutex memo_lock;
+            static std::unordered_map<std::string, std::pair<std::int64_t, std::string>> memo;   // path -> (mtime, text)
+            const auto text_of = [&](const fs::path& p) -> const std::string* {
                 std::error_code e;
                 const auto t = fs::last_write_time(p, e);
-                if (!e && t > newest) newest = t;
-            };
-            auto consider_tree = [&](const fs::path& root) {
-                std::error_code e;
-                if (!fs::is_directory(root, e)) return;
-                for (auto it = fs::recursive_directory_iterator(root, fs::directory_options::skip_permission_denied, e);
-                     !e && it != fs::recursive_directory_iterator(); it.increment(e)) {
-                    const auto ext = it->path().extension().string();
-                    if (ext == ".h" || ext == ".hpp" || ext == ".inl" || ext == ".cpp") consider(it->path());
+                if (e) return nullptr;
+                const auto stamp = static_cast<std::int64_t>(t.time_since_epoch().count());
+                std::lock_guard<std::mutex> lock(memo_lock);
+                auto& entry = memo[p.lexically_normal().string()];
+                if (entry.second.empty() || entry.first != stamp) {
+                    std::ifstream in(p, std::ios::binary);
+                    entry = {stamp, std::string{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()}};
                 }
+                return &entry.second;
             };
-            consider_tree(abs_src.parent_path());
-            consider_tree(resolve_repo_root(abs_src) / "include");
-            static const std::regex quoted("\"([^\"]+\\.(lib|a|so|dylib))\"");
-            for (std::sregex_iterator m(description.begin(), description.end(), quoted), end; m != end; ++m)
-                consider(fs::path((*m)[1].str()));
-            const auto key = std::hash<std::string>{}(text + '\n' + description + '\n' +
-                                                      std::to_string(newest.time_since_epoch().count()));
-            char hex[32];
+            static const std::regex include_line("#\\s*include\\s*\"([^\"]+)\"");
+            const fs::path search[] = {repo / "include", repo, repo / "module_library" / "source" / "tools",
+                                       repo / "module_library" / "source"};
+            std::string all = description + '\n';
+            std::set<std::string> seen;
+            std::vector<fs::path> pending{abs_src};
+            while (!pending.empty()) {
+                const fs::path p = pending.back();
+                pending.pop_back();
+                if (!seen.insert(p.lexically_normal().string()).second) continue;
+                const std::string* text = text_of(p);
+                if (!text) continue;
+                all += p.filename().string() + '\n' + *text + '\n';
+                for (std::sregex_iterator m(text->begin(), text->end(), include_line), end; m != end; ++m) {
+                    const fs::path name = (*m)[1].str();
+                    std::error_code e;
+                    if (fs::is_regular_file(p.parent_path() / name, e)) { pending.push_back(p.parent_path() / name); continue; }
+                    for (const auto& dir : search)
+                        if (fs::is_regular_file(dir / name, e)) { pending.push_back(dir / name); break; }
+                }
+            }
+            static const std::regex quoted_lib("\"([^\"]+\\.(lib|a|so|dylib))\"");
+            for (std::sregex_iterator m(description.begin(), description.end(), quoted_lib), end; m != end; ++m) {
+                std::error_code e;
+                const auto t = fs::last_write_time(fs::path((*m)[1].str()), e);
+                if (!e) all += std::to_string(t.time_since_epoch().count()) + '\n';
+            }
+            std::uint64_t key = 1469598103934665603ull;
+            for (const char c : all) { key ^= static_cast<unsigned char>(c); key *= 1099511628211ull; }
             std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(key));
-            cached = cache_dir / (module_name + "-" + hex + plugin_mgr_platform::shared_library_extension());
+            const auto ext = plugin_mgr_platform::shared_library_extension();
+            cached = cache_dir / (module_name + "-" + hex + ext);
+            const fs::path dest = dest_dir ? fs::path(dest_dir) : fs::path(".");
+            keyed = dest / (module_name + "-" + hex + ext);
+            std::error_code ec;
             if (fs::is_regular_file(cached, ec)) {
                 fs::remove_all(scratch, ec);
-                fs::create_directories(dest_dir ? fs::path(dest_dir) : fs::path("."));
-                fs::path destpath = fs::path(dest_dir ? dest_dir : ".") / (module_name + plugin_mgr_platform::shared_library_extension());
-                fs::copy_file(cached, destpath, fs::copy_options::overwrite_existing);
-                std::string id = g_plugin_loader.load_module(destpath.string(), host);
+                fs::create_directories(dest, ec);
+                std::string id = g_plugin_loader.loaded_id_for_path(keyed.string());
+                if (id.empty()) {
+                    if (!fs::is_regular_file(keyed, ec)) fs::copy_file(cached, keyed, fs::copy_options::overwrite_existing, ec);
+                    // The plain <module> file too, for whoever looks for the row by its module name; in use, it stays.
+                    fs::copy_file(cached, dest / (module_name + ext), fs::copy_options::overwrite_existing, ec);
+                    id = g_plugin_loader.load_module(keyed.string(), host);
+                }
                 if (id.empty()) return 0;
                 (void)tool_registry_global().set_source_path(id, normalize_source_path_for_registry(abs_src_str));
                 int copy_len = static_cast<int>(std::min<size_t>(id.size(), static_cast<size_t>(out_id_capacity - 1)));
@@ -417,8 +458,14 @@ int gp_plugin_build_module_and_load(const char* module_src,
 
         fs::create_directories(dest_dir ? fs::path(dest_dir) : fs::path("."));
         // Preserve the built library filename (module_name includes the version tag from the generated source)
-        fs::path destpath = fs::path(dest_dir ? dest_dir : ".") / built.filename();
-        fs::copy_file(built, destpath, fs::copy_options::overwrite_existing);
+        // The build is its own keyed file (never one a loaded canvas holds); the plain name is refreshed when it is free.
+        fs::path destpath = keyed;
+        {
+            std::error_code ec;
+            fs::copy_file(built, destpath, fs::copy_options::overwrite_existing, ec);
+            if (ec) { fs::remove_all(scratch, ec); return 0; }
+            fs::copy_file(built, fs::path(dest_dir ? dest_dir : ".") / built.filename(), fs::copy_options::overwrite_existing, ec);
+        }
         {   // keep the build: the row is made once
             std::error_code ec;
             fs::create_directories(cache_dir, ec);
@@ -428,7 +475,10 @@ int gp_plugin_build_module_and_load(const char* module_src,
         }
 
         std::string id = g_plugin_loader.load_module(destpath.string(), host);
-        fs::remove_all(scratch);
+        {   // the scratch folder is only scratch: a file still held in it never undoes a row that built and loaded
+            std::error_code ec;
+            fs::remove_all(scratch, ec);
+        }
         if (id.empty()) return 0;
         (void)tool_registry_global().set_source_path(id, normalize_source_path_for_registry(abs_src_str));
         int copy_len = static_cast<int>(std::min<size_t>(id.size(), static_cast<size_t>(out_id_capacity - 1)));

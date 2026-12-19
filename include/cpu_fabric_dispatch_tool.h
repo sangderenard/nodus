@@ -154,4 +154,6 @@ bool register_cpu_law_row(ToolRegistry& registry,TensorStateLibraryTool& library
 // An object-mode law row (settings.columns set) under its own id: it runs on its stateful table's fields and needs no
 // library.
 bool register_cpu_law_row(ToolRegistry& registry,const CpuLawSettings& settings);
+// The CPU law category (nodus.cpu_law) as a blank row, which a saved row's state configures.
+bool register_cpu_law_category(ToolRegistry& registry);
 } // namespace nodus::gpu

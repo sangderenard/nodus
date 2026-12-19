@@ -55,6 +55,8 @@ struct HouseBuild {
 
     // A table on a canvas: its label and identity `name`, under the stack contract (row ports). Throws when refused.
     int table(NodusHeadlessGraph* canvas, const std::string& name);
+    // The identity a table was given: its name, or "<name>#n" when another table of the house already answers to it.
+    std::string identity(NodusHeadlessGraph* canvas, int table) const;
     // A machine: a table holding a canvas row whose canvas is the machine's own (empty, or `canvas_text`, a saved
     // canvas). Returns that canvas. A machine already laid under this identity anywhere in the tree is that machine:
     // every subsystem may ask for the machine it lays into, whoever laid it first.
@@ -90,6 +92,26 @@ std::string timed_class(const HouseBuild& h, const std::string& product, const s
 void lay_timing_card(HouseBuild& h, NodusHeadlessGraph* canvas, int table, const std::string& product);
 
 // The subsystems, each laying what its declarations name (build_<subsystem>.cpp). Called in this order by main.
+// What a stage leaves in memory for later stages (the canvas holds everything else), written with each checkpoint so a
+// resumed build has it: one quoted key and value per line.
+struct Carry {
+    std::map<std::string, std::string> values;
+    void put(const std::string& key, const std::string& value) { values[key] = value; }
+    void put(const std::string& key, long long value) { values[key] = std::to_string(value); }
+    std::string text(const std::string& key) const {
+        const auto it = values.find(key);
+        return it == values.end() ? std::string{} : it->second;
+    }
+    long long number(const std::string& key, long long otherwise) const {
+        const auto it = values.find(key);
+        return it == values.end() || it->second.empty() ? otherwise : std::stoll(it->second);
+    }
+};
+// Each stage with state later stages read: `restore` false writes it into the carry, true reads it back.
+void carry_outdoors(HouseBuild&, Carry&, bool restore);
+void carry_walk(HouseBuild&, Carry&, bool restore);
+void carry_power(HouseBuild&, Carry&, bool restore);
+
 void build_machines(HouseBuild&);       // map_machine / map_place / map_seed / map_read: the map and the House
 void build_compute(HouseBuild&);        // map_compute_*, map_resident_*, video matrix, displays, slime, phong
 void build_power(HouseBuild&);          // estate backbone (map_mv_*), house power, plant, generator, energy controller

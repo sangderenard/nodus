@@ -11,6 +11,9 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <iterator>
+#include <chrono>
+#include <iostream>
 #include <iomanip>
 
 namespace house_build {
@@ -58,10 +61,19 @@ int HouseBuild::table(NodusHeadlessGraph* canvas, const std::string& name) {
     desc.h = 320;
     std::snprintf(desc.label, sizeof(desc.label), "%s", name.c_str());
     const auto t = nodus_headless_add_module(canvas, &desc);
-    if (t < 0 || !nodus_headless_set_module_identity(canvas, t, name.c_str()) ||
+    char given[1024] = {};
+    if (t < 0 || !nodus_headless_claim_module_identity(canvas, t, name.c_str(), given, static_cast<int32_t>(sizeof(given))) ||
         !nodus_headless_set_module_stack_contract(canvas, t, 1))
         throw std::runtime_error("Cannot lay the table " + name);
+    if (name != given) std::cerr << "house build: the table " << name << " answers to " << given << "\n";
     return t;
+}
+
+std::string HouseBuild::identity(NodusHeadlessGraph* canvas, int table) const {
+    char given[1024] = {};
+    if (nodus_headless_module_identity(canvas, table, given, static_cast<int32_t>(sizeof(given))) <= 0)
+        throw std::runtime_error("A table of the house has no identity");
+    return given;
 }
 
 NodusHeadlessGraph* HouseBuild::machine(NodusHeadlessGraph* parent, const std::string& name, int* out_table,
@@ -153,7 +165,7 @@ std::string numbered_end(NodusHeadlessGraph* top, const std::map<std::string, st
         row_text.find_first_not_of("0123456789") == std::string::npos)
         return end;
     NodusHeadlessGraph* canvas = nullptr;
-    const int table = nodus_headless_find_place(top, end.substr(at + 1, dot - at - 1).c_str(), &canvas);
+    const int table = nodus_headless_find_place(top, end.substr(at, dot - at).c_str(), &canvas);   // "@<identity>"
     if (table < 0 || !canvas) return end;
     const int rows = nodus_headless_get_module_row_count(canvas, table);
     for (int row = 0; row < rows; ++row) {
@@ -224,20 +236,92 @@ int main(int argc, char** argv) {
             if (nodus::exec::register_declared_rows(declared.string(), tool_registry_global(), report) < 1)
                 throw std::runtime_error("The still save row was not registered: " + report);
         }
-        h.top = nodus_headless_create();
-        if (!h.top) throw std::runtime_error("Cannot make the map");
-        build_machines(h);
-        build_compute(h);
-        build_power(h);
-        build_outdoors(h);
-        build_timing(h);
-        build_walk(h);
-        build_offices(h);
-        build_objects(h);
-        build_fabricators(h);
-        build_records(h);
-        build_outdoors_cards(h);
-        build_cables(h);
+        // The stages, each with the source file that is its code. After each one the canvas and the carry are saved as
+        // a checkpoint keyed by the scene and the code of every stage so far; a build resumes after the last checkpoint
+        // whose key still holds, so a refusal costs only its own stage and those after it.
+        namespace fs = std::filesystem;
+        struct Stage { const char* name; void (*run)(HouseBuild&); const char* source; };
+        const Stage stages[] = {
+            {"machines", build_machines, "build_machines.cpp"},   {"compute", build_compute, "build_compute.cpp"},
+            {"power", build_power, "build_power.cpp"},            {"outdoors", build_outdoors, "build_outdoors.cpp"},
+            {"timing", build_timing, "build_timing.cpp"},         {"walk", build_walk, "build_walk.cpp"},
+            {"offices", build_offices, "build_offices.cpp"},      {"objects", build_objects, "build_objects.cpp"},
+            {"fabricators", build_fabricators, "build_fabricators.cpp"}, {"records", build_records, "build_records.cpp"},
+            {"outdoor cards", build_outdoors_cards, "build_outdoors.cpp"}, {"cables", build_cables, "build_cables.cpp"},
+        };
+        constexpr std::size_t count = std::size(stages);
+        const auto read_all = [](const fs::path& p) {
+            std::ifstream in(p, std::ios::binary);
+            return std::string{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+        };
+        const fs::path sources = fs::path(NODUS_REPO_ROOT) / "tools" / "house_build";
+        std::vector<std::string> keys(count);
+        {
+            std::uint64_t key = 1469598103934665603ull;   // FNV-1a over the scene and the shared code, then each stage's
+            const auto mix = [&](const std::string& text) {
+                for (const char c : text) { key ^= static_cast<unsigned char>(c); key *= 1099511628211ull; }
+                key ^= 0xff; key *= 1099511628211ull;
+            };
+            mix(read_all(argv[1]));
+            mix(read_all(sources / "house_build.h"));
+            mix(read_all(sources / "house_build.cpp"));
+            for (std::size_t k = 0; k < count; ++k) {
+                mix(read_all(sources / stages[k].source));
+                char hex[24];
+                std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(key));
+                keys[k] = hex;
+            }
+        }
+        const fs::path checkpoints = fs::path(std::string(argv[4]) + ".checkpoints");
+        fs::create_directories(checkpoints);
+        const auto checkpoint = [&](std::size_t k, const char* ext) {
+            return checkpoints / (std::to_string(k) + "-" + std::string(stages[k].name) + ext);
+        };
+        const auto carry_all = [&](Carry& c, bool restore) {
+            carry_power(h, c, restore);
+            carry_outdoors(h, c, restore);
+            carry_walk(h, c, restore);
+        };
+        std::size_t first = 0;
+        for (std::size_t k = count; k-- > 0;) {
+            if (read_all(checkpoint(k, ".key")) != keys[k] || !fs::is_regular_file(checkpoint(k, ".canvas"))) continue;
+            h.top = nodus_headless_create();
+            if (!h.top || !nodus_headless_load_file(h.top, checkpoint(k, ".canvas").string().c_str())) {
+                if (h.top) nodus_headless_destroy(h.top);
+                h.top = nullptr;
+                std::fprintf(stderr, "house build: the checkpoint after %s did not load; trying an earlier one\n", stages[k].name);
+                continue;
+            }
+            h.house = h.machine(h.top, "House");
+            Carry c;
+            std::istringstream lines(read_all(checkpoint(k, ".carry")));
+            for (std::string key, value; lines >> std::quoted(key) >> std::quoted(value);) c.put(key, value);
+            carry_all(c, true);
+            first = k + 1;
+            std::fprintf(stderr, "house build: resumed after %s\n", stages[k].name);
+            break;
+        }
+        if (!h.top) {
+            h.top = nodus_headless_create();
+            if (!h.top) throw std::runtime_error("Cannot make the map");
+        }
+        for (std::size_t k = first; k < count; ++k) {
+            const auto started = std::chrono::steady_clock::now();
+            stages[k].run(h);
+            if (k + 1 == count) break;   // the last stage's canvas is the saved house itself
+            fs::remove(checkpoint(k, ".key"));
+            if (!nodus_headless_save_file(h.top, checkpoint(k, ".canvas").string().c_str()))
+                throw std::runtime_error(std::string("Cannot save the checkpoint after ") + stages[k].name);
+            Carry c;
+            carry_all(c, false);
+            {
+                std::ofstream out(checkpoint(k, ".carry"), std::ios::binary | std::ios::trunc);
+                for (const auto& [key, value] : c.values) out << std::quoted(key) << ' ' << std::quoted(value) << '\n';
+            }
+            std::ofstream(checkpoint(k, ".key"), std::ios::binary | std::ios::trunc) << keys[k];
+            std::fprintf(stderr, "house build: %s laid in %.0f s, checkpoint saved\n", stages[k].name,
+                         std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+        }
         if (!nodus_headless_save_file(h.top, argv[4])) throw std::runtime_error(std::string("Cannot save ") + argv[4]);
         nodus_headless_destroy(h.top);
         std::printf("house laid and saved: %s\n", argv[4]);

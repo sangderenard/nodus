@@ -132,9 +132,9 @@ std::string contract(std::size_t bytes, int slots, bool latest) {
 }
 
 // ---- law rows ---------------------------------------------------------------------------------------------------------
+std::uint64_t program_counter = 100;   // carried between stages (carry_power)
 std::uint64_t next_program() {
-    static std::uint64_t id = 100;
-    return id++;
+    return program_counter++;
 }
 
 // The settings of a CPU law row in object mode: one packet of one step over the table's fields `columns`, the first
@@ -825,6 +825,11 @@ void build_power(HouseBuild& h) {
     lay_house_power(h, backbone, generator);
     const auto plant = lay_plant(h, backbone);
     lay_energy_controller(h, backbone, plant);
+}
+
+void carry_power(HouseBuild&, Carry& c, bool restore) {
+    if (restore) program_counter = std::uint64_t(c.number("power.program_counter", 100));
+    else c.put("power.program_counter", (long long)program_counter);
 }
 
 }  // namespace house_build

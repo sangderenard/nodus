@@ -84,7 +84,8 @@ std::string owner_of(const std::string& board) {
 }
 
 // The class text of a table: a packaged class (or the given one) with the machine's power board fields after its name.
-std::string with_power(const std::string& class_text) {
+std::string with_power(std::string class_text) {
+    std::erase(class_text, '\r');   // a packaged class file may have Windows line ends
     if (class_text.find("field powered ") != std::string::npos) return class_text;
     const auto first = class_text.find('\n');
     const auto second = first == std::string::npos ? first : class_text.find('\n', first + 1);
@@ -299,7 +300,7 @@ void lay_rest(HouseBuild& h) {
     int index = 0;
     for (const auto& [card, link] : cards) {
         if (!link.request || !link.reply) throw std::runtime_error("Missing RestRoute FIFO for " + card);
-        // Named by the card, so the house's cables find them: "orders <card>", "replies <card>".
+        // Named by the card, so the house's cables find them: "orders_<card>", "replies_<card>" (a port name has no spaces).
         const std::string table_name = identity + " route " + card;
         const int table = h.table(canvas, table_name);
         const int orders = h.row(canvas, table, "ethernet_orders");
@@ -308,8 +309,8 @@ void lay_rest(HouseBuild& h) {
                 cable_text(int(order), link.request));
         h.cable("@" + service_name + ".*:reply_" + std::to_string(index) + " > @" + table_name + ".*:reply",
                 cable_text(int(order), link.reply));
-        port_in(canvas, "orders " + card, table, contact(orders, 0), fifo(int(order), link.request));
-        port_out(canvas, "replies " + card, table, contact(orders, 3), fifo(int(order), link.reply));
+        port_in(canvas, "orders_" + card, table, contact(orders, 0), fifo(int(order), link.request));
+        port_out(canvas, "replies_" + card, table, contact(orders, 3), fifo(int(order), link.reply));
         ++index;
     }
     refresh(machine);
@@ -439,6 +440,15 @@ void lay_blueprint(HouseBuild& h) {
         // The shell's picture for the Blueprint's screen in; the projector's picture out to the shell's view.
         port_in(desk.canvas, "blueprint_video", table, contact(video_tx, 1), tensors(2));
         port_out(owner.canvas, "projector_picture", input, contact(projector_rx, 1), tensors(2));
+        // The live picture through the projector: the matrix's projector output in on "live_video", out on "live_frame"
+        // to the Phong board's screen (both ends are the house's cables, map_cable), a frame (24 bytes) two deep.
+        {
+            const int in = nodus_headless_declare_canvas_port(owner.canvas, "live_video", GP_CANVAS_PORT_IN, 1);
+            const int out = nodus_headless_declare_canvas_port(owner.canvas, "live_frame", GP_CANVAS_PORT_OUT, 1);
+            if (in < 0 || out < 0) throw std::runtime_error("Cannot declare the projector's live video ports");
+            const int lens = nodus_headless_canvas_root_module(owner.canvas);
+            edge(owner.canvas, lens, in, lens, out, fifo(24, 2), "the projector's live picture");
+        }
         for (auto& line : h.lines_of("map_blueprint_video_buffer")) {
             const auto buffer_board = word(line, "buffer board");
             const int slots = number<int>(line, "buffer slots");
@@ -654,7 +664,12 @@ void lay_wifi(HouseBuild& h, const Wifi& wifi, const std::string& label) {
     std::array<int, 2> radios{};
     for (std::size_t i = 0; i < radios.size(); ++i) {
         const auto& [board, descriptor] = wifi.boards[i];
-        const int table = h.table(canvas, board);
+        // The radio is a card seated on its board (the printer's motion board, the rack's Wi-Fi board, which carries
+        // both pairs' radios): its table is "<board>/<chip>", the chip named by its descriptor (chip.<name>.pyrow).
+        auto chip = std::filesystem::path(descriptor).filename().string();
+        if (chip.rfind("chip.", 0) == 0) chip = chip.substr(5);
+        if (const auto dot = chip.rfind(".pyrow"); dot != std::string::npos) chip = chip.substr(0, dot);
+        const int table = h.table(canvas, board + "/" + chip);
         h.table_class(canvas, table, classed("WifiRadio"));
         h.power_board(canvas, table, always_on(), {});
         chip_row(canvas, table, python_chip(h, descriptor, true));

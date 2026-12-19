@@ -314,6 +314,22 @@ bool PluginLoader::unload_module(const std::string& tool_id) {
     return ok;
 }
 
+std::string PluginLoader::path_of(const std::string& tool_id) const {
+    if (const auto it = modules_.find(tool_id); it != modules_.end() && it->second) return it->second->path;
+    for (const auto& kv : modules_)
+        if (kv.second && kv.second->base_id == tool_id) return kv.second->path;
+    return {};
+}
+
+std::string PluginLoader::loaded_id_for_path(const std::string& path) const {
+    std::error_code ec;
+    for (const auto& kv : modules_) {
+        if (!kv.second) continue;
+        if (std::filesystem::equivalent(std::filesystem::path(kv.second->path), std::filesystem::path(path), ec)) return kv.first;
+    }
+    return {};
+}
+
 std::vector<std::string> PluginLoader::loaded_modules() const {
     std::vector<std::string> out;
     out.reserve(modules_.size());

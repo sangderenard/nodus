@@ -81,7 +81,7 @@ void build_machines(HouseBuild& h) {
     for (std::size_t i = 0; i < places.size(); ++i) nodus_headless_set_module_empty_input(canvas, static_cast<int>(i), 1);
 
     // The MapState table: the compiler's class, after the power board's fields.
-    const auto table = h.table(canvas, chip);
+    const auto table = h.table(canvas, circuit + "/" + chip);   // the chip's table on its machine: "<machine>/<chip>"
     {
         auto text = read_text(h.packaged(schema));
         std::erase(text, '\r');  // the package writes text files with Windows line ends

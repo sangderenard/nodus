@@ -12,6 +12,10 @@ int gp_plugin_load_from_path_with_host(const char* path, void* host, char* out_i
 // Unload a previously loaded plugin by id. Returns non-zero on success.
 int gp_plugin_unload(const char* id);
 
+// The library file a loaded plugin tool (by its id or base id) came from: its length written to out, or 0 when the
+// tool was not loaded from a library (a built-in or declared row).
+int gp_plugin_library_path(const char* id, char* out, int out_capacity);
+
 // Get number of loaded plugins (for iteration) and optionally fill a buffer of ids (comma separated) if provided.
 int gp_plugin_list_ids(char* out_buf, int out_buf_capacity);
 

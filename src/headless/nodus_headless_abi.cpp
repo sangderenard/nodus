@@ -28,6 +28,9 @@
 #include <atomic>
 #include <cstdlib>
 #include "thread_manager.h"
+#include "nodus_names.h"
+#include "law_feed_tools.h"
+#include "cpu_fabric_dispatch_tool.h"
 #include "table_object.h"
 #include "graph_runtime.h"
 #include <cstring>
@@ -110,6 +113,8 @@ struct NodusHeadlessGraph {
 
     // Its tables' identities (nodus_headless_set_module_identity): the name each table answers to, unique in its tree.
     std::unordered_map<int32_t, std::string> module_identity;
+    // The same identities interned: name hash -> table (include/nodus_names.h), so a place by identity is one lookup.
+    std::unordered_map<std::uint64_t, int32_t> identity_module;
     // Row addresses set by hand on addressed tables (nodus_headless_set_row_address): table -> row -> address.
     std::unordered_map<int32_t, std::map<int32_t, uint64_t>> row_address_set;
     // Hook requests for tables that were running Free (canvas_hook.h): each such table is switched to Sequential, so the
@@ -333,6 +338,10 @@ extern "C" NodusHeadlessGraph* nodus_headless_create(void) {
     static std::once_flag abstract_tensor_vocabulary_once;
     std::call_once(abstract_tensor_vocabulary_once, [] {
         nodus::tensors::register_abstract_tensor_tool_ir(tool_registry_global());
+        // The categories of rows registered in memory from settings (a machine's laws and feeds): a canvas saves those
+        // rows under their category, and a load makes the blank row of it, which the row's saved state configures.
+        nodus::gpu::register_law_categories(tool_registry_global());
+        nodus::gpu::register_cpu_law_category(tool_registry_global());
     });
     // Graphs coexist: each canvas runs on its own scheduler with its own tables, tick state and sim frame count
     // (ThreadManager::TickRequest::canvas, GP_TableContext::owner_canvas), so a graph made while another canvas exists
@@ -3761,10 +3770,42 @@ extern "C" int32_t nodus_headless_set_module_identity(NodusHeadlessGraph* g, int
     if (!g || !g->ctx || !identity || !*identity || module < 0 || module >= gp_canvas_get_module_count(g->ctx)) return 0;
     const std::string id = identity;
     if (id.find_first_of("|>:@") != std::string::npos) return 0;
-    for (const auto& [other, name] : g->module_identity)
-        if (other != module && name == id) return 0;
+    const std::uint64_t h = nodus::name_hash(id);
+    if (const auto taken = g->identity_module.find(h); taken != g->identity_module.end() && taken->second != module)
+        return 0;   // another table's identity, or a hash collision with it: refused either way
+    if (const auto old = g->module_identity.find(module); old != g->module_identity.end())
+        g->identity_module.erase(nodus::name_hash(old->second));
     g->module_identity[module] = id;
+    g->identity_module[h] = module;
     return refresh_row_addresses(g, module);   // an addressed table's rows answer by its place
+}
+
+extern "C" int32_t nodus_headless_claim_module_identity(NodusHeadlessGraph* g, int32_t module, const char* identity,
+                                                        char* out, int32_t capacity) {
+    if (!g || !g->ctx || !identity || !*identity || module < 0 || module >= gp_canvas_get_module_count(g->ctx)) return 0;
+    const std::string wanted = identity;
+    if (wanted.find_first_of("|>:@") != std::string::npos) return 0;
+    NodusHeadlessGraph* top = g;
+    while (top->parent) top = top->parent;
+    std::vector<NodusHeadlessGraph*> all;
+    canvases_of(top, all);
+    if (std::find(all.begin(), all.end(), g) == all.end()) all.push_back(g);   // a canvas not yet held by its row
+    const auto taken = [&](const std::string& id) {
+        const std::uint64_t h = nodus::name_hash(id);
+        for (auto* canvas : all) {
+            const auto found = canvas->identity_module.find(h);
+            if (found == canvas->identity_module.end() || (canvas == g && found->second == module)) continue;
+            if (const auto name = canvas->module_identity.find(found->second);
+                name != canvas->module_identity.end() && name->second == id)
+                return true;
+        }
+        return false;
+    };
+    std::string given = wanted;
+    for (int n = 2; taken(given); ++n) given = wanted + "#" + std::to_string(n);
+    if (!nodus_headless_set_module_identity(g, module, given.c_str())) return 0;
+    if (out && capacity > 0) std::snprintf(out, static_cast<size_t>(capacity), "%s", given.c_str());
+    return static_cast<int32_t>(given.size());
 }
 
 extern "C" int32_t nodus_headless_module_identity(NodusHeadlessGraph* g, int32_t module, char* out, int32_t capacity) {
@@ -3781,13 +3822,17 @@ static int32_t identified(NodusHeadlessGraph* tree, const std::string& id, Nodus
     canvases_of(tree, all);
     NodusHeadlessGraph* at = nullptr;
     int32_t module = -1;
-    for (auto* canvas : all)
-        for (const auto& [m, name] : canvas->module_identity) {
-            if (name != id) continue;
-            if (at) return -1;
-            at = canvas;
-            module = m;
-        }
+    const std::uint64_t h = nodus::name_hash(id);
+    for (auto* canvas : all) {
+        const auto found = canvas->identity_module.find(h);
+        if (found == canvas->identity_module.end()) continue;
+        if (const auto name = canvas->module_identity.find(found->second);
+            name == canvas->module_identity.end() || name->second != id)
+            continue;
+        if (at) return -1;
+        at = canvas;
+        module = found->second;
+    }
     if (out_canvas) *out_canvas = at;
     return module;
 }

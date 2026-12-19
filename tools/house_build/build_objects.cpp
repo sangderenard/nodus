@@ -126,7 +126,7 @@ MapSeat map_seat(HouseBuild& h) {
     if (!lines.front()) throw std::runtime_error("Invalid placed map machine");
     seat.canvas = machine_canvas(h, circuit);
     NodusHeadlessGraph* where = nullptr;
-    seat.table = nodus_headless_find_place(seat.canvas, ("@" + chip).c_str(), &where);
+    seat.table = nodus_headless_find_place(seat.canvas, ("@" + circuit + "/" + chip).c_str(), &where);
     if (seat.table < 0) throw std::runtime_error("The map machine has no table " + chip);
     for (auto& row : h.lines_of("map_place")) {
         std::string name;
@@ -384,6 +384,7 @@ void lay_objects(HouseBuild& h) {
                       std::to_string(count) + "\nfield column int32 " + std::to_string(count) + "\nfield name_at int64 " +
                       std::to_string(count + 1) + "\nfield names uint8 " + std::to_string(std::max<std::size_t>(path_bytes.size(), 1)) + "\n";
     const int directory = h.table(objects, "Object directory");
+    const std::string directory_at = "@" + h.identity(objects, directory);
     h.table_class(objects, directory, text);
     auto* class_of = static_cast<std::int32_t*>(column(objects, directory, "class", count, "int32"));
     auto* column_of = static_cast<std::int32_t*>(column(objects, directory, "column", count, "int32"));
@@ -404,14 +405,14 @@ void lay_objects(HouseBuild& h) {
     // the house, invisible: they exist and carry, and are never drawn. Orders reach a class from the machines that move
     // its objects, not from the layer.
     for (const auto& cls : classes)
-        h.cable("@" + cls.maker + ".*:changes > @Object directory.*:class changes",
+        h.cable("@" + h.identity(objects, cls.table) + ".*:changes > " + directory_at + ".*:class changes",
                 "bytes 8 slots 8 type abstract-tensor dtype 16 medium invisible");
     // The store sends its changed cells on one wire to the Phong board's resolve chip (its "objects" pin, after the state
     // inputs); the resolve chip stores them in the library for the raster row. Each handle is the receiver's to free.
     for (auto& board : h.lines_of("map_compute_board")) {
         std::string phong, tool;
         if (!(board >> std::quoted(phong) >> std::quoted(tool)) || tool.find("phong") == std::string::npos) continue;
-        h.cable("@Object directory.*:changes > @" + phong + ".*:objects", "bytes 8 slots 8 type abstract-tensor dtype 16");
+        h.cable(directory_at + ".*:changes > @" + phong + ".*:objects", "bytes 8 slots 8 type abstract-tensor dtype 16");
         break;
     }
 }

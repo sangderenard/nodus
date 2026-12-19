@@ -981,6 +981,9 @@ extern "C" int gp_canvas_get_module_node_id(GP_CanvasContext* ctx_, int module_i
 // spaces) or #<module index>; <row> is the row's index in the module's row program, or * for whichever row declares
 // the one port of that name and direction; <port> is a declared row port's name or index. Both ports must be declared by the rows (ToolRowPort); the first must be out of its row (Return), the
 // second into its row (Argument). The result is the edge the GUI's connect move would make between those two LEDs.
+// The row "io" is the table's own input and output rows, its contacts: <port> is the contact's number, the table's inputs
+// first and then its outputs, in row order (a machine table's sockets, nodus::machine::machine_contact). An output
+// contact is a producer, an input contact a consumer.
 // The row "stack" is the table's stack, its stack card: port "in", where the stack comes into the table, and "out",
 // where it leaves. The stack is not a FIFO: a stack cable names these ends and lays nothing (nodus_headless_lay_cable).
 static bool canvas_port_ref(const GP_CanvasContextImpl* c, const std::string& text, bool producer, int& module, int& contact,
@@ -1001,6 +1004,23 @@ static bool canvas_port_ref(const GP_CanvasContextImpl* c, const std::string& te
             if (table == c->modules[static_cast<size_t>(mi)].label) { module = mi; break; }
     }
     if (module < 0 || module >= static_cast<int>(c->modules.size())) { why = "no table '" + table + "'"; return false; }
+    if (row_text == "io") {
+        int n = -1;
+        try { size_t used = 0; n = std::stoi(port_text, &used); if (used != port_text.size()) n = -1; } catch (...) { n = -1; }
+        const int ins = module < static_cast<int>(c->module_io_in_count.size()) ? c->module_io_in_count[static_cast<size_t>(module)] : 0;
+        const int outs = module < static_cast<int>(c->module_io_out_count.size()) ? c->module_io_out_count[static_cast<size_t>(module)] : 0;
+        if (n < 0 || n >= ins + outs) {
+            why = "'" + table + "' has no contact " + port_text + " (" + std::to_string(ins) + " in, " + std::to_string(outs) + " out)";
+            return false;
+        }
+        if ((n >= ins) != producer) {
+            why = "contact " + port_text + " of '" + table + "' is " + (n >= ins ? "an output" : "an input") +
+                  "; the pair is producer > consumer";
+            return false;
+        }
+        contact = n;
+        return true;
+    }
     if (row_text == "stack") {
         // The table's stack card: "in" where its stack comes in, "out" where it leaves. No contact: the stack is no edge.
         if (port_text != "in" && port_text != "out") {

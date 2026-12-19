@@ -410,7 +410,27 @@ extern "C" int gp_canvas_save_to_file(GP_CanvasContext* ctx_, const char* path) 
         }
         ofs << "\n";
     }
-    // module IO row layout
+    // module IO row layout. A plugin row is saved by its tool's base id: the "_ver_<time>" suffix is the loading
+    // process's own, minted each time a library loads. Each library a row needs is named first (PLUGIN_LIBRARY), so a
+    // load in another process brings in what it does not have before the rows are made.
+    // A tool registered in memory from settings is saved under its category: the blank row its saved state configures.
+    const auto base_of = [](const std::string& id) {
+        if (const auto* entry = tool_registry_global().find(id); entry && !entry->category.empty()) return entry->category;
+        const auto at = id.rfind("_ver_");
+        return at == std::string::npos ? id : id.substr(0, at);
+    };
+    {
+        std::set<std::string> named;
+        for (const auto &rows : c->module_io_rows)
+            for (const auto &row : rows) {
+                if (row.tool_origin != ModuleToolOrigin::Plugin || row.plugin_id.empty()) continue;
+                const std::string base = base_of(row.plugin_id);
+                if (!named.insert(base).second) continue;
+                char library[4096] = {};
+                if (gp_plugin_library_path(row.plugin_id.c_str(), library, static_cast<int>(sizeof(library))) > 0)
+                    ofs << "PLUGIN_LIBRARY " << base << " " << std::quoted(std::string(library)) << "\n";
+            }
+    }
     for (size_t i = 0; i < c->module_io_rows.size(); ++i) {
         const auto &rows = c->module_io_rows[i];
         if (rows.empty()) continue;
@@ -419,7 +439,7 @@ extern "C" int gp_canvas_save_to_file(GP_CanvasContext* ctx_, const char* path) 
             ofs << " " << static_cast<int>(row.kind) << " " << static_cast<int>(row.tool) << " "
                 << row.attachment_count << " " << static_cast<int>(row.tool_origin);
             if (row.tool_origin == ModuleToolOrigin::Plugin && !row.plugin_id.empty()) {
-                ofs << " " << row.plugin_id;
+                ofs << " " << base_of(row.plugin_id);
             }
         }
         ofs << "\n";
@@ -642,6 +662,14 @@ static int canvas_load_impl(GP_CanvasContext* ctx_, const char* path, bool appen
                     modules[midx].module_uuid = mu;
                 }
             }
+        } else if (tag == "PLUGIN_LIBRARY") {
+            // A library the canvas's rows need: loaded unless a tool of that base id is registered already.
+            std::string base, library;
+            if (ss >> base >> std::quoted(library) && !base.empty() && !tool_registry_global().find(base)) {
+                char loaded[1024] = {};
+                if (!gp_plugin_load_from_path(library.c_str(), loaded, static_cast<int>(sizeof(loaded))))
+                    fprintf(stderr, "canvas load: cannot load the library %s for the rows of %s\n", library.c_str(), base.c_str());
+            }
         } else if (tag == "ROWS") {
             RowSnapshot rs{};
             int row_count = 0;
@@ -706,7 +734,10 @@ static int canvas_load_impl(GP_CanvasContext* ctx_, const char* path, bool appen
             if (ss >> p.contact >> p.direction >> p.up >> p.name && canvas_port_name_ok(p.name.c_str()) &&
                 p.contact >= GP_CANVAS_PORT_CONTACT_BASE && p.contact < GP_CANVAS_PORT_CONTACT_BASE + GP_CANVAS_PORT_MAX &&
                 (p.direction == GP_CANVAS_PORT_OUT || p.direction == GP_CANVAS_PORT_IN || p.direction == GP_CANVAS_PORT_HOOK))
+            {
+                p.hash = nodus::name_hash(p.name);
                 saved_ports.push_back(p);
+            }
         } else if (tag == "ROOT_MODULE") {
             ss >> saved_root_module_idx;
             if (append && saved_root_module_idx >= 0) {

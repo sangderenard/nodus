@@ -140,7 +140,7 @@ bool CpuFabricDispatchTool::deserialize(InputArchive& in){
     std::uint64_t steps=0;
     if(!u32(magic)||!u32(version)||magic!=kCpuFabricSettingsMagic||version<1||version>4)return false;
     if(version>=2&&!str(s.id,4096))return false;
-    if(!str(s.dll,4096)||!str(s.entry,4096)||!u64(s.batch)||!u64(steps)||steps>4096||!u64(s.program_id))return false;
+    if(!str(s.dll,4096)||!str(s.entry,4096)||!u64(s.batch)||!u64(steps)||steps>(1u<<20)||!u64(s.program_id))return false;
     s.steps=static_cast<std::uint32_t>(steps);
     if(version>=2){
         std::uint32_t kind=0;std::uint64_t pairs=0;

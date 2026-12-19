@@ -190,4 +190,6 @@ bool register_law_feed_read(ToolRegistry& registry, TensorStateLibraryTool& libr
 bool register_law_feed_write(ToolRegistry& registry, const LawFeedSettings& settings);
 bool register_law_feed_read(ToolRegistry& registry, const LawFeedSettings& settings);
 bool register_law_feed_previous(ToolRegistry& registry, const LawFeedSettings& settings);
+// The feed rows' categories (nodus.law.feed.write/read/previous) as blank rows, which a saved row's state configures.
+bool register_law_categories(ToolRegistry& registry);
 }  // namespace nodus::gpu

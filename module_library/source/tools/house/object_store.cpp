@@ -32,7 +32,7 @@ public:
         house::Reader r{in};
         std::uint32_t object_class{};
         std::uint64_t bytes{}, n{};
-        if (!house::open_settings(r, house::magic("OCLS"), 1) || !r(object_class)(bytes)(n).ok || n > 4096) return false;
+        if (!house::open_settings(r, house::magic("OCLS"), 1) || !r(object_class)(bytes)(n).ok || n > (1u << 20)) return false;
         std::vector<ObjectField> fields; fields.resize(std::size_t(n));
         for (auto& f : fields) {
             std::uint8_t fed{};

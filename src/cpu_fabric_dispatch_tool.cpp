@@ -30,12 +30,27 @@ bool register_cpu_law_row(ToolRegistry& registry,const CpuLawSettings& settings)
     item.id=settings.id;
     item.name="CPU law";
     item.caps=ToolCaps::None;
+    item.category="nodus.cpu_law";
     item.source_path=nodus_cpu_fabric_dispatch_source();
     item.factory=[settings]{
         auto* row=new CpuFabricDispatchTool();
         row->configure(settings);
         return std::unique_ptr<ITool,std::function<void(ITool*)>>(
             row,[](ITool* value){nodus_cpu_fabric_dispatch_destroy(value);});
+    };
+    return registry.register_tool(std::move(item));
+}
+// The CPU law category: a blank law row, which a saved row's state (dll, entry, layout, columns) configures.
+bool register_cpu_law_category(ToolRegistry& registry){
+    if(registry.find("nodus.cpu_law"))return true;
+    ToolRegistry::Entry item;
+    item.id="nodus.cpu_law";
+    item.name="CPU law";
+    item.caps=ToolCaps::None;
+    item.source_path=nodus_cpu_fabric_dispatch_source();
+    item.factory=[]{
+        return std::unique_ptr<ITool,std::function<void(ITool*)>>(
+            new CpuFabricDispatchTool(),[](ITool* value){nodus_cpu_fabric_dispatch_destroy(value);});
     };
     return registry.register_tool(std::move(item));
 }

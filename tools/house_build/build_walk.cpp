@@ -572,4 +572,28 @@ void build_walk(HouseBuild& h) {
     lay_curtain_cards(h);
 }
 
+// The walker is carried by its table's place, found again in a loaded canvas.
+void carry_walk(HouseBuild& h, Carry& c, bool restore) {
+    if (!restore) {
+        if (!walker.canvas || walker.table < 0) return;
+        char place[2048]{};
+        if (nodus_headless_place_of(walker.canvas, walker.table, place, sizeof(place)) < 0)
+            throw std::runtime_error("Cannot name the walker's place for the checkpoint");
+        c.put("walk.place", std::string(place));
+        c.put("walk.row", (long long)walker.row);
+        std::string driven;
+        for (const auto d : walker.driven) driven += (driven.empty() ? "" : ",") + std::to_string(d);
+        c.put("walk.driven", driven);
+        return;
+    }
+    const auto place = c.text("walk.place");
+    if (place.empty()) return;
+    walker.table = nodus_headless_find_place(h.top, place.c_str(), &walker.canvas);
+    if (walker.table < 0) throw std::runtime_error("The checkpoint's walker is not at " + place);
+    walker.row = int(c.number("walk.row", -1));
+    walker.driven.clear();
+    std::istringstream list(c.text("walk.driven"));
+    for (std::string item; std::getline(list, item, ',');) walker.driven.push_back(std::stoull(item));
+}
+
 }  // namespace house_build
