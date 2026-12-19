@@ -53,7 +53,7 @@ void find_rows(NodusHeadlessGraph* graph, const std::string& tool, std::vector<F
         for (int row = 0; row < rows; ++row) {
             GP_CanvasModuleRowInfo info{};
             char id[512]{};
-            if (nodus_headless_get_module_row(graph, module, row, &info, id, sizeof(id)) && tool == id) out.push_back({graph, module, row});
+            if (nodus_headless_get_module_row(graph, module, row, &info, id, sizeof(id)) && same_tool(tool, id)) out.push_back({graph, module, row});
             if (auto* nested = nodus_headless_row_canvas(graph, module, row)) find_rows(nested, tool, out);
         }
     }
@@ -171,10 +171,11 @@ void build_records(HouseBuild& h) {
     expose(cabinet, "receipts", false, table, receipt, 0, packets(int(sizeof(CabinetReceipt)), 64));
 
     // The unit register's "units issued" pin (the pin after its lanes) to the cabinet's "units_in": a visible cable.
-    const auto known = h.tool_ids.find("unit_register");
-    if (known == h.tool_ids.end() || known->second.empty()) return;   // a house with no unit register has no units to file
+    const auto unit_register = h.tool_id("unit_register");
+    if (unit_register.empty()) throw std::runtime_error("The row unit_register did not build");
     std::vector<Found> registers;
-    find_rows(h.top, known->second, registers);
+    find_rows(h.top, unit_register, registers);
+    if (registers.empty()) return;   // a house with no unit register has no units to file
     if (registers.size() != 1) throw std::runtime_error("The records cabinet needs the one unit register");
     const auto& reg = registers.front();
     // The register's state carries its whole book of issued units: its size is asked first.

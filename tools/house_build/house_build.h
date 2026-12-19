@@ -43,6 +43,9 @@ struct HouseBuild {
     NodusHeadlessGraph* top = nullptr;      // the map: the top of the tree
     NodusHeadlessGraph* house = nullptr;    // the House canvas, a canvas row in the top
     std::map<std::string, std::string> tool_ids;     // catalogue row name -> its loaded tool id
+    // A catalogue row's loaded tool id, built (from the row cache) when this process has not built it yet: a build that
+    // resumes from a checkpoint finds the rows earlier stages laid by the same id. Empty when the row does not build.
+    std::string tool_id(const std::string& name);
 
     // Every line of a key, each as a stream over the rest of its line.
     std::vector<std::istringstream> lines_of(const std::string& key) const;
@@ -85,6 +88,13 @@ struct HouseBuild {
     // A cable: "<place>.<row>:<port> > <place>.<row>:<port>" with its contract text (nodus_headless_lay_cable).
     void cable(const std::string& pair, const std::string& contract);
 };
+
+// Whether two loaded tool ids are the same row tool: a tool loaded twice (the builder's build, and a checkpoint's canvas
+// loading its own copy) gets a version suffix each time, "<tool>_ver_<time>"; the tool is the part before it.
+inline bool same_tool(const std::string& a, const std::string& b) {
+    const auto base = [](const std::string& id) { return id.substr(0, id.find("_ver_")); };
+    return !a.empty() && !b.empty() && base(a) == base(b);
+}
 
 // The fields every machine's table class carries for its power board (append the machine's own fields after).
 inline constexpr char kPowerBoardFields[] = "field powered int64 1\nfield boot int64 1\n";

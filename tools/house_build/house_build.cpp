@@ -102,9 +102,14 @@ NodusHeadlessGraph* HouseBuild::machine(NodusHeadlessGraph* parent, const std::s
     return child;
 }
 
-int HouseBuild::row(NodusHeadlessGraph* canvas, int t, const std::string& name, const Bytes& settings) {
+std::string HouseBuild::tool_id(const std::string& name) {
     auto& id = tool_ids[name];
     if (id.empty()) id = headless_rows::build_named(name.c_str(), library);
+    return id;
+}
+
+int HouseBuild::row(NodusHeadlessGraph* canvas, int t, const std::string& name, const Bytes& settings) {
+    const auto id = tool_id(name);
     if (id.empty()) throw std::runtime_error("The catalogue row " + name + " did not build");
     const int r = nodus_headless_bind_plugin_tool(canvas, t, id.c_str());
     if (r < 0) throw std::runtime_error("Cannot put the row " + name + " in its table");
@@ -156,7 +161,7 @@ int HouseBuild::power_board(NodusHeadlessGraph* canvas, int t, const Bytes& latc
 namespace {
 // A cable end "<place>.<row>:<port>" names its row by index or '*'; the builder names it by its tool's id. This turns the
 // tool id into the row's index in the table at <place> (the first row of that tool), so the cable can be laid.
-std::string numbered_end(NodusHeadlessGraph* top, const std::map<std::string, std::string>& tool_ids, const std::string& end) {
+std::string numbered_end(NodusHeadlessGraph* top, HouseBuild& h, const std::string& end) {
     const auto at = end.find('@');
     const auto colon = end.rfind(':');
     const auto dot = colon == std::string::npos ? std::string::npos : end.rfind('.', colon);
@@ -168,14 +173,18 @@ std::string numbered_end(NodusHeadlessGraph* top, const std::map<std::string, st
     NodusHeadlessGraph* canvas = nullptr;
     const int table = nodus_headless_find_place(top, end.substr(at, dot - at).c_str(), &canvas);   // "@<identity>"
     if (table < 0 || !canvas) return end;
+    // A catalogue row's name maps to its loaded tool's id (built from the row cache if this process has not built it).
+    std::string tool;
+    if (std::filesystem::is_regular_file(std::filesystem::path(NODUS_REPO_ROOT) / "module_library" / "source" / "tools" /
+                                         (row_text + ".cpp")))
+        tool = h.tool_id(row_text);
     const int rows = nodus_headless_get_module_row_count(canvas, table);
     for (int row = 0; row < rows; ++row) {
         GP_CanvasModuleRowInfo info{};
         char id[512]{};
         // A row's id is its loaded tool's id; the builder names it by its catalogue name, which maps to that id.
-        const auto loaded = tool_ids.find(row_text);
         if (nodus_headless_get_module_row(canvas, table, row, &info, id, sizeof(id)) &&
-            (row_text == id || (loaded != tool_ids.end() && loaded->second == id)))
+            (row_text == id || same_tool(tool, id)))
             return end.substr(0, dot + 1) + std::to_string(row) + end.substr(colon);
     }
     return end;
@@ -188,7 +197,7 @@ void HouseBuild::cable(const std::string& pair, const std::string& contract) {
     std::string laid = pair;
     const auto split = pair.find(" > ");
     if (split != std::string::npos)
-        laid = numbered_end(top, tool_ids, pair.substr(0, split)) + " > " + numbered_end(top, tool_ids, pair.substr(split + 3));
+        laid = numbered_end(top, *this, pair.substr(0, split)) + " > " + numbered_end(top, *this, pair.substr(split + 3));
     if (nodus_headless_lay_cable(top, laid.c_str(), contract.c_str(), &kind, error, sizeof(error)) < 0 && kind != 2)
         throw std::runtime_error("Cannot lay the cable " + pair + ": " + error);
 }

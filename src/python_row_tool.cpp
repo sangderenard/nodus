@@ -966,6 +966,9 @@ bool Interpreter::execute_tensor_stack(RawStackFrame& stack, std::string* error)
             if (handle.id) raw_stack_push_abstract_tensor(stack, handle);
         }
     };
+    // None of its inputs on the stack: the row was not asked this turn (a row before it puts its arguments there only
+    // when it has an order), and it does nothing. Some but not all of them is a stack the row cannot read.
+    if (popped == 0 && input_count > 0) return true;
     if (popped != input_count) {
         restore_inputs();
         set_error(error, "tensor stack arity/type mismatch for interpreted Python row");

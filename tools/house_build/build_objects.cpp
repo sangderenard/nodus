@@ -789,7 +789,7 @@ void find_controls(NodusHeadlessGraph* graph, const std::string& controls_id, st
         for (int row = 0; row < rows; ++row) {
             GP_CanvasModuleRowInfo info{};
             char id[512]{};
-            if (nodus_headless_get_module_row(graph, module, row, &info, id, sizeof(id)) && controls_id == id) {
+            if (nodus_headless_get_module_row(graph, module, row, &info, id, sizeof(id)) && same_tool(controls_id, id)) {
                 char identity[256]{};
                 if (nodus_headless_module_identity(graph, module, identity, sizeof(identity)) < 0)
                     throw std::runtime_error("A board with controls has no identity");
@@ -801,10 +801,10 @@ void find_controls(NodusHeadlessGraph* graph, const std::string& controls_id, st
 }
 
 void lay_control_desk(HouseBuild& h) {
-    const auto known = h.tool_ids.find("board_controls");
-    if (known == h.tool_ids.end() || known->second.empty()) return;   // no board has controls
+    const auto controls_id = h.tool_id("board_controls");
+    if (controls_id.empty()) throw std::runtime_error("The row board_controls did not build");
     std::vector<ControlTarget> targets;
-    find_controls(h.top, known->second, targets);
+    find_controls(h.top, controls_id, targets);
     if (targets.empty()) return;
     const int table = h.table(h.house, "Control desk");
     h.table_class(h.house, table, std::string("nodus.table-class.v1\nclass ControlDesk\n") + kPowerBoardFields);

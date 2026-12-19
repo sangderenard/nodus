@@ -59,7 +59,7 @@ void find_rows(NodusHeadlessGraph* graph, const std::string& tool_id, std::vecto
         for (int row = 0; row < rows; ++row) {
             GP_CanvasModuleRowInfo info{};
             char id[512]{};
-            if (nodus_headless_get_module_row(graph, module, row, &info, id, sizeof(id)) && tool_id == id) out.push_back({graph, module, row});
+            if (nodus_headless_get_module_row(graph, module, row, &info, id, sizeof(id)) && same_tool(tool_id, id)) out.push_back({graph, module, row});
             if (auto* nested = nodus_headless_row_canvas(graph, module, row)) find_rows(nested, tool_id, out);
         }
     }
@@ -343,9 +343,9 @@ void build_fabricators(HouseBuild& h) {
 
     // The cables: one lane each of the register, and the inventory's edit pin.
     const auto tool = [&](const char* name) {
-        const auto known = h.tool_ids.find(name);
-        if (known == h.tool_ids.end() || known->second.empty()) throw std::runtime_error(std::string("The row ") + name + " is not in the house");
-        return known->second;
+        const auto id = h.tool_id(name);
+        if (id.empty()) throw std::runtime_error(std::string("The row ") + name + " did not build");
+        return id;
     };
     std::vector<Found> producers, registers, inventories;
     find_rows(h.top, tool("fabricator_output"), producers);

@@ -856,6 +856,12 @@ void lay_player_controls(HouseBuild& h) {
                               saved(studio::machines::SdlTransmitterSettings{std::uint32_t(sizeof(NodusShellFrame))}));
         port_out(canvas, nodus_shell_display, table, contact(row, 1),
                  NodusHeadlessFifoConfig{8, 2, 2, nodus_headless_abstract_tensor_type_id(), 2, 16, 0});   // 8-byte pixel-tensor handles
+        // The house's video matrix's window output (its first sink) to the transmitter's video input: a DVI cable.
+        for (auto& line : h.lines_of("map_video_matrix")) {
+            const auto mixer = word(line, "video matrix board");
+            h.cable("@" + mixer + ".*:window_video > @" + antenna + "/transmitter.*:video",
+                    "bytes 8 slots 2 type abstract-tensor dtype 16 medium dvi");
+        }
     }
     refresh(walker);
 }
