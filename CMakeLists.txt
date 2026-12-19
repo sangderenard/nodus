@@ -745,6 +745,13 @@ target_compile_features(table_object_save_test PUBLIC cxx_std_20)
 # A canvas nested in a table row (module_library/source/tools/canvas_row.cpp): two canvases in one process, each on its
 # own scheduler, values carried through, and the row's canvas saved and restored with the canvas that holds it. Run it
 # with the canvas_row plugin's path.
+# The mesh fan: tensor_clone and stack_out, one tensor in and one out on each port. Run it with a work folder.
+add_executable(stack_fan_test tests/stack_fan_test.cpp)
+target_include_directories(stack_fan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(stack_fan_test PRIVATE nodus_headless nodus_tensor_core)
+target_compile_features(stack_fan_test PUBLIC cxx_std_20)
+target_compile_definitions(stack_fan_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
+
 add_executable(canvas_row_test tests/canvas_row_test.cpp)
 target_include_directories(canvas_row_test PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)

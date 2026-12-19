@@ -22,6 +22,7 @@
 #include "house/signal_relays.h"
 #include "nodus_shell_contract.h"
 #include "python_row_workflow.h"
+#include "stack_fan_settings.h"
 
 #include <algorithm>
 #include <array>
@@ -369,7 +370,39 @@ void lay_blueprint(HouseBuild& h) {
     // The files, rows 3 to 5 of their board (after its latch, break and if), to the transmitter's manifest, mesh and slide.
     const auto tensor_wire = "bytes 8 slots 2 type abstract-tensor dtype 16";
     h.cable("@" + files_name + ".3:file > @" + board + "." + std::to_string(tx) + ":manifest", tensor_wire);
-    h.cable("@" + files_name + ".4:file > @" + board + "." + std::to_string(tx) + ":mesh", tensor_wire);
+    // The mesh: its file row to the board's mesh fan, a clone row and a multi-port output (owner, 2026-12-19: "clone row
+    // followed by a multi port output"), each port cabled straight to a machine that takes the mesh: the transmitter,
+    // and every Geometry Filter (on its camera's canvas: a direct wire). Each reader owns the tensor it is sent.
+    {
+        std::vector<FoundRow> filters;
+        const auto filter_tool = h.tool_id("rack_filter");
+        if (filter_tool.empty()) throw std::runtime_error("The row rack_filter did not build");
+        find_tool_rows(h.top, filter_tool, filters);
+        const auto ports = static_cast<std::uint32_t>(1 + filters.size());
+        const auto fan_name = board + " mesh fan";
+        const int fan = h.table(desk.canvas, fan_name);
+        const auto clone_id = h.tool_id("tensor_clone"), out_id = h.tool_id("stack_out");
+        if (clone_id.empty() || out_id.empty()) throw std::runtime_error("The mesh fan's rows did not build");
+        std::vector<GP_CanvasModuleRowDesc> descs{{0, 0, 1, 0, nullptr}};
+        if (ports > 1) descs.push_back({1, 0, 0, 1, clone_id.c_str()});
+        descs.push_back({1, 0, 0, 1, out_id.c_str()});
+        if (!nodus_headless_set_module_rows(desk.canvas, fan, descs.data(), static_cast<int>(descs.size())) ||
+            !nodus_headless_set_module_stack_contract(desk.canvas, fan, 1) ||
+            !nodus_headless_set_module_empty_input(desk.canvas, fan, 1))
+            throw std::runtime_error("Cannot lay the Blueprint's mesh fan");
+        const auto set = [&](int row, const Bytes& settings) {
+            if (!nodus_headless_set_row_state(desk.canvas, fan, row, settings.data(), settings.size()))
+                throw std::runtime_error("The mesh fan refused its settings");
+        };
+        if (ports > 1) set(1, saved(TensorCloneSettings{ports - 1}));
+        set(ports > 1 ? 2 : 1, saved(StackOutSettings{ports}));
+        const auto fan_place = "@" + h.identity(desk.canvas, fan);
+        h.cable("@" + files_name + ".4:file > " + fan_place + ".io:0", tensor_wire);
+        h.cable(fan_place + ".*:out0 > @" + board + "." + std::to_string(tx) + ":mesh", tensor_wire);
+        for (std::size_t k = 0; k < filters.size(); ++k)
+            h.cable(fan_place + ".*:out" + std::to_string(k + 1) + " > @" + h.identity(filters[k].graph, filters[k].table) +
+                        ".*:mesh", tensor_wire);
+    }
     h.cable("@" + files_name + ".5:file > @" + board + "." + std::to_string(tx) + ":slide", tensor_wire);
     // The panel's presses in and its status out. (The fiber to the receiver is the house's cable, map_cable.)
     port_in(desk.canvas, "blueprint_press", table, contact(tx, 1), fifo(8, 32));

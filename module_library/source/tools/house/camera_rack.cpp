@@ -253,6 +253,7 @@ const char* board_pin_name(int kind, int32_t pin) {
         case 9: return "shadow_masks";
         case 10: return "importance";
         case 11: return "room_proximity";
+        case 13: return "mesh";
         case 16: return "sample_mask";
         default: return nullptr;
         }
@@ -1056,11 +1057,13 @@ private:
         for (Tensor mesh;;) {
             std::size_t bytes{};
             if (!ports.consume(ports.host,13,&mesh.id,sizeof(mesh.id),&bytes)) break;
+            // The mesh is the Blueprint's geometry file as it comes off its file row: the file's bytes (u8), which are
+            // floats, six to a vertex; or those floats as an f32 tensor.
             NodusTensorDesc desc{};
-            if (bytes != sizeof(mesh.id) || nodus_tensor_describe(mesh.id,&desc) != NODUS_OK ||
-                desc.dtype != NODUS_DTYPE_F32 || desc.rank != 1)
+            if (bytes != sizeof(mesh.id) || nodus_tensor_describe(mesh.id,&desc) != NODUS_OK || desc.rank != 1 ||
+                !((desc.dtype == NODUS_DTYPE_F32) || (desc.dtype == NODUS_DTYPE_U8 && desc.total_bytes % sizeof(float) == 0)))
                 throw std::runtime_error("Invalid Blueprint mesh on the Geometry Filter");
-            mesh_.resize(desc.shape[0]);
+            mesh_.resize(desc.total_bytes/sizeof(float));
             if (nodus_tensor_read(mesh.id,0,mesh_.data(),mesh_.size()*sizeof(float)) != int64_t(mesh_.size()*sizeof(float)))
                 throw std::runtime_error("Incomplete Blueprint mesh");
             nodus_tensor_destroy(std::exchange(mesh.id,0));

@@ -102,6 +102,20 @@ NodusHeadlessGraph* HouseBuild::machine(NodusHeadlessGraph* parent, const std::s
     return child;
 }
 
+void find_tool_rows(NodusHeadlessGraph* graph, const std::string& tool_id, std::vector<FoundRow>& out) {
+    const int tables = nodus_headless_get_module_count(graph);
+    for (int module = 0; module < tables; ++module) {
+        const int rows = nodus_headless_get_module_row_count(graph, module);
+        for (int row = 0; row < rows; ++row) {
+            GP_CanvasModuleRowInfo info{};
+            char id[512]{};
+            if (nodus_headless_get_module_row(graph, module, row, &info, id, sizeof(id)) && same_tool(tool_id, id))
+                out.push_back({graph, module, row});
+            if (auto* nested = nodus_headless_row_canvas(graph, module, row)) find_tool_rows(nested, tool_id, out);
+        }
+    }
+}
+
 std::string HouseBuild::tool_id(const std::string& name) {
     auto& id = tool_ids[name];
     if (id.empty()) id = headless_rows::build_named(name.c_str(), library);

@@ -1570,7 +1570,7 @@ void lay_view(HouseBuild& h, const Rack& rack) {
         if (setup.has_layout && !nodus_headless_set_module_exec_mode(filter, filter_table, 3))
             throw std::runtime_error("Cannot set the placed Geometry Filter table to Free");
         port_in(filter, "rack_filter_order", filter_table, pin(filter_row, 12), tensor_fifo(16));
-        port_in(filter, "rack_filter_mesh", filter_table, pin(filter_row, 13), tensor_fifo(2));
+        // Its mesh (pin 13, "mesh") is a cable from the Blueprint's mesh fan, laid with the Blueprint (build_offices).
         port_out(filter, filter_table, pin(filter_row, 15), "rack_filter_status", tensor_fifo(4));
         fault(filter, filter_table, pin(filter_row, 16), "rack_fault_filter");
     }

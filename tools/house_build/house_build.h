@@ -89,6 +89,11 @@ struct HouseBuild {
     void cable(const std::string& pair, const std::string& contract);
 };
 
+// A row found in the tree: its canvas, table and row.
+struct FoundRow { NodusHeadlessGraph* graph{}; int table{}, row{}; };
+// Every row of `tool_id`'s tool in `graph` and the canvases its rows hold.
+void find_tool_rows(NodusHeadlessGraph* graph, const std::string& tool_id, std::vector<FoundRow>& out);
+
 // Whether two loaded tool ids are the same row tool: a tool loaded twice (the builder's build, and a checkpoint's canvas
 // loading its own copy) gets a version suffix each time, "<tool>_ver_<time>"; the tool is the part before it.
 inline bool same_tool(const std::string& a, const std::string& b) {
