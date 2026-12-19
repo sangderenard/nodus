@@ -1,0 +1,86 @@
+#pragma once
+// nodus_house_build: the house, laid once with Nodus's own building calls and saved as a canvas.
+//
+// The house's declarations (the export's scene file: its map_* lines and the other house lines) say what is built:
+// machines (canvas rows holding a machine canvas), tables in them with their identities and classes, catalogue rows
+// (module_library/source/tools/<name>.cpp) with their settings, cables (nodus_headless_lay_cable) with their
+// contracts. Nothing here runs the house: it lays it, saves it (nodus_headless_save_file) and exits. The canvas is the
+// house from then on; it loads with everything it was built with (identities, contracts, wires between canvases).
+//
+// Every machine's table carries its power board first: power_latch | flow_break(powered, expect 0) | flow_if(boot)
+// | <the machine's BIOS rows> | flow_end | <its work rows>. Whatever a machine did once at start (its prep) is its BIOS:
+// rows that run on the turn it comes on, never code here.
+//
+// A row's settings are made by the row's own settings function (house/<row>.h), the format its serialize writes, so
+// there is one definition of every format.
+#include "nodus_headless_abi.h"
+#include "tool_api.h"
+
+#include <cstdint>
+#include <filesystem>
+#include <map>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace house_build {
+
+using Bytes = std::vector<std::uint8_t>;
+
+// The settings bytes of anything with serialize(OutputArchive&) (a row, or a settings struct writing its row's format).
+template <class T> Bytes saved(const T& thing) {
+    MemoryOutputArchive out;
+    if (!thing.serialize(out)) throw std::runtime_error("settings did not write");
+    return out.bytes;
+}
+
+struct HouseBuild {
+    std::filesystem::path package;          // the exported house's folder (its packaged files)
+    std::filesystem::path library;          // where catalogue rows are built (module library root)
+    std::multimap<std::string, std::string> lines;   // the scene file: key -> the rest of its line, in file order
+    NodusHeadlessGraph* top = nullptr;      // the map: the top of the tree
+    NodusHeadlessGraph* house = nullptr;    // the House canvas, a canvas row in the top
+    std::map<std::string, std::string> tool_ids;     // catalogue row name -> its loaded tool id
+
+    // Every line of a key, each as a stream over the rest of its line.
+    std::vector<std::istringstream> lines_of(const std::string& key) const;
+    bool has(const std::string& key) const { return lines.count(key) != 0; }
+    std::filesystem::path packaged(const std::string& relative) const { return package / relative; }
+
+    // A table on a canvas: its label and identity `name`, under the stack contract (row ports). Throws when refused.
+    int table(NodusHeadlessGraph* canvas, const std::string& name);
+    // A machine: a table holding a canvas row whose canvas is the machine's own. Returns that canvas.
+    NodusHeadlessGraph* machine(NodusHeadlessGraph* parent, const std::string& name, int* out_table = nullptr,
+                                int* out_row = nullptr);
+    // A catalogue row by name, appended to the table, its settings set when given. Returns its row index.
+    int row(NodusHeadlessGraph* canvas, int table, const std::string& name, const Bytes& settings = {});
+    // The table's class (nodus.table-class.v1 text): the fields its rows share.
+    void table_class(NodusHeadlessGraph* canvas, int table, const std::string& class_text);
+    // A machine's power board at the head of its table, then its BIOS rows (run once each time it comes on) inside
+    // flow_if(boot) .. flow_end. Returns the row after flow_end, where the work rows go. bios: catalogue rows with settings.
+    int power_board(NodusHeadlessGraph* canvas, int table, const Bytes& latch_settings,
+                    const std::vector<std::pair<std::string, Bytes>>& bios);
+    // A flow row (flow_if, flow_break, flow_loop, flow_end ...) on a table-object field: the row's NFLW settings.
+    int flow(NodusHeadlessGraph* canvas, int table, const std::string& kind, const std::string& condition = {},
+             std::uint32_t expect = 1);
+    // A cable: "<place>.<row>:<port> > <place>.<row>:<port>" with its contract text (nodus_headless_lay_cable).
+    void cable(const std::string& pair, const std::string& contract);
+};
+
+// The fields every machine's table class carries for its power board (append the machine's own fields after).
+inline constexpr char kPowerBoardFields[] = "field powered int64 1\nfield boot int64 1\n";
+// A power latch's settings: mode 0 auto, 1 push-on, 2 restore, 3 always-on; on and off volts; turns of good supply.
+Bytes latch_settings(std::uint32_t mode, double on_volts, double off_volts, std::uint32_t good_turns);
+
+// The subsystems, each laying what its declarations name (build_<subsystem>.cpp). Called in this order by main.
+void build_machines(HouseBuild&);       // map_machine / map_place / map_seed / map_read: the map and the House
+void build_compute(HouseBuild&);        // map_compute_*, map_resident_*, video matrix, displays, slime, phong
+void build_power(HouseBuild&);          // estate backbone (map_mv_*), house power, plant, generator, energy controller
+void build_outdoors(HouseBuild&);       // heavens, pond, ground, irrigation, terrain
+void build_timing(HouseBuild&);         // room, desk and render timing cards, socketed boards' cards
+void build_offices(HouseBuild&);        // blueprint, programmer, panel order, sheet motion, printers, REST, HAL, game I/O
+void build_objects(HouseBuild&);        // object classes and store, house map, inventory, occupants
+void build_cables(HouseBuild&);         // every map_cable / map_edge line, after everything is laid
+
+}  // namespace house_build
