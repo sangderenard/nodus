@@ -831,6 +831,16 @@ NODUS_HEADLESS_API int32_t nodus_headless_clock_start(NodusHeadlessGraph* g, dou
 NODUS_HEADLESS_API int32_t nodus_headless_clock_stop(NodusHeadlessGraph* g);
 // Ticks the clock has completed since it started (0 if it never ran).
 NODUS_HEADLESS_API uint64_t nodus_headless_clock_ticks(const NodusHeadlessGraph* g);
+
+// The graph runs itself at `rate_hz` on Nodus's own threads: the same clock as above (period 1/rate_hz, each tick
+// handed the real time since the last, capped at 4 periods or 50 ms, whichever is longer), submitted through the same
+// ThreadManager path the full version's sim clock uses, so tables in Free mode run free as there. While it runs the
+// shell only pushes and pulls port tokens (safe from another thread) and nodus_headless_step refuses.
+// start returns 0 on a nested canvas, a non-positive rate, or when already running. stop joins and returns 1 (0 if
+// not running). running is 1 between a successful start and stop.
+NODUS_HEADLESS_API int32_t nodus_headless_run_start(NodusHeadlessGraph* g, double rate_hz);
+NODUS_HEADLESS_API int32_t nodus_headless_run_stop(NodusHeadlessGraph* g);
+NODUS_HEADLESS_API int32_t nodus_headless_running(NodusHeadlessGraph* g);
 NODUS_HEADLESS_API int32_t nodus_headless_is_quiescent(const NodusHeadlessGraph* g);
 
 // Step census: every nodus_headless_step since the process started, process-wide.

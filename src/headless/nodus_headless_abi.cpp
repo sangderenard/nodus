@@ -3323,6 +3323,20 @@ extern "C" int32_t nodus_headless_is_quiescent(const NodusHeadlessGraph* g) {
     return 1;
 }
 
+#ifdef _WIN32
+// The clock's period is a few milliseconds; Windows' default timer wait is ~15.6 ms. The clock thread asks for 1 ms
+// for as long as it runs (the full version's frame loop gets the same from its presentation).
+extern "C" __declspec(dllimport) unsigned int __stdcall timeBeginPeriod(unsigned int);
+extern "C" __declspec(dllimport) unsigned int __stdcall timeEndPeriod(unsigned int);
+#ifdef _MSC_VER
+#pragma comment(lib, "winmm.lib")
+#endif
+namespace { struct ClockTimerPeriod { ClockTimerPeriod() { timeBeginPeriod(1); } ~ClockTimerPeriod() { timeEndPeriod(1); } }; }
+#define NODUS_CLOCK_TIMER_PERIOD ClockTimerPeriod clock_timer_period;
+#else
+#define NODUS_CLOCK_TIMER_PERIOD
+#endif
+
 extern "C" int32_t nodus_headless_clock_start(NodusHeadlessGraph* g, double period_s, double max_dt_s) {
     if (!g || !g->ctx || g->parent || !(period_s > 0.0) || !(max_dt_s >= period_s)) return 0;
     if (g->clock_running.exchange(true, std::memory_order_acq_rel)) return 0;
@@ -3334,6 +3348,7 @@ extern "C" int32_t nodus_headless_clock_start(NodusHeadlessGraph* g, double peri
     }
     g->clock_ticks.store(0, std::memory_order_relaxed);
     g->clock = std::thread([g, period_s, max_dt_s] {
+        NODUS_CLOCK_TIMER_PERIOD
         using clock = std::chrono::steady_clock;
         const auto period = std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(period_s));
         auto last = clock::now();
@@ -3388,6 +3403,20 @@ extern "C" int32_t nodus_headless_clock_stop(NodusHeadlessGraph* g) {
 
 extern "C" uint64_t nodus_headless_clock_ticks(const NodusHeadlessGraph* g) {
     return g ? g->clock_ticks.load(std::memory_order_relaxed) : 0;
+}
+
+extern "C" int32_t nodus_headless_run_start(NodusHeadlessGraph* g, double rate_hz) {
+    if (!g || !(rate_hz > 0.0)) return 0;
+    const double period = 1.0 / rate_hz;
+    return nodus_headless_clock_start(g, period, std::max(4.0 * period, 0.05));
+}
+
+extern "C" int32_t nodus_headless_run_stop(NodusHeadlessGraph* g) {
+    return nodus_headless_clock_stop(g) ? 1 : 0;
+}
+
+extern "C" int32_t nodus_headless_running(NodusHeadlessGraph* g) {
+    return g && g->clock_running.load(std::memory_order_acquire) ? 1 : 0;
 }
 
 extern "C" int32_t nodus_headless_run_to_quiescence(NodusHeadlessGraph* g, double dt, int32_t max_ticks) {

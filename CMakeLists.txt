@@ -723,6 +723,13 @@ target_include_directories(frame_artifact_file_tool_test PRIVATE
 target_link_libraries(frame_artifact_file_tool_test PRIVATE canvas_tables_static nodus_tensor_core)
 target_compile_features(frame_artifact_file_tool_test PUBLIC cxx_std_20)
 
+# The graph runs itself (nodus_headless_run_start/stop/running): a counter row ticked by Nodus's own threads while this
+# thread only pushes and pulls port tokens.
+add_executable(headless_run_test tests/headless_run_test.cpp)
+target_include_directories(headless_run_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(headless_run_test PRIVATE nodus_headless nodus_tensor_core)
+target_compile_features(headless_run_test PUBLIC cxx_std_20)
+
 # A canvas nested in a table row (module_library/source/tools/canvas_row.cpp): two canvases in one process, each on its
 # own scheduler, values carried through, and the row's canvas saved and restored with the canvas that holds it. Run it
 # with the canvas_row plugin's path.
