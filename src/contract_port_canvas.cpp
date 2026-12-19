@@ -1,4 +1,5 @@
 // Winsock headers must precede anything that may pull in <windows.h>.
+#include "canvas_file_records.h"
 #include "contract_port_canvas.h"
 
 #include <algorithm>
@@ -216,10 +217,9 @@ void CanvasContractPorts::post_step() {
 
 bool CanvasContractPorts::parse_records(const std::string& path, std::vector<Record>* out,
                                         std::string* error) {
-    std::ifstream ifs(path);
+    std::ifstream ifs(path, std::ios::binary);
     std::string line;
-    while (std::getline(ifs, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
+    while (nodus::canvas_file::next_canvas_line(ifs, line)) {
         std::istringstream ss(line);
         std::string tag;
         ss >> tag;
@@ -243,10 +243,9 @@ bool CanvasContractPorts::load_trailer(GP_CanvasContext* ctx, const std::string&
     std::vector<EdgeFifoRecord> edges;
     std::vector<Record> records;
     {
-        std::ifstream ifs(path);
+        std::ifstream ifs(path, std::ios::binary);
         std::string line;
-        while (std::getline(ifs, line)) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
+        while (nodus::canvas_file::next_canvas_line(ifs, line)) {
             std::istringstream ss(line);
             std::string tag;
             ss >> tag;

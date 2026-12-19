@@ -83,7 +83,7 @@ extern "C" int gp_canvas_save_to_file(GP_CanvasContext* ctx_, const char* path) 
         c->last_save_path_buf[cur_idx] == path) {
         try { if (std::filesystem::exists(path)) return 1; } catch (...) { /* fallthrough */ }
     }
-    std::ofstream ofs(path);
+    std::ofstream ofs(path, std::ios::binary);
     if (!ofs.good()) return 0;
     // Ensure the canvas root/container table exists so we can detect
     // meta-groups stored there and register its persistent rope_ids.
@@ -487,14 +487,13 @@ extern "C" int gp_canvas_save_to_file(GP_CanvasContext* ctx_, const char* path) 
         for (const auto &p : c->canvas_ports)
             ofs << "CANVAS_PORT " << p.contact << " " << p.direction << " " << p.up << " " << p.name << "\n";
     }
-    // Each plugin row's own saved state (ITool::serialize), hex, after everything it may refer to. A canvas row's state
-    // is the canvas it holds, so a table's canvas rows are saved inside the canvas that holds the table.
+    // Each plugin row's own saved state (ITool::serialize), its raw bytes behind their length
+    // (canvas_file_records.h), after everything it may refer to. A canvas row's state is the canvas it holds, so a
+    // table's canvas rows are saved inside the canvas that holds the table, byte for byte.
     for (const auto& r : row_states) {
-        static const char kHex[] = "0123456789abcdef";
-        std::string hex;
-        hex.reserve(r.bytes.size() * 2);
-        for (uint8_t b : r.bytes) { hex.push_back(kHex[b >> 4]); hex.push_back(kHex[b & 15]); }
-        ofs << "ROW_STATE " << r.module << " " << r.row << " " << (hex.empty() ? "-" : hex) << "\n";
+        ofs << nodus::canvas_file::kRowStateBytes << " " << r.module << " " << r.row << " " << r.bytes.size() << "\n";
+        ofs.write(reinterpret_cast<const char*>(r.bytes.data()), static_cast<std::streamsize>(r.bytes.size()));
+        ofs << "\n";
     }
     ofs.close();
     // Update in-memory signature to reflect this successful save using atomic flip
@@ -542,7 +541,7 @@ static int canvas_load_impl(GP_CanvasContext* ctx_, const char* path, bool appen
     gp_canvas_module_root(reinterpret_cast<GP_CanvasContextImpl*>(ctx_), true);
     if (!ctx_ || !path) return 0;
     auto *c = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
-    std::ifstream ifs(path);
+    std::ifstream ifs(path, std::ios::binary);
     if (!ifs.good()) return 0;
     const int base = append ? static_cast<int>(c->modules.size()) : 0;   // a module index in the file -> here
     struct ModuleSnapshot {
@@ -619,9 +618,21 @@ static int canvas_load_impl(GP_CanvasContext* ctx_, const char* path, bool appen
     struct ModuleExecRecord { int module_idx = -1; int exec = -1; int skip = 0; int paused = 0; };
     std::vector<ModuleExecRecord> exec_records;                     // MODULE_EXEC records, applied once tables exist
     while (std::getline(ifs, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.empty()) continue;
         std::istringstream ss(line);
         std::string tag; ss >> tag;
+        if (tag == nodus::canvas_file::kRowStateBytes) {
+            RowStateSnapshot rs;
+            long long n = -1;
+            if (!(ss >> rs.module_idx >> rs.row >> n) || rs.module_idx < 0 || rs.row < 0 || n < 0) return 0;
+            rs.module_idx += base;
+            rs.bytes.resize(static_cast<size_t>(n));
+            if (n && !ifs.read(reinterpret_cast<char*>(rs.bytes.data()), static_cast<std::streamsize>(n))) return 0;
+            ifs.ignore(1);   // the newline after the bytes
+            row_states.push_back(std::move(rs));
+            continue;
+        }
         if (tag == "MODULE") {
             ModuleSnapshot snap{};
             ss >> snap.desc.x >> snap.desc.y >> snap.desc.w >> snap.desc.h;

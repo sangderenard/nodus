@@ -1,6 +1,7 @@
 // Winsock headers must precede anything that may pull in <windows.h>.
 #include "contract_port_canvas.h"
 #include "contract_negotiator_registry.h"
+#include "canvas_file_records.h"
 #include "turing_compile_host_tool.h"
 #include "cron_tool.h"
 #include "tcp_byte_stream_tool.h"
@@ -887,10 +888,9 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
     // its tables name resolve as they load (run_canvas registered --link-host before its load for the same reason).
     std::vector<NodusHeadlessGraph::LinkHostRecord> trailer_links;
     {
-        std::ifstream ifs(path);
+        std::ifstream ifs(path, std::ios::binary);
         std::string line;
-        while (std::getline(ifs, line)) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
+        while (nodus::canvas_file::next_canvas_line(ifs, line)) {
             if (line.rfind("CONTRACT_PAIR ", 0) == 0) {
                 std::istringstream ss(line.substr(14));
                 std::string prefix;
@@ -972,10 +972,9 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
     struct TreeWire { std::string from, to; int32_t from_contact, to_contact; std::string text; };
     std::vector<TreeWire> trailer_wires;                               // TREE_WIRE "from" contact "to" contact text
     {
-        std::ifstream ifs(path);
+        std::ifstream ifs(path, std::ios::binary);
         std::string line;
-        while (std::getline(ifs, line)) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
+        while (nodus::canvas_file::next_canvas_line(ifs, line)) {
             std::istringstream ss(line);
             std::string tag; ss >> tag;
             if (tag == "EDGE_FIFO") {
@@ -1485,7 +1484,7 @@ extern "C" int32_t nodus_headless_save_file(NodusHeadlessGraph* g, const char* p
     }
     const std::string text = trailer.str();
     if (text.empty()) return 1;
-    std::ofstream ofs(path, std::ios::app);
+    std::ofstream ofs(path, std::ios::binary | std::ios::app);
     if (!ofs) {
         std::fprintf(stderr, "nodus_headless_save_file: cannot append trailer to %s\n", path);
         return 0;

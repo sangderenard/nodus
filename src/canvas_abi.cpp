@@ -1,5 +1,6 @@
 #include "canvas_abi.h"
 #include "nodus_names.h"
+#include "canvas_file_records.h"
 #include "rope_sim.h"
 #include "table_abi.h"
 #include "raytrace_2d.h"

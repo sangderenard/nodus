@@ -173,7 +173,7 @@ void run_case(const char* tool_id, const std::filesystem::path& dir, int32_t exe
     CHECK(nodus_headless_save_file(parent, saved.string().c_str()));
     const std::vector<uint8_t> text = read_file(saved);
     const std::string s(text.begin(), text.end());
-    CHECK(s.find("ROW_STATE " + std::to_string(holder) + " " + std::to_string(row) + " ") != std::string::npos);
+    CHECK(s.find("ROW_STATE_BYTES " + std::to_string(holder) + " " + std::to_string(row) + " ") != std::string::npos);
     nodus_headless_destroy(parent);
 
     NodusHeadlessGraph* again = nodus_headless_create();
