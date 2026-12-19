@@ -4,6 +4,7 @@
 #include "game_io_rows.h"
 #include "row_settings.h"
 #include "machine_signals.h"
+#include "pixel_frame.h"
 
 #include "tool_api.h"
 
@@ -15,7 +16,6 @@
 
 namespace studio::machines {
 namespace {
-constexpr unsigned default_frame_bytes=1280u*720u*4u;   // the window wire's frame, until the saved setting arrives
 constexpr double stick_dead_zone=.12, stick_look_rate=2.4;   // look rate in radians a second at full stick
 
 // The SDL Input node: its one input is the SDL dump on the house's boundary; it takes each dump apart onto its four
@@ -74,48 +74,49 @@ private:
     bool fresh_{};
 };
 
-// The Antenna Driver's transmitter: the video mixer's window wire in, the newest frame out on the wire to SDL.
+// The Antenna Driver's transmitter: the video mixer's window wire in, the newest frame out on the wire to SDL. A frame is
+// pixels, the 8-byte handle of a U8 [h,w,4] RGBA tensor (pixel_frame.h). The transmitter owns each handle it takes in;
+// the one it holds is replaced (and destroyed) by a newer frame, and a handle it publishes belongs to the shell, which
+// destroys it once presented.
 class SdlTransmitterTool final : public ITool {
 public:
-    SdlTransmitterTool() : frame_(default_frame_bytes) {}
+    ~SdlTransmitterTool() override { if (pending_) nodus_tensor_destroy(pending_); }
     const char* id_cstr() const noexcept override { return "sdl_transmitter"; }
     const char* name_cstr() const noexcept override { return "Antenna transmitter"; }
     void initialize(const ToolInitContext&) override {}
     void shutdown() override {}
     void tick(double,HostAPI&) override {}
     void render(RenderContext&) override {}
-    // Settings: the wire's frame size in bytes (magic 'HSDX', version 1).
-    bool serialize(OutputArchive& out) const override {
-        return SdlTransmitterSettings{std::uint32_t(frame_.size())}.serialize(out);
-    }
+    // Settings (magic 'HSDX', version 1): the old frame size in bytes, read and ignored: a frame carries its own size.
+    bool serialize(OutputArchive& out) const override { return SdlTransmitterSettings{}.serialize(out); }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};
         std::uint32_t bytes{};
-        if (!house::open_settings(r,house::magic("HSDX"),1) || !r(bytes).ok || !bytes || bytes>(256u<<20)) return false;
-        frame_.assign(bytes,std::byte{});
-        fresh_=false;
-        return true;
+        return house::open_settings(r,house::magic("HSDX"),1) && r(bytes).ok;
     }
     int32_t row_port_count() const override { return 2; }
     ToolRowPort row_port(int32_t pin) const override {
-        if (pin==0) return {ToolPortKind::Argument,0.f,.5f,"video",uint32_t(frame_.size())};
-        return {ToolPortKind::Return,1.f,.5f,"sdl video",uint32_t(frame_.size())};
+        if (pin==0) return {ToolPortKind::Argument,0.f,.5f,"video",8};
+        return {ToolPortKind::Return,1.f,.5f,"sdl video",8};
     }
     void execute_stack(ToolStackContext& context) override {
         context.succeeded=true;
         if (!context.row_ports) return;
         const auto& ports=*context.row_ports;
         std::size_t used{};
-        while (ports.consume(ports.host,0,frame_.data(),frame_.size(),&used)) {
-            if (used!=frame_.size()) throw std::runtime_error("Invalid window video frame");
-            fresh_=true;
+        for (std::uint64_t frame{}; ports.consume(ports.host,0,&frame,sizeof(frame),&used);) {
+            if (used!=sizeof(frame) || !pixel_frame_valid(frame)) {
+                if (used==sizeof(frame) && frame) nodus_tensor_destroy(frame);
+                throw std::runtime_error("Invalid window video frame");
+            }
+            if (pending_) nodus_tensor_destroy(pending_);
+            pending_=frame;
         }
-        if (fresh_ && ports.can_publish(ports.host,1,1) && ports.publish(ports.host,1,frame_.data(),frame_.size()))
-            fresh_=false;
+        if (pending_ && ports.can_publish(ports.host,1,1) && ports.publish(ports.host,1,&pending_,sizeof(pending_)))
+            pending_=0;
     }
 private:
-    std::vector<std::byte> frame_;
-    bool fresh_{};
+    std::uint64_t pending_{};
 };
 
 // The Joystick Reader's chip: pads 1 and 2 arrive on its two inputs; its PAD selector picks which one it passes on.

@@ -1,6 +1,7 @@
 // The DT rack's stateless slime rows. Machine code: compiled with STUDIO_MACHINE_ROW, so no shell header opens here.
 #include "slime_rows.h"
 #include "row_settings.h"
+#include "pixel_frame.h"
 
 #include "common/tensors/abstraction/tensor_abi.h"
 
@@ -27,6 +28,16 @@ template<class T> bool receive(const ToolRowPortAccess& ports, T& packet, int pi
     if (!ports.consume(ports.host,pin,&packet,sizeof(packet),&bytes)) return false;
     if (bytes != sizeof(packet)) throw std::runtime_error("Invalid slime wire packet size");
     return true;
+}
+
+// One pixel frame off a pin (the caller owns the handle it gets); a token that is not a pixel frame is freed and skipped.
+bool take_frame(const ToolRowPortAccess& ports, std::uint64_t& frame, int pin) {
+    std::size_t bytes{};
+    while (ports.consume(ports.host,pin,&frame,sizeof(frame),&bytes)) {
+        if (bytes == sizeof(frame) && pixel_frame_valid(frame)) return true;
+        if (bytes == sizeof(frame) && frame) nodus_tensor_destroy(frame);
+    }
+    return false;
 }
 
 class Row final : public ITool {
@@ -57,10 +68,10 @@ public:
         case scene: return pin == 0 ? ToolRowPort{ToolPortKind::Argument,0.f,at,"scene",sizeof(SlimeGeometry)}
                          : pin == 1 ? ToolRowPort{ToolPortKind::Return,1.f,at,"slime_scene",8}
                                     : ToolRowPort{ToolPortKind::Return,1.f,at,"geometry",sizeof(SlimeGeometry)};
-        case dvi: return pin == 0 ? ToolRowPort{ToolPortKind::Argument,0.f,at,"DVI in",sizeof(VideoSignal)}
-                                  : ToolRowPort{ToolPortKind::Return,1.f,at,pin == 1 ? "DVI" : "VCR",sizeof(VideoSignal)};
-        default: return pin == 0 ? ToolRowPort{ToolPortKind::Argument,0.f,at,"rendered frame",sizeof(VideoSignal)}
-                                 : ToolRowPort{ToolPortKind::Return,1.f,at,"DT mixer",sizeof(VideoSignal)};
+        case dvi: return pin == 0 ? ToolRowPort{ToolPortKind::Argument,0.f,at,"DVI in",8}
+                                  : ToolRowPort{ToolPortKind::Return,1.f,at,pin == 1 ? "DVI" : "VCR",8};
+        default: return pin == 0 ? ToolRowPort{ToolPortKind::Argument,0.f,at,"rendered frame",8}
+                                 : ToolRowPort{ToolPortKind::Return,1.f,at,"DT mixer",8};
         }
     }
     void execute_stack(ToolStackContext& context) override {
@@ -97,20 +108,30 @@ public:
                 break;
             }
             case dvi: {
-                VideoSignal frame{}, latest{};
-                while (receive(ports,frame,0)) latest = frame;
-                if (!latest.sequence) break;
-                // The two DVI jacks use separate pins, so unplugging one receiver leaves the other live.
-                for (int output : {1,2})
-                    if (ports.can_publish(ports.host,output,1)) ports.publish(ports.host,output,&latest,sizeof(latest));
+                // Pixel frames in; the row owns each handle it takes and keeps the newest, freeing the ones it replaces.
+                std::uint64_t latest{};
+                for (std::uint64_t frame{}; take_frame(ports,frame,0);) {
+                    if (latest) nodus_tensor_destroy(latest);
+                    latest = frame;
+                }
+                if (!latest) break;
+                // The two DVI jacks use separate pins, so unplugging one receiver leaves the other live. A handle is
+                // consumed once, so the jack that is plugged in last gets the original and the other a copy.
+                const bool dvi_ready = ports.can_publish(ports.host,1,1), vcr_ready = ports.can_publish(ports.host,2,1);
+                if (dvi_ready && vcr_ready) {
+                    auto copy = pixel_frame_copy(latest);
+                    if (copy && !ports.publish(ports.host,1,&copy,sizeof(copy))) nodus_tensor_destroy(copy);
+                    if (!ports.publish(ports.host,2,&latest,sizeof(latest))) nodus_tensor_destroy(latest);
+                } else if (dvi_ready || vcr_ready) {
+                    if (!ports.publish(ports.host,dvi_ready ? 1 : 2,&latest,sizeof(latest))) nodus_tensor_destroy(latest);
+                } else nodus_tensor_destroy(latest);
                 break;
             }
             case video: {
                 if (!ports.can_publish(ports.host,1,1)) break;
-                VideoSignal frame{};
-                if (!receive(ports,frame,0)) break;
-                frame.feed = 0;
-                ports.publish(ports.host,1,&frame,sizeof(frame));
+                std::uint64_t frame{};
+                if (!take_frame(ports,frame,0)) break;
+                if (!ports.publish(ports.host,1,&frame,sizeof(frame))) nodus_tensor_destroy(frame);
                 break;
             }
             }

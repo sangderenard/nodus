@@ -307,6 +307,14 @@ void lay_objects(HouseBuild& h) {
     for (const auto& cls : classes)
         h.cable("@" + cls.maker + ".*:changes > @Object directory.*:class changes",
                 "bytes 8 slots 8 type abstract-tensor dtype 16 medium invisible");
+    // The store sends its changed cells on one wire to the Phong board's resolve chip (its "objects" pin, after the state
+    // inputs); the resolve chip stores them in the library for the raster row. Each handle is the receiver's to free.
+    for (auto& board : h.lines_of("map_compute_board")) {
+        std::string phong, tool;
+        if (!(board >> std::quoted(phong) >> std::quoted(tool)) || tool.find("phong") == std::string::npos) continue;
+        h.cable("@Object directory.*:changes > @" + phong + ".*:objects", "bytes 8 slots 8 type abstract-tensor dtype 16");
+        break;
+    }
 }
 
 // ---- the inventory --------------------------------------------------------------------------------------------------

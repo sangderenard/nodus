@@ -896,7 +896,8 @@ int plain_table(HouseBuild& h, NodusHeadlessGraph* g, const std::string& name, c
 constexpr const char* video_inputs[]{"player_video", "studio_video", "map_video", "slime_video"};
 constexpr const char* video_outputs[]{"window_video", "projector_video", "tv_video"};
 constexpr const char* video_controls[]{"shell_selector", "projector_selector", "tv_selector"};
-constexpr std::size_t video_frame_bytes = sizeof(studio::machines::VideoSignal);
+// A frame on a video wire is pixels: one 8-byte token, the handle of a U8 [h,w,4] RGBA tensor. Its fifos drop nothing
+// (a "latest" fifo would drop a handle unfreed), so every video edge is a plain tensor fifo.
 
 struct Matrix {
     NodusHeadlessGraph* canvas = nullptr;
@@ -908,7 +909,7 @@ struct Matrix {
 // A feed buffer: a machine that holds one lossless double buffer, frame_in to frame_out across its boundary.
 void lay_feed(NodusHeadlessGraph* canvas, int slots) {
     const int in = declare(canvas, "frame_in", true), out = declare(canvas, "frame_out", false);
-    edge(canvas, root_of(canvas), in, root_of(canvas), out, bytes_fifo(video_frame_bytes, std::max(2, slots)));
+    edge(canvas, root_of(canvas), in, root_of(canvas), out, tensor_fifo(std::max(2, slots)));
 }
 
 // A video matrix machine: its switch table, its feed buffers (machines of its own), and its ports in the old order:
@@ -929,7 +930,7 @@ Matrix lay_matrix(HouseBuild& h, NodusHeadlessGraph* parent, const std::string& 
     int first = 0;
     m.table = board(h, m.canvas, "Video matrix board", cls("VideoMatrix"), spec, &first);
     m.chip = first;
-    const auto frame = bytes_fifo(video_frame_bytes, std::max(2, slots));
+    const auto frame = tensor_fifo(std::max(2, slots));
     for (int f = 0; f < m.sources; ++f) {
         int feed_table = -1, feed_row = -1;
         auto* feed = h.machine(m.canvas, feeds[static_cast<std::size_t>(f)], &feed_table, &feed_row);
@@ -978,24 +979,24 @@ void lay_video(HouseBuild& h, const Rack* rack) {
         for (auto& t : h.lines_of("map_video_lab_tv")) {
             const auto receiver = lay_receiver(h, parent, q(t));
             edge(parent, matrix.holder, pin(matrix.row, matrix.output(2)), receiver.holder, pin(receiver.row, 0),
-                 bytes_fifo(video_frame_bytes, 2));
+                 tensor_fifo(2));
         }
         for (auto& t : h.lines_of("map_video_lab_vcr")) {
             const auto receiver = lay_receiver(h, parent, q(t));
             if (rack && rack->phong_dvi >= 0)
                 edge(parent, rack->phong, pin(rack->phong_dvi, 2), receiver.holder, pin(receiver.row, 0),
-                     bytes_fifo(video_frame_bytes, 2));
+                     tensor_fifo(2));
         }
         // The Phong raster row's camera, studio and map feeds to the matrix's first three sources. The slime feed (3) keeps
         // its DVI row (below): the raster row's slime frames reach it through the Phong board.
         if (rack && rack->raster >= 0)
             for (int feed = 0; feed < 3 && feed < matrix.sources; ++feed)
                 edge(parent, rack->raster, pin(rack->raster_row, feed), matrix.holder, pin(matrix.row, matrix.input(feed)),
-                     bytes_fifo(video_frame_bytes, 2));
+                     tensor_fifo(2));
         // The slime's DVI from the Phong board's DVI row to the matrix's slime feed.
         if (rack && rack->phong_dvi >= 0 && matrix.sources == 4)
             edge(parent, rack->phong, pin(rack->phong_dvi, 1), matrix.holder, pin(matrix.row, matrix.input(3)),
-                 bytes_fifo(video_frame_bytes, 2));
+                 tensor_fifo(2));
     }
     if (!h.has("map_video_matrix"))
         for (const char* key : {"map_video_lab_tv", "map_video_lab_vcr"})
@@ -1283,7 +1284,7 @@ void lay_slime(HouseBuild& h, const Rack* rack) {
     const auto fiber = [&](std::size_t lane, std::size_t bytes, bool latest) {
         const auto& f = d.fibers[lane];
         if (!f.declared || f.slots < 2) throw std::runtime_error("Missing placed Slime optical fiber");
-        return bytes_fifo(bytes, f.slots, latest);
+        return bytes ? bytes_fifo(bytes, f.slots, latest) : tensor_fifo(f.slots, latest);
     };
     const auto lay_fiber = [&](std::size_t lane, int from, int from_contact, int to, int to_contact, std::size_t bytes, bool latest) {
         const int e = edge(R, from, from_contact, to, to_contact, fiber(lane, bytes, latest));
@@ -1291,7 +1292,7 @@ void lay_slime(HouseBuild& h, const Rack* rack) {
             throw std::runtime_error("Cannot delay the Slime fiber");
     };
     port_in(R, "slime_command", core, pin(core_row, 0), bytes_fifo(sizeof(SlimeCommand), 8));
-    port_in(R, "slime_frame", geometry, pin(video_row, 0), bytes_fifo(video_frame_bytes, 8, true));
+    port_in(R, "slime_frame", geometry, pin(video_row, 0), tensor_fifo(8));
     port_out(R, geometry, pin(scene_row, 2), "slime_geometry", bytes_fifo(sizeof(SlimeGeometry), 1, true));
     port_out(R, core, pin(core_row, 5), "slime_status", bytes_fifo(sizeof(SlimeCoreStatus), 1, true));
     port_out(R, dt, pin(dt_row, 5), "dt_status", bytes_fifo(sizeof(DtStatus), 1, true));
@@ -1299,7 +1300,7 @@ void lay_slime(HouseBuild& h, const Rack* rack) {
     port_in(R, "dt_command", dt, pin(dt_row, 0), bytes_fifo(sizeof(SlimeCommand), 8));
     lay_fiber(0, core, pin(core_row, 1), geometry, pin(geometry_row, 0), sizeof(SlimeState), true);
     edge(R, geometry, pin(geometry_row, 1), geometry, pin(scene_row, 0), bytes_fifo(sizeof(SlimeGeometry), 2, true));
-    lay_fiber(1, geometry, pin(video_row, 1), mixer.holder, pin(mixer.row, mixer.input(0)), video_frame_bytes, false);
+    lay_fiber(1, geometry, pin(video_row, 1), mixer.holder, pin(mixer.row, mixer.input(0)), 0, false);   // 0 bytes: a tensor fiber
     lay_fiber(2, dt, pin(dt_row, 1), core, pin(core_row, 2), sizeof(LawStep), false);
     lay_fiber(3, core, pin(core_row, 3), dt, pin(dt_row, 2), sizeof(LawMetrics), false);
     note("Slime/DT: the integrator is slime_dt_chip.py stage, one RK4 stage a pass of the Slime Core's table loop, the law "

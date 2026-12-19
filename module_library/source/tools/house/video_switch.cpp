@@ -1,8 +1,10 @@
 // The video matrix switch: a row in Nodus's catalogue (../video_switch.cpp). It reads only its pins.
 #include "video_switch.h"
+#include "pixel_frame.h"
 #include "row_settings.h"
 
 #include "tool_api.h"
+#include "common/tensors/abstraction/tensor_abi.h"
 
 #include <cstring>
 
@@ -15,6 +17,7 @@ constexpr const char* selectors[]{"shell_selector","projector_selector","tv_sele
 class VideoSwitch final : public ITool {
 public:
     VideoSwitch() { status_.selection = c_.selection; }
+    ~VideoSwitch() override { for (auto& h : held_) if (h) nodus_tensor_destroy(h); }
     const char* id_cstr() const noexcept override { return "video_switch"; }
     const char* name_cstr() const noexcept override { return "Video matrix switch"; }
     void initialize(const ToolInitContext&) override {}
@@ -38,8 +41,8 @@ public:
     ToolRowPort row_port(int32_t pin) const override {
         const auto at = .1f+.8f*float(pin)/float(row_port_count()-1);
         const int out_end = c_.sources+c_.sinks, sel_end = out_end+c_.sinks;
-        if (pin < c_.sources) return {ToolPortKind::Argument,0.f,at,inputs[pin],sizeof(VideoSignal)};
-        if (pin < out_end) return {ToolPortKind::Return,1.f,at,outputs[pin-c_.sources],sizeof(VideoSignal)};
+        if (pin < c_.sources) return {ToolPortKind::Argument,0.f,at,inputs[pin],8};
+        if (pin < out_end) return {ToolPortKind::Return,1.f,at,outputs[pin-c_.sources],8};
         if (pin < sel_end) return {ToolPortKind::Argument,0.f,at,selectors[pin-out_end],sizeof(std::int64_t)};
         if (pin == sel_end) return {ToolPortKind::Argument,0.f,at,"tv_dvi_seated",1};
         if (pin == sel_end+1) return {ToolPortKind::Argument,0.f,at,"cables",sizeof(VideoCableOrder)};
@@ -56,21 +59,24 @@ public:
             if (seated && !tv_) routes_[video_tv_sink] = -1;
             tv_ = seated != 0;
         }
+        // A cable order drops the frame held on that feed: a pixel frame carries no sequence to cut off at, so a reseated
+        // cable (cutoff) empties the feed the same way a clear does, and the next frame to arrive is the new one.
         for (VideoCableOrder order; ports.consume(ports.host,sel_end+1,&order,sizeof(order),&size);) {
             if (size != sizeof(order) || order.feed < 0 || order.feed >= sources) continue;
-            if (order.kind == VideoCableOrder::clear) held_[order.feed] = {};
-            else cutoff_[order.feed] = order.sequence;
+            drop(order.feed);
             changed = true;
         }
+        // Frames in: the switch owns each handle it consumes; the newest replaces (and frees) the one held.
         for (int feed = 0; feed < sources; ++feed) {
-            VideoSignal frame{};
-            while (ports.consume(ports.host,feed,&frame,sizeof(frame),&size)) {
-                if (size != sizeof(frame) || frame.feed != unsigned(feed)) {
+            for (std::uint64_t frame{}; ports.consume(ports.host,feed,&frame,sizeof(frame),&size);) {
+                if (size != sizeof(frame) || !pixel_frame_valid(frame)) {
+                    if (size == sizeof(frame) && frame) nodus_tensor_destroy(frame);
                     context.succeeded = false;
                     return;
                 }
-                if (frame.sequence && frame.sequence <= cutoff_[feed]) continue;
+                if (held_[feed]) nodus_tensor_destroy(held_[feed]);
                 held_[feed] = frame;
+                serial_[feed] = ++arrivals_[feed];
                 changed = true;
             }
         }
@@ -85,23 +91,37 @@ public:
             }
             if (sink == video_tv_sink && !tv_) continue;
             const auto source = int(state);
-            auto frame = source < sources ? held_[source] : VideoSignal{};
-            if (c_.dt_relay) frame.feed = video_slime_feed;
-            if (frame.sequence == status_.delivered[sink] && source == routes_[sink]) continue;
-            if (ports.can_publish(ports.host,sources+sink,1) && ports.publish(ports.host,sources+sink,&frame,sizeof(frame))) {
+            const auto serial = source < sources ? serial_[source] : 0;
+            if (serial == status_.delivered[sink] && source == routes_[sink]) continue;
+            if (!serial) {   // off, or nothing held yet: nothing to send
                 routes_[sink] = source;
-                status_.delivered[sink] = frame.sequence;
+                status_.delivered[sink] = 0;
+                continue;
+            }
+            // Each output gets its own copy: a handle is consumed once.
+            if (ports.can_publish(ports.host,sources+sink,1)) {
+                auto copy = pixel_frame_copy(held_[source]);
+                if (!copy) { context.succeeded = false; continue; }
+                if (!ports.publish(ports.host,sources+sink,&copy,sizeof(copy))) { nodus_tensor_destroy(copy); continue; }
+                routes_[sink] = source;
+                status_.delivered[sink] = serial;
                 changed = true;
             }
         }
-        for (int feed = 0; feed < sources; ++feed) status_.inputs[feed] = held_[feed].sequence;
+        for (int feed = 0; feed < sources; ++feed) status_.inputs[feed] = serial_[feed];
         if (changed && ports.can_publish(ports.host,sel_end+2,1))
             published_ = ports.publish(ports.host,sel_end+2,&status_,sizeof(status_)) != 0;
     }
 private:
+    void drop(int feed) {
+        if (held_[feed]) nodus_tensor_destroy(held_[feed]);
+        held_[feed] = 0;
+        serial_[feed] = 0;
+    }
     VideoSwitchConfig c_;
-    std::array<VideoSignal,4> held_{};
-    std::array<std::uint64_t,4> cutoff_{};
+    std::array<std::uint64_t,4> held_{};      // each feed's newest frame (a tensor handle this row owns)
+    std::array<std::uint64_t,4> serial_{};    // its arrival number, 0 when none held
+    std::array<std::uint64_t,4> arrivals_{};
     std::array<int,3> routes_{-1,-1,-1};
     VideoSwitchStatus status_;
     bool tv_{}, published_{};

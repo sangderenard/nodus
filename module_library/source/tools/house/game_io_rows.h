@@ -11,10 +11,11 @@ namespace studio::machines {
 inline constexpr char joystick_schema[]="nodus.table-class.v1\nclass JoystickReader\nfield select int64 1\n";
 // The rows "sdl_input", "joystick_reader" and "game_controller" have no settings.
 ITool* make_sdl_input();
-// The transmitter carries one video wire through, newest frame first. The row "sdl_transmitter"; its setting is the
-// wire's frame size in bytes.
+// The transmitter carries one video wire through, newest frame first, as pixels: the 8-byte handle of a U8 [h,w,4] RGBA
+// tensor in, the same on the shell's display port out. The row "sdl_transmitter".
 ITool* make_sdl_transmitter();
-// The transmitter's settings in its own format (magic 'HSDX', version 1): the wire's frame size in bytes.
+// The transmitter's settings in its own format (magic 'HSDX', version 1): the old frame size in bytes, kept in the record
+// and ignored (a frame carries its own size).
 struct SdlTransmitterSettings {
     std::uint32_t frame_bytes{1280u*720u*4u};
     bool serialize(OutputArchive& out) const {
