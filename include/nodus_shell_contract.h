@@ -20,7 +20,8 @@
 inline constexpr char nodus_shell_input[] = "shell.input";
 // IN: the window: its drawable size, whether it has focus and is visible, the display's refresh.
 inline constexpr char nodus_shell_display_info[] = "shell.display_info";
-// OUT: frames for the window. The newest one waiting is shown.
+// OUT: frames for the window, each the 8-byte handle of a U8 [height, width, 4] RGBA tensor (top row first). The shell
+// takes the handles off the port, shows the newest, and destroys every one it took: a handle it pulled is the shell's.
 inline constexpr char nodus_shell_display[] = "shell.display";
 // IN: the wall clock, once a frame.
 inline constexpr char nodus_shell_clock[] = "shell.clock";

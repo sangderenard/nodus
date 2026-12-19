@@ -770,7 +770,8 @@ void lay_player_controls(HouseBuild& h) {
         h.power_board(canvas, table, always_on(), {});
         const int row = h.row(canvas, table, "sdl_transmitter",
                               saved(studio::machines::SdlTransmitterSettings{std::uint32_t(sizeof(NodusShellFrame))}));
-        port_out(canvas, nodus_shell_display, table, contact(row, 1), fifo(int(sizeof(NodusShellFrame)), 2, 2));
+        port_out(canvas, nodus_shell_display, table, contact(row, 1),
+                 NodusHeadlessFifoConfig{8, 2, 2, nodus_headless_abstract_tensor_type_id(), 2, 16, 0});   // 8-byte pixel-tensor handles
     }
     refresh(walker);
 }
