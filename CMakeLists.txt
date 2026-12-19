@@ -863,6 +863,8 @@ target_compile_definitions(canvas_save_whole_test PRIVATE NODUS_REPO_ROOT="${CMA
 # A power board's latch and its BIOS procedure (module_library/source/tools/power_latch.cpp).
 # The house, laid once with Nodus's building calls and saved as a canvas (tools/house_build/house_build.h).
 file(GLOB NODUS_HOUSE_BUILD_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/tools/house_build/*.cpp)
+add_executable(nodus_still_save ${CMAKE_CURRENT_SOURCE_DIR}/tools/still_save/still_save.cpp)
+target_compile_features(nodus_still_save PRIVATE cxx_std_20)
 add_executable(nodus_house_build ${NODUS_HOUSE_BUILD_SOURCES} ${CMAKE_CURRENT_SOURCE_DIR}/src/headless/machine_table.cpp)
 target_include_directories(nodus_house_build PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
   ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)

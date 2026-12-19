@@ -17,7 +17,7 @@ namespace studio::machines {
 namespace {
 
 constexpr int monitor_samples = hdr_monitor_width*hdr_monitor_height*3;
-constexpr std::string_view still_success = "NODUS_STUDIO_STILL_COMPLETE";
+constexpr std::string_view still_success = still_success_text;
 
 std::uint8_t encode_display(double linear) {
     const double srgb = linear < .0031308 ? linear*12.92 : 1.055*std::pow(linear,1./2.4)-.055;

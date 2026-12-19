@@ -6,14 +6,14 @@
 #define NODUS_PLUGIN_FACTORY_NAME nodus_fabric_spring_stage_create
 #define NODUS_PLUGIN_DESTROY_NAME nodus_fabric_spring_stage_destroy
 #define NODUS_PLUGIN_SOURCE_NAME nodus_fabric_spring_stage_source
-#include "../module_library/source/tools/fabric_spring_stage.cpp"
+#include "fabric_spring_host_stage.cpp"
 #undef NODUS_PLUGIN_FACTORY_NAME
 #undef NODUS_PLUGIN_DESTROY_NAME
 #undef NODUS_PLUGIN_SOURCE_NAME
 #define NODUS_PLUGIN_FACTORY_NAME nodus_fabric_spring_state_create
 #define NODUS_PLUGIN_DESTROY_NAME nodus_fabric_spring_state_destroy
 #define NODUS_PLUGIN_SOURCE_NAME nodus_fabric_spring_state_source
-#include "../module_library/source/tools/fabric_spring_state.cpp"
+#include "fabric_spring_host_state.cpp"
 
 #include "cpu_fabric_dispatch_tool.h"
 #include "gpu_shader_job_tool.h"

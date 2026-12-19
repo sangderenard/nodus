@@ -1,6 +1,7 @@
 #pragma once
-// The row sources: module_library/source/tools/fabric_spring_stage.cpp (the four stage rows) and
-// module_library/source/tools/fabric_spring_state.cpp (the program row).
+// HOST SESSION ONLY: the fabric spring rows bound to an in-process tensor state library and tool registry (the Link
+// volunteer's fabric job). Sources: src/fabric_spring_host_stage.cpp and src/fabric_spring_host_state.cpp. The row the house
+// lays on a canvas is module_library/source/tools/fabric_spring_state.cpp, described in include/fabric_spring_card.h.
 // The fabric row (spring.network.batched, turing src/compiler/spring_network_nodus_row.cpp.in) on the tensor state
 // library: its state lives at addressed library columns and each tick runs as library rows in a KernelPipelineTool
 // schedule. Research case 2a1563063ca34358899d5cb971cdf521 (ticket e5b89702a56b48e2be25d2b8b191eff9).
@@ -20,6 +21,7 @@
 // The law between prepare and feedback is Turing's LLVM row (nodus.fabric.dispatch.cpu) or the GLSL/glslang shader
 // as a GpuShaderJobTool (nodus.shader.turing.spring_network_step.vulkan.<device>). A failed stage stops the schedule
 // and the committed state is untouched, as the row never replays a tick.
+#include "fabric_spring_card.h"
 #include "tensor_state_library_tool.h"
 #include "tool_registry.h"
 
@@ -30,8 +32,6 @@
 
 namespace nodus::gpu {
 
-constexpr int kFabricNetworks = 8, kFabricNodes = 256, kFabricAxes = 3, kFabricFields = 38;
-constexpr int kFabricNodeSlots = kFabricNetworks * kFabricNodes, kFabricBatch = kFabricNodeSlots * kFabricAxes;
 enum class FabricStage : std::uint32_t { Begin = 1, Prepare = 2, Feedback = 3, Commit = 4 };
 
 // What the stage rows, the program row and the registrar share (library layout above, receipts and program identities).
@@ -43,21 +43,6 @@ inline std::array<std::uint64_t, 9> stage_receipt(std::uint64_t status, const st
     return {status, UINT64_MAX, w[2], ns, w[3], w[1], 0, ns, status == 0 ? 1ull : 0ull};
 }
 
-// The program row's settings as it saves them (magic "FSR1", version 1): the one definition of the format, used by the
-// row (module_library/source/tools/fabric_spring_state.cpp) and by whoever lays the row (the house build) without making it.
-// id: the row's registered id; pipeline: the registered pipeline it runs the schedule through; gpu: the pipeline's
-// backend; card and base: its card in the tensor state library and the address its columns start at.
-struct FabricSpringRowSettings {
-    std::string id, pipeline;
-    bool gpu = false;
-    std::uint64_t card = 0, base = 0;
-    bool serialize(OutputArchive& out) const {
-        auto u32 = [&](std::uint32_t v) { return out.write(&v, sizeof(v)); };
-        auto u64 = [&](std::uint64_t v) { return out.write(&v, sizeof(v)); };
-        auto str = [&](const std::string& v) { return u32(static_cast<std::uint32_t>(v.size())) && (v.empty() || out.write(v.data(), v.size())); };
-        return u32(0x31525346) && u32(1) && str(id) && str(pipeline) && u64(gpu ? 1 : 0) && u64(card) && u64(base);
-    }
-};
 
 struct FabricSpringProducts {
     std::string llvm_dll;                    // spring_network_step_batched__tick.dll

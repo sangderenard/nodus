@@ -12,8 +12,13 @@
 //     <walk board>   power | loop | walk_collide | break(walk_done) | if walk_physics_ask | vertical law | end | end
 //   House (canvas)
 //     spring.network.curtain.<i> (canvas, one per curtain whose card socket is declared)
-//       Spring fabric card <i>   Input | fabric_spring_state | Output
-//       Spring fabric law <i>    cpu_fabric_dispatch (the curtain solver's product, the spring layout)
+//       <id> card   power | loop | fabric_spring_state | break(spring_done) | if spring_ask | spring law | end | end
+//                   one stateful table: the spring's state is its class's fields, the law row is the curtain solver's
+//                   product in object mode, the loop goes round it once per substep. No library, registry or pipeline.
+//   <map machine> (canvas), when map_walk_ai names the AI control boards
+//     <AI control board>      power | signal_relay (the AI's walk command; marked for the Resident unless swapped)
+//     <AI receiver board>     power | signal_relay (ai_route, resident capable)   [the Game I/O board; its controller chip is
+//                             laid after it by build_offices]
 //
 // BIOS: none. The walker's start (where it stands, which way it looks, the law's fixed inputs, its colliders' extents,
 // the dial curtains' levels) is derived by the row from its settings when they load (WalkCollideTool::start).
@@ -21,7 +26,9 @@
 // Cables laid here: the walker's place (pin 12), door openings (13) and the hatch it is sent (11) with the pond ground
 // (pins 5, 6 and 12 of the ground), the heavens' heading (heavens_ephemeris_out pin 2) to the vane (pin 9), the
 // heavens' sunlight (heavens_ephemeris_out pin 1) to the house power (house_power_in pin 4), and each curtain's command
-// and answer cables between the walker (pins 22 + 2k, 23 + 2k) and its card's stack contacts. The cables that name the
+// and answer cables between the walker (pins 22 + 2k, 23 + 2k) and its card's row ports "command" and "answer", the AI
+// control's wires (ai_motion in, transmitter to receiver, ai_receivers_swapped to the receiver's pin 2, out to the
+// walker's pin 3). The cables that name the
 // walker's ports by name ("player control", "poses", the Resident's pins) are the house's (map_cable, build_offices).
 //
 // Run after build_machines and build_outdoors (and build_power), and BEFORE build_offices: build_offices lays a cable to
@@ -29,8 +36,9 @@
 #include "house_build.h"
 
 #include "cpu_fabric_dispatch_tool.h"
-#include "fabric_spring_state_tool.h"
+#include "fabric_spring_card.h"
 
+#include "house/signal_relays.h"
 #include "house/walk_collide.h"
 
 #include <algorithm>
@@ -278,21 +286,6 @@ struct Seat {
 };
 Seat walker;
 
-// A table of a fabric card: Input | its one row | Output, the shape a stack row reads and writes its stack in. Contact
-// 0 is the table's input, contact 1 its output.
-void stack_io(NodusHeadlessGraph* canvas, int table, const Bytes& settings) {
-    GP_CanvasModuleRowInfo info{};
-    char id[1024]{};
-    if (nodus_headless_get_module_row_count(canvas, table) != 1 || !nodus_headless_get_module_row(canvas, table, 0, &info, id, sizeof(id)))
-        throw std::runtime_error("Cannot read a card's row");
-    const GP_CanvasModuleRowDesc rows[] = {{0, 0, 1, 0, nullptr},
-                                           {info.kind, info.tool, info.attachment_count, info.tool_origin, id},
-                                           {2, 0, 1, 0, nullptr}};
-    if (!nodus_headless_set_module_rows(canvas, table, rows, 3)) throw std::runtime_error("Cannot give a card its input and output");
-    if (!nodus_headless_set_row_state(canvas, table, 1, settings.data(), settings.size()))
-        throw std::runtime_error("A card's row lost its settings");
-}
-
 void lay_walker(HouseBuild& h) {
     if (!h.has("map_walk_board") || !h.has("map_machine")) return;
     std::string circuit, walk_board, walk_tool;
@@ -427,6 +420,66 @@ void lay_walker(HouseBuild& h) {
     }
 }
 
+// The AI's control of the walker (map_walk_ai: the AI control board, then, when the Resident has receivers, the Game I/O
+// AI receiver board): the "ai_motion" port in, the transmitter's relay, the receiver's relay with its "ai_receivers_swapped"
+// port, and the walker's AI motion pin 3. As the old boot wired them, each board a signal relay of its own kind:
+//   no receivers   transmitter ai_route: the command and the Resident mark, to the walker
+//   receivers      transmitter pass: the command; receiver ai_route (Resident capable, pin 2 swapped): the command and the
+//                  mark, to the walker. The swap is the bridge's: one byte, the newest kept.
+void lay_walk_ai(HouseBuild& h) {
+    auto lines = h.lines_of("map_walk_ai");
+    if (lines.empty() || walker.table < 0) return;
+    if (lines.size() != 1) throw std::runtime_error("One AI control record only");
+    std::string ai, receiver;
+    auto& record = lines.front();
+    record >> std::quoted(ai);
+    if (!record.eof()) record >> std::ws;
+    if (!record.eof() && !(record >> std::quoted(receiver))) throw std::runtime_error("Invalid Game I/O AI receiver board");
+    if (ai.empty()) return;
+    const bool split = !receiver.empty();
+    if (split && !h.has("map_resident_rack")) throw std::runtime_error("The Game I/O AI receiver needs the independent Resident rack");
+
+    using studio::machines::SignalRelay;
+    constexpr auto motion = std::uint32_t(sizeof(WalkCommand)), routed = std::uint32_t(sizeof(AiMotion));
+    static_assert(motion == 5 * sizeof(std::int64_t));
+    auto* canvas = walker.canvas;
+    const auto table_of_board = [&](const std::string& name, const char* class_name, bool* made) {
+        NodusHeadlessGraph* where = nullptr;
+        const int found = nodus_headless_find_place(h.top, ("@" + name).c_str(), &where);
+        *made = found < 0;
+        if (found >= 0) {
+            if (where != canvas) throw std::runtime_error(name + " is a table of another machine");
+            return found;
+        }
+        const int t = h.table(canvas, name);
+        h.table_class(canvas, t, std::string("nodus.table-class.v1\nclass ") + class_name + "\n" + kPowerBoardFields);
+        h.power_board(canvas, t, always_on(), {});
+        return t;
+    };
+
+    bool made = false;
+    const int sender = table_of_board(ai, "AiControl", &made);
+    const SignalRelay transmit{split ? SignalRelay::pass : SignalRelay::ai_route, motion, split ? motion : routed};
+    const int transmitter = h.row(canvas, sender, "signal_relay", saved(transmit));
+    boundary_in(canvas, "ai_motion", sender, port(transmitter, 0), fifo(motion, 2));
+    int from_table = sender, from_row = transmitter;
+    if (split) {
+        // The receiver is the Game I/O board; the controller chip build_offices lays on it comes after this row.
+        const int io = table_of_board(receiver, "GameIo", &made);
+        const SignalRelay receive{SignalRelay::ai_route, motion, routed, 8, 3, 0, true};
+        const int relay = h.row(canvas, io, "signal_relay", saved(receive));
+        edge(canvas, sender, port(transmitter, 1), io, port(relay, 0), fifo(motion, 4), "the AI control to its receiver");
+        // Which way the receivers' plugs are swapped: from the shell's bridge, latest only.
+        boundary_in(canvas, "ai_receivers_swapped", io, port(relay, 2), fifo(1, 2, 2));
+        from_table = io;
+        from_row = relay;
+    }
+    edge(canvas, from_table, port(from_row, 1), walker.table, port(walker.row, 3), fifo(routed, 4), "the AI motion to the walker");
+    int parent_module = -1, parent_row = -1;
+    if (auto* parent = nodus_headless_canvas_parent(canvas, &parent_module, &parent_row))
+        nodus_headless_row_canvas(parent, parent_module, parent_row);   // its canvas row takes up the ports
+}
+
 void lay_curtain_cards(HouseBuild& h) {
     if (walker.driven.empty()) return;
     std::string library, entry;
@@ -439,35 +492,43 @@ void lay_curtain_cards(HouseBuild& h) {
     for (std::size_t k = 0; k < walker.driven.size(); ++k) {
         const auto i = walker.driven[k];
         const auto id = "spring.network.curtain." + std::to_string(i);
-        // The card is a registered spring fabric session on the compute rack's library: its own card address and base.
-        nodus::gpu::FabricSpringRowSettings program;
-        program.id = id;
-        program.pipeline = "nodus.pipeline.fabric.spring.cpu";
-        program.gpu = false;
-        program.card = 0x63757274u + i;
-        program.base = 4000;
+        // The card is one stateful table: the spring's state is the fields of its class, the curtain solver's product is
+        // the table's own law row (object mode), and the substeps are the table's loop round it. It reaches no library.
         auto* card = h.machine(h.house, id);
         const int table = h.table(card, id + " card");
-        h.row(card, table, "fabric_spring_state", saved(program));
-        stack_io(card, table, saved(program));
-        // The curtain solver's product, the law the card's pipeline runs between its stages: the spring layout.
+        h.table_class(card, table, "nodus.table-class.v1\nclass FabricSpringCard\n" + std::string(kPowerBoardFields) +
+                                       nodus::gpu::fabric_spring_class_fields());
+        h.power_board(card, table, always_on(), {});
+        nodus::gpu::FabricSpringRowSettings program;
+        program.id = id;
         CpuLawSettings law;
         law.id = "nodus.fabric.spring.law.cpu";
         law.dll = h.packaged(library).string();
         law.entry = entry;
         law.batch = nodus::gpu::kFabricBatch;
-        law.program_id = nodus::gpu::kLawProgram;
-        const int law_table = h.table(card, id + " law");
-        h.row(card, law_table, "cpu_fabric_dispatch", saved(law));
+        law.steps = 1;
+        law.layout = {};
+        law.layout.kind = CpuLawLayout::Kind::Law;
+        for (std::uint32_t f = 0; f < 24; ++f) law.layout.inputs.push_back(f);
+        law.layout.outputs = {24, 25};
+        law.columns.assign(nodus::gpu::kFabricLawColumns.begin(), nodus::gpu::kFabricLawColumns.end());
+        // flow_loop | fabric_spring_state | flow_break spring_done | flow_if spring_ask | law | flow_end | flow_end
+        h.flow(card, table, "flow_loop");
+        const int row = h.row(card, table, "fabric_spring_state", saved(program));
+        h.flow(card, table, "flow_break", "spring_done", 1);
+        h.flow(card, table, "flow_if", "spring_ask", 1);
+        h.row(card, table, "cpu_fabric_dispatch", saved(law));
+        h.flow(card, table, "flow_end");
+        h.flow(card, table, "flow_end");
         int holder = -1, holder_row = -1;
         if (auto* parent = nodus_headless_canvas_parent(card, &holder, &holder_row)) nodus_headless_row_canvas(parent, holder, holder_row);
-        // The walker's command out to the card's input and the card's output back to the walker, one cable each.
+        // The walker's command out to the card's command port and the card's answer port back to the walker, one cable each.
         char error[256]{};
         const auto name = "curtain" + std::to_string(i);
         const int out = port(walker.row, int(WalkCollideTool::first_drive) + 2 * int(k));
-        if (nodus_headless_connect_across(walker.canvas, walker.table, out, card, table, 0, (name + "_command").c_str(), &packets,
-                                          error, sizeof(error)) < 0 ||
-            nodus_headless_connect_across(card, table, 1, walker.canvas, walker.table, out + 1, (name + "_answer").c_str(),
+        if (nodus_headless_connect_across(walker.canvas, walker.table, out, card, table, port(row, 0), (name + "_command").c_str(),
+                                          &packets, error, sizeof(error)) < 0 ||
+            nodus_headless_connect_across(card, table, port(row, 1), walker.canvas, walker.table, out + 1, (name + "_answer").c_str(),
                                           &packets, error, sizeof(error)) < 0)
             throw std::runtime_error(std::string("Cannot cable the curtain card: ") + error);
     }
@@ -475,9 +536,10 @@ void lay_curtain_cards(HouseBuild& h) {
 
 }  // namespace
 
-// The walker, then each curtain's card. Call after build_machines, build_power and build_outdoors, before build_offices.
+// The walker, the AI control wired to it, then each curtain's card. Call after build_machines, build_power and build_outdoors, before build_offices.
 void build_walk(HouseBuild& h) {
     lay_walker(h);
+    lay_walk_ai(h);
     lay_curtain_cards(h);
 }
 

@@ -17,11 +17,13 @@ using Mat = std::array<float, 16>;  // OpenGL column order
 using Point2 = std::array<double, 2>;
 
 
-Vec operator+(const Vec& a, const Vec& b);
-Vec operator-(const Vec& a, const Vec& b);
-Vec operator*(const Vec& v, double k);
-double dot(const Vec& a, const Vec& b);
-Vec cross(const Vec& a, const Vec& b);
+inline Vec operator+(const Vec& a, const Vec& b) { return {a[0]+b[0], a[1]+b[1], a[2]+b[2]}; }
+inline Vec operator-(const Vec& a, const Vec& b) { return {a[0]-b[0], a[1]-b[1], a[2]-b[2]}; }
+inline Vec operator*(const Vec& v, double k) { return {v[0]*k, v[1]*k, v[2]*k}; }
+inline double dot(const Vec& a, const Vec& b) { return a[0]*b[0]+a[1]*b[1]+a[2]*b[2]; }
+inline Vec cross(const Vec& a, const Vec& b) {
+    return {a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]};
+}
 Vec unit(const Vec& v);
 Vec direction(const Mat& matrix, const Vec& v);
 Vec point(const Mat& matrix, const Vec& v);

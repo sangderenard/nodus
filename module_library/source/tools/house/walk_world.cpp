@@ -11,17 +11,7 @@
 #include <utility>
 
 namespace studio {
-Vec operator+(const Vec& a, const Vec& b) { return {a[0]+b[0], a[1]+b[1], a[2]+b[2]}; }
 
-Vec operator-(const Vec& a, const Vec& b) { return {a[0]-b[0], a[1]-b[1], a[2]-b[2]}; }
-
-Vec operator*(const Vec& v, double k) { return {v[0]*k, v[1]*k, v[2]*k}; }
-
-double dot(const Vec& a, const Vec& b) { return a[0]*b[0]+a[1]*b[1]+a[2]*b[2]; }
-
-Vec cross(const Vec& a, const Vec& b) {
-    return {a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]};
-}
 
 Vec unit(const Vec& v) { return v * (1 / std::sqrt(dot(v, v))); }
 

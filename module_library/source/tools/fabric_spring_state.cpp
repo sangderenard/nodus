@@ -1,12 +1,14 @@
-// fabric_spring_state: the fabric spring program row on the tensor state library (include/fabric_spring_state_tool.h).
+// fabric_spring_state: the fabric spring card's program row (include/fabric_spring_card.h), one stateful table's row.
 // The host code of turing src/compiler/spring_network_nodus_row.cpp.in is carried over unchanged in meaning: configure
-// validation, the per-substep dt/contact/gather preparation, the finite check and feedback, freeze, substeps, the adaptive
-// substep target, floor and tabletop contact, and NFAB UDP frames. What moved is where the state lives and who runs the law.
+// validation, the per-substep dt/contact/gather preparation, the finite check and feedback, freeze, substeps, floor and
+// tabletop contact, and NFAB UDP frames. What changed is where the state lives and who runs the law: the state is the
+// fields of the table's object, the law is the table's cpu_fabric_dispatch row (object mode), and the substeps are the
+// table's flow loop going round that row. The row reaches no library, no registry and no pipeline; it takes a command
+// tensor from port 0 and answers on port 1, a tick at a time.
 // The row tool's source, in the module library: the Menu lists it, the canvas compiler inlines it, it builds as its own
-// plugin DLL, and the image registers it from it (src/fabric_spring_state_tool.cpp).
-// Its settings (id, pipeline id, backend, card, base) are its saved state (serialize/deserialize); a row with no library or
-// no registry refuses. The UDP frames go out over Winsock on Windows and BSD sockets elsewhere (the platform region).
-#include "fabric_spring_state_tool.h"
+// plugin DLL. Its setting (id) is its saved state (serialize/deserialize); a row on a table without the card's class
+// refuses. The UDP frames go out over Winsock on Windows and BSD sockets elsewhere (the platform region).
+#include "fabric_spring_card.h"
 
 #include "common/tensors/abstraction/tensor_abi.h"
 
@@ -25,7 +27,6 @@ namespace {
 namespace platform {
 using socket_handle = SOCKET;
 constexpr socket_handle kInvalidSocket = INVALID_SOCKET;
-using socket_length = int;
 inline bool network_start() { WSADATA data{}; return WSAStartup(MAKEWORD(2, 2), &data) == 0; }
 inline void network_stop() { WSACleanup(); }
 inline void close_socket(socket_handle s) { closesocket(s); }
@@ -47,7 +48,6 @@ namespace {
 namespace platform {
 using socket_handle = int;
 constexpr socket_handle kInvalidSocket = -1;
-using socket_length = socklen_t;
 inline bool network_start() { return true; }
 inline void network_stop() {}
 inline void close_socket(socket_handle s) { ::close(s); }
@@ -65,73 +65,88 @@ inline int send_datagram(socket_handle s, const void* data, size_t bytes, const 
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <functional>
 #include <limits>
-#include <memory>
 #include <string>
-#include <type_traits>
 #include <vector>
 
 namespace nodus::gpu {
 namespace {
 
-constexpr std::uint32_t kRowSettingsMagic = 0x31525346, kRowSettingsVersion = 1;
+constexpr std::uint32_t kRowSettingsMagic = 0x31525346, kRowSettingsVersion = 2;
+constexpr std::int64_t kIdle = 0, kAwaitLaw = 2;   // the card's phase field
 
-// ---- the program row ----------------------------------------------------------------------------------------------
+// The card's fields, bound for one pass of the row (null where the table's class has none: the row then refuses).
+struct Card {
+    double *col[26]{}, *committed_p = nullptr, *committed_v = nullptr, *contact = nullptr, *slice_dt = nullptr, *tick_dt = nullptr,
+           *max_dt = nullptr, *done = nullptr, *ask = nullptr;
+    std::uint32_t* neighbor_table = nullptr;
+    std::uint64_t *fabric_ids = nullptr, *frame = nullptr;
+    std::int64_t *substeps = nullptr, *steps_left = nullptr, *ready = nullptr, *frozen = nullptr, *phase = nullptr, *publish = nullptr;
+    // Named columns of the law's buffers.
+    double* anchor() const { return col[0]; }       double* enabled() const { return col[1]; }
+    double* height() const { return col[2]; }       double* dt_column() const { return col[4]; }
+    double* occupied() const { return col[15]; }    double* position() const { return col[17]; }
+    double* velocity() const { return col[23]; }    double* next_position() const { return col[24]; }
+    double* next_velocity() const { return col[25]; }
+
+    bool bind(const ToolTableObject& object) {
+        auto find = [&](const char* name, const char* storage, std::uint64_t count) -> void* {
+            std::uint64_t have = 0;
+            const char* kind = nullptr;
+            void* p = object.field(object.host, name, &have, &kind);
+            return p && kind && std::strcmp(kind, storage) == 0 && have >= count ? p : nullptr;
+        };
+        auto f64 = [&](const char* name, std::uint64_t count) { return static_cast<double*>(find(name, "float64", count)); };
+        auto i64 = [&](const char* name) { return static_cast<std::int64_t*>(find(name, "int64", 1)); };
+        bool ok = true;
+        for (std::size_t i = 0; i < 26; ++i) ok &= (col[i] = f64(kFabricLawColumns[i], kFabricBatch)) != nullptr;
+        ok &= (committed_p = f64("committed_position", kFabricBatch)) != nullptr;
+        ok &= (committed_v = f64("committed_velocity", kFabricBatch)) != nullptr;
+        ok &= (neighbor_table = static_cast<std::uint32_t*>(find("neighbor_table", "uint32", std::uint64_t(kFabricNodeSlots) * 4))) != nullptr;
+        ok &= (contact = f64("contact", 8)) != nullptr;
+        ok &= (fabric_ids = static_cast<std::uint64_t*>(find("fabric_ids", "uint64", kFabricNetworks))) != nullptr;
+        ok &= (frame = static_cast<std::uint64_t*>(find("frame", "uint64", 1))) != nullptr;
+        ok &= (slice_dt = f64("slice_dt", 1)) != nullptr;
+        ok &= (tick_dt = f64("tick_dt", 1)) != nullptr;
+        ok &= (max_dt = f64("max_dt", 1)) != nullptr;
+        ok &= (done = f64("spring_done", 1)) != nullptr;
+        ok &= (ask = f64("spring_ask", 1)) != nullptr;
+        ok &= (substeps = i64("substeps")) != nullptr;
+        ok &= (steps_left = i64("steps_left")) != nullptr;
+        ok &= (ready = i64("ready")) != nullptr;
+        ok &= (frozen = i64("frozen")) != nullptr;
+        ok &= (phase = i64("phase")) != nullptr;
+        ok &= (publish = i64("publish")) != nullptr;
+        return ok;
+    }
+};
+
 class FabricSpringRow final : public ITool {
 public:
-    FabricSpringRow(TensorStateLibraryTool& library, ToolRegistry& registry, std::string id, std::string pipeline, bool gpu,
-                    std::uint64_t card, std::uint64_t base)
-        : library_(&library), registry_(&registry), id_(std::move(id)), pipeline_id_(std::move(pipeline)), gpu_(gpu), card_(card), base_(base) {}
-    FabricSpringRow() = default;           // no library, no registry: the row refuses until a host gives them; settings from configure()/saved state
-    void configure(std::string id, std::string pipeline, bool gpu, std::uint64_t card, std::uint64_t base) {
-        id_ = std::move(id); pipeline_id_ = std::move(pipeline); gpu_ = gpu; card_ = card; base_ = base;
-    }
-    // Saved state: the row's settings (magic "FSR1", version 1, id, pipeline id, gpu, card, base).
-    bool serialize(OutputArchive& out) const override { return FabricSpringRowSettings{id_, pipeline_id_, gpu_, card_, base_}.serialize(out); }
+    FabricSpringRow() = default;   // made with no arguments; its id comes from the saved state
+    // Saved state: the row's setting (magic "FSR1", version 2, id).
+    bool serialize(OutputArchive& out) const override { return FabricSpringRowSettings{id_}.serialize(out); }
     bool deserialize(InputArchive& in) override {
-        auto u32=[&](std::uint32_t& v){return in.read(&v,sizeof(v));};
-        auto u64=[&](std::uint64_t& v){return in.read(&v,sizeof(v));};
-        auto str=[&](std::string& v,std::uint32_t limit){
-            std::uint32_t n=0;
-            if(!u32(n)||n>limit)return false;
-            v.resize(n);
-            return n==0||in.read(v.data(),n);
-        };
-        auto vec=[&](auto& v,std::uint64_t limit){
-            std::uint64_t n=0;
-            if(!u64(n)||n>limit)return false;
-            v.resize(static_cast<std::size_t>(n));
-            for(auto& x:v){
-                std::uint64_t raw=0;
-                using Element=std::decay_t<decltype(x)>;
-                if(!u64(raw)||raw>std::numeric_limits<Element>::max())return false;
-                x=static_cast<Element>(raw);
-            }
-            return true;
-        };
-        (void)vec;
-        std::uint32_t magic = 0, version = 0;
-        std::string id, pipeline;
-        std::uint64_t gpu = 0, card = 0, base = 0;
-        if (!u32(magic) || !u32(version) || magic != kRowSettingsMagic || version != kRowSettingsVersion || !str(id, 4096) || !str(pipeline, 4096) ||
-            !u64(gpu) || gpu > 1 || !u64(card) || !u64(base)) return false;
-        configure(std::move(id), std::move(pipeline), gpu != 0, card, base);
+        std::uint32_t magic = 0, version = 0, size = 0;
+        if (!in.read(&magic, sizeof(magic)) || !in.read(&version, sizeof(version)) || magic != kRowSettingsMagic ||
+            version != kRowSettingsVersion || !in.read(&size, sizeof(size)) || size > 4096) return false;
+        std::string id(size, '\0');
+        if (size && !in.read(id.data(), size)) return false;
+        id_ = std::move(id);
         return true;
     }
     ~FabricSpringRow() override { shutdown(); }
-    const char* id_cstr() const noexcept override { return id_.c_str(); }
-    const char* name_cstr() const noexcept override { return "Batched spring sheets and ropes (state library)"; }
+    const char* id_cstr() const noexcept override { return id_.empty() ? "fabric_spring_state" : id_.c_str(); }
+    const char* name_cstr() const noexcept override { return "Batched spring sheets and ropes"; }
     ToolCaps caps() const override { return ToolCaps::None; }
-    int32_t port_count() const override { return 2; }
-    ToolPortSpec port_spec(int32_t i) const override {
-        if (i == 0) return {ToolPortKind::Argument, 1};
-        if (i == 1) return {ToolPortKind::Return, 1};
+    int32_t row_port_count() const override { return 2; }
+    ToolRowPort row_port(int32_t pin) const override {
+        if (pin == 0) return {ToolPortKind::Argument, 0.f, .5f, "command", sizeof(std::uint64_t)};
+        if (pin == 1) return {ToolPortKind::Return, 1.f, .5f, "answer", sizeof(std::uint64_t)};
         return {};
     }
     void initialize(const ToolInitContext& ctx) override {
@@ -139,9 +154,6 @@ public:
             FileInputArchive in(ctx.serialized_path);
             if (in.ok()) deserialize(in);
         }
-        if (registry_) pipeline_ = registry_->create(pipeline_id_);
-        if (pipeline_) pipeline_->initialize({});
-        std::fprintf(stderr, "[spring] state library, backend=%s\n", gpu_ ? "vulkan" : "llvm");
         if (platform::network_start()) {
             winsock_ = true;
             const char* host = std::getenv("NODUS_FABRIC_UDP_HOST");
@@ -161,102 +173,67 @@ public:
         }
     }
     void shutdown() override {
-        if (pipeline_) { pipeline_->shutdown(); pipeline_.reset(); }
         if (socket_ != platform::kInvalidSocket) { platform::close_socket(socket_); socket_ = platform::kInvalidSocket; }
         if (winsock_) { platform::network_stop(); winsock_ = false; }
-        ready_ = false;
     }
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
+
+    // One pass of the table's loop. Idle: take a command if one waits and the answer has room, or end the loop (done).
+    // Mid tick: the law has just run over the columns prepare left; check it, take the next substep or commit and answer.
     void execute_stack(ToolStackContext& context) override {
         context.succeeded = false;
-        if (!context.stack.raw || !pipeline_ || !library_) return;
-        auto& stack = *context.stack.raw;
-        nodus::tensors::AbstractTensorHandle input{};
-        if (!raw_stack_pop_abstract_tensor(stack, input)) return;
-        auto restore = [&] { raw_stack_push_abstract_tensor(stack, input); };
-        NodusTensorDesc description{};
-        if (nodus_tensor_describe(input.id, &description) != NODUS_OK || description.dtype != NODUS_DTYPE_F64) { restore(); return; }
-        std::uint64_t shape[3] = {kFabricNetworks, kFabricNodes, kFabricAxes};
-        auto output = nodus::tensors::AbstractTensorHandle{nodus_tensor_create(NODUS_DTYPE_F64, 3, shape)};
-        if (!output.id) { restore(); return; }
-        bool okay = false, publish_frame = true;
-        const bool config = description.rank == 3 && description.shape[0] == kFabricNetworks && description.shape[1] == kFabricNodes &&
-                            description.shape[2] == kFabricFields;
-        if (config) okay = configure(input.id, output.id);
-        else if (description.rank == 0 && ready_) { publish_frame = !frozen_; okay = advance(input.id, output.id); }
-        else if (description.rank == 2 && description.shape[0] == 6 && description.shape[1] == std::uint64_t(kFabricBatch) && ready_) {
-            publish_frame = !frozen_; okay = rails(input.id, output.id);
+        Card card;
+        if (!context.object || !context.row_ports || !card.bind(*context.object)) return;
+        const auto& port = *context.row_ports;
+        *card.ask = 0;
+        if (*card.phase == kIdle) {
+            *card.done = 1;
+            std::uint64_t handle = 0;
+            std::size_t used = 0;
+            context.succeeded = true;
+            if (!port.can_publish(port.host, 1, 1) || !port.consume(port.host, 0, &handle, sizeof(handle), &used) ||
+                used != sizeof(handle) || !handle) return;
+            *card.done = 0;
+            // The command stays the sender's: it destroys it with the answer's arrival.
+            if (!command(card, port, handle)) { *card.done = 1; *card.phase = kIdle; }
+            return;
         }
-        else if (description.rank == 1 && description.shape[0] == 2 && ready_) okay = control(input.id, output.id);
-        else if (description.rank == 1 && description.shape[0] == 6 && ready_) { publish_frame = false; okay = table_contact(input.id, output.id); }
-        if (!okay || !raw_stack_push_abstract_tensor(stack, output)) { nodus_tensor_destroy(output.id); restore(); return; }
+        // The law has run: its outputs are the substep's result.
         context.succeeded = true;
-        if (publish_frame) publish();
+        *card.done = 0;
+        if (!feedback(card)) {
+            std::fprintf(stderr, "[spring] a substep left the law's outputs not finite; tick refused, state kept\n");
+            *card.phase = kIdle; *card.done = 1;
+            return;
+        }
+        --*card.steps_left;
+        advance(card, port);
     }
 
 private:
-    // The library row's own Card and Put requests, the same the shader and T4 rows' callers make.
-    bool library_request(std::uint64_t op, std::uint64_t address, std::uint64_t payload) {
-        std::array<std::uint64_t, 12> q{}; q[0] = op; q[1] = card_; q[2] = 1907; q[3] = address;
-        if (op == 1) {
-            q[4] = 64ull << 20;
-            if (gpu_)
-                for (std::size_t device = 0; device < std::min<std::size_t>(3, library_->device_count()); ++device)
-                    q[5 + device] = 64ull << 20;
-        }
-        const std::uint64_t shape12[1] = {12}, shape1[1] = {1};
-        const auto command = nodus_tensor_create(NODUS_DTYPE_U64, 1, shape12);
-        const bool own = !payload; if (own) payload = nodus_tensor_create(NODUS_DTYPE_U64, 1, shape1);
-        if (!command || !payload) return false;
-        nodus_tensor_write(command, 0, q.data(), sizeof(q));
-        RawStackFrame frame{}; bool ok = false;
-        if (raw_stack_init_frame(frame, 4096)) {
-            raw_stack_push_abstract_tensor(frame, {command}); raw_stack_push_abstract_tensor(frame, {payload});
-            ToolStackContext c{}; c.stack.raw = &frame; library_->execute_stack(c);
-            nodus::tensors::AbstractTensorHandle r{};
-            if (c.succeeded && raw_stack_pop_abstract_tensor(frame, r)) {
-                std::uint64_t status = 1; nodus_tensor_read(r.id, 0, &status, sizeof(status)); ok = status == 0; nodus_tensor_destroy(r.id);
-            }
-            raw_stack_free_mask(frame); if (frame.backend) gp_mem_backend_release(frame.backend);
-        }
-        nodus_tensor_destroy(command); if (own) nodus_tensor_destroy(payload);
-        return ok;
+    // ---- commands ---------------------------------------------------------------------------------------------------
+    bool command(Card& card, const ToolRowPortAccess& port, std::uint64_t input) {
+        NodusTensorDesc description{};
+        if (nodus_tensor_describe(input, &description) != NODUS_OK || description.dtype != NODUS_DTYPE_F64) return false;
+        *card.publish = 1;
+        const bool config = description.rank == 3 && description.shape[0] == kFabricNetworks && description.shape[1] == kFabricNodes &&
+                            description.shape[2] == kFabricFields;
+        bool answer = false;   // the command is answered now (every command but a tick that runs the law)
+        if (config) { if (!configure(card, input)) return false; answer = true; }
+        else if (!*card.ready) return false;
+        else if (description.rank == 0) return begin_tick(card, port, input);
+        else if (description.rank == 2 && description.shape[0] == 6 && description.shape[1] == std::uint64_t(kFabricBatch))
+            return rails(card, port, input);
+        else if (description.rank == 1 && description.shape[0] == 2) { if (!control(card, input)) return false; answer = true; }
+        else if (description.rank == 1 && description.shape[0] == 6) {
+            if (!table_contact(card, input)) return false;
+            *card.publish = 0; answer = true;
+        } else return false;
+        if (answer) reply(card, port);
+        return true;
     }
-    // An address is added once (the library refuses a second Put with StateConflict); later values are written
-    // through a writable CPU loan, as the library's own rows do.
-    bool put(std::uint64_t address, int32_t dtype, const void* data, std::uint64_t count, std::size_t element) {
-        if (present_) {
-            auto loan = library_->borrow_cpu(card_, base_ + address, true);
-            if (!loan || loan.bytes() < count * element) return false;
-            std::memcpy(loan.data(), data, count * element);
-            return true;
-        }
-        const std::uint64_t shape[1] = {count};
-        const auto t = nodus_tensor_create(dtype, 1, shape);
-        if (!t) return false;
-        const bool ok = nodus_tensor_write(t, 0, data, count * element) == int64_t(count * element) && library_request(2, base_ + address, t);
-        nodus_tensor_destroy(t);
-        return ok;
-    }
-    bool put_contact() {
-        const double c[8] = {floor_enabled_ ? 1.0 : 0.0, floor_y_, tabletop_enabled_ ? 1.0 : 0.0, tabletop_y_,
-                             table_min_x_, table_max_x_, table_min_z_, table_max_z_};
-        return put(kContact, NODUS_DTYPE_F64, c, 8, sizeof(double));
-    }
-    std::vector<double> read(std::uint64_t address) {
-        auto loan = library_->borrow_cpu(card_, base_ + address, false);
-        if (!loan || loan.bytes() < std::size_t(kFabricBatch) * sizeof(double)) return {};
-        const auto* p = static_cast<const double*>(loan.data());
-        return {p, p + kFabricBatch};
-    }
-    bool write_committed_positions(std::uint64_t output) {
-        auto p = read(kCommittedP);
-        return p.size() == std::size_t(kFabricBatch) &&
-               nodus_tensor_write(output, 0, p.data(), kFabricBatch * sizeof(double)) == kFabricBatch * int64_t(sizeof(double));
-    }
-
-    bool configure(std::uint64_t input, std::uint64_t output) {
+    bool configure(Card& card, std::uint64_t input) {
         std::vector<double> source(std::size_t(kFabricNodeSlots) * kFabricFields);
         if (nodus_tensor_read(input, 0, source.data(), source.size() * sizeof(double)) != int64_t(source.size() * sizeof(double))) return false;
         double limit = 1e9;
@@ -290,156 +267,154 @@ private:
             }
             if (row[6] && !row[7] && degree && row[12] && row[11]) limit = std::min(limit, 1 / std::sqrt(2.0 * degree * row[12] * row[11]));
         }
-        std::array<std::vector<double>, 26> columns{};
-        for (auto& c : columns) c.assign(kFabricBatch, 0.0);
-        std::vector<std::uint32_t> neighbors(std::size_t(kFabricNodeSlots) * 4);
+        // Validated whole: the columns are rewritten, none before.
+        for (std::size_t i = 0; i < 26; ++i) std::fill(card.col[i], card.col[i] + kFabricBatch, 0.0);
         for (int node = 0; node < kFabricNodeSlots; node++) {
             const double* row = source.data() + node * kFabricFields;
             const int net = node / kFabricNodes;
-            for (int edge = 0; edge < 4; edge++) neighbors[node * 4 + edge] = std::uint32_t(net * kFabricNodes + (row[33 + edge] ? int(row[17 + edge]) : 0));
+            for (int edge = 0; edge < 4; edge++) card.neighbor_table[node * 4 + edge] = std::uint32_t(net * kFabricNodes + (row[33 + edge] ? int(row[17 + edge]) : 0));
             for (int axis = 0; axis < kFabricAxes; axis++) {
                 const int lane = node * kFabricAxes + axis;
-                columns[17][lane] = row[axis]; columns[23][lane] = row[3 + axis];
-                columns[0][lane] = row[8 + axis]; columns[3][lane] = row[13];
-                columns[9][lane] = row[14 + axis]; columns[10][lane] = row[11];
-                columns[15][lane] = row[6]; columns[16][lane] = (row[7] == 2 ? (axis == 0 ? 0 : 1) : row[7]);
-                columns[22][lane] = row[12];
-                for (int edge = 0; edge < 4; edge++) { columns[5 + edge][lane] = row[33 + edge]; columns[18 + edge][lane] = row[21 + edge * 3 + axis]; }
+                card.col[17][lane] = row[axis]; card.col[23][lane] = row[3 + axis];
+                card.col[0][lane] = row[8 + axis]; card.col[3][lane] = row[13];
+                card.col[9][lane] = row[14 + axis]; card.col[10][lane] = row[11];
+                card.col[15][lane] = row[6]; card.col[16][lane] = (row[7] == 2 ? (axis == 0 ? 0 : 1) : row[7]);
+                card.col[22][lane] = row[12];
+                for (int edge = 0; edge < 4; edge++) { card.col[5 + edge][lane] = row[33 + edge]; card.col[18 + edge][lane] = row[21 + edge * 3 + axis]; }
             }
         }
-        // The card is the one given at registration: created here if it is new, used as it is if its owner made it
-        // already (the library answers Invalid for an existing card; a card that does not exist fails the Puts below).
-        if (!carded_) { library_request(1, 0, 0); carded_ = true; }
-        for (std::uint64_t i = 0; i < 26; i++) if (!put(i, NODUS_DTYPE_F64, columns[i].data(), kFabricBatch, sizeof(double))) return false;
-        const std::uint32_t count = std::uint32_t(kFabricBatch); const double zero = 0.0;
-        floor_enabled_ = tabletop_enabled_ = false;
-        if (!put(26, NODUS_DTYPE_U32, &count, 1, sizeof(count)) || !put(kNeighbors, NODUS_DTYPE_U32, neighbors.data(), neighbors.size(), sizeof(std::uint32_t)) ||
-            !put_contact() || !put(kDt, NODUS_DTYPE_F64, &zero, 1, sizeof(double)) ||
-            !put(kCommittedP, NODUS_DTYPE_F64, columns[17].data(), kFabricBatch, sizeof(double)) ||
-            !put(kCommittedV, NODUS_DTYPE_F64, columns[23].data(), kFabricBatch, sizeof(double))) return false;
-        present_ = true;
-        occupied_ = columns[15];
-        if (nodus_tensor_write(output, 0, columns[17].data(), kFabricBatch * sizeof(double)) != kFabricBatch * int64_t(sizeof(double))) return false;
-        max_dt_ = limit; fabric_ids_ = fabric_ids; frozen_ = false; ready_ = true;
+        std::fill(card.contact, card.contact + 8, 0.0);
+        *card.slice_dt = 0.0;
+        std::memcpy(card.committed_p, card.col[17], kFabricBatch * sizeof(double));
+        std::memcpy(card.committed_v, card.col[23], kFabricBatch * sizeof(double));
+        for (int net = 0; net < kFabricNetworks; net++) card.fabric_ids[net] = fabric_ids[net];
+        *card.max_dt = limit; *card.frozen = 0; *card.ready = 1;
+        if (*card.substeps < 1) *card.substeps = 1;
         return true;
     }
-    // A tick with its rails: row 0 holds dt in its first element; rows 1..5 the anchor (binding 0) and the four rest
-    // offsets (18..21), one value per node axis, NaN where the column keeps its value. The rails are written to the
-    // card's own columns, then the tick runs as a rank-0 dt command does.
-    bool rails(std::uint64_t input, std::uint64_t output) {
+    // A tick with its rails: row 0 holds dt in its first element; rows 1..5 the anchor (column 0) and the four rest
+    // offsets (18..21), one value per node axis, NaN where the column keeps its value.
+    bool rails(Card& card, const ToolRowPortAccess& port, std::uint64_t input) {
         std::vector<double> all(std::size_t(6) * kFabricBatch);
         const auto bytes = int64_t(all.size() * sizeof(double));
         if (nodus_tensor_read(input, 0, all.data(), bytes) != bytes) return false;
-        constexpr std::uint64_t bindings[5] = {0, 18, 19, 20, 21};
+        constexpr int bindings[5] = {0, 18, 19, 20, 21};
         for (int row = 0; row < 5; ++row) {
-            auto column = read(bindings[row]);
-            if (column.size() != std::size_t(kFabricBatch)) return false;
             const double* given = all.data() + std::size_t(row + 1) * kFabricBatch;
-            for (int i = 0; i < kFabricBatch; ++i) if (!std::isnan(given[i])) column[std::size_t(i)] = given[i];
-            if (!put(bindings[row], NODUS_DTYPE_F64, column.data(), kFabricBatch, sizeof(double))) return false;
+            double* column = card.col[bindings[row]];
+            for (int i = 0; i < kFabricBatch; ++i) if (!std::isnan(given[i])) column[i] = given[i];
         }
-        const std::uint64_t one[1] = {1};
-        nodus::tensors::AbstractTensorHandle dt{nodus_tensor_create(NODUS_DTYPE_F64, 0, one)};
-        if (!dt.id || nodus_tensor_write(dt.id, 0, all.data(), sizeof(double)) != int64_t(sizeof(double))) {
-            if (dt.id) nodus_tensor_destroy(dt.id);
-            return false;
-        }
-        const bool okay = advance(dt.id, output);
-        nodus_tensor_destroy(dt.id);
-        return okay;
+        return start_tick(card, port, all[0]);
     }
-    bool advance(std::uint64_t input, std::uint64_t output) {
+    bool begin_tick(Card& card, const ToolRowPortAccess& port, std::uint64_t input) {
         double dt = 0;
-        int selected = substeps_;
-        if (gpu_ && target_ms_ > 0) {
-            selected = 1;
-            if (step_samples_) {
-                double total = 0; for (int i = 0; i < step_samples_; i++) total += recent_step_ms_[i];
-                const double average = total / step_samples_;
-                if (average > 0) selected = std::clamp(int(target_ms_ / average), 1, substeps_);
-            }
-        }
-        if (nodus_tensor_read(input, 0, &dt, sizeof(dt)) != sizeof(dt) || !std::isfinite(dt) || dt <= 0 || dt / double(selected) > max_dt_) return false;
-        if (frozen_) return write_committed_positions(output);
-        const double slice_dt = dt / double(selected);
-        if (!put(kDt, NODUS_DTYPE_F64, &slice_dt, 1, sizeof(double))) return false;
-        // One schedule per tick: begin, (prepare, law, feedback) per substep, commit. Components: 0 begin, 1 prepare,
-        // 2 law, 3 feedback, 4 commit (the pipeline registered for this row's backend).
-        std::vector<std::array<std::uint64_t, 7>> rows;
-        auto add = [&](std::uint64_t component, std::uint64_t api, std::uint64_t program) {
-            rows.push_back({component, api, program, card_, base_, std::uint64_t(kFabricBatch), ++generation_});
-        };
-        const std::uint64_t cpu = std::uint64_t(TensorStateLibraryTool::ExecutionApi::Cpu);
-        const std::uint64_t law_api = gpu_ ? std::uint64_t(TensorStateLibraryTool::ExecutionApi::Vulkan) : cpu;
-        add(0, cpu, kStageProgram);
-        for (int step = 0; step < selected; step++) { add(1, cpu, kStageProgram); add(2, law_api, kLawProgram); add(3, cpu, kStageProgram); }
-        add(4, cpu, kStageProgram);
-        const std::uint64_t shape[2] = {rows.size(), 7};
-        const auto schedule = nodus_tensor_create(NODUS_DTYPE_U64, 2, shape);
-        if (!schedule) return false;
-        nodus_tensor_write(schedule, 0, rows.data(), rows.size() * sizeof(rows[0]));
-        RawStackFrame frame{}; bool ok = false;
-        std::vector<std::array<std::uint64_t, 9>> receipts(rows.size() + 1);
-        if (raw_stack_init_frame(frame, 4096)) {
-            raw_stack_push_abstract_tensor(frame, {schedule});
-            ToolStackContext c{}; c.stack.raw = &frame; pipeline_->execute_stack(c);
-            nodus::tensors::AbstractTensorHandle r{};
-            if (c.succeeded && raw_stack_pop_abstract_tensor(frame, r)) {
-                nodus_tensor_read(r.id, 0, receipts.data(), receipts.size() * sizeof(receipts[0]));
-                ok = receipts[0][0] == 0 && receipts[0][3] == rows.size();
-                nodus_tensor_destroy(r.id);
-            }
-            raw_stack_free_mask(frame); if (frame.backend) gp_mem_backend_release(frame.backend);
-        }
-        nodus_tensor_destroy(schedule);
-        if (!ok) { std::fprintf(stderr, "[spring] tick refused by the state-library schedule; state kept\n"); return false; }
-        for (std::size_t i = 0; i < rows.size(); i++) if (rows[i][0] == 2) {     // the law's own elapsed time per substep
-            recent_step_ms_[step_window_next_] = double(receipts[i + 1][3]) / 1e6;
-            step_window_next_ = (step_window_next_ + 1) % int(recent_step_ms_.size());
-            step_samples_ = std::min(step_samples_ + 1, int(recent_step_ms_.size()));
-        }
-        last_law_ns_ = 0; for (std::size_t i = 0; i < rows.size(); i++) if (rows[i][0] == 2) last_law_ns_ += receipts[i + 1][3];
-        return write_committed_positions(output);
+        if (nodus_tensor_read(input, 0, &dt, sizeof(dt)) != sizeof(dt)) return false;
+        return start_tick(card, port, dt);
     }
-    bool control(std::uint64_t input, std::uint64_t output) {
+    // One schedule per tick: begin, (prepare, law, feedback) per substep, commit; the law is the table's own row.
+    bool start_tick(Card& card, const ToolRowPortAccess& port, double dt) {
+        const std::int64_t selected = std::max<std::int64_t>(1, *card.substeps);
+        if (!std::isfinite(dt) || dt <= 0 || dt / double(selected) > *card.max_dt) return false;
+        if (*card.frozen) { *card.publish = 0; reply(card, port); return true; }
+        *card.tick_dt = dt;
+        *card.slice_dt = dt / double(selected);
+        std::memcpy(card.position(), card.committed_p, kFabricBatch * sizeof(double));    // begin
+        std::memcpy(card.velocity(), card.committed_v, kFabricBatch * sizeof(double));
+        *card.steps_left = selected;
+        advance(card, port);
+        return true;
+    }
+    bool control(Card& card, std::uint64_t input) {
         double command[2]{};
         if (nodus_tensor_read(input, 0, command, sizeof(command)) != sizeof(command)) return false;
         if (command[0] == 3) {
             if (!std::isfinite(command[1]) || command[1] < 1 || command[1] > 128 || command[1] != std::floor(command[1])) return false;
-            if (!write_committed_positions(output)) return false;
-            substeps_ = int(command[1]); return true;
+            *card.substeps = std::int64_t(command[1]); return true;
         }
-        if (command[0] == 4) {
-            if (!std::isfinite(command[1]) || command[1] < 0 || command[1] > 8) return false;
-            if (!write_committed_positions(output)) return false;
-            target_ms_ = command[1]; step_samples_ = 0; step_window_next_ = 0; return true;
-        }
+        if (command[0] == 4) return std::isfinite(command[1]) && command[1] >= 0 && command[1] <= 8;   // the CPU law has no adaptive target
         if (command[0] == 5) {
             if (!std::isfinite(command[1])) return false;
-            if (!write_committed_positions(output)) return false;
-            floor_y_ = command[1]; floor_enabled_ = true; return put_contact();
+            card.contact[1] = command[1]; card.contact[0] = 1.0; return true;
         }
         if (command[0] != 1 || (command[1] != 0 && command[1] != 1)) return false;
-        if (!write_committed_positions(output)) return false;
-        frozen_ = command[1] == 1; return true;
+        *card.frozen = command[1] == 1 ? 1 : 0;
+        return true;
     }
-    bool table_contact(std::uint64_t input, std::uint64_t output) {
+    bool table_contact(Card& card, std::uint64_t input) {
         double command[6]{};
         if (nodus_tensor_read(input, 0, command, sizeof(command)) != sizeof(command) || command[0] != 2 ||
             !std::all_of(command + 1, command + 6, [](double x) { return std::isfinite(x); }) || !(command[2] < command[3]) || !(command[4] < command[5])) return false;
-        if (!write_committed_positions(output)) return false;
-        tabletop_y_ = command[1]; table_min_x_ = command[2]; table_max_x_ = command[3]; table_min_z_ = command[4]; table_max_z_ = command[5];
-        tabletop_enabled_ = true;
-        return put_contact();
+        card.contact[2] = 1.0; card.contact[3] = command[1]; card.contact[4] = command[2]; card.contact[5] = command[3];
+        card.contact[6] = command[4]; card.contact[7] = command[5];
+        return true;
     }
-    void publish() {
-        if (socket_ == platform::kInvalidSocket || !destination_bytes_ || !ready_) return;
-        const auto positions = read(kCommittedP);
-        if (positions.size() != std::size_t(kFabricBatch)) return;
+
+    // ---- the tick's stages ------------------------------------------------------------------------------------------
+    // The next substep: prepare and ask for the law, or, with none left, commit and answer.
+    void advance(Card& card, const ToolRowPortAccess& port) {
+        if (*card.steps_left > 0) {
+            prepare(card);
+            *card.ask = 1; *card.done = 0; *card.phase = kAwaitLaw;
+            return;
+        }
+        std::memcpy(card.committed_p, card.position(), kFabricBatch * sizeof(double));     // commit
+        std::memcpy(card.committed_v, card.velocity(), kFabricBatch * sizeof(double));
+        *card.phase = kIdle; *card.done = 1;
+        reply(card, port);
+    }
+    void prepare(Card& card) {
+        const double* contact = card.contact;
+        const double* position = card.position();
+        double *enabled = card.enabled(), *height = card.height();
+        const bool floor_on = contact[0] != 0, table_on = contact[2] != 0;
+        std::fill(card.dt_column(), card.dt_column() + kFabricBatch, *card.slice_dt);
+        std::fill(enabled, enabled + kFabricBatch, 0.0);
+        std::fill(height, height + kFabricBatch, 0.0);
+        if (floor_on || table_on) for (int node = 0; node < kFabricNodeSlots; node++) {
+            const int lane = node * kFabricAxes;
+            if (floor_on) { enabled[lane + 1] = 1; height[lane + 1] = contact[1]; }
+            if (table_on && position[lane] >= contact[4] && position[lane] <= contact[5] &&
+                position[lane + 2] >= contact[6] && position[lane + 2] <= contact[7]) { enabled[lane + 1] = 1; height[lane + 1] = contact[3]; }
+        }
+        for (int node = 0; node < kFabricNodeSlots; node++) for (int e = 0; e < 4; e++) {
+            const int other = int(card.neighbor_table[node * 4 + e]);
+            const double* mask = card.col[5 + e];
+            double* neighbor = card.col[11 + e];
+            for (int axis = 0; axis < kFabricAxes; axis++)
+                neighbor[node * kFabricAxes + axis] = mask[node * kFabricAxes + axis] ? position[other * kFabricAxes + axis] : 0;
+        }
+        // A law that did not run leaves these as they are: not finite, which the feedback refuses.
+        std::fill(card.next_position(), card.next_position() + kFabricBatch, std::numeric_limits<double>::quiet_NaN());
+        std::fill(card.next_velocity(), card.next_velocity() + kFabricBatch, std::numeric_limits<double>::quiet_NaN());
+    }
+    bool feedback(Card& card) {
+        const double *np = card.next_position(), *nv = card.next_velocity();
+        for (int i = 0; i < kFabricBatch; i++) if (!std::isfinite(np[i]) || !std::isfinite(nv[i])) return false;
+        std::memcpy(card.position(), np, kFabricBatch * sizeof(double));
+        std::memcpy(card.velocity(), nv, kFabricBatch * sizeof(double));
+        return true;
+    }
+
+    // ---- the answer: the committed positions, F64 [8,256,3], on port 1; then the frame on the wire ------------------------
+    void reply(Card& card, const ToolRowPortAccess& port) {
+        std::uint64_t shape[3] = {kFabricNetworks, kFabricNodes, kFabricAxes};
+        const auto output = nodus_tensor_create(NODUS_DTYPE_F64, 3, shape);
+        if (!output) return;
+        if (nodus_tensor_write(output, 0, card.committed_p, kFabricBatch * sizeof(double)) != kFabricBatch * int64_t(sizeof(double)) ||
+            !port.publish(port.host, 1, &output, sizeof(output))) {
+            nodus_tensor_destroy(output);
+            return;
+        }
+        if (*card.publish) publish(card);
+    }
+    void publish(Card& card) {
+        if (socket_ == platform::kInvalidSocket || !destination_bytes_) return;
+        const double* positions = card.committed_p;
+        const double* occupied = card.occupied();
         // NFAB v1 little-endian: 32-byte header, then up to 48 (node id, xyz) pairs.
-        ++frame_;
+        const std::uint64_t frame = ++*card.frame;
         for (int net = 0; net < kFabricNetworks; net++) {
-            int active = 0; for (int node = 0; node < kFabricNodes; node++) if (occupied_[(net * kFabricNodes + node) * kFabricAxes]) active++;
+            int active = 0; for (int node = 0; node < kFabricNodes; node++) if (occupied[(net * kFabricNodes + node) * kFabricAxes]) active++;
             if (!active) continue;
             const std::uint16_t chunks = std::uint16_t((active + 47) / 48);
             int emitted = 0, chunk = 0;
@@ -447,14 +422,14 @@ private:
                 std::array<std::uint8_t, 800> packet{}; std::size_t size = 0;
                 auto append = [&](const void* data, std::size_t bytes) { std::memcpy(packet.data() + size, data, bytes); size += bytes; };
                 const std::uint32_t magic = 0x4241464e; const std::uint16_t version = 1, header = 32;
-                const std::uint16_t part = std::uint16_t(chunk++), reserved = frozen_ ? 1 : 0;
-                append(&magic, 4); append(&version, 2); append(&header, 2); append(&frame_, 8);
-                append(&fabric_ids_[net], 8); append(&part, 2); append(&chunks, 2);
+                const std::uint16_t part = std::uint16_t(chunk++), reserved = *card.frozen ? 1 : 0;
+                append(&magic, 4); append(&version, 2); append(&header, 2); append(&frame, 8);
+                append(&card.fabric_ids[net], 8); append(&part, 2); append(&chunks, 2);
                 const std::size_t count_offset = size; append(&reserved, 2); append(&reserved, 2);
                 std::uint16_t count = 0; int skip = emitted;
                 for (int node = 0; node < kFabricNodes && count < 48; node++) {
                     const int lane = (net * kFabricNodes + node) * kFabricAxes;
-                    if (!occupied_[lane]) continue;
+                    if (!occupied[lane]) continue;
                     if (skip > 0) { --skip; continue; }
                     const std::uint32_t id = std::uint32_t(node);
                     const float vector[3] = {float(positions[lane]), float(positions[lane + 1]), float(positions[lane + 2])};
@@ -467,21 +442,11 @@ private:
         }
     }
 
-    TensorStateLibraryTool* library_ = nullptr;
-    ToolRegistry* registry_ = nullptr;
-    std::string id_, pipeline_id_;
-    bool gpu_ = false;
-    std::uint64_t card_ = 0, base_ = 0, generation_ = 0, last_law_ns_ = 0;
-    std::unique_ptr<ITool, std::function<void(ITool*)>> pipeline_;
-    bool carded_ = false, present_ = false, ready_ = false, frozen_ = false;
-    double max_dt_ = 0; int substeps_ = 1;
-    double target_ms_ = 0; std::array<double, 8> recent_step_ms_{}; int step_samples_ = 0, step_window_next_ = 0;
-    std::vector<double> occupied_;
-    std::array<std::uint64_t, kFabricNetworks> fabric_ids_{}; std::uint64_t frame_ = 0;
-    bool winsock_ = false; platform::socket_handle socket_ = platform::kInvalidSocket;
-    bool tabletop_enabled_ = false, floor_enabled_ = false; double floor_y_ = 0;
-    double tabletop_y_ = 0, table_min_x_ = 0, table_max_x_ = 0, table_min_z_ = 0, table_max_z_ = 0;
-    sockaddr_storage destination_{}; int destination_bytes_ = 0;
+    std::string id_;
+    bool winsock_ = false;
+    platform::socket_handle socket_ = platform::kInvalidSocket;
+    sockaddr_storage destination_{};
+    int destination_bytes_ = 0;
 };
 
 }  // namespace

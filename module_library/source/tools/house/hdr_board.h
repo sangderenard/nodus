@@ -9,6 +9,7 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 struct ITool;
 
@@ -62,5 +63,24 @@ struct StillContactSettings {
         return true;
     }
 };
+
+// The HDR still capture's path (the still table, between its two contacts). One definition for the row that reads the
+// receipt, the house build that lays the table, and the host that declares the exec row.
+//  order contact -> still render row -> still save exec row -> receipt contact
+// The render is drawing: a still job of the Phong raster row (the catalogue row that owns the OpenGL context and serves
+// the PHONG_GL jobs), so it is a row of the graph, not a shell call. Saving the image to the user's disk is the one true
+// system call: the exec row below, declared by the host in NODUS_EXEC_ROWS (include/exec_row.h) and bridged by the shell.
+// The save row takes the rendered image's file bytes on its input and its program writes them to a new file in the host's
+// still folder; its output is the receipt, which ends with still_success_text only when the file was written.
+inline constexpr std::string_view still_success_text = "NODUS_STUDIO_STILL_COMPLETE";
+inline constexpr const char* still_render_row = "phong_raster";      // the catalogue row id of the Phong raster row
+inline constexpr const char* still_save_row = "exec.studio.still_save";
+// The declaration block for the save row, in the NODUS_EXEC_ROWS form: the program (tools/still_save) and the folder the
+// host keeps stills in. The program reads its input to the end, writes <folder>/studio-hdr-<stamp>.bmp and prints
+// still_success_text.
+inline std::string still_save_declaration(const std::string& program, const std::string& folder) {
+    return std::string("row ") + still_save_row + "\n  name Studio still save\n  program " + program + "\n  argument " + folder +
+           "\n  directory " + folder + "\n  most 1\n";
+}
 
 } // namespace studio::machines

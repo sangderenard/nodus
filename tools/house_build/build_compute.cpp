@@ -531,22 +531,28 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             port_in(R, "hdr_still_preview", t, pin(first, 10), bytes_fifo(sizeof(HdrStillPreview), 2));
             port_out(R, t, pin(first, 11), "hdr_still_events", bytes_fifo(sizeof(HdrStillEvent), 8));
             port_in(R, "hdr_capture", t, pin(first, 5), bytes_fifo(sizeof(std::uint64_t), 2));
-            // The still capture's own table: the order contact, then the receipt contact.
-            // The still render is the exec row the host declares for it (exec.studio.still, NODUS_EXEC_ROWS), between the
-            // two contacts: the order's tensor goes in, the receipt comes out. Where the host declares none the table keeps
-            // its two contacts and the still render has no row to run it (printed as a note).
+            // The still capture's own table: the order contact, the still render, the still save, the receipt contact
+            // (hdr_board.h). The render is the Phong raster row's still job (still_render_row), a row of the graph; the
+            // save is the one system call, the exec row the host declares (still_save_row, NODUS_EXEC_ROWS). A row the
+            // build cannot bind is left out and printed as a note; the table then holds the contacts and the rows that bind.
             Layout still;
             still.work.push_back(row_of("still_contact", StillContactSettings{0}));
-            const bool exec = tool_exists(h, "exec.studio.still");
-            if (exec) still.work.push_back({"exec.studio.still", {}});
+            const bool render = tool_exists(h, still_render_row);
+            const bool save = tool_exists(h, still_save_row);
+            if (render) still.work.push_back({still_render_row, {}});
+            if (save) still.work.push_back({still_save_row, {}});
             still.work.push_back(row_of("still_contact", StillContactSettings{1}));
+            const int receipt_at = int(still.work.size()) - 1;
             int still_first = 0;
             const int process = board(h, R, name + " Still capture", cls("StillCapture"), still, &still_first);
             edge(R, t, pin(first, 3), process, pin(still_first, 0), tensor_fifo(2));
-            edge(R, process, pin(still_first + (exec ? 2 : 1), 0), t, pin(first, 4), tensor_fifo(2));
-            if (!exec)
-                note(name + ": the still render (exec.studio.still) is not declared to this build (NODUS_EXEC_ROWS names no such "
-                            "row); its Still capture table holds the order and receipt contacts with no row between them");
+            edge(R, process, pin(still_first + receipt_at, 0), t, pin(first, 4), tensor_fifo(2));
+            if (!render)
+                note(name + ": the still render (" + still_render_row + ", the Phong raster row's still job) is not in this build; "
+                            "its Still capture table lays no render row");
+            if (!save)
+                note(name + ": the still save (" + still_save_row + ") is not declared to this build (NODUS_EXEC_ROWS names no "
+                            "such row; hdr_board.h still_save_declaration is its block); its Still capture table lays no save row");
             output_contact[name] = 0;
             input_count[name] = 0;
         } else if (tool == "nodus.studio.hdr.linear_monitor" || tool == "nodus.studio.hdr.hdr_monitor") {
