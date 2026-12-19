@@ -39,6 +39,7 @@ struct HouseBuild {
     std::filesystem::path package;          // the exported house's folder (its packaged files)
     std::filesystem::path library;          // where catalogue rows are built (module library root)
     std::multimap<std::string, std::string> lines;   // the scene file: key -> the rest of its line, in file order
+    std::vector<std::pair<std::string, std::string>> ordered;   // every scene line (key, rest) in file order
     NodusHeadlessGraph* top = nullptr;      // the map: the top of the tree
     NodusHeadlessGraph* house = nullptr;    // the House canvas, a canvas row in the top
     std::map<std::string, std::string> tool_ids;     // catalogue row name -> its loaded tool id
@@ -50,9 +51,11 @@ struct HouseBuild {
 
     // A table on a canvas: its label and identity `name`, under the stack contract (row ports). Throws when refused.
     int table(NodusHeadlessGraph* canvas, const std::string& name);
-    // A machine: a table holding a canvas row whose canvas is the machine's own. Returns that canvas.
+    // A machine: a table holding a canvas row whose canvas is the machine's own (empty, or `canvas_text`, a saved
+    // canvas). Returns that canvas. A machine already laid under this identity anywhere in the tree is that machine:
+    // every subsystem may ask for the machine it lays into, whoever laid it first.
     NodusHeadlessGraph* machine(NodusHeadlessGraph* parent, const std::string& name, int* out_table = nullptr,
-                                int* out_row = nullptr);
+                                int* out_row = nullptr, const std::string& canvas_text = {});
     // A catalogue row by name, appended to the table, its settings set when given. Returns its row index.
     int row(NodusHeadlessGraph* canvas, int table, const std::string& name, const Bytes& settings = {});
     // The table's class (nodus.table-class.v1 text): the fields its rows share.
@@ -79,8 +82,10 @@ void build_compute(HouseBuild&);        // map_compute_*, map_resident_*, video 
 void build_power(HouseBuild&);          // estate backbone (map_mv_*), house power, plant, generator, energy controller
 void build_outdoors(HouseBuild&);       // heavens, pond, ground, irrigation, terrain
 void build_timing(HouseBuild&);         // room, desk and render timing cards, socketed boards' cards
+void build_walk(HouseBuild&);            // Walk / Collide, its vertical law, the curtain cards
 void build_offices(HouseBuild&);        // blueprint, programmer, panel order, sheet motion, printers, REST, HAL, game I/O
 void build_objects(HouseBuild&);        // object classes and store, house map, inventory, occupants
+void build_outdoors_cards(HouseBuild&);  // the cables to the outdoor machines' cabled card sockets, once all is laid
 void build_cables(HouseBuild&);         // every map_cable / map_edge line, after everything is laid
 
 }  // namespace house_build

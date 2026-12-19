@@ -1,0 +1,484 @@
+// build_walk: see house_build.h. The walker (Walk / Collide) and the curtains' spring fabric cards, laid in the map
+// machine and the House canvas. What the old MapMachine::boot_walk, boot_curtain_cards and the property scene's walk
+// lines (Scene::Scene's physics, input, output, surface, box, door, hinge, cabinet_leaf, track, sample, poses,
+// minimum, maximum, camera, resident, controls, vane_pose, curtain, curtain_dial and curtain_override records) did each
+// time the shell started is laid here once.
+//
+// Declarations read: map_machine (the machine the walker is in), map_walk_board, map_place, map_surface, map_edge,
+// map_occupant (the local player's eye), map_resident_rack, map_walk_ai, map_joystick_reader, map_curtain_solver,
+// map_compute_*, and the scene's walk lines in file order (h.ordered).
+//
+//   <map machine> (canvas)
+//     <walk board>   power | loop | walk_collide | break(walk_done) | if walk_physics_ask | vertical law | end | end
+//   House (canvas)
+//     spring.network.curtain.<i> (canvas, one per curtain whose card socket is declared)
+//       Spring fabric card <i>   Input | fabric_spring_state | Output
+//       Spring fabric law <i>    cpu_fabric_dispatch (the curtain solver's product, the spring layout)
+//
+// BIOS: none. The walker's start (where it stands, which way it looks, the law's fixed inputs, its colliders' extents,
+// the dial curtains' levels) is derived by the row from its settings when they load (WalkCollideTool::start).
+//
+// Cables laid here: the walker's place (pin 12), door openings (13) and the hatch it is sent (11) with the pond ground
+// (pins 5, 6 and 12 of the ground), the heavens' heading (heavens_ephemeris_out pin 2) to the vane (pin 9), the
+// heavens' sunlight (heavens_ephemeris_out pin 1) to the house power (house_power_in pin 4), and each curtain's command
+// and answer cables between the walker (pins 22 + 2k, 23 + 2k) and its card's stack contacts. The cables that name the
+// walker's ports by name ("player control", "poses", the Resident's pins) are the house's (map_cable, build_offices).
+//
+// Run after build_machines and build_outdoors (and build_power), and BEFORE build_offices: build_offices lays a cable to
+// "player control" on this walker's table the moment it runs.
+#include "house_build.h"
+
+#include "cpu_fabric_dispatch_tool.h"
+#include "fabric_spring_state_tool.h"
+
+#include "house/walk_collide.h"
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <iomanip>
+#include <iterator>
+#include <map>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace house_build {
+namespace {
+
+using namespace studio;
+using nodus::gpu::CpuLawLayout;
+using nodus::gpu::CpuLawSettings;
+
+constexpr int port(int row, int pin = 0) { return GP_CANVAS_ROW_PORT_CONTACT_BASE + row * GP_CANVAS_ROW_PORT_STRIDE + pin; }
+
+Bytes always_on() { return latch_settings(3, 1.0, 0.0, 1); }
+
+// The fifo of a wire, as the old boot configured it.
+NodusHeadlessFifoConfig fifo(std::size_t bytes, int slots, int keep = 0) {
+    return {int32_t(bytes), slots, keep, -1, 2, 0, 0};
+}
+NodusHeadlessFifoConfig tensor_fifo(int slots, int keep = 0) {
+    return {8, slots, keep, nodus_headless_abstract_tensor_type_id(), 2, 16, 0};
+}
+
+void edge(NodusHeadlessGraph* canvas, int from, int from_contact, int to, int to_contact,
+          const NodusHeadlessFifoConfig& config, const std::string& what) {
+    const GP_CanvasEdgeDesc ends{from, from_contact, to, to_contact};
+    const auto e = nodus_headless_add_edge(canvas, &ends, 0);
+    if (e < 0 || !nodus_headless_configure_edge_fifo(canvas, e, &config)) throw std::runtime_error("Cannot wire " + what);
+}
+// A named port of the canvas's own boundary, wired to (in) or from (out) a table's contact.
+void boundary_in(NodusHeadlessGraph* canvas, const std::string& name, int table, int contact,
+                 const NodusHeadlessFifoConfig& config) {
+    const auto root = nodus_headless_canvas_root_module(canvas);
+    const auto p = nodus_headless_declare_canvas_port(canvas, name.c_str(), GP_CANVAS_PORT_IN, 1);
+    if (root < 0 || p < 0) throw std::runtime_error("Cannot expose the port " + name);
+    edge(canvas, root, p, table, contact, config, name);
+}
+void boundary_out(NodusHeadlessGraph* canvas, const std::string& name, int table, int contact,
+                  const NodusHeadlessFifoConfig& config) {
+    const auto root = nodus_headless_canvas_root_module(canvas);
+    const auto p = nodus_headless_declare_canvas_port(canvas, name.c_str(), GP_CANVAS_PORT_OUT, 1);
+    if (root < 0 || p < 0) throw std::runtime_error("Cannot expose the port " + name);
+    edge(canvas, table, contact, root, p, config, name);
+}
+
+// A table whose place (its identity) is already in the tree, or -1.
+int placed(HouseBuild& h, const std::string& identity) {
+    NodusHeadlessGraph* where = nullptr;
+    return nodus_headless_find_place(h.top, ("@" + identity).c_str(), &where);
+}
+
+std::vector<std::uint8_t> read_file(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("Cannot read " + path.string());
+    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+// A packaged file of exactly `count` values of T.
+template <class T> std::vector<T> read_values(const HouseBuild& h, const std::string& name, std::size_t count, const char* what) {
+    if (name.empty() || std::filesystem::path(name) != std::filesystem::path(name).filename())
+        throw std::runtime_error(std::string("Invalid ") + what + " product name");
+    const auto bytes = read_file(h.packaged(name));
+    if (bytes.size() != count * sizeof(T)) throw std::runtime_error(std::string("Incomplete ") + what + " product " + name);
+    std::vector<T> values(count);
+    std::memcpy(values.data(), bytes.data(), bytes.size());
+    return values;
+}
+
+// What the property scene's walk lines say, and the walker's column names for the vertical law.
+struct Scene {
+    WalkCollideSettings settings;
+    std::string dll, entry;
+    std::vector<std::string> input_names, output_names;   // in the law's buffer order
+    // The curtains' card sockets, per curtain; the curtain solver's product.
+    std::vector<std::size_t> driven;
+};
+
+Scene read_scene(const HouseBuild& h) {
+    Scene scene;
+    auto& state = scene.settings.world;
+    int track_rows = 0;
+    double fov{};
+    std::size_t last_instance_count{};
+    bool camera = false;
+    const auto vec = [](std::istream& row, Vec& v) { row >> v[0] >> v[1] >> v[2]; };
+    const auto more = [](std::istream& row) { return bool(row >> std::ws) && !row.eof(); };
+    for (const auto& [key, rest] : h.ordered) {
+        std::istringstream row(rest);
+        if (key == "physics") row >> std::quoted(scene.dll) >> std::quoted(scene.entry);
+        else if (key == "input") {
+            std::string name;
+            double value{};
+            row >> name >> value;
+            if (!row) throw std::runtime_error("Invalid vertical law input");
+            state.physics_in.emplace(name, state.inputs.size());
+            scene.input_names.push_back(name);
+            state.inputs.push_back(value);
+        } else if (key == "output") {
+            std::string name;
+            row >> name;
+            if (!row) throw std::runtime_error("Invalid vertical law output");
+            state.physics_out.emplace(name, state.outputs.size());
+            scene.output_names.push_back(name);
+            state.outputs.push_back(0);
+        } else if (key == "surface") {
+            Support surface{};
+            vec(row, surface.origin);
+            vec(row, surface.u);
+            vec(row, surface.v);
+            if (row && more(row)) row >> surface.pose;
+            surface.u = surface.u - surface.origin;
+            surface.v = surface.v - surface.origin;
+            if (row) state.surfaces.push_back(surface);
+        } else if (key == "box") {
+            Collider box{};
+            row >> box.pose >> box.surface;
+            vec(row, box.center);
+            vec(row, box.radius);
+            for (auto& axis : box.axes) vec(row, axis);
+            if (row && more(row)) row >> box.radius_scale >> box.walk_support;
+            if (row) state.colliders.push_back(box);   // its extent is fitted to its pose when the row loads
+        } else if (key == "door") {
+            Door door{};
+            row >> std::quoted(door.name);
+            vec(row, door.threshold);
+            row >> door.width >> door.initial >> door.open >> door.locked;
+            door.target = door.value = door.initial;
+            if (!row) throw std::runtime_error("Invalid door");
+            state.doors.push_back(door);
+        } else if (key == "vane_pose") {
+            row >> state.vane_pose;
+            vec(row, state.vane_pivot);
+            row >> state.vane_built_heading;
+            if (!row || state.vane_pose <= 0) throw std::runtime_error("Invalid weather vane pose");
+            state.vane_heading = state.vane_built_heading;
+        } else if (key == "hinge" && !state.doors.empty()) {
+            auto& door = state.doors.back();
+            row >> door.pose;
+            vec(row, door.axis);
+            vec(row, door.hinge);
+        } else if (key == "cabinet_leaf" && !state.doors.empty()) {
+            auto& door = state.doors.back();
+            vec(row, door.right);
+            vec(row, door.up);
+            vec(row, door.normal);
+            row >> door.cabinet_height;
+            if (!row || door.cabinet_height <= 0.) throw std::runtime_error("Invalid cabinet door surface");
+            row >> door.paper_service;
+        } else if (key == "track" && !state.doors.empty()) {
+            auto& door = state.doors.back();
+            row >> door.pose >> door.panels >> track_rows;
+            if (door.panels <= 0 || track_rows < 2) throw std::runtime_error("Invalid garage door track");
+        } else if (key == "sample" && !state.doors.empty() && track_rows > 0) {
+            auto& door = state.doors.back();
+            auto& sample = door.track.emplace_back(std::size_t(door.panels) + 1);
+            for (auto& hinge : sample) row >> hinge[0] >> hinge[1];
+            --track_rows;
+        } else if (key == "poses") {
+            int count{};
+            row >> count;
+            if (count < 1) throw std::runtime_error("Missing Studio pose table");
+            state.poses.assign(std::size_t(count), identity);
+        } else if (key == "minimum") vec(row, state.minimum);
+        else if (key == "maximum") vec(row, state.maximum);
+        else if (key == "camera") {
+            vec(row, scene.settings.eye);
+            vec(row, scene.settings.target);
+            row >> fov >> scene.settings.authored_eye;
+            camera = true;
+        } else if (key == "resident") row >> scene.settings.avatar_pose;
+        else if (key == "controls") row >> state.move_speed >> state.run_multiplier >> state.jump_speed >> state.sensitivity;
+        else if (key == "instance") {
+            std::size_t first{};
+            row >> first >> last_instance_count;
+        } else if (key == "curtain") {
+            auto& motion = state.curtains.emplace_back();
+            std::string name;
+            int sample{};
+            row >> std::quoted(name) >> motion.fps >> motion.open_frame >> motion.close_frame >> sample;
+            vec(row, motion.pull);
+            if (!row || !std::isfinite(motion.fps) || motion.fps <= 0. || motion.open_frame <= 0 ||
+                motion.close_frame <= motion.open_frame || (sample != 0 && sample != motion.open_frame) || !last_instance_count)
+                throw std::runtime_error("Invalid curtain pose track");
+            motion.frame = sample;
+            motion.target_open = sample == motion.open_frame;
+        } else if (key == "curtain_dial" && !state.curtains.empty()) {
+            auto& motion = state.curtains.back();
+            row >> std::quoted(motion.dial_owner);
+            for (double amount; row >> amount;) motion.amounts.push_back(amount);
+            if (row.eof()) row.clear();   // the open-ended amount list ends on end of line
+            if (motion.dial_owner.empty() || static_cast<int>(motion.amounts.size()) != motion.open_frame + 1 ||
+                !std::ranges::all_of(motion.amounts, [](double v) { return v >= 0. && v <= 1.; }))
+                throw std::runtime_error("Invalid divider dial track");
+        } else if (key == "curtain_override" && !state.curtains.empty()) {
+            auto& motion = state.curtains.back();
+            std::string config, rails, faces;
+            std::size_t socket{}, face_count{};
+            row >> socket >> std::quoted(config) >> std::quoted(rails) >> std::quoted(faces) >> face_count >>
+                motion.nodes_per_leaf;
+            if (!row || motion.nodes_per_leaf < 4 || motion.nodes_per_leaf > 256 || face_count * 6 != last_instance_count)
+                throw std::runtime_error("Invalid cloth card mount or topology");
+            motion.socket = socket;
+            motion.configuration = read_values<double>(h, config, std::size_t(nodus::gpu::kFabricNetworks) *
+                                                                       nodus::gpu::kFabricNodes * nodus::gpu::kFabricFields,
+                                                       "fabric");
+            motion.rails = read_values<double>(h, rails,
+                                               (std::size_t(motion.close_frame) + 1) * motion.nodes_per_leaf * 12, "fabric");
+            motion.faces = read_values<std::uint32_t>(h, faces, face_count * 3, "fabric");
+            if (*std::max_element(motion.faces.begin(), motion.faces.end()) >= motion.nodes_per_leaf * 2)
+                throw std::runtime_error("Invalid fabric face index");
+            scene.driven.push_back(state.curtains.size() - 1);
+        }
+        // every other scene line belongs to another machine
+    }
+    if (track_rows || state.poses.empty() || state.surfaces.empty() || !camera || !(fov > 0 && fov < 180) ||
+        !(state.move_speed > 0) || !(scene.settings.authored_eye > 0) || scene.dll.empty() || scene.entry.empty())
+        throw std::runtime_error("Incomplete walker declarations in the property scene");
+    for (const auto field : {"dt", "position_x", "position_y", "position_z", "velocity_y"})
+        if (!state.physics_in.contains(field)) throw std::runtime_error("The vertical law takes no " + std::string(field));
+    if (!state.physics_out.contains("position_y_next") || !state.physics_out.contains("velocity_y_next"))
+        throw std::runtime_error("The vertical law gives no next position or velocity");
+    const auto valid_pose = [&](int k) { return k >= 0 && std::size_t(k) < state.poses.size(); };
+    for (const auto& surface : state.surfaces)
+        if (!valid_pose(surface.pose)) throw std::runtime_error("Invalid garden support pose");
+    for (const auto& box : state.colliders)
+        if (!valid_pose(box.pose)) throw std::runtime_error("Invalid collider pose");
+    return scene;
+}
+
+struct Seat {
+    NodusHeadlessGraph* canvas{};
+    int table = -1, row = -1;
+    std::vector<std::size_t> driven;
+};
+Seat walker;
+
+// A table of a fabric card: Input | its one row | Output, the shape a stack row reads and writes its stack in. Contact
+// 0 is the table's input, contact 1 its output.
+void stack_io(NodusHeadlessGraph* canvas, int table, const Bytes& settings) {
+    GP_CanvasModuleRowInfo info{};
+    char id[1024]{};
+    if (nodus_headless_get_module_row_count(canvas, table) != 1 || !nodus_headless_get_module_row(canvas, table, 0, &info, id, sizeof(id)))
+        throw std::runtime_error("Cannot read a card's row");
+    const GP_CanvasModuleRowDesc rows[] = {{0, 0, 1, 0, nullptr},
+                                           {info.kind, info.tool, info.attachment_count, info.tool_origin, id},
+                                           {2, 0, 1, 0, nullptr}};
+    if (!nodus_headless_set_module_rows(canvas, table, rows, 3)) throw std::runtime_error("Cannot give a card its input and output");
+    if (!nodus_headless_set_row_state(canvas, table, 1, settings.data(), settings.size()))
+        throw std::runtime_error("A card's row lost its settings");
+}
+
+void lay_walker(HouseBuild& h) {
+    if (!h.has("map_walk_board") || !h.has("map_machine")) return;
+    std::string circuit, walk_board, walk_tool;
+    {
+        auto machines = h.lines_of("map_machine");
+        machines.front() >> std::quoted(circuit);
+        auto boards = h.lines_of("map_walk_board");
+        if (boards.size() != 1 || !(boards.front() >> std::quoted(walk_board) >> std::quoted(walk_tool)) || walk_board.empty())
+            throw std::runtime_error("Invalid Walk / Collide board");
+    }
+    if (walk_tool != "nodus.studio.walk_collide") throw std::runtime_error("Unexpected Walk / Collide firmware");
+
+    auto scene = read_scene(h);
+    auto& settings = scene.settings;
+    // The roles it plays, as the old boot decided them.
+    const bool resident = h.has("map_resident_rack");
+    bool receivers = false;
+    for (auto& row : h.lines_of("map_walk_ai")) {
+        std::string ai, receiver;
+        row >> std::quoted(ai);
+        receivers = bool(row >> std::quoted(receiver)) && !receiver.empty();
+    }
+    settings.resident = resident;
+    settings.controller = resident && receivers;
+    settings.player = h.has("map_joystick_reader");
+    // The local player's own place: the occupant who walks with the walker's controls stands where the house puts them.
+    for (auto& row : h.lines_of("map_occupant")) {
+        std::string identity, room;
+        int local{};
+        Vec eye{};
+        row >> std::quoted(identity) >> std::quoted(room) >> local >> eye[0] >> eye[1] >> eye[2];
+        if (!row || !local) continue;
+        settings.target = settings.target - settings.eye + eye;
+        settings.eye = eye;
+    }
+    // The map's places and crossings.
+    for (auto& row : h.lines_of("map_place")) {
+        auto& place = settings.places.emplace_back();
+        row >> std::quoted(place.name);
+    }
+    for (const auto& [key, rest] : h.ordered) {
+        std::istringstream row(rest);
+        if (key == "map_surface" && !settings.places.empty()) {
+            Support s{};
+            row >> s.origin[0] >> s.origin[1] >> s.origin[2] >> s.u[0] >> s.u[1] >> s.u[2] >> s.v[0] >> s.v[1] >> s.v[2];
+            if (!row) throw std::runtime_error("Invalid map surface");
+            s.u = s.u - s.origin;
+            s.v = s.v - s.origin;
+            settings.places.back().surfaces.push_back(s);
+        } else if (key == "map_edge") {
+            std::string name;
+            auto& c = settings.crossings.emplace_back();
+            row >> std::quoted(name) >> std::quoted(c.from) >> std::quoted(c.to) >> c.approach[0] >> c.approach[1] >> c.approach[2];
+            if (!row) throw std::runtime_error("Invalid map crossing");
+        }
+    }
+    // The curtains it drives: those with a card socket, when the house declares the curtain solver and a compute rack.
+    bool compute = false;
+    for (const auto& [key, rest] : h.lines)
+        if (key.rfind("map_compute_", 0) == 0) compute = true;
+    if (compute && h.has("map_curtain_solver"))
+        for (const auto i : scene.driven) settings.driven.push_back(i);
+
+    // The machine and its table.
+    int holder = -1, holder_row = -1;
+    auto* canvas = h.machine(h.house, circuit, &holder, &holder_row);
+    const int t = h.table(canvas, walk_board);
+    std::string cls = "nodus.table-class.v1\nclass WalkCollide\n";
+    cls += kPowerBoardFields;
+    cls += "field operation int64 1\nfield parameters float64 4\nfield result int64 1\nfield ai_sequence int64 1\n";
+    cls += "field walk_done float64 1\nfield walk_physics_ask float64 1\n";
+    const auto& state = settings.world;
+    for (const auto& name : scene.input_names) cls += "field " + name + " float64 1\n";
+    for (const auto& name : scene.output_names) cls += "field " + name + " float64 1\n";
+    h.table_class(canvas, t, cls);
+    h.power_board(canvas, t, always_on(), {});
+
+    // The vertical law: a plain positional kernel on the table's fields, inputs then outputs, the scene's order.
+    CpuLawSettings law;
+    law.id = "nodus.house.walk.vertical";
+    law.dll = h.packaged(scene.dll).string();
+    law.entry = scene.entry;
+    law.batch = 1;
+    law.steps = 1;
+    law.layout = {};
+    law.layout.kind = CpuLawLayout::Kind::Law;
+    for (std::uint32_t i = 0; i < scene.input_names.size(); ++i) law.layout.inputs.push_back(i);
+    for (std::uint32_t i = 0; i < scene.output_names.size(); ++i)
+        law.layout.outputs.push_back(std::uint32_t(scene.input_names.size()) + i);
+    law.columns = scene.input_names;
+    law.columns.insert(law.columns.end(), scene.output_names.begin(), scene.output_names.end());
+
+    // flow_loop | walk_collide | flow_break walk_done | flow_if walk_physics_ask | vertical law | flow_end | flow_end
+    h.flow(canvas, t, "flow_loop");
+    const int row = h.row(canvas, t, "walk_collide", saved(settings));
+    h.flow(canvas, t, "flow_break", "walk_done", 1);
+    h.flow(canvas, t, "flow_if", "walk_physics_ask", 1);
+    h.row(canvas, t, "cpu_fabric_dispatch", saved(law));
+    h.flow(canvas, t, "flow_end");
+    h.flow(canvas, t, "flow_end");
+
+    // The walker's boundary ports (the shell's end of its wires), each on its pin.
+    using Tool = WalkCollideTool;
+    boundary_in(canvas, "walk_order", t, port(row, 4), fifo(sizeof(Tool::WalkOrder), 256));
+    boundary_out(canvas, "walk_receipt", t, port(row, 5), fifo(sizeof(Tool::WalkReceipt), 256));
+    if (settings.controller) boundary_out(canvas, "walk_ai_receipt", t, port(row, Tool::ai_receipt_pin), fifo(sizeof(Tool::Receipt), 4, 4));
+    boundary_out(canvas, "walk_state", t, port(row, Tool::state_pin), tensor_fifo(2, 2));
+    boundary_in(canvas, "walk_edit", t, port(row, Tool::edit_pin), fifo(sizeof(Tool::Edit), 256));
+    boundary_out(canvas, "walk_player", t, port(row, Tool::player_pin), fifo(sizeof(Tool::PlayerCommand), 256));
+    if (!settings.driven.empty())
+        boundary_in(canvas, "curtain_seat", t, port(row, 10), fifo(sizeof(Tool::CurtainSeat), 64));
+    int parent_module = -1, parent_row = -1;
+    if (auto* parent = nodus_headless_canvas_parent(canvas, &parent_module, &parent_row))
+        nodus_headless_row_canvas(parent, parent_module, parent_row);   // its canvas row takes up the ports
+    (void)state;
+    walker = {canvas, t, row, settings.driven};
+
+    // The weather vane's heading, the pond ground's three wires, the heavens' sunlight to the house power.
+    const std::string at = "@" + walk_board + ".walk_collide:";
+    if (placed(h, "Heavens") >= 0)
+        h.cable("@Heavens.heavens_ephemeris_out:2 > " + at + "9", "bytes 8 slots 2 keep 2");
+    if (placed(h, "Pond ground") >= 0) {
+        h.cable(at + "12 > @Pond ground.pond_ground:5", "bytes " + std::to_string(sizeof(studio::machines::WalkerPlace)) + " slots 2 keep 2");
+        h.cable(at + "13 > @Pond ground.pond_ground:6", "bytes 8 slots 4 type abstract-tensor dtype 16");
+        h.cable("@Pond ground.pond_ground:12 > " + at + "11", "bytes 4 slots 4");
+    }
+    if (placed(h, "Heavens") >= 0) {
+        if (placed(h, "House power work") >= 0)
+            h.cable("@Heavens.heavens_ephemeris_out:1 > @House power work.house_power_in:4", "bytes 8 slots 2 keep 2");
+        else if (h.has("house_power_kernel"))
+            throw std::runtime_error("The house power's table \"House power work\" is not laid; lay it before the walker");
+    }
+}
+
+void lay_curtain_cards(HouseBuild& h) {
+    if (walker.driven.empty()) return;
+    std::string library, entry;
+    {
+        auto lines = h.lines_of("map_curtain_solver");
+        if (lines.size() != 1 || !(lines.front() >> std::quoted(library) >> std::quoted(entry)) || library.empty() || entry.empty())
+            throw std::runtime_error("Invalid curtain firmware product");
+    }
+    const auto packets = tensor_fifo(2);
+    for (std::size_t k = 0; k < walker.driven.size(); ++k) {
+        const auto i = walker.driven[k];
+        const auto id = "spring.network.curtain." + std::to_string(i);
+        // The card is a registered spring fabric session on the compute rack's library: its own card address and base.
+        nodus::gpu::FabricSpringRowSettings program;
+        program.id = id;
+        program.pipeline = "nodus.pipeline.fabric.spring.cpu";
+        program.gpu = false;
+        program.card = 0x63757274u + i;
+        program.base = 4000;
+        auto* card = h.machine(h.house, id);
+        const int table = h.table(card, id + " card");
+        h.row(card, table, "fabric_spring_state", saved(program));
+        stack_io(card, table, saved(program));
+        // The curtain solver's product, the law the card's pipeline runs between its stages: the spring layout.
+        CpuLawSettings law;
+        law.id = "nodus.fabric.spring.law.cpu";
+        law.dll = h.packaged(library).string();
+        law.entry = entry;
+        law.batch = nodus::gpu::kFabricBatch;
+        law.program_id = nodus::gpu::kLawProgram;
+        const int law_table = h.table(card, id + " law");
+        h.row(card, law_table, "cpu_fabric_dispatch", saved(law));
+        int holder = -1, holder_row = -1;
+        if (auto* parent = nodus_headless_canvas_parent(card, &holder, &holder_row)) nodus_headless_row_canvas(parent, holder, holder_row);
+        // The walker's command out to the card's input and the card's output back to the walker, one cable each.
+        char error[256]{};
+        const auto name = "curtain" + std::to_string(i);
+        const int out = port(walker.row, int(WalkCollideTool::first_drive) + 2 * int(k));
+        if (nodus_headless_connect_across(walker.canvas, walker.table, out, card, table, 0, (name + "_command").c_str(), &packets,
+                                          error, sizeof(error)) < 0 ||
+            nodus_headless_connect_across(card, table, 1, walker.canvas, walker.table, out + 1, (name + "_answer").c_str(),
+                                          &packets, error, sizeof(error)) < 0)
+            throw std::runtime_error(std::string("Cannot cable the curtain card: ") + error);
+    }
+}
+
+}  // namespace
+
+// The walker, then each curtain's card. Call after build_machines, build_power and build_outdoors, before build_offices.
+void build_walk(HouseBuild& h) {
+    lay_walker(h);
+    lay_curtain_cards(h);
+}
+
+}  // namespace house_build

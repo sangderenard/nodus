@@ -10,9 +10,6 @@
 #include <utility>
 
 namespace nodus::gpu {
-namespace {
-constexpr std::uint32_t kLawFeedReadMagic = 0x3152464C;   // "LFR1"
-}
 bool LawFeedReadTool::serialize(OutputArchive& out) const { return law_feed_serialize(out, kLawFeedReadMagic, settings_); }
 bool LawFeedReadTool::deserialize(InputArchive& in) { return law_feed_deserialize(in, kLawFeedReadMagic, settings_); }
 void LawFeedReadTool::initialize(const ToolInitContext& ctx) {

@@ -18,6 +18,9 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "ws2_32.lib")   // the plugin build names no libraries of its own
+#endif
 namespace {
 namespace platform {
 using socket_handle = SOCKET;
@@ -90,18 +93,7 @@ public:
         id_ = std::move(id); pipeline_id_ = std::move(pipeline); gpu_ = gpu; card_ = card; base_ = base;
     }
     // Saved state: the row's settings (magic "FSR1", version 1, id, pipeline id, gpu, card, base).
-    bool serialize(OutputArchive& out) const override {
-        auto u32=[&](std::uint32_t v){return out.write(&v,sizeof(v));};
-        auto u64=[&](std::uint64_t v){return out.write(&v,sizeof(v));};
-        auto str=[&](const std::string& v){return u32(static_cast<std::uint32_t>(v.size()))&&(v.empty()||out.write(v.data(),v.size()));};
-        auto vec=[&](const auto& v){
-            if(!u64(v.size()))return false;
-            for(const auto x:v)if(!u64(static_cast<std::uint64_t>(x)))return false;
-            return true;
-        };
-        (void)vec;
-        return u32(kRowSettingsMagic) && u32(kRowSettingsVersion) && str(id_) && str(pipeline_id_) && u64(gpu_ ? 1 : 0) && u64(card_) && u64(base_);
-    }
+    bool serialize(OutputArchive& out) const override { return FabricSpringRowSettings{id_, pipeline_id_, gpu_, card_, base_}.serialize(out); }
     bool deserialize(InputArchive& in) override {
         auto u32=[&](std::uint32_t& v){return in.read(&v,sizeof(v));};
         auto u64=[&](std::uint64_t& v){return in.read(&v,sizeof(v));};

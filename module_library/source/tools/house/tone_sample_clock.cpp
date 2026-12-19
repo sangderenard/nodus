@@ -22,7 +22,7 @@ public:
     // Settings: the block period and the number of block wires (magic 'HTSC', version 1).
     bool serialize(OutputArchive& out) const override {
         house::Writer w{out};
-        return house::open_settings(w, house::magic("HTSC"), 1) && w(period_)(outputs_).ok;
+        return house::open_settings(w, house::magic("HTSC"), 1) && ToneSampleClockSettings{period_, outputs_}.write(w).ok;
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};

@@ -3,6 +3,7 @@
 // The resolve chip sends the render job's inputs to the tensor state library as request packets on its work wire,
 // ahead of each work order, and learns that an order is drawn from the library's settled pin.
 #include "tool_api.h"
+#include "house/row_settings.h"
 #include <array>
 #include <string>
 #include <utility>
@@ -28,6 +29,42 @@ struct PhongAddresses {
     // the job's first program. The shell reports the adapter it opened (shell.gpu); the board picks the worker.
     std::vector<std::pair<std::uint64_t,std::string>> devices;
     std::uint64_t program{};
+};
+// What the four Phong rows are set up with (magic 'HPHG', version 1): the library addresses, the graphics workers and the
+// digit glyph table. One definition: the rows save and read through it, and the house build lays them with it.
+struct PhongSettings {
+    PhongAddresses addresses;
+    std::array<int,10> glyphs{};
+    bool serialize(OutputArchive& out) const {
+        house::Writer w{out};
+        if (!house::open_settings(w,house::magic("HPHG"),1)) return false;
+        const auto& a=addresses;
+        w(a.card)(a.frame)(a.image)(a.slime)(a.view)(a.screens)(a.budget)(a.state)(a.objects)(a.program);
+        w(std::uint64_t(a.devices.size()));
+        for (const auto& [worker,name] : a.devices) w(worker)(name);
+        w(glyphs);
+        return w.ok;
+    }
+    bool deserialize(InputArchive& in) {
+        house::Reader r{in};
+        PhongSettings s;
+        auto& a=s.addresses;
+        std::uint64_t n{};
+        if (!house::open_settings(r,house::magic("HPHG"),1)) return false;
+        r(a.card)(a.frame)(a.image)(a.slime)(a.view)(a.screens)(a.budget)(a.state)(a.objects)(a.program)(n);
+        if (!r.ok || n > 256) return false;
+        for (std::uint64_t i = 0; i < n; ++i) {
+            std::uint64_t worker{};
+            std::string name;
+            r(worker)(name);
+            if (!r.ok) return false;
+            a.devices.emplace_back(worker,std::move(name));
+        }
+        r(s.glyphs);
+        if (!r.ok) return false;
+        *this=std::move(s);
+        return true;
+    }
 };
 // The draw's state inputs, one wire each into the resolve chip (pins phong_state_pin + k). Each signal is a U8 tensor
 // holding the record; the library keeps the newest.

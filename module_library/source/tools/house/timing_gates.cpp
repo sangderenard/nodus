@@ -90,8 +90,11 @@ public:
             break;
         }
     }
+    bool serialize(OutputArchive& out) const override {
+        return kind_ == Kind::desk ? DeskTimerInSettings{frequency_}.serialize(out) : GateRow::serialize(out);
+    }
 protected:
-    bool save(house::Writer& w) const override { return kind_ != Kind::desk || w(frequency_).ok; }
+    bool save(house::Writer&) const override { return true; }
     bool load(house::Reader& r) override {
         if (kind_ != Kind::desk) return true;
         double frequency{};

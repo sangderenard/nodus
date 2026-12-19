@@ -1,6 +1,8 @@
 #pragma once
 // The Blueprint's LC fiber and DVI-D cable: the transmitter on the Blueprint's board, the receiver on Walk / Collide,
 // and the DVI-D output and the ceiling projector's input.
+#include "row_settings.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -18,8 +20,16 @@ struct BlueprintStatus {
 // Transmitter pins: 0 fiber out (u8 tensors: 'M' manifest, 'G' mesh block, 'S' slide block), 1 presses in (int64:
 // 1, 2 channel; 3, 4 previous or next card; 5 publish a new revision; 6 wall), 2 status out (BlueprintStatus),
 // 3, 4, 5 the map's manifest text, mesh and projection slide in (u8 tensors, from file rows; the newest of each).
-// The row "blueprint_publish", made with no arguments; its setting is its card count.
+// The row "blueprint_publish", made with no arguments; its setting is its card count (a BlueprintPublishSettings).
 ITool* make_blueprint_publisher();
+// The transmitter's settings in its own format (magic 'HBPB', version 1): the number of reference cards.
+struct BlueprintPublishSettings {
+    std::int64_t cards{};
+    bool serialize(OutputArchive& out) const {
+        house::Writer w{out};
+        return house::open_settings(w, house::magic("HBPB"), 1) && w(cards).ok;
+    }
+};
 // The row "blueprint_receive". Receiver pins: 0 fiber in, 1 every packet out to Walk / Collide's view, checked for kind and size; a bad packet
 // goes out as an 'E' packet holding its reason, and the receiver stops.
 ITool* make_blueprint_receiver();

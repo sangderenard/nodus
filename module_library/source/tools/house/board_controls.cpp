@@ -86,8 +86,7 @@ public:
     void render(RenderContext&) override {}
     // Settings: the number of boards (magic 'HCDK', version 1).
     bool serialize(OutputArchive& out) const override {
-        house::Writer w{out};
-        return house::open_settings(w, house::magic("HCDK"), 1) && w(boards_).ok;
+        return ControlDeskSettings{boards_}.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};

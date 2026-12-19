@@ -16,70 +16,6 @@
 
 namespace studio::machines {
 
-std::vector<std::string> BackbonePackage::boundaries() const {
-    std::vector<std::string> order{"city", "recloser"};
-    for (const auto& port : ports)
-        if (std::ranges::find(order, port.boundary) == order.end()) order.push_back(port.boundary);
-    return order;
-}
-
-bool read_backbone_package(const std::string& path, BackbonePackage& package, std::string* error) {
-    const auto fail = [&](const std::string& why) {
-        if (error) *error = path + ": " + why;
-        return false;
-    };
-    std::ifstream in(path);
-    if (!in) return fail("cannot open");
-    std::string line;
-    if (!std::getline(in, line) || line != "estate-mv-backbone-v1") return fail("not an estate backbone package");
-    std::vector<std::tuple<int, int, double, double>> entries;
-    while (std::getline(in, line)) {
-        std::istringstream words(line);
-        std::string key;
-        words >> key;
-        if (key == "hz") {
-            words >> package.hz;
-        } else if (key == "port") {
-            int index{};
-            BackbonePort port;
-            words >> index >> port.name >> port.boundary >> port.scale;
-            if (index != int(package.ports.size())) return fail("ports out of order");
-            package.ports.push_back(std::move(port));
-        } else if (key == "y") {
-            int i{}, j{};
-            double re{}, im{};
-            words >> i >> j >> re >> im;
-            entries.emplace_back(i, j, re, im);
-        } else if (key == "solver") {
-            words >> package.library >> package.entry;
-        } else if (key == "buffer") {
-            int slot{};
-            std::string name;
-            std::size_t count{};
-            words >> slot >> name >> count;
-            if (slot != int(package.buffers.size())) return fail("buffers out of order");
-            package.buffers.push_back(name);
-            package.doubles.push_back(count);
-        } else if (key == "extent") {
-            std::int32_t value{};
-            words >> value;
-            package.extents.push_back(value);
-        }
-        if (words.fail()) return fail("bad line: " + line);
-    }
-    const auto n = package.ports.size();
-    if (!n) return fail("no ports");
-    package.admittance.assign(n * n, {});
-    for (const auto& [i, j, re, im] : entries) {
-        if (i < 0 || j < 0 || std::size_t(i) >= n || std::size_t(j) >= n) return fail("admittance entry out of range");
-        package.admittance[std::size_t(i) * n + std::size_t(j)] = {re, im};
-    }
-    for (const char* name : {"matrix", "rhs"})
-        if (std::ranges::find(package.buffers, name) == package.buffers.end())
-            return fail(std::string("the solve has no buffer ") + name);
-    return true;
-}
-
 namespace {
 // A closed recloser pole's conductance, and every port's floor to ground (Electrofluid's GMIN), siemens: the same
 // constants mv_backbone_model.port_system states.
@@ -105,17 +41,7 @@ public:
     // Settings: the package (magic 'HEBB', version 1): hz, ports, admittance, and the solve's library, entry,
     // buffers, sizes and extents (the law row's, for whoever sets it up).
     bool serialize(OutputArchive& out) const override {
-        house::Writer w{out};
-        if (!house::open_settings(w, house::magic("HEBB"), 1) || !w(package_.hz)(std::uint64_t(package_.ports.size())).ok)
-            return false;
-        for (const auto& port : package_.ports)
-            if (!w(port.name)(port.boundary)(port.scale).ok) return false;
-        w(std::uint64_t(package_.admittance.size()));
-        for (const auto& y : package_.admittance) w(y.real())(y.imag());
-        w(package_.library)(package_.entry)(package_.buffers);
-        w(std::uint64_t(package_.doubles.size()));
-        for (const auto n : package_.doubles) w(std::uint64_t(n));
-        return w(package_.extents).ok;
+        return package_.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};
@@ -381,8 +307,7 @@ public:
     void render(RenderContext&) override {}
     // Settings: the line kV, the short-circuit MVA and the X/R (magic 'HCTY', version 1).
     bool serialize(OutputArchive& out) const override {
-        house::Writer w{out};
-        return house::open_settings(w, house::magic("HCTY"), 1) && w(line_kv_)(mva_)(x_over_r_).ok;
+        return CityServiceSettings{line_kv_, mva_, x_over_r_}.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};

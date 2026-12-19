@@ -194,77 +194,12 @@ void Model::restore(const std::string& text) {
 // branch_room_trip[branches] feeder_pending[feeders].
 // ---------------------------------------------------------------------------------------------------------------------
 namespace {
-constexpr const char* kStageNames[] = {
-    "house_power_in", "house_power_detect_out", "house_power_pre", "house_power_supply_in", "house_power_supply_out",
-    "house_power_transformer_in", "house_power_transformer_out", "house_power_branch_in", "house_power_branch_room_in",
-    "house_power_branch_out", "house_power_rack_in", "house_power_rack_out", "house_power_close", "house_power_meter_out",
-    "house_power_probe_in", "house_power_publish"};
+using namespace house_power_layout;
 
-constexpr const char* extra_columns[] = {
-    "dt", "mains_v", "utility_v", "load_w", "utility_load_w", "source", "selected_source", "transfer_utility_v",
-    "transfer_utility_ohm", "battery_soc", "battery_soc_next", "utility_out_t", "utility_out_t_next", "ags_latch",
-    "ags_latch_next", "gen_ok_t", "gen_ok_t_next", "utility_w", "source_w", "panel_v", "load_a",
-    "actual_utility_branch_w", "utility_kwh", "utility_kwh_next", "export_kwh", "export_kwh_next", "export_credit",
-    "credit_next", "bank_ocv", "bank_ocv_next", "room_amps", "room_trip", "secondary_v", "secondary_a",
-    "secondary_load_ohm", "primary_w", "contract_active", "contract_rate", "contract_limit_a", "pv_available_a",
-    "gen_rpm", "gen_v", "gen_line_v", "gen_hz", "gen_output_w", "gen_fuel", "engine_running", "gen_mode", "gen_run",
-    "gen_demand_w", "detected_w", "detected_a", "detected_v", "inductive_var", "resistive_ohm", "imbalance_a",
-    "ground_trip", "bank_charge_limit_a"};
-
-constexpr const char* scalar_fields[] = {
-    "power_utility_closed", "power_transfer_closed", "power_utility_var", "power_crank_angle", "power_engine_ready",
-    "power_grid_voltage", "power_revision", "power_answered", "power_save_serial", "power_probe_index",
-    "power_probe_outlet", "power_probe_offset", "power_probe_watts", "power_probe_amps", "power_probe_volts",
-    "power_probe_vars", "power_probe_ohms", "power_probe_residual", "power_probe_trip", "power_started",
-    "power_step_due", "power_step_dt", "power_pending_dt", "power_last_clock", "power_have_clock", "power_changed",
-    "power_detect_pending", "power_detect_kind", "power_detect_branch", "power_detect_ticket", "power_house_side",
-    "power_meter_due", "power_idx_transformer", "power_idx_branch", "power_idx_rack", "power_done_transformer",
-    "power_done_branch", "power_done_rack"};
-
-struct Override { const char* kernel; const char* input; };
-constexpr Override overrides[] = {
-    {"supply", "utility_v"}, {"supply", "utility_ohm"}, {"supply", "bank_charge_limit_a"},
-    {"transformer", "primary_v"}, {"transformer", "secondary_nominal_v"}, {"transformer", "secondary_limit_a"},
-    {"transformer", "efficiency"}, {"transformer", "analog_amps"}, {"transformer", "work_fraction"},
-    {"transformer", "field_bytes"}, {"transformer", "winding_card"},
-    {"room", "room_v"}, {"room", "room_limit_a"}, {"room", "room_card"}, {"room", "room_meter_w"},
-    {"room", "room_card_w"},
-    {"gaussian-current-detector", "sense_v"}, {"gaussian-current-detector", "active_a"},
-    {"gaussian-current-detector", "quadrature_a"}, {"gaussian-current-detector", "offset_sigma"},
-    {"gaussian-current-detector", "line_a"}, {"gaussian-current-detector", "return_a"}};
-
-constexpr const char* detector = "gaussian-current-detector";
 constexpr std::size_t no_index = std::size_t(-1);
 constexpr std::uint64_t kMaxEntities = 4096;
 
 // ---- the settings: the machine's structure -------------------------------------------------------------------------
-void put(house::Writer& w, const Model& m) {
-    w(m.service_rating)(m.building);
-    w(std::uint64_t(m.kernels.size()));
-    for (const auto& [id, kernel] : m.kernels) w(id)(kernel.inputs)(kernel.outputs);
-    w(std::uint64_t(m.state.size()));
-    for (const auto& [name, value] : m.state) w(name)(value);
-    w(std::uint64_t(m.panels.size()));
-    for (const auto& [id, panel] : m.panels) w(id)(panel.label)(panel.rating)(panel.service_only);
-    w(std::uint64_t(m.feeders.size()));
-    for (const auto& f : m.feeders)
-        w(f.id)(f.label)(f.panel)(std::int32_t(f.source))(f.switched)(f.loop_ohm)(f.gauge)(f.insulation)(f.length_m);
-    w(std::uint64_t(m.branches.size()));
-    for (const auto& b : m.branches)
-        w(b.id)(b.label)(b.panel)(b.room)(b.card)(b.feeder)(b.rating)(b.meter_w)(std::int32_t(b.protection));
-    w(std::uint64_t(m.light_branches.size()));
-    for (const auto& [name, id] : m.light_branches) w(name)(id);
-    w(std::uint64_t(m.transformers.size()));
-    for (const auto& t : m.transformers) w(t.id)(t.room)(t.branch)(t.card)(t.rated_v)(t.rated_a)(t.efficiency);
-    w(std::uint64_t(m.racks.size()));
-    for (const auto& rack : m.racks) {
-        w(rack.id)(rack.branch)(std::uint64_t(rack.columns.size()));
-        for (const auto& [name, value] : rack.columns) w(name)(value);
-        w(std::uint64_t(rack.outlets.size()));
-        for (const auto& o : rack.outlets) w(std::int32_t(o.index))(o.owner)(o.admittance);
-    }
-}
-
 bool get(house::Reader& r, Model& m) {
     std::uint64_t n{};
     if (!r(m.service_rating)(m.building)(n).ok || n > kMaxEntities || !std::isfinite(m.service_rating)) return false;
@@ -411,17 +346,13 @@ public:
             if (!need(name, 1)) return false;
         const auto b = count(base_.branches.size()), fe = count(base_.feeders.size()), pa = count(base_.panels.size()),
                    t = count(base_.transformers.size()), ra = count(base_.racks.size()), o = count(outlet_count(base_));
-        for (const auto* name : {"branch_closed", "branch_tripped", "branch_card_installed", "branch_card_w",
-                                 "branch_card_var", "branch_ground_open", "branch_leakage_a", "branch_volts",
-                                 "branch_amps", "branch_active_a", "branch_reactive_a", "branch_room_trip"})
+        for (const auto* name : branch_fields)
             if (!need(name, b)) return false;
-        for (const auto* name : {"feeder_source", "feeder_amps", "feeder_drop_v", "feeder_pending"})
+        for (const auto* name : feeder_fields)
             if (!need(name, fe)) return false;
-        for (const auto* name : {"panel_closed", "panel_tripped"})
+        for (const auto* name : panel_fields)
             if (!need(name, pa)) return false;
-        for (const auto* name : {"transformer_card_installed", "transformer_timing", "transformer_work_fraction",
-                                 "transformer_field_bytes", "transformer_primary_v", "transformer_primary_w",
-                                 "transformer_secondary_v", "transformer_secondary_a", "transformer_load_ohm"})
+        for (const auto* name : transformer_fields)
             if (!need(name, t)) return false;
         if (!need("rack_wall_w", ra) || !need("rack_outlet_connected", o) || !need("rack_outlet_volts", o)) return false;
         for (const auto& item : overrides) {
@@ -641,8 +572,8 @@ void set_sunlight(Model& m, double fraction) {
 class HousePowerRow final : public ITool {
 public:
     explicit HousePowerRow(PowerStage stage) : stage_(stage) {}
-    const char* id_cstr() const noexcept override { return kStageNames[int(stage_)]; }
-    const char* name_cstr() const noexcept override { return kStageNames[int(stage_)]; }
+    const char* id_cstr() const noexcept override { return stage_names[int(stage_)]; }
+    const char* name_cstr() const noexcept override { return stage_names[int(stage_)]; }
     void initialize(const ToolInitContext&) override {}
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
@@ -650,10 +581,7 @@ public:
     // Settings: the machine's structure (magic 'HPWR', version 1): its kernels' column schemas, its columns' starting
     // values, panels, feeders, breakers, light branches, isolation transformers and rack strips.
     bool serialize(OutputArchive& out) const override {
-        house::Writer w{out};
-        if (!house::open_settings(w, house::magic("HPWR"), 1)) return false;
-        put(w, base_);
-        return w.ok;
+        return HousePowerSettings{base_}.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};

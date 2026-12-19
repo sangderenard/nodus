@@ -11,6 +11,7 @@
 //                       card) and lets the chip run; any other turn skips the rest of the table. Settings: the step
 //                       field name (magic 'BTCD').
 // One reading is taken per turn; a second waits in the pin's FIFO for the next turn.
+#include "row_settings.h"
 #include "tool_api.h"
 
 #include <cstdint>
@@ -31,6 +32,15 @@ inline double* table_doubles(const ToolStackContext& context, const char* name, 
     auto* data = context.object->field(context.object->host, name, &have, &storage);
     return data && storage && !std::strcmp(storage, "float64") && have >= count ? static_cast<double*>(data) : nullptr;
 }
+
+// The settings of the row "board_timing_card": its saved bytes (magic 'BTCD' v1, the step field's name).
+struct BoardTimingCardSettings {
+    std::string step_field = "dt";
+    bool serialize(OutputArchive& out) const {
+        house::Writer w{out};
+        return house::open_settings(w, house::magic("BTCD"), 1) && w(step_field).ok;
+    }
+};
 
 ITool* make_board_timing_clock();   // row "board_timing_clock": no settings
 ITool* make_board_timing_card();    // row "board_timing_card": settings = the step field's name

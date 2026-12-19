@@ -12,6 +12,8 @@
 //
 // Islanded running (the recloser open, the plant holding the estate's voltage itself) is the strategy's to add: it
 // needs the plant to be a voltage source, which this coupling is not.
+#include "row_settings.h"
+
 #include <cstdint>
 #include <string>
 
@@ -26,7 +28,14 @@ struct PlantReading {
     double rpm{}, crank_angle_deg{}, running{}, phase_v{}, line_v{}, frequency_hz{};
     double output_w{}, output_var{}, fuel_frac{}, synchronized{}, port_v{}, injected_w{}, injected_var{};
 };
-struct PlantRating { double rated_w{}, rated_hz{60.}, rated_phase_v{}; };
+struct PlantRating {
+    double rated_w{}, rated_hz{60.}, rated_phase_v{};
+    // The rating as the row saves it (magic 'HPCP', version 1), for whoever lays the row; read back in plant_coupling.cpp.
+    bool serialize(OutputArchive& out) const {
+        house::Writer w{out};
+        return house::open_settings(w, house::magic("HPCP"), 1) && w(rated_w)(rated_hz)(rated_phase_v).ok;
+    }
+};
 // Pins: 0 the pad-mount's volts (BoundaryVolts), 1 dispatch (PlantDispatch); 2 the plant's Norton (BoundaryNorton),
 // 3 its reading (PlantReading).
 // The row "plant_coupling", made with no arguments: its PlantRating (rated watts, hertz, phase volts) is its saved setting.

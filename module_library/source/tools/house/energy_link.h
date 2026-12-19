@@ -12,6 +12,8 @@
 // The plant's coupling is grid-tied, so the recloser stays closed: an island decision dispatches the plant to carry
 // the whole estate load with the city still connected, the exchange at the service point held near nothing. Opening
 // the recloser waits for a plant that holds the estate's voltage itself.
+#include "row_settings.h"
+
 #include <cstdint>
 #include <string>
 
@@ -32,7 +34,15 @@ struct EnergyReading {
     double plant_rpm{}, plant_running{}, plant_synchronized{}, plant_frequency_hz{}, plant_output_w{},
         plant_output_var{}, plant_port_v{};
 };
-struct EnergyLinkSetup { EnergyPrices prices; double plant_kw{}, day_tank_l{}; };
+struct EnergyLinkSetup {
+    EnergyPrices prices;
+    double plant_kw{}, day_tank_l{};
+    // The setup as the row saves it (magic 'HELK', version 1), for whoever lays the row; read back in energy_link.cpp.
+    bool serialize(OutputArchive& out) const {
+        house::Writer w{out};
+        return house::open_settings(w, house::magic("HELK"), 1) && w(prices)(plant_kw)(day_tank_l).ok;
+    }
+};
 // Pins: 0 the backbone's meter (BackboneMeter), 1 the plant's reading (PlantReading), 2 prices (EnergyPrices),
 // 3 resupply (FuelDelivery); 4 the plant's dispatch (PlantDispatch), 5 the recloser (double, nonzero closed),
 // 6 the controller's reading (EnergyReading).

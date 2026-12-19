@@ -13,6 +13,7 @@
 //               A request is held, put to the gate the turn after it arrives (sample_present is set at the end of
 //               the turn), and passed on at the end of the turn the gate grants.
 #include "board_timing_card.h"
+#include "row_settings.h"
 
 #include <array>
 #include <cstdint>
@@ -22,6 +23,15 @@ struct GateKnob { double frequency{};  /* >0: set the minimum gap's frequency */
 struct GateStatus { double frequency{}, divisor{}; std::uint64_t grants{}, offers{}; };
 struct Turn { double due{}, give_back{}, run{}; };
 using FrameRequest = std::array<double,5>;   // the Phong board's request: width, height, redraw, sequence, feed
+
+// The settings of the row "desk_timer_in": its saved bytes (magic 'DTMI' v1, the frequency in Hz it starts at).
+struct DeskTimerInSettings {
+    double frequency{};
+    bool serialize(OutputArchive& out) const {
+        house::Writer w{out};
+        return house::open_settings(w, house::magic("DTMI"), 1) && w(frequency).ok;
+    }
+};
 
 ITool* make_room_timing_in();       // row "room_timing_in": no settings
 ITool* make_room_timing_card();     // row "room_timing_card": no settings

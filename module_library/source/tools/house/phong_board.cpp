@@ -67,33 +67,16 @@ public:
     const char* name_cstr() const noexcept override { return phong_row_names[chip_]; }
     // Settings: the library addresses, the graphics workers and the digit glyph table (magic 'HPHG', version 1).
     bool serialize(OutputArchive& out) const override {
-        house::Writer w{out};
-        if (!house::open_settings(w,house::magic("HPHG"),1)) return false;
-        w(a_.card)(a_.frame)(a_.image)(a_.slime)(a_.view)(a_.screens)(a_.budget)(a_.state)(a_.objects)(a_.program);
-        w(std::uint64_t(a_.devices.size()));
-        for (const auto& [worker,name] : a_.devices) w(worker)(name);
-        w(glyphs_);
-        return w.ok;
+        PhongSettings s;
+        s.addresses=a_;
+        s.glyphs=glyphs_;
+        return s.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
-        house::Reader r{in};
-        PhongAddresses a;
-        std::array<int,10> glyphs{};
-        std::uint64_t n{};
-        if (!house::open_settings(r,house::magic("HPHG"),1)) return false;
-        r(a.card)(a.frame)(a.image)(a.slime)(a.view)(a.screens)(a.budget)(a.state)(a.objects)(a.program)(n);
-        if (!r.ok || n > 256) return false;
-        for (std::uint64_t i = 0; i < n; ++i) {
-            std::uint64_t worker{};
-            std::string name;
-            r(worker)(name);
-            if (!r.ok) return false;
-            a.devices.emplace_back(worker,std::move(name));
-        }
-        r(glyphs);
-        if (!r.ok) return false;
-        a_ = std::move(a);
-        glyphs_ = glyphs;
+        PhongSettings s;
+        if (!s.deserialize(in)) return false;
+        a_=std::move(s.addresses);
+        glyphs_=s.glyphs;
         return true;
     }
     void initialize(const ToolInitContext&) override {}

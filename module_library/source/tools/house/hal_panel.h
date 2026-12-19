@@ -1,5 +1,7 @@
 #pragma once
 // The HAL source panel's frame multiplexer and the Resident's NN input board on the other end of its DB-25.
+#include "row_settings.h"
+
 #include <array>
 #include <cstdint>
 
@@ -36,6 +38,15 @@ using HalLampModes = std::array<std::int8_t,7>;
 // NN input pins: 0 DB-25 in (HalPacket), 1 supply in (HalSupply), 2 the packet out to the Resident's learning card.
 // The row "hal_mux"; settings: each lamp's encoding (HalLampModes) and the seven lamps' initial pins.
 ITool* make_hal_mux();
+// The multiplexer's settings in its own format (magic 'HHMX', version 1): each lamp's encoding and its initial pins.
+struct HalMuxSettings {
+    HalLampModes lamps{-1,-1,-1,-1,-1,-1,-1};
+    std::array<std::array<double,3>,7> pins{};
+    bool serialize(OutputArchive& out) const {
+        house::Writer w{out};
+        return house::open_settings(w,house::magic("HHMX"),1) && w(lamps)(pins).ok;
+    }
+};
 // The row "hal_receiver", no settings.
 ITool* make_hal_receiver();
 } // namespace studio::machines

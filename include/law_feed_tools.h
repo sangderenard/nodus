@@ -33,6 +33,8 @@ struct LawFeedSettings {
     std::vector<std::uint32_t> feeds;
     std::vector<std::string> columns;   // the table object's fields, in packet order (object mode)
     bool object_mode() const { return !columns.empty(); }
+    // A row made with no arguments saves this unset state, and loads it back: it is not a configuration to refuse.
+    bool blank() const { return id.empty() && !card && !base && !batch && steps == 1 && feeds.empty() && columns.empty(); }
     bool valid() const {
         if (id.empty() || !batch || !steps || steps > 4096) return false;
         if (object_mode()) return columns.size() <= 4096 && feeds.empty();
@@ -40,6 +42,9 @@ struct LawFeedSettings {
     }
 };
 // Saved state shared by both rows: magic, version 2, id, card, base, batch, steps, feeds, columns (version 1 has none).
+// The magics the three feed rows save their settings under: law_feed_write.cpp, law_feed_read.cpp, law_feed_previous.cpp.
+inline constexpr std::uint32_t kLawFeedWriteMagic = 0x3157464C, kLawFeedReadMagic = 0x3152464C,
+                               kLawFeedPreviousMagic = 0x3150464C;   // "LFW1" "LFR1" "LFP1"
 inline bool law_feed_serialize(OutputArchive& out, std::uint32_t magic, const LawFeedSettings& s) {
     auto u32 = [&](std::uint32_t v) { return out.write(&v, sizeof(v)); };
     auto u64 = [&](std::uint64_t v) { return out.write(&v, sizeof(v)); };
@@ -78,7 +83,7 @@ inline bool law_feed_deserialize(InputArchive& in, std::uint32_t magic, LawFeedS
             r.columns.push_back(std::move(c));
         }
     }
-    if (!r.valid()) return false;
+    if (!r.valid() && !r.blank()) return false;
     s = std::move(r);
     return true;
 }

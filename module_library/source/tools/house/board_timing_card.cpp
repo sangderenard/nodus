@@ -58,10 +58,7 @@ public:
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
     // Settings: the step field's name (magic 'BTCD', version 1).
-    bool serialize(OutputArchive& out) const override {
-        house::Writer w{out};
-        return house::open_settings(w, house::magic("BTCD"), 1) && w(step_field_).ok;
-    }
+    bool serialize(OutputArchive& out) const override { return BoardTimingCardSettings{step_field_}.serialize(out); }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};
         std::string field;

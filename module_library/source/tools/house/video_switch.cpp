@@ -23,19 +23,15 @@ public:
     void render(RenderContext&) override {}
     // Settings: its feeds, outputs, relay and selection (magic 'HVSW', version 1).
     bool serialize(OutputArchive& out) const override {
-        house::Writer w{out};
-        return house::open_settings(w, house::magic("HVSW"), 1) && w(c_.sources)(c_.sinks)(c_.dt_relay)(status_.selection).ok;
+        VideoSwitchConfig c = c_;
+        c.selection = status_.selection;
+        return c.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
-        house::Reader r{in};
         VideoSwitchConfig c;
-        std::array<std::int64_t,3> selection{};
-        if (!house::open_settings(r, house::magic("HVSW"), 1) || !r(c.sources)(c.sinks)(c.dt_relay)(selection).ok ||
-            c.sources < 1 || c.sources > 4 || c.sinks < 1 || c.sinks > 3)
-            return false;
-        c.selection = selection;
+        if (!c.deserialize(in)) return false;
         c_ = c;
-        status_.selection = selection;
+        status_.selection = c.selection;
         return true;
     }
     int32_t row_port_count() const override { return c_.sources+2*c_.sinks+3; }

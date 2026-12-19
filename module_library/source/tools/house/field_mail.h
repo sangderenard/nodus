@@ -3,6 +3,8 @@
 // mailboxes back out on its other wire. Machine code: compiled with STUDIO_MACHINE_ROW.
 #pragma once
 
+#include "row_settings.h"
+
 #include <array>
 #include <cstdint>
 #include <string>
@@ -36,6 +38,19 @@ struct FieldReport {
 // A watched value: element `index` of a float64 field (or of the doubles a byte field holds), sent when it changes
 // as mail setting `target` (a float64) in another table's mail slot.
 struct FieldWatch { std::string source; std::size_t index{}; std::string target; };
+
+// The settings of the row "field_mail": its saved bytes (magic 'HFML' v1): the drained mailbox names, then each
+// watch's source, index and target.
+struct FieldMailSettings {
+    std::vector<std::string> drained;
+    std::vector<FieldWatch> watches;
+    bool serialize(OutputArchive& out) const {
+        house::Writer w{out};
+        if (!house::open_settings(w, house::magic("HFML"), 1) || !w(drained)(std::uint64_t(watches.size())).ok) return false;
+        for (const auto& watch : watches) w(watch.source)(std::uint64_t(watch.index))(watch.target);
+        return w.ok;
+    }
+};
 
 // Pins: 0 mail in (FieldMail), 1 reports out (FieldReport), 2 watched values out (FieldMail), 3 another table's
 // watched values in (FieldMail).

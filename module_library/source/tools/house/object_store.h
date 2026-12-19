@@ -4,6 +4,7 @@
 // class as columns; its row takes orders from the machines that move its objects and announces only what changed, on
 // the class's own cable. The layer's row holds the reference copy: each class's announcement makes a new one, and it
 // goes on as a delta to the machines that need objects. Nobody edits the reference copy; it only hears its objects.
+#include "row_settings.h"
 #include "tool_api.h"
 #include <cstdint>
 #include <string>
@@ -31,9 +32,29 @@ inline constexpr const char* object_texture_revision_field = "@texture_revision"
 
 // A class table's row: 0 orders in (ObjectOrder), 1 changes out, then one input for each fed field, in field order. Its
 // first turn sends the whole object.
-// The row "object_class", made with no arguments: its settings are its class number, its fields and the object's bytes.
+// The row "object_class", made with no arguments: its settings are its class number, its fields and the object's bytes,
+// in the row's own format (magic 'OCLS', version 1) for whoever lays the row.
+struct ObjectClassSettings {
+    std::uint32_t object_class{};
+    std::uint64_t bytes{};
+    std::vector<ObjectField> fields;
+    bool serialize(OutputArchive& out) const {
+        house::Writer w{out};
+        if (!house::open_settings(w, house::magic("OCLS"), 1)) return false;
+        w(object_class)(bytes)(std::uint64_t(fields.size()));
+        for (const auto& f : fields) w(f.name)(f.count)(f.itemsize)(f.offset)(std::uint8_t(f.fed ? 1 : 0));
+        return w.ok;
+    }
+};
 ITool* make_object_class_row();
 // The interior design layer's row: 0 class changes in (every class's own cable), 1 the reference copy's deltas out.
-// The row "object_store", made with no arguments: its one setting is the class count.
+// The row "object_store", made with no arguments: its one setting is the class count (magic 'OSTO', version 1).
+struct ObjectStoreSettings {
+    std::uint32_t classes{};
+    bool serialize(OutputArchive& out) const {
+        house::Writer w{out};
+        return house::open_settings(w, house::magic("OSTO"), 1) && w(classes).ok;
+    }
+};
 ITool* make_object_store_row();
 } // namespace studio::machines

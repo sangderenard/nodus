@@ -3,6 +3,8 @@
 // front panel and the crossing the map's compiled chip takes next. It keeps them in its own MapState table.
 //  pins [0, 12): the console's controls (int64 steps); 12: orders in (MapOrder); 13: state out (float64 tensor,
 //  layout below); 14: the Resident's place out (ResidentPlace, when it changes); 15: the Resident's moves in (MapOrder).
+#include "row_settings.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -47,6 +49,15 @@ enum : int {
 inline constexpr int slot_values = 5;
 }
 // The row "house_map", made with no arguments: its settings are the local player's slot, the occupant capacity and
-// the identity bytes per occupant (row_settings.h).
+// the identity bytes per occupant (row_settings.h). The settings in the row's own format (magic 'HMAP', version 1),
+// for whoever lays the row.
+struct HouseMapSettings {
+    std::int64_t local{0};
+    std::uint64_t capacity{8}, identity_bytes{64};
+    bool serialize(OutputArchive& out) const {
+        house::Writer w{out};
+        return house::open_settings(w, house::magic("HMAP"), 1) && w(local)(capacity)(identity_bytes).ok;
+    }
+};
 ITool* make_house_map();
 } // namespace studio::machines

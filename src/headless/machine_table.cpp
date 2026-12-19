@@ -19,8 +19,9 @@
 namespace nodus::machine {
 namespace {
 
-constexpr std::uint32_t kLawFeedWriteMagic = 0x3157464C, kLawFeedReadMagic = 0x3152464C,
-                        kLawFeedPreviousMagic = 0x3150464C;   // law_feed_write/read/previous.cpp
+using nodus::gpu::kLawFeedWriteMagic;
+using nodus::gpu::kLawFeedReadMagic;
+using nodus::gpu::kLawFeedPreviousMagic;   // law_feed_tools.h
 
 bool refuse(std::string* error, const std::string& why) {
     if (error) *error = why;

@@ -3,6 +3,8 @@
 // fields before the chip runs. A pulse stays set for one turn of the board. Machine code: STUDIO_MACHINE_ROW.
 #pragma once
 
+#include "row_settings.h"
+
 #include <array>
 #include <cstdint>
 #include <string>
@@ -26,7 +28,15 @@ struct BoardControlOrder {
 
 // The row "board_controls", made with no arguments; no settings. Pin 0: controls in (BoardControl).
 ITool* make_board_controls();
-// The row "control_desk", made with no arguments; its setting is the number of boards (default 1).
+// The row "control_desk", made with no arguments; its setting is the number of boards (default 1), in the row's own
+// format (magic 'HCDK', version 1) for whoever lays the row.
+struct ControlDeskSettings {
+    int boards{1};
+    bool serialize(OutputArchive& out) const {
+        house::Writer w{out};
+        return house::open_settings(w, house::magic("HCDK"), 1) && w(boards).ok;
+    }
+};
 // The house's control desk. Pin 0: orders in (BoardControlOrder); pins 1..boards: each board's controls out.
 ITool* make_control_desk();
 

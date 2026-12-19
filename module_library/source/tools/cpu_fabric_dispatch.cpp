@@ -113,34 +113,7 @@ bool CpuFabricDispatchTool::configure(CpuLawSettings settings){
 namespace {
 constexpr std::uint32_t kCpuFabricSettingsMagic=0x31444643,kCpuFabricSettingsVersion=4;
 }
-bool CpuFabricDispatchTool::serialize(OutputArchive& out) const{
-    auto u32=[&](std::uint32_t v){return out.write(&v,sizeof(v));};
-    auto u64=[&](std::uint64_t v){return out.write(&v,sizeof(v));};
-    auto str=[&](const std::string& v){return u32(static_cast<std::uint32_t>(v.size()))&&(v.empty()||out.write(v.data(),v.size()));};
-    auto vec=[&](const auto& v){
-        if(!u64(v.size()))return false;
-        for(const auto x:v)if(!u64(static_cast<std::uint64_t>(x)))return false;
-        return true;
-    };
-    const auto& s=settings_;
-    if(!(u32(kCpuFabricSettingsMagic)&&u32(kCpuFabricSettingsVersion)&&str(s.id)&&str(s.dll)&&str(s.entry)&&
-         u64(s.batch)&&u64(s.steps)&&u64(s.program_id)&&u32(static_cast<std::uint32_t>(s.layout.kind))&&
-         vec(s.layout.inputs)&&vec(s.layout.outputs)&&vec(s.layout.per_sample)&&u64(s.layout.state.size())))
-        return false;
-    for(const auto& [from,to]:s.layout.state)if(!u64(from)||!u64(to))return false;
-    if(!u64(s.columns.size()))return false;
-    for(const auto& c:s.columns)if(!str(c))return false;
-    if(!u64(s.lookups.size()))return false;
-    for(const auto& l:s.lookups){
-        if(!u32(static_cast<std::uint32_t>(l.kind))||!str(l.target)||!str(l.medium)||!str(l.rate)||!u64(l.at.size()))
-            return false;
-        for(const auto& c:l.at)if(!str(c))return false;
-        if(!u64(l.grid.size()))return false;
-        for(const auto& c:l.grid)if(!str(c))return false;
-        if(!u32(l.channel))return false;
-    }
-    return true;
-}
+bool CpuFabricDispatchTool::serialize(OutputArchive& out) const{return settings_.serialize(out);}
 bool CpuFabricDispatchTool::deserialize(InputArchive& in){
     auto u32=[&](std::uint32_t& v){return in.read(&v,sizeof(v));};
     auto u64=[&](std::uint64_t& v){return in.read(&v,sizeof(v));};

@@ -3,6 +3,7 @@
 //  [0, sources) feeds in; [sources, sources+sinks) outputs; [sources+sinks, sources+2*sinks) selector steps in (int64);
 //  then: TV DVI seated in (u8), cable orders in (VideoCableOrder), status out (VideoSwitchStatus).
 #include "slime_frame.h"
+#include "house/row_settings.h"
 
 #include <array>
 #include <cstdint>
@@ -15,6 +16,21 @@ struct VideoSwitchConfig {
     int sources{2}, sinks{2};
     bool dt_relay{};                    // the DT rack's relay: every frame leaves on the slime feed
     std::array<std::int64_t,3> selection{};
+    // The settings of the "video_switch" row (magic 'HVSW', version 1): its feeds, outputs, relay and selection. One
+    // definition: the row saves and reads through it, and the house build lays the row with it.
+    bool serialize(OutputArchive& out) const {
+        house::Writer w{out};
+        return house::open_settings(w, house::magic("HVSW"), 1) && w(sources)(sinks)(dt_relay)(selection).ok;
+    }
+    bool deserialize(InputArchive& in) {
+        house::Reader r{in};
+        VideoSwitchConfig c;
+        if (!house::open_settings(r, house::magic("HVSW"), 1) || !r(c.sources)(c.sinks)(c.dt_relay)(c.selection).ok ||
+            c.sources < 1 || c.sources > 4 || c.sinks < 1 || c.sinks > 3)
+            return false;
+        *this = c;
+        return true;
+    }
 };
 struct VideoCableOrder {
     enum Kind : std::uint32_t { clear, cutoff };

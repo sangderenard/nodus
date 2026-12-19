@@ -47,9 +47,23 @@ int HouseBuild::table(NodusHeadlessGraph* canvas, const std::string& name) {
 }
 
 NodusHeadlessGraph* HouseBuild::machine(NodusHeadlessGraph* parent, const std::string& name, int* out_table,
-                                        int* out_row) {
+                                        int* out_row, const std::string& canvas_text) {
+    NodusHeadlessGraph* holder_canvas = nullptr;
+    if (top) {
+        const int found = nodus_headless_find_place(top, ("@" + name).c_str(), &holder_canvas);
+        if (found >= 0 && holder_canvas) {
+            const int rows = nodus_headless_get_module_row_count(holder_canvas, found);
+            for (int r = 0; r < rows; ++r)
+                if (auto* child = nodus_headless_row_canvas(holder_canvas, found, r)) {
+                    if (out_table) *out_table = found;
+                    if (out_row) *out_row = r;
+                    return child;
+                }
+            throw std::runtime_error("The table " + name + " is laid already and is not a machine");
+        }
+    }
     const int holder = table(parent, name);
-    const int r = row(parent, holder, kCanvasRow, nested_canvas(kEmptyCanvas));
+    const int r = row(parent, holder, kCanvasRow, nested_canvas(canvas_text.empty() ? kEmptyCanvas : canvas_text));
     auto* child = nodus_headless_row_canvas(parent, holder, r);
     if (!child) throw std::runtime_error("Missing the canvas of " + name);
     if (out_table) *out_table = holder;
@@ -134,6 +148,7 @@ int main(int argc, char** argv) {
             std::string rest;
             std::getline(s >> std::ws, rest);
             h.lines.emplace(key, rest);
+            h.ordered.emplace_back(key, rest);
         }
         h.top = nodus_headless_create();
         if (!h.top) throw std::runtime_error("Cannot make the map");
@@ -142,8 +157,10 @@ int main(int argc, char** argv) {
         build_power(h);
         build_outdoors(h);
         build_timing(h);
+        build_walk(h);
         build_offices(h);
         build_objects(h);
+        build_outdoors_cards(h);
         build_cables(h);
         if (!nodus_headless_save_file(h.top, argv[4])) throw std::runtime_error(std::string("Cannot save ") + argv[4]);
         nodus_headless_destroy(h.top);

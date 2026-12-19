@@ -2,6 +2,7 @@
 // The walker's world: its geometry, doors, curtains and colliders, and the walk the compiled law steps. Walk / Collide
 // owns one; the shell's mirror of its state wire is a copy.
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -132,6 +133,21 @@ struct WalkState : WalkActor {
     // answer. A table without those fields has no vertical step.
     const ToolTableObject* physics_object{};
     bool physics_pending{};
+    // The walker standing at its spawn looking along its start direction, at rest: a reset's state (WalkWorld::reset),
+    // and the state the house is built with.
+    void stand_at_spawn() {
+        position = spawn;
+        eye_level = eye_height;
+        lean_distance = 0.;
+        yaw = std::atan2(start_direction[2], start_direction[0]);
+        pitch = std::asin(start_direction[1] / std::sqrt(start_direction[0]*start_direction[0] +
+                                                         start_direction[1]*start_direction[1] +
+                                                         start_direction[2]*start_direction[2]));
+        velocity = {};
+        vertical_velocity = 0;
+        grounded = true;
+        contacts.assign(colliders.size(), Collider::none);
+    }
 };
 
 struct WalkWorld : WalkState {

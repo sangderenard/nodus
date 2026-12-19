@@ -309,16 +309,12 @@ public:
     const char* id_cstr() const noexcept override { return "still_contact"; }
     const char* name_cstr() const noexcept override { return "Still contact"; }
     // Settings: which contact it is, 0 order or 1 receipt (magic 'HSTC', version 1).
-    bool serialize(OutputArchive& out) const override {
-        house::Writer w{out};
-        return house::open_settings(w,house::magic("HSTC"),1) && w(port_).ok;
-    }
+    bool serialize(OutputArchive& out) const override { return StillContactSettings{port_}.serialize(out); }
     bool deserialize(InputArchive& in) override {
-        house::Reader r{in};
-        int port{};
-        if (!house::open_settings(r,house::magic("HSTC"),1) || !r(port).ok || port < 0 || port > 1) return false;
+        StillContactSettings s;
+        if (!s.deserialize(in)) return false;
         shutdown();
-        port_ = port;
+        port_ = s.port;
         return true;
     }
     void initialize(const ToolInitContext&) override {}

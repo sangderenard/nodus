@@ -1,0 +1,12 @@
+NODUSPYROW 1
+MODE INTERPRETED
+TOOL_ID "nodus.studio.dt.policy"
+TOOL_NAME "Managed dt policy"
+SOURCE "C:/dev/Powershell/turing/src/compiler/machine_desktop_runtime/dt_board.py"
+MODULE "_nodus_dt_policy"
+CALLABLE "steer"
+INPUT "step_s" float64
+INPUT "peak_speed" float64
+INPUT "step_limit_s" float64
+INPUT "reset" int64
+OUTPUT "next_dt_s" float64

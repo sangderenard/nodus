@@ -2,6 +2,8 @@
 // The camera rack: the Blueprint's geometry index (desk), the Walk / Collide pose output, the Player Camera, the
 // Geometry Filter, the emissive importance input and output, and the studio camera heads. Each board keeps its own
 // state; boards talk on their optical fibers, and the shell's view talks to them on canvas ports only.
+#include "row_settings.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -116,6 +118,49 @@ struct CameraRackSetup {
     std::vector<std::array<double,6>> heads;   // eye and forward of each placed head, in order
     bool sampled_visibility{};                 // the filter carries the sampled visibility chip
     bool has_phong{};
+    // The settings of the row "rack_camera" (magic 'HRCM', version 1): this setup. One definition: the row saves and
+    // reads through `write`, and the house build lays the row with `serialize`.
+    house::Writer& write(house::Writer& w) const {
+        std::vector<std::uint8_t> defaults(group_defaults.begin(),group_defaults.end());
+        std::vector<std::uint64_t> members(group_members.begin(),group_members.end());
+        return w(std::uint64_t(instances))(members)(defaults)(optics_shape)(optics_profiles)(heads)
+            (std::uint8_t(sampled_visibility))(std::uint8_t(has_phong));
+    }
+    bool serialize(OutputArchive& out) const {
+        house::Writer w{out};
+        return house::open_settings(w,house::magic("HRCM"),1) && write(w).ok;
+    }
+};
+// The settings of the row "rack_desk" (magic 'HRDK', version 1): the geometry index (instances x 5 values, then the
+// solid-face boxes), the mesh layout (empty, or instances x 18 values and the layout tag) and the instance count.
+struct RackDeskSettings {
+    std::uint64_t instances{};
+    std::vector<double> bounds, layout;
+    house::Writer& write(house::Writer& w) const { return w(instances)(bounds)(layout); }
+    bool serialize(OutputArchive& out) const {
+        house::Writer w{out};
+        return house::open_settings(w,house::magic("HRDK"),1) && write(w).ok;
+    }
+};
+// The settings of the row "rack_pose" (magic 'HRPO', version 1): the instance count.
+struct RackPoseSettings {
+    std::uint64_t instances{};
+    house::Writer& write(house::Writer& w) const { return w(instances); }
+    bool serialize(OutputArchive& out) const {
+        house::Writer w{out};
+        return house::open_settings(w,house::magic("HRPO"),1) && write(w).ok;
+    }
+};
+// The settings of the row "rack_filter" (magic 'HRFL', version 1): the instance count and the Blueprint folder the
+// sampled visibility chip reads its materials from.
+struct RackFilterSettings {
+    std::uint64_t instances{};
+    std::string chip_folder;
+    house::Writer& write(house::Writer& w) const { return w(instances)(chip_folder); }
+    bool serialize(OutputArchive& out) const {
+        house::Writer w{out};
+        return house::open_settings(w,house::magic("HRFL"),1) && write(w).ok;
+    }
 };
 // The row "rack_desk", made with no arguments. Settings: the geometry index, the mesh layout and the instance count.
 // Desk pins: 0 bounds out, 1 backup out, 2 fault out (u8 text).

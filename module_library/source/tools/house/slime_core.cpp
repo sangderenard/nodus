@@ -569,11 +569,7 @@ public:
     // Settings: the dials, the scalar and batch law's port order, and the table field each law port is (magic 'HSLC',
     // version 1).
     bool serialize(OutputArchive& out) const override {
-        house::Writer w{out};
-        std::vector<std::string> pins, fields;
-        for (const auto& [pin,field] : core_.law_bind) { pins.push_back(pin); fields.push_back(field); }
-        return house::open_settings(w, house::magic("HSLC"), 1) &&
-               w(core_.dials)(core_.order)(core_.batch_order)(pins)(fields).ok;
+        return SlimeCoreSettings{core_.dials,core_.order,core_.batch_order,core_.law_bind}.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};
@@ -707,9 +703,7 @@ public:
     void render(RenderContext&) override {}
     // Settings: the window and step limit and their dial ranges (magic 'HDTS', version 1).
     bool serialize(OutputArchive& out) const override {
-        house::Writer w{out};
-        return house::open_settings(w, house::magic("HDTS"), 1) &&
-               w(dt_.window)(dt_.limit)(dt_.window_range)(dt_.limit_range).ok;
+        return DtSystemSettings{dt_.window,dt_.limit,dt_.window_range,dt_.limit_range}.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};

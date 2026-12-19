@@ -11,6 +11,8 @@
 //   - the game's hands (the meter's valve, sprinkler cards, soil assignments) and the beds' rims (how much water a
 //     bed's walls hold above its soil, which the shovel changes) arrive as orders on a wire;
 //   - everything it knows goes out as one state on a wire, which the shell takes off its port to show and to save.
+#include "row_settings.h"
+
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -45,6 +47,22 @@ struct IrrigationModel {
     bool save_due{};                          // the shell writes the save file when it sees this
     std::uint64_t answered{};                 // the newest order applied
     const Profile& profile(int region) const;
+    // The row's settings as it saves them (magic 'HGIR'): the one definition, used by the row and by the house build.
+    bool serialize(OutputArchive& out) const {
+        house::Writer w{out};
+        if (!house::open_settings(w, house::magic("HGIR"), 1)) return false;
+        w(slots)(regulated)(minimum)(rating)(coefficient)(clock)(remainder)(flow)(pressure)(total)(rain_mm_h)(waiting)(open);
+        w(std::uint64_t(soil_cards.size()));
+        for (const auto& card : soil_cards)
+            w(card.region)(card.profile)(card.board)(card.programmed.has_value())(card.programmed.value_or(Profile{}));
+        w(std::uint64_t(profiles.size()));
+        for (const auto& [name, p] : profiles) w(name)(p);
+        w(std::uint64_t(regions.size()));
+        for (const auto& [number, r] : regions) w(number)(r);
+        w(std::uint64_t(rim.size()));
+        for (const auto& [number, litres] : rim) w(number)(litres);
+        return w.ok;
+    }
 };
 
 struct IrrigationOrder {

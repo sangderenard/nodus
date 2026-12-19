@@ -286,6 +286,19 @@ int gp_plugin_build_module_and_load(const char* module_src,
                     break;
                 }
             }
+            // canvas_tables exports only its C ABI, but a row uses Nodus's C++ classes (TensorStateLibraryTool's
+            // borrow_cpu, record_work_completion): the build-time row loop in CMakeLists.txt links canvas_tables_static
+            // for them, and so does this one. Only the members a row references are pulled from it.
+            const std::vector<std::string> static_canvas_libs = {
+                (release_dir / "canvas_tables_static.lib").generic_string(),
+                (release_dir / "libcanvas_tables_static.a").generic_string()
+            };
+            for (const auto& lib_path : static_canvas_libs) {
+                if (std::filesystem::exists(lib_path)) {
+                    cm << "target_link_libraries(" << module_name << " PRIVATE \"" << lib_path << "\")\n";
+                    break;
+                }
+            }
             const std::vector<std::string> python_row_libs = {
                 (release_dir / "nodus_python_row.lib").generic_string(),
                 (release_dir / "libnodus_python_row.a").generic_string(),

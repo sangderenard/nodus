@@ -86,8 +86,7 @@ public:
     void render(RenderContext&) override {}
     // Settings: the wire's frame size in bytes (magic 'HSDX', version 1).
     bool serialize(OutputArchive& out) const override {
-        house::Writer w{out};
-        return house::open_settings(w,house::magic("HSDX"),1) && w(std::uint32_t(frame_.size())).ok;
+        return SdlTransmitterSettings{std::uint32_t(frame_.size())}.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};

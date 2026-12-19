@@ -36,8 +36,7 @@ public:
     const char* name_cstr() const noexcept override { return "Blueprint LC transmitter"; }
     // Settings: the number of reference cards (magic 'HBPB', version 1).
     bool serialize(OutputArchive& out) const override {
-        house::Writer w{out};
-        return house::open_settings(w, house::magic("HBPB"), 1) && w(cards_).ok;
+        return BlueprintPublishSettings{cards_}.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};

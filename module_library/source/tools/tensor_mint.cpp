@@ -33,6 +33,7 @@
 // gate hands that on, on "passed", to the next bin (what "passed" refuses stays for the next tick), then takes the
 // returns waiting on "returned" and pushes them for the rows below it. New sizes are rows pushed below; nothing is
 // rewired as a bin grows down.
+#include "tensor_mint_settings.h"
 #include "tool_api.h"
 #include "value_types.h"
 #include "common/tensors/abstraction/abstract_tensor_handle.h"
@@ -94,25 +95,20 @@ public:
     // Saved state: the row's size (magic "MNT1", version 1: dtype, rank, four dims, depth), not its stock. A table cloned
     // by the parallel-expansion hook (gp_canvas_module_action) carries its mints' sizes this way.
     bool serialize(OutputArchive& out) const override {
-        const uint32_t head[2] = {kMintMagic, 1};
-        const int32_t kind[2] = {dtype_, rank_};
-        const uint64_t depth = depth_;
-        return out.write(head, sizeof(head)) && out.write(kind, sizeof(kind)) &&
-               out.write(shape_.data(), sizeof(uint64_t) * shape_.size()) && out.write(&depth, sizeof(depth));
+        MintSettings s;
+        s.dtype = dtype_;
+        s.rank = rank_;
+        s.shape = shape_;
+        s.depth = depth_;
+        return s.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
-        uint32_t head[2] = {};
-        int32_t kind[2] = {};
-        std::array<uint64_t, 4> shape{};
-        uint64_t depth = 0;
-        if (!in.read(head, sizeof(head)) || head[0] != kMintMagic || head[1] != 1 || !in.read(kind, sizeof(kind)) ||
-            !in.read(shape.data(), sizeof(uint64_t) * shape.size()) || !in.read(&depth, sizeof(depth)) ||
-            kind[1] < 0 || kind[1] > 4 || depth == 0)
-            return false;
-        dtype_ = kind[0];
-        rank_ = kind[1];
-        shape_ = shape;
-        depth_ = static_cast<size_t>(depth);
+        MintSettings s;
+        if (!s.deserialize(in)) return false;
+        dtype_ = s.dtype;
+        rank_ = s.rank;
+        shape_ = s.shape;
+        depth_ = static_cast<size_t>(s.depth);
         return true;
     }
     int32_t port_count() const override { return 1; }

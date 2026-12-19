@@ -336,7 +336,7 @@ public:
     Desk() : Board(0,3) {}
 private:
     house::Writer& save(house::Writer& w) const override {
-        return w(std::uint64_t(instances_))(bounds_)(layout_);
+        return RackDeskSettings{instances_,bounds_,layout_}.write(w);
     }
     bool load(house::Reader& r) override {
         std::uint64_t instances{};
@@ -366,7 +366,7 @@ public:
     // Settings: the instance count.
     PoseOutput() : Board(1,6) {}
 private:
-    house::Writer& save(house::Writer& w) const override { return w(std::uint64_t(instances_)); }
+    house::Writer& save(house::Writer& w) const override { return RackPoseSettings{instances_}.write(w); }
     bool load(house::Reader& r) override {
         std::uint64_t instances{};
         if (!r(instances).ok || instances > (1u<<24)) return false;
@@ -423,10 +423,7 @@ public:
     Camera() : Board(2,20) { apply(); }
 private:
     house::Writer& save(house::Writer& w) const override {
-        std::vector<std::uint8_t> defaults(s_.group_defaults.begin(),s_.group_defaults.end());
-        std::vector<std::uint64_t> members(s_.group_members.begin(),s_.group_members.end());
-        return w(std::uint64_t(s_.instances))(members)(defaults)(s_.optics_shape)(s_.optics_profiles)(s_.heads)
-            (std::uint8_t(s_.sampled_visibility))(std::uint8_t(s_.has_phong));
+        return s_.write(w);
     }
     bool load(house::Reader& r) override {
         std::uint64_t instances{};
@@ -953,7 +950,7 @@ public:
     // leaves its mask on the stack, and the mask arrives here (pin "sample_mask", or the stack's top) on a later turn.
     Filter() : Board(3,18) {}
 private:
-    house::Writer& save(house::Writer& w) const override { return w(std::uint64_t(instances_))(chip_folder_); }
+    house::Writer& save(house::Writer& w) const override { return RackFilterSettings{instances_,chip_folder_}.write(w); }
     bool load(house::Reader& r) override {
         std::uint64_t instances{};
         std::string folder;

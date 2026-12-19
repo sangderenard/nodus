@@ -23,8 +23,7 @@ public:
     void render(RenderContext&) override {}
     // Settings: the plant's rating (magic 'HPCP', version 1).
     bool serialize(OutputArchive& out) const override {
-        house::Writer w{out};
-        return house::open_settings(w, house::magic("HPCP"), 1) && w(rating_.rated_w)(rating_.rated_hz)(rating_.rated_phase_v).ok;
+        return rating_.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};

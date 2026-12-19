@@ -24,8 +24,7 @@ public:
     void render(RenderContext&) override {}
     // Settings: the card's input and output counts (magic 'HCAK', version 1).
     bool serialize(OutputArchive& out) const override {
-        house::Writer w{out};
-        return house::open_settings(w, house::magic("HCAK"), 1) && w(inputs_)(outputs_).ok;
+        return CardAskerSettings{inputs_, outputs_}.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};

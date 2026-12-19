@@ -22,8 +22,7 @@ public:
     void render(RenderContext&) override {}
     // Settings: the contract's prices, the plant's kW and the day tank's litres (magic 'HELK', version 1).
     bool serialize(OutputArchive& out) const override {
-        house::Writer w{out};
-        return house::open_settings(w, house::magic("HELK"), 1) && w(setup_.prices)(setup_.plant_kw)(setup_.day_tank_l).ok;
+        return setup_.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};

@@ -1,6 +1,12 @@
 #pragma once
 // Walk / Collide: the walker's world, its walk, the Resident's walk, the doors and curtains and the curtains'
 // fabric cards, all in its own tick. It reads only its pins; its state leaves on its state wire.
+//
+// The row "walk_collide", made with no arguments; its saved settings (magic 'WALK', WalkCollideSettings below) are the
+// walker's world as it starts: the geometry, doors, curtains and colliders, the controls, the vertical law's column
+// names, the map's places and crossings the feet move through, and which roles the walker plays (Resident, AI
+// controller, player) and which curtains it drives. A row with no settings has no world and takes empty turns.
+#include "row_settings.h"
 #include "walk_world.h"
 #include "walk_signals.h"
 #include "machine_signals.h"
@@ -11,14 +17,16 @@
 #include "common/tensors/abstraction/tensor_abi.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
-#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace studio {
@@ -34,8 +42,126 @@ inline uint64_t walk_tensor(int dtype, const Values& values) {
     }
     return handle;
 }
+
+// The walker's world in its row's saved format: every field the walk reads, in a fixed order. A reader that does not
+// find the whole record refuses it.
+inline void write_world(house::Writer& w, const WalkState& s) {
+    w(s.position)(s.yaw)(s.pitch)(s.eye_level)(s.lean_distance)(s.velocity)(s.vertical_velocity)(s.grounded);
+    w(s.minimum)(s.maximum)(s.spawn)(s.start_direction)(s.move_speed)(s.run_multiplier)(s.jump_speed)(s.sensitivity);
+    w(s.poses)(s.colliders)(s.surfaces)(s.geometry_override)(s.geometry_override_revision)(s.motion_revision);
+    w(s.vane_pose)(s.vane_pivot)(s.vane_built_heading)(s.vane_heading);
+    w(std::uint64_t(s.doors.size()));
+    for (const auto& d : s.doors) {
+        w(d.name)(d.threshold)(d.axis)(d.hinge)(d.width)(d.initial)(d.open)(d.value)(d.target)(d.locked)(d.pose)(d.panels);
+        w(d.right)(d.up)(d.normal)(d.cabinet_height)(d.paper_service)(d.track);
+    }
+    w(std::uint64_t(s.curtains.size()));
+    for (const auto& c : s.curtains) {
+        w(c.pull)(c.open_frame)(c.close_frame)(c.fps)(c.frame)(c.target_open)(c.dial_owner)(c.amounts)(c.level);
+        w(std::int32_t(c.dial_frame ? *c.dial_frame : -1))(std::int64_t(c.socket ? std::int64_t(*c.socket) : -1));
+        w(c.configuration)(c.rails)(c.faces)(c.nodes_per_leaf)(c.live_revision);
+    }
+    // The vertical law's columns, in the law's buffer order (index order), each with the value it starts with.
+    for (const auto* names : {&s.physics_in, &s.physics_out}) {
+        std::vector<std::string> ordered(names->size());
+        for (const auto& [name, index] : *names) if (index < ordered.size()) ordered[index] = name;
+        w(ordered);
+    }
+    w(s.inputs)(s.outputs);
+}
+inline void read_world(house::Reader& r, WalkState& s) {
+    r(s.position)(s.yaw)(s.pitch)(s.eye_level)(s.lean_distance)(s.velocity)(s.vertical_velocity)(s.grounded);
+    r(s.minimum)(s.maximum)(s.spawn)(s.start_direction)(s.move_speed)(s.run_multiplier)(s.jump_speed)(s.sensitivity);
+    r(s.poses)(s.colliders)(s.surfaces)(s.geometry_override)(s.geometry_override_revision)(s.motion_revision);
+    r(s.vane_pose)(s.vane_pivot)(s.vane_built_heading)(s.vane_heading);
+    std::uint64_t count{};
+    r(count);
+    if (!r.ok || count > house::Reader::kMaxCount) { r.ok = false; return; }
+    s.doors.assign(std::size_t(count), Door{});
+    for (auto& d : s.doors) {
+        r(d.name)(d.threshold)(d.axis)(d.hinge)(d.width)(d.initial)(d.open)(d.value)(d.target)(d.locked)(d.pose)(d.panels);
+        r(d.right)(d.up)(d.normal)(d.cabinet_height)(d.paper_service)(d.track);
+    }
+    r(count);
+    if (!r.ok || count > house::Reader::kMaxCount) { r.ok = false; return; }
+    s.curtains.assign(std::size_t(count), Curtain{});
+    for (auto& c : s.curtains) {
+        std::int32_t dial{};
+        std::int64_t socket{};
+        r(c.pull)(c.open_frame)(c.close_frame)(c.fps)(c.frame)(c.target_open)(c.dial_owner)(c.amounts)(c.level);
+        r(dial)(socket);
+        r(c.configuration)(c.rails)(c.faces)(c.nodes_per_leaf)(c.live_revision);
+        c.dial_frame = dial < 0 ? std::nullopt : std::optional<int>(dial);
+        c.socket = socket < 0 ? std::nullopt : std::optional<std::size_t>(std::size_t(socket));
+        c.positions.clear();
+    }
+    std::vector<std::string> in_names, out_names;
+    r(in_names)(out_names)(s.inputs)(s.outputs);
+    if (!r.ok || in_names.size() != s.inputs.size() || out_names.size() != s.outputs.size()) { r.ok = false; return; }
+    s.physics_in.clear();
+    s.physics_out.clear();
+    for (std::size_t i = 0; i < in_names.size(); ++i) s.physics_in.emplace(in_names[i], i);
+    for (std::size_t i = 0; i < out_names.size(); ++i) s.physics_out.emplace(out_names[i], i);
+    s.contacts.assign(s.colliders.size(), Collider::none);
+}
 } // namespace walk_collide_detail
 using walk_collide_detail::walk_tensor;
+
+// A place of the house map, with the surfaces its floor is made of, and a crossing between two places with the point
+// the feet approach it by: what Walk / Collide needs to tell which place the walker's feet put it in.
+struct WalkPlace {
+    std::string name;
+    std::vector<Support> surfaces;
+};
+struct WalkCrossing {
+    std::string from, to;
+    Vec approach{};
+};
+
+// The row's settings in its own format (magic 'WALK', version 1): the one definition, used by the row and by the house build.
+struct WalkCollideSettings {
+    WalkState world;                       // the walker's world as it starts
+    bool resident{}, controller{}, player{};   // the Resident's walk, the AI controller, the player's controls
+    std::int32_t avatar_pose{};            // the pose of the Resident's body
+    Vec eye{}, target{};                   // where the walker starts and what it looks at; spawn and direction follow
+    double authored_eye{};                 // the eye's height above the floor the camera was authored at
+    std::vector<std::uint64_t> driven;     // the curtains it drives through spring fabric cards, in pin order
+    std::vector<WalkPlace> places;
+    std::vector<WalkCrossing> crossings;
+    bool serialize(OutputArchive& out) const {
+        house::Writer w{out};
+        if (!house::open_settings(w, house::magic("WALK"), 1)) return false;
+        walk_collide_detail::write_world(w, world);
+        w(resident)(controller)(player)(avatar_pose)(eye)(target)(authored_eye)(driven);
+        w(std::uint64_t(places.size()));
+        for (const auto& p : places) w(p.name)(p.surfaces);
+        w(std::uint64_t(crossings.size()));
+        for (const auto& c : crossings) w(c.from)(c.to)(c.approach);
+        return w.ok;
+    }
+    bool deserialize(InputArchive& in) {
+        house::Reader r{in};
+        if (!house::open_settings(r, house::magic("WALK"), 1)) return false;
+        WalkCollideSettings read;
+        walk_collide_detail::read_world(r, read.world);
+        r(read.resident)(read.controller)(read.player)(read.avatar_pose)(read.eye)(read.target)(read.authored_eye)(read.driven);
+        std::uint64_t count{};
+        r(count);
+        if (!r.ok || count > house::Reader::kMaxCount) return false;
+        read.places.resize(std::size_t(count));
+        for (auto& p : read.places) r(p.name)(p.surfaces);
+        r(count);
+        if (!r.ok || count > house::Reader::kMaxCount) return false;
+        read.crossings.resize(std::size_t(count));
+        for (auto& c : read.crossings) r(c.from)(c.to)(c.approach);
+        if (!r.ok) return false;
+        for (const auto curtain : read.driven)
+            if (curtain >= read.world.curtains.size() || !read.world.curtains[std::size_t(curtain)].socket) return false;
+        *this = std::move(read);
+        return true;
+    }
+};
+
 // The AI's motion order: a walk command for the player's walker or the Resident's.
 struct AiMotion {
     WalkCommand command;
@@ -53,8 +179,6 @@ class WalkCollideTool final : public ITool {
 public:
     using Order = std::array<double,6>;
     using Receipt = std::array<double,8>;
-    // Which place the walker's feet put it in when it leaves `room`: the map's crossings, a fixed part of its build.
-    using Crossing = std::function<std::optional<int64_t>(int64_t room,const Vec& position,double height)>;
     struct WalkOrder { int64_t ticket{}; WalkCommand command{}; };
     // A player command Walk / Collide applied, or routed to the Resident when the receivers are swapped.
     struct PlayerCommand { uint32_t routed{}; uint32_t reserved{}; WalkCommand command{}; };
@@ -72,14 +196,17 @@ public:
     };
     struct WalkReceipt { int64_t ticket{}, result{}; };
     // Walk / Collide owns its world: nothing outside reads or writes it; the world's state leaves on its state wire.
-    WalkCollideTool(std::shared_ptr<WalkWorld> world, bool resident, bool controller, Crossing crossing, bool player,
-                    int avatar_pose, std::vector<std::size_t> curtains={})
-        : world_(std::move(world)), resident_(resident), controller_(controller), crossing_(std::move(crossing)),
-          player_(player), avatar_pose_(avatar_pose) {
-        for (const auto curtain : curtains) drives_.push_back({curtain});
-    }
+    // Made with no arguments; the world, its roles and its map come from the saved settings.
+    WalkCollideTool() = default;
     ~WalkCollideTool() override { for (auto& drive : drives_) if (drive.pending) nodus_tensor_destroy(drive.pending); }
-    const char* id_cstr() const noexcept override { return "nodus.studio.walk_collide"; }
+    bool serialize(OutputArchive& out) const override { return settings_.serialize(out); }
+    bool deserialize(InputArchive& in) override {
+        WalkCollideSettings read;
+        if (!read.deserialize(in)) return false;
+        adopt(std::move(read));
+        return true;
+    }
+    const char* id_cstr() const noexcept override { return "walk_collide"; }
     const char* name_cstr() const noexcept override { return "Walk / Collide"; }
     void initialize(const ToolInitContext&) override {}
     void shutdown() override {}
@@ -334,7 +461,7 @@ private:
                 command.operation=WalkOperation::walk;
             if (command.operation!=WalkOperation{}) {
                 result=world.apply(actor,command);
-                if (const auto target=crossing_(room,actor.position,actor.height())) room=*target;
+                if (const auto target=crossing(room,actor.position,actor.height())) room=*target;
                 next=actor.position-Vec{0,actor.height(),0};
                 studio::machines::MapOrder move{studio::machines::MapOrder::occupant,0,room,0,++move_tag_};
                 move.feet={next[0],next[1],next[2]};
@@ -541,10 +668,80 @@ private:
         }
     }
 
+    // The settings the row was given become its running state: a world of its own, its roles, its drives, its map.
+    void adopt(WalkCollideSettings read) {
+        for (auto& drive : drives_) if (drive.pending) nodus_tensor_destroy(drive.pending);
+        drives_.clear();
+        settings_ = std::move(read);
+        world_ = std::make_shared<WalkWorld>(settings_.world);
+        start(*world_, settings_);
+        resident_ = settings_.resident;
+        controller_ = settings_.controller;
+        player_ = settings_.player;
+        avatar_pose_ = settings_.avatar_pose;
+        for (const auto curtain : settings_.driven) drives_.push_back({std::size_t(curtain)});
+        crossings_.clear();
+        const auto place = [&](const std::string& name) {
+            const auto found = std::ranges::find_if(settings_.places,[&](const WalkPlace& p) { return p.name==name; });
+            return found==settings_.places.end() ? int64_t(-1) : int64_t(found-settings_.places.begin());
+        };
+        for (const auto& edge : settings_.crossings) crossings_.push_back({place(edge.from),place(edge.to),edge.approach});
+    }
+    // The world as the walker starts: its colliders fitted to their poses, its dial curtains at their dials, its start
+    // spawn (a step back from the eye where a floor supports it) and direction, and the vertical law's fixed inputs.
+    static void start(WalkWorld& world, const WalkCollideSettings& given) {
+        for (auto& box : world.colliders)
+            box.update(box.pose>0 && std::size_t(box.pose)<world.poses.size() ? world.poses[std::size_t(box.pose)] : identity);
+        for (auto& curtain : world.curtains)
+            if (!curtain.amounts.empty()) curtain.set_level(curtain.amounts[std::size_t(curtain.sample())]);
+        const auto direction=given.target-given.eye;
+        if (dot(direction,direction)>0.) {
+            world.start_direction=direction;
+            const Vec setback=given.eye-Vec{direction[0],0,direction[2]}*.34;
+            const bool supported=std::any_of(world.surfaces.begin(),world.surfaces.end(),[&](const Support& surface) {
+                return std::abs(surface.origin[1]-(setback[1]-given.authored_eye))<.046 && surface.contains(setback[0],setback[2]);
+            });
+            world.spawn=supported?setback:given.eye;
+            world.stand_at_spawn();
+        }
+        const auto set=[&](const char* name,double value) {
+            if (const auto found=world.physics_in.find(name); found!=world.physics_in.end()) world.inputs[found->second]=value;
+        };
+        set("radius",WalkState::radius);
+        set("minimum_x",world.minimum[0]); set("maximum_x",world.maximum[0]);
+        set("minimum_y",world.minimum[1]+WalkActor::eye_height-WalkState::radius); set("maximum_y",world.maximum[1]);
+        set("minimum_z",world.minimum[2]); set("maximum_z",world.maximum[2]);
+    }
+    // Which place the walker's feet put it in when it leaves `room`: the map's crossings, a fixed part of its build.
+    std::optional<int64_t> crossing(int64_t at,const Vec& position,double height) const {
+        if (at<0 || std::size_t(at)>=settings_.places.size()) return std::nullopt;
+        const auto on=[&](const WalkPlace& p) {
+            return std::any_of(p.surfaces.begin(),p.surfaces.end(),[&](const Support& s) {
+                return std::abs(position[1]-height-s.origin[1])<.075 && s.contains(position[0],position[2]);
+            });
+        };
+        if (on(settings_.places[std::size_t(at)])) return std::nullopt;
+        double distance=std::numeric_limits<double>::infinity();
+        int64_t target=-1;
+        for (const auto& edge:crossings_) {
+            if (edge.from!=at && edge.to!=at) continue;
+            const auto next=edge.from==at?edge.to:edge.from;
+            if (next<0 || !on(settings_.places[std::size_t(next)])) continue;
+            const auto delta=edge.approach-position;
+            if (dot(delta,delta)>=distance) continue;
+            distance=dot(delta,delta);
+            target=next;
+        }
+        if (target<0) return std::nullopt;
+        return target;
+    }
+    struct ResolvedCrossing { int64_t from{}, to{}; Vec approach{}; };
+
+    WalkCollideSettings settings_;
     std::shared_ptr<WalkWorld> world_;
+    std::vector<ResolvedCrossing> crossings_;
     std::vector<Mat> sent_poses_;
     bool resident_{}, controller_{};
-    Crossing crossing_;
     WalkActor resident_actor_;
     studio::machines::ResidentPlace resident_place_{};
     int64_t move_tag_{}, ai_sequence_{}, ai_count_{};

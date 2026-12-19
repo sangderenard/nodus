@@ -20,8 +20,7 @@ class HouseMap final : public ITool {
 public:
     const char* id_cstr() const noexcept override { return "house_map"; }
     bool serialize(OutputArchive& out) const override {
-        house::Writer w{out};
-        return house::open_settings(w, house::magic("HMAP"), 1) && w(local_)(std::uint64_t(capacity_))(std::uint64_t(identity_bytes_)).ok;
+        return HouseMapSettings{local_, std::uint64_t(capacity_), std::uint64_t(identity_bytes_)}.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};

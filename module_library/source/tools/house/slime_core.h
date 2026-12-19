@@ -7,6 +7,7 @@
 // Orders on a controls pin (SlimeCommand.dial): a dial index turns that dial by steps; dials.size() holds or lets
 // go; +1 resets; +2 runs or pauses; +3 steps once while paused; +4 turns room scheduling on or off; +5+i sets dial i
 // to the order's value (elapsed).
+#include "row_settings.h"
 #include "slime_frame.h"
 #include "tool_api.h"
 
@@ -74,6 +75,34 @@ struct DtStatus {
     double window{}, limit{}, next{}, last_step_s{};
     std::uint64_t clock_due{}, clock_returned{}, clock_runs{}, clock_offers{};
     std::uint32_t running{1}, room_scheduled{}, last_substeps{};
+};
+
+// The settings of the row "slime_core" (magic 'HSLC', version 1), in its own format: the row saves through `write`, and
+// the house build lays the row with `serialize`. The dials, the scalar law's and the particle law's port order, and the
+// table field each law port is (law_bind: port name -> field).
+struct SlimeCoreSettings {
+    std::array<SlimeDial,slime_dials.size()> dials{};
+    std::vector<std::string> order, batch_order;
+    std::map<std::string,std::string> law_bind;
+    house::Writer& write(house::Writer& w) const {
+        std::vector<std::string> pins, fields;
+        for (const auto& [pin,field] : law_bind) { pins.push_back(pin); fields.push_back(field); }
+        return w(dials)(order)(batch_order)(pins)(fields);
+    }
+    bool serialize(OutputArchive& out) const {
+        house::Writer w{out};
+        return house::open_settings(w, house::magic("HSLC"), 1) && write(w).ok;
+    }
+};
+// The settings of the row "dt_system" (magic 'HDTS', version 1): the window and the step limit and their dial ranges.
+struct DtSystemSettings {
+    double window{1./60.}, limit{1./240.};
+    DtRange window_range{1./1000.,1.,1./1000.}, limit_range{1.e-5,1./60.,1.e-5};
+    house::Writer& write(house::Writer& w) const { return w(window)(limit)(window_range)(limit_range); }
+    bool serialize(OutputArchive& out) const {
+        house::Writer w{out};
+        return house::open_settings(w, house::magic("HDTS"), 1) && write(w).ok;
+    }
 };
 
 // Row "slime_core": settings (magic 'HSLC'): dials, order, batch_order, law_bind (pin -> table field). No law is

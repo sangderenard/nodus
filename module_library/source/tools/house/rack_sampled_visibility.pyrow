@@ -1,4 +1,4 @@
-NODUSPYROW 1
+NODUSPYROW 2
 MODE INTERPRETED
 TOOL_ID "nodus.studio.geometry.sampled_visibility"
 TOOL_NAME "Geometry Filter visibility chip"

@@ -19,8 +19,7 @@ public:
     const char* id_cstr() const noexcept override { return "hal_mux"; }
     // Settings: each lamp's encoding (-1 none, 0 RGB, 1 HSL) and its initial pins (magic 'HHMX', version 1).
     bool serialize(OutputArchive& out) const override {
-        house::Writer w{out};
-        return house::open_settings(w,house::magic("HHMX"),1) && w(lamps_)(status_.pins).ok;
+        return HalMuxSettings{lamps_,status_.pins}.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};

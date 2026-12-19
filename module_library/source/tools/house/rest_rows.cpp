@@ -20,7 +20,7 @@ public:
     // Settings: the game's address and its route port (magic 'HSBI', version 1).
     bool serialize(OutputArchive& out) const override {
         house::Writer w{out};
-        return house::open_settings(w,house::magic("HSBI"),1) && w(ip_)(port_).ok;
+        return house::open_settings(w,house::magic("HSBI"),1) && SpeakToMeBridgeSettings{ip_,port_}.write(w).ok;
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};
@@ -160,8 +160,7 @@ public:
     const char* id_cstr() const noexcept override { return "rest_dispatch"; }
     // Settings: the number of cards and of routes in its table (magic 'HRDS', version 1).
     bool serialize(OutputArchive& out) const override {
-        house::Writer w{out};
-        return house::open_settings(w,house::magic("HRDS"),1) && w(std::uint64_t(pending.size()))(std::uint64_t(routes)).ok;
+        return RestDispatchSettings{std::uint64_t(pending.size()),std::uint64_t(routes)}.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};

@@ -26,11 +26,7 @@ public:
     const char* id_cstr() const noexcept override { return "object_class"; }
     // Settings: its class, its fields and the object's bytes (magic 'OCLS', version 1).
     bool serialize(OutputArchive& out) const override {
-        house::Writer w{out};
-        if (!house::open_settings(w, house::magic("OCLS"), 1)) return false;
-        w(class_)(bytes_)(std::uint64_t(fields_.size()));
-        for (const auto& f : fields_) w(f.name)(f.count)(f.itemsize)(f.offset)(std::uint8_t(f.fed ? 1 : 0));
-        return w.ok;
+        return ObjectClassSettings{class_, bytes_, fields_}.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};
@@ -170,8 +166,7 @@ public:
     const char* id_cstr() const noexcept override { return "object_store"; }
     // Setting: the class count (magic 'OSTO', version 1).
     bool serialize(OutputArchive& out) const override {
-        house::Writer w{out};
-        return house::open_settings(w, house::magic("OSTO"), 1) && w(classes_).ok;
+        return ObjectStoreSettings{classes_}.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};

@@ -17,28 +17,9 @@ namespace studio::machines {
 namespace {
 using Field = InventoryField;
 
-// The config's saved form: counts, then plain values (magic 'INVT', version 1). Every count is bounded on reading.
+// The config's saved form: counts, then plain values (magic 'INVT', version 2). Every count is bounded on reading.
 constexpr std::uint64_t max_entries = 1u << 20;
-using U64 = std::uint64_t;
-void put(house::Writer& w, std::size_t v) { w(U64(v)); }
-void put(house::Writer& w, const std::vector<std::size_t>& v) { w(U64(v.size())); for (const auto e : v) put(w,e); }
-void put(house::Writer& w, const std::vector<bool>& v) { w(U64(v.size())); for (const bool e : v) w(std::uint8_t(e ? 1 : 0)); }
-void put(house::Writer& w, const std::string& s) { w(s); }
-void put(house::Writer& w, const std::vector<std::string>& v) { w(U64(v.size())); for (const auto& e : v) w(e); }
-void put(house::Writer& w, const std::optional<std::size_t>& v);
-void put(house::Writer& w, const InventoryKnob& k) {
-    w(U64(k.board))(std::int32_t(k.plate))(std::uint8_t(k.requires_revised_plate ? 1 : 0))(k.revision);
-}
-void put(house::Writer& w, const InventoryMount& m) {
-    put(w,m.boards);
-    put(w,m.plate);
-    put(w,m.variant_plate);
-}
-void put(house::Writer& w, const std::optional<std::size_t>& v) { w(std::uint8_t(v ? 1 : 0))(U64(v.value_or(0))); }
-template <class V> void put(house::Writer& w, const std::map<std::size_t,V>& m) {
-    w(U64(m.size()));
-    for (const auto& [k,v] : m) { put(w,k); put(w,v); }
-}
+using inventory_format::U64;
 bool get(house::Reader& r, std::size_t& v) { U64 x{}; if (!r(x).ok) return false; v = std::size_t(x); return true; }
 bool get(house::Reader& r, std::vector<std::size_t>& v) {
     U64 n{};
@@ -96,30 +77,27 @@ class Inventory final : public ITool {
 public:
     Inventory() { reset(); }
     const char* id_cstr() const noexcept override { return "inventory"; }
-    // Settings: the table's shape and every config map (magic 'INVT', version 1).
+    // Settings: the table's shape and every config map (magic 'INVT', version 2).
     bool serialize(OutputArchive& out) const override {
-        house::Writer w{out};
-        if (!house::open_settings(w, house::magic("INVT"), 1)) return false;
-        put(w,c_.width); put(w,c_.actors);
-        put(w,c_.release); put(w,c_.rack_mounts); put(w,c_.harness_plates);
-        put(w,c_.bench_parent); put(w,c_.cover_of_fastener); put(w,c_.panel_cover);
-        put(w,c_.revisions);
-        put(w,c_.output_items); put(w,c_.workpieces); put(w,c_.fixed_bins); put(w,c_.portable);
-        put(w,c_.mounts); put(w,c_.mount_revisions); put(w,c_.knobs); put(w,c_.covers);
-        put(w,c_.override_sockets); put(w,c_.override_cards);
-        return w.ok;
+        return inventory_format::save(c_,out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};
         InventoryConfig c;
-        if (!house::open_settings(r,house::magic("INVT"),1) || !get(r,c.width) || !get(r,c.actors) ||
+        if (!house::open_settings(r,house::magic("INVT"),2) || !get(r,c.width) || !get(r,c.actors) ||
             !get(r,c.release) || !get(r,c.rack_mounts) || !get(r,c.harness_plates) ||
             !get(r,c.bench_parent) || !get(r,c.cover_of_fastener) || !get(r,c.panel_cover) ||
             !get(r,c.revisions) || !get(r,c.output_items) || !get(r,c.workpieces) || !get(r,c.fixed_bins) ||
             !get(r,c.portable) || !get(r,c.mounts) || !get(r,c.mount_revisions) || !get(r,c.knobs) ||
             !get(r,c.covers) || !get(r,c.override_sockets) || !get(r,c.override_cards))
             return false;
+        U64 starting{};
+        if (!r(starting).ok || (starting != 0 && starting != U64(Field::count))) return false;
+        c.initial.resize(std::size_t(starting));
+        for (auto& field : c.initial) if (!r(field).ok) return false;
         if (c.width > max_entries || c.actors > max_entries || c.actors*c.width > max_entries) return false;
+        for (std::size_t f = 0; f < c.initial.size(); ++f)
+            if (c.initial[f].size() != size_of(c, Field(f), c.revisions.size())) return false;
         c_ = std::move(c);
         reset();
         return true;
@@ -164,13 +142,16 @@ public:
 private:
     void reset() {
         const auto items = c_.revisions.size();
-        for (int f = 0; f < int(Field::count); ++f) fields_[f].assign(size_of(Field(f),items),0);
+        for (int f = 0; f < int(Field::count); ++f) fields_[f].assign(size_of(c_,Field(f),items),0);
+        if (c_.initial.size() == std::size_t(Field::count))
+            for (int f = 0; f < int(Field::count); ++f)
+                if (c_.initial[f].size() == fields_[f].size()) fields_[f] = c_.initial[f];
         dirty_ = true;
     }
-    std::size_t size_of(Field f, std::size_t items) const {
+    static std::size_t size_of(const InventoryConfig& c, Field f, std::size_t items) {
         switch (f) {
-        case Field::selected: return c_.actors;
-        case Field::slots: return c_.actors*c_.width;
+        case Field::selected: return c.actors;
+        case Field::slots: return c.actors*c.width;
         case Field::workbench: return 1;
         default: return items;
         }

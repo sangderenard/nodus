@@ -1,6 +1,793 @@
 // build_offices: see house_build.h.
+//
+// The Blueprint and its projector, the chip programmer, the Fabricator Server's panel order card, the sheet motion
+// cards, the printers' and the paper's Wi-Fi, the RestRoute service, the HAL panel, the Game events pair, the Joystick
+// Reader and the Antenna Driver. Each reads the declarations it owns and lays what they name; nothing here runs the
+// house. What each machine did once at start (loading its data into its fields, loading the map's files) is a BIOS row
+// of its power board (field_init, file_source), so it runs on the turn the machine comes on.
+//
+// Machine names are the declarations' names, and the machine holding a board is the board's identity up to its last '/'
+// (the old boot's way); a machine another subsystem laid is found by its identity and used, never made twice.
 #include "house_build.h"
 
+#include "house/blueprint_rows.h"
+#include "house/field_init.h"
+#include "house/field_mail.h"
+#include "house/file_source.h"
+#include "house/game_io_rows.h"
+#include "house/hal_panel.h"
+#include "house/machine_signals.h"
+#include "house/rest_rows.h"
+#include "house/signal_relays.h"
+#include "nodus_shell_contract.h"
+#include "python_row_workflow.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iterator>
+#include <map>
+#include <optional>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <tuple>
+#include <vector>
+
 namespace house_build {
-void build_offices(HouseBuild&) {}
+namespace {
+
+namespace fs = std::filesystem;
+using studio::machines::FieldInitSettings;
+
+constexpr int contact(int row, int pin = 0) { return GP_CANVAS_ROW_PORT_CONTACT_BASE + row * GP_CANVAS_ROW_PORT_STRIDE + pin; }
+
+NodusHeadlessFifoConfig fifo(int bytes, int slots, int keep = 0) { return {bytes, slots, keep, -1, 2, 0, 0}; }
+// A wire of tensor handles (the signal wires, the DVI-D and Wi-Fi tensor wires): eight bytes a packet.
+NodusHeadlessFifoConfig tensors(int slots) { return {8, slots, 0, nodus_headless_abstract_tensor_type_id(), 2, 16, 0}; }
+
+std::string read_bytes(const fs::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("Cannot read " + path.string());
+    return std::string(std::istreambuf_iterator<char>(in), {});
+}
+
+std::string utf8(const fs::path& path) {
+    const auto u = path.generic_u8string();
+    return std::string(u.begin(), u.end());
+}
+
+// A line's next quoted word.
+std::string word(std::istringstream& in, const char* what) {
+    std::string s;
+    if (!(in >> std::quoted(s))) throw std::runtime_error(std::string("Invalid declaration: ") + what);
+    return s;
+}
+template <class T> T number(std::istringstream& in, const char* what) {
+    T v{};
+    if (!(in >> v)) throw std::runtime_error(std::string("Invalid declaration: ") + what);
+    return v;
+}
+bool more(std::istringstream& in) { return (in >> std::ws) && !in.eof(); }
+
+std::string owner_of(const std::string& board) {
+    const auto slash = board.rfind('/');
+    if (slash == std::string::npos) throw std::runtime_error(board + " names no machine (its identity has no '/')");
+    return board.substr(0, slash);
+}
+
+// The class text of a table: a packaged class (or the given one) with the machine's power board fields after its name.
+std::string with_power(const std::string& class_text) {
+    if (class_text.find("field powered ") != std::string::npos) return class_text;
+    const auto first = class_text.find('\n');
+    const auto second = first == std::string::npos ? first : class_text.find('\n', first + 1);
+    if (second == std::string::npos || class_text.compare(0, first, "nodus.table-class.v1") != 0)
+        throw std::runtime_error("A table class does not open with its identity");
+    return class_text.substr(0, second + 1) + kPowerBoardFields + class_text.substr(second + 1);
+}
+std::string classed(const std::string& name, const std::string& fields = {}) {
+    return "nodus.table-class.v1\nclass " + name + "\n" + kPowerBoardFields + fields;
+}
+
+// A machine with no power model of its own (the network, the Blueprint, the I/O boards): always on. A machine with a
+// supply the house wires to its latch: on at 85 V, off below 60 V, after two turns of good supply.
+Bytes always_on() { return latch_settings(3, 85., 60., 1); }
+Bytes on_mains() { return latch_settings(0, 85., 60., 2); }
+
+// A machine in a parent canvas, found by its identity when another subsystem laid it, else made.
+struct Machine {
+    NodusHeadlessGraph* canvas{};
+    NodusHeadlessGraph* parent{};
+    int holder{-1};
+};
+int place_table(HouseBuild& h, const std::string& identity, NodusHeadlessGraph** canvas) {
+    NodusHeadlessGraph* where = nullptr;
+    const int t = nodus_headless_find_place(h.top, ("@" + identity).c_str(), &where);
+    if (canvas) *canvas = where;
+    return t;
+}
+Machine machine_of(HouseBuild& h, NodusHeadlessGraph* parent, const std::string& name) {
+    NodusHeadlessGraph* where = nullptr;
+    const int t = place_table(h, name, &where);
+    if (t >= 0) {
+        auto* child = nodus_headless_row_canvas(where, t, 0);
+        if (!child) throw std::runtime_error(name + " is a table, not a machine");
+        return {child, where, t};
+    }
+    int holder = -1;
+    auto* child = h.machine(parent, name, &holder);
+    return {child, parent, holder};
+}
+// A table of a canvas by its identity: the one already there (another subsystem laid it), else a new one.
+// `existing` is set when it was already there.
+int table_of(HouseBuild& h, NodusHeadlessGraph* canvas, const std::string& identity, bool* existing = nullptr) {
+    NodusHeadlessGraph* where = nullptr;
+    const int t = place_table(h, identity, &where);
+    if (existing) *existing = t >= 0;
+    if (t < 0) return h.table(canvas, identity);
+    if (where != canvas) throw std::runtime_error(identity + " is a table of another machine");
+    return t;
+}
+// The canvas row takes up the canvas ports declared since its canvas was last handed out.
+void refresh(const Machine& m) {
+    if (m.parent && m.holder >= 0) nodus_headless_row_canvas(m.parent, m.holder, 0);
+}
+
+void edge(NodusHeadlessGraph* canvas, int from, int from_contact, int to, int to_contact, const NodusHeadlessFifoConfig& config,
+          const std::string& what) {
+    const GP_CanvasEdgeDesc ends{from, from_contact, to, to_contact};
+    const int e = nodus_headless_add_edge(canvas, &ends, 0);
+    if (e < 0 || !nodus_headless_configure_edge_fifo(canvas, e, &config)) throw std::runtime_error("Cannot wire " + what);
+}
+// A canvas's own input port, wired to a table's contact.
+void port_in(NodusHeadlessGraph* canvas, const std::string& name, int table, int table_contact,
+             const NodusHeadlessFifoConfig& config) {
+    const int p = nodus_headless_declare_canvas_port(canvas, name.c_str(), GP_CANVAS_PORT_IN, 1);
+    if (p < 0) throw std::runtime_error("Cannot declare the port " + name);
+    edge(canvas, nodus_headless_canvas_root_module(canvas), p, table, table_contact, config, name);
+}
+// A table's contact wired to a canvas's own output port.
+void port_out(NodusHeadlessGraph* canvas, const std::string& name, int table, int table_contact,
+              const NodusHeadlessFifoConfig& config) {
+    const int p = nodus_headless_declare_canvas_port(canvas, name.c_str(), GP_CANVAS_PORT_OUT, 1);
+    if (p < 0) throw std::runtime_error("Cannot declare the port " + name);
+    edge(canvas, table, table_contact, nodus_headless_canvas_root_module(canvas), p, config, name);
+}
+
+// A python chip deployed from a packaged descriptor: its tool id. A card whose own build is kept apart from the others'
+// (the Wi-Fi radios) takes its own module library.
+std::string python_chip(HouseBuild& h, const std::string& relative, bool isolate = false) {
+    static std::map<std::string, std::string> deployed;
+    const auto descriptor = h.packaged(relative);
+    auto& id = deployed[descriptor.string()];
+    if (!id.empty()) return id;
+    auto library = descriptor.parent_path() / "module_library";
+    if (isolate) library /= descriptor.filename();
+    GP_PythonRowDeploymentReport report{};
+    char tool[1024]{};
+    if (!nodus_headless_deploy_python_row(descriptor.string().c_str(), "cpython", nullptr, nullptr, nullptr, nullptr, NODUS_REPO_ROOT,
+                                          library.string().c_str(), &report, tool, sizeof(tool), nullptr, 0, nullptr, 0))
+        throw std::runtime_error("Cannot deploy the Python chip " + relative);
+    return id = tool;
+}
+int chip_row(NodusHeadlessGraph* canvas, int table, const std::string& tool_id) {
+    const int r = nodus_headless_bind_plugin_tool(canvas, table, tool_id.c_str());
+    if (r < 0) throw std::runtime_error("Cannot put the chip " + tool_id + " in its table");
+    return r;
+}
+
+// A stack table's input and output: an Input row before every row and an Output row after (the shape a Python chip
+// reads and writes its stack in). The rows keep their settings. Contact 0 is the table's input, contact 1 its output.
+void wrap_stack_io(NodusHeadlessGraph* g, int table) {
+    const int n = nodus_headless_get_module_row_count(g, table);
+    struct Row { GP_CanvasModuleRowInfo info{}; std::string id; std::vector<std::uint8_t> state; };
+    std::vector<Row> rows(static_cast<std::size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        auto& row = rows[static_cast<std::size_t>(i)];
+        char id[1024]{};
+        if (!nodus_headless_get_module_row(g, table, i, &row.info, id, sizeof(id))) throw std::runtime_error("Cannot read a row");
+        row.id = id;
+        std::size_t size = 0;
+        row.state.assign(1 << 16, 0);
+        if (!nodus_headless_get_row_state(g, table, i, row.state.data(), row.state.size(), &size) && size > row.state.size()) {
+            row.state.assign(size, 0);
+            nodus_headless_get_row_state(g, table, i, row.state.data(), row.state.size(), &size);
+        }
+        row.state.resize(size);
+    }
+    std::vector<GP_CanvasModuleRowDesc> descs;
+    descs.push_back({0, 0, 1, 0, nullptr});
+    for (const auto& row : rows) descs.push_back({row.info.kind, row.info.tool, row.info.attachment_count, row.info.tool_origin, row.id.c_str()});
+    descs.push_back({2, 0, 1, 0, nullptr});
+    if (!nodus_headless_set_module_rows(g, table, descs.data(), static_cast<std::int32_t>(descs.size())))
+        throw std::runtime_error("Cannot give a table its input and output");
+    for (int i = 0; i < n; ++i) {
+        const auto& state = rows[static_cast<std::size_t>(i)].state;
+        if (!state.empty() && !nodus_headless_set_row_state(g, table, i + 1, state.data(), state.size()))
+            throw std::runtime_error("A row lost its settings");
+    }
+}
+
+// A machine whose canvas is a saved canvas: its text becomes the nested canvas the machine's canvas row holds. (The
+// canvas row's own saved form, 'NCR1' v1 and the canvas text; HouseBuild::machine takes only an empty one.)
+Machine machine_from_canvas(HouseBuild& h, NodusHeadlessGraph* parent, const std::string& name, const std::string& canvas_text) {
+    const int holder = h.table(parent, name);
+    MemoryOutputArchive out;
+    const std::uint32_t header[] = {0x3152434E, 1};
+    const std::uint64_t size = canvas_text.size();
+    out.write(header, sizeof(header));
+    out.write(&size, sizeof(size));
+    out.write(canvas_text.data(), canvas_text.size());
+    const int r = h.row(parent, holder, "canvas_row", out.bytes);
+    Machine m{nodus_headless_row_canvas(parent, holder, r), parent, holder};
+    if (!m.canvas) throw std::runtime_error("Missing the canvas of " + name);
+    return m;
+}
+
+std::string cable_text(int bytes, int slots) { return "bytes " + std::to_string(bytes) + " slots " + std::to_string(slots); }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The RestRoute service: a table of the routes' columns, the dispatcher over it, and a card table for each Ethernet card.
+void lay_rest(HouseBuild& h) {
+    auto services = h.lines_of("map_rest_service");
+    if (services.empty()) {
+        if (h.has("map_rest_route") || h.has("map_rest_wire")) throw std::runtime_error("A RestRoute with no service");
+        return;
+    }
+    if (services.size() != 1) throw std::runtime_error("One RestRoute service only");
+    const auto identity = word(services[0], "RestRoute identity");
+    word(services[0], "RestRoute topology");   // the old stored table: the service table is laid here
+    // (its native lookup library is not used: the dispatcher answers from the table's columns)
+
+    struct Route { std::int64_t ip{}, port{}, local{}, actions{}; };
+    std::vector<Route> routes;
+    for (auto& line : h.lines_of("map_rest_route")) {
+        Route r;
+        r.ip = number<std::int64_t>(line, "RestRoute ip");
+        r.port = number<std::int64_t>(line, "RestRoute port");
+        r.local = number<std::int64_t>(line, "RestRoute local port");
+        r.actions = number<std::int64_t>(line, "RestRoute actions");
+        routes.push_back(r);
+    }
+    std::sort(routes.begin(), routes.end(), [](const Route& a, const Route& b) { return std::tie(a.ip, a.port) < std::tie(b.ip, b.port); });
+    for (std::size_t i = 1; i < routes.size(); ++i)
+        if (std::tie(routes[i - 1].ip, routes[i - 1].port) == std::tie(routes[i].ip, routes[i].port))
+            throw std::runtime_error("Duplicate RestRoute address");
+
+    struct Card { int request{}, reply{}; };
+    std::map<std::string, Card> cards;
+    for (auto& line : h.lines_of("map_rest_wire")) {
+        const auto card = word(line, "RestRoute card");
+        std::string direction;
+        int slots{};
+        if (!(line >> direction >> slots) || (direction != "request" && direction != "reply") || slots < 1)
+            throw std::runtime_error("Invalid RestRoute FIFO");
+        auto& capacity = direction == "request" ? cards[card].request : cards[card].reply;
+        if (capacity) throw std::runtime_error("Duplicate RestRoute FIFO for " + card);
+        capacity = slots;
+    }
+    if (cards.empty() || cards.size() * 2 > GP_CANVAS_ROW_PORT_STRIDE || routes.empty())
+        throw std::runtime_error("Incomplete RestRoute service or too many Ethernet cards for one row");
+
+    const auto machine = machine_of(h, h.house, identity);
+    auto* canvas = machine.canvas;
+    if (!nodus_headless_set_scheduler_mode(canvas, 1)) throw std::runtime_error("Cannot schedule the RestRoute canvas");
+
+    // The service table: the routes' columns, loaded at start, then the dispatcher over them.
+    const std::string service_name = identity + "/RestRoute";
+    const int service = h.table(canvas, service_name);
+    std::string fields;
+    for (const char* name : {"game_ip", "game_port", "local_port", "action_count"})
+        fields += std::string("field ") + name + " int64 " + std::to_string(routes.size()) + "\n";
+    h.table_class(canvas, service, classed("RestRoute", fields));
+    std::vector<std::int64_t> ip, port, local, actions;
+    for (const auto& r : routes) { ip.push_back(r.ip); port.push_back(r.port); local.push_back(r.local); actions.push_back(r.actions); }
+    FieldInitSettings columns;
+    columns.set("game_ip", ip).set("game_port", port).set("local_port", local).set("action_count", actions);
+    h.power_board(canvas, service, always_on(), {{"field_init", saved(columns)}});
+    h.row(canvas, service, "rest_dispatch", saved(studio::machines::RestDispatchSettings{cards.size(), routes.size()}));
+
+    int index = 0;
+    for (const auto& [card, link] : cards) {
+        if (!link.request || !link.reply) throw std::runtime_error("Missing RestRoute FIFO for " + card);
+        // Named by the card, so the house's cables find them: "orders <card>", "replies <card>".
+        const std::string table_name = identity + " route " + card;
+        const int table = h.table(canvas, table_name);
+        const int orders = h.row(canvas, table, "ethernet_orders");
+        const auto order = studio::machines::RestOrder{}.size() * sizeof(std::int64_t);
+        h.cable("@" + table_name + ".*:request > @" + service_name + ".*:request_" + std::to_string(index),
+                cable_text(int(order), link.request));
+        h.cable("@" + service_name + ".*:reply_" + std::to_string(index) + " > @" + table_name + ".*:reply",
+                cable_text(int(order), link.reply));
+        port_in(canvas, "orders " + card, table, contact(orders, 0), fifo(int(order), link.request));
+        port_out(canvas, "replies " + card, table, contact(orders, 3), fifo(int(order), link.reply));
+        ++index;
+    }
+    refresh(machine);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The Blueprint: its board with the LC transmitter and DVI-D output, the board that reads its map's files at start, the
+// Walk / Collide LC receiver, and the ceiling projector's input (with its buffer board when it has one).
+void lay_blueprint(HouseBuild& h) {
+    auto lines = h.lines_of("map_blueprint");
+    if (lines.empty()) {
+        if (h.has("map_blueprint_video") || h.has("map_blueprint_video_buffer")) throw std::runtime_error("A projector with no Blueprint");
+        return;
+    }
+    if (lines.size() != 1) throw std::runtime_error("One Blueprint only");
+    const auto board = word(lines[0], "Blueprint board");
+    word(lines[0], "Blueprint map");   // the map's identity: the manifest carries it, the Walk / Collide chip checks it
+
+    std::int64_t cards = 0;
+    {
+        std::istringstream library(read_bytes(h.packaged("blueprint-library/cards.txt")));
+        for (std::string line; std::getline(library, line);) if (line.find_first_not_of(" \t\r") != std::string::npos) ++cards;
+        if (!cards) throw std::runtime_error("Empty Blueprint reference library");
+    }
+    const bool video = h.has("map_blueprint_video");
+    const auto desk = machine_of(h, h.house, owner_of(board));
+
+    // The board that reads the map's files at start and sends them to the transmitter's three file pins.
+    const std::string files_name = board + " map files";
+    const int files = h.table(desk.canvas, files_name);
+    h.table_class(desk.canvas, files, classed("BlueprintFiles"));
+    using studio::machines::FileSourceSettings;
+    h.power_board(desk.canvas, files, always_on(),
+                  {{"file_source", saved(FileSourceSettings{utf8(h.packaged("blueprint-map.txt"))})},
+                   {"file_source", saved(FileSourceSettings{utf8(h.packaged("geometry.f32"))})},
+                   {"file_source", saved(FileSourceSettings{utf8(h.packaged("blueprint-projection.bmp"))})}});
+
+    // The Blueprint's board: the transmitter, the DVI-D output.
+    const int table = h.table(desk.canvas, board);
+    h.table_class(desk.canvas, table, classed("BlueprintState",
+        "field channel int64 1\nfield reference int64 1\nfield cards int64 1\nfield control int64 1\n"
+        "field revision int64 1\nfield published int64 1\nfield wall int64 1\n"));
+    h.power_board(desk.canvas, table, always_on(), {});
+    const int tx = h.row(desk.canvas, table, "blueprint_publish", saved(studio::machines::BlueprintPublishSettings{cards}));
+    const int video_tx = video ? h.row(desk.canvas, table, "blueprint_video_tx") : -1;
+    // The files, rows 3 to 5 of their board (after its latch, break and if), to the transmitter's manifest, mesh and slide.
+    const auto tensor_wire = "bytes 8 slots 2 type abstract-tensor dtype 16";
+    h.cable("@" + files_name + ".3:file > @" + board + "." + std::to_string(tx) + ":manifest", tensor_wire);
+    h.cable("@" + files_name + ".4:file > @" + board + "." + std::to_string(tx) + ":mesh", tensor_wire);
+    h.cable("@" + files_name + ".5:file > @" + board + "." + std::to_string(tx) + ":slide", tensor_wire);
+    // The panel's presses in and its status out. (The fiber to the receiver is the house's cable, map_cable.)
+    port_in(desk.canvas, "blueprint_press", table, contact(tx, 1), fifo(8, 32));
+    port_out(desk.canvas, "blueprint_status", table, contact(tx, 2), fifo(int(sizeof(studio::machines::BlueprintStatus)), 2, 2));
+
+    // Walk / Collide's LC receiver, on the walker's machine, and the fiber's deliveries out to its view.
+    auto machines = h.lines_of("map_machine");
+    if (machines.empty()) throw std::runtime_error("The Blueprint needs the Walk / Collide map machine");
+    const auto walker = machine_of(h, h.house, word(machines[0], "map machine"));
+    const int receiver = h.table(walker.canvas, "Walk / Collide LC receiver");
+    const int rx = h.row(walker.canvas, receiver, "blueprint_receive");
+    port_out(walker.canvas, "blueprint_delivery", receiver, contact(rx, 1), tensors(8));
+    refresh(walker);
+
+    if (video) {
+        auto projector_lines = h.lines_of("map_blueprint_video");
+        const auto projector = word(projector_lines[0], "projector board");
+        const auto owner = machine_of(h, h.house, owner_of(projector));
+        const int input = h.table(owner.canvas, projector);
+        h.table_class(owner.canvas, input, classed("ProjectorInput"));
+        h.power_board(owner.canvas, input, always_on(), {});
+        const int projector_rx = h.row(owner.canvas, input, "blueprint_video_rx");
+        // The shell's picture for the Blueprint's screen in; the projector's picture out to the shell's view.
+        port_in(desk.canvas, "blueprint_video", table, contact(video_tx, 1), tensors(2));
+        port_out(owner.canvas, "projector_picture", input, contact(projector_rx, 1), tensors(2));
+        for (auto& line : h.lines_of("map_blueprint_video_buffer")) {
+            const auto buffer_board = word(line, "buffer board");
+            const int slots = number<int>(line, "buffer slots");
+            if (buffer_board.empty() || slots < 1) throw std::runtime_error("Invalid projector video buffer board");
+            if (buffer_board.rfind(owner_of(projector) + "/", 0) != 0)
+                throw std::runtime_error("The projector's video buffer is not on the projector's machine");
+            // The buffer is a machine of its own: a lossless edge of `slots` frames from its in port to its out port.
+            const auto buffer = machine_of(h, owner.canvas, buffer_board);
+            const int in = nodus_headless_declare_canvas_port(buffer.canvas, "frame_in", GP_CANVAS_PORT_IN, 1);
+            const int out = nodus_headless_declare_canvas_port(buffer.canvas, "frame_out", GP_CANVAS_PORT_OUT, 1);
+            if (in < 0 || out < 0) throw std::runtime_error("Cannot declare the projector buffer's ports");
+            const int root = nodus_headless_canvas_root_module(buffer.canvas);
+            edge(buffer.canvas, root, in, root, out, tensors(slots), "the projector's video buffer");
+            refresh(buffer);
+            // The buffer into the projector's input. (The DVI-D cable into the buffer is the house's cable, map_cable.)
+            edge(owner.canvas, buffer.holder, contact(0, 1), input, contact(projector_rx, 0), tensors(4),
+                 "the projector buffer to its input");
+        }
+        refresh(owner);
+    }
+    refresh(desk);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The chip programmer: its saved canvas, with its LINK port, in the house. (Its contract pair, its Turing compile host
+// and its notebooks are the process's, not the canvas's: see the report.)
+void lay_programmer(HouseBuild& h) {
+    auto lines = h.lines_of("map_programmer");
+    if (lines.empty()) return;
+    if (lines.size() != 1) throw std::runtime_error("One placed chip programmer only");
+    const auto board = word(lines[0], "programmer board");
+    const auto topology = word(lines[0], "programmer canvas");
+    machine_from_canvas(h, h.house, board, read_bytes(h.packaged(topology)));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The Fabricator Server's panel order card: a Python chip on a class table, its manifest loaded at start, and a mail slot
+// for the shell's posts and the reply mailboxes.
+void lay_panel_order(HouseBuild& h) {
+    auto lines = h.lines_of("map_panel_order");
+    if (lines.empty()) return;
+    if (lines.size() != 1) throw std::runtime_error("One Fabricator Server panel order card only");
+    const auto board = word(lines[0], "panel order board");
+    const auto schema = word(lines[0], "panel order class");
+    const auto descriptor = word(lines[0], "panel order descriptor");
+    const auto manifest = word(lines[0], "panel order manifest");
+    const auto machine = machine_of(h, h.house, owner_of(board));
+    auto* canvas = machine.canvas;
+    const int table = h.table(canvas, board);
+    h.table_class(canvas, table, with_power(read_bytes(h.packaged(schema))));
+    FieldInitSettings start;
+    start.set_bytes("manifest", read_bytes(h.packaged(manifest)), 0, true);
+    h.power_board(canvas, table, on_mains(), {{"field_init", saved(start)}});
+    chip_row(canvas, table, python_chip(h, descriptor));
+    // Its mail slot, a row after the server: posts and pickup marks in, the reply mailboxes out.
+    const int mail = h.row(canvas, table, "field_mail", saved(studio::machines::FieldMailSettings{{"reply", "stock_reply"}, {}}));
+    port_in(canvas, "server_mail", table, contact(mail, 0), fifo(int(sizeof(studio::machines::FieldMail)), 32));
+    port_out(canvas, "server_reports", table, contact(mail, 1), fifo(int(sizeof(studio::machines::FieldReport)), 32));
+    refresh(machine);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The sheet motion cards (the cutters, the folders, the bench printer): each a Python chip on a class table, its first
+// job's tapes and counts loaded at start, a mail slot, and the cutters' completed covers on wires to the folders.
+void lay_sheet_motion(HouseBuild& h) {
+    struct Phase { std::string name, tape; double duration{}; std::vector<double> origin; };
+    struct Job { std::string name, label; double stock{}; int filament{}; std::vector<Phase> phases; };
+    struct Card { std::string schema, descriptor, source; double stock{}; int filament{}; std::vector<Job> jobs; };
+    std::map<std::string, Card> cards;
+    std::vector<std::string> order;
+    for (auto& line : h.lines_of("map_sheet_motion")) {
+        const auto identity = word(line, "sheet motion board");
+        Card card;
+        card.schema = word(line, "sheet motion class");
+        card.descriptor = word(line, "sheet motion descriptor");
+        if (more(line)) {
+            card.source = word(line, "sheet stock source");
+            card.stock = number<double>(line, "sheet stock");
+            if (card.stock < 0) throw std::runtime_error("Invalid sheet stock source " + identity);
+        }
+        if (more(line)) {
+            card.filament = number<int>(line, "printer spool");
+            if (card.filament < 0) throw std::runtime_error("Invalid printer spool on " + identity);
+        }
+        card.jobs.push_back(card.source.empty() ? Job{"cover", "Tone generator cover", card.stock, 0, {}}
+                                                : Job{"fold", "Fold cover", card.stock, 0, {}});
+        if (identity.empty() || !cards.emplace(identity, std::move(card)).second)
+            throw std::runtime_error("Invalid placed sheet motion card " + identity);
+        order.push_back(identity);
+    }
+    for (auto& line : h.lines_of("map_sheet_job")) {
+        const auto identity = word(line, "sheet job board");
+        const auto slot = number<std::size_t>(line, "sheet job slot");
+        Job job;
+        job.name = word(line, "sheet job name");
+        job.label = word(line, "sheet job label");
+        job.stock = number<double>(line, "sheet job stock");
+        if (job.name.empty() || job.label.empty() || job.stock < 0) throw std::runtime_error("Invalid prepared sheet job");
+        if (more(line)) job.filament = number<int>(line, "sheet job filament");
+        auto& jobs = cards.at(identity).jobs;
+        if (slot == 0 && jobs.size() == 1 && jobs.front().phases.empty()) jobs.front() = std::move(job);
+        else if (slot == jobs.size()) jobs.push_back(std::move(job));
+        else throw std::runtime_error("Invalid prepared sheet job slot");
+    }
+    for (auto& line : h.lines_of("map_sheet_phase")) {
+        const auto identity = word(line, "sheet phase board");
+        Phase phase;
+        phase.name = word(line, "sheet phase name");
+        phase.tape = word(line, "sheet phase tape");
+        phase.duration = number<double>(line, "sheet phase duration");
+        const auto axes = number<unsigned>(line, "sheet phase axes");
+        if (!std::isfinite(phase.duration) || phase.duration < 0. || axes < 1 || axes > 16)
+            throw std::runtime_error("Invalid prepared sheet motion phase");
+        for (unsigned i = 0; i < axes; ++i) phase.origin.push_back(number<double>(line, "sheet axis origin"));
+        std::size_t slot = 0;
+        if (more(line)) slot = number<std::size_t>(line, "sheet phase job slot");
+        cards.at(identity).jobs.at(slot).phases.push_back(std::move(phase));
+    }
+
+    struct Laid { Machine machine; int table{}, mail{}; };
+    std::map<std::string, Laid> laid;
+    for (const auto& board : order) {
+        auto& card = cards.at(board);
+        if (card.jobs.empty() || (!card.source.empty() && (card.source == board || !cards.contains(card.source))))
+            throw std::runtime_error("Invalid prepared job for " + board);
+        std::set<std::string> names;
+        std::vector<double> stock, costs;
+        for (const auto& job : card.jobs) {
+            if (job.phases.empty() || job.phases.size() > 2 || !names.insert(job.name).second)
+                throw std::runtime_error("Invalid sheet job " + job.name + " on " + board);
+            if (job.phases.size() == 2 && job.phases[1].origin != job.phases[0].origin)
+                throw std::runtime_error("Prepared program does not fit " + board);
+            stock.push_back(job.stock);
+            costs.push_back(job.filament);
+        }
+        if (card.filament && std::any_of(costs.begin(), costs.end(), [](double c) { return c <= 0; }))
+            throw std::runtime_error("A print has no material charge on " + board);
+
+        const auto machine = machine_of(h, h.house, owner_of(board));
+        auto* canvas = machine.canvas;
+        const int table = h.table(canvas, board);
+        h.table_class(canvas, table, with_power(read_bytes(h.packaged(card.schema))));
+        // Loaded at start: the first job's tapes and origin, and the stock and material counts.
+        FieldInitSettings start;
+        const auto& first = card.jobs.front();
+        start.set_bytes("tape", read_bytes(h.packaged(first.phases[0].tape)), 0, true);
+        start.set_bytes("next_tape", first.phases.size() > 1 ? read_bytes(h.packaged(first.phases[1].tape)) : std::string(), 0, true);
+        start.set("base", first.phases[0].origin).set("pos", first.phases[0].origin);
+        if (card.filament) {
+            start.set("consumption", costs);
+            start.set_one<std::int32_t>("filament", card.filament);
+        } else {
+            start.set("available", stock);
+        }
+        h.power_board(canvas, table, on_mains(), {{"field_init", saved(start)}});
+        chip_row(canvas, table, python_chip(h, card.descriptor));
+        // A cutter watches its completed covers for the cards that fold them.
+        studio::machines::FieldMailSettings mail_settings;
+        for (const auto& [other, folder] : cards)
+            if (folder.source == board) {
+                const auto slot = std::find_if(card.jobs.begin(), card.jobs.end(), [](const Job& j) { return j.name == "cover"; });
+                if (slot == card.jobs.end()) throw std::runtime_error("Unknown sheet job cover on " + board);
+                mail_settings.watches.push_back({"completed", std::size_t(slot - card.jobs.begin()), "available"});
+            }
+        const int mail = h.row(canvas, table, "field_mail", saved(mail_settings));
+        port_in(canvas, "mail:" + board, table, contact(mail, 0), fifo(int(sizeof(studio::machines::FieldMail)), 64));
+        refresh(machine);
+        laid[board] = {machine, table, mail};
+    }
+    // The cutters' completed covers, on wires from their mail slots to the folders'.
+    for (const auto& board : order) {
+        const auto& card = cards.at(board);
+        if (card.source.empty()) continue;
+        h.cable("@" + card.source + ".*:watched > @" + board + ".*:watched in",
+                cable_text(int(sizeof(studio::machines::FieldMail)), 8));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// A printer's (or the office paper's) Wi-Fi: two radio cards, and the office laser card behind the second, in one canvas.
+struct Wifi {
+    int slots{};
+    std::vector<std::string> plugs;
+    std::vector<std::pair<std::string, std::string>> boards;
+    std::string laser_owner, laser_descriptor;
+    int separator_pad{};
+};
+Wifi read_wifi(HouseBuild& h, const std::string& key, const std::string& board_key, const std::string& laser_key) {
+    Wifi wifi;
+    for (auto& line : h.lines_of(key)) {
+        wifi.slots = number<int>(line, "Wi-Fi slots");
+        wifi.plugs.push_back(word(line, "Wi-Fi peer cable"));
+    }
+    for (auto& line : h.lines_of(board_key)) {
+        auto board = word(line, "Wi-Fi card");
+        wifi.boards.emplace_back(std::move(board), word(line, "Wi-Fi card package"));
+    }
+    if (!laser_key.empty())
+        for (auto& line : h.lines_of(laser_key)) {
+            wifi.laser_owner = word(line, "office laser owner");
+            wifi.laser_descriptor = word(line, "office laser package");
+            if (more(line)) wifi.separator_pad = number<int>(line, "separator pad");
+        }
+    return wifi;
+}
+void lay_wifi(HouseBuild& h, const Wifi& wifi, const std::string& label) {
+    if (wifi.boards.empty()) return;
+    if (wifi.boards.size() != 2 || wifi.slots < 1 || wifi.plugs.size() != 1)
+        throw std::runtime_error("The printer Wi-Fi pair needs two radios and the switch peer cable");
+    const auto machine = machine_of(h, h.house, label);
+    auto* canvas = machine.canvas;
+    if (!nodus_headless_set_scheduler_mode(canvas, 1)) throw std::runtime_error("Cannot configure the printer Wi-Fi canvas");
+    std::array<int, 2> radios{};
+    for (std::size_t i = 0; i < radios.size(); ++i) {
+        const auto& [board, descriptor] = wifi.boards[i];
+        const int table = h.table(canvas, board);
+        h.table_class(canvas, table, classed("WifiRadio"));
+        h.power_board(canvas, table, always_on(), {});
+        chip_row(canvas, table, python_chip(h, descriptor, true));
+        if (!nodus_headless_set_module_empty_input(canvas, table, 1)) throw std::runtime_error("Cannot mount the printer Wi-Fi card on " + board);
+        wrap_stack_io(canvas, table);
+        radios[i] = table;
+    }
+    int reply = radios[1];
+    if (!wifi.laser_descriptor.empty()) {
+        const int laser = h.table(canvas, wifi.laser_owner + "/laser-engine");
+        FieldInitSettings start;
+        if (wifi.separator_pad) {
+            h.table_class(canvas, laser, classed("OfficeLaser", "field paper_feed int64 3\n"));
+            start.set("paper_feed", std::vector<std::int64_t>{500, 0, 0});
+        } else {
+            h.table_class(canvas, laser, classed("OfficeLaser"));
+        }
+        h.power_board(canvas, laser, always_on(), {{"field_init", saved(start)}});
+        chip_row(canvas, laser, python_chip(h, wifi.laser_descriptor, true));
+        if (!nodus_headless_set_module_empty_input(canvas, laser, 1)) throw std::runtime_error("Cannot mount the office laser card");
+        wrap_stack_io(canvas, laser);
+        edge(canvas, radios[1], 1, laser, 0, tensors(wifi.slots), "the radio to the office laser");
+        reply = laser;
+    }
+    port_in(canvas, "printer-order", radios[0], 0, tensors(wifi.slots));
+    edge(canvas, radios[0], 1, radios[1], 0, tensors(wifi.slots), "the printer Wi-Fi radio link");
+    port_out(canvas, "printer-received", reply, 1, tensors(wifi.slots));
+    refresh(machine);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The HAL source panel's frame multiplexer, and the Resident's NN input board on the other end of its DB-25.
+void lay_hal(HouseBuild& h) {
+    auto panels = h.lines_of("map_hal_panel");
+    if (panels.empty()) return;
+    if (panels.size() != 1) throw std::runtime_error("One HAL panel only");
+    const auto board = word(panels[0], "HAL board");
+    word(panels[0], "HAL socket");   // the seat of its NN chip: the socketed board's own declaration
+    auto rack = h.lines_of("map_resident_rack");
+    if (rack.empty()) throw std::runtime_error("The HAL panel needs the Resident rack");
+    const auto resident = word(rack[0], "Resident board");
+
+    constexpr std::array keys{"video", "control", "geometry", "ethernet", "fiber", "clear", "mode"};
+    constexpr std::array sources{"hal_video", "hal_control", "hal_geometry", "hal_ethernet", "hal_fiber"};
+    studio::machines::HalMuxSettings mux;
+    mux.lamps.fill(-1);
+    mux.pins = {{{0., 0., 1.}, {120., 1., .5}, {1., 0., 0.}, {40., 1., .5}, {0., 0., 1.}, {40., 1., .5}, {0., 1., 0.}}};
+    std::set<std::string> lit;
+    for (auto& line : h.lines_of("map_hal_led")) {
+        const auto key = word(line, "HAL lamp");
+        const auto encoding = word(line, "HAL lamp encoding");
+        const auto at = std::find(keys.begin(), keys.end(), key);
+        if ((encoding != "rgb" && encoding != "hsl") || at == keys.end() || !lit.insert(key).second)
+            throw std::runtime_error("Invalid HAL lamp");
+        mux.lamps[std::size_t(at - keys.begin())] = encoding == "hsl" ? 1 : 0;
+    }
+
+    auto* house = h.house;
+    const int sender = h.table(house, board);
+    h.table_class(house, sender, classed("HalPanel"));
+    h.power_board(house, sender, always_on(), {});
+    const int frame_mux = h.row(house, sender, "hal_mux", saved(mux));
+    nodus_headless_set_module_empty_input(house, sender, 1);
+    const int target = h.table(house, resident + ".nn_input");
+    h.table_class(house, target, classed("HalNnInput"));
+    h.power_board(house, target, always_on(), {});
+    const int receiver = h.row(house, target, "hal_receiver");
+    nodus_headless_set_module_empty_input(house, target, 1);
+
+    port_in(house, "hal_led_pins", sender, contact(frame_mux, 7), fifo(int(sizeof(studio::machines::HalLampPins)), 2));
+    port_in(house, "hal_keys", sender, contact(frame_mux, 0), fifo(int(sizeof(std::int64_t)), 2));
+    for (int i = 0; i < 5; ++i)
+        port_in(house, sources[std::size_t(i)], sender, contact(frame_mux, 1 + i), fifo(int(sizeof(studio::machines::HalSource)), 2));
+    port_in(house, "hal_supply", sender, contact(frame_mux, 8), fifo(int(sizeof(studio::machines::HalSupply)), 2));
+    port_in(house, "hal_rx_supply", target, contact(receiver, 1), fifo(int(sizeof(studio::machines::HalSupply)), 2));
+    port_out(house, "hal_status", sender, contact(frame_mux, 9), fifo(int(sizeof(studio::machines::HalStatus)), 4, 4));
+    port_out(house, "hal_received", target, contact(receiver, 2), fifo(int(sizeof(studio::machines::HalPacket)), 4, 4));
+    // The panel's DB25 lead to the NN receiver is the house's cable (map_cable).
+    int holder = -1, row = -1;
+    if (auto* parent = nodus_headless_canvas_parent(house, &holder, &row)) nodus_headless_row_canvas(parent, holder, row);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Game events: the controllers' relay and the events' dispatcher, a pair of signal relays in a canvas of their own.
+constexpr unsigned game_packet_bytes = 8 + 128;   // a Game I/O packet: its 8-byte header and an SDL3 event (128 bytes)
+constexpr std::uint32_t game_popup_none = 18;     // the shell's GamePopup::none: the first panel that is not a panel
+
+void lay_game_events(HouseBuild& h) {
+    auto lines = h.lines_of("map_game_io");
+    if (lines.empty()) return;
+    if (lines.size() != 1) throw std::runtime_error("One Game I/O part only");
+    const auto part = word(lines[0], "Game I/O part");
+    const auto machine = machine_of(h, h.house, "Game events");
+    auto* canvas = machine.canvas;
+    if (!nodus_headless_set_scheduler_mode(canvas, 1)) throw std::runtime_error("Cannot schedule the Game events canvas");
+    const auto relay = [&](studio::machines::SignalRelay::Kind kind) {
+        studio::machines::SignalRelay r{kind, game_packet_bytes, game_packet_bytes, 8, 3, game_popup_none};
+        return saved(r);
+    };
+    const int controllers = h.table(canvas, part);
+    const int pass = h.row(canvas, controllers, "signal_relay", relay(studio::machines::SignalRelay::pass));
+    const int events = h.table(canvas, "Game events dispatch");
+    const int dispatch = h.row(canvas, events, "signal_relay", relay(studio::machines::SignalRelay::dispatch));
+    const auto packet = fifo(int(game_packet_bytes), 4);
+    port_in(canvas, "source", controllers, contact(pass, 0), packet);
+    edge(canvas, controllers, contact(pass, 1), events, contact(dispatch, 0), packet, "the Game events relays");
+    port_out(canvas, "target", events, contact(dispatch, 1), packet);
+    refresh(machine);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The Joystick Reader, the Game I/O controller chip, the Antenna Driver's receiver and transmitter, on the walker's canvas.
+void lay_player_controls(HouseBuild& h) {
+    auto readers = h.lines_of("map_joystick_reader");
+    auto antennas = h.lines_of("map_antenna_driver");
+    if (readers.empty() && antennas.empty()) return;
+    auto machines = h.lines_of("map_machine");
+    if (machines.empty()) throw std::runtime_error("The player's controls need the Walk / Collide map machine");
+    const auto walker = machine_of(h, h.house, word(machines[0], "map machine"));
+    auto* canvas = walker.canvas;
+    std::string antenna;
+    if (!antennas.empty()) antenna = word(antennas[0], "Antenna Driver board");
+
+    if (!readers.empty()) {
+        const auto reader_board = word(readers[0], "Joystick Reader board");
+        const auto io_board = word(readers[0], "Game I/O board");
+        auto walk = h.lines_of("map_walk_board");
+        if (walk.empty()) throw std::runtime_error("The Joystick Reader needs the Walk / Collide board");
+        const auto walk_board = word(walk[0], "Walk / Collide board");
+        const int reader = h.table(canvas, reader_board);
+        h.table_class(canvas, reader, with_power(studio::machines::joystick_schema));
+        FieldInitSettings select;
+        select.set_one<std::int64_t>("select", 1);
+        h.power_board(canvas, reader, always_on(), {{"field_init", saved(select)}});
+        h.row(canvas, reader, "joystick_reader");
+        // The controller chip shares the Game I/O AI receiver's board when it names the same one.
+        bool shared = false;
+        const int io = table_of(h, canvas, io_board, &shared);
+        if (!shared) {
+            h.table_class(canvas, io, classed("GameIo"));
+            h.power_board(canvas, io, always_on(), {});
+        }
+        h.row(canvas, io, "game_controller");
+
+        // The Antenna Driver's receiver: its own table, Free, so it runs whenever a dump reaches it. Its one input is the
+        // shell contract's input port; its four wires go to the boards that plug into them.
+        const std::string sdl_name = antenna.empty() ? std::string("SDL Input") : antenna + "/receiver";
+        const int sdl = h.table(canvas, sdl_name);
+        h.table_class(canvas, sdl, classed("AntennaReceiver"));
+        h.power_board(canvas, sdl, always_on(), {});
+        const int sdl_row = h.row(canvas, sdl, "sdl_input");
+        port_in(canvas, nodus_shell_input, sdl, contact(sdl_row, 0), fifo(int(sizeof(NodusShellInput)), 2));
+        if (!nodus_headless_set_module_exec_mode(canvas, sdl, 3)) throw std::runtime_error("Cannot run the SDL Input table Free");
+        const auto keys = cable_text(int(sizeof(studio::signals::KeySet)), 2);
+        const auto hand = cable_text(int(sizeof(studio::signals::MouseHand)), 2);
+        const auto pad = cable_text(int(sizeof(studio::signals::PadState)), 2);
+        const auto control = cable_text(int(sizeof(studio::signals::PlayerControl)), 2);
+        h.cable("@" + sdl_name + ".*:keyboard > @" + io_board + ".*:input A keyboard", keys);
+        h.cable("@" + sdl_name + ".*:mouse > @" + io_board + ".*:input A mouse", hand);
+        h.cable("@" + sdl_name + ".*:pad 1 > @" + reader_board + ".*:pad 1", pad);
+        h.cable("@" + sdl_name + ".*:pad 2 > @" + reader_board + ".*:pad 2", pad);
+        h.cable("@" + reader_board + ".*:control > @" + io_board + ".*:input B", control);
+        h.cable("@" + io_board + ".*:control > @" + walk_board + ".*:player control", control);
+    }
+
+    if (!antenna.empty()) {
+        // The Antenna Driver's transmitter, beside its receiver: the video mixer's window wire in (the house's cable),
+        // the newest frame out on the shell contract's display port.
+        const int table = h.table(canvas, antenna + "/transmitter");
+        h.table_class(canvas, table, classed("AntennaTransmitter"));
+        h.power_board(canvas, table, always_on(), {});
+        const int row = h.row(canvas, table, "sdl_transmitter",
+                              saved(studio::machines::SdlTransmitterSettings{std::uint32_t(sizeof(NodusShellFrame))}));
+        port_out(canvas, nodus_shell_display, table, contact(row, 1), fifo(int(sizeof(NodusShellFrame)), 2, 2));
+    }
+    refresh(walker);
+}
+
+}  // namespace
+
+void build_offices(HouseBuild& h) {
+    lay_rest(h);
+    lay_blueprint(h);
+    lay_programmer(h);
+    lay_panel_order(h);
+    lay_sheet_motion(h);
+    lay_wifi(h, read_wifi(h, "map_printer_wifi", "map_printer_wifi_board", {}), "Fabricator switch printer peer");
+    lay_wifi(h, read_wifi(h, "map_paper_wifi", "map_paper_wifi_board", "map_paper_laser"), "Fabricator switch office printer peer");
+    lay_hal(h);
+    lay_game_events(h);
+    lay_player_controls(h);
+}
+
 }  // namespace house_build

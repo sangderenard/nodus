@@ -8,9 +8,6 @@
 #include <vector>
 
 namespace nodus::gpu {
-namespace {
-constexpr std::uint32_t kLawFeedPreviousMagic = 0x3150464C;   // "LFP1"
-}
 bool LawFeedPreviousTool::serialize(OutputArchive& out) const { return law_feed_serialize(out, kLawFeedPreviousMagic, settings_); }
 bool LawFeedPreviousTool::deserialize(InputArchive& in) { return law_feed_deserialize(in, kLawFeedPreviousMagic, settings_); }
 void LawFeedPreviousTool::initialize(const ToolInitContext& ctx) {

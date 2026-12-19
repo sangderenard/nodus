@@ -22,9 +22,7 @@ public:
     void render(RenderContext&) override {}
     // Settings: the relay's kind, byte widths, header, popup kind, popup none and resident flag (magic 'HSRL', version 1).
     bool serialize(OutputArchive& out) const override {
-        house::Writer w{out};
-        return house::open_settings(w, house::magic("HSRL"), 1) &&
-               w(c_.kind)(c_.in_bytes)(c_.out_bytes)(c_.header_bytes)(c_.popup_kind)(c_.popup_none)(c_.resident_capable).ok;
+        return c_.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};
@@ -88,8 +86,7 @@ public:
     void render(RenderContext&) override {}
     // Settings: the region's byte size, receiver and forward (magic 'HTRL', version 1).
     bool serialize(OutputArchive& out) const override {
-        house::Writer w{out};
-        return house::open_settings(w, house::magic("HTRL"), 1) && w(bytes_)(receiver_)(forward_).ok;
+        return TerrainRelaySettings{bytes_, receiver_, forward_}.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};

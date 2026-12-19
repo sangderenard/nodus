@@ -12,11 +12,14 @@
 //     of the table's object (listed in house_power_core.cpp), which the readers take to show and to save.
 #include "board_timing_card.h"
 #include "estate_backbone.h"
+#include "row_settings.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -125,6 +128,154 @@ struct HousePowerOrder {
     std::int32_t kind{}, index{}, index2{}, pad{};
     std::uint64_t ticket{};
     double value[8]{};
+};
+
+
+// What a power machine's table must hold, and what its law rows run on: named by the rows' own code, so whoever lays the
+// machine (the house build) takes them from here.
+namespace house_power_layout {
+inline constexpr const char* stage_names[] = {
+    "house_power_in", "house_power_detect_out", "house_power_pre", "house_power_supply_in", "house_power_supply_out",
+    "house_power_transformer_in", "house_power_transformer_out", "house_power_branch_in", "house_power_branch_room_in",
+    "house_power_branch_out", "house_power_rack_in", "house_power_rack_out", "house_power_close", "house_power_meter_out",
+    "house_power_probe_in", "house_power_publish"};
+
+inline constexpr const char* extra_columns[] = {
+    "dt", "mains_v", "utility_v", "load_w", "utility_load_w", "source", "selected_source", "transfer_utility_v",
+    "transfer_utility_ohm", "battery_soc", "battery_soc_next", "utility_out_t", "utility_out_t_next", "ags_latch",
+    "ags_latch_next", "gen_ok_t", "gen_ok_t_next", "utility_w", "source_w", "panel_v", "load_a",
+    "actual_utility_branch_w", "utility_kwh", "utility_kwh_next", "export_kwh", "export_kwh_next", "export_credit",
+    "credit_next", "bank_ocv", "bank_ocv_next", "room_amps", "room_trip", "secondary_v", "secondary_a",
+    "secondary_load_ohm", "primary_w", "contract_active", "contract_rate", "contract_limit_a", "pv_available_a",
+    "gen_rpm", "gen_v", "gen_line_v", "gen_hz", "gen_output_w", "gen_fuel", "engine_running", "gen_mode", "gen_run",
+    "gen_demand_w", "detected_w", "detected_a", "detected_v", "inductive_var", "resistive_ohm", "imbalance_a",
+    "ground_trip", "bank_charge_limit_a"};
+
+inline constexpr const char* scalar_fields[] = {
+    "power_utility_closed", "power_transfer_closed", "power_utility_var", "power_crank_angle", "power_engine_ready",
+    "power_grid_voltage", "power_revision", "power_answered", "power_save_serial", "power_probe_index",
+    "power_probe_outlet", "power_probe_offset", "power_probe_watts", "power_probe_amps", "power_probe_volts",
+    "power_probe_vars", "power_probe_ohms", "power_probe_residual", "power_probe_trip", "power_started",
+    "power_step_due", "power_step_dt", "power_pending_dt", "power_last_clock", "power_have_clock", "power_changed",
+    "power_detect_pending", "power_detect_kind", "power_detect_branch", "power_detect_ticket", "power_house_side",
+    "power_meter_due", "power_idx_transformer", "power_idx_branch", "power_idx_rack", "power_done_transformer",
+    "power_done_branch", "power_done_rack"};
+
+inline constexpr const char* branch_fields[] = {
+    "branch_closed", "branch_tripped", "branch_card_installed", "branch_card_w", "branch_card_var", "branch_ground_open",
+    "branch_leakage_a", "branch_volts", "branch_amps", "branch_active_a", "branch_reactive_a", "branch_room_trip"};
+inline constexpr const char* feeder_fields[] = {"feeder_source", "feeder_amps", "feeder_drop_v", "feeder_pending"};
+inline constexpr const char* panel_fields[] = {"panel_closed", "panel_tripped"};
+inline constexpr const char* transformer_fields[] = {
+    "transformer_card_installed", "transformer_timing", "transformer_work_fraction", "transformer_field_bytes",
+    "transformer_primary_v", "transformer_primary_w", "transformer_secondary_v", "transformer_secondary_a",
+    "transformer_load_ohm"};
+
+// A kernel input a stage overrides for one call: the law's column is then the field "<kernel>.<input>".
+struct Override { const char* kernel; const char* input; };
+inline constexpr Override overrides[] = {
+    {"supply", "utility_v"}, {"supply", "utility_ohm"}, {"supply", "bank_charge_limit_a"},
+    {"transformer", "primary_v"}, {"transformer", "secondary_nominal_v"}, {"transformer", "secondary_limit_a"},
+    {"transformer", "efficiency"}, {"transformer", "analog_amps"}, {"transformer", "work_fraction"},
+    {"transformer", "field_bytes"}, {"transformer", "winding_card"},
+    {"room", "room_v"}, {"room", "room_limit_a"}, {"room", "room_card"}, {"room", "room_meter_w"},
+    {"room", "room_card_w"},
+    {"gaussian-current-detector", "sense_v"}, {"gaussian-current-detector", "active_a"},
+    {"gaussian-current-detector", "quadrature_a"}, {"gaussian-current-detector", "offset_sigma"},
+    {"gaussian-current-detector", "line_a"}, {"gaussian-current-detector", "return_a"}};
+
+inline constexpr const char* detector = "gaussian-current-detector";
+
+// A law row's table fields, one per buffer: the kernel's inputs then its outputs. An input the stage overrides is the
+// field "<kernel>.<input>"; the rack strip's inputs and outputs are all "rack_strip.<name>"; every other column is the
+// field of its own name.
+inline std::vector<std::string> law_columns(const HousePowerModel::Kernel& kernel, const std::string& id) {
+    std::vector<std::string> columns;
+    for (const auto& name : kernel.inputs) {
+        bool overridden = id == "rack_strip";
+        for (const auto& item : overrides) overridden = overridden || (id == item.kernel && name == item.input);
+        columns.push_back(overridden ? id + "." + name : name);
+    }
+    for (const auto& name : kernel.outputs) columns.push_back(id == "rack_strip" ? id + "." + name : name);
+    return columns;
+}
+
+// Every float64 field a machine of this structure needs, with its element count (counts of 0 are 1): the state's
+// columns, the stages' own, the per-record arrays, the overrides and the rack strip's. The machine's table class
+// declares exactly these (and its power board's `powered` and `boot`).
+inline std::vector<std::pair<std::string, std::uint64_t>> fields(const HousePowerModel& m) {
+    std::vector<std::pair<std::string, std::uint64_t>> out;
+    std::set<std::string> seen;
+    const auto add = [&](const std::string& name, std::uint64_t count) {
+        if (seen.insert(name).second) out.emplace_back(name, count ? count : 1);
+    };
+    for (const auto& [id, kernel] : m.kernels) {
+        (void)id;
+        for (const auto& name : kernel.inputs) add(name, 1);
+        for (const auto& name : kernel.outputs) add(name, 1);
+    }
+    for (const auto& [name, value] : m.state) { (void)value; add(name, 1); }
+    if (!m.kernels.empty()) { add("contract_limit_a", 1); add("gen_rpm", 1); }
+    for (const auto* name : extra_columns) add(name, 1);
+    for (const auto* name : scalar_fields) add(name, 1);
+    std::uint64_t outlets = 0;
+    for (const auto& rack : m.racks) outlets += rack.outlets.size();
+    for (const auto* name : branch_fields) add(name, m.branches.size());
+    for (const auto* name : feeder_fields) add(name, m.feeders.size());
+    for (const auto* name : panel_fields) add(name, m.panels.size());
+    for (const auto* name : transformer_fields) add(name, m.transformers.size());
+    add("rack_wall_w", m.racks.size());
+    add("rack_outlet_connected", outlets);
+    add("rack_outlet_volts", outlets);
+    for (const auto& item : overrides) {
+        const auto kernel = m.kernels.find(item.kernel);
+        if (kernel != m.kernels.end() &&
+            std::find(kernel->second.inputs.begin(), kernel->second.inputs.end(), item.input) != kernel->second.inputs.end())
+            add(std::string(item.kernel) + "." + item.input, 1);
+    }
+    if (const auto strip = m.kernels.find("rack_strip"); strip != m.kernels.end()) {
+        for (const auto& name : strip->second.inputs) add("rack_strip." + name, 1);
+        for (const auto& name : strip->second.outputs) add("rack_strip." + name, 1);
+    }
+    return out;
+}
+}  // namespace house_power_layout
+
+// The machine's structure as every one of its rows saves it (magic 'HPWR', version 1): its kernels' column schemas, its
+// columns' starting values, panels, feeders, breakers, light branches, isolation transformers and rack strips. The one
+// definition of the format, read back in house_power_core.cpp.
+struct HousePowerSettings {
+    HousePowerModel model;
+    bool serialize(OutputArchive& out) const {
+        house::Writer w{out};
+        if (!house::open_settings(w, house::magic("HPWR"), 1)) return false;
+        const auto& m = model;
+        w(m.service_rating)(m.building);
+        w(std::uint64_t(m.kernels.size()));
+        for (const auto& [id, kernel] : m.kernels) w(id)(kernel.inputs)(kernel.outputs);
+        w(std::uint64_t(m.state.size()));
+        for (const auto& [name, value] : m.state) w(name)(value);
+        w(std::uint64_t(m.panels.size()));
+        for (const auto& [id, panel] : m.panels) w(id)(panel.label)(panel.rating)(panel.service_only);
+        w(std::uint64_t(m.feeders.size()));
+        for (const auto& f : m.feeders)
+            w(f.id)(f.label)(f.panel)(std::int32_t(f.source))(f.switched)(f.loop_ohm)(f.gauge)(f.insulation)(f.length_m);
+        w(std::uint64_t(m.branches.size()));
+        for (const auto& b : m.branches)
+            w(b.id)(b.label)(b.panel)(b.room)(b.card)(b.feeder)(b.rating)(b.meter_w)(std::int32_t(b.protection));
+        w(std::uint64_t(m.light_branches.size()));
+        for (const auto& [name, id] : m.light_branches) w(name)(id);
+        w(std::uint64_t(m.transformers.size()));
+        for (const auto& t : m.transformers) w(t.id)(t.room)(t.branch)(t.card)(t.rated_v)(t.rated_a)(t.efficiency);
+        w(std::uint64_t(m.racks.size()));
+        for (const auto& rack : m.racks) {
+            w(rack.id)(rack.branch)(std::uint64_t(rack.columns.size()));
+            for (const auto& [name, value] : rack.columns) w(name)(value);
+            w(std::uint64_t(rack.outlets.size()));
+            for (const auto& o : rack.outlets) w(std::int32_t(o.index))(o.owner)(o.admittance);
+        }
+        return w.ok;
+    }
 };
 
 // The house's small generator card and the house power machine, on wires: the card's reading in, the run and

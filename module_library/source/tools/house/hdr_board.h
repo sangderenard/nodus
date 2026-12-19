@@ -3,6 +3,9 @@
 // STUDIO_MACHINE_ROW.
 #pragma once
 
+#include "tool_api.h"
+#include "house/row_settings.h"
+
 #include <array>
 #include <cstdint>
 #include <string>
@@ -43,5 +46,21 @@ ITool* make_hdr_monitor();
 // tensor out as the receipt.
 // The row "still_contact"; its setting is the port (0 order, 1 receipt).
 ITool* make_still_contact();
+// Which contact a still_contact row is (magic 'HSTC', version 1): 0 order, 1 receipt. One definition: the row saves and
+// reads through it, and the house build lays the row with it.
+struct StillContactSettings {
+    int port = 0;
+    bool serialize(OutputArchive& out) const {
+        house::Writer w{out};
+        return house::open_settings(w,house::magic("HSTC"),1) && w(port).ok;
+    }
+    bool deserialize(InputArchive& in) {
+        house::Reader r{in};
+        int p{};
+        if (!house::open_settings(r,house::magic("HSTC"),1) || !r(p).ok || p < 0 || p > 1) return false;
+        port = p;
+        return true;
+    }
+};
 
 } // namespace studio::machines

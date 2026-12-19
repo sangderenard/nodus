@@ -37,20 +37,7 @@ public:
     void render(RenderContext&) override {}
     // Settings: the whole irrigation model, field by field (magic 'HGIR', version 1).
     bool serialize(OutputArchive& out) const override {
-        house::Writer w{out};
-        if (!house::open_settings(w, house::magic("HGIR"), 1)) return false;
-        w(m_.slots)(m_.regulated)(m_.minimum)(m_.rating)(m_.coefficient)(m_.clock)(m_.remainder)(m_.flow)(m_.pressure)
-            (m_.total)(m_.rain_mm_h)(m_.waiting)(m_.open);
-        w(std::uint64_t(m_.soil_cards.size()));
-        for (const auto& card : m_.soil_cards)
-            w(card.region)(card.profile)(card.board)(card.programmed.has_value())(card.programmed.value_or(IrrigationModel::Profile{}));
-        w(std::uint64_t(m_.profiles.size()));
-        for (const auto& [name, p] : m_.profiles) w(name)(p);
-        w(std::uint64_t(m_.regions.size()));
-        for (const auto& [number, r] : m_.regions) w(number)(r);
-        w(std::uint64_t(m_.rim.size()));
-        for (const auto& [number, litres] : m_.rim) w(number)(litres);
-        return w.ok;
+        return m_.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};

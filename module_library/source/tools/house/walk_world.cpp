@@ -187,16 +187,8 @@ int WalkWorld::apply(WalkActor& actor, const WalkCommand& command) {
 void WalkWorld::input(const char* name, double value) { inputs[physics_in.at(name)] = value; }
 
 void WalkWorld::reset() {
-    position = spawn;
-    eye_level = eye_height;
-    lean_distance = 0.;
-    yaw = std::atan2(start_direction[2], start_direction[0]);
-    pitch = std::asin(unit(start_direction)[1]);
-    velocity = {};
-    vertical_velocity = 0;
+    stand_at_spawn();
     cancel_vertical();
-    grounded = true;
-    contacts.assign(colliders.size(), Collider::none);
 }
 
 void WalkWorld::look(double x, double y) {

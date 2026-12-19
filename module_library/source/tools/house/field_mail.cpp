@@ -22,12 +22,7 @@ public:
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
     // Settings: the drained mailbox names, then each watch's source, index and target (magic 'HFML', version 1).
-    bool serialize(OutputArchive& out) const override {
-        house::Writer w{out};
-        if (!house::open_settings(w, house::magic("HFML"), 1) || !w(drained_)(std::uint64_t(watches_.size())).ok) return false;
-        for (const auto& watch : watches_) w(watch.source)(std::uint64_t(watch.index))(watch.target);
-        return w.ok;
-    }
+    bool serialize(OutputArchive& out) const override { return FieldMailSettings{drained_, watches_}.serialize(out); }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};
         std::vector<std::string> drained;
