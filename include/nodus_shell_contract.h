@@ -23,6 +23,12 @@ inline constexpr char nodus_shell_display_info[] = "shell.display_info";
 // OUT: frames for the window, each the 8-byte handle of a U8 [height, width, 4] RGBA tensor (top row first). The shell
 // takes the handles off the port, shows the newest, and destroys every one it took: a handle it pulled is the shell's.
 inline constexpr char nodus_shell_display[] = "shell.display";
+// OUT: sound for the sound card, each block the 8-byte handle of an F32 tensor [frames, 2] (interleaved left, right),
+// 48000 Hz, samples -1..1. The shell takes the handles off the port, plays them in order, and destroys every one it
+// took. It keeps the card's queue short by dropping what it cannot play soon, never by waiting on the graph.
+inline constexpr char nodus_shell_audio[] = "shell.audio";
+inline constexpr std::uint32_t nodus_shell_audio_rate_hz = 48000;
+inline constexpr std::uint32_t nodus_shell_audio_channels = 2;
 // IN: the wall clock, once a frame.
 inline constexpr char nodus_shell_clock[] = "shell.clock";
 // IN: the graphics adapter the shell opened, once.

@@ -28,6 +28,7 @@
 #include "house/slime_law_port.h"
 #include "house/slime_rows.h"
 #include "house/tone_sample_clock.h"
+#include "house/game_audio.h"
 #include "house/video_switch.h"
 #include "tensor_mint_settings.h"
 
@@ -513,6 +514,8 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
     std::map<std::string, int> output_contact;   // placement -> the contact a link leaves from
     std::map<std::string, int> input_count;
     int first_light = -1;
+    struct MonitorBoard { int table, row, layer; };
+    std::vector<MonitorBoard> monitors, still_rasters;   // still_rasters: the HDR still tables' own raster rows (layer unused)
     for (const auto& [name, tool] : c.boards) {
         Layout spec;
         int first = 0, t = -1;
@@ -589,7 +592,10 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             edge(R, t, pin(first, 3), process, pin(still_first, 0), tensor_fifo(2));
             edge(R, process, pin(still_first + receipt_at, 0), t, pin(first, 4), tensor_fifo(2));
             // The still render's preview (the raster row's port 4, the row after the order contact) to the board's pin 10.
-            if (render) edge(R, process, pin(still_first + 1, 4), t, pin(first, 10), bytes_fifo(sizeof(HdrStillPreview), 2));
+            if (render) {
+                edge(R, process, pin(still_first + 1, 4), t, pin(first, 10), bytes_fifo(sizeof(HdrStillPreview), 2));
+                still_rasters.push_back({process, still_first + 1, 0});
+            }
             if (!render)
                 note(name + ": the still render (" + still_render_row + ", the Phong raster row's still job) is not in this build; "
                             "its Still capture table lays no render row");
@@ -601,9 +607,10 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
         } else if (tool == "nodus.studio.hdr.linear_monitor" || tool == "nodus.studio.hdr.hdr_monitor") {
             spec.work.push_back({"hdr_monitor", {}});
             t = board(h, R, name, cls("HdrMonitor"), spec, &first);
-            // This monitor's screen: its frame out to the shell (layer 0 accumulator, 1 hdr).
+            // This monitor's screen: its frame goes to the Phong raster row, which draws it (layer 0 the linear monitor, port
+            // 24; 1 the HDR monitor, port 25), cabled once the raster board is laid, below.
             const int layer = tool == "nodus.studio.hdr.linear_monitor" ? 0 : 1;
-            port_out(R, t, pin(first, 1), "hdr_screen_" + std::to_string(layer), bytes_fifo(8, 2));
+            monitors.push_back({t, first, layer});
             output_contact[name] = 0;
             input_count[name] = 0;
         } else if (tool == "nodus.studio.light") {
@@ -739,23 +746,32 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
 
     // The Phong raster row's inputs are on its own ports, never the library's: the resolve chip's mirror of the render job's
     // inputs, and the scene's files, read once as the rack comes on (a board of file rows, one wire to each scene port).
-    if (rack.raster >= 0 && rack.phong >= 0) {
-        edge(R, rack.phong, pin(rack.phong_resolve, phong_mirror_pin), rack.raster, pin(rack.raster_row, 5), tensor_fifo(512));
+    // Every raster row has its own scene (a handle goes to one consumer), so the HDR stills' raster rows get a board of
+    // file rows of their own.
+    const auto lay_scene_files = [&](const std::string& label, int raster_table, int raster_row) {
         const char* const files[]{"studio-property.sdl.txt","geometry.f32","pbr.f32","phong.f32","enamel.f32","texstack.f32",
                                   "inventory-materials.txt"};
         Layout scene_files;
-        for (const char* file : files)
-            {
+        for (const char* file : files) {
             const auto path = h.packaged(file).u8string();
             scene_files.bios.push_back(row_of("file_source",FileSourceSettings{std::string(path.begin(),path.end())}));
         }
         int scene_first = 0;
-        const int scene_table = board(h, R, "Phong scene files", cls("PhongSceneFiles"), scene_files, &scene_first);
+        const int scene_table = board(h, R, label, cls("PhongSceneFiles"), scene_files, &scene_first);
         (void)scene_first;
         // The file rows follow the board's latch, break and if: row 3 on. Property text, mesh, then the five tables.
-        for (int k = 0; k < 7; ++k)
-            edge(R, scene_table, pin(3 + k, 0), rack.raster, pin(rack.raster_row, 6 + k), tensor_fifo(2));
+        for (int k = 0; k < 7; ++k) edge(R, scene_table, pin(3 + k, 0), raster_table, pin(raster_row, 6 + k), tensor_fifo(2));
+    };
+    if (rack.raster >= 0 && rack.phong >= 0) {
+        edge(R, rack.phong, pin(rack.phong_resolve, phong_mirror_pin), rack.raster, pin(rack.raster_row, 5), tensor_fifo(512));
+        lay_scene_files("Phong scene files", rack.raster, rack.raster_row);
     }
+    for (std::size_t k = 0; k < still_rasters.size(); ++k)
+        lay_scene_files("Still scene files " + std::to_string(k), still_rasters[k].table, still_rasters[k].row);
+    // The exposure rack's monitors: each one's screen is the picture the raster draws on its monitor (ports 24 and 25).
+    if (rack.raster >= 0)
+        for (const auto& monitor : monitors)
+            edge(R, monitor.table, pin(monitor.row, 1), rack.raster, pin(rack.raster_row, 24 + monitor.layer), tensor_fifo(2));
 
     // The optical fibers: dispatch and return between the library and each worker, the orders into the library, and the
     // HDR monitors' fibers.
@@ -949,12 +965,22 @@ Matrix lay_matrix(HouseBuild& h, NodusHeadlessGraph* parent, const std::string& 
     return m;
 }
 
-// A receiver machine (the Lab TV, the Lab VCR): its boundary takes the DVI frame in.
+// A receiver machine (the Lab TV, the Lab VCR): its boundary takes the DVI frame in. A receiver with a screen holds the
+// newest frame on a "pixel_hold" row and passes it out on its "screen" port: the Lab TV's, which the raster draws.
 struct Receiver { int holder = -1, row = -1; };
-Receiver lay_receiver(HouseBuild& h, NodusHeadlessGraph* parent, const std::string& name) {
+Receiver lay_receiver(HouseBuild& h, NodusHeadlessGraph* parent, const std::string& name, bool screen = false) {
     Receiver r;
     auto* canvas = h.machine(parent, name, &r.holder, &r.row);
-    declare(canvas, "dvi_in", true);
+    if (!screen) {
+        declare(canvas, "dvi_in", true);
+        return r;
+    }
+    Layout spec;
+    spec.work.push_back({"pixel_hold", {}});
+    int first = 0;
+    const int table = board(h, canvas, name + " screen input", cls("ScreenInput"), spec, &first);
+    port_in(canvas, "dvi_in", table, pin(first, 0), tensor_fifo(2));
+    port_out(canvas, table, pin(first, 1), "screen", tensor_fifo(2));
     return r;
 }
 
@@ -977,9 +1003,12 @@ void lay_video(HouseBuild& h, const Rack* rack) {
         const auto matrix = lay_matrix(h, parent, board_name, false, tv ? 3 : 2, feeds, slots);
         // The Lab TV and the Lab VCR, and what reaches them: the matrix's TV output, the Phong board's DVI jacks.
         for (auto& t : h.lines_of("map_video_lab_tv")) {
-            const auto receiver = lay_receiver(h, parent, q(t));
+            const auto receiver = lay_receiver(h, parent, q(t), true);
             edge(parent, matrix.holder, pin(matrix.row, matrix.output(2)), receiver.holder, pin(receiver.row, 0),
                  tensor_fifo(2));
+            // The Lab TV's picture (its screen input's out) is the raster's port 17.
+            if (rack && rack->raster >= 0)
+                edge(parent, receiver.holder, pin(receiver.row, 1), rack->raster, pin(rack->raster_row, 17), tensor_fifo(2));
         }
         for (auto& t : h.lines_of("map_video_lab_vcr")) {
             const auto receiver = lay_receiver(h, parent, q(t));
@@ -993,6 +1022,9 @@ void lay_video(HouseBuild& h, const Rack* rack) {
             for (int feed = 0; feed < 3 && feed < matrix.sources; ++feed)
                 edge(parent, rack->raster, pin(rack->raster_row, feed), matrix.holder, pin(matrix.row, matrix.input(feed)),
                      tensor_fifo(2));
+        // The ceiling projector's picture (the matrix's projector output) is the raster's port 16.
+        if (rack && rack->raster >= 0 && matrix.sinks > 1)
+            edge(parent, matrix.holder, pin(matrix.row, matrix.output(1)), rack->raster, pin(rack->raster_row, 16), tensor_fifo(2));
         // The slime's DVI from the Phong board's DVI row to the matrix's slime feed.
         if (rack && rack->phong_dvi >= 0 && matrix.sources == 4)
             edge(parent, rack->phong, pin(rack->phong_dvi, 1), matrix.holder, pin(matrix.row, matrix.input(3)),
@@ -1628,6 +1660,7 @@ void lay_tones(HouseBuild& h, Kinds& kinds) {
         if (!s || !tones.emplace(owner, Tone{board_name, product}).second) throw std::runtime_error("Invalid placed tone generator " + owner);
     }
     const NodusHeadlessFifoConfig fifo{8, 4, 0, nodus_headless_abstract_tensor_type_id(), 2, 16, 0};
+    std::vector<std::string> speakers;
     for (const auto& [owner, tone] : tones) {
         auto* canvas = h.machine(h.house, owner_of(owner));
         const auto& design = design_of(h, kinds, tone.product, tone.board);
@@ -1662,7 +1695,33 @@ void lay_tones(HouseBuild& h, Kinds& kinds) {
             edge(canvas, mint_table, pin(mint_first, 1 + wire), crystal, pin(clock_first, 1 + outputs + wire), fifo);
             ++wire;
         }
+
+        // The game's speaker for this generator: the generator's output wired to the speaker device's signal pin, its sound
+        // cabled to the audio out machine below. The sound path is the game audio's: sources -> speakers -> audio out.
+        if (std::abs(dt->second * studio::machines::game_audio_rate_hz - 1.) > 1e-9)
+            throw std::runtime_error(tone.board + ": its sample rate is not the game audio's " +
+                                     std::to_string(static_cast<int>(studio::machines::game_audio_rate_hz)) + " Hz");
+        if (design.outputs.empty()) throw std::runtime_error(tone.board + ": no output to drive a speaker");
+        Layout speaker_rows;
+        speaker_rows.work.push_back(row_of("game_speaker", studio::machines::GameSpeakerSettings{}));
+        int speaker_first = 0;
+        const std::string speaker_name = tone.board + " speaker";
+        const int speaker = board(h, canvas, speaker_name, cls("GameSpeaker"), speaker_rows, &speaker_first);
+        edge(canvas, module, nodus::machine::machine_contact(design, design.outputs.front().first), speaker, pin(speaker_first, 0), fifo);
+        speakers.push_back(speaker_name);
     }
+    // The audio out machine: the only one tied to the shell's audio port. Its row takes each speaker's sound on its own
+    // pin (the speakers' cables are the house's visible wires) and puts the mix on the port: F32 [frames, 2], 48000 Hz.
+    if (speakers.empty()) return;
+    auto* out = h.machine(h.house, "Game audio out");
+    Layout out_rows;
+    out_rows.work.push_back(row_of("game_audio_out", studio::machines::GameAudioOutSettings{static_cast<std::int32_t>(speakers.size())}));
+    int out_first = 0;
+    const int out_table = board(h, out, "Game audio out board", cls("GameAudioOut"), out_rows, &out_first);
+    port_out(out, out_table, pin(out_first, static_cast<int>(speakers.size())), nodus_shell_audio, tensor_fifo(4));
+    for (std::size_t i = 0; i < speakers.size(); ++i)
+        h.cable("@" + speakers[i] + ".*:sound > @Game audio out board.*:speaker " + std::to_string(i),
+                "bytes 8 slots 4 type abstract-tensor");
 }
 
 // ---- the Resident rack and the SpeakToMe Bridge --------------------------------------------------------------------------------
