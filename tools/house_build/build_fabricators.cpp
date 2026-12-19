@@ -4,21 +4,33 @@
 //   - map_product "<machine>" "<key>" "<make>" "<model>" "<version>" "<lot>" "<revision>"   what its row can issue a unit of
 //   - map_job_product "<machine>" "<job name>" "<product key>"     which job on the machine's card makes which product
 // A machine with a card that counts its finished jobs (the sheet motion cards: the bench printer, the sheet cutter, the
-// sheet brake) holds the row in that card's own table, after its chip and mail slot, watching the card's `completed`
-// lanes. The other fabricators (the Fabricator rack's etcher, assembler, winder and chip programmer, the woodshop, the
-// garage engine shop, the office's purchase) have no job count in the house yet: each holds its row on a table of its own
-// named "<machine>/output", whose "jobs done" pin their job row will cable.
+// sheet brake; the Fabricator Server's panel order card, whose `completed` count of boards the etcher and the assembler each
+// watch) holds the row in that card's own table, after its chip and mail slot, watching the card's `completed` lanes. The
+// others (the winder, the woodshop, the garage engine shop, the office's purchase, and the chip programmer) hold their row on a
+// table of their own named "<machine>/output". The chip programmer's job is its canvas's own burn on its link and has no job row
+// here; the others have a job row (fabricator_job) on a table "<machine>/jobs" in the machine's canvas: orders arrive on the
+// canvas port "orders:<machine>", reports leave on "reports:<machine>", the jobs done go to the output row's pin 0, and the
+// machine's stock is its table's `stock` field (opened by a field_values BIOS row). Its recipes are a product each (a job that
+// takes no time and draws on no stock) unless declared (map_fabricator_recipe, map_fabricator_stock) or, for the engine shop,
+// its stations' work (engine_shop_*).
 // Every row is cabled, one to one, to its own lane of the unit register (orders out, receipts in) and to the inventory's
 // edit pin (the new part in); the lanes are the register's `lanes`, in the order of the map_fabricator lines of the
-// fabricators that make anything (build_objects counts them the same way). The marks and the clock pins are for the
-// machine's marking and clock wiring.
-// BIOS rows: none. The row reads its table and its pins; its products and watches are its settings.
+// fabricators that make anything (build_objects counts them the same way). Each marks on a table "<machine>/marks" with a
+// mark_decal row cabled from the output row's pin 4 (the decal pictures leave on its pins 1 and 2: the draw of the part takes
+// them); the brake holds brake_wear in its card's table instead. The output rows' clock pin is left unwired: a table with a
+// clock_seconds field (a timing card's) gives it directly, and the fabricators' tables have no timing card.
+// BIOS rows: none on the output table; the job table's is the field_values of its opening stock.
 #include "house_build.h"
 
+#include "house/brake_wear.h"
+#include "house/fabricator_job.h"
 #include "house/fabricator_output.h"
+#include "house/field_values.h"
 #include "house/inventory.h"
+#include "house/mark_decal.h"
 #include "house/unit_register.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <iomanip>
 #include <map>
@@ -58,7 +70,51 @@ std::string word(std::istringstream& in, const char* what) {
 struct Fabricator {
     std::string identity, name, marking;
     studio::machines::FabricatorOutputSettings settings;
+    bool jobs{};                                       // a job row of its own does its jobs (the others' jobs are counted by their cards)
+    studio::machines::FabricatorJobSettings job;       // its job row's settings, when it has one
+    std::vector<double> opening;                       // the opening stock of each of the job row's lanes
 };
+
+// A fabricator's marking that is no mark at all: the brake keeps its stroke record (brake_wear) and draws nothing.
+constexpr const char* kStrokeRecord = "stroke-record";
+
+double number(std::istringstream& in, const char* what) {
+    double v{};
+    if (!(in >> v)) throw std::runtime_error(std::string("Invalid fabricator declaration: ") + what);
+    return v;
+}
+std::vector<studio::machines::JobStock> stock_list(std::istringstream& in, const char* what) {
+    const auto n = std::size_t(number(in, what));
+    if (n > 64) throw std::runtime_error(std::string("Too many stock lanes in a recipe: ") + what);
+    std::vector<studio::machines::JobStock> out;
+    for (std::size_t i = 0; i < n; ++i) {
+        auto lane = word(in, what);
+        out.push_back({std::move(lane), number(in, what)});
+    }
+    return out;
+}
+// A machine's canvas: the machine already laid under the identity, else a new one in the house.
+NodusHeadlessGraph* machine_canvas(HouseBuild& h, const std::string& identity, NodusHeadlessGraph** parent, int* holder) {
+    NodusHeadlessGraph* where = nullptr;
+    const int t = nodus_headless_find_place(h.top, ("@" + identity).c_str(), &where);
+    if (t >= 0) {
+        auto* child = nodus_headless_row_canvas(where, t, 0);
+        if (!child) throw std::runtime_error(identity + " is a table, not a machine");
+        *parent = where;
+        *holder = t;
+        return child;
+    }
+    *parent = h.house;
+    return h.machine(h.house, identity, holder);
+}
+void declare_port(NodusHeadlessGraph* canvas, const std::string& name, bool input, int table, int contact, const NodusHeadlessFifoConfig& fifo) {
+    const int p = nodus_headless_declare_canvas_port(canvas, name.c_str(), input ? GP_CANVAS_PORT_IN : GP_CANVAS_PORT_OUT, 1);
+    if (p < 0) throw std::runtime_error("Cannot declare the port " + name);
+    const int root = nodus_headless_canvas_root_module(canvas);
+    const GP_CanvasEdgeDesc ends = input ? GP_CanvasEdgeDesc{root, p, table, contact} : GP_CanvasEdgeDesc{table, contact, root, p};
+    const int e = nodus_headless_add_edge(canvas, &ends, 0);
+    if (e < 0 || !nodus_headless_configure_edge_fifo(canvas, e, &fifo)) throw std::runtime_error("Cannot wire the port " + name);
+}
 
 }  // namespace
 
@@ -112,6 +168,122 @@ void build_fabricators(HouseBuild& h) {
         const auto slash = board.rfind('/');
         if (slash != std::string::npos) card_of[board.substr(0, slash)] = board;
     }
+    // The Fabricator Server's panel order card counts the boards its jobs finish (`completed`, an int32): the etcher and the
+    // assembler that make the boards each hold their row in that card's table and watch the one count, for the job "board".
+    std::string panel_board;
+    for (auto& line : h.lines_of("map_panel_order")) panel_board = word(line, "panel order board");
+
+    // What the machines with a job row of their own do. A recipe per product (a job that takes no time and draws on no stock),
+    // overlaid by the declared stock and recipes (map_fabricator_stock "<machine>" "<lane>" <count>; map_fabricator_recipe
+    // "<machine>" "<product>" <seconds> "<cost lane>" <n> ("<lane>" <count>)... <n> ("<lane>" <count>)...) and, for the machine
+    // that makes the shop's engines, by the engine shop's own stations (engine_shop_*): each station's work on an engine takes
+    // its parts and gives its pieces, and the assembly that gives the engine's output item reports the engine made.
+    std::map<std::string, std::vector<std::pair<std::string, double>>> declared_stock;
+    for (auto& line : h.lines_of("map_fabricator_stock")) {
+        auto machine = word(line, "stock machine");
+        auto lane = word(line, "stock lane");
+        declared_stock[machine].emplace_back(std::move(lane), number(line, "stock count"));
+    }
+    std::map<std::string, std::map<std::string, studio::machines::JobRecipe>> declared_recipe;
+    for (auto& line : h.lines_of("map_fabricator_recipe")) {
+        auto machine = word(line, "recipe machine");
+        studio::machines::JobRecipe r;
+        r.name = r.product = word(line, "recipe product");
+        r.seconds = number(line, "recipe seconds");
+        r.cost_lane = word(line, "recipe cost lane");
+        r.requires_ = stock_list(line, "recipe requires");
+        r.produces = stock_list(line, "recipe produces");
+        declared_recipe[machine][r.product] = std::move(r);
+    }
+    struct ShopWork { std::string name, engine; std::vector<std::string> takes, gives; };
+    std::vector<ShopWork> shop_work;
+    std::map<std::string, std::string> shop_output;   // engine -> the item its assembly gives
+    {
+        std::string station;
+        const auto parts = [&](std::istringstream& in) {
+            std::vector<std::string> names;
+            const auto n = std::size_t(number(in, "engine shop parts"));
+            if (n > 16) throw std::runtime_error("Invalid engine shop station parts");
+            for (std::size_t i = 0; i < n; ++i) names.push_back(word(in, "engine shop part"));
+            return names;
+        };
+        for (const auto& [key, rest] : h.ordered) {
+            if (key != "engine_shop_recipe" && key != "engine_shop_station" && key != "engine_shop_selector" && key != "engine_shop_work") continue;
+            std::istringstream in(rest);
+            if (key == "engine_shop_recipe") {
+                number(in, "engine shop pose");
+                const auto engine = word(in, "engine shop engine");
+                word(in, "engine shop label");
+                shop_output[engine] = word(in, "engine shop output");
+            } else if (key == "engine_shop_work") {
+                const auto engine = word(in, "engine shop engine");
+                auto takes = parts(in);
+                auto gives = parts(in);
+                shop_work.push_back({station + ":" + engine, engine, std::move(takes), std::move(gives)});
+            } else {
+                station = word(in, "engine shop station");
+                for (int i = 0; i < 9; ++i) number(in, "engine shop station pose");
+                if (key == "engine_shop_station") {
+                    auto takes = parts(in);
+                    auto gives = parts(in);
+                    if (!takes.empty() || !gives.empty()) shop_work.push_back({station, std::string(), std::move(takes), std::move(gives)});
+                }
+            }
+        }
+    }
+    std::string programmer_owner;   // the chip programmer's job is its canvas's own (a burn on its link), not a timed job here
+    for (auto& line : h.lines_of("map_programmer")) {
+        const auto board = word(line, "programmer board");
+        programmer_owner = board.substr(0, board.rfind('/'));
+    }
+    for (auto& f : fabricators) {
+        if (f.settings.products.empty() || card_of.count(f.identity) || f.identity == programmer_owner) continue;
+        const auto board_job = job_product.find(f.identity);
+        if (!panel_board.empty() && board_job != job_product.end() && board_job->second.count("board")) continue;
+        f.jobs = true;
+        auto lane_of = [&](const std::string& lane) {
+            auto& lanes = f.job.lanes;
+            const auto at = std::find(lanes.begin(), lanes.end(), lane);
+            if (at != lanes.end()) return std::size_t(at - lanes.begin());
+            lanes.push_back(lane);
+            f.opening.push_back(0.);
+            return lanes.size() - 1;
+        };
+        const auto shop_product = [&](const std::string& engine) {
+            const auto key = "engine/" + engine;
+            return std::any_of(f.settings.products.begin(), f.settings.products.end(), [&](const auto& p) { return p.key == key; });
+        };
+        const bool shop = std::any_of(shop_output.begin(), shop_output.end(), [&](const auto& e) { return shop_product(e.first); });
+        const auto declared = declared_recipe.find(f.identity);
+        for (const auto& product : f.settings.products) {
+            if (shop && product.key.rfind("engine/", 0) == 0) continue;   // the shop's engines are made by its stations, below
+            studio::machines::JobRecipe r;
+            r.name = r.product = product.key;
+            if (declared != declared_recipe.end() && declared->second.count(product.key)) r = declared->second.at(product.key);
+            f.job.recipes.push_back(std::move(r));
+        }
+        if (shop)
+            for (const auto& work : shop_work) {
+                studio::machines::JobRecipe r;
+                r.name = work.name;
+                for (const auto& item : work.takes) r.requires_.push_back({item, 1.});
+                for (const auto& item : work.gives) r.produces.push_back({item, 1.});
+                const auto output = shop_output.find(work.engine);
+                if (output != shop_output.end() && shop_product(work.engine) &&
+                    std::find(work.gives.begin(), work.gives.end(), output->second) != work.gives.end()) {
+                    r.product = "engine/" + work.engine;
+                    r.produces.clear();            // the engine is a unit now, not a piece in stock
+                }
+                f.job.recipes.push_back(std::move(r));
+            }
+        for (auto& r : f.job.recipes) {
+            if (!r.cost_lane.empty()) lane_of(r.cost_lane);
+            for (const auto& item : r.requires_) lane_of(item.lane);
+            for (const auto& item : r.produces) lane_of(item.lane);
+        }
+        if (const auto stock = declared_stock.find(f.identity); stock != declared_stock.end())
+            for (const auto& [lane, count] : stock->second) f.opening[lane_of(lane)] = count;
+    }
 
     // Lay each row that has something to issue: in its card's table, or on a table of its own.
     std::vector<std::size_t> lanes;   // fabricator index of each lane, in lane order
@@ -123,7 +295,15 @@ void build_fabricators(HouseBuild& h) {
         f.settings.ticket_base = lane << 40;
         NodusHeadlessGraph* canvas = nullptr;
         int table = -1;
-        if (const auto card = card_of.find(f.identity); card != card_of.end()) {
+        const auto board_job = job_product.find(f.identity);
+        const bool on_panel_card = !panel_board.empty() && board_job != job_product.end() && board_job->second.count("board") &&
+                                   !card_of.count(f.identity);
+        if (on_panel_card) {
+            card_of[f.identity] = panel_board;
+            table = nodus_headless_find_place(h.top, ("@" + panel_board).c_str(), &canvas);
+            if (table < 0 || !canvas) throw std::runtime_error("The panel order card " + panel_board + " is not laid");
+            f.settings.watches.push_back({"completed", 0, board_job->second.at("board")});
+        } else if (const auto card = card_of.find(f.identity); card != card_of.end()) {
             table = nodus_headless_find_place(h.top, ("@" + card->second).c_str(), &canvas);
             if (table < 0 || !canvas) throw std::runtime_error("The sheet motion card " + card->second + " is not laid");
             const auto products = job_product.find(f.identity);
@@ -132,7 +312,9 @@ void build_fabricators(HouseBuild& h) {
                 f.settings.watches.push_back({"completed", std::uint32_t(slot), products->second.at(job)});
             }
         } else {
-            canvas = h.house;
+            NodusHeadlessGraph* parent = nullptr;
+            int holder = -1;
+            canvas = f.jobs ? machine_canvas(h, f.identity, &parent, &holder) : h.house;
             table = h.table(canvas, f.identity + "/output");
             h.table_class(canvas, table, "nodus.table-class.v1\nclass FabricatorOutput\n" + std::string(kPowerBoardFields));
             h.power_board(canvas, table, latch_settings(3, 85., 60., 1), {});
@@ -155,14 +337,17 @@ void build_fabricators(HouseBuild& h) {
         throw std::runtime_error("The fabricators need the one unit register and the one inventory");
     if (producers.size() != lanes.size()) throw std::runtime_error("Not every fabricator's output row was found");
     // The rows were laid in lane order, but the tree finds them in its own: each is told apart by its made_by (its machine).
-    std::map<std::string, Found> by_machine;
+    // (Rows of one table, the panel order card's etcher and assembler, come in the order they were laid.)
+    std::map<std::string, std::vector<Found>> by_machine;
     for (const auto& found : producers) {
         char identity[256]{};
         // a card's table is named by the card's board; a table of its own by "<machine>/output"
         if (nodus_headless_module_identity(found.graph, found.table, identity, sizeof(identity)) < 0)
             throw std::runtime_error("A fabricator's output table has no identity");
-        by_machine[identity] = found;
+        by_machine[identity].push_back(found);
     }
+    for (auto& [place, rows] : by_machine) std::sort(rows.begin(), rows.end(), [](const Found& a, const Found& b) { return a.row < b.row; });
+    std::map<std::string, std::size_t> taken_in;   // how many rows of a table are already matched to a lane
     char error[256]{};
     const auto order = packets(int(sizeof(studio::machines::UnitOrder)), 16);
     const auto receipt = packets(int(sizeof(studio::machines::UnitReceipt)), 16);
@@ -174,8 +359,8 @@ void build_fabricators(HouseBuild& h) {
         const auto card = card_of.find(f.identity);
         const auto place = card != card_of.end() ? card->second : f.identity + "/output";
         const auto at = by_machine.find(place);
-        if (at == by_machine.end()) throw std::runtime_error("No output row on " + place);
-        const auto& p = at->second;
+        if (at == by_machine.end() || taken_in[place] >= at->second.size()) throw std::runtime_error("No output row on " + place);
+        const auto p = at->second[taken_in[place]++];
         const auto name = "units_" + std::to_string(lane);
         if (nodus_headless_connect_across(p.graph, p.table, board_port(p.row, 1), reg.graph, reg.table,
                                           board_port(reg.row, int(2 * lane)), (name + "_orders").c_str(), &order, error, sizeof(error)) < 0 ||
@@ -184,6 +369,50 @@ void build_fabricators(HouseBuild& h) {
             nodus_headless_connect_across(p.graph, p.table, board_port(p.row, 3), inv.graph, inv.table, board_port(inv.row, 2),
                                           (name + "_inventory").c_str(), &edit, error, sizeof(error)) < 0)
             throw std::runtime_error(f.identity + ": cannot cable its output: " + error);
+
+        // Its mark: the decal row on a table of its own beside the output row (a wire has one writer and one reader), drawn in
+        // the machine's marking. The brake does not mark: its table holds the stroke counter and tool wear instead.
+        if (f.marking == kStrokeRecord) {
+            h.row(p.graph, p.table, "brake_wear", saved(studio::machines::BrakeWearSettings{}));
+        } else {
+            const auto marks = h.table(p.graph, f.identity + "/marks");
+            h.table_class(p.graph, marks, "nodus.table-class.v1\nclass FabricatorMarks\n" + std::string(kPowerBoardFields));
+            h.power_board(p.graph, marks, latch_settings(3, 85., 60., 1), {});
+            const auto decal = h.row(p.graph, marks, "mark_decal", saved(studio::machines::MarkDecalSettings{}));
+            const auto mark = packets(int(sizeof(studio::machines::FabricatorMark)), 16);
+            if (nodus_headless_connect_across(p.graph, p.table, board_port(p.row, 4), p.graph, marks, board_port(decal, 0),
+                                              (name + "_marks").c_str(), &mark, error, sizeof(error)) < 0)
+                throw std::runtime_error(f.identity + ": cannot cable its marks: " + error);
+        }
+
+        // Its jobs: the job row on a table of its own in the machine, orders in and reports out on the machine's canvas ports,
+        // its jobs done on the output row's pin 0, its opening stock set by its BIOS.
+        if (f.jobs) {
+            const auto jobs = h.table(p.graph, f.identity + "/jobs");
+            const auto lanes_n = std::max<std::size_t>(1, f.job.lanes.size());
+            h.table_class(p.graph, jobs, "nodus.table-class.v1\nclass FabricatorJobs\n" + std::string(kPowerBoardFields) +
+                                             "field stock float64 " + std::to_string(lanes_n) + "\n");
+            std::vector<std::pair<std::string, Bytes>> bios;
+            if (std::any_of(f.opening.begin(), f.opening.end(), [](double v) { return v != 0.; })) {
+                studio::machines::FieldValuesSettings start;
+                start.fields.push_back({"stock", f.opening, false});
+                bios.emplace_back("field_values", saved(start));
+            }
+            h.power_board(p.graph, jobs, latch_settings(3, 85., 60., 1), bios);
+            const auto job = h.row(p.graph, jobs, "fabricator_job", saved(f.job));
+            const auto done = packets(int(sizeof(studio::machines::FabricatorJobDone)), 16);
+            if (nodus_headless_connect_across(p.graph, jobs, board_port(job, 1), p.graph, p.table, board_port(p.row, 0),
+                                              (name + "_jobs_done").c_str(), &done, error, sizeof(error)) < 0)
+                throw std::runtime_error(f.identity + ": cannot cable its jobs done: " + error);
+            declare_port(p.graph, "orders:" + f.identity, true, jobs, board_port(job, 0),
+                         packets(int(sizeof(studio::machines::FabricatorOrder)), 32));
+            declare_port(p.graph, "reports:" + f.identity, false, jobs, board_port(job, 3),
+                         packets(int(sizeof(studio::machines::FabricatorJobReport)), 64));
+            NodusHeadlessGraph* parent = nullptr;
+            int holder = -1;
+            machine_canvas(h, f.identity, &parent, &holder);
+            nodus_headless_row_canvas(parent, holder, 0);   // the machine's row takes up the ports declared on its canvas
+        }
     }
 }
 

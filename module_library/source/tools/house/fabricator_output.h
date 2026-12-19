@@ -14,7 +14,8 @@
 // (the table's `clock_seconds` field when it has one, else the last reading on pin 5), made_by = the machine's identity,
 // order = the job's order document (else "job-<batch>"; a brake's bend names its stroke by its job counter).
 // Marking is how the machine puts the code on the part in its industry's way (the setting `marking`); this row says what
-// is marked and the unit code to mark, and does not draw it.
+// is marked and the unit code to mark, and does not draw it (the mark_decal row, cabled from pin 4, does).
+// A counted lane may be float64, int32 or int64 (the fabricator server's `completed` is an int32).
 // The row "fabricator_output", made with no arguments; its settings (magic 'FOUT', version 1) are in
 // FabricatorOutputSettings.
 #include "board_timing_card.h"

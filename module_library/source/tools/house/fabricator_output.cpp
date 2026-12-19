@@ -185,7 +185,8 @@ private:
         const auto at = std::find_if(s_.products.begin(), s_.products.end(), [&](const auto& p) { return p.key == key; });
         return at == s_.products.end() ? nullptr : &*at;
     }
-    // The count in a lane of a table field: float64 values, or the doubles a byte field holds.
+    // The count in a lane of a table field: float64 values, int32 or int64 counts (the fabricator server's `completed` is
+    // an int32), or the doubles a byte field holds.
     static std::optional<double> lane(const ToolStackContext& context, const FabricatorWatch& watch) {
         if (!context.object || !context.object->field) return {};
         std::uint64_t count{};
@@ -193,6 +194,13 @@ private:
         auto* data = static_cast<const char*>(context.object->field(context.object->host, watch.field.c_str(), &count, &kind));
         if (!data || !kind) return {};
         const std::string_view storage(kind);
+        if (storage == "int32" || storage == "int64") {
+            if (watch.lane >= count) return {};
+            if (storage == "int32") { std::int32_t v{}; std::memcpy(&v, data + std::size_t(watch.lane) * 4, 4); return double(v); }
+            std::int64_t v{};
+            std::memcpy(&v, data + std::size_t(watch.lane) * 8, 8);
+            return double(v);
+        }
         const std::uint64_t doubles = storage == "float64" ? count : storage == "uint8" ? count / 8 : 0;
         if (watch.lane >= doubles) return {};
         double value{};

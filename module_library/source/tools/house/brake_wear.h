@@ -1,0 +1,51 @@
+#pragma once
+// The sheet brake's stroke counter and tool wear: the row the brake's table holds after its motion chip. One duty: count
+// each bend the brake makes, wear the tool that made it, and put each bend's record out.
+//  pin 0 bend records out (BendRecord), 1 clock in (ClockSample, when the table has no `clock_seconds`).
+// A stroke is one fold of the brake's fold axis: the lane `fold_lane` of the table's float64 field `pos_field` (the motion
+// card's axis positions) rising past `rise` (radians) and returning below half of it; its peak is the commanded bend. The
+// tool in use is the table's float64 field `tool_field` (the index in the tool list; 0 when the table has none).
+// The declared law (settings, per tool): each stroke wears the tool by `wear_per_stroke` times the commanded bend as a fraction
+// of a right angle; the delivered bend falls short of the commanded by `shortfall_deg_per_wear` degrees for each unit of wear
+// the tool has (a worn die bends less). The record carries the brake's stroke number (house-wide, from 1), the tool's name,
+// the tool's own stroke number, its wear after the stroke, the commanded and delivered bend, and the time.
+// Saved state: the settings (magic 'BWER', version 1) carry the stroke counter and each tool's strokes and wear, so a saved
+// canvas brings the brake back as worn as it was.
+#include "board_timing_card.h"
+#include "row_settings.h"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+struct ITool;
+
+namespace studio::machines {
+struct BendRecord {
+    std::uint64_t stroke{};         // the brake's stroke number, from 1, never reused
+    std::uint64_t tool_stroke{};    // the tool's own stroke number
+    char tool[24]{};                // the tool's name
+    double wear{};                  // the tool's wear after this stroke
+    double commanded_deg{}, delivered_deg{};
+    double made{};                  // the time of the stroke (the table's clock, else the last reading)
+};
+struct BrakeTool { std::string name; std::uint64_t strokes{}; double wear{}; };
+struct BrakeWearSettings {
+    std::string pos_field = "pos", tool_field = "tool";
+    std::uint32_t fold_lane{4};
+    double rise{0.02};                          // radians
+    double wear_per_stroke{1e-4};               // the declared law's constants
+    double shortfall_deg_per_wear{50.};
+    std::uint64_t strokes{};                    // the brake's strokes so far
+    std::vector<BrakeTool> tools{{"press-die-1", 0, 0.}};
+    bool serialize(OutputArchive& out) const {
+        house::Writer w{out};
+        if (!house::open_settings(w, house::magic("BWER"), 1) ||
+            !w(pos_field)(tool_field)(fold_lane)(rise)(wear_per_stroke)(shortfall_deg_per_wear)(strokes)(std::uint64_t(tools.size())).ok)
+            return false;
+        for (const auto& t : tools) w(t.name)(t.strokes)(t.wear);
+        return w.ok;
+    }
+};
+ITool* make_brake_wear();
+} // namespace studio::machines
