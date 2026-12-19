@@ -1092,6 +1092,11 @@ SlimeDeclaration read_slime(HouseBuild& h) {
         d.mixer = q(s);
         d.buffers[0] = q(s);
         d.buffers[1] = q(s);
+        // The geometry's video to the rack's mixer: the DVI jacket this line names is the Slime's lane 1.
+        auto& video = d.fibers[1];
+        video.plug = q(s);
+        video.slots = 2;
+        video.declared = !video.plug.empty();
     }
     for (auto& s : h.lines_of("map_slime_fiber")) {
         std::size_t lane = 0;
@@ -1221,7 +1226,11 @@ void lay_slime(HouseBuild& h, const Rack* rack) {
     core_settings.dials = d.dials;
     core_settings.order = d.order;
     core_settings.batch_order = d.batch_order;
-    core_settings.law_bind = law_stage->bind;
+    // The core reads the law's columns for its own ports; the law's derivative pins it does not read (dx_dt, dy_dt)
+    // are carried by the RK4 take port below, not by the core.
+    for (const auto& [pin, field] : law_stage->bind)
+        if (std::ranges::find(studio::machines::slime_ports, pin) != studio::machines::slime_ports.end())
+            core_settings.law_bind.emplace(pin, field);
     // The strand law answers one lane a step, so it is given a step for each lane of the strand scene (the strand and
     // its drops, which is the table's width when there is no particle card).
     const std::uint32_t scalar_lanes = static_cast<std::uint32_t>(studio::machines::SlimeGeometry::drops) + 1;
@@ -1397,6 +1406,7 @@ ViewSetup read_view_setup(HouseBuild& h, bool has_phong) {
             v.camera.group_defaults.push_back(std::none_of(labels.begin(), labels.end(), [&](const auto& label) {
                 return std::ranges::find(excluded, label) != excluded.end();
             }));
+            v.camera.group_names.push_back(identity);
         }
         std::vector<double> members(instances);
         std::ifstream data(folder / "blueprint-geometry-group-members.f64", std::ios::binary);
@@ -1514,7 +1524,9 @@ void lay_view(HouseBuild& h, const Rack& rack) {
             "field fov float64 1\nfield aspect float64 1\nfield exposure float64 1\n"
             "field tile_x float64 1\nfield tile_y float64 1\nfield light float64 1\n"), spec, &first);
         camera_row = first;
-        port_in(camera, "rack_camera_order", camera_table, pin(first, 13), tensor_fifo(64));
+        // The orders in (pin 13) are the Phong raster row's, by cable, when the house has one: it asks for its shadow casters and
+        // its light influence and reads the answers on pins 20 and 21.
+        if (h.raster_board().empty()) port_in(camera, "rack_camera_order", camera_table, pin(first, 13), tensor_fifo(64));
         port_out(camera, camera_table, pin(first, 14), "rack_camera_status", tensor_fifo(8));
         port_out(camera, camera_table, pin(first, 15), "rack_camera_planned", tensor_fifo(8));
         port_out(camera, camera_table, pin(first, 16), "rack_camera_replies", tensor_fifo(16));
@@ -1523,6 +1535,15 @@ void lay_view(HouseBuild& h, const Rack& rack) {
         const int link = declare(camera, nodus_shell_display_info, true);
         edge(camera, root_of(camera), link, camera_table, pin(first, 10),
              bytes_fifo(sizeof(NodusShellDisplayInfo), 1, true), true);
+    }
+    if (const auto raster = h.raster_board(); !raster.empty()) {
+        // The camera's filtered answers to the Phong raster row, and the raster's orders to the camera.
+        const std::string from = "@" + camera_board + ".rack_camera:", to = "@" + raster + ".phong_raster:";
+        const char* const frames = "bytes 8 slots 2 type abstract-tensor dtype 16";
+        h.cable(from + "20 > " + to + "30", frames);
+        h.cable(from + "21 > " + to + "31", frames);
+        h.cable(from + "22 > " + to + "32", frames);
+        h.cable(to + "35 > " + from + "13", "bytes 8 slots 64 type abstract-tensor dtype 16");
     }
     for (std::size_t i = 0; i < setup.camera.heads.size(); ++i) {
         // A head's placed pose is its table's starting field (the BIOS's field_init): eye, forward, its index.
