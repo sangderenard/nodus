@@ -335,12 +335,7 @@ public:
     }
     static constexpr std::uint32_t kMagic = house::magic("PGRD");
     bool serialize(OutputArchive& out) const override {
-        house::Writer w{out};
-        if (!house::open_settings(w, kMagic, 1)) return false;
-        w(std::int32_t(setup_.card_inputs[0]))(std::int32_t(setup_.card_inputs[1]))(std::int32_t(setup_.card_outputs[0]))
-            (std::int32_t(setup_.card_outputs[1]))(std::uint8_t(setup_.gated_turns))(setup_.walker_radius)(setup_.busy);
-        for (const auto& law : setup_.laws) w(law.inputs)(law.outputs);
-        return w.ok;
+        return setup_.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};
@@ -463,6 +458,7 @@ public:
                 step_.reset();
                 running_ = false;
                 request_ = nullptr;
+                busy(context.object, false);
                 context.succeeded = false;
             }
         } else for (ClockSample sample{}; ports.consume(ports.host, 0, &sample, sizeof(sample), &used);) {}
@@ -1016,6 +1012,14 @@ private:
     }
     void busy(const ToolTableObject* object, bool value) {
         if (auto* flag = field(object, setup_.busy)) *flag = value ? 1. : 0.;
+        if (!value) ask_flags(object, -1);
+    }
+    // The gate of each law row (flow_if on pond_ground_balance_ask, _collapse_ask, _port_ask): only the law the step
+    // is waiting on runs in a pass of the loop. which -1 lowers all of them.
+    void ask_flags(const ToolTableObject* object, int which) {
+        constexpr const char* names[3]{"balance", "collapse", "port"};
+        for (int k = 0; k < 3; ++k)
+            if (auto* flag = field(object, std::string("pond_ground_") + names[k] + "_ask")) *flag = k == which ? 1. : 0.;
     }
     // Runs the steps as far as the laws' answers allow: a step that needs a law writes its call and waits for the law
     // row to run; the call's answer is read here on the next run, and the step goes on to its next call.
@@ -1023,7 +1027,7 @@ private:
         for (;;) {
             if (!running_) {
                 if (steps_.empty()) { busy(object, false); return; }
-                if (!laws_wired(object)) { steps_.clear(); return; }
+                if (!laws_wired(object)) { steps_.clear(); busy(object, false); return; }
                 step_ = step(steps_.front());
                 steps_.pop_front();
                 running_ = true;
@@ -1052,10 +1056,11 @@ private:
             if (law.inputs.size() < request_->count) throw std::runtime_error("The ground's law call is too wide");
             for (std::size_t i = 0; i < law.inputs.size(); ++i) {
                 auto* in = field(object, law.inputs[i]);
-                if (!in) { request_ = nullptr; step_.reset(); running_ = false; return; }
+                if (!in) { request_ = nullptr; step_.reset(); running_ = false; busy(object, false); return; }
                 *in = request_->values[i];
             }
             busy(object, true);
+            ask_flags(object, request_->which);
             return;
         }
     }

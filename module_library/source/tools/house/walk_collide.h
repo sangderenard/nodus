@@ -122,18 +122,27 @@ public:
         const auto world = world_;
         if (!world || !context.object) return;
         world->physics_object = context.object;   // the vertical law's fields (WalkState::physics_object)
+        // The walk's vertical step is one law call, answered in the same tick by the table's loop. The table is
+        //   flow_loop | walk_collide | flow_break (walk_done) | flow_if walk_physics_ask | vertical law | flow_end | end
+        // (walk_done, walk_physics_ask: float64, 1 value each; both optional). A pass first completes the step the
+        // previous pass asked; commands are taken only while no step awaits its answer; the doors and curtains
+        // move, and the wires publish, once per tick (the first and the last pass). With no loop in the table the
+        // step is completed at the start of the next tick's pass instead.
+        if (world->vertical_pending()) world->finish_vertical();
+        const bool first_pass=!continuing_;
+        bool blocked=false;
         if (const auto* ports = context.row_ports) {
             std::size_t used{};
-            for (Edit edit{}; ports->consume(ports->host,edit_pin,&edit,sizeof(edit),&used);)
+            for (Edit edit{}; !(blocked=world->vertical_pending()) && ports->consume(ports->host,edit_pin,&edit,sizeof(edit),&used);)
                 if (used==sizeof(edit)) apply(*world,edit);
             // The Avatar Projector's pose for the Resident's body.
-            for (Edit edit{}; ports->consume(ports->host,avatar_pin,&edit,sizeof(edit),&used);)
+            for (Edit edit{}; !(blocked=world->vertical_pending()) && ports->consume(ports->host,avatar_pin,&edit,sizeof(edit),&used);)
                 if (used==sizeof(edit) && edit.kind==Edit::pose && avatar_pose_>0) {
                     edit.index=avatar_pose_;
                     apply(*world,edit);
                 }
         }
-        if (resident_ && context.row_ports) {
+        if (resident_ && context.row_ports && !(blocked=blocked||world->vertical_pending())) {
             const auto& ports = *context.row_ports;
             std::size_t size{};
             // The Resident's entry from the House Map: adopted unless it is the echo of a move not yet applied there.
@@ -161,7 +170,8 @@ public:
         if (const auto* ports = context.row_ports) {
             WalkOrder order{};
             std::size_t used{};
-            while (ports->can_publish(ports->host,5,1) && ports->consume(ports->host,4,&order,sizeof(order),&used)) {
+            while (!(blocked=blocked||world->vertical_pending()) && ports->can_publish(ports->host,5,1) &&
+                   ports->consume(ports->host,4,&order,sizeof(order),&used)) {
                 if (used != sizeof(order)) throw std::runtime_error("Invalid walk order");
                 const WalkReceipt receipt{order.ticket,world->apply(order.command)};
                 if (!ports->publish(ports->host,5,&receipt,sizeof(receipt)))
@@ -170,7 +180,7 @@ public:
         }
         // The Game I/O's control frames for this tick: the latest movement, every look added. Look, then walk, on
         // the player's world; each command goes out on the player wire, or there alone when it belongs to the Resident.
-        if (const auto* ports=context.row_ports; ports && player_) {
+        if (const auto* ports=context.row_ports; ports && player_ && !(blocked=blocked||world->vertical_pending())) {
             PlayerControl control{};
             std::size_t used{};
             for (PlayerControl frame{}; ports->consume(ports->host,6,&frame,sizeof(frame),&used);) {
@@ -193,9 +203,9 @@ public:
             }
         }
         // The doors and curtains move in the walker's own tick, by the time it is given.
-        if (context.dt>0.) world->move_doors(context.dt);
+        if (first_pass && context.dt>0.) world->move_doors(context.dt);
         if (const auto* ports=context.row_ports) {
-            drive_curtains(*world,*ports,context.dt);
+            if (first_pass) drive_curtains(*world,*ports,context.dt);
             // A door another machine opens (the pond ground's failed aquarium hatch).
             std::size_t used{};
             for (int32_t door{};ports->consume(ports->host,11,&door,sizeof(door),&used);)
@@ -224,7 +234,7 @@ public:
             AiMotion motion{};
             const auto* ports=context.row_ports;
             std::size_t used{};
-            if (ports && (!controller_ || ports->can_publish(ports->host,2,1)) &&
+            if (ports && !(blocked=blocked||world->vertical_pending()) && (!controller_ || ports->can_publish(ports->host,2,1)) &&
                 ports->consume(ports->host,3,&motion,sizeof(motion),&used) && used==sizeof(motion)) {
                 if (motion.resident && controller_) {
                     Order order{double(++ai_sequence_),static_cast<double>(motion.command.operation)};
@@ -260,8 +270,18 @@ public:
                 world->geometry_override.assign(override.begin(),override.end());
             }
         }
+        // The loop's exit: no vertical step awaits the law and no command was held back for one. A walker whose law
+        // never answers is given up after a few passes rather than looped on.
+        blocked=blocked||world->vertical_pending();
+        if (blocked && ++passes_>16) { world->cancel_vertical(); blocked=false; }
+        const bool final=!blocked;
+        if (auto* done=walk_column(context.object,"walk_done")) {
+            *done=final?1.:0.;
+            continuing_=!final;
+        }
+        if (final) passes_=0;
         // The walker wire: eye, heading, then every part pose, to the Player Camera.
-        if (const auto* ports=context.row_ports; ports && ports->can_publish(ports->host,7,1)) {
+        if (const auto* ports=context.row_ports; final && ports && ports->can_publish(ports->host,7,1)) {
             const auto eye=world->eye(), heading=world->heading();
             std::vector<double> walker{eye[0],eye[1],eye[2],heading[0],heading[1],heading[2]};
             walker.reserve(6+16*world->poses.size());
@@ -269,9 +289,16 @@ public:
             auto signal=walk_tensor(NODUS_DTYPE_F64,walker);
             if (!ports->publish(ports->host,7,&signal,sizeof(signal))) nodus_tensor_destroy(signal);
         }
-        if (const auto* ports=context.row_ports) send_state(*world,*ports);
+        if (const auto* ports=context.row_ports; ports && final) send_state(*world,*ports);
     }
 private:
+    static double* walk_column(const ToolTableObject* object,const char* name) {
+        if (!object || !object->field) return nullptr;
+        uint64_t count{};
+        const char* storage{};
+        auto* data=object->field(object->host,name,&count,&storage);
+        return data && count>=1 && storage && std::string_view(storage)=="float64" ? static_cast<double*>(data) : nullptr;
+    }
     // The Resident's walk: its own walker on this world, its feet and room back to the House Map as a move.
     Receipt run_resident(const Order& order,WalkWorld& world,const ToolRowPortAccess& ports) {
         namespace map=studio::machines::map_console;
@@ -522,7 +549,8 @@ private:
     studio::machines::ResidentPlace resident_place_{};
     int64_t move_tag_{}, ai_sequence_{}, ai_count_{};
     bool avatar_placed_{};
-    bool player_{}, frozen_{}, swapped_{};
+    bool player_{}, frozen_{}, swapped_{}, continuing_{};
+    int passes_{};
     int avatar_pose_{};
     std::vector<double> state_, sent_;
     std::vector<std::uint64_t> cloth_sent_;

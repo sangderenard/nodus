@@ -148,7 +148,7 @@ int WalkWorld::apply(const WalkCommand& command) {
         break;
     }
     case WalkOperation::stop: velocity = {}; break;
-    case WalkOperation::place: position = {p[0], p[1], p[2]}; physics_pending = false; break;
+    case WalkOperation::place: position = {p[0], p[1], p[2]}; cancel_vertical(); break;
     case WalkOperation::dial: {
         const auto index = static_cast<std::size_t>(p[0]);
         if (index >= curtains.size() || curtains[index].dial_owner.empty()) return 0;
@@ -171,11 +171,14 @@ int WalkWorld::apply(WalkActor& actor, const WalkCommand& command) {
     // The actor owns contact history. Geometry, door poses and the physics law stay shared.
     auto& local = static_cast<WalkActor&>(*this);
     std::swap(local, actor);
+    current_owner_ = &actor;
     try {
         const auto result = apply(command);
+        current_owner_ = nullptr;
         std::swap(local, actor);
         return result;
     } catch (...) {
+        current_owner_ = nullptr;
         std::swap(local, actor);
         throw;
     }
@@ -191,7 +194,7 @@ void WalkWorld::reset() {
     pitch = std::asin(unit(start_direction)[1]);
     velocity = {};
     vertical_velocity = 0;
-    physics_pending = false;
+    cancel_vertical();
     grounded = true;
     contacts.assign(colliders.size(), Collider::none);
 }
@@ -346,24 +349,62 @@ void WalkWorld::horizontal(const Vec& previous, Vec& target) {
     }
 }
 
+namespace {
+double* physics_column(const ToolTableObject* object, const std::string& name) {
+    if (!object || !object->field) return nullptr;
+    std::uint64_t count{};
+    const char* storage{};
+    auto* data = object->field(object->host, name.c_str(), &count, &storage);
+    return data && count >= 1 && storage && std::string_view(storage) == "float64" ? static_cast<double*>(data) : nullptr;
+}
+}
+
+// Writes the vertical law's inputs and raises its gate; complete_vertical, on the walker's next pass, reads the answer.
 void WalkWorld::vertical(double dt) {
     input("dt", dt);
     input("position_x", position[0]); input("position_y", position[1]); input("position_z", position[2]);
     input("velocity_y", vertical_velocity);
     input("minimum_y",minimum[1]+height()-radius);
     if (!physics_object || !physics_object->field) return;
-    const auto column = [&](const std::string& name) {
-        std::uint64_t count{};
-        const char* storage{};
-        auto* data = physics_object->field(physics_object->host, name.c_str(), &count, &storage);
-        return data && count >= 1 && storage && std::string_view(storage) == "float64" ? static_cast<double*>(data) : nullptr;
-    };
-    for (const auto& [name, i] : physics_in) if (!column(name)) return;
-    for (const auto& [name, i] : physics_out) if (!column(name)) return;
-    for (const auto& [name, i] : physics_in) *column(name) = inputs[i];
-    const bool answered = std::exchange(physics_pending, true);
-    if (!answered) return;
-    for (const auto& [name, i] : physics_out) outputs[i] = *column(name);
+    for (const auto& [name, i] : physics_in) if (!physics_column(physics_object, name)) return;
+    for (const auto& [name, i] : physics_out) if (!physics_column(physics_object, name)) return;
+    for (const auto& [name, i] : physics_in) *physics_column(physics_object, name) = inputs[i];
+    if (auto* ask = physics_column(physics_object, "walk_physics_ask")) *ask = 1.;
+    physics_pending = true;
+    pending_owner_ = current_owner_;
+}
+
+void WalkWorld::cancel_vertical() {
+    if (physics_pending)
+        if (auto* ask = physics_column(physics_object, "walk_physics_ask")) *ask = 0.;
+    physics_pending = false;
+    pending_owner_ = nullptr;
+}
+
+// The law answered earlier in this tick: complete the step of the actor that asked.
+void WalkWorld::finish_vertical() {
+    if (!physics_pending) return;
+    auto* owner = std::exchange(pending_owner_, nullptr);
+    if (auto* ask = physics_column(physics_object, "walk_physics_ask")) *ask = 0.;
+    auto& local = static_cast<WalkActor&>(*this);
+    if (owner) std::swap(local, *owner);
+    try {
+        complete_vertical();
+        physics_pending = false;
+    } catch (...) {
+        physics_pending = false;
+        if (owner) std::swap(local, *owner);
+        throw;
+    }
+    if (owner) std::swap(local, *owner);
+}
+
+void WalkWorld::complete_vertical() {
+    for (const auto& [name, i] : physics_out) {
+        const auto* column = physics_column(physics_object, name);
+        if (!column) throw std::runtime_error("The walker's vertical law fields went away");
+        outputs[i] = *column;
+    }
     const double next = outputs[physics_out.at("position_y_next")];
     vertical_velocity = outputs[physics_out.at("velocity_y_next")];
     if (!std::isfinite(next) || !std::isfinite(vertical_velocity))

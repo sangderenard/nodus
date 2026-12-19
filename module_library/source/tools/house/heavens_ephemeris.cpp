@@ -17,10 +17,12 @@ namespace {
 // The law's columns are fields of the table's object, float64: inputs latitude_deg, longitude_deg, heading_deg, days;
 // outputs sun_x, sun_y, sun_z, sun_elevation_deg, sun_azimuth_deg, sun_declination_deg, moon_x, moon_y, moon_z,
 // moon_elevation_deg, moon_azimuth_deg, moon_illuminated, local_sidereal_deg. The CPU law row (object mode, batch 1,
-// steps 1) follows this row in the table. This row writes the inputs on one tick and reads the outputs on the next:
-// the sky is one tick behind the moment it was worked out for.
+// steps 1) stands between the two halves of this board, all in one tick: heavens_ephemeris_in writes the inputs and
+// raises ephemeris_ask; [flow_if ephemeris_ask] law row [flow_end]; heavens_ephemeris_out reads the outputs the same
+// tick and lowers ephemeris_ask. Two more fields (float64) carry the weather from the in half to the out half:
+// ephemeris_cloud_cover, ephemeris_rain_mm_h.
 struct Fields {
-    double *latitude{}, *longitude{}, *heading{}, *days{};
+    double *latitude{}, *longitude{}, *heading{}, *days{}, *ask{}, *cloud{}, *rain{};
     double *sun_x{}, *sun_y{}, *sun_z{}, *sun_elevation{}, *sun_azimuth{}, *sun_declination{};
     double *moon_x{}, *moon_y{}, *moon_z{}, *moon_elevation{}, *moon_azimuth{}, *moon_illuminated{}, *sidereal{};
     bool resolve(const ToolTableObject* object) {
@@ -38,24 +40,29 @@ struct Fields {
                get("sun_declination_deg", sun_declination) & get("moon_x", moon_x) & get("moon_y", moon_y) &
                get("moon_z", moon_z) & get("moon_elevation_deg", moon_elevation) &
                get("moon_azimuth_deg", moon_azimuth) & get("moon_illuminated", moon_illuminated) &
-               get("local_sidereal_deg", sidereal);
+               get("local_sidereal_deg", sidereal) & get("ephemeris_ask", ask) & get("ephemeris_cloud_cover", cloud) &
+               get("ephemeris_rain_mm_h", rain);
     }
 };
 
+enum class EphemerisStage { in, out };
+
 class HeavensEphemeris final : public ITool {
 public:
-    HeavensEphemeris() { vane_ = setup_.vane; epoch_ = setup_.epoch_days; }
-    const char* id_cstr() const noexcept override { return "heavens_ephemeris"; }
-    const char* name_cstr() const noexcept override { return "Heavens ephemeris"; }
+    explicit HeavensEphemeris(EphemerisStage stage) : stage_(stage) { vane_ = setup_.vane; epoch_ = setup_.epoch_days; }
+    const char* id_cstr() const noexcept override {
+        return stage_ == EphemerisStage::in ? "heavens_ephemeris_in" : "heavens_ephemeris_out";
+    }
+    const char* name_cstr() const noexcept override {
+        return stage_ == EphemerisStage::in ? "Heavens ephemeris in" : "Heavens ephemeris out";
+    }
     void initialize(const ToolInitContext&) override {}
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
     // Settings: the vane, the epoch until the shell clock speaks, the evaluation period and the rated sun (magic 'HEPH').
     bool serialize(OutputArchive& out) const override {
-        house::Writer w{out};
-        return house::open_settings(w, house::magic("HEPH"), 1) && w(setup_.vane)(setup_.epoch_days)(setup_.period_s)(
-            setup_.rated_sun_sine).ok;
+        return setup_.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};
@@ -71,17 +78,22 @@ public:
         if (!epoch_taken_) epoch_ = s.epoch_days;
         return true;
     }
-    int32_t row_port_count() const override { return 8; }
+    // in: 0 game clock, 1 vane, 2 shell clock, 3 weather. out: 0 sky, 1 sunlight, 2 vane heading, 3 sky to objects.
+    int32_t row_port_count() const override { return 4; }
     ToolRowPort row_port(int32_t pin) const override {
+        if (stage_ == EphemerisStage::in) {
+            switch (pin) {
+            case 0: return {ToolPortKind::Argument, 0.f, .2f, "game clock", std::uint32_t(sizeof(ClockSample))};
+            case 1: return {ToolPortKind::Argument, 0.f, .4f, "vane", std::uint32_t(sizeof(VaneSettings))};
+            case 2: return {ToolPortKind::Argument, 0.f, .6f, "shell clock", std::uint32_t(sizeof(NodusShellClock))};
+            default: return {ToolPortKind::Argument, 0.f, .8f, "weather", std::uint32_t(sizeof(SkyWeather))};
+            }
+        }
         switch (pin) {
-        case 0: return {ToolPortKind::Argument, 0.f, .2f, "game clock", std::uint32_t(sizeof(ClockSample))};
-        case 1: return {ToolPortKind::Argument, 0.f, .5f, "vane", std::uint32_t(sizeof(VaneSettings))};
-        case 2: return {ToolPortKind::Argument, 0.f, .8f, "shell clock", std::uint32_t(sizeof(NodusShellClock))};
-        case 3: return {ToolPortKind::Return, 1.f, .33f, "sky", std::uint32_t(sizeof(SkyState))};
-        case 4: return {ToolPortKind::Return, 1.f, .67f, "sunlight", std::uint32_t(sizeof(double))};
-        case 5: return {ToolPortKind::Argument, 0.f, .95f, "weather", std::uint32_t(sizeof(SkyWeather))};
-        case 6: return {ToolPortKind::Return, 1.f, .9f, "vane heading", std::uint32_t(sizeof(double))};
-        default: return {ToolPortKind::Return, 1.f, .95f, "sky to objects", 8};
+        case 0: return {ToolPortKind::Return, 1.f, .2f, "sky", std::uint32_t(sizeof(SkyState))};
+        case 1: return {ToolPortKind::Return, 1.f, .4f, "sunlight", std::uint32_t(sizeof(double))};
+        case 2: return {ToolPortKind::Return, 1.f, .6f, "vane heading", std::uint32_t(sizeof(double))};
+        default: return {ToolPortKind::Return, 1.f, .8f, "sky to objects", 8};
         }
     }
     void execute_stack(ToolStackContext& context) override {
@@ -89,43 +101,47 @@ public:
         Fields fields;
         if (!context.row_ports || !fields.resolve(context.object)) return;
         const auto& ports = *context.row_ports;
+        if (stage_ == EphemerisStage::out) {
+            // The law answered earlier in this very tick: the sky it worked out is published now.
+            if (*fields.ask == 0. || !ports.can_publish(ports.host, 0, 1)) return;
+            collect(ports, fields);
+            *fields.ask = 0.;
+            return;
+        }
         std::size_t used{};
-        bool moved = false;
         for (VaneSettings vane{}; ports.consume(ports.host, 1, &vane, sizeof(vane), &used);)
-            if (used == sizeof(vane)) { vane_ = vane; moved = true; }
+            if (used == sizeof(vane)) { vane_ = vane; dirty_ = true; }
         // The wall clock (nodus_shell_contract.h): its first reading is the moment game second 0 stands for, in days
         // since J2000.0 (2000-01-01 12:00 UT). Later readings change nothing: game time runs on the house clock.
         for (NodusShellClock clock{}; ports.consume(ports.host, 2, &clock, sizeof(clock), &used);)
             if (used == sizeof(clock) && !epoch_taken_) {
                 epoch_ = (double(clock.unix_ns) * 1e-9 - 946728000.) / 86400.;
-                epoch_taken_ = moved = true;
+                epoch_taken_ = dirty_ = true;
             }
-        for (SkyWeather weather{}; ports.consume(ports.host, 5, &weather, sizeof(weather), &used);)
+        for (SkyWeather weather{}; ports.consume(ports.host, 3, &weather, sizeof(weather), &used);)
             if (used == sizeof(weather)) {
                 weather.cloud_cover = std::clamp(weather.cloud_cover, 0., 1.);
                 weather.rain_mm_h = std::clamp(weather.rain_mm_h, 0., 100.);
-                moved = moved || weather.cloud_cover != weather_.cloud_cover || weather.rain_mm_h != weather_.rain_mm_h;
+                dirty_ = dirty_ || weather.cloud_cover != weather_.cloud_cover || weather.rain_mm_h != weather_.rain_mm_h;
                 weather_ = weather;
             }
         bool timed = false;
         for (ClockSample sample{}; ports.consume(ports.host, 0, &sample, sizeof(sample), &used);)
             if (used == sizeof(sample)) { seconds_ = sample.seconds; timed = true; }
-        // What the law worked out since the last tick (the law row ran after this row).
-        if (pending_) {
-            if (!ports.can_publish(ports.host, 3, 1)) return;
-            collect(ports, fields);
-            pending_ = false;
-        }
-        if (!timed && !moved) return;
-        if (!moved && evaluated_ && seconds_ - last_ < setup_.period_s) return;
-        if (!ports.can_publish(ports.host, 3, 1)) return;
+        *fields.cloud = weather_.cloud_cover;
+        *fields.rain = weather_.rain_mm_h;
+        // A sky the out half could not yet publish is still held: the law runs again over the same inputs.
+        if (*fields.ask != 0.) return;
+        if (!timed && !dirty_) return;
+        if (!dirty_ && evaluated_ && seconds_ - last_ < setup_.period_s) return;
         *fields.latitude = vane_.latitude_deg;
         *fields.longitude = vane_.longitude_deg;
         *fields.heading = vane_.heading_deg;
         *fields.days = epoch_ + seconds_ / 86400.;
-        vane_asked_ = vane_;
+        *fields.ask = 1.;
         last_ = seconds_;
-        evaluated_ = pending_ = true;
+        evaluated_ = true;
+        dirty_ = false;
     }
 private:
     void collect(const ToolRowPortAccess& ports, const Fields& f) {
@@ -140,8 +156,8 @@ private:
         sky.moon_azimuth_deg = *f.moon_azimuth;
         sky.moon_illuminated = *f.moon_illuminated;
         sky.local_sidereal_deg = *f.sidereal;
-        sky.latitude_deg = vane_asked_.latitude_deg;
-        sky.heading_deg = vane_asked_.heading_deg;
+        sky.latitude_deg = *f.latitude;
+        sky.heading_deg = *f.heading;
         // The outdoor light: the sun while it is up, with a short ramp through the last degrees above the horizon;
         // the moon, at its lit fraction of a full moon's share, while the sun is down and the moon is up.
         const double sun_up = std::clamp(sky.sun_elevation_deg / 3., 0., 1.);
@@ -152,29 +168,31 @@ private:
             intensity = .08 * sky.moon_illuminated * std::clamp(sky.moon_elevation_deg / 3., 0., 1.);
         }
         for (int k = 0; k < 3; ++k) sky.light[k] = -toward[k];
-        const double clear = 1. - weather_.cloud_cover;
+        const double clear = 1. - *f.cloud;
         sky.light_intensity = intensity * clear;
         sky.sunlight_fraction = clear * sun_up * std::max(0., sky.sun[1]) / std::max(.01, setup_.rated_sun_sine);
-        sky.cloud_cover = weather_.cloud_cover;
-        sky.rain_mm_h = weather_.rain_mm_h;
+        sky.cloud_cover = *f.cloud;
+        sky.rain_mm_h = *f.rain;
         sky.revision = ++revision_;
-        ports.publish(ports.host, 3, &sky, sizeof(sky));
-        publish_record(ports, 7, &sky, sizeof(sky));
-        if (vane_asked_.heading_deg != heading_sent_ && ports.can_publish(ports.host, 6, 1) &&
-            ports.publish(ports.host, 6, &vane_asked_.heading_deg, sizeof(double)))
-            heading_sent_ = vane_asked_.heading_deg;
-        if (sky.sunlight_fraction != sunlight_ && ports.can_publish(ports.host, 4, 1) &&
-            ports.publish(ports.host, 4, &sky.sunlight_fraction, sizeof(double)))
+        ports.publish(ports.host, 0, &sky, sizeof(sky));
+        publish_record(ports, 3, &sky, sizeof(sky));
+        if (sky.heading_deg != heading_sent_ && ports.can_publish(ports.host, 2, 1) &&
+            ports.publish(ports.host, 2, &sky.heading_deg, sizeof(double)))
+            heading_sent_ = sky.heading_deg;
+        if (sky.sunlight_fraction != sunlight_ && ports.can_publish(ports.host, 1, 1) &&
+            ports.publish(ports.host, 1, &sky.sunlight_fraction, sizeof(double)))
             sunlight_ = sky.sunlight_fraction;
     }
     EphemerisSetup setup_;
-    VaneSettings vane_{}, vane_asked_{};
+    EphemerisStage stage_;
+    VaneSettings vane_{};
     SkyWeather weather_{};
     bool epoch_taken_{};
     double epoch_{}, seconds_{}, last_{}, sunlight_{-1.}, revision_{}, heading_sent_{std::numeric_limits<double>::quiet_NaN()};
-    bool evaluated_{}, pending_{};
+    bool evaluated_{}, dirty_{};
 };
 }
 
-ITool* make_heavens_ephemeris() { return new HeavensEphemeris(); }
+ITool* make_heavens_ephemeris_in() { return new HeavensEphemeris(EphemerisStage::in); }
+ITool* make_heavens_ephemeris_out() { return new HeavensEphemeris(EphemerisStage::out); }
 }

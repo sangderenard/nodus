@@ -2,16 +2,19 @@
 // The heavens' ephemeris board: where the sun and the moon stand over the property, from its place on Earth (the
 // weather vane's heading, latitude and longitude) and the moment (the real date at the game's start plus game time).
 // Machine code: it reads only its pins; its compiled SymPy law (engine_toy/heavens.py) runs as the CPU law row in
-// the same table, on the table object's fields.
+// the same table, on the table object's fields. The board is two rows around the law, all in ONE tick:
+//   table order:  heavens_ephemeris_in | flow_if (ephemeris_ask) | CPU law row | flow_end | heavens_ephemeris_out
+// Table object fields (float64, one value each): the law's columns (see heavens_ephemeris.cpp) plus ephemeris_ask,
+// ephemeris_cloud_cover, ephemeris_rain_mm_h.
 //
-// Pins:  0 game clock in    the house clock's game seconds (ClockSample)
-//        1 vane in          VaneSettings, newest wins
-//        2 shell clock in   the wall clock (NodusShellClock); its first reading is game second 0
-//        3 sky out          SkyState, on each evaluation
-//        4 sunlight out     the solar array's sunlight fraction (double), when it changes
-//        5 weather in       SkyWeather: cloud cover and rain, from the cloud card until the cloud board exists
-//        6 heading out      the vane's heading (double), when it changes: Walk / Collide turns the vane's cross
-//        7 sky to Phong     the same SkyState as 3, a U8 tensor, for the Phong board's draw
+// heavens_ephemeris_in pins:   0 game clock in  (ClockSample)   1 vane in (VaneSettings, newest wins)
+//                              2 shell clock in (NodusShellClock; its first reading is game second 0)
+//                              3 weather in     (SkyWeather: cloud cover and rain, from the cloud board)
+// heavens_ephemeris_out pins:  0 sky out (SkyState, on each evaluation)   1 sunlight out (the solar array's sunlight
+//                              fraction, double, when it changes)   2 heading out (the vane's heading, double, when
+//                              it changes)   3 sky to Phong (the same SkyState, a U8 tensor)
+#include "row_settings.h"
+
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -41,8 +44,13 @@ struct EphemerisSetup {
     double epoch_days{};                    // until the epoch pin speaks
     double period_s{.25};                   // at most one evaluation per this many game seconds
     double rated_sun_sine{1.};              // the sine of the sun elevation the solar array was rated under
+    // The rows' settings as they save them (magic 'HEPH'): the one definition, used by the rows and by the house build.
+    bool serialize(OutputArchive& out) const {
+        house::Writer w{out};
+        return house::open_settings(w, house::magic("HEPH"), 1) && w(vane)(epoch_days)(period_s)(rated_sun_sine).ok;
+    }
 };
-// The row "heavens_ephemeris"; its settings are an EphemerisSetup (magic 'HEPH'). Its law runs as the CPU law row in
-// its table, over the table object's fields named by the law's columns (see heavens_ephemeris.cpp).
-ITool* make_heavens_ephemeris();
+// The rows "heavens_ephemeris_in" and "heavens_ephemeris_out"; their settings are an EphemerisSetup (magic 'HEPH').
+ITool* make_heavens_ephemeris_in();
+ITool* make_heavens_ephemeris_out();
 }

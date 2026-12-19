@@ -124,11 +124,12 @@ struct WalkState : WalkActor {
     int vane_pose{};
     Vec vane_pivot{};
     double vane_built_heading{}, vane_heading{};
-    // The compiled vertical law runs as its own CPU law row in the walker's table, after the walker's row, on the
-    // table object's fields named by physics_in (the law's inputs) and physics_out (its outputs). The walker's row
-    // sets physics_object on each of its ticks; the law's answer is read on the tick after its inputs are written, so
-    // a vertical step applies the answer to the previous tick's inputs (physics_pending: inputs are out, no answer
-    // yet). A table without those fields has no vertical step.
+    // The compiled vertical law runs as its own CPU law row in the walker's table, on the table object's fields named
+    // by physics_in (the law's inputs) and physics_out (its outputs). The walker's row sets physics_object on each of
+    // its passes. A walk writes the law's inputs and raises "walk_physics_ask" (the law row's flow_if gate), then waits:
+    // physics_pending is true until the walker's row, on its next pass of the table's loop (the same tick), calls
+    // finish_vertical, which reads the answer and completes the step. No command is applied between the ask and the
+    // answer. A table without those fields has no vertical step.
     const ToolTableObject* physics_object{};
     bool physics_pending{};
 };
@@ -145,15 +146,23 @@ struct WalkWorld : WalkState {
     // The doors and curtains move by the time the walker's tick is given.
     bool move_doors(double dt);
     bool turn_vane(double heading_deg);
+    // A vertical step is waiting on the law row: nothing else may be applied until finish_vertical has read the answer.
+    bool vertical_pending() const { return physics_pending; }
+    void finish_vertical();
+    // Drops a step awaiting its answer (a place, a reset or a pass limit).
+    void cancel_vertical();
 
 private:
     void horizontal(const Vec& previous, Vec& target);
     void vertical(double dt);
+    void complete_vertical();
     void reset();
     void look(double x, double y);
     const Door* use();
     void walk(double dt, double forward, double strafe, bool sprint, bool jump,
               WalkStance stance = WalkStance::standing);
+    WalkActor* current_owner_{};   // the actor swapped in by apply(actor, ...), null for the world's own walker
+    WalkActor* pending_owner_{};   // the actor whose vertical step awaits the law
 };
 
 } // namespace studio

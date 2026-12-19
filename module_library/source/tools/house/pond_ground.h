@@ -122,11 +122,15 @@ struct GroundOrder {
 using GroundLevel = PondLevel;
 struct WalkerPlace { double x{}, y{}, z{}, height{}; };
 
-// The three laws run as their own CPU law rows (object mode) in the ground's table after the ground's row, on the table
-// object's fields; the ground writes a law's inputs to the input fields and, on the next row run, reads its answer from
-// the output fields. In a flow loop (flow_loop ... flow_end) over [ground, laws], each pass takes one law call, the
-// ground clearing "pond_ground_busy" (when the table has it) once its step has finished. Outside a loop, one law call
-// is taken per tick. A table without a law's fields has no step.
+// The three laws run as their own CPU law rows (object mode) in the ground's table, on the table object's fields. A
+// ground step is a coroutine that awaits each law call; it completes inside ONE tick, because the table loops: the row
+// sits at the top of a flow_loop whose body is
+//   pond_ground | flow_break (pond_ground_busy, expect 0) | flow_if pond_ground_balance_ask | balance law | flow_end |
+//   flow_if pond_ground_collapse_ask | collapse law | flow_end | flow_if pond_ground_port_ask | port law | flow_end
+// Each pass the row reads the answer of the law that ran after it in the previous pass, resumes the step, which writes
+// its next call's inputs, raises that law's ask flag and "pond_ground_busy" (all float64, 1). When the queue of steps
+// is empty (or a step is abandoned) busy and the ask flags go to 0 and the break leaves the loop: no call, and no step,
+// waits for another tick. A table without a law's fields has no step.
 struct GroundLaw {
     std::vector<std::string> inputs, outputs;           // the law's column names, in the call's value order
 };
@@ -136,6 +140,15 @@ struct GroundSetup {
     double walker_radius{};
     std::array<GroundLaw,3> laws;                       // pore exchange (7 in, 4 out), slump (9, 3), airlock flow (8, 2)
     std::string busy = "pond_ground_busy";              // 1 while a step awaits a law's answer
+    // The row's settings as it saves them (magic 'PGRD'): the one definition, used by the row and by the house build.
+    bool serialize(OutputArchive& out) const {
+        house::Writer w{out};
+        if (!house::open_settings(w, house::magic("PGRD"), 1)) return false;
+        w(std::int32_t(card_inputs[0]))(std::int32_t(card_inputs[1]))(std::int32_t(card_outputs[0]))(
+            std::int32_t(card_outputs[1]))(std::uint8_t(gated_turns))(walker_radius)(busy);
+        for (const auto& law : laws) w(law.inputs)(law.outputs);
+        return w.ok;
+    }
 };
 
 // Row "pond_ground": no arguments; settings (magic PGRD) are the GroundSetup.

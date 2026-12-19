@@ -2,6 +2,7 @@
 // Machine code: compiled with STUDIO_MACHINE_ROW.
 #pragma once
 
+#include "house/row_settings.h"
 #include <array>
 #include <cstdint>
 #include <string>
@@ -46,29 +47,82 @@ struct LightConfig {
     std::int64_t scene_limits{1}, exposure_limits{1};   // how many stops each has
     std::vector<std::pair<std::string,std::string>> sources;   // (profile, group), sorted
     std::array<std::vector<std::string>,2> source_lists;       // profiles, groups
+    // The settings of "light_in" and "light_out" (magic 'LITE', version 1): the map seed, Ethernet address, stops, sources and
+    // source lists. One definition: the rows save and read through it, and the house build lays them with it.
+    bool serialize(OutputArchive& out) const {
+        house::Writer w{out};
+        if (!house::open_settings(w,house::magic("LITE"),1) ||
+            !w(map_seed)(ethernet_address)(scene_limits)(exposure_limits)(std::uint64_t(sources.size())).ok)
+            return false;
+        for (const auto& source : sources) w(source.first)(source.second);
+        return w(source_lists[0])(source_lists[1]).ok;
+    }
+    bool deserialize(InputArchive& in) {
+        house::Reader r{in};
+        LightConfig c;
+        std::uint64_t count{};
+        if (!house::open_settings(r,house::magic("LITE"),1) ||
+            !r(c.map_seed)(c.ethernet_address)(c.scene_limits)(c.exposure_limits)(count).ok ||
+            c.scene_limits < 1 || c.exposure_limits < 1 || count > 4096)
+            return false;
+        c.sources.resize(std::size_t(count));
+        for (auto& source : c.sources) r(source.first)(source.second);
+        if (!r(c.source_lists[0])(c.source_lists[1]).ok) return false;
+        if (!c.sources.empty() && (c.source_lists[0].empty() || c.source_lists[1].empty())) return false;
+        *this = std::move(c);
+        return true;
+    }
 };
 
-// Row "light" (settings 'LITE': map seed, Ethernet address, scene and exposure stops, sources, source lists).
-// The thermal law is its own CPU law row after it in the table, behind a flow_if on thermal_ready (48 steps of
-// batch 1: per-sample columns temperature, thermal_neighbors, thermal_load, thermal_radius in; thermal_next out;
-// thermal_dt, thermal_diffusion, thermal_cooling single values). The row writes those fields, and takes thermal_next
-// into temperature at the start of its next turn, so its published state shows the temperatures one turn behind.
-// Pins: 0 ray in, 1 ray work out (tensors), 2 route order out, 3 route reply in, 4 panel in (LightPanelOut),
-// 5 rate in (double), 6 hold in (uint8), 7 link in (uint8), 8 seed in (uint32), 9 limits in (LightLimitControl),
-// 10 state out (LightState), 11 source mix out (F64 [3*sources] tensor, when it changes),
-// 12 lighting out to the Phong board (U8 tensor: the LightState, then the source mix), when either changes.
-ITool* make_light();
+// Rows "light_in" and "light_out" (settings 'LITE': map seed, Ethernet address, scene and exposure stops, sources, source
+// lists). The thermal law is its own CPU law row between them, all in ONE tick:
+//   light_in | flow_if thermal_ready | CPU law row | flow_end | light_out
+// (48 steps of batch 1: per-sample columns temperature, thermal_neighbors, thermal_load, thermal_radius in; thermal_next
+// out; thermal_dt, thermal_diffusion, thermal_cooling single values). light_in writes those fields and raises
+// thermal_ready; light_out takes thermal_next into temperature the same tick, lowers thermal_ready, and publishes the
+// state with those temperatures. Table object fields beyond the law's and the board's own: light_changed (float64, 1),
+// light_mix_due (float64, 1), light_reply (int64, 4: has reply, then the route reply's three words).
+// light_in pins: 0 ray in, 1 ray work out (tensors), 2 route order out, 3 route reply in, 4 panel in (LightPanelOut),
+// 5 rate in (double), 6 hold in (uint8), 7 link in (uint8), 8 seed in (uint32), 9 limits in (LightLimitControl).
+// light_out pins: 0 state out (LightState), 1 source mix out (F64 [3*sources] tensor, when it changes),
+// 2 lighting out to the Phong board (U8 tensor: the LightState, then the source mix), when either changes.
+ITool* make_light_in();
+ITool* make_light_out();
 
 struct LightPanelKnob { double low{}, high{1.}, initial{}, step{1.}; };
 struct LightPanelConfig {
     std::array<LightPanelKnob,light_adjustment_count> knobs{};
+    // The settings of "light_panel_in" and "light_panel_out" (magic 'LPAN', version 1): each knob's low, high, initial and
+    // step. One definition: the rows save and read through it, and the house build lays them with it.
+    bool serialize(OutputArchive& out) const {
+        house::Writer w{out};
+        if (!house::open_settings(w,house::magic("LPAN"),1)) return false;
+        for (const auto& knob : knobs) w(knob.low)(knob.high)(knob.initial)(knob.step);
+        return w.ok;
+    }
+    bool deserialize(InputArchive& in) {
+        house::Reader r{in};
+        LightPanelConfig c;
+        if (!house::open_settings(r,house::magic("LPAN"),1)) return false;
+        for (auto& knob : c.knobs) r(knob.low)(knob.high)(knob.initial)(knob.step);
+        if (!r.ok) return false;
+        for (const auto& knob : c.knobs)
+            if (!(knob.low < knob.high) || knob.initial < knob.low || knob.initial > knob.high || !(knob.step > 0.))
+                return false;
+        *this = c;
+        return true;
+    }
 };
-// Row "light_panel" (settings 'LPAN': the knobs' travel). The servo law is its own CPU law row after it in the table,
-// behind a flow_if on servo_ready (8 steps of batch 1: per-sample columns servo_channel (knob number), position in;
-// servo_next out; servo_dt and servo_lane_1_channel, servo_lane_1_value ... servo_lane_8_value single values). The
-// row writes those fields and takes servo_next into position at the start of its next turn.
-// Pins: 0 automation in (LightServoLanes), 1 out to Light (LightPanelOut), 2..9 knob positions in (double),
-// 10..15 source commands in (int64 steps), 16 positions out (LightKnobs).
-ITool* make_light_panel();
+// Rows "light_panel_in" and "light_panel_out" (settings 'LPAN': the knobs' travel). The servo law is its own CPU law
+// row between them, all in ONE tick:
+//   light_panel_in | flow_if servo_ready | CPU law row | flow_end | light_panel_out
+// (8 steps of batch 1: per-sample columns servo_channel (knob number), position in; servo_next out; servo_dt and
+// servo_lane_1_channel, servo_lane_1_value ... servo_lane_8_value single values). light_panel_in writes those fields
+// and raises servo_ready; light_panel_out takes servo_next into position the same tick. One more table field:
+// panel_changed (float64, 1), the in half's word that a knob moved.
+// light_panel_in pins: 0 automation in (LightServoLanes), 1..8 knob positions in (double).
+// light_panel_out pins: 0 out to Light (LightPanelOut), 1 positions out (LightKnobs), 2..7 source commands in (int64 steps).
+ITool* make_light_panel_in();
+ITool* make_light_panel_out();
 
 } // namespace studio::machines

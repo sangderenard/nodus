@@ -52,13 +52,15 @@ double fractal(double x, double y, double z) {
 // The law's columns are fields of the table's object, float64 (the CPU law row, object mode, batch 1, follows this row):
 // per-sample (count >= CloudTexture::height * CloudTexture::width + 1, the sun's beam being the last sample; the law's
 // steps are that many): inputs noise, mu, mu_s, nu; outputs transmittance, sun_transmittance, lit, ambient. Scalars
-// (count >= 1): cover, rain. The law is gated by a flow_if on the field "heavens_cloud_request" (this row sets it to 1
-// on the tick it fills the inputs, and back to 0 when it has read the outputs). The texture and the weather are one
-// tick behind the sky they were worked out for.
+// (count >= 1): cover, rain. The board is two rows around the law, all in ONE tick:
+//   heavens_clouds_in | flow_if heavens_cloud_request | CPU law row | flow_end | heavens_clouds_out
+// The in half fills the inputs and sets "heavens_cloud_request" to 1; the out half reads the outputs the same tick
+// and sets it back to 0. A further field "cloud_near" (float64, count >= samples) carries each texel's haze factor
+// from the in half to the out half.
 struct Fields {
     static constexpr std::uint64_t samples = std::uint64_t(CloudTexture::height) * CloudTexture::width + 1;
     double *noise{}, *mu{}, *mu_s{}, *nu{}, *transmittance{}, *sun_transmittance{}, *lit{}, *ambient{};
-    double *cover{}, *rain{}, *request{};
+    double *cover{}, *rain{}, *request{}, *near{};
     bool resolve(const ToolTableObject* object) {
         if (!object || !object->field) return false;
         bool all = true;
@@ -72,15 +74,24 @@ struct Fields {
         get("transmittance", transmittance, samples); get("sun_transmittance", sun_transmittance, samples);
         get("lit", lit, samples); get("ambient", ambient, samples);
         get("cover", cover, 1); get("rain", rain, 1); get("heavens_cloud_request", request, 1);
+        get("cloud_near", near, samples);
         return all;
     }
 };
 
+enum class CloudStage { in, out };
+
 class HeavensClouds final : public ITool {
 public:
-    HeavensClouds() : texture_(std::make_unique<CloudTexture>()), near_(Fields::samples) {}
-    const char* id_cstr() const noexcept override { return "heavens_clouds"; }
-    const char* name_cstr() const noexcept override { return "Heavens clouds"; }
+    explicit HeavensClouds(CloudStage stage) : stage_(stage) {
+        if (stage == CloudStage::out) texture_ = std::make_unique<CloudTexture>();
+    }
+    const char* id_cstr() const noexcept override {
+        return stage_ == CloudStage::in ? "heavens_clouds_in" : "heavens_clouds_out";
+    }
+    const char* name_cstr() const noexcept override {
+        return stage_ == CloudStage::in ? "Heavens clouds in" : "Heavens clouds out";
+    }
     void initialize(const ToolInitContext&) override {}
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
@@ -88,9 +99,7 @@ public:
     // Settings: the layer's height, the wind, the feature size, the change time, the ask and refill periods and the
     // fade distance (magic 'HCLD', version 1).
     bool serialize(OutputArchive& out) const override {
-        house::Writer w{out};
-        return house::open_settings(w, house::magic("HCLD"), 1) && w(setup_.base_m)(setup_.wind[0])(setup_.wind[1])(
-            setup_.feature_m)(setup_.change_s)(setup_.ask_s)(setup_.refill_s)(setup_.fade_m).ok;
+        return setup_.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};
@@ -105,20 +114,26 @@ public:
         setup_ = s;
         return true;
     }
-    int32_t row_port_count() const override { return 11; }
+    // in: 0 sky in, 1 cover in, 2 rain in, 3 room clock, 4 sky out, 5 enable out, 6 sky to Phong.
+    // out: 0 weather out, 1 texture out, 2 garden weather, 3 texture to Phong.
+    int32_t row_port_count() const override { return stage_ == CloudStage::in ? 7 : 4; }
     ToolRowPort row_port(int32_t pin) const override {
+        if (stage_ == CloudStage::in) {
+            switch (pin) {
+            case 0: return {ToolPortKind::Argument, 0.f, .2f, "sky", std::uint32_t(sizeof(SkyState))};
+            case 1: return {ToolPortKind::Argument, 0.f, .4f, "cover", std::uint32_t(sizeof(std::uint64_t))};
+            case 2: return {ToolPortKind::Argument, 0.f, .6f, "rain", std::uint32_t(sizeof(std::uint64_t))};
+            case 3: return {ToolPortKind::Argument, 0.f, .8f, "room clock", std::uint32_t(sizeof(ClockSample))};
+            case 4: return {ToolPortKind::Return, 1.f, .2f, "sky", std::uint32_t(sizeof(SkyState))};
+            case 5: return {ToolPortKind::Return, 1.f, .5f, "enable", std::uint32_t(sizeof(std::uint64_t))};
+            default: return {ToolPortKind::Return, 1.f, .8f, "sky to objects", 8};
+            }
+        }
         switch (pin) {
-        case 0: return {ToolPortKind::Argument, 0.f, .2f, "sky", std::uint32_t(sizeof(SkyState))};
-        case 1: return {ToolPortKind::Argument, 0.f, .4f, "cover", std::uint32_t(sizeof(std::uint64_t))};
-        case 2: return {ToolPortKind::Argument, 0.f, .6f, "rain", std::uint32_t(sizeof(std::uint64_t))};
-        case 3: return {ToolPortKind::Argument, 0.f, .8f, "room clock", std::uint32_t(sizeof(ClockSample))};
-        case 4: return {ToolPortKind::Return, 1.f, .2f, "sky", std::uint32_t(sizeof(SkyState))};
-        case 5: return {ToolPortKind::Return, 1.f, .4f, "enable", std::uint32_t(sizeof(std::uint64_t))};
-        case 6: return {ToolPortKind::Return, 1.f, .6f, "weather", std::uint32_t(sizeof(SkyWeather))};
-        case 7: return {ToolPortKind::Return, 1.f, .8f, "texture", std::uint32_t(sizeof(CloudTexture))};
-        case 8: return {ToolPortKind::Return, 1.f, .9f, "garden weather", std::uint32_t(sizeof(SkyWeather))};
-        case 9: return {ToolPortKind::Return, 1.f, .95f, "sky to objects", 8};
-        default: return {ToolPortKind::Return, 1.f, .97f, "texture to objects", 8};
+        case 0: return {ToolPortKind::Return, 1.f, .2f, "weather", std::uint32_t(sizeof(SkyWeather))};
+        case 1: return {ToolPortKind::Return, 1.f, .4f, "texture", std::uint32_t(sizeof(CloudTexture))};
+        case 2: return {ToolPortKind::Return, 1.f, .6f, "garden weather", std::uint32_t(sizeof(SkyWeather))};
+        default: return {ToolPortKind::Return, 1.f, .8f, "texture to objects", 8};
         }
     }
     void execute_stack(ToolStackContext& context) override {
@@ -126,12 +141,25 @@ public:
         Fields f;
         if (!context.row_ports || !f.resolve(context.object)) return;
         const auto& ports = *context.row_ports;
-        std::size_t used{};
-        // The law ran since the last tick: read what it worked out for the texture asked then.
-        if (asked_texture_) {
-            collect(f);
-            asked_texture_ = false;
+        if (stage_ == CloudStage::out) {
+            // The law answered earlier in this very tick: read what it worked out for the texture asked of it.
+            if (*f.request != 0.) collect(f);
+            if (pending_weather_ && ports.can_publish(ports.host, 0, 1)) {
+                ports.publish(ports.host, 0, &weather_, sizeof(weather_));
+                pending_weather_ = false;
+            }
+            if (pending_garden_ && ports.can_publish(ports.host, 2, 1)) {
+                ports.publish(ports.host, 2, &weather_, sizeof(weather_));
+                pending_garden_ = false;
+            }
+            if (pending_texture_ && ports.can_publish(ports.host, 1, 1)) {
+                ports.publish(ports.host, 1, texture_.get(), sizeof(CloudTexture));
+                publish_record(ports, 3, texture_.get(), sizeof(CloudTexture));
+                pending_texture_ = false;
+            }
+            return;
         }
+        std::size_t used{};
         for (SkyState sky{}; ports.consume(ports.host, 0, &sky, sizeof(sky), &used);)
             if (used == sizeof(sky)) { sky_ = sky; have_sky_ = true; pending_sky_ = true; }
         bool card_changed = false;
@@ -167,25 +195,11 @@ public:
             filled_ = true;
             filled_at_ = now_;
             filled_sun_ = sky_.sun[1];
-            asked_texture_ = true;
         }
         if (pending_sky_ && ports.can_publish(ports.host, 4, 1)) {
             ports.publish(ports.host, 4, &sky_, sizeof(sky_));
-            publish_record(ports, 9, &sky_, sizeof(sky_));
+            publish_record(ports, 6, &sky_, sizeof(sky_));
             pending_sky_ = false;
-        }
-        if (pending_weather_ && ports.can_publish(ports.host, 6, 1)) {
-            ports.publish(ports.host, 6, &weather_, sizeof(weather_));
-            pending_weather_ = false;
-        }
-        if (pending_garden_ && ports.can_publish(ports.host, 8, 1)) {
-            ports.publish(ports.host, 8, &weather_, sizeof(weather_));
-            pending_garden_ = false;
-        }
-        if (pending_texture_ && ports.can_publish(ports.host, 7, 1)) {
-            ports.publish(ports.host, 7, texture_.get(), sizeof(CloudTexture));
-            publish_record(ports, 10, texture_.get(), sizeof(CloudTexture));
-            pending_texture_ = false;
         }
     }
 private:
@@ -206,7 +220,6 @@ private:
     void request(Fields& f, double cover, double rain) {
         *f.cover = cover;
         *f.rain = rain;
-        rain_ = rain;
         const double sun[3]{sky_.sun[0], sky_.sun[1], sky_.sun[2]};
         std::uint64_t k = 0;
         for (int row = 0; row < CloudTexture::height; ++row) {
@@ -219,7 +232,7 @@ private:
                 const double noise = field(x, mu, z, distance);
                 sample(f, k, noise, mu, sun[1], x * sun[0] + mu * sun[1] + z * sun[2]);
                 // Distant clouds fade into the haze: what the layer adds and takes away both go with distance.
-                near_[k] = std::exp(-distance / setup_.fade_m);
+                f.near[k] = std::exp(-distance / setup_.fade_m);
             }
         }
         // The sun's beam over the house (straight up when the sun is low: a low sun's beam crosses the layer far
@@ -228,7 +241,6 @@ private:
         double distance{};
         const double noise = field(sun[1] > .05 ? sun[0] : 0., rise, sun[1] > .05 ? sun[2] : 0., distance);
         sample(f, k, noise, rise, rise, 1.);
-        asked_sun_ = sun[1];
         *f.request = 1.;
     }
     void collect(Fields& f) {
@@ -238,9 +250,9 @@ private:
         for (int row = 0; row < CloudTexture::height; ++row)
             for (int column = 0; column < CloudTexture::width; ++column, ++k) {
                 auto* texel = t.texel[row][column];
-                texel[0] = float(f.lit[k] * near_[k]);
-                texel[1] = float(f.ambient[k] * near_[k]);
-                texel[2] = float(1. - (1. - f.transmittance[k]) * near_[k]);
+                texel[0] = float(f.lit[k] * f.near[k]);
+                texel[1] = float(f.ambient[k] * f.near[k]);
+                texel[2] = float(1. - (1. - f.transmittance[k]) * f.near[k]);
                 texel[3] = 0.f;
             }
         // What reaches a surface facing up: each texel's share weighted by mu d omega, d omega = d mu d phi with
@@ -258,22 +270,22 @@ private:
         t.sky_through = float(through / weights);
         t.sun_scattered = float(scattered / weights);
         weather_.cloud_cover = std::clamp(1. - f.sun_transmittance[k], 0., 1.);
-        weather_.rain_mm_h = rain_;
+        weather_.rain_mm_h = *f.rain;
         t.revision += 1.;
         pending_texture_ = pending_weather_ = pending_garden_ = true;
     }
 
+    CloudStage stage_;
     CloudSetup setup_;
     std::unique_ptr<CloudTexture> texture_;
-    std::vector<double> near_;
     SkyState sky_{};
     SkyWeather weather_{};
     std::optional<double> cover_, rain_card_;
-    double rain_{}, asked_sun_{};
     double now_{}, asked_at_{}, filled_at_{}, filled_sun_{};
-    bool have_sky_{}, asked_{}, filled_{}, asked_texture_{}, pending_sky_{}, pending_weather_{}, pending_texture_{}, pending_garden_{};
+    bool have_sky_{}, asked_{}, filled_{}, pending_sky_{}, pending_weather_{}, pending_texture_{}, pending_garden_{};
 };
 }
 
-ITool* make_heavens_clouds() { return new HeavensClouds(); }
+ITool* make_heavens_clouds_in() { return new HeavensClouds(CloudStage::in); }
+ITool* make_heavens_clouds_out() { return new HeavensClouds(CloudStage::out); }
 }

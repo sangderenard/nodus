@@ -45,13 +45,7 @@ public:
     }
     static constexpr std::uint32_t kMagic = house::magic("PFTN");
     bool serialize(OutputArchive& out) const override {
-        house::Writer w{out};
-        if (!house::open_settings(w, kMagic, 1)) return false;
-        w(setup_.length)(setup_.initial)(setup_.capacity)(setup_.area)(setup_.angle)(setup_.fill_length)
-            (setup_.fill_low)(setup_.fill_high)(std::uint8_t(setup_.float_switch))(std::uint8_t(setup_.fill_wired));
-        for (const auto& law : setup_.laws)
-            w(std::int32_t(law.columns))(std::uint8_t(law.carded))(law.inputs)(law.output);
-        return w.ok;
+        return setup_.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};
@@ -146,8 +140,18 @@ public:
             last_clock_ = sample.seconds;
             have_clock_ = true;
         }
-        if (phase_ == Phase::idle && pending_ >= .125 && laws_wired(context.object)) begin(std::exchange(pending_, 0.));
-        if (phase_ != Phase::idle && advance(context.object)) changed = true;
+        if (phase_ == Phase::idle && pending_ >= .125 && laws_wired(context.object)) {
+            begin(std::exchange(pending_, 0.));
+            passes_ = 0;
+        }
+        if (phase_ != Phase::idle) {
+            // One pass of the table's loop. A step takes at most five law answers, so a step still unfinished after
+            // many passes has no law row answering: it is given up rather than looped on.
+            if (advance(context.object)) changed = true;
+            else if (++passes_ > 16) { phase_ = Phase::idle; waiting_ = started_ = false; }
+        }
+        // The loop's exit: the step is done (or none is due), so the table's flow_break on pond_step_done is taken.
+        if (auto* done = field(context.object, "pond_step_done")) *done = phase_ == Phase::idle ? 1. : 0.;
         // The questions of this step to the fitted cards.
         for (auto& question : questions_) {
             const auto& [stage, values] = question;
@@ -220,18 +224,24 @@ private:
         auto* data = object->field(object->host, name.c_str(), &count, &storage);
         return data && count >= 1 && storage && std::string_view(storage) == "float64" ? static_cast<double*>(data) : nullptr;
     }
+    // The flag a stage's law row is gated by (flow_if), raised when its inputs are written, lowered when read.
+    static std::string ask_name(std::size_t stage) {
+        constexpr const char* names[4]{"aperture", "flow", "level", "float"};
+        return std::string("pond_") + names[stage] + "_ask";
+    }
     bool wired(const ToolTableObject* object, std::size_t stage) const {
         const auto& law = setup_.laws[stage];
-        if (!field(object, law.output)) return false;
+        if (!field(object, law.output) || !field(object, ask_name(stage))) return false;
         for (const auto& name : law.inputs) if (!field(object, name)) return false;
         return true;
     }
     bool laws_wired(const ToolTableObject* object) const {
-        return wired(object, 0) && wired(object, 1) && wired(object, 2) && (!setup_.float_switch || wired(object, 3));
+        return field(object, "pond_step_done") && wired(object, 0) && wired(object, 1) && wired(object, 2) && (!setup_.float_switch || wired(object, 3));
     }
     // A stage's value: its card's answer to the same question last step, when a card is fitted and has answered;
-    // otherwise its compiled law, run as its own row after this one: the stage's values are written to the law's
-    // columns on one tick and its answer read on the next. A fitted card is asked every time (once per value).
+    // otherwise its compiled law, run as its own row after this one in the table's loop body: the stage's values are
+    // written to the law's columns and its ask flag raised; the law row runs later in the same loop pass; the next
+    // pass of the loop (still the same tick) reads its answer. A fitted card is asked every time (once per value).
     bool evaluate(const ToolTableObject* object, std::size_t stage, std::span<const double> values, double& result) {
         const auto& law = setup_.laws[stage];
         if (!started_) {
@@ -258,12 +268,14 @@ private:
         if (!waiting_) {
             if (!wired(object, stage)) return false;
             for (std::size_t i = 0; i < values.size(); ++i) *field(object, law.inputs[i]) = values[i];
+            *field(object, ask_name(stage)) = 1.;
             waiting_ = true;
             return false;
         }
         const auto* out = field(object, law.output);
         if (!out) return false;
         result = *out;
+        *field(object, ask_name(stage)) = 0.;
         waiting_ = started_ = false;
         return true;
     }
@@ -344,6 +356,7 @@ private:
     double step_elapsed_{};
     std::array<int,4> first_pin_{};
     int pins_{5};
+    int passes_{};
     double drawn_{};
     bool level_due_{true};
     std::array<bool,4> fitted_{};

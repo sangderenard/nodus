@@ -6,14 +6,23 @@
 // results go changed:
 //   - its time is the pond room's clock, on a wire from the house clock, stepped an eighth of a second at a time;
 //   - its four stages (valve aperture, pipe flow, level, float) are its compiled laws, each its own CPU law row in the
-//     same table after this row, on the table object's fields (PondLaw), or the card fitted in the stage's slot,
-//     asked on cables: the stage's inputs out, the card's answer back, used on the next step (a card answers what it
-//     was last asked). A law's answer is read on the tick after its inputs are written, so a step takes up to five
-//     ticks (aperture, pipe flow, float, fill flow, level); a table without those fields does not step;
+//     same table, on the table object's fields (PondLaw), or the card fitted in the stage's slot, asked on cables: the
+//     stage's inputs out, the card's answer back, used on the next step (a card answers what it was last asked).
+//     A step finishes inside ONE tick: the row sits at the top of a table flow_loop whose body is
+//       pond_fountain | flow_break (pond_step_done) | flow_if pond_aperture_ask | aperture law | flow_end |
+//       flow_if pond_flow_ask | flow law | flow_end | flow_if pond_float_ask | float law | flow_end |
+//       flow_if pond_level_ask | level law | flow_end
+//     Each pass the row reads the answer of the law that ran after it in the previous pass (lowering that stage's
+//     ask flag), then writes the next stage's inputs and raises its flag: aperture, flow, float, fill flow (the flow
+//     law again), level, in that order, so every answer is used in the tick it was asked. pond_step_done (float64,
+//     1) is 1 whenever no step is in progress, which breaks the loop; pond_<stage>_ask (float64, 1) for aperture,
+//     flow, level, float are the law rows' gates. A table without those fields does not step;
 //   - the float switch's contact drives the fill valve's coil, which follows it a step later;
 //   - the game's hands (the city shutoff, the clock patch, cards fitted or pulled) arrive as orders, and so does
 //     water the other pond systems (the terrain spill, the airlock) take from it or return;
 //   - everything it knows goes out as one state on a wire, which the shell takes off its port to show and to save.
+#include "row_settings.h"
+
 #include <array>
 #include <cstdint>
 #include <string>
@@ -39,6 +48,15 @@ struct PondSetup {
     double length{}, initial{}, capacity{}, area{}, angle{};
     double fill_length{}, fill_low{}, fill_high{};
     bool float_switch{}, fill_wired{};
+    // The row's settings as it saves them (magic 'PFTN'): the one definition, used by the row and by the house build.
+    bool serialize(OutputArchive& out) const {
+        house::Writer w{out};
+        if (!house::open_settings(w, house::magic("PFTN"), 1)) return false;
+        w(length)(initial)(capacity)(area)(angle)(fill_length)(fill_low)(fill_high)(std::uint8_t(float_switch))(
+            std::uint8_t(fill_wired));
+        for (const auto& law : laws) w(std::int32_t(law.columns))(std::uint8_t(law.carded))(law.inputs)(law.output);
+        return w.ok;
+    }
 };
 
 struct PondLevel { double liters{}, drawn{}; };   // the pond's level and the draws applied in total

@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <memory>
 #include <numbers>
 #include <string>
@@ -29,12 +30,16 @@ const double sun_solid_angle = 2. * std::numbers::pi * (1. - std::cos(sun_radius
 //            sun_r, sun_g, sun_b; scalar sun_aerosol. The law's own columns mu_s and aerosol are mapped by its
 //            settings to sun_mu_s and sun_aerosol, because the sky law's mu_s and aerosol are in the same object.
 //            Gated by "heavens_sun_request" the same way.
-// This row writes the inputs on one tick and reads the outputs on the next: the sky's colour and texture are one tick
-// behind the sky they were worked out for.
+// The board is two rows around the laws, all in ONE tick:
+//   heavens_atmosphere_in | flow_if heavens_sun_request | sun law row | flow_end |
+//   flow_if heavens_sky_request | sky law row | flow_end | heavens_atmosphere_out
+// The in half writes the inputs and raises the requests; the out half reads the outputs the same tick and lowers
+// them. The sky the laws were asked about travels to the out half in the field "atmosphere_sky" (float64, count
+// sizeof(SkyState)/8: a SkyState's doubles in order).
 struct Fields {
     double *mu{}, *nu{}, *s{}, *mu_s{}, *aerosol{}, *ray{};
     double *scatter[3]{}, *extinction[3]{}, *ground[3]{};
-    double *sun_mu_s{}, *sun_aerosol{}, *sun_rgb[3]{}, *sky_request{}, *sun_request{};
+    double *sun_mu_s{}, *sun_aerosol{}, *sun_rgb[3]{}, *sky_request{}, *sun_request{}, *asked_sky{};
     std::uint64_t sky_samples{}, sun_samples{};
     bool resolve(const ToolTableObject* object, std::uint64_t texels) {
         if (!object || !object->field) return false;
@@ -56,25 +61,32 @@ struct Fields {
             get((std::string("sun_") + rgb[c]).c_str(), sun_rgb[c], 3);
         }
         get("sun_mu_s", sun_mu_s, 3); get("sun_aerosol", sun_aerosol, 1);
+        get("atmosphere_sky", asked_sky, sizeof(SkyState) / sizeof(double));
         get("heavens_sky_request", sky_request, 1); get("heavens_sun_request", sun_request, 1);
         return all;
     }
 };
 
+enum class AtmosphereStage { in, out };
+
 class HeavensAtmosphere final : public ITool {
 public:
-    HeavensAtmosphere() : texture_(std::make_unique<SkyTexture>()) {}
-    const char* id_cstr() const noexcept override { return "heavens_atmosphere"; }
-    const char* name_cstr() const noexcept override { return "Heavens atmosphere"; }
+    explicit HeavensAtmosphere(AtmosphereStage stage) : stage_(stage) {
+        if (stage == AtmosphereStage::out) texture_ = std::make_unique<SkyTexture>();
+    }
+    const char* id_cstr() const noexcept override {
+        return stage_ == AtmosphereStage::in ? "heavens_atmosphere_in" : "heavens_atmosphere_out";
+    }
+    const char* name_cstr() const noexcept override {
+        return stage_ == AtmosphereStage::in ? "Heavens atmosphere in" : "Heavens atmosphere out";
+    }
     void initialize(const ToolInitContext&) override {}
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
     // Settings: the aerosol amount, the refill threshold and the view ray's steps (magic 'HATM', version 1).
     bool serialize(OutputArchive& out) const override {
-        house::Writer w{out};
-        const std::int32_t steps = setup_.view_steps;
-        return house::open_settings(w, house::magic("HATM"), 1) && w(setup_.aerosol)(setup_.threshold_deg)(steps).ok;
+        return setup_.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};
@@ -88,14 +100,15 @@ public:
         setup_ = s;
         return true;
     }
-    int32_t row_port_count() const override { return 5; }
+    // in: 0 sky in. out: 0 sky out, 1 texture out, 2 sky to Phong, 3 texture to Phong.
+    int32_t row_port_count() const override { return stage_ == AtmosphereStage::in ? 1 : 4; }
     ToolRowPort row_port(int32_t pin) const override {
+        if (stage_ == AtmosphereStage::in) return {ToolPortKind::Argument, 0.f, .5f, "sky", std::uint32_t(sizeof(SkyState))};
         switch (pin) {
-        case 0: return {ToolPortKind::Argument, 0.f, .5f, "sky", std::uint32_t(sizeof(SkyState))};
-        case 1: return {ToolPortKind::Return, 1.f, .33f, "sky", std::uint32_t(sizeof(SkyState))};
-        case 2: return {ToolPortKind::Return, 1.f, .67f, "texture", std::uint32_t(sizeof(SkyTexture))};
-        case 3: return {ToolPortKind::Return, 1.f, .8f, "sky to objects", 8};
-        default: return {ToolPortKind::Return, 1.f, .9f, "texture to objects", 8};
+        case 0: return {ToolPortKind::Return, 1.f, .2f, "sky", std::uint32_t(sizeof(SkyState))};
+        case 1: return {ToolPortKind::Return, 1.f, .4f, "texture", std::uint32_t(sizeof(SkyTexture))};
+        case 2: return {ToolPortKind::Return, 1.f, .6f, "sky to objects", 8};
+        default: return {ToolPortKind::Return, 1.f, .8f, "texture to objects", 8};
         }
     }
     void execute_stack(ToolStackContext& context) override {
@@ -105,50 +118,39 @@ public:
         if (!context.row_ports || !f.resolve(context.object, std::uint64_t(SkyTexture::height) * SkyTexture::width * steps))
             return;
         const auto& ports = *context.row_ports;
+        if (stage_ == AtmosphereStage::out) {
+            // The laws answered earlier in this very tick: read what they worked out for the sky asked of them.
+            if (*f.sun_request != 0.) collect(f);
+            publish(ports);
+            return;
+        }
         std::size_t used{};
-        // The laws ran since the last tick: read what they worked out for the sky asked then.
-        if (asked_) {
-            collect(f);
-            asked_ = false;
-        }
         bool arrived = false;
-        for (SkyState sky{}; ports.consume(ports.host, 0, &sky, sizeof(sky), &used);)
-            if (used == sizeof(sky)) { sky_ = sky; arrived = true; }
-        if (arrived) {
-            // The lighting body is the one the ephemeris lights the ground with: its direction is the light's,
-            // reversed. Its colour is its transmittance through the air, relative to the zenith sun's. The scene's
-            // sun of intensity 1 is the zenith sun at the ground (sample 0).
-            const double elevation = std::asin(std::clamp(sky_.sun[1], -1., 1.)) * 180. / std::numbers::pi;
-            f.sun_mu_s[0] = 1.;
-            f.sun_mu_s[1] = std::clamp(-sky_.light[1], -1., 1.);
-            f.sun_mu_s[2] = std::clamp(sky_.sun[1], -1., 1.);
-            *f.sun_aerosol = setup_.aerosol;
-            *f.sun_request = 1.;
-            asked_ = true;
-            asked_sky_ = sky_;
-            refill_ = !filled_ || std::abs(elevation - filled_elevation_) >= setup_.threshold_deg;
-            if (refill_) {
-                filled_elevation_ = elevation;
-                filled_ = true;
-                request_texture(f, steps);
-            }
-        }
-        if (pending_sky_ && ports.can_publish(ports.host, 1, 1)) {
-            ports.publish(ports.host, 1, &out_sky_, sizeof(out_sky_));
-            publish_record(ports, 3, &out_sky_, sizeof(out_sky_));
-            pending_sky_ = false;
-        }
-        if (pending_texture_ && ports.can_publish(ports.host, 2, 1)) {
-            ports.publish(ports.host, 2, texture_.get(), sizeof(SkyTexture));
-            publish_record(ports, 4, texture_.get(), sizeof(SkyTexture));
-            pending_texture_ = false;
+        SkyState sky{};
+        for (SkyState next{}; ports.consume(ports.host, 0, &next, sizeof(next), &used);)
+            if (used == sizeof(next)) { sky = next; arrived = true; }
+        if (!arrived) return;
+        // The lighting body is the one the ephemeris lights the ground with: its direction is the light's,
+        // reversed. Its colour is its transmittance through the air, relative to the zenith sun's. The scene's
+        // sun of intensity 1 is the zenith sun at the ground (sample 0).
+        const double elevation = std::asin(std::clamp(sky.sun[1], -1., 1.)) * 180. / std::numbers::pi;
+        f.sun_mu_s[0] = 1.;
+        f.sun_mu_s[1] = std::clamp(-sky.light[1], -1., 1.);
+        f.sun_mu_s[2] = std::clamp(sky.sun[1], -1., 1.);
+        *f.sun_aerosol = setup_.aerosol;
+        *f.sun_request = 1.;
+        std::memcpy(f.asked_sky, &sky, sizeof(sky));
+        if (!filled_ || std::abs(elevation - filled_elevation_) >= setup_.threshold_deg) {
+            filled_elevation_ = elevation;
+            filled_ = true;
+            request_texture(f, sky, steps);
         }
     }
 private:
     // The sky law's per-sample inputs for every texel's view ray: the texel's mu and the angle to the sun (nu), at
     // each midpoint of its steps.
-    void request_texture(Fields& f, std::uint64_t steps) {
-        const double mu_s = std::clamp(asked_sky_.sun[1], -1., 1.);
+    void request_texture(Fields& f, const SkyState& sky, std::uint64_t steps) {
+        const double mu_s = std::clamp(sky.sun[1], -1., 1.);
         const double sun_cos = std::sqrt(std::max(0., 1. - mu_s * mu_s));
         *f.mu_s = mu_s;
         *f.aerosol = setup_.aerosol;
@@ -169,16 +171,29 @@ private:
         }
         *f.sky_request = 1.;
     }
+    void publish(const ToolRowPortAccess& ports) {
+        if (pending_sky_ && ports.can_publish(ports.host, 0, 1)) {
+            ports.publish(ports.host, 0, &out_sky_, sizeof(out_sky_));
+            publish_record(ports, 2, &out_sky_, sizeof(out_sky_));
+            pending_sky_ = false;
+        }
+        if (pending_texture_ && ports.can_publish(ports.host, 1, 1)) {
+            ports.publish(ports.host, 1, texture_.get(), sizeof(SkyTexture));
+            publish_record(ports, 3, texture_.get(), sizeof(SkyTexture));
+            pending_texture_ = false;
+        }
+    }
     void collect(Fields& f) {
         *f.sun_request = 0.;
+        std::memcpy(&asked_sky_, f.asked_sky, sizeof(asked_sky_));
+        const bool refill = *f.sky_request != 0.;
         std::array<double, 3> zenith{}, through{}, disk{};
         for (int c = 0; c < 3; ++c) { zenith[c] = f.sun_rgb[c][0]; through[c] = f.sun_rgb[c][1]; disk[c] = f.sun_rgb[c][2]; }
         out_sky_ = asked_sky_;
         for (int c = 0; c < 3; ++c) out_sky_.light_color[c] = zenith[c] > 0. ? through[c] / zenith[c] : 0.;
         pending_sky_ = true;
-        if (!refill_) return;
+        if (!refill) return;
         *f.sky_request = 0.;
-        refill_ = false;
         fill(f, zenith, disk);
         pending_texture_ = true;
     }
@@ -228,13 +243,15 @@ private:
         t.revision += 1.;
     }
 
+    AtmosphereStage stage_;
     AtmosphereSetup setup_;
     std::unique_ptr<SkyTexture> texture_;
-    SkyState sky_{}, asked_sky_{}, out_sky_{};
+    SkyState asked_sky_{}, out_sky_{};
     double filled_elevation_{};
-    bool filled_{}, asked_{}, refill_{}, pending_sky_{}, pending_texture_{};
+    bool filled_{}, pending_sky_{}, pending_texture_{};
 };
 }
 
-ITool* make_heavens_atmosphere() { return new HeavensAtmosphere(); }
+ITool* make_heavens_atmosphere_in() { return new HeavensAtmosphere(AtmosphereStage::in); }
+ITool* make_heavens_atmosphere_out() { return new HeavensAtmosphere(AtmosphereStage::out); }
 }

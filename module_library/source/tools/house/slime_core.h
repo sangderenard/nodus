@@ -78,7 +78,7 @@ struct DtStatus {
 
 // Row "slime_core": settings (magic 'HSLC'): dials, order, batch_order, law_bind (pin -> table field). No law is
 // called and no chip run here: the compiled laws are CPU law rows and the integrator a deployed Python row, in the
-// same table (see slime_core.cpp).
+// same table, looped within one tick (see slime_core.cpp).
 ITool* make_slime_core();
 // Row "dt_system": settings (magic 'HDTS'): window, limit and their dial ranges. Its policy chip is a deployed
 // Python row in the same table.

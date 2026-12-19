@@ -3,15 +3,21 @@
 //
 // Neither row calls a law or runs a chip. The compiled slime laws are CPU law rows (cpu_fabric_dispatch) and the
 // integrator and the dt policy are deployed Python rows (python_row_workflow.h), all in the same table as these two
-// rows; the rows share the table object's fields. Request now, read later: a row writes a law's or chip's input
-// fields and raises its guard field, and reads the outputs on its next turn (the law or chip row, placed after it in
-// the table, has run in between). The guard fields (int64, optional: with none declared the rows simply run every
-// turn) are what a flow_if row's `condition` names, so the law and chip rows run only on the turn they were asked:
+// rows; the rows share the table object's fields. A row writes a law's or chip's input fields and raises its guard
+// field; the law or chip row, placed after it in the table, runs in the same pass of the table's loop; the row reads
+// its outputs on the next pass of that loop, which is still the same tick. The guard fields (int64, optional) are what
+// a flow_if row's `condition` names, so the law and chip rows run only on the pass they were asked:
 //   slime_core   chip_run         the integrator row (state, controls, reset, step_s -> state, peak_speed)
 //                law_run          the scalar law row (strand, or each particle lane when the card is scalar)
 //                batch_law_run    the batch law row (the particle card)
 //   dt_system    chip_run         the dt policy row (step_s, peak_speed, step_limit_s, reset, window_s -> next_dt_s)
-// Table order: [house row] [flow_if .. law / chip row .. flow_end]. The law columns are the table's fields by the
+// A step is the chip's answer, the law's answer and maybe the event law's answer, in that order, and takes the passes
+// it takes, all inside one tick. Table order (each board's own table):
+//   flow_loop | [house row] | flow_break (<board>_done) | flow_if chip_run | chip row | flow_end |
+//   flow_if law_run | law row | flow_end | flow_if batch_law_run | batch law row | flow_end | flow_end(loop)
+// with <board>_done slime_core_done or dt_system_done (int64, optional, 1): the row sets it to 1 when it has nothing
+// left to answer this tick (slime_core: no step in flight and nothing taken this pass; dt_system: no policy answer
+// awaited). The law columns are the table's fields by the
 // names the settings' law_bind give each port; the particle columns are fields too (65536 values each, reset_vx 1).
 #include "slime_core.h"
 #include "row_settings.h"
@@ -139,7 +145,7 @@ struct DtSystem {
         const auto& table=*context.object;
         set_guard(table,"chip_run",0);
         if (steering) {
-            // The policy row ran after the request: read its answer.
+            // The policy row ran after the request, in the same tick: read its answer.
             take_steer(table);
             settle(held_metrics);
         }
@@ -325,7 +331,7 @@ struct SlimeCore {
         particle_x0=view.port[SL_X][0];
     }
 
-    // The scalar law's inputs for a strand or drop, written to its fields; the law row answers by next turn.
+    // The scalar law's inputs for a strand or drop, written to its fields; the law row answers before the next pass.
     void evaluate(const ToolTableObject& table,const SlimeParticle& particle,bool grabbed,bool drop) {
         const std::array inputs{particle.x,particle.y,particle.vx,particle.vy,fill,dials[5].value,
             dials[6].value,dials[7].value,dials[8].value,grabbed ? 1. : 0.,drop ? 1. : 0.};
@@ -438,7 +444,7 @@ struct SlimeCore {
         return {active.step.id,speed,true,active.reset};
     }
 
-    // One turn on: what the chip or the law row left in the fields since the request.
+    // One pass on: what the chip or the law row left in the fields since the request.
     std::optional<LawMetrics> continue_step(const ToolTableObject& table) {
         const auto step=active.step;
         const auto lanes=active.lanes;
@@ -608,11 +614,11 @@ public:
         const auto& ports = *context.row_ports;
         const auto& table = *context.object;
         try {
-            // The law and chip rows ran since the last turn: their guards are spent.
+            // The law and chip rows ran since the last pass: their guards are spent.
             set_guard(table,"chip_run",0);
             set_guard(table,"law_run",0);
             set_guard(table,"batch_law_run",0);
-            bool changed = !published_;
+            bool changed = !published_, progressed = false;
             for (SlimeCard seated; slime_receive(context,seated,4);) {
                 const auto card = seated == SlimeCard::empty ? SlimeCore::empty :
                     seated == SlimeCard::batch && core.has_particles ? SlimeCore::batch : SlimeCore::scalar;
@@ -638,12 +644,12 @@ public:
             }
             if (core.phase != SlimeCore::Phase::idle) {
                 core.law_reply = core.continue_step(table);
-                changed = true;
+                changed = progressed = true;
             } else if (!core.law_reply && ports.can_publish(ports.host,3,1)) {
                 LawStep step;
                 if (slime_receive(context,step,2)) {
                     core.law_reply = core.begin_step(table,step);
-                    changed = true;
+                    changed = progressed = true;
                 }
             }
             if (core.law_reply && ports.publish(ports.host,3,&*core.law_reply,sizeof(LawMetrics)))
@@ -672,13 +678,22 @@ public:
                 s.mode = core.break_mode();
                 published_ = ports.publish(ports.host,5,&s,sizeof(s)) != 0;
             }
+            // The loop's exit: nothing is in flight and nothing was taken this pass. A step takes a few passes; one
+            // that takes many has no chip or law row answering, and is given up rather than looped on.
+            const bool idle = core.phase == SlimeCore::Phase::idle && !core.law_reply;
+            passes_ = idle ? 0 : passes_+1;
+            if (passes_ > 16) { core.reset(); passes_ = 0; }
+            set_guard(table,"slime_core_done",idle && !progressed ? 1 : 0);
         } catch (...) {
+            passes_ = 0;
+            set_guard(*context.object,"slime_core_done",1);
             context.succeeded = false;
         }
     }
 private:
     SlimeCore core_;
     SlimeCoreStatus status_;
+    int passes_{};
     bool published_{};
 };
 
@@ -731,16 +746,24 @@ public:
         const auto& ports = *context.row_ports;
         try {
             dt_.execute(context);
+            // The loop's exit: no policy answer is awaited. One awaited for many passes has no chip row answering.
+            passes_ = dt_.steering ? passes_+1 : 0;
+            if (passes_ > 16) throw std::runtime_error("The dt policy chip did not answer");
+            set_guard(*context.object,"dt_system_done",dt_.steering ? 0 : 1);
             DtStatus s{dt_.window,dt_.limit,dt_.next,dt_.last_step_s,dt_.clock_due,dt_.clock_returned,dt_.clock_runs,
                        dt_.clock_offers,dt_.running,dt_.room_scheduled,dt_.last_substeps};
             if (std::memcmp(&s,&status_,sizeof(s)) && ports.can_publish(ports.host,5,1) &&
                 ports.publish(ports.host,5,&s,sizeof(s)))
                 status_ = s;
         } catch (...) {
+            passes_ = 0;
+            dt_.steering = false;
+            set_guard(*context.object,"dt_system_done",1);
             context.succeeded = false;
         }
     }
 private:
+    int passes_{};
     DtSystem dt_;
     DtStatus status_{-1.};
 };
