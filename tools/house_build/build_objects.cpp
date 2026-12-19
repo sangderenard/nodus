@@ -24,6 +24,7 @@
 #include "house/house_map.h"
 #include "house/inventory.h"
 #include "house/object_store.h"
+#include "house/unit_register.h"
 #include "house/walk_world.h"
 #include "machine_table.h"
 #include "table_object.h"
@@ -253,6 +254,36 @@ void lay_house_map(HouseBuild& h) {
     *static_cast<std::int64_t*>(column(seat.canvas, seat.table, "monitor_floors", 1, "int64")) = floors;
 }
 
+// ---- the units ------------------------------------------------------------------------------------------------------
+// The book of units (engine_toy/manufacture.py): each manufactured or purchased object's accounting, from the map_unit
+// lines ("<object path, its unit segment on it>" make model version lot batch serial made "made_by" "order"), laid as
+// the starting records of the unit_register row on its own table of the Objects canvas. Every unit names an object of
+// the house; the next serial is past every one laid. The fabricators ask the row for new units on its input.
+void lay_units(HouseBuild& h, NodusHeadlessGraph* objects, const std::set<std::string>& paths) {
+    studio::machines::UnitRegisterSettings book;
+    std::set<std::uint64_t> serials;
+    for (auto& row : h.lines_of("map_unit")) {
+        studio::machines::UnitRecord unit;
+        if (!(row >> std::quoted(unit.object) >> std::quoted(unit.make) >> std::quoted(unit.model) >> std::quoted(unit.version) >>
+              std::quoted(unit.lot) >> std::quoted(unit.batch) >> unit.serial >> unit.made >> std::quoted(unit.made_by) >>
+              std::quoted(unit.order)) ||
+            unit.serial < 1 || !serials.insert(unit.serial).second || !paths.count(unit.object))
+            throw std::runtime_error("Invalid map unit");
+        // The object's path carries its own unit: its last segment is "<name>@<this record's code>".
+        const auto segment = unit.object.substr(unit.object.rfind('/') + 1);
+        const auto at = segment.find('@');
+        if (at == std::string::npos || segment.compare(at + 1, std::string::npos, studio::machines::unit_code(unit)) != 0)
+            throw std::runtime_error("A map unit's object does not carry its unit: " + unit.object);
+        book.next_serial = std::max<std::uint64_t>(book.next_serial, unit.serial + 1);
+        book.records.push_back(std::move(unit));
+    }
+    if (book.records.empty()) return;
+    const int table = h.table(objects, "Unit register");
+    h.table_class(objects, table, "nodus.table-class.v1\nclass unit-register\n" + std::string(kPowerBoardFields));
+    h.power_board(objects, table, always_on(), {});
+    h.row(objects, table, "unit_register", saved(book));
+}
+
 // ---- the objects ----------------------------------------------------------------------------------------------------
 void lay_objects(HouseBuild& h) {
     if (!h.has("map_object_class")) return;
@@ -353,6 +384,11 @@ void lay_objects(HouseBuild& h) {
     const int store = h.row(objects, directory, "object_store",
                             saved(studio::machines::ObjectStoreSettings{static_cast<std::uint32_t>(classes.size())}));
     (void)next; (void)store;
+    {
+        std::set<std::string> paths;
+        for (const auto& name : names) paths.insert(name.path);
+        lay_units(h, objects, paths);
+    }
     // Each class announces its changes on its own cable to the reference copy: the layer's faculty over every class of
     // the house, invisible: they exist and carry, and are never drawn. Orders reach a class from the machines that move
     // its objects, not from the layer.
