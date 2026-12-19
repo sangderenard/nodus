@@ -3,7 +3,8 @@
 // It owns that table. Orders in, receipts out; the shell's own changes (a restored game, a new workpiece, a fitted
 // card) arrive as edits; the whole table leaves on its state wire whenever it changes.
 //  pin 0 orders in (InventoryOrder), 1 receipts out (InventoryReceipt), 2 edits in (InventoryEdit),
-//  3 load in (int64 tensor, the state layout below), 4 state out (int64 tensor).
+//  3 load in (int64 tensor, the state layout below), 4 state out (int64 tensor), 5 the same state out for the part poses
+//  (a second copy; the inventory_poses row's pin 0).
 // State layout: items, actors, width, then held_by, installed, output_released, tool, requires_tool, tool_wear
 // (one per item each), selected (one per actor), slots (actors × width), workbench (one).
 #include "row_settings.h"
@@ -29,14 +30,15 @@ inline constexpr const char* inventory_field_names[]{
 struct InventoryEdit {
     enum Kind : std::uint32_t {
         set,             // field[index] = value
-        append,          // a new item with revision `text`, released for pickup
+        append,          // a new item with revision `text`, released for pickup; `text` may be "<revision>\t<unit code>":
+                         // the item then carries the unit code of the part it is (manufacture.py: make:model:...:SN<n>)
         revision,        // item `index` now carries revision `text`
         mount_revision,  // seat `index` now takes revision `text`
     };
     Kind kind{set};
     InventoryField field{};
     std::int64_t index{}, value{};
-    std::array<char,128> text{};
+    std::array<char,256> text{};
 };
 struct InventoryKnob { std::size_t board{}; int plate{-1}; bool requires_revised_plate{}; std::string revision; };
 struct InventoryMount { std::vector<std::size_t> boards; std::optional<std::size_t> plate; std::size_t variant_plate{}; };

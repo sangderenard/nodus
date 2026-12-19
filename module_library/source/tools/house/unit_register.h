@@ -9,7 +9,14 @@
 // the order (the receipt leaves in the same execute_stack that consumed the order). Orders are read only while the
 // receipt wire has room, so a full wire stops the orders, not the book.
 //  pin 0 unit orders in (UnitOrder), 1 unit receipts out (UnitReceipt).
-// Its settings are its book: the next serial and every record (magic 'UNIT', version 1). The house builder lays the
+// More than one fabricator asks the one book: each has a lane of its own, so a receipt goes to the machine that
+// ordered and every wire has one writer and one reader. Lane k is pins 2k (orders in, "unit orders k") and 2k+1
+// (receipts out, "unit receipts k"); lane 0 keeps the names "unit orders" and "unit receipts". The lanes are the row's
+// setting `lanes` (1 to 64); any pin after the lanes (2*lanes and up) is the row's other outputs.
+// Pin 2*lanes: units issued out (CabinetRecord, house/records_cabinet.h): every unit the book issues, as the record the
+// records cabinet files (its object path is the order's path with "@<unit code>" on its last segment).
+// Its settings are its book: the lane count, the next serial and every record (magic 'UNIT', version 2; version 1,
+// the book without lanes, is read as one lane). The house builder lays the
 // as-installed records from the export's map_unit lines; the row appends to the book as it issues, and saves the book.
 #include "row_settings.h"
 
@@ -55,13 +62,15 @@ inline std::string unit_code(const UnitRecord& u) {
     return u.make + ":" + u.model + ":" + u.version + ":L" + u.lot + ":B" + u.batch + ":SN" + std::to_string(u.serial);
 }
 
+inline constexpr std::uint32_t unit_register_max_lanes = 64;
 struct UnitRegisterSettings {
+    std::uint32_t lanes{1};
     std::uint64_t next_serial{1};
     std::vector<UnitRecord> records;
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        if (!house::open_settings(w, house::magic("UNIT"), 1)) return false;
-        w(next_serial)(std::uint64_t(records.size()));
+        if (lanes < 1 || lanes > unit_register_max_lanes || !house::open_settings(w, house::magic("UNIT"), 2)) return false;
+        w(lanes)(next_serial)(std::uint64_t(records.size()));
         for (const auto& r : records)
             w(r.object)(r.make)(r.model)(r.version)(r.lot)(r.batch)(r.made_by)(r.order)(r.serial)(r.made);
         return w.ok;

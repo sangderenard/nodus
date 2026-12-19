@@ -47,6 +47,10 @@ struct HouseBuild {
     // Every line of a key, each as a stream over the rest of its line.
     std::vector<std::istringstream> lines_of(const std::string& key) const;
     bool has(const std::string& key) const { return lines.count(key) != 0; }
+    // The Phong raster row's board: the first GPU worker board (tool nodus.volunteer.work) when the house has a Phong board
+    // among its compute boards, else "". The row on it is "phong_raster": every picture and record the machines own for the
+    // draw is a cable to its ports.
+    std::string raster_board() const;
     std::filesystem::path packaged(const std::string& relative) const { return package / relative; }
 
     // A table on a canvas: its label and identity `name`, under the stack contract (row ports). Throws when refused.
@@ -85,6 +89,7 @@ void build_timing(HouseBuild&);         // room, desk and render timing cards, s
 void build_walk(HouseBuild&);            // Walk / Collide, its vertical law, the curtain cards
 void build_offices(HouseBuild&);        // blueprint, programmer, panel order, sheet motion, printers, REST, HAL, game I/O
 void build_objects(HouseBuild&);        // object classes and store, house map, inventory, occupants
+void build_fabricators(HouseBuild&);    // each fabricator's output row: finished jobs become units, cabled to the register and inventory
 void build_outdoors_cards(HouseBuild&);  // the cables to the outdoor machines' cabled card sockets, once all is laid
 void build_cables(HouseBuild&);         // every map_cable / map_edge line, after everything is laid
 

@@ -23,6 +23,7 @@
 #include "house/heavens_ephemeris.h"
 #include "house/house_map.h"
 #include "house/inventory.h"
+#include "house/inventory_poses.h"
 #include "house/object_store.h"
 #include "house/unit_register.h"
 #include "house/walk_world.h"
@@ -135,18 +136,6 @@ MapSeat map_seat(HouseBuild& h) {
     return seat;
 }
 
-// The Phong raster row's board: the first GPU worker board, when the house has a Phong board ("" when it has none).
-std::string raster_board_of(HouseBuild& h) {
-    std::string raster;
-    bool phong = false;
-    for (auto& line : h.lines_of("map_compute_board")) {
-        std::string name, tool;
-        line >> std::quoted(name) >> std::quoted(tool);
-        phong = phong || tool.find("phong") != std::string::npos;
-        if (raster.empty() && tool == "nodus.volunteer.work") raster = name;
-    }
-    return phong ? raster : std::string{};
-}
 const char* const kFrameContract = "bytes 8 slots 2 type abstract-tensor dtype 16";
 
 // ---- the House Map's register ---------------------------------------------------------------------------------------
@@ -165,8 +154,17 @@ void lay_console_display(HouseBuild& h, const MapSeat& seat, int map_row, std::i
     {
         auto& line = monitor.front();
         int material{};
-        line >> material >> settings.width >> settings.height;
+        double center[3]{}, right[3]{}, up[3]{};
+        line >> material >> settings.width >> settings.height >> center[0] >> center[1] >> center[2] >> right[0] >> right[1] >> right[2] >>
+            up[0] >> up[1] >> up[2] >> settings.knob_normal[0] >> settings.knob_normal[1] >> settings.knob_normal[2];
         if (!line || settings.width < 1 || settings.height < 1) throw std::runtime_error("Invalid map console monitor");
+    }
+    // The monitor's seek knob: the pose the property turns (monitor_knob_pose) and the control's centre (monitor_control seek).
+    for (auto& line : h.lines_of("monitor_knob_pose")) line >> settings.knob_pose;
+    for (auto& line : h.lines_of("monitor_control")) {
+        std::string action;
+        std::array<double, 3> center{};
+        if (line >> action >> center[0] >> center[1] >> center[2] && action == "seek") settings.knob_center = center;
     }
     for (auto& line : h.lines_of("monitor_level")) {
         auto& level = settings.levels.emplace_back();
@@ -184,9 +182,11 @@ void lay_console_display(HouseBuild& h, const MapSeat& seat, int map_row, std::i
     const int row = h.row(seat.canvas, table, "map_console_display", saved(settings));
     wire(seat.canvas, {seat.table, board_port(map_row, studio::machines::map_console::pins + 4), table, board_port(row, 0)},
          tensors(2), "the map console's state");
-    if (const auto raster = raster_board_of(h); !raster.empty()) {
+    if (const auto raster = h.raster_board(); !raster.empty()) {
         const std::string from = "@Map console display.map_console_display:", to = "@" + raster + ".phong_raster:";
         for (int k = 0; k < 4; ++k) h.cable(from + std::to_string(k + 1) + " > " + to + std::to_string(18 + k), kFrameContract);
+        // The seek knob's pose (the draw's pose extra, raster port 38), when the property names the knob.
+        if (settings.knob_pose > 0) h.cable(from + "5 > " + to + "38", kFrameContract);
     }
 }
 
@@ -278,6 +278,17 @@ void lay_units(HouseBuild& h, NodusHeadlessGraph* objects, const std::set<std::s
         book.records.push_back(std::move(unit));
     }
     if (book.records.empty()) return;
+    // One lane of the register for each fabricator that makes anything (build_fabricators cables them in this order).
+    {
+        std::set<std::string> makers;
+        for (auto& row : h.lines_of("map_product")) {
+            std::string machine;
+            row >> std::quoted(machine);
+            makers.insert(machine);
+        }
+        book.lanes = static_cast<std::uint32_t>(std::max<std::size_t>(1, makers.size()));
+        if (book.lanes > studio::machines::unit_register_max_lanes) throw std::runtime_error("More fabricators than the unit register has lanes");
+    }
     const int table = h.table(objects, "Unit register");
     h.table_class(objects, table, "nodus.table-class.v1\nclass unit-register\n" + std::string(kPowerBoardFields));
     h.power_board(objects, table, always_on(), {});
@@ -412,6 +423,7 @@ struct Part {
     bool tool{}, requires_tool{}, lead{}, chassis{}, cover{}, workpiece{}, output_bin{}, output_item{}, rear_board{};
     bool plate_mount{}, override_socket{}, override_card{}, portable{};
     int programmer_socket{};
+    int pose{-1};   // the part's pose in the scene (the property's inventory_part pose)
     std::vector<std::size_t> release;
     std::optional<std::size_t> bench_parent, panel_cover, pcb_plate, pickup_bin;
     struct MountVariant { std::size_t plate{}; int pose{}; std::string revision; };
@@ -433,6 +445,7 @@ std::vector<Part> read_parts(HouseBuild& h) {
         int pose{};
         double v[7]{};
         row >> std::quoted(part.identity) >> std::quoted(part.label) >> pose >> part.tool;
+        part.pose = pose;
         for (auto& x : v) row >> x;   // center, normal, radius
         if (!row || part.identity.empty() || part.label.empty() || v[6] <= 0) throw std::runtime_error("Invalid inventory part");
         part.requires_tool = !part.tool;
@@ -751,6 +764,18 @@ void lay_inventory(HouseBuild& h) {
     port_in(seat.canvas, "inventory_edit", table, row, 2, packets(sizeof(studio::machines::InventoryEdit), 256));
     port_in(seat.canvas, "inventory_load", table, row, 3, tensors(4));
     port_out(seat.canvas, "inventory_state", table, row, 4, tensors(2, 2));
+    // The parts out of the room (in a hand, a cover off its seat): the pose extra for the raster (port 36), from the
+    // inventory's second state pin.
+    if (const auto raster = h.raster_board(); !raster.empty()) {
+        studio::machines::InventoryPosesSettings poses;
+        for (const auto& part : parts) poses.parts.push_back({std::int32_t(part.pose), std::uint8_t(part.panel_cover ? 1 : 0)});
+        const int poses_table = h.table(seat.canvas, "Inventory poses");
+        h.table_class(seat.canvas, poses_table, std::string("nodus.table-class.v1\nclass InventoryPoses\n") + kPowerBoardFields);
+        h.power_board(seat.canvas, poses_table, always_on(), {});
+        const int poses_row = h.row(seat.canvas, poses_table, "inventory_poses", saved(poses));
+        wire(seat.canvas, {table, board_port(row, 5), poses_table, board_port(poses_row, 0)}, tensors(2, 2), "the inventory's parts");
+        h.cable("@Inventory poses.inventory_poses:1 > @" + raster + ".phong_raster:36", "bytes 8 slots 2 type abstract-tensor dtype 16");
+    }
 }
 
 // ---- the control desk and the Room edit asker -----------------------------------------------------------------------

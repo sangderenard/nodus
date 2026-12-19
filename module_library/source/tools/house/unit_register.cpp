@@ -1,6 +1,7 @@
 // The unit register row (house/unit_register.h).
 #include "unit_register.h"
 #include "row_settings.h"
+#include "records_cabinet.h"
 
 #include <algorithm>
 #include <cstring>
@@ -19,15 +20,33 @@ template <std::size_t N> void put(char (&text)[N], const std::string& value) {
     std::memcpy(text, value.data(), std::min(value.size(), N - 1));
 }
 
+// The record a unit is in the records cabinet: its object's path with its unit segment, and every field.
+CabinetRecord cabinet_record(const UnitRecord& u, std::int64_t ticket) {
+    CabinetRecord r;
+    r.ticket = ticket;
+    r.kind = cabinet_unit;
+    r.serial = u.serial;
+    r.made = u.made;
+    const std::string object = u.object + "@" + unit_code(u);
+    cabinet_put(r.object, object);
+    cabinet_put(r.make, u.make); cabinet_put(r.model, u.model); cabinet_put(r.version, u.version);
+    cabinet_put(r.lot, u.lot); cabinet_put(r.batch, u.batch); cabinet_put(r.made_by, u.made_by); cabinet_put(r.order, u.order);
+    return r;
+}
+
 class UnitRegisterRow final : public ITool {
 public:
+    UnitRegisterRow() { name_ports(); }
     const char* id_cstr() const noexcept override { return "unit_register"; }
-    // Settings: the book, its next serial and every record (magic 'UNIT', version 1).
-    bool serialize(OutputArchive& out) const override { return UnitRegisterSettings{next_, records_}.serialize(out); }
+    // Settings: the lanes, the book, its next serial and every record (magic 'UNIT', version 2; version 1 has no lanes).
+    bool serialize(OutputArchive& out) const override { return UnitRegisterSettings{lanes_, next_, records_}.serialize(out); }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};
+        std::uint32_t tag{}, version{}, lanes = 1;
         std::uint64_t next{}, n{};
-        if (!house::open_settings(r, house::magic("UNIT"), 1) || !r(next)(n).ok || next < 1 || n > unit_book_capacity)
+        if (!r(tag)(version).ok || tag != house::magic("UNIT") || (version != 1 && version != 2) ||
+            (version == 2 && (!r(lanes).ok || lanes < 1 || lanes > unit_register_max_lanes)) || !r(next)(n).ok ||
+            next < 1 || n > unit_book_capacity)
             return false;
         std::vector<UnitRecord> records;
         std::set<std::uint64_t> serials;
@@ -42,9 +61,11 @@ public:
                 return false;
             records.push_back(std::move(u));
         }
+        lanes_ = lanes;
+        name_ports();
         next_ = next;
         records_ = std::move(records);
-        pending_.clear();
+        pending_.assign(lanes, {});
         return true;
     }
     const char* name_cstr() const noexcept override { return "Unit register"; }
@@ -52,23 +73,50 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 2; }
+    int32_t row_port_count() const override { return int32_t(2 * lanes_ + 1); }
     ToolRowPort row_port(int32_t pin) const override {
-        if (pin == 0) return {ToolPortKind::Argument, 0.f, .5f, "unit orders", sizeof(UnitOrder)};
-        return {ToolPortKind::Return, 1.f, .5f, "unit receipts", sizeof(UnitReceipt)};
+        // the pin after the lanes: every unit issued, as a record for the records cabinet (cabinet_intake)
+        if (pin == int32_t(2 * lanes_)) return {ToolPortKind::Return, 1.f, .95f, "units issued", sizeof(CabinetRecord)};
+        const auto lane = std::uint32_t(pin / 2);
+        const float y = (float(lane) + .5f) / float(lanes_);
+        const auto& name = names_[std::size_t(pin)];
+        if (pin % 2 == 0) return {ToolPortKind::Argument, 0.f, y, name.c_str(), sizeof(UnitOrder)};
+        return {ToolPortKind::Return, 1.f, y, name.c_str(), sizeof(UnitReceipt)};
     }
     void execute_stack(ToolStackContext& context) override {
         context.succeeded = true;
         if (!context.row_ports) return;
         const auto& ports = *context.row_ports;
-        while (!pending_.empty() && ports.can_publish(ports.host, 1, 1) &&
-               ports.publish(ports.host, 1, &pending_.front(), sizeof(UnitReceipt)))
-            pending_.erase(pending_.begin());
+        pending_.resize(lanes_);
+        for (std::uint32_t lane = 0; lane < lanes_; ++lane) serve(ports, int(2 * lane), pending_[lane]);
+        const int issued_pin = int(2 * lanes_);
+        while (!issued_.empty()) {
+            if (ports.can_publish(ports.host, issued_pin, 1) && ports.publish(ports.host, issued_pin, &issued_.front(), sizeof(CabinetRecord)))
+                issued_.erase(issued_.begin());
+            else if (ports.connected && !ports.connected(ports.host, issued_pin)) issued_.clear();   // nobody files them
+            else break;
+        }
+    }
+
+private:
+    void name_ports() {
+        names_.clear();
+        for (std::uint32_t lane = 0; lane < lanes_; ++lane) {
+            const std::string suffix = lane ? " " + std::to_string(lane) : std::string();
+            names_.push_back("unit orders" + suffix);
+            names_.push_back("unit receipts" + suffix);
+        }
+    }
+    void serve(const ToolRowPortAccess& ports, int in, std::vector<UnitReceipt>& pending) {
+        const int out = in + 1;
+        while (!pending.empty() && ports.can_publish(ports.host, out, 1) &&
+               ports.publish(ports.host, out, &pending.front(), sizeof(UnitReceipt)))
+            pending.erase(pending.begin());
         // An order is read only while its receipt can leave on this turn.
         std::size_t used{};
         UnitOrder order{};
-        while (pending_.empty() && ports.can_publish(ports.host, 1, 1) &&
-               ports.consume(ports.host, 0, &order, sizeof(order), &used)) {
+        while (pending.empty() && issued_.size() < 64 && ports.can_publish(ports.host, out, 1) &&
+               ports.consume(ports.host, in, &order, sizeof(order), &used)) {
             if (used != sizeof(order)) continue;
             UnitReceipt receipt{order.ticket, 0, 0, {}};
             UnitRecord unit{field(order.object), field(order.make), field(order.model), field(order.version),
@@ -82,16 +130,19 @@ public:
                 unit.serial = next_++;
                 receipt.serial = unit.serial;
                 put(receipt.code, unit_code(unit));
+                issued_.push_back(cabinet_record(unit, order.ticket));
                 records_.push_back(std::move(unit));
             }
-            if (!ports.publish(ports.host, 1, &receipt, sizeof(receipt))) pending_.push_back(receipt);
+            if (!ports.publish(ports.host, out, &receipt, sizeof(receipt))) pending.push_back(receipt);
         }
     }
 
-private:
+    std::uint32_t lanes_{1};
     std::uint64_t next_{1};
     std::vector<UnitRecord> records_;
-    std::vector<UnitReceipt> pending_;
+    std::vector<std::vector<UnitReceipt>> pending_ = std::vector<std::vector<UnitReceipt>>(1);
+    std::vector<std::string> names_;
+    std::vector<CabinetRecord> issued_;
 };
 } // namespace
 

@@ -107,14 +107,15 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 5; }
+    int32_t row_port_count() const override { return 6; }
     ToolRowPort row_port(int32_t pin) const override {
         switch (pin) {
         case 0: return {ToolPortKind::Argument,0.f,.2f,"inventory_order",sizeof(InventoryOrder)};
         case 1: return {ToolPortKind::Return,1.f,.2f,"inventory_receipt",sizeof(InventoryReceipt)};
         case 2: return {ToolPortKind::Argument,0.f,.5f,"edits",sizeof(InventoryEdit)};
         case 3: return {ToolPortKind::Argument,0.f,.8f,"load",sizeof(std::uint64_t)};
-        default: return {ToolPortKind::Return,1.f,.8f,"state",sizeof(std::uint64_t)};
+        case 4: return {ToolPortKind::Return,1.f,.8f,"state",sizeof(std::uint64_t)};
+        default: return {ToolPortKind::Return,1.f,.5f,"state for the poses",sizeof(std::uint64_t)};
         }
     }
     void execute_stack(ToolStackContext& context) override {
@@ -184,13 +185,17 @@ private:
             if (edit.index >= 0 && std::size_t(edit.index) < values.size()) values[std::size_t(edit.index)] = edit.value;
             break;
         }
-        case InventoryEdit::append:
-            c_.revisions.push_back(text);
+        case InventoryEdit::append: {
+            const auto tab = text.find('\t');
+            c_.revisions.push_back(text.substr(0,tab));
+            units_.resize(c_.revisions.size()-1);
+            units_.push_back(tab == std::string::npos ? std::string() : text.substr(tab+1));
             for (int f = 0; f < int(Field::count); ++f)
                 if (Field(f) != Field::selected && Field(f) != Field::slots && Field(f) != Field::workbench)
                     fields_[f].push_back(0);
             field(Field::output_released).back() = 1;
             break;
+        }
         case InventoryEdit::revision:
             if (edit.index >= 0 && std::size_t(edit.index) < items()) c_.revisions[std::size_t(edit.index)] = text;
             break;
@@ -211,6 +216,12 @@ private:
             !ports.publish(ports.host,4,&signal,sizeof(signal))) {
             if (signal) nodus_tensor_destroy(signal);
             return;
+        }
+        // The same table for the part poses (pin 5), when something is cabled to it: its own copy, the receiver's to free.
+        if (ports.can_publish(ports.host,5,1)) {
+            const auto copy = nodus_tensor_create(NODUS_DTYPE_I64,1,&shape);
+            if (copy && nodus_tensor_write(copy,0,v.data(),bytes) == bytes && ports.publish(ports.host,5,&copy,sizeof(copy))) {}
+            else if (copy) nodus_tensor_destroy(copy);
         }
         dirty_ = false;
     }
@@ -468,6 +479,8 @@ private:
     }
 
     InventoryConfig c_;
+    std::vector<std::string> units_;   // the unit code of each item that is a manufactured part ("" where none); not saved:
+                                       // the unit register keeps the record, this is the item's own copy while it runs
     std::array<std::vector<std::int64_t>,std::size_t(Field::count)> fields_;
     bool dirty_{true};
 };

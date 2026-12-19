@@ -2,10 +2,16 @@
 // See house_build.h.
 #include "house_build.h"
 #include "../../tests/headless_rows.h"
+#include "exec_row_registry.h"
+#include "tool_registry.h"
+#include "house/hdr_board.h"
+#include <filesystem>
+#include <cstdlib>
 
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <iomanip>
 
 namespace house_build {
 
@@ -29,6 +35,18 @@ std::vector<std::istringstream> HouseBuild::lines_of(const std::string& key) con
     auto [a, b] = lines.equal_range(key);
     for (; a != b; ++a) out.emplace_back(a->second);
     return out;
+}
+
+std::string HouseBuild::raster_board() const {
+    std::string raster;
+    bool phong = false;
+    for (auto& line : lines_of("map_compute_board")) {
+        std::string name, tool;
+        line >> std::quoted(name) >> std::quoted(tool);
+        phong = phong || tool.find("phong") != std::string::npos;
+        if (raster.empty() && tool == "nodus.volunteer.work") raster = name;
+    }
+    return phong ? raster : std::string{};
 }
 
 int HouseBuild::table(NodusHeadlessGraph* canvas, const std::string& name) {
@@ -83,7 +101,9 @@ int HouseBuild::row(NodusHeadlessGraph* canvas, int t, const std::string& name, 
 }
 
 void HouseBuild::table_class(NodusHeadlessGraph* canvas, int t, const std::string& class_text) {
-    if (!nodus_headless_set_module_class(canvas, t, class_text.c_str()))
+    std::string text = class_text;
+    std::erase(text, '\r');  // class files from the package carry Windows line ends
+    if (!nodus_headless_set_module_class(canvas, t, text.c_str()))
         throw std::runtime_error("A table refused its class");
 }
 
@@ -150,6 +170,27 @@ int main(int argc, char** argv) {
             h.lines.emplace(key, rest);
             h.ordered.emplace_back(key, rest);
         }
+        // The system calls the house's rows name are the host's exec rows (NODUS_EXEC_ROWS); the builder declares
+        // them the way the game shell does, so the rows that name them can be laid. The still save's program is the
+        // nodus_still_save beside this builder; the shell declares its own copy when it loads the canvas.
+        {
+            namespace fs = std::filesystem;
+            const fs::path out_dir = fs::absolute(fs::path(argv[4])).parent_path();
+            const fs::path here = fs::absolute(fs::path(argv[0])).parent_path();
+            const fs::path program = here / "nodus_still_save.exe";
+            const fs::path stills = out_dir / "stills";
+            std::error_code error;
+            fs::create_directories(stills, error);
+            if (!fs::is_regular_file(program)) throw std::runtime_error("Missing " + program.string() + ": the still save row cannot be declared");
+            const fs::path declared = out_dir / "exec-rows.txt";
+            { std::ofstream out(declared, std::ios::binary | std::ios::trunc);
+              out << studio::machines::still_save_declaration(program.generic_string(), stills.generic_string()); }
+            _putenv_s("NODUS_EXEC_CORE_ROOTS", out_dir.string().c_str());
+            _putenv_s("NODUS_EXEC_WORK_ROOTS", stills.string().c_str());
+            std::string report;
+            if (nodus::exec::register_declared_rows(declared.string(), tool_registry_global(), report) < 1)
+                throw std::runtime_error("The still save row was not registered: " + report);
+        }
         h.top = nodus_headless_create();
         if (!h.top) throw std::runtime_error("Cannot make the map");
         build_machines(h);
@@ -160,6 +201,7 @@ int main(int argc, char** argv) {
         build_walk(h);
         build_offices(h);
         build_objects(h);
+        build_fabricators(h);
         build_outdoors_cards(h);
         build_cables(h);
         if (!nodus_headless_save_file(h.top, argv[4])) throw std::runtime_error(std::string("Cannot save ") + argv[4]);
