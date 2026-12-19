@@ -731,6 +731,12 @@ target_link_libraries(headless_run_test PRIVATE nodus_headless nodus_tensor_core
 target_compile_features(headless_run_test PUBLIC cxx_std_20)
 
 # A table's state is its object, saved with the canvas: every field's values come back exactly.
+# The CPU law row's saved settings: passthrough pairs read back, and a version-4 row still reads.
+add_executable(cpu_law_settings_test tests/cpu_law_settings_test.cpp)
+target_include_directories(cpu_law_settings_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(cpu_law_settings_test PRIVATE nodus_headless nodus_tensor_core canvas_tables_static)
+target_compile_features(cpu_law_settings_test PUBLIC cxx_std_20)
+
 add_executable(table_object_save_test tests/table_object_save_test.cpp)
 target_include_directories(table_object_save_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(table_object_save_test PRIVATE nodus_headless nodus_tensor_core canvas_tables_static)

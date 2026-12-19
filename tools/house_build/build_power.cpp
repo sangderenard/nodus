@@ -140,7 +140,8 @@ std::uint64_t next_program() {
 // The settings of a CPU law row in object mode: one packet of one step over the table's fields `columns`, the first
 // `inputs` of them the law's inputs, the rest its outputs.
 Bytes law_row(const std::string& id, const std::string& dll, const std::string& entry,
-              const std::vector<std::string>& columns, std::size_t inputs) {
+              const std::vector<std::string>& columns, std::size_t inputs,
+              const std::vector<std::pair<std::string, std::string>>& passthrough = {}) {
     nodus::gpu::CpuLawSettings law;
     law.id = id;
     law.dll = dll;
@@ -153,6 +154,7 @@ Bytes law_row(const std::string& id, const std::string& dll, const std::string& 
     for (std::size_t k = 0; k < columns.size(); ++k)
         (k < inputs ? law.layout.inputs : law.layout.outputs).push_back(std::uint32_t(k));
     law.columns = columns;
+    law.passthrough = passthrough;
     return saved(law);
 }
 
@@ -379,6 +381,8 @@ Backbone lay_backbone(HouseBuild& h) {
 struct PowerScene {
     Model whole;
     std::map<std::string, std::pair<std::string, std::string>> libraries;   // kernel -> library file, entry
+    // kernel -> (output, input): an output its law gives as an input unchanged, with no buffer of its own
+    std::map<std::string, std::vector<std::pair<std::string, std::string>>> passthrough;
 };
 
 PowerScene read_power(HouseBuild& h) {
@@ -404,6 +408,13 @@ PowerScene read_power(HouseBuild& h) {
         s >> id >> name;
         m.kernels.at(id).outputs.push_back(name);
         m.state.try_emplace(name, 0.);
+    }
+    for (auto& s : h.lines_of("house_power_passthrough")) {
+        std::string id, output, input;
+        s >> id >> output >> input;
+        if (!m.kernels.contains(id)) throw std::runtime_error("A power passthrough names no kernel: " + id);
+        scene.passthrough[id].emplace_back(output, input);
+        m.state.try_emplace(output, 0.);
     }
     for (auto& s : h.lines_of("house_power_service")) s >> m.service_rating;
     for (auto& s : h.lines_of("house_power_panel")) {
@@ -630,7 +641,9 @@ void lay_house_power(HouseBuild& h, const Backbone& bb, const GeneratorSeat& gen
             std::string id = prefix + kernel;
             if (kernel == house_power_layout::detector) id += "." + std::to_string(detector_rows++);
             return h.row(canvas, table, "cpu_fabric_dispatch",
-                         law_row(id, h.packaged(library).string(), entry, columns, found->second.inputs.size()));
+                         law_row(id, h.packaged(library).string(), entry, columns, found->second.inputs.size(),
+                                 scene.passthrough.contains(kernel) ? scene.passthrough.at(kernel)
+                                                                    : std::vector<std::pair<std::string, std::string>>{}));
         };
         const auto detect = [&] {
             if (!part.kernels.contains(house_power_layout::detector)) return;

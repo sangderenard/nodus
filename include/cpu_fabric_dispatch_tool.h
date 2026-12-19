@@ -63,8 +63,11 @@ struct CpuLawSettings {
     CpuLawLayout layout = CpuLawLayout::spring();
     std::vector<std::string> columns;   // the table object's field for each buffer, inputs then outputs (object mode)
     std::vector<CpuLawLookup> lookups;  // read before each step (object mode)
+    // An output the law gives as one of its inputs unchanged has no buffer (the law-row manifest's "passthrough"):
+    // (output field, input field), the input's values copied into the output after the steps (object mode).
+    std::vector<std::pair<std::string, std::string>> passthrough;
     bool object_mode() const { return !columns.empty(); }
-    // The row's settings as it saves them (magic "CFD1", version 4): the one definition of the format, used by
+    // The row's settings as it saves them (magic "CFD1", version 5): the one definition of the format, used by
     // CpuFabricDispatchTool::serialize and by whoever lays a law row (the house build) without making the row.
     bool serialize(OutputArchive& out) const {
         auto u32=[&](std::uint32_t v){return out.write(&v,sizeof(v));};
@@ -76,7 +79,7 @@ struct CpuLawSettings {
             return true;
         };
         const auto& s=*this;
-        if(!(u32(0x31444643u)&&u32(4u)&&str(s.id)&&str(s.dll)&&str(s.entry)&&
+        if(!(u32(0x31444643u)&&u32(5u)&&str(s.id)&&str(s.dll)&&str(s.entry)&&
              u64(s.batch)&&u64(s.steps)&&u64(s.program_id)&&u32(static_cast<std::uint32_t>(s.layout.kind))&&
              vec(s.layout.inputs)&&vec(s.layout.outputs)&&vec(s.layout.per_sample)&&u64(s.layout.state.size())))
             return false;
@@ -92,6 +95,8 @@ struct CpuLawSettings {
             for(const auto& c:l.grid)if(!str(c))return false;
             if(!u32(l.channel))return false;
         }
+        if(!u64(s.passthrough.size()))return false;
+        for(const auto& [output,input]:s.passthrough)if(!str(output)||!str(input))return false;
         return true;
     }
 };

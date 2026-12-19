@@ -138,7 +138,7 @@ bool CpuFabricDispatchTool::deserialize(InputArchive& in){
     std::uint32_t magic=0,version=0;
     CpuLawSettings s;
     std::uint64_t steps=0;
-    if(!u32(magic)||!u32(version)||magic!=kCpuFabricSettingsMagic||version<1||version>4)return false;
+    if(!u32(magic)||!u32(version)||magic!=kCpuFabricSettingsMagic||version<1||version>5)return false;
     if(version>=2&&!str(s.id,4096))return false;
     if(!str(s.dll,4096)||!str(s.entry,4096)||!u64(s.batch)||!u64(steps)||steps>(1u<<20)||!u64(s.program_id))return false;
     s.steps=static_cast<std::uint32_t>(steps);
@@ -176,6 +176,12 @@ bool CpuFabricDispatchTool::deserialize(InputArchive& in){
             for(auto& c:l.grid)if(!str(c,4096))return false;
             if(!u32(l.channel))return false;
         }
+    }
+    if(version>=5){
+        std::uint64_t n=0;
+        if(!u64(n)||n>kLayoutListLimit)return false;
+        s.passthrough.resize(static_cast<std::size_t>(n));
+        for(auto& [output,input]:s.passthrough)if(!str(output,4096)||output.empty()||!str(input,4096)||input.empty())return false;
     }
     // A row configured from saved state (a canvas file's ROW_STATE, nodus_headless_set_row_state) runs the program it
     // names: a different program than the one loaded replaces it.
@@ -329,6 +335,20 @@ bool CpuFabricDispatchTool::run_on_object(ToolStackContext& context){
         }
     }
     unmap();
+    // The outputs that are inputs unchanged: each output field takes its input field's values.
+    for(const auto& [output,input]:settings_.passthrough){
+        uint64_t from_count=0,to_count=0;
+        const char* from_storage=nullptr;const char* to_storage=nullptr;
+        const auto* from=static_cast<const double*>(object.field(object.host,input.c_str(),&from_count,&from_storage));
+        auto* to=static_cast<double*>(object.field(object.host,output.c_str(),&to_count,&to_storage));
+        if(!from||!to||!from_storage||!to_storage||std::strcmp(from_storage,"float64")!=0||
+           std::strcmp(to_storage,"float64")!=0){
+            std::fprintf(stderr,"CPU law %s: passthrough %s <- %s needs two float64 fields\n",settings_.id.c_str(),
+                output.c_str(),input.c_str());
+            return false;
+        }
+        std::memcpy(to,from,(std::min)(from_count,to_count)*sizeof(double));
+    }
     return true;
 }
 void CpuFabricDispatchTool::execute_stack(ToolStackContext& context){
