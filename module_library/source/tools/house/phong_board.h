@@ -80,6 +80,9 @@ enum PhongStateInput : int {
 inline constexpr int phong_state_pin = 11;
 // The object store's changes (machines/object_store.h) come in on the pin after the state inputs.
 inline constexpr int phong_objects_pin = phong_state_pin + phong_state_inputs;
+// The resolve chip's last pin: every input packet it writes to the library, also sent on this wire (U8 tensors: the
+// library request header of 12 words {op, card, 1, address, ...}, then the payload) for the Phong raster row's port.
+inline constexpr int phong_mirror_pin = phong_objects_pin + 1;
 // The video matrix's routing as the draw needs it: which feeds an output takes, which cables are seated, and the
 // frames the matrix and the VCR still hold.
 struct PhongRouting {
@@ -154,7 +157,7 @@ inline constexpr double phong_ev_limit = 6., phong_filter_limit = 3.;
 //               3 frame request in, 4 slime frame in (a U8 tensor whose first word is its revision; written
 //               to the slime input ahead of the slime's own order), 5 linear in, 6/7 projector / lab TV screen in,
 //               8 device in, 9 settled in (from the library), 10 work state out, 11.. the state inputs, then the
-//               object store's changes.
+//               object store's changes, then the inputs mirror out.
 //  panel   (3): 0 profile in, 1 controls in, 2 panel state out, 3 panel state out to the resolve chip (a U8 tensor),
 //               4 room clock in (ClockSample): the servos' time.
 // The four rows "phong_scene", "phong_shade", "phong_resolve", "phong_panel", each made with no arguments. Settings

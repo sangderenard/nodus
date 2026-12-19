@@ -61,6 +61,7 @@ public:
     explicit PhongChip(int chip) : chip_(chip) {}
     ~PhongChip() override {
         for (const auto h : outbox_) nodus_tensor_destroy(h);
+        for (const auto h : mirror_) nodus_tensor_destroy(h);
         if (slime_frame_) nodus_tensor_destroy(slime_frame_);
     }
     const char* id_cstr() const noexcept override { return phong_row_names[chip_]; }
@@ -84,7 +85,7 @@ public:
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
     int32_t row_port_count() const override {
-        return chip_ == 0 ? 5 : chip_ == 1 ? 2 : chip_ == 2 ? phong_objects_pin+1 : 5;
+        return chip_ == 0 ? 5 : chip_ == 1 ? 2 : chip_ == 2 ? phong_mirror_pin+1 : 5;
     }
     ToolRowPort row_port(int32_t i) const override {
         if (chip_ == 0) switch (i) {
@@ -109,6 +110,7 @@ public:
             case 9: return {ToolPortKind::Argument,0.f,.85f,"settled",sizeof(PhongSettled)};
             case 10: return {ToolPortKind::Return,1.f,.85f,"work state",sizeof(PhongWorkState)};
             case phong_objects_pin: return {ToolPortKind::Argument,0.f,.97f,"objects",8};
+            case phong_mirror_pin: return {ToolPortKind::Return,1.f,.95f,"inputs mirror",8};
             default: {
                 static constexpr const char* names[phong_state_inputs]{"panel state","poses","routing","camera","lighting","scene importance"};
                 const int k = i-phong_state_pin;
@@ -193,6 +195,11 @@ private:
         const auto h = make_tensor(NODUS_DTYPE_U8,packet.data(),packet.size(),1);
         if (!h) throw std::runtime_error("Cannot make a Phong library packet");
         outbox_.push_back(h);
+        // The same packet goes on the mirror wire: the raster row takes the render job's inputs from its own port.
+        if (op == 8) {
+            const auto copy = make_tensor(NODUS_DTYPE_U8,packet.data(),packet.size(),1);
+            if (copy) mirror_.push_back(copy);
+        }
     }
     void write_view(std::size_t feed, const std::vector<double>& packet) {
         std::vector<double> slot(packet.size()+1,0.);
@@ -332,6 +339,11 @@ private:
         while (!outbox_.empty() && port.can_publish(port.host,0,1) &&
                port.publish(port.host,0,&outbox_.front(),sizeof(std::uint64_t)))
             outbox_.pop_front();
+        while (!mirror_.empty() && port.can_publish(port.host,phong_mirror_pin,1) &&
+               port.publish(port.host,phong_mirror_pin,&mirror_.front(),sizeof(std::uint64_t)))
+            mirror_.pop_front();
+        // A mirror nobody takes (no edge there, or full) keeps only the newest packets.
+        while (mirror_.size() > 512) { nodus_tensor_destroy(mirror_.front()); mirror_.pop_front(); }
         if (std::memcmp(&before,&work_,sizeof(work_))) {
             ++work_.revision;
             port.publish(port.host,10,&work_,sizeof(work_));
@@ -514,7 +526,7 @@ private:
     PhongDevice device_{};
     PhongWorkState work_{};
     std::array<std::vector<double>,3> views_;
-    std::deque<std::uint64_t> outbox_;
+    std::deque<std::uint64_t> outbox_, mirror_;
     std::array<std::vector<std::uint8_t>,phong_state_inputs> states_;
     std::map<std::uint32_t,std::vector<std::uint8_t>> objects_;
     std::uint64_t held_image_{}, slime_frame_{}, slime_seen_{}, slime_ordered_{};

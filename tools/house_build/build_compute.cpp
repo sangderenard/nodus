@@ -18,6 +18,7 @@
 #include "house/avatar_projector.h"
 #include "house/camera_rack.h"
 #include "house/field_init.h"
+#include "house/file_source.h"
 #include "house/hdr_board.h"
 #include "house/light_board.h"
 #include "house/phong_board.h"
@@ -469,10 +470,19 @@ PhongSettings phong_settings(const Compute& c) {
     settings.glyphs = c.glyphs;
     return settings;
 }
-PhongRasterSettings raster_settings(const Compute& c) {
+PhongRasterSettings raster_settings(HouseBuild& h, const Compute& c) {
     PhongRasterSettings settings;
     settings.phong = phong_settings(c);
-    return settings;     // geometry: the row's built-in room until the package's geometry file is named (reported)
+    // The Studio shaders are files of the package, read when the row loads; the scene itself arrives on the row's ports
+    // (phong_scene_files, below), the draw's inputs on its mirror port. The slime's material is the catalogue's
+    // earth_wire_green.
+    settings.shaders = h.packaged("").lexically_normal().string();
+    std::ifstream catalogue(h.packaged("inventory-materials.txt"));
+    std::string name;
+    int material{};
+    while (catalogue >> std::quoted(name) >> material)
+        if (name == "earth_wire_green") settings.slime_material = material;
+    return settings;
 }
 
 Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullptr) {
@@ -541,7 +551,7 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
                     spec.work.push_back({"gpu_shader_job", house_build::saved(job)});
                 }
                 // The Phong draw: the raster row owns this device's OpenGL context and takes the Phong board's tickets.
-                if (has_phong && rack.raster < 0) spec.work.push_back(row_of("phong_raster", raster_settings(c)));
+                if (has_phong && rack.raster < 0) spec.work.push_back(row_of("phong_raster", raster_settings(h,c)));
             }
             t = board(h, R, name, cls("VolunteerWorker"), spec, &first);
             if (tool == "nodus.volunteer.work" && has_phong && rack.raster < 0) {
@@ -570,7 +580,7 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             still.work.push_back(row_of("still_contact", StillContactSettings{0}));
             const bool render = tool_exists(h, still_render_row);
             const bool save = tool_exists(h, still_save_row);
-            if (render) still.work.push_back(row_of(still_render_row, raster_settings(c)));
+            if (render) still.work.push_back(row_of(still_render_row, raster_settings(h,c)));
             if (save) still.work.push_back({still_save_row, {}});
             still.work.push_back(row_of("still_contact", StillContactSettings{1}));
             const int receipt_at = int(still.work.size()) - 1;
@@ -726,6 +736,26 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
         edge(R, rack.light, pin(rack.light_out, 2), rack.phong,
              pin(rack.phong_resolve, phong_state_pin + phong_state_lighting),
              NodusHeadlessFifoConfig{8, 2, 2, nodus_headless_abstract_tensor_type_id(), 2, 16, 0});
+
+    // The Phong raster row's inputs are on its own ports, never the library's: the resolve chip's mirror of the render job's
+    // inputs, and the scene's files, read once as the rack comes on (a board of file rows, one wire to each scene port).
+    if (rack.raster >= 0 && rack.phong >= 0) {
+        edge(R, rack.phong, pin(rack.phong_resolve, phong_mirror_pin), rack.raster, pin(rack.raster_row, 5), tensor_fifo(512));
+        const char* const files[]{"studio-property.sdl.txt","geometry.f32","pbr.f32","phong.f32","enamel.f32","texstack.f32",
+                                  "inventory-materials.txt"};
+        Layout scene_files;
+        for (const char* file : files)
+            {
+            const auto path = h.packaged(file).u8string();
+            scene_files.bios.push_back(row_of("file_source",FileSourceSettings{std::string(path.begin(),path.end())}));
+        }
+        int scene_first = 0;
+        const int scene_table = board(h, R, "Phong scene files", cls("PhongSceneFiles"), scene_files, &scene_first);
+        (void)scene_first;
+        // The file rows follow the board's latch, break and if: row 3 on. Property text, mesh, then the five tables.
+        for (int k = 0; k < 7; ++k)
+            edge(R, scene_table, pin(3 + k, 0), rack.raster, pin(rack.raster_row, 6 + k), tensor_fifo(2));
+    }
 
     // The optical fibers: dispatch and return between the library and each worker, the orders into the library, and the
     // HDR monitors' fibers.

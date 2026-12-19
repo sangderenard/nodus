@@ -1,39 +1,53 @@
 #pragma once
 // The Phong raster row ("phong_raster"): the PHONG_GL draw as a catalogue row. It owns its own offscreen OpenGL context
-// (a hidden SDL window's), its framebuffers and textures, and draws what the Phong board orders:
+// (a hidden window's), its framebuffers and textures, and draws the house with the Studio shaders (studio.vert.glsl and
+// studio.frag.glsl of the package, read when the row loads its settings).
+// Everything it draws arrives on its row ports; it holds no pointer to the host or to the tensor state library:
+//   port 5 (inputs mirror in): the Phong resolve chip's input packets, the same packets it writes to the library (U8
+//     tensor: 12 request words {op, card, 1, address, ...}, then the payload); op 8 stores the payload at `address`: the
+//     frame request {width, height, redraw, exposure} at addresses.frame, the camera's view packets at addresses.view + k
+//     (slot 0 = count, then the packet, phong_view_packet.h), the slime geometry at addresses.slime, the inventory image's
+//     mesh handle at addresses.image, the walker's poses at addresses.state + phong_state_poses.
+//   port 6 (scene in): the property text (U8 tensor, the file "studio-property.txt"'s lines: sun, material, vertices,
+//     instance, mesh_detail, emissive_light), port 7 (mesh in): geometry.f32 (U8 tensor, six floats a vertex), ports 8..12
+//     (material tables in): pbr, phong, enamel, texstack (U8 tensors of float32 rows) and inventory-materials (the text
+//     catalogue, lines of "name" id). The newest of each replaces the last; the scene is drawn once the property text, the
+//     mesh and the four tables are all in.
 //   a work ticket on the stack, U64[4] {card, address, work id, generation} (the library's dispatch to a worker), is a
-//     frame job (address = addresses.frame), a slime job (addresses.slime) or an image job (addresses.image). Its inputs
-//     are read from the tensor state library under the ticket, where the Phong rows put them (phong_board.h): the frame
-//     request {width, height, redraw, exposure} at addresses.frame, the camera's view packets at addresses.view + k
-//     (slot 0 = count, then the packet, phong_view_packet.h), the slime geometry at addresses.slime. The receipt U64[9]
-//     goes back on the stack as the shader job's does.
+//     frame job (address = addresses.frame), a slime job (addresses.slime) or an image job (addresses.image). The receipt
+//     U64[9] goes back on the stack as the shader job's does. Until a scene is in the row shows its last good state.
 //   a still order on the stack, a U8 tensor of "key value" lines (width, height, exposure), is an HDR still: the row draws
 //     it at that resolution and pushes the image as BMP file bytes (a U8 tensor) for the save row, and sends the 640x360
 //     scene-linear preview on row port 4 (HdrStillPreview).
-// Frames leave on row ports 0..3, one per video feed (player, studio, map, slime), as VideoSignal packets whose texture is
-// a name in this row's own context.
-// Row ports: 0..3 video out (feeds 0..3), 4 still preview out.
-// Settings (magic 'HPRR', version 1): the Phong addresses and glyphs (PhongSettings), the package's geometry file
-// (float32 position + normal, six floats a vertex; empty: the row's built-in test room) and the still's default size.
+// Frames leave on row ports 0..3, one per video feed (player, studio, map, slime), as pixels: one token each, the handle of
+// a U8 tensor [height, width, 4] (RGBA, top row first), so the video matrix, the VCR and the antenna transmitter carry the
+// picture itself.
+// Row ports: 0..3 video out (feeds 0..3), 4 still preview out, 5 inputs mirror in, 6 scene in, 7 mesh in, 8..12 material tables in.
+// Settings (magic 'HPRR', version 2): the Phong addresses and glyphs (PhongSettings), the built-in room's geometry file
+// (float32 position + normal, six floats a vertex; empty: the row's built-in test room, drawn only when no scene is in), the
+// shaders' folder, the still's default size, the video feeds' size, the multisample count, and the slime's material.
 #include "house/phong_board.h"
 #include "house/slime_frame.h"
 #include "row_settings.h"
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <utility>
 #include <string>
 #include <vector>
-
-namespace nodus::gpu { class TensorStateLibraryTool; }
 
 namespace studio::machines {
 struct PhongRasterSettings {
     PhongSettings phong;
     std::string geometry;
+    std::string shaders;                                   // the folder holding studio.vert.glsl and studio.frag.glsl
     std::uint32_t still_width{640}, still_height{360};
+    std::uint32_t video_width{1280}, video_height{720};    // the feeds' size
+    std::uint32_t samples{4};                              // multisampling of the live feeds (0: none)
+    std::int32_t slime_material{-1};                       // the slime's Phong material (earth_wire_green's)
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        if (!house::open_settings(w,house::magic("HPRR"),1)) return false;
+        if (!house::open_settings(w,house::magic("HPRR"),2)) return false;
         std::vector<std::uint8_t> base;
         // The Phong settings are their own record; its bytes lead, sized.
         struct Sink final : OutputArchive {
@@ -45,16 +59,17 @@ struct PhongRasterSettings {
             }
         } sink{base};
         if (!phong.serialize(sink)) return false;
-        w(base)(geometry)(still_width)(still_height);
+        w(base)(geometry)(shaders)(still_width)(still_height)(video_width)(video_height)(samples)(slime_material);
         return w.ok;
     }
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
-        if (!house::open_settings(r,house::magic("HPRR"),1)) return false;
+        if (!house::open_settings(r,house::magic("HPRR"),2)) return false;
         std::vector<std::uint8_t> base;
         PhongRasterSettings s;
-        r(base)(s.geometry)(s.still_width)(s.still_height);
-        if (!r.ok || s.still_width < 1 || s.still_height < 1 || s.still_width > 8192 || s.still_height > 8192) return false;
+        r(base)(s.geometry)(s.shaders)(s.still_width)(s.still_height)(s.video_width)(s.video_height)(s.samples)(s.slime_material);
+        if (!r.ok || s.still_width < 1 || s.still_height < 1 || s.still_width > 8192 || s.still_height > 8192 ||
+            s.video_width < 1 || s.video_height < 1 || s.video_width > 8192 || s.video_height > 8192 || s.samples > 16) return false;
         struct Source final : InputArchive {
             const std::vector<std::uint8_t>& bytes;
             std::size_t at{};
@@ -75,12 +90,16 @@ struct PhongRasterSettings {
 // The picture of one draw: the camera and the exposure.
 struct PhongRasterView { double eye[3]{0.,1.5,5.}, direction[3]{0.,0.,-1.}, fov{50.}, exposure{1.}; };
 
-class PhongRasterRow;   // the row's drawing, for a host or a test that draws one frame itself
-// The host gives the row the tensor state library it reads its tickets' inputs from (the row refuses tickets without one).
-void bind_phong_raster_library(nodus::gpu::TensorStateLibraryTool* library);
+// What the row's scene ports bring, for a host or a test that draws one frame itself.
+struct PhongRasterScene {
+    std::string property;                                        // port 6
+    std::vector<std::uint8_t> mesh;                              // port 7
+    std::map<std::string,std::vector<std::uint8_t>> materials;   // ports 8..12: pbr, phong, enamel, texstack, inventory-materials
+};
 // Draws one frame headless on a context of its own and returns its RGBA float pixels (width*height*4, bottom row first),
-// or empty when no context opens. For the still, the test and the host's checks; the row draws the same way.
+// or empty when no context opens. With a scene (and the settings' shaders folder) it is the Studio draw, in scene-linear
+// light; without, the built-in room. For the still, the test and the host's checks; the row draws the same way.
 std::vector<float> phong_raster_draw_one(const PhongRasterSettings& settings, int width, int height, const PhongRasterView& view,
-                                         std::string* error = nullptr);
+                                         std::string* error = nullptr, const PhongRasterScene* scene = nullptr);
 ITool* make_phong_raster();
 } // namespace studio::machines
