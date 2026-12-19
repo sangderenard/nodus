@@ -134,9 +134,60 @@ MapSeat map_seat(HouseBuild& h) {
     return seat;
 }
 
+// The Phong raster row's board: the first GPU worker board, when the house has a Phong board ("" when it has none).
+std::string raster_board_of(HouseBuild& h) {
+    std::string raster;
+    bool phong = false;
+    for (auto& line : h.lines_of("map_compute_board")) {
+        std::string name, tool;
+        line >> std::quoted(name) >> std::quoted(tool);
+        phong = phong || tool.find("phong") != std::string::npos;
+        if (raster.empty() && tool == "nodus.volunteer.work") raster = name;
+    }
+    return phong ? raster : std::string{};
+}
+const char* const kFrameContract = "bytes 8 slots 2 type abstract-tensor dtype 16";
+
 // ---- the House Map's register ---------------------------------------------------------------------------------------
 constexpr const char* kConsolePins[12] = {"seek", "freeze", "mute", "ban", "teleport", "floor",
                                           "follow", "zoom", "pan_left", "pan_right", "pan_up", "pan_down"};
+
+// The console monitor's display: the map console's pictures drawn from the register's state (map_console_display), on its own
+// table in the map machine, fed by the register's console state pin; its overlay, roster, view and map-player pixel go to the
+// Phong raster row's ports 18, 19, 20 and 21. The monitor is the property file's: its size, its levels and its roster.
+void lay_console_display(HouseBuild& h, const MapSeat& seat, int map_row, std::int64_t local) {
+    auto monitor = h.lines_of("monitor");
+    if (monitor.empty()) return;
+    studio::machines::MapConsoleSettings settings;
+    settings.local = local;
+    settings.places = seat.places;
+    {
+        auto& line = monitor.front();
+        int material{};
+        line >> material >> settings.width >> settings.height;
+        if (!line || settings.width < 1 || settings.height < 1) throw std::runtime_error("Invalid map console monitor");
+    }
+    for (auto& line : h.lines_of("monitor_level")) {
+        auto& level = settings.levels.emplace_back();
+        line >> level.height >> level.x >> level.y >> level.scale;
+        if (!line) throw std::runtime_error("Invalid map console level");
+        if (line.rdbuf()->in_avail()) line >> level.tile[0] >> level.tile[1] >> level.tile[2] >> level.tile[3];
+    }
+    for (auto& line : h.lines_of("monitor_roster")) {
+        line >> settings.roster_width >> settings.roster_height;
+        if (!line || settings.roster_width < 1 || settings.roster_height < 1) throw std::runtime_error("Invalid map console roster");
+    }
+    const int table = h.table(seat.canvas, "Map console display");
+    h.table_class(seat.canvas, table, std::string("nodus.table-class.v1\nclass MapConsoleDisplay\n") + kPowerBoardFields);
+    h.power_board(seat.canvas, table, always_on(), {});
+    const int row = h.row(seat.canvas, table, "map_console_display", saved(settings));
+    wire(seat.canvas, {seat.table, board_port(map_row, studio::machines::map_console::pins + 4), table, board_port(row, 0)},
+         tensors(2), "the map console's state");
+    if (const auto raster = raster_board_of(h); !raster.empty()) {
+        const std::string from = "@Map console display.map_console_display:", to = "@" + raster + ".phong_raster:";
+        for (int k = 0; k < 4; ++k) h.cable(from + std::to_string(k + 1) + " > " + to + std::to_string(18 + k), kFrameContract);
+    }
+}
 
 void lay_house_map(HouseBuild& h) {
     if (!h.has("map_occupancy")) return;
@@ -175,6 +226,7 @@ void lay_house_map(HouseBuild& h) {
     port_in(seat.canvas, "map_order", seat.table, row, studio::machines::map_console::pins,
             packets(static_cast<std::int32_t>(sizeof(studio::machines::MapOrder)), 256));
     port_out(seat.canvas, "map_state", seat.table, row, studio::machines::map_console::pins + 1, tensors(2, 2));
+    lay_console_display(h, seat, row, local);
 
     // The occupants as the table starts: each in its slot, its room and its feet, the local player selected.
     const auto cap = capacity;

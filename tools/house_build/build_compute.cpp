@@ -623,6 +623,12 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             config.ethernet_address = (std::int64_t(a) << 24) | (std::int64_t(b) << 16) | (std::int64_t(cc) << 8) | d;
             config.scene_limits = 5;       // 16 32 64 100 and the source budget
             config.exposure_limits = 7;    // 1 4 8 16 32 64 100
+            // The Light profile display's picture is the property file's panel (light_profile_display: material, width, height, ...).
+            for (auto& display : h.lines_of("light_profile_display")) {
+                int material{};
+                display >> material >> config.profile_width >> config.profile_height;
+                if (!display) throw std::runtime_error("Invalid Light profile display");
+            }
             // Sources (profile, group) and their lists come from the Light profiles and groups the package names; none
             // are declared in the scene file.
             std::vector<std::string> inputs = c.thermal_inputs;
@@ -768,6 +774,11 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
     }
     for (std::size_t k = 0; k < still_rasters.size(); ++k)
         lay_scene_files("Still scene files " + std::to_string(k), still_rasters[k].table, still_rasters[k].row);
+    // Light's sources (the list its mix is read against, raster port 34) and its profile display's picture (port 23).
+    if (rack.raster >= 0 && rack.light >= 0) {
+        edge(R, rack.light, pin(rack.light_out, 3), rack.raster, pin(rack.raster_row, 34), tensor_fifo(2));
+        edge(R, rack.light, pin(rack.light_out, 4), rack.raster, pin(rack.raster_row, 23), tensor_fifo(2));
+    }
     // The exposure rack's monitors: each one's screen is the picture the raster draws on its monitor (ports 24 and 25).
     if (rack.raster >= 0)
         for (const auto& monitor : monitors)

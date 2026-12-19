@@ -695,6 +695,22 @@ void lay_house_power(HouseBuild& h, const Backbone& bb, const GeneratorSeat& gen
             h.cable(at(generator.seat, generator.link_row, "reading") + " > " + at(s, in_row, "generator reading"),
                     contract(sizeof(GeneratorLinkReading), 2, true));
         }
+        // The house's transfer switch blades and lamp-group levels are the Phong raster row's ports 27 and 33.
+        if (is_house) {
+            std::string raster;
+            bool phong = false;
+            for (auto& line : h.lines_of("map_compute_board")) {
+                std::string name, tool;
+                line >> std::quoted(name) >> std::quoted(tool);
+                phong = phong || tool.find("phong") != std::string::npos;
+                if (raster.empty() && tool == "nodus.volunteer.work") raster = name;
+            }
+            if (phong && !raster.empty()) {
+                const std::string frames = "bytes 8 slots 2 type abstract-tensor dtype 16";
+                h.cable(at(s, publish_row, "transfer throws") + " > @" + raster + ".phong_raster:27", frames);
+                h.cable(at(s, publish_row, "light levels") + " > @" + raster + ".phong_raster:33", frames);
+            }
+        }
     }
 }
 

@@ -1,6 +1,7 @@
 // Light and Light Controls. Machine code: compiled with STUDIO_MACHINE_ROW, so no shell header opens here.
 #include "light_board.h"
 
+#include "pixel_canvas.h"
 #include "row_settings.h"
 #include "tool_api.h"
 #include "common/tensors/abstraction/tensor_abi.h"
@@ -10,7 +11,11 @@
 #include <cstring>
 #include <optional>
 #include <stdexcept>
+#include <iomanip>
+#include <sstream>
+#include <string>
 #include <string_view>
+#include <vector>
 
 namespace studio::machines {
 namespace {
@@ -35,7 +40,10 @@ enum class LightStage { in, out };
 class Light final : public ITool {
 public:
     explicit Light(LightStage stage) : stage_(stage) {}
-    ~Light() override { if (pending_) nodus_tensor_destroy(pending_); }
+    ~Light() override {
+        if (pending_) nodus_tensor_destroy(pending_);
+        if (profile_pending_) nodus_tensor_destroy(profile_pending_);
+    }
     const char* id_cstr() const noexcept override { return stage_ == LightStage::in ? "light_in" : "light_out"; }
     // Settings: the map seed, Ethernet address, stops, sources and source lists (magic 'LITE', version 1).
     bool serialize(OutputArchive& out) const override { return c_.serialize(out); }
@@ -51,13 +59,15 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return stage_ == LightStage::in ? 10 : 3; }
+    int32_t row_port_count() const override { return stage_ == LightStage::in ? 10 : 5; }
     ToolRowPort row_port(int32_t i) const override {
         if (stage_ == LightStage::out) {
             switch (i) {
             case 0: return {ToolPortKind::Return,1.f,.3f,"state",sizeof(LightState)};
             case 1: return {ToolPortKind::Return,1.f,.35f,"source mix",8};
-            default: return {ToolPortKind::Return,1.f,.4f,"lighting",8};
+            case 2: return {ToolPortKind::Return,1.f,.4f,"lighting",8};
+            case 3: return {ToolPortKind::Return,1.f,.45f,"sources",8};
+            default: return {ToolPortKind::Return,1.f,.5f,"profile frame",8};
             }
         }
         switch (i) {
@@ -192,6 +202,81 @@ private:
                     port.publish(port.host,2,&handle,sizeof(handle))) lighting_due_ = false;
                 else if (handle) nodus_tensor_destroy(handle);
             }
+            // The sources, once: the list the draw reads the mix against.
+            if (!sources_sent_ && !c_.sources.empty() && port.can_publish(port.host,3,1)) {
+                std::string text;
+                for (const auto& [profile,group] : c_.sources) {
+                    std::ostringstream line;
+                    line << std::quoted(profile) << ' ' << std::quoted(group) << '\n';
+                    text += line.str();
+                }
+                const std::uint64_t shape[]{text.size()};
+                auto handle = nodus_tensor_create(NODUS_DTYPE_U8,1,shape);
+                if (handle && nodus_tensor_write(handle,0,text.data(),std::int64_t(text.size())) == std::int64_t(text.size()) &&
+                    port.publish(port.host,3,&handle,sizeof(handle))) sources_sent_ = true;
+                else if (handle) nodus_tensor_destroy(handle);
+            }
+            // The Light profile display: drawn again when the selection or the mix changed, sent when its wire takes it.
+            if (c_.profile_width > 0 && c_.profile_height > 0 && !c_.sources.empty() && lit_state_.revision) {
+                std::vector<double> drawn(lit_mix_);
+                drawn.insert(drawn.end(),std::begin(lit_state_.selection),std::end(lit_state_.selection));
+                if (drawn != profile_drawn_) {
+                    profile_drawn_ = drawn;
+                    if (profile_pending_) nodus_tensor_destroy(profile_pending_);
+                    profile_pending_ = draw_profile();
+                }
+            }
+            if (profile_pending_ && port.can_publish(port.host,4,1) &&
+                port.publish(port.host,4,&profile_pending_,sizeof(profile_pending_))) profile_pending_ = 0;
+    }
+    // The display of the sources' mix (the old shell's update_light_profiles): the title, one line a profile or group with its
+    // priority, intensity bar and falloff, the selected line marked, seven lines at a time.
+    std::uint64_t draw_profile() const {
+        const auto* selection = lit_state_.selection;
+        const bool grouped = selection[1] != 0, priority = selection[2] != 0, all = selection[3] != 0;
+        const auto& list = c_.source_lists[grouped ? 1 : 0];
+        struct Row { std::string name; double intensity{1.}, priority{}, falloff{2.}; bool mixed{}, selected{}; };
+        std::vector<Row> rows;
+        for (std::size_t i = 0; i < list.size(); ++i) {
+            Row row{list[i],1.,0.,2.,false,!all && std::size_t(selection[0]) == i};
+            bool first = true;
+            for (std::size_t s = 0; s < c_.sources.size(); ++s) {
+                const auto& [profile,group] = c_.sources[s];
+                if ((grouped ? group : profile) != row.name || 3*s+2 >= lit_mix_.size()) continue;
+                const double v[3]{lit_mix_[3*s],lit_mix_[3*s+1],lit_mix_[3*s+2]};
+                if (first) { row.intensity = v[0]; row.priority = v[1]; row.falloff = v[2]; }
+                else if (v[0] != row.intensity || v[1] != row.priority || v[2] != row.falloff) row.mixed = true;
+                first = false;
+            }
+            rows.push_back(std::move(row));
+        }
+        constexpr PixelColor ink{235,242,224,255}, dim{143,192,167,255};
+        PixelCanvas canvas(c_.profile_width,c_.profile_height);
+        canvas.clear({19,35,31,255});
+        const std::string title = std::string(grouped ? "TRIANGLE GROUP" : "EMISSIVE PROFILE") + (all ? "   ALL" : "") +
+                                  (priority ? "   [PRIORITY]" : "   [INTENSITY]");
+        canvas.text(10,8,title,1.25f,ink);
+        canvas.text(10,32,"SOURCE                         PRI     INTENSITY     FALLOFF",1.f,dim);
+        const auto selected = std::find_if(rows.begin(),rows.end(),[](const auto& row) { return row.selected; });
+        const auto index = std::size_t(selected-rows.begin());
+        constexpr std::size_t visible = 7;
+        const auto first = rows.size() > visible && !all ? std::min(index > 3 ? index-3 : 0,rows.size()-visible) : 0;
+        for (auto i = first; i < std::min(first+visible,rows.size()); ++i) {
+            const auto& row = rows[i];
+            const auto y = 52.f+25.f*float(i-first);
+            if (row.selected || all) canvas.box(5,y-4,470,23,{35,69,54,255});
+            const auto name = row.name.size() > 27 ? "..."+row.name.substr(row.name.size()-24) : row.name;
+            canvas.text(10,y,name,1.f,ink);
+            if (row.mixed) { canvas.text(258,y,"mixed",1.f,dim); continue; }
+            canvas.text(258,y,std::to_string(int(row.priority)),1.f,ink);
+            canvas.text(324,y,std::to_string(int(std::lround(row.intensity*100)))+"%",1.f,ink);
+            canvas.box(314,y+12,89,3,{39,69,57,255});
+            canvas.box(314,y+12,float(row.intensity)*89.f/4.f,3,dim);
+            char falloff[12]{};
+            std::snprintf(falloff,sizeof(falloff),"%.1f",row.falloff);
+            canvas.text(432,y,falloff,1.f,ink);
+        }
+        return canvas.frame();
     }
     void start(const ToolTableObject& table) {
         constexpr LightKnobs defaults{1.1,1.,1.,1.,1.,.025,1.,1.};
@@ -297,7 +382,9 @@ private:
     std::uint64_t revision_{};
     bool started_{}, lighting_due_{};
     LightState lit_state_{};
-    std::vector<double> lit_mix_;
+    std::vector<double> lit_mix_, profile_drawn_;
+    std::uint64_t profile_pending_{};
+    bool sources_sent_{};
 };
 
 enum class PanelStage { in, out };

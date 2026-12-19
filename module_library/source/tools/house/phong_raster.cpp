@@ -618,6 +618,9 @@ struct StudioInputs {
     std::array<double,4> console_view{0.,0.,1.,1.};      // crop x y w h, as fractions of the monitor
     std::array<double,2> console_inset{1.,1.};
     std::array<double,2> player_pixel{};
+    std::map<std::string,double> light_levels;   // house power's level of each light group, scaling its gain
+    std::vector<std::pair<std::string,std::string>> light_sources;   // Light's own (profile, group) list, sorted
+    bool light_sources_given{};
 };
 // The screens' pictures a port can bring (the old frame textures); 8-bit RGBA, top row first.
 enum class Screen { projector, lab_tv, console_overlay, console_roster, blueprint, light_profile, hdr_linear, hdr_display, count };
@@ -1095,6 +1098,7 @@ public:
     StudioInputs& inputs() { return in_; }
     // Light's lighting record (a LightState, then the source mix), read against the (profile, group) sources of the lights.
     bool set_lighting(const std::vector<std::uint8_t>& record) {
+        if (in_.light_sources_given) sources_ = in_.light_sources;
         LightReading reading;
         reading.sources = &sources_;
         if (!reading.read(record)) return false;
@@ -1773,6 +1777,7 @@ private:
             const auto& light = i < fixed.size() ? fixed[i] : mesh[i-fixed.size()];
             auto mix = in_.lighting ? in_.lighting->value(light.profile,light.group) : LightReading::Value{};
             mix.intensity *= light.intensity_gain;
+            if (const auto level = in_.light_levels.find(light.group); level != in_.light_levels.end()) mix.intensity *= level->second;
             const auto& f = fields_[i];
             const auto power = wall_ && i == 1 && !project_wall ? 0.f : float(light.intensity);
             if (power > 0.f && mix.intensity > 0. && (light.color[0] != 0. || light.color[1] != 0. || light.color[2] != 0.)) ++active;
@@ -2570,13 +2575,13 @@ public:
     // 13 sky texture, 14 cloud texture, 15 sky state (the heavens' pins 'to Phong'), 16 projector frame, 17 Lab TV frame,
     // 18 console overlay, 19 console roster, 20 console view, 21 map player, 22 blueprint, 23 light profile, 24 linear
     // monitor, 25 HDR monitor, 26 key lamps, 27 transfer throws, 28 mesh updates, 29 curtain samples.
-    int32_t row_port_count() const override { return 30; }
+    int32_t row_port_count() const override { return 35; }
     ToolRowPort row_port(int32_t i) const override {
         static constexpr const char* names[]{"player video","studio video","map video","slime video"};
         static constexpr const char* tables[]{"pbr","phong","enamel","texstack","inventory materials"};
         static constexpr const char* extras[]{"sky texture","cloud texture","sky state","projector frame","lab tv frame",
             "console overlay","console roster","console view","map player","blueprint frame","light profile frame",
-            "linear monitor frame","hdr monitor frame","key lamps","transfer throws","mesh updates","curtain samples"};
+            "linear monitor frame","hdr monitor frame","key lamps","transfer throws","mesh updates","curtain samples","shadow caster masks","light influence mask","geometry group names","light levels","light sources"};
         const std::uint32_t frame = 8;   // one token: the frame tensor's handle
         if (i >= 0 && i < 4) return {ToolPortKind::Return,1.f,.1f+.15f*float(i),names[i],frame};
         if (i == 4) return {ToolPortKind::Return,1.f,.75f,"still preview",sizeof(std::uint64_t)+2*sizeof(double)};
@@ -2584,7 +2589,7 @@ public:
         if (i == 6) return {ToolPortKind::Argument,0.f,.14f,"scene",8};
         if (i == 7) return {ToolPortKind::Argument,0.f,.18f,"mesh",8};
         if (i >= 8 && i < 13) return {ToolPortKind::Argument,0.f,.22f+.04f*float(i-8),tables[i-8],8};
-        if (i >= 13 && i < 30) return {ToolPortKind::Argument,0.f,.42f+.033f*float(i-13),extras[i-13],8};
+        if (i >= 13 && i < 35) return {ToolPortKind::Argument,0.f,.42f+.033f*float(i-13),extras[i-13],8};
         return {};
     }
 
@@ -2711,6 +2716,26 @@ private:
             std::memcpy(update.data.data(),b.data()+16,update.data.size()*sizeof(float));
             mesh_updates_.push_back(std::move(update));
         });
+        drain(port,30,[&](std::uint64_t handle) { shadow_masks_ = any_bytes(handle); });
+        drain(port,31,[&](std::uint64_t handle) { influence_mask_ = any_bytes(handle); });
+        drain(port,32,[&](std::uint64_t handle) { group_names_ = any_bytes(handle); });
+        drain(port,33,[&](std::uint64_t handle) {
+            const auto b = any_bytes(handle);
+            std::istringstream lines(std::string(b.begin(),b.end()));
+            std::string group;
+            double level{};
+            while (lines >> std::quoted(group) >> level) light_levels_[group] = level;
+        });
+        drain(port,34,[&](std::uint64_t handle) {
+            const auto b = any_bytes(handle);
+            std::istringstream lines(std::string(b.begin(),b.end()));
+            std::string profile, group;
+            light_sources_.clear();
+            while (lines >> std::quoted(profile) >> std::quoted(group)) light_sources_.emplace_back(profile,group);
+            std::sort(light_sources_.begin(),light_sources_.end());
+            light_sources_.erase(std::unique(light_sources_.begin(),light_sources_.end()),light_sources_.end());
+            sources_fixed_ = true;
+        });
         drain(port,29,[&](std::uint64_t handle) {
             const auto b = any_bytes(handle);
             curtains_.resize(b.size()/sizeof(double));
@@ -2772,6 +2797,9 @@ private:
         std::copy_n(console_view_.begin(),4,in.console_view.begin());
         std::copy_n(console_view_.begin()+4,2,in.console_inset.begin());
         in.player_pixel = player_pixel_;
+        in.light_levels = light_levels_;
+        in.light_sources = light_sources_;
+        in.light_sources_given = sources_fixed_;
         if (const auto* held = input(a.state+phong_state_panel); held && held->size() == sizeof(PhongPanelState)) {
             PhongPanelState panel{};
             std::memcpy(&panel,held->data(),sizeof(panel));
@@ -3079,6 +3107,10 @@ private:
     std::map<std::string,int> supply_;
     std::vector<MeshUpdate> mesh_updates_;
     std::vector<double> curtains_;
+    std::vector<std::uint8_t> shadow_masks_, influence_mask_, group_names_;   // the camera board's filtered answers (ports 30..32), as the last sent
+    std::map<std::string,double> light_levels_;   // house power's branch level of each light group (port 33), scaling its gain
+    std::vector<std::pair<std::string,std::string>> light_sources_;
+    bool sources_fixed_{};   // Light's own source list (port 34) is held
     bool curtains_dirty_{};
     bool scene_dirty_{}, poses_dirty_{};
     std::uint64_t sequence_{};

@@ -232,6 +232,21 @@ Machine machine_from_canvas(HouseBuild& h, NodusHeadlessGraph* parent, const std
 
 std::string cable_text(int bytes, int slots) { return "bytes " + std::to_string(bytes) + " slots " + std::to_string(slots); }
 
+// The Phong raster row's board: the first GPU worker board, when the house has a Phong board ("" when it has none). The
+// pictures and records the offices' machines own go to its ports by cable (the raster row is in the compute rack).
+std::string raster_board_of(HouseBuild& h) {
+    std::string raster;
+    bool phong = false;
+    for (auto& line : h.lines_of("map_compute_board")) {
+        std::string name, tool;
+        line >> std::quoted(name) >> std::quoted(tool);
+        phong = phong || tool.find("phong") != std::string::npos;
+        if (raster.empty() && tool == "nodus.volunteer.work") raster = name;
+    }
+    return phong ? raster : std::string{};
+}
+const char* const kRasterContract = "bytes 8 slots 2 type abstract-tensor dtype 16";
+
 // ---------------------------------------------------------------------------------------------------------------------
 // The RestRoute service: a table of the routes' columns, the dispatcher over it, and a card table for each Ethernet card.
 void lay_rest(HouseBuild& h) {
@@ -674,6 +689,9 @@ void lay_hal(HouseBuild& h) {
     port_in(house, "hal_rx_supply", target, contact(receiver, 1), fifo(int(sizeof(studio::machines::HalSupply)), 2));
     port_out(house, "hal_status", sender, contact(frame_mux, 9), fifo(int(sizeof(studio::machines::HalStatus)), 4, 4));
     port_out(house, "hal_received", target, contact(receiver, 2), fifo(int(sizeof(studio::machines::HalPacket)), 4, 4));
+    // The panel's lamps are the Phong raster row's key lamps (its port 26).
+    if (const auto raster = raster_board_of(h); !raster.empty())
+        h.cable("@" + board + ".hal_mux:10 > @" + raster + ".phong_raster:26", kRasterContract);
     // The panel's DB25 lead to the NN receiver is the house's cable (map_cable).
     int holder = -1, row = -1;
     if (auto* parent = nodus_headless_canvas_parent(house, &holder, &row)) nodus_headless_row_canvas(parent, holder, row);

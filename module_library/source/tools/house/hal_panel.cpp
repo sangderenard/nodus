@@ -3,9 +3,13 @@
 #include "row_settings.h"
 
 #include "tool_api.h"
+#include "common/tensors/abstraction/tensor_abi.h"
 
 #include <algorithm>
 #include <cmath>
+#include <iomanip>
+#include <sstream>
+#include <string>
 #include <vector>
 
 namespace studio::machines {
@@ -37,8 +41,9 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 10; }
+    int32_t row_port_count() const override { return 11; }
     ToolRowPort row_port(int32_t pin) const override {
+        if (pin == 10) return {ToolPortKind::Return,10.f,.8f,"key lamps",8};
         if (pin == 0) return {ToolPortKind::Argument,0.f,.5f,"Keys",sizeof(std::int64_t)};
         if (pin <= 5) return {ToolPortKind::Argument,float(pin),.5f,source_names[pin-1],sizeof(HalSource)};
         if (pin == 6) return {ToolPortKind::Return,6.f,.5f,"DB25",sizeof(HalPacket)};
@@ -97,8 +102,40 @@ public:
         for (std::size_t i = 0; i < 5; ++i) status_.sequence[i] = latest_[i].sequence;
         if (!(status_ == sent_) && ports.can_publish(ports.host,9,1) &&
             ports.publish(ports.host,9,&status_,sizeof(status_))) sent_ = status_;
+        // The key lamps for the panel's indicators in the scene, as the Phong raster row reads them (its port 26).
+        if (const auto lamps = lamp_text(powered); lamps != lamps_sent_ && ports.can_publish(ports.host,10,1)) {
+            const std::uint64_t shape[1]{lamps.size()};
+            const auto tensor = nodus_tensor_create(NODUS_DTYPE_U8,1,shape);
+            if (tensor && nodus_tensor_write(tensor,0,lamps.data(),std::int64_t(lamps.size())) == std::int64_t(lamps.size()) &&
+                ports.publish(ports.host,10,&tensor,sizeof(tensor))) lamps_sent_ = lamps;
+            else if (tensor) nodus_tensor_destroy(tensor);
+        }
     }
 private:
+    // Lines of "key" active r g b for the seven keys: a key is active when it is selected (the mode key when NN is on) and the
+    // panel is powered; its colour is its lamp's pins, an HSL lamp's converted, black when the key has no lamp.
+    std::string lamp_text(bool powered) const {
+        static constexpr const char* keys[7]{"video","control","geometry","ethernet","fiber","clear","mode"};
+        std::ostringstream text;
+        text << std::setprecision(9);
+        for (int key = 0; key < 7; ++key) {
+            const bool active = powered && (key == 6 ? status_.enabled != 0 : std::ranges::find(order_,key) != order_.end());
+            std::array<double,3> rgb{};
+            const auto mode = lamps_[std::size_t(key)];
+            if (active && mode == 0) rgb = status_.pins[std::size_t(key)];
+            else if (active && mode == 1) {
+                const auto [h,s,l] = status_.pins[std::size_t(key)];
+                const auto component = [&](int n) {
+                    const double k = std::fmod(n+h/30.,12.);
+                    return l-s*std::min(l,1.-l)*std::clamp(std::min(k-3.,9.-k),-1.,1.);
+                };
+                rgb = {component(0),component(8),component(4)};
+            }
+            text << std::quoted(keys[key]) << ' ' << (active ? 1 : 0) << ' ' << rgb[0] << ' ' << rgb[1] << ' ' << rgb[2] << '\n';
+        }
+        return text.str();
+    }
+    std::string lamps_sent_;
     HalLampModes lamps_;
     HalSupply supply_{}, applied_{0,1,0,0};
     HalStatus status_{}, sent_{};

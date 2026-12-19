@@ -29,7 +29,7 @@ public:
         if (!house::open_settings(r, house::magic("HMAP"), 1) || !r(local)(capacity)(bytes).ok) return false;
         if (capacity == 0 || capacity > 4096 || bytes < 2 || bytes > 4096 || local < 0 || std::uint64_t(local) >= capacity) return false;
         local_ = local; capacity_ = std::size_t(capacity); identity_bytes_ = std::size_t(bytes);
-        state_.clear(); sent_.clear();
+        state_.clear(); sent_.clear(); console_sent_.clear();
         return true;
     }
     const char* name_cstr() const noexcept override { return "Map console controls"; }
@@ -37,13 +37,14 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return pins+4; }
+    int32_t row_port_count() const override { return pins+5; }
     ToolRowPort row_port(int32_t pin) const override {
         if (pin < pins) return {ToolPortKind::Argument,0.f,.5f,console_pins[pin],sizeof(std::int64_t)};
         if (pin == pins) return {ToolPortKind::Argument,0.f,.8f,"orders",sizeof(MapOrder)};
         if (pin == pins+1) return {ToolPortKind::Return,1.f,.8f,"state",sizeof(std::uint64_t)};
         if (pin == pins+2) return {ToolPortKind::Return,1.f,.9f,"resident place",sizeof(ResidentPlace)};
-        return {ToolPortKind::Argument,0.f,.9f,"resident moves",sizeof(MapOrder)};
+        if (pin == pins+3) return {ToolPortKind::Argument,0.f,.9f,"resident moves",sizeof(MapOrder)};
+        return {ToolPortKind::Return,1.f,.7f,"console state",sizeof(std::uint64_t)};
     }
     void execute_stack(ToolStackContext& context) override {
         context.succeeded = true;
@@ -255,6 +256,15 @@ private:
                 ports.publish(ports.host,pins+1,&signal,sizeof(signal))) sent_ = state_;
             else if (signal) nodus_tensor_destroy(signal);
         }
+        // The console display's own copy of the state (a handle goes to one consumer), when it changed.
+        if (state_ != console_sent_ && ports.can_publish(ports.host,pins+4,1)) {
+            const std::uint64_t shape = state_.size();
+            const auto signal = nodus_tensor_create(NODUS_DTYPE_F64,1,&shape);
+            const auto size = std::int64_t(state_.size()*sizeof(double));
+            if (signal && nodus_tensor_write(signal,0,state_.data(),size) == size &&
+                ports.publish(ports.host,pins+4,&signal,sizeof(signal))) console_sent_ = state_;
+            else if (signal) nodus_tensor_destroy(signal);
+        }
         ResidentPlace place{};
         if (const auto slot = slot_of(o,"Resident"); slot >= 0)
             place = {1.,double(flags[slot]),double(rooms[slot]),{feet[3*slot],feet[3*slot+1],feet[3*slot+2]},double(tag_)};
@@ -265,7 +275,7 @@ private:
     std::int64_t local_{0};
     std::size_t capacity_{8}, identity_bytes_{64};
     std::int64_t tag_{};
-    std::vector<double> state_, sent_;
+    std::vector<double> state_, sent_, console_sent_;
     ResidentPlace resident_sent_{-1.};
 };
 } // namespace

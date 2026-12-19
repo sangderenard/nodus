@@ -2,12 +2,15 @@
 // The House Map's register: the occupants (who, where, frozen, muted, banned), the map monitor's settings, the console
 // front panel and the crossing the map's compiled chip takes next. It keeps them in its own MapState table.
 //  pins [0, 12): the console's controls (int64 steps); 12: orders in (MapOrder); 13: state out (float64 tensor,
-//  layout below); 14: the Resident's place out (ResidentPlace, when it changes); 15: the Resident's moves in (MapOrder).
+//  layout below); 14: the Resident's place out (ResidentPlace, when it changes); 15: the Resident's moves in (MapOrder); 16: the console state out (a copy of 13's tensor, for the console display).
 #include "row_settings.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
 
 struct ITool;
 
@@ -60,4 +63,37 @@ struct HouseMapSettings {
     }
 };
 ITool* make_house_map();
+} // namespace studio::machines
+
+namespace studio::machines {
+// The map console's display: the console monitor's pictures and uniforms, drawn from the House Map's state.
+//  pin 0: the House Map's console state in (the F64 tensor of house_map.h's map_state layout);
+//  pin 1: the overlay out (a pixel frame, monitor width x height: the people over the map);
+//  pin 2: the roster out (a pixel frame, roster width x height; none when the monitor has no roster);
+//  pin 3: the console view out (F64[6]: crop x y w h as fractions of the monitor, then the inset x y);
+//  pin 4: the map player's pixel out (F64[2]: where the local player stands on the map image).
+// Each leaves when it changed; a token leaves once (the raster takes it). The row "map_console_display", made with no
+// arguments; its settings are the monitor (a MapConsoleSettings, the property file's monitor lines).
+struct MapConsoleSettings {
+    struct Level { double height{}, x{}, y{}, scale{}; std::array<double,4> tile{}; };
+    std::int32_t width{}, height{}, roster_width{}, roster_height{};   // roster 0: no roster (the map player's pixel is used)
+    std::int64_t local{};                                              // the local player's slot
+    std::vector<Level> levels;
+    std::vector<std::string> places;                                   // the map's places by index: the roster's room names
+    bool serialize(OutputArchive& out) const {
+        house::Writer w{out};
+        return house::open_settings(w, house::magic("HMCD"), 1) && w(width)(height)(roster_width)(roster_height)(local)(levels)(places).ok;
+    }
+    bool deserialize(InputArchive& in) {
+        house::Reader r{in};
+        MapConsoleSettings s;
+        if (!house::open_settings(r, house::magic("HMCD"), 1) || !r(s.width)(s.height)(s.roster_width)(s.roster_height)(s.local)(s.levels)(s.places).ok ||
+            s.width < 0 || s.height < 0 || s.width > 8192 || s.height > 8192 || s.roster_width < 0 || s.roster_height < 0 ||
+            s.roster_width > 8192 || s.roster_height > 8192)
+            return false;
+        *this = std::move(s);
+        return true;
+    }
+};
+ITool* make_map_console_display();
 } // namespace studio::machines

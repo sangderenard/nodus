@@ -405,6 +405,20 @@ void lay_walker(HouseBuild& h) {
 
     // The weather vane's heading, the pond ground's three wires, the heavens' sunlight to the house power.
     const std::string at = "@" + walk_board + ".walk_collide:";
+    // The curtains' pose track samples are the Phong raster row's port 29 (the row on the first GPU worker board).
+    if (!settings.world.curtains.empty()) {
+        std::string raster;
+        bool phong = false;
+        for (auto& line : h.lines_of("map_compute_board")) {
+            std::string name, tool;
+            line >> std::quoted(name) >> std::quoted(tool);
+            phong = phong || tool.find("phong") != std::string::npos;
+            if (raster.empty() && tool == "nodus.volunteer.work") raster = name;
+        }
+        if (phong && !raster.empty())
+            h.cable(at + std::to_string(Tool::samples_pin) + " > @" + raster + ".phong_raster:29",
+                    "bytes 8 slots 2 type abstract-tensor dtype 16");
+    }
     if (placed(h, "Heavens") >= 0)
         h.cable("@Heavens.heavens_ephemeris_out:2 > " + at + "9", "bytes 8 slots 2 keep 2");
     if (placed(h, "Pond ground") >= 0) {

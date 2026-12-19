@@ -47,27 +47,30 @@ struct LightConfig {
     std::int64_t scene_limits{1}, exposure_limits{1};   // how many stops each has
     std::vector<std::pair<std::string,std::string>> sources;   // (profile, group), sorted
     std::array<std::vector<std::string>,2> source_lists;       // profiles, groups
-    // The settings of "light_in" and "light_out" (magic 'LITE', version 1): the map seed, Ethernet address, stops, sources and
-    // source lists. One definition: the rows save and read through it, and the house build lays them with it.
+    std::int32_t profile_width{}, profile_height{};            // the Light profile display's picture (0: none drawn)
+    // The settings of "light_in" and "light_out" (magic 'LITE', version 2): the map seed, Ethernet address, stops, sources,
+    // source lists and the profile display's size. One definition: the rows save and read through it, and the house build
+    // lays them with it.
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        if (!house::open_settings(w,house::magic("LITE"),1) ||
+        if (!house::open_settings(w,house::magic("LITE"),2) ||
             !w(map_seed)(ethernet_address)(scene_limits)(exposure_limits)(std::uint64_t(sources.size())).ok)
             return false;
         for (const auto& source : sources) w(source.first)(source.second);
-        return w(source_lists[0])(source_lists[1]).ok;
+        return w(source_lists[0])(source_lists[1])(profile_width)(profile_height).ok;
     }
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
         LightConfig c;
         std::uint64_t count{};
-        if (!house::open_settings(r,house::magic("LITE"),1) ||
+        if (!house::open_settings(r,house::magic("LITE"),2) ||
             !r(c.map_seed)(c.ethernet_address)(c.scene_limits)(c.exposure_limits)(count).ok ||
             c.scene_limits < 1 || c.exposure_limits < 1 || count > 4096)
             return false;
         c.sources.resize(std::size_t(count));
         for (auto& source : c.sources) r(source.first)(source.second);
-        if (!r(c.source_lists[0])(c.source_lists[1]).ok) return false;
+        if (!r(c.source_lists[0])(c.source_lists[1])(c.profile_width)(c.profile_height).ok || c.profile_width < 0 ||
+            c.profile_height < 0 || c.profile_width > 8192 || c.profile_height > 8192) return false;
         if (!c.sources.empty() && (c.source_lists[0].empty() || c.source_lists[1].empty())) return false;
         *this = std::move(c);
         return true;
@@ -85,7 +88,10 @@ struct LightConfig {
 // light_in pins: 0 ray in, 1 ray work out (tensors), 2 route order out, 3 route reply in, 4 panel in (LightPanelOut),
 // 5 rate in (double), 6 hold in (uint8), 7 link in (uint8), 8 seed in (uint32), 9 limits in (LightLimitControl).
 // light_out pins: 0 state out (LightState), 1 source mix out (F64 [3*sources] tensor, when it changes),
-// 2 lighting out to the Phong board (U8 tensor: the LightState, then the source mix), when either changes.
+// 2 lighting out to the Phong board (U8 tensor: the LightState, then the source mix), when either changes,
+// 3 sources out (a U8 tensor of "profile" "group" lines, the sources in order: the list the Phong raster row reads the mix
+// against; sent once), 4 profile frame out (the Light profile display's picture, a pixel frame, drawn when the mix or the
+// selection changes; none when the display's size is 0).
 ITool* make_light_in();
 ITool* make_light_out();
 

@@ -5,6 +5,7 @@
 #include "row_settings.h"
 
 #include "tool_api.h"
+#include "common/tensors/abstraction/tensor_abi.h"
 
 #include <algorithm>
 #include <cmath>
@@ -605,7 +606,7 @@ public:
         return true;
     }
     int32_t row_port_count() const override {
-        return stage_ == PowerStage::in ? 5 : stage_ == PowerStage::publish ? 2 : 0;
+        return stage_ == PowerStage::in ? 5 : stage_ == PowerStage::publish ? 4 : 0;
     }
     ToolRowPort row_port(int32_t pin) const override {
         if (stage_ == PowerStage::in) switch (pin) {
@@ -615,6 +616,8 @@ public:
             case 3: return {ToolPortKind::Argument, 0.f, .8f, "generator reading", std::uint32_t(sizeof(GeneratorLinkReading))};
             default: return {ToolPortKind::Argument, 0.f, .95f, "sunlight", std::uint32_t(sizeof(double))};
         }
+        if (pin == 2) return {ToolPortKind::Return, 1.f, .8f, "transfer throws", 8};
+        if (pin == 3) return {ToolPortKind::Return, 1.f, .9f, "light levels", 8};
         return pin == 0 ? ToolRowPort{ToolPortKind::Return, 1.f, .33f, "service norton", std::uint32_t(sizeof(BoundaryNorton))}
                         : ToolRowPort{ToolPortKind::Return, 1.f, .67f, "generator request", std::uint32_t(sizeof(GeneratorLinkRequest))};
     }
@@ -1167,12 +1170,37 @@ private:
         if ((request.start != request_.start || request.demand_w != request_.demand_w) &&
             ports.can_publish(ports.host, 1, 1) && ports.publish(ports.host, 1, &request, sizeof(request)))
             request_ = request;
+        // The blades of the transfer switches (each feeder's source: -1 utility, 0 off, 1 backed) and the light level of each
+        // lamp group on a power branch (its volts of 120, clamped), as text tensors for the Phong raster row's ports 27 and 33.
+        std::ostringstream throws, levels;
+        throws << std::setprecision(9) << std::quoted("utility") << " -1\n";
+        if (m.feeders.empty()) throws << std::quoted("transfer") << " 1\n";
+        for (const auto& feeder : m.feeders) throws << std::quoted(feeder.id) << ' ' << int(feeder.source) << '\n';
+        if (f.s("power_started") != 0.)
+            for (const auto& [group, branch_id] : m.light_branches) {
+                const auto branch = std::ranges::find(m.branches, branch_id, &Model::Breaker::id);
+                if (branch != m.branches.end())
+                    levels << std::quoted(std::string(group)) << ' ' << std::clamp(branch->volts / 120., 0., 1.) << '\n';
+            }
+        const auto send_text = [&](int pin, const std::string& text, std::string& sent) {
+            if (text == sent || text.empty() || !ports.can_publish(ports.host, pin, 1)) return;
+            const std::uint64_t shape[1]{text.size()};
+            const auto tensor = nodus_tensor_create(NODUS_DTYPE_U8, 1, shape);
+            if (tensor && nodus_tensor_write(tensor, 0, text.data(), std::int64_t(text.size())) == std::int64_t(text.size()) &&
+                ports.publish(ports.host, pin, &tensor, sizeof(tensor)))
+                sent = text;
+            else if (tensor)
+                nodus_tensor_destroy(tensor);
+        };
+        send_text(2, throws.str(), throws_sent_);
+        send_text(3, levels.str(), levels_sent_);
         f.store();
     }
 
     PowerStage stage_;
     Model base_, m_;
     GeneratorLinkRequest request_{-1., -1.};
+    std::string throws_sent_, levels_sent_;
 };
 }  // namespace
 

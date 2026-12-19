@@ -29,7 +29,10 @@
 // [h,w,3], top row first); 20 console view (F64[6]: crop x y w h, inset x y, the shader's uniforms), 21 map player pixel (F64[2]);
 // 26 key lamps (text lines: "key" active r g b), 27 transfer throws (text lines: "panel" position), 28 mesh updates (u32 first,
 // u32 vertices, u64 revision, then six floats a vertex: the sheets, panel mounts and curtain frames), 29 curtain samples (F64 a
-// curtain: the sample of its pose track). The camera feeds read view slot feed+1 and draw at the request's size; video_width and
+// curtain: the sample of its pose track). Ports 30..32 are the camera board's filtered answers (shadow caster masks,
+// light influence mask, geometry group names: held as sent), 33 light levels (text lines: "group" level, house power's branch volts over
+// 120, scaling that group's Light gain), 34 light sources (text lines: "profile" "group", Light's own list; the scene's derived list is
+// used only until it arrives). The camera feeds read view slot feed+1 and draw at the request's size; video_width and
 // video_height are not used by them.
 // Settings (magic 'HPRR', version 2): the Phong addresses and glyphs (PhongSettings), the built-in room's geometry file
 // (float32 position + normal, six floats a vertex; empty: the row's built-in test room, drawn only when no scene is in), the
