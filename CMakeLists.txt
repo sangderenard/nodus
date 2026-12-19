@@ -730,6 +730,12 @@ target_include_directories(headless_run_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
 target_link_libraries(headless_run_test PRIVATE nodus_headless nodus_tensor_core)
 target_compile_features(headless_run_test PUBLIC cxx_std_20)
 
+# A table's state is its object, saved with the canvas: every field's values come back exactly.
+add_executable(table_object_save_test tests/table_object_save_test.cpp)
+target_include_directories(table_object_save_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(table_object_save_test PRIVATE nodus_headless nodus_tensor_core canvas_tables_static)
+target_compile_features(table_object_save_test PUBLIC cxx_std_20)
+
 # A canvas nested in a table row (module_library/source/tools/canvas_row.cpp): two canvases in one process, each on its
 # own scheduler, values carried through, and the row's canvas saved and restored with the canvas that holds it. Run it
 # with the canvas_row plugin's path.
@@ -867,6 +873,15 @@ target_include_directories(house_rows_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} $
 target_link_libraries(house_rows_test PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
 target_compile_features(house_rows_test PUBLIC cxx_std_20)
 target_compile_definitions(house_rows_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
+
+# The records cabinet (module_library/source/tools/house/records_cabinet.h): its rows on a headless graph, over generated
+# records: load, insert, every query, duplicate refusal, reload from the saved table.
+add_executable(records_cabinet_test tests/records_cabinet_test.cpp)
+target_include_directories(records_cabinet_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(records_cabinet_test PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
+target_compile_features(records_cabinet_test PUBLIC cxx_std_20)
+target_compile_definitions(records_cabinet_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
+add_test(NAME records_cabinet_test COMMAND records_cabinet_test ${CMAKE_BINARY_DIR}/records_cabinet_work)
 
 # A canvas save keeps identities, cable contracts and the wires between canvases, at every depth.
 add_executable(canvas_save_whole_test tests/canvas_save_whole_test.cpp)

@@ -26,7 +26,7 @@
 // Cables laid here: the walker's place (pin 12), door openings (13) and the hatch it is sent (11) with the pond ground
 // (pins 5, 6 and 12 of the ground), the heavens' heading (heavens_ephemeris_out pin 2) to the vane (pin 9), the
 // heavens' sunlight (heavens_ephemeris_out pin 1) to the house power (house_power_in pin 4), and each curtain's command
-// and answer cables between the walker (pins 22 + 2k, 23 + 2k) and its card's row ports "command" and "answer", the AI
+// and answer cables between the walker (pins 24 + 2k, 25 + 2k) and its card's row ports "command" and "answer", the AI
 // control's wires (ai_motion in, transmitter to receiver, ai_receivers_swapped to the receiver's pin 2, out to the
 // walker's pin 3). The cables that name the
 // walker's ports by name ("player control", "poses", the Resident's pins) are the house's (map_cable, build_offices).
@@ -38,6 +38,7 @@
 #include "cpu_fabric_dispatch_tool.h"
 #include "fabric_spring_card.h"
 
+#include "house/curtain_mesh.h"
 #include "house/signal_relays.h"
 #include "house/walk_collide.h"
 
@@ -125,6 +126,7 @@ struct Scene {
     std::vector<std::string> input_names, output_names;   // in the law's buffer order
     // The curtains' card sockets, per curtain; the curtain solver's product.
     std::vector<std::size_t> driven;
+    std::vector<std::size_t> curtain_first;   // each curtain's placement's first vertex (the instance line before it)
 };
 
 Scene read_scene(const HouseBuild& h) {
@@ -132,7 +134,7 @@ Scene read_scene(const HouseBuild& h) {
     auto& state = scene.settings.world;
     int track_rows = 0;
     double fov{};
-    std::size_t last_instance_count{};
+    std::size_t last_instance_count{}, last_instance_first{};
     bool camera = false;
     const auto vec = [](std::istream& row, Vec& v) { row >> v[0] >> v[1] >> v[2]; };
     const auto more = [](std::istream& row) { return bool(row >> std::ws) && !row.eof(); };
@@ -224,8 +226,10 @@ Scene read_scene(const HouseBuild& h) {
         else if (key == "instance") {
             std::size_t first{};
             row >> first >> last_instance_count;
+            last_instance_first = first;
         } else if (key == "curtain") {
             auto& motion = state.curtains.emplace_back();
+            scene.curtain_first.push_back(last_instance_first);
             std::string name;
             int sample{};
             row >> std::quoted(name) >> motion.fps >> motion.open_frame >> motion.close_frame >> sample;
@@ -407,17 +411,28 @@ void lay_walker(HouseBuild& h) {
     const std::string at = "@" + walk_board + ".walk_collide:";
     // The curtains' pose track samples are the Phong raster row's port 29 (the row on the first GPU worker board).
     if (!settings.world.curtains.empty()) {
-        std::string raster;
-        bool phong = false;
-        for (auto& line : h.lines_of("map_compute_board")) {
-            std::string name, tool;
-            line >> std::quoted(name) >> std::quoted(tool);
-            phong = phong || tool.find("phong") != std::string::npos;
-            if (raster.empty() && tool == "nodus.volunteer.work") raster = name;
-        }
-        if (phong && !raster.empty())
+        const std::string raster = h.raster_board();
+        if (!raster.empty())
             h.cable(at + std::to_string(Tool::samples_pin) + " > @" + raster + ".phong_raster:29",
                     "bytes 8 slots 2 type abstract-tensor dtype 16");
+    }
+    // A cloth curtain's mesh: the walker's cloth pin to the curtain mesh row, its updates to the raster's port 28.
+    if (!settings.driven.empty()) {
+        const std::string raster = h.raster_board();
+        if (!raster.empty()) {
+            studio::machines::CurtainMeshSettings mesh;
+            for (const auto i : settings.driven) {
+                const auto& motion = settings.world.curtains.at(i);
+                mesh.curtains.push_back({std::int32_t(i), std::uint32_t(scene.curtain_first.at(i)),
+                                         std::uint32_t(motion.faces.size() * 2), std::uint32_t(motion.nodes_per_leaf), motion.faces});
+            }
+            const int mesh_table = h.table(canvas, "Curtain mesh");
+            h.table_class(canvas, mesh_table, std::string("nodus.table-class.v1\nclass CurtainMesh\n") + kPowerBoardFields);
+            h.power_board(canvas, mesh_table, always_on(), {});
+            h.row(canvas, mesh_table, "curtain_mesh", saved(mesh));
+            h.cable(at + std::to_string(Tool::cloth_pin) + " > @Curtain mesh.curtain_mesh:0", "bytes 8 slots 4 type abstract-tensor dtype 16");
+            h.cable("@Curtain mesh.curtain_mesh:1 > @" + raster + ".phong_raster:28", "bytes 8 slots 4 type abstract-tensor dtype 16");
+        }
     }
     if (placed(h, "Heavens") >= 0)
         h.cable("@Heavens.heavens_ephemeris_out:2 > " + at + "9", "bytes 8 slots 2 keep 2");

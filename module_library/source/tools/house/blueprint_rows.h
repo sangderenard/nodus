@@ -19,7 +19,8 @@ struct BlueprintStatus {
 };
 // Transmitter pins: 0 fiber out (u8 tensors: 'M' manifest, 'G' mesh block, 'S' slide block), 1 presses in (int64:
 // 1, 2 channel; 3, 4 previous or next card; 5 publish a new revision; 6 wall), 2 status out (BlueprintStatus),
-// 3, 4, 5 the map's manifest text, mesh and projection slide in (u8 tensors, from file rows; the newest of each).
+// 3, 4, 5 the map's manifest text, mesh and projection slide in (u8 tensors, from file rows; the newest of each), 6 status out again
+// (BlueprintStatus, for the Blueprint's display row: house/blueprint_display.h).
 // The row "blueprint_publish", made with no arguments; its setting is its card count (a BlueprintPublishSettings).
 ITool* make_blueprint_publisher();
 // The transmitter's settings in its own format (magic 'HBPB', version 1): the number of reference cards.

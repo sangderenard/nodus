@@ -237,6 +237,9 @@ const char* board_pin_name(int kind, int32_t pin) {
         case 12: return "geometry_pose";
         case 17: return "status";
         case 18: return "frame_orders";
+        case 20: return "shadow_caster_masks";
+        case 21: return "light_influence_mask";
+        case 22: return "geometry_group_names";
         default: return nullptr;
         }
     case 3: switch (pin) {
@@ -287,7 +290,7 @@ public:
     ToolRowPort row_port(int32_t pin) const override {
         const bool input = is_input(pin);
         return {input ? ToolPortKind::Argument : ToolPortKind::Return, input ? 0.f : 1.f, .05f+.9f*float(pin)/float(pins_),
-                pin == pins_-1 ? "fault" : board_pin_name(kind_,pin) ? board_pin_name(kind_,pin) : "fiber",
+                pin == fault_pin() ? "fault" : board_pin_name(kind_,pin) ? board_pin_name(kind_,pin) : "fiber",
                 uint32_t(pin_bytes(pin))};
     }
     void execute_stack(ToolStackContext& context) override {
@@ -295,12 +298,12 @@ public:
         if (!context.row_ports) return;
         const auto& ports = *context.row_ports;
         if (!fault_.empty()) {
-            if (!fault_sent_ && ports.can_publish(ports.host,pins_-1,1)) {
+            if (!fault_sent_ && ports.can_publish(ports.host,fault_pin(),1)) {
                 const uint64_t shape[]{fault_.size()};
                 Tensor text;
                 text.id = nodus_tensor_create(NODUS_DTYPE_U8,1,shape);
                 if (text.id && nodus_tensor_write(text.id,0,fault_.data(),fault_.size()) == int64_t(fault_.size()) &&
-                    ports.publish(ports.host,pins_-1,&text.id,sizeof(text.id))) { text.id = 0; fault_sent_ = true; }
+                    ports.publish(ports.host,fault_pin(),&text.id,sizeof(text.id))) { text.id = 0; fault_sent_ = true; }
             }
             context.succeeded = false;
             return;
@@ -315,6 +318,8 @@ protected:
     virtual bool load(house::Reader&) { return true; }
     virtual bool is_input(int32_t pin) const = 0;
     virtual int32_t pin_bytes(int32_t) const { return 8; }
+    // The pin that carries the reason the board stopped: the last, unless a board names it.
+    virtual int32_t fault_pin() const { return pins_-1; }
     virtual void step(const ToolRowPortAccess& ports, const ToolTableObject* object) = 0;
     template<class T> static T* own_field(const ToolTableObject* object, const char* name, uint64_t want) {
         if (!object) return nullptr;
@@ -420,7 +425,7 @@ class Camera final : public Board {
 public:
     // Settings: its CameraRackSetup (instance count, group members and defaults, optics shape and profiles, head
     // placements, the sampled-visibility and Phong flags).
-    Camera() : Board(2,20) { apply(); }
+    Camera() : Board(2,23) { apply(); }
 private:
     house::Writer& save(house::Writer& w) const override {
         return s_.write(w);
@@ -431,8 +436,9 @@ private:
         std::vector<std::uint8_t> defaults;
         CameraRackSetup s;
         std::uint8_t sampled{}, phong{};
-        if (!r(instances)(members)(defaults)(s.optics_shape)(s.optics_profiles)(s.heads)(sampled)(phong).ok ||
+        if (!r(instances)(members)(defaults)(s.optics_shape)(s.optics_profiles)(s.heads)(sampled)(phong)(s.group_names).ok ||
             instances > (1u<<24)) return false;
+        if (!s.group_names.empty() && s.group_names.size() != defaults.size()) return false;
         for (const auto member : members) if (member >= defaults.size()) return false;
         if (!s.optics_profiles.empty()) {
             std::size_t rows = 1;
@@ -448,6 +454,7 @@ private:
         s.sampled_visibility = sampled != 0;
         s.has_phong = phong != 0;
         s_ = std::move(s);
+        names_sent_ = false;
         apply();
         return true;
     }
@@ -482,6 +489,8 @@ private:
     int32_t pin_bytes(int32_t pin) const override {
         return pin == 10 ? int32_t(sizeof(NodusShellDisplayInfo)) : pin == 18 ? int32_t(sizeof(FrameOrder)) : 8;
     }
+    // Pin 19 stays the fault pin; 20, 21 and 22 are the filtered answers for the Phong raster row.
+    int32_t fault_pin() const override { return 19; }
 
     bool guidance_connected() const {
         for (const auto link : {rack_link::geometry_bounds,rack_link::geometry_pose,rack_link::camera_view,
@@ -802,10 +811,22 @@ private:
         std::vector<double> masks;
         while (receive(ports,7,masks)) {
             if (masks.back() != double(shadow_serial_)) continue;
+            shadow_out_ = masks;   // the words, then the order's serial: the Phong raster row's answer (pin 20)
             masks.push_back(shadow_reply_packet);
             shadow_reply_ = std::move(masks);
         }
         if (!shadow_reply_.empty() && publish(ports,16,shadow_reply_)) shadow_reply_.clear();
+        if (!shadow_out_.empty() && publish(ports,20,shadow_out_)) shadow_out_.clear();
+        // The geometry groups' names, once: the Phong raster row maps the emissive importance's group numbers to its lights' groups.
+        if (!names_sent_ && !s_.group_names.empty() && ports.can_publish(ports.host,22,1)) {
+            std::string text;
+            for (const auto& name : s_.group_names) text += '"' + name + "\"\n";
+            const uint64_t shape[]{text.size()};
+            Tensor names;
+            names.id = nodus_tensor_create(NODUS_DTYPE_U8,1,shape);
+            if (names.id && nodus_tensor_write(names.id,0,text.data(),int64_t(text.size())) == int64_t(text.size()) &&
+                ports.publish(ports.host,22,&names.id,sizeof(names.id))) { names.id = 0; names_sent_ = true; }
+        }
         if (receive(ports, 2, backup_) && backup_.size() != instances_*5)
             throw std::runtime_error("Blueprint backup geometry differs from the loaded scene");
         // Every posted shot order gets its whole exposure schedule on this tick, issued again when the light plan
@@ -849,10 +870,12 @@ private:
             }
         }
         if (!light_reply_.empty() && publish(ports,16,light_reply_)) light_reply_.clear();
+        if (!light_out_.empty() && publish(ports,21,light_out_)) light_out_.clear();
         if (!receive(ports, 1, plan_frame_)) return;
         if (auto light=split_light_view(plan_frame_); !light.empty()) {
             if (light.size()<3) throw std::runtime_error("Invalid light influence response");
             light.back() = light_reply_packet;   // the mask, its serial, then the reply's tag
+            light_out_.assign(light.begin(),light.end()-1);   // the mask and its serial: the Phong raster row's answer (pin 21)
             light_reply_ = std::move(light);
         }
         if (plan_frame_.empty()) return;
@@ -936,7 +959,8 @@ private:
     std::vector<double> last_pose_, last_view_, pose_source_, view_source_, rendered_poses_source_;
     std::vector<double> plan_frame_, backup_, importance_phong_;
     std::deque<std::vector<double>> phong_views_, planned_views_;   // views planned, each feed's newest, for the wires
-    std::vector<double> shadow_request_, shadow_reply_, light_request_, light_reply_;
+    std::vector<double> shadow_request_, shadow_reply_, light_request_, light_reply_, shadow_out_, light_out_;
+    bool names_sent_{};
     std::vector<double> status_sent_;
     std::vector<Shot> shots_;
     CameraPlan plan_;

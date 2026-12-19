@@ -71,7 +71,8 @@ namespace studio::machines {
 //  pin 1: the overlay out (a pixel frame, monitor width x height: the people over the map);
 //  pin 2: the roster out (a pixel frame, roster width x height; none when the monitor has no roster);
 //  pin 3: the console view out (F64[6]: crop x y w h as fractions of the monitor, then the inset x y);
-//  pin 4: the map player's pixel out (F64[2]: where the local player stands on the map image).
+//  pin 4: the map player's pixel out (F64[2]: where the local player stands on the map image);
+//  pin 5: the seek knob's pose out (a set of one PoseChange, pose_change.h: the Phong raster row's port 38), when the knob is set.
 // Each leaves when it changed; a token leaves once (the raster takes it). The row "map_console_display", made with no
 // arguments; its settings are the monitor (a MapConsoleSettings, the property file's monitor lines).
 struct MapConsoleSettings {
@@ -80,14 +81,21 @@ struct MapConsoleSettings {
     std::int64_t local{};                                              // the local player's slot
     std::vector<Level> levels;
     std::vector<std::string> places;                                   // the map's places by index: the roster's room names
+    // The monitor's seek knob (the property's monitor_knob_pose, and the monitor's "seek" control and normal): the pose it
+    // turns (0: none), its centre and the axis it turns about. It turns seek x 15 degrees.
+    std::int32_t knob_pose{};
+    std::array<double,3> knob_center{}, knob_normal{0.,0.,1.};
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        return house::open_settings(w, house::magic("HMCD"), 1) && w(width)(height)(roster_width)(roster_height)(local)(levels)(places).ok;
+        return house::open_settings(w, house::magic("HMCD"), 2) &&
+               w(width)(height)(roster_width)(roster_height)(local)(levels)(places)(knob_pose)(knob_center)(knob_normal).ok;
     }
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
         MapConsoleSettings s;
-        if (!house::open_settings(r, house::magic("HMCD"), 1) || !r(s.width)(s.height)(s.roster_width)(s.roster_height)(s.local)(s.levels)(s.places).ok ||
+        if (!house::open_settings(r, house::magic("HMCD"), 2) ||
+            !r(s.width)(s.height)(s.roster_width)(s.roster_height)(s.local)(s.levels)(s.places)(s.knob_pose)(s.knob_center)(s.knob_normal).ok ||
+            s.knob_pose < 0 ||
             s.width < 0 || s.height < 0 || s.width > 8192 || s.height > 8192 || s.roster_width < 0 || s.roster_height < 0 ||
             s.roster_width > 8192 || s.roster_height > 8192)
             return false;

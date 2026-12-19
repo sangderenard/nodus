@@ -13,6 +13,8 @@
 #include <chrono>
 #include <ctime>
 #include <cstdlib>
+#include <atomic>
+#include <regex>
 #include <ctime>
 #include <filesystem>
 
@@ -29,6 +31,7 @@ namespace plugin_mgr_platform {
 inline void local_time(const std::time_t& t, std::tm& out) { localtime_s(&out, &t); }
 
 inline std::string shared_library_extension() { return ".dll"; }
+inline unsigned long process_id() { return GetCurrentProcessId(); }
 
 // If this process has nodus_tensor_core loaded, point `dir` at the folder it was loaded from (when that folder
 // also holds its import library).
@@ -44,9 +47,11 @@ inline void adopt_loaded_core_dir(std::filesystem::path& dir) {
 #else
 #include <dlfcn.h>
 #include <limits.h>
+#include <unistd.h>
 
 namespace plugin_mgr_platform {
 inline void local_time(const std::time_t& t, std::tm& out) { localtime_r(&t, &out); }
+inline unsigned long process_id() { return static_cast<unsigned long>(getpid()); }
 
 inline std::string shared_library_extension() {
 #if defined(__APPLE__)
@@ -234,7 +239,10 @@ int gp_plugin_build_module_and_load(const char* module_src,
         fs::path src = fs::path(module_src);
         if (!fs::exists(src)) return 0;
 
-        std::string ts = timestamp_string();
+        // A scratch folder of its own: two builds in one second (two processes, or two rows) never share one.
+        static std::atomic<unsigned> scratch_serial{0};
+        std::string ts = timestamp_string() + "_" + std::to_string(plugin_mgr_platform::process_id()) + "_" +
+                         std::to_string(scratch_serial.fetch_add(1));
         fs::path scratch = fs::temp_directory_path() / (std::string("nodus_mod_") + ts);
         fs::create_directories(scratch);
         fs::path builddir = scratch / "build";
@@ -328,6 +336,55 @@ int gp_plugin_build_module_and_load(const char* module_src,
         }
         cm << "set_target_properties(" << module_name << " PROPERTIES CXX_STANDARD 20)\n";
 
+        // A row is made once: its build is cached under the key of everything it is made from (its source, the
+        // build description, and the newest of the headers and libraries it can reach). A cached build is loaded as is.
+        const std::string description = cm.str();
+        const fs::path cache_dir = fs::temp_directory_path() / "nodus_row_cache";
+        fs::path cached;
+        {
+            std::error_code ec;
+            std::ifstream in(abs_src, std::ios::binary);
+            std::string text{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+            fs::file_time_type newest{};
+            auto consider = [&](const fs::path& p) {
+                std::error_code e;
+                const auto t = fs::last_write_time(p, e);
+                if (!e && t > newest) newest = t;
+            };
+            auto consider_tree = [&](const fs::path& root) {
+                std::error_code e;
+                if (!fs::is_directory(root, e)) return;
+                for (auto it = fs::recursive_directory_iterator(root, fs::directory_options::skip_permission_denied, e);
+                     !e && it != fs::recursive_directory_iterator(); it.increment(e)) {
+                    const auto ext = it->path().extension().string();
+                    if (ext == ".h" || ext == ".hpp" || ext == ".inl" || ext == ".cpp") consider(it->path());
+                }
+            };
+            consider_tree(abs_src.parent_path());
+            consider_tree(resolve_repo_root(abs_src) / "include");
+            static const std::regex quoted("\"([^\"]+\\.(lib|a|so|dylib))\"");
+            for (std::sregex_iterator m(description.begin(), description.end(), quoted), end; m != end; ++m)
+                consider(fs::path((*m)[1].str()));
+            const auto key = std::hash<std::string>{}(text + '\n' + description + '\n' +
+                                                      std::to_string(newest.time_since_epoch().count()));
+            char hex[32];
+            std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(key));
+            cached = cache_dir / (module_name + "-" + hex + plugin_mgr_platform::shared_library_extension());
+            if (fs::is_regular_file(cached, ec)) {
+                fs::remove_all(scratch, ec);
+                fs::create_directories(dest_dir ? fs::path(dest_dir) : fs::path("."));
+                fs::path destpath = fs::path(dest_dir ? dest_dir : ".") / (module_name + plugin_mgr_platform::shared_library_extension());
+                fs::copy_file(cached, destpath, fs::copy_options::overwrite_existing);
+                std::string id = g_plugin_loader.load_module(destpath.string(), host);
+                if (id.empty()) return 0;
+                (void)tool_registry_global().set_source_path(id, normalize_source_path_for_registry(abs_src_str));
+                int copy_len = static_cast<int>(std::min<size_t>(id.size(), static_cast<size_t>(out_id_capacity - 1)));
+                std::memcpy(out_id, id.c_str(), static_cast<size_t>(copy_len));
+                out_id[copy_len] = '\0';
+                return 1;
+            }
+        }
+
         fs::path cmake_file = scratch / "CMakeLists.txt";
         {
             std::ofstream ofs(cmake_file);
@@ -362,6 +419,13 @@ int gp_plugin_build_module_and_load(const char* module_src,
         // Preserve the built library filename (module_name includes the version tag from the generated source)
         fs::path destpath = fs::path(dest_dir ? dest_dir : ".") / built.filename();
         fs::copy_file(built, destpath, fs::copy_options::overwrite_existing);
+        {   // keep the build: the row is made once
+            std::error_code ec;
+            fs::create_directories(cache_dir, ec);
+            const fs::path partial = cached.string() + "." + ts;
+            if (fs::copy_file(built, partial, fs::copy_options::overwrite_existing, ec)) fs::rename(partial, cached, ec);
+            if (ec) fs::remove(partial, ec);
+        }
 
         std::string id = g_plugin_loader.load_module(destpath.string(), host);
         fs::remove_all(scratch);

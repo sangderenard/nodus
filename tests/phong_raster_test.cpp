@@ -106,6 +106,14 @@ int main(int argc, char** argv) {
             "hdr_monitor hdr 0 64 36 4 1 -3 1 0 0 0 1 0 0 0 1\n"
             "blueprint_screen 0 64 36 5 1 -3 1 0 0 0 1 0 0 0 1\n"
             "wall_projector 64 36 0 3 -5 0 1.5 -1 1.5 .85\n";
+        // The package may already declare the screens; a second declaration is refused, so only the missing ones are added.
+        for (const char* key : {"monitor ","monitor_roster ","light_profile_display ","lab_tv ","hdr_monitor linear ","hdr_monitor hdr ",
+                                "blueprint_screen ","wall_projector "}) {
+            if (scene.property.find(std::string("\n")+key) == std::string::npos && scene.property.rfind(key,0) != 0) continue;
+            const auto at = extended.property.rfind(std::string("\n")+key);
+            if (at == std::string::npos) continue;
+            extended.property.erase(at+1,extended.property.find('\n',at+1)-at);
+        }
         raster.load_studio(package.string(),extended);
         auto* studio = raster.studio();
         constexpr int w = 320, h = 180;

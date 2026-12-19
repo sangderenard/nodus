@@ -10,6 +10,7 @@
 // (the old boot's way); a machine another subsystem laid is found by its identity and used, never made twice.
 #include "house_build.h"
 
+#include "house/blueprint_display.h"
 #include "house/blueprint_rows.h"
 #include "house/field_init.h"
 #include "house/field_mail.h"
@@ -232,19 +233,6 @@ Machine machine_from_canvas(HouseBuild& h, NodusHeadlessGraph* parent, const std
 
 std::string cable_text(int bytes, int slots) { return "bytes " + std::to_string(bytes) + " slots " + std::to_string(slots); }
 
-// The Phong raster row's board: the first GPU worker board, when the house has a Phong board ("" when it has none). The
-// pictures and records the offices' machines own go to its ports by cable (the raster row is in the compute rack).
-std::string raster_board_of(HouseBuild& h) {
-    std::string raster;
-    bool phong = false;
-    for (auto& line : h.lines_of("map_compute_board")) {
-        std::string name, tool;
-        line >> std::quoted(name) >> std::quoted(tool);
-        phong = phong || tool.find("phong") != std::string::npos;
-        if (raster.empty() && tool == "nodus.volunteer.work") raster = name;
-    }
-    return phong ? raster : std::string{};
-}
 const char* const kRasterContract = "bytes 8 slots 2 type abstract-tensor dtype 16";
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -341,9 +329,19 @@ void lay_blueprint(HouseBuild& h) {
     word(lines[0], "Blueprint map");   // the map's identity: the manifest carries it, the Walk / Collide chip checks it
 
     std::int64_t cards = 0;
+    studio::machines::BlueprintDisplaySettings display;
     {
+        // The reference library: a card a line (title, identity, room, drawing, then its details, each quoted).
         std::istringstream library(read_bytes(h.packaged("blueprint-library/cards.txt")));
-        for (std::string line; std::getline(library, line);) if (line.find_first_not_of(" \t\r") != std::string::npos) ++cards;
+        for (std::string line; std::getline(library, line);) {
+            if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
+            ++cards;
+            std::istringstream fields(line);
+            auto& card = display.cards.emplace_back();
+            if (!(fields >> std::quoted(card.title) >> std::quoted(card.identity) >> std::quoted(card.room) >> std::quoted(card.drawing)))
+                throw std::runtime_error("Invalid Blueprint reference card");
+            for (std::string detail; fields >> std::quoted(detail);) card.details.push_back(detail);
+        }
         if (!cards) throw std::runtime_error("Empty Blueprint reference library");
     }
     const bool video = h.has("map_blueprint_video");
@@ -375,6 +373,51 @@ void lay_blueprint(HouseBuild& h) {
     // The panel's presses in and its status out. (The fiber to the receiver is the house's cable, map_cable.)
     port_in(desk.canvas, "blueprint_press", table, contact(tx, 1), fifo(8, 32));
     port_out(desk.canvas, "blueprint_status", table, contact(tx, 2), fifo(int(sizeof(studio::machines::BlueprintStatus)), 2, 2));
+
+    // The Blueprint's screen: its display row draws the slide (channel 0) or the selected reference card (channel 1) from the
+    // transmitter's status, on a table of its own with its own copy of the slide file; the picture is the Phong raster row's
+    // port 22. The screen's size is the property's blueprint_screen; the faceplate controls the card pages lay out are its
+    // face_control lines.
+    if (auto screen = h.lines_of("blueprint_screen"); !screen.empty()) {
+        int material{};
+        screen[0] >> material >> display.width >> display.height;
+        if (!screen[0] || display.width < 1 || display.height < 1) throw std::runtime_error("Invalid Blueprint screen");
+        display.folder = utf8(h.packaged("blueprint-library"));
+        for (auto& line : h.lines_of("face_control")) {
+            studio::machines::BlueprintControl control;
+            std::string identity, machine, action;
+            int drag{};
+            line >> std::quoted(control.owner) >> std::quoted(identity) >> std::quoted(control.label) >> std::quoted(machine) >>
+                std::quoted(action) >> drag;
+            std::array<double, 3>* vectors[]{&control.center, &control.right, &control.up};
+            for (auto* v : vectors) line >> (*v)[0] >> (*v)[1] >> (*v)[2];
+            std::array<double, 3> normal{};
+            line >> normal[0] >> normal[1] >> normal[2] >> control.half[0] >> control.half[1];
+            if (!line) throw std::runtime_error("Invalid faceplate control " + identity);
+            int rear{};
+            if (more(line)) {
+                line >> rear >> control.panel_center[0] >> control.panel_center[1] >> control.panel_center[2] >> control.panel_half[0] >>
+                    control.panel_half[1];
+                if (!line) throw std::runtime_error("Invalid faceplate control panel " + identity);
+            }
+            control.rear = std::uint8_t(rear != 0);
+            display.controls.push_back(std::move(control));
+        }
+        const std::string display_name = board + " display";
+        const int shown = h.table(desk.canvas, display_name);
+        h.table_class(desk.canvas, shown, classed("BlueprintDisplay"));
+        h.power_board(desk.canvas, shown, always_on(), {});
+        h.row(desk.canvas, shown, "blueprint_display", saved(display));
+        const int slide_files = h.table(desk.canvas, board + " display slide");
+        h.table_class(desk.canvas, slide_files, classed("BlueprintDisplaySlide"));
+        h.power_board(desk.canvas, slide_files, always_on(),
+                      {{"file_source", saved(FileSourceSettings{utf8(h.packaged("blueprint-projection.bmp"))})}});
+        const auto tensor_wire = "bytes 8 slots 2 type abstract-tensor dtype 16";
+        h.cable("@" + board + ".blueprint_publish:6 > @" + display_name + ".blueprint_display:0", "bytes " + std::to_string(sizeof(studio::machines::BlueprintStatus)) + " slots 2 keep 2");
+        h.cable("@" + board + " display slide.3:file > @" + display_name + ".blueprint_display:1", tensor_wire);
+        if (const auto raster = h.raster_board(); !raster.empty())
+            h.cable("@" + display_name + ".blueprint_display:2 > @" + raster + ".phong_raster:22", kRasterContract);
+    }
 
     // Walk / Collide's LC receiver, on the walker's machine, and the fiber's deliveries out to its view.
     auto machines = h.lines_of("map_machine");
@@ -690,7 +733,7 @@ void lay_hal(HouseBuild& h) {
     port_out(house, "hal_status", sender, contact(frame_mux, 9), fifo(int(sizeof(studio::machines::HalStatus)), 4, 4));
     port_out(house, "hal_received", target, contact(receiver, 2), fifo(int(sizeof(studio::machines::HalPacket)), 4, 4));
     // The panel's lamps are the Phong raster row's key lamps (its port 26).
-    if (const auto raster = raster_board_of(h); !raster.empty())
+    if (const auto raster = h.raster_board(); !raster.empty())
         h.cable("@" + board + ".hal_mux:10 > @" + raster + ".phong_raster:26", kRasterContract);
     // The panel's DB25 lead to the NN receiver is the house's cable (map_cable).
     int holder = -1, row = -1;

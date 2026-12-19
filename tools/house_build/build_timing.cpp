@@ -453,6 +453,28 @@ void lay_socketed_boards(HouseBuild& h) {
 }
 }  // namespace
 
+std::string timing_product(const HouseBuild& h) {
+    auto lines = h.lines_of("map_room_timing");
+    if (lines.empty()) return {};
+    auto& s = lines.front();
+    quoted(s); quoted(s); quoted(s);
+    return quoted(s);
+}
+std::string timed_class(const HouseBuild& h, const std::string& product, const std::string& class_text) {
+    return with_fields(class_text, read_design(h, product, "timing card").class_text, {"sample_present", "dt"});
+}
+void lay_timing_card(HouseBuild& h, NodusHeadlessGraph* canvas, int table, const std::string& product) {
+    const auto d = read_design(h, product, "timing card");
+    studio::machines::FieldValuesSettings values;
+    add_values(values, d);
+    if (!values.fields.empty()) h.row(canvas, table, "field_values", saved(values));
+    h.row(canvas, table, "board_timing_clock");
+    h.flow(canvas, table, "flow_if", "sample_present", 1);
+    h.row(canvas, table, "cpu_fabric_dispatch", law_bytes(d, d.stages.front()));
+    h.flow(canvas, table, "flow_end");
+    h.row(canvas, table, "board_timing_card", saved(studio::machines::BoardTimingCardSettings{"dt"}));
+}
+
 void build_timing(HouseBuild& h) {
     lay_room_timing(h);
     lay_desk_timing(h);

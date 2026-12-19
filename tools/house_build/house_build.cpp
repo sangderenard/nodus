@@ -140,10 +140,43 @@ int HouseBuild::power_board(NodusHeadlessGraph* canvas, int t, const Bytes& latc
     return flow(canvas, t, "flow_end") + 1;
 }
 
+namespace {
+// A cable end "<place>.<row>:<port>" names its row by index or '*'; the builder names it by its tool's id. This turns the
+// tool id into the row's index in the table at <place> (the first row of that tool), so the cable can be laid.
+std::string numbered_end(NodusHeadlessGraph* top, const std::map<std::string, std::string>& tool_ids, const std::string& end) {
+    const auto at = end.find('@');
+    const auto colon = end.rfind(':');
+    const auto dot = colon == std::string::npos ? std::string::npos : end.rfind('.', colon);
+    if (at == std::string::npos || dot == std::string::npos) return end;
+    const std::string row_text = end.substr(dot + 1, colon - dot - 1);
+    if (row_text.empty() || row_text == "*" || row_text == "stack" ||
+        row_text.find_first_not_of("0123456789") == std::string::npos)
+        return end;
+    NodusHeadlessGraph* canvas = nullptr;
+    const int table = nodus_headless_find_place(top, end.substr(at + 1, dot - at - 1).c_str(), &canvas);
+    if (table < 0 || !canvas) return end;
+    const int rows = nodus_headless_get_module_row_count(canvas, table);
+    for (int row = 0; row < rows; ++row) {
+        GP_CanvasModuleRowInfo info{};
+        char id[512]{};
+        // A row's id is its loaded tool's id; the builder names it by its catalogue name, which maps to that id.
+        const auto loaded = tool_ids.find(row_text);
+        if (nodus_headless_get_module_row(canvas, table, row, &info, id, sizeof(id)) &&
+            (row_text == id || (loaded != tool_ids.end() && loaded->second == id)))
+            return end.substr(0, dot + 1) + std::to_string(row) + end.substr(colon);
+    }
+    return end;
+}
+}  // namespace
+
 void HouseBuild::cable(const std::string& pair, const std::string& contract) {
     int kind = 0;
     char error[512] = {};
-    if (nodus_headless_lay_cable(top, pair.c_str(), contract.c_str(), &kind, error, sizeof(error)) < 0 && kind != 2)
+    std::string laid = pair;
+    const auto split = pair.find(" > ");
+    if (split != std::string::npos)
+        laid = numbered_end(top, tool_ids, pair.substr(0, split)) + " > " + numbered_end(top, tool_ids, pair.substr(split + 3));
+    if (nodus_headless_lay_cable(top, laid.c_str(), contract.c_str(), &kind, error, sizeof(error)) < 0 && kind != 2)
         throw std::runtime_error("Cannot lay the cable " + pair + ": " + error);
 }
 
@@ -202,6 +235,7 @@ int main(int argc, char** argv) {
         build_offices(h);
         build_objects(h);
         build_fabricators(h);
+        build_records(h);
         build_outdoors_cards(h);
         build_cables(h);
         if (!nodus_headless_save_file(h.top, argv[4])) throw std::runtime_error(std::string("Cannot save ") + argv[4]);

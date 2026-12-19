@@ -5,11 +5,26 @@
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <string_view>
 #include <utility>
 
 namespace studio::machines {
 namespace {
 constexpr double half_pi = 1.5707963267948966;
+constexpr double pi = 3.14159265358979323846;
+
+// The double in lane `lane` of a table field: a float64 field, or a byte field holding doubles (the motion card's `pos`
+// is uint8 x 40: five axes of eight bytes). Null when the field is neither or too short.
+double* lane_of(const ToolStackContext& context, const char* name, std::uint64_t lane) {
+    if (!context.object || !context.object->field) return nullptr;
+    std::uint64_t have{};
+    const char* storage{};
+    auto* data = context.object->field(context.object->host, name, &have, &storage);
+    if (!data || !storage) return nullptr;
+    const std::string_view kind(storage);
+    const std::uint64_t doubles = kind == "float64" ? have : kind == "uint8" ? have / 8 : 0;
+    return lane < doubles ? reinterpret_cast<double*>(static_cast<char*>(data) + lane * 8) : nullptr;
+}
 
 class BrakeWearRow final : public ITool {
 public:
@@ -35,6 +50,7 @@ public:
         }
         s_ = std::move(s);
         in_stroke_ = false;
+        have_written_ = false;
         peak_ = 0.;
         records_.clear();
         return true;
@@ -59,13 +75,25 @@ public:
             if (used == sizeof(sample) && std::isfinite(sample.seconds)) clock_ = sample.seconds;
         if (const auto* seconds = table_doubles(context, "clock_seconds"); seconds && std::isfinite(*seconds)) clock_ = *seconds;
 
-        if (const auto* pos = table_doubles(context, s_.pos_field.c_str(), s_.fold_lane + 1); pos && std::isfinite(pos[s_.fold_lane])) {
-            const double fold = std::fabs(pos[s_.fold_lane]);
-            if (!in_stroke_ && fold > s_.rise) { in_stroke_ = true; peak_ = fold; }
+        if (auto* pos = lane_of(context, s_.pos_field.c_str(), s_.fold_lane); pos && std::isfinite(*pos)) {
+            // The lane as the motion chip left it, unless it still holds what this row put there last turn (a card that is
+            // not moving does not rewrite its axes).
+            const bool ours = have_written_ && *pos == written_;
+            const double sign = (ours ? raw_ : *pos) < 0. ? -1. : 1.;
+            const double fold = std::fabs(ours ? raw_ : *pos);
+            raw_ = ours ? raw_ : *pos;
+            if (!in_stroke_ && fold > s_.rise) { in_stroke_ = true; peak_ = fold; shortfall_ = shortfall_rad(context); }
             else if (in_stroke_) {
                 peak_ = std::max(peak_, fold);
                 if (fold < s_.rise * .5) { stroke(context, peak_); in_stroke_ = false; peak_ = 0.; }
             }
+            // The delivered bend is the pose: a worn tool bends the part (and shows the beam) less than commanded, by the
+            // shortfall the tool carried into this stroke.
+            if (in_stroke_) {
+                written_ = sign * std::max(0., fold - shortfall_);
+                *pos = written_;
+                have_written_ = true;
+            } else have_written_ = false;
         }
         while (!records_.empty() && ports.can_publish(ports.host, 0, 1) && ports.publish(ports.host, 0, &records_.front(), sizeof(BendRecord)))
             records_.pop_front();
@@ -73,12 +101,18 @@ public:
     }
 
 private:
+    std::size_t tool_in_use(const ToolStackContext& context) const {
+        if (const auto* chosen = lane_of(context, s_.tool_field.c_str(), 0); chosen && std::isfinite(*chosen) && *chosen >= 0.)
+            return std::min<std::size_t>(std::size_t(*chosen), s_.tools.size() - 1);
+        return 0;
+    }
+    // The shortfall (radians) the tool in use carries into a stroke starting now.
+    double shortfall_rad(const ToolStackContext& context) const {
+        return s_.shortfall_deg_per_wear * s_.tools[tool_in_use(context)].wear * pi / 180.;
+    }
     void stroke(const ToolStackContext& context, double peak_rad) {
-        std::size_t tool = 0;
-        if (const auto* chosen = table_doubles(context, s_.tool_field.c_str()); chosen && std::isfinite(*chosen) && *chosen >= 0.)
-            tool = std::min<std::size_t>(std::size_t(*chosen), s_.tools.size() - 1);
-        auto& t = s_.tools[tool];
-        const double commanded = peak_rad * 180. / 3.14159265358979323846;
+        auto& t = s_.tools[tool_in_use(context)];
+        const double commanded = peak_rad * 180. / pi;
         // The tool as it was for this bend (a die wears under the bend it forms, and shortens the bend by what it had worn
         // before): the shortfall is of the wear the tool carried into the stroke.
         const double delivered = std::max(0., commanded - s_.shortfall_deg_per_wear * t.wear);
@@ -98,8 +132,8 @@ private:
 
     BrakeWearSettings s_;
     std::deque<BendRecord> records_;
-    bool in_stroke_{};
-    double peak_{}, clock_{};
+    bool in_stroke_{}, have_written_{};
+    double peak_{}, clock_{}, shortfall_{}, raw_{}, written_{};
 };
 } // namespace
 

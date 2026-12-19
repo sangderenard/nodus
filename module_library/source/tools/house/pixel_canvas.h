@@ -63,6 +63,26 @@ struct PixelCanvas {
             box(x+lo[0]*scale,y+lo[1]*scale,std::max(1.f,(hi[0]-lo[0])*scale),std::max(1.f,(hi[1]-lo[1])*scale),c);
         }
     }
+    // Another picture (8-bit RGBA, top row first) drawn into the box (x, y, w, h), resampled bilinearly (the old renderer's
+    // SDL_RenderTexture into a target rectangle). Its alpha is not blended: the picture's pixels replace the canvas's.
+    void picture(const std::uint8_t* source, int sw, int sh, float x, float y, float w, float h) {
+        if (!source || sw < 1 || sh < 1 || w <= 0.f || h <= 0.f) return;
+        const int x0 = std::max(0,int(std::floor(x))), y0 = std::max(0,int(std::floor(y)));
+        const int x1 = std::min(width,int(std::ceil(x+w))), y1 = std::min(height,int(std::ceil(y+h)));
+        for (int j = y0; j < y1; ++j)
+            for (int i = x0; i < x1; ++i) {
+                const float fx = std::clamp((float(i)+.5f-x)*float(sw)/w-.5f,0.f,float(sw-1));
+                const float fy = std::clamp((float(j)+.5f-y)*float(sh)/h-.5f,0.f,float(sh-1));
+                const int ax = int(fx), ay = int(fy), bx = std::min(sw-1,ax+1), by = std::min(sh-1,ay+1);
+                const float tx = fx-float(ax), ty = fy-float(ay);
+                const auto at = [&](int xx, int yy, int c) {
+                    return float(source[(std::size_t(yy)*std::size_t(sw)+std::size_t(xx))*4+std::size_t(c)]);
+                };
+                auto* out = &rgba[(std::size_t(j)*std::size_t(width)+std::size_t(i))*4];
+                for (int c = 0; c < 4; ++c)
+                    out[c] = std::uint8_t(std::lround((at(ax,ay,c)*(1-tx)+at(bx,ay,c)*tx)*(1-ty)+(at(ax,by,c)*(1-tx)+at(bx,by,c)*tx)*ty));
+            }
+    }
     // The picture as a pixel frame (0 when it cannot be made). The caller owns the handle.
     std::uint64_t frame() const {
         const std::uint64_t shape[3]{std::uint64_t(height),std::uint64_t(width),4};
@@ -76,4 +96,29 @@ struct PixelCanvas {
 private:
     void put(std::size_t at, PixelColor c) { rgba[at] = c.r; rgba[at+1] = c.g; rgba[at+2] = c.b; rgba[at+3] = c.a; }
 };
+// A 24- or 32-bit uncompressed BMP file's bytes as 8-bit RGBA, top row first. False when the file is not one.
+inline bool pixel_bmp(const std::vector<std::uint8_t>& file, std::vector<std::uint8_t>& rgba, int& width, int& height) {
+    if (file.size() < 54 || file[0] != 'B' || file[1] != 'M') return false;
+    const auto u32 = [&](std::size_t at) { std::uint32_t v; std::memcpy(&v,&file[at],4); return v; };
+    const auto offset = u32(10);
+    const auto w = std::int32_t(u32(18)), h = std::int32_t(u32(22));
+    const auto bits = int(file[28]) | int(file[29])<<8;
+    if (w < 1 || h == 0 || (bits != 24 && bits != 32) || (u32(30) != 0 && u32(30) != 3)) return false;
+    const int rows = h < 0 ? -h : h, bytes = bits/8;
+    const std::size_t pitch = (std::size_t(w)*std::size_t(bytes)+3)&~std::size_t(3);
+    if (offset+pitch*std::size_t(rows) > file.size()) return false;
+    width = w;
+    height = rows;
+    rgba.assign(std::size_t(w)*std::size_t(rows)*4,255);
+    for (int y = 0; y < rows; ++y) {
+        const int source = h > 0 ? rows-1-y : y;   // a positive height is stored bottom row first
+        for (int x = 0; x < w; ++x) {
+            const auto* p = &file[offset+std::size_t(source)*pitch+std::size_t(x)*std::size_t(bytes)];
+            auto* o = &rgba[(std::size_t(y)*std::size_t(w)+std::size_t(x))*4];
+            o[0] = p[2]; o[1] = p[1]; o[2] = p[0];
+            if (bits == 32) o[3] = p[3];
+        }
+    }
+    return true;
+}
 } // namespace studio::machines

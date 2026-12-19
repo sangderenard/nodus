@@ -627,15 +627,8 @@ void build_outdoors_cards(HouseBuild& h) {
     // The heavens' sky texture, cloud texture and sky state reach the Phong raster row on its ports 13, 14 and 15: the row sits on
     // the first GPU worker board (build_compute.cpp's raster board).
     {
-        std::string raster_board;
-        bool has_phong = false;
-        for (auto& line : h.lines_of("map_compute_board")) {
-            std::string name, tool;
-            line >> std::quoted(name) >> std::quoted(tool);
-            has_phong = has_phong || tool.find("phong") != std::string::npos;
-            if (raster_board.empty() && tool == "nodus.volunteer.work") raster_board = name;
-        }
-        if (has_phong && !raster_board.empty()) {
+        const std::string raster_board = h.raster_board();
+        if (!raster_board.empty()) {
             const std::string frames = "bytes 8 slots 2 type abstract-tensor dtype 16";
             const std::string raster = "@" + raster_board + ".phong_raster:";
             if (heavens.atmosphere >= 0) {

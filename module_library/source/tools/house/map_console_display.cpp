@@ -5,6 +5,7 @@
 #include "house_map.h"
 
 #include "pixel_canvas.h"
+#include "pose_change.h"
 #include "row_settings.h"
 #include "tool_api.h"
 
@@ -44,16 +45,17 @@ public:
         s_ = std::move(next);
         people_.clear();
         first_ = true;
+        knob_first_ = true;
         return true;
     }
     void initialize(const ToolInitContext&) override {}
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 5; }
+    int32_t row_port_count() const override { return 6; }
     ToolRowPort row_port(int32_t pin) const override {
-        static constexpr const char* names[]{"console state","overlay","roster","console view","map player"};
-        if (pin < 0 || pin > 4) return {};
+        static constexpr const char* names[]{"console state","overlay","roster","console view","map player","knob pose"};
+        if (pin < 0 || pin > 5) return {};
         return {pin ? ToolPortKind::Return : ToolPortKind::Argument,pin ? 1.f : 0.f,.15f+.17f*float(pin),names[pin],8};
     }
     void execute_stack(ToolStackContext& context) override {
@@ -70,7 +72,7 @@ public:
             first_ = false;
             if (!state_.empty()) draw();
         }
-        for (int pin = 0; pin < 4; ++pin)
+        for (int pin = 0; pin < 5; ++pin)
             if (pending_[std::size_t(pin)] && port.can_publish(port.host,pin+1,1) &&
                 port.publish(port.host,pin+1,&pending_[std::size_t(pin)],sizeof(std::uint64_t)))
                 pending_[std::size_t(pin)] = 0;
@@ -186,6 +188,13 @@ private:
             if (actor.selected) focus = actor.feet;
             actors.push_back(std::move(actor));
         }
+        // The seek knob turns seek x 15 degrees about the monitor's normal (the old resolved_poses' monitor knob).
+        if (s_.knob_pose > 0 && (std::int64_t(state_[m::seek]) != knob_seek_ || knob_first_)) {
+            knob_first_ = false;
+            knob_seek_ = std::int64_t(state_[m::seek]);
+            replace(4,pose_changes_tensor({PoseChange{std::uint32_t(s_.knob_pose),pose_replace,
+                pose_rigid(s_.knob_normal,double(knob_seek_)*std::numbers::pi/12,s_.knob_center,s_.knob_center)}}));
+        }
         // The shader's uniforms and the map player's pixel, when they changed.
         double crop[4]{}, inset[2]{};
         view(display,focus,crop,inset);
@@ -284,8 +293,9 @@ private:
     Display shown_{-2};
     std::array<double,6> view_{};
     Point player_{-1.,-1.};
-    std::array<std::uint64_t,4> pending_{};   // overlay, roster, view, player: waiting for their wires
-    bool first_{true}, first_view_{true};
+    std::array<std::uint64_t,5> pending_{};   // overlay, roster, view, player, knob: waiting for their wires
+    bool first_{true}, first_view_{true}, knob_first_{true};
+    std::int64_t knob_seek_{};
 };
 } // namespace
 ITool* make_map_console_display() { return new MapConsoleDisplay; }

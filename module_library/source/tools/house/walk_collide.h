@@ -213,7 +213,7 @@ public:
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
     static constexpr int32_t state_pin=14, edit_pin=15, player_pin=16, avatar_pin=17, resident_place_pin=18,
-                             resident_move_pin=19, ai_receipt_pin=20, poses_pin=21, samples_pin=22, first_drive=23;
+                             resident_move_pin=19, ai_receipt_pin=20, poses_pin=21, samples_pin=22, cloth_pin=23, first_drive=24;
     int32_t row_port_count() const override { return first_drive+2*int32_t(drives_.size()); }
     ToolRowPort row_port(int32_t pin) const override {
         if (pin>=first_drive) {
@@ -223,6 +223,7 @@ public:
         }
         if (pin==ai_receipt_pin) return {ToolPortKind::Return,1.f,.06f,"AI receipt",sizeof(Receipt)};
         if (pin==poses_pin) return {ToolPortKind::Return,1.f,.08f,"poses",sizeof(uint64_t)};
+        if (pin==cloth_pin) return {ToolPortKind::Return,1.f,.1f,"curtain cloth",sizeof(uint64_t)};
         if (pin==samples_pin) return {ToolPortKind::Return,1.f,.09f,"curtain samples",sizeof(uint64_t)};
         if (pin==resident_move_pin) return {ToolPortKind::Return,1.f,.05f,"Resident move",sizeof(studio::machines::MapOrder)};
         if (pin==resident_place_pin)
@@ -531,6 +532,17 @@ private:
                 else nodus_tensor_destroy(record);
             }
         }
+        // Each driven curtain's cloth as it moves, for the curtain mesh row: F64 [curtain, live revision, positions...].
+        cloth_mesh_sent_.resize(world.curtains.size(),~std::uint64_t{});
+        for (std::size_t i=0;i<world.curtains.size();++i) {
+            const auto& curtain=world.curtains[i];
+            if (curtain.positions.empty() || curtain.live_revision==cloth_mesh_sent_[i] || !ports.can_publish(ports.host,cloth_pin,1)) continue;
+            std::vector<double> record{double(i),double(curtain.live_revision)};
+            record.insert(record.end(),curtain.positions.begin(),curtain.positions.end());
+            auto tensor=walk_tensor(NODUS_DTYPE_F64,record);
+            if (ports.publish(ports.host,cloth_pin,&tensor,sizeof(tensor))) cloth_mesh_sent_[i]=curtain.live_revision;
+            else nodus_tensor_destroy(tensor);
+        }
         namespace w=studio::machines::walk_state;
         state_.assign(w::header,0.);
         for (int i=0;i<3;++i) state_[w::position+i]=world.position[i];
@@ -762,7 +774,7 @@ private:
     int passes_{};
     int avatar_pose_{};
     std::vector<double> state_, sent_;
-    std::vector<std::uint64_t> cloth_sent_;
+    std::vector<std::uint64_t> cloth_sent_, cloth_mesh_sent_;
     std::vector<CurtainDrive> drives_;
     studio::machines::WalkerPlace place_{std::nan(""),0.,0.,0.};
     std::vector<double> openings_;

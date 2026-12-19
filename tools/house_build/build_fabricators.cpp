@@ -17,8 +17,11 @@
 // edit pin (the new part in); the lanes are the register's `lanes`, in the order of the map_fabricator lines of the
 // fabricators that make anything (build_objects counts them the same way). Each marks on a table "<machine>/marks" with a
 // mark_decal row cabled from the output row's pin 4 (the decal pictures leave on its pins 1 and 2: the draw of the part takes
-// them); the brake holds brake_wear in its card's table instead. The output rows' clock pin is left unwired: a table with a
-// clock_seconds field (a timing card's) gives it directly, and the fabricators' tables have no timing card.
+// them); the brake holds brake_wear in its card's table instead (its bend records cabled to the output row's pin 6). The output rows' clock pin is left unwired: a table with a
+// clock_seconds field (a timing card's) gives it directly: each table of a fabricator's own (its output table, its jobs table)
+// carries the standard timing card of the room timing card's product (build_timing's lay_timing_card) after its power board, so
+// it holds the machine's game time; the card's clock pin is the House Clock's, cabled by the house and never here. A card's
+// table (sheet motion, panel order) is that card's own.
 // BIOS rows: none on the output table; the job table's is the field_values of its opening stock.
 #include "house_build.h"
 
@@ -274,6 +277,14 @@ void build_fabricators(HouseBuild& h) {
                     r.product = "engine/" + work.engine;
                     r.produces.clear();            // the engine is a unit now, not a piece in stock
                 }
+                // the station's declared time and raw stock (map_fabricator_recipe "<machine>" "<station>:<engine>" ...)
+                if (declared != declared_recipe.end() && declared->second.count(r.name)) {
+                    const auto& d = declared->second.at(r.name);
+                    r.seconds = d.seconds;
+                    r.cost_lane = d.cost_lane;
+                    r.requires_.insert(r.requires_.end(), d.requires_.begin(), d.requires_.end());
+                    r.produces.insert(r.produces.end(), d.produces.begin(), d.produces.end());
+                }
                 f.job.recipes.push_back(std::move(r));
             }
         for (auto& r : f.job.recipes) {
@@ -284,6 +295,12 @@ void build_fabricators(HouseBuild& h) {
         if (const auto stock = declared_stock.find(f.identity); stock != declared_stock.end())
             for (const auto& [lane, count] : stock->second) f.opening[lane_of(lane)] = count;
     }
+
+    // Each table of a fabricator's own carries the standard timing card (build_timing's), so it holds clock_seconds: the
+    // machine's game time. Its clock pin is the House Clock's to cable and is left unwired here.
+    const auto timing = timing_product(h);
+    const auto timed = [&](const std::string& class_text) { return timing.empty() ? class_text : timed_class(h, timing, class_text); };
+    const auto timed_rows = [&](NodusHeadlessGraph* canvas, int table) { if (!timing.empty()) lay_timing_card(h, canvas, table, timing); };
 
     // Lay each row that has something to issue: in its card's table, or on a table of its own.
     std::vector<std::size_t> lanes;   // fabricator index of each lane, in lane order
@@ -316,8 +333,9 @@ void build_fabricators(HouseBuild& h) {
             int holder = -1;
             canvas = f.jobs ? machine_canvas(h, f.identity, &parent, &holder) : h.house;
             table = h.table(canvas, f.identity + "/output");
-            h.table_class(canvas, table, "nodus.table-class.v1\nclass FabricatorOutput\n" + std::string(kPowerBoardFields));
+            h.table_class(canvas, table, timed("nodus.table-class.v1\nclass FabricatorOutput\n" + std::string(kPowerBoardFields)));
             h.power_board(canvas, table, latch_settings(3, 85., 60., 1), {});
+            timed_rows(canvas, table);
         }
         h.row(canvas, table, "fabricator_output", saved(f.settings));
     }
@@ -373,7 +391,13 @@ void build_fabricators(HouseBuild& h) {
         // Its mark: the decal row on a table of its own beside the output row (a wire has one writer and one reader), drawn in
         // the machine's marking. The brake does not mark: its table holds the stroke counter and tool wear instead.
         if (f.marking == kStrokeRecord) {
-            h.row(p.graph, p.table, "brake_wear", saved(studio::machines::BrakeWearSettings{}));
+            const auto wear = h.row(p.graph, p.table, "brake_wear", saved(studio::machines::BrakeWearSettings{}));
+            // Each bend's record (stroke number, tool, commanded and delivered angle) to the output row: the unit's order
+            // document names the strokes and the tool its bends were made with.
+            const auto bend = packets(int(sizeof(studio::machines::BendRecord)), 16);
+            if (nodus_headless_connect_across(p.graph, p.table, board_port(wear, 0), p.graph, p.table, board_port(p.row, 6),
+                                              (name + "_bends").c_str(), &bend, error, sizeof(error)) < 0)
+                throw std::runtime_error(f.identity + ": cannot cable its bend records: " + error);
         } else {
             const auto marks = h.table(p.graph, f.identity + "/marks");
             h.table_class(p.graph, marks, "nodus.table-class.v1\nclass FabricatorMarks\n" + std::string(kPowerBoardFields));
@@ -390,8 +414,8 @@ void build_fabricators(HouseBuild& h) {
         if (f.jobs) {
             const auto jobs = h.table(p.graph, f.identity + "/jobs");
             const auto lanes_n = std::max<std::size_t>(1, f.job.lanes.size());
-            h.table_class(p.graph, jobs, "nodus.table-class.v1\nclass FabricatorJobs\n" + std::string(kPowerBoardFields) +
-                                             "field stock float64 " + std::to_string(lanes_n) + "\n");
+            h.table_class(p.graph, jobs, timed("nodus.table-class.v1\nclass FabricatorJobs\n" + std::string(kPowerBoardFields) +
+                                               "field stock float64 " + std::to_string(lanes_n) + "\n"));
             std::vector<std::pair<std::string, Bytes>> bios;
             if (std::any_of(f.opening.begin(), f.opening.end(), [](double v) { return v != 0.; })) {
                 studio::machines::FieldValuesSettings start;
@@ -399,6 +423,7 @@ void build_fabricators(HouseBuild& h) {
                 bios.emplace_back("field_values", saved(start));
             }
             h.power_board(p.graph, jobs, latch_settings(3, 85., 60., 1), bios);
+            timed_rows(p.graph, jobs);
             const auto job = h.row(p.graph, jobs, "fabricator_job", saved(f.job));
             const auto done = packets(int(sizeof(studio::machines::FabricatorJobDone)), 16);
             if (nodus_headless_connect_across(p.graph, jobs, board_port(job, 1), p.graph, p.table, board_port(p.row, 0),

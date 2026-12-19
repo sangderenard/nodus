@@ -118,13 +118,14 @@ struct CameraRackSetup {
     std::vector<std::array<double,6>> heads;   // eye and forward of each placed head, in order
     bool sampled_visibility{};                 // the filter carries the sampled visibility chip
     bool has_phong{};
+    std::vector<std::string> group_names;      // each geometry group's identity, in group order (empty: none are published)
     // The settings of the row "rack_camera" (magic 'HRCM', version 1): this setup. One definition: the row saves and
     // reads through `write`, and the house build lays the row with `serialize`.
     house::Writer& write(house::Writer& w) const {
         std::vector<std::uint8_t> defaults(group_defaults.begin(),group_defaults.end());
         std::vector<std::uint64_t> members(group_members.begin(),group_members.end());
         return w(std::uint64_t(instances))(members)(defaults)(optics_shape)(optics_profiles)(heads)
-            (std::uint8_t(sampled_visibility))(std::uint8_t(has_phong));
+            (std::uint8_t(sampled_visibility))(std::uint8_t(has_phong))(group_names);
     }
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
@@ -172,7 +173,11 @@ ITool* make_rack_pose();
 // The row "rack_camera", made with no arguments. Settings: its CameraRackSetup.
 // Player Camera pins: 0 view out, 1 plan in, 2 backup in, 3 Phong view out, 4 head pose in, 5 groups out,
 // 6 shadow views out, 7 shadow masks in, 8 importance in, 9 Phong importance out, 10 display in (NodusShellDisplayInfo),
-// 11 walker in, 12 geometry pose out, 13 orders in, 14 status out, 15 planned view out, 16 replies out, 17 status out to the Phong board, 18 frame order out (FrameOrder), 19 fault out.
+// 11 walker in, 12 geometry pose out, 13 orders in, 14 status out, 15 planned view out, 16 replies out, 17 status out to the Phong board, 18 frame order out (FrameOrder), 19 fault out,
+// 20 shadow caster masks out (F64: each ordered view's words, stride (instances+31)/32, then the order's serial),
+// 21 light influence mask out (F64: a mask value per ordered light, then the order's serial), 22 geometry group names out (a U8
+// text tensor, one quoted identity a line, sent once). Pins 20 and 21 carry the answers pin 16's replies carry, without their tag,
+// for the Phong raster row; the orders they answer (camera_order::shadow, ::light) come in on pin 13.
 ITool* make_rack_camera();
 // The row "rack_filter", made with no arguments. Settings: the instance count and the Blueprint folder for the sampled
 // visibility chip (the table's Python row, house/rack_sampled_visibility.pyrow). Pin 16 "sample_mask" takes its mask.

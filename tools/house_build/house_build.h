@@ -80,6 +80,15 @@ inline constexpr char kPowerBoardFields[] = "field powered int64 1\nfield boot i
 // A power latch's settings: mode 0 auto, 1 push-on, 2 restore, 3 always-on; on and off volts; turns of good supply.
 Bytes latch_settings(std::uint32_t mode, double on_volts, double off_volts, std::uint32_t good_turns);
 
+// A table's own timing card, the standard card a socketed board has (build_timing.cpp): `timed_class` is the table's class
+// text with the card's fields and the step field "dt" added; `lay_timing_card` appends the card's rows to the table (after its
+// power board and BIOS): field_values | board_timing_clock | flow_if(sample_present) | the law | flow_end | board_timing_card.
+// The table then carries clock_seconds and the clock pin is the House Clock's to cable (never wired here). `timing_product`
+// is the packaged timing card of the house's map_room_timing line, "" when the house has none (a table is then not timed).
+std::string timing_product(const HouseBuild& h);
+std::string timed_class(const HouseBuild& h, const std::string& product, const std::string& class_text);
+void lay_timing_card(HouseBuild& h, NodusHeadlessGraph* canvas, int table, const std::string& product);
+
 // The subsystems, each laying what its declarations name (build_<subsystem>.cpp). Called in this order by main.
 void build_machines(HouseBuild&);       // map_machine / map_place / map_seed / map_read: the map and the House
 void build_compute(HouseBuild&);        // map_compute_*, map_resident_*, video matrix, displays, slime, phong
@@ -90,6 +99,7 @@ void build_walk(HouseBuild&);            // Walk / Collide, its vertical law, th
 void build_offices(HouseBuild&);        // blueprint, programmer, panel order, sheet motion, printers, REST, HAL, game I/O
 void build_objects(HouseBuild&);        // object classes and store, house map, inventory, occupants
 void build_fabricators(HouseBuild&);    // each fabricator's output row: finished jobs become units, cabled to the register and inventory
+void build_records(HouseBuild&);        // the records cabinet: units and stock filed in a database of catalogue rows; the register cabled to it
 void build_outdoors_cards(HouseBuild&);  // the cables to the outdoor machines' cabled card sockets, once all is laid
 void build_cables(HouseBuild&);         // every map_cable / map_edge line, after everything is laid
 

@@ -45,8 +45,9 @@ public:
         cards_ = cards;
         return true;
     }
-    int32_t row_port_count() const override { return 6; }
+    int32_t row_port_count() const override { return 7; }
     ToolRowPort row_port(int32_t pin) const override {
+        if (pin == 6) return {ToolPortKind::Return,1.f,.9f,"status for the display",sizeof(BlueprintStatus)};
         if (pin == 3) return {ToolPortKind::Argument,0.f,.2f,"manifest",8};
         if (pin == 4) return {ToolPortKind::Argument,0.f,.4f,"mesh",8};
         if (pin == 5) return {ToolPortKind::Argument,0.f,.6f,"slide",8};
@@ -89,6 +90,9 @@ public:
         take(5,slide_);
         if (!(status_ == sent_) && fiber.can_publish(fiber.host,2,1) &&
             fiber.publish(fiber.host,2,&status_,sizeof(status_))) sent_ = status_;
+        // A second copy of the status for the Blueprint's display row (a pin has one wire).
+        if (!(status_ == display_sent_) && fiber.can_publish(fiber.host,6,1) &&
+            fiber.publish(fiber.host,6,&status_,sizeof(status_))) display_sent_ = status_;
         // Send for as long as the fiber takes packets; a refused packet waits for the next run.
         while (!manifest_.empty() && fiber.can_publish(fiber.host,0,1)) {
             if (!pending_) {
@@ -119,7 +123,7 @@ private:
     }
     std::vector<std::uint8_t> manifest_, mesh_, slide_;
     std::int64_t cards_{}, published_{};
-    BlueprintStatus status_{}, sent_{-1};
+    BlueprintStatus status_{}, sent_{-1}, display_sent_{-1};
     std::size_t mesh_at_{}, slide_at_{};
     std::uint64_t pending_{};
 };

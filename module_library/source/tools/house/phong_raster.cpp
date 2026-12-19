@@ -2,6 +2,7 @@
 // Drawing code that used to run on the shell's OpenGL worker threads lives here; the shell keeps no part of it.
 #include "phong_raster.h"
 #include "phong_view_packet.h"
+#include "pose_change.h"
 #include "house/light_board.h"
 #include "house/heavens_ephemeris.h"
 #include "house/heavens_atmosphere.h"
@@ -28,6 +29,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <set>
 #include <fstream>
 #include <map>
 #include <numbers>
@@ -340,6 +342,8 @@ constexpr int fixed_shadow_size = 2048, mesh_shadow_size = 128, studio_light_slo
               light_profile_unit = 25, lab_tv_unit = 26, sky_unit = 27, sky_shadow_unit = 28, sky_shadow_size = 1024,
               cloud_unit = 29;
 constexpr double point_near = .02;
+// The Camera board's orders this row makes (camera_rack.h's camera_order::shadow and ::light).
+constexpr double camera_order_shadow = 13., camera_order_light = 14.;
 constexpr const char* shadow_fragment = "#version 430 core\nvoid main() {}";
 constexpr M4 identity_matrix{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
 constexpr int phong_sample_counts[]{0,2,4,8};   // the panel's AA positions
@@ -621,6 +625,13 @@ struct StudioInputs {
     std::map<std::string,double> light_levels;   // house power's level of each light group, scaling its gain
     std::vector<std::pair<std::string,std::string>> light_sources;   // Light's own (profile, group) list, sorted
     bool light_sources_given{};
+    // The Camera board's answers (ports 30..32): the caster masks (each ordered view's words, then the order's serial), the
+    // light influence mask (a value per ordered light, then its serial) and the geometry groups' identities, in group order.
+    std::vector<double> shadow_reply, light_reply;
+    std::vector<std::string> group_names;
+    // The orders the draw asks the Camera board for (camera orders 13 and 14: shadow and light), newest of each; the row sends
+    // them on port 35 and clears them.
+    std::vector<double> shadow_order, light_order;
 };
 // The screens' pictures a port can bring (the old frame textures); 8-bit RGBA, top row first.
 enum class Screen { projector, lab_tv, console_overlay, console_roster, blueprint, light_profile, hdr_linear, hdr_display, count };
@@ -912,6 +923,7 @@ public:
         gl_.GenBuffers(1,&visible_draws_);
         gl_.GenBuffers(1,&glass_draws_);
         gl_.GenBuffers(1,&pose_buffer_);
+        base_poses_ = scene_.poses;
         upload_poses_buffer(scene_.poses);
         texture(11,GL_TEXTURE_BUFFER);
         pose_texture_ = bound_;
@@ -1113,9 +1125,27 @@ public:
 
     // The walker's poses (the library's poses input: 16 floats each); fewer than the scene's keeps the scene's own.
     void set_poses(const float* data, std::size_t count) {
-        if (count < scene_.poses.size()) return;
+        if (count < base_poses_.size()) return;
         std::vector<std::array<float,16>> poses(count);
         std::memcpy(poses.data(),data,count*sizeof(poses[0]));
+        base_poses_ = std::move(poses);
+        refresh_poses();
+    }
+    // The pose extras one owner holds (ports 36..39): the old resolved_poses' parts hidden in a hand or off their seat, the tone
+    // generators' lit segments, the console's knob and the control panels' knobs, laid over the walker's poses in port order.
+    void set_pose_changes(std::size_t group, std::vector<PoseChange> changes) {
+        if (group >= pose_changes_.size() || changes == pose_changes_[group]) return;
+        pose_changes_[group] = std::move(changes);
+        refresh_poses();
+    }
+    void refresh_poses() {
+        auto poses = base_poses_;
+        for (const auto& group : pose_changes_)
+            for (const auto& change : group) {
+                if (change.pose >= poses.size()) continue;
+                auto& pose = poses[change.pose];
+                pose = change.mode == pose_multiply ? multiply(pose,change.matrix) : change.matrix;
+            }
         if (poses != scene_.poses) {
             scene_.poses = std::move(poses);
             upload_poses_buffer(scene_.poses);
@@ -1147,6 +1177,7 @@ public:
     // draws of the range take the new count. The same revision again is not uploaded twice.
     void update_mesh(unsigned first, unsigned vertices, std::uint64_t revision, const float* data) {
         if (revision == 0) return;
+        if (revision>>63) live_meshes_.insert(first);   // a live cloth (curtain_mesh): its pose track no longer moves the range
         auto& seen = mesh_revisions_[first];
         if (seen == revision) return;
         gl_.BindBuffer(GL_ARRAY_BUFFER,mesh_buffer_);
@@ -1164,6 +1195,7 @@ public:
     void set_curtain_samples(const double* samples, std::size_t count) {
         for (std::size_t i = 0; i < scene_.curtains.size() && i < count; ++i) {
             auto& track = scene_.curtains[i];
+            if (live_meshes_.contains(track.first)) continue;   // a live cloth holds this curtain's range
             const int sample = int(std::clamp(std::lround(samples[i]),0l,long(track.close_frame)));
             if (sample == track.sample && curtain_applied_) continue;
             track.sample = sample;
@@ -1395,6 +1427,7 @@ private:
         bool sun{}, wall{}, projector{};
         const std::vector<StudioLight>* lights{};
         std::vector<M4> views;
+        std::vector<std::uint32_t> masks;   // each view's casters, one bit a placement (empty: every opaque caster)
     };
     struct ScreenTexture { GLuint id{}; int unit{}, width{}, height{}; GLenum internal{}; bool live{}, uploaded{}; };
     struct Blade { std::string panel; std::size_t instance; float center; int last{}; };
@@ -1601,23 +1634,43 @@ private:
         const auto revision = lit ? lit->revision() : 0;
         const auto& candidates = scene_.lights.size() > limit && !scene_.grouped.empty() ? scene_.grouped : scene_.lights;
         const auto fixed = std::min(candidates.size(),std::size_t(wall_ ? 2 : 1));
-        // The Camera board's reach mask (which point lights can touch the view) is not on a port of this row: none.
+        // The Camera board's reach mask: which point lights can touch the view (asked on port 35, answered on port 31).
+        std::span<const double> influence;
+        if (candidates.size() > fixed) {
+            const auto points = std::span<const StudioLight>(candidates).subspan(fixed);
+            std::vector<LightReading::Value> mixes;
+            mixes.reserve(points.size());
+            for (const auto& source : points)
+                mixes.push_back(in_.lighting ? in_.lighting->value(source.profile,source.group) : LightReading::Value{});
+            influence = live_light_mask(points,mixes,view,.055,175.);
+        }
         auto importance = candidates.size() > limit && in_.importance ? *in_.importance : std::vector<std::size_t>{};
         const bool sun_power_changed = !preview_lights_.empty() && !candidates.empty() &&
                                        (preview_lights_.front().intensity != candidates.front().intensity ||
                                         preview_lights_.front().color != candidates.front().color);
         if (preview_mix_revision_ != revision || preview_light_limit_ != limit || preview_emissive_order_ != importance ||
-            sun_power_changed || preview_empty_) {
+            sun_power_changed || preview_empty_ || !std::ranges::equal(preview_influence_mask_,influence)) {
             preview_empty_ = false;
             preview_mix_revision_ = revision;
             preview_light_limit_ = limit;
             preview_emissive_order_ = std::move(importance);
+            preview_influence_mask_.assign(influence.begin(),influence.end());
             auto selected = candidates;
+            // A point light the Camera board says cannot touch the view is not drawn.
+            if (!influence.empty()) {
+                std::size_t index{};
+                selected.erase(std::remove_if(selected.begin()+std::ptrdiff_t(fixed),selected.end(),
+                    [&](const StudioLight&) { return influence[index++] == 0.; }),selected.end());
+            }
             const auto first_point = selected.begin()+std::ptrdiff_t(fixed);
             for (auto light = first_point; light != selected.end(); ++light)
                 light->priority = lit ? lit->value(light->profile,light->group).priority : 0.;
             // Importance orders the emissive groups; the group a light belongs to ranks by its place in that order.
             std::map<std::string_view,std::size_t> rank;
+            for (std::size_t i = 0; i < preview_emissive_order_.size(); ++i) {
+                const auto group = preview_emissive_order_[i];
+                if (group < in_.group_names.size()) rank.emplace(in_.group_names[group],i);
+            }
             const auto order = [&](std::string_view group) {
                 const auto match = rank.find(group);
                 return match == rank.end() ? rank.size() : match->second;
@@ -1645,7 +1698,71 @@ private:
             (!live_sources_valid_ || density_changed ||
              (live_dirty_ && now-live_shadow_dirty_ >= std::chrono::milliseconds(150))))
             append_point_shadow_views(frame.views,points);
+        frame.masks = shadow_masks(frame.views);
         return frame;
+    }
+    // The Camera board's light influence mask for the point lights and the view (the old ViewRack::live_light_mask): the order
+    // is posted when the lights or the view changed; the mask is the answer to the newest order that changed a light, once it
+    // is in and fits; until then, none (every light stays).
+    std::span<const double> live_light_mask(std::span<const StudioLight> sources, const std::vector<LightReading::Value>& mixes,
+                                            const PhongView& view, double near_plane, double far_plane) {
+        if (sources.empty() || sources.size() != mixes.size()) return {};
+        std::vector<double> key{view.eye[0],view.eye[1],view.eye[2],view.direction[0],view.direction[1],view.direction[2],view.fov,
+                                view.aspect,near_plane,far_plane};
+        key.reserve(key.size()+sources.size()*9);
+        for (std::size_t i = 0; i < sources.size(); ++i) {
+            const auto& light = sources[i];
+            key.insert(key.end(),{light.position[0],light.position[1],light.position[2],light.color[0],light.color[1],light.color[2],
+                                  light.intensity,light.intensity_gain*mixes[i].intensity,mixes[i].falloff});
+        }
+        if (key != light_key_) {
+            constexpr std::size_t header = 10;
+            const bool changed_emitters = light_key_.size() != key.size() ||
+                !std::equal(key.begin()+header,key.end(),light_key_.begin()+header);
+            light_key_ = std::move(key);
+            ++light_serial_;
+            if (changed_emitters) light_first_ = light_serial_;
+            in_.light_order.assign({camera_order_light,double(light_serial_)});
+            in_.light_order.insert(in_.light_order.end(),light_key_.begin(),light_key_.end());
+        }
+        // The reply: a value a light, then the serial of the order it answers.
+        if (!in_.light_reply.empty()) {
+            light_received_ = std::uint64_t(in_.light_reply.back());
+            light_mask_.assign(in_.light_reply.begin(),in_.light_reply.end()-1);
+            in_.light_reply.clear();
+        }
+        if (light_received_ < light_first_ || light_mask_.size() != sources.size()) return {};
+        return light_mask_;
+    }
+    // The Camera board's shadow caster masks for these views (the old ViewRack::shadow_casters): the order is posted once per
+    // set of views; until the reply for exactly these views is in, none (every opaque draw casts).
+    std::vector<std::uint32_t> shadow_masks(const std::vector<M4>& views) {
+        if (views.empty()) return {};
+        std::vector<double> key;
+        key.reserve(views.size()*16);
+        for (const auto& view : views) key.insert(key.end(),view.begin(),view.end());
+        if (key != shadow_key_ || shadow_groups_ != in_.camera.group_revision) {
+            shadow_key_ = std::move(key);
+            shadow_groups_ = in_.camera.group_revision;
+            in_.shadow_order.assign({camera_order_shadow,double(++shadow_serial_)});
+            in_.shadow_order.insert(in_.shadow_order.end(),shadow_key_.begin(),shadow_key_.end());
+        }
+        if (!in_.shadow_reply.empty()) {
+            shadow_received_ = std::uint64_t(in_.shadow_reply.back());
+            shadow_words_.assign(in_.shadow_reply.begin(),in_.shadow_reply.end()-1);
+            in_.shadow_reply.clear();
+        }
+        const auto stride = (scene_.placements.size()+31)/32;
+        if (shadow_received_ != shadow_serial_ || stride == 0 || shadow_words_.size() != views.size()*stride) return {};
+        std::vector<std::uint32_t> masks;
+        masks.reserve(shadow_words_.size());
+        for (const double word : shadow_words_) masks.push_back(static_cast<std::uint32_t>(word));
+        return masks;
+    }
+    std::span<const std::uint32_t> caster_mask(const std::vector<std::uint32_t>& masks, std::size_t view) const {
+        if (masks.empty()) return {};
+        const auto words = (scene_.placements.size()+31)/32;
+        return std::span<const std::uint32_t>(masks).subspan(view*words,words);
     }
     void update_live_shadows(const LiveShadows& frame, std::size_t first_view) {
         const auto& lights = *frame.lights;
@@ -1661,7 +1778,7 @@ private:
             }
             if (first_view < frame.views.size()) {
                 for (std::size_t i = first_view; i < frame.views.size(); ++i)
-                    shadow_pass(frame.views[i],int(i-first_view),live_shadow_texture_,mesh_shadow_size);
+                    shadow_pass(frame.views[i],int(i-first_view),caster_mask(frame.masks,i),live_shadow_texture_,mesh_shadow_size);
                 live_dirty_ = false;
             }
             gl_.UseProgram(phong_);
@@ -1682,11 +1799,27 @@ private:
         gl_.TexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
         gl_.TexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
     }
-    // One shadow view of the opaque draws (the old shadow_pass); every opaque caster, the Camera's filtered caster masks
-    // being a reply this row's ports do not carry.
-    void shadow_pass(const M4& matrix, int layer, GLuint texture = 0, int size = fixed_shadow_size) {
+    // One shadow view of the opaque draws (the old shadow_pass): every opaque caster, or those the Camera board's mask lets cast.
+    void shadow_pass(const M4& matrix, int layer, std::span<const std::uint32_t> casters = {}, GLuint texture = 0,
+                     int size = fixed_shadow_size) {
         gl_.BindVertexArray(vao_);
-        gl_.BindBuffer(GL_DRAW_INDIRECT_BUFFER,draws_);
+        GLsizei count = GLsizei(opaque_.size());
+        if (casters.empty()) gl_.BindBuffer(GL_DRAW_INDIRECT_BUFFER,draws_);
+        else {
+            // Only the placements the Camera board's mask lets cast, their draws joined where they run on.
+            caster_draws_.clear();
+            for (const auto& [command,source] : opaque_instances_) {
+                if (!(casters[source/32] & (std::uint32_t{1} << (source%32)))) continue;
+                if (!caster_draws_.empty() && caster_draws_.back().first == command.first &&
+                    caster_draws_.back().instance+caster_draws_.back().instances == command.instance)
+                    ++caster_draws_.back().instances;
+                else caster_draws_.push_back(command);
+            }
+            if (!shadow_draws_) gl_.GenBuffers(1,&shadow_draws_);
+            gl_.BindBuffer(GL_DRAW_INDIRECT_BUFFER,shadow_draws_);
+            gl_.BufferData(GL_DRAW_INDIRECT_BUFFER,GLsizeiptr(caster_draws_.size()*sizeof(Draw)),caster_draws_.data(),GL_STREAM_DRAW);
+            count = GLsizei(caster_draws_.size());
+        }
         gl_.BindFramebuffer(GL_FRAMEBUFFER,fbo_);
         gl_.FramebufferTextureLayer(GL_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,texture ? texture : shadow_texture_,0,layer);
         gl_.Viewport(0,0,size,size);
@@ -1698,7 +1831,7 @@ private:
         gl_.TexBuffer(GL_TEXTURE_BUFFER,GL_RGBA32F,pose_buffer_);
         gl_.Enable(GL_POLYGON_OFFSET_FILL);
         gl_.PolygonOffset(2.f,4.f);
-        if (!opaque_.empty()) gl_.MultiDrawArraysIndirect(GL_TRIANGLES,nullptr,GLsizei(opaque_.size()),0);
+        if (count) gl_.MultiDrawArraysIndirect(GL_TRIANGLES,nullptr,count,0);
         gl_.Disable(GL_POLYGON_OFFSET_FILL);
     }
     // The blades of the transfer switches and the key lamps' materials follow their cables' state (the old upload_poses).
@@ -1839,18 +1972,18 @@ private:
                 shadow_atlas(sky_shadow_,sky_shadow_unit,sky_shadow_size,1);
             }
             sky_matrix_ = orthographic_light(scene_.minimum,scene_.maximum,{0.,-1.,0.});
-            shadow_pass(sky_matrix_,0,sky_shadow_,sky_shadow_size);
+            shadow_pass(sky_matrix_,0,{},sky_shadow_,sky_shadow_size);
             sky_shadow_ready_ = true;
         }
         std::size_t first_view{};
         if (shadows.sun) {
-            shadow_pass(sun_,0);
+            shadow_pass(sun_,0,caster_mask(shadows.masks,first_view));
             wall_shadow_ready_ = false;
             ++first_view;
         }
         apply_effects();
         if (shadows.wall) {
-            shadow_pass(*wall_,1);
+            shadow_pass(*wall_,1,caster_mask(shadows.masks,first_view));
             wall_shadow_ready_ = true;
             ++first_view;
         }
@@ -2196,7 +2329,7 @@ void main() {
     std::vector<GLuint> textures_;
     std::vector<LightReading::Source> sources_, no_sources_;
     int last_feed_{-2};
-    std::vector<Draw> opaque_, alternate_opaque_, visible_;
+    std::vector<Draw> opaque_, alternate_opaque_, visible_, caster_draws_;
     std::vector<std::pair<Draw,std::size_t>> opaque_instances_, alternate_opaque_instances_;
     std::vector<std::pair<Draw,StudioPlacement>> glass_, alternate_glass_;
     std::vector<LightFields> fields_;
@@ -2212,8 +2345,13 @@ void main() {
     std::unique_ptr<CameraLensPass> lens_;
     std::unique_ptr<Prog> sky_program_;
     std::optional<LightSurface> light_surface_;
+    std::set<unsigned> live_meshes_;
+    std::vector<std::array<float,16>> base_poses_;   // the walker's poses (or the scene's own), before the pose extras
+    std::array<std::vector<PoseChange>,4> pose_changes_;
     std::vector<StudioLight> preview_lights_;
     std::vector<std::size_t> preview_emissive_order_;
+    std::vector<double> preview_influence_mask_, light_key_, light_mask_, shadow_key_, shadow_words_;
+    std::uint64_t light_serial_{}, light_first_{}, light_received_{}, shadow_serial_{}, shadow_received_{}, shadow_groups_{};
     std::uint64_t preview_mix_revision_{}, group_revision_{};
     std::size_t preview_light_limit_{};
     double filter_revision_{-1.}, sky_revision_{-1.}, cloud_revision_{-1.};
@@ -2575,7 +2713,7 @@ public:
     // 13 sky texture, 14 cloud texture, 15 sky state (the heavens' pins 'to Phong'), 16 projector frame, 17 Lab TV frame,
     // 18 console overlay, 19 console roster, 20 console view, 21 map player, 22 blueprint, 23 light profile, 24 linear
     // monitor, 25 HDR monitor, 26 key lamps, 27 transfer throws, 28 mesh updates, 29 curtain samples.
-    int32_t row_port_count() const override { return 35; }
+    int32_t row_port_count() const override { return 40; }
     ToolRowPort row_port(int32_t i) const override {
         static constexpr const char* names[]{"player video","studio video","map video","slime video"};
         static constexpr const char* tables[]{"pbr","phong","enamel","texstack","inventory materials"};
@@ -2590,6 +2728,11 @@ public:
         if (i == 7) return {ToolPortKind::Argument,0.f,.18f,"mesh",8};
         if (i >= 8 && i < 13) return {ToolPortKind::Argument,0.f,.22f+.04f*float(i-8),tables[i-8],8};
         if (i >= 13 && i < 35) return {ToolPortKind::Argument,0.f,.42f+.033f*float(i-13),extras[i-13],8};
+        if (i == 35) return {ToolPortKind::Return,1.f,.9f,"camera orders",8};
+        if (i >= 36 && i < 40) {
+            static constexpr const char* poses[]{"inventory part poses","tone glyph poses","monitor knob pose","light panel knob poses"};
+            return {ToolPortKind::Argument,0.f,.42f+.033f*float(i-13),poses[i-36],8};
+        }
         return {};
     }
 
@@ -2597,6 +2740,7 @@ public:
         context.succeeded = false;
         if (!context.stack.raw) return;
         take_inputs(context);
+        struct OrdersOut { PhongRasterRowImpl* self; ToolStackContext& context; ~OrdersOut() { self->send_orders(context); } } orders_out{this,context};
         nodus::tensors::AbstractTensorHandle input{};
         if (!raw_stack_pop_abstract_tensor(*context.stack.raw,input)) return;
         NodusTensorDesc desc{};
@@ -2716,9 +2860,22 @@ private:
             std::memcpy(update.data.data(),b.data()+16,update.data.size()*sizeof(float));
             mesh_updates_.push_back(std::move(update));
         });
-        drain(port,30,[&](std::uint64_t handle) { shadow_masks_ = any_bytes(handle); });
-        drain(port,31,[&](std::uint64_t handle) { influence_mask_ = any_bytes(handle); });
-        drain(port,32,[&](std::uint64_t handle) { group_names_ = any_bytes(handle); });
+        // The Camera board's answers (each the newest): F64 words or mask values then the order's serial, and the group names.
+        const auto doubles = [](std::uint64_t handle, std::vector<double>& into) {
+            const auto b = any_bytes(handle);
+            if (b.size() < sizeof(double) || b.size()%sizeof(double)) return;
+            into.resize(b.size()/sizeof(double));
+            std::memcpy(into.data(),b.data(),b.size());
+        };
+        drain(port,30,[&](std::uint64_t handle) { doubles(handle,shadow_reply_); });
+        drain(port,31,[&](std::uint64_t handle) { doubles(handle,light_reply_); });
+        drain(port,32,[&](std::uint64_t handle) {
+            const auto b = any_bytes(handle);
+            std::istringstream lines(std::string(b.begin(),b.end()));
+            group_names_.clear();
+            for (std::string name; lines >> std::quoted(name);) group_names_.push_back(name);
+            group_names_dirty_ = true;
+        });
         drain(port,33,[&](std::uint64_t handle) {
             const auto b = any_bytes(handle);
             std::istringstream lines(std::string(b.begin(),b.end()));
@@ -2736,12 +2893,38 @@ private:
             light_sources_.erase(std::unique(light_sources_.begin(),light_sources_.end()),light_sources_.end());
             sources_fixed_ = true;
         });
+        // The pose extras (ports 36..39): a set of PoseChange records each, the newest replacing the port's last.
+        for (int k = 0; k < 4; ++k)
+            drain(port,36+k,[&](std::uint64_t handle) {
+                const auto b = any_bytes(handle);
+                if (b.empty() || b.size()%sizeof(PoseChange)) return;
+                std::vector<PoseChange> changes(b.size()/sizeof(PoseChange));
+                std::memcpy(changes.data(),b.data(),b.size());
+                pose_changes_[std::size_t(k)] = std::move(changes);
+                pose_changes_dirty_[std::size_t(k)] = true;
+            });
         drain(port,29,[&](std::uint64_t handle) {
             const auto b = any_bytes(handle);
             curtains_.resize(b.size()/sizeof(double));
             if (!curtains_.empty()) std::memcpy(curtains_.data(),b.data(),curtains_.size()*sizeof(double));
             curtains_dirty_ = true;
         });
+    }
+    // The orders the draw asked the Camera board for (shadow casters, light influence), newest of each, on port 35. Nothing
+    // waits on the answer: it arrives on ports 30 and 31 on later turns, and until it does the draw keeps every caster and light.
+    void send_orders(ToolStackContext& context) {
+        const auto* port = context.row_ports;
+        if (!port || !port->can_publish || !port->publish || !raster_.studio()) return;
+        auto& in = raster_.studio()->inputs();
+        for (auto* order : {&in.shadow_order,&in.light_order}) {
+            if (order->empty() || !port->can_publish(port->host,35,1)) continue;
+            const std::uint64_t shape[1]{order->size()};
+            const auto tensor = nodus_tensor_create(NODUS_DTYPE_F64,1,shape);
+            const auto size = std::int64_t(order->size()*sizeof(double));
+            if (tensor && nodus_tensor_write(tensor,0,order->data(),size) == size && port->publish(port->host,35,&tensor,sizeof(tensor)))
+                order->clear();
+            else if (tensor) nodus_tensor_destroy(tensor);
+        }
     }
     template<class F> static void drain(const ToolRowPortAccess* port, int index, F&& take) {
         std::size_t bytes{};
@@ -2838,6 +3021,17 @@ private:
             studio.set_screen(Screen(k),picture.rgba.data(),picture.width,picture.height);
             picture.dirty = false;
         }
+        for (std::size_t k = 0; k < pose_changes_.size(); ++k)
+            if (pose_changes_dirty_[k]) {
+                studio.set_pose_changes(k,pose_changes_[k]);
+                pose_changes_dirty_[k] = false;
+            }
+        if (!shadow_reply_.empty()) in.shadow_reply = std::move(shadow_reply_);
+        if (!light_reply_.empty()) in.light_reply = std::move(light_reply_);
+        shadow_reply_.clear();
+        light_reply_.clear();
+        if (group_names_dirty_) in.group_names = group_names_;
+        group_names_dirty_ = false;
         for (const auto& update : mesh_updates_) studio.update_mesh(update.first,update.vertices,update.revision,update.data.data());
         mesh_updates_.clear();
         if (curtains_dirty_ && !curtains_.empty()) studio.set_curtain_samples(curtains_.data(),curtains_.size());
@@ -2860,6 +3054,7 @@ private:
             poses_dirty_ = true;
             for (auto& picture : pictures_) picture.dirty = !picture.rgba.empty();
             curtains_dirty_ = true;
+            for (std::size_t k = 0; k < pose_changes_.size(); ++k) pose_changes_dirty_[k] = !pose_changes_[k].empty();
         }
         if (poses_dirty_ && raster_.studio()) {
             const auto found = inputs_.find(s_.phong.addresses.state+phong_state_poses);
@@ -3107,7 +3302,11 @@ private:
     std::map<std::string,int> supply_;
     std::vector<MeshUpdate> mesh_updates_;
     std::vector<double> curtains_;
-    std::vector<std::uint8_t> shadow_masks_, influence_mask_, group_names_;   // the camera board's filtered answers (ports 30..32), as the last sent
+    std::vector<double> shadow_reply_, light_reply_;   // the camera board's filtered answers (ports 30, 31), until the draw reads them
+    std::vector<std::string> group_names_;             // the geometry groups' identities (port 32)
+    bool group_names_dirty_{};
+    std::array<std::vector<PoseChange>,4> pose_changes_;   // each pose-extras port's newest set, until the draw takes it
+    std::array<bool,4> pose_changes_dirty_{};
     std::map<std::string,double> light_levels_;   // house power's branch level of each light group (port 33), scaling its gain
     std::vector<std::pair<std::string,std::string>> light_sources_;
     bool sources_fixed_{};   // Light's own source list (port 34) is held

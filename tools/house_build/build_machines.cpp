@@ -83,7 +83,8 @@ void build_machines(HouseBuild& h) {
     // The MapState table: the compiler's class, after the power board's fields.
     const auto table = h.table(canvas, chip);
     {
-        const auto text = read_text(h.packaged(schema));
+        auto text = read_text(h.packaged(schema));
+        std::erase(text, '\r');  // the package writes text files with Windows line ends
         std::istringstream in(text);
         std::string header, name, rest;
         std::getline(in, header);

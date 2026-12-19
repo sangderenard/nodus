@@ -71,7 +71,7 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 6; }
+    int32_t row_port_count() const override { return 7; }
     ToolRowPort row_port(int32_t pin) const override {
         switch (pin) {
         case 0: return {ToolPortKind::Argument, 0.f, .15f, "jobs done", sizeof(FabricatorJobDone)};
@@ -79,7 +79,8 @@ public:
         case 2: return {ToolPortKind::Argument, 0.f, .4f, "unit receipts", sizeof(UnitReceipt)};
         case 3: return {ToolPortKind::Return, 1.f, .4f, "inventory edits", sizeof(InventoryEdit)};
         case 4: return {ToolPortKind::Return, 1.f, .65f, "marks", sizeof(FabricatorMark)};
-        default: return {ToolPortKind::Argument, 0.f, .85f, "clock", sizeof(ClockSample)};
+        case 5: return {ToolPortKind::Argument, 0.f, .85f, "clock", sizeof(ClockSample)};
+        default: return {ToolPortKind::Argument, 0.f, .95f, "bend records", sizeof(BendRecord)};
         }
     }
     void execute_stack(ToolStackContext& context) override {
@@ -92,6 +93,15 @@ public:
         for (ClockSample sample{}; ports.consume(ports.host, 5, &sample, sizeof(sample), &used);)
             if (used == sizeof(sample) && std::isfinite(sample.seconds)) clock_ = sample.seconds;
         if (const auto* seconds = table_doubles(context, s_.clock_field.c_str()); seconds && std::isfinite(*seconds)) clock_ = *seconds;
+
+        // The brake's bends since the last finished job.
+        for (BendRecord bend{}; ports.consume(ports.host, 6, &bend, sizeof(bend), &used);)
+            if (used == sizeof(bend)) {
+                if (!bends_) first_stroke_ = bend.stroke;
+                last_stroke_ = bend.stroke;
+                bend_tool_ = field(bend.tool);
+                ++bends_;
+            }
 
         // Finished jobs the machine's own table counts: a counted lane rising.
         for (std::size_t w = 0; w < s_.watches.size(); ++w) {
@@ -172,6 +182,7 @@ private:
         seen_.assign(s_.watches.size(), 0.);
         seeded_.assign(s_.watches.size(), 0);
         jobs_.clear();
+        bends_ = 0;
         inflight_.clear();
         edits_.clear();
         marks_.clear();
@@ -179,7 +190,14 @@ private:
     void enqueue(const std::string& product, const std::string& model, const std::string& lot, const std::string& order,
                  std::uint64_t pieces) {
         const auto batch = ++batches_;
-        for (std::uint64_t i = 0; i < pieces; ++i) jobs_.push_back({product, model, lot, order, batch});
+        auto document = order;
+        if (document.empty() && bends_) {
+            document = "stroke-" + std::to_string(first_stroke_) + (last_stroke_ > first_stroke_ ? "-" + std::to_string(last_stroke_) : std::string()) +
+                       ":" + bend_tool_;
+            document.resize(std::min(document.size(), sizeof(UnitOrder::order) - 1));
+            bends_ = 0;
+        }
+        for (std::uint64_t i = 0; i < pieces; ++i) jobs_.push_back({product, model, lot, document, batch});
     }
     const FabricatorProduct* find(const std::string& key) const {
         const auto at = std::find_if(s_.products.begin(), s_.products.end(), [&](const auto& p) { return p.key == key; });
@@ -216,6 +234,8 @@ private:
     std::deque<InventoryEdit> edits_;
     std::deque<FabricatorMark> marks_;
     std::uint64_t batches_{}, tickets_{}, refused_{}, dropped_{};
+    std::uint64_t bends_{}, first_stroke_{}, last_stroke_{};   // the bend records since the last finished job
+    std::string bend_tool_;
     double clock_{};
 };
 } // namespace

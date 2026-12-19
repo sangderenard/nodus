@@ -5,6 +5,10 @@
 // A stroke is one fold of the brake's fold axis: the lane `fold_lane` of the table's float64 field `pos_field` (the motion
 // card's axis positions) rising past `rise` (radians) and returning below half of it; its peak is the commanded bend. The
 // tool in use is the table's float64 field `tool_field` (the index in the tool list; 0 when the table has none).
+// `pos_field` is a float64 field, or a byte field holding doubles (the motion card's `pos`, five axes of eight bytes).
+// The pose follows the delivered bend: during a stroke the row writes the fold lane back as the commanded fold less the
+// shortfall the tool carried into the stroke (a worn die bends, and shows its beam, less); whatever reads the card's pose
+// reads the delivered angle. The commanded peak is still the one measured (from the chip's own value, not the row's).
 // The declared law (settings, per tool): each stroke wears the tool by `wear_per_stroke` times the commanded bend as a fraction
 // of a right angle; the delivered bend falls short of the commanded by `shortfall_deg_per_wear` degrees for each unit of wear
 // the tool has (a worn die bends less). The record carries the brake's stroke number (house-wide, from 1), the tool's name,

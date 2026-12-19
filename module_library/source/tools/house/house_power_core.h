@@ -291,5 +291,9 @@ enum class PowerStage {
     rack_in, rack_out, close, meter_out, probe_in, publish
 };
 // The row "house_power_<stage>" (house_power_in, house_power_detect_out, ...), made with no arguments.
+// The publish row's pins (all returns): 0 the service Norton (BoundaryNorton), 1 the generator card's request
+// (GeneratorLinkRequest), 2 the transfer switches' blades (text lines: "feeder" source, -1 utility, 0 off, 1 backed), 3 each lamp
+// group's light level (text lines: "group" level, its branch volts over 120, clamped 0..1). Pins 2 and 3 are U8 text tensors,
+// sent when their text changes: the Phong raster row's ports 27 and 33.
 ITool* make_house_power(PowerStage stage);
 }

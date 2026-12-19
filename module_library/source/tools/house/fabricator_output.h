@@ -5,20 +5,24 @@
 //  pin 0 jobs done in (FabricatorJobDone: a job the machine finished that the table does not itself count),
 //  1 unit orders out (UnitOrder, to the register's lane for this machine), 2 unit receipts in (UnitReceipt, from the
 //  same lane), 3 inventory edits out (InventoryEdit, an append whose text is "<revision>\t<unit code>"),
-//  4 marks out (FabricatorMark: what the machine marks on the part and the code it marks), 5 clock in (ClockSample).
+//  4 marks out (FabricatorMark: what the machine marks on the part and the code it marks), 5 clock in (ClockSample),
+//  6 bend records in (BendRecord, the brake's brake_wear row): the strokes and tool a job's bends were made with.
 // A finished job is a rise in a counted lane of the machine's own table (the cards' `completed` lanes): the settings
 // name the field, the lane and the product that job makes. Where the machine's table has no such count, the machine's
 // job row puts its finished jobs on pin 0.
 // The unit: make, model, version and lot are the product's (the lot the stock the job drew on, unless the job names one),
 // batch = this machine's job counter (a job making several pieces gives them one batch), made = the machine's clock
 // (the table's `clock_seconds` field when it has one, else the last reading on pin 5), made_by = the machine's identity,
-// order = the job's order document (else "job-<batch>"; a brake's bend names its stroke by its job counter).
+// order = the job's order document (else "job-<batch>"). A job that finishes after bend records came in on pin 6 names them
+// in its order document, "stroke-<first>-<last>:<tool>" (one stroke: "stroke-<n>:<tool>", the tool of the last stroke), and the
+// records are then spent; a job the job row gives its own order document keeps that.
 // Marking is how the machine puts the code on the part in its industry's way (the setting `marking`); this row says what
 // is marked and the unit code to mark, and does not draw it (the mark_decal row, cabled from pin 4, does).
 // A counted lane may be float64, int32 or int64 (the fabricator server's `completed` is an int32).
 // The row "fabricator_output", made with no arguments; its settings (magic 'FOUT', version 1) are in
 // FabricatorOutputSettings.
 #include "board_timing_card.h"
+#include "brake_wear.h"
 #include "inventory.h"
 #include "row_settings.h"
 #include "unit_register.h"

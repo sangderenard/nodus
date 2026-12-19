@@ -28,6 +28,7 @@
 #include <atomic>
 #include <cstdlib>
 #include "thread_manager.h"
+#include "table_object.h"
 #include "graph_runtime.h"
 #include <cstring>
 #include <cctype>
@@ -941,6 +942,7 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
     struct EdgeDelay { GP_CanvasEdgeDesc desc; int32_t frames; };
     std::vector<EdgeDelay> trailer_delays;                         // EDGE_DELAY a_module a_contact b_module b_contact frames
     std::map<int32_t, std::string> trailer_classes;               // MODULE_CLASS / MODULE_CLASS_FIELD, per module
+    std::map<int32_t, std::vector<std::pair<std::string, std::string>>> trailer_object_fields;  // MODULE_OBJECT_FIELD: name, hex
     std::vector<nodus::contracts::CanvasContractPorts::Record> trailer_contract_ports;
     std::vector<std::pair<int32_t, std::string>> trailer_identities;   // MODULE_IDENTITY module identity
     struct EdgeContract { GP_CanvasEdgeDesc desc; std::string text; };
@@ -1077,6 +1079,14 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
                 }
                 if (tag == "MODULE_CLASS") trailer_classes[module + base] = "nodus.table-class.v1\nclass" + rest + "\n";
                 else trailer_classes[module + base] += "field" + rest + "\n";
+            } else if (tag == "MODULE_OBJECT_FIELD") {
+                int32_t module = -1;
+                std::string name, hex;
+                if (!(ss >> module >> std::quoted(name) >> hex) || module < 0 || hex.size() % 2) {
+                    std::fprintf(stderr, "nodus_headless_load_file: malformed record: %s\n", line.c_str());
+                    return 0;
+                }
+                trailer_object_fields[module + base].emplace_back(std::move(name), std::move(hex));
             }
         }
     }
@@ -1099,6 +1109,19 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
             return 0;
         }
     }
+    // The table objects' values: a table's state is its object, saved with the canvas.
+    for (const auto& [module, fields] : trailer_object_fields)
+        for (const auto& [name, hex] : fields) {
+            uint64_t count = 0;
+            const char* storage = nullptr;
+            auto* data = static_cast<uint8_t*>(nodus_headless_module_object_field(g, module, name.c_str(), &count, &storage));
+            const uint64_t bytes = storage ? count * nodus::table_storage_itemsize(storage) : 0;
+            if (!data || bytes * 2 != hex.size()) {
+                std::fprintf(stderr, "nodus_headless_load_file: cannot restore MODULE_OBJECT_FIELD %d %s\n", module, name.c_str());
+                return 0;
+            }
+            for (uint64_t b = 0; b < bytes; ++b) data[b] = static_cast<uint8_t>(std::stoul(hex.substr(2 * b, 2), nullptr, 16));
+        }
     for (const auto& ei : trailer_empty_inputs) {
         if (!nodus_headless_set_module_empty_input(g, ei.first, ei.second)) {
             std::fprintf(stderr, "nodus_headless_load_file: cannot restore MODULE_EMPTY_INPUT %d\n", ei.first);
@@ -1324,6 +1347,23 @@ extern "C" int32_t nodus_headless_save_file(NodusHeadlessGraph* g, const char* p
             while (std::getline(lines, line)) {
                 if (line.rfind("class ", 0) == 0) trailer << "MODULE_CLASS " << module << " " << line.substr(6) << "\n";
                 else if (line.rfind("field ", 0) == 0) trailer << "MODULE_CLASS_FIELD " << module << " " << line.substr(6) << "\n";
+            }
+            // The object's values: every field that is not all zero (an object is zeroed when it is made).
+            nodus::TableClass cls;
+            std::string error;
+            if (nodus::parse_table_class(std::string(text.c_str()), &cls, &error)) {
+                static const char digits[] = "0123456789abcdef";
+                for (const auto& field : cls.fields) {
+                    uint64_t count = 0;
+                    const char* storage = nullptr;
+                    const auto* data = static_cast<const uint8_t*>(
+                        nodus_headless_module_object_field(g, module, field.name.c_str(), &count, &storage));
+                    const uint64_t bytes = storage ? count * nodus::table_storage_itemsize(storage) : 0;
+                    if (!data || !bytes || std::all_of(data, data + bytes, [](uint8_t v) { return v == 0; })) continue;
+                    std::string hex(bytes * 2, '0');
+                    for (uint64_t b = 0; b < bytes; ++b) { hex[2 * b] = digits[data[b] >> 4]; hex[2 * b + 1] = digits[data[b] & 15]; }
+                    trailer << "MODULE_OBJECT_FIELD " << module << " " << std::quoted(field.name) << " " << hex << "\n";
+                }
             }
         }
     }
