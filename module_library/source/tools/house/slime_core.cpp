@@ -7,7 +7,7 @@
 // field; the law or chip row, placed after it in the table, runs in the same pass of the table's loop; the row reads
 // its outputs on the next pass of that loop, which is still the same tick. The guard fields (int64, optional) are what
 // a flow_if row's `condition` names, so the law and chip rows run only on the pass they were asked:
-//   slime_core   chip_run         the integrator row (state, controls, reset, step_s -> state, peak_speed)
+//   slime_core   chip_run         the integrator's stage row (RK4, one stage per pass; see below)
 //                law_run          the scalar law row (strand, or each particle lane when the card is scalar)
 //                batch_law_run    the batch law row (the particle card)
 //   dt_system    chip_run         the dt policy row (step_s, peak_speed, step_limit_s, reset, window_s -> next_dt_s)
@@ -19,6 +19,21 @@
 // left to answer this tick (slime_core: no step in flight and nothing taken this pass; dt_system: no policy answer
 // awaited). The law columns are the table's fields by the
 // names the settings' law_bind give each port; the particle columns are fields too (65536 values each, reset_vx 1).
+//
+// The integrator is the RK4 step split by stage across the law: slime_core's table (the dt_system's is the one above) is
+//   flow_loop | slime_core | flow_break (slime_core_done) |
+//   flow_if chip_run | slime_stage (Python row) | flow_end |
+//   flow_if rk_law | slime_law_port (feed) | flow_end |
+//   flow_if law_run | scalar law | flow_end | flow_if batch_law_run | batch law | flow_end |
+//   flow_if rk_law | slime_law_port (take) | flow_end | flow_end(loop)
+// A step is asked with the packed buffers (state 5 rows and controls 12 rows, `lanes` doubles a row, column-major, packed
+// to the active lane count in the leading bytes of the byte fields) and rk_stage 0, rk_done 0. Each pass of the loop the
+// stage row does one RK4 stage: it reads the last stage's derivatives (rk_d), writes the next stage's point (rk_x), and
+// raises rk_law and the law guard it wants (law_run for a strand and its drops, batch_law_run for the particle cloud).
+// The feed copies rk_x and the controls into the law's input columns, the law row runs, the take copies the law's
+// derivative columns into rk_d: the stage's derivatives come from the law row in the same tick. After the fourth stage the
+// row combines, writes the advanced state, lowers rk_law and the law guards and raises rk_done. slime_core leaves
+// chip_run raised, and takes the answer, only once rk_done is up.
 #include "slime_core.h"
 #include "row_settings.h"
 
@@ -378,7 +393,20 @@ struct SlimeCore {
         std::memcpy(control_field,tick_controls.data(),control_bytes);
         step_reset(table)=active.reset;
         step_field(table,"step_s")=active.step.seconds;
+        // The chip's stage protocol (slime_integrator.pyrow): `lanes` is how many lanes the packed buffers hold, the
+        // stage counter starts at 0 and the chip raises rk_done after its last stage.
+        set_guard(table,"lanes",std::int64_t(active.lanes));
+        set_guard(table,"rk_stage",0);
+        set_guard(table,"rk_done",0);
         set_guard(table,"chip_run",1);
+    }
+
+    // The chip's whole step is done when it has raised rk_done (a table with no such field has a one-call chip).
+    static bool chip_finished(const ToolTableObject& table) {
+        uint64_t size{};
+        const char* storage{};
+        const auto* field=static_cast<const int64_t*>(table.field(table.host,"rk_done",&size,&storage));
+        return !field || size<1 || !storage || std::string_view(storage)!="int64" || *field!=0;
     }
 
     double read_chip(const ToolTableObject& table) {
@@ -450,6 +478,7 @@ struct SlimeCore {
         const auto lanes=active.lanes;
         switch (phase) {
         case Phase::chip: {
+            if (!chip_finished(table)) return std::nullopt;   // a stage of the step is still going round the loop
             speed=read_chip(table);
             reset_dt=false;
             if (!step.finish) return answer(speed);
@@ -611,7 +640,8 @@ public:
         const auto& table = *context.object;
         try {
             // The law and chip rows ran since the last pass: their guards are spent.
-            set_guard(table,"chip_run",0);
+            // The chip stays asked while its stages go round the loop; its own stage turns the law guards.
+            if (core.phase != SlimeCore::Phase::chip || SlimeCore::chip_finished(table)) set_guard(table,"chip_run",0);
             set_guard(table,"law_run",0);
             set_guard(table,"batch_law_run",0);
             bool changed = !published_, progressed = false;

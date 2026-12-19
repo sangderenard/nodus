@@ -21,8 +21,10 @@
 #include "house/hdr_board.h"
 #include "house/light_board.h"
 #include "house/phong_board.h"
+#include "house/phong_raster.h"
 #include "house/rest_rows.h"
 #include "house/slime_core.h"
+#include "house/slime_law_port.h"
 #include "house/slime_rows.h"
 #include "house/tone_sample_clock.h"
 #include "house/video_switch.h"
@@ -46,6 +48,7 @@
 #include <iomanip>
 #include <optional>
 #include <set>
+#include <sstream>
 
 namespace house_build {
 namespace {
@@ -423,6 +426,7 @@ struct Rack {
     int phong = -1, phong_scene = -1, phong_resolve = -1, phong_dvi = -1;
     int light = -1, light_in = -1, light_out = -1;
     int matrix_holder = -1, matrix_row = -1;
+    int raster = -1, raster_row = -1;       // the Phong raster row on the first GPU worker board
 };
 
 bool is_phong(const std::string& tool) { return tool.find("phong") != std::string::npos; }
@@ -452,6 +456,25 @@ gpu::GpuShaderJobContract ray_contract(HouseBuild& h, const Compute& c) {
     return r;
 }
 
+// The Phong board's settings (the library addresses, its workers, the glyphs), and the raster row's, which carry the same.
+PhongSettings phong_settings(const Compute& c) {
+    PhongSettings settings;
+    settings.addresses = PhongAddresses{phong_card, phong_frame, phong_image, phong_slime, phong_view, phong_screens,
+                                        512ull << 20, phong_state_base, phong_objects_base};
+    for (const auto& [worker, device] : c.workers) {
+        (void)worker;
+        settings.addresses.devices.emplace_back(std::uint64_t(device) + 1, std::string{});
+    }
+    settings.addresses.program = phong_program;
+    settings.glyphs = c.glyphs;
+    return settings;
+}
+PhongRasterSettings raster_settings(const Compute& c) {
+    PhongRasterSettings settings;
+    settings.phong = phong_settings(c);
+    return settings;     // geometry: the row's built-in room until the package's geometry file is named (reported)
+}
+
 Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullptr) {
     (void)out_unused;
     Rack rack;
@@ -473,6 +496,8 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
         }
     }
     const bool spring = !c.cpu_library.empty(), ray = !c.ray_shader.empty();
+    bool has_phong = false;
+    for (const auto& [name, tool] : c.boards) { (void)name; has_phong = has_phong || is_phong(tool); }
 
     // Each board is a table on the rack's canvas.
     std::map<std::string, int> output_contact;   // placement -> the contact a link leaves from
@@ -515,8 +540,14 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
                     job.configure(device, which ? ray_contract(h, c) : spring_contract(h, c));
                     spec.work.push_back({"gpu_shader_job", house_build::saved(job)});
                 }
+                // The Phong draw: the raster row owns this device's OpenGL context and takes the Phong board's tickets.
+                if (has_phong && rack.raster < 0) spec.work.push_back(row_of("phong_raster", raster_settings(c)));
             }
             t = board(h, R, name, cls("VolunteerWorker"), spec, &first);
+            if (tool == "nodus.volunteer.work" && has_phong && rack.raster < 0) {
+                rack.raster = t;
+                rack.raster_row = first + static_cast<int>(spec.work.size()) - 1;
+            }
             output_contact[name] = 1;
             input_count[name] = 1;
         } else if (tool == "nodus.studio.hdr") {
@@ -539,7 +570,7 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             still.work.push_back(row_of("still_contact", StillContactSettings{0}));
             const bool render = tool_exists(h, still_render_row);
             const bool save = tool_exists(h, still_save_row);
-            if (render) still.work.push_back({still_render_row, {}});
+            if (render) still.work.push_back(row_of(still_render_row, raster_settings(c)));
             if (save) still.work.push_back({still_save_row, {}});
             still.work.push_back(row_of("still_contact", StillContactSettings{1}));
             const int receipt_at = int(still.work.size()) - 1;
@@ -547,6 +578,8 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             const int process = board(h, R, name + " Still capture", cls("StillCapture"), still, &still_first);
             edge(R, t, pin(first, 3), process, pin(still_first, 0), tensor_fifo(2));
             edge(R, process, pin(still_first + receipt_at, 0), t, pin(first, 4), tensor_fifo(2));
+            // The still render's preview (the raster row's port 4, the row after the order contact) to the board's pin 10.
+            if (render) edge(R, process, pin(still_first + 1, 4), t, pin(first, 10), bytes_fifo(sizeof(HdrStillPreview), 2));
             if (!render)
                 note(name + ": the still render (" + still_render_row + ", the Phong raster row's still job) is not in this build; "
                             "its Still capture table lays no render row");
@@ -633,15 +666,7 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
                 port_in(R, commands[i], t, pin(first + 4, 2 + i), bytes_fifo(sizeof(std::int64_t), 2));
             port_out(R, t, pin(first + 4, 1), "light_panel_positions", bytes_fifo(sizeof(LightKnobs), 1, true));
         } else if (is_phong(tool)) {
-            PhongSettings settings;
-            settings.addresses = PhongAddresses{phong_card, phong_frame, phong_image, phong_slime, phong_view, phong_screens,
-                                                512ull << 20, phong_state_base, phong_objects_base};
-            for (const auto& [worker, device] : c.workers) {
-                (void)worker;
-                settings.addresses.devices.emplace_back(std::uint64_t(device) + 1, std::string{});
-            }
-            settings.addresses.program = phong_program;
-            settings.glyphs = c.glyphs;
+            const PhongSettings settings = phong_settings(c);
             for (const auto* row_name : phong_row_names) spec.work.push_back(row_of(row_name, settings));
             if (!h.lines_of("map_slime_core").empty()) spec.work.push_back({"slime_dvi", {}});
             t = board(h, R, name, phong_class, spec, &first);
@@ -671,8 +696,8 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             port_in(R, "phong_image_2", t, pin(resolve, 1), bytes_fifo(8, 8));
             port_in(R, "phong_image_3", t, pin(resolve, 2), bytes_fifo(8, 8));
             port_in(R, "phong_capture", t, pin(resolve, 3), bytes_fifo(sizeof(PhongRequest), 4));
-            note(name + ": the Phong render jobs (frame, slime, image) are laid as the board's orders on the tensor state "
-                        "library's worker ports; NO Nodus row runs the draw (see the report: a raster pass row is missing)");
+            note(name + ": the Phong render jobs (frame, slime, image) are the board's orders on the tensor state "
+                        "library's worker ports; the phong_raster row on the first GPU worker board draws them");
             note(name + ": the panel's room clock (pin 4 of phong_panel) is the house clock's cable, laid by build_timing");
         } else {
             throw std::runtime_error("Unknown compute board tool " + tool);
@@ -931,6 +956,12 @@ void lay_video(HouseBuild& h, const Rack* rack) {
                 edge(parent, rack->phong, pin(rack->phong_dvi, 2), receiver.holder, pin(receiver.row, 0),
                      bytes_fifo(video_frame_bytes, 2));
         }
+        // The Phong raster row's camera, studio and map feeds to the matrix's first three sources. The slime feed (3) keeps
+        // its DVI row (below): the raster row's slime frames reach it through the Phong board.
+        if (rack && rack->raster >= 0)
+            for (int feed = 0; feed < 3 && feed < matrix.sources; ++feed)
+                edge(parent, rack->raster, pin(rack->raster_row, feed), matrix.holder, pin(matrix.row, matrix.input(feed)),
+                     bytes_fifo(video_frame_bytes, 2));
         // The slime's DVI from the Phong board's DVI row to the matrix's slime feed.
         if (rack && rack->phong_dvi >= 0 && matrix.sources == 4)
             edge(parent, rack->phong, pin(rack->phong_dvi, 1), matrix.holder, pin(matrix.row, matrix.input(3)),
@@ -1010,18 +1041,33 @@ SlimeDeclaration read_slime(HouseBuild& h) {
     return d;
 }
 
+// The width of a field of a class text ("field <name> <storage> <width>"); 0 when the class has no such field.
+std::uint64_t class_field_width(const std::string& text, const std::string& name) {
+    std::istringstream lines(text);
+    for (std::string line; std::getline(lines, line);) {
+        std::istringstream words(line);
+        std::string tag, field, storage;
+        std::uint64_t width = 0;
+        if (words >> tag >> field >> storage >> width && tag == "field" && field == name) return width;
+    }
+    return 0;
+}
+
 // The scalar or particle law as a CPU law row: the law's buffers are its ports in the declared order, which the CPU law
 // row passes as its inputs then its outputs, so the declared order must be the inputs first.
+// `steps` > 1 serves that many lanes by serial steps, step k reading and writing element k of each column that is that
+// wide (a narrower column, the scalar reset_vx, is one value every step writes): a scalar law's entry answers one lane.
 Row ordered_law_row(const std::string& id, const std::string& dll, const std::string& entry,
-                    const std::vector<std::string>& order, const std::map<std::string, std::string>& bind) {
+                    const std::vector<std::string>& order, const std::map<std::string, std::string>& bind,
+                    std::uint32_t steps = 1, const std::string& class_text = {}) {
     constexpr std::array outputs{"dvx_dt", "dfill_dt", "dvy_dt", "floor_y", "break_length", "drop_radius", "reset_x", "reset_y",
                                  "reset_vx", "reset_vy", "reset_fill", "drop_vx", "drop_vy"};
     gpu::CpuLawSettings law;
     law.id = id;
     law.dll = dll;
     law.entry = entry;
-    law.batch = 1;   // the law walks its own lanes; the row hands it the start of each column
-    law.steps = 1;
+    law.batch = 1;   // the law walks its own lanes (the particle law) or answers one lane a step (the scalar law)
+    law.steps = steps;
     law.program_id = 1;
     law.layout = {};
     law.layout.kind = gpu::CpuLawLayout::Kind::Law;
@@ -1033,7 +1079,9 @@ Row ordered_law_row(const std::string& id, const std::string& dll, const std::st
         seen_output = seen_output || out;
         const auto field = bind.find(pin_name);
         if (field == bind.end()) throw std::runtime_error(id + ": the law table binds no field for " + pin_name);
-        (out ? law.layout.outputs : law.layout.inputs).push_back(buffer++);
+        (out ? law.layout.outputs : law.layout.inputs).push_back(buffer);
+        if (steps > 1 && class_field_width(class_text, field->second) >= steps) law.layout.per_sample.push_back(buffer);
+        ++buffer;
         law.columns.push_back(field->second);
     }
     if (!law.layout.valid()) throw std::runtime_error("The law layout of " + id + " is not valid");
@@ -1082,17 +1130,53 @@ void lay_slime(HouseBuild& h, const Rack* rack) {
     const auto law_stage = std::ranges::find(law_design.stages, std::string("slime-law"), &nodus::machine::LawStage::name);
     if (law_stage == law_design.stages.end()) throw std::runtime_error("Missing Slime law socket");
 
-    // The chips: the integrator (state, controls, reset, step_s -> state, peak_speed) and the dt policy.
+    // The chips: the integrator's RK4 stage (state, rk_x, rk_d, rk_acc, lanes, rk_stage, step_s -> state, rk_x, rk_acc,
+    // rk_stage, rk_done, rk_law, law_run, batch_law_run, peak_speed) and the dt policy.
     const auto integrator = deploy_chip(h, house_rows() / "slime_integrator.pyrow", h.library, "the Slime Core");
     const auto policy = deploy_chip(h, house_rows() / "dt_policy.pyrow", h.library, "the DT System");
 
-    // Slime Core: flow_loop | slime_core | flow_break done | flow_if chip_run | integrator | flow_end |
-    //   flow_if law_run | scalar law | flow_end | [flow_if batch_law_run | particle law | flow_end] | flow_end(loop)
+    // Slime Core: flow_loop | slime_core | flow_break done | flow_if chip_run | RK4 stage | flow_end |
+    //   flow_if rk_law | feed | flow_end | flow_if law_run | scalar law | flow_end | [flow_if batch_law_run | particle law |
+    //   flow_end] | flow_if rk_law | take | flow_end | flow_end(loop)
+    // The law's columns are as wide as the class says (the strand and its drops, or the particle cloud); the integrator's
+    // packed buffers are byte fields as wide as its state and controls (5 and 12 rows of the class's lanes).
+    const auto state_bytes = class_field_width(law_design.class_text, "state");
+    if (!state_bytes) throw std::runtime_error("The Slime law table has no state field");
+    const auto lane_count = static_cast<std::uint32_t>(state_bytes / (5 * sizeof(double)));
     studio::machines::SlimeCoreSettings core_settings;
     core_settings.dials = d.dials;
     core_settings.order = d.order;
     core_settings.batch_order = d.batch_order;
     core_settings.law_bind = law_stage->bind;
+    // The strand law answers one lane a step, so it is given a step for each lane of the strand scene (the strand and
+    // its drops, which is the table's width when there is no particle card).
+    const std::uint32_t scalar_lanes = static_cast<std::uint32_t>(studio::machines::SlimeGeometry::drops) + 1;
+    // The law port: the stage point and the controls into the law's input columns, the law's derivative columns into
+    // the stage's derivative buffer. A pin the seated law does not have is not linked (the original law has no event
+    // pins); x and y move at the velocities where the law gives no dx_dt, dy_dt.
+    const auto has_pin = [&](const char* pin) {
+        return std::ranges::find(d.order, std::string(pin)) != d.order.end() && law_stage->bind.contains(pin);
+    };
+    const auto column = [&](const char* pin) { return law_stage->bind.at(pin); };
+    studio::machines::SlimeLawPortSettings feed, take;
+    take.take = true;
+    constexpr std::array state_pins{"x", "y", "vx", "vy", "fill"};
+    constexpr std::array control_pins{"size", "length", "pointer_x", "pointer_y", "held", "drop", "break_margin",
+                                      "drop_scale", "drop_carry", "reset_scale", "reset_kick", "refill_after_break"};
+    for (std::uint32_t i = 0; i < state_pins.size(); ++i)
+        if (has_pin(state_pins[i])) feed.links.push_back({"rk_x", i, column(state_pins[i])});
+    for (std::uint32_t i = 0; i < control_pins.size(); ++i)
+        if (has_pin(control_pins[i])) feed.links.push_back({"controls", i, column(control_pins[i])});
+    const auto derivative = [&](const char* own, const char* velocity) {
+        return has_pin(own) ? column(own) : column(velocity);
+    };
+    for (const char* pin : {"vx", "vy", "dvx_dt", "dvy_dt", "dfill_dt"})
+        if (!has_pin(pin)) throw std::runtime_error(std::string("The Slime law has no pin ") + pin);
+    take.links.push_back({"rk_d", 0, derivative("dx_dt", "vx")});
+    take.links.push_back({"rk_d", 1, derivative("dy_dt", "vy")});
+    take.links.push_back({"rk_d", 2, column("dvx_dt")});
+    take.links.push_back({"rk_d", 3, column("dvy_dt")});
+    take.links.push_back({"rk_d", 4, column("dfill_dt")});
     Layout core_spec;
     core_spec.work.push_back(flow(h, "flow_loop"));
     core_spec.work.push_back(row_of("slime_core", core_settings));
@@ -1100,8 +1184,12 @@ void lay_slime(HouseBuild& h, const Rack* rack) {
     core_spec.work.push_back(flow(h, "flow_if", "chip_run", 1));
     core_spec.work.push_back({integrator, {}});
     core_spec.work.push_back(flow(h, "flow_end"));
+    core_spec.work.push_back(flow(h, "flow_if", "rk_law", 1));
+    core_spec.work.push_back(row_of("slime_law_port", feed));
+    core_spec.work.push_back(flow(h, "flow_end"));
     core_spec.work.push_back(flow(h, "flow_if", "law_run", 1));
-    core_spec.work.push_back(ordered_law_row("nodus.law.slime.scalar", h.packaged(d.library).string(), d.entry, d.order, law_stage->bind));
+    core_spec.work.push_back(ordered_law_row("nodus.law.slime.scalar", h.packaged(d.library).string(), d.entry, d.order,
+                                             law_stage->bind, std::min(scalar_lanes, lane_count), law_design.class_text));
     core_spec.work.push_back(flow(h, "flow_end"));
     if (!d.batch_library.empty()) {
         core_spec.work.push_back(flow(h, "flow_if", "batch_law_run", 1));
@@ -1109,10 +1197,16 @@ void lay_slime(HouseBuild& h, const Rack* rack) {
                                                  d.batch_entry, d.batch_order, law_stage->bind));
         core_spec.work.push_back(flow(h, "flow_end"));
     }
+    core_spec.work.push_back(flow(h, "flow_if", "rk_law", 1));
+    core_spec.work.push_back(row_of("slime_law_port", take));
+    core_spec.work.push_back(flow(h, "flow_end"));
     core_spec.work.push_back(flow(h, "flow_end"));
     int core_first = 0;
-    const int core = board(h, R, d.core, with_guards(with_power(law_design.class_text), {"chip_run", "law_run", "batch_law_run", "slime_core_done"}),
-                           core_spec, &core_first);
+    auto core_class = with_guards(with_power(law_design.class_text),
+                                  {"chip_run", "law_run", "batch_law_run", "slime_core_done", "lanes", "rk_stage", "rk_done", "rk_law"});
+    // The stage buffers: the point the law is asked at, the derivatives it answered, and the stage sums, each one state wide.
+    for (const char* buffer : {"rk_x", "rk_d", "rk_acc"}) core_class += std::string("field ") + buffer + " uint8 " + std::to_string(state_bytes) + "\n";
+    const int core = board(h, R, d.core, core_class, core_spec, &core_first);
     const int core_row = core_first + 1;
 
     // Slime Geometry: slime_geometry | slime_scene | slime_video (stateless: they read only their pins).
@@ -1178,9 +1272,9 @@ void lay_slime(HouseBuild& h, const Rack* rack) {
     lay_fiber(1, geometry, pin(video_row, 1), mixer.holder, pin(mixer.row, mixer.input(0)), video_frame_bytes, false);
     lay_fiber(2, dt, pin(dt_row, 1), core, pin(core_row, 2), sizeof(LawStep), false);
     lay_fiber(3, core, pin(core_row, 3), dt, pin(dt_row, 2), sizeof(LawMetrics), false);
-    note("Slime/DT: the integrator chip (slime_dt_chip.py advance) calls law_scalar / law_batch inside its own RK4 stages and "
-         "reads state/controls whole-field with lane stride = the field's length; neither can happen under a Python row in a "
-         "table (see report). The DT System's room turn and clock pins (3, 4) are the house clock's cables.");
+    note("Slime/DT: the integrator is slime_dt_chip.py stage, one RK4 stage a pass of the Slime Core's table loop, the law "
+         "row between two stages and slime_law_port rows carrying the lanes into and out of the law's columns. The DT "
+         "System's room turn and clock pins (3, 4) are the house clock's cables.");
     if (rack && rack->phong_dvi < 0) note("The slime's DVI row is not on the Phong board, so the matrix's slime feed has no source");
 }
 

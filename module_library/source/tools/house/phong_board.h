@@ -102,8 +102,9 @@ inline bool phong_retains(const PhongRouting& r, std::uint32_t feed, std::uint64
     for (const auto d : r.delivered) delivered |= d == sequence;
     return sequence && (mixer_pending || vcr_pending || delivered);
 }
-// The jobs on the graphics worker, one program each: the frame and feeds, the slime, the inventory images.
-enum PhongJob : std::uint64_t { phong_job_frame, phong_job_slime, phong_job_image, phong_jobs };
+// The jobs of the Phong raster row (phong_raster.h), one program each: the frame and feeds, the slime, the inventory images,
+// and the HDR still (an order of the still table, not of the board: it has no library address).
+enum PhongJob : std::uint64_t { phong_job_frame, phong_job_slime, phong_job_image, phong_job_still, phong_jobs };
 // The graphics worker the render jobs run on: device + 1, the first job's program (job k is program + k), and the view
 // input's length.
 struct PhongDevice { std::uint64_t device{}, program{}; };

@@ -1,13 +1,23 @@
 NODUSPYROW 2
 MODE INTERPRETED
-TOOL_ID "nodus.studio.slime.law"
-TOOL_NAME "Slime law step"
+TOOL_ID "nodus.studio.slime.stage"
+TOOL_NAME "Slime RK4 stage"
 SOURCE "C:/dev/Powershell/turing/src/compiler/machine_desktop_runtime/slime_dt_chip.py"
-MODULE "_nodus_slime_law"
-CALLABLE "advance"
+MODULE "_nodus_slime_stage"
+CALLABLE "stage"
 INPUT "state" bytes
-INPUT "controls" bytes
-INPUT "reset" int64
+INPUT "rk_x" bytes
+INPUT "rk_d" bytes
+INPUT "rk_acc" bytes
+INPUT "lanes" int64
+INPUT "rk_stage" int64
 INPUT "step_s" float64
 OUTPUT "state" bytes
+OUTPUT "rk_x" bytes
+OUTPUT "rk_acc" bytes
+OUTPUT "rk_stage" int64
+OUTPUT "rk_done" int64
+OUTPUT "rk_law" int64
+OUTPUT "law_run" int64
+OUTPUT "batch_law_run" int64
 OUTPUT "peak_speed" float64
