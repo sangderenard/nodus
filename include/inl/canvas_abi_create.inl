@@ -30,15 +30,12 @@ extern "C" GP_CanvasContext* gp_canvas_create(int width, int height) {
     c->thread_mgr->start();
     // expose as global for table-layer integration
     if (is_primary_canvas) ThreadManager::set_global(c->thread_mgr.get());
-    // Only the primary canvas is the workspace: a nested canvas (one a table row holds) starts empty and never autosaves
-    // over the workspace file; its holder loads and saves it.
-    c->autosave_path = is_primary_canvas ? kCanvasDefaultWorkspacePath : "";
+    // A canvas starts empty and saves nowhere. The workspace file is the Nodus GUI's: its canvas heads load their
+    // workspace and set autosave themselves (frontend_shell ensure_canvas_head_initialized). A headless graph -- a
+    // builder, a game shell, a nested canvas -- is never the workspace, whichever canvas its process made first.
+    c->autosave_path.clear();
     c->autosave_interval_s = 2.0;
     c->autosave_accum_s = 0.0;
-    std::ifstream ifs(kCanvasDefaultWorkspacePath);
-    if (is_primary_canvas && ifs.good()) {
-        gp_canvas_load_from_file(reinterpret_cast<GP_CanvasContext*>(c), kCanvasDefaultWorkspacePath);
-    }
     return reinterpret_cast<GP_CanvasContext*>(c);
 }
 

@@ -481,6 +481,14 @@ void lay_programmer(HouseBuild& h) {
     if (lines.size() != 1) throw std::runtime_error("One placed chip programmer only");
     const auto board = word(lines[0], "programmer board");
     const auto topology = word(lines[0], "programmer canvas");
+    // Its market and worker rows are the process's contract pair of its prefix: acquired before its canvas loads, so
+    // they are made; the house canvas records the pair (CONTRACT_PAIR), and a load acquires it again.
+    const auto prefix = word(lines[0], "programmer prefix");
+    int capacity = 0;
+    uint64_t loan = 0;
+    if (!(lines[0] >> capacity >> loan) || capacity < 1 || !loan ||
+        !nodus_headless_acquire_contract_pair_with_loan(prefix.c_str(), capacity, loan))
+        throw std::runtime_error("Cannot acquire the chip programmer's contract pair " + prefix);
     machine_from_canvas(h, h.house, board, read_bytes(h.packaged(topology)));
 }
 

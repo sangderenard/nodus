@@ -426,9 +426,9 @@ extern "C" int gp_canvas_save_to_file(GP_CanvasContext* ctx_, const char* path) 
                 if (row.tool_origin != ModuleToolOrigin::Plugin || row.plugin_id.empty()) continue;
                 const std::string base = base_of(row.plugin_id);
                 if (!named.insert(base).second) continue;
-                char library[4096] = {};
-                if (gp_plugin_library_path(row.plugin_id.c_str(), library, static_cast<int>(sizeof(library))) > 0)
-                    ofs << "PLUGIN_LIBRARY " << base << " " << std::quoted(std::string(library)) << "\n";
+                const auto* entry = tool_registry_global().find(row.plugin_id);
+                if (entry && !entry->library_path.empty())
+                    ofs << "PLUGIN_LIBRARY " << base << " " << std::quoted(entry->library_path) << "\n";
             }
     }
     for (size_t i = 0; i < c->module_io_rows.size(); ++i) {

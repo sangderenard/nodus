@@ -45,6 +45,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <thread>
+#include <set>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -890,6 +891,18 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
         std::string line;
         while (std::getline(ifs, line)) {
             if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.rfind("CONTRACT_PAIR ", 0) == 0) {
+                std::istringstream ss(line.substr(14));
+                std::string prefix;
+                uint64_t capacity = 0, loan = 0;
+                if (!(ss >> prefix >> capacity >> loan) || prefix.empty() || capacity == 0 || capacity > (1u << 20) ||
+                    !nodus_headless_acquire_contract_pair_with_loan(prefix.c_str(), static_cast<int32_t>(capacity),
+                                                                    loan ? loan : 60)) {
+                    std::fprintf(stderr, "nodus_headless_load_file: cannot acquire %s\n", line.c_str());
+                    return 0;
+                }
+                continue;
+            }
             if (line.rfind("LINK_HOST ", 0) != 0) continue;
             std::istringstream ss(line.substr(10));
             NodusHeadlessGraph::LinkHostRecord r;
@@ -1445,6 +1458,27 @@ extern "C" int32_t nodus_headless_save_file(NodusHeadlessGraph* g, const char* p
     g->contract_ports.write_trailer(trailer);
     for (const auto& r : g->link_hosts)   // the key stays in its file; the record names the file
         trailer << "LINK_HOST " << r.id << " " << r.name << " " << r.port << " " << r.flags << " " << r.key_file << "\n";
+    // The contract pairs this canvas's rows are: a row "<prefix>.market" or "<prefix>.worker" is the process-owned
+    // pair of that prefix (contract_negotiator_registry.h). CONTRACT_PAIR names its capacity and loan length, and a
+    // load acquires it before the body, so those rows are made. (A compile host on the pair is the process's.)
+    {
+        std::set<std::string> pairs;
+        for (int32_t module = 0; module < module_count; ++module)
+            for (int32_t row = 0, rows = nodus_headless_get_module_row_count(g, module); row < rows; ++row) {
+                GP_CanvasModuleRowInfo info{};
+                char id[512] = {};
+                if (!nodus_headless_get_module_row(g, module, row, &info, id, sizeof(id))) continue;
+                const std::string tool(id);
+                for (const char* suffix : {".market", ".worker"}) {
+                    const std::string s(suffix);
+                    if (tool.size() > s.size() && tool.compare(tool.size() - s.size(), s.size(), s) == 0)
+                        pairs.insert(tool.substr(0, tool.size() - s.size()));
+                }
+            }
+        for (const auto& prefix : pairs)
+            if (const auto* n = nodus::contracts::find(prefix))
+                trailer << "CONTRACT_PAIR " << prefix << " " << n->capacity() << " " << n->loan_ticks() << "\n";
+    }
     {
         ScopedModuleRoot root(g->ctx, std::string(path) + ".modules", true);
         if (!gp_canvas_save_to_file(g->ctx, path)) return 0;

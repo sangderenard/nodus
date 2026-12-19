@@ -25,6 +25,9 @@ public:
         std::string category;
         int auto_mouse_ports = 0;
         int auto_keyboard_ports = 0;
+        // The library the tool was loaded from, empty for a tool compiled into an image. The registry is one per process
+        // (nodus_tensor_core), so a canvas save finds a row's library here whichever image's plugin loader loaded it.
+        std::string library_path;
     };
 
     bool register_tool(Entry entry);

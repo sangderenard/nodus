@@ -150,6 +150,7 @@ public:
     uint64_t discarded_results() const{return discarded_results_;}
     uint64_t reoffered_loans() const{return reoffered_loans_;}
     uint64_t loan_ticks() const{return loan_ticks_;}
+    size_t capacity() const{return capacity_;}
     size_t host_count() const{return hosts_.size();}
     size_t engine_count() const{return engines_.size();}
     bool submit(Contract work){

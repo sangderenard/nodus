@@ -233,6 +233,7 @@ std::string PluginLoader::load_module(const std::string& path, void* host) {
     entry.name = (name.empty() ? base_id : name) + std::string(" [v") + ver + "]";
     entry.caps = caps;
     entry.source_path = find_plugin_source_path(path, h);
+    entry.library_path = path;
     // Optional autobind exports
     {
         using autobind_fn = int (*)();
