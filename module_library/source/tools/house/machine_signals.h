@@ -1,0 +1,39 @@
+#pragma once
+// The signal formats that travel on the house's wires: what a machine's pin carries. Machines and the shell's
+// canvas ports both speak these; nothing here holds state or reaches any object.
+#include <array>
+#include <cstddef>
+#include <cstdint>
+
+namespace studio::signals {
+// A player control frame: forward, strafe, look x/y in mouse counts, look x/y in radians, action flags, present.
+using PlayerControl = std::array<double,8>;
+// Mouse motion x/y since the last dump, and whether the game holds the cursor.
+using MouseHand = std::array<double,3>;
+// Keys held: one bit per SDL scancode, 0..511.
+using KeySet = std::array<uint64_t,8>;
+// One gamepad: present, left x, left y, right x, right y, left trigger, right trigger, buttons held (one bit each).
+using PadState = std::array<double,8>;
+// The input devices reach the house as the shell's input record (nodus_shell_contract.h, port shell.input); the
+// SDL Input node takes it apart onto these wires. No machine reads SDL.
+inline bool key_held(const KeySet& keys, int code) {
+    return code>=0 && code<512 && ((keys[std::size_t(code>>6)]>>(code&63))&1u);
+}
+// The scancode and gamepad numbering the shell's input record carries (USB HID scancodes, SDL's pad order).
+inline constexpr int key_a=4, key_c=6, key_d=7, key_s=22, key_w=26, key_space=44,
+                     key_lctrl=224, key_lshift=225, key_rctrl=228, key_rshift=229;
+inline constexpr int pad_left_x=1, pad_left_y=2, pad_right_x=3, pad_right_y=4;   // index in PadState
+inline constexpr int pad_button_south=0, pad_button_left_stick=7;
+// Action flags; sprint and jump as Walk / Collide's walk reads them, crouch and bend as its posture codes.
+inline constexpr int64_t player_sprint=1, player_jump=2, player_crouch=4, player_bend=8;
+
+// Two control frames on one input become one: the newest stick position, look summed, flags combined.
+inline PlayerControl merge_control(PlayerControl into, const PlayerControl& next) {
+    into[0]=next[0];
+    into[1]=next[1];
+    for (int i=2;i<6;++i) into[i]+=next[i];
+    into[6]=double(int64_t(into[6])|int64_t(next[6]));
+    into[7]=1.;
+    return into;
+}
+}

@@ -1,0 +1,41 @@
+#pragma once
+// The HAL source panel's frame multiplexer and the Resident's NN input board on the other end of its DB-25.
+#include <array>
+#include <cstdint>
+
+struct ITool;
+
+namespace studio::machines {
+struct HalSource {
+    std::uint64_t sequence{}, resource{};
+    std::array<double,6> values{};
+    std::uint32_t width{}, height{};
+    int channel{};
+};
+struct HalLampPins { int key{}; std::array<double,3> values{}; };
+struct HalPacket { std::uint64_t revision{}; int count{}; std::array<HalSource,5> frames{}; };
+// The panel's supply: its rack and the Resident's are powered, the DB-25 is seated, the NN card is in its socket.
+struct HalSupply {
+    std::uint8_t powered{}, connected{}, socket{}, reserved{};
+    bool operator==(const HalSupply&) const = default;
+};
+// The panel's state for the shell's view: its revision, the NN mode, the selected sources in order, which sources
+// hold a frame, and its seven lamps.
+struct HalStatus {
+    std::uint64_t revision{};
+    std::int32_t enabled{}, count{};
+    std::array<std::int32_t,5> order{};
+    std::array<std::uint64_t,5> sequence{};
+    std::array<std::array<double,3>,7> pins{};
+    bool operator==(const HalStatus&) const = default;
+};
+// Lamp encodings by key: -1 no lamp, 0 RGB, 1 HSL.
+using HalLampModes = std::array<std::int8_t,7>;
+// Multiplexer pins: 0 keys (int64), 1-5 sources (HalSource), 6 DB-25 out (HalPacket), 7 lamp pins (HalLampPins),
+// 8 supply in (HalSupply), 9 status out (HalStatus).
+// NN input pins: 0 DB-25 in (HalPacket), 1 supply in (HalSupply), 2 the packet out to the Resident's learning card.
+// The row "hal_mux"; settings: each lamp's encoding (HalLampModes) and the seven lamps' initial pins.
+ITool* make_hal_mux();
+// The row "hal_receiver", no settings.
+ITool* make_hal_receiver();
+} // namespace studio::machines

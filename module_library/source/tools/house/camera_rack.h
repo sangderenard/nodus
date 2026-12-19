@@ -1,0 +1,147 @@
+#pragma once
+// The camera rack: the Blueprint's geometry index (desk), the Walk / Collide pose output, the Player Camera, the
+// Geometry Filter, the emissive importance input and output, and the studio camera heads. Each board keeps its own
+// state; boards talk on their optical fibers, and the shell's view talks to them on canvas ports only.
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+struct ITool;
+
+namespace studio::machines {
+using RackVec = std::array<double,3>;
+using RackMat = std::array<float,16>;
+
+struct CameraOptics {
+    double focal_mm{}, focus_m{}, f_number{}, gate_width{}, gate_height{};
+    double image_distance{}, pupil_radius{}, film_irradiance{};
+    double field(double aspect) const;
+};
+struct CameraPlan {
+    RackVec eye{}, direction{};
+    double fov{}, aspect{}, exposure{};
+    std::vector<double> visible;
+    std::vector<unsigned> linear_passes;
+    std::size_t scene_occluded{};
+    bool high_detail = true;
+    bool from_filter{};
+    bool sampled{};
+    std::optional<CameraOptics> optics;
+};
+struct CameraStill {
+    RackVec eye{}, direction{};
+    double fov{};
+    std::optional<CameraOptics> optics;
+};
+struct CameraExposure {
+    int x{}, y{}, width{}, height{}, light{-1};
+    int light_count{};
+    bool last{};
+};
+struct CameraViewPacket {
+    int feed{-1};
+    CameraPlan plan;
+    std::uint64_t render_revision{};
+};
+std::vector<double> encode_camera_view(int feed, const CameraPlan& plan, std::uint64_t render_revision,
+                                       std::uint64_t sequence);
+std::optional<CameraViewPacket> decode_camera_view(std::span<const double> packet);
+// Whether a light reaches a camera's view: its strength's falloff sphere against the view cone.
+bool light_reaches_view(const RackVec& position, double max_color, double intensity, double gain, double falloff,
+                        const RackVec& eye, const RackVec& direction, double fov, double aspect,
+                        double threshold, double near, double far);
+
+inline constexpr const char* camera_rack_tools[6]{"nodus.studio.geometry.bounds", "nodus.studio.geometry.pose",
+    "nodus.studio.geometry.camera", "nodus.studio.geometry.filter", "nodus.studio.geometry.emissive_input",
+    "nodus.studio.geometry.emissive_output"};
+inline constexpr char camera_head_tool[] = "nodus.studio.camera.head";
+inline constexpr std::size_t emissive_batch = 512;
+inline constexpr std::array<const char*,6> importance_fields{
+    "delta_x","delta_y","delta_z","light_radius","viewer_radius","overlap_margin_m2"};
+// The importance table's own sequencing fields, shared by the rows mounted on it.
+inline constexpr char importance_batch_fields[] =
+    "field batch float64 4\nfield batch_group float64 512\nfield result_pending float64 1\n";
+// The Player Camera's display pin: window width, height, and the player's exposure.
+using CameraDisplay = std::array<double,3>;
+// A frame order to the Phong board: width, height, redraw, exposure, sequence (the board's PhongRequest).
+using FrameOrder = std::array<double,5>;
+
+// The fibers the Player Camera knows by number, for seat orders.
+namespace rack_link {
+enum : int { geometry_bounds, geometry_pose, camera_view, camera_plan, camera_backup, walk_override, camera_groups,
+             shadow_views, shadow_masks, emissive_importance, phong_view, phong_importance, walker, count };
+}
+// Orders to the Player Camera (its orders pin), each an F64 packet [kind, ...].
+namespace camera_order {
+enum : int {
+    lens = 1,        // field of view, lamps
+    buffered,        // 0 or 1: plan every video feed on every turn
+    guidance,        // 0 or 1
+    occlusion,       // 0 or 1
+    detail,          // steps (0 toggles)
+    sampled,         // steps (0 toggles)
+    group,           // index: toggle that geometry group
+    head,            // index: select that head (the selected one again turns the finder off)
+    detent,          // control, steps
+    invalidate,      // a discontinuous placement: never reuse the old room's mask
+    translate,       // pose, x, y, z
+    seat,            // link, seated
+    shadow,          // serial, then 16 values per view
+    light,           // serial, then the light key
+    shot,            // width, height, tile, group size
+};
+}
+// The Player Camera's status packet (status pin), F64.
+namespace camera_status {
+enum : std::size_t { request, filter_revision, rendered_revision, from_filter, group_revision, detail, sampled,
+                     selected_head, mounted, detents /*5*/, instances = detents+5, header };
+// header, then instances group mask values, then the group count and each group's override (-1 default, 0, 1).
+}
+// Tags closing the Player Camera's replies (replies pin).
+inline constexpr double shadow_reply_packet = -11., light_reply_packet = -12., shot_reply_packet = -13.;
+
+struct CameraRackSetup {
+    std::size_t instances{};
+    std::vector<std::size_t> group_members;
+    std::vector<bool> group_defaults;
+    std::array<int,4> optics_shape{};
+    std::vector<CameraOptics> optics_profiles;
+    std::vector<std::array<double,6>> heads;   // eye and forward of each placed head, in order
+    bool sampled_visibility{};                 // the filter carries the sampled visibility chip
+    bool has_phong{};
+};
+// The row "rack_desk", made with no arguments. Settings: the geometry index, the mesh layout and the instance count.
+// Desk pins: 0 bounds out, 1 backup out, 2 fault out (u8 text).
+ITool* make_rack_desk();
+// The row "rack_pose", made with no arguments. Settings: the instance count.
+// Pose output pins: 0 pose out, 1 override in, 2 camera pose in, 3 walker override out, 4 walk revision out
+// (uint64), 5 fault out.
+ITool* make_rack_pose();
+// The row "rack_camera", made with no arguments. Settings: its CameraRackSetup.
+// Player Camera pins: 0 view out, 1 plan in, 2 backup in, 3 Phong view out, 4 head pose in, 5 groups out,
+// 6 shadow views out, 7 shadow masks in, 8 importance in, 9 Phong importance out, 10 display in (NodusShellDisplayInfo),
+// 11 walker in, 12 geometry pose out, 13 orders in, 14 status out, 15 planned view out, 16 replies out, 17 status out to the Phong board, 18 frame order out (FrameOrder), 19 fault out.
+ITool* make_rack_camera();
+// The row "rack_filter", made with no arguments. Settings: the instance count (no sampled-visibility chip).
+// Geometry Filter pins: 0 bounds in, 1 pose in, 2 view in, 3 plan out, 4 override out, 5 emissive result in,
+// 6 emissive view out, 7 group mask in, 8 shadow views in, 9 shadow masks out, 10 importance out, 11 room proximity in,
+// 12 orders in (F64 [1, emitters present] or [2, group count, each group's room]), 13 mesh in (F32),
+// 14 rooms out to the importance output, 15 status out ([proximity received]), 16 fault out.
+ITool* make_rack_filter();
+// The row "rack_importance_in", made with no arguments. No settings.
+// Importance input pins: 0 emissive view in, 1 emitters in (F64, 5 values each: x, y, z, group, radius), 2 fault out.
+ITool* make_rack_importance_in();
+// The row "rack_importance_out", made with no arguments. No settings.
+// Importance output pins: 0 emissive result out, 1 rooms in, 2 fault out.
+ITool* make_rack_importance_out();
+// The row "camera_head", made with no arguments. No settings.
+// Camera head pins: 0 pose out (eye, forward, index); it sends its pose whenever its table's pose changes.
+ITool* make_camera_head();
+} // namespace studio::machines

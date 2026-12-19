@@ -1,0 +1,275 @@
+// The House Map's register. Machine code: compiled with STUDIO_MACHINE_ROW, so no shell header opens here.
+#include "house_map.h"
+
+#include "row_settings.h"
+#include "tool_api.h"
+#include "common/tensors/abstraction/tensor_abi.h"
+
+#include <algorithm>
+#include <cmath>
+#include <string_view>
+#include <vector>
+
+namespace studio::machines {
+namespace {
+using namespace map_console;
+constexpr const char* console_pins[]{"seek","freeze","mute","ban","teleport","floor","follow","zoom",
+                                     "pan_left","pan_right","pan_up","pan_down"};
+
+class HouseMap final : public ITool {
+public:
+    const char* id_cstr() const noexcept override { return "house_map"; }
+    bool serialize(OutputArchive& out) const override {
+        house::Writer w{out};
+        return house::open_settings(w, house::magic("HMAP"), 1) && w(local_)(std::uint64_t(capacity_))(std::uint64_t(identity_bytes_)).ok;
+    }
+    bool deserialize(InputArchive& in) override {
+        house::Reader r{in};
+        std::int64_t local{};
+        std::uint64_t capacity{}, bytes{};
+        if (!house::open_settings(r, house::magic("HMAP"), 1) || !r(local)(capacity)(bytes).ok) return false;
+        if (capacity == 0 || capacity > 4096 || bytes < 2 || bytes > 4096 || local < 0 || std::uint64_t(local) >= capacity) return false;
+        local_ = local; capacity_ = std::size_t(capacity); identity_bytes_ = std::size_t(bytes);
+        state_.clear(); sent_.clear();
+        return true;
+    }
+    const char* name_cstr() const noexcept override { return "Map console controls"; }
+    void initialize(const ToolInitContext&) override {}
+    void shutdown() override {}
+    void tick(double, HostAPI&) override {}
+    void render(RenderContext&) override {}
+    int32_t row_port_count() const override { return pins+4; }
+    ToolRowPort row_port(int32_t pin) const override {
+        if (pin < pins) return {ToolPortKind::Argument,0.f,.5f,console_pins[pin],sizeof(std::int64_t)};
+        if (pin == pins) return {ToolPortKind::Argument,0.f,.8f,"orders",sizeof(MapOrder)};
+        if (pin == pins+1) return {ToolPortKind::Return,1.f,.8f,"state",sizeof(std::uint64_t)};
+        if (pin == pins+2) return {ToolPortKind::Return,1.f,.9f,"resident place",sizeof(ResidentPlace)};
+        return {ToolPortKind::Argument,0.f,.9f,"resident moves",sizeof(MapOrder)};
+    }
+    void execute_stack(ToolStackContext& context) override {
+        context.succeeded = true;
+        if (!context.object || !context.row_ports) return;
+        const auto& o = *context.object;
+        const auto& ports = *context.row_ports;
+        std::size_t size{};
+        for (MapOrder order; ports.consume(ports.host,pins,&order,sizeof(order),&size);)
+            if (size == sizeof(order)) apply(o,order);
+        for (MapOrder order; ports.consume(ports.host,pins+3,&order,sizeof(order),&size);)
+            if (size == sizeof(order) && order.kind == MapOrder::occupant) {
+                apply(o,order);
+                tag_ = order.c;
+            }
+        auto& command = *column<std::int64_t>(o,"panel_command");
+        auto& value = *column<std::int64_t>(o,"panel_value");
+        if (!command)
+            for (int pin = 0; pin < pins; ++pin) {
+                std::int64_t input{};
+                if (ports.consume(ports.host,pin,&input,sizeof(input),&size) && size == sizeof(input)) {
+                    command = pin + 1;
+                    value = input;
+                    break;
+                }
+            }
+        if (command) {
+            *column<std::int64_t>(o,"panel_result") = execute(o,Action(command),value);
+            command = 0;
+        }
+        send(o,ports);
+    }
+private:
+    template <class T>
+    static T* column(const ToolTableObject& object, const char* name) {
+        std::uint64_t count{};
+        const char* storage{};
+        return static_cast<T*>(object.field(object.host,name,&count,&storage));
+    }
+    std::int64_t slot_of(const ToolTableObject& o, std::string_view identity) const {
+        const auto count = *column<std::int64_t>(o,"occupant_count");
+        const auto* bytes = column<std::int64_t>(o,"occupant_identity");
+        for (std::int64_t i = 0; i < count; ++i) {
+            const auto* first = bytes+i*std::int64_t(identity_bytes_);
+            std::size_t n = 0;
+            while (n < identity_bytes_ && first[n]) ++n;
+            if (n == identity.size() && std::equal(identity.begin(),identity.end(),first,
+                    [](char a, std::int64_t b) { return (unsigned char)a == b; })) return i;
+        }
+        return -1;
+    }
+    void apply(const ToolTableObject& o, const MapOrder& order) {
+        switch (order.kind) {
+        case MapOrder::occupant: {
+            const std::string_view identity(order.identity.data(),
+                                            std::find(order.identity.begin(),order.identity.end(),'\0')-order.identity.begin());
+            if (identity.empty() || identity.size() >= identity_bytes_ ||
+                std::any_of(order.feet.begin(),order.feet.end(),[](double v) { return !std::isfinite(v); })) return;
+            auto slot = slot_of(o,identity);
+            auto& count = *column<std::int64_t>(o,"occupant_count");
+            auto* flags = column<std::int64_t>(o,"occupant_flags");
+            if (slot >= 0 && (flags[slot] & (banned | frozen))) return;
+            if (slot < 0) {
+                if (std::size_t(count) == capacity_) return;
+                slot = count++;
+                auto* bytes = column<std::int64_t>(o,"occupant_identity")+slot*std::int64_t(identity_bytes_);
+                std::fill_n(bytes,identity_bytes_,0);
+                for (std::size_t i = 0; i < identity.size(); ++i) bytes[i] = (unsigned char)identity[i];
+            }
+            column<std::int64_t>(o,"occupant_room")[slot] = order.a;
+            std::copy(order.feet.begin(),order.feet.end(),column<double>(o,"occupant_feet")+3*slot);
+            break;
+        }
+        case MapOrder::crossing: {
+            auto& pending = *column<std::int64_t>(o,"step_pending");
+            if (pending) return;   // the previous crossing has not run yet
+            *column<std::int64_t>(o,"target") = order.a;
+            *column<std::int64_t>(o,"relationship") = order.b;
+            *column<std::int64_t>(o,"outgoing") = order.c;
+            *column<std::int64_t>(o,"expected_revision") = *column<std::int64_t>(o,"revision");
+            pending = 1;
+            break;
+        }
+        case MapOrder::place:
+            *column<std::int64_t>(o,"at") = order.a;
+            if (order.b) {
+                *column<std::int64_t>(o,"revision") = 0;
+                *column<std::int64_t>(o,"step_pending") = 0;
+            }
+            break;
+        case MapOrder::console: {
+            // One command slot; a second turn of the same control before it runs adds to it, a different one waits.
+            auto& command = *column<std::int64_t>(o,"panel_command");
+            auto& value = *column<std::int64_t>(o,"panel_value");
+            if (command && command != order.a) return;
+            value = command ? value+order.b : order.b;
+            command = order.a;
+            break;
+        }
+        case MapOrder::seed:
+            local_ = order.a;
+            *column<std::int64_t>(o,"occupant_selected") = order.a;
+            *column<std::int64_t>(o,"monitor_floor") = -1;
+            *column<std::int64_t>(o,"monitor_floors") = order.b;
+            break;
+        }
+    }
+    bool execute(const ToolTableObject& o, Action action, std::int64_t value) const {
+        auto& selected = *column<std::int64_t>(o,"occupant_selected");
+        const auto count = *column<std::int64_t>(o,"occupant_count");
+        auto* flags = column<std::int64_t>(o,"occupant_flags");
+        const auto active = [&](std::int64_t slot) { return slot >= 0 && slot < count && !(flags[slot] & banned); };
+        auto& follow_ = *column<std::int64_t>(o,"monitor_follow");
+        auto& zoom_ = *column<std::int64_t>(o,"monitor_zoom");
+        auto& pan_x_ = *column<std::int64_t>(o,"monitor_pan_x");
+        auto& pan_y_ = *column<std::int64_t>(o,"monitor_pan_y");
+        switch (action) {
+        case seek: {
+            std::vector<std::int64_t> entries;
+            for (std::int64_t i = 0; i < count; ++i) if (active(i)) entries.push_back(i);
+            if (entries.empty() || !value) return false;
+            const auto size = std::int64_t(entries.size());
+            const auto current = std::find(entries.begin(),entries.end(),selected);
+            const std::int64_t index = current == entries.end() ? (value > 0 ? -1 : 0) : current-entries.begin();
+            selected = entries[std::size_t((index+value%size+size)%size)];
+            auto& angle = *column<std::int64_t>(o,"occupant_seek");
+            angle = (angle+value%24)%24;
+            return true;
+        }
+        case select:
+            if (!active(value)) return false;
+            selected = value;
+            return true;
+        case floor: {
+            const std::int64_t n = *column<std::int64_t>(o,"monitor_floors")+1;
+            auto& level = *column<std::int64_t>(o,"monitor_floor");
+            level = (level+1+value%n+n)%n-1;
+            follow_ = pan_x_ = pan_y_ = 0;
+            return true;
+        }
+        case follow:
+            follow_ = value == 0 ? !follow_ : value > 0;
+            return true;
+        case zoom:
+            zoom_ = std::clamp(zoom_+std::clamp<std::int64_t>(value,-8,8),std::int64_t{0},std::int64_t{8});
+            if (!zoom_) pan_x_ = pan_y_ = 0;
+            return true;
+        case pan_left: case pan_right: case pan_up: case pan_down:
+            if (follow_) zoom_ = std::max<std::int64_t>(zoom_,2);
+            follow_ = 0;
+            if (!zoom_) zoom_ = 1;
+            if (action == pan_left) pan_x_ = std::max<std::int64_t>(pan_x_-1,-12);
+            if (action == pan_right) pan_x_ = std::min<std::int64_t>(pan_x_+1,12);
+            if (action == pan_up) pan_y_ = std::max<std::int64_t>(pan_y_-1,-12);
+            if (action == pan_down) pan_y_ = std::min<std::int64_t>(pan_y_+1,12);
+            return true;
+        default: break;
+        }
+        if (!active(selected)) return false;
+        switch (action) {
+        case freeze: flags[selected] ^= frozen; return true;
+        case mute: flags[selected] ^= muted; return true;
+        case ban:
+            if (selected == local_) return false;
+            flags[selected] |= banned;
+            selected = local_;
+            return true;
+        case teleport: {
+            if (!active(local_) || selected == local_) return false;
+            auto* feet = column<double>(o,"occupant_feet");
+            std::copy_n(feet+3*local_,3,feet+3*selected);
+            auto* rooms = column<std::int64_t>(o,"occupant_room");
+            rooms[selected] = rooms[local_];
+            return true;
+        }
+        default: return false;
+        }
+    }
+    void send(const ToolTableObject& o, const ToolRowPortAccess& ports) {
+        namespace s = map_state;
+        state_.assign(s::header,0.);
+        const auto i64 = [&](const char* name) { return double(*column<std::int64_t>(o,name)); };
+        state_[s::at] = i64("at");
+        state_[s::revision] = i64("revision");
+        state_[s::step_pending] = i64("step_pending");
+        state_[s::count] = i64("occupant_count");
+        state_[s::selected] = i64("occupant_selected");
+        state_[s::seek] = i64("occupant_seek");
+        state_[s::floor] = i64("monitor_floor");
+        state_[s::floors] = i64("monitor_floors");
+        state_[s::zoom] = i64("monitor_zoom");
+        state_[s::pan_x] = i64("monitor_pan_x");
+        state_[s::pan_y] = i64("monitor_pan_y");
+        state_[s::follow] = i64("monitor_follow");
+        state_[s::capacity] = double(capacity_);
+        state_[s::identity_bytes] = double(identity_bytes_);
+        const auto* flags = column<std::int64_t>(o,"occupant_flags");
+        const auto* rooms = column<std::int64_t>(o,"occupant_room");
+        const auto* feet = column<double>(o,"occupant_feet");
+        const auto* bytes = column<std::int64_t>(o,"occupant_identity");
+        for (std::size_t i = 0; i < capacity_; ++i) {
+            state_.insert(state_.end(),{double(flags[i]),double(rooms[i]),feet[3*i],feet[3*i+1],feet[3*i+2]});
+            for (std::size_t k = 0; k < identity_bytes_; ++k) state_.push_back(double(bytes[i*identity_bytes_+k]));
+        }
+        if (state_ != sent_ && ports.can_publish(ports.host,pins+1,1)) {
+            const std::uint64_t shape = state_.size();
+            const auto signal = nodus_tensor_create(NODUS_DTYPE_F64,1,&shape);
+            const auto size = std::int64_t(state_.size()*sizeof(double));
+            if (signal && nodus_tensor_write(signal,0,state_.data(),size) == size &&
+                ports.publish(ports.host,pins+1,&signal,sizeof(signal))) sent_ = state_;
+            else if (signal) nodus_tensor_destroy(signal);
+        }
+        ResidentPlace place{};
+        if (const auto slot = slot_of(o,"Resident"); slot >= 0)
+            place = {1.,double(flags[slot]),double(rooms[slot]),{feet[3*slot],feet[3*slot+1],feet[3*slot+2]},double(tag_)};
+        if (!(place == resident_sent_) && ports.can_publish(ports.host,pins+2,1) &&
+            ports.publish(ports.host,pins+2,&place,sizeof(place))) resident_sent_ = place;
+    }
+
+    std::int64_t local_{0};
+    std::size_t capacity_{8}, identity_bytes_{64};
+    std::int64_t tag_{};
+    std::vector<double> state_, sent_;
+    ResidentPlace resident_sent_{-1.};
+};
+} // namespace
+
+ITool* make_house_map() { return new HouseMap(); }
+} // namespace studio::machines

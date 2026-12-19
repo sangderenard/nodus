@@ -1,0 +1,52 @@
+#pragma once
+// The House Map's register: the occupants (who, where, frozen, muted, banned), the map monitor's settings, the console
+// front panel and the crossing the map's compiled chip takes next. It keeps them in its own MapState table.
+//  pins [0, 12): the console's controls (int64 steps); 12: orders in (MapOrder); 13: state out (float64 tensor,
+//  layout below); 14: the Resident's place out (ResidentPlace, when it changes); 15: the Resident's moves in (MapOrder).
+#include <array>
+#include <cstddef>
+#include <cstdint>
+
+struct ITool;
+
+namespace studio::machines {
+namespace map_console {
+enum Action : std::int64_t {
+    seek = 1, freeze, mute, ban, teleport, floor, follow, zoom, pan_left, pan_right, pan_up, pan_down, select
+};
+enum Flag : std::int64_t { frozen = 1, muted = 2, banned = 4 };
+inline constexpr int pins = 12;
+}
+struct MapOrder {
+    enum Kind : std::uint32_t {
+        occupant,   // identity is at feet in room a (refused while banned or frozen; a new one takes a free slot)
+        crossing,   // the walker crosses to place a by relationship b, outgoing c: the chip takes it if it is free
+        place,      // the map stands at place a; b != 0 also resets the revision and the pending step
+        console,    // console action a by value b
+        seed,       // the local player is slot a; the monitor has b floors
+    };
+    Kind kind{occupant};
+    std::uint32_t reserved{};
+    std::int64_t a{}, b{}, c{};
+    std::array<double,3> feet{};
+    std::array<char,64> identity{};
+};
+// The Resident's entry: present, flags, room, feet, and the tag of the last move from Walk / Collide it applied.
+struct ResidentPlace {
+    double present{}, flags{}, room{};
+    std::array<double,3> feet{};
+    double tag{};
+    bool operator==(const ResidentPlace&) const = default;
+};
+namespace map_state {
+enum : int {
+    at, revision, step_pending, count, selected, seek, floor, floors, zoom, pan_x, pan_y, follow, capacity,
+    identity_bytes, header
+};
+// Then for each slot: flags, room, feet x, y, z, then identity_bytes characters.
+inline constexpr int slot_values = 5;
+}
+// The row "house_map", made with no arguments: its settings are the local player's slot, the occupant capacity and
+// the identity bytes per occupant (row_settings.h).
+ITool* make_house_map();
+} // namespace studio::machines

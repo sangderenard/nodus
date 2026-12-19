@@ -1,0 +1,157 @@
+#pragma once
+// The walker's world: its geometry, doors, curtains and colliders, and the walk the compiled law steps. Walk / Collide
+// owns one; the shell's mirror of its state wire is a copy.
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <map>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace studio {
+using Vec = std::array<double, 3>;
+using Mat = std::array<float, 16>;  // OpenGL column order
+using Point2 = std::array<double, 2>;
+
+
+Vec operator+(const Vec& a, const Vec& b);
+Vec operator-(const Vec& a, const Vec& b);
+Vec operator*(const Vec& v, double k);
+double dot(const Vec& a, const Vec& b);
+Vec cross(const Vec& a, const Vec& b);
+Vec unit(const Vec& v);
+Vec direction(const Mat& matrix, const Vec& v);
+Vec point(const Mat& matrix, const Vec& v);
+Mat multiply(const Mat& a, const Mat& b);
+Mat rigid(const Vec& axis, double radians, const Vec& from, const Vec& to);
+inline constexpr Mat identity{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+
+
+
+struct Support {
+    Vec origin, u, v;
+    int pose{};
+    bool contains(double x, double z) const;
+};
+
+struct Door {
+    std::string name;
+    Vec threshold, axis, hinge;
+    double width{}, initial{}, open{}, value{}, target{};
+    bool locked{};
+    int pose{}, panels{};
+    Vec right{}, up{}, normal{};
+    double cabinet_height{};
+    bool paper_service{};
+    std::vector<std::vector<Point2>> track;
+    void update(double dt, std::vector<Mat>& poses);
+    std::optional<double> cabinet_hit(const Vec& eye, const Vec& ray, const Mat& matrix) const;
+};
+
+struct Curtain {
+    Vec pull;
+    int open_frame{}, close_frame{};
+    double fps{}, frame{};
+    bool target_open{};
+    // A dial-driven track (the studio divider): its owner names the dimmers
+    // that drive it, `amounts` is each opening frame's baked fold amount, and
+    // `dial_frame` the baked frame nearest the dial's level.
+    std::string dial_owner;
+    std::vector<double> amounts;
+    double level{};
+    std::optional<int> dial_frame;
+    void set_level(double value);
+    std::optional<std::size_t> socket;
+    std::vector<double> configuration, rails, positions;
+    std::vector<std::uint32_t> faces;
+    std::size_t nodes_per_leaf{};
+    std::uint64_t live_revision{};
+    int sample() const;
+    void step(double dt);
+};
+
+struct Collider {
+    enum Side { none, west, east, south, north };
+    int pose{};
+    bool surface{};
+    bool walk_support = true;
+    double radius_scale = 1;
+    Vec center, radius, minimum, maximum;
+    std::array<Vec, 3> axes;
+    void update(const Mat& matrix);
+};
+
+using PhysicsLaw = void (*)(const double*, double*);
+
+enum class WalkOperation : std::int64_t { reset = 1, look, use, doors, walk, stop, place, open_door, spawn, dial };
+enum class WalkStance { standing, bend, crouch };
+struct WalkCommand {
+    WalkOperation operation;
+    std::array<double, 4> parameters{};
+};
+
+struct WalkActor {
+    Vec position{};
+    double yaw{}, pitch{};
+    static constexpr double eye_height = 1.65;
+    double eye_level = eye_height, lean_distance{};
+    double height() const { return eye_level; }
+    Point2 velocity{};
+    double vertical_velocity{};
+    bool grounded = true;
+    std::vector<Collider::Side> contacts;
+};
+
+// The walker's world as data: what Walk / Collide owns and what it sends on its state wire. Copyable, so a reader
+// keeps its own mirror; the physics law it was loaded with is named so a copy can load its own.
+struct WalkState : WalkActor {
+    Vec minimum, maximum, spawn, start_direction;
+    double move_speed{}, run_multiplier{}, jump_speed{}, sensitivity{};
+    static constexpr double radius = .25;
+    static constexpr double bend_eye_height = 1.36, crouch_eye_height = 1.03;
+    std::vector<Mat> poses;
+    std::vector<Door> doors;
+    std::vector<Curtain> curtains;
+    std::vector<Collider> colliders;
+    std::vector<double> geometry_override;
+    std::uint64_t geometry_override_revision{};
+    // Counts the doors' and curtains' moves, so a reader sees that they moved without being told by the mover.
+    std::uint64_t motion_revision{};
+    std::vector<Support> surfaces;
+    std::map<std::string, std::size_t> physics_in, physics_out;
+    std::vector<double> inputs, outputs;
+    // The weather vane's cross and arrow: one pose turned about the mast from the heading they were built at.
+    int vane_pose{};
+    Vec vane_pivot{};
+    double vane_built_heading{}, vane_heading{};
+    std::filesystem::path physics_file;
+    std::string physics_entry;
+    // The compiled vertical law, loaded by whoever booted the world; a copy shares the same law.
+    PhysicsLaw physics{};
+};
+
+struct WalkWorld : WalkState {
+    WalkWorld() = default;
+    // A walker of its own from a world's data, with its own copy of the physics law.
+    explicit WalkWorld(const WalkState& state) : WalkState(state) {}
+    void input(const char* name, double value);
+    Vec heading() const;
+    Vec eye() const;
+    int apply(const WalkCommand& command);
+    int apply(WalkActor& actor, const WalkCommand& command);
+    // The doors and curtains move by the time the walker's tick is given.
+    bool move_doors(double dt);
+    bool turn_vane(double heading_deg);
+
+private:
+    void horizontal(const Vec& previous, Vec& target);
+    void vertical(double dt);
+    void reset();
+    void look(double x, double y);
+    const Door* use();
+    void walk(double dt, double forward, double strafe, bool sprint, bool jump,
+              WalkStance stance = WalkStance::standing);
+};
+
+} // namespace studio

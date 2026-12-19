@@ -1,0 +1,128 @@
+#pragma once
+// The Phong board: four chips on one table (scene, shade, resolve, panel). It reads only its pins and its own table.
+// The resolve chip sends the render job's inputs to the tensor state library as request packets on its work wire,
+// ahead of each work order, and learns that an order is drawn from the library's settled pin.
+#include "tool_api.h"
+#include <array>
+#include <string>
+#include <utility>
+#include <vector>
+#include <cstdint>
+
+namespace studio::machines {
+inline constexpr const char* phong_row_names[]{"phong_scene","phong_shade","phong_resolve","phong_panel"};
+
+// A frame request: width, height, redraw, exposure, then the request's sequence number.
+using PhongRequest = std::array<double,5>;
+// A screen frame on a monitor wire (the layout of the shell's VideoFrame).
+struct PhongScreen { std::uint64_t sequence{}; std::uint32_t texture{}, width{}, height{}, feed{}; };
+// Where the render job's inputs live in the library, and the card's budget.
+struct PhongAddresses {
+    std::uint64_t card{}, frame{}, image{}, slime{}, view{}, screens{}, budget{};
+    // The draw's other inputs: state record k (phong_state_*) lives at state + k, written whenever its wire brings a
+    // new one. The draw jobs read them from the library under their ticket.
+    std::uint64_t state{};
+    // The house's objects: object class k's object, as the object store's changes keep it, lives at objects + k.
+    std::uint64_t objects{};
+    // The graphics workers the render job is installed on (worker number, the adapter name the library reports) and
+    // the job's first program. The shell reports the adapter it opened (shell.gpu); the board picks the worker.
+    std::vector<std::pair<std::uint64_t,std::string>> devices;
+    std::uint64_t program{};
+};
+// The draw's state inputs, one wire each into the resolve chip (pins phong_state_pin + k). Each signal is a U8 tensor
+// holding the record; the library keeps the newest.
+enum PhongStateInput : int {
+    phong_state_panel,    // PhongPanelState, from the panel chip
+    phong_state_poses,    // the walker's poses, 16 floats each, from Walk / Collide
+    phong_state_routing,  // PhongRouting, the video matrix's routing
+    phong_state_camera,   // the Player Camera's status (machines::camera_status), F64 values
+    phong_state_lighting, // Light's lighting: a LightState, then its source mix (F64, 3 per source)
+    phong_state_importance, // the emissive groups in importance order (F64 group ids, [-1] when none)
+    phong_state_inputs    // the sky is an object (the register's sky object), on the objects input
+};
+inline constexpr int phong_state_pin = 11;
+// The object store's changes (machines/object_store.h) come in on the pin after the state inputs.
+inline constexpr int phong_objects_pin = phong_state_pin + phong_state_inputs;
+// The video matrix's routing as the draw needs it: which feeds an output takes, which cables are seated, and the
+// frames the matrix and the VCR still hold.
+struct PhongRouting {
+    std::uint32_t present{}, sources{};
+    std::array<std::uint8_t,8> needs{};       // feed k is taken by an output (or the recording VCR)
+    std::uint8_t map_dvi{}, slime_dvi{}, slime_mixed{}, vcr_connected{}, vcr_recording{};
+    std::array<std::uint8_t,3> reserved{};
+    std::array<std::uint64_t,4> inputs{};     // each feed's held frame
+    std::array<std::uint64_t,3> delivered{};  // each output's last frame
+    std::uint64_t slime_mixer_after{}, vcr_seen{};
+    bool operator==(const PhongRouting&) const = default;
+};
+inline constexpr int phong_slime_feed = 3;
+// A frame the matrix, its mixer or the VCR may still read: its slot must not be drawn over.
+inline bool phong_retains(const PhongRouting& r, std::uint32_t feed, std::uint64_t sequence) {
+    const bool mixer_pending = (feed != phong_slime_feed || (r.slime_mixed && sequence > r.slime_mixer_after)) &&
+                               feed < r.inputs.size() && r.inputs[feed] <= sequence;
+    const bool vcr_pending = feed == phong_slime_feed && r.vcr_connected && r.slime_mixed && r.vcr_seen < sequence;
+    bool delivered = false;
+    for (const auto d : r.delivered) delivered |= d == sequence;
+    return sequence && (mixer_pending || vcr_pending || delivered);
+}
+// The jobs on the graphics worker, one program each: the frame and feeds, the slime, the inventory images.
+enum PhongJob : std::uint64_t { phong_job_frame, phong_job_slime, phong_job_image, phong_jobs };
+// The graphics worker the render jobs run on: device + 1, the first job's program (job k is program + k), and the view
+// input's length.
+struct PhongDevice { std::uint64_t device{}, program{}; };
+// The library's settled record {card, base, work id, status}.
+using PhongSettled = std::array<std::uint64_t,4>;
+
+// What the resolve chip reports: the newest request it ordered, the orders it made and saw drawn, the last failure
+// the library settled, and the screens it holds.
+struct PhongWorkState {
+    std::uint64_t issued{}, generation{}, finished{}, failures{}, last_status{};
+    std::array<PhongScreen,2> screens{};
+    std::uint64_t revision{};
+};
+
+enum PhongAction : std::int32_t { phong_coverage, phong_aa, phong_renderer, phong_redraw, phong_ev, phong_softness,
+                                  phong_lane };
+// The feed lanes: one per video feed the board draws (player, studio, map, slime), each with its own settings. The
+// FEED LANE switch picks which lane the knobs show and set; on a switch their servos turn them to that lane's.
+inline constexpr int phong_lanes = 4;
+struct PhongLane {
+    std::int64_t coverage{}, aa{2}, redraw{};
+    double ev{}, softness{1.};
+    bool operator==(const PhongLane&) const = default;
+};
+// A servo'd control's speed, travels a second (servo_chip.SERVO_RATE).
+inline constexpr double phong_servo_rate = 1.5;
+struct PhongControl { std::int32_t action{}, steps{}; };
+using PhongProfile = std::array<double,6>;
+// The front panel: its switches and dials and the digits it shows.
+struct PhongPanelState {
+    std::int64_t powered{}, coverage{}, aa{}, renderer{}, redraw{};   // the selected lane's (renderer: the board's)
+    double ev{}, softness{};
+    std::array<std::int64_t,30> digits{};
+    std::uint64_t revision{};
+    std::int64_t lane{};                               // the FEED LANE switch
+    std::array<PhongLane,phong_lanes> lanes{};          // each feed's settings
+    // Where each knob's servo has got to, 0..1 of its travel, in PhongAction order (lane last).
+    std::array<double,7> knobs{};
+};
+inline constexpr double phong_ev_limit = 6., phong_filter_limit = 3.;
+
+// Chip pins.
+//  scene   (0): 0 view in, 1 importance in, 2 context out (to shade), 3 importance out (F64 tensor of group ids),
+//               4 importance out to the resolve chip.
+//  shade   (1): 0 context in, 1 linear out (to resolve).
+//  resolve (2): 0 work out (request packets and work orders, to the library), 1/2 image in (local, Ethernet),
+//               3 frame request in, 4 slime frame in (a U8 tensor whose first word is its revision; written
+//               to the slime input ahead of the slime's own order), 5 linear in, 6/7 projector / lab TV screen in,
+//               8 device in, 9 settled in (from the library), 10 work state out, 11.. the state inputs, then the
+//               object store's changes.
+//  panel   (3): 0 profile in, 1 controls in, 2 panel state out, 3 panel state out to the resolve chip (a U8 tensor),
+//               4 room clock in (ClockSample): the servos' time.
+// The four rows "phong_scene", "phong_shade", "phong_resolve", "phong_panel", each made with no arguments. Settings
+// (all four): the PhongAddresses (library addresses, graphics workers, first program) and the ten-digit glyph table.
+ITool* make_phong_scene();
+ITool* make_phong_shade();
+ITool* make_phong_resolve();
+ITool* make_phong_panel();
+} // namespace studio::machines
