@@ -7,7 +7,16 @@
 #include "tensor_state_library_tool.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 
-#include <SDL3/SDL.h>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#pragma comment(lib,"opengl32.lib")
+#pragma comment(lib,"user32.lib")
+#pragma comment(lib,"gdi32.lib")
 
 #include <algorithm>
 #include <array>
@@ -62,13 +71,22 @@ enum : unsigned {
     X(void,DrawArrays,(GLenum,GLint,GLsizei)) X(void,ReadPixels,(GLint,GLint,GLsizei,GLsizei,GLenum,GLenum,void*)) \
     X(void,Finish,()) X(GLenum,GetError,())
 
+// An OpenGL entry point of the current context: wglGetProcAddress for the extensions, opengl32 for 1.1.
+void* proc(const char* name) {
+    void* p = reinterpret_cast<void*>(wglGetProcAddress(name));
+    if (!p || p == reinterpret_cast<void*>(1) || p == reinterpret_cast<void*>(2) || p == reinterpret_cast<void*>(3) ||
+        p == reinterpret_cast<void*>(-1))
+        p = reinterpret_cast<void*>(GetProcAddress(GetModuleHandleA("opengl32.dll"),name));
+    return p;
+}
+
 struct Gl {
 #define PR_DECLARE(R,N,A) R (*N) A = nullptr;
     PR_GL_FUNCTIONS(PR_DECLARE)
 #undef PR_DECLARE
     bool load() {
         bool ok = true;
-#define PR_LOAD(R,N,A) N = reinterpret_cast<R(*)A>(reinterpret_cast<void*>(SDL_GL_GetProcAddress("gl" #N))); ok = ok && N;
+#define PR_LOAD(R,N,A) N = reinterpret_cast<R(*)A>(proc("gl" #N)); ok = ok && N;
         PR_GL_FUNCTIONS(PR_LOAD)
 #undef PR_LOAD
         return ok;
@@ -215,16 +233,34 @@ public:
     // Opens the hidden window's context and the programs; false (and why) when no context opens.
     bool open(const std::string& geometry, std::string& error) {
         if (context_) return true;
-        if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) { error = SDL_GetError(); return false; }
-        video_ = true;
-        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION,4);
-        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION,3);
-        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK,SDL_GL_CONTEXT_PROFILE_CORE);
-        SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE,24);
-        window_ = SDL_CreateWindow("phong_raster",16,16,SDL_WINDOW_OPENGL|SDL_WINDOW_HIDDEN);
-        if (!window_) { error = SDL_GetError(); close(); return false; }
-        context_ = SDL_GL_CreateContext(window_);
-        if (!context_ || !SDL_GL_MakeCurrent(window_,context_)) { error = SDL_GetError(); close(); return false; }
+        // A hidden window's device context, a bootstrap context for the extension, then the 4.3 core context.
+        static const wchar_t* window_class = L"nodus_phong_raster";
+        WNDCLASSW cls{};
+        cls.lpfnWndProc = DefWindowProcW;
+        cls.hInstance = GetModuleHandleW(nullptr);
+        cls.lpszClassName = window_class;
+        RegisterClassW(&cls);
+        window_ = CreateWindowExW(0,window_class,L"",WS_POPUP,0,0,1,1,nullptr,nullptr,cls.hInstance,nullptr);
+        if (!window_) { error = "Cannot make the Phong raster's window"; return false; }
+        dc_ = GetDC(window_);
+        PIXELFORMATDESCRIPTOR pixel{};
+        pixel.nSize = sizeof(pixel);
+        pixel.nVersion = 1;
+        pixel.dwFlags = PFD_DRAW_TO_WINDOW|PFD_SUPPORT_OPENGL|PFD_DOUBLEBUFFER;
+        pixel.iPixelType = PFD_TYPE_RGBA;
+        pixel.cColorBits = 32;
+        pixel.cDepthBits = 24;
+        const int format = ChoosePixelFormat(dc_,&pixel);
+        if (!format || !SetPixelFormat(dc_,format,&pixel)) { error = "No pixel format for the Phong raster"; close(); return false; }
+        const HGLRC bootstrap = wglCreateContext(dc_);
+        if (!bootstrap || !wglMakeCurrent(dc_,bootstrap)) { error = "No bootstrap OpenGL context"; if (bootstrap) wglDeleteContext(bootstrap); close(); return false; }
+        using CreateAttribs = HGLRC (WINAPI*)(HDC,HGLRC,const int*);
+        const auto create = reinterpret_cast<CreateAttribs>(proc("wglCreateContextAttribsARB"));
+        const int attributes[]{0x2091,4,0x2092,3,0x9126,0x1,0};   // major 4, minor 3, core profile
+        context_ = create ? create(dc_,nullptr,attributes) : nullptr;
+        wglMakeCurrent(nullptr,nullptr);
+        wglDeleteContext(bootstrap);
+        if (!context_ || !wglMakeCurrent(dc_,context_)) { error = "No OpenGL 4.3 core context"; close(); return false; }
         if (!gl_.load()) { error = "The OpenGL 4.3 entry points did not load"; close(); return false; }
         try {
             mesh_program_ = program(mesh_vertex,mesh_fragment);
@@ -254,7 +290,7 @@ public:
         return true;
     }
     void close() {
-        if (context_ && window_ && SDL_GL_MakeCurrent(window_,context_)) {
+        if (context_ && wglMakeCurrent(dc_,context_)) {
             for (auto& feed : feeds_) for (auto& t : feed) release(t);
             release(still_);
             if (mesh_buffer_) gl_.DeleteBuffers(1,&mesh_buffer_);
@@ -265,14 +301,16 @@ public:
             if (cloud_program_) gl_.DeleteProgram(cloud_program_);
             mesh_buffer_ = cloud_buffer_ = mesh_vao_ = cloud_vao_ = mesh_program_ = cloud_program_ = 0;
         }
-        if (context_) SDL_GL_DestroyContext(context_);
-        if (window_) SDL_DestroyWindow(window_);
+        wglMakeCurrent(nullptr,nullptr);
+        if (context_) wglDeleteContext(context_);
+        if (window_ && dc_) ReleaseDC(window_,dc_);
+        if (window_) DestroyWindow(window_);
         context_ = nullptr;
         window_ = nullptr;
-        if (std::exchange(video_,false)) SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        dc_ = nullptr;
     }
 
-    bool current() const { return context_ && SDL_GL_MakeCurrent(window_,context_); }
+    bool current() const { return context_ && wglMakeCurrent(dc_,context_); }
 
     // Draws the scene into the target for this view; the target is made or resized to fit.
     void draw_scene(Target& target, int width, int height, GLenum format, const PhongRasterView& view) {
@@ -396,9 +434,9 @@ private:
     }
 
     Gl gl_;
-    SDL_Window* window_{};
-    SDL_GLContext context_{};
-    bool video_{};
+    HWND window_{};
+    HDC dc_{};
+    HGLRC context_{};
     GLuint mesh_program_{}, cloud_program_{}, mesh_vao_{}, mesh_buffer_{}, cloud_vao_{}, cloud_buffer_{};
     GLsizei vertices_{};
     std::array<std::array<Target,2>,4> feeds_{};
@@ -485,7 +523,7 @@ private:
     std::string open() {
         std::string error;
         if (!raster_.ready() && !raster_.open(s_.geometry,error)) return error.empty() ? "no context" : error;
-        return raster_.current() ? std::string{} : std::string(SDL_GetError());
+        return raster_.current() ? std::string{} : std::string("The Phong raster context is not current");
     }
 
     // ---- a work ticket: the draw the Phong board ordered, its inputs read from the library.
