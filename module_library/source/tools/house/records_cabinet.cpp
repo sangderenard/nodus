@@ -79,8 +79,9 @@ int file_now(Drawers& d, const CabinetRecord& r, std::uint64_t& rowid) {
 // ---- the database file -------------------------------------------------------------------------------------------
 // A canvas save keeps a table's class (its layout) but not the values of its object's fields, so the cabinet's file is
 // this row's saved settings: serialize writes the drawers as they stand (read from the table object the row last ran
-// on), and deserialize holds what it read until the row's turn, when it puts every field back. First in the machine's
-// table, before the power board: the file is the cabinet's own steel, it needs no power and comes back before any BIOS.
+// on), and deserialize holds what it read until the row's turn, when it puts every field back. The first BIOS row: on the
+// turn the cabinet comes on it puts the drawers back before format and recover look at them; until then it keeps what it
+// read, so a save of a cabinet that has not come on writes the file it was loaded with.
 constexpr const char* kFileFields[] = {"header", "stage", "receipts", "slots", "journal", "data", "indexes", "active"};
 
 class File final : public CabinetRow {

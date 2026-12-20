@@ -11,7 +11,7 @@
 //   map_unit ...                                                            (build_objects reads these too)
 //
 //   Records cabinet (machine, in the House)
-//     Records cabinet drawers: cabinet_file | power_latch | flow_break | flow_if(boot) | cabinet_format | cabinet_recover |
+//     Records cabinet drawers: power_latch | flow_break | flow_if(boot) | cabinet_file | cabinet_format | cabinet_recover |
 //       cabinet_load | flow_end | cabinet_intake | cabinet_mill_cert | cabinet_encode | cabinet_journal | cabinet_insert |
 //       cabinet_index | cabinet_query | cabinet_receipt
 //   BIOS rows: cabinet_format, cabinet_recover, cabinet_load (the starting records are its settings).
@@ -143,12 +143,13 @@ void build_records(HouseBuild& h) {
     auto* cabinet = h.machine(h.house, name);
     const int table = h.table(cabinet, name + " drawers");
     h.table_class(cabinet, table, cabinet_class_text(shape));
-    // The database file first, before the power board: a canvas save keeps no field values, so its settings are the drawers.
-    h.row(cabinet, table, "cabinet_file", saved(CabinetFileSettings{}));
+    // The database file is the first BIOS row: a canvas save keeps no field values, so its settings are the drawers, put
+    // back on the turn the cabinet comes on, before format looks at them.
     CabinetLoadSettings load;
     load.records = records;
     const auto stage = h.power_board(cabinet, table, latch_settings(3, 1.0, 0.0, 1),
-                                     {{"cabinet_format", saved(CabinetNoSettings{house::magic("CFMT")})},
+                                     {{"cabinet_file", saved(CabinetFileSettings{})},
+                                      {"cabinet_format", saved(CabinetNoSettings{house::magic("CFMT")})},
                                       {"cabinet_recover", saved(CabinetNoSettings{house::magic("CRCV")})},
                                       {"cabinet_load", saved(load)}});
     (void)stage;

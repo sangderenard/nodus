@@ -11,7 +11,9 @@
 // reads the delivered angle. The commanded peak is still the one measured (from the chip's own value, not the row's).
 // The declared law (settings, per tool): each stroke wears the tool by `wear_per_stroke` times the commanded bend as a fraction
 // of a right angle; the delivered bend falls short of the commanded by `shortfall_deg_per_wear` degrees for each unit of wear
-// the tool has (a worn die bends less). The record carries the brake's stroke number (house-wide, from 1), the tool's name,
+// the tool has (a worn die bends less). The house derives both from the brake's materials (engine_toy
+// sheet_metal_parts.brake_wear_law: the stock's plastic moment on the nose bar, Archard wear of the nose, Gardiner
+// springback of the larger nose radius), so the unit of wear is a metre of nose radius. The record carries the brake's stroke number (house-wide, from 1), the tool's name,
 // the tool's own stroke number, its wear after the stroke, the commanded and delivered bend, and the time.
 // Saved state: the settings (magic 'BWER', version 1) carry the stroke counter and each tool's strokes and wear, so a saved
 // canvas brings the brake back as worn as it was.

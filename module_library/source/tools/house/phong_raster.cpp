@@ -891,8 +891,11 @@ public:
                 throws_.push_back({blade->second,instances.size(),p.transform[13]});
             if (scene_.hal_indicators.contains(p.source))
                 key_lamps_.push_back({p.source,instances.size(),p.material,p.material});
+            if (p.source >= buffer_of_source_.size()) buffer_of_source_.resize(p.source+1,~std::size_t(0));
+            buffer_of_source_[p.source] = instances.size();
             instances.push_back({p.transform,p.material,p.pose,p.phong_segment,p.light_surface});
         }
+        instances_ = instances;
         for (const auto* lights : {&scene_.lights,&scene_.grouped})
             for (const auto& light : *lights) if (!light.profile.empty()) sources_.emplace_back(light.profile,light.group);
         std::sort(sources_.begin(),sources_.end());
@@ -964,6 +967,7 @@ public:
                 }
             }
             integer(phong_,(std::string("turing_ssbo_")+name).c_str(),unit);
+            if (unit < 4) { material_textures_[std::size_t(unit)] = bound_; material_floats_[std::size_t(unit)] = count; }
         }
         for (const auto& [name,unit,texel] : {std::tuple{"uEmitUv",4,std::array<std::uint8_t,4>{0,255,128,255}},
                 {"uColorUv",5,{255,255,255,255}},{"uDepthUv",6,{128,255,255,255}},{"uRemitUv",7,{0,0,0,0}}}) {
@@ -1122,6 +1126,48 @@ public:
         return true;
     }
     const StudioScene& scene() const { return scene_; }
+
+    // The material library's tables, changed in place (the same size as the scene loaded with): each a float a texel,
+    // rows of 256. False when one is not the size the scene drew with: then the scene loads again.
+    bool set_material_tables(const std::map<std::string,std::vector<std::uint8_t>>& blobs) {
+        static constexpr const char* names[]{"pbr","phong","enamel","texstack"};
+        for (std::size_t k = 0; k < 4; ++k) {
+            const auto found = blobs.find(names[k]);
+            if (found != blobs.end() && found->second.size() != material_floats_[k]*sizeof(float)) return false;
+        }
+        constexpr std::size_t width = 256;
+        for (std::size_t k = 0; k < 4; ++k) {
+            const auto found = blobs.find(names[k]);
+            if (found == blobs.end() || !material_floats_[k]) continue;
+            const std::size_t padded = std::max<std::size_t>(width,(material_floats_[k]+width-1)/width*width);
+            std::vector<float> values(padded);
+            std::memcpy(values.data(),found->second.data(),found->second.size());
+            gl_.ActiveTexture(GL_TEXTURE0+GLenum(k));
+            gl_.BindTexture(GL_TEXTURE_2D,material_textures_[k]);
+            gl_.TexSubImage2D(GL_TEXTURE_2D,0,0,0,GLsizei(width),GLsizei(padded/width),GL_RED,GL_FLOAT,values.data());
+            if (k == 0) for (auto& lamp : key_lamps_) lamp.rgb = {-1.,-1.,-1.};   // the lamps' radiance goes back on
+        }
+        return true;
+    }
+    // What each instance is made of (the material library's pairs: instance, render record), into the instance buffer.
+    // An instance keeps its pass (opaque or glass) as the scene sorted it.
+    void set_instance_materials(const std::uint32_t* pairs, std::size_t count) {
+        bool changed = false;
+        for (std::size_t i = 0; i < count; ++i) {
+            const std::size_t source = pairs[2*i];
+            const GLint material = GLint(pairs[2*i+1]);
+            if (source >= buffer_of_source_.size() || buffer_of_source_[source] == ~std::size_t(0)) continue;
+            const std::size_t at = buffer_of_source_[source];
+            if (std::size_t(material) >= material_floats_[0]/16 || instances_[at].material == material) continue;
+            instances_[at].material = material;
+            changed = true;
+            for (auto& lamp : key_lamps_)
+                if (lamp.instance == at) { lamp.off = material; lamp.last = -1; }
+        }
+        if (!changed) return;
+        gl_.BindBuffer(GL_ARRAY_BUFFER,instances_buffer_);
+        gl_.BufferSubData(GL_ARRAY_BUFFER,0,GLsizeiptr(instances_.size()*sizeof(Instance)),instances_.data());
+    }
 
     // The walker's poses (the library's poses input: 16 floats each); fewer than the scene's keeps the scene's own.
     void set_poses(const float* data, std::size_t count) {
@@ -2336,6 +2382,10 @@ void main() {
     std::vector<Blade> throws_;
     std::vector<KeyLamp> key_lamps_;
     std::array<float,3> lamp_radiance_{};
+    std::vector<Instance> instances_;                       // the instance buffer's own copy (materials change in it)
+    std::vector<std::size_t> buffer_of_source_;             // an instance line's place in the instance buffer
+    std::array<GLuint,4> material_textures_{};
+    std::array<std::size_t,4> material_floats_{};
     std::array<ScreenTexture,std::size_t(Screen::count)> screens_{};
     std::map<unsigned,std::uint64_t> mesh_revisions_;
     M4 sun_{}, sky_matrix_{};
@@ -2712,8 +2762,9 @@ public:
     // 0..3 video out (pixels), 4 still preview out, 5 inputs mirror in, 6 scene in, 7 mesh in, 8..12 the material tables in,
     // 13 sky texture, 14 cloud texture, 15 sky state (the heavens' pins 'to Phong'), 16 projector frame, 17 Lab TV frame,
     // 18 console overlay, 19 console roster, 20 console view, 21 map player, 22 blueprint, 23 light profile, 24 linear
-    // monitor, 25 HDR monitor, 26 key lamps, 27 transfer throws, 28 mesh updates, 29 curtain samples.
-    int32_t row_port_count() const override { return 40; }
+    // monitor, 25 HDR monitor, 26 key lamps, 27 transfer throws, 28 mesh updates, 29 curtain samples, ... 40 instance
+    // materials (the material library's).
+    int32_t row_port_count() const override { return 41; }
     ToolRowPort row_port(int32_t i) const override {
         static constexpr const char* names[]{"player video","studio video","map video","slime video"};
         static constexpr const char* tables[]{"pbr","phong","enamel","texstack","inventory materials"};
@@ -2733,6 +2784,7 @@ public:
             static constexpr const char* poses[]{"inventory part poses","tone glyph poses","monitor knob pose","light panel knob poses"};
             return {ToolPortKind::Argument,0.f,.42f+.033f*float(i-13),poses[i-36],8};
         }
+        if (i == 40) return {ToolPortKind::Argument,0.f,.42f+.033f*float(i-13),"instance materials",8};
         return {};
     }
 
@@ -2788,15 +2840,25 @@ private:
             scene_dirty_ = true;
         }
         // The material tables, one port each (pbr, phong, enamel, texstack: float32 rows; inventory-materials: the catalogue).
+        // A loaded scene takes a changed table in place (materials_dirty_); a changed catalogue loads the scene again.
         static constexpr const char* tables[]{"pbr","phong","enamel","texstack","inventory-materials"};
         for (int k = 0; k < 5; ++k)
             for (std::uint64_t handle{}; port->consume(port->host,8+k,&handle,sizeof(handle),&bytes);) {
                 if (bytes != sizeof(handle)) continue;
                 auto blob = bytes_of(handle,true);
                 if (blob.empty()) continue;
-                scene_.materials[tables[k]] = std::move(blob);
-                scene_dirty_ = true;
+                auto& held = scene_.materials[tables[k]];
+                if (held == blob) continue;
+                const bool in_place = k < 4 && !held.empty() && held.size() == blob.size() && raster_.studio();
+                held = std::move(blob);
+                if (in_place) materials_dirty_ = true;
+                else scene_dirty_ = true;
             }
+        // What each instance is made of (the material library: pairs of u32 instance, render record), newest kept.
+        drain(port,40,[&](std::uint64_t handle) {
+            auto b = bytes_of(handle,true);
+            if (b.size()%8 == 0) { instance_materials_.resize(b.size()/4); std::memcpy(instance_materials_.data(),b.data(),b.size()); instance_materials_dirty_ = true; }
+        });
         // The heavens' records (U8 tensors of the board's own structs), newest kept.
         drain(port,13,[&](std::uint64_t handle) {
             const auto b = bytes_of(handle,true);
@@ -3052,9 +3114,23 @@ private:
             scene_dirty_ = false;
             raster_.load_studio(s_.shaders,scene_);
             poses_dirty_ = true;
+            instance_materials_dirty_ = !instance_materials_.empty();
             for (auto& picture : pictures_) picture.dirty = !picture.rgba.empty();
             curtains_dirty_ = true;
             for (std::size_t k = 0; k < pose_changes_.size(); ++k) pose_changes_dirty_[k] = !pose_changes_[k].empty();
+        }
+        if (scene_dirty_) materials_dirty_ = false;
+        if (materials_dirty_ && raster_.studio()) {
+            materials_dirty_ = false;
+            if (!raster_.studio()->set_material_tables(scene_.materials) && scene_complete()) {
+                raster_.load_studio(s_.shaders,scene_);
+                poses_dirty_ = curtains_dirty_ = true;
+                instance_materials_dirty_ = !instance_materials_.empty();
+            }
+        }
+        if (instance_materials_dirty_ && raster_.studio()) {
+            instance_materials_dirty_ = false;
+            raster_.studio()->set_instance_materials(instance_materials_.data(),instance_materials_.size()/2);
         }
         if (poses_dirty_ && raster_.studio()) {
             const auto found = inputs_.find(s_.phong.addresses.state+phong_state_poses);
@@ -3311,7 +3387,8 @@ private:
     std::vector<std::pair<std::string,std::string>> light_sources_;
     bool sources_fixed_{};   // Light's own source list (port 34) is held
     bool curtains_dirty_{};
-    bool scene_dirty_{}, poses_dirty_{};
+    bool scene_dirty_{}, poses_dirty_{}, materials_dirty_{}, instance_materials_dirty_{};
+    std::vector<std::uint32_t> instance_materials_;
     std::uint64_t sequence_{};
 };
 

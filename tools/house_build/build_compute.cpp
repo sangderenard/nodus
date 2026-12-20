@@ -31,6 +31,7 @@
 #include "house/game_audio.h"
 #include "house/video_switch.h"
 #include "house/still_spool.h"
+#include "house/material_library.h"
 #include "stack_fan_settings.h"
 #include "tensor_mint_settings.h"
 
@@ -757,12 +758,15 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
     // The Phong raster row's inputs are on its own ports, never the library's: the resolve chip's mirror of the render job's
     // inputs, and the scene's files, read once as the rack comes on (a board of file rows, one wire to each scene port).
     // Every raster row has its own scene (a handle goes to one consumer), so the HDR stills' raster rows get a board of
-    // file rows of their own.
+    // file rows of their own. With a material library on the rack the five tables come from the library instead.
+    const bool material_library = h.has("map_material_library");
     const auto lay_scene_files = [&](const std::string& label, int raster_table, int raster_row) {
         const char* const files[]{"studio-property.sdl.txt","geometry.f32","pbr.f32","phong.f32","enamel.f32","texstack.f32",
                                   "inventory-materials.txt"};
+        const int file_count = material_library ? 2 : 7;
         Layout scene_files;
-        for (const char* file : files) {
+        for (int k = 0; k < file_count; ++k) {
+            const char* file = files[k];
             const auto path = h.packaged(file).u8string();
             scene_files.bios.push_back(row_of("file_source",FileSourceSettings{std::string(path.begin(),path.end())}));
         }
@@ -770,7 +774,7 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
         const int scene_table = board(h, R, label, cls("PhongSceneFiles"), scene_files, &scene_first);
         (void)scene_first;
         // The file rows follow the board's latch, break and if: row 3 on. Property text, mesh, then the five tables.
-        for (int k = 0; k < 7; ++k) edge(R, scene_table, pin(3 + k, 0), raster_table, pin(raster_row, 6 + k), tensor_fifo(2));
+        for (int k = 0; k < file_count; ++k) edge(R, scene_table, pin(3 + k, 0), raster_table, pin(raster_row, 6 + k), tensor_fifo(2));
     };
     if (rack.raster >= 0 && rack.phong >= 0) {
         edge(R, rack.phong, pin(rack.phong_resolve, phong_mirror_pin), rack.raster, pin(rack.raster_row, 5), tensor_fifo(512));
@@ -778,6 +782,60 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
     }
     for (std::size_t k = 0; k < still_rasters.size(); ++k)
         lay_scene_files("Still scene files " + std::to_string(k), still_rasters[k].table, still_rasters[k].row);
+    // The material library (house/material_library.h): its board's rows behind its power board. The library's file and
+    // the package's seven files are BIOS rows; load, define, assign, wear, query and publish are its work. It publishes
+    // the material tables and the instance materials to every raster (its ports 8..12 and 40).
+    for (auto& line : h.lines_of("map_material_library")) {
+        const auto placement = q(line);
+        std::vector<std::string> chips;
+        for (std::string chip; line >> std::quoted(chip);) chips.push_back(chip);
+        const std::vector<std::string> rows{"matlib_file","matlib_load","matlib_define","matlib_assign","matlib_wear",
+                                            "matlib_query","matlib_publish"};
+        if (chips != rows) throw std::runtime_error(placement + ": the material library board's chips are not its rows");
+        std::vector<std::pair<int,int>> rasters;
+        if (rack.raster >= 0) rasters.emplace_back(rack.raster, rack.raster_row);
+        for (const auto& still : still_rasters) rasters.emplace_back(still.table, still.row);
+        if (rasters.empty()) throw std::runtime_error(placement + ": a material library with no raster to draw with it");
+        // the shape: the package's own files
+        const char* const files[]{"pbr.f32","phong.f32","enamel.f32","texstack.f32","inventory-materials.txt",
+                                  "material-library.txt","material-assignments.bin"};
+        std::uintmax_t sizes[7]{};
+        for (int k = 0; k < 7; ++k) sizes[k] = std::filesystem::file_size(h.packaged(files[k]));
+        const auto listed = read_text(h.packaged("material-library.txt"));
+        studio::machines::MatlibShape shape;
+        shape.materials = std::size_t(std::count(listed.begin(), listed.end(), '\n')) + 256;   // room for new materials
+        shape.assignments = std::size_t(sizes[6] / studio::machines::matlib_assignment_file_bytes);
+        shape.render_records = std::size_t(sizes[0] / 4 / 16);
+        if (!shape.render_records) throw std::runtime_error(placement + ": the package's pbr table is empty");
+        for (int k = 0; k < 4; ++k) shape.stride[k] = std::uint32_t(sizes[k] / 4 / shape.render_records);
+        shape.catalogue_bytes = std::size_t(sizes[4]) + 4096;
+        Layout spec;
+        spec.bios.push_back(row_of("matlib_file", studio::machines::MatlibFileSettings{}));
+        for (const char* file : files) {
+            const auto path = h.packaged(file).u8string();
+            spec.bios.push_back(row_of("file_source", FileSourceSettings{std::string(path.begin(), path.end())}));
+        }
+        spec.work.push_back(row_of("matlib_load", studio::machines::MatlibNoSettings{house::magic("MLOD")}));
+        spec.work.push_back(row_of("matlib_define", studio::machines::MatlibNoSettings{house::magic("MDEF")}));
+        spec.work.push_back(row_of("matlib_assign", studio::machines::MatlibNoSettings{house::magic("MASG")}));
+        spec.work.push_back(row_of("matlib_wear", studio::machines::MatlibNoSettings{house::magic("MWEA")}));
+        spec.work.push_back(row_of("matlib_query", studio::machines::MatlibNoSettings{house::magic("MQRY")}));
+        spec.work.push_back(row_of("matlib_publish", studio::machines::MatlibPublishSettings{std::uint32_t(rasters.size())}));
+        const auto timing = timing_product(h);
+        const auto class_text = studio::machines::matlib_class_text(shape);
+        int first = 0;
+        const int t = board(h, R, placement, timing.empty() ? class_text : timed_class(h, timing, class_text), spec, &first);
+        if (!timing.empty()) lay_timing_card(h, R, t, timing);
+        // the seven files (BIOS rows 4..10, after the latch, break, if and the library's file) to the load's pins
+        for (int k = 0; k < 7; ++k) edge(R, t, pin(4 + k, 0), t, pin(first, k), tensor_fifo(2));
+        const int publish = first + 5;
+        for (std::size_t c = 0; c < rasters.size(); ++c) {
+            const int base = int(6 * c);
+            for (int k = 0; k < 5; ++k)
+                edge(R, t, pin(publish, base + k), rasters[c].first, pin(rasters[c].second, 8 + k), tensor_fifo(2));
+            edge(R, t, pin(publish, base + 5), rasters[c].first, pin(rasters[c].second, 40), tensor_fifo(2));
+        }
+    }
     // Light's sources (the list its mix is read against, raster port 34) and its profile display's picture (port 23).
     if (rack.raster >= 0 && rack.light >= 0) {
         edge(R, rack.light, pin(rack.light_out, 3), rack.raster, pin(rack.raster_row, 34), tensor_fifo(2));

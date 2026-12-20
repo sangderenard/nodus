@@ -391,7 +391,13 @@ void build_fabricators(HouseBuild& h) {
         // Its mark: the decal row on a table of its own beside the output row (a wire has one writer and one reader), drawn in
         // the machine's marking. The brake does not mark: its table holds the stroke counter and tool wear instead.
         if (f.marking == kStrokeRecord) {
-            const auto wear = h.row(p.graph, p.table, "brake_wear", saved(studio::machines::BrakeWearSettings{}));
+            // the brake's wear law, from its materials (engine_toy sheet_metal_parts.brake_wear_law): metres of nose
+            // radius a right-angle fold wears, degrees of bend a metre of it costs
+            studio::machines::BrakeWearSettings brake_law;
+            for (auto& law : h.lines_of("map_brake_wear"))
+                if (!(law >> brake_law.wear_per_stroke >> brake_law.shortfall_deg_per_wear))
+                    throw std::runtime_error("Invalid brake wear law");
+            const auto wear = h.row(p.graph, p.table, "brake_wear", saved(brake_law));
             // Each bend's record (stroke number, tool, commanded and delivered angle) to the output row: the unit's order
             // document names the strokes and the tool its bends were made with.
             const auto bend = packets(int(sizeof(studio::machines::BendRecord)), 16);

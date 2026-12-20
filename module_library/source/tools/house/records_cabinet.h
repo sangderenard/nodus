@@ -14,10 +14,10 @@
 //     query by lot answers the stock and every unit made from it.
 //
 // The rows (the machine's table, in this order; format, recover and load are BIOS rows, run on the turn the machine comes on):
-//   file  cabinet_file     FIRST, before the power board: the database file. A canvas save keeps a table's layout, not its
-//                          fields' values, so this row's saved settings are the drawers' bytes (written from the live
-//                          table object, put back on its first turn after a load)
-//   BIOS  cabinet_format   writes an empty database into the drawers when they hold none
+//   BIOS  cabinet_file     the database file, the first BIOS row. A canvas save keeps a table's layout, not its fields'
+//                          values, so this row's saved settings are the drawers' bytes (written from the live table
+//                          object, put back on the turn the cabinet comes on, before format)
+//         cabinet_format   writes an empty database into the drawers when they hold none
 //         cabinet_recover  replays journal entries that were written ahead and not applied (a crash between turns)
 //         cabinet_load     first power-on only: loads the house's as-installed records (its settings) in bulk
 //   work  cabinet_intake   pin 0 records in (CabinetRecord): admits units to the cabinet's slots while there is room
