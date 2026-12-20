@@ -650,9 +650,9 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
     }
     if (indices.empty()) return;
     free_request_ = std::make_shared<TickRequest>(req);
-    struct InputChannel { int edge; uint64_t reader; int count; bool waits; };
+    struct InputChannel { int edge; uint64_t reader; int count; bool waits; bool any; };
     // A row port's input: an edge ending at the port or a tree wire from another canvas, read by the row itself.
-    struct RowPortInput { GP_TableContext* table; int edge; uint64_t reader; int contact; bool waits; };
+    struct RowPortInput { GP_TableContext* table; int edge; uint64_t reader; int contact; bool waits; bool any; };
     struct ChannelSet {
         int module = -1;
         GP_TableContext* table = nullptr;
@@ -668,6 +668,11 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
         const auto& mod = req.modules[static_cast<size_t>(module)];
         const int8_t own = mod.port_empty ? mod.port_empty->of(contact) : nodus::kPortEmptyTable;
         return own == nodus::kPortEmptyTable || own == nodus::kPortEmptyWait;
+    };
+    // An any port: the table runs once at least one of its any ports holds (with every wait port).
+    const auto any_of = [&](int module, int contact) {
+        const auto& mod = req.modules[static_cast<size_t>(module)];
+        return mod.port_empty && mod.port_empty->of(contact) == nodus::kPortEmptyAny;
     };
     GP_CanvasContext* canvas = tick_canvas(req);
     for (int idx : indices) {
@@ -701,7 +706,7 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
                         auto found = std::find_if(set.inputs.begin(), set.inputs.end(), [&](const auto& entry) {
                             return entry.edge == edge_idx && entry.reader == reader;
                         });
-                        if (found == set.inputs.end()) set.inputs.push_back({edge_idx, reader, 1, waits_of(idx, contact)});
+                        if (found == set.inputs.end()) set.inputs.push_back({edge_idx, reader, 1, waits_of(idx, contact), any_of(idx, contact)});
                         else ++found->count;
                     } else {
                         auto found = std::find_if(set.outputs.begin(), set.outputs.end(), [&](const auto& entry) {
@@ -722,14 +727,14 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
                 for (int port = 0; port < GP_CANVAS_ROW_PORT_STRIDE; ++port) {
                     const int contact = row_port_contact(r, port);
                     const uint64_t reader = canvas_contact_key(canvas, idx, contact);
-                    const bool waits = waits_of(idx, contact);
+                    const bool waits = waits_of(idx, contact), any = any_of(idx, contact);
                     for (const auto& edge : req.edges)
                         if (edge.b_module == idx && edge.b_contact_idx == contact)
-                            set.row_inputs.push_back({set.table, edge.edge_idx, reader, contact, waits});
+                            set.row_inputs.push_back({set.table, edge.edge_idx, reader, contact, waits, any});
                     GP_TableContext* wire = nullptr;
                     int wire_edge = -1;
                     if (gp_canvas_find_tree_wire(canvas, idx, contact, 0, &wire, &wire_edge) && wire)
-                        set.row_inputs.push_back({wire, wire_edge, reader, contact, waits});
+                        set.row_inputs.push_back({wire, wire_edge, reader, contact, waits, any});
                 }
         }
         channels.push_back(std::move(set));
@@ -748,13 +753,15 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
         free_workers_.emplace_back([this, set = std::move(set), snapshot = free_request_]() {
             tl_table_worker = true;
             TickRequest local = *snapshot;
-            // A Free table runs when every input it waits on holds what it takes and every output has room.
+            // A Free table runs when every input it waits on holds what it takes, at least one of its any inputs
+            // (if it has any) holds a packet, and every output has room.
             auto channels_ready = [&]() {
+                bool any_ports = false, any_holds = false;
                 for (const auto& input : set.inputs) {
                     int32_t unread = 0;
-                    if (input.waits && (!gp_table_edge_unread(set.table, input.edge, input.reader, &unread) ||
-                                        unread < input.count))
-                        return false;
+                    const bool read = gp_table_edge_unread(set.table, input.edge, input.reader, &unread) != 0;
+                    if (input.any) { any_ports = true; any_holds = any_holds || (read && unread > 0); continue; }
+                    if (input.waits && (!read || unread < input.count)) return false;
                 }
                 for (const auto& output : set.outputs) {
                     if (!gp_table_edge_can_publish(set.table, output.first, output.second))
@@ -770,9 +777,10 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
                         const auto& input = set.row_inputs[i];
                         holds = holds || (gp_table_edge_unread(input.table, input.edge, input.reader, &unread) && unread > 0);
                     }
+                    if (set.row_inputs[i - 1].any) { any_ports = true; any_holds = any_holds || holds; continue; }
                     if (waits && !holds) return false;
                 }
-                return true;
+                return !any_ports || any_holds;
             };
             uint32_t batch_size = 1;
             for (;;) {
@@ -987,14 +995,21 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
             const int8_t own = mod.port_empty ? mod.port_empty->of(contact) : nodus::kPortEmptyTable;
             return own == nodus::kPortEmptyTable ? mod.empty_input == 1 : own == nodus::kPortEmptyWait;
         };
+        // An any port (port_empty.h) does not hold the table back alone: the table waits until at least one of them
+        // holds a packet.
+        const auto port_any = [&](int contact) {
+            return mod.port_empty && mod.port_empty->of(contact) == nodus::kPortEmptyAny;
+        };
         if (mod.empty_input == 1 || mod.port_empty) {
             GP_TableContext* wait_table = req.root_table ? req.root_table : mod.table;
             GP_CanvasContext* wait_canvas = tick_canvas(req);
+            bool any_ports = false, any_holds = false;
             for (const auto& meta : io_rows) {
                 if (meta.kind != ModuleRowKind::Input) continue;
                 for (int ai = 0; ai < std::max(1, meta.attachment_count); ++ai) {
                     const int contact_idx = meta.contact_idx + ai;
-                    if (!port_waits(contact_idx)) continue;
+                    const bool any = port_any(contact_idx);
+                    if (!any && !port_waits(contact_idx)) continue;
                     int edge_idx = -1;
                     bool self_fed = false;
                     for (const auto& e : req.edges)
@@ -1013,11 +1028,17 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                     if (reader_key == 0) reader_key = 0x8000000000000000ull;
                     gp_table_edge_subscribe_ex(wait_table, edge_idx, reader_key, /*start_at_head=*/1);
                     int32_t unread = 0;
-                    if (!gp_table_edge_unread(wait_table, edge_idx, reader_key, &unread) || unread < 1) {
+                    const bool holds = gp_table_edge_unread(wait_table, edge_idx, reader_key, &unread) && unread > 0;
+                    if (any) { any_ports = true; any_holds = any_holds || holds; continue; }
+                    if (!holds) {
                         if (mod.port_empty) mod.port_empty->waits.fetch_add(1, std::memory_order_relaxed);
                         return;
                     }
                 }
+            }
+            if (any_ports && !any_holds) {
+                mod.port_empty->waits.fetch_add(1, std::memory_order_relaxed);
+                return;
             }
         }
         int row_count = static_cast<int>(io_rows.size());
@@ -1384,7 +1405,7 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                     }
                     // Nothing taken: the port's empty setting (port_empty.h). Zero, wait and the table's own push zero
                     // on a scalar port and nothing on a typed one, as before; skip pushes nothing; hold its last packet.
-                    if (!took && empty_setting == nodus::kPortEmptySkip) {
+                    if (!took && (empty_setting == nodus::kPortEmptySkip || empty_setting == nodus::kPortEmptyAny)) {
                         mod.port_empty->skips.fetch_add(1, std::memory_order_relaxed);
                         continue;
                     }

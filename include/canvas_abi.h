@@ -619,7 +619,7 @@ int gp_canvas_get_module_row_addresses(GP_CanvasContext* ctx, int module_idx, ui
 // 1 = the table waits (does not run this tick) until every Input row's edge holds a packet.
 int gp_canvas_set_module_empty_input(GP_CanvasContext* ctx, int module_idx, int policy);
 int gp_canvas_get_module_empty_input(GP_CanvasContext* ctx, int module_idx, int* out_policy);
-// An Input port's own empty setting (port_empty.h: 0 table, 1 zero, 2 wait, 3 hold, 4 skip); report: holds, skips, waits.
+// An Input port's own empty setting (port_empty.h: 0 table, 1 zero, 2 wait, 3 hold, 4 skip, 5 any); report: holds, skips, waits.
 int gp_canvas_set_module_port_empty(GP_CanvasContext* ctx, int module_idx, int contact, int setting);
 int gp_canvas_get_module_port_empty(GP_CanvasContext* ctx, int module_idx, int contact, int* setting, uint64_t* report);
 int gp_canvas_list_module_port_empty(GP_CanvasContext* ctx, int module_idx, int* contacts, int* settings, int capacity);

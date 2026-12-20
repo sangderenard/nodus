@@ -1020,7 +1020,7 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
                 trailer_loopback_policies.emplace_back(module + base, p);
             } else if (tag == "MODULE_PORT_EMPTY") {
                 int32_t module = -1, contact = -1, setting = -1;
-                if (!(ss >> module >> contact >> setting) || module < 0 || contact < 0 || setting < 1 || setting > 4) {
+                if (!(ss >> module >> contact >> setting) || module < 0 || contact < 0 || setting < 1 || setting > nodus::kPortEmptyAny) {
                     std::fprintf(stderr, "nodus_headless_load_file: malformed record: %s\n", line.c_str());
                     return 0;
                 }
@@ -2680,7 +2680,7 @@ extern "C" int32_t nodus_headless_get_edge_contract(NodusHeadlessGraph* g, int32
 // A cable's empty setting goes on the port it plugs into (port_empty.h). A hold port never holds a tensor handle.
 static bool set_port_empty(GP_CanvasContext* ctx, int32_t module, int32_t contact, const NodusCableContract* c,
                            const NodusHeadlessFifoConfig&) {
-    if (c->empty < 0 || c->empty > nodus::kPortEmptySkip) return false;
+    if (c->empty < 0 || c->empty > nodus::kPortEmptyAny) return false;
     if (c->empty == nodus::kPortEmptyHold && c->fifo.type_id >= 0 &&
         c->fifo.type_id == nodus_headless_abstract_tensor_type_id()) return false;
     int now = 0;
@@ -2815,7 +2815,7 @@ extern "C" int32_t nodus_cable_contract_format(const NodusCableContract* c, char
         c->fifo.backend_type == GP_MEM_BACKEND_VULKAN ? "vulkan" : "cpu", c->delay, c->on_change, c->sparse,
         c->sparse_accumulate, static_cast<double>(c->sparse_threshold), c->order, c->plugged,
         c->medium[0] ? c->medium : "-",
-        c->empty == 1 ? "zero" : c->empty == 2 ? "wait" : c->empty == 3 ? "hold" : c->empty == 4 ? "skip" : "table");
+        c->empty == 1 ? "zero" : c->empty == 2 ? "wait" : c->empty == 3 ? "hold" : c->empty == 4 ? "skip" : c->empty == 5 ? "any" : "table");
     return n < 0 || n >= capacity ? -1 : n;
 }
 
@@ -2867,9 +2867,9 @@ extern "C" int32_t nodus_cable_contract_parse(const char* text, NodusCableContra
             if (ok) next.sparse_threshold = v;
             next.given |= NODUS_CABLE_THRESHOLD;
         } else if (key == "empty") {
-            static const char* const names[] = {"table", "zero", "wait", "hold", "skip"};
+            static const char* const names[] = {"table", "zero", "wait", "hold", "skip", "any"};
             ok = false;
-            for (int k = 0; k < 5; ++k)
+            for (int k = 0; k < 6; ++k)
                 if (value == names[k]) { next.empty = k; ok = true; }
             next.given |= NODUS_CABLE_EMPTY;
         } else if (key == "medium") {

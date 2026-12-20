@@ -98,7 +98,7 @@ typedef struct NodusHeadlessFifoConfig {
 //   order     the order mode of a float wire (gp_table_edge_set_order_mode)
 //   plugged   1 seated, 0 pulled (a direct wire; a canvas edge is always seated)
 //   medium    what carries it: a label (fiber, ribbon, ethernet, bluetooth...)
-//   empty     what its reading port does when it holds nothing (port_empty.h): table, zero, wait, hold or skip;
+//   empty     what its reading port does when it holds nothing (port_empty.h): table, zero, wait, hold, skip or any;
 //             it is the reading port's setting, so it goes with the port the cable plugs into
 // given: which settings a parsed contract named (NODUS_CABLE_* bits); set and get ignore it.
 enum {
@@ -118,7 +118,7 @@ typedef struct NodusCableContract {
     int32_t plugged;
     char medium[32];
     uint32_t given;
-    int32_t empty;      // 0 table, 1 zero, 2 wait, 3 hold, 4 skip (port_empty.h)
+    int32_t empty;      // 0 table, 1 zero, 2 wait, 3 hold, 4 skip, 5 any (port_empty.h)
 } NodusCableContract;
 
 typedef struct NodusHeadlessPublishResult {
@@ -256,7 +256,7 @@ NODUS_HEADLESS_API int32_t nodus_headless_get_module_stack_contract(
 // default), 1 = the table waits, running only when every Input row's edge holds a packet. Saved with the canvas.
 NODUS_HEADLESS_API int32_t nodus_headless_set_module_empty_input(NodusHeadlessGraph* g, int32_t module_idx, int32_t policy);
 NODUS_HEADLESS_API int32_t nodus_headless_get_module_empty_input(NodusHeadlessGraph* g, int32_t module_idx, int32_t* out_policy);
-// An Input port's own empty setting (port_empty.h: 0 table, 1 zero, 2 wait, 3 hold, 4 skip), saved with the canvas. A
+// An Input port's own empty setting (port_empty.h: 0 table, 1 zero, 2 wait, 3 hold, 4 skip, 5 any), saved with the canvas. A
 // cable's contract ("empty ...") sets the port it plugs into. report3: the table's holds, skips and waits.
 // A rack (owner, 2026-12-18: "a rack so of course it has the ibm ring machine by default, and it's going to auto wire
 // the stack"): one table whose rows are RING IN (an Input row, contact 0), stack_unpack, one canvas row per machine in

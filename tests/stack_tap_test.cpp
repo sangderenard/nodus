@@ -7,7 +7,7 @@
 //     with the table waiting on empty inputs it still runs (a self-fed port never holds it back), and a second table
 //     beside it keeps its order (a self-edge is no precedence edge);
 //   - backward tap: Input(tap) | Input(in) | Output(tap) | echo: the value arrives on the next tick, under the new one;
-//   - the "in" port's empty settings: zero, skip, hold, wait (and the table's own wait), and saving them;
+//   - the "in" port's empty settings: zero, skip, hold, wait (and the table's own wait), any, and saving them;
 //   - a cable contract's "empty" setting lands on the port it plugs into, and a tensor wire refuses hold.
 // Usage: stack_tap_test <work dir>
 #include "headless_rows.h"
@@ -150,7 +150,24 @@ void cases(const fs::path& dir) {
         expect("wait: runs again on a value", wait.tick(4), {4});
         CHECK(nodus_headless_set_port_empty(wait.g, wait.t, 0, 0));   // back to the table's: zero
         expect("table's own: zero", wait.tick(0), {0});
-        CHECK(nodus_headless_set_port_empty(wait.g, wait.t, 0, 5) == 0);   // no such setting
+        CHECK(nodus_headless_set_port_empty(wait.g, wait.t, 0, 6) == 0);   // no such setting
+    }
+    // Any: two independent inputs; the table waits while both are empty and runs on either one alone, the empty one
+    // pushing nothing.
+    {
+        Table any({0, 0}, 0);
+        NodusHeadlessFifoConfig second{4, 16, 0, f32(), 2, 0, 0};
+        CHECK(nodus_headless_declare_input_port_ex(any.g, "other", any.t, 1, &second));
+        CHECK(nodus_headless_set_port_empty(any.g, any.t, 0, 5) && nodus_headless_set_port_empty(any.g, any.t, 1, 5));
+        expect("any: the first alone", any.tick(3), {3});
+        const uint64_t before = any.report(2);
+        (void)any.tick(0);
+        CHECK(any.report(2) == before + 1);   // both empty: it waited
+        const float v = 7.f;
+        CHECK(nodus_headless_push_token(any.g, "other", &v, sizeof(v)));
+        expect("any: the second alone", any.tick(0), {7});
+        int32_t s = -1;
+        CHECK(nodus_headless_get_port_empty(any.g, any.t, 1, &s, nullptr) && s == 5);
     }
     // A cable's contract carries it to the port it plugs into; hold is refused on a tensor wire.
     {
@@ -167,6 +184,10 @@ void cases(const fs::path& dir) {
         char line[512] = {};
         CHECK(nodus_cable_contract_format(&back, line, sizeof(line)) > 0 && std::strstr(line, "empty hold"));
         CHECK(nodus_cable_contract_parse("empty never", &c, err, sizeof(err)) == 0);
+        NodusCableContract any_contract{};
+        CHECK(nodus_cable_contract_parse("empty any", &any_contract, err, sizeof(err)) && any_contract.empty == 5);
+        char any_line[512] = {};
+        CHECK(nodus_cable_contract_format(&any_contract, any_line, sizeof(any_line)) > 0 && std::strstr(any_line, "empty any"));
         NodusCableContract tensor = back;
         tensor.fifo.type_id = nodus_headless_abstract_tensor_type_id();
         tensor.fifo.token_bytes = 8;

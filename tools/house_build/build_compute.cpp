@@ -956,9 +956,9 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
         rack.table["Tensor mint"] = mint_table;
     }
     // The library and its workers run Free. What makes each ready is its ports' empty settings (port_empty.h), the
-    // reading port's end of each cable: the library takes whatever order, completion, job or blank has come and
-    // passes over a quiet port (its orders are independent: skip); a worker needs its work to run (wait), and the rest
-    // of its ports are independent (skip).
+    // reading port's end of each cable: the library's inputs (orders, completions, the Phong job, blanks) are
+    // independent, and it runs when any one of them holds something (any); a worker needs its work to run (wait), and
+    // the rest of its ports are independent (skip).
     if (rack.library >= 0 && c.order_ports) {
         std::set<int> workers;
         for (const auto& [name, target] : worker_target) workers.insert(rack.table.at(name));
@@ -969,7 +969,7 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             if (!nodus_headless_get_edge(R, i, &e, &type_id)) continue;
             // A worker needs its work (its Input row, contact 0); the rows it holds read their own ports, each
             // independent of the others (the raster's views, frame orders, sky).
-            const int setting = e.b_module == rack.library ? nodus::kPortEmptySkip
+            const int setting = e.b_module == rack.library ? nodus::kPortEmptyAny
                                 : workers.count(e.b_module) ? (e.b_contact_idx == 0 ? nodus::kPortEmptyWait : nodus::kPortEmptySkip)
                                                             : -1;
             if (setting >= 0 && !nodus_headless_set_port_empty(R, e.b_module, e.b_contact_idx, setting))
@@ -978,7 +978,7 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
         // The library's Input rows also take the rack's own input ports (work, order_k) from outside this canvas: no
         // cable in here ends at them, and they are as independent as its orders.
         for (int contact = 0; contact < rack.lib_inputs; ++contact)
-            if (!nodus_headless_set_port_empty(R, rack.library, contact, nodus::kPortEmptySkip))
+            if (!nodus_headless_set_port_empty(R, rack.library, contact, nodus::kPortEmptyAny))
                 throw std::runtime_error("Cannot set the empty setting of a tensor library input");
         for (const int t : workers)
             if (!nodus_headless_set_module_exec_mode(R, t, 3)) throw std::runtime_error("Cannot run a GPU worker Free");

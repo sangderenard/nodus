@@ -7,6 +7,8 @@
 //          same table never holds it back (the row before it fills it within the tick)
 //   hold   the port pushes again the last packet it took (never a tensor handle: a handle has one owner)
 //   skip   the port pushes nothing: the row is inert this tick
+//   any    as skip when empty, and the table waits until at least one of its any ports holds a packet (with every wait
+//          port): a table of independent inputs runs when any one of them has something (owner, 2026-12-20)
 #include <atomic>
 #include <cstdint>
 #include <unordered_map>
@@ -15,7 +17,7 @@
 namespace nodus {
 
 enum PortEmpty : int8_t { kPortEmptyTable = 0, kPortEmptyZero = 1, kPortEmptyWait = 2, kPortEmptyHold = 3,
-                          kPortEmptySkip = 4 };
+                          kPortEmptySkip = 4, kPortEmptyAny = 5 };
 
 struct PortEmptyHeld {
     int32_t type = -1;            // the value type of the last packet (-1 none; a scalar port's is its float)

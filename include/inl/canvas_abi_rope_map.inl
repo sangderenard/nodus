@@ -6243,12 +6243,12 @@ extern "C" int gp_canvas_set_module_loopback_policy(GP_CanvasContext* ctx_, int 
     return 1;
 }
 
-// What a table's Input port `contact` does when its FIFO is empty (port_empty.h): nodus::kPortEmptyTable .. Skip.
+// What a table's Input port `contact` does when its FIFO is empty (port_empty.h): nodus::kPortEmptyTable .. Any.
 // Setting it starts the table's held packets and counts again; with no port left off the table's own, none is kept.
 extern "C" int gp_canvas_set_module_port_empty(GP_CanvasContext* ctx_, int module_idx, int contact, int setting) {
     auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
     if (!ctx || module_idx < 0 || module_idx >= static_cast<int>(ctx->modules.size()) || contact < 0 ||
-        setting < nodus::kPortEmptyTable || setting > nodus::kPortEmptySkip) return 0;
+        setting < nodus::kPortEmptyTable || setting > nodus::kPortEmptyAny) return 0;
     auto& v = ctx->graph->module_port_empty;
     if (module_idx >= static_cast<int>(v.size())) v.resize(static_cast<size_t>(module_idx) + 1);
     auto st = std::make_shared<nodus::PortEmptyState>();
