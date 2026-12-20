@@ -205,7 +205,9 @@ Card lay_card(HouseBuild& h, NodusHeadlessGraph* canvas, int table, const Machin
 // A card's own table in `canvas`: the packaged class plus the field the clock-in row sets.
 int card_table(HouseBuild& h, NodusHeadlessGraph* canvas, const std::string& name, const MachineTable& design) {
     const int t = h.table(canvas, name);
-    h.table_class(canvas, t, with_fields(design.class_text, {}, {"sample_present"}));
+    h.table_class(canvas, t, with_fields(with_fields(design.class_text, kPowerBoardFields), {}, {"sample_present"}));
+    // A card is a board: its power board first; the card's rows (lay_card) follow it and run only powered.
+    h.power_board(canvas, t, latch_settings(3, 1.0, 0.0, 1), {});
     return t;
 }
 studio::machines::FieldValuesSettings card_values(const MachineTable& design) {
@@ -334,15 +336,26 @@ int tool_id_row(HouseBuild& h, const std::string& name, std::string& id) {
 void lay_cabled_socket(HouseBuild& h, NodusHeadlessGraph* canvas, const std::string& identity, const MachineTable& design,
                        const studio::machines::FieldValuesSettings& values) {
     const int t = h.table(canvas, identity);
-    h.table_class(canvas, t, design.class_text);
-    std::string write_id, read_id, values_id;
+    h.table_class(canvas, t, with_fields(design.class_text, kPowerBoardFields));
+    std::string write_id, read_id, values_id, latch_id, break_id, if_id, end_id;
     tool_id_row(h, "law_feed_write", write_id);
     tool_id_row(h, "law_feed_read", read_id);
+    tool_id_row(h, "power_latch", latch_id);
+    tool_id_row(h, "flow_break", break_id);
+    tool_id_row(h, "flow_if", if_id);
+    tool_id_row(h, "flow_end", end_id);
     if (!values.fields.empty()) tool_id_row(h, "field_values", values_id);
     std::vector<GP_CanvasModuleRowDesc> rows;
     for (std::size_t k = 0; k < design.inputs.size(); ++k) rows.push_back({0, 0, 1, 0, nullptr});
+    // The board's power board: latch | flow_break(powered) | flow_if(boot) | [starting values: its BIOS] | flow_end.
+    const int latch_row = int(rows.size());
+    rows.push_back({1, 0, 0, 1, latch_id.c_str()});
+    rows.push_back({1, 0, 0, 1, break_id.c_str()});
+    rows.push_back({1, 0, 0, 1, if_id.c_str()});
     int values_row = -1;
     if (!values_id.empty()) { values_row = int(rows.size()); rows.push_back({1, 0, 0, 1, values_id.c_str()}); }
+    const int end_row = int(rows.size());
+    rows.push_back({1, 0, 0, 1, end_id.c_str()});
     const int write_row = int(rows.size());
     rows.push_back({1, 0, 0, 1, write_id.c_str()});
     const int read_row = int(rows.size());
@@ -362,6 +375,12 @@ void lay_cabled_socket(HouseBuild& h, NodusHeadlessGraph* canvas, const std::str
         !nodus_headless_set_row_state(canvas, t, write_row, w.bytes.data(), w.bytes.size()) ||
         !nodus_headless_set_row_state(canvas, t, read_row, r.bytes.data(), r.bytes.size()))
         throw std::runtime_error(identity + ": the cabled socket's feed rows refused their settings");
+    const Bytes power[] = {latch_settings(3, 1.0, 0.0, 1), flow_state("powered", 0), flow_state("boot", 1), flow_state({}, 1)};
+    for (int k = 0; k < 3; ++k)
+        if (!nodus_headless_set_row_state(canvas, t, latch_row + k, power[k].data(), power[k].size()))
+            throw std::runtime_error(identity + ": the power board refused its settings");
+    if (!nodus_headless_set_row_state(canvas, t, end_row, power[3].data(), power[3].size()))
+        throw std::runtime_error(identity + ": the power board refused its settings");
     if (values_row >= 0) {
         const auto b = saved(values);
         if (!nodus_headless_set_row_state(canvas, t, values_row, b.data(), b.size()))
@@ -419,11 +438,12 @@ void lay_socketed_boards(HouseBuild& h) {
         std::string class_text = design.class_text;
         if (timed) class_text = with_fields(class_text, timing_design().class_text, {"sample_present"});
         const int t = h.table(canvas, identity);
-        h.table_class(canvas, t, class_text);
+        h.table_class(canvas, t, with_fields(class_text, kPowerBoardFields));
         if (timed) add_values(values, timing_design());
-        int values_row = -1;
-        if (!values.fields.empty()) values_row = h.row(canvas, t, "field_values", saved(values));
-        (void)values_row;
+        // The board's power board, its starting values as its BIOS; nothing after it runs unpowered.
+        std::vector<std::pair<std::string, Bytes>> bios;
+        if (!values.fields.empty()) bios.push_back({"field_values", saved(values)});
+        h.power_board(canvas, t, latch_settings(3, 1.0, 0.0, 1), bios);
         if (timed) {
             const auto& d = timing_design();
             h.row(canvas, t, "board_timing_clock");
@@ -459,6 +479,10 @@ std::string timing_product(const HouseBuild& h) {
     auto& s = lines.front();
     quoted(s); quoted(s); quoted(s);
     return quoted(s);
+}
+std::string timing_law_prefix(const HouseBuild& h) {
+    const auto product = timing_product(h);
+    return product.empty() ? std::string() : "nodus.machine." + read_design(h, product, "timing card").machine + ".";
 }
 std::string timed_class(const HouseBuild& h, const std::string& product, const std::string& class_text) {
     return with_fields(class_text, read_design(h, product, "timing card").class_text, {"sample_present", "dt"});

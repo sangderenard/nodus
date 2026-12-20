@@ -574,6 +574,10 @@ int gp_canvas_move_module_row(GP_CanvasContext* ctx, int module_idx, int from, i
 // The same, and with through_io a Tool row may pass Input and Output rows (a rack placing a new machine ahead of its
 // RING OUT; an Input or Output row itself never moves).
 int gp_canvas_move_module_row_ex(GP_CanvasContext* ctx, int module_idx, int from, int to, int through_io);
+// Remove Tool row `row` of a table with its instance (destroyed): the rows after it shift up by one, each keeping its
+// instance (a canvas row keeps its canvas), and the stack runs without it. Moves no cable: the caller unplugs the
+// row's own and re-lays the shifted rows' (nodus_headless_remove_row does). Input and Output rows are not removed.
+int gp_canvas_remove_module_row(GP_CanvasContext* ctx, int module_idx, int row);
 int gp_canvas_set_module_rows(GP_CanvasContext* ctx, int module_idx,
                               const GP_CanvasModuleRowDesc* rows, int row_count);
 // Read one materialized semantic row.  Plugin stack effects are obtained from

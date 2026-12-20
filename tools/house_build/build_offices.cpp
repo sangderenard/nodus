@@ -17,6 +17,7 @@
 #include "house/file_source.h"
 #include "house/game_io_rows.h"
 #include "house/hal_panel.h"
+#include "house/still_spool.h"
 #include "house/machine_signals.h"
 #include "house/rest_rows.h"
 #include "house/signal_relays.h"
@@ -304,6 +305,9 @@ void lay_rest(HouseBuild& h) {
         // Named by the card, so the house's cables find them: "orders_<card>", "replies_<card>" (a port name has no spaces).
         const std::string table_name = identity + " route " + card;
         const int table = h.table(canvas, table_name);
+        // The card's route is a board: powered like every other, nothing runs on it unpowered.
+        h.table_class(canvas, table, classed("EthernetRoute", ""));
+        h.power_board(canvas, table, always_on(), {});
         const int orders = h.row(canvas, table, "ethernet_orders");
         const auto order = studio::machines::RestOrder{}.size() * sizeof(std::int64_t);
         h.cable("@" + table_name + ".*:request > @" + service_name + ".*:request_" + std::to_string(index),
@@ -381,9 +385,15 @@ void lay_blueprint(HouseBuild& h) {
         const auto ports = static_cast<std::uint32_t>(1 + filters.size());
         const auto fan_name = board + " mesh fan";
         const int fan = h.table(desk.canvas, fan_name);
+        h.table_class(desk.canvas, fan, classed("MeshFan"));
         const auto clone_id = h.tool_id("tensor_clone"), out_id = h.tool_id("stack_out");
+        const auto latch_id = h.tool_id("power_latch"), break_id = h.tool_id("flow_break"), if_id = h.tool_id("flow_if"),
+                   end_id = h.tool_id("flow_end");
         if (clone_id.empty() || out_id.empty()) throw std::runtime_error("The mesh fan's rows did not build");
-        std::vector<GP_CanvasModuleRowDesc> descs{{0, 0, 1, 0, nullptr}};
+        // A powered board: Input | latch | flow_break(powered) | flow_if(boot) | flow_end | [clone] | the outputs.
+        std::vector<GP_CanvasModuleRowDesc> descs{{0, 0, 1, 0, nullptr}, {1, 0, 0, 1, latch_id.c_str()},
+                                                  {1, 0, 0, 1, break_id.c_str()}, {1, 0, 0, 1, if_id.c_str()},
+                                                  {1, 0, 0, 1, end_id.c_str()}};
         if (ports > 1) descs.push_back({1, 0, 0, 1, clone_id.c_str()});
         descs.push_back({1, 0, 0, 1, out_id.c_str()});
         if (!nodus_headless_set_module_rows(desk.canvas, fan, descs.data(), static_cast<int>(descs.size())) ||
@@ -394,8 +404,12 @@ void lay_blueprint(HouseBuild& h) {
             if (!nodus_headless_set_row_state(desk.canvas, fan, row, settings.data(), settings.size()))
                 throw std::runtime_error("The mesh fan refused its settings");
         };
-        if (ports > 1) set(1, saved(TensorCloneSettings{ports - 1}));
-        set(ports > 1 ? 2 : 1, saved(StackOutSettings{ports}));
+        set(1, always_on());
+        set(2, flow_state("powered", 0));
+        set(3, flow_state("boot", 1));
+        set(4, flow_state({}, 1));
+        if (ports > 1) set(5, saved(TensorCloneSettings{ports - 1}));
+        set(ports > 1 ? 6 : 5, saved(StackOutSettings{ports}));
         const auto fan_place = "@" + h.identity(desk.canvas, fan);
         h.cable("@" + files_name + ".4:file > " + fan_place + ".io:0", tensor_wire);
         h.cable(fan_place + ".*:out0 > @" + board + "." + std::to_string(tx) + ":mesh", tensor_wire);
@@ -458,6 +472,8 @@ void lay_blueprint(HouseBuild& h) {
     if (machines.empty()) throw std::runtime_error("The Blueprint needs the Walk / Collide map machine");
     const auto walker = machine_of(h, h.house, word(machines[0], "map machine"));
     const int receiver = h.table(walker.canvas, "Walk / Collide LC receiver");
+    h.table_class(walker.canvas, receiver, classed("LCReceiver"));
+    h.power_board(walker.canvas, receiver, always_on(), {});
     const int rx = h.row(walker.canvas, receiver, "blueprint_receive");
     port_out(walker.canvas, "blueprint_delivery", receiver, contact(rx, 1), tensors(8));
     refresh(walker);
@@ -782,8 +798,29 @@ void lay_hal(HouseBuild& h) {
 
     port_in(house, "hal_led_pins", sender, contact(frame_mux, 7), fifo(int(sizeof(studio::machines::HalLampPins)), 2));
     port_in(house, "hal_keys", sender, contact(frame_mux, 0), fifo(int(sizeof(std::int64_t)), 2));
-    for (int i = 0; i < 5; ++i)
+    // The video source is the Resident's camera, straight from the Video Mixer (its resident_camera pin); the others are
+    // the panel's canvas ports.
+    const auto tensor_wire = "bytes 8 slots 2 type abstract-tensor dtype 16";
+    std::string mixer_switch;
+    for (auto& line : h.lines_of("map_video_matrix")) mixer_switch = word(line, "video matrix board") + "/Video matrix board";
+    if (!mixer_switch.empty()) h.cable("@" + mixer_switch + ".*:resident_camera > @" + board + ".hal_mux:1", tensor_wire);
+    for (int i = 1; i < 5; ++i)
         port_in(house, sources[std::size_t(i)], sender, contact(frame_mux, 1 + i), fifo(int(sizeof(studio::machines::HalSource)), 2));
+    // HAL's still orders (keys 7 to 10) over its RJ45 to the Phong renderer's still spool (PUT /stills/spool), as its
+    // requester 0; the result and the still come back over the same Ethernet (GET /stills/result).
+    {
+        std::vector<FoundRow> spools;
+        if (const auto spool_id = h.tool_id("still_spool"); !spool_id.empty()) find_tool_rows(h.top, spool_id, spools);
+        if (spools.size() == 1) {
+            const auto spool = "@" + h.identity(spools[0].graph, spools[0].table);
+            const auto rj45 = [](std::size_t bytes, const char* more = "") {
+                return "bytes " + std::to_string(bytes) + " slots 4 medium ethernet" + more;
+            };
+            h.cable("@" + board + ".hal_mux:11 > " + spool + ".*:spool_0", rj45(sizeof(studio::machines::StillOrder)));
+            h.cable(spool + ".*:result_0 > @" + board + ".hal_mux:12", rj45(sizeof(studio::machines::StillResult)));
+            h.cable(spool + ".*:still_0 > @" + board + ".hal_mux:13", rj45(8, " type abstract-tensor dtype 16"));
+        }
+    }
     port_in(house, "hal_supply", sender, contact(frame_mux, 8), fifo(int(sizeof(studio::machines::HalSupply)), 2));
     port_in(house, "hal_rx_supply", target, contact(receiver, 1), fifo(int(sizeof(studio::machines::HalSupply)), 2));
     port_out(house, "hal_status", sender, contact(frame_mux, 9), fifo(int(sizeof(studio::machines::HalStatus)), 4, 4));

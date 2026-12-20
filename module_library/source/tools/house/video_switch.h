@@ -4,7 +4,9 @@
 // first (pixel_frame.h). The switch owns each handle it takes in, keeps the newest of each feed, and sends every
 // output a copy of its source's frame when that frame is new or the route changed. An output set off sends nothing.
 //  [0, sources) feeds in; [sources, sources+sinks) outputs; [sources+sinks, sources+2*sinks) selector steps in (int64);
-//  then: TV DVI seated in (u8), cable orders in (VideoCableOrder), status out (VideoSwitchStatus).
+//  then: TV DVI seated in (u8), cable orders in (VideoCableOrder), status out (VideoSwitchStatus),
+//  still order in (int64: a feed), still out (a copy of that feed's newest frame, or 0 when it holds none: one answer per
+//  order, in order), Resident camera out (a copy of each new frame of feed 0, the Resident's camera, for HAL).
 #include "slime_frame.h"
 #include "house/row_settings.h"
 

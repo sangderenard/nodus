@@ -1663,6 +1663,79 @@ static int32_t move_row_impl(NodusHeadlessGraph* g, int32_t module, int32_t from
     return 1;
 }
 
+extern "C" int32_t nodus_headless_remove_row(NodusHeadlessGraph* g, int32_t module, int32_t row, char* error,
+                                             int32_t error_capacity) {
+    auto fail = [&](const std::string& why) {
+        if (error && error_capacity > 0) std::snprintf(error, static_cast<size_t>(error_capacity), "%s", why.c_str());
+        return 0;
+    };
+    if (!g || !g->ctx) return fail("no canvas");
+    const int32_t rows = nodus_headless_get_module_row_count(g, module);
+    if (row < 0 || row >= rows) return fail("no such row");
+    // A contact on a row port of this table at or after `row`: its row and port.
+    auto at = [&](int contact, int* r, int* p) {
+        if (contact < GP_CANVAS_ROW_PORT_CONTACT_BASE) return false;
+        const int i = contact - GP_CANVAS_ROW_PORT_CONTACT_BASE;
+        *r = i / GP_CANVAS_ROW_PORT_STRIDE;
+        *p = i % GP_CANVAS_ROW_PORT_STRIDE;
+        return *r >= row;
+    };
+    auto up = [&](int contact) {
+        int r = 0, p = 0;
+        if (!at(contact, &r, &p)) return contact;
+        return GP_CANVAS_ROW_PORT_CONTACT_BASE + (r - 1) * GP_CANVAS_ROW_PORT_STRIDE + p;
+    };
+    // Direct wires to another canvas: the removed row's are unplugged, a later row's re-bound one row up.
+    struct Wire { int contact; int writer; GP_TableContext* table; int edge; };
+    std::vector<Wire> wires;
+    for (int r = row; r < rows; ++r)
+        for (int p = 0; p < GP_CANVAS_ROW_PORT_STRIDE; ++p)
+            for (int writer : {0, 1}) {
+                const int contact = GP_CANVAS_ROW_PORT_CONTACT_BASE + r * GP_CANVAS_ROW_PORT_STRIDE + p;
+                GP_TableContext* table = nullptr;
+                int edge = -1;
+                if (gp_canvas_find_tree_wire(g->ctx, module, contact, writer, &table, &edge)) {
+                    gp_canvas_remove_tree_wire(g->ctx, table, edge);
+                    if (r > row) wires.push_back({up(contact), writer, table, edge});
+                }
+            }
+    struct Laid { GP_CanvasEdgeDesc desc; int32_t type; NodusCableContract contract; bool has_contract; };
+    std::vector<Laid> laid;
+    std::vector<int32_t> cut;
+    const int32_t edges = nodus_headless_get_edge_count(g);
+    for (int32_t e = 0; e < edges; ++e) {
+        GP_CanvasEdgeDesc d{};
+        int32_t type = 0;
+        if (!nodus_headless_get_edge(g, e, &d, &type)) continue;
+        int ra = -1, rb = -1, p = 0;
+        const bool a = d.a_module == module && at(d.a_contact_idx, &ra, &p);
+        const bool b = d.b_module == module && at(d.b_contact_idx, &rb, &p);
+        if (!a && !b) continue;
+        cut.push_back(e);
+        if (ra == row || rb == row) continue;   // plugged into the removed row: unplugged
+        Laid l{d, type, {}, false};
+        l.has_contract = nodus_headless_get_edge_contract(g, e, &l.contract) != 0;
+        laid.push_back(l);
+    }
+    for (auto it = cut.rbegin(); it != cut.rend(); ++it)
+        if (!nodus_headless_remove_edge(g, *it)) return fail("cannot unplug edge " + std::to_string(*it));
+    if (!gp_canvas_remove_module_row(g->ctx, module, row)) return fail("only a Tool row is removed");
+    std::string lost;
+    for (auto& l : laid) {
+        if (l.desc.a_module == module) l.desc.a_contact_idx = up(l.desc.a_contact_idx);
+        if (l.desc.b_module == module) l.desc.b_contact_idx = up(l.desc.b_contact_idx);
+        const int32_t e = nodus_headless_add_edge(g, &l.desc, l.type);
+        if (e < 0 || (l.has_contract && !nodus_headless_set_edge_contract(g, e, &l.contract)))
+            lost += (lost.empty() ? "" : ", ") + std::to_string(l.desc.a_module) + ":" + std::to_string(l.desc.a_contact_idx);
+    }
+    for (const auto& w : wires)
+        if (!gp_canvas_add_tree_wire(g->ctx, module, w.contact, w.writer, w.table, w.edge))
+            lost += (lost.empty() ? "" : ", ") + std::string("wire at ") + std::to_string(w.contact);
+    refresh_row_addresses(g, module);
+    if (!lost.empty()) return fail("removed, but cables not re-laid: " + lost);
+    return 1;
+}
+
 extern "C" int32_t nodus_headless_add_rack(NodusHeadlessGraph* g, const char* identity, int32_t machines,
                                            const char* unpack_id, const char* canvas_row_id, const char* pack_id) {
     if (!g || !g->ctx || !identity || !*identity || machines < 0 || machines > 252 || !unpack_id || !canvas_row_id ||

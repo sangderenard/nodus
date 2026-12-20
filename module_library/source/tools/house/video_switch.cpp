@@ -37,7 +37,7 @@ public:
         status_.selection = c.selection;
         return true;
     }
-    int32_t row_port_count() const override { return c_.sources+2*c_.sinks+3; }
+    int32_t row_port_count() const override { return c_.sources+2*c_.sinks+6; }
     ToolRowPort row_port(int32_t pin) const override {
         const auto at = .1f+.8f*float(pin)/float(row_port_count()-1);
         const int out_end = c_.sources+c_.sinks, sel_end = out_end+c_.sinks;
@@ -46,7 +46,10 @@ public:
         if (pin < sel_end) return {ToolPortKind::Argument,0.f,at,selectors[pin-out_end],sizeof(std::int64_t)};
         if (pin == sel_end) return {ToolPortKind::Argument,0.f,at,"tv_dvi_seated",1};
         if (pin == sel_end+1) return {ToolPortKind::Argument,0.f,at,"cables",sizeof(VideoCableOrder)};
-        return {ToolPortKind::Return,1.f,at,"status",sizeof(VideoSwitchStatus)};
+        if (pin == sel_end+2) return {ToolPortKind::Return,1.f,at,"status",sizeof(VideoSwitchStatus)};
+        if (pin == sel_end+3) return {ToolPortKind::Argument,0.f,at,"still_order",sizeof(std::int64_t)};
+        if (pin == sel_end+4) return {ToolPortKind::Return,1.f,at,"still",8};
+        return {ToolPortKind::Return,1.f,at,"resident_camera",8};
     }
     void execute_stack(ToolStackContext& context) override {
         context.succeeded = true;
@@ -108,6 +111,21 @@ public:
                 changed = true;
             }
         }
+        // Still orders: each answered on the still pin, in order, with a copy of that feed's newest frame, or 0 when the
+        // feed holds none (or is no feed). An order waits while the still pin cannot take its answer.
+        for (std::int64_t feed{}; ports.can_publish(ports.host,sel_end+4,1) &&
+                                  ports.consume(ports.host,sel_end+3,&feed,sizeof(feed),&size);) {
+            if (size != sizeof(feed)) continue;
+            std::uint64_t still = feed >= 0 && feed < sources && held_[feed] ? pixel_frame_copy(held_[feed]) : 0;
+            if (!ports.publish(ports.host,sel_end+4,&still,sizeof(still)) && still) nodus_tensor_destroy(still);
+        }
+        // The Resident's camera (feed 0), each new frame, to HAL's video input.
+        if (serial_[0] && serial_[0] != camera_sent_ && ports.can_publish(ports.host,sel_end+5,1)) {
+            if (auto copy = pixel_frame_copy(held_[0])) {
+                if (ports.publish(ports.host,sel_end+5,&copy,sizeof(copy))) camera_sent_ = serial_[0];
+                else nodus_tensor_destroy(copy);
+            }
+        }
         for (int feed = 0; feed < sources; ++feed) status_.inputs[feed] = serial_[feed];
         if (changed && ports.can_publish(ports.host,sel_end+2,1))
             published_ = ports.publish(ports.host,sel_end+2,&status_,sizeof(status_)) != 0;
@@ -124,6 +142,7 @@ private:
     std::array<std::uint64_t,4> arrivals_{};
     std::array<int,3> routes_{-1,-1,-1};
     VideoSwitchStatus status_;
+    std::uint64_t camera_sent_{};
     bool tv_{}, published_{};
 };
 } // namespace

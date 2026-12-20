@@ -5993,6 +5993,29 @@ extern "C" int gp_canvas_move_module_row_ex(GP_CanvasContext* ctx_, int module_i
     return 1;
 }
 
+extern "C" int gp_canvas_remove_module_row(GP_CanvasContext* ctx_, int module_idx, int row) {
+    GP_CanvasContextImpl* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!ctx || module_idx < 0 || module_idx >= static_cast<int>(ctx->modules.size())) return 0;
+    ensure_module_row_order(ctx, module_idx);
+    if (module_idx >= static_cast<int>(ctx->module_io_rows.size())) return 0;
+    auto& rows = ctx->module_io_rows[module_idx];
+    if (row < 0 || row >= static_cast<int>(rows.size()) || rows[static_cast<size_t>(row)].kind != ModuleRowKind::Tool)
+        return 0;
+    if (module_idx >= static_cast<int>(ctx->module_plugin_instances.size())) ctx->module_plugin_instances.resize(module_idx + 1);
+    auto& insts = ctx->module_plugin_instances[module_idx];
+    if (insts.size() < rows.size()) insts.resize(rows.size());
+    rows.erase(rows.begin() + row);
+    insts.erase(insts.begin() + row);
+    if (module_idx < static_cast<int>(ctx->module_tool_stack.size())) {
+        auto& tools = ctx->module_tool_stack[module_idx];
+        tools.clear();
+        for (const auto& r : rows)
+            if (r.kind == ModuleRowKind::Tool) tools.push_back(r.tool);
+    }
+    sync_module_table_io_layout(ctx, module_idx);
+    return 1;
+}
+
 extern "C" int gp_canvas_set_module_rows(GP_CanvasContext* ctx_, int module_idx,
                                            const GP_CanvasModuleRowDesc* row_descs,
                                            int row_count) {

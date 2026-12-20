@@ -1,6 +1,8 @@
 // The HAL source panel and its NN input board. Machine code: compiled with STUDIO_MACHINE_ROW.
 #include "hal_panel.h"
+#include "pixel_frame.h"
 #include "row_settings.h"
+#include "still_spool.h"
 
 #include "tool_api.h"
 #include "common/tensors/abstraction/tensor_abi.h"
@@ -20,6 +22,7 @@ bool finite(const auto& values) { return std::ranges::all_of(values,[](double v)
 class Mux final : public ITool {
 public:
     Mux() { lamps_.fill(-1); status_.revision = 1; }
+    ~Mux() override { for (auto h : {video_,still_}) if (h) nodus_tensor_destroy(h); }
     const char* id_cstr() const noexcept override { return "hal_mux"; }
     // Settings: each lamp's encoding (-1 none, 0 RGB, 1 HSL) and its initial pins (magic 'HHMX', version 1).
     bool serialize(OutputArchive& out) const override {
@@ -41,8 +44,12 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 11; }
+    int32_t row_port_count() const override { return 14; }
     ToolRowPort row_port(int32_t pin) const override {
+        if (pin == 1) return {ToolPortKind::Argument,1.f,.5f,source_names[0],8};
+        if (pin == 11) return {ToolPortKind::Return,11.f,.5f,"still order",sizeof(StillOrder)};
+        if (pin == 12) return {ToolPortKind::Argument,12.f,.5f,"still result",sizeof(StillResult)};
+        if (pin == 13) return {ToolPortKind::Argument,13.f,.5f,"still",8};
         if (pin == 10) return {ToolPortKind::Return,10.f,.8f,"key lamps",8};
         if (pin == 0) return {ToolPortKind::Argument,0.f,.5f,"Keys",sizeof(std::int64_t)};
         if (pin <= 5) return {ToolPortKind::Argument,float(pin),.5f,source_names[pin-1],sizeof(HalSource)};
@@ -73,6 +80,13 @@ public:
             status_.pins[std::size_t(lamp.key)] = lamp.values;
         }
         for (std::int64_t key{}; ports.consume(ports.host,0,&key,sizeof(key),&got);) {
+            // Keys 7 to 10: a still of the Video Mixer's feed 0 to 3 (0 the Resident's camera), spooled to the Phong
+            // renderer over HAL's RJ45; its result (pin 12) and the still itself (pin 13) come back the same way.
+            if (powered && got == sizeof(key) && key >= 7 && key <= 10) {
+                const StillOrder order{++still_serial_,key-7};
+                if (!ports.publish(ports.host,11,&order,sizeof(order))) --still_serial_;
+                continue;
+            }
             if (!powered || got != sizeof(key) || key < 0 || key > 6) continue;
             if (key == 6) status_.enabled = !status_.enabled && supply_.connected;
             else if (key == 5) { order_.clear(); latest_ = {}; status_.enabled = 0; }
@@ -80,7 +94,26 @@ public:
             ++status_.revision;
             dirty_ = true;
         }
-        for (int i = 0; i < 5; ++i)
+        // The video source is the Resident's camera itself: pixel frames from the Video Mixer, the newest kept. Its frame
+        // reaches the NN when the video key is on.
+        for (std::uint64_t frame{}; ports.consume(ports.host,1,&frame,sizeof(frame),&got);) {
+            if (got != sizeof(frame)) continue;
+            if (!powered || !pixel_frame_valid(frame)) { if (frame) nodus_tensor_destroy(frame); continue; }
+            if (video_) nodus_tensor_destroy(video_);
+            video_ = frame;
+            NodusTensorDesc d{};
+            nodus_tensor_describe(frame,&d);
+            latest_[0] = HalSource{++video_sequence_,0,{},std::uint32_t(d.shape[1]),std::uint32_t(d.shape[0]),0};
+            if (std::ranges::find(order_,0) != order_.end()) dirty_ = true;
+        }
+        for (StillResult result{}; ports.consume(ports.host,12,&result,sizeof(result),&got);)
+            if (got == sizeof(result)) last_still_ = result;
+        for (std::uint64_t still{}; ports.consume(ports.host,13,&still,sizeof(still),&got);) {
+            if (got != sizeof(still) || !still) continue;
+            if (still_) nodus_tensor_destroy(still_);
+            still_ = still;   // the newest still HAL holds (a BMP file's bytes)
+        }
+        for (int i = 1; i < 5; ++i)
             for (HalSource frame{}; ports.consume(ports.host,1+i,&frame,sizeof(frame),&got);) {
                 if (got != sizeof(frame) || !powered || !frame.sequence || !finite(frame.values)) continue;
                 frame.channel = i;
@@ -141,6 +174,8 @@ private:
     HalStatus status_{}, sent_{};
     std::vector<int> order_;
     std::array<HalSource,5> latest_{};
+    std::uint64_t video_{}, video_sequence_{}, still_serial_{}, still_{};
+    StillResult last_still_{};
     bool dirty_{};
 };
 

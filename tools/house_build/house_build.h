@@ -38,6 +38,7 @@ template <class T> Bytes saved(const T& thing) {
 struct HouseBuild {
     std::filesystem::path package;          // the exported house's folder (its packaged files)
     std::filesystem::path library;          // where catalogue rows are built (module library root)
+    std::filesystem::path home;             // the house's home: the laid canvas's folder (its stills)
     std::multimap<std::string, std::string> lines;   // the scene file: key -> the rest of its line, in file order
     std::vector<std::pair<std::string, std::string>> ordered;   // every scene line (key, rest) in file order
     NodusHeadlessGraph* top = nullptr;      // the map: the top of the tree
@@ -105,6 +106,8 @@ inline bool same_tool(const std::string& a, const std::string& b) {
 inline constexpr char kPowerBoardFields[] = "field powered int64 1\nfield boot int64 1\n";
 // A power latch's settings: mode 0 auto, 1 push-on, 2 restore, 3 always-on; on and off volts; turns of good supply.
 Bytes latch_settings(std::uint32_t mode, double on_volts, double off_volts, std::uint32_t good_turns);
+// A flow row's settings (flow_row.h 'NFLW' v1) on a table-object field, as HouseBuild::flow lays them.
+Bytes flow_state(const std::string& condition, std::uint32_t expect);
 
 // A table's own timing card, the standard card a socketed board has (build_timing.cpp): `timed_class` is the table's class
 // text with the card's fields and the step field "dt" added; `lay_timing_card` appends the card's rows to the table (after its
@@ -112,6 +115,12 @@ Bytes latch_settings(std::uint32_t mode, double on_volts, double off_volts, std:
 // The table then carries clock_seconds and the clock pin is the House Clock's to cable (never wired here). `timing_product`
 // is the packaged timing card of the house's map_room_timing line, "" when the house has none (a table is then not timed).
 std::string timing_product(const HouseBuild& h);
+// The law id every timing card's law row carries ("nodus.machine.<the card's machine>."), "" when the house has none.
+std::string timing_law_prefix(const HouseBuild& h);
+// Programming exists only on a chip, and a chip runs only on a powered board (owner, 2026-12-19): after the house is
+// laid, lists every row that is not a declared chip (map_chip), its board's power board or timing card, or a canvas
+// row, and the chips of a table with no power board. Reports only; each is fixed where it is laid.
+void report_non_chips(HouseBuild& h);
 std::string timed_class(const HouseBuild& h, const std::string& product, const std::string& class_text);
 void lay_timing_card(HouseBuild& h, NodusHeadlessGraph* canvas, int table, const std::string& product);
 

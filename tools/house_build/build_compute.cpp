@@ -30,6 +30,8 @@
 #include "house/tone_sample_clock.h"
 #include "house/game_audio.h"
 #include "house/video_switch.h"
+#include "house/still_spool.h"
+#include "stack_fan_settings.h"
 #include "tensor_mint_settings.h"
 
 #include "cpu_fabric_dispatch_tool.h"
@@ -426,6 +428,7 @@ struct Rack {
     std::map<std::string, int> table;       // placement -> table
     int library = -1, library_row = -1, lib_inputs = 0;
     int phong = -1, phong_scene = -1, phong_resolve = -1, phong_dvi = -1;
+    std::string phong_name;                 // the Phong renderer's placement
     int light = -1, light_in = -1, light_out = -1;
     int matrix_holder = -1, matrix_row = -1;
     int raster = -1, raster_row = -1;       // the Phong raster row on the first GPU worker board
@@ -694,6 +697,7 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             if (!h.lines_of("map_slime_core").empty()) spec.work.push_back({"slime_dvi", {}});
             t = board(h, R, name, phong_class, spec, &first);
             rack.phong = t;
+            rack.phong_name = name;
             rack.phong_scene = first;
             rack.phong_resolve = first + 2;
             if (!h.lines_of("map_slime_core").empty()) rack.phong_dvi = first + 4;
@@ -996,6 +1000,49 @@ Receiver lay_receiver(HouseBuild& h, NodusHeadlessGraph* parent, const std::stri
     return r;
 }
 
+// The file write row's saved state (module_library/source/tools/file_write.cpp): magic "NFW1", version 1, the folder.
+house_build::Bytes file_write_state(const std::filesystem::path& folder) {
+    const auto u = folder.generic_u8string();
+    const std::string f(u.begin(), u.end());
+    MemoryOutputArchive out;
+    const std::uint32_t head[3]{0x3157464Eu, 1u, std::uint32_t(f.size())};
+    if (!out.write(head, sizeof(head)) || !out.write(f.data(), f.size())) throw std::runtime_error("file write settings did not write");
+    return out.bytes;
+}
+
+// The Phong renderer's still spool board (map_compute_still_spool: the machine and its programmed row chips in stack order,
+// engine_toy house_compute.STILL_SPOOL_CHIPS): a board of the machine with its power board, BIOS and timing card. Its RJ45
+// serves PUT /stills/spool and GET /stills/result (requester 0, HAL, is cabled with HAL); its data cables to the matrix's
+// switch take the ordered feed's frame; Nodus's file write row saves each still into the house's stills folder.
+constexpr int still_requesters = 1;
+void lay_still_spool(HouseBuild& h, NodusHeadlessGraph* parent, const std::string& switch_place) {
+    using namespace studio::machines;
+    for (auto& line : h.lines_of("map_compute_still_spool")) {
+        const auto machine = q(line);
+        const StillSpoolSettings settings{still_requesters};
+        std::error_code error;
+        std::filesystem::create_directories(h.home / "stills", error);
+        Layout spec;
+        for (std::string chip; line >> std::quoted(chip);) {
+            if (chip == "still_spool" || chip == "still_result") spec.work.push_back(row_of(chip, settings));
+            else if (chip == "tensor_clone") spec.work.push_back(row_of(chip, TensorCloneSettings{1}));
+            else if (chip == "file_write") spec.work.push_back({chip, file_write_state(h.home / "stills")});
+            else if (chip == "frame_bmp") spec.work.push_back({chip, {}});
+            else throw std::runtime_error(machine + ": the still spool board has an unknown chip " + chip);
+        }
+        if (spec.work.size() != 5) throw std::runtime_error(machine + ": the still spool board needs its five chips");
+        const auto timing = timing_product(h);
+        const auto class_text = timing.empty() ? cls("PhongStillSpool") : timed_class(h, timing, cls("PhongStillSpool"));
+        int first = 0;
+        const int t = board(h, parent, machine + "/still_spool", class_text, spec, &first);
+        if (!timing.empty()) lay_timing_card(h, parent, t, timing);
+        edge(parent, t, pin(first, still_requesters + 2), t, pin(first + 4, 0), bytes_fifo(sizeof(StillPending), 8));
+        const auto place = "@" + h.identity(parent, t);
+        h.cable(place + ".*:mixer_order > @" + switch_place + ".*:still_order", "bytes 8 slots 4");
+        h.cable("@" + switch_place + ".*:still > " + place + ".*:mixer_still", "bytes 8 slots 2 type abstract-tensor dtype 16");
+    }
+}
+
 void lay_video(HouseBuild& h, const Rack* rack) {
     NodusHeadlessGraph* parent = rack && rack->canvas ? rack->canvas : h.house;
     std::string console, slime_buffer;
@@ -1037,6 +1084,8 @@ void lay_video(HouseBuild& h, const Rack* rack) {
         // The ceiling projector's picture (the matrix's projector output) is the raster's port 16.
         if (rack && rack->raster >= 0 && matrix.sinks > 1)
             edge(parent, matrix.holder, pin(matrix.row, matrix.output(1)), rack->raster, pin(rack->raster_row, 16), tensor_fifo(2));
+        // The Phong renderer's still spool board, its data cables to this switch.
+        lay_still_spool(h, parent, h.identity(matrix.canvas, matrix.table));
         // The slime's DVI from the Phong board's DVI row to the matrix's slime feed.
         if (rack && rack->phong_dvi >= 0 && matrix.sources == 4)
             edge(parent, rack->phong, pin(rack->phong_dvi, 1), matrix.holder, pin(matrix.row, matrix.input(3)),

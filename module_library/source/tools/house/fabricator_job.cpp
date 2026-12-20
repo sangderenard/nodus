@@ -154,7 +154,9 @@ public:
                     done.ticket = order.ticket;
                     put(done.product, recipe.product);
                     std::memcpy(done.model, order.model, sizeof(done.model));
-                    std::memcpy(done.lot, order.lot, sizeof(done.lot));
+                    // The lot is the order's when it names one, else the stock the job drew: its recipe's first lane.
+                    if (order.lot[0] || recipe.requires_.empty()) std::memcpy(done.lot, order.lot, sizeof(done.lot));
+                    else put(done.lot, recipe.requires_.front().lane);
                     std::memcpy(done.order, order.order, sizeof(done.order));
                     done.count = order.count;
                     done_.push_back(done);

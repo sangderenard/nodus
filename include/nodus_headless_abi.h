@@ -273,6 +273,11 @@ NODUS_HEADLESS_API int32_t nodus_headless_get_module_empty_input(NodusHeadlessGr
 // first. Row addresses are taken again. 1, or 0 with a reason.
 NODUS_HEADLESS_API int32_t nodus_headless_move_row(NodusHeadlessGraph* g, int32_t module, int32_t from, int32_t to,
                                                    char* error, int32_t error_capacity);
+// A part taken out of a machine: Tool row `row` of the table is removed with its instance. Every cable and direct wire
+// plugged into its own ports is unplugged (what was waiting on it is lost); every one plugged into a later row's ports
+// is re-laid to the same port one row up with the same contract. Row addresses are taken again. 1, or 0 with a reason.
+NODUS_HEADLESS_API int32_t nodus_headless_remove_row(NodusHeadlessGraph* g, int32_t module, int32_t row,
+                                                     char* error, int32_t error_capacity);
 // When the row ring_controller is registered, the rack also has its ring controller (module_library ring_controller.cpp)
 // after its machines and before the pack: the table is addressed, and the controller's hooks go to this canvas's hook
 // port "<identity>.hooks", its results back. A machine's ring card (ring_card.cpp) addressed to the controller's row

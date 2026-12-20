@@ -6,6 +6,10 @@
 #include "exec_row_registry.h"
 #include "tool_registry.h"
 #include "house/hdr_board.h"
+#include "cpu_fabric_dispatch_tool.h"
+#include <functional>
+#include <set>
+#include <map>
 #include <filesystem>
 #include <cstdlib>
 
@@ -116,6 +120,91 @@ void find_tool_rows(NodusHeadlessGraph* graph, const std::string& tool_id, std::
     }
 }
 
+void report_non_chips(HouseBuild& h) {
+    std::set<std::string> chips, python_modules;   // declared chips: a Nodus chip's row tool, a Python chip's module
+    for (auto& line : h.lines_of("map_chip")) {
+        std::string kind, source;
+        line >> std::quoted(kind) >> std::quoted(source);
+        if (kind == "python") python_modules.insert(source.substr(0, source.find(':')));
+        else if (!source.empty()) chips.insert(source);
+    }
+    // A board's power board (latch, its flow rows, the BIOS's field rows) and its timing card's rows.
+    static const std::set<std::string> board_rows{"power_latch", "flow_if", "flow_end", "flow_break", "flow_loop",
+                                                  "field_init", "field_values", "board_timing_clock", "board_timing_card"};
+    const auto base = [](const std::string& id) { return id.substr(0, id.find("_ver_")); };
+    // A compiled law row (cpu_fabric_dispatch) is a chip compiled from a board's law, or the board's timing card.
+    const auto law_id = [](NodusHeadlessGraph* graph, int module, int row) {
+        std::vector<std::uint8_t> state(1 << 16);
+        std::size_t size = 0;
+        nodus::gpu::CpuFabricDispatchTool law;
+        if (!nodus_headless_get_row_state(graph, module, row, state.data(), state.size(), &size)) return std::string();
+        state.resize(size);
+        MemoryInputArchive in(state);
+        return law.deserialize(in) ? law.settings().id : std::string();
+    };
+    const auto is_chip = [&](NodusHeadlessGraph* graph, int module, int row, const std::string& tool) {
+        if (chips.count(tool)) return true;
+        // A law chip: compiled from a board's law (a CPU law row, or the compiled table adopted as its chip).
+        if (tool == "cpu_fabric_dispatch" || tool == "nodus.fabric.dispatch.cpu")
+            return law_id(graph, module, row).rfind("nodus.machine.", 0) == 0;
+        if (tool.rfind("compiled_table.", 0) == 0 || tool.rfind("imported.", 0) == 0) return true;
+        if (tool.rfind("nodus.machine.", 0) == 0 && tool.find(".feed.") == std::string::npos) return true;
+        for (const auto& m : python_modules)
+            if (!m.empty() && tool.find(m) != std::string::npos) return true;
+        return false;
+    };
+    std::map<std::string, int> removed;
+    int unnamed = 0;
+    const auto name_of = [&](NodusHeadlessGraph* graph, int module) {
+        try { return h.identity(graph, module); }
+        catch (const std::exception&) { ++unnamed; return "(table " + std::to_string(module) + " with no identity)"; }
+    };
+    int tables_cut = 0, rows_cut = 0;
+    std::function<void(NodusHeadlessGraph*)> walk = [&](NodusHeadlessGraph* graph) {
+        const int tables = nodus_headless_get_module_count(graph);
+        for (int module = 0; module < tables; ++module) {
+            std::vector<std::pair<int, std::string>> tools;   // Tool rows that are not canvas rows
+            bool power = false;
+            for (int row = 0, rows = nodus_headless_get_module_row_count(graph, module); row < rows; ++row) {
+                GP_CanvasModuleRowInfo info{};
+                char id[512]{};
+                if (!nodus_headless_get_module_row(graph, module, row, &info, id, sizeof(id)) || info.kind != 1) continue;
+                if (auto* nested = nodus_headless_row_canvas(graph, module, row)) { walk(nested); continue; }
+                const auto tool = base(id);
+                if (tool == "power_latch") power = true;
+                tools.push_back({row, tool});
+            }
+            std::vector<std::pair<int, std::string>> cut;
+            for (const auto& [row, tool] : tools) {
+                if (board_rows.count(tool)) continue;
+                // A socket's feed rows carry the cables to the chip fitted between them: the board's, not programming.
+                if (tool.rfind("nodus.law.feed.", 0) == 0 ||
+                    (tool.rfind("nodus.machine.", 0) == 0 && tool.find(".feed.") != std::string::npos)) continue;
+                // An object's class table holds its state (a hammer, a chair): no programming.
+                if (tool == "object_class") continue;
+                // Programming exists only as a chip, and a chip runs only on a powered board.
+                if (power && is_chip(graph, module, row, tool)) continue;
+                cut.push_back({row, tool});
+            }
+            if (cut.empty()) continue;
+            ++tables_cut;
+            std::string names;
+            for (auto it = cut.rbegin(); it != cut.rend(); ++it) {
+                ++removed[it->second];
+                ++rows_cut;
+                names = it->second + (names.empty() ? "" : " ") + names;
+            }
+            std::fprintf(stderr, "house build: no representation in %s%s: %s\n", name_of(graph, module).c_str(),
+                         power ? "" : " (no power board)", names.c_str());
+        }
+    };
+    walk(h.top);
+    std::fprintf(stderr, "house build: %d rows of programming are not a chip on a powered board, in %d tables (reported, not removed)\n",
+                 rows_cut, tables_cut);
+    for (const auto& [tool, n] : removed) std::fprintf(stderr, "house build:   %5d %s\n", n, tool.c_str());
+    if (unnamed) std::fprintf(stderr, "house build: %d of those tables have no identity\n", unnamed);
+}
+
 std::string HouseBuild::tool_id(const std::string& name) {
     auto& id = tool_ids[name];
     if (id.empty()) id = headless_rows::build_named(name.c_str(), library);
@@ -156,11 +245,15 @@ Bytes latch_settings(std::uint32_t mode, double on_volts, double off_volts, std:
 
 int HouseBuild::flow(NodusHeadlessGraph* canvas, int t, const std::string& kind, const std::string& condition,
                      std::uint32_t expect) {
+    return row(canvas, t, kind, flow_state(condition, expect));
+}
+
+Bytes flow_state(const std::string& condition, std::uint32_t expect) {
     Bytes b;   // flow_row.h: 'NFLW' v1, condition, expect, case, loop, commits (none)
     put(b, 0x574C464Eu); put(b, 1u); put(b, std::uint32_t(condition.size()));
     b.insert(b.end(), condition.begin(), condition.end());
     put(b, expect); put(b, 0.0); put(b, 0u); put(b, 0u); put(b, 0u);
-    return row(canvas, t, kind, b);
+    return b;
 }
 
 int HouseBuild::power_board(NodusHeadlessGraph* canvas, int t, const Bytes& latch,
@@ -228,6 +321,7 @@ int main(int argc, char** argv) {
         HouseBuild h;
         h.package = argv[2];
         h.library = argv[3];
+        h.home = std::filesystem::absolute(std::filesystem::path(argv[4])).parent_path();
         // The machine tables' row products are built under the module library too, not in the package.
         nodus::machine::set_adoption_library((h.library / "products" / "house" / "machine-tables").string());
         std::ifstream scene(argv[1]);
@@ -355,6 +449,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "house build: %s laid in %.0f s, checkpoint saved\n", stages[k].name,
                          std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
         }
+        report_non_chips(h);
         if (!nodus_headless_save_file(h.top, argv[4])) throw std::runtime_error(std::string("Cannot save ") + argv[4]);
         std::ofstream(house_key, std::ios::binary | std::ios::trunc) << keys[count - 1];
         nodus_headless_destroy(h.top);
