@@ -69,9 +69,11 @@ void TensorStateLibraryTool::configure(std::uint64_t ram_budget_bytes,
     device_budget_bytes_=std::move(device_budget_bytes);
     include_gpu_=include_gpu;
 }
-// Saved state: the row's settings (magic "TSL1", version 1, RAM budget, include_gpu, device budget count, device budgets).
+// Saved state: the row's settings (magic "TSL1", version 2, RAM budget, include_gpu, device budget count, device budgets,
+// then its worker targets and its order port names: the ports a canvas cables, so a loaded library has them again).
+// Version 1 (budgets only) still loads.
 namespace {
-constexpr std::uint32_t kTensorLibrarySettingsMagic=0x314c5354,kTensorLibrarySettingsVersion=1;
+constexpr std::uint32_t kTensorLibrarySettingsMagic=0x314c5354,kTensorLibrarySettingsVersion=2;
 }
 bool TensorStateLibraryTool::serialize(OutputArchive& out) const {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -80,6 +82,11 @@ bool TensorStateLibraryTool::serialize(OutputArchive& out) const {
     if(!u32(kTensorLibrarySettingsMagic)||!u32(kTensorLibrarySettingsVersion)||
        !u64(ram_budget_)||!u64(include_gpu_?1:0)||!u64(device_budget_bytes_.size()))return false;
     for(const auto budget:device_budget_bytes_)if(!u64(budget))return false;
+    if(!u64(worker_targets_.size()))return false;
+    for(const auto target:worker_targets_)if(!u64(target))return false;
+    if(!u64(order_ports_.size()))return false;
+    for(const auto& name:order_ports_)
+        if(!u64(name.size())||(!name.empty()&&!out.write(name.data(),name.size())))return false;
     return true;
 }
 bool TensorStateLibraryTool::deserialize(InputArchive& in) {
@@ -88,11 +95,31 @@ bool TensorStateLibraryTool::deserialize(InputArchive& in) {
     std::uint32_t magic=0,version=0;
     std::uint64_t ram=0,gpu=0,count=0;
     if(!u32(magic)||!u32(version)||magic!=kTensorLibrarySettingsMagic||
-       version!=kTensorLibrarySettingsVersion||!u64(ram)||!u64(gpu)||gpu>1||
+       (version!=1&&version!=kTensorLibrarySettingsVersion)||!u64(ram)||!u64(gpu)||gpu>1||
        !u64(count)||count>64)return false;
     std::vector<std::uint64_t> budgets(static_cast<std::size_t>(count));
     for(auto& budget:budgets)if(!u64(budget))return false;
+    std::vector<std::uint64_t> targets;
+    std::vector<std::string> orders;
+    if(version>=2){
+        std::uint64_t n=0;
+        if(!u64(n)||n>64)return false;
+        targets.resize(static_cast<std::size_t>(n));
+        for(auto& target:targets)if(!u64(target))return false;
+        if(!u64(n)||n>64)return false;
+        for(std::uint64_t i=0;i<n;++i){
+            std::uint64_t size=0;
+            if(!u64(size)||size>256)return false;
+            std::string name(static_cast<std::size_t>(size),'\0');
+            if(size&&!in.read(name.data(),static_cast<std::size_t>(size)))return false;
+            orders.push_back(std::move(name));
+        }
+    }
     configure(ram,std::move(budgets),gpu!=0);
+    if(version>=2){
+        configure_worker_ports(std::move(targets));
+        configure_order_ports(std::move(orders));
+    }
     return true;
 }
 
