@@ -442,9 +442,10 @@ private:
         std::vector<std::uint64_t> members;
         std::vector<std::uint8_t> defaults;
         CameraRackSetup s;
-        std::uint8_t sampled{}, phong{};
-        if (!r(instances)(members)(defaults)(s.optics_shape)(s.optics_profiles)(s.heads)(sampled)(phong)(s.group_names).ok ||
-            instances > (1u<<24)) return false;
+        std::uint8_t sampled{}, phong{}, feeds{};
+        if (!r(instances)(members)(defaults)(s.optics_shape)(s.optics_profiles)(s.heads)(sampled)(phong)(s.group_names)
+                (s.lens_fov)(s.lamps)(feeds).ok ||
+            instances > (1u<<24) || !(s.lens_fov >= 0. && s.lens_fov < 180.) || s.lamps > 4096) return false;
         if (!s.group_names.empty() && s.group_names.size() != defaults.size()) return false;
         for (const auto member : members) if (member >= defaults.size()) return false;
         if (!s.optics_profiles.empty()) {
@@ -460,6 +461,7 @@ private:
         s.group_defaults.assign(defaults.begin(),defaults.end());
         s.sampled_visibility = sampled != 0;
         s.has_phong = phong != 0;
+        s.video_feeds = feeds != 0;
         s_ = std::move(s);
         names_sent_ = false;
         apply();
@@ -467,6 +469,10 @@ private:
     }
     void apply() {
         instances_ = s_.instances;
+        // The fitted lens is the camera's own part; a lens order still changes it while the house runs.
+        lens_fov_ = s_.lens_fov;
+        lamps_ = std::size_t(s_.lamps);
+        buffered_ = s_.video_feeds;
         detents_ = {};
         seated_.fill(true);
         selected_.reset();

@@ -119,13 +119,16 @@ struct CameraRackSetup {
     bool sampled_visibility{};                 // the filter carries the sampled visibility chip
     bool has_phong{};
     std::vector<std::string> group_names;      // each geometry group's identity, in group order (empty: none are published)
+    double lens_fov{};                         // the lens: its field of view in degrees (0: none fitted, no view is planned)
+    std::uint64_t lamps{};                     // the light sources its exposures are planned over
+    bool video_feeds{};                        // cabled to a video matrix: it plans each of the matrix's feeds
     // The settings of the row "rack_camera" (magic 'HRCM', version 1): this setup. One definition: the row saves and
     // reads through `write`, and the house build lays the row with `serialize`.
     house::Writer& write(house::Writer& w) const {
         std::vector<std::uint8_t> defaults(group_defaults.begin(),group_defaults.end());
         std::vector<std::uint64_t> members(group_members.begin(),group_members.end());
         return w(std::uint64_t(instances))(members)(defaults)(optics_shape)(optics_profiles)(heads)
-            (std::uint8_t(sampled_visibility))(std::uint8_t(has_phong))(group_names);
+            (std::uint8_t(sampled_visibility))(std::uint8_t(has_phong))(group_names)(lens_fov)(lamps)(std::uint8_t(video_feeds));
     }
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};

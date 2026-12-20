@@ -1574,6 +1574,18 @@ ViewSetup read_view_setup(HouseBuild& h, bool has_phong) {
         }
     v.camera.sampled_visibility = v.has_layout;
     v.camera.has_phong = has_phong;
+    // The fitted lens: the scene camera's field of view, planned over every light source the house draws (the sun, the
+    // Blueprint wall projector, each emissive light), as the scene counts them.
+    {
+        auto cameras = h.lines_of("camera");
+        double eye[3]{}, target[3]{}, fov = 0.;
+        if (cameras.size() != 1 || !(cameras[0] >> eye[0] >> eye[1] >> eye[2] >> target[0] >> target[1] >> target[2] >> fov) ||
+            !(fov > 0. && fov < 180.))
+            throw std::runtime_error("The scene has no valid camera line for the Player Camera's lens");
+        v.camera.lens_fov = fov;
+        v.camera.lamps = h.lines_of("sun").size() + h.lines_of("wall_projector").size() + h.lines_of("emissive_light").size();
+        v.camera.video_feeds = h.has("map_video_matrix");
+    }
     v.desk.instances = instances;
     v.desk.bounds = std::move(bounds);
     v.desk.layout = std::move(layout);

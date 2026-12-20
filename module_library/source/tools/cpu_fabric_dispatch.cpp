@@ -63,7 +63,7 @@ bool CpuLawLayout::valid() const{
         const auto s=spring();
         return inputs==s.inputs&&outputs==s.outputs&&state==s.state&&per_sample.empty();
     }
-    if(kind!=Kind::Law||inputs.empty()||outputs.empty()||inputs.size()>kLayoutListLimit||
+    if((kind!=Kind::Law&&kind!=Kind::Arrays)||inputs.empty()||outputs.empty()||inputs.size()>kLayoutListLimit||
        outputs.size()>kLayoutListLimit||per_sample.size()>kLayoutListLimit||state.size()>kLayoutListLimit)return false;
     std::vector<std::uint32_t> all(inputs);
     all.insert(all.end(),outputs.begin(),outputs.end());
@@ -96,7 +96,7 @@ void CpuFabricDispatchTool::configure(std::string dll,std::string entry,
 }
 bool CpuFabricDispatchTool::configure(CpuLawSettings settings){
     if(settings.id.empty()||!settings.layout.valid())return false;
-    if(settings.object_mode()&&(settings.layout.kind!=CpuLawLayout::Kind::Law||
+    if(settings.object_mode()&&(settings.layout.kind==CpuLawLayout::Kind::Spring||
        settings.columns.size()!=settings.layout.inputs.size()+settings.layout.outputs.size()))return false;
     for(const auto& l:settings.lookups){
         const bool image=l.kind==CpuLawLookup::Kind::Image;
@@ -326,7 +326,16 @@ bool CpuFabricDispatchTool::run_on_object(ToolStackContext& context){
         }
         for(std::size_t s=0;s<slots.size();s++)buffers[s]=sampled[s]?base[s]+element:base[s];
         if(reset_)reset_();
-        entry_(buffers.data(),nullptr);
+        if(layout.kind==CpuLawLayout::Kind::Arrays){
+            // One batch element at a time: its inputs packed in the layout's order, its outputs back to their fields.
+            const std::size_t n_in=layout.inputs.size(),n_out=layout.outputs.size();
+            std::vector<double> in(n_in),out(n_out);
+            for(std::uint64_t b=0;b<batch;b++){
+                for(std::size_t i=0;i<n_in;i++)in[i]=static_cast<double*>(buffers[i])[b];
+                reinterpret_cast<void(*)(const double*,double*)>(entry_)(in.data(),out.data());
+                for(std::size_t o=0;o<n_out;o++)static_cast<double*>(buffers[n_in+o])[b]=out[o];
+            }
+        }else entry_(buffers.data(),nullptr);
         if(take_&&take_()){unmap();return false;}
         for(const auto& [from,to]:layout.state){
             const std::size_t f=slot_of(from);

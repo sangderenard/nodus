@@ -29,7 +29,11 @@
 
 namespace nodus::gpu {
 struct CpuLawLayout {
-    enum class Kind : std::uint32_t { Spring = 0, Law = 1 };
+    // Law: the law takes one pointer per buffer, `void entry(void** buffers, void*)`. Arrays: the law takes its inputs
+    // packed in one f64 array and writes its outputs packed in another, `void entry(const double* in, double* out)`
+    // (the "f64-input-output-arrays" form Turing's symbolic world physics compiles); in object mode the row packs the
+    // input fields in the layout's order, calls the law once per step, and writes each output back to its field.
+    enum class Kind : std::uint32_t { Spring = 0, Law = 1, Arrays = 2 };
     Kind kind = Kind::Spring;
     std::vector<std::uint32_t> inputs, outputs, per_sample;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> state;   // output feed -> state input feed

@@ -26,7 +26,27 @@
 #include <limits>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <string>
+#include <unordered_map>
 #include "console_logger.h"
+
+namespace {
+// A row whose run throws has failed this tick; its reason goes to stderr once for each new reason the row gives, so a
+// faulted machine says why instead of going quiet, and a row failing every tick does not flood the log.
+void report_row_fault(const ITool* row, const char* reason) {
+    static std::mutex mutex;
+    static std::unordered_map<const ITool*, std::string> last;
+    const std::string text = reason ? reason : "";
+    std::lock_guard<std::mutex> lock(mutex);
+    auto& said = last[row];
+    if (said == text) return;
+    said = text;
+    const char* name = row ? row->name_cstr() : "";
+    std::fprintf(stderr, "[row fault] %s: %s\n", name && *name ? name : "(unnamed row)", text.c_str());
+    std::fflush(stderr);
+}
+}  // namespace
 #ifndef printf
 #define printf(...) CONSOLE_PRINTF(__VA_ARGS__)
 #endif
@@ -1428,8 +1448,12 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                         }
                         try {
                             inst->execute_stack(tctx);
+                        } catch (const std::exception& e) {
+                            tctx.succeeded = false;
+                            report_row_fault(inst, e.what());
                         } catch (...) {
                             tctx.succeeded = false;
+                            report_row_fault(inst, "an exception that is not a std::exception");
                         }
                         if (lifted_broadcast) {
                             const uint64_t broadcast = nodus::kStackBroadcastAddress;

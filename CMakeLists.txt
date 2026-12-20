@@ -907,7 +907,7 @@ target_compile_definitions(canvas_save_whole_test PRIVATE NODUS_REPO_ROOT="${CMA
 # The saved house loaded in a fresh process, as the shell loads it, and walked (tools/house_load/house_load.cpp).
 add_executable(nodus_house_load ${CMAKE_CURRENT_SOURCE_DIR}/tools/house_load/house_load.cpp)
 target_include_directories(nodus_house_load PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(nodus_house_load PRIVATE nodus_headless)
+target_link_libraries(nodus_house_load PRIVATE nodus_headless nodus_tensor_core)
 target_compile_features(nodus_house_load PUBLIC cxx_std_20)
 # The house, laid once with Nodus's building calls and saved as a canvas (tools/house_build/house_build.h).
 file(GLOB NODUS_HOUSE_BUILD_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/tools/house_build/*.cpp)

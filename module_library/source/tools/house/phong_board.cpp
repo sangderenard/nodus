@@ -222,6 +222,11 @@ private:
             std::uint64_t found{}, matches{};
             for (const auto& [worker,name] : a_.devices)
                 if (!name.empty() && (adapter == name || adapter.starts_with(name+"/"))) { found = worker; ++matches; }
+            // A house laid before anyone knew the machine's card names none of its workers: the adapter the shell opened
+            // is then the first unnamed worker's (worker 0, the board the Phong raster row is on).
+            if (!matches)
+                for (const auto& [worker,name] : a_.devices)
+                    if (name.empty()) { found = worker; matches = 1; break; }
             if (matches != 1 || found > 3)
                 throw std::runtime_error("The graphics adapter " + adapter + " does not match a unique placed GPU worker");
             const PhongDevice device{found,a_.program};

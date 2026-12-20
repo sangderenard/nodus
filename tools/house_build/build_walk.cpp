@@ -375,7 +375,9 @@ void lay_walker(HouseBuild& h) {
     law.batch = 1;
     law.steps = 1;
     law.layout = {};
-    law.layout.kind = CpuLawLayout::Kind::Law;
+    // The world physics law is compiled in the packed-array form (the package's "f64-input-output-arrays"): its
+    // inputs in one array, its outputs in another, both in the scene's order.
+    law.layout.kind = CpuLawLayout::Kind::Arrays;
     for (std::uint32_t i = 0; i < scene.input_names.size(); ++i) law.layout.inputs.push_back(i);
     for (std::uint32_t i = 0; i < scene.output_names.size(); ++i)
         law.layout.outputs.push_back(std::uint32_t(scene.input_names.size()) + i);
