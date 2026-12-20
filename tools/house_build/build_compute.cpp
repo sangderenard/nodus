@@ -37,6 +37,7 @@
 
 #include "cpu_fabric_dispatch_tool.h"
 #include "gpu_shader_job_tool.h"
+#include "gpu_work_row_tool.h"
 #include "machine_table.h"
 #include "nodus_shell_contract.h"
 #include "common/tensors/abstraction/tensor_abi.h"
@@ -522,12 +523,17 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
     std::vector<MonitorBoard> monitors, still_rasters;   // still_rasters: the HDR still tables' own raster rows (layer unused)
     for (const auto& [name, tool] : c.boards) {
         Layout spec;
+        std::vector<std::string> jobs;   // per work row of spec.work: the job it holds, if it is a work row
         int first = 0, t = -1;
         if (tool == "nodus.volunteer.library") {
             spec.inputs = c.order_ports ? c.order_ports + static_cast<int>(worker_target.size()) : c.phong_work ? 3 : 2;
             spec.outputs = c.order_ports ? 0 : 1;
             gpu::TensorStateLibraryTool library;
             library.configure_worker_ports(active);
+            // Its order ports (order_0 ..): every order waiting on one is taken each pass, before the stack.
+            std::vector<std::string> orders;
+            for (int i = 0; i < c.order_ports; ++i) orders.push_back("order_" + std::to_string(i));
+            library.configure_order_ports(orders);
             spec.work.push_back(row_of("tensor_state_library", library));
             t = board(h, R, name, cls("VolunteerLibrary"), spec, &first);
             rack.library = t;
@@ -550,17 +556,35 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
                     spec.work.push_back({"cpu_fabric_dispatch", house_build::saved(tool_row)});
                 }
             } else {
+                // Each job sits in a work row for this device and its programs, as the volunteer cycle lays a work
+                // board: the work row takes its slots from the library's batch and writes the receipts back into it.
                 const auto device = static_cast<std::size_t>(c.workers.at(name));
+                const auto work = [&](const std::string& tool, const Bytes& settings, std::uint64_t program,
+                                      std::uint64_t programs) {
+                    load_tool(h, tool);
+                    load_tool(h, "gpu_work_row");
+                    gpu::GpuWorkRowTool row;
+                    if (!row.configure(h.tool_ids.at(tool), settings, device + 1, program, programs, 4))
+                        throw std::runtime_error("The work row refused its job " + tool);
+                    spec.work.push_back({"gpu_work_row", house_build::saved(row)});
+                    jobs.resize(spec.work.size());
+                    jobs.back() = tool;
+                };
                 for (int which = 0; which < 2; ++which) {
                     if (!(which ? ray : spring)) continue;
                     gpu::GpuShaderJobTool job;
-                    job.configure(device, which ? ray_contract(h, c) : spring_contract(h, c));
-                    spec.work.push_back({"gpu_shader_job", house_build::saved(job)});
+                    const auto contract = which ? ray_contract(h, c) : spring_contract(h, c);
+                    job.configure(device, contract);
+                    work("gpu_shader_job", house_build::saved(job), contract.program_id, 1);
                 }
-                // The Phong draw: the raster row owns this device's OpenGL context and takes the Phong board's tickets.
-                if (has_phong && rack.raster < 0) spec.work.push_back(row_of("phong_raster", raster_settings(h,c)));
+                // The Phong draw: the raster row owns this device's OpenGL context and takes the Phong board's tickets
+                // (its frame, slime and image programs); in its work row it runs in the board's pass, with its ports.
+                if (has_phong && rack.raster < 0)
+                    work("phong_raster", house_build::saved(raster_settings(h,c)), phong_program, phong_job_still);
             }
             t = board(h, R, name, cls("VolunteerWorker"), spec, &first);
+            for (std::size_t i = 0; i < jobs.size(); ++i)
+                if (!jobs[i].empty()) h.job_rows[{R, t, jobs[i]}] = first + static_cast<int>(i);
             if (tool == "nodus.volunteer.work" && has_phong && rack.raster < 0) {
                 rack.raster = t;
                 rack.raster_row = first + static_cast<int>(spec.work.size()) - 1;
@@ -863,6 +887,8 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             continue;
         }
         if (c.order_ports) {
+            // The library row's order port k: after its blank and spent ports, one port per worker, and settled.
+            const auto order_pin = [&](int k) { return pin(rack.library_row, 3 + int(active.size()) + k); };
             const auto label = [](std::uint64_t target) {
                 return target == gpu::TensorStateLibraryTool::kCpuTarget ? std::string("cpu_0") : "gpu_" + std::to_string(target - 1);
             };
@@ -881,11 +907,11 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
                      c.order_ports + int(std::distance(worker_target.begin(), worker)), tensor_fifo(link.slots));
             } else if (to == rack.library && from == rack.phong && link.output == "gpu_work" && link.input == "order_0" &&
                        !phong_connected) {
-                edge(R, from, pin(rack.phong_resolve - 2 + 2, 0), to, 0, tensor_fifo(link.slots));
+                edge(R, from, pin(rack.phong_resolve - 2 + 2, 0), to, order_pin(0), tensor_fifo(link.slots));
                 phong_connected = true;
             } else if (to == rack.library && from == rack.light && link.output == "ray_work" && link.input == "order_2" &&
                        !light_connected) {
-                edge(R, from, pin(rack.light_in, 1), to, 2, tensor_fifo(link.slots));
+                edge(R, from, pin(rack.light_in, 1), to, order_pin(2), tensor_fifo(link.slots));
                 light_connected = true;
             } else {
                 throw std::runtime_error("Unrecognized compute rack fiber " + link.from + " > " + link.to);

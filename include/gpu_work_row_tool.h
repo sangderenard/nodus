@@ -51,7 +51,17 @@ public:
         if (index == 1) return {ToolPortKind::Return, 1};
         return {};
     }
+    // A job with row ports of its own (a raster drawing from its inputs) shows them as this row's ports.
+    int32_t row_port_count() const override { return job_ ? job_->row_port_count() : 0; }
+    ToolRowPort row_port(int32_t index) const override { return job_ ? job_->row_port(index) : ToolRowPort{}; }
     void initialize(const ToolInitContext&) override;
+    // The saved row: its job's catalogue id, the library it loads from, the job's own saved settings, and the work it
+    // takes (target, programs [program, program + programs), capacity). A canvas holding the row brings its job back.
+    bool serialize(OutputArchive& out) const override;
+    bool deserialize(InputArchive& in) override;
+    // The builder's form: wrap a catalogue row (by its registered id) with its settings.
+    bool configure(const std::string& job_id, const std::vector<std::uint8_t>& job_settings, std::uint64_t target,
+                   std::uint64_t program, std::uint64_t programs, std::size_t capacity);
     void shutdown() override;
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
@@ -64,13 +74,21 @@ private:
     using Packet = std::array<std::uint64_t, 7>;
     using Receipt = std::array<std::uint64_t, 9>;
     void run();
-    Receipt dispatch(const Packet& packet);
+    Receipt dispatch(const Packet& packet, const ToolRowPortAccess* ports = nullptr);
+    bool takes(const std::uint64_t* slot) const;
+    bool make_job(const std::string& id, const std::vector<std::uint8_t>& settings);
+    void start();
+    void execute_inline(ToolStackContext& context);
 
     std::string id_ = "nodus.volunteer.work";
     JobRow job_;
     std::uint64_t target_ = 1;
     std::size_t capacity_ = 4;
     std::uint64_t program_ = 0;
+    std::uint64_t programs_ = 1;      // programs taken: [program_, program_ + programs_); program_ 0 takes any
+    std::string job_id_;              // the job's catalogue id (base id) and library, for a saved row
+    std::string job_library_;
+    bool inline_ = false;             // the job has row ports: it runs in the table's pass, with the table's ports
     mutable std::mutex mutex_;
     std::condition_variable wake_;
     std::deque<Packet> pending_;

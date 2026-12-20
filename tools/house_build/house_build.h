@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <tuple>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -44,6 +45,9 @@ struct HouseBuild {
     NodusHeadlessGraph* top = nullptr;      // the map: the top of the tree
     NodusHeadlessGraph* house = nullptr;    // the House canvas, a canvas row in the top
     std::map<std::string, std::string> tool_ids;     // catalogue row name -> its loaded tool id
+    // A job held in a work row (gpu_work_row): (canvas, table, the job's catalogue name) -> that work row, so a cable
+    // naming the job's row (".phong_raster:") reaches the work row that shows the job's ports.
+    std::map<std::tuple<const void*, int, std::string>, int> job_rows;
     // A catalogue row's loaded tool id, built (from the row cache) when this process has not built it yet: a build that
     // resumes from a checkpoint finds the rows earlier stages laid by the same id. Empty when the row does not build.
     std::string tool_id(const std::string& name);

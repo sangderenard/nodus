@@ -5,6 +5,7 @@
 #include "value_types.h"
 #include "common/tensors/abstraction/abstract_tensor_handle.h"
 #include "common/tensors/abstraction/tensor_abi.h"
+#include "plugin_manager.h"
 
 #include <cstdio>
 #include <vector>
@@ -19,10 +20,99 @@ GpuWorkRowTool::GpuWorkRowTool() = default;
 GpuWorkRowTool::~GpuWorkRowTool() { shutdown(); }
 
 void GpuWorkRowTool::initialize(const ToolInitContext&) {
-    if (!job_ || runner_.joinable()) return;
+    if (!job_ || inline_ || runner_.joinable()) return;
     job_->initialize({});
+    start();
+}
+
+// A job with no row ports runs on the row's own thread; one with row ports runs in the table's pass.
+void GpuWorkRowTool::start() {
+    inline_ = job_ && job_->row_port_count() > 0;
+    if (inline_ || runner_.joinable()) return;
     stop_ = false;
     runner_ = std::thread([this] { run(); });
+}
+
+bool GpuWorkRowTool::make_job(const std::string& id, const std::vector<std::uint8_t>& settings) {
+    auto& registry = tool_registry_global();
+    if (!registry.find(id) && !job_library_.empty()) {
+        char loaded[1024] = {};
+        if (!gp_plugin_load_from_path(job_library_.c_str(), loaded, static_cast<int>(sizeof(loaded))))
+            std::fprintf(stderr, "[%s] cannot load the library %s for its job %s\n", id_.c_str(), job_library_.c_str(),
+                         id.c_str());
+    }
+    auto job = registry.create(id);
+    if (!job) {
+        std::fprintf(stderr, "[%s] no registered tool for its job %s\n", id_.c_str(), id.c_str());
+        return false;
+    }
+    if (!settings.empty()) {
+        MemoryInputArchive in(settings);
+        if (!job->deserialize(in)) {
+            std::fprintf(stderr, "[%s] its job %s refused its settings\n", id_.c_str(), id.c_str());
+            return false;
+        }
+    }
+    shutdown();
+    job_ = std::move(job);
+    const auto at = id.rfind("_ver_");
+    job_id_ = at == std::string::npos ? id : id.substr(0, at);
+    if (const auto* entry = registry.find(id)) job_library_ = entry->library_path;
+    return true;
+}
+
+bool GpuWorkRowTool::configure(const std::string& job_id, const std::vector<std::uint8_t>& job_settings,
+                               std::uint64_t target, std::uint64_t program, std::uint64_t programs,
+                               std::size_t capacity) {
+    if (!target || !programs || !capacity) return false;
+    target_ = target;
+    program_ = program;
+    programs_ = programs;
+    capacity_ = capacity;
+    if (!make_job(job_id, job_settings)) return false;
+    job_->initialize({});
+    start();
+    return true;
+}
+
+namespace {
+bool put_text(OutputArchive& out, const std::string& s) {
+    const std::uint64_t n = s.size();
+    return out.write(&n, sizeof(n)) && (!n || out.write(s.data(), n));
+}
+bool get_text(InputArchive& in, std::string& s, std::uint64_t most) {
+    std::uint64_t n = 0;
+    if (!in.read(&n, sizeof(n)) || n > most) return false;
+    s.assign(static_cast<std::size_t>(n), '\0');
+    return !n || in.read(s.data(), static_cast<std::size_t>(n));
+}
+constexpr std::uint32_t kSavedVersion = 1;
+}  // namespace
+
+bool GpuWorkRowTool::serialize(OutputArchive& out) const {
+    if (!job_ || job_id_.empty()) return false;
+    MemoryOutputArchive settings;
+    if (!job_->serialize(settings)) settings.bytes.clear();  // a job with no settings of its own
+    const std::uint64_t capacity = capacity_;
+    std::string bytes(settings.bytes.begin(), settings.bytes.end());
+    return out.write(&kSavedVersion, sizeof(kSavedVersion)) && out.write(&target_, sizeof(target_)) &&
+           out.write(&program_, sizeof(program_)) && out.write(&programs_, sizeof(programs_)) &&
+           out.write(&capacity, sizeof(capacity)) && put_text(out, job_id_) && put_text(out, job_library_) &&
+           put_text(out, bytes);
+}
+
+bool GpuWorkRowTool::deserialize(InputArchive& in) {
+    std::uint32_t version = 0;
+    std::uint64_t target = 0, program = 0, programs = 0, capacity = 0;
+    std::string job, library, bytes;
+    if (!in.read(&version, sizeof(version)) || version != kSavedVersion || !in.read(&target, sizeof(target)) ||
+        !in.read(&program, sizeof(program)) || !in.read(&programs, sizeof(programs)) ||
+        !in.read(&capacity, sizeof(capacity)) || !get_text(in, job, 4096) || !get_text(in, library, 1u << 16) ||
+        !get_text(in, bytes, 1ull << 30) || job.empty() || !target || !programs || !capacity || capacity > 4096)
+        return false;
+    job_library_ = library;
+    const std::vector<std::uint8_t> settings(bytes.begin(), bytes.end());
+    return configure(job, settings, target, program, programs, static_cast<std::size_t>(capacity));
 }
 
 void GpuWorkRowTool::shutdown() {
@@ -32,6 +122,8 @@ void GpuWorkRowTool::shutdown() {
     }
     wake_.notify_all();
     if (runner_.joinable()) runner_.join();
+    if (inline_ && job_) job_->shutdown();  // a runner shuts its job down itself
+    inline_ = false;
 }
 
 GpuWorkRowTool::Counts GpuWorkRowTool::counts() const {
@@ -64,7 +156,7 @@ void GpuWorkRowTool::run() {
 
 // The job row's own work token (U64[4], or U64[5] with Y invocations) in, its receipt U64[9] out. A job row that
 // refuses leaves its token on the stack; the receipt then says so (status 4) with the work id, so the library retries.
-GpuWorkRowTool::Receipt GpuWorkRowTool::dispatch(const Packet& p) {
+GpuWorkRowTool::Receipt GpuWorkRowTool::dispatch(const Packet& p, const ToolRowPortAccess* ports) {
     const auto device = target_ == UINT64_MAX ? UINT64_MAX : target_ - 1;
     Receipt refused{4, device, p[2], 0, p[3], p[1], 0, 0, 0};
     const std::uint64_t words = p[4] ? 5 : 4;
@@ -84,6 +176,7 @@ GpuWorkRowTool::Receipt GpuWorkRowTool::dispatch(const Packet& p) {
     raw_stack_push_abstract_tensor(frame, {token});
     ToolStackContext context;
     context.stack.raw = &frame;
+    context.row_ports = ports;
     job_->execute_stack(context);
     Receipt receipt = refused;
     nodus::tensors::AbstractTensorHandle out{};
@@ -104,8 +197,75 @@ GpuWorkRowTool::Receipt GpuWorkRowTool::dispatch(const Packet& p) {
     return receipt;
 }
 
+bool GpuWorkRowTool::takes(const std::uint64_t* slot) const {
+    if (slot[0] != VolunteerSlots::kWork || slot[6] != target_) return false;
+    if (!program_ || !slot[7]) return true;  // a row for any program, or work for any program on this device
+    return slot[7] >= program_ && slot[7] - program_ < programs_;
+}
+
+// A job with row ports runs here, in the table's pass: once with an empty stack so it takes its inputs and sends its
+// orders, then once per work slot of its own, each receipt written into a null slot of the same batch.
+void GpuWorkRowTool::execute_inline(ToolStackContext& context) {
+    {
+        RawStackFrame frame;
+        if (raw_stack_init_frame(frame, 4096)) {
+            ToolStackContext pass;
+            pass.stack.raw = &frame;
+            pass.row_ports = context.row_ports;
+            job_->execute_stack(pass);
+            for (nodus::tensors::AbstractTensorHandle left{}; raw_stack_pop_abstract_tensor(frame, left);)
+                nodus_tensor_destroy(left.id);
+            raw_stack_free_mask(frame);
+            if (frame.backend) gp_mem_backend_release(frame.backend);
+        }
+    }
+    if (!context.stack.raw) return;
+    RawStackFrame& stack = *context.stack.raw;
+    nodus::tensors::AbstractTensorHandle batch{};
+    if (!raw_stack_peek_abstract_tensor(stack, batch)) return;
+    NodusTensorDesc desc{};
+    if (nodus_tensor_describe(batch.id, &desc) != NODUS_OK || desc.dtype != NODUS_DTYPE_U64 || desc.rank != 2 ||
+        desc.shape[1] != VolunteerSlots::kWords || !desc.shape[0])
+        return;
+    const std::size_t slots = static_cast<std::size_t>(desc.shape[0]);
+    std::vector<std::uint64_t> words(slots * VolunteerSlots::kWords);
+    const auto bytes = static_cast<std::int64_t>(words.size() * sizeof(std::uint64_t));
+    if (nodus_tensor_read(batch.id, 0, words.data(), bytes) != bytes) return;
+    bool changed = false;
+    for (std::size_t s = 0; s < slots; ++s) {
+        std::uint64_t* slot = &words[s * VolunteerSlots::kWords];
+        if (!takes(slot)) continue;
+        const Packet packet{slot[1], slot[2], slot[3], slot[4], slot[5], slot[6], slot[7]};
+        std::fill(slot, slot + VolunteerSlots::kWords, 0);
+        const Receipt receipt = dispatch(packet, context.row_ports);
+        std::lock_guard<std::mutex> lock(mutex_);
+        ++counts_.taken;
+        ++counts_.finished;
+        finished_.push_back(receipt);
+        changed = true;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (std::size_t s = 0; s < slots && !finished_.empty(); ++s) {
+            std::uint64_t* slot = &words[s * VolunteerSlots::kWords];
+            if (slot[0] != VolunteerSlots::kNull) continue;
+            slot[0] = VolunteerSlots::kReceipt;
+            std::copy(finished_.front().begin(), finished_.front().end(), slot + 1);
+            finished_.pop_front();
+            ++counts_.receipts_written;
+            changed = true;
+        }
+    }
+    if (changed && nodus_tensor_write(batch.id, 0, words.data(), bytes) != bytes)
+        std::fprintf(stderr, "[%s] batch write failed\n", id_.c_str());
+}
+
 void GpuWorkRowTool::execute_stack(ToolStackContext& context) {
     context.succeeded = true;  // a batch passes on whether or not this row took anything from it
+    if (inline_) {
+        execute_inline(context);
+        return;
+    }
     if (!context.stack.raw) return;
     RawStackFrame& stack = *context.stack.raw;
     nodus::tensors::AbstractTensorHandle batch{};
@@ -123,8 +283,7 @@ void GpuWorkRowTool::execute_stack(ToolStackContext& context) {
         std::lock_guard<std::mutex> lock(mutex_);
         for (std::size_t s = 0; s < slots; ++s) {
             std::uint64_t* slot = &words[s * VolunteerSlots::kWords];
-            if (slot[0] != VolunteerSlots::kWork || slot[6] != target_) continue;
-            if (slot[7] && slot[7] != program_) continue;  // another program's work on this device: its own row's
+            if (!takes(slot)) continue;  // another device's, or another program's work on this device: its own row's
             if (!job_ || pending_.size() + running_ >= capacity_) break;  // no room: the slot stays for a later pass
             pending_.push_back({slot[1], slot[2], slot[3], slot[4], slot[5], slot[6], slot[7]});
             std::fill(slot, slot + VolunteerSlots::kWords, 0);

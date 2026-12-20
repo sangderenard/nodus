@@ -294,6 +294,8 @@ std::string numbered_end(NodusHeadlessGraph* top, HouseBuild& h, const std::stri
             (row_text == id || same_tool(tool, id)))
             return end.substr(0, dot + 1) + std::to_string(row) + end.substr(colon);
     }
+    if (const auto held = h.job_rows.find({canvas, table, row_text}); held != h.job_rows.end())
+        return end.substr(0, dot + 1) + std::to_string(held->second) + end.substr(colon);
     return end;
 }
 }  // namespace
