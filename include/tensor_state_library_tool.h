@@ -15,7 +15,9 @@
 #include <span>
 #include <tuple>
 #include <utility>
+#include <chrono>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace nodus::gpu {
@@ -271,6 +273,8 @@ private:
     std::deque<Settled> settled_;  // waiting for room on the settled pin
     std::deque<WorkPacket> work_queue_;
     std::unordered_map<std::uint64_t,WorkPacket> outstanding_;  // work id -> the packet as queued
+    std::unordered_map<std::uint64_t,std::chrono::steady_clock::time_point> sent_at_;  // work id -> when it went out
+    std::unordered_set<std::uint64_t> said_late_;               // work ids already said to be late
     std::vector<std::uint64_t> inflight_by_device_;
     std::deque<std::uint64_t> batches_;                          // batches in hand, oldest first
     std::vector<std::uint64_t> worker_targets_;

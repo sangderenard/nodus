@@ -485,6 +485,10 @@ void TensorStateLibraryTool::fill_and_settle_locked(std::vector<std::uint64_t>& 
             if(receipt[0]==0&&completed)settled_.push_back({found->second[0],found->second[1],found->second[3],0});
             else if(receipt[0]==kTerminalWorkFailure)
                 settled_.push_back({found->second[0],found->second[1],found->second[3],kTerminalWorkFailure});
+            if(said_late_.erase(receipt[4]))
+                std::fprintf(stderr,"[tensor library] late work %llu came back: status %llu\n",
+                             static_cast<unsigned long long>(receipt[4]),static_cast<unsigned long long>(receipt[0]));
+            sent_at_.erase(receipt[4]);
             outstanding_.erase(found);
         }
         std::fill(slot,slot+kSlotWords,0);
@@ -500,6 +504,7 @@ void TensorStateLibraryTool::fill_and_settle_locked(std::vector<std::uint64_t>& 
         slot[6]=target;
         slot[7]=packet[6];  // the program
         outstanding_[packet[3]]=packet;
+        sent_at_[packet[3]]=std::chrono::steady_clock::now();
         if(target!=kCpuTarget){
             if(inflight_by_device_.size()<target)inflight_by_device_.resize(target,0);
             ++inflight_by_device_[target-1];
@@ -710,6 +715,17 @@ bool TensorStateLibraryTool::cycle_step(ToolStackContext& context) {
         kept.push_back(batch);
     }
     batches_=std::move(kept);
+    // Work out for 5 s with no receipt is said once (its id, target, program, and the batches this row holds), so a
+    // stalled worker shows where it stalls.
+    for(const auto& [id,packet]:outstanding_){
+        const auto at=sent_at_.find(id);
+        if(at==sent_at_.end()||std::chrono::steady_clock::now()-at->second<std::chrono::seconds(5)||
+           !said_late_.insert(id).second)continue;
+        std::fprintf(stderr,"[tensor library] work %llu (card %llu, target %llu, program %llu) out 5 s with no receipt; "
+                     "%zu batches held, %zu queued, %zu outstanding\n",static_cast<unsigned long long>(id),
+                     static_cast<unsigned long long>(packet[0]),static_cast<unsigned long long>(packet[5]),
+                     static_cast<unsigned long long>(packet[6]),batches_.size(),work_queue_.size(),outstanding_.size());
+    }
     if(context.row_ports&&context.row_ports->publish)
         while(!settled_.empty()&&context.row_ports->publish(context.row_ports->host,settled_pin(),
                                                             settled_.front().data(),sizeof(Settled)))

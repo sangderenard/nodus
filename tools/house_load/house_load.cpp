@@ -216,6 +216,46 @@ int main(int argc, char** argv) {
     walk(top, c);
     std::printf("house load: %.1f s; %d canvases, %d tables, %d rows, %d plugin rows of %zu tools, %d wires\n", seconds,
                 c.canvases, c.tables, c.rows, c.plugin_rows, c.plugins.size(), nodus_headless_wire_count(top));
+    // HOUSE_RUN_PORTS=<place>: the canvas a canvas row there holds, its ports in the row's order (its row port numbers:
+    // hooks and the ring ports have none), and the wires that end on that row.
+    if (const char* place = std::getenv("HOUSE_RUN_PORTS"); place && *place) {
+        NodusHeadlessGraph* canvas = nullptr;
+        const int32_t table = nodus_headless_find_place(top, place, &canvas);
+        NodusHeadlessGraph* inner = table >= 0 ? nodus_headless_row_canvas(canvas, table, 0) : nullptr;
+        if (!inner) std::printf("house run: ports of %s: no canvas row there\n", place);
+        for (int32_t i = 0, row_port = 0; inner && i < nodus_headless_canvas_port_count(inner); ++i) {
+            char name[128] = {};
+            int32_t direction = 0, contact = 0, up = 0;
+            if (!nodus_headless_canvas_port_at(inner, i, name, sizeof(name), &direction, &contact, &up)) continue;
+            const bool none = direction == 2 || std::string(name) == "ring_in" || std::string(name) == "ring_out";
+            std::printf("house run: port %2d %-24s direction %d  row port %s\n", i, name, direction,
+                        none ? "-" : std::to_string(row_port++).c_str());
+        }
+        for (int32_t w = 0; table >= 0 && w < nodus_headless_wire_count(top); ++w) {
+            NodusHeadlessGraph *from = nullptr, *to = nullptr;
+            int32_t fm = -1, fc = -1, tm = -1, tc = -1;
+            if (!nodus_headless_wire_ends(top, w, &from, &fm, &fc, &to, &tm, &tc)) continue;
+            if ((from == canvas && fm == table) || (to == canvas && tm == table))
+                std::printf("house run: wire %d  %s contact %d  plugged %d\n", w, from == canvas && fm == table ? "out of" : "into",
+                            from == canvas && fm == table ? fc : tc, nodus_headless_wire_plugged(top, w));
+        }
+    }
+    // HOUSE_RUN_UNPLUG=<place>:<contact>: unplug every wire that ends at that contact before the run (a cable pulled, to
+    // test whether what it carries is what stops a machine).
+    if (const char* pull = std::getenv("HOUSE_RUN_UNPLUG"); pull && *pull) {
+        const std::string text = pull;
+        const auto colon = text.rfind(':');
+        NodusHeadlessGraph* canvas = nullptr;
+        const int32_t table = colon == std::string::npos ? -1 : nodus_headless_find_place(top, text.substr(0, colon).c_str(), &canvas);
+        const int32_t contact = colon == std::string::npos ? -1 : std::atoi(text.c_str() + colon + 1);
+        for (int32_t w = 0; table >= 0 && w < nodus_headless_wire_count(top); ++w) {
+            NodusHeadlessGraph *from = nullptr, *to = nullptr;
+            int32_t fm = -1, fc = -1, tm = -1, tc = -1;
+            if (!nodus_headless_wire_ends(top, w, &from, &fm, &fc, &to, &tm, &tc)) continue;
+            if (to == canvas && tm == table && tc == contact)
+                std::printf("house run: unplugged wire %d into %s: %d\n", w, pull, nodus_headless_set_wire_plugged(top, w, 0));
+        }
+    }
     // The shell contract's ports, wherever the tree declares them (the shell finds them the same way).
     // shell.input and shell.display are what makes it a game the shell can play; the others are optional.
     int missing = 0;
@@ -284,7 +324,21 @@ int main(int argc, char** argv) {
             while (nodus_headless_canvas_port_consume(display, nodus_shell_display, &handle, sizeof(handle), &written)) {
                 if (written != sizeof(handle) || !handle) { ++odd; continue; }
                 NodusTensorDesc desc{};
-                if (nodus_tensor_describe(handle, &desc) == NODUS_OK && desc.rank == 3) { height = desc.shape[0]; width = desc.shape[1]; }
+                if (nodus_tensor_describe(handle, &desc) == NODUS_OK && desc.rank == 3) {
+                    height = desc.shape[0]; width = desc.shape[1];
+                    // HOUSE_RUN_SAVE=<file.ppm>: the newest frame, written as a PPM (rows top first, RGB).
+                    if (const char* save = std::getenv("HOUSE_RUN_SAVE"); save && *save && desc.dtype == NODUS_DTYPE_U8) {
+                        const std::size_t channels = desc.shape[2];
+                        std::vector<std::uint8_t> px(desc.total_bytes);
+                        if (channels >= 3 && nodus_tensor_read(handle, 0, px.data(), px.size()) == std::int64_t(px.size())) {
+                            if (FILE* out = std::fopen(save, "wb")) {
+                                std::fprintf(out, "P6\n%llu %llu\n255\n", (unsigned long long)width, (unsigned long long)height);
+                                for (std::size_t i = 0; i < std::size_t(width * height); ++i) std::fwrite(&px[i * channels], 1, 3, out);
+                                std::fclose(out);
+                            }
+                        }
+                    }
+                }
                 else ++odd;
                 nodus_tensor_destroy(handle);
                 ++frames;

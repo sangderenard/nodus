@@ -1,3 +1,5 @@
+#include <array>
+#include <cstdio>
 // The video matrix switch: a row in Nodus's catalogue (../video_switch.cpp). It reads only its pins.
 #include "video_switch.h"
 #include "pixel_frame.h"
@@ -78,6 +80,7 @@ public:
                     return;
                 }
                 if (held_[feed]) nodus_tensor_destroy(held_[feed]);
+                if (!arrivals_[feed]) std::fprintf(stderr,"[video switch] feed %d: first frame in\n",feed);
                 held_[feed] = frame;
                 serial_[feed] = ++arrivals_[feed];
                 changed = true;
@@ -106,6 +109,10 @@ public:
                 auto copy = pixel_frame_copy(held_[source]);
                 if (!copy) { context.succeeded = false; continue; }
                 if (!ports.publish(ports.host,sources+sink,&copy,sizeof(copy))) { nodus_tensor_destroy(copy); continue; }
+                if (!status_.delivered[sink] && !said_[sink]) {
+                    said_[sink] = true;
+                    std::fprintf(stderr,"[video switch] output %d: first frame out (from feed %d)\n",sink,source);
+                }
                 routes_[sink] = source;
                 status_.delivered[sink] = serial;
                 changed = true;
@@ -144,6 +151,7 @@ private:
     VideoSwitchStatus status_;
     std::uint64_t camera_sent_{};
     bool tv_{}, published_{};
+    std::array<bool,8> said_{};   // each output's first frame said once on stderr
 };
 } // namespace
 

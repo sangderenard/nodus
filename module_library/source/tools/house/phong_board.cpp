@@ -184,6 +184,14 @@ private:
 
     // ---- resolve: inputs and orders to the library on one wire, in order.
     void send(std::uint64_t op, std::uint64_t address, const void* bytes, std::size_t n, std::uint64_t quota = 0) {
+        // The library writes a held state only at its held size: a state that changed size is removed first, and the
+        // Write then puts it afresh (Write is Put for an address not held).
+        if (op == 1) held_.clear();
+        if (op == 8) {
+            const auto held = held_.find(address);
+            if (held != held_.end() && held->second != n) send(3,address,nullptr,0);
+            held_[address] = n;
+        }
         std::array<std::uint64_t,12> request{op,a_.card,1,address};
         if (op == 1) {
             request[4] = quota;
@@ -202,7 +210,14 @@ private:
         }
     }
     void write_view(std::size_t feed, const std::vector<double>& packet) {
-        std::vector<double> slot(packet.size()+1,0.);
+        // No view yet: nothing held (an empty placeholder would only be resized by the first view). A view smaller than
+        // the slot held is padded: the slot's first word is the view's length, and the raster reads only that much.
+        if (packet.empty()) return;
+        std::size_t words = packet.size()+1;
+        if (const auto held = held_.find(a_.view+feed); held != held_.end() && held->second > words*sizeof(double) &&
+            held->second % sizeof(double) == 0)
+            words = held->second/sizeof(double);
+        std::vector<double> slot(words,0.);
         slot[0] = double(packet.size());
         std::copy(packet.begin(),packet.end(),slot.begin()+1);
         send(8,a_.view+feed,slot.data(),slot.size()*sizeof(double));
@@ -531,6 +546,7 @@ private:
     PhongDevice device_{};
     PhongWorkState work_{};
     std::array<std::vector<double>,3> views_;
+    std::map<std::uint64_t,std::size_t> held_;   // the size of each state this board last wrote, by library address
     std::deque<std::uint64_t> outbox_, mirror_;
     std::array<std::vector<std::uint8_t>,phong_state_inputs> states_;
     std::map<std::uint32_t,std::vector<std::uint8_t>> objects_;

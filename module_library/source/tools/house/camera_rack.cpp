@@ -67,7 +67,9 @@ bool receive(const ToolRowPortAccess& cable, int pin, std::vector<double>& value
     NodusTensorDesc shape{};
     if (bytes != sizeof(packet.id) || nodus_tensor_describe(packet.id, &shape) != NODUS_OK ||
         shape.dtype != NODUS_DTYPE_F64 || shape.rank != 1 || !shape.shape[0] || shape.shape[0] > (1u<<24))
-        throw std::runtime_error("Invalid view rack optical tensor");
+        throw std::runtime_error("Invalid view rack optical tensor on pin " + std::to_string(pin) + " (" +
+                                 std::to_string(bytes) + " bytes, dtype " + std::to_string(int(shape.dtype)) + ", rank " +
+                                 std::to_string(shape.rank) + ", length " + std::to_string(shape.rank ? shape.shape[0] : 0) + ")");
     values.resize(shape.shape[0]);
     const auto size = values.size()*sizeof(double);
     if (nodus_tensor_read(packet.id, 0, values.data(), size) != int64_t(size))
@@ -317,7 +319,12 @@ public:
         }
         stack_ = context.stack.raw;
         try { step(ports,context.object); }
-        catch (const std::exception& error) { fault_ = error.what(); context.succeeded = false; }
+        catch (const std::exception& error) {
+            fault_ = error.what();
+            context.succeeded = false;
+            // Said once on stderr too: a board's fault pin is not always cabled, and a stopped board is otherwise silent.
+            std::fprintf(stderr,"[board fault] %s: %s\n",name_cstr(),fault_.c_str());
+        }
     }
 protected:
     RawStackFrame* stack_{};   // the table's stack this turn: where a row's order to a Python row goes

@@ -2803,8 +2803,10 @@ public:
             context.succeeded = done;
             return;
         }
+        // The ticket is the work row's: it reads the ticket back and destroys it after this pass (as the shader job's).
+        // Destroying it here too freed its id for the camera order sent below, which the work row then destroyed in its
+        // FIFO, and the id came back as a work batch on the camera's order pin.
         context.succeeded = ticket(context,input.id,desc);
-        nodus_tensor_destroy(input.id);
     }
 
 private:
@@ -3187,8 +3189,12 @@ private:
         if (!tensor) throw std::runtime_error("Cannot make a video frame tensor");
         const auto* port = context.row_ports;
         if (!port || !port->can_publish || !port->publish || !port->can_publish(port->host,feed,1) ||
-            !port->publish(port->host,feed,&tensor,sizeof(tensor)))
+            !port->publish(port->host,feed,&tensor,sizeof(tensor))) {
+            say_once("feed " + std::to_string(feed) + "'s frame was dropped: its port took nothing");
             nodus_tensor_destroy(tensor);
+            return;
+        }
+        say_once("feed " + std::to_string(feed) + " sent its first frame");
     }
     // The plan a view packet carries (phong_view_packet.h): the placements the Geometry Filter lets through, the detail,
     // the exposure and the lens. A packet whose mask does not fit the scene's placements draws everything.
@@ -3229,7 +3235,7 @@ private:
             throw std::runtime_error("Invalid Phong frame size");
         const int width = int(request[0]), height = int(request[1]);
         auto* studio = raster_.studio();
-        if (!studio) return;     // no scene in yet: the last good frame stays on the feeds
+        if (!studio) { say_once("a frame order came before the scene"); return; }   // the last good frame stays on the feeds
         PhongRouting routing{};
         bool routed = false;
         if (const auto* r = input(a.state+phong_state_routing); r && r->size() == sizeof(routing)) {
@@ -3239,10 +3245,12 @@ private:
         // One draw for each camera feed whose view the board put in and an output takes: view slot k+1 is feed k (slot 0
         // is the direct view).
         const std::size_t placements = studio->scene().placements.size();
+        int drawn = 0;
         for (int feed = 0; feed < 3; ++feed) {
             if (routed && !routing.needs[std::size_t(feed)]) continue;
             auto draw = read_view(a.view+std::uint64_t(feed)+1,placements);
-            if (!draw) continue;
+            if (!draw) { say_once("feed " + std::to_string(feed) + " has no view"); continue; }
+            ++drawn;
             auto& target = raster_.prepare(raster_.feed_target(feed,sequence_+1),width,height,GL_RGBA8);
             draw->target = &target;
             draw->width = width;
@@ -3254,6 +3262,11 @@ private:
             ++sequence_;
             publish_frame(context,feed,target);
         }
+        if (!drawn) say_once(routed ? "a frame order drew no feed (routing and views)" : "a frame order drew no feed (no routing in)");
+    }
+    // Why a frame order drew nothing, said once per reason on stderr (the scheduler's row-fault report does the same).
+    void say_once(const std::string& why) {
+        if (said_.insert(why).second) std::fprintf(stderr,"[phong_raster] %s\n",why.c_str());
     }
     void slime(ToolStackContext& context) {
         const auto* held = input(s_.phong.addresses.slime);
@@ -3390,6 +3403,7 @@ private:
     bool scene_dirty_{}, poses_dirty_{}, materials_dirty_{}, instance_materials_dirty_{};
     std::vector<std::uint32_t> instance_materials_;
     std::uint64_t sequence_{};
+    std::set<std::string> said_;                 // the reasons already said (say_once)
 };
 
 } // namespace
