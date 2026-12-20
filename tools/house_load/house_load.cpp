@@ -319,7 +319,9 @@ int main(int argc, char** argv) {
         double next_report = 1.0;
         std::uint64_t frames_at_report = 0;
         while (since() < run_seconds) {
-            const bool walking = since() > run_seconds / 2;
+            // HOUSE_RUN_WALK=0: stand still the whole run.
+            const char* walk_env = std::getenv("HOUSE_RUN_WALK");
+            const bool walking = !(walk_env && walk_env[0] == '0') && since() > run_seconds / 2;
             if (input) {
                 NodusShellInput record{};
                 if (walking) record.keys[26 >> 6] |= std::uint64_t(1) << (26 & 63);   // W (USB HID 26)
@@ -361,11 +363,15 @@ int main(int argc, char** argv) {
                         const std::size_t channels = desc.shape[2];
                         std::vector<std::uint8_t> px(desc.total_bytes);
                         if (channels >= 3 && nodus_tensor_read(handle, 0, px.data(), px.size()) == std::int64_t(px.size())) {
-                            if (FILE* out = std::fopen(save, "wb")) {
-                                std::fprintf(out, "P6\n%llu %llu\n255\n", (unsigned long long)width, (unsigned long long)height);
-                                for (std::size_t i = 0; i < std::size_t(width * height); ++i) std::fwrite(&px[i * channels], 1, 3, out);
-                                std::fclose(out);
-                            }
+                            // The newest frame at the path, and the first one beside it (<path>.first.ppm).
+                            const std::string first_path = std::string(save) + ".first.ppm";
+                            for (const char* path : {save, frames == 0 ? first_path.c_str() : nullptr})
+                                if (path)
+                                    if (FILE* out = std::fopen(path, "wb")) {
+                                        std::fprintf(out, "P6\n%llu %llu\n255\n", (unsigned long long)width, (unsigned long long)height);
+                                        for (std::size_t i = 0; i < std::size_t(width * height); ++i) std::fwrite(&px[i * channels], 1, 3, out);
+                                        std::fclose(out);
+                                    }
                         }
                     }
                 }

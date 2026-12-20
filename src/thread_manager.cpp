@@ -650,9 +650,9 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
     }
     if (indices.empty()) return;
     free_request_ = std::make_shared<TickRequest>(req);
-    struct InputChannel { int edge; uint64_t reader; int count; };
+    struct InputChannel { int edge; uint64_t reader; int count; bool waits; };
     // A row port's input: an edge ending at the port or a tree wire from another canvas, read by the row itself.
-    struct RowPortInput { GP_TableContext* table; int edge; uint64_t reader; };
+    struct RowPortInput { GP_TableContext* table; int edge; uint64_t reader; int contact; bool waits; };
     struct ChannelSet {
         int module = -1;
         GP_TableContext* table = nullptr;
@@ -662,6 +662,13 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
     };
     std::vector<ChannelSet> channels;
     channels.reserve(indices.size());
+    // A Free table waits for every input it reads (each must hold what it takes), unless the port's own empty setting
+    // (port_empty.h) says it reads empty as zero, holds its last, or skips.
+    const auto waits_of = [&](int module, int contact) {
+        const auto& mod = req.modules[static_cast<size_t>(module)];
+        const int8_t own = mod.port_empty ? mod.port_empty->of(contact) : nodus::kPortEmptyTable;
+        return own == nodus::kPortEmptyTable || own == nodus::kPortEmptyWait;
+    };
     GP_CanvasContext* canvas = tick_canvas(req);
     for (int idx : indices) {
         ChannelSet set;
@@ -694,7 +701,7 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
                         auto found = std::find_if(set.inputs.begin(), set.inputs.end(), [&](const auto& entry) {
                             return entry.edge == edge_idx && entry.reader == reader;
                         });
-                        if (found == set.inputs.end()) set.inputs.push_back({edge_idx, reader, 1});
+                        if (found == set.inputs.end()) set.inputs.push_back({edge_idx, reader, 1, waits_of(idx, contact)});
                         else ++found->count;
                     } else {
                         auto found = std::find_if(set.outputs.begin(), set.outputs.end(), [&](const auto& entry) {
@@ -706,21 +713,23 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
                 }
             }
         }
-        // The rows' own input ports. A table whose rows read only their ports (a receiver fed by a canvas port) has
-        // no Input row edge to wait on, so without these it would run its rows with nothing to read, without end.
+        // The rows' own input ports: edges and tree wires ending at them, read by the rows themselves. A table whose
+        // rows read only their ports (a receiver fed by a canvas port) has no Input row edge, and without these it
+        // would run its rows with nothing to read, without end.
         if (canvas && set.table) {
             const int rows = gp_canvas_get_module_row_count(canvas, idx);
             for (int r = 0; r < rows; ++r)
                 for (int port = 0; port < GP_CANVAS_ROW_PORT_STRIDE; ++port) {
                     const int contact = row_port_contact(r, port);
                     const uint64_t reader = canvas_contact_key(canvas, idx, contact);
+                    const bool waits = waits_of(idx, contact);
                     for (const auto& edge : req.edges)
                         if (edge.b_module == idx && edge.b_contact_idx == contact)
-                            set.row_inputs.push_back({set.table, edge.edge_idx, reader});
+                            set.row_inputs.push_back({set.table, edge.edge_idx, reader, contact, waits});
                     GP_TableContext* wire = nullptr;
                     int wire_edge = -1;
                     if (gp_canvas_find_tree_wire(canvas, idx, contact, 0, &wire, &wire_edge) && wire)
-                        set.row_inputs.push_back({wire, wire_edge, reader});
+                        set.row_inputs.push_back({wire, wire_edge, reader, contact, waits});
                 }
         }
         channels.push_back(std::move(set));
@@ -739,24 +748,29 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
         free_workers_.emplace_back([this, set = std::move(set), snapshot = free_request_]() {
             tl_table_worker = true;
             TickRequest local = *snapshot;
+            // A Free table runs when every input it waits on holds what it takes and every output has room.
             auto channels_ready = [&]() {
                 for (const auto& input : set.inputs) {
                     int32_t unread = 0;
-                    if (!gp_table_edge_unread(set.table, input.edge, input.reader, &unread) || unread < input.count)
+                    if (input.waits && (!gp_table_edge_unread(set.table, input.edge, input.reader, &unread) ||
+                                        unread < input.count))
                         return false;
                 }
                 for (const auto& output : set.outputs) {
                     if (!gp_table_edge_can_publish(set.table, output.first, output.second))
                         return false;
                 }
-                // Rows that read their own ports run when any of those ports holds a packet.
-                if (set.inputs.empty() && !set.row_inputs.empty()) {
-                    for (const auto& input : set.row_inputs) {
+                // Each row port it waits on holds a packet on one of its edges or wires.
+                for (std::size_t i = 0; i < set.row_inputs.size();) {
+                    const int contact = set.row_inputs[i].contact;
+                    const bool waits = set.row_inputs[i].waits;
+                    bool holds = false;
+                    for (; i < set.row_inputs.size() && set.row_inputs[i].contact == contact; ++i) {
                         int32_t unread = 0;
-                        if (gp_table_edge_unread(input.table, input.edge, input.reader, &unread) && unread > 0)
-                            return true;
+                        const auto& input = set.row_inputs[i];
+                        holds = holds || (gp_table_edge_unread(input.table, input.edge, input.reader, &unread) && unread > 0);
                     }
-                    return false;
+                    if (waits && !holds) return false;
                 }
                 return true;
             };
