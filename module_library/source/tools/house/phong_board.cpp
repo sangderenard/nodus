@@ -85,7 +85,7 @@ public:
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
     int32_t row_port_count() const override {
-        return chip_ == 0 ? 5 : chip_ == 1 ? 2 : chip_ == 2 ? phong_mirror_pin+1 : 5;
+        return chip_ == 0 ? 6 : chip_ == 1 ? 2 : chip_ == 2 ? phong_mirror_pin+1 : 5;
     }
     ToolRowPort row_port(int32_t i) const override {
         if (chip_ == 0) switch (i) {
@@ -93,6 +93,7 @@ public:
             case 1: return {ToolPortKind::Argument,0.f,.7f,"importance",8};
             case 2: return {ToolPortKind::Return,1.f,.5f,"context",8};
             case 3: return {ToolPortKind::Return,1.f,.7f,"importance out",8};
+            case 5: return {ToolPortKind::Argument,0.f,.6f,"studio_view",8};   // the studio head's feed, its own fiber
             default: return {ToolPortKind::Return,1.f,.9f,"importance to resolve",8};
         }
         if (chip_ == 1) return i == 0 ? ToolRowPort{ToolPortKind::Argument,0.f,.5f,"context",8}
@@ -161,7 +162,9 @@ private:
             const auto trace = make_tensor(NODUS_DTYPE_F64,packet.data(),packet.size(),sizeof(double));
             if (trace && !port.publish(port.host,4,&trace,sizeof(trace))) nodus_tensor_destroy(trace);
         }
-        while (port.consume(port.host,0,&handle,sizeof(handle),&size)) {
+        // Each camera feed arrives on its own fiber: the player's on port 0, the studio head's on port 5.
+        for (const int in : {0,5})
+        while (port.consume(port.host,in,&handle,sizeof(handle),&size)) {
             if (size != sizeof(handle)) continue;
             const auto packet = take_f64(handle);
             if (!phong_view_valid(packet)) throw std::runtime_error("Phong scene chip rejected the Camera view");

@@ -242,6 +242,7 @@ const char* board_pin_name(int kind, int32_t pin) {
         case 20: return "shadow_caster_masks";
         case 21: return "light_influence_mask";
         case 22: return "geometry_group_names";
+        case 23: return "phong_studio";
         default: return nullptr;
         }
     case 3: switch (pin) {
@@ -439,7 +440,7 @@ class Camera final : public Board {
 public:
     // Settings: its CameraRackSetup (instance count, group members and defaults, optics shape and profiles, head
     // placements, the sampled-visibility and Phong flags).
-    Camera() : Board(2,23) { apply(); }
+    Camera() : Board(2,24) { apply(); }
 private:
     house::Writer& save(house::Writer& w) const override {
         return s_.write(w);
@@ -813,7 +814,11 @@ private:
     }
 
     void collect(const ToolRowPortAccess& ports, const ToolTableObject* object) {
-        while (!phong_views_.empty() && publish(ports,3,phong_views_.front())) phong_views_.pop_front();
+        // Each feed's view on its own latest-only fiber: the player's (and the walker's single view) on pin 3, the studio
+        // head's on pin 23. A view the fiber cannot take yet waits; the next of its feed supersedes it.
+        for (auto it = phong_views_.begin(); it != phong_views_.end();)
+            if (publish(ports,(*it)[phong_view_feed] == 1. ? 23 : 3,*it)) it = phong_views_.erase(it);
+            else ++it;
         // Every turn that planned a view orders the frame drawing it, sized for the window (pin 18, to the render
         // timing card and on to the Phong board): the camera, not the window loop, asks for frames.
         if (frame_due_ && ports.can_publish(ports.host,18,1)) {

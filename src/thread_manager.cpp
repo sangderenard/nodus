@@ -651,11 +651,14 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
     if (indices.empty()) return;
     free_request_ = std::make_shared<TickRequest>(req);
     struct InputChannel { int edge; uint64_t reader; int count; };
+    // A row port's input: an edge ending at the port or a tree wire from another canvas, read by the row itself.
+    struct RowPortInput { GP_TableContext* table; int edge; uint64_t reader; };
     struct ChannelSet {
         int module = -1;
         GP_TableContext* table = nullptr;
         std::vector<InputChannel> inputs;
         std::vector<std::pair<int, int>> outputs;
+        std::vector<RowPortInput> row_inputs;
     };
     std::vector<ChannelSet> channels;
     channels.reserve(indices.size());
@@ -703,6 +706,23 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
                 }
             }
         }
+        // The rows' own input ports. A table whose rows read only their ports (a receiver fed by a canvas port) has
+        // no Input row edge to wait on, so without these it would run its rows with nothing to read, without end.
+        if (canvas && set.table) {
+            const int rows = gp_canvas_get_module_row_count(canvas, idx);
+            for (int r = 0; r < rows; ++r)
+                for (int port = 0; port < GP_CANVAS_ROW_PORT_STRIDE; ++port) {
+                    const int contact = row_port_contact(r, port);
+                    const uint64_t reader = canvas_contact_key(canvas, idx, contact);
+                    for (const auto& edge : req.edges)
+                        if (edge.b_module == idx && edge.b_contact_idx == contact)
+                            set.row_inputs.push_back({set.table, edge.edge_idx, reader});
+                    GP_TableContext* wire = nullptr;
+                    int wire_edge = -1;
+                    if (gp_canvas_find_tree_wire(canvas, idx, contact, 0, &wire, &wire_edge) && wire)
+                        set.row_inputs.push_back({wire, wire_edge, reader});
+                }
+        }
         channels.push_back(std::move(set));
     }
     // Register every reader before any producer starts. This preserves seed
@@ -710,6 +730,9 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
     for (const auto& set : channels) {
         for (const auto& input : set.inputs)
             gp_table_edge_subscribe_ex(set.table, input.edge, input.reader, /*start_at_head=*/0);
+        // The same subscription the row's own consume makes (row_port_consume), so its unread count is the row's.
+        for (const auto& input : set.row_inputs)
+            gp_table_edge_subscribe_ex(input.table, input.edge, input.reader, /*start_at_head=*/1);
     }
     free_running_.store(true, std::memory_order_release);
     for (auto& set : channels) {
@@ -725,6 +748,15 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
                 for (const auto& output : set.outputs) {
                     if (!gp_table_edge_can_publish(set.table, output.first, output.second))
                         return false;
+                }
+                // Rows that read their own ports run when any of those ports holds a packet.
+                if (set.inputs.empty() && !set.row_inputs.empty()) {
+                    for (const auto& input : set.row_inputs) {
+                        int32_t unread = 0;
+                        if (gp_table_edge_unread(input.table, input.edge, input.reader, &unread) && unread > 0)
+                            return true;
+                    }
+                    return false;
                 }
                 return true;
             };

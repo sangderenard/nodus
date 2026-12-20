@@ -7,12 +7,14 @@
 // many frames came, their size, and when the first came. In the second half it holds W with the pointer captured,
 // so the walker walks (its physics law runs). The house is not saved after a run.
 #include "nodus_headless_abi.h"
+#include "graph_dump.h"
 #include "nodus_shell_contract.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
 #include <cstdio>
 #include <map>
 #include <string>
@@ -97,6 +99,34 @@ void time_tables(NodusHeadlessGraph* g) {
     for (int32_t m = 0, modules = nodus_headless_get_module_count(g); m < modules; ++m)
         for (int32_t r = 0, rows = nodus_headless_get_module_row_count(g, m); r < rows; ++r)
             if (auto* nested = nodus_headless_row_canvas(g, m, r); nested && nested != g) time_tables(nested);
+}
+// HOUSE_RUN_MODES: every table of the tree with its execution mode (-1 inherits: Pooled), runs and time, the Free
+// tables and the busiest first.
+struct TableMode { std::string name; int32_t mode; std::uint64_t runs; double seconds; };
+void table_modes(NodusHeadlessGraph* g, const std::string& path, std::vector<TableMode>& out) {
+    for (int32_t m = 0, modules = nodus_headless_get_module_count(g); m < modules; ++m) {
+        TableMode t{path + table_name(g, m), -1, 0, 0.0};
+        nodus_headless_get_module_exec_mode(g, m, &t.mode);
+        nodus_headless_get_module_timing(g, m, &t.runs, &t.seconds);
+        out.push_back(t);
+        for (int32_t r = 0, rows = nodus_headless_get_module_row_count(g, m); r < rows; ++r)
+            if (auto* nested = nodus_headless_row_canvas(g, m, r); nested && nested != g)
+                table_modes(nested, t.name + " > ", out);
+    }
+}
+void report_modes(NodusHeadlessGraph* top) {
+    if (!std::getenv("HOUSE_RUN_MODES")) return;
+    std::vector<TableMode> all;
+    table_modes(top, "", all);
+    std::sort(all.begin(), all.end(), [](const TableMode& a, const TableMode& b) {
+        return (a.mode == 3) != (b.mode == 3) ? a.mode == 3 : a.runs > b.runs;
+    });
+    std::size_t free = 0;
+    for (const auto& t : all) free += t.mode == 3;
+    std::printf("house run: %zu tables, %zu Free\n", all.size(), free);
+    for (std::size_t i = 0; i < all.size() && (all[i].mode == 3 || i < free + 40); ++i)
+        std::printf("house run: mode %2d  runs %10llu  %8.3f s  %s\n", all[i].mode, (unsigned long long)all[i].runs,
+                    all[i].seconds, all[i].name.c_str());
 }
 // The watched tables' runs and time.
 void table_runs(NodusHeadlessGraph* g) {
@@ -360,6 +390,11 @@ int main(int argc, char** argv) {
         nodus_headless_run_stop(top);
         backlog(top);
         table_runs(top);
+        report_modes(top);
+        if (const char* graph = std::getenv("HOUSE_RUN_GRAPH"); graph && *graph) {
+            house_load::GraphDump dump;
+            std::printf("house run: graph %s %s\n", graph, dump.write(top, since(), graph) ? "written" : "NOT written");
+        }
         wires(top);
         NodusHeadlessStepCensus census{};
         nodus_headless_step_census(&census);
