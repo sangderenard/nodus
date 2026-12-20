@@ -255,6 +255,12 @@ const char* board_pin_name(int kind, int32_t pin) {
         case 11: return "room_proximity";
         case 13: return "mesh";
         case 16: return "sample_mask";
+        case 17: return "chip_folder";
+        case 18: return "chip_mesh";
+        case 19: return "chip_layout";
+        case 20: return "chip_poses";
+        case 21: return "chip_view";
+        case 22: return "chip_allowed";
         default: return nullptr;
         }
     default: return nullptr;
@@ -970,11 +976,13 @@ private:
 class Filter final : public Board {
 public:
     // Settings: the instance count and the Blueprint folder the sampled visibility chip reads its materials from.
-    // The chip is the table's own Python row (house/rack_sampled_visibility.pyrow) after this row: when the Camera's
-    // view asks for sampled visibility this row puts the chip's six byte arguments on the table's stack, the chip
-    // leaves its mask on the stack, and the mask arrives here (pin "sample_mask", or the stack's top) on a later turn.
-    Filter() : Board(3,18) {}
+    // The chip is the Python row of its own board (house/rack_sampled_visibility.pyrow), a table that waits for every
+    // input: when the Camera's view asks for sampled visibility this row sends the chip's six byte arguments on pins
+    // 17-22 (folder, mesh, layout, poses, view, allowed), all six in one turn or none, the chip's board runs once all
+    // six have arrived, and its mask comes back on pin 16 "sample_mask" on a later turn. Pin 23 is the fault.
+    Filter() : Board(3,24) {}
 private:
+    int32_t fault_pin() const override { return 23; }
     house::Writer& save(house::Writer& w) const override { return RackFilterSettings{instances_,chip_folder_}.write(w); }
     bool load(house::Reader& r) override {
         std::uint64_t instances{};
@@ -987,23 +995,12 @@ private:
     bool is_input(int32_t pin) const override {
         return pin < 3 || pin == 5 || pin == 7 || pin == 8 || pin == 11 || pin == 12 || pin == 13 || pin == 16;
     }
-    // The chip's mask, if one has come back: from the row's own port, else the top of the table's stack.
+    // The chip's mask, if one has come back on its pin.
     bool take_mask(const ToolRowPortAccess& ports, std::vector<std::uint8_t>& mask) {
         Tensor handle;
         std::size_t bytes{};
-        if (ports.consume(ports.host,16,&handle.id,sizeof(handle.id),&bytes)) {
-            if (bytes != sizeof(handle.id)) return false;
-        } else if (stack_) {
-            nodus::tensors::AbstractTensorHandle top{};
-            if (!raw_stack_pop_abstract_tensor(*stack_,top)) return false;
-            NodusTensorDesc probe{};
-            if (nodus_tensor_describe(top.id,&probe) != NODUS_OK || probe.dtype != NODUS_DTYPE_U8 ||
-                probe.element_count != instances_) {
-                raw_stack_push_abstract_tensor(*stack_,top);   // not the chip's: leave it for its row
-                return false;
-            }
-            handle.id = top.id;
-        } else return false;
+        if (!ports.consume(ports.host,16,&handle.id,sizeof(handle.id),&bytes)) return false;
+        if (bytes != sizeof(handle.id)) return false;
         NodusTensorDesc desc{};
         if (!handle.id || nodus_tensor_describe(handle.id,&desc) != NODUS_OK || desc.dtype != NODUS_DTYPE_U8 ||
             desc.element_count != instances_)
@@ -1013,10 +1010,16 @@ private:
             throw std::runtime_error("Geometry Filter chip mask is incomplete");
         return true;
     }
-    // The chip's six arguments on the table's stack (folder, mesh, layout, poses, view, allowed), mesh and layout
-    // only until the chip has answered once. False when this row has no stack to put them on.
-    bool request_sample(std::span<const double> view) {
-        if (!stack_ || chip_folder_.empty() || mesh_.empty()) return false;
+    // The chip's six arguments on its pins (folder, mesh, layout, poses, view, allowed), mesh and layout only until
+    // the chip has answered once. All six are sent in one turn or none is: each pin must have room first. False when
+    // there is nothing to ask with yet (no folder, mesh, layout, rendered poses or groups) or no room: the frustum
+    // plan stands and the next view asks again.
+    bool request_sample(const ToolRowPortAccess& ports, std::span<const double> view) {
+        if (chip_folder_.empty() || mesh_.empty() || rendered_poses_.empty() || allowed_groups_.empty() || view.empty() ||
+            (!chip_loaded_ && layout_.empty()))
+            return false;
+        for (int32_t pin = 17; pin <= 22; ++pin)
+            if ((ports.connected && !ports.connected(ports.host,pin)) || !ports.can_publish(ports.host,pin,1)) return false;
         std::vector<std::uint8_t> enabled(allowed_groups_.size());
         std::transform(allowed_groups_.begin(),allowed_groups_.end(),enabled.begin(),[](double v) { return v != 0.; });
         const std::uint8_t retained{};
@@ -1025,13 +1028,18 @@ private:
             chip_loaded_ ? std::span<const std::byte>(std::as_bytes(std::span(&retained,1))) : std::as_bytes(std::span(mesh_)),
             chip_loaded_ ? std::span<const std::byte>(std::as_bytes(std::span(&retained,1))) : std::as_bytes(std::span(layout_)),
             std::as_bytes(std::span(rendered_poses_)),std::as_bytes(view),std::as_bytes(std::span(enabled))};
-        std::array<std::uint64_t,6> ids{};
+        std::array<Tensor,6> tensors;
         for (std::size_t i=0; i<values.size(); ++i) {
             const std::uint64_t size[]{values[i].size()};
-            ids[i] = nodus_tensor_create(NODUS_DTYPE_U8,1,size);
-            if (!ids[i] || nodus_tensor_write(ids[i],0,values[i].data(),values[i].size()) != int64_t(values[i].size()) ||
-                !raw_stack_push_abstract_tensor(*stack_,{ids[i]}))
-                throw std::runtime_error("Cannot send the Camera sample to the Geometry Filter chip");
+            tensors[i].id = nodus_tensor_create(NODUS_DTYPE_U8,1,size);
+            if (!tensors[i].id ||
+                nodus_tensor_write(tensors[i].id,0,values[i].data(),values[i].size()) != int64_t(values[i].size()))
+                throw std::runtime_error("Cannot make the Camera sample for the Geometry Filter chip");
+        }
+        for (std::size_t i=0; i<tensors.size(); ++i) {
+            if (!ports.publish(ports.host,int32_t(17+i),&tensors[i].id,sizeof(tensors[i].id)))
+                throw std::runtime_error("The Geometry Filter chip's pin refused a sample it had room for");
+            tensors[i].id = 0;
         }
         return true;
     }
@@ -1228,7 +1236,7 @@ private:
             // keeps it, and the next view asks again.
             std::vector<double> rays(active_pose.begin(),active_pose.begin()+6);
             rays.insert(rays.end(),{view_[0],view_[view_.size()-3],view_[view_.size()-2],double(view_high_)});
-            if (request_sample(rays)) {
+            if (request_sample(ports,rays)) {
                 sample_data_ = std::move(data);
                 awaiting_ = true;
             }

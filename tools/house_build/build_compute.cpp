@@ -1666,20 +1666,31 @@ void lay_view(HouseBuild& h, const Rack& rack) {
         const int t = board(h, camera, setup.head_boards[i], cls("StudioCameraHead", "field pose float64 7\n"), spec, &first);
         edge(camera, t, pin(first, 0), camera_table, pin(camera_row, 4), tensor_fifo(4));
     }
-    // The Geometry Filter: the filter row, then (when the mesh layout is packaged) the sampled visibility chip. Its table
-    // has no class: the chip takes its arguments from the table's stack, so it must not find an object to run on.
+    // The Geometry Filter: the filter row, and (when the mesh layout is packaged) the sampled visibility chip on its own
+    // board: Input (the chip's six arguments) | power board | the chip | Output (its mask). The chip's board waits until
+    // every one of its six inputs holds a packet (the table's empty-input policy), so it runs only on a whole sample; the
+    // filter sends the six on its pins 17-22 in one turn and takes the mask on pin 16. The chip's board runs Free: a
+    // Python sample takes longer than a tick, and nothing waits on it (the frustum plan stands until the mask comes).
     int filter_table = -1, filter_row = 0;
     {
-        std::vector<Row> rows;
-        rows.push_back(row_of("rack_filter", RackFilterSettings{instances, setup.has_layout ? h.package.string() : std::string{}}));
-        if (setup.has_layout) rows.push_back({deploy_chip(h, house_rows() / "rack_sampled_visibility.pyrow", h.library, "the Geometry Filter"), {}});
-        filter_table = plain_table(h, filter, filter_board, rows);
-        if (setup.has_layout && !nodus_headless_set_module_exec_mode(filter, filter_table, 3))
-            throw std::runtime_error("Cannot set the placed Geometry Filter table to Free");
+        filter_table = plain_table(h, filter, filter_board,
+            {row_of("rack_filter", RackFilterSettings{instances, setup.has_layout ? h.package.string() : std::string{}})});
         port_in(filter, "rack_filter_order", filter_table, pin(filter_row, 12), tensor_fifo(16));
         // Its mesh (pin 13, "mesh") is a cable from the Blueprint's mesh fan, laid with the Blueprint (build_offices).
         port_out(filter, filter_table, pin(filter_row, 15), "rack_filter_status", tensor_fifo(4));
-        fault(filter, filter_table, pin(filter_row, 16), "rack_fault_filter");
+        fault(filter, filter_table, pin(filter_row, 23), "rack_fault_filter");
+        if (setup.has_layout) {
+            Layout chip_spec;
+            chip_spec.inputs = 6;
+            chip_spec.outputs = 1;
+            chip_spec.work.push_back({deploy_chip(h, house_rows() / "rack_sampled_visibility.pyrow", h.library, "the Geometry Filter"), {}});
+            const int chip_table = board(h, filter, filter_board + " visibility chip", cls("GeometryFilterChip"), chip_spec);
+            if (!nodus_headless_set_module_empty_input(filter, chip_table, 1) ||
+                !nodus_headless_set_module_exec_mode(filter, chip_table, 3))
+                throw std::runtime_error("Cannot set the Geometry Filter chip's board to wait for its sample and run Free");
+            for (int k = 0; k < 6; ++k) edge(filter, filter_table, pin(filter_row, 17 + k), chip_table, k, tensor_fifo(2));
+            edge(filter, chip_table, chip_spec.inputs, filter_table, pin(filter_row, 16), tensor_fifo(2));
+        }
     }
     // The emissive importance table: input row | the emissive sphere chip (a Turing product) | output row.
     {
