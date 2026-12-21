@@ -47,6 +47,9 @@ class Game:
     def page(self):
         return self.wait("/api/decisions")
 
+    def room_page(self,room):
+        return self.order("/api/room_decisions",room=room)
+
     def restore(self, node):
         if node is None:self.order("/api/respawn")
         else:self.order("/api/relocate",recording=node["ticket"])
@@ -68,6 +71,7 @@ def bake(game):
     nodes={key(record):record for record in archives if record.get("reached") and record.get("arrival_eye")}
     queue=deque([None,*nodes.values()])
     page=game.page()
+    independent=page.get("room_decisions",False)
     root_record=next((r for r in archives if r.get("source_node")==0),None)
     game.root_room=root_record.get("request_room",root_record["room"]) if root_record else page["room"]
     visited=set()
@@ -76,7 +80,7 @@ def bake(game):
         identity=key(node) if node else None
         if identity in visited:continue
         visited.add(identity)
-        page=game.restore(node)
+        page=game.room_page(node["arrival_room"] if node else -1) if independent else game.restore(node)
         for door in page["exits"]:
             if not door["available"]:continue
             matching=next((r for r in archives if r.get("departure_eye") and
@@ -86,13 +90,21 @@ def bake(game):
                             ("source_node" not in r and node and math.dist(r["departure_eye"],node["arrival_eye"])<1e-6)) and
                            r.get("reached") and r.get("panorama")),None)
             if matching:continue
-            current=game.restore(node)
-            if current["room"]!=page["room"]:raise RuntimeError("Departure room changed")
+            if not independent:
+                current=game.restore(node)
+                if current["room"]!=page["room"]:raise RuntimeError("Departure room changed")
             print(f'{page["name"]} to {door["name"]}: baking',flush=True)
-            result=game.order("/api/backbone" if page.get("backbone_queue") else "/api/decisions",
-                              room=page["room"],portal=door["portal"])
+            extra={"source_node":node["ticket"] if node else 0} if independent else {}
+            result=game.order("/api/backbone" if independent or page.get("backbone_queue") else "/api/decisions",
+                              room=page["room"],portal=door["portal"],**extra)
             archives.append(result)
             print(f'  {result["ticket"]}: {result.get("frames",0)} frames, reached={result.get("reached")}',flush=True)
+            if result.get("action")==3:
+                # The native recorder yielded this background route to a
+                # player. Resume the unbaked node after that request.
+                visited.discard(identity)
+                queue.appendleft(node)
+                break
             if result.get("reached") and result.get("arrival_eye") and key(result) not in nodes:
                 nodes[key(result)]=result
                 queue.append(result)

@@ -323,6 +323,7 @@ void lay_walker(HouseBuild& h) {
     settings.resident = resident;
     settings.controller = resident && receivers;
     settings.player = h.has("map_joystick_reader");
+    settings.separate_bake = h.has("map_video_lab_vcr");
     // The local player's own place: the occupant who walks with the walker's controls stands where the house puts them.
     for (auto& row : h.lines_of("map_occupant")) {
         std::string identity, room;
@@ -348,6 +349,15 @@ void lay_walker(HouseBuild& h) {
     for (auto& line:h.lines_of("map_place")) {
         std::string place;
         if (line>>std::quoted(place)) places.emplace(place,int(places.size()));
+    }
+    for(auto& line:h.lines_of("map_occupant")) {
+        WalkCollideSettings::ActorSeat actor;
+        std::string room;int local{};
+        if(!(line>>std::quoted(actor.identity)>>std::quoted(room)>>local>>actor.eye[0]>>actor.eye[1]>>actor.eye[2]))
+            throw std::runtime_error("Invalid walker actor seat");
+        if(local || actor.identity=="Resident")continue;
+        actor.room=places.at(room);
+        settings.actors.push_back(std::move(actor));
     }
     if (h.pather_installed()) nav.spawn=places.at(spawn);
     for (const auto& [key, rest] : h.ordered) {
@@ -465,9 +475,22 @@ void lay_walker(HouseBuild& h) {
     using Tool = WalkCollideTool;
     boundary_in(canvas, "walk_order", t, port(row, 4), fifo(sizeof(Tool::WalkOrder), 256));
     boundary_out(canvas, "walk_receipt", t, port(row, 5), fifo(sizeof(Tool::WalkReceipt), 256));
+    if(settings.separate_bake) {
+        const auto bake=Tool::first_drive+2*int(settings.driven.size())+9;
+        if(!nodus_headless_set_port_empty(canvas,t,port(row,bake),nodus::kPortEmptyAny))
+            throw std::runtime_error("Cannot set bake walker readiness");
+    }
     if (!nodus_headless_set_port_empty(canvas,t,port(row,4),nodus::kPortEmptyAny))
         throw std::runtime_error("Cannot set walk order readiness");
     if (settings.controller) boundary_out(canvas, "walk_ai_receipt", t, port(row, Tool::ai_receipt_pin), fifo(sizeof(Tool::Receipt), 4, 4));
+    if(!settings.actors.empty()) {
+        std::string circuit,board_name,chip;
+        auto maps=h.lines_of("map_machine");
+        if(maps.size()!=1 || !(maps.front()>>std::quoted(circuit)>>std::quoted(board_name)>>std::quoted(chip)))
+            throw std::runtime_error("Invalid actor map machine");
+        h.cable("@"+walk_board+".walk_collide:actor moves > @"+circuit+"/"+chip+".house_map:actor moves",
+                "bytes "+std::to_string(sizeof(studio::machines::MapOrder))+" slots 64 empty skip");
+    }
     boundary_out(canvas, "walk_state", t, port(row, Tool::state_pin), tensor_fifo(2, 2));
     boundary_in(canvas, "walk_edit", t, port(row, Tool::edit_pin), fifo(sizeof(Tool::Edit), 256));
     boundary_out(canvas, "walk_player", t, port(row, Tool::player_pin), fifo(sizeof(Tool::PlayerCommand), 256));
@@ -487,11 +510,13 @@ void lay_walker(HouseBuild& h) {
         h.power_board(canvas,pt,always_on(),{});
         const int chip=h.row(canvas,pt,"pather",saved(nav));
         if (!nodus_headless_set_module_empty_input(canvas,pt,1)) throw std::runtime_error("Cannot clock PATHER");
-        h.cable("@"+walk_board+".walk_collide:navigation > @"+card+".pather:walker",
+        h.cable("@"+walk_board+".walk_collide:"+(settings.separate_bake?"bake navigation":"navigation")+" > @"+card+".pather:walker",
                 "bytes "+std::to_string(sizeof(navigation::Position))+" slots 1 keep 1 on_change 1 empty skip");
         boundary_in(canvas,"pather_query",pt,port(chip,2),fifo(sizeof(navigation::Query),8));
         boundary_out(canvas,"pather_answer",pt,port(chip,3),fifo(sizeof(navigation::Answer),8));
         boundary_out(canvas,"journey_decisions",pt,port(chip,7),fifo(sizeof(navigation::Decisions),1,1));
+        boundary_in(canvas,"room_decision_query",pt,port(chip,8),fifo(sizeof(navigation::DecisionQuery),8));
+        boundary_out(canvas,"room_decision_answer",pt,port(chip,9),fifo(sizeof(navigation::DecisionAnswer),8));
         auto recorders=h.lines_of("map_video_lab_vcr");
         if (recorders.empty()) {
             h.cable("@"+card+".pather:journey plan > @"+walk_board+".walk_collide:journey plan",
@@ -503,6 +528,10 @@ void lay_walker(HouseBuild& h) {
             auto& declaration=recorders.front();
             declaration>>std::quoted(recorder);
             const auto remote="@"+recorder+"/Remote decision.remote_session:";
+            h.cable(remote+"bake walk order > @"+walk_board+".walk_collide:bake walk order",
+                    "bytes "+std::to_string(sizeof(Tool::WalkOrder))+" slots 4 empty any");
+            h.cable("@"+walk_board+".walk_collide:bake walk receipt > "+remote+"bake walk receipt",
+                    "bytes "+std::to_string(sizeof(Tool::WalkReceipt))+" slots 4 empty any");
             h.cable("@"+card+".pather:journey plan > "+remote+"journey plan in",
                     "bytes 8 slots 4 type abstract-tensor empty any");
             h.cable(remote+"journey plan out > @"+walk_board+".walk_collide:journey plan",

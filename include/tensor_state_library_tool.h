@@ -98,6 +98,9 @@ public:
     // The library is one closed board: besides its Input row it takes work packets, request packets and returning
     // batches on its own named order ports (after "settled"), each drained in port order before the stack.
     void configure_order_ports(std::vector<std::string> names);
+    // The installed work rows define which targets accept a program.
+    // An unlisted program retains the legacy all-worker contract.
+    void configure_program_targets(std::map<std::uint64_t,std::vector<std::uint64_t>> targets);
     // Settled: each finished work packet {card, base, work id, status} (status 0 done, otherwise the terminal
     // failure), and each request packet's {card, address, 0, result}, for whoever ordered it.
     using Settled = std::array<std::uint64_t,4>;
@@ -286,6 +289,7 @@ private:
     // The volunteer cycle's state, under its own lock (device_performance takes mutex_).
     using WorkPacket=std::array<std::uint64_t,7>;
     bool cycle_step(ToolStackContext& context);
+    bool eligible_target(std::uint64_t program,std::uint64_t target) const;
     std::uint64_t choose_target_locked(std::uint64_t program,std::uint64_t lanes);
     void fill_and_settle_locked(std::vector<std::uint64_t>& words);
     mutable std::mutex cycle_mutex_;
@@ -300,6 +304,7 @@ private:
     std::vector<std::uint64_t> worker_targets_;
     std::vector<std::string> worker_ports_;
     std::vector<std::string> order_ports_;
+    std::map<std::uint64_t,std::vector<std::uint64_t>> program_targets_;
     std::size_t next_worker_=0;
     std::uint64_t completed_=0,retried_=0,completed_by_cpu_=0,failed_=0;
     std::array<std::uint64_t,4> completed_by_device_{};

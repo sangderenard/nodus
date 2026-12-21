@@ -43,6 +43,9 @@ public:
         if (!context.row_ports) return;
         const auto& p=*context.row_ports;
         std::size_t bytes{};
+        const auto anchored_begin=[&] {
+            return control_ && control_->operation==VcrOperation::begin && control_->camera.panoramic;
+        };
         if (!frame_) {
             if (!control_) {
                 VcrOrder next{};
@@ -54,7 +57,7 @@ public:
                     finish_wait_frame_=next.operation==VcrOperation::finish && next.ticket==ticket_ && ticket_;
                 }
             }
-            if (control_ && !finish_wait_frame_) {
+            if (control_ && !finish_wait_frame_ && !anchored_begin()) {
                 if (!p.can_publish(p.host,3,1) || !p.publish(p.host,3,&*control_,sizeof(VcrOrder))) return;
                 if (control_->operation==VcrOperation::begin && !ticket_) {
                     ticket_=control_->ticket;
@@ -77,6 +80,19 @@ public:
             if (!p.consume(p.host,4,&pose,sizeof(pose),&bytes)) return;
             if (bytes!=sizeof(pose) || !pose.frame_order) throw std::runtime_error("Invalid VCR camera pose");
             camera_=pose;
+        }
+        if (anchored_begin()) {
+            if (!settings_.paired_camera) throw std::runtime_error("A camera-anchored VCR begin requires paired DVI");
+            // The begin boundary belongs to the first paired frame from the
+            // requested departure eye. Earlier frames continue down the live
+            // DVI intact, before the VCR is armed. No armed frame is skipped.
+            if (camera_->panoramic && camera_->eye==control_->camera.eye) {
+                if (!p.can_publish(p.host,3,2) || !p.publish(p.host,3,&*control_,sizeof(VcrOrder))) return;
+                ticket_=control_->ticket;
+                record_sequence_=0;
+                recorded_=false;
+                control_.reset();
+            }
         }
         if (!recorded_) {
             if (!p.can_publish(p.host,3,1)) return;

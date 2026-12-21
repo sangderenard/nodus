@@ -863,6 +863,7 @@ struct DrawRequest {
     std::uint64_t frame_order{};
     V3 up{0.,1.,0.};
     bool panorama{};
+    bool panorama_preview{};
 };
 
 // Process-wide diagnostic settings, read once on the raster lane. They never
@@ -1384,6 +1385,12 @@ void main() {
     }
     void draw(const DrawRequest& request) {
         passes_=diagnostics();
+        if(request.panorama_preview) {
+            passes_.shadows=false;
+            passes_.msaa=false;
+            passes_.blur=false;
+            passes_.optics=false;
+        }
         timed_=passes_.profile && request.feed==0;
         const char* phase="fixed";
         unsigned within=0;
@@ -1412,7 +1419,7 @@ void main() {
         sync_geometry_groups();
         panel_ = in_.have_lanes ? in_.lanes[std::size_t(std::clamp(request.feed,0,phong_lanes-1))]
                                 : PanelSettings{0.,1.,false,request.fallback_samples,false};
-        if (request.panorama) panel_.full_shadows=true;
+        if (request.panorama) panel_.full_shadows=!request.panorama_preview;
         double ev = request.ev;
         if (plan.present) ev = plan.exposure; else if (in_.have_lanes) ev += panel_.exposure_trim;
         if (plan.present) {
@@ -1431,7 +1438,7 @@ void main() {
                 gl_.BindBuffer(GL_DRAW_INDIRECT_BUFFER,visible_draws_);
                 gl_.BufferData(GL_DRAW_INDIRECT_BUFFER,GLsizeiptr(visible_.size()*sizeof(Draw)),visible_.data(),GL_DYNAMIC_DRAW);
             }
-        } else select_mesh_detail(true);
+        } else select_mesh_detail(!request.panorama_preview);
         gl_.UseProgram(phong_);
         prepare_displays();
         const PhongView active{request.eye,unit(request.direction),request.fov,double(width)/std::max(1,height),ev,
@@ -3269,7 +3276,7 @@ std::map<std::string,int> read_catalogue(const std::vector<std::uint8_t>& text) 
     return catalogue;
 }
 
-std::vector<std::uint8_t> capture_panorama(Raster& raster,const V3& eye,int width,int height,double exposure) {
+std::vector<std::uint8_t> capture_panorama(Raster& raster,const V3& eye,int width,int height,double exposure,bool preview=false) {
     if (!raster.studio() || width<2 || width>8192 || height<1 || width!=2*height ||
         !std::ranges::all_of(eye,[](double x){return std::isfinite(x);}))
         throw std::runtime_error("Invalid panorama capture");
@@ -3279,6 +3286,7 @@ std::vector<std::uint8_t> capture_panorama(Raster& raster,const V3& eye,int widt
     view.ev=exposure;
     view.linear=true;
     view.panorama=true;
+    view.panorama_preview=preview;
     view.blur=false;
     const int side=std::max(1,width/4);
     auto& target=raster.prepare(raster.still_target(),side,side,GL_RGBA32F);
@@ -3291,9 +3299,19 @@ std::vector<std::uint8_t> capture_panorama(Raster& raster,const V3& eye,int widt
         view.changed=face==0;
         views[face]=view;
     }
-    const auto captures=raster.studio()->capture_hdr(views);
     std::array<std::vector<float>,6> faces;
-    std::copy(captures.begin(),captures.end(),faces.begin());
+    if(preview) {
+        // The coarse sphere uses the existing direct Phong draw and common
+        // scene-linear eye/stitch path. The high-quality path still stacks
+        // every individual light exposure with its shadows.
+        for(std::size_t face=0;face<views.size();++face) {
+            raster.studio()->draw(views[face]);
+            faces[face]=raster.read(target);
+        }
+    } else {
+        auto captures=raster.studio()->capture_hdr(views);
+        std::move(captures.begin(),captures.end(),faces.begin());
+    }
     const auto sphere=panorama::stitch(faces,side,width,height);
     // Marble Studio's automatic white (marble_photo.py) is the 99th
     // percentile of positive linear luminance. Rack-face photos additionally
@@ -4017,9 +4035,9 @@ private:
             if (spherical) {
                 // DVI carries the whole sphere. Playback uses the same lens
                 // and adaptive eye as a stationary node.
-                const int travel_height=std::min(width,2048);
+                const int travel_height=std::min(width,s_.preview_panorama?320:2048);
                 const int travel_width=2*travel_height;
-                captured=capture_panorama(raster_,draw->eye,travel_width,travel_height,draw->ev);
+                captured=capture_panorama(raster_,draw->eye,travel_width,travel_height,draw->ev,s_.preview_panorama);
                 pending_camera_pose_={frame_order,draw->eye,unit(draw->direction),1,0};
                 Target descriptor{};
                 descriptor.width=travel_width;
@@ -4124,7 +4142,8 @@ private:
         try {
             const auto view=read_view(s_.phong.addresses.view+1,raster_.studio()->scene().placements.size());
             const auto exposure=view?view->plan.exposure:0.;
-            const auto pixels=capture_panorama(raster_,result.request.eye,int(result.request.width),int(result.request.height),exposure);
+            const auto pixels=capture_panorama(raster_,result.request.eye,int(result.request.width),int(result.request.height),exposure,
+                s_.preview_panorama && result.request.width<=1024);
             result.pixels=make_frame(pixels,result.request.width,result.request.height);
         } catch (const std::exception& error) {
             std::fprintf(stderr,"[phong_raster] panorama %llu: %s\n",static_cast<unsigned long long>(result.request.ticket),error.what());

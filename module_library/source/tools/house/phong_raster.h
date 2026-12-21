@@ -58,9 +58,10 @@ struct PhongRasterSettings {
     std::uint32_t video_width{1280}, video_height{720};    // the feeds' size
     std::uint32_t samples{4};                              // multisampling of the live feeds (0: none)
     std::int32_t slime_material{-1};                       // the slime's Phong material (earth_wire_green's)
+    bool preview_panorama{};                              // coarse spherical first pass, preserving the full HDR still lane
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        if (!house::open_settings(w,house::magic("HPRR"),2)) return false;
+        if (!house::open_settings(w,house::magic("HPRR"),3)) return false;
         std::vector<std::uint8_t> base;
         // The Phong settings are their own record; its bytes lead, sized.
         struct Sink final : OutputArchive {
@@ -72,15 +73,17 @@ struct PhongRasterSettings {
             }
         } sink{base};
         if (!phong.serialize(sink)) return false;
-        w(base)(geometry)(shaders)(still_width)(still_height)(video_width)(video_height)(samples)(slime_material);
+        w(base)(geometry)(shaders)(still_width)(still_height)(video_width)(video_height)(samples)(slime_material)(preview_panorama);
         return w.ok;
     }
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
-        if (!house::open_settings(r,house::magic("HPRR"),2)) return false;
+        std::uint32_t magic{},version{};
+        if (!r(magic)(version).ok || magic!=house::magic("HPRR") || version<2 || version>3) return false;
         std::vector<std::uint8_t> base;
         PhongRasterSettings s;
         r(base)(s.geometry)(s.shaders)(s.still_width)(s.still_height)(s.video_width)(s.video_height)(s.samples)(s.slime_material);
+        if(version>=3)r(s.preview_panorama);
         if (!r.ok || s.still_width < 1 || s.still_height < 1 || s.still_width > 8192 || s.still_height > 8192 ||
             s.video_width < 1 || s.video_height < 1 || s.video_width > 8192 || s.video_height > 8192 || s.samples > 16) return false;
         struct Source final : InputArchive {

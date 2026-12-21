@@ -21,10 +21,18 @@ constexpr std::uint64_t kCard = 31, kAddress = 4001;
 struct Pins {
     std::deque<Library::Settled> settled;
     int32_t settled_pin{};
+    int32_t worker_pin=-1;
+    std::deque<std::uint64_t> work;
     std::array<std::deque<std::uint64_t>, 64> waiting;  // what each order port has to give
 };
 int32_t publish(void* host, int32_t pin, const void* data, std::size_t bytes) {
     auto& pins = *static_cast<Pins*>(host);
+    if (pin==pins.worker_pin && bytes==sizeof(std::uint64_t)) {
+        std::uint64_t token{};
+        std::memcpy(&token,data,bytes);
+        pins.work.push_back(token);
+        return true;
+    }
     if (pin != pins.settled_pin || bytes != sizeof(Library::Settled)) return false;
     Library::Settled value{};
     std::memcpy(value.data(), data, bytes);
@@ -164,6 +172,42 @@ int main() {
     run({packet(2, kAddress, second)});
     check(pins.settled.size() == 1 && pins.settled[0][3] == std::uint64_t(Library::Result::StateConflict),
           "Put of a held address still conflicts");
+    // The same order lane applies an exact write before dispatch, and the
+    // library chooses an eligible worker without a caller-specified target.
+    {
+        constexpr std::uint64_t program=42, work_id=99;
+        library->configure_worker_ports({Library::kCpuTarget});
+        library->configure_program_targets({{program,{Library::kCpuTarget}}});
+        pins.settled_pin=library->settled_pin();
+        pins.worker_pin=2;
+        const std::uint64_t batch_shape[]{1,10};
+        pins.waiting[0].push_back(nodus_tensor_create(NODUS_DTYPE_U64,2,batch_shape));
+        const std::uint64_t ticket_shape[]{7};
+        const auto ticket=nodus_tensor_create(NODUS_DTYPE_U64,1,ticket_shape);
+        const std::array<std::uint64_t,7> request{kCard,kAddress,1,work_id,0,0,program};
+        nodus_tensor_write(ticket,0,request.data(),sizeof(request));
+        run({ticket,packet(9,kAddress,{17,18},3)});
+        check(pins.work.size()==1,"library selects the placed CPU worker for its program");
+        if(!pins.work.empty()){
+            const auto batch=pins.work.front();pins.work.pop_front();
+            std::array<std::uint64_t,10> words{};
+            nodus_tensor_read(batch,0,words.data(),sizeof(words));
+            auto loan=library->borrow_cpu_region(kCard,kAddress,3,2);
+            const std::uint8_t expected[]{17,18};
+            check(words[0]==7 && words[4]==work_id && words[6]==Library::kCpuTarget &&
+                  words[7]==program && loan && loan.bytes()==2 &&
+                  std::memcmp(loan.data(),expected,sizeof(expected))==0,
+                  "the dispatched eligible work reads exactly the preceding slice");
+            loan=Library::CpuLoan{};
+            words={9,0,Library::kCpuTarget,1,100,work_id,kAddress,10,90,1};
+            nodus_tensor_write(batch,0,words.data(),sizeof(words));
+            run({batch});
+            const auto observed=library->work_performance(Library::ExecutionApi::Volunteer,
+                                                          Library::kCpuTarget,program,1);
+            check(observed && observed->samples==1 && observed->average_total_ns>=100,
+                  "worker receipt records measured wait and completion for the chosen program");
+        }
+    }
     library->shutdown();
     std::printf("%d failures\n", failures);
     return failures;

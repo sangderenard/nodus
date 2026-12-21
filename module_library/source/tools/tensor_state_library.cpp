@@ -70,11 +70,11 @@ void TensorStateLibraryTool::configure(std::uint64_t ram_budget_bytes,
     device_budget_bytes_=std::move(device_budget_bytes);
     include_gpu_=include_gpu;
 }
-// Saved state: the row's settings (magic "TSL1", version 2, RAM budget, include_gpu, device budget count, device budgets,
+// Saved state: the row's settings (magic "TSL1", version 3, RAM budget, include_gpu, device budget count, device budgets,
 // then its worker targets and its order port names: the ports a canvas cables, so a loaded library has them again).
 // Version 1 (budgets only) still loads.
 namespace {
-constexpr std::uint32_t kTensorLibrarySettingsMagic=0x314c5354,kTensorLibrarySettingsVersion=2;
+constexpr std::uint32_t kTensorLibrarySettingsMagic=0x314c5354,kTensorLibrarySettingsVersion=3;
 }
 bool TensorStateLibraryTool::serialize(OutputArchive& out) const {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -88,6 +88,11 @@ bool TensorStateLibraryTool::serialize(OutputArchive& out) const {
     if(!u64(order_ports_.size()))return false;
     for(const auto& name:order_ports_)
         if(!u64(name.size())||(!name.empty()&&!out.write(name.data(),name.size())))return false;
+    if(!u64(program_targets_.size()))return false;
+    for(const auto& [program,targets]:program_targets_){
+        if(!u64(program)||!u64(targets.size()))return false;
+        for(const auto target:targets)if(!u64(target))return false;
+    }
     return true;
 }
 bool TensorStateLibraryTool::deserialize(InputArchive& in) {
@@ -96,7 +101,7 @@ bool TensorStateLibraryTool::deserialize(InputArchive& in) {
     std::uint32_t magic=0,version=0;
     std::uint64_t ram=0,gpu=0,count=0;
     if(!u32(magic)||!u32(version)||magic!=kTensorLibrarySettingsMagic||
-       (version!=1&&version!=kTensorLibrarySettingsVersion)||!u64(ram)||!u64(gpu)||gpu>1||
+       (version<1||version>kTensorLibrarySettingsVersion)||!u64(ram)||!u64(gpu)||gpu>1||
        !u64(count)||count>64)return false;
     std::vector<std::uint64_t> budgets(static_cast<std::size_t>(count));
     for(auto& budget:budgets)if(!u64(budget))return false;
@@ -116,11 +121,24 @@ bool TensorStateLibraryTool::deserialize(InputArchive& in) {
             orders.push_back(std::move(name));
         }
     }
+    std::map<std::uint64_t,std::vector<std::uint64_t>> programs;
+    if(version>=3){
+        std::uint64_t n=0;
+        if(!u64(n)||n>1024)return false;
+        for(std::uint64_t i=0;i<n;++i){
+            std::uint64_t program=0,count=0;
+            if(!u64(program)||!program||!u64(count)||!count||count>64||programs.contains(program))return false;
+            auto& allowed=programs[program];
+            allowed.resize(count);
+            for(auto& target:allowed)if(!u64(target)||!target)return false;
+        }
+    }
     configure(ram,std::move(budgets),gpu!=0);
     if(version>=2){
         configure_worker_ports(std::move(targets));
         configure_order_ports(std::move(orders));
     }
+    configure_program_targets(std::move(programs));
     return true;
 }
 
@@ -462,6 +480,16 @@ void TensorStateLibraryTool::configure_order_ports(std::vector<std::string> name
     order_ports_=std::move(names);
 }
 
+void TensorStateLibraryTool::configure_program_targets(std::map<std::uint64_t,std::vector<std::uint64_t>> targets) {
+    program_targets_=std::move(targets);
+}
+
+bool TensorStateLibraryTool::eligible_target(std::uint64_t program,std::uint64_t target) const {
+    const auto allowed=program_targets_.find(program);
+    return allowed==program_targets_.end() ||
+        std::find(allowed->second.begin(),allowed->second.end(),target)!=allowed->second.end();
+}
+
 std::string TensorStateLibraryTool::device_name(std::size_t device) const {
     std::lock_guard<std::mutex> lock(mutex_);
     kernels::VulkanBackendStatus status;
@@ -475,21 +503,34 @@ std::string TensorStateLibraryTool::device_name(std::size_t device) const {
 // sent to it; an unmeasured device counts as fast, so it is measured. Returns device + 1, or 0 with no device.
 std::uint64_t TensorStateLibraryTool::choose_target_locked(std::uint64_t program,std::uint64_t lanes) {
     const std::size_t devices=device_count();
-    if(!devices)return 0;
     if(inflight_by_device_.size()<devices)inflight_by_device_.resize(devices,0);
+    std::vector<std::uint64_t> candidates=worker_targets_;
+    if(candidates.empty())
+        for(std::size_t d=0;d<devices;++d)candidates.push_back(d+1);
     std::uint64_t best=0;
-    std::uint64_t best_score=UINT64_MAX;
-    for(std::size_t d=0;d<devices;++d){
-        const auto target=d+1;
-        if(!worker_targets_.empty()&&std::find(worker_targets_.begin(),worker_targets_.end(),target)==worker_targets_.end())
-            continue;
+    long double best_score=std::numeric_limits<long double>::infinity();
+    for(const auto target:candidates){
+        if(!target || !eligible_target(program,target))continue;
+        const bool cpu=target==kCpuTarget;
+        if(cpu && !program_targets_.contains(program))continue;  // preserve the unlisted GPU-only contract
+        if(!cpu && target>devices)continue;
+        const auto device=cpu?kCpuTarget:target-1;
+        const std::uint64_t queued=cpu?
+            std::count_if(sent_at_.begin(),sent_at_.end(),[](const auto& work){return work.second.target==kCpuTarget;}):
+            inflight_by_device_[device];
+        // An exact completion measures end-to-end turnaround (including device
+        // queue wait); the number already assigned estimates the extra wait.
+        // Explore an unmeasured idle eligible target before preferring a measured one.
         std::uint64_t average=0;
-        if(const auto work=program?work_performance(ExecutionApi::Volunteer,d,program,lanes):std::nullopt;
+        if(const auto work=program?work_performance(ExecutionApi::Volunteer,device,program,lanes):std::nullopt;
            work&&work->samples)average=work->average_total_ns;
-        else if(const auto work=program?work_performance(ExecutionApi::Vulkan,d,program,lanes):std::nullopt;
-                work&&work->samples)average=work->average_total_ns;
-        else if(const auto perf=device_performance(d);perf&&perf->samples)average=perf->average_total_ns;
-        const std::uint64_t score=(inflight_by_device_[d]+1)*(average+1);
+        else if(!cpu){
+            if(const auto work=program?work_performance(ExecutionApi::Vulkan,device,program,lanes):std::nullopt;
+               work&&work->samples)average=work->average_total_ns;
+            else if(const auto perf=device_performance(device);perf&&perf->samples)average=perf->average_total_ns;
+        }
+        // An unmeasured busy lane must yield to an unmeasured idle lane.
+        const long double score=(static_cast<long double>(queued)+1)*(static_cast<long double>(average)+1);
         if(score<best_score){best_score=score;best=target;}
     }
     return best;
@@ -514,9 +555,12 @@ void TensorStateLibraryTool::fill_and_settle_locked(std::vector<std::uint64_t>& 
                 if(target==kCpuTarget)++completed_by_cpu_;
                 else {
                     if(device<completed_by_device_.size())++completed_by_device_[device];
-                    record_work_completion(ExecutionApi::Volunteer,device,found->second[6],found->second[2],
-                                           receipt[6],receipt[7],receipt[3]);
                 }
+                const auto observed=sent==sent_at_.end()?receipt[3]:
+                    static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now()-sent->second.when).count());
+                record_work_completion(ExecutionApi::Volunteer,device,found->second[6],found->second[2],
+                                       receipt[6],receipt[7],std::max(receipt[3],observed));
             }
             else if (receipt[0] == kTerminalWorkFailure) ++failed_;
             else{++retried_;work_queue_.push_front(found->second);}
@@ -649,6 +693,7 @@ bool TensorStateLibraryTool::cycle_step(ToolStackContext& context) {
             if(bytes&&nodus_tensor_read(token,0,packet.data(),bytes)==bytes&&
                packet[0]&&packet[2]&&packet[3]&&
                (packet[5]==kCpuTarget ? packet[4]==0 : packet[5]<=device_count())&&
+               (!packet[5]||eligible_target(packet[6],packet[5]))&&
                (!packet[5]||worker_targets_.empty()||
                 std::find(worker_targets_.begin(),worker_targets_.end(),packet[5])!=worker_targets_.end()))
             {
@@ -737,7 +782,7 @@ bool TensorStateLibraryTool::cycle_step(ToolStackContext& context) {
                             const auto route=(next_worker_+offset)%worker_targets_.size();
                             const auto target=worker_targets_[route];
                             bool needed=target==kCpuTarget
-                                ? std::any_of(outstanding_.begin(),outstanding_.end(),[](const auto& job){return job.second[5]==kCpuTarget;})
+                                ? std::any_of(sent_at_.begin(),sent_at_.end(),[](const auto& job){return job.second.target==kCpuTarget;})
                                 : target<=inflight_by_device_.size()&&inflight_by_device_[target-1];
                             for(std::size_t s=0;s<words.size()&&!needed;s+=kSlotWords)
                                 needed=words[s]==kSlotWork&&words[s+6]==target;

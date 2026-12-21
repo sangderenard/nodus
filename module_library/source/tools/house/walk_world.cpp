@@ -163,6 +163,7 @@ int WalkWorld::apply(const WalkCommand& command) {
 int WalkWorld::apply(WalkActor& actor, const WalkCommand& command) {
     // The actor owns contact history. Geometry, door poses and the physics law stay shared.
     auto& local = static_cast<WalkActor&>(*this);
+    if (&actor==&local) return apply(command);
     std::swap(local, actor);
     current_owner_ = &actor;
     try {
@@ -190,16 +191,25 @@ void WalkWorld::look(double x, double y) {
 }
 
 Vec WalkWorld::heading() const {
-    const double c = std::cos(pitch);
-    return {std::cos(yaw)*c, std::sin(pitch), std::sin(yaw)*c};
+    return heading(*this);
 }
 
 Vec WalkWorld::eye() const {
-    if (lean_distance <= 0.) return position;
-    const Vec forward{std::cos(yaw),0.,std::sin(yaw)};
+    return eye(*this);
+}
+
+Vec WalkWorld::heading(const WalkActor& actor) const {
+    const double c=std::cos(actor.pitch);
+    return {std::cos(actor.yaw)*c,std::sin(actor.pitch),std::sin(actor.yaw)*c};
+}
+
+Vec WalkWorld::eye(const WalkActor& actor) const {
+    const auto& position=actor.position;
+    if (actor.lean_distance <= 0.) return position;
+    const Vec forward{std::cos(actor.yaw),0.,std::sin(actor.yaw)};
     // Sweep the camera's near plane so leaning at a rack cannot put it
     // through the faceplate. The walker's body and feet stay at position.
-    double distance = lean_distance;
+    double distance = actor.lean_distance;
     constexpr double clearance = .08;
     for (const auto& box : colliders) {
         if (box.surface || position[1]+clearance <= box.minimum[1] ||

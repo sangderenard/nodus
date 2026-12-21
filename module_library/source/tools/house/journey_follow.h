@@ -15,11 +15,14 @@ class JourneyFollower {
 public:
     bool active() const { return active_; }
     std::optional<JourneyResult> cancel(WalkWorld& world,std::uint64_t ticket) {
+        return cancel(world,world,ticket);
+    }
+    std::optional<JourneyResult> cancel(WalkWorld& world,WalkActor& actor,std::uint64_t ticket) {
         if (!active_ || plan_.ticket!=ticket) return {};
-        world.apply({WalkOperation::stop});
+        world.apply(actor,{WalkOperation::stop});
         active_=false;
         points_.clear();
-        return JourneyResult{plan_.ticket,plan_.room,plan_.portal,0,plan_.action,world.eye()};
+        return JourneyResult{plan_.ticket,plan_.room,plan_.portal,0,JourneyAction::cancelled,world.eye(actor)};
     }
     void start(JourneyHeader plan,std::vector<Vec> points) {
         plan_=plan;
@@ -30,13 +33,16 @@ public:
         active_=true;
     }
     std::optional<JourneyResult> tick(WalkWorld& world,double dt) {
+        return tick(world,world,dt);
+    }
+    std::optional<JourneyResult> tick(WalkWorld& world,WalkActor& actor,double dt) {
         if (!active_) return {};
         auto finish=[&](bool reached) {
-            world.apply({WalkOperation::stop});
+            world.apply(actor,{WalkOperation::stop});
             active_=false;
             points_.clear();
             const int arrival=reached && plan_.action==JourneyAction::approach_portal ? plan_.destination_room : plan_.room;
-            return JourneyResult{plan_.ticket,plan_.room,plan_.portal,reached?1u:0u,plan_.action,world.eye(),arrival};
+            return JourneyResult{plan_.ticket,plan_.room,plan_.portal,reached?1u:0u,plan_.action,world.eye(actor),arrival};
         };
         if (plan_.action==JourneyAction::blocked || points_.empty()) return finish(false);
         if (dt<=0.) return {};
@@ -51,14 +57,15 @@ public:
                 // Stop outside the swept leaf, including body clearance.
                 // The ordinary use reach bounds the interaction distance.
                 const auto approach_distance=std::min(2.6,door.width+2.*WalkState::radius+.15);
-                if (std::hypot(world.position[0]-door.threshold[0],world.position[2]-door.threshold[2])>approach_distance) continue;
+                if (std::hypot(actor.position[0]-door.threshold[0],actor.position[2]-door.threshold[2])>approach_distance) continue;
                 if (door.locked) return finish(false);
                 if (std::abs(door.value-door.open)>.02) {
-                    world.apply({WalkOperation::stop});
+                    world.apply(actor,{WalkOperation::stop});
                     if (door.target!=door.open) {
-                        const auto offset=door.threshold+Vec{0.,WalkActor::eye_height*.67,0.}-world.eye();
+                        const auto eye=world.eye(actor);
+                        const auto offset=door.threshold+Vec{0.,WalkActor::eye_height*.67,0.}-eye;
                         const auto distance=std::sqrt(dot(offset,offset));
-                        if (distance<=0. || world.use(world.eye(),offset*(1./distance),2.8,-1)!=&door)
+                        if (distance<=0. || world.use(eye,offset*(1./distance),2.8,-1)!=&door)
                             return finish(false);
                     }
                     stalled_+=dt;
@@ -70,10 +77,10 @@ public:
         double distance=0.;
         while (next_<points_.size()) {
             const auto& point=points_[next_];
-            distance=std::hypot(point[0]-world.position[0],point[2]-world.position[2]);
-            if (distance>.075 || std::abs(point[1]-(world.position[1]-world.height()))>.24) break;
+            distance=std::hypot(point[0]-actor.position[0],point[2]-actor.position[2]);
+            if (distance>.075 || std::abs(point[1]-(actor.position[1]-actor.height()))>.24) break;
             ++next_;
-            world.apply({WalkOperation::stop});
+            world.apply(actor,{WalkOperation::stop});
             closest_=std::numeric_limits<double>::infinity();
             stalled_=0.;
         }
@@ -82,25 +89,25 @@ public:
         if (distance<=.075) {
             // The horizontal waypoint is reached but the requested landing
             // height is not. Let the vertical law settle without spinning.
-            world.apply({WalkOperation::stop});
-            world.apply({WalkOperation::walk,{dt,0.,0.,0.}});
+            world.apply(actor,{WalkOperation::stop});
+            world.apply(actor,{WalkOperation::walk,{dt,0.,0.,0.}});
             stalled_+=dt;
             if (stalled_>4.) return finish(false);
             return {};
         }
-        const auto yaw=std::atan2(point[2]-world.position[2],point[0]-world.position[0]);
+        const auto yaw=std::atan2(point[2]-actor.position[2],point[0]-actor.position[0]);
         const auto sensitivity=world.sensitivity>0.?world.sensitivity:1.;
         // Turn at a bounded rate on the same scheduled turns as walking.
         // Hold position while making a large turn at a corner.
         constexpr double radians_per_second=2.5;
-        const auto turn=std::remainder(yaw-world.yaw,2.*std::acos(-1.));
+        const auto turn=std::remainder(yaw-actor.yaw,2.*std::acos(-1.));
         const auto limit=radians_per_second*dt;
         const auto yaw_step=std::clamp(turn,-limit,limit);
-        const auto pitch_step=std::clamp(world.pitch,-limit,limit);
-        world.apply({WalkOperation::look,{yaw_step/sensitivity,pitch_step/sensitivity}});
+        const auto pitch_step=std::clamp(actor.pitch,-limit,limit);
+        world.apply(actor,{WalkOperation::look,{yaw_step/sensitivity,pitch_step/sensitivity}});
         if (std::abs(turn-yaw_step)>.12) {
-            world.apply({WalkOperation::stop});
-            world.apply({WalkOperation::walk,{dt,0.,0.,0.}});
+            world.apply(actor,{WalkOperation::stop});
+            world.apply(actor,{WalkOperation::walk,{dt,0.,0.,0.}});
             return {};
         }
         if (distance+.005<closest_) { closest_=distance; stalled_=0.; }
@@ -109,7 +116,7 @@ public:
         // Reduce the ordered speed at each cell to prevent cutting grid
         // corners into colliders. The walker's acceleration remains active.
         const auto speed=std::clamp(distance/.2,.08,1.);
-        world.apply({WalkOperation::walk,{dt,speed,0.,0.}});
+        world.apply(actor,{WalkOperation::walk,{dt,speed,0.,0.}});
         return {};
     }
 };

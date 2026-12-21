@@ -1,4 +1,5 @@
 #include "house/vcr_capture.h"
+#include "house/walk_world.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 #ifdef NDEBUG
 #undef NDEBUG
@@ -25,6 +26,7 @@ int main() {
     MemoryInputArchive input(saved.bytes);
     assert(session->deserialize(input));
     house_test::Ports pins;
+    pins.access.connected=[](void*,int pin)->int32_t{return pin!=14;};
     for (int pin:{3,4,5,7,8,13}) pins.available[pin]=true;
     pins.send(11,JourneyRequest{72,4,10});
     pins.send(0,JourneyRequest{71,4,9});
@@ -36,13 +38,15 @@ int main() {
     pins.run(*session);
     assert(pins.outputs[3].empty());
     JourneyHeader header{};
-    header.ticket=71;header.room=4;header.portal=9;
-    const std::uint64_t bytes=sizeof(header);
+    header.ticket=71;header.room=4;header.portal=9;header.action=JourneyAction::approach_portal;header.count=1;
+    header.departure_eye={1.,2.,3.};
+    const std::uint64_t bytes=sizeof(header)+sizeof(std::array<double,3>);
     const auto plan=nodus_tensor_create(NODUS_DTYPE_U8,1,&bytes);
     assert(plan && nodus_tensor_write(plan,0,&header,sizeof(header))==sizeof(header));
     pins.send(12,plan);
     pins.run(*session);
-    assert(pins.take<VcrOrder>(3).operation==VcrOperation::begin);
+    const auto begin=pins.take<VcrOrder>(3);
+    assert(begin.operation==VcrOperation::begin && begin.camera.panoramic && begin.camera.eye==header.departure_eye);
     assert(pins.outputs[4].empty());
     pins.send(1,VcrReceipt{71,0,0,0,VcrOperation::begin,1});
     pins.run(*session);
@@ -81,6 +85,42 @@ int main() {
     assert(metadata.find("\"frames\":2")!=std::string::npos);
     pins.run(*session);
     assert(pins.take<JourneyRequest>(4).ticket==72);
+    header.ticket=72;header.portal=10;
+    const auto background_plan=nodus_tensor_create(NODUS_DTYPE_U8,1,&bytes);
+    assert(background_plan && nodus_tensor_write(background_plan,0,&header,sizeof(header))==sizeof(header));
+    pins.send(12,background_plan);
+    pins.run(*session);
+    assert(pins.take<VcrOrder>(3).ticket==72);
+    pins.send(1,VcrReceipt{72,0,0,0,VcrOperation::begin,1});
+    pins.run(*session);
+    assert(pins.take<std::uint64_t>(13)==background_plan);
+    nodus_tensor_destroy(background_plan);
+    pins.send(0,JourneyRequest{73,4,9});
+    pins.send(1,VcrReceipt{72,1,640,360,VcrOperation::frame,1});pins.send(6,1.);
+    pins.run(*session);
+    assert(pins.take<JourneyTick>(7).cancel==1);
+    pins.send(2,JourneyResult{72,4,10,0,JourneyAction::cancelled,{1.,2.,3.},4});
+    pins.run(*session);
+    assert(pins.take<VcrOrder>(3).operation==VcrOperation::finish);
+    pins.send(1,VcrReceipt{72,1,640,360,VcrOperation::finish,0});
+    pins.run(*session);
+    assert(pins.take<RemoteDecisionResult>(5).journey.action==JourneyAction::cancelled);
+    pins.run(*session);
+    assert(pins.take<JourneyRequest>(4).ticket==73);
+    // A connected bake lane receives the ordinary relocation order before
+    // the route request. It is separate from any local player's controls.
+    auto independent=std::unique_ptr<ITool>(make_remote_session());
+    house_test::Ports bake;
+    for (int pin:{3,4,5,7,8,13,14}) bake.available[pin]=true;
+    bake.send(11,JourneyRequest{82,4,10});
+    bake.send(0,JourneyRequest{81,4,9});
+    bake.run(*independent);
+    const auto move=bake.take<studio::WalkOrder>(14);
+    assert(move.ticket==81 && move.command.operation==studio::WalkOperation::reset);
+    assert(bake.outputs[4].empty() && bake.inputs[11].size()==1);
+    bake.send(15,studio::WalkReceipt{81,0});
+    bake.run(*independent);
+    assert(bake.take<JourneyRequest>(4).ticket==81);
     manifest.close();
     std::filesystem::remove(root/"take-71"/"decision.json");
     std::filesystem::remove(root/"take-71");

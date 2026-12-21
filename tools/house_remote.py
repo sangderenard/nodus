@@ -37,6 +37,8 @@ PLAYBACK_PRESENTED = struct.Struct("<QQ3d64s")
 PLAYBACK_TRIGGER = struct.Struct("<QQ3d64s32s")
 DECISION = struct.Struct("<iiI44s")
 PAGE_SIZE = 52 + 32 * DECISION.size
+ROOM_QUERY = struct.Struct("<QiI")
+ROOM_ANSWER_SIZE = 8 + PAGE_SIZE + 4
 
 
 def name(raw):
@@ -79,6 +81,7 @@ class GraphTransport:
         self.relocations = {}
         self.current_node = 0
         self.recording_progress = {}
+        self.room_answers = {}
         self.failure = None
         self.report = False
         self.portal_catalog = load_portal_catalog(map_path) if map_path else {}
@@ -92,7 +95,8 @@ class GraphTransport:
             raise RuntimeError(f"Cannot load {canvas}")
         required = ("remote_decision", "remote_result", "journey_decisions", "shell.input",
                     "shell.display", "shell.display_info", "shell.clock", "shell.gpu", "walk_order", "walk_receipt")
-        self.ports = self._find_ports((*required,"recording_progress","playback_presented","playback_trigger","backbone_decision"))
+        self.ports = self._find_ports((*required,"recording_progress","playback_presented","playback_trigger","backbone_decision",
+                                      "room_decision_query","room_decision_answer"))
         missing = set(required) - self.ports.keys()
         if missing:
             raise RuntimeError(f"Canvas lacks ports {sorted(missing)}")
@@ -116,7 +120,7 @@ class GraphTransport:
                     continue
                 result["video"] = f"/api/video/{ticket}"
                 result["frame_url"] = f"/api/frames/{ticket}/"
-                request = (result["request_room"], result["request_portal"])
+                request = (result["request_room"], result["request_portal"],result.get("source_node",0))
                 self.results[ticket] = result
                 self.requests[ticket] = request
             except (OSError, ValueError, TypeError, KeyError):
@@ -224,6 +228,13 @@ class GraphTransport:
                     self.page = decode_page(page)
                     for exit in self.page["exits"]:
                         exit.update(self.portal_catalog.get((self.page["room"], exit["portal"]), {}))
+                if "room_decision_answer" in self.ports:
+                    while (packet := self.consume("room_decision_answer",ROOM_ANSWER_SIZE)) is not None:
+                        ticket=struct.unpack_from("<Q",packet)[0]
+                        page=decode_page(packet[8:8+PAGE_SIZE])
+                        for exit in page["exits"]:
+                            exit.update(self.portal_catalog.get((page["room"],exit["portal"]),{}))
+                        if ticket in self.room_answers:self.room_answers[ticket]=page
                 while (result := self.consume("remote_result", RESULT.size)) is not None:
                     decoded = decode_result(result)
                     self.results[decoded["ticket"]] = decoded
@@ -243,19 +254,28 @@ class GraphTransport:
                             self.current_node=0
             self.stop.wait(1 / 60)
 
-    def submit(self, ticket, room, portal, background=False):
+    def submit(self, ticket, room, portal, background=False, source_node=None):
         with self.lock:
             prior = self.requests.get(ticket)
             if prior is not None:
-                return 202 if prior == (room, portal) else 409
+                return 202 if prior[:2]==(room,portal) and (source_node is None or prior[2]==source_node) else 409
+            source=self.current_node if source_node is None else source_node
             if any(result is None for result in self.respawns.values()):
                 return 503
             port="backbone_decision" if background else "remote_decision"
-            if port not in self.ports or not self.publish(port, REQUEST.pack(ticket, room, portal,self.current_node)):
+            if port not in self.ports or not self.publish(port, REQUEST.pack(ticket, room, portal,source)):
                 return 503
-            self.requests[ticket] = (room, portal)
+            self.requests[ticket] = (room, portal,source)
             self.results[ticket] = None
             return 202
+
+    def query_room(self,ticket,room):
+        with self.lock:
+            if ticket in self.room_answers:return True
+            if "room_decision_query" not in self.ports or not self.publish("room_decision_query",ROOM_QUERY.pack(ticket,room,0)):
+                return False
+            self.room_answers[ticket]=None
+            return True
 
     def respawn(self, ticket):
         with self.lock:
@@ -369,6 +389,19 @@ def handler_for(transport, recordings, token):
         def do_POST(self):
             if not self.allowed():
                 return
+            if self.path=="/api/room_decisions":
+                if "room_decision_query" not in getattr(transport,"ports",{}):
+                    return self.json(404,{"error":"Native room query unavailable"})
+                try:
+                    length=int(self.headers.get("Content-Length","0"))
+                    if not 0<length<=1024:raise ValueError()
+                    body=json.loads(self.rfile.read(length))
+                    ticket,room=body["ticket"],body["room"]
+                    if type(ticket)!=int or type(room)!=int or not 0<ticket<2**53 or not -1<=room<2**31:raise ValueError()
+                except (ValueError,KeyError,TypeError):
+                    return self.json(400,{"error":"Invalid room query"})
+                if not transport.query_room(ticket,room):return self.json(503,{"error":"Room query FIFO full"})
+                return self.json(202,{"result":f"/api/room_decisions/{ticket}"})
             if self.path in ("/api/presented","/api/trigger"):
                 trigger=self.path=="/api/trigger"
                 port="playback_trigger" if trigger else "playback_presented"
@@ -440,16 +473,19 @@ def handler_for(transport, recordings, token):
                     raise ValueError("Invalid request length")
                 request = json.loads(self.rfile.read(length))
                 ticket, room, portal = (request[key] for key in ("ticket", "room", "portal"))
+                source_node=request.get("source_node")
                 if any(type(x) is not int for x in (ticket, room, portal)) or not (
                     0 < ticket < 2**53 and 0 <= room < 2**31 and 0 <= portal < 2**31
                 ):
                     raise ValueError("Invalid request values")
+                if source_node is not None and (type(source_node)!=int or not 0<=source_node<2**53):
+                    raise ValueError("Invalid source node")
             except (ValueError, KeyError, TypeError):
                 return self.json(400, {"error": "Expected ticket, room and portal integers"})
-            if self.path=="/api/backbone":
-                accepted=transport.submit(ticket,room,portal,background=True)
-            else:
-                accepted=transport.submit(ticket,room,portal)
+            kwargs={}
+            if self.path=="/api/backbone":kwargs["background"]=True
+            if source_node is not None:kwargs["source_node"]=source_node
+            accepted=transport.submit(ticket,room,portal,**kwargs)
             if accepted == 409:
                 return self.json(409, {"error": "Ticket already names another decision"})
             if accepted == 503:
@@ -481,6 +517,14 @@ def handler_for(transport, recordings, token):
                 return self.wfile.write(body)
             if not self.allowed():
                 return
+            if match:=re.fullmatch(r"/api/room_decisions/(\d{1,16})",self.path):
+                with transport.lock:
+                    answers=getattr(transport,"room_answers",{})
+                    ticket=int(match[1])
+                    if ticket not in answers:return self.json(404,{"error":"Unknown room query"})
+                    page=answers[ticket]
+                    if page is not None:del answers[ticket]
+                return self.json(200 if page is not None else 202,page or {"state":"working"})
             if match := re.fullmatch(r"/api/respawn/(\d{1,16})", self.path):
                 ticket = int(match[1])
                 with transport.lock:
@@ -495,7 +539,8 @@ def handler_for(transport, recordings, token):
                         page={**page,"current_node":getattr(transport,"current_node",None),
                               "playback_presented":"playback_presented" in getattr(transport,"ports",{}),
                               "playback_trigger":"playback_trigger" in getattr(transport,"ports",{}),
-                              "backbone_queue":"backbone_decision" in getattr(transport,"ports",{})}
+                              "backbone_queue":"backbone_decision" in getattr(transport,"ports",{}),
+                              "room_decisions":"room_decision_query" in getattr(transport,"ports",{})}
                 return self.json(200 if page else 202, page or {"state": "initializing"})
             if self.path == "/api/display":
                 with transport.lock:

@@ -338,17 +338,18 @@ class Routes {
     // Incoming and outgoing paths need not have the same cost. A call
     // station is a real walkable waypoint on one side of an opening.
     // Return the first point to walk to, or -1 for an unavailable exit.
-    int waypoint(int room,int out) const {
+    int waypoint(int room,int out,const Position& actor) const {
         for (int i=0;i<int(card.buttons.size());++i) {
             const auto& b=card.buttons[i];
             if (b.room!=room || b.door!=out) continue;
-            if (!player_.keyed || !player_.live) return -1;
-            const bool ready=player_.open && ((b.kind==Button::lower && player_.bottom) ||
-                                              (b.kind==Button::upper && player_.top));
+            if (!actor.keyed || !actor.live) return -1;
+            const bool ready=actor.open && ((b.kind==Button::lower && actor.bottom) ||
+                                              (b.kind==Button::upper && actor.top));
             return ready ? out : int(card.doors.size())+i;
         }
         return out;
     }
+    int waypoint(int room,int out) const { return waypoint(room,out,player_); }
     double leg(int room,int in,int out) const {
         const auto distance=[&](int a,int b) {
             if (a==b) return 0.;
@@ -381,16 +382,20 @@ public:
     int remaining() const { return remaining_; }
     int room() const { return current_; }
     Decisions decisions() const {
+        if (!player_seen_) return {};
+        return decisions_at(current_,player_);
+    }
+    Decisions decisions_at(int room,const Position& actor={}) const {
         Decisions page{};
-        if (!player_seen_) return page;
-        page.room=current_;
-        std::snprintf(page.name,sizeof(page.name),"%s",card.rooms[current_].name.c_str());
-        for (const int portal:portals_[current_]) {
+        if(room<0 || room>=int(card.rooms.size()))return page;
+        page.room=room;
+        std::snprintf(page.name,sizeof(page.name),"%s",card.rooms[room].name.c_str());
+        for (const int portal:portals_[room]) {
             if (page.count==static_cast<int>(page.exits.size())) break;
             auto& exit=page.exits[page.count++];
             exit.portal=portal;
-            exit.destination=card.doors[portal].other(current_);
-            exit.available=waypoint(current_,portal)>=0;
+            exit.destination=card.doors[portal].other(room);
+            exit.available=waypoint(room,portal,actor)>=0;
             std::snprintf(exit.name,sizeof(exit.name),"%s",card.rooms[exit.destination].name.c_str());
         }
         return page;
@@ -453,6 +458,7 @@ public:
         result.destination_room=card.doors[q.portal].other(q.room);
         result.action=via==q.portal ? JourneyAction::approach_portal : JourneyAction::approach_button;
         result.threshold=via==q.portal ? card.doors[q.portal].at(q.room) : card.point(q.room,via);
+        result.departure_eye={player_.x,player_.y,player_.z};
         search.begin_from(card,q.room,{player_.x,player_.y-player_.height,player_.z},via);
         return result;
     }

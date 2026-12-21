@@ -16,13 +16,14 @@ struct Answer { std::uint64_t ticket; double metres; }; // negative if unreachab
 // The result is a byte tensor: header followed by count XYZ triples of
 // float64 foot positions. A caller executes the route through Walk / Collide.
 struct JourneyRequest { std::uint64_t ticket; int room, portal; std::uint64_t source_node{}; };
-enum class JourneyAction : std::int32_t { blocked, approach_portal, approach_button };
+enum class JourneyAction : std::int32_t { blocked, approach_portal, approach_button, cancelled };
 struct JourneyHeader {
     std::uint64_t ticket{};
     int room{}, portal{}, destination_room{-1};
     JourneyAction action{JourneyAction::blocked};
     std::uint64_t count{};
     std::array<double,3> threshold{};
+    std::array<double,3> departure_eye{};
 };
 struct JourneyResult {
     std::uint64_t ticket{};
@@ -51,6 +52,9 @@ struct Decisions {
     char name[44]{};
     std::array<Decision,32> exits{};
 };
+struct DecisionQuery { std::uint64_t ticket{}; std::int32_t room{-1}; std::uint32_t reserved{}; };
+struct DecisionAnswer { std::uint64_t ticket{}; Decisions page{}; std::uint32_t reserved{}; };
+static_assert(sizeof(DecisionQuery)==16 && sizeof(DecisionAnswer)==1856);
 struct Destination { char name[36]{}; float metres{}; };
 struct Sign {
     std::array<double,3> threshold{};

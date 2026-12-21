@@ -8,8 +8,8 @@
 
 namespace house_test {
 struct Ports {
-    std::array<std::deque<std::vector<std::uint8_t>>,24> inputs, outputs;
-    std::array<bool,24> available{};
+    std::array<std::deque<std::vector<std::uint8_t>>,64> inputs, outputs;
+    std::array<bool,64> available{};
     ToolRowPortAccess access{
         this,
         [](void* host,int port,const void* data,std::size_t size) -> int32_t {

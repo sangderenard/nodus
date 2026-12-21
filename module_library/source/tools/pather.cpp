@@ -37,7 +37,7 @@ public:
         active_.reset(); reply_.reset(); shown_=false; dirty_=true;
         return true;
     }
-    int32_t row_port_count() const override { return 8; }
+    int32_t row_port_count() const override { return 10; }
     ToolRowPort row_port(int32_t p) const override {
         switch (p) {
         case 0:return {ToolPortKind::Argument,0.f,.15f,"walker",sizeof(Position)};
@@ -47,7 +47,9 @@ public:
         case 4:return {ToolPortKind::Return,1.f,.25f,"door signs",sizeof(Signs)};
         case 5:return {ToolPortKind::Argument,0.f,.85f,"journey request",sizeof(JourneyRequest)};
         case 6:return {ToolPortKind::Return,1.f,.85f,"journey plan",sizeof(std::uint64_t)};
-        default:return {ToolPortKind::Return,1.f,.90f,"decisions",sizeof(Decisions)};
+        case 7:return {ToolPortKind::Return,1.f,.90f,"decisions",sizeof(Decisions)};
+        case 8:return {ToolPortKind::Argument,0.f,.95f,"room decision query",sizeof(DecisionQuery)};
+        default:return {ToolPortKind::Return,1.f,.95f,"room decision answer",sizeof(DecisionAnswer)};
         }
     }
     void execute_stack(ToolStackContext& ctx) override {
@@ -57,6 +59,11 @@ public:
         size_t bytes{};
         for (Position at{};p.consume(p.host,0,&at,sizeof(at),&bytes);)
             if (bytes==sizeof(at)) dirty_|=routes_.observe(at);
+        DecisionQuery query{};
+        if (p.can_publish(p.host,9,1) && p.consume(p.host,8,&query,sizeof(query),&bytes) && bytes==sizeof(query)) {
+            const DecisionAnswer answer{query.ticket,routes_.decisions_at(query.room==-1?routes_.card.spawn:query.room)};
+            if (!p.publish(p.host,9,&answer,sizeof(answer))) throw std::runtime_error("Cannot publish room decisions");
+        }
         for (uint8_t show{};p.consume(p.host,1,&show,1,&bytes);)
             if (bytes==1 && shown_!=bool(show)) { shown_=show!=0; dirty_=true; }
         if (!journey_ && !journey_reply_) {

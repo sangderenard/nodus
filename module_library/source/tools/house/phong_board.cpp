@@ -504,7 +504,7 @@ private:
         if (images) image_next_ = !image_next_;
         if (!address) return;
         const auto job = address == a_.panorama ? phong_job_panorama : address == a_.slime ? phong_job_slime : address == a_.image ? phong_job_image : phong_job_frame;
-        const std::array<std::uint64_t,7> ticket{a_.card,address,1,++work_.generation,0,device_.device,
+        const std::array<std::uint64_t,7> ticket{a_.card,address,1,++work_.generation,0,a_.library_select?0:device_.device,
                                                  device_.program+job};
         const auto h = make_tensor(NODUS_DTYPE_U64,ticket.data(),ticket.size(),sizeof(std::uint64_t));
         if (!h) throw std::runtime_error("Cannot make a Phong work order");

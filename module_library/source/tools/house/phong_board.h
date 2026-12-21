@@ -30,6 +30,7 @@ struct PhongAddresses {
     std::vector<std::pair<std::uint64_t,std::string>> devices;
     std::uint64_t program{};
     std::uint64_t panorama{};
+    bool library_select{};  // this scene's placed library knows the program's compatible workers
 };
 // What the four Phong rows are set up with (magic 'HPHG', version 2): the library addresses, the graphics workers and the
 // digit glyph table. One definition: the rows save and read through it, and the house build lays them with it.
@@ -40,12 +41,12 @@ struct PhongSettings {
     std::uint32_t scene_inputs{};
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        if (!house::open_settings(w,house::magic("HPHG"),3)) return false;
+        if (!house::open_settings(w,house::magic("HPHG"),4)) return false;
         const auto& a=addresses;
         w(a.card)(a.frame)(a.image)(a.slime)(a.view)(a.screens)(a.budget)(a.state)(a.objects)(a.program);
         w(std::uint64_t(a.devices.size()));
         for (const auto& [worker,name] : a.devices) w(worker)(name);
-        w(glyphs)(scene_inputs)(a.panorama);
+        w(glyphs)(scene_inputs)(a.panorama)(std::uint32_t(a.library_select));
         return w.ok;
     }
     bool deserialize(InputArchive& in) {
@@ -54,7 +55,7 @@ struct PhongSettings {
         auto& a=s.addresses;
         std::uint64_t n{};
         std::uint32_t tag{},version{};
-        if (!r(tag)(version).ok || tag!=house::magic("HPHG") || version<1 || version>3) return false;
+        if (!r(tag)(version).ok || tag!=house::magic("HPHG") || version<1 || version>4) return false;
         r(a.card)(a.frame)(a.image)(a.slime)(a.view)(a.screens)(a.budget)(a.state)(a.objects)(a.program)(n);
         if (!r.ok || n > 256) return false;
         for (std::uint64_t i = 0; i < n; ++i) {
@@ -67,6 +68,7 @@ struct PhongSettings {
         r(s.glyphs);
         if (version>=2 && (!r(s.scene_inputs).ok || s.scene_inputs>6)) return false;
         if (version>=3 && !r(a.panorama).ok) return false;
+        if (version>=4) { std::uint32_t select{}; if (!r(select).ok || select>1) return false; a.library_select=select!=0; }
         if (!r.ok) return false;
         *this=std::move(s);
         return true;

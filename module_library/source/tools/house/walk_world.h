@@ -92,6 +92,8 @@ struct WalkCommand {
     WalkOperation operation;
     std::array<double, 4> parameters{};
 };
+struct WalkOrder { std::int64_t ticket{}; WalkCommand command{}; };
+struct WalkReceipt { std::int64_t ticket{}, result{}; };
 
 struct WalkActor {
     Vec position{};
@@ -168,6 +170,8 @@ struct WalkWorld : WalkState {
     void input(const char* name, double value);
     Vec heading() const;
     Vec eye() const;
+    Vec heading(const WalkActor& actor) const;
+    Vec eye(const WalkActor& actor) const;
     int apply(const WalkCommand& command);
     int apply(WalkActor& actor, const WalkCommand& command);
     // A control ray the other house machines did not handle, captured at the original press.

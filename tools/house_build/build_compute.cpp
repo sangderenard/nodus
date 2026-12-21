@@ -492,10 +492,14 @@ PhongSettings phong_settings(const Compute& c) {
     PhongSettings settings;
     settings.addresses = PhongAddresses{phong_card, phong_frame, phong_image, phong_slime, phong_view, phong_screens,
                                         512ull << 20, phong_state_base, phong_objects_base};
-    for (const auto& [worker, device] : c.workers) {
-        (void)worker;
-        settings.addresses.devices.emplace_back(std::uint64_t(device) + 1, std::string{});
+    // This house installs the live raster on its first graphics worker.
+    // A target is compatible only if the corresponding work row is actually placed.
+    for (const auto& [name, tool] : c.boards) {
+        if (tool != "nodus.volunteer.work") continue;
+        settings.addresses.devices.emplace_back(std::uint64_t(c.workers.at(name))+1,std::string{});
+        break;
     }
+    settings.addresses.library_select=true;
     settings.addresses.program = phong_program;
     settings.addresses.panorama = phong_panorama;
     settings.glyphs = c.glyphs;
@@ -503,6 +507,7 @@ PhongSettings phong_settings(const Compute& c) {
 }
 PhongRasterSettings raster_settings(HouseBuild& h, const Compute& c) {
     PhongRasterSettings settings;
+    settings.preview_panorama=h.has("map_video_lab_vcr");
     settings.phong = phong_settings(c);
     // The Studio shaders are files of the package, read when the row loads; the scene itself arrives on the row's ports
     // (phong_scene_files, below), the draw's inputs on its mirror port. The slime's material is the catalogue's
@@ -557,6 +562,23 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             spec.outputs = c.order_ports ? 0 : 1;
             gpu::TensorStateLibraryTool library;
             library.configure_worker_ports(active);
+            std::map<std::uint64_t,std::vector<std::uint64_t>> targets;
+            for (const auto& [worker,worker_tool] : c.boards) {
+                if (worker_tool=="nodus.volunteer.work") {
+                    const auto target=std::uint64_t(c.workers.at(worker))+1;
+                    if (spring) targets[spring_program].push_back(target);
+                    if (ray) targets[ray_bvh_program].push_back(target);
+                } else if (worker_tool=="nodus.volunteer.work.cpu" && spring) {
+                    targets[spring_program].push_back(gpu::TensorStateLibraryTool::kCpuTarget);
+                }
+            }
+            if (has_phong) {
+                const auto graphics=phong_settings(c).addresses.devices;
+                if (graphics.empty()) throw std::runtime_error("The Phong board has no installed graphics worker");
+                for (std::uint64_t job=0;job<phong_job_still;++job)
+                    targets.emplace(phong_program+job,std::vector<std::uint64_t>{graphics.front().first});
+            }
+            library.configure_program_targets(std::move(targets));
             // Its order ports (order_0 ..): every order waiting on one is taken each pass, before the stack.
             std::vector<std::string> orders;
             for (int i = 0; i < c.order_ports; ++i) orders.push_back("order_" + std::to_string(i));
@@ -1326,7 +1348,7 @@ void lay_video(HouseBuild& h, const Rack* rack) {
             for (const auto contact:{pin(tap_pin,0),pin(tap_pin,1),pin(tap_pin,4)})
                 if (!nodus_headless_set_port_empty(recorder,tap,contact,nodus::kPortEmptyAny))
                     throw std::runtime_error("Cannot set VCR DVI readiness");
-            for (int pin_index:{1,2,6,9,12})
+            for (int pin_index:{1,2,6,9,12,15})
                 if (!nodus_headless_set_port_empty(recorder,session,pin(session_pin,pin_index),nodus::kPortEmptyAny))
                     throw std::runtime_error("Cannot set remote decision readiness");
             if (!nodus_headless_set_port_empty(recorder,session,pin(session_pin,0),nodus::kPortEmptySkip) ||

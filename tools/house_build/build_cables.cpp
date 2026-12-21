@@ -254,7 +254,8 @@ void build_cables(HouseBuild& h) {
                  pair.find(":phong > ")!=std::string::npos || pair.find(":phong_studio > ")!=std::string::npos ||
                  (pair.find(":poses > ")!=std::string::npos && pair.find("phong-renderer")!=std::string::npos) ||
                  (pair.find(".render_timing.")!=std::string::npos && pair.find(":frame > ")!=std::string::npos) ||
-                 (pair.find(".walk_board.")!=std::string::npos && pair.find(":walker > ")!=std::string::npos))) {
+                 (pair.find(".walk_board.")!=std::string::npos && (pair.find(":walker > ")!=std::string::npos ||
+                    pair.find(":bake camera > ")!=std::string::npos)))) {
                 NodusCableContract settings{};
                 settings.fifo.type_id=-1;
                 settings.fifo.layout=2;
@@ -266,7 +267,7 @@ void build_cables(HouseBuild& h) {
                 settings.fifo.top_k=0;
                 // An accepted walker snapshot is also the first sample of
                 // a new journey, even if the actor is still at the landing.
-                if (pair.find(":walker > ")!=std::string::npos) settings.on_change=0;
+                if (pair.find(":walker > ")!=std::string::npos || pair.find(":bake camera > ")!=std::string::npos) settings.on_change=0;
                 if (nodus_cable_contract_format(&settings,formatted,sizeof(formatted))<=0)
                     throw std::runtime_error("Cannot format lossless video contract");
                 contract=formatted;

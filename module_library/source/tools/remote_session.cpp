@@ -1,14 +1,17 @@
 #include "house/vcr_capture.h"
+#include "house/walk_world.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 #include <filesystem>
 #include <fstream>
 #include <optional>
+#include <algorithm>
+#include <cmath>
 
 namespace studio::machines {
 // The remote decision machine sequences requests over FIFOs. It never calls
 // the graph scheduler, moves a player or reads pixels itself.
 class RemoteSession final : public ITool {
-    enum class State { idle, planning, starting, walking, stopping };
+    enum class State { idle, relocating, planning, starting, walking, stopping };
     State state_{State::idle};
     navigation::JourneyRequest request_{};
     navigation::JourneyResult result_{};
@@ -18,6 +21,8 @@ class RemoteSession final : public ITool {
     std::optional<VcrReceipt> progress_;
     VcrSettings archive_;
     std::uint64_t plan_{};
+    bool background_{};
+    std::optional<navigation::JourneyRequest> waiting_player_;
 public:
     const char* id_cstr() const noexcept override { return "remote_session"; }
     const char* name_cstr() const noexcept override { return "Remote Decision"; }
@@ -32,7 +37,7 @@ public:
         archive_=std::move(settings);
         return true;
     }
-    int32_t row_port_count() const override { return 14; }
+    int32_t row_port_count() const override { return 16; }
     ToolRowPort row_port(int32_t p) const override {
         switch (p) {
             case 0:return {ToolPortKind::Argument,0.f,.2f,"decision request",sizeof(navigation::JourneyRequest)};
@@ -48,7 +53,9 @@ public:
             case 10:return {ToolPortKind::Return,1.f,.95f,"recording progress",sizeof(VcrReceipt)};
             case 11:return {ToolPortKind::Argument,0.f,.98f,"backbone request",sizeof(navigation::JourneyRequest)};
             case 12:return {ToolPortKind::Argument,0.f,.97f,"journey plan in",sizeof(std::uint64_t)};
-            default:return {ToolPortKind::Return,1.f,.97f,"journey plan out",sizeof(std::uint64_t)};
+            case 13:return {ToolPortKind::Return,1.f,.97f,"journey plan out",sizeof(std::uint64_t)};
+            case 14:return {ToolPortKind::Return,1.f,.98f,"bake walk order",sizeof(WalkOrder)};
+            default:return {ToolPortKind::Argument,0.f,.98f,"bake walk receipt",sizeof(WalkReceipt)};
         }
     }
     void execute_stack(ToolStackContext& context) override {
@@ -65,6 +72,10 @@ public:
             if (!p.publish(p.host,pin,&value,sizeof(value)))
                 throw std::runtime_error("Remote decision output lost its reservation");
         };
+        if(background_ && state_!=State::idle && !waiting_player_) {
+            navigation::JourneyRequest next{};
+            if(take(0,next))waiting_player_=next;
+        }
         if (progress_ && p.connected && p.connected(p.host,10) && p.can_publish(p.host,10,1) &&
             p.publish(p.host,10,&*progress_,sizeof(*progress_))) progress_.reset();
         if (state_==State::walking) {
@@ -78,32 +89,74 @@ public:
         double clock{};
         if (take(6,clock) && state_==State::walking &&
             (frame_credit_ || frame_failed_) && p.can_publish(p.host,7,1)) {
-            send(7,navigation::JourneyTick{request_.ticket,navigation::recorded_frame_seconds,frame_failed_?1u:0u,0});
+            send(7,navigation::JourneyTick{request_.ticket,navigation::recorded_frame_seconds,
+                frame_failed_||(background_&&waiting_player_)?1u:0u,0});
             frame_credit_=false;
         }
         switch (state_) {
             case State::idle:
                 // An interactive request takes precedence at each take boundary.
                 // The background FIFO remains intact while a player is waiting.
-                if (p.can_publish(p.host,4,1) && (take(0,request_) || take(11,request_))) {
+                if (p.can_publish(p.host,4,1) && p.can_publish(p.host,5,1) &&
+                    (!p.connected || !p.connected(p.host,14) || p.can_publish(p.host,14,1))) {
+                    if(waiting_player_) {
+                        request_=*waiting_player_;waiting_player_.reset();background_=false;
+                    } else if(take(0,request_))background_=false;
+                    else if(take(11,request_))background_=true;
+                    else break;
                     finished_.reset();
                     progress_.reset();
                     panorama_pending_=false;
-                    send(4,request_);
-                    state_=State::planning;
+                    if (p.connected && p.connected(p.host,14)) {
+                        const auto move=departure_order();
+                        if (!move) {
+                            send(5,blocked_result());
+                            break;
+                        }
+                        send(14,*move);
+                        state_=State::relocating;
+                    } else {
+                        send(4,request_);
+                        state_=State::planning;
+                    }
                 }
                 break;
+            case State::relocating: {
+                WalkReceipt receipt{};
+                if (!p.can_publish(p.host,4,1) || !p.can_publish(p.host,5,1) || !take(15,receipt)) return;
+                if (receipt.ticket!=static_cast<std::int64_t>(request_.ticket)) return;
+                if (receipt.result!=0) {send(5,blocked_result());state_=State::idle;break;}
+                if(background_&&waiting_player_){send(5,blocked_result(navigation::JourneyAction::cancelled));state_=State::idle;break;}
+                send(4,request_);
+                state_=State::planning;
+                break;
+            }
             case State::planning: {
                 // The actual pather plan precedes the recording. A route search
                 // may take many graph ticks, none of which are movie frames.
-                if (!p.can_publish(p.host,3,1) || !take(12,plan_)) return;
+                if (!p.can_publish(p.host,3,1) || !p.can_publish(p.host,5,1) || !take(12,plan_)) return;
                 navigation::JourneyHeader header{};
                 if (!plan_ || nodus_tensor_read(plan_,0,&header,sizeof(header))!=sizeof(header) || header.ticket!=request_.ticket) {
                     if (plan_) nodus_tensor_destroy(plan_);
                     plan_=0;
                     throw std::runtime_error("Invalid remote journey plan");
                 }
-                send(3,VcrOrder{request_.ticket,0,VcrOperation::begin});
+                if (background_&&waiting_player_) {
+                    nodus_tensor_destroy(plan_);plan_=0;
+                    send(5,blocked_result(navigation::JourneyAction::cancelled));
+                    state_=State::idle;
+                    break;
+                }
+                if (header.action==navigation::JourneyAction::blocked || !header.count) {
+                    nodus_tensor_destroy(plan_);plan_=0;
+                    send(5,blocked_result());
+                    state_=State::idle;
+                    break;
+                }
+                VcrOrder begin{request_.ticket,0,VcrOperation::begin};
+                begin.camera.eye=header.departure_eye;
+                begin.camera.panoramic=1;
+                send(3,begin);
                 state_=State::starting;
                 break;
             }
@@ -128,8 +181,9 @@ public:
             }
             case State::walking:
                 if (p.can_publish(p.host,3,1) && p.can_publish(p.host,8,1) && take(2,result_) && result_.ticket==request_.ticket) {
+                    if(frame_failed_)result_.action=navigation::JourneyAction::blocked;
                     if (result_.status && result_.arrival_room>=0) {
-                        send(8,PanoramaRequest{result_.ticket,result_.eye,result_.arrival_room});
+                        send(8,PanoramaRequest{result_.ticket,result_.eye,result_.arrival_room,1024,512});
                         panorama_pending_=true;
                     }
                     send(3,VcrOrder{request_.ticket,0,VcrOperation::finish});
@@ -156,6 +210,23 @@ public:
         }
     }
 private:
+    RemoteDecisionResult blocked_result(navigation::JourneyAction action=navigation::JourneyAction::blocked) const {
+        return {{request_.ticket,request_.room,request_.portal,0,action},
+                {request_.ticket,0,0,0,VcrOperation::finish,0}};
+    }
+    std::optional<WalkOrder> departure_order() const {
+        WalkOrder order{static_cast<std::int64_t>(request_.ticket),{WalkOperation::reset}};
+        if (!request_.source_node) return order;
+        const auto path=std::filesystem::u8path(archive_.directory)/("take-"+std::to_string(request_.source_node))/"panorama.pose";
+        std::ifstream file(path,std::ios::binary);
+        RecordedPanoramaPose pose{};
+        if (!file.read(reinterpret_cast<char*>(&pose),sizeof(pose)) || file.peek()!=std::char_traits<char>::eof() ||
+            pose.magic!=house::magic("VCPP") || pose.version!=1 || pose.request.ticket!=request_.source_node ||
+            pose.request.room!=request_.room || !std::ranges::all_of(pose.request.eye,[](double coordinate){return std::isfinite(coordinate);})) return {};
+        const auto& eye=pose.request.eye;
+        order.command={WalkOperation::place,{eye[0],eye[1],eye[2],1.}};
+        return order;
+    }
     // Persist a completed recording's route receipt beside the original
     // VCR data. The ticket may be replayed idempotently across host restarts.
     // A different ticket needs an authoritative scene/actor state match;

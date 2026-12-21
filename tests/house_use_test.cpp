@@ -5,6 +5,7 @@
 #include "nodus_shell_contract.h"
 #include "house/freight_lift.h"
 #include "house/journey_follow.h"
+#include "house/walk_collide.h"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -255,6 +256,77 @@ void journey() {
     assert(!follower.tick(world,.02));
     assert(world.doors[0].target==90. && world.position==before);
 }
+
+void independent_gate_walkers() {
+    // The west/east rear gates have the same nominal leaf width and
+    // hinge travel. Both sides use the ordinary physical door interaction.
+    WalkWorld world;
+    world.position={12.,WalkActor::eye_height,8.};
+    const auto player=world.position;
+    world.poses.assign(3,identity);
+    for (int side:{-1,1}) {
+        Door gate{};
+        gate.name=side<0?"west_garden_gate":"east_garden_gate";
+        gate.threshold={double(side)*3.57,0.,-5.32};
+        gate.hinge=gate.threshold-Vec{.705,0.,0.};
+        gate.axis={0.,1.,0.};gate.pose=side<0?1:2;gate.width=1.41;gate.open=100.;
+        world.doors.push_back(gate);
+    }
+    for (int index=0;index<2;++index) {
+        auto& gate=world.doors[index];
+        WalkActor actor{};
+        actor.position=gate.threshold+Vec{0.,WalkActor::eye_height,index==0?1.6:-1.6};
+        navigation::JourneyHeader plan{};
+        plan.ticket=100+index;plan.action=navigation::JourneyAction::approach_portal;
+        plan.threshold=gate.threshold;
+        navigation::JourneyFollower follower;
+        follower.start(plan,{gate.threshold,gate.threshold+Vec{0.,0.,index==0?-1.:1.}});
+        const auto before=actor.position;
+        assert(!follower.tick(world,actor,.04));
+        assert(gate.target==gate.open && actor.position==before);
+        assert(world.position==player);
+        assert(world.move_doors(.04));
+        assert(gate.value>0. && world.poses[gate.pose]!=identity);
+        assert(world.position==player);
+    }
+}
+
+void independent_walker_channels() {
+    WalkCollideSettings config;
+    config.player=true;config.separate_bake=true;
+    config.eye={1.,WalkActor::eye_height,1.};config.target={2.,WalkActor::eye_height,1.};
+    config.world.poses={identity};config.world.minimum={-10.,-2.,-10.};config.world.maximum={10.,5.,10.};
+    config.places.push_back({"yard",{{{-10.,0.,-10.},{20.,0.,0.},{0.,0.,20.}}}});
+    config.actors={{"NN-1",{3.,WalkActor::eye_height,1.},0},{"NN-2",{4.,WalkActor::eye_height,1.},0}};
+    MemoryOutputArchive saved;assert(config.serialize(saved));
+    MemoryInputArchive source(saved.bytes);
+    WalkCollideTool tool;assert(tool.deserialize(source));
+    Ports pins;
+    const auto bake=tool.bake_pin(),actor=tool.actor_pin();
+    for(int pin:{7,bake+1,bake+2,bake+3,actor+1,actor+3,tool.actor_moves_pin()})pins.available[pin]=true;
+    ToolTableObject object{};
+    object.field=[](void*,const char*,std::uint64_t* count,const char** storage)->void*{*count=0;*storage=nullptr;return nullptr;};
+    pins.send(bake,WalkOrder{1,{WalkOperation::place,{5.,WalkActor::eye_height,2.,1.}}});
+    pins.send(actor,WalkOrder{2,{WalkOperation::look,{.25,0.}}});
+    pins.send(actor+2,WalkOrder{3,{WalkOperation::look,{-.25,0.}}});
+    for(int i=0;i<4;++i)pins.run(tool,&object);
+    assert(pins.take<WalkReceipt>(bake+1).ticket==1);
+    assert(pins.take<WalkReceipt>(actor+1).ticket==2);
+    assert(pins.take<WalkReceipt>(actor+3).ticket==3);
+    const auto first=pins.take<studio::machines::MapOrder>(tool.actor_moves_pin());
+    const auto second=pins.take<studio::machines::MapOrder>(tool.actor_moves_pin());
+    assert(std::string(first.identity.data())=="NN-1" && first.feet[0]==3.);
+    assert(std::string(second.identity.data())=="NN-2" && second.feet[0]==4.);
+    for(int pin:{7,bake+3}) {
+        while(!pins.outputs[pin].empty()) {
+            const auto tensor=pins.take<std::uint64_t>(pin);
+            std::array<double,6> pose{};
+            assert(nodus_tensor_read(tensor,0,pose.data(),sizeof(pose))==sizeof(pose));
+            assert(pose[0]==(pin==7?1.:5.));
+            nodus_tensor_destroy(tensor);
+        }
+    }
+}
 }
 
 int main() {
@@ -265,4 +337,6 @@ int main() {
     lift_contacts();
     doors();
     journey();
+    independent_gate_walkers();
+    independent_walker_channels();
 }

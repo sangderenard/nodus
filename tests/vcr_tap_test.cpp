@@ -57,5 +57,26 @@ int main() {
     assert(pins.take<VcrOrder>(3).operation==VcrOperation::finish);
     assert(pins.take<std::uint64_t>(2)==final);
     nodus_tensor_destroy(final);
+    // The live path carries older queued camera/frames before the exact
+    // departure boundary, without placing any of them in the new take.
+    const auto prior=frame(9), departure=frame(10);
+    VcrOrder begin{42,0,VcrOperation::begin};
+    begin.camera.panoramic=1;begin.camera.eye={10.,2.,3.};
+    pins.send(1,begin);
+    pins.send(0,prior);
+    pins.send(4,RecordedCameraPose{12,{4.,5.,6.},{1.,0.,0.},1,0});
+    pins.run(*tap);
+    assert(pins.outputs[3].empty());
+    assert(pins.take<std::uint64_t>(2)==prior);
+    nodus_tensor_destroy(prior);
+    pins.send(0,departure);
+    pins.send(4,RecordedCameraPose{13,begin.camera.eye,{1.,0.,0.},1,0});
+    pins.run(*tap);
+    assert(pins.take<VcrOrder>(3).operation==VcrOperation::begin);
+    order=pins.take<VcrOrder>(3);
+    assert(order.operation==VcrOperation::frame && order.camera.frame_order==13 && order.sequence==1);
+    nodus_tensor_destroy(order.pixels);
+    assert(pins.take<std::uint64_t>(2)==departure);
+    nodus_tensor_destroy(departure);
     tap->shutdown();
 }

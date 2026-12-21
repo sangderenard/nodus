@@ -33,8 +33,12 @@ export class PanoramaViewer {
     this.focal.addEventListener("input",()=>this.updateLens());
     this.eyeSwitch?.addEventListener("change",()=>this.draw());
     let pointer=null;
+    this.dragging=false;
+    this.lastManualLook=-Infinity;
     canvas.addEventListener("pointerdown",event=>{
       pointer={id:event.pointerId,x:event.clientX,y:event.clientY};
+      this.dragging=true;
+      this.lastManualLook=performance.now();
       canvas.setPointerCapture(event.pointerId);
     });
     canvas.addEventListener("pointermove",event=>{
@@ -42,11 +46,13 @@ export class PanoramaViewer {
       this.yaw-=(event.clientX-pointer.x)*.005;
       this.pitch=clamp(this.pitch+(event.clientY-pointer.y)*.005,-PI/2,PI/2);
       pointer.x=event.clientX;pointer.y=event.clientY;
+      this.lastManualLook=performance.now();
       this.draw();
     });
-    const release=()=>{pointer=null;};
+    const release=()=>{if(pointer)this.lastManualLook=performance.now();pointer=null;this.dragging=false;};
     canvas.addEventListener("pointerup",release);
     canvas.addEventListener("pointercancel",release);
+    canvas.addEventListener("lostpointercapture",release);
     new ResizeObserver(()=>this.updateLens()).observe(canvas);
   }
 
@@ -76,13 +82,27 @@ export class PanoramaViewer {
   }
   viewDirection(){return this.basis().f;}
 
+  followTravel(direction,seconds){
+    if(!direction||!Number.isFinite(seconds)||seconds<=0||this.dragging||performance.now()-this.lastManualLook<900)return;
+    const horizontal=Math.hypot(direction[0],direction[2]);
+    if(horizontal<1e-6)return;
+    const targetYaw=Math.atan2(-direction[0],direction[2]);
+    const turn=Math.atan2(Math.sin(targetYaw-this.yaw),Math.cos(targetYaw-this.yaw));
+    const dt=Math.min(seconds,.12),blend=1-Math.exp(-dt/2.4);
+    this.yaw+=clamp(turn*blend,-.48*dt,.48*dt);
+    const targetPitch=Math.atan2(direction[1],horizontal);
+    this.pitch=clamp(this.pitch+(targetPitch-this.pitch)*blend*.45,-PI/2,PI/2);
+  }
+
   async orient(direction,duration=450){
     if(!direction)return;
     const targetYaw=Math.atan2(-direction[0],direction[2]),targetPitch=Math.asin(clamp(direction[1],-1,1));
     const startYaw=this.yaw,startPitch=this.pitch;
     const difference=Math.atan2(Math.sin(targetYaw-startYaw),Math.cos(targetYaw-startYaw)),start=performance.now();
+    const lastManualLook=this.lastManualLook;
     await new Promise(resolve=>{
       const step=now=>{
+        if(this.dragging||this.lastManualLook!==lastManualLook){resolve();return;}
         const t=Math.min(1,(now-start)/duration),s=t*t*(3-2*t);
         this.yaw=startYaw+difference*s;this.pitch=startPitch+(targetPitch-startPitch)*s;this.draw();
         if(t<1)requestAnimationFrame(step);else resolve();
