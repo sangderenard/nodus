@@ -47,6 +47,33 @@ class TransportFixture:
 
 
 class RemoteTransportTest(unittest.TestCase):
+    def test_authenticated_browser_shader_products(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            shader = root / "studio.vert.glsl"
+            shader.write_bytes(b"#version 300 es\nvoid main() {}\n")
+            transport = TransportFixture({}, {})
+            transport.render_shaders = root
+            server = ThreadingHTTPServer(("127.0.0.1", 0), handler_for(transport, root, "fixture-token"))
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            connection = http.client.HTTPConnection("127.0.0.1", server.server_port)
+            try:
+                path = "/api/render/shaders/studio.vert.glsl"
+                connection.request("GET", path)
+                response = connection.getresponse()
+                self.assertEqual(response.status, 401)
+                response.read()
+                connection.request("GET", path, headers={"Authorization": "Bearer fixture-token"})
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.read(), shader.read_bytes())
+            finally:
+                connection.close()
+                server.shutdown()
+                server.server_close()
+                thread.join()
+
     def test_compass_door_order(self):
         with tempfile.TemporaryDirectory() as folder:
             source = Path(folder) / "map.txt"

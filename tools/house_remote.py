@@ -84,6 +84,7 @@ class GraphTransport:
         self.room_answers = {}
         self.failure = None
         self.report = False
+        self.render_shaders = (Path(map_path).parent if map_path else canvas.parent / "game") / "browser-shaders"
         self.portal_catalog = load_portal_catalog(map_path) if map_path else {}
         self._load_recordings(canvas.parent / "vcr")
         self._bind(library)
@@ -517,6 +518,20 @@ def handler_for(transport, recordings, token):
                 return self.wfile.write(body)
             if not self.allowed():
                 return
+            if match := re.fullmatch(r"/api/render/shaders/(studio\.(?:vert|frag)\.glsl(?:\.json)?)", self.path):
+                directory = getattr(transport, "render_shaders", None)
+                if directory is None:
+                    return self.json(404, {"error": "Shader product unavailable"})
+                filename = match[1]
+                try:
+                    body = (directory / filename).read_bytes()
+                except OSError:
+                    return self.json(404, {"error": "Shader product unavailable"})
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json" if filename.endswith(".json") else "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                return self.wfile.write(body)
             if match:=re.fullmatch(r"/api/room_decisions/(\d{1,16})",self.path):
                 with transport.lock:
                     answers=getattr(transport,"room_answers",{})
