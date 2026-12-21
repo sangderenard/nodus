@@ -59,6 +59,16 @@ struct HouseBuild {
     // among its compute boards, else "". The row on it is "phong_raster": every picture and record the machines own for the
     // draw is a cable to its ports.
     std::string raster_board() const;
+    bool pather_installed() const;
+    // The compiled traversal nodes own the contents. Resolve against the actual
+    // tree each time, including when the builder resumed from a checkpoint.
+    void bind_place(NodusHeadlessGraph*, int module, const std::string& identity);
+    std::string room_of(const std::string& placement) const;
+    NodusHeadlessGraph* place_parent(const std::string& placement) const;
+    void check_places() const;
+    std::string map_identity;
+    std::map<std::string, std::string> placement_rooms;
+    void read_places();
     std::filesystem::path packaged(const std::string& relative) const { return package / relative; }
     // Where a library built from a packaged folder lives: under the module library, never in the package. The package
     // is an install's, replaced by the next one; a saved house names its libraries' files, so they must outlast it.
@@ -126,7 +136,8 @@ std::string timing_law_prefix(const HouseBuild& h);
 // row, and the chips of a table with no power board. Reports only; each is fixed where it is laid.
 void report_non_chips(HouseBuild& h);
 std::string timed_class(const HouseBuild& h, const std::string& product, const std::string& class_text);
-void lay_timing_card(HouseBuild& h, NodusHeadlessGraph* canvas, int table, const std::string& product);
+void lay_timing_card(HouseBuild& h, NodusHeadlessGraph* canvas, int table, const std::string& product,
+                     const std::string& step_field = "dt", double crystal_hz = 0.);
 
 // The subsystems, each laying what its declarations name (build_<subsystem>.cpp). Called in this order by main.
 // What a stage leaves in memory for later stages (the canvas holds everything else), written with each checkpoint so a

@@ -8,6 +8,8 @@
 // holds them as its edges; each line is checked against the edge of its number, as the old boot did: the places it
 // joins must be the places the canvas joins, in that order.
 #include "house_build.h"
+#include "port_empty.h"
+#include "house/phong_board.h"
 
 #include <iomanip>
 #include <stdexcept>
@@ -17,6 +19,156 @@
 
 namespace house_build {
 namespace {
+
+// Finalize after all cables exist. Only a complete input sample advances
+// movement. Scene state, display credits and library replies can arrive alone.
+void interactive_tables(HouseBuild& h, NodusHeadlessGraph* g) {
+    for (int m=0;m<nodus_headless_get_module_count(g);++m) {
+        for (int r=0;r<nodus_headless_get_module_row_count(g,m);++r) {
+            if (auto* child=nodus_headless_row_canvas(g,m,r)) interactive_tables(h,child);
+            GP_CanvasModuleRowInfo info{};
+            char id[512]{};
+            if (!nodus_headless_get_module_row(g,m,r,&info,id,sizeof(id))) continue;
+            std::string tool(id);
+            if (const auto at=tool.find("_ver_");at!=std::string::npos) tool.resize(at);
+            const bool walk=tool=="walk_collide", controller=tool=="game_controller";
+            const bool phong=tool=="phong_resolve", camera=tool=="rack_camera";
+            const bool recording=h.has("map_video_lab_vcr") && h.has("map_video_matrix");
+            const bool render_gate=tool=="render_timing_card";
+            const bool recorder=tool=="vcr_tap" || tool=="vcr_capture";
+            const bool decision=tool=="remote_session";
+            if (recording && tool=="phong_raster") {
+                const int output=GP_CANVAS_ROW_PORT_CONTACT_BASE+r*GP_CANVAS_ROW_PORT_STRIDE;
+                if (!nodus_headless_set_port_empty(g,m,output,nodus::kPortEmptyWait))
+                    throw std::runtime_error("Cannot set raster DVI backpressure");
+                for (int e=0;e<nodus_headless_get_edge_count(g);++e) {
+                    GP_CanvasEdgeDesc edge{};
+                    int type{};
+                    if (!nodus_headless_get_edge(g,e,&edge,&type) || edge.a_module!=m || edge.a_contact_idx!=output) continue;
+                    NodusCableContract cable{};
+                    if (!nodus_headless_get_edge_contract(g,e,&cable)) throw std::runtime_error("Cannot read raster DVI contract");
+                    cable.fifo.slots=1; cable.fifo.top_k=0;
+                    if (!nodus_headless_set_edge_contract(g,e,&cable)) throw std::runtime_error("Cannot configure raster DVI FIFO");
+                }
+                continue;
+            }
+            if (!walk && !controller && !phong && !camera && tool!="rack_pose" && tool!="joystick_reader" &&
+                tool!="render_timing_card" && tool!="video_switch" && !recorder && !decision) continue;
+            const int first=GP_CANVAS_ROW_PORT_CONTACT_BASE+r*GP_CANVAS_ROW_PORT_STRIDE;
+            int triggers=0;
+            auto input=[&](int contact) {
+                if (contact<GP_CANVAS_ROW_PORT_CONTACT_BASE) return;
+                const int pin=contact-first;
+                bool wake=pin>=0 && pin<GP_CANVAS_ROW_PORT_STRIDE;
+                if (controller) wake=pin==1; // mouse follows keyboard in a dump, pad is optional
+                if (walk) {
+                    int32_t configured=nodus::kPortEmptyTable;
+                    nodus_headless_get_port_empty(g,m,contact,&configured,nullptr);
+                    // The remote decision clock and its plan are explicit
+                    // wake inputs. Interactive input remains a wake source.
+                    wake=pin==6 || configured==nodus::kPortEmptyAny;
+                }
+                if (camera) wake=pin==10 || pin==11 || pin==24 || pin==1 || (!recording && pin==13);
+                // A render card keeps an accepted order across its timing
+                // turns. Its next turn must not require another order.
+                if (recording && render_gate) wake=false;
+                // The existing capture row may be finishing its asynchronous
+                // encoder after consuming the last packet of a take.
+                if (recording && tool=="vcr_capture") wake=false;
+                if (recording && decision && pin==6) {
+                    if (!nodus_headless_set_port_empty(g,m,contact,nodus::kPortEmptyWait))
+                        throw std::runtime_error("Cannot require the decision clock");
+                    return;
+                }
+                if (phong) {
+                    const int stride=GP_CANVAS_ROW_PORT_STRIDE;
+                    wake=pin==3 || pin==4 || pin==8 || pin==9 || pin==studio::machines::phong_sent_pin ||
+                         pin==studio::machines::phong_ready_pin ||
+                         pin==studio::machines::phong_panorama_pin ||
+                         (pin>=studio::machines::phong_delivery_pin && pin<studio::machines::phong_delivery_pin+6) ||
+                         pin==-2*stride || pin==-2*stride+5 ||
+                         pin==stride+4 || pin==stride+1 || pin==stride;
+                }
+                if (wake) ++triggers;
+                if (!nodus_headless_set_port_empty(g,m,contact,wake?nodus::kPortEmptyAny:nodus::kPortEmptySkip))
+                    throw std::runtime_error("Cannot set Free input on "+tool);
+            };
+            for (int e=0;e<nodus_headless_get_edge_count(g);++e) {
+                GP_CanvasEdgeDesc edge{};
+                int type{};
+                if (!nodus_headless_get_edge(g,e,&edge,&type)) continue;
+                if (edge.b_module==m) {
+                    input(edge.b_contact_idx);
+                    // Display metadata describes a device, not a new view.
+                    // Repeated identical reports must not wake the camera.
+                    if (recording && camera && edge.b_contact_idx==first+10 &&
+                        !nodus_headless_set_edge_on_change(g,e,1))
+                        throw std::runtime_error("Cannot set display metadata on-change");
+                }
+                if (recording && recorder &&
+                    ((edge.a_module==m && edge.a_contact_idx==first+(tool=="vcr_tap"?3:1)) ||
+                     (edge.b_module==m && edge.b_contact_idx==first))) {
+                    NodusCableContract cable{};
+                    if (!nodus_headless_get_edge_contract(g,e,&cable))
+                        throw std::runtime_error("Cannot read VCR contract");
+                    cable.fifo.slots=1;
+                    cable.fifo.top_k=0;
+                    if (!nodus_headless_set_edge_contract(g,e,&cable))
+                        throw std::runtime_error("Cannot configure VCR FIFO");
+                }
+                if (recording && decision && edge.b_module==m && edge.b_contact_idx==first+6) {
+                    NodusCableContract cable{};
+                    if (!nodus_headless_get_edge_contract(g,e,&cable)) throw std::runtime_error("Cannot read decision clock contract");
+                    cable.fifo.slots=1; cable.fifo.top_k=0;
+                    cable.empty=nodus::kPortEmptyWait;
+                    if (!nodus_headless_set_edge_contract(g,e,&cable)) throw std::runtime_error("Cannot configure decision clock FIFO");
+                }
+                if (recording && phong && edge.b_module==m &&
+                    (edge.b_contact_idx==first+studio::machines::phong_sent_pin ||
+                     edge.b_contact_idx==first+studio::machines::phong_ready_pin)) {
+                    NodusCableContract cable{};
+                    if (!nodus_headless_get_edge_contract(g,e,&cable)) throw std::runtime_error("Cannot read video receipt contract");
+                    cable.fifo.slots=4; cable.fifo.top_k=0;
+                    if (!nodus_headless_set_edge_contract(g,e,&cable)) throw std::runtime_error("Cannot configure video receipt FIFO");
+                }
+            }
+            for (int w=0;w<nodus_headless_wire_count(h.top);++w) {
+                NodusHeadlessGraph *a=nullptr,*z=nullptr;
+                int am,ac,zm,zc;
+                if (nodus_headless_wire_ends(h.top,w,&a,&am,&ac,&z,&zm,&zc) && z==g && zm==m) input(zc);
+                if (recording && decision && a==g && am==m && ac==first+7) {
+                    NodusCableContract cable{};
+                    if (!nodus_headless_get_wire_contract(h.top,w,&cable)) throw std::runtime_error("Cannot read journey tick contract");
+                    cable.fifo.slots=1; cable.fifo.top_k=0;
+                    if (!nodus_headless_set_wire_contract(h.top,w,&cable)) throw std::runtime_error("Cannot configure journey tick FIFO");
+                }
+                if (recording && phong && z==g && zm==m &&
+                    (zc==first+studio::machines::phong_sent_pin || zc==first+studio::machines::phong_ready_pin)) {
+                    NodusCableContract cable{};
+                    if (!nodus_headless_get_wire_contract(h.top,w,&cable)) throw std::runtime_error("Cannot read video receipt contract");
+                    cable.fifo.slots=4; cable.fifo.top_k=0;
+                    if (!nodus_headless_set_wire_contract(h.top,w,&cable)) throw std::runtime_error("Cannot configure video receipt FIFO");
+                }
+            }
+            if (recording && (camera || walk || render_gate || recorder || decision)) {
+                // Require room on the existing lossless returns before
+                // scheduling another production turn.
+                const auto output=[&](int pin) {
+                    if (!nodus_headless_set_port_empty(g,m,first+pin,nodus::kPortEmptyWait))
+                        throw std::runtime_error("Cannot set lossless return on "+tool);
+                };
+                if (camera) output(18);
+                if (walk) output(7);
+                if (render_gate) output(1);
+                if (tool=="vcr_tap") { output(2); output(3); }
+                if (tool=="vcr_capture") { output(1); output(3); }
+                if (decision) { output(3); output(4); output(5); output(7); output(8); output(13); }
+            }
+            if (!decision && (triggers || (recording && render_gate)) && !nodus_headless_set_module_exec_mode(g,m,3))
+                throw std::runtime_error("Cannot run "+tool+" Free");
+        }
+    }
+}
 
 void check_crossings(HouseBuild& h) {
     if (!h.has("map_edge")) return;
@@ -48,6 +200,11 @@ void check_crossings(HouseBuild& h) {
         int type = 0;
         if (!nodus_headless_get_edge(canvas, index, &edge, &type) || edge.a_module != place(from) || edge.b_module != place(to))
             throw std::runtime_error("Compiler-emitted traversal differs from " + name);
+        // A crossing carries a visit, not the clock of the room it enters.
+        // No visit must still let the room's canvas row forward its tick.
+        // A cycle of unoccupied passages otherwise sleeps the entire wing.
+        if (!nodus_headless_set_port_empty(canvas,edge.b_module,edge.b_contact_idx,nodus::kPortEmptySkip))
+            throw std::runtime_error("Cannot set empty crossing input " + name);
         ++index;
     }
     // The crossings are the edges from place to place; the map machine's own tables (its chip, its wires) add edges of
@@ -68,6 +225,7 @@ void check_crossings(HouseBuild& h) {
 
 void build_cables(HouseBuild& h) {
     check_crossings(h);
+    h.check_places();
     // The House Clock is not laid by this build (build_timing.cpp): a cable with an end on its board waits for it, and is
     // listed, not laid.
     std::string clock;
@@ -88,11 +246,57 @@ void build_cables(HouseBuild& h) {
             continue;
         }
         try {
+            if (h.has("map_video_lab_vcr") && h.has("map_video_matrix") &&
+                (name=="camera_view" || name=="camera_plan" || name=="camera_backup" ||
+                 name=="walk_override" || name=="camera_groups" || name=="shadow_views" ||
+                 name=="shadow_masks" || name=="emissive_importance" || name=="phong_importance" ||
+                 pair.find(":frame_orders > ")!=std::string::npos ||
+                 pair.find(":phong > ")!=std::string::npos || pair.find(":phong_studio > ")!=std::string::npos ||
+                 (pair.find(":poses > ")!=std::string::npos && pair.find("phong-renderer")!=std::string::npos) ||
+                 (pair.find(".render_timing.")!=std::string::npos && pair.find(":frame > ")!=std::string::npos) ||
+                 (pair.find(".walk_board.")!=std::string::npos && pair.find(":walker > ")!=std::string::npos))) {
+                NodusCableContract settings{};
+                settings.fifo.type_id=-1;
+                settings.fifo.layout=2;
+                settings.plugged=1;
+                char error[256]{}, formatted[512]{};
+                if (!nodus_cable_contract_parse(contract.c_str(),&settings,error,sizeof(error)))
+                    throw std::runtime_error(error);
+                settings.fifo.slots=1;
+                settings.fifo.top_k=0;
+                // An accepted walker snapshot is also the first sample of
+                // a new journey, even if the actor is still at the landing.
+                if (pair.find(":walker > ")!=std::string::npos) settings.on_change=0;
+                if (nodus_cable_contract_format(&settings,formatted,sizeof(formatted))<=0)
+                    throw std::runtime_error("Cannot format lossless video contract");
+                contract=formatted;
+            }
+            std::fprintf(stderr,"[declared cable] %s\n",pair.c_str());
             h.cable(pair, contract);
         } catch (const std::exception& e) {
             refused.push_back(e.what());
         }
     }
+    // Laying a cable without an explicit empty setting installs the table default,
+    // even when its port was configured before the cable was laid. Finalize the
+    // Free Geometry Filter after both the scene's fibers and the mesh fan exist.
+    for (auto& rack : h.lines_of("map_view_rack")) {
+        std::string camera, filter;
+        if (!(rack >> std::quoted(camera) >> std::quoted(filter)) || filter.empty()) continue;
+        NodusHeadlessGraph* graph=nullptr;
+        const int table=nodus_headless_find_place(h.top,("@"+filter).c_str(),&graph);
+        int32_t mode=-1;
+        if (table<0 || !graph || !nodus_headless_get_module_exec_mode(graph,table,&mode) || mode!=3) continue;
+        for (int i=0;i<nodus_headless_wire_count(h.top);++i) {
+            NodusHeadlessGraph *a=nullptr,*b=nullptr;
+            int32_t am=-1,ac=-1,bm=-1,bc=-1,setting=-1;
+            if (!nodus_headless_wire_ends(h.top,i,&a,&am,&ac,&b,&bm,&bc) || b!=graph || bm!=table) continue;
+            if (!nodus_headless_get_port_empty(graph,table,bc,&setting,nullptr) ||
+                (setting==nodus::kPortEmptyTable && !nodus_headless_set_port_empty(graph,table,bc,nodus::kPortEmptyAny)))
+                throw std::runtime_error("Cannot finalize the Geometry Filter input contract");
+        }
+    }
+    interactive_tables(h,h.top);
     if (!refused.empty()) {
         std::string all = std::to_string(refused.size()) + " declared cables refused:";
         for (const auto& r : refused) all += "\n  " + r;

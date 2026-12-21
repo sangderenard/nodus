@@ -25,6 +25,7 @@
 // stage cards, the pond structure cards); the sockets are laid by another subsystem after this one, so main (or
 // build_cables) calls it once everything stands.
 #include "house_build.h"
+#include "port_empty.h"
 
 #include "cpu_fabric_dispatch_tool.h"
 #include "machine_table.h"
@@ -34,6 +35,8 @@
 #include "house/heavens_atmosphere.h"
 #include "house/heavens_clouds.h"
 #include "house/heavens_ephemeris.h"
+#include "house/luminaire_io.h"
+#include "house/house_power_core.h"
 #include "house/pond_fountain.h"
 #include "house/pond_ground.h"
 #include "house/signal_relays.h"
@@ -305,6 +308,94 @@ void lay_heavens(HouseBuild& h) {
     // the house power and the heading to the weather vane are cables to machines laid elsewhere.
 }
 
+void lay_luminaires(HouseBuild& h) {
+    if (!h.has("map_sodium_luminaire")) return;
+    ClassText fields{"SodiumLuminaire"};
+    fields.add("dt"); fields.add("lamp_dt"); fields.add("luminaire_due");
+    const auto column_name=[](const std::string& name) -> std::string {
+        if (name=="dt") return "lamp_dt";
+        if (name=="powered") return "lamp_powered";
+        return name;
+    };
+    std::vector<CpuLawSettings> laws;
+    for (auto& line:h.lines_of("map_sodium_law")) {
+        std::string stage,dll,entry;
+        std::size_t inputs{},outputs{};
+        line>>std::quoted(stage)>>std::quoted(dll)>>std::quoted(entry)>>inputs;
+        CpuLawSettings law;
+        law.id="nodus.house.luminaire."+stage;
+        law.dll=h.packaged(dll).string(); law.entry=entry; law.batch=1; law.steps=1;
+        law.layout={};
+        law.layout.kind=CpuLawLayout::Kind::Law;
+        for (std::size_t i=0;i<inputs;++i) {
+            std::string name;
+            line>>std::quoted(name);
+            law.layout.inputs.push_back(std::uint32_t(i));
+            law.columns.push_back(column_name(name));
+            fields.add(law.columns.back());
+        }
+        line>>outputs;
+        for (std::size_t i=0;i<outputs;++i) {
+            std::string name;
+            line>>std::quoted(name);
+            const auto index=std::uint32_t(inputs+i);
+            law.layout.outputs.push_back(index);
+            law.columns.push_back(column_name(name));
+            fields.add(law.columns.back());
+            if (name.ends_with("_next")) {
+                const auto state=name.substr(0,name.size()-5);
+                const auto it=std::ranges::find(law.columns,state);
+                if (it==law.columns.end()) throw std::runtime_error("Unbound luminaire state "+state);
+                law.layout.state.emplace_back(index,std::uint32_t(it-law.columns.begin()));
+            }
+        }
+        if (!line || !inputs || !outputs) throw std::runtime_error("Invalid sodium luminaire law");
+        laws.push_back(std::move(law));
+    }
+    if (laws.empty()) throw std::runtime_error("The sodium fixtures have no compiled law");
+    std::string light;
+    for (auto& line:h.lines_of("map_compute_board")) {
+        std::string name,tool;
+        if (line>>std::quoted(name)>>std::quoted(tool) && tool=="nodus.studio.light") light=name;
+    }
+    if (light.empty()) throw std::runtime_error("The luminaires need the Light machine");
+    for (auto& line:h.lines_of("map_sodium_luminaire")) {
+        LuminaireSettings settings;
+        std::string branch,room;
+        double x{},y{},z{};
+        line>>std::quoted(settings.group)>>std::quoted(settings.profile)>>std::quoted(branch)>>std::quoted(room)>>x>>y>>z;
+        if (!line || room.empty()) throw std::runtime_error("Invalid sodium fixture");
+        for (auto& param:h.lines_of("map_sodium_parameter")) {
+            std::string group,name; double value{};
+            param>>std::quoted(group)>>std::quoted(name)>>value;
+            if (group==settings.group) {
+                settings.parameters.emplace_back(name,value);
+                fields.add(column_name(name));
+            }
+        }
+        h.placement_rooms[settings.group]=room;
+        auto* fixture=h.machine(h.house,settings.group);
+        const auto name=settings.group+".main";
+        const auto t=machine_table(h,fixture,name,fields);
+        const auto in=h.row(fixture,t,"luminaire_in",saved(settings));
+        h.flow(fixture,t,"flow_if","luminaire_due");
+        for (const auto& law:laws) h.row(fixture,t,"cpu_fabric_dispatch",saved(law));
+        h.flow(fixture,t,"flow_end");
+        const auto out=h.row(fixture,t,"luminaire_out",saved(settings));
+        const auto sink="@"+name+".luminaire_in:";
+        const std::string latest=" slots 2 keep 2 empty skip";
+        h.cable("@House power.*:"+HousePowerDelivery::port_for(settings.group)+" > "+sink+"0","bytes 8"+latest);
+        const auto sky=heavens.clouds>=0?"@Heavens clouds.heavens_clouds_in:4":"@Heavens atmosphere.heavens_atmosphere_out:0";
+        h.cable(std::string(sky)+" > "+sink+"1","bytes "+std::to_string(sizeof(SkyState))+latest);
+        h.cable("@Heavens atmosphere.heavens_atmosphere_out:1 > "+sink+"2","bytes "+std::to_string(sizeof(SkyTexture))+latest);
+        if (heavens.clouds>=0)
+            h.cable("@Heavens clouds.heavens_clouds_out:1 > "+sink+"3","bytes "+std::to_string(sizeof(CloudTexture))+latest);
+        h.cable("@"+name+".luminaire_out:0 > @"+light+".light_in:11",
+                "bytes 8 slots 4 type abstract-tensor dtype 16 empty skip");
+        (void)in; (void)out;
+    }
+}
+
 void lay_irrigation(HouseBuild& h) {
     if (!h.has("irrigation_controls")) return;
     IrrigationModel model;
@@ -569,17 +660,20 @@ void lay_terrain_fibers(HouseBuild& h) {
         if (!fiber.receiver.empty()) throw std::runtime_error("Duplicate terrain receiver " + service);
         fiber = {board, slots};
     }
-    auto* canvas = h.machine(h.house, "Terrain Geometry fibers");
-    if (!nodus_headless_set_scheduler_mode(canvas, 1)) throw std::runtime_error("Cannot schedule the terrain fibers");
+    auto* canvas = h.place_parent(publisher);
     constexpr std::size_t bytes = sizeof(studio::TerrainGeometry);
     // A fiber table is the fiber's relay for a board, not the board itself (the Geometry Filter's own table holds that
     // identity): it is named <board>/terrain_fiber.
     const auto relay = [](const std::string& board) { return board + "/terrain_fiber"; };
     const auto board = [&](const std::string& name, bool receiver, bool forward) {
+        auto* canvas=receiver?h.place_parent(name):h.place_parent(publisher);
         const auto t = h.table(canvas, relay(name));
         h.table_class(canvas, t, ClassText{"TerrainFiber"}.text());
         h.power_board(canvas, t, always_on(), {});
         const auto r = h.row(canvas, t, "terrain_relay", saved(TerrainRelaySettings{std::uint32_t(bytes), receiver, forward}));
+        // Stateless latest-only relays have no timer or outstanding response to service.
+        if (!nodus_headless_set_port_empty(canvas, t, port(r, 0), nodus::kPortEmptyWait))
+            throw std::runtime_error("Cannot set the terrain fiber's input contract");
         return std::pair{t, r};
     };
     const auto [sender, source] = board(publisher, false, false);
@@ -587,10 +681,14 @@ void lay_terrain_fibers(HouseBuild& h) {
         if (fibers[i].receiver.empty()) continue;
         const auto& fiber = fibers[i];
         const auto [receiver, row] = board(fiber.receiver, true, i != std::size_t(studio::TerrainReceiver::irrigation));
-        edge(canvas, sender, port(source, int(i) + 1), receiver, port(row, 0), bytes, fiber.slots, true,
-             "the terrain fiber to " + fiber.receiver);
+        auto* end=h.place_parent(fiber.receiver);
+        const NodusHeadlessFifoConfig fifo{int32_t(bytes),fiber.slots,fiber.slots,-1,2,0,0};
+        char why[512]{};
+        if (nodus_headless_connect_across(canvas,sender,port(source,int(i)+1),end,receiver,port(row,0),
+                                           fiber.receiver.c_str(),&fifo,why,sizeof(why))<0)
+            throw std::runtime_error("Cannot connect terrain fiber: "+std::string(why));
         // Each delivery is reported to the shell's view of the ground on its own port.
-        boundary_out(canvas, "terrain_report_" + std::to_string(i), receiver, port(row, 2), bytes, fiber.slots, true);
+        boundary_out(end, "terrain_report_" + std::to_string(i), receiver, port(row, 2), bytes, fiber.slots, true);
     }
     // The ground's geometry to the publisher, and the pond and soil receivers' deliveries back to the ground.
     if (ground_table >= 0) {
@@ -609,6 +707,7 @@ void lay_terrain_fibers(HouseBuild& h) {
 
 void build_outdoors(HouseBuild& h) {
     lay_heavens(h);
+    lay_luminaires(h);
     lay_irrigation(h);
     lay_pond(h);
     lay_ground(h);
@@ -639,7 +738,7 @@ void build_outdoors_cards(HouseBuild& h) {
     {
         const std::string raster_board = h.raster_board();
         if (!raster_board.empty()) {
-            const std::string frames = "bytes 8 slots 2 type abstract-tensor dtype 16";
+            const std::string frames = "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip";
             const std::string raster = "@" + raster_board + ".phong_raster:";
             if (heavens.atmosphere >= 0) {
                 h.cable("@Heavens atmosphere.heavens_atmosphere_out:3 > " + raster + "13", frames);

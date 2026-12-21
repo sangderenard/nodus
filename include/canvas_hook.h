@@ -15,6 +15,7 @@
 //   u32 magic, u32 version, u32 op, u32 text_bytes, u64 tag, i32 module, i32 row, i32 a, i32 b, u32 data_bytes,
 //   u32 reserved, then text_bytes of text, then data_bytes of data.
 // Result "NHR1": u32 magic, u32 op, u64 tag, i32 status (1 done, 0 refused), i32 value.
+// TimingSnapshot (canvas_timing_snapshot.h) appends a versioned copy of timing counters and topology after NHR1.
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -42,9 +43,16 @@ enum class Op : uint32_t {
     // real settings").
     SetSkipCount = 8,     // module, a = the ticks the table skips between runs (0 = every tick). value = 1.
     SetPaused = 9,        // module, a = 1 paused (the table does no work), 0 running. value = 1.
+    TimingSnapshot = 10, // this canvas and its descendants; a = 1 enables timing measurement, 0 only observes.
+                         // No table is parked or changed. The result's value is the number of copied table records.
+    // Root hook. Each text line contains a quoted table place identifying
+    // the owning canvas ("" for root), edge/wire index, wire flag, keep,
+    // input empty setting, source execution mode, target execution mode.
+    // Wire indices refer to the root's wire table. No binary data.
+    SetPathPolicy = 11,
 };
-// In every request, module -1 is the table whose edge carried the request to the hook port: a row asks about its own
-// table without knowing its index.
+// In table requests, module -1 is the table whose edge carried the request to the hook port: a row asks about its own
+// table without knowing its index. A TimingSnapshot request is independent of this field.
 
 struct RequestHead {
     uint32_t magic = kRequestMagic;

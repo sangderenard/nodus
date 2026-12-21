@@ -15,12 +15,14 @@
 // sheet_metal_parts.brake_wear_law: the stock's plastic moment on the nose bar, Archard wear of the nose, Gardiner
 // springback of the larger nose radius), so the unit of wear is a metre of nose radius. The record carries the brake's stroke number (house-wide, from 1), the tool's name,
 // the tool's own stroke number, its wear after the stroke, the commanded and delivered bend, and the time.
-// Saved state: the settings (magic 'BWER', version 1) carry the stroke counter and each tool's strokes and wear, so a saved
-// canvas brings the brake back as worn as it was.
+// A radius too small for the sheet's ductility may cut it through. The bend record carries the probability and result.
+// Pins 2 and 3 on a certified brake request the stock heat and receive its mill certificate.
+// BWER v3 adds the stock lot and station. V4 keeps unfinished strokes and blocked records.
 #include "board_timing_card.h"
 #include "row_settings.h"
 
 #include <cstdint>
+#include <cstddef>
 #include <string>
 #include <vector>
 
@@ -34,8 +36,15 @@ struct BendRecord {
     double wear{};                  // the tool's wear after this stroke
     double commanded_deg{}, delivered_deg{};
     double made{};                  // the time of the stroke (the table's clock, else the last reading)
+    double crack_probability{};
+    std::uint64_t cracked{};         // a through crack: the blank was cut at this bend
+    std::uint64_t station{};         // one-based bend in the developed pattern, 0 when unspecified
+    double inside_radius{}, thickness{}, elongation{}; // at contact, metres and engineering strain
 };
+inline constexpr std::size_t legacy_bend_record_size = offsetof(BendRecord, crack_probability);
+inline constexpr std::size_t v2_bend_record_size = offsetof(BendRecord, station);
 struct BrakeTool { std::string name; std::uint64_t strokes{}; double wear{}; };
+struct BrakeBend { double x{}, y{}, radius{}; };
 struct BrakeWearSettings {
     std::string pos_field = "pos", tool_field = "tool";
     std::uint32_t fold_lane{4};
@@ -44,12 +53,23 @@ struct BrakeWearSettings {
     double shortfall_deg_per_wear{50.};
     std::uint64_t strokes{};                    // the brake's strokes so far
     std::vector<BrakeTool> tools{{"press-die-1", 0, 0.}};
+    double thickness{}, nose_radius{}, elongation{}, elongation_spread{};
+    std::vector<BrakeBend> bends;
+    std::string lot;
+    std::uint32_t version{4};
+    std::vector<BendRecord> pending;
+    std::uint8_t in_stroke{}, have_written{};
+    std::uint64_t tool{}, station{};
+    double peak{}, shortfall{}, raw{}, written{}, radius{}, clock{};
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        if (!house::open_settings(w, house::magic("BWER"), 1) ||
+        if (!house::open_settings(w, house::magic("BWER"), version) ||
             !w(pos_field)(tool_field)(fold_lane)(rise)(wear_per_stroke)(shortfall_deg_per_wear)(strokes)(std::uint64_t(tools.size())).ok)
             return false;
         for (const auto& t : tools) w(t.name)(t.strokes)(t.wear);
+        if (version >= 2) w(thickness)(nose_radius)(elongation)(elongation_spread)(bends);
+        if (version >= 3) w(lot);
+        if (version >= 4) w(pending)(in_stroke)(have_written)(tool)(station)(peak)(shortfall)(raw)(written)(radius)(clock);
         return w.ok;
     }
 };

@@ -1,0 +1,664 @@
+"""REST transport for the Nodus remote-decision and VCR canvas ports.
+
+The native graph owns its clock, navigation and recording. This host only
+relays device metadata, requests, results and recorded bytes.
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes as C
+import functools
+import gzip
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from nodus_headless_bridge import NodusHeadlessGraph
+from nodus_graph.native import _TensorDesc
+from portal_catalog import load_portal_catalog
+
+
+REQUEST = struct.Struct("<QiiQ")
+RESULT = struct.Struct("<QiiIiQQIIII")
+WALK_ORDER = struct.Struct("<qq4d")
+WALK_RECEIPT = struct.Struct("<qq")
+VCR_RECEIPT = struct.Struct("<QQIIII")
+PLAYBACK_PRESENTED = struct.Struct("<QQ3d64s")
+PLAYBACK_TRIGGER = struct.Struct("<QQ3d64s32s")
+DECISION = struct.Struct("<iiI44s")
+PAGE_SIZE = 52 + 32 * DECISION.size
+
+
+def name(raw):
+    return raw.split(b"\0", 1)[0].decode("utf-8", errors="replace")
+
+
+def decode_page(raw):
+    room, count, label = struct.unpack_from("<ii44s", raw)
+    if not 0 <= count <= 32:
+        raise ValueError("Invalid decision page")
+    exits = []
+    for index in range(count):
+        portal, destination, available, label_bytes = DECISION.unpack_from(raw, 52 + index * DECISION.size)
+        exits.append(dict(portal=portal, destination=destination, available=bool(available), name=name(label_bytes)))
+    return dict(room=room, name=name(label), exits=exits)
+
+
+def decode_result(raw):
+    ticket, room, portal, reached, action, record_ticket, frames, width, height, operation, status = RESULT.unpack(raw)
+    if ticket != record_ticket:
+        raise ValueError("Mismatched recording ticket")
+    return dict(ticket=ticket, room=room, portal=portal, reached=bool(reached), action=action,
+                recording=bool(status), frames=frames, width=width, height=height,
+                video=f"/api/video/{ticket}" if status and frames else None,
+                frame_url=f"/api/frames/{ticket}/" if status and frames else None)
+
+
+class GraphTransport:
+    def __init__(self, canvas, library, map_path=None):
+        self.graph = NodusHeadlessGraph(str(library))
+        self.lib = self.graph.lib
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+        self.page = None
+        self.display = None
+        self.display_sequence = 0
+        self.results = {}
+        self.requests = {}
+        self.respawns = {}
+        self.relocations = {}
+        self.current_node = 0
+        self.recording_progress = {}
+        self.failure = None
+        self.report = False
+        self.portal_catalog = load_portal_catalog(map_path) if map_path else {}
+        self._load_recordings(canvas.parent / "vcr")
+        self._bind(library)
+        if (report_path:=os.environ.get("HOUSE_RUN_GRAPH")) and (run_id:=os.environ.get("HOUSE_RUN_ID")):
+            self.report=bool(self.lib.nodus_headless_graph_report_begin(
+                self.graph._handle,os.fsencode(report_path),run_id.encode(),
+                os.environ.get("HOUSE_RUN_LABEL","Remote game").encode()))
+        if not self.graph.load_file(str(canvas)):
+            raise RuntimeError(f"Cannot load {canvas}")
+        required = ("remote_decision", "remote_result", "journey_decisions", "shell.input",
+                    "shell.display", "shell.display_info", "shell.clock", "shell.gpu", "walk_order", "walk_receipt")
+        self.ports = self._find_ports((*required,"recording_progress","playback_presented","playback_trigger","backbone_decision"))
+        missing = set(required) - self.ports.keys()
+        if missing:
+            raise RuntimeError(f"Canvas lacks ports {sorted(missing)}")
+
+    def _load_recordings(self, directory):
+        # The graph writes the durable receipt after finalizing its VCR
+        # stream. Repeating that exact ticket is retrieval, not a new walk.
+        for manifest in directory.glob("take-*/decision.json"):
+            try:
+                result = json.loads(manifest.read_text())
+                ticket = int(result["ticket"])
+                if manifest.parent.name != f"take-{ticket}" or ticket <= 0 or not result["recording"]:
+                    continue
+                size = result["width"] * result["height"] * 4 * result["frames"]
+                if size <= 0:
+                    continue
+                if result.get("codec") == "ffv1":
+                    if (manifest.parent / "frames.mkv").stat().st_size <= 0:
+                        continue
+                elif (manifest.parent / "frames.rgba").stat().st_size != size:
+                    continue
+                result["video"] = f"/api/video/{ticket}"
+                result["frame_url"] = f"/api/frames/{ticket}/"
+                request = (result["request_room"], result["request_portal"])
+                self.results[ticket] = result
+                self.requests[ticket] = request
+            except (OSError, ValueError, TypeError, KeyError):
+                continue
+
+    def _bind(self, library):
+        ptr, i32 = C.c_void_p, C.c_int32
+        for key, args, result in (
+            ("nodus_headless_canvas_port_count", [ptr], i32),
+            ("nodus_headless_canvas_port_at", [ptr, i32, ptr, i32, ptr, ptr, ptr], i32),
+            ("nodus_headless_get_module_count", [ptr], i32),
+            ("nodus_headless_get_module_row_count", [ptr, i32], i32),
+            ("nodus_headless_row_canvas", [ptr, i32, i32], ptr),
+            ("nodus_headless_canvas_port_publish", [ptr, C.c_char_p, ptr, C.c_size_t], i32),
+            ("nodus_headless_canvas_port_consume", [ptr, C.c_char_p, ptr, C.c_size_t, C.POINTER(C.c_size_t)], i32),
+            ("nodus_headless_run_start", [ptr, C.c_double], i32),
+            ("nodus_headless_run_stop", [ptr], i32),
+            ("nodus_headless_graph_report_begin",[ptr,C.c_char_p,C.c_char_p,C.c_char_p],i32),
+            ("nodus_headless_graph_report_finish",[ptr,i32],i32),
+        ):
+            fn = getattr(self.lib, key)
+            fn.argtypes, fn.restype = args, result
+        self.tensor = C.CDLL(str(library.parent / ("nodus_tensor_core.dll" if os.name == "nt" else "libnodus_tensor_core.so")))
+        self.tensor.nodus_tensor_destroy.argtypes = [C.c_uint64]
+        self.tensor.nodus_tensor_destroy.restype = None
+        self.tensor.nodus_tensor_describe.argtypes = [C.c_uint64, C.POINTER(_TensorDesc)]
+        self.tensor.nodus_tensor_describe.restype = C.c_int32
+        self.tensor.nodus_tensor_read.argtypes = [C.c_uint64, C.c_uint64, C.c_void_p, C.c_uint64]
+        self.tensor.nodus_tensor_read.restype = C.c_int64
+
+    def _find_ports(self, names):
+        found, seen = {}, set()
+        stack = [self.graph._handle]
+        while stack:
+            graph = stack.pop()
+            if graph in seen:
+                continue
+            seen.add(graph)
+            for index in range(self.lib.nodus_headless_canvas_port_count(graph)):
+                label = C.create_string_buffer(128)
+                if self.lib.nodus_headless_canvas_port_at(graph, index, label, len(label), None, None, None):
+                    key = label.value.decode()
+                    if key in names:
+                        found[key] = graph
+            for module in range(self.lib.nodus_headless_get_module_count(graph)):
+                for row in range(self.lib.nodus_headless_get_module_row_count(graph, module)):
+                    child = self.lib.nodus_headless_row_canvas(graph, module, row)
+                    if child:
+                        stack.append(child)
+        return found
+
+    def publish(self, key, data):
+        buffer = C.create_string_buffer(data)
+        return bool(self.lib.nodus_headless_canvas_port_publish(self.ports[key], key.encode(), buffer, len(data)))
+
+    def consume(self, key, size):
+        buffer, written = C.create_string_buffer(size), C.c_size_t()
+        if not self.lib.nodus_headless_canvas_port_consume(self.ports[key], key.encode(), buffer, size, C.byref(written)):
+            return None
+        if written.value != size:
+            raise ValueError(f"Unexpected packet size on {key}")
+        return buffer.raw
+
+    def start(self):
+        if not self.lib.nodus_headless_run_start(self.graph._handle, 60.0):
+            raise RuntimeError("Graph clock could not start")
+        self.thread = threading.Thread(target=self._run_transport, name="Nodus port transport", daemon=True)
+        self.thread.start()
+
+    def _run_transport(self):
+        try:
+            self._relay()
+        except Exception as exc:
+            with self.lock:
+                self.failure = str(exc)
+            print("Remote port transport failed:", exc, file=sys.stderr, flush=True)
+
+    def _relay(self):
+        gpu_sent = False
+        display = struct.pack("<IIIId", 640, 360, 1, 1, 60.0)
+        while not self.stop.is_set():
+            with self.lock:
+                self.publish("shell.display_info", display)
+                self.publish("shell.clock", struct.pack("<qQ", time.time_ns(), time.monotonic_ns()))
+                if not gpu_sent:
+                    gpu_sent = self.publish("shell.gpu", struct.pack("<120sII", b"Remote display", 0, 0))
+                # A remote client has no attached keyboard or mouse. Relay
+                # that initial device state until the house is initialized.
+                if self.page is None:
+                    self.publish("shell.input", bytes(216))
+                while (frame := self.consume("shell.display", 8)) is not None:
+                    handle, = struct.unpack("<Q", frame)
+                    try:
+                        desc = _TensorDesc()
+                        if (handle and self.tensor.nodus_tensor_describe(handle, C.byref(desc)) == 0
+                                and desc.dtype == 7 and desc.rank == 3 and desc.shape[2] == 4):
+                            pixels = C.create_string_buffer(desc.total_bytes)
+                            if self.tensor.nodus_tensor_read(handle, 0, pixels, len(pixels)) == len(pixels):
+                                self.display = (desc.shape[1], desc.shape[0], pixels.raw)
+                                self.display_sequence += 1
+                    finally:
+                        if handle:
+                            self.tensor.nodus_tensor_destroy(handle)
+                while (page := self.consume("journey_decisions", PAGE_SIZE)) is not None:
+                    self.page = decode_page(page)
+                    for exit in self.page["exits"]:
+                        exit.update(self.portal_catalog.get((self.page["room"], exit["portal"]), {}))
+                while (result := self.consume("remote_result", RESULT.size)) is not None:
+                    decoded = decode_result(result)
+                    self.results[decoded["ticket"]] = decoded
+                    if decoded["reached"] and decoded["recording"]:
+                        self.current_node=decoded["ticket"]
+                if "recording_progress" in self.ports:
+                    while (progress := self.consume("recording_progress",VCR_RECEIPT.size)) is not None:
+                        ticket,frames,width,height,operation,status=VCR_RECEIPT.unpack(progress)
+                        self.recording_progress[ticket]=frames
+                while (receipt := self.consume("walk_receipt", WALK_RECEIPT.size)) is not None:
+                    ticket, result = WALK_RECEIPT.unpack(receipt)
+                    if ticket in self.respawns:
+                        self.respawns[ticket] = {"ticket": ticket, "result": result, "display_sequence": self.display_sequence}
+                        if ticket in self.relocations and result==0:
+                            self.current_node=self.relocations[ticket]
+                        elif result==0:
+                            self.current_node=0
+            self.stop.wait(1 / 60)
+
+    def submit(self, ticket, room, portal, background=False):
+        with self.lock:
+            prior = self.requests.get(ticket)
+            if prior is not None:
+                return 202 if prior == (room, portal) else 409
+            if any(result is None for result in self.respawns.values()):
+                return 503
+            port="backbone_decision" if background else "remote_decision"
+            if port not in self.ports or not self.publish(port, REQUEST.pack(ticket, room, portal,self.current_node)):
+                return 503
+            self.requests[ticket] = (room, portal)
+            self.results[ticket] = None
+            return 202
+
+    def respawn(self, ticket):
+        with self.lock:
+            if ticket in self.respawns:
+                return 202
+            if any(result is None for result in self.results.values()):
+                return 409
+            if any(result is None for result in self.respawns.values()):
+                return 503
+            # WalkOperation::reset is the graph's existing reset request.
+            if not self.publish("walk_order", WALK_ORDER.pack(ticket, 1, 0., 0., 0., 0.)):
+                return 503
+            self.respawns[ticket] = None
+            return 202
+
+    def relocate(self,ticket,recording,eye):
+        with self.lock:
+            if ticket in self.respawns:
+                return 202 if self.relocations.get(ticket)==recording else 409
+            if any(result is None for result in self.results.values()) or any(result is None for result in self.respawns.values()):
+                return 409
+            # The recorded arrival is a native WalkOperation::place request.
+            # The walker owns its position, contacts and ensuing room decision.
+            if not self.publish("walk_order",WALK_ORDER.pack(ticket,7,*eye,1.)):
+                return 503
+            self.relocations[ticket]=recording
+            self.respawns[ticket]=None
+            return 202
+
+    def close(self):
+        self.stop.set()
+        self.thread.join()
+        self.lib.nodus_headless_run_stop(self.graph._handle)
+        if self.report:
+            self.lib.nodus_headless_graph_report_finish(self.graph._handle,1)
+        self.graph.close()
+
+
+def handler_for(transport, recordings, token):
+    ffmpeg = os.environ.get("NODUS_VCR_FFMPEG") or shutil.which("ffmpeg")
+    decode_lock = threading.Lock()
+
+    def panorama_file(ticket):
+        take = recordings / f"take-{ticket}"
+        try:
+            metadata = json.loads((take / "panorama.json").read_text())
+            if metadata["ticket"] != ticket or metadata["width"] != 2 * metadata["height"] or metadata["height"] <= 0:
+                return None
+            for filename in ("panorama.webp", "panorama.png"):
+                image = take / filename
+                if image.is_file() and image.stat().st_size:
+                    return image
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+        return None
+
+    def delivery(result):
+        path = recordings / f'take-{result["ticket"]}' / "playback.mp4"
+        manifest=path.parent/"decision.json"
+        if manifest.is_file():
+            receipt=json.loads(manifest.read_text())
+            if "source_node" in receipt: result={**result,"source_node":receipt["source_node"]}
+        if result.get("recording") and path.is_file() and path.stat().st_size:
+            result = {**result, "playback": f'/api/playback/{result["ticket"]}'}
+        if result.get("recording") and panorama_file(result["ticket"]):
+            result = {**result, "panorama": f'/api/panorama/{result["ticket"]}'}
+            metadata=json.loads((path.parent/"panorama.json").read_text())
+            result={**result,"arrival_eye":metadata.get("eye"),"arrival_room":metadata.get("room")}
+        camera=path.parent/"camera.jsonl"
+        if result.get("recording") and camera.is_file():
+            with camera.open() as stream:
+                first=json.loads(stream.readline())
+            if first.get("panoramic"):
+                result={**result,"projection":"equirectangular","camera_url":f'/api/camera/{result["ticket"]}',
+                        "departure_eye":first["eye"],"departure_direction":first["direction"]}
+        return result
+
+    @functools.lru_cache(maxsize=4)
+    def decoded_span(path, start, count, frame_size):
+        if not ffmpeg:
+            raise OSError("FFmpeg is unavailable for VCR playback")
+        pixels = subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
+                                 "-ss", f"{start / 25:.2f}", "-i", str(path),
+                                 "-frames:v", str(count), "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"],
+                                check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                timeout=30).stdout
+        if len(pixels) != frame_size * count:
+            raise ValueError("Incomplete compressed recording")
+        return pixels
+
+    class Handler(BaseHTTPRequestHandler):
+        def json(self, status, data):
+            body = json.dumps(data).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def allowed(self):
+            if token and self.headers.get("Authorization") != "Bearer " + token:
+                self.json(401, {"error": "Authorization required"})
+                return False
+            with transport.lock:
+                failure = transport.failure
+            if failure:
+                self.json(503, {"error": failure})
+                return False
+            return True
+
+        def do_POST(self):
+            if not self.allowed():
+                return
+            if self.path in ("/api/presented","/api/trigger"):
+                trigger=self.path=="/api/trigger"
+                port="playback_trigger" if trigger else "playback_presented"
+                if port not in getattr(transport, "ports", {}):
+                    return self.json(404, {"error": "Playback avatar port unavailable"})
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if not 0 < length <= 1024:
+                        raise ValueError("Invalid request length")
+                    frame = json.loads(self.rfile.read(length))
+                    ticket, ordinal = frame["recording"], frame["frame"]
+                    direction, identity = frame["direction"], frame["identity"].encode("utf-8")
+                    if (type(ticket) != int or not 0 < ticket < 2**53 or
+                        (ordinal is not None and (type(ordinal) != int or not 0 <= ordinal < 2**53)) or
+                        not identity.startswith(b"web-") or not len(identity) < 64 or b"\0" in identity or
+                        len(direction) != 3 or any(type(x) not in (float, int) or not math.isfinite(x) for x in direction) or
+                        abs(math.hypot(*direction)-1.) > 1e-6):
+                        raise ValueError("Invalid playback presentation")
+                    values=(ticket, 2**64-1 if ordinal is None else ordinal, *direction, identity)
+                    if trigger:
+                        calibre=frame["calibre"].encode("utf-8")
+                        if not 0<len(calibre)<32 or b"\0" in calibre:
+                            raise ValueError("Invalid calibre selection")
+                        packet=PLAYBACK_TRIGGER.pack(*values,calibre)
+                    else:
+                        packet=PLAYBACK_PRESENTED.pack(*values)
+                except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+                    return self.json(400, {"error": "Invalid playback presentation"})
+                with transport.lock:
+                    accepted = transport.publish(port, packet)
+                return self.json(202 if accepted else 503, {"accepted": accepted})
+            if self.path in ("/api/respawn","/api/relocate"):
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if not 0 < length <= 1024:
+                        raise ValueError("Invalid request length")
+                    request=json.loads(self.rfile.read(length))
+                    ticket = request["ticket"]
+                    if type(ticket) is not int or not 0 < ticket < 2**53:
+                        raise ValueError("Invalid ticket")
+                except (ValueError, KeyError, TypeError):
+                    return self.json(400, {"error": "Expected a respawn ticket"})
+                if self.path=="/api/relocate":
+                    try:
+                        recording=request["recording"]
+                        if type(recording) is not int: raise ValueError("Invalid recording")
+                        with transport.lock:
+                            result=transport.results.get(recording)
+                        if not result or not result.get("reached") or not panorama_file(recording):
+                            return self.json(404,{"error":"Recorded arrival unavailable"})
+                        metadata=json.loads((recordings/f"take-{recording}"/"panorama.json").read_text())
+                        eye=metadata["eye"]
+                        if len(eye)!=3 or not all(math.isfinite(x) for x in eye): raise ValueError("Invalid arrival")
+                    except (ValueError,KeyError,TypeError,OSError):
+                        return self.json(400,{"error":"Expected a recorded arrival"})
+                    accepted=transport.relocate(ticket,recording,eye)
+                else:
+                    accepted = transport.respawn(ticket)
+                if accepted == 409:
+                    return self.json(409, {"error": "A traversal is still in progress"})
+                if accepted == 503:
+                    return self.json(503, {"error": "Respawn is waiting for the walker"})
+                return self.json(202, {"ticket": ticket, "result": f"/api/respawn/{ticket}"})
+            if self.path not in ("/api/decisions","/api/backbone"):
+                return self.json(404, {"error": "Unknown endpoint"})
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= 1024:
+                    raise ValueError("Invalid request length")
+                request = json.loads(self.rfile.read(length))
+                ticket, room, portal = (request[key] for key in ("ticket", "room", "portal"))
+                if any(type(x) is not int for x in (ticket, room, portal)) or not (
+                    0 < ticket < 2**53 and 0 <= room < 2**31 and 0 <= portal < 2**31
+                ):
+                    raise ValueError("Invalid request values")
+            except (ValueError, KeyError, TypeError):
+                return self.json(400, {"error": "Expected ticket, room and portal integers"})
+            if self.path=="/api/backbone":
+                accepted=transport.submit(ticket,room,portal,background=True)
+            else:
+                accepted=transport.submit(ticket,room,portal)
+            if accepted == 409:
+                return self.json(409, {"error": "Ticket already names another decision"})
+            if accepted == 503:
+                return self.json(503, {"error": "Decision FIFO full"})
+            self.json(202, {"ticket": ticket, "result": f"/api/results/{ticket}"})
+
+        def do_GET(self):
+            scripts = {
+                "/assets/house_panorama.js": Path(__file__).with_name("house_panorama.js"),
+                "/assets/marble_projection.js": Path(__file__).resolve().parents[2] / "turing/examples/meowdoku/web/marble_projection.js",
+                "/assets/viewer_eye.js": Path(__file__).resolve().parents[2] / "turing/examples/meowdoku/web/viewer_eye.js",
+            }
+            if self.path in scripts:
+                try:
+                    body = scripts[self.path].read_bytes()
+                except OSError:
+                    return self.json(404, {"error": "Projection module unavailable"})
+                self.send_response(200)
+                self.send_header("Content-Type", "text/javascript; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                return self.wfile.write(body)
+            if self.path == "/":
+                body = Path(__file__).with_name("house_remote.html").read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                return self.wfile.write(body)
+            if not self.allowed():
+                return
+            if match := re.fullmatch(r"/api/respawn/(\d{1,16})", self.path):
+                ticket = int(match[1])
+                with transport.lock:
+                    if ticket not in transport.respawns:
+                        return self.json(404, {"error": "Unknown respawn ticket"})
+                    result = transport.respawns[ticket]
+                return self.json(200 if result is not None else 202, result or {"state":"working"})
+            if self.path == "/api/decisions":
+                with transport.lock:
+                    page = transport.page
+                    if page:
+                        page={**page,"current_node":getattr(transport,"current_node",None),
+                              "playback_presented":"playback_presented" in getattr(transport,"ports",{}),
+                              "playback_trigger":"playback_trigger" in getattr(transport,"ports",{}),
+                              "backbone_queue":"backbone_decision" in getattr(transport,"ports",{})}
+                return self.json(200 if page else 202, page or {"state": "initializing"})
+            if self.path == "/api/display":
+                with transport.lock:
+                    display = transport.display
+                    sequence = transport.display_sequence
+                if display is None:
+                    return self.json(202, {"state": "initializing"})
+                width, height, pixels = display
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Frame-Width", str(width))
+                self.send_header("X-Frame-Height", str(height))
+                self.send_header("X-Frame-Sequence", str(sequence))
+                self.send_header("Content-Length", str(len(pixels)))
+                self.end_headers()
+                return self.wfile.write(pixels)
+            if self.path == "/api/traversals":
+                with transport.lock:
+                    catalog = []
+                    for result in transport.results.values():
+                        if not result or not result.get("recording"):
+                            continue
+                        key = (result.get("request_room", result["room"]), result.get("request_portal", result["portal"]))
+                        catalog.append(delivery({**result, **transport.portal_catalog.get(key, {})}))
+                return self.json(200, catalog)
+            single = re.fullmatch(r"/api/frames/(\d{1,16})/(\d{1,10})", self.path)
+            match = re.fullmatch(r"/api/(results|video|playback|panorama|camera)/(\d{1,16})", self.path)
+            if single:
+                text, index_text = single.groups()
+                kind, index = "frame", int(index_text)
+            elif match:
+                kind, text = match.groups()
+                index = None
+            else:
+                return self.json(404, {"error": "Unknown endpoint"})
+            ticket = int(text)
+            with transport.lock:
+                accepted = ticket in transport.results
+                result = transport.results.get(ticket)
+            if not accepted:
+                return self.json(404, {"error": "Unknown ticket"})
+            if result is None:
+                with transport.lock:
+                    frames=getattr(transport,"recording_progress",{}).get(ticket,0)
+                return self.json(202, {"state": "working","frames":frames})
+            if kind == "results":
+                return self.json(200, delivery(result))
+            if kind == "camera":
+                path=recordings/f"take-{ticket}"/"camera.jsonl"
+                if not result.get("recording") or not path.is_file():
+                    return self.json(404,{"error":"Camera recording unavailable"})
+                return self.json(200,[json.loads(line) for line in path.read_text().splitlines()])
+            if kind == "panorama":
+                path = panorama_file(ticket) if result.get("recording") else None
+                if path is None:
+                    return self.json(404, {"error": "Panorama not baked"})
+                self.send_response(200)
+                self.send_header("Content-Type", "image/webp" if path.suffix == ".webp" else "image/png")
+                self.send_header("Content-Length", str(path.stat().st_size))
+                self.end_headers()
+                with path.open("rb") as image:
+                    shutil.copyfileobj(image, self.wfile)
+                return
+            if not result["video"]:
+                return self.json(404, {"error": "No recording"})
+            take = recordings / f"take-{ticket}"
+            if kind == "playback" and not delivery(result).get("playback"):
+                return self.json(404, {"error": "Browser delivery not baked"})
+            archive = take / "frames.mkv"
+            encoded = archive.is_file()
+            path = archive if encoded else take / "frames.rgba"
+            size = result["width"] * result["height"] * 4 * result["frames"]
+            if not path.is_file() or (not encoded and path.stat().st_size != size) or (encoded and not path.stat().st_size):
+                return self.json(409, {"error": "Recording incomplete"})
+            if kind == "frame":
+                if index >= result["frames"]:
+                    return self.json(404, {"error": "Frame outside recording"})
+                frame_size = result["width"] * result["height"] * 4
+                if encoded:
+                    span = max(1, min(25, (32 * 1024 * 1024) // frame_size))
+                    first = index // span * span
+                    count = min(span, result["frames"] - first)
+                    try:
+                        # Sequential web playback requests share a bounded
+                        # decoded span. No expanded recording is written to disk.
+                        with decode_lock:
+                            rgba = decoded_span(path, first, count, frame_size)
+                        offset = (index - first) * frame_size
+                        body = rgba[offset:offset + frame_size]
+                    except (OSError, ValueError, subprocess.SubprocessError) as error:
+                        return self.json(409, {"error": str(error)})
+                else:
+                    with path.open("rb") as stream:
+                        stream.seek(index * frame_size)
+                        body = stream.read(frame_size)
+                if len(body) != frame_size:
+                    return self.json(409, {"error": "Incomplete frame"})
+                compressed = "gzip" in self.headers.get("Accept-Encoding", "")
+                if compressed:
+                    body = gzip.compress(body, compresslevel=1)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Vary", "Accept-Encoding")
+                if compressed:
+                    self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                return self.wfile.write(body)
+            if kind == "playback":
+                path=take / "playback.mp4"
+                size=path.stat().st_size
+            elif encoded:
+                size = path.stat().st_size
+            first, last = 0, size - 1
+            if requested := self.headers.get("Range"):
+                span = re.fullmatch(r"bytes=(\d+)-(\d+)", requested)
+                if not span:
+                    return self.json(416, {"error": "Use an explicit byte range"})
+                first, last = map(int, span.groups())
+                if not 0 <= first <= last < size:
+                    return self.json(416, {"error": "Range outside recording"})
+            self.send_response(206 if requested else 200)
+            self.send_header("Content-Type", "video/mp4" if kind == "playback" else "video/x-matroska" if encoded else "application/octet-stream")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(last - first + 1))
+            if requested:
+                self.send_header("Content-Range", f"bytes {first}-{last}/{size}")
+            self.end_headers()
+            with path.open("rb") as stream:
+                stream.seek(first)
+                remaining = last - first + 1
+                while remaining:
+                    block = stream.read(min(remaining, 1024 * 1024))
+                    if not block:
+                        break
+                    self.wfile.write(block)
+                    remaining -= len(block)
+    return Handler
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("canvas", type=Path)
+    parser.add_argument("--library", required=True, type=Path)
+    parser.add_argument("--map", type=Path, help="Authoritative map export for portal display names")
+    parser.add_argument("--bind", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    args = parser.parse_args()
+    token = os.environ.get("NODUS_REMOTE_TOKEN")
+    if args.bind not in ("127.0.0.1", "::1", "localhost") and not token:
+        parser.error("Set NODUS_REMOTE_TOKEN for a network listener")
+    transport = GraphTransport(args.canvas.resolve(), args.library.resolve(), args.map)
+    server = ThreadingHTTPServer((args.bind, args.port),
+                                 handler_for(transport, args.canvas.resolve().parent / "vcr", token))
+    transport.start()
+    print(f"Remote decision interface: http://{args.bind}:{args.port}/", flush=True)
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+        transport.close()
+
+
+if __name__ == "__main__":
+    main()

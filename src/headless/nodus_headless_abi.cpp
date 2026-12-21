@@ -21,6 +21,9 @@
 #include "artifact_importer.h"
 #include "canvas_mint.h"
 #include "canvas_hook.h"
+#include "canvas_timing_snapshot.h"
+#include "canvas_row_tool.h"
+#include "nodus_graph_report.h"
 
 #include <climits>
 #include <cmath>
@@ -112,6 +115,7 @@ struct NodusHeadlessGraph {
     bool clock_stop = false;
     std::atomic<bool> clock_running{false};
     std::atomic<uint64_t> clock_ticks{0};
+    std::unique_ptr<nodus::diagnostics::GraphRunReport> graph_report;
 
     // Its tables' identities (nodus_headless_set_module_identity): the name each table answers to, unique in its tree.
     std::unordered_map<int32_t, std::string> module_identity;
@@ -1694,7 +1698,7 @@ extern "C" int32_t nodus_headless_remove_row(NodusHeadlessGraph* g, int32_t modu
                 const int contact = GP_CANVAS_ROW_PORT_CONTACT_BASE + r * GP_CANVAS_ROW_PORT_STRIDE + p;
                 GP_TableContext* table = nullptr;
                 int edge = -1;
-                if (gp_canvas_find_tree_wire(g->ctx, module, contact, writer, &table, &edge)) {
+                while (gp_canvas_find_tree_wire(g->ctx, module, contact, writer, &table, &edge)) {
                     gp_canvas_remove_tree_wire(g->ctx, table, edge);
                     if (r > row) wires.push_back({up(contact), writer, table, edge});
                 }
@@ -2576,6 +2580,10 @@ extern "C" int32_t nodus_headless_connect_across(NodusHeadlessGraph* from, int32
     spec.layout = fifo->layout;
     spec.dtype = fifo->dtype;
     if (!gp_table_edge_set_tensor_spec(top->tree_wires, edge, &spec)) return fail("cannot configure the wire's FIFO");
+    // The destination owns a reader from the moment the wire is seated. A first subscription
+    // on the receiving row's turn would start after a one-shot packet sent earlier in the tick.
+    if (!gp_table_edge_subscribe_ex(top->tree_wires, edge, scalar_reader_key(to_module, to_contact), 1))
+        return fail("cannot subscribe the wire's receiver");
     if (!gp_canvas_add_tree_wire(from->ctx, from_module, from_contact, 1, top->tree_wires, edge) ||
         !gp_canvas_add_tree_wire(to->ctx, to_module, to_contact, 0, top->tree_wires, edge))
         return fail("cannot bind the wire's ends");
@@ -2637,7 +2645,8 @@ extern "C" int32_t nodus_headless_set_wire_plugged(NodusHeadlessGraph* tree, int
             (ends.on_change && !gp_table_edge_set_delta_mode(top->tree_wires, fresh, 1)) ||
             !gp_table_edge_set_delta_sparse_mode(top->tree_wires, fresh, ends.sparse, ends.sparse_accumulate,
                                                  ends.sparse_threshold) ||
-            !gp_table_edge_set_order_mode(top->tree_wires, fresh, ends.order)) return 0;
+            !gp_table_edge_set_order_mode(top->tree_wires, fresh, ends.order) ||
+            !gp_table_edge_subscribe_ex(top->tree_wires, fresh, scalar_reader_key(ends.to_module, ends.to_contact), 1)) return 0;
         ends.edge = fresh;
         if (!gp_canvas_add_tree_wire(ends.from->ctx, ends.from_module, ends.from_contact, 1, top->tree_wires, fresh) ||
             !gp_canvas_add_tree_wire(ends.to->ctx, ends.to_module, ends.to_contact, 0, top->tree_wires, fresh)) return 0;
@@ -2746,6 +2755,119 @@ extern "C" int32_t nodus_headless_get_wire_contract(NodusHeadlessGraph* tree, in
     return 1;
 }
 
+static int32_t apply_path_policy(
+    NodusHeadlessGraph* tree, const NodusPathSegmentPolicy* segments, int32_t count, bool at_boundary) {
+    auto* top = tree_top(tree);
+    if (!top || !segments || count <= 0 ||
+        nodus_current_thread_runs_tables() ||
+        (!at_boundary && top->clock_running.load(std::memory_order_acquire))) return 0;
+
+    using Table = std::pair<NodusHeadlessGraph*, int32_t>;
+    using Contact = std::tuple<NodusHeadlessGraph*, int32_t, int32_t>;
+    using Fifo = std::pair<GP_TableContext*, int32_t>;
+    std::map<Table, int32_t> modes;
+    std::map<Contact, int32_t> inputs;
+    std::map<Fifo, int32_t> retention;
+    auto request = [](auto& settings, const auto& key, int32_t value) {
+        auto [it, inserted] = settings.emplace(key, value);
+        return inserted || it->second == value;
+    };
+    auto execution = [&](NodusHeadlessGraph* canvas, int32_t module, int32_t mode) {
+        if (mode == -2) return true;
+        int32_t previous = 0;
+        return mode >= -1 && mode <= 3 &&
+               nodus_headless_get_module_exec_mode(canvas, module, &previous) &&
+               request(modes, Table{canvas, module}, mode);
+    };
+    for (int32_t i = 0; i < count; ++i) {
+        const auto& segment = segments[i];
+        auto* a = segment.canvas;
+        auto* b = a;
+        if (!a || tree_top(a) != top || segment.index < 0 ||
+            segment.keep < -1 || segment.input_empty < -1 ||
+            segment.input_empty > nodus::kPortEmptyAny ||
+            (segment.wire != 0 && segment.wire != 1)) return 0;
+        NodusCableContract contract{};
+        GP_TableContext* table = nullptr;
+        int32_t fifo = -1, am = -1, bm = -1, bc = -1;
+        if (segment.wire) {
+            if (a != top || !nodus_headless_get_wire_contract(top, segment.index, &contract)) return 0;
+            const auto& ends = top->tree_wire_ends[static_cast<size_t>(segment.index)];
+            a = ends.from;
+            b = ends.to;
+            am = ends.from_module;
+            bm = ends.to_module;
+            bc = ends.to_contact;
+            table = wire_fifo(top, ends, &fifo);
+        } else {
+            if (!nodus_headless_get_edge_contract(a, segment.index, &contract)) return 0;
+            const auto& edge = a->edges[static_cast<size_t>(segment.index)];
+            am = edge.desc.a_module;
+            bm = edge.desc.b_module;
+            bc = edge.desc.b_contact_idx;
+            table = a->table;
+            fifo = edge.table_edge_idx;
+            // A joined canvas endpoint and its tree wire share storage.
+            // Canonicalize both names so contradictory retention requests
+            // cannot reach the same underlying FIFO independently.
+            for (const auto& ends : top->tree_wire_ends) {
+                if (!ends.joined) continue;
+                if ((ends.from == a && ends.from_edge == fifo) ||
+                    (ends.to == a && ends.to_edge == fifo)) {
+                    table = wire_fifo(top, ends, &fifo);
+                    break;
+                }
+            }
+        }
+        if (!contract.plugged || !table || fifo < 0 ||
+            !execution(a, am, segment.source_exec) ||
+            !execution(b, bm, segment.target_exec)) return 0;
+        if (segment.keep >= 0 &&
+            (segment.keep > contract.fifo.slots ||
+             !request(retention, Fifo{table, fifo}, segment.keep))) return 0;
+        if (segment.input_empty >= 0) {
+            int32_t previous = 0;
+            if ((segment.input_empty == nodus::kPortEmptyHold &&
+                 contract.fifo.type_id == nodus_headless_abstract_tensor_type_id()) ||
+                !nodus_headless_get_port_empty(b, bm, bc, &previous, nullptr) ||
+                !request(inputs, Contact{b, bm, bc}, segment.input_empty)) return 0;
+        }
+    }
+    // The root may have persistent Free workers even between ticks.
+    // Join parent workers before touching their child managers. Resume in
+    // reverse order, without submitting a tick or resetting any FIFO.
+    struct Suspended {
+        std::vector<NodusHeadlessGraph*> canvases;
+        bool add(NodusHeadlessGraph* canvas) {
+            if (!gp_canvas_suspend_workers(canvas->ctx)) return false;
+            canvases.push_back(canvas);
+            for (int32_t m=0; m<nodus_headless_get_module_count(canvas); ++m)
+                for (int32_t r=0; r<nodus_headless_get_module_row_count(canvas,m); ++r)
+                    if (auto* child = nodus_headless_row_canvas(canvas,m,r); child && !add(child)) return false;
+            return true;
+        }
+        ~Suspended() {
+            for (auto it=canvases.rbegin(); it!=canvases.rend(); ++it)
+                gp_canvas_resume_workers((*it)->ctx);
+        }
+    } suspended;
+    if (!suspended.add(top)) return 0;
+    for (const auto& [fifo, keep] : retention)
+        if (!gp_table_edge_set_keep(fifo.first, fifo.second, keep)) return 0;
+    for (const auto& [contact, setting] : inputs) {
+        auto [canvas, module, pin] = contact;
+        if (!nodus_headless_set_port_empty(canvas, module, pin, setting)) return 0;
+    }
+    for (const auto& [table, mode] : modes)
+        if (!nodus_headless_set_module_exec_mode(table.first, table.second, mode)) return 0;
+    return 1;
+}
+
+extern "C" int32_t nodus_headless_apply_path_policy(
+    NodusHeadlessGraph* tree, const NodusPathSegmentPolicy* segments, int32_t count) {
+    return apply_path_policy(tree, segments, count, false);
+}
+
 extern "C" int32_t nodus_headless_set_wire_contract(NodusHeadlessGraph* tree, int32_t wire, const NodusCableContract* c) {
     auto* top = tree_top(tree);
     NodusCableContract now{};
@@ -2781,7 +2903,8 @@ extern "C" int32_t nodus_headless_set_wire_contract(NodusHeadlessGraph* tree, in
         if (!gp_table_add_edge(top->tree_wires, tree_wire_key(ends.from_module, ends.from_contact) | generation,
                                tree_wire_key(ends.to_module, ends.to_contact) | generation) ||
             gp_table_get_edge_count(top->tree_wires) != fresh + 1 ||
-            !gp_table_edge_set_tensor_spec(top->tree_wires, fresh, &spec)) return 0;
+            !gp_table_edge_set_tensor_spec(top->tree_wires, fresh, &spec) ||
+            !gp_table_edge_subscribe_ex(top->tree_wires, fresh, scalar_reader_key(ends.to_module, ends.to_contact), 1)) return 0;
         ends.edge = fresh;
         if (seated) {
             if (!gp_canvas_add_tree_wire(ends.from->ctx, ends.from_module, ends.from_contact, 1, top->tree_wires, fresh) ||
@@ -3278,9 +3401,145 @@ extern "C" int32_t nodus_headless_get_contract_port_at(
 namespace {
 // Canvas hook ports (include/canvas_hook.h): after the tick, every waiting request is run on this canvas with the
 // canvas operators, and its result goes out on the port's result edge (destroyed if that edge refuses it).
+// The timing request is serviced here too. This observer reads the scheduler's existing, locked counters and
+// the declared topology. It never waits on or advances the graph and its result is copied bytes.
+struct TimingObservation {
+    nodus::canvas_hook::TimingSnapshot snapshot;
+    std::map<NodusHeadlessGraph*, int32_t> ordinals;   // temporary host-only map used to number wire endpoints
+    bool enable = false;
+
+    void partial() { snapshot.header.flags |= nodus::canvas_hook::timing_topology_partial; }
+
+    static bool canvas_holder(const std::string& id) {
+        const auto base = id.substr(0, id.rfind("_ver_"));
+        return base == nodus::canvas_row::kCanvasRowToolId;
+    }
+
+    void canvas(NodusHeadlessGraph* g, int32_t parent = -1, int32_t owner = -1, int32_t owner_row = -1) {
+        using namespace nodus::canvas_hook;
+        if (!g || !g->ctx || ordinals.count(g) || ordinals.size() >= size_t(INT32_MAX)) { partial(); return; }
+        const int32_t modules = nodus_headless_get_module_count(g);
+        if (modules < 0) { partial(); return; }
+        const int32_t index = static_cast<int32_t>(snapshot.canvases.size());
+        ordinals.emplace(g, index);
+        const auto sample_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+        snapshot.canvases.push_back({parent, owner, owner_row, uint32_t(modules), sample_ns});
+        if (enable) nodus_headless_set_module_timing_enabled(g, 1);
+        struct Child { NodusHeadlessGraph* graph; int32_t module, row; };
+        std::vector<Child> children;
+        for (int32_t m = 0; m < modules; ++m) {
+            TimingTable table;
+            auto& t = table.head;
+            t.canvas = index; t.module = m;
+            t.uuid = nodus_headless_get_module_uuid(g, m);
+            nodus_headless_get_module_exec_mode(g, m, &t.mode);
+            int32_t paused = 0;
+            if (nodus_headless_get_module_paused(g, m, &paused) && paused) t.flags |= timing_table_paused;
+            if (nodus_headless_get_module_timing(g, m, &t.runs, &t.wall_seconds))
+                t.flags |= timing_table_measured;
+            if (const auto name = g->module_identity.find(m); name != g->module_identity.end()) table.name = name->second;
+            const int32_t rows = nodus_headless_get_module_row_count(g, m);
+            if (rows < 0) partial();
+            for (int32_t r = 0; r < rows; ++r) {
+                GP_CanvasModuleRowInfo info{};
+                const int needed = gp_canvas_get_declared_module_row(g->ctx, m, r, &info, nullptr, 0);
+                if (needed < 0 || needed == INT32_MAX) { partial(); continue; }
+                TimingRow row;
+                row.head.canvas = index; row.head.module = m; row.head.row = r;
+                row.head.kind = info.kind; row.head.tool = info.tool; row.head.tool_origin = info.tool_origin;
+                if (needed) {
+                    row.name.resize(size_t(needed) + 1);
+                    if (gp_canvas_get_declared_module_row(g->ctx, m, r, &info, row.name.data(), needed + 1) != needed) {
+                        partial(); continue;
+                    }
+                    row.name.resize(size_t(needed));
+                }
+                if (canvas_holder(row.name)) {
+                    // A Free holder may be passing its tick to the child right now. Its own ledger is safe to
+                    // read, but do not touch its live row or child topology. Report the omission explicitly.
+                    if (t.mode == 3) {
+                        t.flags |= timing_table_nested_unavailable;
+                        partial();
+                    } else if (auto* nested = static_cast<NodusHeadlessGraph*>(gp_canvas_row_nested_canvas(g->ctx, m, r))) {
+                        children.push_back({nested, m, r});
+                    }
+                }
+                ++t.row_count;
+                snapshot.rows.push_back(std::move(row));
+            }
+            snapshot.tables.push_back(std::move(table));
+        }
+        for (int32_t e = 0, count = nodus_headless_get_edge_count(g); e < count; ++e) {
+            GP_CanvasEdgeDesc edge{};
+            int32_t type = 0;
+            if (!nodus_headless_get_edge(g, e, &edge, &type) ||
+                edge.a_module < 0 || edge.a_module >= modules || edge.b_module < 0 || edge.b_module >= modules) {
+                partial(); continue;
+            }
+            snapshot.edges.push_back({index, edge.a_module, edge.a_contact_idx, edge.b_module, edge.b_contact_idx, type});
+        }
+        for (const auto& child : children) canvas(child.graph, index, child.module, child.row);
+    }
+
+    void wires(NodusHeadlessGraph* g) {
+        const auto id = [&](NodusHeadlessGraph* canvas) {
+            const auto at = ordinals.find(canvas);
+            return at == ordinals.end() ? int32_t{-1} : at->second;
+        };
+        for (int32_t w = 0, count = nodus_headless_wire_count(g); w < count; ++w) {
+            NodusHeadlessGraph *from = nullptr, *to = nullptr;
+            int32_t fm = -1, fc = -1, tm = -1, tc = -1;
+            if (!nodus_headless_wire_ends(g, w, &from, &fm, &fc, &to, &tm, &tc)) continue;
+            const int32_t fi = id(from), ti = id(to);
+            if (fi < 0 && ti < 0) continue; // neither end belongs to the observed subtree
+            snapshot.wires.push_back({fi, fm, fc, ti, tm, tc, nodus_headless_wire_plugged(g, w)});
+        }
+    }
+};
+
+void report_graph_checkpoint(NodusHeadlessGraph* g, std::chrono::steady_clock::time_point now,
+                             bool force = false) noexcept {
+    auto* report = g->graph_report.get();
+    if (!report || !report->due(now, force)) return;
+    try {
+        TimingObservation observed;
+        // A new canvas added since the last sample needs measurement enabled as well.
+        observed.enable = true;
+        observed.snapshot.header.flags |= nodus::canvas_hook::timing_measurement_enabled;
+        observed.snapshot.header.monotonic_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            now.time_since_epoch()).count());
+        observed.canvas(g);
+        observed.wires(g);
+        if (!observed.snapshot.canvases.empty())
+            report->offer(std::move(observed.snapshot), now, g->clock_ticks.load(std::memory_order_relaxed));
+    } catch (...) {
+        // Optional diagnostics cannot fault the scheduler. The writer's last complete
+        // checkpoint remains readable if this observation could not be copied.
+    }
+}
+
 int32_t run_hook_request(NodusHeadlessGraph* g, const nodus::canvas_hook::RequestHead& h, const std::string& text,
                          const uint8_t* data) {
     using nodus::canvas_hook::Op;
+    if (static_cast<Op>(h.op) == Op::SetPathPolicy) {
+        // Cross-canvas mutations belong to the root scheduling boundary.
+        if (g->parent || h.data_bytes) return -1;
+        std::istringstream lines(text);
+        std::vector<NodusPathSegmentPolicy> policy;
+        for (std::string line; std::getline(lines, line);) {
+            std::istringstream fields(line);
+            std::string place;
+            NodusPathSegmentPolicy segment{};
+            segment.canvas = g;
+            if (!(fields >> std::quoted(place) >> segment.index >> segment.wire >> segment.keep >>
+                  segment.input_empty >> segment.source_exec >> segment.target_exec) ||
+                !(fields >> std::ws).eof()) return -1;
+            if (!place.empty() && nodus_headless_find_place(g, place.c_str(), &segment.canvas) < 0) return -1;
+            policy.push_back(segment);
+        }
+        return apply_path_policy(g, policy.data(), static_cast<int32_t>(policy.size()), true) ? 1 : -1;
+    }
     const int32_t modules = nodus_headless_get_module_count(g);
     if (h.module < 0 || h.module >= modules) return -1;
     int32_t mode = -1;
@@ -3331,6 +3590,10 @@ int32_t run_hook_request(NodusHeadlessGraph* g, const nodus::canvas_hook::Reques
         return h.a >= 0 && nodus_headless_set_module_exec_skip_count(g, h.module, h.a) ? 1 : -1;
     case Op::SetPaused:
         return nodus_headless_set_module_paused(g, h.module, h.a ? 1 : 0) ? 1 : -1;
+    case Op::TimingSnapshot:
+        return -1;   // the byte-bearing, read-only result is handled by answer_hook_request
+    case Op::SetPathPolicy:
+        return -1;   // handled before the single-table operations
     }
     return -1;
 }
@@ -3341,16 +3604,38 @@ void answer_hook_request(NodusHeadlessGraph* g, const char* name, const std::vec
     nodus::canvas_hook::RequestHead h;
     std::string text;
     const uint8_t* data = nullptr;
+    std::vector<uint8_t> payload;
     if (nodus::canvas_hook::parse(bytes.data(), bytes.size(), h, text, data)) {
         result.op = h.op;
         result.tag = h.tag;
-        result.value = run_hook_request(g, h, text, data);
-        result.status = result.value >= 0 ? 1 : 0;
+        if (nodus::canvas_hook::is_timing_request(h)) {
+            if (nodus::canvas_hook::valid_timing_request(h)) {
+                TimingObservation observed;
+                observed.enable = h.a == 1;
+                if (observed.enable) observed.snapshot.header.flags |= nodus::canvas_hook::timing_measurement_enabled;
+                observed.snapshot.header.monotonic_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count());
+                observed.canvas(g);
+                observed.wires(g);
+                if (observed.snapshot.tables.size() <= size_t(INT32_MAX)) {
+                    result.status = 1;
+                    result.value = static_cast<int32_t>(observed.snapshot.tables.size());
+                    if (!nodus::canvas_hook::encode_timing_snapshot(result, observed.snapshot, payload)) {
+                        result.status = 0; result.value = -1;
+                    }
+                }
+            }
+        } else {
+            result.value = run_hook_request(g, h, text, data);
+            result.status = result.value >= 0 ? 1 : 0;
+        }
     }
-    const uint64_t shape[1] = {sizeof(result)};
+    const void* output_bytes = payload.empty() ? static_cast<const void*>(&result) : payload.data();
+    const uint64_t output_size = payload.empty() ? sizeof(result) : payload.size();
+    const uint64_t shape[1] = {output_size};
     const uint64_t out = nodus_tensor_create(NODUS_DTYPE_U8, 1, shape);
     if (!out) return;
-    if (nodus_tensor_write(out, 0, &result, sizeof(result)) != static_cast<int64_t>(sizeof(result)) ||
+    if (nodus_tensor_write(out, 0, output_bytes, output_size) != static_cast<int64_t>(output_size) ||
         !gp_canvas_hook_publish(g->ctx, name, &out, sizeof(out)))
         nodus_tensor_destroy(out);
 }
@@ -3396,7 +3681,9 @@ void serve_hook_ports(NodusHeadlessGraph* g) {
             std::string text;
             const uint8_t* data = nullptr;
             int32_t mode = -1;
-            if (nodus::canvas_hook::parse(bytes.data(), bytes.size(), h, text, data) && h.module >= 0 &&
+            if (nodus::canvas_hook::parse(bytes.data(), bytes.size(), h, text, data) &&
+                !nodus::canvas_hook::is_timing_request(h) &&
+                h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::SetPathPolicy) && h.module >= 0 &&
                 h.module < nodus_headless_get_module_count(g) && nodus_headless_get_module_exec_mode(g, h.module, &mode) &&
                 mode == 3) {
                 nodus_headless_set_module_exec_mode(g, h.module, 0);
@@ -3436,7 +3723,7 @@ extern "C" int32_t nodus_headless_step(NodusHeadlessGraph* g, double dt) {
     g_step_calls.fetch_add(1, std::memory_order_relaxed);
     { double cur = g_step_dt.load(std::memory_order_relaxed);
       while (!g_step_dt.compare_exchange_weak(cur, cur + dt, std::memory_order_relaxed)) {} }
-    if (nodus_current_thread_runs_tables()) {
+    if (nodus_current_thread_runs_tables() && !nodus_current_thread_forwards_tick(g,dt)) {
         const uint64_t n = g_step_in_rows.fetch_add(1, std::memory_order_relaxed) + 1;
         const int level = step_guard_level();
         if (level >= 1 && (n <= 8 || (n & (n - 1)) == 0))
@@ -3507,6 +3794,11 @@ extern "C" int32_t nodus_headless_clock_start(NodusHeadlessGraph* g, double peri
         using clock = std::chrono::steady_clock;
         const auto period = std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(period_s));
         auto last = clock::now();
+        if (g->graph_report) {
+            g->graph_report->start_clock(last);
+            report_graph_checkpoint(g, last, true);
+            last = clock::now();
+        }
         auto next = last + period;
         bool submitted = false;
         std::unique_lock<std::mutex> lk(g->clock_mu);
@@ -3519,6 +3811,7 @@ extern "C" int32_t nodus_headless_clock_start(NodusHeadlessGraph* g, double peri
                     g->clock_ticks.fetch_add(1, std::memory_order_relaxed);
                     serve_hook_ports(g);
                     g->contract_ports.post_step();
+                    report_graph_checkpoint(g, clock::now());
                 }
                 const auto now = clock::now();
                 const double dt = std::min(std::chrono::duration<double>(now - last).count(), max_dt_s);
@@ -3540,6 +3833,7 @@ extern "C" int32_t nodus_headless_clock_start(NodusHeadlessGraph* g, double peri
             serve_hook_ports(g);
             g->contract_ports.post_step();
         }
+        report_graph_checkpoint(g, clock::now(), true);
     });
     return 1;
 }
@@ -3568,6 +3862,28 @@ extern "C" int32_t nodus_headless_run_start(NodusHeadlessGraph* g, double rate_h
 
 extern "C" int32_t nodus_headless_run_stop(NodusHeadlessGraph* g) {
     return nodus_headless_clock_stop(g) ? 1 : 0;
+}
+
+extern "C" int32_t nodus_headless_graph_report_begin(NodusHeadlessGraph* g, const char* path,
+                                                     const char* run_id, const char* label) {
+    if (!g || !g->ctx || g->parent || g->graph_report || g->clock_running.load(std::memory_order_acquire) ||
+        !path || !*path) return 0;
+    try {
+        // Play supplies its unique launch id. A direct shell invocation can still request a run
+        // page, with an identity distinct from its previous launch's.
+        const auto timestamp = std::chrono::system_clock::now().time_since_epoch().count();
+        const std::string id = run_id && *run_id ? run_id : "interactive-" + std::to_string(timestamp);
+        g->graph_report = std::make_unique<nodus::diagnostics::GraphRunReport>(
+            path, id, label && *label ? label : "Interactive " + house_load::graph_report_time());
+        return 1;
+    } catch (...) { return 0; }
+}
+
+extern "C" int32_t nodus_headless_graph_report_finish(NodusHeadlessGraph* g, int32_t complete) {
+    if (!g || !g->graph_report || g->clock_running.load(std::memory_order_acquire)) return 0;
+    g->graph_report->finish(complete != 0);
+    g->graph_report.reset();
+    return 1;
 }
 
 extern "C" int32_t nodus_headless_running(NodusHeadlessGraph* g) {

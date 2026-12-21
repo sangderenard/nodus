@@ -1,0 +1,223 @@
+#pragma once
+// The read-only TimingSnapshot response, carried as owned U8 tensor bytes on a canvas hook.
+// It contains no handles to graphs, tables, rows, or the scheduler. NHR1 precedes NHT1.
+// Integers and doubles use the little-endian representation of the existing hook protocol.
+#include "canvas_hook.h"
+
+#include <cmath>
+#include <limits>
+#include <utility>
+
+namespace nodus::canvas_hook {
+
+inline constexpr uint32_t kTimingMagic = 0x3154484Eu; // "NHT1"
+inline constexpr uint32_t kTimingVersion = 1;
+enum TimingSnapshotFlag : uint32_t {
+    timing_topology_partial = 1, // a nested Free holder was inaccessible or a declared topology record failed to copy
+    timing_measurement_enabled = 2, // measurement enablement was requested for the observed subtree
+};
+enum TimingTableFlag : uint32_t {
+    timing_table_measured = 1,   // the scheduler supplied the run and total-wall-time counters
+    timing_table_nested_unavailable = 2, // the table holds a canvas but it is running Free
+    timing_table_paused = 4,
+};
+
+struct TimingHeader {
+    uint32_t magic = kTimingMagic, version = kTimingVersion;
+    uint64_t monotonic_ns = 0;     // observation time from steady_clock, independent of game/shell time
+    uint32_t canvases = 0, tables = 0, rows = 0, edges = 0, wires = 0, flags = 0;
+};
+static_assert(sizeof(TimingHeader) == 40);
+
+// Canvas identifiers are snapshot-local ordinals (not pointers); parents use an earlier ordinal or -1 for the root.
+struct TimingCanvas {
+    int32_t parent_canvas = -1, parent_module = -1, parent_row = -1;
+    uint32_t module_count = 0;
+    uint64_t monotonic_ns = 0;     // this canvas's own observation start
+};
+static_assert(sizeof(TimingCanvas) == 24);
+
+struct TimingTableHead {
+    uint64_t uuid = 0, runs = 0;  // UUID is zero where none was assigned
+    double wall_seconds = 0.;     // elapsed table wall time, including any nested canvas wait; not process CPU time
+    int32_t canvas = -1, module = -1, mode = -1;
+    uint32_t flags = 0, row_count = 0, name_bytes = 0; // followed by the exact table identity bytes
+};
+static_assert(sizeof(TimingTableHead) == 48);
+struct TimingTable {
+    TimingTableHead head{};
+    std::string name;             // empty for unnamed tables; the canvas ordinal/module index stays available
+};
+struct TimingRowHead {
+    int32_t canvas = -1, module = -1, row = -1, kind = -1;
+    int32_t tool = -1, tool_origin = -1;
+    uint32_t name_bytes = 0;      // followed by the declared plugin id bytes (empty for builtin and Input/Output rows)
+};
+static_assert(sizeof(TimingRowHead) == 28);
+struct TimingRow {
+    TimingRowHead head{};
+    std::string name;
+};
+
+struct TimingEdge {
+    int32_t canvas = -1, from_module = -1, from_contact = -1, to_module = -1, to_contact = -1, type = 0;
+};
+static_assert(sizeof(TimingEdge) == 24);
+struct TimingWire {
+    int32_t from_canvas = -1, from_module = -1, from_contact = -1;
+    int32_t to_canvas = -1, to_module = -1, to_contact = -1;
+    int32_t plugged = 0; // either canvas ordinal may be -1 when that endpoint lies outside the observed subtree
+};
+static_assert(sizeof(TimingWire) == 28);
+
+struct TimingSnapshot {
+    TimingHeader header;
+    std::vector<TimingCanvas> canvases;
+    std::vector<TimingTable> tables;
+    std::vector<TimingRow> rows;
+    std::vector<TimingEdge> edges;
+    std::vector<TimingWire> wires;
+};
+
+// A table/row is addressed by the canvas ordinal and its local index. Check the record association
+// before a consumer uses these indices to populate a layout or shader buffer.
+inline bool valid_timing_topology(const TimingSnapshot& s) {
+    if (s.canvases.empty()) return false;
+    const auto module_exists = [&](int32_t canvas, int32_t module) {
+        return canvas >= 0 && size_t(canvas) < s.canvases.size() && module >= 0 &&
+               uint32_t(module) < s.canvases[size_t(canvas)].module_count;
+    };
+    size_t table_index = 0, row_index = 0;
+    for (size_t ci = 0; ci < s.canvases.size(); ++ci) {
+        const auto& canvas = s.canvases[ci];
+        if (ci == 0) {
+            if (canvas.parent_canvas != -1 || canvas.parent_module != -1 || canvas.parent_row != -1) return false;
+        } else if (canvas.parent_canvas < 0 || size_t(canvas.parent_canvas) >= ci ||
+                   !module_exists(canvas.parent_canvas, canvas.parent_module) || canvas.parent_row < 0) return false;
+        if (canvas.module_count > s.tables.size() - table_index) return false;
+        for (uint32_t m = 0; m < canvas.module_count; ++m) {
+            const auto& t = s.tables[table_index++].head;
+            if (t.canvas < 0 || size_t(t.canvas) != ci || t.module < 0 || uint32_t(t.module) != m ||
+                t.mode < -1 || t.mode > 3 || !std::isfinite(t.wall_seconds) || t.wall_seconds < 0. ||
+                t.row_count > s.rows.size() - row_index) return false;
+            int32_t previous = -1;
+            for (uint32_t k = 0; k < t.row_count; ++k) {
+                const auto& row = s.rows[row_index++].head;
+                if (row.canvas != t.canvas || row.module != t.module || row.row <= previous) return false;
+                previous = row.row;
+            }
+        }
+    }
+    if (table_index != s.tables.size() || row_index != s.rows.size()) return false;
+    for (const auto& edge : s.edges)
+        if (!module_exists(edge.canvas, edge.from_module) || !module_exists(edge.canvas, edge.to_module)) return false;
+    for (const auto& wire : s.wires)
+        if ((wire.from_canvas >= 0 && !module_exists(wire.from_canvas, wire.from_module)) ||
+            (wire.to_canvas >= 0 && !module_exists(wire.to_canvas, wire.to_module)) ||
+            wire.from_canvas < -1 || wire.to_canvas < -1 || (wire.from_canvas < 0 && wire.to_canvas < 0) ||
+            (wire.plugged != 0 && wire.plugged != 1)) return false;
+    return true;
+}
+
+inline std::vector<uint8_t> timing_request(uint64_t tag, bool enable_measurement = false) {
+    return request(Op::TimingSnapshot, tag, -1, -1, enable_measurement ? 1 : 0, -1, "", nullptr, 0);
+}
+
+inline bool is_timing_request(const RequestHead& head) {
+    return head.op == static_cast<uint32_t>(Op::TimingSnapshot);
+}
+inline bool valid_timing_request(const RequestHead& head) {
+    return is_timing_request(head) && head.text_bytes == 0 && head.data_bytes == 0 &&
+           (head.a == 0 || head.a == 1);
+}
+
+namespace timing_detail {
+template<class T> void append(std::vector<uint8_t>& bytes, const T& value) {
+    const auto* p = reinterpret_cast<const uint8_t*>(&value);
+    bytes.insert(bytes.end(), p, p + sizeof(value));
+}
+inline void append(std::vector<uint8_t>& bytes, const std::string& text) {
+    bytes.insert(bytes.end(), text.begin(), text.end());
+}
+struct Reader {
+    const uint8_t* bytes;
+    size_t length, offset = 0;
+    size_t remaining() const { return length - offset; }
+    template<class T> bool read(T& value) {
+        if (sizeof(value) > remaining()) return false;
+        std::memcpy(&value, bytes + offset, sizeof(value));
+        offset += sizeof(value);
+        return true;
+    }
+    bool text(std::string& value, size_t n) {
+        if (n > remaining()) return false;
+        value.assign(reinterpret_cast<const char*>(bytes + offset), n);
+        offset += n;
+        return true;
+    }
+};
+} // namespace timing_detail
+
+inline bool encode_timing_snapshot(const Result& result, const TimingSnapshot& snapshot, std::vector<uint8_t>& bytes) {
+    const size_t max_count = std::numeric_limits<uint32_t>::max();
+    if (result.magic != kResultMagic || result.op != static_cast<uint32_t>(Op::TimingSnapshot) || result.status != 1 ||
+        result.value < 0 || size_t(result.value) != snapshot.tables.size() ||
+        snapshot.canvases.empty() || snapshot.canvases.size() > max_count ||
+        snapshot.tables.size() > max_count || snapshot.rows.size() > max_count ||
+        snapshot.edges.size() > max_count || snapshot.wires.size() > max_count || !valid_timing_topology(snapshot))
+        return false;
+    for (const auto& t : snapshot.tables) if (t.name.size() > max_count) return false;
+    for (const auto& r : snapshot.rows) if (r.name.size() > max_count) return false;
+    using timing_detail::append;
+    std::vector<uint8_t> encoded;
+    TimingHeader h = snapshot.header;
+    h.magic = kTimingMagic; h.version = kTimingVersion;
+    h.canvases = uint32_t(snapshot.canvases.size()); h.tables = uint32_t(snapshot.tables.size());
+    h.rows = uint32_t(snapshot.rows.size()); h.edges = uint32_t(snapshot.edges.size());
+    h.wires = uint32_t(snapshot.wires.size());
+    append(encoded, result);
+    append(encoded, h);
+    for (const auto& canvas : snapshot.canvases) append(encoded, canvas);
+    for (const auto& table : snapshot.tables) {
+        auto t = table.head; t.name_bytes = uint32_t(table.name.size());
+        append(encoded, t); append(encoded, table.name);
+    }
+    for (const auto& row : snapshot.rows) {
+        auto r = row.head; r.name_bytes = uint32_t(row.name.size());
+        append(encoded, r); append(encoded, row.name);
+    }
+    for (const auto& edge : snapshot.edges) append(encoded, edge);
+    for (const auto& wire : snapshot.wires) append(encoded, wire);
+    bytes = std::move(encoded);
+    return true;
+}
+
+inline bool decode_timing_snapshot(const uint8_t* bytes, size_t length, Result& result, TimingSnapshot& snapshot) {
+    if (!bytes) return false;
+    timing_detail::Reader r{bytes, length};
+    Result reply;
+    TimingSnapshot next;
+    auto& h = next.header;
+    if (!r.read(reply) || reply.magic != kResultMagic || reply.op != static_cast<uint32_t>(Op::TimingSnapshot) ||
+        reply.status != 1 || reply.value < 0 || !r.read(h) || h.magic != kTimingMagic || h.version != kTimingVersion ||
+        !h.canvases || uint32_t(reply.value) != h.tables)
+        return false;
+    const uint64_t minimum = uint64_t(h.canvases)*sizeof(TimingCanvas) + uint64_t(h.tables)*sizeof(TimingTableHead) +
+        uint64_t(h.rows)*sizeof(TimingRowHead) + uint64_t(h.edges)*sizeof(TimingEdge) + uint64_t(h.wires)*sizeof(TimingWire);
+    if (minimum > r.remaining()) return false;
+    next.canvases.resize(h.canvases); next.tables.resize(h.tables); next.rows.resize(h.rows);
+    next.edges.resize(h.edges); next.wires.resize(h.wires);
+    for (auto& canvas : next.canvases) if (!r.read(canvas)) return false;
+    for (auto& table : next.tables)
+        if (!r.read(table.head) || !r.text(table.name, table.head.name_bytes) ||
+            !std::isfinite(table.head.wall_seconds) || table.head.wall_seconds < 0.) return false;
+    for (auto& row : next.rows) if (!r.read(row.head) || !r.text(row.name, row.head.name_bytes)) return false;
+    for (auto& edge : next.edges) if (!r.read(edge)) return false;
+    for (auto& wire : next.wires) if (!r.read(wire)) return false;
+    if (r.remaining() || !valid_timing_topology(next)) return false;
+    result = reply;
+    snapshot = std::move(next);
+    return true;
+}
+
+} // namespace nodus::canvas_hook

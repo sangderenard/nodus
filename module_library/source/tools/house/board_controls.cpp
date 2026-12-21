@@ -1,5 +1,6 @@
 // A board's controls and the house's control desk. Machine code: compiled with STUDIO_MACHINE_ROW.
 #include "board_controls.h"
+#include "inventory.h"
 
 #include "row_settings.h"
 #include "tool_api.h"
@@ -8,6 +9,7 @@
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -49,13 +51,28 @@ public:
             return values && storage && std::string_view(storage) == "float64" ?
                 std::span<double>(values, std::size_t(count)) : std::span<double>{};
         };
+        // Firmware momentary inputs can be scalar floats or one byte per logical pin.
+        const auto pulse = [&](const char* name,std::size_t index,double value) {
+            if (auto f=field(name); index<f.size()) { f[index]=value; return true; }
+            std::uint64_t count{};
+            const char* storage{};
+            auto* bytes=static_cast<std::uint8_t*>(table.field(table.host,name,&count,&storage));
+            if (!bytes || !storage || std::string_view(storage)!="uint8" || index>=count) return false;
+            bytes[index]=value!=0.;
+            return true;
+        };
         // Last turn's pulses end.
-        for (const auto& [name, index] : pulsed_) if (auto f = field(name.c_str()); index < f.size()) f[index] = 0.;
+        for (const auto& [name,index] : pulsed_) pulse(name.c_str(),index,0.);
         pulsed_.clear();
         std::size_t used{};
         for (BoardControl c{}; ports.consume(ports.host, 0, &c, sizeof(c), &used);) {
             if (used != sizeof(c)) continue;
             c.field.back() = 0;
+            if (c.op == BoardControl::pulse) {
+                if (c.index >= 0 && std::isfinite(c.value) && pulse(c.field.data(),std::size_t(c.index),c.value))
+                    pulsed_.emplace_back(c.field.data(),std::size_t(c.index));
+                continue;
+            }
             auto f = field(c.field.data());
             if (f.empty() || !std::isfinite(c.value)) continue;
             if (c.op == BoardControl::fill) { std::ranges::fill(f, c.value); continue; }
@@ -65,7 +82,6 @@ public:
             case BoardControl::set: v = c.value; break;
             case BoardControl::add: v = std::clamp(v + c.value, c.lo, c.hi); break;
             case BoardControl::cycle: v = c.hi > 0. ? std::fmod(v + c.value + c.hi, c.hi) : v; break;
-            case BoardControl::pulse: v = c.value; pulsed_.emplace_back(c.field.data(), std::size_t(c.index)); break;
             default: break;
             }
         }
@@ -84,21 +100,39 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    // Settings: the number of boards (magic 'HCDK', version 1).
+    // Settings: the number of boards (HCDK v1) plus the optional placed face controls (v2).
     bool serialize(OutputArchive& out) const override {
-        return ControlDeskSettings{boards_}.serialize(out);
+        return ControlDeskSettings{boards_,faces_}.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};
         int boards{};
-        if (!house::open_settings(r, house::magic("HCDK"), 1) || !r(boards).ok || boards < 1 || boards > 256) return false;
+        std::uint32_t magic{}, version{};
+        if (!r(magic)(version)(boards).ok || magic != house::magic("HCDK") || (version != 1 && version != 2) ||
+            boards < 1 || boards > 256) return false;
+        std::vector<ControlFace> faces;
+        if (version == 2) {
+            std::uint64_t count{};
+            if (!r(count).ok || count > house::Reader::kMaxCount) return false;
+            faces.resize(std::size_t(count));
+            for (auto& face : faces)
+                r(face.board)(face.field)(face.center)(face.right)(face.up)(face.normal)(face.half);
+            if (!r.ok) return false;
+            for (const auto& face : faces)
+                if (face.board<0 || face.board>=boards || face.field.empty() || face.field.size()>=BoardControl{}.field.size() ||
+                    face.half[0]<=0. || face.half[1]<=0.) return false;
+        }
         boards_ = boards;
+        faces_=std::move(faces);
         waiting_.assign(std::size_t(boards_), {});
+        unmatched_.clear();
         return true;
     }
-    int32_t row_port_count() const override { return 1 + boards_; }
+    int32_t row_port_count() const override { return 1 + boards_ + (faces_.empty()?0:2); }
     ToolRowPort row_port(int32_t pin) const override {
         if (pin == 0) return {ToolPortKind::Argument, 0.f, .1f, "orders", sizeof(BoardControlOrder)};
+        if (!faces_.empty() && pin==boards_+1) return {ToolPortKind::Argument,0.f,.45f,"aimed controls",sizeof(InventoryPickupRay)};
+        if (!faces_.empty() && pin==boards_+2) return {ToolPortKind::Return,1.f,.45f,"pickup ray",sizeof(InventoryPickupRay)};
         return {ToolPortKind::Return, 1.f, .1f + .01f * float(pin), "board", sizeof(BoardControl)};
     }
     void execute_stack(ToolStackContext& context) override {
@@ -108,14 +142,53 @@ public:
         std::size_t used{};
         for (BoardControlOrder o{}; ports.consume(ports.host, 0, &o, sizeof(o), &used);)
             if (used == sizeof(o) && o.board >= 0 && o.board < boards_) waiting_[std::size_t(o.board)].push_back(o.control);
+        if (!faces_.empty()) {
+            for (InventoryPickupRay ray{}; ports.consume(ports.host,boards_+1,&ray,sizeof(ray),&used);) {
+                if (used!=sizeof(ray)) continue;
+                if (const auto* face=aimed(ray)) {
+                    BoardControl pulse{};
+                    std::strncpy(pulse.field.data(),face->field.c_str(),pulse.field.size()-1);
+                    pulse.op=BoardControl::pulse;
+                    pulse.value=1.;
+                    waiting_[std::size_t(face->board)].push_back(pulse);
+                } else if (!ports.connected || ports.connected(ports.host,boards_+2)) {
+                    unmatched_.push_back(ray);
+                }
+            }
+            while (!unmatched_.empty() && ports.can_publish(ports.host,boards_+2,1) &&
+                   ports.publish(ports.host,boards_+2,&unmatched_.front(),sizeof(InventoryPickupRay)))
+                unmatched_.pop_front();
+        }
         for (int b = 0; b < boards_; ++b)
             for (auto& q = waiting_[std::size_t(b)]; !q.empty() && ports.can_publish(ports.host, 1 + b, 1) &&
                  ports.publish(ports.host, 1 + b, &q.front(), sizeof(BoardControl));) q.pop_front();
     }
 
 private:
+    const ControlFace* aimed(const InventoryPickupRay& ray) const {
+        const auto dot=[](const auto& a,const auto& b) { return a[0]*b[0]+a[1]*b[1]+a[2]*b[2]; };
+        if (!std::isfinite(ray.reach) || ray.reach<0. ||
+            !std::isfinite(dot(ray.direction,ray.direction)) || std::abs(dot(ray.direction,ray.direction)-1.)>1e-5)
+            return nullptr;
+        double nearest=std::min(1.65,ray.reach+.006);
+        const ControlFace* selected=nullptr;
+        for (const auto& face : faces_) {
+            const auto toward=dot(ray.direction,face.normal);
+            if (toward>=-.07) continue;
+            const std::array<double,3> from{face.center[0]-ray.eye[0],face.center[1]-ray.eye[1],face.center[2]-ray.eye[2]};
+            const auto hit=dot(from,face.normal)/toward;
+            if (!std::isfinite(hit) || hit<.02 || hit>=nearest) continue;
+            const std::array<double,3> offset{ray.direction[0]*hit-from[0],ray.direction[1]*hit-from[1],ray.direction[2]*hit-from[2]};
+            if (std::abs(dot(offset,face.right))>face.half[0] || std::abs(dot(offset,face.up))>face.half[1]) continue;
+            nearest=hit;
+            selected=&face;
+        }
+        return selected;
+    }
     int boards_{1};
     std::vector<std::deque<BoardControl>> waiting_;
+    std::vector<ControlFace> faces_;
+    std::deque<InventoryPickupRay> unmatched_;
 };
 
 } // namespace

@@ -440,6 +440,9 @@ typedef struct GP_TableEdgeBatchMetadata {
 // of typed tensor spec. Callers must provide `elem_size` and `type_id`.
 int32_t gp_table_edge_set_tensor_spec(GP_TableContext* ctx, int32_t edge_idx, const GP_TableEdgeTensorSpecTyped* spec);
 int32_t gp_table_edge_get_tensor_spec(GP_TableContext* ctx, int32_t edge_idx, GP_TableEdgeTensorSpecTyped* out_spec);
+// Change the retention policy in place at a quiescent graph boundary.
+// No samples, reader positions, or shared FIFO bindings are replaced.
+int32_t gp_table_edge_set_keep(GP_TableContext* ctx, int32_t edge_idx, int32_t keep);
 
 // Enable or disable simulator stepping for this table. When disabled the
 // table's `RopeSim` will not be advanced by table-side ticks. Defaults to enabled (1).

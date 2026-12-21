@@ -1,0 +1,438 @@
+#include "house/vcr_capture.h"
+#include "house/video_profile.h"
+#include "common/tensors/abstraction/tensor_abi.h"
+#include "exec_row.h"
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <optional>
+
+namespace studio::machines {
+class VcrCapture final : public ITool {
+    VcrSettings settings_;
+    std::ofstream output_;
+    std::ofstream camera_output_;
+    std::ofstream camera_frames_;
+    std::filesystem::path take_;
+    VcrReceipt state_{};
+    std::optional<VcrReceipt> receipt_;
+    bool failed_{};
+    nodus::exec::Child encoder_;
+    std::optional<VcrOrder> pending_frame_;
+    std::vector<std::string> pending_bytes_;
+    bool compressed_active_{}, finishing_{}, playback_encoding_{};
+    std::optional<PanoramaFrame> panorama_;
+    std::optional<PanoramaReceipt> panorama_receipt_;
+    bool panorama_sent_{};
+public:
+    const char* id_cstr() const noexcept override { return "vcr_capture"; }
+    const char* name_cstr() const noexcept override { return "VCR Capture"; }
+    void initialize(const ToolInitContext&) override {}
+    void shutdown() override { if (output_.is_open()) output_.close(); if(camera_output_.is_open()) camera_output_.close(); if(camera_frames_.is_open()) camera_frames_.close(); encoder_.stop(); }
+    void tick(double,HostAPI&) override {}
+    void render(RenderContext&) override {}
+    bool serialize(OutputArchive& out) const override { return settings_.serialize(out); }
+    bool deserialize(InputArchive& in) override {
+        VcrSettings settings;
+        if (!settings.deserialize(in)) return false;
+        settings_=std::move(settings);
+        return true;
+    }
+    int32_t row_port_count() const override { return 4; }
+    ToolRowPort row_port(int32_t pin) const override {
+        if (!pin) return {ToolPortKind::Argument,0.f,.5f,"record stream",sizeof(VcrOrder)};
+        if (pin==1) return {ToolPortKind::Return,1.f,.5f,"record receipt",sizeof(VcrReceipt)};
+        if (pin==2) return {ToolPortKind::Argument,0.f,.8f,"panorama image",sizeof(PanoramaFrame)};
+        return {ToolPortKind::Return,1.f,.8f,"panorama receipt",sizeof(PanoramaReceipt)};
+    }
+    void execute_stack(ToolStackContext& context) override {
+        context.succeeded=true;
+        if (!context.row_ports) return;
+        const auto& p=*context.row_ports;
+        if (receipt_) {
+            if (!p.can_publish(p.host,1,1) || !p.publish(p.host,1,&*receipt_,sizeof(VcrReceipt))) return;
+            receipt_.reset();
+        }
+        if (panorama_receipt_) {
+            if (!p.can_publish(p.host,3,1) || !p.publish(p.host,3,&*panorama_receipt_,sizeof(PanoramaReceipt))) return;
+            panorama_receipt_.reset();
+        }
+        if (panorama_) { advance_panorama(); return; }
+        if (!compressed_active_ && !output_.is_open() && p.can_publish(p.host,3,1)) {
+            PanoramaFrame image{};
+            std::size_t bytes{};
+            if (p.consume(p.host,2,&image,sizeof(image),&bytes)) {
+                if (bytes!=sizeof(image)) throw std::runtime_error("Invalid panorama image packet");
+                start_panorama(image);
+                return;
+            }
+        }
+        // The result lane is bounded too. Leave the request in its FIFO
+        // while the last boundary receipt has nowhere to go.
+        if (!p.can_publish(p.host,1,1)) return;
+        if (!settings_.ffmpeg.empty()) {
+            execute_compressed(p);
+            if (receipt_ && p.publish(p.host,1,&*receipt_,sizeof(VcrReceipt))) receipt_.reset();
+            return;
+        }
+        VcrOrder order{};
+        size_t bytes{};
+        if (!p.consume(p.host,0,&order,sizeof(order),&bytes)) return;
+        if (bytes!=sizeof(order)) throw std::runtime_error("Invalid VCR order");
+        switch (order.operation) {
+            case VcrOperation::begin: begin(order.ticket); break;
+            case VcrOperation::frame:
+                append(order);
+                receipt_=state_;
+                receipt_->ticket=order.ticket;
+                receipt_->operation=VcrOperation::frame;
+                receipt_->status=output_.is_open() && !failed_ && order.ticket==state_.ticket;
+                break;
+            case VcrOperation::finish: finish(order.ticket); break;
+            default: throw std::runtime_error("Unknown VCR operation");
+        }
+        if (receipt_ && p.publish(p.host,1,&*receipt_,sizeof(VcrReceipt))) receipt_.reset();
+    }
+private:
+    bool begin_camera_index(std::uint64_t ticket) {
+        camera_frames_.clear();
+        camera_frames_.open(take_/"camera.frames.part",std::ios::binary);
+        const RecordedCameraHeader header{house::magic("VCPF"),1,ticket};
+        camera_frames_.write(reinterpret_cast<const char*>(&header),sizeof(header));
+        if (camera_frames_) return true;
+        if (camera_frames_.is_open()) camera_frames_.close();
+        return false;
+    }
+
+    void record_camera(const RecordedCameraPose& camera) {
+        const RecordedCameraFrame record{state_.frames-1,camera};
+        camera_frames_.write(reinterpret_cast<const char*>(&record),sizeof(record));
+        failed_ |= !camera_frames_;
+        if (!camera.frame_order) return;
+        if (!camera_output_.is_open()) camera_output_.open(take_/"camera.jsonl.part",std::ios::binary);
+        camera_output_<<std::setprecision(17)<<"{\"frame\":"<<record.ordinal<<",\"order\":"<<camera.frame_order
+            <<",\"panoramic\":"<<(camera.panoramic?"true":"false")<<",\"eye\":["<<camera.eye[0]<<','<<camera.eye[1]<<','<<camera.eye[2]
+            <<"],\"direction\":["<<camera.direction[0]<<','<<camera.direction[1]<<','<<camera.direction[2]<<"]}\n";
+        failed_ |= !camera_output_;
+    }
+
+    void finish_camera_index(std::error_code& error) {
+        if (camera_output_.is_open()) {
+            camera_output_.close();
+            if (!failed_ && !error && camera_output_) std::filesystem::rename(take_/"camera.jsonl.part",take_/"camera.jsonl",error);
+            failed_ |= bool(error) || !camera_output_;
+        }
+        if (camera_frames_.is_open()) {
+            camera_frames_.close();
+            if (!failed_ && !error && camera_frames_) std::filesystem::rename(take_/"camera.frames.part",take_/"camera.frames",error);
+            failed_ |= bool(error) || !camera_frames_;
+        }
+    }
+    void start_panorama(PanoramaFrame frame) {
+        struct Owner {
+            std::uint64_t handle;
+            ~Owner() { if(handle) nodus_tensor_destroy(handle); }
+        } pixels{frame.pixels};
+        const auto& request=frame.request;
+        NodusTensorDesc desc{};
+        if (!request.ticket || request.ticket!=state_.ticket || !state_.status || settings_.ffmpeg.empty() ||
+            !pixels.handle || nodus_tensor_describe(pixels.handle,&desc)!=NODUS_OK || desc.dtype!=NODUS_DTYPE_U8 ||
+            desc.rank!=3 || desc.shape[2]!=4 || desc.shape[0]!=request.height || desc.shape[1]!=request.width ||
+            !request.height || request.width!=2*request.height || request.width>8192) {
+            panorama_receipt_=PanoramaReceipt{request.ticket,0};
+            return;
+        }
+        pending_bytes_.emplace_back(std::size_t(request.width)*request.height*4,'\0');
+        auto& rgba=pending_bytes_.back();
+        if (nodus_tensor_read(pixels.handle,0,rgba.data(),rgba.size())!=static_cast<int64_t>(rgba.size())) {
+            pending_bytes_.clear();
+            panorama_receipt_=PanoramaReceipt{request.ticket,0};
+            return;
+        }
+        nodus::exec::Program program{settings_.ffmpeg,
+            {"-hide_banner","-loglevel","error","-nostdin","-n","-f","rawvideo","-pixel_format","rgba",
+             "-video_size",std::to_string(request.width)+"x"+std::to_string(request.height),"-i","pipe:0",
+             "-frames:v","1","-c:v","libwebp","-lossless","1","-pix_fmt","bgra","-f","webp","panorama.webp.part"},
+            take_.generic_string(),nodus::exec::declared_core_roots(),{settings_.directory}};
+        std::string why;
+        if (!encoder_.start(program,why,true)) {
+            std::fprintf(stderr,"[VCR] Panorama encoder: %s\n",why.c_str());
+            pending_bytes_.clear();
+            panorama_receipt_=PanoramaReceipt{request.ticket,0};
+            return;
+        }
+        frame.pixels=0;
+        panorama_=frame;
+        panorama_sent_=false;
+    }
+
+    void advance_panorama() {
+        if (!panorama_sent_ && encoder_.running()) {
+            if (!encoder_.try_send_many(pending_bytes_,pending_bytes_.front().size())) return;
+            pending_bytes_.clear();
+            encoder_.finish_input();
+            panorama_sent_=true;
+        }
+        if (!encoder_.finished()) return;
+        std::error_code error;
+        bool success=panorama_sent_ && encoder_.exit_code()==0;
+        if (success) {
+            const auto size=std::filesystem::file_size(take_/"panorama.webp.part",error);
+            success=!error && size>0;
+            if (success) std::filesystem::rename(take_/"panorama.webp.part",take_/"panorama.webp",error);
+            success=success && !error;
+        }
+        if (success) {
+            const auto& request=panorama_->request;
+            const auto partial=take_/"panorama.json.part";
+            std::ofstream file(partial,std::ios::binary);
+            file<<std::setprecision(17)<<"{\"ticket\":"<<request.ticket<<",\"room\":"<<request.room
+                <<",\"eye\":["<<request.eye[0]<<","<<request.eye[1]<<","<<request.eye[2]<<"]"
+                <<",\"render_generation\":"<<panorama_->render_generation<<",\"width\":"<<request.width
+                <<",\"height\":"<<request.height<<"}\n";
+            file.close();
+            if (file) std::filesystem::rename(partial,take_/"panorama.json",error);
+            success=bool(file) && !error;
+            if (success) {
+                const RecordedPanoramaPose pose{house::magic("VCPP"),1,request,panorama_->render_generation};
+                const auto native_partial=take_/"panorama.pose.part";
+                std::ofstream native(native_partial,std::ios::binary);
+                native.write(reinterpret_cast<const char*>(&pose),sizeof(pose));
+                native.close();
+                if (native) std::filesystem::rename(native_partial,take_/"panorama.pose",error);
+                success=bool(native) && !error;
+            }
+        }
+        panorama_receipt_=PanoramaReceipt{panorama_->request.ticket,success?1u:0u};
+        encoder_.stop();
+        panorama_.reset();
+        pending_bytes_.clear();
+        panorama_sent_=false;
+    }
+
+    void complete_encoded() {
+        if (finishing_ && !encoder_.finished()) return;
+        if (playback_encoding_) {
+            std::error_code error;
+            const auto size=std::filesystem::file_size(take_/"playback.mp4.part",error);
+            if (!error && size && encoder_.exit_code()==0)
+                std::filesystem::rename(take_/"playback.mp4.part",take_/"playback.mp4",error);
+            if (error || !size || encoder_.exit_code()!=0)
+                std::fprintf(stderr,"[VCR] Browser delivery encode failed for %llu\n",static_cast<unsigned long long>(state_.ticket));
+            encoder_.stop();
+            playback_encoding_=finishing_=compressed_active_=false;
+            state_.operation=VcrOperation::finish;
+            state_.status=1;  // the authoritative FFV1 archive is already complete
+            receipt_=state_;
+            return;
+        }
+        std::error_code error;
+        failed_=failed_ || !state_.frames || !finishing_ || encoder_.exit_code()!=0;
+        if (!failed_) {
+            const auto size=std::filesystem::file_size(take_/"frames.mkv.part",error);
+            if (!error && size) std::filesystem::rename(take_/"frames.mkv.part",take_/"frames.mkv",error);
+            else failed_=true;
+        }
+        finish_camera_index(error);
+        encoder_.stop();
+        if (!(failed_ || error) && state_.width%2==0 && state_.height%2==0) {
+            // A presentation copy is made once, after the ordered lossless
+            // recording exists. Both files remain available for retrieval.
+            nodus::exec::Program program{settings_.ffmpeg,
+                {"-hide_banner","-loglevel","error","-nostdin","-n","-i","frames.mkv","-an","-c:v","libx264",
+                 "-preset","medium","-crf","16","-pix_fmt","yuv420p","-movflags","+faststart","-f","mp4","playback.mp4.part"},
+                take_.generic_string(),nodus::exec::declared_core_roots(),{settings_.directory}};
+            std::string why;
+            if (encoder_.start(program,why,true)) {
+                encoder_.finish_input();
+                playback_encoding_=true;
+                return;
+            }
+            std::fprintf(stderr,"[VCR] Browser delivery encoder: %s\n",why.c_str());
+        }
+        finishing_=compressed_active_=false;
+        state_.operation=VcrOperation::finish;
+        state_.status=!(failed_ || error);
+        receipt_=state_;
+    }
+
+    void accept_encoded_frame() {
+        if (!pending_frame_) return;
+        if (!failed_ && encoder_.running()) {
+            // One frame of pending input; the existing exec pipe refuses
+            // the next one until the child makes room for its bytes.
+            if (!encoder_.try_send_many(pending_bytes_,pending_bytes_.front().size())) return;
+            ++state_.frames;
+            record_camera(pending_frame_->camera);
+            nodus::video_profile::mark("vcr_written",pending_frame_->pixels,state_.frames);
+        } else failed_=true;
+        receipt_=state_;
+        receipt_->ticket=pending_frame_->ticket;
+        receipt_->operation=VcrOperation::frame;
+        receipt_->status=compressed_active_ && !failed_;
+        pending_frame_.reset();
+        pending_bytes_.clear();
+    }
+
+    void prepare_encoded_frame(const VcrOrder& order) {
+        struct Owner {
+            std::uint64_t handle;
+            ~Owner() { if(handle) nodus_tensor_destroy(handle); }
+        } pixels{order.pixels};
+        pending_frame_=order;
+        NodusTensorDesc desc{};
+        if (!compressed_active_ || order.ticket!=state_.ticket || failed_ ||
+            (order.sequence && order.sequence!=state_.frames+1) || !pixels.handle ||
+            nodus_tensor_describe(pixels.handle,&desc)!=NODUS_OK || desc.dtype!=NODUS_DTYPE_U8 ||
+            desc.rank!=3 || desc.shape[2]!=4 || !desc.shape[0] || !desc.shape[1] ||
+            desc.shape[0]>16384 || desc.shape[1]>16384) {
+            failed_=true;
+            accept_encoded_frame();
+            return;
+        }
+        const auto height=static_cast<std::uint32_t>(desc.shape[0]);
+        const auto width=static_cast<std::uint32_t>(desc.shape[1]);
+        if (state_.frames && (width!=state_.width || height!=state_.height)) {
+            failed_=true;
+            accept_encoded_frame();
+            return;
+        }
+        if (!state_.frames) {
+            state_.width=width;
+            state_.height=height;
+            nodus::exec::Program program{settings_.ffmpeg,
+                {"-hide_banner","-loglevel","error","-nostdin","-n","-f","rawvideo","-pixel_format","rgba",
+                 "-video_size",std::to_string(width)+"x"+std::to_string(height),"-framerate","25","-i","pipe:0",
+                 "-an","-c:v","ffv1","-level",width<16 || height<16 ? "1" : "3","-coder","1","-context","1","-g","1"},
+                take_.generic_string(),nodus::exec::declared_core_roots(),{settings_.directory}};
+            // FFmpeg's level-3 sliced encoder cannot faithfully represent
+            // very small frames. Level 1 preserves their full BGRA bytes.
+            if (width>=16 && height>=16) program.arguments.insert(program.arguments.end(),{"-slicecrc","1"});
+            program.arguments.insert(program.arguments.end(),{"-pix_fmt","bgra","-f","matroska","frames.mkv.part"});
+            std::string why;
+            if (!encoder_.start(program,why,true)) {
+                std::fprintf(stderr,"[VCR] FFmpeg: %s\n",why.c_str());
+                failed_=true;
+                accept_encoded_frame();
+                return;
+            }
+        }
+        pending_bytes_.emplace_back(std::size_t(width)*height*4,'\0');
+        auto& rgba=pending_bytes_.back();
+        if (nodus_tensor_read(pixels.handle,0,rgba.data(),rgba.size())!=static_cast<int64_t>(rgba.size())) failed_=true;
+        accept_encoded_frame();
+    }
+
+    void execute_compressed(const ToolRowPortAccess& p) {
+        if (finishing_) { complete_encoded(); return; }
+        if (pending_frame_) { accept_encoded_frame(); return; }
+        VcrOrder order{};
+        size_t bytes{};
+        if (!p.consume(p.host,0,&order,sizeof(order),&bytes)) return;
+        if (bytes!=sizeof(order)) throw std::runtime_error("Invalid VCR order");
+        switch (order.operation) {
+            case VcrOperation::begin: {
+                if (!order.ticket || compressed_active_) {
+                    receipt_=VcrReceipt{order.ticket,0,0,0,VcrOperation::begin,0};
+                    return;
+                }
+                std::error_code error;
+                const auto dir=std::filesystem::u8path(settings_.directory);
+                std::filesystem::create_directories(dir,error);
+                take_=dir/("take-"+std::to_string(order.ticket));
+                camera_output_.clear();
+                compressed_active_=!error && std::filesystem::create_directory(take_,error) && begin_camera_index(order.ticket);
+                failed_=!compressed_active_;
+                state_={order.ticket,0,0,0,VcrOperation::begin,compressed_active_?1u:0u};
+                receipt_=state_;
+                return;
+            }
+            case VcrOperation::frame: prepare_encoded_frame(order); return;
+            case VcrOperation::finish:
+                if (!compressed_active_ || order.ticket!=state_.ticket) {
+                    receipt_=VcrReceipt{order.ticket,0,0,0,VcrOperation::finish,0};
+                    return;
+                }
+                if (!state_.frames) { complete_encoded(); return; }
+                encoder_.finish_input();
+                finishing_=true;
+                complete_encoded();
+                return;
+            default: throw std::runtime_error("Unknown VCR order");
+        }
+    }
+
+    void begin(std::uint64_t ticket) {
+        if (!ticket || output_.is_open()) {
+            receipt_=VcrReceipt{ticket,0,0,0,VcrOperation::begin,0};
+            return;
+        }
+        std::error_code error;
+        const auto dir=std::filesystem::u8path(settings_.directory);
+        std::filesystem::create_directories(dir,error);
+        take_=dir/("take-"+std::to_string(ticket));
+        const bool created=!error && std::filesystem::create_directory(take_,error);
+        output_.clear();
+        camera_output_.clear();
+        if (created) output_.open(take_/"frames.rgba.part",std::ios::binary);
+        failed_=!output_.is_open() || !begin_camera_index(ticket);
+        if (failed_ && output_.is_open()) output_.close();
+        state_={ticket,0,0,0,VcrOperation::begin,failed_?0u:1u};
+        receipt_=state_;
+    }
+    void append(const VcrOrder& order) {
+        struct Owner {
+            std::uint64_t handle;
+            ~Owner() { if(handle) nodus_tensor_destroy(handle); }
+        } pixels{order.pixels};
+        if (order.ticket!=state_.ticket || !output_.is_open() || failed_) return;
+        if (order.sequence && order.sequence!=state_.frames+1) {
+            failed_=true;
+            return;
+        }
+        NodusTensorDesc desc{};
+        if (!pixels.handle || nodus_tensor_describe(pixels.handle,&desc)!=NODUS_OK ||
+            desc.dtype!=NODUS_DTYPE_U8 || desc.rank!=3 || desc.shape[2]!=4 ||
+            !desc.shape[0] || !desc.shape[1] || desc.shape[0]>16384 || desc.shape[1]>16384) {
+            failed_=true;
+            return;
+        }
+        const auto height=static_cast<std::uint32_t>(desc.shape[0]);
+        const auto width=static_cast<std::uint32_t>(desc.shape[1]);
+        if (state_.frames && (width!=state_.width || height!=state_.height)) {
+            failed_=true;
+            return;
+        }
+        state_.width=width;
+        state_.height=height;
+        std::vector<std::uint8_t> rgba(std::size_t(width)*height*4);
+        if (nodus_tensor_read(pixels.handle,0,rgba.data(),rgba.size())!=static_cast<int64_t>(rgba.size())) {
+            failed_=true;
+            return;
+        }
+        output_.write(reinterpret_cast<const char*>(rgba.data()),static_cast<std::streamsize>(rgba.size()));
+        failed_=!output_;
+        if (!failed_) {
+            ++state_.frames;
+            record_camera(order.camera);
+            nodus::video_profile::mark("vcr_written",order.pixels,state_.frames);
+        }
+    }
+    void finish(std::uint64_t ticket) {
+        if (ticket!=state_.ticket || !output_.is_open()) {
+            receipt_=VcrReceipt{ticket,0,0,0,VcrOperation::finish,0};
+            return;
+        }
+        output_.close();
+        std::error_code error;
+        failed_=failed_ || !output_ || !state_.frames;
+        if (!failed_) std::filesystem::rename(take_/"frames.rgba.part",take_/"frames.rgba",error);
+        finish_camera_index(error);
+        state_.operation=VcrOperation::finish;
+        state_.status=!failed_ && !error;
+        receipt_=state_;
+    }
+};
+ITool* make_vcr_capture() { return new VcrCapture(); }
+}
+HOUSE_ROW_PLUGIN(studio::machines::make_vcr_capture())

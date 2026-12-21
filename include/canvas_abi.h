@@ -404,6 +404,10 @@ int gp_canvas_port_at(GP_CanvasContext* ctx, int ordinal, char* out_name, int ou
 int gp_canvas_add_tree_wire(GP_CanvasContext* ctx, int module, int contact, int writer, GP_TableContext* table, int edge);
 int gp_canvas_find_tree_wire(GP_CanvasContext* ctx, int module, int contact, int writer, GP_TableContext** out_table,
                              int* out_edge);
+// Multiple direct writers may feed one tool input. Each has its own FIFO.
+int gp_canvas_tree_wire_at(GP_CanvasContext* ctx, int module, int contact, int writer, int ordinal,
+                           GP_TableContext** out_table, int* out_edge);
+uint64_t gp_canvas_tree_wire_revision(GP_CanvasContext* ctx);
 // Unbind this canvas's end of the tree wire on (table, edge); 1 if it had one.
 int gp_canvas_remove_tree_wire(GP_CanvasContext* ctx, GP_TableContext* table, int edge);
 // This canvas's ROOT module index (the context-taking form of gp_canvas_get_root_module_idx), or -1.
@@ -597,6 +601,11 @@ int gp_canvas_get_module_row_count(GP_CanvasContext* ctx, int module_idx);
 int gp_canvas_get_module_row(GP_CanvasContext* ctx, int module_idx, int row_idx,
                              GP_CanvasModuleRowInfo* out_info,
                              char* plugin_id, int plugin_id_capacity);
+// Copy the declared row, without consulting its live tool instance (including a Free table's).
+// Consumes/produces are not computed. Returns the required plugin-id length, or -1 for an invalid row.
+int gp_canvas_get_declared_module_row(GP_CanvasContext* ctx, int module_idx, int row_idx,
+                                      GP_CanvasModuleRowInfo* out_info,
+                                      char* plugin_id, int plugin_id_capacity);
 // Select the module row-stack currency independently of edge FIFO type ids.
 // `contract` is ModuleStackContract (thread_manager.h).
 int gp_canvas_set_module_stack_contract(GP_CanvasContext* ctx, int module_idx, int contract);
@@ -667,6 +676,9 @@ int gp_canvas_get_persistent_workers(GP_CanvasContext* ctx, int* out_enabled);
 int gp_canvas_set_parallel_worker_limit(GP_CanvasContext* ctx, int limit);
 int gp_canvas_get_parallel_worker_limit(GP_CanvasContext* ctx, int* out_limit);
 int gp_canvas_wait_for_thread_manager(GP_CanvasContext* ctx);
+// Host-only scheduler boundary operations. They do not advance simulation time.
+int gp_canvas_suspend_workers(GP_CanvasContext* ctx);
+int gp_canvas_resume_workers(GP_CanvasContext* ctx);
 // Ticks submitted to the canvas's runtime and not yet completed (0: the runtime is between ticks). Never waits.
 int64_t gp_canvas_ticks_in_flight(GP_CanvasContext* ctx);
 // Optional per-canvas timing. Reading a sample does not step the graph.

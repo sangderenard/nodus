@@ -1,0 +1,107 @@
+#include "house/vcr_capture.h"
+#include "house/pixel_frame.h"
+#include "house/video_profile.h"
+#include <optional>
+
+namespace studio::machines {
+// Inline DVI receiver. It never skips a frame when armed, and forwards one
+// copy to the recorder before passing the original to the live matrix.
+class VcrTap final : public ITool {
+    VcrTapSettings settings_{};
+    std::uint64_t frame_{}, copy_{}, ticket_{};
+    std::optional<VcrOrder> control_;
+    bool recorded_{}, finish_wait_frame_{};
+    std::uint32_t record_sequence_{};
+    std::optional<RecordedCameraPose> camera_;
+public:
+    const char* id_cstr() const noexcept override { return "vcr_tap"; }
+    const char* name_cstr() const noexcept override { return "VCR DVI Tap"; }
+    bool serialize(OutputArchive& out) const override { return settings_.serialize(out); }
+    bool deserialize(InputArchive& in) override { return settings_.deserialize(in); }
+    void initialize(const ToolInitContext&) override {}
+    void shutdown() override {
+        if (frame_) nodus_tensor_destroy(frame_);
+        if (copy_) nodus_tensor_destroy(copy_);
+        frame_=copy_=ticket_=0;
+        control_.reset();
+        finish_wait_frame_=false;
+    }
+    void tick(double,HostAPI&) override {}
+    void render(RenderContext&) override {}
+    int32_t row_port_count() const override { return 5; }
+    ToolRowPort row_port(int32_t pin) const override {
+        switch (pin) {
+            case 0:return {ToolPortKind::Argument,0.f,.25f,"dvi in",8};
+            case 1:return {ToolPortKind::Argument,0.f,.75f,"record control",sizeof(VcrOrder)};
+            case 2:return {ToolPortKind::Return,1.f,.25f,"dvi out",8};
+            case 3:return {ToolPortKind::Return,1.f,.75f,"record stream",sizeof(VcrOrder)};
+            default:return {ToolPortKind::Argument,0.f,.85f,"recorded camera pose",sizeof(RecordedCameraPose)};
+        }
+    }
+    void execute_stack(ToolStackContext& context) override {
+        context.succeeded=true;
+        if (!context.row_ports) return;
+        const auto& p=*context.row_ports;
+        std::size_t bytes{};
+        if (!frame_) {
+            if (!control_) {
+                VcrOrder next{};
+                if (p.consume(p.host,1,&next,sizeof(next),&bytes)) {
+                    if (bytes!=sizeof(next) || next.pixels ||
+                        (next.operation!=VcrOperation::begin && next.operation!=VcrOperation::finish))
+                        throw std::runtime_error("Invalid VCR DVI control");
+                    control_=next;
+                    finish_wait_frame_=next.operation==VcrOperation::finish && next.ticket==ticket_ && ticket_;
+                }
+            }
+            if (control_ && !finish_wait_frame_) {
+                if (!p.can_publish(p.host,3,1) || !p.publish(p.host,3,&*control_,sizeof(VcrOrder))) return;
+                if (control_->operation==VcrOperation::begin && !ticket_) {
+                    ticket_=control_->ticket;
+                    record_sequence_=0;
+                }
+                if (control_->operation==VcrOperation::finish && ticket_==control_->ticket) ticket_=0;
+                control_.reset();
+            }
+            if (!p.can_publish(p.host,2,1) || (ticket_ && !p.can_publish(p.host,3,1))) return;
+            if (!p.consume(p.host,0,&frame_,sizeof(frame_),&bytes)) return;
+            if (bytes!=sizeof(frame_) || !pixel_frame_valid(frame_)) {
+                if (frame_) nodus_tensor_destroy(frame_);
+                frame_=0;
+                throw std::runtime_error("Invalid VCR DVI frame");
+            }
+            recorded_=!ticket_;
+        }
+        if (settings_.paired_camera && !camera_) {
+            RecordedCameraPose pose{};
+            if (!p.consume(p.host,4,&pose,sizeof(pose),&bytes)) return;
+            if (bytes!=sizeof(pose) || !pose.frame_order) throw std::runtime_error("Invalid VCR camera pose");
+            camera_=pose;
+        }
+        if (!recorded_) {
+            if (!p.can_publish(p.host,3,1)) return;
+            if (!copy_) copy_=pixel_frame_copy(frame_);
+            if (!copy_) throw std::runtime_error("Cannot copy VCR DVI frame");
+            const VcrOrder order{ticket_,copy_,VcrOperation::frame,record_sequence_+1,camera_.value_or(RecordedCameraPose{})};
+            if (!p.publish(p.host,3,&order,sizeof(order))) return;
+            ++record_sequence_;
+            nodus::video_profile::mark("vcr_input",frame_,copy_);
+            copy_=0;
+            recorded_=true;
+        }
+        if (p.can_publish(p.host,2,1) && p.publish(p.host,2,&frame_,sizeof(frame_))) {
+            frame_=0;
+            camera_.reset();
+            finish_wait_frame_=false;
+            // Finish follows the final frame on the same FIFO.
+            if (control_ && control_->operation==VcrOperation::finish && p.can_publish(p.host,3,1) &&
+                p.publish(p.host,3,&*control_,sizeof(VcrOrder))) {
+                if (ticket_==control_->ticket) ticket_=0;
+                control_.reset();
+            }
+        }
+    }
+};
+ITool* make_vcr_tap() { return new VcrTap(); }
+}
+HOUSE_ROW_PLUGIN(studio::machines::make_vcr_tap())

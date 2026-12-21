@@ -8,9 +8,13 @@
 // controller, player) and which curtains it drives. A row with no settings has no world and takes empty turns.
 #include "row_settings.h"
 #include "walk_world.h"
+#include "pather_signals.h"
+#include "freight_lift.h"
+#include "journey_follow.h"
 #include "walk_signals.h"
 #include "machine_signals.h"
 #include "house_map.h"
+#include "inventory.h"
 #include "pond_ground.h"
 #include "fabric_spring_state_tool.h"
 #include "tool_api.h"
@@ -20,6 +24,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -118,7 +123,7 @@ struct WalkCrossing {
     Vec approach{};
 };
 
-// The row's settings in its own format (magic 'WALK', version 1): the one definition, used by the row and by the house build.
+// The row's settings in its own format (magic 'WALK', version 3): the one definition, used by the row and by the house build.
 struct WalkCollideSettings {
     WalkState world;                       // the walker's world as it starts
     bool resident{}, controller{}, player{};   // the Resident's walk, the AI controller, the player's controls
@@ -128,20 +133,24 @@ struct WalkCollideSettings {
     std::vector<std::uint64_t> driven;     // the curtains it drives through spring fabric cards, in pin order
     std::vector<WalkPlace> places;
     std::vector<WalkCrossing> crossings;
+    freight::Layout lift{};
+    WeatherLadder ladder{};
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        if (!house::open_settings(w, house::magic("WALK"), 1)) return false;
+        if (!house::open_settings(w, house::magic("WALK"), 3)) return false;
         walk_collide_detail::write_world(w, world);
         w(resident)(controller)(player)(avatar_pose)(eye)(target)(authored_eye)(driven);
         w(std::uint64_t(places.size()));
         for (const auto& p : places) w(p.name)(p.surfaces);
         w(std::uint64_t(crossings.size()));
         for (const auto& c : crossings) w(c.from)(c.to)(c.approach);
+        w(lift)(ladder);
         return w.ok;
     }
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
-        if (!house::open_settings(r, house::magic("WALK"), 1)) return false;
+        std::uint32_t magic{},version{};
+        if (!r(magic)(version).ok || magic!=house::magic("WALK") || version<2 || version>3) return false;
         WalkCollideSettings read;
         walk_collide_detail::read_world(r, read.world);
         r(read.resident)(read.controller)(read.player)(read.avatar_pose)(read.eye)(read.target)(read.authored_eye)(read.driven);
@@ -154,6 +163,10 @@ struct WalkCollideSettings {
         if (!r.ok || count > house::Reader::kMaxCount) return false;
         read.crossings.resize(std::size_t(count));
         for (auto& c : read.crossings) r(c.from)(c.to)(c.approach);
+        r(read.lift);
+        if (version>=3) r(read.ladder);
+        if (read.lift.enabled()) for (int pose:{read.lift.car,read.lift.gate,read.lift.west,read.lift.east})
+            if (pose<1 || size_t(pose)>=read.world.poses.size()) return false;
         if (!r.ok) return false;
         for (const auto curtain : read.driven)
             if (curtain >= read.world.curtains.size() || !read.world.curtains[std::size_t(curtain)].socket) return false;
@@ -214,8 +227,20 @@ public:
     void render(RenderContext&) override {}
     static constexpr int32_t state_pin=14, edit_pin=15, player_pin=16, avatar_pin=17, resident_place_pin=18,
                              resident_move_pin=19, ai_receipt_pin=20, poses_pin=21, samples_pin=22, cloth_pin=23, first_drive=24;
-    int32_t row_port_count() const override { return first_drive+2*int32_t(drives_.size()); }
+    int32_t pickup_pin() const { return first_drive+2*int32_t(drives_.size()); }
+    int32_t row_port_count() const override { return pickup_pin()+9; }
     ToolRowPort row_port(int32_t pin) const override {
+        if (pin == pickup_pin()+8) return {ToolPortKind::Argument,0.f,.98f,"journey tick",sizeof(navigation::JourneyTick)};
+        if (pin == pickup_pin()+6) return {ToolPortKind::Argument,0.f,.97f,"journey plan",sizeof(std::uint64_t)};
+        if (pin == pickup_pin()+7) return {ToolPortKind::Return,1.f,.97f,"journey result",sizeof(navigation::JourneyResult)};
+        if (pin == pickup_pin()+3) return {ToolPortKind::Argument,0.f,.93f,"lift key",1};
+        if (pin == pickup_pin()+4) return {ToolPortKind::Return,1.f,.95f,"lift buttons",sizeof(freight::Request)};
+        if (pin == pickup_pin()+5) return {ToolPortKind::Argument,0.f,.95f,"lift car",sizeof(freight::State)};
+        if (pin == pickup_pin()+2) return {ToolPortKind::Return,1.f,.93f,"navigation",sizeof(navigation::Position)};
+        if (pin == pickup_pin())
+            return {ToolPortKind::Return,1.f,.1f,"pickup ray",sizeof(studio::machines::InventoryPickupRay)};
+        if (pin == pickup_pin()+1)
+            return {ToolPortKind::Argument,0.f,.1f,"unclaimed use",sizeof(studio::machines::InventoryPickupRay)};
         if (pin>=first_drive) {
             const bool answer=(pin-first_drive)%2==1;
             return {answer?ToolPortKind::Argument:ToolPortKind::Return,answer?0.f:1.f,.95f,
@@ -259,6 +284,18 @@ public:
         // step is completed at the start of the next tick's pass instead.
         if (world->vertical_pending()) world->finish_vertical();
         const bool first_pass=!continuing_;
+        const auto& lift=settings_.lift;
+        if (first_pass && lift.enabled() && context.row_ports) {
+            const auto& p=*context.row_ports;
+            size_t used{};
+            for (uint8_t held{};p.consume(p.host,pickup_pin()+3,&held,1,&used);)
+                if (used==1) { has_key_=held!=0; station_dirty_=true; }
+            for (freight::State s{};p.consume(p.host,pickup_pin()+5,&s,sizeof(s),&used);)
+                if (used==sizeof(s) && std::isfinite(s.height) && s.height>=0 && s.height<=lift.travel+1e-6) {
+                    freight::apply(*world,lift,car_,s);
+                    car_=s; lift_live_=true;
+                }
+        }
         bool blocked=false;
         if (const auto* ports = context.row_ports) {
             std::size_t used{};
@@ -309,18 +346,79 @@ public:
         }
         // The Game I/O's control frames for this tick: the latest movement, every look added. Look, then walk, on
         // the player's world; each command goes out on the player wire, or there alone when it belongs to the Resident.
+        double motion_dt=journey_.active() ? 0. : context.dt;
         if (const auto* ports=context.row_ports; ports && player_ && !(blocked=blocked||world->vertical_pending())) {
+            if (first_pass && !frozen_ && !swapped_) {
+                if (journey_result_ && ports->can_publish(ports->host,pickup_pin()+7,1) &&
+                    ports->publish(ports->host,pickup_pin()+7,&*journey_result_,sizeof(*journey_result_)))
+                    journey_result_.reset();
+                if (!journey_.active() && !journey_result_) {
+                    std::uint64_t handle{};
+                    std::size_t used{};
+                    if (ports->consume(ports->host,pickup_pin()+6,&handle,sizeof(handle),&used)) {
+                        NodusTensorDesc desc{};
+                        navigation::JourneyHeader header{};
+                        std::vector<Vec> points;
+                        const bool valid=used==sizeof(handle) && handle &&
+                            nodus_tensor_describe(handle,&desc)==NODUS_OK && desc.dtype==NODUS_DTYPE_U8 &&
+                            desc.rank==1 && desc.shape[0]>=sizeof(header) &&
+                            nodus_tensor_read(handle,0,&header,sizeof(header))==sizeof(header) &&
+                            header.count<=(desc.shape[0]-sizeof(header))/sizeof(Vec) &&
+                            desc.shape[0]==sizeof(header)+header.count*sizeof(Vec);
+                        if (valid) {
+                            points.resize(static_cast<std::size_t>(header.count));
+                            if (!points.empty() && nodus_tensor_read(handle,sizeof(header),points.data(),
+                                points.size()*sizeof(Vec))!=static_cast<int64_t>(points.size()*sizeof(Vec)))
+                                points.clear();
+                            if (std::ranges::any_of(points,[](const Vec& point) {
+                                return !std::ranges::all_of(point,[](double x){return std::isfinite(x);});
+                            })) points.clear();
+                            journey_.start(header,std::move(points));
+                            motion_dt=0.;
+                        }
+                        if (handle) nodus_tensor_destroy(handle);
+                    }
+                }
+                navigation::JourneyTick clock{};
+                std::size_t used{};
+                if (ports->consume(ports->host,pickup_pin()+8,&clock,sizeof(clock),&used) &&
+                    used==sizeof(clock) && std::isfinite(clock.seconds)) {
+                    // The recorded DVI interval is simulation time. Rendering
+                    // delays change the arrival time of this FIFO token only.
+                    const auto dt=std::clamp(clock.seconds,0.,.1);
+                    if (journey_.active()) {
+                        motion_dt=dt;
+                        if (clock.cancel) journey_result_=journey_.cancel(*world,clock.ticket);
+                        else journey_result_=journey_.tick(*world,dt);
+                    }
+                }
+            }
             PlayerControl control{};
             std::size_t used{};
+            for (studio::machines::InventoryPickupRay ray{};
+                 ports->consume(ports->host,pickup_pin()+1,&ray,sizeof(ray),&used);)
+                if (used==sizeof(ray) && !frozen_ && !swapped_) {
+                    if (settings_.ladder.use(*world,ray.eye,ray.direction,ray.reach)) {
+                        if (std::getenv("NODUS_VIDEO_PROFILE"))
+                            std::fprintf(stderr,"[weather ladder] eye=%.3f %.3f %.3f\n",world->position[0],world->position[1],world->position[2]);
+                        continue;
+                    }
+                    const int order=freight::press(lift,car_,ray.eye,ray.direction,ray.reach,lift.aboard(*world,car_));
+                    if (!order) world->use(ray.eye,ray.direction,ray.reach,ray.blocked_pose);
+                    else if (has_key_ && lift_live_) { station_order_=order; station_dirty_=true; }
+                }
             for (PlayerControl frame{}; ports->consume(ports->host,6,&frame,sizeof(frame),&used);) {
                 if (used!=sizeof(frame)) throw std::runtime_error("Invalid player control frame");
                 control=merge_control(control,frame);
             }
-            if (control[7]!=0. && !frozen_) {
+            if (control[7]!=0. && !frozen_ && !journey_.active() && !journey_result_ &&
+                !world->vertical_pending()) {
                 const double dt=context.dt, sensitivity=world->sensitivity>0.?world->sensitivity:1.;
                 const WalkCommand look{WalkOperation::look,{control[2]+control[4]/sensitivity,
                                                             control[3]+control[5]/sensitivity}};
-                const WalkCommand walk{WalkOperation::walk,{std::clamp(dt,1e-4,.1),control[0],control[1],control[6]}};
+                const auto flags=int64_t(control[6]);
+                const WalkCommand walk{WalkOperation::walk,{std::clamp(dt,1e-4,.1),control[0],control[1],
+                                                             double(flags & ~signals::player_pickup)}};
                 for (const auto* command:{&look,&walk}) {
                     if (command==&look && !look.parameters[0] && !look.parameters[1]) continue;
                     if (command==&walk && dt<=0.) continue;
@@ -328,13 +426,22 @@ public:
                     const PlayerCommand sent{swapped_?1u:0u,0u,*command};
                     if (ports->can_publish(ports->host,player_pin,1))
                         ports->publish(ports->host,player_pin,&sent,sizeof(sent));
+                    if (command==&look && (flags & signals::player_pickup) && !swapped_)
+                        queue_pickup(*world,*ports);
                 }
+                if (!look.parameters[0] && !look.parameters[1] && (flags & signals::player_pickup) && !swapped_)
+                    queue_pickup(*world,*ports);
             }
         }
+        if (const auto* ports=context.row_ports; ports) {
+            while (!pickups_.empty() && ports->can_publish(ports->host,pickup_pin(),1) &&
+                   ports->publish(ports->host,pickup_pin(),&pickups_.front(),sizeof(pickups_.front())))
+                pickups_.pop_front();
+        }
         // The doors and curtains move in the walker's own tick, by the time it is given.
-        if (first_pass && context.dt>0.) world->move_doors(context.dt);
+        if (first_pass && motion_dt>0.) world->move_doors(motion_dt);
         if (const auto* ports=context.row_ports) {
-            if (first_pass) drive_curtains(*world,*ports,context.dt);
+            if (first_pass) drive_curtains(*world,*ports,motion_dt);
             // A door another machine opens (the pond ground's failed aquarium hatch).
             std::size_t used{};
             for (int32_t door{};ports->consume(ports->host,11,&door,sizeof(door),&used);)
@@ -409,6 +516,25 @@ public:
             continuing_=!final;
         }
         if (final) passes_=0;
+        if (const auto* p=context.row_ports; final && p && lift.enabled()) {
+            const bool riding=lift.aboard(*world,car_);
+            station_dirty_|=riding!=riding_;
+            if (station_dirty_ && p->can_publish(p->host,pickup_pin()+4,1)) {
+                const freight::Request request{has_key_?station_order_:0,riding,has_key_};
+                if (p->publish(p->host,pickup_pin()+4,&request,sizeof(request))) {
+                    if (std::getenv("NODUS_VIDEO_PROFILE"))
+                        std::fprintf(stderr,"[lift station] key=%d aboard=%d command=%d eye=%.2f %.2f %.2f\n",
+                            int(has_key_),int(riding),request.command,world->position[0],world->position[1],world->position[2]);
+                    station_order_=0; station_dirty_=false; riding_=riding;
+                }
+            }
+        }
+        if (const auto* p=context.row_ports; final && p && p->can_publish(p->host,pickup_pin()+2,1)) {
+            const navigation::Position at{world->position[0],world->position[1],world->position[2],world->height(),
+                car_.height,car_.direction,has_key_,lift.enabled() && lift.aboard(*world,car_),
+                car_.bottom,car_.top,car_.gate>=1.,lift_live_};
+            p->publish(p->host,pickup_pin()+2,&at,sizeof(at));
+        }
         // The walker wire: eye, heading, then every part pose, to the Player Camera.
         if (const auto* ports=context.row_ports; final && ports && ports->can_publish(ports->host,7,1)) {
             const auto eye=world->eye(), heading=world->heading();
@@ -421,6 +547,43 @@ public:
         if (const auto* ports=context.row_ports; ports && final) send_state(*world,*ports);
     }
 private:
+    // The same reach and oriented collider test used when the house's inventory was aimed from the old scene.
+    // Capture this on the walker's tick: later inventory turns may take the request without reading the walker.
+    void queue_pickup(WalkWorld& world,const ToolRowPortAccess& ports) {
+        studio::machines::InventoryPickupRay ray{world.eye(),world.heading(),2.8,-1};
+        for (const auto& door : world.doors) {
+            if (door.pose < 0 || std::size_t(door.pose) >= world.poses.size()) continue;
+            if (const auto hit=door.cabinet_hit(ray.eye,ray.direction,world.poses[door.pose]); hit && *hit < ray.reach) {
+                ray.reach=*hit;
+                ray.blocked_pose=door.pose;
+            }
+        }
+        for (const auto& box : world.colliders) {
+            if (box.pose < 0 || std::size_t(box.pose) >= world.poses.size()) continue;
+            const auto& pose=world.poses[box.pose];
+            const auto from=ray.eye-point(pose,box.center);
+            double enter=.02, leave=ray.reach;
+            for (int axis=0; axis<3 && enter<=leave; ++axis) {
+                const auto along=direction(pose,box.axes[axis]);
+                const auto speed=dot(ray.direction,along), offset=dot(from,along);
+                const auto extent=box.radius[axis]*dot(along,along);
+                if (std::abs(speed)<1e-8) {
+                    if (std::abs(offset)>extent) leave=-1.;
+                } else {
+                    const auto [near,far]=std::minmax({(-extent-offset)/speed,(extent-offset)/speed});
+                    enter=std::max(enter,near);
+                    leave=std::min(leave,far);
+                }
+            }
+            if (enter<=leave && enter<ray.reach) {
+                ray.reach=enter;
+                ray.blocked_pose=box.pose;
+            }
+        }
+        if (ports.connected && !ports.connected(ports.host,pickup_pin()))
+            world.use(ray.eye,ray.direction,ray.reach,ray.blocked_pose);
+        else pickups_.push_back(ray);
+    }
     static double* walk_column(const ToolTableObject* object,const char* name) {
         if (!object || !object->field) return nullptr;
         uint64_t count{};
@@ -695,9 +858,17 @@ private:
     void adopt(WalkCollideSettings read) {
         for (auto& drive : drives_) if (drive.pending) nodus_tensor_destroy(drive.pending);
         drives_.clear();
+        pickups_.clear();
         settings_ = std::move(read);
         world_ = std::make_shared<WalkWorld>(settings_.world);
         start(*world_, settings_);
+        lift_live_=has_key_=riding_=false;
+        station_order_=0; station_dirty_=true; car_={};
+        journey_={}; journey_result_.reset();
+        if (settings_.lift.enabled()) {
+            world_->colliders.resize(world_->colliders.size()+freight::guard_count);
+            freight::fit_guards(*world_,settings_.lift,car_);
+        }
         resident_ = settings_.resident;
         controller_ = settings_.controller;
         player_ = settings_.player;
@@ -760,6 +931,9 @@ private:
     }
     struct ResolvedCrossing { int64_t from{}, to{}; Vec approach{}; };
 
+    freight::State car_{};
+    bool lift_live_{},has_key_{},riding_{},station_dirty_{};
+    int station_order_{};
     WalkCollideSettings settings_;
     std::shared_ptr<WalkWorld> world_;
     std::vector<ResolvedCrossing> crossings_;
@@ -776,7 +950,10 @@ private:
     std::vector<double> state_, sent_;
     std::vector<std::uint64_t> cloth_sent_, cloth_mesh_sent_;
     std::vector<CurtainDrive> drives_;
+    std::deque<studio::machines::InventoryPickupRay> pickups_;
     studio::machines::WalkerPlace place_{std::nan(""),0.,0.,0.};
     std::vector<double> openings_;
+    navigation::JourneyFollower journey_;
+    std::optional<navigation::JourneyResult> journey_result_;
 };
 } // namespace studio

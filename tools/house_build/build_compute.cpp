@@ -24,6 +24,8 @@
 #include "house/phong_board.h"
 #include "house/phong_raster.h"
 #include "house/rest_rows.h"
+#include "house/vcr_capture.h"
+#include "exec_row.h"
 #include "house/slime_core.h"
 #include "house/slime_law_port.h"
 #include "house/slime_rows.h"
@@ -69,7 +71,7 @@ constexpr std::uint64_t ray_bvh_program = 0xc4c823b095706d0cull;
 constexpr std::uint64_t phong_program = 0x50484f4e475f474cull;
 constexpr std::array<std::size_t, 9> ray_bvh_words{86, 93, 24, 10, 1, 16, 32 * 12, 2, 8};
 constexpr std::uint64_t phong_card = 8, phong_frame = 1000, phong_image = 1020, phong_slime = 1040, phong_view = 1060,
-                        phong_screens = 1080, phong_state_base = 1100, phong_objects_base = 2000;
+                        phong_screens = 1080, phong_state_base = 1100, phong_panorama = 1120, phong_objects_base = 2000;
 constexpr char empty_canvas_text[] = "CANVAS V4\n1280 720 48\nOFFSET 0 0\n";
 
 // ---- small helpers -----------------------------------------------------------------------------------------------
@@ -106,14 +108,33 @@ int declare(NodusHeadlessGraph* g, const std::string& name, bool input) {
 }
 int root_of(NodusHeadlessGraph* g) { return nodus_headless_canvas_root_module(g); }
 
+// Parent canvas rows expose named boundary ports in declaration order,
+// excluding native hooks and the ring's stack contacts.
+int parent_port_index(NodusHeadlessGraph* g,const std::string& wanted) {
+    int index=0;
+    for (int ordinal=0;ordinal<nodus_headless_canvas_port_count(g);++ordinal) {
+        char name[128]{};
+        int direction{};
+        if (!nodus_headless_canvas_port_at(g,ordinal,name,sizeof(name),&direction,nullptr,nullptr)) continue;
+        if (direction==2 || std::string_view(name)=="ring_in" || std::string_view(name)=="ring_out") continue;
+        if (wanted==name) return index;
+        ++index;
+    }
+    throw std::runtime_error("Cannot find parent port "+wanted);
+}
+
 // A canvas port in, wired to a contact of a table.
-void port_in(NodusHeadlessGraph* g, const std::string& name, int table, int contact, const NodusHeadlessFifoConfig& f,
+int port_in(NodusHeadlessGraph* g, const std::string& name, int table, int contact, const NodusHeadlessFifoConfig& f,
              bool on_change = false) {
-    edge(g, root_of(g), declare(g, name, true), table, contact, f, on_change);
+    const auto boundary=declare(g,name,true);
+    edge(g,root_of(g),boundary,table,contact,f,on_change);
+    return parent_port_index(g,name);
 }
 // A contact of a table, wired out to a canvas port.
-void port_out(NodusHeadlessGraph* g, int table, int contact, const std::string& name, const NodusHeadlessFifoConfig& f) {
-    edge(g, table, contact, root_of(g), declare(g, name, false), f);
+int port_out(NodusHeadlessGraph* g, int table, int contact, const std::string& name, const NodusHeadlessFifoConfig& f) {
+    const auto boundary=declare(g,name,false);
+    edge(g,table,contact,root_of(g),boundary,f);
+    return parent_port_index(g,name);
 }
 
 std::string with_power(std::string text) {
@@ -386,7 +407,9 @@ std::string light_class(std::size_t sources) {
         "field thermal_next float64 48\nfield thermal_dt float64 1\nfield thermal_diffusion float64 1\n"
         "field thermal_cooling float64 1\nfield thermal_ready float64 1\nfield light_changed float64 1\n"
         "field light_mix_due float64 1\nfield light_reply int64 4\n";
-    if (sources) fields += "field source_selection int64 5\nfield source_mix float64 " + std::to_string(3 * sources) + "\n";
+    if (sources) fields += "field source_selection int64 5\nfield source_mix float64 " + std::to_string(3 * sources) +
+        "\nfield branch_light_gain float64 " + std::to_string(sources) +
+        "\nfield emitter_light_gain float64 " + std::to_string(sources) + "\n";
     return cls("Light", fields);
 }
 std::string panel_class() {
@@ -474,6 +497,7 @@ PhongSettings phong_settings(const Compute& c) {
         settings.addresses.devices.emplace_back(std::uint64_t(device) + 1, std::string{});
     }
     settings.addresses.program = phong_program;
+    settings.addresses.panorama = phong_panorama;
     settings.glyphs = c.glyphs;
     return settings;
 }
@@ -521,7 +545,9 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
     std::map<std::string, int> input_count;
     int first_light = -1;
     struct MonitorBoard { int table, row, layer; };
-    std::vector<MonitorBoard> monitors, still_rasters;   // still_rasters: the HDR still tables' own raster rows (layer unused)
+    std::vector<MonitorBoard> monitors;
+    struct StillRaster { int table, row, hdr, order; };
+    std::vector<StillRaster> still_rasters;
     for (const auto& [name, tool] : c.boards) {
         Layout spec;
         std::vector<std::string> jobs;   // per work row of spec.work: the job it holds, if it is a work row
@@ -618,12 +644,13 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             const int receipt_at = int(still.work.size()) - 1;
             int still_first = 0;
             const int process = board(h, R, name + " Still capture", cls("StillCapture"), still, &still_first);
-            edge(R, t, pin(first, 3), process, pin(still_first, 0), tensor_fifo(2));
+            // When a renderer is installed, the order passes through its scene board below.
+            if (!render) edge(R, t, pin(first, 3), process, pin(still_first, 0), tensor_fifo(2));
             edge(R, process, pin(still_first + receipt_at, 0), t, pin(first, 4), tensor_fifo(2));
             // The still render's preview (the raster row's port 4, the row after the order contact) to the board's pin 10.
             if (render) {
                 edge(R, process, pin(still_first + 1, 4), t, pin(first, 10), bytes_fifo(sizeof(HdrStillPreview), 2));
-                still_rasters.push_back({process, still_first + 1, 0});
+                still_rasters.push_back({process, still_first + 1, t, pin(first,3)});
             }
             if (!render)
                 note(name + ": the still render (" + still_render_row + ", the Phong raster row's still job) is not in this build; "
@@ -658,8 +685,26 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
                 display >> material >> config.profile_width >> config.profile_height;
                 if (!display) throw std::runtime_error("Invalid Light profile display");
             }
-            // Sources (profile, group) and their lists come from the Light profiles and groups the package names; none
-            // are declared in the scene file.
+            // Keep one directory entry for each authored profile and fixture
+            // scope. The raster still receives each individual emissive piece.
+            for (auto& source : h.lines_of("emissive_light")) {
+                double value{};
+                for (int i=0;i<7;++i) source >> value;
+                std::string profile,group;
+                source >> std::quoted(profile) >> std::quoted(group);
+                if (!source) throw std::runtime_error("Invalid emissive source directory entry");
+                if (!profile.empty() && !group.empty()) config.sources.emplace_back(profile,group);
+            }
+            std::ranges::sort(config.sources);
+            config.sources.erase(std::unique(config.sources.begin(),config.sources.end()),config.sources.end());
+            for (const auto& [profile,group] : config.sources) {
+                config.source_lists[0].push_back(profile);
+                config.source_lists[1].push_back(group);
+            }
+            for (auto& list : config.source_lists) {
+                std::ranges::sort(list);
+                list.erase(std::unique(list.begin(),list.end()),list.end());
+            }
             std::vector<std::string> inputs = c.thermal_inputs;
             std::vector<std::string> fields;
             std::vector<bool> sampled;
@@ -718,7 +763,8 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
                 port_in(R, commands[i], t, pin(first + 4, 2 + i), bytes_fifo(sizeof(std::int64_t), 2));
             port_out(R, t, pin(first + 4, 1), "light_panel_positions", bytes_fifo(sizeof(LightKnobs), 1, true));
         } else if (is_phong(tool)) {
-            const PhongSettings settings = phong_settings(c);
+            PhongSettings settings = phong_settings(c);
+            settings.scene_inputs=h.has("map_material_library") ? 3u : 6u;
             for (const auto* row_name : phong_row_names) spec.work.push_back(row_of(row_name, settings));
             if (!h.lines_of("map_slime_core").empty()) spec.work.push_back({"slime_dvi", {}});
             t = board(h, R, name, phong_class, spec, &first);
@@ -737,13 +783,9 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             port_in(R, "phong_controls", t, pin(panel, 1), bytes_fifo(sizeof(PhongControl), 16));
             port_out(R, t, pin(panel, 2), "phong_panel", bytes_fifo(sizeof(PhongPanelState), 1, true));
             port_out(R, t, pin(scene, 3), "phong_importance", bytes_fifo(8, 4));
-            {
-                const NodusHeadlessFifoConfig latest{8, 2, 2, nodus_headless_abstract_tensor_type_id(), 2, 16, 0};
-                edge(R, root_of(R), declare(R, "phong_routing", true), t, pin(resolve, phong_state_pin + phong_state_routing), latest);
-            }
             const NodusHeadlessFifoConfig trace{8, 4, 0, nodus_headless_abstract_tensor_type_id(), 2, 16, 0};
-            edge(R, t, pin(scene, 2), t, pin(shade, 0), trace, true);
-            edge(R, t, pin(shade, 1), t, pin(resolve, 5), trace, true);
+            edge(R, t, pin(scene, 2), t, pin(shade, 0), trace);
+            edge(R, t, pin(shade, 1), t, pin(resolve, 5), trace);
             edge(R, t, pin(panel, 3), t, pin(resolve, phong_state_pin + phong_state_panel), trace, true);
             edge(R, t, pin(scene, 4), t, pin(resolve, phong_state_pin + phong_state_importance), trace, true);
             port_in(R, "phong_image_2", t, pin(resolve, 1), bytes_fifo(8, 8));
@@ -780,12 +822,13 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
              pin(rack.phong_resolve, phong_state_pin + phong_state_lighting),
              NodusHeadlessFifoConfig{8, 2, 2, nodus_headless_abstract_tensor_type_id(), 2, 16, 0});
 
+    // Profiling follows the existing order, work and receipt generations without adding a control wire.
     // The Phong raster row's inputs are on its own ports, never the library's: the resolve chip's mirror of the render job's
     // inputs, and the scene's files, read once as the rack comes on (a board of file rows, one wire to each scene port).
     // Every raster row has its own scene (a handle goes to one consumer), so the HDR stills' raster rows get a board of
     // file rows of their own. With a material library on the rack the five tables come from the library instead.
     const bool material_library = h.has("map_material_library");
-    const auto lay_scene_files = [&](const std::string& label, int raster_table, int raster_row) {
+    const auto lay_scene_files = [&](const std::string& label, int raster_table, int raster_row, const StillRaster* still=nullptr) {
         const char* const files[]{"studio-property.sdl.txt","geometry.f32","pbr.f32","phong.f32","enamel.f32","texstack.f32",
                                   "inventory-materials.txt"};
         const int file_count = material_library ? 2 : 7;
@@ -793,22 +836,40 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
         for (int k = 0; k < file_count; ++k) {
             const char* file = files[k];
             const auto path = h.packaged(file).u8string();
-            scene_files.bios.push_back(row_of("file_source",FileSourceSettings{std::string(path.begin(),path.end())}));
+            scene_files.work.push_back(row_of("file_source",FileSourceSettings{std::string(path.begin(),path.end())}));
+        }
+        // The first HDR order wakes this board, including its power-on BIOS. Later
+        // orders simply pass through the two contacts. The renderer can still take
+        // changes from the material library independently of the file board.
+        if (still) {
+            scene_files.work.push_back(row_of("still_contact", StillContactSettings{0}));
+            scene_files.work.push_back(row_of("still_contact", StillContactSettings{1}));
         }
         int scene_first = 0;
         const int scene_table = board(h, R, label, cls("PhongSceneFiles"), scene_files, &scene_first);
-        (void)scene_first;
-        // The file rows follow the board's latch, break and if: row 3 on. Property text, mesh, then the five tables.
-        for (int k = 0; k < file_count; ++k) edge(R, scene_table, pin(3 + k, 0), raster_table, pin(raster_row, 6 + k), tensor_fifo(2));
+        if (still) {
+            const int order=pin(scene_first+file_count,0);
+            edge(R,still->hdr,still->order,scene_table,order,tensor_fifo(2));
+            edge(R,scene_table,pin(scene_first+file_count+1,0),raster_table,pin(raster_row-1,0),tensor_fifo(2));
+            if (!nodus_headless_set_port_empty(R,scene_table,order,nodus::kPortEmptyWait))
+                throw std::runtime_error("Cannot defer the HDR files until an order");
+        }
+        // The saved power latch may already be on when a new renderer starts.
+        // Each file row delivers once to this session, retrying a busy port.
+        for (int k = 0; k < file_count; ++k) {
+            edge(R, scene_table, pin(scene_first + k, 0), raster_table, pin(raster_row, 6 + k), tensor_fifo(2));
+            if (!still && k<6) edge(R,scene_table,pin(scene_first+k,1),rack.phong,
+                                    pin(rack.phong_resolve,phong_delivery_pin+k),bytes_fifo(1,1));
+        }
     };
     if (rack.raster >= 0 && rack.phong >= 0) {
         edge(R, rack.phong, pin(rack.phong_resolve, phong_mirror_pin), rack.raster, pin(rack.raster_row, 5), tensor_fifo(512));
         lay_scene_files("Phong scene files", rack.raster, rack.raster_row);
     }
     for (std::size_t k = 0; k < still_rasters.size(); ++k)
-        lay_scene_files("Still scene files " + std::to_string(k), still_rasters[k].table, still_rasters[k].row);
+        lay_scene_files("Still scene files " + std::to_string(k), still_rasters[k].table, still_rasters[k].row, &still_rasters[k]);
     // The material library (house/material_library.h): its board's rows behind its power board. The library's file and
-    // the package's seven files are BIOS rows; load, define, assign, wear, query and publish are its work. It publishes
+    // the package's seven file sources precede load, define, assign, wear, query and publish. It publishes
     // the material tables and the instance materials to every raster (its ports 8..12 and 40).
     for (auto& line : h.lines_of("map_material_library")) {
         const auto placement = q(line);
@@ -838,7 +899,7 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
         spec.bios.push_back(row_of("matlib_file", studio::machines::MatlibFileSettings{}));
         for (const char* file : files) {
             const auto path = h.packaged(file).u8string();
-            spec.bios.push_back(row_of("file_source", FileSourceSettings{std::string(path.begin(), path.end())}));
+            spec.work.push_back(row_of("file_source", FileSourceSettings{std::string(path.begin(), path.end())}));
         }
         spec.work.push_back(row_of("matlib_load", studio::machines::MatlibNoSettings{house::magic("MLOD")}));
         spec.work.push_back(row_of("matlib_define", studio::machines::MatlibNoSettings{house::magic("MDEF")}));
@@ -851,9 +912,11 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
         int first = 0;
         const int t = board(h, R, placement, timing.empty() ? class_text : timed_class(h, timing, class_text), spec, &first);
         if (!timing.empty()) lay_timing_card(h, R, t, timing);
-        // the seven files (BIOS rows 4..10, after the latch, break, if and the library's file) to the load's pins
-        for (int k = 0; k < 7; ++k) edge(R, t, pin(4 + k, 0), t, pin(first, k), tensor_fifo(2));
-        const int publish = first + 5;
+        const int load=first+7;
+        for (int k=0;k<7;++k) edge(R,t,pin(first+k,0),t,pin(load,k),tensor_fifo(2));
+        const int publish = load + 5;
+        if (rack.phong>=0 && rack.raster>=0)
+            edge(R,t,pin(publish,int(6*rasters.size())),rack.phong,pin(rack.phong_resolve,phong_delivery_pin+2),bytes_fifo(1,1));
         for (std::size_t c = 0; c < rasters.size(); ++c) {
             const int base = int(6 * c);
             for (int k = 0; k < 5; ++k)
@@ -956,8 +1019,9 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
         rack.table["Tensor mint"] = mint_table;
     }
     // The library and its workers run Free. What makes each ready is its ports' empty settings (port_empty.h), the
-    // reading port's end of each cable: the library's inputs (orders, completions, the Phong job, blanks) are
-    // independent, and it runs when any one of them holds something (any); a worker needs its work to run (wait), and
+    // reading port's end of each cable. Orders and completions wake the library. The mint keeps its blank FIFO
+    // full whether there is work or not. Require that supply for dispatch, but never wake on supply alone.
+    // A worker needs its work to run (wait), and
     // the rest of its ports are independent (skip).
     if (rack.library >= 0 && c.order_ports) {
         std::set<int> workers;
@@ -969,7 +1033,8 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             if (!nodus_headless_get_edge(R, i, &e, &type_id)) continue;
             // A worker needs its work (its Input row, contact 0); the rows it holds read their own ports, each
             // independent of the others (the raster's views, frame orders, sky).
-            const int setting = e.b_module == rack.library ? nodus::kPortEmptyAny
+            const int setting = e.b_module == rack.library
+                                    ? (e.b_contact_idx == pin(rack.library_row, 0) ? nodus::kPortEmptyWait : nodus::kPortEmptyAny)
                                 : workers.count(e.b_module) ? (e.b_contact_idx == 0 ? nodus::kPortEmptyWait : nodus::kPortEmptySkip)
                                                             : -1;
             if (setting >= 0 && !nodus_headless_set_port_empty(R, e.b_module, e.b_contact_idx, setting))
@@ -1016,27 +1081,6 @@ std::string deploy_chip(HouseBuild& h, const std::filesystem::path& descriptor, 
     return id;
 }
 
-// A table with no class and no power board: rows only (a stack-mode Python chip's table, whose chip would run in object
-// mode on the table's own object if it had one).
-int plain_table(HouseBuild& h, NodusHeadlessGraph* g, const std::string& name, const std::vector<Row>& rows) {
-    const int t = h.table(g, name);
-    std::vector<GP_CanvasModuleRowDesc> descs;
-    std::vector<std::string> ids;
-    for (const auto& r : rows) {
-        load_tool(h, r.tool);
-        ids.push_back(h.tool_ids[r.tool]);
-    }
-    for (const auto& id : ids) descs.push_back({1, 0, 0, 1, id.c_str()});
-    if (!nodus_headless_set_module_rows(g, t, descs.data(), static_cast<int>(descs.size())) ||
-        !nodus_headless_set_module_stack_contract(g, t, 1))
-        throw std::runtime_error("Cannot lay the rows of " + name);
-    for (std::size_t i = 0; i < rows.size(); ++i)
-        if (!rows[i].settings.empty() &&
-            !nodus_headless_set_row_state(g, t, static_cast<int>(i), rows[i].settings.data(), rows[i].settings.size()))
-            throw std::runtime_error("The row " + rows[i].tool + " refused its settings");
-    return t;
-}
-
 // ---- the video matrix and its feeds ---------------------------------------------------------------------------------
 // The matrix's canvas ports are the names the house's cables name (window_video, slime_video, ...).
 constexpr const char* video_inputs[]{"player_video", "studio_video", "map_video", "slime_video"};
@@ -1070,6 +1114,7 @@ Matrix lay_matrix(HouseBuild& h, NodusHeadlessGraph* parent, const std::string& 
     config.sources = m.sources;
     config.sinks = sinks;
     config.dt_relay = relay;
+    config.tv_wireless=!relay && sinks>2 && h.has("map_av_dish") && h.has("map_antenna_driver");
     for (int sink = 1; sink < sinks; ++sink) config.selection[sink] = m.sources;   // the projector and the TV start off
     Layout spec;
     spec.work.push_back(row_of("video_switch", config));
@@ -1175,30 +1220,139 @@ void lay_video(HouseBuild& h, const Rack* rack) {
             feeds.push_back(slime_buffer);
         }
         const auto matrix = lay_matrix(h, parent, board_name, false, tv ? 3 : 2, feeds, slots);
+        if (rack && rack->phong >= 0) {
+            const int controls = matrix.sources + 2 * matrix.sinks;
+            if (rack->raster>=0) {
+                using namespace studio::machines;
+                const auto counts=bytes_fifo(sizeof(CameraFrames),1,true);
+                edge(parent,rack->raster,pin(rack->raster_row,raster_sent_pin),rack->phong,
+                     pin(rack->phong_resolve,phong_sent_pin),counts);
+                h.cable("@"+board_name+"/Video matrix board.video_switch:camera ready > @"+
+                        rack->phong_name+".phong_resolve:camera ready",
+                        "bytes "+std::to_string(sizeof(CameraFrames))+" slots 1 keep 1");
+                if (!nodus_headless_set_port_empty(matrix.canvas,matrix.table,pin(matrix.chip,matrix.sources),nodus::kPortEmptyWait))
+                    throw std::runtime_error("Cannot require space on the window output");
+            }
+            port_out(matrix.canvas, matrix.table, pin(matrix.chip, controls + 6), "phong_routing", tensor_fifo(2));
+            edge(parent, matrix.holder, pin(matrix.row, controls + 3), rack->phong,
+                 pin(rack->phong_resolve, studio::machines::phong_state_pin + studio::machines::phong_state_routing),
+                 tensor_fifo(2));
+        }
         // The Lab TV and the Lab VCR, and what reaches them: the matrix's TV output, the Phong board's DVI jacks.
         for (auto& t : h.lines_of("map_video_lab_tv")) {
-            const auto receiver = lay_receiver(h, parent, q(t), true);
-            edge(parent, matrix.holder, pin(matrix.row, matrix.output(2)), receiver.holder, pin(receiver.row, 0),
-                 tensor_fifo(2));
+            const auto name=q(t);
+            const auto receiver = lay_receiver(h, parent, name, true);
+            auto antennas=h.lines_of("map_antenna_driver");
+            if(h.has("map_av_dish") && !antennas.empty()){
+                const auto mast=q(antennas.front());
+                constexpr const char* signal="bytes 8 slots 2 type abstract-tensor dtype 16 empty skip";
+                h.cable("@"+board_name+".*:tv_video > @"+mast+".radio_broadcast:programme video",std::string(signal)+" medium dvi");
+                h.cable("@"+mast+".radio_broadcast:radio video > @"+name+" screen input.pixel_hold:0",std::string(signal)+" medium radio");
+            } else edge(parent, matrix.holder, pin(matrix.row, matrix.output(2)), receiver.holder, pin(receiver.row, 0),
+                        tensor_fifo(2));
             // The Lab TV's picture (its screen input's out) is the raster's port 17.
-            if (rack && rack->raster >= 0)
+            if (rack && rack->raster >= 0) {
                 edge(parent, receiver.holder, pin(receiver.row, 1), rack->raster, pin(rack->raster_row, 17), tensor_fifo(2));
+                if (!nodus_headless_set_port_empty(parent,rack->raster,pin(rack->raster_row,17),nodus::kPortEmptySkip))
+                    throw std::runtime_error("Cannot set the Lab TV feedback port on the GPU worker");
+            }
         }
+        bool player_recording_path=false;
         for (auto& t : h.lines_of("map_video_lab_vcr")) {
-            const auto receiver = lay_receiver(h, parent, q(t));
-            if (rack && rack->phong_dvi >= 0)
-                edge(parent, rack->phong, pin(rack->phong_dvi, 2), receiver.holder, pin(receiver.row, 0),
-                     tensor_fifo(2));
+            const auto name=q(t);
+            if (!rack || rack->raster<0) { lay_receiver(h,parent,name); continue; }
+            if (player_recording_path) throw std::runtime_error("The player DVI has two VCRs");
+            int holder=-1, row=-1;
+            auto* recorder=h.machine(parent,name,&holder,&row);
+            Layout tap_layout;
+            tap_layout.work.push_back(row_of("vcr_tap",studio::machines::VcrTapSettings{1}));
+            int tap_pin=-1;
+            const auto tap=board(h,recorder,name+"/DVI",cls("VcrDvi"),tap_layout,&tap_pin);
+            Layout capture_layout;
+            auto ffmpeg=std::filesystem::u8path(nodus::exec::process_environment("NODUS_VCR_FFMPEG"));
+            if (ffmpeg.empty()) {
+#ifdef _WIN32
+                ffmpeg=std::filesystem::u8path(nodus::exec::process_environment("SystemRoot"))/"System32"/"ffmpeg.exe";
+#else
+                ffmpeg="/usr/bin/ffmpeg";
+#endif
+            }
+            if (!std::filesystem::is_regular_file(ffmpeg))
+                throw std::runtime_error("The VCR needs a declared FFmpeg executable (NODUS_VCR_FFMPEG)");
+            capture_layout.work.push_back(row_of("vcr_capture",studio::machines::VcrSettings{
+                (h.home/"vcr").generic_string(),ffmpeg.generic_string()}));
+            int capture_pin=-1;
+            const auto capture=board(h,recorder,name+"/Capture",cls("VcrCapture"),capture_layout,&capture_pin);
+            Layout session_layout;
+            session_layout.work.push_back(row_of("remote_session",studio::machines::VcrSettings{(h.home/"vcr").generic_string()}));
+            int session_pin=-1;
+            const auto session=board(h,recorder,name+"/Remote decision",cls("RemoteDecision"),session_layout,&session_pin);
+            Layout clock_layout;
+            clock_layout.work.push_back({"timing_system_clock",{}});
+            int clock_pin=-1;
+            const auto clock=board(h,recorder,name+"/Decision clock",cls("DecisionClock"),clock_layout,&clock_pin);
+            const auto dvi_in=port_in(recorder,"dvi_in",tap,pin(tap_pin,0),tensor_fifo(2));
+            const auto dvi_out=port_out(recorder,tap,pin(tap_pin,2),"dvi_out",tensor_fifo(2));
+            auto data_dishes=h.lines_of("map_data_dish");
+            if(!data_dishes.empty()){
+                const auto dish=q(data_dishes.front());
+                const auto session_place="@"+name+"/Remote decision.remote_session:";
+                h.cable("@"+dish+".data_dish:decision out > "+session_place+"decision request",
+                        "bytes "+std::to_string(sizeof(studio::navigation::JourneyRequest))+" slots 4 empty skip");
+                h.cable(session_place+"decision result > @"+dish+".data_dish:result in",
+                        "bytes "+std::to_string(sizeof(studio::machines::RemoteDecisionResult))+" slots 4 empty skip");
+                h.cable(session_place+"recording progress > @"+dish+".data_dish:progress in",
+                        "bytes "+std::to_string(sizeof(studio::machines::VcrReceipt))+" slots 1 keep 1 empty skip");
+            } else {
+                port_in(recorder,"remote_decision",session,pin(session_pin,0),bytes_fifo(sizeof(studio::navigation::JourneyRequest),4));
+                port_out(recorder,session,pin(session_pin,5),"remote_result",bytes_fifo(sizeof(studio::machines::RemoteDecisionResult),4));
+            }
+            edge(recorder,tap,pin(tap_pin,3),capture,pin(capture_pin,0),bytes_fifo(sizeof(studio::machines::VcrOrder),4));
+            edge(recorder,session,pin(session_pin,3),tap,pin(tap_pin,1),bytes_fifo(sizeof(studio::machines::VcrOrder),4));
+            edge(recorder,capture,pin(capture_pin,1),session,pin(session_pin,1),bytes_fifo(sizeof(studio::machines::VcrReceipt),4));
+            edge(recorder,capture,pin(capture_pin,3),session,pin(session_pin,9),bytes_fifo(sizeof(PanoramaReceipt),1));
+            const auto panorama_request=bytes_fifo(sizeof(PanoramaRequest),1);
+            const auto panorama_image=bytes_fifo(sizeof(PanoramaFrame),1);
+            const auto panorama_request_port=port_out(recorder,session,pin(session_pin,8),"panorama_request",panorama_request);
+            const auto panorama_image_port=port_in(recorder,"panorama_image",capture,pin(capture_pin,2),panorama_image);
+            edge(parent,holder,pin(row,panorama_request_port),rack->phong,pin(rack->phong_resolve,phong_panorama_pin),panorama_request);
+            edge(parent,rack->raster,pin(rack->raster_row,studio::navigation::raster_signs+1),holder,pin(row,panorama_image_port),panorama_image);
+            const auto recorded_pose=bytes_fifo(sizeof(RecordedCameraPose),2);
+            const auto pose_port=port_in(recorder,"recorded_camera_pose",tap,pin(tap_pin,4),recorded_pose);
+            edge(parent,rack->raster,pin(rack->raster_row,raster_recorded_pose_pin),holder,pin(row,pose_port),recorded_pose);
+            if(data_dishes.empty())port_out(recorder,session,pin(session_pin,10),"recording_progress",bytes_fifo(sizeof(VcrReceipt),1,true));
+            port_in(recorder,"backbone_decision",session,pin(session_pin,11),bytes_fifo(sizeof(studio::navigation::JourneyRequest),4));
+            edge(recorder,clock,pin(clock_pin,0),session,pin(session_pin,6),bytes_fifo(sizeof(double),1, true));
+            for (const auto contact:{pin(tap_pin,0),pin(tap_pin,1),pin(tap_pin,4)})
+                if (!nodus_headless_set_port_empty(recorder,tap,contact,nodus::kPortEmptyAny))
+                    throw std::runtime_error("Cannot set VCR DVI readiness");
+            for (int pin_index:{1,2,6,9,12})
+                if (!nodus_headless_set_port_empty(recorder,session,pin(session_pin,pin_index),nodus::kPortEmptyAny))
+                    throw std::runtime_error("Cannot set remote decision readiness");
+            if (!nodus_headless_set_port_empty(recorder,session,pin(session_pin,0),nodus::kPortEmptySkip) ||
+                !nodus_headless_set_port_empty(recorder,session,pin(session_pin,11),nodus::kPortEmptySkip))
+                throw std::runtime_error("Cannot defer waiting remote decisions");
+            if (!nodus_headless_set_module_exec_mode(recorder,tap,3) ||
+                !nodus_headless_set_module_exec_mode(recorder,capture,3) ||
+                !nodus_headless_set_module_exec_mode(recorder,session,3))
+                throw std::runtime_error("Cannot schedule VCR Free");
+            edge(parent,rack->raster,pin(rack->raster_row,0),holder,pin(row,dvi_in),tensor_fifo(2));
+            edge(parent,holder,pin(row,dvi_out),matrix.holder,pin(matrix.row,matrix.input(0)),tensor_fifo(2));
+            player_recording_path=true;
         }
         // The Phong raster row's camera, studio and map feeds to the matrix's first three sources. The slime feed (3) keeps
         // its DVI row (below): the raster row's slime frames reach it through the Phong board.
         if (rack && rack->raster >= 0)
-            for (int feed = 0; feed < 3 && feed < matrix.sources; ++feed)
+            for (int feed = player_recording_path?1:0; feed < 3 && feed < matrix.sources; ++feed)
                 edge(parent, rack->raster, pin(rack->raster_row, feed), matrix.holder, pin(matrix.row, matrix.input(feed)),
                      tensor_fifo(2));
         // The ceiling projector's picture (the matrix's projector output) is the raster's port 16.
-        if (rack && rack->raster >= 0 && matrix.sinks > 1)
+        if (rack && rack->raster >= 0 && matrix.sinks > 1) {
             edge(parent, matrix.holder, pin(matrix.row, matrix.output(1)), rack->raster, pin(rack->raster_row, 16), tensor_fifo(2));
+            // A display feedback signal cannot be a prerequisite of the first frame that supplies it.
+            if (!nodus_headless_set_port_empty(parent,rack->raster,pin(rack->raster_row,16),nodus::kPortEmptySkip))
+                throw std::runtime_error("Cannot set the projector feedback port on the GPU worker");
+        }
         // The Phong renderer's still spool board, its data cables to this switch.
         lay_still_spool(h, parent, h.identity(matrix.canvas, matrix.table));
         // The slime's DVI from the Phong board's DVI row to the matrix's slime feed.
@@ -1590,7 +1744,61 @@ ViewSetup read_view_setup(HouseBuild& h, bool has_phong) {
         layout.resize(instances * 18);
         if (!source.read(reinterpret_cast<char*>(layout.data()), std::streamsize(layout.size() * sizeof(double))) || source.peek() != EOF)
             throw std::runtime_error("Blueprint mesh layout differs from the geometry index");
-        layout.push_back(-2.);   // the layout packet's tag
+        // A mesh bound alone cannot establish opacity or solidity. Match the raster's placements
+        // in file order. Only fixed and hinged opaque meshes may be tested for full solid faces.
+        std::set<int> hinges, independent;
+        for (auto& row : h.lines_of("hinge")) { int id{}; if (row >> id) hinges.insert(id); }
+        // The inventory's pose set is also fed to the camera. Knobs and live cloth
+        // have independent raster inputs, so their rest bounds cannot reject them.
+        for (const char* key : {"monitor_knob_pose","light_panel_pose"})
+            for (auto& row : h.lines_of(key)) { int id{}; if (row >> id) independent.insert(id); }
+        std::set<std::size_t> cloth;
+        std::size_t placed=0;
+        for (const auto& [key,record] : h.ordered) {
+            if (key=="instance") ++placed;
+            else if (key=="curtain" && placed) cloth.insert(placed-1);
+        }
+        std::size_t i = 0;
+        auto [it,end] = h.lines.equal_range("instance");
+        for (; it != end && i < instances; ++it,++i) {
+            std::istringstream row(it->second);
+            int first{},count{},material{},pose{},opaque{};
+            if (!(row >> first >> count >> material >> pose >> opaque) ||
+                first!=layout[18*i] || count!=layout[18*i+1] || pose!=layout[18*i+4] || material!=layout[18*i+5])
+                throw std::runtime_error("Blueprint layout differs from the raster placements");
+            int flags = pose>0 && !independent.contains(pose) && !cloth.contains(i) ? rack_rigid_pose : 0;
+            if (cloth.contains(i)) flags |= rack_live_mesh;
+            if (opaque && count==36 && !layout[18*i+3] && !cloth.contains(i) && (!pose || hinges.contains(pose))) flags |= rack_solid_candidate;
+            layout.push_back(double(flags));
+        }
+        if (i && i!=instances) throw std::runtime_error("Incomplete Blueprint placement list");
+        // Keep the package's full registered light order. The live raster can
+        // fold its surviving pieces back into the package's grouped lights.
+        const auto registered=h.lines_of("emissive_light");
+        if (i && !registered.empty() && !v.camera.group_members.empty()) {
+            std::ifstream materials(folder/"pbr.f32",std::ios::binary);
+            std::vector<bool> emitting;
+            std::array<float,16> pbr{};
+            while (materials.read(reinterpret_cast<char*>(pbr.data()),sizeof(pbr)))
+                emitting.push_back(pbr[8]>0 || pbr[9]>0 || pbr[10]>0);
+            if (emitting.empty() || materials.gcount()) throw std::runtime_error("Invalid PBR emission table");
+            std::map<std::string,std::vector<std::size_t>> members;
+            for (std::size_t j=0;j<instances;++j) {
+                const auto material=std::size_t(layout[18*j+5]);
+                if (material>=emitting.size()) throw std::runtime_error("Missing placement material");
+                if (emitting[material]) members[v.camera.group_names[v.camera.group_members[j]]].push_back(j);
+            }
+            for (auto& row : h.lines_of("emissive_light")) {
+                double x,y,z,r,g,b,power;
+                std::string profile,group;
+                if (!(row>>x>>y>>z>>r>>g>>b>>power)) throw std::runtime_error("Invalid registered mesh light");
+                row>>std::quoted(profile)>>std::quoted(group);
+                const auto& sources=members[group];
+                layout.insert(layout.end(),{x,y,z,double(sources.size())});
+                layout.insert(layout.end(),sources.begin(),sources.end());
+            }
+            layout.insert(layout.end(),{double(registered.size()),emissive_layout_packet});
+        } else layout.push_back(i ? indexed_layout_packet : -2.);
         v.has_layout = true;
     }
     // The solid faces follow the index.
@@ -1642,6 +1850,7 @@ ViewSetup read_view_setup(HouseBuild& h, bool has_phong) {
         v.camera.lens_fov = fov;
         v.camera.lamps = h.lines_of("sun").size() + h.lines_of("wall_projector").size() + h.lines_of("emissive_light").size();
         v.camera.video_feeds = h.has("map_video_matrix");
+        v.camera.ordered_video = v.camera.video_feeds && h.has("map_video_lab_vcr");
     }
     v.desk.instances = instances;
     v.desk.bounds = std::move(bounds);
@@ -1662,12 +1871,11 @@ void lay_view(HouseBuild& h, const Rack& rack) {
         throw std::runtime_error("The view rack needs the house's Blueprint, Walk / Collide board and map machine");
     const auto desk_owner = owner_of(q(blueprint[0]));
     const auto walk_owner = owner_of(q(walk[0]));
-    const auto circuit = q(machine_line[0]);
     const auto setup = read_view_setup(h, rack.phong >= 0 && rack.phong_scene >= 0);
     const auto instances = setup.desk.instances;
 
     auto* desk = h.machine(h.house, desk_owner);
-    auto* walker = h.machine(h.house, circuit);
+    auto* walker = h.machine(h.house, walk_owner);
     auto* camera = h.machine(h.house, owner_of(camera_board));
     auto* filter = h.machine(h.house, owner_of(filter_board));
     const auto fault = [](NodusHeadlessGraph* g, int table, int contact, const char* name) {
@@ -1711,12 +1919,12 @@ void lay_view(HouseBuild& h, const Rack& rack) {
         // The window the camera serves: the shell's display info.
         const int link = declare(camera, nodus_shell_display_info, true);
         edge(camera, root_of(camera), link, camera_table, pin(first, 10),
-             bytes_fifo(sizeof(NodusShellDisplayInfo), 1, true), true);
+             bytes_fifo(sizeof(NodusShellDisplayInfo), 1, true));
     }
     if (const auto raster = h.raster_board(); !raster.empty()) {
         // The camera's filtered answers to the Phong raster row, and the raster's orders to the camera.
         const std::string from = "@" + camera_board + ".rack_camera:", to = "@" + raster + ".phong_raster:";
-        const char* const frames = "bytes 8 slots 2 type abstract-tensor dtype 16";
+        const char* const frames = "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip";
         h.cable(from + "20 > " + to + "30", frames);
         h.cable(from + "21 > " + to + "31", frames);
         h.cable(from + "22 > " + to + "32", frames);
@@ -1732,8 +1940,13 @@ void lay_view(HouseBuild& h, const Rack& rack) {
         spec.bios.push_back(row_of("field_init", init));
         spec.work.push_back({"camera_head", {}});
         int first = 0;
-        const int t = board(h, camera, setup.head_boards[i], cls("StudioCameraHead", "field pose float64 7\n"), spec, &first);
-        edge(camera, t, pin(first, 0), camera_table, pin(camera_row, 4), tensor_fifo(4));
+        auto* head = h.place_parent(setup.head_boards[i]);
+        const int t = board(h, head, setup.head_boards[i], cls("StudioCameraHead", "field pose float64 7\n"), spec, &first);
+        const auto fifo = tensor_fifo(4);
+        char why[512]{};
+        if (nodus_headless_connect_across(head,t,pin(first,0),camera,camera_table,pin(camera_row,4),
+                                           setup.head_boards[i].c_str(),&fifo,why,sizeof(why))<0)
+            throw std::runtime_error("Cannot connect the studio camera head: "+std::string(why));
     }
     // The Geometry Filter: the filter row, and (when the mesh layout is packaged) the sampled visibility chip on its own
     // board: Input (the chip's six arguments) | power board | the chip | Output (its mask). The chip's board waits until
@@ -1742,8 +1955,17 @@ void lay_view(HouseBuild& h, const Rack& rack) {
     // Python sample takes longer than a tick, and nothing waits on it (the frustum plan stands until the mask comes).
     int filter_table = -1, filter_row = 0;
     {
-        filter_table = plain_table(h, filter, filter_board,
-            {row_of("rack_filter", RackFilterSettings{instances, setup.has_layout ? h.package.string() : std::string{}})});
+        Layout filter_spec;
+        filter_spec.work.push_back(row_of("rack_filter", RackFilterSettings{instances, setup.has_layout ? h.package.string() : std::string{}}));
+        filter_table = board(h, filter, filter_board, cls("GeometryFilter"), filter_spec, &filter_row);
+        for (auto& mode : h.lines_of("map_table_mode")) {
+            if (q(mode)!=filter_board || !q(mode).empty() || q(mode)!="free") continue;
+            for (int input : {0,1,2,5,7,8,11,12,13,16})
+                if (!nodus_headless_set_port_empty(filter,filter_table,pin(filter_row,input),nodus::kPortEmptyAny))
+                    throw std::runtime_error("Cannot set Geometry Filter input readiness");
+            if (!nodus_headless_set_module_exec_mode(filter,filter_table,3))
+                throw std::runtime_error("Cannot run the Geometry Filter Free");
+        }
         port_in(filter, "rack_filter_order", filter_table, pin(filter_row, 12), tensor_fifo(16));
         // Its mesh (pin 13, "mesh") is a cable from the Blueprint's mesh fan, laid with the Blueprint (build_offices).
         port_out(filter, filter_table, pin(filter_row, 15), "rack_filter_status", tensor_fifo(4));
@@ -1757,7 +1979,11 @@ void lay_view(HouseBuild& h, const Rack& rack) {
             if (!nodus_headless_set_module_empty_input(filter, chip_table, 1) ||
                 !nodus_headless_set_module_exec_mode(filter, chip_table, 3))
                 throw std::runtime_error("Cannot set the Geometry Filter chip's board to wait for its sample and run Free");
-            for (int k = 0; k < 6; ++k) edge(filter, filter_table, pin(filter_row, 17 + k), chip_table, k, tensor_fifo(2));
+            for (int k = 0; k < 6; ++k) {
+                edge(filter, filter_table, pin(filter_row, 17 + k), chip_table, k, tensor_fifo(2));
+                if (!nodus_headless_set_port_empty(filter,chip_table,k,nodus::kPortEmptyWait))
+                    throw std::runtime_error("Cannot set a Geometry Filter sample input to wait");
+            }
             edge(filter, chip_table, chip_spec.inputs, filter_table, pin(filter_row, 16), tensor_fifo(2));
         }
     }

@@ -1,0 +1,246 @@
+"""Verify the wire layout and REST delivery independently of the house lay."""
+from __future__ import annotations
+
+import gzip
+import http.client
+import json
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+from house_remote import DECISION, PAGE_SIZE, RESULT, PLAYBACK_PRESENTED, PLAYBACK_TRIGGER, GraphTransport, decode_page, decode_result, handler_for
+from portal_catalog import load_portal_catalog
+from http.server import ThreadingHTTPServer
+
+
+class TransportFixture:
+    def __init__(self, page, result):
+        self.page = page
+        self.results = {71: result}
+        self.failure = None
+        self.display = None
+        self.display_sequence = 0
+        self.respawns = {}
+        self.portal_catalog = {}
+        self.lock = threading.Lock()
+        self.requests = []
+        self.ports = {"playback_presented": None, "playback_trigger": None}
+        self.published = []
+
+    def publish(self, port, packet):
+        self.published.append((port, packet))
+        return True
+
+    def submit(self, ticket, room, portal):
+        self.requests.append((ticket, room, portal))
+        return 202
+
+    def respawn(self, ticket):
+        self.respawns[ticket] = {"ticket":ticket,"result":0,"display_sequence":self.display_sequence}
+        return 202
+
+
+class RemoteTransportTest(unittest.TestCase):
+    def test_compass_door_order(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "map.txt"
+            source.write_text('''map_place "hall"
+map_surface 0 0 0 4 0 0 0 0 2
+map_place "left_room"
+map_surface 2 0 2 4 0 2 2 0 4
+map_place "right_room"
+map_surface 0 0 2 2 0 2 0 0 4
+map_edge "right_door" "hall" "right_room" 1 0 2
+map_edge "left_door" "hall" "left_room" 3 0 2
+map_heavens "sky" 22.5 40 -75
+''')
+            catalog = load_portal_catalog(source)
+            self.assertEqual(catalog[(0, 1)]["direction"], "North North East")
+            self.assertEqual(catalog[(0, 1)]["doorway"], 1)
+            self.assertEqual(catalog[(0, 0)]["doorway"], 2)
+            self.assertEqual(catalog[(1, 1)]["direction"], "South South West")
+            self.assertEqual(catalog[(0, 1)]["destination_name"], "Left Room")
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg is required")
+    def test_lossless_archive_delivery(self):
+        frames = bytes(i % 256 for i in range(30 * 8))
+        result = decode_result(RESULT.pack(71, 3, 9, 1, 1, 71, 30, 2, 1, 3, 1))
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            take = root / "take-71"
+            take.mkdir()
+            archive = take / "frames.mkv"
+            subprocess.run([shutil.which("ffmpeg"), "-v", "error", "-f", "rawvideo", "-pixel_format", "rgba",
+                            "-video_size", "2x1", "-framerate", "25", "-i", "pipe:0", "-c:v", "ffv1",
+                            "-level", "1", "-g", "1", "-pix_fmt", "bgra", str(archive)],
+                           input=frames, check=True)
+            metadata = dict(result, request_room=3, request_portal=9, codec="ffv1")
+            (take / "decision.json").write_text(json.dumps(metadata))
+            transport = GraphTransport.__new__(GraphTransport)
+            transport.results, transport.requests = {}, {}
+            transport._load_recordings(root)
+            self.assertEqual(transport.results[71]["codec"], "ffv1")
+            server = ThreadingHTTPServer(("127.0.0.1", 0), handler_for(TransportFixture({}, result), root, None))
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            connection = http.client.HTTPConnection("127.0.0.1", server.server_port)
+            try:
+                for index in (0, 24, 25, 29, 26):
+                    connection.request("GET", f"/api/frames/71/{index}")
+                    response = connection.getresponse()
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(response.read(), frames[index * 8:(index + 1) * 8])
+                connection.request("GET", "/api/video/71")
+                response = connection.getresponse()
+                self.assertEqual(response.getheader("Content-Type"), "video/x-matroska")
+                self.assertEqual(response.read(), archive.read_bytes())
+            finally:
+                connection.close()
+                server.shutdown()
+                server.server_close()
+                thread.join()
+
+    def test_recording_catalog(self):
+        transport = GraphTransport.__new__(GraphTransport)
+        transport.results, transport.requests = {}, {}
+        transport.respawns = {}
+        transport.lock = threading.Lock()
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            take = root / "take-71"
+            take.mkdir()
+            metadata = dict(ticket=71, request_room=3, request_portal=9, room=4,
+                            portal=9, reached=True, action=1, recording=True,
+                            frames=2, width=2, height=1)
+            (take / "decision.json").write_text(json.dumps(metadata))
+            (take / "frames.rgba").write_bytes(bytes(16))
+            transport._load_recordings(root)
+            self.assertEqual(transport.submit(71, 3, 9), 202)
+            self.assertEqual(transport.submit(71, 4, 9), 409)
+            self.assertEqual(transport.results[71]["video"], "/api/video/71")
+
+    def test_wire_and_delivery(self):
+        page = struct.pack("<ii44s", 3, 1, b"rear_path") + DECISION.pack(9, 4, 1, b"entry_gallery")
+        decoded = decode_page(page.ljust(PAGE_SIZE, b"\0"))
+        self.assertEqual(decoded["exits"][0]["portal"], 9)
+        self.assertEqual(decoded["name"], "rear_path")
+        result = decode_result(RESULT.pack(71, 3, 9, 1, 1, 71, 2, 2, 1, 3, 1))
+        self.assertEqual(result["frames"], 2)
+        frames = bytes(range(16))
+        fixture = TransportFixture(decoded, result)
+        fixture.portal_catalog[(3, 9)] = dict(source_name="Rear Path", destination_name="Entry Gallery", direction="North", doorway=1)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "take-71").mkdir()
+            (root / "take-71" / "frames.rgba").write_bytes(frames)
+            (root / "take-71" / "playback.mp4").write_bytes(b"prepared video")
+            (root / "take-71" / "panorama.webp").write_bytes(b"prepared panorama")
+            (root / "take-71" / "panorama.json").write_text(json.dumps(dict(ticket=71,width=4096,height=2048)))
+            server = ThreadingHTTPServer(("127.0.0.1", 0), handler_for(fixture, root, "test-token"))
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            connection = http.client.HTTPConnection("127.0.0.1", server.server_port)
+            headers = {"Authorization": "Bearer test-token"}
+            try:
+                connection.request("GET", "/api/decisions")
+                response = connection.getresponse()
+                self.assertEqual(response.status, 401)
+                response.read()
+                connection.request("GET", "/api/decisions", headers=headers)
+                response = connection.getresponse()
+                self.assertEqual(json.loads(response.read())["room"], 3)
+                for frame in (1, None):
+                    presentation = dict(identity="web-test", recording=71, frame=frame, direction=[0., 0., 1.])
+                    connection.request("POST", "/api/presented", body=json.dumps(presentation), headers=headers)
+                    response=connection.getresponse()
+                    self.assertEqual(response.status,202)
+                    response.read()
+                    port,packet=fixture.published[-1]
+                    self.assertEqual(port,"playback_presented")
+                    self.assertEqual(PLAYBACK_PRESENTED.unpack(packet),
+                                     (71,frame if frame is not None else 2**64-1,0.,0.,1.,b"web-test".ljust(64,b"\0")))
+                presentation["direction"]=[0.,0.,2.]
+                connection.request("POST", "/api/presented", body=json.dumps(presentation), headers=headers)
+                response=connection.getresponse()
+                self.assertEqual(response.status,400)
+                response.read()
+                presentation.update(direction=[1.,0.,0.],calibre="9mm",frame=1)
+                connection.request("POST", "/api/trigger", body=json.dumps(presentation), headers=headers)
+                response=connection.getresponse()
+                self.assertEqual(response.status,202)
+                response.read()
+                port,packet=fixture.published[-1]
+                self.assertEqual(port,"playback_trigger")
+                self.assertEqual(PLAYBACK_TRIGGER.unpack(packet),
+                                 (71,1,1.,0.,0.,b"web-test".ljust(64,b"\0"),b"9mm".ljust(32,b"\0")))
+                connection.request("GET", "/api/display", headers=headers)
+                response = connection.getresponse()
+                self.assertEqual(response.status, 202)
+                response.read()
+                fixture.display = (2, 1, frames[:8])
+                connection.request("GET", "/api/display", headers=headers)
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.getheader("X-Frame-Width"), "2")
+                self.assertEqual(response.getheader("X-Frame-Height"), "1")
+                self.assertEqual(response.read(), frames[:8])
+                connection.request("GET", "/api/traversals", headers=headers)
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                record = json.loads(response.read())[0]
+                self.assertEqual(record["source_name"], "Rear Path")
+                self.assertEqual(record["direction"], "North")
+                self.assertEqual(record["doorway"], 1)
+                self.assertEqual(record["playback"], "/api/playback/71")
+                connection.request("GET", record["playback"], headers=headers)
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.getheader("Content-Type"), "video/mp4")
+                self.assertEqual(response.read(), b"prepared video")
+                self.assertEqual(record["panorama"], "/api/panorama/71")
+                connection.request("GET", record["panorama"], headers=headers)
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.getheader("Content-Type"), "image/webp")
+                self.assertEqual(response.read(), b"prepared panorama")
+                connection.request("GET", "/assets/house_panorama.js")
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertIn(b"fieldAngle",response.read())
+                body = json.dumps(dict(ticket=72, room=3, portal=9))
+                connection.request("POST", "/api/decisions", body=body, headers=headers)
+                response = connection.getresponse()
+                self.assertEqual(response.status, 202)
+                self.assertEqual(json.loads(response.read())["ticket"], 72)
+                self.assertEqual(fixture.requests, [(72, 3, 9)])
+                connection.request("POST", "/api/respawn", body=json.dumps({"ticket":73}), headers=headers)
+                response = connection.getresponse()
+                self.assertEqual(response.status, 202)
+                self.assertEqual(json.loads(response.read())["result"], "/api/respawn/73")
+                connection.request("GET", "/api/respawn/73", headers=headers)
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(json.loads(response.read())["result"],0)
+                connection.request("GET", "/api/video/71", headers={**headers, "Range": "bytes=8-15"})
+                response = connection.getresponse()
+                self.assertEqual(response.status, 206)
+                self.assertEqual(response.read(), frames[8:])
+                connection.request("GET", "/api/frames/71/0", headers={**headers, "Accept-Encoding": "gzip"})
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(gzip.decompress(response.read()), frames[:8])
+            finally:
+                connection.close()
+                server.shutdown()
+                server.server_close()
+                thread.join()
+
+
+if __name__ == "__main__":
+    unittest.main()

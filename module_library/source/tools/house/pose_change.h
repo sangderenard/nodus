@@ -22,6 +22,20 @@ struct PoseChange {
 };
 static_assert(sizeof(PoseChange) == 72);
 
+// The visibility plan and the raster must compose the same column-major transforms.
+inline std::array<float,16> pose_product(const std::array<float,16>& a,const std::array<float,16>& b) {
+    std::array<float,16> r{};
+    for (int c=0;c<4;++c) for (int row=0;row<4;++row)
+        for (int k=0;k<4;++k) r[c*4+row]+=a[k*4+row]*b[c*4+k];
+    return r;
+}
+inline void apply_pose_changes(std::vector<std::array<float,16>>& poses,const std::vector<PoseChange>& changes) {
+    for (const auto& change : changes) if (change.pose<poses.size()) {
+        auto& pose=poses[change.pose];
+        pose=change.mode==pose_multiply ? pose_product(pose,change.matrix) : change.matrix;
+    }
+}
+
 // The matrix that hides a part (the old `hidden`: zero, w = 1).
 inline std::array<float,16> pose_hidden() { std::array<float,16> m{}; m[15] = 1.f; return m; }
 

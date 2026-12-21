@@ -41,6 +41,9 @@
 #include "house/curtain_mesh.h"
 #include "house/signal_relays.h"
 #include "house/walk_collide.h"
+#include "house/pather.h"
+#include "house/playback_presented.h"
+#include "port_empty.h"
 
 #include <algorithm>
 #include <array>
@@ -181,6 +184,11 @@ Scene read_scene(const HouseBuild& h) {
             door.target = door.value = door.initial;
             if (!row) throw std::runtime_error("Invalid door");
             state.doors.push_back(door);
+        } else if (key == "roof_weather") {
+            auto& ladder=scene.settings.ladder;
+            vec(row,ladder.bottom); vec(row,ladder.top);
+            vec(row,ladder.ground_eye); vec(row,ladder.roof_eye);
+            if (!row || !ladder.enabled()) throw std::runtime_error("Invalid weather ladder landings");
         } else if (key == "vane_pose") {
             row >> state.vane_pose;
             vec(row, state.vane_pivot);
@@ -326,13 +334,27 @@ void lay_walker(HouseBuild& h) {
         settings.eye = eye;
     }
     // The map's places and crossings.
-    for (auto& row : h.lines_of("map_place")) {
-        auto& place = settings.places.emplace_back();
-        row >> std::quoted(place.name);
+    navigation::Card nav;
+    nav.ladder=settings.ladder;
+    std::map<std::string,int> places;
+    std::set<int> leaves;
+    std::string spawn;
+    for (auto& line:h.lines_of("map_spawn")) line>>std::quoted(spawn);
+    for (auto& line:h.lines_of("map_occupant")) {
+        std::string name,place; int local{};
+        if (line>>std::quoted(name)>>std::quoted(place)>>local && local) spawn=place;
     }
+    // map_surface belongs to the immediately preceding map_place.
+    for (auto& line:h.lines_of("map_place")) {
+        std::string place;
+        if (line>>std::quoted(place)) places.emplace(place,int(places.size()));
+    }
+    if (h.pather_installed()) nav.spawn=places.at(spawn);
     for (const auto& [key, rest] : h.ordered) {
         std::istringstream row(rest);
-        if (key == "map_surface" && !settings.places.empty()) {
+        if (key=="map_place") {
+            row>>std::quoted(settings.places.emplace_back().name);
+        } else if (key == "map_surface" && !settings.places.empty()) {
             Support s{};
             row >> s.origin[0] >> s.origin[1] >> s.origin[2] >> s.u[0] >> s.u[1] >> s.u[2] >> s.v[0] >> s.v[1] >> s.v[2];
             if (!row) throw std::runtime_error("Invalid map surface");
@@ -344,7 +366,53 @@ void lay_walker(HouseBuild& h) {
             auto& c = settings.crossings.emplace_back();
             row >> std::quoted(name) >> std::quoted(c.from) >> std::quoted(c.to) >> c.approach[0] >> c.approach[1] >> c.approach[2];
             if (!row) throw std::runtime_error("Invalid map crossing");
+            auto& portal=nav.doors.emplace_back(navigation::Portal{places.at(c.from),places.at(c.to),c.approach});
+            // The legacy crossing marker is at the upper landing. Routing
+            // needs the actual walking approach on each side of stairs/lifts.
+            if ((row>>std::ws) && !row.eof()) {
+                for (double& x:portal.start) row>>x;
+                for (double& x:portal.end) row>>x;
+                if (!(row>>portal.travel) || !(portal.travel>0.) || !std::isfinite(portal.travel))
+                    throw std::runtime_error("Invalid portal path for "+name);
+            }
+            for (const auto& door:settings.world.doors) if (door.name==name) {
+                portal.locked=door.locked;
+                if (!door.locked && door.pose>0)
+                    for (int k=0;k<std::max(1,door.panels);++k) leaves.insert(door.pose+k);
+            }
         }
+    }
+    for (const auto& room:settings.places) nav.rooms.push_back({room.name,room.surfaces});
+    for (const auto& box:settings.world.colliders)
+        if (!box.surface && !leaves.contains(box.pose)) nav.solids.push_back(box);
+    if (h.has("map_freight_lift")) {
+        auto lines=h.lines_of("map_freight_lift");
+        auto& r=lines.front();
+        auto& lift=settings.lift;
+        r>>lift.car>>lift.gate>>lift.west>>lift.east;
+        for (auto* point:{&lift.lower,&lift.upper,&lift.key,&lift.panel})
+            for (double& x:*point) r>>x;
+        if (!r || !lift.enabled()) throw std::runtime_error("Malformed freight station layout");
+        const int below=places.at("freight_hall"),car=places.at("freight_car"),above=places.at("private_garden");
+        using Button=navigation::Button;
+        for (int i=0;i<int(nav.doors.size());++i) {
+            const auto& d=nav.doors[i];
+            if (d.a==car && d.b==above) {
+                lift.base=d.start;
+                lift.travel=d.end[1]-d.start[1];
+                nav.buttons.push_back({above,i,lift.upper+Vec{0,-1.02,-.55},Button::upper});
+                nav.buttons.push_back({car,i,lift.panel+Vec{.55,-1.30,-.25},Button::car});
+            }
+            if (d.a==below && d.b==car) {
+                nav.buttons.push_back({below,i,lift.lower+Vec{.55,-1.275,0},Button::lower});
+                nav.buttons.push_back({car,i,lift.panel+Vec{.55,-1.30,-.25},Button::car});
+            }
+        }
+        if (!(lift.travel>0.) || nav.buttons.size()!=4) throw std::runtime_error("Freight lift has no pair of landings");
+        nav.lift=lift;
+        // The lower sill joins the edge of the car to the freight hall. A
+        // landing contact blocks walking into the shaft while the car is away.
+        settings.world.surfaces.push_back({lift.base+Vec{-1.2,0,1.8},{2.4,0,0},{0,0,.4}});
     }
     // The curtains it drives: those with a card socket, when the house declares the curtain solver and a compute rack.
     bool compute = false;
@@ -355,7 +423,7 @@ void lay_walker(HouseBuild& h) {
 
     // The machine and its table.
     int holder = -1, holder_row = -1;
-    auto* canvas = h.machine(h.house, circuit, &holder, &holder_row);
+    auto* canvas = h.machine(h.house, walk_board.substr(0,walk_board.rfind('/')), &holder, &holder_row);
     const int t = h.table(canvas, walk_board);
     std::string cls = "nodus.table-class.v1\nclass WalkCollide\n";
     cls += kPowerBoardFields;
@@ -397,6 +465,8 @@ void lay_walker(HouseBuild& h) {
     using Tool = WalkCollideTool;
     boundary_in(canvas, "walk_order", t, port(row, 4), fifo(sizeof(Tool::WalkOrder), 256));
     boundary_out(canvas, "walk_receipt", t, port(row, 5), fifo(sizeof(Tool::WalkReceipt), 256));
+    if (!nodus_headless_set_port_empty(canvas,t,port(row,4),nodus::kPortEmptyAny))
+        throw std::runtime_error("Cannot set walk order readiness");
     if (settings.controller) boundary_out(canvas, "walk_ai_receipt", t, port(row, Tool::ai_receipt_pin), fifo(sizeof(Tool::Receipt), 4, 4));
     boundary_out(canvas, "walk_state", t, port(row, Tool::state_pin), tensor_fifo(2, 2));
     boundary_in(canvas, "walk_edit", t, port(row, Tool::edit_pin), fifo(sizeof(Tool::Edit), 256));
@@ -404,10 +474,76 @@ void lay_walker(HouseBuild& h) {
     if (!settings.driven.empty())
         boundary_in(canvas, "curtain_seat", t, port(row, 10), fifo(sizeof(Tool::CurtainSeat), 64));
     int parent_module = -1, parent_row = -1;
-    if (auto* parent = nodus_headless_canvas_parent(canvas, &parent_module, &parent_row))
-        nodus_headless_row_canvas(parent, parent_module, parent_row);   // its canvas row takes up the ports
     (void)state;
     walker = {canvas, t, row, settings.driven};
+
+    // The walk board's 20-contact PATHER seat. Its powered table takes
+    // scheduled idle slices, leaving live work and the window asynchronous.
+    if (h.pather_installed()) {
+        nav.locate_stair_treads(settings.world.surfaces);
+        const auto card=walk_board.substr(0,walk_board.rfind('.'))+".pather";
+        const int pt=h.table(canvas,card);
+        h.table_class(canvas,pt,std::string("nodus.table-class.v1\nclass Pather\n")+kPowerBoardFields);
+        h.power_board(canvas,pt,always_on(),{});
+        const int chip=h.row(canvas,pt,"pather",saved(nav));
+        if (!nodus_headless_set_module_empty_input(canvas,pt,1)) throw std::runtime_error("Cannot clock PATHER");
+        h.cable("@"+walk_board+".walk_collide:navigation > @"+card+".pather:walker",
+                "bytes "+std::to_string(sizeof(navigation::Position))+" slots 1 keep 1 on_change 1 empty skip");
+        boundary_in(canvas,"pather_query",pt,port(chip,2),fifo(sizeof(navigation::Query),8));
+        boundary_out(canvas,"pather_answer",pt,port(chip,3),fifo(sizeof(navigation::Answer),8));
+        boundary_out(canvas,"journey_decisions",pt,port(chip,7),fifo(sizeof(navigation::Decisions),1,1));
+        auto recorders=h.lines_of("map_video_lab_vcr");
+        if (recorders.empty()) {
+            h.cable("@"+card+".pather:journey plan > @"+walk_board+".walk_collide:journey plan",
+                    "bytes 8 slots 4 type abstract-tensor empty any");
+            boundary_in(canvas,"journey_request",pt,port(chip,5),fifo(sizeof(navigation::JourneyRequest),4));
+            boundary_out(canvas,"journey_result",t,port(row,Tool::first_drive+2*int(settings.driven.size())+7),fifo(sizeof(navigation::JourneyResult),4));
+        } else {
+            std::string recorder;
+            auto& declaration=recorders.front();
+            declaration>>std::quoted(recorder);
+            const auto remote="@"+recorder+"/Remote decision.remote_session:";
+            h.cable("@"+card+".pather:journey plan > "+remote+"journey plan in",
+                    "bytes 8 slots 4 type abstract-tensor empty any");
+            h.cable(remote+"journey plan out > @"+walk_board+".walk_collide:journey plan",
+                    "bytes 8 slots 4 type abstract-tensor empty any");
+            h.cable(remote+"journey request > @"+card+".pather:journey request",
+                    "bytes "+std::to_string(sizeof(navigation::JourneyRequest))+" slots 4 empty skip");
+            h.cable("@"+walk_board+".walk_collide:journey result > "+remote+"journey result",
+                    "bytes "+std::to_string(sizeof(navigation::JourneyResult))+" slots 4 empty any");
+            h.cable(remote+"journey tick > @"+walk_board+".walk_collide:journey tick",
+                    "bytes "+std::to_string(sizeof(navigation::JourneyTick))+" slots 2 keep 0 empty any");
+            if (h.has("map_occupancy")) {
+                studio::machines::PlaybackSettings playback;
+                playback.directory=(h.home/"vcr").generic_string();
+                auto occupancy=h.lines_of("map_occupancy");
+                if (occupancy.size()!=1 || !(occupancy.front()>>playback.capacity>>playback.identity_bytes))
+                    throw std::runtime_error("Invalid playback occupancy");
+                for (auto& occupant:h.lines_of("map_occupant")) {
+                    std::string identity;
+                    if (!(occupant>>std::quoted(identity))) throw std::runtime_error("Invalid playback identity");
+                    playback.reserved.push_back(std::move(identity));
+                }
+                playback.navigation=nav;
+                playback.navigation.solids.clear(); // room resolution only, no routing search
+                const auto playback_board=walk_board.substr(0,walk_board.rfind('.'))+".playback_presented";
+                const int presented=h.table(canvas,playback_board);
+                h.table_class(canvas,presented,std::string("nodus.table-class.v1\nclass PlaybackPresented\n")+kPowerBoardFields);
+                h.power_board(canvas,presented,always_on(),{});
+                const int presented_row=h.row(canvas,presented,"playback_presented",saved(playback));
+                if (!h.has("map_data_dish")) {
+                    boundary_in(canvas,"playback_presented",presented,port(presented_row,0),fifo(sizeof(studio::machines::PlaybackPresented),64));
+                    if (h.has("map_projectile_trigger"))
+                        boundary_in(canvas,"playback_trigger",presented,port(presented_row,2),fifo(sizeof(studio::machines::PlaybackTrigger),64));
+                }
+            }
+        }
+        if (const auto raster=h.raster_board(); !raster.empty())
+            h.cable("@"+card+".pather:door signs > @"+raster+".phong_raster:"+std::to_string(navigation::raster_signs),
+                    "bytes "+std::to_string(sizeof(navigation::Signs))+" slots 1 keep 1 empty skip");
+    }
+    if (auto* parent = nodus_headless_canvas_parent(canvas, &parent_module, &parent_row))
+        nodus_headless_row_canvas(parent, parent_module, parent_row);   // its canvas row takes up the ports
 
     // The weather vane's heading, the pond ground's three wires, the heavens' sunlight to the house power.
     const std::string at = "@" + walk_board + ".walk_collide:";
@@ -416,7 +552,7 @@ void lay_walker(HouseBuild& h) {
         const std::string raster = h.raster_board();
         if (!raster.empty())
             h.cable(at + std::to_string(Tool::samples_pin) + " > @" + raster + ".phong_raster:29",
-                    "bytes 8 slots 2 type abstract-tensor dtype 16");
+                    "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip");
     }
     // A cloth curtain's mesh: the walker's cloth pin to the curtain mesh row, its updates to the raster's port 28.
     if (!settings.driven.empty()) {
@@ -433,7 +569,7 @@ void lay_walker(HouseBuild& h) {
             h.power_board(canvas, mesh_table, always_on(), {});
             h.row(canvas, mesh_table, "curtain_mesh", saved(mesh));
             h.cable(at + std::to_string(Tool::cloth_pin) + " > @Curtain mesh.curtain_mesh:0", "bytes 8 slots 4 type abstract-tensor dtype 16");
-            h.cable("@Curtain mesh.curtain_mesh:1 > @" + raster + ".phong_raster:28", "bytes 8 slots 4 type abstract-tensor dtype 16");
+            h.cable("@Curtain mesh.curtain_mesh:1 > @" + raster + ".phong_raster:28", "bytes 8 slots 4 type abstract-tensor dtype 16 empty skip");
         }
     }
     if (placed(h, "Heavens") >= 0)
@@ -568,7 +704,10 @@ void lay_curtain_cards(HouseBuild& h) {
 }  // namespace
 
 // The walker, the AI control wired to it, then each curtain's card. Call after build_machines, build_power and build_outdoors, before build_offices.
+void restore_raster_job_rows(HouseBuild& h);
+
 void build_walk(HouseBuild& h) {
+    restore_raster_job_rows(h);
     lay_walker(h);
     lay_walk_ai(h);
     lay_curtain_cards(h);

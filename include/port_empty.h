@@ -5,6 +5,7 @@
 //   zero   the port pushes zero (a typed port pushes nothing, as before)
 //   wait   the table does not run this tick until this port's FIFO holds a packet; a port fed by an Output row of the
 //          same table never holds it back (the row before it fills it within the tick)
+//          on a Free tool return, explicit wait requires room in its connected FIFO before the table runs
 //   hold   the port pushes again the last packet it took (never a tensor handle: a handle has one owner)
 //   skip   the port pushes nothing: the row is inert this tick
 //   any    as skip when empty, and the table waits until at least one of its any ports holds a packet (with every wait

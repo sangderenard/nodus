@@ -19,6 +19,8 @@
 //   a still order on the stack, a U8 tensor of "key value" lines (width, height, exposure), is an HDR still: the row draws
 //     it at that resolution and pushes the image as BMP file bytes (a U8 tensor) for the save row, and sends the 640x360
 //     scene-linear preview on row port 4 (HdrStillPreview).
+//   a still order with "projection panorama", "eye x y z", and a 2:1 width/height captures six square perspectives
+//     in the Studio scene, stitches their linear pixels, and applies one HDR normalization to the surround image.
 // Frames leave on row ports 0..3, one per video feed (player, studio, map, slime), as pixels: one token each, the handle of
 // a U8 tensor [height, width, 4] (RGBA, top row first), so the video matrix, the VCR and the antenna transmitter carry the
 // picture itself.

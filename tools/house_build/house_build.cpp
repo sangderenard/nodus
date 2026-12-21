@@ -45,6 +45,14 @@ std::vector<std::istringstream> HouseBuild::lines_of(const std::string& key) con
     return out;
 }
 
+bool HouseBuild::pather_installed() const {
+    for (auto& line : lines_of("map_chip")) {
+        std::string kind,source;
+        if (line>>std::quoted(kind)>>std::quoted(source) && kind=="nodus" && source=="pather") return true;
+    }
+    return false;
+}
+
 std::string HouseBuild::raster_board() const {
     std::string raster;
     bool phong = false;
@@ -55,6 +63,82 @@ std::string HouseBuild::raster_board() const {
         if (raster.empty() && tool == "nodus.volunteer.work") raster = name;
     }
     return phong ? raster : std::string{};
+}
+
+void HouseBuild::read_places() {
+    for (auto& line : lines_of("map_machine")) line >> std::quoted(map_identity);
+    for (auto& line : lines_of("map_place")) {
+        std::string name;
+        if (!(line >> std::quoted(name)) || name.empty() || !placement_rooms.emplace(name,name).second)
+            throw std::runtime_error("Invalid or duplicate map place " + name);
+    }
+    // Geometry groups carry the exported home of placements like the fabricator rack.
+    // Only inherit an owner's room when its placed groups agree.
+    std::ifstream groups(packaged("blueprint-geometry-rooms.txt"));
+    std::string group, room;
+    std::map<std::string,std::string> owners;
+    while (groups >> std::quoted(group) >> std::quoted(room)) {
+        if (room=="photo_studio" && placement_rooms.contains("bright_studio")) room="bright_studio";
+        const auto owner=group.substr(0,group.find('/'));
+        auto [it,added]=owners.emplace(owner,room);
+        if (!added && it->second!=room) it->second.clear();
+    }
+    for (const auto& [owner,home] : owners)
+        if (placement_rooms.contains(home) && placement_rooms.at(home)==home) placement_rooms.emplace(owner,home);
+}
+
+void HouseBuild::bind_place(NodusHeadlessGraph* canvas, int module, const std::string& place) {
+    GP_CanvasModuleDesc desc{};
+    const auto id=map_identity+"/place/"+place;
+    if (!nodus_headless_get_module_desc(canvas,module,&desc) ||
+        (std::string(desc.label)!=place+" (house-place)" && std::string(desc.label)!=place) ||
+        !nodus_headless_set_module_identity(canvas,module,id.c_str()) ||
+        !nodus_headless_set_module_stack_contract(canvas,module,1))
+        throw std::runtime_error("Traversal place does not match " + place);
+    const int r=row(canvas,module,kCanvasRow,nested_canvas(kEmptyCanvas));
+    if (!nodus_headless_row_canvas(canvas,module,r)) throw std::runtime_error("No canvas for " + id);
+}
+
+std::string HouseBuild::room_of(const std::string& name) const {
+    const auto it=placement_rooms.find(name.substr(0,name.find('/')));
+    return it==placement_rooms.end() ? std::string{} : it->second;
+}
+
+NodusHeadlessGraph* HouseBuild::place_parent(const std::string& placement) const {
+    const auto room=room_of(placement);
+    if (room.empty()) return house; // house-wide infrastructure has no map placement
+    NodusHeadlessGraph* map=nullptr;
+    const auto id="@"+map_identity+"/place/"+room;
+    const int t=nodus_headless_find_place(top,id.c_str(),&map);
+    // The traversal already has its crossing input/output rows before the holder.
+    if (map && t>=0)
+        for (int r=0;r<nodus_headless_get_module_row_count(map,t);++r)
+            if (auto* child=nodus_headless_row_canvas(map,t,r)) return child;
+    throw std::runtime_error("Missing map place " + room + " for " + placement);
+}
+
+void HouseBuild::check_places() const {
+    if (map_identity.empty()) return;
+    const auto check=[&](auto&& self,NodusHeadlessGraph* g,const std::string& enclosing)->void {
+        for (int t=0;t<nodus_headless_get_module_count(g);++t) {
+            char id[1024]{};
+            nodus_headless_module_identity(g,t,id,sizeof(id));
+            const std::string name=id, prefix=map_identity+"/place/";
+            // Object class tables are schemas in the register, not placements.
+            GP_CanvasModuleRowInfo info{};
+            char tool[512]{};
+            const bool schema=nodus_headless_get_module_row(g,t,0,&info,tool,sizeof(tool)) &&
+                              std::string_view(tool).starts_with("object_class");
+            const auto room=schema?std::string{}:room_of(name);
+            if (!room.empty() && room!=enclosing)
+                throw std::runtime_error("Misplaced " + name + ": expected " + room + ", found " + enclosing);
+            const auto next=name.starts_with(prefix)?name.substr(prefix.size()):enclosing;
+            for (int r=0;r<nodus_headless_get_module_row_count(g,t);++r)
+                if (auto* child=nodus_headless_row_canvas(g,t,r)) self(self,child,next);
+        }
+    };
+    for (const auto& [owner,room]:placement_rooms) if (owner==room) place_parent(owner);
+    check(check,top,{});
 }
 
 int HouseBuild::table(NodusHeadlessGraph* canvas, const std::string& name) {
@@ -97,6 +181,7 @@ NodusHeadlessGraph* HouseBuild::machine(NodusHeadlessGraph* parent, const std::s
             throw std::runtime_error("The table " + name + " is laid already and is not a machine");
         }
     }
+    if (parent==house) parent=place_parent(name);
     const int holder = table(parent, name);
     const int r = row(parent, holder, kCanvasRow, nested_canvas(canvas_text.empty() ? kEmptyCanvas : canvas_text));
     auto* child = nodus_headless_row_canvas(parent, holder, r);
@@ -385,6 +470,7 @@ int main(int argc, char** argv) {
                 key ^= 0xff; key *= 1099511628211ull;
             };
             mix(read_all(argv[1]));
+            mix(read_all(h.packaged("blueprint-geometry-rooms.txt")));
             mix(read_all(sources / "house_build.h"));
             mix(read_all(sources / "house_build.cpp"));
             for (std::size_t k = 0; k < count; ++k) {
@@ -394,6 +480,7 @@ int main(int argc, char** argv) {
                 keys[k] = hex;
             }
         }
+        h.read_places();
         const fs::path checkpoints = fs::path(std::string(argv[4]) + ".checkpoints");
         fs::create_directories(checkpoints);
         const auto checkpoint = [&](std::size_t k, const char* ext) {

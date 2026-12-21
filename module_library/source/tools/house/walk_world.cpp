@@ -138,7 +138,10 @@ int WalkWorld::apply(const WalkCommand& command) {
         break;
     }
     case WalkOperation::stop: velocity = {}; break;
-    case WalkOperation::place: position = {p[0], p[1], p[2]}; cancel_vertical(); break;
+    case WalkOperation::place:
+        position = {p[0], p[1], p[2]}; cancel_vertical();
+        if (p[3]!=0.) { velocity={}; vertical_velocity=0.; lean_distance=0.; eye_level=WalkActor::eye_height; grounded=true; contacts.clear(); }
+        break;
     case WalkOperation::dial: {
         const auto index = static_cast<std::size_t>(p[0]);
         if (index >= curtains.size() || curtains[index].dial_owner.empty()) return 0;
@@ -235,14 +238,20 @@ std::optional<double> Door::cabinet_hit(const Vec& eye, const Vec& ray, const Ma
 }
 
 const Door* WalkWorld::use() {
-    const Vec forward = heading();
-    const auto camera = eye();
+    return use(eye(),heading(),2.8,-1);
+}
+
+const Door* WalkWorld::use(const Vec& camera, const Vec& forward, double reach, int blocked_pose) {
+    if (!std::isfinite(reach) || reach<0. || std::abs(dot(forward,forward)-1.)>1e-5 ||
+        !std::ranges::all_of(camera,[](double x) { return std::isfinite(x); }) ||
+        !std::ranges::all_of(forward,[](double x) { return std::isfinite(x); })) return nullptr;
     double nearest = 2.8;
     Door* chosen = nullptr;
     for (auto& door : doors) {
         if (door.cabinet_height > 0.) {
-            const auto hit = door.cabinet_hit(camera,forward,poses.at(door.pose));
-            if (hit && *hit < nearest && *hit <= 1.65) {
+            if (door.pose < 0 || std::size_t(door.pose)>=poses.size()) continue;
+            const auto hit = door.cabinet_hit(camera,forward,poses[door.pose]);
+            if (hit && *hit < nearest && *hit <= 1.65 && (*hit<=reach+.006 || door.pose==blocked_pose)) {
                 nearest = *hit;
                 chosen = &door;
             }
@@ -250,7 +259,7 @@ const Door* WalkWorld::use() {
         }
         const Vec offset = door.threshold + Vec{0, eye_height*.67, 0} - camera;
         const double along = dot(offset, forward);
-        if (along <= 0 || along > nearest) continue;
+        if (along <= 0 || along > nearest || (along>reach+.006 && door.pose!=blocked_pose)) continue;
         const Vec miss = offset - forward*along;
         if (dot(miss, miss) > std::pow(door.width*.67, 2)) continue;
         nearest = along;
@@ -260,7 +269,7 @@ const Door* WalkWorld::use() {
     for (auto& curtain : curtains) {
         const Vec offset = curtain.pull-camera;
         const double along = dot(offset,forward);
-        if (along <= 0. || along >= nearest || along > 1.85) continue;
+        if (along <= 0. || along >= nearest || along > 1.85 || along>reach+.006) continue;
         const auto miss = offset-forward*along;
         if (dot(miss,miss) > .12*.12) continue;
         nearest = along;
@@ -300,12 +309,30 @@ void WalkWorld::horizontal(const Vec& previous, Vec& target) {
     auto& x = target[0];
     auto& z = target[2];
     contacts.resize(colliders.size(), Collider::none);
+    const double foot=previous[1]-height();
+    // Only attempt a rise when horizontal motion meets a walkable lip.
+    // Validate the whole footprint at one height before skipping any sides.
+    double landing=foot;
+    bool checked=false;
     for (std::size_t index = 0; index < colliders.size(); ++index) {
         const auto& box = colliders[index];
         auto& side = contacts[index];
         if (box.surface || previous[1]+radius <= box.minimum[1]+1e-5 ||
             previous[1]-height() >= box.maximum[1]-1e-5) continue;
         const double clearance = radius*box.radius_scale;
+        if (grounded && step_support(box,foot) && overlaps(box,x,z)) {
+            if (!checked) {
+                checked=true;
+                double ceiling=std::numeric_limits<double>::infinity();
+                for (const auto& b:colliders) {
+                    if (b.maximum[1]<=foot+1e-5 || !overlaps(b,x,z)) continue;
+                    if (step_support(b,foot)) landing=std::max(landing,b.maximum[1]);
+                    else ceiling=std::min(ceiling,b.minimum[1]);
+                }
+                if (landing+height()+radius>ceiling+1e-5) landing=foot;
+            }
+            if (box.maximum[1]<=landing) continue;
+        }
         const double left = box.minimum[0]-clearance, right = box.maximum[0]+clearance;
         const double back = box.minimum[2]-clearance, front = box.maximum[2]+clearance;
         if (previous[0] <= left) side = Collider::west;
@@ -329,6 +356,7 @@ void WalkWorld::horizontal(const Vec& previous, Vec& target) {
                 { z = front; velocity[1] = 0; }
         }
     }
+    if (landing>foot) target[1]=landing+height();
 }
 
 namespace {
@@ -398,17 +426,18 @@ void WalkWorld::complete_vertical() {
             const auto& matrix=poses.at(surface.pose);
             const auto origin=point(matrix,surface.origin);
             const double height=origin[1];
-            if (height <= support || height > previous_foot+.202 || height < next_foot-.058) continue;
+            if (height <= support || height > previous_foot+step_height || height < next_foot-.058) continue;
             const Support moved{origin,direction(matrix,surface.u),direction(matrix,surface.v),0};
             if (moved.contains(position[0],position[2])) support=height;
         }
     }
-    if (!std::isfinite(support) && vertical_velocity <= .15) {
+    // A low tread can overlap the floor below it. Keep the higher contact
+    // while supported, then let the normal falling law handle the descent.
+    if (support<previous_foot-1e-5 && vertical_velocity <= .15) {
         for (const auto& box : colliders) {
             const double top = box.maximum[1];
-            if (box.walk_support && top > support && previous_foot >= top-.035 && next_foot <= top+.012 &&
-                position[0] >= box.minimum[0]-radius && position[0] <= box.maximum[0]+radius &&
-                position[2] >= box.minimum[2]-radius && position[2] <= box.maximum[2]+radius) support = top;
+            if (box.walk_support && top>support && previous_foot>=top-.035 && next_foot<=top+.012 &&
+                overlaps(box,position[0],position[2])) support=top;
         }
     }
     grounded = std::isfinite(support) || next <= minimum[1]+height()+.035;

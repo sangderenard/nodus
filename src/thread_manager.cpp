@@ -5,6 +5,7 @@
 #include "stage_abi.h"
 #include "table_flow.h"
 #include "canvas_abi.h"
+#include "canvas_row_tool.h"
 #include "tool_api.h"
 #include "table_tensor_tool.h"
 #include "value_types.h"
@@ -72,11 +73,30 @@ extern void canvas_set_module_stack_snapshot_meta(GP_CanvasContext* canvas, int 
 
 namespace {
 // Set on every thread that runs a table's rows: the manager lane, pool lanes, Free lanes.
-// A graph step taken on such a thread is content stepping its own runtime.
 thread_local bool tl_table_worker = false;
+struct ActiveRow {
+    ITool* tool;
+    double dt;
+    bool forwarded = false;
+};
+thread_local ActiveRow* tl_active_row = nullptr;
+struct RowScope {
+    ActiveRow current;
+    ActiveRow* previous = tl_active_row;
+    RowScope(ITool* tool, double dt) : current{tool,dt} { tl_active_row = &current; }
+    ~RowScope() { tl_active_row = previous; }
+};
 }  // namespace
 
 bool nodus_current_thread_runs_tables() { return tl_table_worker; }
+bool nodus_current_thread_forwards_tick(void* child, double dt) {
+    auto* row = tl_active_row;
+    if (!row || row->forwarded || row->dt != dt || !child) return false;
+    const auto* id = row->tool->id_cstr();
+    if (!id || std::strcmp(id,nodus::canvas_row::kCanvasRowToolId) || row->tool->nested_canvas() != child) return false;
+    row->forwarded = true;
+    return true;
+}
 
 namespace {
 GP_TableTensorToolState* get_tensor_tool_state() {
@@ -244,7 +264,17 @@ struct RowPortBinding {
     GP_TableContext* fifo_table = nullptr;
     int mod_idx = -1;
     int row = -1;
+    bool owner = false;
+    const char* trace = nullptr;
 };
+// Opt-in FIFO diagnostics for live catalogue rows, including direct tree wires.
+// Inspect only the handle value supplied by the row, never read a second sample.
+static void trace_row_transfer(const RowPortBinding& b, int port, const char* op, const void* data, size_t len) {
+    if (!b.trace) return;
+    uint64_t word{};
+    if (len==sizeof(word)) std::memcpy(&word,data,len);
+    (std::fprintf)(stderr,"[row port] %s.%d %s bytes=%zu word=%llu\n",b.trace,port,op,len,(unsigned long long)word);
+}
 static int row_port_contact(int row, int port) {
     return GP_CANVAS_ROW_PORT_CONTACT_BASE + row * GP_CANVAS_ROW_PORT_STRIDE + port;
 }
@@ -252,18 +282,29 @@ static int32_t row_port_publish(void* host, int32_t port, const void* bytes, siz
     auto* b = static_cast<RowPortBinding*>(host);
     if (!b || !b->req || !b->fifo_table || !bytes || port < 0 || port >= GP_CANVAS_ROW_PORT_STRIDE) return 0;
     const int contact = row_port_contact(b->row, port);
+    // A direct Owner port hands ownership over on success. Unlike a stack
+    // Input, its peer only sees delivered handles. Equal samples suppressed
+    // by on_change and unread wheel evictions never reach that peer.
+    const auto publish = [&](GP_TableContext* table, int edge) -> int32_t {
+        int32_t dropped = 0;
+        const auto key = canvas_contact_key(tick_canvas(*b->req), b->mod_idx, contact);
+        const int32_t accepted = gp_table_edge_publish(table, edge, key, bytes, static_cast<int32_t>(len), &dropped);
+        if (b->trace) trace_row_transfer(*b,port,accepted ? "out" : "blocked",bytes,len);
+        if (b->owner && len == sizeof(uint64_t)) {
+            unsigned long long ids[16];
+            for (int32_t n; (n = gp_table_edge_take_overwritten(table, edge, ids, 16)) > 0;)
+                for (int32_t i = 0; i < n; ++i) nodus_tensor_destroy(ids[i]);
+        }
+        return accepted ? 1 : 0;
+    };
     for (const auto& e : b->req->edges) {
         if (e.a_module != b->mod_idx || e.a_contact_idx != contact) continue;
-        int32_t dropped = 0;
-        return gp_table_edge_publish(b->fifo_table, e.edge_idx, canvas_contact_key(tick_canvas(*b->req), b->mod_idx, contact), bytes,
-                                     static_cast<int32_t>(len), &dropped) ? 1 : 0;
+        return publish(b->fifo_table, e.edge_idx);
     }
     GP_TableContext* wire = nullptr;
     int wire_edge = -1;
     if (gp_canvas_find_tree_wire(tick_canvas(*b->req), b->mod_idx, contact, 1, &wire, &wire_edge)) {
-        int32_t dropped = 0;
-        return gp_table_edge_publish(wire, wire_edge, canvas_contact_key(tick_canvas(*b->req), b->mod_idx, contact), bytes,
-                                     static_cast<int32_t>(len), &dropped) ? 1 : 0;
+        return publish(wire, wire_edge);
     }
     return 0;
 }
@@ -302,16 +343,18 @@ static int32_t row_port_consume(void* host, int32_t port, void* out, size_t capa
         gp_table_edge_subscribe_ex(b->fifo_table, e.edge_idx, reader, /*start_at_head=*/1);
         int32_t got = 0;
         if (!gp_table_edge_consume(b->fifo_table, e.edge_idx, reader, out, static_cast<int32_t>(capacity), &got) || got <= 0) continue;
+        if (b->trace) trace_row_transfer(*b,port,"in",out,got);
         if (written) *written = static_cast<size_t>(got);
         return 1;
     }
     GP_TableContext* wire = nullptr;
     int wire_edge = -1;
-    if (gp_canvas_find_tree_wire(tick_canvas(*b->req), b->mod_idx, contact, 0, &wire, &wire_edge)) {
+    for (int n=0; gp_canvas_tree_wire_at(tick_canvas(*b->req), b->mod_idx, contact, 0, n, &wire, &wire_edge); ++n) {
         const uint64_t reader = canvas_contact_key(tick_canvas(*b->req), b->mod_idx, contact);
         gp_table_edge_subscribe_ex(wire, wire_edge, reader, /*start_at_head=*/1);
         int32_t got = 0;
         if (gp_table_edge_consume(wire, wire_edge, reader, out, static_cast<int32_t>(capacity), &got) && got > 0) {
+            if (b->trace) trace_row_transfer(*b,port,"in",out,got);
             if (written) *written = static_cast<size_t>(got);
             return 1;
         }
@@ -596,9 +639,9 @@ bool ThreadManager::wait_for_submitted_ticks() {
 }
 
 bool ThreadManager::free_request_matches(const TickRequest& req) const {
-    if (!free_request_) return false;
+    if (!free_request_ || free_wire_revision_!=gp_canvas_tree_wire_revision(tick_canvas(req))) return false;
     const auto& old = *free_request_;
-    if (old.root_table != req.root_table || old.dt != req.dt ||
+    if (old.root_table != req.root_table ||
         old.modules.size() != req.modules.size() || old.edges.size() != req.edges.size() ||
         old.stages.size() != req.stages.size()) return false;
     for (size_t i = 0; i < req.modules.size(); ++i) {
@@ -634,9 +677,16 @@ bool ThreadManager::free_tables_have_pending_ops(const TickRequest& req) const {
     return false;
 }
 
+bool gp_table_watch_fifo(GP_TableContext*, int, bool, const std::shared_ptr<std::atomic<uint64_t>>&);
+
 void ThreadManager::stop_free_workers() {
     free_running_.store(false, std::memory_order_release);
+    for (const auto& wake:free_wakes_) {
+        wake->fetch_add(1,std::memory_order_release);
+        wake->notify_one();
+    }
     for (auto& worker : free_workers_) if (worker.joinable()) worker.join();
+    free_wakes_.clear();
     free_workers_.clear();
     free_request_.reset();
 }
@@ -650,6 +700,7 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
     }
     if (indices.empty()) return;
     free_request_ = std::make_shared<TickRequest>(req);
+    free_wire_revision_=gp_canvas_tree_wire_revision(tick_canvas(req));
     struct InputChannel { int edge; uint64_t reader; int count; bool waits; bool any; };
     // A row port's input: an edge ending at the port or a tree wire from another canvas, read by the row itself.
     struct RowPortInput { GP_TableContext* table; int edge; uint64_t reader; int contact; bool waits; bool any; };
@@ -659,6 +710,7 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
         std::vector<InputChannel> inputs;
         std::vector<std::pair<int, int>> outputs;
         std::vector<RowPortInput> row_inputs;
+        std::vector<std::pair<GP_TableContext*,int>> row_outputs;
     };
     std::vector<ChannelSet> channels;
     channels.reserve(indices.size());
@@ -728,12 +780,24 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
                     const int contact = row_port_contact(r, port);
                     const uint64_t reader = canvas_contact_key(canvas, idx, contact);
                     const bool waits = waits_of(idx, contact), any = any_of(idx, contact);
+                    // Tool returns can be optional, so only an explicit wait
+                    // asks for space before executing the table.
+                    const auto& settings=req.modules[size_t(idx)].port_empty;
+                    if (settings && settings->of(contact)==nodus::kPortEmptyWait) {
+                        for (const auto& edge:req.edges)
+                            if (edge.a_module==idx && edge.a_contact_idx==contact)
+                                set.row_outputs.emplace_back(set.table,edge.edge_idx);
+                        GP_TableContext* out=nullptr;
+                        int e=-1;
+                        if (gp_canvas_find_tree_wire(canvas,idx,contact,1,&out,&e) && out)
+                            set.row_outputs.emplace_back(out,e);
+                    }
                     for (const auto& edge : req.edges)
                         if (edge.b_module == idx && edge.b_contact_idx == contact)
                             set.row_inputs.push_back({set.table, edge.edge_idx, reader, contact, waits, any});
                     GP_TableContext* wire = nullptr;
                     int wire_edge = -1;
-                    if (gp_canvas_find_tree_wire(canvas, idx, contact, 0, &wire, &wire_edge) && wire)
+                    for (int n=0; gp_canvas_tree_wire_at(canvas,idx,contact,0,n,&wire,&wire_edge); ++n)
                         set.row_inputs.push_back({wire, wire_edge, reader, contact, waits, any});
                 }
         }
@@ -750,7 +814,14 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
     }
     free_running_.store(true, std::memory_order_release);
     for (auto& set : channels) {
-        free_workers_.emplace_back([this, set = std::move(set), snapshot = free_request_]() {
+        auto wake=std::make_shared<std::atomic<uint64_t>>(0);
+        free_wakes_.push_back(wake);
+        bool subscribed=true;
+        for (const auto& i:set.inputs) if (i.waits || i.any) subscribed &= gp_table_watch_fifo(set.table,i.edge,false,wake);
+        for (const auto& i:set.row_inputs) if (i.waits || i.any) subscribed &= gp_table_watch_fifo(i.table,i.edge,false,wake);
+        for (const auto& o:set.outputs) subscribed &= gp_table_watch_fifo(set.table,o.first,true,wake);
+        for (const auto& o:set.row_outputs) subscribed &= gp_table_watch_fifo(o.first,o.second,true,wake);
+        free_workers_.emplace_back([this, wake, subscribed, set = std::move(set), snapshot = free_request_]() {
             tl_table_worker = true;
             TickRequest local = *snapshot;
             // A Free table runs when every input it waits on holds what it takes, at least one of its any inputs
@@ -767,6 +838,8 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
                     if (!gp_table_edge_can_publish(set.table, output.first, output.second))
                         return false;
                 }
+                for (const auto& [table,edge]:set.row_outputs)
+                    if (!gp_table_edge_can_publish(table,edge,1)) return false;
                 // Each row port it waits on holds a packet on one of its edges or wires.
                 for (std::size_t i = 0; i < set.row_inputs.size();) {
                     const int contact = set.row_inputs[i].contact;
@@ -784,20 +857,25 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
             };
             uint32_t batch_size = 1;
             for (;;) {
+                // Snapshot before testing readiness. A racing transfer or stop
+                // changes the counter, so wait cannot miss the notification.
+                const auto observed=wake->load(std::memory_order_acquire);
                 const auto batch_start = std::chrono::steady_clock::now();
                 uint32_t executed = 0;
                 // A lifecycle check once per bounded batch, never a manager
                 // handoff or an added check at the FIFO transfer.
                 for (uint32_t batch = 0; batch < batch_size; ++batch) {
                     if (!channels_ready()) break;
+                    local.dt = free_dt_.load(std::memory_order_acquire);
                     ++local.tick_id;
-                    execute_module_iteration(local, set.module);
+                    execute_module_iteration(local, set.module, true);
                     ++executed;
                 }
                 if (!free_running_.load(std::memory_order_acquire)) break;
                 if (executed == 0) {
                     batch_size = 1;
-                    std::this_thread::yield();
+                    if (subscribed) wake->wait(observed,std::memory_order_acquire);
+                    else std::this_thread::yield();
                     continue;
                 }
                 const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -823,6 +901,9 @@ void ThreadManager::run_loop() {
 
         const bool preserve_free = free_request_matches(req) && !free_tables_have_pending_ops(req);
         if (!preserve_free) stop_free_workers();
+        // The house clock measures elapsed time each tick. Recreating Free workers on
+        // that change destroys thread-owned resources, including the raster's window.
+        free_dt_.store(req.dt, std::memory_order_release);
         TickRequest scheduled = req;
         for (auto& mod : scheduled.modules) if (mod.exec_mode == ExecMode::Free) mod.module_skip = 1;
         run_scheduled_tick(scheduled, preserve_free);
@@ -911,7 +992,7 @@ bool ThreadManager::get_module_timing(int module_idx, ModuleTiming* out) const {
     return true;
 }
 
-void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx) {
+void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx, bool channels_checked) {
         if (mod_idx < 0 || mod_idx >= (int)req.modules.size()) return;
         const auto& mod = req.modules[static_cast<size_t>(mod_idx)];
         // Skip modules that have no table or are marked to skip entirely by canvas UI
@@ -1000,14 +1081,17 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
         const auto port_any = [&](int contact) {
             return mod.port_empty && mod.port_empty->of(contact) == nodus::kPortEmptyAny;
         };
-        if (mod.empty_input == 1 || mod.port_empty) {
-            GP_TableContext* wait_table = req.root_table ? req.root_table : mod.table;
+        // The Free worker already checked the union of Input rows, tool ports and tree wires.
+        // Checking only Input rows again would veto an order arriving on a tool's any port.
+        if (!channels_checked && (mod.empty_input == 1 || mod.port_empty)) {
+            GP_TableContext* local_wait_table = req.root_table ? req.root_table : mod.table;
             GP_CanvasContext* wait_canvas = tick_canvas(req);
             bool any_ports = false, any_holds = false;
             for (const auto& meta : io_rows) {
                 if (meta.kind != ModuleRowKind::Input) continue;
                 for (int ai = 0; ai < std::max(1, meta.attachment_count); ++ai) {
                     const int contact_idx = meta.contact_idx + ai;
+                    GP_TableContext* wait_table = local_wait_table;
                     const bool any = port_any(contact_idx);
                     if (!any && !port_waits(contact_idx)) continue;
                     int edge_idx = -1;
@@ -1023,6 +1107,14 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                         const uint64_t port_key = gp_canvas_get_tool_row_id(wait_canvas, mod_idx, contact_idx);
                         if (port_key != 0ull) gp_table_edge_index_for_key(wait_table, port_key, &edge_idx);
                     }
+                    if (edge_idx < 0 && wait_canvas) {
+                        GP_TableContext* wire = nullptr;
+                        int wire_edge = -1;
+                        if (gp_canvas_find_tree_wire(wait_canvas, mod_idx, contact_idx, 0, &wire, &wire_edge)) {
+                            wait_table = wire;
+                            edge_idx = wire_edge;
+                        }
+                    }
                     if (edge_idx < 0 || !wait_table) continue;   // no edge: nothing to wait on
                     uint64_t reader_key = canvas_contact_key(wait_canvas, mod_idx, contact_idx);
                     if (reader_key == 0) reader_key = 0x8000000000000000ull;
@@ -1036,6 +1128,36 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                     }
                 }
             }
+            // A scheduled tool can consume its own pins without a stack Input row. Only explicit
+            // wait/any contracts gate those pins. Fan-in is one input: any incoming FIFO can supply it.
+            if (mod.port_empty && wait_canvas && local_wait_table)
+                for (const auto& [contact, setting] : mod.port_empty->by_contact) {
+                    if (contact < GP_CANVAS_ROW_PORT_CONTACT_BASE ||
+                        (setting != nodus::kPortEmptyWait && setting != nodus::kPortEmptyAny)) continue;
+                    const auto reader = canvas_contact_key(wait_canvas, mod_idx, contact);
+                    bool connected = false, holds = false, self = false;
+                    const auto inspect = [&](GP_TableContext* table, int edge) {
+                        connected = true;
+                        gp_table_edge_subscribe_ex(table, edge, reader, 1);
+                        int32_t unread = 0;
+                        if (gp_table_edge_unread(table, edge, reader, &unread) && unread > 0) holds = true;
+                    };
+                    for (const auto& e : req.edges) {
+                        if (e.b_module != mod_idx || e.b_contact_idx != contact) continue;
+                        if (e.a_module == mod_idx) self = true;
+                        else inspect(local_wait_table, e.edge_idx);
+                    }
+                    GP_TableContext* wire = nullptr;
+                    int edge = -1;
+                    for (int n=0; gp_canvas_tree_wire_at(wait_canvas,mod_idx,contact,0,n,&wire,&edge); ++n)
+                        inspect(wire, edge);
+                    if (!connected || self) continue;
+                    if (setting == nodus::kPortEmptyAny) { any_ports = true; any_holds |= holds; }
+                    else if (!holds) {
+                        mod.port_empty->waits.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                }
             if (any_ports && !any_holds) {
                 mod.port_empty->waits.fetch_add(1, std::memory_order_relaxed);
                 return;
@@ -1208,7 +1330,13 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                 }
             }
         }
-        std::vector<uint64_t> tensors_before, tensors_after;
+        std::vector<uint64_t> tensors_before, tensors_after, forwarded_tensors;
+        const auto queue_return = [&](uint64_t id) {
+            if (!pending_returns || !id ||
+                std::find(forwarded_tensors.begin(), forwarded_tensors.end(), id) != forwarded_tensors.end() ||
+                std::find(pending_returns->begin(), pending_returns->end(), id) != pending_returns->end()) return;
+            pending_returns->push_back(id);
+        };
         // A table in stack loopback that starts its tick with a tensor still on its stack (a refused send, waiting) takes
         // no tensor from its edges this tick: the next one waits on its edge, where the edge's own policy holds it -- a
         // lossless edge refuses its writer, a wheel keeps its newest (owner, 2026-11-23). Only what was there before this
@@ -1272,6 +1400,7 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                     bool typed_input = false;
                     bool took = false;
                     int contact_idx = meta.contact_idx + ai;
+                    GP_TableContext* input_fifo_table = fifo_table;
                     const int8_t empty_setting = mod.port_empty ? mod.port_empty->of(contact_idx) : nodus::kPortEmptyTable;
                     // Find the edge index for this input (mod_idx is the consumer)
                     int edge_idx = -1;
@@ -1295,36 +1424,42 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                     // through that port is silently invisible here and the row
                     // always sees the val=0.0f default below, regardless of
                     // what was pushed. Resolve it the same way real edges do.
-                    if (edge_idx < 0 && fifo_table) {
+                    if (edge_idx < 0 && input_fifo_table) {
                         GP_CanvasContext* cvs_for_key = tick_canvas(req);
                         if (cvs_for_key) {
                             uint64_t port_key = gp_canvas_get_tool_row_id(cvs_for_key, mod_idx, contact_idx);
                             if (port_key != 0ull) {
-                                gp_table_edge_index_for_key(fifo_table, port_key, &edge_idx);
+                                gp_table_edge_index_for_key(input_fifo_table, port_key, &edge_idx);
                             }
+                        }
+                    }
+                    if (edge_idx < 0) {
+                        GP_TableContext* wire = nullptr;
+                        int wire_edge = -1;
+                        if (gp_canvas_find_tree_wire(tick_canvas(req), mod_idx, contact_idx, 0, &wire, &wire_edge)) {
+                            input_fifo_table = wire;
+                            edge_idx = wire_edge;
                         }
                     }
                     // A wheel of tensor handles hands the reading table every handle it overwrote; they go to this
                     // table's Returns row, and on to the trash mint, like any handle a Borrower used up.
-                    if (edge_idx >= 0 && fifo_table && pending_returns) {
+                    if (edge_idx >= 0 && input_fifo_table && pending_returns) {
                         unsigned long long overwritten[16];
-                        for (int32_t n; (n = gp_table_edge_take_overwritten(fifo_table, edge_idx, overwritten, 16)) > 0;) {
+                        for (int32_t n; (n = gp_table_edge_take_overwritten(input_fifo_table, edge_idx, overwritten, 16)) > 0;) {
                             for (int32_t k = 0; k < n; ++k) {
-                                const uint64_t id = static_cast<uint64_t>(overwritten[k]);
-                                if (std::find(pending_returns->begin(), pending_returns->end(), id) == pending_returns->end())
-                                    pending_returns->push_back(id);
+                                queue_return(static_cast<uint64_t>(overwritten[k]));
                             }
                         }
                     }
-                    if (edge_idx >= 0 && fifo_table) {
+                    if (edge_idx >= 0 && input_fifo_table) {
                         int32_t unread = 0;
-                        gp_table_edge_subscribe_ex(fifo_table, edge_idx, reader_key, /*start_at_head=*/1);
-                        gp_table_edge_unread(fifo_table, edge_idx, reader_key, &unread);
+                        gp_table_edge_subscribe_ex(input_fifo_table, edge_idx, reader_key, /*start_at_head=*/1);
+                        gp_table_edge_unread(input_fifo_table, edge_idx, reader_key, &unread);
                         if (unread > 0) {
                             GP_TableEdgeTensorSpecTyped edge_spec{};
                             const bool typed_contract =
                                 mod.stack_contract == ModuleStackContract::AbstractTensorPointer &&
-                                gp_table_edge_get_tensor_spec(fifo_table, edge_idx, &edge_spec) &&
+                                gp_table_edge_get_tensor_spec(input_fifo_table, edge_idx, &edge_spec) &&
                                 edge_spec.type_id >= 0 &&
                                 ValueTypeRegistry::global().get(edge_spec.type_id);
                             if (typed_contract) {
@@ -1335,7 +1470,7 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                                     static_cast<int32_t>(ValueTypeRegistry::global().builtin(VT_ABSTRACT_TENSOR));
                                 if (!tensor_waiting || edge_spec.type_id != tensor_edge_type)
                                     took = gp_table_edge_consume_into_frame(
-                                        fifo_table, edge_idx, reader_key, module_stack, edge_spec.type_id) != 0;
+                                        input_fifo_table, edge_idx, reader_key, module_stack, edge_spec.type_id) != 0;
                                 // A hold port keeps what it took (never a tensor handle: it has one owner).
                                 if (took && empty_setting == nodus::kPortEmptyHold && edge_spec.type_id != tensor_edge_type) {
                                     const ValueType* info = ValueTypeRegistry::global().get(edge_spec.type_id);
@@ -1351,16 +1486,16 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                                 // Legacy pointer-mode marker for EventPayload delivery.
                                 GP_TableRow tbl_row{};
                                 bool tried_row = false;
-                                if (fifo_table && gp_table_get_row(fifo_table, row, &tbl_row)) {
+                                if (input_fifo_table && gp_table_get_row(input_fifo_table, row, &tbl_row)) {
                                     tried_row = true;
                                 }
                                 if (tried_row && tbl_row.reserved0 > 0) {
                                     // Pointer mode: consume opaque EventPayload when the FIFO stride can safely hold a pointer.
-                                    if (edge_stride_allows_pointer(fifo_table, edge_idx)) {
+                                    if (edge_stride_allows_pointer(input_fifo_table, edge_idx)) {
                                         // Consume all available pointer-mode EventPayloads for bulk handling.
                                         while (true) {
                                             void* maybe_p = nullptr;
-                                            if (!(gp_edge_consume_ptr(fifo_table, edge_idx, reader_key, &maybe_p) && is_valid_event_payload_ptr(maybe_p))) break;
+                                            if (!(gp_edge_consume_ptr(input_fifo_table, edge_idx, reader_key, &maybe_p) && is_valid_event_payload_ptr(maybe_p))) break;
                                             EventPayload* ep = reinterpret_cast<EventPayload*>(maybe_p);
                                             void* pa = ep->pending;
                                             GP_CanvasContext* canvas_single = tick_canvas(req);
@@ -1389,7 +1524,7 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                                 } else {
                                     float sample[1] = {0.0f};
                                     int32_t written = 0;
-                                    if (gp_table_edge_consume(fifo_table, edge_idx, reader_key, sample, static_cast<int32_t>(sizeof(float)), &written) && written > 0) {
+                                    if (gp_table_edge_consume(input_fifo_table, edge_idx, reader_key, sample, static_cast<int32_t>(sizeof(float)), &written) && written > 0) {
                                         val = sample[0];
                                         took = true;
                                         if (empty_setting == nodus::kPortEmptyHold) {
@@ -1478,6 +1613,13 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                             row_port_binding.fifo_table = req.root_table ? req.root_table : mod.table;
                             row_port_binding.mod_idx = mod_idx;
                             row_port_binding.row = row;
+                            row_port_binding.owner = inst->tensor_role() == ToolTensorRole::Owner;
+                            static const std::string trace_filter = [] {
+                                const char* pattern = std::getenv("NODUS_TRACE_ROW_PORTS");
+                                return std::string(pattern ? pattern : "");
+                            }();
+                            if (!trace_filter.empty() && inst->id_cstr() && std::strstr(inst->id_cstr(),trace_filter.c_str()))
+                                row_port_binding.trace = inst->id_cstr();
                             row_port_access.host = &row_port_binding;
                             row_port_access.publish = &row_port_publish;
                             row_port_access.consume = &row_port_consume;
@@ -1509,11 +1651,20 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                         if (track_used) stack_tensor_ids(module_stack, tensors_before);
                         ToolReturnedTensors returns_view;
                         if (pending_returns && tensor_role == ToolTensorRole::Returns) {
+                            // A wheel can hand back a repeated handle, and an
+                            // unwired Output may discard only one stack copy.
+                            // The surviving stack or a delivered edge owns it.
+                            stack_tensor_ids(module_stack, tensors_after);
+                            std::erase_if(*pending_returns, [&](uint64_t id) {
+                                return std::find(tensors_after.begin(), tensors_after.end(), id) != tensors_after.end() ||
+                                       std::find(forwarded_tensors.begin(), forwarded_tensors.end(), id) != forwarded_tensors.end();
+                            });
                             returns_view.ids = pending_returns->data();
                             returns_view.count = pending_returns->size();
                             tctx.returns = &returns_view;
                         }
                         try {
+                            RowScope scope(inst,tctx.dt);
                             inst->execute_stack(tctx);
                         } catch (const std::exception& e) {
                             tctx.succeeded = false;
@@ -1537,8 +1688,7 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                             stack_tensor_ids(module_stack, tensors_after);
                             for (uint64_t id : tensors_before) {
                                 if (std::find(tensors_after.begin(), tensors_after.end(), id) != tensors_after.end()) continue;
-                                if (std::find(pending_returns->begin(), pending_returns->end(), id) != pending_returns->end()) continue;
-                                pending_returns->push_back(id);
+                                queue_return(id);
                             }
                         }
                         // A refusing row restores its input to the stack by contract, and the table goes on: the rows
@@ -1953,6 +2103,7 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                 int attachments = std::max(1, meta.attachment_count);
                 for (int ai = 0; ai < attachments; ++ai) {
                     int contact_idx = meta.contact_idx + ai;
+                    GP_TableContext* output_fifo_table = fifo_table;
                     int edge_idx = -1;
                     uint64_t writer_key = canvas_contact_key(tick_canvas(req), mod_idx, contact_idx);
                     // Find the edge in req.edges where a_module == mod_idx and a_contact_idx == contact_idx
@@ -1971,31 +2122,54 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                     // the same (mod_idx, contact_idx). Same resolution, same
                     // reason: that port's edge was already created self-keyed
                     // at gp_canvas_get_tool_row_id(mod_idx, contact_idx).
-                    if (edge_idx < 0 && fifo_table) {
+                    if (edge_idx < 0 && output_fifo_table) {
                         GP_CanvasContext* cvs_for_key = tick_canvas(req);
                         if (cvs_for_key) {
                             uint64_t port_key = gp_canvas_get_tool_row_id(cvs_for_key, mod_idx, contact_idx);
                             if (port_key != 0ull) {
-                                gp_table_edge_index_for_key(fifo_table, port_key, &edge_idx);
+                                gp_table_edge_index_for_key(output_fifo_table, port_key, &edge_idx);
                             }
                         }
                     }
-                    if (edge_idx < 0 || !fifo_table) {
-                        (void)pop_value();
+                    if (edge_idx < 0) {
+                        GP_TableContext* wire = nullptr;
+                        int wire_edge = -1;
+                        if (gp_canvas_find_tree_wire(tick_canvas(req), mod_idx, contact_idx, 1, &wire, &wire_edge)) {
+                            output_fifo_table = wire;
+                            edge_idx = wire_edge;
+                        }
+                    }
+                    if (edge_idx < 0 || !output_fifo_table) {
+                        nodus::tensors::AbstractTensorHandle unused{};
+                        if (pending_returns && raw_stack_pop_abstract_tensor(*module_stack, unused)) {
+                            // Keep consuming the socket in its authored order,
+                            // but return the last local use of its tensor.
+                            stack_tensor_ids(module_stack, tensors_after);
+                            if (std::find(tensors_after.begin(), tensors_after.end(), unused.id) == tensors_after.end())
+                                queue_return(unused.id);
+                        } else {
+                            (void)pop_value();
+                        }
                         continue;
                     }
-                    if (edge_idx >= 0 && fifo_table) {
+                    if (edge_idx >= 0 && output_fifo_table) {
                         int dropped = 0;
                         GP_TableEdgeTensorSpecTyped edge_spec{};
                         const bool typed_output =
                             mod.stack_contract == ModuleStackContract::AbstractTensorPointer &&
-                            gp_table_edge_get_tensor_spec(fifo_table, edge_idx, &edge_spec) &&
+                            gp_table_edge_get_tensor_spec(output_fifo_table, edge_idx, &edge_spec) &&
                             edge_spec.type_id >= 0 &&
                             ValueTypeRegistry::global().get(edge_spec.type_id);
                         if (typed_output) {
-                            (void)gp_table_edge_publish_from_frame(
-                                fifo_table, edge_idx, writer_key, module_stack,
-                                edge_spec.type_id, &dropped);
+                            nodus::tensors::AbstractTensorHandle outgoing{};
+                            if (pending_returns) raw_stack_peek_abstract_tensor(*module_stack, outgoing);
+                            if (gp_table_edge_publish_from_frame(
+                                output_fifo_table, edge_idx, writer_key, module_stack,
+                                edge_spec.type_id, &dropped) && outgoing.id) {
+                                // On-change suppression and wheel eviction are
+                                // both accounted by that edge's reading table.
+                                forwarded_tensors.push_back(outgoing.id);
+                            }
                             continue;
                         }
                         float val = pop_value();
@@ -2006,21 +2180,21 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                             GP_CanvasContext* canvas_single = tick_canvas(req);
                             void* p = nullptr;
                             if (canvas_single) p = gp_canvas_get_module_frame_ptr_for_contact(canvas_single, mod_idx, contact_idx);
-                            if (p && edge_stride_allows_pointer(fifo_table, edge_idx) && is_valid_event_payload_ptr(p)) {
+                            if (p && edge_stride_allows_pointer(output_fifo_table, edge_idx) && is_valid_event_payload_ptr(p)) {
                                 // If pointer references a RawStackFrame and the FIFO has
                                 // an attached backend, attempt an optimized in-backend
                                 // transfer from the frame into the FIFO storage. Fall
                                 // back to the existing EventPayload pointer publishing
                                 // semantics if transfer not possible.
                                 RawStackFrame* rs = reinterpret_cast<RawStackFrame*>(p);
-                                gp_mem_backend_handle_t fifo_b = gp_table_edge_get_backend(fifo_table, edge_idx);
+                                gp_mem_backend_handle_t fifo_b = gp_table_edge_get_backend(output_fifo_table, edge_idx);
                                 bool transferred = false;
                                 if (rs && rs->backend && fifo_b) {
                                     // Determine top type id and try to publish from frame
                                     ValueTypeId top_tid = kInvalidValueTypeId;
                                     if (raw_stack_peek_type(*rs, top_tid)) {
                                         int dropped_local = 0;
-                                        if (gp_table_edge_publish_from_frame(fifo_table, edge_idx, writer_key, rs, static_cast<int32_t>(top_tid), &dropped_local)) {
+                                        if (gp_table_edge_publish_from_frame(output_fifo_table, edge_idx, writer_key, rs, static_cast<int32_t>(top_tid), &dropped_local)) {
                                             transferred = true;
                                             dropped = dropped_local;
                                         }
@@ -2031,15 +2205,15 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                                     int frame_idx = local % kModuleExtraLedCount;
                                     // Wrap into EventPayload so consumers can clear the frame slot after handling
                                     EventPayload* ep = new EventPayload{p, mod_idx, frame_idx};
-                                    gp_edge_publish_ptr(fifo_table, edge_idx, writer_key, reinterpret_cast<void*>(ep), &dropped);
+                                    gp_edge_publish_ptr(output_fifo_table, edge_idx, writer_key, reinterpret_cast<void*>(ep), &dropped);
                                 }
                             } else {
                                 float payload[1] = {val};
-                                gp_edge_publish(fifo_table, edge_idx, writer_key, payload, static_cast<int32_t>(sizeof(payload)), &dropped);
+                                gp_edge_publish(output_fifo_table, edge_idx, writer_key, payload, static_cast<int32_t>(sizeof(payload)), &dropped);
                             }
                         } else {
                             float payload[1] = {val};
-                            gp_edge_publish(fifo_table, edge_idx, writer_key, payload, static_cast<int32_t>(sizeof(payload)), &dropped);
+                            gp_edge_publish(output_fifo_table, edge_idx, writer_key, payload, static_cast<int32_t>(sizeof(payload)), &dropped);
                         }
                     }
                 }

@@ -42,10 +42,13 @@ int32_t consume(void* host, int32_t pin, void* data, std::size_t capacity, std::
 }
 int32_t can_publish(void*, int32_t, int32_t) { return 1; }
 
-std::uint64_t packet(std::uint64_t op, std::uint64_t address, const std::vector<std::uint8_t>& payload) {
+std::uint64_t packet(std::uint64_t op, std::uint64_t address, const std::vector<std::uint8_t>& payload,
+                     std::uint64_t offset=0,std::uint64_t width=0) {
     std::array<std::uint64_t, 12> request{};
     request[0] = op; request[1] = kCard; request[2] = 1; request[3] = address;
     if (op == 1) request[4] = 1 << 20;
+    if (op == 9) request[4] = offset;
+    if (op == 10) {request[4]=offset;request[5]=width;}
     const std::uint64_t shape[1] = {sizeof(request) + payload.size()};
     const auto h = nodus_tensor_create(NODUS_DTYPE_U8, 1, shape);
     nodus_tensor_write(h, 0, request.data(), sizeof(request));
@@ -122,6 +125,36 @@ int main() {
               pins.settled[2][1] == kOther && pins.waiting[first_port].empty() && pins.waiting[first_port + 1].empty() &&
               loan && std::memcmp(loan.data(), second.data(), second.size()) == 0,
               "ported packets are taken in port order, then the stack's");
+    }
+    pins.settled.clear();
+    {
+        const auto first_port=pins.settled_pin+1;
+        pins.waiting[first_port].push_back(packet(9,kAddress,{10,11,12},2));
+        pins.waiting[first_port+1].push_back(packet(9,kAddress,{20,21},3));
+        run({packet(9,kAddress,{99},7)});
+        const std::vector<std::uint8_t> expected{1,2,10,20,21,6,7,99};
+        auto loan=library->borrow_cpu(kCard,kAddress,false);
+        check(pins.settled.size()==3 && pins.settled[0][3]==0 && pins.settled[1][3]==0 &&
+              pins.settled[2][3]==0 && loan && loan.bytes()==expected.size() &&
+              std::memcmp(loan.data(),expected.data(),expected.size())==0,
+              "independent region writes obey the library's ordinary FIFO order");
+    }
+    pins.settled.clear();
+    run({packet(9,kAddress,{1,2},7)});
+    check(pins.settled.size()==1 && pins.settled[0][3]==std::uint64_t(Library::Result::Invalid),
+          "a region outside the held extent is refused");
+    pins.settled.clear();
+    {
+        const std::uint64_t indices[]{6,1,2,6};
+        std::vector<std::uint8_t> payload(sizeof(indices)+4);
+        std::memcpy(payload.data(),indices,sizeof(indices));
+        std::copy_n(std::array<std::uint8_t,4>{51,52,53,54}.begin(),4,payload.begin()+sizeof(indices));
+        run({packet(10,kAddress,payload,4,1)});
+        const std::vector<std::uint8_t> expected{1,52,53,20,21,6,54,99};
+        auto loan=library->borrow_cpu(kCard,kAddress,false);
+        check(pins.settled.size()==1 && pins.settled[0][3]==0 && loan &&
+              std::memcmp(loan.data(),expected.data(),expected.size())==0,
+              "arbitrary unsorted slice indices scatter into their original locations");
     }
     pins.settled.clear();
     run({packet(8, kAddress, wrong)});

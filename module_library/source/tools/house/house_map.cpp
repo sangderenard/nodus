@@ -37,14 +37,15 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return pins+5; }
+    int32_t row_port_count() const override { return pins+6; }
     ToolRowPort row_port(int32_t pin) const override {
         if (pin < pins) return {ToolPortKind::Argument,0.f,.5f,console_pins[pin],sizeof(std::int64_t)};
         if (pin == pins) return {ToolPortKind::Argument,0.f,.8f,"orders",sizeof(MapOrder)};
         if (pin == pins+1) return {ToolPortKind::Return,1.f,.8f,"state",sizeof(std::uint64_t)};
         if (pin == pins+2) return {ToolPortKind::Return,1.f,.9f,"resident place",sizeof(ResidentPlace)};
         if (pin == pins+3) return {ToolPortKind::Argument,0.f,.9f,"resident moves",sizeof(MapOrder)};
-        return {ToolPortKind::Return,1.f,.7f,"console state",sizeof(std::uint64_t)};
+        if (pin == pins+4) return {ToolPortKind::Return,1.f,.7f,"console state",sizeof(std::uint64_t)};
+        return {ToolPortKind::Argument,0.f,.7f,"playback moves",sizeof(MapOrder)};
     }
     void execute_stack(ToolStackContext& context) override {
         context.succeeded = true;
@@ -59,6 +60,8 @@ public:
                 apply(o,order);
                 tag_ = order.c;
             }
+        for (MapOrder order; ports.consume(ports.host,pins+5,&order,sizeof(order),&size);)
+            if (size == sizeof(order) && order.kind == MapOrder::occupant) apply(o,order);
         auto& command = *column<std::int64_t>(o,"panel_command");
         auto& value = *column<std::int64_t>(o,"panel_value");
         if (!command)

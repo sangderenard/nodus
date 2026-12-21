@@ -18,6 +18,7 @@ namespace nodus::gpu {
 class VulkanStateBank {
 public:
     using Buffer = std::unique_ptr<void, decltype(&gp_mem_backend_release)>;
+    using Range = std::pair<std::size_t, std::size_t>;
     struct Stats {
         std::uint64_t resident_bytes = 0, budget_bytes = 0;
         std::uint64_t reused = 0, evicted = 0, restored = 0, saved = 0;
@@ -27,9 +28,9 @@ public:
     public:
         Lease() = default;
         Lease(VulkanStateBank* bank, std::uint64_t address, void* handle,
-              std::size_t bytes, bool writable) noexcept
+              std::size_t bytes, bool writable,std::size_t origin=0,std::size_t offset=0) noexcept
             : bank_(bank), address_(address), handle_(handle), bytes_(bytes),
-              writable_(writable) {}
+              writable_(writable),origin_(origin),offset_(offset) {}
         Lease(const Lease&) = delete;
         Lease& operator=(const Lease&) = delete;
         Lease(Lease&& other) noexcept { *this = std::move(other); }
@@ -41,12 +42,16 @@ public:
                 handle_ = std::exchange(other.handle_, nullptr);
                 bytes_ = other.bytes_;
                 writable_ = other.writable_;
+                origin_=other.origin_;
+                offset_=other.offset_;
             }
             return *this;
         }
         ~Lease() { reset(); }
         void* handle() const noexcept { return handle_; }
         std::size_t bytes() const noexcept { return bytes_; }
+        std::size_t resident_origin() const noexcept {return origin_;}
+        std::size_t offset() const noexcept {return offset_;}
         explicit operator bool() const noexcept { return handle_ != nullptr; }
         void reset() noexcept {
             if (bank_) bank_->release(address_, writable_);
@@ -59,6 +64,7 @@ public:
         void* handle_ = nullptr;
         std::size_t bytes_ = 0;
         bool writable_ = false;
+        std::size_t origin_=0,offset_=0;
     };
 
     // The contexts are borrowed from the GPU row and its state library.
@@ -97,23 +103,44 @@ public:
     }
 
     Lease lease(std::uint64_t address, bool writable = false) {
+        const auto it=entries_.find(address);
+        if(it==entries_.end())return {};
+        return lease_region(address,0,it->second.bytes,writable,0,it->second.bytes);
+    }
+
+    Lease lease_region(std::uint64_t address,std::size_t offset,std::size_t bytes,bool writable=false,
+                       std::size_t resident_first=0,std::size_t resident_bytes=0) {
         auto it = entries_.find(address);
         if (it == entries_.end() || it->second.leased || !vtable_ ||
             !vtable_->alloc || !budget_bytes_) return {};
         Entry& entry = it->second;
+        if(!bytes || offset>entry.bytes || bytes>entry.bytes-offset ||
+           (writable && (offset || bytes!=entry.bytes)))return {};
+        const bool specified=resident_bytes!=0;
+        if(!resident_bytes){
+            resident_first=entry.bytes<=budget_bytes_?0:offset;
+            resident_bytes=entry.bytes<=budget_bytes_?entry.bytes:bytes;
+        }
+        if(resident_first>offset || resident_first>entry.bytes || resident_bytes>entry.bytes-resident_first ||
+           offset-resident_first>resident_bytes || bytes>resident_bytes-(offset-resident_first) ||
+           resident_bytes>budget_bytes_)return {};
+        if(entry.buffer && ((specified && (entry.origin!=resident_first || entry.extent!=resident_bytes)) ||
+            offset<entry.origin || offset-entry.origin>entry.extent || bytes>entry.extent-(offset-entry.origin))){
+            if(entry.pinned || !save(entry))return {};
+            return_free(std::move(entry.buffer));
+        }
         if (!entry.buffer) {
-            Buffer buffer = take_free(entry.bytes);
+            Buffer buffer = take_free(resident_bytes);
             if (!buffer) {
-                if (entry.bytes > budget_bytes_) return {};
-                while (resident_bytes_ > budget_bytes_ - entry.bytes) {
+                while (resident_bytes_ > budget_bytes_ - resident_bytes) {
                     if (evict_one()) {
-                        buffer = take_free(entry.bytes);
+                        buffer = take_free(resident_bytes);
                         if (buffer) break;
                     }
                     if (!trim_one_free()) return {};
                 }
                 if (!buffer) {
-                    buffer = Buffer(vtable_->alloc(context_, entry.bytes, 0),
+                    buffer = Buffer(vtable_->alloc(context_, resident_bytes, 0),
                                     &gp_mem_backend_release);
                     if (!buffer) return {};
                     kernels::VulkanBufferAllocationStatus allocation;
@@ -127,16 +154,35 @@ public:
                 }
             }
             if (entry.backing && !gp_mem_backend_transfer(
-                    entry.backing, buffer.get(), 0, 0, entry.bytes)) {
+                    entry.backing, buffer.get(), resident_first, 0, resident_bytes)) {
                 return_free(std::move(buffer));
                 return {};
             }
             if (entry.backing) ++restored_;
             entry.buffer = std::move(buffer);
+            entry.origin=resident_first;
+            entry.extent=resident_bytes;
         }
         entry.leased = true;
         entry.last_use = ++clock_;
-        return Lease(this, address, entry.buffer.get(), entry.bytes, writable);
+        return Lease(this,address,entry.buffer.get(),entry.extent,writable,entry.origin,offset-entry.origin);
+    }
+
+    // Incoming scatter runs go directly into an allocation that already
+    // exists. A cold address will be seeded once on its ordinary first lease.
+    bool update_ranges(std::uint64_t address,const Range* ranges,std::size_t count) {
+        const auto it=entries_.find(address);
+        if(it==entries_.end() || !count)return false;
+        auto& entry=it->second;
+        for(std::size_t i=0;i<count;++i)
+            if(ranges[i].first>=ranges[i].second || ranges[i].second>entry.bytes)return false;
+        if(!entry.buffer)return true;
+        for(std::size_t i=0;i<count;++i){
+            const auto first=std::max(ranges[i].first,entry.origin);
+            const auto last=std::min(ranges[i].second,entry.origin+entry.extent);
+            if(first<last && !gp_mem_backend_transfer(entry.backing,entry.buffer.get(),first,first-entry.origin,last-first))return false;
+        }
+        return true;
     }
 
     // A pin is a hard cache reservation. It warms the state first, then
@@ -145,7 +191,7 @@ public:
     bool set_pin(std::uint64_t address, bool pinned) {
         auto it = entries_.find(address);
         if (it == entries_.end() || it->second.leased) return false;
-        if (pinned && !it->second.buffer) {
+        if (pinned && (!it->second.buffer || it->second.extent!=it->second.bytes)) {
             auto loan = lease(address);
             if (!loan) return false;
             loan.reset();
@@ -186,12 +232,16 @@ public:
     Stats stats() const noexcept {
         std::uint64_t pinned = 0;
         for (const auto& [_, entry] : entries_)
-            if (entry.pinned && entry.buffer) pinned += entry.bytes;
+            if (entry.pinned && entry.buffer) pinned += entry.extent;
         return {resident_bytes_, budget_bytes_, reused_, evicted_, restored_, saved_, pinned};
     }
     std::size_t resident_bytes(std::uint64_t address) const noexcept {
         const auto it = entries_.find(address);
-        return it != entries_.end() && it->second.buffer ? it->second.bytes : 0;
+        return it != entries_.end() && it->second.buffer ? it->second.extent : 0;
+    }
+    Range resident_range(std::uint64_t address) const noexcept {
+        const auto it=entries_.find(address);
+        return it!=entries_.end() && it->second.buffer ? Range{it->second.origin,it->second.origin+it->second.extent}:Range{};
     }
 
 private:
@@ -199,6 +249,7 @@ private:
         std::size_t bytes;
         gp_mem_backend_handle_t backing;
         Buffer buffer{nullptr, &gp_mem_backend_release};
+        std::size_t origin=0,extent=0;
         bool leased = false, dirty = false, pinned = false;
         std::uint64_t last_use = 0;
         Entry(std::size_t size, gp_mem_backend_handle_t home)
@@ -221,7 +272,7 @@ private:
         if (!entry.dirty) return true;
         if (!entry.backing || !entry.buffer ||
             !gp_mem_backend_transfer(entry.buffer.get(), entry.backing,
-                                     0, 0, entry.bytes)) return false;
+                                     0, entry.origin, entry.extent)) return false;
         entry.dirty = false;
         ++saved_;
         return true;

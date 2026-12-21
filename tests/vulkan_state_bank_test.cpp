@@ -82,5 +82,28 @@ int main() {
         auto loan = pinned.lease(3002);
         if (!loan || pinned.stats().evicted != 1) return 22;
     }
+    // The complete map exceeds this GPU's budget. The library chooses the
+    // concrete resident extent, and incoming scatters intersect that extent.
+    Handle large(gp_mem_backend_create_host(2*bytes),&gp_mem_backend_release);
+    nodus::gpu::VulkanStateBank small(context.get(),bytes);
+    if(!large || !small.add(4001,2*bytes,large.get()))return 23;
+    const auto* large_host=gp_mem_backend_get_vtable(large.get());
+    constexpr std::size_t origin=4096,extent=65536;
+    if(!large_host->copy_to_backend(large.get(),origin,pattern.data(),extent))return 24;
+    void* resident{};
+    {
+        auto loan=small.lease_region(4001,origin+4,16,false,origin,extent);
+        if(!loan || loan.resident_origin()!=origin || loan.offset()!=4 || loan.bytes()!=extent)return 25;
+        resident=loan.handle();
+    }
+    const std::uint8_t value=93;
+    if(!large_host->copy_to_backend(large.get(),origin+8,&value,1))return 26;
+    const nodus::gpu::VulkanStateBank::Range update{origin+8,origin+9};
+    if(!small.update_ranges(4001,&update,1))return 27;
+    {
+        auto loan=small.lease_region(4001,origin+8,1);
+        std::uint8_t result{};
+        if(!loan || loan.handle()!=resident || !gpu->copy_from_backend(loan.handle(),loan.offset(),&result,1) || result!=value)return 28;
+    }
     return 0;
 }

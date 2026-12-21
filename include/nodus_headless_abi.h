@@ -681,6 +681,27 @@ NODUS_HEADLESS_API int32_t nodus_headless_get_wire_contract(NodusHeadlessGraph* 
                                                             NodusCableContract* out_contract);
 NODUS_HEADLESS_API int32_t nodus_headless_set_wire_contract(NodusHeadlessGraph* tree, int32_t wire,
                                                             const NodusCableContract* contract);
+// A logical path is an explicit set of directed cable segments, including
+// branches, nested canvas edges and direct cross-canvas wires. For a wire,
+// canvas is the tree root; for an edge it is the owning canvas.
+// -2 leaves an execution mode alone; -1 restores the inherited mode.
+// -1 leaves keep or input_empty alone. No payload schema changes.
+typedef struct NodusPathSegmentPolicy {
+    NodusHeadlessGraph* canvas;
+    int32_t index;
+    int32_t wire;
+    int32_t keep;
+    int32_t input_empty;
+    int32_t source_exec;
+    int32_t target_exec;
+} NodusPathSegmentPolicy;
+// Apply at a quiescent graph boundary, before starting workers or after
+// they have joined. The caller selects the route and can supply another
+// policy for the same segments to switch modes. Conflicting requests and
+// invalid segments are refused before any changes. Tensor wheels require
+// the usual Returns row at their receiving table.
+NODUS_HEADLESS_API int32_t nodus_headless_apply_path_policy(
+    NodusHeadlessGraph* tree, const NodusPathSegmentPolicy* segments, int32_t count);
 // A contract as text, every setting named: "bytes 8 slots 4 keep 0 type 3 layout 2 dtype 16 backend cpu delay 0
 // on_change 0 sparse 0 accumulate 0 threshold 0 order 0 plugged 1 medium fiber". Returns the characters written (without
 // the terminator), or -1 when `capacity` is short.
@@ -822,6 +843,13 @@ NODUS_HEADLESS_API int32_t nodus_headless_step(NodusHeadlessGraph* g, double dt)
 NODUS_HEADLESS_API int32_t nodus_headless_set_module_timing_enabled(NodusHeadlessGraph* g, int32_t enabled);
 NODUS_HEADLESS_API int32_t nodus_headless_get_module_timing(NodusHeadlessGraph* g, int32_t module,
     uint64_t* run_count, double* total_wall_seconds);
+// Optional interactive diagnostics. Begin before loading/starting the top graph, using a unique run id.
+// The graph's clock copies timing snapshots at its normal boundaries. A diagnostic thread updates the
+// existing HOUSE_RUN_GRAPH page until finish (after the normal clock stop). No graph is stepped here.
+// A missing finish leaves the last partial checkpoint in the page. Finish with 0 records an incomplete session.
+NODUS_HEADLESS_API int32_t nodus_headless_graph_report_begin(NodusHeadlessGraph* g, const char* path,
+    const char* run_id, const char* label);
+NODUS_HEADLESS_API int32_t nodus_headless_graph_report_finish(NodusHeadlessGraph* g, int32_t complete);
 NODUS_HEADLESS_API int32_t nodus_headless_run_to_quiescence(NodusHeadlessGraph* g, double dt, int32_t max_ticks);
 
 // The graph's own clock. Only the top of a tree has one (a nested canvas runs on its holder row's ticks).
@@ -851,7 +879,7 @@ NODUS_HEADLESS_API int32_t nodus_headless_is_quiescent(const NodusHeadlessGraph*
 // Step census: every nodus_headless_step since the process started, process-wide.
 //   calls     steps taken by anyone
 //   dt_sum    the dt they handed the graph, summed
-//   in_rows   steps taken on a thread that runs table rows: content stepping its own runtime
+//   in_rows   steps on a table thread except a canvas row forwarding its own tick once to its child
 // Set NODUS_STEP_GUARD=1 to log each in-row step to stderr; =2 to also abort on it.
 typedef struct NodusHeadlessStepCensus {
     uint64_t calls;

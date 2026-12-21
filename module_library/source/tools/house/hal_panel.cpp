@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -24,19 +25,25 @@ public:
     Mux() { lamps_.fill(-1); status_.revision = 1; }
     ~Mux() override { for (auto h : {video_,still_}) if (h) nodus_tensor_destroy(h); }
     const char* id_cstr() const noexcept override { return "hal_mux"; }
-    // Settings: each lamp's encoding (-1 none, 0 RGB, 1 HSL) and its initial pins (magic 'HHMX', version 1).
+    // Settings: lamp encodings and pins, and optional model supply output (HHMX v1/v2).
     bool serialize(OutputArchive& out) const override {
-        return HalMuxSettings{lamps_,status_.pins}.serialize(out);
+        return HalMuxSettings{lamps_,status_.pins,model_supply_}.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};
         HalLampModes lamps{};
         std::array<std::array<double,3>,7> pins{};
-        if (!house::open_settings(r,house::magic("HHMX"),1) || !r(lamps)(pins).ok) return false;
+        std::uint32_t tag{},version{};
+        std::uint8_t model_supply{};
+        if (!r(tag)(version).ok || tag!=house::magic("HHMX") || (version!=1 && version!=2) ||
+            !r(lamps)(pins).ok || (version==2 && (!r(model_supply).ok || model_supply>1))) return false;
         for (const auto mode : lamps) if (mode < -1 || mode > 1) return false;
         for (const auto& pin : pins) if (!finite(pin)) return false;
         lamps_ = lamps;
         status_.pins = pins;
+        model_supply_=model_supply!=0;
+        supply_sent_=false;
+        supply_pending_.reset();
         return true;
     }
     const char* name_cstr() const noexcept override { return "Frame multiplexer"; }
@@ -44,12 +51,13 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 14; }
+    int32_t row_port_count() const override { return 15; }
     ToolRowPort row_port(int32_t pin) const override {
         if (pin == 1) return {ToolPortKind::Argument,1.f,.5f,source_names[0],8};
         if (pin == 11) return {ToolPortKind::Return,11.f,.5f,"still order",sizeof(StillOrder)};
         if (pin == 12) return {ToolPortKind::Argument,12.f,.5f,"still result",sizeof(StillResult)};
         if (pin == 13) return {ToolPortKind::Argument,13.f,.5f,"still",8};
+        if (pin == 14) return {ToolPortKind::Return,14.f,.5f,"model supply",sizeof(HalSupply)};
         if (pin == 10) return {ToolPortKind::Return,10.f,.8f,"key lamps",8};
         if (pin == 0) return {ToolPortKind::Argument,0.f,.5f,"Keys",sizeof(std::int64_t)};
         if (pin <= 5) return {ToolPortKind::Argument,float(pin),.5f,source_names[pin-1],sizeof(HalSource)};
@@ -63,8 +71,28 @@ public:
         if (!ctx.row_ports) return;
         const auto& ports = *ctx.row_ports;
         std::size_t got{};
-        for (HalSupply supply{}; ports.consume(ports.host,8,&supply,sizeof(supply),&got);)
-            if (got == sizeof(supply)) supply_ = supply;
+        // The HAL model service receives this same supply stream. Preserve
+        // each power transition, even if its FIFO is temporarily full.
+        // A panel without that service keeps its existing supply behavior.
+        const bool model_connected=model_supply_ && ports.connected && ports.connected(ports.host,14);
+        if (model_connected) {
+            if (!supply_sent_ && !supply_pending_) supply_pending_=supply_;
+            if (supply_pending_ && ports.can_publish(ports.host,14,1) &&
+                ports.publish(ports.host,14,&*supply_pending_,sizeof(HalSupply))) {
+                supply_sent_=true;
+                supply_pending_.reset();
+            }
+        } else {
+            supply_sent_=false;
+            supply_pending_.reset();
+        }
+        for (HalSupply supply{}; (!model_connected || (!supply_pending_ && ports.can_publish(ports.host,14,1))) &&
+             ports.consume(ports.host,8,&supply,sizeof(supply),&got);) {
+            if (got!=sizeof(supply)) continue;
+            supply_=supply;
+            if (model_connected && !ports.publish(ports.host,14,&supply_,sizeof(HalSupply)))
+                supply_pending_=supply_;
+        }
         const bool powered = supply_.powered, live = powered && supply_.connected && supply_.socket;
         if (!(supply_ == applied_)) {
             if (supply_.connected != applied_.connected) { ++status_.revision; dirty_ = true; }
@@ -171,6 +199,8 @@ private:
     std::string lamps_sent_;
     HalLampModes lamps_;
     HalSupply supply_{}, applied_{0,1,0,0};
+    std::optional<HalSupply> supply_pending_;
+    bool model_supply_{}, supply_sent_{};
     HalStatus status_{}, sent_{};
     std::vector<int> order_;
     std::array<HalSource,5> latest_{};

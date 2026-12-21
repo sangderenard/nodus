@@ -26,6 +26,8 @@ class ThreadManager;
 
 // True on a thread that runs table rows (manager, pool and Free lanes).
 bool nodus_current_thread_runs_tables();
+// True once for the active canvas row's own child and the exact time slice it received.
+bool nodus_current_thread_forwards_tick(void* child, double dt);
 // A canvas's own scheduler, and its sim frame skip setting and frame count (canvas_abi_nesting.inl).
 ThreadManager* canvas_thread_manager(GP_CanvasContext* canvas);
 void canvas_sim_frame_state(GP_CanvasContext* canvas, int* out_skip_count, uint64_t* out_tick);
@@ -366,7 +368,7 @@ private:
 
     void run_loop();
     void run_scheduled_tick(const TickRequest& req, bool preserve_free_tables = false);
-    void execute_module_iteration(const TickRequest& req, int mod_idx);
+    void execute_module_iteration(const TickRequest& req, int mod_idx, bool channels_checked = false);
     void start_free_workers(const TickRequest& req);
     void stop_free_workers();
     bool free_request_matches(const TickRequest& req) const;
@@ -381,8 +383,12 @@ private:
     std::atomic<size_t> parallel_worker_limit_{0}; // 0 selects the existing automatic limit.
     std::atomic<bool> running_{false};
     std::thread worker_;
+    uint64_t free_wire_revision_{};
     std::vector<std::thread> free_workers_;
+    std::vector<std::shared_ptr<std::atomic<uint64_t>>> free_wakes_;
     std::shared_ptr<TickRequest> free_request_;
+    // A new time slice does not change a Free lane's wiring or thread ownership.
+    std::atomic<double> free_dt_{0.0};
     std::atomic<bool> free_running_{false};
 
     // Parallel module lanes persist across ticks. The manager publishes one

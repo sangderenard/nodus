@@ -60,6 +60,12 @@ int main() {
     ));
     assert(dropped == 0);
 
+    // Changing the delivery policy preserves outstanding work and its reader.
+    assert(gp_table_edge_set_keep(table, lossless, 1));
+    assert(gp_table_edge_set_keep(table, lossless, 0));
+    GP_TableEdgeTensorSpecTyped spec_check{};
+    assert(gp_table_edge_get_tensor_spec(table, lossless, &spec_check));
+    assert(spec_check.top_k == 0 && spec_check.slots == 2);
     size_t snapshot_size = 0;
     assert(gp_table_edge_transaction_snapshot_size(
         table, lossless, &snapshot_size

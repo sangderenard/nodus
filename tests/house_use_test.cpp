@@ -1,0 +1,268 @@
+// Captured device presses and the walker's actual door/curtain actuation on its own tick.
+#include "module_library/source/tools/house/game_io_rows.h"
+#include "module_library/source/tools/house/machine_signals.h"
+#include "module_library/source/tools/house/walk_world.h"
+#include "nodus_shell_contract.h"
+#include "house/freight_lift.h"
+#include "house/journey_follow.h"
+
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include "house_row_test_ports.h"
+#include <cassert>
+#include <memory>
+
+using namespace studio;
+using namespace studio::machines;
+using house_test::Ports;
+
+namespace {
+void input_press() {
+    auto antenna=std::unique_ptr<ITool>(make_sdl_input());
+    auto controller=std::unique_ptr<ITool>(make_game_controller());
+    auto joystick=std::unique_ptr<ITool>(make_joystick_reader());
+    Ports receiver, keys, pad;
+    receiver.available[2]=true;
+    keys.available[3]=pad.available[2]=true;
+    NodusShellInput pressed{}, released{};
+    pressed.mouse_captured=released.mouse_captured=1.;
+    pressed.keys[0]=std::uint64_t(1)<<signals::key_e;
+    pressed.pads[0].present=released.pads[0].present=1.;
+    pressed.pads[0].buttons=std::uint64_t(1)<<signals::pad_button_west;
+    receiver.send(0,pressed);
+    receiver.send(0,released);
+    receiver.run(*antenna);
+    assert(receiver.outputs[1].empty() && receiver.outputs[3].empty());
+    receiver.available[1]=receiver.available[3]=true;
+    receiver.run(*antenna);
+    assert(receiver.outputs[1].size()==2 && receiver.outputs[3].size()==2);
+    keys.send(1,receiver.take<signals::MouseHand>(2));
+    while (!receiver.outputs[1].empty()) keys.send(0,receiver.take<signals::KeySet>(1));
+    keys.run(*controller);
+    assert(int(keys.take<signals::PlayerControl>(3)[6]) & signals::player_pickup);
+    keys.run(*controller);
+    assert(!(int(keys.take<signals::PlayerControl>(3)[6]) & signals::player_pickup));
+    while (!receiver.outputs[3].empty()) pad.send(0,receiver.take<signals::PadState>(3));
+    std::int64_t selection=1;
+    ToolTableObject object{&selection,[](void*)->const char* { return "Joystick Reader"; },
+        [](void* host,const char*,std::uint64_t* count,const char** storage)->void* {
+            *count=1; *storage="int64"; return host;
+        }};
+    pad.run(*joystick,&object);
+    const auto use=pad.take<signals::PlayerControl>(2);
+    assert(int(use[6]) & signals::player_pickup);
+    keys.send(2,use);
+    keys.run(*controller);
+    assert(int(keys.take<signals::PlayerControl>(3)[6]) & signals::player_pickup);
+    pad.run(*joystick,&object);
+    assert(!(int(pad.take<signals::PlayerControl>(2)[6]) & signals::player_pickup));
+}
+
+void signs_toggle() {
+    auto controller=std::unique_ptr<ITool>(make_game_controller());
+    Ports p;
+    p.available[3]=p.available[4]=true;
+    signals::KeySet down{};
+    down[0]=std::uint64_t(1)<<signals::key_n;
+    p.send(0,down);
+    p.run(*controller);
+    assert(p.take<std::uint8_t>(4)==1);
+    p.send(0,down);
+    p.run(*controller);
+    assert(p.outputs[4].empty());
+    p.send(0,signals::KeySet{});
+    p.send(0,down);
+    p.available[4]=false;
+    p.run(*controller);
+    assert(p.outputs[4].empty());
+    p.available[4]=true;
+    p.run(*controller);
+    assert(p.take<std::uint8_t>(4)==0);
+}
+
+void climb() {
+    using Columns=std::map<std::string,double>;
+    Columns fields;
+    ToolTableObject table{};
+    table.host=&fields;
+    table.field=[](void* host,const char* name,uint64_t* n,const char** storage)->void* {
+        *n=1; *storage="float64";
+        return &(*static_cast<Columns*>(host))[name];
+    };
+    auto trial=[&](double rise,bool support,bool roof,bool airborne) {
+        WalkWorld w;
+        w.minimum={-5,-1,-5}; w.maximum={5,5,5};
+        w.position={0,WalkActor::eye_height,0};
+        w.grounded=!airborne;
+        w.move_speed=2.;
+        w.poses={identity};
+        w.surfaces.push_back({{-3,0,-3},{6,0,0},{0,0,6}});
+        w.physics_object=&table;
+        for (auto name:{"dt","position_x","position_y","position_z","velocity_y","minimum_y"})
+            w.physics_in[name]=w.inputs.size(),w.inputs.push_back(0.);
+        w.physics_out={{"position_y_next",0},{"velocity_y_next",1}};
+        w.outputs.resize(2);
+        Collider lip{};
+        lip.minimum={.30,0,-.5}; lip.maximum={1,rise,.5}; lip.walk_support=support;
+        w.colliders.push_back(lip);
+        if (roof) {
+            Collider beam{};
+            beam.minimum={.30,1.94,-.5}; beam.maximum={1,2.1,.5};
+            w.colliders.push_back(beam);
+        }
+        w.apply({WalkOperation::walk,{.08,1,0,0}});
+        assert(w.vertical_pending());
+        // Return the law's descending contact sample on the next pass.
+        fields["position_y_next"]=fields["position_y"]-.002;
+        fields["velocity_y_next"]=-.1;
+        w.finish_vertical();
+        assert(!w.vertical_pending());
+        return w.position;
+    };
+    for (double rise:{.011,.19,WalkState::step_height}) {
+        const auto p=trial(rise,true,false,false);
+        assert(p[0]>.05 && std::abs(p[1]-WalkActor::eye_height-rise)<1e-9);
+    }
+    for (auto p:{trial(.203,true,false,false),trial(2.,true,false,false),
+                 trial(.12,false,false,false),trial(.12,true,true,false),trial(.12,true,false,true)})
+        assert(p[0]<=.05 && std::abs(p[1]-WalkActor::eye_height)<1e-9);
+}
+
+void weather_ladder() {
+    WalkWorld w;
+    WeatherLadder ladder{{0,1.30,0},{0,7,0},{0,1.65,-.5},{0,7.78,.5}};
+    w.position=ladder.ground_eye;
+    auto unit=[](Vec v) { return v*(1./std::sqrt(dot(v,v))); };
+    auto up=unit(ladder.bottom-w.position);
+    assert(!ladder.use(w,w.position,up,.10));
+    assert(!ladder.use(w,w.position,{1.,0.,0.},2.));
+    assert(ladder.use(w,w.position,up,2.) && w.position==ladder.roof_eye);
+    assert(ladder.use(w,w.position,unit(ladder.top-w.position),2.));
+    assert(w.position==ladder.ground_eye);
+}
+void lift_contacts() {
+    WalkWorld w;
+    w.poses.assign(5,identity);
+    w.colliders.resize(freight::guard_count);
+    for (auto name:{"dt","position_x","position_y","position_z","velocity_y","minimum_y"})
+        w.physics_in[name]=w.inputs.size(),w.inputs.push_back(0.);
+    w.minimum={-6,-1,-6}; w.maximum={6,12,6};
+    w.position={0,WalkActor::eye_height,0};
+    w.move_speed=2.;
+    freight::Layout l{1,2,3,4}; l.travel=7.4;
+    freight::State bottom{}, moving{}, top{};
+    bottom.gate=1.; bottom.bottom=true;
+    moving.height=3.5; moving.direction=1;
+    top.height=l.travel; top.top=true; top.gate=1.;
+    freight::apply(w,l,bottom,moving);
+    assert(l.aboard(w,moving) && std::abs(w.position[1]-WalkActor::eye_height-3.5)<1e-9);
+    assert(!w.colliders[0].surface && !w.colliders[1].surface);
+    w.yaw=std::numbers::pi/2;
+    for (int i=0;i<20;++i) w.apply({WalkOperation::walk,{.08,1,0,0}});
+    assert(w.position[2]>1. && w.position[2]<=1.56);
+    freight::apply(w,l,moving,top);
+    assert(!w.colliders[0].surface && w.colliders[1].surface && l.aboard(w,top));
+    for (int i=0;i<8;++i) w.apply({WalkOperation::walk,{.08,1,0,0}});
+    assert(w.position[2]>2. && !l.aboard(w,top));
+    const double y=w.position[1];
+    freight::apply(w,l,top,moving);
+    assert(w.position[1]==y && !w.colliders[1].surface);
+}
+void doors() {
+    WalkWorld world;
+    world.poses.assign(3,identity);
+    Door regular{};
+    regular.threshold={2.2,0.,0.};
+    regular.hinge={2.2,0.,-.5};
+    regular.axis={0.,1.,0.};
+    regular.pose=1; regular.width=1.; regular.open=90.;
+    world.doors.push_back(regular);
+    Collider leaf{};
+    leaf.pose=1; leaf.center={2.2,1.,0.}; leaf.radius={.04,1.,.5};
+    leaf.axes={Vec{1.,0.,0.},Vec{0.,1.,0.},Vec{0.,0.,1.}};
+    leaf.update(world.poses[1]);
+    world.colliders.push_back(leaf);
+    const Vec eye{0.,WalkActor::eye_height*.67,0.}, forward{1.,0.,0.};
+    assert(!world.use(eye,forward,.7,0)); // a different physical obstruction is in front
+    assert(world.doors[0].target==0.);
+    assert(world.use(eye,forward,2.16,1)==&world.doors[0]); // the closed door's own collider
+    assert(world.doors[0].target==90.);
+    assert(world.move_doors(.4));
+    assert(world.poses[1]!=identity && world.motion_revision==1 && world.colliders[0].minimum!=leaf.minimum);
+    assert(world.use(eye,forward,2.8,-1)==&world.doors[0]);
+    assert(world.doors[0].target==0.);
+    assert(world.move_doors(.4) && world.poses[1]==identity);
+    world.doors[0].locked=true;
+    assert(!world.use(eye,forward,2.8,-1));
+    assert(world.doors[0].target==0.);
+
+    Door cabinet{};
+    cabinet.threshold={1.,eye[1],0.}; cabinet.normal={-1.,0.,0.};
+    cabinet.right={0.,0.,1.}; cabinet.up={0.,1.,0.};
+    cabinet.pose=2; cabinet.width=.6; cabinet.cabinet_height=.6; cabinet.open=90.;
+    cabinet.axis={0.,1.,0.}; cabinet.hinge={1.,0.,-.3};
+    world.doors.push_back(cabinet);
+    assert(!world.use(eye,forward,.5,0));
+    assert(world.use(eye,forward,1.,2)==&world.doors[1]);
+    assert(world.move_doors(.2) && world.poses[2]!=identity);
+
+    Curtain curtain{}; curtain.pull={.7,eye[1],0.};
+    curtain.open_frame=20; curtain.close_frame=0; curtain.fps=10.;
+    world.curtains.push_back(curtain);
+    world.use(eye,forward,.5,0);
+    assert(!world.curtains[0].target_open);
+    world.use(eye,forward,.8,-1);
+    assert(world.curtains[0].target_open);
+    assert(world.move_doors(.2) && world.curtains[0].frame>0.);
+}
+void journey() {
+    WalkWorld world;
+    world.minimum={-4.,-2.,-4.};
+    world.maximum={4.,4.,4.};
+    world.position={0.,WalkActor::eye_height,0.};
+    world.move_speed=2.;
+    world.sensitivity=.0025;
+    for (auto name:{"dt","position_x","position_y","position_z","velocity_y","minimum_y"})
+        world.physics_in[name]=world.inputs.size(),world.inputs.push_back(0.);
+    world.grounded=true;
+    navigation::JourneyFollower follower;
+    navigation::JourneyHeader plan{};
+    plan.ticket=42;
+    plan.action=navigation::JourneyAction::approach_portal;
+    plan.threshold={1.,0.,1.};
+    follower.start(plan,{{.5,0.,0.},{1.,0.,0.},{1.,0.,1.}});
+    std::optional<navigation::JourneyResult> result;
+    for (int i=0;i<1000 && !result;++i) {
+        const auto old_yaw=world.yaw;
+        result=follower.tick(world,.02);
+        assert(std::abs(std::remainder(world.yaw-old_yaw,2.*std::acos(-1.)))<=.050001);
+    }
+    assert(result && result->ticket==42 && result->status==1);
+    assert(std::hypot(world.position[0]-1.,world.position[2]-1.)<.08);
+    world.position={0.,WalkActor::eye_height,0.};
+    world.poses.assign(2,identity);
+    Door door{};
+    door.threshold={1.5,0.,0.}; door.hinge={1.5,0.,-.5};
+    door.axis={0.,1.,0.}; door.pose=1; door.width=1.; door.open=90.;
+    world.doors.push_back(door);
+    plan.threshold=door.threshold;
+    follower.start(plan,{{1.,0.,0.},{1.5,0.,0.},{2.,0.,0.}});
+    const auto before=world.position;
+    assert(!follower.tick(world,.02));
+    assert(world.doors[0].target==90. && world.position==before);
+    assert(world.move_doors(.2));
+    assert(!follower.tick(world,.02));
+    assert(world.doors[0].target==90. && world.position==before);
+}
+}
+
+int main() {
+    input_press();
+    signs_toggle();
+    climb();
+    weather_ladder();
+    lift_contacts();
+    doors();
+    journey();
+}

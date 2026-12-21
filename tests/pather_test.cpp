@@ -1,0 +1,288 @@
+#include "house/pather.h"
+#include "house/journey_follow.h"
+#include <fstream>
+#include <sstream>
+#include <iostream>
+using namespace studio;
+using namespace studio::navigation;
+#define CHECK(c) do { if (!(c)) { std::cerr<<"Failed line "<<__LINE__<<": "<<#c<<"\n"; return 1; } } while(0)
+
+// Optional exported PATH settings fixture for inspecting the actual house.
+int main(int argc,char** argv) {
+    if (argc==2 || argc==3) {
+        FileInputArchive input(argv[1]);
+        Card fixture;
+        CHECK(fixture.deserialize(input));
+        for(auto& b:fixture.solids) b.update(identity);
+        if (argc==3) {
+            std::ifstream package(argv[2]);
+            CHECK(package);
+            std::vector<Support> surfaces;
+            for (std::string line;std::getline(package,line);) {
+                if (!line.starts_with("surface ")) continue;
+                std::istringstream row(line.substr(8));
+                Support surface{};
+                row>>surface.origin[0]>>surface.origin[1]>>surface.origin[2]
+                   >>surface.u[0]>>surface.u[1]>>surface.u[2]
+                   >>surface.v[0]>>surface.v[1]>>surface.v[2];
+                if (!row) continue;
+                row>>surface.pose;
+                surface.u=surface.u-surface.origin;
+                surface.v=surface.v-surface.origin;
+                surfaces.push_back(surface);
+            }
+            fixture.locate_stair_treads(surfaces);
+            auto room=[&](const std::string& name) {
+                return int(std::ranges::find_if(fixture.rooms,[&](const Room& r){return r.name==name;})-fixture.rooms.begin());
+            };
+            const int upper=room("entry_gallery"), lower=room("laundry"), rumpus=room("rumpus_room");
+            CHECK(upper<int(fixture.rooms.size()) && lower<int(fixture.rooms.size()) && rumpus<int(fixture.rooms.size()));
+            auto portal=[&](int a,int b) {
+                return int(std::ranges::find_if(fixture.doors,[&](const Portal& p) {
+                    return (p.a==a && p.b==b) || (p.a==b && p.b==a);
+                })-fixture.doors.begin());
+            };
+            const auto stairs=portal(upper,lower), onward=portal(lower,rumpus);
+            CHECK(stairs<int(fixture.doors.size()) && onward<int(fixture.doors.size()));
+            CHECK(std::ranges::count_if(fixture.stair_treads,[&](const StairTread& t){return t.portal==stairs;})>=10);
+            const auto landing=fixture.doors[stairs].at(upper);
+            fixture.spawn=upper;
+            Routes actual;
+            actual.install(fixture);
+            actual.observe({landing[0]+.5,landing[1]+WalkActor::eye_height,landing[2],WalkActor::eye_height});
+            RoomSearch search;
+            auto down=actual.begin_journey({101,upper,stairs},search);
+            CHECK(down.action==JourneyAction::approach_portal);
+            for(int i=0;i<100000&&!search.step(fixture,4096);++i){}
+            auto path=actual.complete_journey(down,search);
+            CHECK(!path.empty() && path.back()[0]<fixture.doors[stairs].at(lower)[0]);
+            auto foot=path.back();
+            actual.observe({foot[0],foot[1]+WalkActor::eye_height,foot[2],WalkActor::eye_height});
+            CHECK(actual.room()==lower);
+            auto next=actual.begin_journey({102,lower,onward},search);
+            CHECK(next.action==JourneyAction::approach_portal);
+            for(int i=0;i<100000&&!search.step(fixture,4096);++i){}
+            path=actual.complete_journey(next,search);
+            CHECK(!path.empty());
+            for (const auto& point:path) CHECK(!fixture.on_stair(lower,point[0],point[2]));
+            std::cout<<"Basement stair treads "<<fixture.stair_treads.size()<<", landing "<<foot[0]<<","<<foot[1]<<","<<foot[2]
+                     <<", lower-floor waypoints "<<path.size()<<"\n";
+            const int vestibule=room("vestibule"), gallery=room("entry_gallery"), front=room("front_path");
+            CHECK(vestibule<int(fixture.rooms.size()) && front<int(fixture.rooms.size()));
+            const auto entry=portal(vestibule,gallery), street=portal(vestibule,front);
+            CHECK(entry<int(fixture.doors.size()) && street<int(fixture.doors.size()));
+            const auto start=fixture.approach(vestibule,street), approach=fixture.approach(vestibule,entry);
+            CHECK(std::abs(approach[0]-fixture.doors[entry].threshold[0])<.01);
+            CHECK(approach[2]>fixture.doors[entry].threshold[2]+.5);
+            fixture.spawn=vestibule;
+            actual.install(fixture);
+            actual.observe({start[0],start[1]+WalkActor::eye_height+.011,start[2],WalkActor::eye_height});
+            const auto across=actual.begin_journey({103,vestibule,entry},search);
+            CHECK(across.action==JourneyAction::approach_portal);
+            for(int i=0;i<100000&&!search.step(fixture,4096);++i){}
+            path=actual.complete_journey(across,search);
+            CHECK(!path.empty());
+            double length=0.;
+            for(size_t i=1;i<path.size();++i) length+=std::hypot(path[i][0]-path[i-1][0],path[i][2]-path[i-1][2]);
+            CHECK(length<8.);
+            std::cout<<"Vestibule route "<<path.size()<<" waypoints, "<<length<<" metres\n";
+            for (const auto& p:path) std::cout<<"  "<<p[0]<<","<<p[1]<<","<<p[2]<<"\n";
+            const int rear=room("rear_path"), garden=room("private_garden");
+            const auto garden_gate=portal(rear,garden);
+            CHECK(rear<int(fixture.rooms.size()) && garden<int(fixture.rooms.size()) && garden_gate<int(fixture.doors.size()));
+            fixture.spawn=rear;
+            actual.install(fixture);
+            WalkWorld world;
+            world.position={15.71,4.644,-3.78};
+            world.minimum={-100.,-20.,-100.};
+            world.maximum={100.,20.,100.};
+            world.move_speed=2.;
+            world.sensitivity=.0025;
+            world.colliders=fixture.solids;
+            world.surfaces=surfaces;
+            for (auto name:{"dt","position_x","position_y","position_z","velocity_y","minimum_y"})
+                world.physics_in[name]=world.inputs.size(),world.inputs.push_back(0.);
+            actual.observe({world.position[0],world.position[1],world.position[2],world.height()});
+            const auto garden_plan=actual.begin_journey({104,rear,garden_gate},search);
+            CHECK(garden_plan.action==JourneyAction::approach_portal);
+            for(int i=0;i<100000&&!search.step(fixture,4096);++i){}
+            path=actual.complete_journey(garden_plan,search);
+            CHECK(!path.empty());
+            std::cout<<"Rear path to garden, "<<path.size()<<" waypoints\n";
+            for (const auto& p:path) std::cout<<"  "<<p[0]<<","<<p[1]<<","<<p[2]<<"\n";
+            JourneyFollower follower;
+            follower.start(garden_plan,path);
+            std::optional<JourneyResult> outcome;
+            for (int tick=0;tick<4000 && !outcome;++tick) outcome=follower.tick(world,.02);
+            std::cout<<"Garden arrival: "<<world.position[0]<<","<<world.position[1]<<","<<world.position[2]<<" reached "<<(outcome && outcome->status)<<"\n";
+            CHECK(outcome && outcome->status);
+            return 0;
+        }
+        Routes actual;
+        actual.install(std::move(fixture));
+        for(int i=0;i<100000 && actual.remaining();++i) actual.idle();
+        CHECK(!actual.remaining());
+        for (int room=0;room<int(actual.card.rooms.size());++room) {
+            const auto& doors=actual.card.doors;
+            auto belongs=[&](int id) {return !doors[id].locked && (doors[id].a==room || doors[id].b==room);};
+            for (int i=0;i<int(doors.size());++i) if (belongs(i))
+                for (int j=i+1;j<int(doors.size());++j) if (belongs(j)) {
+                    Answer a{};
+                    CHECK(actual.service({1,room,i,j},a,0));
+                    if (a.metres<0) std::cout<<actual.card.rooms[room].name<<" blocked "<<i<<" to "<<j<<"\n";
+                }
+        }
+        std::cout<<actual.reachable()<<" reachable\n";
+        return 0;
+    }
+    // A decision starts at the actual feet and ends beyond the threshold
+    // on the destination room's floor. No place command is involved.
+    Card crossing;
+    crossing.rooms={{"left",{{{-2,0,-2},{2,0,0},{0,0,4}}}},
+                    {"right",{{{0,0,-2},{2,0,0},{0,0,4}}}}};
+    crossing.doors={{0,1,{0,0,0}}};
+    Collider runner{};
+    runner.minimum={-1.8,.003,-.4}; runner.maximum={-.3,.011,.4};
+    crossing.solids.push_back(runner);
+    Routes crossing_routes;
+    crossing_routes.install(crossing);
+    crossing_routes.observe({-1,1.65,0,1.65});
+    RoomSearch crossing_search;
+    auto crossing_plan=crossing_routes.begin_journey({90,0,0},crossing_search);
+    CHECK(crossing_plan.action==JourneyAction::approach_portal);
+    for (int i=0;i<1000 && !crossing_search.step(crossing,64);++i) {}
+    const auto crossing_points=crossing_routes.complete_journey(crossing_plan,crossing_search);
+    CHECK(!crossing_points.empty() && crossing_points.front()[0]<-.8 && crossing_points.back()[0]>.25);
+    CHECK(crossing.rooms[1].floor[0].contains(crossing_points.back()[0],crossing_points.back()[2]));
+    CHECK(std::ranges::any_of(crossing_points,[](const Vec& p){return p[1]>.005 && p[1]<.02;}));
+    CHECK(std::ranges::any_of(crossing_points,[](const Vec& p){return std::abs(p[0]+.6)<.001 && std::abs(p[2])<.001;}));
+    Collider partition{};
+    partition.minimum={-.1,0.,-2.}; partition.maximum={.1,3.,2.};
+    crossing.solids.push_back(partition);
+    crossing_routes.install(crossing);
+    crossing_routes.observe({-1,1.65,0,1.65});
+    crossing_plan=crossing_routes.begin_journey({93,0,0},crossing_search);
+    for (int i=0;i<1000 && !crossing_search.step(crossing,64);++i) {}
+    CHECK(crossing_routes.complete_journey(crossing_plan,crossing_search).empty());
+    // The lower room extends beneath a stair flight. An ordinary route
+    // across that floor must avoid the treads; a descending stair decision
+    // must finish beyond the bottom landing, away from the flight.
+    Card levels;
+    levels.rooms={{"lower",{{{0,0,0},{6,0,0},{0,0,3}}}},
+                  {"upper",{{{4,1,0},{2,0,0},{0,0,3}}}},
+                  {"next",{{{6,0,0},{2,0,0},{0,0,3}}}}};
+    Portal stairs{0,1,{4,1,1},false,{1,0,1},{4,1,1},3.2};
+    levels.doors={stairs,{0,2,{6,0,1}}};
+    std::vector<Support> treads;
+    for (int i=1;i<6;++i) {
+        const double y=double(i)/6.;
+        treads.push_back({{1.+3.*y-.25,y,.6},{.5,0,0},{0,0,.8}});
+    }
+    levels.locate_stair_treads(treads);
+    CHECK(levels.stair_treads.size()==5 && levels.on_stair(0,1.5,1.));
+    Routes floor_routes;
+    floor_routes.install(levels);
+    floor_routes.observe({.5,1.65,1.,1.65});
+    RoomSearch floor_search;
+    auto floor_plan=floor_routes.begin_journey({91,0,1},floor_search);
+    for (int i=0;i<1000 && !floor_search.step(levels,64);++i) {}
+    auto floor_path=floor_routes.complete_journey(floor_plan,floor_search);
+    CHECK(!floor_path.empty());
+    for (auto point:floor_path) CHECK(!levels.on_stair(0,point[0],point[2]));
+    levels.spawn=1;
+    floor_routes.install(levels);
+    floor_routes.observe({4.6,2.65,1.,1.65});
+    auto down=floor_routes.begin_journey({92,1,0},floor_search);
+    CHECK(down.action==JourneyAction::approach_portal);
+    for (int i=0;i<1000 && !floor_search.step(levels,64);++i) {}
+    auto down_path=floor_routes.complete_journey(down,floor_search);
+    CHECK(!down_path.empty() && down_path.back()[0]<1.);
+    Card c;
+    c.rooms={{"west",{{{-1,0,0},{1,0,0},{0,0,4}}}},
+             {"hall",{{{0,0,0},{6,0,0},{0,0,4}}}},{"east",{}},{"private",{}}};
+    c.doors={{0,1,{0,0,2}},{1,2,{6,0,2}},{1,3,{3,0,0},true}};
+    Collider wall{};
+    wall.minimum={2,0,1}; wall.maximum={4,3,3};
+    c.solids={wall};
+    Routes r;
+    r.install(c);
+    r.idle(1);
+    CHECK(r.remaining()==1);
+    Answer a{};
+    CHECK(!r.service({71,1,0,1},a,1));
+    for (int i=0;i<500 && r.remaining();++i) if (r.service({71,1,0,1},a,64)) break;
+    CHECK(r.remaining()==0 && r.reachable()==1 && a.ticket==71 && a.metres>6. && a.metres<9.);
+    const auto detour=a.metres;
+    CHECK(r.service({72,1,1,0},a,0) && a.metres==detour && a.ticket==72);
+    CHECK(r.service({73,1,0,2},a) && a.metres<0.);
+    CHECK(std::string(r.signs().panels[0].heading)=="EXIT  HALL");
+    CHECK(r.observe({2,1.644,.5,1.644}) && !r.observe({2,1.644,.5,1.644}));
+    CHECK(r.signs().count==2);
+    RoomSearch journey;
+    CHECK(r.begin_journey({81,0,1},journey).action==JourneyAction::blocked);
+    const auto plan=r.begin_journey({82,1,1},journey);
+    CHECK(plan.ticket==82 && plan.action==JourneyAction::approach_portal && plan.destination_room==2);
+    for (int i=0;i<1000 && !journey.step(c,64);++i) {}
+    const auto path=journey.path(1);
+    CHECK(!path.empty() && path.front()[0]<2.2 && path.back()[0]>5.);
+    for (const auto& point:path) {
+        CHECK(!WalkState::overlaps(wall,point[0],point[2]));
+    }
+    c.solids[0].minimum[2]=0.; c.solids[0].maximum[2]=4.;
+    r.install(c);
+    for(int i=0;i<500 && r.remaining();++i) r.idle(64);
+    CHECK(!r.remaining() && !r.reachable() && r.service({74,1,0,1},a) && a.metres<0.);
+    c.solids[0].maximum[1]=.19;
+    r.install(c);
+    CHECK(r.service({75,1,0,1},a,100000) && a.metres>6 && a.metres<detour);
+    auto beam=c.solids[0];
+    beam.minimum[1]=1.94; beam.maximum[1]=2.1;
+    c.solids.push_back(beam);
+    r.install(c);
+    CHECK(r.service({76,1,0,1},a,100000) && a.metres<0);
+    c.solids.clear();
+    c.buttons.push_back({1,1,{3,0,.4},Button::lower});
+    r.install(c);
+    CHECK(r.service({77,1,0,1},a) && a.metres<0);
+    Position rider{1,1.65,2,1.65};
+    rider.live=rider.keyed=true;
+    r.observe(rider);
+    CHECK(r.begin_journey({83,1,1},journey).action==JourneyAction::approach_button);
+    CHECK(r.service({78,1,0,1},a,100000) && a.metres>6.3);
+    const double via_station=a.metres;
+    CHECK(r.service({79,1,1,0},a,100000) && a.metres>0 && a.metres<via_station);
+    rider.bottom=rider.open=true;
+    r.observe(rider);
+    CHECK(r.service({80,1,0,1},a,0) && a.metres>0 && a.metres<via_station);
+    c.buttons.clear();
+    c.doors.push_back({0,1,{0,0,2}});
+    r.install(c);
+    for(int i=0;i<500 && r.remaining();++i) r.idle(64);
+    auto signs=r.signs();
+    CHECK(!r.remaining() && signs.count==2);
+    for(int i=0;i<2;++i) {
+        const auto& line=signs.panels[i].onward[0];
+        CHECK(std::string(line.name)=="EAST" && line.metres>=6 && line.metres<detour);
+        CHECK(!signs.panels[i].onward[1].name[0]);
+    }
+    // One portal has different landings. The sign uses the local end, and
+    // ranking includes travel along the flight before the room segment.
+    c.doors[0].start={-.5,0,1};
+    c.doors[0].end={0,0,2};
+    c.doors[0].travel=4.;
+    r.install(c);
+    for(int i=0;i<500 && r.remaining();++i) r.idle(64);
+    const auto steps=r.signs();
+    CHECK(steps.panels[0].threshold==c.doors[0].start);
+    CHECK(steps.panels[0].onward[0].metres>10.f && steps.panels[1].onward[0].metres<7.f);
+    // A slightly longer destination wins once it has actually been visited.
+    c.doors[0].travel=0.;
+    c.rooms.push_back({"studio",{{{7,0,0},{1,0,0},{0,0,4}}}});
+    c.doors.push_back({1,4,{6,0,3}});
+    r.install(c);
+    for(int i=0;i<500 && r.remaining();++i) r.idle(64);
+    CHECK(std::string(r.signs().panels[0].onward[0].name)=="EAST");
+    CHECK(r.observe({7.5,1.65,2,1.65}) && r.observe({-.5,1.65,2,1.65}));
+    CHECK(std::string(r.signs().panels[0].onward[0].name)=="STUDIO");
+    std::cout<<"detour "<<detour<<" m, straight "<<signs.panels[0].onward[0].metres<<" m\n";
+}

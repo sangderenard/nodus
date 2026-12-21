@@ -8,6 +8,7 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 struct ITool;
 
@@ -30,14 +31,28 @@ struct BoardControlOrder {
 ITool* make_board_controls();
 // The row "control_desk", made with no arguments; its setting is the number of boards (default 1), in the row's own
 // format (magic 'HCDK', version 1) for whoever lays the row.
+struct ControlFace {
+    int board{};
+    std::string field;
+    std::array<double,3> center{}, right{}, up{}, normal{};
+    std::array<double,2> half{};
+};
 struct ControlDeskSettings {
     int boards{1};
+    std::vector<ControlFace> faces;
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        return house::open_settings(w, house::magic("HCDK"), 1) && w(boards).ok;
+        if (faces.empty()) return house::open_settings(w, house::magic("HCDK"), 1) && w(boards).ok;
+        if (!house::open_settings(w, house::magic("HCDK"), 2) || !w(boards)(std::uint64_t(faces.size())).ok)
+            return false;
+        for (const auto& face : faces)
+            w(face.board)(face.field)(face.center)(face.right)(face.up)(face.normal)(face.half);
+        return w.ok;
     }
 };
 // The house's control desk. Pin 0: orders in (BoardControlOrder); pins 1..boards: each board's controls out.
+// A desk with placed face controls also accepts the walker's aimed use ray and passes a ray that hits no control
+// to the inventory, so a press triggers either a control or a pickup.
 ITool* make_control_desk();
 
 // A board's work gate: the chip runs only on a turn after a work request has arrived (any int32 on pin 0); each

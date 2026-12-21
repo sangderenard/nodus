@@ -2,7 +2,9 @@
 // A board's timing card: three rows ahead of the board's chip, in the board's table. Built in the machine target: they
 // read only their pin (the board's room clock) and the table's own fields.
 //   board_timing_clock  takes a clock reading off its pin (0, "room clock", ClockSample) into the table's fields
-//                       clock_seconds and opportunity_index, and sets sample_present to 1 (else 0). Settings: none.
+//                       clock_seconds and opportunity_index, and sets sample_present to 1 (else 0).
+//                       A board with its own fitted crystal can instead derive its reference from the graph's tick
+//                       seconds, the same game-time reference the House Clock receives.
 //   (the card's law)    the CPU law row (cpu_fabric_dispatch, object mode) behind a flow_if on sample_present; its
 //                       columns are clock_seconds, opportunity_index, ... run, elapsed (the law's own names), its
 //                       state pairs carry the card's retained columns.
@@ -23,6 +25,14 @@ struct ITool;
 namespace studio::machines {
 // A clock reading on the card's pin: the seconds of the board's room clock, and the turn it was offered on.
 struct ClockSample { double seconds{}, opportunity{}; };
+struct BoardTimingClockSettings {
+    double crystal_hz{};  // zero: the board takes its reference from the external room clock pin
+    bool serialize(OutputArchive& out) const {
+        house::Writer w{out};
+        if (crystal_hz == 0.) return house::open_settings(w, house::magic("BTCK"), 1);
+        return house::open_settings(w, house::magic("BTCK"), 2) && w(crystal_hz).ok;
+    }
+};
 
 // A float64 field of the table's object holding at least `count` values, or null.
 inline double* table_doubles(const ToolStackContext& context, const char* name, std::uint64_t count = 1) {

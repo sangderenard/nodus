@@ -54,6 +54,7 @@ constexpr size_t align_up(size_t v, size_t alignment) {
 }
 
 struct Arena;
+static void os_free_arena_backing(void* base, bool uses_virtual);
 
 struct TensorRecord {
     TensorDesc desc{};
@@ -69,6 +70,8 @@ struct TensorRecord {
     bool owns_lease = false;
     std::atomic<uint32_t> lease_refs{0};
     std::atomic<uint32_t> map_refs{0};
+    uint32_t record_maps = 0;
+    bool destroy_pending = false;
     std::atomic<bool> alive{false};
     std::atomic<uint64_t> next_free_id{0};
     bool external = false;
@@ -144,23 +147,21 @@ struct Arena {
         if (cleaner_thread.joinable()) {
             cleaner_thread.join();
         }
+        std::free(nodes);
+        if (malloc_base) os_free_arena_backing(malloc_base, uses_virtual);
     }
 };
 
 static std::vector<std::unique_ptr<Arena>> g_arena_books;
 static Arena* g_active_arena = nullptr;
 
-static std::mutex g_pause_mu;
-static std::condition_variable g_pause_cv;
-static std::atomic<bool> g_pause_maps{false};
-static std::atomic<uint64_t> g_active_maps{0};
-static std::atomic<bool> g_destroy_arena_when_empty{false};
+// Record publication, map registration, and arena replacement use the same
+// lock. Payload access after map() is pinned by the owner's map_refs.
+static std::mutex g_lifecycle_mu;
 static std::atomic<InMemoryBackend::ArenaBackingPolicy> g_arena_backing_policy{InMemoryBackend::ArenaBackingPolicy::VirtualOnly};
 static std::atomic<uint64_t> g_arena_reserve_bytes{10ull * 1024ull * 1024ull * 1024ull};
 static std::atomic<uint64_t> g_arena_min_commit_bytes{256ull * 1024ull * 1024ull};
 static std::atomic<uint64_t> g_arena_span_nodes{262144ull};
-
-#define g_arena (*g_active_arena)
 
 #define g_arena (*g_active_arena)
 
@@ -290,6 +291,7 @@ static void os_free_arena_backing(void* base, bool uses_virtual) {
 static bool arena_init_book(Arena* arena, uint64_t reserve, uint64_t span_nodes) {
     if (!arena) return false;
     if (span_nodes == 0 || span_nodes > 50'000'000ull) return false;
+    if (!reserve || reserve > SIZE_MAX - 2 * kPageAlignment) return false;
     reserve = align_up_u64(reserve, kPageAlignment);
 
     const uint64_t alloc_bytes = reserve + static_cast<uint64_t>(kPageAlignment);
@@ -365,7 +367,9 @@ static bool arena_init_book(Arena* arena, uint64_t reserve, uint64_t span_nodes)
                 offset = arena->nodes[node].offset;
                 size = arena->nodes[node].size;
 
-                if (size > 0 && arena->base) {
+                // Retired books are never leased again and their free pages
+                // may already have been decommitted.
+                if (size > 0 && arena->base && !arena->retired) {
                     if (offset <= arena->reserve_bytes && size <= arena->reserve_bytes && offset <= arena->reserve_bytes - size) {
                         std::memset(arena->base + offset, 0, static_cast<size_t>(size));
                     }
@@ -405,8 +409,6 @@ static bool arena_init_book(Arena* arena, uint64_t reserve, uint64_t span_nodes)
         });
     }
 
-    arena->initialized = true;
-
     const uint64_t min_bytes_cfg = g_arena_min_commit_bytes.load(std::memory_order_acquire);
     const uint64_t min_bytes = std::min<uint64_t>(reserve, min_bytes_cfg);
     if (min_bytes < reserve) {
@@ -425,25 +427,21 @@ static bool arena_init_book(Arena* arena, uint64_t reserve, uint64_t span_nodes)
             arena->committed_bytes = reserve;
         }
     }
+    arena->initialized = true;
     return true;
 }
 
 static bool arena_ensure_initialized() {
-    if (!g_active_arena) {
-        g_arena_books.emplace_back(std::make_unique<Arena>());
-        g_active_arena = g_arena_books.back().get();
-    }
-    if (g_arena.initialized) return g_arena.base != nullptr;
-
-    // This is the only place we allow a one-time heap allocation besides the arena itself.
-    // Guard init with the same mutex that guards the lease table.
-    std::lock_guard<std::mutex> lock(g_arena.lease_mu);
-    if (g_arena.initialized) return g_arena.base != nullptr;
+    if (g_active_arena) return g_arena.initialized && g_arena.base != nullptr;
 
     const uint64_t reserve = g_arena_reserve_bytes.load(std::memory_order_acquire);
     const uint64_t span_nodes = g_arena_span_nodes.load(std::memory_order_acquire);
-    if (!arena_init_book(g_active_arena, reserve, span_nodes)) {
-        g_arena.initialized = true;
+    try {
+        auto arena = std::make_unique<Arena>();
+        if (!arena_init_book(arena.get(), reserve, span_nodes)) return false;
+        g_arena_books.emplace_back(std::move(arena));
+        g_active_arena = g_arena_books.back().get();
+    } catch (const std::exception&) {
         return false;
     }
     return true;
@@ -512,6 +510,7 @@ static bool arena_try_expand_locked(uint64_t min_reserve) {
         if (extra > avail) return false;
     }
 
+    if (new_reserve > SIZE_MAX - g_arena.base_offset) return false;
     const uint64_t target_bytes = new_reserve + g_arena.base_offset;
     if (target_bytes <= g_arena.malloc_bytes) {
         const uint64_t old_reserve = g_arena.reserve_bytes;
@@ -522,6 +521,8 @@ static bool arena_try_expand_locked(uint64_t min_reserve) {
         return true;
     }
 
+    // _expand only accepts an allocation made by the C runtime allocator.
+    if (g_arena.uses_virtual) return false;
     void* expanded = os_expand_block(g_arena.malloc_base, static_cast<size_t>(target_bytes));
     if (!expanded || expanded != g_arena.malloc_base) {
         return false;
@@ -540,17 +541,16 @@ static bool arena_try_expand_locked(uint64_t min_reserve) {
 static int32_t arena_pop_node();
 static void arena_push_node(int32_t idx);
 
-static bool arena_ensure_committed(uint64_t end_offset) {
-    if (!arena_ensure_initialized()) return false;
-    if (end_offset > g_arena.reserve_bytes) return false;
-    if (g_arena.uses_virtual) {
+static bool arena_ensure_committed_for(Arena& arena, uint64_t end_offset) {
+    if (end_offset > arena.reserve_bytes) return false;
+    if (arena.uses_virtual) {
         const uint64_t page = kPageAlignment;
         uint64_t want = align_up_u64(end_offset, page);
-        if (want > g_arena.reserve_bytes) want = g_arena.reserve_bytes;
-        if (want > g_arena.committed_bytes) {
-            uint64_t delta = want - g_arena.committed_bytes;
-            if (!os_virtual_commit(g_arena.base + g_arena.committed_bytes, delta)) return false;
-            g_arena.committed_bytes = want;
+        if (want > arena.reserve_bytes) want = arena.reserve_bytes;
+        if (want > arena.committed_bytes) {
+            uint64_t delta = want - arena.committed_bytes;
+            if (!os_virtual_commit(arena.base + arena.committed_bytes, delta)) return false;
+            arena.committed_bytes = want;
         }
     }
     return true;
@@ -627,11 +627,18 @@ static bool arena_alloc(uint64_t bytes, uint64_t* out_offset, uint64_t* out_capa
     if (!out_offset || !out_capacity) return false;
     if (!arena_ensure_initialized()) return false;
     if (bytes == 0) bytes = 1;
+    if (bytes > SIZE_MAX - kLeaseAlignment) return false;
 
     const uint64_t need = align_up_u64(bytes, kLeaseAlignment);
 
-    std::lock_guard<std::mutex> lock(g_arena.lease_mu);
+    std::unique_lock<std::mutex> lock(g_arena.lease_mu);
     g_arena.alloc_calls++;
+    auto replace_arena = [&]() {
+        if (!arena_exodus_locked(need)) return false;
+        lock.unlock();
+        lock = std::unique_lock<std::mutex>(g_arena.lease_mu);
+        return true;
+    };
 
     if (!g_arena.nodes || g_arena.node_capacity == 0) {
         std::fprintf(stderr, "[in_memory_backend] arena_alloc failed: node pool missing\n");
@@ -795,6 +802,7 @@ static bool arena_alloc(uint64_t bytes, uint64_t* out_offset, uint64_t* out_capa
         const uint64_t cand_start = best_start;
         const uint64_t cand_end = best_end;
         const uint64_t cand_size = cand_end - cand_start;
+        if (!arena_ensure_committed_for(g_arena, cand_start + need)) return false;
 
         int32_t remainder_node = -1;
 
@@ -904,10 +912,11 @@ static bool arena_alloc(uint64_t bytes, uint64_t* out_offset, uint64_t* out_capa
             if (try_alloc_from_combined()) {
                 return true;
             }
-            if (attempt == 0 && arena_try_expand_locked(g_arena.reserve_bytes + need)) {
+            if (attempt == 0 && need <= UINT64_MAX - g_arena.reserve_bytes &&
+                arena_try_expand_locked(g_arena.reserve_bytes + need)) {
                 continue;
             }
-            if (attempt == 0 && arena_exodus_locked(need)) {
+            if (attempt == 0 && replace_arena()) {
                 continue;
             }
             g_arena.alloc_fail_oom++;
@@ -956,6 +965,15 @@ static bool arena_alloc(uint64_t bytes, uint64_t* out_offset, uint64_t* out_capa
 
         const uint64_t span_offset = g_arena.nodes[best].offset;
         const uint64_t span_size = g_arena.nodes[best].size;
+        // Leave the span in the free list until the OS commits its pages.
+        // A refused commit must not silently shrink the available arena.
+        const uint64_t end = span_offset + need;
+        if (end > g_arena.reserve_bytes || !arena_ensure_committed_for(g_arena, end)) {
+            if (attempt == 0 && replace_arena()) continue;
+            g_arena.alloc_fail_oom++;
+            log_alloc_failure("ensure_committed");
+            return false;
+        }
 
     // Remove chosen node from free list.
     if (best_prev < 0) {
@@ -989,28 +1007,6 @@ static bool arena_alloc(uint64_t bytes, uint64_t* out_offset, uint64_t* out_capa
         } else {
             // Exact fit: return node to node pool.
             arena_push_node(best);
-        }
-
-        const uint64_t end = alloc_offset + need;
-        if (end > g_arena.reserve_bytes) {
-            if (attempt == 0 && arena_try_expand_locked(end)) {
-                continue;
-            }
-            if (attempt == 0 && arena_exodus_locked(need)) {
-                continue;
-            }
-            log_alloc_failure("end>reserve");
-            return false;
-        }
-        if (!arena_ensure_committed(end)) {
-            if (attempt == 0 && arena_try_expand_locked(end)) {
-                continue;
-            }
-            if (attempt == 0 && arena_exodus_locked(need)) {
-                continue;
-            }
-            log_alloc_failure("ensure_committed");
-            return false;
         }
 
         g_arena.active_leases++;
@@ -1056,6 +1052,10 @@ static bool arena_alloc_clean_only(uint64_t bytes, uint64_t* out_offset, uint64_
 
     const uint64_t span_offset = g_arena.nodes[best].offset;
     const uint64_t span_size = g_arena.nodes[best].size;
+    if (!arena_ensure_committed_for(g_arena, span_offset + need)) {
+        g_arena.alloc_fail_oom++;
+        return false;
+    }
 
     if (best_prev < 0) {
         g_arena.clean_list_head = g_arena.nodes[best].next;
@@ -1087,10 +1087,6 @@ static bool arena_alloc_clean_only(uint64_t bytes, uint64_t* out_offset, uint64_
         arena_push_node(best);
     }
 
-    const uint64_t end = alloc_offset + need;
-    if (end > g_arena.reserve_bytes) return false;
-    if (!arena_ensure_committed(end)) return false;
-
     g_arena.active_leases++;
     g_arena.active_leased_bytes += need;
     g_arena.peak_active_leased_bytes = std::max<uint64_t>(g_arena.peak_active_leased_bytes, g_arena.active_leased_bytes);
@@ -1098,6 +1094,8 @@ static bool arena_alloc_clean_only(uint64_t bytes, uint64_t* out_offset, uint64_
     *out_capacity = need;
     return true;
 }
+
+static void release_retired_backing_locked(Arena& arena);
 
 static void arena_free_locked_for(Arena* arena, uint64_t offset, uint64_t size) {
     if (!arena || size == 0) return;
@@ -1116,6 +1114,9 @@ static void arena_free_locked_for(Arena* arena, uint64_t offset, uint64_t size) 
     a.free_calls++;
     if (a.active_leases > 0) a.active_leases--;
     if (a.active_leased_bytes >= sz) a.active_leased_bytes -= sz;
+    if (a.retired && (a.uses_virtual || os_trims_malloc_backed_arena())) {
+        os_release_pages(a.base, offset, sz);
+    }
 
     int32_t node = a.free_node_head;
     if (node < 0) {
@@ -1165,6 +1166,7 @@ static void arena_free_for(Arena* arena, uint64_t offset, uint64_t size) {
     if (!arena) return;
     std::lock_guard<std::mutex> lock(arena->lease_mu);
     arena_free_locked_for(arena, offset, size);
+    release_retired_backing_locked(*arena);
 }
 
 static void arena_free(uint64_t offset, uint64_t size) {
@@ -1373,19 +1375,6 @@ Segment* get_or_create_segment(uint64_t base) {
     return seg;
 }
 
-static void pause_maps() {
-    std::lock_guard<std::mutex> lock(g_pause_mu);
-    g_pause_maps.store(true, std::memory_order_release);
-}
-
-static void resume_maps() {
-    {
-        std::lock_guard<std::mutex> lock(g_pause_mu);
-        g_pause_maps.store(false, std::memory_order_release);
-    }
-    g_pause_cv.notify_all();
-}
-
 static void update_owner_views(uint64_t owner_id, uint8_t* old_ptr, uint8_t* new_ptr, Arena* new_arena) {
     if (!old_ptr || !new_ptr) return;
     Segment* seg = g_segments.load(std::memory_order_acquire);
@@ -1503,180 +1492,136 @@ static void arena_release_free_spans_locked(Arena* arena) {
     release_list(arena->dirty_list_head);
 }
 
+static void release_retired_backing_locked(Arena& arena) {
+    if (!arena.retired || arena.active_leases != 0 || !arena.malloc_base) return;
+    // The book remains registered until shutdown, but its cleaner must never
+    // inspect the released free-list storage again.
+    arena.cleaner_stop.store(true, std::memory_order_release);
+    arena.cleaner_cv.notify_all();
+    std::free(arena.nodes);
+    arena.nodes = nullptr;
+    os_free_arena_backing(arena.malloc_base, arena.uses_virtual);
+    arena.malloc_base = nullptr;
+    arena.base = nullptr;
+    arena.malloc_bytes = 0;
+    arena.committed_bytes = 0;
+    arena.reserve_bytes = 0;
+    arena.node_capacity = 0;
+    arena.free_node_head = -1;
+    arena.clean_list_head = -1;
+    arena.dirty_list_head = -1;
+    arena.initialized = false;
+}
+
 static bool arena_exodus_locked(uint64_t min_need) {
-    pause_maps();
-
+    // The caller owns the active book's lease lock and the lifecycle lock.
+    // Build and commit both destinations before changing any owner, free span,
+    // or backing page of the active book.
     Arena* old_arena = g_active_arena;
-    if (old_arena) {
-        old_arena->retired = true;
-        if (old_arena->active_leases == 0) {
-            arena_release_free_spans_locked(old_arena);
-            if (old_arena->nodes) {
-                std::free(old_arena->nodes);
-                old_arena->nodes = nullptr;
-            }
-            if (old_arena->malloc_base) {
-                os_free_arena_backing(old_arena->malloc_base, old_arena->uses_virtual);
-                old_arena->malloc_base = nullptr;
-            }
-            old_arena->base = nullptr;
-            old_arena->malloc_bytes = 0;
-            old_arena->uses_virtual = false;
-            old_arena->committed_bytes = 0;
-            old_arena->reserve_bytes = 0;
-            old_arena->node_capacity = 0;
-            old_arena->free_node_head = -1;
-            old_arena->clean_list_head = -1;
-            old_arena->dirty_list_head = -1;
-            old_arena->initialized = false;
-        }
-        arena_release_free_spans_locked(old_arena);
-    }
-
     struct MoveCandidate {
-        uint64_t owner_id = 0;
-        TensorRecord* owner = nullptr;
-        uint8_t* old_ptr = nullptr;
-        uint64_t offset = 0;
-        size_t bytes = 0;
+        uint64_t owner_id;
+        TensorRecord* owner;
+        uint8_t* old_ptr;
+        uint64_t old_offset;
+        uint64_t new_offset;
+        size_t bytes;
     };
     std::vector<MoveCandidate> candidates;
     uint64_t packed_bytes = 0;
-
-    Segment* seg = g_segments.load(std::memory_order_acquire);
-    while (seg) {
-        for (size_t i = 0; i < kSegmentSize; ++i) {
-            TensorRecord* rec = seg->slots[i].load(std::memory_order_acquire);
-            if (!rec || !rec->alive.load(std::memory_order_acquire)) continue;
-            if (!rec->owns_lease) continue;
-            if (rec->arena != old_arena) continue;
-            if (rec->map_refs.load(std::memory_order_acquire) != 0) continue;
-            const uint64_t owner_id = seg->base + i;
-            candidates.push_back(MoveCandidate{
-                owner_id,
-                rec,
-                static_cast<uint8_t*>(rec->data),
-                rec->offset,
-                rec->bytes
-            });
-            packed_bytes += align_up_u64(static_cast<uint64_t>(rec->bytes), kLeaseAlignment);
+    std::unique_ptr<Arena> compact_arena;
+    std::unique_ptr<Arena> new_arena;
+    try {
+        Segment* seg = g_segments.load(std::memory_order_acquire);
+        while (seg) {
+            for (size_t i = 0; i < kSegmentSize; ++i) {
+                TensorRecord* rec = seg->slots[i].load(std::memory_order_acquire);
+                if (!rec || !rec->alive.load(std::memory_order_acquire) || !rec->owns_lease ||
+                    rec->arena != old_arena || rec->map_refs.load(std::memory_order_acquire) != 0) continue;
+                if (rec->bytes > SIZE_MAX - packed_bytes - kPageAlignment) return false;
+                candidates.push_back({seg->base + i, rec, static_cast<uint8_t*>(rec->data),
+                                      rec->offset, packed_bytes, rec->bytes});
+                packed_bytes += align_up_u64(static_cast<uint64_t>(rec->bytes), kLeaseAlignment);
+            }
+            seg = seg->next.load(std::memory_order_acquire);
         }
-        seg = seg->next.load(std::memory_order_acquire);
+
+        if (min_need > SIZE_MAX - kPageAlignment) return false;
+        const uint64_t need_reserve = align_up_u64(min_need ? min_need : 1u, kPageAlignment);
+        const uint64_t compact_reserve = align_up_u64(packed_bytes, kPageAlignment);
+        const uint64_t avail = get_system_free_bytes();
+        if (avail > 0 && compact_reserve > avail) {
+            std::fprintf(stderr, "[in_memory_backend] arena_exodus failed: compact_reserve=%llu exceeds avail=%llu\n",
+                         static_cast<unsigned long long>(compact_reserve), static_cast<unsigned long long>(avail));
+            return false;
+        }
+        uint64_t default_reserve = g_arena_reserve_bytes.load(std::memory_order_acquire);
+        if (default_reserve > SIZE_MAX - kPageAlignment) return false;
+        default_reserve = align_up_u64(default_reserve, kPageAlignment);
+        uint64_t planned = std::max(default_reserve, need_reserve);
+        if (avail > 0) planned = std::min(planned, (avail / kPageAlignment) * kPageAlignment);
+        if (planned < need_reserve) {
+            std::fprintf(stderr, "[in_memory_backend] arena_exodus failed: request=%llu exceeds available reserve=%llu\n",
+                         static_cast<unsigned long long>(need_reserve), static_cast<unsigned long long>(planned));
+            return false;
+        }
+
+        const uint64_t span_nodes = old_arena->node_capacity;
+        if (compact_reserve > 0) {
+            compact_arena = std::make_unique<Arena>();
+            if (!arena_init_book(compact_arena.get(), compact_reserve, span_nodes) ||
+                !arena_ensure_committed_for(*compact_arena, packed_bytes)) return false;
+        }
+        new_arena = std::make_unique<Arena>();
+        if (!arena_init_book(new_arena.get(), planned, span_nodes) ||
+            !arena_ensure_committed_for(*new_arena, need_reserve)) return false;
+        g_arena_books.reserve(g_arena_books.size() + (compact_arena ? 2u : 1u));
+    } catch (const std::exception&) {
+        return false;
     }
 
-    const uint64_t aligned_need = align_up_u64(min_need ? min_need : 1u, kLeaseAlignment);
-    const uint64_t compact_reserve = align_up_u64(packed_bytes, kPageAlignment);
-    const uint64_t avail = get_system_free_bytes();
-    const uint64_t span_nodes = old_arena && old_arena->node_capacity > 0
-        ? old_arena->node_capacity
-        : g_arena_span_nodes.load(std::memory_order_acquire);
-
-    Arena* compact_arena = nullptr;
-    if (compact_reserve > 0) {
-        if (avail > 0 && compact_reserve > avail) {
-            std::fprintf(stderr,
-                         "[in_memory_backend] arena_exodus failed: compact_reserve=%llu exceeds avail=%llu\n",
-                         static_cast<unsigned long long>(compact_reserve),
-                         static_cast<unsigned long long>(avail));
-            resume_maps();
-            return false;
+    // No operation below this point can fail through resource exhaustion.
+    // A map already open on an old owner keeps that owner in the old book.
+    if (compact_arena) {
+        std::lock_guard<std::mutex> compact_lock(compact_arena->lease_mu);
+        for (const auto& cand : candidates) {
+            std::memcpy(compact_arena->base + cand.new_offset, cand.old_ptr, cand.bytes);
         }
-
-        g_arena_books.emplace_back(std::make_unique<Arena>());
-        compact_arena = g_arena_books.back().get();
-        if (!arena_init_book(compact_arena, compact_reserve, span_nodes)) {
-            g_arena_books.pop_back();
-            resume_maps();
-            return false;
+        const int32_t root = compact_arena->clean_list_head;
+        if (packed_bytes == compact_arena->reserve_bytes) {
+            compact_arena->clean_list_head = -1;
+            compact_arena->nodes[root].next = compact_arena->free_node_head;
+            compact_arena->free_node_head = root;
+        } else {
+            compact_arena->nodes[root].offset = packed_bytes;
+            compact_arena->nodes[root].size = compact_arena->reserve_bytes - packed_bytes;
         }
+        compact_arena->active_leases = candidates.size();
+        compact_arena->active_leased_bytes = packed_bytes;
+        compact_arena->peak_active_leased_bytes = packed_bytes;
+        compact_arena->alloc_calls = candidates.size();
         compact_arena->retired = true;
     }
 
+    old_arena->retired = true;
     if (compact_arena) {
-        Arena* saved_active = g_active_arena;
-        g_active_arena = compact_arena;
-
-        size_t moved = 0;
         for (const auto& cand : candidates) {
-            uint64_t new_offset = 0;
-            uint64_t new_cap = 0;
-            if (!arena_alloc(static_cast<uint64_t>(cand.bytes), &new_offset, &new_cap)) {
-                std::fprintf(stderr,
-                             "[in_memory_backend] arena_exodus failed: compact alloc bytes=%llu\n",
-                             static_cast<unsigned long long>(cand.bytes));
-                g_active_arena = saved_active;
-                resume_maps();
-                return false;
-            }
-            uint8_t* new_ptr = compact_arena->base + new_offset;
-            std::memcpy(new_ptr, cand.old_ptr, cand.bytes);
-
-            update_owner_views(cand.owner_id, cand.old_ptr, new_ptr, compact_arena);
-
+            uint8_t* new_ptr = compact_arena->base + cand.new_offset;
+            update_owner_views(cand.owner_id, cand.old_ptr, new_ptr, compact_arena.get());
             cand.owner->data = new_ptr;
-            cand.owner->offset = new_offset;
-            cand.owner->arena = compact_arena;
-
-            if (old_arena) {
-                arena_free_locked_for(old_arena, cand.offset, static_cast<uint64_t>(cand.bytes));
-            }
-            ++moved;
+            cand.owner->offset = cand.new_offset;
+            cand.owner->arena = compact_arena.get();
+            arena_free_locked_for(old_arena, cand.old_offset, cand.bytes);
         }
-
-        g_active_arena = saved_active;
-
-        if (old_arena) {
-            old_arena->retired = true;
-            std::lock_guard<std::mutex> lock(old_arena->lease_mu);
-            arena_trim_retired_locked(old_arena);
-        }
-
-        if (moved > 0 || min_need > 0) {
-            g_destroy_arena_when_empty.store(true, std::memory_order_release);
-        }
+        g_arena_books.emplace_back(std::move(compact_arena));
     }
-
-    uint64_t default_reserve = g_arena_reserve_bytes.load(std::memory_order_acquire);
-    default_reserve = align_up_u64(default_reserve, kPageAlignment);
-    const uint64_t need_reserve = align_up_u64(aligned_need, kPageAlignment);
-    uint64_t planned = std::max<uint64_t>(default_reserve, need_reserve);
-    if (avail > 0) {
-        const uint64_t cap = avail > 1u ? (avail - 1u) : 0u;
-        planned = std::min<uint64_t>(planned, cap);
-        if (planned == 0u) {
-            std::fprintf(stderr,
-                         "[in_memory_backend] arena_exodus failed: planned=0 after 1-byte gap (avail=%llu)\n",
-                         static_cast<unsigned long long>(avail));
-            resume_maps();
-            return false;
-        }
+    if (old_arena->active_leases == 0) {
+        release_retired_backing_locked(*old_arena);
+    } else {
+        arena_release_free_spans_locked(old_arena);
+        arena_trim_retired_locked(old_arena);
     }
-
-    g_arena_books.emplace_back(std::make_unique<Arena>());
-    Arena* new_arena = g_arena_books.back().get();
-    if (!arena_init_book(new_arena, planned, span_nodes)) {
-        g_arena_books.pop_back();
-        std::fprintf(stderr,
-                     "[in_memory_backend] arena_exodus failed: new_arena reserve=%llu\n",
-                     static_cast<unsigned long long>(planned));
-        resume_maps();
-        return false;
-    }
-    new_arena->retired = false;
-    g_active_arena = new_arena;
-
-    if (planned < default_reserve / 2u) {
-        const uint64_t page = kPageAlignment;
-        uint64_t half = align_up_u64(planned / 2u, page);
-        if (half < planned) {
-            os_release_pages(new_arena->base, half, planned - half);
-            if (new_arena->uses_virtual) {
-                new_arena->committed_bytes = half;
-            }
-        }
-    }
-
-    resume_maps();
+    g_active_arena = new_arena.get();
+    g_arena_books.emplace_back(std::move(new_arena));
     return true;
 }
 
@@ -1745,6 +1690,8 @@ static AbstractTensorHandle create_record_for_view(const TensorDesc& desc,
             rec->owns_lease = false;
             rec->lease_refs.store(0, std::memory_order_relaxed);
             rec->map_refs.store(0, std::memory_order_relaxed);
+            rec->record_maps = 0;
+            rec->destroy_pending = false;
             rec->external = false;
             if (TensorRecord* owner = find_record(lease_owner_id)) {
                 rec->arena = owner->arena;
@@ -1790,64 +1737,46 @@ static AbstractTensorHandle create_record_for_view(const TensorDesc& desc,
 }
 
 static void maybe_free_owner_lease(uint64_t owner_id) {
-    if (owner_id == 0) return;
     TensorRecord* owner = find_record(owner_id);
-    if (!owner) return;
-    // Only the owner record ever frees the arena lease.
-    if (!owner->owns_lease) return;
-    // TODO: Investigate potential free-while-mapped race. We currently do not
-    // gate on owner->map_refs here, so a mapped tensor could be freed and its
-    // span zeroed by the cleaner while still in use.
-    // Ensure we only free once.
+    if (!owner || !owner->owns_lease || owner->lease_refs.load(std::memory_order_acquire) != 0 ||
+        owner->map_refs.load(std::memory_order_acquire) != 0) return;
     bool expected_alive = true;
-    if (!owner->alive.compare_exchange_strong(expected_alive, false, std::memory_order_acq_rel)) {
-        return;
-    }
+    if (!owner->alive.compare_exchange_strong(expected_alive, false, std::memory_order_acq_rel)) return;
 
-    Arena* owner_arena = owner->arena;
-    Arena* arena = owner_arena ? owner_arena : g_active_arena;
+    Arena* arena = owner->arena;
     if (!arena || owner->offset >= arena->reserve_bytes ||
-        static_cast<uint64_t>(owner->bytes) > arena->reserve_bytes ||
-        owner->offset + static_cast<uint64_t>(owner->bytes) > arena->reserve_bytes) {
-        std::fprintf(stderr,
-                     "[in_memory_backend] owner lease invalid: id=%llu offset=%llu bytes=%llu reserve=%llu\n",
-                     static_cast<unsigned long long>(owner_id),
-                     static_cast<unsigned long long>(owner->offset),
+        static_cast<uint64_t>(owner->bytes) > arena->reserve_bytes - owner->offset) {
+        std::fprintf(stderr, "[in_memory_backend] owner lease invalid: id=%llu offset=%llu bytes=%llu reserve=%llu\n",
+                     static_cast<unsigned long long>(owner_id), static_cast<unsigned long long>(owner->offset),
                      static_cast<unsigned long long>(owner->bytes),
                      static_cast<unsigned long long>(arena ? arena->reserve_bytes : 0));
         return;
     }
-    arena_free_for(arena,
-                   owner->offset,
-                   static_cast<uint64_t>(owner->bytes));
+    arena_free_for(arena, owner->offset, static_cast<uint64_t>(owner->bytes));
     owner->data = nullptr;
     owner->offset = 0;
     owner->bytes = 0;
     owner->lease_owner_id = 0;
     owner->owns_lease = false;
+    owner->arena = nullptr;
     owner->external = false;
-    owner->lease_refs.store(0, std::memory_order_relaxed);
     push_free_id(owner_id);
-    if (owner_arena && owner_arena->retired && g_destroy_arena_when_empty.load(std::memory_order_acquire)) {
-        std::lock_guard<std::mutex> lock(owner_arena->lease_mu);
-        if (owner_arena->active_leases == 0 && owner_arena->malloc_base && owner_arena->nodes) {
-            std::free(owner_arena->nodes);
-            owner_arena->nodes = nullptr;
-            if (owner_arena->malloc_base) {
-                os_free_arena_backing(owner_arena->malloc_base, owner_arena->uses_virtual);
-            }
-            owner_arena->malloc_base = nullptr;
-            owner_arena->base = nullptr;
-            owner_arena->malloc_bytes = 0;
-            owner_arena->uses_virtual = false;
-            owner_arena->committed_bytes = 0;
-            owner_arena->reserve_bytes = 0;
-            owner_arena->node_capacity = 0;
-            owner_arena->free_node_head = -1;
-            owner_arena->clean_list_head = -1;
-            owner_arena->dirty_list_head = -1;
-            owner_arena->initialized = false;
-        }
+}
+
+static void release_view_record(uint64_t id, TensorRecord& record) {
+    const uint64_t owner_id = record.lease_owner_id;
+    record.alive.store(false, std::memory_order_release);
+    record.data = nullptr;
+    record.offset = 0;
+    record.bytes = 0;
+    record.lease_owner_id = 0;
+    record.arena = nullptr;
+    record.external = false;
+    push_free_id(id);
+    TensorRecord* owner = find_record(owner_id);
+    if (owner && owner->owns_lease) {
+        const uint32_t prev = owner->lease_refs.fetch_sub(1, std::memory_order_acq_rel);
+        if (prev == 1) maybe_free_owner_lease(owner_id);
     }
 }
 } // namespace
@@ -1857,8 +1786,12 @@ const char* InMemoryBackend::name() const {
 }
 
 AbstractTensorHandle InMemoryBackend::create(const TensorDesc& desc) {
+    std::lock_guard<std::mutex> lifecycle(g_lifecycle_mu);
     AbstractTensorHandle handle{};
-    const size_t bytes_req = static_cast<size_t>(desc.shape.element_count()) * tensor_dtype_size_bytes(desc.dtype);
+    const uint64_t elements = desc.shape.element_count();
+    const size_t element_bytes = tensor_dtype_size_bytes(desc.dtype);
+    if (!element_bytes || elements > SIZE_MAX / element_bytes) return handle;
+    const size_t bytes_req = static_cast<size_t>(elements) * element_bytes;
     uint64_t offset = 0;
     uint64_t cap = 0;
     if (!arena_alloc(static_cast<uint64_t>(bytes_req), &offset, &cap)) {
@@ -1884,6 +1817,8 @@ AbstractTensorHandle InMemoryBackend::create(const TensorDesc& desc) {
             rec->owns_lease = true;
             rec->lease_refs.store(1, std::memory_order_release);
             rec->map_refs.store(0, std::memory_order_relaxed);
+            rec->record_maps = 0;
+            rec->destroy_pending = false;
             rec->external = false;
             rec->arena = g_active_arena;
             rec->alive.store(true, std::memory_order_release);
@@ -1925,54 +1860,24 @@ AbstractTensorHandle InMemoryBackend::create(const TensorDesc& desc) {
 }
 
 void InMemoryBackend::destroy(AbstractTensorHandle handle) {
+    std::lock_guard<std::mutex> lifecycle(g_lifecycle_mu);
     if (!abstract_tensor_handle_is_valid(handle)) return;
     TensorRecord* rec = find_record(handle.id);
-    if (!rec) return;
-
+    if (!rec || !rec->alive.load(std::memory_order_acquire) || rec->destroy_pending) return;
+    rec->destroy_pending = true;
     if (rec->owns_lease) {
-        // Owner record: decrement lease refs. Only free when refs reach 0.
         const uint32_t prev = rec->lease_refs.fetch_sub(1, std::memory_order_acq_rel);
-        if (prev == 0) {
-            // Corrupt refcount; restore.
-            rec->lease_refs.fetch_add(1, std::memory_order_relaxed);
-            return;
-        }
-        if (prev == 1) {
-            maybe_free_owner_lease(handle.id);
-        }
-        return;
-    }
-
-    // View record: mark dead and return its id to the free list, then decrement owner refs.
-    bool expected = true;
-    if (!rec->alive.compare_exchange_strong(expected, false, std::memory_order_acq_rel)) return;
-    const uint64_t owner_id = rec->lease_owner_id;
-    rec->data = nullptr;
-    rec->offset = 0;
-    rec->bytes = 0;
-    rec->lease_owner_id = 0;
-    rec->owns_lease = false;
-    rec->lease_refs.store(0, std::memory_order_relaxed);
-    rec->map_refs.store(0, std::memory_order_relaxed);
-    rec->external = false;
-    push_free_id(handle.id);
-
-    TensorRecord* owner = find_record(owner_id);
-    if (!owner || !owner->owns_lease) return;
-    const uint32_t prev = owner->lease_refs.fetch_sub(1, std::memory_order_acq_rel);
-    if (prev == 0) {
-        owner->lease_refs.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
-    if (prev == 1) {
-        maybe_free_owner_lease(owner_id);
+        if (prev == 1) maybe_free_owner_lease(handle.id);
+    } else if (rec->record_maps == 0) {
+        release_view_record(handle.id, *rec);
     }
 }
 
 bool InMemoryBackend::describe(AbstractTensorHandle handle, TensorDesc* out) const {
+    std::lock_guard<std::mutex> lifecycle(g_lifecycle_mu);
     if (!out || !abstract_tensor_handle_is_valid(handle)) return false;
     TensorRecord* rec = find_record(handle.id);
-    if (!rec || !rec->alive.load(std::memory_order_acquire)) return false;
+    if (!rec || !rec->alive.load(std::memory_order_acquire) || rec->destroy_pending) return false;
     *out = rec->desc;
     return true;
 }
@@ -1981,14 +1886,15 @@ bool InMemoryBackend::get_item(AbstractTensorHandle handle,
                                const TensorIndexSpec& index,
                                AbstractTensorHandle* out_handle,
                                TensorDesc* out_desc) {
+    std::lock_guard<std::mutex> lifecycle(g_lifecycle_mu);
     if (!out_handle || !out_desc || !abstract_tensor_handle_is_valid(handle)) return false;
     TensorRecord* rec = find_record(handle.id);
-    if (!check_record_alive(rec)) return false;
+    if (!check_record_alive(rec) || rec->destroy_pending) return false;
 
     if (index.dims.size() == 1 && std::holds_alternative<AbstractTensorHandle>(index.dims[0])) {
         const AbstractTensorHandle idx_handle = std::get<AbstractTensorHandle>(index.dims[0]);
         TensorRecord* idx = find_record(idx_handle.id);
-        if (!check_record_alive(idx)) return false;
+        if (!check_record_alive(idx) || idx->destroy_pending) return false;
         if (idx->desc.layout != TensorLayout::Dense) return false;
         if (idx->desc.shape.dims.size() != 2) return false;
         const uint32_t rank = static_cast<uint32_t>(rec->desc.shape.dims.size());
@@ -2056,16 +1962,17 @@ bool InMemoryBackend::get_item(AbstractTensorHandle handle,
 bool InMemoryBackend::set_item(AbstractTensorHandle handle,
                                const TensorIndexSpec& index,
                                AbstractTensorHandle value) {
+    std::lock_guard<std::mutex> lifecycle(g_lifecycle_mu);
     if (!abstract_tensor_handle_is_valid(handle) || !abstract_tensor_handle_is_valid(value)) return false;
     TensorRecord* rec = find_record(handle.id);
     TensorRecord* val = find_record(value.id);
-    if (!check_record_alive(rec) || !check_record_alive(val)) return false;
+    if (!check_record_alive(rec) || !check_record_alive(val) || rec->destroy_pending || val->destroy_pending) return false;
     if (rec->desc.dtype != val->desc.dtype) return false;
 
     if (index.dims.size() == 1 && std::holds_alternative<AbstractTensorHandle>(index.dims[0])) {
         const AbstractTensorHandle idx_handle = std::get<AbstractTensorHandle>(index.dims[0]);
         TensorRecord* idx = find_record(idx_handle.id);
-        if (!check_record_alive(idx)) return false;
+        if (!check_record_alive(idx) || idx->destroy_pending) return false;
         if (idx->desc.layout != TensorLayout::Dense) return false;
         if (idx->desc.shape.dims.size() != 2) return false;
         const uint32_t rank = static_cast<uint32_t>(rec->desc.shape.dims.size());
@@ -2215,17 +2122,19 @@ bool InMemoryBackend::set_item(AbstractTensorHandle handle,
 }
 
 bool InMemoryBackend::get_allocation_info(AbstractTensorHandle handle, AllocationInfo* out) const {
+    std::lock_guard<std::mutex> lifecycle(g_lifecycle_mu);
     if (!out || !abstract_tensor_handle_is_valid(handle)) return false;
     TensorRecord* rec = find_record(handle.id);
     if (!rec) return false;
     out->data = rec->data;
     out->bytes = rec->bytes;
-    out->alive = rec->alive.load(std::memory_order_acquire);
+    out->alive = rec->alive.load(std::memory_order_acquire) && !rec->destroy_pending;
     out->bucket = 0;
     return true;
 }
 
 bool InMemoryBackend::get_arena_stats(ArenaStats* out) const {
+    std::lock_guard<std::mutex> lifecycle(g_lifecycle_mu);
     if (!out) return false;
     if (!arena_ensure_initialized()) return false;
     std::lock_guard<std::mutex> lock(g_arena.lease_mu);
@@ -2247,35 +2156,33 @@ bool InMemoryBackend::get_arena_stats(ArenaStats* out) const {
 }
 
 bool InMemoryBackend::map(AbstractTensorHandle handle, void** out_data, size_t* out_bytes) const {
+    std::lock_guard<std::mutex> lifecycle(g_lifecycle_mu);
     if (!out_data || !out_bytes || !abstract_tensor_handle_is_valid(handle)) return false;
-    {
-        std::unique_lock<std::mutex> lock(g_pause_mu);
-        while (g_pause_maps.load(std::memory_order_acquire)) {
-            g_pause_cv.wait(lock);
-        }
-    }
     TensorRecord* rec = find_record(handle.id);
-    if (!rec || !rec->alive.load(std::memory_order_acquire)) return false;
+    if (!rec || !rec->alive.load(std::memory_order_acquire) || rec->destroy_pending) return false;
     if (rec->desc.slice.valid && rec->desc.slice.indexed) return false;
     TensorRecord* owner = rec->owns_lease ? rec : find_record(rec->lease_owner_id);
-    if (owner) {
-        owner->map_refs.fetch_add(1, std::memory_order_acq_rel);
-    }
-    g_active_maps.fetch_add(1, std::memory_order_acq_rel);
+    if (!owner || !owner->alive.load(std::memory_order_acquire)) return false;
+    owner->map_refs.fetch_add(1, std::memory_order_acq_rel);
+    ++rec->record_maps;
     *out_data = rec->data;
     *out_bytes = rec->bytes;
     return true;
 }
 
 void InMemoryBackend::unmap(AbstractTensorHandle handle) const {
+    std::lock_guard<std::mutex> lifecycle(g_lifecycle_mu);
     if (!abstract_tensor_handle_is_valid(handle)) return;
     TensorRecord* rec = find_record(handle.id);
-    if (!rec) return;
+    if (!rec || !rec->record_maps) return;
     TensorRecord* owner = rec->owns_lease ? rec : find_record(rec->lease_owner_id);
-    if (owner) {
-        owner->map_refs.fetch_sub(1, std::memory_order_acq_rel);
+    if (!owner) return;
+    owner->map_refs.fetch_sub(1, std::memory_order_acq_rel);
+    --rec->record_maps;
+    if (rec->destroy_pending && !rec->record_maps) {
+        if (rec->owns_lease) maybe_free_owner_lease(handle.id);
+        else release_view_record(handle.id, *rec);
     }
-    g_active_maps.fetch_sub(1, std::memory_order_acq_rel);
 }
 
 bool InMemoryBackend::ensure_zeroed(AbstractTensorHandle handle,
@@ -2283,9 +2190,10 @@ bool InMemoryBackend::ensure_zeroed(AbstractTensorHandle handle,
                                     bool keep_in_place,
                                     uint64_t byte_offset,
                                     uint64_t byte_count) {
+    std::lock_guard<std::mutex> lifecycle(g_lifecycle_mu);
     if (!abstract_tensor_handle_is_valid(handle)) return false;
     TensorRecord* rec = find_record(handle.id);
-    if (!check_record_alive(rec)) return false;
+    if (!check_record_alive(rec) || rec->destroy_pending) return false;
 
     TensorRecord* owner = rec->owns_lease ? rec : find_record(rec->lease_owner_id);
     if (!owner || !owner->owns_lease) return false;
@@ -2302,16 +2210,19 @@ bool InMemoryBackend::ensure_zeroed(AbstractTensorHandle handle,
 
     const bool full_clear = (byte_offset == 0 && (byte_count == 0 || clear_bytes >= expected));
     if (!keep_in_place && full_clear &&
-        owner->lease_refs.load(std::memory_order_acquire) == 1) {
+        owner == rec && owner->lease_refs.load(std::memory_order_acquire) == 1 &&
+        owner->map_refs.load(std::memory_order_acquire) == 0) {
         uint64_t new_offset = 0;
         uint64_t new_cap = 0;
         if (arena_alloc_clean_only(static_cast<uint64_t>(owner->bytes), &new_offset, &new_cap)) {
             const uint64_t old_offset = owner->offset;
             const size_t old_bytes = owner->bytes;
+            Arena* old_arena = owner->arena;
             owner->offset = new_offset;
             owner->bytes = static_cast<size_t>(new_cap);
             owner->data = g_arena.base + new_offset;
-            arena_free(old_offset, static_cast<uint64_t>(old_bytes));
+            owner->arena = g_active_arena;
+            arena_free_for(old_arena, old_offset, static_cast<uint64_t>(old_bytes));
             return true;
         }
     }
@@ -2345,7 +2256,7 @@ void InMemoryBackend::set_arena_span_nodes(uint64_t nodes) {
 }
 
 void InMemoryBackend::reset_arena_for_testing() {
-    pause_maps();
+    std::lock_guard<std::mutex> lifecycle(g_lifecycle_mu);
     for (auto& arena_ptr : g_arena_books) {
         Arena* arena = arena_ptr.get();
         if (!arena) continue;
@@ -2383,8 +2294,6 @@ void InMemoryBackend::reset_arena_for_testing() {
     }
     g_arena_books.clear();
     g_active_arena = nullptr;
-    g_destroy_arena_when_empty.store(false, std::memory_order_release);
-    resume_maps();
 }
 
 uint64_t InMemoryBackend::get_system_available_bytes() {

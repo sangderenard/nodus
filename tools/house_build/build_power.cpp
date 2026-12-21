@@ -606,10 +606,45 @@ void lay_house_power(HouseBuild& h, const Backbone& bb, const GeneratorSeat& gen
         if (!feeder.switched && !feeder.panel.empty() && can_of.contains(feeder.id)) own.push_back(feeder.id);
     const auto buildings = partition(whole, own);
 
+    // The sheet machines and panel-order server have mains-fed power boards. Their old power
+    // connection used their exact rack outlet when present, else the receptacle branch in their room.
+    std::vector<HousePowerDelivery> board_deliveries;
+    for (const char* key : {"map_sheet_motion","map_panel_order","map_freight_board"})
+        for (auto& line : h.lines_of(key)) {
+            HousePowerDelivery delivery;
+            delivery.board=quoted_word(line);
+            const auto owner=delivery.board.substr(0,delivery.board.rfind('/'));
+            for (const auto& rack : whole.racks)
+                if (std::ranges::find(rack.outlets,owner,&Model::Rack::Outlet::owner)!=rack.outlets.end()) {
+                    delivery.branch=rack.branch;
+                    delivery.rack_owner=owner;
+                    break;
+                }
+            if (delivery.branch.empty()) {
+                const auto room=owner.substr(0,owner.find('/'));
+                const auto branch=std::ranges::find(whole.branches,room,&Model::Breaker::room);
+                if (branch==whole.branches.end()) throw std::runtime_error("No power receptacle for "+delivery.board);
+                delivery.branch=branch->id;
+            }
+            board_deliveries.push_back(std::move(delivery));
+        }
+    for (auto& line : h.lines_of("map_sodium_luminaire")) {
+        HousePowerDelivery delivery;
+        std::string profile;
+        line >> std::quoted(delivery.board) >> std::quoted(profile) >> std::quoted(delivery.branch);
+        if (!line || std::ranges::find(whole.branches,delivery.branch,&Model::Breaker::id)==whole.branches.end())
+            throw std::runtime_error("No luminaire supply for "+delivery.board);
+        board_deliveries.push_back(std::move(delivery));
+    }
+
     for (std::size_t k = 0; k < buildings.size(); ++k) {
         const auto& building = buildings[k];
         const bool is_house = k == 0;
         auto part = machine_of(whole, building, is_house);
+        std::vector<HousePowerDelivery> deliveries;
+        for (const auto& d : board_deliveries)
+            if (std::ranges::find(part.branches,d.branch,&Model::Breaker::id)!=part.branches.end()) deliveries.push_back(d);
+        if (deliveries.size()>GP_CANVAS_ROW_PORT_STRIDE-4) throw std::runtime_error(building.id+": too many power outputs");
         // What the machine starts from, as its rows read it (house_power_core.cpp, deserialize).
         part.state["contract_limit_a"] = part.service_rating;
         part.state["gen_rpm"] = 0.;
@@ -693,7 +728,12 @@ void lay_house_power(HouseBuild& h, const Backbone& bb, const GeneratorSeat& gen
         h.flow(canvas, table, "flow_end");   // power_step_due
         stage(PowerStage::probe_in);
         detect();
-        const int publish_row = stage(PowerStage::publish);
+        const int publish_row = h.row(canvas,table,house_power_layout::stage_names[int(PowerStage::publish)],
+                                      saved(HousePowerSettings{part,deliveries}));
+        // The powered boards are laid later. Their supply wires terminate at these named sockets
+        // on the power machine's canvas, and build_offices completes the cables to each latch.
+        for (std::size_t i=0;i<deliveries.size();++i)
+            expose(h,s,deliveries[i].port(),false,publish_row,4+int(i),sizeof(double),2,true);
 
         // The game's hands in: the machine's own port "orders", which the shell publishes to.
         expose(h, s, "orders", true, in_row, 2, sizeof(HousePowerOrder), 64, false);
@@ -718,9 +758,16 @@ void lay_house_power(HouseBuild& h, const Backbone& bb, const GeneratorSeat& gen
         if (is_house) {
             const std::string raster = h.raster_board();
             if (!raster.empty()) {
-                const std::string frames = "bytes 8 slots 2 type abstract-tensor dtype 16";
+                const std::string frames = "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip";
                 h.cable(at(s, publish_row, "transfer throws") + " > @" + raster + ".phong_raster:27", frames);
-                h.cable(at(s, publish_row, "light levels") + " > @" + raster + ".phong_raster:33", frames);
+                std::string light;
+                for (auto& row : h.lines_of("map_compute_board")) {
+                    std::string name,tool;
+                    if (row >> std::quoted(name) >> std::quoted(tool) && tool=="nodus.studio.light") light=name;
+                }
+                if (!light.empty())
+                    h.cable(at(s, publish_row, "light levels") + " > @" + light + ".light_in:10", frames);
+                else h.cable(at(s, publish_row, "light levels") + " > @" + raster + ".phong_raster:33", frames);
             }
         }
     }

@@ -1,14 +1,21 @@
 // Load a saved house canvas in a fresh process, as the shell does, and walk it: every canvas a canvas row holds, its
 // tables, rows and plugin rows. Rows whose tool the load could not make are reported by the load itself (stderr
 // "no registered tool"). Usage: nodus_house_load <house.canvas> [--save=<house.canvas>] [--run=<seconds>]
-// --save writes the loaded house to another file (the current canvas format), for a house saved by an older Nodus.
+// --save writes a separate copy. With --run, save the powered house after stopping its scheduler.
 // --run runs the house on its own clock (60 Hz) for that long, as the shell does: it puts a 1280x720 focused window,
 // the clock, the adapter and the input on the shell ports, and takes the frames off shell.display, then reports how
 // many frames came, their size, and when the first came. In the second half it holds W with the pointer captured,
-// so the walker walks (its physics law runs). The house is not saved after a run.
+// so the walker walks (its physics law runs). Saving a run requires --save and a distinct path.
+#include <filesystem>
+#include "house/video_profile.h"
+#include "house/walk_signals.h"
+#include "house/phong_board.h"
+#include <cmath>
 #include "nodus_headless_abi.h"
 #include "graph_dump.h"
 #include "nodus_shell_contract.h"
+#include "port_empty.h"
+#include "house/hdr_board.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 
 #include <chrono>
@@ -38,6 +45,57 @@ void walk(NodusHeadlessGraph* g, Count& c) {
             if (auto* held = nodus_headless_row_canvas(g, m, r); held && held != g) walk(held, c);
         }
     }
+}
+// A transient experiment on the loaded copy. A switch may wake on any feed
+// or control, the transmitter on its one video wire. Leave powered boards,
+// feed buffers and the stored contracts unchanged.
+bool video_free(NodusHeadlessGraph* top, NodusHeadlessGraph* g, const std::string& which, int& changed) {
+    for (int m=0; m<nodus_headless_get_module_count(g); ++m)
+        for (int r=0; r<nodus_headless_get_module_row_count(g,m); ++r) {
+            if (auto* sub=nodus_headless_row_canvas(g,m,r); sub && sub!=g && !video_free(top,sub,which,changed)) return false;
+            GP_CanvasModuleRowInfo info{};
+            char id[512]{};
+            if (!nodus_headless_get_module_row(g,m,r,&info,id,sizeof(id))) continue;
+            std::string tool(id);
+            if (const auto v=tool.find("_ver_"); v!=std::string::npos) tool.resize(v);
+            const bool mixer=tool=="video_switch";
+            const bool phong=(which=="phong" || which=="phong-mixer") && tool=="phong_resolve";
+            if (!phong && !(mixer && (which=="mixer" || which=="both" || which=="phong-mixer")) &&
+                !(tool=="sdl_transmitter" && (which=="transmitter" || which=="both"))) continue;
+            int inputs=0;
+            auto set_input=[&](int contact) {
+                const int first=GP_CANVAS_ROW_PORT_CONTACT_BASE+r*GP_CANVAS_ROW_PORT_STRIDE;
+                if (phong) {
+                    // Resolve takes a frame only when the previous one is settled. The pending
+                    // frame must not spin the worker while it waits. Camera views, the shell
+                    // adapter, the room clock and library replies are all consumed on arrival.
+                    if (contact<GP_CANVAS_ROW_PORT_CONTACT_BASE) return true;
+                    const bool wake=contact==first+3 || contact==first+8 || contact==first+9 ||
+                        contact==first+19 || contact==first+20 ||
+                        contact==first-2*GP_CANVAS_ROW_PORT_STRIDE || contact==first-2*GP_CANVAS_ROW_PORT_STRIDE+5 ||
+                        contact==first+GP_CANVAS_ROW_PORT_STRIDE+4;
+                    if (wake) ++inputs;
+                    return nodus_headless_set_port_empty(g,m,contact,wake?nodus::kPortEmptyAny:nodus::kPortEmptySkip)!=0;
+                }
+                if (contact<first || contact>=first+GP_CANVAS_ROW_PORT_STRIDE) return true;
+                ++inputs;
+                return nodus_headless_set_port_empty(g,m,contact,mixer ? nodus::kPortEmptyAny : nodus::kPortEmptyWait)!=0;
+            };
+            for (int e=0;e<nodus_headless_get_edge_count(g);++e) {
+                GP_CanvasEdgeDesc edge{};
+                int type=0;
+                if (nodus_headless_get_edge(g,e,&edge,&type) && edge.b_module==m && !set_input(edge.b_contact_idx)) return false;
+            }
+            for (int w=0;w<nodus_headless_wire_count(top);++w) {
+                NodusHeadlessGraph *from=nullptr,*to=nullptr;
+                int fm=-1,fc=-1,tm=-1,tc=-1;
+                if (nodus_headless_wire_ends(top,w,&from,&fm,&fc,&to,&tm,&tc) && to==g && tm==m && !set_input(tc)) return false;
+            }
+            if (!inputs || !nodus_headless_set_module_exec_mode(g,m,3)) return false;
+            std::printf("house run: Free %s with %d input connections\n",tool.c_str(),inputs);
+            ++changed;
+        }
+    return true;
 }
 // Every canvas port of the tree whose name has "fault" in it: where the boards say why they stopped.
 void fault_ports(NodusHeadlessGraph* g, std::vector<std::pair<NodusHeadlessGraph*, std::string>>& out) {
@@ -240,10 +298,23 @@ int main(int argc, char** argv) {
     }
     const auto start = std::chrono::steady_clock::now();
     auto* top = nodus_headless_create();
+    const char* report_id=std::getenv("HOUSE_RUN_ID");
+    const char* report_path=std::getenv("HOUSE_RUN_GRAPH");
+    const bool checkpoints=top && run_seconds>0. && report_path && *report_path && report_id && *report_id &&
+        nodus_headless_graph_report_begin(top,report_path,report_id,std::getenv("HOUSE_RUN_LABEL"));
     if (!top || !nodus_headless_load_file(top, argv[1])) { std::fprintf(stderr, "house load: cannot load %s\n", argv[1]); return 1; }
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     Count c;
     walk(top, c);
+    if (const char* mode=std::getenv("HOUSE_RUN_FREE_VIDEO"); mode && *mode) {
+        const std::string which(mode);
+        int changed=0;
+        if (!(run_seconds>0.) || !save_to.empty() || (which!="mixer" && which!="transmitter" && which!="both" && which!="phong" && which!="phong-mixer") ||
+            !video_free(top,top,which,changed) || changed<(which=="phong-mixer" ? 2 : 1)) {
+            std::fprintf(stderr,"HOUSE_RUN_FREE_VIDEO needs a run without --save and a connected mixer, transmitter, both, phong or phong-mixer\n");
+            return 1;
+        }
+    }
     std::printf("house load: %.1f s; %d canvases, %d tables, %d rows, %d plugin rows of %zu tools, %d wires\n", seconds,
                 c.canvases, c.tables, c.rows, c.plugin_rows, c.plugins.size(), nodus_headless_wire_count(top));
     // HOUSE_RUN_PORTS=<place>: the canvas a canvas row there holds, its ports in the row's order (its row port numbers:
@@ -301,6 +372,15 @@ int main(int argc, char** argv) {
         auto* display = nodus::shell::find_port(top, nodus_shell_display);
         auto* clock = nodus::shell::find_port(top, nodus_shell_clock);
         auto* gpu = nodus::shell::find_port(top, nodus_shell_gpu);
+        // Optional client of the installed HDR capture ports. The house owns
+        // the order, rendering, save, and receipt, all on its own clock.
+        const char* hdr_env=std::getenv("HOUSE_RUN_HDR_STILLS");
+        const int captures=hdr_env ? std::clamp(std::atoi(hdr_env),0,2) : 0;
+        auto* capture=captures ? nodus::shell::find_port(top,"hdr_capture") : nullptr;
+        auto* events=captures ? nodus::shell::find_port(top,"hdr_still_events") : nullptr;
+        if (captures && (!capture || !events)) { std::fprintf(stderr,"house run: HDR ports absent\n"); return 1; }
+        int ordered=0,completed=0;
+        bool capture_failed=false;
         // The Phong board's work report (issued, generation, finished, failures, last status), as raw words.
         auto* phong_state = nodus::shell::find_port(top, "phong_work_state");
         std::uint64_t phong_words[5]{};
@@ -318,15 +398,83 @@ int main(int argc, char** argv) {
         std::uint64_t width = 0, height = 0;
         double next_report = 1.0;
         std::uint64_t frames_at_report = 0;
+        const char* use_env=std::getenv("HOUSE_RUN_USE");
+        const bool use_key=use_env && use_env[0]=='1';
+        const char* signs_env=std::getenv("HOUSE_RUN_SIGNS");
+        const bool signs_key=signs_env && signs_env[0]=='1';
+        const bool lift_check=std::getenv("HOUSE_RUN_LIFT") && std::string(std::getenv("HOUSE_RUN_LIFT"))=="1";
+        const bool ladder_check=std::getenv("HOUSE_RUN_LADDER") && std::string(std::getenv("HOUSE_RUN_LADDER"))=="1";
+        bool full_shadows=std::getenv("HOUSE_RUN_POINT_SHADOWS") && std::string(std::getenv("HOUSE_RUN_POINT_SHADOWS"))=="1";
+        auto* panel=full_shadows?nodus::shell::find_port(top,"phong_controls"):nullptr;
+        if (full_shadows && !panel) { std::fprintf(stderr,"house run: no phong_controls port\n"); return 1; }
+        auto* edits=(ladder_check || lift_check)?nodus::shell::find_port(top,"walk_edit"):nullptr;
+        if ((lift_check || ladder_check) && !edits) { std::fprintf(stderr,"house run: no walk_edit port\n"); return 1; }
+        // A delayed shell turn must not skip a press, release or turn. Time
+        // each interval from the preceding input's successful publication.
+        enum class Stop { start, use, release, reposition, ride, release_ride, descend, release_descent, done };
+        Stop action=Stop::start;
+        double due=0.;
+        bool pressed=false, released=false, holding=false;
+        const char* delay=std::getenv("HOUSE_RUN_HOLD_DISPLAY");
+        const double hold=delay?std::atof(delay):0.;
         while (since() < run_seconds) {
             // HOUSE_RUN_WALK=0: stand still the whole run.
             const char* walk_env = std::getenv("HOUSE_RUN_WALK");
-            const bool walking = !(walk_env && walk_env[0] == '0') && since() > run_seconds / 2;
+            const double elapsed=first<0.?-1.:since()-first;
+            // Use the normal walker edit wire for test viewpoints, and the
+            // player's actual E key for pickup and dispatch. No lift state edits.
+            if (full_shadows) {
+                const studio::machines::PhongControl order{studio::machines::phong_coverage,1};
+                if (nodus_headless_canvas_port_publish(panel,"phong_controls",&order,sizeof(order))) full_shadows=false;
+            }
+            const bool scripted=lift_check || ladder_check;
+            auto schedule=[&](Stop next,double delay) { action=next; due=elapsed+delay; };
+            if (scripted && elapsed>=due) {
+                auto place=[&](double x,double y,double z,double tx,double ty,double tz) {
+                    studio::machines::WalkEdit edit{};
+                    edit.kind=studio::machines::WalkEdit::actor;
+                    edit.values={x,y,z,std::atan2(tz-z,tx-x),std::atan2(ty-y,std::hypot(tx-x,tz-z)),1.65};
+                    if (nodus_headless_canvas_port_publish(edits,"walk_edit",&edit,sizeof(edit)))
+                        schedule(action==Stop::start?Stop::use:Stop::ride,2.);
+                };
+                if (action==Stop::start) {
+                    if (ladder_check) place(20.105,4.65,-6.65,20.105,4.3,-5.95);
+                    else place(29.10,-2.75,-3.85,28.04,-3.02,-3.85);
+                } else if (lift_check && action==Stop::reposition) place(29.1,-2.75,-7.05,28.17,-3.1,-6.78);
+            }
+            const bool walking = !lift_check && !ladder_check && !(walk_env && walk_env[0] == '0') && since() > run_seconds / 2;
             if (input) {
                 NodusShellInput record{};
                 if (walking) record.keys[26 >> 6] |= std::uint64_t(1) << (26 & 63);   // W (USB HID 26)
-                record.mouse_captured = walking ? 1.0 : 0.0;
-                nodus_headless_canvas_port_publish(input, nodus_shell_input, &record, sizeof(record));
+                // A captured E press and release through the same input record as the player.
+                // No access to the target, the door state or the graph's scheduling.
+                const bool use_down=use_key && first>=0. && since()>=first+2. && (!pressed || since()<first+2.3);
+                if (use_down) record.keys[0] |= std::uint64_t(1)<<8; // USB HID E
+                if (signs_key && first>=0. && since()>=first+2. && since()<first+2.5)
+                    record.keys[0] |= std::uint64_t(1)<<17; // hold N, one rising edge
+                const bool press=action==Stop::use || action==Stop::ride || action==Stop::descend;
+                const bool release=action==Stop::release || action==Stop::release_ride || action==Stop::release_descent;
+                if ((press && elapsed>=due) || (release && elapsed<due)) record.keys[0] |= std::uint64_t(1)<<8;
+                if (ladder_check && action==Stop::reposition && elapsed>=due) {
+                    // Turn back toward the top rung without changing the player's position.
+                    record.mouse_dx=std::acos(-1.)/.0025;
+                    record.mouse_dy=(std::atan2(.78,.47)-std::atan2(.35,.70))/.0025;
+                }
+                record.mouse_captured = (walking || use_key || signs_key || lift_check || ladder_check) ? 1.0 : 0.0;
+                if (nodus_headless_canvas_port_publish(input, nodus_shell_input, &record, sizeof(record))) {
+                    if (scripted && elapsed>=due) switch (action) {
+                        case Stop::use: schedule(Stop::release,.4); break;
+                        case Stop::release: schedule(Stop::reposition,1.6); break;
+                        case Stop::reposition: if (ladder_check) schedule(Stop::ride,2.); break;
+                        case Stop::ride: schedule(Stop::release_ride,.4); break;
+                        case Stop::release_ride: schedule(lift_check?Stop::descend:Stop::done,57.6); break;
+                        case Stop::descend: schedule(Stop::release_descent,.4); break;
+                        case Stop::release_descent: schedule(Stop::done,0.); break;
+                        default: break;
+                    }
+                    if (use_down && !pressed) { pressed=true; std::printf("house run: E down at %.2f s\n",since()); }
+                    if (pressed && !use_down && !released) { released=true; std::printf("house run: E up at %.2f s\n",since()); }
+                }
             }
             if (info) {
                 const NodusShellDisplayInfo window{1280, 720, 1, 1, 60.0};
@@ -344,6 +492,28 @@ int main(int argc, char** argv) {
                 std::snprintf(adapter.adapter, sizeof(adapter.adapter), "house run");
                 gpu_sent = nodus_headless_canvas_port_publish(gpu, nodus_shell_gpu, &adapter, sizeof(adapter)) != 0;
             }
+            if (events) {
+                using studio::machines::HdrStillEvent;
+                HdrStillEvent event{};
+                std::size_t got{};
+                while (nodus_headless_canvas_port_consume(events,"hdr_still_events",&event,sizeof(event),&got)) {
+                    if (got!=sizeof(event)) { capture_failed=true; break; }
+                    std::printf("house run: HDR %d %s ok=%d at %.2f s\n",ordered,
+                                event.kind==HdrStillEvent::done?"done":"normalized",event.ok,since());
+                    if (!event.ok) capture_failed=true;
+                    if (event.kind==HdrStillEvent::done) ++completed;
+                }
+                if (!capture_failed && ordered<captures && ordered==completed && first>=0. && since()>=first+2.) {
+                    constexpr char request[]="width 640\nheight 360\nexposure 0\n";
+                    const std::uint64_t n=sizeof(request)-1;
+                    const auto handle=nodus_tensor_create(NODUS_DTYPE_U8,1,&n);
+                    if (!handle || nodus_tensor_write(handle,0,request,n)!=std::int64_t(n) ||
+                        !nodus_headless_canvas_port_publish(capture,"hdr_capture",&handle,sizeof(handle))) {
+                        if (handle) nodus_tensor_destroy(handle);
+                        capture_failed=true;
+                    } else std::printf("house run: HDR %d requested at %.2f s\n",++ordered,since());
+                }
+            }
             read_faults(faults, said);
             if (phong_state) {
                 std::uint8_t record[512];
@@ -353,8 +523,15 @@ int main(int argc, char** argv) {
             }
             std::uint64_t handle = 0;
             std::size_t written = 0;
-            while (nodus_headless_canvas_port_consume(display, nodus_shell_display, &handle, sizeof(handle), &written)) {
+            const bool paused=hold>0 && first>=0 && since()>=first+1 && since()<first+1+hold;
+            if (paused!=holding) {
+                holding=paused;
+                nodus::video_profile::mark(paused?"display_pause":"display_resume",frames);
+                std::printf("house run: display %s at %.3f s after %llu frames\n",paused?"paused":"resumed",since(),(unsigned long long)frames);
+            }
+            while (!paused && nodus_headless_canvas_port_consume(display, nodus_shell_display, &handle, sizeof(handle), &written)) {
                 if (written != sizeof(handle) || !handle) { ++odd; continue; }
+                nodus::video_profile::mark("display",handle);
                 NodusTensorDesc desc{};
                 if (nodus_tensor_describe(handle, &desc) == NODUS_OK && desc.rank == 3) {
                     height = desc.shape[0]; width = desc.shape[1];
@@ -363,13 +540,16 @@ int main(int argc, char** argv) {
                         const std::size_t channels = desc.shape[2];
                         std::vector<std::uint8_t> px(desc.total_bytes);
                         if (channels >= 3 && nodus_tensor_read(handle, 0, px.data(), px.size()) == std::int64_t(px.size())) {
+                            // Pack RGB in place. A call to fwrite per pixel swamps a video check.
+                            if (channels!=3) for (std::size_t i=0;i<std::size_t(width*height);++i)
+                                for (std::size_t c=0;c<3;++c) px[3*i+c]=px[channels*i+c];
                             // The newest frame at the path, and the first one beside it (<path>.first.ppm).
                             const std::string first_path = std::string(save) + ".first.ppm";
                             for (const char* path : {save, frames == 0 ? first_path.c_str() : nullptr})
                                 if (path)
                                     if (FILE* out = std::fopen(path, "wb")) {
                                         std::fprintf(out, "P6\n%llu %llu\n255\n", (unsigned long long)width, (unsigned long long)height);
-                                        for (std::size_t i = 0; i < std::size_t(width * height); ++i) std::fwrite(&px[i * channels], 1, 3, out);
+                                        std::fwrite(px.data(),3,std::size_t(width*height),out);
                                         std::fclose(out);
                                     }
                         }
@@ -397,7 +577,10 @@ int main(int argc, char** argv) {
         backlog(top);
         table_runs(top);
         report_modes(top);
-        if (const char* graph = std::getenv("HOUSE_RUN_GRAPH"); graph && *graph) {
+        if (checkpoints) {
+            const bool finished=nodus_headless_graph_report_finish(top,1)!=0;
+            std::printf("house run: graph %s %s\n",report_path,finished ? "checkpointed" : "NOT finished");
+        } else if (const char* graph = std::getenv("HOUSE_RUN_GRAPH"); graph && *graph) {
             house_load::GraphDump dump;
             std::printf("house run: graph %s %s\n", graph, dump.write(top, since(), graph) ? "written" : "NOT written");
         }
@@ -408,7 +591,16 @@ int main(int argc, char** argv) {
                     "a frame; steps by content %llu\n", run_seconds, (unsigned long long)frames, (unsigned long long)width,
                     (unsigned long long)height, first, last, (unsigned long long)odd, (unsigned long long)census.in_rows);
         if (!frames) std::fprintf(stderr, "house run: no frame reached shell.display\n");
-        return frames ? 0 : 1;
+        if (capture_failed || completed!=captures) {
+            std::fprintf(stderr,"house run: HDR check failed (%d of %d receipts)\n",completed,captures);
+            return 1;
+        }
+        if (!frames) return 1;
+        if (!save_to.empty() && std::filesystem::exists(save_to) &&
+            std::filesystem::equivalent(argv[1], save_to)) {
+            std::fprintf(stderr, "house run: use a separate file for --save\n");
+            return 1;
+        }
     }
     if (!save_to.empty()) {
         const auto saving = std::chrono::steady_clock::now();

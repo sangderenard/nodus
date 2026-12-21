@@ -157,15 +157,14 @@ private:
     void render(ToolStackContext&, const ToolRowPortAccess& ports, double* present, const double* run) {
         // The turn the law ran on the held request: a grant passes it on.
         const bool armed = present && *present != 0.;
-        if (armed && held_ && run && *run != 0. && ports.can_publish(ports.host,1,1)) {
-            ports.publish(ports.host,1,&*held_,sizeof(FrameRequest));
+        if (armed && held_ && run && *run != 0. && ports.can_publish(ports.host,1,1) &&
+            ports.publish(ports.host,1,&*held_,sizeof(FrameRequest))) {
             held_.reset();
         }
         if (present) *present = 0.;
-        for (FrameRequest request; take(ports,0,request);) {
-            // A merged request keeps any redraw it absorbed and the newest sequence.
-            if (held_) request[2] = std::max(request[2],(*held_)[2]);
-            held_ = request;
+        if (!held_) {
+            FrameRequest request{};
+            if (take(ports,0,request)) held_ = request;
         }
         if (present && held_ && ports.can_publish(ports.host,1,1)) *present = 1.;
     }

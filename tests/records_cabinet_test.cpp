@@ -11,6 +11,7 @@
 #include "headless_rows.h"
 #include "nodus_headless_abi.h"
 #include "module_library/source/tools/house/records_cabinet.h"
+#include "module_library/source/tools/house/field_mail.h"
 
 #include <algorithm>
 #include <cmath>
@@ -54,6 +55,23 @@ MillTable make_mill() {
     pine.prop = {12, 450, 9, 9.5, 0, 0, 0, 0};
     pine.spread = {.1, .08, .2, .1, 0, 0, 0, 0};
     mill.materials = {steel, pine};
+    MillForm angle;
+    angle.material = "a36"; angle.form = "angle";
+    cabinet_put(angle.details.form_key, "a36-angle-1.5x1.5x0.125");
+    cabinet_put(angle.details.unit, "20 ft stick"); cabinet_put(angle.details.grade, "ASTM A36");
+    cabinet_put(angle.details.marking, "paint stencil");
+    angle.details.dimensions[std::size_t(StockDimension::thickness)] = .00318;
+    angle.details.dimensions[std::size_t(StockDimension::leg_a)] = .0381;
+    angle.details.dimensions[std::size_t(StockDimension::leg_b)] = .0381;
+    angle.details.dimensions[std::size_t(StockDimension::length)] = 6.096;
+    MillForm sheet = angle;
+    sheet.form = "sheet"; sheet.details.dimensions.fill(0.);
+    cabinet_put(sheet.details.form_key, "a36-blank-1.2x600");
+    cabinet_put(sheet.details.unit, "blank");
+    sheet.details.dimensions[std::size_t(StockDimension::thickness)] = .0012;
+    sheet.details.dimensions[std::size_t(StockDimension::width)] = .6;
+    sheet.details.dimensions[std::size_t(StockDimension::length)] = .6;
+    mill.forms = {angle, sheet};
     return mill;
 }
 
@@ -98,9 +116,11 @@ struct Rig {
             MemoryOutputArchive out;
             return settings.serialize(out) && nodus_headless_set_row_state(g, table, row, out.bytes.data(), out.bytes.size());
         };
-        if (!state(load, start) || !state(mill_cert, mill)) return false;
-        wire(g, "units_in", true, table, intake, 0, int(sizeof(CabinetRecord)), 64);
+        if (!state(load, start) || !state(mill_cert, mill) ||
+            !state(query, CabinetNoSettings{house::magic("CQRY"), 2})) return false;
+        wire(g, "units_in", true, table, intake, 0, int(sizeof(CabinetRecordV1)), 64);
         wire(g, "stock_in", true, table, mill_cert, 0, int(sizeof(StockArrival)), 16);
+        wire(g, "office_stock_in", true, table, mill_cert, 1, int(sizeof(FieldReport)), 16);
         wire(g, "query", true, table, query, 0, int(sizeof(CabinetQuery)), 16);
         wire(g, "answer", false, table, query, 1, int(sizeof(CabinetAnswer)), 64);
         wire(g, "receipts", false, table, receipt, 0, int(sizeof(CabinetReceipt)), 64);
@@ -118,6 +138,9 @@ struct Rig {
             step();
             if (tries > 2000) { std::printf("FAILED a port took nothing\n"); ++failures; return; }
         }
+    }
+    void send(const char* port, const CabinetRecord& record) {
+        send(port, static_cast<const CabinetRecordV1&>(record));
     }
     bool settle(std::int64_t last_ticket) {
         for (int k = 0; k < 4000; ++k) {
@@ -290,6 +313,7 @@ bool run(const std::vector<std::string>& ids, unsigned count, unsigned seed, con
     for (unsigned i = 0; i < 2; ++i) {                           // stock the house starts with
         StockArrival a;
         cabinet_put(a.material, i ? "pine" : "a36"); cabinet_put(a.heat, tok("heat", i)); cabinet_put(a.batch, "delivery0");
+        if (!i) cabinet_put(a.form_key, "a36-angle-1.5x1.5x0.125");
         a.quantity = 10 + i; a.received = 0;
         CabinetRecord r;
         CHECK(mill_certificate(mill, a, r), "the mill certifies the starting stock");
@@ -319,12 +343,24 @@ bool run(const std::vector<std::string>& ids, unsigned count, unsigned seed, con
         StockArrival a;
         a.ticket = rig.next_ticket++;
         cabinet_put(a.material, i % 2 ? "pine" : "a36"); cabinet_put(a.heat, tok("heat", i)); cabinet_put(a.batch, "delivery1");
+        if (i == 2) {
+            cabinet_put(a.form_key, "a36-blank-1.2x600");
+            cabinet_put(a.object, "mail/deliveries/1/a36-blank-1.2x600");
+        }
         a.quantity = 3; a.received = 5.5 * i;
         CabinetRecord r;
         CHECK(mill_certificate(mill, a, r), "the mill certifies");
         r.ticket = a.ticket;
         last = a.ticket;
-        rig.send("stock_in", a);
+        if (i == 2) {
+            FieldReport report{};
+            std::strcpy(report.field.data(), "stock_arrivals");
+            const auto payload = std::to_string(a.ticket) +
+                " \"a36\" \"heat2\" \"delivery1\" 3 11 \"a36-blank-1.2x600\" \"mail/deliveries/1/a36-blank-1.2x600\"";
+            std::memcpy(report.text.data(), payload.data(), payload.size());
+            report.length = std::uint32_t(payload.size());
+            rig.send("office_stock_in", report);
+        } else rig.send("stock_in", a);
         model.push_back(r);
     }
     CHECK(rig.settle(last), "every record is receipted");
@@ -380,13 +416,20 @@ bool run(const std::vector<std::string>& ids, unsigned count, unsigned seed, con
         for (const auto& r : a) if (r.kind == cabinet_stock) s0 = &r;
         for (const auto& r : b) if (r.kind == cabinet_stock) s2 = &r;
         CHECK(s0 && s2, "the stock is in the answers");
+        CHECK(cabinet_text(s0->version) == "angle" && cabinet_text(s0->stock.form_key) == "a36-angle-1.5x1.5x0.125" &&
+              cabinet_text(s0->stock.unit) == "20 ft stick", "the exact angle form and sales unit are retained");
+        CHECK(cabinet_text(s2->version) == "sheet" && cabinet_text(s2->stock.unit) == "blank" &&
+              s2->stock.dimensions[std::size_t(StockDimension::thickness)] == .0012 &&
+              cabinet_text(s2->object) == "mail/deliveries/1/a36-blank-1.2x600", "the office arrival retained its exact stock identity");
         double total = 0;
         for (double f : s0->fraction) total += f;
         CHECK(std::fabs(total - 1.0) < 1e-12, "a composition sums to one");
-        CHECK(std::strcmp(s0->element[0], "Fe") == 0 && s0->prop[0] > 200 && s0->prop[0] < 300, "yield is near the nominal");
+        CHECK(std::strcmp(s0->element[0], "Fe") == 0 && s0->prop[0] >= 250 && s0->prop[0] < 300 &&
+              s0->prop[1] >= 400, "the A36 strength certificate meets the declared minima");
         CHECK(std::strcmp(cabinet_property_name(s0->family, 0), "yield_mpa") == 0, "property names by family");
         StockArrival again;
         cabinet_put(again.material, "a36"); cabinet_put(again.heat, "heat0"); cabinet_put(again.batch, "delivery0");
+        cabinet_put(again.form_key, "a36-angle-1.5x1.5x0.125");
         again.quantity = 10; again.received = 0;
         CabinetRecord once, twice;
         CHECK(mill_certificate(mill, again, once) && mill_certificate(mill, again, twice) && same(once, twice) && same(once, *s0),
@@ -396,6 +439,14 @@ bool run(const std::vector<std::string>& ids, unsigned count, unsigned seed, con
         CabinetRecord other;
         CHECK(mill_certificate(mill, again, other) && other.prop[0] != once.prop[0] && other.prop[1] != once.prop[1],
               "another heat gives another fingerprint");
+        cabinet_put(again.form_key, "unknown");
+        CHECK(!mill_certificate(mill, again, other), "the mill refuses an unrecognized purchase form");
+        // A legacy record can still be decoded, with the dimensions unknown.
+        once.stock = {};
+        std::uint8_t old_bytes[cabinet_max_encoded];
+        const auto old_size = cabinet_encode(once, old_bytes, sizeof(old_bytes));
+        CHECK(cabinet_decode(old_bytes, old_size, twice) && !twice.stock.form_key[0] && twice.stock.dimensions[0] == 0.,
+              "legacy stock records decode without invented dimensions");
     }
 
     // the table saved is the database file: load it into a new graph

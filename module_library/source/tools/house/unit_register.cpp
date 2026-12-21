@@ -21,8 +21,8 @@ template <std::size_t N> void put(char (&text)[N], const std::string& value) {
 }
 
 // The record a unit is in the records cabinet: its object's path with its unit segment, and every field.
-CabinetRecord cabinet_record(const UnitRecord& u, std::int64_t ticket) {
-    CabinetRecord r;
+CabinetRecordV1 cabinet_record(const UnitRecord& u, std::int64_t ticket) {
+    CabinetRecordV1 r;
     r.ticket = ticket;
     r.kind = cabinet_unit;
     r.serial = u.serial;
@@ -76,7 +76,7 @@ public:
     int32_t row_port_count() const override { return int32_t(2 * lanes_ + 1); }
     ToolRowPort row_port(int32_t pin) const override {
         // the pin after the lanes: every unit issued, as a record for the records cabinet (cabinet_intake)
-        if (pin == int32_t(2 * lanes_)) return {ToolPortKind::Return, 1.f, .95f, "units issued", sizeof(CabinetRecord)};
+        if (pin == int32_t(2 * lanes_)) return {ToolPortKind::Return, 1.f, .95f, "units issued", sizeof(CabinetRecordV1)};
         const auto lane = std::uint32_t(pin / 2);
         const float y = (float(lane) + .5f) / float(lanes_);
         const auto& name = names_[std::size_t(pin)];
@@ -91,7 +91,7 @@ public:
         for (std::uint32_t lane = 0; lane < lanes_; ++lane) serve(ports, int(2 * lane), pending_[lane]);
         const int issued_pin = int(2 * lanes_);
         while (!issued_.empty()) {
-            if (ports.can_publish(ports.host, issued_pin, 1) && ports.publish(ports.host, issued_pin, &issued_.front(), sizeof(CabinetRecord)))
+            if (ports.can_publish(ports.host, issued_pin, 1) && ports.publish(ports.host, issued_pin, &issued_.front(), sizeof(CabinetRecordV1)))
                 issued_.erase(issued_.begin());
             else if (ports.connected && !ports.connected(ports.host, issued_pin)) issued_.clear();   // nobody files them
             else break;
@@ -142,7 +142,7 @@ private:
     std::vector<UnitRecord> records_;
     std::vector<std::vector<UnitReceipt>> pending_ = std::vector<std::vector<UnitReceipt>>(1);
     std::vector<std::string> names_;
-    std::vector<CabinetRecord> issued_;
+    std::vector<CabinetRecordV1> issued_;
 };
 } // namespace
 

@@ -13,6 +13,35 @@
 #include <iterator>
 
 int main(int argc, char** argv) {
+    {
+        // The projection must preserve every viewing direction, including
+        // both poles and the wrap around the south seam.
+        using namespace studio::machines::panorama;
+        constexpr int side=32,w=128,h=64;
+        std::array<std::vector<float>,6> samples;
+        const double tangent=std::tan(field_of_view*std::numbers::pi/360.);
+        for (std::size_t f=0;f<faces.size();++f) {
+            const auto& face=faces[f];
+            auto& image=samples[f];
+            image.resize(side*side*4);
+            for (int y=0;y<side;++y) for (int x=0;x<side;++x) {
+                const double u=(2.*(x+.5)/side-1.)*tangent, v=(2.*(y+.5)/side-1.)*tangent;
+                const double length=std::sqrt(1.+u*u+v*v);
+                for (int c=0;c<3;++c) image[(y*side+x)*4+c]=float((face.forward[c]+u*face.right[c]+v*face.up[c])/length);
+                image[(y*side+x)*4+3]=1.f;
+            }
+        }
+        const auto sphere=stitch(samples,side,w,h);
+        for (int y=0;y<h;++y) for (int x=0;x<w;++x) {
+            const auto expected=ray(x,y,w,h);
+            for (int c=0;c<3;++c) if (std::abs(sphere[(y*w+x)*4+c]-expected[c])>.003) {
+                std::fprintf(stderr,"FAIL panorama projection at %d,%d component %d\n",x,y,c);
+                return 1;
+            }
+        }
+        std::printf("ok panorama 360-degree projection\n");
+    }
+    std::fflush(stdout);
     studio::machines::PhongRasterSettings settings;       // no geometry file: the row's built-in room
     studio::machines::PhongRasterView view;
     constexpr int width = 320, height = 180;
@@ -58,6 +87,53 @@ int main(int argc, char** argv) {
     scene.property.assign(property.begin(),property.end());
     scene.mesh = read("geometry.f32");
     for (const char* name : {"pbr","phong","enamel","texstack"}) scene.materials[name] = read((std::string(name)+".f32").c_str());
+    if (argc > 3 && std::string_view(argv[3]) == "--traversal") {
+        using namespace studio::machines;
+        Raster raster;
+        std::string why;
+        if (!raster.open("",why)) { std::printf("SKIP traversal: %s\n",why.c_str()); return 77; }
+        try {
+            raster.load_studio(package.string(),scene);
+            DrawRequest request;
+            request.eye={15.71,4.644,-3.78};
+            request.direction={0.,0.,1.};
+            request.width=width;
+            request.height=height;
+            request.target=&raster.prepare(raster.still_target(),width,height,GL_RGBA32F);
+            request.plan.has_optics=true;
+            request.plan.optics={35.,5.,4.,.036,.024,.035,.004375,1.};
+            const auto frames=raster.studio()->capture_hdr(std::span<const DrawRequest>(&request,1));
+            if (frames.size()!=1 || frames.front().size()!=std::size_t(width)*height*4) return 1;
+            const auto& frame=frames.front();
+            if (!std::ranges::all_of(frame,[](float value){return std::isfinite(value);}) ||
+                *std::max_element(frame.begin(),frame.end())<=0.f) return 1;
+            std::printf("ok traversal full HDR with camera optics\n");
+            return 0;
+        } catch (const std::exception& error) {
+            std::printf("FAIL traversal: %s\n",error.what());
+            return 1;
+        }
+    }
+    if (argc > 3 && std::string_view(argv[3]) == "--panorama") {
+        using namespace studio::machines;
+        Raster raster;
+        std::string why;
+        if (!raster.open("",why)) { std::printf("SKIP panorama: %s\n",why.c_str()); return 77; }
+        try {
+            raster.load_studio(package.string(),scene);
+            constexpr int w=4096,h=2048;
+            const auto pixels=capture_panorama(raster,{15.71,4.644,-3.78},w,h,0.);
+            const auto bmp=bmp_of8(pixels,w,h);
+            std::ofstream out(argv[2],std::ios::binary);
+            out.write(reinterpret_cast<const char*>(bmp.data()),std::streamsize(bmp.size()));
+            if (!out) return 1;
+            std::printf("ok panorama %d x %d\n",w,h);
+            return 0;
+        } catch (const std::exception& error) {
+            std::printf("FAIL panorama: %s\n",error.what());
+            return 1;
+        }
+    }
     studio::machines::PhongRasterSettings studio_settings;
     studio_settings.shaders = package.string();
     studio::machines::PhongRasterView eye;

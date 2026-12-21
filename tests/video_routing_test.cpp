@@ -1,0 +1,166 @@
+#include "house/video_switch.h"
+#include "house/file_source.h"
+#include "nodus_shell_contract.h"
+#include "house/phong_board.h"
+#include "house/phong_view_packet.h"
+#include "house/pixel_frame.h"
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include "house_row_test_ports.h"
+#include <memory>
+using namespace studio::machines;
+
+// A missing input, a blocked notification and a blocked window are
+// independent reasons to wait. None requires another camera request.
+static void startup_and_backpressure() {
+    auto source=std::unique_ptr<ITool>(make_file_source());
+    FileSourceSettings file{__FILE__};
+    MemoryOutputArchive path;
+    assert(file.serialize(path));
+    MemoryInputArchive read_path(path.bytes);
+    assert(source->deserialize(read_path));
+    house_test::Ports f;
+    f.available[1]=true;
+    f.run(*source);
+    assert(f.outputs[0].empty() && f.outputs[1].empty());
+    f.available[0]=true; f.available[1]=false;
+    f.run(*source);
+    nodus_tensor_destroy(f.take<std::uint64_t>(0));
+    f.run(*source);
+    assert(f.outputs[0].empty() && f.outputs[1].empty());
+    f.available[1]=true;
+    f.run(*source); f.run(*source);
+    assert(f.outputs[0].empty() && f.outputs[1].size()==1);
+
+    auto board=std::unique_ptr<ITool>(make_phong_resolve());
+    PhongSettings cfg{};
+    cfg.scene_inputs=3;
+    cfg.addresses={1,2,3,4,5,8,4096};
+    cfg.addresses.devices.push_back({1,""});
+    MemoryOutputArchive setup;
+    assert(cfg.serialize(setup));
+    MemoryInputArchive read_setup(setup.bytes);
+    assert(board->deserialize(read_setup));
+    house_test::Ports p;
+    std::int64_t powered=1;
+    ToolTableObject table{&powered,nullptr,[](void* host,const char*,std::uint64_t* n,const char** type)->void* {
+        *n=1; *type="int64"; return host;
+    }};
+    p.available[10]=true;
+    p.send(8,NodusShellGpu{});
+    p.send(3,PhongRequest{1280,720,1,0,41});
+    p.send(phong_delivery_pin+2,std::uint8_t{1});
+    p.send(phong_delivery_pin,f.take<std::uint8_t>(1));
+    p.run(*board,&table);
+    p.run(*board,&table);
+    assert(p.outputs[10].empty());
+    p.send(phong_delivery_pin+1,std::uint8_t{1});
+    p.run(*board,&table);
+    const auto issued=p.take<PhongWorkState>(10);
+    assert(issued.issued==41 && issued.generation==1);
+    p.send(9,PhongSettled{1,2,1,0});
+    p.send(phong_sent_pin,CameraFrames{1,0});
+    p.send(3,PhongRequest{1280,720,0,0,42});
+    p.run(*board,&table);
+    assert(p.take<PhongWorkState>(10).generation==1);
+    p.run(*board,&table);
+    assert(p.outputs[10].empty());
+    p.send(phong_ready_pin,CameraFrames{1,0});
+    p.run(*board,&table);
+    const auto resumed=p.take<PhongWorkState>(10);
+    assert(resumed.issued==42 && resumed.generation==2 && !resumed.failures);
+    // A frame takes the exact paired view, even when a newer player view
+    // arrives before the studio view of the older order.
+    auto paired_view=[&](int feed,int sequence) {
+        std::array<double,phong_view_header+1> packet{};
+        packet[phong_view_feed]=feed;
+        packet.back()=-double(sequence);
+        const std::uint64_t count=packet.size();
+        auto h=nodus_tensor_create(NODUS_DTYPE_F64,1,&count);
+        assert(h && nodus_tensor_write(h,0,packet.data(),sizeof(packet))==sizeof(packet));
+        p.send(5,h);
+    };
+    p.send(9,PhongSettled{1,2,2,0});
+    p.send(3,PhongRequest{1280,720,0,-3,43});
+    paired_view(0,43);
+    paired_view(0,44);
+    p.run(*board,&table);
+    assert(p.take<PhongWorkState>(10).generation==2);
+    p.run(*board,&table);
+    assert(p.outputs[10].empty());
+    paired_view(1,43);
+    p.run(*board,&table);
+    auto matched=p.take<PhongWorkState>(10);
+    assert(matched.issued==43 && matched.generation==3);
+    p.send(9,PhongSettled{1,2,3,0});
+    p.send(3,PhongRequest{1280,720,0,-3,44});
+    paired_view(1,44);
+    p.run(*board,&table);
+    auto following=p.take<PhongWorkState>(10);
+    assert(following.issued==44 && following.generation==4);
+}
+int main() {
+    startup_and_backpressure();
+    auto row = std::unique_ptr<ITool>(make_video_switch());
+    VideoSwitchConfig config{3,3,false,{0,3,3}};
+    MemoryOutputArchive output;
+    assert(config.serialize(output));
+    MemoryInputArchive input(output.bytes);
+    assert(row->deserialize(input));
+    house_test::Ports p;
+    constexpr int controls = 9, route = controls+6, still = controls+4;
+    p.available[route] = p.available[still] = true;
+    const auto demand = [&](bool player, bool head, bool map) {
+        p.run(*row);
+        auto handle = p.take<std::uint64_t>(route);
+        PhongRouting r{};
+        assert(nodus_tensor_read(handle,0,&r,sizeof(r)) == sizeof(r));
+        nodus_tensor_destroy(handle);
+        assert(r.present && r.sources == 3 && r.map_dvi && r.needs[0] == player &&
+               r.needs[1] == head && r.needs[2] == map);
+    };
+    demand(true,false,false);
+    p.run(*row);
+    assert(p.outputs[route].empty());
+    p.send(8,std::int64_t{2}); // TV selects studio but has no DVI cable
+    p.run(*row);
+    assert(p.outputs[route].empty());
+    p.send(controls,std::uint8_t{1});
+    p.available[route] = false;
+    p.run(*row);
+    p.available[route] = true;
+    demand(true,true,false);
+    p.send(controls,std::uint8_t{0});
+    p.send(6,std::int64_t{2}); // HAL still takes player on a map window
+    demand(true,false,true);
+    p.send(controls+3,std::int64_t{1});
+    demand(true,true,true);
+    assert(p.outputs[still].empty());
+    const std::uint64_t shape[]{1,1,4};
+    const auto frame = nodus_tensor_create(NODUS_DTYPE_U8,3,shape);
+    assert(frame);
+    p.available[controls+7]=true;
+    p.send(1,frame);
+    demand(true,false,true);
+    assert((p.take<CameraFrames>(controls+7)==CameraFrames{0,1}));
+    const auto copy = p.take<std::uint64_t>(still);
+    assert(pixel_frame_valid(copy) && copy != frame);
+    nodus_tensor_destroy(copy);
+    p.send(7,std::int64_t{2});
+    demand(true,true,true);
+    p.send(7,std::int64_t{2});
+    demand(true,false,true);
+    p.send(6,std::int64_t{1}); // back to player
+    const auto player=nodus_tensor_create(NODUS_DTYPE_U8,3,shape);
+    assert(player);
+    p.send(0,player);
+    demand(true,false,false);
+    assert(p.outputs[controls+7].empty()); // display blocked
+    p.available[3]=true;
+    p.run(*row);
+    assert((p.take<CameraFrames>(controls+7)==CameraFrames{1,1}));
+    nodus_tensor_destroy(p.take<std::uint64_t>(3));
+    p.run(*row);
+    assert(p.outputs[controls+7].empty());
+}

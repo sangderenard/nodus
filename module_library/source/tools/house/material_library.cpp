@@ -527,31 +527,41 @@ public:
         std::uint32_t n{};
         if (!house::open_settings(r, tag_, 1) || !r(n).ok || n == 0 || n > 16) return false;
         rasters_ = n;
+        sent_render_.clear(); sent_assign_.clear(); announced_=false;
         return true;
     }
-    int32_t row_port_count() const override { return int32_t(6 * rasters_); }
+    int32_t row_port_count() const override { return int32_t(6 * rasters_+1); }
     ToolRowPort row_port(int32_t pin) const override {
         static const char* const names[]{"pbr", "phong", "enamel", "texstack", "catalogue", "instance materials"};
         if (pin < 0 || pin >= row_port_count()) return {};
+        if (pin==row_port_count()-1) return {ToolPortKind::Return,1.f,.99f,"materials delivered",1};
         return {ToolPortKind::Return, 1.f, .05f + .9f * (float(pin) + .5f) / float(row_port_count()), names[pin % 6], 8};
     }
 private:
     void work(Shelves& s, ToolStackContext& context) override {
         if (!context.row_ports || !s.loaded()) return;
         const auto& ports = *context.row_ports;
-        sent_render_.resize(rasters_, 0);
+        sent_render_.resize(rasters_);
         sent_assign_.resize(rasters_, 0);
         for (std::uint32_t k = 0; k < rasters_; ++k) {
             const int base = int(6 * k);
-            if (sent_render_[k] != s.h(1)) {
-                bool all = true;
-                for (int t = 0; t < 5; ++t) all = all && room(ports, base + t);
-                if (all) {
-                    for (std::size_t t = 0; t < matlib_tables; ++t)
-                        publish_record(ports, base + int(t), s.table(t), s.render_records() * s.stride(t) * 4);
-                    publish_record(ports, base + 4, s.catalogue(), std::size_t(s.h(10)));
-                    sent_render_[k] = s.h(1);
-                }
+            // Each cable advances only on its own successful write. A full
+            // catalogue cable cannot hold back the four required tables.
+            for (int t=0;t<5;++t) {
+                auto& sent=sent_render_[k][t];
+                if (sent==s.h(1) || !room(ports,base+t)) continue;
+                const bool accepted=t==4 ?
+                    publish_record(ports,base+t,s.catalogue(),std::size_t(s.h(10))) :
+                    publish_record(ports,base+t,s.table(t),s.render_records()*s.stride(t)*4);
+                if (accepted) sent=s.h(1);
+            }
+            // Only live inputs participate. A sleeping still worker must
+            // never prevent the window from receiving its first frame.
+            if (!k && !announced_ && s.h(1)>0 && std::all_of(sent_render_[k].begin(),sent_render_[k].begin()+4,
+                    [&](auto v){return v==s.h(1);})) {
+                const int pin=row_port_count()-1;
+                announced_=!ports.connected || !ports.connected(ports.host,pin) ||
+                    (room(ports,pin) && publish(ports,pin,std::uint8_t{1}));
             }
             if (sent_assign_[k] != s.h(2) && room(ports, base + 5)) {
                 std::vector<std::uint32_t> pairs;
@@ -566,8 +576,10 @@ private:
             }
         }
     }
+    bool announced_{};
     std::uint32_t rasters_ = 1;
-    std::vector<std::int64_t> sent_render_, sent_assign_;
+    std::vector<std::array<std::int64_t,5>> sent_render_;
+    std::vector<std::int64_t> sent_assign_;
 };
 
 } // namespace

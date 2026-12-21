@@ -19,15 +19,6 @@ namespace {
 constexpr int monitor_samples = hdr_monitor_width*hdr_monitor_height*3;
 constexpr std::string_view still_success = still_success_text;
 
-std::uint8_t encode_display(double linear) {
-    const double srgb = linear < .0031308 ? linear*12.92 : 1.055*std::pow(linear,1./2.4)-.055;
-    return static_cast<std::uint8_t>(std::lround(255*std::clamp(srgb,0.,1.)));
-}
-std::uint8_t display_sample(float sample, double scale) {
-    const double x = std::max(0., sample*scale);
-    return encode_display(std::clamp((x*(2.51*x+.03))/(x*(2.43*x+.59)+.14),0.,1.));
-}
-
 struct Fit { int width, height, left, top; };
 Fit fit(int source_width, int source_height) {
     const double ratio = std::min(double(hdr_monitor_width)/source_width,double(hdr_monitor_height)/source_height);
@@ -148,13 +139,13 @@ public:
 private:
     template<class Scalar, class Integer>
     double normalization(Scalar& scalar, Integer& integer) const {
-        return std::exp2(scalar("camera_ev")+scalar("trim_ev"))/(integer("manual") ? 1. : std::max(1.,scalar("peak")));
+        return hdr_display::scale(scalar("camera_ev"),scalar("trim_ev"),scalar("peak"),integer("manual")!=0);
     }
     void publish_preview(int layer, double scale) {
         if (pending_[layer]) nodus_tensor_destroy(std::exchange(pending_[layer],0));
         std::vector<std::uint8_t> pixels(monitor_samples);
         std::transform(preview_.begin(),preview_.end(),pixels.begin(),[layer,scale](float sample) {
-            return layer ? display_sample(sample,scale) : encode_display(std::clamp(sample,0.f,1.f));
+            return layer ? hdr_display::sample(sample,scale) : hdr_display::encode(std::clamp(sample,0.f,1.f));
         });
         const std::uint64_t shape[]{hdr_monitor_height,hdr_monitor_width,3};
         pending_[layer] = nodus_tensor_create(NODUS_DTYPE_U8,3,shape);
@@ -331,9 +322,11 @@ public:
         if (!port_) {
             shutdown();
             std::size_t bytes{};
-            if (cable.consume(cable.host,0,&pending_,sizeof(pending_),&bytes))
+            if (cable.consume(cable.host,0,&pending_,sizeof(pending_),&bytes)) {
                 context.succeeded = bytes == sizeof(pending_) &&
                     raw_stack_push_abstract_tensor(*context.stack.raw,{pending_});
+                if (context.succeeded) pending_=0; // the next row owns the order now
+            }
         } else {
             if (!pending_) {
                 nodus::tensors::AbstractTensorHandle handle{};

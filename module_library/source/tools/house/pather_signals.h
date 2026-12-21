@@ -1,0 +1,67 @@
+#pragma once
+#include <array>
+#include <cstdint>
+
+namespace studio::navigation {
+// Room and portal numbers are the traversal's module and edge ordinals.
+struct Position {
+    double x,y,z,height;
+    double lift_height{};
+    int lift_motion{};
+    bool keyed{},aboard{},bottom{},top{},open{},live{};
+};
+struct Query { std::uint64_t ticket; int room, entry, exit; };
+struct Answer { std::uint64_t ticket; double metres; }; // negative if unreachable
+// A decision selects an adjacent authored portal from the observed room.
+// The result is a byte tensor: header followed by count XYZ triples of
+// float64 foot positions. A caller executes the route through Walk / Collide.
+struct JourneyRequest { std::uint64_t ticket; int room, portal; std::uint64_t source_node{}; };
+enum class JourneyAction : std::int32_t { blocked, approach_portal, approach_button };
+struct JourneyHeader {
+    std::uint64_t ticket{};
+    int room{}, portal{}, destination_room{-1};
+    JourneyAction action{JourneyAction::blocked};
+    std::uint64_t count{};
+    std::array<double,3> threshold{};
+};
+struct JourneyResult {
+    std::uint64_t ticket{};
+    std::int32_t room{}, portal{};
+    std::uint32_t status{}; // 1 reached waypoint, 0 blocked
+    JourneyAction action{};
+    // The actual eye at completion, not the requested threshold. Retained
+    // while the arrival's surrounding capture is outstanding.
+    std::array<double,3> eye{};
+    std::int32_t arrival_room{-1};
+    std::uint32_t reserved{};
+};
+struct JourneyTick {
+    std::uint64_t ticket{};
+    double seconds{}; // simulation interval represented by the recorded frame
+    std::uint32_t cancel{}, reserved{};
+};
+inline constexpr double recorded_frame_seconds=1./25.;
+struct Decision {
+    std::int32_t portal{}, destination{};
+    std::uint32_t available{};
+    char name[44]{};
+};
+struct Decisions {
+    std::int32_t room{-1}, count{};
+    char name[44]{};
+    std::array<Decision,32> exits{};
+};
+struct Destination { char name[36]{}; float metres{}; };
+struct Sign {
+    std::array<double,3> threshold{};
+    char heading[44]{};
+    std::array<Destination,3> onward{};
+};
+struct Signs {
+    int count{};
+    std::array<Sign,16> panels{};
+};
+// The PCB edge pins carry these records as 64-bit words.
+static_assert(sizeof(Query)==24 && sizeof(Answer)==16 && sizeof(Signs)==385*8);
+inline constexpr int raster_signs=42;
+} // namespace studio::navigation

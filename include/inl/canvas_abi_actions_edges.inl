@@ -635,6 +635,21 @@ extern "C" int gp_canvas_wait_for_thread_manager(GP_CanvasContext* ctx_) {
     return c->thread_mgr->wait_for_submitted_ticks() ? 1 : 0;
 }
 
+extern "C" int gp_canvas_suspend_workers(GP_CanvasContext* ctx_) {
+    auto* c = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!c || !c->thread_mgr || nodus_current_thread_runs_tables()) return 0;
+    if (!c->thread_mgr->wait_for_submitted_ticks()) return 0;
+    c->thread_mgr->stop();
+    return 1;
+}
+
+extern "C" int gp_canvas_resume_workers(GP_CanvasContext* ctx_) {
+    auto* c = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!c || !c->thread_mgr || nodus_current_thread_runs_tables()) return 0;
+    c->thread_mgr->start();
+    return 1;
+}
+
 extern "C" int64_t gp_canvas_ticks_in_flight(GP_CanvasContext* ctx_) {
     if (!ctx_) return -1;
     auto *c = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);

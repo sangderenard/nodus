@@ -1,5 +1,6 @@
 // The brake wear row (house/brake_wear.h).
 #include "brake_wear.h"
+#include "records_cabinet.h"
 
 #include <algorithm>
 #include <cmath>
@@ -29,13 +30,27 @@ double* lane_of(const ToolStackContext& context, const char* name, std::uint64_t
 class BrakeWearRow final : public ITool {
 public:
     const char* id_cstr() const noexcept override { return "brake_wear"; }
-    // Settings and state: BrakeWearSettings (magic 'BWER', version 1).
-    bool serialize(OutputArchive& out) const override { return s_.serialize(out); }
+    bool serialize(OutputArchive& out) const override {
+        auto saved = s_;
+        saved.pending.assign(records_.begin(),records_.end());
+        saved.in_stroke = in_stroke_;
+        saved.have_written = have_written_;
+        saved.tool = tool_;
+        saved.station = station_;
+        saved.peak = peak_;
+        saved.shortfall = shortfall_;
+        saved.raw = raw_;
+        saved.written = written_;
+        saved.radius = radius_;
+        saved.clock = clock_;
+        return saved.serialize(out);
+    }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};
         BrakeWearSettings s;
         std::uint64_t n{};
-        if (!house::open_settings(r, house::magic("BWER"), 1) ||
+        std::uint32_t magic{}, version{};
+        if (!r(magic)(version).ok || magic != house::magic("BWER") || version < 1 || version > 4 ||
             !r(s.pos_field)(s.tool_field)(s.fold_lane)(s.rise)(s.wear_per_stroke)(s.shortfall_deg_per_wear)(s.strokes)(n).ok ||
             n < 1 || n > 64 || s.fold_lane > 63 || !std::isfinite(s.rise) || s.rise <= 0. || !std::isfinite(s.wear_per_stroke) ||
             s.wear_per_stroke < 0. || !std::isfinite(s.shortfall_deg_per_wear) || s.shortfall_deg_per_wear < 0.)
@@ -48,11 +63,37 @@ public:
                 return false;
             s.tools.push_back(std::move(t));
         }
+        s.version = version;
+        if (version >= 2) {
+            if (!r(s.thickness)(s.nose_radius)(s.elongation)(s.elongation_spread)(s.bends).ok ||
+                !std::isfinite(s.thickness) || s.thickness < 0. || !std::isfinite(s.nose_radius) || s.nose_radius < 0. ||
+                !std::isfinite(s.elongation) || s.elongation < 0. || !std::isfinite(s.elongation_spread) ||
+                s.elongation_spread < 0. || s.elongation_spread >= 1.) return false;
+            for (const auto& bend : s.bends)
+                if (!std::isfinite(bend.x) || !std::isfinite(bend.y) || !std::isfinite(bend.radius) || bend.radius < 0.) return false;
+        }
+        if (version >= 3 && (!r(s.lot).ok || (!s.lot.empty() &&
+            (!cabinet_token(s.lot) || s.lot.size() >= sizeof(CabinetRecord::lot))))) return false;
+        if (version >= 4 && (!r(s.pending)(s.in_stroke)(s.have_written)(s.tool)(s.station)(s.peak)(s.shortfall)
+                              (s.raw)(s.written)(s.radius)(s.clock).ok ||
+            s.in_stroke > 1 || s.have_written > 1 || s.tool >= s.tools.size() || s.station > s.bends.size() ||
+            !std::isfinite(s.peak) || !std::isfinite(s.shortfall) || !std::isfinite(s.raw) ||
+            !std::isfinite(s.written) || !std::isfinite(s.radius) || !std::isfinite(s.clock))) return false;
         s_ = std::move(s);
-        in_stroke_ = false;
-        have_written_ = false;
-        peak_ = 0.;
-        records_.clear();
+        asked_ = false;
+        certified_ = false;
+        in_stroke_ = s_.in_stroke;
+        have_written_ = s_.have_written;
+        tool_ = std::size_t(s_.tool);
+        station_ = s_.station;
+        peak_ = s_.peak;
+        shortfall_ = s_.shortfall;
+        raw_ = s_.raw;
+        written_ = s_.written;
+        radius_ = s_.radius;
+        clock_ = s_.clock;
+        records_.assign(s_.pending.begin(),s_.pending.end());
+        s_.pending.clear();
         return true;
     }
     const char* name_cstr() const noexcept override { return "Brake wear"; }
@@ -60,9 +101,11 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 2; }
+    int32_t row_port_count() const override { return s_.lot.empty() ? 2 : 4; }
     ToolRowPort row_port(int32_t pin) const override {
-        if (pin == 0) return {ToolPortKind::Return, 1.f, .3f, "bend records", sizeof(BendRecord)};
+        if (pin == 0) return {ToolPortKind::Return, 1.f, .3f, "bend records", record_size()};
+        if (pin == 2) return {ToolPortKind::Return, 1.f, .7f, "stock query", sizeof(CabinetQuery)};
+        if (pin == 3) return {ToolPortKind::Argument, 0.f, .3f, "mill certificate", sizeof(CabinetAnswer)};
         return {ToolPortKind::Argument, 0.f, .7f, "clock", sizeof(ClockSample)};
     }
     void execute_stack(ToolStackContext& context) override {
@@ -71,6 +114,32 @@ public:
         if (!context.row_ports) return;
         const auto& ports = *context.row_ports;
         std::size_t used{};
+        if (!s_.lot.empty()) {
+            if (!asked_ && ports.can_publish(ports.host,2,1)) {
+                CabinetQuery q{};
+                q.ticket = 1;
+                q.kind = cabinet_stock;
+                q.by = std::uint32_t(QueryBy::lot);
+                q.limit = 1;
+                cabinet_put(q.key,s_.lot);
+                asked_ = ports.publish(ports.host,2,&q,sizeof(q)) != 0;
+            }
+            for (CabinetAnswer answer{}; ports.consume(ports.host,3,&answer,sizeof(answer),&used);) {
+                if (used != sizeof(answer) || answer.ticket != 1) continue;
+                if (answer.result != 0) {
+                    if (!certified_) context.succeeded = false;
+                    continue;
+                }
+                const auto& r = answer.record;
+                const double t = r.stock.dimensions[std::size_t(StockDimension::thickness)];
+                if (r.kind != cabinet_stock || r.family != std::uint32_t(StockFamily::metal) ||
+                    cabinet_text(r.lot) != s_.lot || !(t > 0.) || !std::isfinite(t) ||
+                    !(r.prop[2] > 0.) || !std::isfinite(r.prop[2])) { context.succeeded = false; continue; }
+                thickness_ = t;
+                elongation_ = r.prop[2] / 100.;
+                certified_ = true;
+            }
+        }
         for (ClockSample sample{}; ports.consume(ports.host, 1, &sample, sizeof(sample), &used);)
             if (used == sizeof(sample) && std::isfinite(sample.seconds)) clock_ = sample.seconds;
         if (const auto* seconds = table_doubles(context, "clock_seconds"); seconds && std::isfinite(*seconds)) clock_ = *seconds;
@@ -82,10 +151,16 @@ public:
             const double sign = (ours ? raw_ : *pos) < 0. ? -1. : 1.;
             const double fold = std::fabs(ours ? raw_ : *pos);
             raw_ = ours ? raw_ : *pos;
-            if (!in_stroke_ && fold > s_.rise) { in_stroke_ = true; peak_ = fold; shortfall_ = shortfall_rad(context); }
+            if (!in_stroke_ && fold > s_.rise) {
+                in_stroke_ = true;
+                peak_ = fold;
+                tool_ = tool_in_use(context);
+                shortfall_ = s_.shortfall_deg_per_wear * s_.tools[tool_].wear * pi / 180.;
+                contact(context, s_.tools[tool_].wear);
+            }
             else if (in_stroke_) {
                 peak_ = std::max(peak_, fold);
-                if (fold < s_.rise * .5) { stroke(context, peak_); in_stroke_ = false; peak_ = 0.; }
+                if (fold < s_.rise * .5) { stroke(peak_); in_stroke_ = false; peak_ = 0.; }
             }
             // The delivered bend is the pose: a worn tool bends the part (and shows the beam) less than commanded, by the
             // shortfall the tool carried into this stroke.
@@ -95,23 +170,53 @@ public:
                 have_written_ = true;
             } else have_written_ = false;
         }
-        while (!records_.empty() && ports.can_publish(ports.host, 0, 1) && ports.publish(ports.host, 0, &records_.front(), sizeof(BendRecord)))
+        // The axes keep moving while the certificate travels. Never issue an unverified good bend.
+        if (!s_.lot.empty() && !certified_) return;
+        while (!records_.empty() && ports.can_publish(ports.host, 0, 1)) {
+            auto record = records_.front();
+            record.thickness = certified_ ? thickness_ : s_.thickness;
+            record.elongation = certified_ ? elongation_ : s_.elongation;
+            if (record.thickness > 0.) {
+                const double strain = record.thickness / (2. * record.inside_radius + record.thickness);
+                const double low = s_.elongation * (1. - s_.elongation_spread);
+                const double high = s_.elongation * (1. + s_.elongation_spread);
+                record.crack_probability = high == low ? double(strain >= high) : std::clamp((strain-low)/(high-low),0.,1.);
+                // The mill has already sampled the heat. Do not apply its spread twice.
+                record.cracked = certified_ ? strain >= record.elongation :
+                    double(cabinet_mix(record.stroke) >> 11) / 9007199254740992.0 < record.crack_probability;
+                if (record.cracked) record.delivered_deg = 0.;
+            }
+            if (!ports.publish(ports.host, 0, &record, record_size())) break;
             records_.pop_front();
-        while (records_.size() > 256) records_.pop_front();   // a record nobody takes is not kept past a backlog
+        }
     }
 
 private:
+    std::uint32_t record_size() const {
+        return std::uint32_t(s_.version == 1 ? legacy_bend_record_size : s_.version == 2 ? v2_bend_record_size : sizeof(BendRecord));
+    }
+
+    void contact(const ToolStackContext& context, double wear) {
+        radius_ = s_.nose_radius + wear;
+        station_ = 0;
+        const auto* x = lane_of(context, s_.pos_field.c_str(), 0);
+        const auto* y = lane_of(context, s_.pos_field.c_str(), 1);
+        if (x && y && std::isfinite(*x) && std::isfinite(*y) && !s_.bends.empty()) {
+            const auto distance = [&](const BrakeBend& b) { return std::hypot(b.x - *x, b.y - *y); };
+            const auto bend = std::min_element(s_.bends.begin(), s_.bends.end(),
+                [&](const BrakeBend& a, const BrakeBend& b) { return distance(a) < distance(b); });
+            radius_ = bend->radius + wear;
+            station_ = std::uint64_t(bend - s_.bends.begin()) + 1;
+        }
+    }
+
     std::size_t tool_in_use(const ToolStackContext& context) const {
         if (const auto* chosen = lane_of(context, s_.tool_field.c_str(), 0); chosen && std::isfinite(*chosen) && *chosen >= 0.)
             return std::min<std::size_t>(std::size_t(*chosen), s_.tools.size() - 1);
         return 0;
     }
-    // The shortfall (radians) the tool in use carries into a stroke starting now.
-    double shortfall_rad(const ToolStackContext& context) const {
-        return s_.shortfall_deg_per_wear * s_.tools[tool_in_use(context)].wear * pi / 180.;
-    }
-    void stroke(const ToolStackContext& context, double peak_rad) {
-        auto& t = s_.tools[tool_in_use(context)];
+    void stroke(double peak_rad) {
+        auto& t = s_.tools[tool_];
         const double commanded = peak_rad * 180. / pi;
         // The tool as it was for this bend (a die wears under the bend it forms, and shortens the bend by what it had worn
         // before): the shortfall is of the wear the tool carried into the stroke.
@@ -125,6 +230,8 @@ private:
         std::memcpy(record.tool, t.name.data(), std::min(t.name.size(), sizeof(record.tool) - 1));
         record.wear = t.wear;
         record.commanded_deg = commanded;
+        record.station = station_;
+        record.inside_radius = radius_;
         record.delivered_deg = delivered;
         record.made = clock_;
         records_.push_back(record);
@@ -133,7 +240,10 @@ private:
     BrakeWearSettings s_;
     std::deque<BendRecord> records_;
     bool in_stroke_{}, have_written_{};
-    double peak_{}, clock_{}, shortfall_{}, raw_{}, written_{};
+    bool asked_{}, certified_{};
+    std::size_t tool_{};
+    std::uint64_t station_{};
+    double peak_{}, clock_{}, shortfall_{}, raw_{}, written_{}, radius_{}, thickness_{}, elongation_{};
 };
 } // namespace
 

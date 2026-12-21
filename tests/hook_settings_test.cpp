@@ -32,8 +32,8 @@ int table(NodusHeadlessGraph* g, const char* label) {
 }
 
 void ask(NodusHeadlessGraph* g, nodus::canvas_hook::Op op, int32_t module, int32_t a, int32_t b, const void* data,
-         size_t bytes) {
-    const auto req = nodus::canvas_hook::request(op, 7, module, -1, a, b, "", data, bytes);
+         size_t bytes, const std::string& text = "") {
+    const auto req = nodus::canvas_hook::request(op, 7, module, -1, a, b, text, data, bytes);
     const uint64_t shape[1] = {req.size()};
     const uint64_t t = nodus_tensor_create(NODUS_DTYPE_U8, 1, shape);
     CHECK(t && nodus_tensor_write(t, 0, req.data(), req.size()) == static_cast<int64_t>(req.size()));
@@ -97,6 +97,17 @@ int main() {
     CHECK(nodus_headless_get_module_exec_mode(g, target, &mode) && mode == 3);
     std::printf("%s a Free table's setting applied through the hook, and the table back in Free\n",
                 setting == nodus::kPortEmptySkip && mode == 3 ? "ok  " : "FAIL");
+
+    // A table can request a path policy while the path's worker is Free.
+    // The requested policy has its own mode, independent of the asker's mode.
+    const auto route = "\"\" " + std::to_string(c) + " 0 0 2 -2 0";
+    ask(g, nodus::canvas_hook::Op::SetPathPolicy, -1, -1, -1, nullptr, 0, route);
+    CHECK(nodus_headless_get_edge_contract(g, c, &now) && now.fifo.top_k == 0 && now.empty == 2);
+    CHECK(nodus_headless_get_module_exec_mode(g, target, &mode) && mode == 0);
+    const auto restore = "\"\" " + std::to_string(c) + " 0 0 4 -2 3";
+    ask(g, nodus::canvas_hook::Op::SetPathPolicy, -1, -1, -1, nullptr, 0, restore);
+    CHECK(nodus_headless_get_port_empty(g, target, 0, &setting, report) && setting == 4);
+    CHECK(nodus_headless_get_module_exec_mode(g, target, &mode) && mode == 3);
 
     nodus_headless_destroy(g);
     std::printf("%d failures\n", failures);

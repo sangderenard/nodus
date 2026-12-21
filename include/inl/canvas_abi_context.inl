@@ -354,6 +354,7 @@ struct GP_CanvasContextImpl {
     // owns, shared with a row port on another canvas of the tree. No canvas port, no holder relay.
     struct TreeWire { int module = -1, contact = -1, writer = 0; GP_TableContext* table = nullptr; int edge = -1; };
     std::vector<TreeWire> tree_wires;
+    uint64_t tree_wire_revision=0;
 
     bool thread_mgr_paused = true;
     int thread_mgr_delay_ms = 0;

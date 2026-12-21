@@ -1,6 +1,8 @@
 // The Phong board's chips. Machine code: compiled with STUDIO_MACHINE_ROW, so no shell header opens here.
+#include "house/video_profile.h"
 #include "nodus_shell_contract.h"
 #include "phong_board.h"
+#include "vcr_capture.h"
 #include "object_store.h"
 #include "phong_view_packet.h"
 
@@ -63,14 +65,16 @@ public:
         for (const auto h : outbox_) nodus_tensor_destroy(h);
         for (const auto h : mirror_) nodus_tensor_destroy(h);
         if (slime_frame_) nodus_tensor_destroy(slime_frame_);
+        if (pending_view_signal_) nodus_tensor_destroy(pending_view_signal_);
     }
     const char* id_cstr() const noexcept override { return phong_row_names[chip_]; }
     const char* name_cstr() const noexcept override { return phong_row_names[chip_]; }
-    // Settings: the library addresses, the graphics workers and the digit glyph table (magic 'HPHG', version 1).
+    // Settings: the library addresses, the graphics workers and the digit glyph table (magic 'HPHG', version 2).
     bool serialize(OutputArchive& out) const override {
         PhongSettings s;
         s.addresses=a_;
         s.glyphs=glyphs_;
+        s.scene_inputs=scene_inputs_;
         return s.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
@@ -78,6 +82,8 @@ public:
         if (!s.deserialize(in)) return false;
         a_=std::move(s.addresses);
         glyphs_=s.glyphs;
+        scene_inputs_=s.scene_inputs;
+        delivered_={};
         return true;
     }
     void initialize(const ToolInitContext&) override {}
@@ -85,7 +91,8 @@ public:
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
     int32_t row_port_count() const override {
-        return chip_ == 0 ? 6 : chip_ == 1 ? 2 : chip_ == 2 ? phong_mirror_pin+1 : 5;
+        return chip_ == 0 ? 6 : chip_ == 1 ? 2 : chip_ == 2 ?
+            (a_.panorama ? phong_panorama_pin+1 : phong_delivery_pin+int(scene_inputs_)) : 5;
     }
     ToolRowPort row_port(int32_t i) const override {
         if (chip_ == 0) switch (i) {
@@ -98,6 +105,14 @@ public:
         }
         if (chip_ == 1) return i == 0 ? ToolRowPort{ToolPortKind::Argument,0.f,.5f,"context",8}
                                       : ToolRowPort{ToolPortKind::Return,1.f,.5f,"linear",8};
+        if (chip_==2 && a_.panorama && i==phong_panorama_pin)
+            return {ToolPortKind::Argument,0.f,.98f,"panorama request",sizeof(PanoramaRequest)};
+        if (chip_==2 && i>=phong_delivery_pin && i<phong_delivery_pin+int(scene_inputs_)) {
+            constexpr const char* labels[]{"property delivered","mesh delivered","pbr delivered","phong delivered",
+                                            "enamel delivered","texstack delivered"};
+            const int k=i-phong_delivery_pin;
+            return {ToolPortKind::Argument,0.f,.1f+.04f*k,scene_inputs_==3 && k==2?"materials delivered":labels[k],1};
+        }
         if (chip_ == 2) switch (i) {
             case 0: return {ToolPortKind::Return,1.f,.5f,"gpu_work",8};
             case 1: return {ToolPortKind::Argument,0.f,.3f,"image 2",8};
@@ -111,10 +126,13 @@ public:
             case 9: return {ToolPortKind::Argument,0.f,.85f,"settled",sizeof(PhongSettled)};
             case 10: return {ToolPortKind::Return,1.f,.85f,"work state",sizeof(PhongWorkState)};
             case phong_objects_pin: return {ToolPortKind::Argument,0.f,.97f,"objects",8};
+            case phong_sent_pin: return {ToolPortKind::Argument,0.f,.96f,"camera sent",sizeof(CameraFrames)};
+            case phong_ready_pin: return {ToolPortKind::Argument,0.f,.98f,"camera ready",sizeof(CameraFrames)};
             case phong_mirror_pin: return {ToolPortKind::Return,1.f,.95f,"inputs mirror",8};
             default: {
                 static constexpr const char* names[phong_state_inputs]{"panel state","poses","routing","camera","lighting","scene importance"};
                 const int k = i-phong_state_pin;
+                if (k<0 || k>=phong_state_inputs) return {};
                 return {ToolPortKind::Argument,0.f,.2f+.04f*float(k),names[k],8};
             }
         }
@@ -163,26 +181,44 @@ private:
             if (trace && !port.publish(port.host,4,&trace,sizeof(trace))) nodus_tensor_destroy(trace);
         }
         // Each camera feed arrives on its own fiber: the player's on port 0, the studio head's on port 5.
+        if (pending_view_signal_) {
+            if (!port.can_publish(port.host,2,1) ||
+                !port.publish(port.host,2,&pending_view_signal_,sizeof(pending_view_signal_))) return;
+            pending_view_signal_=0;
+        }
         for (const int in : {0,5})
-        while (port.consume(port.host,in,&handle,sizeof(handle),&size)) {
+        while (port.can_publish(port.host,2,1) && port.consume(port.host,in,&handle,sizeof(handle),&size)) {
             if (size != sizeof(handle)) continue;
             const auto packet = take_f64(handle);
             if (!phong_view_valid(packet)) throw std::runtime_error("Phong scene chip rejected the Camera view");
             auto* view = columns<double>(table,"view",9);
             std::copy_n(packet.begin()+phong_view_eye,9,view);
-            *columns<std::int64_t>(table,"camera_revision") = static_cast<std::int64_t>(packet.back());
+            *columns<std::int64_t>(table,"camera_revision") = static_cast<std::int64_t>(std::abs(packet.back()));
             const auto context_signal = make_tensor(NODUS_DTYPE_F64,packet.data(),packet.size(),sizeof(double));
-            if (context_signal && !port.publish(port.host,2,&context_signal,sizeof(context_signal)))
-                nodus_tensor_destroy(context_signal);
+            if (!context_signal) throw std::runtime_error("Cannot allocate Camera view");
+            if (!port.publish(port.host,2,&context_signal,sizeof(context_signal))) {
+                pending_view_signal_=context_signal;
+                return;
+            }
         }
     }
 
     // ---- shade: the view the scene chip set up, on to the resolve chip.
     void shade(const ToolRowPortAccess& port) {
+        if (pending_view_signal_) {
+            if (!port.can_publish(port.host,1,1) ||
+                !port.publish(port.host,1,&pending_view_signal_,sizeof(pending_view_signal_))) return;
+            pending_view_signal_=0;
+        }
         std::uint64_t signal{};
         std::size_t size{};
-        while (port.can_publish(port.host,1,1) && port.consume(port.host,0,&signal,sizeof(signal),&size))
-            if (size != sizeof(signal) || !port.publish(port.host,1,&signal,sizeof(signal))) nodus_tensor_destroy(signal);
+        while (port.can_publish(port.host,1,1) && port.consume(port.host,0,&signal,sizeof(signal),&size)) {
+            if (size != sizeof(signal)) throw std::runtime_error("Invalid shade view handle");
+            if (!port.publish(port.host,1,&signal,sizeof(signal))) {
+                pending_view_signal_=signal;
+                return;
+            }
+        }
     }
 
     // ---- resolve: inputs and orders to the library on one wire, in order.
@@ -252,7 +288,7 @@ private:
             send(1,0,nullptr,0,a_.budget);
             const std::uint64_t image{};
             send(8,a_.image,&image,sizeof(image));
-            const std::array<double,4> frame{};
+            const PhongRequest frame{};
             send(8,a_.frame,frame.data(),sizeof(frame));
             for (int screen : {0,1}) write_screen(screen);
             for (std::size_t feed = 0; feed < 3; ++feed) write_view(feed,views_[feed]);
@@ -313,18 +349,31 @@ private:
         // Drawn and failed orders, and the result of every packet, from the library.
         for (PhongSettled settled{}; port.consume(port.host,9,settled.data(),sizeof(settled),&bytes);) {
             if (bytes != sizeof(settled) || settled[0] != a_.card) continue;
-            if (settled[2]) work_.finished = std::max(work_.finished,settled[2]);
+            if (settled[2]) {
+                nodus::video_profile::mark("board_ack",settled[2],settled[0]);
+                work_.finished = std::max(work_.finished,settled[2]);
+            }
             if (settled[3]) {
                 ++work_.failures;
                 work_.last_status = settled[3];
             }
         }
         // Each view arriving on the linear trace becomes the render job's view input for its feed.
-        for (std::uint64_t handle{}; port.consume(port.host,5,&handle,sizeof(handle),&bytes);) {
+        for (std::uint64_t handle{}; pending_views_.size()<16 &&
+             port.consume(port.host,5,&handle,sizeof(handle),&bytes);) {
             if (bytes != sizeof(handle)) continue;
             auto packet = take_f64(handle);
             if (!phong_view_valid(packet)) throw std::runtime_error("Phong resolve chip rejected a view");
             const auto feed = std::size_t(packet[phong_view_feed]+1.);
+            if (packet.back()<0.) {
+                const auto sequence=static_cast<std::uint64_t>(-packet.back());
+                if (feed==0 || sequence<=work_.issued || double(sequence)!=-packet.back())
+                    throw std::runtime_error("Invalid paired Camera view sequence");
+                auto& slot=pending_views_[sequence][feed];
+                if (!slot.empty()) throw std::runtime_error("Duplicate paired Camera view");
+                slot=std::move(packet);
+                continue;
+            }
             views_[feed] = std::move(packet);
             if (device_.device) write_view(feed,views_[feed]);
         }
@@ -358,7 +407,35 @@ private:
                     break;
                 }
             }
-        if (device_.device && work_.finished >= work_.generation) order(port,*columns<std::int64_t>(table,"powered") != 0);
+        // Drain both after settlements. The raster reports successful sends
+        // before settling the ticket; a no-draw ticket cannot strand a credit.
+        for (int pin:{phong_sent_pin,phong_ready_pin}) {
+            CameraFrames count{};
+            while (port.consume(port.host,pin,&count,sizeof(count),&bytes))
+                if (bytes==sizeof(count)) (pin==phong_sent_pin ? sent_ : ready_)=count;
+        }
+        if (!frame_due_) {
+            PhongRequest request{};
+            if (port.consume(port.host,3,request.data(),sizeof(request),&bytes) && bytes==sizeof(request)) {
+                frame_=request;
+                frame_due_=true;
+            }
+        }
+        // The worker can only drain its scene on a ticket. Wait for writes
+        // into its FIFOs, never for reads by that same (sleeping) worker.
+        bool scene_ready=true;
+        for (unsigned i=0;i<scene_inputs_;++i) {
+            std::uint8_t token{};
+            while (port.consume(port.host,phong_delivery_pin+i,&token,1,&bytes))
+                if (bytes==1 && token) delivered_[i]=true;
+            scene_ready &= delivered_[i];
+        }
+        if (a_.panorama && !panorama_) {
+            PanoramaRequest request{};
+            if (port.consume(port.host,phong_panorama_pin,&request,sizeof(request),&bytes) && bytes==sizeof(request))
+                panorama_=request;
+        }
+        if (scene_ready && device_.device && work_.finished >= work_.generation) order(*columns<std::int64_t>(table,"powered") != 0);
         while (!outbox_.empty() && port.can_publish(port.host,0,1) &&
                port.publish(port.host,0,&outbox_.front(),sizeof(std::uint64_t)))
             outbox_.pop_front();
@@ -372,27 +449,37 @@ private:
             port.publish(port.host,10,&work_,sizeof(work_));
         }
     }
-    // The next order, once the last is drawn: frames and images take alternate turns when both wait; a frame request
-    // drains to the newest, keeping any redraw it carried; the slime's frames come behind the player's view.
-    void order(const ToolRowPortAccess& port, bool powered) {
+    // The next order, once the last is drawn: frames and images take alternate turns when both wait.
+    // An accepted frame remains pending; retention of waiting requests belongs to its edge.
+    void order(bool powered) {
         const bool images = held_image_ && powered;
         std::uint64_t address{};
-        if (!(images && image_next_)) {
-            PhongRequest request{}, frame{};
-            std::size_t bytes{};
-            bool taken{};
-            while (port.consume(port.host,3,request.data(),sizeof(request),&bytes)) {
-                if (bytes != sizeof(request)) continue;
-                const double redraw = std::max(frame[2],request[2]);
-                frame = request;
-                frame[2] = redraw;
-                taken = true;
+        if (panorama_) {
+            send(8,a_.panorama,&*panorama_,sizeof(*panorama_));
+            address=a_.panorama;
+            panorama_.reset();
+        }
+        const auto sequence=static_cast<std::uint64_t>(frame_[4]);
+        const unsigned mask=frame_[3]<0.?static_cast<unsigned>(-frame_[3]):0;
+        auto paired=pending_views_.find(sequence);
+        bool views_ready=!mask;
+        if (mask && paired!=pending_views_.end()) {
+            views_ready=true;
+            for (int feed=0;feed<2;++feed)
+                if ((mask&(1u<<feed)) && paired->second[feed+1].empty()) views_ready=false;
+        }
+        if (!address && frame_due_ && views_ready && !(images && image_next_) && sent_[0]<=ready_[0] && sent_[1]<=ready_[1]) {
+            if (mask) {
+                for (int feed=0;feed<2;++feed) if (mask&(1u<<feed)) {
+                    views_[feed+1]=std::move(paired->second[feed+1]);
+                    write_view(feed+1,views_[feed+1]);
+                }
+                pending_views_.erase(paired);
             }
-            if (taken) {
-                send(8,a_.frame,frame.data(),4*sizeof(double));
-                work_.issued = static_cast<std::uint64_t>(frame[4]);
-                address = a_.frame;
-            }
+            send(8,a_.frame,frame_.data(),sizeof(frame_));
+            work_.issued = static_cast<std::uint64_t>(frame_[4]);
+            address = a_.frame;
+            frame_due_=false;
         }
         if (!address && slime_frame_ && slime_seen_ > slime_ordered_) {
             NodusTensorDesc desc{};
@@ -416,11 +503,12 @@ private:
         }
         if (images) image_next_ = !image_next_;
         if (!address) return;
-        const auto job = address == a_.slime ? phong_job_slime : address == a_.image ? phong_job_image : phong_job_frame;
+        const auto job = address == a_.panorama ? phong_job_panorama : address == a_.slime ? phong_job_slime : address == a_.image ? phong_job_image : phong_job_frame;
         const std::array<std::uint64_t,7> ticket{a_.card,address,1,++work_.generation,0,device_.device,
                                                  device_.program+job};
         const auto h = make_tensor(NODUS_DTYPE_U64,ticket.data(),ticket.size(),sizeof(std::uint64_t));
         if (!h) throw std::runtime_error("Cannot make a Phong work order");
+        nodus::video_profile::mark("board_order",ticket[3],ticket[0]);
         outbox_.push_back(h);
     }
 
@@ -549,7 +637,15 @@ private:
     PhongDevice device_{};
     PhongWorkState work_{};
     std::array<std::vector<double>,3> views_;
+    std::map<std::uint64_t,std::array<std::vector<double>,3>> pending_views_;
+    std::uint64_t pending_view_signal_{};
     std::map<std::uint64_t,std::size_t> held_;   // the size of each state this board last wrote, by library address
+    std::uint32_t scene_inputs_{};
+    std::array<bool,6> delivered_{};
+    CameraFrames sent_{},ready_{};
+    PhongRequest frame_{};
+    bool frame_due_{};
+    std::optional<PanoramaRequest> panorama_;
     std::deque<std::uint64_t> outbox_, mirror_;
     std::array<std::vector<std::uint8_t>,phong_state_inputs> states_;
     std::map<std::uint32_t,std::vector<std::uint8_t>> objects_;

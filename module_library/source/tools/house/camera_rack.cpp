@@ -1,6 +1,7 @@
 // The camera rack's boards. Machine code: compiled with STUDIO_MACHINE_ROW.
 #include "camera_rack.h"
 #include "row_settings.h"
+#include "pose_change.h"
 #include "nodus_shell_contract.h"
 #include "phong_view_packet.h"
 
@@ -9,6 +10,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <limits>
 #include <numbers>
@@ -41,6 +44,14 @@ constexpr double clear_override_packet = -9.;
 constexpr double light_influence_threshold = 1e-5;
 constexpr std::size_t light_view_header = 10;
 constexpr std::size_t camera_controls = 5;   // lens, focus, iris, back, finder
+constexpr int live_view_flag = 16;          // interactive feeds can carry sparse light indices
+constexpr int posed_view_flag = 8;           // the pose fiber also carries the rendered matrices for this request
+constexpr int studio_view_flag = 4;          // the studio video feed never controls the walker's geometry override
+
+bool video_profile() {
+    static const bool enabled=[] { const auto* v=std::getenv("NODUS_VIDEO_PROFILE"); return v && *v && *v!='0'; }();
+    return enabled;
+}
 
 struct Tensor {
     uint64_t id{};
@@ -166,9 +177,78 @@ std::vector<double> shadow_masks(std::span<const double> bounds, std::span<const
     return reply;
 }
 
+struct Solid {
+    std::size_t source;
+    Vec center;
+    std::array<Vec,3> axes;
+};
+
+// Prove the surface from the same interleaved float vertices the worker draws. Each
+// face must have two triangles sharing a diagonal. A frame, an opening, or even
+// two overlapping triangles with the right outer bounds do not pass.
+std::optional<Solid> solid_box(std::span<const float> mesh,std::span<const double> layout,std::size_t source) {
+    if (layout[1]!=36 || layout[3]!=0 || !(layout[0]>=0 && layout[0]<=mesh.size()/6)) return {};
+    const auto first=std::size_t(layout[0]);
+    if (first+36>mesh.size()/6) return {};
+    Vec lo{},hi{};
+    for (int i=0;i<36;++i) for (int a=0;a<3;++a) {
+        const double x=mesh[6*(first+i)+a];
+        if (!std::isfinite(x)) return {};
+        if (!i || x<lo[a]) lo[a]=x;
+        if (!i || x>hi[a]) hi[a]=x;
+    }
+    for (int a=0;a<3;++a) if (hi[a]<=lo[a]) return {};
+    int triangles[6]{}, missing[6]{};
+    for (int t=0;t<12;++t) {
+        int corners[3]{};
+        for (int k=0;k<3;++k) for (int a=0;a<3;++a) {
+            const double v=mesh[6*(first+t*3+k)+a];
+            if (v==hi[a]) corners[k]|=1<<a;
+            else if (v!=lo[a]) return {};
+        }
+        const auto [a,b,c]=corners;
+        if (a==b || b==c || a==c) return {};
+        const int varying=(a^b)|(a^c);
+        const int fixed=7^varying;
+        if (fixed!=1 && fixed!=2 && fixed!=4) return {};
+        const int side=2*(fixed==1?0:fixed==2?1:2)+bool(a&fixed);
+        const int absent=a^b^c;
+        if (++triangles[side]>2 || (triangles[side]==2 && (missing[side]^absent)!=varying)) return {};
+        missing[side]=absent;
+    }
+    Solid box{source,{layout[6],layout[7],layout[8]},{}};
+    for (int a=0;a<3;++a) {
+        const Vec axis{layout[9+3*a],layout[10+3*a],layout[11+3*a]};
+        box.center=box.center+axis*((lo[a]+hi[a])*.5);
+        box.axes[a]=axis*((hi[a]-lo[a])*.5);
+    }
+    if (!(dot(cross(box.axes[0],box.axes[1]),box.axes[2])>0.)) return {};
+    return box;
+}
+
+Vec transformed(const RackMat& m,const Vec& v,double w) {
+    Vec out{};
+    for (int a=0;a<3;++a) out[a]=m[a]*v[0]+m[a+4]*v[1]+m[a+8]*v[2]+m[a+12]*w;
+    return out;
+}
+
+// The maximum absolute row sum of A^T A bounds the squared stretch, including
+// nonuniformly scaled terrain. A rigid hinge leaves the radius unchanged.
+double radius_scale(const RackMat& m) {
+    const Vec cols[]{{m[0],m[1],m[2]},{m[4],m[5],m[6]},{m[8],m[9],m[10]}};
+    double bound=0.;
+    for (const auto& a : cols) {
+        double row=0.;
+        for (const auto& b : cols) row+=std::abs(dot(a,b));
+        bound=std::max(bound,row);
+    }
+    return std::sqrt(bound);
+}
+
 std::vector<std::size_t> occluded_instances(std::span<const double> bounds, std::span<const double> boxes,
                                            const std::vector<double>& pose, std::span<const double> visible,
-                                           const std::map<int,Vec>& translations) {
+                                           const std::map<int,Vec>& translations,
+                                           std::span<const double> lens, double& covered_depth) {
     struct Face {
         Vec outward;
         double depth;
@@ -178,12 +258,19 @@ std::vector<std::size_t> occluded_instances(std::span<const double> bounds, std:
     constexpr double margin = .001;
     const Vec eye{pose[0],pose[1],pose[2]}, forward{pose[3],pose[4],pose[5]};
     std::vector<Face> faces;
+    // A closed view can be covered by several faces together. Intersect each
+    // face cone with the top and bottom rays of the viewport. Convexity proves
+    // every ray between them, without sampling across a narrow gap.
+    struct Strip { double left,right,depth; };
+    std::vector<Strip> strips;
+    const auto right=unit(cross(forward,{0.,1.,0.})),up=cross(right,forward);
+    const double ty=std::tan(lens[0]*std::numbers::pi/360.),tx=ty*lens[1];
     for (std::size_t offset=0; offset<boxes.size(); offset+=box_values) {
         const auto box = boxes.subspan(offset,box_values);
         const auto center = Vec{box[0],box[1],box[2]}-eye;
         const Vec axes[]{{box[3],box[4],box[5]}, {box[6],box[7],box[8]}, {box[9],box[10],box[11]}};
         for (int axis=0; axis<3; ++axis) for (double sign : {-1.,1.}) {
-            const auto normal = unit(axes[axis]*sign);
+            const auto normal = unit(cross(axes[(axis+1)%3],axes[(axis+2)%3])*sign);
             const auto face = center+axes[axis]*sign;
             const auto depth = -dot(normal,face);
             if (depth <= margin) continue;
@@ -200,7 +287,34 @@ std::vector<std::size_t> occluded_instances(std::span<const double> bounds, std:
                 planes.sides[edge] = dot(side,face) < 0 ? side*-1. : side;
             }
             faces.push_back(planes);
+            double zmin=far_plane,zmax=0.;
+            for (const auto& corner : corners) {
+                zmin=std::min(zmin,dot(corner,forward));
+                zmax=std::max(zmax,dot(corner,forward));
+            }
+            Strip span{-tx,tx,zmax};
+            for (const auto& side : planes.sides) {
+                const double slope=dot(side,right);
+                const double limit=margin/zmin+ty*std::abs(dot(side,up))-dot(side,forward);
+                if (slope>0.) span.left=std::max(span.left,limit/slope);
+                else if (slope<0.) span.right=std::min(span.right,limit/slope);
+                else if (limit>0.) { span.left=span.right; break; }
+            }
+            if (span.left<span.right) strips.push_back(span);
         }
+    }
+    std::sort(strips.begin(),strips.end(),[](auto a,auto b){return a.depth<b.depth;});
+    covered_depth=std::numeric_limits<double>::infinity();
+    double edge=-tx;
+    for (std::size_t n=0;n<strips.size();++n) {
+        if (strips[n].left>edge || strips[n].right<=edge) continue;
+        // A newly bridged gap can connect previously disjoint, nearer strips.
+        double previous;
+        do {
+            previous=edge;
+            for (std::size_t k=0;k<=n;++k) if (strips[k].left<=edge) edge=std::max(edge,strips[k].right);
+        } while (edge>previous);
+        if (edge>=tx) { covered_depth=strips[n].depth; break; }
     }
     std::vector<std::size_t> hidden;
     for (std::size_t i=0; i<visible.size(); ++i) {
@@ -208,7 +322,7 @@ std::vector<std::size_t> occluded_instances(std::span<const double> bounds, std:
         if (!visible[i] || instance[4] > 0.) continue;
         const auto center = instance_center(instance,translations)-eye;
         const auto radius = instance[3]+margin;
-        if (std::any_of(faces.begin(),faces.end(),[&](const Face& face) {
+        if (dot(center,forward)-radius>covered_depth || std::any_of(faces.begin(),faces.end(),[&](const Face& face) {
             return dot(face.outward,center) <= -face.depth-radius &&
                    std::all_of(face.sides.begin(),face.sides.end(),
                                [&](const Vec& side) { return dot(side,center) >= radius; });
@@ -243,6 +357,7 @@ const char* board_pin_name(int kind, int32_t pin) {
         case 21: return "light_influence_mask";
         case 22: return "geometry_group_names";
         case 23: return "phong_studio";
+        case 24: return "inventory_poses";
         default: return nullptr;
         }
     case 3: switch (pin) {
@@ -362,7 +477,8 @@ private:
         std::uint64_t instances{};
         std::vector<double> bounds, layout;
         if (!r(instances)(bounds)(layout).ok || instances > bounds.size()/5 ||
-            (!layout.empty() && layout.size() != instances*18+1)) return false;
+            (!layout.empty() && (layout.back()==emissive_layout_packet ? layout.size()<instances*19+2 :
+                                layout.size() != instances*(layout.back()==indexed_layout_packet ? 19 : 18)+1))) return false;
         instances_ = std::size_t(instances);
         bounds_ = std::move(bounds);
         layout_ = std::move(layout);
@@ -440,7 +556,7 @@ class Camera final : public Board {
 public:
     // Settings: its CameraRackSetup (instance count, group members and defaults, optics shape and profiles, head
     // placements, the sampled-visibility and Phong flags).
-    Camera() : Board(2,24) { apply(); }
+    Camera() : Board(2,25) { apply(); }
 private:
     house::Writer& save(house::Writer& w) const override {
         return s_.write(w);
@@ -469,7 +585,8 @@ private:
         s.group_defaults.assign(defaults.begin(),defaults.end());
         s.sampled_visibility = sampled != 0;
         s.has_phong = phong != 0;
-        s.video_feeds = feeds != 0;
+        s.video_feeds = (feeds & 1) != 0;
+        s.ordered_video = (feeds & 2) != 0;
         s_ = std::move(s);
         names_sent_ = false;
         apply();
@@ -485,6 +602,7 @@ private:
         seated_.fill(true);
         selected_.reset();
         head_pose_.clear();
+        feeds_={};
         overrides_.assign(s_.group_defaults.size(),-1);
         head_poses_.assign(s_.heads.size(),{});
         head_detents_.assign(s_.heads.size(),{});
@@ -502,10 +620,34 @@ private:
         std::vector<CameraExposure> issued;
         bool scheduled{}, sent{};
     };
+    struct FeedPlan {
+        CameraPlan plan;
+        std::vector<double> pose, view;
+        std::array<double,9> submitted_camera{}, accepted_camera{};
+        std::uint64_t submitted{}, accepted{}, pose_revision{};
+        bool sampled{}, dirty{true}, active{};
+    };
+
+    FeedPlan& primary() { return feeds_[buffered_?1:0]; }
+    void invalidate_plans() {
+        for (auto& feed : feeds_) feed=FeedPlan{};
+        inflight_.reset();
+        pose_source_.clear();
+        rendered_poses_source_.clear();
+        view_source_.clear();
+        last_rendered_poses_.clear();
+        if (!s_.ordered_video || !frame_due_) {
+            phong_views_.clear();
+            frame_due_=false;
+        }
+        planned_views_.clear();
+        redraw_pending_=true;
+        minimum_plan_=request_+1;
+    }
     static constexpr std::size_t shot_orders = 4;
 
     bool is_input(int32_t pin) const override {
-        return pin == 1 || pin == 2 || pin == 4 || pin == 7 || pin == 8 || pin == 10 || pin == 11 || pin == 13;
+        return pin == 1 || pin == 2 || pin == 4 || pin == 7 || pin == 8 || pin == 10 || pin == 11 || pin == 13 || pin == 24;
     }
     int32_t pin_bytes(int32_t pin) const override {
         return pin == 10 ? int32_t(sizeof(NodusShellDisplayInfo)) : pin == 18 ? int32_t(sizeof(FrameOrder)) : 8;
@@ -540,6 +682,7 @@ private:
         ++group_revision_;
         group_source_ = group_mask_;
         group_source_.insert(group_source_.end(),{double(group_revision_),group_packet});
+        invalidate_plans();
     }
 
     void order(const std::vector<double>& o) {
@@ -549,18 +692,19 @@ private:
         };
         switch (int(arg(0))) {
         case camera_order::lens: lens_fov_ = arg(1); lamps_ = std::size_t(arg(2)); break;
-        case camera_order::buffered: buffered_ = arg(1) != 0.; break;
-        case camera_order::guidance: guidance_ = arg(1) != 0.; last_view_.clear(); break;
-        case camera_order::occlusion: occlusion_ = arg(1) != 0.; last_view_.clear(); break;
+        case camera_order::buffered: buffered_ = arg(1) != 0.; invalidate_plans(); break;
+        case camera_order::guidance: guidance_ = arg(1) != 0.; invalidate_plans(); break;
+        case camera_order::occlusion: occlusion_ = arg(1) != 0.; invalidate_plans(); break;
         case camera_order::detail: {
             const int steps = int(arg(1));
             detail_ = steps ? steps > 0 : !detail_;
-            last_view_.clear();
+            invalidate_plans();
             break;
         }
         case camera_order::sampled: {
             const int steps = int(arg(1));
             if (s_.sampled_visibility) sampled_on_ = steps ? steps > 0 : !sampled_on_;
+            invalidate_plans();
             break;
         }
         case camera_order::group: {
@@ -578,20 +722,21 @@ private:
             selected_ = index;
             head_pose_ = head_poses_[index];
             detents_[4] = 1;
-            last_view_.clear();
+            invalidate_plans();
             break;
         }
         case camera_order::detent: adjust(std::size_t(arg(1)),int(arg(2))); break;
         case camera_order::invalidate:
             // A discontinuous placement is a different view. Never reuse the mask of
             // the room we left, even if its reply arrives after the teleport.
-            last_view_.clear();
-            minimum_plan_ = request_+1;
+            invalidate_plans();
             clear_override_ = true;
             break;
         case camera_order::translate: {
             const auto pose = int(arg(1));
             current_geometry_[pose] = pending_geometry_[pose] = Vec{arg(2),arg(3),arg(4)};
+            for (auto& feed : feeds_) feed.dirty=true;
+            redraw_pending_=true;
             break;
         }
         case camera_order::seat: {
@@ -616,8 +761,7 @@ private:
             if (link == rack_link::camera_view || link == rack_link::camera_plan) light_request_.clear();
             if (link == rack_link::camera_plan || link == rack_link::camera_groups || link == rack_link::geometry_bounds ||
                 link == rack_link::geometry_pose || link == rack_link::camera_view || link == rack_link::walk_override) {
-                last_view_.clear();
-                minimum_plan_ = request_+1;
+                invalidate_plans();
             }
             break;
         }
@@ -660,7 +804,7 @@ private:
             selected_.reset();
             head_pose_.clear();
         }
-        last_view_.clear();
+        invalidate_plans();
     }
 
     std::optional<CameraStill> video_camera(const Vec& eye, const Vec& heading, double fov, double aspect, int feed) {
@@ -668,72 +812,102 @@ private:
         if (o) fov = o->field(aspect);
         if (!feed) return CameraStill{eye,heading,fov,o};
         if (s_.heads.empty()) return {};
-        const auto& pose = s_.heads.at(selected_.value_or(0));
+        const auto index=selected_.value_or(0);
+        const auto& live=head_poses_.at(index);
+        if (live.size()==7) return CameraStill{{live[0],live[1],live[2]},{live[3],live[4],live[5]},fov,o};
+        const auto& pose = s_.heads.at(index);
         return CameraStill{{pose[0],pose[1],pose[2]},{pose[3],pose[4],pose[5]},fov,o};
     }
 
     // One view of the camera: what it asks the filter for, and the plan it holds until the filter answers.
-    const CameraPlan& plan_view(const Vec& walk_eye, const Vec& walk_heading, double fov, double aspect,
+    const CameraPlan& plan_view(int feed, const Vec& walk_eye, const Vec& walk_heading, double fov, double aspect,
                                 double exposure, std::size_t lights, std::span<const RackMat> poses, int width,
                                 int height, const CameraStill* still, const ToolTableObject* object) {
+        auto& state=feeds_[std::size_t(feed+1)];
+        auto& plan=state.plan;
+        state.active=true;
         const auto o = still ? still->optics : optics();
         if (still) fov = still->fov;
         if (o) fov = o->field(aspect);
-        const auto heading = still ? still->direction : walk_heading;
-        const auto eye = still ? still->eye : walk_eye;
         // Until the selected head's pose arrives, the view stays on the walker's eye.
         const bool mounted = !still && selected_.has_value() && head_pose_.size() == 7;
-        const std::vector<double> pose{eye[0],eye[1],eye[2],heading[0],heading[1],heading[2]};
+        // Always put the actual player's pose on the geometry/importance wire. A studio feed uses the existing
+        // mounted-view fields, together with a flag that keeps its mask off the walker override wire.
+        const std::vector<double> pose{walk_eye[0],walk_eye[1],walk_eye[2],walk_heading[0],walk_heading[1],walk_heading[2]};
         std::vector<double> view{fov,aspect,exposure,double(lights)};
         if (mounted) view.insert(view.end(),head_pose_.begin(),head_pose_.begin()+6);
+        else if (feed==1 && still) view.insert(view.end(),{still->eye[0],still->eye[1],still->eye[2],
+                                                          still->direction[0],still->direction[1],still->direction[2]});
         const bool sampled = s_.sampled_visibility && guidance_ && !poses.empty() && width>0 && height>0;
-        const bool changed_poses = sampled && !std::equal(poses.begin(),poses.end(),
-            last_rendered_poses_.begin(),last_rendered_poses_.end());
         if (sampled) view.insert(view.end(),{double(width),double(height)});
-        if (pose == last_pose_ && view == last_view_ && pending_geometry_.empty() && !changed_poses &&
-            last_group_revision_ == group_revision_) return plan_;
-        if (last_group_revision_ != group_revision_ || last_view_.empty() || last_view_.size() != view.size())
-            minimum_plan_ = request_+1;
-        last_group_revision_ = group_revision_;
-        plan_.optics = o;
-        last_pose_ = pose_source_ = pose;
-        for (const auto& [id,translation] : pending_geometry_)
+        const bool changed=state.view!=view || (feed!=1 && state.pose!=pose) ||
+                           state.pose_revision!=walker_pose_revision_;
+        state.dirty=state.dirty || changed;
+        state.pose=pose;
+        state.view=std::move(view);
+        state.sampled=sampled;
+        state.pose_revision=walker_pose_revision_;
+        plan.optics=o;
+        for (const auto& [name,value] : {std::pair{"fov",fov},{"aspect",aspect},{"exposure",exposure}})
+            if (auto* field = own_field<double>(object,name,1)) *field = value;
+        plan.eye = mounted ? Vec{head_pose_[0],head_pose_[1],head_pose_[2]} : still ? still->eye : walk_eye;
+        plan.direction = mounted ? Vec{head_pose_[3],head_pose_[4],head_pose_[5]} : still ? still->direction : walk_heading;
+        plan.fov = fov;
+        plan.aspect = aspect;
+        plan.exposure = exposure;
+        plan.high_detail = detail_ != 0;
+        if (!guidance_ || !guidance_connected()) {
+            plan.from_filter = false;
+            plan.sampled = false;
+            plan.scene_occluded = 0;
+            plan.visible = group_mask_;
+        }
+        if ((!plan.from_filter || !buffered_) && plan.linear_passes.size() != lights) {
+            plan.linear_passes.clear();
+            for (unsigned i = 0; i < lights; ++i) plan.linear_passes.push_back(i);
+        }
+        if (changed) ++rendered_revision_;
+        return plan;
+    }
+
+    // The existing view fiber keeps one packet. Keep at most one geometry request in flight until its
+    // frustum plan returns; otherwise the next feed could replace its view before the matching pose arrives.
+    void request_plan() {
+        if (inflight_ || !guidance_ || !guidance_connected()) return;
+        const auto eligible=[&](std::size_t index) { return feeds_[index].active && feeds_[index].dirty; };
+        std::size_t index=0;
+        if (buffered_) {
+            index=next_feed_;
+            if (!eligible(index)) index=3-index;
+        }
+        if (!eligible(index)) return;
+        auto& state=feeds_[index];
+        inflight_=index;
+        if (buffered_) next_feed_=3-index;
+        state.dirty=false;
+        state.submitted=++request_;
+        const auto& plan=state.plan;
+        state.submitted_camera={plan.eye[0],plan.eye[1],plan.eye[2],plan.direction[0],plan.direction[1],
+                                plan.direction[2],plan.fov,plan.aspect,plan.exposure};
+        pose_source_=state.pose;
+        requested_geometry_=pending_geometry_;
+        for (const auto& [id,translation] : requested_geometry_)
             pose_source_.insert(pose_source_.end(),{double(id),translation[0],translation[1],translation[2]});
-        pose_source_.push_back(double(++request_));
-        if (sampled) {
-            if (!rendered_poses_source_.empty()) rendered_poses_source_.resize(rendered_poses_source_.size()-2);
-            if (changed_poses) {
-                rendered_poses_source_.clear();
-                last_rendered_poses_.assign(poses.begin(),poses.end());
-                for (const auto& matrix : poses)
+        pose_source_.push_back(double(request_));
+        if (!walker_poses_.empty()) {
+            if (last_rendered_poses_!=walker_poses_) {
+                last_rendered_poses_=walker_poses_;
+                for (const auto& matrix : last_rendered_poses_)
                     rendered_poses_source_.insert(rendered_poses_source_.end(),matrix.begin(),matrix.end());
             }
             rendered_poses_source_.insert(rendered_poses_source_.end(),{double(request_),rendered_poses_packet});
         }
-        for (const auto& [name,value] : {std::pair{"fov",fov},{"aspect",aspect},{"exposure",exposure}})
-            if (auto* field = own_field<double>(object,name,1)) *field = value;
-        last_view_ = view;
-        view_source_ = view;
+        view_source_=state.view;
         view_source_.insert(view_source_.end(),{double(group_revision_),double(detail_),
-            (guidance_ ? 1. : 0.)+(occlusion_ ? 2. : 0.),double(request_)});
-        plan_.eye = mounted ? Vec{head_pose_[0],head_pose_[1],head_pose_[2]} : eye;
-        plan_.direction = mounted ? Vec{head_pose_[3],head_pose_[4],head_pose_[5]} : heading;
-        plan_.fov = fov;
-        plan_.aspect = aspect;
-        plan_.exposure = exposure;
-        plan_.high_detail = detail_ != 0;
-        if (still || !guidance_ || !guidance_connected() || filter_revision_ < minimum_plan_) {
-            plan_.from_filter = false;
-            plan_.sampled = false;
-            plan_.scene_occluded = 0;
-            plan_.visible = group_mask_;
-        }
-        if (plan_.linear_passes.size() != lights) {
-            plan_.linear_passes.clear();
-            for (unsigned i = 0; i < lights; ++i) plan_.linear_passes.push_back(i);
-        }
-        ++rendered_revision_;
-        return plan_;
+            double(1+(occlusion_?2:0)+(buffered_?live_view_flag:0)+(index==2?studio_view_flag:0)+(walker_poses_.empty()?0:posed_view_flag)),double(request_)});
+        if (video_profile()) std::fprintf(stderr,"[camera-profile] request feed=%d serial=%llu sample=%s visible=%zu/%zu\n",
+            int(index)-1,static_cast<unsigned long long>(request_),state.sampled?"sampled":"frustum",
+            std::size_t(std::ranges::count_if(plan.visible,[](double v) { return v!=0.; })),instances_);
     }
 
     void step(const ToolRowPortAccess& p, const ToolTableObject* object) override {
@@ -746,14 +920,33 @@ private:
                 display_ = {double(shown.width),double(shown.height),0.};
                 display_live_ = true;
             }
+        bool poses_changed=false;
+        for (Tensor packet; p.consume(p.host,24,&packet.id,sizeof(packet.id),&used);) {
+            NodusTensorDesc desc{};
+            if (used!=sizeof(packet.id) || !packet.id || nodus_tensor_describe(packet.id,&desc)!=NODUS_OK ||
+                desc.dtype!=NODUS_DTYPE_U8 || desc.rank!=1 || !desc.total_bytes || desc.total_bytes%sizeof(PoseChange))
+                throw std::runtime_error("Invalid inventory poses on the camera");
+            std::vector<PoseChange> changes(desc.total_bytes/sizeof(PoseChange));
+            if (nodus_tensor_read(packet.id,0,changes.data(),desc.total_bytes)!=std::int64_t(desc.total_bytes))
+                throw std::runtime_error("Incomplete inventory pose set");
+            nodus_tensor_destroy(std::exchange(packet.id,0));
+            if (changes!=inventory_poses_) { inventory_poses_=std::move(changes); poses_changed=true; }
+        }
         // The walker wire: eye, heading, then every part pose (16 values each).
         for (std::vector<double> signal; receive(p,11,signal);) {
             if (signal.size() < 6 || (signal.size()-6) % 16)
                 throw std::runtime_error("Player Camera received an invalid walker signal");
             walker_ = std::array<Vec,2>{Vec{signal[0],signal[1],signal[2]},Vec{signal[3],signal[4],signal[5]}};
-            walker_poses_.resize((signal.size()-6)/16);
-            for (std::size_t i = 0; i < walker_poses_.size(); ++i)
-                for (std::size_t k = 0; k < 16; ++k) walker_poses_[i][k] = float(signal[6+16*i+k]);
+            std::vector<RackMat> matrices((signal.size()-6)/16);
+            for (std::size_t i = 0; i < matrices.size(); ++i)
+                for (std::size_t k = 0; k < 16; ++k) matrices[i][k] = float(signal[6+16*i+k]);
+            if (matrices!=base_poses_) { base_poses_=std::move(matrices); poses_changed=true; }
+        }
+        if (poses_changed) {
+            walker_poses_=base_poses_;
+            apply_pose_changes(walker_poses_,inventory_poses_);
+            ++walker_pose_revision_;
+            redraw_pending_=true;
         }
         // Every head's pose, by its index; the selected head's is the mounted view.
         for (std::vector<double> head; receive(p,4,head);) {
@@ -762,28 +955,50 @@ private:
             if (selected_ == std::size_t(head[6])) head_pose_ = head;
             head_poses_[std::size_t(head[6])] = std::move(head);
         }
-        if (display_live_ && walker_ && lens_fov_ > 0) {
+        if (display_live_ && walker_ && lens_fov_ > 0 && !frame_due_ && phong_views_.empty()) {
             const auto [eye,heading] = *walker_;
             const auto [width,height,exposure] = display_;
             const double aspect = width/height;
             const auto poses = s_.sampled_visibility && sampled_on_ ? std::span<const RackMat>(walker_poses_)
                                                                      : std::span<const RackMat>{};
             // Every view due is planned on this turn: the walker's alone, or each video feed the camera has.
+            std::deque<std::vector<double>> prepared;
             const auto send = [&](int feed, const CameraPlan& made) {
-                frame_due_ = true;
+                if (guidance_ && guidance_connected() && !made.from_filter) return;
                 auto packet = encode_camera_view(feed,made,rendered_revision_,++phong_sequence_);
-                if (s_.has_phong) phong_views_.push_back(packet);
+                if (s_.has_phong) {
+                    if (s_.ordered_video && buffered_) prepared.push_back(packet);
+                    else phong_views_.push_back(packet);
+                }
                 planned_views_.push_back(std::move(packet));
             };
-            if (!buffered_) send(-1,plan_view(eye,heading,lens_fov_,aspect,exposure,lamps_,poses,int(width),int(height),
+            if (!buffered_) send(-1,plan_view(-1,eye,heading,lens_fov_,aspect,exposure,lamps_,poses,int(width),int(height),
                                               nullptr,object));
             else for (int feed = 0; feed < 2; ++feed) {
-                feed_views_[feed] = video_camera(eye,heading,lens_fov_,aspect,feed);
-                if (!feed_views_[feed]) continue;
-                feed_plans_[feed] = plan_view(eye,heading,lens_fov_,aspect,exposure,lamps_,poses,int(width),
-                                              int(height),&*feed_views_[feed],object);
-                send(feed,*feed_plans_[feed]);
+                const auto video=video_camera(eye,heading,lens_fov_,aspect,feed);
+                if (!video) continue;
+                send(feed,plan_view(feed,eye,heading,lens_fov_,aspect,exposure,lamps_,poses,int(width),int(height),&*video,object));
             }
+            // A frame order serves the whole window. In guided video mode do not draw until each installed feed
+            // has its own mask; each can then continue on its last good mask while a new request is in flight.
+            frame_due_=!guidance_ || !guidance_connected() || std::ranges::all_of(feeds_,[](const auto& state) {
+                return !state.active || state.plan.from_filter;
+            });
+            if (s_.ordered_video && buffered_ && s_.has_phong) {
+                if (frame_due_ && !prepared.empty()) {
+                    unsigned mask=0;
+                    for (auto& packet:prepared) {
+                        mask|=1u<<unsigned(packet[phong_view_feed]);
+                        // A negative closing sequence is a view belonging
+                        // exclusively to this frame order.
+                        packet.back()=-double(frame_sequence_+1);
+                    }
+                    phong_views_=std::move(prepared);
+                    pending_frame_={width,height,redraw_pending_?1.:0.,-double(mask),double(frame_sequence_+1)};
+                    redraw_pending_=false;
+                } else frame_due_=false;
+            }
+            request_plan();
             // A view the wire could not yet take is superseded by a newer one of the same feed.
             const auto newest = [](std::deque<std::vector<double>>& queue) {
                 for (std::size_t i = 0; i < queue.size(); ++i)
@@ -793,7 +1008,6 @@ private:
                             break;
                         }
             };
-            newest(phong_views_);
             newest(planned_views_);
         }
         // The camera's geometry poses go to the Walk / Collide pose output board, its plan floor first.
@@ -807,7 +1021,13 @@ private:
         };
         if (clear_override_ && publish(p,12,std::array{0.,walk_seated_ ? 1. : 0.,clear_override_packet}))
             clear_override_ = false;
-        if (send_pose(pose_source_)) pending_geometry_.clear();
+        if (send_pose(pose_source_)) {
+            // An edit received after this request was prepared must remain pending for the next request.
+            for (const auto& [id,translation] : requested_geometry_)
+                if (const auto at=pending_geometry_.find(id); at!=pending_geometry_.end() && at->second==translation)
+                    pending_geometry_.erase(at);
+            requested_geometry_.clear();
+        }
         if (pose_source_.empty()) send_pose(rendered_poses_source_);
         collect(p,object);
         publish_status(p);
@@ -821,16 +1041,24 @@ private:
             else ++it;
         // Every turn that planned a view orders the frame drawing it, sized for the window (pin 18, to the render
         // timing card and on to the Phong board): the camera, not the window loop, asks for frames.
-        if (frame_due_ && ports.can_publish(ports.host,18,1)) {
-            const FrameOrder order{display_[0],display_[1],1.,0.,double(++frame_sequence_)};
-            if (ports.publish(ports.host,18,order.data(),sizeof(order))) frame_due_ = false;
+        if (frame_due_ && phong_views_.empty() && ports.can_publish(ports.host,18,1)) {
+            const bool paired=s_.ordered_video && buffered_ && s_.has_phong;
+            const FrameOrder order=paired ? pending_frame_ :
+                FrameOrder{display_[0],display_[1],redraw_pending_?1.:0.,0.,double(frame_sequence_+1)};
+            if (ports.publish(ports.host,18,order.data(),sizeof(order))) {
+                ++frame_sequence_;
+                frame_due_=false;
+                if (!paired) redraw_pending_=false;
+            }
         }
         while (!planned_views_.empty() && publish(ports,15,planned_views_.front())) planned_views_.pop_front();
         if (receive(ports,8,importance_phong_) && importance_phong_.back() != phong_emissive_importance)
             throw std::runtime_error("Invalid emissive importance on Camera fiber");
         if (s_.has_phong && !importance_phong_.empty() && publish(ports,9,importance_phong_)) importance_phong_.clear();
         if (!group_source_.empty() && publish(ports,5,group_source_)) group_source_.clear();
-        if (publish_view(ports,0,view_source_,light_request_)) view_source_.clear();
+        // The view and plan fibers keep only the latest packet. Do not let a light-only
+        // request replace an outstanding geometry request or its returning plan.
+        if ((!inflight_ || !view_source_.empty()) && publish_view(ports,0,view_source_,light_request_)) view_source_.clear();
         if (!shadow_request_.empty() && publish(ports,6,shadow_request_)) shadow_request_.clear();
         // Drain the reply fiber: answers to superseded requests never hold back the current one.
         std::vector<double> masks;
@@ -856,16 +1084,20 @@ private:
             throw std::runtime_error("Blueprint backup geometry differs from the loaded scene");
         // Every posted shot order gets its whole exposure schedule on this tick, issued again when the light plan
         // it was issued for changes. The order is not a queue that releases one tile per tick.
+        const auto& plan=primary().plan;
+        std::vector<unsigned> complete;
+        if (buffered_ && !shots_.empty()) for (unsigned i=0;i<lamps_;++i) complete.push_back(i);
+        const auto& shot_passes=buffered_ ? complete : plan.linear_passes;
         for (auto& s : shots_) {
-            if (plan_.linear_passes.empty()) continue;
-            if (s.scheduled && s.passes != plan_.linear_passes) s = Shot{s.width,s.height,s.tile,s.group_size};
+            if (shot_passes.empty() || (guidance_ && guidance_connected() && !plan.from_filter)) continue;
+            if (s.scheduled && s.passes != shot_passes) s = Shot{s.width,s.height,s.tile,s.group_size};
             if (!s.scheduled) {
                 while (s.y < s.height) {
                     const int first = s.pass ? int(s.pass-1) : -1;
-                    const int remaining = int(plan_.linear_passes.size())-first;
+                    const int remaining = int(shot_passes.size())-first;
                     const int count = first < 0 ? 0 : std::min(s.group_size,remaining);
                     const CameraExposure exposure{s.x, s.y, std::min(s.tile,s.width-s.x), std::min(s.tile,s.height-s.y),
-                        first < 0 ? -1 : int(plan_.linear_passes[std::size_t(first)]),count,
+                        first < 0 ? -1 : int(shot_passes[std::size_t(first)]),count,
                         first >= 0 && count == remaining};
                     s.issued.push_back(exposure);
                     if (exposure.last) {
@@ -881,7 +1113,7 @@ private:
                                                  {"tile_y",double(s.issued.back().y)},
                                                  {"light",double(s.issued.back().light)}})
                     if (auto* field = own_field<double>(object,name,1)) *field = value;
-                s.passes = plan_.linear_passes;
+                s.passes = shot_passes;
                 s.scheduled = true;
                 s.sent = false;
             }
@@ -896,49 +1128,76 @@ private:
         }
         if (!light_reply_.empty() && publish(ports,16,light_reply_)) light_reply_.clear();
         if (!light_out_.empty() && publish(ports,21,light_out_)) light_out_.clear();
-        if (!receive(ports, 1, plan_frame_)) return;
-        if (auto light=split_light_view(plan_frame_); !light.empty()) {
-            if (light.size()<3) throw std::runtime_error("Invalid light influence response");
-            light.back() = light_reply_packet;   // the mask, its serial, then the reply's tag
-            light_out_.assign(light.begin(),light.end()-1);   // the mask and its serial: the Phong raster row's answer (pin 21)
-            light_reply_ = std::move(light);
+        while (receive(ports,1,plan_frame_)) {
+            if (auto light=split_light_view(plan_frame_); !light.empty()) {
+                if (light.size()<3) throw std::runtime_error("Invalid light influence response");
+                light.back() = light_reply_packet;   // the mask, its serial, then the reply's tag
+                light_out_.assign(light.begin(),light.end()-1);   // the mask and its serial: the Phong raster row's answer (pin 21)
+                light_reply_ = std::move(light);
+            }
+            if (!plan_frame_.empty()) accept_plan();
         }
-        if (plan_frame_.empty()) return;
+    }
+
+    void accept_plan() {
         constexpr std::size_t camera_values = 12;
         const auto first_light = instances_+camera_values;
         if (plan_frame_.size() <= first_light+1 || plan_frame_.size() > first_light+max_sources+1 ||
-            plan_frame_.back() > double(request_))
+            !std::isfinite(plan_frame_.back()) || plan_frame_.back()<1. ||
+            std::floor(plan_frame_.back())!=plan_frame_.back() || plan_frame_.back() > double(request_))
             throw std::runtime_error("Player Camera received an invalid geometry and exposure plan");
-        if (!guidance_ || !guidance_connected() || plan_frame_.back() < double(minimum_plan_) ||
-            plan_frame_.back() < double(filter_revision_)) return;
-        filter_revision_ = uint64_t(plan_frame_.back());
-        plan_.visible.assign(plan_frame_.begin(), plan_frame_.begin()+std::ptrdiff_t(instances_));
+        const auto serial=std::uint64_t(plan_frame_.back());
+        if (!guidance_ || !guidance_connected() || serial<minimum_plan_) return;
         const auto camera = plan_frame_.begin()+std::ptrdiff_t(instances_);
+        const bool sampled=camera[11]!=0.;
+        const auto found=std::ranges::find_if(feeds_,[&](const auto& state) {
+            return state.active && (state.submitted==serial || (sampled && state.accepted==serial));
+        });
+        if (found==feeds_.end()) return;
+        auto& state=*found;
+        if (serial<state.accepted || (serial==state.accepted && state.plan.sampled && !sampled)) return;
+        const auto& expected=state.submitted==serial ? state.submitted_camera : state.accepted_camera;
+        if (!std::equal(expected.begin(),expected.end(),camera)) {
+            if (inflight_==std::size_t(found-feeds_.begin()) && serial==state.submitted) {
+                state.dirty=true;
+                inflight_.reset();
+            }
+            return;
+        }
         // Late guidance changes visibility only. Never rewind a moving player's camera.
         if (camera[9] != 0. && camera[9] != 1.)
             throw std::runtime_error("Player Camera received an invalid mesh detail detent");
         if (!std::isfinite(camera[10]) || camera[10] < 0 || camera[10] > double(instances_) ||
             std::floor(camera[10]) != camera[10])
             throw std::runtime_error("Player Camera received an invalid scene cull count");
-        plan_.scene_occluded = static_cast<std::size_t>(camera[10]);
-        plan_.from_filter = true;
-        plan_.sampled = camera[11] != 0.;
+        auto& plan=state.plan;
+        plan.visible.assign(plan_frame_.begin(), plan_frame_.begin()+std::ptrdiff_t(instances_));
+        plan.scene_occluded = static_cast<std::size_t>(camera[10]);
+        plan.from_filter = true;
+        plan.sampled = sampled;
         std::vector<unsigned> passes;
         for (auto it = plan_frame_.begin()+std::ptrdiff_t(first_light); it != plan_frame_.end()-1; ++it) {
             if (!std::isfinite(*it) || *it < 0 || *it >= max_sources || std::floor(*it) != *it)
                 throw std::runtime_error("Player Camera received an invalid light index");
             passes.push_back(static_cast<unsigned>(*it));
         }
-        if (filter_revision_ == request_) plan_.linear_passes = std::move(passes);
+        if (serial==state.submitted) plan.linear_passes=std::move(passes);
+        state.accepted=serial;
+        state.accepted_camera=expected;
+        const auto index=std::size_t(found-feeds_.begin());
+        if (inflight_==index && state.submitted==serial) inflight_.reset();
+        if (video_profile()) std::fprintf(stderr,"[camera-profile] accepted feed=%d serial=%llu sample=%s visible=%zu/%zu\n",
+            int(index)-1,static_cast<unsigned long long>(serial),sampled?"sampled":"frustum",
+            std::size_t(std::ranges::count_if(plan.visible,[](double value) { return value!=0.; })),instances_);
         ++rendered_revision_;
     }
 
     void publish_status(const ToolRowPortAccess& p) {
         std::vector<double> status(camera_status::header);
         status[camera_status::request] = double(request_);
-        status[camera_status::filter_revision] = double(filter_revision_);
+        status[camera_status::filter_revision] = double(primary().accepted);
         status[camera_status::rendered_revision] = double(rendered_revision_);
-        status[camera_status::from_filter] = plan_.from_filter ? 1. : 0.;
+        status[camera_status::from_filter] = primary().plan.from_filter ? 1. : 0.;
         status[camera_status::group_revision] = double(group_revision_);
         status[camera_status::detail] = double(detail_);
         status[camera_status::sampled] = sampled_on_ ? 1. : 0.;
@@ -961,7 +1220,7 @@ private:
     std::array<bool,rack_link::count> seated_{};
     std::vector<std::int64_t> overrides_;
     std::vector<double> group_mask_, group_source_;
-    std::uint64_t group_revision_{}, last_group_revision_{};
+    std::uint64_t group_revision_{};
     std::array<std::int64_t,camera_controls> detents_{};
     std::vector<std::array<std::int64_t,4>> head_detents_;
     std::vector<std::vector<double>> head_poses_;
@@ -972,23 +1231,25 @@ private:
     bool buffered_{}, guidance_ = true, occlusion_ = true, sampled_on_{}, walk_seated_ = true, clear_override_{};
     std::int64_t detail_ = 1;
     CameraDisplay display_{};
-    bool display_live_{}, frame_due_{};
+    bool display_live_{}, frame_due_{}, redraw_pending_{true};
     std::uint64_t frame_sequence_{};
+    FrameOrder pending_frame_{};
     std::optional<std::array<Vec,2>> walker_;
-    std::vector<RackMat> walker_poses_, last_rendered_poses_;
-    std::array<std::optional<CameraStill>,2> feed_views_;
-    std::array<std::optional<CameraPlan>,2> feed_plans_;
-    std::uint64_t phong_sequence_{}, request_{}, minimum_plan_{}, filter_revision_{}, rendered_revision_{};
+    std::vector<RackMat> base_poses_, walker_poses_, last_rendered_poses_;
+    std::vector<PoseChange> inventory_poses_;
+    std::array<FeedPlan,3> feeds_;
+    std::optional<std::size_t> inflight_;
+    std::size_t next_feed_{1};
+    std::uint64_t phong_sequence_{}, request_{}, minimum_plan_{}, rendered_revision_{}, walker_pose_revision_{};
     std::uint64_t shadow_serial_{};
-    std::map<int,Vec> pending_geometry_, current_geometry_;
-    std::vector<double> last_pose_, last_view_, pose_source_, view_source_, rendered_poses_source_;
+    std::map<int,Vec> pending_geometry_, current_geometry_, requested_geometry_;
+    std::vector<double> pose_source_, view_source_, rendered_poses_source_;
     std::vector<double> plan_frame_, backup_, importance_phong_;
     std::deque<std::vector<double>> phong_views_, planned_views_;   // views planned, each feed's newest, for the wires
     std::vector<double> shadow_request_, shadow_reply_, light_request_, light_reply_, shadow_out_, light_out_;
     bool names_sent_{};
     std::vector<double> status_sent_;
     std::vector<Shot> shots_;
-    CameraPlan plan_;
 };
 
 class Filter final : public Board {
@@ -1093,6 +1354,8 @@ private:
             if (nodus_tensor_read(mesh.id,0,mesh_.data(),mesh_.size()*sizeof(float)) != int64_t(mesh_.size()*sizeof(float)))
                 throw std::runtime_error("Incomplete Blueprint mesh");
             nodus_tensor_destroy(std::exchange(mesh.id,0));
+            solids_dirty_ = dirty_ = true;
+            mesh_boxes_.clear();
         }
         if (receive(ports,11,room_proximity_)) rooms_dirty_ = true;
         if (rooms_dirty_ && !group_rooms_.empty()) {
@@ -1106,12 +1369,271 @@ private:
         filter(ports);
     }
 
+    const RackMat* placement_pose(std::size_t i) const {
+        if (!view_posed_ || !(int(placement_flags_[i])&rack_rigid_pose)) return nullptr;
+        const auto id=layout_[18*i+4];
+        if (!(id>0 && id<rendered_poses_.size() && id==std::floor(id))) return nullptr;
+        const auto& m=rendered_poses_[std::size_t(id)];
+        if (m[3]!=0 || m[7]!=0 || m[11]!=0 || m[15]!=1 ||
+            !std::ranges::all_of(m,[](float x){return std::isfinite(x);})) return nullptr;
+        return &m;
+    }
+
+    std::vector<double> view_boxes(const Vec& eye,std::span<const double> visible,std::span<const double> original) {
+        if (placement_flags_.empty()) return {original.begin(),original.end()};
+        if (solids_dirty_) {
+            solids_.clear();
+            if (!mesh_.empty()) for (std::size_t i=0;i<instances_;++i) {
+                if (!(int(placement_flags_[i])&rack_solid_candidate)) continue;
+                if (auto box=solid_box(mesh_,std::span(layout_).subspan(18*i,18),i)) solids_.push_back(*box);
+            }
+            // Broad faces usually terminate a light ray before small details.
+            std::sort(solids_.begin(),solids_.end(),[](const Solid& a,const Solid& b) {
+                const auto area=[](const Solid& box) {
+                    const auto& v=box.axes;
+                    const double x=dot(v[0],v[0]),y=dot(v[1],v[1]),z=dot(v[2],v[2]);
+                    return x*y+y*z+x*z;
+                };
+                return area(a)>area(b);
+            });
+            solids_dirty_=false;
+        }
+        // Spend the original face budget first on the largest apparent blockers.
+        // Dropping a blocker can only keep extra geometry. Never infer a solid from a sphere.
+        struct Candidate { double score; Solid box; };
+        std::vector<Candidate> candidates;
+        for (auto box : solids_) {
+            const auto i=box.source;
+            if (!visible[i] || !allowed_groups_[i]) continue;
+            if (layout_[18*i+4]) {
+                const auto* m=placement_pose(i);
+                if (!m) continue;
+                box.center=transformed(*m,box.center,1.);
+                for (auto& axis : box.axes) axis=transformed(*m,axis,0.);
+            }
+            const auto delta=box.center-eye;
+            const auto& a=box.axes;
+            if (!(dot(cross(a[0],a[1]),a[2])>0.)) continue;
+            double area=0.;
+            for (int k=0;k<3;++k) area+=std::abs(dot(delta,cross(a[k],a[(k+1)%3])));
+            const double d2=dot(delta,delta);
+            if (d2>0.) candidates.push_back({area/(d2*std::sqrt(d2)),box});
+        }
+        const auto count=std::min(candidates.size(),std::max<std::size_t>(1,original.size()/box_values));
+        std::partial_sort(candidates.begin(),candidates.begin()+count,candidates.end(),
+                          [](const auto& a,const auto& b){return a.score>b.score;});
+        std::vector<double> boxes;
+        boxes.reserve(count*box_values);
+        for (std::size_t i=0;i<count;++i) {
+            const auto& box=candidates[i].box;
+            boxes.insert(boxes.end(),box.center.begin(),box.center.end());
+            for (const auto& axis : box.axes) boxes.insert(boxes.end(),axis.begin(),axis.end());
+        }
+        return boxes;
+    }
+
+    // Large placements (notably whole cable runs) can wrap around the room.
+    // Cache bounds for consecutive groups of complete triangles in mesh space.
+    // A group is never clipped to fit a box. Any intersection keeps the whole draw.
+    struct MeshBox { Vec center,half; };
+    std::map<std::pair<std::size_t,std::size_t>,std::vector<MeshBox>> mesh_boxes_;
+    const std::vector<MeshBox>& mesh_boxes(std::size_t first,std::size_t count) {
+        auto [it,added]=mesh_boxes_.try_emplace({first,count});
+        auto& boxes=it->second;
+        if (!added) return boxes;
+        constexpr std::size_t block=32*3;
+        boxes.reserve((count+block-1)/block);
+        for (std::size_t start=first;start<first+count;start+=block) {
+            Vec lo{},hi{};
+            for (std::size_t v=start;v<std::min(start+block,first+count);++v) for (int k=0;k<3;++k) {
+                const double x=mesh_[6*v+k];
+                if (!std::isfinite(x)) { boxes.clear(); return boxes; }
+                if (v==start || x<lo[k]) lo[k]=x;
+                if (v==start || x>hi[k]) hi[k]=x;
+            }
+            boxes.push_back({(lo+hi)*.5,(hi-lo)*.5});
+        }
+        return boxes;
+    }
+
+    std::size_t refine_closed_view(const std::vector<double>& pose,double depth,std::span<const double> current,
+                                   std::vector<double>& visible) {
+        if (!std::isfinite(depth) || placement_flags_.empty() || mesh_.empty()) return 0;
+        const Vec eye{pose[0],pose[1],pose[2]}, f{pose[3],pose[4],pose[5]};
+        const Vec right=unit(cross(f,{0,1,0})), up=cross(right,f);
+        const double ty=std::tan(view_[0]*std::numbers::pi/360.),tx=ty*view_[1];
+        // Inward normals. Test support points including a millimetre of slack
+        // for the raster's float transforms. The last plane is the farthest
+        // corner of the solid faces that together close the viewport.
+        const std::array<Vec,6> normals{f,f*-1.,unit(f*tx+right),unit(f*tx-right),unit(f*ty+up),unit(f*ty-up)};
+        const double offset[]{-near_plane,depth,0.,0.,0.,0.};
+        std::size_t rejected=0;
+        for (std::size_t i=0;i<instances_;++i) {
+            if (!visible[i] || !allowed_groups_[i] || current[5*i+4]>0. || (int(placement_flags_[i])&rack_live_mesh)) continue;
+            const auto row=std::span(layout_).subspan(18*i,18);
+            Vec center{row[6],row[7],row[8]};
+            Vec axes[]{{row[9],row[10],row[11]},{row[12],row[13],row[14]},{row[15],row[16],row[17]}};
+            if (current[5*i+4]<0.) {
+                if (auto at=translations_.find(int(-current[5*i+4]));at!=translations_.end()) center=center+at->second;
+            } else if (row[4]!=0.) {
+                const auto* matrix=placement_pose(i);
+                if (!matrix) continue;
+                center=transformed(*matrix,center,1.);
+                for (auto& axis : axes) axis=transformed(*matrix,axis,0.);
+            }
+            struct Plane { Vec n,an; double d; };
+            std::array<Plane,6> planes;
+            for (int k=0;k<6;++k) {
+                const auto& n=normals[k];
+                const Vec local{dot(n,axes[0]),dot(n,axes[1]),dot(n,axes[2])};
+                planes[k]={local,{std::abs(local[0]),std::abs(local[1]),std::abs(local[2])},dot(n,center-eye)+offset[k]};
+            }
+            const auto intersects=[&](double first,double count) {
+                if (!(first>=0. && count>0. && first+count<=mesh_.size()/6 &&
+                      first==std::floor(first) && count==std::floor(count))) return true;
+                const auto& boxes=mesh_boxes(std::size_t(first),std::size_t(count));
+                return boxes.empty() || std::ranges::any_of(boxes,[&](const MeshBox& box) {
+                    for (const auto& plane : planes)
+                        if (dot(plane.n,box.center)+dot(plane.an,box.half)+plane.d < -.001) return false;
+                    return true;
+                });
+            };
+            if (intersects(row[0],row[1]) || (row[3]!=0. && intersects(row[2],row[3]))) continue;
+            visible[i]=0.;
+            ++rejected;
+        }
+        return rejected;
+    }
+
+    struct Emitter {
+        Vec position;
+        std::vector<std::size_t> sources;
+    };
+    std::vector<Emitter> lamps_;
+
+    void read_emitters(std::vector<double>& layout) {
+        if (layout.size()<instances_*19+2) throw std::runtime_error("Short emissive layout");
+        std::size_t at=instances_*19;
+        const auto end=layout.size()-2;
+        const auto index=[](double x,std::size_t limit) {
+            if (!(x>=0 && x<=double(limit) && x==std::floor(x))) throw std::runtime_error("Invalid emissive layout index");
+            return std::size_t(x);
+        };
+        const auto count=index(layout[end],max_sources);
+        for (std::size_t n=0;n<count;++n) {
+            if (end-at<4) throw std::runtime_error("Short emitter record");
+            Emitter e{{layout[at],layout[at+1],layout[at+2]},{}};
+            at+=3;
+            const auto size=index(layout[at++],instances_);
+            if (end-at<size) throw std::runtime_error("Short emitter membership");
+            for (std::size_t j=0;j<size;++j) e.sources.push_back(index(layout[at++],instances_-1));
+            lamps_.push_back(std::move(e));
+        }
+        if (at!=end) throw std::runtime_error("Trailing emitter data");
+        layout.resize(instances_*19+1);
+        layout.back()=indexed_layout_packet;
+    }
+
+    // The same finite slab test as the walker's interaction ray. Reciprocal
+    // axes also cover rotated, scaled and sheared solid placements.
+    struct Blocker {
+        Vec center;
+        std::array<Vec,3> reciprocal;
+        bool visible;
+        bool hit(Vec origin,Vec ray,double& reach) const {
+            const Vec from=origin-center;
+            double enter=0.,leave=reach;
+            for (const auto& axis:reciprocal) {
+                const double speed=dot(ray,axis), offset=dot(from,axis);
+                if (std::abs(speed)<1.e-12) {
+                    if (std::abs(offset)>1.) return false;
+                } else {
+                    const double a=(-1.-offset)/speed,b=(1.-offset)/speed;
+                    enter=std::max(enter,std::min(a,b));
+                    leave=std::min(leave,std::max(a,b));
+                    if (leave<=enter) return false;
+                }
+            }
+            reach=enter;
+            return true;
+        }
+    };
+    std::vector<Blocker> blockers_;
+    void live_passes(const std::vector<double>& pose,std::vector<double>& data) {
+        const auto count=std::size_t(view_[3]);
+        const auto all=[&]{ for (std::size_t i=0;i<count;++i) data.push_back(double(i)); };
+        if (!live_view_ || !view_occlusion_ || lamps_.empty() || count<=lamps_.size() || count-lamps_.size()>2) {
+            all();
+            return;
+        }
+        // Keep off-camera occluders: a wall outside the cone may be between
+        // a hidden lamp and a surface the player can see.
+        blockers_.clear();
+        for (auto box:solids_) {
+            if (!allowed_groups_[box.source]) continue;
+            if (layout_[18*box.source+4]) {
+                const auto* m=placement_pose(box.source);
+                if (!m) continue;
+                box.center=transformed(*m,box.center,1.);
+                for (auto& axis:box.axes) axis=transformed(*m,axis,0.);
+            }
+            const auto& a=box.axes;
+            const auto normal=cross(a[1],a[2]);
+            const double volume=dot(normal,a[0]);
+            if (!(volume>0.)) continue;
+            const double inv=1./volume;
+            blockers_.push_back({box.center,{normal*inv,cross(a[2],a[0])*inv,cross(a[0],a[1])*inv},data[box.source]!=0.});
+        }
+        const Vec eye{pose[0],pose[1],pose[2]},forward{pose[3],pose[4],pose[5]};
+        const auto right=unit(cross(forward,{0.,1.,0.})),up=cross(right,forward);
+        const double ty=std::tan(view_[0]*std::numbers::pi/360.),tx=ty*view_[1];
+        // Take first hits across the actual view. Stop a fraction of a millimetre
+        // short on the eye side so the receiving face can't self-occlude.
+        std::vector<Vec> samples;
+        for (int y=-1;y<=1;++y) for (int x=-2;x<=2;++x) {
+            const Vec ray=forward+right*(x*.475*tx)+up*(y*.9*ty);
+            double depth=std::numeric_limits<double>::infinity();
+            for (const auto& b:blockers_) if (b.visible) b.hit(eye,ray,depth);
+            if (std::isfinite(depth) && depth>near_plane) samples.push_back(eye+ray*(depth-.0001));
+        }
+        const auto reaches=[&](Vec light) {
+            for (const auto& point:samples) {
+                double far=1.;
+                const Vec ray=light-point;
+                if (std::ranges::none_of(blockers_,[&](const Blocker& b){return b.hit(point,ray,far);})) return true;
+            }
+            return false;
+        };
+        const std::size_t fixed=count-lamps_.size();
+        for (std::size_t i=0;i<fixed;++i) data.push_back(double(i));
+        std::size_t seen=0,spill=0,unknown=0;
+        for (std::size_t i=0;i<lamps_.size();++i) {
+            const auto& lamp=lamps_[i];
+            if (lamp.sources.empty()) ++unknown; // no membership evidence in this package
+            else if (std::ranges::any_of(lamp.sources,[&](auto j){return data[j] && allowed_groups_[j];})) ++seen;
+            else if (std::ranges::any_of(lamp.sources,[&](auto j){return allowed_groups_[j]!=0.;}) &&
+                     reaches(lamp.position)) ++spill;
+            else continue;
+            data.push_back(double(i+fixed));
+        }
+        if (video_profile()) std::fprintf(stderr,"[emitter profile] studio=%d sources=%zu visible=%zu spill=%zu unknown=%zu receivers=%zu blockers=%zu\n",
+            int(view_studio_),lamps_.size(),seen,spill,unknown,samples.size(),blockers_.size());
+    }
+
     void filter(const ToolRowPortAccess& ports) {
         std::vector<double> incoming;
         bool geometry = false, movement = false;
         if (receive(ports,0,incoming)) {
-            if (incoming.back() == layout_packet) {
-                incoming.pop_back();
+            if (incoming.back()==layout_packet || incoming.back()==indexed_layout_packet || incoming.back()==emissive_layout_packet) {
+                lamps_.clear();
+                if (incoming.back()==emissive_layout_packet) read_emitters(incoming);
+                placement_flags_.clear();
+                if (incoming.back()==indexed_layout_packet) {
+                    if (incoming.size()!=instances_*19+1) throw std::runtime_error("Invalid Blueprint placement flags");
+                    placement_flags_.assign(incoming.begin()+instances_*18,incoming.end()-1);
+                    incoming.resize(instances_*18);
+                } else incoming.pop_back();
+                solids_dirty_ = dirty_ = true;
                 if (incoming.size() != instances_*18) throw std::runtime_error("Invalid Blueprint mesh layout");
                 layout_ = std::move(incoming);
             } else {
@@ -1119,10 +1641,11 @@ private:
                 geometry = true;
             }
         }
-        if (receive(ports,1,incoming)) {
+        while (receive(ports,1,incoming)) {
             if (incoming.back() == rendered_poses_packet) {
                 if (incoming.size() < 2 || (incoming.size()-2)%16)
                     throw std::runtime_error("Invalid rendered poses on the Geometry Filter fiber");
+                dirty_ = true;
                 rendered_poses_revision_ = std::uint64_t(incoming[incoming.size()-2]);
                 if (incoming.size() > 2) {
                     rendered_poses_.resize((incoming.size()-2)/16);
@@ -1166,6 +1689,9 @@ private:
                 const int flags = int(incoming[incoming.size()-2]);
                 view_guidance_ = flags & 1;
                 view_occlusion_ = flags & 2;
+                view_studio_ = flags & studio_view_flag;
+                view_posed_ = flags & posed_view_flag;
+                live_view_ = flags & live_view_flag;
                 incoming.resize(incoming.size()-4);
                 incoming.push_back(revision);
                 view_ = std::move(incoming);
@@ -1221,33 +1747,61 @@ private:
             (!mounted && !sampled && view_.size() != 5) || view_[3] < 1 || view_[3] > max_sources)
             throw std::runtime_error("Geometry Filter inputs disagree with the installed camera and map");
         if (pose_.back() != view_.back() || filter_groups_ != view_groups_ ||
-            (sampled && (layout_.empty() || rendered_poses_revision_ != std::uint64_t(view_.back())))) {
+            (!chip_folder_.empty() && layout_.empty()) ||
+            (!placement_flags_.empty() && mesh_.empty() && ports.connected && ports.connected(ports.host,13)) ||
+            (sampled && layout_.empty()) ||
+            ((sampled || view_posed_) && rendered_poses_revision_ != std::uint64_t(view_.back()))) {
             if (!light_reply_.empty()) publish_view(ports,3,{},light_reply_);
             return;
         }
         const auto active_pose = mounted ? std::vector<double>(view_.begin()+4,view_.begin()+10) : pose_;
         const auto instance_bounds = std::span(bounds_).first(instance_values);
-        auto data = visible_instances(instance_bounds,active_pose,view_,translations_);
-        const auto hidden = view_occlusion_
-            ? occluded_instances(instance_bounds,std::span(bounds_).subspan(instance_values),active_pose,data,translations_)
-            : std::vector<std::size_t>{};
-        for (const auto index : hidden) data[index] = 0.;
+        std::vector<double> posed;
+        std::size_t resolved=0;
+        if (view_posed_ && !placement_flags_.empty()) {
+            posed.assign(instance_bounds.begin(),instance_bounds.end());
+            for (std::size_t i=0;i<instances_;++i) {
+                if (posed[5*i+4]<=0.) continue;
+                if (const auto* m=placement_pose(i)) {
+                    const auto center=transformed(*m,{posed[5*i],posed[5*i+1],posed[5*i+2]},1.);
+                    std::copy(center.begin(),center.end(),posed.begin()+5*i);
+                    posed[5*i+3]*=radius_scale(*m);
+                    posed[5*i+4]=0.;
+                    ++resolved;
+                }
+            }
+        }
+        const std::span<const double> current=posed.empty()?std::span<const double>(instance_bounds):std::span<const double>(posed);
+        auto data=visible_instances(current,active_pose,view_,translations_);
+        const Vec eye{active_pose[0],active_pose[1],active_pose[2]};
+        const auto boxes=view_occlusion_ ? view_boxes(eye,data,std::span(bounds_).subspan(instance_values)) : std::vector<double>{};
+        double covered_depth{};
+        const auto hidden=occluded_instances(current,boxes,active_pose,data,translations_,view_,covered_depth);
+        auto walk_data=data;
+        for (const auto index : hidden) data[index]=0.;
+        const auto refined=refine_closed_view(active_pose,covered_depth,current,data);
+        if (video_profile()) std::fprintf(stderr,
+            "[filter profile] studio=%d eye=%.3f,%.3f,%.3f forward=%.3f,%.3f,%.3f posed=%zu solids=%zu blockers=%zu frustum=%zu hidden=%zu refined=%zu covered_depth=%.3f\n",
+            int(view_studio_),eye[0],eye[1],eye[2],active_pose[3],active_pose[4],active_pose[5],resolved,solids_.size(),
+            boxes.size()/box_values,std::size_t(std::ranges::count(walk_data,1.)),hidden.size(),refined,covered_depth);
         data.insert(data.end(),active_pose.begin(),active_pose.begin()+6);
         data.insert(data.end(), view_.begin(), view_.begin()+3);
         data.push_back(double(view_high_));
-        data.push_back(double(hidden.size()));
+        data.push_back(double(hidden.size()+refined));
         data.push_back(0.);
-        // Each light contributes a full linear exposure. Resolve and normalize once after accumulation.
-        for (unsigned i = 0; i < unsigned(view_[3]); ++i) data.push_back(i);
+        // Visibility and the associated light passes leave together on this view's serial.
+        live_passes(active_pose,data);
         data.push_back(view_.back());
-        auto walk_data = data;
+        walk_data.insert(walk_data.end(),data.begin()+instances_,data.end());
         for (std::size_t i=0; i<instances_; ++i)
             if (!allowed_groups_[i]) data[i] = 0.;
         if (!publish_view(ports,3,data,light_reply_)) return;
         // The camera's occlusion result does not remove solids from walking.
         if (mounted) std::fill_n(walk_data.begin(),instances_,1.);
-        else for (const auto index : hidden) walk_data[index] = 1.;
-        publish(ports,4,walk_data);
+        else {
+            for (std::size_t i=0;i<instances_;++i) if (instance_bounds[5*i+4]>0.) walk_data[i]=1.;
+        }
+        if (!view_studio_) publish(ports,4,walk_data);
         dirty_ = false;
         if (sampled && !awaiting_) {
             // The frustum plan stands until the chip answers; a view that finds no chip (no stack, no folder, no mesh)
@@ -1275,7 +1829,10 @@ private:
     std::uint64_t rendered_poses_revision_{}, filter_groups_{}, view_groups_{};
     std::map<int,Vec> translations_;
     std::optional<Vec> last_importance_eye_;
-    bool dirty_{}, view_guidance_{}, view_occlusion_{}, view_high_{};
+    bool live_view_{}, view_posed_{}, solids_dirty_ = true;
+    std::vector<double> placement_flags_;
+    std::vector<Solid> solids_;
+    bool dirty_{}, view_guidance_{}, view_occlusion_{}, view_high_{}, view_studio_{};
 };
 
 // The two rows around the emissive sphere chip share its table: the input row writes a batch into the chip's

@@ -6081,6 +6081,29 @@ extern "C" int gp_canvas_get_module_row_count(GP_CanvasContext* ctx_, int module
     return static_cast<int>(ctx->module_io_rows[static_cast<size_t>(module_idx)].size());
 }
 
+extern "C" int gp_canvas_get_declared_module_row(GP_CanvasContext* ctx_, int module_idx, int row_idx,
+                                                    GP_CanvasModuleRowInfo* out_info,
+                                                    char* plugin_id, int plugin_id_capacity) {
+    auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!ctx || !out_info || module_idx < 0 || module_idx >= static_cast<int>(ctx->module_io_rows.size())) return -1;
+    const auto& rows = ctx->module_io_rows[static_cast<size_t>(module_idx)];
+    if (row_idx < 0 || row_idx >= static_cast<int>(rows.size())) return -1;
+    const auto& row = rows[static_cast<size_t>(row_idx)];
+    *out_info = GP_CanvasModuleRowInfo{};
+    out_info->kind = static_cast<int32_t>(row.kind);
+    out_info->tool = static_cast<int32_t>(row.tool);
+    out_info->tool_origin = static_cast<int32_t>(row.tool_origin);
+    out_info->attachment_count = row.attachment_count;
+    out_info->contact_idx = row.contact_idx;
+    if (plugin_id && plugin_id_capacity > 0) {
+        const size_t n = std::min(row.plugin_id.size(), static_cast<size_t>(plugin_id_capacity - 1));
+        std::memcpy(plugin_id, row.plugin_id.data(), n);
+        plugin_id[n] = '\0';
+    }
+    if (row.plugin_id.size() > static_cast<size_t>(std::numeric_limits<int>::max())) return -1;
+    return static_cast<int>(row.plugin_id.size());
+}
+
 extern "C" int gp_canvas_get_module_row(GP_CanvasContext* ctx_, int module_idx,
                                             int row_idx, GP_CanvasModuleRowInfo* out_info,
                                             char* plugin_id, int plugin_id_capacity) {

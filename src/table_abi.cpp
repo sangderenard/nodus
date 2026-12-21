@@ -52,3 +52,13 @@ typedef struct LassoConfig {
 #include "inl/table_abi_serialization.inl"
 #include "inl/table_abi_relax_prospective.inl"
 #include "inl/table_abi_cpp_helpers.inl"
+
+// C++ scheduler hook. The FIFO is the same one used by the row and tree wire.
+bool gp_table_watch_fifo(GP_TableContext* table, int edge, bool writer,
+                         const std::shared_ptr<std::atomic<uint64_t>>& wake) {
+    if (!table || edge<0 || size_t(edge)>=table->edge_fifos.size()) return false;
+    auto& fifo=table->edge_fifos[size_t(edge)];
+    if (!fifo.impl || !fifo.impl->configured) return false;
+    fifo.impl->watch(writer,wake);
+    return true;
+}

@@ -1,0 +1,88 @@
+// The interactive report is a disk writer of copied snapshots. This test does not create or advance a graph.
+// Build directly: c++ -std=c++20 -I include tests/graph_run_report_test.cpp -o graph_run_report_test
+#include "nodus_graph_report.h"
+
+#include <cstdio>
+
+using namespace nodus::canvas_hook;
+using nodus::diagnostics::GraphRunReport;
+using house_load::GraphDump;
+using namespace std::chrono_literals;
+namespace fs = std::filesystem;
+
+#define CHECK(condition) do { if (!(condition)) { std::fprintf(stderr, "FAILED line %d: %s\n", __LINE__, #condition); return 1; } } while (0)
+
+std::string read(const fs::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(input), {}};
+}
+bool wait_for_text(const fs::path& path, const std::string& key) {
+    for (int i = 0; i < 200; ++i) {
+        if (read(path).find(key) != std::string::npos) return true;
+        std::this_thread::sleep_for(10ms);
+    }
+    return false;
+}
+TimingSnapshot sample(double seconds) {
+    TimingSnapshot value;
+    value.canvases.push_back({-1,-1,-1,1,123});
+    TimingTable table;
+    table.head.canvas=0; table.head.module=0; table.head.mode=3; table.head.runs=37; table.head.wall_seconds=seconds;
+    table.head.flags=timing_table_measured; table.name="GPU";
+    value.tables.push_back(table);
+    return value;
+}
+std::string entry(const std::string& page, const std::string& id) {
+    const auto at = page.find("PAGES.push({\"id\":\"" + id + "\",");
+    if (at == std::string::npos) return {};
+    const auto end = page.find('\n', at);
+    return page.substr(at, end == std::string::npos ? end : end-at);
+}
+
+int main(int argc, char** argv) {
+    if (argc < 2) return 2;
+    const fs::path path(argv[1]);
+    if (argc > 2 && std::string(argv[2]) == "--abrupt") {
+        GraphRunReport report(path.string(),"abrupt","Abrupt process test");
+        const auto start=GraphRunReport::Clock::now();
+        report.start_clock(start);
+        report.offer(sample(0.999),start+1s,71);
+        CHECK(wait_for_text(path,"\"s\":0.999000000"));
+        std::quick_exit(42); // Simulate the process disappearing without flushing its normal finish.
+    }
+    CHECK(GraphDump::write_page(path.string().c_str(),"","earlier headless check","complete",30.,0,"","",false));
+    const auto earlier = read(path);
+    CHECK(earlier.find("earlier headless check") != std::string::npos);
+    {
+        house_load::GraphPageLock held(path);
+        CHECK(held.held());
+        CHECK(!GraphDump::write_page(path.string().c_str(),"busy","busy","partial",0.,0,"","",false));
+        CHECK(read(path)==earlier);
+    }
+    auto temp=path; temp += ".tmp";
+    { std::ofstream torn(temp,std::ios::binary); torn<<"interrupted write"; }
+    CHECK(read(path)==earlier);
+    {
+        GraphRunReport report(path.string(),"one","Interactive #1");
+        CHECK(wait_for_text(path,"\"status\":\"partial\""));
+        CHECK(entry(read(path),"one").find("\"canvases\":[]") != std::string::npos);
+        const auto start=GraphRunReport::Clock::now();
+        report.start_clock(start);
+        CHECK(report.due(start) && !report.due(start+100ms) && report.due(start+2s));
+        report.offer(sample(0.001),start+1s,20);
+        CHECK(wait_for_text(path,"\"s\":0.001000000"));
+        report.offer(sample(0.123),start+4s,37);
+        CHECK(wait_for_text(path,"\"s\":0.123000000"));
+        report.finish(true);
+    }
+    const auto page=read(path), current=entry(page,"one");
+    CHECK(!current.empty() && current.find("\"status\":\"complete\"")!=std::string::npos &&
+          current.find("\"ticks\":37")!=std::string::npos && current.find("\"run\":4.000")!=std::string::npos);
+    CHECK(page.find("earlier headless check")!=std::string::npos &&
+          page.find("\"s\":0.001000000")==std::string::npos);
+    const auto at=page.find("PAGES.push({\"id\":\"one\",");
+    CHECK(at!=std::string::npos && page.find("PAGES.push({\"id\":\"one\",",at+1)==std::string::npos);
+    CHECK(page.find("interrupted write")==std::string::npos);
+    std::puts("Interactive graph checkpoints, replacement, completion and prior-run retention passed");
+    return 0;
+}

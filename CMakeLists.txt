@@ -887,6 +887,109 @@ target_link_libraries(house_rows_test PRIVATE nodus_headless nodus_tensor_core c
 target_compile_features(house_rows_test PUBLIC cxx_std_20)
 target_compile_definitions(house_rows_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
 
+add_executable(inventory_pickup_test tests/inventory_pickup_test.cpp
+  module_library/source/tools/house/inventory.cpp module_library/source/tools/house/inventory_poses.cpp)
+target_include_directories(inventory_pickup_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
+target_link_libraries(inventory_pickup_test PRIVATE nodus_tensor_core)
+target_compile_features(inventory_pickup_test PUBLIC cxx_std_20)
+target_compile_definitions(inventory_pickup_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
+add_test(NAME inventory_pickup_test COMMAND inventory_pickup_test)
+
+add_executable(house_use_test tests/house_use_test.cpp
+  module_library/source/tools/house/game_io_rows.cpp module_library/source/tools/house/walk_world.cpp)
+target_include_directories(house_use_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
+target_link_libraries(house_use_test PRIVATE nodus_tensor_core)
+target_compile_features(house_use_test PUBLIC cxx_std_20)
+target_compile_definitions(house_use_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
+add_test(NAME house_use_test COMMAND house_use_test)
+
+add_executable(pather_test tests/pather_test.cpp
+  module_library/source/tools/house/walk_world.cpp)
+target_include_directories(pather_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
+target_link_libraries(pather_test PRIVATE nodus_tensor_core)
+target_compile_features(pather_test PUBLIC cxx_std_20)
+target_compile_definitions(pather_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
+add_test(NAME pather_test COMMAND pather_test)
+add_executable(vcr_capture_test tests/vcr_capture_test.cpp module_library/source/tools/vcr_capture.cpp)
+target_include_directories(vcr_capture_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
+target_link_libraries(vcr_capture_test PRIVATE nodus_tensor_core)
+target_compile_features(vcr_capture_test PRIVATE cxx_std_20)
+target_compile_definitions(vcr_capture_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
+add_test(NAME vcr_capture_test COMMAND vcr_capture_test)
+add_executable(playback_presented_test tests/playback_presented_test.cpp module_library/source/tools/playback_presented.cpp)
+target_include_directories(playback_presented_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
+target_link_libraries(playback_presented_test PRIVATE nodus_tensor_core)
+target_compile_features(playback_presented_test PUBLIC cxx_std_20)
+target_compile_definitions(playback_presented_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
+add_test(NAME playback_presented_test COMMAND playback_presented_test)
+add_executable(data_dish_geometry_test tests/data_dish_geometry_test.cpp)
+target_include_directories(data_dish_geometry_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
+target_link_libraries(data_dish_geometry_test PRIVATE nodus_tensor_core)
+target_compile_features(data_dish_geometry_test PRIVATE cxx_std_20)
+target_compile_definitions(data_dish_geometry_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
+add_test(NAME data_dish_geometry_test COMMAND data_dish_geometry_test)
+foreach(remote_test IN ITEMS vcr_tap remote_session)
+  add_executable(${remote_test}_test tests/${remote_test}_test.cpp module_library/source/tools/${remote_test}.cpp)
+  target_include_directories(${remote_test}_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
+  target_link_libraries(${remote_test}_test PRIVATE nodus_tensor_core)
+  target_compile_features(${remote_test}_test PRIVATE cxx_std_20)
+  target_compile_definitions(${remote_test}_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
+  add_test(NAME ${remote_test}_test COMMAND ${remote_test}_test)
+endforeach()
+
+foreach(chip_test IN ITEMS camera_guidance video_routing)
+  if(chip_test STREQUAL "camera_guidance")
+    set(chip_source camera_rack)
+  else()
+    set(chip_source video_switch)
+  endif()
+  add_executable(${chip_test}_test tests/${chip_test}_test.cpp module_library/source/tools/house/${chip_source}.cpp)
+  target_include_directories(${chip_test}_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
+  target_link_libraries(${chip_test}_test PRIVATE nodus_tensor_core)
+  target_compile_features(${chip_test}_test PUBLIC cxx_std_20)
+  target_compile_definitions(${chip_test}_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
+  add_test(NAME ${chip_test}_test COMMAND ${chip_test}_test)
+endforeach()
+
+target_sources(video_routing_test PRIVATE module_library/source/tools/house/phong_board.cpp
+  module_library/source/tools/house/file_source.cpp)
+
+add_executable(sheet_motion_controls_test tests/sheet_motion_controls_test.cpp
+  module_library/source/tools/house/board_timing_card.cpp module_library/source/tools/house/board_controls.cpp
+  module_library/source/tools/house/sheet_job_memory.cpp)
+target_include_directories(sheet_motion_controls_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
+target_compile_features(sheet_motion_controls_test PUBLIC cxx_std_20)
+target_compile_definitions(sheet_motion_controls_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
+add_test(NAME sheet_motion_controls_test COMMAND sheet_motion_controls_test)
+
+add_executable(brake_output_test tests/brake_output_test.cpp
+  module_library/source/tools/house/brake_wear.cpp module_library/source/tools/house/fabricator_output.cpp
+  module_library/source/tools/house/unit_register.cpp)
+target_include_directories(brake_output_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
+target_compile_features(brake_output_test PUBLIC cxx_std_20)
+target_compile_definitions(brake_output_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
+add_test(NAME brake_output_test COMMAND brake_output_test)
+
+add_executable(house_power_delivery_test tests/house_power_delivery_test.cpp
+  module_library/source/tools/house/house_power_core.cpp)
+target_include_directories(house_power_delivery_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
+target_link_libraries(house_power_delivery_test PRIVATE nodus_tensor_core)
+target_compile_features(house_power_delivery_test PUBLIC cxx_std_20)
+target_compile_definitions(house_power_delivery_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
+add_test(NAME house_power_delivery_test COMMAND house_power_delivery_test)
+
+add_executable(canvas_timing_snapshot_packet_test tests/canvas_timing_snapshot_packet_test.cpp)
+target_include_directories(canvas_timing_snapshot_packet_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_features(canvas_timing_snapshot_packet_test PUBLIC cxx_std_20)
+add_test(NAME canvas_timing_snapshot_packet_test COMMAND canvas_timing_snapshot_packet_test)
+
 # The records cabinet (module_library/source/tools/house/records_cabinet.h): its rows on a headless graph, over generated
 # records: load, insert, every query, duplicate refusal, reload from the saved table.
 add_executable(records_cabinet_test tests/records_cabinet_test.cpp)
@@ -906,14 +1009,15 @@ target_compile_definitions(canvas_save_whole_test PRIVATE NODUS_REPO_ROOT="${CMA
 # A power board's latch and its BIOS procedure (module_library/source/tools/power_latch.cpp).
 # The saved house loaded in a fresh process, as the shell loads it, and walked (tools/house_load/house_load.cpp).
 add_executable(nodus_house_load ${CMAKE_CURRENT_SOURCE_DIR}/tools/house_load/house_load.cpp)
-target_include_directories(nodus_house_load PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(nodus_house_load PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
 target_link_libraries(nodus_house_load PRIVATE nodus_headless nodus_tensor_core)
 target_compile_features(nodus_house_load PUBLIC cxx_std_20)
 # The house, laid once with Nodus's building calls and saved as a canvas (tools/house_build/house_build.h).
 file(GLOB NODUS_HOUSE_BUILD_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/tools/house_build/*.cpp)
 add_executable(nodus_still_save ${CMAKE_CURRENT_SOURCE_DIR}/tools/still_save/still_save.cpp)
 target_compile_features(nodus_still_save PRIVATE cxx_std_20)
-add_executable(nodus_house_build ${NODUS_HOUSE_BUILD_SOURCES} ${CMAKE_CURRENT_SOURCE_DIR}/src/headless/machine_table.cpp)
+add_executable(nodus_house_build ${NODUS_HOUSE_BUILD_SOURCES} ${CMAKE_CURRENT_SOURCE_DIR}/src/headless/machine_table.cpp
+  module_library/source/tools/house/walk_world.cpp)
 target_include_directories(nodus_house_build PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
   ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
 target_link_libraries(nodus_house_build PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})

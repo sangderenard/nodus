@@ -69,6 +69,29 @@ struct EdgeTensorFifo {
         std::vector<uint64_t> overwritten;
         std::mutex cv_mu;
         std::condition_variable cv;
+        // Free tables may wait on several FIFOs. Subscribe their wake counters
+        // weakly, so a stopped worker never keeps a graph or a table alive.
+        using Wake = std::atomic<uint64_t>;
+        std::atomic<bool> watched{false};
+        std::mutex watch_mu;
+        std::vector<std::weak_ptr<Wake>> readers_waiting, writers_waiting;
+        void watch(bool writer, const std::shared_ptr<Wake>& wake) {
+            std::lock_guard lock(watch_mu);
+            auto& group=writer ? writers_waiting : readers_waiting;
+            std::erase_if(group,[](auto& w){return w.expired();});
+            for (auto& w:group) if (w.lock()==wake) return;
+            group.emplace_back(wake);
+            watched.store(true,std::memory_order_release);
+        }
+        void signal(bool written) {
+            if (!watched.load(std::memory_order_acquire)) return;
+            std::lock_guard lock(watch_mu);
+            for (auto& w : written ? readers_waiting : writers_waiting)
+                if (auto wake=w.lock()) {
+                    wake->fetch_add(1,std::memory_order_release);
+                    wake->notify_one();
+                }
+        }
         bool configured = false;
 
         // Optional memory backend handle attached to this FIFO
@@ -779,6 +802,7 @@ public:
                        std::atomic<float>& friction,
                        std::atomic<float>& phase) {
         if (!impl || impl->slots == 0) return;
+        impl->signal(&last_seq==&impl->last_write_seq);
         uint64_t prev = last_seq.exchange(seq, std::memory_order_relaxed);
         if (seq <= prev) return;
         uint64_t delta = seq - prev;
@@ -864,6 +888,14 @@ public:
     // Before a wheel moves its readers up to target_min: the tensor handles in the slots no reader has taken yet (every
     // reader's next sequence at or below the slot) go to the overwritten list. A slot some reader already took belongs
     // to that reader. Only an edge of tensor handles has any; every other edge's samples are plain values.
+    // The reader must finish taking ownership before the writer can decide
+    // that nobody took the same slot. Only tensor wheels need this lock.
+    std::unique_lock<std::mutex> wheel_ownership() {
+        static const auto type = ValueTypeRegistry::global().builtin(VT_ABSTRACT_TENSOR);
+        if (impl->top_k && impl->type_id == type)
+            return std::unique_lock<std::mutex>(impl->overwritten_mu);
+        return {};
+    }
     void collect_overwritten_handles(uint64_t target_min) {
         static const ValueTypeId tensor_type = ValueTypeRegistry::global().builtin(VT_ABSTRACT_TENSOR);
         if (impl->type_id != tensor_type || impl->stride * impl->elem_size != sizeof(uint64_t)) return;
@@ -875,7 +907,6 @@ public:
             any = true;
         }
         if (!any) return;
-        std::lock_guard<std::mutex> lk(impl->overwritten_mu);
         for (uint64_t s = taken; s < target_min; ++s) {
             const size_t slot = static_cast<size_t>(s % static_cast<uint64_t>(impl->slots));
             if (impl->slot_seq[slot].load(std::memory_order_acquire) != s + 1) continue;
@@ -907,6 +938,7 @@ public:
         uint64_t window = std::min<uint64_t>(static_cast<uint64_t>(impl->top_k), static_cast<uint64_t>(impl->slots));
         uint64_t target_min = (window > 0 && seq >= (window - 1)) ? (seq - (window - 1)) : 0;
         if (target_min <= min_seq) { impl->refused_pushes.fetch_add(1, std::memory_order_relaxed); return false; }
+        auto ownership = wheel_ownership();
         collect_overwritten_handles(target_min);
         for (size_t i = 0; i < kMaxReaders; ++i) {
             if (impl->readers[i].key.load(std::memory_order_relaxed) == 0) continue;
@@ -1323,6 +1355,7 @@ public:
         if (!r) return false;
         if (!out_sample_bytes || out_cap_bytes < impl->stride * impl->elem_size) return false;
 
+        auto ownership = wheel_ownership();
         uint64_t rseq = r->seq.load(std::memory_order_relaxed);
         size_t slot = static_cast<size_t>(rseq % static_cast<uint64_t>(impl->slots));
         uint64_t observed = impl->slot_seq[slot].load(std::memory_order_acquire);
@@ -1369,6 +1402,7 @@ public:
 
         ReaderEntry* r = find_reader(reader_id);
         if (!r) return false;
+        auto ownership = wheel_ownership();
         const uint64_t rseq = r->seq.load(std::memory_order_relaxed);
         const size_t slot = static_cast<size_t>(rseq % static_cast<uint64_t>(impl->slots));
         const uint64_t observed = impl->slot_seq[slot].load(std::memory_order_acquire);

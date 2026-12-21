@@ -107,8 +107,8 @@ NodusHeadlessGraph* machine_canvas(HouseBuild& h, const std::string& identity, N
         *holder = t;
         return child;
     }
-    *parent = h.house;
-    return h.machine(h.house, identity, holder);
+    *parent = h.place_parent(identity);
+    return h.machine(*parent, identity, holder);
 }
 void declare_port(NodusHeadlessGraph* canvas, const std::string& name, bool input, int table, int contact, const NodusHeadlessFifoConfig& fifo) {
     const int p = nodus_headless_declare_canvas_port(canvas, name.c_str(), input ? GP_CANVAS_PORT_IN : GP_CANVAS_PORT_OUT, 1);
@@ -166,10 +166,29 @@ void build_fabricators(HouseBuild& h) {
         card_jobs[board][slot] = word(line, "sheet job name");
     }
     std::map<std::string, std::string> card_of;   // machine identity -> its card's board
+    std::map<std::int64_t, std::string> revisions;
+    for (auto& row : h.lines_of("inventory_output_item")) {
+        std::int64_t index{}, bin{};
+        if (!(row >> index >> bin)) throw std::runtime_error("Invalid output pickup");
+        revisions[index] = word(row,"output revision");
+    }
+    std::map<std::string, std::vector<studio::machines::FabricatorPickup>> pickups;
+    for (auto& row : h.lines_of("inventory_output_producer")) {
+        std::int64_t index{};
+        std::string board, recipe;
+        if (!(row >> index >> std::quoted(board)) || !revisions.count(index)) throw std::runtime_error("Invalid pickup producer");
+        if (row >> std::quoted(recipe) && !recipe.empty())
+            pickups[board].push_back({recipe, revisions.at(index), index});
+    }
+    std::map<std::string, std::string> blank_sources;
     for (auto& line : h.lines_of("map_sheet_motion")) {
         const auto board = word(line, "sheet motion board");
         const auto slash = board.rfind('/');
         if (slash != std::string::npos) card_of[board.substr(0, slash)] = board;
+        std::string schema,descriptor,source;
+        if (line >> std::quoted(schema) >> std::quoted(descriptor) >> std::quoted(source) && !source.empty() &&
+            job_product[source.substr(0,source.rfind('/'))]["cover"] == "sheet/cover-blank")
+            blank_sources[board] = source;
     }
     // The Fabricator Server's panel order card counts the boards its jobs finish (`completed`, an int32): the etcher and the
     // assembler that make the boards each hold their row in that card's table and watch the one count, for the job "board".
@@ -324,14 +343,19 @@ void build_fabricators(HouseBuild& h) {
             table = nodus_headless_find_place(h.top, ("@" + card->second).c_str(), &canvas);
             if (table < 0 || !canvas) throw std::runtime_error("The sheet motion card " + card->second + " is not laid");
             const auto products = job_product.find(f.identity);
+            f.settings.pickups = pickups[card->second];
+            f.settings.receives_blanks = blank_sources.contains(card->second);
+            f.settings.forwards_blanks = std::any_of(blank_sources.begin(),blank_sources.end(),
+                [&](const auto& pair) { return pair.second == card->second; });
+            if (f.marking == kStrokeRecord) f.settings.bends_per_job = h.lines_of("map_brake_bend").size();
             for (const auto& [slot, job] : card_jobs[card->second]) {
                 if (products == job_product.end() || !products->second.count(job)) continue;   // a job with no product (custom mesh)
-                f.settings.watches.push_back({"completed", std::uint32_t(slot), products->second.at(job)});
+                f.settings.watches.push_back({"completed", std::uint32_t(slot), products->second.at(job), job});
             }
         } else {
             NodusHeadlessGraph* parent = nullptr;
             int holder = -1;
-            canvas = f.jobs ? machine_canvas(h, f.identity, &parent, &holder) : h.house;
+            canvas = f.jobs ? machine_canvas(h, f.identity, &parent, &holder) : h.place_parent(f.identity);
             table = h.table(canvas, f.identity + "/output");
             h.table_class(canvas, table, timed("nodus.table-class.v1\nclass FabricatorOutput\n" + std::string(kPowerBoardFields)));
             h.power_board(canvas, table, latch_settings(3, 85., 60., 1), {});
@@ -372,6 +396,14 @@ void build_fabricators(HouseBuild& h) {
     const auto edit = packets(int(sizeof(studio::machines::InventoryEdit)), 64);
     const auto& reg = registers.front();
     const auto& inv = inventories.front();
+    for (const auto& [board,source] : blank_sources) {
+        const auto& from = by_machine.at(source).at(0);
+        const auto& to = by_machine.at(board).at(0);
+        const auto packet = packets(int(sizeof(studio::machines::SheetBlank)),8);
+        if (nodus_headless_connect_across(from.graph,from.table,board_port(from.row,7),to.graph,to.table,
+                                          board_port(to.row,8),"registered_cover_blanks",&packet,error,sizeof(error)) < 0)
+            throw std::runtime_error("Cannot carry the cutter's registered blanks to the brake: " + std::string(error));
+    }
     for (std::size_t lane = 0; lane < lanes.size(); ++lane) {
         const auto& f = fabricators[lanes[lane]];
         const auto card = card_of.find(f.identity);
@@ -394,9 +426,22 @@ void build_fabricators(HouseBuild& h) {
             // the brake's wear law, from its materials (engine_toy sheet_metal_parts.brake_wear_law): metres of nose
             // radius a right-angle fold wears, degrees of bend a metre of it costs
             studio::machines::BrakeWearSettings brake_law;
+            if (h.has("map_brake_ductility") && h.has("map_records_cabinet")) {
+                for (const auto& product : f.settings.products)
+                    if (product.key == "sheet/folded-case") brake_law.lot = product.lot;
+                if (brake_law.lot.empty()) throw std::runtime_error("No stock heat for the sheet brake");
+            }
             for (auto& law : h.lines_of("map_brake_wear"))
                 if (!(law >> brake_law.wear_per_stroke >> brake_law.shortfall_deg_per_wear))
                     throw std::runtime_error("Invalid brake wear law");
+            for (auto& law : h.lines_of("map_brake_ductility"))
+                if (!(law >> brake_law.thickness >> brake_law.nose_radius >> brake_law.elongation >> brake_law.elongation_spread))
+                    throw std::runtime_error("Invalid brake ductility law");
+            for (auto& line : h.lines_of("map_brake_bend")) {
+                studio::machines::BrakeBend bend;
+                if (!(line >> bend.x >> bend.y >> bend.radius)) throw std::runtime_error("Invalid brake bend station");
+                brake_law.bends.push_back(bend);
+            }
             const auto wear = h.row(p.graph, p.table, "brake_wear", saved(brake_law));
             // Each bend's record (stroke number, tool, commanded and delivered angle) to the output row: the unit's order
             // document names the strokes and the tool its bends were made with.

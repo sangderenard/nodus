@@ -39,7 +39,7 @@ class SpirvPortView:
     value_id: int
     rank: int
     shape: tuple[int, ...] | None
-    extents_from: str | int | None
+    extents_from: str | int | tuple[tuple[int, int], ...] | None
     instance_shape: tuple[int, ...]
     byte_scale: int
     fixed_bytes: int | None
@@ -61,6 +61,16 @@ class SpirvLaunch:
     invocations_per_group: int
     control_binding: int
     extent_output_slot: int
+    indexed: "SpirvIndexedLaunch | None" = None
+
+
+@dataclass(frozen=True)
+class SpirvIndexedLaunch:
+    operation: str
+    source_slot: int
+    selector_slot: int
+    updates_slot: int | None
+    axis: int
 
 
 @dataclass(frozen=True)
@@ -159,12 +169,14 @@ def _freeze(value: Any) -> Any:
 _DTYPE_BYTES = {"f32": 4, "i32": 4, "u32": 4, "f64": 8, "i64": 8, "u64": 8}
 
 
-def _extent(value: Any, label: str, scale: int) -> int | None:
+def _extent(value: Any, label: str, scale: int, *, indexed_slot: int | None = None) -> int | None:
     if isinstance(value, int) and not isinstance(value, bool):
         if value <= 0:
             raise SpirvProductError(f"{label} must be positive")
         return value
-    if _map(value, label) != {"control": "element_count", "index": 0, "scale": scale}:
+    expected = ({"control": "element_count", "index": 0, "scale": scale} if indexed_slot is None
+                else {"control": "port_element_count", "index": indexed_slot, "scale": scale})
+    if _map(value, label) != expected:
         raise SpirvProductError(f"{label} is not a supported byte view")
     return None
 
@@ -188,6 +200,77 @@ def _tools(value: Any) -> tuple[ToolReceipt, ...]:
     if any(item.returncode for item in result):
         raise SpirvProductError("complete product contains a failed tool receipt")
     return tuple(result)
+
+
+def _load_indexed_launch(operation, axis, controls, binding, ports, resources):
+    """Validate the mixed-rank controls and each derived input/output axis."""
+    by_slot = {resource.view.slot: resource for resource in resources}
+    outputs = [port for port in ports if port.role == "output"]
+    if len(outputs) != 1 or type(axis) is not int:
+        raise SpirvProductError("indexed product must declare one output and an axis")
+    output, = outputs
+    if not isinstance(controls, list) or len(controls) != 7:
+        raise SpirvProductError("indexed product must declare its full launch controls")
+
+    def control_source(index):
+        control = _map(controls[index], "indexed control")
+        derivation = control.get("derivation")
+        if not isinstance(derivation, list) or len(derivation) != 1:
+            raise SpirvProductError("indexed control must derive from one port")
+        return _int(_map(derivation[0], "indexed control derivation").get("port_slot"), "port slot")
+
+    source_slot, selector_slot = control_source(1), control_source(3)
+    if source_slot == selector_slot or source_slot not in by_slot or selector_slot not in by_slot:
+        raise SpirvProductError("indexed source and selector must be distinct feed ports")
+    source, selector, result = by_slot[source_slot], by_slot[selector_slot], by_slot[output.slot]
+    if (source.view.extents_from != "fed" or selector.view.extents_from != "fed"
+            or selector.dtype != "i64" or source.dtype != result.dtype
+            or not 0 <= axis < source.view.rank):
+        raise SpirvProductError("indexed source, selector or axis disagrees with its logical contract")
+    updates_slot = None
+    feed_slots = {port.slot for port in ports if port.role == "feed"}
+    remaining = feed_slots - {source_slot, selector_slot}
+    if operation == "gather":
+        expected_axes = tuple((selector_slot, k) for k in range(selector.view.rank)) + tuple(
+            (source_slot, k) for k in range(1, source.view.rank))
+        if axis != 0 or remaining or source.dtype not in {"f64", "i64"}:
+            raise SpirvProductError("gather must select the leading axis of its source")
+    else:
+        expected_axes = tuple((source_slot, k) for k in range(source.view.rank))
+        updates_axes = tuple((selector_slot, 0) if k == axis else (source_slot, k)
+                             for k in range(source.view.rank))
+        updates = [slot for slot in remaining if by_slot[slot].view.extents_from == updates_axes]
+        if len(updates) != 1 or selector.view.rank != 1 or source.dtype != "f64":
+            raise SpirvProductError("scatter must declare its indexed update shape")
+        updates_slot, = updates
+        updates_resource = by_slot[updates_slot]
+        if updates_resource.dtype != source.dtype or updates_resource.view.rank != source.view.rank:
+            raise SpirvProductError("scatter updates disagree with destination's rank or element type")
+        scalar_slots = remaining - {updates_slot}
+        if len(scalar_slots) > 1 or any(by_slot[slot].dtype != "i64" or by_slot[slot].view.shape != ()
+                                        for slot in scalar_slots):
+            raise SpirvProductError("scatter has an unsupported structural operand")
+    if result.view.extents_from != expected_axes or result.view.rank != len(expected_axes):
+        raise SpirvProductError("indexed output axis sources do not match the operation")
+    derivations = (
+        ("element_count", ({"rule": "max_element_count", "port_slots": [output.slot, selector_slot]}
+                           if operation == "gather" else {"rule": "element_count", "port_slot": output.slot},)),
+        ("source_extent", ({"rule": "axis_extent", "port_slot": source_slot, "axis": axis},)),
+        ("inner_extent", ({"rule": "axis_product", "port_slot": source_slot,
+                          "axes": list(range(axis + 1, source.view.rank))},)),
+        ("selector_count", ({"rule": "element_count", "port_slot": selector_slot},)),
+        ("output_count", ({"rule": "element_count", "port_slot": output.slot},)),
+        ("status", ({"rule": "literal", "value": 0},)),
+        ("port_element_count", tuple({"rule": "element_count", "port_slot": port.slot} for port in ports)),
+    )
+    expected_controls, offset = [], 0
+    for name, derivation in derivations:
+        expected_controls.append({"name": name, "storage": "storage-buffer", "dtype": "u32", "length": len(derivation),
+                                  "binding": binding, "byte_offset": offset, "derivation": list(derivation)})
+        offset += 4 * len(derivation)
+    if controls != expected_controls:
+        raise SpirvProductError("indexed launch controls do not derive from the declared ports")
+    return SpirvIndexedLaunch(operation, source_slot, selector_slot, updates_slot, axis)
 
 
 def load_spirv_product(manifest_path: str | Path) -> SpirvProduct:
@@ -310,6 +393,11 @@ def load_spirv_product(manifest_path: str | Path) -> SpirvProduct:
     if not isinstance(raw_resources, list) or len(raw_resources) != len(ports):
         raise SpirvProductError("deployment must have one data resource per logical port")
     by_slot = {port.slot: port for port in ports}
+    provenance = _map(deployment.get("provenance"), "provenance")
+    indexed_operation = provenance.get("indexed_operation")
+    if indexed_operation not in (None, "gather", "scatter"):
+        raise SpirvProductError("unsupported runtime indexed operation")
+    indexed = indexed_operation is not None
     resources = []
     for raw in raw_resources:
         row = _map(raw, "resource")
@@ -331,16 +419,28 @@ def load_spirv_product(manifest_path: str | Path) -> SpirvProduct:
         instance = _shape(view.get("instance_shape"), "instance shape")
         if instance is None:
             raise SpirvProductError("instance_shape must be present")
+        if indexed and (instance or view.get("value_id") != port.value_id):
+            raise SpirvProductError("indexed data resources must realize their exact logical tensor, without instance packing")
         scale = element_bytes
         for extent in instance:
             scale *= extent
-        resource_fixed = _extent(row.get("byte_extent"), "resource byte extent", scale)
-        view_fixed = _extent(view.get("byte_extent"), "view byte extent", scale)
+        resource_fixed = _extent(row.get("byte_extent"), "resource byte extent", scale,
+                                 indexed_slot=slot if indexed else None)
+        view_fixed = _extent(view.get("byte_extent"), "view byte extent", scale,
+                             indexed_slot=slot if indexed else None)
         if resource_fixed != view_fixed:
             raise SpirvProductError("resource and logical view byte extents disagree")
         rank = _int(view.get("rank"), "view rank")
         shape = _shape(view.get("shape"), "view shape")
         extents_from = view.get("extents_from")
+        if indexed and isinstance(extents_from, list):
+            parsed = []
+            for raw_source in extents_from:
+                axis_source = _map(raw_source, "axis extent source")
+                _fields(axis_source, {"slot", "axis"}, "axis extent source")
+                parsed.append((_int(axis_source["slot"], "extent source slot"),
+                               _int(axis_source["axis"], "extent source axis")))
+            extents_from = tuple(parsed)
         if shape is not None:
             if len(shape) != rank or resource_fixed != element_bytes * _product(shape):
                 raise SpirvProductError("fixed resource shape and byte extent disagree")
@@ -349,7 +449,8 @@ def load_spirv_product(manifest_path: str | Path) -> SpirvProduct:
         else:
             if resource_fixed is not None or rank <= len(instance):
                 raise SpirvProductError("runtime resource must have dynamic leading extents")
-            if not (extents_from == "fed" or isinstance(extents_from, int)):
+            if not (extents_from == "fed" or type(extents_from) is int
+                    or (indexed and isinstance(extents_from, tuple) and len(extents_from) == rank)):
                 raise SpirvProductError("runtime resource has no extent authority")
         if row.get("byte_offset") != 0 or view.get("byte_offset") != 0:
             raise SpirvProductError("nonzero resource offsets are unsupported")
@@ -373,6 +474,12 @@ def load_spirv_product(manifest_path: str | Path) -> SpirvProduct:
             authority = resource_by_slot.get(source)
             if authority is None or authority.view.shape is not None:
                 raise SpirvProductError("runtime extent authority is not a dynamic port")
+        elif isinstance(source, tuple):
+            for slot, axis in source:
+                authority = resource_by_slot.get(slot)
+                if (authority is None or by_slot[slot].role != "feed"
+                        or authority.view.extents_from != "fed" or axis >= authority.view.rank):
+                    raise SpirvProductError("axis extent authority is not a valid independent feed axis")
     if not any(item.view.extents_from == "fed" for item in resources):
         raise SpirvProductError("runtime launch has no authoritative fed extent")
     def extent_feed(slot: int, seen: set[int]) -> int:
@@ -386,7 +493,7 @@ def load_spirv_product(manifest_path: str | Path) -> SpirvProduct:
             raise SpirvProductError("runtime extent authority does not reach a feed")
         return extent_feed(source, seen)
     for resource in resources:
-        if resource.view.shape is None:
+        if resource.view.shape is None and not isinstance(resource.view.extents_from, tuple):
             extent_feed(resource.view.slot, set())
 
     launch = _map(deployment.get("launch"), "launch")
@@ -401,7 +508,9 @@ def load_spirv_product(manifest_path: str | Path) -> SpirvProduct:
         raise SpirvProductError("unsupported group-count rule")
     controls = launch.get("controls")
     control_binding = len(resources)
-    if not isinstance(controls, list) or controls != [{
+    if not isinstance(controls, list):
+        raise SpirvProductError("unsupported launch controls")
+    if not indexed and controls != [{
         "name": "element_count", "storage": "storage-buffer", "dtype": "u32",
         "length": 1, "binding": control_binding, "byte_offset": 0,
         "derivation": [{"rule": "element_count"}],
@@ -410,21 +519,36 @@ def load_spirv_product(manifest_path: str | Path) -> SpirvProduct:
     extents = _map(launch.get("extents"), "launch extents")
     order = extents.get("order")
     outputs = {port.slot for port in ports if port.role == "output"}
-    if extents.get("type") != "uint32_t" or not isinstance(order, list) or len(order) != 1:
+    if extents.get("type") != "uint32_t" or not isinstance(order, list):
         raise SpirvProductError("unsupported launch extent order")
-    extent = _map(order[0], "launch extent")
-    if not (extent.get("slot") == 0 and extent.get("kind") == "element_count"
-            and extent.get("axis") is None and extent.get("buffer") in outputs):
-        raise SpirvProductError("launch extent does not name an output element count")
+    indexed_launch = None
+    if indexed:
+        indexed_launch = _load_indexed_launch(indexed_operation, provenance.get("indexed_axis"),
+                                              controls, control_binding, ports, resources)
+        if order != [{"slot": i, "buffer": port.slot, "kind": "element_count", "axis": None}
+                     for i, port in enumerate(ports)]:
+            raise SpirvProductError("indexed launch must measure every port's element count")
+        output_slot, = outputs
+    else:
+        if len(order) != 1:
+            raise SpirvProductError("unsupported launch extent order")
+        extent = _map(order[0], "launch extent")
+        if not (extent.get("slot") == 0 and extent.get("kind") == "element_count"
+                and extent.get("axis") is None and extent.get("buffer") in outputs):
+            raise SpirvProductError("launch extent does not name an output element count")
+        output_slot = int(extent["buffer"])
     count = _map(launch.get("element_count"), "element count")
     if not (count.get("source") == "storage-word" and count.get("control") == "element_count"
             and count.get("kind") == "element_count" and count.get("value") is None):
         raise SpirvProductError("unsupported element-count derivation")
+    if indexed and count != {"source": "storage-word", "control": "element_count", "kind": "element_count",
+                             "rank": resource_by_slot[output_slot].view.rank, "shape": None, "value": None}:
+        raise SpirvProductError("indexed dispatch count disagrees with the declared output rank")
 
     return SpirvProduct(
         root, manifest_path, module, assembly, api_path, component_id, entrypoint,
         target_env, version, tuple(ports), tuple(resources),
-        SpirvLaunch(local, local[0], control_binding, int(extent["buffer"])),
+        SpirvLaunch(local, local[0], control_binding, output_slot, indexed_launch),
         _tools(manifest["tools"]),
         _freeze(_map(deployment.get("provenance"), "provenance")),
     )
@@ -516,7 +640,9 @@ def write_spirv_row_source(
         f"        if (index == 1) return ToolPortSpec{{ToolPortKind::Return, {len(outputs)}}};",
         "        return ToolPortSpec{};",
         "    }",
+        *(["    ToolFlow flow_role() const override { return ToolFlow::If; }"] if product.launch.indexed is not None else []),
         "    void execute_stack(ToolStackContext& ctx) override {",
+        *(["        ctx.succeeded = false; ctx.flow_taken = false;"] if product.launch.indexed is not None else []),
         "        if (!ctx.stack.raw) { std::fprintf(stderr, \"[turing-spirv] missing raw stack frame\\n\"); return; }",
         "        if (!nodus::kernels::vulkan_available()) { std::fprintf(stderr, \"[turing-spirv] Vulkan unavailable in row plugin\\n\"); return; }",
         "        RawStackFrame& frame = *ctx.stack.raw;",
@@ -579,30 +705,77 @@ def write_spirv_row_source(
             f"        if (nodus_tensor_describe(inputs[{index}].id, &input_desc[{index}]) != NODUS_OK || "
             + " || ".join(checks) + ") { fail(\"input descriptor validation failed\"); return; }"
         )
-    lines.extend([
-        "        std::uint64_t count64 = 0;",
-        "        bool have_count = false;",
-    ])
-    for port in feeds:
-        resource = by_slot[port.slot]
-        if resource.view.extents_from == "fed":
+    indexed = product.launch.indexed
+    if indexed is not None:
+        lines.append(f"        std::array<std::uint64_t, {len(product.ports)}> port_counts{{}};")
+        for port in feeds:
             index = feed_index[port.slot]
+            resource = by_slot[port.slot]
+            lines.append(f"        port_counts[{port.slot}] = input_desc[{index}].total_bytes / {resource.element_bytes}ull;")
+            if isinstance(resource.view.extents_from, tuple):
+                checks = [f"input_desc[{index}].shape[{axis}] != input_desc[{feed_index[slot]}].shape[{source_axis}]"
+                          for axis, (slot, source_axis) in enumerate(resource.view.extents_from)]
+                lines.append("        if (" + " || ".join(checks) + ") { fail(\"indexed update extent disagreement\"); return; }")
+        source_index = feed_index[indexed.source_slot]
+        source_rank = by_slot[indexed.source_slot].view.rank
+        lines.extend([
+            f"        const std::uint64_t source_extent = input_desc[{source_index}].shape[{indexed.axis}];",
+            "        std::uint64_t inner_extent = 1;",
+            "        bool inner_empty = false;",
+            f"        for (size_t dim = {indexed.axis+1}; dim < {source_rank}; ++dim) inner_empty |= input_desc[{source_index}].shape[dim] == 0;",
+            "        if (inner_empty) inner_extent = 0;",
+            f"        else for (size_t dim = {indexed.axis+1}; dim < {source_rank}; ++dim) {{",
+            f"            const auto extent = input_desc[{source_index}].shape[dim];",
+            "            if (extent > std::numeric_limits<std::uint32_t>::max() / inner_extent) { fail(\"indexed inner extent overflow\"); return; }",
+            "            inner_extent *= extent;",
+            "        }",
+            f"        const std::uint64_t selector_count = port_counts[{indexed.selector_slot}];",
+        ])
+        output_slot = product.launch.extent_output_slot
+        if indexed.operation == "gather":
             lines.extend([
-                f"        {{ const std::uint64_t candidate = input_desc[{index}].total_bytes / {resource.view.byte_scale}ull;",
-                "          if (!candidate || (have_count && candidate != count64)) { fail(\"runtime extent disagreement\"); return; }",
-                "          count64 = candidate; have_count = true; }",
+                "        if (inner_extent && selector_count > std::numeric_limits<std::uint32_t>::max() / inner_extent) { fail(\"gather output extent overflow\"); return; }",
+                "        const std::uint64_t output_count = selector_count * inner_extent;",
+                "        const std::uint64_t count64 = std::max(output_count, selector_count);",
             ])
-    lines.extend([
-        "        if (!have_count || count64 > std::numeric_limits<std::uint32_t>::max()) { fail(\"invalid dispatch element count\"); return; }",
-        "        const std::uint32_t element_count = static_cast<std::uint32_t>(count64);",
-    ])
+        else:
+            lines.extend([f"        const std::uint64_t output_count = port_counts[{indexed.source_slot}];",
+                          "        const std::uint64_t count64 = output_count;"])
+        lines.extend([
+            f"        port_counts[{output_slot}] = output_count;",
+            "        if (source_extent > std::numeric_limits<std::uint32_t>::max() || std::any_of(port_counts.begin(), port_counts.end(), [](std::uint64_t count) { return count > std::numeric_limits<std::uint32_t>::max(); })) { fail(\"indexed runtime extent overflow\"); return; }",
+            "        const std::uint32_t element_count = static_cast<std::uint32_t>(count64);",
+            "        std::uint64_t empty_input = 0;",
+        ])
+    else:
+        lines.extend(["        std::uint64_t count64 = 0;", "        bool have_count = false;"])
+        for port in feeds:
+            resource = by_slot[port.slot]
+            if resource.view.extents_from == "fed":
+                index = feed_index[port.slot]
+                lines.extend([
+                    f"        {{ const std::uint64_t candidate = input_desc[{index}].total_bytes / {resource.view.byte_scale}ull;",
+                    "          if (!candidate || (have_count && candidate != count64)) { fail(\"runtime extent disagreement\"); return; }",
+                    "          count64 = candidate; have_count = true; }",
+                ])
+        lines.extend([
+            "        if (!have_count || count64 > std::numeric_limits<std::uint32_t>::max()) { fail(\"invalid dispatch element count\"); return; }",
+            "        const std::uint32_t element_count = static_cast<std::uint32_t>(count64);",
+        ])
+
+    def feed_bytes(resource):
+        if resource.view.fixed_bytes is not None:
+            return f"{resource.view.fixed_bytes}ull"
+        if indexed is not None:
+            return f"port_counts[{resource.view.slot}] * {resource.element_bytes}ull"
+        return f"count64 * {resource.view.byte_scale}ull"
+
     for port in feeds:
         index = feed_index[port.slot]
         resource = by_slot[port.slot]
-        expected = (
-            f"{resource.view.fixed_bytes}ull" if resource.view.fixed_bytes is not None
-            else f"count64 * {resource.view.byte_scale}ull"
-        )
+        expected = feed_bytes(resource)
+        if indexed is not None:
+            lines.append(f"        if ({expected} == 0) input_data[{index}] = &empty_input; else")
         lines.extend([
             f"        {{ void* data = nullptr; std::uint64_t bytes = 0;",
             f"          if (nodus_tensor_map(inputs[{index}].id, &data, &bytes) != NODUS_OK || bytes < {expected}) {{ fail(\"input tensor map failed\"); return; }}",
@@ -621,6 +794,11 @@ def write_spirv_row_source(
             else:
                 lines.append(f"        outputs[{index}].id = nodus_tensor_create({_NODUS_DTYPE[port.dtype]}, 0, nullptr);")
             lines.append(f"        output_bytes[{index}] = {view.fixed_bytes}ull;")
+        elif isinstance(view.extents_from, tuple):
+            shape_values = [f"input_desc[{feed_index[slot]}].shape[{axis}]" for slot, axis in view.extents_from]
+            lines.append(f"        {{ const std::array<std::uint64_t, {view.rank}> shape = {{{', '.join(shape_values)}}};")
+            lines.append(f"          outputs[{index}].id = nodus_tensor_create({_NODUS_DTYPE[port.dtype]}, {view.rank}, shape.data()); }}")
+            lines.append(f"        output_bytes[{index}] = port_counts[{port.slot}] * {resource.element_bytes}ull;")
         else:
             authority_slot = _extent_feed_slot(product, port.slot)
             authority_index = feed_index.get(authority_slot)
@@ -647,17 +825,22 @@ def write_spirv_row_source(
         slot = resource.view.slot
         if slot in feed_index:
             index = feed_index[slot]
-            expected = (
-                f"{resource.view.fixed_bytes}ull" if resource.view.fixed_bytes is not None
-                else f"count64 * {resource.view.byte_scale}ull"
-            )
+            expected = feed_bytes(resource)
+            if indexed is not None:
+                expected = f"std::max<std::uint64_t>({expected}, {resource.element_bytes}ull)"
             lines.append(f"        bindings.push_back({{input_data[{index}], static_cast<size_t>({expected}), false}});")
         else:
             index = output_index[slot]
             lines.append(f"        bindings.push_back({{output_scratch[{index}].data(), output_scratch[{index}].size(), true}});")
+    if indexed is not None:
+        lines.extend([
+            f"        std::array<std::uint32_t, {6+len(product.ports)}> control{{element_count, static_cast<std::uint32_t>(source_extent), static_cast<std::uint32_t>(inner_extent), static_cast<std::uint32_t>(selector_count), static_cast<std::uint32_t>(output_count), 0u}};",
+            "        for (size_t slot = 0; slot < port_counts.size(); ++slot) control[6+slot] = static_cast<std::uint32_t>(port_counts[slot]);",
+            "        bindings.push_back({control.data(), sizeof(control), true});",
+        ])
+    else:
+        lines.extend(["        std::uint32_t control = element_count;", "        bindings.push_back({&control, sizeof(control), false});"])
     lines.extend([
-        "        std::uint32_t control = element_count;",
-        "        bindings.push_back({&control, sizeof(control), false});",
         f"        const std::uint64_t groups64 = (count64 + {product.launch.invocations_per_group - 1}ull) / {product.launch.invocations_per_group}ull + 1ull;",
         "        if (groups64 > std::numeric_limits<std::uint32_t>::max()) { fail(\"dispatch group count overflow\"); return; }",
         "        std::string error;",
@@ -665,15 +848,19 @@ def write_spirv_row_source(
         f"            std::fprintf(stderr, \"[turing-spirv:{symbol}] dispatch failed: %s\\n\", error.c_str()); fail(\"Vulkan dispatch failed\"); return;",
         "        }",
     ])
+    if indexed is not None:
+        lines.append("        if (control[5] != 0u) { fail(\"indexed shader validation failed\"); return; }")
     for port in outputs:
         index = output_index[port.slot]
         lines.extend([
             f"        if (!std::all_of(output_scratch[{index}].begin() + static_cast<size_t>(output_bytes[{index}]), output_scratch[{index}].end(), [](std::uint8_t value) {{ return value == 0xA5u; }})) {{",
             f"            std::fprintf(stderr, \"[turing-spirv:{symbol}] published past-end guard failed\\n\"); fail(\"published past-end guard failed\"); return;",
             "        }",
-            "        { void* destination = nullptr; std::uint64_t bytes = 0;",
+            (f"        if (output_bytes[{index}]) {{ void* destination = nullptr; std::uint64_t bytes = 0;"
+             if indexed is not None else "        { void* destination = nullptr; std::uint64_t bytes = 0;"),
             f"          if (nodus_tensor_map(outputs[{index}].id, &destination, &bytes) != NODUS_OK || bytes < output_bytes[{index}]) {{ fail(\"output tensor map failed\"); return; }}",
-            f"          std::memcpy(destination, output_scratch[{index}].data(), static_cast<size_t>(bytes));",
+            f"          std::memcpy(destination, output_scratch[{index}].data(), static_cast<size_t>(" +
+            (f"output_bytes[{index}]" if indexed is not None else "bytes") + "));",
             f"          nodus_tensor_unmap(outputs[{index}].id); }}",
         ])
     lines.extend([
@@ -687,6 +874,7 @@ def write_spirv_row_source(
         "            }",
         "            handle.id = 0; ++pushed;",
         "        }",
+        *(["        ctx.succeeded = true; ctx.flow_taken = true;"] if indexed is not None else []),
         "    }",
         "};", "}", "",
         f"extern \"C\" NODUS_PLUGIN_EXPORT ITool* NODUS_PLUGIN_FACTORY_NAME() {{ return new TuringSpirvTool_{symbol}(); }}",
@@ -703,7 +891,7 @@ def write_spirv_row_source(
 def graph_definition_from_spirv_product(
     product: SpirvProduct, *, stable_id: int, abstract_tensor_type_id: int,
     tool_id: str | None = None, label: str | None = None,
-    slots: int = 4, top_k: int = 1,
+    slots: int = 4, top_k: int = 1, flow_end_tool_id: str = "flow_end",
 ):
     """Derive connectors, named ports, and tensor contracts from Turing."""
 
@@ -733,8 +921,11 @@ def graph_definition_from_spirv_product(
         else:
             dynamic = view.rank - len(view.instance_shape)
             shape = (None,) * dynamic + view.instance_shape
-            authority = port.slot if port.role == "feed" else _extent_feed_slot(product, port.slot)
-            sources = tuple(ShapeSource(refs[authority], axis) for axis in range(dynamic))
+            if isinstance(view.extents_from, tuple):
+                sources = tuple(ShapeSource(refs[slot], axis) for slot, axis in view.extents_from)
+            else:
+                authority = port.slot if port.role == "feed" else _extent_feed_slot(product, port.slot)
+                sources = tuple(ShapeSource(refs[authority], axis) for axis in range(dynamic))
             sources += (None,) * len(view.instance_shape)
         connectors.append(ConnectorDefinition(
             refs[port.slot], port.name, TensorContract(port.dtype, shape, sources),
@@ -750,6 +941,11 @@ def graph_definition_from_spirv_product(
             Input(len(feeds)),
             PluginTool(row_id, len(feeds), len(outputs), ExecutionContract.ABSTRACT_TENSOR_POINTER),
             Output(len(outputs)),
+            # Explicit flow: the shader row is an If whose success arm
+            # publishes its output. A refusal restores inputs and proceeds
+            # to End, preserving the table's normal refusal semantics.
+            *((PluginTool(flow_end_tool_id, 0, 0, ExecutionContract.ABSTRACT_TENSOR_POINTER),)
+              if product.launch.indexed is not None else ()),
         ),
         contract=ExecutionContract.ABSTRACT_TENSOR_POINTER,
     )
@@ -778,10 +974,26 @@ def deploy_spirv_product_graph(
         raise RuntimeError(
             f"loaded tool {loaded_id!r} disagrees with SPIR-V product {base_id!r}"
         )
-    definition = graph_definition_from_spirv_product(
-        product, stable_id=stable_id,
-        abstract_tensor_type_id=graph.abstract_tensor_type_id,
-        tool_id=loaded_id,
-    )
-    graph.apply_definition(definition)
-    return definition, product, {"loaded_tool_id": loaded_id, "staged_source": str(source)}
+    flow_end_tool_id = "flow_end"
+    flow_end_loaded = False
+    try:
+        if product.launch.indexed is not None:
+            flow_end_source = Path(nodus_root) / "module_library" / "source" / "tools" / "flow_end.cpp"
+            flow_end_tool_id = graph.build_plugin_source(flow_end_source, nodus_root=nodus_root,
+                                                         module_library_root=module_library_root)
+            flow_end_loaded = True
+            if not (flow_end_tool_id == "flow_end" or flow_end_tool_id.startswith("flow_end_ver_")):
+                raise RuntimeError("indexed row could not adopt the existing Flow End row")
+        definition = graph_definition_from_spirv_product(
+            product, stable_id=stable_id,
+            abstract_tensor_type_id=graph.abstract_tensor_type_id,
+            tool_id=loaded_id, flow_end_tool_id=flow_end_tool_id,
+        )
+        graph.apply_definition(definition)
+    except Exception:
+        if flow_end_loaded:
+            graph.unload_plugin(flow_end_tool_id)
+        graph.unload_plugin(loaded_id)
+        raise
+    return definition, product, {"loaded_tool_id": loaded_id, "staged_source": str(source),
+                                  **({"flow_end_tool_id": flow_end_tool_id} if product.launch.indexed is not None else {})}

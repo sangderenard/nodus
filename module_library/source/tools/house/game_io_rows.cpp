@@ -1,5 +1,6 @@
 // The SDL Input node, the Joystick Reader and the Game I/O controller chip. Machine code: compiled with
 // STUDIO_MACHINE_ROW, so no shell header opens here, and no machine reads SDL. Each reads only its pins and its table.
+#include "house/video_profile.h"
 #include "nodus_shell_contract.h"
 #include "game_io_rows.h"
 #include "row_settings.h"
@@ -10,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <deque>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -19,14 +21,14 @@ namespace {
 constexpr double stick_dead_zone=.12, stick_look_rate=2.4;   // look rate in radians a second at full stick
 
 // The SDL Input node: its one input is the SDL dump on the house's boundary; it takes each dump apart onto its four
-// wires. Keys and pads are state, so the newest wins; mouse motion adds up until its wire takes it.
+// wires. Keys and pads keep the latest state and every use-button transition. Mouse motion adds up until its wire takes it.
 class SdlInputTool final : public ITool {
 public:
     const char* id_cstr() const noexcept override { return "sdl_input"; }
     // No settings (magic 'HSDI', version 1): the row is its ports.
     bool serialize(OutputArchive& out) const override { house::Writer w{out}; return house::open_settings(w,house::magic("HSDI"),1); }
     bool deserialize(InputArchive& in) override { house::Reader r{in}; return house::open_settings(r,house::magic("HSDI"),1); }
-    const char* name_cstr() const noexcept override { return "Antenna receiver"; }
+    const char* name_cstr() const noexcept override { return "A/V dish receiver"; }
     void initialize(const ToolInitContext&) override {}
     void shutdown() override {}
     void tick(double,HostAPI&) override {}
@@ -46,32 +48,49 @@ public:
         // The shell's input record (nodus_shell_contract.h), taken apart onto this node's wires.
         for (NodusShellInput input{}; ports.consume(ports.host,0,&input,sizeof(input),&used);) {
             if (used!=sizeof(input)) throw std::runtime_error("Invalid shell input record");
+            const bool previous=signals::key_held(keys_,signals::key_e);
+            const bool nav=signals::key_held(keys_,signals::key_n);
             std::copy(std::begin(input.keys),std::end(input.keys),keys_.begin());
+            if (previous!=signals::key_held(keys_,signals::key_e) || nav!=signals::key_held(keys_,signals::key_n)) key_edges_.push_back(keys_);
             for (std::size_t i=0;i<pads_.size();++i) {
                 const auto& pad=input.pads[i];
+                const bool previous=west(pads_[i]);
                 pads_[i]={pad.present,pad.left_x,pad.left_y,pad.right_x,pad.right_y,pad.left_trigger,pad.right_trigger,
                           pad.buttons};
+                if (previous!=west(pads_[i])) pad_edges_[i].push_back(pads_[i]);
             }
             mouse_[0]+=input.mouse_dx;
             mouse_[1]+=input.mouse_dy;
             mouse_[2]=input.mouse_captured;
-            fresh_=true;
+            fresh_.fill(true);
         }
-        if (!fresh_) return;
         const auto send=[&](int pin,const void* data,std::size_t bytes) {
             return ports.can_publish(ports.host,pin,1) && ports.publish(ports.host,pin,data,bytes);
         };
-        send(1,&keys_,sizeof(keys_));
-        if (send(2,&mouse_,sizeof(mouse_))) mouse_[0]=mouse_[1]=0.;
-        send(3,&pads_[0],sizeof(pads_[0]));
-        send(4,&pads_[1],sizeof(pads_[1]));
-        fresh_=false;
+        const auto state=[&](int pin,auto& edges,const auto& latest) {
+            auto& dirty=fresh_[pin-1];
+            if (ports.connected && !ports.connected(ports.host,pin)) { edges.clear(); dirty=false; return; }
+            while (!edges.empty() && send(pin,&edges.front(),sizeof(latest))) {
+                if (edges.size()==1 && edges.front()==latest) dirty=false;
+                edges.pop_front();
+            }
+            if (edges.empty() && dirty && send(pin,&latest,sizeof(latest))) dirty=false;
+        };
+        state(1,key_edges_,keys_);
+        if (fresh_[1] && send(2,&mouse_,sizeof(mouse_))) { mouse_[0]=mouse_[1]=0.; fresh_[1]=false; }
+        state(3,pad_edges_[0],pads_[0]);
+        state(4,pad_edges_[1],pads_[1]);
     }
 private:
+    static bool west(const signals::PadState& pad) {
+        return pad[0]!=0. && ((int64_t(pad[7])>>signals::pad_button_west)&1)!=0;
+    }
     signals::KeySet keys_{};
     signals::MouseHand mouse_{};
     std::array<signals::PadState,2> pads_{};
-    bool fresh_{};
+    std::deque<signals::KeySet> key_edges_;
+    std::array<std::deque<signals::PadState>,2> pad_edges_;
+    std::array<bool,4> fresh_{};
 };
 
 // The Antenna Driver's transmitter: the video mixer's window wire in, the newest frame out on the wire to SDL. A frame is
@@ -82,7 +101,7 @@ class SdlTransmitterTool final : public ITool {
 public:
     ~SdlTransmitterTool() override { if (pending_) nodus_tensor_destroy(pending_); }
     const char* id_cstr() const noexcept override { return "sdl_transmitter"; }
-    const char* name_cstr() const noexcept override { return "Antenna transmitter"; }
+    const char* name_cstr() const noexcept override { return "A/V dish transmitter"; }
     void initialize(const ToolInitContext&) override {}
     void shutdown() override {}
     void tick(double,HostAPI&) override {}
@@ -104,16 +123,18 @@ public:
         if (!context.row_ports) return;
         const auto& ports=*context.row_ports;
         std::size_t used{};
-        for (std::uint64_t frame{}; ports.consume(ports.host,0,&frame,sizeof(frame),&used);) {
+        if (std::uint64_t frame{}; !pending_ && ports.can_publish(ports.host,1,1) && ports.consume(ports.host,0,&frame,sizeof(frame),&used)) {
             if (used!=sizeof(frame) || !pixel_frame_valid(frame)) {
                 if (used==sizeof(frame) && frame) nodus_tensor_destroy(frame);
                 throw std::runtime_error("Invalid window video frame");
             }
-            if (pending_) nodus_tensor_destroy(pending_);
+            nodus::video_profile::mark("antenna_in",frame);
             pending_=frame;
         }
-        if (pending_ && ports.can_publish(ports.host,1,1) && ports.publish(ports.host,1,&pending_,sizeof(pending_)))
+        if (pending_ && ports.can_publish(ports.host,1,1) && ports.publish(ports.host,1,&pending_,sizeof(pending_))) {
+            nodus::video_profile::mark("antenna_out",pending_);
             pending_=0;
+        }
     }
 private:
     std::uint64_t pending_{};
@@ -140,38 +161,48 @@ public:
         context.succeeded=true;
         if (!context.row_ports || !context.object) return;
         const auto& ports=*context.row_ports;
-        std::size_t used{};
-        for (int pin=0;pin<2;++pin)
-            for (signals::PadState state{}; ports.consume(ports.host,pin,&state,sizeof(state),&used);) {
-                if (used!=sizeof(state)) throw std::runtime_error("Invalid gamepad signal");
-                pads_[std::size_t(pin)]=state;
-            }
         const auto& object=*context.object;
         uint64_t count{};
         const char* storage{};
         const auto* select=static_cast<const int64_t*>(object.field(object.host,"select",&count,&storage));
         const auto slot=select?*select:0;
+        const auto capture_use=[&](const signals::PadState& state) {
+            const bool west=state[0]!=0. && ((int64_t(state[7])>>signals::pad_button_west)&1)!=0;
+            if (west && !west_) pending_collect_=true;
+            west_=west;
+        };
+        std::size_t used{};
+        for (int pin=0;pin<2;++pin)
+            for (signals::PadState state{}; ports.consume(ports.host,pin,&state,sizeof(state),&used);) {
+                if (used!=sizeof(state)) throw std::runtime_error("Invalid gamepad signal");
+                pads_[std::size_t(pin)]=state;
+                if (slot==pin+1) capture_use(state);
+            }
         const auto* pad=slot==1||slot==2?&pads_[std::size_t(slot-1)]:nullptr;
         const auto buttons=pad?int64_t((*pad)[7]):0;
         const auto button=[buttons](int index) { return ((buttons>>index)&1)!=0; };
         const bool south=pad && (*pad)[0]!=0. && button(signals::pad_button_south);
         const bool jump=south && !south_;
         south_=south;
-        if (!pad || (*pad)[0]==0.) return;
+        if (pad) capture_use(*pad);
+        else west_=false;
+        if (!pad || (*pad)[0]==0.) { pending_collect_=false; return; }
         const auto axis=[pad](int index) {
             const double value=(*pad)[std::size_t(index)];
             return std::abs(value)<stick_dead_zone?0.:value;
         };
         const double turn=std::max(context.dt,0.)*stick_look_rate;
-        const auto flags=(button(signals::pad_button_left_stick)?signals::player_sprint:0)|(jump?signals::player_jump:0);
+        const auto flags=(button(signals::pad_button_left_stick)?signals::player_sprint:0)|(jump?signals::player_jump:0)|
+                         (pending_collect_?signals::player_pickup:0);
         const signals::PlayerControl control{-axis(signals::pad_left_y),axis(signals::pad_left_x),0.,0.,
                                              axis(signals::pad_right_x)*turn,axis(signals::pad_right_y)*turn,
                                              double(flags),1.};
-        if (ports.can_publish(ports.host,2,1)) ports.publish(ports.host,2,&control,sizeof(control));
+        if (ports.can_publish(ports.host,2,1) && ports.publish(ports.host,2,&control,sizeof(control)))
+            pending_collect_=false;
     }
 private:
     std::array<signals::PadState,2> pads_{};
-    bool south_{};
+    bool south_{}, west_{}, pending_collect_{};
 };
 
 // The Game I/O controller chip: input A is the keyboard and the mouse, input B the Joystick Reader. It adds them
@@ -187,8 +218,9 @@ public:
     void shutdown() override {}
     void tick(double,HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 4; }
+    int32_t row_port_count() const override { return 5; }
     ToolRowPort row_port(int32_t pin) const override {
+        if (pin==4) return {ToolPortKind::Return,1.f,.8f,"show signs",1};
         if (pin==0) return {ToolPortKind::Argument,0.f,.2f,"input A keyboard",sizeof(signals::KeySet)};
         if (pin==1) return {ToolPortKind::Argument,0.f,.45f,"input A mouse",sizeof(signals::MouseHand)};
         if (pin==2) return {ToolPortKind::Argument,0.f,.75f,"input B",sizeof(signals::PlayerControl)};
@@ -201,8 +233,17 @@ public:
         std::size_t used{};
         for (signals::KeySet keys{}; ports.consume(ports.host,0,&keys,sizeof(keys),&used);) {
             if (used!=sizeof(keys)) throw std::runtime_error("Invalid Game I/O keyboard input");
+            if (signals::key_held(keys,signals::key_n) && !signals::key_held(keys_,signals::key_n)) {
+                signs_=!signs_;
+                signs_changed_=true;
+            }
             keys_=keys;
+            const bool collect=signals::key_held(keys_,signals::key_e);
+            if (collect && !collect_) pending_collect_=true;
+            collect_=collect;
         }
+        if (signs_changed_ && ports.can_publish(ports.host,4,1) && ports.publish(ports.host,4,&signs_,1))
+            signs_changed_=false;
         double dx{}, dy{};
         for (signals::MouseHand hand{}; ports.consume(ports.host,1,&hand,sizeof(hand),&used);) {
             if (used!=sizeof(hand)) throw std::runtime_error("Invalid Game I/O mouse input");
@@ -219,20 +260,31 @@ public:
         const bool space=key(signals::key_space)!=0.;
         const bool jump=space && !space_;
         space_=space;
-        if (!play_) return;
+        if (!play_) {
+            // Input still clocks the walker's doors and initial pose when
+            // uncaptured. A neutral packet carries no movement or use command.
+            pending_collect_=false;
+            const signals::PlayerControl idle{};
+            if (ports.can_publish(ports.host,3,1)) ports.publish(ports.host,3,&idle,sizeof(idle));
+            return;
+        }
         auto flags=int64_t(pad[6]);
+        if (flags & signals::player_pickup) pending_collect_=true;
         if (key(signals::key_lshift) || key(signals::key_rshift)) flags|=signals::player_sprint;
         if (jump) flags|=signals::player_jump;
+        if (pending_collect_) flags|=signals::player_pickup;
         if (key(signals::key_lctrl) || key(signals::key_rctrl)) flags|=signals::player_crouch;
         else if (key(signals::key_c)) flags|=signals::player_bend;
         const signals::PlayerControl control{std::clamp(key(signals::key_w)-key(signals::key_s)+pad[0],-1.,1.),
                                              std::clamp(key(signals::key_d)-key(signals::key_a)+pad[1],-1.,1.),
                                              dx,dy,pad[4],pad[5],double(flags),1.};
-        if (ports.can_publish(ports.host,3,1)) ports.publish(ports.host,3,&control,sizeof(control));
+        if (ports.can_publish(ports.host,3,1) && ports.publish(ports.host,3,&control,sizeof(control)))
+            pending_collect_=false;
     }
 private:
     signals::KeySet keys_{};
-    bool play_{}, space_{};
+    bool play_{}, space_{}, collect_{}, pending_collect_{}, signs_changed_{};
+    std::uint8_t signs_=0;
 };
 }
 

@@ -2,6 +2,7 @@
 // The row tool's source, in the module library: the Menu lists it, the canvas compiler inlines it, it builds as its own
 // plugin DLL, and the image registers it from it (src/tensor_state_library_tool.cpp).
 // Its settings (budgets) are its saved state (serialize/deserialize); a row made with no settings has the defaults.
+#include "house/video_profile.h"
 #include "tensor_state_library_tool.h"
 #include "kernel_vulkan_runner.h"
 
@@ -357,6 +358,35 @@ TensorStateLibraryTool::Result TensorStateLibraryTool::handle(
             return Result::Invalid;
         return Result::Ok;
     }
+    if(op==Operation::WriteRegion){
+        const auto owner=address_card_.find(address);
+        if(owner==address_card_.end() || owner->second!=card_id)return Result::CardUnknown;
+        NodusTensorDesc desc{};
+        const auto extent=address_bytes_.at(address);
+        const auto offset=request[4];
+        if(nodus_tensor_describe(payload,&desc)!=NODUS_OK || !desc.total_bytes ||
+           offset>extent || desc.total_bytes>extent-offset)return Result::Invalid;
+        std::vector<std::uint8_t> values(desc.total_bytes);
+        if(nodus_tensor_read(payload,0,values.data(),values.size())!=static_cast<int64_t>(values.size()))
+            return Result::Invalid;
+        return library_->write_region(address,offset,values.data(),values.size()) ? Result::Ok : Result::StateConflict;
+    }
+    if(op==Operation::Scatter){
+        const auto owner=address_card_.find(address);
+        if(owner==address_card_.end() || owner->second!=card_id)return Result::CardUnknown;
+        const auto count=request[4],width=request[5],extent=address_bytes_.at(address);
+        NodusTensorDesc desc{};
+        if(!count || !width || width>extent || count>SIZE_MAX/sizeof(std::uint64_t) ||
+           count>SIZE_MAX/width || nodus_tensor_describe(payload,&desc)!=NODUS_OK)return Result::Invalid;
+        const auto index_bytes=count*sizeof(std::uint64_t),value_bytes=count*width;
+        if(index_bytes>desc.total_bytes || value_bytes!=desc.total_bytes-index_bytes)return Result::Invalid;
+        std::vector<std::uint64_t> indices(count);
+        std::vector<std::uint8_t> values(value_bytes);
+        if(nodus_tensor_read(payload,0,indices.data(),index_bytes)!=static_cast<int64_t>(index_bytes) ||
+           nodus_tensor_read(payload,index_bytes,values.data(),value_bytes)!=static_cast<int64_t>(value_bytes) ||
+           std::any_of(indices.begin(),indices.end(),[&](auto index){return index>=extent/width;}))return Result::Invalid;
+        return library_->scatter(address,indices.data(),indices.size(),values.data(),width) ? Result::Ok : Result::StateConflict;
+    }
     if(op==Operation::Remove){
         if(!address_card_.count(address)||address_card_[address]!=card_id)
             return Result::CardUnknown;
@@ -454,8 +484,10 @@ std::uint64_t TensorStateLibraryTool::choose_target_locked(std::uint64_t program
         if(!worker_targets_.empty()&&std::find(worker_targets_.begin(),worker_targets_.end(),target)==worker_targets_.end())
             continue;
         std::uint64_t average=0;
-        if(const auto work=program?work_performance(ExecutionApi::Vulkan,d,program,lanes):std::nullopt;
+        if(const auto work=program?work_performance(ExecutionApi::Volunteer,d,program,lanes):std::nullopt;
            work&&work->samples)average=work->average_total_ns;
+        else if(const auto work=program?work_performance(ExecutionApi::Vulkan,d,program,lanes):std::nullopt;
+                work&&work->samples)average=work->average_total_ns;
         else if(const auto perf=device_performance(d);perf&&perf->samples)average=perf->average_total_ns;
         const std::uint64_t score=(inflight_by_device_[d]+1)*(average+1);
         if(score<best_score){best_score=score;best=target;}
@@ -472,16 +504,23 @@ void TensorStateLibraryTool::fill_and_settle_locked(std::vector<std::uint64_t>& 
         const std::uint64_t* receipt=slot+1;  // the job row's U64[9]: status, device, ..., work id at 4, ok at 8
         const auto found=outstanding_.find(receipt[4]);
         if(found!=outstanding_.end()){
-            const auto device=static_cast<std::size_t>(receipt[1]);
+            const auto sent=sent_at_.find(receipt[4]);
+            const auto target=sent!=sent_at_.end()?sent->second.target:found->second[5];
+            const auto device=target==kCpuTarget?kCpuTarget:target-1;
             if(device<inflight_by_device_.size()&&inflight_by_device_[device])--inflight_by_device_[device];
-            const bool completed=receipt[1]==kCpuTarget ? receipt[8]>0 : receipt[8]==1;
+            const bool completed=target==kCpuTarget ? receipt[8]>0 : receipt[8]==1;
             if(receipt[0]==0&&completed){
                 ++completed_;
-                if(receipt[1]==kCpuTarget)++completed_by_cpu_;
-                else if(device<completed_by_device_.size())++completed_by_device_[device];
+                if(target==kCpuTarget)++completed_by_cpu_;
+                else {
+                    if(device<completed_by_device_.size())++completed_by_device_[device];
+                    record_work_completion(ExecutionApi::Volunteer,device,found->second[6],found->second[2],
+                                           receipt[6],receipt[7],receipt[3]);
+                }
             }
             else if (receipt[0] == kTerminalWorkFailure) ++failed_;
             else{++retried_;work_queue_.push_front(found->second);}
+            nodus::video_profile::mark("library_ack",found->second[3],found->second[0]);
             if(receipt[0]==0&&completed)settled_.push_back({found->second[0],found->second[1],found->second[3],0});
             else if(receipt[0]==kTerminalWorkFailure)
                 settled_.push_back({found->second[0],found->second[1],found->second[3],kTerminalWorkFailure});
@@ -504,7 +543,7 @@ void TensorStateLibraryTool::fill_and_settle_locked(std::vector<std::uint64_t>& 
         slot[6]=target;
         slot[7]=packet[6];  // the program
         outstanding_[packet[3]]=packet;
-        sent_at_[packet[3]]=std::chrono::steady_clock::now();
+        sent_at_[packet[3]]={std::chrono::steady_clock::now(),target};
         if(target!=kCpuTarget){
             if(inflight_by_device_.size()<target)inflight_by_device_.resize(target,0);
             ++inflight_by_device_[target-1];
@@ -612,7 +651,10 @@ bool TensorStateLibraryTool::cycle_step(ToolStackContext& context) {
                (packet[5]==kCpuTarget ? packet[4]==0 : packet[5]<=device_count())&&
                (!packet[5]||worker_targets_.empty()||
                 std::find(worker_targets_.begin(),worker_targets_.end(),packet[5])!=worker_targets_.end()))
+            {
+                nodus::video_profile::mark("library_order",packet[3],packet[0]);
                 work_queue_.push_back(packet);
+            }
             nodus_tensor_destroy(token);  // the packet is read into the queue; the library keeps nothing else of it
         }else batches_.push_back(token);
     };
@@ -701,6 +743,10 @@ bool TensorStateLibraryTool::cycle_step(ToolStackContext& context) {
                                 needed=words[s]==kSlotWork&&words[s+6]==target;
                             if(needed&&ports.publish(ports.host,static_cast<int32_t>(route+2),&batch,sizeof(batch))){
                                 sent=true;
+                                if (nodus::video_profile::enabled())
+                                    for(std::size_t s=0;s<words.size();s+=kSlotWords)
+                                        if(words[s]==kSlotWork && words[s+6]==target)
+                                            nodus::video_profile::mark("dispatch",words[s+4],words[s+1]);
                                 next_worker_=(route+1)%worker_targets_.size();
                             }
                         }
@@ -719,11 +765,11 @@ bool TensorStateLibraryTool::cycle_step(ToolStackContext& context) {
     // stalled worker shows where it stalls.
     for(const auto& [id,packet]:outstanding_){
         const auto at=sent_at_.find(id);
-        if(at==sent_at_.end()||std::chrono::steady_clock::now()-at->second<std::chrono::seconds(5)||
+        if(at==sent_at_.end()||std::chrono::steady_clock::now()-at->second.when<std::chrono::seconds(5)||
            !said_late_.insert(id).second)continue;
         std::fprintf(stderr,"[tensor library] work %llu (card %llu, target %llu, program %llu) out 5 s with no receipt; "
                      "%zu batches held, %zu queued, %zu outstanding\n",static_cast<unsigned long long>(id),
-                     static_cast<unsigned long long>(packet[0]),static_cast<unsigned long long>(packet[5]),
+                     static_cast<unsigned long long>(packet[0]),static_cast<unsigned long long>(at->second.target),
                      static_cast<unsigned long long>(packet[6]),batches_.size(),work_queue_.size(),outstanding_.size());
     }
     if(context.row_ports&&context.row_ports->publish)
@@ -790,6 +836,11 @@ void TensorStateLibraryTool::execute_stack(ToolStackContext& context) {
 
 TensorStateLibraryTool::GpuLoan TensorStateLibraryTool::borrow_gpu(
     std::uint64_t card,std::uint64_t address,std::size_t device,bool writable){
+    return borrow_gpu_region(card,address,device,0,0,writable);
+}
+TensorStateLibraryTool::GpuLoan TensorStateLibraryTool::borrow_gpu_region(
+    std::uint64_t card,std::uint64_t address,std::size_t device,std::size_t offset,std::size_t span,bool writable,
+    std::size_t resident_first,std::size_t resident_bytes){
     std::uint64_t bytes=0,charge=0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -798,14 +849,28 @@ TensorStateLibraryTool::GpuLoan TensorStateLibraryTool::borrow_gpu(
         if(!library_||client==cards_.end()||owner==address_card_.end()||
            owner->second!=card||device>=client->second.gpu_quota.size())return {};
         bytes=address_bytes_[address];
-        charge=pins_.contains({address,device})?0:bytes;
-        if(charge>client->second.gpu_quota[device]-
-                  client->second.gpu_pinned[device]-client->second.gpu_leased[device])
-            return {};
+        if(!span && !offset)span=bytes;
+        if(!span || offset>bytes || span>bytes-offset)return {};
+        const auto available=client->second.gpu_quota[device]-
+            client->second.gpu_pinned[device]-client->second.gpu_leased[device];
+        const bool pinned=pins_.contains({address,device});
+        if(!resident_bytes){
+            const auto resident=library_->resident_range(address,device);
+            if(resident.first<=offset && resident.second>=offset+span && resident.second>resident.first){
+                resident_first=resident.first;resident_bytes=resident.second-resident.first;
+            }else{
+                resident_first=pinned || bytes<=available?0:offset;
+                resident_bytes=pinned || bytes<=available?bytes:span;
+            }
+        }
+        if(resident_first>offset || resident_first>bytes || resident_bytes>bytes-resident_first ||
+           offset-resident_first>resident_bytes || span>resident_bytes-(offset-resident_first))return {};
+        charge=pinned?0:resident_bytes;
+        if(charge>available)return {};
         client->second.gpu_leased[device]+=charge;
         ++inflight_gpu_loans_;
     }
-    auto lease=library_->lease_gpu(address,device,writable);
+    auto lease=library_->lease_gpu_region(address,device,offset,span,writable,resident_first,resident_bytes);
     if(!lease){
         std::lock_guard<std::mutex> lock(mutex_);
         cards_.at(card).gpu_leased[device]-=charge;
@@ -816,11 +881,15 @@ TensorStateLibraryTool::GpuLoan TensorStateLibraryTool::borrow_gpu(
 }
 TensorStateLibraryTool::CpuLoan TensorStateLibraryTool::borrow_cpu(
     std::uint64_t card,std::uint64_t address,bool writable){
+    return borrow_cpu_region(card,address,0,0,writable,false);
+}
+TensorStateLibraryTool::CpuLoan TensorStateLibraryTool::borrow_cpu_region(
+    std::uint64_t card,std::uint64_t address,std::size_t offset,std::size_t bytes,bool writable,bool preserve_resident){
     std::lock_guard<std::mutex> lock(mutex_);
     const auto owner=address_card_.find(address);
     if(!library_||!cards_.count(card)||owner==address_card_.end()||
        owner->second!=card)return {};
-    return CpuLoan(library_->lease_cpu(address,writable));
+    return CpuLoan(library_->lease_cpu_region(address,offset,bytes,writable,preserve_resident));
 }
 TensorStateLibraryTool::OpenGLBank::OpenGLBank(TensorStateLibraryTool& library,std::uint64_t card,std::size_t device,
         const gp_gl_compute_context& context,const gp_mem_backend_opengl_limits& limits)
@@ -843,32 +912,87 @@ TensorStateLibraryTool::OpenGLBank::~OpenGLBank(){
     library_.cards_.at(card_).gpu_pinned[device_]-=reserved_;
 }
 gp_gl_storage_binding TensorStateLibraryTool::OpenGLBank::view(std::uint64_t address){
-    auto found=buffers_.find(address);
-    if(found==buffers_.end()){
-        const auto source=library_.borrow_cpu(card_,address,false);
-        if(!source)throw std::runtime_error("Cannot borrow OpenGL input from the Tensor State Library");
-        const auto* backend=gp_mem_backend_get_vtable(owner_.get());
-        Buffer buffer(backend->alloc(owner_.get(),source.bytes(),0),gp_mem_backend_release);
-        if(!buffer||!backend->copy_to_backend(buffer.get(),0,source.data(),source.bytes()))
-            throw std::runtime_error(gp_mem_backend_opengl_last_error());
-        found=buffers_.emplace(address,std::move(buffer)).first;
+    return view(address,0,0);
+}
+gp_gl_storage_binding TensorStateLibraryTool::OpenGLBank::view(
+        std::uint64_t address,std::size_t offset,std::size_t bytes){
+    return view(address,offset,bytes,0,0);
+}
+gp_gl_storage_binding TensorStateLibraryTool::OpenGLBank::view(
+        std::uint64_t address,std::size_t offset,std::size_t bytes,
+        std::size_t resident_first,std::size_t resident_bytes){
+    const bool specified=resident_bytes!=0;
+    if(const auto found=buffers_.find(address);found!=buffers_.end() && found->second.buffer){
+        const auto& resident=found->second;
+        if(!bytes && !offset)bytes=resident.state_bytes;
+        if((!resident_bytes || (resident_first==resident.first && resident_bytes==resident.bytes)) &&
+           offset>=resident.first && offset-resident.first<=resident.bytes &&
+           bytes && bytes<=resident.bytes-(offset-resident.first)){
+            gp_gl_storage_binding result{};
+            if(!gp_mem_backend_opengl_storage_view(resident.buffer.get(),0,offset-resident.first,bytes,&result))
+                throw std::runtime_error(gp_mem_backend_opengl_last_error());
+            return result;
+        }
     }
-    gp_gl_storage_binding view{};
-    if(!gp_mem_backend_opengl_storage_view(found->second.get(),0,0,
-                                          gp_mem_backend_size(found->second.get()),&view))
+    const auto source=library_.borrow_cpu(card_,address,false);
+    if(!source)throw std::runtime_error("Cannot borrow OpenGL input from the Tensor State Library");
+    if(!bytes && !offset)bytes=source.bytes();
+    if(!bytes || offset>source.bytes() || bytes>source.bytes()-offset)
+        throw std::runtime_error("OpenGL input slice exceeds the held state");
+    if(!resident_bytes){
+        resident_first=source.bytes()<=reserved_?0:offset;
+        resident_bytes=source.bytes()<=reserved_?source.bytes():bytes;
+    }
+    if(resident_first>offset || resident_first>source.bytes() ||
+       resident_bytes>source.bytes()-resident_first ||
+       offset-resident_first>resident_bytes || bytes>resident_bytes-(offset-resident_first))
+        throw std::runtime_error("OpenGL resident allocation does not contain the requested slice");
+    auto& resident=buffers_[address];
+    if(!resident.buffer || (specified && (resident_first!=resident.first || resident_bytes!=resident.bytes)) || offset<resident.first ||
+       offset-resident.first>resident.bytes || bytes>resident.bytes-(offset-resident.first)){
+        resident.buffer.reset();
+        const auto* backend=gp_mem_backend_get_vtable(owner_.get());
+        resident.buffer=Buffer(backend->alloc(owner_.get(),resident_bytes,0),gp_mem_backend_release);
+        if(!resident.buffer || !backend->copy_to_backend(resident.buffer.get(),0,
+                static_cast<const std::byte*>(source.data())+resident_first,resident_bytes))
+            throw std::runtime_error(gp_mem_backend_opengl_last_error());
+        resident.first=resident_first;
+        resident.bytes=resident_bytes;
+        resident.state_bytes=source.bytes();
+    }
+    gp_gl_storage_binding result{};
+    if(!gp_mem_backend_opengl_storage_view(resident.buffer.get(),0,offset-resident.first,bytes,&result))
         throw std::runtime_error(gp_mem_backend_opengl_last_error());
-    return view;
+    return result;
+}
+void TensorStateLibraryTool::OpenGLBank::copy_slice(
+        std::uint64_t address,std::span<const VulkanStateBank::Range> ranges){
+    const auto found=buffers_.find(address);
+    if(found==buffers_.end() || !found->second.buffer)return;
+    auto& resident=found->second;
+    const auto source=library_.borrow_cpu(card_,address,false);
+    if(!source)throw std::runtime_error("Cannot borrow OpenGL input from the Tensor State Library");
+    const auto* backend=gp_mem_backend_get_vtable(resident.buffer.get());
+    for(const auto& range:ranges){
+        if(range.first>=range.second || range.second>source.bytes())
+            throw std::runtime_error("OpenGL slice exceeds the held state");
+        const auto first=std::max(range.first,resident.first);
+        const auto last=std::min(range.second,resident.first+resident.bytes);
+        if(first<last && !backend->copy_to_backend(resident.buffer.get(),first-resident.first,
+                static_cast<const std::byte*>(source.data())+first,last-first))
+            throw std::runtime_error(gp_mem_backend_opengl_last_error());
+    }
 }
 void TensorStateLibraryTool::OpenGLBank::update(std::uint64_t address,std::size_t offset,
                                                std::span<const std::byte> changed){
-    const auto buffer=buffers_.at(address).get();
-    const auto source=library_.borrow_cpu(card_,address,true);
-    if(!source||offset>source.bytes()||changed.size()>source.bytes()-offset)
-        throw std::runtime_error("OpenGL state update exceeds its resident input");
-    const auto* backend=gp_mem_backend_get_vtable(buffer);
-    if(!backend->copy_to_backend(buffer,offset,changed.data(),changed.size()))
-        throw std::runtime_error(gp_mem_backend_opengl_last_error());
-    std::memcpy(static_cast<std::byte*>(source.data())+offset,changed.data(),changed.size());
+    if(changed.empty())return;
+    {
+        auto region=library_.borrow_cpu_region(card_,address,offset,changed.size(),true);
+        if(!region)throw std::runtime_error("OpenGL state update exceeds its resident input");
+        std::memcpy(region.data(),changed.data(),changed.size());
+    }
+    const VulkanStateBank::Range range{offset,offset+changed.size()};
+    copy_slice(address,std::span(&range,1));
 }
 std::optional<TensorStateLibrary::Spec> TensorStateLibraryTool::describe_state(
     std::uint64_t card,std::uint64_t address) const {

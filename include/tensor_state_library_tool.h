@@ -42,7 +42,7 @@ public:
     bool deserialize(InputArchive& in) override;
     enum class Operation : std::uint64_t {
         Card=1, Put=2, Remove=3, Status=4, ChooseResident=5,
-        Pin=6, Unpin=7, Write=8
+        Pin=6, Unpin=7, Write=8, WriteRegion=9, Scatter=10
     };
     enum class Result : std::uint64_t {
         Ok=0, Invalid=1, CardUnknown=2, Quota=3, StateConflict=4,
@@ -58,7 +58,11 @@ public:
     // Pin and Unpin use address in request[3], device in request[5], and
     // reserve/release that card's GPU quota. Write is Put for an address not yet held, and otherwise copies the
     // payload's bytes over the held state, which must be the card's and of the same size. Other operations ignore
-    // payload.
+    // payload. WriteRegion uses request[4] as a byte offset into an existing
+    // fixed-size state and writes only the payload's extent. Scatter takes
+    // request[4] global linear indices, each naming a value of request[5]
+    // bytes. The payload contains U64[count] indices followed by their packed
+    // values; overlapping indices use the last value in FIFO order.
     //
     // A request may also arrive as one token on the table's Input row, a request packet: a U8[96+n] tensor whose
     // first 96 bytes are the U64[12] request and whose n remaining bytes are its payload (a U8[n] tensor). A machine
@@ -142,6 +146,8 @@ public:
         ~GpuLoan(){reset();}
         void* handle() const noexcept {return lease_.handle();}
         std::size_t bytes() const noexcept {return lease_.bytes();}
+        std::size_t offset() const noexcept {return lease_.offset();}
+        std::size_t resident_origin() const noexcept {return lease_.resident_origin();}
         explicit operator bool() const noexcept {return static_cast<bool>(lease_);}
         void reset() noexcept;
     private:
@@ -169,9 +175,14 @@ public:
     // The library card limits simultaneously leased bytes for that client on each GPU.
     GpuLoan borrow_gpu(std::uint64_t card,std::uint64_t address,
                        std::size_t device,bool writable);
+    GpuLoan borrow_gpu_region(std::uint64_t card,std::uint64_t address,
+                              std::size_t device,std::size_t offset,std::size_t bytes,
+                              bool writable=false,std::size_t resident_first=0,std::size_t resident_bytes=0);
     bool pin_gpu(std::uint64_t card,std::uint64_t address,
                  std::size_t device,bool pinned);
     CpuLoan borrow_cpu(std::uint64_t card,std::uint64_t address,bool writable);
+    CpuLoan borrow_cpu_region(std::uint64_t card,std::uint64_t address,std::size_t offset,
+                              std::size_t bytes,bool writable=false,bool preserve_resident=true);
     // Render state on an existing graphics worker's current context.
     // The returned range stays resident until this bank is released on that lane.
     class OpenGLBank {
@@ -180,6 +191,10 @@ public:
                    const gp_gl_compute_context& context,const gp_mem_backend_opengl_limits& limits);
         ~OpenGLBank();
         gp_gl_storage_binding view(std::uint64_t address);
+        gp_gl_storage_binding view(std::uint64_t address,std::size_t offset,std::size_t bytes);
+        gp_gl_storage_binding view(std::uint64_t address,std::size_t offset,std::size_t bytes,
+                                   std::size_t resident_first,std::size_t resident_bytes);
+        void copy_slice(std::uint64_t address,std::span<const VulkanStateBank::Range> ranges);
         void update(std::uint64_t address,std::size_t offset,std::span<const std::byte> changed);
     private:
         using Buffer=std::unique_ptr<void,decltype(&gp_mem_backend_release)>;
@@ -187,7 +202,11 @@ public:
         std::uint64_t card_;
         std::size_t device_, reserved_;
         Buffer owner_;
-        std::unordered_map<std::uint64_t,Buffer> buffers_;
+        struct Resident {
+            Buffer buffer{nullptr,&gp_mem_backend_release};
+            std::size_t first{},bytes{},state_bytes{};
+        };
+        std::unordered_map<std::uint64_t,Resident> buffers_;
     };
     std::optional<TensorStateLibrary::Spec> describe_state(
         std::uint64_t card,std::uint64_t address) const;
@@ -213,7 +232,7 @@ public:
     void record_completion(std::size_t device,std::uint64_t lease_ns,
                            std::uint64_t dispatch_ns,std::uint64_t total_ns);
     std::optional<DevicePerformance> device_performance(std::size_t device) const;
-    enum class ExecutionApi : std::uint8_t { Cpu=0, Vulkan=1, OpenGL=2 };
+    enum class ExecutionApi : std::uint8_t { Cpu=0, Vulkan=1, OpenGL=2, Volunteer=3 };
     struct WorkPerformance {
         std::uint64_t samples=0,average_lease_ns=0,
                       average_dispatch_ns=0,average_total_ns=0;
@@ -273,7 +292,8 @@ private:
     std::deque<Settled> settled_;  // waiting for room on the settled pin
     std::deque<WorkPacket> work_queue_;
     std::unordered_map<std::uint64_t,WorkPacket> outstanding_;  // work id -> the packet as queued
-    std::unordered_map<std::uint64_t,std::chrono::steady_clock::time_point> sent_at_;  // work id -> when it went out
+    struct SentWork {std::chrono::steady_clock::time_point when;std::uint64_t target;};
+    std::unordered_map<std::uint64_t,SentWork> sent_at_;  // work id -> library's assigned device and send time
     std::unordered_set<std::uint64_t> said_late_;               // work ids already said to be late
     std::vector<std::uint64_t> inflight_by_device_;
     std::deque<std::uint64_t> batches_;                          // batches in hand, oldest first

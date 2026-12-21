@@ -29,20 +29,23 @@ struct PhongAddresses {
     // the job's first program. The shell reports the adapter it opened (shell.gpu); the board picks the worker.
     std::vector<std::pair<std::uint64_t,std::string>> devices;
     std::uint64_t program{};
+    std::uint64_t panorama{};
 };
-// What the four Phong rows are set up with (magic 'HPHG', version 1): the library addresses, the graphics workers and the
+// What the four Phong rows are set up with (magic 'HPHG', version 2): the library addresses, the graphics workers and the
 // digit glyph table. One definition: the rows save and read through it, and the house build lays them with it.
 struct PhongSettings {
     PhongAddresses addresses;
     std::array<int,10> glyphs{};
+    // Number of first-delivery wires on resolve. Older boards have none.
+    std::uint32_t scene_inputs{};
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        if (!house::open_settings(w,house::magic("HPHG"),1)) return false;
+        if (!house::open_settings(w,house::magic("HPHG"),3)) return false;
         const auto& a=addresses;
         w(a.card)(a.frame)(a.image)(a.slime)(a.view)(a.screens)(a.budget)(a.state)(a.objects)(a.program);
         w(std::uint64_t(a.devices.size()));
         for (const auto& [worker,name] : a.devices) w(worker)(name);
-        w(glyphs);
+        w(glyphs)(scene_inputs)(a.panorama);
         return w.ok;
     }
     bool deserialize(InputArchive& in) {
@@ -50,7 +53,8 @@ struct PhongSettings {
         PhongSettings s;
         auto& a=s.addresses;
         std::uint64_t n{};
-        if (!house::open_settings(r,house::magic("HPHG"),1)) return false;
+        std::uint32_t tag{},version{};
+        if (!r(tag)(version).ok || tag!=house::magic("HPHG") || version<1 || version>3) return false;
         r(a.card)(a.frame)(a.image)(a.slime)(a.view)(a.screens)(a.budget)(a.state)(a.objects)(a.program)(n);
         if (!r.ok || n > 256) return false;
         for (std::uint64_t i = 0; i < n; ++i) {
@@ -61,6 +65,8 @@ struct PhongSettings {
             a.devices.emplace_back(worker,std::move(name));
         }
         r(s.glyphs);
+        if (version>=2 && (!r(s.scene_inputs).ok || s.scene_inputs>6)) return false;
+        if (version>=3 && !r(a.panorama).ok) return false;
         if (!r.ok) return false;
         *this=std::move(s);
         return true;
@@ -80,9 +86,16 @@ enum PhongStateInput : int {
 inline constexpr int phong_state_pin = 11;
 // The object store's changes (machines/object_store.h) come in on the pin after the state inputs.
 inline constexpr int phong_objects_pin = phong_state_pin + phong_state_inputs;
-// The resolve chip's last pin: every input packet it writes to the library, also sent on this wire (U8 tensors: the
+// The resolve chip's mirror pin: every input packet it writes to the library, also sent on this wire (U8 tensors: the
 // library request header of 12 words {op, card, 1, address, ...}, then the payload) for the Phong raster row's port.
 inline constexpr int phong_mirror_pin = phong_objects_pin + 1;
+// Cumulative counts survive coalescing and either order of arrival. Only a
+// successfully published frame consumes capacity. No boot token is needed.
+using CameraFrames = std::array<std::uint64_t,2>;
+inline constexpr int phong_sent_pin = phong_mirror_pin+1, phong_ready_pin=phong_sent_pin+1;
+inline constexpr int phong_delivery_pin = phong_ready_pin+1;
+inline constexpr int phong_panorama_pin=phong_delivery_pin+6;
+inline constexpr int raster_sent_pin = 41;
 // The video matrix's routing as the draw needs it: which feeds an output takes, which cables are seated, and the
 // frames the matrix and the VCR still hold.
 struct PhongRouting {
@@ -107,7 +120,7 @@ inline bool phong_retains(const PhongRouting& r, std::uint32_t feed, std::uint64
 }
 // The jobs of the Phong raster row (phong_raster.h), one program each: the frame and feeds, the slime, the inventory images,
 // and the HDR still (an order of the still table, not of the board: it has no library address).
-enum PhongJob : std::uint64_t { phong_job_frame, phong_job_slime, phong_job_image, phong_job_still, phong_jobs };
+enum PhongJob : std::uint64_t { phong_job_frame, phong_job_slime, phong_job_image, phong_job_panorama, phong_job_still, phong_jobs };
 // The graphics worker the render jobs run on: device + 1, the first job's program (job k is program + k), and the view
 // input's length.
 struct PhongDevice { std::uint64_t device{}, program{}; };

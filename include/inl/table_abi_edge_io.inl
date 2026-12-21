@@ -676,6 +676,18 @@ int32_t gp_table_edge_get_tensor_spec(GP_TableContext* ctx, int32_t edge_idx, GP
     return 1;
 }
 
+int32_t gp_table_edge_set_keep(GP_TableContext* ctx, int32_t edge_idx, int32_t keep) {
+    if (!ctx || edge_idx < 0 || keep < 0) return 0;
+    ensure_edge_fifos(ctx);
+    if (static_cast<size_t>(edge_idx) >= ctx->edge_fifos.size()) return 0;
+    auto& fifo = ctx->edge_fifos[static_cast<size_t>(edge_idx)];
+    if (!fifo.impl || !fifo.impl->configured || static_cast<size_t>(keep) > fifo.impl->slots) return 0;
+    fifo.impl->top_k = static_cast<size_t>(keep);
+    fifo.impl->cv.notify_all();
+    fifo.impl->signal(false);
+    return 1;
+}
+
 int32_t gp_table_edge_share(GP_TableContext* ctx, int32_t edge_idx, GP_TableContext* from, int32_t from_edge) {
     if (!ctx || !from) return 0;
     ensure_edge_fifos(ctx);

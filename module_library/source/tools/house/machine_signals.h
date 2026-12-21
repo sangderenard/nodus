@@ -20,12 +20,12 @@ inline bool key_held(const KeySet& keys, int code) {
     return code>=0 && code<512 && ((keys[std::size_t(code>>6)]>>(code&63))&1u);
 }
 // The scancode and gamepad numbering the shell's input record carries (USB HID scancodes, SDL's pad order).
-inline constexpr int key_a=4, key_c=6, key_d=7, key_s=22, key_w=26, key_space=44,
+inline constexpr int key_a=4, key_c=6, key_d=7, key_e=8, key_n=17, key_s=22, key_w=26, key_space=44,
                      key_lctrl=224, key_lshift=225, key_rctrl=228, key_rshift=229;
 inline constexpr int pad_left_x=1, pad_left_y=2, pad_right_x=3, pad_right_y=4;   // index in PadState
-inline constexpr int pad_button_south=0, pad_button_left_stick=7;
+inline constexpr int pad_button_south=0, pad_button_west=2, pad_button_left_stick=7;
 // Action flags; sprint and jump as Walk / Collide's walk reads them, crouch and bend as its posture codes.
-inline constexpr int64_t player_sprint=1, player_jump=2, player_crouch=4, player_bend=8;
+inline constexpr int64_t player_sprint=1, player_jump=2, player_crouch=4, player_bend=8, player_pickup=16;
 
 // Two control frames on one input become one: the newest stick position, look summed, flags combined.
 inline PlayerControl merge_control(PlayerControl into, const PlayerControl& next) {
