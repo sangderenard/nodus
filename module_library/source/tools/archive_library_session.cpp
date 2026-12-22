@@ -7,6 +7,9 @@
 #define NOMINMAX
 #endif
 #include <winsock2.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "bcrypt.lib")
+#endif
 #endif
 #include "house/archive_library_session.h"
 #include "house/archive_gl_replay_job.h"
