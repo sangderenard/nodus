@@ -2196,11 +2196,11 @@ void lay_avatar_learning(HouseBuild& h,Kinds& kinds) {
         h.cable("@"+map+"/"+map_chip+".house_map:"+identity+" hit feedback > "+control+"avatar hit feedback",
                 "bytes "+std::to_string(sizeof(AvatarHitFeedback))+" slots 8 empty skip");
         h.cable(walk+identity+" observation > "+control+"walker observation",
-                "bytes "+std::to_string(sizeof(ActorWalkObservation))+" slots 2 empty skip");
+                "bytes "+std::to_string(sizeof(studio::ActorWalkObservation))+" slots 2 empty skip");
         h.cable(control+"actor order > "+walk+identity+" order",
-                "bytes "+std::to_string(sizeof(WalkOrder))+" slots 1 empty skip");
+                "bytes "+std::to_string(sizeof(studio::WalkOrder))+" slots 1 empty skip");
         h.cable(walk+identity+" receipt > "+control+"actor receipt",
-                "bytes "+std::to_string(sizeof(WalkReceipt))+" slots 1 empty skip");
+                "bytes "+std::to_string(sizeof(studio::WalkReceipt))+" slots 1 empty skip");
     }
 }
 
