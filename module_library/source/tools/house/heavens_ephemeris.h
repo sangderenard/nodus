@@ -14,6 +14,7 @@
 //                              fraction, double, when it changes)   2 heading out (the vane's heading, double, when
 //                              it changes)   3 sky to Phong (the same SkyState, a U8 tensor)
 #include "row_settings.h"
+#include "board_timing_card.h"
 
 #include <cstdint>
 #include <string>
@@ -39,6 +40,10 @@ struct SkyState {
     double cloud_cover{}, rain_mm_h{};
     double revision{};
 };
+// Readback from the same evaluation as the sky. The clock remains relative
+// to the first wall-clock reading; days identifies the absolute UTC moment.
+struct EnvironmentReading { SkyState sky{}; ClockSample clock{}; };
+static_assert(sizeof(SkyState)==27*sizeof(double) && sizeof(EnvironmentReading)==29*sizeof(double));
 struct EphemerisSetup {
     VaneSettings vane{};
     double epoch_days{};                    // until the epoch pin speaks
@@ -47,11 +52,12 @@ struct EphemerisSetup {
     std::uint8_t epoch_taken{};             // a saved first wall-clock reading is already authoritative
     double seconds{};                      // the last accepted game-clock sample
     SkyWeather weather{};                  // the cloud board's last accepted feedback
+    double opportunity{};                  // the accepted clock sample's opportunity
     // The rows' settings as they save them (magic 'HEPH'): the one definition, used by the rows and by the house build.
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        return house::open_settings(w, house::magic("HEPH"), 2) && w(vane)(epoch_days)(period_s)(rated_sun_sine)
-            (epoch_taken)(seconds)(weather).ok;
+        return house::open_settings(w, house::magic("HEPH"), 3) && w(vane)(epoch_days)(period_s)(rated_sun_sine)
+            (epoch_taken)(seconds)(weather)(opportunity).ok;
     }
 };
 // The rows "heavens_ephemeris_in" and "heavens_ephemeris_out"; their settings are an EphemerisSetup (magic 'HEPH').

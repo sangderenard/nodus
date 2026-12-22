@@ -25,6 +25,7 @@
 #include "house/rest_rows.h"
 #include "house/signal_relays.h"
 #include "house/house_map.h"
+#include "house/heavens_ephemeris.h"
 #include "house/vcr_capture.h"
 #include "house/playback_signals.h"
 #include "house/data_dish.h"
@@ -1287,6 +1288,13 @@ void lay_data_dish(HouseBuild& h) {
         h.cable("@"+matrix+"/Video matrix board.video_switch:map frame > @Map image packet.frame_tensor_packet:tensor in",
                 "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip");
         lane("data_map_frame",-1,2,true,"@Map image packet.frame_tensor_packet:tensor out");
+    }
+    if(h.has("map_heavens")) {
+        lane("environment_clock",sizeof(ClockSample),4,false,"@Heavens.heavens_ephemeris_in:0");
+        if(h.has("map_heavens_clouds") && h.has("map_heavens_atmosphere"))
+            h.cable("@"+name+"/network/environment_clock.tcp_byte_stream:receive > @Heavens clouds.heavens_clouds_in:3",
+                    "bytes "+std::to_string(sizeof(ClockSample))+" slots 4 empty skip");
+        lane("environment_state",sizeof(EnvironmentReading),1,true,"@Heavens.heavens_ephemeris_out:environment state",1);
     }
     if(h.has("map_video_lab_vcr")){
         lane("remote_decision",sizeof(studio::navigation::JourneyRequest),4,false,dish+"2");

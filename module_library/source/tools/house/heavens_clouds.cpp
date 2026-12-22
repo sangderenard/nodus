@@ -9,6 +9,7 @@
 #include "common/tensors/abstraction/tensor_abi.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <memory>
 #include <numbers>
@@ -190,9 +191,9 @@ public:
                 slot = value;
             }
         for (ClockSample sample{}; ports.consume(ports.host, 3, &sample, sizeof(sample), &used);)
-            if (used == sizeof(sample) && std::isfinite(sample.seconds)) now_ = sample.seconds;
+            if (used == sizeof(sample) && std::isfinite(sample.seconds) && std::isfinite(sample.opportunity)) now_ = sample.seconds;
         // The question to the card, each ask_s of game time: a fresh packet each time (the card's feed takes it).
-        if ((!asked_ || std::abs(now_ - asked_at_) >= setup_.ask_s) && ports.can_publish(ports.host, 5, 1)) {
+        if ((!asked_ || (now_!=asked_at_ && std::abs(now_ - asked_at_) >= setup_.ask_s)) && ports.can_publish(ports.host, 5, 1)) {
             const std::uint64_t shape[1]{1};
             const double one = 1.;
             const auto packet = nodus_tensor_create(NODUS_DTYPE_F64, 1, shape);
@@ -204,12 +205,13 @@ public:
         }
         // A card pulled, or not yet answered: clear skies.
         const double cover = std::clamp(cover_.value_or(0.), 0., 1.), rain = std::max(0., rain_card_.value_or(0.));
-        if (have_sky_ && (card_changed || !filled_ || std::abs(now_ - filled_at_) >= setup_.refill_s ||
-                          sky_.sun[1] != filled_sun_)) {
+        const std::array<double,3> sun{sky_.sun[0],sky_.sun[1],sky_.sun[2]};
+        if (have_sky_ && (card_changed || !filled_ || (now_!=filled_at_ && std::abs(now_ - filled_at_) >= setup_.refill_s) ||
+                          sun != filled_sun_)) {
             request(f, cover, rain);
             filled_ = true;
             filled_at_ = now_;
-            filled_sun_ = sky_.sun[1];
+            filled_sun_ = sun;
         }
         if (pending_sky_ && ports.can_publish(ports.host, 4, 1)) {
             ports.publish(ports.host, 4, &sky_, sizeof(sky_));
@@ -296,7 +298,8 @@ private:
     SkyState sky_{};
     SkyWeather weather_{};
     std::optional<double> cover_, rain_card_;
-    double now_{}, asked_at_{}, filled_at_{}, filled_sun_{};
+    double now_{}, asked_at_{}, filled_at_{};
+    std::array<double,3> filled_sun_{};
     bool have_sky_{}, asked_{}, filled_{}, pending_sky_{}, pending_weather_{}, pending_texture_{}, pending_garden_{};
 };
 }

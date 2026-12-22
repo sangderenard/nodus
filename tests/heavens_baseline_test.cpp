@@ -9,6 +9,7 @@
 #endif
 #include "house_row_test_ports.h"
 #include <cmath>
+#include <limits>
 #include <map>
 #include <memory>
 #include <string>
@@ -38,7 +39,7 @@ Fields ephemeris_fields() {
     for (const auto* name:{"latitude_deg","longitude_deg","heading_deg","days","sun_x","sun_y","sun_z",
             "sun_elevation_deg","sun_azimuth_deg","sun_declination_deg","moon_x","moon_y","moon_z",
             "moon_elevation_deg","moon_azimuth_deg","moon_illuminated","local_sidereal_deg","ephemeris_ask",
-            "ephemeris_cloud_cover","ephemeris_rain_mm_h"}) f.add(name);
+            "ephemeris_cloud_cover","ephemeris_rain_mm_h","ephemeris_clock_seconds","ephemeris_clock_opportunity"}) f.add(name);
     return f;
 }
 
@@ -99,10 +100,52 @@ int main() {
     assert(resumed["ephemeris_ask"]==1. && resumed["days"]==fields["days"]);
     assert(resumed["heading_deg"]==21. && resumed["latitude_deg"]==41. && resumed["longitude_deg"]==-73.);
     assert(resumed["ephemeris_cloud_cover"]==.4 && resumed["ephemeris_rain_mm_h"]==2.);
+    assert(resumed["ephemeris_clock_seconds"]==3600. && resumed["ephemeris_clock_opportunity"]==1.);
     resumed["ephemeris_ask"]=0.;
     next.send(0,ClockSample{0.,2.}); // deliberate move backwards on the existing clock input
     next.run(*reopened,&resumed.object);
     assert(resumed["ephemeris_ask"]==1. && std::abs(resumed["days"]-1.)<1.e-8);
+
+    auto explicit_clock=std::unique_ptr<ITool>(make_heavens_ephemeris_in());
+    auto sky_out=std::unique_ptr<ITool>(make_heavens_ephemeris_out());
+    EphemerisSetup fixed_clock;
+    fixed_clock.period_s=0.;
+    MemoryOutputArchive fixed_settings;
+    assert(fixed_clock.serialize(fixed_settings));
+    MemoryInputArchive fixed_input(fixed_settings.bytes);
+    assert(explicit_clock->deserialize(fixed_input));
+    auto explicit_fields=ephemeris_fields(); explicit_fields.object.host=&explicit_fields;
+    house_test::Ports command, reply;
+    reply.available[0]=reply.available[4]=true;
+    command.send(2,NodusShellClock{946814400000000000ll,0});
+    command.send(0,ClockSample{0.,10.});
+    command.run(*explicit_clock,&explicit_fields.object);
+    reply.run(*sky_out,&explicit_fields.object);
+    const auto initial=reply.take<EnvironmentReading>(4);
+    assert(initial.clock.seconds==0. && initial.clock.opportunity==10. && initial.sky.days==reply.take<SkyState>(0).days);
+    command.send(0,ClockSample{10.,std::numeric_limits<double>::quiet_NaN()});
+    command.send(0,ClockSample{std::numeric_limits<double>::infinity(),11.});
+    command.run(*explicit_clock,&explicit_fields.object);
+    reply.run(*sky_out,&explicit_fields.object);
+    assert(reply.outputs[4].empty());
+    command.send(0,ClockSample{.1,12.});
+    command.run(*explicit_clock,&explicit_fields.object);
+    reply.available[0]=false; // hold the old evaluation while another change arrives
+    reply.run(*sky_out,&explicit_fields.object);
+    command.send(0,ClockSample{.2,13.});
+    command.run(*explicit_clock,&explicit_fields.object);
+    reply.available[0]=true;
+    reply.run(*sky_out,&explicit_fields.object);
+    const auto first=reply.take<EnvironmentReading>(4);
+    assert(first.clock.seconds==.1 && first.clock.opportunity==12. && first.sky.days==reply.take<SkyState>(0).days);
+    command.run(*explicit_clock,&explicit_fields.object);
+    reply.run(*sky_out,&explicit_fields.object);
+    const auto last=reply.take<EnvironmentReading>(4);
+    assert(last.clock.seconds==.2 && last.clock.opportunity==13. && last.sky.days>first.sky.days);
+    assert(last.sky.days==reply.take<SkyState>(0).days);
+    command.run(*explicit_clock,&explicit_fields.object);
+    reply.run(*sky_out,&explicit_fields.object);
+    assert(reply.outputs[4].empty());
 
     auto clouds=std::unique_ptr<ITool>(make_heavens_clouds_in());
     auto cloud=cloud_fields();
@@ -131,4 +174,10 @@ int main() {
     saved_weather.run(*reopened_clouds,&restored_cloud.object);
     assert(restored_cloud["heavens_cloud_request"]==1.);
     assert(restored_cloud.values["noise"]!=cloud.values["noise"]);
+    restored_cloud["heavens_cloud_request"]=0.;
+    const auto previous_nu=restored_cloud.values["nu"];
+    sky.sun[0]=.5; // same elevation, different azimuth
+    saved_weather.send(0,sky);
+    saved_weather.run(*reopened_clouds,&restored_cloud.object);
+    assert(restored_cloud["heavens_cloud_request"]==1. && restored_cloud.values["nu"]!=previous_nu);
 }

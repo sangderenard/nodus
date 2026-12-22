@@ -217,6 +217,9 @@ void lay_heavens(HouseBuild& h) {
             setup.vane.longitude_deg >> setup.rated_sun_sine;
         if (!lines.front() || table_file.empty()) throw std::runtime_error("Invalid heavens");
     }
+    // The data dish sends explicit environment samples, rather than a running
+    // room tick. Evaluate every changed sample, including a small rewind.
+    if(h.has("map_data_dish"))setup.period_s=0.;
     const auto ephemeris_law = read_law(h, table_file, "heavens' ephemeris law", 1);
 
     // The ephemeris: the weather vane and the shell clock in, the sky out.
@@ -226,6 +229,8 @@ void lay_heavens(HouseBuild& h) {
         cls.add("ephemeris_ask");
         cls.add("ephemeris_cloud_cover");
         cls.add("ephemeris_rain_mm_h");
+        cls.add("ephemeris_clock_seconds");
+        cls.add("ephemeris_clock_opportunity");
         const auto t = machine_table(h, house, "Heavens", cls);
         heavens.ephemeris = t;
         heavens.ephemeris_in = h.row(house, t, "heavens_ephemeris_in", saved(setup));
@@ -282,6 +287,7 @@ void lay_heavens(HouseBuild& h) {
             if (!lines.front() || clouds_file.empty() || cloud_card.empty() || !(clouds.base_m > 0.))
                 throw std::runtime_error("Invalid heavens clouds");
         }
+        if(h.has("map_data_dish"))clouds.ask_s=clouds.refill_s=0.;
         const auto law_table = read_law(h, clouds_file, "heavens' cloud law", 1);
         ClassText cls{"HeavensClouds"};
         const std::uint32_t samples = std::uint32_t(CloudTexture::height) * CloudTexture::width + 1;
