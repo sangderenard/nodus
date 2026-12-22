@@ -946,7 +946,7 @@ add_test(NAME data_dish_geometry_test COMMAND data_dish_geometry_test)
 
 add_executable(projectile_geometry_test tests/projectile_geometry_test.cpp module_library/source/tools/house/projectile_geometry.cpp)
 target_include_directories(projectile_geometry_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
-target_link_libraries(projectile_geometry_test PRIVATE nodus_tensor_core ${NODUS_LINK_LIBS})
+target_link_libraries(projectile_geometry_test PRIVATE nodus_tensor_core ${NODUS_LINK_LIBS} ${CMAKE_DL_LIBS})
 target_compile_features(projectile_geometry_test PRIVATE cxx_std_20)
 target_compile_definitions(projectile_geometry_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
 add_test(NAME projectile_geometry_test COMMAND projectile_geometry_test)

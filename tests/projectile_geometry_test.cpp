@@ -9,6 +9,11 @@
 #include "house_row_test_ports.h"
 #include <chrono>
 #include <memory>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
 
 using namespace studio::machines;
 
@@ -20,7 +25,8 @@ std::uint64_t tensor(std::uint32_t dtype,const std::array<T,N>& values) {
     return token;
 }
 
-int main() {
+int main(int argc,char** argv) {
+    constexpr std::size_t width=128;
     const auto home=std::filesystem::temp_directory_path()/
         ("nodus-projectile-geometry-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     const auto retained=house_test::retained_render_fixture(home);
@@ -73,7 +79,7 @@ int main() {
     entry.vertices=3;entry.part=1;entry.transform=identity;
     ProjectilePlacement exit=entry;
     exit.first=3;exit.pose=1;exit.instance=1;
-    ProjectileGeometrySettings settings{log.generic_string(),package,{entry,exit},4,1e-6};
+    ProjectileGeometrySettings settings{log.generic_string(),package,{entry,exit},width,1e-6};
     auto row=std::unique_ptr<ITool>(make_projectile_geometry());
     MemoryOutputArchive out;assert(settings.serialize(out));
     MemoryInputArchive in(out.bytes);assert(row->deserialize(in));
@@ -86,17 +92,48 @@ int main() {
     ports.available[8]=false;
     ports.run(*row);ports.run(*row);
     assert(ports.outputs[8].empty()&&ports.outputs[11].empty());
-    const auto v0=ports.take<std::uint64_t>(3);
-    std::array<double,12> actual{};
-    assert(nodus_tensor_read(v0,0,actual.data(),sizeof(actual))==sizeof(actual));
-    nodus_tensor_destroy(v0);
-    assert(actual[0]==1.25&&actual[3]==2.5&&actual[6]==0.&&actual[9]==0.);
-    for(int pin=4;pin<=7;++pin)nodus_tensor_destroy(ports.take<std::uint64_t>(pin));
+    std::array<double,width*3> v0{},e1{},e2{};
+    ShotVector origin{},direction{};
+    double t_min{};
+    const auto read_tensor=[&](int pin,auto& values) {
+        auto token=ports.take<std::uint64_t>(pin);
+        assert(nodus_tensor_read(token,0,values.data(),sizeof(values))==sizeof(values));
+        nodus_tensor_destroy(token);
+    };
+    read_tensor(3,v0);read_tensor(4,e1);read_tensor(5,e2);
+    read_tensor(6,origin);read_tensor(7,direction);
+    assert(v0[0]==1.25&&v0[3]==2.5&&v0[6]==0.&&v0[9]==0.);
     ports.available[8]=true;
     ports.run(*row);
-    nodus_tensor_destroy(ports.take<std::uint64_t>(8));
-    const std::array<double,4> distances{1.25,2.5,0,0};
-    const std::array<std::uint8_t,4> mask{1,1,0,0};
+    const auto t_min_token=ports.take<std::uint64_t>(8);
+    assert(nodus_tensor_read(t_min_token,0,&t_min,sizeof(t_min))==sizeof(t_min));
+    nodus_tensor_destroy(t_min_token);
+    std::array<double,width> distances{1.25,2.5};
+    std::array<std::uint8_t,width> mask{1,1};
+    if(argc==2) {
+        // The retained product's verified NODUS BUFFER ABI: six authored
+        // inputs, two outputs, all fixed shapes and no dynamic extents.
+        using Entry=void(*)(void**,std::int32_t*);
+#ifdef _WIN32
+        auto library=LoadLibraryA(argv[1]);assert(library);
+        const auto entry=reinterpret_cast<Entry>(GetProcAddress(library,"posed_ray_triangle_columns"));
+#else
+        auto library=dlopen(argv[1],RTLD_NOW);assert(library);
+        const auto entry=reinterpret_cast<Entry>(dlsym(library,"posed_ray_triangle_columns"));
+#endif
+        assert(entry);
+        distances.fill(0.);mask.fill(0);
+        std::array<void*,8> buffers{v0.data(),e1.data(),e2.data(),origin.data(),
+                                   direction.data(),&t_min,distances.data(),mask.data()};
+        entry(buffers.data(),nullptr);
+        assert(distances[0]==1.25&&distances[1]==2.5&&mask[0]==1&&mask[1]==1);
+        assert(std::all_of(mask.begin()+2,mask.end(),[](auto bit){return bit==0;}));
+#ifdef _WIN32
+        FreeLibrary(library);
+#else
+        dlclose(library);
+#endif
+    }
     ports.send(9,tensor(NODUS_DTYPE_F64,distances));
     ports.run(*row);assert(ports.outputs[11].empty());
     ports.send(10,tensor(NODUS_DTYPE_BOOL,mask));
