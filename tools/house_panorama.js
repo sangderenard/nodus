@@ -32,6 +32,23 @@ export class PanoramaViewer {
     this.mode.addEventListener("change",()=>this.updateLens());
     this.focal.addEventListener("input",()=>this.updateLens());
     this.eyeSwitch?.addEventListener("change",()=>this.draw());
+    let wheelRemainder=0;
+    canvas.addEventListener("wheel",event=>{
+      if(event.ctrlKey)return;
+      event.preventDefault();
+      // A wheel detent commonly arrives as 100 pixels or three lines.
+      const detents=event.deltaY/(event.deltaMode===1?3:event.deltaMode===2?1:100);
+      if(!Number.isFinite(detents)||!detents)return;
+      if(wheelRemainder*detents<0)wheelRemainder=0;
+      wheelRemainder+=detents;
+      const steps=Math.trunc(wheelRemainder);
+      if(!steps)return;
+      wheelRemainder-=steps;
+      const focal=Number(this.focal.value),step=Number(this.focal.step)||1;
+      const next=clamp(focal-steps*step,Number(this.focal.min),Number(this.focal.max));
+      if(next!==focal){this.focal.value=String(next);this.focal.dispatchEvent(new Event("input"));}
+      if(next===Number(this.focal.min)||next===Number(this.focal.max))wheelRemainder=0;
+    },{passive:false});
     let pointer=null;
     this.dragging=false;
     this.lastManualLook=-Infinity;
@@ -138,7 +155,12 @@ export class PanoramaViewer {
     return x>=0&&x<=1&&y>=0&&y<=1?{x,y}:null;
   }
 
-  updateLens(){this.lensKey="";this.draw();}
+  updateLens(){
+    this.focal.setAttribute("aria-valuetext",`${this.focal.value} mm`);
+    this.focal.title=`${this.focal.value} mm`;
+    this.lensKey="";
+    this.draw();
+  }
 
   prepareMapping(){
     const rect=this.canvas.getBoundingClientRect();
