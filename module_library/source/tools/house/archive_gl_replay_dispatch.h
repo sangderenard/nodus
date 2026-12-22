@@ -1,5 +1,6 @@
 #pragma once
 #include "archive_replay.h"
+#include <functional>
 
 namespace studio::machines {
 // The native session owner supplies the event buffer and its ordinary
@@ -21,4 +22,8 @@ struct ArchiveGlReplayDispatchSettings {
     }
 };
 ITool* make_archive_gl_replay_dispatch();
+// The bound session supplies its actual library result extent. The ordinary
+// plugin retains its original four-port contract.
+using ArchiveVariantTake=std::function<std::optional<PanoramaVariantFrame>(const ArchiveRefinementSource&,std::uint64_t)>;
+ITool* make_archive_gl_replay_dispatch(ArchiveVariantTake take);
 }

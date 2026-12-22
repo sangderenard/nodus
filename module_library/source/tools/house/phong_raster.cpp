@@ -3,6 +3,11 @@
 #include "house/video_profile.h"
 #include "phong_raster.h"
 #include "pather_signals.h"
+#if defined(STUDIO_ARCHIVE_PHONG_BOUND)
+#include "archive_phong_renderer.h"
+#include "archive_render_input.h"
+#include "render_package_archive.h"
+#endif
 #include "panorama_projection.h"
 #include "hdr_board.h"
 #include "vcr_capture.h"
@@ -3562,6 +3567,210 @@ std::vector<std::uint8_t> capture_panorama(Raster& raster,const V3& eye,int widt
     return pixels;
 }
 
+#if defined(STUDIO_ARCHIVE_PHONG_BOUND)
+class BoundArchivePhong final : public ArchivePhongRenderer {
+public:
+    BoundArchivePhong(std::filesystem::path archive,const gp_gl_compute_context& context,
+                      const nodus::gpu::OpenGLDeviceIdentity& identity):archive_(std::move(archive)) {
+        std::string error;
+        if(!raster_.borrow_context(context,identity,error))throw std::runtime_error(error);
+    }
+
+    PanoramaVariantFrame draw(ArchiveGlReplayOwner& owner,const ArchiveGlReplayResult& replay,
+                              std::uint64_t generation) override {
+        const auto& source=replay.terminal.receipt.order.target;
+        const auto& request=source.request;
+        const auto log=archive_.parent_path()/"geometry-log";
+        const auto trusted=archive_refinement_source(archive_,request);
+        const auto selected=archived_refinement_exposure(archive_,request);
+        if(!generation || !replay.geometry || replay.terminal.receipt.status!=ArchiveReplayStatus::complete ||
+           !trusted || !selected || trusted->geometry.source_stream!=source.geometry.source_stream ||
+           trusted->geometry.sequence!=source.geometry.sequence || trusted->package!=source.package ||
+           trusted->eye!=source.eye || trusted->room!=source.room ||
+           std::memcmp(&trusted->environment,&source.environment,sizeof(RecordedSky)))
+            throw std::runtime_error("Archive Phong source has no exact matched native exposure");
+
+        const auto refresh=[&](std::uint64_t channel) {
+            const auto size=owner.input_extent(replay.terminal,channel);
+            if(!size || *size>SIZE_MAX)throw std::runtime_error("Archive Phong input directory unavailable");
+            auto& bytes=inputs_[channel];
+            if(!*size) {
+                const bool changed=!bytes.empty();bytes.clear();return changed;
+            }
+            const auto loan=owner.host_input(replay.terminal,channel);
+            if(!loan || loan.bytes()!=*size)throw std::runtime_error("Archive Phong input range unavailable");
+            const auto* start=static_cast<const std::uint8_t*>(loan.data());
+            if(bytes.size()==*size && std::equal(bytes.begin(),bytes.end(),start))return false;
+            bytes.assign(start,start+std::size_t(*size));
+            return true;
+        };
+        const auto object=[&]<class T>(std::uint64_t channel) {
+            T value{};
+            const auto& bytes=inputs_.at(channel);
+            if(bytes.size()!=sizeof(T))throw std::runtime_error("Archive Phong input has the wrong native type");
+            std::memcpy(&value,bytes.data(),sizeof(T));
+            return value;
+        };
+        refresh(render_selected_exposure_channel);
+        const auto exposure=object.operator()<ArchivedRenderExposure>(render_selected_exposure_channel);
+        if(std::memcmp(&exposure,&*selected,sizeof(exposure)))throw std::runtime_error("Replay exposure differs from the recorded draw");
+        const std::string package(source.package.begin(),source.package.end());
+        const bool package_changed=package_id_!=package;
+        if(package_changed) {
+            const auto verified=verify_render_package(log,package);
+            if(!verified)throw std::runtime_error("Archive native render package is unavailable");
+            package_path_=verified->directory;
+            std::ifstream property(package_path_/"studio-property.sdl.txt",std::ios::binary);
+            if(!property)throw std::runtime_error("Archive Studio property unavailable");
+            property_.assign(std::istreambuf_iterator<char>(property),{});
+        }
+        static constexpr const char* names[]{"pbr","phong","enamel","texstack","inventory-materials"};
+        bool recreate=package_changed || source.geometry.source_stream!=source_stream_ || !raster_.studio() || !same_views(*replay.geometry);
+        std::map<std::string,std::vector<std::uint8_t>> changed;
+        for(std::size_t k=0;k<5;++k) {
+            const bool updated=refresh(8+k);
+            const auto& bytes=inputs_[8+k];
+            if(k<4 && bytes.empty())throw std::runtime_error("Archive material table missing");
+            if(updated || package_changed) {
+                if(k==4 || materials_[names[k]].size()!=bytes.size())recreate=true;
+                materials_[names[k]]=bytes;
+                if(k<4)changed[names[k]]=bytes;
+            }
+        }
+        if(refresh(40))recreate=true;
+        // The source-list's presence distinguishes an explicitly empty list
+        // from the authored defaults. The existing length directory carries
+        // contents; the source packet records whether a list was ever given.
+        const bool sources_given=bool(geometry_archive_latest_input(log,source.geometry,34));
+        if(sources_given!=sources_given_)recreate=true;
+        std::array<bool,std::size_t(Screen::count)> changed_screens{};
+        for(std::size_t k=0;k<changed_screens.size();++k) {
+            const bool dimensions=refresh(render_screen_size_channel+k);
+            const bool pixels=refresh(render_screen_pixels_channel+k);
+            changed_screens[k]=dimensions||pixels;
+            if(changed_screens[k] && inputs_[render_screen_pixels_channel+k].empty())recreate=true;
+        }
+        if(!recreate && !changed.empty() && !raster_.studio()->set_material_tables(changed))recreate=true;
+        if(recreate) {
+            const auto mesh=owner.host_mesh(replay.terminal);
+            if(!mesh)throw std::runtime_error("Archive mesh bounds range unavailable");
+            raster_.load_bound_studio(package_path_.string(),property_,materials_,
+                {static_cast<const std::uint8_t*>(mesh.data()),mesh.bytes()},*replay.geometry);
+            const auto& assignment=inputs_[40];
+            if(assignment.size()%8)throw std::runtime_error("Archive material assignments malformed");
+            std::vector<std::uint32_t> pairs(assignment.size()/4);
+            if(!pairs.empty()) {
+                std::memcpy(pairs.data(),assignment.data(),assignment.size());
+                raster_.studio()->set_instance_materials(pairs.data(),pairs.size()/2);
+            }
+            views_=*replay.geometry;
+            package_id_=package;
+            source_stream_=source.geometry.source_stream;
+            sources_given_=sources_given;
+        }
+        auto& studio=*raster_.studio();
+        auto& in=studio.inputs();
+        in=StudioInputs{};
+        for(auto channel:{13ull,14ull,15ull,20ull,21ull,26ull,27ull,32ull,33ull,34ull})refresh(channel);
+        in.sky=object.operator()<SkyState>(15);
+        if(std::memcmp(&*in.sky,&source.environment.sky,sizeof(SkyState)))throw std::runtime_error("Archive sky source mismatch");
+        if(!inputs_[13].empty())in.sky_texture=std::make_shared<SkyTexture>(object.operator()<SkyTexture>(13));
+        if(!inputs_[14].empty())in.clouds=std::make_shared<CloudTexture>(object.operator()<CloudTexture>(14));
+        if((in.sky_texture?in.sky_texture->revision:0.)!=source.environment.sky_texture_revision ||
+           (in.clouds?in.clouds->revision:0.)!=source.environment.cloud_texture_revision)
+            throw std::runtime_error("Archive sky texture source mismatch");
+        if(!inputs_[20].empty()) {
+            const auto console=object.operator()<std::array<double,6>>(20);
+            std::copy_n(console.begin(),4,in.console_view.begin());
+            std::copy_n(console.begin()+4,2,in.console_inset.begin());
+        }
+        if(!inputs_[21].empty())in.player_pixel=object.operator()<std::array<double,2>>(21);
+        const auto lines=[&](std::uint64_t channel) {
+            const auto& bytes=inputs_.at(channel);
+            return std::istringstream(std::string(bytes.begin(),bytes.end()));
+        };
+        {
+            auto lamps=lines(26),supply=lines(27),groups=lines(32),levels=lines(33),sources=lines(34);
+            std::string name,group;
+            std::array<double,4> lamp{};
+            while(lamps>>std::quoted(name)>>lamp[0]>>lamp[1]>>lamp[2]>>lamp[3])in.lamps[name]=lamp;
+            int position{};
+            while(supply>>std::quoted(name)>>position)in.supply[name]=position;
+            while(groups>>std::quoted(name))in.group_names.push_back(name);
+            double level{};
+            while(levels>>std::quoted(name)>>level)in.light_levels[name]=level;
+            while(sources>>std::quoted(name)>>std::quoted(group))in.light_sources.emplace_back(name,group);
+            std::sort(in.light_sources.begin(),in.light_sources.end());
+            in.light_sources.erase(std::unique(in.light_sources.begin(),in.light_sources.end()),in.light_sources.end());
+            in.light_sources_given=sources_given;
+        }
+        const auto panel=render_mirror_channel+phong_state_panel;
+        refresh(panel);
+        if(!inputs_[panel].empty()) {
+            const auto state=object.operator()<PhongPanelState>(panel);
+            for(int lane=0;lane<phong_lanes;++lane)in.lanes[std::size_t(lane)]=lane_settings(state,lane);
+            for(std::size_t i=0;i<in.digits.size();++i)in.digits[i]=state.powered?int(state.digits[i]):0;
+            in.have_lanes=true;
+        }
+        const auto lighting=render_mirror_channel+phong_state_lighting;
+        refresh(lighting);
+        if(!inputs_[lighting].empty() && !studio.set_lighting(inputs_[lighting]))
+            throw std::runtime_error("Archive light source record malformed");
+        const auto camera=render_mirror_channel+phong_state_camera;
+        refresh(camera);
+        if(!inputs_[camera].empty()) {
+            const auto& bytes=inputs_[camera];
+            if(bytes.size()%sizeof(double) || bytes.size()<15*sizeof(double))throw std::runtime_error("Archive camera state malformed");
+            std::vector<double> status(bytes.size()/sizeof(double));
+            std::memcpy(status.data(),bytes.data(),bytes.size());
+            if(!std::isfinite(status[14]) || status[14]<0. || status[14]>double(status.size()-15) ||
+               std::floor(status[14])!=status[14])throw std::runtime_error("Archive camera mask malformed");
+            in.camera.present=true;in.camera.request=std::uint64_t(status[0]);in.camera.group_revision=std::uint64_t(status[4]);
+            in.camera.high_detail=status[5]!=0.;in.camera.sampled=status[6]!=0.;
+            in.camera.group_mask.assign(status.begin()+15,status.begin()+15+std::size_t(status[14]));
+        }
+        for(std::size_t k=0;k<changed_screens.size();++k) {
+            const auto& rgba=inputs_[render_screen_pixels_channel+k];
+            if(rgba.empty() || (!recreate && !changed_screens[k]))continue;
+            const auto dimensions=object.operator()<std::array<int,2>>(render_screen_size_channel+k);
+            if(dimensions[0]<=0 || dimensions[1]<=0 || std::uint64_t(dimensions[0])*std::uint64_t(dimensions[1])*4!=rgba.size())
+                throw std::runtime_error("Archive screen input dimensions mismatch");
+            studio.set_screen(Screen(k),rgba.data(),dimensions[0],dimensions[1]);
+        }
+        const auto headers=geometry_archive_mesh_headers(log,source.geometry);
+        const auto poses=owner.host_poses(replay.terminal);
+        if(!headers || !poses || poses.bytes()%sizeof(GeometryPose))throw std::runtime_error("Archive draw geometry metadata unavailable");
+        auto metadata=studio.bind_geometry_metadata(
+            {static_cast<const GeometryPose*>(poses.data()),poses.bytes()/sizeof(GeometryPose)},*headers);
+        // The exact existing native high-quality path uses all lighting and
+        // shadow exposures, plus its common panorama stitch and automatic eye.
+        const auto rgba=capture_panorama(raster_,source.eye,int(request.width),int(request.height),exposure.ev,false);
+        const auto pixels=make_frame(rgba,int(request.width),int(request.height));
+        if(!pixels)throw std::runtime_error("Archive Phong could not allocate the VCR frame");
+        PanoramaVariantFrame result{};
+        result.variant=request.variant;
+        result.exposure.frame={{request.variant.node.take_ticket,source.eye,source.room,request.width,request.height},pixels,generation};
+        result.exposure.environment=source.environment;
+        result.exposure.geometry=source.geometry;
+        return result;
+    }
+private:
+    bool same_views(const ArchiveGlGeometryViews& next) const {
+        if(!views_ || views_->context_id!=next.context_id)return false;
+        const auto equal=[](const auto& a,const auto& b){return a.buffer==b.buffer && a.offset==b.offset && a.bytes==b.bytes;};
+        return equal(views_->mesh,next.mesh) && equal(views_->poses,next.poses);
+    }
+    std::filesystem::path archive_,package_path_;
+    std::string package_id_,property_;
+    Raster raster_;
+    std::optional<ArchiveGlGeometryViews> views_;
+    std::map<std::uint64_t,std::vector<std::uint8_t>> inputs_;
+    std::map<std::string,std::vector<std::uint8_t>> materials_;
+    std::uint64_t source_stream_{};
+    bool sources_given_{};
+};
+#endif
+
 // The live forward camera already reads a native RGBA8 frame. Reuse its exact pixels for any
 // projection contained by one rectilinear view; the mapping changes only with the lens and gate.
 struct PlayerLensMap {
@@ -4835,5 +5044,12 @@ std::vector<float> phong_raster_draw_one(const PhongRasterSettings& settings, in
     }
 }
 
+#if defined(STUDIO_ARCHIVE_PHONG_BOUND)
+std::unique_ptr<ArchivePhongRenderer> make_archive_phong_renderer(
+    const std::filesystem::path& archive,const gp_gl_compute_context& context,
+    const nodus::gpu::OpenGLDeviceIdentity& identity) {
+    return std::make_unique<BoundArchivePhong>(archive,context,identity);
+}
+#endif
 ITool* make_phong_raster() { return new PhongRasterRowImpl; }
 } // namespace studio::machines

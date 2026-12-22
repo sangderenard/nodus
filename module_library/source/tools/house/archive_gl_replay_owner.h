@@ -71,13 +71,12 @@ public:
     }
     // A typed renderer can read small producer-owned material/light inputs
     // from exactly the library range and declared input length. No GPU readback.
-    nodus::gpu::TensorStateLibraryTool::CpuLoan host_input(const ArchiveReplayTerminal& source,std::uint64_t channel) {
+    std::optional<std::uint64_t> input_extent(const ArchiveReplayTerminal& source,std::uint64_t channel) {
         if(source.receipt.status!=ArchiveReplayStatus::complete || source.receipt.order.card!=card_)return {};
         const auto slot=archive_replay_slot(channel);
         if(!slot)return {};
         const auto& order=source.receipt.order;
         const auto& directory=order.input_lengths;
-        const auto& binding=order.inputs[*slot];
         const auto relative=*slot*sizeof(std::uint64_t);
         if(relative>directory.capacity || sizeof(std::uint64_t)>directory.capacity-relative ||
            directory.offset>SIZE_MAX-relative)return {};
@@ -88,8 +87,15 @@ public:
             if(!loan)return {};
             std::memcpy(&bytes,loan.data(),sizeof(bytes));
         }
-        if(!bytes || !binding.address || bytes>binding.capacity || binding.offset>SIZE_MAX || bytes>SIZE_MAX-binding.offset)return {};
-        return library_.borrow_cpu_region(card_,binding.address,std::size_t(binding.offset),std::size_t(bytes),false,true,true);
+        return bytes;
+    }
+    nodus::gpu::TensorStateLibraryTool::CpuLoan host_input(const ArchiveReplayTerminal& source,std::uint64_t channel) {
+        const auto bytes=input_extent(source,channel);
+        const auto slot=archive_replay_slot(channel);
+        if(!bytes || !*bytes || !slot)return {};
+        const auto& binding=source.receipt.order.inputs[*slot];
+        if(!binding.address || *bytes>binding.capacity || binding.offset>SIZE_MAX || *bytes>SIZE_MAX-binding.offset)return {};
+        return library_.borrow_cpu_region(card_,binding.address,std::size_t(binding.offset),std::size_t(*bytes),false,true,true);
     }
 private:
     nodus::gpu::TensorStateLibraryTool::CpuLoan host_geometry(const ArchiveReplayTerminal& source,

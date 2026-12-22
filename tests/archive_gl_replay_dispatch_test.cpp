@@ -1,4 +1,5 @@
 #include "house/archive_gl_replay_dispatch.h"
+#include "house/archive_variant_result.h"
 #include "tensor_state_library_tool.h"
 #include "value_types.h"
 #ifdef NDEBUG
@@ -74,7 +75,7 @@ int main() {
     pins.run(*dispatch);
     assert(pins.inputs[0].size()==2 && pins.outputs[1].empty());
     pins.available[1]=true;
-    const auto execute_event=[&](std::uint64_t generation,ArchiveReplayEventKind kind,std::uint64_t status) {
+    const auto execute_event=[&](std::uint64_t generation,ArchiveReplayEventKind kind,std::uint64_t status,std::function<void()> before_receipt={}) {
         pins.run(*dispatch);
         const auto store=pins.take<std::uint64_t>(1);
         std::array<std::uint64_t,Library::kRequestWords> words{};
@@ -107,6 +108,7 @@ int main() {
         std::array<std::uint64_t,10> slot{};
         assert(nodus_tensor_read(batch,0,slot.data(),sizeof(slot))==sizeof(slot));
         assert(slot[0]==7 && slot[4]==generation && slot[6]==Library::kCpuTarget && slot[7]==program);
+        if(before_receipt)before_receipt();
         // CPU fixture supplies a regular worker receipt, not a real GL identity.
         slot={9,status,Library::kCpuTarget,1,10,generation,address,0,10,status?0ull:1ull};
         assert(nodus_tensor_write(batch,0,slot.data(),sizeof(slot))==sizeof(slot));
@@ -131,5 +133,51 @@ int main() {
     const auto rejected=pins.take<ArchiveReplayTerminal>(3);
     assert(rejected.receipt.status==ArchiveReplayStatus::gl_rejected &&
            rejected.receipt.library_status==Library::kTerminalWorkFailure);
+    // The bound path reads the actual library-owned result after the matching
+    // worker settles. A blocked VCR port preserves the one owned frame and
+    // prevents another event from overwriting the result range.
+    constexpr std::uint64_t result_address=102;
+    library_run(request(Library::Operation::Write,result_address,sizeof(PanoramaVariantFrame)));
+    assert(native.take<Library::Settled>(settled_pin)[3]==0);
+    const ArchiveReplayBinding binding{result_address,0,sizeof(PanoramaVariantFrame)};
+    dispatch.reset(make_archive_gl_replay_dispatch([&](const ArchiveRefinementSource& source,std::uint64_t generation) {
+        return take_archive_variant_result(library,card,binding,source,generation);
+    }));
+    MemoryInputArchive bound_config(config.bytes);
+    assert(dispatch->deserialize(bound_config) && dispatch->row_port_count()==5);
+    auto& source=terminal.receipt.order.target;
+    source.request={{{42,0},1,0},4,2};
+    source.eye={1.,2.,3.};source.room=-1;source.geometry={11,12};
+    pins.send(0,archive_replay_event_tensor(ArchiveReplayEventKind::receipt,terminal,2));
+    pins.run(*dispatch);
+    assert(pins.inputs[0].size()==1 && pins.outputs[1].empty());
+    pins.available[4]=true;
+    std::uint64_t pixel_token{};
+    execute_event(81,ArchiveReplayEventKind::receipt,0,[&] {
+        const std::uint64_t shape[]{2,4,4};
+        pixel_token=nodus_tensor_create(NODUS_DTYPE_U8,3,shape);
+        PanoramaVariantFrame variant{};
+        variant.variant=source.request.variant;
+        variant.exposure.frame={{42,source.eye,source.room,4,2},pixel_token,81};
+        variant.exposure.environment=source.environment;variant.exposure.geometry=source.geometry;
+        assert(!write_archive_variant_result(library,card,binding,variant,source,82));
+        assert(write_archive_variant_result(library,card,binding,variant,source,81));
+        assert(!write_archive_variant_result(library,card,binding,variant,source,81));
+        pins.available[4]=false;
+    });
+    pins.send(0,archive_replay_event_tensor(ArchiveReplayEventKind::receipt,terminal,2));
+    pins.run(*dispatch);
+    assert(pins.outputs[4].empty() && pins.outputs[3].empty() && pins.inputs[0].size()==1);
+    pins.available[4]=true;
+    pins.run(*dispatch);
+    const auto variant=pins.take<PanoramaVariantFrame>(4);
+    const auto actual=pins.take<ArchiveReplayTerminal>(3);
+    assert(variant.exposure.frame.pixels==pixel_token && actual.receipt.status==ArchiveReplayStatus::complete);
+    nodus_tensor_destroy(pixel_token);
+    // A settlement that has no matching output does not advertise a render.
+    execute_event(82,ArchiveReplayEventKind::receipt,0);
+    pins.run(*dispatch);
+    assert(pins.outputs[4].empty());
+    assert(pins.take<ArchiveReplayTerminal>(3).receipt.status==ArchiveReplayStatus::gl_rejected);
     library.shutdown();
 }
