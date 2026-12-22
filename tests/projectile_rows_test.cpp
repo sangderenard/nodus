@@ -65,7 +65,7 @@ void trigger() {
 constexpr std::size_t width=4;
 template<class Law> struct Board {
     std::int64_t batch_count{},batch_sent{},batch_computed{};
-    double batch_ready{};
+    double batch_ready{},batch_many{};
     std::array<std::uint8_t,width*sizeof(typename Law::Order)> records{};
     std::map<std::string,std::array<double,width>> columns;
     ToolTableObject object{
@@ -80,6 +80,9 @@ template<class Law> struct Board {
             }
             if (std::strcmp(name,"batch_ready")==0) {
                 *count=1; *kind="float64"; return &b.batch_ready;
+            }
+            if (std::strcmp(name,"batch_many")==0) {
+                *count=1; *kind="float64"; return &b.batch_many;
             }
             if (std::strcmp(name,"batch_records")==0) {
                 *count=b.records.size(); *kind="uint8"; return b.records.data();
@@ -112,7 +115,7 @@ void trajectory() {
     order.state.mass_kg=.01;
     p.send(0,order);
     p.run(input,&board.object);
-    assert(board.batch_ready==1. && board.batch_count==2);
+    assert(board.batch_ready==1. && board.batch_count==2 && board.batch_many==1.);
     const std::array<double,width> masses{.008,.01,.008,.008};
     assert(board.columns["mass_kg"]==masses);
     assert(board.columns["dt"][0]==.0002 && board.columns["dt"][3]==.0002);
@@ -146,7 +149,7 @@ void trajectory() {
     assert(first.end.flight_s==order.dt_s && first.kinetic_energy_j==12.);
     assert(p.outputs[0].empty() && board.batch_count==0 && board.batch_computed==0);
     p.run(input,&board.object);
-    assert(board.batch_count==1 && board.batch_ready==1. && p.inputs[0].empty());
+    assert(board.batch_count==1 && board.batch_ready==1. && board.batch_many==0. && p.inputs[0].empty());
 }
 
 } // namespace

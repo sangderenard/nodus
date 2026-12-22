@@ -2077,6 +2077,73 @@ int add_table_machine(NodusHeadlessGraph* top, NodusHeadlessGraph* canvas, const
     return module;
 }
 
+void lay_projectile_boards(HouseBuild& h) {
+    const auto bytes=[&](const std::string& file) {
+        const auto text=read_text(h.packaged(file));
+        if (text.empty()) throw std::runtime_error("Missing projectile board settings "+file);
+        return Bytes(text.begin(),text.end());
+    };
+    for (auto& row:h.lines_of("map_projectile_trigger_board")) {
+        const auto placement=q(row), settings=q(row);
+        if (!row || placement.empty() || settings.empty()) throw std::runtime_error("Invalid projectile trigger board");
+        Layout spec;
+        spec.work.push_back(Row{"projectile_trigger",bytes(settings)});
+        board(h,h.place_parent(placement),placement,cls("ProjectileTrigger"),spec);
+    }
+    std::map<std::pair<std::string,std::uint64_t>,Row> kernels;
+    for (auto& row:h.lines_of("map_projectile_kernel")) {
+        const auto name=q(row);
+        gpu::CpuLawSettings law;
+        row>>law.batch;
+        law.dll=h.packaged(q(row)).string(); law.entry=q(row);
+        law.id="nodus.machine."+name+".b"+std::to_string(law.batch);
+        law.steps=1; law.layout={}; law.layout.kind=gpu::CpuLawLayout::Kind::Law;
+        const auto columns=[&](std::vector<std::uint32_t>& target) {
+            std::uint32_t count{}; row>>count;
+            if (!row || count>256) throw std::runtime_error("Invalid projectile law column list");
+            while (count--) {
+                const auto id=std::uint32_t(law.columns.size());
+                law.columns.push_back(q(row)); target.push_back(id); law.layout.per_sample.push_back(id);
+            }
+        };
+        columns(law.layout.inputs); columns(law.layout.outputs);
+        std::uint32_t aliases{}; row>>aliases;
+        if (!row || aliases>256) throw std::runtime_error("Invalid projectile law passthrough");
+        while (aliases--) {const auto dest=q(row),src=q(row);law.passthrough.emplace_back(dest,src);}
+        if (!row || !law.layout.valid() || !law.batch) throw std::runtime_error("Invalid projectile compiled law "+name);
+        gpu::CpuFabricDispatchTool tool;
+        if (!tool.configure(law) || !kernels.emplace(std::make_pair(name,law.batch),row_of("cpu_fabric_dispatch",tool)).second)
+            throw std::runtime_error("Projectile compiled law refused "+name);
+    }
+    for (auto& row:h.lines_of("map_projectile_law_board")) {
+        const auto placement=q(row), kind=q(row), law=q(row);
+        std::uint64_t batch{}; row>>batch;
+        const auto class_file=q(row), settings=q(row);
+        if (!row || batch<2 || !kernels.contains({law,1}) || !kernels.contains({law,batch}))
+            throw std::runtime_error("Missing scalar or batch projectile law "+law);
+        Layout spec;
+        const auto adapter=bytes(settings);
+        studio::machines::FieldInitSettings computed;
+        computed.set_one("batch_computed",std::int64_t(1));
+        spec.work.push_back(Row{"projectile_"+kind+"_in",adapter});
+        spec.work.push_back(flow(h,"flow_if","batch_ready",1));
+        spec.work.push_back(flow(h,"flow_if","batch_many",0));
+        spec.work.push_back(kernels.at({law,1}));
+        spec.work.push_back(flow(h,"flow_end"));
+        spec.work.push_back(flow(h,"flow_if","batch_many",1));
+        spec.work.push_back(kernels.at({law,batch}));
+        spec.work.push_back(flow(h,"flow_end"));
+        spec.work.push_back(row_of("field_init",computed));
+        spec.work.push_back(flow(h,"flow_end"));
+        spec.work.push_back(Row{"projectile_"+kind+"_out",adapter});
+        board(h,h.place_parent(placement),placement,with_power(read_text(h.packaged(class_file))),spec);
+    }
+    // These are physical computation cards, not a flight integrator. Keep
+    // the trigger's game admission cable absent until its native flight and
+    // posed geometry owner is declared, so firing cannot consume an item
+    // into a disconnected launch.
+}
+
 void lay_learning(HouseBuild& h, Kinds& kinds) {
     std::string owner, product;
     for (auto& s : h.lines_of("map_learning")) {
@@ -2283,6 +2350,7 @@ void build_compute(HouseBuild& h) {
     lay_video(h, laid ? &rack : nullptr);
     lay_slime(h, laid ? &rack : nullptr);
     lay_view(h, rack);
+    lay_projectile_boards(h);
     Kinds kinds;
     lay_learning(h, kinds);
     lay_tones(h, kinds);

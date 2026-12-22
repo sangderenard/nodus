@@ -28,6 +28,15 @@ public:
     }
     std::int64_t& count(const char* name) const { return *column<std::int64_t>(name,"int64",1); }
     double& ready() const { return *column<double>("batch_ready","float64",1); }
+    void select_width(std::int64_t count) const {
+        // Old saved classes have no independent scalar/batch selector. A
+        // newly laid board's existing flow gates use this physical field.
+        std::uint64_t size{};
+        const char* storage{};
+        auto* field=object_.field(object_.host,"batch_many",&size,&storage);
+        if (field && size==1 && storage && !std::strcmp(storage,"float64"))
+            *static_cast<double*>(field)=count>1?1.:0.;
+    }
     template<class T> T record(std::uint64_t width,std::uint64_t lane) const {
         T record{};
         const auto* base=column<std::uint8_t>("batch_records","uint8",width*sizeof(T));
@@ -208,7 +217,7 @@ public:
             throw std::runtime_error("Projectile batch counters");
         if constexpr (Input) {
             fields.ready()=0.;
-            if (count) { fields.ready()=computed?0.:1.; return; }
+            if (count) { fields.select_width(count); fields.ready()=computed?0.:1.; return; }
             Order first{};
             for (;std::uint64_t(count)<width_;) {
                 Order order{};
@@ -224,6 +233,7 @@ public:
             for (std::uint64_t lane=std::uint64_t(count);lane<width_;++lane)
                 Law::fill(fields,width_,lane,first);
             fields.ready()=1.;
+            fields.select_width(count);
         } else {
             if (!computed) return;
             while (sent<count && p.can_publish(p.host,0,1)) {
