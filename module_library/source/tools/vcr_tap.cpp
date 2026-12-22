@@ -45,6 +45,7 @@ public:
         if (!context.row_ports) return;
         const auto& p=*context.row_ports;
         std::size_t bytes{};
+        bool trace_pair=false;
         const auto publish_order=[&](const VcrOrder& order) {
             if(settings_.paired_camera<2)return p.publish(p.host,3,&order,sizeof(order))!=0;
             const auto frame=order.operation==VcrOperation::frame && camera_;
@@ -62,6 +63,11 @@ public:
                         (next.operation!=VcrOperation::begin && next.operation!=VcrOperation::finish))
                         throw std::runtime_error("Invalid VCR DVI control");
                     control_=next;
+                    trace_pair=true;
+                    if(nodus::video_profile::enabled())
+                        std::fprintf(stderr,"[vcr DVI] control ticket=%llu operation=%u anchored=%u passthrough=%u format=%u eye=(%.17g %.17g %.17g)\n",
+                            static_cast<unsigned long long>(next.ticket),static_cast<unsigned>(next.operation),next.camera.panoramic,
+                            unsigned(passthrough),unsigned(settings_.paired_camera),next.camera.eye[0],next.camera.eye[1],next.camera.eye[2]);
                     finish_wait_frame_=passthrough && next.operation==VcrOperation::finish && next.ticket==ticket_ && ticket_;
                 }
         }
@@ -84,6 +90,7 @@ public:
                 throw std::runtime_error("Invalid VCR DVI frame");
             }
             recorded_=!ticket_;
+            nodus::video_profile::mark("vcr_dvi_frame",frame_,ticket_);
         }
         if (settings_.paired_camera && !camera_) {
             RecordedGeometryExposure exposure{};
@@ -91,12 +98,24 @@ public:
             if (!p.consume(p.host,4,&exposure,expected,&bytes)) return;
             if (bytes!=expected || !exposure.camera.frame_order) throw std::runtime_error("Invalid VCR camera pose");
             camera_=exposure;
+            trace_pair=true;
+            if(nodus::video_profile::enabled())
+                std::fprintf(stderr,"[vcr DVI] camera frame=%llu bytes=%zu panoramic=%u eye=(%.17g %.17g %.17g) geometry=%llu/%llu\n",
+                    static_cast<unsigned long long>(exposure.camera.frame_order),bytes,exposure.camera.panoramic,
+                    exposure.camera.eye[0],exposure.camera.eye[1],exposure.camera.eye[2],
+                    static_cast<unsigned long long>(exposure.geometry.source_stream),static_cast<unsigned long long>(exposure.geometry.sequence));
         }
         if (anchored_begin()) {
             if (!settings_.paired_camera) throw std::runtime_error("A camera-anchored VCR begin requires paired DVI");
             // The begin boundary belongs to the first paired frame from the
             // requested departure eye. Earlier frames continue down the live
             // DVI intact, before the VCR is armed. No armed frame is skipped.
+            if(trace_pair && nodus::video_profile::enabled())
+                std::fprintf(stderr,"[vcr DVI] anchor ticket=%llu frame=%llu match=%u stream_space=%u expected=(%.17g %.17g %.17g) actual=(%.17g %.17g %.17g)\n",
+                    static_cast<unsigned long long>(control_->ticket),static_cast<unsigned long long>(camera_->camera.frame_order),
+                    unsigned(camera_->camera.panoramic && camera_->camera.eye==control_->camera.eye),unsigned(p.can_publish(p.host,3,1)),
+                    control_->camera.eye[0],control_->camera.eye[1],control_->camera.eye[2],
+                    camera_->camera.eye[0],camera_->camera.eye[1],camera_->camera.eye[2]);
             if (camera_->camera.panoramic && camera_->camera.eye==control_->camera.eye) {
                 if (!p.can_publish(p.host,3,1) || !publish_order(*control_)) return;
                 ticket_=control_->ticket;
