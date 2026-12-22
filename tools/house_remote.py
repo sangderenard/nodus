@@ -39,6 +39,8 @@ DECISION = struct.Struct("<iiI44s")
 PAGE_SIZE = 52 + 32 * DECISION.size
 ROOM_QUERY = struct.Struct("<QiI")
 ROOM_ANSWER_SIZE = 8 + PAGE_SIZE + 4
+HAL_ORDER = struct.Struct("<Q192s")
+HAL_REPLY = struct.Struct("<QIiiI3d512s")
 GEOMETRY_HEADER = struct.Struct("<IIIIQQQII")
 
 
@@ -204,6 +206,8 @@ class GraphTransport:
         self.current_node = 0
         self.recording_progress = {}
         self.room_answers = {}
+        self.hal_orders = {}
+        self.hal_replies = {}
         self.geometry_delivery = GeometryDelivery()
         self.map_state_packet = None
         self.map_frame_packet = None
@@ -318,6 +322,13 @@ class GraphTransport:
                 for connection in self.ports.values():connection.poll()
                 if was_ready and not self.native_ready():
                     self.interrupted.update(ticket for ticket,result in self.results.items() if result is None)
+                    for ticket,result in self.hal_replies.items():
+                        if result is None:self.hal_replies[ticket]={"ticket":ticket,"interrupted":True}
+                while (packet:=self.consume("hal_navigation_reply",HAL_REPLY.size)) is not None:
+                    ticket,status,room,portal,_,x,y,z,message=HAL_REPLY.unpack(packet)
+                    if ticket in self.hal_orders:
+                        self.hal_replies[ticket]={"ticket":ticket,"status":status,"room":room,"portal":portal,
+                                                  "eye":[x,y,z],"text":message.split(b"\0",1)[0].decode("utf-8","replace")}
                 while (packet:=self.consume("data_geometry")) is not None:
                     self.geometry_delivery.accept(packet)
                 while (packet:=self.consume("data_map_state")) is not None:
@@ -385,6 +396,16 @@ class GraphTransport:
                 return 503
             self.requests[ticket]=request
             self.results[ticket]=None
+            return 202
+
+    def submit_hal(self,ticket,command):
+        with self.lock:
+            if ticket in self.hal_orders:
+                return 202 if self.hal_orders[ticket]==command else 409
+            if not self.publish("hal_navigation_order",HAL_ORDER.pack(ticket,command)):
+                return 503
+            self.hal_orders[ticket]=command
+            self.hal_replies[ticket]=None
             return 202
 
     def respawn(self, ticket):
@@ -524,6 +545,20 @@ def handler_for(transport, recordings, token):
         def do_POST(self):
             if not self.allowed():
                 return
+            if self.path=="/api/hal/navigation":
+                if "hal_navigation_order" not in getattr(transport,"ports",{}):
+                    return self.json(404,{"error":"Native HAL navigation unavailable"})
+                try:
+                    length=int(self.headers.get("Content-Length","0"))
+                    if not 0<length<=1024:raise ValueError()
+                    body=json.loads(self.rfile.read(length))
+                    ticket=body["ticket"]
+                    command=body["command"].encode("utf-8")
+                    if type(ticket)!=int or not 0<ticket<2**53 or not 0<len(command)<192 or b"\0" in command:raise ValueError()
+                except (ValueError,KeyError,TypeError,AttributeError):
+                    return self.json(400,{"error":"Expected a ticket and text command of at most 191 UTF-8 bytes"})
+                status=transport.submit_hal(ticket,command)
+                return self.json(status,{"ticket":ticket,"result":f"/api/hal/navigation/{ticket}"} if status==202 else {"error":"HAL command unavailable or conflicting ticket"})
             if self.path=="/api/object_decisions":
                 if "object_decision" not in getattr(transport,"ports",{}):
                     return self.json(404,{"error":"Native object path unavailable"})
@@ -694,6 +729,14 @@ def handler_for(transport, recordings, token):
                 return self.wfile.write(body)
             if not self.allowed():
                 return
+            if match:=re.fullmatch(r"/api/hal/navigation/(\d{1,16})",self.path):
+                ticket=int(match.group(1))
+                with transport.lock:
+                    known=ticket in transport.hal_replies
+                    reply=transport.hal_replies.get(ticket)
+                if not known:return self.json(404,{"error":"Unknown HAL ticket"})
+                if reply is None:return self.json(202,{"ticket":ticket})
+                return self.json(200,reply)
             if self.path == "/api/environment/state":
                 if "environment_state" not in getattr(transport,"ports",{}):
                     return self.json(404,{"error":"Native environment state unavailable"})

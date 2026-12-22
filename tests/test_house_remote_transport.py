@@ -14,7 +14,7 @@ import threading
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from house_remote import DECISION, PAGE_SIZE, RESULT, PLAYBACK_PRESENTED, PLAYBACK_TRIGGER, PLAYBACK_EVENT, OBJECT_REQUEST, GEOMETRY_HEADER, GeometryDelivery, GraphTransport, DataPort, decode_page, decode_result, handler_for
+from house_remote import DECISION, PAGE_SIZE, RESULT, PLAYBACK_PRESENTED, PLAYBACK_TRIGGER, PLAYBACK_EVENT, OBJECT_REQUEST, HAL_ORDER, HAL_REPLY, GEOMETRY_HEADER, GeometryDelivery, GraphTransport, DataPort, decode_page, decode_result, handler_for
 from portal_catalog import load_portal_catalog
 from http.server import ThreadingHTTPServer
 
@@ -47,6 +47,22 @@ class TransportFixture:
 
 
 class RemoteTransportTest(unittest.TestCase):
+    def test_hal_text_is_transmitted_as_native_order(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            transport=GraphTransport(root/"house.canvas",root/"data-ports.json")
+            sender=DataPort(dict(port=18770,bytes=200,slots=4,outgoing=False))
+            receiver=DataPort(dict(port=18771,bytes=560,slots=1,outgoing=True))
+            sender.socket=receiver.socket=object()
+            receiver.received_this_connection=True
+            transport.ports.update(hal_navigation_order=sender,hal_navigation_reply=receiver)
+            self.assertEqual(HAL_REPLY.size,560)
+            self.assertEqual(transport.submit_hal(91,b"go entry gallery"),202)
+            self.assertEqual(bytes(sender.pending[0])[8:],HAL_ORDER.pack(91,b"go entry gallery"))
+            self.assertEqual(transport.submit_hal(91,b"go entry gallery"),202)
+            self.assertEqual(transport.submit_hal(91,b"look"),409)
+            self.assertIsNone(transport.hal_replies[91])
+
     def test_disconnected_inflight_route_reports_interruption(self):
         with tempfile.TemporaryDirectory() as folder:
             transport=TransportFixture({}, {})
