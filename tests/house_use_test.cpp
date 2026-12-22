@@ -6,6 +6,7 @@
 #include "house/freight_lift.h"
 #include "house/journey_follow.h"
 #include "house/walk_collide.h"
+#include "house/avatar_projector.h"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -370,23 +371,47 @@ void local_map_occupant() {
     }};
     Ports pins;
     const int local_pin=map_console::pins+7;
+    const int avatar_pin=map_console::pins+8;
+    pins.available[avatar_pin]=true;
+    auto projector=std::unique_ptr<ITool>(make_avatar_projector());
+    MemoryOutputArchive bodies;
+    assert((AvatarProjectorSettings{{10,11}}.serialize(bodies)));
+    MemoryInputArchive body_settings(bodies.bytes);
+    assert(projector->deserialize(body_settings));
+    Ports projection;
     MapOrder moved{MapOrder::occupant,0,1};
     moved.feet={4.,0.,3.};
     pins.send(local_pin,moved);
     pins.run(*map,&object);
     assert(state.i64["occupant_room"][0]==1 && state.feet[0]==4. && state.feet[2]==3.);
     assert(state.i64["occupant_count"][0]==1 && state.i64["occupant_identity"][0]=='P');
+    projection.send(2,pins.take<std::uint64_t>(avatar_pin));
+    projection.run(*projector); // backpressure retains both body changes
+    assert(projection.outputs[3].empty());
+    projection.available[3]=true;
+    projection.run(*projector);
+    const auto local_body=projection.take<WalkEdit>(3),empty_body=projection.take<WalkEdit>(3);
+    assert(local_body.index==10 && local_body.values[12]==4. && local_body.values[14]==3. && local_body.values[0]==1.);
+    assert(empty_body.index==11 && empty_body.values[0]==0. && empty_body.values[15]==1.);
     MapOrder web{MapOrder::occupant,0,0};
     web.feet={1.,0.,2.};
     std::ranges::copy(std::string_view("web-test"),web.identity.begin());
     pins.send(map_console::pins+5,web);
     pins.run(*map,&object);
     assert(state.i64["occupant_count"][0]==2 && state.feet[3]==1. && state.feet[0]==4.);
+    projection.send(2,pins.take<std::uint64_t>(avatar_pin));
+    projection.run(*projector);
+    const auto web_body=projection.take<WalkEdit>(3);
+    assert(web_body.index==11 && web_body.values[12]==1. && web_body.values[14]==2. && web_body.values[0]==1.);
+    assert(projection.outputs[3].empty());
     state.i64["occupant_flags"][0]=map_console::frozen;
     moved.feet={6.,0.,5.};
     pins.send(local_pin,moved);
     pins.run(*map,&object);
     assert(state.feet[0]==4. && state.feet[3]==1.);
+    projection.send(2,pins.take<std::uint64_t>(avatar_pin));
+    projection.run(*projector);
+    assert(projection.outputs[3].empty());
 }
 }
 

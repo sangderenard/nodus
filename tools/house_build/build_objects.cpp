@@ -32,6 +32,7 @@
 #include "house/inventory_poses.h"
 #include "house/object_store.h"
 #include "house/unit_register.h"
+#include "house/walk_signals.h"
 #include "house/walk_world.h"
 #include "machine_table.h"
 #include "table_object.h"
@@ -252,6 +253,20 @@ void lay_house_map(HouseBuild& h) {
             throw std::runtime_error("Invalid local walker map machine");
         h.cable("@"+walker+".walk_collide:local move > @"+circuit+"/"+chip+".house_map:local moves",
                 "bytes "+std::to_string(sizeof(studio::machines::MapOrder))+" slots 64 empty skip");
+    }
+    if (h.has("map_avatar_pose")) {
+        std::string walker,circuit,board,chip,resident,projector;
+        auto boards=h.lines_of("map_walk_board");
+        auto map=h.lines_of("map_machine");
+        auto rack=h.lines_of("map_resident_rack");
+        if(boards.size()!=1 || !(boards.front()>>std::quoted(walker)) ||
+           map.size()!=1 || !(map.front()>>std::quoted(circuit)>>std::quoted(board)>>std::quoted(chip)) ||
+           rack.size()!=1 || !(rack.front()>>std::quoted(resident)>>std::quoted(projector)))
+            throw std::runtime_error("Invalid avatar projector map machine");
+        h.cable("@"+circuit+"/"+chip+".house_map:avatar state > @Avatar Projector board.avatar_projector:occupants",
+                "bytes 8 slots 4 type abstract-tensor dtype 2 empty skip");
+        h.cable("@Avatar Projector board.avatar_projector:occupant poses > @"+walker+".walk_collide:edits",
+                "bytes "+std::to_string(sizeof(studio::machines::WalkEdit))+" slots 64 empty skip");
     }
     // The walker is laid earlier. Connect its independent actors when the
     // receiving map register actually has its row and ports.

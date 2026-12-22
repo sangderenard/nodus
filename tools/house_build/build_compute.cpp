@@ -2208,7 +2208,22 @@ void lay_resident(HouseBuild& h) {
     // The Avatar Projector: each Resident receipt in, the Resident's body pose out to Walk / Collide.
     {
         Layout spec;
-        spec.work.push_back({"avatar_projector", {}});
+        studio::machines::AvatarProjectorSettings projector;
+        auto bodies=h.lines_of("map_avatar_pose");
+        if(!bodies.empty()) {
+            auto occupancy=h.lines_of("map_occupancy");
+            std::size_t capacity{};
+            if(occupancy.size()!=1 || !(occupancy.front()>>capacity) || capacity==0 || capacity>4096)
+                throw std::runtime_error("Invalid avatar occupant capacity");
+            projector.poses.resize(capacity);
+            for(auto& body:bodies) {
+                std::size_t slot{}; std::int32_t pose{};
+                if(!(body>>slot>>pose) || slot>=capacity || pose<=0 || projector.poses[slot])
+                    throw std::runtime_error("Invalid authored avatar pose");
+                projector.poses[slot]=pose;
+            }
+        }
+        spec.work.push_back(row_of("avatar_projector",projector));
         int first = 0;
         const int t = board(h, avatar, "Avatar Projector board", cls("AvatarProjector"), spec, &first);
         port_in(avatar, "pose", t, pin(first, 0), bytes_fifo(sizeof(Receipt), 4));
