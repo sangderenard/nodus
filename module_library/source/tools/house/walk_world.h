@@ -84,6 +84,7 @@ struct Collider {
     Vec center, radius, minimum, maximum;
     std::array<Vec, 3> axes;
     void update(const Mat& matrix);
+    std::optional<double> ray_hit(const Mat& matrix,const Vec& eye,const Vec& heading,double reach) const;
 };
 
 enum class WalkOperation : std::int64_t { reset = 1, look, use, doors, walk, stop, place, open_door, spawn, dial, fire };
@@ -94,6 +95,13 @@ struct WalkCommand {
 };
 struct WalkOrder { std::int64_t ticket{}; WalkCommand command{}; };
 struct WalkReceipt { std::int64_t ticket{}, result{}; };
+// Exact actuator observation for an independently controlled actor, sampled after its accepted command.
+struct ActorWalkObservation {
+    WalkReceipt receipt{};
+    std::int64_t room{-1};
+    std::array<double,3> eye{};
+    double yaw{},pitch{},eye_level{},sensitivity{},move_speed{};
+};
 
 struct WalkActor {
     Vec position{};

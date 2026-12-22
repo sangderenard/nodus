@@ -132,6 +132,12 @@ inline std::optional<ArchiveNodeSource> archived_node(const std::filesystem::pat
     if(source.geometry)source.geometry_index=geometry_archive_index(archive.parent_path()/"geometry-log",*source.geometry);
     return source;
 }
+inline std::optional<ArchiveNodeSource> object_journey_source(const std::filesystem::path& archive,
+                                                            const navigation::ObjectJourneyRequest& request) {
+    const auto source=archived_node(archive,{request.source_node,playback_panorama_frame});
+    if(!source || source->room!=request.room || !source->geometry || !source->geometry_index)return {};
+    return source;
+}
 
 // A deferred source order is a typed data packet for the native replay lane.
 // It is not a GPU ticket. Replay must use these exact archived inputs.

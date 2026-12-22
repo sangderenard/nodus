@@ -84,7 +84,25 @@ public:
             closest_=std::numeric_limits<double>::infinity();
             stalled_=0.;
         }
-        if (next_==points_.size()) return finish(true);
+        if (next_==points_.size()) {
+            if(plan_.action==JourneyAction::approach_object) {
+                const auto offset=plan_.threshold-world.eye(actor);
+                const auto yaw=std::atan2(offset[2],offset[0]);
+                const auto pitch=std::clamp(std::atan2(offset[1],std::hypot(offset[0],offset[2])),-1.35,1.35);
+                const auto turn=std::remainder(yaw-actor.yaw,2.*std::acos(-1.));
+                const auto tilt=pitch-actor.pitch;
+                const auto limit=2.5*dt;
+                const auto sensitivity=world.sensitivity>0.?world.sensitivity:1.;
+                world.apply(actor,{WalkOperation::stop});
+                world.apply(actor,{WalkOperation::look,{std::clamp(turn,-limit,limit)/sensitivity,
+                                                         -std::clamp(tilt,-limit,limit)/sensitivity}});
+                if(std::abs(turn)>limit+.02 || std::abs(tilt)>limit+.02) {
+                    world.apply(actor,{WalkOperation::walk,{dt,0.,0.,0.}});
+                    return {};
+                }
+            }
+            return finish(true);
+        }
         const auto& point=points_[next_];
         if (distance<=.075) {
             // The horizontal waypoint is reached but the requested landing

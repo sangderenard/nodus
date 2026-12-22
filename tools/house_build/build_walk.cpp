@@ -406,6 +406,37 @@ void lay_walker(HouseBuild& h) {
     for (const auto& room:settings.places) nav.rooms.push_back({room.name,room.surfaces});
     for (const auto& box:settings.world.colliders)
         if (!box.surface && !leaves.contains(box.pose)) nav.solids.push_back(box);
+    if(h.has("map_data_dish") && h.has("map_video_lab_vcr")) {
+        nav.object_archive=(h.home/"vcr").generic_string();
+        for(const auto& box:settings.world.colliders)
+            if(!box.surface)nav.object_occluders.push_back(box);
+        std::set<std::size_t> portable;
+        for(auto& line:h.lines_of("inventory_portable")) {
+            std::size_t index{};
+            if(line>>index)portable.insert(index);
+        }
+        std::size_t index{};
+        for(auto& line:h.lines_of("inventory_part")) {
+            navigation::ObjectFace face;
+            std::string label;
+            int tool{};
+            const bool movable=portable.contains(index++);
+            if(!(line>>std::quoted(face.identity)>>std::quoted(label)>>face.pose>>tool))continue;
+            for(auto& x:face.center)line>>x;
+            for(auto& x:face.normal)line>>x;
+            line>>face.radius;
+            const auto slash=face.identity.find('/');
+            const auto dot=face.identity.rfind('.');
+            if(!line || movable || tool || face.pose<0 || face.identity.size()>=128 ||
+               slash==std::string::npos || dot==std::string::npos || dot<=slash || !(face.radius>0.))continue;
+            const auto room=places.find(face.identity.substr(0,slash));
+            if(room==places.end() || studio::dot(face.normal,face.normal)<.5)continue;
+            face.room=room->second;
+            face.owner=face.identity.substr(0,dot);
+            face.normal=studio::unit(face.normal);
+            nav.object_faces.push_back(std::move(face));
+        }
+    }
     if (h.has("map_freight_lift")) {
         auto lines=h.lines_of("map_freight_lift");
         auto& r=lines.front();
@@ -543,6 +574,9 @@ void lay_walker(HouseBuild& h) {
                     "bytes 8 slots 4 type abstract-tensor empty any");
             h.cable(remote+"journey request > @"+card+".pather:journey request",
                     "bytes "+std::to_string(sizeof(navigation::JourneyRequest))+" slots 4 empty skip");
+            if(!nav.object_archive.empty())
+                h.cable(remote+"object journey request > @"+card+".pather:object journey request",
+                        "bytes "+std::to_string(sizeof(navigation::ObjectJourneyRequest))+" slots 4 empty skip");
             h.cable("@"+walk_board+".walk_collide:journey result > "+remote+"journey result",
                     "bytes "+std::to_string(sizeof(navigation::JourneyResult))+" slots 4 empty any");
             h.cable(remote+"journey tick > @"+walk_board+".walk_collide:journey tick",
@@ -560,6 +594,9 @@ void lay_walker(HouseBuild& h) {
                 }
                 playback.navigation=nav;
                 playback.navigation.solids.clear(); // room resolution only, no routing search
+                playback.navigation.object_faces.clear();
+                playback.navigation.object_occluders.clear();
+                playback.navigation.object_archive.clear();
                 const auto playback_board=walk_board.substr(0,walk_board.rfind('.'))+".playback_presented";
                 const int presented=h.table(canvas,playback_board);
                 h.table_class(canvas,presented,std::string("nodus.table-class.v1\nclass PlaybackPresented\n")+kPowerBoardFields);

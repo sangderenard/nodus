@@ -16,7 +16,17 @@ struct Answer { std::uint64_t ticket; double metres; }; // negative if unreachab
 // The result is a byte tensor: header followed by count XYZ triples of
 // float64 foot positions. A caller executes the route through Walk / Collide.
 struct JourneyRequest { std::uint64_t ticket; int room, portal; std::uint64_t source_node{}; };
-enum class JourneyAction : std::int32_t { blocked, approach_portal, approach_button, cancelled };
+// A separate native order for a scene click from a trusted panorama node.
+// The pather resolves the ray to an authored face; the client supplies no destination.
+enum class ObjectSide : std::uint32_t { selected, opposite };
+struct ObjectJourneyRequest {
+    std::uint64_t ticket{},source_node{};
+    std::int32_t room{-1};
+    ObjectSide side{ObjectSide::selected};
+    std::array<double,3> direction{};
+};
+static_assert(sizeof(ObjectJourneyRequest)==48);
+enum class JourneyAction : std::int32_t { blocked, approach_portal, approach_button, cancelled, approach_object };
 struct JourneyHeader {
     std::uint64_t ticket{};
     int room{}, portal{}, destination_room{-1};
@@ -24,6 +34,7 @@ struct JourneyHeader {
     std::uint64_t count{};
     std::array<double,3> threshold{};
     std::array<double,3> departure_eye{};
+    char object[128]{}; // native authored identity, only populated for an object journey
 };
 struct JourneyResult {
     std::uint64_t ticket{};

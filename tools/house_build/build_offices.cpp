@@ -1307,6 +1307,7 @@ void lay_data_dish(HouseBuild& h) {
             const auto recorder=word(recording,"Lab VCR board");
             const auto session="@"+recorder+"/Remote decision.remote_session:";
             lane("backbone_decision",sizeof(studio::navigation::JourneyRequest),4,false,session+"11");
+            lane("object_decision",sizeof(studio::navigation::ObjectJourneyRequest),4,false,session+"16");
             h.cable("@"+name+".data_dish:decision out > "+session+"decision request",
                     "bytes "+std::to_string(sizeof(studio::navigation::JourneyRequest))+" slots 4 empty skip");
             h.cable(session+"decision result > @"+name+".data_dish:result in",

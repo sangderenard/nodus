@@ -64,6 +64,25 @@ void Collider::update(const Mat& matrix) {
     maximum = moved + extent;
 }
 
+std::optional<double> Collider::ray_hit(const Mat& matrix,const Vec& eye,const Vec& heading,double reach) const {
+    const auto from=eye-point(matrix,center);
+    double enter=.02,leave=reach;
+    for(int axis=0;axis<3 && enter<=leave;++axis) {
+        const auto along=direction(matrix,axes[axis]);
+        const auto speed=dot(heading,along),offset=dot(from,along);
+        const auto extent=radius[axis]*dot(along,along);
+        if(std::abs(speed)<1e-8) {
+            if(std::abs(offset)>extent)leave=-1.;
+        } else {
+            const auto [near,far]=std::minmax({(-extent-offset)/speed,(extent-offset)/speed});
+            enter=std::max(enter,near);
+            leave=std::min(leave,far);
+        }
+    }
+    if(enter<=leave && enter<reach)return enter;
+    return {};
+}
+
 void Door::update(double dt, std::vector<Mat>& poses) {
     const double limit = dt * (track.empty() ? 118 : .52);
     value += std::clamp(target-value, -limit, limit);

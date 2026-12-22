@@ -1,5 +1,7 @@
 #include "house/pather.h"
 #include "house/journey_follow.h"
+#include "house/archive_node.h"
+#include <chrono>
 #include <fstream>
 #include <sstream>
 #include <iostream>
@@ -305,5 +307,69 @@ int main(int argc,char** argv) {
     CHECK(std::string(r.signs().panels[0].onward[0].name)=="EAST");
     CHECK(r.observe({7.5,1.65,2,1.65}) && r.observe({-.5,1.65,2,1.65}));
     CHECK(std::string(r.signs().panels[0].onward[0].name)=="STUDIO");
+    // An authored rack has independent front/back faces. A click reaches
+    // the actual face and the same room grid walks around the chassis.
+    {
+        Card object_card;
+        object_card.rooms.push_back({"lab",{{{0,0,0},{6,0,0},{0,0,6}}}});
+        Collider rack{};
+        rack.pose=0;rack.center={3,1,3};rack.radius={.5,1.,.5};
+        rack.axes={Vec{1,0,0},Vec{0,1,0},Vec{0,0,1}};rack.update(identity);
+        object_card.solids={rack};object_card.object_occluders={rack};
+        object_card.object_faces={{"lab/rack.front_panel","lab/rack",0,1,{3,1.,3.5},{0,0,1},.25},
+                                  {"lab/rack.back_panel","lab/rack",0,2,{3,1.,2.5},{0,0,-1},.25}};
+        Routes object_routes;object_routes.install(object_card);
+        const Vec source{3,WalkActor::eye_height,5.5};
+        object_routes.observe({source[0],source[1],source[2],WalkActor::eye_height});
+        ObjectJourneyRequest click{99,17,0,ObjectSide::selected,unit(Vec{3,1.,3.5}-source)};
+        {
+            namespace fs=std::filesystem;
+            const auto archive=fs::temp_directory_path()/("pather-old-take-"+std::to_string(
+                std::chrono::steady_clock::now().time_since_epoch().count()));
+            const auto take=archive/"take-17";
+            fs::create_directories(take);
+            studio::machines::RecordedPanoramaPose old{};
+            old.request={17,source,0,640,320};old.render_generation=1;
+            const auto file=take/"panorama.pose";
+            {std::ofstream out(file,std::ios::binary);out.write(reinterpret_cast<const char*>(&old),sizeof(old));}
+            const auto legacy=studio::machines::archived_node(archive,{17,studio::machines::playback_panorama_frame});
+            CHECK(legacy && !legacy->geometry);
+            CHECK(!studio::machines::object_journey_source(archive,click));
+            fs::remove(file);fs::remove(take);fs::remove(archive);
+        }
+        const auto poses=[](int)->std::optional<Mat>{return identity;};
+        RoomSearch search;
+        const auto front=object_routes.begin_object_journey(click,search,source,poses);
+        CHECK(front.action==JourneyAction::approach_object && std::string(front.object)=="lab/rack.front_panel");
+        while(!search.step(object_card,4096)){}
+        const auto forward=object_routes.complete_journey(front,search);
+        CHECK(!forward.empty() && forward.back()[2]>3.75);
+        click.side=ObjectSide::opposite;
+        const auto back=object_routes.begin_object_journey(click,search,source,poses);
+        CHECK(back.action==JourneyAction::approach_object && std::string(back.object)=="lab/rack.back_panel");
+        while(!search.step(object_card,4096)){}
+        const auto around=object_routes.complete_journey(back,search);
+        CHECK(around.size()>=3 && around.back()[2]<2.25);
+        CHECK(std::ranges::any_of(around,[](const Vec& p){return std::abs(p[0]-3)>.75;}));
+        WalkWorld body;body.position=source;body.minimum={-10,-10,-10};body.maximum={10,10,10};
+        body.sensitivity=.0025;body.move_speed=2.;body.colliders=object_card.solids;body.surfaces=object_card.rooms[0].floor;
+        for(auto name:{"dt","position_x","position_y","position_z","velocity_y","minimum_y"})
+            body.physics_in[name]=body.inputs.size(),body.inputs.push_back(0.);
+        JourneyFollower walker;walker.start(back,around);
+        std::optional<JourneyResult> done;
+        for(int tick=0;tick<4000 && !done;++tick)done=walker.tick(body,.02);
+        CHECK(done && done->status && done->arrival_room==0 &&
+              dot(body.heading(),unit(back.threshold-body.eye()))>.998);
+        CHECK(object_routes.begin_object_journey(click,search,{0,1.65,0},poses).action==JourneyAction::blocked);
+        CHECK(object_routes.begin_object_journey(click,search,source,[](int)->std::optional<Mat>{return {};}).action==JourneyAction::blocked);
+        CHECK(object_routes.begin_object_journey(click,search,source,[](int pose)->std::optional<Mat>{
+            auto moved=identity;if(pose==1)moved[12]=1;return moved;
+        }).action==JourneyAction::blocked);
+        auto wall=rack;wall.center={3,1.,4.5};wall.radius={.7,1.,.1};wall.update(identity);
+        object_card.object_occluders.push_back(wall);
+        object_routes.install(object_card);
+        object_routes.observe({source[0],source[1],source[2],WalkActor::eye_height});
+        CHECK(object_routes.begin_object_journey(click,search,source,poses).action==JourneyAction::blocked);
+    }
     std::cout<<"detour "<<detour<<" m, straight "<<signs.panels[0].onward[0].metres<<" m\n";
 }

@@ -2,6 +2,7 @@
 // The pather has no graph or shell references.
 #include "house/walk_world.cpp"
 #include "house/pather.h"
+#include "house/archive_node.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 #include <cstdlib>
 namespace studio::navigation {
@@ -37,7 +38,7 @@ public:
         active_.reset(); reply_.reset(); shown_=false; dirty_=true;
         return true;
     }
-    int32_t row_port_count() const override { return 10; }
+    int32_t row_port_count() const override { return 11; }
     ToolRowPort row_port(int32_t p) const override {
         switch (p) {
         case 0:return {ToolPortKind::Argument,0.f,.15f,"walker",sizeof(Position)};
@@ -49,7 +50,8 @@ public:
         case 6:return {ToolPortKind::Return,1.f,.85f,"journey plan",sizeof(std::uint64_t)};
         case 7:return {ToolPortKind::Return,1.f,.90f,"decisions",sizeof(Decisions)};
         case 8:return {ToolPortKind::Argument,0.f,.95f,"room decision query",sizeof(DecisionQuery)};
-        default:return {ToolPortKind::Return,1.f,.95f,"room decision answer",sizeof(DecisionAnswer)};
+        case 9:return {ToolPortKind::Return,1.f,.95f,"room decision answer",sizeof(DecisionAnswer)};
+        default:return {ToolPortKind::Argument,0.f,.99f,"object journey request",sizeof(ObjectJourneyRequest)};
         }
     }
     void execute_stack(ToolStackContext& ctx) override {
@@ -70,6 +72,32 @@ public:
             JourneyRequest request{};
             if (p.consume(p.host,5,&request,sizeof(request),&bytes) && bytes==sizeof(request))
                 journey_=routes_.begin_journey(request,journey_search_);
+            else {
+                ObjectJourneyRequest clicked{};
+                if(p.consume(p.host,10,&clicked,sizeof(clicked),&bytes) && bytes==sizeof(clicked)) {
+                    journey_=JourneyHeader{clicked.ticket,clicked.room,-1};
+                    if(!routes_.card.object_archive.empty() && clicked.source_node) {
+                        const auto root=std::filesystem::u8path(routes_.card.object_archive);
+                        const auto source=studio::machines::object_journey_source(root,clicked);
+                        if(source) {
+                            std::vector<std::uint32_t> ids;
+                            for(const auto& box:routes_.card.object_occluders)
+                                if(box.pose>=0)ids.push_back(static_cast<std::uint32_t>(box.pose));
+                            for(const auto& face:routes_.card.object_faces)
+                                if(face.room==clicked.room)ids.push_back(static_cast<std::uint32_t>(face.pose));
+                            const auto poses=studio::machines::geometry_archive_poses(root.parent_path()/"geometry-log",*source->geometry,ids);
+                            if(poses) {
+                                const auto pose=[&](int index)->std::optional<Mat> {
+                                    if(index<0)return {};
+                                    const auto found=poses->find(static_cast<std::uint32_t>(index));
+                                    return found==poses->end()?std::optional<Mat>{}:std::optional<Mat>{found->second};
+                                };
+                                journey_=routes_.begin_object_journey(clicked,journey_search_,source->eye,pose);
+                            }
+                        }
+                    }
+                }
+            }
         }
         if (!active_ && !reply_) {
             Query q{};

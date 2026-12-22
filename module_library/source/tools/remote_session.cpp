@@ -6,6 +6,8 @@
 #include <optional>
 #include <algorithm>
 #include <cmath>
+#include <iomanip>
+#include <iterator>
 
 namespace studio::machines {
 // The remote decision machine sequences requests over FIFOs. It never calls
@@ -23,6 +25,8 @@ class RemoteSession final : public ITool {
     std::uint64_t plan_{};
     bool background_{};
     std::optional<navigation::JourneyRequest> waiting_player_;
+    std::optional<navigation::ObjectJourneyRequest> object_request_,waiting_object_;
+    std::string object_name_;
 public:
     const char* id_cstr() const noexcept override { return "remote_session"; }
     const char* name_cstr() const noexcept override { return "Remote Decision"; }
@@ -37,7 +41,7 @@ public:
         archive_=std::move(settings);
         return true;
     }
-    int32_t row_port_count() const override { return 16; }
+    int32_t row_port_count() const override { return 18; }
     ToolRowPort row_port(int32_t p) const override {
         switch (p) {
             case 0:return {ToolPortKind::Argument,0.f,.2f,"decision request",sizeof(navigation::JourneyRequest)};
@@ -55,7 +59,9 @@ public:
             case 12:return {ToolPortKind::Argument,0.f,.97f,"journey plan in",sizeof(std::uint64_t)};
             case 13:return {ToolPortKind::Return,1.f,.97f,"journey plan out",sizeof(std::uint64_t)};
             case 14:return {ToolPortKind::Return,1.f,.98f,"bake walk order",sizeof(WalkOrder)};
-            default:return {ToolPortKind::Argument,0.f,.98f,"bake walk receipt",sizeof(WalkReceipt)};
+            case 15:return {ToolPortKind::Argument,0.f,.98f,"bake walk receipt",sizeof(WalkReceipt)};
+            case 16:return {ToolPortKind::Argument,0.f,.99f,"object decision request",sizeof(navigation::ObjectJourneyRequest)};
+            default:return {ToolPortKind::Return,1.f,.99f,"object journey request",sizeof(navigation::ObjectJourneyRequest)};
         }
     }
     void execute_stack(ToolStackContext& context) override {
@@ -72,9 +78,20 @@ public:
             if (!p.publish(p.host,pin,&value,sizeof(value)))
                 throw std::runtime_error("Remote decision output lost its reservation");
         };
-        if(background_ && state_!=State::idle && !waiting_player_) {
+        const auto waiting_user=[&]{return bool(waiting_player_)||bool(waiting_object_);};
+        const auto request_ready=[&]{
+            return p.can_publish(p.host,object_request_?17:4,1)!=0;
+        };
+        const auto submit=[&] {
+            if(object_request_)send(17,*object_request_);else send(4,request_);
+        };
+        if(background_ && state_!=State::idle && !waiting_user()) {
             navigation::JourneyRequest next{};
             if(take(0,next))waiting_player_=next;
+            else {
+                navigation::ObjectJourneyRequest clicked{};
+                if(take(16,clicked))waiting_object_=clicked;
+            }
         }
         if (progress_ && p.connected && p.connected(p.host,10) && p.can_publish(p.host,10,1) &&
             p.publish(p.host,10,&*progress_,sizeof(*progress_))) progress_.reset();
@@ -90,7 +107,7 @@ public:
         if (take(6,clock) && state_==State::walking &&
             (frame_credit_ || frame_failed_) && p.can_publish(p.host,7,1)) {
             send(7,navigation::JourneyTick{request_.ticket,navigation::recorded_frame_seconds,
-                frame_failed_||(background_&&waiting_player_)?1u:0u,0});
+                frame_failed_||(background_&&waiting_user())?1u:0u,0});
             frame_credit_=false;
         }
         switch (state_) {
@@ -98,12 +115,27 @@ public:
                 // An interactive request takes precedence at each take boundary.
                 // The background FIFO remains intact while a player is waiting.
                 if (p.can_publish(p.host,4,1) && p.can_publish(p.host,5,1) &&
+                    (!p.connected || !p.connected(p.host,17) || p.can_publish(p.host,17,1)) &&
                     (!p.connected || !p.connected(p.host,14) || p.can_publish(p.host,14,1))) {
+                    object_request_.reset();
+                    object_name_.clear();
                     if(waiting_player_) {
                         request_=*waiting_player_;waiting_player_.reset();background_=false;
+                    } else if(waiting_object_) {
+                        object_request_=*waiting_object_;waiting_object_.reset();background_=false;
                     } else if(take(0,request_))background_=false;
+                    else if(navigation::ObjectJourneyRequest clicked{};take(16,clicked)) {
+                        object_request_=clicked;background_=false;
+                    }
                     else if(take(11,request_))background_=true;
                     else break;
+                    if(object_request_) {
+                        request_={object_request_->ticket,object_request_->room,-1,object_request_->source_node};
+                        if(!object_request_->source_node || !request_ready()) {
+                            send(5,blocked_result());
+                            break;
+                        }
+                    }
                     finished_.reset();
                     progress_.reset();
                     panorama_pending_=false;
@@ -116,18 +148,18 @@ public:
                         send(14,*move);
                         state_=State::relocating;
                     } else {
-                        send(4,request_);
+                        submit();
                         state_=State::planning;
                     }
                 }
                 break;
             case State::relocating: {
                 WalkReceipt receipt{};
-                if (!p.can_publish(p.host,4,1) || !p.can_publish(p.host,5,1) || !take(15,receipt)) return;
+                if (!request_ready() || !p.can_publish(p.host,5,1) || !take(15,receipt)) return;
                 if (receipt.ticket!=static_cast<std::int64_t>(request_.ticket)) return;
                 if (receipt.result!=0) {send(5,blocked_result());state_=State::idle;break;}
-                if(background_&&waiting_player_){send(5,blocked_result(navigation::JourneyAction::cancelled));state_=State::idle;break;}
-                send(4,request_);
+                if(background_&&waiting_user()){send(5,blocked_result(navigation::JourneyAction::cancelled));state_=State::idle;break;}
+                submit();
                 state_=State::planning;
                 break;
             }
@@ -141,7 +173,7 @@ public:
                     plan_=0;
                     throw std::runtime_error("Invalid remote journey plan");
                 }
-                if (background_&&waiting_player_) {
+                if (background_&&waiting_user()) {
                     nodus_tensor_destroy(plan_);plan_=0;
                     send(5,blocked_result(navigation::JourneyAction::cancelled));
                     state_=State::idle;
@@ -153,6 +185,7 @@ public:
                     state_=State::idle;
                     break;
                 }
+                if(object_request_)object_name_.assign(std::begin(header.object),std::find(std::begin(header.object),std::end(header.object),'\0'));
                 VcrOrder begin{request_.ticket,0,VcrOperation::begin};
                 begin.camera.eye=header.departure_eye;
                 begin.camera.panoramic=1;
@@ -246,7 +279,11 @@ private:
             <<",\"arrival_room\":"<<result_.arrival_room
             <<",\"recording\":true,\"frames\":"<<recording.frames
             <<",\"width\":"<<recording.width<<",\"height\":"<<recording.height
-            <<",\"codec\":\""<<(std::filesystem::is_regular_file(take/"frames.mkv")?"ffv1":"rgba")<<"\"}\n";
+            <<",\"codec\":\""<<(std::filesystem::is_regular_file(take/"frames.mkv")?"ffv1":"rgba")<<"\"";
+        if(object_request_)file<<",\"object\":"<<std::quoted(object_name_)<<",\"object_side\":"
+            <<static_cast<std::uint32_t>(object_request_->side)<<",\"object_ray\":["
+            <<object_request_->direction[0]<<','<<object_request_->direction[1]<<','<<object_request_->direction[2]<<']';
+        file<<"}\n";
         file.close();
         std::error_code error;
         if (file) std::filesystem::rename(partial,take/"decision.json",error);
