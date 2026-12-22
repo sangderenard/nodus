@@ -180,7 +180,7 @@
     event.stopImmediatePropagation();if(busy||liveMode){liveStatus.textContent="Wait for the current recorded transition to finish before entering live mode.";return;}
     liveMode=true;liveButton.disabled=true;liveStatus.textContent="Loading the browser shader…";
     try {
-      const {createStudioPhongLiveRenderer}=await import("./assets/studio_phong_preview_worker.js");
+      const {createStudioPhongLiveRenderer}=await import("./assets/render-client/studio_phong_preview_worker.js");
       const join={identity:avatarIdentity,credential:avatarCredential};
       if(cameraPose?.recording && panoramaViewer && !panorama.hidden && !sessionStorage.getItem("marbleLiveActive")) {
         const direction=panoramaViewer.viewDirection();
