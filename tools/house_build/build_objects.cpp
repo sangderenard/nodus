@@ -244,6 +244,14 @@ void lay_house_map(HouseBuild& h) {
     } else port_in(seat.canvas, "map_order", seat.table, row, studio::machines::map_console::pins,
             packets(static_cast<std::int32_t>(sizeof(studio::machines::MapOrder)), 256));
     port_out(seat.canvas, "map_state", seat.table, row, studio::machines::map_console::pins + 1, tensors(2, 2));
+    if(h.has("map_data_dish")) {
+        std::string circuit,board,chip;
+        auto map=h.lines_of("map_machine");
+        if(map.size()!=1 || !(map.front()>>std::quoted(circuit)>>std::quoted(board)>>std::quoted(chip)))
+            throw std::runtime_error("Invalid map machine for map state packets");
+        h.cable("@"+circuit+"/"+chip+".house_map:network state > @Map state packet.frame_tensor_packet:tensor in",
+                "bytes 8 slots 4 type abstract-tensor dtype 2 empty skip");
+    }
     if (h.has("map_walk_board") && h.has("map_joystick_reader")) {
         std::string walker,circuit,board,chip;
         auto boards=h.lines_of("map_walk_board");

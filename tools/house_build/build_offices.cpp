@@ -1274,7 +1274,20 @@ void lay_data_dish(HouseBuild& h) {
         network.push_back({label,config.port,bytes,slots,outgoing});
     };
     const auto dish="@"+name+".data_dish:";
-    if(h.has("map_occupancy")) lane("map_order",sizeof(MapOrder),256,false,dish+"0");
+    if(h.has("map_occupancy")) {
+        lane("map_order",sizeof(MapOrder),256,false,dish+"0");
+        head_codec(h,canvas,"Map state packet",false,false);
+        lane("data_map_state",-1,4,true,"@Map state packet.frame_tensor_packet:tensor out");
+    }
+    if(h.has("map_video_console_buffer")) {
+        auto matrices=h.lines_of("map_video_matrix");
+        if(matrices.size()!=1)throw std::runtime_error("Expected one video matrix for the map image");
+        const auto matrix=word(matrices.front(),"Video matrix board");
+        head_codec(h,canvas,"Map image packet",false,true);
+        h.cable("@"+matrix+"/Video matrix board.video_switch:map frame > @Map image packet.frame_tensor_packet:tensor in",
+                "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip");
+        lane("data_map_frame",-1,2,true,"@Map image packet.frame_tensor_packet:tensor out");
+    }
     if(h.has("map_video_lab_vcr")){
         lane("remote_decision",sizeof(studio::navigation::JourneyRequest),4,false,dish+"2");
         lane("remote_result",sizeof(RemoteDecisionResult),4,true,dish+"5");

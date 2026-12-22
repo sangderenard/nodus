@@ -42,7 +42,7 @@ public:
         tv_=c_.tv_wireless;
         return true;
     }
-    int32_t row_port_count() const override { return c_.sources+2*c_.sinks+8; }
+    int32_t row_port_count() const override { return c_.sources+2*c_.sinks+9; }
     ToolRowPort row_port(int32_t pin) const override {
         const auto at = .1f+.8f*float(pin)/float(row_port_count()-1);
         const int out_end = c_.sources+c_.sinks, sel_end = out_end+c_.sinks;
@@ -56,6 +56,7 @@ public:
         if (pin == sel_end+4) return {ToolPortKind::Return,1.f,at,"still",8};
         if (pin == sel_end+5) return {ToolPortKind::Return,1.f,at,"resident_camera",8};
         if (pin == sel_end+7) return {ToolPortKind::Return,1.f,at,"camera ready",sizeof(CameraFrames)};
+        if (pin == sel_end+8) return {ToolPortKind::Return,1.f,at,"map frame",8};
         return {ToolPortKind::Return,1.f,at,"phong_routing",8};
     }
     void execute_stack(ToolStackContext& context) override {
@@ -185,6 +186,15 @@ public:
                 else nodus_tensor_destroy(copy);
             }
         }
+        // Expose a map frame the matrix already received. The subscriber
+        // does not select a feed or request another GPU render.
+        if(sources>2 && serial_[2] && serial_[2]!=map_sent_ && ports.connected &&
+           ports.connected(ports.host,sel_end+8) && ports.can_publish(ports.host,sel_end+8,1)) {
+            if(auto copy=pixel_frame_copy(held_[2])) {
+                if(ports.publish(ports.host,sel_end+8,&copy,sizeof(copy)))map_sent_=serial_[2];
+                else nodus_tensor_destroy(copy);
+            }
+        }
         for (int feed = 0; feed < sources; ++feed) status_.inputs[feed] = serial_[feed];
         if (changed && ports.can_publish(ports.host,sel_end+2,1))
             published_ = ports.publish(ports.host,sel_end+2,&status_,sizeof(status_)) != 0;
@@ -207,6 +217,7 @@ private:
     std::uint64_t after_{};
     bool waiting_{}, wake_{};
     std::uint64_t camera_sent_{};
+    std::uint64_t map_sent_{};
     bool tv_{}, published_{};
     std::array<bool,8> said_{};   // each output's first frame said once on stderr
 };

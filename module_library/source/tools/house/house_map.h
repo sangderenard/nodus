@@ -5,7 +5,7 @@
 //  layout below); 14: the Resident's place out (ResidentPlace, when it changes); 15: the Resident's moves in (MapOrder); 16: the console state out (a copy of 13's tensor, for the console display).
 //  17: presented playback moves (validated MapOrder::occupant from the native playback row), 18: independent actor
 //  moves, 19: the local walker's accepted moves (MapOrder::occupant with the identity implicit in the map's local slot),
-//  20: the Avatar Projector's own copy of the state (F64 tensor).
+//  20: the Avatar Projector's own copy of the state (F64 tensor), 21: the data dish's own copy.
 #include "row_settings.h"
 
 #include <array>

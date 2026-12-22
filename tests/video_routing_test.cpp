@@ -110,7 +110,7 @@ int main() {
     assert(row->deserialize(input));
     house_test::Ports p;
     constexpr int controls = 9, route = controls+6, still = controls+4;
-    p.available[route] = p.available[still] = true;
+    p.available[route] = p.available[still] = p.available[controls+8] = true;
     const auto demand = [&](bool player, bool head, bool map) {
         p.run(*row);
         auto handle = p.take<std::uint64_t>(route);
@@ -134,6 +134,21 @@ int main() {
     p.send(controls,std::uint8_t{0});
     p.send(6,std::int64_t{2}); // HAL still takes player on a map window
     demand(true,false,true);
+    // A map subscriber receives existing pixels but does not request feed 2.
+    const std::uint64_t map_shape[]{1,1,4};
+    const auto map_frame=nodus_tensor_create(NODUS_DTYPE_U8,3,map_shape);
+    const std::array<std::uint8_t,4> map_pixel{7,17,27,255};
+    assert(map_frame && nodus_tensor_write(map_frame,0,map_pixel.data(),map_pixel.size())==map_pixel.size());
+    p.send(2,map_frame);
+    p.run(*row);
+    assert(p.outputs[route].empty());
+    const auto map_copy=p.take<std::uint64_t>(controls+8);
+    std::array<std::uint8_t,4> map_result{};
+    assert(map_copy!=map_frame && nodus_tensor_read(map_copy,0,map_result.data(),map_result.size())==map_result.size());
+    assert(map_result==map_pixel);
+    nodus_tensor_destroy(map_copy);
+    p.run(*row);
+    assert(p.outputs[controls+8].empty());
     p.send(controls+3,std::int64_t{1});
     demand(true,true,true);
     assert(p.outputs[still].empty());

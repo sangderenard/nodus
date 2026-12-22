@@ -372,7 +372,8 @@ void local_map_occupant() {
     Ports pins;
     const int local_pin=map_console::pins+7;
     const int avatar_pin=map_console::pins+8;
-    pins.available[avatar_pin]=true;
+    const int network_pin=map_console::pins+9;
+    pins.available[avatar_pin]=pins.available[network_pin]=true;
     auto projector=std::unique_ptr<ITool>(make_avatar_projector());
     MemoryOutputArchive bodies;
     assert((AvatarProjectorSettings{{10,11}}.serialize(bodies)));
@@ -385,7 +386,15 @@ void local_map_occupant() {
     pins.run(*map,&object);
     assert(state.i64["occupant_room"][0]==1 && state.feet[0]==4. && state.feet[2]==3.);
     assert(state.i64["occupant_count"][0]==1 && state.i64["occupant_identity"][0]=='P');
-    projection.send(2,pins.take<std::uint64_t>(avatar_pin));
+    const auto avatar_state=pins.take<std::uint64_t>(avatar_pin),network_state=pins.take<std::uint64_t>(network_pin);
+    assert(avatar_state!=network_state);
+    NodusTensorDesc state_desc{};
+    assert(nodus_tensor_describe(network_state,&state_desc)==NODUS_OK && state_desc.dtype==NODUS_DTYPE_F64);
+    std::array<double,map_state::header+2*(map_state::slot_values+64)> snapshot{};
+    assert(nodus_tensor_read(network_state,0,snapshot.data(),sizeof(snapshot))==sizeof(snapshot));
+    assert(snapshot[map_state::count]==1. && snapshot[map_state::header+1]==1. && snapshot[map_state::header+2]==4.);
+    nodus_tensor_destroy(network_state);
+    projection.send(2,avatar_state);
     projection.run(*projector); // backpressure retains both body changes
     assert(projection.outputs[3].empty());
     projection.available[3]=true;
@@ -399,6 +408,7 @@ void local_map_occupant() {
     pins.send(map_console::pins+5,web);
     pins.run(*map,&object);
     assert(state.i64["occupant_count"][0]==2 && state.feet[3]==1. && state.feet[0]==4.);
+    nodus_tensor_destroy(pins.take<std::uint64_t>(network_pin));
     projection.send(2,pins.take<std::uint64_t>(avatar_pin));
     projection.run(*projector);
     const auto web_body=projection.take<WalkEdit>(3);
@@ -409,6 +419,7 @@ void local_map_occupant() {
     pins.send(local_pin,moved);
     pins.run(*map,&object);
     assert(state.feet[0]==4. && state.feet[3]==1.);
+    nodus_tensor_destroy(pins.take<std::uint64_t>(network_pin));
     projection.send(2,pins.take<std::uint64_t>(avatar_pin));
     projection.run(*projector);
     assert(projection.outputs[3].empty());
