@@ -258,7 +258,8 @@ class GraphTransport:
                 if self.head_input is not None:
                     if self.publish("shell.input", self.head_input):
                         # Mouse counts are relative to the last accepted input.
-                        self.head_input = self.head_input[:64] + bytes(16) + self.head_input[80:]
+                        self.head_input = (self.head_input[:64] + bytes(16) + self.head_input[80:]
+                                           if self.head_display is not None else None)
                 elif self.page is None:
                     self.publish("shell.input", bytes(216))
                 while (frame := self.consume("shell.display", 8)) is not None:
@@ -819,7 +820,7 @@ def main():
             finally:
                 # Closing the window leaves the HTTP service running.
                 with transport.lock:
-                    transport.head_input = None
+                    transport.head_input = bytes(216)
                     transport.head_display = None
             web.join()
         else:

@@ -18,6 +18,7 @@ def show_head(transport):
     captured = False
     last_sequence = -1
     image = None
+    shown_size = None
     running = True
     try:
         while running:
@@ -65,9 +66,11 @@ def show_head(transport):
             if frame:
                 width, height, pixels = frame
                 image = pygame.image.frombytes(pixels, (width, height), "RGBA")
-            if image:
-                window.blit(pygame.transform.smoothscale(image, window.get_size()), (0, 0))
+            size = window.get_size()
+            if image and (frame or size != shown_size):
+                window.blit(pygame.transform.smoothscale(image, size), (0, 0))
                 pygame.display.flip()
+                shown_size = size
             clock.tick(60)
     finally:
         pygame.quit()
