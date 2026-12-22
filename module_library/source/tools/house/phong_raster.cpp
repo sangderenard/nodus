@@ -3012,7 +3012,14 @@ public:
     bool open(const std::string& geometry,std::string& error,
               const nodus::gpu::OpenGLDeviceIdentity* expected=nullptr,
               nodus::gpu::ProtectedContextPolicy policy=nodus::gpu::ProtectedContextPolicy::RequireNvAffinity) {
-        if (context_) return true;
+        if (context_) {
+            if(!expected || (assigned_identity_ && assigned_identity_->adapter==expected->adapter &&
+               assigned_identity_->node_mask==expected->node_mask &&
+               gp_mem_backend_get_registered_gl_context(assigned_context().context_id)==assigned_context().context_id))
+                return true;
+            error="Phong worker's current context belongs to a different assigned device";
+            return false;
+        }
         if(expected) {
             assigned_=std::make_unique<nodus::gpu::wgl::WglContextOwner>();
             if(!assigned_->open(expected->adapter,policy,error) || !assigned_->register_verified_context(*expected,error)) {
@@ -3021,6 +3028,7 @@ public:
             }
             dc_=assigned_->affinity_dc?assigned_->affinity_dc:assigned_->bootstrap_dc;
             context_=assigned_->context;
+            assigned_identity_=*expected;
         } else {
         // A hidden window's device context, a bootstrap context for the extension, then the 4.3 core context.
         static const wchar_t* window_class = L"nodus_phong_raster";
@@ -3116,6 +3124,7 @@ public:
         context_ = nullptr;
         window_ = nullptr;
         dc_ = nullptr;
+        assigned_identity_.reset();
     }
 
     bool current() const { return context_ && wglMakeCurrent(dc_,context_); }
@@ -3273,6 +3282,7 @@ private:
     HDC dc_{};
     HGLRC context_{};
     std::unique_ptr<nodus::gpu::wgl::WglContextOwner> assigned_;
+    std::optional<nodus::gpu::OpenGLDeviceIdentity> assigned_identity_;
     GLuint mesh_program_{}, cloud_program_{}, mesh_vao_{}, mesh_buffer_{}, cloud_vao_{}, cloud_buffer_{};
     GLsizei vertices_{};
     std::array<std::array<Target,2>,phong_bake_feed+1> feeds_{};
@@ -3948,9 +3958,10 @@ private:
             if (!scene_.materials.count(name)) return false;
         return true;
     }
-    std::string open() {
+    std::string open(const nodus::gpu::OpenGLDeviceIdentity* assigned=nullptr,
+                     nodus::gpu::ProtectedContextPolicy policy=nodus::gpu::ProtectedContextPolicy::RequireNvAffinity) {
         std::string error;
-        if (!raster_.ready() && !raster_.open(s_.geometry,error)) return error.empty() ? "no context" : error;
+        if (!raster_.open(s_.geometry,error,assigned,policy)) return error.empty() ? "no context" : error;
         if (!raster_.current()) return "The Phong raster context is not current";
         // The scene, once it is all in, or a new one: loaded onto the context; until then the last good state shows.
         if (scene_dirty_ && scene_complete()) {
@@ -4092,9 +4103,11 @@ private:
 
     // ---- a work ticket: the draw the Phong board ordered, its inputs the ones its mirror carried.
     bool ticket(ToolStackContext& context, std::uint64_t handle, const NodusTensorDesc& desc) {
-        std::array<std::uint64_t,4> t{};
-        if (desc.dtype != NODUS_DTYPE_U64 || desc.rank != 1 || desc.shape[0] != 4 ||
-            nodus_tensor_read(handle,0,t.data(),sizeof(t)) != sizeof(t)) return false;
+        std::array<std::uint64_t,7> t{};
+        if (desc.dtype != NODUS_DTYPE_U64 || desc.rank != 1 || (desc.shape[0]!=4 && desc.shape[0]!=7)) return false;
+        const auto bytes=desc.shape[0]*sizeof(std::uint64_t);
+        if(nodus_tensor_read(handle,0,t.data(),bytes)!=bytes)return false;
+        const bool assigned=desc.shape[0]==7;
         const auto started = std::chrono::steady_clock::now();
         generation_=t[3]; // ticket words are card, address, count, generation
         if (diagnostics().profile) {
@@ -4107,7 +4120,20 @@ private:
         bool completed=true;
         try {
             if (t[0] != s_.phong.addresses.card) throw std::runtime_error("The Phong raster was ordered by another card");
-            const auto fail = open();
+            nodus::gpu::OpenGLDeviceIdentity identity{};
+            auto policy=nodus::gpu::ProtectedContextPolicy::RequireNvAffinity;
+            if(assigned) {
+                const auto& devices=s_.phong.addresses.devices;
+                if(!t[4] || !t[5] || !t[6] || t[6]>UINT32_MAX ||
+                   std::ranges::none_of(devices,[&](const auto& device){return device.first==t[4];}))
+                    throw std::runtime_error("Phong ticket lacks an identity for its assigned GPU");
+                std::memcpy(identity.adapter.data(),&t[5],identity.adapter.size());
+                identity.node_mask=static_cast<std::uint32_t>(t[6]);
+                // The first placed raster uses the explicit verified default-DC
+                // policy. Other targets require an exact affinity context.
+                if(t[4]==devices.front().first)policy=nodus::gpu::ProtectedContextPolicy::VerifiedDefaultDc;
+            }
+            const auto fail = open(assigned?&identity:nullptr,policy);
             if (!fail.empty()) throw std::runtime_error(fail);
             send_geometry(context);
             const auto& a = s_.phong.addresses;
@@ -4126,7 +4152,8 @@ private:
             inputs_.erase(t[1]);
         const auto elapsed = std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now()-started).count());
-        const std::uint64_t device = s_.phong.addresses.devices.empty() ? 0ull : s_.phong.addresses.devices.front().first-1;
+        const std::uint64_t device = assigned&&t[4] ? t[4]-1 :
+            s_.phong.addresses.devices.empty() ? 0ull : s_.phong.addresses.devices.front().first-1;
         const std::array<std::uint64_t,9> receipt{status,device,t[2],elapsed,t[3],t[1],0,elapsed,status || !completed ? 0ull : 1ull};
         const std::uint64_t shape[1]{9};
         const auto out = nodus_tensor_create(NODUS_DTYPE_U64,1,shape);
