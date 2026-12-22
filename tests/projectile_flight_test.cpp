@@ -5,6 +5,7 @@
 #undef NDEBUG
 #endif
 #include "house/projectile_flight.h"
+#include "house/data_dish.h"
 #include "house_row_test_ports.h"
 #include <fstream>
 #include <memory>
@@ -37,6 +38,21 @@ int main(int argc,char** argv) {
     Ports ports;ports.available[10]=true;ports.send(0,launch);ports.run(*owner);
     const auto ready=ports.take<ProjectileFlightProgress>(10);
     assert(ready.actor==4&&ready.item==8&&ready.state.shot==1&&ready.status==ProjectileFlightProgress::Status::ready);
+    auto clock=std::unique_ptr<ITool>(make_projectile_clock());
+    configure(*clock,ProjectileClockSettings{.01,1.2,.3,9.81,{0.,0.,0.}});
+    Ports timing;
+    ToolStackContext clock_tick{};
+    clock_tick.row_ports=&timing.access;
+    clock_tick.dt=.005;
+    const auto run_clock=[&](){clock->execute_stack(clock_tick);assert(clock_tick.succeeded);};
+    timing.send(0,ready);run_clock();
+    timing.send(1,RecordedGeometryReference{13,22});run_clock();
+    run_clock();assert(timing.outputs[2].empty()); // FIFO still blocked, preserve credit
+    timing.available[2]=true;run_clock();
+    const auto scheduled=timing.take<ProjectileFlightTick>(2);
+    assert(scheduled.ticket==17&&scheduled.shot==1&&scheduled.dt_s==.01&&
+           scheduled.geometry_stream==13&&scheduled.geometry_sequence==22);
+    run_clock();assert(timing.outputs[2].empty()); // no duplicate advance while prior completion is pending
     ProjectileFlightTick tick{17,1,{0.,0.,0.},1.2,.3,9.81,.01,0.,13,22};
     ports.send(1,tick);ports.run(*owner);assert(ports.outputs[2].empty());
     ports.available[2]=true;ports.run(*owner);
@@ -82,4 +98,5 @@ int main(int argc,char** argv) {
     const auto blocked=ports.take<ProjectileFlightProgress>(10);
     assert(blocked.status==ProjectileFlightProgress::Status::material_unavailable&&ports.outputs[8].empty());
     assert(blocked.state.position==resolution.state.position); // no fake crossing consequence or free traversal
+    timing.send(0,blocked);run_clock();run_clock();assert(timing.outputs[2].empty());
 }

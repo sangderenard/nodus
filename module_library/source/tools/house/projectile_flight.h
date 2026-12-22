@@ -18,10 +18,13 @@ struct BallisticMaterialEntry {
 struct ProjectileFlightSettings {
     std::vector<BallisticMaterialEntry> materials;
     std::uint64_t capacity{64};
+    double max_flight_s{};
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        if(!house::open_settings(w,house::magic("HPFL"),1)||!w(capacity)(std::uint64_t(materials.size())).ok)return false;
+        const auto version=max_flight_s>0.?2u:1u;
+        if(!house::open_settings(w,house::magic("HPFL"),version)||!w(capacity)(std::uint64_t(materials.size())).ok)return false;
         for(const auto& material:materials)w(material.material)(material.profile)(material.terminal);
+        if(version==2)w(max_flight_s);
         return w.ok;
     }
 };
@@ -70,4 +73,15 @@ struct ProjectileFlightProgress {
     std::uint32_t reserved{};
 };
 ITool* make_projectile_flight();
+
+struct ProjectileClockSettings {
+    double period_s{},air_density_kg_m3{},drag_coefficient{},gravity_m_s2{};
+    ShotVector wind_m_s{};
+    bool serialize(OutputArchive& out) const {
+        house::Writer w{out};
+        return house::open_settings(w,house::magic("HPCK"),1) &&
+            w(period_s)(air_density_kg_m3)(drag_coefficient)(gravity_m_s2)(wind_m_s).ok;
+    }
+};
+ITool* make_projectile_clock();
 }

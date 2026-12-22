@@ -60,7 +60,7 @@ public:
         if(file_.is_open())file_.close();
         if(index_.is_open())index_.close();
         directory_=directory;
-        sequence_=keyframe_=0;
+        source_stream_=sequence_=keyframe_=0;
     }
     bool append(std::uint64_t token,const GeometryHeader& h) {
         if(directory_.empty())return true;
@@ -78,6 +78,7 @@ public:
             const GeometryArchiveHeader header{house::magic("SGAR"),1,h.sequence};
             file_.write(reinterpret_cast<const char*>(&header),sizeof(header));
             index_.write(reinterpret_cast<const char*>(&header),sizeof(header));
+            source_stream_=h.sequence;
         } else if(h.sequence!=sequence_+1 || (h.flags!=geometry_keyframe && h.base_sequence!=sequence_))return false;
         NodusTensorDesc desc{};
         if(!file_ || !index_ || nodus_tensor_describe(token,&desc)!=NODUS_OK || desc.dtype!=NODUS_DTYPE_U8 || desc.rank!=1 ||
@@ -104,11 +105,14 @@ public:
         sequence_=h.sequence;
         return true;
     }
+    RecordedGeometryReference source_reference() const noexcept {
+        return {source_stream_,sequence_};
+    }
 private:
     std::string directory_;
     std::ofstream file_;
     std::ofstream index_;
-    std::uint64_t sequence_{},keyframe_{};
+    std::uint64_t source_stream_{},sequence_{},keyframe_{};
 };
 
 // A native reader can seek directly to the committed source packet and its

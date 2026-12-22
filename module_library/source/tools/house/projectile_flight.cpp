@@ -51,7 +51,9 @@ public:
     bool serialize(OutputArchive& out) const override{return settings_.serialize(out);}
     bool deserialize(InputArchive& in) override {
         ProjectileFlightSettings next;house::Reader r{in};std::uint64_t n{};
-        if(!house::open_settings(r,house::magic("HPFL"),1)||!r(next.capacity)(n).ok||!next.capacity||next.capacity>4096||n>4096)return false;
+        std::uint32_t magic{},version{};
+        if(!r(magic)(version).ok||magic!=house::magic("HPFL")||version<1||version>2||
+           !r(next.capacity)(n).ok||!next.capacity||next.capacity>4096||n>4096)return false;
         std::map<std::string,BallisticMaterialProfile> profiles;
         while(n--) {
             BallisticMaterialEntry entry;
@@ -59,6 +61,7 @@ public:
                 entry.profile.empty()||!valid_profile(entry.terminal)||!profiles.emplace(entry.material,entry.terminal).second)return false;
             next.materials.push_back(std::move(entry));
         }
+        if(version==2&&(!r(next.max_flight_s).ok||!positive(next.max_flight_s)))return false;
         settings_=std::move(next);profiles_=std::move(profiles);tracks_.clear();next_material_ticket_=1;return true;
     }
     void initialize(const ToolInitContext&) override{}
@@ -117,7 +120,8 @@ public:
             }
             if(!hit.geometry_stream||!hit.geometry_sequence)continue;
             if(hit.kind==ProjectileGeometryResult::Kind::miss) {
-                track->state=track->segment.end;announce(*track,track->segment.kinetic_energy_j>0.?
+                track->state=track->segment.end;announce(*track,track->segment.kinetic_energy_j>0.&&
+                    (!settings_.max_flight_s||track->state.flight_s<=settings_.max_flight_s)?
                     ProjectileFlightProgress::Status::ready:ProjectileFlightProgress::Status::stopped);continue;
             }
             const auto& tr=hit.traversal;
@@ -146,7 +150,9 @@ public:
                 !correlated(result.state,track->state)||result.state.flight_s<track->state.flight_s||result.state.flight_s>track->segment.end.flight_s||
                 result.geometry_stream!=track->crossing.geometry_stream||result.geometry_sequence!=track->crossing.geometry_sequence||
                 result.ordinal!=track->impact_ordinal)continue;
-            track->state=result.state;announce(*track,result.continued?ProjectileFlightProgress::Status::ready:ProjectileFlightProgress::Status::stopped);
+            track->state=result.state;announce(*track,result.continued&&
+                (!settings_.max_flight_s||track->state.flight_s<=settings_.max_flight_s)?
+                ProjectileFlightProgress::Status::ready:ProjectileFlightProgress::Status::stopped);
         }
         for(auto it=tracks_.begin();it!=tracks_.end();) {
             auto& track=it->second;
