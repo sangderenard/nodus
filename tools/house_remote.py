@@ -198,6 +198,7 @@ class GraphTransport:
         self.display_sequence = 0
         self.results = {}
         self.requests = {}
+        self.interrupted = set()
         self.respawns = {}
         self.relocations = {}
         self.current_node = 0
@@ -313,7 +314,10 @@ class GraphTransport:
         while not self.stop.is_set():
             with self.lock:
                 self.load_ports()
+                was_ready=self.native_ready()
                 for connection in self.ports.values():connection.poll()
+                if was_ready and not self.native_ready():
+                    self.interrupted.update(ticket for ticket,result in self.results.items() if result is None)
                 while (packet:=self.consume("data_geometry")) is not None:
                     self.geometry_delivery.accept(packet)
                 while (packet:=self.consume("data_map_state")) is not None:
@@ -828,9 +832,12 @@ def handler_for(transport, recordings, token):
             with transport.lock:
                 accepted = ticket in transport.results
                 result = transport.results.get(ticket)
+                interrupted=ticket in getattr(transport,"interrupted",())
             if not accepted:
                 return self.json(404, {"error": "Unknown ticket"})
             if result is None:
+                if interrupted:
+                    return self.json(409,{"error":"House connection interrupted before recording completed"})
                 with transport.lock:
                     frames=getattr(transport,"recording_progress",{}).get(ticket,0)
                 return self.json(202, {"state": "working","frames":frames})

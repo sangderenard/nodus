@@ -572,7 +572,13 @@
   async function finishDecision(ticket) {
     let result;
     for (;;) {
-      const reply = await request(`/api/results/${ticket}`);
+      let reply;
+      try{reply=await request(`/api/results/${ticket}`);}
+      catch(error){
+        if(error.message==="Unknown ticket" || error.message==="House connection interrupted before recording completed")
+          sessionStorage.removeItem("nodusPendingDecision");
+        throw error;
+      }
       if (reply.status === 200) { result = await reply.json(); break; }
       const progress=await reply.json();
       status.textContent=progress.frames?`Baking panoramic traversal · ${progress.frames} frames`:"Preparing the route";
@@ -696,7 +702,12 @@
           await readDisplay();
           await finishDecision(pending);
         } catch (error) {
-          if (error.message === "Unknown ticket") sessionStorage.removeItem("nodusPendingDecision");
+          if (error.message === "Unknown ticket" || error.message === "House connection interrupted before recording completed") {
+            sessionStorage.removeItem("nodusPendingDecision");
+            await readDecisions();
+            await readRecordings();
+            await showCurrentNode();
+          }
           status.textContent = error.message;
         } finally {
           busy = false;

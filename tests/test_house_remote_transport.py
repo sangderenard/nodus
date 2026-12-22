@@ -47,6 +47,26 @@ class TransportFixture:
 
 
 class RemoteTransportTest(unittest.TestCase):
+    def test_disconnected_inflight_route_reports_interruption(self):
+        with tempfile.TemporaryDirectory() as folder:
+            transport=TransportFixture({}, {})
+            transport.results[72]=None
+            transport.interrupted={72}
+            server=ThreadingHTTPServer(("127.0.0.1",0),handler_for(transport,Path(folder),None))
+            thread=threading.Thread(target=server.serve_forever,daemon=True)
+            thread.start()
+            connection=http.client.HTTPConnection("127.0.0.1",server.server_port)
+            try:
+                connection.request("GET","/api/results/72")
+                response=connection.getresponse()
+                self.assertEqual(response.status,409)
+                self.assertEqual(json.loads(response.read())["error"],"House connection interrupted before recording completed")
+            finally:
+                connection.close()
+                server.shutdown()
+                server.server_close()
+                thread.join()
+
     def test_object_route_transport_uses_the_presented_node_and_ray(self):
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder)
