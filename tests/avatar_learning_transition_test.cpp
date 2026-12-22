@@ -190,7 +190,7 @@ public:
 
 void actual_carrier_transition(const std::filesystem::path& table,RewardBoard& reward,RewardBoard::Function law) {
     CertifiedCarrier carrier(table);const auto weights_before=carrier.weights();
-    AvatarPolicySettings settings{"NN-1"};settings.training=true;
+    AvatarPolicySettings settings{"NN-1"};settings.training=true;settings.exploration_rate=0.;
     auto policy=std::unique_ptr<ITool>(make_avatar_policy());
     MemoryOutputArchive saved;assert(settings.serialize(saved));MemoryInputArchive in(saved.bytes);assert(policy->deserialize(in));
     constexpr std::size_t stride=map_state::slot_values+64;
@@ -223,6 +223,46 @@ void actual_carrier_transition(const std::filesystem::path& table,RewardBoard& r
     assert(weights_after!=weights_before&&std::ranges::all_of(weights_after,[](double value){return std::isfinite(value);}));
     assert(ports.outputs[3].empty()&&ports.outputs[4].empty());
 }
+
+void actual_carrier_exploration(const std::filesystem::path& table,RewardBoard& reward,RewardBoard::Function law) {
+    CertifiedCarrier carrier(table);
+    const auto weights_before=carrier.weights();
+    AvatarPolicySettings settings{"NN-1"};settings.training=true;
+    auto policy=std::unique_ptr<ITool>(make_avatar_policy());
+    MemoryOutputArchive saved;assert(settings.serialize(saved));
+    MemoryInputArchive in(saved.bytes);assert(policy->deserialize(in));
+    constexpr std::size_t stride=map_state::slot_values+64;
+    std::vector<double> map(map_state::header+2*stride);
+    map[map_state::capacity]=map[map_state::count]=2.;map[map_state::identity_bytes]=64.;
+    for(std::size_t slot=0;slot<2;++slot) {
+        auto* values=map.data()+map_state::header+slot*stride;values[1]=20.;values[2]=15.71-double(slot)*.8;
+        values[3]=3.004;values[4]=-4.58;
+        const auto name="NN-"+std::to_string(slot+1);
+        for(std::size_t i=0;i<name.size();++i)values[map_state::slot_values+i]=name[i];
+    }
+    ActorWalkObservation pose{{},20,{15.71,4.654,-4.58},0.,0.,WalkActor::eye_height,.01,3.};
+    auto candidates=avatar_actions(settings,pose,map,0.,0.);
+    house_test::Ports ports;for(int pin:{3,4,7,9,10,11})ports.available[pin]=true;
+    ToolStackContext context{};context.dt=.1;context.row_ports=&ports.access;
+    ports.send(0,tensor(map.data(),map.size()));ports.send(1,pose);
+    int orders=0,walks=0,updates=0;
+    for(int tick=0;tick<400&&orders<40;++tick) {
+        policy->execute_stack(context);assert(context.succeeded);
+        if(!ports.outputs[3].empty()) {
+            auto input=carrier_input(ports);carrier.run(ports,input);updates+=input.learning==1.;
+        }
+        if(!ports.outputs[7].empty())ports.send(8,reward.run(ports.take<AvatarRewardRequest>(7),law));
+        if(!ports.outputs[4].empty()) {
+            const auto order=ports.take<WalkOrder>(4);++orders;
+            assert(std::ranges::any_of(candidates,[&](const AvatarCandidate& c){return c.eligible&&c.command.operation==order.command.operation;}));
+            walks+=order.command.operation==WalkOperation::walk;
+            // Acknowledged test actuator receipt, never a synthetic damage hit.
+            pose.receipt={order.ticket,0};ports.send(1,pose);ports.send(5,pose.receipt);
+        }
+    }
+    assert(orders==40&&walks>0&&updates>0&&carrier.weights()!=weights_before);
+    std::printf("Actual certified carrier: %d accepted test orders, %d walking intents, %d training batches\n",orders,walks,updates);
+}
 }
 
 int main(int argc,char** argv) {
@@ -235,7 +275,7 @@ int main(int argc,char** argv) {
     const auto law=reinterpret_cast<RewardBoard::Function>(dlsym(library,"avatar_game_reward__avatar_game_reward"));
 #endif
     assert(law);RewardBoard reward;
-    AvatarPolicySettings settings{"NN-1"};settings.training=true;
+    AvatarPolicySettings settings{"NN-1"};settings.training=true;settings.exploration_rate=0.;
     auto policy=std::unique_ptr<ITool>(make_avatar_policy());
     MemoryOutputArchive saved;assert(settings.serialize(saved));MemoryInputArchive in(saved.bytes);assert(policy->deserialize(in));
     assert(policy->row_port_count()==16);
@@ -288,7 +328,10 @@ int main(int argc,char** argv) {
     }
     carrier_reply(ports,b_scores);run();
     assert(ports.outputs[4].empty()&&ports.outputs[3].empty()); // update's prediction is not another action
-    if(argc==3)actual_carrier_transition(argv[2],reward,law);
+    if(argc==3) {
+        actual_carrier_transition(argv[2],reward,law);
+        actual_carrier_exploration(argv[2],reward,law);
+    }
 #ifdef _WIN32
     FreeLibrary(library);
 #else

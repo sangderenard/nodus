@@ -3,10 +3,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <limits>
 #include <numbers>
 #include <optional>
+#include <random>
 
 namespace studio::machines {
 namespace {
@@ -100,17 +103,22 @@ public:
     bool serialize(OutputArchive& out) const override{return settings_.serialize(out);}
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};AvatarPolicySettings next;std::uint32_t magic{},version{};
-        if(!r(magic)(version).ok||magic!=house::magic("HAVL")||version<1||version>2||
+        if(!r(magic)(version).ok||magic!=house::magic("HAVL")||version<1||version>3||
             !r(next.identity)(next.decision_seconds)(next.minimum_fire_distance)(next.maximum_fire_distance).ok||
             next.identity.empty()||!(next.decision_seconds>0.&&next.decision_seconds<=.1)||!(next.minimum_fire_distance>0.&&
             next.maximum_fire_distance>=next.minimum_fire_distance&&std::isfinite(next.maximum_fire_distance)))return false;
-        next.training=version==2;
+        next.training=version>=2;
         if(next.training&&(!r(next.survival_rate)(next.hit_reward)(next.hit_penalty)(next.discount).ok||
             !std::isfinite(next.survival_rate)||next.survival_rate<0.||!std::isfinite(next.hit_reward)||next.hit_reward<0.||
             !std::isfinite(next.hit_penalty)||next.hit_penalty<0.||!(next.discount>=0.&&next.discount<=1.)))return false;
+        if(version==3&&(!r(next.exploration_rate).ok||!std::isfinite(next.exploration_rate)||
+            next.exploration_rate<0.||next.exploration_rate>1.))return false;
         settings_=std::move(next);map_.clear();pose_.reset();awaiting_=0;inference_pending_=received_reply_=false;next_ticket_=1;
         elapsed_=alive_=received_=credited_=rewarded_alive_=rewarded_received_=rewarded_credited_=0.;
-        prediction_.reset();previous_.reset();reward_.reset();samples_.clear();
+        prediction_.reset();selection_.reset();previous_.reset();reward_.reset();samples_.clear();
+        std::seed_seq seed(settings_.identity.begin(),settings_.identity.end());random_.seed(seed);
+        const char* trace=std::getenv("NODUS_AVATAR_TRACE");trace_=trace&&*trace=='1';
+        traced_orders_=traced_training_=0;last_weights_.clear();
         pending_updates_=0;training_inflight_=false;return true;
     }
     void initialize(const ToolInitContext&) override{}
@@ -153,6 +161,9 @@ public:
         for(WalkReceipt receipt{};ports.consume(ports.host,5,&receipt,sizeof(receipt),&used);)
             if(used==sizeof(receipt)&&receipt.ticket==awaiting_)received_reply_=true;
         if(awaiting_&&received_reply_&&pose_&&pose_->receipt.ticket==awaiting_) {
+            if(trace_&&(traced_orders_<=8||traced_orders_%100==0))
+                std::fprintf(stderr,"[avatar %s] receipt %lld result %lld eye %.6f %.6f %.6f\n",settings_.identity.c_str(),
+                    static_cast<long long>(awaiting_),static_cast<long long>(pose_->receipt.result),pose_->eye[0],pose_->eye[1],pose_->eye[2]);
             if(previous_&&previous_->ticket==std::uint64_t(awaiting_)) {
                 if(pose_->receipt.result<0)previous_.reset();else previous_->accepted=true;
             }
@@ -186,6 +197,18 @@ public:
             std::optional<std::size_t> best;
             if(is_active&&!was_training)for(std::size_t i=0;i<values.size();++i)
                 if(candidates_[i].eligible&&std::isfinite(values[i])&&(!best||values[i]>values[*best]))best=i;
+            // The greedy value still supplies the Q-learning bootstrap. A
+            // training actor also explores eligible actions, choosing once
+            // per prediction so FIFO backpressure cannot change its choice.
+            if(best&&!selection_) {
+                selection_=best;
+                if(settings_.training&&std::bernoulli_distribution(settings_.exploration_rate)(random_)) {
+                    std::array<std::size_t,avatar_candidates> eligible{};std::size_t count{};
+                    for(std::size_t i=0;i<values.size();++i)
+                        if(candidates_[i].eligible&&std::isfinite(values[i]))eligible[count++]=i;
+                    selection_=eligible[std::uniform_int_distribution<std::size_t>(0,count-1)(random_)];
+                }
+            }
             // The prior action's target uses only its admitted observation and
             // the network's next eligible value, or zero for an actual stop.
             if(previous_&&previous_->accepted&&(!is_active||best)&&
@@ -194,19 +217,24 @@ public:
             // The next action must be selected by a fresh inference *after*
             // the learning update, never by the update's concurrent prediction.
             const bool batch_due=settings_.training&&samples_.size()+std::size_t(bool(reward_))>=2;
-            if(best&&!batch_due) {
+            if(best&&selection_&&!batch_due) {
                 if(!ports.can_publish(ports.host,4,1))return;
-                const WalkOrder order{next_ticket_,candidates_[*best].command};
+                const auto selected=*selection_;
+                const WalkOrder order{next_ticket_,candidates_[selected].command};
                 if(!ports.publish(ports.host,4,&order,sizeof(order))) {context.succeeded=false;return;}
+                ++traced_orders_;
+                if(trace_&&(traced_orders_<=8||traced_orders_%100==0))
+                    std::fprintf(stderr,"[avatar %s] order %lld action %zu greedy %zu operation %lld\n",settings_.identity.c_str(),
+                        static_cast<long long>(order.ticket),selected,*best,static_cast<long long>(order.command.operation));
                 if(settings_.training&&std::ranges::all_of(values,[](double v){return std::isfinite(v);})) {
                     Previous action{};action.ticket=std::uint64_t(next_ticket_);action.sample.values=values;
-                    action.sample.chosen=*best;action.sample.observations=flatten();
+                    action.sample.chosen=selected;action.sample.observations=flatten();
                     action.alive=rewarded_alive_;action.credited=rewarded_credited_;action.received=rewarded_received_;
                     previous_=std::move(action);
                 }
                 awaiting_=next_ticket_++;elapsed_=0.;
             }
-            prediction_.reset();inference_pending_=false;
+            prediction_.reset();selection_.reset();inference_pending_=false;
         }
         if(awaiting_||inference_pending_)return;
         if(!is_active&&previous_&&previous_->accepted) {if(!request_reward(ports,false,0.))return;}
@@ -262,6 +290,19 @@ private:
             NodusTensorDesc desc{};
             const bool valid=used==sizeof(handle)&&handle&&nodus_tensor_describe(handle,&desc)==NODUS_OK&&
                 desc.dtype==NODUS_DTYPE_F64&&desc.total_bytes==counts[i]*sizeof(double);
+            if(valid&&trace_&&i==0) {
+                std::vector<double> weights(counts[i]);
+                if(nodus_tensor_read(handle,0,weights.data(),desc.total_bytes)==desc.total_bytes) {
+                    if(training_inflight_&&!last_weights_.empty()) {
+                        double delta{};for(std::size_t j=0;j<weights.size();++j)delta+=std::abs(weights[j]-last_weights_[j]);
+                        ++traced_training_;
+                        if(traced_training_<=8||traced_training_%100==0)
+                            std::fprintf(stderr,"[avatar %s] training %llu weight delta %.12g\n",settings_.identity.c_str(),
+                                static_cast<unsigned long long>(traced_training_),delta);
+                    }
+                    last_weights_=std::move(weights);
+                }
+            }
             if(handle)nodus_tensor_destroy(handle);
             if(!valid)return false;
             pending_updates_&=~(1u<<i);
@@ -310,12 +351,17 @@ private:
     std::optional<ActorWalkObservation> pose_;
     std::array<AvatarCandidate,avatar_candidates> candidates_{};
     std::optional<std::array<double,avatar_candidates>> prediction_;
+    std::optional<std::size_t> selection_;
     std::optional<Previous> previous_;
     std::optional<Reward> reward_;
     std::deque<Sample> samples_;
     unsigned pending_updates_{};
     std::int64_t awaiting_{},next_ticket_{1};
     bool inference_pending_{},received_reply_{},training_inflight_{};
+    std::mt19937_64 random_;
+    bool trace_{};
+    std::uint64_t traced_orders_{},traced_training_{};
+    std::vector<double> last_weights_;
     double elapsed_{},alive_{},received_{},credited_{},rewarded_alive_{},rewarded_received_{},rewarded_credited_{};
 };
 }

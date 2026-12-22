@@ -12,10 +12,11 @@ struct AvatarPolicySettings {
     double decision_seconds{.1},minimum_fire_distance{2.},maximum_fire_distance{12.};
     bool training{};
     double survival_rate{1.},hit_reward{3.},hit_penalty{5.},discount{.9};
+    double exploration_rate{.35};
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        if(!house::open_settings(w,house::magic("HAVL"),training?2:1)||!w(identity)(decision_seconds)(minimum_fire_distance)(maximum_fire_distance).ok)return false;
-        return !training||w(survival_rate)(hit_reward)(hit_penalty)(discount).ok;
+        if(!house::open_settings(w,house::magic("HAVL"),training?3:1)||!w(identity)(decision_seconds)(minimum_fire_distance)(maximum_fire_distance).ok)return false;
+        return !training||w(survival_rate)(hit_reward)(hit_penalty)(discount)(exploration_rate).ok;
     }
 };
 struct AvatarCandidate {
