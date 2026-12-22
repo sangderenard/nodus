@@ -91,7 +91,7 @@ public:
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
     int32_t row_port_count() const override {
-        return chip_ == 0 ? 6 : chip_ == 1 ? 2 : chip_ == 2 ?
+        return chip_ == 0 ? 7 : chip_ == 1 ? 2 : chip_ == 2 ?
             (a_.panorama ? phong_panorama_pin+1 : phong_delivery_pin+int(scene_inputs_)) : 5;
     }
     ToolRowPort row_port(int32_t i) const override {
@@ -100,6 +100,7 @@ public:
             case 1: return {ToolPortKind::Argument,0.f,.7f,"importance",8};
             case 2: return {ToolPortKind::Return,1.f,.5f,"context",8};
             case 3: return {ToolPortKind::Return,1.f,.7f,"importance out",8};
+            case 6: return {ToolPortKind::Argument,0.f,.8f,"bake_view",8};
             case 5: return {ToolPortKind::Argument,0.f,.6f,"studio_view",8};   // the studio head's feed, its own fiber
             default: return {ToolPortKind::Return,1.f,.9f,"importance to resolve",8};
         }
@@ -186,7 +187,7 @@ private:
                 !port.publish(port.host,2,&pending_view_signal_,sizeof(pending_view_signal_))) return;
             pending_view_signal_=0;
         }
-        for (const int in : {0,5})
+        for (const int in : {0,5,6})
         while (port.can_publish(port.host,2,1) && port.consume(port.host,in,&handle,sizeof(handle),&size)) {
             if (size != sizeof(handle)) continue;
             const auto packet = take_f64(handle);
@@ -291,7 +292,7 @@ private:
             const PhongRequest frame{};
             send(8,a_.frame,frame.data(),sizeof(frame));
             for (int screen : {0,1}) write_screen(screen);
-            for (std::size_t feed = 0; feed < 3; ++feed) write_view(feed,views_[feed]);
+            for (std::size_t feed = 0; feed < views_.size(); ++feed) if (!views_[feed].empty()) write_view(feed,views_[feed]);
             for (int k = 0; k < phong_state_inputs; ++k)
                 if (!states_[k].empty()) send(8,a_.state+std::uint64_t(k),states_[k].data(),states_[k].size());
             for (const auto& [object_class,object] : objects_)
@@ -465,12 +466,12 @@ private:
         bool views_ready=!mask;
         if (mask && paired!=pending_views_.end()) {
             views_ready=true;
-            for (int feed=0;feed<2;++feed)
+            for (int feed : {0,1,phong_bake_feed})
                 if ((mask&(1u<<feed)) && paired->second[feed+1].empty()) views_ready=false;
         }
-        if (!address && frame_due_ && views_ready && !(images && image_next_) && sent_[0]<=ready_[0] && sent_[1]<=ready_[1]) {
+        if (!address && frame_due_ && views_ready && !(images && image_next_) && ((mask && !(mask&1u)) || sent_[0]<=ready_[0]) && ((mask && !(mask&2u)) || sent_[1]<=ready_[1])) {
             if (mask) {
-                for (int feed=0;feed<2;++feed) if (mask&(1u<<feed)) {
+                for (int feed : {0,1,phong_bake_feed}) if (mask&(1u<<feed)) {
                     views_[feed+1]=std::move(paired->second[feed+1]);
                     write_view(feed+1,views_[feed+1]);
                 }
@@ -636,8 +637,8 @@ private:
     // resolve
     PhongDevice device_{};
     PhongWorkState work_{};
-    std::array<std::vector<double>,3> views_;
-    std::map<std::uint64_t,std::array<std::vector<double>,3>> pending_views_;
+    std::array<std::vector<double>,phong_bake_feed+2> views_;
+    std::map<std::uint64_t,std::array<std::vector<double>,phong_bake_feed+2>> pending_views_;
     std::uint64_t pending_view_signal_{};
     std::map<std::uint64_t,std::size_t> held_;   // the size of each state this board last wrote, by library address
     std::uint32_t scene_inputs_{};

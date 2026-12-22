@@ -46,18 +46,18 @@ public:
         const auto anchored_begin=[&] {
             return control_ && control_->operation==VcrOperation::begin && control_->camera.panoramic;
         };
-        if (!frame_) {
-            if (!control_) {
+        const bool passthrough=!p.connected || p.connected(p.host,2);
+        if (!control_) {
                 VcrOrder next{};
                 if (p.consume(p.host,1,&next,sizeof(next),&bytes)) {
                     if (bytes!=sizeof(next) || next.pixels ||
                         (next.operation!=VcrOperation::begin && next.operation!=VcrOperation::finish))
                         throw std::runtime_error("Invalid VCR DVI control");
                     control_=next;
-                    finish_wait_frame_=next.operation==VcrOperation::finish && next.ticket==ticket_ && ticket_;
+                    finish_wait_frame_=passthrough && next.operation==VcrOperation::finish && next.ticket==ticket_ && ticket_;
                 }
-            }
-            if (control_ && !finish_wait_frame_ && !anchored_begin()) {
+        }
+        if (control_ && !finish_wait_frame_ && !anchored_begin()) {
                 if (!p.can_publish(p.host,3,1) || !p.publish(p.host,3,&*control_,sizeof(VcrOrder))) return;
                 if (control_->operation==VcrOperation::begin && !ticket_) {
                     ticket_=control_->ticket;
@@ -65,8 +65,10 @@ public:
                 }
                 if (control_->operation==VcrOperation::finish && ticket_==control_->ticket) ticket_=0;
                 control_.reset();
-            }
-            if (!p.can_publish(p.host,2,1) || (ticket_ && !p.can_publish(p.host,3,1))) return;
+        }
+        if (!frame_) {
+            if (!passthrough && !ticket_ && !control_) return;
+            if ((passthrough && !p.can_publish(p.host,2,1)) || (ticket_ && !p.can_publish(p.host,3,1))) return;
             if (!p.consume(p.host,0,&frame_,sizeof(frame_),&bytes)) return;
             if (bytes!=sizeof(frame_) || !pixel_frame_valid(frame_)) {
                 if (frame_) nodus_tensor_destroy(frame_);
@@ -87,7 +89,7 @@ public:
             // requested departure eye. Earlier frames continue down the live
             // DVI intact, before the VCR is armed. No armed frame is skipped.
             if (camera_->panoramic && camera_->eye==control_->camera.eye) {
-                if (!p.can_publish(p.host,3,2) || !p.publish(p.host,3,&*control_,sizeof(VcrOrder))) return;
+                if (!p.can_publish(p.host,3,1) || !p.publish(p.host,3,&*control_,sizeof(VcrOrder))) return;
                 ticket_=control_->ticket;
                 record_sequence_=0;
                 recorded_=false;
@@ -105,7 +107,8 @@ public:
             copy_=0;
             recorded_=true;
         }
-        if (p.can_publish(p.host,2,1) && p.publish(p.host,2,&frame_,sizeof(frame_))) {
+        if (!passthrough || (p.can_publish(p.host,2,1) && p.publish(p.host,2,&frame_,sizeof(frame_)))) {
+            if (!passthrough) nodus_tensor_destroy(frame_);
             frame_=0;
             camera_.reset();
             finish_wait_frame_=false;

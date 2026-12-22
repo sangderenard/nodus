@@ -317,6 +317,7 @@ void independent_walker_channels() {
     const auto second=pins.take<studio::machines::MapOrder>(tool.actor_moves_pin());
     assert(std::string(first.identity.data())=="NN-1" && first.feet[0]==3.);
     assert(std::string(second.identity.data())=="NN-2" && second.feet[0]==4.);
+    assert(pins.outputs[bake+3].size()==1); // unrelated actor turns cannot emit extra bake frames
     for(int pin:{7,bake+3}) {
         while(!pins.outputs[pin].empty()) {
             const auto tensor=pins.take<std::uint64_t>(pin);

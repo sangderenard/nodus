@@ -1311,7 +1311,7 @@ void lay_video(HouseBuild& h, const Rack* rack) {
             int clock_pin=-1;
             const auto clock=board(h,recorder,name+"/Decision clock",cls("DecisionClock"),clock_layout,&clock_pin);
             const auto dvi_in=port_in(recorder,"dvi_in",tap,pin(tap_pin,0),tensor_fifo(2));
-            const auto dvi_out=port_out(recorder,tap,pin(tap_pin,2),"dvi_out",tensor_fifo(2));
+
             if(!h.has("map_data_dish")) {
                 port_in(recorder,"remote_decision",session,pin(session_pin,0),bytes_fifo(sizeof(studio::navigation::JourneyRequest),4));
                 port_out(recorder,session,pin(session_pin,5),"remote_result",bytes_fifo(sizeof(studio::machines::RemoteDecisionResult),4));
@@ -1345,14 +1345,13 @@ void lay_video(HouseBuild& h, const Rack* rack) {
                 !nodus_headless_set_module_exec_mode(recorder,capture,3) ||
                 !nodus_headless_set_module_exec_mode(recorder,session,3))
                 throw std::runtime_error("Cannot schedule VCR Free");
-            edge(parent,rack->raster,pin(rack->raster_row,0),holder,pin(row,dvi_in),tensor_fifo(2));
-            edge(parent,holder,pin(row,dvi_out),matrix.holder,pin(matrix.row,matrix.input(0)),tensor_fifo(2));
+            edge(parent,rack->raster,pin(rack->raster_row,raster_bake_video_pin),holder,pin(row,dvi_in),tensor_fifo(2));
             player_recording_path=true;
         }
         // The Phong raster row's camera, studio and map feeds to the matrix's first three sources. The slime feed (3) keeps
         // its DVI row (below): the raster row's slime frames reach it through the Phong board.
         if (rack && rack->raster >= 0)
-            for (int feed = player_recording_path?1:0; feed < 3 && feed < matrix.sources; ++feed)
+            for (int feed = 0; feed < 3 && feed < matrix.sources; ++feed)
                 edge(parent, rack->raster, pin(rack->raster_row, feed), matrix.holder, pin(matrix.row, matrix.input(feed)),
                      tensor_fifo(2));
         // The ceiling projector's picture (the matrix's projector output) is the raster's port 16.
@@ -1860,6 +1859,7 @@ ViewSetup read_view_setup(HouseBuild& h, bool has_phong) {
         v.camera.lamps = h.lines_of("sun").size() + h.lines_of("wall_projector").size() + h.lines_of("emissive_light").size();
         v.camera.video_feeds = h.has("map_video_matrix");
         v.camera.ordered_video = v.camera.video_feeds && h.has("map_video_lab_vcr");
+        v.camera.independent_bake = v.camera.ordered_video;
     }
     v.desk.instances = instances;
     v.desk.bounds = std::move(bounds);
@@ -1929,6 +1929,11 @@ void lay_view(HouseBuild& h, const Rack& rack) {
         const int link = declare(camera, nodus_shell_display_info, true);
         edge(camera, root_of(camera), link, camera_table, pin(first, 10),
              bytes_fifo(sizeof(NodusShellDisplayInfo), 1, true));
+    }
+    if (setup.camera.independent_bake) {
+        const auto from="@"+camera_board+".rack_camera:phong_bake";
+        h.cable(from+" > @"+rack.phong_name+".phong_scene:bake_view",
+                "bytes 8 slots 2 keep 0 type abstract-tensor dtype 16 empty any");
     }
     if (const auto raster = h.raster_board(); !raster.empty()) {
         // The camera's filtered answers to the Phong raster row, and the raster's orders to the camera.

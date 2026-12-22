@@ -69,7 +69,7 @@ void interactive_tables(HouseBuild& h, NodusHeadlessGraph* g) {
                     // wake inputs. Interactive input remains a wake source.
                     wake=pin==6 || configured==nodus::kPortEmptyAny;
                 }
-                if (camera) wake=pin==10 || pin==11 || pin==24 || pin==1 || (!recording && pin==13);
+                if (camera) wake=pin==10 || pin==11 || pin==24 || pin==25 || pin==1 || (!recording && pin==13);
                 // A render card keeps an accepted order across its timing
                 // turns. Its next turn must not require another order.
                 if (recording && render_gate) wake=false;
@@ -159,7 +159,7 @@ void interactive_tables(HouseBuild& h, NodusHeadlessGraph* g) {
                         throw std::runtime_error("Cannot set lossless return on "+tool);
                 };
                 if (camera) output(18);
-                if (walk) output(7);
+                // The live snapshot may be coalesced; the bake FIFO is lossless.
                 if (render_gate) output(1);
                 if (tool=="vcr_tap") { output(2); output(3); }
                 if (tool=="vcr_capture") { output(1); output(3); }
@@ -193,7 +193,7 @@ void recording_path_policy(HouseBuild& h) {
                     std::string tool(id);
                     if(const auto at=tool.find("_ver_");at!=std::string::npos)tool.resize(at);
                     const bool capture=tool=="vcr_capture", session=tool=="remote_session", tap=tool=="vcr_tap";
-                    if(capture || session || tap || tool=="render_timing_card")polling.emplace(g,m);
+                    if(capture || session || tap || tool=="render_timing_card" || tool=="rack_camera" || tool=="walk_collide")polling.emplace(g,m);
                     if(session)decision.emplace(g,m);
                     if(capture || session || tap || tool=="render_timing_card" || tool=="walk_collide" ||
                        tool=="rack_camera" || tool=="rack_pose" || tool=="rack_filter" ||
@@ -317,12 +317,21 @@ void build_cables(HouseBuild& h) {
             continue;
         }
         try {
+            // Older exported houses named the bake source as the sole walker
+            // input. Seat it on its own input and retain the ordinary player.
+            const auto bake_source=pair.find(":bake camera > ");
+            if (h.has("map_video_lab_vcr") && bake_source!=std::string::npos && pair.ends_with(":walker")) {
+                auto live=pair;
+                live.replace(bake_source,std::string_view(":bake camera").size(),":walker");
+                h.cable(live,"bytes 8 slots 2 keep 0 type abstract-tensor dtype 16 medium invisible empty skip");
+                pair.replace(pair.size()-std::string_view(":walker").size(),std::string_view(":walker").size(),":bake walker");
+            }
             if (h.has("map_video_lab_vcr") && h.has("map_video_matrix") &&
                 (name=="camera_view" || name=="camera_plan" || name=="camera_backup" ||
                  name=="walk_override" || name=="camera_groups" || name=="shadow_views" ||
                  name=="shadow_masks" || name=="emissive_importance" || name=="phong_importance" ||
                  pair.find(":frame_orders > ")!=std::string::npos ||
-                 pair.find(":phong > ")!=std::string::npos || pair.find(":phong_studio > ")!=std::string::npos ||
+                 pair.find(":phong > ")!=std::string::npos || pair.find(":phong_studio > ")!=std::string::npos || pair.find(":phong_bake > ")!=std::string::npos ||
                  (pair.find(":poses > ")!=std::string::npos && pair.find("phong-renderer")!=std::string::npos) ||
                  (pair.find(".render_timing.")!=std::string::npos && pair.find(":frame > ")!=std::string::npos) ||
                  (pair.find(".walk_board.")!=std::string::npos && (pair.find(":walker > ")!=std::string::npos ||

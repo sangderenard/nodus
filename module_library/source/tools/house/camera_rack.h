@@ -130,6 +130,7 @@ struct CameraRackSetup {
     double lens_fov{};                         // the lens: its field of view in degrees (0: none fitted, no view is planned)
     std::uint64_t lamps{};                     // the light sources its exposures are planned over
     bool video_feeds{};                        // cabled to a video matrix: it plans each of the matrix's feeds
+    bool independent_bake{};                   // separate lossless bake camera input
     bool ordered_video{};                      // frame orders reserve their exact, lossless feed views
     // The settings of the row "rack_camera" (magic 'HRCM', version 1): this setup. One definition: the row saves and
     // reads through `write`, and the house build lays the row with `serialize`.
@@ -138,7 +139,7 @@ struct CameraRackSetup {
         std::vector<std::uint64_t> members(group_members.begin(),group_members.end());
         return w(std::uint64_t(instances))(members)(defaults)(optics_shape)(optics_profiles)(heads)
             (std::uint8_t(sampled_visibility))(std::uint8_t(has_phong))(group_names)(lens_fov)(lamps)
-            (std::uint8_t((video_feeds?1:0)|(ordered_video?2:0)));
+            (std::uint8_t((video_feeds?1:0)|(ordered_video?2:0)|(independent_bake?4:0)));
     }
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};

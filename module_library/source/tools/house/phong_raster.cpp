@@ -3200,7 +3200,7 @@ private:
     HGLRC context_{};
     GLuint mesh_program_{}, cloud_program_{}, mesh_vao_{}, mesh_buffer_{}, cloud_vao_{}, cloud_buffer_{};
     GLsizei vertices_{};
-    std::array<std::array<Target,2>,4> feeds_{};
+    std::array<std::array<Target,2>,phong_bake_feed+1> feeds_{};
     Target still_{};
     std::unique_ptr<Studio> studio_;
 };
@@ -3376,7 +3376,7 @@ public:
     // 18 console overlay, 19 console roster, 20 console view, 21 map player, 22 blueprint, 23 light profile, 24 linear
     // monitor, 25 HDR monitor, 26 key lamps, 27 transfer throws, 28 mesh updates, 29 curtain samples, ... 40 instance
     // materials (the material library's).
-    int32_t row_port_count() const override { return navigation::raster_signs+5; }
+    int32_t row_port_count() const override { return raster_bake_video_pin+1; }
     ToolRowPort row_port(int32_t i) const override {
         static constexpr const char* names[]{"player video","studio video","map video","slime video"};
         static constexpr const char* tables[]{"pbr","phong","enamel","texstack","inventory materials"};
@@ -3400,6 +3400,7 @@ public:
         if (i == navigation::raster_signs+1) return {ToolPortKind::Return,1.f,.98f,"panorama image",sizeof(PanoramaFrame)};
         if (i == raster_data_geometry_pin) return {ToolPortKind::Return,1.f,.96f,"geometry feed",8};
         if (i == raster_data_bake_camera_pin) return {ToolPortKind::Return,1.f,.97f,"bake camera feed",sizeof(RecordedCameraPose)};
+        if (i == raster_bake_video_pin) return {ToolPortKind::Return,1.f,.94f,"bake video",8};
         if (i == raster_recorded_pose_pin) return {ToolPortKind::Return,1.f,.95f,"recorded camera pose",sizeof(RecordedCameraPose)};
         if (i == raster_sent_pin) return {ToolPortKind::Return,1.f,.99f,"camera sent",sizeof(CameraFrames)};
         if (i == 40) return {ToolPortKind::Argument,0.f,.42f+.033f*float(i-13),"instance materials",8};
@@ -3857,7 +3858,7 @@ private:
         }
         if (!tensor) throw std::runtime_error("Cannot make a video frame tensor");
         const auto* port = context.row_ports;
-        const bool camera_pose=paired && feed==0 && port && port->connected && port->connected(port->host,raster_recorded_pose_pin);
+        const bool camera_pose=paired && (feed==phong_bake_feed || (feed==0 && port && port->connected && !port->connected(port->host,raster_bake_video_pin))) && port && port->connected && port->connected(port->host,raster_recorded_pose_pin);
         if (camera_pose && !pending_pose_sent_) {
             if (!port->can_publish(port->host,raster_recorded_pose_pin,1) ||
                 !port->publish(port->host,raster_recorded_pose_pin,&pending_camera_pose_,sizeof(pending_camera_pose_))) return false;
@@ -3870,8 +3871,9 @@ private:
             port->can_publish(port->host,raster_data_bake_camera_pin,1) &&
             port->publish(port->host,raster_data_bake_camera_pin,&pending_camera_pose_,sizeof(pending_camera_pose_)))
             bake_camera_sent_=pending_camera_pose_.frame_order;
-        if (!port || !port->can_publish || !port->publish || !port->can_publish(port->host,feed,1) ||
-            !port->publish(port->host,feed,&tensor,sizeof(tensor))) {
+        const int output=feed==phong_bake_feed ? raster_bake_video_pin : feed;
+        if (!port || !port->can_publish || !port->publish || !port->can_publish(port->host,output,1) ||
+            !port->publish(port->host,output,&tensor,sizeof(tensor))) {
             if (!paired) {
                 say_once("feed " + std::to_string(feed) + "'s frame was dropped: its port took nothing");
                 nodus_tensor_destroy(tensor);
@@ -3941,7 +3943,7 @@ private:
         const bool paired=request[3]<0.;
         const auto mask=paired ? unsigned(-request[3]) : 0u;
         const auto frame_order=static_cast<std::uint64_t>(request[4]);
-        if (paired && (!mask || mask>3 || double(mask)!=-request[3] || !frame_order))
+        if (paired && (!mask || (mask&~(3u|(1u<<phong_bake_feed))) || double(mask)!=-request[3] || !frame_order))
             throw std::runtime_error("Invalid paired Phong frame request");
         // The feeds render at the request's size.
         if (!(request[0] >= 1.) || !(request[1] >= 1.) || request[0] > 8192. || request[1] > 8192.)
@@ -3975,10 +3977,10 @@ private:
         const std::size_t placements = studio->scene().placements.size();
         const auto ready = [&](int feed) {
             const auto* port = context.row_ports;
-            return port && port->can_publish && port->can_publish(port->host,feed,1);
+            return port && port->can_publish && port->can_publish(port->host,feed==phong_bake_feed ? raster_bake_video_pin : feed,1);
         };
         if (paired && paired_generation_!=generation_) {
-            if (pending_pixels_[0] || pending_pixels_[1])
+            if (std::ranges::any_of(pending_pixels_,[](auto pixel){return pixel!=0;}))
                 throw std::runtime_error("A new Phong order arrived before its previous pixels were published");
             paired_generation_=generation_;
             paired_sent_=0;
@@ -3990,7 +3992,7 @@ private:
         // A transiently full DVI port or a missing view is backpressure,
         // not a completed work ticket. Preflight every required feed.
         if (paired)
-            for (int feed=0;feed<2;++feed) {
+            for (int feed : {0,1,phong_bake_feed}) {
                 const auto bit=1u<<feed;
                 if (!(paired_required_&bit) || (paired_sent_&bit)) continue;
                 if (!ready(feed)) return false;
@@ -4000,10 +4002,10 @@ private:
                 }
             }
         int drawn = 0;
-        for (int feed = 0; feed < 2; ++feed) {
+        for (int feed : {0,1,phong_bake_feed}) {
             const auto bit=1u<<feed;
             if (paired ? (!(paired_required_&bit) || (paired_sent_&bit)) :
-                         (routed && !routing.needs[std::size_t(feed)])) continue;
+                         (feed==phong_bake_feed || (routed && !routing.needs[std::size_t(feed)]))) continue;
             if (!ready(feed)) continue;
             if (paired && pending_pixels_[feed]) {
                 auto& target=raster_.feed_target(feed,sequence_);
@@ -4016,7 +4018,7 @@ private:
             ++drawn;
             // The ordered player DVI is the recording path. Use the same
             // complete light catalogue and stacked exposures as the panorama.
-            const bool recorded=paired && feed==0;
+            const bool recorded=paired && (feed==phong_bake_feed || (feed==0 && context.row_ports && context.row_ports->connected && !context.row_ports->connected(context.row_ports->host,raster_bake_video_pin)));
             const bool spherical=recorded && context.row_ports && context.row_ports->connected &&
                 context.row_ports->connected(context.row_ports->host,raster_recorded_pose_pin);
             auto& target=raster_.feed_target(feed,sequence_+1);
@@ -4140,7 +4142,7 @@ private:
         std::memcpy(&result.request,held->data(),sizeof(result.request));
         result.render_generation=generation_;
         try {
-            const auto view=read_view(s_.phong.addresses.view+1,raster_.studio()->scene().placements.size());
+            const auto view=read_view(s_.phong.addresses.view+(ports->connected && ports->connected(ports->host,raster_bake_video_pin) ? phong_bake_feed+1 : 1),raster_.studio()->scene().placements.size());
             const auto exposure=view?view->plan.exposure:0.;
             const auto pixels=capture_panorama(raster_,result.request.eye,int(result.request.width),int(result.request.height),exposure,
                 s_.preview_panorama && result.request.width<=1024);
@@ -4288,7 +4290,7 @@ private:
     std::uint64_t generation_{};
     std::uint64_t paired_generation_{};
     unsigned paired_required_{}, paired_sent_{};
-    std::array<std::uint64_t,2> pending_pixels_{};
+    std::array<std::uint64_t,phong_bake_feed+1> pending_pixels_{};
     std::vector<GeometryPose> geometry_poses_;
     std::uint64_t geometry_sequence_{},geometry_mesh_order_{},bake_camera_sent_{};
     bool geometry_reset_=true;

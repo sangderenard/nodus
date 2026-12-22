@@ -116,6 +116,8 @@ class GraphTransport:
         self.page = None
         self.display = None
         self.display_sequence = 0
+        self.head_input = None
+        self.head_display = None
         self.results = {}
         self.requests = {}
         self.respawns = {}
@@ -247,13 +249,17 @@ class GraphTransport:
         display = struct.pack("<IIIId", 640, 360, 1, 1, 60.0)
         while not self.stop.is_set():
             with self.lock:
-                self.publish("shell.display_info", display)
+                self.publish("shell.display_info", self.head_display or display)
                 self.publish("shell.clock", struct.pack("<qQ", time.time_ns(), time.monotonic_ns()))
                 if not gpu_sent:
                     gpu_sent = self.publish("shell.gpu", struct.pack("<120sII", b"Remote display", 0, 0))
                 # A remote client has no attached keyboard or mouse. Relay
                 # that initial device state until the house is initialized.
-                if self.page is None:
+                if self.head_input is not None:
+                    if self.publish("shell.input", self.head_input):
+                        # Mouse counts are relative to the last accepted input.
+                        self.head_input = self.head_input[:64] + bytes(16) + self.head_input[80:]
+                elif self.page is None:
                     self.publish("shell.input", bytes(216))
                 while (frame := self.consume("shell.display", 8)) is not None:
                     handle, = struct.unpack("<Q", frame)
@@ -793,6 +799,7 @@ def main():
     parser.add_argument("--map", type=Path, help="Authoritative map export for portal display names")
     parser.add_argument("--bind", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--head", action="store_true", help="Open the native shell input and display on this graph")
     args = parser.parse_args()
     token = os.environ.get("NODUS_REMOTE_TOKEN")
     if args.bind not in ("127.0.0.1", "::1", "localhost") and not token:
@@ -803,7 +810,20 @@ def main():
     transport.start()
     print(f"Remote decision interface: http://{args.bind}:{args.port}/", flush=True)
     try:
-        server.serve_forever()
+        if args.head:
+            from house_live_head import show_head
+            web = threading.Thread(target=server.serve_forever, name="REST transport", daemon=True)
+            web.start()
+            try:
+                show_head(transport)
+            finally:
+                # Closing the window leaves the HTTP service running.
+                with transport.lock:
+                    transport.head_input = None
+                    transport.head_display = None
+            web.join()
+        else:
+            server.serve_forever()
     finally:
         server.server_close()
         transport.close()

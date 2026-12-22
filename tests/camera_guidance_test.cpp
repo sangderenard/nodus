@@ -1,6 +1,7 @@
 // The two video feeds share the existing geometry request/reply fibers but have independent visibility plans.
 #include "module_library/source/tools/house/camera_rack.h"
 #include "nodus_shell_contract.h"
+#include "module_library/source/tools/house/phong_view_packet.h"
 #include "module_library/source/tools/house/pose_change.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 #include "tool_api.h"
@@ -21,8 +22,8 @@ using namespace studio::machines;
 namespace {
 struct Ports {
     using Packet=std::vector<std::uint8_t>;
-    std::array<std::deque<Packet>,25> inputs, outputs;
-    std::array<bool,25> available{};
+    std::array<std::deque<Packet>,27> inputs, outputs;
+    std::array<bool,27> available{};
     ToolRowPortAccess access{
         this,
         [](void* host,int pin,const void* data,std::size_t bytes)->int32_t {
@@ -326,4 +327,26 @@ int main() {
     assert(c.outputs[0].empty());
     assert(!latest(c,3).plan.from_filter && !latest(c,23).plan.from_filter);
     c.take<FrameOrder>(18);
+
+    // An independent bake view uses its own eye and frame order, never the live pose.
+    auto independent=std::unique_ptr<ITool>(make_rack_camera());
+    settings.ordered_video=settings.independent_bake=true;
+    load(*independent,settings);
+    Ports two;
+    for (int pin : {3,18,23,26}) two.available[pin]=true;
+    two.input(10,NodusShellDisplayInfo{800,600,1,1,60});
+    two.tensor(11,{1.,2.,3.,0.,0.,1.});
+    two.tensor(25,{10.,20.,30.,1.,0.,0.});
+    two.tensor(13,{double(camera_order::guidance),0.});
+    two.run(*independent);
+    const auto bake=latest(two,26);
+    assert(bake.feed==phong_bake_feed && bake.plan.eye[0]==10. && bake.plan.visible==std::vector<double>({1.,1.}));
+    assert(two.take<FrameOrder>(18)[3]==-double(1u<<phong_bake_feed));
+    assert(two.outputs[3].empty());
+    two.run(*independent);
+    assert(latest(two,3).plan.eye[0]==1.);
+    assert(latest(two,23).feed==1);
+    assert(two.take<FrameOrder>(18)[3]==-3.);
+    two.run(*independent);
+    assert(two.outputs[18].empty() && two.outputs[26].empty());
 }

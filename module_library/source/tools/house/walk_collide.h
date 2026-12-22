@@ -377,12 +377,13 @@ public:
                 if (!ports->publish(ports->host,5,&receipt,sizeof(receipt)))
                     throw std::runtime_error("Cannot publish the walk receipt");
             }
-            if(settings_.separate_bake && !journey_.active() && !journey_result_ && !bake_receipt_) {
+            if(settings_.separate_bake && !journey_.active() && !journey_result_ && !bake_receipt_ && !bake_camera_pending_) {
                 if (!(blocked=blocked||world->vertical_pending()) && ports->can_publish(ports->host,bake_pin()+1,1) &&
                        ports->consume(ports->host,bake_pin(),&order,sizeof(order),&used)) {
                     if(used!=sizeof(order)) throw std::runtime_error("Invalid bake walk order");
                     const auto result=world->apply(bake_actor_,order.command);
                     bake_receipt_=WalkReceipt{order.ticket,result};
+                    bake_camera_pending_=result==0;
                 }
             }
         }
@@ -391,7 +392,7 @@ public:
         double motion_dt=journey_.active() ? 0. : context.dt;
         if (const auto* ports=context.row_ports; ports && player_ && !(blocked=blocked||world->vertical_pending())) {
             if (first_pass && (settings_.separate_bake || (!frozen_ && !swapped_))) {
-                if (journey_result_ && ports->can_publish(ports->host,pickup_pin()+7,1) &&
+                if (!settings_.separate_bake && journey_result_ && ports->can_publish(ports->host,pickup_pin()+7,1) &&
                     ports->publish(ports->host,pickup_pin()+7,&*journey_result_,sizeof(*journey_result_)))
                     journey_result_.reset();
                 if (!journey_.active() && !journey_result_) {
@@ -423,15 +424,20 @@ public:
                 }
                 navigation::JourneyTick clock{};
                 std::size_t used{};
-                if (ports->consume(ports->host,pickup_pin()+8,&clock,sizeof(clock),&used) &&
+                if (!bake_camera_pending_ && (!journey_result_ || ports->can_publish(ports->host,pickup_pin()+7,1)) &&
+                    ports->consume(ports->host,pickup_pin()+8,&clock,sizeof(clock),&used) &&
                     used==sizeof(clock) && std::isfinite(clock.seconds)) {
                     // The recorded DVI interval is simulation time. Rendering
                     // delays change the arrival time of this FIFO token only.
                     const auto dt=std::clamp(clock.seconds,0.,.1);
-                    if (journey_.active()) {
+                    if (settings_.separate_bake && journey_result_) {
+                        if (ports->publish(ports->host,pickup_pin()+7,&*journey_result_,sizeof(*journey_result_)))
+                            journey_result_.reset();
+                    } else if (journey_.active()) {
                         motion_dt=dt;
                         if (clock.cancel) journey_result_=journey_.cancel(*world,route_actor,clock.ticket);
                         else journey_result_=journey_.tick(*world,route_actor,dt);
+                        if (settings_.separate_bake) bake_camera_pending_=true;
                     }
                 }
             }
@@ -589,17 +595,24 @@ public:
         // The walker wire: eye, heading, then every part pose, to the Player Camera.
         if (const auto* ports=context.row_ports; final && ports) {
             const auto camera=[&](int pin,const WalkActor& actor) {
-                if(ports->connected&&!ports->connected(ports->host,pin))return;
-                if(!ports->can_publish(ports->host,pin,1))return;
+                if(ports->connected&&!ports->connected(ports->host,pin))return false;
+                if(!ports->can_publish(ports->host,pin,1))return false;
                 const auto eye=world->eye(actor), heading=world->heading(actor);
                 std::vector<double> walker{eye[0],eye[1],eye[2],heading[0],heading[1],heading[2]};
                 walker.reserve(6+16*world->poses.size());
                 for (const auto& pose : world->poses) walker.insert(walker.end(),pose.begin(),pose.end());
+                if (settings_.separate_bake && pin==7 && live_camera_sent_==walker) return true;
                 auto signal=walk_tensor(NODUS_DTYPE_F64,walker);
-                if (!ports->publish(ports->host,pin,&signal,sizeof(signal))) nodus_tensor_destroy(signal);
+                if (ports->publish(ports->host,pin,&signal,sizeof(signal))) {
+                    if (settings_.separate_bake && pin==7) live_camera_sent_=std::move(walker);
+                    return true;
+                }
+                nodus_tensor_destroy(signal);
+                return false;
             };
             camera(7,*world);
-            if(settings_.separate_bake)camera(bake_pin()+3,bake_actor_);
+            if(settings_.separate_bake && bake_camera_pending_ && camera(bake_pin()+3,bake_actor_))
+                bake_camera_pending_=false;
         }
         if (const auto* ports=context.row_ports; ports && final) send_state(*world,*ports);
     }
@@ -1057,6 +1070,8 @@ private:
     WalkActor resident_actor_;
     WalkActor bake_actor_;
     std::optional<WalkReceipt> bake_receipt_;
+    bool bake_camera_pending_{};
+    std::vector<double> live_camera_sent_;
     std::vector<std::string> actor_ports_;
     std::vector<ActorState> actor_states_;
     std::optional<ActorPending> actor_pending_;

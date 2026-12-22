@@ -79,4 +79,33 @@ int main() {
     assert(pins.take<std::uint64_t>(2)==departure);
     nodus_tensor_destroy(departure);
     tap->shutdown();
+
+    // A dedicated recorder has no display attached. The one-slot record FIFO
+    // admits begin and the held departure frame on successive turns.
+    auto sink=std::unique_ptr<ITool>(make_vcr_tap());
+    MemoryInputArchive sink_settings(saved.bytes);
+    assert(sink->deserialize(sink_settings));
+    house_test::Ports single;
+    single.available[3]=true;
+    single.access.connected=[](void*,int pin)->int32_t{return pin!=2;};
+    single.access.can_publish=[](void* host,int pin,int count)->int32_t {
+        auto& ports=*static_cast<house_test::Ports*>(host);
+        return ports.available[pin] && ports.outputs[pin].size()+count<=1;
+    };
+    const auto queued=frame(14);
+    single.send(0,queued);
+    single.send(4,RecordedCameraPose{14,begin.camera.eye,{1.,0.,0.},1,0});
+    single.run(*sink);
+    assert(single.inputs[0].size()==1);
+    single.send(1,begin);
+    single.run(*sink);
+    assert(single.take<VcrOrder>(3).operation==VcrOperation::begin);
+    single.run(*sink);
+    order=single.take<VcrOrder>(3);
+    assert(order.operation==VcrOperation::frame && order.camera.frame_order==14 && order.sequence==1);
+    nodus_tensor_destroy(order.pixels);
+    single.send(1,VcrOrder{42,0,VcrOperation::finish});
+    single.run(*sink);
+    assert(single.take<VcrOrder>(3).operation==VcrOperation::finish);
+    sink->shutdown();
 }

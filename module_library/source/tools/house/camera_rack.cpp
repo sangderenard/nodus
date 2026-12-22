@@ -358,6 +358,8 @@ const char* board_pin_name(int kind, int32_t pin) {
         case 22: return "geometry_group_names";
         case 23: return "phong_studio";
         case 24: return "inventory_poses";
+        case 25: return "bake walker";
+        case 26: return "phong_bake";
         default: return nullptr;
         }
     case 3: switch (pin) {
@@ -556,7 +558,7 @@ class Camera final : public Board {
 public:
     // Settings: its CameraRackSetup (instance count, group members and defaults, optics shape and profiles, head
     // placements, the sampled-visibility and Phong flags).
-    Camera() : Board(2,25) { apply(); }
+    Camera() : Board(2,27) { apply(); }
 private:
     house::Writer& save(house::Writer& w) const override {
         return s_.write(w);
@@ -587,6 +589,7 @@ private:
         s.has_phong = phong != 0;
         s.video_feeds = (feeds & 1) != 0;
         s.ordered_video = (feeds & 2) != 0;
+        s.independent_bake = (feeds & 4) != 0;
         s_ = std::move(s);
         names_sent_ = false;
         apply();
@@ -647,7 +650,7 @@ private:
     static constexpr std::size_t shot_orders = 4;
 
     bool is_input(int32_t pin) const override {
-        return pin == 1 || pin == 2 || pin == 4 || pin == 7 || pin == 8 || pin == 10 || pin == 11 || pin == 13 || pin == 24;
+        return pin == 1 || pin == 2 || pin == 4 || pin == 7 || pin == 8 || pin == 10 || pin == 11 || pin == 13 || pin == 24 || pin == 25;
     }
     int32_t pin_bytes(int32_t pin) const override {
         return pin == 10 ? int32_t(sizeof(NodusShellDisplayInfo)) : pin == 18 ? int32_t(sizeof(FrameOrder)) : 8;
@@ -936,6 +939,7 @@ private:
         for (std::vector<double> signal; receive(p,11,signal);) {
             if (signal.size() < 6 || (signal.size()-6) % 16)
                 throw std::runtime_error("Player Camera received an invalid walker signal");
+            live_view_pending_=true;
             walker_ = std::array<Vec,2>{Vec{signal[0],signal[1],signal[2]},Vec{signal[3],signal[4],signal[5]}};
             std::vector<RackMat> matrices((signal.size()-6)/16);
             for (std::size_t i = 0; i < matrices.size(); ++i)
@@ -967,7 +971,30 @@ private:
             }
             if (!plan_frame_.empty()) accept_plan();
         }
-        if (display_live_ && walker_ && lens_fov_ > 0 && !frame_due_ && phong_views_.empty()) {
+        // The bake camera has its own input and full-sphere exposure. The
+        // live camera retains its filtered view and never consumes bake poses.
+        if (s_.independent_bake && display_live_ && !frame_due_ && phong_views_.empty() &&
+            (!last_frame_bake_ || !live_view_pending_)) {
+            std::vector<double> signal;
+            if (receive(p,25,signal)) {
+                if (signal.size()<6 || (signal.size()-6)%16)
+                    throw std::runtime_error("Invalid bake camera signal");
+                CameraPlan plan;
+                plan.eye={signal[0],signal[1],signal[2]};
+                plan.direction={signal[3],signal[4],signal[5]};
+                plan.fov=lens_fov_;
+                plan.aspect=2.;
+                plan.visible.assign(instances_,1.);
+                auto packet=encode_camera_view(phong_bake_feed,plan,++rendered_revision_,++phong_sequence_);
+                packet.back()=-double(frame_sequence_+1);
+                phong_views_.push_back(std::move(packet));
+                // Bake dimensions remain independent of an interactive window resize.
+                pending_frame_={640.,320.,1.,-double(1u<<phong_bake_feed),double(frame_sequence_+1)};
+                frame_due_=true;
+                last_frame_bake_=true;
+            }
+        }
+        if (display_live_ && walker_ && (!s_.independent_bake || live_view_pending_) && lens_fov_ > 0 && !frame_due_ && phong_views_.empty()) {
             const auto [eye,heading] = *walker_;
             const auto [width,height,exposure] = display_;
             const double aspect = width/height;
@@ -1008,6 +1035,8 @@ private:
                     phong_views_=std::move(prepared);
                     pending_frame_={width,height,redraw_pending_?1.:0.,-double(mask),double(frame_sequence_+1)};
                     redraw_pending_=false;
+                    live_view_pending_=false;
+                    last_frame_bake_=false;
                 } else frame_due_=false;
             }
             request_plan();
@@ -1049,7 +1078,7 @@ private:
         // Each feed's view on its own latest-only fiber: the player's (and the walker's single view) on pin 3, the studio
         // head's on pin 23. A view the fiber cannot take yet waits; the next of its feed supersedes it.
         for (auto it = phong_views_.begin(); it != phong_views_.end();)
-            if (publish(ports,(*it)[phong_view_feed] == 1. ? 23 : 3,*it)) it = phong_views_.erase(it);
+            if (publish(ports,(*it)[phong_view_feed] == phong_bake_feed ? 26 : (*it)[phong_view_feed] == 1. ? 23 : 3,*it)) it = phong_views_.erase(it);
             else ++it;
         // Every turn that planned a view orders the frame drawing it, sized for the window (pin 18, to the render
         // timing card and on to the Phong board): the camera, not the window loop, asks for frames.
@@ -1238,6 +1267,7 @@ private:
     std::uint64_t frame_sequence_{};
     FrameOrder pending_frame_{};
     std::optional<std::array<Vec,2>> walker_;
+    bool live_view_pending_{}, last_frame_bake_{};
     std::vector<RackMat> base_poses_, walker_poses_, last_rendered_poses_;
     std::vector<PoseChange> inventory_poses_;
     std::array<FeedPlan,3> feeds_;

@@ -55,6 +55,7 @@ struct RecordedCameraFrame {
 };
 static_assert(sizeof(RecordedCameraHeader)==16 && sizeof(RecordedCameraFrame)==72);
 inline constexpr int raster_recorded_pose_pin=navigation::raster_signs+2;
+inline constexpr int raster_bake_video_pin=navigation::raster_signs+5;
 struct VcrOrder {
     std::uint64_t ticket{};
     std::uint64_t pixels{}; // owned U8 [height,width,4] tensor for frame
