@@ -149,6 +149,15 @@ class DataPort:
     def poll(self):
         if self.socket is None:return
         try:
+            if not self.outgoing:
+                # The native reader can disconnect even when no orders are
+                # queued. Detect its FIN before accepting a later order on
+                # an obsolete connection.
+                try:
+                    if not self.socket.recv(1, socket.MSG_PEEK):
+                        raise ConnectionError("native port closed")
+                except BlockingIOError:
+                    pass
             while self.pending:
                 count=self.socket.send(self.pending[0])
                 if count<=0:raise ConnectionError("native port closed")
@@ -322,9 +331,12 @@ class GraphTransport:
             for connection in self.ports.values():connection.connect()
             with self.lock:
                 was_ready=self.native_ready()
+                hal_connections={key for key in ("hal_navigation_order","hal_navigation_reply")
+                                 if key in self.ports and self.ports[key].socket is not None}
                 for connection in self.ports.values():connection.poll()
                 if was_ready and not self.native_ready():
                     self.interrupted.update(ticket for ticket,result in self.results.items() if result is None)
+                if (was_ready and not self.native_ready()) or any(self.ports[key].socket is None for key in hal_connections):
                     for ticket,result in self.hal_replies.items():
                         if result is None:self.hal_replies[ticket]={"ticket":ticket,"interrupted":True}
                 while (packet:=self.consume("hal_navigation_reply",HAL_REPLY.size)) is not None:

@@ -6,6 +6,7 @@ import http.client
 import json
 from pathlib import Path
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -47,6 +48,22 @@ class TransportFixture:
 
 
 class RemoteTransportTest(unittest.TestCase):
+    def test_native_order_detects_disconnected_reader_before_enqueue(self):
+        sender=DataPort(dict(port=18770,bytes=200,slots=4,outgoing=False))
+        reader,writer=socket.socketpair()
+        try:
+            writer.setblocking(False)
+            sender.socket=writer
+            sender.poll()
+            self.assertIs(sender.socket,writer)
+            reader.close()
+            sender.poll()
+            self.assertIsNone(sender.socket)
+            self.assertFalse(sender.publish(HAL_ORDER.pack(91,b"look")))
+        finally:
+            reader.close()
+            sender.close()
+
     def test_hal_text_is_transmitted_as_native_order(self):
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder)
