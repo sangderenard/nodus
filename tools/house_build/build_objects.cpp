@@ -352,7 +352,7 @@ void lay_house_map(HouseBuild& h) {
     }
     // The walker is laid earlier. Connect its independent actors when the
     // receiving map register actually has its row and ports.
-    if (std::ranges::any_of(occupants,[](const Occupant& occupant) {
+    if (map_settings.keyed_live_actors || std::ranges::any_of(occupants,[](const Occupant& occupant) {
             return !occupant.local && occupant.identity!="Resident";
         })) {
         std::string walker,circuit,board,chip;
