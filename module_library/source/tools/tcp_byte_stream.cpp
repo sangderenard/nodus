@@ -256,11 +256,16 @@ void TcpByteStreamTool::initialize(const ToolInitContext& ctx){
         FileInputArchive in(ctx.serialized_path);
         if(in.ok())deserialize(in);
     }
-    if(impl_||config_.id.empty())return;
-    try{impl_=std::make_unique<Impl>(config_);}
+    ensure_impl();
+}
+bool TcpByteStreamTool::ensure_impl(){
+    if(impl_)return true;
+    if(config_.id.empty())return false;
+    try{impl_=std::make_unique<Impl>(config_);return true;}
     catch(const std::exception& e){
         std::fprintf(stderr,"[tcp-byte-stream] %s: %s\n",config_.id.c_str(),e.what());
     }
+    return false;
 }
 void TcpByteStreamTool::shutdown(){impl_.reset();}
 void TcpByteStreamTool::tick(double,HostAPI&){if(impl_)impl_->poll();}
@@ -272,7 +277,9 @@ bool TcpByteStreamTool::uncertain_delivery() const noexcept{
 }
 void TcpByteStreamTool::execute_stack(ToolStackContext& context){
     context.succeeded=false;
-    if(!impl_)return;
+    // Restoring a saved row can deserialize after initialize. Bind only when the
+    // graph actually runs the restored row, never when the house is merely laid.
+    if(!ensure_impl())return;
     impl_->poll();
     if(row_port_count()) {
         if(!context.row_ports)return;

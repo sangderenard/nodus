@@ -64,6 +64,7 @@ public:
     bool uncertain_delivery() const noexcept;
 private:
     struct Impl;
+    bool ensure_impl();
     TcpByteStreamConfig config_;
     std::unique_ptr<Impl> impl_;
 };
