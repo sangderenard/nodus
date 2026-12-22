@@ -116,6 +116,13 @@ enum : int {
 };
 // Then for each slot: flags, room, feet x, y, z, then identity_bytes characters.
 inline constexpr int slot_values = 5;
+// Optional network-state-only trailer after all capacity slots: magic,
+// version, count, then one record of slot, session low/high 32-bit limbs,
+// keyed state, eye xyz and direction xyz. All fields are F64; the two
+// limbs preserve the full session identity exactly. Other state pins
+// retain the original tensor layout.
+inline constexpr std::uint32_t network_camera_magic=0x31434d48;
+inline constexpr int network_camera_header=3,network_camera_values=10;
 }
 // The row "house_map", made with no arguments: its settings are the local player's slot, the occupant capacity and
 // the identity bytes per occupant, authored avatar hit groups and learning subscribers (row_settings.h, 'HMAP' version 3),

@@ -616,7 +616,41 @@ void keyed_live_actor_controls(const char* receipt_path=nullptr) {
     ToolTableObject collision{};collision.field=[](void*,const char*,std::uint64_t* count,const char** storage)->void*{*count=0;*storage=nullptr;return nullptr;};
     Ports roster,body;
     const int events=map_console::pins+10,edits=map->row_port_count()-3,camera=map->row_port_count()-2,anchor=map->row_port_count()-1;
+    const int network=map_console::pins+9,avatar=map_console::pins+8;
     roster.available[edits]=roster.available[camera]=roster.available[anchor]=true;
+    roster.available[network]=roster.available[avatar]=true;
+    constexpr std::size_t prefix=map_state::header+4*(map_state::slot_values+64);
+    const auto latest_tensor=[&](int pin){
+        std::vector<double> result;
+        while(!roster.outputs[pin].empty()) {
+            const auto handle=roster.take<std::uint64_t>(pin);
+            NodusTensorDesc desc{};
+            assert(nodus_tensor_describe(handle,&desc)==NODUS_OK&&desc.rank==1&&desc.dtype==NODUS_DTYPE_F64);
+            result.resize(std::size_t(desc.element_count));
+            assert(nodus_tensor_read(handle,0,result.data(),desc.total_bytes)==std::int64_t(desc.total_bytes));
+            nodus_tensor_destroy(handle);
+        }
+        return result;
+    };
+    const auto cameras=[&](std::size_t count){
+        auto values=latest_tensor(network);
+        assert(values.size()==prefix+map_state::network_camera_header+count*map_state::network_camera_values);
+        assert(values[prefix]==double(map_state::network_camera_magic)&&values[prefix+1]==1.&&values[prefix+2]==double(count));
+        return values;
+    };
+    const auto camera_matches=[&](const std::vector<double>& values,const MapActorMovement& receipt,std::uint64_t session){
+        for(std::size_t offset=prefix+map_state::network_camera_header;offset<values.size();offset+=map_state::network_camera_values) {
+            if(values[offset]!=double(receipt.actor_slot))continue;
+            assert(values[offset+1]==double(std::uint32_t(session))&&values[offset+2]==double(std::uint32_t(session>>32)));
+            assert(values[offset+3]==1.&&std::equal(receipt.eye.begin(),receipt.eye.end(),values.begin()+offset+4));
+            assert(std::equal(receipt.direction.begin(),receipt.direction.end(),values.begin()+offset+7));
+            return true;
+        }
+        return false;
+    };
+    roster.run(*map,&object);
+    const auto empty=cameras(0),initial_avatar=latest_tensor(avatar);
+    assert(initial_avatar.size()==prefix&&std::equal(initial_avatar.begin(),initial_avatar.end(),empty.begin()));
     body.available[walker.actor_moves_pin()]=body.available[walker.local_move_pin()]=body.available[walker.bake_pin()+3]=true;
     const auto walk_tick=[&](){ToolStackContext context{};context.object=&collision;context.row_ports=&body.access;context.dt=.04;walker.execute_stack(context);assert(context.succeeded);};
     const auto exchange=[&](){
@@ -625,30 +659,56 @@ void keyed_live_actor_controls(const char* receipt_path=nullptr) {
         roster.run(*map,&object);
     };
     WalkActorIdentity a{},b{};std::ranges::copy(std::string_view("web-live-A"),a.begin());std::ranges::copy(std::string_view("web-live-B"),b.begin());
-    roster.send(events,map_mode_event(MapPlaybackEvent::live_enter,MapLiveMode{a,-1,{},{},101}));
+    constexpr std::uint64_t session_a=0xfedcba9876543210ull;
+    roster.send(events,map_mode_event(MapPlaybackEvent::live_enter,MapLiveMode{a,-1,{},{},session_a}));
     roster.send(events,map_mode_event(MapPlaybackEvent::live_enter,MapLiveMode{b,-1,{},{},202}));
     exchange();exchange();
     const auto first=roster.take<MapActorMovement>(camera),second=roster.take<MapActorMovement>(camera);
     assert(first.order.identity==a&&first.actor_slot==1&&second.order.identity==b&&second.actor_slot==2);
     assert(first.eye==settings.keyed_spawn_eye&&second.eye==settings.keyed_spawn_eye&&state.i64["occupant_count"][0]==3);
+    const auto started=cameras(2),started_avatar=latest_tensor(avatar);
+    assert(camera_matches(started,first,session_a)&&camera_matches(started,second,202));
+    assert(started_avatar.size()==prefix&&std::equal(started_avatar.begin(),started_avatar.end(),started.begin()));
     KeyedActorControl control{a,{.8,0.,0.,0.,receipt_path?.3:3.141592653589793,receipt_path?0.:.25,0.,1.}};
     roster.send(events,map_control_event(control,202));exchange();assert(roster.outputs[camera].empty());
-    roster.available[camera]=false;roster.send(events,map_control_event(control,101));exchange();
+    roster.available[camera]=false;roster.send(events,map_control_event(control,session_a));exchange();
     assert(state.feet[3]==first.order.feet[0]);roster.available[camera]=true;roster.run(*map,&object);
-    const auto moved=roster.take<MapActorMovement>(camera);
+    auto moved=roster.take<MapActorMovement>(camera);
     assert(moved.order.identity==a&&moved.direction!=first.direction&&moved.eye!=first.eye);
     assert(state.feet[3]==moved.order.feet[0]&&state.feet[6]==second.order.feet[0]);
+    const auto updated=cameras(2);
+    assert(camera_matches(updated,moved,session_a)&&camera_matches(updated,second,202));
+    latest_tensor(avatar);
     if(receipt_path){std::ofstream file(receipt_path,std::ios::binary);file.write(reinterpret_cast<const char*>(&first),sizeof(first));file.write(reinterpret_cast<const char*>(&moved),sizeof(moved));assert(file);}
+    // A direction-only accepted movement must publish even when the base
+    // occupant tensor has no changes; a blocked network consumer gets it later.
+    auto turned=moved;
+    turned.direction=moved.direction==std::array<double,3>{0.,0.,1.}
+        ?std::array<double,3>{1.,0.,0.}:std::array<double,3>{0.,0.,1.};
+    roster.available[network]=false;
+    roster.send(map_console::pins+6,turned);roster.run(*map,&object);
+    assert(roster.take<MapActorMovement>(camera).direction==turned.direction);
+    assert(roster.outputs[network].empty()&&roster.outputs[avatar].empty());
+    roster.available[network]=true;roster.run(*map,&object);
+    const auto oriented=cameras(2);
+    assert(camera_matches(oriented,turned,session_a)&&camera_matches(oriented,second,202));
+    // Resume the walker's actual last observation for the remaining fixture.
+    roster.send(map_console::pins+6,moved);roster.run(*map,&object);
+    assert(roster.take<MapActorMovement>(camera).direction==moved.direction);
+    assert(camera_matches(cameras(2),moved,session_a));
     // An obsolete cached presentation cannot relocate the now live actor.
     MapPlaybackEvent stale{};stale.kind=MapPlaybackEvent::present;stale.frame.identity=a;stale.frame.room=0;stale.frame.feet={-8.,0.,-8.};
     roster.send(events,stale);exchange();assert(state.feet[3]==moved.order.feet[0]);
     state.i64["occupant_flags"][1]=map_console::frozen;
-    roster.send(events,map_control_event(control,101));exchange();assert(roster.outputs[camera].empty());
+    roster.send(events,map_control_event(control,session_a));exchange();assert(roster.outputs[camera].empty());
     state.i64["occupant_flags"][1]=0;
-    roster.send(events,map_mode_event(MapPlaybackEvent::live_leave,MapLiveMode{a,-1,{},{},101,98765}));exchange();
+    roster.send(events,map_mode_event(MapPlaybackEvent::live_leave,MapLiveMode{a,-1,{},{},session_a,98765}));exchange();
     const auto terminal=roster.take<MapActorMovement>(camera);assert(terminal.keyed==2&&terminal.actor_slot==1&&terminal.eye==moved.eye);
+    const auto remaining=cameras(1);
+    assert(!camera_matches(remaining,terminal,session_a)&&camera_matches(remaining,second,202));
+    latest_tensor(avatar);
     const auto recorded=roster.take<RecordedModeAnchor>(anchor);assert(recorded.request.ticket==98765&&recorded.request.eye==terminal.eye&&recorded.request.room==terminal.order.a&&recorded.request.standalone==1&&recorded.direction==terminal.direction);
-    roster.send(events,map_control_event(control,101));exchange();assert(roster.outputs[camera].empty());
+    roster.send(events,map_control_event(control,session_a));exchange();assert(roster.outputs[camera].empty());
     assert(body.outputs[walker.bake_pin()+3].empty()); // keyed live controls never order an archive camera
     assert(state.feet[3]==moved.order.feet[0]);
 }

@@ -52,7 +52,7 @@ public:
         hit_groups_=std::move(groups);
         learning_actors_=std::move(actors);learning_ports_.clear();learning_feedback_ports_.clear();learning_sent_.clear();
         for(const auto& actor:learning_actors_) {learning_ports_.push_back(actor+" map observation");learning_feedback_ports_.push_back(actor+" hit feedback");}
-        learning_sent_.resize(learning_actors_.size());admission_sent_.clear();circulation_enabled_=circulation;keyed_live_actors_=keyed;keyed_spawn_room_=spawn_room;keyed_spawn_eye_=spawn_eye;keyed_spawn_direction_=spawn_direction;keyed_actors_.clear();departing_actors_.clear();movement_pending_.reset();
+        learning_sent_.resize(learning_actors_.size());admission_sent_.clear();circulation_enabled_=circulation;keyed_live_actors_=keyed;keyed_spawn_room_=spawn_room;keyed_spawn_eye_=spawn_eye;keyed_spawn_direction_=spawn_direction;keyed_actors_.clear();departing_actors_.clear();network_cameras_.clear();movement_pending_.reset();
         local_ = local; capacity_ = std::size_t(capacity); identity_bytes_ = std::size_t(bytes);
         state_.clear(); sent_.clear(); console_sent_.clear(); avatar_sent_.clear(); network_sent_.clear();
         playback_pending_.reset();
@@ -145,8 +145,8 @@ public:
                         const RecordedModeAnchor request{{anchor,movement.eye,int(order.a),1024,512,1},movement.direction};
                         if(!ports.publish(ports.host,keyed_pin()+1,&request,sizeof(request)))throw std::runtime_error("Cannot publish the accepted recorded-mode anchor");
                     }
-                    keyed_actors_.erase(order.identity);departing_actors_.erase(order.identity);
-                }
+                    keyed_actors_.erase(order.identity);departing_actors_.erase(order.identity);network_cameras_.erase(order.identity);
+                } else network_cameras_[order.identity]=movement;
                 movement_pending_.reset();
             }
         } else for(MapOrder order;ports.consume(ports.host,pins+6,&order,sizeof(order),&size);)
@@ -289,7 +289,7 @@ private:
                 if(!admit(o,candidate))return true;
             }
             if(!send_keyed(ports,keyed_edit(WalkEdit::keyed_seat,seat)))return false;
-            keyed_actors_.emplace(seat.identity,session);return true;
+            keyed_actors_.emplace(seat.identity,session);network_cameras_.erase(seat.identity);return true;
         }
         const auto control=map_control(event);
         if(!keyed_slot(o,control.identity)||keyed_actors_.at(control.identity)!=map_control_session(event))return true;
@@ -538,20 +538,40 @@ private:
             else if (signal) nodus_tensor_destroy(signal);
         }
         // Each native subscriber gets its own handle of the same state, when it changes.
-        const auto copy_state=[&](int pin,std::vector<double>& sent) {
-            if (state_==sent || !ports.can_publish(ports.host,pin,1)) return;
-            const std::uint64_t shape = state_.size();
+        const auto copy_state=[&](int pin,std::vector<double>& sent,const std::vector<double>& values) {
+            if (values==sent || !ports.can_publish(ports.host,pin,1)) return;
+            const std::uint64_t shape = values.size();
             const auto signal = nodus_tensor_create(NODUS_DTYPE_F64,1,&shape);
-            const auto size = std::int64_t(state_.size()*sizeof(double));
-            if (signal && nodus_tensor_write(signal,0,state_.data(),size) == size &&
-                ports.publish(ports.host,pin,&signal,sizeof(signal))) sent = state_;
+            const auto size = std::int64_t(values.size()*sizeof(double));
+            if (signal && nodus_tensor_write(signal,0,values.data(),size) == size &&
+                ports.publish(ports.host,pin,&signal,sizeof(signal))) sent = values;
             else if (signal) nodus_tensor_destroy(signal);
         };
-        copy_state(pins+4,console_sent_);
-        if(!ports.connected || ports.connected(ports.host,pins+8))copy_state(pins+8,avatar_sent_);
-        if(!ports.connected || ports.connected(ports.host,pins+9))copy_state(pins+9,network_sent_);
+        copy_state(pins+4,console_sent_,state_);
+        if(!ports.connected || ports.connected(ports.host,pins+8))copy_state(pins+8,avatar_sent_,state_);
+        if(!ports.connected || ports.connected(ports.host,pins+9)) {
+            if(!keyed_live_actors_)copy_state(pins+9,network_sent_,state_);
+            else {
+                // Only the network copy carries the optional camera trailer. A
+                // camera exists only after the map accepted a physical movement.
+                auto network=state_;
+                const auto start=network.size();
+                network.insert(network.end(),{double(map_state::network_camera_magic),1.,0.});
+                for(const auto& [identity,movement]:network_cameras_) {
+                    const auto actor=keyed_actors_.find(identity);
+                    if(actor==keyed_actors_.end()||slot_of(o,identity_text(identity))!=std::int64_t(movement.actor_slot))continue;
+                    const auto session=actor->second;
+                    network.insert(network.end(),{double(movement.actor_slot),double(std::uint32_t(session)),
+                        double(std::uint32_t(session>>32)),double(movement.keyed)});
+                    network.insert(network.end(),movement.eye.begin(),movement.eye.end());
+                    network.insert(network.end(),movement.direction.begin(),movement.direction.end());
+                    ++network[start+2];
+                }
+                copy_state(pins+9,network_sent_,network);
+            }
+        }
         for(std::size_t i=0;i<learning_actors_.size();++i)
-            if(ports.connected&&ports.connected(ports.host,pins+16+int(i)))copy_state(pins+16+int(i),learning_sent_[i]);
+            if(ports.connected&&ports.connected(ports.host,pins+16+int(i)))copy_state(pins+16+int(i),learning_sent_[i],state_);
         const auto gate_pin=circulation_health_pin()+1;
         if(circulation_enabled_&&ports.connected&&ports.connected(ports.host,gate_pin)) {
             if(admission_sent_.size()!=learning_actors_.size()+1)admission_sent_.assign(learning_actors_.size()+1,-1);
@@ -586,6 +606,7 @@ private:
     std::map<WalkActorIdentity,std::uint64_t> keyed_actors_;
     std::map<WalkActorIdentity,std::uint64_t> departing_actors_;
     std::optional<MapActorMovement> movement_pending_;
+    std::map<WalkActorIdentity,MapActorMovement> network_cameras_;
     ResidentPlace resident_sent_{-1.};
 };
 } // namespace
