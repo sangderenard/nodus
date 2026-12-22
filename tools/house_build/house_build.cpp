@@ -426,6 +426,8 @@ int main(int argc, char** argv) {
         const bool network_head=h.has("map_native_head_peer");
         auto peer_file=std::filesystem::path(argv[4]);
         peer_file.replace_extension(".head.canvas");
+        // The device-only graph has its own shell service files and saved state.
+        peer_file=peer_file.parent_path()/"native-head"/peer_file.filename();
         // The system calls the house's rows name are the host's exec rows (NODUS_EXEC_ROWS); the builder declares
         // them the way the game shell does, so the rows that name them can be laid. The still save's program is the
         // nodus_still_save beside this builder; the shell declares its own copy when it loads the canvas.
@@ -546,7 +548,10 @@ int main(int argc, char** argv) {
         }
         report_non_chips(h);
         if (!nodus_headless_save_file(h.top, argv[4])) throw std::runtime_error(std::string("Cannot save ") + argv[4]);
-        if(network_head)build_device_peer(h,peer_file);
+        if(network_head) {
+            fs::create_directories(peer_file.parent_path());
+            build_device_peer(h,peer_file);
+        }
         std::ofstream(house_key, std::ios::binary | std::ios::trunc) << keys[count - 1];
         nodus_headless_destroy(h.top);
         std::printf("house laid and saved: %s\n", argv[4]);

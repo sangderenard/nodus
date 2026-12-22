@@ -14,6 +14,7 @@
 //   --console-port N  --console-token-file PATH   the canvas console on 127.0.0.1 (tools/native_console.h; 0: the system
 //                     picks the port, reported as console_port in the ready line)
 //   --offscreen   no window: no SDL video and no GL. The rasterizer draws only when something asks for a frame.
+//   --save-state-on-exit   save current canvas state on orderly host shutdown, even without a topology change.
 //   --nodus-root DIR   the Nodus checkout the compile host builds against (default: this build's source tree)
 //   --link-route-map PATH   the front's route map (RewriteMap txt:): a routed LINK_HOST of the canvas writes its line there
 // Links are declared in the canvas (LINK_HOST records, nodus_headless_abi.h) and restored as it loads; --link-host
@@ -87,6 +88,7 @@ struct Options {
     long long console_port = -1;          // --console-port (0: the system picks); -1: no console
     std::string console_token_file;
     bool offscreen = false;
+    bool save_state_on_exit=false;
 };
 
 namespace detail {
@@ -169,7 +171,7 @@ inline bool parse(int argc, char** argv, Options& o) {
     static const std::set<std::string> kValued = {"--canvas", "--rate", "--ticks", "--acquire", "--compile-host", "--cron",
         "--link-host", "--compile-python", "--turing-root", "--module-library-root", "--console-port", "--console-token-file",
         "--nodus-root", "--link-route-map", "--prebuilt-tools"};
-    static const std::set<std::string> kFlags = {"--compile-adopt", "--offscreen"};
+    static const std::set<std::string> kFlags = {"--compile-adopt", "--offscreen","--save-state-on-exit"};
     bool any = false;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i] ? argv[i] : "", value;
@@ -177,7 +179,9 @@ inline bool parse(int argc, char** argv, Options& o) {
         std::string name = arg.substr(0, eq);
         if (kFlags.count(name)) {
             if (eq != std::string::npos) throw std::invalid_argument(name + " takes no value");
-            if (name == "--compile-adopt") o.compile_adopt = true; else o.offscreen = true;
+            if (name == "--compile-adopt") o.compile_adopt = true;
+            else if(name=="--save-state-on-exit")o.save_state_on_exit=true;
+            else o.offscreen = true;
             continue;
         }
         if (!kValued.count(name)) continue;   // the shell's own options are read by the shell
@@ -202,7 +206,7 @@ inline bool parse(int argc, char** argv, Options& o) {
         else o.console_token_file = value;
     }
     if (!o.enabled) {
-        if (any || o.compile_adopt || o.offscreen) throw std::invalid_argument("host options need --canvas");
+        if (any || o.compile_adopt || o.offscreen || o.save_state_on_exit) throw std::invalid_argument("host options need --canvas");
         return false;
     }
     if (!(o.rate > 0.0)) throw std::invalid_argument("--rate must be positive");
@@ -273,6 +277,8 @@ public:
             if (!o_.link_route_map.empty()) nodus_headless_set_link_route_map(o_.link_route_map.c_str());   // before LINK_HOST loads
             g_ = nodus_headless_create();
             if (!g_) throw std::runtime_error("native graph creation failed");
+            if(const char* graph=std::getenv("HOUSE_RUN_GRAPH");graph&&*graph)
+                graph_report_=nodus_headless_graph_report_begin(g_,graph,std::getenv("HOUSE_RUN_ID"),std::getenv("HOUSE_RUN_LABEL"))!=0;
             for (const auto& package : o_.prebuilt_tool_packages) {
                 if (!nodus_headless_ingest_prebuilt_tools(g_, package.c_str()))
                     throw std::runtime_error("prebuilt tool package refused: " + package);
@@ -344,6 +350,7 @@ public:
             ready_line(cron.str());
             return 0;
         } catch (const std::exception& e) {
+            if(graph_report_&&g_)nodus_headless_graph_report_finish(g_,0);
             std::fprintf(stderr, "nodus: %s\n", e.what());
             std::fflush(stderr);
             return 2;
@@ -386,7 +393,10 @@ public:
             if (!nodus_headless_detach_cron(prefix.c_str(), engine)) std::fprintf(stderr, "nodus: native cron detach refused: %s\n", prefix.c_str());
         for (const auto& [prefix, id] : attached_)
             if (!nodus_headless_detach_compile_host(prefix.c_str(), id)) std::fprintf(stderr, "nodus: native compile host detach refused: %s\n", prefix.c_str());
-        if (canvas_changed().load()) save();
+        if (canvas_changed().load() || o_.save_state_on_exit) {
+            if(!save()&&o_.save_state_on_exit)failed_=true;
+        }
+        if(graph_report_)nodus_headless_graph_report_finish(g_,failed_?0:1);
         nodus_headless_destroy(g_);
         g_ = nullptr;
         if (console_) console_->close();   // after the graph, as run_canvas closes its console
@@ -457,9 +467,11 @@ private:
         std::fprintf(out_, "%s\n", s.str().c_str());
         std::fflush(out_);
     }
-    void save() {
+    bool save() {
         canvas_changed().store(false);
-        if (!nodus_headless_save_file(g_, o_.canvas.c_str())) std::fprintf(stderr, "nodus: native save failed: %s\n", o_.canvas.c_str());
+        if(nodus_headless_save_file(g_,o_.canvas.c_str()))return true;
+        std::fprintf(stderr,"nodus: native save failed: %s\n",o_.canvas.c_str());
+        return false;
     }
 
     Options o_;
@@ -470,6 +482,7 @@ private:
     NodusHeadlessGraph* gpu_port_=nullptr;
     NodusShellGpu gpu_{};
     bool gpu_sent_=false;
+    bool graph_report_=false;
     FILE* out_ = nullptr;
     long long ticks_ = 0;
     bool failed_ = false;
