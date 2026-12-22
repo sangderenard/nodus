@@ -697,6 +697,8 @@ def handler_for(transport, recordings, token):
                     page = transport.page
                     if page:
                         page={**page,"current_node":getattr(transport,"current_node",None),
+                              "map_state":"data_map_state" in getattr(transport,"ports",{}),
+                              "map_frame":"data_map_frame" in getattr(transport,"ports",{}),
                               "playback_presented":"playback_presented" in getattr(transport,"ports",{}),
                               "playback_trigger":"playback_trigger" in getattr(transport,"ports",{}),
                               "backbone_queue":"backbone_decision" in getattr(transport,"ports",{}),

@@ -42,6 +42,7 @@
 <div id="auth" hidden><label for="token">Access token</label><input id="token" type="password" autocomplete="off"><button id="connect">Connect</button></div>
 <div id="exits" aria-label="Available destinations"></div>
 <button id="respawn" hidden>Respawn at the starting point</button>
+<details id="shared-map" hidden><summary>Shared house map</summary><p id="map-status" role="status"></p><canvas id="map-view" hidden aria-label="Native house map"></canvas><ul id="map-occupants" aria-label="Current map occupants"></ul></details>
 <details id="archive" hidden><summary>Recorded traversals</summary><div id="recordings"></div></details>
 <script>
   const room = document.querySelector("#room"), status = document.querySelector("#status");
@@ -83,6 +84,9 @@
   const pendingTriggers=[];
   let recordingsList=[];
   let busy = false, page = null, token = sessionStorage.getItem("nodusRemoteToken") || "";
+  const sharedMap=document.querySelector("#shared-map"), mapView=document.querySelector("#map-view");
+  const mapStatus=document.querySelector("#map-status"), mapOccupants=document.querySelector("#map-occupants");
+  let mapTimer=null, mapRefreshing=false;
   const title = s => s.replaceAll("_", " ");
   const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
   async function request(url, options = {}) {
@@ -112,6 +116,65 @@
       throw Error("The house API returned a web page. Refresh when the house service is ready.");
     return response;
   }
+  function nativeFrame(buffer) {
+    const header=new DataView(buffer);
+    if(header.byteLength<40 || new TextDecoder().decode(new Uint8Array(buffer,0,8))!=="NFRM001\0")
+      throw Error("Invalid native map packet");
+    const dtype=header.getUint32(8,true), rank=header.getUint32(12,true);
+    const color=header.getUint32(16,true), origin=header.getUint32(20,true);
+    const size=Number(header.getBigUint64(24,true)), offset=32+rank*8;
+    if(rank<1 || rank>3 || offset+size!==header.byteLength)throw Error("Invalid native map dimensions");
+    const dimensions=Array.from({length:rank},(_,i)=>Number(header.getBigUint64(32+i*8,true)));
+    return {dtype,rank,color,origin,dimensions,body:buffer.slice(offset)};
+  }
+  function showMapOccupants(packet) {
+    if(packet.dtype!==2 || packet.rank!==1 || packet.body.byteLength!==packet.dimensions[0]*8)
+      throw Error("Invalid native occupant state");
+    const state=new DataView(packet.body), value=i=>state.getFloat64(i*8,true);
+    const count=value(3), capacity=value(12), identityBytes=value(13), stride=5+identityBytes;
+    if(!Number.isInteger(count) || count<0 || !Number.isInteger(capacity) || count>capacity ||
+      !Number.isInteger(identityBytes) || identityBytes<1 || 14+capacity*stride!==packet.dimensions[0])
+      throw Error("Invalid native occupant slots");
+    mapOccupants.replaceChildren();
+    for(let i=0;i<count;i++) {
+      const at=14+i*stride, flags=value(at), roomId=value(at+1);
+      if(flags&4)continue;
+      const identity=new TextDecoder().decode(Uint8Array.from({length:identityBytes},(_,j)=>value(at+5+j))).split("\0")[0];
+      if(!identity)continue;
+      const item=document.createElement("li");
+      const name=identity===avatarIdentity?"You":identity.startsWith("web-")?`Web player ${identity.slice(4,12)}`:identity;
+      const roomName=roomId===page?.room?page.name:page?.exits?.find(exit=>exit.destination===roomId)?.name;
+      item.textContent=`${name} · ${roomName??`Room ${roomId}`}${flags&1?" · Frozen":""}`;
+      mapOccupants.append(item);
+    }
+  }
+  async function refreshSharedMap() {
+    if(!sharedMap.open || !page?.map_state || mapRefreshing)return;
+    mapRefreshing=true;
+    try {
+      const state=await request("/api/map/state");
+      if(state.status===200)showMapOccupants(nativeFrame(await state.arrayBuffer()));
+      if(page.map_frame) {
+        const response=await request("/api/map/frame");
+        if(response.status===200) {
+          const image=nativeFrame(await response.arrayBuffer()), [height,width,channels]=image.dimensions;
+          if(image.dtype!==16 || image.rank!==3 || image.color!==2 || image.origin!==0 || channels!==4 ||
+            image.body.byteLength!==height*width*4)throw Error("Invalid native map image");
+          mapView.width=width;mapView.height=height;
+          mapView.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(image.body),width,height),0,0);
+          mapView.hidden=false;mapStatus.textContent="Latest image from the house video matrix";
+        } else mapStatus.textContent="Waiting for the house map video feed";
+      }
+    } catch(error) { mapStatus.textContent=error.message; }
+    finally {
+      mapRefreshing=false;
+      if(sharedMap.open)mapTimer=setTimeout(refreshSharedMap,1000);
+    }
+  }
+  sharedMap.addEventListener("toggle",()=>{
+    clearTimeout(mapTimer);
+    if(sharedMap.open)void refreshSharedMap();
+  });
   function presented() {
     if(!page?.playback_presented || !cameraPose?.recording || !panoramaViewer || panorama.hidden)return;
     const direction=panoramaViewer.viewDirection();
@@ -159,6 +222,7 @@
     if (response.status === 202) return false;
     const capabilities=await response.json();
     page=capabilities;
+    sharedMap.hidden=!capabilities.map_state;
     if(capabilities.room_decisions) {
       const saved=JSON.parse(sessionStorage.getItem("marbleNode")||"null");
       const displayed=cameraPose?.room!==undefined?{room:cameraPose.room,node:cameraPose.root?0:cameraPose.recording}:saved;
