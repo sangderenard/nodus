@@ -71,6 +71,16 @@ public:
             if(!a.health_dirty)a.health_network=true;
             actors.emplace(id,std::move(a));
         }
+        // A body authored into the map has circulation before its first wound.
+        // Preserve restored actors and seed only the distinct bound body slots.
+        for(const auto& part:s.parts) {
+            auto [it,inserted]=actors.try_emplace(part.actor);
+            if(!inserted)continue;
+            auto& actor=it->second;
+            actor.volume=capacity;
+            actor.health={part.actor,1.,1.,0,0};
+            actor.health_map=actor.health_network=true;
+        }
         settings_=std::move(s);capacity_=std::move(capacity);actors_=std::move(actors);core_=core;
         radius_scale_=radius_sum/settings_.lines.size();length_scale_=length_sum/settings_.lines.size();
         active_.reset();transfers_.clear();cursor_=0;count_=0;status_=false;return true;

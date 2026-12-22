@@ -38,7 +38,8 @@ int main(int argc,char** argv) {
     assert(law);
     AvatarCirculationSettings s;s.actors=2;s.junctions={{0.,0.,0.},{1.,0.,0.}};
     s.lines={{0,0,1,AvatarVesselLine::pump,.1},{0,1,0,AvatarVesselLine::exchange,.1}};
-    s.parts={{100,0,1,0,0},{101,1,2,0,0}};
+    s.actors=3; // one unbound slot is reserved for future map occupants
+    s.parts={{100,0,1,0,0},{101,1,2,0,0},{102,0,1,0,0}};
     auto row=std::unique_ptr<ITool>(make_avatar_circulation());
     MemoryOutputArchive saved;assert(s.serialize(saved));MemoryInputArchive input(saved.bytes);assert(row->deserialize(input));
     Columns columns;house_test::Ports ports;ports.available[1]=ports.available[2]=true;
@@ -49,6 +50,13 @@ int main(int argc,char** argv) {
         row->execute_stack(ctx);assert(ctx.succeeded);
         if(columns.ready){std::vector<void*> arguments;for(const auto& n:names)arguments.push_back(columns.values[n].data());law(arguments.data(),nullptr);columns.computed=1;}
     };
+    run(0.);assert(!columns.ready);
+    for(std::uint64_t actor=0;actor<2;++actor) {
+        const AvatarCirculationHealth baseline{actor,1.,1.,0,0};
+        assert(ports.take<AvatarCirculationHealth>(1)==baseline);
+        assert(ports.take<AvatarCirculationHealth>(2)==baseline);
+    }
+    assert(ports.outputs[1].empty()&&ports.outputs[2].empty());
     AvatarVesselWound wound{};wound.ticket=1;wound.shot=1;wound.ordinal=1;wound.actor=0;wound.instance=100;wound.aperture_m=.1;
     ports.send(0,wound);ports.send(0,wound); // the same native receipt cannot open a second wound
     run(0.);assert(!columns.ready);
@@ -58,7 +66,14 @@ int main(int argc,char** argv) {
     MemoryInputArchive midstep_input(midstep.bytes);assert(row->deserialize(midstep_input));
     run(0.);run(0.);
     auto first=ports.take<AvatarCirculationHealth>(1);assert(first.actor==0&&first.volume_fraction<1.&&first.volume_fraction>0.&&first.pressure>0.&&!first.unconscious);
-    assert(ports.take<AvatarCirculationHealth>(2)==first);
+    // Reconnected observers also receive the unaffected body's health.
+    bool first_observed=false,other_observed=false;
+    while(!ports.outputs[2].empty()) {
+        const auto observed=ports.take<AvatarCirculationHealth>(2);
+        if(observed.actor==0) {assert(observed==first);first_observed=true;}
+        else {const AvatarCirculationHealth baseline{1,1.,1.,0,0};assert(observed==baseline);other_observed=true;}
+    }
+    assert(first_observed&&other_observed);
     // Paused game time leaves the committed volume intact.
     for(int i=0;i<10;++i)run(0.);
     assert(ports.outputs[1].empty());
