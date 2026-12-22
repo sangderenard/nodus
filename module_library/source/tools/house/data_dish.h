@@ -11,6 +11,7 @@
 #include <map>
 #include <optional>
 #include <span>
+#include <set>
 #include <stdexcept>
 
 namespace studio::machines {
@@ -144,7 +145,7 @@ inline std::optional<GeometryArchiveIndex> geometry_archive_index(const std::fil
     if(!packet.read(reinterpret_cast<char*>(&packet_size),sizeof(packet_size)) || packet_size<sizeof(geometry) ||
        packet_size>std::uint64_t(packet_bytes)-entry.packet_offset-sizeof(packet_size) ||
        !packet.read(reinterpret_cast<char*>(&geometry),sizeof(geometry)) || geometry.magic!=geometry_magic ||
-       geometry.version!=1 || geometry.sequence!=entry.sequence)return {};
+       (geometry.version!=1 && geometry.version!=2) || geometry.sequence!=entry.sequence)return {};
     return entry;
 }
 struct GeometrySlice {
@@ -155,10 +156,88 @@ struct GeometrySlice {
 using GeometryMeshes=std::map<std::uint32_t,GeometrySlice>;
 using GeometryPose=std::array<float,16>;
 
+// Version 2 is a native archive packet. Its prefix is the ordinary SGD1
+// geometry delta; the trailer carries changed, already-received raster inputs.
+// The data dish archives it before forwarding the v1 prefix to clients.
+struct GeometryRenderInput {
+    std::uint64_t channel{};
+    std::span<const std::uint8_t> bytes;
+};
+struct GeometryRenderInputHeader {
+    std::uint64_t channel{}, bytes{};
+};
+inline constexpr std::uint64_t render_mirror_channel=1ull<<32;
+inline constexpr std::uint64_t render_screen_size_channel=2ull<<32;
+inline constexpr std::uint64_t render_screen_pixels_channel=3ull<<32;
+inline constexpr std::uint64_t render_view_channel=4ull<<32;
+static_assert(sizeof(GeometryRenderInputHeader)==16);
+// Read only headers and offsets. A replay consumer can stream the selected
+// archived input ranges directly into its native library orders.
+struct GeometryArchivedInputRange {
+    std::uint64_t channel{}, file_offset{}, bytes{};
+};
+inline std::optional<std::vector<GeometryArchivedInputRange>> geometry_archive_render_inputs(
+    const std::filesystem::path& directory,RecordedGeometryReference reference) {
+    const auto index=geometry_archive_index(directory,reference);
+    if(!index)return {};
+    std::ifstream file(directory/("geometry-"+std::to_string(reference.source_stream))/"packets.sgd",std::ios::binary);
+    file.seekg(std::streamoff(index->packet_offset));
+    std::uint64_t size{};
+    GeometryHeader header{};
+    if(!file.read(reinterpret_cast<char*>(&size),sizeof(size)) ||
+       !file.read(reinterpret_cast<char*>(&header),sizeof(header)) || header.version!=2)return {};
+    std::uint64_t at=sizeof(header);
+    const auto skip=[&](std::uint64_t bytes) {
+        if(at>size || bytes>size-at)return false;
+        at+=bytes;
+        return bool(file.seekg(std::streamoff(bytes),std::ios::cur));
+    };
+    const auto read=[&](void* into,std::size_t bytes) {
+        if(at>size || bytes>size-at)return false;
+        at+=bytes;
+        return bool(file.read(reinterpret_cast<char*>(into),bytes));
+    };
+    if(!skip(std::uint64_t(header.pose_changes)*sizeof(PoseChange)))return {};
+    for(std::uint32_t i=0;i<header.mesh_changes;++i) {
+        GeometrySliceHeader mesh{};
+        if(!read(&mesh,sizeof(mesh)) || !skip(std::uint64_t(mesh.vertices)*6*sizeof(float)))return {};
+    }
+    std::uint64_t count{};
+    if(!read(&count,sizeof(count)) || count>4096)return {};
+    std::vector<GeometryArchivedInputRange> ranges;
+    std::set<std::uint64_t> channels;
+    for(std::uint64_t i=0;i<count;++i) {
+        GeometryRenderInputHeader item{};
+        if(!read(&item,sizeof(item)) || !channels.insert(item.channel).second)return {};
+        ranges.push_back({item.channel,index->packet_offset+sizeof(size)+at,item.bytes});
+        if(!skip(item.bytes))return {};
+    }
+    if(at!=size)return {};
+    return ranges;
+}
+
+inline std::uint64_t geometry_transport_prefix(std::uint64_t source,std::uint64_t size) {
+    const std::uint64_t shape[]{size};
+    const auto token=nodus_tensor_create(NODUS_DTYPE_U8,1,shape);
+    if(!token)return 0;
+    std::array<std::uint8_t,64*1024> block;
+    for(std::uint64_t at=0;at<size;) {
+        const auto n=std::min<std::uint64_t>(block.size(),size-at);
+        if(nodus_tensor_read(source,at,block.data(),n)!=std::int64_t(n) ||
+           nodus_tensor_write(token,at,block.data(),n)!=std::int64_t(n)) {
+            nodus_tensor_destroy(token);
+            return 0;
+        }
+        at+=n;
+    }
+    return token;
+}
+
 // The tensor is written by range directly. No full static geometry copy is
 // needed to pack a changed allocation.
 inline std::uint64_t geometry_tensor(GeometryHeader header,std::span<const PoseChange> poses,
-                                    std::span<const GeometrySlice* const> meshes) {
+                                    std::span<const GeometrySlice* const> meshes,
+                                    std::span<const GeometryRenderInput> render_inputs={}) {
     if(poses.size()>UINT32_MAX || meshes.size()>UINT32_MAX) return 0;
     header.pose_changes=static_cast<std::uint32_t>(poses.size());
     header.mesh_changes=static_cast<std::uint32_t>(meshes.size());
@@ -168,6 +247,15 @@ inline std::uint64_t geometry_tensor(GeometryHeader header,std::span<const PoseC
            n>UINT64_MAX-sizeof(GeometrySliceHeader)-mesh->vertices.size()*sizeof(float)) return 0;
         n+=sizeof(GeometrySliceHeader)+mesh->vertices.size()*sizeof(float);
     }
+    if(header.version==2) {
+        if(render_inputs.size()>4096 || n>UINT64_MAX-sizeof(std::uint64_t))return 0;
+        n+=sizeof(std::uint64_t);
+        for(const auto& input:render_inputs) {
+            if(n>UINT64_MAX-sizeof(GeometryRenderInputHeader) ||
+               input.bytes.size()>UINT64_MAX-n-sizeof(GeometryRenderInputHeader))return 0;
+            n+=sizeof(GeometryRenderInputHeader)+input.bytes.size();
+        }
+    } else if(header.version!=1 || !render_inputs.empty())return 0;
     const std::uint64_t shape[]{n};
     const auto tensor=nodus_tensor_create(NODUS_DTYPE_U8,1,shape);
     if(!tensor)return 0;
@@ -180,6 +268,14 @@ inline std::uint64_t geometry_tensor(GeometryHeader header,std::span<const PoseC
     bool ok=write(&header,sizeof(header))&&write(poses.data(),poses.size_bytes());
     for(const auto* mesh:meshes) if(ok)
         ok=write(&mesh->header,sizeof(mesh->header))&&write(mesh->vertices.data(),mesh->vertices.size()*sizeof(float));
+    if(ok && header.version==2) {
+        const std::uint64_t count=render_inputs.size();
+        ok=write(&count,sizeof(count));
+        for(const auto& input:render_inputs) if(ok) {
+            const GeometryRenderInputHeader item{input.channel,input.bytes.size()};
+            ok=write(&item,sizeof(item))&&write(input.bytes.data(),input.bytes.size());
+        }
+    }
     if(!ok){nodus_tensor_destroy(tensor);return 0;}
     return tensor;
 }
@@ -194,13 +290,13 @@ inline std::vector<const GeometrySlice*> ordered_meshes(const GeometryMeshes& me
 // issue a periodic keyframe even when the producer has not changed anything.
 class GeometryDataState {
 public:
-    bool absorb(std::uint64_t token,GeometryHeader& h) {
+    bool absorb(std::uint64_t token,GeometryHeader& h,std::uint64_t* transport_bytes=nullptr) {
         NodusTensorDesc desc{};
         if(!token || nodus_tensor_describe(token,&desc)!=NODUS_OK || desc.dtype!=NODUS_DTYPE_U8 ||
            desc.rank!=1 || desc.total_bytes<sizeof(h) ||
            nodus_tensor_read(token,0,&h,sizeof(h))!=sizeof(h))return false;
         const bool key=h.flags==geometry_keyframe;
-        if(h.magic!=geometry_magic || h.version!=1 || (h.flags && !key) || !h.sequence || (key && sequence_ && h.sequence<=sequence_) ||
+        if(h.magic!=geometry_magic || (h.version!=1 && !(h.version==2 && transport_bytes)) || (h.flags && !key) || !h.sequence || (key && sequence_ && h.sequence<=sequence_) ||
            !h.pose_count || h.pose_count>(1u<<24) || h.mesh_changes>desc.total_bytes/sizeof(GeometrySliceHeader) || h.pose_changes>h.pose_count || (key && (h.pose_changes!=h.pose_count || h.base_sequence)) ||
            (!key && (h.base_sequence!=sequence_ || h.sequence!=sequence_+1 ||
                      h.pose_count!=poses_.size() || h.vertex_count!=vertices_)))return false;
@@ -230,7 +326,20 @@ public:
             if(!read(slice.vertices.data(),slice.vertices.size()*sizeof(float)))return false;
             slices.push_back(std::move(slice));
         }
+        const auto prefix=at;
+        if(h.version==2) {
+            std::uint64_t count{};
+            if(!read(&count,sizeof(count)) || count>4096)return false;
+            std::set<std::uint64_t> channels;
+            for(std::uint64_t i=0;i<count;++i) {
+                GeometryRenderInputHeader item{};
+                if(!read(&item,sizeof(item)) || item.bytes>desc.total_bytes-at ||
+                   !channels.insert(item.channel).second)return false;
+                at+=item.bytes;
+            }
+        }
         if(at!=desc.total_bytes)return false;
+        if(transport_bytes)*transport_bytes=prefix;
         if(key){poses_.assign(h.pose_count,{});meshes_.clear();}
         for(const auto& change:changes)poses_[change.pose]=change.matrix;
         for(auto& slice:slices){slice.order=++order_;meshes_[slice.header.first]=std::move(slice);}

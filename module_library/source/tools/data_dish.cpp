@@ -84,7 +84,8 @@ private:
                 std::size_t bytes{};
                 if(!p.consume(p.host,geometry_in,&geometry_,sizeof(geometry_),&bytes))return;
                 GeometryHeader h;
-                if(bytes!=sizeof(geometry_) || !state_.absorb(geometry_,h)){
+                std::uint64_t transport_bytes{};
+                if(bytes!=sizeof(geometry_) || !state_.absorb(geometry_,h,&transport_bytes)){
                     if(geometry_)nodus_tensor_destroy(geometry_);
                     geometry_=0;
                     throw std::runtime_error("Invalid ordered geometry packet on the data dish");
@@ -92,6 +93,13 @@ private:
                 if(!archive_.append(geometry_,h)) {
                     nodus_tensor_destroy(geometry_);geometry_=0;
                     throw std::runtime_error("Cannot archive source geometry packet");
+                }
+                if(h.version==2) {
+                    const auto transport=geometry_transport_prefix(geometry_,transport_bytes);
+                    nodus_tensor_destroy(geometry_);
+                    geometry_=transport;
+                    if(!geometry_)throw std::runtime_error("Cannot create data dish geometry prefix");
+                    h.version=1;
                 }
                 geometry_key_=(h.flags==geometry_keyframe);
                 h.sequence=sequence_+1;

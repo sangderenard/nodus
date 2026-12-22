@@ -3546,7 +3546,11 @@ private:
         if (!port || !port->consume) return;
         std::size_t bytes{};
         for (navigation::Signs next{};port->consume(port->host,navigation::raster_signs,&next,sizeof(next),&bytes);)
-            if (bytes==sizeof(next) && next.count>=0 && next.count<=int(next.panels.size())) signs_=next;
+            if (bytes==sizeof(next) && next.count>=0 && next.count<=int(next.panels.size()) &&
+               std::memcmp(&signs_,&next,sizeof(next))) {
+                signs_=next;
+                mark_render_input(navigation::raster_signs);
+            }
         const auto& a = s_.phong.addresses;
         for (std::uint64_t handle{}; port->consume(port->host,5,&handle,sizeof(handle),&bytes);) {
             if (bytes != sizeof(handle)) continue;
@@ -3556,7 +3560,19 @@ private:
             std::array<std::uint64_t,12> request{};
             std::memcpy(request.data(),packet.data(),header);
             if (request[0] != 8 || request[1] != a.card) continue;
-            inputs_[request[3]].assign(packet.begin()+std::ptrdiff_t(header),packet.end());
+            auto& mirror=inputs_[request[3]];
+            const auto payload=std::span(packet).subspan(header);
+            if(!std::equal(mirror.begin(),mirror.end(),payload.begin(),payload.end())) {
+                mirror.assign(payload.begin(),payload.end());
+                if(s_.record_environment==2) {
+                    // State and view addresses are native library addresses. Their
+                    // exact mirrored bytes, including the exposure plan, are retained.
+                    if(request[3]>=a.state && request[3]<a.state+phong_state_inputs && request[3]!=a.state+phong_state_poses)
+                        mark_render_input(render_mirror_channel+(request[3]-a.state));
+                    if(request[3]>=a.view && request[3]<=a.view+phong_bake_feed+1)
+                        mark_render_input(render_view_channel+(request[3]-a.view));
+                }
+            }
             if (request[3] == a.state+phong_state_poses) poses_dirty_ = true;
         }
         for (std::uint64_t handle{}; port->consume(port->host,6,&handle,sizeof(handle),&bytes);) {
@@ -3585,13 +3601,23 @@ private:
                 if (held == blob) continue;
                 const bool in_place = k < 4 && !held.empty() && held.size() == blob.size() && raster_.studio();
                 held = std::move(blob);
+                mark_render_input(8+k);
                 if (in_place) materials_dirty_ = true;
                 else scene_dirty_ = true;
             }
         // What each instance is made of (the material library: pairs of u32 instance, render record), newest kept.
         drain(port,40,[&](std::uint64_t handle) {
             auto b = bytes_of(handle,true);
-            if (b.size()%8 == 0) { instance_materials_.resize(b.size()/4); std::memcpy(instance_materials_.data(),b.data(),b.size()); instance_materials_dirty_ = true; }
+            if (b.size()%8 == 0) {
+                auto next=std::span<const std::uint8_t>(b);
+                const auto held=render_bytes(instance_materials_);
+                if(!std::equal(held.begin(),held.end(),next.begin(),next.end())) {
+                    instance_materials_.resize(b.size()/4);
+                    if(!b.empty())std::memcpy(instance_materials_.data(),b.data(),b.size());
+                    instance_materials_dirty_ = true;
+                    mark_render_input(40);
+                }
+            }
         });
         // The heavens' records (U8 tensors of the board's own structs), newest kept.
         drain(port,13,[&](std::uint64_t handle) {
@@ -3599,32 +3625,38 @@ private:
             if (b.size() != sizeof(SkyTexture)) return;
             auto next = std::make_shared<SkyTexture>();
             std::memcpy(next.get(),b.data(),sizeof(SkyTexture));
-            if (next->revision != 0.) sky_texture_ = std::move(next);
+            if (next->revision != 0. && (!sky_texture_ || std::memcmp(next.get(),sky_texture_.get(),sizeof(SkyTexture)))) {
+                sky_texture_ = std::move(next); mark_render_input(13);
+            }
         });
         drain(port,14,[&](std::uint64_t handle) {
             const auto b = bytes_of(handle,true);
             if (b.size() != sizeof(CloudTexture)) return;
             auto next = std::make_shared<CloudTexture>();
             std::memcpy(next.get(),b.data(),sizeof(CloudTexture));
-            if (next->revision != 0.) clouds_ = std::move(next);
+            if (next->revision != 0. && (!clouds_ || std::memcmp(next.get(),clouds_.get(),sizeof(CloudTexture)))) {
+                clouds_ = std::move(next); mark_render_input(14);
+            }
         });
         drain(port,15,[&](std::uint64_t handle) {
             const auto b = bytes_of(handle,true);
             if (b.size() != sizeof(SkyState)) return;
             SkyState sky{};
             std::memcpy(&sky,b.data(),sizeof(sky));
-            if (sky.revision != 0.) sky_ = sky;
+            if (sky.revision != 0. && (!sky_ || std::memcmp(&sky,&*sky_,sizeof(SkyState)))) {
+                sky_ = sky; mark_render_input(15);
+            }
         });
         // The screens' pictures: U8 [height, width, 4] frames on cables, top row first.
         static constexpr Screen screens[]{Screen::projector,Screen::lab_tv,Screen::console_overlay,Screen::console_roster};
         for (int k = 0; k < 4; ++k) drain(port,16+k,[&](std::uint64_t handle) { take_picture(handle,screens[k]); });
         drain(port,20,[&](std::uint64_t handle) {
             const auto b = any_bytes(handle);
-            if (b.size() == 6*sizeof(double)) std::memcpy(console_view_.data(),b.data(),b.size());
+            if (b.size() == 6*sizeof(double) && std::memcmp(console_view_.data(),b.data(),b.size())) { std::memcpy(console_view_.data(),b.data(),b.size()); mark_render_input(20); }
         });
         drain(port,21,[&](std::uint64_t handle) {
             const auto b = any_bytes(handle);
-            if (b.size() == 2*sizeof(double)) std::memcpy(player_pixel_.data(),b.data(),b.size());
+            if (b.size() == 2*sizeof(double) && std::memcmp(player_pixel_.data(),b.data(),b.size())) { std::memcpy(player_pixel_.data(),b.data(),b.size()); mark_render_input(21); }
         });
         static constexpr Screen later[]{Screen::blueprint,Screen::light_profile,Screen::hdr_linear,Screen::hdr_display};
         for (int k = 0; k < 4; ++k) drain(port,22+k,[&](std::uint64_t handle) { take_picture(handle,later[k]); });
@@ -3635,6 +3667,7 @@ private:
             std::string key;
             std::array<double,4> value{};
             while (lines >> std::quoted(key) >> value[0] >> value[1] >> value[2] >> value[3]) lamps_[key] = value;
+            remember_render_input(26,b);
         });
         drain(port,27,[&](std::uint64_t handle) {
             const auto b = bytes_of(handle,true);
@@ -3643,6 +3676,7 @@ private:
             std::string panel;
             int position{};
             while (lines >> std::quoted(panel) >> position) supply_[panel] = position;
+            remember_render_input(27,b);
         });
         drain(port,28,[&](std::uint64_t handle) {
             const auto b = bytes_of(handle,true,std::size_t(1)<<28);
@@ -3657,27 +3691,46 @@ private:
             mesh_updates_.push_back(std::move(update));
         });
         // The Camera board's answers (each the newest): F64 words or mask values then the order's serial, and the group names.
-        const auto doubles = [](std::uint64_t handle, std::vector<double>& into) {
+        const auto doubles = [&](std::uint64_t handle, std::vector<double>& into,std::uint64_t channel) {
             const auto b = any_bytes(handle);
             if (b.size() < sizeof(double) || b.size()%sizeof(double)) return;
+            if(into.size()*sizeof(double)==b.size() && !std::memcmp(into.data(),b.data(),b.size()))return;
             into.resize(b.size()/sizeof(double));
             std::memcpy(into.data(),b.data(),b.size());
+            mark_render_input(channel);
         };
-        drain(port,30,[&](std::uint64_t handle) { doubles(handle,shadow_reply_); });
-        drain(port,31,[&](std::uint64_t handle) { doubles(handle,light_reply_); });
+        drain(port,30,[&](std::uint64_t handle) { doubles(handle,shadow_reply_,30); });
+        drain(port,31,[&](std::uint64_t handle) { doubles(handle,light_reply_,31); });
         drain(port,32,[&](std::uint64_t handle) {
             const auto b = any_bytes(handle);
             std::istringstream lines(std::string(b.begin(),b.end()));
             group_names_.clear();
             for (std::string name; lines >> std::quoted(name);) group_names_.push_back(name);
             group_names_dirty_ = true;
+            remember_render_input(32,b);
         });
         drain(port,33,[&](std::uint64_t handle) {
             const auto b = any_bytes(handle);
             std::istringstream lines(std::string(b.begin(),b.end()));
             std::string group;
             double level{};
-            while (lines >> std::quoted(group) >> level) light_levels_[group] = level;
+            bool changed=false;
+            while (lines >> std::quoted(group) >> level) {
+                auto held=light_levels_.find(group);
+                if(held==light_levels_.end() || held->second!=level) {
+                    light_levels_[group]=level;
+                    changed=true;
+                }
+            }
+            if(changed) {
+                // The source sends patches to this map. Archive the accumulated
+                // accepted levels rather than retaining only the last patch.
+                std::ostringstream state;
+                state<<std::setprecision(17);
+                for(const auto& [name,value]:light_levels_)state<<std::quoted(name)<<' '<<value<<'\n';
+                const auto text=state.str();
+                remember_render_input(33,{reinterpret_cast<const std::uint8_t*>(text.data()),text.size()});
+            }
         });
         drain(port,34,[&](std::uint64_t handle) {
             const auto b = any_bytes(handle);
@@ -3688,6 +3741,7 @@ private:
             std::sort(light_sources_.begin(),light_sources_.end());
             light_sources_.erase(std::unique(light_sources_.begin(),light_sources_.end()),light_sources_.end());
             sources_fixed_ = true;
+            remember_render_input(34,b);
         });
         // The pose extras (ports 36..39): a set of PoseChange records each, the newest replacing the port's last.
         for (int k = 0; k < 4; ++k)
@@ -3701,9 +3755,13 @@ private:
             });
         drain(port,29,[&](std::uint64_t handle) {
             const auto b = any_bytes(handle);
-            curtains_.resize(b.size()/sizeof(double));
-            if (!curtains_.empty()) std::memcpy(curtains_.data(),b.data(),curtains_.size()*sizeof(double));
-            curtains_dirty_ = true;
+            const auto count=b.size()/sizeof(double);
+            if(count!=curtains_.size() || (count && std::memcmp(curtains_.data(),b.data(),count*sizeof(double)))) {
+                curtains_.resize(count);
+                if(count)std::memcpy(curtains_.data(),b.data(),count*sizeof(double));
+                curtains_dirty_ = true;
+                mark_render_input(29);
+            }
         });
     }
     // The orders the draw asked the Camera board for (shadow casters, light influence), newest of each, on port 35. Nothing
@@ -3753,15 +3811,23 @@ private:
         const bool read = nodus_tensor_read(handle,0,raw.data(),raw.size()) == std::int64_t(raw.size());
         nodus_tensor_destroy(handle);
         if (!read) return;
-        picture.width = int(desc.shape[1]);
-        picture.height = int(desc.shape[0]);
-        if (channels == 4) picture.rgba = std::move(raw);
-        else {
-            picture.rgba.assign(std::size_t(picture.width)*std::size_t(picture.height)*4,255);
-            for (std::size_t i = 0; i < std::size_t(picture.width)*std::size_t(picture.height); ++i)
-                std::memcpy(&picture.rgba[i*4],&raw[i*3],3);
+        const int width=int(desc.shape[1]),height=int(desc.shape[0]);
+        if(channels==3) {
+            std::vector<std::uint8_t> rgba(std::size_t(width)*height*4,255);
+            for(std::size_t i=0;i<std::size_t(width)*height;++i)
+                std::memcpy(&rgba[i*4],&raw[i*3],3);
+            raw=std::move(rgba);
         }
-        picture.dirty = true;
+        const bool dimensions_changed=picture.width!=width || picture.height!=height;
+        const bool pixels_changed=picture.rgba!=raw;
+        if(!dimensions_changed && !pixels_changed)return;
+        picture.width=width;
+        picture.height=height;
+        picture.rgba=std::move(raw);
+        picture.dirty=true;
+        picture.archive_size={width,height};
+        if(dimensions_changed)mark_render_input(render_screen_size_channel+std::size_t(which));
+        if(pixels_changed)mark_render_input(render_screen_pixels_channel+std::size_t(which));
     }
     RecordedSky recorded_environment() const {
         return {sky_.value_or(SkyState{}),sky_texture_?sky_texture_->revision:0.,clouds_?clouds_->revision:0.};
@@ -3880,6 +3946,51 @@ private:
         if (raster_.studio()) apply_inputs(*raster_.studio());
         return {};
     }
+    template<class T> static std::span<const std::uint8_t> render_object(const T& value) {
+        return {reinterpret_cast<const std::uint8_t*>(&value),sizeof(value)};
+    }
+    template<class T> static std::span<const std::uint8_t> render_bytes(const T& values) {
+        return {reinterpret_cast<const std::uint8_t*>(values.data()),values.size()*sizeof(*values.data())};
+    }
+    void mark_render_input(std::uint64_t channel) {
+        if(s_.record_environment!=2)return;
+        render_input_channels_.insert(channel);
+        render_input_changed_.insert(channel);
+    }
+    void remember_render_input(std::uint64_t channel,std::span<const std::uint8_t> bytes) {
+        if(s_.record_environment!=2)return;
+        auto& held=render_input_text_[channel];
+        if(render_input_channels_.contains(channel) &&
+           std::equal(held.begin(),held.end(),bytes.begin(),bytes.end()))return;
+        held.assign(bytes.begin(),bytes.end());
+        mark_render_input(channel);
+    }
+    std::span<const std::uint8_t> render_input(std::uint64_t channel) const {
+        const auto& a=s_.phong.addresses;
+        if(channel>=render_view_channel) {
+            if(const auto* bytes=input(a.view+channel-render_view_channel))return *bytes;
+        } else if(channel>=render_screen_pixels_channel) {
+            return pictures_[channel-render_screen_pixels_channel].rgba;
+        } else if(channel>=render_screen_size_channel) {
+            return render_object(pictures_[channel-render_screen_size_channel].archive_size);
+        } else if(channel>=render_mirror_channel) {
+            if(const auto* bytes=input(a.state+channel-render_mirror_channel))return *bytes;
+        } else if(channel>=8 && channel<=12) {
+            static constexpr const char* names[]{"pbr","phong","enamel","texstack","inventory-materials"};
+            return scene_.materials.at(names[channel-8]);
+        } else if(channel==13 && sky_texture_)return render_object(*sky_texture_);
+        else if(channel==14 && clouds_)return render_object(*clouds_);
+        else if(channel==15 && sky_)return render_object(*sky_);
+        else if(channel==20)return render_bytes(console_view_);
+        else if(channel==21)return render_bytes(player_pixel_);
+        else if(channel==29)return render_bytes(curtains_);
+        else if(channel==30)return render_bytes(shadow_reply_);
+        else if(channel==31)return render_bytes(light_reply_);
+        else if(channel==40)return render_bytes(instance_materials_);
+        else if(channel==navigation::raster_signs)return render_object(signs_);
+        else if(auto found=render_input_text_.find(channel);found!=render_input_text_.end())return found->second;
+        return {};
+    }
     void send_geometry(ToolStackContext& context) {
         current_geometry_={};
         const auto* port=context.row_ports;
@@ -3895,7 +4006,7 @@ private:
         std::vector<const GeometrySlice*> meshes;
         for (const auto* mesh:ordered)
             if (key || mesh->order>geometry_mesh_order_) meshes.push_back(mesh);
-        if (!key && changes.empty() && meshes.empty()) {
+        if (!key && changes.empty() && meshes.empty() && render_input_changed_.empty()) {
             if(s_.record_environment==2)current_geometry_={geometry_stream_,geometry_sequence_};
             return;
         }
@@ -3911,7 +4022,14 @@ private:
         h.base_sequence=key?0:geometry_sequence_;
         h.flags=key?geometry_keyframe:0;h.pose_count=static_cast<std::uint32_t>(scene.poses.size());
         h.vertex_count=scene.vertices;
-        const auto token=geometry_tensor(h,changes,meshes);
+        std::vector<GeometryRenderInput> state;
+        if(s_.record_environment==2) {
+            h.version=2;
+            const auto& channels=key?render_input_channels_:render_input_changed_;
+            state.reserve(channels.size());
+            for(auto channel:channels)state.push_back({channel,render_input(channel)});
+        }
+        const auto token=geometry_tensor(h,changes,meshes,state);
         if(!token)return;
         if(!port->publish(port->host,raster_data_geometry_pin,&token,sizeof(token))){
             nodus_tensor_destroy(token);return;
@@ -3922,6 +4040,7 @@ private:
         geometry_poses_=scene.poses;
         geometry_mesh_order_=ordered.empty()?0:ordered.back()->order;
         geometry_reset_=false;
+        render_input_changed_.clear();
     }
     const std::vector<std::uint8_t>* input(std::uint64_t address) const {
         const auto found = inputs_.find(address);
@@ -3958,6 +4077,10 @@ private:
             std::fprintf(stderr,"[phong_raster] %s\n",e.what());
             status = kTerminalWorkFailure;
         }
+        // A frame order is one FIFO item. Retain it while a ticket waits,
+        // and consume it on settlement so a later ticket cannot reuse it.
+        if (t[1]==s_.phong.addresses.frame && (completed || status))
+            inputs_.erase(t[1]);
         const auto elapsed = std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now()-started).count());
         const std::uint64_t device = s_.phong.addresses.devices.empty() ? 0ull : s_.phong.addresses.devices.front().first-1;
@@ -4070,7 +4193,10 @@ private:
         const auto& a = s_.phong.addresses;
         PhongRequest request{};
         const auto* held = input(a.frame);
-        if (!held || (held->size() != sizeof(request) && held->size()!=4*sizeof(double)))
+        // The mirror and work ticket are separate native cables. Until the
+        // actual order arrives, preserve the existing incomplete receipt.
+        if (!held) return false;
+        if (held->size() != sizeof(request) && held->size()!=4*sizeof(double))
             throw std::runtime_error("Invalid Phong work context");
         std::memcpy(request.data(),held->data(),held->size());
         const bool paired=request[3]<0.;
@@ -4407,7 +4533,7 @@ private:
     Raster raster_;
     PhongRasterScene scene_;
     std::map<std::uint64_t,std::vector<std::uint8_t>> inputs_;
-    struct Picture { std::vector<std::uint8_t> rgba; int width{}, height{}; bool dirty{}; };
+    struct Picture { std::vector<std::uint8_t> rgba; int width{}, height{}; bool dirty{}; std::array<int,2> archive_size{}; };
     struct MeshUpdate { std::uint32_t first{}, vertices{}; std::uint64_t revision{}; std::vector<float> data; };
     std::shared_ptr<SkyTexture> sky_texture_;
     std::shared_ptr<CloudTexture> clouds_;
@@ -4440,6 +4566,8 @@ private:
     unsigned paired_required_{}, paired_sent_{};
     std::array<std::uint64_t,phong_bake_feed+1> pending_pixels_{};
     std::vector<GeometryPose> geometry_poses_;
+    std::set<std::uint64_t> render_input_channels_,render_input_changed_;
+    std::map<std::uint64_t,std::vector<std::uint8_t>> render_input_text_;
     std::uint64_t geometry_stream_{},geometry_sequence_{},geometry_mesh_order_{},bake_camera_sent_{};
     bool geometry_reset_=true;
     RecordedCameraPose pending_camera_pose_{};

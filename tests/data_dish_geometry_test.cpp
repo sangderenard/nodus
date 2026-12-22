@@ -35,17 +35,40 @@ int main() {
     if(!append(token,decoded))return 9;
     nodus_tensor_destroy(token);
     GeometryHeader delta;
+    delta.version=2;
     delta.sequence=first.sequence+1;delta.base_sequence=first.sequence;delta.pose_count=2;delta.vertex_count=20;
     two[0]=3;
     poses={{1,pose_replace,two}};
     mesh.header.revision=2;mesh.vertices[0]=17;
-    token=geometry_tensor(delta,poses,slices);
-    if(!token || !state.absorb(token,decoded))return 2;
+    const std::array<std::uint8_t,8> material{1,2,3,4,5,6,7,8};
+    const std::array<std::uint8_t,4> light{9,10,11,12};
+    const std::array<GeometryRenderInput,2> render{{{40,material},{33,light}}};
+    token=geometry_tensor(delta,poses,slices,render);
+    std::uint64_t prefix{};
+    if(!token || state.absorb(token,decoded) || !state.absorb(token,decoded,&prefix) || decoded.version!=2)return 2;
+    const auto transport=geometry_transport_prefix(token,prefix);
+    const auto expected=sizeof(GeometryHeader)+poses.size()*sizeof(PoseChange)+sizeof(GeometrySliceHeader)+6*sizeof(float);
+    if(!transport || prefix!=expected)return 16;
+    GeometryHeader client=decoded;
+    client.version=1;
+    if(nodus_tensor_write(transport,0,&client,sizeof(client))!=sizeof(client))return 17;
+    NodusTensorDesc transport_desc{};
+    if(nodus_tensor_describe(transport,&transport_desc)!=NODUS_OK || transport_desc.total_bytes!=expected)return 18;
+    nodus_tensor_destroy(transport);
+    std::uint64_t count{};
+    GeometryRenderInputHeader input{};
+    std::array<std::uint8_t,8> payload{};
+    auto offset=prefix;
+    if(nodus_tensor_read(token,offset,&count,sizeof(count))!=sizeof(count) || count!=2)return 19;
+    offset+=sizeof(count);
+    if(nodus_tensor_read(token,offset,&input,sizeof(input))!=sizeof(input) || input.channel!=40 || input.bytes!=material.size())return 20;
+    offset+=sizeof(input);
+    if(nodus_tensor_read(token,offset,payload.data(),payload.size())!=sizeof(payload) || payload!=material)return 21;
     if(!append(token,decoded))return 10;
     nodus_tensor_destroy(token);
     delta.sequence=first.sequence+3;delta.base_sequence=first.sequence+2;
     token=geometry_tensor(delta,poses,slices);
-    if(!token || state.absorb(token,decoded))return 3;
+    if(!token || state.absorb(token,decoded,&prefix))return 3;
     nodus_tensor_destroy(token);
     // A periodic full keyframe contains both current poses and current sparse
     // vertex allocation. A rejected gap did not alter the authoritative state.
@@ -82,6 +105,14 @@ int main() {
     const auto patch=geometry_archive_index(directory,{first.sequence,first.sequence+1});
     if(!key || key->packet_offset!=sizeof(GeometryArchiveHeader) || !patch || patch->keyframe_sequence!=first.sequence ||
        patch->packet_offset<=key->packet_offset || geometry_archive_index(directory,{first.sequence,first.sequence+2}))return 15;
+    const auto archived=geometry_archive_render_inputs(directory,{first.sequence,first.sequence+1});
+    if(!archived || archived->size()!=2 || (*archived)[0].channel!=40 || (*archived)[1].channel!=33 ||
+       geometry_archive_render_inputs(directory,{first.sequence,first.sequence}))return 22;
+    file.open(directory/("geometry-"+std::to_string(first.sequence))/"packets.sgd",std::ios::binary);
+    file.seekg(std::streamoff((*archived)[0].file_offset));
+    std::array<std::uint8_t,8> archived_material{};
+    if(!file.read(reinterpret_cast<char*>(archived_material.data()),archived_material.size()) || archived_material!=material)return 23;
+    file.close();
     std::filesystem::remove_all(directory);
     std::puts("PASS native data-dish geometry: exact delta, rejected gap, complete periodic keyframe");
     return 0;
