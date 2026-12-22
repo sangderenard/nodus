@@ -22,7 +22,7 @@ public:
         GeometryArchiveSettings next;
         if(!next.deserialize(in))return false;
         archive_settings_=std::move(next);
-        archive_.configure(archive_settings_.directory);
+        archive_.configure(archive_settings_);
         source_geometry_.reset();
         return true;
     }

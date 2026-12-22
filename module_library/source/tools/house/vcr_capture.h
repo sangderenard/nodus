@@ -6,13 +6,20 @@
 #include "playback_signals.h"
 
 namespace studio::machines {
+// Finished takes roll: after each take the oldest finished takes are dropped
+// to keep the archive within retain_mib. Earlier versions get the default;
+// version 5 is written only when a row declares another cap.
+inline constexpr std::uint32_t vcr_retain_mib=1024;
 struct VcrSettings {
     std::string directory;
     std::string ffmpeg;
     std::uint8_t record_environment{};
     bool record_variants{};
+    std::uint32_t retain_mib=vcr_retain_mib;
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
+        if(retain_mib!=vcr_retain_mib)
+            return house::open_settings(w,house::magic("HVCR"),5u) && w(directory)(ffmpeg)(record_environment)(record_variants)(retain_mib).ok;
         const auto version=record_variants?4u:record_environment?3u:ffmpeg.empty()?1u:2u;
         return house::open_settings(w,house::magic("HVCR"),version) && w(directory).ok &&
             (version==1 || w(ffmpeg).ok) && (version<3 || w(record_environment).ok) &&
@@ -21,11 +28,15 @@ struct VcrSettings {
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
         std::uint32_t tag{}, version{};
-        if (!r(tag)(version).ok || tag!=house::magic("HVCR") || version<1 || version>4) return false;
+        if (!r(tag)(version).ok || tag!=house::magic("HVCR") || version<1 || version>5) return false;
         if (!r(directory).ok || directory.empty()) return false;
         ffmpeg.clear();
         record_environment=0;
         record_variants=false;
+        retain_mib=vcr_retain_mib;
+        if(version==5)
+            return r(ffmpeg)(record_environment)(record_variants)(retain_mib).ok && record_environment<=2 && retain_mib &&
+                (!record_variants || (record_environment==2 && !ffmpeg.empty()));
         return (version==1 || (r(ffmpeg).ok && (version>=3 || !ffmpeg.empty()))) &&
             (version<3 || (r(record_environment).ok && record_environment<=2)) &&
             (version<4 || (r(record_variants).ok && record_variants && record_environment==2 && !ffmpeg.empty()));

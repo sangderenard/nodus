@@ -1,5 +1,6 @@
 #include "house/vcr_capture.h"
 #include "house/archive_node.h"
+#include "house/archive_retention.h"
 #include "house/video_profile.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 #include "exec_row.h"
@@ -429,6 +430,7 @@ private:
             state_.operation=VcrOperation::finish;
             state_.status=1;  // the authoritative FFV1 archive is already complete
             receipt_=state_;
+            roll_takes();
             return;
         }
         std::error_code error;
@@ -459,6 +461,7 @@ private:
         state_.operation=VcrOperation::finish;
         state_.status=!(failed_ || error);
         receipt_=state_;
+        roll_takes();
     }
 
     void accept_encoded_frame() {
@@ -637,6 +640,13 @@ private:
         state_.operation=VcrOperation::finish;
         state_.status=!failed_ && !error;
         receipt_=state_;
+        roll_takes();
+    }
+    // The take just finished is the newest; it and any take still being
+    // written or encoded stay. Older finished takes go first.
+    void roll_takes() {
+        roll_archive(std::filesystem::u8path(settings_.directory),"take-",
+                     std::uint64_t(settings_.retain_mib)*archive_mebibyte,take_);
     }
 };
 ITool* make_vcr_capture() { return new VcrCapture(); }

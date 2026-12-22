@@ -4,6 +4,7 @@
 #include "house/pose_change.h"
 #include "house/pather_signals.h"
 #include "house/row_settings.h"
+#include "house/archive_retention.h"
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -43,27 +44,59 @@ struct GeometryArchiveIndex {
     std::uint64_t sequence{}, packet_offset{}, keyframe_sequence{};
 };
 static_assert(sizeof(GeometryArchiveIndex)==24);
+// The archive rolls: a new segment starts at the next producer keyframe once
+// the current one reaches segment_mib, and the oldest segments are dropped to
+// keep the log within retain_mib. Version 1 rows get these defaults; version 2
+// is written only when a row declares other values.
+inline constexpr std::uint32_t geometry_archive_segment_mib=256;
+inline constexpr std::uint32_t geometry_archive_retain_mib=2048;
 struct GeometryArchiveSettings {
     std::string directory;
+    std::uint32_t segment_mib=geometry_archive_segment_mib;
+    std::uint32_t retain_mib=geometry_archive_retain_mib;
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        return house::open_settings(w,house::magic("GDAR"),1) && w(directory).ok;
+        const bool rolled=segment_mib!=geometry_archive_segment_mib || retain_mib!=geometry_archive_retain_mib;
+        return house::open_settings(w,house::magic("GDAR"),rolled?2u:1u) && w(directory).ok &&
+            (!rolled || w(segment_mib)(retain_mib).ok);
     }
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
-        return house::open_settings(r,house::magic("GDAR"),1) && r(directory).ok;
+        std::uint32_t tag{},version{};
+        if(!r(tag)(version).ok || tag!=house::magic("GDAR") || version<1 || version>2 || !r(directory).ok)return false;
+        segment_mib=geometry_archive_segment_mib;
+        retain_mib=geometry_archive_retain_mib;
+        return version==1 || (r(segment_mib)(retain_mib).ok && segment_mib && retain_mib>=segment_mib);
     }
 };
 class GeometryArchive {
 public:
-    void configure(const std::string& directory) {
+    void configure(const GeometryArchiveSettings& settings) {
         if(file_.is_open())file_.close();
         if(index_.is_open())index_.close();
-        directory_=directory;
+        directory_=settings.directory;
+        segment_bytes_=std::uint64_t(settings.segment_mib)*archive_mebibyte;
+        retain_bytes_=std::uint64_t(settings.retain_mib)*archive_mebibyte;
         source_stream_=sequence_=keyframe_=0;
+    }
+    void configure(const std::string& directory) {
+        GeometryArchiveSettings settings;
+        settings.directory=directory;
+        configure(settings);
     }
     bool append(std::uint64_t token,const GeometryHeader& h) {
         if(directory_.empty())return true;
+        // A full segment closes at the producer's next keyframe; the next
+        // segment begins there, so every segment opens on a keyframe and
+        // its references stay (segment, sequence) like any other stream.
+        if(sequence_ && h.flags==geometry_keyframe && h.sequence==sequence_+1 && segment_bytes_) {
+            const auto written=file_.tellp();
+            if(written>=0 && std::uint64_t(written)>=segment_bytes_) {
+                file_.close();
+                index_.close();
+                sequence_=0;
+            }
+        }
         if(!sequence_) {
             if(h.flags!=geometry_keyframe || !h.sequence)return false;
             std::error_code error;
@@ -79,6 +112,7 @@ public:
             file_.write(reinterpret_cast<const char*>(&header),sizeof(header));
             index_.write(reinterpret_cast<const char*>(&header),sizeof(header));
             source_stream_=h.sequence;
+            roll_archive(parent,"geometry-",retain_bytes_,stream);
         } else if(h.sequence!=sequence_+1 || (h.flags!=geometry_keyframe && h.base_sequence!=sequence_))return false;
         NodusTensorDesc desc{};
         if(!file_ || !index_ || nodus_tensor_describe(token,&desc)!=NODUS_OK || desc.dtype!=NODUS_DTYPE_U8 || desc.rank!=1 ||
@@ -113,6 +147,7 @@ private:
     std::ofstream file_;
     std::ofstream index_;
     std::uint64_t source_stream_{},sequence_{},keyframe_{};
+    std::uint64_t segment_bytes_{},retain_bytes_{};
 };
 
 // A native reader can seek directly to the committed source packet and its
