@@ -116,7 +116,7 @@ BROWSER_RENDER_MODULES = (
     "nodus_library_volunteer.js", "studio_phong_preview_worker.js", "studio_phong_gl.js",
     "marble_materials.js", "marble_light_strengths.js", "marble_field_categories.js",
     "marble_response_lineage.js", "marble_glass_preview.js", "marble_studio_table.js",
-    "marble_relief.js", "marble_material_labels.js",
+    "marble_relief.js", "marble_material_labels.js", "studio_phong_lights.js", "marble_studio_shadow.js",
 )
 
 def decode_browser_preview_grant(packet):
@@ -705,7 +705,7 @@ class GraphTransport:
         for connection in self.ports.values():connection.close()
 
 
-def handler_for(transport, recordings, token, public_game=False):
+def handler_for(transport, recordings, public_game=False):
     ffmpeg = os.environ.get("NODUS_VCR_FFMPEG") or shutil.which("ffmpeg")
     decode_lock = threading.Lock()
 
@@ -847,15 +847,9 @@ def handler_for(transport, recordings, token, public_game=False):
             self.end_headers()
             self.wfile.write(body)
 
+        # The gateway admits every request (owner, 2026-12-22: no token
+        # admission). It is bound to loopback; the public route is Apache's.
         def allowed(self):
-            administrative = (self.path == "/mcp/hal" or self.path.startswith("/api/hal/")
-                              or (self.command == "POST" and self.path in
-                                  ("/api/environment/clock", "/api/backbone")))
-            requires_token = not public_game or administrative
-            if requires_token and ((token and self.headers.get("Authorization") != "Bearer " + token)
-                                   or (public_game and administrative and not token)):
-                self.json(401, {"error": "Authorization required"})
-                return False
             with transport.lock:
                 failure = transport.failure
             if failure:
@@ -1459,23 +1453,11 @@ def main():
     parser.add_argument("--map", type=Path, help="Authoritative map export for portal display names")
     parser.add_argument("--bind", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument("--token-file", type=Path, help="Read the existing access token directly from a local file")
-    parser.add_argument("--public-game", action="store_true", help="Allow anonymous game clients; retain authorization for HAL and administrative commands")
+    parser.add_argument("--public-game", action="store_true", help="Serve the page as the public game")
     args = parser.parse_args()
-    if args.token_file is not None:
-        try:
-            token = args.token_file.read_text(encoding="utf-8-sig").strip()
-        except OSError:
-            parser.error("Cannot read the access token file")
-        if not token:
-            parser.error("The access token file is empty")
-    else:
-        token = os.environ.get("NODUS_REMOTE_TOKEN")
-    if args.bind not in ("127.0.0.1", "::1", "localhost") and not token and not args.public_game:
-        parser.error("Set NODUS_REMOTE_TOKEN for a network listener")
     transport = GraphTransport(args.canvas.resolve(), args.ports or args.canvas.resolve().parent / "data-ports.json", args.map)
     server = ThreadingHTTPServer((args.bind, args.port),
-                                 handler_for(transport, args.canvas.resolve().parent / "vcr", token, args.public_game))
+                                 handler_for(transport, args.canvas.resolve().parent / "vcr", args.public_game))
     transport.start()
     print(f"Remote decision interface: http://{args.bind}:{args.port}/", flush=True)
     try:

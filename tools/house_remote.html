@@ -32,7 +32,6 @@
   button:not(:disabled):hover { background: #245054 }
   button:disabled { opacity: .4; cursor: default }
   button:focus-visible { outline: 2px solid #e6ba73; outline-offset: 2px }
-  #auth { margin-top: 16px; display: flex; align-items: center; gap: 8px }
   input { font: inherit; padding: 8px; width: min(280px,60vw); background: #131e23; color: inherit; border: 1px solid #405154 }
   [hidden] { display:none!important }
 </style>
@@ -54,7 +53,6 @@
   <button data-live-key=" ">Jump</button><button data-live-key="c">Crouch</button><button data-live-action="16">Use</button><button data-live-action="32">Fire</button>
 </div>
 <div id="status" role="status">Waiting for the house</div>
-<div id="auth" hidden><label for="token">Access token</label><input id="token" type="password" autocomplete="off"><button id="connect">Connect</button></div>
 <div id="exits" aria-label="Available destinations"></div>
 <button id="respawn" hidden>Respawn at the starting point</button>
 <details id="shared-map" hidden><summary>Shared house map</summary><p id="map-status" role="status"></p><canvas id="map-view" hidden aria-label="Native house map"></canvas><ul id="map-occupants" aria-label="Current map occupants"></ul></details>
@@ -107,7 +105,7 @@
   const pendingActions=[];
   let recordingsList=[];
   const publicGame=document.body.dataset.publicGame==="true";
-  let busy = false, page = null, token = publicGame ? "" : sessionStorage.getItem("nodusRemoteToken") || "";
+  let busy = false, page = null;
   const sharedMap=document.querySelector("#shared-map"), mapView=document.querySelector("#map-view");
   const browserPreview=document.querySelector("#browser-preview"), browserPreviewButton=document.querySelector("#browser-preview-toggle");
   let browserPreviewMounted=false,previewStop=null,liveMode=false, liveSession=null, liveStop=null, liveSending=false, liveTimer=null, liveMouse=[0,0], liveActions=0;
@@ -240,7 +238,6 @@
   async function request(url, options = {}) {
     const {background=false,...fetchOptions}=options;
     const headers = new Headers(options.headers);
-    if (token) headers.set("Authorization", "Bearer " + token);
     const target=new URL(url.replace(/^\//, ""), location.href);
     let response;
     for(let attempt=0;;attempt++) {
@@ -251,11 +248,6 @@
         continue;
       }
       break;
-    }
-    if (response.status === 401) {
-      if(publicGame)throw Error("This game request is unavailable");
-      document.querySelector("#auth").hidden = false;
-      throw Error("Enter the access token to connect");
     }
     const contentType=response.headers.get("Content-Type")??"";
     if(response.status===304 && headers.has("If-None-Match"))return response;
@@ -906,7 +898,6 @@
   async function connect() {
     try {
       while (!await readDecisions()) await delay(500);
-      document.querySelector("#auth").hidden = true;
       if(sessionStorage.getItem("marbleLiveActive")){canvas.hidden=video.hidden=panorama.hidden=true;exits.hidden=respawnButton.hidden=interactionControls.hidden=true;status.textContent=page?.browser_live?"Reconnect the live browser renderer":"Live browser rendering is currently unavailable";return;}
       const pending = sessionStorage.getItem("nodusPendingDecision");
       if (pending) {
@@ -938,11 +929,6 @@
       while (!busy && !await readDisplay()) await delay(500);
     } catch (error) { status.textContent = error.message; }
   }
-  document.querySelector("#connect").addEventListener("click", () => {
-    token = document.querySelector("#token").value;
-    sessionStorage.setItem("nodusRemoteToken", token);
-    connect();
-  });
   respawnButton.addEventListener("click", respawn);
   let pressedAt=null;
   panorama.addEventListener("pointerdown", event=>{pressedAt=[event.clientX,event.clientY];});
