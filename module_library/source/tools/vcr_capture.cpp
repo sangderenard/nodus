@@ -16,6 +16,7 @@ class VcrCapture final : public ITool {
     std::ofstream output_;
     std::ofstream camera_output_;
     std::ofstream camera_frames_;
+    std::ofstream environment_frames_;
     std::filesystem::path take_;
     VcrReceipt state_{};
     std::optional<VcrReceipt> receipt_;
@@ -34,7 +35,7 @@ public:
     const char* id_cstr() const noexcept override { return "vcr_capture"; }
     const char* name_cstr() const noexcept override { return "VCR Capture"; }
     void initialize(const ToolInitContext&) override {}
-    void shutdown() override { if (output_.is_open()) output_.close(); if(camera_output_.is_open()) camera_output_.close(); if(camera_frames_.is_open()) camera_frames_.close(); encoder_.stop(); }
+    void shutdown() override { if (output_.is_open()) output_.close(); if(camera_output_.is_open()) camera_output_.close(); if(camera_frames_.is_open()) camera_frames_.close(); if(environment_frames_.is_open())environment_frames_.close(); encoder_.stop(); }
     void tick(double,HostAPI&) override {}
     void render(RenderContext&) override {}
     bool serialize(OutputArchive& out) const override { return settings_.serialize(out); }
@@ -116,8 +117,15 @@ private:
         camera_frames_.open(take_/"camera.frames.part",std::ios::binary);
         const RecordedCameraHeader header{house::magic("VCPF"),1,ticket};
         camera_frames_.write(reinterpret_cast<const char*>(&header),sizeof(header));
-        if (camera_frames_) return true;
+        if (camera_frames_ && settings_.record_environment) {
+            environment_frames_.clear();
+            environment_frames_.open(take_/"environment.frames.part",std::ios::binary);
+            const RecordedEnvironmentHeader environment{house::magic("VCEF"),1,ticket};
+            environment_frames_.write(reinterpret_cast<const char*>(&environment),sizeof(environment));
+        }
+        if (camera_frames_ && (!settings_.record_environment || environment_frames_)) return true;
         if (camera_frames_.is_open()) camera_frames_.close();
+        if (environment_frames_.is_open()) environment_frames_.close();
         return false;
     }
 
@@ -148,6 +156,9 @@ private:
         if(settings_.record_environment && (!last_recorded_environment_ ||
            std::memcmp(&*last_recorded_environment_,&environment,sizeof(environment)))) {
             write_environment(camera_output_,environment);
+            const RecordedEnvironmentChange change{record.ordinal,camera.frame_order,environment};
+            environment_frames_.write(reinterpret_cast<const char*>(&change),sizeof(change));
+            failed_|=!environment_frames_;
             last_recorded_environment_=environment;
         }
         camera_output_<<"}\n";
@@ -164,6 +175,11 @@ private:
             camera_frames_.close();
             if (!failed_ && !error && camera_frames_) std::filesystem::rename(take_/"camera.frames.part",take_/"camera.frames",error);
             failed_ |= bool(error) || !camera_frames_;
+        }
+        if(environment_frames_.is_open()) {
+            environment_frames_.close();
+            if(!failed_ && !error && environment_frames_)std::filesystem::rename(take_/"environment.frames.part",take_/"environment.frames",error);
+            failed_|=bool(error) || !environment_frames_;
         }
     }
     void start_panorama(PanoramaFrame frame) {
@@ -240,6 +256,16 @@ private:
                 native.write(reinterpret_cast<const char*>(&pose),sizeof(pose));
                 native.close();
                 if (native) std::filesystem::rename(native_partial,take_/"panorama.pose",error);
+                success=bool(native) && !error;
+            }
+            if(success && settings_.record_environment) {
+                const RecordedPanoramaEnvironment environment{house::magic("VCEP"),1,request.ticket,
+                    panorama_->render_generation,panorama_environment_};
+                const auto native_partial=take_/"panorama.environment.part";
+                std::ofstream native(native_partial,std::ios::binary);
+                native.write(reinterpret_cast<const char*>(&environment),sizeof(environment));
+                native.close();
+                if(native)std::filesystem::rename(native_partial,take_/"panorama.environment",error);
                 success=bool(native) && !error;
             }
         }

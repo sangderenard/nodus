@@ -58,6 +58,17 @@ struct RecordedSky {
 };
 static_assert(sizeof(RecordedSky)==29*sizeof(double));
 struct RecordedExposure { RecordedCameraPose camera{}; RecordedSky environment{}; };
+// Sparse native provenance beside the existing fixed-size camera.frames
+// index. A change applies from its ordinal until the next change. A zero
+// sky revision explicitly denotes an unavailable environment, not a default.
+struct RecordedEnvironmentHeader {
+    std::uint32_t magic{house::magic("VCEF")}, version{1};
+    std::uint64_t ticket{};
+};
+struct RecordedEnvironmentChange {
+    std::uint64_t ordinal{}, frame_order{};
+    RecordedSky environment{};
+};
 // A fixed-size trusted index, with one slot per encoded frame (including an absent pose).
 // Only the completed `camera.frames` file may be read by the playback row.
 struct RecordedCameraHeader {
@@ -99,9 +110,16 @@ struct PanoramaFrame {
     std::uint64_t render_generation{};
 };
 struct PanoramaExposureFrame { PanoramaFrame frame{}; RecordedSky environment{}; };
+struct RecordedPanoramaEnvironment {
+    std::uint32_t magic{house::magic("VCEP")}, version{1};
+    std::uint64_t ticket{}, render_generation{};
+    RecordedSky environment{};
+};
 static_assert(sizeof(RecordedCameraPose)==64 && sizeof(RecordedExposure)==296 &&
               sizeof(VcrOrder)==88 && sizeof(VcrExposureOrder)==320 &&
-              sizeof(PanoramaFrame)==64 && sizeof(PanoramaExposureFrame)==296);
+              sizeof(PanoramaFrame)==64 && sizeof(PanoramaExposureFrame)==296 &&
+              sizeof(RecordedEnvironmentHeader)==16 && sizeof(RecordedEnvironmentChange)==248 &&
+              sizeof(RecordedPanoramaEnvironment)==256);
 struct RecordedPanoramaPose {
     std::uint32_t magic{house::magic("VCPP")}, version{1};
     PanoramaRequest request{};

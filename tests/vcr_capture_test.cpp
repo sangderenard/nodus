@@ -76,6 +76,18 @@ int main(int argc,char** argv) {
     }
     assert(index.peek()==std::char_traits<char>::eof());
     index.close();
+    if(environment) {
+        std::ifstream baseline(root/"take-25"/"environment.frames",std::ios::binary);
+        RecordedEnvironmentHeader header{};
+        assert(baseline.read(reinterpret_cast<char*>(&header),sizeof(header)) && header.ticket==25 &&
+               header.magic==house::magic("VCEF") && header.version==1);
+        RecordedEnvironmentChange first{},last{};
+        assert(baseline.read(reinterpret_cast<char*>(&first),sizeof(first)) && first.ordinal==0 && first.frame_order==1 &&
+               first.environment.sky.days==9849.5 && first.environment.sky_texture_revision==5.);
+        assert(baseline.read(reinterpret_cast<char*>(&last),sizeof(last)) && last.ordinal==2 && last.frame_order==3 &&
+               last.environment.sky.days==9850.5 && last.environment.cloud_texture_revision==6.);
+        assert(baseline.peek()==std::char_traits<char>::eof());  // unchanged frame 1 has no duplicate entry
+    } else assert(!std::filesystem::exists(root/"take-25"/"environment.frames"));
     if (ffmpeg.empty()) {
         std::ifstream recorded(root/"take-25"/"frames.rgba",std::ios::binary);
         const std::vector<std::uint8_t> actual((std::istreambuf_iterator<char>(recorded)),{});
@@ -136,6 +148,12 @@ int main(int argc,char** argv) {
             std::ifstream metadata(root/"take-25"/"panorama.json");
             std::string line;
             assert(std::getline(metadata,line) && line.find("\"days\":9850.5")!=std::string::npos);
+            std::ifstream native(root/"take-25"/"panorama.environment",std::ios::binary);
+            RecordedPanoramaEnvironment baseline{};
+            assert(native.read(reinterpret_cast<char*>(&baseline),sizeof(baseline)) && baseline.ticket==25 &&
+                   baseline.magic==house::magic("VCEP") && baseline.version==1 && baseline.render_generation==7 &&
+                   baseline.environment.sky.days==9850.5 && baseline.environment.sky_texture_revision==5.);
+            assert(native.peek()==std::char_traits<char>::eof());
         }
         std::ifstream pose_file(root/"take-25"/"panorama.pose",std::ios::binary);
         RecordedPanoramaPose pose{};
