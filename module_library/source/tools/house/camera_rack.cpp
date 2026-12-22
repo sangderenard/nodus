@@ -946,9 +946,10 @@ private:
         std::size_t used{};
         while (p.consume(p.host,10,&shown,sizeof(shown),&used))
             if (used == sizeof(shown)) {
-                if(shown.width>0&&shown.height>0)display_={double(shown.width),double(shown.height),0.};
-                if(shown.visible&&!display_live_)live_view_pending_=true;
-                display_live_=shown.visible && shown.width>0 && shown.height>0;
+                const bool valid=shown.width>0 && shown.width<=8192 && shown.height>0 && shown.height<=8192;
+                if (valid) display_={double(shown.width),double(shown.height),0.};
+                if (shown.visible && valid && !display_live_) live_view_pending_=true;
+                display_live_=shown.visible && valid;
             }
         bool poses_changed=false;
         for (Tensor packet; p.consume(p.host,24,&packet.id,sizeof(packet.id),&used);) {

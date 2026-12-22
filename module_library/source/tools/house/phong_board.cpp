@@ -289,8 +289,8 @@ private:
             send(1,0,nullptr,0,a_.budget);
             const std::uint64_t image{};
             send(8,a_.image,&image,sizeof(image));
-            const PhongRequest frame{};
-            send(8,a_.frame,frame.data(),sizeof(frame));
+            // A frame is created by the first actual camera order. The worker
+            // has no frame to render while the display and camera are starting.
             for (int screen : {0,1}) write_screen(screen);
             for (std::size_t feed = 0; feed < views_.size(); ++feed) if (!views_[feed].empty()) write_view(feed,views_[feed]);
             for (int k = 0; k < phong_state_inputs; ++k)
@@ -417,7 +417,8 @@ private:
         }
         if (!frame_due_) {
             PhongRequest request{};
-            if (port.consume(port.host,3,request.data(),sizeof(request),&bytes) && bytes==sizeof(request)) {
+            if (port.consume(port.host,3,request.data(),sizeof(request),&bytes) && bytes==sizeof(request) &&
+                request[0]>=1. && request[0]<=8192. && request[1]>=1. && request[1]<=8192.) {
                 frame_=request;
                 frame_due_=true;
             }

@@ -49,9 +49,22 @@ static void startup_and_backpressure() {
     }};
     p.available[10]=true;
     p.send(8,NodusShellGpu{});
-    p.send(3,PhongRequest{1280,720,1,0,41});
+    p.available[phong_mirror_pin]=true;
+    p.send(3,PhongRequest{});
     p.send(phong_delivery_pin+2,std::uint8_t{1});
     p.send(phong_delivery_pin,f.take<std::uint8_t>(1));
+    p.run(*board,&table);
+    assert(p.outputs[10].empty());
+    // Device registration must not publish a fabricated frame to the raster.
+    while(!p.outputs[phong_mirror_pin].empty()) {
+        auto packet=p.take<std::uint64_t>(phong_mirror_pin);
+        std::array<std::uint64_t,12> header{};
+        assert(nodus_tensor_read(packet,0,header.data(),sizeof(header))==sizeof(header));
+        assert(header[3]!=cfg.addresses.frame);
+        nodus_tensor_destroy(packet);
+    }
+    p.available[phong_mirror_pin]=false;
+    p.send(3,PhongRequest{1280,720,1,0,41});
     p.run(*board,&table);
     p.run(*board,&table);
     assert(p.outputs[10].empty());
