@@ -35,7 +35,7 @@ public:
     }
     void execute_stack(ToolStackContext& context) override {
         context.succeeded=true;
-        if(!listener_ && !open())return;
+        if(!listener_ && !open()){if(context.row_ports)grant(*context.row_ports);return;}
         if(context.row_ports)grant(*context.row_ports);
         listener_->poll(std::uint64_t(std::time(nullptr)));
         while(auto incoming=listener_->take()) {
@@ -90,10 +90,10 @@ private:
         if(!ports.can_publish(ports.host,1,1))return;
         BrowserPreviewJoin join{};std::size_t bytes{};
         if(!ports.consume(ports.host,0,&join,sizeof(join),&bytes) || bytes!=sizeof(join) || !join.request || !join.account)return;
-        BrowserPreviewGrant answer{};answer.request=join.request;answer.account=join.account;answer.port=listener_->port();
+        BrowserPreviewGrant answer{};answer.request=join.request;answer.account=join.account;answer.port=listener_?listener_->port():settings_.port;
         const auto now=std::uint64_t(std::time(nullptr));
         if(issued_ && now>issued_->expires)issued_.reset();
-        if(!issued_ && (!link_ || (link_->closed() && (!worker_ || worker_->idle())))) {
+        if(listener_ && !issued_ && (!link_ || (link_->closed() && (!worker_ || worker_->idle())))) {
             const auto id=nodus::link::new_link_id();
             using namespace nodus::link;
             answer.control=sign_ticket(make_ticket(Channel::Control,Role::Dialer,id,settings_.prefix,join.account,now,120),key_);

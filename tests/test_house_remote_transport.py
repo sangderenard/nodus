@@ -50,8 +50,7 @@ class TransportFixture:
 class RemoteTransportTest(unittest.TestCase):
     def test_browser_volunteer_relays_only_native_grant_and_frame(self):
         import base64
-        fixture=TransportFixture({}, {})
-        fixture.ports.update(browser_preview_join=None,browser_preview_grant=None,browser_preview_frame=None)
+        fixture=TransportFixture({"room":0,"name":"Fixture","exits":[]}, {})
         fixture.browser_preview_grants={}
         fixture.browser_preview_frame=None
         with tempfile.TemporaryDirectory() as folder:
@@ -63,6 +62,12 @@ class RemoteTransportTest(unittest.TestCase):
                 connection.request("POST","/api/render/volunteer",body="{}")
                 reply=connection.getresponse();self.assertEqual(reply.status,401);reply.read()
                 self.assertFalse(fixture.published)
+                connection.request("GET","/api/decisions",headers=auth)
+                reply=connection.getresponse();self.assertEqual(reply.status,200);self.assertFalse(json.loads(reply.read())["browser_preview"])
+                connection.request("POST","/api/render/volunteer",body="{}",headers=auth)
+                reply=connection.getresponse();self.assertEqual(reply.status,404);reply.read()
+                self.assertFalse(fixture.published)
+                fixture.ports.update(browser_preview_join=None,browser_preview_grant=None,browser_preview_frame=None)
                 connection.request("POST","/api/render/volunteer",body="{}",headers=auth)
                 reply=connection.getresponse();self.assertEqual(reply.status,202);result=json.loads(reply.read())["result"]
                 port,packet=fixture.published.pop();request_id,account=BROWSER_PREVIEW_JOIN.unpack(packet)
