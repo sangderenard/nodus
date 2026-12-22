@@ -1836,6 +1836,7 @@ extern "C" int gp_canvas_export_module_to_root(GP_CanvasContext* ctx_, int modul
 
     // Diagnostic: log canvas-level rope id registry so we can compare
     // what the canvas knows vs what the table serializer will see.
+#if NODUS_DEBUG_SERIALIZE
     printf("gp_canvas_export_module_to_root: canvas rope_id_map entries:\n");
     for (const auto &kv : c->rope_id_map) {
         uint64_t rid = kv.second.rope_id;
@@ -1852,6 +1853,7 @@ extern "C" int gp_canvas_export_module_to_root(GP_CanvasContext* ctx_, int modul
         }
         printf("  rope_id=%llu table=%p module_idx=%d sim_idx=%d\n", (unsigned long long)rid, (void*)rt, midx, rsi);
     }
+#endif
     int32_t need = gp_table_serialize(t, nullptr, 0);
     if (need <= 0) {
         // create empty file
