@@ -4729,6 +4729,7 @@ private:
                         ArchivedExposureKind::traversal,draw->ev,std::uint32_t(s_.preview_panorama),0};
                     remember_render_input(render_selected_exposure_channel,render_object(exposure));
                     send_geometry(context);
+                    if(!current_geometry_.sequence)return false;
                 }
                 captured=capture_panorama(raster_,draw->eye,travel_width,travel_height,draw->ev,s_.preview_panorama);
                 pending_camera_pose_={frame_order,draw->eye,unit(draw->direction),1,0};
@@ -4855,6 +4856,7 @@ private:
                     ArchivedExposureKind::arrival,exposure,std::uint32_t(preview),0};
                 remember_render_input(render_selected_exposure_channel,render_object(selected));
                 send_geometry(context);
+                if(!current_geometry_.sequence)return false;
             }
             const auto pixels=capture_panorama(raster_,result.request.eye,int(result.request.width),int(result.request.height),exposure,preview);
             result.pixels=make_frame(pixels,result.request.width,result.request.height);
