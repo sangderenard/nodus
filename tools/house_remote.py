@@ -6,6 +6,7 @@ relays device metadata, requests, results and recorded bytes.
 from __future__ import annotations
 
 import argparse
+import base64
 import functools
 import gzip
 import json
@@ -28,6 +29,23 @@ from portal_catalog import load_portal_catalog
 
 
 REQUEST = struct.Struct("<QiiQ")
+BROWSER_PREVIEW_JOIN = struct.Struct("<QQ")
+BROWSER_PREVIEW_GRANT = struct.Struct("<QQII128s128s")
+BROWSER_PREVIEW_PROGRAM = str(0x535450524556)
+BROWSER_RENDER_MODULES = (
+    "nodus_library_volunteer.js", "studio_phong_preview_worker.js", "studio_phong_gl.js",
+    "marble_materials.js", "marble_light_strengths.js", "marble_field_categories.js",
+    "marble_response_lineage.js", "marble_glass_preview.js", "marble_studio_table.js",
+    "marble_relief.js", "marble_material_labels.js",
+)
+
+def decode_browser_preview_grant(packet):
+    request_id,account,port,status,control,bulk=BROWSER_PREVIEW_GRANT.unpack(packet)
+    accepted=status==1 and port==8769 and account==1
+    return request_id,{"status":int(accepted),"account":str(account),"program":BROWSER_PREVIEW_PROGRAM,
+        "control_path":"/ws/link/studio-preview/control","bulk_path":"/ws/link/studio-preview/bulk",
+        "control_ticket":base64.b64encode(control).decode("ascii") if accepted else "",
+        "bulk_ticket":base64.b64encode(bulk).decode("ascii") if accepted else ""}
 OBJECT_REQUEST = struct.Struct("<QQiI3d")
 RESULT = struct.Struct("<QiiIiQQIIII")
 WALK_ORDER = struct.Struct("<qq4d")
@@ -344,6 +362,8 @@ class GraphTransport:
         self.map_state_packet = None
         self.map_frame_packet = None
         self.environment_state_packet = None
+        self.browser_preview_grants = {}
+        self.browser_preview_frame = None
         self.failure = None
         self.render_assets = Path(map_path).parent if map_path else canvas.parent / "game"
         self.render_shaders = self.render_assets / "browser-shaders"
@@ -480,6 +500,13 @@ class GraphTransport:
                     self.map_state_packet=packet
                 while (packet:=self.consume("data_map_frame")) is not None:
                     self.map_frame_packet=packet
+                while (packet:=self.consume("browser_preview_grant",BROWSER_PREVIEW_GRANT.size)) is not None:
+                    request_id,answer=decode_browser_preview_grant(packet)
+                    if request_id in self.browser_preview_grants:
+                        created,_=self.browser_preview_grants[request_id]
+                        self.browser_preview_grants[request_id]=(created,answer)
+                while (packet:=self.consume("browser_preview_frame")) is not None:
+                    self.browser_preview_frame=packet
                 while (packet:=self.consume("environment_state",232)) is not None:
                     self.environment_state_packet=packet
                 while self.consume("data_bake_camera",64) is not None:
@@ -770,6 +797,27 @@ def handler_for(transport, recordings, token):
         def do_POST(self):
             if not self.allowed():
                 return
+            if self.path=="/api/render/volunteer":
+                try:
+                    length=int(self.headers.get("Content-Length","0"))
+                    if length<0 or length>1024:raise ValueError()
+                    if length:self.rfile.read(length)
+                except ValueError:
+                    return self.json(400,{"error":"Invalid browser volunteer request"})
+                with transport.lock:
+                    if "browser_preview_join" not in getattr(transport,"ports",{}):
+                        return self.json(404,{"error":"Native browser volunteer unavailable"})
+                    now=time.monotonic()
+                    transport.browser_preview_grants={key:value for key,value in transport.browser_preview_grants.items() if now-value[0]<120}
+                    if len(transport.browser_preview_grants)>=8:return self.json(503,{"error":"Browser grant FIFO is full"})
+                    request_id=time.time_ns()
+                    while request_id in transport.browser_preview_grants:request_id+=1
+                    # This endpoint is the existing authenticated house bearer
+                    # account; the native listener independently signs the link.
+                    if not transport.publish("browser_preview_join",BROWSER_PREVIEW_JOIN.pack(request_id,1)):
+                        return self.json(503,{"error":"Native browser grant FIFO is unavailable"})
+                    transport.browser_preview_grants[request_id]=(now,None)
+                return self.json(202,{"result":f"/api/render/volunteer/{request_id}"})
             if self.path=="/mcp/hal":
                 try:
                     length=int(self.headers.get("Content-Length","0"))
@@ -949,9 +997,11 @@ def handler_for(transport, recordings, token):
         def do_GET(self):
             scripts = {
                 "/assets/house_panorama.js": Path(__file__).with_name("house_panorama.js"),
+                "/assets/house_browser_preview.js": Path(__file__).with_name("house_browser_preview.js"),
                 "/assets/marble_projection.js": Path(__file__).resolve().parents[2] / "turing/examples/meowdoku/web/marble_projection.js",
                 "/assets/viewer_eye.js": Path(__file__).resolve().parents[2] / "turing/examples/meowdoku/web/viewer_eye.js",
             }
+            scripts.update({f"/assets/render-client/{name}":Path(__file__).resolve().parents[2]/"turing/examples/meowdoku/web"/name for name in BROWSER_RENDER_MODULES})
             if self.path in scripts:
                 try:
                     body = scripts[self.path].read_bytes()
@@ -970,6 +1020,23 @@ def handler_for(transport, recordings, token):
                 self.end_headers()
                 return self.wfile.write(body)
             if not self.allowed():
+                return
+            if match:=re.fullmatch(r"/api/render/volunteer/(\d{1,20})",self.path):
+                with transport.lock:
+                    grant=getattr(transport,"browser_preview_grants",{}).get(int(match[1]))
+                if grant is None:return self.json(404,{"error":"Unknown native browser grant"})
+                if time.monotonic()-grant[0]>=120:return self.json(410,{"error":"Native browser grant expired"})
+                return self.json(200 if grant[1] is not None else 202,grant[1] or {"state":"pending"})
+            if self.path=="/api/render/volunteer/frame":
+                with transport.lock:
+                    body=getattr(transport,"browser_preview_frame",None)
+                self.send_response(200 if body is not None else 204)
+                self.send_header("Cache-Control","no-store")
+                if body is not None:
+                    self.send_header("Content-Type","application/octet-stream")
+                    self.send_header("Content-Length",str(len(body)))
+                self.end_headers()
+                if body is not None:self.wfile.write(body)
                 return
             if self.path=="/mcp/hal":
                 self.send_response(405);self.send_header("Allow","POST");self.send_header("Content-Length","0");self.end_headers();return
@@ -1072,6 +1139,7 @@ def handler_for(transport, recordings, token):
                               "playback_trigger":any(name in ports for name in ("playback_events","playback_trigger")),
                               "backbone_queue":"backbone_decision" in ports,
                               "object_decisions":"object_decision" in ports,
+                              "browser_preview":"browser_preview_join" in ports and "browser_preview_grant" in ports,
                               "room_decisions":"room_decision_query" in ports or hasattr(transport,"cached_page")}
                 return self.json(200 if page else 202, page or {"state": "initializing"})
             if self.path == "/api/display":

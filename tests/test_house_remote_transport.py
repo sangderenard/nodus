@@ -15,7 +15,7 @@ import threading
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from house_remote import DECISION, PAGE_SIZE, RESULT, PLAYBACK_PRESENTED, PLAYBACK_TRIGGER, PLAYBACK_EVENT, OBJECT_REQUEST, HAL_ORDER, HAL_REPLY, GEOMETRY_HEADER, GeometryDelivery, GraphTransport, DataPort, decode_page, decode_result, handler_for, map_identities, archived_route
+from house_remote import DECISION, PAGE_SIZE, RESULT, PLAYBACK_PRESENTED, PLAYBACK_TRIGGER, PLAYBACK_EVENT, OBJECT_REQUEST, HAL_ORDER, HAL_REPLY, GEOMETRY_HEADER, BROWSER_PREVIEW_JOIN, BROWSER_PREVIEW_GRANT, BROWSER_PREVIEW_PROGRAM, decode_browser_preview_grant, GeometryDelivery, GraphTransport, DataPort, decode_page, decode_result, handler_for, map_identities, archived_route
 from portal_catalog import load_portal_catalog
 from http.server import ThreadingHTTPServer
 
@@ -48,6 +48,45 @@ class TransportFixture:
 
 
 class RemoteTransportTest(unittest.TestCase):
+    def test_browser_volunteer_relays_only_native_grant_and_frame(self):
+        import base64
+        fixture=TransportFixture({}, {})
+        fixture.ports.update(browser_preview_join=None,browser_preview_grant=None,browser_preview_frame=None)
+        fixture.browser_preview_grants={}
+        fixture.browser_preview_frame=None
+        with tempfile.TemporaryDirectory() as folder:
+            server=ThreadingHTTPServer(("127.0.0.1",0),handler_for(fixture,Path(folder),"fixture-token"))
+            thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+            connection=http.client.HTTPConnection("127.0.0.1",server.server_port)
+            auth={"Authorization":"Bearer fixture-token"}
+            try:
+                connection.request("POST","/api/render/volunteer",body="{}")
+                reply=connection.getresponse();self.assertEqual(reply.status,401);reply.read()
+                self.assertFalse(fixture.published)
+                connection.request("POST","/api/render/volunteer",body="{}",headers=auth)
+                reply=connection.getresponse();self.assertEqual(reply.status,202);result=json.loads(reply.read())["result"]
+                port,packet=fixture.published.pop();request_id,account=BROWSER_PREVIEW_JOIN.unpack(packet)
+                self.assertEqual(port,"browser_preview_join");self.assertEqual(account,1)
+                connection.request("GET",result,headers=auth)
+                reply=connection.getresponse();self.assertEqual(reply.status,202);reply.read()
+                control=bytes(range(128));bulk=bytes(reversed(range(128)))
+                received,grant=decode_browser_preview_grant(BROWSER_PREVIEW_GRANT.pack(request_id,account,8769,1,control,bulk))
+                self.assertEqual(received,request_id)
+                with fixture.lock:fixture.browser_preview_grants[request_id]=(fixture.browser_preview_grants[request_id][0],grant)
+                connection.request("GET",result,headers=auth)
+                reply=connection.getresponse();self.assertEqual(reply.status,200);body=json.loads(reply.read())
+                self.assertEqual(body["program"],BROWSER_PREVIEW_PROGRAM)
+                self.assertEqual(base64.b64decode(body["control_ticket"]),control)
+                self.assertEqual(base64.b64decode(body["bulk_ticket"]),bulk)
+                self.assertEqual(body["control_path"],"/ws/link/studio-preview/control")
+                connection.request("GET","/api/render/volunteer/frame",headers=auth)
+                reply=connection.getresponse();self.assertEqual(reply.status,204);reply.read()
+                fixture.browser_preview_frame=b"native frame bytes"
+                connection.request("GET","/api/render/volunteer/frame",headers=auth)
+                reply=connection.getresponse();self.assertEqual(reply.status,200);self.assertEqual(reply.read(),fixture.browser_preview_frame)
+            finally:
+                connection.close();server.shutdown();server.server_close();thread.join()
+
     def test_retained_route_requires_matching_native_map_identities(self):
         with tempfile.TemporaryDirectory() as folder:
             home=Path(folder)

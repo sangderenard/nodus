@@ -45,6 +45,11 @@
 <button id="respawn" hidden>Respawn at the starting point</button>
 <details id="shared-map" hidden><summary>Shared house map</summary><p id="map-status" role="status"></p><canvas id="map-view" hidden aria-label="Native house map"></canvas><ul id="map-occupants" aria-label="Current map occupants"></ul></details>
 <details id="archive" hidden><summary>Recorded traversals</summary><div id="recordings"></div></details>
+<details id="browser-preview" hidden><summary>Optional browser GPU</summary>
+  <button id="browser-preview-toggle">Offer browser GPU</button><p id="browser-preview-status" role="status"></p>
+  <div style="display:flex;gap:16px;flex-wrap:wrap"><div><span>Own qualified preview</span><canvas id="browser-preview-own" width="160" height="160" hidden style="width:160px;aspect-ratio:1"></canvas></div>
+  <div><span>Last native server preview</span><canvas id="browser-preview-server" width="160" height="160" hidden style="width:160px;aspect-ratio:1"></canvas></div></div>
+</details>
 <script>
   const room = document.querySelector("#room"), status = document.querySelector("#status");
   const exits = document.querySelector("#exits"), canvas = document.querySelector("#view");
@@ -87,6 +92,19 @@
   let recordingsList=[];
   let busy = false, page = null, token = sessionStorage.getItem("nodusRemoteToken") || "";
   const sharedMap=document.querySelector("#shared-map"), mapView=document.querySelector("#map-view");
+  const browserPreview=document.querySelector("#browser-preview"), browserPreviewButton=document.querySelector("#browser-preview-toggle");
+  let browserPreviewMounted=false;
+  browserPreviewButton.addEventListener("click",async event=>{
+    if(browserPreviewMounted)return;
+    event.stopImmediatePropagation();
+    const previewStatus=document.querySelector("#browser-preview-status");
+    try {
+      const {mountBrowserPreview}=await import("./assets/house_browser_preview.js");
+      mountBrowserPreview({button:browserPreviewButton,canvas:document.querySelector("#browser-preview-own"),
+        serverCanvas:document.querySelector("#browser-preview-server"),status:previewStatus,request,nativeFrame});
+      browserPreviewMounted=true;browserPreviewButton.click();
+    }catch(error){previewStatus.textContent=error.message;}
+  });
   const mapStatus=document.querySelector("#map-status"), mapOccupants=document.querySelector("#map-occupants");
   const interactionControls=document.querySelector("#interaction-controls"), interactionMode=document.querySelector("#interaction-mode");
   let mapTimer=null, mapRefreshing=false;
@@ -228,6 +246,7 @@
     const capabilities=await response.json();
     page=capabilities;
     sharedMap.hidden=!capabilities.map_state;
+    browserPreview.hidden=!capabilities.browser_preview;
     const actions={approach:capabilities.object_decisions,back:capabilities.object_decisions,
       use:capabilities.playback_use,fire:capabilities.playback_trigger};
     interactionControls.hidden=!Object.values(actions).some(Boolean);
