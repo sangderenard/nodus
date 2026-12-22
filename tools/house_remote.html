@@ -259,8 +259,22 @@
       const saved=JSON.parse(sessionStorage.getItem("marbleNode")||"null");
       const displayed=cameraPose?.room!==undefined?{room:cameraPose.room,node:cameraPose.root?0:cameraPose.recording}:saved;
       const ticket=Date.now()*1000+crypto.getRandomValues(new Uint32Array(1))[0]%1000;
-      const accepted=await (await request("/api/room_decisions",{method:"POST",headers:{"Content-Type":"application/json"},
-        body:JSON.stringify({ticket,room:displayed?.room??-1,source_node:displayed?.node??0})})).json();
+      let accepted;
+      try {
+        accepted=await (await request("/api/room_decisions",{method:"POST",headers:{"Content-Type":"application/json"},
+          body:JSON.stringify({ticket,room:displayed?.room??-1,source_node:displayed?.node??0})})).json();
+      } catch(error) {
+        if(error.message==="Recorded route belongs to a different map layout") {
+          // The previous view remains available as an archive, but its
+          // obsolete room ID cannot drive travel in this map.
+          exits.replaceChildren();
+          portalActions.hidden=true;
+          respawnButton.hidden=false;
+          respawnButton.disabled=false;
+          throw Error("This arrival belongs to an earlier map. Respawn to continue.");
+        }
+        throw error;
+      }
       for(;;){
         const answer=await request(accepted.result);
         if(answer.status===200){page={...capabilities,...await answer.json(),current_node:displayed?.node??0};break;}
@@ -667,8 +681,8 @@
     const ticket = Date.now() * 1000 + crypto.getRandomValues(new Uint32Array(1))[0] % 1000;
     status.textContent = "Walking and recording";
     try {
-      const node=recordingsList.find(item=>item.ticket===page.current_node);
-      const cached=recordingsList.filter(item=>item.reached && item.panorama && item.departure_eye &&
+      const node=recordingsList.find(item=>item.archive_compatible!==false && item.ticket===page.current_node);
+      const cached=recordingsList.filter(item=>item.archive_compatible!==false && item.reached && item.panorama && item.departure_eye &&
         (item.request_room??item.room)===page.room && (item.request_portal??item.portal)===portal &&
         (item.source_node===page.current_node || (item.source_node===undefined && node?.arrival_eye &&
           Math.hypot(...item.departure_eye.map((v,i)=>v-node.arrival_eye[i]))<1e-6))).sort((a,b)=>b.ticket-a.ticket)[0];
