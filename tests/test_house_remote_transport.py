@@ -47,6 +47,36 @@ class TransportFixture:
 
 
 class RemoteTransportTest(unittest.TestCase):
+    def test_native_environment_clock_transport(self):
+        with tempfile.TemporaryDirectory() as folder:
+            transport=TransportFixture({}, {})
+            transport.ports.update(environment_clock=None,environment_state=None)
+            transport.environment_state_packet=struct.pack("<29d", *range(29))
+            server=ThreadingHTTPServer(("127.0.0.1",0),handler_for(transport,Path(folder),None))
+            thread=threading.Thread(target=server.serve_forever,daemon=True)
+            thread.start()
+            connection=http.client.HTTPConnection("127.0.0.1",server.server_port)
+            try:
+                connection.request("GET","/api/environment/state")
+                response=connection.getresponse()
+                self.assertEqual(response.status,200)
+                self.assertEqual(response.read(),transport.environment_state_packet)
+                connection.request("POST","/api/environment/clock",json.dumps({"seconds":42.5,"opportunity":0}))
+                response=connection.getresponse()
+                self.assertEqual(response.status,202)
+                response.read()
+                self.assertEqual(transport.published,[("environment_clock",struct.pack("<dd",42.5,0))])
+                connection.request("POST","/api/environment/clock",json.dumps({"seconds":float("nan"),"opportunity":0}))
+                response=connection.getresponse()
+                self.assertEqual(response.status,400)
+                response.read()
+                self.assertEqual(len(transport.published),1)
+            finally:
+                connection.close()
+                server.shutdown()
+                server.server_close()
+                thread.join()
+
     def test_native_map_snapshot_is_served_without_modification(self):
         with tempfile.TemporaryDirectory() as folder:
             transport = TransportFixture({}, {})

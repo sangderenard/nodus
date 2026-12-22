@@ -200,6 +200,7 @@ class GraphTransport:
         self.geometry_delivery = GeometryDelivery()
         self.map_state_packet = None
         self.map_frame_packet = None
+        self.environment_state_packet = None
         self.failure = None
         self.render_assets = Path(map_path).parent if map_path else canvas.parent / "game"
         self.render_shaders = self.render_assets / "browser-shaders"
@@ -304,6 +305,8 @@ class GraphTransport:
                     self.map_state_packet=packet
                 while (packet:=self.consume("data_map_frame")) is not None:
                     self.map_frame_packet=packet
+                while (packet:=self.consume("environment_state",232)) is not None:
+                    self.environment_state_packet=packet
                 while self.consume("data_bake_camera",64) is not None:
                     pass
                 while (page := self.consume("journey_decisions", PAGE_SIZE)) is not None:
@@ -490,6 +493,22 @@ def handler_for(transport, recordings, token):
         def do_POST(self):
             if not self.allowed():
                 return
+            if self.path == "/api/environment/clock":
+                if "environment_clock" not in getattr(transport,"ports",{}):
+                    return self.json(404,{"error":"Native environment clock unavailable"})
+                try:
+                    length=int(self.headers.get("Content-Length","0"))
+                    if not 0<length<=1024:raise ValueError()
+                    sample=json.loads(self.rfile.read(length))
+                    seconds,opportunity=sample["seconds"],sample["opportunity"]
+                    if any(type(value) not in (int,float) or not math.isfinite(value) for value in (seconds,opportunity)):
+                        raise ValueError()
+                    packet=struct.pack("<dd",seconds,opportunity)
+                except (ValueError,TypeError,KeyError,OverflowError):
+                    return self.json(400,{"error":"Expected finite native clock seconds and opportunity"})
+                with transport.lock:
+                    accepted=transport.publish("environment_clock",packet)
+                return self.json(202 if accepted else 503,{"accepted":accepted})
             if self.path=="/api/room_decisions":
                 if "room_decision_query" not in getattr(transport,"ports",{}) and not hasattr(transport,"cached_page"):
                     return self.json(404,{"error":"Native room query unavailable"})
@@ -620,6 +639,19 @@ def handler_for(transport, recordings, token):
                 self.end_headers()
                 return self.wfile.write(body)
             if not self.allowed():
+                return
+            if self.path == "/api/environment/state":
+                if "environment_state" not in getattr(transport,"ports",{}):
+                    return self.json(404,{"error":"Native environment state unavailable"})
+                with transport.lock:
+                    body=getattr(transport,"environment_state_packet",None)
+                self.send_response(200 if body is not None else 204)
+                self.send_header("Cache-Control","no-store")
+                if body is not None:
+                    self.send_header("Content-Type","application/octet-stream")
+                    self.send_header("Content-Length",str(len(body)))
+                self.end_headers()
+                if body is not None:self.wfile.write(body)
                 return
             if self.path in ("/api/map/state","/api/map/frame"):
                 name=self.path.rsplit("/",1)[1]
