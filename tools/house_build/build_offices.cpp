@@ -960,7 +960,6 @@ void lay_hal(HouseBuild& h) {
     }
     auto inventories=h.lines_of("map_inventory_board");
     if(inventories.size()!=1)throw std::runtime_error("HAL requires the inventory socket roster");
-    const auto inventory=word(inventories.front(),"inventory board");
     std::optional<std::uint64_t> socket_index;
     std::uint64_t part_index=0;
     for(auto& part:h.lines_of("inventory_part")) {
@@ -977,7 +976,7 @@ void lay_hal(HouseBuild& h) {
     h.cable("@"+board+".power_latch:power_good > "+supply+"HAL power good","bytes 4 slots 2 keep 1 empty skip");
     h.cable("@"+resident+".nn_input.power_latch:power_good > "+supply+"Resident power good","bytes 4 slots 2 keep 1 empty skip");
     h.cable("@"+board+".hal_mux:DB25 seated > "+supply+"DB25 seated","bytes 4 slots 2 keep 1 empty skip");
-    h.cable("@"+inventory+".inventory:state for installed sockets > "+supply+"installed sockets","bytes 8 slots 2 type abstract-tensor empty skip");
+    // The objects stage connects its inventory once that board has been laid.
     const auto supply_wire="bytes "+std::to_string(sizeof(studio::machines::HalSupply))+" slots 4 empty skip";
     const auto supply_sample="bytes "+std::to_string(sizeof(studio::machines::HalSupply))+" slots 1 keep 1 empty skip";
     h.cable(supply+"supply > @"+board+".hal_mux:8",supply_sample);

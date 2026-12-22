@@ -918,6 +918,12 @@ void lay_inventory(HouseBuild& h) {
     port_in(server, "inventory_edit", table, row, 2, packets(sizeof(studio::machines::InventoryEdit), 256));
     port_in(server, "inventory_load", table, row, 3, tensors(4));
     port_out(server, "inventory_state", table, row, 4, tensors(2, 2));
+    for(auto& panel:h.lines_of("map_hal_panel")) {
+        std::string hal_board;
+        if(!(panel>>std::quoted(hal_board)) || hal_board.empty())throw std::runtime_error("Invalid HAL panel board");
+        h.cable("@"+board+".inventory:state for installed sockets > @"+hal_board+"/physical supply.hal_supply:installed sockets",
+                "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip");
+    }
     if (config.lift_key) {
         std::string walker;
         if (auto lines = h.lines_of("map_walk_board"); !lines.empty()) lines.front() >> std::quoted(walker);
