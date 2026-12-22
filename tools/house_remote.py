@@ -13,6 +13,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import socket
 from collections import deque
@@ -43,6 +44,128 @@ HAL_ORDER = struct.Struct("<Q192s")
 HAL_REPLY = struct.Struct("<QIiiI3d512s")
 GEOMETRY_HEADER = struct.Struct("<IIIIQQQII")
 PANORAMA_VARIANT = struct.Struct("<IIQQIIIIII")
+GEOMETRY_ARCHIVE_HEADER = struct.Struct("<4sIQ")
+GEOMETRY_ARCHIVE_INDEX = struct.Struct("<QQQ")
+GEOMETRY_MESH_HEADER = struct.Struct("<IIQ")
+GEOMETRY_INPUT_HEADER = struct.Struct("<QQ")
+GEOMETRY_PACKAGE_CHANNEL = 5 << 32
+
+
+@functools.lru_cache(maxsize=8)
+def map_identities(path):
+    """Only the names and endpoint identities in a retained native package."""
+    if path is None:
+        return None
+    rooms, portals = [], []
+    try:
+        with path.open(encoding="utf-8") as source:
+            for line in source:
+                if line.startswith("map_place "):
+                    rooms.append(shlex.split(line)[1])
+                elif line.startswith("map_edge "):
+                    portals.append(tuple(shlex.split(line)[1:4]))
+        if not rooms or len(set(rooms)) != len(rooms) or len({edge[0] for edge in portals}) != len(portals):
+            return None
+        return tuple(rooms), tuple(portals)
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def recorded_map_package(take, reference):
+    """Read the package channel of the recorded SGD keyframe, never its mesh."""
+    try:
+        stream, sequence = int(reference["stream"]), int(reference["sequence"])
+        if not 0 < stream <= sequence < 2**64:
+            return None
+        log = take.parent.parent / "geometry-log"
+        directory = log / f"geometry-{stream}"
+        with (directory / "packets.index").open("rb") as index:
+            if GEOMETRY_ARCHIVE_HEADER.unpack(index.read(16)) != (b"SGAR", 1, stream):
+                return None
+            index.seek(16 + 24 * (sequence - stream))
+            recorded, _, key = GEOMETRY_ARCHIVE_INDEX.unpack(index.read(24))
+            if recorded != sequence or not stream <= key <= sequence:
+                return None
+            index.seek(16 + 24 * (key - stream))
+            recorded, offset, key_again = GEOMETRY_ARCHIVE_INDEX.unpack(index.read(24))
+            if recorded != key or key_again != key or offset < 16:
+                return None
+        with (directory / "packets.sgd").open("rb") as packets:
+            if GEOMETRY_ARCHIVE_HEADER.unpack(packets.read(16)) != (b"SGAR", 1, stream):
+                return None
+            packets.seek(offset)
+            size, = struct.unpack("<Q", packets.read(8))
+            end = offset + 8 + size
+            if end > os.fstat(packets.fileno()).st_size:
+                return None
+
+            def read(layout):
+                if packets.tell() + layout.size > end:
+                    raise ValueError("Truncated archive header")
+                return layout.unpack(packets.read(layout.size))
+
+            def skip(size):
+                if packets.tell() + size > end:
+                    raise ValueError("Truncated archive range")
+                packets.seek(size, os.SEEK_CUR)
+
+            magic, version, flags, _, actual, base, _, poses, meshes = read(GEOMETRY_HEADER)
+            if (magic, version, flags, actual, base) != (0x31444753, 2, 1, key, 0):
+                return None
+            skip(poses * 72)  # native PoseChange records
+            for _ in range(meshes):
+                _, vertices, _ = read(GEOMETRY_MESH_HEADER)
+                skip(vertices * 24)
+            count, = read(struct.Struct("<Q"))
+            if count > 4096:
+                return None
+            package = None
+            for _ in range(count):
+                channel, length = read(GEOMETRY_INPUT_HEADER)
+                if channel == GEOMETRY_PACKAGE_CHANNEL:
+                    if package is not None or length != 64 or packets.tell() + length > end:
+                        return None
+                    package = packets.read(length).decode("ascii")
+                else:
+                    skip(length)
+            if packets.tell() != end or not package or not re.fullmatch(r"[0-9a-f]{64}", package):
+                return None
+        retained = log / "packages" / package
+        if (retained / "render-package.manifest").is_file():
+            return retained / "studio-property.sdl.txt"
+    except (OSError, OverflowError, ValueError, TypeError, KeyError, struct.error):
+        return None
+
+
+@functools.lru_cache(maxsize=1024)
+def archived_route(take, current):
+    """Keep historical pixels accessible; admit movement only with unchanged identities."""
+    try:
+        receipt = json.loads((take / "decision.json").read_text())
+        panorama = json.loads((take / "panorama.json").read_text())
+        ticket = int(take.name.removeprefix("take-"))
+        if receipt["ticket"] != ticket or panorama["ticket"] != ticket:
+            return False, None
+        previous = map_identities(recorded_map_package(take, panorama["geometry_reference"]))
+        if previous is None or current is None:
+            return False, None
+        rooms, portals = previous
+        current_rooms, current_portals = current
+        source, arrival, portal = receipt["request_room"], panorama["room"], receipt["request_portal"]
+        if not 0 <= source < len(rooms) or not 0 <= arrival < len(rooms):
+            return False, None
+        details = {"source_name": rooms[source].replace("_", " ").title(),
+                   "destination_name": rooms[arrival].replace("_", " ").title()}
+        compatible = (source < len(current_rooms) and current_rooms[source] == rooms[source]
+                      and arrival < len(current_rooms) and current_rooms[arrival] == rooms[arrival])
+        if portal >= 0:
+            if portal >= len(portals):
+                return False, details
+            details["portal_name"] = portals[portal][0]
+            compatible = compatible and portal < len(current_portals) and current_portals[portal] == portals[portal]
+        return compatible, details
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return False, None
 
 
 class GeometryDelivery:
@@ -225,7 +348,9 @@ class GraphTransport:
         self.render_assets = Path(map_path).parent if map_path else canvas.parent / "game"
         self.render_shaders = self.render_assets / "browser-shaders"
         self.portal_catalog = load_portal_catalog(map_path) if map_path else {}
-        self._load_recordings(canvas.parent / "vcr")
+        self.recordings = canvas.parent / "vcr"
+        self.current_map = map_identities(Path(map_path) if map_path else self.render_assets / "studio-property.sdl.txt")
+        self._load_recordings(self.recordings)
         self.port_directory=Path(ports)
         self.ports={}
         self.page=self.cached_page(-1,0)
@@ -243,11 +368,15 @@ class GraphTransport:
         if missing:raise RuntimeError(f"Native data dish lacks ports {sorted(missing)}")
         self.ports=ports
 
+    def recording_route(self,ticket):
+        return archived_route(self.recordings / f"take-{ticket}", self.current_map)
+
     def cached_page(self,room,source_node=None):
         # A disconnected catalogue can expose only routes the native recorder
         # has actually completed. It cannot create a new route or mark a new
         # portal available. Reconnection restores the native room query.
-        records=[r for r in self.results.values() if r and r.get("reached") and r.get("recording")]
+        records=[r for r in self.results.values() if r and r.get("reached") and r.get("recording")
+                 and self.recording_route(r["ticket"])[0]]
         if room<0:
             root=next((r for r in records if r.get("source_node",0)==0),None)
             if root is None:return None
@@ -462,6 +591,10 @@ def handler_for(transport, recordings, token):
     ffmpeg = os.environ.get("NODUS_VCR_FFMPEG") or shutil.which("ffmpeg")
     decode_lock = threading.Lock()
 
+    def recording_route(ticket):
+        lookup = getattr(transport, "recording_route", None)
+        return lookup(ticket) if lookup else (True, None)
+
     def submit_hal_request(body):
         if "hal_navigation_order" not in getattr(transport,"ports",{}):
             return 404,{"error":"Native HAL navigation unavailable"}
@@ -552,6 +685,12 @@ def handler_for(transport, recordings, token):
         if manifest.is_file():
             receipt=json.loads(manifest.read_text())
             result={**result,**{key:receipt[key] for key in ("source_node","object","object_side","object_ray") if key in receipt}}
+            compatible, recorded_labels = recording_route(result["ticket"])
+            result={**result,"archive_compatible":compatible}
+            if not compatible:
+                for key in ("source_name","destination_name","direction","doorway","portal_name","portal_threshold"):
+                    result.pop(key,None)
+                result.update(recorded_labels or {})
         if result.get("recording") and path.is_file() and path.stat().st_size:
             result = {**result, "playback": f'/api/playback/{result["ticket"]}'}
         if result.get("recording") and panorama_file(result["ticket"]):
@@ -665,6 +804,8 @@ def handler_for(transport, recordings, token):
                         abs(math.hypot(*direction)-1.)>1e-6):raise ValueError()
                 except (ValueError,KeyError,TypeError,OverflowError):
                     return self.json(400,{"error":"Expected a recorded node, room, object side and unit direction"})
+                if not recording_route(source)[0]:
+                    return self.json(409,{"error":"Recorded route belongs to a different map layout"})
                 accepted=transport.submit_object(ticket,room,source,side,direction)
                 if accepted!=202:return self.json(accepted,{"error":"Object request unavailable or conflicting ticket"})
                 return self.json(202,{"ticket":ticket,"result":f"/api/results/{ticket}"})
@@ -697,6 +838,8 @@ def handler_for(transport, recordings, token):
                     if source is not None and (type(source)!=int or not 0<=source<2**53):raise ValueError()
                 except (ValueError,KeyError,TypeError):
                     return self.json(400,{"error":"Invalid room query"})
+                if source and not recording_route(source)[0]:
+                    return self.json(409,{"error":"Recorded route belongs to a different map layout"})
                 if not (transport.query_room(ticket,room,source) if source is not None else transport.query_room(ticket,room)):
                     return self.json(503,{"error":"Room query FIFO full"})
                 return self.json(202,{"result":f"/api/room_decisions/{ticket}"})
@@ -734,6 +877,8 @@ def handler_for(transport, recordings, token):
                         packet=PLAYBACK_PRESENTED.pack(*values)
                 except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
                     return self.json(400, {"error": "Invalid playback presentation"})
+                if not recording_route(ticket)[0]:
+                    return self.json(409,{"error":"Recorded route belongs to a different map layout"})
                 with transport.lock:
                     accepted = transport.publish(port, packet)
                 return self.json(202 if accepted else 503, {"accepted": accepted})
@@ -756,6 +901,8 @@ def handler_for(transport, recordings, token):
                             result=transport.results.get(recording)
                         if not result or not result.get("reached") or not panorama_file(recording):
                             return self.json(404,{"error":"Recorded arrival unavailable"})
+                        if not recording_route(recording)[0]:
+                            return self.json(409,{"error":"Recorded route belongs to a different map layout"})
                         metadata=json.loads((recordings/f"take-{recording}"/"panorama.json").read_text())
                         eye=metadata["eye"]
                         if len(eye)!=3 or not all(math.isfinite(x) for x in eye): raise ValueError("Invalid arrival")
@@ -786,6 +933,9 @@ def handler_for(transport, recordings, token):
                     raise ValueError("Invalid source node")
             except (ValueError, KeyError, TypeError):
                 return self.json(400, {"error": "Expected ticket, room and portal integers"})
+            source = source_node if source_node is not None else getattr(transport,"current_node",0)
+            if source and not recording_route(source)[0]:
+                return self.json(409,{"error":"Recorded route belongs to a different map layout"})
             kwargs={}
             if self.path=="/api/backbone":kwargs["background"]=True
             if source_node is not None:kwargs["source_node"]=source_node

@@ -374,13 +374,13 @@
     }
   }
   async function showCurrentNode() {
-    const node=recordingsList.find(item=>item.ticket===page?.current_node && item.arrival_room===page.room && item.panorama);
+    const node=recordingsList.find(item=>item.archive_compatible!==false && item.ticket===page?.current_node && item.arrival_room===page.room && item.panorama);
     if(node) return await showPanorama(node);
     if(page?.current_node!==0)return false;
     stopPanoramaRefresh();
     // The root has no arrival take. Its first recorded departure is a
     // genuine panoramic frame with an exact camera sidecar.
-    const root=recordingsList.filter(item=>item.source_node===0 &&
+    const root=recordingsList.filter(item=>item.archive_compatible!==false && item.source_node===0 &&
       (item.request_room??item.room)===page.room && item.projection==="equirectangular" &&
       item.departure_eye && item.frame_url).sort((a,b)=>a.ticket-b.ticket)[0];
     if(!root)return false;
@@ -566,9 +566,18 @@
         ? `${title(result.object.split("/").slice(-2).join(" / "))} · ${result.object_side===1?"Other side":"Approach"}`
         : result.source_name && result.direction
         ? `${result.source_name} · ${result.direction} ${result.doorway} → ${result.destination_name}`
+        : result.source_name && result.destination_name
+        ? `${result.source_name} → ${result.destination_name}`
         : `Room ${result.room} · Portal ${result.portal}`;
       button.textContent = `${route} · ${(result.frames / 25).toFixed(1)} s${result.reached ? "" : " · Blocked"}`;
       if (result.portal_name) button.title = result.portal_name;
+      if(result.archive_compatible===false) {
+        button.disabled=true;
+        button.textContent+=" · Archived map";
+        button.title="This recording remains in the archive. Its room or portal identities differ from the active map.";
+        recordings.append(button);
+        continue;
+      }
       button.addEventListener("click", async () => {
         if (busy) return;
         busy = true;

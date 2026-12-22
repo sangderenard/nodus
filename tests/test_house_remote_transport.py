@@ -15,7 +15,7 @@ import threading
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from house_remote import DECISION, PAGE_SIZE, RESULT, PLAYBACK_PRESENTED, PLAYBACK_TRIGGER, PLAYBACK_EVENT, OBJECT_REQUEST, HAL_ORDER, HAL_REPLY, GEOMETRY_HEADER, GeometryDelivery, GraphTransport, DataPort, decode_page, decode_result, handler_for
+from house_remote import DECISION, PAGE_SIZE, RESULT, PLAYBACK_PRESENTED, PLAYBACK_TRIGGER, PLAYBACK_EVENT, OBJECT_REQUEST, HAL_ORDER, HAL_REPLY, GEOMETRY_HEADER, GeometryDelivery, GraphTransport, DataPort, decode_page, decode_result, handler_for, map_identities, archived_route
 from portal_catalog import load_portal_catalog
 from http.server import ThreadingHTTPServer
 
@@ -48,6 +48,64 @@ class TransportFixture:
 
 
 class RemoteTransportTest(unittest.TestCase):
+    def test_retained_route_requires_matching_native_map_identities(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home=Path(folder)
+            root=home/"vcr"
+            take=root/"take-71"
+            take.mkdir(parents=True)
+            package="a"*64
+            retained=home/"geometry-log"/"packages"/package
+            retained.mkdir(parents=True)
+            (retained/"render-package.manifest").write_text("studio-render-package 1\n")
+            old_map=retained/"studio-property.sdl.txt"
+            old_map.write_text('map_place "home"\nmap_place "garden"\nmap_edge "gate" "home" "garden"\n')
+            current=home/"new-map.txt"
+            current.write_text('map_place "home"\nmap_place "bay"\nmap_place "garden"\nmap_edge "gate" "home" "garden"\n')
+            stream=home/"geometry-log"/"geometry-100"
+            stream.mkdir()
+            header=struct.pack("<4sIQ",b"SGAR",1,100)
+            (stream/"packets.index").write_bytes(header+struct.pack("<QQQ",100,16,100))
+            payload=(GEOMETRY_HEADER.pack(0x31444753,2,1,1,100,0,1,1,0)+bytes(72)
+                     +struct.pack("<QQQ",1,5<<32,64)+package.encode())
+            (stream/"packets.sgd").write_bytes(header+struct.pack("<Q",len(payload))+payload)
+            (take/"panorama.json").write_text(json.dumps(dict(ticket=71,width=2,height=1,room=1,
+                 eye=[1.,2.,3.],geometry_reference={"stream":"100","sequence":"100"})))
+            (take/"panorama.webp").write_bytes(b"recorded panorama")
+            (take/"decision.json").write_text(json.dumps(dict(ticket=71,request_room=0,request_portal=0)))
+            result=decode_result(RESULT.pack(71,0,0,1,1,71,2,2,1,3,1))
+            (take/"frames.rgba").write_bytes(bytes(16))
+            self.assertTrue(archived_route(take,map_identities(old_map))[0])
+            self.assertEqual(archived_route(take,map_identities(current)),(False,
+                 {"source_name":"Home","destination_name":"Garden","portal_name":"gate"}))
+            fixture=TransportFixture({},result)
+            fixture.recording_route=lambda ticket:archived_route(root/f"take-{ticket}",map_identities(current))
+            server=ThreadingHTTPServer(("127.0.0.1",0),handler_for(fixture,root,None))
+            thread=threading.Thread(target=server.serve_forever,daemon=True)
+            thread.start()
+            connection=http.client.HTTPConnection("127.0.0.1",server.server_port)
+            try:
+                connection.request("GET","/api/panorama/71")
+                reply=connection.getresponse()
+                self.assertEqual(reply.status,200)
+                self.assertEqual(reply.read(),b"recorded panorama")
+                connection.request("POST","/api/presented",body=json.dumps(dict(
+                    identity="web-test",recording=71,frame=None,direction=[0.,0.,1.])))
+                reply=connection.getresponse()
+                self.assertEqual(reply.status,409)
+                reply.read()
+                self.assertFalse(fixture.published)
+                connection.request("POST","/api/decisions",body=json.dumps(dict(ticket=72,room=1,portal=0,source_node=71)))
+                reply=connection.getresponse()
+                self.assertEqual(reply.status,409)
+                reply.read()
+                self.assertFalse(fixture.requests)
+            finally:
+                connection.close()
+                server.shutdown()
+                server.server_close()
+                thread.join()
+
     def test_native_order_detects_disconnected_reader_before_enqueue(self):
         sender=DataPort(dict(port=18770,bytes=200,slots=4,outgoing=False))
         reader,writer=socket.socketpair()
@@ -145,6 +203,9 @@ class RemoteTransportTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder)
             transport=GraphTransport(root/"house.canvas",root/"data-ports.json")
+            # The retained-map admission is exercised by its own native
+            # packet fixture; this test begins with a verified source node.
+            transport.recording_route=lambda ticket:(ticket==71,None)
             sender=DataPort(dict(port=18770,bytes=48,slots=4,outgoing=False))
             receiver=DataPort(dict(port=18771,bytes=4,slots=1,outgoing=True))
             sender.socket=receiver.socket=object()
