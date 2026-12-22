@@ -59,9 +59,10 @@ struct PhongRasterSettings {
     std::uint32_t samples{4};                              // multisampling of the live feeds (0: none)
     std::int32_t slime_material{-1};                       // the slime's Phong material (earth_wire_green's)
     bool preview_panorama{};                              // coarse spherical first pass, preserving the full HDR still lane
+    std::uint8_t record_environment{};                     // paired VCR exposure records carry the draw's heavens
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        if (!house::open_settings(w,house::magic("HPRR"),3)) return false;
+        if (!house::open_settings(w,house::magic("HPRR"),4)) return false;
         std::vector<std::uint8_t> base;
         // The Phong settings are their own record; its bytes lead, sized.
         struct Sink final : OutputArchive {
@@ -73,19 +74,21 @@ struct PhongRasterSettings {
             }
         } sink{base};
         if (!phong.serialize(sink)) return false;
-        w(base)(geometry)(shaders)(still_width)(still_height)(video_width)(video_height)(samples)(slime_material)(preview_panorama);
+        w(base)(geometry)(shaders)(still_width)(still_height)(video_width)(video_height)(samples)(slime_material)(preview_panorama)(record_environment);
         return w.ok;
     }
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
         std::uint32_t magic{},version{};
-        if (!r(magic)(version).ok || magic!=house::magic("HPRR") || version<2 || version>3) return false;
+        if (!r(magic)(version).ok || magic!=house::magic("HPRR") || version<2 || version>4) return false;
         std::vector<std::uint8_t> base;
         PhongRasterSettings s;
         r(base)(s.geometry)(s.shaders)(s.still_width)(s.still_height)(s.video_width)(s.video_height)(s.samples)(s.slime_material);
         if(version>=3)r(s.preview_panorama);
+        if(version>=4)r(s.record_environment);
         if (!r.ok || s.still_width < 1 || s.still_height < 1 || s.still_width > 8192 || s.still_height > 8192 ||
-            s.video_width < 1 || s.video_height < 1 || s.video_width > 8192 || s.video_height > 8192 || s.samples > 16) return false;
+            s.video_width < 1 || s.video_height < 1 || s.video_width > 8192 || s.video_height > 8192 || s.samples > 16 ||
+            s.record_environment>1) return false;
         struct Source final : InputArchive {
             const std::vector<std::uint8_t>& bytes;
             std::size_t at{};

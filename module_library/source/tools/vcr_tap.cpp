@@ -12,7 +12,7 @@ class VcrTap final : public ITool {
     std::optional<VcrOrder> control_;
     bool recorded_{}, finish_wait_frame_{};
     std::uint32_t record_sequence_{};
-    std::optional<RecordedCameraPose> camera_;
+    std::optional<RecordedExposure> camera_;
 public:
     const char* id_cstr() const noexcept override { return "vcr_tap"; }
     const char* name_cstr() const noexcept override { return "VCR DVI Tap"; }
@@ -34,8 +34,10 @@ public:
             case 0:return {ToolPortKind::Argument,0.f,.25f,"dvi in",8};
             case 1:return {ToolPortKind::Argument,0.f,.75f,"record control",sizeof(VcrOrder)};
             case 2:return {ToolPortKind::Return,1.f,.25f,"dvi out",8};
-            case 3:return {ToolPortKind::Return,1.f,.75f,"record stream",sizeof(VcrOrder)};
-            default:return {ToolPortKind::Argument,0.f,.85f,"recorded camera pose",sizeof(RecordedCameraPose)};
+            case 3:return {ToolPortKind::Return,1.f,.75f,"record stream",
+                std::uint32_t(settings_.paired_camera==2?sizeof(VcrExposureOrder):sizeof(VcrOrder))};
+            default:return {ToolPortKind::Argument,0.f,.85f,"recorded camera pose",
+                std::uint32_t(settings_.paired_camera==2?sizeof(RecordedExposure):sizeof(RecordedCameraPose))};
         }
     }
     void execute_stack(ToolStackContext& context) override {
@@ -43,6 +45,11 @@ public:
         if (!context.row_ports) return;
         const auto& p=*context.row_ports;
         std::size_t bytes{};
+        const auto publish_order=[&](const VcrOrder& order) {
+            if(settings_.paired_camera!=2)return p.publish(p.host,3,&order,sizeof(order))!=0;
+            const VcrExposureOrder exposure{order,order.operation==VcrOperation::frame && camera_?camera_->environment:RecordedSky{}};
+            return p.publish(p.host,3,&exposure,sizeof(exposure))!=0;
+        };
         const auto anchored_begin=[&] {
             return control_ && control_->operation==VcrOperation::begin && control_->camera.panoramic;
         };
@@ -58,7 +65,7 @@ public:
                 }
         }
         if (control_ && !finish_wait_frame_ && !anchored_begin()) {
-                if (!p.can_publish(p.host,3,1) || !p.publish(p.host,3,&*control_,sizeof(VcrOrder))) return;
+                if (!p.can_publish(p.host,3,1) || !publish_order(*control_)) return;
                 if (control_->operation==VcrOperation::begin && !ticket_) {
                     ticket_=control_->ticket;
                     record_sequence_=0;
@@ -78,18 +85,19 @@ public:
             recorded_=!ticket_;
         }
         if (settings_.paired_camera && !camera_) {
-            RecordedCameraPose pose{};
-            if (!p.consume(p.host,4,&pose,sizeof(pose),&bytes)) return;
-            if (bytes!=sizeof(pose) || !pose.frame_order) throw std::runtime_error("Invalid VCR camera pose");
-            camera_=pose;
+            RecordedExposure exposure{};
+            const auto expected=settings_.paired_camera==2?sizeof(exposure):sizeof(exposure.camera);
+            if (!p.consume(p.host,4,&exposure,expected,&bytes)) return;
+            if (bytes!=expected || !exposure.camera.frame_order) throw std::runtime_error("Invalid VCR camera pose");
+            camera_=exposure;
         }
         if (anchored_begin()) {
             if (!settings_.paired_camera) throw std::runtime_error("A camera-anchored VCR begin requires paired DVI");
             // The begin boundary belongs to the first paired frame from the
             // requested departure eye. Earlier frames continue down the live
             // DVI intact, before the VCR is armed. No armed frame is skipped.
-            if (camera_->panoramic && camera_->eye==control_->camera.eye) {
-                if (!p.can_publish(p.host,3,1) || !p.publish(p.host,3,&*control_,sizeof(VcrOrder))) return;
+            if (camera_->camera.panoramic && camera_->camera.eye==control_->camera.eye) {
+                if (!p.can_publish(p.host,3,1) || !publish_order(*control_)) return;
                 ticket_=control_->ticket;
                 record_sequence_=0;
                 recorded_=false;
@@ -100,8 +108,8 @@ public:
             if (!p.can_publish(p.host,3,1)) return;
             if (!copy_) copy_=pixel_frame_copy(frame_);
             if (!copy_) throw std::runtime_error("Cannot copy VCR DVI frame");
-            const VcrOrder order{ticket_,copy_,VcrOperation::frame,record_sequence_+1,camera_.value_or(RecordedCameraPose{})};
-            if (!p.publish(p.host,3,&order,sizeof(order))) return;
+            const VcrOrder order{ticket_,copy_,VcrOperation::frame,record_sequence_+1,camera_?camera_->camera:RecordedCameraPose{}};
+            if (!publish_order(order)) return;
             ++record_sequence_;
             nodus::video_profile::mark("vcr_input",frame_,copy_);
             copy_=0;
@@ -114,7 +122,7 @@ public:
             finish_wait_frame_=false;
             // Finish follows the final frame on the same FIFO.
             if (control_ && control_->operation==VcrOperation::finish && p.can_publish(p.host,3,1) &&
-                p.publish(p.host,3,&*control_,sizeof(VcrOrder))) {
+                publish_order(*control_)) {
                 if (ticket_==control_->ticket) ticket_=0;
                 control_.reset();
             }

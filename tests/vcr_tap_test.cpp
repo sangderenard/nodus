@@ -108,4 +108,30 @@ int main() {
     single.run(*sink);
     assert(single.take<VcrOrder>(3).operation==VcrOperation::finish);
     sink->shutdown();
+
+    auto sourced=std::unique_ptr<ITool>(make_vcr_tap());
+    MemoryOutputArchive exposure_settings;
+    assert(VcrTapSettings{2}.serialize(exposure_settings));
+    MemoryInputArchive exposure_input(exposure_settings.bytes);
+    assert(sourced->deserialize(exposure_input));
+    house_test::Ports source;
+    source.available[3]=true;
+    source.access.connected=[](void*,int pin)->int32_t{return pin!=2;};
+    RecordedSky provenance{};
+    provenance.sky.days=9851.25;
+    provenance.sky.revision=3.;
+    provenance.sky.cloud_cover=.4;
+    provenance.sky_texture_revision=7.;
+    provenance.cloud_texture_revision=9.;
+    source.send(1,VcrOrder{43,0,VcrOperation::begin});
+    source.send(0,frame(17));
+    source.send(4,RecordedExposure{RecordedCameraPose{15,{4.,5.,6.},{1.,0.,0.},1,0},provenance});
+    source.run(*sourced);
+    assert(source.take<VcrExposureOrder>(3).order.operation==VcrOperation::begin);
+    const auto exposure=source.take<VcrExposureOrder>(3);
+    assert(exposure.order.camera.frame_order==15 && exposure.order.sequence==1 && exposure.environment.sky.days==9851.25);
+    assert(exposure.environment.sky.cloud_cover==.4 && exposure.environment.cloud_texture_revision==9.);
+    assert(nodus_tensor_read(exposure.order.pixels,0,&pixel,1)==1 && pixel==17);
+    nodus_tensor_destroy(exposure.order.pixels);
+    sourced->shutdown();
 }

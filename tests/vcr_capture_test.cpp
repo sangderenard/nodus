@@ -18,15 +18,23 @@ int main(int argc,char** argv) {
         ("nodus-vcr-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     auto vcr=std::unique_ptr<ITool>(make_vcr_capture());
     MemoryOutputArchive saved;
-    const std::string ffmpeg=argc>1?argv[1]:"";
+    const bool environment=argc>1 && std::string_view(argv[argc-1])=="environment";
+    const std::string ffmpeg=argc>1 && std::string_view(argv[1])!="environment"?argv[1]:"";
     const bool tiny=ffmpeg.empty() || argc>2;
     const std::uint64_t width=tiny?3:32, height=tiny?2:16;
-    assert((VcrSettings{root.generic_string(),ffmpeg}.serialize(saved)));
+    assert((VcrSettings{root.generic_string(),ffmpeg,std::uint8_t(environment)}.serialize(saved)));
     MemoryInputArchive input(saved.bytes);
     assert(vcr->deserialize(input));
     house_test::Ports pins;
     pins.available[1]=false;
-    pins.send(0,VcrOrder{25,0,VcrOperation::begin});
+    const auto send=[&](VcrOrder order,RecordedSky sky={}) {
+        if(environment)pins.send(0,VcrExposureOrder{order,sky});
+        else pins.send(0,order);
+    };
+    send(VcrOrder{25,0,VcrOperation::begin});
+    RecordedSky sky{};
+    sky.sky.days=9849.5;sky.sky.revision=3.;sky.sky.cloud_cover=.4;
+    sky.sky_texture_revision=5.;sky.cloud_texture_revision=6.;
     pins.run(*vcr);
     std::vector<std::uint8_t> expected;
     for (std::uint8_t n=1;n<=3;++n) {
@@ -36,10 +44,11 @@ int main(int argc,char** argv) {
         for (std::size_t i=0;i<frame.size();++i) frame[i]=static_cast<std::uint8_t>(i+n);
         assert(tensor && nodus_tensor_write(tensor,0,frame.data(),frame.size())==frame.size());
         expected.insert(expected.end(),frame.begin(),frame.end());
-        const auto pose=ffmpeg.empty()?RecordedCameraPose{}:RecordedCameraPose{n,{double(n),2.,3.},{0.,0.,1.},1,0};
-        pins.send(0,VcrOrder{25,tensor,VcrOperation::frame,n,pose});
+        const auto pose=ffmpeg.empty() && !environment?RecordedCameraPose{}:RecordedCameraPose{n,{double(n),2.,3.},{0.,0.,1.},1,0};
+        if(n==3)sky.sky.days=9850.5;
+        send(VcrOrder{25,tensor,VcrOperation::frame,n,pose},sky);
     }
-    pins.send(0,VcrOrder{25,0,VcrOperation::finish});
+    send(VcrOrder{25,0,VcrOperation::finish});
     pins.run(*vcr);
     assert(pins.inputs[0].size()==5 && pins.outputs[1].empty());
     pins.available[1]=true;
@@ -63,7 +72,7 @@ int main(int argc,char** argv) {
     for (std::uint64_t ordinal=0;ordinal<3;++ordinal) {
         RecordedCameraFrame record{};
         assert(index.read(reinterpret_cast<char*>(&record),sizeof(record)) && record.ordinal==ordinal);
-        assert(record.camera.frame_order==(ffmpeg.empty()?0:ordinal+1));
+        assert(record.camera.frame_order==(ffmpeg.empty() && !environment?0:ordinal+1));
     }
     assert(index.peek()==std::char_traits<char>::eof());
     index.close();
@@ -71,6 +80,14 @@ int main(int argc,char** argv) {
         std::ifstream recorded(root/"take-25"/"frames.rgba",std::ios::binary);
         const std::vector<std::uint8_t> actual((std::istreambuf_iterator<char>(recorded)),{});
         assert(actual==expected);
+        if(environment) {
+            std::ifstream camera(root/"take-25"/"camera.jsonl");
+            std::string line;
+            assert(std::getline(camera,line) && line.find("\"days\":9849.5")!=std::string::npos);
+            assert(std::getline(camera,line) && line.find("\"environment\"")==std::string::npos);
+            assert(std::getline(camera,line) && line.find("\"days\":9850.5")!=std::string::npos);
+            assert(!std::getline(camera,line));
+        }
     } else {
         std::ifstream camera(root/"take-25"/"camera.jsonl");
         std::string line;
@@ -78,6 +95,11 @@ int main(int argc,char** argv) {
             assert(std::getline(camera,line));
             assert(line.find("\"frame\":"+std::to_string(n))!=std::string::npos);
             assert(line.find("\"order\":"+std::to_string(n+1))!=std::string::npos);
+            if(environment) {
+                if(n==0)assert(line.find("\"days\":9849.5")!=std::string::npos);
+                if(n==1)assert(line.find("\"environment\"")==std::string::npos);
+                if(n==2)assert(line.find("\"days\":9850.5")!=std::string::npos);
+            }
         }
         assert(!std::getline(camera,line));
         assert(!std::filesystem::exists(root/"take-25"/"frames.rgba"));
@@ -99,7 +121,9 @@ int main(int argc,char** argv) {
         const auto image=nodus_tensor_create(NODUS_DTYPE_U8,3,shape);
         std::vector<std::uint8_t> pixels(32,101);
         assert(image && nodus_tensor_write(image,0,pixels.data(),pixels.size())==pixels.size());
-        pins.send(2,PanoramaFrame{PanoramaRequest{25,{1.,2.,3.},9,4,2},image,7});
+        const PanoramaFrame panorama_frame{PanoramaRequest{25,{1.,2.,3.},9,4,2},image,7};
+        if(environment)pins.send(2,PanoramaExposureFrame{panorama_frame,sky});
+        else pins.send(2,panorama_frame);
         for(int i=0;i<5000 && pins.outputs[3].empty();++i) {
             pins.run(*vcr);
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -108,6 +132,11 @@ int main(int argc,char** argv) {
         assert(panorama.ticket==25 && panorama.status==1);
         assert(std::filesystem::file_size(root/"take-25"/"panorama.webp")>0);
         assert(std::filesystem::file_size(root/"take-25"/"panorama.json")>0);
+        if(environment) {
+            std::ifstream metadata(root/"take-25"/"panorama.json");
+            std::string line;
+            assert(std::getline(metadata,line) && line.find("\"days\":9850.5")!=std::string::npos);
+        }
         std::ifstream pose_file(root/"take-25"/"panorama.pose",std::ios::binary);
         RecordedPanoramaPose pose{};
         const std::array<double,3> eye{1.,2.,3.};

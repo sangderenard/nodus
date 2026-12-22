@@ -3504,11 +3504,13 @@ public:
             return {ToolPortKind::Argument,0.f,.42f+.033f*float(i-13),poses[i-36],8};
         }
         if (i == navigation::raster_signs) return {ToolPortKind::Argument,0.f,.97f,"door signs",sizeof(navigation::Signs)};
-        if (i == navigation::raster_signs+1) return {ToolPortKind::Return,1.f,.98f,"panorama image",sizeof(PanoramaFrame)};
+        if (i == navigation::raster_signs+1) return {ToolPortKind::Return,1.f,.98f,"panorama image",
+            std::uint32_t(s_.record_environment?sizeof(PanoramaExposureFrame):sizeof(PanoramaFrame))};
         if (i == raster_data_geometry_pin) return {ToolPortKind::Return,1.f,.96f,"geometry feed",8};
         if (i == raster_data_bake_camera_pin) return {ToolPortKind::Return,1.f,.97f,"bake camera feed",sizeof(RecordedCameraPose)};
         if (i == raster_bake_video_pin) return {ToolPortKind::Return,1.f,.94f,"bake video",8};
-        if (i == raster_recorded_pose_pin) return {ToolPortKind::Return,1.f,.95f,"recorded camera pose",sizeof(RecordedCameraPose)};
+        if (i == raster_recorded_pose_pin) return {ToolPortKind::Return,1.f,.95f,"recorded camera pose",
+            std::uint32_t(s_.record_environment?sizeof(RecordedExposure):sizeof(RecordedCameraPose))};
         if (i == raster_sent_pin) return {ToolPortKind::Return,1.f,.99f,"camera sent",sizeof(CameraFrames)};
         if (i == 40) return {ToolPortKind::Argument,0.f,.42f+.033f*float(i-13),"instance materials",8};
         return {};
@@ -3760,6 +3762,9 @@ private:
         }
         picture.dirty = true;
     }
+    RecordedSky recorded_environment() const {
+        return {sky_.value_or(SkyState{}),sky_texture_?sky_texture_->revision:0.,clouds_?clouds_->revision:0.};
+    }
     // What the ports brought, put on the Studio (before each draw): the heavens, the panel, the lighting, the camera's status,
     // the screens' pictures, the lamps, the throws, the mesh updates and the curtains.
     void apply_inputs(Studio& studio) {
@@ -3967,8 +3972,10 @@ private:
         const auto* port = context.row_ports;
         const bool camera_pose=paired && (feed==phong_bake_feed || (feed==0 && port && port->connected && !port->connected(port->host,raster_bake_video_pin))) && port && port->connected && port->connected(port->host,raster_recorded_pose_pin);
         if (camera_pose && !pending_pose_sent_) {
+            const RecordedExposure exposure{pending_camera_pose_,pending_environment_};
+            const auto bytes=s_.record_environment?sizeof(exposure):sizeof(pending_camera_pose_);
             if (!port->can_publish(port->host,raster_recorded_pose_pin,1) ||
-                !port->publish(port->host,raster_recorded_pose_pin,&pending_camera_pose_,sizeof(pending_camera_pose_))) return false;
+                !port->publish(port->host,raster_recorded_pose_pin,&exposure,bytes)) return false;
             pending_pose_sent_=true;
         }
         // This is the camera baked into a recorded frame, not a presented
@@ -4152,6 +4159,7 @@ private:
                 const int travel_width=2*travel_height;
                 captured=capture_panorama(raster_,draw->eye,travel_width,travel_height,draw->ev,s_.preview_panorama);
                 pending_camera_pose_={frame_order,draw->eye,unit(draw->direction),1,0};
+                pending_environment_=recorded_environment();
                 Target descriptor{};
                 descriptor.width=travel_width;
                 descriptor.height=travel_height;
@@ -4272,7 +4280,8 @@ private:
         } catch (const std::exception& error) {
             std::fprintf(stderr,"[phong_raster] panorama %llu: %s\n",static_cast<unsigned long long>(result.request.ticket),error.what());
         }
-        if (ports->publish(ports->host,output,&result,sizeof(result))) return true;
+        const PanoramaExposureFrame exposure{result,recorded_environment()};
+        if (ports->publish(ports->host,output,&exposure,s_.record_environment?sizeof(exposure):sizeof(result))) return true;
         if (result.pixels) nodus_tensor_destroy(result.pixels);
         return false;
     }
@@ -4418,6 +4427,7 @@ private:
     std::uint64_t geometry_sequence_{},geometry_mesh_order_{},bake_camera_sent_{};
     bool geometry_reset_=true;
     RecordedCameraPose pending_camera_pose_{};
+    RecordedSky pending_environment_{};
     bool pending_pose_sent_{};
     std::set<std::string> said_;                 // the reasons already said (say_once)
 };

@@ -1,23 +1,28 @@
 #pragma once
 #include "row_settings.h"
 #include "pather_signals.h"
+#include "heavens_ephemeris.h"
 
 namespace studio::machines {
 struct VcrSettings {
     std::string directory;
     std::string ffmpeg;
+    std::uint8_t record_environment{};
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        return house::open_settings(w,house::magic("HVCR"),ffmpeg.empty()?1:2) &&
-            w(directory).ok && (ffmpeg.empty() || w(ffmpeg).ok);
+        const auto version=record_environment?3u:ffmpeg.empty()?1u:2u;
+        return house::open_settings(w,house::magic("HVCR"),version) && w(directory).ok &&
+            (version==1 || w(ffmpeg).ok) && (version<3 || w(record_environment).ok);
     }
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
         std::uint32_t tag{}, version{};
-        if (!r(tag)(version).ok || tag!=house::magic("HVCR") || (version!=1 && version!=2)) return false;
+        if (!r(tag)(version).ok || tag!=house::magic("HVCR") || version<1 || version>3) return false;
         if (!r(directory).ok || directory.empty()) return false;
         ffmpeg.clear();
-        return version==1 || (r(ffmpeg).ok && !ffmpeg.empty());
+        record_environment=0;
+        return (version==1 || (r(ffmpeg).ok && (version>=3 || !ffmpeg.empty()))) &&
+            (version<3 || (r(record_environment).ok && record_environment<=1));
     }
 };
 
@@ -31,7 +36,7 @@ struct VcrTapSettings {
     }
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
-        return house::open_settings(r,house::magic("HVTP"),1) && r(paired_camera).ok && paired_camera<=1;
+        return house::open_settings(r,house::magic("HVTP"),1) && r(paired_camera).ok && paired_camera<=2;
     }
 };
 
@@ -43,6 +48,15 @@ struct RecordedCameraPose {
     std::array<double,3> eye{}, direction{};
     std::uint32_t panoramic{}, reserved{};
 };
+// The original camera and native playback index remain fixed-size. On a
+// configured recording path their paired DVI record also identifies the
+// environment actually held by the raster during this draw.
+struct RecordedSky {
+    SkyState sky{};
+    double sky_texture_revision{}, cloud_texture_revision{};
+};
+static_assert(sizeof(RecordedSky)==29*sizeof(double));
+struct RecordedExposure { RecordedCameraPose camera{}; RecordedSky environment{}; };
 // A fixed-size trusted index, with one slot per encoded frame (including an absent pose).
 // Only the completed `camera.frames` file may be read by the playback row.
 struct RecordedCameraHeader {
@@ -63,6 +77,7 @@ struct VcrOrder {
     std::uint32_t sequence{}; // recording-frame ordinal, 1-based; zero for legacy streams
     RecordedCameraPose camera{};
 };
+struct VcrExposureOrder { VcrOrder order{}; RecordedSky environment{}; };
 struct VcrReceipt {
     std::uint64_t ticket{}, frames{};
     std::uint32_t width{}, height{};
@@ -82,6 +97,7 @@ struct PanoramaFrame {
     std::uint64_t pixels{};
     std::uint64_t render_generation{};
 };
+struct PanoramaExposureFrame { PanoramaFrame frame{}; RecordedSky environment{}; };
 struct RecordedPanoramaPose {
     std::uint32_t magic{house::magic("VCPP")}, version{1};
     PanoramaRequest request{};

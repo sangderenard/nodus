@@ -3,8 +3,11 @@
 #include "common/tensors/abstraction/tensor_abi.h"
 #include "exec_row.h"
 #include <filesystem>
+#include <algorithm>
+#include <cstring>
 #include <fstream>
 #include <iomanip>
+#include <cmath>
 #include <optional>
 
 namespace studio::machines {
@@ -19,9 +22,12 @@ class VcrCapture final : public ITool {
     bool failed_{};
     nodus::exec::Child encoder_;
     std::optional<VcrOrder> pending_frame_;
+    RecordedSky pending_environment_{};
+    std::optional<RecordedSky> last_recorded_environment_;
     std::vector<std::string> pending_bytes_;
     bool compressed_active_{}, finishing_{}, playback_encoding_{};
     std::optional<PanoramaFrame> panorama_;
+    RecordedSky panorama_environment_{};
     std::optional<PanoramaReceipt> panorama_receipt_;
     bool panorama_sent_{};
 public:
@@ -40,9 +46,11 @@ public:
     }
     int32_t row_port_count() const override { return 4; }
     ToolRowPort row_port(int32_t pin) const override {
-        if (!pin) return {ToolPortKind::Argument,0.f,.5f,"record stream",sizeof(VcrOrder)};
+        if (!pin) return {ToolPortKind::Argument,0.f,.5f,"record stream",
+            std::uint32_t(settings_.record_environment?sizeof(VcrExposureOrder):sizeof(VcrOrder))};
         if (pin==1) return {ToolPortKind::Return,1.f,.5f,"record receipt",sizeof(VcrReceipt)};
-        if (pin==2) return {ToolPortKind::Argument,0.f,.8f,"panorama image",sizeof(PanoramaFrame)};
+        if (pin==2) return {ToolPortKind::Argument,0.f,.8f,"panorama image",
+            std::uint32_t(settings_.record_environment?sizeof(PanoramaExposureFrame):sizeof(PanoramaFrame))};
         return {ToolPortKind::Return,1.f,.8f,"panorama receipt",sizeof(PanoramaReceipt)};
     }
     void execute_stack(ToolStackContext& context) override {
@@ -59,11 +67,13 @@ public:
         }
         if (panorama_) { advance_panorama(); return; }
         if (!compressed_active_ && !output_.is_open() && p.can_publish(p.host,3,1)) {
-            PanoramaFrame image{};
+            PanoramaExposureFrame image{};
             std::size_t bytes{};
-            if (p.consume(p.host,2,&image,sizeof(image),&bytes)) {
-                if (bytes!=sizeof(image)) throw std::runtime_error("Invalid panorama image packet");
-                start_panorama(image);
+            const auto expected=settings_.record_environment?sizeof(image):sizeof(image.frame);
+            if (p.consume(p.host,2,&image,expected,&bytes)) {
+                if (bytes!=expected) throw std::runtime_error("Invalid panorama image packet");
+                panorama_environment_=image.environment;
+                start_panorama(image.frame);
                 return;
             }
         }
@@ -75,14 +85,13 @@ public:
             if (receipt_ && p.publish(p.host,1,&*receipt_,sizeof(VcrReceipt))) receipt_.reset();
             return;
         }
-        VcrOrder order{};
-        size_t bytes{};
-        if (!p.consume(p.host,0,&order,sizeof(order),&bytes)) return;
-        if (bytes!=sizeof(order)) throw std::runtime_error("Invalid VCR order");
+        VcrExposureOrder exposure{};
+        if(!take_order(p,exposure))return;
+        const auto& order=exposure.order;
         switch (order.operation) {
             case VcrOperation::begin: begin(order.ticket); break;
             case VcrOperation::frame:
-                append(order);
+                append(order,exposure.environment);
                 receipt_=state_;
                 receipt_->ticket=order.ticket;
                 receipt_->operation=VcrOperation::frame;
@@ -94,7 +103,15 @@ public:
         if (receipt_ && p.publish(p.host,1,&*receipt_,sizeof(VcrReceipt))) receipt_.reset();
     }
 private:
+    bool take_order(const ToolRowPortAccess& p,VcrExposureOrder& exposure) const {
+        std::size_t bytes{};
+        const auto expected=settings_.record_environment?sizeof(exposure):sizeof(exposure.order);
+        if(!p.consume(p.host,0,&exposure,expected,&bytes))return false;
+        if(bytes!=expected)throw std::runtime_error("Invalid VCR order");
+        return true;
+    }
     bool begin_camera_index(std::uint64_t ticket) {
+        last_recorded_environment_.reset();
         camera_frames_.clear();
         camera_frames_.open(take_/"camera.frames.part",std::ios::binary);
         const RecordedCameraHeader header{house::magic("VCPF"),1,ticket};
@@ -104,7 +121,22 @@ private:
         return false;
     }
 
-    void record_camera(const RecordedCameraPose& camera) {
+    static void write_environment(std::ostream& file,const RecordedSky& reading) {
+        std::array<double,27> values{};
+        std::memcpy(values.data(),&reading.sky,sizeof(reading.sky));
+        file<<",\"environment\":";
+        if(!(reading.sky.revision>0.) || !std::ranges::all_of(values,[](double x){return std::isfinite(x);}) ||
+           !std::isfinite(reading.sky_texture_revision) || !std::isfinite(reading.cloud_texture_revision)) {
+            file<<"null";
+            return;
+        }
+        file<<"{\"days\":"<<reading.sky.days<<",\"cloud_cover\":"<<reading.sky.cloud_cover
+            <<",\"rain_mm_h\":"<<reading.sky.rain_mm_h<<",\"sky_texture_revision\":"<<reading.sky_texture_revision
+            <<",\"cloud_texture_revision\":"<<reading.cloud_texture_revision<<",\"sky_state\":[";
+        for(std::size_t i=0;i<values.size();++i)file<<(i?",":"")<<values[i];
+        file<<"]}";
+    }
+    void record_camera(const RecordedCameraPose& camera,const RecordedSky& environment) {
         const RecordedCameraFrame record{state_.frames-1,camera};
         camera_frames_.write(reinterpret_cast<const char*>(&record),sizeof(record));
         failed_ |= !camera_frames_;
@@ -112,7 +144,13 @@ private:
         if (!camera_output_.is_open()) camera_output_.open(take_/"camera.jsonl.part",std::ios::binary);
         camera_output_<<std::setprecision(17)<<"{\"frame\":"<<record.ordinal<<",\"order\":"<<camera.frame_order
             <<",\"panoramic\":"<<(camera.panoramic?"true":"false")<<",\"eye\":["<<camera.eye[0]<<','<<camera.eye[1]<<','<<camera.eye[2]
-            <<"],\"direction\":["<<camera.direction[0]<<','<<camera.direction[1]<<','<<camera.direction[2]<<"]}\n";
+            <<"],\"direction\":["<<camera.direction[0]<<','<<camera.direction[1]<<','<<camera.direction[2]<<']';
+        if(settings_.record_environment && (!last_recorded_environment_ ||
+           std::memcmp(&*last_recorded_environment_,&environment,sizeof(environment)))) {
+            write_environment(camera_output_,environment);
+            last_recorded_environment_=environment;
+        }
+        camera_output_<<"}\n";
         failed_ |= !camera_output_;
     }
 
@@ -189,7 +227,9 @@ private:
             file<<std::setprecision(17)<<"{\"ticket\":"<<request.ticket<<",\"room\":"<<request.room
                 <<",\"eye\":["<<request.eye[0]<<","<<request.eye[1]<<","<<request.eye[2]<<"]"
                 <<",\"render_generation\":"<<panorama_->render_generation<<",\"width\":"<<request.width
-                <<",\"height\":"<<request.height<<"}\n";
+                <<",\"height\":"<<request.height;
+            if(settings_.record_environment)write_environment(file,panorama_environment_);
+            file<<"}\n";
             file.close();
             if (file) std::filesystem::rename(partial,take_/"panorama.json",error);
             success=bool(file) && !error;
@@ -263,7 +303,7 @@ private:
             // the next one until the child makes room for its bytes.
             if (!encoder_.try_send_many(pending_bytes_,pending_bytes_.front().size())) return;
             ++state_.frames;
-            record_camera(pending_frame_->camera);
+            record_camera(pending_frame_->camera,pending_environment_);
             nodus::video_profile::mark("vcr_written",pending_frame_->pixels,state_.frames);
         } else failed_=true;
         receipt_=state_;
@@ -274,12 +314,13 @@ private:
         pending_bytes_.clear();
     }
 
-    void prepare_encoded_frame(const VcrOrder& order) {
+    void prepare_encoded_frame(const VcrOrder& order,const RecordedSky& environment) {
         struct Owner {
             std::uint64_t handle;
             ~Owner() { if(handle) nodus_tensor_destroy(handle); }
         } pixels{order.pixels};
         pending_frame_=order;
+        pending_environment_=environment;
         NodusTensorDesc desc{};
         if (!compressed_active_ || order.ticket!=state_.ticket || failed_ ||
             (order.sequence && order.sequence!=state_.frames+1) || !pixels.handle ||
@@ -326,10 +367,9 @@ private:
     void execute_compressed(const ToolRowPortAccess& p) {
         if (finishing_) { complete_encoded(); return; }
         if (pending_frame_) { accept_encoded_frame(); return; }
-        VcrOrder order{};
-        size_t bytes{};
-        if (!p.consume(p.host,0,&order,sizeof(order),&bytes)) return;
-        if (bytes!=sizeof(order)) throw std::runtime_error("Invalid VCR order");
+        VcrExposureOrder exposure{};
+        if(!take_order(p,exposure))return;
+        const auto& order=exposure.order;
         switch (order.operation) {
             case VcrOperation::begin: {
                 if (!order.ticket || compressed_active_) {
@@ -347,7 +387,7 @@ private:
                 receipt_=state_;
                 return;
             }
-            case VcrOperation::frame: prepare_encoded_frame(order); return;
+            case VcrOperation::frame: prepare_encoded_frame(order,exposure.environment); return;
             case VcrOperation::finish:
                 if (!compressed_active_ || order.ticket!=state_.ticket) {
                     receipt_=VcrReceipt{order.ticket,0,0,0,VcrOperation::finish,0};
@@ -380,7 +420,7 @@ private:
         state_={ticket,0,0,0,VcrOperation::begin,failed_?0u:1u};
         receipt_=state_;
     }
-    void append(const VcrOrder& order) {
+    void append(const VcrOrder& order,const RecordedSky& environment) {
         struct Owner {
             std::uint64_t handle;
             ~Owner() { if(handle) nodus_tensor_destroy(handle); }
@@ -414,7 +454,7 @@ private:
         failed_=!output_;
         if (!failed_) {
             ++state_.frames;
-            record_camera(order.camera);
+            record_camera(order.camera,environment);
             nodus::video_profile::mark("vcr_written",order.pixels,state_.frames);
         }
     }
