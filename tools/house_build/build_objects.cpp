@@ -238,6 +238,20 @@ void lay_house_map(HouseBuild& h) {
     } else port_in(seat.canvas, "map_order", seat.table, row, studio::machines::map_console::pins,
             packets(static_cast<std::int32_t>(sizeof(studio::machines::MapOrder)), 256));
     port_out(seat.canvas, "map_state", seat.table, row, studio::machines::map_console::pins + 1, tensors(2, 2));
+    // The walker is laid earlier. Connect its independent actors when the
+    // receiving map register actually has its row and ports.
+    if (std::ranges::any_of(occupants,[](const Occupant& occupant) {
+            return !occupant.local && occupant.identity!="Resident";
+        })) {
+        std::string walker,circuit,board,chip;
+        auto boards=h.lines_of("map_walk_board");
+        auto map=h.lines_of("map_machine");
+        if(boards.size()!=1 || !(boards.front()>>std::quoted(walker)) ||
+           map.size()!=1 || !(map.front()>>std::quoted(circuit)>>std::quoted(board)>>std::quoted(chip)))
+            throw std::runtime_error("Invalid actor map machine");
+        h.cable("@"+walker+".walk_collide:actor moves > @"+circuit+"/"+chip+".house_map:actor moves",
+                "bytes "+std::to_string(sizeof(studio::machines::MapOrder))+" slots 64 empty skip");
+    }
     if (h.pather_installed() && h.has("map_video_lab_vcr")) {
         std::string walker;
         auto boards=h.lines_of("map_walk_board");

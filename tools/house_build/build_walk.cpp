@@ -483,14 +483,6 @@ void lay_walker(HouseBuild& h) {
     if (!nodus_headless_set_port_empty(canvas,t,port(row,4),nodus::kPortEmptyAny))
         throw std::runtime_error("Cannot set walk order readiness");
     if (settings.controller) boundary_out(canvas, "walk_ai_receipt", t, port(row, Tool::ai_receipt_pin), fifo(sizeof(Tool::Receipt), 4, 4));
-    if(!settings.actors.empty()) {
-        std::string circuit,board_name,chip;
-        auto maps=h.lines_of("map_machine");
-        if(maps.size()!=1 || !(maps.front()>>std::quoted(circuit)>>std::quoted(board_name)>>std::quoted(chip)))
-            throw std::runtime_error("Invalid actor map machine");
-        h.cable("@"+walk_board+".walk_collide:actor moves > @"+circuit+"/"+chip+".house_map:actor moves",
-                "bytes "+std::to_string(sizeof(studio::machines::MapOrder))+" slots 64 empty skip");
-    }
     boundary_out(canvas, "walk_state", t, port(row, Tool::state_pin), tensor_fifo(2, 2));
     boundary_in(canvas, "walk_edit", t, port(row, Tool::edit_pin), fifo(sizeof(Tool::Edit), 256));
     boundary_out(canvas, "walk_player", t, port(row, Tool::player_pin), fifo(sizeof(Tool::PlayerCommand), 256));
