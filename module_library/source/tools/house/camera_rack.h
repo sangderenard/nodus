@@ -44,6 +44,8 @@ struct CameraPlan {
     bool from_filter{};
     bool sampled{};
     std::optional<CameraOptics> optics;
+    double player_focal_mm{};
+    int player_projection{};
 };
 struct CameraStill {
     RackVec eye{}, direction{};

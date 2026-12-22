@@ -1,5 +1,7 @@
 // The camera rack's boards. Machine code: compiled with STUDIO_MACHINE_ROW.
 #include "camera_rack.h"
+#include "panorama_projection.h"
+#include "machine_signals.h"
 #include "row_settings.h"
 #include "pose_change.h"
 #include "nodus_shell_contract.h"
@@ -360,6 +362,7 @@ const char* board_pin_name(int kind, int32_t pin) {
         case 24: return "inventory_poses";
         case 25: return "bake walker";
         case 26: return "phong_bake";
+        case 27: return "player lens";
         default: return nullptr;
         }
     case 3: switch (pin) {
@@ -558,7 +561,7 @@ class Camera final : public Board {
 public:
     // Settings: its CameraRackSetup (instance count, group members and defaults, optics shape and profiles, head
     // placements, the sampled-visibility and Phong flags).
-    Camera() : Board(2,27) { apply(); }
+    Camera() : Board(2,28) { apply(); }
 private:
     house::Writer& save(house::Writer& w) const override {
         return s_.write(w);
@@ -632,6 +635,10 @@ private:
     };
 
     FeedPlan& primary() { return feeds_[buffered_?1:0]; }
+    static bool wants_surround(const CameraPlan& plan) {
+        return plan.player_focal_mm>0. && !panorama::perspective_field(static_cast<panorama::Projection>(plan.player_projection),
+                                                                      plan.player_focal_mm,plan.aspect);
+    }
     void invalidate_plans() {
         for (auto& feed : feeds_) feed=FeedPlan{};
         inflight_.reset();
@@ -650,10 +657,10 @@ private:
     static constexpr std::size_t shot_orders = 4;
 
     bool is_input(int32_t pin) const override {
-        return pin == 1 || pin == 2 || pin == 4 || pin == 7 || pin == 8 || pin == 10 || pin == 11 || pin == 13 || pin == 24 || pin == 25;
+        return pin == 1 || pin == 2 || pin == 4 || pin == 7 || pin == 8 || pin == 10 || pin == 11 || pin == 13 || pin == 24 || pin == 25 || pin==27;
     }
     int32_t pin_bytes(int32_t pin) const override {
-        return pin == 10 ? int32_t(sizeof(NodusShellDisplayInfo)) : pin == 18 ? int32_t(sizeof(FrameOrder)) : 8;
+        return pin == 10 ? int32_t(sizeof(NodusShellDisplayInfo)) : pin == 18 ? int32_t(sizeof(FrameOrder)) : pin==27?int32_t(sizeof(signals::LensAdjustment)):8;
     }
     // Pin 19 stays the fault pin; 20, 21 and 22 are the filtered answers for the Phong raster row.
     int32_t fault_pin() const override { return 19; }
@@ -829,9 +836,16 @@ private:
         auto& state=feeds_[std::size_t(feed+1)];
         auto& plan=state.plan;
         state.active=true;
-        const auto o = still ? still->optics : optics();
+        auto o = still ? still->optics : optics();
         if (still) fov = still->fov;
         if (o) fov = o->field(aspect);
+        const bool player_lens=player_lens_enabled_ && (feed==0||feed==-1);
+        const auto projection=static_cast<panorama::Projection>(player_projection_);
+        const auto field=player_lens?panorama::perspective_field(projection,player_focal_mm_,aspect):std::optional<double>{};
+        if(player_lens) {
+            fov=field.value_or(175.);
+            o.reset();
+        }
         // Until the selected head's pose arrives, the view stays on the walker's eye.
         const bool mounted = !still && selected_.has_value() && head_pose_.size() == 7;
         // Always put the actual player's pose on the geometry/importance wire. A studio feed uses the existing
@@ -841,7 +855,8 @@ private:
         if (mounted) view.insert(view.end(),head_pose_.begin(),head_pose_.begin()+6);
         else if (feed==1 && still) view.insert(view.end(),{still->eye[0],still->eye[1],still->eye[2],
                                                           still->direction[0],still->direction[1],still->direction[2]});
-        const bool sampled = s_.sampled_visibility && guidance_ && !poses.empty() && width>0 && height>0;
+        const bool sampled = s_.sampled_visibility && guidance_ && !poses.empty() && width>0 && height>0 &&
+                             (!player_lens||projection==panorama::Projection::rectilinear);
         if (sampled) view.insert(view.end(),{double(width),double(height)});
         const bool changed=state.view!=view || (feed!=1 && state.pose!=pose) ||
                            state.pose_revision!=walker_pose_revision_;
@@ -851,6 +866,8 @@ private:
         state.sampled=sampled;
         state.pose_revision=walker_pose_revision_;
         plan.optics=o;
+        plan.player_focal_mm=player_lens?player_focal_mm_:0.;
+        plan.player_projection=player_lens?player_projection_:0;
         for (const auto& [name,value] : {std::pair{"fov",fov},{"aspect",aspect},{"exposure",exposure}})
             if (auto* field = own_field<double>(object,name,1)) *field = value;
         plan.eye = mounted ? Vec{head_pose_[0],head_pose_[1],head_pose_[2]} : still ? still->eye : walk_eye;
@@ -859,8 +876,9 @@ private:
         plan.aspect = aspect;
         plan.exposure = exposure;
         plan.high_detail = detail_ != 0;
-        if (!guidance_ || !guidance_connected()) {
+        if (!guidance_ || !guidance_connected() || (player_lens&&!field)) {
             plan.from_filter = false;
+            if(player_lens&&!field)state.dirty=false; // a surround has no single forward frustum to request
             plan.sampled = false;
             plan.scene_occluded = 0;
             plan.visible = group_mask_;
@@ -915,13 +933,22 @@ private:
 
     void step(const ToolRowPortAccess& p, const ToolTableObject* object) override {
         for (std::vector<double> o; receive(p,13,o);) order(o);
+        std::size_t lens_bytes{};
+        for(signals::LensAdjustment lens{};p.consume(p.host,27,&lens,sizeof(lens),&lens_bytes);) {
+            if(lens_bytes!=sizeof(lens)||!std::isfinite(lens.focal_steps)||!std::isfinite(lens.projection_steps))continue;
+            player_lens_enabled_=true;
+            player_focal_mm_=std::clamp(player_focal_mm_+lens.focal_steps,panorama::player_focal_min_mm,panorama::player_focal_max_mm);
+            player_projection_=((player_projection_+int(std::fmod(lens.projection_steps,5.)))%5+5)%5;
+            invalidate_plans();live_view_pending_=true;
+        }
         // The window the camera serves: the shell's display info (nodus_shell_contract.h).
         NodusShellDisplayInfo shown{};
         std::size_t used{};
         while (p.consume(p.host,10,&shown,sizeof(shown),&used))
-            if (used == sizeof(shown) && shown.width > 0 && shown.height > 0) {
-                display_ = {double(shown.width),double(shown.height),0.};
-                display_live_ = true;
+            if (used == sizeof(shown)) {
+                if(shown.width>0&&shown.height>0)display_={double(shown.width),double(shown.height),0.};
+                if(shown.visible&&!display_live_)live_view_pending_=true;
+                display_live_=shown.visible && shown.width>0 && shown.height>0;
             }
         bool poses_changed=false;
         for (Tensor packet; p.consume(p.host,24,&packet.id,sizeof(packet.id),&used);) {
@@ -1003,7 +1030,7 @@ private:
             // Every view due is planned on this turn: the walker's alone, or each video feed the camera has.
             std::deque<std::vector<double>> prepared;
             const auto send = [&](int feed, const CameraPlan& made) {
-                if (guidance_ && guidance_connected() && !made.from_filter) return;
+                if (guidance_ && guidance_connected() && !made.from_filter && !wants_surround(made)) return;
                 auto packet = encode_camera_view(feed,made,rendered_revision_,++phong_sequence_);
                 if (s_.has_phong) {
                     if (s_.ordered_video && buffered_) prepared.push_back(packet);
@@ -1021,7 +1048,7 @@ private:
             // A frame order serves the whole window. In guided video mode do not draw until each installed feed
             // has its own mask; each can then continue on its last good mask while a new request is in flight.
             frame_due_=!guidance_ || !guidance_connected() || std::ranges::all_of(feeds_,[](const auto& state) {
-                return !state.active || state.plan.from_filter;
+                return !state.active || state.plan.from_filter || wants_surround(state.plan);
             });
             if (s_.ordered_video && buffered_ && s_.has_phong) {
                 if (frame_due_ && !prepared.empty()) {
@@ -1259,6 +1286,9 @@ private:
     std::optional<std::size_t> selected_;
     std::vector<double> head_pose_;
     double lens_fov_{};
+    double player_focal_mm_=panorama::player_focal_mm;
+    int player_projection_=int(panorama::Projection::equisolid);
+    bool player_lens_enabled_=false;
     std::size_t lamps_{};
     bool buffered_{}, guidance_ = true, occlusion_ = true, sampled_on_{}, walk_seated_ = true, clear_override_{};
     std::int64_t detail_ = 1;
@@ -2060,6 +2090,7 @@ std::vector<double> encode_camera_view(int feed, const CameraPlan& plan, std::ui
         plan.sampled ? 1. : 0.,double(render_revision),double(plan.visible.size()),double(plan.linear_passes.size())};
     packet.insert(packet.end(),plan.visible.begin(),plan.visible.end());
     packet.insert(packet.end(),plan.linear_passes.begin(),plan.linear_passes.end());
+    packet.insert(packet.end(),{plan.player_focal_mm,double(plan.player_projection)});
     packet.push_back(double(sequence));
     return packet;
 }
@@ -2082,7 +2113,10 @@ std::optional<CameraViewPacket> decode_camera_view(std::span<const double> p) {
     view.render_revision = static_cast<std::uint64_t>(p[23]);
     const auto mask = p.begin()+phong_view_header;
     plan.visible.assign(mask,mask+std::ptrdiff_t(visible));
-    for (auto it = mask+std::ptrdiff_t(visible); it != p.end()-1; ++it)
+    if(phong_view_has_player_lens(p)) {
+        plan.player_focal_mm=p[p.size()-3];plan.player_projection=int(p[p.size()-2]);
+    }
+    for (auto it = mask+std::ptrdiff_t(visible); it != p.begin()+std::ptrdiff_t(phong_view_base_size(p)-1); ++it)
         plan.linear_passes.push_back(static_cast<unsigned>(*it));
     return view;
 }

@@ -4,11 +4,43 @@
 #include <array>
 #include <cmath>
 #include <numbers>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
 namespace studio::machines::panorama {
 using Direction = std::array<double,3>;
+// Codes and film law are those of Marble Studio's marble_projection.js and Spectral's
+// STUDIO_PROJECTION_CODES. Take the pupil as the origin, right/up/forward as the view axes.
+enum class Projection : int { rectilinear, equidistant, equisolid, stereographic, orthographic };
+inline constexpr double player_gate_mm=24.,player_focal_mm=20.,player_focal_min_mm=8.,player_focal_max_mm=50.;
+inline std::optional<double> field_angle(Projection projection,double radius) {
+    if(!std::isfinite(radius)||radius<0.)return {};
+    switch(projection) {
+    case Projection::rectilinear:return std::atan(radius);
+    case Projection::equidistant:if(radius<=std::numbers::pi)return radius;break;
+    case Projection::equisolid:if(radius<=2.)return 2.*std::asin(radius*.5);break;
+    case Projection::stereographic:return 2.*std::atan(radius*.5);
+    case Projection::orthographic:if(radius<=1.)return std::asin(radius);break;
+    }
+    return {};
+}
+inline std::optional<Direction> film_ray(Projection projection,double focal_mm,double film_x,double film_y) {
+    const auto radius=std::hypot(film_x,film_y);
+    if(!std::isfinite(focal_mm)||focal_mm<=0.)return {};
+    const auto theta=field_angle(projection,radius/focal_mm);
+    if(!theta)return {};
+    const auto scale=radius>0.?std::sin(*theta)/radius:0.;
+    return Direction{film_x*scale,film_y*scale,std::cos(*theta)};
+}
+// The directional envelope for one rectilinear render. Paths reaching the back
+// hemisphere require the existing cube/sphere capture instead.
+inline std::optional<double> perspective_field(Projection projection,double focal_mm,double aspect) {
+    const auto half=player_gate_mm*.5,radius=std::hypot(half*aspect,half);
+    const auto theta=field_angle(projection,radius/focal_mm);
+    if(!theta||*theta>=std::numbers::pi/2)return {};
+    return 2.*std::atan(std::tan(*theta)*half/radius)*180./std::numbers::pi;
+}
 struct Face { Direction forward, up, right; };
 
 // The same right/up axes used by the Studio perspective view. Pole faces

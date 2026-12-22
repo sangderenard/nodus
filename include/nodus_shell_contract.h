@@ -18,6 +18,8 @@
 
 // IN: the input devices once a frame, as the system reports them.
 inline constexpr char nodus_shell_input[] = "shell.input";
+// IN: signed vertical wheel motion in device notches, since the last accepted record.
+inline constexpr char nodus_shell_wheel[] = "shell.wheel";
 // IN: the window: its drawable size, whether it has focus and is visible, the display's refresh.
 inline constexpr char nodus_shell_display_info[] = "shell.display_info";
 // OUT: frames for the window, each the 8-byte handle of a U8 [height, width, 4] RGBA tensor (top row first). The shell

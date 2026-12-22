@@ -50,8 +50,10 @@ public:
             if (used!=sizeof(input)) throw std::runtime_error("Invalid shell input record");
             const bool previous=signals::key_held(keys_,signals::key_e);
             const bool nav=signals::key_held(keys_,signals::key_n);
+            const bool projection=signals::key_held(keys_,signals::key_p);
             std::copy(std::begin(input.keys),std::end(input.keys),keys_.begin());
-            if (previous!=signals::key_held(keys_,signals::key_e) || nav!=signals::key_held(keys_,signals::key_n)) key_edges_.push_back(keys_);
+            if (previous!=signals::key_held(keys_,signals::key_e) || nav!=signals::key_held(keys_,signals::key_n) ||
+                projection!=signals::key_held(keys_,signals::key_p)) key_edges_.push_back(keys_);
             for (std::size_t i=0;i<pads_.size();++i) {
                 const auto& pad=input.pads[i];
                 const bool previous=west(pads_[i]);
@@ -218,8 +220,10 @@ public:
     void shutdown() override {}
     void tick(double,HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 5; }
+    int32_t row_port_count() const override { return 7; }
     ToolRowPort row_port(int32_t pin) const override {
+        if(pin==5)return {ToolPortKind::Argument,0.f,.85f,"wheel",sizeof(double)};
+        if(pin==6)return {ToolPortKind::Return,1.f,.85f,"player lens",sizeof(signals::LensAdjustment)};
         if (pin==4) return {ToolPortKind::Return,1.f,.8f,"show signs",1};
         if (pin==0) return {ToolPortKind::Argument,0.f,.2f,"input A keyboard",sizeof(signals::KeySet)};
         if (pin==1) return {ToolPortKind::Argument,0.f,.45f,"input A mouse",sizeof(signals::MouseHand)};
@@ -237,6 +241,9 @@ public:
                 signs_=!signs_;
                 signs_changed_=true;
             }
+            if(signals::key_held(keys,signals::key_p) && !signals::key_held(keys_,signals::key_p)) {
+                lens_.projection_steps+=1.;lens_pending_=true;
+            }
             keys_=keys;
             const bool collect=signals::key_held(keys_,signals::key_e);
             if (collect && !collect_) pending_collect_=true;
@@ -244,6 +251,10 @@ public:
         }
         if (signs_changed_ && ports.can_publish(ports.host,4,1) && ports.publish(ports.host,4,&signs_,1))
             signs_changed_=false;
+        for(double wheel{};ports.consume(ports.host,5,&wheel,sizeof(wheel),&used);)
+            if(used==sizeof(wheel)&&std::isfinite(wheel)) {lens_.focal_steps+=wheel;lens_pending_=true;}
+        if(lens_pending_ && ports.connected && ports.connected(ports.host,6) && ports.can_publish(ports.host,6,1) &&
+            ports.publish(ports.host,6,&lens_,sizeof(lens_))) {lens_={};lens_pending_=false;}
         double dx{}, dy{};
         for (signals::MouseHand hand{}; ports.consume(ports.host,1,&hand,sizeof(hand),&used);) {
             if (used!=sizeof(hand)) throw std::runtime_error("Invalid Game I/O mouse input");
@@ -284,6 +295,8 @@ public:
 private:
     signals::KeySet keys_{};
     bool play_{}, space_{}, collect_{}, pending_collect_{}, signs_changed_{};
+    signals::LensAdjustment lens_{};
+    bool lens_pending_=true;
     std::uint8_t signs_=0;
 };
 }

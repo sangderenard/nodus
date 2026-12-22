@@ -40,6 +40,19 @@ int main(int argc, char** argv) {
             }
         }
         std::printf("ok panorama 360-degree projection\n");
+        // The canonical Marble lens formulas all map the centre to the pupil axis.
+        for(int code=0;code<5;++code) {
+            const auto projection=static_cast<Projection>(code);
+            const auto centre=film_ray(projection,player_focal_mm,0.,0.);
+            if(!centre || *centre!=Direction{0.,0.,1.})return 1;
+        }
+        const auto equisolid=field_angle(Projection::equisolid,1.);
+        const auto rectilinear=field_angle(Projection::rectilinear,1.);
+        if(!equisolid || std::abs(*equisolid-std::numbers::pi/3.)>1e-12 ||
+           !rectilinear || std::abs(*rectilinear-std::numbers::pi/4.)>1e-12 ||
+           perspective_field(Projection::equisolid,8.,16./9.) ||
+           !perspective_field(Projection::equisolid,20.,16./9.) ||
+           film_ray(Projection::orthographic,8.,10.,0.))return 1;
     }
     std::fflush(stdout);
     studio::machines::PhongRasterSettings settings;       // no geometry file: the row's built-in room

@@ -389,6 +389,8 @@ struct StudioScene {
     std::vector<StudioLight> lights;     // the sun, the wall projector's lamp, then the emissive lamps
     std::vector<StudioLight> grouped;    // the same with the declared groups consolidated (empty: none declared)
     std::vector<std::array<float,16>> poses;
+    std::set<int> avatar_poses;             // all dynamic occupant bodies, including the Resident
+    int local_avatar_pose{-1};             // the first-person viewer's own body
     V3 minimum{}, maximum{};             // the walking bounds: the sun's shadow map covers them
     bool has_bounds{};
     int phong_led{-1};
@@ -439,6 +441,19 @@ StudioScene parse_scene(const std::string& text, const std::string& folder) {
             std::size_t count{};
             row >> name >> count;
             scene.materials[name] = count;
+        } else if (key == "resident") {
+            int pose{};
+            if(!(row>>pose) || pose<=0)throw std::runtime_error("Invalid Resident pose");
+            scene.avatar_poses.insert(pose);
+        } else if (key == "map_avatar_pose") {
+            int slot{},pose{},local{};
+            if(!(row>>slot>>pose>>local) || slot<0 || pose<=0 || (local!=0 && local!=1))
+                throw std::runtime_error("Invalid avatar body pose");
+            scene.avatar_poses.insert(pose);
+            if(local) {
+                if(scene.local_avatar_pose>=0)throw std::runtime_error("Several local avatar bodies");
+                scene.local_avatar_pose=pose;
+            }
         } else if (key == "vertices") row >> scene.vertices;
         else if (key == "instance") {
             StudioPlacement p;
@@ -541,6 +556,10 @@ StudioScene parse_scene(const std::string& text, const std::string& folder) {
         poses = std::max(poses,p.pose+1);
     }
     scene.poses.assign(std::size_t(poses),std::array<float,16>{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1});
+    for(int pose:scene.avatar_poses) {
+        if(pose>=poses)throw std::runtime_error("Avatar body has no mesh pose");
+        scene.poses[std::size_t(pose)]=pose_hidden();
+    }
     scene.lights.push_back(sun);
     if (scene.wall) {
         StudioLight projector;
@@ -854,6 +873,8 @@ struct DrawRequest {
     int width{}, height{};
     V3 eye{0.,1.7,0.}, direction{0.,0.,-1.};
     double fov{55.}, ev{};
+    double player_focal_mm{};
+    panorama::Projection player_projection{};
     PhongRasterPlan plan;
     bool linear{};
     int fallback_samples{4};      // the multisample count when no panel record has come
@@ -864,6 +885,7 @@ struct DrawRequest {
     V3 up{0.,1.,0.};
     bool panorama{};
     bool panorama_preview{};
+    bool static_background{};     // an archive exposure excludes current occupants
 };
 
 // Process-wide diagnostic settings, read once on the raster lane. They never
@@ -1383,6 +1405,38 @@ void main() {
         gl_.QueryCounter(queries_[index],0x8E28); // GL_TIMESTAMP
         times_[index]=std::chrono::steady_clock::now();
     }
+    enum class AvatarVisibility { all, others, background };
+    void select_avatar_visibility(const DrawRequest& request) {
+        const auto next=request.static_background && !scene_.avatar_poses.empty() ? AvatarVisibility::background :
+            scene_.local_avatar_pose>=0 && (request.feed==0 || (request.feed==-1 && !request.linear))
+                ? AvatarVisibility::others : AvatarVisibility::all;
+        if(next==avatar_visibility_)return;
+        if(next==AvatarVisibility::background || avatar_visibility_==AvatarVisibility::background)dirty_=true;
+        avatar_visibility_=next;
+        filter_revision_=-1.;
+    }
+    bool avatar_color_visible(std::size_t source) const {
+        const auto pose=scene_.placements[source].pose;
+        if(avatar_visibility_==AvatarVisibility::background)return !scene_.avatar_poses.contains(pose);
+        return avatar_visibility_!=AvatarVisibility::others || pose!=scene_.local_avatar_pose;
+    }
+    bool filtered_draws(const PhongRasterPlan& plan) const {
+        return plan.present || avatar_visibility_!=AvatarVisibility::all;
+    }
+    void prepare_visible_draws(const PhongRasterPlan& plan) {
+        if(!filtered_draws(plan) || (filter_revision_>=0. && plan.visible==applied_mask_))return;
+        filter_revision_=plan.revision;
+        applied_mask_=plan.visible;
+        visible_.clear();
+        for (const auto& [command,source] : opaque_instances_) {
+            if ((plan.present && plan.visible[source]==0.) || !group_enabled(source) || !avatar_color_visible(source)) continue;
+            if (!visible_.empty() && visible_.back().first==command.first &&
+                visible_.back().instance+visible_.back().instances==command.instance) ++visible_.back().instances;
+            else visible_.push_back(command);
+        }
+        gl_.BindBuffer(GL_DRAW_INDIRECT_BUFFER,visible_draws_);
+        gl_.BufferData(GL_DRAW_INDIRECT_BUFFER,GLsizeiptr(visible_.size()*sizeof(Draw)),visible_.data(),GL_DYNAMIC_DRAW);
+    }
     void draw(const DrawRequest& request) {
         passes_=diagnostics();
         if(request.panorama_preview) {
@@ -1417,28 +1471,15 @@ void main() {
         const auto& plan = request.plan;
         apply_sky_to_sun();
         sync_geometry_groups();
+        select_avatar_visibility(request);
         panel_ = in_.have_lanes ? in_.lanes[std::size_t(std::clamp(request.feed,0,phong_lanes-1))]
                                 : PanelSettings{0.,1.,false,request.fallback_samples,false};
         if (request.panorama) panel_.full_shadows=!request.panorama_preview;
         double ev = request.ev;
         if (plan.present) ev = plan.exposure; else if (in_.have_lanes) ev += panel_.exposure_trim;
-        if (plan.present) {
-            if (request.feed != last_feed_) { last_feed_ = request.feed; filter_revision_ = -1.; }
-            select_mesh_detail(plan.high_detail);
-            if (filter_revision_ < 0. || plan.visible != applied_mask_) {
-                filter_revision_ = plan.revision;
-                applied_mask_ = plan.visible;
-                visible_.clear();
-                for (const auto& [command,source] : opaque_instances_) {
-                    if (plan.visible[source] == 0. || !group_enabled(source)) continue;
-                    if (!visible_.empty() && visible_.back().first == command.first &&
-                        visible_.back().instance+visible_.back().instances == command.instance) ++visible_.back().instances;
-                    else visible_.push_back(command);
-                }
-                gl_.BindBuffer(GL_DRAW_INDIRECT_BUFFER,visible_draws_);
-                gl_.BufferData(GL_DRAW_INDIRECT_BUFFER,GLsizeiptr(visible_.size()*sizeof(Draw)),visible_.data(),GL_DYNAMIC_DRAW);
-            }
-        } else select_mesh_detail(!request.panorama_preview);
+        if (request.feed != last_feed_) { last_feed_ = request.feed; filter_revision_ = -1.; }
+        select_mesh_detail(plan.present ? plan.high_detail : !request.panorama_preview);
+        prepare_visible_draws(plan);
         gl_.UseProgram(phong_);
         prepare_displays();
         const PhongView active{request.eye,unit(request.direction),request.fov,double(width)/std::max(1,height),ev,
@@ -1510,7 +1551,10 @@ void main() {
         panel_={0.,1.,true,4,false};
         apply_sky_to_sun();
         sync_geometry_groups();
+        select_avatar_visibility(views.front());
         select_mesh_detail(true);
+        const PhongRasterPlan plan{};
+        prepare_visible_draws(plan);
         prepare_displays();
         upload_light();
         sync_sun();
@@ -1588,7 +1632,6 @@ void main() {
         const std::size_t count=std::size_t(width)*height*4;
         std::vector<std::vector<float>> linear(views.size(),std::vector<float>(count));
         std::vector<float> exposure(count);
-        const PhongRasterPlan plan{};
         const auto expose=[&](std::span<const StudioLight> batch,int first,int samples) {
             for (std::size_t face=0;face<views.size();++face) {
                 const auto& request=views[face];
@@ -2247,12 +2290,13 @@ private:
         if (!casters.empty()) ++masked_passes_;
         gl_.BindVertexArray(vao_);
         GLsizei count = GLsizei(opaque_.size());
-        if (casters.empty()) gl_.BindBuffer(GL_DRAW_INDIRECT_BUFFER,draws_);
+        if (casters.empty() && avatar_visibility_!=AvatarVisibility::background) gl_.BindBuffer(GL_DRAW_INDIRECT_BUFFER,draws_);
         else {
             // Only the placements the Camera board's mask lets cast, their draws joined where they run on.
             caster_draws_.clear();
             for (const auto& [command,source] : opaque_instances_) {
-                if (!(casters[source/32] & (std::uint32_t{1} << (source%32))) || !group_enabled(source)) continue;
+                if ((!casters.empty() && !(casters[source/32] & (std::uint32_t{1} << (source%32)))) ||
+                    !group_enabled(source) || (avatar_visibility_==AvatarVisibility::background && !avatar_color_visible(source))) continue;
                 if (!caster_draws_.empty() && caster_draws_.back().first == command.first &&
                     caster_draws_.back().instance+caster_draws_.back().instances == command.instance)
                     ++caster_draws_.back().instances;
@@ -2388,7 +2432,7 @@ private:
         std::vector<std::pair<double,Draw>> keyed;
         keyed.reserve(glass_.size());
         for (const auto& [command,p] : glass_) {
-            if (!group_enabled(p.source) || (plan.present && plan.visible[p.source] == 0.)) continue;
+            if (!group_enabled(p.source) || !avatar_color_visible(p.source) || (plan.present && plan.visible[p.source] == 0.)) continue;
             const auto center = point_of(scene_.poses[std::size_t(p.pose)],point_of(p.transform,p.center));
             keyed.emplace_back((center[0]-eye[0])*forward[0]+(center[1]-eye[1])*forward[1]+(center[2]-eye[2])*forward[2],command);
         }
@@ -2401,7 +2445,7 @@ private:
         return GLsizei(sorted.size());
     }
     void draw_materials(const PhongRasterPlan& plan, GLsizei glass_count) {
-        const auto& color_draws = plan.present ? visible_ : opaque_;
+        const auto& color_draws = filtered_draws(plan) ? visible_ : opaque_;
         if (diagnostics().profile && plan.present) {
             std::size_t instances{}, vertices{}, total{};
             for (const auto& command : color_draws) {
@@ -2415,7 +2459,7 @@ private:
                          instances,opaque_instances_.size(),vertices,total,int(glass_count),glass_.size(),color_draws.size(),
                          masked_passes_,shadow_passes_);
         }
-        gl_.BindBuffer(GL_DRAW_INDIRECT_BUFFER,plan.present ? visible_draws_ : draws_);
+        gl_.BindBuffer(GL_DRAW_INDIRECT_BUFFER,filtered_draws(plan) ? visible_draws_ : draws_);
         integer(phong_,"uEnableEmissionDirect",passes_.emission);
         if (!color_draws.empty()) gl_.MultiDrawArraysIndirect(GL_TRIANGLES,nullptr,GLsizei(color_draws.size()),0);
         integer(phong_,"uEnableEmissionDirect",0);
@@ -2941,6 +2985,7 @@ void main() {
     std::uint64_t preview_mix_revision_{}, group_revision_{};
     std::size_t preview_light_limit_{};
     double filter_revision_{-1.}, sky_revision_{-1.}, cloud_revision_{-1.};
+    AvatarVisibility avatar_visibility_{AvatarVisibility::all};
     std::chrono::steady_clock::time_point live_shadow_dirty_{};
     bool dirty_{true}, mesh_changed_{}, curtain_applied_{}, high_detail_{}, preview_empty_{true}, live_sources_valid_{},
          live_dirty_{}, sky_shadow_ready_{}, wall_shadow_ready_{};
@@ -3276,7 +3321,7 @@ std::map<std::string,int> read_catalogue(const std::vector<std::uint8_t>& text) 
     return catalogue;
 }
 
-std::vector<std::uint8_t> capture_panorama(Raster& raster,const V3& eye,int width,int height,double exposure,bool preview=false) {
+std::vector<std::uint8_t> capture_panorama(Raster& raster,const V3& eye,int width,int height,double exposure,bool preview=false,bool live=false) {
     if (!raster.studio() || width<2 || width>8192 || height<1 || width!=2*height ||
         !std::ranges::all_of(eye,[](double x){return std::isfinite(x);}))
         throw std::runtime_error("Invalid panorama capture");
@@ -3286,6 +3331,8 @@ std::vector<std::uint8_t> capture_panorama(Raster& raster,const V3& eye,int widt
     view.ev=exposure;
     view.linear=true;
     view.panorama=true;
+    view.static_background=!live;
+    if(live)view.feed=0;
     view.panorama_preview=preview;
     view.blur=false;
     const int side=std::max(1,width/4);
@@ -3341,6 +3388,66 @@ std::vector<std::uint8_t> capture_panorama(Raster& raster,const V3& eye,int widt
     }
     return pixels;
 }
+
+// The live forward camera already reads a native RGBA8 frame. Reuse its exact pixels for any
+// projection contained by one rectilinear view; the mapping changes only with the lens and gate.
+struct PlayerLensMap {
+    std::array<double,5> key{};
+    std::vector<std::array<float,2>> map;
+    static void sample(std::span<const std::uint8_t> source,int width,int height,double x,double y,
+                       std::uint8_t* out,bool wrap=false) {
+        if(wrap)x=x-std::floor(x/width)*width;
+        else x=std::clamp(x,0.,double(width-1));
+        y=std::clamp(y,0.,double(height-1));
+        const int x0=int(x),y0=int(y),x1=wrap?(x0+1)%width:std::min(x0+1,width-1),y1=std::min(y0+1,height-1);
+        for(int c=0;c<3;++c) {
+            const auto a=std::lerp(double(source[(std::size_t(y0)*width+x0)*4+c]),double(source[(std::size_t(y0)*width+x1)*4+c]),x-x0);
+            const auto b=std::lerp(double(source[(std::size_t(y1)*width+x0)*4+c]),double(source[(std::size_t(y1)*width+x1)*4+c]),x-x0);
+            out[c]=std::uint8_t(std::lround(std::lerp(a,b,y-y0)));
+        }
+        out[3]=255;
+    }
+    std::vector<std::uint8_t> project(std::span<const std::uint8_t> source,const DrawRequest& draw,int source_width,int source_height,bool sphere) {
+        const int width=draw.width,height=draw.height;
+        const double aspect=double(width)/height,half=panorama::player_gate_mm*.5;
+        std::vector<std::uint8_t> result(std::size_t(width)*height*4);
+        const auto f=unit(draw.direction);
+        const auto right=std::abs(f[1])>.9999?V3{1.,0.,0.}:unit({-f[2],0.,f[0]});
+        const V3 up{right[1]*f[2]-right[2]*f[1],right[2]*f[0]-right[0]*f[2],right[0]*f[1]-right[1]*f[0]};
+        const std::array<double,5> next{double(width),double(height),draw.player_focal_mm,double(draw.player_projection),draw.fov};
+        if(!sphere&&key!=next) {
+            key=next;map.resize(std::size_t(width)*height);
+            const auto tangent=std::tan(draw.fov*std::numbers::pi/360.);
+            for(int y=0;y<height;++y)for(int x=0;x<width;++x) {
+                const auto ray=panorama::film_ray(draw.player_projection,draw.player_focal_mm,
+                    (2.*(x+.5)/width-1.)*half*aspect,(1.-2.*(y+.5)/height)*half);
+                auto& target=map[std::size_t(y)*width+x];
+                if(!ray||(*ray)[2]<=0.)target={-1.f,-1.f};
+                else target={float(((*ray)[0]/(*ray)[2]/tangent/aspect+1.)*.5*width-.5),
+                             float((1.-(*ray)[1]/(*ray)[2]/tangent)*.5*height-.5)};
+            }
+        }
+        for(int y=0;y<height;++y)for(int x=0;x<width;++x) {
+            auto* pixel=result.data()+(std::size_t(y)*width+x)*4;
+            pixel[3]=255;
+            if(!sphere) {
+                const auto uv=map[std::size_t(y)*width+x];
+                if(uv[0]>=-.5f && uv[1]>=-.5f)sample(source,source_width,source_height,uv[0],uv[1],pixel);
+                continue;
+            }
+            const auto ray=panorama::film_ray(draw.player_projection,draw.player_focal_mm,
+                (2.*(x+.5)/width-1.)*half*aspect,(1.-2.*(y+.5)/height)*half);
+            if(!ray)continue;
+            V3 direction{};
+            for(int k=0;k<3;++k)direction[k]=right[k]*(*ray)[0]+up[k]*(*ray)[1]+f[k]*(*ray)[2];
+            const auto longitude=-std::atan2(direction[0],direction[2]);
+            const auto latitude=std::asin(std::clamp(direction[1],-1.,1.));
+            sample(source,source_width,source_height,(longitude/(2.*std::numbers::pi)+.5)*source_width-.5,
+                   (.5-latitude/std::numbers::pi)*source_height-.5,pixel,true);
+        }
+        return result;
+    }
+};
 
 class PhongRasterRowImpl final : public ITool {
 public:
@@ -3907,6 +4014,10 @@ private:
         std::copy_n(packet.begin()+phong_view_direction,3,r.direction.begin());
         r.fov = packet[phong_view_fov];
         r.feed = int(packet[phong_view_feed]);
+        if(phong_view_has_player_lens(packet)) {
+            r.player_focal_mm=packet[packet.size()-3];
+            r.player_projection=static_cast<panorama::Projection>(int(packet[packet.size()-2]));
+        }
         if (packet.back()<0.) r.frame_order=static_cast<std::uint64_t>(-packet.back());
         auto& plan = r.plan;
         plan.present = true;
@@ -3924,7 +4035,7 @@ private:
         }
         plan.visible.assign(packet.begin()+phong_view_header,packet.begin()+phong_view_header+std::ptrdiff_t(placements));
         if (plan.filtered && r.feed>=0) {
-            for (auto it=packet.begin()+phong_view_header+std::ptrdiff_t(placements);it!=packet.end()-1;++it) {
+            for (auto it=packet.begin()+phong_view_header+std::ptrdiff_t(placements);it!=packet.begin()+std::ptrdiff_t(phong_view_base_size(packet)-1);++it) {
                 if (*it<0. || *it>=4096. || *it!=std::floor(*it)) return std::nullopt;
                 plan.passes.push_back(std::size_t(*it));
             }
@@ -4058,6 +4169,17 @@ private:
                     const auto pixel=(std::size_t(y)*width+x)*4;
                     for (int c=0;c<3;++c) captured[pixel+c]=hdr_display::sample(radiance[source+c],scale);
                     captured[pixel+3]=255;
+                }
+            } else if(draw->player_focal_mm>0. && draw->player_projection!=panorama::Projection::rectilinear) {
+                const bool sphere=!panorama::perspective_field(draw->player_projection,draw->player_focal_mm,double(width)/height);
+                if(sphere) {
+                    const auto surround_height=std::clamp(height,320,1024),surround_width=2*surround_height;
+                    const auto surround=capture_panorama(raster_,draw->eye,surround_width,surround_height,draw->ev,true,true);
+                    captured=player_lens_map_.project(surround,*draw,surround_width,surround_height,true);
+                } else {
+                    studio->draw(*draw);
+                    const auto image=raster_.read8(target);
+                    captured=player_lens_map_.project(image,*draw,width,height,false);
                 }
             } else studio->draw(*draw);
             if (!feed) nodus::video_profile::mark("rendered",generation_);
@@ -4285,6 +4407,7 @@ private:
     std::vector<std::uint32_t> instance_materials_;
     std::uint64_t sequence_{};
     std::chrono::steady_clock::time_point last_feed_time_{},row_start_{};
+    PlayerLensMap player_lens_map_;
     CameraFrames sent_{};
     navigation::Signs signs_{};
     std::uint64_t generation_{};

@@ -3,6 +3,8 @@
 #include "nodus_shell_contract.h"
 #include "module_library/source/tools/house/phong_view_packet.h"
 #include "module_library/source/tools/house/pose_change.h"
+#include "module_library/source/tools/house/machine_signals.h"
+#include "module_library/source/tools/house/panorama_projection.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 #include "tool_api.h"
 
@@ -22,8 +24,8 @@ using namespace studio::machines;
 namespace {
 struct Ports {
     using Packet=std::vector<std::uint8_t>;
-    std::array<std::deque<Packet>,27> inputs, outputs;
-    std::array<bool,27> available{};
+    std::array<std::deque<Packet>,28> inputs, outputs;
+    std::array<bool,28> available{};
     ToolRowPortAccess access{
         this,
         [](void* host,int pin,const void* data,std::size_t bytes)->int32_t {
@@ -255,8 +257,31 @@ void inventory_camera() {
     c.drain(0); c.drain(5);
 }
 
+void native_player_lens() {
+    auto camera=std::unique_ptr<ITool>(make_rack_camera());
+    CameraRackSetup settings;
+    settings.instances=1;settings.group_members={0};settings.group_defaults={true};
+    settings.lens_fov=55.;settings.has_phong=true;
+    load(*camera,settings);
+    Ports c;
+    c.available[3]=true;c.available[18]=true;
+    c.tensor(13,{double(camera_order::guidance),0.});
+    c.input(10,NodusShellDisplayInfo{1280,720,1,1,60.});
+    c.tensor(11,{0.,0.,0.,0.,0.,1.});
+    c.input(27,studio::signals::LensAdjustment{1.,0.});
+    c.run(*camera);
+    auto view=latest(c,3);
+    assert(view.plan.player_focal_mm==21. && view.plan.player_projection==int(panorama::Projection::equisolid));
+    assert(view.plan.fov==*panorama::perspective_field(panorama::Projection::equisolid,21.,1280./720.));
+    const auto encoded=encode_camera_view(view.feed,view.plan,1,1);
+    assert(phong_view_valid(encoded));
+    const auto decoded=decode_camera_view(encoded);
+    assert(decoded && decoded->plan.player_focal_mm==21. && decoded->plan.player_projection==view.plan.player_projection);
+}
+
 int main() {
     inventory_camera();
+    native_player_lens();
     cable_visibility();
     joined_faces();
     door_visibility();

@@ -1100,7 +1100,15 @@ void lay_player_controls(HouseBuild& h) {
             h.table_class(canvas, io, classed("GameIo"));
             h.power_board(canvas, io, always_on(), {});
         }
-        h.row(canvas, io, "game_controller");
+        const int controller_row=h.row(canvas, io, "game_controller");
+        auto camera=h.lines_of("map_view_rack");
+        if(!camera.empty()) {
+            if(!h.has("map_native_head_peer"))port_in(canvas,nodus_shell_wheel,io,contact(controller_row,5),fifo(sizeof(double),8));
+            if(!nodus_headless_set_port_empty(canvas,io,contact(controller_row,5),nodus::kPortEmptySkip))
+                throw std::runtime_error("Cannot set optional wheel input");
+            h.cable("@"+io_board+".game_controller:player lens > @"+word(camera.front(),"camera")+".rack_camera:player lens",
+                    cable_text(sizeof(studio::signals::LensAdjustment),4)+" empty skip");
+        }
         if (h.pather_installed()) {
             const auto pather=walk_board.substr(0,walk_board.rfind('.'))+".pather";
             h.cable("@"+io_board+".game_controller:show signs > @"+pather+".pather:show signs",
@@ -1162,7 +1170,7 @@ void lay_player_controls(HouseBuild& h) {
 // Local native device peers retain the same system port records. Video and audio use the
 // existing tensor packet codec so neither a tensor handle nor a process address crosses the wire.
 constexpr std::uint16_t head_input_port=18810,head_display_info_port=18811,head_display_port=18812,
-                        head_pointer_port=18813,head_audio_port=18814;
+                        head_pointer_port=18813,head_audio_port=18814,head_wheel_port=18815;
 constexpr std::uint64_t head_packet_limit=64u*1024u*1024u;
 
 struct HeadRow {int table, row;};
@@ -1205,6 +1213,13 @@ void lay_head_transport(HouseBuild& h,NodusHeadlessGraph* canvas) {
     if(cameras.empty())throw std::runtime_error("Native device peer needs a camera");
     h.cable("@Native head display info.tcp_byte_stream:receive > @"+word(cameras.front(),"camera")+".rack_camera:10",
             cable_text(sizeof(NodusShellDisplayInfo),2));
+    auto readers=h.lines_of("map_joystick_reader");
+    if(!readers.empty()) {
+        word(readers.front(),"Joystick Reader board");
+        const auto io=word(readers.front(),"Game I/O board");
+        head_stream(h,canvas,"Native head wheel",head_wheel_port,sizeof(double),false,false);
+        h.cable("@Native head wheel.tcp_byte_stream:receive > @"+io+".game_controller:wheel",cable_text(sizeof(double),8)+" empty skip");
+    }
     head_stream(h,canvas,"Native head pointer",head_pointer_port,sizeof(NodusShellPointer),true,false,true);
     const char* tensor="bytes 8 slots 2 type abstract-tensor";
     head_codec(h,canvas,"Native head display packet",false,true);
@@ -1337,6 +1352,8 @@ void build_device_peer(HouseBuild& house,const std::filesystem::path& file) {
         port_in(canvas,nodus_shell_input,input.table,contact(input.row,0),fifo(sizeof(NodusShellInput),2));
         const auto info=head_stream(peer,canvas,"Device display info",head_display_info_port,sizeof(NodusShellDisplayInfo),true,true);
         port_in(canvas,nodus_shell_display_info,info.table,contact(info.row,0),fifo(sizeof(NodusShellDisplayInfo),2));
+        const auto wheel=head_stream(peer,canvas,"Device wheel",head_wheel_port,sizeof(double),true,true);
+        port_in(canvas,nodus_shell_wheel,wheel.table,contact(wheel.row,0),fifo(sizeof(double),8));
         const auto pointer=head_stream(peer,canvas,"Device pointer",head_pointer_port,sizeof(NodusShellPointer),false,true);
         port_out(canvas,nodus_shell_pointer,pointer.table,contact(pointer.row,1),fifo(sizeof(NodusShellPointer),2));
         const NodusHeadlessFifoConfig tensors{8,2,0,nodus_headless_abstract_tensor_type_id(),2,16,0};
