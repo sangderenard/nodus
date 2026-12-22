@@ -17,6 +17,7 @@
 #include "row_settings.h"
 #include "tool_api.h"
 #include "opengl_device_identity.h"
+#include "opengl_wgl_context_owner.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -3008,8 +3009,19 @@ public:
 
     bool ready() const { return context_ != nullptr; }
     // Opens the hidden window's context and the programs; false (and why) when no context opens.
-    bool open(const std::string& geometry, std::string& error) {
+    bool open(const std::string& geometry,std::string& error,
+              const nodus::gpu::OpenGLDeviceIdentity* expected=nullptr,
+              nodus::gpu::ProtectedContextPolicy policy=nodus::gpu::ProtectedContextPolicy::RequireNvAffinity) {
         if (context_) return true;
+        if(expected) {
+            assigned_=std::make_unique<nodus::gpu::wgl::WglContextOwner>();
+            if(!assigned_->open(expected->adapter,policy,error) || !assigned_->register_verified_context(*expected,error)) {
+                assigned_.reset();
+                return false;
+            }
+            dc_=assigned_->affinity_dc?assigned_->affinity_dc:assigned_->bootstrap_dc;
+            context_=assigned_->context;
+        } else {
         // A hidden window's device context, a bootstrap context for the extension, then the 4.3 core context.
         static const wchar_t* window_class = L"nodus_phong_raster";
         WNDCLASSW cls{};
@@ -3038,6 +3050,7 @@ public:
         wglMakeCurrent(nullptr,nullptr);
         wglDeleteContext(bootstrap);
         if (!context_ || !wglMakeCurrent(dc_,context_)) { error = "No OpenGL 4.3 core context"; close(); return false; }
+        }
         if (diagnostics().profile) {
             const auto get = reinterpret_cast<const unsigned char* (WINAPI*)(unsigned)>(proc("glGetString"));
             if (get) if (const auto* renderer=get(0x1F01)) // GL_RENDERER
@@ -3093,16 +3106,21 @@ public:
             if (cloud_program_) gl_.DeleteProgram(cloud_program_);
             mesh_buffer_ = cloud_buffer_ = mesh_vao_ = cloud_vao_ = mesh_program_ = cloud_program_ = 0;
         }
-        wglMakeCurrent(nullptr,nullptr);
-        if (context_) wglDeleteContext(context_);
-        if (window_ && dc_) ReleaseDC(window_,dc_);
-        if (window_) DestroyWindow(window_);
+        if(assigned_) assigned_.reset();
+        else {
+            wglMakeCurrent(nullptr,nullptr);
+            if (context_) wglDeleteContext(context_);
+            if (window_ && dc_) ReleaseDC(window_,dc_);
+            if (window_) DestroyWindow(window_);
+        }
         context_ = nullptr;
         window_ = nullptr;
         dc_ = nullptr;
     }
 
     bool current() const { return context_ && wglMakeCurrent(dc_,context_); }
+    gp_gl_compute_context assigned_context() const {return assigned_?assigned_->callbacks():gp_gl_compute_context{};}
+    void release_assigned_current() const {if(assigned_)assigned_->release_current();}
 
     // The Studio program and scene from the shaders' folder and what the scene ports brought; replaces the last.
     void load_studio(const std::string& shaders, const PhongRasterScene& scene) {
@@ -3254,6 +3272,7 @@ private:
     HWND window_{};
     HDC dc_{};
     HGLRC context_{};
+    std::unique_ptr<nodus::gpu::wgl::WglContextOwner> assigned_;
     GLuint mesh_program_{}, cloud_program_{}, mesh_vao_{}, mesh_buffer_{}, cloud_vao_{}, cloud_buffer_{};
     GLsizei vertices_{};
     std::array<std::array<Target,2>,phong_bake_feed+1> feeds_{};
@@ -3532,6 +3551,7 @@ public:
     void execute_stack(ToolStackContext& context) override {
         context.succeeded = false;
         if (!context.stack.raw) return;
+        struct ContextRelease { Raster& raster;~ContextRelease(){raster.release_assigned_current();} } release{raster_};
         if (diagnostics().profile) row_start_=std::chrono::steady_clock::now();
         take_inputs(context);
         struct OrdersOut { PhongRasterRowImpl* self; ToolStackContext& context; ~OrdersOut() { self->send_orders(context); } } orders_out{this,context};

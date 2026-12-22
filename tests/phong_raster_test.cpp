@@ -83,6 +83,37 @@ int main(int argc, char** argv) {
                 width*height,differs,loaded ? "round trip" : "DO NOT round trip");
     if (!ok) return 1;
 
+    // A raster using the assigned-device context path must prove the same
+    // device identity as the actual current context before registration.
+    {
+        using namespace studio::machines;
+        using namespace nodus::gpu;
+        Raster initial;
+        std::string why;
+        if (!initial.open("",why)) return 1;
+        const gp_gl_compute_context native{reinterpret_cast<uintptr_t>(wglGetCurrentContext()),
+            wgl::procedure,wgl::current_context,nullptr};
+        OpenGLDeviceIdentity adapter{};
+        const auto identity=query_opengl_device_identity(native,adapter);
+        initial.close();
+        if (identity==OpenGLIdentityStatus::available) {
+            Raster assigned;
+            if (!assigned.open("",why,&adapter,ProtectedContextPolicy::VerifiedDefaultDc)) {
+                std::fprintf(stderr,"Assigned raster context: %s\n",why.c_str());
+                return 1;
+            }
+            const auto context=assigned.assigned_context();
+            if (!context.context_id || gp_mem_backend_get_registered_gl_context(context.context_id)!=context.context_id)
+                return 1;
+            assigned.release_assigned_current();
+            if (!assigned.current()) return 1;
+            assigned.close();
+            if (gp_mem_backend_get_registered_gl_context(context.context_id)) return 1;
+            adapter.adapter[0]^=1;
+            if (assigned.open("",why,&adapter,ProtectedContextPolicy::VerifiedDefaultDc) || assigned.ready()) return 1;
+        } else std::puts("SKIP assigned raster: driver did not expose exact GL device identity");
+    }
+
     // The Studio draw over a packaged scene.
     namespace fs = std::filesystem;
     fs::path package = argc > 1 ? fs::path(argv[1])

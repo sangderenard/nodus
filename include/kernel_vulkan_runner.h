@@ -53,6 +53,7 @@ struct VulkanDeviceInfo {
     std::uint32_t api_version = 0, driver_version = 0;
     std::array<std::uint8_t, 16> uuid{};
     std::array<std::uint8_t, 8> luid{};
+    std::uint32_t node_mask = 0;
     bool uuid_valid = false, luid_valid = false, compute = false;
     std::uint32_t queue_family = UINT32_MAX;
     std::uint32_t available_compute_queues = 0;
