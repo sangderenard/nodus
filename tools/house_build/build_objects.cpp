@@ -228,6 +228,14 @@ void lay_house_map(HouseBuild& h) {
 
     // The register's row on the map chip's table, and its wires: the console's controls and the orders in, the state out.
     studio::machines::HouseMapSettings map_settings{local, capacity, identity_bytes};
+    for(auto& line:h.lines_of("map_avatar_learning")) {
+        std::string identity,owner,product;
+        line>>std::quoted(identity)>>std::quoted(owner)>>std::quoted(product);
+        if(!line||identity.empty()||owner.empty()||product.empty()||
+            std::ranges::none_of(occupants,[&](const auto& o){return !o.local&&o.identity==identity;}))
+            throw std::runtime_error("Invalid avatar learning occupant");
+        map_settings.learning_actors.push_back(identity);
+    }
     for (auto& line:h.lines_of("map_avatar_hit_group")) {
         studio::machines::AvatarHitGroup group;
         std::string zone;
@@ -297,6 +305,13 @@ void lay_house_map(HouseBuild& h) {
             throw std::runtime_error("Invalid actor map machine");
         h.cable("@"+walker+".walk_collide:actor moves > @"+circuit+"/"+chip+".house_map:actor moves",
                 "bytes "+std::to_string(sizeof(studio::machines::MapOrder))+" slots 64 empty skip");
+        if(h.has("map_avatar_learning")) {
+            h.cable("@"+walker+".walk_collide:live actor use > @"+circuit+"/"+chip+".house_map:live actor use",
+                    "bytes "+std::to_string(sizeof(studio::machines::LiveUseIntent))+" slots 8 empty skip");
+            if(!(h.pather_installed()&&h.has("map_video_lab_vcr")))
+                h.cable("@"+circuit+"/"+chip+".house_map:admitted use > @"+walker+".walk_collide:admitted use",
+                        "bytes "+std::to_string(sizeof(studio::machines::AdmittedUse))+" slots 8 empty skip");
+        }
     }
     if (h.pather_installed() && h.has("map_video_lab_vcr")) {
         std::string walker;
@@ -984,7 +999,7 @@ void lay_control_desk(HouseBuild& h) {
     const auto from_walker="@"+walker+".walk_collide:pickup ray";
     const auto to_inventory="@"+inventory+".inventory:aimed pickup";
     const auto to_walker="@"+walker+".walk_collide:unclaimed use";
-    const bool actor_uses=h.pather_installed()&&h.has("map_video_lab_vcr")&&h.has("map_occupancy")&&!walker.empty();
+    const bool actor_uses=((h.pather_installed()&&h.has("map_video_lab_vcr"))||h.has("map_avatar_learning"))&&h.has("map_occupancy")&&!walker.empty();
     const auto actor_contract="bytes "+std::to_string(sizeof(studio::machines::ActorUseRay))+" slots 8 empty skip";
     const auto actor_from="@"+walker+".walk_collide:actor use ray";
     const auto actor_inventory="@"+inventory+".inventory:actor pickup";

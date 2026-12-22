@@ -23,7 +23,7 @@ class HouseMap final : public ITool {
 public:
     const char* id_cstr() const noexcept override { return "house_map"; }
     bool serialize(OutputArchive& out) const override {
-        return HouseMapSettings{local_, std::uint64_t(capacity_), std::uint64_t(identity_bytes_), hit_groups_}.serialize(out);
+        return HouseMapSettings{local_, std::uint64_t(capacity_), std::uint64_t(identity_bytes_), hit_groups_,learning_actors_}.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};
@@ -31,8 +31,9 @@ public:
         std::uint64_t capacity{}, bytes{};
         std::uint32_t magic{}, version{};
         std::vector<AvatarHitGroup> groups;
-        if (!r(magic)(version).ok || magic != house::magic("HMAP") || (version != 1 && version != 2) ||
-            !r(local)(capacity)(bytes).ok || (version == 2 && !r(groups).ok)) return false;
+        std::vector<std::string> actors;
+        if (!r(magic)(version).ok || magic != house::magic("HMAP") || version<1||version>3 ||
+            !r(local)(capacity)(bytes).ok || (version>=2 && !r(groups).ok)||(version>=3&&!r(actors).ok)) return false;
         if (capacity == 0 || capacity > 4096 || bytes < 2 || bytes > 4096 || local < 0 || std::uint64_t(local) >= capacity) return false;
         std::ranges::sort(groups, {}, &AvatarHitGroup::instance);
         for (std::size_t i=0;i<groups.size();++i) {
@@ -40,7 +41,13 @@ public:
             if (group.actor>=capacity || group.instance>UINT32_MAX || group.zone>AvatarHitGroup::limb || group.reserved ||
                 !(group.weight>0. && group.weight<=1.) || (i && groups[i-1].instance==group.instance)) return false;
         }
+        if(actors.size()>capacity)return false;
+        for(std::size_t i=0;i<actors.size();++i)
+            if(actors[i].empty()||actors[i].size()>=bytes||std::find(actors.begin(),actors.begin()+i,actors[i])!=actors.begin()+i)return false;
         hit_groups_=std::move(groups);
+        learning_actors_=std::move(actors);learning_ports_.clear();learning_feedback_ports_.clear();learning_sent_.clear();
+        for(const auto& actor:learning_actors_) {learning_ports_.push_back(actor+" map observation");learning_feedback_ports_.push_back(actor+" hit feedback");}
+        learning_sent_.resize(learning_actors_.size());
         local_ = local; capacity_ = std::size_t(capacity); identity_bytes_ = std::size_t(bytes);
         state_.clear(); sent_.clear(); console_sent_.clear(); avatar_sent_.clear(); network_sent_.clear();
         playback_pending_.reset();
@@ -51,7 +58,9 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return pins+16; }
+    int32_t live_use_pin() const {return pins+16+int32_t(learning_actors_.size());}
+    int32_t learning_hit_pin() const {return live_use_pin()+1;}
+    int32_t row_port_count() const override { return learning_hit_pin()+int32_t(learning_actors_.size()); }
     ToolRowPort row_port(int32_t pin) const override {
         if (pin < pins) return {ToolPortKind::Argument,0.f,.5f,console_pins[pin],sizeof(std::int64_t)};
         if (pin == pins) return {ToolPortKind::Argument,0.f,.8f,"orders",sizeof(MapOrder)};
@@ -69,7 +78,10 @@ public:
         if(pin==pins+12)return {ToolPortKind::Return,1.f,.85f,"admitted fire",sizeof(AdmittedFire)};
         if(pin==pins+13)return {ToolPortKind::Argument,0.f,.95f,"live fire",sizeof(LiveFireIntent)};
         if(pin==pins+14)return {ToolPortKind::Argument,0.f,.96f,"confirmed avatar impact",sizeof(ConfirmedAvatarImpact)};
-        return {ToolPortKind::Return,1.f,.96f,"avatar hit feedback",sizeof(AvatarHitFeedback)};
+        if(pin==pins+15)return {ToolPortKind::Return,1.f,.96f,"avatar hit feedback",sizeof(AvatarHitFeedback)};
+        if(pin==live_use_pin())return {ToolPortKind::Argument,0.f,.97f,"live actor use",sizeof(LiveUseIntent)};
+        if(pin>=learning_hit_pin())return {ToolPortKind::Return,1.f,.98f,learning_feedback_ports_.at(pin-learning_hit_pin()).c_str(),sizeof(AvatarHitFeedback)};
+        return {ToolPortKind::Return,1.f,.96f,learning_ports_.at(pin-pins-16).c_str(),sizeof(std::uint64_t)};
     }
     void execute_stack(ToolStackContext& context) override {
         context.succeeded = true;
@@ -122,12 +134,36 @@ public:
                 if(!ports.publish(ports.host,pins+12,&fire,sizeof(fire)))throw std::runtime_error("Cannot publish admitted live fire");
             }
         }
-        for(ConfirmedAvatarImpact hit{};ports.can_publish(ports.host,pins+15,1)&&
+        for(LiveUseIntent intent{};ports.can_publish(ports.host,pins+11,1)&&
+            ports.consume(ports.host,live_use_pin(),&intent,sizeof(intent),&size);) {
+            if(size!=sizeof(intent))continue;
+            if(const auto actor=live_actor(o,intent)) {
+                const AdmittedUse use{*actor,intent.eye,intent.direction};
+                if(!ports.publish(ports.host,pins+11,&use,sizeof(use)))throw std::runtime_error("Cannot publish admitted live actor use");
+            }
+        }
+        const auto feedback_connected=[&](int pin){return !ports.connected||ports.connected(ports.host,pin);};
+        const auto feedback_room=[&]() {
+            bool connected=feedback_connected(pins+15);
+            if(connected&&!ports.can_publish(ports.host,pins+15,1))return false;
+            for(std::size_t i=0;i<learning_actors_.size();++i) {
+                const int pin=learning_hit_pin()+int(i);
+                if(!feedback_connected(pin))continue;
+                connected=true;if(!ports.can_publish(ports.host,pin,1))return false;
+            }
+            return connected;
+        };
+        for(ConfirmedAvatarImpact hit{};feedback_room()&&
             ports.consume(ports.host,pins+14,&hit,sizeof(hit),&size);) {
             if(size!=sizeof(hit))continue;
             if(const auto feedback=confirmed_impact(o,hit)) {
-                if(!ports.publish(ports.host,pins+15,&*feedback,sizeof(*feedback)))
+                if(feedback_connected(pins+15)&&!ports.publish(ports.host,pins+15,&*feedback,sizeof(*feedback)))
                     throw std::runtime_error("Cannot publish avatar hit feedback");
+                for(std::size_t i=0;i<learning_actors_.size();++i) {
+                    const int pin=learning_hit_pin()+int(i);const auto actor=slot_of(o,learning_actors_[i]);
+                    if(actor>=0&&(std::uint64_t(actor)==feedback->shooter||std::uint64_t(actor)==feedback->victim)&&feedback_connected(pin)&&
+                        !ports.publish(ports.host,pin,&*feedback,sizeof(*feedback)))throw std::runtime_error("Cannot publish actor learning feedback");
+                }
                 if(feedback->stopped)column<std::int64_t>(o,"occupant_flags")[feedback->victim]|=frozen;
             }
         }
@@ -399,6 +435,8 @@ private:
         copy_state(pins+4,console_sent_);
         if(!ports.connected || ports.connected(ports.host,pins+8))copy_state(pins+8,avatar_sent_);
         if(!ports.connected || ports.connected(ports.host,pins+9))copy_state(pins+9,network_sent_);
+        for(std::size_t i=0;i<learning_actors_.size();++i)
+            if(ports.connected&&ports.connected(ports.host,pins+16+int(i)))copy_state(pins+16+int(i),learning_sent_[i]);
         ResidentPlace place{};
         if (const auto slot = slot_of(o,"Resident"); slot >= 0)
             place = {1.,double(flags[slot]),double(rooms[slot]),{feet[3*slot],feet[3*slot+1],feet[3*slot+2]},double(tag_)};
@@ -412,6 +450,8 @@ private:
     std::vector<double> state_, sent_, console_sent_, avatar_sent_, network_sent_;
     std::optional<MapPlaybackEvent> playback_pending_;
     std::vector<AvatarHitGroup> hit_groups_;
+    std::vector<std::string> learning_actors_,learning_ports_,learning_feedback_ports_;
+    std::vector<std::vector<double>> learning_sent_;
     ResidentPlace resident_sent_{-1.};
 };
 } // namespace

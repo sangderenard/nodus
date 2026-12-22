@@ -255,8 +255,13 @@ public:
     int32_t local_move_pin() const { return aim_pin()+1; }
     int32_t actor_use_pin() const {return local_move_pin()+1;}
     int32_t live_fire_pin() const {return actor_use_pin()+3;}
-    int32_t row_port_count() const override { return live_fire_pin()+1; }
+    int32_t actor_observation_pin() const {return live_fire_pin()+1;}
+    int32_t actor_live_use_pin() const {return actor_observation_pin()+int32_t(settings_.actors.size());}
+    int32_t row_port_count() const override { return actor_live_use_pin()+1; }
     ToolRowPort row_port(int32_t pin) const override {
+        if(pin==actor_live_use_pin())return {ToolPortKind::Return,1.f,.99f,"live actor use",sizeof(studio::machines::LiveUseIntent)};
+        if(pin>=actor_observation_pin())return {ToolPortKind::Return,1.f,.99f,
+            actor_observation_names_.at(pin-actor_observation_pin()).c_str(),sizeof(ActorWalkObservation)};
         if(pin==live_fire_pin())return {ToolPortKind::Return,1.f,.99f,"live fire",sizeof(studio::machines::LiveFireIntent)};
         if(pin==actor_use_pin())return {ToolPortKind::Argument,0.f,.99f,"admitted use",sizeof(studio::machines::AdmittedUse)};
         if(pin==actor_use_pin()+1)return {ToolPortKind::Return,1.f,.99f,"actor use ray",sizeof(studio::machines::ActorUseRay)};
@@ -710,23 +715,8 @@ private:
         }
         for (const auto& box : world.colliders) {
             if (box.pose < 0 || std::size_t(box.pose) >= world.poses.size()) continue;
-            const auto& pose=world.poses[box.pose];
-            const auto from=ray.eye-point(pose,box.center);
-            double enter=.02, leave=ray.reach;
-            for (int axis=0; axis<3 && enter<=leave; ++axis) {
-                const auto along=direction(pose,box.axes[axis]);
-                const auto speed=dot(ray.direction,along), offset=dot(from,along);
-                const auto extent=box.radius[axis]*dot(along,along);
-                if (std::abs(speed)<1e-8) {
-                    if (std::abs(offset)>extent) leave=-1.;
-                } else {
-                    const auto [near,far]=std::minmax({(-extent-offset)/speed,(extent-offset)/speed});
-                    enter=std::max(enter,near);
-                    leave=std::min(leave,far);
-                }
-            }
-            if (enter<=leave && enter<ray.reach) {
-                ray.reach=enter;
+            if (const auto hit=box.ray_hit(world.poses[box.pose],ray.eye,ray.direction,ray.reach)) {
+                ray.reach=*hit;
                 ray.blocked_pose=box.pose;
             }
         }
@@ -1022,9 +1012,10 @@ private:
         start(*world_, settings_);
         bake_actor_=static_cast<const WalkActor&>(*world_);
         bake_receipt_.reset();
-        actor_ports_.clear();actor_states_.clear();actor_pending_.reset();actor_cursor_=0;
+        actor_ports_.clear();actor_observation_names_.clear();actor_states_.clear();actor_pending_.reset();actor_cursor_=0;
         for(const auto& seat:settings_.actors) {
             actor_ports_.push_back(seat.identity+" order");actor_ports_.push_back(seat.identity+" receipt");
+            actor_observation_names_.push_back(seat.identity+" observation");
             WalkActor actor=static_cast<const WalkActor&>(*world_);
             actor.position=seat.eye;
             actor_states_.push_back({std::move(actor),seat.room});
@@ -1125,8 +1116,16 @@ private:
     }
     struct ResolvedCrossing { int64_t from{}, to{}; Vec approach{}; };
 
-    struct ActorState { WalkActor actor; std::int64_t room; };
-    struct ActorPending { std::size_t index; WalkReceipt receipt; bool moved{}; };
+    struct ActorState { WalkActor actor; std::int64_t room; bool observed{}; };
+    struct ActorPending { std::size_t index; WalkReceipt receipt; bool moved{},observed{}; };
+    bool send_actor_observation(WalkWorld& world,const ToolRowPortAccess& ports,std::size_t index,WalkReceipt receipt) {
+        const int pin=actor_observation_pin()+int(index);
+        if(!ports.connected||!ports.connected(ports.host,pin))return true;
+        const auto& state=actor_states_[index];
+        const ActorWalkObservation observation{receipt,state.room,world.eye(state.actor),state.actor.yaw,state.actor.pitch,
+            state.actor.height(),world.sensitivity,world.move_speed};
+        return ports.can_publish(ports.host,pin,1)&&ports.publish(ports.host,pin,&observation,sizeof(observation));
+    }
     void service_actors(WalkWorld& world,const ToolRowPortAccess& ports) {
         if(world.vertical_pending())return;
         if(actor_pending_) {
@@ -1141,18 +1140,27 @@ private:
                 if(!ports.can_publish(ports.host,actor_moves_pin(),1)||!ports.publish(ports.host,actor_moves_pin(),&move,sizeof(move)))return;
                 pending.moved=true;
             }
+            if(!pending.observed) {
+                if(!send_actor_observation(world,ports,pending.index,pending.receipt))return;
+                pending.observed=true;
+                state.observed=true;
+            }
             const int receipt=actor_pin()+2*int(pending.index)+1;
             if(!ports.can_publish(ports.host,receipt,1)||!ports.publish(ports.host,receipt,&pending.receipt,sizeof(pending.receipt)))return;
             actor_pending_.reset();
         }
         for(std::size_t offset=0;offset<actor_states_.size();++offset) {
             const auto index=(actor_cursor_+offset)%actor_states_.size();
+            auto& state=actor_states_[index];
+            if(!state.observed) {
+                if(!send_actor_observation(world,ports,index,{}))continue;
+                state.observed=true;
+            }
             const int pin=actor_pin()+2*int(index);
             WalkOrder order{};std::size_t bytes{};
             if(!ports.can_publish(ports.host,pin+1,1)||!ports.can_publish(ports.host,actor_moves_pin(),1)||
                 !ports.consume(ports.host,pin,&order,sizeof(order),&bytes))continue;
             if(bytes!=sizeof(order))throw std::runtime_error("Invalid actor walk order");
-            auto& state=actor_states_[index];
             auto result=-2;
             const auto op=order.command.operation;
             const auto& parameters=order.command.parameters;
@@ -1164,6 +1172,11 @@ private:
                     state.room=settings_.actors[index].room;result=0;
                 } else if(op==WalkOperation::fire) {
                     result=queue_fire(world,state.actor,settings_.actors[index].identity,ports)?0:-2;
+                } else if(op==WalkOperation::use&&ports.connected&&ports.connected(ports.host,actor_live_use_pin())) {
+                    studio::machines::LiveUseIntent use{};
+                    std::ranges::copy(settings_.actors[index].identity,use.identity.begin());
+                    use.eye=world.eye(state.actor);use.direction=world.heading(state.actor);
+                    if(ports.can_publish(ports.host,actor_live_use_pin(),1)&&ports.publish(ports.host,actor_live_use_pin(),&use,sizeof(use)))result=0;
                 } else if(op==WalkOperation::look||op==WalkOperation::use||op==WalkOperation::stop||op==WalkOperation::dial||
                          (op==WalkOperation::walk&&parameters[0]>0.&&parameters[0]<=.1&&std::hypot(parameters[1],parameters[2])<=1.000001)) {
                     result=world.apply(state.actor,order.command);
@@ -1191,6 +1204,7 @@ private:
     std::vector<double> live_camera_sent_;
     std::optional<studio::machines::InventoryPickupRay> aim_pending_;
     std::vector<std::string> actor_ports_;
+    std::vector<std::string> actor_observation_names_;
     std::vector<ActorState> actor_states_;
     std::optional<ActorPending> actor_pending_;
     std::size_t actor_cursor_{};

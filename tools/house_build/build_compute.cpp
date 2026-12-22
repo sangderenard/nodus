@@ -18,6 +18,7 @@
 #include "house/render_package_archive.h"
 
 #include "house/avatar_projector.h"
+#include "house/avatar_policy.h"
 #include "house/camera_rack.h"
 #include "house/field_init.h"
 #include "house/file_source.h"
@@ -2153,6 +2154,55 @@ void lay_projectile_boards(HouseBuild& h) {
     // into a disconnected launch.
 }
 
+void lay_avatar_learning(HouseBuild& h,Kinds& kinds) {
+    auto declarations=h.lines_of("map_avatar_learning");
+    if(declarations.empty())return;
+    auto walkers=h.lines_of("map_walk_board"),maps=h.lines_of("map_machine");
+    if(walkers.size()!=1||maps.size()!=1)throw std::runtime_error("Avatar learning needs the native walker and map");
+    const auto walker=q(walkers.front()),map=q(maps.front());
+    const auto map_board=q(maps.front()),map_chip=q(maps.front());
+    (void)map_board;
+    for(auto& declaration:declarations) {
+        const auto identity=q(declaration),owner=q(declaration),product=q(declaration);
+        if(!declaration||identity.empty()||owner.empty()||product.empty())throw std::runtime_error("Invalid avatar learning carrier");
+        // The certified chip retains every learned-weight/moment field. Until training targets are supplied,
+        // mount its actual inference socket and prediction socket; leave learning disabled in its own table.
+        auto design=design_of(h,kinds,product,owner);
+        if(nodus::machine::machine_contact(design,"inference_observation")<0||nodus::machine::machine_contact(design,"prediction")<0||
+            design.vectors.at("input_weight").size()!=384||design.vectors.at("hidden_bias").size()!=24||
+            design.vectors.at("output_weight").size()!=24||design.vectors.at("output_bias").size()!=1)
+            throw std::runtime_error(owner+": expected certified 8 x 16 avatar carrier");
+        std::erase_if(design.inputs,[](const auto& socket){return socket.first!="inference_observation";});
+        std::erase_if(design.outputs,[](const auto& socket){return socket.first!="prediction";});
+        design.values["learning"]=0.;
+        register_kind(kinds,product,design,owner);
+        auto* canvas=h.machine(h.place_parent(owner),owner_of(owner));
+        const auto carrier=add_table_machine(h.top,canvas,design,owner);
+        const std::string policy=owner+"/game controls";
+        Layout spec;spec.work.push_back(row_of("avatar_policy",AvatarPolicySettings{identity}));
+        int first{};
+        const int adapter=board(h,canvas,policy,cls("AvatarPolicy"),spec,&first);
+        const int inference=nodus::machine::machine_contact(design,"inference_observation");
+        const int prediction=nodus::machine::machine_contact(design,"prediction");
+        edge(canvas,adapter,pin(first,3),carrier,inference,tensor_fifo(1));
+        edge(canvas,carrier,prediction,adapter,pin(first,2),tensor_fifo(1));
+        if(!nodus_headless_set_port_empty(canvas,carrier,inference,nodus::kPortEmptyWait))
+            throw std::runtime_error("Cannot make avatar inference wait for its observations");
+        const auto control="@"+policy+".avatar_policy:";
+        const auto walk="@"+walker+".walk_collide:";
+        h.cable("@"+map+"/"+map_chip+".house_map:"+identity+" map observation > "+control+"map observation",
+                "bytes 8 slots 4 type abstract-tensor dtype 2 empty skip");
+        h.cable("@"+map+"/"+map_chip+".house_map:"+identity+" hit feedback > "+control+"avatar hit feedback",
+                "bytes "+std::to_string(sizeof(AvatarHitFeedback))+" slots 8 empty skip");
+        h.cable(walk+identity+" observation > "+control+"walker observation",
+                "bytes "+std::to_string(sizeof(ActorWalkObservation))+" slots 2 empty skip");
+        h.cable(control+"actor order > "+walk+identity+" order",
+                "bytes "+std::to_string(sizeof(WalkOrder))+" slots 1 empty skip");
+        h.cable(walk+identity+" receipt > "+control+"actor receipt",
+                "bytes "+std::to_string(sizeof(WalkReceipt))+" slots 1 empty skip");
+    }
+}
+
 void lay_learning(HouseBuild& h, Kinds& kinds) {
     std::string owner, product;
     for (auto& s : h.lines_of("map_learning")) {
@@ -2362,6 +2412,7 @@ void build_compute(HouseBuild& h) {
     lay_projectile_boards(h);
     Kinds kinds;
     lay_learning(h, kinds);
+    lay_avatar_learning(h,kinds);
     lay_tones(h, kinds);
     lay_resident(h);
 }

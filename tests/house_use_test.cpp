@@ -329,6 +329,7 @@ void independent_walker_channels() {
     Ports pins;
     const auto bake=tool.bake_pin(),actor=tool.actor_pin();
     for(int pin:{7,bake+1,bake+2,bake+3,actor+1,actor+3,tool.actor_moves_pin(),tool.local_move_pin()})pins.available[pin]=true;
+    pins.available[tool.actor_observation_pin()]=pins.available[tool.actor_observation_pin()+1]=true;
     ToolTableObject object{};
     object.field=[](void*,const char*,std::uint64_t* count,const char** storage)->void*{*count=0;*storage=nullptr;return nullptr;};
     pins.send(bake,WalkOrder{1,{WalkOperation::place,{5.,WalkActor::eye_height,2.,1.}}});
@@ -338,6 +339,12 @@ void independent_walker_channels() {
     assert(pins.take<WalkReceipt>(bake+1).ticket==1);
     assert(pins.take<WalkReceipt>(actor+1).ticket==2);
     assert(pins.take<WalkReceipt>(actor+3).ticket==3);
+    const auto first_spawn=pins.take<ActorWalkObservation>(tool.actor_observation_pin());
+    const auto first_look=pins.take<ActorWalkObservation>(tool.actor_observation_pin());
+    const auto second_spawn=pins.take<ActorWalkObservation>(tool.actor_observation_pin()+1);
+    const auto second_look=pins.take<ActorWalkObservation>(tool.actor_observation_pin()+1);
+    assert(first_spawn.receipt.ticket==0&&first_look.receipt.ticket==2&&first_look.eye[0]==3.&&first_look.yaw>first_spawn.yaw);
+    assert(second_spawn.receipt.ticket==0&&second_look.receipt.ticket==3&&second_look.eye[0]==4.&&second_look.yaw<second_spawn.yaw);
     const auto first=pins.take<studio::machines::MapOrder>(tool.actor_moves_pin());
     const auto second=pins.take<studio::machines::MapOrder>(tool.actor_moves_pin());
     assert(std::string(first.identity.data())=="NN-1" && first.feet[0]==3.);

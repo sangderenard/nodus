@@ -63,6 +63,7 @@ struct LiveFireIntent {
     std::array<char,64> identity{};
     std::array<double,3> eye{}, direction{};
 };
+using LiveUseIntent=LiveFireIntent;
 struct MapPlaybackEvent {
     enum Kind : std::uint64_t { present, use, trigger };
     Kind kind{present};
@@ -84,7 +85,7 @@ enum : int {
 inline constexpr int slot_values = 5;
 }
 // The row "house_map", made with no arguments: its settings are the local player's slot, the occupant capacity and
-// the identity bytes per occupant and authored avatar hit groups (row_settings.h). The settings in the row's own format (magic 'HMAP', version 2),
+// the identity bytes per occupant, authored avatar hit groups and learning subscribers (row_settings.h, 'HMAP' version 3),
 // for whoever lays the row.
 struct AvatarHitGroup {
     enum Zone : std::uint32_t { core, limb };
@@ -97,10 +98,11 @@ struct HouseMapSettings {
     std::int64_t local{0};
     std::uint64_t capacity{8}, identity_bytes{64};
     std::vector<AvatarHitGroup> hit_groups;
+    std::vector<std::string> learning_actors;
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        if (!house::open_settings(w, house::magic("HMAP"), 2) || !w(local)(capacity)(identity_bytes).ok) return false;
-        return w(hit_groups).ok;
+        if (!house::open_settings(w, house::magic("HMAP"), 3) || !w(local)(capacity)(identity_bytes).ok) return false;
+        return w(hit_groups)(learning_actors).ok;
     }
 };
 ITool* make_house_map();
