@@ -314,8 +314,8 @@ class GraphTransport:
                 while (result := self.consume("remote_result", RESULT.size)) is not None:
                     decoded = decode_result(result)
                     self.results[decoded["ticket"]] = decoded
-                    if decoded["reached"] and decoded["recording"]:
-                        self.current_node=decoded["ticket"]
+                    # A bake result is an archive receipt. Player location is
+                    # published separately by the viewer's presentation port.
                 if "recording_progress" in self.ports:
                     while (progress := self.consume("recording_progress",VCR_RECEIPT.size)) is not None:
                         ticket,frames,width,height,operation,status=VCR_RECEIPT.unpack(progress)
