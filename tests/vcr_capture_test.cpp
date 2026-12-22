@@ -170,12 +170,12 @@ int main(int argc,char** argv) {
         assert(std::filesystem::file_size(root/"take-25"/"panorama.json")>0);
         const auto standalone_image=nodus_tensor_create(NODUS_DTYPE_U8,3,shape);
         assert(standalone_image&&nodus_tensor_write(standalone_image,0,pixels.data(),pixels.size())==pixels.size());
-        const PanoramaFrame standalone{PanoramaRequest{26,{2.,3.,4.},9,4,2,1},standalone_image,8};
+        const PanoramaFrame standalone{PanoramaRequest{2601,{2.,3.,4.},9,4,2,1},standalone_image,8};
         if(geometry)pins.send(2,PanoramaGeometryFrame{standalone,sky,base});
         else if(environment)pins.send(2,PanoramaExposureFrame{standalone,sky});else pins.send(2,standalone);
         for(int i=0;i<5000 && pins.outputs[3].empty();++i){pins.run(*vcr);std::this_thread::sleep_for(std::chrono::milliseconds(1));}
-        const auto stationary=pins.take<PanoramaReceipt>(3);assert(stationary.ticket==26&&stationary.status==1);
-        assert(std::filesystem::file_size(root/"take-26"/"panorama.webp")>0&&!std::filesystem::exists(root/"take-26"/"frames.mkv"));
+        const auto stationary=pins.take<PanoramaReceipt>(3);assert(stationary.ticket==2601&&stationary.status==1);
+        assert(std::filesystem::file_size(root/"take-2601"/"panorama.webp")>0&&!std::filesystem::exists(root/"take-2601"/"frames.mkv"));
         if(environment) {
             std::ifstream metadata(root/"take-25"/"panorama.json");
             std::string line;
