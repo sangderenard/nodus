@@ -7,6 +7,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <iomanip>
+#include <set>
 #include <optional>
 #include <random>
 #include <sstream>
@@ -69,22 +71,40 @@ inline bool same_file(const std::filesystem::path& path,std::uintmax_t size,cons
 struct AssetRecord { std::string name,digest; std::uintmax_t size{}; };
 inline std::optional<std::vector<AssetRecord>> records(const std::filesystem::path& folder) {
     std::vector<AssetRecord> result;
-    for(const auto& asset:assets) {
-        const auto path=folder/asset.name;
+    std::set<std::string> names;
+    const auto add=[&](const std::string& name,bool required) {
+        if(names.contains(name))return true;
+        const auto path=folder/name;
         std::error_code error;
         const bool present=std::filesystem::is_regular_file(path,error);
-        if(!present) {
-            if(asset.required || (error && error!=std::errc::no_such_file_or_directory))return {};
-            continue;
-        }
+        if(!present)return !required && (!error || error==std::errc::no_such_file_or_directory);
         const auto size=std::filesystem::file_size(path,error);
         const auto digest=file_digest(path);
-        if(error || !digest)return {};
-        result.push_back({asset.name,*digest,size});
+        if(error || !digest)return false;
+        result.push_back({name,*digest,size});
+        names.insert(name);
+        return true;
+    };
+    for(const auto& asset:assets)if(!add(asset.name,asset.required))return {};
+    // Studio's property parser references authored curtain pose products by
+    // filename. Retain the exact referenced products, including custom names,
+    // rather than assuming a fixed number of curtain tracks.
+    std::ifstream property(folder/"studio-property.sdl.txt");
+    if(!property)return {};
+    std::set<std::string> tracks;
+    for(std::string line;std::getline(property,line);) {
+        const auto first=line.find_first_not_of(" \t");
+        if(first==std::string::npos || line.size()<=first+7 || line.compare(first,7,"curtain")!=0 ||
+           (line[first+7]!=' ' && line[first+7]!='\t'))continue;
+        std::istringstream row(line);
+        std::string key,name;
+        if(!(row>>key>>std::quoted(name)) || name.empty() || std::filesystem::path(name)!=std::filesystem::path(name).filename())return {};
+        tracks.insert(name);
     }
+    if(!property.eof() || property.bad())return {};
+    for(const auto& name:tracks)if(!add(name,true))return {};
     return result;
-}
-inline std::string manifest(const std::vector<AssetRecord>& records) {
+}inline std::string manifest(const std::vector<AssetRecord>& records) {
     std::ostringstream out;
     out<<"studio-render-package 1\n";
     for(const auto& asset:records)out<<asset.name<<' '<<asset.size<<' '<<asset.digest<<'\n';
