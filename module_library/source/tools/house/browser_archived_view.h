@@ -19,7 +19,8 @@ public:
     std::optional<BrowserPreviewBootstrap> prepare(const std::filesystem::path& archive,const PlaybackPresented& presented,
         std::uint64_t base,std::uint64_t result_address,const BrowserPhongPreviewOrder* resident,
         std::span<const BrowserPreviewRange> resident_ranges,std::uint64_t width=640,std::uint64_t height=360,
-        const std::filesystem::path& installed_package={},std::span<const std::uint32_t> resident_selection={}) {
+        const std::filesystem::path& installed_package={},std::span<const std::uint32_t> resident_selection={},
+        const std::array<std::uint64_t,8>& limits=studio_browser_preview_legacy_limits) {
         failure_="trusted camera and geometry";
         const ArchiveNodeReference node{presented.take_ticket,presented.frame_ordinal};
         const auto source=archived_node(archive,node);
@@ -46,7 +47,7 @@ public:
         const bool same_view=original_eye==source->eye && studio_view_dot(original_direction,presented.direction)>1.-1e-6 &&
             std::abs(view[phong_view_aspect]-double(width)/double(height))<1e-6 && view[11]!=0.;
         return pack(log,*source->geometry,node,source->eye,presented.direction,view[phong_view_fov],view,same_view,{},
-            base,result_address,resident,resident_ranges,width,height,resident_selection);
+            base,result_address,resident,resident_ranges,width,height,resident_selection,limits);
     }
     std::optional<BrowserPreviewBootstrap> prepare_live(const std::filesystem::path& archive,RecordedGeometryReference reference,
         const MapActorMovement& movement,std::uint64_t base,std::uint64_t result_address,const BrowserPhongPreviewOrder* resident,
@@ -76,14 +77,14 @@ public:
         } else if(lens[4]!=0.)fov=CameraOptics{lens[5],lens[6],lens[7],lens[8],lens[9],lens[10],lens[11],lens[12]}.field(aspect);
         if(!(fov>0.&&fov<179.))return {};
         return pack(log,reference,{},movement.eye,movement.direction,fov,{},false,movement.actor_slot,
-            base,result_address,resident,resident_ranges,width,height,resident_selection);
+            base,result_address,resident,resident_ranges,width,height,resident_selection,studio_browser_preview_limits);
     }
 private:
     std::optional<BrowserPreviewBootstrap> pack(const std::filesystem::path& log,RecordedGeometryReference reference,
         ArchiveNodeReference node,const StudioViewVector& eye,const StudioViewVector& direction,double fov,std::span<const double> view,
         bool same_view,std::optional<std::uint64_t> live_slot,std::uint64_t base,std::uint64_t result_address,
         const BrowserPhongPreviewOrder* resident,std::span<const BrowserPreviewRange> resident_ranges,std::uint64_t width,std::uint64_t height,
-        std::span<const std::uint32_t> resident_selection) {
+        std::span<const std::uint32_t> resident_selection,const std::array<std::uint64_t,8>& limits) {
         failure_="verified Blueprint bounds";
         if(!same_view && bounds_.size()!=placements_.size()*5)return {}; // old takes can only use their actual native filter
         const StudioViewFrustum frustum(eye,direction,fov,double(width)/height);
@@ -181,7 +182,6 @@ private:
         std::sort(glass_draws.begin(),glass_draws.end(),[](const auto& a,const auto& b){return a.depth!=b.depth?a.depth>b.depth:a.source<b.source;});
         for(const auto& glass:glass_draws)ranges.push_back(glass.range);
         draw.ranges=ranges.size();
-        const auto& limits=live_slot?studio_browser_preview_limits:studio_browser_preview_legacy_limits;
         if(draw.vertices>limits[0]/24 || draw.instances>limits[1]/sizeof(Instance)) {
             std::fprintf(stderr,"[browser archive view] selected %llu mesh bytes, %llu instance bytes, %llu ranges exceed card capacity\n",
                 (unsigned long long)(draw.vertices*24),(unsigned long long)(draw.instances*sizeof(Instance)),(unsigned long long)draw.ranges);

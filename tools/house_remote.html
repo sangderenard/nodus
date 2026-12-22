@@ -39,6 +39,7 @@
 </head>
 <body data-public-game="false">
 <header><h1>Marble Studio</h1><span id="room">Connecting</span></header>
+<div id="browser-live-controls" hidden><button id="browser-live-toggle">Play live (browser shader)</button><button id="browser-live-return" hidden>Return to recorded</button><span id="browser-live-status" role="status"></span><p id="browser-live-hint" hidden>WASD to move, click the live image to look, E to interact.</p></div>
 <canvas width="1280" height="720" id="view" aria-label="Recorded game transition"></canvas>
 <video id="transition" playsinline muted hidden aria-label="Recorded game transition"></video>
 <div id="panorama-stage"><canvas id="panorama-view" hidden aria-label="Look around the recorded location"></canvas><div id="portal-actions" aria-label="Travel portals" hidden></div></div>
@@ -46,7 +47,6 @@
 <button id="show-directions" hidden aria-pressed="false">Directions (N)</button>
 <label id="interaction-controls" hidden>Click action <select id="interaction-mode"><option value="approach">Approach</option><option value="back">Other side</option><option value="use">Use</option><option value="fire">Fire</option></select></label>
 <button id="traversal-pause" hidden>Pause traversal</button>
-<div id="browser-live-controls" hidden><button id="browser-live-toggle">Play live (browser shader)</button><button id="browser-live-return" hidden>Return to recorded</button><span id="browser-live-status" role="status"></span></div>
 <canvas id="browser-live-view" width="640" height="360" hidden aria-label="Live browser shader view"></canvas>
 <div id="live-touch-panel" hidden aria-label="Live touch controls">
   <p>Drag the image to look.</p>
@@ -59,8 +59,8 @@
 <button id="respawn" hidden>Respawn at the starting point</button>
 <details id="shared-map" hidden><summary>Shared house map</summary><p id="map-status" role="status"></p><canvas id="map-view" hidden aria-label="Native house map"></canvas><ul id="map-occupants" aria-label="Current map occupants"></ul></details>
 <details id="archive" hidden><summary>Recorded traversals</summary><div id="recordings"></div></details>
-<details id="browser-preview" hidden><summary>Optional browser GPU</summary>
-  <button id="browser-preview-toggle">Offer browser GPU</button><p id="browser-preview-status" role="status"></p>
+<details id="browser-preview" hidden><summary>Recorded-view GPU preview</summary>
+  <button id="browser-preview-toggle">Render recorded preview</button><p id="browser-preview-status" role="status">To move around in live mode, use Play live above.</p>
   <div style="display:flex;gap:16px;flex-wrap:wrap"><div><span>Own qualified preview</span><canvas id="browser-preview-own" width="160" height="160" hidden style="width:160px;aspect-ratio:1"></canvas></div>
   <div><span>Last native server preview</span><canvas id="browser-preview-server" width="160" height="160" hidden style="width:160px;aspect-ratio:1"></canvas></div></div>
 </details>
@@ -110,9 +110,10 @@
   let busy = false, page = null, token = publicGame ? "" : sessionStorage.getItem("nodusRemoteToken") || "";
   const sharedMap=document.querySelector("#shared-map"), mapView=document.querySelector("#map-view");
   const browserPreview=document.querySelector("#browser-preview"), browserPreviewButton=document.querySelector("#browser-preview-toggle");
-  let browserPreviewMounted=false, liveMode=false, liveMounted=false, liveSession=null, liveStop=null, liveSending=false, liveTimer=null, liveMouse=[0,0], liveActions=0;
+  let browserPreviewMounted=false,previewStop=null,liveMode=false, liveMounted=false, liveSession=null, liveStop=null, liveSending=false, liveTimer=null, liveMouse=[0,0], liveActions=0;
   const liveKeys=new Set(),liveControls=document.querySelector("#browser-live-controls"),liveButton=document.querySelector("#browser-live-toggle"),liveReturn=document.querySelector("#browser-live-return"),liveStatus=document.querySelector("#browser-live-status"),liveView=document.querySelector("#browser-live-view");
   const liveTouch=document.querySelector("#live-touch-panel"),touchPointers=new Map();
+  const liveHint=document.querySelector("#browser-live-hint");
   let lookPointer=null;
   const clearLiveInput=()=>{liveKeys.clear();liveMouse=[0,0];liveActions=0;touchPointers.clear();lookPointer=null;};
   async function liveControl() {
@@ -158,16 +159,17 @@
   for(const event of ["pointerup","pointercancel","lostpointercapture"])liveView.addEventListener(event,e=>{if(lookPointer?.id===e.pointerId)lookPointer=null;});
   document.addEventListener("mousemove",event=>{if(liveSession&&document.pointerLockElement===liveView){liveMouse[0]+=event.movementX;liveMouse[1]+=event.movementY;}});
   liveButton.addEventListener("click",async event=>{
+    previewStop?.();browserPreview.open=false;
     if(liveMounted){if(!liveSession&&!busy)liveMode=true;return;}
-    event.stopImmediatePropagation();if(busy||liveMode)return;
+    event.stopImmediatePropagation();if(busy||liveMode){liveStatus.textContent="Wait for the current recorded transition to finish before entering live mode.";return;}
     liveMode=true;liveButton.disabled=true;liveStatus.textContent="Loading the browser shader…";
     try {
       const {mountBrowserPreview}=await import("./assets/house_browser_preview.js");
       liveStop=mountBrowserPreview({button:liveButton,canvas:liveView,status:liveStatus,request,identity:avatarIdentity,credential:avatarCredential,live:true,hasNode:()=>!!cameraPose?.recording,
         requestView:()=>{lastPresentation="";presented(true);},onReady:session=>{
           liveSession=session;sessionStorage.setItem("marbleLiveActive","1");closePanorama();canvas.hidden=video.hidden=true;liveView.hidden=false;liveReturn.hidden=false;liveTouch.hidden=false;exits.hidden=respawnButton.hidden=interactionControls.hidden=true;
-          liveStatus.textContent="Live albedo view · WASD, click to look, E to interact";liveTimer=setInterval(liveControl,50);
-        },onStop:()=>{clearInterval(liveTimer);liveSession=null;clearLiveInput();liveReturn.hidden=liveTouch.hidden=true;liveMode=false;}});
+          liveHint.hidden=false;liveTimer=setInterval(liveControl,50);
+        },onStop:()=>{clearInterval(liveTimer);liveSession=null;clearLiveInput();liveReturn.hidden=liveTouch.hidden=liveHint.hidden=true;liveMode=false;}});
       liveMounted=true;liveButton.disabled=false;liveButton.click();
     }catch(error){liveMode=false;liveButton.disabled=false;liveStatus.textContent=error.message;}
   });
@@ -191,7 +193,7 @@
     const previewStatus=document.querySelector("#browser-preview-status");
     try {
       const {mountBrowserPreview}=await import("./assets/house_browser_preview.js");
-      mountBrowserPreview({button:browserPreviewButton,canvas:document.querySelector("#browser-preview-own"),
+      previewStop=mountBrowserPreview({button:browserPreviewButton,canvas:document.querySelector("#browser-preview-own"),
         serverCanvas:document.querySelector("#browser-preview-server"),status:previewStatus,request,nativeFrame,
         identity:avatarIdentity,requestView:()=>{lastPresentation="";presented();}});
       browserPreviewMounted=true;browserPreviewButton.click();

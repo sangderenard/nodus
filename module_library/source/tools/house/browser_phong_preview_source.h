@@ -154,7 +154,7 @@ public:
                        last_view_->direction==view.direction)return;
                     qualification_=false;second_=false;
                     source_=archived_.prepare(std::filesystem::u8path(config_.archive),view,base_,result_address_,resident_?&*resident_:nullptr,
-                        resident_ranges_,640,360,std::filesystem::u8path(config_.package),resident_selection_);
+                        resident_ranges_,640,360,std::filesystem::u8path(config_.package),resident_selection_,limits_);
                     if(source_)pending_view_=view;
                 }
             }
