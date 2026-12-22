@@ -54,6 +54,9 @@ class RemoteTransportTest(unittest.TestCase):
             shader.write_bytes(b"#version 300 es\nvoid main() {}\n")
             transport = TransportFixture({}, {})
             transport.render_shaders = root
+            transport.render_assets = root
+            geometry = root / "geometry.f32"
+            geometry.write_bytes(bytes(range(64)))
             server = ThreadingHTTPServer(("127.0.0.1", 0), handler_for(transport, root, "fixture-token"))
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
@@ -68,6 +71,22 @@ class RemoteTransportTest(unittest.TestCase):
                 response = connection.getresponse()
                 self.assertEqual(response.status, 200)
                 self.assertEqual(response.read(), shader.read_bytes())
+                connection.request("GET", "/api/render/assets/geometry.f32", headers={
+                    "Authorization": "Bearer fixture-token", "Range": "bytes=12-23"})
+                response = connection.getresponse()
+                self.assertEqual(response.status, 206)
+                self.assertEqual(response.getheader("Content-Range"), "bytes 12-23/64")
+                self.assertEqual(response.read(), geometry.read_bytes()[12:24])
+                connection.request("GET", "/api/render/assets/geometry.f32", headers={
+                    "Authorization": "Bearer fixture-token", "Range": "bytes=60-80"})
+                response = connection.getresponse()
+                self.assertEqual(response.status, 416)
+                response.read()
+                connection.request("GET", "/api/render/assets/studio-property.sdl.txt", headers={
+                    "Authorization": "Bearer fixture-token"})
+                response = connection.getresponse()
+                self.assertEqual(response.status, 404)
+                response.read()
             finally:
                 connection.close()
                 server.shutdown()

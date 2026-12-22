@@ -84,7 +84,8 @@ class GraphTransport:
         self.room_answers = {}
         self.failure = None
         self.report = False
-        self.render_shaders = (Path(map_path).parent if map_path else canvas.parent / "game") / "browser-shaders"
+        self.render_assets = Path(map_path).parent if map_path else canvas.parent / "game"
+        self.render_shaders = self.render_assets / "browser-shaders"
         self.portal_catalog = load_portal_catalog(map_path) if map_path else {}
         self._load_recordings(canvas.parent / "vcr")
         self._bind(library)
@@ -387,6 +388,33 @@ def handler_for(transport, recordings, token):
                 return False
             return True
 
+        def file_range(self, path, size, content_type, description):
+            first, last = 0, size - 1
+            requested = self.headers.get("Range")
+            if requested:
+                span = re.fullmatch(r"bytes=(\d+)-(\d+)", requested)
+                if not span:
+                    return self.json(416, {"error": "Use an explicit byte range"})
+                first, last = map(int, span.groups())
+                if not 0 <= first <= last < size:
+                    return self.json(416, {"error": f"Range outside {description}"})
+            self.send_response(206 if requested else 200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(last - first + 1))
+            if requested:
+                self.send_header("Content-Range", f"bytes {first}-{last}/{size}")
+            self.end_headers()
+            with path.open("rb") as stream:
+                stream.seek(first)
+                remaining = last - first + 1
+                while remaining:
+                    block = stream.read(min(remaining, 1024 * 1024))
+                    if not block:
+                        break
+                    self.wfile.write(block)
+                    remaining -= len(block)
+
         def do_POST(self):
             if not self.allowed():
                 return
@@ -518,6 +546,15 @@ def handler_for(transport, recordings, token):
                 return self.wfile.write(body)
             if not self.allowed():
                 return
+            if match := re.fullmatch(r"/api/render/assets/(geometry\.f32|material-assignments\.bin|pbr\.f32|phong\.f32|enamel\.f32|texstack\.f32|render-scene\.sdl\.txt)",self.path):
+                directory = getattr(transport, "render_assets", None)
+                if directory is None:
+                    return self.json(404, {"error": "Render asset unavailable"})
+                path = directory / match[1]
+                if not path.is_file():
+                    return self.json(404, {"error": "Render asset unavailable"})
+                content_type = "text/plain; charset=utf-8" if path.suffix == ".txt" else "application/octet-stream"
+                return self.file_range(path, path.stat().st_size, content_type, "render asset")
             if match := re.fullmatch(r"/api/render/shaders/(studio\.(?:vert|frag)\.glsl(?:\.json)?)", self.path):
                 directory = getattr(transport, "render_shaders", None)
                 if directory is None:
@@ -670,30 +707,7 @@ def handler_for(transport, recordings, token):
                 size=path.stat().st_size
             elif encoded:
                 size = path.stat().st_size
-            first, last = 0, size - 1
-            if requested := self.headers.get("Range"):
-                span = re.fullmatch(r"bytes=(\d+)-(\d+)", requested)
-                if not span:
-                    return self.json(416, {"error": "Use an explicit byte range"})
-                first, last = map(int, span.groups())
-                if not 0 <= first <= last < size:
-                    return self.json(416, {"error": "Range outside recording"})
-            self.send_response(206 if requested else 200)
-            self.send_header("Content-Type", "video/mp4" if kind == "playback" else "video/x-matroska" if encoded else "application/octet-stream")
-            self.send_header("Accept-Ranges", "bytes")
-            self.send_header("Content-Length", str(last - first + 1))
-            if requested:
-                self.send_header("Content-Range", f"bytes {first}-{last}/{size}")
-            self.end_headers()
-            with path.open("rb") as stream:
-                stream.seek(first)
-                remaining = last - first + 1
-                while remaining:
-                    block = stream.read(min(remaining, 1024 * 1024))
-                    if not block:
-                        break
-                    self.wfile.write(block)
-                    remaining -= len(block)
+            return self.file_range(path, size, "video/mp4" if kind == "playback" else "video/x-matroska" if encoded else "application/octet-stream", "recording")
     return Handler
 
 
