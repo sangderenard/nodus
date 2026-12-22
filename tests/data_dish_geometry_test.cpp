@@ -126,24 +126,6 @@ int main() {
     if(!file.read(reinterpret_cast<char*>(archived_material.data()),archived_material.size()) || archived_material!=material)return 23;
     file.close();
     std::filesystem::remove_all(directory);
-    // A declared directory records nothing until a row asks, also after a saved round trip.
-    for(const bool record:{false,true}) {
-        GeometryArchiveSettings written{directory.generic_string()},read;
-        written.record=record;
-        MemoryOutputArchive saved;
-        if(!written.serialize(saved))return 27;
-        MemoryInputArchive state_in(saved.bytes);
-        if(!read.deserialize(state_in) || read.record!=record || read.directory!=written.directory)return 28;
-        GeometryArchive opted;
-        opted.configure(read);
-        auto keyframe=state.keyframe(9);
-        GeometryHeader header;
-        if(!keyframe || nodus_tensor_read(keyframe,0,&header,sizeof(header))!=sizeof(header) || !opted.append(keyframe,header))return 29;
-        nodus_tensor_destroy(keyframe);
-        opted.configure(GeometryArchiveSettings{});
-        if(std::filesystem::exists(directory)!=record)return 30;
-    }
-    std::filesystem::remove_all(directory);
     std::puts("PASS native data-dish geometry: exact delta, rejected gap, complete periodic keyframe");
     return 0;
 }

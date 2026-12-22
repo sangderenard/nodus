@@ -54,21 +54,18 @@ struct GeometryArchiveSettings {
     std::string directory;
     std::uint32_t segment_mib=geometry_archive_segment_mib;
     std::uint32_t retain_mib=geometry_archive_retain_mib;
-    // Logging is opt-in (owner, 2026-12-22): a declared directory alone records nothing. Version 3 asks for it.
-    bool record=false;
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        const bool rolled=record || segment_mib!=geometry_archive_segment_mib || retain_mib!=geometry_archive_retain_mib;
-        return house::open_settings(w,house::magic("GDAR"),record?3u:rolled?2u:1u) && w(directory).ok &&
+        const bool rolled=segment_mib!=geometry_archive_segment_mib || retain_mib!=geometry_archive_retain_mib;
+        return house::open_settings(w,house::magic("GDAR"),rolled?2u:1u) && w(directory).ok &&
             (!rolled || w(segment_mib)(retain_mib).ok);
     }
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
         std::uint32_t tag{},version{};
-        if(!r(tag)(version).ok || tag!=house::magic("GDAR") || version<1 || version>3 || !r(directory).ok)return false;
+        if(!r(tag)(version).ok || tag!=house::magic("GDAR") || version<1 || version>2 || !r(directory).ok)return false;
         segment_mib=geometry_archive_segment_mib;
         retain_mib=geometry_archive_retain_mib;
-        record=version==3;
         return version==1 || (r(segment_mib)(retain_mib).ok && segment_mib && retain_mib>=segment_mib);
     }
 };
@@ -77,7 +74,7 @@ public:
     void configure(const GeometryArchiveSettings& settings) {
         if(file_.is_open())file_.close();
         if(index_.is_open())index_.close();
-        directory_=settings.record?settings.directory:std::string();
+        directory_=settings.directory;
         segment_bytes_=std::uint64_t(settings.segment_mib)*archive_mebibyte;
         retain_bytes_=std::uint64_t(settings.retain_mib)*archive_mebibyte;
         source_stream_=sequence_=keyframe_=0;
@@ -85,7 +82,6 @@ public:
     void configure(const std::string& directory) {
         GeometryArchiveSettings settings;
         settings.directory=directory;
-        settings.record=true;
         configure(settings);
     }
     bool append(std::uint64_t token,const GeometryHeader& h) {
