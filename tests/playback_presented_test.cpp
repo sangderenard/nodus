@@ -33,6 +33,7 @@ int main() {
     config.directory=root.generic_string();
     config.reserved={"Player","Resident","Bake"};
     config.capacity=8;
+    config.refinement_observation=true;
     config.navigation.rooms={{"lower",{{{0,0,0},{2,0,0},{0,0,2},0}}},
                              {"upper",{{{3,3,0},{2,0,0},{0,0,2},0}}}};
     MemoryOutputArchive settings;
@@ -45,8 +46,9 @@ int main() {
     const auto named=[&](const char* name) { event.identity.fill(0); std::copy_n(name,std::strlen(name),event.identity.begin()); };
     named("Avatar");
     p.available[1]=true;
+    p.available[6]=true;
     p.send(0,event); p.run(*row); // a partial index cannot affect the map
-    assert(p.outputs[1].empty());
+    assert(p.outputs[1].empty() && p.outputs[6].empty());
     std::filesystem::rename(take/"camera.frames.part",take/"camera.frames");
     p.run(*row); // recorder completion by itself does not update avatar state
     assert(p.outputs[1].empty());
@@ -57,18 +59,22 @@ int main() {
     p.run(*row);
     const auto first=p.take<MapOrder>(1);
     assert(first.kind==MapOrder::occupant && first.a==0 && first.feet==Vec({1.,0.,1.}) && first.identity==event.identity);
+    const auto first_node=p.take<ArchiveNodeReference>(6);
+    assert(first_node.take_ticket==25 && first_node.frame_ordinal==0);
     event.frame_ordinal=1;
     named("Player"); p.send(0,event); p.run(*row);
     assert(p.outputs[1].empty());
     named("Second"); p.send(0,event); p.run(*row);
     const auto second=p.take<MapOrder>(1);
     assert(second.a==1 && std::abs(second.feet[1]-3.)<1e-9 && second.identity==event.identity);
+    assert(p.take<ArchiveNodeReference>(6).frame_ordinal==1);
     event.frame_ordinal=2; p.send(0,event); p.run(*row);
     event.frame_ordinal=100; p.send(0,event); p.run(*row);
     event.frame_ordinal=3; p.send(0,event); p.run(*row); // fixed image cannot claim another look direction
     assert(p.outputs[1].empty());
     event.direction={0.,0.,1.}; p.send(0,event); p.run(*row);
     assert(p.take<MapOrder>(1).a==0);
+    assert(p.take<ArchiveNodeReference>(6).frame_ordinal==3);
     event.direction={2.,0.,0.}; p.send(0,event); p.run(*row);
     assert(p.outputs[1].empty());
     // The arrival panorama is independently recorded and points to the upper room, even when
@@ -80,8 +86,9 @@ int main() {
     event.frame_ordinal=playback_panorama_frame;
     event.direction={0.,1.,0.}; p.send(0,event); p.run(*row);
     assert(p.take<MapOrder>(1).a==1);
+    assert(p.take<ArchiveNodeReference>(6).frame_ordinal==playback_panorama_frame);
     event.direction={0.,0.,-1.}; p.send(0,event); p.run(*row);
-    assert(p.take<MapOrder>(1).a==1);
+    assert(p.take<MapOrder>(1).a==1 && p.outputs[6].empty());
     // A use is the current displayed frame, not arbitrary historical footage or a caller-supplied world pose.
     auto use=event;use.direction={-1.,0.,0.};
     p.send(4,PlaybackEvent{PlaybackEvent::use,0,use});p.run(*row);

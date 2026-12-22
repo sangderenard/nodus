@@ -960,7 +960,8 @@ endforeach()
 
 target_link_libraries(video_routing_test PRIVATE ${NODUS_LINK_LIBS})
 target_sources(video_routing_test PRIVATE module_library/source/tools/house/phong_board.cpp
-  module_library/source/tools/house/file_source.cpp)
+  module_library/source/tools/house/file_source.cpp
+  module_library/source/tools/archive_refinement_candidates.cpp)
 
 add_executable(sheet_motion_controls_test tests/sheet_motion_controls_test.cpp
   module_library/source/tools/house/board_timing_card.cpp module_library/source/tools/house/board_controls.cpp

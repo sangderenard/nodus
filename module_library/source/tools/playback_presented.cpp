@@ -87,14 +87,17 @@ public:
         pending_.reset(); pending_shot_.reset(); ordered_pending_.reset(); presented_.clear();
         return true;
     }
-    int32_t row_port_count() const override { return 6; }
+    int32_t row_port_count() const override { return settings_.refinement_observation?7:6; }
     ToolRowPort row_port(int32_t pin) const override {
         if (!pin) return {ToolPortKind::Argument,0.f,.5f,"presented",sizeof(PlaybackPresented)};
         if (pin==1) return {ToolPortKind::Return,1.f,.5f,"occupant",sizeof(MapOrder)};
         if (pin==2) return {ToolPortKind::Argument,0.f,.8f,"trigger",sizeof(PlaybackTrigger)};
         if(pin==3)return {ToolPortKind::Return,1.f,.8f,"shot_request",sizeof(ShotRequest)};
         if(pin==4)return {ToolPortKind::Argument,0.f,.9f,"events",sizeof(PlaybackEvent)};
-        return {ToolPortKind::Return,1.f,.9f,"ordered map",sizeof(MapPlaybackEvent)};
+        if(pin==5)return {ToolPortKind::Return,1.f,.9f,"ordered map",sizeof(MapPlaybackEvent)};
+        if(pin==6 && settings_.refinement_observation)
+            return {ToolPortKind::Return,1.f,.95f,"accepted node observation",sizeof(ArchiveNodeReference)};
+        return {};
     }
     void execute_stack(ToolStackContext& context) override {
         context.succeeded=true;
@@ -144,12 +147,19 @@ private:
         order.identity=event.identity;
         return Pending{order,identity,{event.take_ticket,event.frame_ordinal,*pose}};
     }
-    void remember(const Pending& pending) {
+    void remember(const Pending& pending,const ToolRowPortAccess& p) {
         auto& history=presented_[pending.identity];
         const auto& frame=pending.frame;
+        const bool changed=history.empty() || history.back().ticket!=frame.ticket || history.back().ordinal!=frame.ordinal;
         std::erase_if(history,[&](const PresentedFrame& previous){return previous.ticket==frame.ticket&&previous.ordinal==frame.ordinal;});
         history.push_back(frame);
         if(history.size()>presentation_history)history.pop_front();
+        // This is a current presentation observation (most recent cable),
+        // not an accepted render order. It never blocks the actual map update.
+        if(changed && settings_.refinement_observation && p.connected && p.connected(p.host,6) && p.can_publish(p.host,6,1)) {
+            const ArchiveNodeReference node{frame.ticket,frame.ordinal};
+            p.publish(p.host,6,&node,sizeof(node));
+        }
     }
     bool ordered(const ToolRowPortAccess& p) {
         if(!ordered_pending_) {
@@ -167,7 +177,7 @@ private:
             if(pending) {
                 map.frame={pending->order.identity,pending->order.a,pending->order.feet,pending->frame.pose.eye,pending->frame.pose.direction};
                 if(!p.publish(p.host,5,&map,sizeof(map)))return false;
-                remember(*pending);
+                remember(*pending,p);
             }
         } else {
             const auto candidate=use_candidate(event.frame);
@@ -190,7 +200,7 @@ private:
             if(!pending_)return true;
         }
         if (p.publish(p.host,1,&pending_->order,sizeof(MapOrder))) {
-            remember(*pending_);
+            remember(*pending_,p);
             pending_.reset();
             return true;
         }

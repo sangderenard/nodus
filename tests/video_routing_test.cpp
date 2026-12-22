@@ -3,6 +3,7 @@
 #include "nodus_shell_contract.h"
 #include "house/phong_board.h"
 #include "house/archive_node.h"
+#include "house/archive_refinement_candidates.h"
 #include "house_render_archive_fixture.h"
 #include <chrono>
 #include "house/phong_view_packet.h"
@@ -199,6 +200,38 @@ static void deferred_refinement_priority() {
     nodus_tensor_destroy(packet);
     geometry.configure({});
 
+    // The native producer consumes actual accepted observations and VCR
+    // completion receipts, retaining one slice cursor rather than a queue.
+    auto candidates=std::unique_ptr<ITool>(make_archive_refinement_candidates());
+    MemoryOutputArchive candidate_settings;
+    assert((ArchiveRefinementCandidateSettings{archive.generic_string(),1,0,8,4}.serialize(candidate_settings)));
+    MemoryInputArchive candidate_input(candidate_settings.bytes);
+    assert(candidates->deserialize(candidate_input));
+    house_test::Ports cp;
+    cp.send(0,ArchiveNodeReference{71,0});
+    cp.send(1,PanoramaReceipt{71,1});
+    cp.send(2,VcrReceipt{71,1,8,4,VcrOperation::finish,1});
+    cp.run(*candidates);
+    assert(cp.inputs[0].size()==1 && cp.inputs[1].size()==1 && cp.inputs[2].size()==1);
+    cp.available[3]=cp.available[4]=cp.available[5]=true;
+    cp.run(*candidates);
+    assert(cp.take<ArchiveRefinementRequest>(3).variant.node.frame_ordinal==0 && cp.outputs[4].empty());
+    cp.run(*candidates);
+    assert(cp.take<ArchiveRefinementRequest>(4).variant.node.frame_ordinal==playback_panorama_frame);
+    cp.run(*candidates);
+    const auto slice_candidate=cp.take<ArchiveRefinementRequest>(5);
+    assert(slice_candidate.variant.node.frame_ordinal==0);
+    cp.run(*candidates);
+    assert(cp.outputs[5].empty());
+    const auto variant=take/"variants"/panorama_variant_name(slice_candidate.variant,slice_candidate.width);
+    std::filesystem::create_directories(variant);
+    const RecordedPanoramaVariant completed{house::magic("VCQV"),1,{slice_candidate.variant,8,4,1,0}};
+    std::ofstream native(variant/"variant.native",std::ios::binary);
+    native.write(reinterpret_cast<const char*>(&completed),sizeof(completed));native.close();
+    std::ofstream image(variant/"panorama.webp",std::ios::binary);image.put('x');image.close();
+    cp.send(0,ArchiveNodeReference{71,0});
+    cp.run(*candidates);
+    assert(cp.outputs[3].empty()); // durable completed variant needs no duplicate request
     // Existing arrival and current frame are ordered before any deferred work.
     p.send(phong_panorama_pin,panorama);
     p.send(3,PhongRequest{1280,720,1,0,41});
@@ -224,7 +257,9 @@ static void deferred_refinement_priority() {
     run();
     assert(p.outputs[phong_refinement_source_pin].empty());
     std::filesystem::remove_all(home);
-}int main() {
+}
+
+int main() {
     startup_and_backpressure();
     deferred_refinement_priority();
     auto row = std::unique_ptr<ITool>(make_video_switch());

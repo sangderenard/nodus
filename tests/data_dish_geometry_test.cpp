@@ -105,6 +105,11 @@ int main() {
     const auto patch=geometry_archive_index(directory,{first.sequence,first.sequence+1});
     if(!key || key->packet_offset!=sizeof(GeometryArchiveHeader) || !patch || patch->keyframe_sequence!=first.sequence ||
        patch->packet_offset<=key->packet_offset || geometry_archive_index(directory,{first.sequence,first.sequence+2}))return 15;
+    const auto original=geometry_archive_pose(directory,{first.sequence,first.sequence},1);
+    const auto changed_pose=geometry_archive_pose(directory,{first.sequence,first.sequence+1},1);
+    const auto held_pose=geometry_archive_pose(directory,{first.sequence,first.sequence+1},0);
+    if(!original || (*original)[0]!=2.f || !changed_pose || *changed_pose!=two ||
+       !held_pose || *held_pose!=one || geometry_archive_pose(directory,{first.sequence,first.sequence+1},2))return 24;
     const auto archived=geometry_archive_render_inputs(directory,{first.sequence,first.sequence+1});
     if(!archived || archived->size()!=2 || (*archived)[0].channel!=40 || (*archived)[1].channel!=33 ||
        geometry_archive_render_inputs(directory,{first.sequence,first.sequence}))return 22;

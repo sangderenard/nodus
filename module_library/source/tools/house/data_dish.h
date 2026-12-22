@@ -155,6 +155,40 @@ struct GeometrySlice {
 };
 using GeometryMeshes=std::map<std::uint32_t,GeometrySlice>;
 using GeometryPose=std::array<float,16>;
+// Find only the requested archived pose. The source packet index already
+// identifies the preceding producer keyframe. No scene or mesh is loaded,
+// and older v1 geometry logs remain usable for trusted geometric picks.
+inline std::optional<GeometryPose> geometry_archive_pose(const std::filesystem::path& directory,
+                                                         RecordedGeometryReference reference,std::uint32_t pose) {
+    const auto selected=geometry_archive_index(directory,reference);
+    if(!selected)return {};
+    const auto path=directory/("geometry-"+std::to_string(reference.source_stream))/"packets.sgd";
+    std::ifstream file(path,std::ios::binary);
+    for(std::uint64_t sequence=reference.sequence;;--sequence) {
+        const auto entry=geometry_archive_index(directory,{reference.source_stream,sequence});
+        if(!entry || entry->keyframe_sequence!=selected->keyframe_sequence)return {};
+        file.clear();
+        file.seekg(std::streamoff(entry->packet_offset));
+        std::uint64_t bytes{};
+        GeometryHeader header{};
+        if(!file.read(reinterpret_cast<char*>(&bytes),sizeof(bytes)) ||
+           !file.read(reinterpret_cast<char*>(&header),sizeof(header)) ||
+           header.pose_count<=pose || header.pose_changes>header.pose_count ||
+           bytes<sizeof(header) || std::uint64_t(header.pose_changes)*sizeof(PoseChange)>bytes-sizeof(header))return {};
+        std::array<PoseChange,256> changes;
+        for(std::uint32_t at=0;at<header.pose_changes;) {
+            const auto count=std::min<std::uint32_t>(std::uint32_t(changes.size()),header.pose_changes-at);
+            if(!file.read(reinterpret_cast<char*>(changes.data()),std::streamsize(count*sizeof(PoseChange))))return {};
+            for(std::uint32_t i=0;i<count;++i) {
+                const auto& change=changes[i];
+                if(change.mode!=pose_replace || change.pose>=header.pose_count)return {};
+                if(change.pose==pose)return change.matrix;
+            }
+            at+=count;
+        }
+        if(sequence==selected->keyframe_sequence)return {};
+    }
+}
 
 // Version 2 is a native archive packet. Its prefix is the ordinary SGD1
 // geometry delta; the trailer carries changed, already-received raster inputs.
