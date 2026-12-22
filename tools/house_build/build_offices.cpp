@@ -1065,6 +1065,15 @@ void lay_player_controls(HouseBuild& h) {
             !nodus_headless_set_module_exec_mode(transmitter.canvas,table,3))
             throw std::runtime_error("Cannot schedule the in-game radio transmitter");
         refresh(transmitter);
+        for(auto& tv:h.lines_of("map_video_lab_tv")) {
+            const auto name=word(tv,"Lab TV board");
+            auto matrices=h.lines_of("map_video_matrix");
+            if(matrices.empty())throw std::runtime_error("Radio TV needs its video matrix");
+            const auto matrix=word(matrices.front(),"Video matrix board");
+            constexpr const char* signal="bytes 8 slots 2 type abstract-tensor dtype 16 empty skip";
+            h.cable("@"+matrix+".*:tv_video > @"+mast+".radio_broadcast:programme video",std::string(signal)+" medium dvi");
+            h.cable("@"+mast+".radio_broadcast:radio video > @"+name+" screen input.pixel_hold:0",std::string(signal)+" medium radio");
+        }
     }
 
     if (!readers.empty()) {
@@ -1162,6 +1171,16 @@ void lay_data_dish(HouseBuild& h) {
         port_out(canvas,"recording_progress",table,contact(row,7),fifo(sizeof(VcrReceipt),1,1));
         if(!h.raster_board().empty())
             port_out(canvas,"data_bake_camera",table,contact(row,9),fifo(sizeof(RecordedCameraPose),4));
+        for(auto& recording:h.lines_of("map_video_lab_vcr")) {
+            const auto recorder=word(recording,"Lab VCR board");
+            const auto session="@"+recorder+"/Remote decision.remote_session:";
+            h.cable("@"+name+".data_dish:decision out > "+session+"decision request",
+                    "bytes "+std::to_string(sizeof(studio::navigation::JourneyRequest))+" slots 4 empty skip");
+            h.cable(session+"decision result > @"+name+".data_dish:result in",
+                    "bytes "+std::to_string(sizeof(RemoteDecisionResult))+" slots 4 empty skip");
+            h.cable(session+"recording progress > @"+name+".data_dish:progress in",
+                    "bytes "+std::to_string(sizeof(VcrReceipt))+" slots 1 keep 1 empty skip");
+        }
     }
     if(h.has("map_video_lab_vcr") && h.has("map_occupancy") && h.pather_installed()){
         port_in(canvas,"playback_presented",table,contact(row,12),fifo(sizeof(PlaybackPresented),64));

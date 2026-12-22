@@ -1264,13 +1264,10 @@ void lay_video(HouseBuild& h, const Rack* rack) {
         for (auto& t : h.lines_of("map_video_lab_tv")) {
             const auto name=q(t);
             const auto receiver = lay_receiver(h, parent, name, true);
-            auto antennas=h.lines_of("map_antenna_driver");
-            if(h.has("map_av_dish") && !antennas.empty()){
-                const auto mast=q(antennas.front());
-                constexpr const char* signal="bytes 8 slots 2 type abstract-tensor dtype 16 empty skip";
-                h.cable("@"+board_name+".*:tv_video > @"+mast+".radio_broadcast:programme video",std::string(signal)+" medium dvi");
-                h.cable("@"+mast+".radio_broadcast:radio video > @"+name+" screen input.pixel_hold:0",std::string(signal)+" medium radio");
-            } else edge(parent, matrix.holder, pin(matrix.row, matrix.output(2)), receiver.holder, pin(receiver.row, 0),
+            // The radio transmitter is laid by the offices stage; its two
+            // cables are connected there after both endpoint tables exist.
+            if(!h.has("map_av_dish") || !h.has("map_antenna_driver"))
+                edge(parent, matrix.holder, pin(matrix.row, matrix.output(2)), receiver.holder, pin(receiver.row, 0),
                         tensor_fifo(2));
             // The Lab TV's picture (its screen input's out) is the raster's port 17.
             if (rack && rack->raster >= 0) {
@@ -1315,17 +1312,7 @@ void lay_video(HouseBuild& h, const Rack* rack) {
             const auto clock=board(h,recorder,name+"/Decision clock",cls("DecisionClock"),clock_layout,&clock_pin);
             const auto dvi_in=port_in(recorder,"dvi_in",tap,pin(tap_pin,0),tensor_fifo(2));
             const auto dvi_out=port_out(recorder,tap,pin(tap_pin,2),"dvi_out",tensor_fifo(2));
-            auto data_dishes=h.lines_of("map_data_dish");
-            if(!data_dishes.empty()){
-                const auto dish=q(data_dishes.front());
-                const auto session_place="@"+name+"/Remote decision.remote_session:";
-                h.cable("@"+dish+".data_dish:decision out > "+session_place+"decision request",
-                        "bytes "+std::to_string(sizeof(studio::navigation::JourneyRequest))+" slots 4 empty skip");
-                h.cable(session_place+"decision result > @"+dish+".data_dish:result in",
-                        "bytes "+std::to_string(sizeof(studio::machines::RemoteDecisionResult))+" slots 4 empty skip");
-                h.cable(session_place+"recording progress > @"+dish+".data_dish:progress in",
-                        "bytes "+std::to_string(sizeof(studio::machines::VcrReceipt))+" slots 1 keep 1 empty skip");
-            } else {
+            if(!h.has("map_data_dish")) {
                 port_in(recorder,"remote_decision",session,pin(session_pin,0),bytes_fifo(sizeof(studio::navigation::JourneyRequest),4));
                 port_out(recorder,session,pin(session_pin,5),"remote_result",bytes_fifo(sizeof(studio::machines::RemoteDecisionResult),4));
             }
@@ -1342,7 +1329,7 @@ void lay_video(HouseBuild& h, const Rack* rack) {
             const auto recorded_pose=bytes_fifo(sizeof(RecordedCameraPose),2);
             const auto pose_port=port_in(recorder,"recorded_camera_pose",tap,pin(tap_pin,4),recorded_pose);
             edge(parent,rack->raster,pin(rack->raster_row,raster_recorded_pose_pin),holder,pin(row,pose_port),recorded_pose);
-            if(data_dishes.empty())port_out(recorder,session,pin(session_pin,10),"recording_progress",bytes_fifo(sizeof(VcrReceipt),1,true));
+            if(!h.has("map_data_dish"))port_out(recorder,session,pin(session_pin,10),"recording_progress",bytes_fifo(sizeof(VcrReceipt),1,true));
             port_in(recorder,"backbone_decision",session,pin(session_pin,11),bytes_fifo(sizeof(studio::navigation::JourneyRequest),4));
             edge(recorder,clock,pin(clock_pin,0),session,pin(session_pin,6),bytes_fifo(sizeof(double),1, true));
             for (const auto contact:{pin(tap_pin,0),pin(tap_pin,1),pin(tap_pin,4)})

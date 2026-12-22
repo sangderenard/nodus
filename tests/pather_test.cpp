@@ -116,6 +116,27 @@ int main(int argc,char** argv) {
             for (int tick=0;tick<4000 && !outcome;++tick) outcome=follower.tick(world,.02);
             std::cout<<"Garden arrival: "<<world.position[0]<<","<<world.position[1]<<","<<world.position[2]<<" reached "<<(outcome && outcome->status)<<"\n";
             CHECK(outcome && outcome->status);
+            // The freight apron was once isolated from both rear gates.
+            // Test the actual previously recorded arrival as the start of
+            // each native journey; querying either room must leave it there.
+            const Position apron{29.099460195564074,4.65,-5.2817219128491111,WalkActor::eye_height};
+            for(const auto* courtyard_name:{"east_courtyard","west_courtyard"}) {
+                const auto courtyard=room(courtyard_name);
+                const auto gate=portal(garden,courtyard);
+                CHECK(courtyard<int(fixture.rooms.size()) && gate<int(fixture.doors.size()));
+                fixture.spawn=garden;
+                actual.install(fixture);
+                actual.observe(apron);
+                CHECK(actual.room()==garden);
+                const auto choices=actual.decisions_at(courtyard);
+                CHECK(choices.room==courtyard && actual.room()==garden);
+                const auto approach_gate=actual.begin_journey({105,garden,gate},search);
+                CHECK(approach_gate.action==JourneyAction::approach_portal);
+                for(int i=0;i<100000&&!search.step(fixture,4096);++i){}
+                path=actual.complete_journey(approach_gate,search);
+                CHECK(!path.empty());
+                std::cout<<"Private garden to "<<courtyard_name<<", "<<path.size()<<" waypoints\n";
+            }
             return 0;
         }
         Routes actual;
