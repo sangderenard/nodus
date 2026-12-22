@@ -1049,8 +1049,14 @@ target_compile_definitions(canvas_save_whole_test PRIVATE NODUS_REPO_ROOT="${CMA
 # The saved house loaded in a fresh process, as the shell loads it, and walked (tools/house_load/house_load.cpp).
 add_executable(nodus_house_load ${CMAKE_CURRENT_SOURCE_DIR}/tools/house_load/house_load.cpp)
 target_include_directories(nodus_house_load PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
-target_link_libraries(nodus_house_load PRIVATE nodus_headless nodus_tensor_core)
+target_link_libraries(nodus_house_load PRIVATE nodus_headless nodus_tensor_core canvas_tables_static)
 target_compile_features(nodus_house_load PUBLIC cxx_std_20)
+add_executable(house_retain_fields_test tests/house_retain_fields_test.cpp)
+target_include_directories(house_retain_fields_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(house_retain_fields_test PRIVATE nodus_headless)
+target_compile_features(house_retain_fields_test PRIVATE cxx_std_20)
+add_dependencies(house_retain_fields_test nodus_house_load)
+add_test(NAME house_retain_fields_test COMMAND house_retain_fields_test $<TARGET_FILE:nodus_house_load> ${CMAKE_CURRENT_BINARY_DIR}/retain-fields-fixture)
 # The house, laid once with Nodus's building calls and saved as a canvas (tools/house_build/house_build.h).
 file(GLOB NODUS_HOUSE_BUILD_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/tools/house_build/*.cpp)
 add_executable(nodus_still_save ${CMAKE_CURRENT_SOURCE_DIR}/tools/still_save/still_save.cpp)

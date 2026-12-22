@@ -2,6 +2,8 @@
 // tables, rows and plugin rows. Rows whose tool the load could not make are reported by the load itself (stderr
 // "no registered tool"). Usage: nodus_house_load <house.canvas> [--save=<house.canvas>] [--run=<seconds>]
 // --save writes a separate copy. With --run, save the powered house after stopping its scheduler.
+// --retain-from and repeated --retain=<table identity>:<field> transfer explicitly named table fields from a
+// prior canvas into a newly laid canvas. No graph steps occur, and all class layouts must match before saving.
 // --run runs the house on its own clock (60 Hz) for that long, as the shell does: it puts a 1280x720 focused window,
 // the clock, the adapter and the input on the shell ports, and takes the frames off shell.display, then reports how
 // many frames came, their size, and when the first came. In the second half it holds W with the pointer captured,
@@ -12,6 +14,7 @@
 #include "house/phong_board.h"
 #include <cmath>
 #include "nodus_headless_abi.h"
+#include "table_object.h"
 #include "graph_dump.h"
 #include "nodus_shell_contract.h"
 #include "port_empty.h"
@@ -24,12 +27,105 @@
 #include <algorithm>
 #include <cstdio>
 #include <map>
+#include <memory>
+#include <limits>
+#include <set>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 #include <thread>
 
 namespace {
+// A build-time state transfer retains only explicitly selected native fields.
+// Read and release the old graph before loading the newly laid one.
+using Graph = std::unique_ptr<NodusHeadlessGraph,decltype(&nodus_headless_destroy)>;
+struct RetainedField { nodus::TableClassField declaration; std::vector<std::uint8_t> bytes; };
+struct RetainedTable { nodus::TableClass layout; std::vector<RetainedField> fields; };
+using Retention = std::map<std::string,std::set<std::string>>;
+
+Graph load_graph(const std::string& path) {
+    Graph graph(nodus_headless_create(),nodus_headless_destroy);
+    if(!graph||!nodus_headless_load_file(graph.get(),path.c_str()))throw std::runtime_error("Cannot load "+path);
+    return graph;
+}
+
+std::pair<NodusHeadlessGraph*,int> exact_table(NodusHeadlessGraph* graph,const std::string& identity) {
+    NodusHeadlessGraph* canvas=nullptr;
+    const int module=nodus_headless_find_place(graph,("@"+identity).c_str(),&canvas);
+    if(module<0||!canvas)throw std::runtime_error("No unique table with identity "+identity);
+    std::string actual(identity.size()+1,'\0');
+    if(nodus_headless_module_identity(canvas,module,actual.data(),int(actual.size()))!=int(identity.size())||
+       actual.c_str()!=identity)throw std::runtime_error("Table identity mismatch for "+identity);
+    return {canvas,module};
+}
+
+nodus::TableClass table_layout(NodusHeadlessGraph* canvas,int module,const std::string& identity) {
+    int32_t size{};
+    nodus_headless_get_module_class(canvas,module,nullptr,0,&size);
+    if(size<=1)throw std::runtime_error("No table class for "+identity);
+    std::string text(std::size_t(size),'\0');
+    if(!nodus_headless_get_module_class(canvas,module,text.data(),size,&size))throw std::runtime_error("Cannot read class for "+identity);
+    nodus::TableClass layout;std::string error;
+    if(!nodus::parse_table_class(text.c_str(),&layout,&error))throw std::runtime_error(identity+": "+error);
+    return layout;
+}
+
+void* field_data(NodusHeadlessGraph* canvas,int module,const std::string& identity,const nodus::TableClassField& declaration) {
+    std::uint64_t count{};const char* storage=nullptr;
+    auto* data=nodus_headless_module_object_field(canvas,module,declaration.name.c_str(),&count,&storage);
+    if(!data||!storage||declaration.storage!=storage||declaration.count!=count||
+       declaration.itemsize!=nodus::table_storage_itemsize(storage)||!declaration.itemsize||
+       count>std::numeric_limits<std::size_t>::max()/declaration.itemsize)
+        throw std::runtime_error("Field storage/count mismatch for "+identity+":"+declaration.name);
+    return data;
+}
+
+bool same_file(const std::filesystem::path& a,const std::filesystem::path& b) {
+    return std::filesystem::weakly_canonical(a)==std::filesystem::weakly_canonical(b)||
+        (std::filesystem::exists(a)&&std::filesystem::exists(b)&&std::filesystem::equivalent(a,b));
+}
+
+void retain_fields(const std::string& old_path,const std::string& new_path,const std::string& output,const Retention& requests) {
+    if(old_path.empty()||new_path.empty()||output.empty()||requests.empty()||
+       same_file(old_path,output)||same_file(new_path,output)||same_file(old_path,new_path))
+        throw std::runtime_error("State transfer requires distinct old, new and output canvases and explicit fields");
+    std::map<std::string,RetainedTable> saved;
+    {
+        auto source=load_graph(old_path);
+        for(const auto& [identity,fields]:requests) {
+            const auto [canvas,module]=exact_table(source.get(),identity);
+            auto& table=saved[identity];table.layout=table_layout(canvas,module,identity);
+            for(const auto& name:fields) {
+                const auto declaration=std::ranges::find(table.layout.fields,name,&nodus::TableClassField::name);
+                if(declaration==table.layout.fields.end())throw std::runtime_error("Missing source field "+identity+":"+name);
+                auto* data=field_data(canvas,module,identity,*declaration);
+                RetainedField field{*declaration,{}};
+                field.bytes.resize(std::size_t(declaration->count*declaration->itemsize));
+                std::memcpy(field.bytes.data(),data,field.bytes.size());
+                table.fields.push_back(std::move(field));
+            }
+        }
+    }
+    auto target=load_graph(new_path);
+    // Validate every destination before writing anything. The saved copy is
+    // written only after all classes and fields have passed the native checks.
+    std::vector<std::pair<void*,const RetainedField*>> writes;
+    std::size_t byte_count{};
+    for(const auto& [identity,table]:saved) {
+        const auto [canvas,module]=exact_table(target.get(),identity);
+        const auto layout=table_layout(canvas,module,identity);
+        if(!layout.same_layout(table.layout))throw std::runtime_error("Table class layout changed for "+identity);
+        for(const auto& field:table.fields) {
+            writes.emplace_back(field_data(canvas,module,identity,field.declaration),&field);
+            byte_count+=field.bytes.size();
+        }
+    }
+    for(const auto& [data,field]:writes)std::memcpy(data,field->bytes.data(),field->bytes.size());
+    if(!nodus_headless_save_file(target.get(),output.c_str()))throw std::runtime_error("Cannot save retained canvas "+output);
+    for(const auto& [identity,table]:saved)std::printf("house load: retained %zu fields in %s\n",table.fields.size(),identity.c_str());
+    std::printf("house load: retained %zu fields (%zu bytes) in %zu tables; saved %s\n",writes.size(),byte_count,saved.size(),output.c_str());
+}
 struct Count { int canvases = 0, tables = 0, rows = 0, plugin_rows = 0; std::map<std::string, int> plugins; };
 void walk(NodusHeadlessGraph* g, Count& c) {
     ++c.canvases;
@@ -284,7 +380,9 @@ void backlog(NodusHeadlessGraph* g) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string save_to;
+    std::string save_to,retain_from;
+    Retention retention;
+    bool retain_source_seen=false;
     std::vector<std::string> plugin_sources;
     std::string nodus_root,module_library_root;
     double run_seconds = 0.0;
@@ -292,6 +390,15 @@ int main(int argc, char** argv) {
         const std::string a = argv[k];
         if (a.rfind("--save=", 0) == 0) save_to = a.substr(7);
         else if (a.rfind("--run=", 0) == 0) run_seconds = std::atof(a.c_str() + 6);
+        else if(a.rfind("--retain-from=",0)==0) {
+            if(retain_source_seen||a.size()==14)argc=0;else retain_from=a.substr(14);
+            retain_source_seen=true;
+        }
+        else if(a.rfind("--retain=",0)==0) {
+            const auto spec=a.substr(9);const auto separator=spec.find(':');
+            if(separator==std::string::npos||separator==0||separator+1==spec.size())argc=0;
+            else if(!retention[spec.substr(0,separator)].insert(spec.substr(separator+1)).second)argc=0;
+        }
         else if(a.rfind("--plugin-source=",0)==0)plugin_sources.push_back(a.substr(16));
         else if(a.rfind("--nodus-root=",0)==0)nodus_root=a.substr(13);
         else if(a.rfind("--module-library-root=",0)==0)module_library_root=a.substr(22);
@@ -299,8 +406,14 @@ int main(int argc, char** argv) {
     }
     if (argc < 2) {
         std::fprintf(stderr, "usage: nodus_house_load <house.canvas> [--save=<house.canvas>] [--run=<seconds>]\n"
-                             "       --plugin-source=<row.cpp> --nodus-root=<checkout> --module-library-root=<library> --save=<new.canvas>\n");
+                             "       --plugin-source=<row.cpp> --nodus-root=<checkout> --module-library-root=<library> --save=<new.canvas>\n"
+                             "       --retain-from=<previous.canvas> --retain=<table-identity>:<field> [--retain=...] --save=<copy.canvas>\n");
         return 2;
+    }
+    if(!retain_from.empty()||!retention.empty()) {
+        if(!plugin_sources.empty()||!nodus_root.empty()||!module_library_root.empty()||run_seconds!=0.)return 2;
+        try {retain_fields(retain_from,argv[1],save_to,retention);return 0;}
+        catch(const std::exception& error){std::fprintf(stderr,"house load: %s\n",error.what());return 1;}
     }
     // Native tool adoption by base id, then an ordinary load/save of the existing graph.
     // This path never runs the house or rewrites the input canvas.
