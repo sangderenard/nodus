@@ -11,13 +11,23 @@ using namespace studio::machines;
 using Library=nodus::gpu::TensorStateLibraryTool;
 
 int main(int argc,char** argv) {
-    if(argc!=3)return 2;
+    if(argc!=3 && argc!=6)return 2;
     const auto package=std::filesystem::u8path(argv[1]),grant_path=std::filesystem::u8path(argv[2]);
     constexpr std::uint64_t account=42;
     BrowserPreviewHostSettings config;config.prefix=studio_browser_preview_prefix;config.port=studio_browser_preview_port;
     config.package=package.generic_string();config.target=studio_browser_preview_target;config.card=studio_browser_preview_card;
     config.program=studio_browser_preview_program;
-    Library library(64ull<<20,{},false);library.configure_worker_ports({config.target});
+    std::optional<PlaybackPresented> observation;
+    if(argc==6) {
+        config.archive=std::filesystem::u8path(argv[3]).generic_string();
+        const ArchiveNodeReference reference{std::stoull(argv[4]),std::stoull(argv[5])};
+        const auto node=archived_node(config.archive,reference);
+        if(!node)return 9;
+        observation=PlaybackPresented{reference.take_ticket,reference.frame_ordinal,node->camera?node->camera->direction:std::array<double,3>{0.,0.,1.},{}};
+        std::memcpy(observation->identity.data(),"web-fixture",11);
+    }
+    const auto expected=observation?3u:2u;
+    Library library(128ull<<20,{},false);library.configure_worker_ports({config.target});
     library.configure_program_targets({{config.program,{config.target}}});library.configure_order_ports({"preview"});library.initialize({});
     BrowserPreviewHost host(library,config);BrowserPreviewSource source(library,config);
     house_test::Ports native,network,producer;
@@ -30,7 +40,7 @@ int main(int argc,char** argv) {
         row.execute_stack(context);raw_stack_free_mask(frame);if(frame.backend)gp_mem_backend_release(frame.backend);
         return context.succeeded;
     };
-    network.send(0,BrowserPreviewJoin{1,account});run(host,network);
+    BrowserPreviewJoin join{1,account};if(observation)join.identity=observation->identity;network.send(0,join);run(host,network);
     if(network.outputs[1].empty())return 3;
     const auto grant=network.take<BrowserPreviewGrant>(1);
     if(!grant.status || grant.account!=account)return 4;
@@ -43,7 +53,7 @@ int main(int argc,char** argv) {
     }
     std::printf("Browser preview native grant ready\n");std::fflush(stdout);
     std::size_t frames=0,drawn=0;
-    for(auto end=std::chrono::steady_clock::now()+std::chrono::seconds(70);std::chrono::steady_clock::now()<end && frames<2;) {
+    for(auto end=std::chrono::steady_clock::now()+std::chrono::seconds(120);std::chrono::steady_clock::now()<end && frames<expected;) {
         if(!native.outputs[2].empty()) {
             const auto batch=native.take<std::uint64_t>(2);run(host,network,batch);run(library,native,batch);
         } else run(host,network);
@@ -62,13 +72,13 @@ int main(int argc,char** argv) {
         while(!producer.outputs[3].empty()) {
             const auto token=producer.take<std::uint64_t>(3);NodusTensorDesc desc{};
             if(nodus_tensor_describe(token,&desc)!=NODUS_OK || desc.dtype!=NODUS_DTYPE_U8 || desc.rank!=3 ||
-               desc.shape[0]!=160 || desc.shape[1]!=160 || desc.shape[2]!=4)return 5;
+               desc.shape[0]!=(frames<2?160:360) || desc.shape[1]!=(frames<2?160:640) || desc.shape[2]!=4)return 5;
             std::vector<std::uint8_t> pixels(desc.total_bytes);
             if(nodus_tensor_read(token,0,pixels.data(),pixels.size())!=std::int64_t(pixels.size()))return 6;
             nodus_tensor_destroy(token);std::size_t count=0;
             for(std::size_t i=0;i<pixels.size();i+=4)if(pixels[i]||pixels[i+1]||pixels[i+2])++count;
             if(!count)return 7;
-            ++frames;drawn=count;
+            ++frames;drawn=count;if(frames==2 && observation)producer.send(4,*observation);
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
@@ -78,5 +88,5 @@ int main(int argc,char** argv) {
     }
     std::printf("Browser rendered %zu actual Studio pixels; %zu native published frames, measured %llu ns.\n",drawn,frames,
                 static_cast<unsigned long long>(observed?observed->average_total_ns:0));
-    host.shutdown();library.shutdown();return frames==2 && observed && observed->samples==2?0:8;
+    host.shutdown();library.shutdown();return frames==expected && observed && observed->samples==expected?0:8;
 }

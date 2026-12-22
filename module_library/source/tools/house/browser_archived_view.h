@@ -3,6 +3,7 @@
 // pose and mesh indices determine the exact selected geometry, and the same
 // Camera Rack frustum is used for a different accepted viewing direction.
 #include "browser_phong_preview.h"
+#include "browser_phong_preview_settings.h"
 #include "archive_render_input.h"
 #include "render_package_archive.h"
 #include "studio_view_geometry.h"
@@ -116,7 +117,7 @@ public:
             ranges.push_back({first,draw.vertices,group.vertices,draw.instances,group.instances.size()});
             draw.vertices+=group.vertices;draw.instances+=group.instances.size();
         }
-        if(draw.vertices>(19ull<<20)/24 || draw.instances>(4ull<<20)/sizeof(Instance)) {
+        if(draw.vertices>studio_browser_preview_limits[0]/24 || draw.instances>studio_browser_preview_limits[1]/sizeof(Instance)) {
             std::fprintf(stderr,"[browser archive view] selected %llu mesh bytes, %llu instance bytes, %llu ranges exceed card capacity\n",
                 (unsigned long long)(draw.vertices*24),(unsigned long long)(draw.instances*sizeof(Instance)),(unsigned long long)draw.ranges);
             return {};
