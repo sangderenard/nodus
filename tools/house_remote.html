@@ -110,7 +110,8 @@
   let busy = false, page = null, token = publicGame ? "" : sessionStorage.getItem("nodusRemoteToken") || "";
   const sharedMap=document.querySelector("#shared-map"), mapView=document.querySelector("#map-view");
   const browserPreview=document.querySelector("#browser-preview"), browserPreviewButton=document.querySelector("#browser-preview-toggle");
-  let browserPreviewMounted=false,previewStop=null,liveMode=false, liveMounted=false, liveSession=null, liveStop=null, liveSending=false, liveTimer=null, liveMouse=[0,0], liveActions=0;
+  let browserPreviewMounted=false,previewStop=null,liveMode=false, liveSession=null, liveStop=null, liveSending=false, liveTimer=null, liveMouse=[0,0], liveActions=0;
+  let liveStateTimer=null, liveRenderer=null, livePose=null, liveFov=62;
   const liveKeys=new Set(),liveControls=document.querySelector("#browser-live-controls"),liveButton=document.querySelector("#browser-live-toggle"),liveReturn=document.querySelector("#browser-live-return"),liveStatus=document.querySelector("#browser-live-status"),liveView=document.querySelector("#browser-live-view");
   const liveTouch=document.querySelector("#live-touch-panel"),touchPointers=new Map();
   const liveHint=document.querySelector("#browser-live-hint");
@@ -158,24 +159,46 @@
   });
   for(const event of ["pointerup","pointercancel","lostpointercapture"])liveView.addEventListener(event,e=>{if(lookPointer?.id===e.pointerId)lookPointer=null;});
   document.addEventListener("mousemove",event=>{if(liveSession&&document.pointerLockElement===liveView){liveMouse[0]+=event.movementX;liveMouse[1]+=event.movementY;}});
+  liveView.addEventListener("wheel",event=>{
+    if(!liveSession||!livePose)return;
+    event.preventDefault();liveFov=Math.max(20,Math.min(100,liveFov+Math.sign(event.deltaY)*3));
+    liveRenderer?.setView({...livePose,fov:liveFov});
+  },{passive:false});
+  async function pollLiveState(session) {
+    if(liveSession!==session)return;
+    try {
+      const response=await request(`/api/live/state/${session}`,{background:true});
+      if(response.status===200) {
+        const pose=await response.json();
+        if(liveSession===session){livePose=pose;liveRenderer?.setView({...pose,fov:liveFov});}
+      }
+    }catch(error){liveStatus.textContent=error.message;}
+    finally{if(liveSession===session)liveStateTimer=setTimeout(()=>pollLiveState(session),50);}
+  }
   liveButton.addEventListener("click",async event=>{
     previewStop?.();browserPreview.open=false;
-    if(liveMounted){if(!liveSession&&!busy)liveMode=true;return;}
     event.stopImmediatePropagation();if(busy||liveMode){liveStatus.textContent="Wait for the current recorded transition to finish before entering live mode.";return;}
     liveMode=true;liveButton.disabled=true;liveStatus.textContent="Loading the browser shader…";
     try {
-      const {mountBrowserPreview}=await import("./assets/house_browser_preview.js");
-      liveStop=mountBrowserPreview({button:liveButton,canvas:liveView,status:liveStatus,request,identity:avatarIdentity,credential:avatarCredential,live:true,hasNode:()=>!!cameraPose?.recording,
-        requestView:()=>{lastPresentation="";presented(true);},onReady:session=>{
-          liveSession=session;sessionStorage.setItem("marbleLiveActive","1");closePanorama();canvas.hidden=video.hidden=true;liveView.hidden=false;liveReturn.hidden=false;liveTouch.hidden=false;exits.hidden=respawnButton.hidden=interactionControls.hidden=true;
-          liveHint.hidden=false;liveTimer=setInterval(liveControl,50);
-        },onStop:()=>{clearInterval(liveTimer);liveSession=null;clearLiveInput();liveReturn.hidden=liveTouch.hidden=liveHint.hidden=true;liveMode=false;}});
-      liveMounted=true;liveButton.disabled=false;liveButton.click();
-    }catch(error){liveMode=false;liveButton.disabled=false;liveStatus.textContent=error.message;}
+      const {createStudioPhongLiveRenderer}=await import("./assets/studio_phong_preview_worker.js");
+      const join={identity:avatarIdentity,credential:avatarCredential};
+      if(cameraPose?.recording && panoramaViewer && !panorama.hidden && !sessionStorage.getItem("marbleLiveActive")) {
+        const direction=panoramaViewer.viewDirection();
+        while(presenting)await delay(25);
+        await request("/api/presented",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({...join,recording:cameraPose.recording,frame:cameraPose.frame??null,direction})});
+        Object.assign(join,{ticket:cameraPose.recording,ordinal:cameraPose.frame??null,direction});
+      }
+      liveRenderer=await createStudioPhongLiveRenderer({canvas:liveView,request,status:message=>{liveStatus.textContent=message;}});
+      const admission=await request("/api/live/join",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(join)}).then(r=>r.json());
+      liveSession=admission.session;
+      liveStop=()=>{clearInterval(liveTimer);clearTimeout(liveStateTimer);liveRenderer?.close();liveRenderer=null;livePose=null;liveSession=null;clearLiveInput();liveReturn.hidden=liveTouch.hidden=liveHint.hidden=true;liveMode=false;liveButton.disabled=false;};
+      sessionStorage.setItem("marbleLiveActive","1");closePanorama();canvas.hidden=video.hidden=true;liveView.hidden=false;liveReturn.hidden=false;liveTouch.hidden=false;exits.hidden=respawnButton.hidden=interactionControls.hidden=true;
+      liveHint.hidden=false;liveTimer=setInterval(liveControl,50);void pollLiveState(liveSession);
+    }catch(error){liveRenderer?.close();liveRenderer=null;liveMode=false;liveButton.disabled=false;liveStatus.textContent=error.message;}
   });
   liveReturn.addEventListener("click",async()=>{
     if(!liveSession||busy)return;
-    clearInterval(liveTimer);clearLiveInput();liveTouch.hidden=true;document.exitPointerLock?.();
+    clearInterval(liveTimer);clearTimeout(liveStateTimer);clearLiveInput();liveTouch.hidden=true;document.exitPointerLock?.();
     busy=true;liveReturn.disabled=true;const session=liveSession;liveSession=null;let admittedLeave=false;
     try {
       while(liveSending)await delay(25);
@@ -184,7 +207,7 @@
       admittedLeave=true;liveStatus.textContent="Recording your settled location…";
       for(;;){const response=await request(admitted.result);if(response.status===202){await delay(500);continue;}const result=await response.json();if(!result.panorama)throw Error("The settled location could not be recorded");
         liveStop?.();sessionStorage.removeItem("marbleLiveActive");liveView.hidden=liveReturn.hidden=true;liveMode=false;exits.hidden=false;await showPanorama(result);await readDecisions();await readRecordings();break;}
-    }catch(error){liveStatus.textContent=error.message;if(!admittedLeave){liveSession=session;liveTouch.hidden=false;liveTimer=setInterval(liveControl,50);}else liveStop?.();}
+    }catch(error){liveStatus.textContent=error.message;if(!admittedLeave){liveSession=session;liveTouch.hidden=false;liveTimer=setInterval(liveControl,50);void pollLiveState(session);}else liveStop?.();}
     finally{busy=false;liveReturn.disabled=false;}
   });
   browserPreviewButton.addEventListener("click",async event=>{
@@ -251,7 +274,7 @@
     const state=new DataView(packet.body), value=i=>state.getFloat64(i*8,true);
     const count=value(3), capacity=value(12), identityBytes=value(13), stride=5+identityBytes;
     if(!Number.isInteger(count) || count<0 || !Number.isInteger(capacity) || count>capacity ||
-      !Number.isInteger(identityBytes) || identityBytes<1 || 14+capacity*stride!==packet.dimensions[0])
+      !Number.isInteger(identityBytes) || identityBytes<1 || 14+capacity*stride>packet.dimensions[0])
       throw Error("Invalid native occupant slots");
     mapOccupants.replaceChildren();
     for(let i=0;i<count;i++) {
@@ -426,12 +449,14 @@
   }
   panorama.addEventListener("marble-view",drawPortalActions);
   async function readDisplay(after = null) {
+    if(liveMode)return true;
     const response = await request("/api/display");
     if (response.status === 202) return false;
     if (after !== null && Number(response.headers.get("X-Frame-Sequence")) <= after) return false;
     const width = Number(response.headers.get("X-Frame-Width"));
     const height = Number(response.headers.get("X-Frame-Height"));
     const pixels = new Uint8ClampedArray(await response.arrayBuffer());
+    if(liveMode)return true;
     if (!width || !height || pixels.length !== width * height * 4) throw Error("Incomplete display frame");
     stopPanoramaRefresh();
     cameraPose=null;
