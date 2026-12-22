@@ -51,7 +51,16 @@ class RemoteTransportTest(unittest.TestCase):
     def test_native_actor_health_is_a_public_observation(self):
         fixture=TransportFixture({"room":3,"exits":[]},decode_result(RESULT.pack(71,3,9,1,1,71,2,2,1,3,1)))
         fixture.ports["avatar_health"]=None
-        fixture.avatar_health={2:{"actor":2,"volume_fraction":.6,"pressure":.3,"unconscious":True}}
+        fixture.avatar_health={2:{"actor":2,"volume_fraction":.6,"pressure":.3,"unconscious":True},
+                               3:{"actor":3,"volume_fraction":1.,"pressure":1.,"unconscious":False}}
+        identity_bytes=16
+        state=[0.] * 14
+        state[3],state[12],state[13]=3,4,identity_bytes
+        for identity in (b"Player",b"Resident",b"NN-1",b""):
+            state.extend([0.] * 5)
+            state.extend(identity.ljust(identity_bytes,b"\0"))
+        body=struct.pack(f"<{len(state)}d",*state)
+        fixture.map_state_packet=struct.pack("<8sIIIIQQ",b"NFRM001\0",2,1,0,0,len(body),len(state))+body
         with tempfile.TemporaryDirectory() as folder:
             server=ThreadingHTTPServer(("127.0.0.1",0),handler_for(fixture,Path(folder),"admin-token",True))
             thread=threading.Thread(target=server.serve_forever,daemon=True)
@@ -61,7 +70,7 @@ class RemoteTransportTest(unittest.TestCase):
                 connection.request("GET","/api/map/health")
                 reply=connection.getresponse()
                 self.assertEqual(reply.status,200)
-                self.assertEqual(json.loads(reply.read()),{"actors":[fixture.avatar_health[2]]})
+                self.assertEqual(json.loads(reply.read()),{"actors":[{**fixture.avatar_health[2],"identity":"NN-1"}]})
                 connection.request("GET","/api/decisions")
                 reply=connection.getresponse()
                 self.assertTrue(json.loads(reply.read())["avatar_health"])

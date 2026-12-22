@@ -30,6 +30,41 @@ from portal_catalog import load_portal_catalog
 
 REQUEST = struct.Struct("<QiiQ")
 AVATAR_HEALTH = struct.Struct("<QddII")
+MAP_STATE_HEADER = struct.Struct("<8sIIIIQQ")
+
+
+def occupied_health(packet, observations):
+    """Join native health slots to the current native map roster for presentation."""
+    if packet is None or len(packet) < MAP_STATE_HEADER.size + 14 * 8:
+        return []
+    magic, dtype, rank, _, _, size, values = MAP_STATE_HEADER.unpack_from(packet)
+    if (magic, dtype, rank) != (b"NFRM001\0", 2, 1) or size != values * 8 or len(packet) != MAP_STATE_HEADER.size + size:
+        return []
+    def value(index):
+        return struct.unpack_from("<d", packet, MAP_STATE_HEADER.size + index * 8)[0]
+    count, capacity, identity_bytes = value(3), value(12), value(13)
+    if not all(n.is_integer() for n in (count, capacity, identity_bytes)) or not 0 <= count <= capacity <= 4096 or not 2 <= identity_bytes <= 4096:
+        return []
+    stride = 5 + int(identity_bytes)
+    if values != 14 + int(capacity) * stride:
+        return []
+    result = []
+    for actor in range(int(count)):
+        if actor not in observations:
+            continue
+        at = 14 + actor * stride + 5
+        codes = [value(at + i) for i in range(int(identity_bytes))]
+        if any(not n.is_integer() or not 0 <= n <= 255 for n in codes):
+            continue
+        try:
+            identity = bytes(int(n) for n in codes).split(b"\0", 1)[0].decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if identity:
+            result.append({**observations[actor], "identity": identity})
+    return result
+
+
 BROWSER_PREVIEW_JOIN = struct.Struct("<QQ64s")
 BROWSER_PREVIEW_GRANT = struct.Struct("<QQII128s128s")
 BROWSER_PREVIEW_PROGRAM = str(0x535450524556)
@@ -1074,7 +1109,7 @@ def handler_for(transport, recordings, token, public_game=False):
                 if "avatar_health" not in getattr(transport,"ports",{}):
                     return self.json(404,{"error":"Native actor health unavailable"})
                 with transport.lock:
-                    health=list(getattr(transport,"avatar_health",{}).values())
+                    health=occupied_health(getattr(transport,"map_state_packet",None),getattr(transport,"avatar_health",{}))
                 return self.json(200,{"actors":health})
             if self.path in ("/api/map/state","/api/map/frame"):
                 name=self.path.rsplit("/",1)[1]
