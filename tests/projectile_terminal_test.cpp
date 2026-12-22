@@ -9,6 +9,11 @@
 #include "house_row_test_ports.h"
 #include <chrono>
 #include <memory>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
 
 using namespace studio::machines;
 
@@ -16,7 +21,7 @@ template<class T> std::uint64_t scalar(std::uint32_t type,const T& x) {
     auto token=nodus_tensor_create(type,0,nullptr);
     assert(token&&nodus_tensor_write(token,0,&x,sizeof(x))==sizeof(x));return token;
 }
-int main() {
+int main(int argc,char** argv) {
     const auto home=std::filesystem::temp_directory_path()/
         ("nodus-projectile-terminal-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     GeometryArchive archive;archive.configure(home.generic_string());
@@ -40,9 +45,32 @@ int main() {
     bound.terminal={1.e9,1.e6,1.e6,1000.,.5,70.,0,0,0.};
     house_test::Ports ports;for(int pin=6;pin<12;++pin)ports.available[pin]=true;
     ports.send(0,bound);ports.run(*owner);
-    for(int pin=6;pin<12;++pin)nodus_tensor_destroy(ports.take<std::uint64_t>(pin));
-    for(int i=0;i<4;++i)ports.send(12+i,scalar(NODUS_DTYPE_F64,i==0||i==2?1.:0.));
-    for(int i=0;i<6;++i)ports.send(16+i,scalar(NODUS_DTYPE_F64,i==0?1.:i==3?-1.:0.));
+    double crossed{},shell_wall{};bool has_shell{};
+    ShotVector segment_direction{},projectile_velocity{},normal{};
+    std::array<void*,16> buffers{&crossed,segment_direction.data(),projectile_velocity.data(),normal.data(),&has_shell,&shell_wall};
+    constexpr std::array<std::size_t,6> sizes{8,24,24,24,1,8};
+    for(int i=0;i<6;++i) {
+        const auto token=ports.take<std::uint64_t>(6+i);
+        assert(nodus_tensor_read(token,0,buffers[i],sizes[i])==sizes[i]);nodus_tensor_destroy(token);
+    }
+    std::array<double,10> preparation{1.,0.,1.,0.,1.,0.,0.,-1.,0.,0.};
+    if(argc==2) {
+        using Entry=void(*)(void**,std::int32_t*);
+#ifdef _WIN32
+        auto library=LoadLibraryA(argv[1]);assert(library);
+        auto entry=reinterpret_cast<Entry>(GetProcAddress(library,"prepare_impact_geometry_columns"));
+#else
+        auto library=dlopen(argv[1],RTLD_NOW);assert(library);
+        auto entry=reinterpret_cast<Entry>(dlsym(library,"prepare_impact_geometry_columns"));
+#endif
+        assert(entry);
+        preparation.fill(-10.);
+        for(int i=0;i<10;++i)buffers[6+i]=&preparation[i];
+        entry(buffers.data(),nullptr);
+        const std::array<double,10> expected{1.,0.,1.,0.,1.,0.,0.,-1.,0.,0.};
+        assert(preparation==expected);
+    }
+    for(int i=0;i<10;++i)ports.send(12+i,scalar(NODUS_DTYPE_F64,preparation[i]));
     ports.available[1]=true;ports.run(*owner);
     const auto request=ports.take<ImpactRequest>(1);
     assert(request.crossed_thickness_m==1.&&request.incidence_cos==1.&&request.fluid_path_m==0.);
