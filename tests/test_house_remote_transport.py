@@ -14,7 +14,7 @@ import threading
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from house_remote import DECISION, PAGE_SIZE, RESULT, PLAYBACK_PRESENTED, PLAYBACK_TRIGGER, PLAYBACK_EVENT, GEOMETRY_HEADER, GeometryDelivery, GraphTransport, decode_page, decode_result, handler_for
+from house_remote import DECISION, PAGE_SIZE, RESULT, PLAYBACK_PRESENTED, PLAYBACK_TRIGGER, PLAYBACK_EVENT, GEOMETRY_HEADER, GeometryDelivery, GraphTransport, DataPort, decode_page, decode_result, handler_for
 from portal_catalog import load_portal_catalog
 from http.server import ThreadingHTTPServer
 
@@ -47,6 +47,19 @@ class TransportFixture:
 
 
 class RemoteTransportTest(unittest.TestCase):
+    def test_builder_listener_is_not_a_running_house(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            transport=GraphTransport(root/"house.canvas",root/"data-ports.json")
+            sender=DataPort(dict(port=18770,bytes=4,slots=1,outgoing=False))
+            receiver=DataPort(dict(port=18771,bytes=4,slots=1,outgoing=True))
+            sender.socket=receiver.socket=object()
+            transport.ports.update(command=sender,state=receiver)
+            self.assertFalse(transport.publish("command",b"test"))
+            receiver.received_this_connection=True
+            self.assertTrue(transport.publish("command",b"test"))
+            self.assertEqual(len(sender.pending),1)
+
     def test_native_environment_clock_transport(self):
         with tempfile.TemporaryDirectory() as folder:
             transport=TransportFixture({}, {})

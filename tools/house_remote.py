@@ -118,6 +118,7 @@ class DataPort:
         self.pending = deque()
         self.received = deque()
         self.buffer = bytearray()
+        self.received_this_connection = False
 
     def connect(self):
         now=time.monotonic()
@@ -162,6 +163,7 @@ class DataPort:
                         raise ValueError("native port record length mismatch")
                     if len(self.buffer)>=8+length:
                         self.received.append(bytes(self.buffer[8:8+length]))
+                        self.received_this_connection=True
                         del self.buffer[:8+length]
                         continue
                 data=self.socket.recv(1024*1024)
@@ -177,12 +179,14 @@ class DataPort:
         self.socket=None
         self.buffer.clear()
         self.pending.clear()
+        self.received.clear()
+        self.received_this_connection=False
 
 
 class GraphTransport:
     """REST catalogue and client of the native house's data-dish network.
 
-    The native SDL host owns the graph and its system ports. This process
+    The native house host owns the graph and its system ports. This process
     has no graph handle, device loop, scheduler, or simulation.
     """
     def __init__(self, canvas, ports, map_path=None):
@@ -274,7 +278,13 @@ class GraphTransport:
                 continue
 
     def publish(self, key, data):
-        return key in self.ports and self.ports[key].publish(data)
+        return self.native_ready() and key in self.ports and self.ports[key].publish(data)
+
+    def native_ready(self):
+        # A builder can bind a row's listening socket while laying a house.
+        # Only actual graph output proves that there is a running peer.
+        return any(port.socket is not None and port.received_this_connection
+                   for port in self.ports.values() if port.outgoing)
 
     def consume(self, key, size=None):
         if key not in self.ports:return None
@@ -735,14 +745,15 @@ def handler_for(transport, recordings, token):
                 with transport.lock:
                     page = transport.page
                     if page:
+                        ports=getattr(transport,"ports",{}) if not hasattr(transport,"native_ready") or transport.native_ready() else {}
                         page={**page,"current_node":getattr(transport,"current_node",None),
-                              "map_state":"data_map_state" in getattr(transport,"ports",{}),
-                              "map_frame":"data_map_frame" in getattr(transport,"ports",{}),
-                              "playback_presented":any(name in getattr(transport,"ports",{}) for name in ("playback_events","playback_presented")),
-                              "playback_use":"playback_events" in getattr(transport,"ports",{}),
-                              "playback_trigger":any(name in getattr(transport,"ports",{}) for name in ("playback_events","playback_trigger")),
-                              "backbone_queue":"backbone_decision" in getattr(transport,"ports",{}),
-                              "room_decisions":"room_decision_query" in getattr(transport,"ports",{}) or hasattr(transport,"cached_page")}
+                              "map_state":"data_map_state" in ports,
+                              "map_frame":"data_map_frame" in ports,
+                              "playback_presented":any(name in ports for name in ("playback_events","playback_presented")),
+                              "playback_use":"playback_events" in ports,
+                              "playback_trigger":any(name in ports for name in ("playback_events","playback_trigger")),
+                              "backbone_queue":"backbone_decision" in ports,
+                              "room_decisions":"room_decision_query" in ports or hasattr(transport,"cached_page")}
                 return self.json(200 if page else 202, page or {"state": "initializing"})
             if self.path == "/api/display":
                 with transport.lock:
