@@ -83,6 +83,47 @@ class RemoteTransportTest(unittest.TestCase):
                 server.server_close()
                 thread.join()
 
+    def test_hal_mcp_uses_same_authorized_native_order_and_result(self):
+        # The deployed gateway's PYTHONPATH includes the existing SpeakToMe
+        # MCP dispatcher. Use that same package for this transport fixture.
+        sys.path.insert(0,str(Path(__file__).resolve().parents[2]/"speaktome"))
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            transport=GraphTransport(root/"house.canvas",root/"data-ports.json")
+            sender=DataPort(dict(port=18770,bytes=200,slots=4,outgoing=False))
+            receiver=DataPort(dict(port=18771,bytes=560,slots=1,outgoing=True))
+            sender.socket=receiver.socket=object()
+            receiver.received_this_connection=True
+            transport.ports.update(hal_navigation_order=sender,hal_navigation_reply=receiver)
+            server=ThreadingHTTPServer(("127.0.0.1",0),handler_for(transport,root,"fixture-token"))
+            thread=threading.Thread(target=server.serve_forever,daemon=True)
+            thread.start()
+            connection=http.client.HTTPConnection("127.0.0.1",server.server_port)
+            def call(method, params, authorized=True):
+                headers={"Authorization":"Bearer fixture-token"} if authorized else {}
+                connection.request("POST","/mcp/hal",json.dumps({"jsonrpc":"2.0","id":1,"method":method,"params":params}),headers)
+                response=connection.getresponse()
+                return response.status,json.loads(response.read())
+            try:
+                self.assertEqual(call("tools/list",{},False)[0],401)
+                status,hello=call("initialize",{"protocolVersion":"2025-06-18"})
+                self.assertEqual(status,200)
+                self.assertEqual(hello["result"]["serverInfo"]["name"],"Marble Studio HAL")
+                _,listed=call("tools/list",{})
+                self.assertEqual({tool["name"] for tool in listed["result"]["tools"]},{"hal_navigation_order","hal_navigation_reply"})
+                _,accepted=call("tools/call",{"name":"hal_navigation_order","arguments":{"ticket":91,"command":"go 7"}})
+                self.assertFalse(accepted["result"]["isError"])
+                self.assertEqual(bytes(sender.pending[0])[8:],HAL_ORDER.pack(91,b"go 7"))
+                _,pending=call("tools/call",{"name":"hal_navigation_reply","arguments":{"ticket":91}})
+                self.assertEqual(json.loads(pending["result"]["content"][0]["text"])["http_status"],202)
+                with transport.lock:
+                    transport.hal_replies[91]={"ticket":91,"status":2,"room":3,"eye":[1,2,3]}
+                _,completed=call("tools/call",{"name":"hal_navigation_reply","arguments":{"ticket":91}})
+                result=json.loads(completed["result"]["content"][0]["text"])
+                self.assertEqual((result["http_status"],result["status"],result["room"]),(200,2,3))
+            finally:
+                connection.close();server.shutdown();server.server_close();thread.join()
+
     def test_object_route_transport_uses_the_presented_node_and_ray(self):
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder)

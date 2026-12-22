@@ -449,6 +449,48 @@ def handler_for(transport, recordings, token):
     ffmpeg = os.environ.get("NODUS_VCR_FFMPEG") or shutil.which("ffmpeg")
     decode_lock = threading.Lock()
 
+    def submit_hal_request(body):
+        if "hal_navigation_order" not in getattr(transport,"ports",{}):
+            return 404,{"error":"Native HAL navigation unavailable"}
+        try:
+            ticket=body["ticket"]
+            command=body["command"].encode("utf-8")
+            if type(ticket)!=int or not 0<ticket<2**53 or not 0<len(command)<192 or b"\0" in command:raise ValueError()
+        except (ValueError,KeyError,TypeError,AttributeError):
+            return 400,{"error":"Expected a ticket and text command of at most 191 UTF-8 bytes"}
+        status=transport.submit_hal(ticket,command)
+        return status,{"ticket":ticket,"result":f"/api/hal/navigation/{ticket}"} if status==202 else {"error":"HAL command unavailable or conflicting ticket"}
+
+    def hal_result(ticket):
+        with transport.lock:
+            known=ticket in transport.hal_replies
+            reply=transport.hal_replies.get(ticket)
+        if not known:return 404,{"error":"Unknown HAL ticket"}
+        if reply is None:return 202,{"ticket":ticket}
+        return 200,dict(reply)
+
+    def hal_mcp(message):
+        # The existing SpeakToMe MCP dispatcher already implements tool
+        # schemas, argument validation, errors and protocol negotiation.
+        from speaktome_mcp.server import Server, ToolFail, _obj
+        server=Server(None)
+        ticket={"type":"integer","minimum":1,"maximum":2**53-1,"description":"Unique order ticket; reuse it when retrying the same command."}
+        command={"type":"string","minLength":1,"maxLength":191,"description":"inspect, look, or go followed by an exact adjacent room name or portal ID."}
+        def outcome(status, body):
+            if status>=400:raise ToolFail(body["error"],status=status)
+            return {"http_status":status,**body}
+        server.table={
+            "hal_navigation_order":("Submit an actual Resident navigation order to the powered HAL. Acceptance is asynchronous.",
+                _obj({"ticket":ticket,"command":command},["ticket","command"]),lambda args:outcome(*submit_hal_request(args))),
+            "hal_navigation_reply":("Read native completion or current pending status for a HAL order. A completed walk reports the actual room and eye.",
+                _obj({"ticket":ticket},["ticket"]),lambda args:outcome(*hal_result(args["ticket"])))
+        }
+        response=server.handle(message)
+        if isinstance(message,dict) and message.get("method")=="initialize" and response and "result" in response:
+            response["result"]["serverInfo"]["name"]="Marble Studio HAL"
+            response["result"]["instructions"]="Use inspect to learn the Resident's physical power, place and available portal names. Submit go only for those native destinations. Check the indicated ticket for actual completion."
+        return response
+
     def panorama_file(ticket):
         take = recordings / f"take-{ticket}"
         try:
@@ -548,20 +590,26 @@ def handler_for(transport, recordings, token):
         def do_POST(self):
             if not self.allowed():
                 return
+            if self.path=="/mcp/hal":
+                try:
+                    length=int(self.headers.get("Content-Length","0"))
+                    if not 0<length<=16384:raise ValueError()
+                    message=json.loads(self.rfile.read(length))
+                except (ValueError,TypeError):
+                    return self.json(400,{"error":"Expected one bounded MCP JSON message"})
+                try: response=hal_mcp(message)
+                except ImportError:return self.json(503,{"error":"SpeakToMe MCP transport unavailable"})
+                if response is None:
+                    self.send_response(202);self.send_header("Content-Length","0");self.end_headers();return
+                return self.json(200,response)
             if self.path=="/api/hal/navigation":
-                if "hal_navigation_order" not in getattr(transport,"ports",{}):
-                    return self.json(404,{"error":"Native HAL navigation unavailable"})
                 try:
                     length=int(self.headers.get("Content-Length","0"))
                     if not 0<length<=1024:raise ValueError()
                     body=json.loads(self.rfile.read(length))
-                    ticket=body["ticket"]
-                    command=body["command"].encode("utf-8")
-                    if type(ticket)!=int or not 0<ticket<2**53 or not 0<len(command)<192 or b"\0" in command:raise ValueError()
-                except (ValueError,KeyError,TypeError,AttributeError):
+                except (ValueError,TypeError):
                     return self.json(400,{"error":"Expected a ticket and text command of at most 191 UTF-8 bytes"})
-                status=transport.submit_hal(ticket,command)
-                return self.json(status,{"ticket":ticket,"result":f"/api/hal/navigation/{ticket}"} if status==202 else {"error":"HAL command unavailable or conflicting ticket"})
+                return self.json(*submit_hal_request(body))
             if self.path=="/api/object_decisions":
                 if "object_decision" not in getattr(transport,"ports",{}):
                     return self.json(404,{"error":"Native object path unavailable"})
@@ -732,14 +780,10 @@ def handler_for(transport, recordings, token):
                 return self.wfile.write(body)
             if not self.allowed():
                 return
+            if self.path=="/mcp/hal":
+                self.send_response(405);self.send_header("Allow","POST");self.send_header("Content-Length","0");self.end_headers();return
             if match:=re.fullmatch(r"/api/hal/navigation/(\d{1,16})",self.path):
-                ticket=int(match.group(1))
-                with transport.lock:
-                    known=ticket in transport.hal_replies
-                    reply=transport.hal_replies.get(ticket)
-                if not known:return self.json(404,{"error":"Unknown HAL ticket"})
-                if reply is None:return self.json(202,{"ticket":ticket})
-                return self.json(200,reply)
+                return self.json(*hal_result(int(match.group(1))))
             if self.path == "/api/environment/state":
                 if "environment_state" not in getattr(transport,"ports",{}):
                     return self.json(404,{"error":"Native environment state unavailable"})
