@@ -1,8 +1,10 @@
 // The House Map's register. Machine code: compiled with STUDIO_MACHINE_ROW, so no shell header opens here.
 #include "house_map.h"
+#include "avatar_circulation.h"
 
 #include "row_settings.h"
 #include "walk_world.h"
+#include "walk_signals.h"
 #include "tool_api.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 
@@ -23,7 +25,7 @@ class HouseMap final : public ITool {
 public:
     const char* id_cstr() const noexcept override { return "house_map"; }
     bool serialize(OutputArchive& out) const override {
-        return HouseMapSettings{local_, std::uint64_t(capacity_), std::uint64_t(identity_bytes_), hit_groups_,learning_actors_}.serialize(out);
+        return HouseMapSettings{local_, std::uint64_t(capacity_), std::uint64_t(identity_bytes_), hit_groups_,learning_actors_,circulation_enabled_}.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};
@@ -31,9 +33,9 @@ public:
         std::uint64_t capacity{}, bytes{};
         std::uint32_t magic{}, version{};
         std::vector<AvatarHitGroup> groups;
-        std::vector<std::string> actors;
-        if (!r(magic)(version).ok || magic != house::magic("HMAP") || version<1||version>3 ||
-            !r(local)(capacity)(bytes).ok || (version>=2 && !r(groups).ok)||(version>=3&&!r(actors).ok)) return false;
+        std::vector<std::string> actors;bool circulation{};
+        if (!r(magic)(version).ok || magic != house::magic("HMAP") || version<1||version>4 ||
+            !r(local)(capacity)(bytes).ok || (version>=2 && !r(groups).ok)||(version>=3&&!r(actors).ok)||(version>=4&&!r(circulation).ok)) return false;
         if (capacity == 0 || capacity > 4096 || bytes < 2 || bytes > 4096 || local < 0 || std::uint64_t(local) >= capacity) return false;
         std::ranges::sort(groups, {}, &AvatarHitGroup::instance);
         for (std::size_t i=0;i<groups.size();++i) {
@@ -47,7 +49,7 @@ public:
         hit_groups_=std::move(groups);
         learning_actors_=std::move(actors);learning_ports_.clear();learning_feedback_ports_.clear();learning_sent_.clear();
         for(const auto& actor:learning_actors_) {learning_ports_.push_back(actor+" map observation");learning_feedback_ports_.push_back(actor+" hit feedback");}
-        learning_sent_.resize(learning_actors_.size());
+        learning_sent_.resize(learning_actors_.size());admission_sent_.clear();circulation_enabled_=circulation;
         local_ = local; capacity_ = std::size_t(capacity); identity_bytes_ = std::size_t(bytes);
         state_.clear(); sent_.clear(); console_sent_.clear(); avatar_sent_.clear(); network_sent_.clear();
         playback_pending_.reset();
@@ -60,7 +62,8 @@ public:
     void render(RenderContext&) override {}
     int32_t live_use_pin() const {return pins+16+int32_t(learning_actors_.size());}
     int32_t learning_hit_pin() const {return live_use_pin()+1;}
-    int32_t row_port_count() const override { return learning_hit_pin()+int32_t(learning_actors_.size()); }
+    int32_t circulation_health_pin() const {return learning_hit_pin()+int32_t(learning_actors_.size());}
+    int32_t row_port_count() const override { return circulation_health_pin()+(circulation_enabled_?2:0); }
     ToolRowPort row_port(int32_t pin) const override {
         if (pin < pins) return {ToolPortKind::Argument,0.f,.5f,console_pins[pin],sizeof(std::int64_t)};
         if (pin == pins) return {ToolPortKind::Argument,0.f,.8f,"orders",sizeof(MapOrder)};
@@ -80,6 +83,8 @@ public:
         if(pin==pins+14)return {ToolPortKind::Argument,0.f,.96f,"confirmed avatar impact",sizeof(ConfirmedAvatarImpact)};
         if(pin==pins+15)return {ToolPortKind::Return,1.f,.96f,"avatar hit feedback",sizeof(AvatarHitFeedback)};
         if(pin==live_use_pin())return {ToolPortKind::Argument,0.f,.97f,"live actor use",sizeof(LiveUseIntent)};
+        if(pin==circulation_health_pin()+1)return {ToolPortKind::Return,1.f,.99f,"actor admission",sizeof(WalkEdit)};
+        if(pin==circulation_health_pin())return {ToolPortKind::Argument,0.f,.98f,"circulation health",sizeof(AvatarCirculationHealth)};
         if(pin>=learning_hit_pin())return {ToolPortKind::Return,1.f,.98f,learning_feedback_ports_.at(pin-learning_hit_pin()).c_str(),sizeof(AvatarHitFeedback)};
         return {ToolPortKind::Return,1.f,.96f,learning_ports_.at(pin-pins-16).c_str(),sizeof(std::uint64_t)};
     }
@@ -89,6 +94,13 @@ public:
         const auto& o = *context.object;
         const auto& ports = *context.row_ports;
         std::size_t size{};
+        for(AvatarCirculationHealth health{};circulation_enabled_&&ports.consume(ports.host,circulation_health_pin(),&health,sizeof(health),&size);) {
+            const auto count=*column<std::int64_t>(o,"occupant_count");
+            if(size!=sizeof(health)||health.actor>=std::uint64_t(count)||health.reserved||health.unconscious>1||
+                !std::isfinite(health.volume_fraction)||!std::isfinite(health.pressure)||health.volume_fraction<0.||health.pressure<0.)continue;
+            auto& flags=column<std::int64_t>(o,"occupant_flags")[health.actor];
+            if(health.unconscious)flags|=unconscious;else flags&=~unconscious;
+        }
         for (MapOrder order; ports.consume(ports.host,pins,&order,sizeof(order),&size);)
             if (size == sizeof(order)) apply(o,order);
         for (MapOrder order; ports.consume(ports.host,pins+3,&order,sizeof(order),&size);)
@@ -104,7 +116,7 @@ public:
             if (size == sizeof(order) && order.kind == MapOrder::occupant && order.a>=0 &&
                 std::ranges::all_of(order.feet,[](double v){return std::isfinite(v);})) {
                 const auto count=*column<std::int64_t>(o,"occupant_count");
-                if (local_>=count || column<std::int64_t>(o,"occupant_flags")[local_] & (banned|frozen)) continue;
+                if (local_>=count || column<std::int64_t>(o,"occupant_flags")[local_] & (banned|frozen|unconscious)) continue;
                 column<std::int64_t>(o,"occupant_room")[local_]=order.a;
                 std::copy(order.feet.begin(),order.feet.end(),column<double>(o,"occupant_feet")+3*local_);
             }
@@ -164,7 +176,7 @@ public:
                     if(actor>=0&&(std::uint64_t(actor)==feedback->shooter||std::uint64_t(actor)==feedback->victim)&&feedback_connected(pin)&&
                         !ports.publish(ports.host,pin,&*feedback,sizeof(*feedback)))throw std::runtime_error("Cannot publish actor learning feedback");
                 }
-                if(feedback->stopped)column<std::int64_t>(o,"occupant_flags")[feedback->victim]|=frozen;
+                if(feedback->stopped&&!circulation_enabled_)column<std::int64_t>(o,"occupant_flags")[feedback->victim]|=frozen;
             }
         }
         send(o,ports);
@@ -193,7 +205,7 @@ private:
         const std::string_view identity(request.identity.data(),std::size_t(end-request.identity.begin()));
         if(identity.empty()||end==request.identity.end()||!std::all_of(end,request.identity.end(),[](char c){return c==0;}))return {};
         const auto index=slot_of(o,identity);
-        if(index<0||index==local_||(column<std::int64_t>(o,"occupant_flags")[index]&(banned|frozen))||
+        if(index<0||index==local_||(column<std::int64_t>(o,"occupant_flags")[index]&(banned|frozen|unconscious))||
            request.room<0||column<std::int64_t>(o,"occupant_room")[index]!=request.room)return {};
         const auto* feet=column<double>(o,"occupant_feet")+3*index;
         if(!std::equal(request.feet.begin(),request.feet.end(),feet))return {};
@@ -210,7 +222,7 @@ private:
         const std::string_view identity(intent.identity.data(),std::size_t(end-intent.identity.begin()));
         const auto index=identity.empty()?local_:slot_of(o,identity);
         if(index<0||index>=*column<std::int64_t>(o,"occupant_count")||
-           (column<std::int64_t>(o,"occupant_flags")[index]&(banned|frozen)))return {};
+           (column<std::int64_t>(o,"occupant_flags")[index]&(banned|frozen|unconscious)))return {};
         if(!std::ranges::all_of(intent.eye,[](double x){return std::isfinite(x);})||
            !std::ranges::all_of(intent.direction,[](double x){return std::isfinite(x);}))return {};
         const auto d=intent.direction;
@@ -271,7 +283,7 @@ private:
             auto slot = slot_of(o,identity);
             auto& count = *column<std::int64_t>(o,"occupant_count");
             auto* flags = column<std::int64_t>(o,"occupant_flags");
-            if (slot >= 0 && (flags[slot] & (banned | frozen))) return;
+            if (slot >= 0 && (flags[slot] & (banned | frozen | unconscious))) return;
             if (slot < 0) {
                 if (std::size_t(count) == capacity_) return;
                 slot = count++;
@@ -437,6 +449,19 @@ private:
         if(!ports.connected || ports.connected(ports.host,pins+9))copy_state(pins+9,network_sent_);
         for(std::size_t i=0;i<learning_actors_.size();++i)
             if(ports.connected&&ports.connected(ports.host,pins+16+int(i)))copy_state(pins+16+int(i),learning_sent_[i]);
+        const auto gate_pin=circulation_health_pin()+1;
+        if(circulation_enabled_&&ports.connected&&ports.connected(ports.host,gate_pin)) {
+            if(admission_sent_.size()!=learning_actors_.size()+1)admission_sent_.assign(learning_actors_.size()+1,-1);
+            for(std::size_t i=0;i<admission_sent_.size();++i) {
+                const auto actor=i?slot_of(o,learning_actors_[i-1]):local_;
+                if(actor<0)continue;
+                const auto blocked=std::int64_t((flags[actor]&(frozen|banned|unconscious))!=0);
+                if(admission_sent_[i]==blocked)continue;
+                WalkEdit edit{};edit.kind=WalkEdit::actor_admission;edit.index=int(i)-1;edit.values[0]=double(blocked);
+                if(!ports.can_publish(ports.host,gate_pin,1)||!ports.publish(ports.host,gate_pin,&edit,sizeof(edit)))break;
+                admission_sent_[i]=blocked;
+            }
+        }
         ResidentPlace place{};
         if (const auto slot = slot_of(o,"Resident"); slot >= 0)
             place = {1.,double(flags[slot]),double(rooms[slot]),{feet[3*slot],feet[3*slot+1],feet[3*slot+2]},double(tag_)};
@@ -452,6 +477,8 @@ private:
     std::vector<AvatarHitGroup> hit_groups_;
     std::vector<std::string> learning_actors_,learning_ports_,learning_feedback_ports_;
     std::vector<std::vector<double>> learning_sent_;
+    std::vector<std::int64_t> admission_sent_;
+    bool circulation_enabled_{};
     ResidentPlace resident_sent_{-1.};
 };
 } // namespace

@@ -357,7 +357,6 @@ public:
                 }
         }
         bool blocked=false;
-        if (context.row_ports && !actor_states_.empty()) service_actors(*world,*context.row_ports);
         if (const auto* ports = context.row_ports) {
             std::size_t used{};
             for (Edit edit{}; !(blocked=world->vertical_pending()) && ports->consume(ports->host,edit_pin,&edit,sizeof(edit),&used);)
@@ -369,6 +368,7 @@ public:
                     apply(*world,edit);
                 }
         }
+        if (context.row_ports && !actor_states_.empty()) service_actors(*world,*context.row_ports);
         if (resident_ && context.row_ports && !(blocked=blocked||world->vertical_pending())) {
             const auto& ports = *context.row_ports;
             std::size_t size{};
@@ -379,7 +379,7 @@ public:
                     resident_place_.present=place.present;
                     resident_place_.flags=place.flags;
                     if(int64_t(place.tag)>=move_tag_ || !place.present ||
-                       (int64_t(place.flags)&(studio::machines::map_console::frozen|studio::machines::map_console::banned))) {
+                       (int64_t(place.flags)&(studio::machines::map_console::frozen|studio::machines::map_console::banned|studio::machines::map_console::unconscious))) {
                         resident_place_=place;
                         move_tag_=int64_t(place.tag);
                     }
@@ -409,7 +409,7 @@ public:
             while (!(blocked=blocked||world->vertical_pending()) && ports->can_publish(ports->host,5,1) &&
                    ports->consume(ports->host,4,&order,sizeof(order),&used)) {
                 if (used != sizeof(order)) throw std::runtime_error("Invalid walk order");
-                const auto result=order.command.operation==WalkOperation::fire
+                const auto result=local_admission_blocked_?-2:order.command.operation==WalkOperation::fire
                     ? (queue_fire(*world,*world,{},*ports)?0:-2):world->apply(order.command);
                 const WalkReceipt receipt{order.ticket,result};
                 if (!ports->publish(ports->host,5,&receipt,sizeof(receipt)))
@@ -466,7 +466,7 @@ public:
             std::size_t used{};
             for (studio::machines::InventoryPickupRay ray{};
                  ports->consume(ports->host,pickup_pin()+1,&ray,sizeof(ray),&used);)
-                if (used==sizeof(ray) && !frozen_ && !swapped_) {
+                if (used==sizeof(ray) && !frozen_ && !swapped_ && !local_admission_blocked_) {
                     if (settings_.ladder.use(*world,ray.eye,ray.direction,ray.reach)) {
                         if (std::getenv("NODUS_VIDEO_PROFILE"))
                             std::fprintf(stderr,"[weather ladder] eye=%.3f %.3f %.3f\n",world->position[0],world->position[1],world->position[2]);
@@ -483,7 +483,7 @@ public:
                 if(int64_t(frame[6])&signals::player_fire)
                     fire_looks.push_back({control[2],control[3],control[4],control[5]});
             }
-            if (control[7]!=0. && !frozen_ && (settings_.separate_bake || (!journey_.active() && !journey_result_)) &&
+            if (control[7]!=0. && !frozen_ && !local_admission_blocked_ && (settings_.separate_bake || (!journey_.active() && !journey_result_)) &&
                 !world->vertical_pending()) {
                 const double dt=context.dt, sensitivity=world->sensitivity>0.?world->sensitivity:1.;
                 double applied_x{},applied_y{};
@@ -760,7 +760,7 @@ private:
     }
     void service_resident_journey(WalkWorld& world,const ToolRowPortAccess& ports,double dt) {
         using namespace studio::machines;
-        const auto authorized=resident_place_.present && !(int64_t(resident_place_.flags)&(map_console::frozen|map_console::banned));
+        const auto authorized=resident_place_.present && !(int64_t(resident_place_.flags)&(map_console::frozen|map_console::banned|map_console::unconscious));
         auto& actor=resident_actor_;
         const int pin=resident_navigation_pin();
         const auto power_allowed=[&]{return authorized && resident_journey_supply_.powered && resident_journey_supply_.connected && resident_journey_supply_.socket;};
@@ -880,7 +880,7 @@ private:
         auto& p=command.parameters;
         const double op=order[1];
         const auto flags=int64_t(place.flags);
-        const bool allowed=!(flags & (map::frozen | map::banned));
+        const bool allowed=!(flags & (map::frozen | map::banned | map::unconscious));
         auto next=feet;
         if (allowed && std::all_of(p.begin(),p.end(),[](double value) { return std::isfinite(value); })) {
             if (op==0.) result=0;   // Read the authoritative pose without advancing it.
@@ -938,6 +938,10 @@ private:
                 door.update(0.,world.poses);
                 ++world.motion_revision;
             }
+            break;
+        case Edit::actor_admission:
+            if(edit.index==-1)local_admission_blocked_=v[0]!=0.;
+            else if(edit.index>=0&&std::size_t(edit.index)<actor_states_.size())actor_states_[edit.index].blocked=v[0]!=0.;
             break;
         case Edit::player_gate:
             frozen_=v[0]!=0.;
@@ -1242,7 +1246,7 @@ private:
     }
     struct ResolvedCrossing { int64_t from{}, to{}; Vec approach{}; };
 
-    struct ActorState { WalkActor actor; std::int64_t room; bool observed{}; };
+    struct ActorState { WalkActor actor; std::int64_t room; bool observed{},blocked{}; };
     struct ActorPending { std::size_t index; WalkReceipt receipt; bool moved{},observed{}; };
     bool send_actor_observation(WalkWorld& world,const ToolRowPortAccess& ports,std::size_t index,WalkReceipt receipt) {
         const int pin=actor_observation_pin()+int(index);
@@ -1290,7 +1294,7 @@ private:
             auto result=-2;
             const auto op=order.command.operation;
             const auto& parameters=order.command.parameters;
-            if(std::ranges::all_of(parameters,[](double x){return std::isfinite(x);})) {
+            if(!state.blocked&&std::ranges::all_of(parameters,[](double x){return std::isfinite(x);})) {
                 if(op==WalkOperation::reset) {
                     state.actor={};state.actor.position=settings_.actors[index].eye;
                     state.actor.yaw=std::atan2(world.start_direction[2],world.start_direction[0]);
@@ -1340,7 +1344,7 @@ private:
     studio::machines::ResidentPlace resident_place_{};
     int64_t move_tag_{}, ai_sequence_{}, ai_count_{};
     bool avatar_placed_{};
-    bool player_{}, frozen_{}, swapped_{}, continuing_{};
+    bool player_{}, frozen_{}, swapped_{}, continuing_{},local_admission_blocked_{};
     int passes_{};
     int avatar_pose_{};
     std::vector<double> state_, sent_;

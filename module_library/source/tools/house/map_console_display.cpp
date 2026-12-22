@@ -277,7 +277,8 @@ private:
             const auto name = actor.name.size() > 16 ? actor.name.substr(0,13)+"..." : actor.name;
             canvas.text(36,y+2,name,2.f,white);
             std::string status;
-            if (actor.flags & map_console::frozen) status = "FROZEN";
+            if (actor.flags & map_console::unconscious) status = "UNCONSCIOUS";
+            else if (actor.flags & map_console::frozen) status = "FROZEN";
             if (actor.flags & map_console::muted) status += status.empty() ? "MUTED" : " + MUTED";
             if (status.empty()) status = actor.room;
             canvas.text(306,y+5,status.substr(0,20),1.f,{180,223,230,255});

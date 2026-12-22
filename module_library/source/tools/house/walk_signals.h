@@ -11,6 +11,7 @@ struct WalkEdit {
         actor,           // values: position x,y,z, yaw, pitch, eye level (a walker handed back)
         door,            // index: door; values: value, target, locked
         player_gate,     // values[0]: the player is frozen; values[1]: the player's motion goes to the Resident
+        actor_admission, // index -1: local player; other indices: authored seats; values[0]: blocked
     };
     Kind kind{pose};
     std::int32_t index{};

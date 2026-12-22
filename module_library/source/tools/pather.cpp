@@ -130,7 +130,7 @@ public:
         }
         const auto resident_ready=[&] {
             using namespace studio::machines::map_console;
-            return resident_ && resident_->present && !(resident_->flags&(frozen|banned));
+            return resident_ && resident_->present && !(resident_->flags&(frozen|banned|unconscious));
         };
         DecisionQuery query{};
         if (p.can_publish(p.host,9,1) && p.consume(p.host,8,&query,sizeof(query),&bytes) && bytes==sizeof(query)) {

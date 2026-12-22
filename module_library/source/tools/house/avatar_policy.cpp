@@ -39,12 +39,12 @@ struct MapView {
     std::optional<ActorEntry> entry(std::size_t i) const {
         if(i>=count)return {};
         const auto* at=values.data()+map_state::header+i*stride;
-        if(!(at[0]>=0.&&at[0]<=7.&&at[1]>=0.&&at[1]<=double(INT32_MAX))||at[0]!=std::floor(at[0])||at[1]!=std::floor(at[1])||
+        if(!(at[0]>=0.&&at[0]<=15.&&at[1]>=0.&&at[1]<=double(INT32_MAX))||at[0]!=std::floor(at[0])||at[1]!=std::floor(at[1])||
             !std::all_of(at+2,at+5,[](double v){return std::isfinite(v);}))return {};
         return ActorEntry{std::int64_t(at[0]),std::int64_t(at[1]),{at[2],at[3],at[4]}};
     }
 };
-bool active(const ActorEntry& entry) {return !(entry.flags&(map_console::banned|map_console::frozen));}
+bool active(const ActorEntry& entry) {return !(entry.flags&(map_console::banned|map_console::frozen|map_console::unconscious));}
 bool valid_pose(const ActorWalkObservation& p) {
     return p.room>=0&&std::ranges::all_of(p.eye,[](double x){return std::isfinite(x);})&&std::isfinite(p.yaw)&&std::isfinite(p.pitch)&&
         std::isfinite(p.eye_level)&&p.eye_level>0.&&std::isfinite(p.sensitivity)&&p.sensitivity>0.&&std::isfinite(p.move_speed)&&p.move_speed>0.;

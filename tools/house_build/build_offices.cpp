@@ -1411,6 +1411,8 @@ void lay_data_dish(HouseBuild& h) {
                 "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip");
         lane("browser_preview_frame",-1,2,true,"@Browser preview packet.frame_tensor_packet:tensor out");
     }
+    if(h.has("map_avatar_circulation_law"))
+        lane("avatar_health",32,32,true,"@clinical_lab/avatar_rack/Circulation.avatar_circulation:health observation",32);
     // The port's capacity is checked independently for each service by its row.
     // A periodic geometry keyframe is a normal graph turn, even if no input moved.
     for(int pin=0;pin<16;++pin)

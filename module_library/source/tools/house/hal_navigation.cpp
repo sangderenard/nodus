@@ -169,7 +169,7 @@ public:
         if(command=="inspect"||command=="look"){reply_=response(HalNavigationStatus::observed,describe());return;}
         if(!command.starts_with("go ")||!supply_.powered||!supply_.connected||!supply_.socket||
            !actor_.present||actor_.room!=decisions_.room||actor_.room<0||
-           (actor_.flags&(map_console::frozen|map_console::banned))) {
+           (actor_.flags&(map_console::frozen|map_console::banned|map_console::unconscious))) {
             reply_=response(HalNavigationStatus::refused,describe());return;
         }
         const auto target=command.substr(3);

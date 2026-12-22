@@ -244,7 +244,25 @@ void lay_house_map(HouseBuild& h) {
         group.zone=zone=="core"?studio::machines::AvatarHitGroup::core:studio::machines::AvatarHitGroup::limb;
         map_settings.hit_groups.push_back(group);
     }
+    map_settings.circulation_enabled=h.has("map_avatar_circulation_law");
     const int row = h.row(seat.canvas, seat.table, "house_map", saved(map_settings));
+    if(h.has("map_avatar_circulation_law")) {
+        std::string circuit,board,chip;
+        auto map=h.lines_of("map_machine");
+        if(map.size()!=1 || !(map.front()>>std::quoted(circuit)>>std::quoted(board)>>std::quoted(chip)))
+            throw std::runtime_error("Invalid map for circulation health");
+        h.cable("@clinical_lab/avatar_rack/Circulation.avatar_circulation:health > @"+circuit+"/"+chip+".house_map:circulation health",
+                "bytes 32 slots 32 empty skip");
+        // The map's authored seat order must match the walk board's. This
+        // uses its existing edit FIFO rather than a new walker pin.
+        std::vector<std::string> seats;
+        for(const auto& occupant:occupants)if(!occupant.local&&occupant.identity!="Resident")seats.push_back(occupant.identity);
+        if(seats!=map_settings.learning_actors)throw std::runtime_error("Circulation admission does not match authored walker seats");
+        auto walkers=h.lines_of("map_walk_board");std::string walker;
+        if(walkers.size()!=1||!(walkers.front()>>std::quoted(walker)))throw std::runtime_error("Circulation requires native walker");
+        h.cable("@"+circuit+"/"+chip+".house_map:actor admission > @"+walker+".walk_collide:edits",
+                "bytes "+std::to_string(sizeof(studio::machines::WalkEdit))+" slots 32 empty skip");
+    }
     for (int pin = 0; pin < studio::machines::map_console::pins; ++pin)
         port_in(seat.canvas, kConsolePins[pin], seat.table, row, pin, packets(sizeof(std::int64_t), 2));
     if(auto dishes=h.lines_of("map_data_dish");!dishes.empty()){

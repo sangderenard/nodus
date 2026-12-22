@@ -23,7 +23,7 @@ namespace map_console {
 enum Action : std::int64_t {
     seek = 1, freeze, mute, ban, teleport, floor, follow, zoom, pan_left, pan_right, pan_up, pan_down, select
 };
-enum Flag : std::int64_t { frozen = 1, muted = 2, banned = 4 };
+enum Flag : std::int64_t { frozen = 1, muted = 2, banned = 4, unconscious = 8 };
 inline constexpr int pins = 12;
 }
 struct MapOrder {
@@ -99,10 +99,11 @@ struct HouseMapSettings {
     std::uint64_t capacity{8}, identity_bytes{64};
     std::vector<AvatarHitGroup> hit_groups;
     std::vector<std::string> learning_actors;
+    bool circulation_enabled{};
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        if (!house::open_settings(w, house::magic("HMAP"), 3) || !w(local)(capacity)(identity_bytes).ok) return false;
-        return w(hit_groups)(learning_actors).ok;
+        if (!house::open_settings(w, house::magic("HMAP"), 4) || !w(local)(capacity)(identity_bytes).ok) return false;
+        return w(hit_groups)(learning_actors)(circulation_enabled).ok;
     }
 };
 ITool* make_house_map();
