@@ -2158,6 +2158,34 @@ void lay_projectile_boards(HouseBuild& h) {
 void lay_avatar_learning(HouseBuild& h,Kinds& kinds) {
     auto declarations=h.lines_of("map_avatar_learning");
     if(declarations.empty())return;
+    std::optional<Row> reward_kernel;
+    std::string reward_fields;
+    auto reward_laws=h.lines_of("map_avatar_reward_law");
+    if(!reward_laws.empty()) {
+        if(reward_laws.size()!=1)throw std::runtime_error("Avatar learning needs one certified reward law");
+        auto& row=reward_laws.front();
+        const auto dll=q(row),entry=q(row);
+        const auto columns=[&](const auto& expected) {
+            std::size_t count{};row>>count;
+            if(!row||count!=expected.size())throw std::runtime_error("Invalid avatar reward law column count");
+            std::vector<std::string> names;
+            for(const auto* name:expected) {
+                auto actual=q(row);
+                if(actual!=name)throw std::runtime_error("Invalid avatar reward law column "+actual);
+                names.push_back(std::move(actual));
+            }
+            return names;
+        };
+        const auto inputs=columns(AvatarGameReward::inputs),outputs=columns(AvatarGameReward::outputs);
+        if(!row||dll.empty()||entry.empty())throw std::runtime_error("Invalid avatar reward law product");
+        reward_kernel=law_row("nodus.machine.avatar_game_reward",h.packaged(dll).string(),entry,1,
+                              inputs,std::vector<bool>(inputs.size(),true),outputs);
+        reward_fields="field batch_count int64 1\nfield batch_sent int64 1\nfield batch_computed int64 1\n"
+                      "field batch_ready float64 1\nfield batch_many float64 1\nfield batch_records uint8 "+
+                      std::to_string(sizeof(AvatarRewardRequest))+"\n";
+        for(const auto& name:inputs)reward_fields+="field "+name+" float64 1\n";
+        for(const auto& name:outputs)reward_fields+="field "+name+" float64 1\n";
+    }
     auto walkers=h.lines_of("map_walk_board"),maps=h.lines_of("map_machine");
     if(walkers.size()!=1||maps.size()!=1)throw std::runtime_error("Avatar learning needs the native walker and map");
     const auto walker=q(walkers.front()),map=q(maps.front());
@@ -2166,21 +2194,24 @@ void lay_avatar_learning(HouseBuild& h,Kinds& kinds) {
     for(auto& declaration:declarations) {
         const auto identity=q(declaration),owner=q(declaration),product=q(declaration);
         if(!declaration||identity.empty()||owner.empty()||product.empty())throw std::runtime_error("Invalid avatar learning carrier");
-        // The certified chip retains every learned-weight/moment field. Until training targets are supplied,
-        // mount its actual inference socket and prediction socket; leave learning disabled in its own table.
+        // The certified chip retains every learned-weight/moment field. Earlier
+        // packages without the native reward product keep their inference-only sockets.
         auto design=design_of(h,kinds,product,owner);
         if(nodus::machine::machine_contact(design,"inference_observation")<0||nodus::machine::machine_contact(design,"prediction")<0||
             design.vectors.at("input_weight").size()!=384||design.vectors.at("hidden_bias").size()!=24||
             design.vectors.at("output_weight").size()!=24||design.vectors.at("output_bias").size()!=1)
             throw std::runtime_error(owner+": expected certified 8 x 16 avatar carrier");
-        std::erase_if(design.inputs,[](const auto& socket){return socket.first!="inference_observation";});
-        std::erase_if(design.outputs,[](const auto& socket){return socket.first!="prediction";});
+        if(!reward_kernel) {
+            std::erase_if(design.inputs,[](const auto& socket){return socket.first!="inference_observation";});
+            std::erase_if(design.outputs,[](const auto& socket){return socket.first!="prediction";});
+        }
         design.values["learning"]=0.;
         register_kind(kinds,product,design,owner);
         auto* canvas=h.machine(h.place_parent(owner),owner_of(owner));
         const auto carrier=add_table_machine(h.top,canvas,design,owner);
         const std::string policy=owner+"/game controls";
-        Layout spec;spec.work.push_back(row_of("avatar_policy",AvatarPolicySettings{identity}));
+        AvatarPolicySettings policy_settings{identity};policy_settings.training=reward_kernel.has_value();
+        Layout spec;spec.work.push_back(row_of("avatar_policy",policy_settings));
         int first{};
         const int adapter=board(h,canvas,policy,cls("AvatarPolicy"),spec,&first);
         const int inference=nodus::machine::machine_contact(design,"inference_observation");
@@ -2189,6 +2220,38 @@ void lay_avatar_learning(HouseBuild& h,Kinds& kinds) {
         edge(canvas,carrier,prediction,adapter,pin(first,2),tensor_fifo(1));
         if(!nodus_headless_set_port_empty(canvas,carrier,inference,nodus::kPortEmptyWait))
             throw std::runtime_error("Cannot make avatar inference wait for its observations");
+        if(reward_kernel) {
+            const auto input=[&](const char* name,int port) {
+                const int socket=nodus::machine::machine_contact(design,name);
+                if(socket<0)throw std::runtime_error(owner+": missing learning input "+name);
+                edge(canvas,adapter,pin(first,port),carrier,socket,tensor_fifo(1));
+                if(!nodus_headless_set_port_empty(canvas,carrier,socket,nodus::kPortEmptyWait))
+                    throw std::runtime_error("Cannot require avatar training input "+std::string(name));
+            };
+            input("learning",9);input("training_observation",10);input("training_target",11);
+            const std::array<const char*,4> weights{"weight_updates.input_weight","weight_updates.hidden_bias",
+                "weight_updates.output_weight","weight_updates.output_bias"};
+            for(std::size_t i=0;i<weights.size();++i) {
+                const int socket=nodus::machine::machine_contact(design,weights[i]);
+                if(socket<0)throw std::runtime_error(owner+": missing learning output "+weights[i]);
+                edge(canvas,carrier,socket,adapter,pin(first,12+int(i)),tensor_fifo(1));
+            }
+            MemoryOutputArchive settings;house::Writer writer{settings};
+            if(!house::open_settings(writer,house::magic("HPBA"),1)||!writer(std::uint64_t(1)).ok)
+                throw std::runtime_error("Cannot save avatar reward adapter settings");
+            FieldInitSettings computed;computed.set_one("batch_computed",std::int64_t(1));
+            Layout reward;
+            reward.work.push_back({"avatar_reward_in",settings.bytes});
+            reward.work.push_back(flow(h,"flow_if","batch_ready",1));
+            reward.work.push_back(*reward_kernel);
+            reward.work.push_back(row_of("field_init",computed));
+            reward.work.push_back(flow(h,"flow_end"));
+            reward.work.push_back({"avatar_reward_out",settings.bytes});
+            int reward_first{};
+            const int reward_table=board(h,canvas,owner+"/reward law",cls("AvatarReward",reward_fields),reward,&reward_first);
+            edge(canvas,adapter,pin(first,7),reward_table,pin(reward_first,0),bytes_fifo(sizeof(AvatarRewardRequest),1));
+            edge(canvas,reward_table,pin(reward_first+int(reward.work.size())-1,0),adapter,pin(first,8),bytes_fifo(sizeof(AvatarRewardResponse),1));
+        }
         const auto control="@"+policy+".avatar_policy:";
         const auto walk="@"+walker+".walk_collide:";
         h.cable("@"+map+"/"+map_chip+".house_map:"+identity+" map observation > "+control+"map observation",
