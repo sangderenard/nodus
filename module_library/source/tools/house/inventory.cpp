@@ -147,7 +147,7 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 14; }
+    int32_t row_port_count() const override { return 15; }
     ToolRowPort row_port(int32_t pin) const override {
         switch (pin) {
         case 0: return {ToolPortKind::Argument,0.f,.2f,"inventory_order",sizeof(InventoryOrder)};
@@ -156,6 +156,7 @@ public:
         case 3: return {ToolPortKind::Argument,0.f,.8f,"load",sizeof(std::uint64_t)};
         case 4: return {ToolPortKind::Return,1.f,.8f,"state",sizeof(std::uint64_t)};
         case 5: return {ToolPortKind::Return,1.f,.5f,"state for the poses",sizeof(std::uint64_t)};
+        case 14:return {ToolPortKind::Return,1.f,.9f,"state for installed sockets",sizeof(std::uint64_t)};
         case 6: return {ToolPortKind::Argument,0.f,.65f,"aimed pickup",sizeof(InventoryPickupRay)};
         case 7: return {ToolPortKind::Return,1.f,.65f,"unclaimed use",sizeof(InventoryPickupRay)};
         case 9: return {ToolPortKind::Argument,0.f,.9f,"actor pickup",sizeof(ActorUseRay)};
@@ -211,6 +212,8 @@ public:
             if (size==sizeof(actor)) reload_game_item(actor);
         if (state_dirty_ && ports.can_publish(ports.host,4,1)) state_dirty_ = !send(ports,4);
         if (poses_dirty_ && ports.can_publish(ports.host,5,1)) poses_dirty_ = !send(ports,5);
+        if (sockets_dirty_ && ports.connected && ports.connected(ports.host,14) && ports.can_publish(ports.host,14,1))
+            sockets_dirty_=!send(ports,14);
         // Derive authorization from final custody. Retain the latest value until the wire accepts it.
         const std::uint8_t key_held = c_.lift_key &&
             field(Field::held_by)[*c_.lift_key] == std::int64_t(c_.pickup_actor+1);
@@ -290,7 +293,7 @@ private:
         key_sent_.reset();
         mark_changed();
     }
-    void mark_changed() { state_dirty_ = poses_dirty_ = true; }
+    void mark_changed() { state_dirty_ = poses_dirty_ = sockets_dirty_ = true; }
     static std::size_t size_of(const InventoryConfig& c, Field f, std::size_t items) {
         switch (f) {
         case Field::selected: return c.actors;
@@ -731,7 +734,7 @@ private:
     std::deque<InventoryPickupRay> unclaimed_;
     std::deque<ActorUseRay> actor_unclaimed_;
     std::optional<std::uint8_t> key_sent_;
-    bool state_dirty_{true}, poses_dirty_{true};
+    bool state_dirty_{true}, poses_dirty_{true}, sockets_dirty_{true};
 };
 } // namespace
 

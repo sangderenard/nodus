@@ -489,15 +489,19 @@ public:
         return true;
     }
     JourneyHeader begin_journey(JourneyRequest q, RoomSearch& search) const {
+        if(!player_seen_)return JourneyHeader{q.ticket,q.room,q.portal};
+        return begin_actor_journey(q,search,player_,current_);
+    }
+    JourneyHeader begin_actor_journey(JourneyRequest q,RoomSearch& search,const Position& actor,int room) const {
         JourneyHeader result{q.ticket,q.room,q.portal};
-        if (!player_seen_ || q.room!=current_ || !attached(q.room,q.portal)) return result;
-        const int via=waypoint(q.room,q.portal);
+        if (q.room!=room || room_at(actor,room)!=room || !attached(q.room,q.portal)) return result;
+        const int via=waypoint(q.room,q.portal,actor);
         if (via<0) return result;
         result.destination_room=card.doors[q.portal].other(q.room);
         result.action=via==q.portal ? JourneyAction::approach_portal : JourneyAction::approach_button;
         result.threshold=via==q.portal ? card.doors[q.portal].at(q.room) : card.point(q.room,via);
-        result.departure_eye={player_.x,player_.y,player_.z};
-        search.begin_from(card,q.room,{player_.x,player_.y-player_.height,player_.z},via);
+        result.departure_eye={actor.x,actor.y,actor.z};
+        search.begin_from(card,q.room,{actor.x,actor.y-actor.height,actor.z},via);
         return result;
     }
     JourneyHeader begin_object_journey(const ObjectJourneyRequest& q,RoomSearch& search,const Vec& source_eye,
@@ -594,7 +598,10 @@ public:
         return result;
     }
     std::vector<Vec> complete_journey(const JourneyHeader& plan,const RoomSearch& search) const {
-        if (plan.action==JourneyAction::blocked || current_!=plan.room) return {};
+        return complete_actor_journey(plan,search,current_);
+    }
+    std::vector<Vec> complete_actor_journey(const JourneyHeader& plan,const RoomSearch& search,int room) const {
+        if (plan.action==JourneyAction::blocked || room!=plan.room) return {};
         auto points=search.path(1);
         if (points.empty() || plan.action==JourneyAction::approach_button || plan.action==JourneyAction::approach_object) return points;
         const auto& portal=card.doors[plan.portal];

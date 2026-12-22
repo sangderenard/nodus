@@ -3,6 +3,7 @@
 #include "house/walk_world.cpp"
 #include "house/pather.h"
 #include "house/archive_node.h"
+#include "house/house_map.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 #include <cstdlib>
 namespace studio::navigation {
@@ -14,6 +15,9 @@ class Pather final : public ITool {
     RoomSearch journey_search_;
     std::uint64_t journey_reply_{};
     Decisions decisions_{};
+    std::optional<ActorNavigation> resident_;
+    Decisions resident_decisions_{};
+    bool resident_journey_{};
     bool shown_=false, dirty_=true;
     int total_{};
 public:
@@ -24,6 +28,9 @@ public:
         if (journey_reply_) nodus_tensor_destroy(journey_reply_);
         journey_reply_=0;
         journey_.reset();
+        resident_journey_=false;
+        resident_.reset();
+        resident_decisions_={};
     }
     void tick(double,HostAPI&) override {}
     void render(RenderContext&) override {}
@@ -38,7 +45,7 @@ public:
         active_.reset(); reply_.reset(); shown_=false; dirty_=true;
         return true;
     }
-    int32_t row_port_count() const override { return 11; }
+    int32_t row_port_count() const override { return 15; }
     ToolRowPort row_port(int32_t p) const override {
         switch (p) {
         case 0:return {ToolPortKind::Argument,0.f,.15f,"walker",sizeof(Position)};
@@ -51,7 +58,11 @@ public:
         case 7:return {ToolPortKind::Return,1.f,.90f,"decisions",sizeof(Decisions)};
         case 8:return {ToolPortKind::Argument,0.f,.95f,"room decision query",sizeof(DecisionQuery)};
         case 9:return {ToolPortKind::Return,1.f,.95f,"room decision answer",sizeof(DecisionAnswer)};
-        default:return {ToolPortKind::Argument,0.f,.99f,"object journey request",sizeof(ObjectJourneyRequest)};
+        case 10:return {ToolPortKind::Argument,0.f,.99f,"object journey request",sizeof(ObjectJourneyRequest)};
+        case 11:return {ToolPortKind::Argument,0.f,.99f,"Resident navigation",sizeof(ActorNavigation)};
+        case 12:return {ToolPortKind::Argument,0.f,.99f,"Resident journey request",sizeof(JourneyRequest)};
+        case 13:return {ToolPortKind::Return,1.f,.99f,"Resident journey plan",sizeof(std::uint64_t)};
+        default:return {ToolPortKind::Return,1.f,.99f,"Resident decisions",sizeof(Decisions)};
         }
     }
     void execute_stack(ToolStackContext& ctx) override {
@@ -61,6 +72,12 @@ public:
         size_t bytes{};
         for (Position at{};p.consume(p.host,0,&at,sizeof(at),&bytes);)
             if (bytes==sizeof(at)) dirty_|=routes_.observe(at);
+        for(ActorNavigation at{};p.consume(p.host,11,&at,sizeof(at),&bytes);)
+            if(bytes==sizeof(at))resident_=at;
+        const auto resident_ready=[&] {
+            using namespace studio::machines::map_console;
+            return resident_ && resident_->present && !(resident_->flags&(frozen|banned));
+        };
         DecisionQuery query{};
         if (p.can_publish(p.host,9,1) && p.consume(p.host,8,&query,sizeof(query),&bytes) && bytes==sizeof(query)) {
             const DecisionAnswer answer{query.ticket,routes_.decisions_at(query.room==-1?routes_.card.spawn:query.room)};
@@ -70,7 +87,11 @@ public:
             if (bytes==1 && shown_!=bool(show)) { shown_=show!=0; dirty_=true; }
         if (!journey_ && !journey_reply_) {
             JourneyRequest request{};
-            if (p.consume(p.host,5,&request,sizeof(request),&bytes) && bytes==sizeof(request))
+            if(p.consume(p.host,12,&request,sizeof(request),&bytes) && bytes==sizeof(request)) {
+                resident_journey_=true;
+                journey_=resident_ready()?routes_.begin_actor_journey(request,journey_search_,resident_->position,resident_->room):
+                    JourneyHeader{request.ticket,request.room,request.portal};
+            } else if (p.consume(p.host,5,&request,sizeof(request),&bytes) && bytes==sizeof(request))
                 journey_=routes_.begin_journey(request,journey_search_);
             else {
                 ObjectJourneyRequest clicked{};
@@ -106,8 +127,9 @@ public:
         const int before=routes_.remaining();
         if (journey_) {
             if (journey_->action==JourneyAction::blocked || journey_search_.step(routes_.card,4096)) {
-                auto points=routes_.complete_journey(*journey_,journey_search_);
-                if (points.empty() || routes_.room()!=journey_->room) {
+                const int room=resident_journey_?(resident_ready()?resident_->room:-1):routes_.room();
+                auto points=routes_.complete_actor_journey(*journey_,journey_search_,room);
+                if (points.empty() || room!=journey_->room) {
                     points.clear();
                     journey_->action=JourneyAction::blocked;
                 }
@@ -130,11 +152,20 @@ public:
             if (routes_.service(*active_,a)) { reply_=a; active_.reset(); }
         } else if (!reply_) routes_.idle();
         if (reply_ && p.can_publish(p.host,3,1) && p.publish(p.host,3,&*reply_,sizeof(Answer))) reply_.reset();
-        if (journey_reply_ && p.can_publish(p.host,6,1) &&
-            p.publish(p.host,6,&journey_reply_,sizeof(journey_reply_))) journey_reply_=0;
+        const int plan_pin=resident_journey_?13:6;
+        if (journey_reply_ && p.can_publish(p.host,plan_pin,1) &&
+            p.publish(p.host,plan_pin,&journey_reply_,sizeof(journey_reply_))) {
+            journey_reply_=0;resident_journey_=false;
+        }
         const auto page=routes_.decisions();
         if (std::memcmp(&page,&decisions_,sizeof(page)) && p.can_publish(p.host,7,1) &&
             p.publish(p.host,7,&page,sizeof(page))) decisions_=page;
+        if(resident_) {
+            auto text=routes_.decisions_at(resident_->room,resident_->position);
+            if(!resident_ready())for(auto& exit:text.exits)exit.available=0;
+            if(std::memcmp(&text,&resident_decisions_,sizeof(text)) && p.can_publish(p.host,14,1) &&
+               p.publish(p.host,14,&text,sizeof(text)))resident_decisions_=text;
+        }
         if (routes_.remaining()!=before) {
             dirty_|=shown_;
             if (!routes_.remaining() && std::getenv("NODUS_VIDEO_PROFILE"))

@@ -609,7 +609,7 @@ void lay_house_power(HouseBuild& h, const Backbone& bb, const GeneratorSeat& gen
     // The sheet machines and panel-order server have mains-fed power boards. Their old power
     // connection used their exact rack outlet when present, else the receptacle branch in their room.
     std::vector<HousePowerDelivery> board_deliveries;
-    for (const char* key : {"map_sheet_motion","map_panel_order","map_freight_board"})
+    for (const char* key : {"map_sheet_motion","map_panel_order","map_freight_board","map_hal_panel","map_resident_rack"})
         for (auto& line : h.lines_of(key)) {
             HousePowerDelivery delivery;
             delivery.board=quoted_word(line);

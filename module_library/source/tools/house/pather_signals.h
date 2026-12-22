@@ -10,6 +10,12 @@ struct Position {
     int lift_motion{};
     bool keyed{},aboard{},bottom{},top{},open{},live{};
 };
+struct ActorNavigation {
+    Position position{};
+    std::int32_t room{-1};
+    std::uint32_t flags{}; // map_console::Flag; authoritative actor admission
+    bool present{};
+};
 struct Query { std::uint64_t ticket; int room, entry, exit; };
 struct Answer { std::uint64_t ticket; double metres; }; // negative if unreachable
 // A decision selects an adjacent authored portal from the observed room.

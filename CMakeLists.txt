@@ -914,6 +914,15 @@ target_link_libraries(pather_test PRIVATE nodus_tensor_core)
 target_compile_features(pather_test PUBLIC cxx_std_20)
 target_compile_definitions(pather_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
 add_test(NAME pather_test COMMAND pather_test)
+add_executable(hal_navigation_test tests/hal_navigation_test.cpp
+  module_library/source/tools/house/hal_navigation.cpp
+  module_library/source/tools/house/walk_world.cpp)
+target_include_directories(hal_navigation_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
+target_link_libraries(hal_navigation_test PRIVATE nodus_tensor_core)
+target_compile_features(hal_navigation_test PUBLIC cxx_std_20)
+target_compile_definitions(hal_navigation_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
+add_test(NAME hal_navigation_test COMMAND hal_navigation_test)
 add_executable(vcr_capture_test tests/vcr_capture_test.cpp module_library/source/tools/vcr_capture.cpp)
 target_include_directories(vcr_capture_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
 target_link_libraries(vcr_capture_test PRIVATE nodus_tensor_core ${NODUS_LINK_LIBS})

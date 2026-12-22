@@ -18,6 +18,7 @@
 #include "house/file_source.h"
 #include "house/game_io_rows.h"
 #include "house/hal_model_service.h"
+#include "house/hal_navigation.h"
 #include "house/hal_panel.h"
 #include "house/house_power_core.h"
 #include "house/still_spool.h"
@@ -871,7 +872,7 @@ void lay_hal(HouseBuild& h) {
     if (panels.empty()) return;
     if (panels.size() != 1) throw std::runtime_error("One HAL panel only");
     const auto board = word(panels[0], "HAL board");
-    word(panels[0], "HAL socket");   // the seat of its NN chip: the socketed board's own declaration
+    const auto socket = word(panels[0], "HAL socket");
     auto rack = h.lines_of("map_resident_rack");
     if (rack.empty()) throw std::runtime_error("The HAL panel needs the Resident rack");
     const auto resident = word(rack[0], "Resident board");
@@ -918,12 +919,17 @@ void lay_hal(HouseBuild& h) {
     auto* resident_canvas=resident_machine.canvas;
     const int sender = h.table(panel_canvas, board);
     h.table_class(panel_canvas, sender, classed("HalPanel"));
-    h.power_board(panel_canvas, sender, always_on(), {});
+    h.power_board(panel_canvas, sender, on_mains(), {});
+    wire_mains(h,board);
     const int frame_mux = h.row(panel_canvas, sender, "hal_mux", saved(mux));
     nodus_headless_set_module_empty_input(panel_canvas, sender, 1);
     const int target = h.table(resident_canvas, resident + ".nn_input");
     h.table_class(resident_canvas, target, classed("HalNnInput"));
-    h.power_board(resident_canvas, target, always_on(), {});
+    h.power_board(resident_canvas, target, on_mains(), {});
+    const auto resident_mains=studio::machines::HousePowerDelivery::port_for(resident);
+    const auto resident_source=mains_source(h,h.top,resident_mains);
+    if(!resident_source)throw std::runtime_error(resident+": no placed mains supply");
+    h.cable("@"+*resident_source+".*:"+resident_mains+" > @"+resident+".nn_input.power_latch:supply","bytes 8 slots 2 keep 2");
     const int receiver = h.row(resident_canvas, target, "hal_receiver");
     nodus_headless_set_module_empty_input(resident_canvas, target, 1);
 
@@ -952,8 +958,54 @@ void lay_hal(HouseBuild& h) {
             h.cable(spool + ".*:still_0 > @" + board + ".hal_mux:13", rj45(8, " type abstract-tensor dtype 16"));
         }
     }
-    port_in(panel_canvas, "hal_supply", sender, contact(frame_mux, 8), fifo(int(sizeof(studio::machines::HalSupply)), 2));
-    port_in(resident_canvas, "hal_rx_supply", target, contact(receiver, 1), fifo(int(sizeof(studio::machines::HalSupply)), 2));
+    auto inventories=h.lines_of("map_inventory_board");
+    if(inventories.size()!=1)throw std::runtime_error("HAL requires the inventory socket roster");
+    const auto inventory=word(inventories.front(),"inventory board");
+    std::optional<std::uint64_t> socket_index;
+    std::uint64_t part_index=0;
+    for(auto& part:h.lines_of("inventory_part")) {
+        if(word(part,"inventory part")==socket)socket_index=part_index;
+        ++part_index;
+    }
+    if(!socket_index)throw std::runtime_error("HAL socket is absent from inventory");
+    const auto supply_board=board+"/physical supply";
+    const int monitor=h.table(panel_canvas,supply_board);
+    h.table_class(panel_canvas,monitor,classed("HalPhysicalSupply"));
+    h.power_board(panel_canvas,monitor,always_on(),{});
+    h.row(panel_canvas,monitor,"hal_supply",saved(studio::machines::HalSupplySettings{*socket_index}));
+    const auto supply="@"+supply_board+".hal_supply:";
+    h.cable("@"+board+".power_latch:power_good > "+supply+"HAL power good","bytes 4 slots 2 keep 1 empty skip");
+    h.cable("@"+resident+".nn_input.power_latch:power_good > "+supply+"Resident power good","bytes 4 slots 2 keep 1 empty skip");
+    h.cable("@"+board+".hal_mux:DB25 seated > "+supply+"DB25 seated","bytes 4 slots 2 keep 1 empty skip");
+    h.cable("@"+inventory+".inventory:state for installed sockets > "+supply+"installed sockets","bytes 8 slots 2 type abstract-tensor empty skip");
+    const auto supply_wire="bytes "+std::to_string(sizeof(studio::machines::HalSupply))+" slots 4 empty skip";
+    const auto supply_sample="bytes "+std::to_string(sizeof(studio::machines::HalSupply))+" slots 1 keep 1 empty skip";
+    h.cable(supply+"supply > @"+board+".hal_mux:8",supply_sample);
+    h.cable(supply+"supply > @"+resident+".nn_input.hal_receiver:1",supply_sample);
+    nodus_headless_set_module_empty_input(panel_canvas,monitor,1);
+    if(h.pather_installed()) {
+        auto walkers=h.lines_of("map_walk_board");
+        if(walkers.empty())throw std::runtime_error("HAL navigation needs Walk / Collide");
+        const auto walk=word(walkers.front(),"Walk / Collide board");
+        const auto pather="@"+walk.substr(0,walk.rfind('.'))+".pather.pather:";
+        const auto walker="@"+walk+".walk_collide:";
+        const auto text_board=board+"/text navigation";
+        const int navigation=h.table(panel_canvas,text_board);
+        h.table_class(panel_canvas,navigation,classed("HalNavigation"));
+        h.power_board(panel_canvas,navigation,always_on(),{});
+        h.row(panel_canvas,navigation,"hal_navigation");
+        const auto text="@"+text_board+".hal_navigation:";
+        const auto observation="bytes "+std::to_string(sizeof(studio::navigation::ActorNavigation))+" slots 2 keep 1 empty skip";
+        h.cable(walker+"Resident navigation > "+pather+"Resident navigation",observation);
+        h.cable(walker+"Resident navigation > "+text+"Resident navigation",observation);
+        h.cable(pather+"Resident decisions > "+text+"Resident decisions","bytes "+std::to_string(sizeof(studio::navigation::Decisions))+" slots 2 keep 1 empty skip");
+        h.cable(text+"journey request > "+pather+"Resident journey request","bytes "+std::to_string(sizeof(studio::navigation::JourneyRequest))+" slots 4 empty skip");
+        h.cable(pather+"Resident journey plan > "+walker+"Resident journey plan","bytes 8 slots 1 type abstract-tensor empty skip");
+        h.cable(walker+"Resident journey result > "+text+"journey result","bytes "+std::to_string(sizeof(studio::navigation::JourneyResult))+" slots 4 empty skip");
+        h.cable(supply+"supply > "+text+"HAL supply",supply_wire);
+        h.cable(supply+"supply > "+walker+"Resident journey supply",supply_wire);
+        nodus_headless_set_module_empty_input(panel_canvas,navigation,1);
+    }
     port_out(panel_canvas, "hal_status", sender, contact(frame_mux, 9), fifo(int(sizeof(studio::machines::HalStatus)), 4, 4));
     port_out(resident_canvas, "hal_received", target, contact(receiver, 2), fifo(int(sizeof(studio::machines::HalPacket)), 4, 4));
     if (model) {
@@ -965,12 +1017,13 @@ void lay_hal(HouseBuild& h) {
         h.table_class(panel_canvas,service,classed("HalModelService"));
         h.power_board(panel_canvas,service,always_on(),{});
         const int service_row=h.row(panel_canvas,service,"hal_model_service",saved(*model));
-        port_in(panel_canvas,"hal_model_order",service,contact(service_row,1),
-                fifo(int(sizeof(studio::machines::HalModelOrder)),4));
-        port_out(panel_canvas,"hal_model_status",service,contact(service_row,2),
-                 fifo(int(sizeof(studio::machines::HalModelStatus)),8));
-        h.cable("@"+board+".hal_mux:model supply > @"+model_board+".hal_model_service:HAL supply",
-                "bytes "+std::to_string(sizeof(studio::machines::HalSupply))+" slots 4 empty skip");
+        if(!h.has("map_data_dish")) {
+            port_in(panel_canvas,"hal_model_order",service,contact(service_row,1),
+                    fifo(int(sizeof(studio::machines::HalModelOrder)),4));
+            port_out(panel_canvas,"hal_model_status",service,contact(service_row,2),
+                     fifo(int(sizeof(studio::machines::HalModelStatus)),8));
+        }
+        h.cable(supply+"supply > @"+model_board+".hal_model_service:HAL supply",supply_wire);
         // Keep polling the child from the graph's ordinary ticks even if
         // neither independent input has a new packet. No graph wait or
         // nested step is involved.
@@ -1326,6 +1379,19 @@ void lay_data_dish(HouseBuild& h) {
         lane("journey_decisions",sizeof(studio::navigation::Decisions),1,true,pather+"7",1);
         lane("room_decision_query",sizeof(studio::navigation::DecisionQuery),8,false,pather+"8");
         lane("room_decision_answer",sizeof(studio::navigation::DecisionAnswer),8,true,pather+"9");
+    }
+    if(auto panels=h.lines_of("map_hal_panel"); !panels.empty()) {
+        const auto panel=word(panels.front(),"HAL board");
+        if(h.pather_installed()) {
+            const auto text="@"+panel+"/text navigation.hal_navigation:";
+            lane("hal_navigation_order",sizeof(studio::machines::HalNavigationOrder),4,false,text+"text order");
+            lane("hal_navigation_reply",sizeof(studio::machines::HalNavigationReply),4,true,text+"text reply");
+        }
+        if(h.has("map_hal_model_service")) {
+            const auto endpoint="@"+panel+".model_service.hal_model_service:";
+            lane("hal_model_order",sizeof(studio::machines::HalModelOrder),4,false,endpoint+"1");
+            lane("hal_model_status",sizeof(studio::machines::HalModelStatus),8,true,endpoint+"2");
+        }
     }
     if(const auto raster=h.raster_board();!raster.empty()){
         lane("data_geometry",-1,4,true,dish+"11");

@@ -44,6 +44,7 @@ public:
         model_supply_=model_supply!=0;
         supply_sent_=false;
         supply_pending_.reset();
+        connection_sent_.reset();
         return true;
     }
     const char* name_cstr() const noexcept override { return "Frame multiplexer"; }
@@ -51,12 +52,13 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 15; }
+    int32_t row_port_count() const override { return 16; }
     ToolRowPort row_port(int32_t pin) const override {
         if (pin == 1) return {ToolPortKind::Argument,1.f,.5f,source_names[0],8};
         if (pin == 11) return {ToolPortKind::Return,11.f,.5f,"still order",sizeof(StillOrder)};
         if (pin == 12) return {ToolPortKind::Argument,12.f,.5f,"still result",sizeof(StillResult)};
         if (pin == 13) return {ToolPortKind::Argument,13.f,.5f,"still",8};
+        if (pin == 15) return {ToolPortKind::Return,15.f,.5f,"DB25 seated",sizeof(std::int32_t)};
         if (pin == 14) return {ToolPortKind::Return,14.f,.5f,"model supply",sizeof(HalSupply)};
         if (pin == 10) return {ToolPortKind::Return,10.f,.8f,"key lamps",8};
         if (pin == 0) return {ToolPortKind::Argument,0.f,.5f,"Keys",sizeof(std::int64_t)};
@@ -70,6 +72,11 @@ public:
         ctx.succeeded = true;
         if (!ctx.row_ports) return;
         const auto& ports = *ctx.row_ports;
+        if(ports.connected && ports.connected(ports.host,15)) {
+            const std::int32_t connected=ports.connected(ports.host,6)!=0;
+            if((!connection_sent_ || *connection_sent_!=connected) && ports.can_publish(ports.host,15,1) &&
+               ports.publish(ports.host,15,&connected,sizeof(connected)))connection_sent_=connected;
+        }
         std::size_t got{};
         // The HAL model service receives this same supply stream. Preserve
         // each power transition, even if its FIFO is temporarily full.
@@ -199,6 +206,7 @@ private:
     std::string lamps_sent_;
     HalLampModes lamps_;
     HalSupply supply_{}, applied_{0,1,0,0};
+    std::optional<std::int32_t> connection_sent_;
     std::optional<HalSupply> supply_pending_;
     bool model_supply_{}, supply_sent_{};
     HalStatus status_{}, sent_{};
