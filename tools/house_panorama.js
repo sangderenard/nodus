@@ -88,10 +88,10 @@ export class PanoramaViewer {
     if(horizontal<1e-6)return;
     const targetYaw=Math.atan2(-direction[0],direction[2]);
     const turn=Math.atan2(Math.sin(targetYaw-this.yaw),Math.cos(targetYaw-this.yaw));
-    const dt=Math.min(seconds,.12),blend=1-Math.exp(-dt/2.4);
-    this.yaw+=clamp(turn*blend,-.48*dt,.48*dt);
+    const dt=Math.min(seconds,.25),blend=1-Math.exp(-dt/.45);
+    this.yaw+=clamp(turn*blend,-3.2*dt,3.2*dt);
     const targetPitch=Math.atan2(direction[1],horizontal);
-    this.pitch=clamp(this.pitch+(targetPitch-this.pitch)*blend*.45,-PI/2,PI/2);
+    this.pitch=clamp(this.pitch+(targetPitch-this.pitch)*blend*.65,-PI/2,PI/2);
   }
 
   async orient(direction,duration=450){
