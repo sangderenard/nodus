@@ -4,6 +4,7 @@
 #include "house/pather.h"
 #include "house/archive_node.h"
 #include "house/house_map.h"
+#include "house/hal_panel.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 #include <cstdlib>
 namespace studio::navigation {
@@ -16,6 +17,7 @@ class Pather final : public ITool {
     std::uint64_t journey_reply_{};
     Decisions decisions_{};
     std::optional<ActorNavigation> resident_;
+    std::optional<studio::machines::HalSupply> resident_supply_;
     Decisions resident_decisions_{};
     bool resident_journey_{};
     bool shown_=false, dirty_=true;
@@ -30,6 +32,7 @@ public:
         journey_.reset();
         resident_journey_=false;
         resident_.reset();
+        resident_supply_.reset();
         resident_decisions_={};
     }
     void tick(double,HostAPI&) override {}
@@ -45,7 +48,7 @@ public:
         active_.reset(); reply_.reset(); shown_=false; dirty_=true;
         return true;
     }
-    int32_t row_port_count() const override { return 15; }
+    int32_t row_port_count() const override { return 16; }
     ToolRowPort row_port(int32_t p) const override {
         switch (p) {
         case 0:return {ToolPortKind::Argument,0.f,.15f,"walker",sizeof(Position)};
@@ -59,10 +62,11 @@ public:
         case 8:return {ToolPortKind::Argument,0.f,.95f,"room decision query",sizeof(DecisionQuery)};
         case 9:return {ToolPortKind::Return,1.f,.95f,"room decision answer",sizeof(DecisionAnswer)};
         case 10:return {ToolPortKind::Argument,0.f,.99f,"object journey request",sizeof(ObjectJourneyRequest)};
-        case 11:return {ToolPortKind::Argument,0.f,.99f,"Resident navigation",sizeof(ActorNavigation)};
+        case 11:return {ToolPortKind::Argument,0.f,.99f,"Resident navigation",sizeof(ResidentNavigationReport)};
         case 12:return {ToolPortKind::Argument,0.f,.99f,"Resident journey request",sizeof(JourneyRequest)};
         case 13:return {ToolPortKind::Return,1.f,.99f,"Resident journey plan",sizeof(std::uint64_t)};
-        default:return {ToolPortKind::Return,1.f,.99f,"Resident decisions",sizeof(Decisions)};
+        case 14:return {ToolPortKind::Return,1.f,.99f,"Resident decisions",sizeof(Decisions)};
+        default:return {ToolPortKind::Argument,0.f,.99f,"Resident journey supply",sizeof(studio::machines::HalSupply)};
         }
     }
     void execute_stack(ToolStackContext& ctx) override {
@@ -72,8 +76,27 @@ public:
         size_t bytes{};
         for (Position at{};p.consume(p.host,0,&at,sizeof(at),&bytes);)
             if (bytes==sizeof(at)) dirty_|=routes_.observe(at);
-        for(ActorNavigation at{};p.consume(p.host,11,&at,sizeof(at),&bytes);)
-            if(bytes==sizeof(at))resident_=at;
+        for(ResidentNavigationReport report{};p.consume(p.host,11,&report,sizeof(report),&bytes);)
+            if(bytes==sizeof(report))resident_=report.actor;
+        if(!resident_supply_) {
+            studio::machines::HalSupply supply{};
+            if(p.consume(p.host,15,&supply,sizeof(supply),&bytes)&&bytes==sizeof(supply))resident_supply_=supply;
+        }
+        // Forward each actual supply change on the same ordered plan wire.
+        // A waiting power event cannot be overtaken by a new Resident plan.
+        bool sent_supply=false;
+        if(resident_supply_ && p.can_publish(p.host,13,1)) {
+            const auto kind=ResidentJourneyKind::supply;
+            const std::uint64_t size=sizeof(kind)+sizeof(*resident_supply_);
+            auto handle=nodus_tensor_create(NODUS_DTYPE_U8,1,&size);
+            if(!handle || nodus_tensor_write(handle,0,&kind,sizeof(kind))!=sizeof(kind)||
+               nodus_tensor_write(handle,sizeof(kind),&*resident_supply_,sizeof(*resident_supply_))!=sizeof(*resident_supply_)) {
+                if(handle)nodus_tensor_destroy(handle);
+                throw std::runtime_error("Cannot allocate Resident supply packet");
+            }
+            if(p.publish(p.host,13,&handle,sizeof(handle))) {resident_supply_.reset();sent_supply=true;}
+            else nodus_tensor_destroy(handle);
+        }
         const auto resident_ready=[&] {
             using namespace studio::machines::map_console;
             return resident_ && resident_->present && !(resident_->flags&(frozen|banned));
@@ -134,11 +157,14 @@ public:
                     journey_->action=JourneyAction::blocked;
                 }
                 journey_->count=points.size();
-                const std::uint64_t size=sizeof(JourneyHeader)+points.size()*sizeof(Vec);
+                const auto kind=ResidentJourneyKind::plan;
+                const std::uint64_t offset=resident_journey_?sizeof(kind):0;
+                const std::uint64_t size=offset+sizeof(JourneyHeader)+points.size()*sizeof(Vec);
                 journey_reply_=nodus_tensor_create(NODUS_DTYPE_U8,1,&size);
                 if (!journey_reply_ ||
-                    nodus_tensor_write(journey_reply_,0,&*journey_,sizeof(JourneyHeader))!=sizeof(JourneyHeader) ||
-                    (!points.empty() && nodus_tensor_write(journey_reply_,sizeof(JourneyHeader),points.data(),
+                    (offset&&nodus_tensor_write(journey_reply_,0,&kind,sizeof(kind))!=sizeof(kind)) ||
+                    nodus_tensor_write(journey_reply_,offset,&*journey_,sizeof(JourneyHeader))!=sizeof(JourneyHeader) ||
+                    (!points.empty() && nodus_tensor_write(journey_reply_,offset+sizeof(JourneyHeader),points.data(),
                      points.size()*sizeof(Vec))!=static_cast<int64_t>(points.size()*sizeof(Vec)))) {
                     if (journey_reply_) nodus_tensor_destroy(journey_reply_);
                     journey_reply_=0;
@@ -153,7 +179,7 @@ public:
         } else if (!reply_) routes_.idle();
         if (reply_ && p.can_publish(p.host,3,1) && p.publish(p.host,3,&*reply_,sizeof(Answer))) reply_.reset();
         const int plan_pin=resident_journey_?13:6;
-        if (journey_reply_ && p.can_publish(p.host,plan_pin,1) &&
+        if (journey_reply_ && (!resident_journey_||(!resident_supply_&&!sent_supply)) && p.can_publish(p.host,plan_pin,1) &&
             p.publish(p.host,plan_pin,&journey_reply_,sizeof(journey_reply_))) {
             journey_reply_=0;resident_journey_=false;
         }

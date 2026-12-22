@@ -53,6 +53,16 @@ struct JourneyResult {
     std::int32_t arrival_room{-1};
     std::uint32_t reserved{};
 };
+// One lossless Resident wire carries observations and terminal receipts.
+// Keeping the receipt attached to the observed pose preserves FIFO order.
+struct ResidentNavigationReport {
+    ActorNavigation actor{};
+    JourneyResult result{};
+    bool completed{};
+};
+// The Resident plan tensor starts with this discriminator. Its payload is
+// either the existing JourneyHeader and XYZ array, or the actual HalSupply.
+enum class ResidentJourneyKind : std::uint32_t { plan, supply };
 struct JourneyTick {
     std::uint64_t ticket{};
     double seconds{}; // simulation interval represented by the recorded frame

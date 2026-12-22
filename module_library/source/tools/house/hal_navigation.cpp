@@ -108,32 +108,34 @@ public:
     void shutdown() override{}
     void tick(double,HostAPI&) override{}
     void render(RenderContext&) override{}
-    int32_t row_port_count() const override{return 7;}
+    int32_t row_port_count() const override{return 6;}
     ToolRowPort row_port(int32_t pin) const override {
         switch(pin) {
         case 0:return {ToolPortKind::Argument,0.f,.1f,"text order",sizeof(HalNavigationOrder)};
-        case 1:return {ToolPortKind::Argument,0.f,.2f,"Resident navigation",sizeof(navigation::ActorNavigation)};
+        case 1:return {ToolPortKind::Argument,0.f,.2f,"Resident navigation",sizeof(navigation::ResidentNavigationReport)};
         case 2:return {ToolPortKind::Argument,0.f,.3f,"Resident decisions",sizeof(navigation::Decisions)};
-        case 3:return {ToolPortKind::Argument,0.f,.4f,"journey result",sizeof(navigation::JourneyResult)};
-        case 4:return {ToolPortKind::Return,1.f,.3f,"journey request",sizeof(navigation::JourneyRequest)};
-        case 5:return {ToolPortKind::Return,1.f,.5f,"text reply",sizeof(HalNavigationReply)};
+        case 3:return {ToolPortKind::Return,1.f,.3f,"journey request",sizeof(navigation::JourneyRequest)};
+        case 4:return {ToolPortKind::Return,1.f,.5f,"text reply",sizeof(HalNavigationReply)};
         default:return {ToolPortKind::Argument,0.f,.8f,"HAL supply",sizeof(HalSupply)};
         }
     }
     void execute_stack(ToolStackContext& context) override {
         context.succeeded=true;if(!context.row_ports)return;
         const auto& p=*context.row_ports;std::size_t used{};
-        for(HalSupply supply{};p.consume(p.host,6,&supply,sizeof(supply),&used);)if(used==sizeof(supply))supply_=supply;
-        for(navigation::ActorNavigation at{};p.consume(p.host,1,&at,sizeof(at),&used);)if(used==sizeof(at))actor_=at;
+        for(HalSupply supply{};p.consume(p.host,5,&supply,sizeof(supply),&used);)if(used==sizeof(supply))supply_=supply;
         for(navigation::Decisions choices{};p.consume(p.host,2,&choices,sizeof(choices),&used);)
             if(used==sizeof(choices)&&choices.count>=0&&choices.count<=int(choices.exits.size()))decisions_=choices;
-        for(navigation::JourneyResult result{};p.consume(p.host,3,&result,sizeof(result),&used);)
-            if(used==sizeof(result)&&active_&&submitted_&&result.ticket==active_->ticket) {
+        for(navigation::ResidentNavigationReport report{};p.consume(p.host,1,&report,sizeof(report),&used);) {
+            if(used!=sizeof(report))continue;
+            actor_=report.actor;
+            const auto& result=report.result;
+            if(report.completed&&active_&&submitted_&&result.ticket==active_->ticket) {
                 reply_=response(result.status?HalNavigationStatus::arrived:HalNavigationStatus::blocked,
                     result.status?"Resident reached the doorway destination.":"Resident's walk was blocked.");
                 reply_->room=result.arrival_room;reply_->eye=result.eye;
             }
-        if(reply_ && p.can_publish(p.host,5,1) && p.publish(p.host,5,&*reply_,sizeof(*reply_))) {
+        }
+        if(reply_ && p.can_publish(p.host,4,1) && p.publish(p.host,4,&*reply_,sizeof(*reply_))) {
             reply_.reset();active_.reset();submitted_=false;portal_=-1;
         }
         if(reply_)return;
@@ -166,9 +168,9 @@ public:
             selected=&exit;
         }
         if(!selected){reply_=response(HalNavigationStatus::refused,describe());return;}
-        if(p.can_publish(p.host,4,1)) {
+        if(p.can_publish(p.host,3,1)) {
             const navigation::JourneyRequest journey{active_->ticket,actor_.room,selected->portal,0};
-            if(p.publish(p.host,4,&journey,sizeof(journey))){submitted_=true;portal_=selected->portal;}
+            if(p.publish(p.host,3,&journey,sizeof(journey))){submitted_=true;portal_=selected->portal;}
         }
     }
 };

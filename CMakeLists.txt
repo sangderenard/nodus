@@ -916,7 +916,7 @@ target_compile_definitions(pather_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
 add_test(NAME pather_test COMMAND pather_test)
 add_executable(hal_navigation_test tests/hal_navigation_test.cpp
   module_library/source/tools/house/hal_navigation.cpp
-  module_library/source/tools/house/walk_world.cpp)
+  module_library/source/tools/pather.cpp)
 target_include_directories(hal_navigation_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
   ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
 target_link_libraries(hal_navigation_test PRIVATE nodus_tensor_core)

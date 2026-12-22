@@ -259,12 +259,14 @@ public:
     int32_t actor_observation_pin() const {return live_fire_pin()+1;}
     int32_t actor_live_use_pin() const {return actor_observation_pin()+int32_t(settings_.actors.size());}
     int32_t resident_navigation_pin() const {return actor_live_use_pin()+1;}
-    int32_t row_port_count() const override { return resident_navigation_pin()+4; }
+    static int32_t configured_port_count(const WalkCollideSettings& settings) {
+        return first_drive+18+2*int32_t(settings.driven.size())+(settings.separate_bake?4:0)+
+            3*int32_t(settings.actors.size())+(!settings.actors.empty());
+    }
+    int32_t row_port_count() const override { return resident_navigation_pin()+2; }
     ToolRowPort row_port(int32_t pin) const override {
-        if(pin==resident_navigation_pin())return {ToolPortKind::Return,1.f,.99f,"Resident navigation",sizeof(navigation::ActorNavigation)};
+        if(pin==resident_navigation_pin())return {ToolPortKind::Return,1.f,.99f,"Resident navigation",sizeof(navigation::ResidentNavigationReport)};
         if(pin==resident_navigation_pin()+1)return {ToolPortKind::Argument,0.f,.99f,"Resident journey plan",sizeof(std::uint64_t)};
-        if(pin==resident_navigation_pin()+2)return {ToolPortKind::Return,1.f,.99f,"Resident journey result",sizeof(navigation::JourneyResult)};
-        if(pin==resident_navigation_pin()+3)return {ToolPortKind::Argument,0.f,.99f,"Resident journey supply",sizeof(machines::HalSupply)};
         if(pin==actor_live_use_pin())return {ToolPortKind::Return,1.f,.99f,"live actor use",sizeof(studio::machines::LiveUseIntent)};
         if(pin>=actor_observation_pin())return {ToolPortKind::Return,1.f,.99f,
             actor_observation_names_.at(pin-actor_observation_pin()).c_str(),sizeof(ActorWalkObservation)};
@@ -735,18 +737,18 @@ private:
     }
     // The Resident's walk: its own walker on this world, its feet and room back to the House Map as a move.
     static std::optional<std::pair<navigation::JourneyHeader,std::vector<Vec>>> read_journey_plan(
-        std::uint64_t handle,std::size_t used) {
+        std::uint64_t handle,std::size_t used,std::uint64_t offset=0) {
         NodusTensorDesc desc{};
         navigation::JourneyHeader header{};
         std::vector<Vec> points;
         const bool valid=used==sizeof(handle) && handle && nodus_tensor_describe(handle,&desc)==NODUS_OK &&
-            desc.dtype==NODUS_DTYPE_U8 && desc.rank==1 && desc.shape[0]>=sizeof(header) &&
-            nodus_tensor_read(handle,0,&header,sizeof(header))==sizeof(header) &&
-            header.count<=(desc.shape[0]-sizeof(header))/sizeof(Vec) &&
-            desc.shape[0]==sizeof(header)+header.count*sizeof(Vec);
+            desc.dtype==NODUS_DTYPE_U8 && desc.rank==1 && desc.shape[0]>=offset+sizeof(header) &&
+            nodus_tensor_read(handle,offset,&header,sizeof(header))==sizeof(header) &&
+            header.count<=(desc.shape[0]-offset-sizeof(header))/sizeof(Vec) &&
+            desc.shape[0]==offset+sizeof(header)+header.count*sizeof(Vec);
         if(valid) {
             points.resize(static_cast<std::size_t>(header.count));
-            if((!points.empty() && nodus_tensor_read(handle,sizeof(header),points.data(),points.size()*sizeof(Vec))!=
+            if((!points.empty() && nodus_tensor_read(handle,offset+sizeof(header),points.data(),points.size()*sizeof(Vec))!=
                 static_cast<int64_t>(points.size()*sizeof(Vec))) ||
                std::ranges::any_of(points,[](const Vec& p){
                    return !std::ranges::all_of(p,[](double x){return std::isfinite(x);});
@@ -761,10 +763,7 @@ private:
         const auto authorized=resident_place_.present && !(int64_t(resident_place_.flags)&(map_console::frozen|map_console::banned));
         auto& actor=resident_actor_;
         const int pin=resident_navigation_pin();
-        std::size_t supply_used{};
-        for(HalSupply supply{};ports.consume(ports.host,pin+3,&supply,sizeof(supply),&supply_used);)
-            if(supply_used==sizeof(supply))resident_journey_supply_=supply;
-        const auto allowed=authorized && resident_journey_supply_.powered && resident_journey_supply_.connected && resident_journey_supply_.socket;
+        const auto power_allowed=[&]{return authorized && resident_journey_supply_.powered && resident_journey_supply_.connected && resident_journey_supply_.socket;};
         const auto synchronize=[&] {
             const Vec feet=resident_place_.feet;
             if(dot(feet-(actor.position-Vec{0.,actor.height(),0.}),feet-(actor.position-Vec{0.,actor.height(),0.}))>1e-12) {
@@ -773,24 +772,37 @@ private:
                 actor.yaw=world.yaw;
             }
         };
-        if(!resident_journey_.active() && !resident_journey_result_) {
-            synchronize();
-            std::uint64_t handle{};std::size_t used{};
-            if(ports.consume(ports.host,pin+1,&handle,sizeof(handle),&used)) {
-                if(auto plan=read_journey_plan(handle,used)) {
-                    const auto& header=plan->first;
-                    const auto difference=actor.position-header.departure_eye;
-                    if(!allowed || header.room!=int(resident_place_.room) || dot(difference,difference)>.02*.02 ||
-                       header.action==navigation::JourneyAction::blocked || plan->second.empty()) {
-                        resident_journey_result_=navigation::JourneyResult{header.ticket,header.room,header.portal,0,
-                            navigation::JourneyAction::blocked,world.eye(actor),int(resident_place_.room)};
-                    } else {
-                        resident_route_ticket_=header.ticket;
-                        resident_journey_.start(header,std::move(plan->second));
+        if(!resident_journey_.active() && !resident_journey_result_)synchronize();
+        std::uint64_t handle{};std::size_t used{};
+        if(ports.consume(ports.host,pin+1,&handle,sizeof(handle),&used)) {
+            navigation::ResidentJourneyKind kind{};
+            NodusTensorDesc desc{};
+            if(used==sizeof(handle)&&handle&&nodus_tensor_describe(handle,&desc)==NODUS_OK&&
+               desc.dtype==NODUS_DTYPE_U8&&desc.rank==1&&
+               nodus_tensor_read(handle,0,&kind,sizeof(kind))==sizeof(kind)) {
+                if(kind==navigation::ResidentJourneyKind::supply) {
+                    HalSupply supply{};
+                    if(desc.shape[0]==sizeof(kind)+sizeof(supply)&&nodus_tensor_read(handle,sizeof(kind),&supply,sizeof(supply))==sizeof(supply))
+                        resident_journey_supply_=supply;
+                } else if(kind==navigation::ResidentJourneyKind::plan && !resident_journey_.active() && !resident_journey_result_) {
+                    auto plan=read_journey_plan(handle,used,sizeof(kind));handle=0;
+                    if(plan) {
+                        const auto& header=plan->first;
+                        const auto difference=actor.position-header.departure_eye;
+                        if(!power_allowed() || header.room!=int(resident_place_.room) || dot(difference,difference)>.02*.02 ||
+                           header.action==navigation::JourneyAction::blocked || plan->second.empty()) {
+                            resident_journey_result_=navigation::JourneyResult{header.ticket,header.room,header.portal,0,
+                                navigation::JourneyAction::blocked,world.eye(actor),int(resident_place_.room)};
+                        } else {
+                            resident_route_ticket_=header.ticket;
+                            resident_journey_.start(header,std::move(plan->second));
+                        }
                     }
                 }
             }
+            if(handle)nodus_tensor_destroy(handle);
         }
+        const auto allowed=power_allowed();
         if(resident_journey_.active()) {
             if(!allowed) {
                 resident_journey_result_=resident_journey_.cancel(world,actor,resident_route_ticket_);
@@ -825,16 +837,28 @@ private:
                 }
             }
         }
-        if(resident_journey_result_ && (!allowed || int64_t(resident_place_.tag)>=move_tag_) &&
-           ports.can_publish(ports.host,pin+2,1)) {
-            if(!allowed)resident_journey_result_->status=0;
-            if(ports.publish(ports.host,pin+2,&*resident_journey_result_,sizeof(*resident_journey_result_)))
-                resident_journey_result_.reset();
-        }
         if(ports.connected && ports.connected(ports.host,pin) && ports.can_publish(ports.host,pin,1)) {
             const navigation::ActorNavigation present{{actor.position[0],actor.position[1],actor.position[2],actor.height()},
                 int(resident_place_.room),static_cast<std::uint32_t>(resident_place_.flags),bool(resident_place_.present)};
-            ports.publish(ports.host,pin,&present,sizeof(present));
+            const bool completed=resident_journey_result_ && (!allowed || int64_t(resident_place_.tag)>=move_tag_);
+            const auto changed=[&]{
+                if(!resident_report_)return true;
+                const auto& last=*resident_report_;
+                return last.room!=present.room || last.flags!=present.flags || last.present!=present.present ||
+                    last.position.x!=present.position.x || last.position.y!=present.position.y || last.position.z!=present.position.z ||
+                    last.position.height!=present.position.height;
+            };
+            if(completed || changed()) {
+                navigation::ResidentNavigationReport report{present};
+                if(completed) {
+                    if(!allowed)resident_journey_result_->status=0;
+                    report.result=*resident_journey_result_;report.completed=true;
+                }
+                if(ports.publish(ports.host,pin,&report,sizeof(report))) {
+                    resident_report_=present;
+                    if(completed)resident_journey_result_.reset();
+                }
+            }
         }
     }
     Receipt run_resident(const Order& order,WalkWorld& world,const ToolRowPortAccess& ports) {
@@ -1124,7 +1148,7 @@ private:
         lift_live_=has_key_=riding_=false;
         station_order_=0; station_dirty_=true; car_={};
         journey_={}; journey_result_.reset();
-        resident_journey_={};resident_journey_result_.reset();resident_route_ticket_=0;resident_journey_supply_={};
+        resident_journey_={};resident_journey_result_.reset();resident_route_ticket_=0;resident_journey_supply_={};resident_report_.reset();
         if (settings_.lift.enabled()) {
             world_->colliders.resize(world_->colliders.size()+freight::guard_count);
             freight::fit_guards(*world_,settings_.lift,car_);
@@ -1330,6 +1354,7 @@ private:
     std::optional<navigation::JourneyResult> journey_result_;
     navigation::JourneyFollower resident_journey_;
     machines::HalSupply resident_journey_supply_{};
+    std::optional<navigation::ActorNavigation> resident_report_;
     std::optional<navigation::JourneyResult> resident_journey_result_;
     std::uint64_t resident_route_ticket_{};
 };

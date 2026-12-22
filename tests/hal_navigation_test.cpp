@@ -1,6 +1,8 @@
 #include "house/hal_navigation.h"
 #include "house/journey_follow.h"
 #include "house/pather.h"
+#include "house/walk_collide.h"
+#include "canvas_abi.h"
 #include "house_row_test_ports.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 #include <iostream>
@@ -11,6 +13,7 @@ using namespace studio::machines;
 using namespace studio::navigation;
 using house_test::Ports;
 #define CHECK(c) do {if(!(c)){std::cerr<<"Failed line "<<__LINE__<<": "<<#c<<'\n';return 1;}}while(0)
+extern "C" ITool* NODUS_PLUGIN_FACTORY_NAME();
 
 int main() {
     std::unique_ptr<ITool> supply(make_hal_supply()), text(make_hal_navigation());
@@ -34,20 +37,74 @@ int main() {
     map.doors={{0,1,{0,0,0}}};
     Routes routes;routes.install(map);
     const ActorNavigation resident{{-1,WalkActor::eye_height,0,WalkActor::eye_height},0,0,true};
-    text_ports.send(1,resident);text_ports.send(2,routes.decisions_at(resident.room,resident.position));
-    text_ports.send(6,actual_supply);
+    text_ports.send(1,ResidentNavigationReport{resident});text_ports.send(2,routes.decisions_at(resident.room,resident.position));
+    text_ports.send(5,actual_supply);
     const auto command=[&](std::uint64_t ticket,std::string_view value) {
         HalNavigationOrder order{ticket};std::copy(value.begin(),value.end(),order.command.begin());
         text_ports.send(0,order);text_ports.run(*text);text_ports.run(*text);
     };
     command(1,"inspect");
-    CHECK(!text_ports.outputs[5].empty());
-    const auto overview=text_ports.take<HalNavigationReply>(5);
+    CHECK(!text_ports.outputs[4].empty());
+    const auto overview=text_ports.take<HalNavigationReply>(4);
     CHECK(overview.status==HalNavigationStatus::observed&&overview.room==0&&std::string(overview.text.data()).find("east")!=std::string::npos);
     command(2,"go east");
-    CHECK(!text_ports.outputs[4].empty());
-    const auto request=text_ports.take<JourneyRequest>(4);
-    CHECK(request.ticket==2&&request.room==0&&request.portal==0&&text_ports.outputs[5].empty());
+    CHECK(!text_ports.outputs[3].empty());
+    const auto request=text_ports.take<JourneyRequest>(3);
+    CHECK(request.ticket==2&&request.room==0&&request.portal==0&&text_ports.outputs[4].empty());
+    // The actual Pather row sends power before its plan even if both arrive
+    // on the same turn. Both messages share one native tensor FIFO.
+    std::unique_ptr<ITool> pather(NODUS_PLUGIN_FACTORY_NAME());
+    MemoryOutputArchive map_bytes;CHECK(map.serialize(map_bytes));
+    MemoryInputArchive map_source(map_bytes.bytes);CHECK(pather->deserialize(map_source));
+    Ports plan_ports;plan_ports.available.fill(true);
+    plan_ports.send(11,ResidentNavigationReport{resident});plan_ports.send(15,actual_supply);plan_ports.send(12,request);
+    plan_ports.available[13]=false;plan_ports.run(*pather);CHECK(plan_ports.outputs[13].empty());
+    plan_ports.available[13]=true;plan_ports.run(*pather);
+    CHECK(plan_ports.outputs[13].size()==1);
+    auto supply_handle=plan_ports.take<std::uint64_t>(13);
+    ResidentJourneyKind kind{};
+    HalSupply forwarded{};
+    CHECK(nodus_tensor_read(supply_handle,0,&kind,sizeof(kind))==sizeof(kind)&&kind==ResidentJourneyKind::supply);
+    CHECK(nodus_tensor_read(supply_handle,sizeof(kind),&forwarded,sizeof(forwarded))==sizeof(forwarded)&&forwarded==actual_supply);
+    for(int i=0;i<1000&&plan_ports.outputs[13].empty();++i)plan_ports.run(*pather);
+    CHECK(!plan_ports.outputs[13].empty());
+    const auto plan_handle=plan_ports.take<std::uint64_t>(13);
+    CHECK(nodus_tensor_read(plan_handle,0,&kind,sizeof(kind))==sizeof(kind)&&kind==ResidentJourneyKind::plan);
+
+    // Match the authored house: one driven curtain, one independent bake
+    // walker and five neural actors. Their original contacts all survive.
+    WalkCollideSettings config;config.resident=true;config.player=true;config.separate_bake=true;
+    config.driven={0};config.world.curtains.resize(1);config.world.curtains[0].socket=0;config.world.poses={identity};
+    config.eye={-1,WalkActor::eye_height,0};config.target={0,WalkActor::eye_height,0};
+    config.world.minimum={-2.,0.,-2.};config.world.maximum={2.,4.,2.};
+    config.world.sensitivity=.0025;config.world.move_speed=2.;config.local_room=0;
+    for(int i=0;i<5;++i)config.actors.push_back({"NN-"+std::to_string(i+1),config.eye,0});
+    for(const auto& room:map.rooms)config.places.push_back({room.name,room.floor});
+    MemoryOutputArchive walk_bytes;CHECK(config.serialize(walk_bytes));
+    MemoryInputArchive walk_source(walk_bytes.bytes);WalkCollideTool walker;CHECK(walker.deserialize(walk_source));
+    CHECK(walker.row_port_count()==GP_CANVAS_ROW_PORT_STRIDE&&walker.row_port_count()==WalkCollideTool::configured_port_count(config));
+    CHECK(walker.resident_navigation_pin()==62&&std::string(walker.row_port(62).name)=="Resident navigation"&&
+          std::string(walker.row_port(63).name)=="Resident journey plan");
+    for(int i=0;i<5;++i)CHECK(std::string(walker.row_port(walker.actor_observation_pin()+i).name)=="NN-"+std::to_string(i+1)+" observation");
+    Ports walker_ports;walker_ports.available.fill(true);
+    ToolTableObject object{};object.field=[](void*,const char*,std::uint64_t* n,const char** storage)->void*{*n=0;*storage=nullptr;return nullptr;};
+    walker_ports.send(WalkCollideTool::resident_place_pin,ResidentPlace{1.,0.,0.,{-1,0,0},0.});
+    walker_ports.send(63,supply_handle);walker_ports.run(walker,&object);
+    walker_ports.send(63,plan_handle);walker_ports.run(walker,&object);
+    while(!walker_ports.outputs[62].empty())CHECK(!walker_ports.take<ResidentNavigationReport>(62).completed);
+    // Turn power off while the route is active, hold the terminal report
+    // under backpressure, and publish it exactly once when the edge opens.
+    plan_ports.send(15,HalSupply{0,1,1});plan_ports.run(*pather);
+    CHECK(!plan_ports.outputs[13].empty());
+    walker_ports.send(63,plan_ports.take<std::uint64_t>(13));
+    walker_ports.available[62]=false;walker_ports.run(walker,&object);
+    walker_ports.available[62]=true;walker_ports.run(walker,&object);walker_ports.run(walker,&object);
+    int completions=0;
+    while(!walker_ports.outputs[62].empty()) {
+        const auto report=walker_ports.take<ResidentNavigationReport>(62);
+        if(report.completed){++completions;CHECK(report.result.ticket==request.ticket&&report.result.status==0&&report.result.action==JourneyAction::cancelled);}
+    }
+    CHECK(completions==1);
     RoomSearch search;
     const auto plan=routes.begin_actor_journey(request,search,resident.position,resident.room);
     CHECK(plan.action==JourneyAction::approach_portal);
@@ -64,16 +121,16 @@ int main() {
     std::optional<JourneyResult> result;
     for(int i=0;i<2000&&!result;++i)result=follower.tick(world,actor,.02);
     CHECK(result&&result->status&&result->arrival_room==1&&result->eye[0]>.25);
-    text_ports.send(3,*result);text_ports.run(*text);
-    CHECK(!text_ports.outputs[5].empty());
-    const auto arrival=text_ports.take<HalNavigationReply>(5);
+    text_ports.send(1,ResidentNavigationReport{resident,*result,true});text_ports.run(*text);
+    CHECK(!text_ports.outputs[4].empty());
+    const auto arrival=text_ports.take<HalNavigationReply>(4);
     CHECK(arrival.status==HalNavigationStatus::arrived&&arrival.ticket==2&&arrival.room==1&&arrival.eye==result->eye);
     supply_ports.send(0,std::int32_t{0});supply_ports.run(*supply);
     CHECK(!supply_ports.outputs[4].empty());
     actual_supply=supply_ports.take<HalSupply>(4);
     CHECK(!actual_supply.powered&&actual_supply.connected&&actual_supply.socket);
-    text_ports.send(6,actual_supply);command(3,"go east");
-    CHECK(!text_ports.outputs[5].empty());
-    CHECK(text_ports.take<HalNavigationReply>(5).status==HalNavigationStatus::refused&&text_ports.outputs[4].empty());
+    text_ports.send(5,actual_supply);command(3,"go east");
+    CHECK(!text_ports.outputs[4].empty());
+    CHECK(text_ports.take<HalNavigationReply>(4).status==HalNavigationStatus::refused&&text_ports.outputs[3].empty());
     std::cout<<"HAL native supplies, admitted text portal request, actual continuous walker arrival and power-off refusal passed\n";
 }

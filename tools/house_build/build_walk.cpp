@@ -505,6 +505,8 @@ void lay_walker(HouseBuild& h) {
     law.columns.insert(law.columns.end(), scene.output_names.begin(), scene.output_names.end());
 
     // flow_loop | walk_collide | flow_break walk_done | flow_if walk_physics_ask | vertical law | flow_end | flow_end
+    if(WalkCollideTool::configured_port_count(settings)>GP_CANVAS_ROW_PORT_STRIDE)
+        throw std::runtime_error("Walk / Collide contacts exceed the canvas row port ABI");
     h.flow(canvas, t, "flow_loop");
     const int row = h.row(canvas, t, "walk_collide", saved(settings));
     h.flow(canvas, t, "flow_break", "walk_done", 1);

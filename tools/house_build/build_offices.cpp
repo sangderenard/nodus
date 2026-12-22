@@ -994,15 +994,14 @@ void lay_hal(HouseBuild& h) {
         h.power_board(panel_canvas,navigation,always_on(),{});
         h.row(panel_canvas,navigation,"hal_navigation");
         const auto text="@"+text_board+".hal_navigation:";
-        const auto observation="bytes "+std::to_string(sizeof(studio::navigation::ActorNavigation))+" slots 2 keep 1 empty skip";
+        const auto observation="bytes "+std::to_string(sizeof(studio::navigation::ResidentNavigationReport))+" slots 4 empty skip";
         h.cable(walker+"Resident navigation > "+pather+"Resident navigation",observation);
         h.cable(walker+"Resident navigation > "+text+"Resident navigation",observation);
         h.cable(pather+"Resident decisions > "+text+"Resident decisions","bytes "+std::to_string(sizeof(studio::navigation::Decisions))+" slots 2 keep 1 empty skip");
         h.cable(text+"journey request > "+pather+"Resident journey request","bytes "+std::to_string(sizeof(studio::navigation::JourneyRequest))+" slots 4 empty skip");
         h.cable(pather+"Resident journey plan > "+walker+"Resident journey plan","bytes 8 slots 1 type abstract-tensor empty skip");
-        h.cable(walker+"Resident journey result > "+text+"journey result","bytes "+std::to_string(sizeof(studio::navigation::JourneyResult))+" slots 4 empty skip");
         h.cable(supply+"supply > "+text+"HAL supply",supply_wire);
-        h.cable(supply+"supply > "+walker+"Resident journey supply",supply_wire);
+        h.cable(supply+"supply > "+pather+"Resident journey supply",supply_wire);
         nodus_headless_set_module_empty_input(panel_canvas,navigation,1);
     }
     port_out(panel_canvas, "hal_status", sender, contact(frame_mux, 9), fifo(int(sizeof(studio::machines::HalStatus)), 4, 4));
