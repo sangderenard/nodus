@@ -5,6 +5,7 @@
 // each finished work packet, on its "settled" pin. Passes when: a Card packet opens the card; a Write packet puts an
 // address that is not held and overwrites one that is; a Write of another size is refused; the results arrive on the
 // settled pin in the order the packets came; packets and pads mixed on one stack are all taken.
+#include "nodus_link_volunteer_lane.h"
 #include "tensor_state_library_tool.h"
 #include "gpu_work_row_tool.h"
 #include "tool_registry.h"
@@ -13,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <ctime>
 #include <vector>
 
 namespace {
@@ -155,6 +157,100 @@ void assigned_work_ticket() {
     }
     registry.unregister_tool(name);
 }
+
+void linked_volunteer() {
+    using namespace nodus::link;
+    constexpr std::uint64_t program=51,target=Library::kRemoteTargetBase+2,account=42,work_id=201;
+    Key key{};random_bytes(key.data(),key.size());
+    ListenerConfig config;config.prefix="library-volunteer";config.key=key;
+    LinkListener listener(config);
+    const auto id=new_link_id();const auto now=std::uint64_t(std::time(nullptr));
+    const auto control=sign_ticket(make_ticket(Channel::Control,Role::Dialer,id,config.prefix,account,now,60),key);
+    const auto bulk=sign_ticket(make_ticket(Channel::Bulk,Role::Dialer,id,config.prefix,account,now,60),key);
+    DialTarget destination;destination.port=listener.port();destination.prefix=config.prefix;
+    LinkDialer dialer(destination,control,bulk);
+    std::unique_ptr<Link> server,client;
+    for(auto end=std::chrono::steady_clock::now()+std::chrono::seconds(5);std::chrono::steady_clock::now()<end && !(server && client);) {
+        dialer.poll();listener.poll(std::uint64_t(std::time(nullptr)));
+        if(!client && dialer.ready())client=dialer.take();
+        if(!server)server=listener.take();
+        if(client)client->poll();
+    }
+    check(server && client,"authenticated volunteer Link connected");
+    if(!server || !client)return;
+    Library library(64ull<<20,{},false);
+    library.configure_worker_ports({target});library.configure_program_targets({{program,{target}}});library.initialize({});
+    ControlMux server_control(*server),client_control(*client);
+    ContractRouter server_router(server_control),client_router(client_control);
+    BulkMux server_bulk(*server),client_bulk(*client);
+    bool admitted=false;
+    LibraryVolunteerLane row(library,server_router,server_bulk,account,target,program,
+        [](const LibraryVolunteerLane::Slot& slot)->std::optional<WorkItem> {
+            WorkItem item;item.id=slot[4];item.definition=slot[7];item.card=slot[1];
+            item.inputs.push_back(tensor1(NODUS_DTYPE_U64,std::vector<std::uint64_t>{17}));return item;
+        },[&](const LibraryVolunteerLane::Slot& slot,const WorkOutputs& output) {
+            std::uint64_t value{};
+            if(output.id!=slot[4] || output.row_output.dtype!=NODUS_DTYPE_U64 ||
+               output.row_output.shape!=std::vector<std::uint64_t>{1} || output.row_output.bytes.size()!=sizeof(value) || !output.state.empty())return false;
+            std::memcpy(&value,output.row_output.bytes.data(),sizeof(value));return admitted=value==51;
+        });
+    check(row.enroll(),"qualified authenticated adapter enrolls the placed target");
+    LinkContractHost worker(client_router,account,[](const Loan& loan){return loan.work.revision==program;},
+        [&](const Loan& loan,std::uint64_t& status) {
+            TypedStream stream;
+            if(!client_bulk.take(BulkStreamKind::WorkItem,stream))return false;
+            WorkItem item;
+            std::uint64_t value{};
+            if(!decode_work(stream.bytes,item) || item.id!=loan.work.id || item.inputs.size()!=1 ||
+               item.inputs[0].bytes.size()!=sizeof(value))return false;
+            std::memcpy(&value,item.inputs[0].bytes.data(),sizeof(value));
+            WorkOutputs output;output.id=item.id;output.status=0;
+            output.row_output=tensor1(NODUS_DTYPE_U64,std::vector<std::uint64_t>{value*3});
+            client_bulk.send(BulkStreamKind::Outputs,output.id,encode_outputs(output));status=0;return true;
+        });
+    Pins pins;pins.worker_pin=2;pins.settled_pin=library.settled_pin();
+    ToolRowPortAccess ports{&pins,publish,consume,can_publish,nullptr};
+    const auto run=[&](ITool& tool,std::uint64_t token,bool own_ports) {
+        RawStackFrame frame{};raw_stack_init_frame(frame,4096);
+        if(token)raw_stack_push_abstract_tensor(frame,{token});
+        ToolStackContext context{};context.stack.raw=&frame;if(own_ports)context.row_ports=&ports;
+        tool.execute_stack(context);
+        raw_stack_free_mask(frame);if(frame.backend)gp_mem_backend_release(frame.backend);
+    };
+    const std::uint64_t batch_shape[]{1,10},ticket_shape[]{7};
+    pins.waiting[0].push_back(nodus_tensor_create(NODUS_DTYPE_U64,2,batch_shape));
+    const auto ticket=nodus_tensor_create(NODUS_DTYPE_U64,1,ticket_shape);
+    const std::array<std::uint64_t,7> order{kCard,kAddress,1,work_id,0,0,program};
+    nodus_tensor_write(ticket,0,order.data(),sizeof(order));run(library,ticket,true);
+    for(auto end=std::chrono::steady_clock::now()+std::chrono::seconds(5);std::chrono::steady_clock::now()<end && pins.settled.empty();) {
+        client->poll();client_bulk.pump();worker.poll();
+        if(!pins.work.empty()) {
+            const auto batch=pins.work.front();pins.work.pop_front();run(row,batch,false);run(library,batch,true);
+        } else run(row,0,false);
+    }
+    check(admitted && pins.settled.size()==1 && pins.settled.front()[2]==work_id && pins.settled.front()[3]==0 &&
+          worker.results()==1,"native library assigns, remote peer computes typed result, owner admits and settles exact work");
+    for(auto end=std::chrono::steady_clock::now()+std::chrono::seconds(1);std::chrono::steady_clock::now()<end && !worker.receipts();) {
+        server->poll();client->poll();worker.poll();
+    }
+    check(worker.receipts()==1,"remote peer receives the existing contract receipt");
+    pins.settled.clear();
+    const auto second=nodus_tensor_create(NODUS_DTYPE_U64,1,ticket_shape);
+    auto next=order;next[3]=work_id+1;
+    nodus_tensor_write(second,0,next.data(),sizeof(next));run(library,second,true);
+    if(!pins.work.empty()) {
+        const auto batch=pins.work.front();pins.work.pop_front();run(row,batch,false);run(library,batch,true);
+    }
+    client->close();
+    for(auto end=std::chrono::steady_clock::now()+std::chrono::seconds(2);std::chrono::steady_clock::now()<end && !library.cycle_counts().retried;) {
+        if(!pins.work.empty()) {
+            const auto batch=pins.work.front();pins.work.pop_front();run(row,batch,false);run(library,batch,true);
+        } else run(row,0,false);
+    }
+    check(library.cycle_counts().retried==1 && library.cycle_counts().queued==1 && !library.cycle_counts().outstanding && pins.settled.empty(),
+          "a disconnected remote loan returns to its native library queue");
+    row.shutdown();library.shutdown();
+}
 }  // namespace
 
 int main() {
@@ -294,8 +390,54 @@ int main() {
                   "worker receipt records measured wait and completion for the chosen program");
         }
     }
+    // A remote lane only becomes eligible after the actual adapter enrolls.
+    // Its ordinary receipts are matched to the assigned work rather than to
+    // a fabricated local Vulkan index; elapsed time is measured by the owner.
+    {
+        constexpr std::uint64_t remote=Library::kRemoteTargetBase+1,program=43,work_id=101;
+        library->configure_worker_ports({remote});
+        library->configure_program_targets({{program,{remote}}});
+        pins.settled_pin=library->settled_pin();pins.worker_pin=2;
+        pins.settled.clear();
+        const std::uint64_t batch_shape[]{1,10};
+        const std::uint64_t ticket_shape[]{7};
+        pins.waiting[0].push_back(nodus_tensor_create(NODUS_DTYPE_U64,2,batch_shape));
+        const auto ticket=nodus_tensor_create(NODUS_DTYPE_U64,1,ticket_shape);
+        const std::array<std::uint64_t,7> request{kCard,kAddress,1,work_id,0,0,program};
+        nodus_tensor_write(ticket,0,request.data(),sizeof(request));
+        run({ticket});
+        check(pins.work.empty(),"unconnected remote volunteer receives no work");
+        check(!library->set_remote_worker_ready(remote+1,true) && library->set_remote_worker_ready(remote,true),
+              "only an authored remote target can enroll");
+        run({});
+        check(pins.work.size()==1,"enrolled remote volunteer takes an ordinary library batch");
+        if(!pins.work.empty()) {
+            const auto batch=pins.work.front();pins.work.pop_front();
+            std::array<std::uint64_t,10> words{};
+            nodus_tensor_read(batch,0,words.data(),sizeof(words));
+            check(words[0]==7 && words[4]==work_id && words[6]==remote && words[7]==program && !words[8] && !words[9],
+                  "remote batch carries exact program and no local adapter declaration");
+            words={9,0,remote-1,1,UINT64_MAX,work_id,kAddress+1,0,0,1};
+            nodus_tensor_write(batch,0,words.data(),sizeof(words));
+            run({batch});
+            check(pins.settled.empty() && library->cycle_counts().outstanding==1,
+                  "unrelated remote result cannot settle the assigned address");
+            if(!pins.work.empty()) {
+                const auto next=pins.work.front();pins.work.pop_front();
+                words={9,0,remote-1,1,UINT64_MAX,work_id,kAddress,0,0,1};
+                nodus_tensor_write(next,0,words.data(),sizeof(words));
+                run({next});
+                const auto observed=library->work_performance(Library::ExecutionApi::Volunteer,remote-1,program,1);
+                check(pins.settled.size()==1 && pins.settled.front()[2]==work_id && observed && observed->samples==1 &&
+                      observed->average_total_ns>0 && observed->average_total_ns<UINT64_MAX,
+                      "remote completion uses server-measured turnaround and exact receipt");
+            }
+        }
+        check(library->set_remote_worker_ready(remote,false),"remote lane withdraws on disconnect");
+    }
     assigned_work_ticket();
     library->shutdown();
+    linked_volunteer();
     std::printf("%d failures\n", failures);
     return failures;
 }

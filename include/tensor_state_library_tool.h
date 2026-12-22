@@ -52,6 +52,11 @@ public:
     };
     static constexpr std::size_t kRequestWords=12, kReceiptWords=32;
     static constexpr std::uint64_t kCpuTarget = UINT64_MAX;
+    // A placed volunteer lane identifies a transport device, not a Vulkan bank.
+    static constexpr std::uint64_t kRemoteTargetBase=std::uint64_t{1}<<63;
+    static constexpr bool remote_target(std::uint64_t target) noexcept {
+        return target>=kRemoteTargetBase && target!=kCpuTarget;
+    }
     // Request U64[12]: op, card, process, address, RAM quota, GPU0 quota,
     // GPU1 quota, GPU2 quota, flags, reserved... . Put reads its second
     // Argument port as an ordinary typed tensor. ChooseResident takes U64[N,2]
@@ -98,6 +103,9 @@ public:
     // A placed optical backplane can give each worker its own return port.
     // An empty list keeps the single circulating Output row.
     void configure_worker_ports(std::vector<std::uint64_t> targets);
+    // The session-owned authenticated adapter enrolls or withdraws its placed
+    // lane. An outstanding loan still settles on its ordinary receipt FIFO.
+    bool set_remote_worker_ready(std::uint64_t target,bool ready);
     // The library is one closed board: besides its Input row it takes work packets, request packets and returning
     // batches on its own named order ports (after "settled"), each drained in port order before the stack.
     void configure_order_ports(std::vector<std::string> names);
@@ -322,6 +330,7 @@ private:
     std::vector<std::uint64_t> inflight_by_device_;
     std::deque<std::uint64_t> batches_;                          // batches in hand, oldest first
     std::vector<std::uint64_t> worker_targets_;
+    std::unordered_set<std::uint64_t> ready_remote_workers_;
     std::vector<std::string> worker_ports_;
     std::vector<std::string> order_ports_;
     std::map<std::size_t,std::string> order_replies_;

@@ -2161,9 +2161,7 @@ add_executable(test_tensor_state_library_packets tests/tensor_state_library_pack
 target_compile_definitions(test_tensor_state_library_packets PRIVATE NODUS_HEADLESS_BUILD=1 NOMINMAX)
 target_link_libraries(test_tensor_state_library_packets PRIVATE canvas_tables_static nodus_runtime)
 target_compile_features(test_tensor_state_library_packets PRIVATE cxx_std_20)
-if(WIN32)
-  target_link_libraries(test_tensor_state_library_packets PRIVATE ${NODUS_NET_LIBS})
-endif()
+target_link_libraries(test_tensor_state_library_packets PRIVATE ${NODUS_LINK_LIBS})
 # Archive replay issues the same bounded library request and settlement packets.
 add_executable(archive_replay_test tests/archive_replay_test.cpp module_library/source/tools/archive_replay.cpp)
 target_include_directories(archive_replay_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)

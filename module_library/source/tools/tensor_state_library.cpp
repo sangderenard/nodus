@@ -524,8 +524,18 @@ void TensorStateLibraryTool::configure_worker_ports(std::vector<std::uint64_t> t
     worker_targets_=std::move(targets);
     worker_ports_.clear();
     for(const auto target:worker_targets_)
-        worker_ports_.push_back(target==kCpuTarget ? "cpu_0_work" : "gpu_"+std::to_string(target-1)+"_work");
+        worker_ports_.push_back(target==kCpuTarget ? "cpu_0_work" : remote_target(target)?
+            "remote_"+std::to_string(target-kRemoteTargetBase)+"_work" : "gpu_"+std::to_string(target-1)+"_work");
+    ready_remote_workers_.clear();
     next_worker_=0;
+}
+
+bool TensorStateLibraryTool::set_remote_worker_ready(std::uint64_t target,bool ready) {
+    std::lock_guard lock(cycle_mutex_);
+    if(!remote_target(target) || std::find(worker_targets_.begin(),worker_targets_.end(),target)==worker_targets_.end())return false;
+    if(ready)ready_remote_workers_.insert(target);
+    else ready_remote_workers_.erase(target);
+    return true;
 }
 
 void TensorStateLibraryTool::configure_order_ports(std::vector<std::string> names) {
@@ -577,20 +587,23 @@ std::uint64_t TensorStateLibraryTool::choose_target_locked(std::uint64_t program
     long double best_score=std::numeric_limits<long double>::infinity();
     for(const auto target:candidates){
         if(!target || !eligible_target(program,target))continue;
-        const bool cpu=target==kCpuTarget;
-        if(cpu && !program_targets_.contains(program))continue;  // preserve the unlisted GPU-only contract
-        if(!cpu && target>devices)continue;
+        const bool cpu=target==kCpuTarget,remote=remote_target(target);
+        if((cpu || remote) && !program_targets_.contains(program))continue;
+        if(remote && !ready_remote_workers_.contains(target))continue;
+        if(!cpu && !remote && target>devices)continue;
         const auto device=cpu?kCpuTarget:target-1;
-        const std::uint64_t queued=cpu?
-            std::count_if(sent_at_.begin(),sent_at_.end(),[](const auto& work){return work.second.target==kCpuTarget;}):
+        const std::uint64_t queued=(cpu||remote)?
+            std::count_if(sent_at_.begin(),sent_at_.end(),[target](const auto& work){return work.second.target==target;}):
             inflight_by_device_[device];
+        // A transport lane offers one native loan at a time.
+        if(remote && queued)continue;
         // An exact completion measures end-to-end turnaround (including device
         // queue wait); the number already assigned estimates the extra wait.
         // Explore an unmeasured idle eligible target before preferring a measured one.
         std::uint64_t average=0;
         if(const auto work=program?work_performance(ExecutionApi::Volunteer,device,program,lanes):std::nullopt;
            work&&work->samples)average=work->average_total_ns;
-        else if(!cpu){
+        else if(!cpu && !remote){
             if(const auto work=program?work_performance(ExecutionApi::Vulkan,device,program,lanes):std::nullopt;
                work&&work->samples)average=work->average_total_ns;
             else if(const auto perf=device_performance(device);perf&&perf->samples)average=perf->average_total_ns;
@@ -619,6 +632,9 @@ void TensorStateLibraryTool::fill_and_settle_locked(std::vector<std::uint64_t>& 
             const auto sent=sent_at_.find(receipt[4]);
             const auto target=sent!=sent_at_.end()?sent->second.target:found->second[5];
             const auto device=target==kCpuTarget?kCpuTarget:target-1;
+            if(remote_target(target) && (receipt[1]!=device || receipt[2]!=found->second[2] || receipt[5]!=found->second[1])) {
+                std::fill(slot,slot+kSlotWords,0);continue;
+            }
             if(device<inflight_by_device_.size()&&inflight_by_device_[device])--inflight_by_device_[device];
             const bool completed=target==kCpuTarget ? receipt[8]>0 : receipt[8]==1;
             if(receipt[0]==0&&completed){
@@ -631,7 +647,7 @@ void TensorStateLibraryTool::fill_and_settle_locked(std::vector<std::uint64_t>& 
                     static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                         std::chrono::steady_clock::now()-sent->second.when).count());
                 record_work_completion(ExecutionApi::Volunteer,device,found->second[6],found->second[2],
-                                       receipt[6],receipt[7],std::max(receipt[3],observed));
+                                       receipt[6],receipt[7],remote_target(target)?observed:std::max(receipt[3],observed));
             }
             else if (receipt[0] == kTerminalWorkFailure) ++failed_;
             else{++retried_;work_queue_.push_front(found->second);}
@@ -655,7 +671,7 @@ void TensorStateLibraryTool::fill_and_settle_locked(std::vector<std::uint64_t>& 
         if(slot[0]!=kSlotNull)continue;
         const WorkPacket packet=work_queue_.front();
         const std::uint64_t target=packet[5]?packet[5]:choose_target_locked(packet[6],packet[2]);
-        if(!target)break;  // no device: the work waits in the queue
+        if(!target || (remote_target(target) && !ready_remote_workers_.contains(target)))break;
         slot[0]=kSlotWork;
         std::copy(packet.begin(),packet.begin()+5,slot+1);
         slot[6]=target;
@@ -670,7 +686,7 @@ void TensorStateLibraryTool::fill_and_settle_locked(std::vector<std::uint64_t>& 
         }
         outstanding_[packet[3]]=packet;
         sent_at_[packet[3]]={std::chrono::steady_clock::now(),target};
-        if(target!=kCpuTarget){
+        if(target!=kCpuTarget && !remote_target(target)){
             if(inflight_by_device_.size()<target)inflight_by_device_.resize(target,0);
             ++inflight_by_device_[target-1];
         }
@@ -776,7 +792,8 @@ bool TensorStateLibraryTool::cycle_step(ToolStackContext& context) {
             const bool identified=bytes&&nodus_tensor_read(token,0,packet.data(),bytes)==bytes&&
                packet[0]&&packet[2]&&packet[3];
             if(identified&&
-               (packet[5]==kCpuTarget ? packet[4]==0 : packet[5]<=device_count())&&
+               (packet[5]==kCpuTarget ? packet[4]==0 : remote_target(packet[5])?
+                    program_targets_.contains(packet[6]):packet[5]<=device_count())&&
                (!packet[5]||eligible_target(packet[6],packet[5]))&&
                (!packet[5]||worker_targets_.empty()||
                 std::find(worker_targets_.begin(),worker_targets_.end(),packet[5])!=worker_targets_.end()))
@@ -858,8 +875,8 @@ bool TensorStateLibraryTool::cycle_step(ToolStackContext& context) {
                         for(std::size_t offset=0;offset<worker_targets_.size()&&!sent;++offset){
                             const auto route=(next_worker_+offset)%worker_targets_.size();
                             const auto target=worker_targets_[route];
-                            bool needed=target==kCpuTarget
-                                ? std::any_of(sent_at_.begin(),sent_at_.end(),[](const auto& job){return job.second.target==kCpuTarget;})
+                            bool needed=target==kCpuTarget || remote_target(target)
+                                ? std::any_of(sent_at_.begin(),sent_at_.end(),[target](const auto& job){return job.second.target==target;})
                                 : target<=inflight_by_device_.size()&&inflight_by_device_[target-1];
                             for(std::size_t s=0;s<words.size()&&!needed;s+=kSlotWords)
                                 needed=words[s]==kSlotWork&&words[s+6]==target;
