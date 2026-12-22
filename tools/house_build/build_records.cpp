@@ -20,6 +20,7 @@
 #include "house_build.h"
 
 #include "house/records_cabinet.h"
+#include "house/brake_wear.h"
 #include "house/unit_register.h"
 #include "house/field_mail.h"
 
@@ -144,6 +145,25 @@ std::vector<CabinetRecord> starting_records(HouseBuild& h, const MillTable& mill
 }
 
 }  // namespace
+
+studio::machines::BrakeStockProfile prepared_brake_stock(HouseBuild& h,const std::string& lot) {
+    const auto mill=read_mill(h);
+    for (auto& row:h.lines_of("map_stock")) {
+        std::string material,heat,batch,form,object;
+        double quantity{},received{};
+        row>>std::quoted(material)>>std::quoted(heat)>>std::quoted(batch)>>quantity>>received>>std::quoted(form)>>std::quoted(object);
+        if (heat!=lot) continue;
+        const auto* type=mill.find(material);
+        const auto* purchase=mill.find_form(form);
+        if (!row||!type||!purchase||purchase->material!=material||purchase->form!="sheet"||
+            type->family!=std::uint32_t(StockFamily::metal))break;
+        const auto& dimensions=purchase->details.dimensions;
+        return {material,form,cabinet_text(purchase->details.grade),
+            dimensions[std::size_t(StockDimension::thickness)],dimensions[std::size_t(StockDimension::width)],
+            dimensions[std::size_t(StockDimension::length)],type->prop[0]};
+    }
+    throw std::runtime_error("No prepared stock form for sheet brake heat "+lot);
+}
 
 void build_records(HouseBuild& h) {
     if (!h.has("map_records_cabinet")) return;

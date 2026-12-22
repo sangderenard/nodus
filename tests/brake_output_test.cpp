@@ -36,6 +36,7 @@ CabinetRecord certificate(const std::string& lot) {
     steel.spread = {.06,.04,.08,.04,.15,.002,.01,0.};
     MillForm sheet{"a36","sheet"};
     assert(cabinet_put(sheet.details.form_key,"a36-blank-1.2x600"));
+    assert(cabinet_put(sheet.details.grade,"ASTM A36"));
     sheet.details.dimensions = {.0012,.6,.6};
     StockArrival arrival{};
     arrival.quantity = 40;
@@ -260,6 +261,74 @@ int main() {
     forms.send(3,invalid);
     forms.run(*brake,&table);
     assert(forms.take<BendRecord>(0).thickness==law.thickness);
+    // Actual sequential blank certificates gate the motion card. Wrong-form stock stays in custody;
+    // two other heats of the same prepared form retain their own ductility, yield, lot and serial.
+    auto selected_law=law;
+    selected_law.version=5;
+    selected_law.nose_radius=law.thickness*.5*(1./law.elongation-1.);
+    selected_law.bends={{0.,0.,selected_law.nose_radius}};
+    selected_law.stock={"a36","a36-blank-1.2x600","ASTM A36",.0012,.6,.6,250.};
+    auto selected_settings=settings;
+    selected_settings.certifies_blanks=true;
+    selected_settings.bends_per_job=1;
+    configure(*brake,selected_law);configure(*output,selected_settings);
+    fields={};
+    Ports selected, receipts;
+    selected.available[0]=selected.available[2]=receipts.available[9]=receipts.available[1]=true;
+    CabinetRecord weak, strong;
+    for (int i=0;i<64&&(!weak.kind||!strong.kind);++i) {
+        auto c=certificate("alternate-"+std::to_string(i));
+        if (c.prop[2]<23.)weak=c;else if(c.prop[2]>23.)strong=c;
+    }
+    assert(weak.kind&&strong.kind);
+    SheetBlank wrong_shape{801}, weak_blank{802}, strong_blank{803};
+    assert(cabinet_put(wrong_shape.lot,"wrong-shape")&&cabinet_put(weak_blank.lot,cabinet_text(weak.lot))&&
+           cabinet_put(strong_blank.lot,cabinet_text(strong.lot)));
+    receipts.send(8,wrong_shape);receipts.send(8,weak_blank);receipts.send(8,strong_blank);
+    receipts.run(*output,&table);
+    assert(fields.available==0.);
+    const auto select=[&](const SheetBlank& expected,CabinetRecord record) {
+        const auto blank=receipts.take<SheetBlank>(9);
+        assert(blank.serial==expected.serial&&cabinet_text(blank.lot)==cabinet_text(expected.lot));
+        selected.send(4,blank);selected.run(*brake,&table);
+        const auto order=selected.take<CabinetQuery>(2);
+        assert(order.ticket==std::int64_t(blank.serial)&&cabinet_text(order.key)==cabinet_text(blank.lot));
+        selected.send(3,CabinetAnswer{order.ticket,0,0,1,record});selected.run(*brake,&table);
+    };
+    auto wrong=certificate("wrong-shape");wrong.stock.dimensions[std::size_t(StockDimension::width)]=.5;
+    select(wrong_shape,wrong);
+    assert(selected.outputs[5].empty()&&fields.available==0.);
+    reload_row(*brake); // certificate received but permission FIFO still blocked
+    selected.available[5]=true;selected.run(*brake,&table);
+    const auto refusal=selected.take<SheetCertificateReceipt>(5);
+    assert(refusal.blank.serial==wrong_shape.serial&&!refusal.accepted);
+    receipts.send(10,refusal);receipts.run(*output,&table);
+    assert(fields.available==0.);
+    double wear_before=0.;
+    for (const auto& pair : {std::pair{weak_blank,weak},std::pair{strong_blank,strong}}) {
+        select(pair.first,pair.second);
+        const auto permission=selected.take<SheetCertificateReceipt>(5);
+        assert(permission.accepted&&permission.blank.serial==pair.first.serial);
+        receipts.send(10,permission);receipts.run(*output,&table);
+        assert(fields.available==fields.completed+1.);
+        reload_row(*output);reload_row(*brake);
+        fields.pos[4]=1.5707963267948966;selected.run(*brake,&table);
+        fields.pos[4]=0.;selected.run(*brake,&table);
+        const auto bend=selected.take<BendRecord>(0);
+        const auto expected_wear=wear_before+law.wear_per_stroke*pair.second.prop[0]/250.;
+        assert(std::abs(bend.wear-expected_wear)<1.e-20&&bend.elongation==pair.second.prop[2]/100.);
+        wear_before=bend.wear;
+        assert(bool(bend.cracked)==(pair.second.prop[2]<23.));
+        receipts.send(6,bend);++fields.completed;receipts.run(*output,&table);
+        for (std::size_t i=0;i<(bend.cracked?2u:1u);++i) {
+            const auto unit=receipts.take<UnitOrder>(1);
+            assert(cabinet_text(unit.lot)==cabinet_text(pair.first.lot)&&
+                cabinet_text(unit.object).find("/from-SN"+std::to_string(pair.first.serial)+"/")!=std::string::npos);
+            assert(cabinet_text(unit.model)==(bend.cracked?"cracked-blank":"folded-case"));
+        }
+        receipts.run(*output,&table); // select the following physical blank only after the prior result
+    }
+    assert(fields.available==fields.completed&&receipts.outputs[9].empty());
     // Old saved brakes keep the packet width already declared by their wires.
     for (unsigned version : {1u,2u}) {
         law.version=version;

@@ -47,7 +47,7 @@ public:
         FabricatorOutputSettings s;
         std::uint64_t n{}, k{};
         std::uint32_t magic{},version{};
-        if (!r(magic)(version).ok || magic != house::magic("FOUT") || version < 1 || version > 5 ||
+        if (!r(magic)(version).ok || magic != house::magic("FOUT") || version < 1 || version > 6 ||
             !r(s.made_by)(s.marking)(s.clock_field)(s.ticket_base)(n).ok ||
             n > 4096)
             return false;
@@ -108,6 +108,19 @@ public:
                 s.forming.push_back(std::move(record));
             }
         }
+        if (version >= 6) {
+            std::uint8_t certifies{}, certified{};
+            if (!r(certifies)(s.selected_blank)(certified)(s.unfit_blanks).ok || certifies>1 || certified>1 ||
+                (certifies&&!s.receives_blanks) || (certified&&!s.selected_blank) ||
+                (!certifies&&(s.selected_blank||certified||!s.unfit_blanks.empty()))) return false;
+            s.certifies_blanks=certifies;
+            s.selected_certified=certified;
+            const auto held=[&](std::uint64_t serial){return std::ranges::any_of(s.blanks,[&](const auto& b){return b.serial==serial;});};
+            if (s.selected_blank&&!held(s.selected_blank)) return false;
+            std::set<std::uint64_t> unfit;
+            for (const auto serial:s.unfit_blanks)
+                if (!held(serial)||serial==s.selected_blank||!unfit.insert(serial).second) return false;
+        }
         if (s.made_by.size() >= sizeof(UnitOrder::made_by) || s.marking.size() >= sizeof(FabricatorMark::strategy) ||
             s.ticket_base > (std::uint64_t(1) << 62))
             return false;
@@ -129,7 +142,7 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return s_.receives_blanks ? 9 : s_.forwards_blanks ? 8 : 7; }
+    int32_t row_port_count() const override { return s_.certifies_blanks ? 11 : s_.receives_blanks ? 9 : s_.forwards_blanks ? 8 : 7; }
     ToolRowPort row_port(int32_t pin) const override {
         switch (pin) {
         case 0: return {ToolPortKind::Argument, 0.f, .15f, "jobs done", sizeof(FabricatorJobDone)};
@@ -140,6 +153,8 @@ public:
         case 5: return {ToolPortKind::Argument, 0.f, .85f, "clock", sizeof(ClockSample)};
         case 7: return {ToolPortKind::Return, 1.f, .9f, "cover blanks", sizeof(SheetBlank)};
         case 8: return {ToolPortKind::Argument, 0.f, .9f, "cover stock", sizeof(SheetBlank)};
+        case 9: return {ToolPortKind::Return, 1.f, .95f, "selected blank", sizeof(SheetBlank)};
+        case 10: return {ToolPortKind::Argument, 0.f, .95f, "sheet certificate receipt", sizeof(SheetCertificateReceipt)};
         default: return {ToolPortKind::Argument, 0.f, .95f, "bend records", 0}; // the edge sets the version's record size
         }
     }
@@ -164,7 +179,7 @@ public:
             auto* available = table_doubles(context,"available");
             const auto* completed = table_doubles(context,"completed");
             const auto watch = std::ranges::find_if(s_.watches,[](const auto& w) { return w.product=="sheet/folded-case"; });
-            if (!available || !completed || !std::isfinite(*completed) || *completed<0. || watch==s_.watches.end()) {
+            if (!available || !completed || !folded || !std::isfinite(*completed) || *completed<0. || watch==s_.watches.end()) {
                 context.succeeded=false;
                 return;
             }
@@ -181,9 +196,28 @@ public:
             }
             // Keep all registered blanks under custody, including stock whose heat this brake cannot yet use.
             // Only blanks from its configured, certified heat authorize motion. A raw cutter count cannot do so.
-            const auto usable=std::ranges::count_if(s_.blanks,[&](const auto& blank){return field(blank.lot)==folded->lot;});
             const auto processed=seen_[std::size_t(watch-s_.watches.begin())];
-            *available=std::min(*completed,processed)+double(usable);
+            if (s_.certifies_blanks) {
+                for (SheetCertificateReceipt receipt{};ports.consume(ports.host,10,&receipt,sizeof(receipt),&used);) {
+                    if (used!=sizeof(receipt)||receipt.accepted>1||receipt.blank.serial!=s_.selected_blank||s_.selected_certified) continue;
+                    const auto selected=std::ranges::find(s_.blanks,s_.selected_blank,&SheetBlank::serial);
+                    if (selected==s_.blanks.end()||field(receipt.blank.lot)!=field(selected->lot)) continue;
+                    if (receipt.accepted) s_.selected_certified=true;
+                    else {
+                        s_.unfit_blanks.push_back(s_.selected_blank);
+                        s_.selected_blank=0;
+                    }
+                }
+                if (!s_.selected_blank&&ports.can_publish(ports.host,9,1)) {
+                    const auto next=std::ranges::find_if(s_.blanks,[&](const auto& blank){
+                        return std::ranges::find(s_.unfit_blanks,blank.serial)==s_.unfit_blanks.end();});
+                    if (next!=s_.blanks.end()&&ports.publish(ports.host,9,&*next,sizeof(SheetBlank))) s_.selected_blank=next->serial;
+                }
+                *available=std::min(*completed,processed)+double(s_.selected_certified);
+            } else {
+                const auto usable=std::ranges::count_if(s_.blanks,[&](const auto& blank){return field(blank.lot)==folded->lot;});
+                *available=std::min(*completed,processed)+double(usable);
+            }
         }
         // Finished jobs the machine's own table counts: a counted lane rising.
         for (std::size_t w = 0; w < s_.watches.size(); ++w) {
@@ -197,11 +231,13 @@ public:
                 if (s_.receives_blanks) {
                     const auto* product=find(s_.watches[w].product);
                     if (!product) break;
-                    const auto usable=std::ranges::find_if(s_.blanks,[&](const auto& blank){return field(blank.lot)==product->lot;});
+                    const auto usable=std::ranges::find_if(s_.blanks,[&](const auto& blank){
+                        return s_.certifies_blanks ? s_.selected_certified&&blank.serial==s_.selected_blank : field(blank.lot)==product->lot;});
                     if (usable==s_.blanks.end()) break;
                     const auto blank = *usable;
                     enqueue(s_.watches[w].product, {}, field(blank.lot), {}, 1, s_.watches[w].recipe,blank.serial);
                     s_.blanks.erase(usable);
+                    if (s_.certifies_blanks) {s_.selected_blank=0;s_.selected_certified=false;}
                 } else enqueue(s_.watches[w].product, {}, {}, {}, 1, s_.watches[w].recipe);
                 ++seen_[w];
             }

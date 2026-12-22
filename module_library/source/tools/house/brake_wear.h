@@ -18,6 +18,8 @@
 // A radius too small for the sheet's ductility may cut it through. The bend record carries the probability and result.
 // Pins 2 and 3 on a certified brake request the stock heat and receive its mill certificate.
 // BWER v3 adds the stock lot and station. V4 keeps unfinished strokes and blocked records.
+// V5 certifies the selected registered blank against the prepared sheet form before enabling motion.
+// Pins 4 and 5 receive the selected blank and return its certificate receipt to the output row.
 #include "board_timing_card.h"
 #include "row_settings.h"
 
@@ -45,6 +47,16 @@ inline constexpr std::size_t legacy_bend_record_size = offsetof(BendRecord, crac
 inline constexpr std::size_t v2_bend_record_size = offsetof(BendRecord, station);
 struct BrakeTool { std::string name; std::uint64_t strokes{}; double wear{}; };
 struct BrakeBend { double x{}, y{}, radius{}; };
+struct SheetBlank { std::uint64_t serial{}; char lot[24]{}; };
+struct SheetCertificateReceipt {
+    SheetBlank blank{};
+    std::uint64_t accepted{};
+};
+// The exact purchased sheet form for which the prepared geometry and wear law are authored.
+struct BrakeStockProfile {
+    std::string material, form_key, grade;
+    double thickness{}, width{}, length{}, nominal_yield_mpa{};
+};
 struct BrakeWearSettings {
     std::string pos_field = "pos", tool_field = "tool";
     std::uint32_t fold_lane{4};
@@ -61,6 +73,10 @@ struct BrakeWearSettings {
     std::uint8_t in_stroke{}, have_written{};
     std::uint64_t tool{}, station{};
     double peak{}, shortfall{}, raw{}, written{}, radius{}, clock{};
+    BrakeStockProfile stock;
+    SheetBlank selected;
+    std::uint8_t certificate_requested{}, certificate_resolved{}, certificate_sent{}, certificate_accepted{};
+    double certified_thickness{}, certified_elongation{}, certified_yield_mpa{};
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
         if (!house::open_settings(w, house::magic("BWER"), version) ||
@@ -70,6 +86,9 @@ struct BrakeWearSettings {
         if (version >= 2) w(thickness)(nose_radius)(elongation)(elongation_spread)(bends);
         if (version >= 3) w(lot);
         if (version >= 4) w(pending)(in_stroke)(have_written)(tool)(station)(peak)(shortfall)(raw)(written)(radius)(clock);
+        if (version >= 5) w(stock.material)(stock.form_key)(stock.grade)(stock.thickness)(stock.width)(stock.length)(stock.nominal_yield_mpa)
+            (selected)(certificate_requested)(certificate_resolved)(certificate_sent)(certificate_accepted)
+            (certified_thickness)(certified_elongation)(certified_yield_mpa);
         return w.ok;
     }
 };

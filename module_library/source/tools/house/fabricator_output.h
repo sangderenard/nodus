@@ -9,6 +9,7 @@
 //  6 bend records in (BendRecord, the brake's brake_wear row): the strokes and tool a job's bends were made with.
 //  7 registered cover blanks out, 8 registered cover blanks in (SheetBlank). A blank on this cable
 //  is work in progress. It has one custodian and never simultaneously appears as a loose item.
+//  9 selected registered blank to the brake, 10 its sheet certificate receipt. Only a certified selected blank grants motion.
 // A finished job is a rise in a counted lane of the machine's own table (the cards' `completed` lanes): the settings
 // name the field, the lane and the product that job makes. Where the machine's table has no such count, the machine's
 // job row puts its finished jobs on pin 0.
@@ -24,7 +25,7 @@
 // Marking is how the machine puts the code on the part in its industry's way (the setting `marking`); this row says what
 // is marked and the unit code to mark, and does not draw it (the mark_decal row, cabled from pin 4, does).
 // A counted lane may be float64, int32 or int64 (the fabricator server's `completed` is an int32).
-// The row "fabricator_output", made with no arguments; its settings (magic 'FOUT', version 5) are in
+// The row "fabricator_output", made with no arguments; its settings (magic 'FOUT', version 6) are in
 // FabricatorOutputSettings.
 #include "board_timing_card.h"
 #include "brake_wear.h"
@@ -58,7 +59,6 @@ struct FabricatorMark {
 struct FabricatorProduct { std::string key, make, model, version, lot, revision; };
 struct FabricatorWatch { std::string field; std::uint32_t lane{}; std::string product, recipe; };
 struct FabricatorPickup { std::string recipe, revision; std::int64_t index{}; };
-struct SheetBlank { std::uint64_t serial{}; char lot[24]{}; };
 // One process record per physical blank. All fragments refer to this same parent and batch in
 // the unit register. Keep the measurements here even after all receipts have left the machine.
 struct FormingRecord {
@@ -94,9 +94,13 @@ struct FabricatorOutputSettings {
     std::vector<double> seen;
     std::vector<char> seeded;
     std::vector<FormingRecord> forming;
+    bool certifies_blanks{};
+    std::uint64_t selected_blank{};
+    bool selected_certified{};
+    std::vector<std::uint64_t> unfit_blanks;
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        if (!house::open_settings(w, house::magic("FOUT"), 5) || !w(made_by)(marking)(clock_field)(ticket_base)(std::uint64_t(products.size())).ok)
+        if (!house::open_settings(w, house::magic("FOUT"), 6) || !w(made_by)(marking)(clock_field)(ticket_base)(std::uint64_t(products.size())).ok)
             return false;
         for (const auto& p : products) w(p.key)(p.make)(p.model)(p.version)(p.lot)(p.revision);
         w(std::uint64_t(watches.size()));
@@ -109,6 +113,7 @@ struct FabricatorOutputSettings {
             w(j.product)(j.model)(j.lot)(j.order)(j.batch)(j.recipe)(j.parent)(j.ticket)(j.object)(j.made);
         w(std::uint64_t(forming.size()));
         for (const auto& record : forming) w(record.blank)(record.batch)(record.strokes);
+        w(std::uint8_t(certifies_blanks))(selected_blank)(std::uint8_t(selected_certified))(unfit_blanks);
         return w.ok;
     }
 };

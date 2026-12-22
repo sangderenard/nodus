@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <string_view>
 #include <utility>
 
@@ -50,7 +51,7 @@ public:
         BrakeWearSettings s;
         std::uint64_t n{};
         std::uint32_t magic{}, version{};
-        if (!r(magic)(version).ok || magic != house::magic("BWER") || version < 1 || version > 4 ||
+        if (!r(magic)(version).ok || magic != house::magic("BWER") || version < 1 || version > 5 ||
             !r(s.pos_field)(s.tool_field)(s.fold_lane)(s.rise)(s.wear_per_stroke)(s.shortfall_deg_per_wear)(s.strokes)(n).ok ||
             n < 1 || n > 64 || s.fold_lane > 63 || !std::isfinite(s.rise) || s.rise <= 0. || !std::isfinite(s.wear_per_stroke) ||
             s.wear_per_stroke < 0. || !std::isfinite(s.shortfall_deg_per_wear) || s.shortfall_deg_per_wear < 0.)
@@ -79,9 +80,28 @@ public:
             s.in_stroke > 1 || s.have_written > 1 || s.tool >= s.tools.size() || s.station > s.bends.size() ||
             !std::isfinite(s.peak) || !std::isfinite(s.shortfall) || !std::isfinite(s.raw) ||
             !std::isfinite(s.written) || !std::isfinite(s.radius) || !std::isfinite(s.clock))) return false;
+        if (version >= 5) {
+            if (!r(s.stock.material)(s.stock.form_key)(s.stock.grade)(s.stock.thickness)(s.stock.width)(s.stock.length)
+                (s.stock.nominal_yield_mpa)(s.selected)(s.certificate_requested)(s.certificate_resolved)(s.certificate_sent)
+                (s.certificate_accepted)(s.certified_thickness)(s.certified_elongation)(s.certified_yield_mpa).ok ||
+                s.stock.material.empty()||s.stock.form_key.empty()||s.stock.grade.empty()||
+                !positive(s.stock.thickness)||!positive(s.stock.width)||!positive(s.stock.length)||!positive(s.stock.nominal_yield_mpa)||
+                s.stock.thickness!=s.thickness||s.selected.serial>std::uint64_t(std::numeric_limits<std::int64_t>::max())||
+                (s.selected.serial&&!cabinet_token(cabinet_text(s.selected.lot)))||
+                s.certificate_requested>1||s.certificate_resolved>1||s.certificate_sent>1||s.certificate_accepted>1||
+                (s.certificate_sent&&!s.certificate_resolved)||(s.certificate_resolved&&!s.certificate_requested)||
+                (s.certificate_requested&&!s.selected.serial)||(s.certificate_accepted&&(!s.certificate_resolved||
+                !positive(s.certified_thickness)||!positive(s.certified_elongation)||!positive(s.certified_yield_mpa)))) return false;
+        }
         s_ = std::move(s);
+        // A query interrupted by a save can be requested again with its same physical serial.
+        // Late duplicate answers are ignored once the certificate has resolved.
+        if (s_.version>=5&&!s_.certificate_resolved) s_.certificate_requested=0;
         asked_ = false;
         certified_ = false;
+        if (version>=5 && s_.certificate_accepted) {
+            certified_=true;thickness_=s_.certified_thickness;elongation_=s_.certified_elongation;
+        }
         in_stroke_ = s_.in_stroke;
         have_written_ = s_.have_written;
         tool_ = std::size_t(s_.tool);
@@ -101,11 +121,13 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return s_.lot.empty() ? 2 : 4; }
+    int32_t row_port_count() const override { return s_.version>=5 ? 6 : s_.lot.empty() ? 2 : 4; }
     ToolRowPort row_port(int32_t pin) const override {
         if (pin == 0) return {ToolPortKind::Return, 1.f, .3f, "bend records", record_size()};
         if (pin == 2) return {ToolPortKind::Return, 1.f, .7f, "stock query", sizeof(CabinetQuery)};
         if (pin == 3) return {ToolPortKind::Argument, 0.f, .3f, "mill certificate", sizeof(CabinetAnswer)};
+        if (pin == 4) return {ToolPortKind::Argument, 0.f, .9f, "selected blank", sizeof(SheetBlank)};
+        if (pin == 5) return {ToolPortKind::Return, 1.f, .9f, "sheet certificate receipt", sizeof(SheetCertificateReceipt)};
         return {ToolPortKind::Argument, 0.f, .7f, "clock", sizeof(ClockSample)};
     }
     void execute_stack(ToolStackContext& context) override {
@@ -114,7 +136,10 @@ public:
         if (!context.row_ports) return;
         const auto& ports = *context.row_ports;
         std::size_t used{};
-        if (!s_.lot.empty()) {
+        if (s_.version>=5) {
+            certify_selected(ports);
+            if (!s_.certificate_sent||!s_.certificate_accepted) return;
+        } else if (!s_.lot.empty()) {
             if (!asked_ && ports.can_publish(ports.host,2,1)) {
                 CabinetQuery q{};
                 q.ticket = 1;
@@ -196,6 +221,54 @@ public:
     }
 
 private:
+    static bool positive(double value) {return std::isfinite(value)&&value>0.;}
+    bool compatible(const CabinetRecord& record) const {
+        const auto& dimensions=record.stock.dimensions;
+        return record.kind==cabinet_stock&&record.family==std::uint32_t(StockFamily::metal)&&
+            cabinet_text(record.lot)==cabinet_text(s_.selected.lot)&&cabinet_text(record.version)=="sheet"&&
+            cabinet_text(record.model)==s_.stock.material&&cabinet_text(record.stock.form_key)==s_.stock.form_key&&
+            cabinet_text(record.stock.grade)==s_.stock.grade&&
+            dimensions[std::size_t(StockDimension::thickness)]==s_.stock.thickness&&
+            dimensions[std::size_t(StockDimension::width)]==s_.stock.width&&
+            dimensions[std::size_t(StockDimension::length)]==s_.stock.length&&
+            positive(record.prop[0])&&positive(record.prop[2]);
+    }
+    void certify_selected(const ToolRowPortAccess& ports) {
+        std::size_t used{};
+        if (!in_stroke_&&records_.empty()&&(!s_.selected.serial||s_.certificate_sent)) {
+            SheetBlank next{};
+            if (ports.consume(ports.host,4,&next,sizeof(next),&used)&&used==sizeof(next)&&next.serial&&
+                next.serial<=std::uint64_t(std::numeric_limits<std::int64_t>::max())&&cabinet_token(cabinet_text(next.lot))) {
+                s_.selected=next;
+                s_.certificate_requested=s_.certificate_resolved=s_.certificate_sent=s_.certificate_accepted=0;
+                s_.certified_thickness=s_.certified_elongation=s_.certified_yield_mpa=0.;
+                certified_=false;
+            }
+        }
+        if (s_.selected.serial&&!s_.certificate_requested&&ports.can_publish(ports.host,2,1)) {
+            CabinetQuery query{};
+            query.ticket=std::int64_t(s_.selected.serial);query.kind=cabinet_stock;
+            query.by=std::uint32_t(QueryBy::lot);query.limit=1;
+            cabinet_put(query.key,cabinet_text(s_.selected.lot));
+            s_.certificate_requested=ports.publish(ports.host,2,&query,sizeof(query))!=0;
+        }
+        for(CabinetAnswer answer{};ports.consume(ports.host,3,&answer,sizeof(answer),&used);) {
+            if (used!=sizeof(answer)||!s_.certificate_requested||s_.certificate_resolved||
+                answer.ticket!=std::int64_t(s_.selected.serial)) continue;
+            s_.certificate_resolved=1;
+            if (answer.result==0&&compatible(answer.record)) {
+                s_.certificate_accepted=1;
+                certified_=true;
+                s_.certified_thickness=thickness_=answer.record.stock.dimensions[std::size_t(StockDimension::thickness)];
+                s_.certified_elongation=elongation_=answer.record.prop[2]/100.;
+                s_.certified_yield_mpa=answer.record.prop[0];
+            }
+        }
+        if (s_.certificate_resolved&&!s_.certificate_sent&&ports.can_publish(ports.host,5,1)) {
+            const SheetCertificateReceipt receipt{s_.selected,s_.certificate_accepted};
+            s_.certificate_sent=ports.publish(ports.host,5,&receipt,sizeof(receipt))!=0;
+        }
+    }
     std::uint32_t record_size() const {
         return std::uint32_t(s_.version == 1 ? legacy_bend_record_size : s_.version == 2 ? v2_bend_record_size : sizeof(BendRecord));
     }
@@ -227,7 +300,9 @@ private:
         const double delivered = std::max(0., commanded - s_.shortfall_deg_per_wear * t.wear);
         ++s_.strokes;
         ++t.strokes;
-        t.wear += s_.wear_per_stroke * peak_rad / half_pi;
+        // The authored Archard law's plastic load is linear in yield for this exact sheet geometry.
+        const auto yield_ratio=s_.version>=5?s_.certified_yield_mpa/s_.stock.nominal_yield_mpa:1.;
+        t.wear += s_.wear_per_stroke * yield_ratio * peak_rad / half_pi;
         BendRecord record{};
         record.stroke = s_.strokes;
         record.tool_stroke = t.strokes;

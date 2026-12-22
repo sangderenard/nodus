@@ -44,6 +44,7 @@
 #include <vector>
 
 namespace house_build {
+studio::machines::BrakeStockProfile prepared_brake_stock(HouseBuild&,const std::string&);
 namespace {
 
 constexpr int board_port(int row, int pin = 0) {
@@ -345,6 +346,8 @@ void build_fabricators(HouseBuild& h) {
             const auto products = job_product.find(f.identity);
             f.settings.pickups = pickups[card->second];
             f.settings.receives_blanks = blank_sources.contains(card->second);
+            f.settings.certifies_blanks = f.settings.receives_blanks && h.has("map_brake_ductility") &&
+                h.has("map_records_cabinet") && h.has("map_stock_form");
             f.settings.forwards_blanks = std::any_of(blank_sources.begin(),blank_sources.end(),
                 [&](const auto& pair) { return pair.second == card->second; });
             if (f.marking == kStrokeRecord) f.settings.bends_per_job = h.lines_of("map_brake_bend").size();
@@ -442,7 +445,22 @@ void build_fabricators(HouseBuild& h) {
                 if (!(line >> bend.x >> bend.y >> bend.radius)) throw std::runtime_error("Invalid brake bend station");
                 brake_law.bends.push_back(bend);
             }
+            if (f.settings.certifies_blanks) {
+                brake_law.stock=prepared_brake_stock(h,brake_law.lot);
+                if (brake_law.stock.thickness!=brake_law.thickness)
+                    throw std::runtime_error("Prepared brake tape thickness differs from its purchased sheet form");
+                brake_law.version=5;
+            }
             const auto wear = h.row(p.graph, p.table, "brake_wear", saved(brake_law));
+            if (f.settings.certifies_blanks) {
+                const auto selection=packets(int(sizeof(studio::machines::SheetBlank)),1);
+                const auto certificate=packets(int(sizeof(studio::machines::SheetCertificateReceipt)),1);
+                if (nodus_headless_connect_across(p.graph,p.table,board_port(p.row,9),p.graph,p.table,board_port(wear,4),
+                        (name+"_selected_sheet").c_str(),&selection,error,sizeof(error))<0||
+                    nodus_headless_connect_across(p.graph,p.table,board_port(wear,5),p.graph,p.table,board_port(p.row,10),
+                        (name+"_sheet_certificate").c_str(),&certificate,error,sizeof(error))<0)
+                    throw std::runtime_error("Cannot cable the selected sheet certificate: "+std::string(error));
+            }
             // Each bend's record (stroke number, tool, commanded and delivered angle) to the output row: the unit's order
             // document names the strokes and the tool its bends were made with.
             const auto bend = packets(int(sizeof(studio::machines::BendRecord)), 16);
