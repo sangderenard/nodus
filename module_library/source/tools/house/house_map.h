@@ -7,6 +7,7 @@
 //  moves, 19: the local walker's accepted moves (MapOrder::occupant with the identity implicit in the map's local slot),
 //  20: the Avatar Projector's own copy of the state (F64 tensor), 21: the data dish's own copy.
 #include "row_settings.h"
+#include "projectile_signals.h"
 
 #include <array>
 #include <cstddef>
@@ -83,14 +84,23 @@ enum : int {
 inline constexpr int slot_values = 5;
 }
 // The row "house_map", made with no arguments: its settings are the local player's slot, the occupant capacity and
-// the identity bytes per occupant (row_settings.h). The settings in the row's own format (magic 'HMAP', version 1),
+// the identity bytes per occupant and authored avatar hit groups (row_settings.h). The settings in the row's own format (magic 'HMAP', version 2),
 // for whoever lays the row.
+struct AvatarHitGroup {
+    enum Zone : std::uint32_t { core, limb };
+    std::uint64_t instance{}, actor{};
+    double weight{};
+    Zone zone{core};
+    std::uint32_t reserved{};
+};
 struct HouseMapSettings {
     std::int64_t local{0};
     std::uint64_t capacity{8}, identity_bytes{64};
+    std::vector<AvatarHitGroup> hit_groups;
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        return house::open_settings(w, house::magic("HMAP"), 1) && w(local)(capacity)(identity_bytes).ok;
+        if (!house::open_settings(w, house::magic("HMAP"), 2) || !w(local)(capacity)(identity_bytes).ok) return false;
+        return w(hit_groups).ok;
     }
 };
 ITool* make_house_map();

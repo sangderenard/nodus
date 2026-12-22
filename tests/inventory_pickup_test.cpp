@@ -422,9 +422,9 @@ int main() {
     assert(game.inputs[11].size()==1 && game.outputs[12].empty());
     game.available[12]=true;
     game.run(*inventory);
-    const auto first_shot=game.take<ShotRequest>(12);
-    assert(first_shot.ticket==1 && first_shot.eye==first_fire.eye &&
-        first_shot.direction==first_fire.direction && std::string(first_shot.calibre.data())=="mode-a");
+    const auto first_shot=game.take<ActorShotRequest>(12);
+    assert(first_shot.actor==0 && first_shot.item==0 && first_shot.request.ticket==1 && first_shot.request.eye==first_fire.eye &&
+        first_shot.request.direction==first_fire.direction && std::string(first_shot.request.calibre.data())=="mode-a");
     game.send(11,first_fire);
     game.run(*inventory);
     assert(game.outputs[12].empty()); // already spent
@@ -437,8 +437,9 @@ int main() {
     game.send(11,AdmittedFire{1,{4.,5.,6.},{0.,1.,0.}});
     game.run(*inventory);
     assert(game.outputs[12].size()==1);
-    const auto second_shot=game.take<ShotRequest>(12);
-    assert(second_shot.ticket==2 && std::string(second_shot.calibre.data())=="mode-b");
+    const auto second_shot=game.take<ActorShotRequest>(12);
+    assert(second_shot.actor==1 && second_shot.item==1 && second_shot.request.ticket==2 &&
+           std::string(second_shot.request.calibre.data())=="mode-b");
     // The physical station's actor-bound control consumes only that actor's
     // compatible game tokens. Another actor's token or an incompatible mode
     // cannot complete the abstract game transaction.
@@ -453,7 +454,7 @@ int main() {
     game.send(13,std::uint64_t(0)); game.run(*inventory);
     for(int i=0;i<2;++i)assert(game.take<InventoryReceipt>(1).result==1);
     game.send(11,first_fire); game.run(*inventory);
-    assert(game.take<ShotRequest>(12).ticket==3);
+    assert(game.take<ActorShotRequest>(12).request.ticket==3);
     // Consumed tokens are no longer loose props or player inventory. A
     // second cycle and an ordinary pickup of the consumed matching slot fail.
     game.send(0,InventoryOrder{20,0,1,3});

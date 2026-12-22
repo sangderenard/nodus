@@ -23,14 +23,24 @@ class HouseMap final : public ITool {
 public:
     const char* id_cstr() const noexcept override { return "house_map"; }
     bool serialize(OutputArchive& out) const override {
-        return HouseMapSettings{local_, std::uint64_t(capacity_), std::uint64_t(identity_bytes_)}.serialize(out);
+        return HouseMapSettings{local_, std::uint64_t(capacity_), std::uint64_t(identity_bytes_), hit_groups_}.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};
         std::int64_t local{};
         std::uint64_t capacity{}, bytes{};
-        if (!house::open_settings(r, house::magic("HMAP"), 1) || !r(local)(capacity)(bytes).ok) return false;
+        std::uint32_t magic{}, version{};
+        std::vector<AvatarHitGroup> groups;
+        if (!r(magic)(version).ok || magic != house::magic("HMAP") || (version != 1 && version != 2) ||
+            !r(local)(capacity)(bytes).ok || (version == 2 && !r(groups).ok)) return false;
         if (capacity == 0 || capacity > 4096 || bytes < 2 || bytes > 4096 || local < 0 || std::uint64_t(local) >= capacity) return false;
+        std::ranges::sort(groups, {}, &AvatarHitGroup::instance);
+        for (std::size_t i=0;i<groups.size();++i) {
+            const auto& group=groups[i];
+            if (group.actor>=capacity || group.instance>UINT32_MAX || group.zone>AvatarHitGroup::limb || group.reserved ||
+                !(group.weight>0. && group.weight<=1.) || (i && groups[i-1].instance==group.instance)) return false;
+        }
+        hit_groups_=std::move(groups);
         local_ = local; capacity_ = std::size_t(capacity); identity_bytes_ = std::size_t(bytes);
         state_.clear(); sent_.clear(); console_sent_.clear(); avatar_sent_.clear(); network_sent_.clear();
         playback_pending_.reset();
@@ -41,7 +51,7 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return pins+14; }
+    int32_t row_port_count() const override { return pins+16; }
     ToolRowPort row_port(int32_t pin) const override {
         if (pin < pins) return {ToolPortKind::Argument,0.f,.5f,console_pins[pin],sizeof(std::int64_t)};
         if (pin == pins) return {ToolPortKind::Argument,0.f,.8f,"orders",sizeof(MapOrder)};
@@ -57,7 +67,9 @@ public:
         if(pin==pins+10)return {ToolPortKind::Argument,0.f,.85f,"ordered playback",sizeof(MapPlaybackEvent)};
         if(pin==pins+11)return {ToolPortKind::Return,1.f,.85f,"admitted use",sizeof(AdmittedUse)};
         if(pin==pins+12)return {ToolPortKind::Return,1.f,.85f,"admitted fire",sizeof(AdmittedFire)};
-        return {ToolPortKind::Argument,0.f,.95f,"live fire",sizeof(LiveFireIntent)};
+        if(pin==pins+13)return {ToolPortKind::Argument,0.f,.95f,"live fire",sizeof(LiveFireIntent)};
+        if(pin==pins+14)return {ToolPortKind::Argument,0.f,.96f,"confirmed avatar impact",sizeof(ConfirmedAvatarImpact)};
+        return {ToolPortKind::Return,1.f,.96f,"avatar hit feedback",sizeof(AvatarHitFeedback)};
     }
     void execute_stack(ToolStackContext& context) override {
         context.succeeded = true;
@@ -108,6 +120,15 @@ public:
             if(const auto actor=live_actor(o,intent)) {
                 const AdmittedFire fire{*actor,intent.eye,intent.direction};
                 if(!ports.publish(ports.host,pins+12,&fire,sizeof(fire)))throw std::runtime_error("Cannot publish admitted live fire");
+            }
+        }
+        for(ConfirmedAvatarImpact hit{};ports.can_publish(ports.host,pins+15,1)&&
+            ports.consume(ports.host,pins+14,&hit,sizeof(hit),&size);) {
+            if(size!=sizeof(hit))continue;
+            if(const auto feedback=confirmed_impact(o,hit)) {
+                if(!ports.publish(ports.host,pins+15,&*feedback,sizeof(*feedback)))
+                    throw std::runtime_error("Cannot publish avatar hit feedback");
+                if(feedback->stopped)column<std::int64_t>(o,"occupant_flags")[feedback->victim]|=frozen;
             }
         }
         send(o,ports);
@@ -186,6 +207,23 @@ private:
             }
         }
         playback_pending_.reset();return true;
+    }
+    std::optional<AvatarHitFeedback> confirmed_impact(const ToolTableObject& o,const ConfirmedAvatarImpact& hit) const {
+        const auto& state=hit.impact.request.state;
+        const auto& traversal=hit.impact.request.traversal;
+        const auto group=std::ranges::lower_bound(hit_groups_,std::uint64_t(traversal.instance),{},&AvatarHitGroup::instance);
+        const auto count=std::uint64_t(*column<std::int64_t>(o,"occupant_count"));
+        if(group==hit_groups_.end() || group->instance!=traversal.instance || group->actor>=count || hit.actor>=count ||
+           hit.stop_actor>1 || hit.reserved || !hit.ordinal || !state.ticket || !state.shot ||
+           traversal.ticket!=state.ticket || traversal.shot!=state.shot || traversal.reserved ||
+           (column<std::int64_t>(o,"occupant_flags")[group->actor]&banned))return {};
+        const auto finite=[](double x){return std::isfinite(x);};
+        if(!std::ranges::all_of(traversal.entry,finite)||!std::ranges::all_of(traversal.exit,finite)||
+           !std::ranges::all_of(traversal.normal,finite)||!finite(traversal.t_in_m)||!finite(traversal.t_out_m)||
+           traversal.t_in_m<0.||traversal.t_out_m<traversal.t_in_m||
+           !finite(hit.impact.values.energy_before_j)||hit.impact.values.energy_before_j<=0.)return {};
+        return AvatarHitFeedback{state.ticket,state.shot,hit.ordinal,hit.actor,group->actor,hit.item,
+            std::uint32_t(hit.actor!=group->actor),1,hit.stop_actor,0,group->weight};
     }
     void apply(const ToolTableObject& o, const MapOrder& order) {
         switch (order.kind) {
@@ -373,6 +411,7 @@ private:
     std::int64_t tag_{};
     std::vector<double> state_, sent_, console_sent_, avatar_sent_, network_sent_;
     std::optional<MapPlaybackEvent> playback_pending_;
+    std::vector<AvatarHitGroup> hit_groups_;
     ResidentPlace resident_sent_{-1.};
 };
 } // namespace

@@ -45,12 +45,15 @@ public:
         }
         settings_=std::move(s);
         pending_.reset();
+        pending_actor_.reset();
         return true;
     }
-    int32_t row_port_count() const override { return 2; }
+    int32_t row_port_count() const override { return 4; }
     ToolRowPort row_port(int32_t pin) const override {
         if (pin==0) return {ToolPortKind::Argument,0.f,.5f,"shot_request",sizeof(ShotRequest)};
-        return {ToolPortKind::Return,1.f,.5f,"shot_launch",sizeof(ShotLaunch)};
+        if (pin==1) return {ToolPortKind::Return,1.f,.5f,"shot_launch",sizeof(ShotLaunch)};
+        if (pin==2) return {ToolPortKind::Argument,0.f,.8f,"actor shot request",sizeof(ActorShotRequest)};
+        return {ToolPortKind::Return,1.f,.8f,"actor shot launch",sizeof(ActorShotLaunch)};
     }
     void execute_stack(ToolStackContext& ctx) override {
         ctx.succeeded=true;
@@ -58,17 +61,29 @@ public:
         const auto& p=*ctx.row_ports;
         // Read only when the ordered launch FIFO has room. An accepted or
         // refused request produces exactly one launch record with its ticket.
-        while (p.can_publish(p.host,1,1)) {
+        while (!pending_actor_ && p.can_publish(p.host,1,1)) {
             if (!pending_) {
                 ShotRequest request{};
                 std::size_t bytes{};
-                if (!p.consume(p.host,0,&request,sizeof(request),&bytes)) return;
+                if (!p.consume(p.host,0,&request,sizeof(request),&bytes)) break;
                 if (bytes!=sizeof(request)) { ctx.succeeded=false; return; }
                 pending_=admit(request);
             }
             if (!p.publish(p.host,1,&*pending_,sizeof(ShotLaunch))) return;
             if (pending_->status==ShotLaunch::Status::accepted) ++settings_.next_shot;
             pending_.reset();
+        }
+        while (!pending_ && p.can_publish(p.host,3,1)) {
+            if (!pending_actor_) {
+                ActorShotRequest request{};
+                std::size_t bytes{};
+                if (!p.consume(p.host,2,&request,sizeof(request),&bytes)) break;
+                if (bytes!=sizeof(request)) { ctx.succeeded=false; return; }
+                pending_actor_=ActorShotLaunch{admit(request.request),request.actor,request.item};
+            }
+            if (!p.publish(p.host,3,&*pending_actor_,sizeof(ActorShotLaunch))) return;
+            if (pending_actor_->launch.status==ShotLaunch::Status::accepted) ++settings_.next_shot;
+            pending_actor_.reset();
         }
     }
 private:
@@ -102,6 +117,7 @@ private:
     }
     ProjectileTriggerSettings settings_;
     std::optional<ShotLaunch> pending_;
+    std::optional<ActorShotLaunch> pending_actor_;
 };
 } // namespace
 ITool* make_projectile_trigger() { return new ProjectileTrigger(); }

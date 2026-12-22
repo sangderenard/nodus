@@ -86,6 +86,7 @@ struct InventoryConfig {
     std::optional<std::size_t> lift_key;
     std::map<std::size_t,InventoryGameItem> game_items;
     std::uint64_t next_game_shot{1};
+    bool attributed_shots{true}; // old saved shot wires keep their original packet width
     // The unit code and the authored pickup profile (index + 1, zero when none) for each manufactured item.
     std::vector<std::string> unit_codes;
     std::vector<std::size_t> pickup_profiles;
@@ -99,7 +100,7 @@ struct InventoryConfig {
     std::vector<std::vector<std::int64_t>> initial;
 };
 
-// The config's saved form (magic 'INVT', version 5): counts, then plain values, then the starting fields. The row's
+// The config's saved form (magic 'INVT', version 6): counts, then plain values, then the starting fields. The row's
 // own format, for whoever lays the row; the row reads it back in inventory.cpp.
 namespace inventory_format {
 using U64 = std::uint64_t;
@@ -129,7 +130,7 @@ template <class V> void put(house::Writer& w, const std::map<std::size_t,V>& m) 
 }
 inline bool save(const InventoryConfig& c, OutputArchive& out) {
     house::Writer w{out};
-    if (!house::open_settings(w, house::magic("INVT"), 5)) return false;
+    if (!house::open_settings(w, house::magic("INVT"), 6)) return false;
     put(w,c.width); put(w,c.actors);
     put(w,c.release); put(w,c.rack_mounts); put(w,c.harness_plates);
     put(w,c.bench_parent); put(w,c.cover_of_fastener); put(w,c.panel_cover);
@@ -146,6 +147,7 @@ inline bool save(const InventoryConfig& c, OutputArchive& out) {
     put(w,c.lift_key);
     put(w,c.game_items);
     w(c.next_game_shot);
+    w(std::uint8_t(c.attributed_shots));
     return w.ok;
 }
 } // namespace inventory_format

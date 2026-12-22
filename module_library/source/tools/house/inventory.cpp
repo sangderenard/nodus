@@ -23,7 +23,7 @@ namespace studio::machines {
 namespace {
 using Field = InventoryField;
 
-// The config's saved form: counts, then plain values (magic 'INVT', versions 2 through 5). Every count is bounded on reading.
+// The config's saved form: counts, then plain values (magic 'INVT', versions 2 through 6). Every count is bounded on reading.
 constexpr std::uint64_t max_entries = 1u << 20;
 using inventory_format::U64;
 bool get(house::Reader& r, std::size_t& v) { U64 x{}; if (!r(x).ok) return false; v = std::size_t(x); return true; }
@@ -99,7 +99,7 @@ public:
         house::Reader r{in};
         InventoryConfig c;
         std::uint32_t magic{}, version{};
-        if (!r(magic)(version).ok || magic != house::magic("INVT") || (version < 2 || version > 5) ||
+        if (!r(magic)(version).ok || magic != house::magic("INVT") || (version < 2 || version > 6) ||
             !get(r,c.width) || !get(r,c.actors) ||
             !get(r,c.release) || !get(r,c.rack_mounts) || !get(r,c.harness_plates) ||
             !get(r,c.bench_parent) || !get(r,c.cover_of_fastener) || !get(r,c.panel_cover) ||
@@ -116,6 +116,9 @@ public:
             return false;
         if (version >= 4 && !get(r,c.lift_key)) return false;
         if (version >= 5 && (!get(r,c.game_items) || !r(c.next_game_shot).ok || !c.next_game_shot)) return false;
+        std::uint8_t attributed{};
+        if (version>=6 && (!r(attributed).ok || attributed>1)) return false;
+        c.attributed_shots=attributed!=0;
         for (const auto& [item,game] : c.game_items)
             if (item >= c.revisions.size() || item >= c.portable.size() || !c.portable[item]) return false;
         if (c.lift_key && (*c.lift_key >= c.revisions.size() || c.pickup_actor >= c.actors ||
@@ -158,7 +161,8 @@ public:
         case 9: return {ToolPortKind::Argument,0.f,.9f,"actor pickup",sizeof(ActorUseRay)};
         case 10: return {ToolPortKind::Return,1.f,.9f,"actor unclaimed use",sizeof(ActorUseRay)};
         case 11: return {ToolPortKind::Argument,0.f,.95f,"admitted fire",sizeof(AdmittedFire)};
-        case 12: return {ToolPortKind::Return,1.f,.95f,"shot request",sizeof(ShotRequest)};
+        case 12: return {ToolPortKind::Return,1.f,.95f,"shot request",
+                         static_cast<std::uint32_t>(c_.attributed_shots?sizeof(ActorShotRequest):sizeof(ShotRequest))};
         case 13: return {ToolPortKind::Argument,0.f,.95f,"reload",sizeof(std::uint64_t)};
         default: return {ToolPortKind::Return,1.f,.35f,"lift key",sizeof(std::uint8_t)};
         }
@@ -235,7 +239,10 @@ private:
         if (!finite(fire.eye) || !finite(fire.direction) || std::abs(norm*norm-1.)>1e-5) return true;
         ShotRequest request{c_.next_game_shot,fire.eye,fire.direction,{}};
         std::copy(item->second.mode.begin(),item->second.mode.end(),request.calibre.begin());
-        if (!ports.publish(ports.host,12,&request,sizeof(request))) return false;
+        if (c_.attributed_shots) {
+            const ActorShotRequest shot{request,fire.actor,item->first};
+            if (!ports.publish(ports.host,12,&shot,sizeof(shot))) return false;
+        } else if (!ports.publish(ports.host,12,&request,sizeof(request))) return false;
         item->second.loaded=0;
         ++c_.next_game_shot;
         mark_changed();

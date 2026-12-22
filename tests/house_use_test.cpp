@@ -391,7 +391,7 @@ void independent_walker_channels() {
 void local_map_occupant() {
     auto map=std::unique_ptr<ITool>(make_house_map());
     MemoryOutputArchive saved;
-    assert((HouseMapSettings{0,3,64}.serialize(saved)));
+    assert((HouseMapSettings{0,3,64,{{22,2,.5,AvatarHitGroup::limb}}}.serialize(saved)));
     MemoryInputArchive input(saved.bytes);
     assert(map->deserialize(input));
     struct State {
@@ -532,6 +532,28 @@ void local_map_occupant() {
     LiveFireIntent another{second.identity,{3.,WalkActor::eye_height,4.},{1.,0.,0.}};
     pins.send(live_fire,another);pins.run(*map,&object);
     assert(pins.take<AdmittedFire>(fire_pin).actor==2);
+    const int impact_pin=map_console::pins+14,feedback_pin=map_console::pins+15;
+    ConfirmedAvatarImpact impact{};
+    impact.actor=0;impact.item=4;impact.ordinal=1;impact.stop_actor=1;
+    impact.impact.request.state.ticket=7;impact.impact.request.state.shot=8;
+    impact.impact.request.traversal={7,8,22,0,{1.,2.,3.},{1.,2.,4.},{0.,0.,-1.},1.,2.};
+    impact.impact.values.energy_before_j=1.;
+    pins.send(impact_pin,impact);pins.run(*map,&object);
+    assert(pins.inputs[impact_pin].size()==1 && state.i64["occupant_flags"][2]==0);
+    pins.available[feedback_pin]=true;pins.run(*map,&object);
+    const auto hit=pins.take<AvatarHitFeedback>(feedback_pin);
+    assert(hit.shooter==0 && hit.victim==2 && hit.item==4 && hit.credited_hits==1 && hit.received_hits==1 &&
+           hit.ticket==7 && hit.shot==8 && hit.stopped && hit.zone_weight==.5);
+    assert(state.i64["occupant_flags"][2]&map_console::frozen);
+    pins.send(live_fire,another);pins.run(*map,&object);
+    assert(pins.outputs[fire_pin].empty());
+    impact.actor=2;impact.stop_actor=0;impact.ordinal=2;
+    pins.send(impact_pin,impact);pins.run(*map,&object);
+    const auto self_hit=pins.take<AvatarHitFeedback>(feedback_pin);
+    assert(self_hit.shooter==2 && self_hit.victim==2 && self_hit.credited_hits==0 && self_hit.received_hits==1);
+    impact.impact.request.traversal.instance=999;
+    pins.send(impact_pin,impact);pins.run(*map,&object);
+    assert(pins.outputs[feedback_pin].empty());
     while(!pins.outputs[network_pin].empty())nodus_tensor_destroy(pins.take<std::uint64_t>(network_pin));
     while(!pins.outputs[avatar_pin].empty())nodus_tensor_destroy(pins.take<std::uint64_t>(avatar_pin));
 }

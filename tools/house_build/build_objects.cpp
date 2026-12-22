@@ -227,8 +227,16 @@ void lay_house_map(HouseBuild& h) {
     if (local < 0) throw std::runtime_error("No local player in the house's MapState");
 
     // The register's row on the map chip's table, and its wires: the console's controls and the orders in, the state out.
-    const int row = h.row(seat.canvas, seat.table, "house_map",
-                          saved(studio::machines::HouseMapSettings{local, capacity, identity_bytes}));
+    studio::machines::HouseMapSettings map_settings{local, capacity, identity_bytes};
+    for (auto& line:h.lines_of("map_avatar_hit_group")) {
+        studio::machines::AvatarHitGroup group;
+        std::string zone;
+        line >> group.instance >> group.actor >> std::quoted(zone) >> group.weight;
+        if (!line || (zone!="core" && zone!="limb")) throw std::runtime_error("Invalid avatar hit group");
+        group.zone=zone=="core"?studio::machines::AvatarHitGroup::core:studio::machines::AvatarHitGroup::limb;
+        map_settings.hit_groups.push_back(group);
+    }
+    const int row = h.row(seat.canvas, seat.table, "house_map", saved(map_settings));
     for (int pin = 0; pin < studio::machines::map_console::pins; ++pin)
         port_in(seat.canvas, kConsolePins[pin], seat.table, row, pin, packets(sizeof(std::int64_t), 2));
     if(auto dishes=h.lines_of("map_data_dish");!dishes.empty()){
@@ -990,8 +998,8 @@ void lay_control_desk(HouseBuild& h) {
         std::string destination;
         if(triggers.size()!=1||!(triggers.front()>>std::quoted(destination))||destination.empty())
             throw std::runtime_error("Invalid projectile trigger board");
-        h.cable("@"+inventory+".inventory:shot request > @"+destination+".projectile_trigger:shot_request",
-                "bytes "+std::to_string(sizeof(studio::machines::ShotRequest))+" slots 64 empty skip");
+        h.cable("@"+inventory+".inventory:shot request > @"+destination+".projectile_trigger:actor shot request",
+                "bytes "+std::to_string(sizeof(studio::machines::ActorShotRequest))+" slots 64 empty skip");
         if(h.has("map_occupancy")&&!walker.empty()) {
             std::string circuit,board,chip;
             auto map=h.lines_of("map_machine");

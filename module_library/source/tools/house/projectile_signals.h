@@ -17,6 +17,12 @@ struct ShotRequest {
     std::array<char,32> calibre{}; // canonical Engine Sim CALIBRES key
 };
 static_assert(sizeof(ShotRequest)==88);
+// Native inventory alone supplies this identity after actual custody permits
+// a shot. The legacy un-attributed request remains a separate fixed wire.
+struct ActorShotRequest {
+    ShotRequest request{};
+    std::uint64_t actor{}, item{};
+};
 
 struct ShotCartridge {
     std::array<char,32> calibre{};
@@ -38,6 +44,10 @@ struct ShotLaunch {
     Status status{Status::bad_request};
     std::uint32_t reserved{};
     FlightState state{};
+};
+struct ActorShotLaunch {
+    ShotLaunch launch{};
+    std::uint64_t actor{}, item{};
 };
 struct ProjectileTriggerSettings {
     std::vector<ShotCartridge> cartridges;
@@ -95,6 +105,21 @@ struct ImpactResponse {
     ImpactCandidates values{};
 };
 
+// A native flight/impact adjudicator owns confirmation. The map resolves the
+// actual hit instance to its authored avatar slot; the sender never chooses
+// the victim. A stop request is a resolved gameplay consequence, not a damage
+// inference from the authored visual weight or a client command.
+struct ConfirmedAvatarImpact {
+    ImpactResponse impact{};
+    std::uint64_t actor{}, item{}, ordinal{};
+    std::uint32_t stop_actor{}, reserved{};
+};
+struct AvatarHitFeedback {
+    std::uint64_t ticket{}, shot{}, ordinal{}, shooter{}, victim{}, item{};
+    std::uint32_t credited_hits{}, received_hits{}, stopped{}, reserved{};
+    double zone_weight{};
+};
+
 // The separate continuous fluid/yaw law. For a free-air trajectory
 // that already accounted for drag, the owner supplies zero fluid density
 // here and advances only the yaw, so drag is charged once.
@@ -116,6 +141,7 @@ struct PresentedAreaResponse {
 };
 
 static_assert(sizeof(FlightState)==184 && sizeof(ShotLaunch)==192 &&
+              sizeof(ActorShotRequest)==104 && sizeof(ActorShotLaunch)==208 &&
               sizeof(FlightAdvance)==240 && sizeof(FlightSegment)==232 &&
               sizeof(ProjectileTraversal)==112 && sizeof(ImpactRequest)==392 &&
               sizeof(ImpactCandidates)==136 && sizeof(ImpactResponse)==528 &&

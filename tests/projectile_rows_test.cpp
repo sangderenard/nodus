@@ -60,6 +60,14 @@ void trigger() {
     assert(p.take<ShotLaunch>(1).status==ShotLaunch::Status::unknown_calibre);
     assert(p.take<ShotLaunch>(1).status==ShotLaunch::Status::bad_request);
     assert(p.take<ShotLaunch>(1).state.shot==2);
+    p.send(2,ActorShotRequest{request,7,11});
+    p.run(*row);
+    assert(p.inputs[2].size()==1 && p.outputs[3].empty());
+    p.available[3]=true;
+    p.run(*row);
+    const auto attributed=p.take<ActorShotLaunch>(3);
+    assert(attributed.actor==7 && attributed.item==11 && attributed.launch.state.shot==3 &&
+           attributed.launch.state.ticket==42 && attributed.launch.status==ShotLaunch::Status::accepted);
 }
 
 constexpr std::size_t width=4;
