@@ -4,6 +4,7 @@
 
 #include "row_settings.h"
 #include "tool_api.h"
+#include "common/tensors/abstraction/tensor_abi.h"
 
 #include <algorithm>
 #include <cmath>
@@ -102,37 +103,56 @@ public:
     void render(RenderContext&) override {}
     // Settings: the number of boards (HCDK v1) plus the optional placed face controls (v2).
     bool serialize(OutputArchive& out) const override {
-        return ControlDeskSettings{boards_,faces_}.serialize(out);
+        return ControlDeskSettings{boards_,faces_,native_outputs_}.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};
         int boards{};
         std::uint32_t magic{}, version{};
-        if (!r(magic)(version)(boards).ok || magic != house::magic("HCDK") || (version != 1 && version != 2) ||
+        if (!r(magic)(version)(boards).ok || magic != house::magic("HCDK") || (version < 1 || version > 3) ||
             boards < 1 || boards > 256) return false;
         std::vector<ControlFace> faces;
-        if (version == 2) {
+        std::vector<int> native_outputs;
+        if (version >= 2) {
             std::uint64_t count{};
             if (!r(count).ok || count > house::Reader::kMaxCount) return false;
             faces.resize(std::size_t(count));
-            for (auto& face : faces)
+            for (auto& face : faces) {
                 r(face.board)(face.field)(face.center)(face.right)(face.up)(face.normal)(face.half);
-            if (!r.ok) return false;
-            for (const auto& face : faces)
-                if (face.board<0 || face.board>=boards || face.field.empty() || face.field.size()>=BoardControl{}.field.size() ||
-                    face.half[0]<=0. || face.half[1]<=0.) return false;
+                if (version==3) r(face.native_output)(face.native_packet);
+            }
+            if (version==3) r(native_outputs);
+            if (!r.ok || native_outputs.size()>256) return false;
+            for (auto size:native_outputs) if (!size || size>256 || size<-1) return false;
+            for (const auto& face : faces) {
+                if (face.field.empty() || face.field.size()>=BoardControl{}.field.size() || face.half[0]<=0. || face.half[1]<=0.) return false;
+                if (face.native_output<0) {
+                    if (face.board<0 || face.board>=boards) return false;
+                } else {
+                    if (std::size_t(face.native_output)>=native_outputs.size()) return false;
+                    const int size=native_outputs[face.native_output];
+                    if (size>0 && face.native_packet.size()!=std::size_t(size)) return false;
+                    if (size<0 && (face.native_packet.empty() || face.native_packet.size()>256 || face.native_packet.size()%sizeof(double))) return false;
+                }
+            }
         }
         boards_ = boards;
         faces_=std::move(faces);
         waiting_.assign(std::size_t(boards_), {});
         unmatched_.clear();
+        native_outputs_=std::move(native_outputs);
+        native_waiting_.assign(native_outputs_.size(),{});
         return true;
     }
-    int32_t row_port_count() const override { return 1 + boards_ + (faces_.empty()?0:2); }
+    int32_t row_port_count() const override { return 1 + boards_ + (faces_.empty()?0:2) + int(native_outputs_.size()); }
     ToolRowPort row_port(int32_t pin) const override {
         if (pin == 0) return {ToolPortKind::Argument, 0.f, .1f, "orders", sizeof(BoardControlOrder)};
         if (!faces_.empty() && pin==boards_+1) return {ToolPortKind::Argument,0.f,.45f,"aimed controls",sizeof(InventoryPickupRay)};
         if (!faces_.empty() && pin==boards_+2) return {ToolPortKind::Return,1.f,.45f,"pickup ray",sizeof(InventoryPickupRay)};
+        if (pin>=boards_+3 && std::size_t(pin-boards_-3)<native_outputs_.size()) {
+            const auto size=native_outputs_[pin-boards_-3];
+            return {ToolPortKind::Return,1.f,.8f,"native control",std::uint32_t(size<0?8:size)};
+        }
         return {ToolPortKind::Return, 1.f, .1f + .01f * float(pin), "board", sizeof(BoardControl)};
     }
     void execute_stack(ToolStackContext& context) override {
@@ -146,11 +166,15 @@ public:
             for (InventoryPickupRay ray{}; ports.consume(ports.host,boards_+1,&ray,sizeof(ray),&used);) {
                 if (used!=sizeof(ray)) continue;
                 if (const auto* face=aimed(ray)) {
-                    BoardControl pulse{};
-                    std::strncpy(pulse.field.data(),face->field.c_str(),pulse.field.size()-1);
-                    pulse.op=BoardControl::pulse;
-                    pulse.value=1.;
-                    waiting_[std::size_t(face->board)].push_back(pulse);
+                    if (face->native_output>=0)
+                        native_waiting_[face->native_output].push_back(face->native_packet);
+                    else {
+                        BoardControl pulse{};
+                        std::strncpy(pulse.field.data(),face->field.c_str(),pulse.field.size()-1);
+                        pulse.op=BoardControl::pulse;
+                        pulse.value=1.;
+                        waiting_[std::size_t(face->board)].push_back(pulse);
+                    }
                 } else if (!ports.connected || ports.connected(ports.host,boards_+2)) {
                     unmatched_.push_back(ray);
                 }
@@ -162,6 +186,26 @@ public:
         for (int b = 0; b < boards_; ++b)
             for (auto& q = waiting_[std::size_t(b)]; !q.empty() && ports.can_publish(ports.host, 1 + b, 1) &&
                  ports.publish(ports.host, 1 + b, &q.front(), sizeof(BoardControl));) q.pop_front();
+        for (std::size_t wire=0;wire<native_waiting_.size();++wire) {
+            auto& queue=native_waiting_[wire];
+            const int pin=boards_+3+int(wire);
+            while (!queue.empty() && ports.can_publish(ports.host,pin,1)) {
+                const auto& packet=queue.front();
+                if (native_outputs_[wire]>0) {
+                    if (!ports.publish(ports.host,pin,packet.data(),packet.size())) break;
+                } else {
+                    const std::uint64_t shape=packet.size()/sizeof(double);
+                    const auto tensor=nodus_tensor_create(NODUS_DTYPE_F64,1,&shape);
+                    if (!tensor) break;
+                    if (nodus_tensor_write(tensor,0,packet.data(),packet.size())!=std::int64_t(packet.size()) ||
+                        !ports.publish(ports.host,pin,&tensor,sizeof(tensor))) {
+                        nodus_tensor_destroy(tensor);
+                        break;
+                    }
+                }
+                queue.pop_front();
+            }
+        }
     }
 
 private:
@@ -189,6 +233,8 @@ private:
     std::vector<std::deque<BoardControl>> waiting_;
     std::vector<ControlFace> faces_;
     std::deque<InventoryPickupRay> unmatched_;
+    std::vector<int> native_outputs_;
+    std::vector<std::deque<std::vector<std::uint8_t>>> native_waiting_;
 };
 
 } // namespace

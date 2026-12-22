@@ -1,6 +1,7 @@
 // Focused tests for the placed sheet boards' existing timing card, face buttons and prepared job memory.
 #include "module_library/source/tools/house/board_timing_card.h"
 #include "module_library/source/tools/house/board_controls.h"
+#include "common/tensors/abstraction/tensor_abi.h"
 #include "module_library/source/tools/house/inventory.h"
 #include "module_library/source/tools/house/sheet_job_memory.h"
 
@@ -111,6 +112,38 @@ void controls() {
     input.send(2,blocked);
     input.run(*desk);
     assert(input.take<InventoryPickupRay>(3).reach==.5);
+
+    // Existing machine port records use the same aimed surface and backpressure.
+    auto mixed=std::unique_ptr<ITool>(make_control_desk());
+    ControlFace native=face;
+    native.native_output=0;
+    const std::array<std::int32_t,2> control{3,-1};
+    const auto* bytes=reinterpret_cast<const std::uint8_t*>(control.data());
+    native.native_packet.assign(bytes,bytes+sizeof(control));
+    load(*mixed,ControlDeskSettings{1,{native},{sizeof(control)}});
+    Ports native_ports;
+    native_ports.send(2,ray);
+    native_ports.run(*mixed);
+    assert(native_ports.outputs[4].empty());
+    native_ports.available[4]=true;
+    native_ports.run(*mixed);
+    assert((native_ports.take<std::array<std::int32_t,2>>(4)==control));
+    assert(native_ports.outputs[1].empty());
+
+    auto camera_desk=std::unique_ptr<ITool>(make_control_desk());
+    const std::array<double,3> camera_order{9.,2.,0.};
+    const auto* tensor_bytes=reinterpret_cast<const std::uint8_t*>(camera_order.data());
+    native.native_packet.assign(tensor_bytes,tensor_bytes+sizeof(camera_order));
+    load(*camera_desk,ControlDeskSettings{1,{native},{-1}});
+    Ports camera_ports;
+    camera_ports.send(2,ray);
+    camera_ports.available[4]=true;
+    camera_ports.run(*camera_desk);
+    const auto tensor=camera_ports.take<std::uint64_t>(4);
+    std::array<double,3> delivered{};
+    assert(nodus_tensor_read(tensor,0,delivered.data(),sizeof(delivered))==sizeof(delivered));
+    assert(delivered==camera_order);
+    nodus_tensor_destroy(tensor);
 }
 void memory() {
     std::int32_t recipe{},phase{};

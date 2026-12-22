@@ -963,6 +963,7 @@ add_executable(sheet_motion_controls_test tests/sheet_motion_controls_test.cpp
   module_library/source/tools/house/sheet_job_memory.cpp)
 target_include_directories(sheet_motion_controls_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
   ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
+target_link_libraries(sheet_motion_controls_test PRIVATE nodus_tensor_core)
 target_compile_features(sheet_motion_controls_test PUBLIC cxx_std_20)
 target_compile_definitions(sheet_motion_controls_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
 add_test(NAME sheet_motion_controls_test COMMAND sheet_motion_controls_test)

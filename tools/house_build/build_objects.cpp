@@ -17,6 +17,10 @@
 #include "house_build.h"
 
 #include "house/board_controls.h"
+#include "house/phong_board.h"
+#include "house/hdr_board.h"
+#include "house/light_board.h"
+#include "house/camera_rack.h"
 #include "house/card_asker.h"
 #include "house/heavens_atmosphere.h"
 #include "house/heavens_clouds.h"
@@ -943,23 +947,104 @@ void lay_control_desk(HouseBuild& h) {
         const auto it=std::ranges::find_if(targets,[&](const auto& t){return t.name==board;});
         if (it!=targets.end()) sheet_boards.emplace(board.substr(0,board.rfind('/')),int(it-targets.begin()));
     }
+    using namespace studio::machines;
+    std::map<std::string,std::string> compute;
+    for (auto& line:h.lines_of("map_compute_board")) {
+        std::string board,chip;
+        if (line>>std::quoted(board)>>std::quoted(chip)) compute[chip]=board;
+    }
+    std::string camera,filter,blueprint,matrix,map_circuit,map_board,map_chip;
+    if (auto lines=h.lines_of("map_view_rack");!lines.empty()) lines.front()>>std::quoted(camera)>>std::quoted(filter);
+    if (auto lines=h.lines_of("map_blueprint");!lines.empty()) lines.front()>>std::quoted(blueprint);
+    if (auto lines=h.lines_of("map_video_matrix");!lines.empty()) lines.front()>>std::quoted(matrix);
+    std::vector<std::string> camera_heads;
+    if (std::ifstream input(h.package/"camera-heads.txt");input)
+        for (std::string owner,board;input>>std::quoted(owner)>>std::quoted(board);) {
+            std::array<double,6> pose{};
+            for(auto& value:pose) input>>value;
+            if(!input)throw std::runtime_error("Invalid placed camera head");
+            camera_heads.push_back(owner);
+        }
+    if (auto lines=h.lines_of("map_machine");!lines.empty()) lines.front()>>std::quoted(map_circuit)>>std::quoted(map_board)>>std::quoted(map_chip);
+    std::vector<std::string> native_targets;
+    const auto route=[&](ControlFace& face,const std::string& target,const auto& packet,bool tensor=false) {
+        const int size=tensor?-1:int(sizeof(packet));
+        const auto found=std::ranges::find(native_targets,target);
+        if (found==native_targets.end()) {
+            face.native_output=int(native_targets.size());
+            native_targets.push_back(target);
+            desk.native_outputs.push_back(size);
+        } else {
+            face.native_output=int(found-native_targets.begin());
+            if (desk.native_outputs[face.native_output]!=size)
+                throw std::runtime_error("Inconsistent native control packet at "+target);
+        }
+        const auto* bytes=reinterpret_cast<const std::uint8_t*>(&packet);
+        face.native_packet.assign(bytes,bytes+sizeof(packet));
+    };
+    const auto action_index=[](const auto& names,const std::string& action) {
+        const auto found=std::ranges::find(names,action);
+        return found==names.end()?-1:int(found-names.begin());
+    };
+    const std::array<std::string,7> phong_actions{"coverage","aa","renderer","redraw","ev","softness","lane"};
+    const std::array<std::string,5> camera_actions{"lens","focus","iris","back","finder"};
+    const std::array<std::string,6> light_source_actions{"source_select","source_adjust","source_falloff","source_priority","source_group","source_all"};
+    const std::array<std::string,6> blueprint_actions{"map","reference","previous","next","publish","wall"};
     for (auto& line : h.lines_of("face_control")) {
         std::string owner,identity,label,machine,action;
         bool drag{};
         if (!(line >> std::quoted(owner) >> std::quoted(identity) >> std::quoted(label) >>
               std::quoted(machine) >> std::quoted(action) >> drag)) continue;
         const auto found=sheet_boards.find(owner);
-        if (found==sheet_boards.end() || drag ||
-            (action!="start" && action!="pause" && action!="select")) continue;
-        studio::machines::ControlFace face;
-        face.board=found->second; face.field=std::move(action);
+        ControlFace face;
+        face.field=action; face.board=-1;
+        if (found!=sheet_boards.end() && !drag && (action=="start" || action=="pause" || action=="select"))
+            face.board=found->second;
+        else if (machine=="nodus.studio.phong.panel" && compute.contains("nodus.studio.phong.raster")) {
+            const int code=action_index(phong_actions,action);
+            if(code<0)continue;
+            route(face,"@"+compute.at("nodus.studio.phong.raster")+".phong_panel:controls",PhongControl{code,0});
+        } else if (machine=="nodus.studio.hdr" && compute.contains("nodus.studio.hdr") && (action=="manual" || action=="trim_ev")) {
+            route(face,"@"+compute.at("nodus.studio.hdr")+".hdr_normalizer:controls",HdrControl{action=="manual"?HdrControl::manual:HdrControl::trim,0});
+        } else if (machine=="nodus.studio.geometry.camera" && !camera.empty()) {
+            const int code=action_index(camera_actions,action);
+            if(code<0)continue;
+            route(face,"@"+camera+".rack_camera:13",std::array<double,3>{double(camera_order::detent),double(code),0.},true);
+        } else if (machine=="nodus.studio.geometry.filter" && !camera.empty() && (action=="mesh_detail" || action=="sampled_visibility")) {
+            route(face,"@"+camera+".rack_camera:13",std::array<double,2>{double(action=="mesh_detail"?camera_order::detail:camera_order::sampled),0.},true);
+        } else if (machine=="nodus.studio.camera.head" && !camera.empty()) {
+            const int code=action_index(camera_heads,owner);
+            if(code<0)continue;
+            route(face,"@"+camera+".rack_camera:13",std::array<double,2>{double(camera_order::head),double(code)},true);
+        } else if (machine=="nodus.studio.video.matrix" && !matrix.empty()) {
+            const std::string pin=action=="shell_source"?"shell_selector":action=="projector_source"?"projector_selector":action=="tv_source"?"tv_selector":"";
+            if(pin.empty())continue;
+            route(face,"@"+matrix+"/Video matrix board.video_switch:"+pin,std::int64_t(0));
+        } else if (machine=="nodus.studio.light.panel" && compute.contains("nodus.studio.light.panel")) {
+            const int code=action_index(light_source_actions,action);
+            if(code<0)continue;
+            route(face,"@"+compute.at("nodus.studio.light.panel")+".light_panel_out:"+std::to_string(2+code),std::int64_t(1));
+        } else if (machine=="blueprint" && !blueprint.empty()) {
+            const int code=action_index(blueprint_actions,action);
+            if(code<0)continue;
+            route(face,"@"+blueprint+".blueprint_publish:presses",std::int64_t(code+1));
+        } else if (machine=="nodus.studio.light" && compute.contains("nodus.studio.light")) {
+            const auto address="@"+compute.at("nodus.studio.light")+".light_in:";
+            if(action=="light_limit" || action=="exposure_limit")route(face,address+"limits",LightLimitControl{action=="light_limit"?0:1,0});
+            else if(action=="hold" || action=="link")route(face,address+action,std::uint8_t(1));
+            else continue;
+        } else if (machine=="nodus.studio.map_console" && !map_circuit.empty() && !map_chip.empty()) {
+            const auto pin=std::find_if(std::begin(kConsolePins),std::end(kConsolePins),[&](const char* name){return action==name;});
+            if(pin==std::end(kConsolePins))continue;
+            route(face,"@"+map_circuit+"/"+map_chip+".house_map:"+std::to_string(pin-std::begin(kConsolePins)),std::int64_t(0));
+        } else continue;
         for (auto* axis : {&face.center,&face.right,&face.up,&face.normal})
             for (double& value : *axis) line >> value;
         for (double& value : face.half) line >> value;
         if (!line || face.half[0]<=0. || face.half[1]<=0.) throw std::runtime_error("Invalid sheet machine button "+identity);
         desk.faces.push_back(std::move(face));
     }
-    if (!desk.faces.empty() && desk.boards+3>GP_CANVAS_ROW_PORT_STRIDE)
+    if (!desk.faces.empty() && desk.boards+3+int(native_targets.size())>GP_CANVAS_ROW_PORT_STRIDE)
         throw std::runtime_error("The control desk has insufficient contacts for its aimed controls");
     const int table = h.table(h.house, "Control desk");
     h.table_class(h.house, table, std::string("nodus.table-class.v1\nclass ControlDesk\n") + kPowerBoardFields);
@@ -976,6 +1061,11 @@ void lay_control_desk(HouseBuild& h) {
                                           board_port(target.row, 0), ("controls_" + target.name).c_str(), &controls,
                                           error, sizeof(error)) < 0)
             throw std::runtime_error(target.name + ": cannot wire its controls: " + error);
+    }
+    for (std::size_t k=0;k<native_targets.size();++k) {
+        const int size=desk.native_outputs[k];
+        const auto wire=size<0 ? "bytes 8 slots 8 type abstract-tensor dtype 16" : "bytes "+std::to_string(size)+" slots 8";
+        h.cable("@Control desk.control_desk:"+std::to_string(desk.boards+3+int(k))+" > "+native_targets[k],wire);
     }
     if (!walker.empty()) {
         if (!desk.faces.empty()) {
