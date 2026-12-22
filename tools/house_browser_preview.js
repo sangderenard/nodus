@@ -1,16 +1,16 @@
 // Optional GPU participation. The ordinary CPU panorama viewer never loads
 // this module unless the participant explicitly enables browser rendering.
 // It forwards the native grant and the existing Nodus Link work protocol.
-export function mountBrowserPreview({button,canvas,serverCanvas,status,request,nativeFrame,identity,requestView=()=>{},live=false,credential="",hasNode=()=>false,onReady=()=>{},onStop=()=>{}}) {
-  let volunteer=null,preview=null,joining=false,received=0,lastNode=null,session=null,attempt=0,timer=null,stage='',stageStarted=0;
+export function mountBrowserPreview({button,canvas,serverCanvas,status,request,nativeFrame,identity,requestView=()=>{}}) {
+  let volunteer=null,preview=null,joining=false,received=0,lastNode=null,attempt=0,timer=null,stage='',stageStarted=0;
   const sleeper=ms=>new Promise(resolve=>setTimeout(resolve,ms));
   const decode=base64=>Uint8Array.from(atob(base64),value=>value.charCodeAt(0));
   const socketUrl=path=>{const url=new URL(path,location.origin);url.protocol=location.protocol==='https:'?'wss:':'ws:';return url.href;};
   const frames=()=>Math.max(0,received-2);
-  const report=()=>{status.textContent=`${received<2?`Shader qualification ${received}/2`:live?`Live frames ${frames()}`:`Recorded preview frames ${frames()}`} · ${stage} (${Math.floor((performance.now()-stageStarted)/1000)} s)`;};
+  const report=()=>{status.textContent=`${received<2?`Shader qualification ${received}/2`:`Recorded preview frames ${frames()}`} · ${stage} (${Math.floor((performance.now()-stageStarted)/1000)} s)`;};
   const progress=(message)=>{stage=message;stageStarted=performance.now();report();};
   const stop=()=>{
-    ++attempt;clearInterval(timer);timer=null;const connection=volunteer;volunteer=null;connection?.close();preview?.close();preview=null;joining=false;button.textContent=live?'Play live (browser shader)':'Render recorded preview';button.disabled=false;onStop();
+    ++attempt;clearInterval(timer);timer=null;const connection=volunteer;volunteer=null;connection?.close();preview?.close();preview=null;joining=false;button.textContent='Render recorded preview';button.disabled=false;
   };
   const serverResult=async()=>{
     // This is the last native server-published qualification frame; the
@@ -45,8 +45,8 @@ export function mountBrowserPreview({button,canvas,serverCanvas,status,request,n
       if(joinAttempt!==attempt){renderer.close();return;}
       preview=renderer;
       progress('Requesting the native browser worker');
-      const admitted=await request('/api/render/volunteer',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({identity,...(live?{mode:hasNode()?2:1,credential}:{})}),background:true}).then(r=>r.json());
-      if(joinAttempt!==attempt)return;session=admitted.session;let grant=null;
+      const admitted=await request('/api/render/volunteer',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({identity}),background:true}).then(r=>r.json());
+      if(joinAttempt!==attempt)return;let grant=null;
       for(let i=0;i<80&&joinAttempt===attempt;i++) {
         const response=await request(admitted.result,{background:true});
         if(joinAttempt!==attempt)return;if(response.status===202){await sleeper(250);continue;}
@@ -56,7 +56,7 @@ export function mountBrowserPreview({button,canvas,serverCanvas,status,request,n
       if(!grant||grant.program!==program||!grant.status)throw Error('Browser worker unavailable. Stop another preview or live session and try again.');
       volunteer=new NodusLibraryVolunteer({controlUrl:socketUrl(grant.control_path),bulkUrl:socketUrl(grant.bulk_path),
         controlTicket:decode(grant.control_ticket),bulkTicket:decode(grant.bulk_ticket),account:grant.account,program,qualified:true,
-        execute:async work=>{const result=await preview.execute(work);lastNode=result.node;if(!live||received>=2)canvas.hidden=false;return result;},
+        execute:async work=>{const result=await preview.execute(work);lastNode=result.node;canvas.hidden=false;return result;},
         onProgress({stage:phase,bytes,total}){
           if(phase==='receiving'){
             const amount=`${(bytes/1048576).toFixed(1)} / ${(total/1048576).toFixed(1)} MiB`;
@@ -67,14 +67,14 @@ export function mountBrowserPreview({button,canvas,serverCanvas,status,request,n
         onReceipt({id,accepted}){
           if(!accepted){progress(`Native library refused work ${id}; waiting for another loan`);return;}
           received++;
-          if(received===2){progress(live?'Qualification complete; waiting for the live scene and actor':'Qualification complete; waiting for the recorded scene');requestView();}
+          if(received===2){progress('Qualification complete; waiting for the recorded scene');requestView();}
           else if(received>2){progress(lastNode?.take?`Accepted recorded node ${lastNode.take}; waiting for next view`:'Native frame accepted; waiting for next view');}
           else progress('Waiting for second qualification frame');
-          if(live){if(received===3){onReady(session);button.textContent='Live browser renderer connected';button.disabled=true;report();}}else serverResult();
+          serverResult();
         },
         onClose(){if(joinAttempt===attempt){stop();status.textContent='Browser connection closed. Reconnect to resume.';}},
         onError(error){stop();status.textContent=error.message;}});
-      joining=false;button.disabled=false;button.textContent=live?'Cancel live connection':'Stop recorded preview';progress('Waiting for a native library render loan');
+      joining=false;button.disabled=false;button.textContent='Stop recorded preview';progress('Waiting for a native library render loan');
     }catch(error){stop();status.textContent=error.message;}
   });
   window.addEventListener('pagehide',stop);
