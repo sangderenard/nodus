@@ -1010,8 +1010,17 @@ def main():
     parser.add_argument("--map", type=Path, help="Authoritative map export for portal display names")
     parser.add_argument("--bind", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--token-file", type=Path, help="Read the existing access token directly from a local file")
     args = parser.parse_args()
-    token = os.environ.get("NODUS_REMOTE_TOKEN")
+    if args.token_file is not None:
+        try:
+            token = args.token_file.read_text(encoding="utf-8-sig").strip()
+        except OSError:
+            parser.error("Cannot read the access token file")
+        if not token:
+            parser.error("The access token file is empty")
+    else:
+        token = os.environ.get("NODUS_REMOTE_TOKEN")
     if args.bind not in ("127.0.0.1", "::1", "localhost") and not token:
         parser.error("Set NODUS_REMOTE_TOKEN for a network listener")
     transport = GraphTransport(args.canvas.resolve(), args.ports or args.canvas.resolve().parent / "data-ports.json", args.map)
