@@ -253,8 +253,12 @@ public:
     int32_t actor_moves_pin() const { return actor_pin()+2*int32_t(settings_.actors.size()); }
     int32_t aim_pin() const { return actor_moves_pin()+(!settings_.actors.empty()); }
     int32_t local_move_pin() const { return aim_pin()+1; }
-    int32_t row_port_count() const override { return local_move_pin()+1; }
+    int32_t actor_use_pin() const {return local_move_pin()+1;}
+    int32_t row_port_count() const override { return actor_use_pin()+3; }
     ToolRowPort row_port(int32_t pin) const override {
+        if(pin==actor_use_pin())return {ToolPortKind::Argument,0.f,.99f,"admitted use",sizeof(studio::machines::AdmittedUse)};
+        if(pin==actor_use_pin()+1)return {ToolPortKind::Return,1.f,.99f,"actor use ray",sizeof(studio::machines::ActorUseRay)};
+        if(pin==actor_use_pin()+2)return {ToolPortKind::Argument,0.f,.99f,"actor unclaimed use",sizeof(studio::machines::ActorUseRay)};
         if(pin==local_move_pin())return {ToolPortKind::Return,1.f,.99f,"local move",sizeof(studio::machines::MapOrder)};
         if(pin==aim_pin())return {ToolPortKind::Return,1.f,.99f,"control aim",sizeof(studio::machines::InventoryPickupRay)};
         if(!settings_.actors.empty() && pin>=actor_pin()) {
@@ -493,6 +497,23 @@ public:
             while (!pickups_.empty() && ports->can_publish(ports->host,pickup_pin(),1) &&
                    ports->publish(ports->host,pickup_pin(),&pickups_.front(),sizeof(pickups_.front())))
                 pickups_.pop_front();
+            if(first_pass) {
+                using namespace studio::machines;
+                std::size_t used{};
+                const bool has_handler=!ports->connected||ports->connected(ports->host,actor_use_pin()+1);
+                for(AdmittedUse request{};(!has_handler||ports->can_publish(ports->host,actor_use_pin()+1,1))&&
+                    ports->consume(ports->host,actor_use_pin(),&request,sizeof(request),&used);) {
+                    if(used!=sizeof(request))continue;
+                    const ActorUseRay aimed{aim_ray(*world,request.eye,request.direction),request.actor};
+                    if(!has_handler)use_unclaimed_actor(*world,aimed.ray);
+                    else if(!ports->publish(ports->host,actor_use_pin()+1,&aimed,sizeof(aimed)))
+                        throw std::runtime_error("Cannot publish the admitted actor use ray");
+                }
+                for(ActorUseRay event{};ports->consume(ports->host,actor_use_pin()+2,&event,sizeof(event),&used);) {
+                    if(used!=sizeof(event))continue;
+                    use_unclaimed_actor(*world,event.ray);
+                }
+            }
         }
         // The doors and curtains move in the walker's own tick, by the time it is given.
         if (first_pass && motion_dt>0.) world->move_doors(motion_dt);
@@ -634,10 +655,22 @@ public:
         }
     }
 private:
+    void use_unclaimed_actor(WalkWorld& world,const studio::machines::InventoryPickupRay& ray) {
+        // Global doors and curtains use the accepted actor's ray. A ladder ride or freight trip
+        // needs that actor's own moving walker and keyed station state; never use the local walker.
+        WalkActor actor{};actor.position=ray.eye;
+        const auto& lift=settings_.lift;
+        if(settings_.ladder.aimed(ray.eye,ray.direction,ray.reach)||
+           freight::press(lift,car_,ray.eye,ray.direction,ray.reach,lift.aboard(actor,car_)))return;
+        world.use(ray.eye,ray.direction,ray.reach,ray.blocked_pose);
+    }
     // The same reach and oriented collider test used when the house's inventory was aimed from the old scene.
     // Capture this on the walker's tick: later inventory turns may take the request without reading the walker.
     studio::machines::InventoryPickupRay aim_ray(const WalkWorld& world) const {
-        studio::machines::InventoryPickupRay ray{world.eye(),world.heading(),2.8,-1};
+        return aim_ray(world,world.eye(),world.heading());
+    }
+    studio::machines::InventoryPickupRay aim_ray(const WalkWorld& world,const Vec& eye,const Vec& heading) const {
+        studio::machines::InventoryPickupRay ray{eye,heading,2.8,-1};
         for (const auto& door : world.doors) {
             if (door.pose < 0 || std::size_t(door.pose) >= world.poses.size()) continue;
             if (const auto hit=door.cabinet_hit(ray.eye,ray.direction,world.poses[door.pose]); hit && *hit < ray.reach) {

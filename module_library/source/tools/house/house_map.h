@@ -39,6 +39,22 @@ struct MapOrder {
     std::array<double,3> feet{};
     std::array<char,64> identity{};
 };
+// A use request resolved from native playback, before the map grants actor custody.
+// It names the same accepted feet as the preceding occupant move. No client-provided eye enters this record.
+struct MapUseCandidate {
+    std::array<char,64> identity{};
+    std::int64_t room{-1};
+    std::array<double,3> feet{}, eye{}, direction{};
+};
+struct AdmittedUse {
+    std::uint64_t actor{};
+    std::array<double,3> eye{}, direction{};
+};
+struct MapPlaybackEvent {
+    enum Kind : std::uint64_t { present, use };
+    Kind kind{present};
+    MapUseCandidate frame{};
+};
 // The Resident's entry: present, flags, room, feet, and the tag of the last move from Walk / Collide it applied.
 struct ResidentPlace {
     double present{}, flags{}, room{};

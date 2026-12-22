@@ -21,4 +21,14 @@ struct PlaybackTrigger {
     std::array<char,32> calibre{};
 };
 static_assert(sizeof(PlaybackTrigger)==136 && std::is_trivially_copyable_v<PlaybackTrigger>);
+// One ordered input FIFO for the displayed frame and subsequent click events.
+// The legacy individual presentation and shot wires remain available on saved houses.
+struct PlaybackEvent {
+    enum Kind : std::uint32_t { present, use, trigger };
+    Kind kind{present};
+    std::uint32_t reserved{};
+    PlaybackPresented frame{};
+    std::array<char,32> calibre{};
+};
+static_assert(sizeof(PlaybackEvent)==144 && std::is_trivially_copyable_v<PlaybackEvent>);
 } // namespace studio::machines

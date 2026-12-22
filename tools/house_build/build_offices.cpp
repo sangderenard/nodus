@@ -1315,22 +1315,15 @@ void lay_data_dish(HouseBuild& h) {
         }
     }
     if(h.has("map_video_lab_vcr") && h.has("map_occupancy") && h.pather_installed()){
-        lane("playback_presented",sizeof(PlaybackPresented),64,false,dish+"12");
         auto declaration=h.lines_of("map_walk_board");
         if(declaration.empty())throw std::runtime_error("Playback presentation needs the native player owner");
         const auto board=word(declaration.front(),"Walk / Collide board");
         const auto playback=board.substr(0,board.rfind('.'))+".playback_presented";
+        lane("playback_events",sizeof(PlaybackEvent),64,false,"@"+playback+".playback_presented:events");
         const auto pather="@"+board.substr(0,board.rfind('.'))+".pather.pather:";
         lane("journey_decisions",sizeof(studio::navigation::Decisions),1,true,pather+"7",1);
         lane("room_decision_query",sizeof(studio::navigation::DecisionQuery),8,false,pather+"8");
         lane("room_decision_answer",sizeof(studio::navigation::DecisionAnswer),8,true,pather+"9");
-        h.cable("@"+name+".data_dish:playback presented out > @"+playback+".playback_presented:presented",
-                "bytes "+std::to_string(sizeof(PlaybackPresented))+" slots 64 empty skip");
-        if(h.has("map_projectile_trigger")){
-            lane("playback_trigger",sizeof(PlaybackTrigger),64,false,dish+"14");
-            h.cable("@"+name+".data_dish:playback trigger out > @"+playback+".playback_presented:trigger",
-                    "bytes "+std::to_string(sizeof(PlaybackTrigger))+" slots 64 empty skip");
-        }
     }
     if(const auto raster=h.raster_board();!raster.empty()){
         lane("data_geometry",-1,4,true,dish+"11");

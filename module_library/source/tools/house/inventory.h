@@ -49,6 +49,12 @@ struct InventoryPickupRay {
     double reach{};
     std::int32_t blocked_pose{-1};
 };
+// The actor-aware native use wire preserves the old ray layout and explicitly carries the map's
+// admitted custody slot. The previous fixed-width local wires remain valid when loading older houses.
+struct ActorUseRay {
+    InventoryPickupRay ray{};
+    std::uint64_t actor{};
+};
 struct InventoryPickupTarget {
     std::int32_t pose{-1};
     std::array<double,3> center{}, normal{};

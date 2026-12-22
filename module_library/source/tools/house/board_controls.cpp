@@ -141,6 +141,7 @@ public:
         faces_=std::move(faces);
         waiting_.assign(std::size_t(boards_), {});
         unmatched_.clear();
+        actor_unmatched_.clear();
         native_outputs_=std::move(native_outputs);
         native_waiting_.assign(native_outputs_.size(),{});
         pointer_pending_.reset();
@@ -148,13 +149,15 @@ public:
         return true;
     }
     int32_t aim_pin() const { return boards_+3+int(native_outputs_.size()); }
-    int32_t row_port_count() const override { return faces_.empty()?1+boards_:aim_pin()+2; }
+    int32_t row_port_count() const override { return faces_.empty()?1+boards_:aim_pin()+4; }
     ToolRowPort row_port(int32_t pin) const override {
         if (pin == 0) return {ToolPortKind::Argument, 0.f, .1f, "orders", sizeof(BoardControlOrder)};
         if (!faces_.empty() && pin==boards_+1) return {ToolPortKind::Argument,0.f,.45f,"aimed controls",sizeof(InventoryPickupRay)};
         if (!faces_.empty() && pin==boards_+2) return {ToolPortKind::Return,1.f,.45f,"pickup ray",sizeof(InventoryPickupRay)};
         if (!faces_.empty() && pin==aim_pin()) return {ToolPortKind::Argument,0.f,.9f,"control aim",sizeof(InventoryPickupRay)};
         if (!faces_.empty() && pin==aim_pin()+1) return {ToolPortKind::Return,1.f,.9f,"display pointer",sizeof(NodusShellPointer)};
+        if(!faces_.empty()&&pin==aim_pin()+2)return {ToolPortKind::Argument,0.f,.95f,"actor controls",sizeof(ActorUseRay)};
+        if(!faces_.empty()&&pin==aim_pin()+3)return {ToolPortKind::Return,1.f,.95f,"actor pickup ray",sizeof(ActorUseRay)};
         if (pin>=boards_+3 && std::size_t(pin-boards_-3)<native_outputs_.size()) {
             const auto size=native_outputs_[pin-boards_-3];
             return {ToolPortKind::Return,1.f,.8f,"native control",std::uint32_t(size<0?8:size)};
@@ -180,23 +183,21 @@ public:
             }
             for (InventoryPickupRay ray{}; ports.consume(ports.host,boards_+1,&ray,sizeof(ray),&used);) {
                 if (used!=sizeof(ray)) continue;
-                if (const auto* face=aimed(ray)) {
-                    if (face->native_output>=0)
-                        native_waiting_[face->native_output].push_back(face->native_packet);
-                    else {
-                        BoardControl pulse{};
-                        std::strncpy(pulse.field.data(),face->field.c_str(),pulse.field.size()-1);
-                        pulse.op=BoardControl::pulse;
-                        pulse.value=1.;
-                        waiting_[std::size_t(face->board)].push_back(pulse);
-                    }
-                } else if (!ports.connected || ports.connected(ports.host,boards_+2)) {
+                if (!dispatch(ray) && (!ports.connected || ports.connected(ports.host,boards_+2))) {
                     unmatched_.push_back(ray);
                 }
             }
             while (!unmatched_.empty() && ports.can_publish(ports.host,boards_+2,1) &&
                    ports.publish(ports.host,boards_+2,&unmatched_.front(),sizeof(InventoryPickupRay)))
                 unmatched_.pop_front();
+            while(!actor_unmatched_.empty() && ports.can_publish(ports.host,aim_pin()+3,1) &&
+                  ports.publish(ports.host,aim_pin()+3,&actor_unmatched_.front(),sizeof(ActorUseRay)))actor_unmatched_.pop_front();
+            for(ActorUseRay request{};actor_unmatched_.empty() &&
+                ports.consume(ports.host,aim_pin()+2,&request,sizeof(request),&used);) {
+                if(used!=sizeof(request)||dispatch(request.ray))continue;
+                if(!ports.can_publish(ports.host,aim_pin()+3,1)||
+                   !ports.publish(ports.host,aim_pin()+3,&request,sizeof(request)))actor_unmatched_.push_back(request);
+            }
         }
         for (int b = 0; b < boards_; ++b)
             for (auto& q = waiting_[std::size_t(b)]; !q.empty() && ports.can_publish(ports.host, 1 + b, 1) &&
@@ -224,6 +225,19 @@ public:
     }
 
 private:
+    bool dispatch(const InventoryPickupRay& ray) {
+        const auto* face=aimed(ray);
+        if(!face)return false;
+        if(face->native_output>=0)native_waiting_[face->native_output].push_back(face->native_packet);
+        else {
+            BoardControl pulse{};
+            std::strncpy(pulse.field.data(),face->field.c_str(),pulse.field.size()-1);
+            pulse.op=BoardControl::pulse;
+            pulse.value=1.;
+            waiting_[std::size_t(face->board)].push_back(pulse);
+        }
+        return true;
+    }
     const ControlFace* aimed(const InventoryPickupRay& ray) const {
         const auto dot=[](const auto& a,const auto& b) { return a[0]*b[0]+a[1]*b[1]+a[2]*b[2]; };
         if (!std::isfinite(ray.reach) || ray.reach<0. ||
@@ -248,6 +262,7 @@ private:
     std::vector<std::deque<BoardControl>> waiting_;
     std::vector<ControlFace> faces_;
     std::deque<InventoryPickupRay> unmatched_;
+    std::deque<ActorUseRay> actor_unmatched_;
     std::vector<int> native_outputs_;
     std::vector<std::deque<std::vector<std::uint8_t>>> native_waiting_;
     std::optional<bool> pointer_pending_,pointer_sent_;

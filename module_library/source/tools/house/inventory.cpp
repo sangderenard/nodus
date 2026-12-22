@@ -134,7 +134,7 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 9; }
+    int32_t row_port_count() const override { return 11; }
     ToolRowPort row_port(int32_t pin) const override {
         switch (pin) {
         case 0: return {ToolPortKind::Argument,0.f,.2f,"inventory_order",sizeof(InventoryOrder)};
@@ -145,6 +145,8 @@ public:
         case 5: return {ToolPortKind::Return,1.f,.5f,"state for the poses",sizeof(std::uint64_t)};
         case 6: return {ToolPortKind::Argument,0.f,.65f,"aimed pickup",sizeof(InventoryPickupRay)};
         case 7: return {ToolPortKind::Return,1.f,.65f,"unclaimed use",sizeof(InventoryPickupRay)};
+        case 9: return {ToolPortKind::Argument,0.f,.9f,"actor pickup",sizeof(ActorUseRay)};
+        case 10: return {ToolPortKind::Return,1.f,.9f,"actor unclaimed use",sizeof(ActorUseRay)};
         default: return {ToolPortKind::Return,1.f,.35f,"lift key",sizeof(std::uint8_t)};
         }
     }
@@ -169,11 +171,18 @@ public:
             mark_changed();
         }
         for (InventoryPickupRay ray{}; ports.consume(ports.host,6,&ray,sizeof(ray),&size);)
-            if (size == sizeof(ray) && !pickup(ray) && (!ports.connected || ports.connected(ports.host,7)))
+            if (size == sizeof(ray) && !pickup(ray,c_.pickup_actor) && (!ports.connected || ports.connected(ports.host,7)))
                 unclaimed_.push_back(ray);
         while (!unclaimed_.empty() && ports.can_publish(ports.host,7,1) &&
                ports.publish(ports.host,7,&unclaimed_.front(),sizeof(InventoryPickupRay)))
             unclaimed_.pop_front();
+        while(!actor_unclaimed_.empty()&&ports.can_publish(ports.host,10,1)&&
+              ports.publish(ports.host,10,&actor_unclaimed_.front(),sizeof(ActorUseRay)))actor_unclaimed_.pop_front();
+        for(ActorUseRay request{};actor_unclaimed_.empty()&&ports.consume(ports.host,9,&request,sizeof(request),&size);) {
+            if(size!=sizeof(request)||request.actor>=c_.actors||pickup(request.ray,std::size_t(request.actor)))continue;
+            if(!ports.can_publish(ports.host,10,1)||!ports.publish(ports.host,10,&request,sizeof(request)))
+                actor_unclaimed_.push_back(request);
+        }
         if (state_dirty_ && ports.can_publish(ports.host,4,1)) state_dirty_ = !send(ports,4);
         if (poses_dirty_ && ports.can_publish(ports.host,5,1)) poses_dirty_ = !send(ports,5);
         // Derive authorization from final custody. Retain the latest value until the wire accepts it.
@@ -192,6 +201,7 @@ private:
         c_.unit_codes.resize(items);
         c_.pickup_profiles.resize(items);
         unclaimed_.clear();
+        actor_unclaimed_.clear();
         key_sent_.reset();
         mark_changed();
     }
@@ -333,7 +343,7 @@ private:
         }
         return true;
     }
-    bool pickup(const InventoryPickupRay& ray) {
+    bool pickup(const InventoryPickupRay& ray,std::size_t actor) {
         const auto finite=[](const auto& p) {
             return std::ranges::all_of(p,[](double x) { return std::isfinite(x); });
         };
@@ -368,7 +378,7 @@ private:
         std::int64_t result{};
         const auto index=*closest;
         const bool output=index>=c_.output_items.size() || c_.output_items[index];
-        resolve(result,std::int64_t(c_.pickup_actor),output?4:1,std::int64_t(index));
+        resolve(result,std::int64_t(actor),output?4:1,std::int64_t(index));
         if (result) mark_changed();
         return true;
     }
@@ -634,6 +644,7 @@ private:
     InventoryConfig c_;
     std::array<std::vector<std::int64_t>,std::size_t(Field::count)> fields_;
     std::deque<InventoryPickupRay> unclaimed_;
+    std::deque<ActorUseRay> actor_unclaimed_;
     std::optional<std::uint8_t> key_sent_;
     bool state_dirty_{true}, poses_dirty_{true};
 };

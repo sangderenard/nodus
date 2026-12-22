@@ -567,6 +567,7 @@ void lay_walker(HouseBuild& h) {
                 const int presented_row=h.row(canvas,presented,"playback_presented",saved(playback));
                 if (!h.has("map_data_dish")) {
                     boundary_in(canvas,"playback_presented",presented,port(presented_row,0),fifo(sizeof(studio::machines::PlaybackPresented),64));
+                    boundary_in(canvas,"playback_events",presented,port(presented_row,4),fifo(sizeof(studio::machines::PlaybackEvent),64));
                     if (h.has("map_projectile_trigger"))
                         boundary_in(canvas,"playback_trigger",presented,port(presented_row,2),fifo(sizeof(studio::machines::PlaybackTrigger),64));
                 }

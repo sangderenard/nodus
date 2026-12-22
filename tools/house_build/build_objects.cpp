@@ -301,6 +301,10 @@ void lay_house_map(HouseBuild& h) {
             throw std::runtime_error("Invalid playback map machine");
         h.cable("@"+playback+".playback_presented:occupant > @"+circuit+"/"+chip+".house_map:playback moves",
                 "bytes "+std::to_string(sizeof(studio::machines::MapOrder))+" slots 64 empty skip");
+        h.cable("@"+playback+".playback_presented:ordered map > @"+circuit+"/"+chip+".house_map:ordered playback",
+                "bytes "+std::to_string(sizeof(studio::machines::MapPlaybackEvent))+" slots 64 empty skip");
+        h.cable("@"+circuit+"/"+chip+".house_map:admitted use > @"+walker+".walk_collide:admitted use",
+                "bytes "+std::to_string(sizeof(studio::machines::AdmittedUse))+" slots 8 empty skip");
         auto triggers=h.lines_of("map_projectile_trigger");
         if (!triggers.empty()) {
             std::string destination;
@@ -966,10 +970,18 @@ void lay_control_desk(HouseBuild& h) {
     const auto from_walker="@"+walker+".walk_collide:pickup ray";
     const auto to_inventory="@"+inventory+".inventory:aimed pickup";
     const auto to_walker="@"+walker+".walk_collide:unclaimed use";
+    const bool actor_uses=h.pather_installed()&&h.has("map_video_lab_vcr")&&h.has("map_occupancy")&&!walker.empty();
+    const auto actor_contract="bytes "+std::to_string(sizeof(studio::machines::ActorUseRay))+" slots 8 empty skip";
+    const auto actor_from="@"+walker+".walk_collide:actor use ray";
+    const auto actor_inventory="@"+inventory+".inventory:actor pickup";
+    const auto actor_return="@"+walker+".walk_collide:actor unclaimed use";
     if (!walker.empty() && !inventory.empty())
         h.cable("@"+inventory+".inventory:unclaimed use > "+to_walker,ray_contract);
+    if(actor_uses&&!inventory.empty())
+        h.cable("@"+inventory+".inventory:actor unclaimed use > "+actor_return,actor_contract);
     if (targets.empty()) {
         if (!walker.empty() && !inventory.empty()) h.cable(from_walker+" > "+to_inventory,ray_contract);
+        if(actor_uses&&!inventory.empty())h.cable(actor_from+" > "+actor_inventory,actor_contract);
         return;
     }
     studio::machines::ControlDeskSettings desk{static_cast<int>(targets.size())};
@@ -1078,7 +1090,7 @@ void lay_control_desk(HouseBuild& h) {
         if (!line || face.half[0]<=0. || face.half[1]<=0.) throw std::runtime_error("Invalid sheet machine button "+identity);
         desk.faces.push_back(std::move(face));
     }
-    if (!desk.faces.empty() && desk.boards+5+int(native_targets.size())>GP_CANVAS_ROW_PORT_STRIDE)
+    if (!desk.faces.empty() && desk.boards+7+int(native_targets.size())>GP_CANVAS_ROW_PORT_STRIDE)
         throw std::runtime_error("The control desk has insufficient contacts for its aimed controls");
     const int table = h.table(h.house, "Control desk");
     h.table_class(h.house, table, std::string("nodus.table-class.v1\nclass ControlDesk\n") + kPowerBoardFields);
@@ -1104,6 +1116,10 @@ void lay_control_desk(HouseBuild& h) {
     if (!walker.empty()) {
         if (!desk.faces.empty()) {
             h.cable(from_walker+" > @Control desk.control_desk:aimed controls",ray_contract);
+            if(actor_uses) {
+                h.cable(actor_from+" > @Control desk.control_desk:actor controls",actor_contract);
+                h.cable("@Control desk.control_desk:actor pickup ray > "+(inventory.empty()?actor_return:actor_inventory),actor_contract);
+            }
             h.cable("@"+walker+".walk_collide:control aim > @Control desk.control_desk:control aim",ray_contract);
             if(h.has("map_native_head_peer"))
                 h.cable("@Control desk.control_desk:display pointer > @Native head pointer.tcp_byte_stream:send",
@@ -1115,6 +1131,7 @@ void lay_control_desk(HouseBuild& h) {
             else h.cable("@Control desk.control_desk:pickup ray > "+to_walker,ray_contract);
         } else if (!inventory.empty()) {
             h.cable(from_walker+" > "+to_inventory,ray_contract);
+            if(actor_uses)h.cable(actor_from+" > "+actor_inventory,actor_contract);
         }
     }
 }

@@ -213,13 +213,17 @@ struct WeatherLadder {
         }
         return 0;
     }
-    bool use(WalkWorld& world,const Vec& eye,const Vec& ray,double reach) const {
+    int aimed(const Vec& eye,const Vec& ray,double reach) const {
         const int side=nearby(eye);
-        if (!side || nearby(world.eye())!=side) return false;
+        if(!side)return 0;
         const auto delta=(side>0?bottom:top)-eye;
         const double distance=dot(delta,ray);
         const auto miss=delta-ray*distance;
-        if (!(distance>0. && distance<1.8 && distance<=reach+.08 && dot(miss,miss)<.34*.34)) return false;
+        return distance>0. && distance<1.8 && distance<=reach+.08 && dot(miss,miss)<.34*.34?side:0;
+    }
+    bool use(WalkWorld& world,const Vec& eye,const Vec& ray,double reach) const {
+        const int side=aimed(eye,ray,reach);
+        if(!side||nearby(world.eye())!=side)return false;
         auto dest=side>0?roof_eye:ground_eye;
         dest[1]+=world.height()-WalkActor::eye_height;
         world.apply({WalkOperation::stop});
