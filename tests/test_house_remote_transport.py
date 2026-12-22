@@ -47,6 +47,34 @@ class TransportFixture:
 
 
 class RemoteTransportTest(unittest.TestCase):
+    def test_native_map_snapshot_is_served_without_modification(self):
+        with tempfile.TemporaryDirectory() as folder:
+            transport = TransportFixture({}, {})
+            transport.ports["data_map_state"] = None
+            transport.map_state_packet = None
+            server = ThreadingHTTPServer(("127.0.0.1", 0), handler_for(transport, Path(folder), None))
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            connection = http.client.HTTPConnection("127.0.0.1", server.server_port)
+            try:
+                connection.request("GET", "/api/map/state")
+                response = connection.getresponse()
+                self.assertEqual(response.status, 204)
+                response.read()
+                payload = struct.pack("<14d", *range(14))
+                packet = struct.pack("<8s4IQQ", b"NFRM001\0", 2, 1, 0, 0, len(payload), 14) + payload
+                with transport.lock:
+                    transport.map_state_packet = packet
+                connection.request("GET", "/api/map/state")
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.read(), packet)
+            finally:
+                connection.close()
+                server.shutdown()
+                server.server_close()
+                thread.join()
+
     def test_native_geometry_packets_are_delivered_to_independent_readers(self):
         def message(sequence, base, key):
             return GEOMETRY_HEADER.pack(0x31444753, 1, key, 1, sequence, base, 6, 0, 0)

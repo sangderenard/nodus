@@ -198,6 +198,7 @@ class GraphTransport:
         self.recording_progress = {}
         self.room_answers = {}
         self.geometry_delivery = GeometryDelivery()
+        self.map_state_packet = None
         self.failure = None
         self.render_assets = Path(map_path).parent if map_path else canvas.parent / "game"
         self.render_shaders = self.render_assets / "browser-shaders"
@@ -298,6 +299,8 @@ class GraphTransport:
                 for connection in self.ports.values():connection.poll()
                 while (packet:=self.consume("data_geometry")) is not None:
                     self.geometry_delivery.accept(packet)
+                while (packet:=self.consume("data_map_state")) is not None:
+                    self.map_state_packet=packet
                 while self.consume("data_bake_camera",64) is not None:
                     pass
                 while (page := self.consume("journey_decisions", PAGE_SIZE)) is not None:
@@ -614,6 +617,20 @@ def handler_for(transport, recordings, token):
                 self.end_headers()
                 return self.wfile.write(body)
             if not self.allowed():
+                return
+            if self.path == "/api/map/state":
+                if "data_map_state" not in getattr(transport,"ports",{}):
+                    return self.json(404,{"error":"Native map state feed unavailable"})
+                with transport.lock:
+                    body=getattr(transport,"map_state_packet",None)
+                self.send_response(200 if body is not None else 204)
+                self.send_header("Cache-Control","no-store")
+                if body is not None:
+                    self.send_header("Content-Type","application/octet-stream")
+                    self.send_header("Content-Length",str(len(body)))
+                self.end_headers()
+                if body is not None:
+                    self.wfile.write(body)
                 return
             if match := re.fullmatch(r"/api/render/geometry/(\d{1,20})",self.path):
                 if "data_geometry" not in getattr(transport, "ports", {}):
