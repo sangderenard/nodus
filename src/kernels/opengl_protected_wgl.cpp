@@ -1,6 +1,7 @@
 // Native child-only context owner. Unsupported affinity/identity is a refusal,
 // never a default-adapter link. No dispatch, framebuffer, draw or readback API.
 #include "opengl_protected_protocol.h"
+#include "opengl_device_identity.h"
 #include "mem_backend.h"
 #include <algorithm>
 #include <array>
@@ -37,10 +38,6 @@ using EnumDevices=BOOL(WINAPI*)(GpuHandle,UINT,GpuDevice*);
 using CreateAffinity=HDC(WINAPI*)(const GpuHandle*);
 using DeleteAffinity=BOOL(WINAPI*)(HDC);
 using CreateContext=HGLRC(WINAPI*)(HDC,HGLRC,const int*);
-using GetStringi=const GLubyte*(APIENTRY*)(GLenum,GLuint);
-using GetUnsignedBytes=void(APIENTRY*)(GLenum,GLubyte*);
-constexpr GLenum gl_device_luid=0x9599,gl_device_node_mask=0x959a;
-constexpr const char* identity_extension="GL_EXT_memory_object_win32";
 
 void* procedure(const char* name,void*) {
     const auto address=wglGetProcAddress(name);const auto value=reinterpret_cast<uintptr_t>(address);
@@ -48,15 +45,6 @@ void* procedure(const char* name,void*) {
     return reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"opengl32.dll"),name));
 }
 uintptr_t current_context(void*) {return reinterpret_cast<uintptr_t>(wglGetCurrentContext());}
-GetStringi get_stringi(){return reinterpret_cast<GetStringi>(procedure("glGetStringi",nullptr));}
-void gl_get_integerv(GLenum name,GLint* value){glGetIntegerv(name,value);}
-GLenum gl_get_error(){return glGetError();}
-bool identity_reader_available(){return procedure("glGetUnsignedBytevEXT",nullptr)!=nullptr;}
-// Writes the GL device LUID and node mask of the current context.
-void read_identity(std::array<uint8_t,8>& luid,GLint& node_mask) {
-    const auto get_bytes=reinterpret_cast<GetUnsignedBytes>(procedure("glGetUnsignedBytevEXT",nullptr));
-    get_bytes(gl_device_luid,luid.data());glGetIntegerv(gl_device_node_mask,&node_mask);
-}
 
 // WGL GPU_DEVICE names are GDI display names. Match them to the exact Windows
 // display-source adapter LUID, not WMI order, vendor strings or Vulkan ordinal.
@@ -170,11 +158,6 @@ typedef int GLint;
 typedef unsigned int GLuint;
 typedef unsigned char GLubyte;
 namespace nodus::gpu::protected_detail::platform {
-using GetStringi=const GLubyte*(*)(GLenum,GLuint);
-using GetUnsignedBytes=void(*)(GLenum,GLubyte*);
-// Device UUID query of GL_EXT_memory_object (the Linux identity source).
-constexpr GLenum gl_device_uuid=0x9597;
-constexpr const char* identity_extension="GL_EXT_memory_object";
 
 // ---- minimal EGL 1.5 / EGL_EXT declarations (no system headers) ----
 using EGLDisplay=void*;using EGLConfig=void*;using EGLContext=void*;using EGLSurface=void*;using EGLDeviceEXT=void*;
@@ -243,25 +226,6 @@ void* procedure(const char* name,void*) {
 }
 uintptr_t current_context(void*) {
     auto& api=egl();return api.load()?reinterpret_cast<uintptr_t>(api.get_current_context()):0;
-}
-GetStringi get_stringi(){return reinterpret_cast<GetStringi>(procedure("glGetStringi",nullptr));}
-void gl_get_integerv(GLenum name,GLint* value) {
-    using Fn=void(*)(GLenum,GLint*);
-    const auto fn=reinterpret_cast<Fn>(procedure("glGetIntegerv",nullptr));
-    if(fn)fn(name,value);
-}
-GLenum gl_get_error() {
-    using Fn=GLenum(*)();
-    const auto fn=reinterpret_cast<Fn>(procedure("glGetError",nullptr));
-    return fn?fn():0x0502; // GL_INVALID_OPERATION: an unloadable error query is not "no error"
-}
-bool identity_reader_available(){return procedure("glGetUnsignedBytevEXT",nullptr)!=nullptr;}
-// Writes the device identity of the current context: first 8 bytes of
-// GL_DEVICE_UUID_EXT, and node mask 1.
-void read_identity(std::array<uint8_t,8>& luid,GLint& node_mask) {
-    const auto get_bytes=reinterpret_cast<GetUnsignedBytes>(procedure("glGetUnsignedBytevEXT",nullptr));
-    GLubyte uuid[16]{};get_bytes(gl_device_uuid,uuid);
-    std::memcpy(luid.data(),uuid,luid.size());node_mask=1;
 }
 
 struct ContextOwner {
@@ -351,19 +315,6 @@ struct ContextOwner {
 namespace nodus::gpu::protected_detail {
 namespace {
 using platform::ContextOwner;
-constexpr GLenum gl_extensions=0x1f03,gl_num_extensions=0x821d;
-constexpr GLenum gl_no_error=0;
-bool has_extension(const char* name) {
-    const auto stringi=platform::get_stringi();
-    if(!stringi)return false;
-    GLint count=0;platform::gl_get_integerv(gl_num_extensions,&count);
-    if(platform::gl_get_error()!=gl_no_error || count<0 || count>65536)return false;
-    for(GLint i=0;i<count;++i) {
-        const auto* extension=stringi(gl_extensions,static_cast<GLuint>(i));
-        if(extension && std::strcmp(reinterpret_cast<const char*>(extension),name)==0)return true;
-    }
-    return false;
-}
 }
 
 ProtectedLinkOutcome link_in_affinity_context(const ChildRequest& request) {
@@ -374,25 +325,27 @@ ProtectedLinkOutcome link_in_affinity_context(const ChildRequest& request) {
     if(!owner.open(request,out.message)){out.resources_released=owner.close();return out;}
     out.context_selection=request.context_policy==ProtectedContextPolicy::VerifiedDefaultDc?
         ProtectedContextSelection::VerifiedDefaultDc:ProtectedContextSelection::NvAffinity;
-    GLint node_mask=0;
-    if(!has_extension(platform::identity_extension) || !platform::identity_reader_available()) {
+    const auto id=owner.id();
+    gp_gl_compute_context context{id,platform::procedure,platform::current_context,nullptr};
+    OpenGLDeviceIdentity identity{};
+    const auto identity_status=query_opengl_device_identity(context,identity);
+    if(identity_status==OpenGLIdentityStatus::unavailable) {
         out.message="Created context cannot expose a verifiable GL device LUID; no shader call";
         out.resources_released=owner.close();return out;
     }
-    platform::read_identity(out.observed_luid,node_mask);
-    if(platform::gl_get_error()!=gl_no_error || out.observed_luid!=request.adapter_luid ||
-       static_cast<uint32_t>(node_mask)!=request.node_mask) {
+    out.observed_luid=identity.adapter;
+    if(identity_status!=OpenGLIdentityStatus::available || out.observed_luid!=request.adapter_luid ||
+       identity.node_mask!=request.node_mask) {
         out.message="Actual GL device LUID/node mask differs from the requested GPU; no shader call";
         out.resources_released=owner.close();return out;
     }
     out.identity_verified=true;
-    const auto id=owner.id();
     if(!gp_mem_backend_register_gl_context(id,id)) {
         out.message="Native memory backend refused exact child-owned GL context registration";
         out.resources_released=owner.close();return out;
     }
     owner.registered=id;
-    gp_gl_compute_context context{id,platform::procedure,platform::current_context,nullptr};gp_gl_compute_program* program=nullptr;
+    gp_gl_compute_program* program=nullptr;
     char error[2048]{};out.attempted=true;
     const bool linked=gp_gl_compute_link(&context,request.link.sources,request.link.source_count,&program,error,sizeof(error))!=0;
     out.message=error;out.status=linked?ProtectedLinkStatus::Linked:ProtectedLinkStatus::LinkFailed;

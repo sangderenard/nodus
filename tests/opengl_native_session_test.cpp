@@ -1,4 +1,5 @@
 #include "opengl_native_session.h"
+#include "opengl_device_identity.h"
 #include <cstring>
 #include <iostream>
 #include <map>
@@ -55,6 +56,46 @@ void* resolve(const char* name,void*){
     throw std::runtime_error("Unrequested procedure; execution procedures are absent from CPU fixture");
 }
 uintptr_t current_context(void*){return current;}
+bool identity_extension_present=true,identity_read_failed=false;
+const unsigned char* CALL IdentityString(U,U) {
+#ifdef _WIN32
+    return reinterpret_cast<const unsigned char*>(identity_extension_present?"GL_EXT_memory_object_win32":"GL_OTHER");
+#else
+    return reinterpret_cast<const unsigned char*>(identity_extension_present?"GL_EXT_memory_object":"GL_OTHER");
+#endif
+}
+void CALL IdentityInteger(U,I* value) {*value=1;}
+void CALL IdentityBytes(U,unsigned char* bytes) {
+#ifdef _WIN32
+    std::memset(bytes,0x12,8);
+#else
+    std::memset(bytes,0x12,16);
+#endif
+    if(identity_read_failed)error_code=1282;
+}
+void* identity_resolve(const char* name,void*) {
+    if(!std::strcmp(name,"glGetStringi"))return reinterpret_cast<void*>(&IdentityString);
+    if(!std::strcmp(name,"glGetIntegerv"))return reinterpret_cast<void*>(&IdentityInteger);
+    if(!std::strcmp(name,"glGetUnsignedBytevEXT"))return reinterpret_cast<void*>(&IdentityBytes);
+    if(!std::strcmp(name,"glGetError"))return reinterpret_cast<void*>(&GetError);
+    return nullptr;
+}
+void identity_query_checks() {
+    const gp_gl_compute_context native{current,&identity_resolve,&current_context,nullptr};
+    OpenGLDeviceIdentity actual{};
+    expect(query_opengl_device_identity(native,actual)==OpenGLIdentityStatus::available &&
+           actual.adapter==std::array<uint8_t,8>{0x12,0x12,0x12,0x12,0x12,0x12,0x12,0x12} &&
+           actual.node_mask==1,"native current context identity and node mask");
+    identity_extension_present=false;
+    expect(query_opengl_device_identity(native,actual)==OpenGLIdentityStatus::unavailable,"missing GL identity extension");
+    identity_extension_present=true;
+    identity_read_failed=true;
+    expect(query_opengl_device_identity(native,actual)==OpenGLIdentityStatus::query_failed,"driver identity read error");
+    identity_read_failed=false;
+    current=88;
+    expect(query_opengl_device_identity(native,actual)==OpenGLIdentityStatus::unavailable,"wrong native context");
+    current=77;
+}
 class Context final:public SessionContextOwner {
 public:
     bool open(const SessionIdentity& i,SessionContextEvidence& out,std::string&)override{
@@ -78,7 +119,7 @@ NativeSessionPlan plan(){NativeSessionPlan p;p.opted_in=true;p.storage_limits={1
     SessionBuffer second;second.resource_id=4;second.binding=23;second.bytes=128;p.buffers={first,second};return p;}
 std::unique_ptr<Context> context(){return std::make_unique<Context>();}
 }
-int main(){try{using namespace nodus::gpu;auto i=identity();auto p=plan();
+int main(){try{using namespace nodus::gpu;identity_query_checks();auto i=identity();auto p=plan();
     {NativeOpenGLSession session(i,context());expect(session.prepare(p),session.receipt().message);
         auto r=session.receipt();expect(r.state==uint64_t(SessionState::Retained) && r.retained_programs==2 && r.retained_buffers==2 &&
             r.retained_bytes==192 && !r.cleanup_verified && r.execution_held && !r.dispatch_calls,"truthful retained ownership");

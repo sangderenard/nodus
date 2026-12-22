@@ -16,6 +16,7 @@
 #include "house/heavens_clouds.h"
 #include "row_settings.h"
 #include "tool_api.h"
+#include "opengl_device_identity.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -3041,6 +3042,15 @@ public:
             const auto get = reinterpret_cast<const unsigned char* (WINAPI*)(unsigned)>(proc("glGetString"));
             if (get) if (const auto* renderer=get(0x1F01)) // GL_RENDERER
                 std::fprintf(stderr,"[phong_raster] renderer %s\n",reinterpret_cast<const char*>(renderer));
+            const gp_gl_compute_context native{reinterpret_cast<std::uintptr_t>(context_),
+                [](const char* name,void*){return proc(name);},
+                [](void*){return reinterpret_cast<std::uintptr_t>(wglGetCurrentContext());},nullptr};
+            nodus::gpu::OpenGLDeviceIdentity identity{};
+            if (nodus::gpu::query_opengl_device_identity(native,identity)==nodus::gpu::OpenGLIdentityStatus::available) {
+                std::fprintf(stderr,"[phong_raster] adapter-luid=");
+                for (auto byte:identity.adapter) std::fprintf(stderr,"%02x",unsigned(byte));
+                std::fprintf(stderr," node-mask=%u\n",identity.node_mask);
+            } else std::fprintf(stderr,"[phong_raster] adapter identity unavailable\n");
         }
         if (!gl_.load()) { error = "The OpenGL 4.3 entry points did not load"; close(); return false; }
         try {
