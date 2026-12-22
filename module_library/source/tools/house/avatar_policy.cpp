@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <deque>
 #include <limits>
 #include <numbers>
 #include <optional>
@@ -98,17 +99,25 @@ public:
     const char* name_cstr() const noexcept override{return "Avatar NN controls";}
     bool serialize(OutputArchive& out) const override{return settings_.serialize(out);}
     bool deserialize(InputArchive& in) override {
-        house::Reader r{in};AvatarPolicySettings next;
-        if(!house::open_settings(r,house::magic("HAVL"),1)||!r(next.identity)(next.decision_seconds)(next.minimum_fire_distance)(next.maximum_fire_distance).ok||
+        house::Reader r{in};AvatarPolicySettings next;std::uint32_t magic{},version{};
+        if(!r(magic)(version).ok||magic!=house::magic("HAVL")||version<1||version>2||
+            !r(next.identity)(next.decision_seconds)(next.minimum_fire_distance)(next.maximum_fire_distance).ok||
             next.identity.empty()||!(next.decision_seconds>0.&&next.decision_seconds<=.1)||!(next.minimum_fire_distance>0.&&
             next.maximum_fire_distance>=next.minimum_fire_distance&&std::isfinite(next.maximum_fire_distance)))return false;
-        settings_=std::move(next);map_.clear();pose_.reset();awaiting_=0;inference_pending_=received_reply_=false;next_ticket_=1;elapsed_=alive_=received_=credited_=0.;return true;
+        next.training=version==2;
+        if(next.training&&(!r(next.survival_rate)(next.hit_reward)(next.hit_penalty)(next.discount).ok||
+            !std::isfinite(next.survival_rate)||next.survival_rate<0.||!std::isfinite(next.hit_reward)||next.hit_reward<0.||
+            !std::isfinite(next.hit_penalty)||next.hit_penalty<0.||!(next.discount>=0.&&next.discount<=1.)))return false;
+        settings_=std::move(next);map_.clear();pose_.reset();awaiting_=0;inference_pending_=received_reply_=false;next_ticket_=1;
+        elapsed_=alive_=received_=credited_=rewarded_alive_=rewarded_received_=rewarded_credited_=0.;
+        prediction_.reset();previous_.reset();reward_.reset();samples_.clear();
+        pending_updates_=0;training_inflight_=false;return true;
     }
     void initialize(const ToolInitContext&) override{}
     void shutdown() override{}
     void tick(double,HostAPI&) override{}
     void render(RenderContext&) override{}
-    int32_t row_port_count() const override{return 7;}
+    int32_t row_port_count() const override{return settings_.training?16:7;}
     ToolRowPort row_port(int pin) const override {
         switch(pin) {
         case 0:return {ToolPortKind::Argument,0.f,.1f,"map observation",8};
@@ -117,7 +126,13 @@ public:
         case 3:return {ToolPortKind::Return,1.f,.3f,"inference observation",8};
         case 4:return {ToolPortKind::Return,1.f,.5f,"actor order",sizeof(WalkOrder)};
         case 5:return {ToolPortKind::Argument,0.f,.5f,"actor receipt",sizeof(WalkReceipt)};
-        default:return {ToolPortKind::Argument,0.f,.8f,"avatar hit feedback",sizeof(AvatarHitFeedback)};
+        case 6:return {ToolPortKind::Argument,0.f,.8f,"avatar hit feedback",sizeof(AvatarHitFeedback)};
+        case 7:return {ToolPortKind::Return,1.f,.65f,"reward transition",sizeof(AvatarRewardRequest)};
+        case 8:return {ToolPortKind::Argument,0.f,.65f,"reward result",sizeof(AvatarRewardResponse)};
+        case 9:return {ToolPortKind::Return,1.f,.7f,"learning",8};
+        case 10:return {ToolPortKind::Return,1.f,.75f,"training observation",8};
+        case 11:return {ToolPortKind::Return,1.f,.8f,"training target",8};
+        default:return {ToolPortKind::Argument,0.f,.95f,update_ports_[pin-12],8};
         }
     }
     void execute_stack(ToolStackContext& context) override {
@@ -137,51 +152,171 @@ public:
             if(used==sizeof(p)&&valid_pose(p))pose_=p;
         for(WalkReceipt receipt{};ports.consume(ports.host,5,&receipt,sizeof(receipt),&used);)
             if(used==sizeof(receipt)&&receipt.ticket==awaiting_)received_reply_=true;
-        if(awaiting_&&received_reply_&&pose_&&pose_->receipt.ticket==awaiting_) {awaiting_=0;received_reply_=false;}
+        if(awaiting_&&received_reply_&&pose_&&pose_->receipt.ticket==awaiting_) {
+            if(previous_&&previous_->ticket==std::uint64_t(awaiting_)) {
+                if(pose_->receipt.result<0)previous_.reset();else previous_->accepted=true;
+            }
+            awaiting_=0;received_reply_=false;
+        }
         const MapView map(map_);const auto actor=map.actor(settings_.identity);const auto own=map.entry(actor);
         for(AvatarHitFeedback hit{};ports.consume(ports.host,6,&hit,sizeof(hit),&used);)
             if(used==sizeof(hit)&&own) {
                 if(hit.victim==actor)received_+=hit.received_hits;
                 if(hit.shooter==actor)credited_+=hit.credited_hits;
             }
-        if(own&&active(*own)&&std::isfinite(context.dt)&&context.dt>0.) {alive_+=context.dt;elapsed_+=context.dt;}
-        if(inference_pending_&&ports.can_publish(ports.host,4,1)) {
+        const bool is_active=own&&active(*own);
+        if(is_active&&std::isfinite(context.dt)&&context.dt>0.) {alive_+=context.dt;elapsed_+=context.dt;}
+        if(settings_.training)take_reward(ports);
+        if(inference_pending_) {
+            if(settings_.training&&!take_updates(ports)) {context.succeeded=false;return;}
             std::uint64_t handle{};
-            if(ports.consume(ports.host,2,&handle,sizeof(handle),&used)) {
+            if(!prediction_&&ports.consume(ports.host,2,&handle,sizeof(handle),&used)) {
                 std::array<double,avatar_candidates> values{};
                 NodusTensorDesc desc{};
                 const bool valid=used==sizeof(handle)&&handle&&nodus_tensor_describe(handle,&desc)==NODUS_OK&&desc.dtype==NODUS_DTYPE_F64&&
                     desc.total_bytes==sizeof(values)&&nodus_tensor_read(handle,0,values.data(),sizeof(values))==sizeof(values);
                 if(handle)nodus_tensor_destroy(handle);
-                inference_pending_=false;
-                std::optional<std::size_t> best;
-                if(valid&&own&&active(*own))for(std::size_t i=0;i<values.size();++i)
-                    if(candidates_[i].eligible&&std::isfinite(values[i])&&(!best||values[i]>values[*best]))best=i;
-                if(best) {
-                    const WalkOrder order{next_ticket_,candidates_[*best].command};
-                    if(!ports.publish(ports.host,4,&order,sizeof(order))) {context.succeeded=false;return;}
-                    awaiting_=next_ticket_++;elapsed_=0.;
-                }
+                if(!valid) {context.succeeded=false;return;}
+                prediction_=values;
             }
+            if(!prediction_||pending_updates_)return;
+            const bool was_training=training_inflight_;
+            if(was_training) {samples_.pop_front();samples_.pop_front();training_inflight_=false;}
+            const auto& values=*prediction_;
+            std::optional<std::size_t> best;
+            if(is_active&&!was_training)for(std::size_t i=0;i<values.size();++i)
+                if(candidates_[i].eligible&&std::isfinite(values[i])&&(!best||values[i]>values[*best]))best=i;
+            // The prior action's target uses only its admitted observation and
+            // the network's next eligible value, or zero for an actual stop.
+            if(previous_&&previous_->accepted&&(!is_active||best)&&
+                !request_reward(ports,is_active,best?values[*best]:0.))return;
+            // Close exactly two real transitions at the same carrier weights.
+            // The next action must be selected by a fresh inference *after*
+            // the learning update, never by the update's concurrent prediction.
+            const bool batch_due=settings_.training&&samples_.size()+std::size_t(bool(reward_))>=2;
+            if(best&&!batch_due) {
+                if(!ports.can_publish(ports.host,4,1))return;
+                const WalkOrder order{next_ticket_,candidates_[*best].command};
+                if(!ports.publish(ports.host,4,&order,sizeof(order))) {context.succeeded=false;return;}
+                if(settings_.training&&std::ranges::all_of(values,[](double v){return std::isfinite(v);})) {
+                    Previous action{};action.ticket=std::uint64_t(next_ticket_);action.sample.values=values;
+                    action.sample.chosen=*best;action.sample.observations=flatten();
+                    action.alive=rewarded_alive_;action.credited=rewarded_credited_;action.received=rewarded_received_;
+                    previous_=std::move(action);
+                }
+                awaiting_=next_ticket_++;elapsed_=0.;
+            }
+            prediction_.reset();inference_pending_=false;
         }
-        if(awaiting_||inference_pending_||!pose_||elapsed_<settings_.decision_seconds||!own||!active(*own)||!ports.can_publish(ports.host,3,1))return;
-        candidates_=avatar_actions(settings_,*pose_,map_,alive_,received_);
-        std::array<double,avatar_candidates*avatar_features> input{};
-        for(std::size_t i=0;i<candidates_.size();++i)std::ranges::copy(candidates_[i].observation,input.begin()+i*avatar_features);
-        const std::uint64_t shape[]{avatar_candidates,avatar_features};
-        const auto tensor=nodus_tensor_create(NODUS_DTYPE_F64,2,shape);
-        if(!tensor)return;
-        if(nodus_tensor_write(tensor,0,input.data(),sizeof(input))!=sizeof(input)||!ports.publish(ports.host,3,&tensor,sizeof(tensor)))nodus_tensor_destroy(tensor);
-        else inference_pending_=true;
+        if(awaiting_||inference_pending_)return;
+        if(!is_active&&previous_&&previous_->accepted) {if(!request_reward(ports,false,0.))return;}
+        if(settings_.training&&samples_.size()+std::size_t(bool(reward_))>=2) {
+            if(!reward_&&samples_.size()>=2) {
+                candidates_={};send_inference(context,ports,samples_.back().observations);
+            }
+        } else if(is_active&&pose_&&elapsed_>=settings_.decision_seconds) {
+            candidates_=avatar_actions(settings_,*pose_,map_,alive_,received_);
+            send_inference(context,ports,flatten());
+        }
     }
 private:
+    using Observations=std::array<double,avatar_candidates*avatar_features>;
+    struct Sample {Observations observations{};std::array<double,avatar_candidates> values{};std::size_t chosen{};};
+    struct Previous {std::uint64_t ticket{};Sample sample;double alive{},credited{},received{};bool accepted{};};
+    struct Reward {AvatarRewardRequest request;Sample sample;};
+    static constexpr const char* update_ports_[4]{"weight update input_weight","weight update hidden_bias",
+        "weight update output_weight","weight update output_bias"};
+    Observations flatten() const {
+        Observations output{};
+        for(std::size_t i=0;i<candidates_.size();++i)std::ranges::copy(candidates_[i].observation,output.begin()+i*avatar_features);
+        return output;
+    }
+    bool request_reward(const ToolRowPortAccess& ports,bool alive,double future_value) {
+        if(!previous_)return true;
+        if(reward_||!ports.can_publish(ports.host,7,1))return false;
+        const auto& action=*previous_;
+        const AvatarRewardRequest request{action.ticket,double(alive),credited_-action.credited,settings_.discount,future_value,
+            settings_.hit_penalty,settings_.hit_reward,received_-action.received,alive_-action.alive,settings_.survival_rate};
+        if(!ports.publish(ports.host,7,&request,sizeof(request)))return false;
+        rewarded_alive_=alive_;rewarded_credited_=credited_;rewarded_received_=received_;
+        reward_=Reward{request,action.sample};previous_.reset();return true;
+    }
+    void take_reward(const ToolRowPortAccess& ports) {
+        std::size_t used{};
+        for(AvatarRewardResponse response{};ports.consume(ports.host,8,&response,sizeof(response),&used);) {
+            if(used!=sizeof(response)||!reward_||response.request!=reward_->request||
+                !std::isfinite(response.step_reward)||!std::isfinite(response.training_target))continue;
+            auto sample=reward_->sample;
+            // Unchosen candidate targets remain the carrier's actual prior
+            // predictions. Only the committed action receives a new target.
+            sample.values[sample.chosen]=response.training_target;
+            samples_.push_back(std::move(sample));reward_.reset();
+        }
+    }
+    bool take_updates(const ToolRowPortAccess& ports) {
+        constexpr std::array<std::size_t,4> counts{384,24,24,1};
+        for(std::size_t i=0;i<counts.size();++i) {
+            if(!(pending_updates_&(1u<<i)))continue;
+            std::uint64_t handle{};std::size_t used{};
+            if(!ports.consume(ports.host,12+int(i),&handle,sizeof(handle),&used))continue;
+            NodusTensorDesc desc{};
+            const bool valid=used==sizeof(handle)&&handle&&nodus_tensor_describe(handle,&desc)==NODUS_OK&&
+                desc.dtype==NODUS_DTYPE_F64&&desc.total_bytes==counts[i]*sizeof(double);
+            if(handle)nodus_tensor_destroy(handle);
+            if(!valid)return false;
+            pending_updates_&=~(1u<<i);
+        }
+        return true;
+    }
+    static std::uint64_t make_tensor(const double* values,std::size_t count,const std::uint64_t* shape,int rank) {
+        const auto tensor=nodus_tensor_create(NODUS_DTYPE_F64,rank,shape);
+        if(!tensor)return 0;
+        if(nodus_tensor_write(tensor,0,values,count*sizeof(double))==count*sizeof(double))return tensor;
+        nodus_tensor_destroy(tensor);return 0;
+    }
+    void send_inference(ToolStackContext& context,const ToolRowPortAccess& ports,const Observations& input) {
+        if(!ports.can_publish(ports.host,3,1))return;
+        const bool training=settings_.training&&samples_.size()>=2;
+        const std::array<int,4> pins{3,9,10,11};
+        const std::size_t count=settings_.training?pins.size():1;
+        for(std::size_t i=1;i<count;++i)if(!ports.can_publish(ports.host,pins[i],1))return;
+        const std::uint64_t shape[]{avatar_candidates,avatar_features};
+        std::array<std::uint64_t,4> handles{make_tensor(input.data(),input.size(),shape,2)};
+        if(settings_.training) {
+            const double flag=double(training);const std::uint64_t scalar_shape=1;
+            std::array<double,2*avatar_candidates*avatar_features> observations{};
+            std::array<double,2*avatar_candidates> targets{};
+            if(training)for(std::size_t i=0;i<2;++i) {
+                std::ranges::copy(samples_[i].observations,observations.begin()+i*input.size());
+                std::ranges::copy(samples_[i].values,targets.begin()+i*avatar_candidates);
+            }
+            // The carrier's learning flag is zero when these compulsory
+            // input buffers are unused. No artificial sample is learned.
+            const std::uint64_t observation_shape[]{2,avatar_candidates,avatar_features},target_shape[]{2,avatar_candidates,1};
+            handles[1]=make_tensor(&flag,1,&scalar_shape,1);
+            handles[2]=make_tensor(observations.data(),observations.size(),observation_shape,3);
+            handles[3]=make_tensor(targets.data(),targets.size(),target_shape,3);
+        }
+        if(std::ranges::any_of(handles.begin(),handles.begin()+count,[](auto handle){return !handle;})) {
+            for(auto handle:handles)if(handle)nodus_tensor_destroy(handle);return;
+        }
+        for(std::size_t i=0;i<count;++i)if(!ports.publish(ports.host,pins[i],&handles[i],sizeof(handles[i]))) {
+            for(std::size_t j=i;j<count;++j)nodus_tensor_destroy(handles[j]);context.succeeded=false;return;
+        }
+        inference_pending_=true;training_inflight_=training;pending_updates_=settings_.training?15:0;
+    }
     AvatarPolicySettings settings_;
     std::vector<double> map_;
     std::optional<ActorWalkObservation> pose_;
     std::array<AvatarCandidate,avatar_candidates> candidates_{};
+    std::optional<std::array<double,avatar_candidates>> prediction_;
+    std::optional<Previous> previous_;
+    std::optional<Reward> reward_;
+    std::deque<Sample> samples_;
+    unsigned pending_updates_{};
     std::int64_t awaiting_{},next_ticket_{1};
-    bool inference_pending_{},received_reply_{};
-    double elapsed_{},alive_{},received_{},credited_{};
+    bool inference_pending_{},received_reply_{},training_inflight_{};
+    double elapsed_{},alive_{},received_{},credited_{},rewarded_alive_{},rewarded_received_{},rewarded_credited_{};
 };
 }
 ITool* make_avatar_policy(){return new AvatarPolicy();}
