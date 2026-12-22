@@ -220,6 +220,34 @@ int main() {
         }
     }
     assert(failures>0 && failures<64);
+    // A same-heat certificate for a bar, or an incomplete sheet form, must not
+    // authorize a formed part. The requested heat's complete sheet certificate does.
+    configure(*brake,law);
+    Ports forms;
+    forms.available[0]=forms.available[2]=true;
+    fields.pos[4]=1.;
+    forms.run(*brake,&table);
+    fields.pos[4]=0.;
+    forms.run(*brake,&table);
+    CabinetAnswer invalid{};
+    invalid.ticket=forms.take<CabinetQuery>(2).ticket;
+    invalid.record=certificate(law.lot);
+    assert(cabinet_put(invalid.record.version,"flat-bar"));
+    ToolStackContext rejected{};
+    rejected.row_ports=&forms.access;
+    rejected.object=&table;
+    forms.send(3,invalid);
+    brake->execute_stack(rejected);
+    assert(!rejected.succeeded && forms.outputs[0].empty());
+    invalid.record=certificate(law.lot);
+    invalid.record.stock.dimensions[std::size_t(StockDimension::width)]=0.;
+    forms.send(3,invalid);
+    brake->execute_stack(rejected);
+    assert(!rejected.succeeded && forms.outputs[0].empty());
+    invalid.record=certificate(law.lot);
+    forms.send(3,invalid);
+    forms.run(*brake,&table);
+    assert(forms.take<BendRecord>(0).thickness==law.thickness);
     // Old saved brakes keep the packet width already declared by their wires.
     for (unsigned version : {1u,2u}) {
         law.version=version;

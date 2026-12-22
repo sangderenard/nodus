@@ -132,8 +132,12 @@ public:
                 }
                 const auto& r = answer.record;
                 const double t = r.stock.dimensions[std::size_t(StockDimension::thickness)];
+                const double width = r.stock.dimensions[std::size_t(StockDimension::width)];
+                const double length = r.stock.dimensions[std::size_t(StockDimension::length)];
                 if (r.kind != cabinet_stock || r.family != std::uint32_t(StockFamily::metal) ||
-                    cabinet_text(r.lot) != s_.lot || !(t > 0.) || !std::isfinite(t) ||
+                    cabinet_text(r.lot) != s_.lot || cabinet_text(r.version) != "sheet" ||
+                    !(t > 0.) || !std::isfinite(t) || !(width > 0.) || !std::isfinite(width) ||
+                    !(length > 0.) || !std::isfinite(length) ||
                     !(r.prop[2] > 0.) || !std::isfinite(r.prop[2])) { context.succeeded = false; continue; }
                 thickness_ = t;
                 elongation_ = r.prop[2] / 100.;
