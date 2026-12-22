@@ -1000,6 +1000,14 @@ target_compile_features(brake_output_test PUBLIC cxx_std_20)
 target_compile_definitions(brake_output_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
 add_test(NAME brake_output_test COMMAND brake_output_test)
 
+add_executable(fabricator_job_test tests/fabricator_job_test.cpp
+  module_library/source/tools/house/fabricator_job.cpp)
+target_include_directories(fabricator_job_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
+target_compile_features(fabricator_job_test PUBLIC cxx_std_20)
+target_compile_definitions(fabricator_job_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
+add_test(NAME fabricator_job_test COMMAND fabricator_job_test)
+
 add_executable(house_power_delivery_test tests/house_power_delivery_test.cpp
   module_library/source/tools/house/house_power_core.cpp)
 target_include_directories(house_power_delivery_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
