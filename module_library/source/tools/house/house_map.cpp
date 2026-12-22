@@ -37,7 +37,7 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return pins+7; }
+    int32_t row_port_count() const override { return pins+8; }
     ToolRowPort row_port(int32_t pin) const override {
         if (pin < pins) return {ToolPortKind::Argument,0.f,.5f,console_pins[pin],sizeof(std::int64_t)};
         if (pin == pins) return {ToolPortKind::Argument,0.f,.8f,"orders",sizeof(MapOrder)};
@@ -46,7 +46,8 @@ public:
         if (pin == pins+3) return {ToolPortKind::Argument,0.f,.9f,"resident moves",sizeof(MapOrder)};
         if (pin == pins+4) return {ToolPortKind::Return,1.f,.7f,"console state",sizeof(std::uint64_t)};
         if(pin==pins+5)return {ToolPortKind::Argument,0.f,.7f,"playback moves",sizeof(MapOrder)};
-        return {ToolPortKind::Argument,0.f,.7f,"actor moves",sizeof(MapOrder)};
+        if(pin==pins+6)return {ToolPortKind::Argument,0.f,.7f,"actor moves",sizeof(MapOrder)};
+        return {ToolPortKind::Argument,0.f,.7f,"local moves",sizeof(MapOrder)};
     }
     void execute_stack(ToolStackContext& context) override {
         context.succeeded = true;
@@ -65,6 +66,14 @@ public:
             if (size == sizeof(order) && order.kind == MapOrder::occupant) apply(o,order);
         for (MapOrder order; ports.consume(ports.host,pins+6,&order,sizeof(order),&size);)
             if (size == sizeof(order) && order.kind == MapOrder::occupant) apply(o,order);
+        for (MapOrder order; ports.consume(ports.host,pins+7,&order,sizeof(order),&size);)
+            if (size == sizeof(order) && order.kind == MapOrder::occupant && order.a>=0 &&
+                std::ranges::all_of(order.feet,[](double v){return std::isfinite(v);})) {
+                const auto count=*column<std::int64_t>(o,"occupant_count");
+                if (local_>=count || column<std::int64_t>(o,"occupant_flags")[local_] & (banned|frozen)) continue;
+                column<std::int64_t>(o,"occupant_room")[local_]=order.a;
+                std::copy(order.feet.begin(),order.feet.end(),column<double>(o,"occupant_feet")+3*local_);
+            }
         auto& command = *column<std::int64_t>(o,"panel_command");
         auto& value = *column<std::int64_t>(o,"panel_value");
         if (!command)

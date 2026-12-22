@@ -12,6 +12,7 @@
 #endif
 #include "house_row_test_ports.h"
 #include <cassert>
+#include <map>
 #include <memory>
 
 using namespace studio;
@@ -297,13 +298,14 @@ void independent_walker_channels() {
     config.eye={1.,WalkActor::eye_height,1.};config.target={2.,WalkActor::eye_height,1.};
     config.world.poses={identity};config.world.minimum={-10.,-2.,-10.};config.world.maximum={10.,5.,10.};
     config.places.push_back({"yard",{{{-10.,0.,-10.},{20.,0.,0.},{0.,0.,20.}}}});
+    config.local_room=0;
     config.actors={{"NN-1",{3.,WalkActor::eye_height,1.},0},{"NN-2",{4.,WalkActor::eye_height,1.},0}};
     MemoryOutputArchive saved;assert(config.serialize(saved));
     MemoryInputArchive source(saved.bytes);
     WalkCollideTool tool;assert(tool.deserialize(source));
     Ports pins;
     const auto bake=tool.bake_pin(),actor=tool.actor_pin();
-    for(int pin:{7,bake+1,bake+2,bake+3,actor+1,actor+3,tool.actor_moves_pin()})pins.available[pin]=true;
+    for(int pin:{7,bake+1,bake+2,bake+3,actor+1,actor+3,tool.actor_moves_pin(),tool.local_move_pin()})pins.available[pin]=true;
     ToolTableObject object{};
     object.field=[](void*,const char*,std::uint64_t* count,const char** storage)->void*{*count=0;*storage=nullptr;return nullptr;};
     pins.send(bake,WalkOrder{1,{WalkOperation::place,{5.,WalkActor::eye_height,2.,1.}}});
@@ -317,6 +319,9 @@ void independent_walker_channels() {
     const auto second=pins.take<studio::machines::MapOrder>(tool.actor_moves_pin());
     assert(std::string(first.identity.data())=="NN-1" && first.feet[0]==3.);
     assert(std::string(second.identity.data())=="NN-2" && second.feet[0]==4.);
+    const auto local=pins.take<MapOrder>(tool.local_move_pin());
+    assert(local.kind==MapOrder::occupant && local.a==0 && local.feet[0]==1. && local.feet[1]==0.);
+    assert(pins.outputs[tool.local_move_pin()].empty());
     assert(pins.outputs[bake+3].size()==1); // unrelated actor turns cannot emit extra bake frames
     for(int pin:{7,bake+3}) {
         while(!pins.outputs[pin].empty()) {
@@ -327,6 +332,61 @@ void independent_walker_channels() {
             nodus_tensor_destroy(tensor);
         }
     }
+    pins.available[5]=true;
+    pins.send(4,WalkOrder{4,{WalkOperation::place,{2.,WalkActor::eye_height,2.,1.}}});
+    pins.run(tool,&object);
+    assert(pins.take<WalkReceipt>(5).ticket==4);
+    const auto moved=pins.take<MapOrder>(tool.local_move_pin());
+    assert(moved.a==0 && moved.feet[0]==2. && moved.feet[2]==2.);
+    assert(pins.outputs[bake+3].empty());
+    while(!pins.outputs[7].empty())nodus_tensor_destroy(pins.take<std::uint64_t>(7));
+}
+
+void local_map_occupant() {
+    auto map=std::unique_ptr<ITool>(make_house_map());
+    MemoryOutputArchive saved;
+    assert((HouseMapSettings{0,2,64}.serialize(saved)));
+    MemoryInputArchive input(saved.bytes);
+    assert(map->deserialize(input));
+    struct State {
+        std::map<std::string,std::vector<std::int64_t>> i64;
+        std::vector<double> feet=std::vector<double>(6);
+    } state;
+    for(const auto* name:{"at","revision","step_pending","occupant_count","occupant_selected","occupant_seek",
+         "monitor_floor","monitor_floors","monitor_zoom","monitor_pan_x","monitor_pan_y","monitor_follow",
+         "panel_command","panel_value"}) state.i64[name]={0};
+    state.i64["occupant_count"]={1};
+    state.i64["occupant_flags"]={0,0};
+    state.i64["occupant_room"]={0,0};
+    state.i64["occupant_identity"].resize(128);
+    const std::string local_identity="Player";
+    std::ranges::copy(local_identity,state.i64["occupant_identity"].begin());
+    ToolTableObject object{&state,nullptr,[](void* host,const char* name,std::uint64_t* count,const char** storage)->void* {
+        auto& s=*static_cast<State*>(host);
+        if(std::string_view(name)=="occupant_feet") {*count=s.feet.size();*storage="float64";return s.feet.data();}
+        auto it=s.i64.find(name);
+        if(it==s.i64.end())return nullptr;
+        *count=it->second.size();*storage="int64";return it->second.data();
+    }};
+    Ports pins;
+    const int local_pin=map_console::pins+7;
+    MapOrder moved{MapOrder::occupant,0,1};
+    moved.feet={4.,0.,3.};
+    pins.send(local_pin,moved);
+    pins.run(*map,&object);
+    assert(state.i64["occupant_room"][0]==1 && state.feet[0]==4. && state.feet[2]==3.);
+    assert(state.i64["occupant_count"][0]==1 && state.i64["occupant_identity"][0]=='P');
+    MapOrder web{MapOrder::occupant,0,0};
+    web.feet={1.,0.,2.};
+    std::ranges::copy(std::string_view("web-test"),web.identity.begin());
+    pins.send(map_console::pins+5,web);
+    pins.run(*map,&object);
+    assert(state.i64["occupant_count"][0]==2 && state.feet[3]==1. && state.feet[0]==4.);
+    state.i64["occupant_flags"][0]=map_console::frozen;
+    moved.feet={6.,0.,5.};
+    pins.send(local_pin,moved);
+    pins.run(*map,&object);
+    assert(state.feet[0]==4. && state.feet[3]==1.);
 }
 }
 
@@ -340,4 +400,5 @@ int main() {
     journey();
     independent_gate_walkers();
     independent_walker_channels();
+    local_map_occupant();
 }

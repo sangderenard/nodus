@@ -350,6 +350,7 @@ void lay_walker(HouseBuild& h) {
         std::string place;
         if (line>>std::quoted(place)) places.emplace(place,int(places.size()));
     }
+    if (const auto place=places.find(spawn);place!=places.end()) settings.local_room=place->second;
     for(auto& line:h.lines_of("map_occupant")) {
         WalkCollideSettings::ActorSeat actor;
         std::string room;int local{};

@@ -3,7 +3,8 @@
 // front panel and the crossing the map's compiled chip takes next. It keeps them in its own MapState table.
 //  pins [0, 12): the console's controls (int64 steps); 12: orders in (MapOrder); 13: state out (float64 tensor,
 //  layout below); 14: the Resident's place out (ResidentPlace, when it changes); 15: the Resident's moves in (MapOrder); 16: the console state out (a copy of 13's tensor, for the console display).
-//  17: presented playback moves (validated MapOrder::occupant from the native playback row).
+//  17: presented playback moves (validated MapOrder::occupant from the native playback row), 18: independent actor
+//  moves, 19: the local walker's accepted moves (MapOrder::occupant with the identity implicit in the map's local slot).
 #include "row_settings.h"
 
 #include <array>

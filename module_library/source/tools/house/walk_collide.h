@@ -138,9 +138,10 @@ struct WalkCollideSettings {
     WeatherLadder ladder{};
     bool separate_bake{};
     std::vector<ActorSeat> actors;
+    std::int64_t local_room{-1};
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        if (!house::open_settings(w, house::magic("WALK"), 5)) return false;
+        if (!house::open_settings(w, house::magic("WALK"), 6)) return false;
         walk_collide_detail::write_world(w, world);
         w(resident)(controller)(player)(avatar_pose)(eye)(target)(authored_eye)(driven);
         w(std::uint64_t(places.size()));
@@ -150,12 +151,13 @@ struct WalkCollideSettings {
         w(lift)(ladder)(separate_bake);
         w(std::uint64_t(actors.size()));
         for(const auto& actor:actors)w(actor.identity)(actor.eye)(actor.room);
+        w(local_room);
         return w.ok;
     }
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
         std::uint32_t magic{},version{};
-        if (!r(magic)(version).ok || magic!=house::magic("WALK") || version<2 || version>5) return false;
+        if (!r(magic)(version).ok || magic!=house::magic("WALK") || version<2 || version>6) return false;
         WalkCollideSettings read;
         walk_collide_detail::read_world(r, read.world);
         r(read.resident)(read.controller)(read.player)(read.avatar_pose)(read.eye)(read.target)(read.authored_eye)(read.driven);
@@ -179,8 +181,10 @@ struct WalkCollideSettings {
                 r(actor.identity)(actor.eye)(actor.room);
                 if(actor.identity.empty()||actor.identity.size()>=64||actor.room<0||std::size_t(actor.room)>=read.places.size())return false;
             }
-            if (33+2*read.driven.size()+(read.separate_bake?4:0)+2*read.actors.size()+(!read.actors.empty())>64)return false;
+            if (35+2*read.driven.size()+(read.separate_bake?4:0)+2*read.actors.size()+(!read.actors.empty())>64)return false;
         }
+        if (version>=6 && (!r(read.local_room).ok || read.local_room < -1 ||
+            (read.local_room >= 0 && std::size_t(read.local_room) >= read.places.size()))) return false;
         if (read.lift.enabled()) for (int pose:{read.lift.car,read.lift.gate,read.lift.west,read.lift.east})
             if (pose<1 || size_t(pose)>=read.world.poses.size()) return false;
         if (!r.ok) return false;
@@ -248,8 +252,10 @@ public:
     int32_t actor_pin() const { return bake_pin()+(settings_.separate_bake?4:0); }
     int32_t actor_moves_pin() const { return actor_pin()+2*int32_t(settings_.actors.size()); }
     int32_t aim_pin() const { return actor_moves_pin()+(!settings_.actors.empty()); }
-    int32_t row_port_count() const override { return aim_pin()+1; }
+    int32_t local_move_pin() const { return aim_pin()+1; }
+    int32_t row_port_count() const override { return local_move_pin()+1; }
     ToolRowPort row_port(int32_t pin) const override {
+        if(pin==local_move_pin())return {ToolPortKind::Return,1.f,.99f,"local move",sizeof(studio::machines::MapOrder)};
         if(pin==aim_pin())return {ToolPortKind::Return,1.f,.99f,"control aim",sizeof(studio::machines::InventoryPickupRay)};
         if(!settings_.actors.empty() && pin>=actor_pin()) {
             if(pin==actor_moves_pin())return {ToolPortKind::Return,1.f,.99f,"actor moves",sizeof(studio::machines::MapOrder)};
@@ -622,7 +628,10 @@ public:
             if (aim_pending_ && ports->can_publish(ports->host,aim_pin(),1) &&
                 ports->publish(ports->host,aim_pin(),&*aim_pending_,sizeof(*aim_pending_))) aim_pending_.reset();
         }
-        if (const auto* ports=context.row_ports; ports && final) send_state(*world,*ports);
+        if (const auto* ports=context.row_ports; ports && final) {
+            send_local_move(*world,*ports);
+            send_state(*world,*ports);
+        }
     }
 private:
     // The same reach and oriented collider test used when the house's inventory was aimed from the old scene.
@@ -965,6 +974,8 @@ private:
         resident_ = settings_.resident;
         controller_ = settings_.controller;
         player_ = settings_.player;
+        local_room_ = settings_.local_room;
+        local_sent_room_ = -1;
         avatar_pose_ = settings_.avatar_pose;
         for (const auto curtain : settings_.driven) drives_.push_back({std::size_t(curtain)});
         crossings_.clear();
@@ -1021,6 +1032,31 @@ private:
         }
         if (target<0) return std::nullopt;
         return target;
+    }
+    // Only the local walker's accepted position is published here. The bake
+    // actor and independent actor orders have their own output fibers.
+    void send_local_move(const WalkWorld& world,const ToolRowPortAccess& ports) {
+        if (!player_) return;
+        if (const auto room=crossing(local_room_,world.position,world.height())) local_room_=*room;
+        if (local_room_<0) {
+            const auto found=std::ranges::find_if(settings_.places,[&](const WalkPlace& place) {
+                return std::ranges::any_of(place.surfaces,[&](const Support& support) {
+                    return std::abs(world.position[1]-world.height()-support.origin[1])<.075 &&
+                        support.contains(world.position[0],world.position[2]);
+                });
+            });
+            if (found==settings_.places.end()) return;
+            local_room_=found-settings_.places.begin();
+        }
+        if (!ports.can_publish(ports.host,local_move_pin(),1)) return;
+        const auto feet=world.position-Vec{0.,world.height(),0.};
+        if (local_room_==local_sent_room_ && feet==local_sent_feet_) return;
+        studio::machines::MapOrder move{studio::machines::MapOrder::occupant,0,local_room_};
+        move.feet=feet;
+        if (ports.publish(ports.host,local_move_pin(),&move,sizeof(move))) {
+            local_sent_room_=local_room_;
+            local_sent_feet_=feet;
+        }
     }
     struct ResolvedCrossing { int64_t from{}, to{}; Vec approach{}; };
 
@@ -1092,6 +1128,8 @@ private:
     std::optional<ActorPending> actor_pending_;
     std::size_t actor_cursor_{};
     std::int64_t actor_move_tag_{};
+    std::int64_t local_room_{-1}, local_sent_room_{-1};
+    Vec local_sent_feet_{};
     studio::machines::ResidentPlace resident_place_{};
     int64_t move_tag_{}, ai_sequence_{}, ai_count_{};
     bool avatar_placed_{};
