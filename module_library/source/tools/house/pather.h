@@ -146,7 +146,8 @@ struct Card {
         if (id<int(doors.size())) return doors[id].at(room);
         return buttons.at(id-doors.size()).approach;
     }
-    bool clear_opening_leg(const Vec& from,const Vec& to,std::span<const Collider> dynamic={},const std::set<int>& replaced={}) const {
+    bool clear_opening_leg(const Vec& from,const Vec& to,std::span<const Collider> dynamic={},const std::set<int>& replaced={},
+                           bool include_static=true) const {
         const auto steps=std::max(1,int(std::ceil(std::hypot(to[0]-from[0],to[2]-from[2])/(WalkState::radius*.25))));
         for (int i=0;i<=steps;++i) {
             const auto p=from+(to-from)*(double(i)/steps);
@@ -155,7 +156,8 @@ struct Card {
                     !WalkState::overlaps(box,p[0],p[2])) return false;
                 return !WalkState::step_support(box,p[1]);
             };
-            if(std::ranges::any_of(solids,[&](const Collider& box){return !replaced.contains(box.pose)&&obstructed(box);})||std::ranges::any_of(dynamic,obstructed))return false;
+            if((include_static&&std::ranges::any_of(solids,[&](const Collider& box){return !replaced.contains(box.pose)&&obstructed(box);}))||
+               std::ranges::any_of(dynamic,obstructed))return false;
         }
         return true;
     }
@@ -824,6 +826,11 @@ public:
         const auto exit=portal.at(plan.destination_room);
         const auto dynamic=search.dynamic_obstacles();
         const auto& replaced=search.replaced_poses();
+        const bool stair_flight=portal.travel>0.&&std::ranges::any_of(card.stair_treads,[&](const StairTread& tread){return tread.portal==plan.portal;});
+        // The authored stair flight already defines the vertical path. Check
+        // any moved obstacles on the actual crossing leg as the walker will
+        // travel it, without reclassifying the authored tread/support geometry.
+        if(stair_flight&&!card.clear_opening_leg(points.back(),exit,dynamic,replaced,false))return {};
         const auto approach=card.approach(plan.room,plan.portal,dynamic,replaced);
         const auto direction=portal.travel>0. ? exit-portal.at(plan.room) :
             (std::hypot(approach[0]-exit[0],approach[2]-exit[2])>.1 ? exit-approach : exit-points.back());
@@ -859,6 +866,7 @@ public:
                         // same body margins as Walk / Collide.
                         if (portal.travel<=0. && (!card.clear_opening_leg(aligned?approach:points.back(),exit,dynamic,replaced) ||
                             !card.clear_opening_leg(exit,target,dynamic,replaced) || (aligned && !card.clear_opening_leg(points.back(),approach,dynamic,replaced)))) continue;
+                        if(stair_flight&&!card.clear_opening_leg(exit,target,dynamic,replaced,false))continue;
                         if (aligned)
                             points.push_back(approach);
                         points.push_back(exit);

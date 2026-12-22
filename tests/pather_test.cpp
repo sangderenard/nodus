@@ -279,6 +279,19 @@ int main(int argc,char** argv) {
     for (int i=0;i<1000 && !floor_search.step(levels,64);++i) {}
     auto down_path=floor_routes.complete_journey(down,floor_search);
     CHECK(!down_path.empty() && down_path.back()[0]<1.);
+    Collider stair_blocker;stair_blocker.pose=5;stair_blocker.center={8,1.5,1};stair_blocker.radius={.35,1.5,.5};
+    stair_blocker.axes={Vec{1,0,0},Vec{0,1,0},Vec{0,0,1}};stair_blocker.update(identity);
+    levels.solids.push_back(stair_blocker);floor_routes.install(levels);
+    floor_routes.observe({4.6,2.65,1.,1.65});
+    auto stair_snapshot=levels.live_obstacles({},0,[](int)->std::optional<Mat>{auto m=identity;m[12]=-5.5f;return m;});
+    down=floor_routes.begin_journey({96,1,0},floor_search,std::move(stair_snapshot.dynamic),std::move(stair_snapshot.replaced));
+    while(!floor_search.step(levels,4096)){}
+    CHECK(floor_routes.complete_journey(down,floor_search).empty());
+    stair_snapshot=levels.live_obstacles({},0,[](int)->std::optional<Mat>{return identity;});
+    down=floor_routes.begin_journey({97,1,0},floor_search,std::move(stair_snapshot.dynamic),std::move(stair_snapshot.replaced));
+    while(!floor_search.step(levels,4096)){}
+    down_path=floor_routes.complete_journey(down,floor_search);
+    CHECK(!down_path.empty()&&down_path.back()[0]<1.);
     Card c;
     c.rooms={{"west",{{{-1,0,0},{1,0,0},{0,0,4}}}},
              {"hall",{{{0,0,0},{6,0,0},{0,0,4}}}},{"east",{}},{"private",{}}};
