@@ -43,6 +43,7 @@
 #include "house/walk_collide.h"
 #include "house/pather.h"
 #include "house/playback_presented.h"
+#include "house/pose_change.h"
 #include "port_empty.h"
 
 #include <algorithm>
@@ -139,6 +140,7 @@ Scene read_scene(const HouseBuild& h) {
     double fov{};
     std::size_t last_instance_count{}, last_instance_first{};
     bool camera = false;
+    std::vector<int> avatar_poses;
     const auto vec = [](std::istream& row, Vec& v) { row >> v[0] >> v[1] >> v[2]; };
     const auto more = [](std::istream& row) { return bool(row >> std::ws) && !row.eof(); };
     for (const auto& [key, rest] : h.ordered) {
@@ -222,6 +224,10 @@ Scene read_scene(const HouseBuild& h) {
             row >> count;
             if (count < 1) throw std::runtime_error("Missing Studio pose table");
             state.poses.assign(std::size_t(count), identity);
+        } else if (key == "map_avatar_pose") {
+            int slot{},pose{};
+            if(!(row>>slot>>pose) || slot<0 || pose<=0)throw std::runtime_error("Invalid avatar body pose");
+            avatar_poses.push_back(pose);
         } else if (key == "minimum") vec(row, state.minimum);
         else if (key == "maximum") vec(row, state.maximum);
         else if (key == "camera") {
@@ -284,6 +290,10 @@ Scene read_scene(const HouseBuild& h) {
     if (!state.physics_out.contains("position_y_next") || !state.physics_out.contains("velocity_y_next"))
         throw std::runtime_error("The vertical law gives no next position or velocity");
     const auto valid_pose = [&](int k) { return k >= 0 && std::size_t(k) < state.poses.size(); };
+    for (int pose:avatar_poses) {
+        if(!valid_pose(pose))throw std::runtime_error("Avatar body has no pose");
+        state.poses[std::size_t(pose)]=studio::machines::pose_hidden();
+    }
     for (const auto& surface : state.surfaces)
         if (!valid_pose(surface.pose)) throw std::runtime_error("Invalid garden support pose");
     for (const auto& box : state.colliders)
