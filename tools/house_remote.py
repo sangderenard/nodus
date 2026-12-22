@@ -39,6 +39,47 @@ DECISION = struct.Struct("<iiI44s")
 PAGE_SIZE = 52 + 32 * DECISION.size
 ROOM_QUERY = struct.Struct("<QiI")
 ROOM_ANSWER_SIZE = 8 + PAGE_SIZE + 4
+GEOMETRY_HEADER = struct.Struct("<IIIIQQQII")
+
+
+class GeometryDelivery:
+    """Retain native data-dish packets for HTTP readers until its next keyframe.
+
+    These are opaque transport messages. The native dish owns the poses,
+    geometry ranges, sequence, and keyframes.
+    """
+    def __init__(self, maximum_bytes=64 * 1024 * 1024):
+        self.maximum_bytes = maximum_bytes
+        self.packets = []
+        self.bytes = 0
+
+    def accept(self, packet):
+        if len(packet) < GEOMETRY_HEADER.size:
+            return
+        magic, version, flags, _, sequence, base, _, _, _ = GEOMETRY_HEADER.unpack_from(packet)
+        if magic != 0x31444753 or version != 1 or flags not in (0, 1) or not sequence:
+            return
+        if flags == 1:
+            if base:
+                return
+            self.packets.clear()
+            self.bytes = 0
+        elif not self.packets or base != self.packets[-1][0] or sequence != base + 1:
+            return
+        if self.bytes + len(packet) > self.maximum_bytes:
+            # Wait for the next complete native keyframe instead of retaining
+            # a chain that a joining reader could not replay.
+            self.packets.clear()
+            self.bytes = 0
+            return
+        self.packets.append((sequence, packet))
+        self.bytes += len(packet)
+
+    def after(self, sequence):
+        for packet_sequence, packet in self.packets:
+            if packet_sequence > sequence or sequence > self.packets[-1][0]:
+                return packet_sequence, packet
+        return None
 
 
 def name(raw):
@@ -82,6 +123,7 @@ class GraphTransport:
         self.current_node = 0
         self.recording_progress = {}
         self.room_answers = {}
+        self.geometry_delivery = GeometryDelivery()
         self.failure = None
         self.report = False
         self.render_assets = Path(map_path).parent if map_path else canvas.parent / "game"
@@ -98,7 +140,7 @@ class GraphTransport:
         required = ("remote_decision", "remote_result", "journey_decisions", "shell.input",
                     "shell.display", "shell.display_info", "shell.clock", "shell.gpu", "walk_order", "walk_receipt")
         self.ports = self._find_ports((*required,"recording_progress","playback_presented","playback_trigger","backbone_decision",
-                                      "room_decision_query","room_decision_answer"))
+                                      "room_decision_query","room_decision_answer","data_geometry"))
         missing = set(required) - self.ports.keys()
         if missing:
             raise RuntimeError(f"Canvas lacks ports {sorted(missing)}")
@@ -225,6 +267,21 @@ class GraphTransport:
                                 self.display_sequence += 1
                     finally:
                         if handle:
+                            self.tensor.nodus_tensor_destroy(handle)
+                if "data_geometry" in self.ports:
+                    while (packet := self.consume("data_geometry", 8)) is not None:
+                        handle, = struct.unpack("<Q", packet)
+                        if not handle:
+                            continue
+                        try:
+                            desc = _TensorDesc()
+                            if (self.tensor.nodus_tensor_describe(handle, C.byref(desc)) == 0
+                                    and desc.dtype == 7 and desc.rank == 1
+                                    and GEOMETRY_HEADER.size <= desc.total_bytes <= self.geometry_delivery.maximum_bytes):
+                                data = C.create_string_buffer(desc.total_bytes)
+                                if self.tensor.nodus_tensor_read(handle, 0, data, len(data)) == len(data):
+                                    self.geometry_delivery.accept(data.raw)
+                        finally:
                             self.tensor.nodus_tensor_destroy(handle)
                 while (page := self.consume("journey_decisions", PAGE_SIZE)) is not None:
                     self.page = decode_page(page)
@@ -546,6 +603,24 @@ def handler_for(transport, recordings, token):
                 return self.wfile.write(body)
             if not self.allowed():
                 return
+            if match := re.fullmatch(r"/api/render/geometry/(\d{1,20})",self.path):
+                if "data_geometry" not in getattr(transport, "ports", {}):
+                    return self.json(404, {"error": "Native geometry feed unavailable"})
+                with transport.lock:
+                    packet = transport.geometry_delivery.after(int(match[1]))
+                if packet is None:
+                    self.send_response(204)
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    return
+                sequence, body = packet
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Nodus-Geometry-Sequence", str(sequence))
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                return self.wfile.write(body)
             if match := re.fullmatch(r"/api/render/assets/(geometry\.f32|material-assignments\.bin|pbr\.f32|phong\.f32|enamel\.f32|texstack\.f32|render-scene\.sdl\.txt)",self.path):
                 directory = getattr(transport, "render_assets", None)
                 if directory is None:

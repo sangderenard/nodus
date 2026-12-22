@@ -14,7 +14,7 @@ import threading
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from house_remote import DECISION, PAGE_SIZE, RESULT, PLAYBACK_PRESENTED, PLAYBACK_TRIGGER, GraphTransport, decode_page, decode_result, handler_for
+from house_remote import DECISION, PAGE_SIZE, RESULT, PLAYBACK_PRESENTED, PLAYBACK_TRIGGER, GEOMETRY_HEADER, GeometryDelivery, GraphTransport, decode_page, decode_result, handler_for
 from portal_catalog import load_portal_catalog
 from http.server import ThreadingHTTPServer
 
@@ -47,6 +47,50 @@ class TransportFixture:
 
 
 class RemoteTransportTest(unittest.TestCase):
+    def test_native_geometry_packets_are_delivered_to_independent_readers(self):
+        def message(sequence, base, key):
+            return GEOMETRY_HEADER.pack(0x31444753, 1, key, 1, sequence, base, 6, 0, 0)
+        first = message(10, 0, 1)
+        delta = message(11, 10, 0)
+        next_key = message(12, 0, 1)
+        bounded = GeometryDelivery(maximum_bytes=len(first))
+        bounded.accept(first)
+        bounded.accept(delta)
+        self.assertIsNone(bounded.after(0))
+        bounded.accept(next_key)
+        self.assertEqual(bounded.after(0), (12, next_key))
+        with tempfile.TemporaryDirectory() as folder:
+            transport = TransportFixture({}, {})
+            transport.ports["data_geometry"] = None
+            transport.geometry_delivery = GeometryDelivery()
+            transport.geometry_delivery.accept(first)
+            transport.geometry_delivery.accept(delta)
+            server = ThreadingHTTPServer(("127.0.0.1", 0), handler_for(transport, Path(folder), None))
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            connection = http.client.HTTPConnection("127.0.0.1", server.server_port)
+            try:
+                for after, expected in [(0, first), (0, first), (10, delta), (10, delta)]:
+                    connection.request("GET", f"/api/render/geometry/{after}")
+                    response = connection.getresponse()
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(response.read(), expected)
+                connection.request("GET", "/api/render/geometry/11")
+                response = connection.getresponse()
+                self.assertEqual(response.status, 204)
+                response.read()
+                with transport.lock:
+                    transport.geometry_delivery.accept(next_key)
+                connection.request("GET", "/api/render/geometry/10")
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.read(), next_key)
+            finally:
+                connection.close()
+                server.shutdown()
+                server.server_close()
+                thread.join()
+
     def test_authenticated_browser_shader_products(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
