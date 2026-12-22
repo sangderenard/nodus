@@ -363,7 +363,7 @@ public:
         bool blocked=false;
         if (const auto* ports = context.row_ports) {
             std::size_t used{};
-            for (Edit edit{}; !keyed_pending_ && !(blocked=world->vertical_pending()) && ports->consume(ports->host,edit_pin,&edit,sizeof(edit),&used);)
+            for (Edit edit{}; !(blocked=world->vertical_pending()) && ports->consume(ports->host,edit_pin,&edit,sizeof(edit),&used);)
                 if (used==sizeof(edit)) apply(*world,edit);
             // The Avatar Projector's pose for the Resident's body.
             for (Edit edit{}; !(blocked=world->vertical_pending()) && ports->consume(ports->host,avatar_pin,&edit,sizeof(edit),&used);)
@@ -372,7 +372,7 @@ public:
                     apply(*world,edit);
                 }
         }
-        if(context.row_ports && settings_.keyed_live_actors)service_keyed_actor(*world,*context.row_ports,context.dt,first_pass);
+        if(context.row_ports && settings_.keyed_live_actors)service_keyed_actors(*world,*context.row_ports,context.dt,first_pass);
         if (context.row_ports && !actor_states_.empty()) service_actors(*world,*context.row_ports);
         if (resident_ && context.row_ports && !(blocked=blocked||world->vertical_pending())) {
             const auto& ports = *context.row_ports;
@@ -618,7 +618,8 @@ public:
         // The loop's exit: no vertical step awaits the law and no command was held back for one. A walker whose law
         // never answers is given up after a few passes rather than looped on.
         blocked=blocked||world->vertical_pending();
-        if (blocked && ++passes_>16) { world->cancel_vertical(); blocked=false; }
+        // Every live actor's walk takes a pass of its own on top of the limit.
+        if (blocked && ++passes_>16+int(keyed_actors_.size())) { world->cancel_vertical(); blocked=false; }
         const bool final=!blocked;
         if (auto* done=walk_column(context.object,"walk_done")) {
             *done=final?1.:0.;
@@ -952,24 +953,33 @@ private:
             if(!settings_.keyed_live_actors)break;
             const auto seat=keyed_edit_value<KeyedActorSeat>(edit);
             const auto identity=std::string(seat.identity.data(),std::ranges::find(seat.identity,'\0')-seat.identity.begin());
+            if(defer_while_leaving(identity,edit))break;
             if(identity.empty()||seat.room<0||std::size_t(seat.room)>=settings_.places.size()||keyed_actors_.contains(identity))break;
             WalkActor actor{};actor.position=seat.eye;actor.yaw=std::atan2(seat.direction[2],seat.direction[0]);actor.pitch=std::asin(std::clamp(seat.direction[1],-1.,1.));
             actor.contacts.assign(world.colliders.size(),Collider::none);
             keyed_actors_.emplace(identity,ActorState{std::move(actor),seat.room});
-            keyed_pending_=KeyedPending{identity,{},true};break;
+            keyed_pending_[identity].moved=true;break;
         }
+        // Controls waiting for one actor merge as the local player's do: the latest movement, every look, each shot aimed.
         case Edit::keyed_control: {
             if(!settings_.keyed_live_actors)break;
             const auto control=keyed_edit_value<KeyedActorControl>(edit);
             const auto identity=std::string(control.identity.data(),std::ranges::find(control.identity,'\0')-control.identity.begin());
-            if(keyed_actors_.contains(identity))keyed_pending_=KeyedPending{identity,control.control,false};
+            if(defer_while_leaving(identity,edit)||!keyed_actors_.contains(identity))break;
+            auto& work=keyed_pending_[identity];
+            work.control=merge_control(work.control,control.control);
+            work.controlled=true;
+            if(int64_t(control.control[6])&signals::player_fire)
+                work.fire_looks.push_back({work.control[2],work.control[3],work.control[4],work.control[5]});
             break;
         }
         case Edit::keyed_leave: {
             if(!settings_.keyed_live_actors)break;
             const auto key=keyed_edit_value<WalkActorIdentity>(edit);
             const auto identity=std::string(key.data(),std::ranges::find(key,'\0')-key.begin());
-            if(keyed_actors_.contains(identity))keyed_pending_=KeyedPending{identity,{},true,true};break;
+            if(defer_while_leaving(identity,edit)||!keyed_actors_.contains(identity))break;
+            auto& work=keyed_pending_[identity];
+            work.moved=work.departing=true;break;
         }
         case Edit::player_gate:
             frozen_=v[0]!=0.;
@@ -1169,7 +1179,7 @@ private:
         start(*world_, settings_);
         bake_actor_=static_cast<const WalkActor&>(*world_);
         bake_receipt_.reset();
-        keyed_actors_.clear();keyed_pending_.reset();
+        keyed_actors_.clear();keyed_pending_.clear();
         actor_ports_.clear();actor_observation_names_.clear();actor_states_.clear();actor_pending_.reset();actor_cursor_=0;
         for(const auto& seat:settings_.actors) {
             actor_ports_.push_back(seat.identity+" order");actor_ports_.push_back(seat.identity+" receipt");
@@ -1291,34 +1301,60 @@ private:
         const MapActorMovement movement{move,world.eye(actor),world.heading(actor),UINT64_MAX,keyed};
         return ports.publish(ports.host,actor_moves_pin(),&movement,sizeof(movement));
     }
-    void service_keyed_actor(WalkWorld& world,const ToolRowPortAccess& ports,double dt,bool first_pass) {
-        if(!keyed_pending_ || world.vertical_pending())return;
-        auto& work=*keyed_pending_;auto& state=keyed_actors_.at(work.identity);auto& actor=state.actor;
-        if(!work.applied) {
-            if(!first_pass)return;
-            const auto& control=work.control;const auto flags=std::int64_t(control[6]);
-            if((flags&signals::player_fire)&&!ports.can_publish(ports.host,live_fire_pin(),1))return;
-            if((flags&signals::player_pickup)&&!ports.can_publish(ports.host,actor_live_use_pin(),1))return;
-            const auto sensitivity=world.sensitivity>0.?world.sensitivity:1.;
-            const WalkCommand look{WalkOperation::look,{control[2]+control[4]/sensitivity,control[3]+control[5]/sensitivity}};
-            if(look.parameters[0]||look.parameters[1])world.apply(actor,look);
-            if(flags&signals::player_fire)queue_fire(world,actor,work.identity,ports);
-            if(flags&signals::player_pickup) {
-                LiveUseIntent use{};std::ranges::copy(work.identity,use.identity.begin());
-                use.eye=world.eye(actor);use.direction=world.heading(actor);
-                if(!ports.publish(ports.host,actor_live_use_pin(),&use,sizeof(use)))throw std::runtime_error("Cannot publish admitted keyed actor use");
+    // An identity whose leave is not yet published keeps its later edits until the actor is gone.
+    bool defer_while_leaving(const std::string& identity,const Edit& edit) {
+        const auto found=keyed_pending_.find(identity);
+        if(found==keyed_pending_.end()||!found->second.departing)return false;
+        found->second.after_leave.push_back(edit);
+        return true;
+    }
+    // Each live actor's waiting controls are applied once a tick. A walk's vertical step ends the pass; the actors
+    // still due take theirs on the tick's next passes. A blocked output holds back only its own actor.
+    void service_keyed_actors(WalkWorld& world,const ToolRowPortAccess& ports,double dt,bool first_pass) {
+        if(first_pass)for(auto& [identity,work]:keyed_pending_)work.due=work.controlled;
+        std::vector<Edit> replay;
+        for(auto at=keyed_pending_.begin();at!=keyed_pending_.end()&&!world.vertical_pending();) {
+            const auto& identity=at->first;auto& work=at->second;
+            auto& state=keyed_actors_.at(identity);auto& actor=state.actor;
+            if(work.due) {
+                const auto& control=work.control;const auto flags=std::int64_t(control[6]);
+                if(((flags&signals::player_fire)&&!ports.can_publish(ports.host,live_fire_pin(),1)) ||
+                   ((flags&signals::player_pickup)&&!ports.can_publish(ports.host,actor_live_use_pin(),1))) { ++at;continue; }
+                const auto sensitivity=world.sensitivity>0.?world.sensitivity:1.;
+                double applied_x{},applied_y{};
+                const auto look_to=[&](double x,double y) {
+                    const WalkCommand look{WalkOperation::look,{x-applied_x,y-applied_y}};
+                    if(look.parameters[0]||look.parameters[1])world.apply(actor,look);
+                    applied_x=x;applied_y=y;
+                };
+                for(const auto& aim:work.fire_looks) {
+                    look_to(aim[0]+aim[2]/sensitivity,aim[1]+aim[3]/sensitivity);
+                    queue_fire(world,actor,identity,ports);
+                }
+                look_to(control[2]+control[4]/sensitivity,control[3]+control[5]/sensitivity);
+                if(flags&signals::player_pickup) {
+                    LiveUseIntent use{};std::ranges::copy(identity,use.identity.begin());
+                    use.eye=world.eye(actor);use.direction=world.heading(actor);
+                    if(!ports.publish(ports.host,actor_live_use_pin(),&use,sizeof(use)))throw std::runtime_error("Cannot publish admitted keyed actor use");
+                }
+                if(dt>0.)world.apply(actor,WalkCommand{WalkOperation::walk,{std::clamp(dt,1e-4,.1),control[0],control[1],double(flags&~(signals::player_pickup|signals::player_fire))}});
+                work.control={};work.fire_looks.clear();
+                work.controlled=work.due=false;work.moved=true;
+                if(world.vertical_pending())break;
             }
-            if(dt>0.)world.apply(actor,WalkCommand{WalkOperation::walk,{std::clamp(dt,1e-4,.1),control[0],control[1],double(flags&~(signals::player_pickup|signals::player_fire))}});
-            work.applied=true;
-            if(world.vertical_pending())return;
+            if(!work.moved||(work.departing&&work.controlled)) { ++at;continue; }
+            if(const auto room=crossing(state.room,actor.position,actor.height()))state.room=*room;
+            MapOrder move{MapOrder::occupant,0,state.room,0,++actor_move_tag_};
+            move.feet=actor.position-Vec{0.,actor.height(),0.};std::ranges::copy(identity,move.identity.begin());
+            if(!publish_actor_move(world,ports,move,actor,work.departing?2:1)) { ++at;continue; }
+            work.moved=false;
+            if(work.departing) {
+                replay.insert(replay.end(),work.after_leave.begin(),work.after_leave.end());
+                keyed_actors_.erase(identity);
+            } else if(work.controlled) { ++at;continue; }
+            at=keyed_pending_.erase(at);
         }
-        if(const auto room=crossing(state.room,actor.position,actor.height()))state.room=*room;
-        MapOrder move{MapOrder::occupant,0,state.room,0,++actor_move_tag_};
-        move.feet=actor.position-Vec{0.,actor.height(),0.};std::ranges::copy(work.identity,move.identity.begin());
-        if(publish_actor_move(world,ports,move,actor,work.departing?2:1)) {
-            if(work.departing)keyed_actors_.erase(work.identity);
-            keyed_pending_.reset();
-        }
+        for(const auto& edit:replay)apply(world,edit);
     }
     void service_actors(WalkWorld& world,const ToolRowPortAccess& ports) {
         if(world.vertical_pending())return;
@@ -1399,9 +1435,15 @@ private:
     std::optional<studio::machines::InventoryPickupRay> aim_pending_;
     std::vector<std::string> actor_ports_;
     std::vector<std::string> actor_observation_names_;
-    struct KeyedPending {std::string identity;PlayerControl control{};bool applied{},departing{};};
+    // A live actor's unfinished work: merged controls to apply, a move to publish, a leave.
+    struct KeyedPending {
+        PlayerControl control{};
+        std::vector<std::array<double,4>> fire_looks;
+        std::vector<Edit> after_leave;
+        bool controlled{},due{},moved{},departing{};
+    };
     std::map<std::string,ActorState> keyed_actors_;
-    std::optional<KeyedPending> keyed_pending_;
+    std::map<std::string,KeyedPending> keyed_pending_;
     std::vector<ActorState> actor_states_;
     std::optional<ActorPending> actor_pending_;
     std::size_t actor_cursor_{};

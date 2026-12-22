@@ -163,7 +163,9 @@ struct TcpByteStreamTool::Impl {
         if(peer==INVALID_SOCKET||uncertain)return;
         // Bounded nonblocking work per table visit. A full inbound queue
         // stops recv so the kernel FIFO ultimately pressures the sender.
-        for(int step=0;step<8&&!outbound.empty();step++){
+        // The bound is on bytes, not calls, so a queue of small packets moves in one visit.
+        constexpr std::size_t visit_bytes=512*1024;
+        for(std::size_t moved=0;moved<visit_bytes&&!outbound.empty();){
             auto& frame=outbound.front();
             const auto left=frame.bytes.size()-frame.sent;
             const auto n=::send(peer,reinterpret_cast<const char*>(
@@ -171,17 +173,19 @@ struct TcpByteStreamTool::Impl {
                 static_cast<int>(std::min<std::size_t>(left,65536)),0);
             if(n<0){if(!contracts::WireSocket::would_block())close_peer();break;}
             if(n==0){close_peer();break;}
+            moved+=static_cast<std::size_t>(n);
             frame.sent+=static_cast<std::size_t>(n);
             if(frame.sent==frame.bytes.size())outbound.pop_front();
         }
-        for(int step=0;step<8&&peer!=INVALID_SOCKET&&
-                         inbound.size()<capacity;step++){
+        for(std::size_t moved=0;moved<visit_bytes&&peer!=INVALID_SOCKET&&
+                         inbound.size()<capacity;){
             if(length_read<8){
                 const auto n=::recv(peer,reinterpret_cast<char*>(
                     length_bytes.data()+length_read),
                     static_cast<int>(8-length_read),0);
                 if(n<0){if(!contracts::WireSocket::would_block())close_peer();break;}
                 if(n==0){close_peer();break;}
+                moved+=static_cast<std::size_t>(n);
                 length_read+=static_cast<std::size_t>(n);
                 if(length_read<8)continue;
                 const auto size=load_length(length_bytes);
@@ -192,6 +196,7 @@ struct TcpByteStreamTool::Impl {
                 static_cast<int>(std::min<std::size_t>(body.size()-body_read,65536)),0);
             if(n<0){if(!contracts::WireSocket::would_block())close_peer();break;}
             if(n==0){close_peer();break;}
+            moved+=static_cast<std::size_t>(n);
             body_read+=static_cast<std::size_t>(n);
             if(body_read==body.size()){
                 inbound.push_back(std::move(body));
@@ -284,15 +289,19 @@ void TcpByteStreamTool::execute_stack(ToolStackContext& context){
     if(row_port_count()) {
         if(!context.row_ports)return;
         const auto& ports=*context.row_ports;
-        if(config_.send_bytes && !impl_->uncertain &&
-            (config_.broadcast_readers || (impl_->peer!=INVALID_SOCKET && impl_->outbound.size()<impl_->capacity))) {
+        // Take every waiting packet, at most a queue's worth per visit so a live producer cannot hold the row.
+        for(std::size_t taken=0;taken<impl_->capacity && config_.send_bytes && !impl_->uncertain &&
+            (config_.broadcast_readers || (impl_->peer!=INVALID_SOCKET && impl_->outbound.size()<impl_->capacity));++taken) {
             std::size_t used{};
             std::vector<std::uint8_t> bytes;
             std::uint64_t tensor{};
             if(config_.send_bytes>0) {
                 bytes.resize(std::size_t(config_.send_bytes));
-                if(!ports.consume(ports.host,0,bytes.data(),bytes.size(),&used) || used!=bytes.size()) bytes.clear();
-            } else if(ports.consume(ports.host,0,&tensor,sizeof(tensor),&used) && used==sizeof(tensor) && tensor) {
+                if(!ports.consume(ports.host,0,bytes.data(),bytes.size(),&used)) break;
+                if(used!=bytes.size()) bytes.clear();
+            } else {
+                if(!ports.consume(ports.host,0,&tensor,sizeof(tensor),&used)) break;
+                if(used!=sizeof(tensor) || !tensor) continue;
                 NodusTensorDesc desc{};
                 if(nodus_tensor_describe(tensor,&desc)==NODUS_OK && desc.dtype==NODUS_DTYPE_U8 && desc.rank==1 &&
                    desc.total_bytes && desc.total_bytes<=impl_->maximum) {
@@ -316,20 +325,18 @@ void TcpByteStreamTool::execute_stack(ToolStackContext& context){
                 }
             }
         }
-        if(config_.receive_bytes && !impl_->inbound.empty() && ports.can_publish(ports.host,1,1)) {
+        while(config_.receive_bytes && !impl_->inbound.empty() && ports.can_publish(ports.host,1,1)) {
             auto& bytes=impl_->inbound.front();
             if(config_.receive_bytes>0) {
-                if(bytes.size()!=std::size_t(config_.receive_bytes) || ports.publish(ports.host,1,bytes.data(),bytes.size()))
-                    impl_->inbound.pop_front();
+                if(bytes.size()==std::size_t(config_.receive_bytes) && !ports.publish(ports.host,1,bytes.data(),bytes.size())) break;
             } else {
                 const std::uint64_t shape=bytes.size();
                 const auto tensor=nodus_tensor_create(NODUS_DTYPE_U8,1,&shape);
-                if(tensor) {
-                    if(nodus_tensor_write(tensor,0,bytes.data(),bytes.size())==std::int64_t(bytes.size()) &&
-                       ports.publish(ports.host,1,&tensor,sizeof(tensor))) impl_->inbound.pop_front();
-                    else nodus_tensor_destroy(tensor);
-                }
+                if(!tensor) break;
+                if(nodus_tensor_write(tensor,0,bytes.data(),bytes.size())!=std::int64_t(bytes.size()) ||
+                   !ports.publish(ports.host,1,&tensor,sizeof(tensor))) { nodus_tensor_destroy(tensor); break; }
             }
+            impl_->inbound.pop_front();
         }
         impl_->poll();
         context.succeeded=true;

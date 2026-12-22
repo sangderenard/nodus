@@ -711,6 +711,40 @@ void keyed_live_actor_controls(const char* receipt_path=nullptr) {
     roster.send(events,map_control_event(control,session_a));exchange();assert(roster.outputs[camera].empty());
     assert(body.outputs[walker.bake_pin()+3].empty()); // keyed live controls never order an archive camera
     assert(state.feet[3]==moved.order.feet[0]);
+    // Everything waiting is taken in one tick: one move per actor carrying every look, and a leave keeps its place.
+    WalkActorIdentity c{};std::ranges::copy(std::string_view("web-live-C"),c.begin());
+    const auto edits_for=[&](const auto& event){
+        roster.send(events,event);roster.run(*map,&object);
+        std::vector<WalkEdit> result;
+        while(!roster.outputs[edits].empty())result.push_back(roster.take<WalkEdit>(edits));
+        assert(!result.empty());return result;
+    };
+    const auto give=[&](const std::vector<WalkEdit>& queued){for(const auto& edit:queued)body.send(WalkCollideTool::edit_pin,edit);};
+    const auto moves=[&](){
+        walk_tick();std::vector<MapActorMovement> result;
+        while(!body.outputs[walker.actor_moves_pin()].empty())result.push_back(body.take<MapActorMovement>(walker.actor_moves_pin()));
+        return result;
+    };
+    const auto turn=[](const MapActorMovement& from,const MapActorMovement& to){
+        return std::remainder(std::atan2(to.direction[2],to.direction[0])-std::atan2(from.direction[2],from.direction[0]),6.283185307179586);
+    };
+    const auto seat_c=edits_for(map_mode_event(MapPlaybackEvent::live_enter,MapLiveMode{c,-1,{},{},303}));
+    KeyedActorControl step{c,{0.,0.,10.,0.,0.,0.,0.,1.}};
+    const auto control_c=edits_for(map_control_event(step,303));
+    step.identity=b;
+    const auto control_b=edits_for(map_control_event(step,202));
+    const auto leave_c=edits_for(map_mode_event(MapPlaybackEvent::live_leave,MapLiveMode{c,-1,{},{},303,98766}));
+    give(seat_c);const auto seated=moves();assert(seated.size()==1&&seated[0].order.identity==c);
+    give(control_b);const auto b_before=moves();assert(b_before.size()==1&&b_before[0].order.identity==b);
+    give(control_c);const auto once=moves();assert(once.size()==1);
+    const double single=turn(seated[0],once[0]);assert(std::abs(single)>1e-3);
+    give(control_c);give(control_b);give(control_c);give(control_c);give(control_b);
+    const auto batch=moves();assert(batch.size()==2&&batch[0].order.identity==b&&batch[1].order.identity==c);
+    assert(std::abs(turn(b_before[0],batch[0])-2*single)<1e-9&&std::abs(turn(once[0],batch[1])-3*single)<1e-9);
+    give(control_c);give(leave_c);give(seat_c);give(control_c);
+    const auto left=moves();assert(left.size()==1&&left[0].keyed==2&&std::abs(turn(batch[1],left[0])-single)<1e-9);
+    const auto back=moves();assert(back.size()==1&&back[0].keyed==1&&std::abs(turn(seated[0],back[0])-single)<1e-9);
+    assert(moves().empty());
 }
 }
 

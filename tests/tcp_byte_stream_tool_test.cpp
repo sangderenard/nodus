@@ -5,6 +5,8 @@
 #include "house_row_test_ports.h"
 
 #include <array>
+#include <chrono>
+#include <thread>
 #undef NDEBUG
 #include <cassert>
 #include <cstdint>
@@ -107,7 +109,7 @@ int main(){
     nodus::net::TcpByteStreamConfig record_config;
     record_config.id="nodus.tcp.record.proof";
     record_config.maximum_frame_bytes=16;
-    record_config.pending_frames=2;
+    record_config.pending_frames=4;
     record_config.send_bytes=5;
     record_config.receive_bytes=4;
     MemoryOutputArchive saved;
@@ -134,6 +136,18 @@ int main(){
     assert(send_all(peer,wire.data(),wire.size()));
     for(int i=0;i<100 && record_ports.outputs[1].empty();++i)record_ports.run(record);
     assert((record_ports.take<std::array<std::uint8_t,4>>(1)==inbound));
+    // One visit moves everything that waits, both ways.
+    std::array<std::uint8_t,36> burst{};
+    for(int i=0;i<3;++i){
+        std::memcpy(burst.data()+12*i,wire.data(),wire.size());
+        record_ports.send(0,outbound);
+    }
+    assert(send_all(peer,burst.data(),burst.size()));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    record_ports.run(record);
+    assert(record_ports.inputs[0].empty()&&record_ports.outputs[1].size()==3);
+    for(int i=0;i<3;++i)assert(receive_all(peer,received.data(),received.size()));
+    record_ports.outputs[1].clear();
     nodus::contracts::WireSocket::close_socket(peer);
     record.shutdown();
     // Native peers dial the same loopback transport and use the same raw FIFO records.
