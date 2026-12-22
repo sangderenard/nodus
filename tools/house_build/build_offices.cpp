@@ -506,7 +506,7 @@ void lay_blueprint(HouseBuild& h) {
         h.power_board(desk.canvas, slide_files, always_on(),
                       {{"file_source", saved(FileSourceSettings{utf8(h.packaged("blueprint-projection.bmp"))})}});
         const auto tensor_wire = "bytes 8 slots 2 type abstract-tensor dtype 16";
-        h.cable("@" + board + ".blueprint_publish:6 > @" + display_name + ".blueprint_display:0", "bytes " + std::to_string(sizeof(studio::machines::BlueprintStatus)) + " slots 2 keep 2");
+        h.cable("@" + board + ".blueprint_publish:6 > @" + display_name + ".blueprint_display:0", "bytes " + std::to_string(sizeof(studio::machines::BlueprintStatus)) + " slots 2 keep 2 on_change 1");
         h.cable("@" + board + " display slide.3:file > @" + display_name + ".blueprint_display:1", tensor_wire);
         if (const auto raster = h.raster_board(); !raster.empty())
             h.cable("@" + display_name + ".blueprint_display:2 > @" + raster + ".phong_raster:22", kRasterContract);

@@ -916,6 +916,7 @@ static void canvas_clear_workspace(GP_CanvasContextImpl* ctx) {
     ctx->graph->module_loopback.clear();
     ctx->graph->module_port_empty.clear();
     ctx->graph->module_empty_input.clear();
+    ctx->graph->module_free_clock.clear();
     ctx->graph->module_object.clear();
     ctx->module_table_rows.clear();
     ctx->module_frame_leds.clear();
@@ -1062,6 +1063,7 @@ static int canvas_clone_module(GP_CanvasContextImpl* ctx, int module_idx) {
     }
     copy_mode(ctx->module_exec_mode, -1);
     copy_mode(ctx->module_exec_skip_count, 0);
+    if (ctx->graph) copy_mode(ctx->graph->module_free_clock, 0);
     // The clone carries each row's saved state (ITool::serialize), so a cloned table is configured as its source is:
     // parallel expansion of tables (owner, 2026-12-04) copies a working table, not a blank one.
     if (module_idx < static_cast<int>(ctx->module_plugin_instances.size()) &&
@@ -1190,6 +1192,7 @@ static void canvas_destroy_module(GP_CanvasContextImpl* ctx, int module_idx) {
     erase_at(ctx->graph->module_port_empty);
     erase_at(ctx->graph->module_empty_input);
     erase_at(ctx->module_exec_skip_count);
+    erase_at(ctx->graph->module_free_clock);
     erase_at(ctx->graph->module_object);
     erase_at(ctx->module_table_rows);
     erase_at(ctx->module_frame_leds);
@@ -6413,6 +6416,25 @@ extern "C" int gp_canvas_get_module_exec_mode(GP_CanvasContext* ctx_, int module
     if (!ctx || !out_mode || module_idx < 0 || module_idx >= static_cast<int>(ctx->modules.size())) return 0;
     *out_mode = module_idx < static_cast<int>(ctx->module_exec_mode.size())
         ? ctx->module_exec_mode[static_cast<size_t>(module_idx)] : -1;
+    return 1;
+}
+
+extern "C" int gp_canvas_set_module_free_clock(GP_CanvasContext* ctx_, int module_idx, int clock) {
+    auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!ctx || !ctx->graph || module_idx < 0 || module_idx >= static_cast<int>(ctx->modules.size()) ||
+        (clock != 0 && clock != 1 && (clock < 100 || clock > 10000000))) return 0;
+    auto& clocks = ctx->graph->module_free_clock;
+    if (module_idx >= static_cast<int>(clocks.size())) clocks.resize(static_cast<size_t>(module_idx) + 1, 0);
+    clocks[static_cast<size_t>(module_idx)] = clock;
+    return 1;
+}
+
+extern "C" int gp_canvas_get_module_free_clock(GP_CanvasContext* ctx_, int module_idx, int* out_clock) {
+    auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!ctx || !ctx->graph || !out_clock || module_idx < 0 || module_idx >= static_cast<int>(ctx->modules.size()))
+        return 0;
+    const auto& clocks = ctx->graph->module_free_clock;
+    *out_clock = module_idx < static_cast<int>(clocks.size()) ? clocks[static_cast<size_t>(module_idx)] : 0;
     return 1;
 }
 

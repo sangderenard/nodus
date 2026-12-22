@@ -160,6 +160,7 @@ public:
             int32_t module_skip = 0; // 1 = skip entire module (no tool/table work)
             int32_t exec_skip_count = 0; // number of frames to skip between executions (0 = every frame)
             ExecMode exec_mode = ExecMode::Pooled;
+            int32_t free_clock = 0;      // a Free table's clock (canvas_abi.h gp_canvas_set_module_free_clock)
             ModuleStackContract stack_contract = ModuleStackContract::Opaque;
             uint8_t stack_loopback = 0;  // 1 = the table keeps its stack from tick to tick (GraphRuntime)
             uint8_t empty_input = 0;     // scheduled tick, an empty input edge: 0 = reads zero, 1 = the table waits
@@ -371,6 +372,9 @@ private:
     void execute_module_iteration(const TickRequest& req, int mod_idx, bool channels_checked = false);
     void start_free_workers(const TickRequest& req);
     void stop_free_workers();
+public:
+    bool free_workers_running() const { return free_running_.load(std::memory_order_acquire); }
+private:
     bool free_request_matches(const TickRequest& req) const;
     bool free_tables_have_pending_ops(const TickRequest& req) const;
     void ensure_pool_workers(size_t count);
@@ -389,6 +393,16 @@ private:
     std::shared_ptr<TickRequest> free_request_;
     // A new time slice does not change a Free lane's wiring or thread ownership.
     std::atomic<double> free_dt_{0.0};
+    // Frames for the Free tables on the frame clock: how many ticks, and the sum of their dt. Written by the manager
+    // thread each tick, only while such a table runs; the tables sleep between frames.
+    std::atomic<uint64_t> free_frames_{0};
+    std::atomic<double> free_frame_time_{0.0};
+    std::vector<std::shared_ptr<std::atomic<uint64_t>>> free_frame_wakes_;
+    // Per module, the frame time a frame-clocked table has been given; negative: not on the frame clock. A worker
+    // writes its own slot, the manager reads them with the workers joined.
+    std::vector<double> free_served_;
+    // Ends the sleep of the tables on a period of their own.
+    std::shared_ptr<class FreePeriodStop> free_period_stop_;
     std::atomic<bool> free_running_{false};
 
     // Parallel module lanes persist across ticks. The manager publishes one

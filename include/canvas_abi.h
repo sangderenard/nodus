@@ -655,6 +655,12 @@ void* gp_canvas_module_object_field(GP_CanvasContext* ctx, int module_idx, const
 int gp_canvas_set_module_exec_mode(GP_CanvasContext* ctx, int module_idx, int mode);
 int gp_canvas_get_module_exec_mode(GP_CanvasContext* ctx, int module_idx, int* out_mode);
 // Number of execution opportunities skipped between runs of this table. Zero runs every time.
+// A Free table's clock. 0 (the default): it runs as its ports allow, with the last tick's dt. 1: once per frame (tick)
+// of the canvas once its ports allow, with the time of every frame since its last run, so no frame's dt is lost or
+// counted twice. 100..10000000: its own period in microseconds, with the time passed since its last run. A clocked
+// table sleeps between runs. No effect in the other modes.
+int gp_canvas_set_module_free_clock(GP_CanvasContext* ctx, int module_idx, int clock);
+int gp_canvas_get_module_free_clock(GP_CanvasContext* ctx, int module_idx, int* out_clock);
 int gp_canvas_set_module_exec_skip_count(GP_CanvasContext* ctx, int module_idx, int count);
 int gp_canvas_get_module_exec_skip_count(GP_CanvasContext* ctx, int module_idx, int* out_count);
 // A paused table does no work at all on any tick (the table's pause button: its module skip flag). Saved.
@@ -677,6 +683,8 @@ int gp_canvas_set_parallel_worker_limit(GP_CanvasContext* ctx, int limit);
 int gp_canvas_get_parallel_worker_limit(GP_CanvasContext* ctx, int* out_limit);
 int gp_canvas_wait_for_thread_manager(GP_CanvasContext* ctx);
 // Host-only scheduler boundary operations. They do not advance simulation time.
+// 1 while this canvas's Free tables have workers running between ticks.
+int gp_canvas_free_workers_running(GP_CanvasContext* ctx);
 int gp_canvas_suspend_workers(GP_CanvasContext* ctx);
 int gp_canvas_resume_workers(GP_CanvasContext* ctx);
 // Ticks submitted to the canvas's runtime and not yet completed (0: the runtime is between ticks). Never waits.

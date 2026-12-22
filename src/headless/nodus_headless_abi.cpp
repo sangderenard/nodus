@@ -22,6 +22,7 @@
 #include "canvas_mint.h"
 #include "canvas_hook.h"
 #include "canvas_timing_snapshot.h"
+#include "graph_policy.h"
 #include "canvas_row_tool.h"
 #include "nodus_graph_report.h"
 
@@ -53,6 +54,8 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -150,6 +153,22 @@ struct NodusHeadlessGraph {
         int32_t from_edge = -1, to_edge = -1;
     };
     std::vector<TreeWireEnds> tree_wire_ends;
+
+    // The last graph policy change (graph_policy.h), at the top of a tree: what each changed setting was, while the
+    // change is on trial, and the tick the trial ends.
+    struct PolicySetting {
+        enum Kind : int32_t { keep, on_change, empty, skip, clock, mode, paused, plugged };
+        Kind kind;
+        NodusHeadlessGraph* canvas;   // null: a tree wire's own setting, `a` its index
+        NodusHeadlessGraph *from, *to;   // the canvases whose tables the setting reaches
+        int32_t a, b;                 // a table and contact, or an edge or wire index
+        const void* fifo;             // the store a path setting lands in, so two names of one FIFO are one setting
+        int32_t slot, value, before;
+        uint32_t record;
+    };
+    std::vector<PolicySetting> policy_undo;
+    uint64_t policy_deadline = 0, policy_generation = 0, policy_expired = 0;
+    bool policy_trial = false;
 };
 
 namespace {
@@ -965,6 +984,7 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
     struct RowAddress { int32_t module, row; uint64_t address; };
     std::vector<RowAddress> trailer_row_addresses;                 // MODULE_ROW_ADDRESS module row address
     std::vector<std::pair<int32_t, int32_t>> trailer_empty_inputs;  // MODULE_EMPTY_INPUT module policy
+    std::vector<std::pair<int32_t, int32_t>> trailer_free_clocks;   // MODULE_FREE_CLOCK module clock
     struct EdgeDelay { GP_CanvasEdgeDesc desc; int32_t frames; };
     std::vector<EdgeDelay> trailer_delays;                         // EDGE_DELAY a_module a_contact b_module b_contact frames
     std::map<int32_t, std::string> trailer_classes;               // MODULE_CLASS / MODULE_CLASS_FIELD, per module
@@ -1058,6 +1078,13 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
                     return 0;
                 }
                 trailer_empty_inputs.emplace_back(module + base, policy);
+            } else if (tag == "MODULE_FREE_CLOCK") {
+                int32_t module = -1, clock = 0;
+                if (!(ss >> module >> clock) || module < 0) {
+                    std::fprintf(stderr, "nodus_headless_load_file: malformed record: %s\n", line.c_str());
+                    return 0;
+                }
+                trailer_free_clocks.emplace_back(module + base, clock);
             } else if (tag == "EDGE_DELAY") {
                 EdgeDelay d{};
                 if (!(ss >> d.desc.a_module >> d.desc.a_contact_idx >> d.desc.b_module >> d.desc.b_contact_idx >>
@@ -1147,6 +1174,12 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
             }
             for (uint64_t b = 0; b < bytes; ++b) data[b] = static_cast<uint8_t>(std::stoul(hex.substr(2 * b, 2), nullptr, 16));
         }
+    for (const auto& [module, clock] : trailer_free_clocks) {
+        if (!nodus_headless_set_module_free_clock(g, module, clock)) {
+            std::fprintf(stderr, "nodus_headless_load_file: cannot restore MODULE_FREE_CLOCK %d\n", module);
+            return 0;
+        }
+    }
     for (const auto& ei : trailer_empty_inputs) {
         if (!nodus_headless_set_module_empty_input(g, ei.first, ei.second)) {
             std::fprintf(stderr, "nodus_headless_load_file: cannot restore MODULE_EMPTY_INPUT %d\n", ei.first);
@@ -1361,6 +1394,9 @@ extern "C" int32_t nodus_headless_save_file(NodusHeadlessGraph* g, const char* p
         int32_t empty_input = 0;
         if (!nodus_headless_get_module_empty_input(g, module, &empty_input)) return 0;
         if (empty_input) trailer << "MODULE_EMPTY_INPUT " << module << " " << empty_input << "\n";
+        int32_t free_clock = 0;
+        if (!nodus_headless_get_module_free_clock(g, module, &free_clock)) return 0;
+        if (free_clock) trailer << "MODULE_FREE_CLOCK " << module << " " << free_clock << "\n";
         int32_t needed = 0;
         nodus_headless_get_module_class(g, module, nullptr, 0, &needed);
         if (needed > 1) {
@@ -1582,6 +1618,17 @@ extern "C" int32_t nodus_headless_set_module_empty_input(NodusHeadlessGraph* g, 
 extern "C" int32_t nodus_headless_get_module_empty_input(NodusHeadlessGraph* g, int32_t module_idx, int32_t* out_policy) {
     if (!g || !g->ctx) return 0;
     return gp_canvas_get_module_empty_input(g->ctx, module_idx, out_policy);
+}
+
+extern "C" int32_t nodus_headless_set_module_free_clock(NodusHeadlessGraph* g, int32_t module_idx, int32_t clock) {
+    return g && g->ctx ? gp_canvas_set_module_free_clock(g->ctx, module_idx, clock) : 0;
+}
+
+extern "C" int32_t nodus_headless_get_module_free_clock(NodusHeadlessGraph* g, int32_t module_idx, int32_t* out_clock) {
+    int clock = 0;
+    if (!g || !g->ctx || !out_clock || !gp_canvas_get_module_free_clock(g->ctx, module_idx, &clock)) return 0;
+    *out_clock = clock;
+    return 1;
 }
 
 extern "C" int32_t nodus_headless_set_edge_delay(NodusHeadlessGraph* g, int32_t canvas_edge_idx, int32_t frames) {
@@ -3519,6 +3566,338 @@ void report_graph_checkpoint(NodusHeadlessGraph* g, std::chrono::steady_clock::t
     }
 }
 
+// ---- graph policy (graph_policy.h): run modes and edge and port contracts as numbers, one change for the tree ----
+
+// Canvases whose Free workers were stopped for a change; they start again on the canvas's next tick.
+struct PolicySuspension {
+    std::vector<NodusHeadlessGraph*> canvases;
+    bool ok = true;
+    // A canvas's tables may be run by a Free table above it, so the workers above it stop first.
+    void hold(NodusHeadlessGraph* g) {
+        if (!g || !ok) return;
+        hold(g->parent);
+        if (!ok || !gp_canvas_free_workers_running(g->ctx)) return;
+        if (gp_canvas_suspend_workers(g->ctx)) canvases.push_back(g);
+        else ok = false;
+    }
+    ~PolicySuspension() {
+        for (auto it = canvases.rbegin(); it != canvases.rend(); ++it) gp_canvas_resume_workers((*it)->ctx);
+    }
+};
+
+// The canvases in the order a TimingSnapshot numbers them, and the fingerprint of everything an index can name.
+struct PolicyTopology {
+    std::vector<NodusHeadlessGraph*> canvases;
+    uint64_t fingerprint = 1469598103934665603ull;
+    // A joined canvas edge and its tree wire share one FIFO: the wire of each such edge.
+    std::map<std::pair<const NodusHeadlessGraph*, int32_t>, int32_t> joined;
+    void mix_words(const int32_t* words, int count) {
+        for (int k = 0; k < count; ++k) {
+            fingerprint ^= uint32_t(words[k]);
+            fingerprint *= 1099511628211ull;
+            fingerprint ^= fingerprint >> 29;
+        }
+    }
+    void walk(NodusHeadlessGraph* g, int32_t parent, int32_t module, int32_t row, PolicySuspension& held) {
+        const int32_t ordinal = int32_t(canvases.size());
+        canvases.push_back(g);
+        const int32_t modules = nodus_headless_get_module_count(g);
+        const int32_t head[] = {parent, module, row, modules, int32_t(g->edges.size())};
+        mix_words(head, 5);
+        struct Child { NodusHeadlessGraph* graph; int32_t module, row; };
+        std::vector<Child> children;
+        for (int32_t m = 0; m < modules; ++m) {
+            const int32_t rows = nodus_headless_get_module_row_count(g, m);
+            // A running Free table's live rows are not looked at. One that holds a canvas may be stepping it, so its
+            // canvas's workers stop first; one that holds none has nothing below it.
+            int32_t mode = -1;
+            if (gp_canvas_free_workers_running(g->ctx) && nodus_headless_get_module_exec_mode(g, m, &mode) && mode == 3) {
+                bool holds = false;
+                for (int32_t r = 0; r < rows && !holds; ++r) {
+                    GP_CanvasModuleRowInfo info{};
+                    char name[256] = {};
+                    holds = gp_canvas_get_declared_module_row(g->ctx, m, r, &info, name, sizeof(name)) > 0 &&
+                            TimingObservation::canvas_holder(name);
+                }
+                if (!holds) continue;
+                held.hold(g);
+                if (!held.ok) return;
+            }
+            for (int32_t r = 0; r < rows; ++r)
+                if (auto* child = nodus_headless_row_canvas(g, m, r); child && child != g) children.push_back({child, m, r});
+        }
+        for (const auto& e : g->edges) {
+            const int32_t ends[] = {e.desc.a_module, e.desc.a_contact_idx, e.desc.b_module, e.desc.b_contact_idx};
+            mix_words(ends, 4);
+        }
+        for (const auto& c : children) {
+            walk(c.graph, ordinal, c.module, c.row, held);
+            if (!held.ok) return;
+        }
+    }
+    PolicyTopology(NodusHeadlessGraph* top, PolicySuspension& held) {
+        walk(top, -1, -1, -1, held);
+        if (!held.ok) return;
+        std::unordered_map<const NodusHeadlessGraph*, int32_t> ordinal;
+        for (size_t i = 0; i < canvases.size(); ++i) ordinal.emplace(canvases[i], int32_t(i));
+        const auto of = [&](const NodusHeadlessGraph* g) { const auto at = ordinal.find(g); return at == ordinal.end() ? -1 : at->second; };
+        for (size_t i = 0; i < top->tree_wire_ends.size(); ++i) {
+            const auto& w = top->tree_wire_ends[i];
+            if (w.joined) {
+                joined.emplace(std::make_pair(w.from, w.from_edge), int32_t(i));
+                joined.emplace(std::make_pair(w.to, w.to_edge), int32_t(i));
+            }
+            const int32_t ends[] = {of(w.from), w.from_module, w.from_contact, of(w.to), w.to_module, w.to_contact, w.joined};
+            mix_words(ends, 7);
+        }
+        if (!fingerprint) fingerprint = 1;   // 0 is a request's "unchecked"
+    }
+};
+
+using PolicySetting = NodusHeadlessGraph::PolicySetting;
+
+bool set_policy(NodusHeadlessGraph* top, const PolicySetting& s, int32_t value) {
+    switch (s.kind) {
+    case PolicySetting::keep:
+        if (!s.canvas) {   // a reseated wire has a fresh FIFO: the one it has now
+            int32_t slot = -1;
+            auto* fifo = wire_fifo(top, top->tree_wire_ends[size_t(s.a)], &slot);
+            return gp_table_edge_set_keep(fifo, slot, value) != 0;
+        }
+        return gp_table_edge_set_keep(static_cast<GP_TableContext*>(const_cast<void*>(s.fifo)), s.slot, value) != 0;
+    case PolicySetting::on_change:
+        return s.canvas ? gp_table_edge_set_delta_mode(static_cast<GP_TableContext*>(const_cast<void*>(s.fifo)), s.slot, value) != 0
+                        : nodus_headless_set_wire_on_change(top, s.a, value) != 0;
+    case PolicySetting::empty: return nodus_headless_set_port_empty(s.canvas, s.a, s.b, value) != 0;
+    case PolicySetting::skip: return nodus_headless_set_module_exec_skip_count(s.canvas, s.a, value) != 0;
+    case PolicySetting::clock: return nodus_headless_set_module_free_clock(s.canvas, s.a, value) != 0;
+    case PolicySetting::mode: return nodus_headless_set_module_exec_mode(s.canvas, s.a, value) != 0;
+    case PolicySetting::paused: return nodus_headless_set_module_paused(s.canvas, s.a, value) != 0;
+    case PolicySetting::plugged: return nodus_headless_set_wire_plugged(top, s.a, value) != 0;
+    }
+    return false;
+}
+
+// What a path record names: its FIFO, its reading port, and its settings now. An unused wire slot has no settings.
+struct PolicyPath {
+    NodusCableContract now{};
+    NodusHeadlessGraph *from = nullptr, *to = nullptr;
+    int32_t to_module = -1, to_contact = -1, slot = -1, wire = -1;
+    GP_TableContext* fifo = nullptr;
+    bool joined = false;
+};
+bool policy_path(NodusHeadlessGraph* top, const PolicyTopology& t, int32_t canvas, int32_t index, PolicyPath& out) {
+    if (index < 0) return false;
+    if (canvas < 0) {
+        if (canvas != -1 || !nodus_headless_get_wire_contract(top, index, &out.now)) return false;
+        const auto& ends = top->tree_wire_ends[size_t(index)];
+        out.from = ends.from; out.to = ends.to; out.to_module = ends.to_module; out.to_contact = ends.to_contact;
+        out.fifo = wire_fifo(top, ends, &out.slot);
+        out.wire = index; out.joined = ends.joined;
+        return true;
+    }
+    if (size_t(canvas) >= t.canvases.size()) return false;
+    auto* g = t.canvases[size_t(canvas)];
+    if (size_t(index) >= g->edges.size() || !nodus_headless_get_edge_contract(g, index, &out.now)) return false;
+    const auto& edge = g->edges[size_t(index)];
+    out.from = out.to = g;
+    out.to_module = edge.desc.b_module; out.to_contact = edge.desc.b_contact_idx;
+    out.fifo = g->table; out.slot = edge.table_edge_idx;
+    // A joined canvas endpoint and its tree wire share one FIFO: both names give the same store.
+    // The reading port stays the one this edge ends at.
+    if (const auto at = t.joined.find({g, out.slot}); at != t.joined.end()) {
+        const auto& ends = top->tree_wire_ends[size_t(at->second)];
+        out.fifo = wire_fifo(top, ends, &out.slot);
+        out.from = ends.from; out.to = ends.to; out.wire = at->second; out.joined = true;
+    }
+    return true;
+}
+
+// Every setting of `settings` that differs, in order; on a failure the ones already set are put back.
+bool change_policy(NodusHeadlessGraph* top, const std::vector<PolicySetting>& settings, bool undo) {
+    for (size_t i = 0; i < settings.size(); ++i) {
+        const auto& s = undo ? settings[settings.size() - 1 - i] : settings[i];
+        if (set_policy(top, s, undo ? s.before : s.value)) continue;
+        if (undo) continue;   // put back all that can be
+        while (i-- > 0) set_policy(top, settings[i], settings[i].before);
+        return false;
+    }
+    return true;
+}
+
+// Puts back the change on trial. Canvases removed since are gone with their settings.
+bool revert_policy(NodusHeadlessGraph* top, const PolicyTopology& topology, PolicySuspension& held) {
+    auto undo = std::move(top->policy_undo);
+    top->policy_undo.clear();
+    top->policy_trial = false;
+    const std::unordered_set<const NodusHeadlessGraph*> live(topology.canvases.begin(), topology.canvases.end());
+    std::erase_if(undo, [&](const PolicySetting& s) {
+        if (s.canvas) return !live.count(s.canvas);
+        return nodus_headless_wire_plugged(top, s.a) < 0;
+    });
+    for (const auto& s : undo) {
+        if (live.count(s.from)) held.hold(s.from);
+        if (live.count(s.to)) held.hold(s.to);
+    }
+    if (!held.ok) return false;
+    change_policy(top, undo, true);
+    ++top->policy_generation;
+    return true;
+}
+
+nodus::graph_policy::Receipt run_graph_policy(NodusHeadlessGraph* top, const uint8_t* bytes, size_t length,
+                                              nodus::graph_policy::Policy* current) {
+    using namespace nodus::graph_policy;
+    const auto start = std::chrono::steady_clock::now();
+    Receipt receipt;
+    PolicySuspension held;
+    Policy policy;
+    const auto finish = [&](Status status, int64_t record = -1) {
+        receipt.status = int32_t(status);
+        receipt.record = int32_t(record);
+        receipt.generation = top->policy_generation;
+        receipt.trials_expired = top->policy_expired;
+        receipt.canvases_suspended = uint32_t(held.canvases.size());
+        receipt.trial_ticks_left = top->policy_trial && top->policy_deadline > top->tick_id
+            ? uint32_t(top->policy_deadline - top->tick_id) : 0;
+        receipt.apply_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start).count());
+        return receipt;
+    };
+    if (!decode(bytes, length, policy)) return finish(Status::malformed);
+    const PolicyTopology topology(top, held);
+    if (!held.ok) return finish(Status::failed);
+    receipt.topology = topology.fingerprint;
+    const auto command = Command(policy.head.command);
+    if (policy.head.topology != topology.fingerprint && (command != Command::current || policy.head.topology))
+        return finish(Status::stale);
+
+    if (command == Command::current) {
+        if (!current) return finish(Status::malformed);
+        *current = {};
+        current->head.topology = topology.fingerprint;
+        for (size_t c = 0; c < topology.canvases.size(); ++c) {
+            auto* g = topology.canvases[c];
+            for (int32_t m = 0, n = nodus_headless_get_module_count(g); m < n; ++m) {
+                Table t;
+                t.canvas = int32_t(c); t.module = m;
+                nodus_headless_get_module_exec_mode(g, m, &t.mode);
+                nodus_headless_get_module_exec_skip_count(g, m, &t.skip);
+                nodus_headless_get_module_paused(g, m, &t.paused);
+                nodus_headless_get_module_free_clock(g, m, &t.clock);
+                current->tables.push_back(t);
+            }
+        }
+        const auto path = [&](int32_t canvas, int32_t index) {
+            Path p;
+            p.canvas = canvas; p.index = index;
+            PolicyPath at;
+            if (policy_path(top, topology, canvas, index, at)) {
+                p.keep = at.now.fifo.top_k; p.on_change = at.now.on_change; p.empty = at.now.empty;
+                p.plugged = at.now.plugged;
+            }
+            current->paths.push_back(p);
+        };
+        for (size_t c = 0; c < topology.canvases.size(); ++c)
+            for (size_t e = 0; e < topology.canvases[c]->edges.size(); ++e) path(int32_t(c), int32_t(e));
+        for (size_t w = 0; w < top->tree_wire_ends.size(); ++w) path(-1, int32_t(w));
+        return finish(Status::done);
+    }
+    if (command == Command::confirm || command == Command::revert) {
+        if (!top->policy_trial) return finish(Status::no_trial);
+        if (command == Command::revert) return finish(revert_policy(top, topology, held) ? Status::done : Status::failed);
+        top->policy_undo.clear();
+        top->policy_trial = false;
+        return finish(Status::done);
+    }
+    // One change is judged at a time: undoing the first must not undo half of the second.
+    if (top->policy_trial) return finish(Status::trial_open);
+
+    // Every record is checked before anything is set.
+    std::vector<PolicySetting> settings;
+    settings.reserve(policy.tables.size() + policy.paths.size());
+    const auto want = [&](PolicySetting::Kind kind, NodusHeadlessGraph* canvas, NodusHeadlessGraph* from,
+                          NodusHeadlessGraph* to, int32_t a, int32_t b, const void* fifo, int32_t slot, int32_t value,
+                          int32_t before, size_t record) {
+        if (value != kLeave) settings.push_back({kind, canvas, from, to, a, b, fifo, slot, value, before, uint32_t(record)});
+    };
+    for (size_t i = 0; i < policy.tables.size(); ++i) {
+        const auto& t = policy.tables[i];
+        int32_t mode = 0, skip = 0, paused = 0, clock = 0;
+        if (!valid(t) || t.canvas < 0 || size_t(t.canvas) >= topology.canvases.size()) return finish(Status::out_of_range, i);
+        auto* g = topology.canvases[size_t(t.canvas)];
+        if (t.module < 0 || t.module >= nodus_headless_get_module_count(g) || !nodus_headless_get_module_exec_mode(g, t.module, &mode) ||
+            !nodus_headless_get_module_exec_skip_count(g, t.module, &skip) ||
+            !nodus_headless_get_module_paused(g, t.module, &paused) ||
+            !nodus_headless_get_module_free_clock(g, t.module, &clock)) return finish(Status::out_of_range, i);
+        want(PolicySetting::skip, g, g, g, t.module, 0, nullptr, 0, t.skip, skip, i);
+        want(PolicySetting::clock, g, g, g, t.module, 0, nullptr, 0, t.clock, clock, i);
+        want(PolicySetting::mode, g, g, g, t.module, 0, nullptr, 0, t.mode, mode, i);
+        want(PolicySetting::paused, g, g, g, t.module, 0, nullptr, 0, t.paused, paused, i);
+    }
+    for (size_t i = 0; i < policy.paths.size(); ++i) {
+        const auto& p = policy.paths[i];
+        const size_t record = policy.tables.size() + i;
+        if (!valid(p)) return finish(Status::out_of_range, record);
+        if (p.keep == kLeave && p.on_change == kLeave && p.empty == kLeave && p.plugged == kLeave) continue;
+        PolicyPath at;
+        if (!policy_path(top, topology, p.canvas, p.index, at) ||
+            (p.keep != kLeave && p.keep > at.now.fifo.slots) ||
+            (p.empty == nodus::kPortEmptyHold && at.now.empty != p.empty && at.now.fifo.type_id == nodus_headless_abstract_tensor_type_id()) ||
+            (p.plugged != kLeave && p.plugged != at.now.plugged && (p.canvas >= 0 || at.joined)))
+            return finish(Status::out_of_range, record);
+        // A wire's own record keeps on_change for when it is seated again; an edge's setting is its FIFO's.
+        auto* owner = at.wire >= 0 && !at.joined ? nullptr : at.from;
+        const int32_t index = at.wire >= 0 ? at.wire : p.index;
+        auto* reader = p.canvas >= 0 ? topology.canvases[size_t(p.canvas)] : at.to;
+        want(PolicySetting::keep, owner, at.from, at.to, index, 0, at.fifo, at.slot, p.keep, at.now.fifo.top_k, record);
+        want(PolicySetting::on_change, owner, at.from, at.to, index, 0, at.fifo, at.slot, p.on_change, at.now.on_change, record);
+        want(PolicySetting::empty, reader, reader, reader, at.to_module, at.to_contact, nullptr, 0, p.empty, at.now.empty, record);
+        if (p.canvas < 0 && !at.joined)
+            want(PolicySetting::plugged, nullptr, at.from, at.to, index, 0, at.fifo, at.slot, p.plugged, at.now.plugged, record);
+    }
+    // Two records asking one setting for different values: refused. The order is the one they are set in.
+    const auto key = [](const PolicySetting& s) {
+        const bool stored = s.kind == PolicySetting::keep || s.kind == PolicySetting::on_change;
+        return std::make_tuple(int32_t(s.kind), stored ? uintptr_t(s.fifo) : uintptr_t(s.canvas),
+                               stored ? s.slot : s.a, stored ? 0 : s.b);
+    };
+    std::sort(settings.begin(), settings.end(), [&](const auto& a, const auto& b) {
+        return std::make_tuple(key(a), a.record) < std::make_tuple(key(b), b.record);
+    });
+    for (size_t i = 1; i < settings.size(); ++i)
+        if (key(settings[i]) == key(settings[i - 1]) && settings[i].value != settings[i - 1].value)
+            return finish(Status::conflict, settings[i].record);
+    settings.erase(std::unique(settings.begin(), settings.end(), [&](const auto& a, const auto& b) { return key(a) == key(b); }),
+                   settings.end());
+    std::erase_if(settings, [](const PolicySetting& s) { return s.value == s.before; });
+    if (settings.empty()) return finish(Status::done);
+
+    std::unordered_set<uint32_t> records;
+    for (const auto& s : settings) {
+        records.insert(s.record);
+        held.hold(s.from);
+        held.hold(s.to);
+    }
+    if (!held.ok || !change_policy(top, settings, false)) return finish(Status::failed);
+    for (const auto r : records) ++(r < policy.tables.size() ? receipt.tables_changed : receipt.paths_changed);
+    ++top->policy_generation;
+    if (policy.head.trial_ticks) {
+        top->policy_undo = std::move(settings);
+        top->policy_deadline = top->tick_id + policy.head.trial_ticks;
+        top->policy_trial = true;
+    }
+    return finish(Status::done);
+}
+
+// The boundary after a tick: a trial nobody confirmed ends.
+void expire_policy_trial(NodusHeadlessGraph* g) {
+    if (!g->policy_trial || g->tick_id < g->policy_deadline) return;
+    PolicySuspension held;
+    const PolicyTopology topology(g, held);
+    if (held.ok && revert_policy(g, topology, held)) ++g->policy_expired;
+}
+
 int32_t run_hook_request(NodusHeadlessGraph* g, const nodus::canvas_hook::RequestHead& h, const std::string& text,
                          const uint8_t* data) {
     using nodus::canvas_hook::Op;
@@ -3594,6 +3973,8 @@ int32_t run_hook_request(NodusHeadlessGraph* g, const nodus::canvas_hook::Reques
         return -1;   // the byte-bearing, read-only result is handled by answer_hook_request
     case Op::SetPathPolicy:
         return -1;   // handled before the single-table operations
+    case Op::SetGraphPolicy:
+        return -1;   // answered with a Receipt by answer_hook_request
     }
     return -1;
 }
@@ -3625,6 +4006,18 @@ void answer_hook_request(NodusHeadlessGraph* g, const char* name, const std::vec
                     }
                 }
             }
+        } else if (h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::SetGraphPolicy)) {
+            if (!g->parent) {   // the tree's settings belong to the root's boundary
+                nodus::graph_policy::Policy current;
+                const auto receipt = run_graph_policy(g, data, size_t(h.data_bytes), &current);
+                result.value = receipt.status;
+                result.status = receipt.status == int32_t(nodus::graph_policy::Status::done) ? 1 : 0;
+                const auto settings = current.head.topology ? nodus::graph_policy::encode(std::move(current)) : std::vector<uint8_t>{};
+                payload.resize(sizeof(result) + sizeof(receipt) + settings.size());
+                std::memcpy(payload.data(), &result, sizeof(result));
+                std::memcpy(payload.data() + sizeof(result), &receipt, sizeof(receipt));
+                if (!settings.empty()) std::memcpy(payload.data() + sizeof(result) + sizeof(receipt), settings.data(), settings.size());
+            }
         } else {
             result.value = run_hook_request(g, h, text, data);
             result.status = result.value >= 0 ? 1 : 0;
@@ -3641,6 +4034,7 @@ void answer_hook_request(NodusHeadlessGraph* g, const char* name, const std::vec
 }
 
 void serve_hook_ports(NodusHeadlessGraph* g) {
+    if (g->policy_trial) expire_policy_trial(g);
     // The requests parked for tables that were Free: those tables ran this tick Sequential, so they are quiescent now.
     if (!g->hook_parked.empty()) {
         auto parked = std::move(g->hook_parked);
@@ -3683,7 +4077,8 @@ void serve_hook_ports(NodusHeadlessGraph* g) {
             int32_t mode = -1;
             if (nodus::canvas_hook::parse(bytes.data(), bytes.size(), h, text, data) &&
                 !nodus::canvas_hook::is_timing_request(h) &&
-                h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::SetPathPolicy) && h.module >= 0 &&
+                h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::SetPathPolicy) &&
+                h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::SetGraphPolicy) && h.module >= 0 &&
                 h.module < nodus_headless_get_module_count(g) && nodus_headless_get_module_exec_mode(g, h.module, &mode) &&
                 mode == 3) {
                 nodus_headless_set_module_exec_mode(g, h.module, 0);
@@ -3708,6 +4103,22 @@ int step_guard_level() {
     return level;
 }
 }  // namespace
+
+extern "C" int64_t nodus_headless_graph_policy(NodusHeadlessGraph* tree, const void* policy, int64_t bytes, void* out,
+                                              int64_t capacity) {
+    using namespace nodus::graph_policy;
+    auto* top = tree_top(tree);
+    if (!top || !policy || bytes <= 0 || !out || capacity < int64_t(sizeof(Receipt)) || nodus_current_thread_runs_tables() ||
+        top->clock_running.load(std::memory_order_acquire) || !gp_canvas_wait_for_thread_manager(top->ctx)) return 0;
+    Policy current;
+    const auto receipt = run_graph_policy(top, static_cast<const uint8_t*>(policy), size_t(bytes), &current);
+    std::memcpy(out, &receipt, sizeof(receipt));
+    if (!current.head.topology) return sizeof(receipt);
+    const auto settings = encode(std::move(current));
+    const auto size = int64_t(sizeof(receipt) + settings.size());
+    if (size <= capacity) std::memcpy(static_cast<uint8_t*>(out) + sizeof(receipt), settings.data(), settings.size());
+    return size;
+}
 
 extern "C" void nodus_headless_step_census(NodusHeadlessStepCensus* out) {
     if (!out) return;

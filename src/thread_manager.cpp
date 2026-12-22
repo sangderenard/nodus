@@ -31,6 +31,67 @@
 #include <string>
 #include <unordered_map>
 #include "console_logger.h"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
+// The stop every table on a period of its own sleeps against: one kernel wait per run, none in between.
+class FreePeriodStop {
+public:
+    using Clock = std::chrono::steady_clock;
+#ifdef _WIN32
+    FreePeriodStop() : stop_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+    ~FreePeriodStop() { if (stop_) CloseHandle(stop_); }
+    void stop() { SetEvent(stop_); }
+    // One per table: Windows' ordinary timed waits are as coarse as 15.6 ms, a high-resolution timer is not.
+    class Timer {
+    public:
+        Timer() {
+            timer_ = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002, TIMER_ALL_ACCESS);
+            if (!timer_) timer_ = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
+        }
+        ~Timer() { if (timer_) CloseHandle(timer_); }
+        Timer(const Timer&) = delete;
+        Timer& operator=(const Timer&) = delete;
+        // False once stopped.
+        bool sleep_until(FreePeriodStop& owner, Clock::time_point at) {
+            const auto left = std::chrono::duration_cast<std::chrono::nanoseconds>(at - Clock::now()).count();
+            if (left <= 0) return WaitForSingleObject(owner.stop_, 0) == WAIT_TIMEOUT;
+            LARGE_INTEGER due;
+            due.QuadPart = -std::max<long long>(1, left / 100);
+            if (!timer_ || !SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE))
+                return WaitForSingleObject(owner.stop_, DWORD(left / 1000000 + 1)) == WAIT_TIMEOUT;
+            const HANDLE both[2] = {owner.stop_, timer_};
+            return WaitForMultipleObjects(2, both, FALSE, INFINITE) == WAIT_OBJECT_0 + 1;
+        }
+    private:
+        HANDLE timer_ = nullptr;
+    };
+private:
+    HANDLE stop_ = nullptr;
+#else
+    void stop() {
+        { std::lock_guard<std::mutex> lock(mu_); stopped_ = true; }
+        cv_.notify_all();
+    }
+    struct Timer {
+        bool sleep_until(FreePeriodStop& owner, Clock::time_point at) {
+            std::unique_lock<std::mutex> lock(owner.mu_);
+            return !owner.cv_.wait_until(lock, at, [&] { return owner.stopped_; });
+        }
+    };
+private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+    bool stopped_ = false;
+#endif
+};
 
 namespace {
 // A row whose run throws has failed this tick; its reason goes to stderr once for each new reason the row gives, so a
@@ -650,7 +711,7 @@ bool ThreadManager::free_request_matches(const TickRequest& req) const {
         if (a.module_idx != b.module_idx || a.table != b.table || a.in_count != b.in_count ||
             a.out_count != b.out_count || a.sim_enabled != b.sim_enabled ||
             a.module_skip != b.module_skip || a.exec_skip_count != b.exec_skip_count ||
-            a.exec_mode != b.exec_mode || a.stack_contract != b.stack_contract || a.object != b.object) return false;
+            a.exec_mode != b.exec_mode || a.free_clock != b.free_clock || a.stack_contract != b.stack_contract || a.object != b.object) return false;
     }
     for (size_t i = 0; i < req.edges.size(); ++i) {
         const auto& a = old.edges[i];
@@ -685,7 +746,10 @@ void ThreadManager::stop_free_workers() {
         wake->fetch_add(1,std::memory_order_release);
         wake->notify_one();
     }
+    if (free_period_stop_) free_period_stop_->stop();
     for (auto& worker : free_workers_) if (worker.joinable()) worker.join();
+    free_period_stop_.reset();
+    free_frame_wakes_.clear();
     free_wakes_.clear();
     free_workers_.clear();
     free_request_.reset();
@@ -697,6 +761,16 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
         const auto& mod = req.modules[i];
         if (mod.exec_mode == ExecMode::Free && mod.table && !mod.module_skip)
             indices.push_back(static_cast<int>(i));
+    }
+    // A frame-clocked table keeps the frame time it was given across a restart of the workers; one that was not on the
+    // frame clock until now starts from this frame.
+    {
+        std::vector<double> served(req.modules.size(), -1.0);
+        for (int i : indices)
+            if (req.modules[static_cast<size_t>(i)].free_clock == 1)
+                served[static_cast<size_t>(i)] = static_cast<size_t>(i) < free_served_.size() && free_served_[static_cast<size_t>(i)] >= 0.0
+                    ? free_served_[static_cast<size_t>(i)] : free_frame_time_.load(std::memory_order_relaxed);
+        free_served_ = std::move(served);
     }
     if (indices.empty()) return;
     free_request_ = std::make_shared<TickRequest>(req);
@@ -821,7 +895,10 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
         for (const auto& i:set.row_inputs) if (i.waits || i.any) subscribed &= gp_table_watch_fifo(i.table,i.edge,false,wake);
         for (const auto& o:set.outputs) subscribed &= gp_table_watch_fifo(set.table,o.first,true,wake);
         for (const auto& o:set.row_outputs) subscribed &= gp_table_watch_fifo(o.first,o.second,true,wake);
-        free_workers_.emplace_back([this, wake, subscribed, set = std::move(set), snapshot = free_request_]() {
+        const int32_t clock = req.modules[static_cast<size_t>(set.module)].free_clock;
+        if (clock == 1) free_frame_wakes_.push_back(wake);
+        if (clock > 1 && !free_period_stop_) free_period_stop_ = std::make_shared<FreePeriodStop>();
+        free_workers_.emplace_back([this, wake, subscribed, clock, period_stop = free_period_stop_, set = std::move(set), snapshot = free_request_]() {
             tl_table_worker = true;
             TickRequest local = *snapshot;
             // A Free table runs when every input it waits on holds what it takes, at least one of its any inputs
@@ -855,6 +932,45 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
                 }
                 return !any_ports || any_holds;
             };
+            if (clock == 1) {
+                // Once per frame, with the time of every frame since its last run. It sleeps on its wake counter, which
+                // a frame, a port it waits on, or a stop changes.
+                double& served = free_served_[static_cast<size_t>(set.module)];
+                uint64_t frame = 0;
+                while (free_running_.load(std::memory_order_acquire)) {
+                    const auto observed = wake->load(std::memory_order_acquire);
+                    const auto frames = free_frames_.load(std::memory_order_acquire);
+                    const double time = free_frame_time_.load(std::memory_order_acquire);
+                    if (frames != frame && time > served && channels_ready()) {
+                        frame = frames;
+                        local.dt = time - served;
+                        served = time;
+                        ++local.tick_id;
+                        execute_module_iteration(local, set.module, true);
+                        continue;
+                    }
+                    wake->wait(observed, std::memory_order_acquire);
+                }
+                return;
+            }
+            if (clock > 1) {
+                const auto period = std::chrono::microseconds(clock);
+                FreePeriodStop::Timer timer;
+                auto last = FreePeriodStop::Clock::now();
+                auto next = last + period;
+                while (timer.sleep_until(*period_stop, next)) {
+                    if (channels_ready()) {
+                        const auto now = FreePeriodStop::Clock::now();
+                        local.dt = std::chrono::duration<double>(now - last).count();
+                        last = now;
+                        ++local.tick_id;
+                        execute_module_iteration(local, set.module, true);
+                    }
+                    // Late, it goes on from now: the time passed is in the next dt, not in extra runs.
+                    next = std::max(next + period, FreePeriodStop::Clock::now());
+                }
+                return;
+            }
             uint32_t batch_size = 1;
             for (;;) {
                 // Snapshot before testing readiness. A racing transfer or stop
@@ -901,6 +1017,12 @@ void ThreadManager::run_loop() {
 
         const bool preserve_free = free_request_matches(req) && !free_tables_have_pending_ops(req);
         if (!preserve_free) stop_free_workers();
+        free_frame_time_.store(free_frame_time_.load(std::memory_order_relaxed) + req.dt, std::memory_order_release);
+        free_frames_.fetch_add(1, std::memory_order_release);
+        for (const auto& wake : free_frame_wakes_) {
+            wake->fetch_add(1, std::memory_order_release);
+            wake->notify_one();
+        }
         // The house clock measures elapsed time each tick. Recreating Free workers on
         // that change destroys thread-owned resources, including the raster's window.
         free_dt_.store(req.dt, std::memory_order_release);

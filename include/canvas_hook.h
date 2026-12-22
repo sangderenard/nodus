@@ -50,6 +50,9 @@ enum class Op : uint32_t {
     // input empty setting, source execution mode, target execution mode.
     // Wire indices refer to the root's wire table. No binary data.
     SetPathPolicy = 11,
+    // Root hook. data = a graph_policy.h record: run modes and edge and port contracts by index, one change for
+    // the whole graph, with a trial that undoes itself. The result carries a Receipt.
+    SetGraphPolicy = 12,
 };
 // In table requests, module -1 is the table whose edge carried the request to the hook port: a row asks about its own
 // table without knowing its index. A TimingSnapshot request is independent of this field.

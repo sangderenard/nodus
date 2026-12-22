@@ -85,6 +85,7 @@ public:
     std::vector<int> module_skip;
     std::vector<int> module_exec_skip_count;
     std::vector<int> module_exec_mode;
+    std::vector<int> module_free_clock;   // when a Free table runs: 0 as its ports allow, 1 each frame, else a period in us
     // Explicit row-stack/FIFO transfer policy. FIFO type metadata never
     // selects this policy implicitly.
     std::vector<ModuleStackContract> module_stack_contract;

@@ -34,7 +34,7 @@ public:
         s_ = std::move(next);
         drawings_loaded_ = false;
         drawings_.clear();
-        drawn_ = false;
+        changed_ = have_status_;
         return true;
     }
     void initialize(const ToolInitContext&) override {}
@@ -53,10 +53,9 @@ public:
         if (!context.row_ports) return;
         const auto& port = *context.row_ports;
         std::size_t bytes{};
-        bool changed = false;
         for (BlueprintStatus status{}; port.consume(port.host,0,&status,sizeof(status),&bytes);) {
             if (bytes != sizeof(status)) continue;
-            if (!have_status_ || status.channel != status_.channel || status.reference != status_.reference) changed = true;
+            if (!have_status_ || status.channel != status_.channel || status.reference != status_.reference) changed_ = true;
             status_ = status;
             have_status_ = true;
         }
@@ -74,13 +73,15 @@ public:
             if (!file.empty() && pixel_bmp(file,slide_,w,h)) {
                 slide_w_ = w;
                 slide_h_ = h;
-                changed = true;
+                if (have_status_ && status_.channel == 0) changed_ = true;   // a reference card does not show the slide
             }
         }
-        if ((changed || !drawn_) && have_status_ && draw()) drawn_ = true;
+        // One texture per change of the data, and none before the data of the shown channel is here.
+        if (changed_ && ready() && draw()) changed_ = false;
         if (pending_ && port.can_publish(port.host,2,1) && port.publish(port.host,2,&pending_,sizeof(pending_))) pending_ = 0;
     }
 private:
+    bool ready() const { return have_status_ && (status_.channel == 0 ? !slide_.empty() : !s_.cards.empty()); }
     // The reference library's drawings, read once: the first run is the row's load event.
     void load_drawings() {
         drawings_loaded_ = true;
@@ -98,10 +99,8 @@ private:
         PixelCanvas canvas(s_.width,s_.height);
         const float k = float(s_.width)/3840.f;
         if (status_.channel == 0) {
-            if (slide_.empty()) return false;   // no slide has arrived: nothing to show yet
             canvas.picture(slide_.data(),slide_w_,slide_h_,0.f,0.f,float(s_.width),float(s_.height));
         } else {
-            if (s_.cards.empty()) return false;
             const auto index = std::size_t(std::max<std::int64_t>(0,status_.reference)) % s_.cards.size();
             const auto& card = s_.cards[index];
             constexpr PixelColor paper{225,237,232,255}, ink{25,44,56,255}, white{239,249,246,255};
@@ -165,7 +164,7 @@ private:
     int slide_w_{}, slide_h_{};
     std::map<std::string,Drawing> drawings_;
     std::uint64_t pending_{};
-    bool have_status_{}, drawn_{}, drawings_loaded_{};
+    bool have_status_{}, changed_{}, drawings_loaded_{};
 };
 } // namespace
 ITool* make_blueprint_display() { return new BlueprintDisplay; }

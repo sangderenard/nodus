@@ -352,6 +352,10 @@ NODUS_HEADLESS_API int32_t nodus_headless_get_module_exec_mode(
 // The rest of the canvas's own table and runtime settings (canvas_abi.h), the same calls the full canvas has. A canvas
 // with a GUI also has drawing, mouse, overlay and window calls; those are the Nodus GUI's and have no headless form.
 // Ticks skipped between runs of the table: the scheduler runs it once every count + 1 ticks (0 = every tick). Saved.
+// A Free table's clock: 0 as its ports allow, 1 once per frame with every frame's dt, 100..10000000 its own period in
+// microseconds (canvas_abi.h). Saved with the canvas (MODULE_FREE_CLOCK).
+NODUS_HEADLESS_API int32_t nodus_headless_set_module_free_clock(NodusHeadlessGraph* g, int32_t module_idx, int32_t clock);
+NODUS_HEADLESS_API int32_t nodus_headless_get_module_free_clock(NodusHeadlessGraph* g, int32_t module_idx, int32_t* out_clock);
 NODUS_HEADLESS_API int32_t nodus_headless_set_module_exec_skip_count(NodusHeadlessGraph* g, int32_t module_idx,
                                                                      int32_t count);
 NODUS_HEADLESS_API int32_t nodus_headless_get_module_exec_skip_count(NodusHeadlessGraph* g, int32_t module_idx,
@@ -700,6 +704,13 @@ typedef struct NodusPathSegmentPolicy {
 // policy for the same segments to switch modes. Conflicting requests and
 // invalid segments are refused before any changes. Tensor wheels require
 // the usual Returns row at their receiving table.
+// The whole tree's run modes and edge and port contracts as one numeric record (graph_policy.h): read, set, put on
+// trial, confirm or undo. The same record a SetGraphPolicy hook request carries, for a host between ticks. The answer is
+// a Receipt, and for `current` the policy record after it. Returns the answer's bytes, 0 when it cannot run here (from a
+// row, or while the graph's own clock runs). `out` must hold a Receipt; a larger answer than `capacity` is not written
+// past it: call again with the returned size.
+NODUS_HEADLESS_API int64_t nodus_headless_graph_policy(NodusHeadlessGraph* tree, const void* policy, int64_t bytes,
+                                                       void* out, int64_t capacity);
 NODUS_HEADLESS_API int32_t nodus_headless_apply_path_policy(
     NodusHeadlessGraph* tree, const NodusPathSegmentPolicy* segments, int32_t count);
 // A contract as text, every setting named: "bytes 8 slots 4 keep 0 type 3 layout 2 dtype 16 backend cpu delay 0

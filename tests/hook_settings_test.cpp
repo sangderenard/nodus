@@ -5,10 +5,12 @@
 //   requests (canvas IN) -> asker: Input | Output -> hooks (canvas HOOK)
 //   data (canvas IN)     -> target: Input | Output
 #include "canvas_hook.h"
+#include "graph_policy.h"
 #include "nodus_headless_abi.h"
 #include "port_empty.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -39,6 +41,113 @@ void ask(NodusHeadlessGraph* g, nodus::canvas_hook::Op op, int32_t module, int32
     CHECK(t && nodus_tensor_write(t, 0, req.data(), req.size()) == static_cast<int64_t>(req.size()));
     CHECK(nodus_headless_canvas_port_publish(g, "requests", &t, sizeof(t)));
     for (int k = 0; k < 3; ++k) nodus_headless_step(g, 1.0 / 60.0);
+}
+namespace gp = nodus::graph_policy;
+struct Answer { gp::Receipt receipt; gp::Policy policy; };
+Answer call(NodusHeadlessGraph* g, const gp::Policy& p) {
+    const auto bytes = gp::encode(p);
+    std::vector<uint8_t> out(sizeof(gp::Receipt));
+    int64_t n = nodus_headless_graph_policy(g, bytes.data(), int64_t(bytes.size()), out.data(), int64_t(out.size()));
+    CHECK(n >= int64_t(sizeof(gp::Receipt)));
+    if (n > int64_t(out.size())) {
+        out.resize(size_t(n));
+        CHECK(nodus_headless_graph_policy(g, bytes.data(), int64_t(bytes.size()), out.data(), n) == n);
+    }
+    Answer a;
+    std::memcpy(&a.receipt, out.data(), sizeof(a.receipt));
+    if (out.size() > sizeof(a.receipt)) CHECK(gp::decode(out.data() + sizeof(a.receipt), out.size() - sizeof(a.receipt), a.policy));
+    return a;
+}
+gp::Policy make(gp::Command c, uint64_t topology, uint32_t trial = 0) {
+    gp::Policy p;
+    p.head.command = uint32_t(c); p.head.topology = topology; p.head.trial_ticks = trial;
+    return p;
+}
+int32_t is(const gp::Receipt& r) { return r.status; }
+constexpr int32_t done = 1, stale = -1, range = -2, conflict = -3, open_trial = -4, none = -5;
+
+void graph_policy(NodusHeadlessGraph* g, int target, int edge) {
+    const auto seen = call(g, make(gp::Command::current, 0));
+    CHECK(is(seen.receipt) == done && seen.receipt.topology);
+    const uint64_t topology = seen.receipt.topology;
+    size_t t = SIZE_MAX, e = SIZE_MAX;
+    for (size_t i = 0; i < seen.policy.tables.size(); ++i)
+        if (seen.policy.tables[i].canvas == 0 && seen.policy.tables[i].module == target) t = i;
+    for (size_t i = 0; i < seen.policy.paths.size(); ++i)
+        if (seen.policy.paths[i].canvas == 0 && seen.policy.paths[i].index == edge) e = i;
+    CHECK(t != SIZE_MAX && e != SIZE_MAX);
+    if (t == SIZE_MAX || e == SIZE_MAX) return;
+    const auto was_t = seen.policy.tables[t];
+    const auto was_e = seen.policy.paths[e];
+    const auto now = [&] { return call(g, make(gp::Command::current, topology)).policy; };
+    const auto same = [&](const gp::Policy& p) {
+        return !std::memcmp(p.tables.data(), seen.policy.tables.data(), p.tables.size() * sizeof(gp::Table)) &&
+               !std::memcmp(p.paths.data(), seen.policy.paths.data(), p.paths.size() * sizeof(gp::Path));
+    };
+
+    // What it answers can be sent back whole: nothing changes and no worker is stopped.
+    auto p = seen.policy;
+    p.head = make(gp::Command::apply, topology).head;
+    auto r = call(g, p).receipt;
+    CHECK(is(r) == done && !r.tables_changed && !r.paths_changed && !r.canvases_suspended);
+
+    // One bad record after good ones: nothing is set, and the answer names it.
+    p = make(gp::Command::apply, topology);
+    p.tables.push_back({0, target, 1, 4, 1, 1});
+    p.paths.push_back({0, edge, 1000000, gp::kLeave, gp::kLeave, gp::kLeave});
+    r = call(g, p).receipt;
+    CHECK(is(r) == range && r.record == 1 && same(now()));
+    p.paths.clear(); p.tables[0].mode = 7;
+    CHECK(is(call(g, p).receipt) == range && same(now()));
+    p.tables[0].mode = 1; p.tables.push_back({0, target, 2});
+    CHECK(is(call(g, p).receipt) == conflict && same(now()));
+    p.head.topology ^= 1;
+    r = call(g, p).receipt;
+    CHECK(is(r) == stale && r.topology == topology && same(now()));
+
+    // A change on trial, not confirmed: undone at its tick, every setting as it was.
+    p = make(gp::Command::apply, topology, 4);
+    p.tables.push_back({0, target, was_t.mode == 1 ? 0 : 1, 3, 1, 16667});
+    p.paths.push_back({0, edge, was_e.keep == 2 ? 3 : 2, was_e.on_change ? 0 : 1, 2, gp::kLeave});
+    r = call(g, p).receipt;
+    CHECK(is(r) == done && r.tables_changed == 1 && r.paths_changed == 1 && r.trial_ticks_left == 4 && !same(now()));
+    CHECK(is(call(g, p).receipt) == open_trial);
+    for (int k = 0; k < 3; ++k) nodus_headless_step(g, 1.0 / 60.0);
+    CHECK(!same(now()));
+    nodus_headless_step(g, 1.0 / 60.0);
+    CHECK(same(now()) && call(g, make(gp::Command::current, 0)).receipt.trials_expired == 1);
+    CHECK(is(call(g, make(gp::Command::confirm, topology)).receipt) == none);
+    // Undone when asked, and kept when confirmed.
+    CHECK(is(call(g, p).receipt) == done && is(call(g, make(gp::Command::revert, topology)).receipt) == done && same(now()));
+    CHECK(is(call(g, p).receipt) == done && is(call(g, make(gp::Command::confirm, topology)).receipt) == done);
+    for (int k = 0; k < 8; ++k) nodus_headless_step(g, 1.0 / 60.0);
+    CHECK(!same(now()));
+    p = seen.policy;
+    p.head = make(gp::Command::apply, topology).head;
+    CHECK(is(call(g, p).receipt) == done && same(now()));
+
+    // Through the hook port, from a table, while the target's worker is Free: the workers stop for the change.
+    CHECK(nodus_headless_set_module_exec_mode(g, target, 3));
+    for (int k = 0; k < 2; ++k) nodus_headless_step(g, 1.0 / 60.0);
+    p = make(gp::Command::apply, topology);
+    p.tables.push_back({0, target, 0, 0, 0, 0});
+    const auto data = gp::encode(p);
+    ask(g, nodus::canvas_hook::Op::SetGraphPolicy, -1, -1, -1, data.data(), data.size());
+    CHECK(now().tables[t].mode == 0);
+
+    // Cost of a switch back and forth, and of the whole graph sent unchanged.
+    uint64_t change = 0, echo = 0;
+    for (int k = 0; k < 200; ++k) {
+        p.tables[0].mode = k & 1 ? 0 : 1;
+        change += call(g, p).receipt.apply_ns;
+        auto all = now();
+        all.head = make(gp::Command::apply, topology).head;
+        echo += call(g, all).receipt.apply_ns;
+    }
+    std::printf("policy: one change %.1f us, whole graph unchanged %.1f us\n", change / 200e3, echo / 200e3);
+    // A table added is a new numbering.
+    table(g, "later");
+    CHECK(is(call(g, p).receipt) == stale);
 }
 }  // namespace
 
@@ -109,6 +218,7 @@ int main() {
     CHECK(nodus_headless_get_port_empty(g, target, 0, &setting, report) && setting == 4);
     CHECK(nodus_headless_get_module_exec_mode(g, target, &mode) && mode == 3);
 
+    graph_policy(g, target, c);
     nodus_headless_destroy(g);
     std::printf("%d failures\n", failures);
     return failures ? 1 : 0;

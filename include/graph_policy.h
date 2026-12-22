@@ -1,0 +1,132 @@
+#pragma once
+// A graph's run modes and its edge and port contracts as numbers, applied to the running graph as one change.
+//
+// The root canvas's hook port takes a SetGraphPolicy request (canvas_hook.h) whose data is this record, at the quiescent
+// boundary after a tick. Tables and paths carry the indices a TimingSnapshot reports, so a consumer that reads timings
+// and settings and writes settings uses one numbering for both. Every field is a fixed-width integer in a declared
+// range, and `current` answers with the whole graph in one canonical order: the observation and the action have the same
+// shape.
+//
+//   current   answer every table's and path's settings; nothing changes
+//   apply     check every record, then change what differs. A record that cannot be applied leaves the graph as it was.
+//             trial_ticks > 0 puts the change on trial: without a `confirm` within that many ticks of the graph it is
+//             undone, so a change that cuts off or starves its own author does not last
+//   confirm   keep the change on trial
+//   revert    undo the change on trial now
+//
+// `topology` is the fingerprint of the numbering. A request made against another graph, or against this one before a
+// table or edge was added, is refused as stale and the answer carries the present fingerprint. 0 skips that check only
+// for `current`.
+#include "canvas_hook.h"
+
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+namespace nodus::graph_policy {
+
+inline constexpr uint32_t kMagic = 0x3150474Eu;          // "NGP1"
+inline constexpr uint32_t kReceiptMagic = 0x3152474Eu;   // "NGR1"
+inline constexpr uint32_t kVersion = 1;
+inline constexpr int32_t kLeave = -2;                    // this setting stays as it is
+
+enum class Command : uint32_t { current = 0, apply = 1, confirm = 2, revert = 3 };
+
+struct Head {
+    uint32_t magic = kMagic, version = kVersion, command = 0, trial_ticks = 0;
+    uint64_t topology = 0;
+    uint32_t tables = 0, paths = 0;
+};
+static_assert(sizeof(Head) == 32);
+
+struct Table {
+    int32_t canvas = -1, module = -1;
+    int32_t mode = kLeave;        // -1 inherited, 0 sequential, 1 pooled, 2 slip, 3 free
+    int32_t skip = kLeave;        // ticks skipped between runs, 0 every tick
+    int32_t paused = kLeave;      // 0 or 1
+    int32_t clock = kLeave;       // when a Free table runs: 0 as its ports allow, 1 each frame, else its period in us
+};
+static_assert(sizeof(Table) == 24);
+
+struct Path {
+    int32_t canvas = -1;          // the canvas an edge is on; -1 a tree wire
+    int32_t index = -1;           // the edge's index on its canvas, or the wire's
+    int32_t keep = kLeave;        // 0 lossless with backpressure, k > 0 the newest k
+    int32_t on_change = kLeave;   // 1: the path advances only on a packet that differs from the last
+    int32_t empty = kLeave;       // its reading port when it holds nothing (port_empty.h, 0..5)
+    int32_t plugged = kLeave;     // a direct wire: 1 seated, 0 pulled
+};
+static_assert(sizeof(Path) == 24);
+
+struct Policy {
+    Head head;
+    std::vector<Table> tables;
+    std::vector<Path> paths;
+};
+
+enum class Status : int32_t {
+    done = 1, malformed = 0, stale = -1, out_of_range = -2, conflict = -3, trial_open = -4, no_trial = -5, failed = -6
+};
+
+struct Receipt {
+    uint32_t magic = kReceiptMagic, version = kVersion;
+    int32_t status = 0;
+    int32_t record = -1;          // the refused record: a table, or tables + a path
+    uint64_t topology = 0;
+    uint64_t generation = 0;      // changes made to this graph since it was loaded, undone ones included
+    uint32_t tables_changed = 0, paths_changed = 0;
+    uint32_t canvases_suspended = 0, trial_ticks_left = 0;
+    uint64_t apply_ns = 0;        // time held at the boundary
+    uint64_t trials_expired = 0;
+};
+static_assert(sizeof(Receipt) == 64);
+
+inline constexpr bool in(int32_t v, int32_t lo, int32_t hi) { return v == kLeave || (v >= lo && v <= hi); }
+inline bool valid(const Table& t) {
+    return in(t.mode, -1, 3) && in(t.skip, 0, 1000000) && in(t.paused, 0, 1) &&
+           (in(t.clock, 0, 1) || (t.clock >= 100 && t.clock <= 10000000));
+}
+inline bool valid(const Path& p) {
+    return in(p.keep, 0, INT32_MAX) && in(p.on_change, 0, 1) && in(p.empty, 0, 5) && in(p.plugged, 0, 1);
+}
+
+inline std::vector<uint8_t> encode(Policy p) {
+    p.head.tables = uint32_t(p.tables.size());
+    p.head.paths = uint32_t(p.paths.size());
+    const size_t t = p.tables.size() * sizeof(Table), e = p.paths.size() * sizeof(Path);
+    std::vector<uint8_t> out(sizeof(Head) + t + e);
+    std::memcpy(out.data(), &p.head, sizeof(Head));
+    if (t) std::memcpy(out.data() + sizeof(Head), p.tables.data(), t);
+    if (e) std::memcpy(out.data() + sizeof(Head) + t, p.paths.data(), e);
+    return out;
+}
+inline bool decode(const uint8_t* bytes, size_t length, Policy& out) {
+    Policy p;
+    if (!bytes || length < sizeof(Head)) return false;
+    std::memcpy(&p.head, bytes, sizeof(Head));
+    const uint64_t t = uint64_t(p.head.tables) * sizeof(Table), e = uint64_t(p.head.paths) * sizeof(Path);
+    if (p.head.magic != kMagic || p.head.version != kVersion || p.head.command > uint32_t(Command::revert) ||
+        length != sizeof(Head) + t + e) return false;
+    p.tables.resize(p.head.tables);
+    p.paths.resize(p.head.paths);
+    if (t) std::memcpy(p.tables.data(), bytes + sizeof(Head), size_t(t));
+    if (e) std::memcpy(p.paths.data(), bytes + sizeof(Head) + t, size_t(e));
+    out = std::move(p);
+    return true;
+}
+inline std::vector<uint8_t> request(uint64_t tag, const Policy& policy) {
+    const auto data = encode(policy);
+    return canvas_hook::request(canvas_hook::Op::SetGraphPolicy, tag, -1, -1, -1, -1, "", data.data(), data.size());
+}
+// An answer: the hook's Result, the Receipt, and for `current` the policy record after it.
+inline bool decode_answer(const uint8_t* bytes, size_t length, canvas_hook::Result& result, Receipt& receipt, Policy* policy) {
+    constexpr size_t head = sizeof(canvas_hook::Result) + sizeof(Receipt);
+    if (!bytes || length < head) return false;
+    std::memcpy(&result, bytes, sizeof(result));
+    std::memcpy(&receipt, bytes + sizeof(result), sizeof(receipt));
+    if (result.magic != canvas_hook::kResultMagic || result.op != uint32_t(canvas_hook::Op::SetGraphPolicy) ||
+        receipt.magic != kReceiptMagic || receipt.version != kVersion) return false;
+    return length == head || (policy && decode(bytes + head, length - head, *policy));
+}
+
+} // namespace nodus::graph_policy
