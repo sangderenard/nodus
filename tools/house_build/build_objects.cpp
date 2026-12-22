@@ -1282,9 +1282,40 @@ void restore_raster_job_rows(HouseBuild& h) {
     }
 }
 
+void cable_avatar_learning(HouseBuild& h) {
+    auto declarations = h.lines_of("map_avatar_learning");
+    if (declarations.empty()) return;
+    auto walkers = h.lines_of("map_walk_board"), maps = h.lines_of("map_machine");
+    if (walkers.size() != 1 || maps.size() != 1)
+        throw std::runtime_error("Avatar learning needs the native walker and map");
+    std::string walker, map, map_board, map_chip;
+    walkers.front() >> std::quoted(walker);
+    maps.front() >> std::quoted(map) >> std::quoted(map_board) >> std::quoted(map_chip);
+    const auto walk = "@" + walker + ".walk_collide:";
+    for (auto& declaration : declarations) {
+        std::string identity, owner, product;
+        declaration >> std::quoted(identity) >> std::quoted(owner) >> std::quoted(product);
+        if (!declaration || identity.empty() || owner.empty() || product.empty())
+            throw std::runtime_error("Invalid avatar learning carrier");
+        const auto control = "@" + owner + "/game controls.avatar_policy:";
+        const auto register_port = "@" + map + "/" + map_chip + ".house_map:" + identity;
+        h.cable(register_port + " map observation > " + control + "map observation",
+                "bytes 8 slots 4 type abstract-tensor dtype 2 empty skip");
+        h.cable(register_port + " hit feedback > " + control + "avatar hit feedback",
+                "bytes " + std::to_string(sizeof(studio::machines::AvatarHitFeedback)) + " slots 8 empty skip");
+        h.cable(walk + identity + " observation > " + control + "walker observation",
+                "bytes " + std::to_string(sizeof(studio::ActorWalkObservation)) + " slots 2 empty skip");
+        h.cable(control + "actor order > " + walk + identity + " order",
+                "bytes " + std::to_string(sizeof(studio::WalkOrder)) + " slots 1 empty skip");
+        h.cable(walk + identity + " receipt > " + control + "actor receipt",
+                "bytes " + std::to_string(sizeof(studio::WalkReceipt)) + " slots 1 empty skip");
+    }
+}
+
 void build_objects(HouseBuild& h) {
     restore_raster_job_rows(h);
     lay_house_map(h);
+    cable_avatar_learning(h);
     lay_objects(h);
     lay_inventory(h);
     lay_control_desk(h);

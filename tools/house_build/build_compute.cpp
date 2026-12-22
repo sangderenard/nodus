@@ -2282,9 +2282,6 @@ void lay_avatar_learning(HouseBuild& h,Kinds& kinds) {
     }
     auto walkers=h.lines_of("map_walk_board"),maps=h.lines_of("map_machine");
     if(walkers.size()!=1||maps.size()!=1)throw std::runtime_error("Avatar learning needs the native walker and map");
-    const auto walker=q(walkers.front()),map=q(maps.front());
-    const auto map_board=q(maps.front()),map_chip=q(maps.front());
-    (void)map_board;
     for(auto& declaration:declarations) {
         const auto identity=q(declaration),owner=q(declaration),product=q(declaration);
         if(!declaration||identity.empty()||owner.empty()||product.empty())throw std::runtime_error("Invalid avatar learning carrier");
@@ -2346,18 +2343,6 @@ void lay_avatar_learning(HouseBuild& h,Kinds& kinds) {
             edge(canvas,adapter,pin(first,7),reward_table,pin(reward_first,0),bytes_fifo(sizeof(AvatarRewardRequest),1));
             edge(canvas,reward_table,pin(reward_first+int(reward.work.size())-1,0),adapter,pin(first,8),bytes_fifo(sizeof(AvatarRewardResponse),1));
         }
-        const auto control="@"+policy+".avatar_policy:";
-        const auto walk="@"+walker+".walk_collide:";
-        h.cable("@"+map+"/"+map_chip+".house_map:"+identity+" map observation > "+control+"map observation",
-                "bytes 8 slots 4 type abstract-tensor dtype 2 empty skip");
-        h.cable("@"+map+"/"+map_chip+".house_map:"+identity+" hit feedback > "+control+"avatar hit feedback",
-                "bytes "+std::to_string(sizeof(AvatarHitFeedback))+" slots 8 empty skip");
-        h.cable(walk+identity+" observation > "+control+"walker observation",
-                "bytes "+std::to_string(sizeof(studio::ActorWalkObservation))+" slots 2 empty skip");
-        h.cable(control+"actor order > "+walk+identity+" order",
-                "bytes "+std::to_string(sizeof(studio::WalkOrder))+" slots 1 empty skip");
-        h.cable(walk+identity+" receipt > "+control+"actor receipt",
-                "bytes "+std::to_string(sizeof(studio::WalkReceipt))+" slots 1 empty skip");
     }
 }
 
