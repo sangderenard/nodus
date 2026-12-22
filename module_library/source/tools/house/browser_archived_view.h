@@ -15,7 +15,7 @@ public:
     std::optional<BrowserPreviewBootstrap> prepare(const std::filesystem::path& archive,const PlaybackPresented& presented,
         std::uint64_t base,std::uint64_t result_address,const BrowserPhongPreviewOrder* resident,
         std::span<const BrowserPreviewRange> resident_ranges,std::uint64_t width=640,std::uint64_t height=360,
-        const std::filesystem::path& installed_package={}) {
+        const std::filesystem::path& installed_package={},std::span<const std::uint32_t> resident_selection={}) {
         failure_="trusted camera and geometry";
         const ArchiveNodeReference node{presented.take_ticket,presented.frame_ordinal};
         const auto source=archived_node(archive,node);
@@ -85,12 +85,14 @@ public:
             const auto hidden=studio_view_occluded(posed,occluders_,camera,visible,[](auto b){return StudioViewVector{b[0],b[1],b[2]};},lens,covered_depth);
             for(const auto index:hidden)visible[index]=0.;
         }
-        struct Selected {std::uint32_t vertices{};std::vector<Instance> instances;};
+        struct Glass {Instance instance;double depth{};std::size_t source{};};
+        struct Selected {std::uint32_t vertices{};std::vector<Instance> instances;std::vector<std::uint32_t> origins;std::vector<Glass> glass;};
         failure_="selected geometry";
         std::map<std::uint32_t,Selected> selected;
         std::uint32_t max_pose{};
         for(std::size_t i=0;i<placements_.size();++i) {
             const auto& placed=placements_[i];const auto& pose=poses->at(placed.instance.pose);
+            if(avatar_poses_.contains(placed.instance.pose))continue;
             // The live raster suppresses inventory and unlit glyphs with a
             // collapsed native pose. Their exact archived pose is the same.
             bool collapsed=true;for(int column=0;column<3;++column)for(int row=0;row<3;++row)collapsed&=pose[column*4+row]==0.f;
@@ -103,7 +105,13 @@ public:
             auto& group=selected[placed.first];if(group.vertices && group.vertices!=vertices)return {};
             group.vertices=vertices;auto instance=placed.instance;
             if(const auto changed=material_by_instance.find(std::uint32_t(i));changed!=material_by_instance.end())instance.material=changed->second;
-            group.instances.push_back(instance);max_pose=std::max(max_pose,std::uint32_t(instance.pose));
+            if(placed.opaque){group.instances.push_back(instance);group.origins.push_back(std::uint32_t(i));}
+            else {
+                const auto center=studio_view_transformed(pose,studio_view_transformed(instance.transform,placed.center,1.),1.);
+                StudioViewVector delta{center[0]-source->eye[0],center[1]-source->eye[1],center[2]-source->eye[2]};
+                group.glass.push_back({instance,studio_view_dot(delta,presented.direction),i});
+            }
+            max_pose=std::max(max_pose,std::uint32_t(instance.pose));
         }
         if(selected.empty())return {};
         BrowserPreviewBootstrap result;
@@ -113,10 +121,21 @@ public:
         draw.model_view_projection=pose_product(studio_view_perspective(double(width)/height,view[phong_view_fov]),draw.model_view);
         std::vector<BrowserPreviewRange> ranges;ranges.reserve(selected.size());
         failure_="selected geometry capacity";
-        for(const auto& [first,group]:selected) {
-            ranges.push_back({first,draw.vertices,group.vertices,draw.instances,group.instances.size()});
-            draw.vertices+=group.vertices;draw.instances+=group.instances.size();
+        struct GlassDraw {double depth;std::size_t source;BrowserPreviewRange range;};
+        std::vector<GlassDraw> glass_draws;
+        for(auto& [first,group]:selected) {
+            const auto opaque=group.instances.size(),total=opaque+group.glass.size();
+            ranges.push_back({first,draw.vertices,group.vertices,draw.instances,total,opaque,0});
+            result.selection.insert(result.selection.end(),group.origins.begin(),group.origins.end());
+            for(const auto& glass:group.glass) {
+                glass_draws.push_back({glass.depth,glass.source,{first,draw.vertices,group.vertices,draw.instances+group.instances.size(),1,0,1}});
+                group.instances.push_back(glass.instance);result.selection.push_back(std::uint32_t(glass.source));
+            }
+            draw.vertices+=group.vertices;draw.instances+=total;
         }
+        std::sort(glass_draws.begin(),glass_draws.end(),[](const auto& a,const auto& b){return a.depth!=b.depth?a.depth>b.depth:a.source<b.source;});
+        for(const auto& glass:glass_draws)ranges.push_back(glass.range);
+        draw.ranges=ranges.size();
         if(draw.vertices>studio_browser_preview_limits[0]/24 || draw.instances>studio_browser_preview_limits[1]/sizeof(Instance)) {
             std::fprintf(stderr,"[browser archive view] selected %llu mesh bytes, %llu instance bytes, %llu ranges exceed card capacity\n",
                 (unsigned long long)(draw.vertices*24),(unsigned long long)(draw.instances*sizeof(Instance)),(unsigned long long)draw.ranges);
@@ -125,7 +144,7 @@ public:
         // A view over the same exact source and selected range list needs
         // only the new camera matrices. No mesh/pose/material retransfer.
         if(resident && resident->geometry.source_stream==draw.geometry.source_stream && resident->geometry.sequence==draw.geometry.sequence &&
-           resident_ranges.size()==ranges.size() && !std::memcmp(resident_ranges.data(),ranges.data(),ranges.size()*sizeof(BrowserPreviewRange))) {
+           std::ranges::equal(resident_selection,result.selection) && resident_ranges.size()==ranges.size() && !std::memcmp(resident_ranges.data(),ranges.data(),ranges.size()*sizeof(BrowserPreviewRange))) {
             draw.resources=resident->resources;draw.writes=0;failure_="";return result;
         }
         draw.writes=255;
@@ -163,19 +182,24 @@ public:
 private:
     struct Instance {std::array<float,16> transform{};std::int32_t material{},pose{},segment{},emitter{};float gain{1};};
     static_assert(sizeof(Instance)==84);
-    struct Placement {std::uint32_t first{},vertices{};Instance instance;};
+    struct Placement {std::uint32_t first{},vertices{};Instance instance;StudioViewVector center{};bool opaque{};};
     bool load(const std::filesystem::path& log,const ArchivedRenderPackageIdentity& identity,const std::filesystem::path& installed) {
         const std::string id(identity.begin(),identity.end());if(package_ && package_->identity==id)return true;
         const auto package=verify_render_package(log,id);if(!package)return false;
         std::ifstream scene(package->directory/"studio-property.sdl.txt");
-        std::vector<Placement> placements;std::vector<double> bounds;
+        std::vector<Placement> placements;std::vector<double> bounds;std::set<int> avatar_poses;
         for(std::string line;std::getline(scene,line);) {
+            if(line.starts_with("resident ") || line.starts_with("map_avatar_pose ")) {
+                std::istringstream row(line);std::string tag;int slot{},pose{},local{};row>>tag;
+                if(tag=="resident")row>>pose;else row>>slot>>pose>>local;
+                if(!row || pose<=0)return false;avatar_poses.insert(pose);continue;
+            }
             if(!line.starts_with("instance "))continue;
             std::istringstream row(line);std::string tag;Placement placed;std::int32_t opaque{};
-            std::array<float,3> center{},translation{};std::array<float,9> basis{};
+            std::array<float,3> translation{};std::array<float,9> basis{};
             auto& instance=placed.instance;instance.segment=-1;
             if(!(row>>tag>>placed.first>>placed.vertices>>instance.material>>instance.pose>>opaque) || instance.pose<0)return false;
-            for(auto& value:center)if(!(row>>value))return false;
+            placed.opaque=opaque!=0;for(auto& value:placed.center)if(!(row>>value))return false;
             for(auto& value:translation)if(!(row>>value))return false;
             for(auto& value:basis)if(!(row>>value))return false;
             row>>instance.segment>>instance.emitter;
@@ -232,7 +256,7 @@ private:
             occluders.resize(std::size_t(bytes)/sizeof(double));file.seekg(0);
             if(!occluders.empty() && !file.read(reinterpret_cast<char*>(occluders.data()),bytes))return false;
         }
-        package_=package;placements_=std::move(placements);bounds_=std::move(bounds);occluders_=std::move(occluders);return true;
+        package_=package;placements_=std::move(placements);bounds_=std::move(bounds);occluders_=std::move(occluders);avatar_poses_=std::move(avatar_poses);return true;
     }
     static std::optional<std::vector<std::uint8_t>> read_input(const std::filesystem::path& log,RecordedGeometryReference source,
         std::uint64_t channel,std::uint64_t maximum) {
@@ -246,6 +270,7 @@ private:
     std::optional<RenderPackageArchive> package_;
     std::vector<Placement> placements_;
     std::vector<double> bounds_,occluders_;
+    std::set<int> avatar_poses_;
     const char* failure_="";
 };
 }

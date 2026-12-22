@@ -76,7 +76,7 @@ int main(int argc,char** argv) {
             std::vector<std::uint8_t> pixels(desc.total_bytes);
             if(nodus_tensor_read(token,0,pixels.data(),pixels.size())!=std::int64_t(pixels.size()))return 6;
             nodus_tensor_destroy(token);std::size_t count=0;
-            for(std::size_t i=0;i<pixels.size();i+=4)if(pixels[i]||pixels[i+1]||pixels[i+2])++count;
+            for(std::size_t i=0;i<pixels.size();i+=4)if(std::abs(int(pixels[i])-9)>1||std::abs(int(pixels[i+1])-19)>1||std::abs(int(pixels[i+2])-31)>1)++count;
             if(!count)return 7;
             ++frames;drawn=count;if(frames==2 && observation)producer.send(4,*observation);
         }

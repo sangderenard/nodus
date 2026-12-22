@@ -60,7 +60,7 @@ inline std::optional<BrowserPreviewBootstrap> browser_preview_bootstrap(const st
         if(data.empty() || data.size()>(32ull<<20) || bytes>32ull*1024*1024-data.size())return {};
         bytes+=data.size();copy(i+3,data.data(),data.size());
     }
-    const BrowserPreviewRange range{first,0,vertices,0,1};copy(7,&range,sizeof(range));
+    const BrowserPreviewRange range{first,0,vertices,0,1,1,0};copy(7,&range,sizeof(range));
     return source;
 }
 
@@ -122,7 +122,7 @@ public:
                    last_view_->direction==view.direction)return;
                 qualification_=false;second_=false;
                 source_=archived_.prepare(std::filesystem::u8path(config_.archive),view,base_,result_address_,resident_?&*resident_:nullptr,
-                    resident_ranges_,640,360,std::filesystem::u8path(config_.package));
+                    resident_ranges_,640,360,std::filesystem::u8path(config_.package),resident_selection_);
                 if(source_)pending_view_=view;
             }
             if(!source_)return;
@@ -142,6 +142,7 @@ public:
                     resident_ranges_.resize(std::size_t(draw_.ranges));
                     if(range_bytes.size()!=resident_ranges_.size()*sizeof(BrowserPreviewRange))throw std::runtime_error("Browser preview range directory differs from its source");
                     std::memcpy(resident_ranges_.data(),range_bytes.data(),range_bytes.size());
+                    resident_selection_=source_->selection;
                 }
                 resident_=draw_;source_.reset();stage_=Stage::order;
             }
@@ -186,6 +187,7 @@ private:
     BrowserPhongPreviewOrder draw_{};std::optional<BrowserPreviewBootstrap> source_;
     BrowserArchivedView archived_;std::optional<BrowserPhongPreviewOrder> resident_;
     std::vector<BrowserPreviewRange> resident_ranges_;
+    std::vector<std::uint32_t> resident_selection_;
     std::optional<PlaybackPresented> last_view_,pending_view_;
     std::array<char,64> identity_{};
     std::uint64_t token_{},frame_{},waiting_address_{},waiting_generation_{},generation_{1ull<<55};

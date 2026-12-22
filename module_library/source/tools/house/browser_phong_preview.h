@@ -20,11 +20,12 @@ struct BrowserPhongPreviewOrder {
 };
 // Each draw range names its native global mesh address and compact resource
 // offsets into this owner's selected vertex/instance buffers.
-struct BrowserPreviewRange {std::uint64_t first{},vertex_offset{},vertices{},instance_offset{},instances{};};
-static_assert(sizeof(BrowserPreviewRange)==40);
+struct BrowserPreviewRange {std::uint64_t first{},vertex_offset{},vertices{},instance_offset{},instances{},opaque_instances{},glass{};};
+static_assert(sizeof(BrowserPreviewRange)==56);
 struct BrowserPreviewBootstrap {
     BrowserPhongPreviewOrder draw{};
     std::array<std::vector<std::uint8_t>,8> resources{};
+    std::vector<std::uint32_t> selection;
 };
 
 class BrowserPhongPreviewOwner {
@@ -58,7 +59,7 @@ public:
             if(i==0)tensor.shape={order->vertices,6};
             else if(i==1)tensor.shape={order->instances,84};
             else if(i==2)tensor.shape={order->poses,16};
-            else if(i==7)tensor.shape={order->ranges,5};
+            else if(i==7)tensor.shape={order->ranges,7};
             else {
                 const auto stride=material_stride[i-3];
                 if(binding.capacity%(stride*sizeof(float)))return {};
