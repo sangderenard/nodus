@@ -812,9 +812,10 @@ def handler_for(transport, recordings, token, public_game=False):
             if self.path=="/api/render/volunteer":
                 try:
                     length=int(self.headers.get("Content-Length","0"))
-                    if length<0 or length>1024:raise ValueError()
-                    if length:self.rfile.read(length)
-                except ValueError:
+                    if not 0<length<=1024:raise ValueError()
+                    identity=json.loads(self.rfile.read(length))["identity"].encode("utf-8")
+                    if not 0<len(identity)<64 or not re.fullmatch(rb"web-[A-Za-z0-9_-]+",identity):raise ValueError()
+                except (ValueError,KeyError,TypeError,AttributeError):
                     return self.json(400,{"error":"Invalid browser volunteer request"})
                 with transport.lock:
                     if "browser_preview_join" not in getattr(transport,"ports",{}):
@@ -826,7 +827,7 @@ def handler_for(transport, recordings, token, public_game=False):
                     while request_id in transport.browser_preview_grants:request_id+=1
                     # This endpoint is the existing authenticated house bearer
                     # account; the native listener independently signs the link.
-                    if not transport.publish("browser_preview_join",BROWSER_PREVIEW_JOIN.pack(request_id,1)):
+                    if not transport.publish("browser_preview_join",BROWSER_PREVIEW_JOIN.pack(request_id,1,identity)):
                         return self.json(503,{"error":"Native browser grant FIFO is unavailable"})
                     transport.browser_preview_grants[request_id]=(now,None)
                 return self.json(202,{"result":f"/api/render/volunteer/{request_id}"})

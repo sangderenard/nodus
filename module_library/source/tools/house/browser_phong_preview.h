@@ -8,13 +8,23 @@
 
 namespace studio::machines {
 struct BrowserPhongPreviewOrder {
-    std::uint64_t base{}, first{}, vertices{}, instances{}, poses{}, width{}, height{};
-    std::array<ArchiveReplayBinding,7> resources{};
+    std::uint64_t base{}, first{}, vertices{}, instances{}, poses{}, width{}, height{},ranges{};
+    ArchiveNodeReference node{};
+    RecordedGeometryReference geometry{};
+    std::array<ArchiveReplayBinding,8> resources{};
     ArchiveReplayBinding result{};
     std::array<float,16> model_view{},model_view_projection{};
     // Actual owner-written resource ranges in the ordered request. A first
-    // loan supplies all seven, a subsequent draw can reuse resident ranges.
+    // loan supplies all eight, a subsequent draw can reuse resident ranges.
     std::uint64_t writes{};
+};
+// Each draw range names its native global mesh address and compact resource
+// offsets into this owner's selected vertex/instance buffers.
+struct BrowserPreviewRange {std::uint64_t first{},vertex_offset{},vertices{},instance_offset{},instances{};};
+static_assert(sizeof(BrowserPreviewRange)==40);
+struct BrowserPreviewBootstrap {
+    BrowserPhongPreviewOrder draw{};
+    std::array<std::vector<std::uint8_t>,8> resources{};
 };
 
 class BrowserPhongPreviewOwner {
@@ -26,9 +36,10 @@ public:
     std::optional<nodus::link::WorkItem> prepare(const Lane::Slot& slot) {
         const auto order=read_order(slot);
         if(!order)return {};
-        const auto writes=resident_base_ && *resident_base_==order->base?order->writes:127ull;
+        const auto writes=resident_base_ && *resident_base_==order->base?order->writes:255ull;
         nodus::link::WorkItem work;work.id=slot[4];work.definition=program_;work.card=card_;
-        const std::vector<std::uint64_t> control{order->base,order->first,order->width,order->height};
+        const std::vector<std::uint64_t> control{order->base,order->first,order->width,order->height,order->ranges,
+            order->node.take_ticket,order->node.frame_ordinal};
         work.inputs.push_back(nodus::link::tensor1(NODUS_DTYPE_U64,control));
         nodus::link::TensorBytes matrices;matrices.dtype=NODUS_DTYPE_F32;matrices.shape={2,16};
         matrices.bytes.resize(32*sizeof(float));
@@ -43,10 +54,11 @@ public:
             if(binding.capacity>nodus::link::BulkMux::kMaxStreamBytes-transferred)return {};
             transferred+=binding.capacity;
             nodus::link::TensorBytes tensor;
-            tensor.dtype=i==1?NODUS_DTYPE_U8:NODUS_DTYPE_F32;
+            tensor.dtype=i==1?NODUS_DTYPE_U8:i==7?NODUS_DTYPE_U64:NODUS_DTYPE_F32;
             if(i==0)tensor.shape={order->vertices,6};
             else if(i==1)tensor.shape={order->instances,84};
             else if(i==2)tensor.shape={order->poses,16};
+            else if(i==7)tensor.shape={order->ranges,5};
             else {
                 const auto stride=material_stride[i-3];
                 if(binding.capacity%(stride*sizeof(float)))return {};
@@ -77,8 +89,8 @@ private:
         const auto loan=library_.borrow_cpu_region(card_,slot[2],0,sizeof(BrowserPhongPreviewOrder),false,true,true);
         if(!loan)return {};
         BrowserPhongPreviewOrder order{};std::memcpy(&order,loan.data(),sizeof(order));
-        if(!order.base || order.base>UINT64_MAX-6 || !order.vertices || !order.instances || !order.poses ||
-           !order.width || order.width>4096 || !order.height || order.height>4096 || order.writes>127 ||
+        if(!order.base || order.base>UINT64_MAX-7 || !order.vertices || !order.instances || !order.poses || !order.ranges ||
+           !order.width || order.width>4096 || !order.height || order.height>4096 || order.writes>255 ||
            order.vertices>SIZE_MAX/24 || order.instances>SIZE_MAX/84 || order.poses>SIZE_MAX/64 ||
            order.result.capacity!=order.width*order.height*4 || !order.result.address || order.result.offset>SIZE_MAX-order.result.capacity)return {};
         for(std::size_t i=0;i<order.resources.size();++i) {
@@ -86,7 +98,8 @@ private:
             if(binding.address!=order.base+i || !binding.capacity || binding.capacity>SIZE_MAX || binding.offset>SIZE_MAX-binding.capacity)return {};
         }
         if(order.resources[0].capacity!=order.vertices*24 || order.resources[1].capacity!=order.instances*84 ||
-           order.resources[2].capacity!=order.poses*64 ||
+           order.resources[2].capacity!=order.poses*64 || order.ranges>SIZE_MAX/sizeof(BrowserPreviewRange) ||
+           order.resources[7].capacity!=order.ranges*sizeof(BrowserPreviewRange) ||
            !std::ranges::all_of(order.model_view,[](float v){return std::isfinite(v);}) ||
            !std::ranges::all_of(order.model_view_projection,[](float v){return std::isfinite(v);}))return {};
         return order;

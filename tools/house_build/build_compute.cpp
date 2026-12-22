@@ -582,6 +582,7 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             settings.browser=BrowserPreviewHostSettings{"",studio_browser_preview_prefix,
                 h.package.generic_string(),studio_browser_preview_port,
                 studio_browser_preview_target,studio_browser_preview_card,studio_browser_preview_program};
+            settings.browser->archive=settings.workspace.archive;
             active.push_back(settings.browser->target);
             rack.archive=std::move(settings);
         }
@@ -1072,7 +1073,8 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
                    !nodus_headless_set_port_empty(R,table,pin(row,0),nodus::kPortEmptySkip))throw std::runtime_error("Cannot schedule browser preview lane");
             }
             if(!nodus_headless_set_port_empty(R,worker,0,nodus::kPortEmptySkip) ||
-               !nodus_headless_set_port_empty(R,source,pin(source_row,2),nodus::kPortEmptySkip))
+               !nodus_headless_set_port_empty(R,source,pin(source_row,2),nodus::kPortEmptySkip) ||
+               !nodus_headless_set_port_empty(R,source,pin(source_row,4),nodus::kPortEmptySkip))
                 throw std::runtime_error("Cannot schedule browser preview inputs");
         }
     }

@@ -29,7 +29,11 @@ inline constexpr RenderAsset assets[]{
     {"inventory-materials.txt",true},{"material-library.txt",false},{"material-assignments.bin",false},
     {"studio.vert.glsl",true},{"studio.frag.glsl",true},
     {"camera-optics.txt",false},{"studio-camera-dof.vert.glsl",false},{"studio-camera-dof.frag.glsl",false},
-    {"map-screen.bmp",false},{"map-player.bmp",false},{"blueprint-projection.bmp",false}
+    {"map-screen.bmp",false},{"map-player.bmp",false},{"blueprint-projection.bmp",false},
+    // Exact native geometry filter inputs for later arbitrary archived views.
+    {"blueprint-geometry-bounds.f64",false},{"blueprint-geometry-layout.f64",false},
+    {"blueprint-geometry-occluders.f64",false},{"blueprint-geometry-group-members.f64",false},
+    {"blueprint-geometry-groups.txt",false},{"blueprint-geometry-excluded-labels.txt",false}
 };
 inline std::string hex(const std::array<std::uint8_t,32>& digest) {
     std::string value;

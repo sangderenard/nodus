@@ -1,8 +1,8 @@
 // Optional GPU participation. The ordinary CPU panorama viewer never loads
 // this module unless the participant explicitly enables browser rendering.
 // It forwards the native grant and the existing Nodus Link work protocol.
-export function mountBrowserPreview({button,canvas,serverCanvas,status,request,nativeFrame}) {
-  let volunteer=null,preview=null,joining=false,received=0;
+export function mountBrowserPreview({button,canvas,serverCanvas,status,request,nativeFrame,identity,requestView=()=>{}}) {
+  let volunteer=null,preview=null,joining=false,received=0,lastNode=null;
   const sleeper=ms=>new Promise(resolve=>setTimeout(resolve,ms));
   const decode=base64=>Uint8Array.from(atob(base64),value=>value.charCodeAt(0));
   const socketUrl=path=>{const url=new URL(path,location.origin);url.protocol=location.protocol==='https:'?'wss:':'ws:';return url.href;};
@@ -38,7 +38,7 @@ export function mountBrowserPreview({button,canvas,serverCanvas,status,request,n
       // The native grant supplies the same identity for this exact loan.
       const program=0x535450524556n.toString();
       preview=await createStudioPhongPreviewWorker({canvas,vertexSource,fragmentSource,programId:program});
-      const admitted=await request('/api/render/volunteer',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}',background:true}).then(r=>r.json());
+      const admitted=await request('/api/render/volunteer',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({identity}),background:true}).then(r=>r.json());
       let grant=null;
       for(let i=0;i<80&&joining;i++) {
         const response=await request(admitted.result,{background:true});
@@ -49,10 +49,12 @@ export function mountBrowserPreview({button,canvas,serverCanvas,status,request,n
       if(!grant||grant.program!==program||!grant.status)throw Error('Native browser volunteer grant unavailable');
       volunteer=new NodusLibraryVolunteer({controlUrl:socketUrl(grant.control_path),bulkUrl:socketUrl(grant.bulk_path),
         controlTicket:decode(grant.control_ticket),bulkTicket:decode(grant.bulk_ticket),account:grant.account,program,qualified:true,
-        execute:async work=>{const result=await preview.execute(work);canvas.hidden=false;return result;},
+        execute:async work=>{const result=await preview.execute(work);lastNode=result.node;canvas.hidden=false;return result;},
         onReceipt({id,accepted}){
           if(!accepted){status.textContent=`Native library refused work ${id}.`;return;}
-          received++;status.textContent=`Own WebGL preview rendered · ${received} native work receipts (last ${id})`;serverResult();
+          received++;status.textContent=lastNode?.take?`Game albedo preview · native node ${lastNode.take} · ${received} work receipts`:
+            `Qualified Studio preview · ${received} native work receipts (last ${id})`;
+          if(received===2)requestView();serverResult();
         },
         onError(error){status.textContent=error.message;stop();}});
       joining=false;button.disabled=false;button.textContent='Stop browser GPU';status.textContent='Waiting for a native library render loan…';

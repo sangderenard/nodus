@@ -102,7 +102,8 @@
     try {
       const {mountBrowserPreview}=await import("./assets/house_browser_preview.js");
       mountBrowserPreview({button:browserPreviewButton,canvas:document.querySelector("#browser-preview-own"),
-        serverCanvas:document.querySelector("#browser-preview-server"),status:previewStatus,request,nativeFrame});
+        serverCanvas:document.querySelector("#browser-preview-server"),status:previewStatus,request,nativeFrame,
+        identity:avatarIdentity,requestView:()=>{lastPresentation="";presented();}});
       browserPreviewMounted=true;browserPreviewButton.click();
     }catch(error){previewStatus.textContent=error.message;}
   });
@@ -726,7 +727,7 @@
     const source_node=cameraPose.recording, room=cameraPose.room;
     status.textContent=side?"Preparing a route to the other side":"Preparing a route to face the object";
     try {
-      const cached=recordingsList.filter(item=>item.reached && item.panorama && item.object &&
+      const cached=recordingsList.filter(item=>item.archive_compatible!==false && item.reached && item.panorama && item.object &&
         item.source_node===source_node && item.object_side===side &&
         Array.isArray(item.object_ray) && item.object_ray.every((value,i)=>value===direction[i])).sort((a,b)=>b.ticket-a.ticket)[0];
       if(cached) {await replayArrival(cached);status.textContent="Choose your next destination";return;}

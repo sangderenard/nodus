@@ -1,0 +1,226 @@
+#pragma once
+// Native archived Studio preview source. The map's existing retained package,
+// pose and mesh indices determine the exact selected geometry, and the same
+// Camera Rack frustum is used for a different accepted viewing direction.
+#include "browser_phong_preview.h"
+#include "archive_render_input.h"
+#include "render_package_archive.h"
+#include "studio_view_geometry.h"
+
+namespace studio::machines {
+class BrowserArchivedView {
+public:
+    const char* failure() const noexcept{return failure_;}
+    std::optional<BrowserPreviewBootstrap> prepare(const std::filesystem::path& archive,const PlaybackPresented& presented,
+        std::uint64_t base,std::uint64_t result_address,const BrowserPhongPreviewOrder* resident,
+        std::span<const BrowserPreviewRange> resident_ranges,std::uint64_t width=640,std::uint64_t height=360,
+        const std::filesystem::path& installed_package={}) {
+        failure_="trusted camera and geometry";
+        const ArchiveNodeReference node{presented.take_ticket,presented.frame_ordinal};
+        const auto source=archived_node(archive,node);
+        if(!source || !source->geometry || !source->geometry_index || !archive_node_detail::finite(presented.direction) ||
+            std::abs(studio_view_dot(presented.direction,presented.direction)-1.)>1e-6)return {};
+        if(source->camera && !source->camera->panoramic && studio_view_dot(source->camera->direction,presented.direction)<1.-1e-6)return {};
+        failure_="retained package";
+        const auto log=archive.parent_path()/"geometry-log";
+        const auto package=geometry_archive_package(log,{source->geometry->source_stream,source->geometry_index->keyframe_sequence});
+        if(!package || !load(log,*package,installed_package))return {};
+        failure_="recorded exposure and view";
+        const auto exposure=geometry_archive_exact_input<ArchivedRenderExposure>(log,*source->geometry,render_selected_exposure_channel);
+        if(!exposure || !valid_archived_render_exposure(*exposure) || !exposure->view_slot)return {};
+        if(node.frame_ordinal==playback_panorama_frame?exposure->kind!=ArchivedExposureKind::arrival:
+           exposure->kind!=ArchivedExposureKind::traversal || !source->camera || exposure->frame_order!=source->camera->frame_order)return {};
+        const auto bytes=read_input(log,*source->geometry,render_view_channel+exposure->view_slot,8ull<<20);
+        if(!bytes || bytes->size()%sizeof(double) || bytes->size()<2*sizeof(double))return {};
+        std::vector<double> words(bytes->size()/sizeof(double));std::memcpy(words.data(),bytes->data(),bytes->size());
+        if(!(words[0]>=1. && words[0]<=double(words.size()-1)) || words[0]!=std::floor(words[0]))return {};
+        const std::span<const double> view(words.data()+1,std::size_t(words[0]));
+        if(!phong_view_valid(view) || view[phong_view_visible]!=double(placements_.size()) ||
+           view[phong_view_fov]<=0. || view[phong_view_fov]>=179.)return {};
+        const StudioViewVector original_eye{view[1],view[2],view[3]},original_direction{view[4],view[5],view[6]};
+        const bool same_view=original_eye==source->eye && studio_view_dot(original_direction,presented.direction)>1.-1e-6 &&
+            std::abs(view[phong_view_aspect]-double(width)/double(height))<1e-6 && view[11]!=0.;
+        failure_="verified Blueprint bounds";
+        if(!same_view && bounds_.size()!=placements_.size()*5)return {}; // old takes can only use their actual native filter
+        const StudioViewFrustum frustum(source->eye,presented.direction,view[phong_view_fov],double(width)/height);
+        std::vector<std::uint32_t> pose_ids;pose_ids.reserve(placements_.size());
+        for(const auto& placement:placements_)pose_ids.push_back(std::uint32_t(placement.instance.pose));
+        std::sort(pose_ids.begin(),pose_ids.end());pose_ids.erase(std::unique(pose_ids.begin(),pose_ids.end()),pose_ids.end());
+        failure_="indexed pose and mesh changes";
+        const auto poses=geometry_archive_poses(log,*source->geometry,pose_ids);
+        std::vector<ArchivedGeometryMeshRange> changes;
+        const auto latest=geometry_archive_mesh_headers(log,*source->geometry,nullptr,&changes);
+        if(!poses || !latest)return {};
+        failure_="native material assignments";
+        auto assignments=read_input(log,*source->geometry,40,4ull<<20);
+        std::map<std::uint32_t,std::int32_t> material_by_instance;
+        if(assignments) {
+            if(assignments->size()%8)return {};
+            for(std::size_t at=0;at<assignments->size();at+=8) {
+                std::uint32_t pair[2];std::memcpy(pair,assignments->data()+at,sizeof(pair));
+                if(pair[0]>=placements_.size() || pair[1]>INT32_MAX)return {};
+                material_by_instance[pair[0]]=std::int32_t(pair[1]);
+            }
+        }
+        struct Selected {std::uint32_t vertices{};std::vector<Instance> instances;};
+        failure_="selected geometry";
+        std::map<std::uint32_t,Selected> selected;
+        std::uint32_t max_pose{};
+        for(std::size_t i=0;i<placements_.size();++i) {
+            const auto& placed=placements_[i];const auto& pose=poses->at(placed.instance.pose);
+            // The live raster suppresses inventory and unlit glyphs with a
+            // collapsed native pose. Their exact archived pose is the same.
+            bool collapsed=true;for(int column=0;column<3;++column)for(int row=0;row<3;++row)collapsed&=pose[column*4+row]==0.f;
+            if(collapsed)continue;
+            auto vertices=placed.vertices;
+            if(const auto modified=latest->find(placed.first);modified!=latest->end())vertices=modified->second.vertices;
+            if(!vertices)continue;
+            if(same_view) {if(view[phong_view_header+i]<=0.)continue;}
+            else {
+                StudioViewVector center{bounds_[5*i],bounds_[5*i+1],bounds_[5*i+2]};auto radius=bounds_[5*i+3];
+                if(bounds_[5*i+4]!=0. && placed.instance.pose>0) {
+                    center=studio_view_transformed(pose,center,1.);radius*=studio_view_radius_scale(pose);
+                }
+                // An actual changed mesh may extend beyond its authored
+                // sphere. Keep that range, just as the live mesh filter does.
+                if(latest->find(placed.first)==latest->end() && !frustum.intersects(center,radius))continue;
+            }
+            auto& group=selected[placed.first];if(group.vertices && group.vertices!=vertices)return {};
+            group.vertices=vertices;auto instance=placed.instance;
+            if(const auto changed=material_by_instance.find(std::uint32_t(i));changed!=material_by_instance.end())instance.material=changed->second;
+            group.instances.push_back(instance);max_pose=std::max(max_pose,std::uint32_t(instance.pose));
+        }
+        if(selected.empty())return {};
+        BrowserPreviewBootstrap result;
+        auto& draw=result.draw;draw.base=base;draw.first=selected.begin()->first;draw.width=width;draw.height=height;
+        draw.node=node;draw.geometry=*source->geometry;draw.ranges=selected.size();draw.poses=std::uint64_t(max_pose)+1;
+        draw.result={result_address,0,width*height*4};draw.model_view=studio_view_look(source->eye.data(),presented.direction.data());
+        draw.model_view_projection=pose_product(studio_view_perspective(double(width)/height,view[phong_view_fov]),draw.model_view);
+        std::vector<BrowserPreviewRange> ranges;ranges.reserve(selected.size());
+        failure_="selected geometry capacity";
+        for(const auto& [first,group]:selected) {
+            if(group.vertices>(19ull<<20)/24-draw.vertices || group.instances.size()>(4ull<<20)/sizeof(Instance)-draw.instances)return {};
+            ranges.push_back({first,draw.vertices,group.vertices,draw.instances,group.instances.size()});
+            draw.vertices+=group.vertices;draw.instances+=group.instances.size();
+        }
+        // A view over the same exact source and selected range list needs
+        // only the new camera matrices. No mesh/pose/material retransfer.
+        if(resident && resident->geometry.source_stream==draw.geometry.source_stream && resident->geometry.sequence==draw.geometry.sequence &&
+           resident_ranges.size()==ranges.size() && !std::memcmp(resident_ranges.data(),ranges.data(),ranges.size()*sizeof(BrowserPreviewRange))) {
+            draw.resources=resident->resources;draw.writes=0;failure_="";return result;
+        }
+        draw.writes=255;
+        auto& vertices=result.resources[0];vertices.resize(std::size_t(draw.vertices)*24);
+        auto& instances=result.resources[1];instances.resize(std::size_t(draw.instances)*sizeof(Instance));
+        failure_="retained selected mesh bytes";
+        std::ifstream mesh(package_->directory/"geometry.f32",std::ios::binary);
+        std::ifstream patch(log/("geometry-"+std::to_string(source->geometry->source_stream))/"packets.sgd",std::ios::binary);
+        std::size_t index=0;
+        for(const auto& [first,group]:selected) {
+            const auto& range=ranges[index++];const auto bytes=std::uint64_t(group.vertices)*24;
+            auto* target=vertices.data()+std::size_t(range.vertex_offset)*24;
+            mesh.seekg(std::streamoff(std::uint64_t(first)*24));if(!mesh.read(reinterpret_cast<char*>(target),std::streamsize(bytes)))return {};
+            const auto end=std::uint64_t(first)+group.vertices;
+            for(const auto& changed:changes) {
+                const auto begin=std::max<std::uint64_t>(first,changed.header.first),finish=std::min(end,std::uint64_t(changed.header.first)+changed.header.vertices);
+                if(finish<=begin)continue;
+                patch.clear();patch.seekg(std::streamoff(changed.file_offset+(begin-changed.header.first)*24));
+                if(!patch.read(reinterpret_cast<char*>(target+(begin-first)*24),std::streamsize((finish-begin)*24)))return {};
+            }
+            std::memcpy(instances.data()+std::size_t(range.instance_offset)*sizeof(Instance),group.instances.data(),group.instances.size()*sizeof(Instance));
+        }
+        auto& pose_bytes=result.resources[2];pose_bytes.resize(std::size_t(draw.poses)*sizeof(GeometryPose));
+        for(const auto& [pose,matrix]:*poses)if(pose<draw.poses)std::memcpy(pose_bytes.data()+std::size_t(pose)*sizeof(matrix),matrix.data(),sizeof(matrix));
+        failure_="retained material tables";
+        for(std::size_t i=0;i<4;++i) {
+            const auto table=read_input(log,*source->geometry,8+i,256ull<<10);if(!table || table->empty())return {};
+            result.resources[i+3]=*table;
+        }
+        result.resources[7].resize(ranges.size()*sizeof(BrowserPreviewRange));
+        std::memcpy(result.resources[7].data(),ranges.data(),result.resources[7].size());
+        for(std::size_t i=0;i<result.resources.size();++i)draw.resources[i]={base+i,0,result.resources[i].size()};
+        failure_="";return result;
+    }
+private:
+    struct Instance {std::array<float,16> transform{};std::int32_t material{},pose{},segment{},emitter{};float gain{1};};
+    static_assert(sizeof(Instance)==84);
+    struct Placement {std::uint32_t first{},vertices{};Instance instance;};
+    bool load(const std::filesystem::path& log,const ArchivedRenderPackageIdentity& identity,const std::filesystem::path& installed) {
+        const std::string id(identity.begin(),identity.end());if(package_ && package_->identity==id)return true;
+        const auto package=verify_render_package(log,id);if(!package)return false;
+        std::ifstream scene(package->directory/"studio-property.sdl.txt");
+        std::vector<Placement> placements;std::vector<double> bounds;
+        for(std::string line;std::getline(scene,line);) {
+            if(!line.starts_with("instance "))continue;
+            std::istringstream row(line);std::string tag;Placement placed;std::int32_t opaque{};
+            std::array<float,3> center{},translation{};std::array<float,9> basis{};
+            auto& instance=placed.instance;instance.segment=-1;
+            if(!(row>>tag>>placed.first>>placed.vertices>>instance.material>>instance.pose>>opaque) || instance.pose<0)return false;
+            for(auto& value:center)if(!(row>>value))return false;
+            for(auto& value:translation)if(!(row>>value))return false;
+            for(auto& value:basis)if(!(row>>value))return false;
+            row>>instance.segment>>instance.emitter;
+            for(int column=0;column<3;++column)std::copy_n(basis.begin()+column*3,3,instance.transform.begin()+column*4);
+            std::copy(translation.begin(),translation.end(),instance.transform.begin()+12);instance.transform[15]=1;
+            placements.push_back(placed);
+        }
+        if(placements.empty())return false;
+        auto filter_package=package->directory;
+        if(!std::filesystem::exists(filter_package/"blueprint-geometry-bounds.f64")) {
+            // A retained superset must include every original authored byte.
+            // Older recordings retain their original identity unchanged.
+            std::set<std::string> original;
+            std::ifstream manifest(package->directory/"render-package.manifest");
+            for(std::string line;std::getline(manifest,line);)original.insert(line);
+            std::error_code ec;
+            for(const auto& entry:std::filesystem::directory_iterator(log/"packages",ec)) {
+                if(!entry.is_directory(ec) || !std::filesystem::exists(entry.path()/"blueprint-geometry-bounds.f64"))continue;
+                std::set<std::string> candidate;
+                std::ifstream file(entry.path()/"render-package.manifest");
+                for(std::string line;std::getline(file,line);)candidate.insert(line);
+                if(!std::includes(candidate.begin(),candidate.end(),original.begin(),original.end()))continue;
+                const auto verified=verify_render_package(log,entry.path().filename().string());
+                if(verified) { filter_package=verified->directory;break; }
+            }
+        }
+        if(!std::filesystem::exists(filter_package/"blueprint-geometry-bounds.f64") && !installed.empty()) {
+            // An older installed package is usable only when all retained
+            // source assets and every authored layout placement agree.
+            const auto records=render_package_detail::records(installed);
+            if(records) {
+                std::set<std::string> candidate;
+                std::istringstream lines(render_package_detail::manifest(*records));
+                for(std::string line;std::getline(lines,line);)candidate.insert(line);
+                std::ifstream manifest(package->directory/"render-package.manifest");
+                bool matches=true;
+                for(std::string line;std::getline(manifest,line);)if(!candidate.contains(line)){matches=false;break;}
+                if(matches)filter_package=installed;
+            }
+        }
+        if(std::filesystem::exists(filter_package/"blueprint-geometry-bounds.f64")) {
+            std::ifstream layout(filter_package/"blueprint-geometry-layout.f64",std::ios::binary);
+            std::array<double,18> row{};
+            for(const auto& p:placements)if(!layout.read(reinterpret_cast<char*>(row.data()),sizeof(row)) ||
+                row[0]!=p.first || row[1]!=p.vertices || row[4]!=p.instance.pose || row[5]!=p.instance.material)return false;
+            if(layout.peek()!=EOF)return false;
+        }
+        if(std::ifstream file(filter_package/"blueprint-geometry-bounds.f64",std::ios::binary);file) {
+            bounds.resize(placements.size()*5);if(!file.read(reinterpret_cast<char*>(bounds.data()),std::streamsize(bounds.size()*sizeof(double))) || file.peek()!=EOF)return false;
+        }
+        package_=package;placements_=std::move(placements);bounds_=std::move(bounds);return true;
+    }
+    static std::optional<std::vector<std::uint8_t>> read_input(const std::filesystem::path& log,RecordedGeometryReference source,
+        std::uint64_t channel,std::uint64_t maximum) {
+        const auto location=geometry_archive_latest_input(log,source,channel);
+        if(!location || location->range.bytes>maximum)return {};
+        std::ifstream file(log/("geometry-"+std::to_string(source.source_stream))/"packets.sgd",std::ios::binary);
+        file.seekg(std::streamoff(location->range.file_offset));std::vector<std::uint8_t> bytes(std::size_t(location->range.bytes));
+        if(!bytes.empty() && !file.read(reinterpret_cast<char*>(bytes.data()),std::streamsize(bytes.size())))return {};
+        return bytes;
+    }
+    std::optional<RenderPackageArchive> package_;
+    std::vector<Placement> placements_;
+    std::vector<double> bounds_;
+    const char* failure_="";
+};
+}

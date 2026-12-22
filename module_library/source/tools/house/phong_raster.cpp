@@ -13,6 +13,7 @@
 #include "vcr_capture.h"
 #include "stb_easy_font.h"
 #include "phong_view_packet.h"
+#include "studio_view_geometry.h"
 #include "pose_change.h"
 #include "data_dish.h"
 #include "archive_gl_geometry_views.h"
@@ -161,28 +162,10 @@ V3 unit(V3 v) {
     return n > 1e-12 ? V3{v[0]/n,v[1]/n,v[2]/n} : V3{0.,0.,-1.};
 }
 M4 look(const double eye[3], const double dir[3]) {
-    const auto f = unit({dir[0],dir[1],dir[2]});
-    V3 s = unit({-f[2],0.,f[0]});   // f x up(0,1,0)
-    if (std::abs(f[1]) > .9999) s = {1.,0.,0.};
-    const V3 u{s[1]*f[2]-s[2]*f[1],s[2]*f[0]-s[0]*f[2],s[0]*f[1]-s[1]*f[0]};
-    M4 m{};
-    const double rows[3][3]{{s[0],s[1],s[2]},{u[0],u[1],u[2]},{-f[0],-f[1],-f[2]}};
-    for (int r = 0; r < 3; ++r) {
-        for (int c = 0; c < 3; ++c) m[std::size_t(c*4+r)] = float(rows[r][c]);
-        m[std::size_t(12+r)] = -float(rows[r][0]*eye[0]+rows[r][1]*eye[1]+rows[r][2]*eye[2]);
-    }
-    m[15] = 1.f;
-    return m;
+    return studio::machines::studio_view_look(eye,dir);
 }
 M4 perspective(double aspect, double fov_degrees, double near_plane = .05, double far_plane = 200.) {
-    const double f = 1./std::tan(fov_degrees*3.14159265358979323846/360.);
-    M4 m{};
-    m[0] = float(f/aspect);
-    m[5] = float(f);
-    m[10] = float((far_plane+near_plane)/(near_plane-far_plane));
-    m[11] = -1.f;
-    m[14] = float(2.*far_plane*near_plane/(near_plane-far_plane));
-    return m;
+    return studio::machines::studio_view_perspective(aspect,fov_degrees,near_plane,far_plane);
 }
 
 // The built-in room: the draw's reduced scene when the package's geometry file is not named: a floor and some blocks.

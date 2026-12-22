@@ -6,6 +6,7 @@
 #include "pose_change.h"
 #include "nodus_shell_contract.h"
 #include "phong_view_packet.h"
+#include "studio_view_geometry.h"
 
 #include "tool_api.h"
 #include "common/tensors/abstraction/tensor_abi.h"
@@ -129,16 +130,11 @@ Vec instance_center(std::span<const double> bound,const std::map<int,Vec>& trans
 std::vector<double> visible_instances(std::span<const double> bounds, const std::vector<double>& pose,
                                       const std::vector<double>& lens,const std::map<int,Vec>& translations) {
     const Vec eye{pose[0],pose[1],pose[2]}, forward{pose[3],pose[4],pose[5]};
-    const Vec right = unit(cross(forward, {0,1,0})), up = cross(right, forward);
-    const double ty = std::tan(lens[0]*std::numbers::pi/360.), tx = ty*lens[1];
-    const double edge_x = std::hypot(1.,tx), edge_y = std::hypot(1.,ty);
+    const StudioViewFrustum frustum(eye,forward,lens[0],lens[1]);
     std::vector<double> mask(bounds.size()/5);
     for (std::size_t i = 0; i < mask.size(); ++i) {
         const auto instance = bounds.subspan(5*i,5);
-        const Vec delta = instance_center(instance,translations)-eye;
-        const double radius = instance[3], z = dot(delta, forward);
-        mask[i] = instance[4] > 0. || (z+radius >= near_plane && z-radius <= far_plane &&
-            std::abs(dot(delta,right)) <= z*tx+radius*edge_x && std::abs(dot(delta,up)) <= z*ty+radius*edge_y);
+        mask[i] = instance[4] > 0. || frustum.intersects(instance_center(instance,translations),instance[3]);
     }
     return mask;
 }
@@ -229,22 +225,13 @@ std::optional<Solid> solid_box(std::span<const float> mesh,std::span<const doubl
 }
 
 Vec transformed(const RackMat& m,const Vec& v,double w) {
-    Vec out{};
-    for (int a=0;a<3;++a) out[a]=m[a]*v[0]+m[a+4]*v[1]+m[a+8]*v[2]+m[a+12]*w;
-    return out;
+    return studio_view_transformed(m,v,w);
 }
 
 // The maximum absolute row sum of A^T A bounds the squared stretch, including
 // nonuniformly scaled terrain. A rigid hinge leaves the radius unchanged.
 double radius_scale(const RackMat& m) {
-    const Vec cols[]{{m[0],m[1],m[2]},{m[4],m[5],m[6]},{m[8],m[9],m[10]}};
-    double bound=0.;
-    for (const auto& a : cols) {
-        double row=0.;
-        for (const auto& b : cols) row+=std::abs(dot(a,b));
-        bound=std::max(bound,row);
-    }
-    return std::sqrt(bound);
+    return studio_view_radius_scale(m);
 }
 
 std::vector<std::size_t> occluded_instances(std::span<const double> bounds, std::span<const double> boxes,

@@ -87,7 +87,7 @@ public:
         pending_.reset(); pending_shot_.reset(); ordered_pending_.reset(); presented_.clear();
         return true;
     }
-    int32_t row_port_count() const override { return settings_.refinement_observation?7:6; }
+    int32_t row_port_count() const override { return settings_.browser_observation?8:settings_.refinement_observation?7:6; }
     ToolRowPort row_port(int32_t pin) const override {
         if (!pin) return {ToolPortKind::Argument,0.f,.5f,"presented",sizeof(PlaybackPresented)};
         if (pin==1) return {ToolPortKind::Return,1.f,.5f,"occupant",sizeof(MapOrder)};
@@ -97,6 +97,8 @@ public:
         if(pin==5)return {ToolPortKind::Return,1.f,.9f,"ordered map",sizeof(MapPlaybackEvent)};
         if(pin==6 && settings_.refinement_observation)
             return {ToolPortKind::Return,1.f,.95f,"accepted node observation",sizeof(ArchiveNodeReference)};
+        if(pin==7 && settings_.browser_observation)
+            return {ToolPortKind::Return,1.f,.97f,"accepted browser view",sizeof(PlaybackPresented)};
         return {};
     }
     void execute_stack(ToolStackContext& context) override {
@@ -159,6 +161,10 @@ private:
         if(changed && settings_.refinement_observation && p.connected && p.connected(p.host,6) && p.can_publish(p.host,6,1)) {
             const ArchiveNodeReference node{frame.ticket,frame.ordinal};
             p.publish(p.host,6,&node,sizeof(node));
+        }
+        if(settings_.browser_observation && p.connected && p.connected(p.host,7) && p.can_publish(p.host,7,1)) {
+            PlaybackPresented accepted{frame.ticket,frame.ordinal,frame.pose.direction,pending.order.identity};
+            p.publish(p.host,7,&accepted,sizeof(accepted));
         }
     }
     bool ordered(const ToolRowPortAccess& p) {

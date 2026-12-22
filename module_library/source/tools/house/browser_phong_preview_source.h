@@ -1,6 +1,7 @@
 #pragma once
 #include "browser_phong_preview.h"
 #include "browser_phong_preview_settings.h"
+#include "browser_archived_view.h"
 #include <fstream>
 #include <sstream>
 #include <cmath>
@@ -10,10 +11,6 @@ namespace studio::machines {
 // scene. This probe is a real packed mesh range from the installed package.
 // It is independent of the live/full HDR camera and provides the initial
 // measured remote worker receipt before further rendering is assigned.
-struct BrowserPreviewBootstrap {
-    BrowserPhongPreviewOrder draw{};
-    std::array<std::vector<std::uint8_t>,7> resources{};
-};
 inline std::optional<BrowserPreviewBootstrap> browser_preview_bootstrap(const std::filesystem::path& package,
     std::uint64_t base,std::uint64_t result_address,std::uint64_t width=160,std::uint64_t height=160) {
     std::ifstream scene(package/"render-scene.sdl.txt");std::string line;
@@ -48,7 +45,7 @@ inline std::optional<BrowserPreviewBootstrap> browser_preview_bootstrap(const st
         -(low[0]+high[0])*.5f*scale,-(low[1]+high[1])*.5f*scale,-(low[2]+high[2])*.5f*scale,1};
     BrowserPreviewBootstrap source;
     auto& draw=source.draw;draw.base=base;draw.first=first;draw.vertices=vertices;draw.instances=1;draw.poses=poses.size();
-    draw.width=width;draw.height=height;draw.writes=127;draw.model_view=identity;draw.model_view_projection=mvp;
+    draw.width=width;draw.height=height;draw.writes=255;draw.ranges=1;draw.model_view=identity;draw.model_view_projection=mvp;
     draw.result={result_address,0,width*height*4};
     const auto copy=[&](std::size_t slot,const void* data,std::size_t bytes) {
         const auto* start=static_cast<const std::uint8_t*>(data);
@@ -63,6 +60,7 @@ inline std::optional<BrowserPreviewBootstrap> browser_preview_bootstrap(const st
         if(data.empty() || data.size()>(32ull<<20) || bytes>32ull*1024*1024-data.size())return {};
         bytes+=data.size();copy(i+3,data.data(),data.size());
     }
+    const BrowserPreviewRange range{first,0,vertices,0,1};copy(7,&range,sizeof(range));
     return source;
 }
 
@@ -77,19 +75,20 @@ public:
     void shutdown() override{}
     void tick(double,HostAPI&) override{}
     void render(RenderContext&) override{}
-    int32_t row_port_count() const override{return 4;}
+    int32_t row_port_count() const override{return 5;}
     ToolRowPort row_port(int32_t pin) const override {
         if(pin==0)return {ToolPortKind::Argument,0.f,.2f,"qualified browser",sizeof(BrowserPreviewJoin)};
         if(pin==1)return {ToolPortKind::Return,1.f,.2f,"preview library order",8};
         if(pin==2)return {ToolPortKind::Argument,0.f,.8f,"preview settled",sizeof(Library::Settled)};
         if(pin==3)return {ToolPortKind::Return,1.f,.8f,"browser preview frame",8};
+        if(pin==4)return {ToolPortKind::Argument,0.f,.95f,"accepted browser view",sizeof(PlaybackPresented)};
         return {};
     }
     void execute_stack(ToolStackContext& context) override {
         context.succeeded=true;if(!context.row_ports)return;const auto& ports=*context.row_ports;
         if(frame_) {
             if(ports.can_publish(ports.host,3,1)&&ports.publish(ports.host,3,&frame_,sizeof(frame_))) {
-                frame_=0;if(second_){active_=false;return;}second_=true;draw_.writes=0;stage_=Stage::order;
+                frame_=0;if(!qualification_||second_){active_=false;if(pending_view_)last_view_=std::exchange(pending_view_,{});return;}second_=true;draw_.writes=0;stage_=Stage::order;
             }
             return;
         }
@@ -98,10 +97,11 @@ public:
             while(ports.consume(ports.host,2,&settled,sizeof(settled),&bytes)) {
                 if(bytes!=sizeof(settled)||settled[0]!=config_.card || settled[1]!=waiting_address_ || settled[2]!=waiting_generation_)continue;
                 waiting_=false;
-                if(settled[3]) {std::fprintf(stderr,"[browser preview] library rejected qualification work %llu\n",static_cast<unsigned long long>(settled[3]));active_=false;return;}
-                if(stage_==Stage::card){card_ready_=true;stage_=Stage::inputs;}
-                else if(stage_==Stage::inputs){++written_;if(written_==7){source_.reset();stage_=Stage::result;}}
-                else if(stage_==Stage::result){result_ready_=true;stage_=Stage::order;}
+                if(settled[3]) {std::fprintf(stderr,"[browser preview] library rejected work %llu\n",static_cast<unsigned long long>(settled[3]));active_=false;resident_.reset();pending_view_.reset();return;}
+                if(stage_==Stage::card){card_ready_=true;stage_=Stage::allocate_inputs;}
+                else if(stage_==Stage::allocate_inputs){++allocated_;if(allocated_==limits_.size())stage_=Stage::result;}
+                else if(stage_==Stage::result){result_ready_=true;stage_=Stage::write_inputs;}
+                else if(stage_==Stage::write_inputs)++written_;
                 else if(stage_==Stage::order)stage_=Stage::work;
                 else {take_frame();return;}
                 break;
@@ -110,20 +110,48 @@ public:
         }
         if(!active_) {
             BrowserPreviewJoin join{};std::size_t bytes{};
-            if(!ports.consume(ports.host,0,&join,sizeof(join),&bytes) || bytes!=sizeof(join) || !join.request || !join.account)return;
-            if(written_<7) {
+            if(ports.consume(ports.host,0,&join,sizeof(join),&bytes)) {
+                if(bytes!=sizeof(join) || !join.request || !join.account)return;
+                identity_=join.identity;qualification_=true;second_=false;last_view_.reset();pending_view_.reset();
                 source_=browser_preview_bootstrap(std::filesystem::u8path(config_.package),base_,result_address_);
-                if(!source_) {std::fprintf(stderr,"[browser preview] authored qualification range unavailable\n");return;}
-                draw_=source_->draw;
+            } else {
+                if(config_.archive.empty() || !identity_[0])return;
+                PlaybackPresented view{};
+                if(!ports.consume(ports.host,4,&view,sizeof(view),&bytes) || bytes!=sizeof(view) || view.identity!=identity_)return;
+                if(last_view_ && last_view_->take_ticket==view.take_ticket && last_view_->frame_ordinal==view.frame_ordinal &&
+                   last_view_->direction==view.direction)return;
+                qualification_=false;second_=false;
+                source_=archived_.prepare(std::filesystem::u8path(config_.archive),view,base_,result_address_,resident_?&*resident_:nullptr,
+                    resident_ranges_,640,360,std::filesystem::u8path(config_.package));
+                if(source_)pending_view_=view;
             }
-            draw_.writes=127;second_=false;active_=true;
-            stage_=!card_ready_?Stage::card:written_<7?Stage::inputs:!result_ready_?Stage::result:Stage::order;
+            if(!source_)return;
+            draw_=source_->draw;
+            if(draw_.result.capacity>result_limit_) {source_.reset();return;}
+            for(std::size_t i=0;i<limits_.size();++i)if(draw_.resources[i].capacity>limits_[i]){source_.reset();return;}
+            active_=true;written_=0;
+            stage_=!card_ready_?Stage::card:allocated_<limits_.size()?Stage::allocate_inputs:!result_ready_?Stage::result:Stage::write_inputs;
+        }
+        if(stage_==Stage::write_inputs&&!waiting_) {
+            // Each retained scratch address has a fixed extent. Update only
+            // the owner's selected ranges and leave the remaining bytes alone.
+            while(written_<limits_.size() && !(draw_.writes&(1ull<<written_)))++written_;
+            if(written_==limits_.size()) {
+                if(draw_.writes && source_) {
+                    const auto& range_bytes=source_->resources[7];
+                    resident_ranges_.resize(std::size_t(draw_.ranges));
+                    if(range_bytes.size()!=resident_ranges_.size()*sizeof(BrowserPreviewRange))throw std::runtime_error("Browser preview range directory differs from its source");
+                    std::memcpy(resident_ranges_.data(),range_bytes.data(),range_bytes.size());
+                }
+                resident_=draw_;source_.reset();stage_=Stage::order;
+            }
         }
         if(!ports.can_publish(ports.host,1,1))return;
         if(!token_) {
             if(stage_==Stage::card)make_request(Library::Operation::Card,0,nullptr,0,32ull<<20);
-            else if(stage_==Stage::inputs){const auto& bytes=source_->resources[written_];make_request(Library::Operation::Write,base_+written_,bytes.data(),bytes.size());}
-            else if(stage_==Stage::result)make_request(Library::Operation::Allocate,result_address_,nullptr,0,draw_.result.capacity);
+            else if(stage_==Stage::allocate_inputs)make_request(Library::Operation::Allocate,base_+allocated_,nullptr,0,limits_[allocated_]);
+            else if(stage_==Stage::result)make_request(Library::Operation::Allocate,result_address_,nullptr,0,result_limit_);
+            else if(stage_==Stage::write_inputs){const auto& bytes=source_->resources[written_];make_request(Library::Operation::WriteRegion,base_+written_,bytes.data(),bytes.size());}
             else if(stage_==Stage::order)make_request(Library::Operation::Write,order_address_,&draw_,sizeof(draw_));
             else {
                 waiting_address_=order_address_;waiting_generation_=++generation_;
@@ -135,7 +163,7 @@ public:
         if(token_&&ports.publish(ports.host,1,&token_,sizeof(token_))){token_=0;waiting_=true;}
     }
 private:
-    enum class Stage{card,inputs,result,order,work};
+    enum class Stage{card,allocate_inputs,result,write_inputs,order,work};
     void make_request(Library::Operation operation,std::uint64_t address,const void* value,std::size_t bytes,std::uint64_t quota=0) {
         const std::array<std::uint64_t,Library::kRequestWords> header{std::uint64_t(operation),config_.card,1,address,quota};
         const std::uint64_t shape[]{sizeof(header)+bytes};token_=nodus_tensor_create(NODUS_DTYPE_U8,1,shape);
@@ -152,10 +180,16 @@ private:
         }
     }
     static constexpr std::uint64_t base_=6000,order_address_=6010,result_address_=6011;
+    static constexpr std::array<std::uint64_t,8> limits_{19ull<<20,4ull<<20,4ull<<20,256ull<<10,256ull<<10,256ull<<10,256ull<<10,2ull<<20};
+    static constexpr std::uint64_t result_limit_=1ull<<20;
     Library& library_;BrowserPreviewHostSettings config_;
     BrowserPhongPreviewOrder draw_{};std::optional<BrowserPreviewBootstrap> source_;
+    BrowserArchivedView archived_;std::optional<BrowserPhongPreviewOrder> resident_;
+    std::vector<BrowserPreviewRange> resident_ranges_;
+    std::optional<PlaybackPresented> last_view_,pending_view_;
+    std::array<char,64> identity_{};
     std::uint64_t token_{},frame_{},waiting_address_{},waiting_generation_{},generation_{1ull<<55};
-    std::size_t written_{};Stage stage_{Stage::card};
-    bool card_ready_{},result_ready_{},active_{},waiting_{},second_{};
+    std::size_t written_{},allocated_{};Stage stage_{Stage::card};
+    bool card_ready_{},result_ready_{},active_{},waiting_{},second_{},qualification_{};
 };
 }

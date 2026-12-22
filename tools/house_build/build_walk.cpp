@@ -605,6 +605,11 @@ void lay_walker(HouseBuild& h) {
                     playback.reserved.push_back(std::move(identity));
                 }
                 playback.refinement_observation=placed(h,recorder+"/Refinement")>=0;
+                std::string browser_source;
+                for(auto& rack:h.lines_of("map_compute_rack")) {
+                    std::string name;if(rack>>std::quoted(name) && placed(h,name+"/Browser preview source")>=0)browser_source=name+"/Browser preview source";
+                }
+                playback.browser_observation=!browser_source.empty();
                 playback.navigation=nav;
                 playback.navigation.solids.clear(); // room resolution only, no routing search
                 playback.navigation.object_faces.clear();
@@ -619,6 +624,10 @@ void lay_walker(HouseBuild& h) {
                     h.cable("@"+playback_board+".playback_presented:accepted node observation > @"+recorder+
                             "/Refinement.archive_refinement_candidates:accepted node observation",
                             "bytes 16 slots 4 keep 4 empty skip");
+                if(playback.browser_observation)
+                    h.cable("@"+playback_board+".playback_presented:accepted browser view > @"+browser_source+
+                            ".browser_phong_preview_source:accepted browser view",
+                            "bytes 104 slots 2 keep 2 empty skip");
                 if (!h.has("map_data_dish")) {
                     boundary_in(canvas,"playback_presented",presented,port(presented_row,0),fifo(sizeof(studio::machines::PlaybackPresented),64));
                     boundary_in(canvas,"playback_events",presented,port(presented_row,4),fifo(sizeof(studio::machines::PlaybackEvent),64));
