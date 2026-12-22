@@ -82,6 +82,19 @@ int main() {
     assert(p.take<MapOrder>(1).a==1);
     event.direction={0.,0.,-1.}; p.send(0,event); p.run(*row);
     assert(p.take<MapOrder>(1).a==1);
+    // A use is the current displayed frame, not arbitrary historical footage or a caller-supplied world pose.
+    auto use=event;use.direction={-1.,0.,0.};
+    p.send(4,PlaybackEvent{PlaybackEvent::use,0,use});p.run(*row);
+    assert(p.outputs[5].empty());
+    p.available[5]=true;p.run(*row);
+    const auto use_event=p.take<MapPlaybackEvent>(5);
+    assert(use_event.kind==MapPlaybackEvent::use);
+    const auto& admitted=use_event.frame;
+    assert(admitted.identity==event.identity&&admitted.room==1&&admitted.eye==Vec({4.,4.65,1.})&&admitted.direction==use.direction);
+    use.frame_ordinal=1;p.send(4,PlaybackEvent{PlaybackEvent::use,0,use});p.run(*row);
+    assert(p.outputs[5].empty());
+    use=event;use.identity.fill(0);std::copy_n("Unknown",7,use.identity.begin());
+    p.send(4,PlaybackEvent{PlaybackEvent::use,0,use});p.run(*row);assert(p.outputs[5].empty());
     // A reliable shot click may follow later transient presentations. Native history
     // proves the actual frame, and the trusted recorded eye is the only origin.
     PlaybackTrigger click{};
@@ -113,6 +126,18 @@ int main() {
     p.send(0,event); p.run(*row); p.take<MapOrder>(1);
     p.send(2,click); p.run(*row);
     assert(p.take<ShotRequest>(3).ticket==4);
+    // The shared event lane preserves presentation, use and trigger ordering even when map output is full.
+    auto ordered=event;ordered.identity.fill(0);std::copy_n("Ordered",7,ordered.identity.begin());
+    ordered.frame_ordinal=0;ordered.direction={0.,0.,1.};
+    p.available[5]=false;
+    p.send(4,PlaybackEvent{PlaybackEvent::present,0,ordered});
+    p.send(4,PlaybackEvent{PlaybackEvent::use,0,ordered});
+    p.send(4,PlaybackEvent{PlaybackEvent::trigger,0,ordered,click.calibre});
+    p.run(*row);assert(p.outputs[5].empty()&&p.outputs[3].empty()&&p.inputs[4].size()==2);
+    p.available[5]=true;p.run(*row);
+    const auto move_event=p.take<MapPlaybackEvent>(5),ordered_use=p.take<MapPlaybackEvent>(5);
+    assert(move_event.kind==MapPlaybackEvent::present&&ordered_use.kind==MapPlaybackEvent::use&&ordered_use.frame.eye==Vec({1.,1.65,1.}));
+    assert(p.take<ShotRequest>(3).ticket==5);
     std::filesystem::remove(take/"camera.frames");
     std::filesystem::remove(take/"panorama.pose");
     std::filesystem::remove(take); std::filesystem::remove(root);

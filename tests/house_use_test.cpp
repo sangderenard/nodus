@@ -297,7 +297,10 @@ void independent_walker_channels() {
     WalkCollideSettings config;
     config.player=true;config.separate_bake=true;
     config.eye={1.,WalkActor::eye_height,1.};config.target={2.,WalkActor::eye_height,1.};
-    config.world.poses={identity};config.world.minimum={-10.,-2.,-10.};config.world.maximum={10.,5.,10.};
+    config.world.poses={identity,identity};config.world.minimum={-10.,-2.,-10.};config.world.maximum={10.,5.,10.};
+    Collider obstruction{};obstruction.pose=1;obstruction.center={6.,1.65,2.};obstruction.radius={.1,.5,.5};
+    obstruction.axes={Vec{1.,0.,0.},Vec{0.,1.,0.},Vec{0.,0.,1.}};
+    config.world.colliders.push_back(obstruction);
     config.places.push_back({"yard",{{{-10.,0.,-10.},{20.,0.,0.},{0.,0.,20.}}}});
     config.local_room=0;
     config.actors={{"NN-1",{3.,WalkActor::eye_height,1.},0},{"NN-2",{4.,WalkActor::eye_height,1.},0}};
@@ -341,25 +344,33 @@ void independent_walker_channels() {
     assert(moved.a==0 && moved.feet[0]==2. && moved.feet[2]==2.);
     assert(pins.outputs[bake+3].empty());
     while(!pins.outputs[7].empty())nodus_tensor_destroy(pins.take<std::uint64_t>(7));
+    // An admitted remote ray is clipped by the actual live collider from the remote eye,
+    // with neither local nor bake walker being moved to generate it.
+    pins.available[tool.actor_use_pin()+1]=true;
+    const AdmittedUse use{7,{5.,1.65,2.},{1.,0.,0.}};
+    pins.send(tool.actor_use_pin(),use);pins.run(tool,&object);
+    const auto aimed=pins.take<ActorUseRay>(tool.actor_use_pin()+1);
+    assert(aimed.actor==7&&aimed.ray.eye==use.eye&&aimed.ray.blocked_pose==1&&std::abs(aimed.ray.reach-.9)<1e-5);
+    assert(pins.outputs[tool.local_move_pin()].empty()&&pins.outputs[bake+3].empty());
 }
 
 void local_map_occupant() {
     auto map=std::unique_ptr<ITool>(make_house_map());
     MemoryOutputArchive saved;
-    assert((HouseMapSettings{0,2,64}.serialize(saved)));
+    assert((HouseMapSettings{0,3,64}.serialize(saved)));
     MemoryInputArchive input(saved.bytes);
     assert(map->deserialize(input));
     struct State {
         std::map<std::string,std::vector<std::int64_t>> i64;
-        std::vector<double> feet=std::vector<double>(6);
+        std::vector<double> feet=std::vector<double>(9);
     } state;
     for(const auto* name:{"at","revision","step_pending","occupant_count","occupant_selected","occupant_seek",
          "monitor_floor","monitor_floors","monitor_zoom","monitor_pan_x","monitor_pan_y","monitor_follow",
          "panel_command","panel_value"}) state.i64[name]={0};
     state.i64["occupant_count"]={1};
-    state.i64["occupant_flags"]={0,0};
-    state.i64["occupant_room"]={0,0};
-    state.i64["occupant_identity"].resize(128);
+    state.i64["occupant_flags"]={0,0,0};
+    state.i64["occupant_room"]={0,0,0};
+    state.i64["occupant_identity"].resize(192);
     const std::string local_identity="Player";
     std::ranges::copy(local_identity,state.i64["occupant_identity"].begin());
     ToolTableObject object{&state,nullptr,[](void* host,const char* name,std::uint64_t* count,const char** storage)->void* {
@@ -376,7 +387,7 @@ void local_map_occupant() {
     pins.available[avatar_pin]=pins.available[network_pin]=true;
     auto projector=std::unique_ptr<ITool>(make_avatar_projector());
     MemoryOutputArchive bodies;
-    assert((AvatarProjectorSettings{{10,11}}.serialize(bodies)));
+    assert((AvatarProjectorSettings{{10,11,12}}.serialize(bodies)));
     MemoryInputArchive body_settings(bodies.bytes);
     assert(projector->deserialize(body_settings));
     Ports projection;
@@ -390,7 +401,7 @@ void local_map_occupant() {
     assert(avatar_state!=network_state);
     NodusTensorDesc state_desc{};
     assert(nodus_tensor_describe(network_state,&state_desc)==NODUS_OK && state_desc.dtype==NODUS_DTYPE_F64);
-    std::array<double,map_state::header+2*(map_state::slot_values+64)> snapshot{};
+    std::array<double,map_state::header+3*(map_state::slot_values+64)> snapshot{};
     assert(nodus_tensor_read(network_state,0,snapshot.data(),sizeof(snapshot))==sizeof(snapshot));
     assert(snapshot[map_state::count]==1. && snapshot[map_state::header+1]==1. && snapshot[map_state::header+2]==4.);
     nodus_tensor_destroy(network_state);
@@ -402,6 +413,7 @@ void local_map_occupant() {
     const auto local_body=projection.take<WalkEdit>(3),empty_body=projection.take<WalkEdit>(3);
     assert(local_body.index==10 && local_body.values[12]==4. && local_body.values[14]==3. && local_body.values[0]==1.);
     assert(empty_body.index==11 && empty_body.values[0]==0. && empty_body.values[15]==1.);
+    assert(projection.take<WalkEdit>(3).index==12);
     MapOrder web{MapOrder::occupant,0,0};
     web.feet={1.,0.,2.};
     std::ranges::copy(std::string_view("web-test"),web.identity.begin());
@@ -414,6 +426,43 @@ void local_map_occupant() {
     const auto web_body=projection.take<WalkEdit>(3);
     assert(web_body.index==11 && web_body.values[12]==1. && web_body.values[14]==2. && web_body.values[0]==1.);
     assert(projection.outputs[3].empty());
+    MapOrder second{MapOrder::occupant,0,0};second.feet={3.,0.,4.};
+    std::ranges::copy(std::string_view("web-second"),second.identity.begin());
+    pins.send(map_console::pins+5,second);pins.run(*map,&object);
+    nodus_tensor_destroy(pins.take<std::uint64_t>(network_pin));
+    projection.send(2,pins.take<std::uint64_t>(avatar_pin));projection.run(*projector);
+    assert(projection.take<WalkEdit>(3).index==12);
+    const int use_pin=map_console::pins+10,admit_pin=map_console::pins+11;
+    const MapUseCandidate request{web.identity,0,web.feet,{1.,WalkActor::eye_height,2.},{1.,0.,0.}};
+    pins.send(use_pin,MapPlaybackEvent{MapPlaybackEvent::use,request});pins.run(*map,&object);
+    assert(pins.inputs[use_pin].size()==1); // the admission wire is pressured
+    pins.available[admit_pin]=true;pins.run(*map,&object);
+    assert(pins.take<AdmittedUse>(admit_pin).actor==1);
+    auto other=request;other.identity=second.identity;other.feet=second.feet;other.eye={3.,WalkActor::eye_height,4.};
+    pins.send(use_pin,MapPlaybackEvent{MapPlaybackEvent::use,other});pins.run(*map,&object);
+    assert(pins.take<AdmittedUse>(admit_pin).actor==2);
+    other.eye[0]+=1.;pins.send(use_pin,MapPlaybackEvent{MapPlaybackEvent::use,other});pins.run(*map,&object);
+    assert(pins.outputs[admit_pin].empty());
+    // A later presentation in the same FIFO cannot overtake the preceding action admission.
+    auto intermediate=request;intermediate.feet[0]=2.;intermediate.eye[0]=2.;
+    pins.send(use_pin,MapPlaybackEvent{MapPlaybackEvent::present,intermediate});
+    pins.send(use_pin,MapPlaybackEvent{MapPlaybackEvent::use,intermediate});
+    pins.send(use_pin,MapPlaybackEvent{MapPlaybackEvent::present,request});
+    pins.run(*map,&object);
+    const auto ordered_use=pins.take<AdmittedUse>(admit_pin);
+    assert(ordered_use.actor==1&&ordered_use.eye==intermediate.eye&&state.feet[3]==request.feet[0]);
+    state.i64["occupant_flags"][1]=map_console::frozen;
+    pins.send(use_pin,MapPlaybackEvent{MapPlaybackEvent::use,request});pins.run(*map,&object);
+    assert(pins.outputs[admit_pin].empty());
+    state.i64["occupant_flags"][1]=map_console::banned;
+    pins.send(use_pin,MapPlaybackEvent{MapPlaybackEvent::use,request});pins.run(*map,&object);
+    assert(pins.outputs[admit_pin].empty());
+    while(!pins.outputs[network_pin].empty())nodus_tensor_destroy(pins.take<std::uint64_t>(network_pin));
+    while(!pins.outputs[avatar_pin].empty()) {
+        projection.send(2,pins.take<std::uint64_t>(avatar_pin));projection.run(*projector);
+    }
+    const auto banned_body=projection.take<WalkEdit>(3);
+    assert(banned_body.index==11&&banned_body.values[0]==0.&&projection.outputs[3].empty());
     state.i64["occupant_flags"][0]=map_console::frozen;
     moved.feet={6.,0.,5.};
     pins.send(local_pin,moved);

@@ -126,6 +126,15 @@ void controls() {
     const auto neutral=input.take<NodusShellPointer>(5);
     assert(neutral.rgba[0]==neutral.rgba[2]);
     assert(input.outputs[1].empty() && input.outputs[3].empty());
+    // Two different admitted actors use the identical physical face. A miss retains the custody slot.
+    input.send(6,ActorUseRay{ray,2});input.send(6,ActorUseRay{ray,3});
+    input.run(*desk);
+    assert(input.take<BoardControl>(1).op==BoardControl::pulse&&input.take<BoardControl>(1).op==BoardControl::pulse);
+    input.send(6,ActorUseRay{blocked,3});input.run(*desk);
+    assert(input.outputs[7].empty());
+    input.available[7]=true;input.run(*desk);
+    const auto remote_miss=input.take<ActorUseRay>(7);
+    assert(remote_miss.actor==3&&remote_miss.ray.reach==blocked.reach);
 
     // Existing machine port records use the same aimed surface and backpressure.
     auto mixed=std::unique_ptr<ITool>(make_control_desk());

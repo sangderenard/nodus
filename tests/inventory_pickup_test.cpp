@@ -360,9 +360,11 @@ int main() {
     Ports lift; lift.available[1]=lift.available[8]=true;
     lift.run(*inventory);
     assert(lift.take<std::uint8_t>(8)==0);
-    lift.send(0,InventoryOrder{1,0,1,0}); // held by a different actor
+    lift.available[4]=true;
+    lift.send(9,ActorUseRay{aimed,0}); // a different admitted actor picks up the same authored key
     lift.run(*inventory);
-    assert(lift.take<InventoryReceipt>(1).result==1 && lift.outputs[8].empty());
+    assert(state(lift,4)[3]==1 && lift.outputs[8].empty());
+    lift.available[4]=false;
     lift.send(0,InventoryOrder{2,0,7,0}); // return to its authored place
     lift.send(6,aimed);
     lift.available[8]=false;
