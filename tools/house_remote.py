@@ -147,7 +147,6 @@ class DataPort:
         return self.received.popleft() if self.received else None
 
     def poll(self):
-        self.connect()
         if self.socket is None:return
         try:
             while self.pending:
@@ -318,6 +317,10 @@ class GraphTransport:
         while not self.stop.is_set():
             with self.lock:
                 self.load_ports()
+            # Socket reconnects can take a full timeout per lane when the
+            # native house is between runs. Keep archive HTTP reads available.
+            for connection in self.ports.values():connection.connect()
+            with self.lock:
                 was_ready=self.native_ready()
                 for connection in self.ports.values():connection.poll()
                 if was_ready and not self.native_ready():
