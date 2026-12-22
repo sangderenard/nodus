@@ -4,12 +4,13 @@
 using namespace studio::machines;
 
 int main() {
-    const auto log=std::filesystem::temp_directory_path()/
+    const auto root=std::filesystem::temp_directory_path()/
         ("nodus-archive-input-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     struct Cleanup {
         std::filesystem::path log;
         ~Cleanup(){std::error_code error;std::filesystem::remove_all(log,error);}
-    } cleanup{log};
+    } cleanup{root};
+    const auto log=root/"geometry-log";
     constexpr std::uint64_t stream=11;
     const auto directory=log/"geometry-11";
     std::filesystem::create_directories(directory);
@@ -34,9 +35,12 @@ int main() {
             write(packets,item) && (content.empty() || bool(packets.write(reinterpret_cast<const char*>(content.data()),content.size()))) &&
             write(index,entry);
     };
+    const ArchivedRenderExposure arrival{0,0,ArchivedExposureKind::arrival,0.,1,0};
+    const auto arrival_bytes=std::span(reinterpret_cast<const std::uint8_t*>(&arrival),sizeof(arrival));
     if(!append(11,0,render_selected_exposure_channel,bytes) ||
        !append(12,11,40,bytes) ||
-       !append(13,12,render_selected_exposure_channel,{}))return 2;
+       !append(13,12,render_selected_exposure_channel,{}) ||
+       !append(14,13,render_selected_exposure_channel,arrival_bytes))return 2;
     packets.close();index.close();
     const auto inherited=geometry_archive_latest_input(log,{stream,12},render_selected_exposure_channel);
     if(!inherited || inherited->reference.sequence!=11 || inherited->range.bytes!=sizeof(exposure))return 3;
@@ -46,7 +50,36 @@ int main() {
     if(!empty || empty->range.bytes || empty->reference.sequence!=13 ||
        geometry_archive_exact_input<ArchivedRenderExposure>(log,{stream,13},render_selected_exposure_channel))return 5;
     if(geometry_archive_latest_input(log,{stream,13},66) ||
-       geometry_archive_latest_input(log,{stream,14},render_selected_exposure_channel))return 6;
+       geometry_archive_latest_input(log,{stream,15},render_selected_exposure_channel))return 6;
     if(valid_archived_render_exposure({0,5,ArchivedExposureKind::traversal,-2.,1,0}) ||
        !valid_archived_render_exposure({0,0,ArchivedExposureKind::arrival,0.,1,0}))return 7;
+
+    const auto vcr=root/"vcr",take=vcr/"take-42";
+    std::filesystem::create_directories(take);
+    {
+        std::ofstream camera(take/"camera.frames",std::ios::binary);
+        const RecordedCameraHeader header{house::magic("VCPF"),1,42};
+        if(!write(camera,header) ||
+           !write(camera,RecordedCameraFrame{0,{123,{1,2,3},{1,0,0},1,0}}) ||
+           !write(camera,RecordedCameraFrame{1,{124,{1,2,4},{1,0,0},1,0}}))return 8;
+        std::ofstream geometry(take/"geometry.frames",std::ios::binary);
+        const RecordedGeometryHeader geometry_header{house::magic("VCGF"),1,42};
+        if(!write(geometry,geometry_header) ||
+           !write(geometry,RecordedGeometryChange{0,123,{stream,12}}))return 9;
+        std::ofstream panorama(take/"panorama.pose",std::ios::binary);
+        const RecordedPanoramaPose pose{house::magic("VCPP"),1,{42,{1,2,3},1,640,320},55};
+        if(!write(panorama,pose))return 10;
+        std::ofstream panorama_geometry(take/"panorama.geometry",std::ios::binary);
+        if(!write(panorama_geometry,RecordedPanoramaGeometry{house::magic("VCPG"),1,42,55,{stream,14}}))return 11;
+    }
+    ArchiveRefinementRequest request{{{42,0},1,0},640,320};
+    const auto selected=archived_refinement_exposure(vcr,request);
+    if(!selected || selected->ev!=-2.)return 12;
+    request.variant.node.frame_ordinal=1;
+    if(archived_refinement_exposure(vcr,request))return 13;
+    request.variant.node.frame_ordinal=playback_panorama_frame;
+    const auto node=archived_refinement_exposure(vcr,request);
+    if(!node || node->kind!=ArchivedExposureKind::arrival || node->ev!=0.)return 14;
+    request.variant.exposure_variant=1;
+    if(archived_refinement_exposure(vcr,request))return 15;
 }

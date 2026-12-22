@@ -11,6 +11,7 @@
 #include "pose_change.h"
 #include "data_dish.h"
 #include "archive_gl_geometry_views.h"
+#include "archived_render_exposure.h"
 #include "house/light_board.h"
 #include "house/heavens_ephemeris.h"
 #include "house/heavens_atmosphere.h"
@@ -4267,13 +4268,20 @@ private:
             }
             const auto fail = open(assigned?&identity:nullptr,policy);
             if (!fail.empty()) throw std::runtime_error(fail);
-            send_geometry(context);
             const auto& a = s_.phong.addresses;
+            // A retained capture publishes the selected exposure with its
+            // source geometry immediately before drawing it. Other tickets
+            // continue to publish their ordinary geometry changes.
+            const bool deferred_geometry=s_.record_environment==2 &&
+                (t[1]==a.frame || (a.panorama && t[1]==a.panorama));
+            if(deferred_geometry)current_geometry_={};
+            else send_geometry(context);
             if (t[1] == a.frame) completed=frame(context);
             else if (t[1] == a.slime) slime(context);
             else if (t[1] == a.image) image(context);
             else if (a.panorama && t[1] == a.panorama) completed=panorama_job(context);
             else throw std::runtime_error("The Phong raster row does not draw this order");
+            if(deferred_geometry && !current_geometry_.sequence)send_geometry(context);
         } catch (const std::exception& e) {
             std::fprintf(stderr,"[phong_raster] %s\n",e.what());
             status = kTerminalWorkFailure;
@@ -4500,6 +4508,12 @@ private:
                 // and adaptive eye as a stationary node.
                 const int travel_height=std::min(width,s_.preview_panorama?320:2048);
                 const int travel_width=2*travel_height;
+                if(s_.record_environment==2) {
+                    const ArchivedRenderExposure exposure{draw->frame_order,std::uint32_t(feed+1),
+                        ArchivedExposureKind::traversal,draw->ev,std::uint32_t(s_.preview_panorama),0};
+                    remember_render_input(render_selected_exposure_channel,render_object(exposure));
+                    send_geometry(context);
+                }
                 captured=capture_panorama(raster_,draw->eye,travel_width,travel_height,draw->ev,s_.preview_panorama);
                 pending_camera_pose_={frame_order,draw->eye,unit(draw->direction),1,0};
                 pending_environment_=recorded_environment();
@@ -4616,10 +4630,17 @@ private:
         std::memcpy(&result.request,held->data(),sizeof(result.request));
         result.render_generation=generation_;
         try {
-            const auto view=read_view(s_.phong.addresses.view+(ports->connected && ports->connected(ports->host,raster_bake_video_pin) ? phong_bake_feed+1 : 1),raster_.studio()->scene().placements.size());
+            const std::uint32_t slot=ports->connected && ports->connected(ports->host,raster_bake_video_pin) ? phong_bake_feed+1 : 1;
+            const auto view=read_view(s_.phong.addresses.view+slot,raster_.studio()->scene().placements.size());
             const auto exposure=view?view->plan.exposure:0.;
-            const auto pixels=capture_panorama(raster_,result.request.eye,int(result.request.width),int(result.request.height),exposure,
-                s_.preview_panorama && result.request.width<=1024);
+            const bool preview=s_.preview_panorama && result.request.width<=1024;
+            if(s_.record_environment==2) {
+                const ArchivedRenderExposure selected{view?view->frame_order:0,view?slot:0,
+                    ArchivedExposureKind::arrival,exposure,std::uint32_t(preview),0};
+                remember_render_input(render_selected_exposure_channel,render_object(selected));
+                send_geometry(context);
+            }
+            const auto pixels=capture_panorama(raster_,result.request.eye,int(result.request.width),int(result.request.height),exposure,preview);
             result.pixels=make_frame(pixels,result.request.width,result.request.height);
         } catch (const std::exception& error) {
             std::fprintf(stderr,"[phong_raster] panorama %llu: %s\n",static_cast<unsigned long long>(result.request.ticket),error.what());
