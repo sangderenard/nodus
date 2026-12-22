@@ -1,6 +1,7 @@
 #include "house/pather.h"
 #include "house/journey_follow.h"
 #include "house/archive_node.h"
+#include "house/pose_change.h"
 #include <chrono>
 #include <fstream>
 #include <sstream>
@@ -374,6 +375,10 @@ int main(int argc,char** argv) {
         rack.pose=0;rack.center={3,1,3};rack.radius={.5,1.,.5};
         rack.axes={Vec{1,0,0},Vec{0,1,0},Vec{0,0,1}};rack.update(identity);
         object_card.solids={rack};object_card.object_occluders={rack};
+        // Inventory-hidden geometry has a zero linear pose. Its collapsed
+        // box must never become a universal occluder for actual face rays.
+        auto hidden=rack;hidden.pose=3;
+        object_card.object_occluders.push_back(hidden);
         object_card.object_faces={{"lab/rack.front_panel","lab/rack",0,1,{3,1.,3.5},{0,0,1},.25},
                                   {"lab/rack.back_panel","lab/rack",0,2,{3,1.,2.5},{0,0,-1},.25}};
         Routes object_routes;object_routes.install(object_card);
@@ -395,7 +400,8 @@ int main(int argc,char** argv) {
             CHECK(!studio::machines::object_journey_source(archive,click));
             fs::remove(file);fs::remove(take);fs::remove(archive);
         }
-        const auto poses=[](int)->std::optional<Mat>{return identity;};
+        CHECK(!hidden.ray_hit(studio::machines::pose_hidden(),source,click.direction,10.));
+        const auto poses=[](int pose)->std::optional<Mat>{return pose==3?studio::machines::pose_hidden():identity;};
         RoomSearch search;
         const auto front=object_routes.begin_object_journey(click,search,source,poses);
         CHECK(front.action==JourneyAction::approach_object && std::string(front.object)=="lab/rack.front_panel");

@@ -1,5 +1,6 @@
 // The walker's world and its walk. The vertical step is the compiled law, run as its own law row on the walker's table fields.
 #include "walk_world.h"
+#include "pose_change.h"
 #include "tool_api.h"
 
 #include <algorithm>
@@ -65,6 +66,10 @@ void Collider::update(const Mat& matrix) {
 }
 
 std::optional<double> Collider::ray_hit(const Mat& matrix,const Vec& eye,const Vec& heading,double reach) const {
+    // Inventory removes a part by replacing its pose with the native hidden
+    // matrix. Its zero axes do not describe a solid: accepting all three
+    // degenerate slabs would make the hidden part occlude every aimed ray.
+    if(matrix==machines::pose_hidden())return {};
     const auto from=eye-point(matrix,center);
     double enter=.02,leave=reach;
     for(int axis=0;axis<3 && enter<=leave;++axis) {
