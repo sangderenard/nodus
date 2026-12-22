@@ -25,7 +25,9 @@
 #include "native_console.h"
 #include "nodus_headless_abi.h"
 #include "nodus_shell_contract.h"
+#include "kernel_vulkan_runner.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -292,6 +294,20 @@ public:
             }
             if (!nodus_headless_load_file(g_, o_.canvas.c_str())) throw std::runtime_error("native load failed: " + o_.canvas);
             clock_port_=nodus::shell::find_port(g_,nodus_shell_clock);
+            gpu_port_=nodus::shell::find_port(g_,nodus_shell_gpu);
+            if(gpu_port_) {
+                // The same physical adapter enumeration used by the native Vulkan backend.
+                // Merely report a device capability. The placed library still chooses work placement.
+                std::vector<nodus::kernels::VulkanDeviceInfo> devices;
+                if(nodus::kernels::enumerate_vulkan_devices(&devices,nullptr)) {
+                    const auto found=std::find_if(devices.begin(),devices.end(),[](const auto& d){return d.compute;});
+                    if(found!=devices.end()) {
+                        std::snprintf(gpu_.adapter,sizeof(gpu_.adapter),"%s",found->name.c_str());
+                        gpu_.vendor=found->vendor_id;gpu_.device=found->device_id;
+                    }
+                }
+                if(!gpu_.adapter[0])std::fprintf(stderr,"nodus: no native GPU adapter was enumerated for shell.gpu\n");
+            }
             check_edges();
             try {
                 for (const auto& c : o_.compile_hosts) {
@@ -342,6 +358,8 @@ public:
         const auto start=next;
         auto save_after = next;
         while (!stop_requested().load() && (o_.ticks < 0 || ticks_ < o_.ticks)) {
+            if(gpu_port_ && !gpu_sent_ && gpu_.adapter[0])
+                gpu_sent_=nodus_headless_canvas_port_publish(gpu_port_,nodus_shell_gpu,&gpu_,sizeof(gpu_))!=0;
             if(clock_port_) {
                 NodusShellClock clock{};
                 clock.unix_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
@@ -449,6 +467,9 @@ private:
     uint16_t console_port_ = 0;
     NodusHeadlessGraph* g_ = nullptr;
     NodusHeadlessGraph* clock_port_=nullptr;
+    NodusHeadlessGraph* gpu_port_=nullptr;
+    NodusShellGpu gpu_{};
+    bool gpu_sent_=false;
     FILE* out_ = nullptr;
     long long ticks_ = 0;
     bool failed_ = false;
