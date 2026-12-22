@@ -48,6 +48,25 @@ class TransportFixture:
 
 
 class RemoteTransportTest(unittest.TestCase):
+    def test_native_actor_health_is_a_public_observation(self):
+        fixture=TransportFixture({"room":3,"exits":[]},decode_result(RESULT.pack(71,3,9,1,1,71,2,2,1,3,1)))
+        fixture.ports["avatar_health"]=None
+        fixture.avatar_health={2:{"actor":2,"volume_fraction":.6,"pressure":.3,"unconscious":True}}
+        with tempfile.TemporaryDirectory() as folder:
+            server=ThreadingHTTPServer(("127.0.0.1",0),handler_for(fixture,Path(folder),"admin-token",True))
+            thread=threading.Thread(target=server.serve_forever,daemon=True)
+            thread.start()
+            connection=http.client.HTTPConnection("127.0.0.1",server.server_port)
+            try:
+                connection.request("GET","/api/map/health")
+                reply=connection.getresponse()
+                self.assertEqual(reply.status,200)
+                self.assertEqual(json.loads(reply.read()),{"actors":[fixture.avatar_health[2]]})
+                connection.request("GET","/api/decisions")
+                reply=connection.getresponse()
+                self.assertTrue(json.loads(reply.read())["avatar_health"])
+            finally:
+                connection.close();server.shutdown();server.server_close();thread.join()
     def test_public_game_needs_no_token_but_hal_and_admin_do(self):
         fixture=TransportFixture({"room":3,"exits":[]},decode_result(RESULT.pack(71,3,9,1,1,71,2,2,1,3,1)))
         with tempfile.TemporaryDirectory() as folder:

@@ -152,7 +152,7 @@
     const dimensions=Array.from({length:rank},(_,i)=>Number(header.getBigUint64(32+i*8,true)));
     return {dtype,rank,color,origin,dimensions,body:buffer.slice(offset)};
   }
-  function showMapOccupants(packet) {
+  function showMapOccupants(packet,health=[]) {
     if(packet.dtype!==2 || packet.rank!==1 || packet.body.byteLength!==packet.dimensions[0]*8)
       throw Error("Invalid native occupant state");
     const state=new DataView(packet.body), value=i=>state.getFloat64(i*8,true);
@@ -169,7 +169,8 @@
       const item=document.createElement("li");
       const name=identity===avatarIdentity?"You":identity.startsWith("web-")?`Web player ${identity.slice(4,12)}`:identity;
       const roomName=roomId===page?.room?page.name:page?.exits?.find(exit=>exit.destination===roomId)?.name;
-      item.textContent=`${name} · ${roomName??`Room ${roomId}`}${flags&1?" · Frozen":""}`;
+      const reading=health.find(entry=>entry.actor===i);
+      item.textContent=`${name} · ${roomName??`Room ${roomId}`}${flags&8?" · Unconscious":flags&1?" · Frozen":""}${reading?` · Volume ${Math.round(100*reading.volume_fraction)}% · Pressure ${Math.round(100*reading.pressure)}%`:""}`;
       mapOccupants.append(item);
     }
   }
@@ -178,7 +179,11 @@
     mapRefreshing=true;
     try {
       const state=await request("/api/map/state");
-      if(state.status===200)showMapOccupants(nativeFrame(await state.arrayBuffer()));
+      if(state.status===200) {
+        const health=page.avatar_health?await request("/api/map/health",{background:true}):null;
+        const observations=health?.ok?(await health.json()).actors:[];
+        showMapOccupants(nativeFrame(await state.arrayBuffer()),observations);
+      }
       if(page.map_frame) {
         const response=await request("/api/map/frame");
         if(response.status===200) {

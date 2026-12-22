@@ -29,7 +29,8 @@ from portal_catalog import load_portal_catalog
 
 
 REQUEST = struct.Struct("<QiiQ")
-BROWSER_PREVIEW_JOIN = struct.Struct("<QQ")
+AVATAR_HEALTH = struct.Struct("<QddII")
+BROWSER_PREVIEW_JOIN = struct.Struct("<QQ64s")
 BROWSER_PREVIEW_GRANT = struct.Struct("<QQII128s128s")
 BROWSER_PREVIEW_PROGRAM = str(0x535450524556)
 BROWSER_RENDER_MODULES = (
@@ -362,6 +363,7 @@ class GraphTransport:
         self.map_state_packet = None
         self.map_frame_packet = None
         self.environment_state_packet = None
+        self.avatar_health = {}
         self.browser_preview_grants = {}
         self.browser_preview_frame = None
         self.failure = None
@@ -498,6 +500,11 @@ class GraphTransport:
                     self.geometry_delivery.accept(packet)
                 while (packet:=self.consume("data_map_state")) is not None:
                     self.map_state_packet=packet
+                if "avatar_health" in self.ports and self.ports["avatar_health"].socket is None:self.avatar_health.clear()
+                while (packet:=self.consume("avatar_health",AVATAR_HEALTH.size)) is not None:
+                    actor,volume,pressure,unconscious,reserved=AVATAR_HEALTH.unpack(packet)
+                    if not reserved and unconscious in (0,1) and all(math.isfinite(n) and n>=0 for n in (volume,pressure)):
+                        self.avatar_health[actor]={"actor":actor,"volume_fraction":volume,"pressure":pressure,"unconscious":bool(unconscious)}
                 while (packet:=self.consume("data_map_frame")) is not None:
                     self.map_frame_packet=packet
                 while (packet:=self.consume("browser_preview_grant",BROWSER_PREVIEW_GRANT.size)) is not None:
@@ -1062,6 +1069,12 @@ def handler_for(transport, recordings, token, public_game=False):
                 self.end_headers()
                 if body is not None:self.wfile.write(body)
                 return
+            if self.path=="/api/map/health":
+                if "avatar_health" not in getattr(transport,"ports",{}):
+                    return self.json(404,{"error":"Native actor health unavailable"})
+                with transport.lock:
+                    health=list(getattr(transport,"avatar_health",{}).values())
+                return self.json(200,{"actors":health})
             if self.path in ("/api/map/state","/api/map/frame"):
                 name=self.path.rsplit("/",1)[1]
                 if f"data_map_{name}" not in getattr(transport,"ports",{}):
@@ -1140,6 +1153,7 @@ def handler_for(transport, recordings, token, public_game=False):
                         ports=getattr(transport,"ports",{}) if not hasattr(transport,"native_ready") or transport.native_ready() else {}
                         page={**page,"current_node":getattr(transport,"current_node",None),
                               "map_state":"data_map_state" in ports,
+                              "avatar_health":"avatar_health" in ports,
                               "map_frame":"data_map_frame" in ports,
                               "playback_presented":any(name in ports for name in ("playback_events","playback_presented")),
                               "playback_use":"playback_events" in ports,
