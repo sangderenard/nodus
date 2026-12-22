@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <stdexcept>
+#include <string>
 
 namespace house_build {
 
@@ -28,14 +29,17 @@ inline nodus::net::TcpByteStreamConfig policy_stream_config() {
 // `row` is the table's configured tcp_byte_stream row.
 inline void connect_policy_port(NodusHeadlessGraph* top, int table, int row) {
     const auto contact = [&](int pin) { return GP_CANVAS_ROW_PORT_CONTACT_BASE + row * GP_CANVAS_ROW_PORT_STRIDE + pin; };
-    const int port = nodus_headless_declare_canvas_port(top, "graph policy", GP_CANVAS_PORT_HOOK, 0);
+    const int port = nodus_headless_declare_canvas_port(top, "graph_policy", GP_CANVAS_PORT_HOOK, 0);
     const int root = nodus_headless_canvas_root_module(top);
     const NodusHeadlessFifoConfig tensors{8, 4, 0, nodus_headless_abstract_tensor_type_id(), 2, 0, 0};
     const GP_CanvasEdgeDesc ask{table, contact(1), root, port}, answer{root, port, table, contact(0)};
     for (const auto& desc : {ask, answer}) {
-        const auto edge = nodus_headless_add_edge(top, &desc, 0);
-        if (port < 0 || edge < 0 || !nodus_headless_configure_edge_fifo(top, edge, &tensors))
-            throw std::runtime_error("Cannot cable the graph policy port");
+        const bool asking = desc.a_module == table;
+        const auto edge = port < 0 ? -1 : nodus_headless_add_edge(top, &desc, 0);
+        if (edge < 0 || !nodus_headless_configure_edge_fifo(top, edge, &tensors))
+            throw std::runtime_error(std::string("Cannot cable the graph policy port: ") + (asking ? "request" : "answer") +
+                (port < 0 ? " (no hook port)" : edge < 0 ? " (edge refused)" : " (FIFO refused)") +
+                " root=" + std::to_string(root) + " port=" + std::to_string(port) + " table=" + std::to_string(table));
     }
     if (!nodus_headless_set_port_empty(top, table, contact(0), nodus::kPortEmptySkip) ||
         !nodus_headless_set_module_empty_input(top, table, 1))
