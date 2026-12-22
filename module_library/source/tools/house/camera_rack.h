@@ -5,6 +5,9 @@
 #include "row_settings.h"
 
 #include <array>
+#include <algorithm>
+#include <cmath>
+#include <numbers>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -32,7 +35,7 @@ inline constexpr int rack_rigid_pose = 1, rack_solid_candidate = 2, rack_live_me
 struct CameraOptics {
     double focal_mm{}, focus_m{}, f_number{}, gate_width{}, gate_height{};
     double image_distance{}, pupil_radius{}, film_irradiance{};
-    double field(double aspect) const;
+    double field(double aspect) const {return 2.*std::atan(std::min(gate_height,gate_width/aspect)/(2.*image_distance))*180./std::numbers::pi;}
 };
 struct CameraPlan {
     RackVec eye{}, direction{};
@@ -115,6 +118,9 @@ namespace camera_status {
 enum : std::size_t { request, filter_revision, rendered_revision, from_filter, group_revision, detail, sampled,
                      selected_head, mounted, detents /*5*/, instances = detents+5, header };
 // header, then instances group mask values, then the group count and each group's override (-1 default, 0, 1).
+// Internal Phong status additionally carries current player optics after the group data.
+inline constexpr double player_optics_tag=-14.;
+inline constexpr std::size_t player_optics_words=14; // fov, focal, projection, enabled, optics present, eight optics values, then tag
 }
 // Tags closing the Player Camera's replies (replies pin).
 inline constexpr double shadow_reply_packet = -11., light_reply_packet = -12., shot_reply_packet = -13.;

@@ -2,6 +2,7 @@
 #include "browser_phong_preview.h"
 #include "browser_phong_preview_settings.h"
 #include "browser_archived_view.h"
+#include "walk_signals.h"
 #include <fstream>
 #include <sstream>
 #include <cmath>
@@ -67,7 +68,7 @@ inline std::optional<BrowserPreviewBootstrap> browser_preview_bootstrap(const st
 class BrowserPreviewSource final : public ITool {
 public:
     using Library=nodus::gpu::TensorStateLibraryTool;
-    BrowserPreviewSource(Library& library,BrowserPreviewHostSettings config):library_(library),config_(std::move(config)){}
+    BrowserPreviewSource(Library& library,BrowserPreviewHostSettings config):library_(library),config_(std::move(config)),limits_(config_.live_controls?studio_browser_preview_limits:studio_browser_preview_legacy_limits){}
     ~BrowserPreviewSource() override{if(token_)nodus_tensor_destroy(token_);if(frame_)nodus_tensor_destroy(frame_);}
     const char* id_cstr() const noexcept override{return "studio.browser.preview.source";}
     const char* name_cstr() const noexcept override{return "Studio preview qualification source";}
@@ -75,20 +76,30 @@ public:
     void shutdown() override{}
     void tick(double,HostAPI&) override{}
     void render(RenderContext&) override{}
-    int32_t row_port_count() const override{return 5;}
+    int32_t row_port_count() const override{return config_.live_controls?9:5;}
     ToolRowPort row_port(int32_t pin) const override {
-        if(pin==0)return {ToolPortKind::Argument,0.f,.2f,"qualified browser",sizeof(BrowserPreviewJoin)};
+        if(pin==0)return {ToolPortKind::Argument,0.f,.2f,"qualified browser",config_.live_controls?sizeof(BrowserLiveJoin):sizeof(BrowserPreviewJoin)};
         if(pin==1)return {ToolPortKind::Return,1.f,.2f,"preview library order",8};
         if(pin==2)return {ToolPortKind::Argument,0.f,.8f,"preview settled",sizeof(Library::Settled)};
         if(pin==3)return {ToolPortKind::Return,1.f,.8f,"browser preview frame",8};
         if(pin==4)return {ToolPortKind::Argument,0.f,.95f,"accepted browser view",sizeof(PlaybackPresented)};
+        if(config_.live_controls) {
+            if(pin==5)return {ToolPortKind::Return,1.f,.96f,"live mode event",sizeof(PlaybackEvent)};
+            if(pin==6)return {ToolPortKind::Argument,0.f,.97f,"keyed actor camera",sizeof(MapActorMovement)};
+            if(pin==7)return {ToolPortKind::Argument,0.f,.98f,"live geometry reference",sizeof(RecordedGeometryReference)};
+            if(pin==8)return {ToolPortKind::Argument,0.f,.99f,"live actor leave",sizeof(BrowserPreviewJoin)};
+        }
         return {};
     }
     void execute_stack(ToolStackContext& context) override {
         context.succeeded=true;if(!context.row_ports)return;const auto& ports=*context.row_ports;
+        if(config_.live_controls)receive_live(ports);
         if(frame_) {
+            if(request_&&request_==departed_request_){nodus_tensor_destroy(frame_);frame_=0;active_=false;return;}
             if(ports.can_publish(ports.host,3,1)&&ports.publish(ports.host,3,&frame_,sizeof(frame_))) {
-                frame_=0;if(!qualification_||second_){active_=false;if(pending_view_)last_view_=std::exchange(pending_view_,{});return;}second_=true;draw_.writes=0;stage_=Stage::order;
+                frame_=0;if(!qualification_||second_){active_=false;if(pending_view_)last_view_=std::exchange(pending_view_,{});
+                    if(qualification_&&second_&&mode_==BrowserLiveJoin::live)enrollment_=playback_mode_event(PlaybackEvent::live_enter,PlaybackPresented{0,playback_panorama_frame,{},identity_},request_);
+                    return;}second_=true;draw_.writes=0;stage_=Stage::order;
             }
             return;
         }
@@ -108,25 +119,47 @@ public:
             }
             if(waiting_)return;
         }
+        if(request_&&request_==departed_request_&&active_&&!waiting_) {
+            if(token_){nodus_tensor_destroy(token_);token_=0;}active_=false;source_.reset();resident_.reset();
+        }
         if(!active_) {
-            BrowserPreviewJoin join{};std::size_t bytes{};
-            if(ports.consume(ports.host,0,&join,sizeof(join),&bytes)) {
-                if(bytes!=sizeof(join) || !join.request || !join.account)return;
-                identity_=join.identity;qualification_=true;second_=false;last_view_.reset();pending_view_.reset();
+            if(enrollment_)return;
+            BrowserLiveJoin request{};std::size_t bytes{};const auto width=config_.live_controls?sizeof(request):sizeof(request.join);
+            if(ports.consume(ports.host,0,&request,width,&bytes)) {
+                const auto& join=request.join;
+                if(bytes!=width || !join.request || !join.account || join.request==departed_request_)return;
+                request_=join.request;mode_=request.mode;identity_=join.identity;qualification_=true;second_=false;last_view_.reset();pending_view_.reset();
+                live_view_.reset();live_attempt_.reset();enrollment_.reset();
                 source_=browser_preview_bootstrap(std::filesystem::u8path(config_.package),base_,result_address_);
             } else {
-                if(config_.archive.empty() || !identity_[0])return;
-                PlaybackPresented view{};
-                if(!ports.consume(ports.host,4,&view,sizeof(view),&bytes) || bytes!=sizeof(view) || view.identity!=identity_)return;
-                if(last_view_ && last_view_->take_ticket==view.take_ticket && last_view_->frame_ordinal==view.frame_ordinal &&
-                   last_view_->direction==view.direction)return;
-                qualification_=false;second_=false;
-                source_=archived_.prepare(std::filesystem::u8path(config_.archive),view,base_,result_address_,resident_?&*resident_:nullptr,
-                    resident_ranges_,640,360,std::filesystem::u8path(config_.package),resident_selection_);
-                if(source_)pending_view_=view;
+                if(config_.archive.empty() || !identity_[0] || request_==departed_request_)return;
+                if(mode_==BrowserLiveJoin::live) {
+                    // A live camera arrives only after the map accepted the
+                    // actual keyed physical walker. Geometry references come
+                    // from the existing native Data Dish archive receipt.
+                    if(!live_view_||!live_geometry_)return;
+                    const std::array<std::uint64_t,3> attempt{std::uint64_t(live_view_->order.c),live_geometry_->source_stream,live_geometry_->sequence};
+                    if(live_attempt_&&*live_attempt_==attempt)return;
+                    live_attempt_=attempt;qualification_=false;second_=false;
+                    source_=archived_.prepare_live(std::filesystem::u8path(config_.archive),*live_geometry_,*live_view_,base_,result_address_,resident_?&*resident_:nullptr,
+                        resident_ranges_,640,360,std::filesystem::u8path(config_.package),resident_selection_);
+                } else {
+                    PlaybackPresented view{};
+                    if(!ports.consume(ports.host,4,&view,sizeof(view),&bytes) || bytes!=sizeof(view) || view.identity!=identity_)return;
+                    if(mode_==BrowserLiveJoin::live_from_presented) {
+                        enrollment_=playback_mode_event(PlaybackEvent::live_enter,view,request_);
+                        mode_=BrowserLiveJoin::live;return;
+                    }
+                    if(last_view_ && last_view_->take_ticket==view.take_ticket && last_view_->frame_ordinal==view.frame_ordinal &&
+                       last_view_->direction==view.direction)return;
+                    qualification_=false;second_=false;
+                    source_=archived_.prepare(std::filesystem::u8path(config_.archive),view,base_,result_address_,resident_?&*resident_:nullptr,
+                        resident_ranges_,640,360,std::filesystem::u8path(config_.package),resident_selection_);
+                    if(source_)pending_view_=view;
+                }
             }
             if(!source_)return;
-            draw_=source_->draw;
+            draw_=source_->draw;draw_.browser_request=request_;
             if(draw_.result.capacity>result_limit_) {source_.reset();return;}
             for(std::size_t i=0;i<limits_.size();++i)if(draw_.resources[i].capacity>limits_[i]){source_.reset();return;}
             active_=true;written_=0;
@@ -137,7 +170,7 @@ public:
             // the owner's selected ranges and leave the remaining bytes alone.
             while(written_<limits_.size() && !(draw_.writes&(1ull<<written_)))++written_;
             if(written_==limits_.size()) {
-                if(draw_.writes && source_) {
+                if((draw_.writes&(1ull<<7)) && source_) {
                     const auto& range_bytes=source_->resources[7];
                     resident_ranges_.resize(std::size_t(draw_.ranges));
                     if(range_bytes.size()!=resident_ranges_.size()*sizeof(BrowserPreviewRange))throw std::runtime_error("Browser preview range directory differs from its source");
@@ -149,7 +182,7 @@ public:
         }
         if(!ports.can_publish(ports.host,1,1))return;
         if(!token_) {
-            if(stage_==Stage::card)make_request(Library::Operation::Card,0,nullptr,0,studio_browser_preview_ram);
+            if(stage_==Stage::card)make_request(Library::Operation::Card,0,nullptr,0,config_.live_controls?studio_browser_preview_ram:studio_browser_preview_legacy_ram);
             else if(stage_==Stage::allocate_inputs)make_request(Library::Operation::Allocate,base_+allocated_,nullptr,0,limits_[allocated_]);
             else if(stage_==Stage::result)make_request(Library::Operation::Allocate,result_address_,nullptr,0,result_limit_);
             else if(stage_==Stage::write_inputs){const auto& bytes=source_->resources[written_];make_request(Library::Operation::WriteRegion,base_+written_,bytes.data(),bytes.size());}
@@ -164,6 +197,25 @@ public:
         if(token_&&ports.publish(ports.host,1,&token_,sizeof(token_))){token_=0;waiting_=true;}
     }
 private:
+    void receive_live(const ToolRowPortAccess& ports) {
+        std::size_t bytes{};BrowserPreviewJoin leave{};
+        if(ports.consume(ports.host,8,&leave,sizeof(leave),&bytes)&&bytes==sizeof(leave)) {
+            departed_request_=leave.request;
+            if(request_==leave.request) {
+                enrollment_=playback_mode_event(PlaybackEvent::live_leave,PlaybackPresented{0,playback_panorama_frame,{},leave.identity},leave.request);
+                live_attempt_.reset();pending_view_.reset();
+                if(frame_){nodus_tensor_destroy(frame_);frame_=0;active_=false;}
+            }
+        }
+        if(enrollment_&&ports.can_publish(ports.host,5,1)&&ports.publish(ports.host,5,&*enrollment_,sizeof(*enrollment_)))enrollment_.reset();
+        for(MapActorMovement movement{};ports.consume(ports.host,6,&movement,sizeof(movement),&bytes);)
+            if(bytes==sizeof(movement)&&movement.order.identity==identity_&&movement.keyed) {
+                live_view_=movement;
+                if(movement.keyed==2) {departed_request_=request_;identity_={};live_attempt_.reset();pending_view_.reset();}
+            }
+        for(RecordedGeometryReference reference{};ports.consume(ports.host,7,&reference,sizeof(reference),&bytes);)
+            if(bytes==sizeof(reference)&&reference.source_stream&&reference.sequence>=reference.source_stream)live_geometry_=reference;
+    }
     enum class Stage{card,allocate_inputs,result,write_inputs,order,work};
     void make_request(Library::Operation operation,std::uint64_t address,const void* value,std::size_t bytes,std::uint64_t quota=0) {
         const std::array<std::uint64_t,Library::kRequestWords> header{std::uint64_t(operation),config_.card,1,address,quota};
@@ -181,15 +233,18 @@ private:
         }
     }
     static constexpr std::uint64_t base_=6000,order_address_=6010,result_address_=6011;
-    static constexpr auto limits_=studio_browser_preview_limits;
+
     static constexpr std::uint64_t result_limit_=1ull<<20;
-    Library& library_;BrowserPreviewHostSettings config_;
+    Library& library_;BrowserPreviewHostSettings config_;const std::array<std::uint64_t,8> limits_;
     BrowserPhongPreviewOrder draw_{};std::optional<BrowserPreviewBootstrap> source_;
     BrowserArchivedView archived_;std::optional<BrowserPhongPreviewOrder> resident_;
     std::vector<BrowserPreviewRange> resident_ranges_;
     std::vector<std::uint32_t> resident_selection_;
     std::optional<PlaybackPresented> last_view_,pending_view_;
     std::array<char,64> identity_{};
+    std::uint64_t request_{},mode_{BrowserLiveJoin::preview},departed_request_{};
+    std::optional<PlaybackEvent> enrollment_;std::optional<MapActorMovement> live_view_;std::optional<RecordedGeometryReference> live_geometry_;
+    std::optional<std::array<std::uint64_t,3>> live_attempt_;
     std::uint64_t token_{},frame_{},waiting_address_{},waiting_generation_{},generation_{1ull<<55};
     std::size_t written_{},allocated_{};Stage stage_{Stage::card};
     bool card_ready_{},result_ready_{},active_{},waiting_{},second_{},qualification_{};

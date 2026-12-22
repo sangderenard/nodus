@@ -17,6 +17,7 @@ public:
     // type, extent and provenance before committing the presentation product.
     using Prepare=std::function<std::optional<WorkItem>(const Slot&)>;
     using Admit=std::function<bool(const Slot&,const WorkOutputs&)>;
+    using Authorize=std::function<bool(const Slot&)>;
 
     LibraryVolunteerLane(Library& library,ContractRouter& router,BulkMux& bulk,
         std::uint64_t host,std::uint64_t target,std::uint64_t program,Prepare prepare,Admit admit,
@@ -25,6 +26,7 @@ public:
          prepare_(std::move(prepare)),admit_(std::move(admit)),timeout_(timeout),
          peer_(router_,host_,[this](const Loan& loan){send_inputs(loan);}){}
     ~LibraryVolunteerLane() override{shutdown();}
+    void set_authorize(Authorize authorize){authorize_=std::move(authorize);}
     const char* id_cstr() const noexcept override{return "nodus.link.volunteer.lane";}
     const char* name_cstr() const noexcept override{return "Assigned remote volunteer";}
     void initialize(const ToolInitContext&) override{}
@@ -67,6 +69,11 @@ public:
             }
             if(slot[0]!=gpu::VolunteerSlots::kWork || slot[6]!=target_ || slot[7]!=program_)continue;
             if(active_ || finished_)continue;
+            if(enrolled_ && authorize_ && !authorize_(slot)) {
+                const auto denied=receipt(slot,Library::kTerminalWorkFailure);
+                if(nodus_tensor_write(batch.id,offset,denied.data(),sizeof(slot))!=sizeof(slot))return;
+                continue;
+            }
             if(!enrolled_ || !start(slot)) {
                 const auto failed=receipt(slot,4);
                 if(nodus_tensor_write(batch.id,offset,failed.data(),sizeof(slot))!=sizeof(slot))return;
@@ -143,6 +150,7 @@ private:
     std::uint64_t host_,target_,program_,generation_{};
     Prepare prepare_;
     Admit admit_;
+    Authorize authorize_;
     std::chrono::milliseconds timeout_;
     LinkHostPeer peer_;
     bool enrolled_=false;

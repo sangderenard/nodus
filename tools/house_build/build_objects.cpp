@@ -33,6 +33,7 @@
 #include "house/object_store.h"
 #include "house/unit_register.h"
 #include "house/walk_signals.h"
+#include "house/vcr_capture.h"
 #include "house/walk_world.h"
 #include "machine_table.h"
 #include "table_object.h"
@@ -245,6 +246,23 @@ void lay_house_map(HouseBuild& h) {
         map_settings.hit_groups.push_back(group);
     }
     map_settings.circulation_enabled=h.has("map_avatar_circulation_law");
+    std::string browser_source;
+    for(auto& rack:h.lines_of("map_compute_rack")) {
+        std::string name;NodusHeadlessGraph* graph=nullptr;
+        if(rack>>std::quoted(name)&&nodus_headless_find_place(h.top,("@"+name+"/Browser preview source").c_str(),&graph)>=0)browser_source=name+"/Browser preview source";
+    }
+    map_settings.keyed_live_actors=!browser_source.empty()&&h.has("map_avatar_pose")&&h.has("map_walk_board")&&h.has("map_joystick_reader")&&h.pather_installed();
+    if(map_settings.keyed_live_actors) {
+        const auto& spawn=occupants[local];map_settings.keyed_spawn_eye=spawn.eye;
+        std::int64_t room=0;
+        for(auto& place:h.lines_of("map_place")) {
+            std::string label;if(place>>std::quoted(label)&&label==spawn.room){map_settings.keyed_spawn_room=room;break;}++room;
+        }
+        const auto cameras=h.lines_of("camera");studio::Vec from{},target{};
+        if(cameras.size()!=1||!(cameras.front()>>from[0]>>from[1]>>from[2]>>target[0]>>target[1]>>target[2])||map_settings.keyed_spawn_room<0)
+            throw std::runtime_error("Live browser actor needs the authored entrance camera");
+        map_settings.keyed_spawn_direction=studio::unit(studio::operator-(target,from));
+    }
     const int row = h.row(seat.canvas, seat.table, "house_map", saved(map_settings));
     if(h.has("map_projectile_trigger")) {
         std::string circuit,board,chip,trigger;
@@ -270,6 +288,20 @@ void lay_house_map(HouseBuild& h) {
         if(walkers.size()!=1||!(walkers.front()>>std::quoted(walker)))throw std::runtime_error("Circulation requires native walker");
         h.cable("@"+circuit+"/"+chip+".house_map:actor admission > @"+walker+".walk_collide:edits",
                 "bytes "+std::to_string(sizeof(studio::machines::WalkEdit))+" slots 32 empty skip");
+    }
+    if(map_settings.keyed_live_actors) {
+        std::string circuit,board,chip,walker;auto map=h.lines_of("map_machine"),walkers=h.lines_of("map_walk_board");
+        if(map.size()!=1||walkers.size()!=1||!(map.front()>>std::quoted(circuit)>>std::quoted(board)>>std::quoted(chip))||!(walkers.front()>>std::quoted(walker)))
+            throw std::runtime_error("Live browser actor needs native map and walker");
+        const auto source="@"+circuit+"/"+chip+".house_map:";
+        if(!map_settings.circulation_enabled)
+            h.cable(source+"actor admission > @"+walker+".walk_collide:edits","bytes "+std::to_string(sizeof(studio::machines::WalkEdit))+" slots 32 empty skip");
+        h.cable(source+"keyed actor camera > @"+browser_source+".browser_phong_preview_source:keyed actor camera",
+            "bytes "+std::to_string(sizeof(studio::machines::MapActorMovement))+" slots 8 empty skip");
+        auto recorders=h.lines_of("map_video_lab_vcr");std::string recorder;
+        if(recorders.size()!=1||!(recorders.front()>>std::quoted(recorder)))throw std::runtime_error("Live browser return needs its existing recorder");
+        h.cable(source+"recorded mode anchor > @"+recorder+"/Remote decision.remote_session:recorded mode anchor",
+            "bytes "+std::to_string(sizeof(studio::machines::RecordedModeAnchor))+" slots 4 empty skip");
     }
     for (int pin = 0; pin < studio::machines::map_console::pins; ++pin)
         port_in(seat.canvas, kConsolePins[pin], seat.table, row, pin, packets(sizeof(std::int64_t), 2));
@@ -330,8 +362,8 @@ void lay_house_map(HouseBuild& h) {
            map.size()!=1 || !(map.front()>>std::quoted(circuit)>>std::quoted(board)>>std::quoted(chip)))
             throw std::runtime_error("Invalid actor map machine");
         h.cable("@"+walker+".walk_collide:actor moves > @"+circuit+"/"+chip+".house_map:actor moves",
-                "bytes "+std::to_string(sizeof(studio::machines::MapOrder))+" slots 64 empty skip");
-        if(h.has("map_avatar_learning")) {
+                "bytes "+std::to_string(map_settings.keyed_live_actors?sizeof(studio::machines::MapActorMovement):sizeof(studio::machines::MapOrder))+" slots 64 empty skip");
+        if(h.has("map_avatar_learning")||map_settings.keyed_live_actors) {
             h.cable("@"+walker+".walk_collide:live actor use > @"+circuit+"/"+chip+".house_map:live actor use",
                     "bytes "+std::to_string(sizeof(studio::machines::LiveUseIntent))+" slots 8 empty skip");
             if(!(h.pather_installed()&&h.has("map_video_lab_vcr")))

@@ -89,6 +89,14 @@ public:
                 panorama_environment_=image.environment;
                 panorama_geometry_=image.geometry;
                 panorama_directory_=take_;
+                if(image.frame.request.standalone==1) {
+                    panorama_directory_=std::filesystem::u8path(settings_.directory)/("take-"+std::to_string(image.frame.request.ticket));
+                    std::error_code error;
+                    if(!image.frame.request.ticket||!std::filesystem::create_directory(panorama_directory_,error)||error) {
+                        if(image.frame.pixels)nodus_tensor_destroy(image.frame.pixels);
+                        finish_panorama_receipt(image.frame.request,false);return;
+                    }
+                }
                 start_panorama(image.frame);
                 return;
             }
@@ -309,7 +317,7 @@ private:
         } pixels{frame.pixels};
         const auto& request=frame.request;
         NodusTensorDesc desc{};
-        if (!request.ticket || (!panorama_variant_ && (request.ticket!=state_.ticket || !state_.status)) || settings_.ffmpeg.empty() ||
+        if (!request.ticket || request.standalone>1 || (!panorama_variant_ && !request.standalone && (request.ticket!=state_.ticket || !state_.status)) || settings_.ffmpeg.empty() ||
             !pixels.handle || nodus_tensor_describe(pixels.handle,&desc)!=NODUS_OK || desc.dtype!=NODUS_DTYPE_U8 ||
             desc.rank!=3 || desc.shape[2]!=4 || desc.shape[0]!=request.height || desc.shape[1]!=request.width ||
             !request.height || request.width!=2*request.height || request.width>8192) {

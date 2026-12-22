@@ -923,12 +923,60 @@ const PhongDiagnostics& diagnostics() {
 }
 
 // The Studio program and its scene: the old Renderer's constructor and draw_frame, on this row's context.
+// The native scene's resolved CPU geometry. The raster and the data dish
+// share this exact owner; the GL draw only uploads changed resident ranges.
+struct StudioGeometryState {
+    explicit StudioGeometryState(StudioScene parsed):scene(std::move(parsed)),base_poses(scene.poses){}
+    StudioScene scene;
+    std::vector<GeometryPose> base_poses;
+    std::array<std::vector<PoseChange>,4> pose_changes;
+    GeometryMeshes meshes;
+    std::set<unsigned> live_meshes;
+    std::uint64_t mesh_order{};
+    bool curtain_applied{};
+    void set_poses(const float* data,std::size_t count) {
+        if(count<base_poses.size())return;
+        std::vector<GeometryPose> poses(count);std::memcpy(poses.data(),data,count*sizeof(GeometryPose));
+        if(base_poses!=poses)base_poses=std::move(poses);
+        refresh_poses();
+    }
+    void set_pose_changes(std::size_t group,const std::vector<PoseChange>& changes) {
+        if(group>=pose_changes.size()||changes==pose_changes[group])return;
+        pose_changes[group]=changes;refresh_poses();
+    }
+    void refresh_poses() {
+        auto poses=base_poses;
+        for(const auto& group:pose_changes)apply_pose_changes(poses,group);
+        if(poses!=scene.poses)scene.poses=std::move(poses);
+    }
+    void update_mesh(unsigned first,unsigned vertices,std::uint64_t revision,const float* data) {
+        if(!revision)return;
+        if(first>scene.vertices||vertices>scene.vertices-first)throw std::runtime_error("Studio mesh update exceeds its authored range");
+        if(revision>>63)live_meshes.insert(first);
+        if(const auto seen=meshes.find(first);seen!=meshes.end()&&seen->second.header.revision==revision)return;
+        GeometrySlice slice{{first,vertices,revision},{},++mesh_order};
+        if(vertices)slice.vertices.assign(data,data+std::size_t(vertices)*6);
+        meshes[first]=std::move(slice);
+    }
+    void set_curtain_samples(const double* samples,std::size_t count) {
+        for(std::size_t i=0;i<scene.curtains.size()&&i<count;++i) {
+            auto& track=scene.curtains[i];if(live_meshes.contains(track.first))continue;
+            const int sample=int(std::clamp(std::lround(samples[i]),0l,long(track.close_frame)));
+            if(sample==track.sample&&curtain_applied)continue;
+            track.sample=sample;const auto* frame=track.frames.data()+std::size_t(sample)*track.capacity*6;
+            update_mesh(track.first,track.capacity,std::uint64_t(sample)+1+(std::uint64_t(i)<<32),frame);
+        }
+        curtain_applied=true;
+    }
+};
+
 class Studio {
 public:
-    Studio(Gl& gl, const std::string& vertex, const std::string& fragment, const StudioScene& scene,
+    Studio(Gl& gl, const std::string& vertex, const std::string& fragment, std::shared_ptr<StudioGeometryState> geometry,
            std::span<const std::uint8_t> mesh, const std::map<std::string,std::vector<std::uint8_t>>& blobs,
            const std::filesystem::path& folder,const ArchiveGlGeometryViews* external=nullptr)
-        : gl_(gl), scene_(scene), msaa_(gl), folder_(folder) {
+        : gl_(gl), geometry_(std::move(geometry)), scene_(geometry_->scene), msaa_(gl), folder_(folder) {
+        const auto& scene=scene_;
         if(external)bound_geometry_=*external;
         phong_ = link_program(gl_,vertex.c_str(),fragment.c_str());
         shadow_ = link_program(gl_,vertex.c_str(),shadow_fragment);
@@ -1017,7 +1065,6 @@ public:
         if(external)pose_buffer_=external->poses.buffer;
         else {
             gl_.GenBuffers(1,&pose_buffer_);
-            base_poses_ = scene_.poses;
             upload_poses_buffer(scene_.poses);
         }
         texture(11,GL_TEXTURE_BUFFER);
@@ -1313,32 +1360,6 @@ public:
         gl_.BufferSubData(GL_ARRAY_BUFFER,0,GLsizeiptr(instances_.size()*sizeof(Instance)),instances_.data());
     }
 
-    // The walker's poses (the library's poses input: 16 floats each); fewer than the scene's keeps the scene's own.
-    void set_poses(const float* data, std::size_t count) {
-        if(bound_geometry_)throw std::runtime_error("Library-owned poses cannot be overwritten by Studio");
-        if (count < base_poses_.size()) return;
-        std::vector<std::array<float,16>> poses(count);
-        std::memcpy(poses.data(),data,count*sizeof(poses[0]));
-        base_poses_ = std::move(poses);
-        refresh_poses();
-    }
-    // The pose extras one owner holds (ports 36..39): the old resolved_poses' parts hidden in a hand or off their seat, the tone
-    // generators' lit segments, the console's knob and the control panels' knobs, laid over the walker's poses in port order.
-    void set_pose_changes(std::size_t group, std::vector<PoseChange> changes) {
-        if(bound_geometry_)throw std::runtime_error("Library-owned poses already contain their resolved changes");
-        if (group >= pose_changes_.size() || changes == pose_changes_[group]) return;
-        pose_changes_[group] = std::move(changes);
-        refresh_poses();
-    }
-    void refresh_poses() {
-        auto poses = base_poses_;
-        for (const auto& group : pose_changes_) apply_pose_changes(poses,group);
-        if (poses != scene_.poses) {
-            scene_.poses = std::move(poses);
-            upload_poses_buffer(scene_.poses);
-            dirty_ = true;
-        }
-    }
     // A screen's picture, 8-bit RGBA with its top row first. A screen the house did not declare is ignored. The video
     // screens (projector, Lab TV, the exposure rack's monitors) take frames as the render targets hold them, bottom row
     // first and raw; the drawn surfaces (console, blueprint, light profile) keep their top row first and sRGB.
@@ -1419,39 +1440,22 @@ void main() {
         gl_.DrawArrays(GL_TRIANGLES,0,3);
         gl_.Enable(GL_DEPTH_TEST);
     }
-    // Mesh vertices put over a range of the mesh (a sheet, a panel mount, a curtain's frame): six floats a vertex, the
-    // draws of the range take the new count. The same revision again is not uploaded twice.
-    void update_mesh(unsigned first, unsigned vertices, std::uint64_t revision, const float* data) {
-        if(bound_geometry_)throw std::runtime_error("Library-owned mesh cannot be overwritten by Studio");
-        if (revision == 0) return;
-        if (revision>>63) live_meshes_.insert(first);   // a live cloth (curtain_mesh): its pose track no longer moves the range
-        auto& seen = mesh_revisions_[first];
-        if (seen == revision) return;
-        gl_.BindBuffer(GL_ARRAY_BUFFER,mesh_buffer_);
-        gl_.BufferSubData(GL_ARRAY_BUFFER,GLintptr(first)*6*sizeof(float),GLsizeiptr(vertices)*6*sizeof(float),data);
-        GeometrySlice slice{{first,vertices,revision},{},++stream_mesh_order_};
-        if(vertices)slice.vertices.assign(data,data+std::size_t(vertices)*6);
-        stream_meshes_[first]=std::move(slice);
-        mesh_draw_count(first,vertices);
-        seen = revision;
-        filter_revision_ = -1.; // indirect draws also carry the live mesh vertex counts
-        mesh_changed_ = true;
-    }
-    const GeometryMeshes& streamed_meshes() const {return stream_meshes_;}
-    // The curtains' pose tracks: each curtain's frame (a pose track sample); a new one puts that frame's vertices.
-    void set_curtain_samples(const double* samples, std::size_t count) {
-        if(bound_geometry_)throw std::runtime_error("Archived curtain vertices already belong to the library mesh");
-        for (std::size_t i = 0; i < scene_.curtains.size() && i < count; ++i) {
-            auto& track = scene_.curtains[i];
-            if (live_meshes_.contains(track.first)) continue;   // a live cloth holds this curtain's range
-            const int sample = int(std::clamp(std::lround(samples[i]),0l,long(track.close_frame)));
-            if (sample == track.sample && curtain_applied_) continue;
-            track.sample = sample;
-            const auto* frame = track.frames.data()+std::size_t(sample)*track.capacity*6;
-            update_mesh(track.first,track.capacity,std::uint64_t(sample)+1+(std::uint64_t(i)<<32),frame);
+    // Synchronise only geometry received by the native CPU owner. A browser
+    // may consume many source updates between server draws without a GL call.
+    void sync_geometry() {
+        if(bound_geometry_)return;
+        if(uploaded_poses_!=scene_.poses){upload_poses_buffer(scene_.poses);dirty_=true;}
+        const auto ordered=ordered_meshes(geometry_->meshes);
+        for(const auto* slice:ordered)if(slice->order>uploaded_mesh_order_) {
+            const auto& header=slice->header;
+            gl_.BindBuffer(GL_ARRAY_BUFFER,mesh_buffer_);
+            gl_.BufferSubData(GL_ARRAY_BUFFER,GLintptr(header.first)*6*sizeof(float),GLsizeiptr(header.vertices)*6*sizeof(float),slice->vertices.data());
+            mesh_draw_count(header.first,header.vertices);mesh_revisions_[header.first]=header.revision;
+            uploaded_mesh_order_=slice->order;filter_revision_=-1.;mesh_changed_=true;
         }
-        curtain_applied_ = true;
     }
+    void update_mesh(unsigned first,unsigned vertices,std::uint64_t revision,const float* data) {if(bound_geometry_)throw std::runtime_error("Library-owned mesh cannot be overwritten by Studio");geometry_->update_mesh(first,vertices,revision,data);sync_geometry();}
+    const GeometryMeshes& streamed_meshes() const{return geometry_->meshes;}
     // The inventory image's and the slime's draws (see draw_image, draw_slime) use this program.
     GLuint program() const { return phong_; }
 
@@ -2035,9 +2039,18 @@ private:
             gl_.TexBufferRange(GL_TEXTURE_BUFFER,GL_RGBA32F,pose_buffer_,GLintptr(poses.offset),GLsizeiptr(poses.bytes));
         } else gl_.TexBuffer(GL_TEXTURE_BUFFER,GL_RGBA32F,pose_buffer_);
     }
-    void upload_poses_buffer(const std::vector<std::array<float,16>>& poses) {
+    void upload_poses_buffer(const std::vector<GeometryPose>& poses) {
         gl_.BindBuffer(GL_TEXTURE_BUFFER,pose_buffer_);
-        gl_.BufferData(GL_TEXTURE_BUFFER,GLsizeiptr(poses.size()*sizeof(poses[0])),poses.data(),GL_DYNAMIC_DRAW);
+        if(uploaded_poses_.size()!=poses.size()) {
+            gl_.BufferData(GL_TEXTURE_BUFFER,GLsizeiptr(poses.size()*sizeof(GeometryPose)),poses.data(),GL_DYNAMIC_DRAW);
+            uploaded_poses_=poses;return;
+        }
+        for(std::size_t first=0;first<poses.size();) {
+            if(poses[first]==uploaded_poses_[first]){++first;continue;}
+            auto end=first+1;while(end<poses.size()&&poses[end]!=uploaded_poses_[end])++end;
+            gl_.BufferSubData(GL_TEXTURE_BUFFER,GLintptr(first*sizeof(GeometryPose)),GLsizeiptr((end-first)*sizeof(GeometryPose)),poses.data()+first);
+            std::copy(poses.begin()+first,poses.begin()+end,uploaded_poses_.begin()+first);first=end;
+        }
     }
     // The wall projector's view: the lens looking +z with the film plane parallel to the wall (the old wall_projection).
     static M4 wall_projection(const WallProjector& wall) {
@@ -3004,7 +3017,8 @@ void main() {
     }
 
     Gl& gl_;
-    StudioScene scene_;
+    std::shared_ptr<StudioGeometryState> geometry_;
+    StudioScene& scene_;
     Multisampling msaa_;
     std::filesystem::path folder_;
     StudioInputs in_;
@@ -3055,10 +3069,8 @@ void main() {
     std::array<double,2> map_inset_{};
     std::optional<LightSurface> light_surface_;
     std::set<unsigned> live_meshes_;
-    GeometryMeshes stream_meshes_;
-    std::uint64_t stream_mesh_order_{};
-    std::vector<std::array<float,16>> base_poses_;   // the walker's poses (or the scene's own), before the pose extras
-    std::array<std::vector<PoseChange>,4> pose_changes_;
+    std::uint64_t uploaded_mesh_order_{};
+    std::vector<GeometryPose> uploaded_poses_;
     std::vector<StudioLight> preview_lights_;
     std::vector<std::size_t> preview_emissive_order_;
     std::vector<std::size_t> preview_passes_;
@@ -3071,7 +3083,7 @@ void main() {
     double filter_revision_{-1.}, sky_revision_{-1.}, cloud_revision_{-1.};
     AvatarVisibility avatar_visibility_{AvatarVisibility::all};
     std::chrono::steady_clock::time_point live_shadow_dirty_{};
-    bool dirty_{true}, mesh_changed_{}, curtain_applied_{}, high_detail_{}, preview_empty_{true}, live_sources_valid_{},
+    bool dirty_{true}, mesh_changed_{}, high_detail_{}, preview_empty_{true}, live_sources_valid_{},
          live_dirty_{}, sky_shadow_ready_{}, wall_shadow_ready_{};
     bool slime_ready_{};
     std::array<GLuint,2> slime_vaos_{};
@@ -3237,16 +3249,16 @@ public:
     }
 
     // The Studio program and scene from the shaders' folder and what the scene ports brought; replaces the last.
-    void load_studio(const std::string& shaders, const PhongRasterScene& scene) {
+    void load_studio(const std::string& shaders,const PhongRasterScene& scene,std::shared_ptr<StudioGeometryState> geometry={}) {
         const auto read_text = [&](const char* name) {
             std::ifstream in(std::filesystem::path(shaders)/name,std::ios::binary);
             if (!in) throw std::runtime_error(std::string("Missing Studio shader ")+name+" in "+shaders);
             return std::string(std::istreambuf_iterator<char>(in),{});
         };
         const auto vertex = read_text("studio.vert.glsl"), fragment = read_text("studio.frag.glsl");
-        auto parsed = parse_scene(scene.property,shaders);
+        if(!geometry)geometry=std::make_shared<StudioGeometryState>(parse_scene(scene.property,shaders));
         studio_.reset();
-        studio_ = std::make_unique<Studio>(gl_,vertex,fragment,parsed,scene.mesh,scene.materials,std::filesystem::path(shaders));
+        studio_ = std::make_unique<Studio>(gl_,vertex,fragment,std::move(geometry),scene.mesh,scene.materials,std::filesystem::path(shaders));
     }
     void load_bound_studio(const std::string& shaders,const std::string& property,
                            const std::map<std::string,std::vector<std::uint8_t>>& materials,
@@ -3261,7 +3273,7 @@ public:
         };
         const auto vertex=read_text("studio.vert.glsl"),fragment=read_text("studio.frag.glsl");
         studio_.reset();
-        studio_=std::make_unique<Studio>(gl_,vertex,fragment,parsed,mesh_for_bounds,materials,std::filesystem::path(shaders),&views);
+        studio_=std::make_unique<Studio>(gl_,vertex,fragment,std::make_shared<StudioGeometryState>(std::move(parsed)),mesh_for_bounds,materials,std::filesystem::path(shaders),&views);
     }
     Studio* studio() { return studio_.get(); }
     Target& prepare(Target& target, int width, int height, GLenum format) { ensure(target,width,height,format); return target; }
@@ -3823,7 +3835,7 @@ public:
     bool deserialize(InputArchive& in) override {
         PhongRasterSettings next;
         if (!next.deserialize(in)) return false;
-        if (next.geometry != s_.geometry || next.shaders != s_.shaders) { raster_.close(); scene_dirty_ = true; }
+        if (next.geometry != s_.geometry || next.shaders != s_.shaders) { raster_.close(); scene_dirty_ = true; geometry_source_dirty_=true; }
         s_ = std::move(next);
         render_package_valid_=!s_.render_package_identity.empty();
         if(render_package_valid_)mark_render_input(render_package_identity_channel);
@@ -3888,10 +3900,19 @@ public:
         if (!context.stack.raw) return;
         struct ContextRelease { Raster& raster;~ContextRelease(){raster.release_assigned_current();} } release{raster_};
         if (diagnostics().profile) row_start_=std::chrono::steady_clock::now();
+        nodus::tensors::AbstractTensorHandle assigned_work{};
+        const bool assigned=raw_stack_peek_abstract_tensor(*context.stack.raw,assigned_work)!=0;
+        // An empty pass must leave native geometry inputs in their FIFOs when
+        // the lossless source cannot accept a new packet.
+        if(!assigned&&context.row_ports&&context.row_ports->connected&&context.row_ports->connected(context.row_ports->host,raster_data_geometry_pin)&&
+           !context.row_ports->can_publish(context.row_ports->host,raster_data_geometry_pin,1)) {context.succeeded=true;return;}
         take_inputs(context);
+        update_geometry_owner();
         struct OrdersOut { PhongRasterRowImpl* self; ToolStackContext& context; ~OrdersOut() { self->send_orders(context); } } orders_out{this,context};
         nodus::tensors::AbstractTensorHandle input{};
-        if (!raw_stack_pop_abstract_tensor(*context.stack.raw,input)) return;
+        if (!raw_stack_pop_abstract_tensor(*context.stack.raw,input)) {
+            send_geometry(context);context.succeeded=true;return;
+        }
         NodusTensorDesc desc{};
         if (nodus_tensor_describe(input.id,&desc) != NODUS_OK) { nodus_tensor_destroy(input.id); return; }
         if (desc.dtype == NODUS_DTYPE_U8) {
@@ -3950,6 +3971,7 @@ private:
                 render_package_valid_=false;
                 mark_render_input(render_package_identity_channel);
             }
+            if(scene_.property.size()!=text.size()||std::memcmp(scene_.property.data(),text.data(),text.size()))geometry_source_dirty_=true;
             scene_.property.assign(text.begin(),text.end());
             scene_dirty_ = true;
         }
@@ -3961,6 +3983,7 @@ private:
                 render_package_valid_=false;
                 mark_render_input(render_package_identity_channel);
             }
+            if(scene_.mesh!=mesh)geometry_source_dirty_=true;
             scene_.mesh = std::move(mesh);
             scene_dirty_ = true;
         }
@@ -4261,27 +4284,40 @@ private:
             studio.set_screen(Screen(k),picture.rgba.data(),picture.width,picture.height);
             picture.dirty = false;
         }
-        for (std::size_t k = 0; k < pose_changes_.size(); ++k)
-            if (pose_changes_dirty_[k]) {
-                studio.set_pose_changes(k,pose_changes_[k]);
-                pose_changes_dirty_[k] = false;
-            }
         if (!shadow_reply_.empty()) in.shadow_reply = std::move(shadow_reply_);
         if (!light_reply_.empty()) in.light_reply = std::move(light_reply_);
         shadow_reply_.clear();
         light_reply_.clear();
         if (group_names_dirty_) in.group_names = group_names_;
         group_names_dirty_ = false;
-        for (const auto& update : mesh_updates_) studio.update_mesh(update.first,update.vertices,update.revision,update.data.data());
-        mesh_updates_.clear();
-        if (curtains_dirty_ && !curtains_.empty()) studio.set_curtain_samples(curtains_.data(),curtains_.size());
-        curtains_dirty_ = false;
+        studio.sync_geometry();
     }
     bool scene_complete() const {
         if (scene_.property.empty() || scene_.mesh.empty() || s_.shaders.empty()) return false;
         for (const char* name : {"pbr","phong","enamel","texstack"})
             if (!scene_.materials.count(name)) return false;
         return true;
+    }
+    void update_geometry_owner() {
+        if(geometry_source_dirty_&&scene_complete()) {
+            geometry_owner_=std::make_shared<StudioGeometryState>(parse_scene(scene_.property,s_.shaders));
+            geometry_source_dirty_=false;geometry_reset_=true;poses_dirty_=curtains_dirty_=true;
+            for(std::size_t k=0;k<pose_changes_.size();++k)pose_changes_dirty_[k]=!pose_changes_[k].empty();
+        }
+        if(!geometry_owner_)return;
+        if(poses_dirty_) {
+            const auto found=inputs_.find(s_.phong.addresses.state+phong_state_poses);
+            if(found!=inputs_.end()&&found->second.size()>=64&&found->second.size()%64==0)
+                geometry_owner_->set_poses(reinterpret_cast<const float*>(found->second.data()),found->second.size()/64);
+            poses_dirty_=false;
+        }
+        for(std::size_t k=0;k<pose_changes_.size();++k)if(pose_changes_dirty_[k]) {
+            geometry_owner_->set_pose_changes(k,pose_changes_[k]);pose_changes_dirty_[k]=false;
+        }
+        for(const auto& update:mesh_updates_)geometry_owner_->update_mesh(update.first,update.vertices,update.revision,update.data.data());
+        mesh_updates_.clear();
+        if(curtains_dirty_&&!curtains_.empty())geometry_owner_->set_curtain_samples(curtains_.data(),curtains_.size());
+        curtains_dirty_=false;
     }
     std::string open(const nodus::gpu::OpenGLDeviceIdentity* assigned=nullptr,
                      nodus::gpu::ProtectedContextPolicy policy=nodus::gpu::ProtectedContextPolicy::RequireNvAffinity) {
@@ -4291,33 +4327,22 @@ private:
         // The scene, once it is all in, or a new one: loaded onto the context; until then the last good state shows.
         if (scene_dirty_ && scene_complete()) {
             scene_dirty_ = false;
-            raster_.load_studio(s_.shaders,scene_);
-            geometry_reset_=true;
-            poses_dirty_ = true;
+            raster_.load_studio(s_.shaders,scene_,geometry_owner_);
             instance_materials_dirty_ = !instance_materials_.empty();
             for (auto& picture : pictures_) picture.dirty = !picture.rgba.empty();
-            curtains_dirty_ = true;
-            for (std::size_t k = 0; k < pose_changes_.size(); ++k) pose_changes_dirty_[k] = !pose_changes_[k].empty();
+
         }
         if (scene_dirty_) materials_dirty_ = false;
         if (materials_dirty_ && raster_.studio()) {
             materials_dirty_ = false;
             if (!raster_.studio()->set_material_tables(scene_.materials) && scene_complete()) {
-                raster_.load_studio(s_.shaders,scene_);
-            geometry_reset_=true;
-                poses_dirty_ = curtains_dirty_ = true;
+                raster_.load_studio(s_.shaders,scene_,geometry_owner_);
                 instance_materials_dirty_ = !instance_materials_.empty();
             }
         }
         if (instance_materials_dirty_ && raster_.studio()) {
             instance_materials_dirty_ = false;
             raster_.studio()->set_instance_materials(instance_materials_.data(),instance_materials_.size()/2);
-        }
-        if (poses_dirty_ && raster_.studio()) {
-            const auto found = inputs_.find(s_.phong.addresses.state+phong_state_poses);
-            if (found != inputs_.end() && found->second.size() >= 64 && found->second.size()%64 == 0)
-                raster_.studio()->set_poses(reinterpret_cast<const float*>(found->second.data()),found->second.size()/64);
-            poses_dirty_ = false;
         }
         if (raster_.studio()) apply_inputs(*raster_.studio());
         return {};
@@ -4372,16 +4397,15 @@ private:
     void send_geometry(ToolStackContext& context) {
         current_geometry_={};
         const auto* port=context.row_ports;
-        const auto* studio=raster_.studio();
-        if (!studio || !port || !port->connected || !port->connected(port->host,raster_data_geometry_pin)) return;
+        if(!geometry_owner_||!port||!port->connected||!port->connected(port->host,raster_data_geometry_pin))return;
         if(s_.record_environment!=2 && !port->can_publish(port->host,raster_data_geometry_pin,1))return;
-        const auto& scene=studio->scene();
+        const auto& scene=geometry_owner_->scene;
         const bool key=geometry_reset_ || geometry_poses_.size()!=scene.poses.size() ||
             render_input_changed_.contains(render_package_identity_channel);
         std::vector<PoseChange> changes;
         for (std::uint32_t i=0;i<scene.poses.size();++i)
             if (key || scene.poses[i]!=geometry_poses_[i]) changes.push_back({i,pose_replace,scene.poses[i]});
-        const auto ordered=ordered_meshes(studio->streamed_meshes());
+        const auto ordered=ordered_meshes(geometry_owner_->meshes);
         std::vector<const GeometrySlice*> meshes;
         for (const auto* mesh:ordered)
             if (key || mesh->order>geometry_mesh_order_) meshes.push_back(mesh);
@@ -4705,6 +4729,7 @@ private:
                         ArchivedExposureKind::traversal,draw->ev,std::uint32_t(s_.preview_panorama),0};
                     remember_render_input(render_selected_exposure_channel,render_object(exposure));
                     send_geometry(context);
+                    if(!current_geometry_.sequence)return false;
                 }
                 captured=capture_panorama(raster_,draw->eye,travel_width,travel_height,draw->ev,s_.preview_panorama);
                 pending_camera_pose_={frame_order,draw->eye,unit(draw->direction),1,0};
@@ -4831,6 +4856,7 @@ private:
                     ArchivedExposureKind::arrival,exposure,std::uint32_t(preview),0};
                 remember_render_input(render_selected_exposure_channel,render_object(selected));
                 send_geometry(context);
+                if(!current_geometry_.sequence)return false;
             }
             const auto pixels=capture_panorama(raster_,result.request.eye,int(result.request.width),int(result.request.height),exposure,preview);
             result.pixels=make_frame(pixels,result.request.width,result.request.height);
@@ -4947,6 +4973,8 @@ private:
     PhongRasterSettings s_;
     Raster raster_;
     PhongRasterScene scene_;
+    std::shared_ptr<StudioGeometryState> geometry_owner_;
+    bool geometry_source_dirty_{true};
     std::map<std::uint64_t,std::vector<std::uint8_t>> inputs_;
     struct Picture { std::vector<std::uint8_t> rgba; int width{}, height{}; bool dirty{}; std::array<int,2> archive_size{}; };
     struct MeshUpdate { std::uint32_t first{}, vertices{}; std::uint64_t revision{}; std::vector<float> data; };

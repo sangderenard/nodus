@@ -33,7 +33,7 @@ struct ObjectJourneyRequest {
     bool operator==(const ObjectJourneyRequest&) const = default;
 };
 static_assert(sizeof(ObjectJourneyRequest)==48);
-enum class JourneyAction : std::int32_t { blocked, approach_portal, approach_button, cancelled, approach_object };
+enum class JourneyAction : std::int32_t { blocked, approach_portal, approach_button, cancelled, approach_object, stationary_node };
 struct JourneyHeader {
     std::uint64_t ticket{};
     int room{}, portal{}, destination_room{-1};

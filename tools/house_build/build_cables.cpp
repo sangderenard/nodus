@@ -10,6 +10,8 @@
 #include "house_build.h"
 #include "port_empty.h"
 #include "house/phong_board.h"
+#include "house/data_dish.h"
+#include "house/vcr_capture.h"
 
 #include <iomanip>
 #include <stdexcept>
@@ -38,7 +40,42 @@ void interactive_tables(HouseBuild& h, NodusHeadlessGraph* g) {
             const bool render_gate=tool=="render_timing_card";
             const bool recorder=tool=="vcr_tap" || tool=="vcr_capture";
             const bool decision=tool=="remote_session";
-            if (recording && tool=="phong_raster") {
+            const auto native_raster=h.job_rows.find({g,m,"phong_raster"});
+            const bool raster_job=native_raster!=h.job_rows.end()&&native_raster->second==r;
+            if (recording && (tool=="phong_raster"||raster_job)) {
+                const bool browser_live=h.has("map_occupancy")&&h.has("map_avatar_pose")&&h.has("map_walk_board")&&h.has("map_joystick_reader")&&h.has("map_data_dish")&&h.pather_installed()&&raster_job;
+                if(browser_live) {
+                    // This existing GPU work row also accepts native geometry
+                    // input before any work slot. Any real input can wake its
+                    // empty pass; no assigned GPU ticket is manufactured.
+                    if(!nodus_headless_set_module_empty_input(g,m,1)||!nodus_headless_set_port_empty(g,m,0,nodus::kPortEmptyAny))
+                        throw std::runtime_error("Cannot admit browser geometry without a draw");
+                    if(!nodus_headless_set_port_empty(g,m,GP_CANVAS_ROW_PORT_CONTACT_BASE+r*GP_CANVAS_ROW_PORT_STRIDE+studio::machines::raster_data_geometry_pin,nodus::kPortEmptyWait))
+                        throw std::runtime_error("Cannot retain browser geometry output under backpressure");
+                    const auto wake=[&](int contact) {
+                        if(!nodus_headless_set_port_empty(g,m,contact,nodus::kPortEmptyAny))throw std::runtime_error("Cannot schedule incoming raster geometry");
+                    };
+                    for(int e=0;e<nodus_headless_get_edge_count(g);++e) {
+                        GP_CanvasEdgeDesc edge{};int type{};
+                        if(nodus_headless_get_edge(g,e,&edge,&type)&&edge.b_module==m)wake(edge.b_contact_idx);
+                    }
+                    for(int w=0;w<nodus_headless_wire_count(h.top);++w) {
+                        NodusHeadlessGraph *a=nullptr,*z=nullptr;int am,ac,zm,zc;
+                        if(nodus_headless_wire_ends(h.top,w,&a,&am,&ac,&z,&zm,&zc)&&z==g&&zm==m)wake(zc);
+                    }
+                }
+                if(browser_live) {
+                    // The live display and independent bake are optional
+                    // results of particular assigned jobs. A full output
+                    // cannot prohibit the empty-stack geometry pass. The
+                    // existing raster ticket preflights its required feeds
+                    // and retains that ticket under lossless DVI pressure.
+                    const int first=GP_CANVAS_ROW_PORT_CONTACT_BASE+r*GP_CANVAS_ROW_PORT_STRIDE;
+                    for(int pin:{0,studio::machines::raster_bake_video_pin,studio::machines::raster_recorded_pose_pin})
+                        if(!nodus_headless_set_port_empty(g,m,first+pin,nodus::kPortEmptySkip))
+                            throw std::runtime_error("Cannot separate optional raster video readiness");
+                    continue;
+                }
                 const int output=GP_CANVAS_ROW_PORT_CONTACT_BASE+r*GP_CANVAS_ROW_PORT_STRIDE;
                 if (!nodus_headless_set_port_empty(g,m,output,nodus::kPortEmptyWait))
                     throw std::runtime_error("Cannot set raster DVI backpressure");

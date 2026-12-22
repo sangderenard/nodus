@@ -13,7 +13,7 @@ namespace studio::machines {
 // The remote decision machine sequences requests over FIFOs. It never calls
 // the graph scheduler, moves a player or reads pixels itself.
 class RemoteSession final : public ITool {
-    enum class State { idle, relocating, planning, starting, walking, replanning, stopping };
+    enum class State { idle, relocating, planning, starting, walking, replanning, stopping, stationary };
     State state_{State::idle};
     navigation::JourneyRequest request_{};
     navigation::JourneyResult result_{};
@@ -25,6 +25,7 @@ class RemoteSession final : public ITool {
     std::uint64_t plan_{};
     bool background_{};
     std::optional<navigation::JourneyRequest> waiting_player_;
+    std::optional<RecordedModeAnchor> waiting_anchor_,stationary_;
     std::optional<navigation::ObjectJourneyRequest> object_request_,waiting_object_;
     std::string object_name_;
     unsigned replans_{};
@@ -44,7 +45,7 @@ public:
         archive_=std::move(settings);
         return true;
     }
-    int32_t row_port_count() const override { return 18; }
+    int32_t row_port_count() const override { return 19; }
     ToolRowPort row_port(int32_t p) const override {
         switch (p) {
             case 0:return {ToolPortKind::Argument,0.f,.2f,"decision request",sizeof(navigation::JourneyRequest)};
@@ -64,7 +65,9 @@ public:
             case 14:return {ToolPortKind::Return,1.f,.98f,"bake walk order",sizeof(WalkOrder)};
             case 15:return {ToolPortKind::Argument,0.f,.98f,"bake walk receipt",sizeof(WalkReceipt)};
             case 16:return {ToolPortKind::Argument,0.f,.99f,"object decision request",sizeof(navigation::ObjectJourneyRequest)};
-            default:return {ToolPortKind::Return,1.f,.99f,"object journey request",sizeof(navigation::ObjectJourneyRequest)};
+            case 17:return {ToolPortKind::Return,1.f,.99f,"object journey request",sizeof(navigation::ObjectJourneyRequest)};
+            case 18:return {ToolPortKind::Argument,0.f,.99f,"recorded mode anchor",sizeof(RecordedModeAnchor)};
+            default:return {};
         }
     }
     void execute_stack(ToolStackContext& context) override {
@@ -81,7 +84,7 @@ public:
             if (!p.publish(p.host,pin,&value,sizeof(value)))
                 throw std::runtime_error("Remote decision output lost its reservation");
         };
-        const auto waiting_user=[&]{return bool(waiting_player_)||bool(waiting_object_);};
+        const auto waiting_user=[&]{return bool(waiting_player_)||bool(waiting_object_)||bool(waiting_anchor_);};
         const auto request_ready=[&]{
             return p.can_publish(p.host,object_request_?17:4,1)!=0;
         };
@@ -90,7 +93,9 @@ public:
         };
         if(background_ && state_!=State::idle && !waiting_user()) {
             navigation::JourneyRequest next{};
-            if(take(0,next))waiting_player_=next;
+            RecordedModeAnchor anchor{};
+            if(take(18,anchor))waiting_anchor_=anchor;
+            else if(take(0,next))waiting_player_=next;
             else {
                 navigation::ObjectJourneyRequest clicked{};
                 if(take(16,clicked))waiting_object_=clicked;
@@ -115,6 +120,13 @@ public:
         }
         switch (state_) {
             case State::idle:
+                if(RecordedModeAnchor anchor{};p.can_publish(p.host,8,1)&&p.can_publish(p.host,5,1)&&(waiting_anchor_?(anchor=*waiting_anchor_,waiting_anchor_.reset(),true):take(18,anchor))) {
+                    const auto& request=anchor.request;
+                    if(request.standalone!=1||!request.ticket||request.room<0||!std::ranges::all_of(request.eye,[](double v){return std::isfinite(v);})||!std::ranges::all_of(anchor.direction,[](double v){return std::isfinite(v);})||std::abs(studio::dot(anchor.direction,anchor.direction)-1.)>1e-6)break;
+                    request_={request.ticket,request.room,-1,0};result_={request.ticket,request.room,-1,1,navigation::JourneyAction::stationary_node};
+                    result_.arrival_room=request.room;result_.eye=request.eye;object_request_.reset();object_name_.clear();background_=false;
+                    stationary_=anchor;send(8,request);state_=State::stationary;break;
+                }
                 // An interactive request takes precedence at each take boundary.
                 // The background FIFO remains intact while a player is waiting.
                 if (p.can_publish(p.host,4,1) && p.can_publish(p.host,5,1) &&
@@ -261,6 +273,12 @@ public:
                 frame_credit_=true;state_=State::walking;
                 break;
             }
+            case State::stationary: {
+                PanoramaReceipt receipt{};if(!p.can_publish(p.host,5,1)||!take(9,receipt)||receipt.ticket!=request_.ticket)break;
+                const RemoteDecisionResult completed{{result_.ticket,result_.room,result_.portal,receipt.status,result_.action},
+                    {request_.ticket,0,stationary_->request.width,stationary_->request.height,VcrOperation::finish,receipt.status}};
+                archive(completed);send(5,completed);stationary_.reset();state_=State::idle;break;
+            }
             case State::stopping: {
                 PanoramaReceipt panorama{};
                 if (panorama_pending_ && take(9,panorama) && panorama.ticket==request_.ticket)
@@ -317,7 +335,8 @@ private:
             <<",\"arrival_room\":"<<result_.arrival_room
             <<",\"recording\":true,\"frames\":"<<recording.frames
             <<",\"width\":"<<recording.width<<",\"height\":"<<recording.height
-            <<",\"codec\":\""<<(std::filesystem::is_regular_file(take/"frames.mkv")?"ffv1":"rgba")<<"\"";
+            <<",\"codec\":\""<<(journey.action==navigation::JourneyAction::stationary_node?"webp":std::filesystem::is_regular_file(take/"frames.mkv")?"ffv1":"rgba")<<"\"";
+        if(stationary_)file<<std::setprecision(17)<<",\"arrival_direction\":["<<stationary_->direction[0]<<','<<stationary_->direction[1]<<','<<stationary_->direction[2]<<']';
         if(object_request_)file<<",\"object\":"<<std::quoted(object_name_)<<",\"object_side\":"
             <<static_cast<std::uint32_t>(object_request_->side)<<",\"object_ray\":["
             <<object_request_->direction[0]<<','<<object_request_->direction[1]<<','<<object_request_->direction[2]<<']';

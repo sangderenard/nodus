@@ -4,6 +4,9 @@
 // studio-property.sdl.txt, geometry.f32, pbr/phong/enamel/texstack.f32, drawn by the Studio path, and the picture must be a lit
 // scene: pixels that are not the clear colour, and varying.
 #include "house/phong_raster.cpp"
+#include "house_row_test_ports.h"
+#include "house/render_package_archive.h"
+#include "house/camera_rack.h"
 
 #include <algorithm>
 #include <cmath>
@@ -12,7 +15,46 @@
 #include <fstream>
 #include <iterator>
 
+int geometry_only(const std::filesystem::path& package,const std::filesystem::path& log) {
+    using namespace studio::machines;
+    const auto retained=retain_render_package(package,log);
+    PhongRasterSettings config;config.shaders=package.generic_string();config.record_environment=2;config.render_package_identity=retained.identity;config.phong.addresses.card=1;config.phong.addresses.state=100;config.phong.addresses.view=200;
+    MemoryOutputArchive serialized;assert(config.serialize(serialized));MemoryInputArchive loaded(serialized.bytes);
+    PhongRasterRowImpl row;assert(row.deserialize(loaded));
+    house_test::Ports pins;pins.available[raster_data_geometry_pin]=true;
+    const auto packet=[&](int pin,const char* name) {
+        std::ifstream input(package/name,std::ios::binary|std::ios::ate);assert(input);const std::uint64_t size=input.tellg();input.seekg(0);
+        const std::uint64_t shape[]{size};const auto token=nodus_tensor_create(NODUS_DTYPE_U8,1,shape);assert(token);
+        std::vector<std::uint8_t> buffer(1<<20);
+        for(std::uint64_t at=0;at<size;){const auto bytes=std::min<std::uint64_t>(buffer.size(),size-at);input.read(reinterpret_cast<char*>(buffer.data()),bytes);assert(input&&nodus_tensor_write(token,at,buffer.data(),bytes)==std::int64_t(bytes));at+=bytes;}
+        pins.send(pin,token);
+    };
+    // The native Camera publishes its optics even though it has no display,
+    // and the actual Phong mirror packet is carried into the geometry feed.
+    CameraRackSetup camera_config;camera_config.instances=1;camera_config.group_members={0};camera_config.group_defaults={true};camera_config.has_phong=true;camera_config.lens_fov=62.;
+    auto camera=std::unique_ptr<ITool>(make_rack_camera());MemoryOutputArchive camera_saved;assert(camera_config.serialize(camera_saved));MemoryInputArchive camera_loaded(camera_saved.bytes);assert(camera->deserialize(camera_loaded));
+    house_test::Ports camera_pins;camera_pins.available[17]=true;camera_pins.run(*camera);
+    const auto camera_token=camera_pins.take<std::uint64_t>(17);NodusTensorDesc camera_desc{};assert(nodus_tensor_describe(camera_token,&camera_desc)==NODUS_OK);
+    const std::array<std::uint64_t,12> mirror{8,config.phong.addresses.card,1,config.phong.addresses.state+phong_state_camera};
+    const std::uint64_t mirror_shape[]{sizeof(mirror)+camera_desc.total_bytes};const auto mirror_token=nodus_tensor_create(NODUS_DTYPE_U8,1,mirror_shape);assert(mirror_token);
+    std::vector<std::uint8_t> optics(camera_desc.total_bytes);assert(nodus_tensor_read(camera_token,0,optics.data(),optics.size())==std::int64_t(optics.size()));nodus_tensor_destroy(camera_token);
+    assert(nodus_tensor_write(mirror_token,0,mirror.data(),sizeof(mirror))==sizeof(mirror));assert(nodus_tensor_write(mirror_token,sizeof(mirror),optics.data(),optics.size())==std::int64_t(optics.size()));pins.send(5,mirror_token);
+    packet(6,"studio-property.sdl.txt");packet(7,"geometry.f32");packet(8,"pbr.f32");packet(9,"phong.f32");packet(10,"enamel.f32");packet(11,"texstack.f32");
+    const auto tick=[&](){RawStackFrame frame{};raw_stack_init_frame(frame,4096);ToolStackContext context{};context.stack.raw=&frame;context.row_ports=&pins.access;
+        row.execute_stack(context);assert(context.succeeded);raw_stack_free_mask(frame);if(frame.backend)gp_mem_backend_release(frame.backend);for(int i=0;i<5;++i)assert(pins.outputs[i].empty());assert(pins.outputs[raster_bake_video_pin].empty());};
+    GeometryArchive archive;archive.configure(log.generic_string());
+    const auto collect=[&](){const auto token=pins.take<std::uint64_t>(raster_data_geometry_pin);GeometryHeader header{};assert(nodus_tensor_read(token,0,&header,sizeof(header))==sizeof(header));assert(archive.append(token,header));nodus_tensor_destroy(token);return header;};
+    tick();const auto key=collect();assert(key.version==2&&key.flags==geometry_keyframe&&key.pose_count>1);
+    PoseChange move{1,pose_replace,{}};move.matrix[0]=move.matrix[5]=move.matrix[10]=move.matrix[15]=1;move.matrix[12]=12.345f;
+    pins.send(36,pose_changes_tensor({move}));tick();const auto delta=collect();assert(delta.base_sequence==key.sequence&&delta.pose_changes>0&&delta.flags==0);
+    const auto reference=archive.source_reference();const auto pose=geometry_archive_pose(log,reference,1);assert(pose&&(*pose)[12]==move.matrix[12]);
+    tick();assert(pins.outputs[raster_data_geometry_pin].empty());
+    std::ofstream(log/"fixture-reference.txt")<<reference.source_stream<<" "<<reference.sequence<<"\n";
+    std::printf("PASS native CPU geometry source: stream %llu, sequence %llu, %u poses, no raster ticket or video frames\n",(unsigned long long)reference.source_stream,(unsigned long long)reference.sequence,key.pose_count);
+    return 0;
+}
 int main(int argc, char** argv) {
+    if(argc==4&&std::string_view(argv[1])=="--geometry-only")return geometry_only(argv[2],argv[3]);
     {
         // The projection must preserve every viewing direction, including
         // both poles and the wrap around the south seam.

@@ -8,6 +8,7 @@
 #include "house/walk_collide.h"
 #include "house/avatar_projector.h"
 #include "house/avatar_circulation.h"
+#include "house/vcr_capture.h"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -16,6 +17,7 @@
 #include <cassert>
 #include <map>
 #include <memory>
+#include <fstream>
 
 using namespace studio;
 using namespace studio::machines;
@@ -588,9 +590,71 @@ void local_map_occupant() {
     while(!pins.outputs[network_pin].empty())nodus_tensor_destroy(pins.take<std::uint64_t>(network_pin));
     while(!pins.outputs[avatar_pin].empty())nodus_tensor_destroy(pins.take<std::uint64_t>(avatar_pin));
 }
+void keyed_live_actor_controls(const char* receipt_path=nullptr) {
+    WalkCollideSettings walk;walk.player=true;walk.separate_bake=true;walk.keyed_live_actors=true;
+    walk.world.sensitivity=.01;walk.world.move_speed=3.;walk.world.poses={identity};
+    for(const auto* name:{"dt","position_x","position_y","position_z","velocity_y","minimum_y"}){walk.world.physics_in.emplace(name,walk.world.inputs.size());walk.world.inputs.push_back(0.);}
+    walk.world.minimum={5.,2.994,-15.};walk.world.maximum={25.,10.,5.};
+    walk.eye={15.71,4.644,-3.78};walk.target={15.71,4.644,-2.78};walk.local_room=0;
+    if(receipt_path){walk.eye={20.805625557212547,4.65,1.7202227968479065};walk.target={walk.eye[0],walk.eye[1],walk.eye[2]+1.};}
+    walk.places.push_back({"rear_path",{{{5.,2.994,-15.},{20.,0.,0.},{0.,0.,20.}}}});
+    MemoryOutputArchive walker_settings;assert(walk.serialize(walker_settings));MemoryInputArchive walker_input(walker_settings.bytes);
+    WalkCollideTool walker;assert(walker.deserialize(walker_input));
+    HouseMapSettings settings{0,4,64};settings.keyed_live_actors=true;settings.keyed_spawn_room=0;
+    settings.keyed_spawn_eye=walk.eye;settings.keyed_spawn_direction={0.,0.,1.};
+    MemoryOutputArchive map_settings;assert(settings.serialize(map_settings));MemoryInputArchive map_input(map_settings.bytes);
+    auto map=std::unique_ptr<ITool>(make_house_map());assert(map->deserialize(map_input));
+    struct State {std::map<std::string,std::vector<std::int64_t>> i64;std::vector<double> feet=std::vector<double>(12);} state;
+    for(const auto* name:{"at","revision","step_pending","occupant_count","occupant_selected","occupant_seek","monitor_floor","monitor_floors","monitor_zoom","monitor_pan_x","monitor_pan_y","monitor_follow","panel_command","panel_value","panel_result"})state.i64[name]={0};
+    state.i64["occupant_count"]={1};state.i64["occupant_flags"].resize(4);state.i64["occupant_room"].resize(4);state.i64["occupant_identity"].resize(256);
+    std::ranges::copy(std::string_view("Player"),state.i64["occupant_identity"].begin());
+    ToolTableObject object{&state,nullptr,[](void* host,const char* name,std::uint64_t* count,const char** storage)->void* {
+        auto& s=*static_cast<State*>(host);if(std::string_view(name)=="occupant_feet"){*count=s.feet.size();*storage="float64";return s.feet.data();}
+        const auto it=s.i64.find(name);if(it==s.i64.end()){*count=0;*storage=nullptr;return nullptr;}
+        *count=it->second.size();*storage="int64";return it->second.data();
+    }};
+    ToolTableObject collision{};collision.field=[](void*,const char*,std::uint64_t* count,const char** storage)->void*{*count=0;*storage=nullptr;return nullptr;};
+    Ports roster,body;
+    const int events=map_console::pins+10,edits=map->row_port_count()-3,camera=map->row_port_count()-2,anchor=map->row_port_count()-1;
+    roster.available[edits]=roster.available[camera]=roster.available[anchor]=true;
+    body.available[walker.actor_moves_pin()]=body.available[walker.local_move_pin()]=body.available[walker.bake_pin()+3]=true;
+    const auto walk_tick=[&](){ToolStackContext context{};context.object=&collision;context.row_ports=&body.access;context.dt=.04;walker.execute_stack(context);assert(context.succeeded);};
+    const auto exchange=[&](){
+        roster.run(*map,&object);while(!roster.outputs[edits].empty())body.send(WalkCollideTool::edit_pin,roster.take<WalkEdit>(edits));
+        walk_tick();while(!body.outputs[walker.actor_moves_pin()].empty())roster.send(map_console::pins+6,body.take<MapActorMovement>(walker.actor_moves_pin()));
+        roster.run(*map,&object);
+    };
+    WalkActorIdentity a{},b{};std::ranges::copy(std::string_view("web-live-A"),a.begin());std::ranges::copy(std::string_view("web-live-B"),b.begin());
+    roster.send(events,map_mode_event(MapPlaybackEvent::live_enter,MapLiveMode{a,-1,{},{},101}));
+    roster.send(events,map_mode_event(MapPlaybackEvent::live_enter,MapLiveMode{b,-1,{},{},202}));
+    exchange();exchange();
+    const auto first=roster.take<MapActorMovement>(camera),second=roster.take<MapActorMovement>(camera);
+    assert(first.order.identity==a&&first.actor_slot==1&&second.order.identity==b&&second.actor_slot==2);
+    assert(first.eye==settings.keyed_spawn_eye&&second.eye==settings.keyed_spawn_eye&&state.i64["occupant_count"][0]==3);
+    KeyedActorControl control{a,{.8,0.,0.,0.,receipt_path?.3:3.141592653589793,receipt_path?0.:.25,0.,1.}};
+    roster.send(events,map_control_event(control,202));exchange();assert(roster.outputs[camera].empty());
+    roster.available[camera]=false;roster.send(events,map_control_event(control,101));exchange();
+    assert(state.feet[3]==first.order.feet[0]);roster.available[camera]=true;roster.run(*map,&object);
+    const auto moved=roster.take<MapActorMovement>(camera);
+    assert(moved.order.identity==a&&moved.direction!=first.direction&&moved.eye!=first.eye);
+    assert(state.feet[3]==moved.order.feet[0]&&state.feet[6]==second.order.feet[0]);
+    if(receipt_path){std::ofstream file(receipt_path,std::ios::binary);file.write(reinterpret_cast<const char*>(&first),sizeof(first));file.write(reinterpret_cast<const char*>(&moved),sizeof(moved));assert(file);}
+    // An obsolete cached presentation cannot relocate the now live actor.
+    MapPlaybackEvent stale{};stale.kind=MapPlaybackEvent::present;stale.frame.identity=a;stale.frame.room=0;stale.frame.feet={-8.,0.,-8.};
+    roster.send(events,stale);exchange();assert(state.feet[3]==moved.order.feet[0]);
+    state.i64["occupant_flags"][1]=map_console::frozen;
+    roster.send(events,map_control_event(control,101));exchange();assert(roster.outputs[camera].empty());
+    state.i64["occupant_flags"][1]=0;
+    roster.send(events,map_mode_event(MapPlaybackEvent::live_leave,MapLiveMode{a,-1,{},{},101,98765}));exchange();
+    const auto terminal=roster.take<MapActorMovement>(camera);assert(terminal.keyed==2&&terminal.actor_slot==1&&terminal.eye==moved.eye);
+    const auto recorded=roster.take<RecordedModeAnchor>(anchor);assert(recorded.request.ticket==98765&&recorded.request.eye==terminal.eye&&recorded.request.room==terminal.order.a&&recorded.request.standalone==1&&recorded.direction==terminal.direction);
+    roster.send(events,map_control_event(control,101));exchange();assert(roster.outputs[camera].empty());
+    assert(body.outputs[walker.bake_pin()+3].empty()); // keyed live controls never order an archive camera
+    assert(state.feet[3]==moved.order.feet[0]);
+}
 }
 
-int main() {
+int main(int argc,char** argv) {
     input_press();
     signs_toggle();
     fire_input();
@@ -602,4 +666,5 @@ int main() {
     independent_gate_walkers();
     independent_walker_channels();
     local_map_occupant();
+    keyed_live_actor_controls(argc==2?argv[1]:nullptr);
 }

@@ -172,12 +172,30 @@ private:
             PlaybackEvent event{};
             std::size_t used{};
             if(!p.consume(p.host,4,&event,sizeof(event),&used))return false;
-            if(used!=sizeof(event)||event.reserved||event.kind>PlaybackEvent::trigger)return true;
+            if(used!=sizeof(event)||event.reserved||event.kind>(settings_.keyed_live_mode?PlaybackEvent::live_leave:PlaybackEvent::trigger))return true;
             ordered_pending_=event;
         }
         const auto& event=*ordered_pending_;
         if(!p.can_publish(p.host,5,1))return false;
         MapPlaybackEvent map{};
+        if(event.kind==PlaybackEvent::live_control) {
+            map=map_control_event(playback_control(event),playback_session(event));
+            if(!p.publish(p.host,5,&map,sizeof(map)))return false;
+            ordered_pending_.reset();return true;
+        }
+        if(event.kind==PlaybackEvent::live_enter || event.kind==PlaybackEvent::live_leave) {
+            map.kind=event.kind==PlaybackEvent::live_enter?MapPlaybackEvent::live_enter:MapPlaybackEvent::live_leave;
+            const auto identity=packet_text(event.frame.identity);
+            if(!identity.starts_with("web-")||identity.size()>=settings_.identity_bytes){ordered_pending_.reset();return true;}
+            map.frame.identity=event.frame.identity;
+            if(event.kind==PlaybackEvent::live_enter&&event.frame.take_ticket) {
+                const auto candidate=use_candidate(event.frame);
+                if(!candidate){ordered_pending_.reset();return true;}map.frame=*candidate;
+            }
+            map=map_mode_event(map.kind,MapLiveMode{map.frame.identity,map.frame.room,map.frame.eye,map.frame.direction,playback_session(event),event.kind==PlaybackEvent::live_leave?event.frame.take_ticket:0});
+            if(!p.publish(p.host,5,&map,sizeof(map)))return false;
+            ordered_pending_.reset();return true;
+        }
         if(event.kind==PlaybackEvent::present) {
             const auto pending=prepare_present(event.frame);
             if(pending) {
