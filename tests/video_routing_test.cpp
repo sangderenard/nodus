@@ -2,6 +2,8 @@
 #include "house/file_source.h"
 #include "nodus_shell_contract.h"
 #include "house/phong_board.h"
+#include "house/archive_node.h"
+#include <chrono>
 #include "house/phong_view_packet.h"
 #include "house/pixel_frame.h"
 #ifdef NDEBUG
@@ -113,8 +115,113 @@ static void startup_and_backpressure() {
     auto following=p.take<PhongWorkState>(10);
     assert(following.issued==44 && following.generation==4);
 }
-int main() {
+
+// Real PhongResolve accepts archived source orders only when its normal path
+// is idle and the replay data FIFO is connected and writable.
+static void deferred_refinement_priority() {
+    const auto home=std::filesystem::temp_directory_path()/
+        ("nodus-refinement-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto archive=home/"vcr";
+    const auto take=archive/"take-71";
+    std::filesystem::create_directories(take);
+    const auto write=[&](const char* name,const auto&... records) {
+        std::ofstream file(take/name,std::ios::binary);
+        (file.write(reinterpret_cast<const char*>(&records),sizeof(records)),...);
+        assert(file);
+    };
+    const RecordedGeometryReference reference{81,81};
+    RecordedSky sky{};
+    sky.sky.revision=1.;
+    sky.sky.days=9830.;
+    const RecordedCameraPose camera{9,{1.,2.,3.},{0.,0.,1.},1,0};
+    const PanoramaRequest panorama{71,{4.,5.,6.},2,4,2};
+    write("camera.frames",RecordedCameraHeader{house::magic("VCPF"),1,71},RecordedCameraFrame{0,camera});
+    write("environment.frames",RecordedEnvironmentHeader{house::magic("VCEF"),1,71},RecordedEnvironmentChange{0,9,sky});
+    write("geometry.frames",RecordedGeometryHeader{house::magic("VCGF"),1,71},RecordedGeometryChange{0,9,reference});
+    write("panorama.pose",RecordedPanoramaPose{house::magic("VCPP"),1,panorama,10});
+    write("panorama.environment",RecordedPanoramaEnvironment{house::magic("VCEP"),1,71,10,sky});
+    write("panorama.geometry",RecordedPanoramaGeometry{house::magic("VCPG"),1,71,10,reference});
+
+    auto board=std::unique_ptr<ITool>(make_phong_resolve());
+    PhongSettings cfg{};
+    cfg.addresses={1,2,3,4,5,8,4096};
+    cfg.addresses.panorama=500;
+    cfg.addresses.devices.push_back({1,""});
+    cfg.refinement_archive=archive.generic_string();
+    MemoryOutputArchive setup;
+    assert(cfg.serialize(setup));
+    MemoryInputArchive input(setup.bytes);
+    assert(board->deserialize(input) && board->row_port_count()==phong_refinement_source_pin+1);
+    house_test::Ports p;
+    // A separate cell in the test fixture represents physical connectivity.
+    p.access.connected=[](void* host,int pin)->int32_t {
+        return pin!=phong_refinement_source_pin || static_cast<house_test::Ports*>(host)->available[63];
+    };
+    p.available[0]=p.available[10]=p.available[phong_mirror_pin]=true;
+    p.available[phong_refinement_source_pin]=true;
+    std::int64_t powered=1;
+    ToolTableObject table{&powered,nullptr,[](void* host,const char*,std::uint64_t* n,const char** type)->void* {
+        *n=1; *type="int64"; return host;
+    }};
+    const auto run=[&]() {
+        p.run(*board,&table);
+        for(int pin:{0,phong_mirror_pin})while(!p.outputs[pin].empty())nodus_tensor_destroy(p.take<std::uint64_t>(pin));
+    };
+    p.send(8,NodusShellGpu{});
+    run();
+    const ArchiveRefinementRequest near{{{71,0},3,0},8,4};
+    const ArchiveRefinementRequest backbone{{{71,playback_panorama_frame},2,0},8,4};
+    const ArchiveRefinementRequest slice{{{71,0},1,0},8,4};
+    p.send(phong_refinement_pin+2,slice);
+    p.send(phong_refinement_pin+1,backbone);
+    p.send(phong_refinement_pin,near);
+    run(); // physically unconnected
+    for(int lane=0;lane<3;++lane)assert(p.inputs[phong_refinement_pin+lane].size()==1);
+    p.available[63]=true;
+    p.available[phong_refinement_source_pin]=false;
+    run(); // connected but bounded output full
+    for(int lane=0;lane<3;++lane)assert(p.inputs[phong_refinement_pin+lane].size()==1);
+    p.available[phong_refinement_source_pin]=true;
+    run(); // the take exists, but its source packets are not durable yet
+    assert(p.outputs[phong_refinement_source_pin].empty());
+
+    GeometryArchive geometry;
+    geometry.configure((home/"geometry-log").generic_string());
+    GeometryHeader header;
+    header.version=2;header.flags=geometry_keyframe;header.sequence=reference.sequence;header.pose_count=1;
+    const std::array<PoseChange,1> poses{{{0,pose_replace,{}}}};
+    const auto packet=geometry_tensor(header,poses,{});
+    assert(packet && geometry.append(packet,header));
+    nodus_tensor_destroy(packet);
+    geometry.configure({});
+
+    // Existing arrival and current frame are ordered before any deferred work.
+    p.send(phong_panorama_pin,panorama);
+    p.send(3,PhongRequest{1280,720,1,0,41});
+    run();
+    assert(p.outputs[phong_refinement_source_pin].empty());
+    assert(p.take<PhongWorkState>(10).generation==1);
+    p.send(9,PhongSettled{1,500,1,0});
+    run();
+    assert(p.outputs[phong_refinement_source_pin].empty());
+    assert(p.take<PhongWorkState>(10).generation==2);
+    p.send(9,PhongSettled{1,2,2,0});
+    run();
+    const auto selected_near=p.take<ArchiveRefinementSource>(phong_refinement_source_pin);
+    assert(selected_near.request.variant.quality==3 && selected_near.eye==camera.eye &&
+           selected_near.geometry.sequence==81 && selected_near.index.keyframe_sequence==81);
+    run();
+    const auto selected_backbone=p.take<ArchiveRefinementSource>(phong_refinement_source_pin);
+    assert(selected_backbone.request.variant.quality==2 && selected_backbone.eye==panorama.eye && selected_backbone.room==2);
+    run();
+    const auto selected_slice=p.take<ArchiveRefinementSource>(phong_refinement_source_pin);
+    assert(selected_slice.request.variant.quality==1 && selected_slice.eye==camera.eye);
+    run();
+    assert(p.outputs[phong_refinement_source_pin].empty());
+    std::filesystem::remove_all(home);
+}int main() {
     startup_and_backpressure();
+    deferred_refinement_priority();
     auto row = std::unique_ptr<ITool>(make_video_switch());
     VideoSwitchConfig config{3,3,false,{0,3,3}};
     MemoryOutputArchive output;

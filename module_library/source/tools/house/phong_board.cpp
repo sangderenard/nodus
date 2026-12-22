@@ -2,6 +2,7 @@
 #include "house/video_profile.h"
 #include "nodus_shell_contract.h"
 #include "phong_board.h"
+#include "archive_node.h"
 #include "vcr_capture.h"
 #include "object_store.h"
 #include "phong_view_packet.h"
@@ -75,6 +76,7 @@ public:
         s.addresses=a_;
         s.glyphs=glyphs_;
         s.scene_inputs=scene_inputs_;
+        s.refinement_archive=refinement_archive_.generic_string();
         return s.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
@@ -83,6 +85,8 @@ public:
         a_=std::move(s.addresses);
         glyphs_=s.glyphs;
         scene_inputs_=s.scene_inputs;
+        refinement_archive_=std::filesystem::u8path(s.refinement_archive);
+        refinements_={};
         delivered_={};
         return true;
     }
@@ -92,7 +96,8 @@ public:
     void render(RenderContext&) override {}
     int32_t row_port_count() const override {
         return chip_ == 0 ? 7 : chip_ == 1 ? 2 : chip_ == 2 ?
-            (a_.panorama ? phong_panorama_pin+1 : phong_delivery_pin+int(scene_inputs_)) : 5;
+            (!refinement_archive_.empty() ? phong_refinement_source_pin+1 :
+             a_.panorama ? phong_panorama_pin+1 : phong_delivery_pin+int(scene_inputs_)) : 5;
     }
     ToolRowPort row_port(int32_t i) const override {
         if (chip_ == 0) switch (i) {
@@ -106,6 +111,12 @@ public:
         }
         if (chip_ == 1) return i == 0 ? ToolRowPort{ToolPortKind::Argument,0.f,.5f,"context",8}
                                       : ToolRowPort{ToolPortKind::Return,1.f,.5f,"linear",8};
+        if(chip_==2 && !refinement_archive_.empty() && i>=phong_refinement_pin && i<phong_refinement_source_pin) {
+            constexpr const char* labels[]{"user-near refinement","backbone refinement","slice refinement"};
+            return {ToolPortKind::Argument,0.f,.97f,labels[i-phong_refinement_pin],sizeof(ArchiveRefinementRequest)};
+        }
+        if(chip_==2 && !refinement_archive_.empty() && i==phong_refinement_source_pin)
+            return {ToolPortKind::Return,1.f,.97f,"archived refinement source",sizeof(ArchiveRefinementSource)};
         if (chip_==2 && a_.panorama && i==phong_panorama_pin)
             return {ToolPortKind::Argument,0.f,.98f,"panorama request",sizeof(PanoramaRequest)};
         if (chip_==2 && i>=phong_delivery_pin && i<phong_delivery_pin+int(scene_inputs_)) {
@@ -437,7 +448,14 @@ private:
             if (port.consume(port.host,phong_panorama_pin,&request,sizeof(request),&bytes) && bytes==sizeof(request))
                 panorama_=request;
         }
-        if (scene_ready && device_.device && work_.finished >= work_.generation) order(*columns<std::int64_t>(table,"powered") != 0);
+        if(scene_ready && device_.device && work_.finished>=work_.generation) {
+            const bool powered=*columns<std::int64_t>(table,"powered")!=0;
+            const auto generation=work_.generation;
+            order(powered);
+            if(powered && work_.generation==generation && !panorama_ && !frame_due_ && !held_image_ &&
+               !(slime_frame_ && slime_seen_>slime_ordered_) && outbox_.empty() && mirror_.empty())
+                resolve_refinement(port);
+        }
         while (!outbox_.empty() && port.can_publish(port.host,0,1) &&
                port.publish(port.host,0,&outbox_.front(),sizeof(std::uint64_t)))
             outbox_.pop_front();
@@ -449,6 +467,30 @@ private:
         if (std::memcmp(&before,&work_,sizeof(work_))) {
             ++work_.revision;
             port.publish(port.host,10,&work_,sizeof(work_));
+        }
+    }
+    // Deferred admission shares this row's existing arbitration. A source
+    // packet only leaves after its exact archived baseline can be resolved.
+    // With no replay edge, or backpressure on it, requests stay in their FIFOs.
+    void resolve_refinement(const ToolRowPortAccess& port) {
+        if(refinement_archive_.empty() || !port.connected || !port.connected(port.host,phong_refinement_source_pin) ||
+           !port.can_publish(port.host,phong_refinement_source_pin,1))return;
+        for(std::size_t lane=0;lane<refinements_.size();++lane) {
+            auto& pending=refinements_[lane];
+            if(!pending) {
+                ArchiveRefinementRequest request{};
+                std::size_t bytes{};
+                if(!port.consume(port.host,phong_refinement_pin+int(lane),&request,sizeof(request),&bytes))continue;
+                const bool arrival=request.variant.node.frame_ordinal==playback_panorama_frame;
+                if(bytes!=sizeof(request) || !valid_archive_refinement(request) ||
+                   (lane==1 && !arrival) || (lane==2 && arrival))
+                    throw std::runtime_error("Invalid archived refinement order");
+                pending=request;
+            }
+            const auto source=archive_refinement_source(refinement_archive_,*pending);
+            if(!source)continue;
+            if(port.publish(port.host,phong_refinement_source_pin,&*source,sizeof(*source)))pending.reset();
+            return;
         }
     }
     // The next order, once the last is drawn: frames and images take alternate turns when both wait.
@@ -648,6 +690,8 @@ private:
     PhongRequest frame_{};
     bool frame_due_{};
     std::optional<PanoramaRequest> panorama_;
+    std::filesystem::path refinement_archive_;
+    std::array<std::optional<ArchiveRefinementRequest>,3> refinements_;
     std::deque<std::uint64_t> outbox_, mirror_;
     std::array<std::vector<std::uint8_t>,phong_state_inputs> states_;
     std::map<std::uint32_t,std::vector<std::uint8_t>> objects_;

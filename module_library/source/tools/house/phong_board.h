@@ -39,14 +39,17 @@ struct PhongSettings {
     std::array<int,10> glyphs{};
     // Number of first-delivery wires on resolve. Older boards have none.
     std::uint32_t scene_inputs{};
+    std::string refinement_archive;
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        if (!house::open_settings(w,house::magic("HPHG"),4)) return false;
+        const auto version=refinement_archive.empty()?4u:5u;
+        if (!house::open_settings(w,house::magic("HPHG"),version)) return false;
         const auto& a=addresses;
         w(a.card)(a.frame)(a.image)(a.slime)(a.view)(a.screens)(a.budget)(a.state)(a.objects)(a.program);
         w(std::uint64_t(a.devices.size()));
         for (const auto& [worker,name] : a.devices) w(worker)(name);
         w(glyphs)(scene_inputs)(a.panorama)(std::uint32_t(a.library_select));
+        if(version==5)w(refinement_archive);
         return w.ok;
     }
     bool deserialize(InputArchive& in) {
@@ -55,7 +58,7 @@ struct PhongSettings {
         auto& a=s.addresses;
         std::uint64_t n{};
         std::uint32_t tag{},version{};
-        if (!r(tag)(version).ok || tag!=house::magic("HPHG") || version<1 || version>4) return false;
+        if (!r(tag)(version).ok || tag!=house::magic("HPHG") || version<1 || version>5) return false;
         r(a.card)(a.frame)(a.image)(a.slime)(a.view)(a.screens)(a.budget)(a.state)(a.objects)(a.program)(n);
         if (!r.ok || n > 256) return false;
         for (std::uint64_t i = 0; i < n; ++i) {
@@ -69,6 +72,7 @@ struct PhongSettings {
         if (version>=2 && (!r(s.scene_inputs).ok || s.scene_inputs>6)) return false;
         if (version>=3 && !r(a.panorama).ok) return false;
         if (version>=4) { std::uint32_t select{}; if (!r(select).ok || select>1) return false; a.library_select=select!=0; }
+        if (version>=5 && (!r(s.refinement_archive).ok || s.refinement_archive.empty() || !a.panorama))return false;
         if (!r.ok) return false;
         *this=std::move(s);
         return true;
@@ -97,6 +101,10 @@ using CameraFrames = std::array<std::uint64_t,2>;
 inline constexpr int phong_sent_pin = phong_mirror_pin+1, phong_ready_pin=phong_sent_pin+1;
 inline constexpr int phong_delivery_pin = phong_ready_pin+1;
 inline constexpr int phong_panorama_pin=phong_delivery_pin+6;
+// Optional archived work inputs are bounded circular lossless FIFOs. Their
+// order is user-near, stationary backbone, then traversal slices.
+inline constexpr int phong_refinement_pin=phong_panorama_pin+1;
+inline constexpr int phong_refinement_source_pin=phong_refinement_pin+3;
 inline constexpr int raster_sent_pin = 41;
 // The video matrix's routing as the draw needs it: which feeds an output takes, which cables are seated, and the
 // frames the matrix and the VCR still hold.

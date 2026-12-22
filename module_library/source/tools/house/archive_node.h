@@ -132,4 +132,34 @@ inline std::optional<ArchiveNodeSource> archived_node(const std::filesystem::pat
     if(source.geometry)source.geometry_index=geometry_archive_index(archive.parent_path()/"geometry-log",*source.geometry);
     return source;
 }
-} // namespace studio::machines
+
+// A deferred source order is a typed data packet for the native replay lane.
+// It is not a GPU ticket. Replay must use these exact archived inputs.
+struct ArchiveRefinementRequest {
+    PanoramaVariantKey variant{};
+    std::uint32_t width{}, height{};
+};
+struct ArchiveRefinementSource {
+    ArchiveRefinementRequest request{};
+    std::array<double,3> eye{};
+    std::int32_t room{-1};
+    std::uint32_t reserved{};
+    RecordedSky environment{};
+    RecordedGeometryReference geometry{};
+    GeometryArchiveIndex index{};
+};
+static_assert(sizeof(ArchiveRefinementRequest)==32 && sizeof(ArchiveRefinementSource)==336);
+inline bool valid_archive_refinement(const ArchiveRefinementRequest& request) {
+    return request.variant.node.take_ticket && request.variant.quality && request.height && request.height<=4096 &&
+        request.width<=8192 && request.width==2*request.height;
+}
+inline std::optional<ArchiveRefinementSource> archive_refinement_source(
+    const std::filesystem::path& archive,const ArchiveRefinementRequest& request) {
+    if(!valid_archive_refinement(request))return {};
+    const auto source=archived_node(archive,request.variant.node);
+    if(!source || !source->environment || !source->geometry || !source->geometry_index)return {};
+    const auto log=archive.parent_path()/"geometry-log";
+    if(!geometry_archive_render_inputs(log,*source->geometry) ||
+       !geometry_archive_render_inputs(log,{source->geometry->source_stream,source->geometry_index->keyframe_sequence}))return {};
+    return ArchiveRefinementSource{request,source->eye,source->room,0,*source->environment,*source->geometry,*source->geometry_index};
+}} // namespace studio::machines
