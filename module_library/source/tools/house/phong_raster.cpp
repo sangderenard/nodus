@@ -41,6 +41,7 @@
 #include <fstream>
 #include <map>
 #include <numbers>
+#include <random>
 #include <iomanip>
 #include <string_view>
 #include <cstdint>
@@ -3505,12 +3506,12 @@ public:
         }
         if (i == navigation::raster_signs) return {ToolPortKind::Argument,0.f,.97f,"door signs",sizeof(navigation::Signs)};
         if (i == navigation::raster_signs+1) return {ToolPortKind::Return,1.f,.98f,"panorama image",
-            std::uint32_t(s_.record_environment?sizeof(PanoramaExposureFrame):sizeof(PanoramaFrame))};
+            std::uint32_t(s_.record_environment==2?sizeof(PanoramaGeometryFrame):s_.record_environment?sizeof(PanoramaExposureFrame):sizeof(PanoramaFrame))};
         if (i == raster_data_geometry_pin) return {ToolPortKind::Return,1.f,.96f,"geometry feed",8};
         if (i == raster_data_bake_camera_pin) return {ToolPortKind::Return,1.f,.97f,"bake camera feed",sizeof(RecordedCameraPose)};
         if (i == raster_bake_video_pin) return {ToolPortKind::Return,1.f,.94f,"bake video",8};
         if (i == raster_recorded_pose_pin) return {ToolPortKind::Return,1.f,.95f,"recorded camera pose",
-            std::uint32_t(s_.record_environment?sizeof(RecordedExposure):sizeof(RecordedCameraPose))};
+            std::uint32_t(s_.record_environment==2?sizeof(RecordedGeometryExposure):s_.record_environment?sizeof(RecordedExposure):sizeof(RecordedCameraPose))};
         if (i == raster_sent_pin) return {ToolPortKind::Return,1.f,.99f,"camera sent",sizeof(CameraFrames)};
         if (i == 40) return {ToolPortKind::Argument,0.f,.42f+.033f*float(i-13),"instance materials",8};
         return {};
@@ -3880,10 +3881,11 @@ private:
         return {};
     }
     void send_geometry(ToolStackContext& context) {
+        current_geometry_={};
         const auto* port=context.row_ports;
         const auto* studio=raster_.studio();
-        if (!studio || !port || !port->connected || !port->connected(port->host,raster_data_geometry_pin) ||
-            !port->can_publish(port->host,raster_data_geometry_pin,1)) return;
+        if (!studio || !port || !port->connected || !port->connected(port->host,raster_data_geometry_pin)) return;
+        if(s_.record_environment!=2 && !port->can_publish(port->host,raster_data_geometry_pin,1))return;
         const auto& scene=studio->scene();
         const bool key=geometry_reset_ || geometry_poses_.size()!=scene.poses.size();
         std::vector<PoseChange> changes;
@@ -3893,9 +3895,20 @@ private:
         std::vector<const GeometrySlice*> meshes;
         for (const auto* mesh:ordered)
             if (key || mesh->order>geometry_mesh_order_) meshes.push_back(mesh);
-        if (!key && changes.empty() && meshes.empty()) return;
+        if (!key && changes.empty() && meshes.empty()) {
+            if(s_.record_environment==2)current_geometry_={geometry_stream_,geometry_sequence_};
+            return;
+        }
+        // When the exact change cannot leave, this draw has no archived
+        // geometry reference. Its predecessor is not its state.
+        if(!port->can_publish(port->host,raster_data_geometry_pin,1))return;
         GeometryHeader h;
-        h.sequence=geometry_sequence_+1;h.base_sequence=key?0:geometry_sequence_;
+        h.sequence=geometry_sequence_+1;
+        if(!geometry_sequence_ && s_.record_environment==2) {
+            std::random_device entropy;
+            h.sequence=std::uniform_int_distribution<std::uint64_t>(1,UINT64_MAX/2)(entropy);
+        }
+        h.base_sequence=key?0:geometry_sequence_;
         h.flags=key?geometry_keyframe:0;h.pose_count=static_cast<std::uint32_t>(scene.poses.size());
         h.vertex_count=scene.vertices;
         const auto token=geometry_tensor(h,changes,meshes);
@@ -3904,6 +3917,8 @@ private:
             nodus_tensor_destroy(token);return;
         }
         geometry_sequence_=h.sequence;
+        if(!geometry_stream_)geometry_stream_=h.sequence;
+        if(s_.record_environment==2)current_geometry_={geometry_stream_,geometry_sequence_};
         geometry_poses_=scene.poses;
         geometry_mesh_order_=ordered.empty()?0:ordered.back()->order;
         geometry_reset_=false;
@@ -3972,8 +3987,8 @@ private:
         const auto* port = context.row_ports;
         const bool camera_pose=paired && (feed==phong_bake_feed || (feed==0 && port && port->connected && !port->connected(port->host,raster_bake_video_pin))) && port && port->connected && port->connected(port->host,raster_recorded_pose_pin);
         if (camera_pose && !pending_pose_sent_) {
-            const RecordedExposure exposure{pending_camera_pose_,pending_environment_};
-            const auto bytes=s_.record_environment?sizeof(exposure):sizeof(pending_camera_pose_);
+            const RecordedGeometryExposure exposure{pending_camera_pose_,pending_environment_,pending_geometry_};
+            const auto bytes=s_.record_environment==2?sizeof(exposure):s_.record_environment?sizeof(RecordedExposure):sizeof(pending_camera_pose_);
             if (!port->can_publish(port->host,raster_recorded_pose_pin,1) ||
                 !port->publish(port->host,raster_recorded_pose_pin,&exposure,bytes)) return false;
             pending_pose_sent_=true;
@@ -4160,6 +4175,7 @@ private:
                 captured=capture_panorama(raster_,draw->eye,travel_width,travel_height,draw->ev,s_.preview_panorama);
                 pending_camera_pose_={frame_order,draw->eye,unit(draw->direction),1,0};
                 pending_environment_=recorded_environment();
+                pending_geometry_=current_geometry_;
                 Target descriptor{};
                 descriptor.width=travel_width;
                 descriptor.height=travel_height;
@@ -4280,8 +4296,8 @@ private:
         } catch (const std::exception& error) {
             std::fprintf(stderr,"[phong_raster] panorama %llu: %s\n",static_cast<unsigned long long>(result.request.ticket),error.what());
         }
-        const PanoramaExposureFrame exposure{result,recorded_environment()};
-        if (ports->publish(ports->host,output,&exposure,s_.record_environment?sizeof(exposure):sizeof(result))) return true;
+        const PanoramaGeometryFrame exposure{result,recorded_environment(),current_geometry_};
+        if (ports->publish(ports->host,output,&exposure,s_.record_environment==2?sizeof(exposure):s_.record_environment?sizeof(PanoramaExposureFrame):sizeof(result))) return true;
         if (result.pixels) nodus_tensor_destroy(result.pixels);
         return false;
     }
@@ -4424,10 +4440,11 @@ private:
     unsigned paired_required_{}, paired_sent_{};
     std::array<std::uint64_t,phong_bake_feed+1> pending_pixels_{};
     std::vector<GeometryPose> geometry_poses_;
-    std::uint64_t geometry_sequence_{},geometry_mesh_order_{},bake_camera_sent_{};
+    std::uint64_t geometry_stream_{},geometry_sequence_{},geometry_mesh_order_{},bake_camera_sent_{};
     bool geometry_reset_=true;
     RecordedCameraPose pending_camera_pose_{};
     RecordedSky pending_environment_{};
+    RecordedGeometryReference current_geometry_{},pending_geometry_{};
     bool pending_pose_sent_{};
     std::set<std::string> said_;                 // the reasons already said (say_once)
 };

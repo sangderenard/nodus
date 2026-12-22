@@ -134,4 +134,21 @@ int main() {
     assert(nodus_tensor_read(exposure.order.pixels,0,&pixel,1)==1 && pixel==17);
     nodus_tensor_destroy(exposure.order.pixels);
     sourced->shutdown();
+    auto geometry_source=std::unique_ptr<ITool>(make_vcr_tap());
+    MemoryOutputArchive geometry_settings;
+    assert(VcrTapSettings{3}.serialize(geometry_settings));
+    MemoryInputArchive geometry_input(geometry_settings.bytes);
+    assert(geometry_source->deserialize(geometry_input));
+    house_test::Ports geometry;
+    geometry.available[3]=true;
+    geometry.access.connected=[](void*,int pin)->int32_t{return pin!=2;};
+    geometry.send(1,VcrOrder{44,0,VcrOperation::begin});
+    geometry.send(0,frame(18));
+    geometry.send(4,RecordedGeometryExposure{RecordedCameraPose{16,{4.,5.,6.},{1.,0.,0.},1,0},provenance,{101,104}});
+    geometry.run(*geometry_source);
+    assert(geometry.take<VcrGeometryOrder>(3).order.operation==VcrOperation::begin);
+    const auto geometry_frame=geometry.take<VcrGeometryOrder>(3);
+    assert(geometry_frame.order.camera.frame_order==16 && geometry_frame.geometry.source_stream==101 && geometry_frame.geometry.sequence==104);
+    nodus_tensor_destroy(geometry_frame.order.pixels);
+    geometry_source->shutdown();
 }

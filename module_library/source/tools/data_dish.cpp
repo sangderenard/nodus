@@ -17,6 +17,14 @@ public:
     const char* name_cstr() const noexcept override{return "Data dish";}
     void initialize(const ToolInitContext&) override{}
     void shutdown() override{}
+    bool serialize(OutputArchive& out) const override {return archive_settings_.serialize(out);}
+    bool deserialize(InputArchive& in) override {
+        GeometryArchiveSettings next;
+        if(!next.deserialize(in))return false;
+        archive_settings_=std::move(next);
+        archive_.configure(archive_settings_.directory);
+        return true;
+    }
     void tick(double,HostAPI&) override{}
     void render(RenderContext&) override{}
     int32_t row_port_count() const override{return pins;}
@@ -81,6 +89,10 @@ private:
                     geometry_=0;
                     throw std::runtime_error("Invalid ordered geometry packet on the data dish");
                 }
+                if(!archive_.append(geometry_,h)) {
+                    nodus_tensor_destroy(geometry_);geometry_=0;
+                    throw std::runtime_error("Cannot archive source geometry packet");
+                }
                 geometry_key_=(h.flags==geometry_keyframe);
                 h.sequence=sequence_+1;
                 h.base_sequence=geometry_key_?0:sequence_;
@@ -101,6 +113,8 @@ private:
     std::optional<PlaybackPresented> playback_;
     std::optional<PlaybackTrigger> trigger_;
     GeometryDataState state_;
+    GeometryArchiveSettings archive_settings_;
+    GeometryArchive archive_;
     std::uint64_t geometry_{},sequence_{};
     bool geometry_key_{};
     std::chrono::steady_clock::time_point keyframe_at_{};

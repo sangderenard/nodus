@@ -8,6 +8,7 @@
 //   map_view_*               the view rack: geometry index, pose output, Player Camera, Geometry Filter
 //   map_learning, map_tone*  the learning rack and the tone generators (machine tables)
 //   map_resident_*           the Resident rack, the avatar projector and the SpeakToMe bridge
+//   map_projectile_*         the garage's placed projectile controller and compiled batch law boards
 //
 // Every table carries its power board first (house_build.h). A machine's start prep is its BIOS: nothing here has any
 // that a row settings cannot hold (the rack's mint is sized by its saved size, a row's initial pins are settings).
@@ -508,7 +509,7 @@ PhongSettings phong_settings(const Compute& c) {
 PhongRasterSettings raster_settings(HouseBuild& h, const Compute& c) {
     PhongRasterSettings settings;
     settings.preview_panorama=h.has("map_video_lab_vcr");
-    settings.record_environment=settings.preview_panorama;
+    settings.record_environment=settings.preview_panorama?(h.has("map_data_dish")?2:1):0;
     settings.phong = phong_settings(c);
     // The Studio shaders are files of the package, read when the row loads; the scene itself arrives on the row's ports
     // (phong_scene_files, below), the draw's inputs on its mirror port. The slime's material is the catalogue's
@@ -1285,7 +1286,8 @@ void lay_video(HouseBuild& h, const Rack* rack) {
             int holder=-1, row=-1;
             auto* recorder=h.machine(parent,name,&holder,&row);
             Layout tap_layout;
-            tap_layout.work.push_back(row_of("vcr_tap",studio::machines::VcrTapSettings{2}));
+            const bool archive_geometry=h.has("map_data_dish");
+            tap_layout.work.push_back(row_of("vcr_tap",studio::machines::VcrTapSettings{std::uint8_t(archive_geometry?3:2)}));
             int tap_pin=-1;
             const auto tap=board(h,recorder,name+"/DVI",cls("VcrDvi"),tap_layout,&tap_pin);
             Layout capture_layout;
@@ -1300,7 +1302,7 @@ void lay_video(HouseBuild& h, const Rack* rack) {
             if (!std::filesystem::is_regular_file(ffmpeg))
                 throw std::runtime_error("The VCR needs a declared FFmpeg executable (NODUS_VCR_FFMPEG)");
             capture_layout.work.push_back(row_of("vcr_capture",studio::machines::VcrSettings{
-                (h.home/"vcr").generic_string(),ffmpeg.generic_string(),1}));
+                (h.home/"vcr").generic_string(),ffmpeg.generic_string(),std::uint8_t(archive_geometry?2:1)}));
             int capture_pin=-1;
             const auto capture=board(h,recorder,name+"/Capture",cls("VcrCapture"),capture_layout,&capture_pin);
             Layout session_layout;
@@ -1317,17 +1319,17 @@ void lay_video(HouseBuild& h, const Rack* rack) {
                 port_in(recorder,"remote_decision",session,pin(session_pin,0),bytes_fifo(sizeof(studio::navigation::JourneyRequest),4));
                 port_out(recorder,session,pin(session_pin,5),"remote_result",bytes_fifo(sizeof(studio::machines::RemoteDecisionResult),4));
             }
-            edge(recorder,tap,pin(tap_pin,3),capture,pin(capture_pin,0),bytes_fifo(sizeof(studio::machines::VcrExposureOrder),4));
+            edge(recorder,tap,pin(tap_pin,3),capture,pin(capture_pin,0),bytes_fifo(archive_geometry?sizeof(VcrGeometryOrder):sizeof(VcrExposureOrder),4));
             edge(recorder,session,pin(session_pin,3),tap,pin(tap_pin,1),bytes_fifo(sizeof(studio::machines::VcrOrder),4));
             edge(recorder,capture,pin(capture_pin,1),session,pin(session_pin,1),bytes_fifo(sizeof(studio::machines::VcrReceipt),4));
             edge(recorder,capture,pin(capture_pin,3),session,pin(session_pin,9),bytes_fifo(sizeof(PanoramaReceipt),1));
             const auto panorama_request=bytes_fifo(sizeof(PanoramaRequest),1);
-            const auto panorama_image=bytes_fifo(sizeof(PanoramaExposureFrame),1);
+            const auto panorama_image=bytes_fifo(archive_geometry?sizeof(PanoramaGeometryFrame):sizeof(PanoramaExposureFrame),1);
             const auto panorama_request_port=port_out(recorder,session,pin(session_pin,8),"panorama_request",panorama_request);
             const auto panorama_image_port=port_in(recorder,"panorama_image",capture,pin(capture_pin,2),panorama_image);
             edge(parent,holder,pin(row,panorama_request_port),rack->phong,pin(rack->phong_resolve,phong_panorama_pin),panorama_request);
             edge(parent,rack->raster,pin(rack->raster_row,studio::navigation::raster_signs+1),holder,pin(row,panorama_image_port),panorama_image);
-            const auto recorded_pose=bytes_fifo(sizeof(RecordedExposure),2);
+            const auto recorded_pose=bytes_fifo(archive_geometry?sizeof(RecordedGeometryExposure):sizeof(RecordedExposure),2);
             const auto pose_port=port_in(recorder,"recorded_camera_pose",tap,pin(tap_pin,4),recorded_pose);
             edge(parent,rack->raster,pin(rack->raster_row,raster_recorded_pose_pin),holder,pin(row,pose_port),recorded_pose);
             if(!h.has("map_data_dish"))port_out(recorder,session,pin(session_pin,10),"recording_progress",bytes_fifo(sizeof(VcrReceipt),1,true));

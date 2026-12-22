@@ -12,7 +12,7 @@ class VcrTap final : public ITool {
     std::optional<VcrOrder> control_;
     bool recorded_{}, finish_wait_frame_{};
     std::uint32_t record_sequence_{};
-    std::optional<RecordedExposure> camera_;
+    std::optional<RecordedGeometryExposure> camera_;
 public:
     const char* id_cstr() const noexcept override { return "vcr_tap"; }
     const char* name_cstr() const noexcept override { return "VCR DVI Tap"; }
@@ -35,9 +35,9 @@ public:
             case 1:return {ToolPortKind::Argument,0.f,.75f,"record control",sizeof(VcrOrder)};
             case 2:return {ToolPortKind::Return,1.f,.25f,"dvi out",8};
             case 3:return {ToolPortKind::Return,1.f,.75f,"record stream",
-                std::uint32_t(settings_.paired_camera==2?sizeof(VcrExposureOrder):sizeof(VcrOrder))};
+                std::uint32_t(settings_.paired_camera==3?sizeof(VcrGeometryOrder):settings_.paired_camera==2?sizeof(VcrExposureOrder):sizeof(VcrOrder))};
             default:return {ToolPortKind::Argument,0.f,.85f,"recorded camera pose",
-                std::uint32_t(settings_.paired_camera==2?sizeof(RecordedExposure):sizeof(RecordedCameraPose))};
+                std::uint32_t(settings_.paired_camera==3?sizeof(RecordedGeometryExposure):settings_.paired_camera==2?sizeof(RecordedExposure):sizeof(RecordedCameraPose))};
         }
     }
     void execute_stack(ToolStackContext& context) override {
@@ -46,9 +46,10 @@ public:
         const auto& p=*context.row_ports;
         std::size_t bytes{};
         const auto publish_order=[&](const VcrOrder& order) {
-            if(settings_.paired_camera!=2)return p.publish(p.host,3,&order,sizeof(order))!=0;
-            const VcrExposureOrder exposure{order,order.operation==VcrOperation::frame && camera_?camera_->environment:RecordedSky{}};
-            return p.publish(p.host,3,&exposure,sizeof(exposure))!=0;
+            if(settings_.paired_camera<2)return p.publish(p.host,3,&order,sizeof(order))!=0;
+            const auto frame=order.operation==VcrOperation::frame && camera_;
+            const VcrGeometryOrder exposure{order,frame?camera_->environment:RecordedSky{},frame?camera_->geometry:RecordedGeometryReference{}};
+            return p.publish(p.host,3,&exposure,settings_.paired_camera==3?sizeof(exposure):sizeof(VcrExposureOrder))!=0;
         };
         const auto anchored_begin=[&] {
             return control_ && control_->operation==VcrOperation::begin && control_->camera.panoramic;
@@ -85,8 +86,8 @@ public:
             recorded_=!ticket_;
         }
         if (settings_.paired_camera && !camera_) {
-            RecordedExposure exposure{};
-            const auto expected=settings_.paired_camera==2?sizeof(exposure):sizeof(exposure.camera);
+            RecordedGeometryExposure exposure{};
+            const auto expected=settings_.paired_camera==3?sizeof(exposure):settings_.paired_camera==2?sizeof(RecordedExposure):sizeof(exposure.camera);
             if (!p.consume(p.host,4,&exposure,expected,&bytes)) return;
             if (bytes!=expected || !exposure.camera.frame_order) throw std::runtime_error("Invalid VCR camera pose");
             camera_=exposure;

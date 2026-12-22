@@ -3,9 +3,13 @@
 // A keyframe contains every pose and every currently modified mesh range.
 #include "house/pose_change.h"
 #include "house/pather_signals.h"
+#include "house/row_settings.h"
 #include <algorithm>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <map>
+#include <optional>
 #include <span>
 #include <stdexcept>
 
@@ -24,6 +28,125 @@ struct GeometrySliceHeader {
     std::uint64_t revision{};
 };
 static_assert(sizeof(GeometryHeader)==48 && sizeof(GeometrySliceHeader)==16);
+// Append the original producer packets before the data dish translates their
+// sequence for a joining browser. Only changed ranges and producer keyframes
+// enter this archive; the package remains the source of the static mesh.
+struct GeometryArchiveHeader {
+    std::uint32_t magic{house::magic("SGAR")}, version{1};
+    std::uint64_t source_stream{};
+};
+struct RecordedGeometryReference { std::uint64_t source_stream{}, sequence{}; };
+static_assert(sizeof(RecordedGeometryReference)==16);
+static_assert(sizeof(GeometryArchiveHeader)==16);
+struct GeometryArchiveIndex {
+    std::uint64_t sequence{}, packet_offset{}, keyframe_sequence{};
+};
+static_assert(sizeof(GeometryArchiveIndex)==24);
+struct GeometryArchiveSettings {
+    std::string directory;
+    bool serialize(OutputArchive& out) const {
+        house::Writer w{out};
+        return house::open_settings(w,house::magic("GDAR"),1) && w(directory).ok;
+    }
+    bool deserialize(InputArchive& in) {
+        house::Reader r{in};
+        return house::open_settings(r,house::magic("GDAR"),1) && r(directory).ok;
+    }
+};
+class GeometryArchive {
+public:
+    void configure(const std::string& directory) {
+        if(file_.is_open())file_.close();
+        if(index_.is_open())index_.close();
+        directory_=directory;
+        sequence_=keyframe_=0;
+    }
+    bool append(std::uint64_t token,const GeometryHeader& h) {
+        if(directory_.empty())return true;
+        if(!sequence_) {
+            if(h.flags!=geometry_keyframe || !h.sequence)return false;
+            std::error_code error;
+            const auto parent=std::filesystem::u8path(directory_);
+            std::filesystem::create_directories(parent,error);
+            const auto stream=parent/("geometry-"+std::to_string(h.sequence));
+            // Never overwrite an earlier source stream, even if a producer
+            // has unexpectedly repeated its initial sequence.
+            if(error || !std::filesystem::create_directory(stream,error) || error)return false;
+            file_.open(stream/"packets.sgd",std::ios::binary);
+            index_.open(stream/"packets.index",std::ios::binary);
+            const GeometryArchiveHeader header{house::magic("SGAR"),1,h.sequence};
+            file_.write(reinterpret_cast<const char*>(&header),sizeof(header));
+            index_.write(reinterpret_cast<const char*>(&header),sizeof(header));
+        } else if(h.sequence!=sequence_+1 || (h.flags!=geometry_keyframe && h.base_sequence!=sequence_))return false;
+        NodusTensorDesc desc{};
+        if(!file_ || !index_ || nodus_tensor_describe(token,&desc)!=NODUS_OK || desc.dtype!=NODUS_DTYPE_U8 || desc.rank!=1 ||
+            desc.total_bytes<sizeof(GeometryHeader))return false;
+        const auto offset=file_.tellp();
+        if(offset<0)return false;
+        const auto bytes=desc.total_bytes;
+        file_.write(reinterpret_cast<const char*>(&bytes),sizeof(bytes));
+        std::array<std::uint8_t,64*1024> block{};
+        for(std::uint64_t at=0;at<bytes;) {
+            const auto n=std::min<std::uint64_t>(block.size(),bytes-at);
+            if(nodus_tensor_read(token,at,block.data(),n)!=std::int64_t(n))return false;
+            file_.write(reinterpret_cast<const char*>(block.data()),std::streamsize(n));
+            if(!file_)return false;
+            at+=n;
+        }
+        file_.flush();
+        if(!file_)return false;
+        if(h.flags==geometry_keyframe)keyframe_=h.sequence;
+        const GeometryArchiveIndex entry{h.sequence,std::uint64_t(offset),keyframe_};
+        index_.write(reinterpret_cast<const char*>(&entry),sizeof(entry));
+        index_.flush();
+        if(!index_)return false;
+        sequence_=h.sequence;
+        return true;
+    }
+private:
+    std::string directory_;
+    std::ofstream file_;
+    std::ofstream index_;
+    std::uint64_t sequence_{},keyframe_{};
+};
+
+// A native reader can seek directly to the committed source packet and its
+// preceding producer keyframe. No geometry state is reconstructed here.
+inline std::optional<GeometryArchiveIndex> geometry_archive_index(const std::filesystem::path& directory,
+                                                                 RecordedGeometryReference reference) {
+    if(!reference.source_stream || reference.sequence<reference.source_stream)return {};
+    const auto stream=directory/("geometry-"+std::to_string(reference.source_stream));
+    std::ifstream index(stream/"packets.index",std::ios::binary|std::ios::ate);
+    const auto bytes=index.tellg();
+    if(bytes<std::streamoff(sizeof(GeometryArchiveHeader)))return {};
+    const auto count=std::uint64_t(bytes-std::streamoff(sizeof(GeometryArchiveHeader)))/sizeof(GeometryArchiveIndex);
+    const auto ordinal=reference.sequence-reference.source_stream;
+    if(ordinal>=count)return {};
+    index.seekg(0);
+    GeometryArchiveHeader header{};
+    if(!index.read(reinterpret_cast<char*>(&header),sizeof(header)) || header.magic!=house::magic("SGAR") ||
+       header.version!=1 || header.source_stream!=reference.source_stream)return {};
+    index.seekg(std::streamoff(sizeof(header)+ordinal*sizeof(GeometryArchiveIndex)));
+    GeometryArchiveIndex entry{};
+    if(!index.read(reinterpret_cast<char*>(&entry),sizeof(entry)) || entry.sequence!=reference.sequence ||
+       entry.keyframe_sequence<reference.source_stream || entry.keyframe_sequence>entry.sequence)return {};
+    std::ifstream packet(stream/"packets.sgd",std::ios::binary|std::ios::ate);
+    const auto packet_bytes=packet.tellg();
+    if(packet_bytes<std::streamoff(sizeof(GeometryArchiveHeader)) || entry.packet_offset<sizeof(GeometryArchiveHeader) ||
+       entry.packet_offset>std::uint64_t(packet_bytes) || std::uint64_t(packet_bytes)-entry.packet_offset<sizeof(std::uint64_t)+sizeof(GeometryHeader))return {};
+    packet.seekg(0);
+    GeometryArchiveHeader source{};
+    if(!packet.read(reinterpret_cast<char*>(&source),sizeof(source)) || source.magic!=header.magic ||
+       source.version!=header.version || source.source_stream!=header.source_stream)return {};
+    packet.seekg(std::streamoff(entry.packet_offset));
+    std::uint64_t packet_size{};
+    GeometryHeader geometry{};
+    if(!packet.read(reinterpret_cast<char*>(&packet_size),sizeof(packet_size)) || packet_size<sizeof(geometry) ||
+       packet_size>std::uint64_t(packet_bytes)-entry.packet_offset-sizeof(packet_size) ||
+       !packet.read(reinterpret_cast<char*>(&geometry),sizeof(geometry)) || geometry.magic!=geometry_magic ||
+       geometry.version!=1 || geometry.sequence!=entry.sequence)return {};
+    return entry;
+}
 struct GeometrySlice {
     GeometrySliceHeader header;
     std::vector<float> vertices;

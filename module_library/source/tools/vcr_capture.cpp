@@ -17,6 +17,7 @@ class VcrCapture final : public ITool {
     std::ofstream camera_output_;
     std::ofstream camera_frames_;
     std::ofstream environment_frames_;
+    std::ofstream geometry_frames_;
     std::filesystem::path take_;
     VcrReceipt state_{};
     std::optional<VcrReceipt> receipt_;
@@ -25,17 +26,20 @@ class VcrCapture final : public ITool {
     std::optional<VcrOrder> pending_frame_;
     RecordedSky pending_environment_{};
     std::optional<RecordedSky> last_recorded_environment_;
+    RecordedGeometryReference pending_geometry_{};
+    std::optional<RecordedGeometryReference> last_recorded_geometry_;
     std::vector<std::string> pending_bytes_;
     bool compressed_active_{}, finishing_{}, playback_encoding_{};
     std::optional<PanoramaFrame> panorama_;
     RecordedSky panorama_environment_{};
+    RecordedGeometryReference panorama_geometry_{};
     std::optional<PanoramaReceipt> panorama_receipt_;
     bool panorama_sent_{};
 public:
     const char* id_cstr() const noexcept override { return "vcr_capture"; }
     const char* name_cstr() const noexcept override { return "VCR Capture"; }
     void initialize(const ToolInitContext&) override {}
-    void shutdown() override { if (output_.is_open()) output_.close(); if(camera_output_.is_open()) camera_output_.close(); if(camera_frames_.is_open()) camera_frames_.close(); if(environment_frames_.is_open())environment_frames_.close(); encoder_.stop(); }
+    void shutdown() override { if (output_.is_open()) output_.close(); if(camera_output_.is_open()) camera_output_.close(); if(camera_frames_.is_open()) camera_frames_.close(); if(environment_frames_.is_open())environment_frames_.close(); if(geometry_frames_.is_open())geometry_frames_.close(); encoder_.stop(); }
     void tick(double,HostAPI&) override {}
     void render(RenderContext&) override {}
     bool serialize(OutputArchive& out) const override { return settings_.serialize(out); }
@@ -48,10 +52,10 @@ public:
     int32_t row_port_count() const override { return 4; }
     ToolRowPort row_port(int32_t pin) const override {
         if (!pin) return {ToolPortKind::Argument,0.f,.5f,"record stream",
-            std::uint32_t(settings_.record_environment?sizeof(VcrExposureOrder):sizeof(VcrOrder))};
+            std::uint32_t(settings_.record_environment==2?sizeof(VcrGeometryOrder):settings_.record_environment?sizeof(VcrExposureOrder):sizeof(VcrOrder))};
         if (pin==1) return {ToolPortKind::Return,1.f,.5f,"record receipt",sizeof(VcrReceipt)};
         if (pin==2) return {ToolPortKind::Argument,0.f,.8f,"panorama image",
-            std::uint32_t(settings_.record_environment?sizeof(PanoramaExposureFrame):sizeof(PanoramaFrame))};
+            std::uint32_t(settings_.record_environment==2?sizeof(PanoramaGeometryFrame):settings_.record_environment?sizeof(PanoramaExposureFrame):sizeof(PanoramaFrame))};
         return {ToolPortKind::Return,1.f,.8f,"panorama receipt",sizeof(PanoramaReceipt)};
     }
     void execute_stack(ToolStackContext& context) override {
@@ -68,12 +72,13 @@ public:
         }
         if (panorama_) { advance_panorama(); return; }
         if (!compressed_active_ && !output_.is_open() && p.can_publish(p.host,3,1)) {
-            PanoramaExposureFrame image{};
+            PanoramaGeometryFrame image{};
             std::size_t bytes{};
-            const auto expected=settings_.record_environment?sizeof(image):sizeof(image.frame);
+            const auto expected=settings_.record_environment==2?sizeof(image):settings_.record_environment?sizeof(PanoramaExposureFrame):sizeof(image.frame);
             if (p.consume(p.host,2,&image,expected,&bytes)) {
                 if (bytes!=expected) throw std::runtime_error("Invalid panorama image packet");
                 panorama_environment_=image.environment;
+                panorama_geometry_=image.geometry;
                 start_panorama(image.frame);
                 return;
             }
@@ -86,13 +91,13 @@ public:
             if (receipt_ && p.publish(p.host,1,&*receipt_,sizeof(VcrReceipt))) receipt_.reset();
             return;
         }
-        VcrExposureOrder exposure{};
+        VcrGeometryOrder exposure{};
         if(!take_order(p,exposure))return;
         const auto& order=exposure.order;
         switch (order.operation) {
             case VcrOperation::begin: begin(order.ticket); break;
             case VcrOperation::frame:
-                append(order,exposure.environment);
+                append(order,exposure.environment,exposure.geometry);
                 receipt_=state_;
                 receipt_->ticket=order.ticket;
                 receipt_->operation=VcrOperation::frame;
@@ -104,15 +109,16 @@ public:
         if (receipt_ && p.publish(p.host,1,&*receipt_,sizeof(VcrReceipt))) receipt_.reset();
     }
 private:
-    bool take_order(const ToolRowPortAccess& p,VcrExposureOrder& exposure) const {
+    bool take_order(const ToolRowPortAccess& p,VcrGeometryOrder& exposure) const {
         std::size_t bytes{};
-        const auto expected=settings_.record_environment?sizeof(exposure):sizeof(exposure.order);
+        const auto expected=settings_.record_environment==2?sizeof(exposure):settings_.record_environment?sizeof(VcrExposureOrder):sizeof(exposure.order);
         if(!p.consume(p.host,0,&exposure,expected,&bytes))return false;
         if(bytes!=expected)throw std::runtime_error("Invalid VCR order");
         return true;
     }
     bool begin_camera_index(std::uint64_t ticket) {
         last_recorded_environment_.reset();
+        last_recorded_geometry_.reset();
         camera_frames_.clear();
         camera_frames_.open(take_/"camera.frames.part",std::ios::binary);
         const RecordedCameraHeader header{house::magic("VCPF"),1,ticket};
@@ -123,9 +129,17 @@ private:
             const RecordedEnvironmentHeader environment{house::magic("VCEF"),1,ticket};
             environment_frames_.write(reinterpret_cast<const char*>(&environment),sizeof(environment));
         }
-        if (camera_frames_ && (!settings_.record_environment || environment_frames_)) return true;
+        if(environment_frames_ && settings_.record_environment==2) {
+            geometry_frames_.clear();
+            geometry_frames_.open(take_/"geometry.frames.part",std::ios::binary);
+            const RecordedGeometryHeader geometry{house::magic("VCGF"),1,ticket};
+            geometry_frames_.write(reinterpret_cast<const char*>(&geometry),sizeof(geometry));
+        }
+        if (camera_frames_ && (!settings_.record_environment || environment_frames_) &&
+            (settings_.record_environment!=2 || geometry_frames_)) return true;
         if (camera_frames_.is_open()) camera_frames_.close();
         if (environment_frames_.is_open()) environment_frames_.close();
+        if (geometry_frames_.is_open())geometry_frames_.close();
         return false;
     }
 
@@ -144,7 +158,12 @@ private:
         for(std::size_t i=0;i<values.size();++i)file<<(i?",":"")<<values[i];
         file<<"]}";
     }
-    void record_camera(const RecordedCameraPose& camera,const RecordedSky& environment) {
+    static void write_geometry(std::ostream& file,const RecordedGeometryReference& geometry) {
+        file<<",\"geometry_reference\":";
+        if(!geometry.source_stream || !geometry.sequence)file<<"null";
+        else file<<"{\"stream\":\""<<geometry.source_stream<<"\",\"sequence\":\""<<geometry.sequence<<"\"}";
+    }
+    void record_camera(const RecordedCameraPose& camera,const RecordedSky& environment,const RecordedGeometryReference& geometry) {
         const RecordedCameraFrame record{state_.frames-1,camera};
         camera_frames_.write(reinterpret_cast<const char*>(&record),sizeof(record));
         failed_ |= !camera_frames_;
@@ -160,6 +179,14 @@ private:
             environment_frames_.write(reinterpret_cast<const char*>(&change),sizeof(change));
             failed_|=!environment_frames_;
             last_recorded_environment_=environment;
+        }
+        if(settings_.record_environment==2 && (!last_recorded_geometry_ || last_recorded_geometry_->source_stream!=geometry.source_stream ||
+           last_recorded_geometry_->sequence!=geometry.sequence)) {
+            write_geometry(camera_output_,geometry);
+            const RecordedGeometryChange change{record.ordinal,camera.frame_order,geometry};
+            geometry_frames_.write(reinterpret_cast<const char*>(&change),sizeof(change));
+            failed_|=!geometry_frames_;
+            last_recorded_geometry_=geometry;
         }
         camera_output_<<"}\n";
         failed_ |= !camera_output_;
@@ -180,6 +207,11 @@ private:
             environment_frames_.close();
             if(!failed_ && !error && environment_frames_)std::filesystem::rename(take_/"environment.frames.part",take_/"environment.frames",error);
             failed_|=bool(error) || !environment_frames_;
+        }
+        if(geometry_frames_.is_open()) {
+            geometry_frames_.close();
+            if(!failed_ && !error && geometry_frames_)std::filesystem::rename(take_/"geometry.frames.part",take_/"geometry.frames",error);
+            failed_|=bool(error) || !geometry_frames_;
         }
     }
     void start_panorama(PanoramaFrame frame) {
@@ -245,6 +277,7 @@ private:
                 <<",\"render_generation\":"<<panorama_->render_generation<<",\"width\":"<<request.width
                 <<",\"height\":"<<request.height;
             if(settings_.record_environment)write_environment(file,panorama_environment_);
+            if(settings_.record_environment==2)write_geometry(file,panorama_geometry_);
             file<<"}\n";
             file.close();
             if (file) std::filesystem::rename(partial,take_/"panorama.json",error);
@@ -266,6 +299,16 @@ private:
                 native.write(reinterpret_cast<const char*>(&environment),sizeof(environment));
                 native.close();
                 if(native)std::filesystem::rename(native_partial,take_/"panorama.environment",error);
+                success=bool(native) && !error;
+            }
+            if(success && settings_.record_environment==2) {
+                const RecordedPanoramaGeometry geometry{house::magic("VCPG"),1,request.ticket,
+                    panorama_->render_generation,panorama_geometry_};
+                const auto native_partial=take_/"panorama.geometry.part";
+                std::ofstream native(native_partial,std::ios::binary);
+                native.write(reinterpret_cast<const char*>(&geometry),sizeof(geometry));
+                native.close();
+                if(native)std::filesystem::rename(native_partial,take_/"panorama.geometry",error);
                 success=bool(native) && !error;
             }
         }
@@ -329,7 +372,7 @@ private:
             // the next one until the child makes room for its bytes.
             if (!encoder_.try_send_many(pending_bytes_,pending_bytes_.front().size())) return;
             ++state_.frames;
-            record_camera(pending_frame_->camera,pending_environment_);
+            record_camera(pending_frame_->camera,pending_environment_,pending_geometry_);
             nodus::video_profile::mark("vcr_written",pending_frame_->pixels,state_.frames);
         } else failed_=true;
         receipt_=state_;
@@ -340,13 +383,14 @@ private:
         pending_bytes_.clear();
     }
 
-    void prepare_encoded_frame(const VcrOrder& order,const RecordedSky& environment) {
+    void prepare_encoded_frame(const VcrOrder& order,const RecordedSky& environment,const RecordedGeometryReference& geometry) {
         struct Owner {
             std::uint64_t handle;
             ~Owner() { if(handle) nodus_tensor_destroy(handle); }
         } pixels{order.pixels};
         pending_frame_=order;
         pending_environment_=environment;
+        pending_geometry_=geometry;
         NodusTensorDesc desc{};
         if (!compressed_active_ || order.ticket!=state_.ticket || failed_ ||
             (order.sequence && order.sequence!=state_.frames+1) || !pixels.handle ||
@@ -393,7 +437,7 @@ private:
     void execute_compressed(const ToolRowPortAccess& p) {
         if (finishing_) { complete_encoded(); return; }
         if (pending_frame_) { accept_encoded_frame(); return; }
-        VcrExposureOrder exposure{};
+        VcrGeometryOrder exposure{};
         if(!take_order(p,exposure))return;
         const auto& order=exposure.order;
         switch (order.operation) {
@@ -413,7 +457,7 @@ private:
                 receipt_=state_;
                 return;
             }
-            case VcrOperation::frame: prepare_encoded_frame(order,exposure.environment); return;
+            case VcrOperation::frame: prepare_encoded_frame(order,exposure.environment,exposure.geometry); return;
             case VcrOperation::finish:
                 if (!compressed_active_ || order.ticket!=state_.ticket) {
                     receipt_=VcrReceipt{order.ticket,0,0,0,VcrOperation::finish,0};
@@ -446,7 +490,7 @@ private:
         state_={ticket,0,0,0,VcrOperation::begin,failed_?0u:1u};
         receipt_=state_;
     }
-    void append(const VcrOrder& order,const RecordedSky& environment) {
+    void append(const VcrOrder& order,const RecordedSky& environment,const RecordedGeometryReference& geometry) {
         struct Owner {
             std::uint64_t handle;
             ~Owner() { if(handle) nodus_tensor_destroy(handle); }
@@ -480,7 +524,7 @@ private:
         failed_=!output_;
         if (!failed_) {
             ++state_.frames;
-            record_camera(order.camera,environment);
+            record_camera(order.camera,environment,geometry);
             nodus::video_profile::mark("vcr_written",order.pixels,state_.frames);
         }
     }

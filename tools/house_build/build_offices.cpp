@@ -1250,7 +1250,8 @@ void lay_data_dish(HouseBuild& h) {
     const int table=h.table(canvas,name);
     h.table_class(canvas,table,classed("DataDish"));
     h.power_board(canvas,table,always_on(),{});
-    const int row=h.row(canvas,table,"data_dish");
+    const GeometryArchiveSettings geometry_archive{h.has("map_video_lab_vcr") ? (h.home/"geometry-log").generic_string() : std::string{}};
+    const int row=h.row(canvas,table,"data_dish",saved(geometry_archive));
     // Each advertised network port is an ordinary powered TCP byte-stream
     // row in the physical data dish. The wire's native FIFO owns readiness.
     struct NetworkPort { std::string name; int port, bytes, slots; bool outgoing; };

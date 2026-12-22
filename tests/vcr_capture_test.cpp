@@ -1,4 +1,5 @@
 #include "house/vcr_capture.h"
+#include "house/archive_node.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 #ifdef NDEBUG
 #undef NDEBUG
@@ -18,23 +19,26 @@ int main(int argc,char** argv) {
         ("nodus-vcr-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     auto vcr=std::unique_ptr<ITool>(make_vcr_capture());
     MemoryOutputArchive saved;
-    const bool environment=argc>1 && std::string_view(argv[argc-1])=="environment";
-    const std::string ffmpeg=argc>1 && std::string_view(argv[1])!="environment"?argv[1]:"";
+    const bool geometry=argc>1 && std::string_view(argv[argc-1])=="geometry";
+    const bool environment=geometry || (argc>1 && std::string_view(argv[argc-1])=="environment");
+    const std::string ffmpeg=argc>1 && std::string_view(argv[1])!="environment" && std::string_view(argv[1])!="geometry"?argv[1]:"";
     const bool tiny=ffmpeg.empty() || argc>2;
     const std::uint64_t width=tiny?3:32, height=tiny?2:16;
-    assert((VcrSettings{root.generic_string(),ffmpeg,std::uint8_t(environment)}.serialize(saved)));
+    assert((VcrSettings{root.generic_string(),ffmpeg,std::uint8_t(geometry?2:environment?1:0)}.serialize(saved)));
     MemoryInputArchive input(saved.bytes);
     assert(vcr->deserialize(input));
     house_test::Ports pins;
     pins.available[1]=false;
-    const auto send=[&](VcrOrder order,RecordedSky sky={}) {
-        if(environment)pins.send(0,VcrExposureOrder{order,sky});
+    const auto send=[&](VcrOrder order,RecordedSky sky={},RecordedGeometryReference reference={}) {
+        if(geometry)pins.send(0,VcrGeometryOrder{order,sky,reference});
+        else if(environment)pins.send(0,VcrExposureOrder{order,sky});
         else pins.send(0,order);
     };
     send(VcrOrder{25,0,VcrOperation::begin});
     RecordedSky sky{};
     sky.sky.days=9849.5;sky.sky.revision=3.;sky.sky.cloud_cover=.4;
     sky.sky_texture_revision=5.;sky.cloud_texture_revision=6.;
+    const RecordedGeometryReference base{9007199254740999ull,9007199254741000ull};
     pins.run(*vcr);
     std::vector<std::uint8_t> expected;
     for (std::uint8_t n=1;n<=3;++n) {
@@ -46,7 +50,7 @@ int main(int argc,char** argv) {
         expected.insert(expected.end(),frame.begin(),frame.end());
         const auto pose=ffmpeg.empty() && !environment?RecordedCameraPose{}:RecordedCameraPose{n,{double(n),2.,3.},{0.,0.,1.},1,0};
         if(n==3)sky.sky.days=9850.5;
-        send(VcrOrder{25,tensor,VcrOperation::frame,n,pose},sky);
+        send(VcrOrder{25,tensor,VcrOperation::frame,n,pose},sky,n==3?RecordedGeometryReference{}:base);
     }
     send(VcrOrder{25,0,VcrOperation::finish});
     pins.run(*vcr);
@@ -88,6 +92,23 @@ int main(int argc,char** argv) {
                last.environment.sky.days==9850.5 && last.environment.cloud_texture_revision==6.);
         assert(baseline.peek()==std::char_traits<char>::eof());  // unchanged frame 1 has no duplicate entry
     } else assert(!std::filesystem::exists(root/"take-25"/"environment.frames"));
+    if(geometry) {
+        std::ifstream log(root/"take-25"/"geometry.frames",std::ios::binary);
+        RecordedGeometryHeader header{};
+        RecordedGeometryChange first{},last{};
+        assert(log.read(reinterpret_cast<char*>(&header),sizeof(header)) && header.magic==house::magic("VCGF") && header.ticket==25);
+        assert(log.read(reinterpret_cast<char*>(&first),sizeof(first)) && first.ordinal==0 && first.frame_order==1 &&
+               first.geometry.source_stream==base.source_stream && first.geometry.sequence==base.sequence);
+        assert(log.read(reinterpret_cast<char*>(&last),sizeof(last)) && last.ordinal==2 && last.frame_order==3 &&
+               !last.geometry.source_stream && !last.geometry.sequence);
+        assert(log.peek()==std::char_traits<char>::eof());
+        const auto middle=archived_node(root,{25,1}),last_node=archived_node(root,{25,2});
+        assert(middle && middle->camera && middle->camera->frame_order==2 && middle->eye[0]==2.);
+        assert(middle->environment && middle->environment->sky.days==9849.5 && middle->geometry && middle->geometry->sequence==base.sequence);
+        assert(!middle->geometry_index); // a declared reference alone cannot prove a durable log exists
+        assert(last_node && last_node->environment && last_node->environment->sky.days==9850.5 && !last_node->geometry);
+        assert(!archived_node(root,{25,3}));
+    }
     if (ffmpeg.empty()) {
         std::ifstream recorded(root/"take-25"/"frames.rgba",std::ios::binary);
         const std::vector<std::uint8_t> actual((std::istreambuf_iterator<char>(recorded)),{});
@@ -134,7 +155,8 @@ int main(int argc,char** argv) {
         std::vector<std::uint8_t> pixels(32,101);
         assert(image && nodus_tensor_write(image,0,pixels.data(),pixels.size())==pixels.size());
         const PanoramaFrame panorama_frame{PanoramaRequest{25,{1.,2.,3.},9,4,2},image,7};
-        if(environment)pins.send(2,PanoramaExposureFrame{panorama_frame,sky});
+        if(geometry)pins.send(2,PanoramaGeometryFrame{panorama_frame,sky,base});
+        else if(environment)pins.send(2,PanoramaExposureFrame{panorama_frame,sky});
         else pins.send(2,panorama_frame);
         for(int i=0;i<5000 && pins.outputs[3].empty();++i) {
             pins.run(*vcr);
@@ -154,6 +176,15 @@ int main(int argc,char** argv) {
                    baseline.magic==house::magic("VCEP") && baseline.version==1 && baseline.render_generation==7 &&
                    baseline.environment.sky.days==9850.5 && baseline.environment.sky_texture_revision==5.);
             assert(native.peek()==std::char_traits<char>::eof());
+        }
+        if(geometry) {
+            std::ifstream native(root/"take-25"/"panorama.geometry",std::ios::binary);
+            RecordedPanoramaGeometry reference{};
+            assert(native.read(reinterpret_cast<char*>(&reference),sizeof(reference)) && reference.magic==house::magic("VCPG") &&
+                   reference.ticket==25 && reference.render_generation==7 && reference.geometry.sequence==base.sequence);
+            const auto arrival=archived_node(root,{25,playback_panorama_frame});
+            assert(arrival && arrival->room==9 && arrival->eye[0]==1. && arrival->geometry && arrival->geometry->sequence==base.sequence &&
+                   arrival->environment && arrival->environment->sky.days==9850.5);
         }
         std::ifstream pose_file(root/"take-25"/"panorama.pose",std::ios::binary);
         RecordedPanoramaPose pose{};

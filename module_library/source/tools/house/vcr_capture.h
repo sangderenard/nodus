@@ -2,6 +2,7 @@
 #include "row_settings.h"
 #include "pather_signals.h"
 #include "heavens_ephemeris.h"
+#include "data_dish.h"
 
 namespace studio::machines {
 struct VcrSettings {
@@ -22,12 +23,12 @@ struct VcrSettings {
         ffmpeg.clear();
         record_environment=0;
         return (version==1 || (r(ffmpeg).ok && (version>=3 || !ffmpeg.empty()))) &&
-            (version<3 || (r(record_environment).ok && record_environment<=1));
+            (version<3 || (r(record_environment).ok && record_environment<=2));
     }
 };
 
 // The tap is installed with a paired camera FIFO by the house builder:
-// 0 unpaired, 1 camera pose, 2 camera pose and actual environment exposure.
+// 0 unpaired, 1 camera pose, 2 camera/environment, 3 adds archived geometry reference.
 // The original unpaired and paired receivers retain their wire layouts.
 struct VcrTapSettings {
     std::uint8_t paired_camera{};
@@ -37,7 +38,7 @@ struct VcrTapSettings {
     }
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
-        return house::open_settings(r,house::magic("HVTP"),1) && r(paired_camera).ok && paired_camera<=2;
+        return house::open_settings(r,house::magic("HVTP"),1) && r(paired_camera).ok && paired_camera<=3;
     }
 };
 
@@ -58,6 +59,7 @@ struct RecordedSky {
 };
 static_assert(sizeof(RecordedSky)==29*sizeof(double));
 struct RecordedExposure { RecordedCameraPose camera{}; RecordedSky environment{}; };
+struct RecordedGeometryExposure { RecordedCameraPose camera{}; RecordedSky environment{}; RecordedGeometryReference geometry{}; };
 // Sparse native provenance beside the existing fixed-size camera.frames
 // index. A change applies from its ordinal until the next change. A zero
 // sky revision explicitly denotes an unavailable environment, not a default.
@@ -68,6 +70,14 @@ struct RecordedEnvironmentHeader {
 struct RecordedEnvironmentChange {
     std::uint64_t ordinal{}, frame_order{};
     RecordedSky environment{};
+};
+struct RecordedGeometryHeader {
+    std::uint32_t magic{house::magic("VCGF")}, version{1};
+    std::uint64_t ticket{};
+};
+struct RecordedGeometryChange {
+    std::uint64_t ordinal{}, frame_order{};
+    RecordedGeometryReference geometry{};
 };
 // A fixed-size trusted index, with one slot per encoded frame (including an absent pose).
 // Only the completed `camera.frames` file may be read by the playback row.
@@ -90,6 +100,7 @@ struct VcrOrder {
     RecordedCameraPose camera{};
 };
 struct VcrExposureOrder { VcrOrder order{}; RecordedSky environment{}; };
+struct VcrGeometryOrder { VcrOrder order{}; RecordedSky environment{}; RecordedGeometryReference geometry{}; };
 struct VcrReceipt {
     std::uint64_t ticket{}, frames{};
     std::uint32_t width{}, height{};
@@ -110,16 +121,24 @@ struct PanoramaFrame {
     std::uint64_t render_generation{};
 };
 struct PanoramaExposureFrame { PanoramaFrame frame{}; RecordedSky environment{}; };
+struct PanoramaGeometryFrame { PanoramaFrame frame{}; RecordedSky environment{}; RecordedGeometryReference geometry{}; };
 struct RecordedPanoramaEnvironment {
     std::uint32_t magic{house::magic("VCEP")}, version{1};
     std::uint64_t ticket{}, render_generation{};
     RecordedSky environment{};
 };
+struct RecordedPanoramaGeometry {
+    std::uint32_t magic{house::magic("VCPG")}, version{1};
+    std::uint64_t ticket{}, render_generation{};
+    RecordedGeometryReference geometry{};
+};
 static_assert(sizeof(RecordedCameraPose)==64 && sizeof(RecordedExposure)==296 &&
               sizeof(VcrOrder)==88 && sizeof(VcrExposureOrder)==320 &&
               sizeof(PanoramaFrame)==64 && sizeof(PanoramaExposureFrame)==296 &&
               sizeof(RecordedEnvironmentHeader)==16 && sizeof(RecordedEnvironmentChange)==248 &&
-              sizeof(RecordedPanoramaEnvironment)==256);
+              sizeof(RecordedPanoramaEnvironment)==256 && sizeof(RecordedGeometryExposure)==312 &&
+              sizeof(VcrGeometryOrder)==336 && sizeof(PanoramaGeometryFrame)==312 &&
+              sizeof(RecordedGeometryHeader)==16 && sizeof(RecordedGeometryChange)==32 && sizeof(RecordedPanoramaGeometry)==40);
 struct RecordedPanoramaPose {
     std::uint32_t magic{house::magic("VCPP")}, version{1};
     PanoramaRequest request{};

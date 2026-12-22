@@ -1,4 +1,5 @@
 #include "house/playback_presented.h"
+#include "house/archive_node.h"
 #include "house/projectile_signals.h"
 #include "house/walk_world.cpp"
 #include <deque>
@@ -27,31 +28,15 @@ template<std::size_t N> std::string packet_text(const std::array<char,N>& text) 
 
 std::optional<Pose> recorded_pose(const PlaybackPresented& presented,const std::filesystem::path& take) {
     if (presented.frame_ordinal==playback_panorama_frame) {
-        std::ifstream file(take/"panorama.pose",std::ios::binary);
-        RecordedPanoramaPose pose{};
-        if (!file.read(reinterpret_cast<char*>(&pose),sizeof(pose)) || file.peek()!=std::char_traits<char>::eof() ||
-            pose.magic!=house::magic("VCPP") || pose.version!=1 || pose.request.ticket!=presented.take_ticket ||
-            pose.request.room<0 || !pose.request.height || pose.request.width!=2*pose.request.height ||
-            !finite(pose.request.eye)) return {};
-        return Pose{pose.request.eye,presented.direction,pose.request.room,true};
+        const auto pose=archive_node_detail::panorama(take,presented.take_ticket);
+        if(!pose)return {};
+        return Pose{pose->request.eye,presented.direction,pose->request.room,true};
     }
-    std::ifstream file(take/"camera.frames",std::ios::binary | std::ios::ate);
-    const auto bytes=file.tellg();
-    if (bytes<std::streamoff(sizeof(RecordedCameraHeader))) return {};
-    const auto records=std::uint64_t(bytes-std::streamoff(sizeof(RecordedCameraHeader)));
-    if (records%sizeof(RecordedCameraFrame) || presented.frame_ordinal>=records/sizeof(RecordedCameraFrame)) return {};
-    file.seekg(0);
-    RecordedCameraHeader header{};
-    if (!file.read(reinterpret_cast<char*>(&header),sizeof(header)) || header.magic!=house::magic("VCPF") ||
-        header.version!=1 || header.ticket!=presented.take_ticket) return {};
-    file.seekg(std::streamoff(sizeof(header)+presented.frame_ordinal*sizeof(RecordedCameraFrame)));
-    RecordedCameraFrame record{};
-    if (!file.read(reinterpret_cast<char*>(&record),sizeof(record)) || record.ordinal!=presented.frame_ordinal ||
-        !record.camera.frame_order || record.camera.reserved || record.camera.panoramic>1 ||
-        !finite(record.camera.eye) || !unit_vector(record.camera.direction)) return {};
+    const auto record=archive_node_detail::camera(take,presented.take_ticket,presented.frame_ordinal);
+    if(!record)return {};
     // A perspective frame has a fixed rendered direction. A spherical frame may be looked around.
-    if (!record.camera.panoramic && dot(record.camera.direction,presented.direction)<1.-1e-6) return {};
-    return Pose{record.camera.eye,presented.direction,-1,record.camera.panoramic!=0};
+    if (!record->camera.panoramic && dot(record->camera.direction,presented.direction)<1.-1e-6) return {};
+    return Pose{record->camera.eye,presented.direction,-1,record->camera.panoramic!=0};
 }
 
 // Recording journeys use the existing standing walk control. Apply the same authored room

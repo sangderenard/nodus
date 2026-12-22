@@ -89,7 +89,7 @@ struct PhongRasterSettings {
         if(version>=4)r(s.record_environment);
         if (!r.ok || s.still_width < 1 || s.still_height < 1 || s.still_width > 8192 || s.still_height > 8192 ||
             s.video_width < 1 || s.video_height < 1 || s.video_width > 8192 || s.video_height > 8192 || s.samples > 16 ||
-            s.record_environment>1) return false;
+            s.record_environment>2) return false;
         struct Source final : InputArchive {
             const std::vector<std::uint8_t>& bytes;
             std::size_t at{};
