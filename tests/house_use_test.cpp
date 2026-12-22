@@ -7,6 +7,7 @@
 #include "house/journey_follow.h"
 #include "house/walk_collide.h"
 #include "house/avatar_projector.h"
+#include "house/avatar_circulation.h"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -562,6 +563,28 @@ void local_map_occupant() {
     impact.impact.request.traversal.instance=999;
     pins.send(impact_pin,impact);pins.run(*map,&object);
     assert(pins.outputs[feedback_pin].empty());
+    while(!pins.outputs[network_pin].empty())nodus_tensor_destroy(pins.take<std::uint64_t>(network_pin));
+    while(!pins.outputs[avatar_pin].empty())nodus_tensor_destroy(pins.take<std::uint64_t>(avatar_pin));
+    // Pressure-derived consciousness precedes movement and trigger admission.
+    MemoryOutputArchive circulation;
+    assert((HouseMapSettings{0,3,64,{{22,2,.5,AvatarHitGroup::limb}},{"web-second"},true}.serialize(circulation)));
+    MemoryInputArchive circulation_input(circulation.bytes);assert(map->deserialize(circulation_input));
+    state.i64["occupant_flags"]={0,0,0};
+    const int health_pin=map->row_port_count()-2,gate_pin=health_pin+1;
+    pins.available[gate_pin]=true;
+    pins.send(health_pin,AvatarCirculationHealth{0,.6,.3,1,0});
+    pins.send(local_pin,moved);pins.send(live_fire,local_intent);pins.run(*map,&object);
+    assert((state.i64["occupant_flags"][0]&map_console::unconscious)&&state.feet[0]==4.&&pins.outputs[fire_pin].empty());
+    auto gate=pins.take<WalkEdit>(gate_pin);assert(gate.kind==WalkEdit::actor_admission&&gate.index==-1&&gate.values[0]==1.);
+    gate=pins.take<WalkEdit>(gate_pin);assert(gate.index==0&&gate.values[0]==0.);
+    pins.send(health_pin,AvatarCirculationHealth{2,.6,.3,1,0});
+    pins.send(live_fire,another);pins.run(*map,&object);
+    assert((state.i64["occupant_flags"][2]&map_console::unconscious)&&pins.outputs[fire_pin].empty());
+    gate=pins.take<WalkEdit>(gate_pin);assert(gate.index==0&&gate.values[0]==1.);
+    pins.send(health_pin,AvatarCirculationHealth{0,.8,.7,0,0});
+    pins.send(live_fire,local_intent);pins.run(*map,&object);
+    assert(!(state.i64["occupant_flags"][0]&map_console::unconscious)&&pins.take<AdmittedFire>(fire_pin).actor==0);
+    gate=pins.take<WalkEdit>(gate_pin);assert(gate.index==-1&&gate.values[0]==0.);
     while(!pins.outputs[network_pin].empty())nodus_tensor_destroy(pins.take<std::uint64_t>(network_pin));
     while(!pins.outputs[avatar_pin].empty())nodus_tensor_destroy(pins.take<std::uint64_t>(avatar_pin));
 }

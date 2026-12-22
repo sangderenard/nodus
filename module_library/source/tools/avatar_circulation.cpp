@@ -68,7 +68,7 @@ public:
             if(!r(id)(a.volume)(a.wounds)(a.elapsed)(a.health)(a.health_map)(a.health_network)(a.health_dirty).ok||id>=s.actors||a.volume.size()!=capacity.size()||a.health.actor!=id||actors.contains(id)||!std::isfinite(a.elapsed)||a.elapsed<0)return false;
             if(std::ranges::any_of(a.volume,[](double x){return !std::isfinite(x)||x<0;}))return false;
             for(const auto& wound:a.wounds)if(wound.junction>=capacity.size()||wound.event.actor!=id||!(wound.radius>0)||!(wound.length>0)||!std::isfinite(wound.radius)||!std::isfinite(wound.length))return false;
-            a.health_network=true;
+            if(!a.health_dirty)a.health_network=true;
             actors.emplace(id,std::move(a));
         }
         settings_=std::move(s);capacity_=std::move(capacity);actors_=std::move(actors);core_=core;

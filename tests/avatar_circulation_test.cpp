@@ -52,7 +52,11 @@ int main(int argc,char** argv) {
     AvatarVesselWound wound{};wound.ticket=1;wound.shot=1;wound.ordinal=1;wound.actor=0;wound.instance=100;wound.aperture_m=.1;
     ports.send(0,wound);ports.send(0,wound); // the same native receipt cannot open a second wound
     run(0.);assert(!columns.ready);
-    run(.02);assert(columns.ready);run(0.);run(0.);
+    run(.02);assert(columns.ready);run(0.);
+    // Save after transport is committed but before the health-law reply is read.
+    MemoryOutputArchive midstep;assert(row->serialize(midstep));row.reset(make_avatar_circulation());
+    MemoryInputArchive midstep_input(midstep.bytes);assert(row->deserialize(midstep_input));
+    run(0.);run(0.);
     auto first=ports.take<AvatarCirculationHealth>(1);assert(first.actor==0&&first.volume_fraction<1.&&first.volume_fraction>0.&&first.pressure>0.&&!first.unconscious);
     assert(ports.take<AvatarCirculationHealth>(2)==first);
     // Paused game time leaves the committed volume intact.
