@@ -33,6 +33,7 @@ WALK_RECEIPT = struct.Struct("<qq")
 VCR_RECEIPT = struct.Struct("<QQIIII")
 PLAYBACK_PRESENTED = struct.Struct("<QQ3d64s")
 PLAYBACK_TRIGGER = struct.Struct("<QQ3d64s32s")
+PLAYBACK_EVENT = struct.Struct("<IIQQ3d64s32s")
 DECISION = struct.Struct("<iiI44s")
 PAGE_SIZE = 52 + 32 * DECISION.size
 ROOM_QUERY = struct.Struct("<QiI")
@@ -525,9 +526,11 @@ def handler_for(transport, recordings, token):
                 if not (transport.query_room(ticket,room,source) if source is not None else transport.query_room(ticket,room)):
                     return self.json(503,{"error":"Room query FIFO full"})
                 return self.json(202,{"result":f"/api/room_decisions/{ticket}"})
-            if self.path in ("/api/presented","/api/trigger"):
+            if self.path in ("/api/presented","/api/trigger","/api/use"):
                 trigger=self.path=="/api/trigger"
-                port="playback_trigger" if trigger else "playback_presented"
+                kind={"/api/presented":0,"/api/use":1,"/api/trigger":2}[self.path]
+                ordered="playback_events" in getattr(transport,"ports",{})
+                port="playback_events" if ordered else {0:"playback_presented",2:"playback_trigger"}.get(kind)
                 if port not in getattr(transport, "ports", {}):
                     return self.json(404, {"error": "Playback avatar port unavailable"})
                 try:
@@ -544,10 +547,14 @@ def handler_for(transport, recordings, token):
                         abs(math.hypot(*direction)-1.) > 1e-6):
                         raise ValueError("Invalid playback presentation")
                     values=(ticket, 2**64-1 if ordinal is None else ordinal, *direction, identity)
+                    calibre=b""
                     if trigger:
                         calibre=frame["calibre"].encode("utf-8")
                         if not 0<len(calibre)<32 or b"\0" in calibre:
                             raise ValueError("Invalid calibre selection")
+                    if ordered:
+                        packet=PLAYBACK_EVENT.pack(kind,0,*values,calibre)
+                    elif trigger:
                         packet=PLAYBACK_TRIGGER.pack(*values,calibre)
                     else:
                         packet=PLAYBACK_PRESENTED.pack(*values)
@@ -731,8 +738,9 @@ def handler_for(transport, recordings, token):
                         page={**page,"current_node":getattr(transport,"current_node",None),
                               "map_state":"data_map_state" in getattr(transport,"ports",{}),
                               "map_frame":"data_map_frame" in getattr(transport,"ports",{}),
-                              "playback_presented":"playback_presented" in getattr(transport,"ports",{}),
-                              "playback_trigger":"playback_trigger" in getattr(transport,"ports",{}),
+                              "playback_presented":any(name in getattr(transport,"ports",{}) for name in ("playback_events","playback_presented")),
+                              "playback_use":"playback_events" in getattr(transport,"ports",{}),
+                              "playback_trigger":any(name in getattr(transport,"ports",{}) for name in ("playback_events","playback_trigger")),
                               "backbone_queue":"backbone_decision" in getattr(transport,"ports",{}),
                               "room_decisions":"room_decision_query" in getattr(transport,"ports",{}) or hasattr(transport,"cached_page")}
                 return self.json(200 if page else 202, page or {"state": "initializing"})

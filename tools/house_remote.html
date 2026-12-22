@@ -37,6 +37,7 @@
 <div id="panorama-stage"><canvas id="panorama-view" hidden aria-label="Look around the recorded location"></canvas><div id="portal-actions" aria-label="Travel portals" hidden></div></div>
 <div id="lens-controls" hidden><label>Projection <select aria-label="Lens projection"></select></label><label>Focal length (mm) <input type="range" min="8" max="50" value="20" aria-label="Focal length"></label><label><input type="checkbox" checked aria-label="Automatic eye exposure"> Automatic eye</label></div>
 <button id="show-directions" hidden aria-pressed="false">Directions (N)</button>
+<label id="interaction-controls" hidden>Click action <select id="interaction-mode"><option value="use">Use</option><option value="fire">Fire</option></select></label>
 <button id="traversal-pause" hidden>Pause traversal</button>
 <div id="status" role="status">Waiting for the house</div>
 <div id="auth" hidden><label for="token">Access token</label><input id="token" type="password" autocomplete="off"><button id="connect">Connect</button></div>
@@ -81,11 +82,12 @@
     sessionStorage.setItem("marbleAvatar",avatarIdentity);
   }
   let pendingPresentation=null, presenting=false, lastPresentation="";
-  const pendingTriggers=[];
+  const pendingActions=[];
   let recordingsList=[];
   let busy = false, page = null, token = sessionStorage.getItem("nodusRemoteToken") || "";
   const sharedMap=document.querySelector("#shared-map"), mapView=document.querySelector("#map-view");
   const mapStatus=document.querySelector("#map-status"), mapOccupants=document.querySelector("#map-occupants");
+  const interactionControls=document.querySelector("#interaction-controls"), interactionMode=document.querySelector("#interaction-mode");
   let mapTimer=null, mapRefreshing=false;
   const title = s => s.replaceAll("_", " ");
   const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -189,19 +191,19 @@
     if(presenting)return;
     presenting=true;
     try {
-      while(pendingPresentation || pendingTriggers.length) {
-        if(pendingTriggers.length) {
-          const shot=pendingTriggers[0];
+      while(pendingPresentation || pendingActions.length) {
+        if(pendingActions.length) {
+          const action=pendingActions[0];
           try {
-            if(!shot.presented) {
-              await request("/api/presented",{method:"POST",headers:{"Content-Type":"application/json"},body:shot.presentation});
-              shot.presented=true;
+            if(!action.presented) {
+              await request("/api/presented",{method:"POST",headers:{"Content-Type":"application/json"},body:action.presentation});
+              action.presented=true;
             }
-            await request("/api/trigger",{method:"POST",headers:{"Content-Type":"application/json"},body:shot.trigger});
-            pendingTriggers.shift();
+            await request(action.endpoint,{method:"POST",headers:{"Content-Type":"application/json"},body:action.payload});
+            pendingActions.shift();
           } catch(error) {
             if(error.message==="Service Unavailable")await delay(100);
-            else {pendingTriggers.shift();status.textContent=error.message;}
+            else {pendingActions.shift();status.textContent=error.message;}
           }
           continue;
         }
@@ -223,6 +225,11 @@
     const capabilities=await response.json();
     page=capabilities;
     sharedMap.hidden=!capabilities.map_state;
+    interactionControls.hidden=!capabilities.playback_use && !capabilities.playback_trigger;
+    interactionMode.options[0].disabled=!capabilities.playback_use;
+    interactionMode.options[1].disabled=!capabilities.playback_trigger;
+    if(interactionMode.selectedOptions[0]?.disabled)
+      interactionMode.value=capabilities.playback_use?"use":"fire";
     if(capabilities.room_decisions) {
       const saved=JSON.parse(sessionStorage.getItem("marbleNode")||"null");
       const displayed=cameraPose?.room!==undefined?{room:cameraPose.room,node:cameraPose.root?0:cameraPose.recording}:saved;
@@ -687,11 +694,16 @@
     pressedAt=null;
     if(!click)return;
     const direction=panoramaViewer.ray(event.clientX,event.clientY);
-    if(direction && cameraPose.recording && page?.playback_trigger) {
+    if(direction && cameraPose.recording) {
       const reference={identity:avatarIdentity,recording:cameraPose.recording,frame:cameraPose.frame??null};
-      pendingTriggers.push({presentation:JSON.stringify({...reference,direction:panoramaViewer.viewDirection()}),
-        trigger:JSON.stringify({...reference,direction,calibre:page.current_calibre??"9mm"}),presented:false});
-      void sendPresentation();
+      const presentation=JSON.stringify({...reference,direction:panoramaViewer.viewDirection()});
+      if(interactionMode.value==="use" && page?.playback_use) {
+        pendingActions.push({presentation,endpoint:"/api/use",payload:JSON.stringify({...reference,direction}),presented:false});
+        void sendPresentation();
+      } else if(interactionMode.value==="fire" && page?.playback_trigger) {
+        pendingActions.push({presentation,endpoint:"/api/trigger",payload:JSON.stringify({...reference,direction,calibre:page.current_calibre??"9mm"}),presented:false});
+        void sendPresentation();
+      }
     }
     if(direction) panorama.dispatchEvent(new CustomEvent("marble-ray",{detail:{
       origin:cameraPose.eye,direction,recording:cameraPose.recording,identity:avatarIdentity,

@@ -14,7 +14,7 @@ import threading
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from house_remote import DECISION, PAGE_SIZE, RESULT, PLAYBACK_PRESENTED, PLAYBACK_TRIGGER, GEOMETRY_HEADER, GeometryDelivery, GraphTransport, decode_page, decode_result, handler_for
+from house_remote import DECISION, PAGE_SIZE, RESULT, PLAYBACK_PRESENTED, PLAYBACK_TRIGGER, PLAYBACK_EVENT, GEOMETRY_HEADER, GeometryDelivery, GraphTransport, decode_page, decode_result, handler_for
 from portal_catalog import load_portal_catalog
 from http.server import ThreadingHTTPServer
 
@@ -336,6 +336,20 @@ map_heavens "sky" 22.5 40 -75
                 self.assertEqual(port,"playback_trigger")
                 self.assertEqual(PLAYBACK_TRIGGER.unpack(packet),
                                  (71,1,1.,0.,0.,b"web-test".ljust(64,b"\0"),b"9mm".ljust(32,b"\0")))
+                connection.request("POST", "/api/use", body=json.dumps(presentation), headers=headers)
+                response=connection.getresponse()
+                self.assertEqual(response.status,404)
+                response.read()
+                fixture.ports["playback_events"]=None
+                for kind,path in enumerate(("/api/presented","/api/use","/api/trigger")):
+                    connection.request("POST",path,body=json.dumps(presentation),headers=headers)
+                    response=connection.getresponse()
+                    self.assertEqual(response.status,202)
+                    response.read()
+                    port,packet=fixture.published[-1]
+                    self.assertEqual(port,"playback_events")
+                    calibre=b"9mm" if kind==2 else b""
+                    self.assertEqual(PLAYBACK_EVENT.unpack(packet),(kind,0,71,1,1.,0.,0.,b"web-test".ljust(64,b"\0"),calibre.ljust(32,b"\0")))
                 connection.request("GET", "/api/display", headers=headers)
                 response = connection.getresponse()
                 self.assertEqual(response.status, 202)
