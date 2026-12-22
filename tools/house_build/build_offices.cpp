@@ -909,20 +909,23 @@ void lay_hal(HouseBuild& h) {
         mux.lamps[std::size_t(at - keys.begin())] = encoding == "hsl" ? 1 : 0;
     }
 
-    auto* house = h.house;
-    const int sender = h.table(house, board);
-    h.table_class(house, sender, classed("HalPanel"));
-    h.power_board(house, sender, always_on(), {});
-    const int frame_mux = h.row(house, sender, "hal_mux", saved(mux));
-    nodus_headless_set_module_empty_input(house, sender, 1);
-    const int target = h.table(house, resident + ".nn_input");
-    h.table_class(house, target, classed("HalNnInput"));
-    h.power_board(house, target, always_on(), {});
-    const int receiver = h.row(house, target, "hal_receiver");
-    nodus_headless_set_module_empty_input(house, target, 1);
+    const auto panel_machine=machine_of(h,h.house,owner_of(board));
+    const auto resident_machine=machine_of(h,h.house,owner_of(resident));
+    auto* panel_canvas=panel_machine.canvas;
+    auto* resident_canvas=resident_machine.canvas;
+    const int sender = h.table(panel_canvas, board);
+    h.table_class(panel_canvas, sender, classed("HalPanel"));
+    h.power_board(panel_canvas, sender, always_on(), {});
+    const int frame_mux = h.row(panel_canvas, sender, "hal_mux", saved(mux));
+    nodus_headless_set_module_empty_input(panel_canvas, sender, 1);
+    const int target = h.table(resident_canvas, resident + ".nn_input");
+    h.table_class(resident_canvas, target, classed("HalNnInput"));
+    h.power_board(resident_canvas, target, always_on(), {});
+    const int receiver = h.row(resident_canvas, target, "hal_receiver");
+    nodus_headless_set_module_empty_input(resident_canvas, target, 1);
 
-    port_in(house, "hal_led_pins", sender, contact(frame_mux, 7), fifo(int(sizeof(studio::machines::HalLampPins)), 2));
-    port_in(house, "hal_keys", sender, contact(frame_mux, 0), fifo(int(sizeof(std::int64_t)), 2));
+    port_in(panel_canvas, "hal_led_pins", sender, contact(frame_mux, 7), fifo(int(sizeof(studio::machines::HalLampPins)), 2));
+    port_in(panel_canvas, "hal_keys", sender, contact(frame_mux, 0), fifo(int(sizeof(std::int64_t)), 2));
     // The video source is the Resident's camera, straight from the Video Mixer (its resident_camera pin); the others are
     // the panel's canvas ports.
     const auto tensor_wire = "bytes 8 slots 2 type abstract-tensor dtype 16";
@@ -930,7 +933,7 @@ void lay_hal(HouseBuild& h) {
     for (auto& line : h.lines_of("map_video_matrix")) mixer_switch = word(line, "video matrix board") + "/Video matrix board";
     if (!mixer_switch.empty()) h.cable("@" + mixer_switch + ".*:resident_camera > @" + board + ".hal_mux:1", tensor_wire);
     for (int i = 1; i < 5; ++i)
-        port_in(house, sources[std::size_t(i)], sender, contact(frame_mux, 1 + i), fifo(int(sizeof(studio::machines::HalSource)), 2));
+        port_in(panel_canvas, sources[std::size_t(i)], sender, contact(frame_mux, 1 + i), fifo(int(sizeof(studio::machines::HalSource)), 2));
     // HAL's still orders (keys 7 to 10) over its RJ45 to the Phong renderer's still spool (PUT /stills/spool), as its
     // requester 0; the result and the still come back over the same Ethernet (GET /stills/result).
     {
@@ -946,22 +949,22 @@ void lay_hal(HouseBuild& h) {
             h.cable(spool + ".*:still_0 > @" + board + ".hal_mux:13", rj45(8, " type abstract-tensor dtype 16"));
         }
     }
-    port_in(house, "hal_supply", sender, contact(frame_mux, 8), fifo(int(sizeof(studio::machines::HalSupply)), 2));
-    port_in(house, "hal_rx_supply", target, contact(receiver, 1), fifo(int(sizeof(studio::machines::HalSupply)), 2));
-    port_out(house, "hal_status", sender, contact(frame_mux, 9), fifo(int(sizeof(studio::machines::HalStatus)), 4, 4));
-    port_out(house, "hal_received", target, contact(receiver, 2), fifo(int(sizeof(studio::machines::HalPacket)), 4, 4));
+    port_in(panel_canvas, "hal_supply", sender, contact(frame_mux, 8), fifo(int(sizeof(studio::machines::HalSupply)), 2));
+    port_in(resident_canvas, "hal_rx_supply", target, contact(receiver, 1), fifo(int(sizeof(studio::machines::HalSupply)), 2));
+    port_out(panel_canvas, "hal_status", sender, contact(frame_mux, 9), fifo(int(sizeof(studio::machines::HalStatus)), 4, 4));
+    port_out(resident_canvas, "hal_received", target, contact(receiver, 2), fifo(int(sizeof(studio::machines::HalPacket)), 4, 4));
     if (model) {
         // The model supervisor must receive the panel's power-off event
         // while the model is running. Its actual run permission is the
         // same HalSupply as the other HAL panel work, and an explicit load.
         const auto model_board=board+".model_service";
-        const int service=h.table(house,model_board);
-        h.table_class(house,service,classed("HalModelService"));
-        h.power_board(house,service,always_on(),{});
-        const int service_row=h.row(house,service,"hal_model_service",saved(*model));
-        port_in(house,"hal_model_order",service,contact(service_row,1),
+        const int service=h.table(panel_canvas,model_board);
+        h.table_class(panel_canvas,service,classed("HalModelService"));
+        h.power_board(panel_canvas,service,always_on(),{});
+        const int service_row=h.row(panel_canvas,service,"hal_model_service",saved(*model));
+        port_in(panel_canvas,"hal_model_order",service,contact(service_row,1),
                 fifo(int(sizeof(studio::machines::HalModelOrder)),4));
-        port_out(house,"hal_model_status",service,contact(service_row,2),
+        port_out(panel_canvas,"hal_model_status",service,contact(service_row,2),
                  fifo(int(sizeof(studio::machines::HalModelStatus)),8));
         h.cable("@"+board+".hal_mux:model supply > @"+model_board+".hal_model_service:HAL supply",
                 "bytes "+std::to_string(sizeof(studio::machines::HalSupply))+" slots 4 empty skip");
@@ -969,15 +972,15 @@ void lay_hal(HouseBuild& h) {
         // neither independent input has a new packet. No graph wait or
         // nested step is involved.
         for (const int pin:{0,1})
-            if (!nodus_headless_set_port_empty(house,service,contact(service_row,pin),nodus::kPortEmptySkip))
+            if (!nodus_headless_set_port_empty(panel_canvas,service,contact(service_row,pin),nodus::kPortEmptySkip))
                 throw std::runtime_error("Cannot set HAL model service readiness");
     }
     // The panel's lamps are the Phong raster row's key lamps (its port 26).
     if (const auto raster = h.raster_board(); !raster.empty())
         h.cable("@" + board + ".hal_mux:10 > @" + raster + ".phong_raster:26", kRasterContract);
     // The panel's DB25 lead to the NN receiver is the house's cable (map_cable).
-    int holder = -1, row = -1;
-    if (auto* parent = nodus_headless_canvas_parent(house, &holder, &row)) nodus_headless_row_canvas(parent, holder, row);
+    refresh(panel_machine);
+    refresh(resident_machine);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
