@@ -22,6 +22,7 @@
 #include "house/archive_refinement_candidates.h"
 
 #include "house/avatar_projector.h"
+#include "house/avatar_circulation.h"
 #include "house/avatar_policy.h"
 #include "house/walk_world.h"
 #include "house/camera_rack.h"
@@ -2281,6 +2282,72 @@ void lay_projectile_boards(HouseBuild& h) {
     // into a disconnected launch.
 }
 
+void lay_avatar_circulation(HouseBuild& h) {
+    auto laws=h.lines_of("map_avatar_circulation_law");
+    if(laws.empty())return;
+    if(laws.size()!=1)throw std::runtime_error("Expected a single circulation law product");
+    AvatarCirculationSettings settings;
+    auto occupancy=h.lines_of("map_occupancy");
+    if(occupancy.size()!=1||!(occupancy.front()>>settings.actors))throw std::runtime_error("Circulation requires actual map actors");
+    std::map<std::string,std::uint32_t> regions,nodes;
+    const auto region_id=[&](const std::string& name){return regions.try_emplace(name,std::uint32_t(regions.size())).first->second;};
+    const auto endpoint=[&](const std::string& name,const std::array<double,3>& point){
+        auto [it,inserted]=nodes.try_emplace(name,std::uint32_t(nodes.size()));
+        if(inserted)settings.junctions.push_back(point);
+        else if(settings.junctions.at(it->second)!=point)throw std::runtime_error("Conflicting circulation junction "+name);
+        return it->second;
+    };
+    for(auto& row:h.lines_of("map_avatar_vessel")) {
+        const auto region=q(row),identity=q(row),kind=q(row),from=q(row),to=q(row);
+        AvatarVesselLine line;
+        std::array<double,3> a{},b{};
+        row>>line.diameter_m>>a[0]>>a[1]>>a[2]>>b[0]>>b[1]>>b[2];
+        if(!row||region.empty()||identity.empty()||from.empty()||to.empty())throw std::runtime_error("Invalid avatar vessel");
+        if(kind=="arterial")line.kind=AvatarVesselLine::arterial;
+        else if(kind=="venous")line.kind=AvatarVesselLine::venous;
+        else if(kind=="exchange")line.kind=AvatarVesselLine::exchange;
+        else if(kind=="pump")line.kind=AvatarVesselLine::pump;
+        else throw std::runtime_error("Invalid circulation line kind");
+        line.region=region_id(region);line.from=endpoint(from,a);line.to=endpoint(to,b);settings.lines.push_back(line);
+    }
+    for(auto& row:h.lines_of("map_avatar_vessel_part")) {
+        AvatarVesselPart part;
+        row>>part.instance>>part.actor>>part.pose;
+        const auto region=q(row);
+        if(!row||!regions.contains(region))throw std::runtime_error("Invalid circulation body binding");
+        part.region=regions.at(region);settings.parts.push_back(part);
+    }
+    auto& row=laws.front();
+    gpu::CpuLawSettings law;
+    law.id="nodus.machine.avatar_circulation";law.dll=h.packaged(q(row)).string();law.entry=q(row);
+    law.batch=64;law.steps=1;law.layout={};law.layout.kind=gpu::CpuLawLayout::Kind::Law;
+    std::string fields="field circulation_ready float64 1\nfield circulation_computed int64 1\n";
+    const auto columns=[&](auto expected,std::vector<std::uint32_t>& buffer_ids){
+        std::size_t count{};row>>count;
+        if(!row||count!=expected.size())throw std::runtime_error("Invalid circulation law columns");
+        std::set<std::string> seen;
+        for(std::size_t i=0;i<count;++i){
+            const auto name=q(row);
+            if(std::ranges::find(expected,name)==expected.end()||!seen.insert(name).second)throw std::runtime_error("Invalid circulation law column "+name);
+            const auto id=std::uint32_t(law.columns.size());law.columns.push_back(name);buffer_ids.push_back(id);law.layout.per_sample.push_back(id);
+            fields+="field "+name+" float64 64\n";
+        }
+    };
+    columns(AvatarCirculationLaw::inputs,law.layout.inputs);columns(AvatarCirculationLaw::outputs,law.layout.outputs);
+    gpu::CpuFabricDispatchTool tool;
+    if(!law.layout.valid()||!tool.configure(law))throw std::runtime_error("Circulation compiled law refused");
+    FieldInitSettings computed;computed.set_one("circulation_computed",std::int64_t(1));
+    Layout spec;
+    spec.work.push_back(row_of("avatar_circulation",settings));
+    spec.work.push_back(flow(h,"flow_if","circulation_ready",1));
+    spec.work.push_back(row_of("cpu_fabric_dispatch",tool));
+    spec.work.push_back(row_of("field_init",computed));
+    spec.work.push_back(flow(h,"flow_end"));
+    const std::string name="clinical_lab/avatar_rack/Circulation";
+    auto* canvas=h.machine(h.place_parent(name),owner_of(name));
+    const int table=board(h,canvas,name,cls("AvatarCirculation",fields),spec);
+    if(!nodus_headless_set_module_empty_input(canvas,table,1))throw std::runtime_error("Cannot clock circulation with no new wounds");
+}
 void lay_avatar_learning(HouseBuild& h,Kinds& kinds) {
     auto declarations=h.lines_of("map_avatar_learning");
     if(declarations.empty())return;
@@ -2584,6 +2651,7 @@ void build_compute(HouseBuild& h) {
     lay_video(h, laid ? &rack : nullptr);
     lay_slime(h, laid ? &rack : nullptr);
     lay_view(h, rack);
+    lay_avatar_circulation(h);
     lay_projectile_boards(h);
     Kinds kinds;
     lay_learning(h, kinds);
