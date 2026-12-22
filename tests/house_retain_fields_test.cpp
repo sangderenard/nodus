@@ -12,6 +12,9 @@
 #include <string>
 #include <cstdlib>
 #include <chrono>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
 namespace fs=std::filesystem;
 using Graph=std::unique_ptr<NodusHeadlessGraph,decltype(&nodus_headless_destroy)>;
 const char* layout="nodus.table-class.v1\nclass learner\nfield weight float64 2\nfield iteration int32 1\nfield input float64 1\n";
@@ -39,6 +42,22 @@ void make(const fs::path& file,bool old,bool mismatch=false) {
     write(graph.get(),b,old?8.:2.,old?17:0,old?13.:4.);
     assert(nodus_headless_save_file(graph.get(),file.string().c_str()));
 }
+void add_plugin(const fs::path& canvas,const fs::path& library) {
+    std::ofstream file(canvas,std::ios::binary|std::ios::app);
+    file<<"\nPLUGIN_LIBRARY power_latch "<<std::quoted(library.generic_string())<<"\n"
+        <<"ROWS 0 1 1 0 0 1 power_latch\n";
+    assert(file.good());
+}
+bool uses_library(const fs::path& canvas,const fs::path& library) {
+    std::ifstream file(canvas,std::ios::binary);
+    for(std::string line;std::getline(file,line);) {
+        std::istringstream record(line);
+        std::string tag,base,path;
+        if(record>>tag>>base>>std::quoted(path)&&tag=="PLUGIN_LIBRARY"&&base=="power_latch")
+            return fs::equivalent(fs::path(path),library);
+    }
+    return false;
+}
 void verify(const fs::path& file,bool retained) {
     Graph graph(nodus_headless_create(),nodus_headless_destroy);assert(graph&&nodus_headless_load_file(graph.get(),file.string().c_str()));
     for(int i=0;i<2;++i){
@@ -54,11 +73,17 @@ void verify(const fs::path& file,bool retained) {
     }
 }
 int main(int argc,char** argv) {
-    if(argc!=3)return 2;
+    if(argc!=4)return 2;
     const auto unique=std::chrono::steady_clock::now().time_since_epoch().count();
     const fs::path scratch=fs::absolute(argv[2])/("run-"+std::to_string(unique));fs::create_directories(scratch);
-    const auto loader=fs::absolute(argv[1]);fs::current_path(scratch);
+    const auto loader=fs::absolute(argv[1]),plugin=fs::absolute(argv[3]);fs::current_path(scratch);
     make("old.canvas",true);make("new.canvas",false);make("mismatch.canvas",false,true);
+    // Distinct native library paths export the same base id. Loading the source
+    // into the destination process would substitute its alias during the load.
+    const auto old_library=scratch/("old-latch"+plugin.extension().string());
+    const auto new_library=scratch/("new-latch"+plugin.extension().string());
+    fs::copy_file(plugin,old_library);fs::copy_file(plugin,new_library);
+    add_plugin("old.canvas",old_library);add_plugin("new.canvas",new_library);
     const auto run=[&](const std::string& args){
         const std::string command='"'+loader.string()+"\" "+args;
 #ifdef _WIN32
@@ -69,6 +94,7 @@ int main(int argc,char** argv) {
     };
     const std::string options=" --retain-from=old.canvas --retain=room/learner-one:weight --retain=room/learner-one:iteration";
     assert(run("new.canvas"+options+" --save=retained.canvas")==0);
+    assert(uses_library("retained.canvas",new_library));
     verify("retained.canvas",true);verify("new.canvas",false);
     assert(run("mismatch.canvas"+options+" --save=refused.canvas")!=0&&!fs::exists("refused.canvas"));
     assert(run("new.canvas"+options+" --retain=room/learner-two:missing --save=refused.canvas")!=0&&!fs::exists("refused.canvas"));

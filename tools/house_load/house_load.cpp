@@ -35,6 +35,13 @@
 #include <utility>
 #include <vector>
 #include <thread>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <spawn.h>
+#include <sys/wait.h>
+extern char** environ;
+#endif
 
 namespace {
 // A build-time state transfer retains only explicitly selected native fields.
@@ -86,10 +93,9 @@ bool same_file(const std::filesystem::path& a,const std::filesystem::path& b) {
         (std::filesystem::exists(a)&&std::filesystem::exists(b)&&std::filesystem::equivalent(a,b));
 }
 
-void retain_fields(const std::string& old_path,const std::string& new_path,const std::string& output,const Retention& requests) {
-    if(old_path.empty()||new_path.empty()||output.empty()||requests.empty()||
-       same_file(old_path,output)||same_file(new_path,output)||same_file(old_path,new_path))
-        throw std::runtime_error("State transfer requires distinct old, new and output canvases and explicit fields");
+void export_fields(const std::string& old_path,const std::string& transfer,const Retention& requests) {
+    if(old_path.empty()||transfer.empty()||requests.empty()||same_file(old_path,transfer)||std::filesystem::exists(transfer))
+        throw std::runtime_error("State export requires explicit fields and a new transfer file");
     std::map<std::string,RetainedTable> saved;
     {
         auto source=load_graph(old_path);
@@ -107,6 +113,99 @@ void retain_fields(const std::string& old_path,const std::string& new_path,const
             }
         }
     }
+    FileOutputArchive archive(transfer.c_str());house::Writer writer{archive};
+    house::open_settings(writer,house::magic("NRFT"),1);
+    writer(std::uint64_t(saved.size()));
+    for(const auto& [identity,table]:saved) {
+        writer(identity)(nodus::serialize_table_class(table.layout))(std::uint64_t(table.fields.size()));
+        for(const auto& field:table.fields) {
+            writer(field.declaration.name);
+            writer.ok=writer.ok&&archive.write(field.bytes.data(),field.bytes.size());
+        }
+    }
+    if(!writer.ok)throw std::runtime_error("Cannot write retained fields");
+}
+
+std::map<std::string,RetainedTable> import_fields(const std::string& transfer,const Retention& requests) {
+    FileInputArchive archive(transfer.c_str());house::Reader reader{archive};
+    std::map<std::string,RetainedTable> saved;
+    std::uint64_t tables{};
+    if(!house::open_settings(reader,house::magic("NRFT"),1)||!reader(tables).ok||tables!=requests.size())
+        throw std::runtime_error("Invalid retained field transfer");
+    for(std::uint64_t i=0;i<tables;++i) {
+        std::string identity,text,error;std::uint64_t fields{};
+        if(!reader(identity)(text)(fields).ok||!requests.contains(identity)||saved.contains(identity)||fields!=requests.at(identity).size())
+            throw std::runtime_error("Invalid retained table identity");
+        auto& table=saved[identity];
+        if(!nodus::parse_table_class(text,&table.layout,&error))throw std::runtime_error(identity+": "+error);
+        std::set<std::string> seen;
+        for(std::uint64_t field=0;field<fields;++field) {
+            std::string name;
+            if(!reader(name).ok||!requests.at(identity).contains(name)||!seen.insert(name).second)
+                throw std::runtime_error("Invalid retained field name");
+            const auto declaration=std::ranges::find(table.layout.fields,name,&nodus::TableClassField::name);
+            if(declaration==table.layout.fields.end()||!declaration->itemsize||declaration->count>std::numeric_limits<std::size_t>::max()/declaration->itemsize)
+                throw std::runtime_error("Invalid retained field declaration");
+            RetainedField value{*declaration,{}};
+            value.bytes.resize(std::size_t(declaration->count*declaration->itemsize));
+            if(!archive.read(value.bytes.data(),value.bytes.size()))throw std::runtime_error("Incomplete retained field transfer");
+            table.fields.push_back(std::move(value));
+        }
+    }
+    return saved;
+}
+
+struct TransferFile {
+    std::filesystem::path directory, file;
+    TransferFile() {
+        const auto stamp=std::chrono::steady_clock::now().time_since_epoch().count();
+        const auto parent=std::filesystem::temp_directory_path();
+        for(unsigned attempt=0;attempt<100;++attempt) {
+            directory=parent/("nodus-retained-fields-"+std::to_string(stamp)+"-"+std::to_string(attempt));
+            if(std::filesystem::create_directory(directory)){file=directory/"fields.bin";return;}
+        }
+        throw std::runtime_error("Cannot reserve retained field transfer directory");
+    }
+    ~TransferFile() {
+        std::error_code error;
+        std::filesystem::remove(file,error);
+        std::filesystem::remove(directory,error);
+    }
+};
+
+void export_in_fresh_process(const std::string& executable,const std::string& old_path,const std::string& transfer,const Retention& requests) {
+    std::vector<std::string> arguments{executable,old_path,"--retain-export="+transfer};
+    for(const auto& [identity,fields]:requests)for(const auto& field:fields)arguments.push_back("--retain="+identity+":"+field);
+#ifdef _WIN32
+    // _spawnvp accepts an argv vector but passes each element to the Windows
+    // command line. Quote arguments with spaces, without invoking a shell.
+    for(auto& argument:arguments) {
+        std::string quoted="\"";std::size_t slashes{};
+        for(char ch:argument) {
+            if(ch=='\\'){++slashes;continue;}
+            quoted.append(ch=='\"'?2*slashes+1:slashes,'\\');slashes=0;quoted.push_back(ch);
+        }
+        quoted.append(2*slashes,'\\');quoted.push_back('\"');argument=std::move(quoted);
+    }
+    std::vector<const char*> argv;for(const auto& argument:arguments)argv.push_back(argument.c_str());argv.push_back(nullptr);
+    if(_spawnvp(_P_WAIT,executable.c_str(),argv.data())!=0)throw std::runtime_error("Source retained field export failed");
+#else
+    std::vector<char*> argv;for(auto& argument:arguments)argv.push_back(argument.data());argv.push_back(nullptr);
+    pid_t child{};int status{};
+    if(posix_spawnp(&child,executable.c_str(),nullptr,nullptr,argv.data(),environ)!=0||waitpid(child,&status,0)!=child||!WIFEXITED(status)||WEXITSTATUS(status)!=0)
+        throw std::runtime_error("Source retained field export failed");
+#endif
+}
+
+void retain_fields(const std::string& executable,const std::string& old_path,const std::string& new_path,const std::string& output,const Retention& requests) {
+    if(old_path.empty()||new_path.empty()||output.empty()||requests.empty()||
+       same_file(old_path,output)||same_file(new_path,output)||same_file(old_path,new_path))
+        throw std::runtime_error("State transfer requires distinct old, new and output canvases and explicit fields");
+    // The old canvas is loaded in a separate process: plugin aliases and
+    // registered row products must never influence the target canvas loader.
+    TransferFile transfer;
+    export_in_fresh_process(executable,old_path,transfer.file.string(),requests);
+    auto saved=import_fields(transfer.file.string(),requests);
     auto target=load_graph(new_path);
     // Validate every destination before writing anything. The saved copy is
     // written only after all classes and fields have passed the native checks.
@@ -380,7 +479,7 @@ void backlog(NodusHeadlessGraph* g) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string save_to,retain_from;
+    std::string save_to,retain_from,retain_export;
     Retention retention;
     bool retain_source_seen=false;
     std::vector<std::string> plugin_sources;
@@ -393,6 +492,9 @@ int main(int argc, char** argv) {
         else if(a.rfind("--retain-from=",0)==0) {
             if(retain_source_seen||a.size()==14)argc=0;else retain_from=a.substr(14);
             retain_source_seen=true;
+        }
+        else if(a.rfind("--retain-export=",0)==0) {
+            if(!retain_export.empty()||a.size()==16)argc=0;else retain_export=a.substr(16);
         }
         else if(a.rfind("--retain=",0)==0) {
             const auto spec=a.substr(9);const auto separator=spec.find(':');
@@ -410,9 +512,14 @@ int main(int argc, char** argv) {
                              "       --retain-from=<previous.canvas> --retain=<table-identity>:<field> [--retain=...] --save=<copy.canvas>\n");
         return 2;
     }
+    if(!retain_export.empty()) {
+        if(!retain_from.empty()||!save_to.empty()||!plugin_sources.empty()||!nodus_root.empty()||!module_library_root.empty()||run_seconds!=0.)return 2;
+        try {export_fields(argv[1],retain_export,retention);return 0;}
+        catch(const std::exception& error){std::fprintf(stderr,"house load: %s\n",error.what());return 1;}
+    }
     if(!retain_from.empty()||!retention.empty()) {
         if(!plugin_sources.empty()||!nodus_root.empty()||!module_library_root.empty()||run_seconds!=0.)return 2;
-        try {retain_fields(retain_from,argv[1],save_to,retention);return 0;}
+        try {retain_fields(argv[0],retain_from,argv[1],save_to,retention);return 0;}
         catch(const std::exception& error){std::fprintf(stderr,"house load: %s\n",error.what());return 1;}
     }
     // Native tool adoption by base id, then an ordinary load/save of the existing graph.
