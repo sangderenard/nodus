@@ -104,40 +104,45 @@ public:
     void render(RenderContext&) override {}
     // Settings: the number of boards (HCDK v1) plus the optional placed face controls (v2).
     bool serialize(OutputArchive& out) const override {
-        return ControlDeskSettings{boards_,faces_,native_outputs_}.serialize(out);
+        return ControlDeskSettings{boards_,faces_,native_outputs_,local_actor_}.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};
         int boards{};
         std::uint32_t magic{}, version{};
-        if (!r(magic)(version)(boards).ok || magic != house::magic("HCDK") || (version < 1 || version > 3) ||
+        if (!r(magic)(version)(boards).ok || magic != house::magic("HCDK") || (version < 1 || version > 4) ||
             boards < 1 || boards > 256) return false;
         std::vector<ControlFace> faces;
         std::vector<int> native_outputs;
+        std::uint64_t local_actor{};
         if (version >= 2) {
             std::uint64_t count{};
             if (!r(count).ok || count > house::Reader::kMaxCount) return false;
             faces.resize(std::size_t(count));
             for (auto& face : faces) {
                 r(face.board)(face.field)(face.center)(face.right)(face.up)(face.normal)(face.half);
-                if (version==3) r(face.native_output)(face.native_packet);
+                if (version>=3) r(face.native_output)(face.native_packet);
+                if (version>=4) r(face.actor_offset);
             }
-            if (version==3) r(native_outputs);
+            if (version>=3) r(native_outputs);
+            if (version>=4) r(local_actor);
             if (!r.ok || native_outputs.size()>256) return false;
             for (auto size:native_outputs) if (!size || size>256 || size<-1) return false;
             for (const auto& face : faces) {
                 if (face.field.empty() || face.field.size()>=BoardControl{}.field.size() || face.half[0]<=0. || face.half[1]<=0.) return false;
                 if (face.native_output<0) {
-                    if (face.board<0 || face.board>=boards) return false;
+                    if (face.board<0 || face.board>=boards || face.actor_offset>=0) return false;
                 } else {
                     if (std::size_t(face.native_output)>=native_outputs.size()) return false;
                     const int size=native_outputs[face.native_output];
                     if (size>0 && face.native_packet.size()!=std::size_t(size)) return false;
                     if (size<0 && (face.native_packet.empty() || face.native_packet.size()>256 || face.native_packet.size()%sizeof(double))) return false;
+                    if (face.actor_offset>=0 && (size<=0 || std::size_t(face.actor_offset)+sizeof(std::uint64_t)>face.native_packet.size())) return false;
                 }
             }
         }
         boards_ = boards;
+        local_actor_=local_actor;
         faces_=std::move(faces);
         waiting_.assign(std::size_t(boards_), {});
         unmatched_.clear();
@@ -183,7 +188,7 @@ public:
             }
             for (InventoryPickupRay ray{}; ports.consume(ports.host,boards_+1,&ray,sizeof(ray),&used);) {
                 if (used!=sizeof(ray)) continue;
-                if (!dispatch(ray) && (!ports.connected || ports.connected(ports.host,boards_+2))) {
+                if (!dispatch(ray,local_actor_) && (!ports.connected || ports.connected(ports.host,boards_+2))) {
                     unmatched_.push_back(ray);
                 }
             }
@@ -194,7 +199,7 @@ public:
                   ports.publish(ports.host,aim_pin()+3,&actor_unmatched_.front(),sizeof(ActorUseRay)))actor_unmatched_.pop_front();
             for(ActorUseRay request{};actor_unmatched_.empty() &&
                 ports.consume(ports.host,aim_pin()+2,&request,sizeof(request),&used);) {
-                if(used!=sizeof(request)||dispatch(request.ray))continue;
+                if(used!=sizeof(request)||dispatch(request.ray,request.actor))continue;
                 if(!ports.can_publish(ports.host,aim_pin()+3,1)||
                    !ports.publish(ports.host,aim_pin()+3,&request,sizeof(request)))actor_unmatched_.push_back(request);
             }
@@ -225,10 +230,14 @@ public:
     }
 
 private:
-    bool dispatch(const InventoryPickupRay& ray) {
+    bool dispatch(const InventoryPickupRay& ray,std::uint64_t actor) {
         const auto* face=aimed(ray);
         if(!face)return false;
-        if(face->native_output>=0)native_waiting_[face->native_output].push_back(face->native_packet);
+        if (face->native_output>=0) {
+            auto packet=face->native_packet;
+            if(face->actor_offset>=0)std::memcpy(packet.data()+face->actor_offset,&actor,sizeof(actor));
+            native_waiting_[face->native_output].push_back(std::move(packet));
+        }
         else {
             BoardControl pulse{};
             std::strncpy(pulse.field.data(),face->field.c_str(),pulse.field.size()-1);
@@ -259,6 +268,7 @@ private:
         return selected;
     }
     int boards_{1};
+    std::uint64_t local_actor_{};
     std::vector<std::deque<BoardControl>> waiting_;
     std::vector<ControlFace> faces_;
     std::deque<InventoryPickupRay> unmatched_;

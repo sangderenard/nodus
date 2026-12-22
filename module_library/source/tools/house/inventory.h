@@ -62,6 +62,19 @@ struct InventoryPickupTarget {
 };
 struct InventoryKnob { std::size_t board{}; int plate{-1}; bool requires_revised_plate{}; std::string revision; };
 struct InventoryMount { std::vector<std::size_t> boards; std::optional<std::size_t> plate; std::size_t variant_plate{}; };
+// Authored fictional game pickups. The inventory owns the loaded state of
+// each individual pistol, independently of its current custodian.
+struct InventoryGameItem {
+    std::string kind, mode;
+    std::uint8_t loaded{};
+};
+inline bool valid_game_item(const InventoryGameItem& item) {
+    const bool specific = item.kind == "pistol" || item.kind == "case" || item.kind == "slug";
+    return (specific || item.kind == "primer" || item.kind == "filler") &&
+        specific == !item.mode.empty() && item.mode.size() < 32 &&
+        item.mode.find('\0') == std::string::npos && item.loaded <= 1 &&
+        (!item.loaded || item.kind == "pistol");
+}
 struct InventoryConfig {
     std::size_t width{}, actors{};
     std::map<std::size_t,std::vector<std::size_t>> release, rack_mounts, harness_plates;
@@ -71,6 +84,8 @@ struct InventoryConfig {
     std::map<std::size_t,InventoryPickupTarget> pickup_targets;
     std::size_t pickup_actor{};
     std::optional<std::size_t> lift_key;
+    std::map<std::size_t,InventoryGameItem> game_items;
+    std::uint64_t next_game_shot{1};
     // The unit code and the authored pickup profile (index + 1, zero when none) for each manufactured item.
     std::vector<std::string> unit_codes;
     std::vector<std::size_t> pickup_profiles;
@@ -84,7 +99,7 @@ struct InventoryConfig {
     std::vector<std::vector<std::int64_t>> initial;
 };
 
-// The config's saved form (magic 'INVT', version 4): counts, then plain values, then the starting fields. The row's
+// The config's saved form (magic 'INVT', version 5): counts, then plain values, then the starting fields. The row's
 // own format, for whoever lays the row; the row reads it back in inventory.cpp.
 namespace inventory_format {
 using U64 = std::uint64_t;
@@ -105,13 +120,16 @@ inline void put(house::Writer& w, const InventoryMount& m) {
 inline void put(house::Writer& w, const InventoryPickupTarget& t) {
     w(t.pose)(t.center)(t.normal)(t.radius);
 }
+inline void put(house::Writer& w, const InventoryGameItem& item) {
+    w(item.kind)(item.mode)(item.loaded);
+}
 template <class V> void put(house::Writer& w, const std::map<std::size_t,V>& m) {
     w(U64(m.size()));
     for (const auto& [k,v] : m) { put(w,k); put(w,v); }
 }
 inline bool save(const InventoryConfig& c, OutputArchive& out) {
     house::Writer w{out};
-    if (!house::open_settings(w, house::magic("INVT"), 4)) return false;
+    if (!house::open_settings(w, house::magic("INVT"), 5)) return false;
     put(w,c.width); put(w,c.actors);
     put(w,c.release); put(w,c.rack_mounts); put(w,c.harness_plates);
     put(w,c.bench_parent); put(w,c.cover_of_fastener); put(w,c.panel_cover);
@@ -126,6 +144,8 @@ inline bool save(const InventoryConfig& c, OutputArchive& out) {
     put(w,c.unit_codes);
     put(w,c.pickup_profiles);
     put(w,c.lift_key);
+    put(w,c.game_items);
+    w(c.next_game_shot);
     return w.ok;
 }
 } // namespace inventory_format

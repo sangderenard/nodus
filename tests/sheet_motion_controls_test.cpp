@@ -153,6 +153,21 @@ void controls() {
     assert((native_ports.take<std::array<std::int32_t,2>>(4)==control));
     assert(native_ports.outputs[1].empty());
 
+    // An actor-addressed physical control uses the same ray selector and
+    // ordinary raw output. Local/remote actions retain distinct custody slots.
+    ControlFace reloader=face;
+    reloader.field="reload";
+    reloader.native_output=0;
+    reloader.native_packet.assign(sizeof(std::uint64_t),0);
+    reloader.actor_offset=0;
+    load(*mixed,ControlDeskSettings{1,{reloader},{sizeof(std::uint64_t)},2});
+    Ports reload;
+    reload.send(2,ray); reload.send(7,ActorUseRay{ray,5});
+    reload.run(*mixed);
+    assert(reload.outputs[4].empty());
+    reload.available[4]=true; reload.run(*mixed);
+    assert(reload.take<std::uint64_t>(4)==2 && reload.take<std::uint64_t>(4)==5);
+
     auto camera_desk=std::unique_ptr<ITool>(make_control_desk());
     const std::array<double,3> camera_order{9.,2.,0.};
     const auto* tensor_bytes=reinterpret_cast<const std::uint8_t*>(camera_order.data());

@@ -5,6 +5,7 @@
 
 #include "row_settings.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <string>
@@ -38,6 +39,7 @@ struct ControlFace {
     std::array<double,2> half{};
     int native_output{-1};
     std::vector<std::uint8_t> native_packet;
+    int actor_offset{-1}; // byte offset of the native actor slot in a raw control record
 };
 // A typed control wire carries the machine's own existing port record.
 // The value -1 denotes a tensor of F64 values on the wire.
@@ -45,17 +47,21 @@ struct ControlDeskSettings {
     int boards{1};
     std::vector<ControlFace> faces;
     std::vector<int> native_outputs;
+    std::uint64_t local_actor{};
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
         if (faces.empty()) return house::open_settings(w, house::magic("HCDK"), 1) && w(boards).ok;
-        const auto version=native_outputs.empty()?2u:3u;
+        const auto version=std::any_of(faces.begin(),faces.end(),[](const auto& f){return f.actor_offset>=0;})?4u:
+                           native_outputs.empty()?2u:3u;
         if (!house::open_settings(w, house::magic("HCDK"), version) || !w(boards)(std::uint64_t(faces.size())).ok)
             return false;
         for (const auto& face : faces) {
             w(face.board)(face.field)(face.center)(face.right)(face.up)(face.normal)(face.half);
-            if (version==3) w(face.native_output)(face.native_packet);
+            if (version>=3) w(face.native_output)(face.native_packet);
+            if (version>=4) w(face.actor_offset);
         }
-        if (version==3) w(native_outputs);
+        if (version>=3) w(native_outputs);
+        if (version>=4) w(local_actor);
         return w.ok;
     }
 };

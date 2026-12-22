@@ -1007,6 +1007,13 @@ void lay_control_desk(HouseBuild& h) {
         return;
     }
     studio::machines::ControlDeskSettings desk{static_cast<int>(targets.size())};
+    std::uint64_t occupant{};
+    for (auto& line:h.lines_of("map_occupant")) {
+        std::string identity, room;
+        bool local{};
+        if (line>>std::quoted(identity)>>std::quoted(room)>>local && local) desk.local_actor=occupant;
+        ++occupant;
+    }
     // The sheet machines' own momentary buttons are face_control records on their physical panel.
     std::map<std::string,int> sheet_boards;
     for (auto& line : h.lines_of("map_sheet_motion")) {
@@ -1101,6 +1108,9 @@ void lay_control_desk(HouseBuild& h) {
             if(action=="light_limit" || action=="exposure_limit")route(face,address+"limits",LightLimitControl{action=="light_limit"?0:1,0});
             else if(action=="hold" || action=="link")route(face,address+action,std::uint8_t(1));
             else continue;
+        } else if (machine=="game" && action=="reload" && !inventory.empty() && !drag) {
+            route(face,"@"+inventory+".inventory:reload",std::uint64_t{});
+            face.actor_offset=0;
         } else if (machine=="nodus.studio.map_console" && !map_circuit.empty() && !map_chip.empty()) {
             const auto pin=std::find_if(std::begin(kConsolePins),std::end(kConsolePins),[&](const char* name){return action==name;});
             if(pin==std::end(kConsolePins))continue;

@@ -2,6 +2,8 @@
 #include "module_library/source/tools/house/inventory.h"
 #include "module_library/source/tools/house/inventory_poses.h"
 #include "module_library/source/tools/house/pose_change.h"
+#include "module_library/source/tools/house/house_map.h"
+#include "module_library/source/tools/house/projectile_signals.h"
 
 #include <algorithm>
 #include <array>
@@ -392,4 +394,78 @@ int main() {
     assert(inventory->deserialize(key_restored));
     lift.run(*inventory);
     assert(lift.take<std::uint8_t>(8)==1 && state(lift,4)[3]==2);
+
+    // The admitted actor's actual equipped pistol is the only source of a
+    // shot. A blocked output must leave its input and loaded state intact.
+    InventoryConfig weapons;
+    weapons.actors=2; weapons.width=10;
+    weapons.revisions={"first","second","wrong","matching","slug","primer","filler"};
+    weapons.output_items.assign(7,false); weapons.workpieces.assign(7,true);
+    weapons.fixed_bins.assign(7,false); weapons.portable.assign(7,true);
+    weapons.game_items={{0,{"pistol","mode-a",1}},{1,{"pistol","mode-b",1}},
+        {2,{"case","mode-b",0}},{3,{"case","mode-a",0}},{4,{"slug","mode-a",0}},
+        {5,{"primer","",0}},{6,{"filler","",0}}};
+    MemoryOutputArchive weapon_settings;
+    assert(inventory_format::save(weapons,weapon_settings));
+    inventory.reset(make_inventory());
+    MemoryInputArchive weapon_start(weapon_settings.bytes);
+    assert(inventory->deserialize(weapon_start));
+    Ports game;
+    game.available[1]=true;
+    game.send(0,InventoryOrder{1,0,1,0}); game.send(0,InventoryOrder{2,0,5,0});
+    game.send(0,InventoryOrder{3,1,1,1}); game.send(0,InventoryOrder{4,1,5,1});
+    game.run(*inventory);
+    for(int i=0;i<4;++i)assert(game.take<InventoryReceipt>(1).result==1);
+    const AdmittedFire first_fire{0,{1.,2.,3.},{1.,0.,0.}};
+    game.send(11,first_fire);
+    game.run(*inventory);
+    assert(game.inputs[11].size()==1 && game.outputs[12].empty());
+    game.available[12]=true;
+    game.run(*inventory);
+    const auto first_shot=game.take<ShotRequest>(12);
+    assert(first_shot.ticket==1 && first_shot.eye==first_fire.eye &&
+        first_shot.direction==first_fire.direction && std::string(first_shot.calibre.data())=="mode-a");
+    game.send(11,first_fire);
+    game.run(*inventory);
+    assert(game.outputs[12].empty()); // already spent
+    MemoryOutputArchive weapon_resume;
+    assert(inventory->serialize(weapon_resume));
+    inventory.reset(make_inventory());
+    MemoryInputArchive weapon_restored(weapon_resume.bytes);
+    assert(inventory->deserialize(weapon_restored));
+    game.send(11,first_fire);
+    game.send(11,AdmittedFire{1,{4.,5.,6.},{0.,1.,0.}});
+    game.run(*inventory);
+    assert(game.outputs[12].size()==1);
+    const auto second_shot=game.take<ShotRequest>(12);
+    assert(second_shot.ticket==2 && std::string(second_shot.calibre.data())=="mode-b");
+    // The physical station's actor-bound control consumes only that actor's
+    // compatible game tokens. Another actor's token or an incompatible mode
+    // cannot complete the abstract game transaction.
+    for (int item : {2,4,5,6}) game.send(0,InventoryOrder{10+item,0,1,item});
+    game.send(0,InventoryOrder{17,1,1,3});
+    game.send(13,std::uint64_t(0)); game.run(*inventory);
+    for(int i=0;i<5;++i)assert(game.take<InventoryReceipt>(1).result==1);
+    game.send(11,first_fire); game.run(*inventory);
+    assert(game.outputs[12].empty());
+    game.send(0,InventoryOrder{18,1,7,3});
+    game.send(0,InventoryOrder{19,0,1,3});
+    game.send(13,std::uint64_t(0)); game.run(*inventory);
+    for(int i=0;i<2;++i)assert(game.take<InventoryReceipt>(1).result==1);
+    game.send(11,first_fire); game.run(*inventory);
+    assert(game.take<ShotRequest>(12).ticket==3);
+    // Consumed tokens are no longer loose props or player inventory. A
+    // second cycle and an ordinary pickup of the consumed matching slot fail.
+    game.send(0,InventoryOrder{20,0,1,3});
+    game.send(13,std::uint64_t(0)); game.run(*inventory);
+    assert(game.take<InventoryReceipt>(1).result==0);
+    game.send(11,first_fire); game.run(*inventory);
+    assert(game.outputs[12].empty());
+    // Discarding and collecting a spent physical item never creates ammunition.
+    game.send(0,InventoryOrder{5,0,7,0});
+    game.send(0,InventoryOrder{6,1,1,0}); game.send(0,InventoryOrder{7,1,5,0});
+    game.send(11,AdmittedFire{1,{1.,2.,3.},{1.,0.,0.}});
+    game.run(*inventory);
+    for(int i=0;i<3;++i)assert(game.take<InventoryReceipt>(1).result==1);
+    assert(game.outputs[12].empty());
 }

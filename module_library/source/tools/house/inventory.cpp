@@ -1,5 +1,7 @@
 // The Living Map inventory. Machine code: compiled with STUDIO_MACHINE_ROW, so no shell header opens here.
 #include "inventory.h"
+#include "house_map.h"
+#include "projectile_signals.h"
 
 #include "row_settings.h"
 #include "tool_api.h"
@@ -9,17 +11,19 @@
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <span>
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace studio::machines {
 namespace {
 using Field = InventoryField;
 
-// The config's saved form: counts, then plain values (magic 'INVT', versions 2 through 4). Every count is bounded on reading.
+// The config's saved form: counts, then plain values (magic 'INVT', versions 2 through 5). Every count is bounded on reading.
 constexpr std::uint64_t max_entries = 1u << 20;
 using inventory_format::U64;
 bool get(house::Reader& r, std::size_t& v) { U64 x{}; if (!r(x).ok) return false; v = std::size_t(x); return true; }
@@ -66,6 +70,9 @@ bool get(house::Reader& r, InventoryMount& m) {
 bool get(house::Reader& r, InventoryPickupTarget& t) {
     return r(t.pose)(t.center)(t.normal)(t.radius).ok;
 }
+bool get(house::Reader& r, InventoryGameItem& item) {
+    return r(item.kind)(item.mode)(item.loaded).ok && valid_game_item(item);
+}
 template <class V> bool get(house::Reader& r, std::map<std::size_t,V>& m) {
     U64 n{};
     if (!r(n).ok || n > max_entries) return false;
@@ -92,7 +99,7 @@ public:
         house::Reader r{in};
         InventoryConfig c;
         std::uint32_t magic{}, version{};
-        if (!r(magic)(version).ok || magic != house::magic("INVT") || (version < 2 || version > 4) ||
+        if (!r(magic)(version).ok || magic != house::magic("INVT") || (version < 2 || version > 5) ||
             !get(r,c.width) || !get(r,c.actors) ||
             !get(r,c.release) || !get(r,c.rack_mounts) || !get(r,c.harness_plates) ||
             !get(r,c.bench_parent) || !get(r,c.cover_of_fastener) || !get(r,c.panel_cover) ||
@@ -108,6 +115,9 @@ public:
                              !get(r,c.unit_codes) || !get(r,c.pickup_profiles)))
             return false;
         if (version >= 4 && !get(r,c.lift_key)) return false;
+        if (version >= 5 && (!get(r,c.game_items) || !r(c.next_game_shot).ok || !c.next_game_shot)) return false;
+        for (const auto& [item,game] : c.game_items)
+            if (item >= c.revisions.size() || item >= c.portable.size() || !c.portable[item]) return false;
         if (c.lift_key && (*c.lift_key >= c.revisions.size() || c.pickup_actor >= c.actors ||
                            *c.lift_key >= c.portable.size() || !c.portable[*c.lift_key])) return false;
         if ((!c.unit_codes.empty() && c.unit_codes.size() != c.revisions.size()) ||
@@ -134,7 +144,7 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 11; }
+    int32_t row_port_count() const override { return 14; }
     ToolRowPort row_port(int32_t pin) const override {
         switch (pin) {
         case 0: return {ToolPortKind::Argument,0.f,.2f,"inventory_order",sizeof(InventoryOrder)};
@@ -147,6 +157,9 @@ public:
         case 7: return {ToolPortKind::Return,1.f,.65f,"unclaimed use",sizeof(InventoryPickupRay)};
         case 9: return {ToolPortKind::Argument,0.f,.9f,"actor pickup",sizeof(ActorUseRay)};
         case 10: return {ToolPortKind::Return,1.f,.9f,"actor unclaimed use",sizeof(ActorUseRay)};
+        case 11: return {ToolPortKind::Argument,0.f,.95f,"admitted fire",sizeof(AdmittedFire)};
+        case 12: return {ToolPortKind::Return,1.f,.95f,"shot request",sizeof(ShotRequest)};
+        case 13: return {ToolPortKind::Argument,0.f,.95f,"reload",sizeof(std::uint64_t)};
         default: return {ToolPortKind::Return,1.f,.35f,"lift key",sizeof(std::uint8_t)};
         }
     }
@@ -183,6 +196,15 @@ public:
             if(!ports.can_publish(ports.host,10,1)||!ports.publish(ports.host,10,&request,sizeof(request)))
                 actor_unclaimed_.push_back(request);
         }
+        // Authoritative single-shot custody: wait for the ordinary projectile
+        // FIFO to accept the shot before consuming the equipped unit's state.
+        for (AdmittedFire fire{}; ports.can_publish(ports.host,12,1) &&
+             ports.consume(ports.host,11,&fire,sizeof(fire),&size);) {
+            if (size != sizeof(fire)) { context.succeeded=false; return; }
+            if (!fire_game_item(fire,ports)) { context.succeeded=false; return; }
+        }
+        for (std::uint64_t actor{}; ports.consume(ports.host,13,&actor,sizeof(actor),&size);)
+            if (size==sizeof(actor)) reload_game_item(actor);
         if (state_dirty_ && ports.can_publish(ports.host,4,1)) state_dirty_ = !send(ports,4);
         if (poses_dirty_ && ports.can_publish(ports.host,5,1)) poses_dirty_ = !send(ports,5);
         // Derive authorization from final custody. Retain the latest value until the wire accepts it.
@@ -192,6 +214,62 @@ public:
             ports.publish(ports.host,8,&key_held,sizeof(key_held))) key_sent_ = key_held;
     }
 private:
+    auto equipped_pistol(std::uint64_t actor) {
+        if (actor>=c_.actors || !c_.width) return c_.game_items.end();
+        const auto selected=field(Field::selected)[actor];
+        if (selected<=0 || std::size_t(selected)>c_.width) return c_.game_items.end();
+        const auto equipped=field(Field::slots)[actor*c_.width+std::size_t(selected-1)];
+        if (equipped<=0 || std::size_t(equipped)>items()) return c_.game_items.end();
+        const auto index=std::size_t(equipped-1);
+        const auto item=c_.game_items.find(index);
+        if (item==c_.game_items.end() || item->second.kind!="pistol" ||
+            field(Field::held_by)[index]!=std::int64_t(actor+1)) return c_.game_items.end();
+        return item;
+    }
+    bool fire_game_item(const AdmittedFire& fire,const ToolRowPortAccess& ports) {
+        const auto item=equipped_pistol(fire.actor);
+        if (item==c_.game_items.end() || !item->second.loaded || !c_.next_game_shot ||
+            c_.next_game_shot==std::numeric_limits<std::uint64_t>::max()) return true;
+        const auto finite=[](const auto& v) { return std::ranges::all_of(v,[](double x){return std::isfinite(x);}); };
+        const auto norm=std::hypot(fire.direction[0],fire.direction[1],fire.direction[2]);
+        if (!finite(fire.eye) || !finite(fire.direction) || std::abs(norm*norm-1.)>1e-5) return true;
+        ShotRequest request{c_.next_game_shot,fire.eye,fire.direction,{}};
+        std::copy(item->second.mode.begin(),item->second.mode.end(),request.calibre.begin());
+        if (!ports.publish(ports.host,12,&request,sizeof(request))) return false;
+        item->second.loaded=0;
+        ++c_.next_game_shot;
+        mark_changed();
+        return true;
+    }
+
+    void reload_game_item(std::uint64_t actor) {
+        const auto pistol=equipped_pistol(actor);
+        if (pistol==c_.game_items.end() || pistol->second.loaded) return;
+        // These are the finite, authored fictional game tokens physically
+        // held by the actor, not an amount supplied by a client or a recipe.
+        auto owners=field(Field::held_by);
+        const std::array<std::string_view,4> kinds{"case","slug","primer","filler"};
+        std::array<std::size_t,4> stock{};
+        for (std::size_t k=0;k<kinds.size();++k) {
+            const auto token=std::ranges::find_if(c_.game_items,[&](const auto& candidate) {
+                return candidate.second.kind==kinds[k] && owners[candidate.first]==std::int64_t(actor+1) &&
+                    (candidate.second.mode.empty() || candidate.second.mode==pistol->second.mode);
+            });
+            if (token==c_.game_items.end()) return;
+            stock[k]=token->first;
+        }
+        auto slots=field(Field::slots).subspan(actor*c_.width,c_.width);
+        for (const auto token:stock) {
+            // -2 is consumed stock. The existing hidden-owner pose rule
+            // hides it, and the ordinary pickup/drop/storage rules cannot
+            // return consumed material to any player's custody.
+            owners[token]=-2;
+            for (auto& slot:slots) if (slot==std::int64_t(token+1)) slot=0;
+        }
+        pistol->second.loaded=1;
+        mark_changed();
+    }
+
     void reset() {
         const auto items = c_.revisions.size();
         for (int f = 0; f < int(Field::count); ++f) fields_[f].assign(size_of(c_,Field(f),items),0);
