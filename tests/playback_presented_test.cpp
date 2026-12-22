@@ -135,9 +135,10 @@ int main() {
     p.send(4,PlaybackEvent{PlaybackEvent::trigger,0,ordered,click.calibre});
     p.run(*row);assert(p.outputs[5].empty()&&p.outputs[3].empty()&&p.inputs[4].size()==2);
     p.available[5]=true;p.run(*row);
-    const auto move_event=p.take<MapPlaybackEvent>(5),ordered_use=p.take<MapPlaybackEvent>(5);
+    const auto move_event=p.take<MapPlaybackEvent>(5),ordered_use=p.take<MapPlaybackEvent>(5),ordered_fire=p.take<MapPlaybackEvent>(5);
     assert(move_event.kind==MapPlaybackEvent::present&&ordered_use.kind==MapPlaybackEvent::use&&ordered_use.frame.eye==Vec({1.,1.65,1.}));
-    assert(p.take<ShotRequest>(3).ticket==5);
+    assert(ordered_fire.kind==MapPlaybackEvent::trigger&&ordered_fire.frame.identity==ordered.identity&&
+           ordered_fire.frame.eye==Vec({1.,1.65,1.})&&p.outputs[3].empty()); // inventory owns the actual shot
     std::filesystem::remove(take/"camera.frames");
     std::filesystem::remove(take/"panorama.pose");
     std::filesystem::remove(take); std::filesystem::remove(root);

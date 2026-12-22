@@ -435,7 +435,7 @@ void local_map_occupant() {
     const int use_pin=map_console::pins+10,admit_pin=map_console::pins+11;
     const MapUseCandidate request{web.identity,0,web.feet,{1.,WalkActor::eye_height,2.},{1.,0.,0.}};
     pins.send(use_pin,MapPlaybackEvent{MapPlaybackEvent::use,request});pins.run(*map,&object);
-    assert(pins.inputs[use_pin].size()==1); // the admission wire is pressured
+    assert(pins.outputs[admit_pin].empty()); // the admission wire is pressured
     pins.available[admit_pin]=true;pins.run(*map,&object);
     assert(pins.take<AdmittedUse>(admit_pin).actor==1);
     auto other=request;other.identity=second.identity;other.feet=second.feet;other.eye={3.,WalkActor::eye_height,4.};
@@ -451,9 +451,25 @@ void local_map_occupant() {
     pins.run(*map,&object);
     const auto ordered_use=pins.take<AdmittedUse>(admit_pin);
     assert(ordered_use.actor==1&&ordered_use.eye==intermediate.eye&&state.feet[3]==request.feet[0]);
+    const int fire_pin=map_console::pins+12;
+    pins.send(use_pin,MapPlaybackEvent{MapPlaybackEvent::trigger,request});
+    pins.send(use_pin,MapPlaybackEvent{MapPlaybackEvent::present,intermediate});
+    pins.run(*map,&object);
+    assert(pins.outputs[fire_pin].empty()&&state.feet[3]==request.feet[0]);
+    pins.available[fire_pin]=true;pins.run(*map,&object);
+    const auto fire=pins.take<AdmittedFire>(fire_pin);
+    assert(fire.actor==1&&fire.eye==request.eye&&state.feet[3]==intermediate.feet[0]);
+    pins.send(use_pin,MapPlaybackEvent{MapPlaybackEvent::present,request});pins.run(*map,&object);
+    while(!pins.outputs[network_pin].empty())nodus_tensor_destroy(pins.take<std::uint64_t>(network_pin));
+    while(!pins.outputs[avatar_pin].empty()) {
+        projection.send(2,pins.take<std::uint64_t>(avatar_pin));projection.run(*projector);
+        while(!projection.outputs[3].empty())projection.take<WalkEdit>(3);
+    }
     state.i64["occupant_flags"][1]=map_console::frozen;
     pins.send(use_pin,MapPlaybackEvent{MapPlaybackEvent::use,request});pins.run(*map,&object);
     assert(pins.outputs[admit_pin].empty());
+    pins.send(use_pin,MapPlaybackEvent{MapPlaybackEvent::trigger,request});pins.run(*map,&object);
+    assert(pins.outputs[fire_pin].empty());
     state.i64["occupant_flags"][1]=map_console::banned;
     pins.send(use_pin,MapPlaybackEvent{MapPlaybackEvent::use,request});pins.run(*map,&object);
     assert(pins.outputs[admit_pin].empty());
