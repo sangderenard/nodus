@@ -14,6 +14,10 @@
 #include <deque>
 #include <exception>
 #include <vector>
+#include <chrono>
+#if defined(_WIN32)
+#pragma comment(lib,"ws2_32.lib")
+#endif
 
 namespace nodus::net {
 namespace {
@@ -37,17 +41,29 @@ struct TcpByteStreamTool::Impl {
         std::uint64_t dropped=0;
     };
     explicit Impl(const TcpByteStreamConfig& config)
-        :listener(config.port),maximum(config.maximum_frame_bytes),
-         capacity(config.pending_frames),max_readers(config.broadcast_readers){}
+        :maximum(config.maximum_frame_bytes),capacity(config.pending_frames),max_readers(config.broadcast_readers),
+         dial_port(config.dial?config.port:0),reconnectable(config.reconnectable),
+         disconnect_bytes(config.zero_on_disconnect?config.receive_bytes:0) {
+        if(config.dial)contracts::ensure_sockets();
+        else listener=std::make_unique<contracts::ContractListener>(config.port);
+    }
     ~Impl(){
         if(peer!=INVALID_SOCKET)contracts::WireSocket::close_socket(peer);
+        if(dialing!=INVALID_SOCKET)contracts::WireSocket::close_socket(dialing);
         for(auto& reader:readers)contracts::WireSocket::close_socket(reader.socket);
     }
-    contracts::ContractListener listener;
+    std::unique_ptr<contracts::ContractListener> listener;
     SOCKET peer=INVALID_SOCKET;
+    SOCKET dialing=INVALID_SOCKET;
+    std::uint16_t dial_port=0;
+    bool reconnectable=false,dial_connected=false;
+    std::int32_t disconnect_bytes=0;
+    std::size_t greeting_sent=0;
+    std::chrono::steady_clock::time_point dial_after{};
     std::size_t maximum=0,capacity=0;
     std::size_t max_readers=0;
     std::vector<Reader> readers;
+    std::shared_ptr<const std::vector<std::uint8_t>> latest_broadcast;
     std::deque<Outbound> outbound;
     std::deque<std::vector<std::uint8_t>> inbound;
     std::array<std::uint8_t,8> length_bytes{};
@@ -58,18 +74,65 @@ struct TcpByteStreamTool::Impl {
     void close_peer(){
         if(peer!=INVALID_SOCKET)contracts::WireSocket::close_socket(peer);
         peer=INVALID_SOCKET;
-        if(!outbound.empty()||length_read||body_read)uncertain=true;
+        if(disconnect_bytes>0)inbound.emplace_back(std::size_t(disconnect_bytes),0);
+        if(!reconnectable && (!outbound.empty()||length_read||body_read))uncertain=true;
         outbound.clear();body.clear();length_read=body_read=0;
+    }
+    void close_dial() {
+        if(dialing!=INVALID_SOCKET)contracts::WireSocket::close_socket(dialing);
+        dialing=INVALID_SOCKET;dial_connected=false;greeting_sent=0;
+        dial_after=std::chrono::steady_clock::now()+std::chrono::milliseconds(100);
+    }
+    void poll_dial() {
+        if(peer!=INVALID_SOCKET||uncertain)return;
+        if(dialing==INVALID_SOCKET) {
+            if(std::chrono::steady_clock::now()<dial_after)return;
+            dialing=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);
+            if(dialing==INVALID_SOCKET||!contracts::WireSocket::set_nonblocking(dialing)){close_dial();return;}
+            sockaddr_in address{};address.sin_family=AF_INET;address.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+            address.sin_port=htons(dial_port);
+            dial_connected=connect(dialing,reinterpret_cast<sockaddr*>(&address),sizeof(address))==0;
+            if(!dial_connected) {
+#ifdef _WIN32
+                if(WSAGetLastError()!=WSAEWOULDBLOCK){close_dial();return;}
+#else
+                if(errno!=EINPROGRESS && errno!=EWOULDBLOCK){close_dial();return;}
+#endif
+            }
+        }
+        if(!dial_connected) {
+            fd_set write,failed;FD_ZERO(&write);FD_ZERO(&failed);FD_SET(dialing,&write);FD_SET(dialing,&failed);
+            timeval timeout{};
+            const auto ready=select(int(dialing)+1,nullptr,&write,&failed,&timeout);
+            if(ready<0 || FD_ISSET(dialing,&failed)){close_dial();return;}
+            if(!ready || !FD_ISSET(dialing,&write))return;
+            int error{};
+#ifdef _WIN32
+            int size=sizeof(error);
+#else
+            socklen_t size=sizeof(error);
+#endif
+            if(getsockopt(dialing,SOL_SOCKET,SO_ERROR,reinterpret_cast<char*>(&error),&size)!=0 || error){close_dial();return;}
+            dial_connected=true;
+        }
+        contracts::WireMessage hello{};hello.kind=contracts::WireKind::Hello;
+        hello.result.loan.work.id=1;hello.result.loan.work.engine=1;hello.result.loan.work.revision=2;
+        const auto greeting=contracts::WireSocket::encode(hello);
+        const auto n=::send(dialing,reinterpret_cast<const char*>(greeting.data()+greeting_sent),int(greeting.size()-greeting_sent),0);
+        if(n<0){if(!contracts::WireSocket::would_block())close_dial();return;}
+        if(n==0){close_dial();return;}
+        greeting_sent+=std::size_t(n);
+        if(greeting_sent==greeting.size()) {peer=dialing;dialing=INVALID_SOCKET;dial_connected=false;greeting_sent=0;}
     }
     void poll(){
         if(max_readers){
-            listener.poll([this](SOCKET accepted,std::uint64_t,std::uint64_t){
+            listener->poll([this](SOCKET accepted,std::uint64_t,std::uint64_t){
                 if(readers.size()>=max_readers)contracts::WireSocket::close_socket(accepted);
-                else readers.push_back(Reader{accepted});
+                else readers.push_back(Reader{accepted,latest_broadcast});
             });
             for(std::size_t i=0;i<readers.size();){
                 auto& reader=readers[i];bool lost=false;
-                for(int step=0;step<1;step++){
+                for(int step=0;step<8;step++){
                     if(!reader.current){
                         reader.current=std::move(reader.latest);reader.sent=0;
                         if(!reader.current)break;
@@ -91,7 +154,8 @@ struct TcpByteStreamTool::Impl {
             }
             return;
         }
-        listener.poll([this](SOCKET accepted,std::uint64_t,std::uint64_t){
+        if(dial_port)poll_dial();
+        else listener->poll([this](SOCKET accepted,std::uint64_t,std::uint64_t){
             if(peer!=INVALID_SOCKET||uncertain)
                 contracts::WireSocket::close_socket(accepted);
             else peer=accepted;
@@ -136,6 +200,7 @@ struct TcpByteStreamTool::Impl {
         }
     }
     void broadcast(std::shared_ptr<const std::vector<std::uint8_t>> frame){
+        latest_broadcast=frame;
         for(auto& reader:readers){
             if(!reader.current)reader.current=frame;
             else {if(reader.latest)reader.dropped++;reader.latest=frame;}
@@ -151,7 +216,7 @@ void TcpByteStreamTool::configure(TcpByteStreamConfig config){
 }
 // Saved state: the row's settings (magic "TCB1", version 1, id, port, frame limit, pending frames, broadcast readers).
 namespace {
-constexpr std::uint32_t kTcpSettingsMagic=0x31424354,kTcpSettingsVersion=2;
+constexpr std::uint32_t kTcpSettingsMagic=0x31424354,kTcpSettingsVersion=3;
 }
 bool TcpByteStreamTool::serialize(OutputArchive& out) const { return config_.serialize(out); }
 ToolRowPort TcpByteStreamTool::row_port(int32_t pin) const {
@@ -160,7 +225,7 @@ ToolRowPort TcpByteStreamTool::row_port(int32_t pin) const {
 }
 bool TcpByteStreamTool::deserialize(InputArchive& in){
     std::uint32_t head[3]={};
-    if(!in.read(head,sizeof(head))||head[0]!=kTcpSettingsMagic||(head[1]!=1&&head[1]!=kTcpSettingsVersion)||head[2]>4096)return false;
+    if(!in.read(head,sizeof(head))||head[0]!=kTcpSettingsMagic||head[1]<1||head[1]>kTcpSettingsVersion||head[2]>4096)return false;
     TcpByteStreamConfig read;read.id.resize(head[2]);
     std::uint64_t values[4]={};
     if(!in.read(read.id.data(),read.id.size())||!in.read(values,sizeof(values))||values[0]>0xFFFF)return false;
@@ -173,6 +238,14 @@ bool TcpByteStreamTool::deserialize(InputArchive& in){
             (pins[1]>0 && std::uint64_t(pins[1])>read.maximum_frame_bytes) ||
             (read.broadcast_readers && pins[1])) return false;
         read.send_bytes=pins[0];read.receive_bytes=pins[1];
+    }
+    if(head[1]>=3) {
+        std::uint8_t transport[3]{};
+        if(!in.read(transport,sizeof(transport)) || transport[0]>1 || transport[1]>1 || transport[2]>1 ||
+            (transport[0] && (!read.port || read.broadcast_readers)) ||
+            (transport[2] && (read.receive_bytes<=0 || !transport[1])))return false;
+        read.dial=transport[0];read.reconnectable=transport[1];
+        read.zero_on_disconnect=transport[2];
     }
     configure(std::move(read));
     return true;
@@ -192,7 +265,7 @@ void TcpByteStreamTool::initialize(const ToolInitContext& ctx){
 void TcpByteStreamTool::shutdown(){impl_.reset();}
 void TcpByteStreamTool::tick(double,HostAPI&){if(impl_)impl_->poll();}
 std::uint16_t TcpByteStreamTool::listen_port() const noexcept{
-    return impl_?impl_->listener.port():0;
+    return impl_&&impl_->listener?impl_->listener->port():0;
 }
 bool TcpByteStreamTool::uncertain_delivery() const noexcept{
     return impl_&&impl_->uncertain;

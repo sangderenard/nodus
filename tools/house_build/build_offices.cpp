@@ -34,6 +34,7 @@
 #include "house/freight_lift.h"
 #include "stack_fan_settings.h"
 #include "tcp_byte_stream_tool.h"
+#include "frame_tensor_packet_tool.h"
 
 #include <algorithm>
 #include <array>
@@ -1114,7 +1115,8 @@ void lay_player_controls(HouseBuild& h) {
         h.table_class(canvas, sdl, classed(dishes.empty()?"AntennaReceiver":"AvDishReceiver"));
         h.power_board(canvas, sdl, always_on(), {});
         const int sdl_row = h.row(canvas, sdl, "sdl_input");
-        port_in(canvas, nodus_shell_input, sdl, contact(sdl_row, 0), fifo(int(sizeof(NodusShellInput)), 2));
+        if(!h.has("map_native_head_peer"))
+            port_in(canvas, nodus_shell_input, sdl, contact(sdl_row, 0), fifo(int(sizeof(NodusShellInput)), 2));
         if (!nodus_headless_set_port_empty(canvas, sdl, contact(sdl_row, 0), nodus::kPortEmptyWait))
             throw std::runtime_error("Cannot set the SDL receiver's input contract");
         if (!nodus_headless_set_module_exec_mode(canvas, sdl, 3)) throw std::runtime_error("Cannot run the SDL Input table Free");
@@ -1139,8 +1141,9 @@ void lay_player_controls(HouseBuild& h) {
         h.power_board(canvas, table, always_on(), {});
         const int row = h.row(canvas, table, "sdl_transmitter",
                               saved(studio::machines::SdlTransmitterSettings{std::uint32_t(sizeof(NodusShellFrame))}));
-        port_out(canvas, nodus_shell_display, table, contact(row, 1),
-                 NodusHeadlessFifoConfig{8, 2, 0, nodus_headless_abstract_tensor_type_id(), 2, 16, 0});   // 8-byte pixel-tensor handles
+        if(!h.has("map_native_head_peer"))
+            port_out(canvas, nodus_shell_display, table, contact(row, 1),
+                     NodusHeadlessFifoConfig{8, 2, 0, nodus_headless_abstract_tensor_type_id(), 2, 16, 0});
         // The house's video matrix's window output (its first sink) to the transmitter's video input: a DVI cable.
         for (auto& line : h.lines_of("map_video_matrix")) {
             const auto mixer = word(line, "video matrix board");
@@ -1156,10 +1159,74 @@ void lay_player_controls(HouseBuild& h) {
     refresh(walker);
 }
 
+// Local native device peers retain the same system port records. Video and audio use the
+// existing tensor packet codec so neither a tensor handle nor a process address crosses the wire.
+constexpr std::uint16_t head_input_port=18810,head_display_info_port=18811,head_display_port=18812,
+                        head_pointer_port=18813,head_audio_port=18814;
+constexpr std::uint64_t head_packet_limit=64u*1024u*1024u;
+
+struct HeadRow {int table, row;};
+HeadRow head_stream(HouseBuild& h,NodusHeadlessGraph* canvas,const std::string& name,std::uint16_t port,
+                    int bytes,bool outgoing,bool dial,bool broadcast=false,bool release=false) {
+    nodus::net::TcpByteStreamConfig config;
+    config.id="tcp_byte_stream";config.port=port;config.dial=dial;config.reconnectable=true;
+    config.maximum_frame_bytes=bytes<0?head_packet_limit:std::uint64_t(bytes);
+    config.pending_frames=2;config.broadcast_readers=broadcast?4:0;
+    config.zero_on_disconnect=release;
+    if(outgoing)config.send_bytes=bytes;else config.receive_bytes=bytes;
+    const int table=h.table(canvas,name);
+    h.table_class(canvas,table,classed("DevicePeerStream"));
+    h.power_board(canvas,table,always_on(),{});
+    const int row=h.row(canvas,table,"tcp_byte_stream",saved(config));
+    if(!nodus_headless_set_module_empty_input(canvas,table,1))throw std::runtime_error("Cannot clock "+name);
+    return {table,row};
+}
+
+HeadRow head_codec(HouseBuild& h,NodusHeadlessGraph* canvas,const std::string& name,bool decode,bool video) {
+    using Codec=nodus::gpu::FrameTensorPacketTool;
+    const int table=h.table(canvas,name);
+    h.table_class(canvas,table,classed("DevicePeerPacket"));
+    h.power_board(canvas,table,always_on(),{});
+    const int row=h.row(canvas,table,"frame_tensor_packet",saved(Codec(video?2:0,0,head_packet_limit,
+                                                                 decode?Codec::Mode::decode:Codec::Mode::encode)));
+    return {table,row};
+}
+
+void lay_head_transport(HouseBuild& h,NodusHeadlessGraph* canvas) {
+    auto dishes=h.lines_of("map_av_dish");
+    auto masts=h.lines_of("map_antenna_driver");
+    if(dishes.empty() && masts.empty())throw std::runtime_error("Native device peer needs an A/V antenna");
+    const auto av=word(dishes.empty()?masts.front():dishes.front(),"A/V antenna");
+    head_stream(h,canvas,"Native head input",head_input_port,sizeof(NodusShellInput),false,false,false,true);
+    h.cable("@Native head input.tcp_byte_stream:receive > @"+av+"/receiver.sdl_input:shell input",
+            cable_text(sizeof(NodusShellInput),2));
+    head_stream(h,canvas,"Native head display info",head_display_info_port,sizeof(NodusShellDisplayInfo),false,false,false,true);
+    auto cameras=h.lines_of("map_view_rack");
+    if(cameras.empty())throw std::runtime_error("Native device peer needs a camera");
+    h.cable("@Native head display info.tcp_byte_stream:receive > @"+word(cameras.front(),"camera")+".rack_camera:10",
+            cable_text(sizeof(NodusShellDisplayInfo),2));
+    head_stream(h,canvas,"Native head pointer",head_pointer_port,sizeof(NodusShellPointer),true,false,true);
+    const char* tensor="bytes 8 slots 2 type abstract-tensor";
+    head_codec(h,canvas,"Native head display packet",false,true);
+    head_stream(h,canvas,"Native head display",head_display_port,-1,true,false,true);
+    h.cable("@"+av+"/transmitter.sdl_transmitter:sdl video > @Native head display packet.frame_tensor_packet:tensor in",tensor);
+    h.cable("@Native head display packet.frame_tensor_packet:tensor out > @Native head display.tcp_byte_stream:send",tensor);
+    NodusHeadlessGraph* audio_canvas=nullptr;
+    if(nodus_headless_find_place(h.top,"@Game audio out board",&audio_canvas)>=0) {
+        head_codec(h,canvas,"Native head audio packet",false,false);
+        head_stream(h,canvas,"Native head audio",head_audio_port,-1,true,false,true);
+        h.cable("@Game audio out board.game_audio_out:shell audio > @Native head audio packet.frame_tensor_packet:tensor in",tensor);
+        h.cable("@Native head audio packet.frame_tensor_packet:tensor out > @Native head audio.tcp_byte_stream:send",tensor);
+    }
+}
+
 void lay_data_dish(HouseBuild& h) {
     using namespace studio::machines;
     auto dishes=h.lines_of("map_data_dish");
-    if (dishes.empty()) return;
+    if (dishes.empty()) {
+        if(h.has("map_native_head_peer"))throw std::runtime_error("Native device peer needs a data dish");
+        return;
+    }
     if (dishes.size()!=1) throw std::runtime_error("Expected one data dish");
     const auto name=word(dishes.front(),"Data dish board");
     const auto machine=machine_of(h,h.house,owner_of(name));
@@ -1253,10 +1320,44 @@ void lay_data_dish(HouseBuild& h) {
     }
     manifest<<"]}\n";
     if(!manifest)throw std::runtime_error("Cannot save native data dish port directory");
+    if(h.has("map_native_head_peer"))lay_head_transport(h,canvas);
     refresh(machine);
 }
 
 }  // namespace
+
+void build_device_peer(HouseBuild& house,const std::filesystem::path& file) {
+    HouseBuild peer;
+    peer.library=house.library;peer.package=house.package;peer.home=file.parent_path();
+    peer.top=peer.house=nodus_headless_create();
+    if(!peer.top)throw std::runtime_error("Cannot create the device peer canvas");
+    try {
+        auto* canvas=peer.top;
+        const auto input=head_stream(peer,canvas,"Device input",head_input_port,sizeof(NodusShellInput),true,true);
+        port_in(canvas,nodus_shell_input,input.table,contact(input.row,0),fifo(sizeof(NodusShellInput),2));
+        const auto info=head_stream(peer,canvas,"Device display info",head_display_info_port,sizeof(NodusShellDisplayInfo),true,true);
+        port_in(canvas,nodus_shell_display_info,info.table,contact(info.row,0),fifo(sizeof(NodusShellDisplayInfo),2));
+        const auto pointer=head_stream(peer,canvas,"Device pointer",head_pointer_port,sizeof(NodusShellPointer),false,true);
+        port_out(canvas,nodus_shell_pointer,pointer.table,contact(pointer.row,1),fifo(sizeof(NodusShellPointer),2));
+        const NodusHeadlessFifoConfig tensors{8,2,0,nodus_headless_abstract_tensor_type_id(),2,16,0};
+        const auto pictures=head_stream(peer,canvas,"Device display",head_display_port,-1,false,true);
+        const auto decode=head_codec(peer,canvas,"Device display packet",true,true);
+        edge(canvas,pictures.table,contact(pictures.row,1),decode.table,contact(decode.row,0),tensors,"display packet");
+        port_out(canvas,nodus_shell_display,decode.table,contact(decode.row,1),tensors);
+        NodusHeadlessGraph* audio_canvas=nullptr;
+        if(nodus_headless_find_place(house.top,"@Game audio out board",&audio_canvas)>=0) {
+            const auto sounds=head_stream(peer,canvas,"Device audio",head_audio_port,-1,false,true);
+            const auto unpack=head_codec(peer,canvas,"Device audio packet",true,false);
+            edge(canvas,sounds.table,contact(sounds.row,1),unpack.table,contact(unpack.row,0),tensors,"audio packet");
+            port_out(canvas,nodus_shell_audio,unpack.table,contact(unpack.row,1),tensors);
+        }
+        if(!nodus_headless_save_file(canvas,file.string().c_str()))throw std::runtime_error("Cannot save the device peer canvas");
+        nodus_headless_destroy(peer.top);
+    } catch(...) {
+        nodus_headless_destroy(peer.top);
+        throw;
+    }
+}
 
 void restore_raster_job_rows(HouseBuild& h);
 

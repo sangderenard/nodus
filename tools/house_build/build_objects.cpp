@@ -1082,8 +1082,11 @@ void lay_control_desk(HouseBuild& h) {
         if (!desk.faces.empty()) {
             h.cable(from_walker+" > @Control desk.control_desk:aimed controls",ray_contract);
             h.cable("@"+walker+".walk_collide:control aim > @Control desk.control_desk:control aim",ray_contract);
-            port_out(h.house,nodus_shell_pointer,table,row,desk.boards+4+int(native_targets.size()),
-                     packets(sizeof(NodusShellPointer),2));
+            if(h.has("map_native_head_peer"))
+                h.cable("@Control desk.control_desk:display pointer > @Native head pointer.tcp_byte_stream:send",
+                        "bytes "+std::to_string(sizeof(NodusShellPointer))+" slots 2 empty skip");
+            else port_out(h.house,nodus_shell_pointer,table,row,desk.boards+4+int(native_targets.size()),
+                          packets(sizeof(NodusShellPointer),2));
             if (!inventory.empty())
                 h.cable("@Control desk.control_desk:pickup ray > "+to_inventory,ray_contract);
             else h.cable("@Control desk.control_desk:pickup ray > "+to_walker,ray_contract);

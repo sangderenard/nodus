@@ -24,6 +24,7 @@
 
 #include "native_console.h"
 #include "nodus_headless_abi.h"
+#include "nodus_shell_contract.h"
 
 #include <atomic>
 #include <chrono>
@@ -290,6 +291,7 @@ public:
                 links_.push_back({l, bound});
             }
             if (!nodus_headless_load_file(g_, o_.canvas.c_str())) throw std::runtime_error("native load failed: " + o_.canvas);
+            clock_port_=nodus::shell::find_port(g_,nodus_shell_clock);
             check_edges();
             try {
                 for (const auto& c : o_.compile_hosts) {
@@ -337,8 +339,15 @@ public:
         const auto period = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(1.0 / o_.rate));
         const double dt = 1.0 / o_.rate;
         auto next = std::chrono::steady_clock::now();
+        const auto start=next;
         auto save_after = next;
         while (!stop_requested().load() && (o_.ticks < 0 || ticks_ < o_.ticks)) {
+            if(clock_port_) {
+                NodusShellClock clock{};
+                clock.unix_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+                clock.monotonic_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count();
+                nodus_headless_canvas_port_publish(clock_port_,nodus_shell_clock,&clock,sizeof(clock));
+            }
             if (!nodus_headless_step(g_, dt)) { std::fprintf(stderr, "nodus: native graph step failed\n"); failed_ = true; break; }
             ++ticks_;
             if (console_) console_->service();   // the console's views and ACTIONs, between steps
@@ -439,6 +448,7 @@ private:
     std::unique_ptr<nodus::console::Server> console_;
     uint16_t console_port_ = 0;
     NodusHeadlessGraph* g_ = nullptr;
+    NodusHeadlessGraph* clock_port_=nullptr;
     FILE* out_ = nullptr;
     long long ticks_ = 0;
     bool failed_ = false;

@@ -400,8 +400,8 @@ void HouseBuild::cable(const std::string& pair, const std::string& contract) {
 
 int main(int argc, char** argv) {
     using namespace house_build;
-    if (argc != 5) {
-        std::fprintf(stderr, "usage: nodus_house_build <scene file> <package folder> <module library root> <out canvas>\n");
+    if (argc != 5 && !(argc == 6 && std::string_view(argv[5])=="--network-head")) {
+        std::fprintf(stderr, "usage: nodus_house_build <scene file> <package folder> <module library root> <out canvas> [--network-head]\n");
         return 2;
     }
     try {
@@ -422,6 +422,10 @@ int main(int argc, char** argv) {
             h.lines.emplace(key, rest);
             h.ordered.emplace_back(key, rest);
         }
+        if(argc==6)h.lines.emplace("map_native_head_peer", "");
+        const bool network_head=h.has("map_native_head_peer");
+        auto peer_file=std::filesystem::path(argv[4]);
+        peer_file.replace_extension(".head.canvas");
         // The system calls the house's rows name are the host's exec rows (NODUS_EXEC_ROWS); the builder declares
         // them the way the game shell does, so the rows that name them can be laid. The still save's program is the
         // nodus_still_save beside this builder; the shell declares its own copy when it loads the canvas.
@@ -470,6 +474,7 @@ int main(int argc, char** argv) {
                 key ^= 0xff; key *= 1099511628211ull;
             };
             mix(read_all(argv[1]));
+            if(network_head)mix("network-head");
             mix(read_all(h.packaged("blueprint-geometry-rooms.txt")));
             mix(read_all(sources / "house_build.h"));
             mix(read_all(sources / "house_build.cpp"));
@@ -493,7 +498,8 @@ int main(int argc, char** argv) {
         };
         // The saved house carries the key of everything it was laid from (<house>.key): the same key, nothing to lay.
         const fs::path house_key = fs::path(std::string(argv[4]) + ".key");
-        if (fs::is_regular_file(argv[4]) && read_all(house_key) == keys[count - 1]) {
+        if (fs::is_regular_file(argv[4]) && read_all(house_key) == keys[count - 1] &&
+            (!network_head || fs::is_regular_file(peer_file))) {
             std::printf("house unchanged: %s\n", argv[4]);
             return 0;
         }
@@ -540,6 +546,7 @@ int main(int argc, char** argv) {
         }
         report_non_chips(h);
         if (!nodus_headless_save_file(h.top, argv[4])) throw std::runtime_error(std::string("Cannot save ") + argv[4]);
+        if(network_head)build_device_peer(h,peer_file);
         std::ofstream(house_key, std::ios::binary | std::ios::trunc) << keys[count - 1];
         nodus_headless_destroy(h.top);
         std::printf("house laid and saved: %s\n", argv[4]);

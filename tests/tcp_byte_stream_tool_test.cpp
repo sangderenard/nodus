@@ -136,6 +136,26 @@ int main(){
     assert((record_ports.take<std::array<std::uint8_t,4>>(1)==inbound));
     nodus::contracts::WireSocket::close_socket(peer);
     record.shutdown();
+    // Native peers dial the same loopback transport and use the same raw FIFO records.
+    record_config.send_bytes=0;record_config.reconnectable=true;record_config.zero_on_disconnect=true;
+    nodus::net::TcpByteStreamTool listener(record_config);
+    listener.initialize({});
+    auto peer_config=record_config;
+    peer_config.port=listener.listen_port();peer_config.dial=true;peer_config.zero_on_disconnect=false;
+    peer_config.send_bytes=4;peer_config.receive_bytes=0;
+    nodus::net::TcpByteStreamTool dialer(peer_config);
+    dialer.initialize({});
+    house_test::Ports listener_ports,dialer_ports;
+    listener_ports.available[1]=true;dialer_ports.send(0,inbound);
+    for(int i=0;i<1000&&listener_ports.outputs[1].empty();++i){dialer_ports.run(dialer);listener_ports.run(listener);}
+    assert((listener_ports.take<std::array<std::uint8_t,4>>(1)==inbound));
+    dialer.shutdown();
+    for(int i=0;i<1000&&listener_ports.outputs[1].empty();++i)listener_ports.run(listener);
+    assert((listener_ports.take<std::array<std::uint8_t,4>>(1)==std::array<std::uint8_t,4>{}));
+    dialer.initialize({});dialer_ports.send(0,inbound);
+    for(int i=0;i<1000&&listener_ports.outputs[1].empty();++i){dialer_ports.run(dialer);listener_ports.run(listener);}
+    assert((listener_ports.take<std::array<std::uint8_t,4>>(1)==inbound));
+    dialer.shutdown();listener.shutdown();
     nodus::net::TcpByteStreamConfig broadcast_config;
     broadcast_config.id="nodus.tcp.broadcast.proof";
     broadcast_config.maximum_frame_bytes=1024;

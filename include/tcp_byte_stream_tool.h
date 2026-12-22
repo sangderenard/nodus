@@ -24,11 +24,15 @@ struct TcpByteStreamConfig {
     // Optional native row ports: 0 absent, positive fixed record bytes,
     // -1 a U8 tensor handle. The original stack contract remains the default.
     std::int32_t send_bytes=0, receive_bytes=0;
+    // A device peer uses the same local stream as a dialer. Reconnectable
+    // streams retain admitted records but discard incomplete socket frames.
+    bool dial=false, reconnectable=false, zero_on_disconnect=false;
     bool serialize(OutputArchive& out) const {
-        const std::uint32_t head[3]={0x31424354,2,static_cast<std::uint32_t>(id.size())};
+        const std::uint32_t head[3]={0x31424354,3,static_cast<std::uint32_t>(id.size())};
         const std::uint64_t values[4]={port,maximum_frame_bytes,pending_frames,broadcast_readers};
         const std::int32_t pins[2]={send_bytes,receive_bytes};
-        return out.write(head,sizeof(head)) && out.write(id.data(),id.size()) && out.write(values,sizeof(values)) && out.write(pins,sizeof(pins));
+        const std::uint8_t transport[3]={std::uint8_t(dial),std::uint8_t(reconnectable),std::uint8_t(zero_on_disconnect)};
+        return out.write(head,sizeof(head)) && out.write(id.data(),id.size()) && out.write(values,sizeof(values)) && out.write(pins,sizeof(pins)) && out.write(transport,sizeof(transport));
     }
 };
 

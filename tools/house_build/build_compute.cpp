@@ -1926,9 +1926,11 @@ void lay_view(HouseBuild& h, const Rack& rack) {
         port_out(camera, camera_table, pin(first, 16), "rack_camera_replies", tensor_fifo(16));
         fault(camera, camera_table, pin(first, 19), "rack_fault_camera");
         // The window the camera serves: the shell's display info.
-        const int link = declare(camera, nodus_shell_display_info, true);
-        edge(camera, root_of(camera), link, camera_table, pin(first, 10),
-             bytes_fifo(sizeof(NodusShellDisplayInfo), 1, true));
+        if(!h.has("map_native_head_peer")) {
+            const int link = declare(camera, nodus_shell_display_info, true);
+            edge(camera, root_of(camera), link, camera_table, pin(first, 10),
+                 bytes_fifo(sizeof(NodusShellDisplayInfo), 1, true));
+        }
     }
     if (setup.camera.independent_bake) {
         const auto from="@"+camera_board+".rack_camera:phong_bake";
@@ -2178,7 +2180,8 @@ void lay_tones(HouseBuild& h, Kinds& kinds) {
     out_rows.work.push_back(row_of("game_audio_out", studio::machines::GameAudioOutSettings{static_cast<std::int32_t>(speakers.size())}));
     int out_first = 0;
     const int out_table = board(h, out, "Game audio out board", cls("GameAudioOut"), out_rows, &out_first);
-    port_out(out, out_table, pin(out_first, static_cast<int>(speakers.size())), nodus_shell_audio, tensor_fifo(4));
+    if(!h.has("map_native_head_peer"))
+        port_out(out, out_table, pin(out_first, static_cast<int>(speakers.size())), nodus_shell_audio, tensor_fifo(4));
     for (std::size_t i = 0; i < speakers.size(); ++i)
         h.cable("@" + speakers[i] + ".*:sound > @Game audio out board.*:speaker " + std::to_string(i),
                 "bytes 8 slots 4 type abstract-tensor");
