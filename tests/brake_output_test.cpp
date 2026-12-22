@@ -143,6 +143,18 @@ int main() {
     reload_row(*output); // counted job still waiting for the blank
     assert(fields.available==0.);
     out.available[1]=false;
+    auto incompatible=blank;
+    incompatible.serial--;
+    assert(cabinet_put(incompatible.lot,"other-heat"));
+    out.send(8,incompatible);
+    out.run(*output,&table);
+    assert(fields.available==0. && out.outputs[1].empty());
+    reload_row(*output); // incompatible physical stock survives saves but cannot authorize a fold
+    auto relabelled=incompatible;
+    assert(cabinet_put(relabelled.lot,law.lot));
+    out.send(8,relabelled); // the registered serial already has immutable custody and lot
+    out.run(*output,&table);
+    assert(fields.available==0. && out.outputs[1].empty());
     out.send(8,blank);
     out.run(*output,&table);
     assert(fields.available==1.);

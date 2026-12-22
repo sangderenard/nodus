@@ -169,7 +169,7 @@ public:
                 return;
             }
             for (SheetBlank blank{}; ports.consume(ports.host,8,&blank,sizeof(blank),&used);) {
-                if (used != sizeof(blank) || !blank.serial || !folded || field(blank.lot) != folded->lot) {
+                if (used != sizeof(blank) || !blank.serial || !unit_token(field(blank.lot)) || !folded) {
                     context.succeeded = false;
                     return;
                 }
@@ -179,11 +179,11 @@ public:
                     std::ranges::any_of(inflight_,[&](const auto& entry){return entry.second.parent==blank.serial;})) continue;
                 s_.blanks.push_back(blank);
             }
-            // sheet_cycle uses started < available. A completed/processed blank and every accepted blank still
-            // in this queue are the full cumulative stock for the live motion counters. A raw cutter count
-            // cannot authorize a start. If the motion counters were reset, do not add their old completed count.
+            // Keep all registered blanks under custody, including stock whose heat this brake cannot yet use.
+            // Only blanks from its configured, certified heat authorize motion. A raw cutter count cannot do so.
+            const auto usable=std::ranges::count_if(s_.blanks,[&](const auto& blank){return field(blank.lot)==folded->lot;});
             const auto processed=seen_[std::size_t(watch-s_.watches.begin())];
-            *available=std::min(*completed,processed)+double(s_.blanks.size());
+            *available=std::min(*completed,processed)+double(usable);
         }
         // Finished jobs the machine's own table counts: a counted lane rising.
         for (std::size_t w = 0; w < s_.watches.size(); ++w) {
@@ -195,10 +195,13 @@ public:
                 // A certificate reply or the final stroke can still be in flight at job completion.
                 if (bends_.size() < s_.bends_per_job) break;
                 if (s_.receives_blanks) {
-                    if (s_.blanks.empty()) break;
-                    const auto blank = s_.blanks.front();
+                    const auto* product=find(s_.watches[w].product);
+                    if (!product) break;
+                    const auto usable=std::ranges::find_if(s_.blanks,[&](const auto& blank){return field(blank.lot)==product->lot;});
+                    if (usable==s_.blanks.end()) break;
+                    const auto blank = *usable;
                     enqueue(s_.watches[w].product, {}, field(blank.lot), {}, 1, s_.watches[w].recipe,blank.serial);
-                    s_.blanks.erase(s_.blanks.begin());
+                    s_.blanks.erase(usable);
                 } else enqueue(s_.watches[w].product, {}, {}, {}, 1, s_.watches[w].recipe);
                 ++seen_[w];
             }
