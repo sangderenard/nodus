@@ -48,6 +48,49 @@ class TransportFixture:
 
 
 class RemoteTransportTest(unittest.TestCase):
+    def test_public_game_needs_no_token_but_hal_and_admin_do(self):
+        fixture=TransportFixture({"room":3,"exits":[]},decode_result(RESULT.pack(71,3,9,1,1,71,2,2,1,3,1)))
+        with tempfile.TemporaryDirectory() as folder:
+            server=ThreadingHTTPServer(("127.0.0.1",0),handler_for(fixture,Path(folder),"admin-token",True))
+            thread=threading.Thread(target=server.serve_forever,daemon=True)
+            thread.start()
+            connection=http.client.HTTPConnection("127.0.0.1",server.server_port)
+            try:
+                connection.request("GET","/")
+                reply=connection.getresponse()
+                self.assertEqual(reply.status,200)
+                self.assertIn(b'<body data-public-game="true">',reply.read())
+                connection.request("GET","/api/decisions")
+                reply=connection.getresponse()
+                self.assertEqual(reply.status,200)
+                self.assertEqual(json.loads(reply.read())["room"],3)
+                connection.request("POST","/api/decisions",body=json.dumps(dict(ticket=72,room=3,portal=9)))
+                reply=connection.getresponse()
+                self.assertEqual(reply.status,202)
+                reply.read()
+                self.assertEqual(fixture.requests,[(72,3,9)])
+                connection.request("POST","/api/presented",body=json.dumps(dict(
+                    identity="web-public",recording=71,frame=0,direction=[0.,0.,1.])))
+                reply=connection.getresponse()
+                self.assertEqual(reply.status,202)
+                reply.read()
+                for method,path in (("POST","/api/backbone"),("POST","/api/environment/clock"),
+                                    ("POST","/mcp/hal"),("GET","/api/hal/navigation/71")):
+                    connection.request(method,path,body="{}" if method=="POST" else None)
+                    reply=connection.getresponse()
+                    self.assertEqual(reply.status,401)
+                    reply.read()
+                connection.request("POST","/api/hal/navigation",body="{}",
+                                   headers={"Authorization":"Bearer admin-token"})
+                reply=connection.getresponse()
+                self.assertEqual(reply.status,404)  # authorized, native fixture has no HAL
+                reply.read()
+            finally:
+                connection.close()
+                server.shutdown()
+                server.server_close()
+                thread.join()
+
     def test_browser_volunteer_relays_only_native_grant_and_frame(self):
         import base64
         fixture=TransportFixture({"room":0,"name":"Fixture","exits":[]}, {})

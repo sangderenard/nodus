@@ -30,7 +30,7 @@
   [hidden] { display:none!important }
 </style>
 </head>
-<body>
+<body data-public-game="false">
 <header><h1>Marble Studio</h1><span id="room">Connecting</span></header>
 <canvas width="1280" height="720" id="view" aria-label="Recorded game transition"></canvas>
 <video id="transition" playsinline muted hidden aria-label="Recorded game transition"></video>
@@ -90,7 +90,8 @@
   let pendingPresentation=null, presenting=false, lastPresentation="";
   const pendingActions=[];
   let recordingsList=[];
-  let busy = false, page = null, token = sessionStorage.getItem("nodusRemoteToken") || "";
+  const publicGame=document.body.dataset.publicGame==="true";
+  let busy = false, page = null, token = publicGame ? "" : sessionStorage.getItem("nodusRemoteToken") || "";
   const sharedMap=document.querySelector("#shared-map"), mapView=document.querySelector("#map-view");
   const browserPreview=document.querySelector("#browser-preview"), browserPreviewButton=document.querySelector("#browser-preview-toggle");
   let browserPreviewMounted=false;
@@ -126,6 +127,7 @@
       break;
     }
     if (response.status === 401) {
+      if(publicGame)throw Error("This game request is unavailable");
       document.querySelector("#auth").hidden = false;
       throw Error("Enter the access token to connect");
     }
