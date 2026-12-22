@@ -10,6 +10,7 @@
 #include "phong_view_packet.h"
 #include "pose_change.h"
 #include "data_dish.h"
+#include "archive_gl_geometry_views.h"
 #include "house/light_board.h"
 #include "house/heavens_ephemeris.h"
 #include "house/heavens_atmosphere.h"
@@ -132,11 +133,13 @@ struct Gl {
 #define PR_DECLARE(R,N,A) R (*N) A = nullptr;
     PR_GL_FUNCTIONS(PR_DECLARE)
 #undef PR_DECLARE
+    void (*TexBufferRange)(GLenum,GLenum,GLuint,GLintptr,GLsizeiptr)=nullptr;
     bool load() {
         bool ok = true;
 #define PR_LOAD(R,N,A) N = reinterpret_cast<R(*)A>(proc("gl" #N)); ok = ok && N;
         PR_GL_FUNCTIONS(PR_LOAD)
 #undef PR_LOAD
+        TexBufferRange=reinterpret_cast<decltype(TexBufferRange)>(proc("glTexBufferRange"));
         return ok;
     }
 };
@@ -413,7 +416,7 @@ void read_surface(std::istream& row, ScreenSurface& s) {
     row >> s.width >> s.height;
     s.center = read_v3(row); s.right = read_v3(row); s.up = read_v3(row); s.normal = read_v3(row);
 }
-StudioScene parse_scene(const std::string& text, const std::string& folder) {
+StudioScene parse_scene(const std::string& text, const std::string& folder,bool load_pose_tracks=true) {
     StudioScene scene;
     std::istringstream file(text);
     std::string line;
@@ -542,13 +545,15 @@ StudioScene parse_scene(const std::string& text, const std::string& folder) {
                 throw std::runtime_error("Invalid curtain pose track");
             track.first = placement.first;
             track.capacity = placement.count;
-            std::ifstream input(std::filesystem::path(folder)/file,std::ios::binary | std::ios::ate);
-            const auto count = (std::size_t(track.close_frame)+1)*track.capacity*6;
-            if (!input || std::size_t(input.tellg()) != count*sizeof(float)) throw std::runtime_error("Incomplete curtain pose product");
-            track.frames.resize(count);
-            input.seekg(0);
-            input.read(reinterpret_cast<char*>(track.frames.data()),std::streamsize(count*sizeof(float)));
-            if (!input) throw std::runtime_error("Cannot read curtain pose product");
+            if(load_pose_tracks) {
+                std::ifstream input(std::filesystem::path(folder)/file,std::ios::binary | std::ios::ate);
+                const auto count = (std::size_t(track.close_frame)+1)*track.capacity*6;
+                if (!input || std::size_t(input.tellg()) != count*sizeof(float)) throw std::runtime_error("Incomplete curtain pose product");
+                track.frames.resize(count);
+                input.seekg(0);
+                input.read(reinterpret_cast<char*>(track.frames.data()),std::streamsize(count*sizeof(float)));
+                if (!input) throw std::runtime_error("Cannot read curtain pose product");
+            }
         }
     }
     if (!has_sun) throw std::runtime_error("The Studio property has no sun");
@@ -932,21 +937,29 @@ const PhongDiagnostics& diagnostics() {
 class Studio {
 public:
     Studio(Gl& gl, const std::string& vertex, const std::string& fragment, const StudioScene& scene,
-           const std::vector<std::uint8_t>& mesh, const std::map<std::string,std::vector<std::uint8_t>>& blobs,
-           const std::filesystem::path& folder)
+           std::span<const std::uint8_t> mesh, const std::map<std::string,std::vector<std::uint8_t>>& blobs,
+           const std::filesystem::path& folder,const ArchiveGlGeometryViews* external=nullptr)
         : gl_(gl), scene_(scene), msaa_(gl), folder_(folder) {
+        if(external)bound_geometry_=*external;
         phong_ = link_program(gl_,vertex.c_str(),fragment.c_str());
         shadow_ = link_program(gl_,vertex.c_str(),shadow_fragment);
-        if (mesh.size() < scene.vertices*6*sizeof(float))
+        if ((!external || !scene.has_bounds) && mesh.size() < scene.vertices*6*sizeof(float))
             throw std::runtime_error("The Studio mesh is shorter than the property's vertices");
         gl_.GenVertexArrays(1,&vao_);
         gl_.BindVertexArray(vao_);
-        gl_.GenBuffers(1,&mesh_buffer_);
-        gl_.BindBuffer(GL_ARRAY_BUFFER,mesh_buffer_);
-        gl_.BufferData(GL_ARRAY_BUFFER,GLsizeiptr(scene.vertices*6*sizeof(float)),mesh.data(),GL_DYNAMIC_DRAW);
+        if(external) {
+            mesh_buffer_=external->mesh.buffer;
+            mesh_buffer_offset_=external->mesh.offset;
+            gl_.BindBuffer(GL_ARRAY_BUFFER,mesh_buffer_);
+        } else {
+            gl_.GenBuffers(1,&mesh_buffer_);
+            gl_.BindBuffer(GL_ARRAY_BUFFER,mesh_buffer_);
+            gl_.BufferData(GL_ARRAY_BUFFER,GLsizeiptr(scene.vertices*6*sizeof(float)),mesh.data(),GL_DYNAMIC_DRAW);
+        }
         for (GLuint slot : {0u,1u}) {
             gl_.EnableVertexAttribArray(slot);
-            gl_.VertexAttribPointer(slot,3,GL_FLOAT,GL_FALSE,6*sizeof(float),reinterpret_cast<const void*>(slot*3*sizeof(float)));
+            gl_.VertexAttribPointer(slot,3,GL_FLOAT,GL_FALSE,6*sizeof(float),
+                reinterpret_cast<const void*>(mesh_buffer_offset_+slot*3*sizeof(float)));
         }
         // Sort the opaque instance ranges once. Repeated knobs, plates and fasteners share one vertex range and one
         // indirect draw for the shape.
@@ -955,6 +968,10 @@ public:
         instances.reserve(scene_.placements.size());
         for (const bool solid : {true,false}) for (const auto& p : scene_.placements) {
             if (p.opaque != solid) continue;
+            if(external) {
+                authored_mesh_counts_.try_emplace(p.first,p.count);
+                if(p.detail_count)authored_mesh_counts_.try_emplace(p.detail_first,p.detail_count);
+            }
             const Draw command{p.count,1,p.first,GLuint(instances.size())};
             const Draw detail = p.detail_count ? Draw{p.detail_count,1,p.detail_first,command.instance} : command;
             if (!solid) {
@@ -1008,12 +1025,15 @@ public:
         select_mesh_detail(true);
         gl_.GenBuffers(1,&visible_draws_);
         gl_.GenBuffers(1,&glass_draws_);
-        gl_.GenBuffers(1,&pose_buffer_);
-        base_poses_ = scene_.poses;
-        upload_poses_buffer(scene_.poses);
+        if(external)pose_buffer_=external->poses.buffer;
+        else {
+            gl_.GenBuffers(1,&pose_buffer_);
+            base_poses_ = scene_.poses;
+            upload_poses_buffer(scene_.poses);
+        }
         texture(11,GL_TEXTURE_BUFFER);
         pose_texture_ = bound_;
-        gl_.TexBuffer(GL_TEXTURE_BUFFER,GL_RGBA32F,pose_buffer_);
+        bind_pose_buffer();
 
         gl_.UseProgram(phong_);
         integer(phong_,"uPoseRows",11);
@@ -1178,8 +1198,12 @@ public:
     ~Studio() {
         if (sign_texture_) gl_.DeleteTextures(1,&sign_texture_);
         if (queries_[0]) gl_.DeleteQueries(GLsizei(queries_.size()),queries_.data());
-        for (const GLuint buffer : {mesh_buffer_,instances_buffer_,draws_,visible_draws_,glass_draws_,pose_buffer_,shadow_draws_})
+        for (const GLuint buffer : {instances_buffer_,draws_,visible_draws_,glass_draws_,shadow_draws_})
             if (buffer) gl_.DeleteBuffers(1,&buffer);
+        if(!bound_geometry_) {
+            if(mesh_buffer_)gl_.DeleteBuffers(1,&mesh_buffer_);
+            if(pose_buffer_)gl_.DeleteBuffers(1,&pose_buffer_);
+        }
         gl_.DeleteVertexArrays(1,&vao_);
         gl_.DeleteFramebuffers(1,&fbo_);
         if (!textures_.empty()) gl_.DeleteTextures(GLsizei(textures_.size()),textures_.data());
@@ -1199,6 +1223,50 @@ public:
     Studio& operator=(const Studio&) = delete;
 
     StudioInputs& inputs() { return in_; }
+    // Keep the actual library CPU pose loan alive for this scope. The GL
+    // mesh and pose views remain owned by the assigned OpenGLBank.
+    class GeometryMetadata {
+    public:
+        explicit GeometryMetadata(Studio& studio):studio_(&studio){}
+        GeometryMetadata(const GeometryMetadata&)=delete;
+        GeometryMetadata& operator=(const GeometryMetadata&)=delete;
+        GeometryMetadata(GeometryMetadata&& other) noexcept:studio_(std::exchange(other.studio_,nullptr)){}
+        ~GeometryMetadata(){if(studio_)studio_->bound_cpu_poses_={};}
+    private:
+        Studio* studio_;
+    };
+    GeometryMetadata bind_geometry_metadata(std::span<const GeometryPose> poses,
+        const std::map<std::uint32_t,GeometrySliceHeader>& meshes) {
+        if(!bound_geometry_ || poses.size_bytes()!=bound_geometry_->poses.bytes || poses.size()<scene_.poses.size())
+            throw std::runtime_error("Archive CPU pose metadata does not match its library geometry view");
+        for(const auto& [first,mesh]:meshes)
+            if(first!=mesh.first || !mesh.revision || first>scene_.vertices || mesh.vertices>scene_.vertices-first)
+                throw std::runtime_error("Archive mesh draw range exceeds its exact library geometry view");
+        bool changed=meshes.size()!=mesh_revisions_.size();
+        if(!changed)for(const auto& [first,mesh]:meshes) {
+            const auto found=mesh_revisions_.find(first);
+            if(found==mesh_revisions_.end() || found->second!=mesh.revision){changed=true;break;}
+        }
+        if(changed) {
+            // Replace CPU indirect-draw metadata only; the actual bytes have
+            // already reached the library-owned buffers through accepted patches.
+            for(const auto& [first,revision]:mesh_revisions_)
+                if(auto authored=authored_mesh_counts_.find(first);authored!=authored_mesh_counts_.end())
+                    mesh_draw_count(first,authored->second);
+            mesh_revisions_.clear();
+            live_meshes_.clear();
+            for(const auto& [first,mesh]:meshes) {
+                mesh_draw_count(first,mesh.vertices);
+                mesh_revisions_[first]=mesh.revision;
+                if(mesh.revision>>63)live_meshes_.insert(first);
+            }
+            filter_revision_=-1.;
+            mesh_changed_=true;
+        }
+        bound_cpu_poses_=poses;
+        dirty_=true;
+        return GeometryMetadata(*this);
+    }
     // Light's lighting record (a LightState, then the source mix), read against the (profile, group) sources of the lights.
     bool set_lighting(const std::vector<std::uint8_t>& record) {
         if (in_.light_sources_given) sources_ = in_.light_sources;
@@ -1258,6 +1326,7 @@ public:
 
     // The walker's poses (the library's poses input: 16 floats each); fewer than the scene's keeps the scene's own.
     void set_poses(const float* data, std::size_t count) {
+        if(bound_geometry_)throw std::runtime_error("Library-owned poses cannot be overwritten by Studio");
         if (count < base_poses_.size()) return;
         std::vector<std::array<float,16>> poses(count);
         std::memcpy(poses.data(),data,count*sizeof(poses[0]));
@@ -1267,6 +1336,7 @@ public:
     // The pose extras one owner holds (ports 36..39): the old resolved_poses' parts hidden in a hand or off their seat, the tone
     // generators' lit segments, the console's knob and the control panels' knobs, laid over the walker's poses in port order.
     void set_pose_changes(std::size_t group, std::vector<PoseChange> changes) {
+        if(bound_geometry_)throw std::runtime_error("Library-owned poses already contain their resolved changes");
         if (group >= pose_changes_.size() || changes == pose_changes_[group]) return;
         pose_changes_[group] = std::move(changes);
         refresh_poses();
@@ -1363,6 +1433,7 @@ void main() {
     // Mesh vertices put over a range of the mesh (a sheet, a panel mount, a curtain's frame): six floats a vertex, the
     // draws of the range take the new count. The same revision again is not uploaded twice.
     void update_mesh(unsigned first, unsigned vertices, std::uint64_t revision, const float* data) {
+        if(bound_geometry_)throw std::runtime_error("Library-owned mesh cannot be overwritten by Studio");
         if (revision == 0) return;
         if (revision>>63) live_meshes_.insert(first);   // a live cloth (curtain_mesh): its pose track no longer moves the range
         auto& seen = mesh_revisions_[first];
@@ -1372,12 +1443,7 @@ void main() {
         GeometrySlice slice{{first,vertices,revision},{},++stream_mesh_order_};
         if(vertices)slice.vertices.assign(data,data+std::size_t(vertices)*6);
         stream_meshes_[first]=std::move(slice);
-        for (auto* commands : {&opaque_,&alternate_opaque_})
-            for (auto& command : *commands) if (command.first == first) command.count = vertices;
-        for (auto* commands : {&opaque_instances_,&alternate_opaque_instances_})
-            for (auto& [command,source] : *commands) if (command.first == first) command.count = vertices;
-        for (auto* commands : {&glass_,&alternate_glass_})
-            for (auto& [command,placement] : *commands) if (command.first == first) command.count = vertices;
+        mesh_draw_count(first,vertices);
         seen = revision;
         filter_revision_ = -1.; // indirect draws also carry the live mesh vertex counts
         mesh_changed_ = true;
@@ -1385,6 +1451,7 @@ void main() {
     const GeometryMeshes& streamed_meshes() const {return stream_meshes_;}
     // The curtains' pose tracks: each curtain's frame (a pose track sample); a new one puts that frame's vertices.
     void set_curtain_samples(const double* samples, std::size_t count) {
+        if(bound_geometry_)throw std::runtime_error("Archived curtain vertices already belong to the library mesh");
         for (std::size_t i = 0; i < scene_.curtains.size() && i < count; ++i) {
             auto& track = scene_.curtains[i];
             if (live_meshes_.contains(track.first)) continue;   // a live cloth holds this curtain's range
@@ -1441,6 +1508,8 @@ void main() {
         gl_.BufferData(GL_DRAW_INDIRECT_BUFFER,GLsizeiptr(visible_.size()*sizeof(Draw)),visible_.data(),GL_DYNAMIC_DRAW);
     }
     void draw(const DrawRequest& request) {
+        if(bound_geometry_ && bound_cpu_poses_.empty())
+            throw std::runtime_error("Archive draw requires its exact borrowed pose and mesh metadata");
         passes_=diagnostics();
         if(request.panorama_preview) {
             passes_.shadows=false;
@@ -1816,7 +1885,7 @@ void main() {
         if (!resident) gl_.BufferData(GL_ARRAY_BUFFER,GLsizeiptr(points.size()*sizeof(float)),points.data(),GL_STREAM_DRAW);
         for (GLuint slot : {0u,1u}) {
             gl_.EnableVertexAttribArray(slot);
-            gl_.VertexAttribPointer(slot,3,GL_FLOAT,GL_FALSE,6*sizeof(float),reinterpret_cast<const void*>(slot*3*sizeof(float)));
+            gl_.VertexAttribPointer(slot,3,GL_FLOAT,GL_FALSE,6*sizeof(float),reinterpret_cast<const void*>((resident?mesh_buffer_offset_:0)+slot*3*sizeof(float)));
         }
         gl_.BindBuffer(GL_ARRAY_BUFFER,buffers[1]);
         gl_.BufferData(GL_ARRAY_BUFFER,GLsizeiptr(instances.size()*sizeof(Instance)),instances.data(),GL_STREAM_DRAW);
@@ -1958,6 +2027,24 @@ private:
         gl_.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
         gl_.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
         gl_.TexImage2D(GL_TEXTURE_2D,0,GLint(srgb ? GL_SRGB8_ALPHA8 : GL_RGBA8),w,h,0,GL_RGBA,GL_UNSIGNED_BYTE,rgba.data());
+    }
+    void mesh_draw_count(unsigned first,unsigned vertices) {
+        for (auto* commands : {&opaque_,&alternate_opaque_})
+            for (auto& command : *commands) if (command.first == first) command.count = vertices;
+        for (auto* commands : {&opaque_instances_,&alternate_opaque_instances_})
+            for (auto& [command,source] : *commands) if (command.first == first) command.count = vertices;
+        for (auto* commands : {&glass_,&alternate_glass_})
+            for (auto& [command,placement] : *commands) if (command.first == first) command.count = vertices;
+    }
+    void bind_pose_buffer() {
+        if(bound_geometry_ && (bound_geometry_->poses.offset || bound_geometry_->poses.buffer==bound_geometry_->mesh.buffer)) {
+            GLint alignment{};
+            gl_.GetIntegerv(0x919f,&alignment); // GL_TEXTURE_BUFFER_OFFSET_ALIGNMENT
+            const auto& poses=bound_geometry_->poses;
+            if(!gl_.TexBufferRange || alignment<=0 || poses.offset%std::size_t(alignment))
+                throw std::runtime_error("Archive pose view is not a valid GL texture-buffer range");
+            gl_.TexBufferRange(GL_TEXTURE_BUFFER,GL_RGBA32F,pose_buffer_,GLintptr(poses.offset),GLsizeiptr(poses.bytes));
+        } else gl_.TexBuffer(GL_TEXTURE_BUFFER,GL_RGBA32F,pose_buffer_);
     }
     void upload_poses_buffer(const std::vector<std::array<float,16>>& poses) {
         gl_.BindBuffer(GL_TEXTURE_BUFFER,pose_buffer_);
@@ -2318,7 +2405,7 @@ private:
         gl_.UniformMatrix4fv(loc(shadow_,"uMVP"),1,GL_FALSE,matrix.data());
         gl_.ActiveTexture(GL_TEXTURE0+11);
         gl_.BindTexture(GL_TEXTURE_BUFFER,pose_texture_);
-        gl_.TexBuffer(GL_TEXTURE_BUFFER,GL_RGBA32F,pose_buffer_);
+        bind_pose_buffer();
         gl_.Enable(GL_POLYGON_OFFSET_FILL);
         gl_.PolygonOffset(2.f,4.f);
         if (count) gl_.MultiDrawArraysIndirect(GL_TRIANGLES,nullptr,count,0);
@@ -2436,7 +2523,8 @@ private:
         keyed.reserve(glass_.size());
         for (const auto& [command,p] : glass_) {
             if (!group_enabled(p.source) || !avatar_color_visible(p.source) || (plan.present && plan.visible[p.source] == 0.)) continue;
-            const auto center = point_of(scene_.poses[std::size_t(p.pose)],point_of(p.transform,p.center));
+            const auto& pose=bound_geometry_?bound_cpu_poses_[std::size_t(p.pose)]:scene_.poses[std::size_t(p.pose)];
+            const auto center = point_of(pose,point_of(p.transform,p.center));
             keyed.emplace_back((center[0]-eye[0])*forward[0]+(center[1]-eye[1])*forward[1]+(center[2]-eye[2])*forward[2],command);
         }
         std::stable_sort(keyed.begin(),keyed.end(),[](const auto& a, const auto& b) { return a.first > b.first; });
@@ -2936,6 +3024,10 @@ void main() {
            pose_buffer_{}, fbo_{}, shadow_texture_{}, bound_{}, pose_texture_{}, lamp_pbr_{}, sky_texture_{}, cloud_texture_{},
            sky_shadow_{}, live_shadow_texture_{};
     std::vector<GLuint> textures_;
+    std::optional<ArchiveGlGeometryViews> bound_geometry_;
+    std::span<const GeometryPose> bound_cpu_poses_;
+    std::size_t mesh_buffer_offset_{};
+    std::map<unsigned,unsigned> authored_mesh_counts_;
     std::vector<LightReading::Source> sources_, no_sources_;
     int last_feed_{-2};
     std::vector<Draw> opaque_, alternate_opaque_, visible_, caster_draws_;
@@ -3102,7 +3194,7 @@ public:
         return true;
     }
     void close() {
-        if (context_ && wglMakeCurrent(dc_,context_)) {
+        if (context_ && current()) {
             studio_.reset();
             for (auto& feed : feeds_) for (auto& t : feed) release(t);
             release(still_);
@@ -3115,7 +3207,7 @@ public:
             mesh_buffer_ = cloud_buffer_ = mesh_vao_ = cloud_vao_ = mesh_program_ = cloud_program_ = 0;
         }
         if(assigned_) assigned_.reset();
-        else {
+        else if(!borrowed_context_.context_id) {
             wglMakeCurrent(nullptr,nullptr);
             if (context_) wglDeleteContext(context_);
             if (window_ && dc_) ReleaseDC(window_,dc_);
@@ -3125,11 +3217,35 @@ public:
         window_ = nullptr;
         dc_ = nullptr;
         assigned_identity_.reset();
+        borrowed_context_={};
     }
 
-    bool current() const { return context_ && wglMakeCurrent(dc_,context_); }
-    gp_gl_compute_context assigned_context() const {return assigned_?assigned_->callbacks():gp_gl_compute_context{};}
+    bool current() const {
+        if(borrowed_context_.context_id)return borrowed_context_.current_context(borrowed_context_.user)==borrowed_context_.context_id;
+        return context_ && wglMakeCurrent(dc_,context_);
+    }
+    gp_gl_compute_context assigned_context() const {return assigned_?assigned_->callbacks():borrowed_context_;}
     void release_assigned_current() const {if(assigned_)assigned_->release_current();}
+
+    // Adopt the native library's current manager context for archive drawing.
+    // It remains owned, registered and closed by the bound native job.
+    bool borrow_context(const gp_gl_compute_context& context,const nodus::gpu::OpenGLDeviceIdentity& expected,std::string& error) {
+        if(context_) {error="The raster already owns a context";return false;}
+        nodus::gpu::OpenGLDeviceIdentity actual{};
+        if(!context.context_id || !context.current_context || context.current_context(context.user)!=context.context_id ||
+           gp_mem_backend_get_registered_gl_context(context.context_id)!=context.context_id ||
+           nodus::gpu::query_opengl_device_identity(context,actual)!=nodus::gpu::OpenGLIdentityStatus::available ||
+           actual.adapter!=expected.adapter || actual.node_mask!=expected.node_mask) {
+            error="Archive raster cannot borrow an unverified assigned context";
+            return false;
+        }
+        if(!gl_.load()){error="The assigned OpenGL entry points did not load";return false;}
+        borrowed_context_=context;
+        context_=reinterpret_cast<HGLRC>(context.context_id);
+        dc_=wglGetCurrentDC();
+        assigned_identity_=expected;
+        return true;
+    }
 
     // The Studio program and scene from the shaders' folder and what the scene ports brought; replaces the last.
     void load_studio(const std::string& shaders, const PhongRasterScene& scene) {
@@ -3142,6 +3258,21 @@ public:
         auto parsed = parse_scene(scene.property,shaders);
         studio_.reset();
         studio_ = std::make_unique<Studio>(gl_,vertex,fragment,parsed,scene.mesh,scene.materials,std::filesystem::path(shaders));
+    }
+    void load_bound_studio(const std::string& shaders,const std::string& property,
+                           const std::map<std::string,std::vector<std::uint8_t>>& materials,
+                           std::span<const std::uint8_t> mesh_for_bounds,const ArchiveGlGeometryViews& views) {
+        auto parsed=parse_scene(property,shaders,false);
+        if(!checked_archive_geometry_views(views,assigned_context(),parsed.vertices,parsed.poses.size()))
+            throw std::runtime_error("Archive Studio geometry does not belong to its assigned current library context");
+        const auto read_text=[&](const char* name) {
+            std::ifstream in(std::filesystem::path(shaders)/name,std::ios::binary);
+            if(!in)throw std::runtime_error(std::string("Missing Studio shader ")+name+" in "+shaders);
+            return std::string(std::istreambuf_iterator<char>(in),{});
+        };
+        const auto vertex=read_text("studio.vert.glsl"),fragment=read_text("studio.frag.glsl");
+        studio_.reset();
+        studio_=std::make_unique<Studio>(gl_,vertex,fragment,parsed,mesh_for_bounds,materials,std::filesystem::path(shaders),&views);
     }
     Studio* studio() { return studio_.get(); }
     Target& prepare(Target& target, int width, int height, GLenum format) { ensure(target,width,height,format); return target; }
@@ -3282,6 +3413,7 @@ private:
     HDC dc_{};
     HGLRC context_{};
     std::unique_ptr<nodus::gpu::wgl::WglContextOwner> assigned_;
+    gp_gl_compute_context borrowed_context_{};
     std::optional<nodus::gpu::OpenGLDeviceIdentity> assigned_identity_;
     GLuint mesh_program_{}, cloud_program_{}, mesh_vao_{}, mesh_buffer_{}, cloud_vao_{}, cloud_buffer_{};
     GLsizei vertices_{};
