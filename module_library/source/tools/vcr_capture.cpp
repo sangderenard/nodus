@@ -266,16 +266,13 @@ private:
         const auto& image=variant.exposure;
         const auto& request=image.frame.request;
         const auto archive=std::filesystem::u8path(settings_.directory);
-        const auto source=archived_node(archive,variant.variant.node);
-        const auto geometry_log=archive.parent_path()/"geometry-log";
-        const bool matching=source && source->environment && source->geometry && source->geometry_index &&
-            request.ticket==variant.variant.node.take_ticket && source->eye==request.eye &&
-            (source->room<0 || source->room==request.room) &&
-            image.geometry.source_stream==source->geometry->source_stream &&
-            image.geometry.sequence==source->geometry->sequence &&
-            std::memcmp(&image.environment,&*source->environment,sizeof(RecordedSky))==0 &&
-            geometry_archive_render_inputs(geometry_log,*source->geometry).has_value() &&
-            geometry_archive_render_inputs(geometry_log,{source->geometry->source_stream,source->geometry_index->keyframe_sequence}).has_value();
+        const auto admitted=archive_refinement_source(archive,{variant.variant,request.width,request.height});
+        const bool matching=admitted &&
+            request.ticket==variant.variant.node.take_ticket && admitted->eye==request.eye &&
+            (admitted->room<0 || admitted->room==request.room) &&
+            image.geometry.source_stream==admitted->geometry.source_stream &&
+            image.geometry.sequence==admitted->geometry.sequence &&
+            std::memcmp(&image.environment,&admitted->environment,sizeof(RecordedSky))==0;
         const auto reject=[&]() {
             if(image.frame.pixels)nodus_tensor_destroy(image.frame.pixels);
             variant_receipt_=PanoramaVariantReceipt{variant.variant,request.width,request.height,0,0};

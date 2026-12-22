@@ -3461,6 +3461,8 @@ public:
         if (!next.deserialize(in)) return false;
         if (next.geometry != s_.geometry || next.shaders != s_.shaders) { raster_.close(); scene_dirty_ = true; }
         s_ = std::move(next);
+        render_package_valid_=!s_.render_package_identity.empty();
+        if(render_package_valid_)mark_render_input(render_package_identity_channel);
         return true;
     }
     void initialize(const ToolInitContext&) override {}
@@ -3579,6 +3581,10 @@ private:
             if (bytes != sizeof(handle)) continue;
             const auto text = bytes_of(handle,true,std::size_t(1)<<28);
             if (text.empty()) continue;
+            if(!scene_.property.empty() && (scene_.property.size()!=text.size() || std::memcmp(scene_.property.data(),text.data(),text.size()))) {
+                render_package_valid_=false;
+                mark_render_input(render_package_identity_channel);
+            }
             scene_.property.assign(text.begin(),text.end());
             scene_dirty_ = true;
         }
@@ -3586,6 +3592,10 @@ private:
             if (bytes != sizeof(handle)) continue;
             auto mesh = bytes_of(handle,true);
             if (mesh.empty()) continue;
+            if(!scene_.mesh.empty() && scene_.mesh!=mesh) {
+                render_package_valid_=false;
+                mark_render_input(render_package_identity_channel);
+            }
             scene_.mesh = std::move(mesh);
             scene_dirty_ = true;
         }
@@ -3967,7 +3977,9 @@ private:
     }
     std::span<const std::uint8_t> render_input(std::uint64_t channel) const {
         const auto& a=s_.phong.addresses;
-        if(channel>=render_view_channel) {
+        if(channel==render_package_identity_channel) {
+            if(render_package_valid_)return render_bytes(s_.render_package_identity);
+        } else if(channel>=render_view_channel) {
             if(const auto* bytes=input(a.view+channel-render_view_channel))return *bytes;
         } else if(channel>=render_screen_pixels_channel) {
             return pictures_[channel-render_screen_pixels_channel].rgba;
@@ -4570,6 +4582,7 @@ private:
     std::map<std::uint64_t,std::vector<std::uint8_t>> render_input_text_;
     std::uint64_t geometry_stream_{},geometry_sequence_{},geometry_mesh_order_{},bake_camera_sent_{};
     bool geometry_reset_=true;
+    bool render_package_valid_{};
     RecordedCameraPose pending_camera_pose_{};
     RecordedSky pending_environment_{};
     RecordedGeometryReference current_geometry_{},pending_geometry_{};

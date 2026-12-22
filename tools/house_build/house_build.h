@@ -40,6 +40,8 @@ struct HouseBuild {
     std::filesystem::path package;          // the exported house's folder (its packaged files)
     std::filesystem::path library;          // where catalogue rows are built (module library root)
     std::filesystem::path home;             // the house's home: the laid canvas's folder (its stills)
+    std::filesystem::path render_package;   // retained authored raster assets for this lay
+    std::string render_package_identity;
     std::multimap<std::string, std::string> lines;   // the scene file: key -> the rest of its line, in file order
     std::vector<std::pair<std::string, std::string>> ordered;   // every scene line (key, rest) in file order
     NodusHeadlessGraph* top = nullptr;      // the map: the top of the tree

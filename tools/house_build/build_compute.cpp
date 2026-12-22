@@ -15,6 +15,7 @@
 //
 // What could not be laid, and why, is printed on stderr as "house build note:" and reported to the lead.
 #include "house_build.h"
+#include "house/render_package_archive.h"
 
 #include "house/avatar_projector.h"
 #include "house/camera_rack.h"
@@ -514,8 +515,15 @@ PhongRasterSettings raster_settings(HouseBuild& h, const Compute& c) {
     // The Studio shaders are files of the package, read when the row loads; the scene itself arrives on the row's ports
     // (phong_scene_files, below), the draw's inputs on its mirror port. The slime's material is the catalogue's
     // earth_wire_green.
-    settings.shaders = h.packaged("").lexically_normal().string();
-    std::ifstream catalogue(h.packaged("inventory-materials.txt"));
+    if(settings.record_environment==2 && h.render_package.empty()) {
+        const auto retained=retain_render_package(h.package,h.home/"geometry-log");
+        h.render_package=retained.directory;
+        h.render_package_identity=retained.identity;
+    }
+    settings.render_package_identity=h.render_package_identity;
+    const auto package=h.render_package.empty()?h.package:h.render_package;
+    settings.shaders = package.lexically_normal().string();
+    std::ifstream catalogue(package/"inventory-materials.txt");
     std::string name;
     int material{};
     while (catalogue >> std::quoted(name) >> material)
@@ -859,7 +867,7 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
         Layout scene_files;
         for (int k = 0; k < file_count; ++k) {
             const char* file = files[k];
-            const auto path = h.packaged(file).u8string();
+            const auto path = ((h.render_package.empty()?h.package:h.render_package)/file).u8string();
             scene_files.work.push_back(row_of("file_source",FileSourceSettings{std::string(path.begin(),path.end())}));
         }
         // The first HDR order wakes this board, including its power-on BIOS. Later
@@ -910,8 +918,9 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
         const char* const files[]{"pbr.f32","phong.f32","enamel.f32","texstack.f32","inventory-materials.txt",
                                   "material-library.txt","material-assignments.bin"};
         std::uintmax_t sizes[7]{};
-        for (int k = 0; k < 7; ++k) sizes[k] = std::filesystem::file_size(h.packaged(files[k]));
-        const auto listed = read_text(h.packaged("material-library.txt"));
+        const auto material_package=h.render_package.empty()?h.package:h.render_package;
+        for (int k = 0; k < 7; ++k) sizes[k] = std::filesystem::file_size(material_package/files[k]);
+        const auto listed = read_text(material_package/"material-library.txt");
         studio::machines::MatlibShape shape;
         shape.materials = std::size_t(std::count(listed.begin(), listed.end(), '\n')) + 256;   // room for new materials
         shape.assignments = std::size_t(sizes[6] / studio::machines::matlib_assignment_file_bytes);
@@ -922,7 +931,7 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
         Layout spec;
         spec.bios.push_back(row_of("matlib_file", studio::machines::MatlibFileSettings{}));
         for (const char* file : files) {
-            const auto path = h.packaged(file).u8string();
+            const auto path = (material_package/file).u8string();
             spec.work.push_back(row_of("file_source", FileSourceSettings{std::string(path.begin(), path.end())}));
         }
         spec.work.push_back(row_of("matlib_load", studio::machines::MatlibNoSettings{house::magic("MLOD")}));

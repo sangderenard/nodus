@@ -147,8 +147,9 @@ struct ArchiveRefinementSource {
     RecordedSky environment{};
     RecordedGeometryReference geometry{};
     GeometryArchiveIndex index{};
+    ArchivedRenderPackageIdentity package{};
 };
-static_assert(sizeof(ArchiveRefinementRequest)==32 && sizeof(ArchiveRefinementSource)==336);
+static_assert(sizeof(ArchiveRefinementRequest)==32 && sizeof(ArchiveRefinementSource)==400);
 inline bool valid_archive_refinement(const ArchiveRefinementRequest& request) {
     return request.variant.node.take_ticket && request.variant.quality && request.height && request.height<=4096 &&
         request.width<=8192 && request.width==2*request.height;
@@ -159,7 +160,7 @@ inline std::optional<ArchiveRefinementSource> archive_refinement_source(
     const auto source=archived_node(archive,request.variant.node);
     if(!source || !source->environment || !source->geometry || !source->geometry_index)return {};
     const auto log=archive.parent_path()/"geometry-log";
-    if(!geometry_archive_render_inputs(log,*source->geometry) ||
-       !geometry_archive_render_inputs(log,{source->geometry->source_stream,source->geometry_index->keyframe_sequence}))return {};
-    return ArchiveRefinementSource{request,source->eye,source->room,0,*source->environment,*source->geometry,*source->geometry_index};
+    const auto package=geometry_archive_package(log,{source->geometry->source_stream,source->geometry_index->keyframe_sequence});
+    if(!geometry_archive_render_inputs(log,*source->geometry) || !package)return {};
+    return ArchiveRefinementSource{request,source->eye,source->room,0,*source->environment,*source->geometry,*source->geometry_index,*package};
 }} // namespace studio::machines

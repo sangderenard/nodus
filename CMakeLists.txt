@@ -916,7 +916,7 @@ target_compile_definitions(pather_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
 add_test(NAME pather_test COMMAND pather_test)
 add_executable(vcr_capture_test tests/vcr_capture_test.cpp module_library/source/tools/vcr_capture.cpp)
 target_include_directories(vcr_capture_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
-target_link_libraries(vcr_capture_test PRIVATE nodus_tensor_core)
+target_link_libraries(vcr_capture_test PRIVATE nodus_tensor_core ${NODUS_LINK_LIBS})
 target_compile_features(vcr_capture_test PRIVATE cxx_std_20)
 target_compile_definitions(vcr_capture_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
 add_test(NAME vcr_capture_test COMMAND vcr_capture_test)
@@ -958,6 +958,7 @@ foreach(chip_test IN ITEMS camera_guidance video_routing)
   add_test(NAME ${chip_test}_test COMMAND ${chip_test}_test)
 endforeach()
 
+target_link_libraries(video_routing_test PRIVATE ${NODUS_LINK_LIBS})
 target_sources(video_routing_test PRIVATE module_library/source/tools/house/phong_board.cpp
   module_library/source/tools/house/file_source.cpp)
 

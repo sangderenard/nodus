@@ -3,6 +3,7 @@
 #include "nodus_shell_contract.h"
 #include "house/phong_board.h"
 #include "house/archive_node.h"
+#include "house_render_archive_fixture.h"
 #include <chrono>
 #include "house/phong_view_packet.h"
 #include "house/pixel_frame.h"
@@ -169,12 +170,12 @@ static void deferred_refinement_priority() {
     };
     p.send(8,NodusShellGpu{});
     run();
-    const ArchiveRefinementRequest near{{{71,0},3,0},8,4};
+    const ArchiveRefinementRequest near_request{{{71,0},3,0},8,4};
     const ArchiveRefinementRequest backbone{{{71,playback_panorama_frame},2,0},8,4};
     const ArchiveRefinementRequest slice{{{71,0},1,0},8,4};
     p.send(phong_refinement_pin+2,slice);
     p.send(phong_refinement_pin+1,backbone);
-    p.send(phong_refinement_pin,near);
+    p.send(phong_refinement_pin,near_request);
     run(); // physically unconnected
     for(int lane=0;lane<3;++lane)assert(p.inputs[phong_refinement_pin+lane].size()==1);
     p.available[63]=true;
@@ -190,7 +191,10 @@ static void deferred_refinement_priority() {
     GeometryHeader header;
     header.version=2;header.flags=geometry_keyframe;header.sequence=reference.sequence;header.pose_count=1;
     const std::array<PoseChange,1> poses{{{0,pose_replace,{}}}};
-    const auto packet=geometry_tensor(header,poses,{});
+    const auto package=house_test::retained_render_fixture(home);
+    const std::array<GeometryRenderInput,1> identity{{{render_package_identity_channel,
+        {reinterpret_cast<const std::uint8_t*>(package.identity.data()),package.identity.size()}}}};
+    const auto packet=geometry_tensor(header,poses,{},identity);
     assert(packet && geometry.append(packet,header));
     nodus_tensor_destroy(packet);
     geometry.configure({});
@@ -209,7 +213,8 @@ static void deferred_refinement_priority() {
     run();
     const auto selected_near=p.take<ArchiveRefinementSource>(phong_refinement_source_pin);
     assert(selected_near.request.variant.quality==3 && selected_near.eye==camera.eye &&
-           selected_near.geometry.sequence==81 && selected_near.index.keyframe_sequence==81);
+           selected_near.geometry.sequence==81 && selected_near.index.keyframe_sequence==81 &&
+           std::string(selected_near.package.data(),selected_near.package.size())==package.identity);
     run();
     const auto selected_backbone=p.take<ArchiveRefinementSource>(phong_refinement_source_pin);
     assert(selected_backbone.request.variant.quality==2 && selected_backbone.eye==panorama.eye && selected_backbone.room==2);

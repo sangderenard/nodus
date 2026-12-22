@@ -1,5 +1,6 @@
 #include "house/vcr_capture.h"
 #include "house/archive_node.h"
+#include "house_render_archive_fixture.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 #ifdef NDEBUG
 #undef NDEBUG
@@ -206,7 +207,9 @@ int main(int argc,char** argv) {
             h.version=2;h.flags=geometry_keyframe;h.sequence=base.source_stream;h.pose_count=1;
             std::vector<PoseChange> poses{{0,pose_replace,GeometryPose{}}};
             const std::array<std::uint8_t,4> material{1,2,3,4};
-            const std::array<GeometryRenderInput,1> state{{{40,material}}};
+            const auto package=house_test::retained_render_fixture(home);
+            const std::array<GeometryRenderInput,2> state{{{40,material},{render_package_identity_channel,
+                {reinterpret_cast<const std::uint8_t*>(package.identity.data()),package.identity.size()}}}};
             auto packet=geometry_tensor(h,poses,{},state);
             assert(packet && source.append(packet,h));
             nodus_tensor_destroy(packet);

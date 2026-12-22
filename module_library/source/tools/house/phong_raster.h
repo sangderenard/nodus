@@ -61,9 +61,11 @@ struct PhongRasterSettings {
     std::int32_t slime_material{-1};                       // the slime's Phong material (earth_wire_green's)
     bool preview_panorama{};                              // coarse spherical first pass, preserving the full HDR still lane
     std::uint8_t record_environment{};                     // paired VCR exposure records carry the draw's heavens
+    std::string render_package_identity;                  // retained authored assets used by the file rows
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        if (!house::open_settings(w,house::magic("HPRR"),4)) return false;
+        const auto version=render_package_identity.empty()?4u:5u;
+        if (!house::open_settings(w,house::magic("HPRR"),version)) return false;
         std::vector<std::uint8_t> base;
         // The Phong settings are their own record; its bytes lead, sized.
         struct Sink final : OutputArchive {
@@ -76,20 +78,22 @@ struct PhongRasterSettings {
         } sink{base};
         if (!phong.serialize(sink)) return false;
         w(base)(geometry)(shaders)(still_width)(still_height)(video_width)(video_height)(samples)(slime_material)(preview_panorama)(record_environment);
+        if(version>=5)w(render_package_identity);
         return w.ok;
     }
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
         std::uint32_t magic{},version{};
-        if (!r(magic)(version).ok || magic!=house::magic("HPRR") || version<2 || version>4) return false;
+        if (!r(magic)(version).ok || magic!=house::magic("HPRR") || version<2 || version>5) return false;
         std::vector<std::uint8_t> base;
         PhongRasterSettings s;
         r(base)(s.geometry)(s.shaders)(s.still_width)(s.still_height)(s.video_width)(s.video_height)(s.samples)(s.slime_material);
         if(version>=3)r(s.preview_panorama);
         if(version>=4)r(s.record_environment);
+        if(version>=5)r(s.render_package_identity);
         if (!r.ok || s.still_width < 1 || s.still_height < 1 || s.still_width > 8192 || s.still_height > 8192 ||
             s.video_width < 1 || s.video_height < 1 || s.video_width > 8192 || s.video_height > 8192 || s.samples > 16 ||
-            s.record_environment>2) return false;
+            s.record_environment>2 || (version>=5 && s.render_package_identity.size()!=64)) return false;
         struct Source final : InputArchive {
             const std::vector<std::uint8_t>& bytes;
             std::size_t at{};

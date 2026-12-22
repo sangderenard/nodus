@@ -170,6 +170,7 @@ inline constexpr std::uint64_t render_mirror_channel=1ull<<32;
 inline constexpr std::uint64_t render_screen_size_channel=2ull<<32;
 inline constexpr std::uint64_t render_screen_pixels_channel=3ull<<32;
 inline constexpr std::uint64_t render_view_channel=4ull<<32;
+inline constexpr std::uint64_t render_package_identity_channel=5ull<<32;
 static_assert(sizeof(GeometryRenderInputHeader)==16);
 // Read only headers and offsets. A replay consumer can stream the selected
 // archived input ranges directly into its native library orders.
@@ -216,6 +217,26 @@ inline std::optional<std::vector<GeometryArchivedInputRange>> geometry_archive_r
     return ranges;
 }
 
+// A static asset reference is carried by the producer keyframe. Validate its
+// archive name and presence cheaply; the replay consumer verifies file digests
+// once when opening that retained package, never once per exposure.
+using ArchivedRenderPackageIdentity=std::array<char,64>;
+inline std::optional<ArchivedRenderPackageIdentity> geometry_archive_package(
+    const std::filesystem::path& log,RecordedGeometryReference keyframe) {
+    const auto ranges=geometry_archive_render_inputs(log,keyframe);
+    if(!ranges)return {};
+    const auto found=std::ranges::find_if(*ranges,[](const auto& range){return range.channel==render_package_identity_channel;});
+    if(found==ranges->end() || found->bytes!=sizeof(ArchivedRenderPackageIdentity))return {};
+    std::ifstream file(log/("geometry-"+std::to_string(keyframe.source_stream))/"packets.sgd",std::ios::binary);
+    file.seekg(std::streamoff(found->file_offset));
+    ArchivedRenderPackageIdentity identity{};
+    if(!file.read(identity.data(),identity.size()) ||
+       !std::ranges::all_of(identity,[](char c){return (c>='0' && c<='9') || (c>='a' && c<='f');}))return {};
+    const auto manifest=log/"packages"/std::string(identity.data(),identity.size())/"render-package.manifest";
+    std::error_code error;
+    if(!std::filesystem::is_regular_file(manifest,error) || error)return {};
+    return identity;
+}
 inline std::uint64_t geometry_transport_prefix(std::uint64_t source,std::uint64_t size) {
     const std::uint64_t shape[]{size};
     const auto token=nodus_tensor_create(NODUS_DTYPE_U8,1,shape);
