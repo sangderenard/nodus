@@ -187,6 +187,64 @@ int main(int argc,char** argv) {
     crossing_plan=crossing_routes.begin_journey({93,0,0},crossing_search);
     for (int i=0;i<1000 && !crossing_search.step(crossing,64);++i) {}
     CHECK(crossing_routes.complete_journey(crossing_plan,crossing_search).empty());
+    // Actual clinical_entry and cellar_entry poses from the property. The
+    // Resident was stopped at z=.446038908 after leaving the clinical lab:
+    // the opened, nonselected clinical door's AABB ends at z=.1960389,
+    // exactly one walker radius away.
+    Card clinical;
+    clinical.rooms={{"rumpus_room",{{{16.86,0,-3.7},{8.91,0,0},{0,0,6.38}},{{16.86,0,2.68},{8.91,0,0},{0,0,1.8}}}},
+                    {"clinical_lab",{{{25.77,0,-2.3},{6.9,0,0},{0,0,4.98}}}},
+                    {"cellar",{{{25.77,0,-3.7},{6.9,0,0},{0,0,1.54}}}}};
+    clinical.doors={{0,1,{25.77,0,.64}},{0,2,{25.77,0,-2.884}}};
+    clinical.door_opening_count=2;
+    for(int i=0;i<2;++i) {
+        const double z=i==0?.64:-2.884;
+        Door door;door.pose=18+i;door.panels=1;door.threshold=clinical.doors[i].threshold;
+        door.axis={0,-1,0};door.hinge={25.701,0,z-.487};door.width=.982;door.open=102.;
+        Collider leaf;leaf.pose=door.pose;leaf.center={25.723,1.0795,z};leaf.radius={.487,1.0675,.022};
+        leaf.axes={Vec{0,0,1},Vec{0,1,0},Vec{-1,0,0}};
+        clinical.moving_leaves.push_back({i,i,door,{leaf}});
+    }
+    MemoryOutputArchive clinical_bytes;CHECK(clinical.serialize(clinical_bytes));
+    MemoryInputArchive clinical_source(clinical_bytes.bytes);Card clinical_loaded;CHECK(clinical_loaded.deserialize(clinical_source));
+    const std::array<double,2> door_openings{1.,0.};
+    const auto obstacles=clinical_loaded.posed_leaves(door_openings,1);
+    CHECK(obstacles.size()==1&&obstacles[0].pose==18&&std::abs(obstacles[0].maximum[2]+WalkState::radius-.446038908)<.0001);
+    const Position resident_departure{25.38479672055645,1.65,.6400421841649784,1.65};
+    Routes clinical_routes;clinical_routes.install(clinical_loaded);
+    RoomSearch old_search, corrected_search;
+    const auto old_plan=clinical_routes.begin_actor_journey({94,0,1},old_search,resident_departure,0);
+    for(int i=0;i<1000&&!old_search.step(clinical_loaded,4096);++i){}
+    const auto old_path=clinical_routes.complete_actor_journey(old_plan,old_search,0);
+    const auto corrected_plan=clinical_routes.begin_actor_journey({95,0,1},corrected_search,resident_departure,0,obstacles);
+    for(int i=0;i<1000&&!corrected_search.step(clinical_loaded,4096);++i){}
+    const auto corrected_path=clinical_routes.complete_actor_journey(corrected_plan,corrected_search,0);
+    CHECK(!old_path.empty()&&!corrected_path.empty());
+    const auto follow=[&](const JourneyHeader& plan,const std::vector<Vec>& waypoints) {
+        WalkWorld world;world.minimum={16.86,0,-3.7};world.maximum={32.67,3,4.48};world.move_speed=2.;world.sensitivity=.0025;
+        world.poses.resize(20,identity);
+        for(const auto& room:clinical_loaded.rooms)world.surfaces.insert(world.surfaces.end(),room.floor.begin(),room.floor.end());
+        for(const auto& leaf:clinical.moving_leaves) {
+            auto door=leaf.motion;door.value=door.target=door.open*door_openings[leaf.ordinal];door.update(0.,world.poses);
+            world.doors.push_back(door);
+            for(auto box:leaf.colliders){box.update(world.poses[box.pose]);world.colliders.push_back(box);}
+        }
+        for(auto name:{"dt","position_x","position_y","position_z","velocity_y","minimum_y"})
+            world.physics_in[name]=world.inputs.size(),world.inputs.push_back(0.);
+        WalkActor actor;actor.position={resident_departure.x,resident_departure.y,resident_departure.z};
+        JourneyFollower follower;follower.start(plan,waypoints);
+        std::optional<JourneyResult> result;
+        for(int tick=0;tick<4000&&!result;++tick){result=follower.tick(world,actor,.02);world.move_doors(.02);}
+        return result;
+    };
+    const auto blocked_clinical=follow(old_plan,old_path);
+    CHECK(blocked_clinical&&!blocked_clinical->status&&std::abs(blocked_clinical->eye[2]-.446038908)<.03);
+    const auto reached_cellar=follow(corrected_plan,corrected_path);
+    if(!reached_cellar||!reached_cellar->status) {
+        for(const auto& p:corrected_path)std::cerr<<"Cellar waypoint "<<p[0]<<','<<p[1]<<','<<p[2]<<'\n';
+        if(reached_cellar)std::cerr<<"Cellar stop "<<reached_cellar->eye[0]<<','<<reached_cellar->eye[1]<<','<<reached_cellar->eye[2]<<'\n';
+    }
+    CHECK(reached_cellar&&reached_cellar->status&&reached_cellar->arrival_room==2&&reached_cellar->eye[0]>25.77);
     // The lower room extends beneath a stair flight. An ordinary route
     // across that floor must avoid the treads; a descending stair decision
     // must finish beyond the bottom landing, away from the flight.

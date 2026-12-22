@@ -398,14 +398,20 @@ void lay_walker(HouseBuild& h) {
             }
             for (const auto& door:settings.world.doors) if (door.name==name) {
                 portal.locked=door.locked;
-                if (!door.locked && door.pose>0)
+                if (!door.locked && door.pose>0) {
+                    navigation::MovingDoorLeaf leaf{int(nav.doors.size()-1),int(&door-settings.world.doors.data()),door,{}};
                     for (int k=0;k<std::max(1,door.panels);++k) leaves.insert(door.pose+k);
+                    for(const auto& box:settings.world.colliders)
+                        if(!box.surface&&box.pose>=door.pose&&box.pose<door.pose+std::max(1,door.panels))leaf.colliders.push_back(box);
+                    if(!leaf.colliders.empty())nav.moving_leaves.push_back(std::move(leaf));
+                }
             }
         }
     }
     for (const auto& room:settings.places) nav.rooms.push_back({room.name,room.surfaces});
     for (const auto& box:settings.world.colliders)
         if (!box.surface && !leaves.contains(box.pose)) nav.solids.push_back(box);
+    if(!nav.moving_leaves.empty())nav.door_opening_count=static_cast<std::uint32_t>(settings.world.doors.size());
     if(h.has("map_data_dish") && h.has("map_video_lab_vcr")) {
         nav.object_archive=(h.home/"vcr").generic_string();
         for(const auto& box:settings.world.colliders)
@@ -548,6 +554,8 @@ void lay_walker(HouseBuild& h) {
         if (!nodus_headless_set_module_empty_input(canvas,pt,1)) throw std::runtime_error("Cannot clock PATHER");
         h.cable("@"+walk_board+".walk_collide:"+(settings.separate_bake?"bake navigation":"navigation")+" > @"+card+".pather:walker",
                 "bytes "+std::to_string(sizeof(navigation::Position))+" slots 1 keep 1 on_change 1 empty skip");
+        if(nav.door_opening_count)h.cable("@"+walk_board+".walk_collide:door openings > @"+card+".pather:door openings",
+                "bytes 8 slots 1 keep 1 type abstract-tensor dtype 16 empty skip");
         if(h.has("map_hal_panel"))h.cable("@"+walk_board+".walk_collide:Resident navigation > @"+card+".pather:Resident navigation",
                 "bytes "+std::to_string(sizeof(navigation::ResidentNavigationReport))+" slots 4 empty skip");
         boundary_in(canvas,"pather_query",pt,port(chip,2),fifo(sizeof(navigation::Query),8));

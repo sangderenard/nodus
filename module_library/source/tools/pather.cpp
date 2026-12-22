@@ -19,6 +19,7 @@ class Pather final : public ITool {
     std::optional<ActorNavigation> resident_;
     std::optional<ResidentNavigationReport> resident_report_;
     std::optional<studio::machines::HalSupply> resident_supply_;
+    std::vector<double> door_openings_;
     Decisions resident_decisions_{};
     bool resident_journey_{};
     bool shown_=false, dirty_=true;
@@ -35,6 +36,7 @@ public:
         resident_.reset();
         resident_report_.reset();
         resident_supply_.reset();
+        door_openings_.clear();
         resident_decisions_={};
     }
     void tick(double,HostAPI&) override {}
@@ -50,7 +52,7 @@ public:
         active_.reset(); reply_.reset(); shown_=false; dirty_=true;
         return true;
     }
-    int32_t row_port_count() const override { return 17; }
+    int32_t row_port_count() const override { return 18; }
     ToolRowPort row_port(int32_t p) const override {
         switch (p) {
         case 0:return {ToolPortKind::Argument,0.f,.15f,"walker",sizeof(Position)};
@@ -69,7 +71,8 @@ public:
         case 13:return {ToolPortKind::Return,1.f,.99f,"Resident journey plan",sizeof(std::uint64_t)};
         case 14:return {ToolPortKind::Return,1.f,.99f,"Resident decisions",sizeof(Decisions)};
         case 15:return {ToolPortKind::Argument,0.f,.99f,"Resident journey supply",sizeof(studio::machines::HalSupply)};
-        default:return {ToolPortKind::Return,1.f,.99f,"Resident report",sizeof(ResidentNavigationReport)};
+        case 16:return {ToolPortKind::Return,1.f,.99f,"Resident report",sizeof(ResidentNavigationReport)};
+        default:return {ToolPortKind::Argument,0.f,.99f,"door openings",sizeof(std::uint64_t)};
         }
     }
     void execute_stack(ToolStackContext& ctx) override {
@@ -79,6 +82,17 @@ public:
         size_t bytes{};
         for (Position at{};p.consume(p.host,0,&at,sizeof(at),&bytes);)
             if (bytes==sizeof(at)) dirty_|=routes_.observe(at);
+        for(std::uint64_t handle{};p.consume(p.host,17,&handle,sizeof(handle),&bytes);) {
+            NodusTensorDesc desc{};
+            if(bytes==sizeof(handle)&&handle&&nodus_tensor_describe(handle,&desc)==NODUS_OK&&desc.dtype==NODUS_DTYPE_F64&&
+               desc.rank==1&&desc.shape[0]==routes_.card.door_opening_count) {
+                std::vector<double> openings(desc.shape[0]);
+                if(nodus_tensor_read(handle,0,openings.data(),openings.size()*sizeof(double))==static_cast<int64_t>(openings.size()*sizeof(double))&&
+                   std::ranges::all_of(openings,[](double value){return std::isfinite(value)&&value>=0.&&value<=1.;}))
+                    door_openings_=std::move(openings);
+            }
+            if(handle)nodus_tensor_destroy(handle);
+        }
         if(!resident_report_) {
             ResidentNavigationReport report{};
             if(p.consume(p.host,11,&report,sizeof(report),&bytes)&&bytes==sizeof(report)) {
@@ -118,14 +132,15 @@ public:
         }
         for (uint8_t show{};p.consume(p.host,1,&show,1,&bytes);)
             if (bytes==1 && shown_!=bool(show)) { shown_=show!=0; dirty_=true; }
-        if (!journey_ && !journey_reply_) {
+        if (!journey_ && !journey_reply_ && door_openings_.size()==routes_.card.door_opening_count) {
             JourneyRequest request{};
             if(p.consume(p.host,12,&request,sizeof(request),&bytes) && bytes==sizeof(request)) {
                 resident_journey_=true;
-                journey_=resident_ready()?routes_.begin_actor_journey(request,journey_search_,resident_->position,resident_->room):
+                journey_=resident_ready()?routes_.begin_actor_journey(request,journey_search_,resident_->position,resident_->room,
+                    routes_.card.posed_leaves(door_openings_,request.portal)):
                     JourneyHeader{request.ticket,request.room,request.portal};
             } else if (p.consume(p.host,5,&request,sizeof(request),&bytes) && bytes==sizeof(request))
-                journey_=routes_.begin_journey(request,journey_search_);
+                journey_=routes_.begin_journey(request,journey_search_,routes_.card.posed_leaves(door_openings_,request.portal));
             else {
                 ObjectJourneyRequest clicked{};
                 if(p.consume(p.host,10,&clicked,sizeof(clicked),&bytes) && bytes==sizeof(clicked)) {
@@ -146,7 +161,8 @@ public:
                                     const auto found=poses->find(static_cast<std::uint32_t>(index));
                                     return found==poses->end()?std::optional<Mat>{}:std::optional<Mat>{found->second};
                                 };
-                                journey_=routes_.begin_object_journey(clicked,journey_search_,source->eye,pose);
+                                journey_=routes_.begin_object_journey(clicked,journey_search_,source->eye,pose,
+                                    routes_.card.posed_leaves(door_openings_,-1));
                             }
                         }
                     }

@@ -37,6 +37,10 @@ int main() {
     map.rooms={{"west",{{{-2,0,-2},{2,0,0},{0,0,4}}}},
                {"east",{{{0,0,-2},{2,0,0},{0,0,4}}}}};
     map.doors={{0,1,{0,0,0}}};
+    map.door_opening_count=1;
+    Door physical_door;physical_door.pose=1;physical_door.panels=1;physical_door.axis={0,1,0};physical_door.open=90.;
+    Collider leaf;leaf.pose=1;leaf.center={0,1.,0};leaf.radius={.03,1.,.45};leaf.axes={Vec{1,0,0},Vec{0,1,0},Vec{0,0,1}};
+    map.moving_leaves.push_back({0,0,physical_door,{leaf}});
     Routes routes;routes.install(map);
     const ActorNavigation resident{{-1,WalkActor::eye_height,0,WalkActor::eye_height},0,0,true};
     text_ports.send(1,ResidentNavigationReport{resident});text_ports.send(2,routes.decisions_at(resident.room,resident.position));
@@ -62,6 +66,12 @@ int main() {
     plan_ports.send(11,ResidentNavigationReport{resident});plan_ports.send(15,actual_supply);plan_ports.send(12,request);
     plan_ports.available[13]=false;plan_ports.available[16]=false;plan_ports.run(*pather);
     CHECK(plan_ports.outputs[13].empty()&&plan_ports.outputs[16].empty());
+    CHECK(plan_ports.inputs[12].size()==1); // wait for the actual Walker opening sample
+    const std::uint64_t door_count=1;
+    const auto openings_handle=nodus_tensor_create(NODUS_DTYPE_F64,1,&door_count);
+    const double observed_opening=0.;
+    CHECK(openings_handle&&nodus_tensor_write(openings_handle,0,&observed_opening,sizeof(observed_opening))==sizeof(observed_opening));
+    plan_ports.send(17,openings_handle);
     plan_ports.available[16]=true;
     plan_ports.available[13]=true;plan_ports.run(*pather);
     CHECK(plan_ports.outputs[13].size()==1);

@@ -10,6 +10,7 @@
 #include <set>
 #include <stdexcept>
 #include <functional>
+#include <span>
 #include <tuple>
 
 namespace studio::navigation {
@@ -38,6 +39,11 @@ struct ObjectFace {
     Vec center{},normal{};
     double radius{};
 };
+struct MovingDoorLeaf {
+    int portal{},ordinal{};
+    Door motion;
+    std::vector<Collider> colliders;
+};
 struct Card {
     std::vector<Room> rooms;
     std::vector<Portal> doors;
@@ -50,6 +56,27 @@ struct Card {
     std::string object_archive;
     std::vector<ObjectFace> object_faces;
     std::vector<Collider> object_occluders;
+    std::uint32_t door_opening_count{};
+    std::vector<MovingDoorLeaf> moving_leaves;
+    // The walker's existing opening fractions and the authored hinge/track
+    // drive exactly the same physical collider transformation as walking.
+    std::vector<Collider> posed_leaves(std::span<const double> openings,int selected) const {
+        std::vector<Collider> result;
+        std::vector<Mat> poses;
+        if(openings.size()!=door_opening_count)return result;
+        for(const auto& leaf:moving_leaves) {
+            if(leaf.portal==selected)continue;
+            auto door=leaf.motion;
+            door.value=door.target=door.initial+(door.open-door.initial)*openings[leaf.ordinal];
+            poses.resize(std::size_t(door.pose)+std::max(1,door.panels),identity);
+            door.update(0.,poses);
+            for(auto box:leaf.colliders) {
+                box.update(poses[box.pose]);
+                result.push_back(box);
+            }
+        }
+        return result;
+    }
     // The world owns the actual tread surfaces. Associate them with the
     // authored floor-changing portal by its 3D flight centerline. A keyed
     // car is a different kind of opening and has no staircase footprint.
@@ -86,19 +113,20 @@ struct Card {
         if (id<int(doors.size())) return doors[id].at(room);
         return buttons.at(id-doors.size()).approach;
     }
-    bool clear_opening_leg(const Vec& from,const Vec& to) const {
+    bool clear_opening_leg(const Vec& from,const Vec& to,std::span<const Collider> dynamic={}) const {
         const auto steps=std::max(1,int(std::ceil(std::hypot(to[0]-from[0],to[2]-from[2])/(WalkState::radius*.25))));
         for (int i=0;i<=steps;++i) {
             const auto p=from+(to-from)*(double(i)/steps);
-            for (const auto& box:solids) {
+            const auto obstructed=[&](const Collider& box) {
                 if (box.maximum[1]<=p[1]+1e-5 || box.minimum[1]>=p[1]+WalkActor::eye_height+WalkState::radius ||
-                    !WalkState::overlaps(box,p[0],p[2])) continue;
-                if (!WalkState::step_support(box,p[1])) return false;
-            }
+                    !WalkState::overlaps(box,p[0],p[2])) return false;
+                return !WalkState::step_support(box,p[1]);
+            };
+            if(std::ranges::any_of(solids,obstructed)||std::ranges::any_of(dynamic,obstructed))return false;
         }
         return true;
     }
-    Vec approach(int room,int id) const {
+    Vec approach(int room,int id,std::span<const Collider> dynamic={}) const {
         if (id>=int(doors.size())) return buttons.at(id-doors.size()).approach;
         const auto& portal=doors[id];
         if (portal.travel>0.) return portal.at(room);
@@ -121,11 +149,12 @@ struct Card {
                     const auto approach=center+offset, beyond=center-offset;
                     if (!supported(room,approach) || supported(other,approach) ||
                         !supported(other,beyond) || supported(room,beyond)) continue;
-                    const bool blocked=std::ranges::any_of(solids,[&](const Collider& box) {
+                    const auto obstructed=[&](const Collider& box) {
                         return box.maximum[1]>approach[1]+WalkState::step_height &&
                                box.minimum[1]<approach[1]+WalkActor::eye_height+WalkState::radius &&
                                WalkState::overlaps(box,approach[0],approach[2]);
-                    });
+                    };
+                    const bool blocked=std::ranges::any_of(solids,obstructed)||std::ranges::any_of(dynamic,obstructed);
                     if (!blocked) return approach;
                 }
             }
@@ -134,7 +163,7 @@ struct Card {
     }
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        const unsigned version=object_archive.empty()?5:6;
+        const unsigned version=door_opening_count?7:object_archive.empty()?5:6;
         house::open_settings(w,house::magic("PATH"),version);
         w(spawn)(std::uint64_t(rooms.size()));
         for (const auto& r:rooms) w(r.name)(r.floor);
@@ -144,13 +173,20 @@ struct Card {
             for(const auto& face:object_faces)
                 w(face.identity)(face.owner)(face.room)(face.pose)(face.center)(face.normal)(face.radius);
         }
+        if(version>=7) {
+            w(door_opening_count)(std::uint64_t(moving_leaves.size()));
+            for(const auto& leaf:moving_leaves) {
+                const auto& door=leaf.motion;
+                w(leaf.portal)(leaf.ordinal)(door.pose)(door.panels)(door.axis)(door.hinge)(door.initial)(door.open)(door.track)(leaf.colliders);
+            }
+        }
         return w.ok;
     }
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
         std::uint64_t count{};
         std::uint32_t magic{},version{};
-        if (!r(magic)(version).ok || magic!=house::magic("PATH") || version<3 || version>6 || !r(spawn)(count).ok ||
+        if (!r(magic)(version).ok || magic!=house::magic("PATH") || version<3 || version>7 || !r(spawn)(count).ok ||
             !count || count>4096 || spawn<0 || spawn>=int(count)) return false;
         rooms.resize(size_t(count));
         for (auto& room:rooms) if (!r(room.name)(room.floor).ok || room.name.empty()) return false;
@@ -160,7 +196,7 @@ struct Card {
         if (version>=5 && !r(stair_treads).ok) return false;
         if(version>=6) {
             std::uint64_t faces{};
-            if(!r(object_archive)(object_occluders)(faces).ok || object_archive.empty() || faces>100000)return false;
+            if(!r(object_archive)(object_occluders)(faces).ok || (object_archive.empty()&&(version==6||faces||!object_occluders.empty())) || faces>100000)return false;
             object_faces.resize(static_cast<std::size_t>(faces));
             for(auto& face:object_faces) {
                 if(!r(face.identity)(face.owner)(face.room)(face.pose)(face.center)(face.normal)(face.radius).ok ||
@@ -169,6 +205,23 @@ struct Card {
                    !std::ranges::all_of(face.center,[](double v){return std::isfinite(v);}) ||
                    !std::ranges::all_of(face.normal,[](double v){return std::isfinite(v);}) ||
                    std::abs(dot(face.normal,face.normal)-1.)>1e-5)return false;
+            }
+        }
+        door_opening_count=0;moving_leaves.clear();
+        if(version>=7) {
+            std::uint64_t leaves{};
+            if(!r(door_opening_count)(leaves).ok||!door_opening_count||door_opening_count>65536||leaves>door_opening_count)return false;
+            moving_leaves.resize(static_cast<std::size_t>(leaves));
+            for(auto& leaf:moving_leaves) {
+                auto& door=leaf.motion;
+                if(!r(leaf.portal)(leaf.ordinal)(door.pose)(door.panels)(door.axis)(door.hinge)(door.initial)(door.open)(door.track)(leaf.colliders).ok ||
+                   leaf.portal<0||leaf.portal>=int(doors.size())||leaf.ordinal<0||leaf.ordinal>=int(door_opening_count)||door.pose<=0||
+                   door.pose>1000000||door.panels<0||door.panels>1024||!std::isfinite(door.initial)||!std::isfinite(door.open))return false;
+                if(!std::ranges::all_of(door.axis,[](double v){return std::isfinite(v);}) ||
+                   !std::ranges::all_of(door.hinge,[](double v){return std::isfinite(v);}))return false;
+                if(!door.track.empty() && (door.panels<1||door.initial<0.||door.initial>1.||door.open<0.||door.open>1.||
+                   std::ranges::any_of(door.track,[&](const auto& frame){return frame.size()<=std::size_t(door.panels); })))return false;
+                for(const auto& box:leaf.colliders)if(box.pose<door.pose||box.pose>=door.pose+std::max(1,door.panels))return false;
             }
         }
         for (const auto& tread:stair_treads)
@@ -192,6 +245,7 @@ class RoomSearch {
     std::vector<int> ends_;
     std::vector<int> predecessor_;
     std::vector<Vec> locations_;
+    std::vector<Collider> dynamic_;
     std::vector<double> offsets_;
     int width_{},height_{},cursor_{},source_{};
     double x0_{},z0_{};
@@ -251,16 +305,18 @@ public:
     // Search from an observed actor's feet to an existing destination.
     // Both endpoints are sampled against the same room grid as the cached
     // portal distances. The actor's position is never edited by the search.
-    void begin_from(const Card& card,int r,const Vec& feet,int destination) {
+    void begin_from(const Card& card,int r,const Vec& feet,int destination,std::vector<Collider> dynamic={}) {
         begin(card,r,{destination},0);
+        dynamic_=std::move(dynamic);
         actor_start_=true;
-        locations_[0]=card.approach(r,destination);
+        locations_[0]=card.approach(r,destination,dynamic_);
         locations_.insert(locations_.begin(),feet);
         ends_.assign(2,-1);
         offsets_.assign(2,inf);
     }
-    void begin_to(const Card& card,int r,const Vec& feet,const Vec& destination) {
+    void begin_to(const Card& card,int r,const Vec& feet,const Vec& destination,std::vector<Collider> dynamic={}) {
         begin(card,r,{},0);
+        dynamic_=std::move(dynamic);
         actor_start_=object_end_=true;
         locations_={feet,destination};
         ends_.assign(2,-1);
@@ -279,6 +335,7 @@ public:
     }
     int source() const { return source_; }
     double metres(int i) const { return ends_[i]<0 ? inf : cost_[ends_[i]]+offsets_[i]; }
+    std::span<const Collider> dynamic_obstacles() const {return dynamic_;}
     std::vector<Vec> path(int destination) const {
         std::vector<Vec> points;
         if (destination<0 || destination>=int(ends_.size()) || cost_.empty() ||
@@ -308,8 +365,9 @@ public:
                 for (const auto& s:card.rooms[room].floor)
                     if (s.contains(x(c),z(c))) { floor_[c]=s.origin[1]; break; }
             } else if (phase_==1) {
-                if (cursor_==int(card.solids.size())) { cursor_=0; ++phase_; continue; }
-                const auto& b=card.solids[cursor_++];
+                if (cursor_==int(card.solids.size()+dynamic_.size())) { cursor_=0; ++phase_; continue; }
+                const auto index=std::size_t(cursor_++);
+                const auto& b=index<card.solids.size()?card.solids[index]:dynamic_[index-card.solids.size()];
                 const double pad=WalkState::radius*b.radius_scale;
                 const int x1=std::max(0,int(std::floor((b.minimum[0]-pad-x0_)/pitch)));
                 const int z1=std::max(0,int(std::floor((b.minimum[2]-pad-z0_)/pitch)));
@@ -488,11 +546,12 @@ public:
         current_=next; ++visits_[next];
         return true;
     }
-    JourneyHeader begin_journey(JourneyRequest q, RoomSearch& search) const {
+    JourneyHeader begin_journey(JourneyRequest q, RoomSearch& search,std::vector<Collider> dynamic={}) const {
         if(!player_seen_)return JourneyHeader{q.ticket,q.room,q.portal};
-        return begin_actor_journey(q,search,player_,current_);
+        return begin_actor_journey(q,search,player_,current_,std::move(dynamic));
     }
-    JourneyHeader begin_actor_journey(JourneyRequest q,RoomSearch& search,const Position& actor,int room) const {
+    JourneyHeader begin_actor_journey(JourneyRequest q,RoomSearch& search,const Position& actor,int room,
+                                      std::vector<Collider> dynamic={}) const {
         JourneyHeader result{q.ticket,q.room,q.portal};
         if (q.room!=room || room_at(actor,room)!=room || !attached(q.room,q.portal)) return result;
         const int via=waypoint(q.room,q.portal,actor);
@@ -501,11 +560,11 @@ public:
         result.action=via==q.portal ? JourneyAction::approach_portal : JourneyAction::approach_button;
         result.threshold=via==q.portal ? card.doors[q.portal].at(q.room) : card.point(q.room,via);
         result.departure_eye={actor.x,actor.y,actor.z};
-        search.begin_from(card,q.room,{actor.x,actor.y-actor.height,actor.z},via);
+        search.begin_from(card,q.room,{actor.x,actor.y-actor.height,actor.z},via,std::move(dynamic));
         return result;
     }
     JourneyHeader begin_object_journey(const ObjectJourneyRequest& q,RoomSearch& search,const Vec& source_eye,
-                                       const std::function<std::optional<Mat>(int)>& pose_at) const {
+                                       const std::function<std::optional<Mat>(int)>& pose_at,std::vector<Collider> dynamic={}) const {
         JourneyHeader result{q.ticket,q.room,-1};
         if(!player_seen_ || q.room!=current_ || q.room<0 || q.room>=int(card.rooms.size()) ||
            q.side>ObjectSide::opposite || !std::ranges::all_of(q.direction,[](double x){return std::isfinite(x);}) ||
@@ -594,7 +653,7 @@ public:
         result.threshold=selected->center;
         result.departure_eye=eye;
         std::snprintf(result.object,sizeof(result.object),"%s",selected->identity.c_str());
-        search.begin_to(card,q.room,{player_.x,player_.y-player_.height,player_.z},*target);
+        search.begin_to(card,q.room,{player_.x,player_.y-player_.height,player_.z},*target,std::move(dynamic));
         return result;
     }
     std::vector<Vec> complete_journey(const JourneyHeader& plan,const RoomSearch& search) const {
@@ -606,7 +665,8 @@ public:
         if (points.empty() || plan.action==JourneyAction::approach_button || plan.action==JourneyAction::approach_object) return points;
         const auto& portal=card.doors[plan.portal];
         const auto exit=portal.at(plan.destination_room);
-        const auto approach=card.approach(plan.room,plan.portal);
+        const auto dynamic=search.dynamic_obstacles();
+        const auto approach=card.approach(plan.room,plan.portal,dynamic);
         const auto direction=portal.travel>0. ? exit-portal.at(plan.room) :
             (std::hypot(approach[0]-exit[0],approach[2]-exit[2])>.1 ? exit-approach : exit-points.back());
         const auto heading=std::atan2(direction[2],direction[0]);
@@ -627,19 +687,20 @@ public:
                     if (std::abs(floor.origin[1]-exit[1])>WalkState::step_height ||
                         !floor.contains(target[0],target[2])) continue;
                     target[1]=floor.origin[1];
-                    const bool blocked=std::ranges::any_of(card.solids,[&](const Collider& box) {
+                    const auto obstructed=[&](const Collider& box) {
                         return box.maximum[1]>target[1]+WalkState::step_height &&
                                box.minimum[1]<target[1]+WalkActor::eye_height+WalkState::radius &&
                                WalkState::overlaps(box,target[0],target[2]);
-                    });
+                    };
+                    const bool blocked=std::ranges::any_of(card.solids,obstructed)||std::ranges::any_of(dynamic,obstructed);
                     if (!blocked) {
                         const bool aligned=portal.travel<=0. && std::hypot(approach[0]-exit[0],approach[2]-exit[2])>.1 &&
                             std::hypot(approach[0]-points.back()[0],approach[2]-points.back()[2])<.2;
                         // Endpoint clearance does not establish a traversable
                         // opening. Check the actual connecting legs against the
                         // same body margins as Walk / Collide.
-                        if (portal.travel<=0. && (!card.clear_opening_leg(aligned?approach:points.back(),exit) ||
-                            !card.clear_opening_leg(exit,target) || (aligned && !card.clear_opening_leg(points.back(),approach)))) continue;
+                        if (portal.travel<=0. && (!card.clear_opening_leg(aligned?approach:points.back(),exit,dynamic) ||
+                            !card.clear_opening_leg(exit,target,dynamic) || (aligned && !card.clear_opening_leg(points.back(),approach,dynamic)))) continue;
                         if (aligned)
                             points.push_back(approach);
                         points.push_back(exit);
