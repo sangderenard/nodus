@@ -42,6 +42,7 @@ ROOM_ANSWER_SIZE = 8 + PAGE_SIZE + 4
 HAL_ORDER = struct.Struct("<Q192s")
 HAL_REPLY = struct.Struct("<QIiiI3d512s")
 GEOMETRY_HEADER = struct.Struct("<IIIIQQQII")
+PANORAMA_VARIANT = struct.Struct("<IIQQIIIIII")
 
 
 class GeometryDelivery:
@@ -509,6 +510,34 @@ def handler_for(transport, recordings, token):
             metadata = json.loads((take / "panorama.json").read_text())
             if metadata["ticket"] != ticket or metadata["width"] != 2 * metadata["height"] or metadata["height"] <= 0:
                 return None
+            # A completed native variant receipt certifies the same recorded
+            # camera, environment and geometry. Prefer its best arrival tier;
+            # the original take remains the authority for navigation.
+            best = None
+            provenance = ("eye", "room", "environment", "geometry_reference")
+            if all(metadata.get(key) is not None for key in provenance):
+                for directory in (take / "variants").glob("arrival-q*-e0-w*"):
+                    try:
+                        magic, version, node, ordinal, quality, exposure, width, height, status, reserved = (
+                            PANORAMA_VARIANT.unpack((directory / "variant.native").read_bytes())
+                        )
+                        if (magic != int.from_bytes(b"VCQV", "little") or version != 1 or node != ticket
+                                or ordinal != 2**64 - 1 or not quality or exposure or status != 1 or reserved
+                                or width != 2 * height or not 0 < height <= 4096 or width < metadata["width"]
+                                or directory.name != f"arrival-q{quality}-e0-w{width}"):
+                            continue
+                        variant = json.loads((directory / "panorama.json").read_text())
+                        image = directory / "panorama.webp"
+                        if (variant["ticket"] == ticket and variant["width"] == width and variant["height"] == height
+                                and all(variant.get(key) == metadata[key] for key in provenance)
+                                and image.is_file() and image.stat().st_size):
+                            rank = (quality, width)
+                            if best is None or rank > best[0]:
+                                best = rank, image
+                    except (OSError, ValueError, TypeError, KeyError, struct.error):
+                        continue
+            if best is not None:
+                return best[1]
             for filename in ("panorama.webp", "panorama.png"):
                 image = take / filename
                 if image.is_file() and image.stat().st_size:
@@ -954,9 +983,19 @@ def handler_for(transport, recordings, token):
                 path = panorama_file(ticket) if result.get("recording") else None
                 if path is None:
                     return self.json(404, {"error": "Panorama not baked"})
+                tier = "coarse" if path.parent.name == f"take-{ticket}" else path.parent.name
+                etag = f'"{ticket}-{tier}"'
+                if self.headers.get("If-None-Match") == etag:
+                    self.send_response(304)
+                    self.send_header("ETag", etag)
+                    self.send_header("Cache-Control", "no-cache")
+                    self.end_headers()
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", "image/webp" if path.suffix == ".webp" else "image/png")
                 self.send_header("Content-Length", str(path.stat().st_size))
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", "no-cache")
                 self.end_headers()
                 with path.open("rb") as image:
                     shutil.copyfileobj(image, self.wfile)

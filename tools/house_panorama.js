@@ -73,9 +73,12 @@ export class PanoramaViewer {
     new ResizeObserver(()=>this.updateLens()).observe(canvas);
   }
 
-  async load(blob){
+  async load(blob,accept=()=>true){
     const image=await createImageBitmap(blob);
-    try{this.upload(image,false);this.updateLens();}finally{image.close();}
+    try{
+      if(!accept())return false;
+      this.upload(image,false);this.updateLens();return true;
+    }finally{image.close();}
   }
 
   upload(image,dynamic=true){

@@ -76,6 +76,7 @@
   });
   let panoramaViewer = null;
   let cameraPose = null;
+  let panoramaRefreshTimer=null, panoramaRevision=0;
   let avatarIdentity=sessionStorage.getItem("marbleAvatar");
   if(!avatarIdentity) {
     avatarIdentity="web-"+crypto.randomUUID();
@@ -92,13 +93,14 @@
   const title = s => s.replaceAll("_", " ");
   const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
   async function request(url, options = {}) {
+    const {background=false,...fetchOptions}=options;
     const headers = new Headers(options.headers);
     if (token) headers.set("Authorization", "Bearer " + token);
     const target=new URL(url.replace(/^\//, ""), location.href);
     let response;
     for(let attempt=0;;attempt++) {
-      response=await fetch(target,{cache:"no-store",...options,headers});
-      if((options.method??"GET")==="GET" && [502,503,504].includes(response.status) && attempt<30) {
+      response=await fetch(target,{cache:"no-store",...fetchOptions,headers});
+      if(!background && (options.method??"GET")==="GET" && [502,503,504].includes(response.status) && attempt<30) {
         status.textContent="Waiting for the house service";
         await delay(2000);
         continue;
@@ -110,6 +112,7 @@
       throw Error("Enter the access token to connect");
     }
     const contentType=response.headers.get("Content-Type")??"";
+    if(response.status===304 && headers.has("If-None-Match"))return response;
     if(!response.ok) {
       const message=contentType.includes("application/json")?(await response.json()).error:null;
       throw Error(message||response.statusText||`House service returned HTTP ${response.status}`);
@@ -296,6 +299,7 @@
     const height = Number(response.headers.get("X-Frame-Height"));
     const pixels = new Uint8ClampedArray(await response.arrayBuffer());
     if (!width || !height || pixels.length !== width * height * 4) throw Error("Incomplete display frame");
+    stopPanoramaRefresh();
     cameraPose=null;
     if(width===2*height) {
       if(!panoramaViewer) {
@@ -314,12 +318,40 @@
     return true;
   }
   function closePanorama() {
+    stopPanoramaRefresh();
     panorama.hidden = lensControls.hidden = true;
     portalActions.hidden=directionButton.hidden=true;
     canvas.hidden = false;
   }
+  function stopPanoramaRefresh() {
+    clearTimeout(panoramaRefreshTimer);
+    panoramaRevision++;
+  }
+  function watchPanorama(result,etag,revision) {
+    if(!etag)return;
+    const current=()=>revision===panoramaRevision &&
+      cameraPose?.recording===result.ticket && cameraPose.frame===null && !panorama.hidden;
+    const refresh=async()=>{
+      if(!current())return;
+      if(!busy)try {
+        const response=await request(result.panorama,{background:true,headers:{"If-None-Match":etag}});
+        if(response.status!==304) {
+          const next=response.headers.get("ETag");
+          if(next && next!==etag &&
+              await panoramaViewer.load(await response.blob(),()=>current()&&!busy)) {
+            etag=next;
+            drawPortalActions();
+          }
+        }
+      } catch(_) { /* Keep presenting the current complete exposure. */ }
+      if(current())panoramaRefreshTimer=setTimeout(refresh,5000);
+    };
+    panoramaRefreshTimer=setTimeout(refresh,5000);
+  }
   async function showPanorama(result) {
     if (!result.panorama) return;
+    stopPanoramaRefresh();
+    const revision=panoramaRevision;
     try {
       if (!panoramaViewer) {
         const {PanoramaViewer} = await import("./assets/house_panorama.js");
@@ -333,6 +365,7 @@
       if(page?.room_decisions&&result.reached&&cameraPose)sessionStorage.setItem("marbleNode",JSON.stringify({room:cameraPose.room,node:result.ticket}));
       presented();
       drawPortalActions();
+      watchPanorama(result,response.headers.get("ETag"),revision);
       return true;
     } catch (error) {
       closePanorama();
@@ -344,6 +377,7 @@
     const node=recordingsList.find(item=>item.ticket===page?.current_node && item.arrival_room===page.room && item.panorama);
     if(node) return await showPanorama(node);
     if(page?.current_node!==0)return false;
+    stopPanoramaRefresh();
     // The root has no arrival take. Its first recorded departure is a
     // genuine panoramic frame with an exact camera sidecar.
     const root=recordingsList.filter(item=>item.source_node===0 &&
@@ -369,6 +403,7 @@
     return true;
   }
   async function play(result) {
+    stopPanoramaRefresh();
     traversalPaused=false;
     pauseTraversal.textContent="Pause traversal";
     try { await playFrames(result); }
