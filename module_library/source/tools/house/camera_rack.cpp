@@ -1001,8 +1001,8 @@ private:
         }
         // The bake camera has its own input and full-sphere exposure. The
         // live camera retains its filtered view and never consumes bake poses.
-        if (s_.independent_bake && display_live_ && !frame_due_ && phong_views_.empty() &&
-            (!last_frame_bake_ || !live_view_pending_)) {
+        if (s_.independent_bake && !frame_due_ && phong_views_.empty() &&
+            (!display_live_ || !last_frame_bake_ || !live_view_pending_)) {
             std::vector<double> signal;
             if (receive(p,25,signal)) {
                 if (signal.size()<6 || (signal.size()-6)%16)

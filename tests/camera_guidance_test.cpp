@@ -374,4 +374,16 @@ int main() {
     assert(two.take<FrameOrder>(18)[3]==-3.);
     two.run(*independent);
     assert(two.outputs[18].empty() && two.outputs[26].empty());
+    // The independent VCR camera keeps its explicit spherical size when no
+    // native desktop is connected, including multiple consecutive samples.
+    two.input(10,NodusShellDisplayInfo{});
+    two.tensor(11,{1.,2.,3.,0.,0.,1.});
+    for(double x:{11.,12.}) {
+        two.tensor(25,{x,20.,30.,1.,0.,0.});
+        two.run(*independent);
+        assert(latest(two,26).plan.eye[0]==x);
+        const auto order=two.take<FrameOrder>(18);
+        assert(order[0]==640. && order[1]==320. && order[3]==-double(1u<<phong_bake_feed));
+        assert(two.outputs[3].empty() && two.outputs[23].empty());
+    }
 }
