@@ -4,6 +4,10 @@
 // retained pose instead of constructing a second scene filter.
 #include "pose_change.h"
 #include <array>
+#include <algorithm>
+#include <limits>
+#include <span>
+#include <vector>
 #include <cmath>
 #include <numbers>
 
@@ -67,4 +71,92 @@ inline double studio_view_radius_scale(const StudioViewMatrix& m) {
     double bound=0.;for(const auto& a:cols){double row=0.;for(const auto& b:cols)row+=std::abs(studio_view_dot(a,b));bound=std::max(bound,row);}
     return std::sqrt(bound);
 }
+template<class Center>
+inline std::vector<std::size_t> studio_view_occluded(std::span<const double> bounds,std::span<const double> boxes,
+    std::span<const double> pose,std::span<const double> visible,Center center_for,std::span<const double> lens,double& covered_depth) {
+    const auto add=[](const StudioViewVector& a,const StudioViewVector& b){return StudioViewVector{a[0]+b[0],a[1]+b[1],a[2]+b[2]};};
+    const auto sub=[](const StudioViewVector& a,const StudioViewVector& b){return StudioViewVector{a[0]-b[0],a[1]-b[1],a[2]-b[2]};};
+    const auto scale=[](const StudioViewVector& a,double k){return StudioViewVector{a[0]*k,a[1]*k,a[2]*k};};
+    struct Face {
+        StudioViewVector outward;
+        double depth;
+        std::array<StudioViewVector,4> sides;
+    };
+    // Keep a margin for the GPU's float transforms and depth tests.
+    constexpr double margin = .001;
+    const StudioViewVector eye{pose[0],pose[1],pose[2]}, forward{pose[3],pose[4],pose[5]};
+    std::vector<Face> faces;
+    // A closed view can be covered by several faces together. Intersect each
+    // face cone with the top and bottom rays of the viewport. Convexity proves
+    // every ray between them, without sampling across a narrow gap.
+    struct Strip { double left,right,depth; };
+    std::vector<Strip> strips;
+    const auto right=studio_view_unit(studio_view_cross(forward,{0.,1.,0.})),up=studio_view_cross(right,forward);
+    const double ty=std::tan(lens[0]*std::numbers::pi/360.),tx=ty*lens[1];
+    for (std::size_t offset=0; offset<boxes.size(); offset+=12) {
+        const auto box = boxes.subspan(offset,12);
+        const auto center = sub(StudioViewVector{box[0],box[1],box[2]},eye);
+        const StudioViewVector axes[]{{box[3],box[4],box[5]}, {box[6],box[7],box[8]}, {box[9],box[10],box[11]}};
+        for (int axis=0; axis<3; ++axis) for (double sign : {-1.,1.}) {
+            const auto normal = studio_view_unit(scale(studio_view_cross(axes[(axis+1)%3],axes[(axis+2)%3]),sign));
+            const auto face = add(center,scale(axes[axis],sign));
+            const auto depth = -studio_view_dot(normal,face);
+            if (depth <= margin) continue;
+            const auto& u = axes[(axis+1)%3];
+            const auto& v = axes[(axis+2)%3];
+            const std::array<StudioViewVector,4> corners{sub(sub(face,u),v),sub(add(face,u),v),add(add(face,u),v),add(sub(face,u),v)};
+            if (std::any_of(corners.begin(),corners.end(),[&](const StudioViewVector& corner) {
+                const auto distance = studio_view_dot(corner,forward);
+                return distance < .055+margin || distance > 175.-margin;
+            })) continue;
+            Face planes{normal,depth,{}};
+            for (std::size_t edge=0; edge<corners.size(); ++edge) {
+                const auto side = studio_view_unit(studio_view_cross(corners[edge],corners[(edge+1)%4]));
+                planes.sides[edge] = studio_view_dot(side,face) < 0 ? scale(side,-1.) : side;
+            }
+            faces.push_back(planes);
+            double zmin=175.,zmax=0.;
+            for (const auto& corner : corners) {
+                zmin=std::min(zmin,studio_view_dot(corner,forward));
+                zmax=std::max(zmax,studio_view_dot(corner,forward));
+            }
+            Strip span{-tx,tx,zmax};
+            for (const auto& side : planes.sides) {
+                const double slope=studio_view_dot(side,right);
+                const double limit=margin/zmin+ty*std::abs(studio_view_dot(side,up))-studio_view_dot(side,forward);
+                if (slope>0.) span.left=std::max(span.left,limit/slope);
+                else if (slope<0.) span.right=std::min(span.right,limit/slope);
+                else if (limit>0.) { span.left=span.right; break; }
+            }
+            if (span.left<span.right) strips.push_back(span);
+        }
+    }
+    std::sort(strips.begin(),strips.end(),[](auto a,auto b){return a.depth<b.depth;});
+    covered_depth=std::numeric_limits<double>::infinity();
+    double edge=-tx;
+    for (std::size_t n=0;n<strips.size();++n) {
+        if (strips[n].left>edge || strips[n].right<=edge) continue;
+        // A newly bridged gap can connect previously disjoint, nearer strips.
+        double previous;
+        do {
+            previous=edge;
+            for (std::size_t k=0;k<=n;++k) if (strips[k].left<=edge) edge=std::max(edge,strips[k].right);
+        } while (edge>previous);
+        if (edge>=tx) { covered_depth=strips[n].depth; break; }
+    }
+    std::vector<std::size_t> hidden;
+    for (std::size_t i=0; i<visible.size(); ++i) {
+        const auto instance = bounds.subspan(5*i,5);
+        if (!visible[i] || instance[4] > 0.) continue;
+        const auto center = sub(center_for(instance),eye);
+        const auto radius = instance[3]+margin;
+        if (studio_view_dot(center,forward)-radius>covered_depth || std::any_of(faces.begin(),faces.end(),[&](const Face& face) {
+            return studio_view_dot(face.outward,center) <= -face.depth-radius &&
+                   std::all_of(face.sides.begin(),face.sides.end(),
+                               [&](const StudioViewVector& side) { return studio_view_dot(side,center) >= radius; });
+        })) hidden.push_back(i);
+    }
+    return hidden;
+}
+
 }

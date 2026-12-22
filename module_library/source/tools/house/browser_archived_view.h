@@ -62,6 +62,28 @@ public:
                 material_by_instance[pair[0]]=std::int32_t(pair[1]);
             }
         }
+        std::vector<double> visible(placements_.size(),1.);
+        std::vector<double> posed;
+        if(!same_view) {
+            posed=bounds_;
+            for(std::size_t i=0;i<placements_.size();++i) {
+                auto bound=std::span<double>(posed).subspan(i*5,5);
+                const auto& placed=placements_[i];const auto& pose=poses->at(placed.instance.pose);
+                StudioViewVector center{bound[0],bound[1],bound[2]};
+                if(bound[4]>0. && placed.instance.pose>0) {
+                    center=studio_view_transformed(pose,center,1.);bound[3]*=studio_view_radius_scale(pose);
+                } else if(bound[4]<0. && placed.instance.pose>0) {
+                    for(int axis=0;axis<3;++axis)center[axis]+=pose[12+axis];
+                }
+                std::copy(center.begin(),center.end(),bound.begin());bound[4]=0.;
+                if(latest->contains(placed.first)) {bound[4]=1.;continue;}
+                visible[i]=frustum.intersects(center,bound[3]);
+            }
+            const std::array<double,6> camera{source->eye[0],source->eye[1],source->eye[2],presented.direction[0],presented.direction[1],presented.direction[2]};
+            const std::array<double,2> lens{view[phong_view_fov],double(width)/height};double covered_depth{};
+            const auto hidden=studio_view_occluded(posed,occluders_,camera,visible,[](auto b){return StudioViewVector{b[0],b[1],b[2]};},lens,covered_depth);
+            for(const auto index:hidden)visible[index]=0.;
+        }
         struct Selected {std::uint32_t vertices{};std::vector<Instance> instances;};
         failure_="selected geometry";
         std::map<std::uint32_t,Selected> selected;
@@ -76,15 +98,7 @@ public:
             if(const auto modified=latest->find(placed.first);modified!=latest->end())vertices=modified->second.vertices;
             if(!vertices)continue;
             if(same_view) {if(view[phong_view_header+i]<=0.)continue;}
-            else {
-                StudioViewVector center{bounds_[5*i],bounds_[5*i+1],bounds_[5*i+2]};auto radius=bounds_[5*i+3];
-                if(bounds_[5*i+4]!=0. && placed.instance.pose>0) {
-                    center=studio_view_transformed(pose,center,1.);radius*=studio_view_radius_scale(pose);
-                }
-                // An actual changed mesh may extend beyond its authored
-                // sphere. Keep that range, just as the live mesh filter does.
-                if(latest->find(placed.first)==latest->end() && !frustum.intersects(center,radius))continue;
-            }
+            else if(!visible[i])continue;
             auto& group=selected[placed.first];if(group.vertices && group.vertices!=vertices)return {};
             group.vertices=vertices;auto instance=placed.instance;
             if(const auto changed=material_by_instance.find(std::uint32_t(i));changed!=material_by_instance.end())instance.material=changed->second;
@@ -99,9 +113,13 @@ public:
         std::vector<BrowserPreviewRange> ranges;ranges.reserve(selected.size());
         failure_="selected geometry capacity";
         for(const auto& [first,group]:selected) {
-            if(group.vertices>(19ull<<20)/24-draw.vertices || group.instances.size()>(4ull<<20)/sizeof(Instance)-draw.instances)return {};
             ranges.push_back({first,draw.vertices,group.vertices,draw.instances,group.instances.size()});
             draw.vertices+=group.vertices;draw.instances+=group.instances.size();
+        }
+        if(draw.vertices>(19ull<<20)/24 || draw.instances>(4ull<<20)/sizeof(Instance)) {
+            std::fprintf(stderr,"[browser archive view] selected %llu mesh bytes, %llu instance bytes, %llu ranges exceed card capacity\n",
+                (unsigned long long)(draw.vertices*24),(unsigned long long)(draw.instances*sizeof(Instance)),(unsigned long long)draw.ranges);
+            return {};
         }
         // A view over the same exact source and selected range list needs
         // only the new camera matrices. No mesh/pose/material retransfer.
@@ -207,7 +225,13 @@ private:
         if(std::ifstream file(filter_package/"blueprint-geometry-bounds.f64",std::ios::binary);file) {
             bounds.resize(placements.size()*5);if(!file.read(reinterpret_cast<char*>(bounds.data()),std::streamsize(bounds.size()*sizeof(double))) || file.peek()!=EOF)return false;
         }
-        package_=package;placements_=std::move(placements);bounds_=std::move(bounds);return true;
+        std::vector<double> occluders;
+        if(std::ifstream file(filter_package/"blueprint-geometry-occluders.f64",std::ios::binary|std::ios::ate);file) {
+            const auto bytes=file.tellg();if(bytes<0 || bytes%std::streamoff(12*sizeof(double)))return false;
+            occluders.resize(std::size_t(bytes)/sizeof(double));file.seekg(0);
+            if(!occluders.empty() && !file.read(reinterpret_cast<char*>(occluders.data()),bytes))return false;
+        }
+        package_=package;placements_=std::move(placements);bounds_=std::move(bounds);occluders_=std::move(occluders);return true;
     }
     static std::optional<std::vector<std::uint8_t>> read_input(const std::filesystem::path& log,RecordedGeometryReference source,
         std::uint64_t channel,std::uint64_t maximum) {
@@ -220,7 +244,7 @@ private:
     }
     std::optional<RenderPackageArchive> package_;
     std::vector<Placement> placements_;
-    std::vector<double> bounds_;
+    std::vector<double> bounds_,occluders_;
     const char* failure_="";
 };
 }

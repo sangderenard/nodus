@@ -238,88 +238,8 @@ std::vector<std::size_t> occluded_instances(std::span<const double> bounds, std:
                                            const std::vector<double>& pose, std::span<const double> visible,
                                            const std::map<int,Vec>& translations,
                                            std::span<const double> lens, double& covered_depth) {
-    struct Face {
-        Vec outward;
-        double depth;
-        std::array<Vec,4> sides;
-    };
-    // Keep a margin for the GPU's float transforms and depth tests.
-    constexpr double margin = .001;
-    const Vec eye{pose[0],pose[1],pose[2]}, forward{pose[3],pose[4],pose[5]};
-    std::vector<Face> faces;
-    // A closed view can be covered by several faces together. Intersect each
-    // face cone with the top and bottom rays of the viewport. Convexity proves
-    // every ray between them, without sampling across a narrow gap.
-    struct Strip { double left,right,depth; };
-    std::vector<Strip> strips;
-    const auto right=unit(cross(forward,{0.,1.,0.})),up=cross(right,forward);
-    const double ty=std::tan(lens[0]*std::numbers::pi/360.),tx=ty*lens[1];
-    for (std::size_t offset=0; offset<boxes.size(); offset+=box_values) {
-        const auto box = boxes.subspan(offset,box_values);
-        const auto center = Vec{box[0],box[1],box[2]}-eye;
-        const Vec axes[]{{box[3],box[4],box[5]}, {box[6],box[7],box[8]}, {box[9],box[10],box[11]}};
-        for (int axis=0; axis<3; ++axis) for (double sign : {-1.,1.}) {
-            const auto normal = unit(cross(axes[(axis+1)%3],axes[(axis+2)%3])*sign);
-            const auto face = center+axes[axis]*sign;
-            const auto depth = -dot(normal,face);
-            if (depth <= margin) continue;
-            const auto& u = axes[(axis+1)%3];
-            const auto& v = axes[(axis+2)%3];
-            const std::array<Vec,4> corners{face-u-v,face+u-v,face+u+v,face-u+v};
-            if (std::any_of(corners.begin(),corners.end(),[&](const Vec& corner) {
-                const auto distance = dot(corner,forward);
-                return distance < near_plane+margin || distance > far_plane-margin;
-            })) continue;
-            Face planes{normal,depth,{}};
-            for (std::size_t edge=0; edge<corners.size(); ++edge) {
-                const auto side = unit(cross(corners[edge],corners[(edge+1)%4]));
-                planes.sides[edge] = dot(side,face) < 0 ? side*-1. : side;
-            }
-            faces.push_back(planes);
-            double zmin=far_plane,zmax=0.;
-            for (const auto& corner : corners) {
-                zmin=std::min(zmin,dot(corner,forward));
-                zmax=std::max(zmax,dot(corner,forward));
-            }
-            Strip span{-tx,tx,zmax};
-            for (const auto& side : planes.sides) {
-                const double slope=dot(side,right);
-                const double limit=margin/zmin+ty*std::abs(dot(side,up))-dot(side,forward);
-                if (slope>0.) span.left=std::max(span.left,limit/slope);
-                else if (slope<0.) span.right=std::min(span.right,limit/slope);
-                else if (limit>0.) { span.left=span.right; break; }
-            }
-            if (span.left<span.right) strips.push_back(span);
-        }
-    }
-    std::sort(strips.begin(),strips.end(),[](auto a,auto b){return a.depth<b.depth;});
-    covered_depth=std::numeric_limits<double>::infinity();
-    double edge=-tx;
-    for (std::size_t n=0;n<strips.size();++n) {
-        if (strips[n].left>edge || strips[n].right<=edge) continue;
-        // A newly bridged gap can connect previously disjoint, nearer strips.
-        double previous;
-        do {
-            previous=edge;
-            for (std::size_t k=0;k<=n;++k) if (strips[k].left<=edge) edge=std::max(edge,strips[k].right);
-        } while (edge>previous);
-        if (edge>=tx) { covered_depth=strips[n].depth; break; }
-    }
-    std::vector<std::size_t> hidden;
-    for (std::size_t i=0; i<visible.size(); ++i) {
-        const auto instance = bounds.subspan(5*i,5);
-        if (!visible[i] || instance[4] > 0.) continue;
-        const auto center = instance_center(instance,translations)-eye;
-        const auto radius = instance[3]+margin;
-        if (dot(center,forward)-radius>covered_depth || std::any_of(faces.begin(),faces.end(),[&](const Face& face) {
-            return dot(face.outward,center) <= -face.depth-radius &&
-                   std::all_of(face.sides.begin(),face.sides.end(),
-                               [&](const Vec& side) { return dot(side,center) >= radius; });
-        })) hidden.push_back(i);
-    }
-    return hidden;
+    return studio_view_occluded(bounds,boxes,pose,visible,[&](auto instance){return instance_center(instance,translations);},lens,covered_depth);
 }
-
 // A board: its pins, its step, and a last pin that carries the reason it stopped.
 // The pins the house names on each board (its fibers' flanges, engine_toy's view rack), so its cables are declared by
 // machine and pin: the geometry index, the walker's pose output, the Player Camera, the Geometry Filter.
