@@ -46,6 +46,29 @@
 
 namespace studio::machines {
 namespace {
+std::uint64_t select_archive_target(nodus::gpu::TensorStateLibraryTool& library,const ArchiveLibrarySessionSettings& settings) {
+    if(settings.candidate_targets.empty())return settings.target;
+    if(settings.policy!=nodus::gpu::ProtectedContextPolicy::VerifiedDefaultDc)return 0;
+    nodus::gpu::OpenGLDeviceIdentity actual{};
+    std::string error;
+    const auto previous=wglGetCurrentContext();const auto previous_dc=wglGetCurrentDC();
+    bool available=false;
+    {
+        nodus::gpu::wgl::WglContextOwner probe;
+        available=probe.open({},settings.policy,error) &&
+            nodus::gpu::query_opengl_device_identity(probe.callbacks(),actual)==nodus::gpu::OpenGLIdentityStatus::available && actual.node_mask;
+    }
+    if(previous && !wglMakeCurrent(previous_dc,previous))throw std::runtime_error("Cannot restore previous WGL context after archive identity probe");
+    if(!available)return 0;
+    std::uint64_t selected{};
+    for(const auto candidate:settings.candidate_targets) {
+        const auto identity=library.device_identity(candidate);
+        if(!identity || identity->adapter!=actual.adapter || identity->node_mask!=actual.node_mask)continue;
+        if(selected && selected!=candidate)return 0;
+        selected=candidate;
+    }
+    return selected;
+}
 class ArchiveLibrarySession final : public ITool {
 public:
     const char* id_cstr() const noexcept override{return "archive_library_session";}
@@ -78,8 +101,14 @@ public:
             new nodus::gpu::TensorStateLibraryTool,[](ITool* row){delete row;});
         auto session=std::make_unique<nodus::gpu::KernelLibrarySession>(registry,std::move(library),settings.library_settings);
         if(!*session)return false;
+        const auto target=select_archive_target(session->library(),settings);
+        if(!settings.candidate_targets.empty()) {
+            if(!session->library().restrict_program_targets(settings.program,target?std::vector<std::uint64_t>{target}:std::vector<std::uint64_t>{}))return false;
+            if(target)std::fprintf(stderr,"[archive GL replay] verified library target %llu (%s)\n",static_cast<unsigned long long>(target),session->library().device_name(target-1).c_str());
+            else std::fprintf(stderr,"[archive GL replay] no placed library target matches the actual WGL adapter\n");
+        }
         ArchiveGlReplayJobConfig job{};
-        job.id=settings.job;job.card=settings.workspace.card;job.target=settings.target;job.program=settings.program;
+        job.id=settings.job;job.card=settings.workspace.card;job.target=target;job.program=settings.program;
         job.limits=settings.limits;job.policy=settings.policy;job.variant_result=settings.workspace.variant_result();
         const auto archive=std::filesystem::u8path(settings.workspace.archive);
         job.renderer=[archive](const gp_gl_compute_context& context,const nodus::gpu::OpenGLDeviceIdentity& identity) {
@@ -87,10 +116,10 @@ public:
         };
         // Register its job beside the normal catalogue work row: the library
         // still selects the program/target from the saved placement.
-        if(!session->register_bound_row(job.id,"Assigned archive GL replay",
+        if((target && !session->register_bound_row(job.id,"Assigned archive GL replay",
                [job](nodus::gpu::TensorStateLibraryTool& actual) {
                    return ToolRegistry::Factory::result_type(new ArchiveGlReplayJob(actual,job),[](ITool* row){delete row;});
-               }) ||
+               })) ||
            !register_bound_archive_dispatch(*session,settings.dispatch,settings.workspace.card,job.variant_result))
             return false;
         if(settings.browser && (!session->register_bound_row(settings.job+".browser","Browser Studio preview volunteer",

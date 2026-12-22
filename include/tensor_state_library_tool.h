@@ -52,13 +52,17 @@ public:
     };
     static constexpr std::size_t kRequestWords=12, kReceiptWords=32;
     static constexpr std::uint64_t kCpuTarget = UINT64_MAX;
+    static constexpr std::uint64_t kCardProgramQuota = 1;
     // A placed volunteer lane identifies a transport device, not a Vulkan bank.
     static constexpr std::uint64_t kRemoteTargetBase=std::uint64_t{1}<<63;
     static constexpr bool remote_target(std::uint64_t target) noexcept {
         return target>=kRemoteTargetBase && target!=kCpuTarget;
     }
     // Request U64[12]: op, card, process, address, RAM quota, GPU0 quota,
-    // GPU1 quota, GPU2 quota, flags, reserved... . Put reads its second
+    // GPU1 quota, GPU2 quota, flags, reserved... . A Card with flag
+    // kCardProgramQuota takes program and GPU quota in words 9 and 10,
+    // reserving the quota on its one verified eligible physical target.
+    // Put reads its second
     // Argument port as an ordinary typed tensor. ChooseResident takes U64[N,2]
     // candidate rows {base_address, field_count}, device in request[5], and
     // selects the warmest admissible candidate; equal scores keep FIFO order.
@@ -114,6 +118,9 @@ public:
     // The installed work rows define which targets accept a program.
     // An unlisted program retains the legacy all-worker contract.
     void configure_program_targets(std::map<std::uint64_t,std::vector<std::uint64_t>> targets);
+    // The native session may narrow a placed program after verifying the
+    // actual devices. Empty eligibility represents no verified worker.
+    bool restrict_program_targets(std::uint64_t program,std::vector<std::uint64_t> targets);
     // Settled: each finished work packet {card, base, work id, status} (status 0 done, otherwise the terminal
     // failure), and each request packet's {card, address, 0, result}, for whoever ordered it.
     using Settled = std::array<std::uint64_t,4>;

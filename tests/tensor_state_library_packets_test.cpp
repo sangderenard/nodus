@@ -280,6 +280,31 @@ void malformed_remote_output() {
     rank.u(0x3154554F,4);rank.u(1);rank.u(0);rank.u(NODUS_DTYPE_U8,4);rank.u(NODUS_TENSOR_MAX_RANK+1,4);
     check(!nodus::link::decode_outputs(rank.b,output),"remote output refuses excess tensor rank");
 }
+void program_card_quota() {
+    // The selected archive card's GPU budget comes from the native program
+    // eligibility. A missing physical adapter must never reserve an ordinal.
+    Library library(64ull<<20,{},false);
+    constexpr std::uint64_t program=71;
+    library.configure_worker_ports({1,2,3});library.configure_program_targets({{program,{1,2,3}}});library.initialize({});
+    check(library.restrict_program_targets(program,{3}) && !library.restrict_program_targets(program,{1}),
+          "session narrows a placed program to the actual verified worker");
+    Pins pins;pins.settled_pin=library.settled_pin();
+    ToolRowPortAccess ports{&pins,publish,consume,can_publish,nullptr};
+    const auto run=[&](std::uint64_t token) {
+        RawStackFrame frame{};raw_stack_init_frame(frame,4096);raw_stack_push_abstract_tensor(frame,{token});
+        ToolStackContext context{};context.stack.raw=&frame;context.row_ports=&ports;
+        library.execute_stack(context);raw_stack_free_mask(frame);if(frame.backend)gp_mem_backend_release(frame.backend);
+    };
+    std::array<std::uint64_t,Library::kRequestWords> words{1,kCard,1,0,1<<20};
+    words[8]=Library::kCardProgramQuota;words[9]=program;words[10]=1<<20;
+    const std::uint64_t shape[]{sizeof(words)};
+    const auto token=nodus_tensor_create(NODUS_DTYPE_U8,1,shape);nodus_tensor_write(token,0,words.data(),sizeof(words));run(token);
+    check(pins.settled.size()==1 && pins.settled.front()[3]==std::uint64_t(Library::Result::DeviceUnavailable),
+          "program-reserved card refuses unavailable physical GPU rather than guessing");
+    pins.settled.clear();run(packet(1,0,{}));
+    check(pins.settled.size()==1 && !pins.settled.front()[3],"ordinary CPU card remains unchanged");
+    library.shutdown();
+}
 }  // namespace
 
 int main() {
@@ -468,6 +493,7 @@ int main() {
     library->shutdown();
     linked_volunteer();
     malformed_remote_output();
+    program_card_quota();
     std::printf("%d failures\n", failures);
     return failures;
 }

@@ -192,6 +192,7 @@ private:
             if(operation==Library::Operation::Card) {
                 words[4]=settings_.ram_quota;
                 std::copy(settings_.gpu_quota.begin(),settings_.gpu_quota.end(),words.begin()+5);
+                if(settings_.program){words[8]=Library::kCardProgramQuota;words[9]=settings_.program;words[10]=settings_.program_gpu_quota;}
             }
             if(operation==Library::Operation::Allocate)words[4]=bytes;
             const std::uint64_t shape[]{sizeof(words)+(operation==Library::Operation::Write?bytes:0)};

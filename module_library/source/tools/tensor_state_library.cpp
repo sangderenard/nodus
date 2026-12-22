@@ -334,8 +334,17 @@ TensorStateLibraryTool::Result TensorStateLibraryTool::handle(
         card.gpu_quota.resize(stats.vram.size());
         card.gpu_leased.resize(stats.vram.size());
         card.gpu_pinned.resize(stats.vram.size());
+        std::array<std::uint64_t,3> gpu_quotas{request[5],request[6],request[7]};
+        if(request[8]&kCardProgramQuota) {
+            if(request[8]!=kCardProgramQuota || !request[9] || !request[10] || std::ranges::any_of(gpu_quotas,[](auto q){return q!=0;}))return Result::Invalid;
+            const auto allowed=program_targets_.find(request[9]);
+            if(allowed==program_targets_.end() || allowed->second.size()!=1)return Result::DeviceUnavailable;
+            const auto target=allowed->second.front();
+            if(!target || target>gpu_quotas.size() || target>stats.vram.size())return Result::DeviceUnavailable;
+            gpu_quotas[target-1]=request[10];
+        }
         for(std::size_t i=0;i<3;i++){
-            const auto requested=request[5+i];
+            const auto requested=gpu_quotas[i];
             if(i>=stats.vram.size()){
                 if(requested)return Result::DeviceUnavailable;
                 continue;
@@ -558,6 +567,15 @@ bool TensorStateLibraryTool::configure_order_replies(std::map<std::size_t,std::s
 }
 void TensorStateLibraryTool::configure_program_targets(std::map<std::uint64_t,std::vector<std::uint64_t>> targets) {
     program_targets_=std::move(targets);
+}
+bool TensorStateLibraryTool::restrict_program_targets(std::uint64_t program,std::vector<std::uint64_t> targets) {
+    std::lock_guard lock(cycle_mutex_);
+    const auto found=program_targets_.find(program);
+    if(found==program_targets_.end() || std::ranges::any_of(targets,[&](auto target){
+           return std::find(found->second.begin(),found->second.end(),target)==found->second.end();
+       }) || std::ranges::any_of(work_queue_,[&](const auto& work){return work[6]==program;}) ||
+       std::ranges::any_of(outstanding_,[&](const auto& work){return work.second[6]==program;}))return false;
+    found->second=std::move(targets);return true;
 }
 
 bool TensorStateLibraryTool::eligible_target(std::uint64_t program,std::uint64_t target) const {

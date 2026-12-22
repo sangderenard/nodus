@@ -570,10 +570,11 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             settings.workspace.archive=(h.home/"vcr").generic_string();
             settings.workspace.card=9;settings.workspace.process=1;settings.workspace.base=5000;
             settings.workspace.ram_quota=384ull<<20;
-            settings.target=graphics.front().first;
-            settings.workspace.gpu_quota[settings.target-1]=384ull<<20;
+            for(const auto target:active)if(target && target<=3)settings.candidate_targets.push_back(target);
             settings.limits={384ull<<20,384ull<<20,4};
             settings.program=0x415243485f474cull;
+            settings.workspace.program=settings.program;
+            settings.workspace.program_gpu_quota=384ull<<20;
             settings.policy=gpu::ProtectedContextPolicy::VerifiedDefaultDc;
             settings.job=c.rack+".archive.job";
             settings.dispatch=c.rack+".archive.dispatch";
@@ -617,7 +618,7 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
                 for (std::uint64_t job=0;job<phong_job_still;++job)
                     targets.emplace(phong_program+job,std::vector<std::uint64_t>{graphics.front().first});
             }
-            if(rack.archive)targets.emplace(rack.archive->program,std::vector<std::uint64_t>{rack.archive->target});
+            if(rack.archive)targets.emplace(rack.archive->program,rack.archive->candidate_targets);
             if(rack.archive && rack.archive->browser)
                 targets.emplace(rack.archive->browser->program,std::vector<std::uint64_t>{rack.archive->browser->target});
             library.configure_program_targets(std::move(targets));
@@ -685,7 +686,7 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
                 // (its frame, slime and image programs); in its work row it runs in the board's pass, with its ports.
                 if (has_phong && rack.raster < 0)
                     work("phong_raster", house_build::saved(raster_settings(h,c)), phong_program, phong_job_still);
-                if(rack.archive && device+1==rack.archive->target)
+                if(rack.archive && std::find(rack.archive->candidate_targets.begin(),rack.archive->candidate_targets.end(),device+1)!=rack.archive->candidate_targets.end())
                     work("archive_gl_replay_job",house_build::saved(ArchiveJobBinding{rack.archive->job}),
                          rack.archive->program,1,true);
             }
