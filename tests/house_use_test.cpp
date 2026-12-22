@@ -315,6 +315,7 @@ void independent_gate_walkers() {
 void independent_walker_channels() {
     WalkCollideSettings config;
     config.player=true;config.separate_bake=true;
+    config.world.sensitivity=.01;config.world.move_speed=3.;
     config.eye={1.,WalkActor::eye_height,1.};config.target={2.,WalkActor::eye_height,1.};
     config.world.poses={identity,identity};config.world.minimum={-10.,-2.,-10.};config.world.maximum={10.,5.,10.};
     Collider obstruction{};obstruction.pose=1;obstruction.center={6.,1.65,2.};obstruction.radius={.1,.5,.5};
