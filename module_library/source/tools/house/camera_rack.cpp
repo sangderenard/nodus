@@ -955,6 +955,18 @@ private:
             if (selected_ == std::size_t(head[6])) head_pose_ = head;
             head_poses_[std::size_t(head[6])] = std::move(head);
         }
+        // Accept the reply on the turn that brought it. In a scheduled FIFO
+        // path that reply may be the only input ready for this turn, so the
+        // next view and its pose must be offered before the turn returns.
+        while (receive(p,1,plan_frame_)) {
+            if (auto light=split_light_view(plan_frame_); !light.empty()) {
+                if (light.size()<3) throw std::runtime_error("Invalid light influence response");
+                light.back() = light_reply_packet;
+                light_out_.assign(light.begin(),light.end()-1);
+                light_reply_ = std::move(light);
+            }
+            if (!plan_frame_.empty()) accept_plan();
+        }
         if (display_live_ && walker_ && lens_fov_ > 0 && !frame_due_ && phong_views_.empty()) {
             const auto [eye,heading] = *walker_;
             const auto [width,height,exposure] = display_;
@@ -1128,15 +1140,6 @@ private:
         }
         if (!light_reply_.empty() && publish(ports,16,light_reply_)) light_reply_.clear();
         if (!light_out_.empty() && publish(ports,21,light_out_)) light_out_.clear();
-        while (receive(ports,1,plan_frame_)) {
-            if (auto light=split_light_view(plan_frame_); !light.empty()) {
-                if (light.size()<3) throw std::runtime_error("Invalid light influence response");
-                light.back() = light_reply_packet;   // the mask, its serial, then the reply's tag
-                light_out_.assign(light.begin(),light.end()-1);   // the mask and its serial: the Phong raster row's answer (pin 21)
-                light_reply_ = std::move(light);
-            }
-            if (!plan_frame_.empty()) accept_plan();
-        }
     }
 
     void accept_plan() {

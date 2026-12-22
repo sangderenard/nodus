@@ -294,14 +294,12 @@ int main() {
     c.run(*camera);
     assert(c.outputs[3].empty() && c.outputs[23].empty() && c.outputs[18].empty());
     answer(false);
-    c.run(*camera); // receives first guidance
-    c.run(*camera); // player view, then studio request
+    c.run(*camera); // receives first guidance and issues the studio request in the same turn
     const auto player=latest(c,3);
     assert(player.feed==0 && player.plan.from_filter && player.plan.visible==std::vector<double>({1.,0.}));
     assert(c.outputs[23].empty() && c.outputs[18].empty());
     answer(true);
-    c.run(*camera); // accepts the studio reply
-    c.run(*camera); // both feeds are drawable
+    c.run(*camera); // accepts the studio reply and makes both feeds drawable
     const auto still_player=latest(c,3), studio=latest(c,23);
     assert(still_player.plan.visible==std::vector<double>({1.,0.}));
     assert(studio.feed==1 && studio.plan.from_filter && studio.plan.visible==std::vector<double>({0.,1.}));

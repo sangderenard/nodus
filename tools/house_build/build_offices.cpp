@@ -1218,7 +1218,10 @@ void lay_data_dish(HouseBuild& h) {
 
 }  // namespace
 
+void restore_raster_job_rows(HouseBuild& h);
+
 void build_offices(HouseBuild& h) {
+    restore_raster_job_rows(h);
     lay_rest(h);
     lay_blueprint(h);
     lay_programmer(h);

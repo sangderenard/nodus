@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <iostream>
+#include <set>
 #include <vector>
 
 namespace house_build {
@@ -170,6 +171,73 @@ void interactive_tables(HouseBuild& h, NodusHeadlessGraph* g) {
     }
 }
 
+// Recording runs on the graph's scheduled ticks. Apply the same general
+// path-policy operation as an operator switching a logical route, once all
+// nested edges and direct cables exist. Shared scene feeds retain their
+// own input contracts; the recorded path's inter-table FIFOs are lossless.
+void recording_path_policy(HouseBuild& h) {
+    if (!h.has("map_video_lab_vcr") || !h.has("map_video_matrix")) return;
+    using Table = std::pair<NodusHeadlessGraph*,int>;
+    std::set<Table> scheduled, polling, decision;
+    std::vector<NodusHeadlessGraph*> canvases;
+    const auto raster=h.raster_board();
+    const auto visit=[&](auto&& self,NodusHeadlessGraph* g)->void {
+        canvases.push_back(g);
+        for(int m=0;m<nodus_headless_get_module_count(g);++m) {
+            char identity[1024]{};
+            nodus_headless_module_identity(g,m,identity,sizeof(identity));
+            if(!raster.empty() && raster==identity)scheduled.emplace(g,m);
+            for(int r=0;r<nodus_headless_get_module_row_count(g,m);++r) {
+                GP_CanvasModuleRowInfo info{};char id[512]{};
+                if(nodus_headless_get_module_row(g,m,r,&info,id,sizeof(id))) {
+                    std::string tool(id);
+                    if(const auto at=tool.find("_ver_");at!=std::string::npos)tool.resize(at);
+                    const bool capture=tool=="vcr_capture", session=tool=="remote_session", tap=tool=="vcr_tap";
+                    if(capture || session || tap || tool=="render_timing_card")polling.emplace(g,m);
+                    if(session)decision.emplace(g,m);
+                    if(capture || session || tap || tool=="render_timing_card" || tool=="walk_collide" ||
+                       tool=="rack_camera" || tool=="rack_pose" || tool=="rack_filter" ||
+                       tool=="nodus.studio.geometry.sampled_visibility" || tool=="phong_resolve" ||
+                       tool=="nodus.tensor.state.library" || tool=="video_switch")scheduled.emplace(g,m);
+                }
+                if(auto* child=nodus_headless_row_canvas(g,m,r))self(self,child);
+            }
+        }
+    };
+    visit(visit,h.top);
+    std::vector<NodusPathSegmentPolicy> path;
+    const auto select=[&](NodusHeadlessGraph* owner,int index,int wire,NodusHeadlessGraph* a,int am,
+                          NodusHeadlessGraph* b,int bm,int bc) {
+        const Table from{a,am},to{b,bm};
+        const bool source=scheduled.contains(from),target=scheduled.contains(to);
+        if(!source&&!target)return;
+        NodusCableContract contract{};
+        const bool configured=wire?nodus_headless_get_wire_contract(owner,index,&contract):
+                                   nodus_headless_get_edge_contract(owner,index,&contract);
+        if(!configured||!contract.plugged||contract.fifo.slots<=0)return;
+        int input=-1;
+        if(polling.contains(to)) {
+            int existing{};
+            if(!nodus_headless_get_port_empty(b,bm,bc,&existing,nullptr))
+                throw std::runtime_error("Cannot inspect recording input");
+            // The decision's clock is the only input which requires time to
+            // be available. Other work is polled on that existing clock.
+            if(!decision.contains(to) || existing!=nodus::kPortEmptyWait)input=nodus::kPortEmptySkip;
+        }
+        path.push_back({owner,index,wire,source&&target?0:-1,input,source?0:-2,target?0:-2});
+    };
+    for(auto* g:canvases)for(int e=0;e<nodus_headless_get_edge_count(g);++e) {
+        GP_CanvasEdgeDesc edge{};int type{};
+        if(nodus_headless_get_edge(g,e,&edge,&type))select(g,e,0,g,edge.a_module,g,edge.b_module,edge.b_contact_idx);
+    }
+    for(int w=0;w<nodus_headless_wire_count(h.top);++w) {
+        NodusHeadlessGraph *a=nullptr,*b=nullptr;int am{},ac{},bm{},bc{};
+        if(nodus_headless_wire_ends(h.top,w,&a,&am,&ac,&b,&bm,&bc))select(h.top,w,1,a,am,b,bm,bc);
+    }
+    if(path.empty() || !nodus_headless_apply_path_policy(h.top,path.data(),int32_t(path.size())))
+        throw std::runtime_error("Cannot apply the recording path policy");
+}
+
 void check_crossings(HouseBuild& h) {
     if (!h.has("map_edge")) return;
     auto machine = h.lines_of("map_machine");
@@ -223,7 +291,10 @@ void check_crossings(HouseBuild& h) {
 
 }  // namespace
 
+void restore_raster_job_rows(HouseBuild& h);
+
 void build_cables(HouseBuild& h) {
+    restore_raster_job_rows(h);
     check_crossings(h);
     h.check_places();
     // The House Clock is not laid by this build (build_timing.cpp): a cable with an end on its board waits for it, and is
@@ -298,6 +369,7 @@ void build_cables(HouseBuild& h) {
         }
     }
     interactive_tables(h,h.top);
+    recording_path_policy(h);
     if (!refused.empty()) {
         std::string all = std::to_string(refused.size()) + " declared cables refused:";
         for (const auto& r : refused) all += "\n  " + r;
