@@ -179,7 +179,8 @@ void linked_volunteer() {
     check(server && client,"authenticated volunteer Link connected");
     if(!server || !client)return;
     Library library(64ull<<20,{},false);
-    library.configure_worker_ports({target});library.configure_program_targets({{program,{target}}});library.initialize({});
+    library.configure_worker_ports({target,Library::kCpuTarget});
+    library.configure_program_targets({{program,{target}},{program+1,{Library::kCpuTarget}}});library.initialize({});
     ControlMux server_control(*server),client_control(*client);
     ContractRouter server_router(server_control),client_router(client_control);
     BulkMux server_bulk(*server),client_bulk(*client);
@@ -249,7 +250,35 @@ void linked_volunteer() {
     }
     check(library.cycle_counts().retried==1 && library.cycle_counts().queued==1 && !library.cycle_counts().outstanding && pins.settled.empty(),
           "a disconnected remote loan returns to its native library queue");
+    // The departed remote-only program retains its oldest work. A separate
+    // locally eligible program may use its own ordinary volunteer lane.
+    pins.worker_pin=3;
+    const auto local=nodus_tensor_create(NODUS_DTYPE_U64,1,ticket_shape);
+    next[3]=work_id+2;next[6]=program+1;
+    nodus_tensor_write(local,0,next.data(),sizeof(next));run(library,local,true);
+    check(pins.work.size()==1 && library.cycle_counts().queued==1,"departed remote program does not block independent local work");
+    if(!pins.work.empty()) {
+        const auto batch=pins.work.front();pins.work.pop_front();
+        std::array<std::uint64_t,10> words{};nodus_tensor_read(batch,0,words.data(),sizeof(words));
+        check(words[0]==7 && words[4]==work_id+2 && words[6]==Library::kCpuTarget,"local work keeps its eligible program and target");
+        words={9,0,Library::kCpuTarget,1,100,work_id+2,kAddress,0,100,1};
+        nodus_tensor_write(batch,0,words.data(),sizeof(words));run(library,batch,true);
+        check(pins.settled.size()==1 && pins.settled.front()[2]==work_id+2 && library.cycle_counts().queued==1,
+              "local receipt settles while remote work remains retained");
+    }
     row.shutdown();library.shutdown();
+}
+
+void malformed_remote_output() {
+    // A browser cannot make an input extent wrap the native Link reader.
+    nodus::link::Writer bad;
+    bad.u(0x3154554F,4);bad.u(1);bad.u(0);bad.u(NODUS_DTYPE_U8,4);bad.u(1,4);bad.u(4);
+    bad.u(UINT64_MAX);
+    nodus::link::WorkOutputs output;
+    check(!nodus::link::decode_outputs(bad.b,output),"remote output refuses overflowing blob extent");
+    nodus::link::Writer rank;
+    rank.u(0x3154554F,4);rank.u(1);rank.u(0);rank.u(NODUS_DTYPE_U8,4);rank.u(NODUS_TENSOR_MAX_RANK+1,4);
+    check(!nodus::link::decode_outputs(rank.b,output),"remote output refuses excess tensor rank");
 }
 }  // namespace
 
@@ -438,6 +467,7 @@ int main() {
     assigned_work_ticket();
     library->shutdown();
     linked_volunteer();
+    malformed_remote_output();
     std::printf("%d failures\n", failures);
     return failures;
 }

@@ -2175,6 +2175,13 @@ target_compile_definitions(archive_gl_replay_dispatch_test PRIVATE NOMINMAX STUD
 target_link_libraries(archive_gl_replay_dispatch_test PRIVATE canvas_tables_static nodus_runtime nodus_headless nodus_tensor_core ${NODUS_LINK_LIBS})
 target_compile_features(archive_gl_replay_dispatch_test PRIVATE cxx_std_20)
 add_test(NAME archive_gl_replay_dispatch_test COMMAND archive_gl_replay_dispatch_test)
+# Paired with the Turing WebGL fixture and a caller-supplied actual Studio
+# package; opt-in because it requires a browser peer and a local Link port.
+add_executable(browser_phong_preview_volunteer_test EXCLUDE_FROM_ALL tests/browser_phong_preview_volunteer_test.cpp)
+target_include_directories(browser_phong_preview_volunteer_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
+target_compile_definitions(browser_phong_preview_volunteer_test PRIVATE NOMINMAX)
+target_link_libraries(browser_phong_preview_volunteer_test PRIVATE canvas_tables_static nodus_runtime nodus_headless nodus_tensor_core ${NODUS_LINK_LIBS})
+target_compile_features(browser_phong_preview_volunteer_test PRIVATE cxx_std_20)
 add_executable(test_tensor_state_library tests/tensor_state_library_test.cpp)
 target_link_libraries(test_tensor_state_library PRIVATE nodus_tensor_core)
 target_compile_features(test_tensor_state_library PRIVATE cxx_std_20)

@@ -669,9 +669,24 @@ void TensorStateLibraryTool::fill_and_settle_locked(std::vector<std::uint64_t>& 
     for(std::size_t s=0;s<slots&&!work_queue_.empty();++s){
         std::uint64_t* slot=&words[s*kSlotWords];
         if(slot[0]!=kSlotNull)continue;
-        const WorkPacket packet=work_queue_.front();
-        const std::uint64_t target=packet[5]?packet[5]:choose_target_locked(packet[6],packet[2]);
-        if(!target || (remote_target(target) && !ready_remote_workers_.contains(target)))break;
+        auto selected=work_queue_.begin();
+        std::uint64_t target{};
+        for(;selected!=work_queue_.end();++selected) {
+            const auto& candidate=*selected;
+            // Preserve FIFO within each program. An independent remote-only
+            // program whose lane has departed or is busy must not block an
+            // unrelated locally executable program behind its pending work.
+            if(std::find_if(work_queue_.begin(),selected,[&](const auto& earlier){return earlier[6]==candidate[6];})!=selected)continue;
+            target=candidate[5]?candidate[5]:choose_target_locked(candidate[6],candidate[2]);
+            if(target && (!remote_target(target) || (ready_remote_workers_.contains(target) &&
+               std::none_of(sent_at_.begin(),sent_at_.end(),[target](const auto& work){return work.second.target==target;}))))break;
+            target=0;
+            const auto allowed=program_targets_.find(candidate[6]);
+            if(allowed==program_targets_.end() || allowed->second.empty() ||
+               !std::ranges::all_of(allowed->second,[](auto worker){return remote_target(worker);}))break;
+        }
+        if(!target || selected==work_queue_.end())break;
+        const WorkPacket packet=*selected;
         slot[0]=kSlotWork;
         std::copy(packet.begin(),packet.begin()+5,slot+1);
         slot[6]=target;
@@ -690,7 +705,7 @@ void TensorStateLibraryTool::fill_and_settle_locked(std::vector<std::uint64_t>& 
             if(inflight_by_device_.size()<target)inflight_by_device_.resize(target,0);
             ++inflight_by_device_[target-1];
         }
-        work_queue_.pop_front();
+        work_queue_.erase(selected);
     }
 }
 
