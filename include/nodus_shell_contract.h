@@ -18,6 +18,9 @@
 
 // IN: the input devices once a frame, as the system reports them.
 inline constexpr char nodus_shell_input[] = "shell.input";
+// IN: the same device sample plus captured mouse-button press counts. The older input
+// record is retained for saved canvases whose fixed-width edge predates button events.
+inline constexpr char nodus_shell_input_v2[] = "shell.input.v2";
 // IN: signed vertical wheel motion in device notches, since the last accepted record.
 inline constexpr char nodus_shell_wheel[] = "shell.wheel";
 // IN: the window: its drawable size, whether it has focus and is visible, the display's refresh.
@@ -53,6 +56,10 @@ struct NodusShellInput {
     std::uint64_t keys[8];
     double mouse_dx, mouse_dy, mouse_captured;
     NodusShellPad pads[2];
+};
+struct NodusShellInputV2 {
+    NodusShellInput devices;
+    std::uint64_t mouse_presses[5]; // SDL mouse buttons 1..5 since the last accepted sample
 };
 
 struct NodusShellDisplayInfo {

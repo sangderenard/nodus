@@ -992,13 +992,15 @@ void lay_control_desk(HouseBuild& h) {
             throw std::runtime_error("Invalid projectile trigger board");
         h.cable("@"+inventory+".inventory:shot request > @"+destination+".projectile_trigger:shot_request",
                 "bytes "+std::to_string(sizeof(studio::machines::ShotRequest))+" slots 64 empty skip");
-        if(actor_uses) {
+        if(h.has("map_occupancy")&&!walker.empty()) {
             std::string circuit,board,chip;
             auto map=h.lines_of("map_machine");
             if(map.size()!=1||!(map.front()>>std::quoted(circuit)>>std::quoted(board)>>std::quoted(chip)))
                 throw std::runtime_error("Invalid fire admission map machine");
             h.cable("@"+circuit+"/"+chip+".house_map:admitted fire > @"+inventory+".inventory:admitted fire",
                     "bytes "+std::to_string(sizeof(studio::machines::AdmittedFire))+" slots 8 empty skip");
+            h.cable("@"+walker+".walk_collide:live fire > @"+circuit+"/"+chip+".house_map:live fire",
+                    "bytes "+std::to_string(sizeof(studio::machines::LiveFireIntent))+" slots 8 empty skip");
         }
     }
     if (targets.empty()) {

@@ -86,7 +86,7 @@ struct Collider {
     void update(const Mat& matrix);
 };
 
-enum class WalkOperation : std::int64_t { reset = 1, look, use, doors, walk, stop, place, open_door, spawn, dial };
+enum class WalkOperation : std::int64_t { reset = 1, look, use, doors, walk, stop, place, open_door, spawn, dial, fire };
 enum class WalkStance { standing, bend, crouch };
 struct WalkCommand {
     WalkOperation operation;

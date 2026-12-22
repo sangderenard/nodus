@@ -254,8 +254,10 @@ public:
     int32_t aim_pin() const { return actor_moves_pin()+(!settings_.actors.empty()); }
     int32_t local_move_pin() const { return aim_pin()+1; }
     int32_t actor_use_pin() const {return local_move_pin()+1;}
-    int32_t row_port_count() const override { return actor_use_pin()+3; }
+    int32_t live_fire_pin() const {return actor_use_pin()+3;}
+    int32_t row_port_count() const override { return live_fire_pin()+1; }
     ToolRowPort row_port(int32_t pin) const override {
+        if(pin==live_fire_pin())return {ToolPortKind::Return,1.f,.99f,"live fire",sizeof(studio::machines::LiveFireIntent)};
         if(pin==actor_use_pin())return {ToolPortKind::Argument,0.f,.99f,"admitted use",sizeof(studio::machines::AdmittedUse)};
         if(pin==actor_use_pin()+1)return {ToolPortKind::Return,1.f,.99f,"actor use ray",sizeof(studio::machines::ActorUseRay)};
         if(pin==actor_use_pin()+2)return {ToolPortKind::Argument,0.f,.99f,"actor unclaimed use",sizeof(studio::machines::ActorUseRay)};
@@ -385,7 +387,9 @@ public:
             while (!(blocked=blocked||world->vertical_pending()) && ports->can_publish(ports->host,5,1) &&
                    ports->consume(ports->host,4,&order,sizeof(order),&used)) {
                 if (used != sizeof(order)) throw std::runtime_error("Invalid walk order");
-                const WalkReceipt receipt{order.ticket,world->apply(order.command)};
+                const auto result=order.command.operation==WalkOperation::fire
+                    ? (queue_fire(*world,*world,{},*ports)?0:-2):world->apply(order.command);
+                const WalkReceipt receipt{order.ticket,result};
                 if (!ports->publish(ports->host,5,&receipt,sizeof(receipt)))
                     throw std::runtime_error("Cannot publish the walk receipt");
             }
@@ -467,18 +471,33 @@ public:
                     if (!order) world->use(ray.eye,ray.direction,ray.reach,ray.blocked_pose);
                     else if (has_key_ && lift_live_) { station_order_=order; station_dirty_=true; }
                 }
+            std::vector<std::array<double,4>> fire_looks;
             for (PlayerControl frame{}; !world->vertical_pending() && ports->consume(ports->host,6,&frame,sizeof(frame),&used);) {
                 if (used!=sizeof(frame)) throw std::runtime_error("Invalid player control frame");
                 control=merge_control(control,frame);
+                if(int64_t(frame[6])&signals::player_fire)
+                    fire_looks.push_back({control[2],control[3],control[4],control[5]});
             }
             if (control[7]!=0. && !frozen_ && (settings_.separate_bake || (!journey_.active() && !journey_result_)) &&
                 !world->vertical_pending()) {
                 const double dt=context.dt, sensitivity=world->sensitivity>0.?world->sensitivity:1.;
-                const WalkCommand look{WalkOperation::look,{control[2]+control[4]/sensitivity,
-                                                            control[3]+control[5]/sensitivity}};
+                double applied_x{},applied_y{};
+                if(!swapped_)for(const auto& checkpoint:fire_looks) {
+                    const double x=checkpoint[0]+checkpoint[2]/sensitivity,y=checkpoint[1]+checkpoint[3]/sensitivity;
+                    const WalkCommand aim{WalkOperation::look,{x-applied_x,y-applied_y}};
+                    if(aim.parameters[0]||aim.parameters[1]) {
+                        world->apply(aim);
+                        const PlayerCommand sent{0u,0u,aim};
+                        if(ports->can_publish(ports->host,player_pin,1))ports->publish(ports->host,player_pin,&sent,sizeof(sent));
+                    }
+                    queue_fire(*world,*world,{},*ports);
+                    applied_x=x;applied_y=y;
+                }
+                const WalkCommand look{WalkOperation::look,{control[2]+control[4]/sensitivity-applied_x,
+                                                            control[3]+control[5]/sensitivity-applied_y}};
                 const auto flags=int64_t(control[6]);
                 const WalkCommand walk{WalkOperation::walk,{std::clamp(dt,1e-4,.1),control[0],control[1],
-                                                             double(flags & ~signals::player_pickup)}};
+                                                             double(flags & ~(signals::player_pickup|signals::player_fire))}};
                 for (const auto* command:{&look,&walk}) {
                     if (command==&look && !look.parameters[0] && !look.parameters[1]) continue;
                     if (command==&walk && dt<=0.) continue;
@@ -497,6 +516,9 @@ public:
             while (!pickups_.empty() && ports->can_publish(ports->host,pickup_pin(),1) &&
                    ports->publish(ports->host,pickup_pin(),&pickups_.front(),sizeof(pickups_.front())))
                 pickups_.pop_front();
+            while(!fire_pending_.empty()&&ports->can_publish(ports->host,live_fire_pin(),1)&&
+                  ports->publish(ports->host,live_fire_pin(),&fire_pending_.front(),sizeof(fire_pending_.front())))
+                fire_pending_.pop_front();
             if(first_pass) {
                 using namespace studio::machines;
                 std::size_t used{};
@@ -655,6 +677,14 @@ public:
         }
     }
 private:
+    bool queue_fire(const WalkWorld& world,const WalkActor& actor,std::string_view identity,const ToolRowPortAccess& ports) {
+        if((ports.connected&&!ports.connected(ports.host,live_fire_pin()))||identity.size()>=64)return false;
+        studio::machines::LiveFireIntent event{};
+        std::copy(identity.begin(),identity.end(),event.identity.begin());
+        event.eye=world.eye(actor);event.direction=world.heading(actor);
+        fire_pending_.push_back(event);
+        return true;
+    }
     void use_unclaimed_actor(WalkWorld& world,const studio::machines::InventoryPickupRay& ray) {
         // Global doors and curtains use the accepted actor's ray. A ladder ride or freight trip
         // needs that actor's own moving walker and keyed station state; never use the local walker.
@@ -742,6 +772,7 @@ private:
             else if (op==static_cast<double>(WalkOperation::look) && std::abs(p[0])<=8192. && std::abs(p[1])<=8192.)
                 command.operation=WalkOperation::look;
             else if (op==static_cast<double>(WalkOperation::use)) command.operation=WalkOperation::use;
+            else if(op==static_cast<double>(WalkOperation::fire))result=queue_fire(world,actor,"Resident",ports)?0:-2;
             else if (op==static_cast<double>(WalkOperation::dial) && p[0]>=0. && p[0]==std::floor(p[0]) &&
                      p[1]>=0. && p[1]<=1.) command.operation=WalkOperation::dial;
             else if (op==static_cast<double>(WalkOperation::stop)) command.operation=WalkOperation::stop;
@@ -983,6 +1014,7 @@ private:
         for (auto& drive : drives_) if (drive.pending) nodus_tensor_destroy(drive.pending);
         drives_.clear();
         pickups_.clear();
+        fire_pending_.clear();
         aim_pending_.reset();
         live_camera_sent_.clear();
         settings_ = std::move(read);
@@ -1130,6 +1162,8 @@ private:
                     state.actor.yaw=std::atan2(world.start_direction[2],world.start_direction[0]);
                     state.actor.contacts.assign(world.colliders.size(),Collider::none);
                     state.room=settings_.actors[index].room;result=0;
+                } else if(op==WalkOperation::fire) {
+                    result=queue_fire(world,state.actor,settings_.actors[index].identity,ports)?0:-2;
                 } else if(op==WalkOperation::look||op==WalkOperation::use||op==WalkOperation::stop||op==WalkOperation::dial||
                          (op==WalkOperation::walk&&parameters[0]>0.&&parameters[0]<=.1&&std::hypot(parameters[1],parameters[2])<=1.000001)) {
                     result=world.apply(state.actor,order.command);
@@ -1173,6 +1207,7 @@ private:
     std::vector<std::uint64_t> cloth_sent_, cloth_mesh_sent_;
     std::vector<CurtainDrive> drives_;
     std::deque<studio::machines::InventoryPickupRay> pickups_;
+    std::deque<studio::machines::LiveFireIntent> fire_pending_;
     studio::machines::WalkerPlace place_{std::nan(""),0.,0.,0.};
     std::vector<double> openings_;
     navigation::JourneyFollower journey_;

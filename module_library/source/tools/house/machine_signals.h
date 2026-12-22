@@ -10,6 +10,7 @@ namespace studio::signals {
 using PlayerControl = std::array<double,8>;
 // Mouse motion x/y since the last dump, and whether the game holds the cursor.
 using MouseHand = std::array<double,3>;
+struct MouseSample {MouseHand motion{};std::array<std::uint64_t,5> presses{};};
 // Keys held: one bit per SDL scancode, 0..511.
 using KeySet = std::array<uint64_t,8>;
 // One gamepad: present, left x, left y, right x, right y, left trigger, right trigger, buttons held (one bit each).
@@ -27,7 +28,7 @@ struct LensAdjustment {double focal_steps{},projection_steps{};};
 inline constexpr int pad_left_x=1, pad_left_y=2, pad_right_x=3, pad_right_y=4;   // index in PadState
 inline constexpr int pad_button_south=0, pad_button_west=2, pad_button_left_stick=7;
 // Action flags; sprint and jump as Walk / Collide's walk reads them, crouch and bend as its posture codes.
-inline constexpr int64_t player_sprint=1, player_jump=2, player_crouch=4, player_bend=8, player_pickup=16;
+inline constexpr int64_t player_sprint=1, player_jump=2, player_crouch=4, player_bend=8, player_pickup=16, player_fire=32;
 
 // Two control frames on one input become one: the newest stick position, look summed, flags combined.
 inline PlayerControl merge_control(PlayerControl into, const PlayerControl& next) {

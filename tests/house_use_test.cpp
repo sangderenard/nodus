@@ -83,6 +83,25 @@ void signs_toggle() {
     p.run(*controller);
     assert(p.take<std::uint8_t>(4)==0);
 }
+void fire_input() {
+    auto receiver=std::unique_ptr<ITool>(make_sdl_input());
+    auto controller=std::unique_ptr<ITool>(make_game_controller());
+    Ports radio,game;
+    radio.available[6]=true;
+    NodusShellInputV2 sample{};
+    sample.devices.mouse_captured=1.;sample.devices.mouse_dx=12.;sample.mouse_presses[0]=2;
+    radio.send(5,sample);radio.run(*receiver);
+    const auto mouse=radio.take<signals::MouseSample>(6);
+    assert(mouse.motion[0]==12.&&mouse.presses[0]==2);
+    game.send(7,mouse);game.run(*controller);
+    assert(game.inputs[7].size()==1&&game.outputs[3].empty());
+    game.available[3]=true;game.run(*controller);
+    auto control=game.take<signals::PlayerControl>(3);
+    assert((int(control[6])&signals::player_fire)&&control[2]==12.);
+    game.run(*controller);control=game.take<signals::PlayerControl>(3);
+    assert((int(control[6])&signals::player_fire)&&control[2]==0.);
+    game.run(*controller);assert(!(int(game.take<signals::PlayerControl>(3)[6])&signals::player_fire));
+}
 
 void climb() {
     using Columns=std::map<std::string,double>;
@@ -352,6 +371,21 @@ void independent_walker_channels() {
     const auto aimed=pins.take<ActorUseRay>(tool.actor_use_pin()+1);
     assert(aimed.actor==7&&aimed.ray.eye==use.eye&&aimed.ray.blocked_pose==1&&std::abs(aimed.ray.reach-.9)<1e-5);
     assert(pins.outputs[tool.local_move_pin()].empty()&&pins.outputs[bake+3].empty());
+    pins.available[tool.live_fire_pin()]=true;
+    pins.send(actor,WalkOrder{11,{WalkOperation::fire}});
+    pins.send(actor+2,WalkOrder{12,{WalkOperation::fire}});
+    signals::PlayerControl control{};control[6]=double(signals::player_fire);control[7]=1.;
+    pins.send(6,control);
+    for(int i=0;i<4;++i)pins.run(tool,&object);
+    bool local_fire=false,nn1=false,nn2=false;
+    while(!pins.outputs[tool.live_fire_pin()].empty()) {
+        const auto fire=pins.take<LiveFireIntent>(tool.live_fire_pin());
+        const std::string_view name(fire.identity.data());
+        if(name.empty()){local_fire=true;assert(fire.eye[0]==2.);}
+        if(name=="NN-1"){nn1=true;assert(fire.eye[0]==3.);}
+        if(name=="NN-2"){nn2=true;assert(fire.eye[0]==4.);}
+    }
+    assert(local_fire&&nn1&&nn2&&pins.outputs[bake+3].empty());
 }
 
 void local_map_occupant() {
@@ -488,12 +522,25 @@ void local_map_occupant() {
     projection.send(2,pins.take<std::uint64_t>(avatar_pin));
     projection.run(*projector);
     assert(projection.outputs[3].empty());
+    const int live_fire=map_console::pins+13;
+    LiveFireIntent local_intent{};local_intent.eye={4.,WalkActor::eye_height,3.};local_intent.direction={1.,0.,0.};
+    pins.send(live_fire,local_intent);pins.run(*map,&object); // frozen local actor cannot fire
+    assert(pins.outputs[fire_pin].empty());
+    state.i64["occupant_flags"][0]=0;
+    pins.send(live_fire,local_intent);pins.run(*map,&object);
+    assert(pins.take<AdmittedFire>(fire_pin).actor==0);
+    LiveFireIntent another{second.identity,{3.,WalkActor::eye_height,4.},{1.,0.,0.}};
+    pins.send(live_fire,another);pins.run(*map,&object);
+    assert(pins.take<AdmittedFire>(fire_pin).actor==2);
+    while(!pins.outputs[network_pin].empty())nodus_tensor_destroy(pins.take<std::uint64_t>(network_pin));
+    while(!pins.outputs[avatar_pin].empty())nodus_tensor_destroy(pins.take<std::uint64_t>(avatar_pin));
 }
 }
 
 int main() {
     input_press();
     signs_toggle();
+    fire_input();
     climb();
     weather_ladder();
     lift_contacts();

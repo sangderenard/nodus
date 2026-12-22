@@ -41,7 +41,7 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return pins+13; }
+    int32_t row_port_count() const override { return pins+14; }
     ToolRowPort row_port(int32_t pin) const override {
         if (pin < pins) return {ToolPortKind::Argument,0.f,.5f,console_pins[pin],sizeof(std::int64_t)};
         if (pin == pins) return {ToolPortKind::Argument,0.f,.8f,"orders",sizeof(MapOrder)};
@@ -56,7 +56,8 @@ public:
         if(pin==pins+9)return {ToolPortKind::Return,1.f,.7f,"network state",sizeof(std::uint64_t)};
         if(pin==pins+10)return {ToolPortKind::Argument,0.f,.85f,"ordered playback",sizeof(MapPlaybackEvent)};
         if(pin==pins+11)return {ToolPortKind::Return,1.f,.85f,"admitted use",sizeof(AdmittedUse)};
-        return {ToolPortKind::Return,1.f,.85f,"admitted fire",sizeof(AdmittedFire)};
+        if(pin==pins+12)return {ToolPortKind::Return,1.f,.85f,"admitted fire",sizeof(AdmittedFire)};
+        return {ToolPortKind::Argument,0.f,.95f,"live fire",sizeof(LiveFireIntent)};
     }
     void execute_stack(ToolStackContext& context) override {
         context.succeeded = true;
@@ -101,6 +102,14 @@ public:
         // Apply movements and panel restrictions before admitting the use. The map owns both
         // dynamic identity allocation and actor slots; an unaccepted or stale frame cannot use a machine.
         for(std::size_t i=0;i<64;++i)if(!playback(o,ports))break;
+        for(LiveFireIntent intent{};ports.can_publish(ports.host,pins+12,1)&&
+            ports.consume(ports.host,pins+13,&intent,sizeof(intent),&size);) {
+            if(size!=sizeof(intent))continue;
+            if(const auto actor=live_actor(o,intent)) {
+                const AdmittedFire fire{*actor,intent.eye,intent.direction};
+                if(!ports.publish(ports.host,pins+12,&fire,sizeof(fire)))throw std::runtime_error("Cannot publish admitted live fire");
+            }
+        }
         send(o,ports);
     }
 private:
@@ -137,6 +146,21 @@ private:
         const auto d=request.direction;
         if(std::abs(d[0]*d[0]+d[1]*d[1]+d[2]*d[2]-1.)>1e-6)return {};
         return AdmittedUse{std::uint64_t(index),request.eye,request.direction};
+    }
+    std::optional<std::uint64_t> live_actor(const ToolTableObject& o,const LiveFireIntent& intent) const {
+        const auto end=std::ranges::find(intent.identity,'\0');
+        if(end==intent.identity.end()||!std::all_of(end,intent.identity.end(),[](char c){return c==0;}))return {};
+        const std::string_view identity(intent.identity.data(),std::size_t(end-intent.identity.begin()));
+        const auto index=identity.empty()?local_:slot_of(o,identity);
+        if(index<0||index>=*column<std::int64_t>(o,"occupant_count")||
+           (column<std::int64_t>(o,"occupant_flags")[index]&(banned|frozen)))return {};
+        if(!std::ranges::all_of(intent.eye,[](double x){return std::isfinite(x);})||
+           !std::ranges::all_of(intent.direction,[](double x){return std::isfinite(x);}))return {};
+        const auto d=intent.direction;
+        if(std::abs(d[0]*d[0]+d[1]*d[1]+d[2]*d[2]-1.)>1e-6)return {};
+        // The source is the existing native walker, and its eye at the pull is authoritative.
+        // The map's independently delivered location update may already describe a later step.
+        return std::uint64_t(index);
     }
     bool playback(const ToolTableObject& o,const ToolRowPortAccess& ports) {
         if(!playback_pending_) {

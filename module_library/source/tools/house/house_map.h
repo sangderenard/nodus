@@ -56,6 +56,12 @@ struct AdmittedFire {
     std::uint64_t actor{};
     std::array<double,3> eye{}, direction{};
 };
+// A trigger pull from a native physical walker, rather than a recorded presentation.
+// An empty identity denotes the map's authored local control slot; an authored actor names its seat.
+struct LiveFireIntent {
+    std::array<char,64> identity{};
+    std::array<double,3> eye{}, direction{};
+};
 struct MapPlaybackEvent {
     enum Kind : std::uint64_t { present, use, trigger };
     Kind kind{present};

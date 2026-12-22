@@ -33,8 +33,10 @@ public:
     void shutdown() override {}
     void tick(double,HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 5; }
+    int32_t row_port_count() const override { return 7; }
     ToolRowPort row_port(int32_t pin) const override {
+        if(pin==5)return {ToolPortKind::Argument,0.f,.8f,"shell input v2",sizeof(NodusShellInputV2)};
+        if(pin==6)return {ToolPortKind::Return,1.f,.9f,"mouse sample",sizeof(signals::MouseSample)};
         if (pin==0) return {ToolPortKind::Argument,0.f,.5f,"shell input",sizeof(NodusShellInput)};
         if (pin==1) return {ToolPortKind::Return,1.f,.2f,"keyboard",sizeof(signals::KeySet)};
         if (pin==2) return {ToolPortKind::Return,1.f,.4f,"mouse",sizeof(signals::MouseHand)};
@@ -46,8 +48,7 @@ public:
         const auto& ports=*context.row_ports;
         std::size_t used{};
         // The shell's input record (nodus_shell_contract.h), taken apart onto this node's wires.
-        for (NodusShellInput input{}; ports.consume(ports.host,0,&input,sizeof(input),&used);) {
-            if (used!=sizeof(input)) throw std::runtime_error("Invalid shell input record");
+        const auto accept=[&](const NodusShellInput& input) {
             const bool previous=signals::key_held(keys_,signals::key_e);
             const bool nav=signals::key_held(keys_,signals::key_n);
             const bool projection=signals::key_held(keys_,signals::key_p);
@@ -57,14 +58,28 @@ public:
             for (std::size_t i=0;i<pads_.size();++i) {
                 const auto& pad=input.pads[i];
                 const bool previous=west(pads_[i]);
+                const bool previous_fire=fire(pads_[i]);
                 pads_[i]={pad.present,pad.left_x,pad.left_y,pad.right_x,pad.right_y,pad.left_trigger,pad.right_trigger,
                           pad.buttons};
-                if (previous!=west(pads_[i])) pad_edges_[i].push_back(pads_[i]);
+                if (previous!=west(pads_[i])||previous_fire!=fire(pads_[i])) pad_edges_[i].push_back(pads_[i]);
             }
             mouse_[0]+=input.mouse_dx;
             mouse_[1]+=input.mouse_dy;
             mouse_[2]=input.mouse_captured;
             fresh_.fill(true);
+        };
+        for(NodusShellInput input{};ports.consume(ports.host,0,&input,sizeof(input),&used);) {
+            if(used!=sizeof(input))throw std::runtime_error("Invalid shell input record");
+            accept(input);
+        }
+        if(!sampled_input_||!fresh_[1]) {
+            NodusShellInputV2 sample{};
+            if(ports.consume(ports.host,5,&sample,sizeof(sample),&used)) {
+                if(used!=sizeof(sample))throw std::runtime_error("Invalid shell input sample");
+                accept(sample.devices);
+                sampled_input_=true;
+                for(std::size_t i=0;i<presses_.size();++i)presses_[i]+=sample.mouse_presses[i];
+            }
         }
         const auto send=[&](int pin,const void* data,std::size_t bytes) {
             return ports.can_publish(ports.host,pin,1) && ports.publish(ports.host,pin,data,bytes);
@@ -79,7 +94,12 @@ public:
             if (edges.empty() && dirty && send(pin,&latest,sizeof(latest))) dirty=false;
         };
         state(1,key_edges_,keys_);
-        if (fresh_[1] && send(2,&mouse_,sizeof(mouse_))) { mouse_[0]=mouse_[1]=0.; fresh_[1]=false; }
+        if(fresh_[1]) {
+            const signals::MouseSample mouse_sample{mouse_,presses_};
+            if(sampled_input_?send(6,&mouse_sample,sizeof(mouse_sample)):send(2,&mouse_,sizeof(mouse_))) {
+                mouse_[0]=mouse_[1]=0.;presses_.fill(0);fresh_[1]=false;
+            }
+        }
         state(3,pad_edges_[0],pads_[0]);
         state(4,pad_edges_[1],pads_[1]);
     }
@@ -87,8 +107,11 @@ private:
     static bool west(const signals::PadState& pad) {
         return pad[0]!=0. && ((int64_t(pad[7])>>signals::pad_button_west)&1)!=0;
     }
+    static bool fire(const signals::PadState& pad) {return pad[0]!=0.&&pad[6]>.5;}
     signals::KeySet keys_{};
     signals::MouseHand mouse_{};
+    std::array<std::uint64_t,5> presses_{};
+    bool sampled_input_{};
     std::array<signals::PadState,2> pads_{};
     std::deque<signals::KeySet> key_edges_;
     std::array<std::deque<signals::PadState>,2> pad_edges_;
@@ -172,6 +195,9 @@ public:
             const bool west=state[0]!=0. && ((int64_t(state[7])>>signals::pad_button_west)&1)!=0;
             if (west && !west_) pending_collect_=true;
             west_=west;
+            const bool trigger=state[0]!=0.&&state[6]>.5;
+            if(trigger&&!trigger_)++pending_fire_;
+            trigger_=trigger;
         };
         std::size_t used{};
         for (int pin=0;pin<2;++pin)
@@ -187,24 +213,33 @@ public:
         const bool jump=south && !south_;
         south_=south;
         if (pad) capture_use(*pad);
-        else west_=false;
-        if (!pad || (*pad)[0]==0.) { pending_collect_=false; return; }
+        else west_=trigger_=false;
+        if (!pad || (*pad)[0]==0.) {
+            pending_collect_=false;
+            const signals::PlayerControl released{0.,0.,0.,0.,0.,0.,double(signals::player_fire),1.};
+            if(pending_fire_&&ports.can_publish(ports.host,2,1)&&ports.publish(ports.host,2,&released,sizeof(released)))--pending_fire_;
+            return;
+        }
         const auto axis=[pad](int index) {
             const double value=(*pad)[std::size_t(index)];
             return std::abs(value)<stick_dead_zone?0.:value;
         };
         const double turn=std::max(context.dt,0.)*stick_look_rate;
         const auto flags=(button(signals::pad_button_left_stick)?signals::player_sprint:0)|(jump?signals::player_jump:0)|
-                         (pending_collect_?signals::player_pickup:0);
+                         (pending_collect_?signals::player_pickup:0)|(pending_fire_?signals::player_fire:0);
         const signals::PlayerControl control{-axis(signals::pad_left_y),axis(signals::pad_left_x),0.,0.,
                                              axis(signals::pad_right_x)*turn,axis(signals::pad_right_y)*turn,
                                              double(flags),1.};
-        if (ports.can_publish(ports.host,2,1) && ports.publish(ports.host,2,&control,sizeof(control)))
+        if (ports.can_publish(ports.host,2,1) && ports.publish(ports.host,2,&control,sizeof(control))) {
             pending_collect_=false;
+            if(pending_fire_)--pending_fire_;
+        }
     }
 private:
     std::array<signals::PadState,2> pads_{};
     bool south_{}, west_{}, pending_collect_{};
+    bool trigger_{};
+    std::uint64_t pending_fire_{};
 };
 
 // The Game I/O controller chip: input A is the keyboard and the mouse, input B the Joystick Reader. It adds them
@@ -220,8 +255,9 @@ public:
     void shutdown() override {}
     void tick(double,HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 7; }
+    int32_t row_port_count() const override { return 8; }
     ToolRowPort row_port(int32_t pin) const override {
+        if(pin==7)return {ToolPortKind::Argument,0.f,.95f,"mouse sample",sizeof(signals::MouseSample)};
         if(pin==5)return {ToolPortKind::Argument,0.f,.85f,"wheel",sizeof(double)};
         if(pin==6)return {ToolPortKind::Return,1.f,.85f,"player lens",sizeof(signals::LensAdjustment)};
         if (pin==4) return {ToolPortKind::Return,1.f,.8f,"show signs",1};
@@ -262,11 +298,21 @@ public:
             dy+=hand[1];
             play_=hand[2]!=0.;
         }
+        if(!pending_fire_&&ports.can_publish(ports.host,3,1)) {
+            signals::MouseSample sample{};
+            if(ports.consume(ports.host,7,&sample,sizeof(sample),&used)) {
+                if(used!=sizeof(sample))throw std::runtime_error("Invalid Game I/O mouse sample");
+                dx+=sample.motion[0];dy+=sample.motion[1];play_=sample.motion[2]!=0.;
+                pending_fire_+=sample.presses[0]; // left mouse, by ordinary device numbering
+            }
+        }
         signals::PlayerControl pad{};
         for (signals::PlayerControl frame{}; ports.consume(ports.host,2,&frame,sizeof(frame),&used);) {
             if (used!=sizeof(frame)) throw std::runtime_error("Invalid Joystick Reader input");
+            if(int64_t(frame[6])&signals::player_fire)++pending_fire_;
             pad=signals::merge_control(pad,frame);
         }
+        pending_dx_+=dx;pending_dy_+=dy;pending_pad_x_+=pad[4];pending_pad_y_+=pad[5];
         const auto key=[this](int code) { return signals::key_held(keys_,code)?1.:0.; };
         const bool space=key(signals::key_space)!=0.;
         const bool jump=space && !space_;
@@ -275,28 +321,39 @@ public:
             // Input still clocks the walker's doors and initial pose when
             // uncaptured. A neutral packet carries no movement or use command.
             pending_collect_=false;
-            const signals::PlayerControl idle{};
-            if (ports.can_publish(ports.host,3,1)) ports.publish(ports.host,3,&idle,sizeof(idle));
+            if(!pending_fire_)pending_dx_=pending_dy_=pending_pad_x_=pending_pad_y_=0.;
+            const signals::PlayerControl idle{0.,0.,pending_dx_,pending_dy_,pending_pad_x_,pending_pad_y_,
+                                               pending_fire_?double(signals::player_fire):0.,pending_fire_?1.:0.};
+            if (ports.can_publish(ports.host,3,1)&&ports.publish(ports.host,3,&idle,sizeof(idle))) {
+                if(pending_fire_)--pending_fire_;
+                pending_dx_=pending_dy_=pending_pad_x_=pending_pad_y_=0.;
+            }
             return;
         }
-        auto flags=int64_t(pad[6]);
+        auto flags=int64_t(pad[6])&~signals::player_fire;
         if (flags & signals::player_pickup) pending_collect_=true;
         if (key(signals::key_lshift) || key(signals::key_rshift)) flags|=signals::player_sprint;
         if (jump) flags|=signals::player_jump;
         if (pending_collect_) flags|=signals::player_pickup;
+        if(pending_fire_)flags|=signals::player_fire;
         if (key(signals::key_lctrl) || key(signals::key_rctrl)) flags|=signals::player_crouch;
         else if (key(signals::key_c)) flags|=signals::player_bend;
         const signals::PlayerControl control{std::clamp(key(signals::key_w)-key(signals::key_s)+pad[0],-1.,1.),
                                              std::clamp(key(signals::key_d)-key(signals::key_a)+pad[1],-1.,1.),
-                                             dx,dy,pad[4],pad[5],double(flags),1.};
-        if (ports.can_publish(ports.host,3,1) && ports.publish(ports.host,3,&control,sizeof(control)))
+                                             pending_dx_,pending_dy_,pending_pad_x_,pending_pad_y_,double(flags),1.};
+        if (ports.can_publish(ports.host,3,1) && ports.publish(ports.host,3,&control,sizeof(control))) {
             pending_collect_=false;
+            if(pending_fire_)--pending_fire_;
+            pending_dx_=pending_dy_=pending_pad_x_=pending_pad_y_=0.;
+        }
     }
 private:
     signals::KeySet keys_{};
     bool play_{}, space_{}, collect_{}, pending_collect_{}, signs_changed_{};
     signals::LensAdjustment lens_{};
     bool lens_pending_=true;
+    std::uint64_t pending_fire_{};
+    double pending_dx_{},pending_dy_{},pending_pad_x_{},pending_pad_y_{};
     std::uint8_t signs_=0;
 };
 }

@@ -156,6 +156,7 @@ int WalkWorld::apply(const WalkCommand& command) {
         door.target = door.open;
         break;
     }
+    case WalkOperation::fire: return -2; // only the owning actor's native controller may submit fire intent
     }
     return 0;
 }

@@ -1125,16 +1125,16 @@ void lay_player_controls(HouseBuild& h) {
         h.power_board(canvas, sdl, always_on(), {});
         const int sdl_row = h.row(canvas, sdl, "sdl_input");
         if(!h.has("map_native_head_peer"))
-            port_in(canvas, nodus_shell_input, sdl, contact(sdl_row, 0), fifo(int(sizeof(NodusShellInput)), 2));
-        if (!nodus_headless_set_port_empty(canvas, sdl, contact(sdl_row, 0), nodus::kPortEmptyWait))
+            port_in(canvas, nodus_shell_input_v2, sdl, contact(sdl_row, 5), fifo(int(sizeof(NodusShellInputV2)), 2));
+        if (!nodus_headless_set_port_empty(canvas, sdl, contact(sdl_row, 5), nodus::kPortEmptyWait))
             throw std::runtime_error("Cannot set the SDL receiver's input contract");
         if (!nodus_headless_set_module_exec_mode(canvas, sdl, 3)) throw std::runtime_error("Cannot run the SDL Input table Free");
         const auto keys = cable_text(int(sizeof(studio::signals::KeySet)), 2);
-        const auto hand = cable_text(int(sizeof(studio::signals::MouseHand)), 2);
+        const auto hand = cable_text(int(sizeof(studio::signals::MouseSample)), 2);
         const auto pad = cable_text(int(sizeof(studio::signals::PadState)), 2);
         const auto control = cable_text(int(sizeof(studio::signals::PlayerControl)), 2);
         h.cable("@" + sdl_name + ".*:keyboard > @" + io_board + ".*:input A keyboard", keys);
-        h.cable("@" + sdl_name + ".*:mouse > @" + io_board + ".*:input A mouse", hand);
+        h.cable("@" + sdl_name + ".*:mouse sample > @" + io_board + ".*:mouse sample", hand+" empty skip");
         h.cable("@" + sdl_name + ".*:pad 1 > @" + reader_board + ".*:pad 1", pad);
         h.cable("@" + sdl_name + ".*:pad 2 > @" + reader_board + ".*:pad 2", pad);
         h.cable("@" + reader_board + ".*:control > @" + io_board + ".*:input B", control);
@@ -1206,9 +1206,9 @@ void lay_head_transport(HouseBuild& h,NodusHeadlessGraph* canvas) {
     auto masts=h.lines_of("map_antenna_driver");
     if(dishes.empty() && masts.empty())throw std::runtime_error("Native device peer needs an A/V antenna");
     const auto av=word(dishes.empty()?masts.front():dishes.front(),"A/V antenna");
-    head_stream(h,canvas,"Native head input",head_input_port,sizeof(NodusShellInput),false,false,false,true);
-    h.cable("@Native head input.tcp_byte_stream:receive > @"+av+"/receiver.sdl_input:shell input",
-            cable_text(sizeof(NodusShellInput),2));
+    head_stream(h,canvas,"Native head input",head_input_port,sizeof(NodusShellInputV2),false,false,false,true);
+    h.cable("@Native head input.tcp_byte_stream:receive > @"+av+"/receiver.sdl_input:shell input v2",
+            cable_text(sizeof(NodusShellInputV2),2));
     head_stream(h,canvas,"Native head display info",head_display_info_port,sizeof(NodusShellDisplayInfo),false,false,false,true);
     auto cameras=h.lines_of("map_view_rack");
     if(cameras.empty())throw std::runtime_error("Native device peer needs a camera");
@@ -1363,8 +1363,8 @@ void build_device_peer(HouseBuild& house,const std::filesystem::path& file) {
     if(!peer.top)throw std::runtime_error("Cannot create the device peer canvas");
     try {
         auto* canvas=peer.top;
-        const auto input=head_stream(peer,canvas,"Device input",head_input_port,sizeof(NodusShellInput),true,true);
-        port_in(canvas,nodus_shell_input,input.table,contact(input.row,0),fifo(sizeof(NodusShellInput),2));
+        const auto input=head_stream(peer,canvas,"Device input",head_input_port,sizeof(NodusShellInputV2),true,true);
+        port_in(canvas,nodus_shell_input_v2,input.table,contact(input.row,0),fifo(sizeof(NodusShellInputV2),2));
         const auto info=head_stream(peer,canvas,"Device display info",head_display_info_port,sizeof(NodusShellDisplayInfo),true,true);
         port_in(canvas,nodus_shell_display_info,info.table,contact(info.row,0),fifo(sizeof(NodusShellDisplayInfo),2));
         const auto wheel=head_stream(peer,canvas,"Device wheel",head_wheel_port,sizeof(double),true,true);
