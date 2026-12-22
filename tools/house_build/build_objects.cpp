@@ -258,7 +258,7 @@ void lay_house_map(HouseBuild& h) {
         for(auto& place:h.lines_of("map_place")) {
             std::string label;if(place>>std::quoted(label)&&label==spawn.room){map_settings.keyed_spawn_room=room;break;}++room;
         }
-        const auto cameras=h.lines_of("camera");studio::Vec from{},target{};
+        auto cameras=h.lines_of("camera");studio::Vec from{},target{};
         if(cameras.size()!=1||!(cameras.front()>>from[0]>>from[1]>>from[2]>>target[0]>>target[1]>>target[2])||map_settings.keyed_spawn_room<0)
             throw std::runtime_error("Live browser actor needs the authored entrance camera");
         map_settings.keyed_spawn_direction=studio::unit(studio::operator-(target,from));
