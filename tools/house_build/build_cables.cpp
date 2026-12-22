@@ -11,6 +11,7 @@
 #include "port_empty.h"
 #include "house/phong_board.h"
 #include "house/data_dish.h"
+#include "house/vcr_capture.h"
 
 #include <iomanip>
 #include <stdexcept>
@@ -62,6 +63,18 @@ void interactive_tables(HouseBuild& h, NodusHeadlessGraph* g) {
                         NodusHeadlessGraph *a=nullptr,*z=nullptr;int am,ac,zm,zc;
                         if(nodus_headless_wire_ends(h.top,w,&a,&am,&ac,&z,&zm,&zc)&&z==g&&zm==m)wake(zc);
                     }
+                }
+                if(browser_live) {
+                    // The live display and independent bake are optional
+                    // results of particular assigned jobs. A full output
+                    // cannot prohibit the empty-stack geometry pass. The
+                    // existing raster ticket preflights its required feeds
+                    // and retains that ticket under lossless DVI pressure.
+                    const int first=GP_CANVAS_ROW_PORT_CONTACT_BASE+r*GP_CANVAS_ROW_PORT_STRIDE;
+                    for(int pin:{0,studio::machines::raster_bake_video_pin,studio::machines::raster_recorded_pose_pin})
+                        if(!nodus_headless_set_port_empty(g,m,first+pin,nodus::kPortEmptySkip))
+                            throw std::runtime_error("Cannot separate optional raster video readiness");
+                    continue;
                 }
                 const int output=GP_CANVAS_ROW_PORT_CONTACT_BASE+r*GP_CANVAS_ROW_PORT_STRIDE;
                 if (!nodus_headless_set_port_empty(g,m,output,nodus::kPortEmptyWait))
