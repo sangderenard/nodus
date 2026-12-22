@@ -548,6 +548,8 @@ void lay_walker(HouseBuild& h) {
         if (!nodus_headless_set_module_empty_input(canvas,pt,1)) throw std::runtime_error("Cannot clock PATHER");
         h.cable("@"+walk_board+".walk_collide:"+(settings.separate_bake?"bake navigation":"navigation")+" > @"+card+".pather:walker",
                 "bytes "+std::to_string(sizeof(navigation::Position))+" slots 1 keep 1 on_change 1 empty skip");
+        if(h.has("map_hal_panel"))h.cable("@"+walk_board+".walk_collide:Resident navigation > @"+card+".pather:Resident navigation",
+                "bytes "+std::to_string(sizeof(navigation::ResidentNavigationReport))+" slots 4 empty skip");
         boundary_in(canvas,"pather_query",pt,port(chip,2),fifo(sizeof(navigation::Query),8));
         boundary_out(canvas,"pather_answer",pt,port(chip,3),fifo(sizeof(navigation::Answer),8));
         if(!h.has("map_data_dish")) {

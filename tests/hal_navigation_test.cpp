@@ -20,16 +20,18 @@ int main() {
     Ports supply_ports, text_ports;
     supply_ports.available.fill(true);text_ports.available.fill(true);
     for(int i=0;i<3;++i)supply_ports.send(i,std::int32_t{1});
-    // A native inventory roster with two items; the first is the socket,
-    // and its installed entry points at the second item.
-    std::array<std::int64_t,7> roster{2,1,1,0,0,2,0};
+    // The authored HAL socket holds its own chip identity in the inventory.
+    std::array<std::int64_t,7> roster{2,1,1,0,0,1,0};
     const std::uint64_t count=roster.size();
     const auto handle=nodus_tensor_create(NODUS_DTYPE_I64,1,&count);
     CHECK(handle && nodus_tensor_write(handle,0,roster.data(),sizeof(roster))==sizeof(roster));
-    supply_ports.send(3,handle);supply_ports.run(*supply);
+    supply_ports.send(3,handle);supply_ports.available[6]=false;supply_ports.run(*supply);
+    for(int pin=4;pin<9;++pin)CHECK(supply_ports.outputs[pin].empty());
+    supply_ports.available[6]=true;supply_ports.run(*supply);
     CHECK(!supply_ports.outputs[4].empty());
     auto actual_supply=supply_ports.take<HalSupply>(4);
     CHECK(actual_supply.powered&&actual_supply.connected&&actual_supply.socket);
+    for(int pin=5;pin<9;++pin)CHECK(supply_ports.take<HalSupply>(pin)==actual_supply);
 
     Card map;
     map.rooms={{"west",{{{-2,0,-2},{2,0,0},{0,0,4}}}},
@@ -58,9 +60,12 @@ int main() {
     MemoryInputArchive map_source(map_bytes.bytes);CHECK(pather->deserialize(map_source));
     Ports plan_ports;plan_ports.available.fill(true);
     plan_ports.send(11,ResidentNavigationReport{resident});plan_ports.send(15,actual_supply);plan_ports.send(12,request);
-    plan_ports.available[13]=false;plan_ports.run(*pather);CHECK(plan_ports.outputs[13].empty());
+    plan_ports.available[13]=false;plan_ports.available[16]=false;plan_ports.run(*pather);
+    CHECK(plan_ports.outputs[13].empty()&&plan_ports.outputs[16].empty());
+    plan_ports.available[16]=true;
     plan_ports.available[13]=true;plan_ports.run(*pather);
     CHECK(plan_ports.outputs[13].size()==1);
+    CHECK(plan_ports.take<ResidentNavigationReport>(16).actor.room==resident.room);
     auto supply_handle=plan_ports.take<std::uint64_t>(13);
     ResidentJourneyKind kind{};
     HalSupply forwarded{};
@@ -105,6 +110,18 @@ int main() {
         if(report.completed){++completions;CHECK(report.result.ticket==request.ticket&&report.result.status==0&&report.result.action==JourneyAction::cancelled);}
     }
     CHECK(completions==1);
+    // Pather must preserve terminal delivery while a following observation
+    // waits in the input FIFO, without duplicating either report.
+    const JourneyResult terminal{request.ticket,0,0,0,JourneyAction::cancelled,{-1,WalkActor::eye_height,0},0};
+    plan_ports.available[16]=false;
+    plan_ports.send(11,ResidentNavigationReport{resident,terminal,true});
+    plan_ports.send(11,ResidentNavigationReport{resident});
+    plan_ports.run(*pather);plan_ports.run(*pather);
+    CHECK(plan_ports.inputs[11].size()==1&&plan_ports.outputs[16].empty());
+    plan_ports.available[16]=true;plan_ports.run(*pather);plan_ports.run(*pather);
+    CHECK(plan_ports.outputs[16].size()==2);
+    const auto completed=plan_ports.take<ResidentNavigationReport>(16);
+    CHECK(completed.completed&&completed.result.ticket==terminal.ticket&&!plan_ports.take<ResidentNavigationReport>(16).completed);
     RoomSearch search;
     const auto plan=routes.begin_actor_journey(request,search,resident.position,resident.room);
     CHECK(plan.action==JourneyAction::approach_portal);
@@ -129,6 +146,7 @@ int main() {
     CHECK(!supply_ports.outputs[4].empty());
     actual_supply=supply_ports.take<HalSupply>(4);
     CHECK(!actual_supply.powered&&actual_supply.connected&&actual_supply.socket);
+    for(int pin=5;pin<9;++pin)CHECK(supply_ports.take<HalSupply>(pin)==actual_supply);
     text_ports.send(5,actual_supply);command(3,"go east");
     CHECK(!text_ports.outputs[4].empty());
     CHECK(text_ports.take<HalNavigationReply>(4).status==HalNavigationStatus::refused&&text_ports.outputs[3].empty());

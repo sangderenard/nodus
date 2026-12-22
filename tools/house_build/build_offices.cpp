@@ -979,8 +979,8 @@ void lay_hal(HouseBuild& h) {
     // The objects stage connects its inventory once that board has been laid.
     const auto supply_wire="bytes "+std::to_string(sizeof(studio::machines::HalSupply))+" slots 4 empty skip";
     const auto supply_sample="bytes "+std::to_string(sizeof(studio::machines::HalSupply))+" slots 1 keep 1 empty skip";
-    h.cable(supply+"supply > @"+board+".hal_mux:8",supply_sample);
-    h.cable(supply+"supply > @"+resident+".nn_input.hal_receiver:1",supply_sample);
+    h.cable(supply+"panel supply > @"+board+".hal_mux:8",supply_sample);
+    h.cable(supply+"receiver supply > @"+resident+".nn_input.hal_receiver:1",supply_sample);
     nodus_headless_set_module_empty_input(panel_canvas,monitor,1);
     if(h.pather_installed()) {
         auto walkers=h.lines_of("map_walk_board");
@@ -995,13 +995,12 @@ void lay_hal(HouseBuild& h) {
         h.row(panel_canvas,navigation,"hal_navigation");
         const auto text="@"+text_board+".hal_navigation:";
         const auto observation="bytes "+std::to_string(sizeof(studio::navigation::ResidentNavigationReport))+" slots 4 empty skip";
-        h.cable(walker+"Resident navigation > "+pather+"Resident navigation",observation);
-        h.cable(walker+"Resident navigation > "+text+"Resident navigation",observation);
+        h.cable(pather+"Resident report > "+text+"Resident navigation",observation);
         h.cable(pather+"Resident decisions > "+text+"Resident decisions","bytes "+std::to_string(sizeof(studio::navigation::Decisions))+" slots 2 keep 1 empty skip");
         h.cable(text+"journey request > "+pather+"Resident journey request","bytes "+std::to_string(sizeof(studio::navigation::JourneyRequest))+" slots 4 empty skip");
         h.cable(pather+"Resident journey plan > "+walker+"Resident journey plan","bytes 8 slots 1 type abstract-tensor empty skip");
-        h.cable(supply+"supply > "+text+"HAL supply",supply_wire);
-        h.cable(supply+"supply > "+pather+"Resident journey supply",supply_wire);
+        h.cable(supply+"navigation supply > "+text+"HAL supply",supply_wire);
+        h.cable(supply+"pather supply > "+pather+"Resident journey supply",supply_wire);
         nodus_headless_set_module_empty_input(panel_canvas,navigation,1);
     }
     port_out(panel_canvas, "hal_status", sender, contact(frame_mux, 9), fifo(int(sizeof(studio::machines::HalStatus)), 4, 4));
@@ -1021,7 +1020,7 @@ void lay_hal(HouseBuild& h) {
             port_out(panel_canvas,"hal_model_status",service,contact(service_row,2),
                      fifo(int(sizeof(studio::machines::HalModelStatus)),8));
         }
-        h.cable(supply+"supply > @"+model_board+".hal_model_service:HAL supply",supply_wire);
+        h.cable(supply+"model supply > @"+model_board+".hal_model_service:HAL supply",supply_wire);
         // Keep polling the child from the graph's ordinary ticks even if
         // neither independent input has a new packet. No graph wait or
         // nested step is involved.

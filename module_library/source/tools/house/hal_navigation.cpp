@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <sstream>
+#include <stdexcept>
 
 namespace studio::machines {
 namespace {
@@ -16,28 +17,43 @@ class HalSupplyRow final : public ITool {
     std::array<bool,3> signals_{};
     bool socket_{};
     std::optional<HalSupply> sent_;
+    std::optional<HalSupply> pending_;
 public:
     const char* id_cstr() const noexcept override{return "hal_supply";}
     const char* name_cstr() const noexcept override{return "HAL physical supply";}
     bool serialize(OutputArchive& out) const override{return settings_.serialize(out);}
-    bool deserialize(InputArchive& in) override{signals_={};socket_=false;sent_.reset();return settings_.deserialize(in);}
+    bool deserialize(InputArchive& in) override{signals_={};socket_=false;sent_.reset();pending_.reset();return settings_.deserialize(in);}
     void initialize(const ToolInitContext&) override{}
     void shutdown() override{}
     void tick(double,HostAPI&) override{}
     void render(RenderContext&) override{}
-    int32_t row_port_count() const override{return 5;}
+    int32_t row_port_count() const override{return 9;}
     ToolRowPort row_port(int32_t pin) const override {
-        static constexpr const char* names[]{"HAL power good","Resident power good","DB25 seated","installed sockets","supply"};
-        return {pin==4?ToolPortKind::Return:ToolPortKind::Argument,pin==4?1.f:0.f,.2f*pin,names[pin],
-                static_cast<std::uint32_t>(pin==4?sizeof(HalSupply):pin==3?sizeof(std::uint64_t):sizeof(std::int32_t))};
+        static constexpr const char* names[]{"HAL power good","Resident power good","DB25 seated","installed sockets",
+            "panel supply","receiver supply","navigation supply","pather supply","model supply"};
+        return {pin>=4?ToolPortKind::Return:ToolPortKind::Argument,pin>=4?1.f:0.f,.12f*pin,names[pin],
+                static_cast<std::uint32_t>(pin>=4?sizeof(HalSupply):pin==3?sizeof(std::uint64_t):sizeof(std::int32_t))};
     }
     void execute_stack(ToolStackContext& context) override {
         context.succeeded=true;if(!context.row_ports)return;
         const auto& ports=*context.row_ports;std::size_t used{};
-        for(int pin=0;pin<3;++pin)
-            for(std::int32_t value{};ports.consume(ports.host,pin,&value,sizeof(value),&used);)
-                if(used==sizeof(value))signals_[pin]=value!=0;
-        for(std::uint64_t handle{};ports.consume(ports.host,3,&handle,sizeof(handle),&used);) {
+        const auto connected=[&](int pin){return ports.connected && ports.connected(ports.host,pin);};
+        const auto send_pending=[&] {
+            if(!pending_)return true;
+            for(int pin=4;pin<row_port_count();++pin)
+                if(connected(pin)&&!ports.can_publish(ports.host,pin,1))return false;
+            for(int pin=4;pin<row_port_count();++pin)
+                if(connected(pin)&&!ports.publish(ports.host,pin,&*pending_,sizeof(*pending_)))
+                    throw std::runtime_error("Cannot publish HAL physical supply");
+            sent_=pending_;pending_.reset();return true;
+        };
+        if(!send_pending())return;
+        for(int pin=0;pin<3;++pin) {
+            std::int32_t value{};
+            if(ports.consume(ports.host,pin,&value,sizeof(value),&used)&&used==sizeof(value))signals_[pin]=value!=0;
+        }
+        std::uint64_t handle{};
+        if(ports.consume(ports.host,3,&handle,sizeof(handle),&used)) {
             NodusTensorDesc desc{};
             std::int64_t header[3]{};
             std::int64_t installed{};
@@ -46,12 +62,12 @@ public:
                 nodus_tensor_read(handle,0,header,sizeof(header))==sizeof(header)&&header[0]>0&&
                 std::uint64_t(header[0])<=desc.total_bytes/(2*sizeof(std::int64_t))&&settings_.socket<std::uint64_t(header[0])&&
                 nodus_tensor_read(handle,(3+header[0]+settings_.socket)*sizeof(std::int64_t),&installed,sizeof(installed))==sizeof(installed)&&
-                installed>0&&installed<=header[0];
+                installed==static_cast<std::int64_t>(settings_.socket+1);
             if(handle)nodus_tensor_destroy(handle);
         }
         const HalSupply actual{std::uint8_t(signals_[0]&&signals_[1]),std::uint8_t(signals_[2]),std::uint8_t(socket_)};
-        if((!sent_ || *sent_!=actual)&&ports.can_publish(ports.host,4,1)&&ports.publish(ports.host,4,&actual,sizeof(actual)))
-            sent_=actual;
+        if(!sent_ || *sent_!=actual)pending_=actual;
+        send_pending();
     }
 };
 

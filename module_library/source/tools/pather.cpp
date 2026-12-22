@@ -17,6 +17,7 @@ class Pather final : public ITool {
     std::uint64_t journey_reply_{};
     Decisions decisions_{};
     std::optional<ActorNavigation> resident_;
+    std::optional<ResidentNavigationReport> resident_report_;
     std::optional<studio::machines::HalSupply> resident_supply_;
     Decisions resident_decisions_{};
     bool resident_journey_{};
@@ -32,6 +33,7 @@ public:
         journey_.reset();
         resident_journey_=false;
         resident_.reset();
+        resident_report_.reset();
         resident_supply_.reset();
         resident_decisions_={};
     }
@@ -48,7 +50,7 @@ public:
         active_.reset(); reply_.reset(); shown_=false; dirty_=true;
         return true;
     }
-    int32_t row_port_count() const override { return 16; }
+    int32_t row_port_count() const override { return 17; }
     ToolRowPort row_port(int32_t p) const override {
         switch (p) {
         case 0:return {ToolPortKind::Argument,0.f,.15f,"walker",sizeof(Position)};
@@ -66,7 +68,8 @@ public:
         case 12:return {ToolPortKind::Argument,0.f,.99f,"Resident journey request",sizeof(JourneyRequest)};
         case 13:return {ToolPortKind::Return,1.f,.99f,"Resident journey plan",sizeof(std::uint64_t)};
         case 14:return {ToolPortKind::Return,1.f,.99f,"Resident decisions",sizeof(Decisions)};
-        default:return {ToolPortKind::Argument,0.f,.99f,"Resident journey supply",sizeof(studio::machines::HalSupply)};
+        case 15:return {ToolPortKind::Argument,0.f,.99f,"Resident journey supply",sizeof(studio::machines::HalSupply)};
+        default:return {ToolPortKind::Return,1.f,.99f,"Resident report",sizeof(ResidentNavigationReport)};
         }
     }
     void execute_stack(ToolStackContext& ctx) override {
@@ -76,8 +79,15 @@ public:
         size_t bytes{};
         for (Position at{};p.consume(p.host,0,&at,sizeof(at),&bytes);)
             if (bytes==sizeof(at)) dirty_|=routes_.observe(at);
-        for(ResidentNavigationReport report{};p.consume(p.host,11,&report,sizeof(report),&bytes);)
-            if(bytes==sizeof(report))resident_=report.actor;
+        if(!resident_report_) {
+            ResidentNavigationReport report{};
+            if(p.consume(p.host,11,&report,sizeof(report),&bytes)&&bytes==sizeof(report)) {
+                resident_=report.actor;
+                resident_report_=report;
+            }
+        }
+        if(resident_report_ && p.can_publish(p.host,16,1)&&p.publish(p.host,16,&*resident_report_,sizeof(*resident_report_)))
+            resident_report_.reset();
         if(!resident_supply_) {
             studio::machines::HalSupply supply{};
             if(p.consume(p.host,15,&supply,sizeof(supply),&bytes)&&bytes==sizeof(supply))resident_supply_=supply;
