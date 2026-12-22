@@ -6,6 +6,7 @@
 #endif
 #include "house/projectile_flight.h"
 #include "house_row_test_ports.h"
+#include <fstream>
 #include <memory>
 
 using namespace studio::machines;
@@ -15,10 +16,15 @@ template<class T> void configure(ITool& row,const T& settings) {
     MemoryOutputArchive out;assert(settings.serialize(out));MemoryInputArchive in(out.bytes);assert(row.deserialize(in));
 }
 
-int main() {
+int main(int argc,char** argv) {
     const BallisticMaterialProfile profile{1.6e9,350e6,1.4e9,7850.,.22,58.,1,0,.008};
     auto owner=std::unique_ptr<ITool>(make_projectile_flight());
     configure(*owner,ProjectileFlightSettings{{{"steel-plate","plate",profile}},2});
+    if(argc==2) {
+        std::ifstream file(argv[1],std::ios::binary);assert(file);
+        const std::vector<std::uint8_t> data((std::istreambuf_iterator<char>(file)),std::istreambuf_iterator<char>());
+        MemoryInputArchive input(data);assert(owner->deserialize(input));
+    }
     auto trigger=std::unique_ptr<ITool>(make_projectile_trigger());
     ShotCartridge cartridge{};std::strcpy(cartridge.calibre.data(),"fixture");cartridge.mass_kg=.008;
     cartridge.diameter_m=.009;cartridge.length_m=.015;cartridge.muzzle_m_s=100.;cartridge.hardness_pa=.6e9;
