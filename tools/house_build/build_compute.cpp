@@ -1330,7 +1330,7 @@ void lay_video(HouseBuild& h, const Rack* rack) {
             const auto pose_port=port_in(recorder,"recorded_camera_pose",tap,pin(tap_pin,4),recorded_pose);
             edge(parent,rack->raster,pin(rack->raster_row,raster_recorded_pose_pin),holder,pin(row,pose_port),recorded_pose);
             if(!h.has("map_data_dish"))port_out(recorder,session,pin(session_pin,10),"recording_progress",bytes_fifo(sizeof(VcrReceipt),1,true));
-            port_in(recorder,"backbone_decision",session,pin(session_pin,11),bytes_fifo(sizeof(studio::navigation::JourneyRequest),4));
+            if(!h.has("map_data_dish"))port_in(recorder,"backbone_decision",session,pin(session_pin,11),bytes_fifo(sizeof(studio::navigation::JourneyRequest),4));
             edge(recorder,clock,pin(clock_pin,0),session,pin(session_pin,6),bytes_fifo(sizeof(double),1, true));
             for (const auto contact:{pin(tap_pin,0),pin(tap_pin,1),pin(tap_pin,4)})
                 if (!nodus_headless_set_port_empty(recorder,tap,contact,nodus::kPortEmptyAny))

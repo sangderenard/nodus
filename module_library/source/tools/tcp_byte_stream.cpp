@@ -151,21 +151,29 @@ void TcpByteStreamTool::configure(TcpByteStreamConfig config){
 }
 // Saved state: the row's settings (magic "TCB1", version 1, id, port, frame limit, pending frames, broadcast readers).
 namespace {
-constexpr std::uint32_t kTcpSettingsMagic=0x31424354,kTcpSettingsVersion=1;
+constexpr std::uint32_t kTcpSettingsMagic=0x31424354,kTcpSettingsVersion=2;
 }
-bool TcpByteStreamTool::serialize(OutputArchive& out) const{
-    const std::uint32_t head[3]={kTcpSettingsMagic,kTcpSettingsVersion,static_cast<std::uint32_t>(config_.id.size())};
-    const std::uint64_t values[4]={config_.port,config_.maximum_frame_bytes,config_.pending_frames,config_.broadcast_readers};
-    return out.write(head,sizeof(head))&&out.write(config_.id.data(),config_.id.size())&&out.write(values,sizeof(values));
+bool TcpByteStreamTool::serialize(OutputArchive& out) const { return config_.serialize(out); }
+ToolRowPort TcpByteStreamTool::row_port(int32_t pin) const {
+    const auto bytes=pin==0?config_.send_bytes:config_.receive_bytes;
+    return {pin==0?ToolPortKind::Argument:ToolPortKind::Return,pin==0?0.f:1.f,.5f,pin==0?"send":"receive",std::uint32_t(bytes<0?8:bytes)};
 }
 bool TcpByteStreamTool::deserialize(InputArchive& in){
     std::uint32_t head[3]={};
-    if(!in.read(head,sizeof(head))||head[0]!=kTcpSettingsMagic||head[1]!=kTcpSettingsVersion||head[2]>4096)return false;
+    if(!in.read(head,sizeof(head))||head[0]!=kTcpSettingsMagic||(head[1]!=1&&head[1]!=kTcpSettingsVersion)||head[2]>4096)return false;
     TcpByteStreamConfig read;read.id.resize(head[2]);
     std::uint64_t values[4]={};
     if(!in.read(read.id.data(),read.id.size())||!in.read(values,sizeof(values))||values[0]>0xFFFF)return false;
     read.port=static_cast<std::uint16_t>(values[0]);read.maximum_frame_bytes=values[1];
     read.pending_frames=values[2];read.broadcast_readers=values[3];
+    if(head[1]>=2) {
+        std::int32_t pins[2]{};
+        if(!in.read(pins,sizeof(pins)) || pins[0]<-1 || pins[1]<-1 ||
+            (pins[0]>0 && std::uint64_t(pins[0])>read.maximum_frame_bytes) ||
+            (pins[1]>0 && std::uint64_t(pins[1])>read.maximum_frame_bytes) ||
+            (read.broadcast_readers && pins[1])) return false;
+        read.send_bytes=pins[0];read.receive_bytes=pins[1];
+    }
     configure(std::move(read));
     return true;
 }
@@ -191,8 +199,63 @@ bool TcpByteStreamTool::uncertain_delivery() const noexcept{
 }
 void TcpByteStreamTool::execute_stack(ToolStackContext& context){
     context.succeeded=false;
-    if(!impl_||!context.stack.raw)return;
+    if(!impl_)return;
     impl_->poll();
+    if(row_port_count()) {
+        if(!context.row_ports)return;
+        const auto& ports=*context.row_ports;
+        if(config_.send_bytes && !impl_->uncertain &&
+            (config_.broadcast_readers || (impl_->peer!=INVALID_SOCKET && impl_->outbound.size()<impl_->capacity))) {
+            std::size_t used{};
+            std::vector<std::uint8_t> bytes;
+            std::uint64_t tensor{};
+            if(config_.send_bytes>0) {
+                bytes.resize(std::size_t(config_.send_bytes));
+                if(!ports.consume(ports.host,0,bytes.data(),bytes.size(),&used) || used!=bytes.size()) bytes.clear();
+            } else if(ports.consume(ports.host,0,&tensor,sizeof(tensor),&used) && used==sizeof(tensor) && tensor) {
+                NodusTensorDesc desc{};
+                if(nodus_tensor_describe(tensor,&desc)==NODUS_OK && desc.dtype==NODUS_DTYPE_U8 && desc.rank==1 &&
+                   desc.total_bytes && desc.total_bytes<=impl_->maximum) {
+                    bytes.resize(std::size_t(desc.total_bytes));
+                    if(nodus_tensor_read(tensor,0,bytes.data(),bytes.size())!=std::int64_t(bytes.size())) bytes.clear();
+                }
+                nodus_tensor_destroy(tensor);
+            }
+            if(!bytes.empty()) {
+                if(config_.broadcast_readers) {
+                    auto frame=std::make_shared<std::vector<std::uint8_t>>(bytes.size()+8);
+                    store_length(*frame,bytes.size());
+                    std::copy(bytes.begin(),bytes.end(),frame->begin()+8);
+                    impl_->broadcast(frame);
+                } else {
+                    Impl::Outbound frame;
+                    frame.bytes.resize(bytes.size()+8);
+                    store_length(frame.bytes,bytes.size());
+                    std::copy(bytes.begin(),bytes.end(),frame.bytes.begin()+8);
+                    impl_->outbound.push_back(std::move(frame));
+                }
+            }
+        }
+        if(config_.receive_bytes && !impl_->inbound.empty() && ports.can_publish(ports.host,1,1)) {
+            auto& bytes=impl_->inbound.front();
+            if(config_.receive_bytes>0) {
+                if(bytes.size()!=std::size_t(config_.receive_bytes) || ports.publish(ports.host,1,bytes.data(),bytes.size()))
+                    impl_->inbound.pop_front();
+            } else {
+                const std::uint64_t shape=bytes.size();
+                const auto tensor=nodus_tensor_create(NODUS_DTYPE_U8,1,&shape);
+                if(tensor) {
+                    if(nodus_tensor_write(tensor,0,bytes.data(),bytes.size())==std::int64_t(bytes.size()) &&
+                       ports.publish(ports.host,1,&tensor,sizeof(tensor))) impl_->inbound.pop_front();
+                    else nodus_tensor_destroy(tensor);
+                }
+            }
+        }
+        impl_->poll();
+        context.succeeded=true;
+        return;
+    }
+    if(!context.stack.raw)return;
     auto& stack=*context.stack.raw;
     if(config_.broadcast_readers){
         nodus::tensors::AbstractTensorHandle input{};

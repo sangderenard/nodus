@@ -506,9 +506,11 @@ void lay_walker(HouseBuild& h) {
                 "bytes "+std::to_string(sizeof(navigation::Position))+" slots 1 keep 1 on_change 1 empty skip");
         boundary_in(canvas,"pather_query",pt,port(chip,2),fifo(sizeof(navigation::Query),8));
         boundary_out(canvas,"pather_answer",pt,port(chip,3),fifo(sizeof(navigation::Answer),8));
-        boundary_out(canvas,"journey_decisions",pt,port(chip,7),fifo(sizeof(navigation::Decisions),1,1));
-        boundary_in(canvas,"room_decision_query",pt,port(chip,8),fifo(sizeof(navigation::DecisionQuery),8));
-        boundary_out(canvas,"room_decision_answer",pt,port(chip,9),fifo(sizeof(navigation::DecisionAnswer),8));
+        if(!h.has("map_data_dish")) {
+            boundary_out(canvas,"journey_decisions",pt,port(chip,7),fifo(sizeof(navigation::Decisions),1,1));
+            boundary_in(canvas,"room_decision_query",pt,port(chip,8),fifo(sizeof(navigation::DecisionQuery),8));
+            boundary_out(canvas,"room_decision_answer",pt,port(chip,9),fifo(sizeof(navigation::DecisionAnswer),8));
+        }
         auto recorders=h.lines_of("map_video_lab_vcr");
         if (recorders.empty()) {
             h.cable("@"+card+".pather:journey plan > @"+walk_board+".walk_collide:journey plan",

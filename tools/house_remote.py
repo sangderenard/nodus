@@ -6,7 +6,6 @@ relays device metadata, requests, results and recorded bytes.
 from __future__ import annotations
 
 import argparse
-import ctypes as C
 import functools
 import gzip
 import json
@@ -15,6 +14,8 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
+from collections import deque
 import struct
 import subprocess
 import sys
@@ -22,9 +23,6 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from nodus_headless_bridge import NodusHeadlessGraph
-from nodus_graph.native import _TensorDesc
 from portal_catalog import load_portal_catalog
 
 
@@ -107,10 +105,86 @@ def decode_result(raw):
                 frame_url=f"/api/frames/{ticket}/" if status and frames else None)
 
 
+class DataPort:
+    """Client of the existing native framed TCP row on the house data dish."""
+    def __init__(self, declaration):
+        self.port = declaration["port"]
+        self.size = declaration["bytes"]
+        self.outgoing = declaration["outgoing"]
+        self.capacity = declaration["slots"]
+        self.socket = None
+        self.next_connect = 0.
+        self.pending = deque()
+        self.received = deque()
+        self.buffer = bytearray()
+
+    def connect(self):
+        now=time.monotonic()
+        if self.socket is not None or now < self.next_connect:
+            return
+        self.next_connect=now+1.
+        try:
+            sock=socket.create_connection(("127.0.0.1",self.port),timeout=.1)
+            # ContractListener's existing 72-byte Hello, protocol version 2.
+            sock.sendall(struct.pack("<II8Q",0x31434E4E,5,1,self.port,2,0,0,0,0,0))
+            sock.setblocking(False)
+            self.socket=sock
+        except OSError:
+            if 'sock' in locals():sock.close()
+
+    def publish(self,data):
+        if self.outgoing or self.socket is None or len(self.pending)>=self.capacity or len(data)!=self.size:
+            return False
+        self.pending.append(memoryview(struct.pack("<Q",len(data))+data))
+        return True
+
+    def consume(self):
+        return self.received.popleft() if self.received else None
+
+    def poll(self):
+        self.connect()
+        if self.socket is None:return
+        try:
+            while self.pending:
+                count=self.socket.send(self.pending[0])
+                if count<=0:raise ConnectionError("native port closed")
+                if count<len(self.pending[0]):
+                    self.pending[0]=self.pending[0][count:]
+                    break
+                self.pending.popleft()
+            if not self.outgoing:return
+            while len(self.received)<self.capacity:
+                if len(self.buffer)>=8:
+                    length=struct.unpack_from("<Q",self.buffer)[0]
+                    limit=self.size if self.size>0 else 64*1024*1024
+                    if not 0<length<=limit or (self.size>0 and length!=self.size):
+                        raise ValueError("native port record length mismatch")
+                    if len(self.buffer)>=8+length:
+                        self.received.append(bytes(self.buffer[8:8+length]))
+                        del self.buffer[:8+length]
+                        continue
+                data=self.socket.recv(1024*1024)
+                if not data:raise ConnectionError("native port closed")
+                self.buffer.extend(data)
+        except BlockingIOError:
+            return
+        except (OSError,ValueError):
+            self.close()
+
+    def close(self):
+        if self.socket is not None:self.socket.close()
+        self.socket=None
+        self.buffer.clear()
+        self.pending.clear()
+
+
 class GraphTransport:
-    def __init__(self, canvas, library, map_path=None):
-        self.graph = NodusHeadlessGraph(str(library))
-        self.lib = self.graph.lib
+    """REST catalogue and client of the native house's data-dish network.
+
+    The native SDL host owns the graph and its system ports. This process
+    has no graph handle, device loop, scheduler, or simulation.
+    """
+    def __init__(self, canvas, ports, map_path=None):
         self.lock = threading.Lock()
         self.stop = threading.Event()
         self.page = None
@@ -125,25 +199,50 @@ class GraphTransport:
         self.room_answers = {}
         self.geometry_delivery = GeometryDelivery()
         self.failure = None
-        self.report = False
         self.render_assets = Path(map_path).parent if map_path else canvas.parent / "game"
         self.render_shaders = self.render_assets / "browser-shaders"
         self.portal_catalog = load_portal_catalog(map_path) if map_path else {}
         self._load_recordings(canvas.parent / "vcr")
-        self._bind(library)
-        if (report_path:=os.environ.get("HOUSE_RUN_GRAPH")) and (run_id:=os.environ.get("HOUSE_RUN_ID")):
-            self.report=bool(self.lib.nodus_headless_graph_report_begin(
-                self.graph._handle,os.fsencode(report_path),run_id.encode(),
-                os.environ.get("HOUSE_RUN_LABEL","Remote game").encode()))
-        if not self.graph.load_file(str(canvas)):
-            raise RuntimeError(f"Cannot load {canvas}")
-        required = ("remote_decision", "remote_result", "journey_decisions", "shell.input",
-                    "shell.display", "shell.display_info", "shell.clock", "shell.gpu", "walk_order", "walk_receipt")
-        self.ports = self._find_ports((*required,"recording_progress","playback_presented","playback_trigger","backbone_decision",
-                                      "room_decision_query","room_decision_answer","data_geometry"))
-        missing = set(required) - self.ports.keys()
-        if missing:
-            raise RuntimeError(f"Canvas lacks ports {sorted(missing)}")
+        self.port_directory=Path(ports)
+        self.ports={}
+        self.page=self.cached_page(-1,0)
+        self.load_ports()
+
+    def load_ports(self):
+        if self.ports or not self.port_directory.is_file():return
+        try:
+            declarations=json.loads(self.port_directory.read_text(encoding="utf-8"))["ports"]
+        except (OSError, ValueError, KeyError):
+            # The native house builder may still be writing its port manifest.
+            return
+        ports={entry["name"]:DataPort(entry) for entry in declarations}
+        missing={"remote_decision","remote_result","journey_decisions","room_decision_query","room_decision_answer"}-ports.keys()
+        if missing:raise RuntimeError(f"Native data dish lacks ports {sorted(missing)}")
+        self.ports=ports
+
+    def cached_page(self,room,source_node=None):
+        # A disconnected catalogue can expose only routes the native recorder
+        # has actually completed. It cannot create a new route or mark a new
+        # portal available. Reconnection restores the native room query.
+        records=[r for r in self.results.values() if r and r.get("reached") and r.get("recording")]
+        if room<0:
+            root=next((r for r in records if r.get("source_node",0)==0),None)
+            if root is None:return None
+            room=root.get("request_room",root["room"])
+        exits={}
+        label=str(room)
+        for r in records:
+            source=r.get("request_room",r["room"])
+            portal=r.get("request_portal",r["portal"])
+            details=self.portal_catalog.get((source,portal),{})
+            if source==room:
+                label=details.get("source_name",label)
+                if source_node is not None and r.get("source_node",0)!=source_node:continue
+                exits[portal]={"portal":portal,"destination":r.get("arrival_room",-1),"available":True,
+                               "name":details.get("destination_name",str(r.get("arrival_room",-1))),**details}
+            elif r.get("arrival_room")==room:
+                label=details.get("destination_name",label)
+        return {"room":room,"name":label,"exits":list(exits.values())} if records else None
 
     def _load_recordings(self, directory):
         # The graph writes the durable receipt after finalizing its VCR
@@ -170,68 +269,18 @@ class GraphTransport:
             except (OSError, ValueError, TypeError, KeyError):
                 continue
 
-    def _bind(self, library):
-        ptr, i32 = C.c_void_p, C.c_int32
-        for key, args, result in (
-            ("nodus_headless_canvas_port_count", [ptr], i32),
-            ("nodus_headless_canvas_port_at", [ptr, i32, ptr, i32, ptr, ptr, ptr], i32),
-            ("nodus_headless_get_module_count", [ptr], i32),
-            ("nodus_headless_get_module_row_count", [ptr, i32], i32),
-            ("nodus_headless_row_canvas", [ptr, i32, i32], ptr),
-            ("nodus_headless_canvas_port_publish", [ptr, C.c_char_p, ptr, C.c_size_t], i32),
-            ("nodus_headless_canvas_port_consume", [ptr, C.c_char_p, ptr, C.c_size_t, C.POINTER(C.c_size_t)], i32),
-            ("nodus_headless_run_start", [ptr, C.c_double], i32),
-            ("nodus_headless_run_stop", [ptr], i32),
-            ("nodus_headless_graph_report_begin",[ptr,C.c_char_p,C.c_char_p,C.c_char_p],i32),
-            ("nodus_headless_graph_report_finish",[ptr,i32],i32),
-        ):
-            fn = getattr(self.lib, key)
-            fn.argtypes, fn.restype = args, result
-        self.tensor = C.CDLL(str(library.parent / ("nodus_tensor_core.dll" if os.name == "nt" else "libnodus_tensor_core.so")))
-        self.tensor.nodus_tensor_destroy.argtypes = [C.c_uint64]
-        self.tensor.nodus_tensor_destroy.restype = None
-        self.tensor.nodus_tensor_describe.argtypes = [C.c_uint64, C.POINTER(_TensorDesc)]
-        self.tensor.nodus_tensor_describe.restype = C.c_int32
-        self.tensor.nodus_tensor_read.argtypes = [C.c_uint64, C.c_uint64, C.c_void_p, C.c_uint64]
-        self.tensor.nodus_tensor_read.restype = C.c_int64
-
-    def _find_ports(self, names):
-        found, seen = {}, set()
-        stack = [self.graph._handle]
-        while stack:
-            graph = stack.pop()
-            if graph in seen:
-                continue
-            seen.add(graph)
-            for index in range(self.lib.nodus_headless_canvas_port_count(graph)):
-                label = C.create_string_buffer(128)
-                if self.lib.nodus_headless_canvas_port_at(graph, index, label, len(label), None, None, None):
-                    key = label.value.decode()
-                    if key in names:
-                        found[key] = graph
-            for module in range(self.lib.nodus_headless_get_module_count(graph)):
-                for row in range(self.lib.nodus_headless_get_module_row_count(graph, module)):
-                    child = self.lib.nodus_headless_row_canvas(graph, module, row)
-                    if child:
-                        stack.append(child)
-        return found
-
     def publish(self, key, data):
-        buffer = C.create_string_buffer(data)
-        return bool(self.lib.nodus_headless_canvas_port_publish(self.ports[key], key.encode(), buffer, len(data)))
+        return key in self.ports and self.ports[key].publish(data)
 
-    def consume(self, key, size):
-        buffer, written = C.create_string_buffer(size), C.c_size_t()
-        if not self.lib.nodus_headless_canvas_port_consume(self.ports[key], key.encode(), buffer, size, C.byref(written)):
-            return None
-        if written.value != size:
+    def consume(self, key, size=None):
+        if key not in self.ports:return None
+        packet=self.ports[key].consume()
+        if packet is not None and size is not None and len(packet)!=size:
             raise ValueError(f"Unexpected packet size on {key}")
-        return buffer.raw
+        return packet
 
     def start(self):
-        if not self.lib.nodus_headless_run_start(self.graph._handle, 60.0):
-            raise RuntimeError("Graph clock could not start")
-        self.thread = threading.Thread(target=self._run_transport, name="Nodus port transport", daemon=True)
+        self.thread = threading.Thread(target=self._run_transport, name="Nodus data dish network", daemon=True)
         self.thread.start()
 
     def _run_transport(self):
@@ -243,46 +292,14 @@ class GraphTransport:
             print("Remote port transport failed:", exc, file=sys.stderr, flush=True)
 
     def _relay(self):
-        gpu_sent = False
-        display = struct.pack("<IIIId", 640, 360, 1, 1, 60.0)
         while not self.stop.is_set():
             with self.lock:
-                self.publish("shell.display_info", display)
-                self.publish("shell.clock", struct.pack("<qQ", time.time_ns(), time.monotonic_ns()))
-                if not gpu_sent:
-                    gpu_sent = self.publish("shell.gpu", struct.pack("<120sII", b"Remote display", 0, 0))
-                # A remote client has no attached keyboard or mouse. Relay
-                # that initial device state until the house is initialized.
-                if self.page is None:
-                    self.publish("shell.input", bytes(216))
-                while (frame := self.consume("shell.display", 8)) is not None:
-                    handle, = struct.unpack("<Q", frame)
-                    try:
-                        desc = _TensorDesc()
-                        if (handle and self.tensor.nodus_tensor_describe(handle, C.byref(desc)) == 0
-                                and desc.dtype == 7 and desc.rank == 3 and desc.shape[2] == 4):
-                            pixels = C.create_string_buffer(desc.total_bytes)
-                            if self.tensor.nodus_tensor_read(handle, 0, pixels, len(pixels)) == len(pixels):
-                                self.display = (desc.shape[1], desc.shape[0], pixels.raw)
-                                self.display_sequence += 1
-                    finally:
-                        if handle:
-                            self.tensor.nodus_tensor_destroy(handle)
-                if "data_geometry" in self.ports:
-                    while (packet := self.consume("data_geometry", 8)) is not None:
-                        handle, = struct.unpack("<Q", packet)
-                        if not handle:
-                            continue
-                        try:
-                            desc = _TensorDesc()
-                            if (self.tensor.nodus_tensor_describe(handle, C.byref(desc)) == 0
-                                    and desc.dtype == 7 and desc.rank == 1
-                                    and GEOMETRY_HEADER.size <= desc.total_bytes <= self.geometry_delivery.maximum_bytes):
-                                data = C.create_string_buffer(desc.total_bytes)
-                                if self.tensor.nodus_tensor_read(handle, 0, data, len(data)) == len(data):
-                                    self.geometry_delivery.accept(data.raw)
-                        finally:
-                            self.tensor.nodus_tensor_destroy(handle)
+                self.load_ports()
+                for connection in self.ports.values():connection.poll()
+                while (packet:=self.consume("data_geometry")) is not None:
+                    self.geometry_delivery.accept(packet)
+                while self.consume("data_bake_camera",64) is not None:
+                    pass
                 while (page := self.consume("journey_decisions", PAGE_SIZE)) is not None:
                     self.page = decode_page(page)
                     for exit in self.page["exits"]:
@@ -303,14 +320,6 @@ class GraphTransport:
                     while (progress := self.consume("recording_progress",VCR_RECEIPT.size)) is not None:
                         ticket,frames,width,height,operation,status=VCR_RECEIPT.unpack(progress)
                         self.recording_progress[ticket]=frames
-                while (receipt := self.consume("walk_receipt", WALK_RECEIPT.size)) is not None:
-                    ticket, result = WALK_RECEIPT.unpack(receipt)
-                    if ticket in self.respawns:
-                        self.respawns[ticket] = {"ticket": ticket, "result": result, "display_sequence": self.display_sequence}
-                        if ticket in self.relocations and result==0:
-                            self.current_node=self.relocations[ticket]
-                        elif result==0:
-                            self.current_node=0
             self.stop.wait(1 / 60)
 
     def submit(self, ticket, room, portal, background=False, source_node=None):
@@ -328,11 +337,14 @@ class GraphTransport:
             self.results[ticket] = None
             return 202
 
-    def query_room(self,ticket,room):
+    def query_room(self,ticket,room,source_node=None):
         with self.lock:
             if ticket in self.room_answers:return True
             if "room_decision_query" not in self.ports or not self.publish("room_decision_query",ROOM_QUERY.pack(ticket,room,0)):
-                return False
+                page=self.cached_page(room,source_node)
+                if page is None:return False
+                self.room_answers[ticket]=page
+                return True
             self.room_answers[ticket]=None
             return True
 
@@ -367,10 +379,7 @@ class GraphTransport:
     def close(self):
         self.stop.set()
         self.thread.join()
-        self.lib.nodus_headless_run_stop(self.graph._handle)
-        if self.report:
-            self.lib.nodus_headless_graph_report_finish(self.graph._handle,1)
-        self.graph.close()
+        for connection in self.ports.values():connection.close()
 
 
 def handler_for(transport, recordings, token):
@@ -476,17 +485,20 @@ def handler_for(transport, recordings, token):
             if not self.allowed():
                 return
             if self.path=="/api/room_decisions":
-                if "room_decision_query" not in getattr(transport,"ports",{}):
+                if "room_decision_query" not in getattr(transport,"ports",{}) and not hasattr(transport,"cached_page"):
                     return self.json(404,{"error":"Native room query unavailable"})
                 try:
                     length=int(self.headers.get("Content-Length","0"))
                     if not 0<length<=1024:raise ValueError()
                     body=json.loads(self.rfile.read(length))
                     ticket,room=body["ticket"],body["room"]
+                    source=body.get("source_node")
                     if type(ticket)!=int or type(room)!=int or not 0<ticket<2**53 or not -1<=room<2**31:raise ValueError()
+                    if source is not None and (type(source)!=int or not 0<=source<2**53):raise ValueError()
                 except (ValueError,KeyError,TypeError):
                     return self.json(400,{"error":"Invalid room query"})
-                if not transport.query_room(ticket,room):return self.json(503,{"error":"Room query FIFO full"})
+                if not (transport.query_room(ticket,room,source) if source is not None else transport.query_room(ticket,room)):
+                    return self.json(503,{"error":"Room query FIFO full"})
                 return self.json(202,{"result":f"/api/room_decisions/{ticket}"})
             if self.path in ("/api/presented","/api/trigger"):
                 trigger=self.path=="/api/trigger"
@@ -667,7 +679,7 @@ def handler_for(transport, recordings, token):
                               "playback_presented":"playback_presented" in getattr(transport,"ports",{}),
                               "playback_trigger":"playback_trigger" in getattr(transport,"ports",{}),
                               "backbone_queue":"backbone_decision" in getattr(transport,"ports",{}),
-                              "room_decisions":"room_decision_query" in getattr(transport,"ports",{})}
+                              "room_decisions":"room_decision_query" in getattr(transport,"ports",{}) or hasattr(transport,"cached_page")}
                 return self.json(200 if page else 202, page or {"state": "initializing"})
             if self.path == "/api/display":
                 with transport.lock:
@@ -789,7 +801,7 @@ def handler_for(transport, recordings, token):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("canvas", type=Path)
-    parser.add_argument("--library", required=True, type=Path)
+    parser.add_argument("--ports", type=Path, help="Native data dish port directory (default alongside the canvas)")
     parser.add_argument("--map", type=Path, help="Authoritative map export for portal display names")
     parser.add_argument("--bind", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
@@ -797,7 +809,7 @@ def main():
     token = os.environ.get("NODUS_REMOTE_TOKEN")
     if args.bind not in ("127.0.0.1", "::1", "localhost") and not token:
         parser.error("Set NODUS_REMOTE_TOKEN for a network listener")
-    transport = GraphTransport(args.canvas.resolve(), args.library.resolve(), args.map)
+    transport = GraphTransport(args.canvas.resolve(), args.ports or args.canvas.resolve().parent / "data-ports.json", args.map)
     server = ThreadingHTTPServer((args.bind, args.port),
                                  handler_for(transport, args.canvas.resolve().parent / "vcr", token))
     transport.start()

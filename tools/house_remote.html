@@ -164,7 +164,7 @@
       const displayed=cameraPose?.room!==undefined?{room:cameraPose.room,node:cameraPose.root?0:cameraPose.recording}:saved;
       const ticket=Date.now()*1000+crypto.getRandomValues(new Uint32Array(1))[0]%1000;
       const accepted=await (await request("/api/room_decisions",{method:"POST",headers:{"Content-Type":"application/json"},
-        body:JSON.stringify({ticket,room:displayed?.room??-1})})).json();
+        body:JSON.stringify({ticket,room:displayed?.room??-1,source_node:displayed?.node??0})})).json();
       for(;;){
         const answer=await request(accepted.result);
         if(answer.status===200){page={...capabilities,...await answer.json(),current_node:displayed?.node??0};break;}
@@ -477,7 +477,7 @@
   async function replayArrival(result) {
     await play(result);
     if(result.reached && result.arrival_eye && result.panorama) {
-      if(page?.room_decisions&&page?.playback_presented){await showPanorama(result);return;}
+      if(page?.room_decisions){await showPanorama(result);return;}
       const ticket=Date.now()*1000+crypto.getRandomValues(new Uint32Array(1))[0]%1000;
       const accepted=await (await request("/api/relocate",{method:"POST",headers:{"Content-Type":"application/json"},
         body:JSON.stringify({ticket,recording:result.ticket})})).json();
@@ -523,10 +523,10 @@
     status.textContent = "Walking and recording";
     try {
       const node=recordingsList.find(item=>item.ticket===page.current_node);
-      const cached=recordingsList.find(item=>item.reached && item.panorama && item.departure_eye &&
+      const cached=recordingsList.filter(item=>item.reached && item.panorama && item.departure_eye &&
         (item.request_room??item.room)===page.room && (item.request_portal??item.portal)===portal &&
         (item.source_node===page.current_node || (item.source_node===undefined && node?.arrival_eye &&
-          Math.hypot(...item.departure_eye.map((v,i)=>v-node.arrival_eye[i]))<1e-6)));
+          Math.hypot(...item.departure_eye.map((v,i)=>v-node.arrival_eye[i]))<1e-6))).sort((a,b)=>b.ticket-a.ticket)[0];
       if(cached) {
         status.textContent="Playing pre-baked traversal";
         await replayArrival(cached);
@@ -553,7 +553,7 @@
     const ticket = Date.now()*1000 + crypto.getRandomValues(new Uint32Array(1))[0]%1000;
     status.textContent = "Returning to the starting point";
     try {
-      if(page.room_decisions&&page.playback_presented){
+      if(page.room_decisions){
         cameraPose=null;sessionStorage.removeItem("marbleNode");
         await readDecisions();await readRecordings();
         if(!await showCurrentNode())throw Error("The starting panorama has not been baked");

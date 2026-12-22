@@ -33,6 +33,7 @@
 #include "python_row_workflow.h"
 #include "house/freight_lift.h"
 #include "stack_fan_settings.h"
+#include "tcp_byte_stream_tool.h"
 
 #include <algorithm>
 #include <array>
@@ -1167,16 +1168,41 @@ void lay_data_dish(HouseBuild& h) {
     h.table_class(canvas,table,classed("DataDish"));
     h.power_board(canvas,table,always_on(),{});
     const int row=h.row(canvas,table,"data_dish");
-    if(h.has("map_occupancy")) port_in(canvas,"map_order",table,contact(row,0),fifo(sizeof(MapOrder),256));
+    // Each advertised network port is an ordinary powered TCP byte-stream
+    // row in the physical data dish. The wire's native FIFO owns readiness.
+    struct NetworkPort { std::string name; int port, bytes, slots; bool outgoing; };
+    std::vector<NetworkPort> network;
+    const auto lane=[&](const std::string& label,int bytes,int slots,bool outgoing,const std::string& endpoint,int keep=0) {
+        nodus::net::TcpByteStreamConfig config;
+        config.id="tcp_byte_stream";
+        config.port=std::uint16_t(18770+network.size());
+        config.maximum_frame_bytes=bytes<0?64u*1024u*1024u:std::size_t(bytes);
+        config.pending_frames=std::size_t(slots);
+        if(outgoing)config.send_bytes=bytes;else config.receive_bytes=bytes;
+        const auto board=name+"/network/"+label;
+        const int socket=h.table(canvas,board);
+        h.table_class(canvas,socket,classed("DataDishNetwork"));
+        h.power_board(canvas,socket,always_on(),{});
+        h.row(canvas,socket,"tcp_byte_stream",saved(config));
+        const auto address="@"+board+".tcp_byte_stream:";
+        const auto contract=bytes<0?"bytes 8 slots "+std::to_string(slots)+" keep "+std::to_string(keep)+" type abstract-tensor dtype 16 empty skip":
+            "bytes "+std::to_string(bytes)+" slots "+std::to_string(slots)+" keep "+std::to_string(keep)+" empty skip";
+        h.cable(outgoing ? endpoint+" > "+address+"send" : address+"receive > "+endpoint,contract);
+        if(!nodus_headless_set_module_empty_input(canvas,socket,1))throw std::runtime_error("Cannot clock native network port "+label);
+        network.push_back({label,config.port,bytes,slots,outgoing});
+    };
+    const auto dish="@"+name+".data_dish:";
+    if(h.has("map_occupancy")) lane("map_order",sizeof(MapOrder),256,false,dish+"0");
     if(h.has("map_video_lab_vcr")){
-        port_in(canvas,"remote_decision",table,contact(row,2),fifo(sizeof(studio::navigation::JourneyRequest),4));
-        port_out(canvas,"remote_result",table,contact(row,5),fifo(sizeof(RemoteDecisionResult),4));
-        port_out(canvas,"recording_progress",table,contact(row,7),fifo(sizeof(VcrReceipt),1,1));
+        lane("remote_decision",sizeof(studio::navigation::JourneyRequest),4,false,dish+"2");
+        lane("remote_result",sizeof(RemoteDecisionResult),4,true,dish+"5");
+        lane("recording_progress",sizeof(VcrReceipt),1,true,dish+"7",1);
         if(!h.raster_board().empty())
-            port_out(canvas,"data_bake_camera",table,contact(row,9),fifo(sizeof(RecordedCameraPose),4));
+            lane("data_bake_camera",sizeof(RecordedCameraPose),4,true,dish+"9",1);
         for(auto& recording:h.lines_of("map_video_lab_vcr")) {
             const auto recorder=word(recording,"Lab VCR board");
             const auto session="@"+recorder+"/Remote decision.remote_session:";
+            lane("backbone_decision",sizeof(studio::navigation::JourneyRequest),4,false,session+"11");
             h.cable("@"+name+".data_dish:decision out > "+session+"decision request",
                     "bytes "+std::to_string(sizeof(studio::navigation::JourneyRequest))+" slots 4 empty skip");
             h.cable(session+"decision result > @"+name+".data_dish:result in",
@@ -1186,21 +1212,25 @@ void lay_data_dish(HouseBuild& h) {
         }
     }
     if(h.has("map_video_lab_vcr") && h.has("map_occupancy") && h.pather_installed()){
-        port_in(canvas,"playback_presented",table,contact(row,12),fifo(sizeof(PlaybackPresented),64));
+        lane("playback_presented",sizeof(PlaybackPresented),64,false,dish+"12");
         auto declaration=h.lines_of("map_walk_board");
         if(declaration.empty())throw std::runtime_error("Playback presentation needs the native player owner");
         const auto board=word(declaration.front(),"Walk / Collide board");
         const auto playback=board.substr(0,board.rfind('.'))+".playback_presented";
+        const auto pather="@"+board.substr(0,board.rfind('.'))+".pather.pather:";
+        lane("journey_decisions",sizeof(studio::navigation::Decisions),1,true,pather+"7",1);
+        lane("room_decision_query",sizeof(studio::navigation::DecisionQuery),8,false,pather+"8");
+        lane("room_decision_answer",sizeof(studio::navigation::DecisionAnswer),8,true,pather+"9");
         h.cable("@"+name+".data_dish:playback presented out > @"+playback+".playback_presented:presented",
                 "bytes "+std::to_string(sizeof(PlaybackPresented))+" slots 64 empty skip");
         if(h.has("map_projectile_trigger")){
-            port_in(canvas,"playback_trigger",table,contact(row,14),fifo(sizeof(PlaybackTrigger),64));
+            lane("playback_trigger",sizeof(PlaybackTrigger),64,false,dish+"14");
             h.cable("@"+name+".data_dish:playback trigger out > @"+playback+".playback_presented:trigger",
                     "bytes "+std::to_string(sizeof(PlaybackTrigger))+" slots 64 empty skip");
         }
     }
     if(const auto raster=h.raster_board();!raster.empty()){
-        port_out(canvas,"data_geometry",table,contact(row,11),tensors(4));
+        lane("data_geometry",-1,4,true,dish+"11");
         h.cable("@"+raster+".phong_raster:geometry feed > @"+name+".data_dish:geometry in",
                 "bytes 8 slots 4 type abstract-tensor dtype 16 empty skip");
         if(h.has("map_video_lab_vcr"))
@@ -1213,6 +1243,16 @@ void lay_data_dish(HouseBuild& h) {
         if(!nodus_headless_set_port_empty(canvas,table,contact(row,pin),nodus::kPortEmptySkip))
             throw std::runtime_error("Cannot set data dish port scheduling");
     if(!nodus_headless_set_module_empty_input(canvas,table,1))throw std::runtime_error("Cannot clock the data dish");
+    std::ofstream manifest(h.home/"data-ports.json",std::ios::trunc);
+    manifest<<"{\"ports\":[";
+    for(std::size_t i=0;i<network.size();++i) {
+        const auto& service=network[i];
+        if(i)manifest<<',';
+        manifest<<"{\"name\":"<<std::quoted(service.name)<<",\"port\":"<<service.port<<",\"bytes\":"<<service.bytes
+                <<",\"slots\":"<<service.slots<<",\"outgoing\":"<<(service.outgoing?"true":"false")<<'}';
+    }
+    manifest<<"]}\n";
+    if(!manifest)throw std::runtime_error("Cannot save native data dish port directory");
     refresh(machine);
 }
 

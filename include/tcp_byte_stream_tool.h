@@ -21,6 +21,15 @@ struct TcpByteStreamConfig {
     std::size_t pending_frames=8;
     // Zero keeps duplex single-peer mode; nonzero selects an output-only exit.
     std::size_t broadcast_readers=0;
+    // Optional native row ports: 0 absent, positive fixed record bytes,
+    // -1 a U8 tensor handle. The original stack contract remains the default.
+    std::int32_t send_bytes=0, receive_bytes=0;
+    bool serialize(OutputArchive& out) const {
+        const std::uint32_t head[3]={0x31424354,2,static_cast<std::uint32_t>(id.size())};
+        const std::uint64_t values[4]={port,maximum_frame_bytes,pending_frames,broadcast_readers};
+        const std::int32_t pins[2]={send_bytes,receive_bytes};
+        return out.write(head,sizeof(head)) && out.write(id.data(),id.size()) && out.write(values,sizeof(values)) && out.write(pins,sizeof(pins));
+    }
 };
 
 class TcpByteStreamTool final : public ITool {
@@ -31,7 +40,7 @@ public:
     bool serialize(OutputArchive& out) const override;
     bool deserialize(InputArchive& in) override;
     ~TcpByteStreamTool() noexcept override;
-    const char* id_cstr() const noexcept override{return config_.id.c_str();}
+    const char* id_cstr() const noexcept override{return config_.id.empty()?"tcp_byte_stream":config_.id.c_str();}
     const char* name_cstr() const noexcept override{return config_.broadcast_readers?"TCP broadcast exit":"TCP byte stream";}
     ToolCaps caps() const override{return ToolCaps::None;}
     int32_t port_count() const override{return config_.broadcast_readers?1:2;}
@@ -40,6 +49,8 @@ public:
         if(index==1&&!config_.broadcast_readers)return {ToolPortKind::Return,1};
         return {};
     }
+    int32_t row_port_count() const override { return config_.send_bytes || config_.receive_bytes ? 2 : 0; }
+    ToolRowPort row_port(int32_t pin) const override;
     void initialize(const ToolInitContext&) override;
     void shutdown() override;
     void tick(double,HostAPI&) override;
