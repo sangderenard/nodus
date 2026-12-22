@@ -577,6 +577,10 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             settings.policy=gpu::ProtectedContextPolicy::VerifiedDefaultDc;
             settings.job=c.rack+".archive.job";
             settings.dispatch=c.rack+".archive.dispatch";
+            settings.browser=BrowserPreviewHostSettings{"",studio_browser_preview_prefix,
+                h.package.generic_string(),studio_browser_preview_port,
+                studio_browser_preview_target,studio_browser_preview_card,studio_browser_preview_program};
+            active.push_back(settings.browser->target);
             rack.archive=std::move(settings);
         }
     }
@@ -593,7 +597,7 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
         std::vector<std::string> jobs;   // per work row of spec.work: the job it holds, if it is a work row
         int first = 0, t = -1;
         if (tool == "nodus.volunteer.library") {
-            spec.inputs = c.order_ports ? c.order_ports + static_cast<int>(worker_target.size()) : c.phong_work ? 3 : 2;
+            spec.inputs = c.order_ports ? c.order_ports + static_cast<int>(active.size()) : c.phong_work ? 3 : 2;
             spec.outputs = c.order_ports ? 0 : 1;
             gpu::TensorStateLibraryTool library;
             library.configure_worker_ports(active);
@@ -614,15 +618,20 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
                     targets.emplace(phong_program+job,std::vector<std::uint64_t>{graphics.front().first});
             }
             if(rack.archive)targets.emplace(rack.archive->program,std::vector<std::uint64_t>{rack.archive->target});
+            if(rack.archive && rack.archive->browser)
+                targets.emplace(rack.archive->browser->program,std::vector<std::uint64_t>{rack.archive->browser->target});
             library.configure_program_targets(std::move(targets));
             // Its order ports (order_0 ..): every order waiting on one is taken each pass, before the stack.
             std::vector<std::string> orders;
             for (int i = 0; i < c.order_ports; ++i) orders.push_back("order_" + std::to_string(i));
             if(rack.archive) {
                 orders.insert(orders.end(),{"archive_allocate","archive_replay","archive_render"});
+                if(rack.archive->browser)orders.push_back("browser_preview");
                 library.configure_order_ports(orders);
-                if(!library.configure_order_replies({{std::size_t(c.order_ports),"archive_allocated"},
-                    {std::size_t(c.order_ports+1),"archive_replayed"},{std::size_t(c.order_ports+2),"archive_rendered"}}))
+                std::map<std::size_t,std::string> replies{{std::size_t(c.order_ports),"archive_allocated"},
+                    {std::size_t(c.order_ports+1),"archive_replayed"},{std::size_t(c.order_ports+2),"archive_rendered"}};
+                if(rack.archive->browser)replies.emplace(std::size_t(c.order_ports+3),"browser_preview_settled");
+                if(!library.configure_order_replies(std::move(replies)))
                     throw std::runtime_error("Cannot place independent archive settlement ports");
                 rack.archive->library_settings=house_build::saved(library);
                 spec.work.push_back(row_of("archive_library_session",*rack.archive));
@@ -1023,7 +1032,7 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
         const auto replay=board(h,R,replay_name,cls("ArchiveReplay"),replay_layout,&replay_row);
         const auto render=board(h,R,rack.archive_dispatch,cls("ArchiveRender"),dispatch_layout,&dispatch_row);
         const auto order_pin=[&](int lane){return pin(rack.library_row,3+int(active.size())+c.order_ports+lane);};
-        const auto receipt_pin=[&](int lane){return pin(rack.library_row,3+int(active.size())+c.order_ports+3+lane);};
+        const auto receipt_pin=[&](int lane){return pin(rack.library_row,3+int(active.size())+c.order_ports+3+int(bool(settings.browser))+lane);};
         edge(R,rack.phong,pin(rack.phong_resolve,phong_refinement_source_pin),workspace,pin(workspace_row,0),bytes_fifo(sizeof(ArchiveRefinementSource),1));
         edge(R,workspace,pin(workspace_row,3),replay,pin(replay_row,0),bytes_fifo(sizeof(ArchiveReplayOrder),1));
         edge(R,replay,pin(replay_row,3),render,pin(dispatch_row,0),tensor_fifo(2));
@@ -1042,6 +1051,28 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
         if(!nodus_headless_set_port_empty(R,workspace,pin(workspace_row,4),nodus::kPortEmptySkip) ||
            !nodus_headless_set_port_empty(R,workspace,pin(workspace_row,6),nodus::kPortEmptySkip))
             throw std::runtime_error("Cannot schedule archive source completion");
+        if(settings.browser) {
+            Layout worker_layout,source_layout;worker_layout.inputs=worker_layout.outputs=1;
+            worker_layout.work.push_back(row_of("browser_phong_preview_host",ArchiveJobBinding{settings.job+".browser"}));
+            source_layout.work.push_back(row_of("browser_phong_preview_source",ArchiveJobBinding{settings.job+".browser.source"}));
+            int worker_row=-1,source_row=-1;
+            const auto worker=board(h,R,c.rack+"/Browser preview worker",cls("BrowserPreviewWorker"),worker_layout,&worker_row);
+            const auto source=board(h,R,c.rack+"/Browser preview source",cls("BrowserPreviewSource"),source_layout,&source_row);
+            // The new target is appended to the existing worker ports. It is
+            // never eligible until the native host accepts a qualified peer.
+            edge(R,rack.library,pin(rack.library_row,2+int(active.size())-1),worker,0,tensor_fifo(2));
+            edge(R,worker,1,rack.library,c.order_ports+int(worker_target.size()),tensor_fifo(2));
+            edge(R,worker,pin(worker_row,2),source,pin(source_row,0),bytes_fifo(sizeof(BrowserPreviewJoin),1));
+            edge(R,source,pin(source_row,1),rack.library,order_pin(3),tensor_fifo(1));
+            edge(R,rack.library,receipt_pin(3),source,pin(source_row,2),bytes_fifo(sizeof(gpu::TensorStateLibraryTool::Settled),1));
+            for(const auto [table,row]:std::array<std::pair<int,int>,2>{{{worker,worker_row},{source,source_row}}}) {
+                if(!nodus_headless_set_module_exec_mode(R,table,0) || !nodus_headless_set_module_empty_input(R,table,1) ||
+                   !nodus_headless_set_port_empty(R,table,pin(row,0),nodus::kPortEmptySkip))throw std::runtime_error("Cannot schedule browser preview lane");
+            }
+            if(!nodus_headless_set_port_empty(R,worker,0,nodus::kPortEmptySkip) ||
+               !nodus_headless_set_port_empty(R,source,pin(source_row,2),nodus::kPortEmptySkip))
+                throw std::runtime_error("Cannot schedule browser preview inputs");
+        }
     }
     // The optical fibers: dispatch and return between the library and each worker, the orders into the library, and the
     // HDR monitors' fibers.

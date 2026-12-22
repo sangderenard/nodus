@@ -9,10 +9,13 @@
 #include <winsock2.h>
 #ifdef _MSC_VER
 #pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "ws2_32.lib")
 #endif
 #endif
 #include "house/archive_library_session.h"
 #include "house/archive_gl_replay_job.h"
+#include "house/browser_phong_preview_host.h"
+#include "house/browser_phong_preview_source.h"
 
 // Compose the actual library implementation and its bound native renderer
 // into this catalogue row. No second state library is created.
@@ -90,6 +93,13 @@ public:
                }) ||
            !register_bound_archive_dispatch(*session,settings.dispatch,settings.workspace.card,job.variant_result))
             return false;
+        if(settings.browser && (!session->register_bound_row(settings.job+".browser","Browser Studio preview volunteer",
+            [config=*settings.browser](nodus::gpu::TensorStateLibraryTool& actual) {
+                return ToolRegistry::Factory::result_type(new BrowserPreviewHost(actual,config),[](ITool* row){delete row;});
+            }) || !session->register_bound_row(settings.job+".browser.source","Browser Studio preview source",
+            [config=*settings.browser](nodus::gpu::TensorStateLibraryTool& actual) {
+                return ToolRegistry::Factory::result_type(new BrowserPreviewSource(actual,config),[](ITool* row){delete row;});
+            })))return false;
         settings_=std::move(settings);
         session_=std::move(session);
         return true;

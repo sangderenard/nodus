@@ -40,7 +40,7 @@ struct Reader {
     const std::vector<uint8_t>& b; size_t at = 0; bool ok = true;
     explicit Reader(const std::vector<uint8_t>& v) : b(v) {}
     uint64_t u(int n = 8) { if (at + size_t(n) > b.size()) { ok = false; return 0; } auto v = get_le(b.data() + at, size_t(n)); at += size_t(n); return v; }
-    std::vector<uint8_t> blob() { const uint64_t n = u(); if (!ok || at + n > b.size()) { ok = false; return {}; } std::vector<uint8_t> v(b.begin() + ptrdiff_t(at), b.begin() + ptrdiff_t(at + n)); at += size_t(n); return v; }
+    std::vector<uint8_t> blob() { const uint64_t n = u(); if (!ok || at > b.size() || n > b.size() - at) { ok = false; return {}; } const size_t end=at+size_t(n); std::vector<uint8_t> v(b.begin() + ptrdiff_t(at), b.begin() + ptrdiff_t(end)); at=end; return v; }
     std::string str() { auto v = blob(); return std::string(v.begin(), v.end()); }
     std::array<uint8_t, 32> digest() { std::array<uint8_t, 32> d{}; if (at + 32 > b.size()) { ok = false; return d; } std::memcpy(d.data(), b.data() + at, 32); at += 32; return d; }
 };
@@ -48,7 +48,7 @@ struct Reader {
 // A tensor as bytes: dtype, shape, contents.
 struct TensorBytes { int32_t dtype = 0; std::vector<uint64_t> shape; std::vector<uint8_t> bytes; };
 inline void write_tensor(Writer& w, const TensorBytes& t) { w.u(uint32_t(t.dtype), 4); w.u(t.shape.size(), 4); for (auto s : t.shape) w.u(s); w.blob(t.bytes); }
-inline TensorBytes read_tensor(Reader& r) { TensorBytes t; t.dtype = int32_t(r.u(4)); const auto n = r.u(4); for (uint64_t i = 0; i < n && r.ok; ++i) t.shape.push_back(r.u()); t.bytes = r.blob(); return t; }
+inline TensorBytes read_tensor(Reader& r) { TensorBytes t; t.dtype = int32_t(r.u(4)); const auto n = r.u(4); if(n>NODUS_TENSOR_MAX_RANK){r.ok=false;return t;} for (uint64_t i = 0; i < n && r.ok; ++i) t.shape.push_back(r.u()); t.bytes = r.blob(); return t; }
 inline TensorBytes tensor_of(uint64_t handle) {
     TensorBytes t; NodusTensorDesc d{};
     if (nodus_tensor_describe(handle, &d) != NODUS_OK) return t;
@@ -156,7 +156,7 @@ inline bool decode_outputs(const std::vector<uint8_t>& b, WorkOutputs& x) {
     x = {}; x.id = r.u(); x.status = r.u(); x.row_output = read_tensor(r);
     for (uint64_t i = 0, n = r.u(); i < n && r.ok; ++i) { const auto a = r.u(); x.state.push_back({a, r.blob()}); }
     x.ms = double(r.u()) / 1e6;
-    return r.ok;
+    return r.ok && r.at==b.size();
 }
 
 // ---- the runner ----------------------------------------------------------------------------------------------------

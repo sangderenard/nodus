@@ -38,6 +38,7 @@ public:
         if(enrolled_)library_.set_remote_worker_ready(target_,false);
         enrolled_=false;
     }
+    bool idle() const noexcept{return !active_ && !finished_;}
     void tick(double,HostAPI&) override{}
     void render(RenderContext&) override{}
     int32_t port_count() const override{return 2;}

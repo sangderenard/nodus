@@ -30,6 +30,7 @@
 #include "house/vcr_capture.h"
 #include "house/playback_signals.h"
 #include "house/data_dish.h"
+#include "house/browser_phong_preview_settings.h"
 #include "house/sheet_job_memory.h"
 #include "nodus_shell_contract.h"
 #include "python_row_workflow.h"
@@ -1397,6 +1398,18 @@ void lay_data_dish(HouseBuild& h) {
         if(h.has("map_video_lab_vcr"))
             h.cable("@"+raster+".phong_raster:bake camera feed > @"+name+".data_dish:bake camera in",
                     "bytes "+std::to_string(sizeof(RecordedCameraPose))+" slots 4 empty skip");
+    }
+    for(auto& rack_line:h.lines_of("map_compute_rack")) {
+        const auto rack=word(rack_line,"Compute rack");
+        const auto worker=rack+"/Browser preview worker",source=rack+"/Browser preview source";
+        NodusHeadlessGraph* held=nullptr;
+        if(nodus_headless_find_place(h.top,("@"+worker).c_str(),&held)<0)continue;
+        lane("browser_preview_join",sizeof(BrowserPreviewJoin),4,false,"@"+worker+".browser_phong_preview_host:browser join");
+        lane("browser_preview_grant",sizeof(BrowserPreviewGrant),4,true,"@"+worker+".browser_phong_preview_host:browser grant");
+        head_codec(h,canvas,"Browser preview packet",false,true);
+        h.cable("@"+source+".browser_phong_preview_source:browser preview frame > @Browser preview packet.frame_tensor_packet:tensor in",
+                "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip");
+        lane("browser_preview_frame",-1,2,true,"@Browser preview packet.frame_tensor_packet:tensor out");
     }
     // The port's capacity is checked independently for each service by its row.
     // A periodic geometry keyframe is a normal graph turn, even if no input moved.

@@ -25,7 +25,8 @@ public:
         :library_(library),card_(card),program_(program){}
     std::optional<nodus::link::WorkItem> prepare(const Lane::Slot& slot) {
         const auto order=read_order(slot);
-        if(!order || ((!resident_base_ || *resident_base_!=order->base) && order->writes!=127))return {};
+        if(!order)return {};
+        const auto writes=resident_base_ && *resident_base_==order->base?order->writes:127ull;
         nodus::link::WorkItem work;work.id=slot[4];work.definition=program_;work.card=card_;
         const std::vector<std::uint64_t> control{order->base,order->first,order->width,order->height};
         work.inputs.push_back(nodus::link::tensor1(NODUS_DTYPE_U64,control));
@@ -35,9 +36,12 @@ public:
         std::memcpy(matrices.bytes.data()+16*sizeof(float),order->model_view_projection.data(),16*sizeof(float));
         work.inputs.push_back(std::move(matrices));
         const std::array<std::uint64_t,4> material_stride{16,16,8,16};
+        std::uint64_t transferred=4096; // fixed WorkItem and tensor descriptors fit in this extent
         for(std::size_t i=0;i<order->resources.size();++i) {
-            if(!(order->writes&(1ull<<i)))continue;
+            if(!(writes&(1ull<<i)))continue;
             const auto& binding=order->resources[i];
+            if(binding.capacity>nodus::link::BulkMux::kMaxStreamBytes-transferred)return {};
+            transferred+=binding.capacity;
             nodus::link::TensorBytes tensor;
             tensor.dtype=i==1?NODUS_DTYPE_U8:NODUS_DTYPE_F32;
             if(i==0)tensor.shape={order->vertices,6};
