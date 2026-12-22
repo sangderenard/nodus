@@ -121,7 +121,9 @@
     if(!liveSession||liveSending)return;
     const axis=(positive,negative)=>Number(positive.some(key=>liveKeys.has(key)))-Number(negative.some(key=>liveKeys.has(key)));
     const flags=(liveKeys.has("shift")?1:0)|(liveKeys.has(" ")?2:0)|(liveKeys.has("c")?4:0)|liveActions;
-    const control=[axis(["w","arrowup"],["s","arrowdown"]),axis(["d","arrowright"],["a","arrowleft"]),...liveMouse,0,0,flags,1];
+    const forward=axis(["w","arrowup"],["s","arrowdown"]),side=axis(["d","arrowright"],["a","arrowleft"]);
+    const magnitude=Math.max(1,Math.hypot(forward,side));
+    const control=[forward/magnitude,side/magnitude,...liveMouse,0,0,flags,1];
     liveSending=true;liveMouse=[0,0];liveActions=0;
     try{await request("/api/live/control",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({identity:avatarIdentity,credential:avatarCredential,session:liveSession,control}),background:true});}
     catch(error){liveStatus.textContent=error.message;liveMouse[0]+=control[2];liveMouse[1]+=control[3];liveActions|=flags&48;}
@@ -193,7 +195,7 @@
       liveSession=admission.session;
       liveStop=()=>{clearInterval(liveTimer);clearTimeout(liveStateTimer);liveRenderer?.close();liveRenderer=null;livePose=null;liveSession=null;clearLiveInput();liveReturn.hidden=liveTouch.hidden=liveHint.hidden=true;liveMode=false;liveButton.disabled=false;};
       sessionStorage.setItem("marbleLiveActive","1");closePanorama();canvas.hidden=video.hidden=true;liveView.hidden=false;liveReturn.hidden=false;liveTouch.hidden=false;exits.hidden=respawnButton.hidden=interactionControls.hidden=true;
-      liveHint.hidden=false;liveTimer=setInterval(liveControl,50);void pollLiveState(liveSession);
+      liveHint.hidden=false;liveTimer=setInterval(liveControl,1000/60);void pollLiveState(liveSession);
     }catch(error){liveRenderer?.close();liveRenderer=null;liveMode=false;liveButton.disabled=false;liveStatus.textContent=error.message;}
   });
   liveReturn.addEventListener("click",async()=>{
@@ -207,7 +209,7 @@
       admittedLeave=true;liveStatus.textContent="Recording your settled location…";
       for(;;){const response=await request(admitted.result);if(response.status===202){await delay(500);continue;}const result=await response.json();if(!result.panorama)throw Error("The settled location could not be recorded");
         liveStop?.();sessionStorage.removeItem("marbleLiveActive");liveView.hidden=liveReturn.hidden=true;liveMode=false;exits.hidden=false;await showPanorama(result);await readDecisions();await readRecordings();break;}
-    }catch(error){liveStatus.textContent=error.message;if(!admittedLeave){liveSession=session;liveTouch.hidden=false;liveTimer=setInterval(liveControl,50);void pollLiveState(session);}else liveStop?.();}
+    }catch(error){liveStatus.textContent=error.message;if(!admittedLeave){liveSession=session;liveTouch.hidden=false;liveTimer=setInterval(liveControl,1000/60);void pollLiveState(session);}else liveStop?.();}
     finally{busy=false;liveReturn.disabled=false;}
   });
   browserPreviewButton.addEventListener("click",async event=>{
