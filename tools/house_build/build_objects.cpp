@@ -17,6 +17,7 @@
 #include "house_build.h"
 
 #include "house/board_controls.h"
+#include "nodus_shell_contract.h"
 #include "house/phong_board.h"
 #include "house/hdr_board.h"
 #include "house/light_board.h"
@@ -1044,7 +1045,7 @@ void lay_control_desk(HouseBuild& h) {
         if (!line || face.half[0]<=0. || face.half[1]<=0.) throw std::runtime_error("Invalid sheet machine button "+identity);
         desk.faces.push_back(std::move(face));
     }
-    if (!desk.faces.empty() && desk.boards+3+int(native_targets.size())>GP_CANVAS_ROW_PORT_STRIDE)
+    if (!desk.faces.empty() && desk.boards+5+int(native_targets.size())>GP_CANVAS_ROW_PORT_STRIDE)
         throw std::runtime_error("The control desk has insufficient contacts for its aimed controls");
     const int table = h.table(h.house, "Control desk");
     h.table_class(h.house, table, std::string("nodus.table-class.v1\nclass ControlDesk\n") + kPowerBoardFields);
@@ -1070,6 +1071,9 @@ void lay_control_desk(HouseBuild& h) {
     if (!walker.empty()) {
         if (!desk.faces.empty()) {
             h.cable(from_walker+" > @Control desk.control_desk:aimed controls",ray_contract);
+            h.cable("@"+walker+".walk_collide:control aim > @Control desk.control_desk:control aim",ray_contract);
+            port_out(h.house,nodus_shell_pointer,table,row,desk.boards+4+int(native_targets.size()),
+                     packets(sizeof(NodusShellPointer),2));
             if (!inventory.empty())
                 h.cable("@Control desk.control_desk:pickup ray > "+to_inventory,ray_contract);
             else h.cable("@Control desk.control_desk:pickup ray > "+to_walker,ray_contract);

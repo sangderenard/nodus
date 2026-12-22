@@ -4,6 +4,7 @@
 
 #include "row_settings.h"
 #include "tool_api.h"
+#include "nodus_shell_contract.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 
 #include <algorithm>
@@ -142,13 +143,18 @@ public:
         unmatched_.clear();
         native_outputs_=std::move(native_outputs);
         native_waiting_.assign(native_outputs_.size(),{});
+        pointer_pending_.reset();
+        pointer_sent_.reset();
         return true;
     }
-    int32_t row_port_count() const override { return 1 + boards_ + (faces_.empty()?0:2) + int(native_outputs_.size()); }
+    int32_t aim_pin() const { return boards_+3+int(native_outputs_.size()); }
+    int32_t row_port_count() const override { return faces_.empty()?1+boards_:aim_pin()+2; }
     ToolRowPort row_port(int32_t pin) const override {
         if (pin == 0) return {ToolPortKind::Argument, 0.f, .1f, "orders", sizeof(BoardControlOrder)};
         if (!faces_.empty() && pin==boards_+1) return {ToolPortKind::Argument,0.f,.45f,"aimed controls",sizeof(InventoryPickupRay)};
         if (!faces_.empty() && pin==boards_+2) return {ToolPortKind::Return,1.f,.45f,"pickup ray",sizeof(InventoryPickupRay)};
+        if (!faces_.empty() && pin==aim_pin()) return {ToolPortKind::Argument,0.f,.9f,"control aim",sizeof(InventoryPickupRay)};
+        if (!faces_.empty() && pin==aim_pin()+1) return {ToolPortKind::Return,1.f,.9f,"display pointer",sizeof(NodusShellPointer)};
         if (pin>=boards_+3 && std::size_t(pin-boards_-3)<native_outputs_.size()) {
             const auto size=native_outputs_[pin-boards_-3];
             return {ToolPortKind::Return,1.f,.8f,"native control",std::uint32_t(size<0?8:size)};
@@ -163,6 +169,15 @@ public:
         for (BoardControlOrder o{}; ports.consume(ports.host, 0, &o, sizeof(o), &used);)
             if (used == sizeof(o) && o.board >= 0 && o.board < boards_) waiting_[std::size_t(o.board)].push_back(o.control);
         if (!faces_.empty()) {
+            // A hover ray is observation only. It uses precisely the same face selector as a press.
+            for (InventoryPickupRay ray{}; ports.consume(ports.host,aim_pin(),&ray,sizeof(ray),&used);) {
+                if (used!=sizeof(ray)) continue;
+                pointer_pending_=aimed(ray)!=nullptr;
+            }
+            if (pointer_pending_ && pointer_pending_!=pointer_sent_ && ports.can_publish(ports.host,aim_pin()+1,1)) {
+                const NodusShellPointer pointer=*pointer_pending_?NodusShellPointer{{40,145,255,255}}:NodusShellPointer{{245,245,245,255}};
+                if (ports.publish(ports.host,aim_pin()+1,&pointer,sizeof(pointer))) pointer_sent_=pointer_pending_;
+            }
             for (InventoryPickupRay ray{}; ports.consume(ports.host,boards_+1,&ray,sizeof(ray),&used);) {
                 if (used!=sizeof(ray)) continue;
                 if (const auto* face=aimed(ray)) {
@@ -235,6 +250,7 @@ private:
     std::deque<InventoryPickupRay> unmatched_;
     std::vector<int> native_outputs_;
     std::vector<std::deque<std::vector<std::uint8_t>>> native_waiting_;
+    std::optional<bool> pointer_pending_,pointer_sent_;
 };
 
 } // namespace

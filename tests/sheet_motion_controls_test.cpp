@@ -3,6 +3,7 @@
 #include "module_library/source/tools/house/board_controls.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 #include "module_library/source/tools/house/inventory.h"
+#include "nodus_shell_contract.h"
 #include "module_library/source/tools/house/sheet_job_memory.h"
 
 #ifdef NDEBUG
@@ -112,6 +113,19 @@ void controls() {
     input.send(2,blocked);
     input.run(*desk);
     assert(input.take<InventoryPickupRay>(3).reach==.5);
+
+    // Mere targeting uses the same ray but never fires a control or picks up an item.
+    input.available[5]=true;
+    input.send(4,ray);
+    input.run(*desk);
+    const auto blue=input.take<NodusShellPointer>(5);
+    assert(blue.rgba[2]>blue.rgba[0] && blue.rgba[3]==255);
+    assert(input.outputs[1].empty() && input.outputs[3].empty());
+    input.send(4,blocked);
+    input.run(*desk);
+    const auto neutral=input.take<NodusShellPointer>(5);
+    assert(neutral.rgba[0]==neutral.rgba[2]);
+    assert(input.outputs[1].empty() && input.outputs[3].empty());
 
     // Existing machine port records use the same aimed surface and backpressure.
     auto mixed=std::unique_ptr<ITool>(make_control_desk());

@@ -247,8 +247,10 @@ public:
     int32_t bake_pin() const { return pickup_pin()+9; }
     int32_t actor_pin() const { return bake_pin()+(settings_.separate_bake?4:0); }
     int32_t actor_moves_pin() const { return actor_pin()+2*int32_t(settings_.actors.size()); }
-    int32_t row_port_count() const override { return actor_moves_pin()+(!settings_.actors.empty()); }
+    int32_t aim_pin() const { return actor_moves_pin()+(!settings_.actors.empty()); }
+    int32_t row_port_count() const override { return aim_pin()+1; }
     ToolRowPort row_port(int32_t pin) const override {
+        if(pin==aim_pin())return {ToolPortKind::Return,1.f,.99f,"control aim",sizeof(studio::machines::InventoryPickupRay)};
         if(!settings_.actors.empty() && pin>=actor_pin()) {
             if(pin==actor_moves_pin())return {ToolPortKind::Return,1.f,.99f,"actor moves",sizeof(studio::machines::MapOrder)};
             const auto index=pin-actor_pin();
@@ -604,7 +606,11 @@ public:
                 if (settings_.separate_bake && pin==7 && live_camera_sent_==walker) return true;
                 auto signal=walk_tensor(NODUS_DTYPE_F64,walker);
                 if (ports->publish(ports->host,pin,&signal,sizeof(signal))) {
-                    if (settings_.separate_bake && pin==7) live_camera_sent_=std::move(walker);
+                    if (pin==7) {
+                        if (ports->connected && ports->connected(ports->host,aim_pin()))
+                            aim_pending_=aim_ray(*world);
+                        if (settings_.separate_bake) live_camera_sent_=std::move(walker);
+                    }
                     return true;
                 }
                 nodus_tensor_destroy(signal);
@@ -613,13 +619,15 @@ public:
             camera(7,*world);
             if(settings_.separate_bake && bake_camera_pending_ && camera(bake_pin()+3,bake_actor_))
                 bake_camera_pending_=false;
+            if (aim_pending_ && ports->can_publish(ports->host,aim_pin(),1) &&
+                ports->publish(ports->host,aim_pin(),&*aim_pending_,sizeof(*aim_pending_))) aim_pending_.reset();
         }
         if (const auto* ports=context.row_ports; ports && final) send_state(*world,*ports);
     }
 private:
     // The same reach and oriented collider test used when the house's inventory was aimed from the old scene.
     // Capture this on the walker's tick: later inventory turns may take the request without reading the walker.
-    void queue_pickup(WalkWorld& world,const ToolRowPortAccess& ports) {
+    studio::machines::InventoryPickupRay aim_ray(const WalkWorld& world) const {
         studio::machines::InventoryPickupRay ray{world.eye(),world.heading(),2.8,-1};
         for (const auto& door : world.doors) {
             if (door.pose < 0 || std::size_t(door.pose) >= world.poses.size()) continue;
@@ -650,6 +658,10 @@ private:
                 ray.blocked_pose=box.pose;
             }
         }
+        return ray;
+    }
+    void queue_pickup(WalkWorld& world,const ToolRowPortAccess& ports) {
+        const auto ray=aim_ray(world);
         if (ports.connected && !ports.connected(ports.host,pickup_pin()))
             world.use(ray.eye,ray.direction,ray.reach,ray.blocked_pose);
         else pickups_.push_back(ray);
@@ -929,6 +941,8 @@ private:
         for (auto& drive : drives_) if (drive.pending) nodus_tensor_destroy(drive.pending);
         drives_.clear();
         pickups_.clear();
+        aim_pending_.reset();
+        live_camera_sent_.clear();
         settings_ = std::move(read);
         world_ = std::make_shared<WalkWorld>(settings_.world);
         start(*world_, settings_);
@@ -1072,6 +1086,7 @@ private:
     std::optional<WalkReceipt> bake_receipt_;
     bool bake_camera_pending_{};
     std::vector<double> live_camera_sent_;
+    std::optional<studio::machines::InventoryPickupRay> aim_pending_;
     std::vector<std::string> actor_ports_;
     std::vector<ActorState> actor_states_;
     std::optional<ActorPending> actor_pending_;
