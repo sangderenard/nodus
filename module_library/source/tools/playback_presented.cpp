@@ -175,14 +175,6 @@ private:
             ordered_pending_=event;
         }
         const auto& event=*ordered_pending_;
-        if(event.kind==PlaybackEvent::trigger) {
-            if(p.connected&&!p.connected(p.host,3)){ordered_pending_.reset();return true;}
-            if(!p.can_publish(p.host,3,1))return false;
-            pending_shot_=prepare_shot({event.frame,event.calibre});
-            ordered_pending_.reset();
-            if(pending_shot_)send_shot(p);
-            return !pending_shot_;
-        }
         if(!p.can_publish(p.host,5,1))return false;
         MapPlaybackEvent map{};
         if(event.kind==PlaybackEvent::present) {
@@ -195,7 +187,8 @@ private:
         } else {
             const auto candidate=use_candidate(event.frame);
             if(candidate) {
-                map.kind=MapPlaybackEvent::use;map.frame=*candidate;
+                map.kind=event.kind==PlaybackEvent::trigger?MapPlaybackEvent::trigger:MapPlaybackEvent::use;
+                map.frame=*candidate;
                 if(!p.publish(p.host,5,&map,sizeof(map)))return false;
             }
         }

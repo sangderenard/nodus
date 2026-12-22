@@ -50,8 +50,14 @@ struct AdmittedUse {
     std::uint64_t actor{};
     std::array<double,3> eye{}, direction{};
 };
+// A map-authorized shot intent. The inventory, not the presentation client, decides
+// which held weapon/ammunition can actually fire, and issues the ordinary projectile request.
+struct AdmittedFire {
+    std::uint64_t actor{};
+    std::array<double,3> eye{}, direction{};
+};
 struct MapPlaybackEvent {
-    enum Kind : std::uint64_t { present, use };
+    enum Kind : std::uint64_t { present, use, trigger };
     Kind kind{present};
     MapUseCandidate frame{};
 };

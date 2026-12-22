@@ -305,14 +305,6 @@ void lay_house_map(HouseBuild& h) {
                 "bytes "+std::to_string(sizeof(studio::machines::MapPlaybackEvent))+" slots 64 empty skip");
         h.cable("@"+circuit+"/"+chip+".house_map:admitted use > @"+walker+".walk_collide:admitted use",
                 "bytes "+std::to_string(sizeof(studio::machines::AdmittedUse))+" slots 8 empty skip");
-        auto triggers=h.lines_of("map_projectile_trigger");
-        if (!triggers.empty()) {
-            std::string destination;
-            if (triggers.size()!=1 || !(triggers.front()>>std::quoted(destination)) || destination.empty())
-                throw std::runtime_error("Invalid projectile trigger board");
-            h.cable("@"+playback+".playback_presented:shot_request > @"+destination+".projectile_trigger:shot_request",
-                    "bytes "+std::to_string(sizeof(studio::machines::ShotRequest))+" slots 64 empty skip");
-        }
     }
     lay_console_display(h, seat, row, local);
 
@@ -516,6 +508,7 @@ struct Part {
     std::string override_interface, fastening_tool;
     bool tool{}, requires_tool{}, lead{}, chassis{}, cover{}, workpiece{}, output_bin{}, output_item{}, rear_board{};
     bool plate_mount{}, override_socket{}, override_card{}, portable{};
+    std::optional<studio::machines::InventoryGameItem> game_item;
     int programmer_socket{};
     int pose{-1};   // the part's pose in the scene (the property's inventory_part pose)
     std::array<double,3> center{}, normal{};
@@ -589,6 +582,18 @@ std::vector<Part> read_parts(HouseBuild& h) {
         std::size_t index{};
         if (!(row >> index)) throw std::runtime_error("Invalid portable inventory item");
         at(index).portable = true;
+    }
+    for (auto& row : h.lines_of("inventory_game_item")) {
+        std::size_t index{};
+        studio::machines::InventoryGameItem item;
+        unsigned loaded{};
+        if (!(row >> index >> std::quoted(item.kind) >> std::quoted(item.mode) >> loaded) || loaded > 1)
+            throw std::runtime_error("Invalid authored game inventory item");
+        item.loaded=static_cast<std::uint8_t>(loaded);
+        auto& part=at(index);
+        if (!part.portable || part.game_item || !studio::machines::valid_game_item(item))
+            throw std::runtime_error("Invalid authored game inventory custody");
+        part.game_item=std::move(item);
     }
     for (auto& row : h.lines_of("inventory_output_bin")) {
         std::size_t index{};
@@ -769,6 +774,7 @@ void lay_inventory(HouseBuild& h) {
         config.workpieces[i] = part.workpiece;
         config.fixed_bins[i] = part.output_bin && !part.chassis;
         config.portable[i] = part.portable;
+        if (part.game_item) config.game_items.emplace(i,*part.game_item);
         if (part.identity == "freight_hall/shell/freight-hall-shell.lift_key") {
             if (!part.portable || !config.pickup_targets.contains(i) || config.lift_key)
                 throw std::runtime_error("Invalid freight lift key");
@@ -979,6 +985,22 @@ void lay_control_desk(HouseBuild& h) {
         h.cable("@"+inventory+".inventory:unclaimed use > "+to_walker,ray_contract);
     if(actor_uses&&!inventory.empty())
         h.cable("@"+inventory+".inventory:actor unclaimed use > "+actor_return,actor_contract);
+    if(!inventory.empty()&&h.has("map_projectile_trigger")) {
+        auto triggers=h.lines_of("map_projectile_trigger");
+        std::string destination;
+        if(triggers.size()!=1||!(triggers.front()>>std::quoted(destination))||destination.empty())
+            throw std::runtime_error("Invalid projectile trigger board");
+        h.cable("@"+inventory+".inventory:shot request > @"+destination+".projectile_trigger:shot_request",
+                "bytes "+std::to_string(sizeof(studio::machines::ShotRequest))+" slots 64 empty skip");
+        if(actor_uses) {
+            std::string circuit,board,chip;
+            auto map=h.lines_of("map_machine");
+            if(map.size()!=1||!(map.front()>>std::quoted(circuit)>>std::quoted(board)>>std::quoted(chip)))
+                throw std::runtime_error("Invalid fire admission map machine");
+            h.cable("@"+circuit+"/"+chip+".house_map:admitted fire > @"+inventory+".inventory:admitted fire",
+                    "bytes "+std::to_string(sizeof(studio::machines::AdmittedFire))+" slots 8 empty skip");
+        }
+    }
     if (targets.empty()) {
         if (!walker.empty() && !inventory.empty()) h.cable(from_walker+" > "+to_inventory,ray_contract);
         if(actor_uses&&!inventory.empty())h.cable(actor_from+" > "+actor_inventory,actor_contract);

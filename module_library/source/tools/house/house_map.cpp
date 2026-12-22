@@ -10,6 +10,7 @@
 #include <cmath>
 #include <string_view>
 #include <stdexcept>
+#include <optional>
 #include <vector>
 
 namespace studio::machines {
@@ -32,6 +33,7 @@ public:
         if (capacity == 0 || capacity > 4096 || bytes < 2 || bytes > 4096 || local < 0 || std::uint64_t(local) >= capacity) return false;
         local_ = local; capacity_ = std::size_t(capacity); identity_bytes_ = std::size_t(bytes);
         state_.clear(); sent_.clear(); console_sent_.clear(); avatar_sent_.clear(); network_sent_.clear();
+        playback_pending_.reset();
         return true;
     }
     const char* name_cstr() const noexcept override { return "Map console controls"; }
@@ -39,7 +41,7 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return pins+12; }
+    int32_t row_port_count() const override { return pins+13; }
     ToolRowPort row_port(int32_t pin) const override {
         if (pin < pins) return {ToolPortKind::Argument,0.f,.5f,console_pins[pin],sizeof(std::int64_t)};
         if (pin == pins) return {ToolPortKind::Argument,0.f,.8f,"orders",sizeof(MapOrder)};
@@ -53,7 +55,8 @@ public:
         if(pin==pins+8)return {ToolPortKind::Return,1.f,.7f,"avatar state",sizeof(std::uint64_t)};
         if(pin==pins+9)return {ToolPortKind::Return,1.f,.7f,"network state",sizeof(std::uint64_t)};
         if(pin==pins+10)return {ToolPortKind::Argument,0.f,.85f,"ordered playback",sizeof(MapPlaybackEvent)};
-        return {ToolPortKind::Return,1.f,.85f,"admitted use",sizeof(AdmittedUse)};
+        if(pin==pins+11)return {ToolPortKind::Return,1.f,.85f,"admitted use",sizeof(AdmittedUse)};
+        return {ToolPortKind::Return,1.f,.85f,"admitted fire",sizeof(AdmittedFire)};
     }
     void execute_stack(ToolStackContext& context) override {
         context.succeeded = true;
@@ -97,31 +100,7 @@ public:
         }
         // Apply movements and panel restrictions before admitting the use. The map owns both
         // dynamic identity allocation and actor slots; an unaccepted or stale frame cannot use a machine.
-        for(MapPlaybackEvent event{};ports.can_publish(ports.host,pins+11,1) &&
-            ports.consume(ports.host,pins+10,&event,sizeof(event),&size);) {
-            if(size!=sizeof(event))continue;
-            const auto& request=event.frame;
-            if(event.kind==MapPlaybackEvent::present) {
-                MapOrder move{MapOrder::occupant};move.identity=request.identity;move.a=request.room;move.feet=request.feet;
-                apply(o,move);continue;
-            }
-            if(event.kind!=MapPlaybackEvent::use)continue;
-            const auto end=std::ranges::find(request.identity,'\0');
-            const std::string_view identity(request.identity.data(),std::size_t(end-request.identity.begin()));
-            if(identity.empty()||end==request.identity.end()||!std::all_of(end,request.identity.end(),[](char c){return c==0;}))continue;
-            const auto index=slot_of(o,identity);
-            if(index<0||index==local_||(column<std::int64_t>(o,"occupant_flags")[index]&(banned|frozen))||
-               request.room<0||column<std::int64_t>(o,"occupant_room")[index]!=request.room)continue;
-            const auto* feet=column<double>(o,"occupant_feet")+3*index;
-            if(!std::equal(request.feet.begin(),request.feet.end(),feet))continue;
-            if(!std::ranges::all_of(request.eye,[](double x){return std::isfinite(x);})||
-               !std::ranges::all_of(request.direction,[](double x){return std::isfinite(x);}))continue;
-            if(request.eye[0]!=feet[0]||request.eye[1]-WalkActor::eye_height!=feet[1]||request.eye[2]!=feet[2])continue;
-            const auto d=request.direction;
-            if(std::abs(d[0]*d[0]+d[1]*d[1]+d[2]*d[2]-1.)>1e-6)continue;
-            const AdmittedUse accepted{std::uint64_t(index),request.eye,request.direction};
-            if(!ports.publish(ports.host,pins+11,&accepted,sizeof(accepted)))throw std::runtime_error("Cannot publish admitted actor use");
-        }
+        for(std::size_t i=0;i<64;++i)if(!playback(o,ports))break;
         send(o,ports);
     }
 private:
@@ -142,6 +121,47 @@ private:
                     [](char a, std::int64_t b) { return (unsigned char)a == b; })) return i;
         }
         return -1;
+    }
+    std::optional<AdmittedUse> admit(const ToolTableObject& o,const MapUseCandidate& request) const {
+        const auto end=std::ranges::find(request.identity,'\0');
+        const std::string_view identity(request.identity.data(),std::size_t(end-request.identity.begin()));
+        if(identity.empty()||end==request.identity.end()||!std::all_of(end,request.identity.end(),[](char c){return c==0;}))return {};
+        const auto index=slot_of(o,identity);
+        if(index<0||index==local_||(column<std::int64_t>(o,"occupant_flags")[index]&(banned|frozen))||
+           request.room<0||column<std::int64_t>(o,"occupant_room")[index]!=request.room)return {};
+        const auto* feet=column<double>(o,"occupant_feet")+3*index;
+        if(!std::equal(request.feet.begin(),request.feet.end(),feet))return {};
+        if(!std::ranges::all_of(request.eye,[](double x){return std::isfinite(x);})||
+           !std::ranges::all_of(request.direction,[](double x){return std::isfinite(x);}))return {};
+        if(request.eye[0]!=feet[0]||request.eye[1]-WalkActor::eye_height!=feet[1]||request.eye[2]!=feet[2])return {};
+        const auto d=request.direction;
+        if(std::abs(d[0]*d[0]+d[1]*d[1]+d[2]*d[2]-1.)>1e-6)return {};
+        return AdmittedUse{std::uint64_t(index),request.eye,request.direction};
+    }
+    bool playback(const ToolTableObject& o,const ToolRowPortAccess& ports) {
+        if(!playback_pending_) {
+            MapPlaybackEvent event{};std::size_t size{};
+            if(!ports.consume(ports.host,pins+10,&event,sizeof(event),&size))return false;
+            if(size!=sizeof(event)||event.kind>MapPlaybackEvent::trigger)return true;
+            playback_pending_=event;
+        }
+        const auto& event=*playback_pending_;
+        if(event.kind==MapPlaybackEvent::present) {
+            MapOrder move{MapOrder::occupant};move.identity=event.frame.identity;move.a=event.frame.room;move.feet=event.frame.feet;
+            apply(o,move);
+        } else {
+            const int pin=event.kind==MapPlaybackEvent::trigger?pins+12:pins+11;
+            if(!ports.connected||ports.connected(ports.host,pin)) {
+                if(!ports.can_publish(ports.host,pin,1))return false;
+                if(const auto accepted=admit(o,event.frame)) {
+                    if(event.kind==MapPlaybackEvent::trigger) {
+                        const AdmittedFire fire{accepted->actor,accepted->eye,accepted->direction};
+                        if(!ports.publish(ports.host,pin,&fire,sizeof(fire)))return false;
+                    } else if(!ports.publish(ports.host,pin,&*accepted,sizeof(*accepted)))return false;
+                }
+            }
+        }
+        playback_pending_.reset();return true;
     }
     void apply(const ToolTableObject& o, const MapOrder& order) {
         switch (order.kind) {
@@ -328,6 +348,7 @@ private:
     std::size_t capacity_{8}, identity_bytes_{64};
     std::int64_t tag_{};
     std::vector<double> state_, sent_, console_sent_, avatar_sent_, network_sent_;
+    std::optional<MapPlaybackEvent> playback_pending_;
     ResidentPlace resident_sent_{-1.};
 };
 } // namespace
