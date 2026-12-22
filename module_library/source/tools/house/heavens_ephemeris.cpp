@@ -62,20 +62,38 @@ public:
     void render(RenderContext&) override {}
     // Settings: the vane, the epoch until the shell clock speaks, the evaluation period and the rated sun (magic 'HEPH').
     bool serialize(OutputArchive& out) const override {
-        return setup_.serialize(out);
+        auto saved = setup_;
+        if (stage_ == EphemerisStage::in) {
+            saved.vane = vane_;
+            saved.epoch_days = epoch_;
+            saved.epoch_taken = epoch_taken_;
+            saved.seconds = seconds_;
+            saved.weather = weather_;
+        }
+        return saved.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};
         EphemerisSetup s;
-        if (!house::open_settings(r, house::magic("HEPH"), 1) ||
+        std::uint32_t tag{}, version{};
+        if (!r(tag)(version).ok || tag != house::magic("HEPH") || (version != 1 && version != 2) ||
             !r(s.vane)(s.epoch_days)(s.period_s)(s.rated_sun_sine).ok || !std::isfinite(s.vane.heading_deg) ||
             !std::isfinite(s.vane.latitude_deg) || !std::isfinite(s.vane.longitude_deg) ||
             !std::isfinite(s.epoch_days) || !std::isfinite(s.period_s) || s.period_s < 0. ||
             !std::isfinite(s.rated_sun_sine) || s.rated_sun_sine <= 0.)
             return false;
+        if (version == 2 && (!r(s.epoch_taken)(s.seconds)(s.weather).ok || s.epoch_taken > 1 ||
+            !std::isfinite(s.seconds) || !std::isfinite(s.weather.cloud_cover) || !std::isfinite(s.weather.rain_mm_h)))
+            return false;
         setup_ = s;
         vane_ = s.vane;
-        if (!epoch_taken_) epoch_ = s.epoch_days;
+        if (!epoch_taken_ || s.epoch_taken) epoch_ = s.epoch_days;
+        if (s.epoch_taken) {
+            epoch_taken_ = true;
+            seconds_ = s.seconds;
+            weather_ = s.weather;
+            dirty_ = true;
+        }
         return true;
     }
     // in: 0 game clock, 1 vane, 2 shell clock, 3 weather. out: 0 sky, 1 sunlight, 2 vane heading, 3 sky to objects.
@@ -127,13 +145,13 @@ public:
             }
         bool timed = false;
         for (ClockSample sample{}; ports.consume(ports.host, 0, &sample, sizeof(sample), &used);)
-            if (used == sizeof(sample)) { seconds_ = sample.seconds; timed = true; }
+            if (used == sizeof(sample) && std::isfinite(sample.seconds)) { seconds_ = sample.seconds; timed = true; }
         *fields.cloud = weather_.cloud_cover;
         *fields.rain = weather_.rain_mm_h;
         // A sky the out half could not yet publish is still held: the law runs again over the same inputs.
         if (*fields.ask != 0.) return;
         if (!timed && !dirty_) return;
-        if (!dirty_ && evaluated_ && seconds_ - last_ < setup_.period_s) return;
+        if (!dirty_ && evaluated_ && std::abs(seconds_ - last_) < setup_.period_s) return;
         *fields.latitude = vane_.latitude_deg;
         *fields.longitude = vane_.longitude_deg;
         *fields.heading = vane_.heading_deg;

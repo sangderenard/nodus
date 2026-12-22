@@ -44,10 +44,14 @@ struct EphemerisSetup {
     double epoch_days{};                    // until the epoch pin speaks
     double period_s{.25};                   // at most one evaluation per this many game seconds
     double rated_sun_sine{1.};              // the sine of the sun elevation the solar array was rated under
+    std::uint8_t epoch_taken{};             // a saved first wall-clock reading is already authoritative
+    double seconds{};                      // the last accepted game-clock sample
+    SkyWeather weather{};                  // the cloud board's last accepted feedback
     // The rows' settings as they save them (magic 'HEPH'): the one definition, used by the rows and by the house build.
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        return house::open_settings(w, house::magic("HEPH"), 1) && w(vane)(epoch_days)(period_s)(rated_sun_sine).ok;
+        return house::open_settings(w, house::magic("HEPH"), 2) && w(vane)(epoch_days)(period_s)(rated_sun_sine)
+            (epoch_taken)(seconds)(weather).ok;
     }
 };
 // The rows "heavens_ephemeris_in" and "heavens_ephemeris_out"; their settings are an EphemerisSetup (magic 'HEPH').

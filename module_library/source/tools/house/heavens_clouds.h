@@ -57,11 +57,14 @@ struct CloudSetup {
     double ask_s{.25};                        // how often the board asks the cloud card, game seconds
     double refill_s{.5};                      // how often the texture follows the wind, game seconds
     double fade_m{150000.};                   // distant clouds fade into the haze over this distance
+    double seconds{};                        // the last accepted clock sample positions the cloud field
+    double cover{}, rain{};                   // last accepted cloud-card inputs
+    std::uint8_t have_cover{}, have_rain{};
     // The rows' settings as they save them (magic 'HCLD'): the one definition, used by the rows and by the house build.
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        return house::open_settings(w, house::magic("HCLD"), 1) && w(base_m)(wind[0])(wind[1])(feature_m)(change_s)(
-            ask_s)(refill_s)(fade_m).ok;
+        return house::open_settings(w, house::magic("HCLD"), 2) && w(base_m)(wind[0])(wind[1])(feature_m)(change_s)(
+            ask_s)(refill_s)(fade_m)(seconds)(cover)(rain)(have_cover)(have_rain).ok;
     }
 };
 // The rows "heavens_clouds_in" and "heavens_clouds_out"; their settings are a CloudSetup (magic 'HCLD').

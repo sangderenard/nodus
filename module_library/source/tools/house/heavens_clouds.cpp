@@ -97,21 +97,36 @@ public:
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
     // Settings: the layer's height, the wind, the feature size, the change time, the ask and refill periods and the
-    // fade distance (magic 'HCLD', version 1).
+    // fade distance and the last clock and card readings (magic 'HCLD').
     bool serialize(OutputArchive& out) const override {
-        return setup_.serialize(out);
+        auto saved = setup_;
+        if (stage_ == CloudStage::in) {
+            saved.seconds = now_;
+            saved.cover = cover_.value_or(0.);
+            saved.rain = rain_card_.value_or(0.);
+            saved.have_cover = cover_.has_value();
+            saved.have_rain = rain_card_.has_value();
+        }
+        return saved.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};
         CloudSetup s;
-        if (!house::open_settings(r, house::magic("HCLD"), 1) ||
+        std::uint32_t tag{}, version{};
+        if (!r(tag)(version).ok || tag != house::magic("HCLD") || (version != 1 && version != 2) ||
             !r(s.base_m)(s.wind[0])(s.wind[1])(s.feature_m)(s.change_s)(s.ask_s)(s.refill_s)(s.fade_m).ok ||
             !std::isfinite(s.base_m) || s.base_m <= 0. || !std::isfinite(s.wind[0]) || !std::isfinite(s.wind[1]) ||
             !std::isfinite(s.feature_m) || s.feature_m <= 0. || !std::isfinite(s.change_s) || s.change_s <= 0. ||
             !std::isfinite(s.ask_s) || s.ask_s < 0. || !std::isfinite(s.refill_s) || s.refill_s < 0. ||
             !std::isfinite(s.fade_m) || s.fade_m <= 0.)
             return false;
+        if (version == 2 && (!r(s.seconds)(s.cover)(s.rain)(s.have_cover)(s.have_rain).ok ||
+            !std::isfinite(s.seconds) || !std::isfinite(s.cover) || !std::isfinite(s.rain) ||
+            s.have_cover > 1 || s.have_rain > 1)) return false;
         setup_ = s;
+        now_ = s.seconds;
+        cover_ = s.have_cover ? std::optional<double>{s.cover} : std::nullopt;
+        rain_card_ = s.have_rain ? std::optional<double>{s.rain} : std::nullopt;
         return true;
     }
     // in: 0 sky in, 1 cover in, 2 rain in, 3 room clock, 4 sky out, 5 enable out, 6 sky to Phong.
@@ -177,7 +192,7 @@ public:
         for (ClockSample sample{}; ports.consume(ports.host, 3, &sample, sizeof(sample), &used);)
             if (used == sizeof(sample) && std::isfinite(sample.seconds)) now_ = sample.seconds;
         // The question to the card, each ask_s of game time: a fresh packet each time (the card's feed takes it).
-        if ((!asked_ || now_ - asked_at_ >= setup_.ask_s) && ports.can_publish(ports.host, 5, 1)) {
+        if ((!asked_ || std::abs(now_ - asked_at_) >= setup_.ask_s) && ports.can_publish(ports.host, 5, 1)) {
             const std::uint64_t shape[1]{1};
             const double one = 1.;
             const auto packet = nodus_tensor_create(NODUS_DTYPE_F64, 1, shape);
@@ -189,7 +204,7 @@ public:
         }
         // A card pulled, or not yet answered: clear skies.
         const double cover = std::clamp(cover_.value_or(0.), 0., 1.), rain = std::max(0., rain_card_.value_or(0.));
-        if (have_sky_ && (card_changed || !filled_ || now_ - filled_at_ >= setup_.refill_s ||
+        if (have_sky_ && (card_changed || !filled_ || std::abs(now_ - filled_at_) >= setup_.refill_s ||
                           sky_.sun[1] != filled_sun_)) {
             request(f, cover, rain);
             filled_ = true;

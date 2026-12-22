@@ -968,6 +968,15 @@ target_compile_features(sheet_motion_controls_test PUBLIC cxx_std_20)
 target_compile_definitions(sheet_motion_controls_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
 add_test(NAME sheet_motion_controls_test COMMAND sheet_motion_controls_test)
 
+add_executable(heavens_baseline_test tests/heavens_baseline_test.cpp
+  module_library/source/tools/house/heavens_ephemeris.cpp module_library/source/tools/house/heavens_clouds.cpp)
+target_include_directories(heavens_baseline_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
+target_link_libraries(heavens_baseline_test PRIVATE nodus_tensor_core)
+target_compile_features(heavens_baseline_test PUBLIC cxx_std_20)
+target_compile_definitions(heavens_baseline_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
+add_test(NAME heavens_baseline_test COMMAND heavens_baseline_test)
+
 add_executable(brake_output_test tests/brake_output_test.cpp
   module_library/source/tools/house/brake_wear.cpp module_library/source/tools/house/fabricator_output.cpp
   module_library/source/tools/house/unit_register.cpp)
