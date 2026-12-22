@@ -62,6 +62,8 @@ public:
     // The builder's form: wrap a catalogue row (by its registered id) with its settings.
     bool configure(const std::string& job_id, const std::vector<std::uint8_t>& job_settings, std::uint64_t target,
                    std::uint64_t program, std::uint64_t programs, std::size_t capacity);
+    bool configure(const std::string& job_id, const std::vector<std::uint8_t>& job_settings, std::uint64_t target,
+                   std::uint64_t program, std::uint64_t programs, std::size_t capacity,bool assigned_identity);
     void shutdown() override;
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
@@ -71,7 +73,7 @@ public:
     Counts counts() const;
 
 private:
-    using Packet = std::array<std::uint64_t, 7>;
+    using Packet = std::array<std::uint64_t, 9>;
     using Receipt = std::array<std::uint64_t, 9>;
     void run();
     Receipt dispatch(const Packet& packet, const ToolRowPortAccess* ports = nullptr);
@@ -88,6 +90,7 @@ private:
     std::uint64_t programs_ = 1;      // programs taken: [program_, program_ + programs_); program_ 0 takes any
     std::string job_id_;              // the job's catalogue id (base id) and library, for a saved row
     std::string job_library_;
+    bool assigned_identity_ = false; // the job requires the library's actual selected adapter
     bool inline_ = false;             // the job has row ports: it runs in the table's pass, with the table's ports
     mutable std::mutex mutex_;
     std::condition_variable wake_;

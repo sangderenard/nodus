@@ -181,11 +181,15 @@ public:
         return lease_cpu_region(address,0,0,writable,false);
     }
     CpuLease lease_cpu_region(std::uint64_t address,std::size_t offset,std::size_t bytes,bool writable=false,
-                              bool preserve_resident=true,std::vector<VulkanStateBank::Range> write_ranges={}) {
+                              bool preserve_resident=true,std::vector<VulkanStateBank::Range> write_ranges={},
+                              bool require_host_current=false) {
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = entries_.find(address);
         if (it == entries_.end() || it->second.leased) return {};
         auto& entry=it->second;
+        // Producer-owned source ranges may be read without a GPU readback.
+        // Existing generic loans retain their established flush semantics.
+        if(require_host_current && entry.latest_gpu>=0)return {};
         if (!bytes && !offset)bytes=entry.bytes;
         if (!bytes || offset>entry.bytes || bytes>entry.bytes-offset)return {};
         for(const auto& range:write_ranges)

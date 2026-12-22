@@ -17,6 +17,24 @@
 #include <utility>
 
 namespace nodus::gpu {
+namespace {
+std::optional<OpenGLDeviceIdentity> actual_opengl_identity(gp_mem_backend_handle_t context) {
+    kernels::VulkanBackendStatus status{};
+    std::string error;
+    if(!kernels::query_vulkan_backend_status(context,&status,&error))return {};
+    OpenGLDeviceIdentity identity{};
+#if defined(_WIN32)
+    if(!status.device.luid_valid || !status.device.node_mask)return {};
+    identity.adapter=status.device.luid;
+    identity.node_mask=status.device.node_mask;
+#else
+    if(!status.device.uuid_valid)return {};
+    std::copy_n(status.device.uuid.begin(),identity.adapter.size(),identity.adapter.begin());
+    identity.node_mask=1;
+#endif
+    return identity;
+}
+}
 
 std::optional<TensorStateLibraryTool::ResidencyChoice>
 TensorStateLibraryTool::choose_resident_locked(
@@ -175,6 +193,7 @@ void TensorStateLibraryTool::initialize(const ToolInitContext& ctx) {
             if(!budget){gp_mem_backend_release(context);continue;}
             if(item.uuid_valid)opened.push_back(item.uuid);
             contexts_.emplace_back(context,&gp_mem_backend_release);
+            device_identities_.push_back(actual_opengl_identity(context));
             devices.push_back({context,budget});
         }
     library_=std::make_unique<TensorStateLibrary>(std::move(devices),ram_budget_);
@@ -199,7 +218,7 @@ void TensorStateLibraryTool::shutdown() {
         }
     address_card_.clear();address_bytes_.clear();cards_.clear();pins_.clear();
     completion_windows_.clear();work_windows_.clear();
-    library_.reset();contexts_.clear();
+    library_.reset();contexts_.clear();device_identities_.clear();
 }
 
 void TensorStateLibraryTool::record_completion(
@@ -586,6 +605,14 @@ void TensorStateLibraryTool::fill_and_settle_locked(std::vector<std::uint64_t>& 
         std::copy(packet.begin(),packet.begin()+5,slot+1);
         slot[6]=target;
         slot[7]=packet[6];  // the program
+        // Spare words of a work slot (receipts use their original nine).
+        // The selected compacted context supplies the actual physical adapter.
+        slot[8]=slot[9]=0;
+        if(target!=kCpuTarget && target<=device_identities_.size() && device_identities_[target-1]) {
+            const auto& identity=*device_identities_[target-1];
+            std::memcpy(&slot[8],identity.adapter.data(),identity.adapter.size());
+            slot[9]=identity.node_mask;
+        }
         outstanding_[packet[3]]=packet;
         sent_at_[packet[3]]={std::chrono::steady_clock::now(),target};
         if(target!=kCpuTarget){
@@ -930,11 +957,16 @@ TensorStateLibraryTool::CpuLoan TensorStateLibraryTool::borrow_cpu(
 }
 TensorStateLibraryTool::CpuLoan TensorStateLibraryTool::borrow_cpu_region(
     std::uint64_t card,std::uint64_t address,std::size_t offset,std::size_t bytes,bool writable,bool preserve_resident){
+    return borrow_cpu_region(card,address,offset,bytes,writable,preserve_resident,false);
+}
+TensorStateLibraryTool::CpuLoan TensorStateLibraryTool::borrow_cpu_region(
+    std::uint64_t card,std::uint64_t address,std::size_t offset,std::size_t bytes,bool writable,bool preserve_resident,
+        bool require_host_current){
     std::lock_guard<std::mutex> lock(mutex_);
     const auto owner=address_card_.find(address);
     if(!library_||!cards_.count(card)||owner==address_card_.end()||
        owner->second!=card)return {};
-    return CpuLoan(library_->lease_cpu_region(address,offset,bytes,writable,preserve_resident));
+    return CpuLoan(library_->lease_cpu_region(address,offset,bytes,writable,preserve_resident,{},require_host_current));
 }
 TensorStateLibraryTool::OpenGLBank::OpenGLBank(TensorStateLibraryTool& library,std::uint64_t card,std::size_t device,
         const gp_gl_compute_context& context,const gp_mem_backend_opengl_limits& limits)
@@ -979,31 +1011,38 @@ gp_gl_storage_binding TensorStateLibraryTool::OpenGLBank::view(
             return result;
         }
     }
-    const auto source=library_.borrow_cpu(card_,address,false);
-    if(!source)throw std::runtime_error("Cannot borrow OpenGL input from the Tensor State Library");
-    if(!bytes && !offset)bytes=source.bytes();
-    if(!bytes || offset>source.bytes() || bytes>source.bytes()-offset)
+    const auto spec=library_.describe_state(card_,address);
+    if(!spec)throw std::runtime_error("Cannot describe OpenGL input from the Tensor State Library");
+    std::size_t state_bytes=nodus::tensors::tensor_dtype_size_bytes(spec->dtype);
+    for(const auto dimension:spec->shape) {
+        if(!dimension || state_bytes>SIZE_MAX/dimension)throw std::runtime_error("Invalid OpenGL input extent");
+        state_bytes*=dimension;
+    }
+    if(!bytes && !offset)bytes=state_bytes;
+    if(!bytes || offset>state_bytes || bytes>state_bytes-offset)
         throw std::runtime_error("OpenGL input slice exceeds the held state");
     if(!resident_bytes){
-        resident_first=source.bytes()<=reserved_?0:offset;
-        resident_bytes=source.bytes()<=reserved_?source.bytes():bytes;
+        resident_first=state_bytes<=reserved_?0:offset;
+        resident_bytes=state_bytes<=reserved_?state_bytes:bytes;
     }
-    if(resident_first>offset || resident_first>source.bytes() ||
-       resident_bytes>source.bytes()-resident_first ||
+    if(resident_first>offset || resident_first>state_bytes ||
+       resident_bytes>state_bytes-resident_first ||
        offset-resident_first>resident_bytes || bytes>resident_bytes-(offset-resident_first))
         throw std::runtime_error("OpenGL resident allocation does not contain the requested slice");
     auto& resident=buffers_[address];
     if(!resident.buffer || (specified && (resident_first!=resident.first || resident_bytes!=resident.bytes)) || offset<resident.first ||
        offset-resident.first>resident.bytes || bytes>resident.bytes-(offset-resident.first)){
+        const auto source=library_.borrow_cpu_region(card_,address,resident_first,resident_bytes,false,true,true);
+        if(!source)throw std::runtime_error("OpenGL source range requires CPU-authoritative producer data");
         resident.buffer.reset();
         const auto* backend=gp_mem_backend_get_vtable(owner_.get());
         resident.buffer=Buffer(backend->alloc(owner_.get(),resident_bytes,0),gp_mem_backend_release);
         if(!resident.buffer || !backend->copy_to_backend(resident.buffer.get(),0,
-                static_cast<const std::byte*>(source.data())+resident_first,resident_bytes))
+                source.data(),resident_bytes))
             throw std::runtime_error(gp_mem_backend_opengl_last_error());
         resident.first=resident_first;
         resident.bytes=resident_bytes;
-        resident.state_bytes=source.bytes();
+        resident.state_bytes=state_bytes;
     }
     gp_gl_storage_binding result{};
     if(!gp_mem_backend_opengl_storage_view(resident.buffer.get(),0,offset-resident.first,bytes,&result))
@@ -1015,16 +1054,16 @@ void TensorStateLibraryTool::OpenGLBank::copy_slice(
     const auto found=buffers_.find(address);
     if(found==buffers_.end() || !found->second.buffer)return;
     auto& resident=found->second;
-    const auto source=library_.borrow_cpu(card_,address,false);
-    if(!source)throw std::runtime_error("Cannot borrow OpenGL input from the Tensor State Library");
     const auto* backend=gp_mem_backend_get_vtable(resident.buffer.get());
     for(const auto& range:ranges){
-        if(range.first>=range.second || range.second>source.bytes())
+        if(range.first>=range.second || range.second>resident.state_bytes)
             throw std::runtime_error("OpenGL slice exceeds the held state");
         const auto first=std::max(range.first,resident.first);
         const auto last=std::min(range.second,resident.first+resident.bytes);
-        if(first<last && !backend->copy_to_backend(resident.buffer.get(),first-resident.first,
-                static_cast<const std::byte*>(source.data())+first,last-first))
+        if(first>=last)continue;
+        const auto source=library_.borrow_cpu_region(card_,address,first,last-first,false,true,true);
+        if(!source)throw std::runtime_error("OpenGL patch requires CPU-authoritative producer data");
+        if(!backend->copy_to_backend(resident.buffer.get(),first-resident.first,source.data(),last-first))
             throw std::runtime_error(gp_mem_backend_opengl_last_error());
     }
 }
@@ -1032,7 +1071,7 @@ void TensorStateLibraryTool::OpenGLBank::update(std::uint64_t address,std::size_
                                                std::span<const std::byte> changed){
     if(changed.empty())return;
     {
-        auto region=library_.borrow_cpu_region(card_,address,offset,changed.size(),true);
+        auto region=library_.borrow_cpu_region(card_,address,offset,changed.size(),true,true,true);
         if(!region)throw std::runtime_error("OpenGL state update exceeds its resident input");
         std::memcpy(region.data(),changed.data(),changed.size());
     }
@@ -1068,6 +1107,11 @@ void TensorStateLibraryTool::release_gpu_loan(
 void TensorStateLibraryTool::GpuLoan::reset() noexcept {
     if(owner_)owner_->release_gpu_loan(card_,device_,bytes_,lease_);
     owner_=nullptr;
+}
+std::optional<OpenGLDeviceIdentity> TensorStateLibraryTool::device_identity(std::uint64_t target) const {
+    std::lock_guard lock(mutex_);
+    if(!target || target>device_identities_.size())return {};
+    return device_identities_[std::size_t(target-1)];
 }
 std::size_t TensorStateLibraryTool::device_count() const {
     std::lock_guard<std::mutex> lock(mutex_);

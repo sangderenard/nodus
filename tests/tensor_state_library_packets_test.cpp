@@ -6,6 +6,7 @@
 // address that is not held and overwrites one that is; a Write of another size is refused; the results arrive on the
 // settled pin in the order the packets came; packets and pads mixed on one stack are all taken.
 #include "tensor_state_library_tool.h"
+#include "gpu_work_row_tool.h"
 #include "tool_registry.h"
 
 #include <array>
@@ -68,6 +69,91 @@ int failures = 0;
 void check(bool ok, const char* what) {
     std::printf("%s %s\n", ok ? "PASS" : "FAIL", what);
     failures += !ok;
+}
+
+class TicketObserver final : public ITool {
+public:
+    explicit TicketObserver(std::vector<std::uint64_t>& observed):observed_(observed){}
+    void initialize(const ToolInitContext&) override{}
+    void shutdown() override{}
+    void tick(double,HostAPI&) override{}
+    void render(RenderContext&) override{}
+    int32_t row_port_count() const override{return 1;} // use the inline placed work row
+    void execute_stack(ToolStackContext& context) override {
+        context.succeeded=true;
+        nodus::tensors::AbstractTensorHandle token{};
+        if(!context.stack.raw || !raw_stack_pop_abstract_tensor(*context.stack.raw,token))return;
+        NodusTensorDesc desc{};
+        if(nodus_tensor_describe(token.id,&desc)!=NODUS_OK || desc.rank!=1 || desc.dtype!=NODUS_DTYPE_U64) {
+            context.succeeded=false;return;
+        }
+        observed_.resize(desc.shape[0]);
+        if(nodus_tensor_read(token.id,0,observed_.data(),observed_.size()*sizeof(std::uint64_t))!=
+           std::int64_t(observed_.size()*sizeof(std::uint64_t))) {context.succeeded=false;return;}
+        const std::array<std::uint64_t,9> receipt{0,0,observed_[2],0,observed_[3],observed_[1],0,0,1};
+        const std::uint64_t shape[]{receipt.size()};
+        const auto response=nodus_tensor_create(NODUS_DTYPE_U64,1,shape);
+        if(!response || nodus_tensor_write(response,0,receipt.data(),sizeof(receipt))!=sizeof(receipt)) {
+            if(response)nodus_tensor_destroy(response);
+            context.succeeded=false;return;
+        }
+        raw_stack_push_abstract_tensor(*context.stack.raw,{response});
+    }
+private:
+    std::vector<std::uint64_t>& observed_;
+};
+
+void assigned_work_ticket() {
+    using nodus::gpu::GpuWorkRowTool;
+    std::vector<std::uint64_t> observed;
+    const std::string name="test.native.assigned-ticket";
+    auto& registry=tool_registry_global();
+    ToolRegistry::Entry entry;
+    entry.id=name;entry.name=name;
+    entry.factory=[&](){return std::unique_ptr<ITool,std::function<void(ITool*)>>(new TicketObserver(observed),
+        [](ITool* row){delete row;});};
+    check(registry.register_tool(std::move(entry)),"register the native ticket fixture");
+    const auto execute=[&](GpuWorkRowTool& worker,std::uint64_t adapter,std::uint64_t mask) {
+        const std::uint64_t shape[]{1,10};
+        const auto batch=nodus_tensor_create(NODUS_DTYPE_U64,2,shape);
+        const std::array<std::uint64_t,10> work{7,31,4001,1,99,0,1,42,adapter,mask};
+        nodus_tensor_write(batch,0,work.data(),sizeof(work));
+        RawStackFrame frame{};
+        raw_stack_init_frame(frame,4096);
+        raw_stack_push_abstract_tensor(frame,{batch});
+        ToolStackContext context{};context.stack.raw=&frame;
+        worker.execute_stack(context);
+        std::array<std::uint64_t,10> receipt{};
+        nodus_tensor_read(batch,0,receipt.data(),sizeof(receipt));
+        check(context.succeeded && receipt[0]==9 && receipt[5]==99,"assigned work preserves the original receipt slot");
+        nodus::tensors::AbstractTensorHandle handle{};
+        raw_stack_pop_abstract_tensor(frame,handle);
+        nodus_tensor_destroy(batch);
+        raw_stack_free_mask(frame);
+        if(frame.backend)gp_mem_backend_release(frame.backend);
+    };
+    {
+        GpuWorkRowTool legacy;
+        check(legacy.configure(name,{},1,42,1,1),"legacy work row configures");
+        execute(legacy,0x123456,1);
+        check(observed==std::vector<std::uint64_t>{31,4001,1,99},"legacy job still receives four work words");
+    }
+    {
+        GpuWorkRowTool assigned;
+        check(assigned.configure(name,{},1,42,1,1,true),"assigned work row configures");
+        MemoryOutputArchive saved;
+        check(assigned.serialize(saved),"assigned work contract is saved");
+        MemoryInputArchive input(saved.bytes);
+        GpuWorkRowTool loaded;
+        check(loaded.deserialize(input),"assigned work contract survives load");
+        execute(loaded,0x123456,3);
+        check(observed==std::vector<std::uint64_t>{31,4001,1,99,1,0x123456,3},
+              "the selected target identity arrives in the extended ticket");
+        execute(loaded,0,0);
+        check(observed.size()==7 && observed[4]==1 && !observed[5] && !observed[6],
+              "missing identity reaches the strict assigned job rather than legacy fallback");
+    }
+    registry.unregister_tool(name);
 }
 }  // namespace
 
@@ -195,7 +281,7 @@ int main() {
             auto loan=library->borrow_cpu_region(kCard,kAddress,3,2);
             const std::uint8_t expected[]{17,18};
             check(words[0]==7 && words[4]==work_id && words[6]==Library::kCpuTarget &&
-                  words[7]==program && loan && loan.bytes()==2 &&
+                  words[7]==program && !words[8] && !words[9] && loan && loan.bytes()==2 &&
                   std::memcmp(loan.data(),expected,sizeof(expected))==0,
                   "the dispatched eligible work reads exactly the preceding slice");
             loan=Library::CpuLoan{};
@@ -208,6 +294,7 @@ int main() {
                   "worker receipt records measured wait and completion for the chosen program");
         }
     }
+    assigned_work_ticket();
     library->shutdown();
     std::printf("%d failures\n", failures);
     return failures;

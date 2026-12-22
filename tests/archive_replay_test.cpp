@@ -127,15 +127,16 @@ int main() {
     pins.run(*replay);
     assert(pins.outputs[1].size()==1 && pins.outputs[3].empty()); // waits on actual settlement
     std::vector<std::array<std::uint64_t,Library::kRequestWords>> requests;
+    const auto settle=[&]() {
+        const auto token=pins.take<std::uint64_t>(1);
+        std::array<std::uint64_t,Library::kRequestWords> words{};
+        assert(nodus_tensor_read(token,0,words.data(),sizeof(words))==sizeof(words));
+        requests.push_back(words);
+        pins.send(2,library_run(token));
+    };
     const auto finish=[&]() {
         for(int i=0;i<200 && pins.outputs[3].empty();++i) {
-            if(!pins.outputs[1].empty()) {
-                const auto token=pins.take<std::uint64_t>(1);
-                std::array<std::uint64_t,Library::kRequestWords> words{};
-                assert(nodus_tensor_read(token,0,words.data(),sizeof(words))==sizeof(words));
-                requests.push_back(words);
-                pins.send(2,library_run(token));
-            }
+            if(!pins.outputs[1].empty())settle();
             pins.run(*replay);
         }
         return pins.take<ArchiveReplayReceipt>(3);
@@ -149,9 +150,50 @@ int main() {
     // to reinitialize a package. Only ordinal 1's changes should be issued.
     order.target=*target;
     order.applied={91,91};
+    replay.reset(make_archive_replay());
+    MemoryOutputArchive event_settings;
+    assert((ArchiveReplaySettings{archive.generic_string(),true}.serialize(event_settings)));
+    MemoryInputArchive event_input(event_settings.bytes);
+    assert(replay->deserialize(event_input));
     requests.clear();
     pins.send(0,order);
-    assert(finish().status==ArchiveReplayStatus::complete);
+    for(int i=0;i<200 && pins.outputs[1].empty();++i)pins.run(*replay);
+    assert(pins.outputs[1].size()==1 && pins.outputs[3].empty());
+    pins.run(*replay);
+    assert(pins.outputs[1].size()==1 && pins.outputs[3].empty());
+    settle();
+    pins.available[3]=false; // exact accepted region must leave before more work
+    pins.run(*replay);
+    pins.run(*replay);
+    assert(pins.outputs[1].empty() && pins.outputs[3].empty());
+    pins.available[3]=true;
+    std::vector<ArchiveReplayRegion> regions;
+    const auto finish_regions=[&]() {
+        std::optional<ArchiveReplayReceipt> receipt;
+        for(int i=0;i<300 && !receipt;++i) {
+            if(!pins.outputs[1].empty())settle();
+            pins.run(*replay);
+            while(!pins.outputs[3].empty()) {
+                const auto token=pins.take<std::uint64_t>(3);
+                const auto header=archive_replay_event_header(token);
+                assert(header);
+                if(header->kind==ArchiveReplayEventKind::region) {
+                    ArchiveReplayRegion region{};
+                    assert(!receipt && nodus_tensor_read(token,sizeof(*header),&region,sizeof(region))==sizeof(region));
+                    regions.push_back(region);
+                } else {
+                    receipt.emplace();
+                    assert(nodus_tensor_read(token,sizeof(*header),&*receipt,sizeof(*receipt))==sizeof(*receipt));
+                }
+                nodus_tensor_destroy(token);
+            }
+        }
+        assert(receipt);
+        return *receipt;
+    };
+    assert(finish_regions().status==ArchiveReplayStatus::complete);
+    assert(regions.size()==4 && regions[0].address==pose_address && regions[0].offset==sizeof(GeometryPose) &&
+           regions[0].bytes==sizeof(GeometryPose) && regions[1].address==mesh_address && regions[1].offset==6*sizeof(float));
     assert(requests.size()==4 && requests[0][0]==std::uint64_t(Library::Operation::Scatter) &&
            requests[0][4]==1 && requests[1][3]==mesh_address && requests[1][4]==6*sizeof(float));
     {
@@ -171,7 +213,9 @@ int main() {
     // replay result cannot claim a ready historical draw.
     order.poses.address=999;
     pins.send(0,order);
-    const auto rejected=finish();
+    regions.clear();
+    const auto rejected=finish_regions();
+    assert(regions.empty());
     assert(rejected.status==ArchiveReplayStatus::library_rejected && rejected.library_status);
     library.shutdown();
     std::filesystem::remove_all(home);

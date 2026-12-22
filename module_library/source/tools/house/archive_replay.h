@@ -37,15 +37,57 @@ struct ArchiveReplayReceipt {
     std::uint32_t reserved{};
     std::uint64_t library_status{};
 };
+// Optional ordered data stream consumed on the library's registered GL
+// manager lane. Region events follow actual successful library settlements.
+// The final source receipt is the last event on that same FIFO.
+enum class ArchiveReplayEventKind : std::uint32_t { region=1, receipt=2 };
+struct ArchiveReplayRegion {
+    std::uint64_t card{}, address{}, offset{}, bytes{};
+};
+struct ArchiveReplayEventHeader {
+    std::uint32_t magic{house::magic("ARPE")}, version{1};
+    ArchiveReplayEventKind kind{};
+    std::uint32_t bytes{};
+};
+static_assert(sizeof(ArchiveReplayRegion)==32 && sizeof(ArchiveReplayEventHeader)==16);
+template<class T> std::uint64_t archive_replay_event_tensor(ArchiveReplayEventKind kind,const T& value) {
+    const ArchiveReplayEventHeader header{house::magic("ARPE"),1,kind,sizeof(T)};
+    const std::uint64_t shape[]{sizeof(header)+sizeof(T)};
+    const auto token=nodus_tensor_create(NODUS_DTYPE_U8,1,shape);
+    if(!token)return 0;
+    if(nodus_tensor_write(token,0,&header,sizeof(header))!=sizeof(header) ||
+       nodus_tensor_write(token,sizeof(header),&value,sizeof(value))!=sizeof(value)) {
+        nodus_tensor_destroy(token);
+        return 0;
+    }
+    return token;
+}
+inline std::optional<ArchiveReplayEventHeader> archive_replay_event_header(std::uint64_t token) {
+    ArchiveReplayEventHeader header{};
+    NodusTensorDesc desc{};
+    if(!token || nodus_tensor_describe(token,&desc)!=NODUS_OK || desc.dtype!=NODUS_DTYPE_U8 || desc.rank!=1 ||
+       nodus_tensor_read(token,0,&header,sizeof(header))!=sizeof(header) ||
+       header.magic!=house::magic("ARPE") || header.version!=1 ||
+       desc.total_bytes!=sizeof(header)+header.bytes ||
+       (header.kind==ArchiveReplayEventKind::region?header.bytes!=sizeof(ArchiveReplayRegion):
+        header.kind!=ArchiveReplayEventKind::receipt || header.bytes!=sizeof(ArchiveReplayReceipt)))return {};
+    return header;
+}
 struct ArchiveReplaySettings {
     std::string archive;
+    bool emit_regions{};
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        return house::open_settings(w,house::magic("ARPL"),1) && w(archive).ok;
+        const auto version=emit_regions?2u:1u;
+        return house::open_settings(w,house::magic("ARPL"),version) && w(archive).ok &&
+            (version==1 || w(emit_regions).ok);
     }
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
-        return house::open_settings(r,house::magic("ARPL"),1) && r(archive).ok && !archive.empty();
+        std::uint32_t tag{},version{};
+        emit_regions=false;
+        return r(tag)(version).ok && tag==house::magic("ARPL") && (version==1 || version==2) &&
+            r(archive).ok && !archive.empty() && (version==1 || (r(emit_regions).ok && emit_regions));
     }
 };
 ITool* make_archive_replay();

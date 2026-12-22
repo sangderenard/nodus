@@ -24,6 +24,7 @@ struct PacketRanges {
 };
 struct LibraryPacket {
     std::uint64_t token{}, address{};
+    std::vector<ArchiveReplayRegion> regions;
 };
 bool fits(const ArchiveReplayBinding& binding,std::uint64_t at,std::uint64_t bytes) {
     return binding.address && at<=binding.capacity && bytes<=binding.capacity-at &&
@@ -180,14 +181,16 @@ private:
     }
     LibraryPacket write_memory(const ArchiveReplayBinding& binding,std::uint64_t offset,const void* bytes,std::uint64_t size) {
         if(!fits(binding,offset,size))throw ArchiveReplayStatus::invalid_binding;
-        const auto packet=allocate(Library::Operation::WriteRegion,binding.address,size,binding.offset+offset);
+        auto packet=allocate(Library::Operation::WriteRegion,binding.address,size,binding.offset+offset);
+        packet.regions.push_back({order_.card,binding.address,binding.offset+offset,size});
         try {write(packet,0,bytes,std::size_t(size));}
         catch(...) {nodus_tensor_destroy(packet.token);throw;}
         return packet;
     }
     LibraryPacket write_file(const ArchiveReplayBinding& binding,std::uint64_t offset,std::uint64_t source,std::uint64_t size) {
         if(!fits(binding,offset,size))throw ArchiveReplayStatus::invalid_binding;
-        const auto packet=allocate(Library::Operation::WriteRegion,binding.address,size,binding.offset+offset);
+        auto packet=allocate(Library::Operation::WriteRegion,binding.address,size,binding.offset+offset);
+        packet.regions.push_back({order_.card,binding.address,binding.offset+offset,size});
         try {
             std::array<std::uint8_t,64*1024> bytes;
             for(std::uint64_t at=0;at<size;) {
@@ -212,12 +215,19 @@ private:
             indices[i]=order_.poses.offset/sizeof(GeometryPose)+changes[i].pose;
             poses[i]=changes[i].matrix;
         }
-        const auto result=allocate(Library::Operation::Scatter,order_.poses.address,
+        auto result=allocate(Library::Operation::Scatter,order_.poses.address,
             count*(sizeof(std::uint64_t)+sizeof(GeometryPose)),count,sizeof(GeometryPose));
         try {
             write(result,0,indices.data(),count*sizeof(std::uint64_t));
             write(result,count*sizeof(std::uint64_t),poses.data(),count*sizeof(GeometryPose));
         } catch(...) {nodus_tensor_destroy(result.token);throw;}
+        std::sort(indices.begin(),indices.begin()+std::ptrdiff_t(count));
+        for(std::size_t i=0;i<count;++i) {
+            const auto offset=indices[i]*sizeof(GeometryPose);
+            if(!result.regions.empty() && result.regions.back().offset+result.regions.back().bytes==offset)
+                result.regions.back().bytes+=sizeof(GeometryPose);
+            else result.regions.push_back({order_.card,order_.poses.address,offset,sizeof(GeometryPose)});
+        }
         pose_done_+=count;
         return result;
     }
@@ -253,7 +263,10 @@ private:
 
 class ArchiveReplay final : public ITool {
 public:
-    ~ArchiveReplay() override {if(packet_)nodus_tensor_destroy(packet_->token);}
+    ~ArchiveReplay() override {
+        if(packet_)nodus_tensor_destroy(packet_->token);
+        if(event_)nodus_tensor_destroy(event_);
+    }
     const char* id_cstr() const noexcept override {return "archive_replay";}
     const char* name_cstr() const noexcept override {return "Archive replay";}
     void initialize(const ToolInitContext&) override {}
@@ -268,7 +281,8 @@ public:
         case 0:return {ToolPortKind::Argument,0.f,.3f,"archive source and resident ranges",sizeof(ArchiveReplayOrder)};
         case 1:return {ToolPortKind::Return,1.f,.3f,"library request",sizeof(std::uint64_t)};
         case 2:return {ToolPortKind::Argument,0.f,.7f,"library settled",sizeof(Library::Settled)};
-        case 3:return {ToolPortKind::Return,1.f,.7f,"replayed source",sizeof(ArchiveReplayReceipt)};
+        case 3:return {ToolPortKind::Return,1.f,.7f,settings_.emit_regions?"replayed regions and source":"replayed source",
+            std::uint32_t(settings_.emit_regions?sizeof(std::uint64_t):sizeof(ArchiveReplayReceipt))};
         default:return {};
         }
     }
@@ -276,8 +290,8 @@ public:
         context.succeeded=true;
         if(!context.row_ports)return;
         const auto& port=*context.row_ports;
-        if(receipt_) {
-            if(port.can_publish(port.host,3,1) && port.publish(port.host,3,&*receipt_,sizeof(*receipt_)))receipt_.reset();
+        if(receipt_ || (!waiting_ && region_at_<regions_.size())) {
+            output(port);
             return;
         }
         if(waiting_) {
@@ -286,7 +300,12 @@ public:
             while(port.consume(port.host,2,&settled,sizeof(settled),&bytes)) {
                 if(bytes!=sizeof(settled) || settled[0]!=cursor_->order().card || settled[1]!=waiting_ || settled[2])continue;
                 waiting_=0;
-                if(settled[3]){complete(ArchiveReplayStatus::library_rejected,settled[3]);return;}
+                if(settled[3]){regions_.clear();region_at_=0;complete(ArchiveReplayStatus::library_rejected,settled[3]);return;}
+                if(settings_.emit_regions && !regions_.empty()) {
+                    output(port);
+                    return;
+                }
+                regions_.clear();
                 break;
             }
             if(waiting_)return;
@@ -308,10 +327,27 @@ public:
         } catch(ArchiveReplayStatus status){complete(status);return;}
         if(packet_ && port.publish(port.host,1,&packet_->token,sizeof(packet_->token))) {
             waiting_=packet_->address;
+            regions_=std::move(packet_->regions);
+            region_at_=0;
             packet_.reset();
         }
     }
 private:
+    void output(const ToolRowPortAccess& port) {
+        if(!port.can_publish(port.host,3,1))return;
+        if(!settings_.emit_regions) {
+            if(receipt_ && port.publish(port.host,3,&*receipt_,sizeof(*receipt_)))receipt_.reset();
+            return;
+        }
+        const bool region=region_at_<regions_.size();
+        if(!event_)event_=region?archive_replay_event_tensor(ArchiveReplayEventKind::region,regions_[region_at_]):
+            archive_replay_event_tensor(ArchiveReplayEventKind::receipt,*receipt_);
+        if(!event_ || !port.publish(port.host,3,&event_,sizeof(event_)))return;
+        event_=0;
+        if(region) {
+            if(++region_at_==regions_.size()) {regions_.clear();region_at_=0;}
+        } else receipt_.reset();
+    }
     void complete(ArchiveReplayStatus status,std::uint64_t library_status=0) {
         receipt_=ArchiveReplayReceipt{cursor_->order(),status,0,library_status};
         if(packet_){nodus_tensor_destroy(packet_->token);packet_.reset();}
@@ -322,7 +358,9 @@ private:
     std::optional<ReplayCursor> cursor_;
     std::optional<LibraryPacket> packet_;
     std::optional<ArchiveReplayReceipt> receipt_;
-    std::uint64_t waiting_{};
+    std::vector<ArchiveReplayRegion> regions_;
+    std::size_t region_at_{};
+    std::uint64_t waiting_{},event_{};
 };
 }
 ITool* make_archive_replay(){return new ArchiveReplay();}

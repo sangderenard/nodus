@@ -4,6 +4,7 @@
 #include "tool_api.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 #include "mem_backend_opengl.h"
+#include "opengl_device_identity.h"
 
 #include <array>
 #include <cstdint>
@@ -186,6 +187,8 @@ public:
     CpuLoan borrow_cpu(std::uint64_t card,std::uint64_t address,bool writable);
     CpuLoan borrow_cpu_region(std::uint64_t card,std::uint64_t address,std::size_t offset,
                               std::size_t bytes,bool writable=false,bool preserve_resident=true);
+    CpuLoan borrow_cpu_region(std::uint64_t card,std::uint64_t address,std::size_t offset,
+                              std::size_t bytes,bool writable,bool preserve_resident,bool require_host_current);
     // Render state on an existing graphics worker's current context.
     // The returned range stays resident until this bank is released on that lane.
     class OpenGLBank {
@@ -249,6 +252,9 @@ public:
     std::optional<WorkPerformance> work_performance(ExecutionApi api,
         std::size_t device,std::uint64_t program,std::uint64_t lanes) const;
     std::size_t device_count() const;
+    // A work target counts the actual compacted library contexts from one.
+    // Never infer its physical adapter from an enumeration ordinal.
+    std::optional<OpenGLDeviceIdentity> device_identity(std::uint64_t target) const;
     std::string device_name(std::size_t device) const;
 
 private:
@@ -269,6 +275,7 @@ private:
         std::span<const Candidate> candidates) const;
     mutable std::mutex mutex_;
     std::vector<std::unique_ptr<void,decltype(&gp_mem_backend_release)>> contexts_;
+    std::vector<std::optional<OpenGLDeviceIdentity>> device_identities_;
     std::unique_ptr<TensorStateLibrary> library_;
     std::unordered_map<std::uint64_t,Card> cards_;
     std::map<std::pair<std::uint64_t,std::size_t>,std::uint64_t> pins_;
