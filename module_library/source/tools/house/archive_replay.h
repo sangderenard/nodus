@@ -29,7 +29,7 @@ struct ArchiveReplayOrder {
     std::array<std::uint8_t,archive_replay_inputs> required{};
 };
 enum class ArchiveReplayStatus : std::uint32_t {
-    complete, invalid_source, invalid_binding, archive_read, library_rejected
+    complete, invalid_source, invalid_binding, archive_read, library_rejected, gl_rejected
 };
 struct ArchiveReplayReceipt {
     ArchiveReplayOrder order{};
@@ -44,14 +44,18 @@ enum class ArchiveReplayEventKind : std::uint32_t { region=1, receipt=2 };
 struct ArchiveReplayRegion {
     std::uint64_t card{}, address{}, offset{}, bytes{};
 };
+struct ArchiveReplayTerminal {
+    ArchiveReplayReceipt receipt{};
+    std::uint64_t pose_bytes{},mesh_bytes{};
+};
 struct ArchiveReplayEventHeader {
     std::uint32_t magic{house::magic("ARPE")}, version{1};
     ArchiveReplayEventKind kind{};
     std::uint32_t bytes{};
 };
 static_assert(sizeof(ArchiveReplayRegion)==32 && sizeof(ArchiveReplayEventHeader)==16);
-template<class T> std::uint64_t archive_replay_event_tensor(ArchiveReplayEventKind kind,const T& value) {
-    const ArchiveReplayEventHeader header{house::magic("ARPE"),1,kind,sizeof(T)};
+template<class T> std::uint64_t archive_replay_event_tensor(ArchiveReplayEventKind kind,const T& value,std::uint32_t version=1) {
+    const ArchiveReplayEventHeader header{house::magic("ARPE"),version,kind,sizeof(T)};
     const std::uint64_t shape[]{sizeof(header)+sizeof(T)};
     const auto token=nodus_tensor_create(NODUS_DTYPE_U8,1,shape);
     if(!token)return 0;
@@ -62,15 +66,19 @@ template<class T> std::uint64_t archive_replay_event_tensor(ArchiveReplayEventKi
     }
     return token;
 }
+inline bool valid_archive_replay_event(const ArchiveReplayEventHeader& header,std::uint64_t size) {
+    if(header.magic!=house::magic("ARPE") || size!=sizeof(header)+header.bytes)return false;
+    if(header.kind==ArchiveReplayEventKind::region)return header.version==1 && header.bytes==sizeof(ArchiveReplayRegion);
+    if(header.kind!=ArchiveReplayEventKind::receipt)return false;
+    return (header.version==1 && header.bytes==sizeof(ArchiveReplayReceipt)) ||
+           (header.version==2 && header.bytes==sizeof(ArchiveReplayTerminal));
+}
 inline std::optional<ArchiveReplayEventHeader> archive_replay_event_header(std::uint64_t token) {
     ArchiveReplayEventHeader header{};
     NodusTensorDesc desc{};
     if(!token || nodus_tensor_describe(token,&desc)!=NODUS_OK || desc.dtype!=NODUS_DTYPE_U8 || desc.rank!=1 ||
        nodus_tensor_read(token,0,&header,sizeof(header))!=sizeof(header) ||
-       header.magic!=house::magic("ARPE") || header.version!=1 ||
-       desc.total_bytes!=sizeof(header)+header.bytes ||
-       (header.kind==ArchiveReplayEventKind::region?header.bytes!=sizeof(ArchiveReplayRegion):
-        header.kind!=ArchiveReplayEventKind::receipt || header.bytes!=sizeof(ArchiveReplayReceipt)))return {};
+       !valid_archive_replay_event(header,desc.total_bytes))return {};
     return header;
 }
 struct ArchiveReplaySettings {

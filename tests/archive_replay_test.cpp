@@ -182,8 +182,11 @@ int main() {
                     assert(!receipt && nodus_tensor_read(token,sizeof(*header),&region,sizeof(region))==sizeof(region));
                     regions.push_back(region);
                 } else {
-                    receipt.emplace();
-                    assert(nodus_tensor_read(token,sizeof(*header),&*receipt,sizeof(*receipt))==sizeof(*receipt));
+                    ArchiveReplayTerminal terminal{};
+                    assert(header->version==2 && nodus_tensor_read(token,sizeof(*header),&terminal,sizeof(terminal))==sizeof(terminal));
+                    receipt=terminal.receipt;
+                    if(receipt->status==ArchiveReplayStatus::complete)
+                        assert(terminal.pose_bytes==2*sizeof(GeometryPose) && terminal.mesh_bytes==4*6*sizeof(float));
                 }
                 nodus_tensor_destroy(token);
             }

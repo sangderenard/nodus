@@ -125,6 +125,24 @@ public:
                                             capacity,&registered_);
     }
 
+    // The same session ownership as register_shader, for a native job that
+    // opens its assigned context on the existing volunteer runner lane.
+    using BoundJobFactory=std::function<ToolRegistry::Factory::result_type(TensorStateLibraryTool&)>;
+    bool register_bound_gpu_job(const std::string& id,const std::string& name,std::uint64_t program,
+                                std::uint64_t target,BoundJobFactory factory,std::size_t capacity=4) {
+        if(!library_ || id.empty() || !program || !target || target>library_->device_count() ||
+           !factory || !capacity || registry_.find(id) || !register_volunteer_library())return false;
+        ToolRegistry::Entry item;
+        item.id=id;item.name=name;
+        auto* library=library_;
+        item.factory=[library,factory=std::move(factory)]{return factory(*library);};
+        if(!registry_.register_tool(std::move(item)))return false;
+        registered_.push_back(id);
+        if(!register_volunteer_gpu_row(registry_,id,program,std::size_t(target-1),capacity,&registered_)) {
+            registry_.unregister_tool(id);registered_.pop_back();return false;
+        }
+        return true;
+    }
     bool register_volunteer_cpu(const CpuLawSettings& law, std::size_t capacity=4) {
         return register_volunteer_library() && register_law_program(law, {}, {}) &&
                register_volunteer_cpu_row(registry_, law.id, law.program_id, capacity, &registered_);

@@ -55,6 +55,8 @@ public:
     }
     const auto& order() const{return order_;}
     bool complete() const{return complete_;}
+    std::uint64_t pose_bytes() const{return pose_bytes_;}
+    std::uint64_t mesh_bytes() const{return mesh_bytes_;}
 
     // One bounded native request or one packet-index advance per invocation.
     // The row does not run another graph or wait for a library receipt here.
@@ -71,6 +73,8 @@ public:
                 return {};
             }
             packet_=ranges(sequence_);
+            pose_bytes_=std::uint64_t(packet_->header.pose_count)*sizeof(GeometryPose);
+            mesh_bytes_=packet_->header.vertex_count*6*sizeof(float);
             pose_done_=mesh_at_=mesh_done_=input_at_=input_done_=0;
             for(const auto& input:packet_->inputs) {
                 if(input.channel==render_package_identity_channel)continue;
@@ -256,7 +260,7 @@ private:
     std::optional<PacketRanges> packet_;
     std::array<std::optional<GeometryArchivedInputRange>,archive_replay_inputs> latest_{};
     std::array<std::uint64_t,archive_replay_inputs> lengths_{};
-    std::uint64_t sequence_{},mesh_done_{},input_done_{};
+    std::uint64_t sequence_{},mesh_done_{},input_done_{},pose_bytes_{},mesh_bytes_{};
     std::size_t pose_done_{},mesh_at_{},input_at_{};
     bool zero_lengths_{},complete_{};
 };
@@ -314,6 +318,7 @@ public:
             if(!port.connected || !port.connected(port.host,1) || !port.connected(port.host,2) ||
                !port.connected(port.host,3) || !port.can_publish(port.host,1,1) || !port.can_publish(port.host,3,1))return;
             ArchiveReplayOrder order{};
+            pose_bytes_=mesh_bytes_=0;
             std::size_t bytes{};
             if(!port.consume(port.host,0,&order,sizeof(order),&bytes))return;
             if(bytes!=sizeof(order)){receipt_=ArchiveReplayReceipt{order,ArchiveReplayStatus::invalid_source};return;}
@@ -341,7 +346,7 @@ private:
         }
         const bool region=region_at_<regions_.size();
         if(!event_)event_=region?archive_replay_event_tensor(ArchiveReplayEventKind::region,regions_[region_at_]):
-            archive_replay_event_tensor(ArchiveReplayEventKind::receipt,*receipt_);
+            archive_replay_event_tensor(ArchiveReplayEventKind::receipt,ArchiveReplayTerminal{*receipt_,pose_bytes_,mesh_bytes_},2);
         if(!event_ || !port.publish(port.host,3,&event_,sizeof(event_)))return;
         event_=0;
         if(region) {
@@ -350,6 +355,8 @@ private:
     }
     void complete(ArchiveReplayStatus status,std::uint64_t library_status=0) {
         receipt_=ArchiveReplayReceipt{cursor_->order(),status,0,library_status};
+        pose_bytes_=status==ArchiveReplayStatus::complete?cursor_->pose_bytes():0;
+        mesh_bytes_=status==ArchiveReplayStatus::complete?cursor_->mesh_bytes():0;
         if(packet_){nodus_tensor_destroy(packet_->token);packet_.reset();}
         waiting_=0;
         cursor_.reset();
@@ -360,7 +367,7 @@ private:
     std::optional<ArchiveReplayReceipt> receipt_;
     std::vector<ArchiveReplayRegion> regions_;
     std::size_t region_at_{};
-    std::uint64_t waiting_{},event_{};
+    std::uint64_t waiting_{},event_{},pose_bytes_{},mesh_bytes_{};
 };
 }
 ITool* make_archive_replay(){return new ArchiveReplay();}
