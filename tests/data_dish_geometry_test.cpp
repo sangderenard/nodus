@@ -113,6 +113,10 @@ int main() {
     const std::array<std::uint32_t,3> requested{1,0,1};
     const auto both=geometry_archive_poses(directory,{first.sequence,first.sequence+1},requested);
     if(!both || both->size()!=2 || both->at(0)!=one || both->at(1)!=two)return 25;
+    const auto first_mesh=geometry_archive_mesh_headers(directory,{first.sequence,first.sequence});
+    const auto final_mesh=geometry_archive_mesh_headers(directory,{first.sequence,first.sequence+1});
+    if(!first_mesh || first_mesh->at(4).revision!=1 || !final_mesh || final_mesh->at(4).revision!=2 ||
+       final_mesh->at(4).vertices!=1)return 26;
     const auto archived=geometry_archive_render_inputs(directory,{first.sequence,first.sequence+1});
     if(!archived || archived->size()!=2 || (*archived)[0].channel!=40 || (*archived)[1].channel!=33 ||
        geometry_archive_render_inputs(directory,{first.sequence,first.sequence}))return 22;

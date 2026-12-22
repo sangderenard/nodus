@@ -197,6 +197,43 @@ inline std::optional<GeometryPose> geometry_archive_pose(const std::filesystem::
     const auto result=geometry_archive_poses(directory,reference,std::span(&pose,1));
     return result?std::optional{result->at(pose)}:std::nullopt;
 }
+// The archived renderer also needs the actual draw counts of changed mesh
+// allocations. Resolve just the headers, walking the producer sequence
+// forward from the keyframe and taking each range's latest revision/count.
+inline std::optional<std::map<std::uint32_t,GeometrySliceHeader>> geometry_archive_mesh_headers(
+    const std::filesystem::path& directory,RecordedGeometryReference reference) {
+    const auto selected=geometry_archive_index(directory,reference);
+    if(!selected)return {};
+    std::map<std::uint32_t,GeometrySliceHeader> result;
+    std::ifstream file(directory/("geometry-"+std::to_string(reference.source_stream))/"packets.sgd",std::ios::binary);
+    for(auto sequence=selected->keyframe_sequence;;++sequence) {
+        const auto index=geometry_archive_index(directory,{reference.source_stream,sequence});
+        if(!index || index->keyframe_sequence!=selected->keyframe_sequence)return {};
+        file.clear();
+        file.seekg(std::streamoff(index->packet_offset));
+        std::uint64_t size{};
+        GeometryHeader header{};
+        if(!file.read(reinterpret_cast<char*>(&size),sizeof(size)) ||
+           !file.read(reinterpret_cast<char*>(&header),sizeof(header)) || size<sizeof(header))return {};
+        std::uint64_t offset=sizeof(header);
+        const auto skip=[&](std::uint64_t bytes) {
+            if(offset>size || bytes>size-offset)return false;
+            offset+=bytes;
+            return bool(file.seekg(std::streamoff(bytes),std::ios::cur));
+        };
+        if(!skip(std::uint64_t(header.pose_changes)*sizeof(PoseChange)))return {};
+        for(std::uint32_t i=0;i<header.mesh_changes;++i) {
+            GeometrySliceHeader mesh{};
+            if(offset>size || sizeof(mesh)>size-offset ||
+               !file.read(reinterpret_cast<char*>(&mesh),sizeof(mesh)) ||
+               mesh.first>header.vertex_count || mesh.vertices>header.vertex_count-mesh.first)return {};
+            offset+=sizeof(mesh);
+            result[mesh.first]=mesh;
+            if(!skip(std::uint64_t(mesh.vertices)*6*sizeof(float)))return {};
+        }
+        if(sequence==reference.sequence)return result;
+    }
+}
 // Version 2 is a native archive packet. Its prefix is the ordinary SGD1
 // geometry delta; the trailer carries changed, already-received raster inputs.
 // The data dish archives it before forwarding the v1 prefix to clients.

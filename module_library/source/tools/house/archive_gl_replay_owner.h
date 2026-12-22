@@ -1,13 +1,11 @@
 #pragma once
 #include "archive_replay.h"
+#include "archive_gl_geometry_views.h"
 #include "tensor_state_library_tool.h"
 
 namespace studio::machines {
 // The library owns these native buffers. The current, registered assigned
 // OpenGL manager lane alone can consume accepted replay events and views.
-struct ArchiveGlGeometryViews {
-    gp_gl_storage_binding poses{},mesh{};
-};
 struct ArchiveGlReplayResult {
     ArchiveReplayTerminal terminal{};
     std::optional<ArchiveGlGeometryViews> geometry;
@@ -16,7 +14,7 @@ class ArchiveGlReplayOwner {
 public:
     ArchiveGlReplayOwner(nodus::gpu::TensorStateLibraryTool& library,std::uint64_t card,std::uint64_t target,
                          const gp_gl_compute_context& context,const gp_mem_backend_opengl_limits& limits)
-        :library_(library),card_(card) {
+        :library_(library),card_(card),context_id_(context.context_id) {
         const auto expected=library.device_identity(target);
         nodus::gpu::OpenGLDeviceIdentity actual{};
         if(!expected || nodus::gpu::query_opengl_device_identity(context,actual)!=nodus::gpu::OpenGLIdentityStatus::available ||
@@ -62,6 +60,15 @@ public:
         return result;
     }
 
+    // CPU draw metadata (pose-space bounds, glass ordering, and optional
+    // authored mesh bounds) is borrowed directly from the source range.
+    // Keep the loan alive while a draw uses its span; never re-read GPU data.
+    nodus::gpu::TensorStateLibraryTool::CpuLoan host_poses(const ArchiveReplayTerminal& source) {
+        return host_geometry(source,source.receipt.order.poses,source.pose_bytes);
+    }
+    nodus::gpu::TensorStateLibraryTool::CpuLoan host_mesh(const ArchiveReplayTerminal& source) {
+        return host_geometry(source,source.receipt.order.mesh,source.mesh_bytes);
+    }
     // A typed renderer can read small producer-owned material/light inputs
     // from exactly the library range and declared input length. No GPU readback.
     nodus::gpu::TensorStateLibraryTool::CpuLoan host_input(const ArchiveReplayTerminal& source,std::uint64_t channel) {
@@ -85,6 +92,12 @@ public:
         return library_.borrow_cpu_region(card_,binding.address,std::size_t(binding.offset),std::size_t(bytes),false,true,true);
     }
 private:
+    nodus::gpu::TensorStateLibraryTool::CpuLoan host_geometry(const ArchiveReplayTerminal& source,
+        const ArchiveReplayBinding& binding,std::uint64_t bytes) {
+        if(source.receipt.status!=ArchiveReplayStatus::complete || source.receipt.order.card!=card_ ||
+           !binding.address || !bytes || bytes>binding.capacity || binding.offset>SIZE_MAX || bytes>SIZE_MAX-binding.offset)return {};
+        return library_.borrow_cpu_region(card_,binding.address,std::size_t(binding.offset),std::size_t(bytes),false,true,true);
+    }
     ArchiveGlGeometryViews geometry(const ArchiveReplayTerminal& source) {
         const auto& order=source.receipt.order;
         const auto& pose=order.poses;
@@ -95,6 +108,7 @@ private:
         if(order.resident_package!=order.target.package || !valid(pose,source.pose_bytes) || !valid(mesh,source.mesh_bytes))
             throw std::runtime_error("Invalid exact archive GL geometry extents");
         ArchiveGlGeometryViews result{};
+        result.context_id=context_id_;
         if(pose.address==mesh.address) {
             const auto first=std::min(pose.offset,mesh.offset);
             const auto last=std::max(pose.offset+source.pose_bytes,mesh.offset+source.mesh_bytes);
@@ -111,6 +125,7 @@ private:
     }
     nodus::gpu::TensorStateLibraryTool& library_;
     std::uint64_t card_{};
+    std::uintptr_t context_id_{};
     std::unique_ptr<nodus::gpu::TensorStateLibraryTool::OpenGLBank> bank_;
     bool rejected_{};
 };
