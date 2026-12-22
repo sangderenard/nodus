@@ -555,7 +555,7 @@ void lay_walker(HouseBuild& h) {
         h.cable("@"+walk_board+".walk_collide:"+(settings.separate_bake?"bake navigation":"navigation")+" > @"+card+".pather:walker",
                 "bytes "+std::to_string(sizeof(navigation::Position))+" slots 1 keep 1 on_change 1 empty skip");
         if(nav.door_opening_count)h.cable("@"+walk_board+".walk_collide:door openings > @"+card+".pather:door openings",
-                "bytes 8 slots 1 keep 1 type abstract-tensor dtype 16 empty skip");
+                "bytes 8 slots 4 type abstract-tensor dtype 16 empty skip");
         if(h.has("map_hal_panel"))h.cable("@"+walk_board+".walk_collide:Resident navigation > @"+card+".pather:Resident navigation",
                 "bytes "+std::to_string(sizeof(navigation::ResidentNavigationReport))+" slots 4 empty skip");
         boundary_in(canvas,"pather_query",pt,port(chip,2),fifo(sizeof(navigation::Query),8));
@@ -663,7 +663,9 @@ void lay_walker(HouseBuild& h) {
         h.cable("@Heavens.heavens_ephemeris_out:2 > " + at + "9", "bytes 8 slots 2 keep 2");
     if (placed(h, "Pond ground") >= 0) {
         h.cable(at + "12 > @Pond ground.pond_ground:5", "bytes " + std::to_string(sizeof(studio::machines::WalkerPlace)) + " slots 2 keep 2");
-        h.cable(at + "13 > @Pond ground.pond_ground:6", "bytes 8 slots 4 type abstract-tensor dtype 16");
+        const auto opening_source=h.pather_installed()&&nav.door_opening_count
+            ? "@"+walk_board.substr(0,walk_board.rfind('.'))+".pather.pather:pond door openings" : at+"13";
+        h.cable(opening_source+" > @Pond ground.pond_ground:6", "bytes 8 slots 4 type abstract-tensor dtype 16");
         h.cable("@Pond ground.pond_ground:12 > " + at + "11", "bytes 4 slots 4");
     }
     if (placed(h, "Heavens") >= 0) {

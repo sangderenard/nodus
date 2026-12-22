@@ -72,9 +72,14 @@ int main() {
     const double observed_opening=0.;
     CHECK(openings_handle&&nodus_tensor_write(openings_handle,0,&observed_opening,sizeof(observed_opening))==sizeof(observed_opening));
     plan_ports.send(17,openings_handle);
+    plan_ports.available[18]=false;plan_ports.run(*pather);
+    CHECK(plan_ports.inputs[17].size()==1&&plan_ports.inputs[12].size()==1);
+    plan_ports.available[18]=true;
     plan_ports.available[16]=true;
     plan_ports.available[13]=true;plan_ports.run(*pather);
     CHECK(plan_ports.outputs[13].size()==1);
+    CHECK(plan_ports.take<std::uint64_t>(18)==openings_handle);
+    nodus_tensor_destroy(openings_handle);
     CHECK(plan_ports.take<ResidentNavigationReport>(16).actor.room==resident.room);
     auto supply_handle=plan_ports.take<std::uint64_t>(13);
     ResidentJourneyKind kind{};

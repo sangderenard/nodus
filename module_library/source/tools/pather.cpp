@@ -52,7 +52,7 @@ public:
         active_.reset(); reply_.reset(); shown_=false; dirty_=true;
         return true;
     }
-    int32_t row_port_count() const override { return 18; }
+    int32_t row_port_count() const override { return 19; }
     ToolRowPort row_port(int32_t p) const override {
         switch (p) {
         case 0:return {ToolPortKind::Argument,0.f,.15f,"walker",sizeof(Position)};
@@ -72,7 +72,8 @@ public:
         case 14:return {ToolPortKind::Return,1.f,.99f,"Resident decisions",sizeof(Decisions)};
         case 15:return {ToolPortKind::Argument,0.f,.99f,"Resident journey supply",sizeof(studio::machines::HalSupply)};
         case 16:return {ToolPortKind::Return,1.f,.99f,"Resident report",sizeof(ResidentNavigationReport)};
-        default:return {ToolPortKind::Argument,0.f,.99f,"door openings",sizeof(std::uint64_t)};
+        case 17:return {ToolPortKind::Argument,0.f,.99f,"door openings",sizeof(std::uint64_t)};
+        default:return {ToolPortKind::Return,1.f,.99f,"pond door openings",sizeof(std::uint64_t)};
         }
     }
     void execute_stack(ToolStackContext& ctx) override {
@@ -82,7 +83,8 @@ public:
         size_t bytes{};
         for (Position at{};p.consume(p.host,0,&at,sizeof(at),&bytes);)
             if (bytes==sizeof(at)) dirty_|=routes_.observe(at);
-        for(std::uint64_t handle{};p.consume(p.host,17,&handle,sizeof(handle),&bytes);) {
+        const bool pond=p.connected && p.connected(p.host,18);
+        for(std::uint64_t handle{};(!pond||p.can_publish(p.host,18,1))&&p.consume(p.host,17,&handle,sizeof(handle),&bytes);) {
             NodusTensorDesc desc{};
             if(bytes==sizeof(handle)&&handle&&nodus_tensor_describe(handle,&desc)==NODUS_OK&&desc.dtype==NODUS_DTYPE_F64&&
                desc.rank==1&&desc.shape[0]==routes_.card.door_opening_count) {
@@ -91,7 +93,12 @@ public:
                    std::ranges::all_of(openings,[](double value){return std::isfinite(value)&&value>=0.&&value<=1.;}))
                     door_openings_=std::move(openings);
             }
-            if(handle)nodus_tensor_destroy(handle);
+            if(pond && bytes==sizeof(handle) && handle) {
+                if(!p.publish(p.host,18,&handle,sizeof(handle))) {
+                    nodus_tensor_destroy(handle);
+                    throw std::runtime_error("Cannot forward pond door openings");
+                }
+            } else if(handle)nodus_tensor_destroy(handle);
         }
         if(!resident_report_) {
             ResidentNavigationReport report{};
