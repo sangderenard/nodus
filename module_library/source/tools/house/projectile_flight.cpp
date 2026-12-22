@@ -173,7 +173,7 @@ public:
             }
             case Stage::bound_send: {
                 const BoundProjectileImpact impact{track.actor,track.item,track.crossing.geometry_stream,track.crossing.geometry_sequence,track.impact_ordinal,
-                    track.segment,track.crossing.traversal,track.material,track.terminal};
+                    track.advance,track.segment,track.crossing.traversal,track.material,track.terminal};
                 if(publish(8,impact))track.stage=Stage::resolution_wait;break;
             }
             default:break;

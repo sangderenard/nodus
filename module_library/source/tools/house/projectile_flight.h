@@ -49,6 +49,7 @@ struct ProjectileGeometryResult {
 };
 struct BoundProjectileImpact {
     std::uint64_t actor{},item{},geometry_stream{},geometry_sequence{},ordinal{};
+    FlightAdvance advance{};
     FlightSegment segment{};
     ProjectileTraversal traversal{};
     MaterialAnswer material{};

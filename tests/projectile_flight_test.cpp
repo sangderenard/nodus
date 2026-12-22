@@ -62,6 +62,8 @@ int main(int argc,char** argv) {
     assert(bound.actor==4&&bound.item==8&&bound.ordinal==1&&bound.geometry_stream==13&&bound.geometry_sequence==22);
     assert(bound.traversal.instance==42&&bound.material.assignment.worn_depth_m==.001&&bound.terminal.toughness_j_m3==profile.toughness_j_m3);
     assert(bound.segment.end.ticket==17&&ports.outputs[10].empty());
+    assert(bound.advance.state.position==advance.state.position&&bound.advance.state.velocity==advance.state.velocity&&
+           bound.advance.dt_s==advance.dt_s&&bound.advance.air_density_kg_m3==advance.air_density_kg_m3);
     ProjectileFlightResolution resolution{};resolution.state=segment.end;resolution.state.position={.5,0.,0.};
     resolution.geometry_stream=13;resolution.geometry_sequence=22;resolution.ordinal=2;resolution.continued=1;
     ports.send(9,resolution);ports.run(*owner);assert(ports.outputs[10].empty()); // old or mismatched impact cannot advance the flight
