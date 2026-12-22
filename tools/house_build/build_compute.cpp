@@ -19,6 +19,7 @@
 
 #include "house/avatar_projector.h"
 #include "house/avatar_policy.h"
+#include "house/walk_world.h"
 #include "house/camera_rack.h"
 #include "house/field_init.h"
 #include "house/file_source.h"
