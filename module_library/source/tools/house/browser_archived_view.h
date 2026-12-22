@@ -181,7 +181,8 @@ private:
         std::sort(glass_draws.begin(),glass_draws.end(),[](const auto& a,const auto& b){return a.depth!=b.depth?a.depth>b.depth:a.source<b.source;});
         for(const auto& glass:glass_draws)ranges.push_back(glass.range);
         draw.ranges=ranges.size();
-        if(draw.vertices>studio_browser_preview_limits[0]/24 || draw.instances>studio_browser_preview_limits[1]/sizeof(Instance)) {
+        const auto& limits=live_slot?studio_browser_preview_limits:studio_browser_preview_legacy_limits;
+        if(draw.vertices>limits[0]/24 || draw.instances>limits[1]/sizeof(Instance)) {
             std::fprintf(stderr,"[browser archive view] selected %llu mesh bytes, %llu instance bytes, %llu ranges exceed card capacity\n",
                 (unsigned long long)(draw.vertices*24),(unsigned long long)(draw.instances*sizeof(Instance)),(unsigned long long)draw.ranges);
             return {};

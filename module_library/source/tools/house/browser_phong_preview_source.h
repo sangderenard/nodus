@@ -68,7 +68,7 @@ inline std::optional<BrowserPreviewBootstrap> browser_preview_bootstrap(const st
 class BrowserPreviewSource final : public ITool {
 public:
     using Library=nodus::gpu::TensorStateLibraryTool;
-    BrowserPreviewSource(Library& library,BrowserPreviewHostSettings config):library_(library),config_(std::move(config)){}
+    BrowserPreviewSource(Library& library,BrowserPreviewHostSettings config):library_(library),config_(std::move(config)),limits_(config_.live_controls?studio_browser_preview_limits:studio_browser_preview_legacy_limits){}
     ~BrowserPreviewSource() override{if(token_)nodus_tensor_destroy(token_);if(frame_)nodus_tensor_destroy(frame_);}
     const char* id_cstr() const noexcept override{return "studio.browser.preview.source";}
     const char* name_cstr() const noexcept override{return "Studio preview qualification source";}
@@ -182,7 +182,7 @@ public:
         }
         if(!ports.can_publish(ports.host,1,1))return;
         if(!token_) {
-            if(stage_==Stage::card)make_request(Library::Operation::Card,0,nullptr,0,studio_browser_preview_ram);
+            if(stage_==Stage::card)make_request(Library::Operation::Card,0,nullptr,0,config_.live_controls?studio_browser_preview_ram:studio_browser_preview_legacy_ram);
             else if(stage_==Stage::allocate_inputs)make_request(Library::Operation::Allocate,base_+allocated_,nullptr,0,limits_[allocated_]);
             else if(stage_==Stage::result)make_request(Library::Operation::Allocate,result_address_,nullptr,0,result_limit_);
             else if(stage_==Stage::write_inputs){const auto& bytes=source_->resources[written_];make_request(Library::Operation::WriteRegion,base_+written_,bytes.data(),bytes.size());}
@@ -233,9 +233,9 @@ private:
         }
     }
     static constexpr std::uint64_t base_=6000,order_address_=6010,result_address_=6011;
-    static constexpr auto limits_=studio_browser_preview_limits;
+
     static constexpr std::uint64_t result_limit_=1ull<<20;
-    Library& library_;BrowserPreviewHostSettings config_;
+    Library& library_;BrowserPreviewHostSettings config_;const std::array<std::uint64_t,8> limits_;
     BrowserPhongPreviewOrder draw_{};std::optional<BrowserPreviewBootstrap> source_;
     BrowserArchivedView archived_;std::optional<BrowserPhongPreviewOrder> resident_;
     std::vector<BrowserPreviewRange> resident_ranges_;

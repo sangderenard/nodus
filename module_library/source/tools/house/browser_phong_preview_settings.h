@@ -9,8 +9,10 @@ inline constexpr std::uint64_t studio_browser_preview_target=(std::uint64_t{1}<<
 inline constexpr std::uint64_t studio_browser_preview_program=0x535450524556ull;
 inline constexpr std::uint64_t studio_browser_preview_card=10;
 // The live and archival cards reserve 512 and 384 MiB in the placed 1 GiB library.
-inline constexpr std::uint64_t studio_browser_preview_ram=120ull<<20;
-inline constexpr std::array<std::uint64_t,8> studio_browser_preview_limits{105ull<<20,4ull<<20,4ull<<20,256ull<<10,256ull<<10,256ull<<10,256ull<<10,2ull<<20};
+inline constexpr std::uint64_t studio_browser_preview_legacy_ram=120ull<<20;
+inline constexpr std::uint64_t studio_browser_preview_ram=224ull<<20;
+inline constexpr std::array<std::uint64_t,8> studio_browser_preview_legacy_limits{105ull<<20,4ull<<20,4ull<<20,256ull<<10,256ull<<10,256ull<<10,256ull<<10,2ull<<20};
+inline constexpr std::array<std::uint64_t,8> studio_browser_preview_limits{206ull<<20,8ull<<20,4ull<<20,256ull<<10,256ull<<10,256ull<<10,256ull<<10,2ull<<20};
 struct BrowserPreviewJoin {std::uint64_t request{},account{};std::array<char,64> identity{};};
 struct BrowserLiveJoin {
     enum Mode : std::uint64_t { preview,live,live_from_presented };

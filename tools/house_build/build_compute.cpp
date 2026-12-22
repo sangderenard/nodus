@@ -605,7 +605,7 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
         if (tool == "nodus.volunteer.library") {
             spec.inputs = c.order_ports ? c.order_ports + static_cast<int>(active.size()) : c.phong_work ? 3 : 2;
             spec.outputs = c.order_ports ? 0 : 1;
-            gpu::TensorStateLibraryTool library;
+            gpu::TensorStateLibraryTool library(rack.archive&&rack.archive->browser&&rack.archive->browser->live_controls?1152ull<<20:1024ull<<20);
             library.configure_worker_ports(active);
             std::map<std::uint64_t,std::vector<std::uint64_t>> targets;
             for (const auto& [worker,worker_tool] : c.boards) {

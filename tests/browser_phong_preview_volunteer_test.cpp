@@ -19,7 +19,7 @@ int main(int argc,char** argv) {
     config.program=studio_browser_preview_program;
     std::optional<PlaybackPresented> observation;std::optional<MapActorMovement> live_first,live_moved;RecordedGeometryReference live_geometry{};
     const bool live=argc==8&&std::string_view(argv[3])=="--live";
-    if(live){config.live_controls=true;config.archive=std::filesystem::u8path(argv[4]).generic_string();live_geometry={std::stoull(argv[5]),std::stoull(argv[6])};std::ifstream in(argv[7],std::ios::binary);live_first.emplace();live_moved.emplace();if(!in.read(reinterpret_cast<char*>(&*live_first),sizeof(*live_first))||!in.read(reinterpret_cast<char*>(&*live_moved),sizeof(*live_moved)))return 9;}
+    if(live){config.port=18769;config.live_controls=true;config.archive=std::filesystem::u8path(argv[4]).generic_string();live_geometry={std::stoull(argv[5]),std::stoull(argv[6])};std::ifstream in(argv[7],std::ios::binary);live_first.emplace();live_moved.emplace();if(!in.read(reinterpret_cast<char*>(&*live_first),sizeof(*live_first))||!in.read(reinterpret_cast<char*>(&*live_moved),sizeof(*live_moved)))return 9;}
     if(argc==6) {
         config.archive=std::filesystem::u8path(argv[3]).generic_string();
         const ArchiveNodeReference reference{std::stoull(argv[4]),std::stoull(argv[5])};
@@ -29,7 +29,7 @@ int main(int argc,char** argv) {
         std::memcpy(observation->identity.data(),"web-fixture",11);
     }
     const auto expected=live?4u:observation?3u:2u;
-    Library library(128ull<<20,{},false);library.configure_worker_ports({config.target});
+    Library library((live?256ull:128ull)<<20,{},false);library.configure_worker_ports({config.target});
     library.configure_program_targets({{config.program,{config.target}}});library.configure_order_ports({"preview"});library.initialize({});
     BrowserPreviewHost host(library,config);BrowserPreviewSource source(library,config);
     house_test::Ports native,network,producer;
@@ -54,7 +54,7 @@ int main(int argc,char** argv) {
            <<"\",\"account\":\""<<account<<"\",\"program\":\""<<config.program<<"\"}";
     }
     std::printf("Browser preview native grant ready\n");std::fflush(stdout);
-    std::size_t frames=0,drawn=0;
+    std::size_t frames=0,drawn=0,scene_variation=0;std::vector<std::uint8_t> first_live_pixels;
     for(auto end=std::chrono::steady_clock::now()+std::chrono::seconds(120);std::chrono::steady_clock::now()<end && frames<expected;) {
         if(!native.outputs[2].empty()) {
             const auto batch=native.take<std::uint64_t>(2);run(host,network,batch);run(library,native,batch);
@@ -81,6 +81,8 @@ int main(int argc,char** argv) {
             nodus_tensor_destroy(token);std::size_t count=0;
             for(std::size_t i=0;i<pixels.size();i+=4)if(std::abs(int(pixels[i])-9)>1||std::abs(int(pixels[i+1])-19)>1||std::abs(int(pixels[i+2])-31)>1)++count;
             if(!count)return 7;
+            if(live&&frames>=2){std::size_t varied=0;for(std::size_t i=0;i<pixels.size();i+=4)if(pixels[i]!=pixels[0]||pixels[i+1]!=pixels[1]||pixels[i+2]!=pixels[2])++varied;scene_variation=std::max(scene_variation,varied);
+                std::printf("Live frame %zu: %zu spatially varying pixels\n",frames-1,varied);std::fflush(stdout);if(frames==2)first_live_pixels=pixels;else if(pixels==first_live_pixels)return 11;}
             ++frames;drawn=count;if(frames==2 && observation)producer.send(4,*observation);if(live&&frames==3)producer.send(6,*live_moved);
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -91,6 +93,6 @@ int main(int argc,char** argv) {
     }
     std::printf("Browser rendered %zu actual Studio pixels; %zu native published frames, measured %llu ns.\n",drawn,frames,
                 static_cast<unsigned long long>(observed?observed->average_total_ns:0));
-    if(live&&std::filesystem::exists(config.archive))return 10;
+    if(live&&(std::filesystem::exists(config.archive)||scene_variation<100))return 10;
     host.shutdown();library.shutdown();return frames==expected && observed && observed->samples==expected?0:8;
 }

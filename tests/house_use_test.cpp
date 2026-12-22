@@ -596,6 +596,7 @@ void keyed_live_actor_controls(const char* receipt_path=nullptr) {
     for(const auto* name:{"dt","position_x","position_y","position_z","velocity_y","minimum_y"}){walk.world.physics_in.emplace(name,walk.world.inputs.size());walk.world.inputs.push_back(0.);}
     walk.world.minimum={5.,2.994,-15.};walk.world.maximum={25.,10.,5.};
     walk.eye={15.71,4.644,-3.78};walk.target={15.71,4.644,-2.78};walk.local_room=0;
+    if(receipt_path){walk.eye={20.805625557212547,4.65,1.7202227968479065};walk.target={walk.eye[0],walk.eye[1],walk.eye[2]+1.};}
     walk.places.push_back({"rear_path",{{{5.,2.994,-15.},{20.,0.,0.},{0.,0.,20.}}}});
     MemoryOutputArchive walker_settings;assert(walk.serialize(walker_settings));MemoryInputArchive walker_input(walker_settings.bytes);
     WalkCollideTool walker;assert(walker.deserialize(walker_input));
@@ -630,7 +631,7 @@ void keyed_live_actor_controls(const char* receipt_path=nullptr) {
     const auto first=roster.take<MapActorMovement>(camera),second=roster.take<MapActorMovement>(camera);
     assert(first.order.identity==a&&first.actor_slot==1&&second.order.identity==b&&second.actor_slot==2);
     assert(first.eye==settings.keyed_spawn_eye&&second.eye==settings.keyed_spawn_eye&&state.i64["occupant_count"][0]==3);
-    KeyedActorControl control{a,{.8,0.,0.,0.,.3,0.,0.,1.}};
+    KeyedActorControl control{a,{.8,0.,0.,0.,receipt_path?.3:3.141592653589793,receipt_path?0.:.25,0.,1.}};
     roster.send(events,map_control_event(control,202));exchange();assert(roster.outputs[camera].empty());
     roster.available[camera]=false;roster.send(events,map_control_event(control,101));exchange();
     assert(state.feet[3]==first.order.feet[0]);roster.available[camera]=true;roster.run(*map,&object);
