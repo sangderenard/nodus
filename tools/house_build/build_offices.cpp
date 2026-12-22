@@ -1076,9 +1076,9 @@ void lay_player_controls(HouseBuild& h) {
             auto matrices=h.lines_of("map_video_matrix");
             if(matrices.empty())throw std::runtime_error("Radio TV needs its video matrix");
             const auto matrix=word(matrices.front(),"Video matrix board");
-            constexpr const char* signal="bytes 8 slots 2 type abstract-tensor dtype 16 empty skip";
-            h.cable("@"+matrix+".*:tv_video > @"+mast+".radio_broadcast:programme video",std::string(signal)+" medium dvi");
-            h.cable("@"+mast+".radio_broadcast:radio video > @"+name+" screen input.pixel_hold:0",std::string(signal)+" medium radio");
+            constexpr const char* signal="bytes 8 slots 2 type abstract-tensor dtype 16";
+            h.cable("@"+matrix+".*:tv_video > @"+mast+".radio_broadcast:programme video",std::string(signal)+" empty wait medium dvi");
+            h.cable("@"+mast+".radio_broadcast:radio video > @"+name+" screen input.pixel_hold:0",std::string(signal)+" empty skip medium radio");
         }
     }
 
@@ -1208,7 +1208,7 @@ void lay_head_transport(HouseBuild& h,NodusHeadlessGraph* canvas) {
     const auto av=word(dishes.empty()?masts.front():dishes.front(),"A/V antenna");
     head_stream(h,canvas,"Native head input",head_input_port,sizeof(NodusShellInputV2),false,false,false,true);
     h.cable("@Native head input.tcp_byte_stream:receive > @"+av+"/receiver.sdl_input:shell input v2",
-            cable_text(sizeof(NodusShellInputV2),2));
+            cable_text(sizeof(NodusShellInputV2),2)+" empty wait");
     head_stream(h,canvas,"Native head display info",head_display_info_port,sizeof(NodusShellDisplayInfo),false,false,false,true);
     auto cameras=h.lines_of("map_view_rack");
     if(cameras.empty())throw std::runtime_error("Native device peer needs a camera");
