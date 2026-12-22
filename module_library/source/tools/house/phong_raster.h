@@ -36,9 +36,10 @@
 // 120, scaling that group's Light gain), 34 light sources (text lines: "profile" "group", Light's own list; the scene's derived list is
 // used only until it arrives). The camera feeds read view slot feed+1 and draw at the request's size; video_width and
 // video_height are not used by them.
-// Settings (magic 'HPRR', version 2): the Phong addresses and glyphs (PhongSettings), the built-in room's geometry file
+// Settings (magic 'HPRR', version 4): the Phong addresses and glyphs (PhongSettings), the built-in room's geometry file
 // (float32 position + normal, six floats a vertex; empty: the row's built-in test room, drawn only when no scene is in), the
-// shaders' folder, the still's default size, the video feeds' size, the multisample count, and the slime's material.
+// shaders' folder, the still's default size, the video feeds' size, the multisample count, the slime's material, the
+// preview panorama and whether its paired VCR records carry the environment used for the draw.
 #include "house/phong_board.h"
 #include "house/slime_frame.h"
 #include "row_settings.h"

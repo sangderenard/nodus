@@ -26,8 +26,9 @@ struct VcrSettings {
     }
 };
 
-// The tap is installed with a paired camera-pose FIFO by the house builder.
-// Older unpaired video receivers retain their original DVI behavior.
+// The tap is installed with a paired camera FIFO by the house builder:
+// 0 unpaired, 1 camera pose, 2 camera pose and actual environment exposure.
+// The original unpaired and paired receivers retain their wire layouts.
 struct VcrTapSettings {
     std::uint8_t paired_camera{};
     bool serialize(OutputArchive& out) const {
@@ -98,6 +99,9 @@ struct PanoramaFrame {
     std::uint64_t render_generation{};
 };
 struct PanoramaExposureFrame { PanoramaFrame frame{}; RecordedSky environment{}; };
+static_assert(sizeof(RecordedCameraPose)==64 && sizeof(RecordedExposure)==296 &&
+              sizeof(VcrOrder)==88 && sizeof(VcrExposureOrder)==320 &&
+              sizeof(PanoramaFrame)==64 && sizeof(PanoramaExposureFrame)==296);
 struct RecordedPanoramaPose {
     std::uint32_t magic{house::magic("VCPP")}, version{1};
     PanoramaRequest request{};
