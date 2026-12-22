@@ -3,6 +3,9 @@
 // Its two registered archive rows share that actual library for their
 // lifetime, using the existing native volunteer runner and result FIFO.
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <winsock2.h>
 #endif
 #include "house/archive_library_session.h"
