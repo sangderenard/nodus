@@ -4713,6 +4713,13 @@ private:
             const bool recorded=paired && (feed==phong_bake_feed || (feed==0 && context.row_ports && context.row_ports->connected && !context.row_ports->connected(context.row_ports->host,raster_bake_video_pin)));
             const bool spherical=recorded && context.row_ports && context.row_ports->connected &&
                 context.row_ports->connected(context.row_ports->host,raster_recorded_pose_pin);
+            if(recorded&&s_.record_environment==2) {
+                const ArchivedRenderExposure exposure{draw->frame_order,std::uint32_t(feed+1),
+                    ArchivedExposureKind::traversal,draw->ev,std::uint32_t(spherical&&s_.preview_panorama),0};
+                remember_render_input(render_selected_exposure_channel,render_object(exposure));
+                send_geometry(context,true);
+                if(!current_geometry_.sequence)return false;
+            }
             auto& target=raster_.feed_target(feed,sequence_+1);
             if (!spherical) raster_.prepare(target,width,height,recorded ? GL_RGBA32F : GL_RGBA8);
             draw->target = &target;
@@ -4731,13 +4738,7 @@ private:
                 // and adaptive eye as a stationary node.
                 const int travel_height=std::min(width,s_.preview_panorama?320:2048);
                 const int travel_width=2*travel_height;
-                if(s_.record_environment==2) {
-                    const ArchivedRenderExposure exposure{draw->frame_order,std::uint32_t(feed+1),
-                        ArchivedExposureKind::traversal,draw->ev,std::uint32_t(s_.preview_panorama),0};
-                    remember_render_input(render_selected_exposure_channel,render_object(exposure));
-                    send_geometry(context,true);
-                    if(!current_geometry_.sequence)return false;
-                }
+
                 captured=capture_panorama(raster_,draw->eye,travel_width,travel_height,draw->ev,s_.preview_panorama);
                 pending_camera_pose_={frame_order,draw->eye,unit(draw->direction),1,0};
                 pending_environment_=recorded_environment();
