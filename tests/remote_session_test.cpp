@@ -27,7 +27,7 @@ int main() {
     assert(session->deserialize(input));
     house_test::Ports pins;
     pins.access.connected=[](void*,int pin)->int32_t{return pin!=14;};
-    for (int pin:{3,4,5,7,8,13}) pins.available[pin]=true;
+    for (int pin:{3,4,5,7,8,13,17}) pins.available[pin]=true;
     pins.send(11,JourneyRequest{72,4,10});
     pins.send(0,JourneyRequest{71,4,9});
     pins.run(*session);
@@ -111,7 +111,7 @@ int main() {
     // the route request. It is separate from any local player's controls.
     auto independent=std::unique_ptr<ITool>(make_remote_session());
     house_test::Ports bake;
-    for (int pin:{3,4,5,7,8,13,14}) bake.available[pin]=true;
+    for (int pin:{3,4,5,7,8,13,14,17}) bake.available[pin]=true;
     bake.send(11,JourneyRequest{82,4,10});
     bake.send(0,JourneyRequest{81,4,9});
     bake.run(*independent);
@@ -121,6 +121,37 @@ int main() {
     bake.send(15,studio::WalkReceipt{81,0});
     bake.run(*independent);
     assert(bake.take<JourneyRequest>(4).ticket==81);
+    // A physical blockage requests another ordinary PATHER plan from the
+    // stopped actor, within the same lossless recording and ticket.
+    auto retry_session=std::unique_ptr<ITool>(make_remote_session());
+    house_test::Ports retry;
+    retry.access.connected=[](void*,int pin)->int32_t{return pin!=14;};
+    for(int pin:{3,4,5,7,8,13,17})retry.available[pin]=true;
+    retry.send(0,JourneyRequest{91,4,9});retry.run(*retry_session);
+    assert(retry.take<JourneyRequest>(4).ticket==91);
+    header.ticket=91;header.portal=9;
+    const auto first_plan=nodus_tensor_create(NODUS_DTYPE_U8,1,&bytes);
+    assert(first_plan&&nodus_tensor_write(first_plan,0,&header,sizeof(header))==sizeof(header));
+    retry.send(12,first_plan);retry.run(*retry_session);
+    assert(retry.take<VcrOrder>(3).operation==VcrOperation::begin);
+    retry.send(1,VcrReceipt{91,0,0,0,VcrOperation::begin,1});retry.run(*retry_session);
+    assert(retry.take<std::uint64_t>(13)==first_plan);nodus_tensor_destroy(first_plan);
+    retry.send(1,VcrReceipt{91,1,640,320,VcrOperation::frame,1});retry.send(6,1.);
+    retry.run(*retry_session);assert(retry.take<JourneyTick>(7).ticket==91);
+    retry.send(2,JourneyResult{91,4,9,0,JourneyAction::approach_portal,{1.1,2.,3.},4});retry.run(*retry_session);
+    assert(retry.outputs[3].empty()&&retry.outputs[5].empty());
+    retry.run(*retry_session);assert(retry.take<JourneyRequest>(4).ticket==91);
+    header.departure_eye={1.1,2.,3.};
+    const auto replacement=nodus_tensor_create(NODUS_DTYPE_U8,1,&bytes);
+    assert(replacement&&nodus_tensor_write(replacement,0,&header,sizeof(header))==sizeof(header));
+    retry.send(12,replacement);retry.run(*retry_session);
+    assert(retry.take<std::uint64_t>(13)==replacement);nodus_tensor_destroy(replacement);
+    assert(retry.outputs[3].empty());
+    retry.send(6,1.04);retry.run(*retry_session);
+    assert(retry.take<JourneyTick>(7).seconds==recorded_frame_seconds);
+    retry.send(2,JourneyResult{91,4,9,1,JourneyAction::approach_portal,{1.2,2.,3.},5});retry.run(*retry_session);
+    assert(retry.take<VcrOrder>(3).operation==VcrOperation::finish);
+    assert(retry.take<PanoramaRequest>(8).room==5);
     manifest.close();
     std::filesystem::remove(root/"take-71"/"decision.json");
     std::filesystem::remove(root/"take-71");

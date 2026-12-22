@@ -13,7 +13,7 @@ namespace studio::machines {
 // The remote decision machine sequences requests over FIFOs. It never calls
 // the graph scheduler, moves a player or reads pixels itself.
 class RemoteSession final : public ITool {
-    enum class State { idle, relocating, planning, starting, walking, stopping };
+    enum class State { idle, relocating, planning, starting, walking, replanning, stopping };
     State state_{State::idle};
     navigation::JourneyRequest request_{};
     navigation::JourneyResult result_{};
@@ -27,6 +27,9 @@ class RemoteSession final : public ITool {
     std::optional<navigation::JourneyRequest> waiting_player_;
     std::optional<navigation::ObjectJourneyRequest> object_request_,waiting_object_;
     std::string object_name_;
+    unsigned replans_{};
+    bool replan_submitted_{};
+    std::optional<std::array<double,3>> blocked_eye_;
 public:
     const char* id_cstr() const noexcept override { return "remote_session"; }
     const char* name_cstr() const noexcept override { return "Remote Decision"; }
@@ -119,6 +122,7 @@ public:
                     (!p.connected || !p.connected(p.host,14) || p.can_publish(p.host,14,1))) {
                     object_request_.reset();
                     object_name_.clear();
+                    replans_=0;replan_submitted_=false;blocked_eye_.reset();
                     if(waiting_player_) {
                         request_=*waiting_player_;waiting_player_.reset();background_=false;
                     } else if(waiting_object_) {
@@ -215,6 +219,14 @@ public:
             case State::walking:
                 if (p.can_publish(p.host,3,1) && p.can_publish(p.host,8,1) && take(2,result_) && result_.ticket==request_.ticket) {
                     if(frame_failed_)result_.action=navigation::JourneyAction::blocked;
+                    const bool moved=!blocked_eye_||std::hypot(result_.eye[0]-(*blocked_eye_)[0],result_.eye[2]-(*blocked_eye_)[2])>.05;
+                    const bool can_replan=!result_.status&&!frame_failed_&&moved&&replans_<2&&
+                        !(background_&&waiting_user())&&result_.arrival_room==request_.room&&
+                        (result_.action==navigation::JourneyAction::approach_portal||result_.action==navigation::JourneyAction::approach_object);
+                    if(can_replan) {
+                        blocked_eye_=result_.eye;++replans_;replan_submitted_=false;
+                        state_=State::replanning;break;
+                    }
                     if (result_.status && result_.arrival_room>=0) {
                         send(8,PanoramaRequest{result_.ticket,result_.eye,result_.arrival_room,1024,512});
                         panorama_pending_=true;
@@ -223,6 +235,32 @@ public:
                     state_=State::stopping;
                 }
                 break;
+            case State::replanning: {
+                // Reuse the same actual journey, without relocation or a
+                // second VCR begin. The stopped walker is the new origin.
+                if(!replan_submitted_) {
+                    if(!request_ready())return;
+                    submit();replan_submitted_=true;
+                }
+                if(!p.can_publish(p.host,13,1)||!p.can_publish(p.host,3,1)||!take(12,plan_))return;
+                navigation::JourneyHeader header{};
+                const bool valid=plan_&&nodus_tensor_read(plan_,0,&header,sizeof(header))==sizeof(header)&&header.ticket==request_.ticket;
+                if(!valid) {
+                    if(plan_)nodus_tensor_destroy(plan_);plan_=0;
+                    throw std::runtime_error("Invalid remote replacement journey plan");
+                }
+                if(!header.count||header.action==navigation::JourneyAction::blocked||(background_&&waiting_user())) {
+                    nodus_tensor_destroy(plan_);plan_=0;
+                    send(3,VcrOrder{request_.ticket,0,VcrOperation::finish});
+                    state_=State::stopping;break;
+                }
+                send(13,plan_);plan_=0;
+                // The terminal receipt consumed the previous frame's clock
+                // credit without producing another image. Resume that same
+                // lossless recording on its next actual walking turn.
+                frame_credit_=true;state_=State::walking;
+                break;
+            }
             case State::stopping: {
                 PanoramaReceipt panorama{};
                 if (panorama_pending_ && take(9,panorama) && panorama.ticket==request_.ticket)

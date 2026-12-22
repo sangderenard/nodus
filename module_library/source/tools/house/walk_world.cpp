@@ -276,7 +276,7 @@ const Door* WalkWorld::use() {
     return use(eye(),heading(),2.8,-1);
 }
 
-const Door* WalkWorld::use(const Vec& camera, const Vec& forward, double reach, int blocked_pose) {
+const Door* WalkWorld::use(const Vec& camera, const Vec& forward, double reach, int blocked_pose,const Door* expected) {
     if (!std::isfinite(reach) || reach<0. || std::abs(dot(forward,forward)-1.)>1e-5 ||
         !std::ranges::all_of(camera,[](double x) { return std::isfinite(x); }) ||
         !std::ranges::all_of(forward,[](double x) { return std::isfinite(x); })) return nullptr;
@@ -311,10 +311,11 @@ const Door* WalkWorld::use(const Vec& camera, const Vec& forward, double reach, 
         pull = &curtain;
     }
     if (pull) {
+        if(expected)return nullptr;
         pull->target_open = !pull->target_open;
         return nullptr;
     }
-    if (!chosen || chosen->locked) return nullptr;
+    if (!chosen || chosen->locked || (expected&&chosen!=expected)) return nullptr;
     chosen->target = chosen->target == chosen->open ? 0 : chosen->open;
     return chosen;
 }

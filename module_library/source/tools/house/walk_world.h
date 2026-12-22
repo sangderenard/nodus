@@ -183,7 +183,7 @@ struct WalkWorld : WalkState {
     int apply(const WalkCommand& command);
     int apply(WalkActor& actor, const WalkCommand& command);
     // A control ray the other house machines did not handle, captured at the original press.
-    const Door* use(const Vec& camera, const Vec& forward, double reach, int blocked_pose);
+    const Door* use(const Vec& camera, const Vec& forward, double reach, int blocked_pose, const Door* expected=nullptr);
     // The doors and curtains move by the time the walker's tick is given.
     bool move_doors(double dt);
     bool turn_vane(double heading_deg);

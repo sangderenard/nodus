@@ -13,6 +13,7 @@ class Pather final : public ITool {
     std::optional<Query> active_;
     std::optional<Answer> reply_;
     std::optional<JourneyHeader> journey_;
+    std::optional<ObjectJourneyRequest> last_object_;
     RoomSearch journey_search_;
     std::uint64_t journey_reply_{};
     Decisions decisions_{};
@@ -32,6 +33,7 @@ public:
         if (journey_reply_) nodus_tensor_destroy(journey_reply_);
         journey_reply_=0;
         journey_.reset();
+        last_object_.reset();
         resident_journey_=false;
         resident_.reset();
         resident_report_.reset();
@@ -146,9 +148,10 @@ public:
                 journey_=resident_ready()?routes_.begin_actor_journey(request,journey_search_,resident_->position,resident_->room,
                     routes_.card.posed_leaves(door_openings_,request.portal)):
                     JourneyHeader{request.ticket,request.room,request.portal};
-            } else if (p.consume(p.host,5,&request,sizeof(request),&bytes) && bytes==sizeof(request))
+            } else if (p.consume(p.host,5,&request,sizeof(request),&bytes) && bytes==sizeof(request)) {
+                last_object_.reset();
                 journey_=routes_.begin_journey(request,journey_search_,routes_.card.posed_leaves(door_openings_,request.portal));
-            else {
+            } else {
                 ObjectJourneyRequest clicked{};
                 if(p.consume(p.host,10,&clicked,sizeof(clicked),&bytes) && bytes==sizeof(clicked)) {
                     journey_=JourneyHeader{clicked.ticket,clicked.room,-1};
@@ -168,8 +171,10 @@ public:
                                     const auto found=poses->find(static_cast<std::uint32_t>(index));
                                     return found==poses->end()?std::optional<Mat>{}:std::optional<Mat>{found->second};
                                 };
+                                const bool retry=last_object_&&*last_object_==clicked;
                                 journey_=routes_.begin_object_journey(clicked,journey_search_,source->eye,pose,
-                                    routes_.card.posed_leaves(door_openings_,-1));
+                                    routes_.card.posed_leaves(door_openings_,-1),retry);
+                                if(journey_->action==JourneyAction::approach_object)last_object_=clicked;
                             }
                         }
                     }

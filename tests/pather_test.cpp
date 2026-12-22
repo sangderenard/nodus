@@ -210,7 +210,7 @@ int main(int argc,char** argv) {
     MemoryInputArchive clinical_source(clinical_bytes.bytes);Card clinical_loaded;CHECK(clinical_loaded.deserialize(clinical_source));
     const std::array<double,2> door_openings{1.,0.};
     const auto obstacles=clinical_loaded.posed_leaves(door_openings,1);
-    CHECK(obstacles.size()==1&&obstacles[0].pose==18&&std::abs(obstacles[0].maximum[2]+WalkState::radius-.446038908)<.0001);
+    CHECK(obstacles.size()==2&&obstacles[0].pose==18&&obstacles[1].pose==19&&std::abs(obstacles[0].maximum[2]+WalkState::radius-.446038908)<.0001);
     const Position resident_departure{25.38479672055645,1.65,.6400421841649784,1.65};
     Routes clinical_routes;clinical_routes.install(clinical_loaded);
     RoomSearch old_search, corrected_search;
@@ -434,6 +434,21 @@ int main(int argc,char** argv) {
         object_routes.install(object_card);
         object_routes.observe({source[0],source[1],source[2],WalkActor::eye_height});
         CHECK(object_routes.begin_object_journey(click,search,source,poses).action==JourneyAction::blocked);
+        click.side=ObjectSide::selected;
+        const auto visible_wall=object_routes.begin_object_journey(click,search,source,poses);
+        CHECK(visible_wall.action==JourneyAction::approach_object&&std::string(visible_wall.object)=="Room surface");
+        while(!search.step(object_card,4096)){}
+        CHECK(!object_routes.complete_journey(visible_wall,search).empty());
+        click.direction=unit(Vec{1.5,0.,4.5}-source);
+        const auto floor=object_routes.begin_object_journey(click,search,source,poses);
+        CHECK(floor.action==JourneyAction::approach_object&&std::string(floor.object)=="Room floor");
+        while(!search.step(object_card,4096)){}
+        const auto floor_path=object_routes.complete_journey(floor,search);
+        CHECK(!floor_path.empty()&&std::hypot(floor_path.back()[0]-1.5,floor_path.back()[2]-4.5)<.2);
+        object_routes.observe({2.8,source[1],5.5,WalkActor::eye_height});
+        CHECK(object_routes.begin_object_journey(click,search,source,poses).action==JourneyAction::blocked);
+        const auto replanned=object_routes.begin_object_journey(click,search,source,poses,{},true);
+        CHECK(replanned.action==JourneyAction::approach_object&&replanned.departure_eye[0]==2.8);
     }
     std::cout<<"detour "<<detour<<" m, straight "<<signs.panels[0].onward[0].metres<<" m\n";
 }

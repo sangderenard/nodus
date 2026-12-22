@@ -1,6 +1,7 @@
 #pragma once
 #include "pather_signals.h"
 #include "walk_world.h"
+#include <numbers>
 #include <optional>
 
 namespace studio::navigation {
@@ -12,6 +13,52 @@ class JourneyFollower {
     std::size_t next_{};
     double closest_{}, stalled_{};
     bool active_{};
+    // Check the actual geometry throughout the opening, rather than only
+    // the closed and open poses. Sample at a fraction of body clearance and
+    // expand by the sampling interval so the spaces between samples count.
+    static bool clear_swing(const WalkWorld& world,const WalkActor& actor,const Door& door) {
+        if(door.pose<0)return true;
+        constexpr double spacing=WalkState::radius*.1;
+        const int panels=std::max(1,door.panels);
+        std::vector<const Collider*> leaves;
+        for(const auto& box:world.colliders)
+            if(box.pose>=door.pose&&box.pose<door.pose+panels)leaves.push_back(&box);
+        if(leaves.empty())return true;
+        double travel=std::abs(door.open-door.value);
+        if(door.track.empty()) {
+            double radius=door.width;
+            for(const auto* box:leaves) {
+                const auto offset=box->center-door.hinge;
+                radius=std::max(radius,std::sqrt(dot(offset,offset))+box->radius[0]+box->radius[1]+box->radius[2]);
+            }
+            travel*=radius*std::numbers::pi/180.;
+        } else {
+            double spacing_bound=0.;
+            for(std::size_t i=1;i<door.track.size();++i)
+                for(std::size_t n=0;n<door.track[i].size();++n) {
+                    const auto& a=door.track[i-1][n];const auto& b=door.track[i][n];
+                    spacing_bound=std::max(spacing_bound,std::hypot(b[0]-a[0],b[1]-a[1]));
+                }
+            travel*=2.*spacing_bound*(door.track.size()-1);
+        }
+        const int samples=std::max(1,int(std::ceil(travel/spacing)));
+        std::vector<Mat> poses(panels,identity);
+        const double foot=actor.position[1]-actor.height();
+        auto moving=door;moving.pose=0;
+        for(int i=0;i<=samples;++i) {
+            moving.value=moving.target=std::lerp(door.value,door.open,double(i)/samples);
+            moving.update(0.,poses);
+            for(const auto* leaf:leaves) {
+                auto box=*leaf;
+                const auto index=box.pose-door.pose;
+                box.update(poses[index]);
+                box.radius_scale+=spacing/WalkState::radius;
+                if(box.maximum[1]>foot+1e-5&&box.minimum[1]<actor.position[1]+WalkState::radius&&
+                   WalkState::overlaps(box,actor.position[0],actor.position[2]))return false;
+            }
+        }
+        return true;
+    }
 public:
     bool active() const { return active_; }
     std::optional<JourneyResult> cancel(WalkWorld& world,std::uint64_t ticket) {
@@ -56,18 +103,23 @@ public:
                     std::abs(door.threshold[1]-plan_.threshold[1])>.3) continue;
                 // Stop outside the swept leaf, including body clearance.
                 // The ordinary use reach bounds the interaction distance.
-                const auto approach_distance=std::min(2.6,door.width+2.*WalkState::radius+.15);
+                // Start opening at the ordinary interaction reach, while
+                // there is still room to stand outside the whole sweep.
+                // Waiting until the actor is within one leaf-width can put
+                // the actor inside the sweep before opening is attempted.
+                constexpr double approach_distance=2.8;
                 if (std::hypot(actor.position[0]-door.threshold[0],actor.position[2]-door.threshold[2])>approach_distance) continue;
                 if (door.locked) return finish(false);
                 if (std::abs(door.value-door.open)>.02) {
-                    world.apply(actor,{WalkOperation::stop});
                     if (door.target!=door.open) {
+                        if(!clear_swing(world,actor,door))continue;
                         const auto eye=world.eye(actor);
                         const auto offset=door.threshold+Vec{0.,WalkActor::eye_height*.67,0.}-eye;
                         const auto distance=std::sqrt(dot(offset,offset));
-                        if (distance<=0. || world.use(eye,offset*(1./distance),2.8,-1)!=&door)
-                            return finish(false);
+                        if (distance<=0. || world.use(eye,offset*(1./distance),2.8,-1,&door)!=&door)
+                            continue; // approach another reachable point, without toggling a different control
                     }
+                    world.apply(actor,{WalkOperation::stop});
                     stalled_+=dt;
                     if (stalled_>10.) return finish(false);
                     return {};
