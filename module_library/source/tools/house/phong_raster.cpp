@@ -4394,7 +4394,7 @@ private:
         else if(auto found=render_input_text_.find(channel);found!=render_input_text_.end())return found->second;
         return {};
     }
-    void send_geometry(ToolStackContext& context) {
+    void send_geometry(ToolStackContext& context,bool recorded_exposure=false) {
         current_geometry_={};
         const auto* port=context.row_ports;
         if(!geometry_owner_||!port||!port->connected||!port->connected(port->host,raster_data_geometry_pin))return;
@@ -4409,7 +4409,20 @@ private:
         std::vector<const GeometrySlice*> meshes;
         for (const auto* mesh:ordered)
             if (key || mesh->order>geometry_mesh_order_) meshes.push_back(mesh);
-        if (!key && changes.empty() && meshes.empty() && render_input_changed_.empty()) {
+        // Display surfaces can change every monitor tick. The geometry source
+        // carries physical state on an empty pass; retain the existing dirty
+        // screen channels until a recorded exposure actually needs them.
+        std::vector<GeometryRenderInput> state;
+        if(s_.record_environment==2) {
+            const auto& channels=key?render_input_channels_:render_input_changed_;
+            state.reserve(channels.size());
+            for(auto channel:channels) {
+                const bool screen=channel>=render_screen_size_channel&&channel<render_view_channel;
+                if(!key&&!recorded_exposure&&screen)continue;
+                state.push_back({channel,render_input(channel)});
+            }
+        }
+        if (!key && changes.empty() && meshes.empty() && state.empty()) {
             if(s_.record_environment==2)current_geometry_={geometry_stream_,geometry_sequence_};
             return;
         }
@@ -4425,13 +4438,7 @@ private:
         h.base_sequence=key?0:geometry_sequence_;
         h.flags=key?geometry_keyframe:0;h.pose_count=static_cast<std::uint32_t>(scene.poses.size());
         h.vertex_count=scene.vertices;
-        std::vector<GeometryRenderInput> state;
-        if(s_.record_environment==2) {
-            h.version=2;
-            const auto& channels=key?render_input_channels_:render_input_changed_;
-            state.reserve(channels.size());
-            for(auto channel:channels)state.push_back({channel,render_input(channel)});
-        }
+        if(s_.record_environment==2)h.version=2;
         const auto token=geometry_tensor(h,changes,meshes,state);
         if(!token)return;
         if(!port->publish(port->host,raster_data_geometry_pin,&token,sizeof(token))){
@@ -4443,7 +4450,7 @@ private:
         geometry_poses_=scene.poses;
         geometry_mesh_order_=ordered.empty()?0:ordered.back()->order;
         geometry_reset_=false;
-        render_input_changed_.clear();
+        for(const auto& input:state)render_input_changed_.erase(input.channel);
     }
     const std::vector<std::uint8_t>* input(std::uint64_t address) const {
         const auto found = inputs_.find(address);
@@ -4728,7 +4735,7 @@ private:
                     const ArchivedRenderExposure exposure{draw->frame_order,std::uint32_t(feed+1),
                         ArchivedExposureKind::traversal,draw->ev,std::uint32_t(s_.preview_panorama),0};
                     remember_render_input(render_selected_exposure_channel,render_object(exposure));
-                    send_geometry(context);
+                    send_geometry(context,true);
                     if(!current_geometry_.sequence)return false;
                 }
                 captured=capture_panorama(raster_,draw->eye,travel_width,travel_height,draw->ev,s_.preview_panorama);
@@ -4855,7 +4862,7 @@ private:
                 const ArchivedRenderExposure selected{view?view->frame_order:0,view?slot:0,
                     ArchivedExposureKind::arrival,exposure,std::uint32_t(preview),0};
                 remember_render_input(render_selected_exposure_channel,render_object(selected));
-                send_geometry(context);
+                send_geometry(context,true);
                 if(!current_geometry_.sequence)return false;
             }
             const auto pixels=capture_panorama(raster_,result.request.eye,int(result.request.width),int(result.request.height),exposure,preview);

@@ -44,10 +44,18 @@ int geometry_only(const std::filesystem::path& package,const std::filesystem::pa
         row.execute_stack(context);assert(context.succeeded);raw_stack_free_mask(frame);if(frame.backend)gp_mem_backend_release(frame.backend);for(int i=0;i<5;++i)assert(pins.outputs[i].empty());assert(pins.outputs[raster_bake_video_pin].empty());};
     GeometryArchive archive;archive.configure(log.generic_string());
     const auto collect=[&](){const auto token=pins.take<std::uint64_t>(raster_data_geometry_pin);GeometryHeader header{};assert(nodus_tensor_read(token,0,&header,sizeof(header))==sizeof(header));assert(archive.append(token,header));nodus_tensor_destroy(token);return header;};
-    tick();const auto key=collect();assert(key.version==2&&key.flags==geometry_keyframe&&key.pose_count>1);
+    const auto overlay=[&](std::uint8_t value) {
+        const std::uint64_t shape[]{4,4,4};const auto token=nodus_tensor_create(NODUS_DTYPE_U8,3,shape);assert(token);
+        std::array<std::uint8_t,64> pixels{};pixels.fill(value);assert(nodus_tensor_write(token,0,pixels.data(),pixels.size())==pixels.size());pins.send(18,token);
+    };
+    overlay(17);tick();const auto key=collect();assert(key.version==2&&key.flags==geometry_keyframe&&key.pose_count>1);
+    const auto key_inputs=geometry_archive_render_inputs(log,archive.source_reference());assert(key_inputs&&std::ranges::any_of(*key_inputs,[](const auto& input){return input.channel==render_screen_pixels_channel+2&&input.bytes==64;}));
+    overlay(33);tick();assert(pins.outputs[raster_data_geometry_pin].empty());
     PoseChange move{1,pose_replace,{}};move.matrix[0]=move.matrix[5]=move.matrix[10]=move.matrix[15]=1;move.matrix[12]=12.345f;
     pins.send(36,pose_changes_tensor({move}));tick();const auto delta=collect();assert(delta.base_sequence==key.sequence&&delta.pose_changes>0&&delta.flags==0);
     const auto reference=archive.source_reference();const auto pose=geometry_archive_pose(log,reference,1);assert(pose&&(*pose)[12]==move.matrix[12]);
+    const auto delta_inputs=geometry_archive_render_inputs(log,reference);assert(delta_inputs&&std::ranges::none_of(*delta_inputs,[](const auto& input){return input.channel>=render_screen_size_channel&&input.channel<render_view_channel;}));
+    overlay(55);
     tick();assert(pins.outputs[raster_data_geometry_pin].empty());
     std::ofstream(log/"fixture-reference.txt")<<reference.source_stream<<" "<<reference.sequence<<"\n";
     std::printf("PASS native CPU geometry source: stream %llu, sequence %llu, %u poses, no raster ticket or video frames\n",(unsigned long long)reference.source_stream,(unsigned long long)reference.sequence,key.pose_count);
