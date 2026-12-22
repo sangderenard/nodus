@@ -33,7 +33,7 @@ bool fits(const ArchiveReplayBinding& binding,std::uint64_t at,std::uint64_t byt
 
 class ReplayCursor {
 public:
-    ReplayCursor(const std::filesystem::path& archive,ArchiveReplayOrder order)
+    ReplayCursor(const std::filesystem::path& archive,ArchiveReplayOrder order,bool seed_static_mesh)
         : log_(archive.parent_path()/"geometry-log"),order_(std::move(order)) {
         const auto resolved=archive_refinement_source(archive,order_.target.request);
         if(!resolved || resolved->package!=order_.resident_package ||
@@ -43,15 +43,47 @@ public:
         order_.target=*resolved;
         const auto& target=order_.target;
         const bool fresh=!order_.applied.source_stream && !order_.applied.sequence;
-        if(!fresh && (order_.applied.source_stream!=target.geometry.source_stream ||
-           order_.applied.sequence<target.index.keyframe_sequence || order_.applied.sequence>target.geometry.sequence ||
-           !geometry_archive_index(log_,order_.applied)))throw ArchiveReplayStatus::invalid_source;
+        const bool forward=!fresh && order_.applied.source_stream==target.geometry.source_stream &&
+            order_.applied.sequence>=target.index.keyframe_sequence && order_.applied.sequence<=target.geometry.sequence;
+        std::optional<GeometryArchiveIndex> prior;
+        if(!fresh) {
+            prior=geometry_archive_index(log_,order_.applied);
+            if(!prior || (!forward && !seed_static_mesh) ||
+               geometry_archive_package(log_,{order_.applied.source_stream,prior->keyframe_sequence})!=
+                   std::optional{target.package})throw ArchiveReplayStatus::invalid_source;
+        }
+        replay_after_=forward?order_.applied.sequence:0;
         if(!fits(order_.input_lengths,0,sizeof(lengths_)) ||
            order_.poses.offset%sizeof(GeometryPose))throw ArchiveReplayStatus::invalid_binding;
         file_.open(log_/("geometry-"+std::to_string(target.geometry.source_stream))/"packets.sgd",std::ios::binary);
         if(!file_)throw ArchiveReplayStatus::archive_read;
         sequence_=target.index.keyframe_sequence;
-        zero_lengths_=fresh;
+        zero_lengths_=!forward;
+        if(!forward && seed_static_mesh) {
+            const auto first=ranges(sequence_);
+            const auto bytes=first.header.vertex_count*6*sizeof(float);
+            const std::string package(target.package.begin(),target.package.end());
+            base_.open(log_/"packages"/package/"geometry.f32",std::ios::binary|std::ios::ate);
+            if(!base_ || base_.tellg()<0 || std::uint64_t(base_.tellg())!=bytes)throw ArchiveReplayStatus::archive_read;
+            if(fresh)base_ranges_.emplace_back(0,bytes);
+            else {
+                // Rewind or another stream of the same retained package:
+                // only ranges the previous source actually modified need
+                // restoration. All static untouched vertices stay resident.
+                std::map<std::uint32_t,std::uint32_t> changed;
+                if(!geometry_archive_mesh_headers(log_,order_.applied,&changed))throw ArchiveReplayStatus::archive_read;
+                for(const auto& [first,count]:changed) {
+                    const std::uint64_t begin=std::uint64_t(first)*6*sizeof(float),end=begin+std::uint64_t(count)*6*sizeof(float);
+                    if(end>bytes)throw ArchiveReplayStatus::archive_read;
+                    if(begin==end)continue;
+                    if(!base_ranges_.empty() && begin<=base_ranges_.back().second)
+                        base_ranges_.back().second=std::max(base_ranges_.back().second,end);
+                    else base_ranges_.emplace_back(begin,end);
+                }
+            }
+            if(!base_ranges_.empty())base_done_=base_ranges_.front().first;
+            else base_.close();
+        }
     }
     const auto& order() const{return order_;}
     bool complete() const{return complete_;}
@@ -65,6 +97,27 @@ public:
         if(zero_lengths_) {
             zero_lengths_=false;
             return write_memory(order_.input_lengths,0,lengths_.data(),sizeof(lengths_));
+        }
+        if(base_at_<base_ranges_.size()) {
+            const auto count=std::min<std::uint64_t>(replay_chunk,base_ranges_[base_at_].second-base_done_);
+            auto result=allocate(Library::Operation::WriteRegion,order_.mesh.address,count,order_.mesh.offset+base_done_,0);
+            try {
+                base_.seekg(std::streamoff(base_done_));
+                std::array<std::uint8_t,64*1024> bytes;
+                for(std::uint64_t at=0;at<count;) {
+                    const auto step=std::min<std::uint64_t>(bytes.size(),count-at);
+                    if(!base_.read(reinterpret_cast<char*>(bytes.data()),std::streamsize(step)))throw ArchiveReplayStatus::archive_read;
+                    write(result,at,bytes.data(),std::size_t(step));
+                    at+=step;
+                }
+            } catch(...) {nodus_tensor_destroy(result.token);throw;}
+            result.regions.push_back({order_.card,order_.mesh.address,order_.mesh.offset+base_done_,count});
+            base_done_+=count;
+            if(base_done_==base_ranges_[base_at_].second) {
+                if(++base_at_==base_ranges_.size())base_.close();
+                else base_done_=base_ranges_[base_at_].first;
+            }
+            return result;
         }
         if(!packet_) {
             if(sequence_>order_.target.geometry.sequence) {
@@ -83,7 +136,7 @@ public:
                 latest_[*slot]=input;
                 lengths_[*slot]=input.bytes;
             }
-            if(sequence_<=order_.applied.sequence) {
+            if(sequence_<=replay_after_) {
                 packet_.reset();
                 ++sequence_;
                 return {};
@@ -256,7 +309,10 @@ private:
     }
     std::filesystem::path log_;
     ArchiveReplayOrder order_;
-    std::ifstream file_;
+    std::ifstream file_,base_;
+    std::vector<std::pair<std::uint64_t,std::uint64_t>> base_ranges_;
+    std::size_t base_at_{};
+    std::uint64_t base_done_{},replay_after_{};
     std::optional<PacketRanges> packet_;
     std::array<std::optional<GeometryArchivedInputRange>,archive_replay_inputs> latest_{};
     std::array<std::uint64_t,archive_replay_inputs> lengths_{};
@@ -315,14 +371,14 @@ public:
             if(waiting_)return;
         }
         if(!cursor_) {
-            if(!port.connected || !port.connected(port.host,1) || !port.connected(port.host,2) ||
+            if(!port.connected || !port.connected(port.host,1) ||
                !port.connected(port.host,3) || !port.can_publish(port.host,1,1) || !port.can_publish(port.host,3,1))return;
             ArchiveReplayOrder order{};
             pose_bytes_=mesh_bytes_=0;
             std::size_t bytes{};
             if(!port.consume(port.host,0,&order,sizeof(order),&bytes))return;
             if(bytes!=sizeof(order)){receipt_=ArchiveReplayReceipt{order,ArchiveReplayStatus::invalid_source};return;}
-            try {cursor_.emplace(std::filesystem::u8path(settings_.archive),order);}
+            try {cursor_.emplace(std::filesystem::u8path(settings_.archive),order,settings_.seed_static_mesh);}
             catch(ArchiveReplayStatus status){receipt_=ArchiveReplayReceipt{order,status};return;}
         }
         if(!port.can_publish(port.host,1,1))return;

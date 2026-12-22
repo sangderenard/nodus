@@ -16,6 +16,10 @@
 // What could not be laid, and why, is printed on stderr as "house build note:" and reported to the lead.
 #include "house_build.h"
 #include "house/render_package_archive.h"
+#include "house/archive_library_session.h"
+#include "house/archive_job_binding.h"
+#include "house/archive_gl_replay_dispatch.h"
+#include "house/archive_refinement_candidates.h"
 
 #include "house/avatar_projector.h"
 #include "house/avatar_policy.h"
@@ -462,6 +466,8 @@ struct Rack {
     int light = -1, light_in = -1, light_out = -1;
     int matrix_holder = -1, matrix_row = -1;
     int raster = -1, raster_row = -1;       // the Phong raster row on the first GPU worker board
+    std::optional<ArchiveLibrarySessionSettings> archive;
+    std::string archive_workspace,archive_dispatch;
 };
 
 bool is_phong(const std::string& tool) { return tool.find("phong") != std::string::npos; }
@@ -557,6 +563,23 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
     bool has_phong = false;
     for (const auto& [name, tool] : c.boards) { (void)name; has_phong = has_phong || is_phong(tool); }
 
+    if(c.order_ports && has_phong && h.has("map_video_lab_vcr") && h.has("map_data_dish")) {
+        const auto graphics=phong_settings(c).addresses.devices;
+        if(!graphics.empty() && graphics.front().first<=3) {
+            ArchiveLibrarySessionSettings settings;
+            settings.workspace.archive=(h.home/"vcr").generic_string();
+            settings.workspace.card=9;settings.workspace.process=1;settings.workspace.base=5000;
+            settings.workspace.ram_quota=384ull<<20;
+            settings.target=graphics.front().first;
+            settings.workspace.gpu_quota[settings.target-1]=384ull<<20;
+            settings.limits={384ull<<20,384ull<<20,4};
+            settings.program=0x415243485f474cull;
+            settings.policy=gpu::ProtectedContextPolicy::VerifiedDefaultDc;
+            settings.job=c.rack+".archive.job";
+            settings.dispatch=c.rack+".archive.dispatch";
+            rack.archive=std::move(settings);
+        }
+    }
     // Each board is a table on the rack's canvas.
     std::map<std::string, int> output_contact;   // placement -> the contact a link leaves from
     std::map<std::string, int> input_count;
@@ -590,12 +613,23 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
                 for (std::uint64_t job=0;job<phong_job_still;++job)
                     targets.emplace(phong_program+job,std::vector<std::uint64_t>{graphics.front().first});
             }
+            if(rack.archive)targets.emplace(rack.archive->program,std::vector<std::uint64_t>{rack.archive->target});
             library.configure_program_targets(std::move(targets));
             // Its order ports (order_0 ..): every order waiting on one is taken each pass, before the stack.
             std::vector<std::string> orders;
             for (int i = 0; i < c.order_ports; ++i) orders.push_back("order_" + std::to_string(i));
-            library.configure_order_ports(orders);
-            spec.work.push_back(row_of("tensor_state_library", library));
+            if(rack.archive) {
+                orders.insert(orders.end(),{"archive_allocate","archive_replay","archive_render"});
+                library.configure_order_ports(orders);
+                if(!library.configure_order_replies({{std::size_t(c.order_ports),"archive_allocated"},
+                    {std::size_t(c.order_ports+1),"archive_replayed"},{std::size_t(c.order_ports+2),"archive_rendered"}}))
+                    throw std::runtime_error("Cannot place independent archive settlement ports");
+                rack.archive->library_settings=house_build::saved(library);
+                spec.work.push_back(row_of("archive_library_session",*rack.archive));
+            } else {
+                library.configure_order_ports(orders);
+                spec.work.push_back(row_of("tensor_state_library",library));
+            }
             t = board(h, R, name, cls("VolunteerLibrary"), spec, &first);
             rack.library = t;
             rack.library_row = first;
@@ -621,11 +655,11 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
                 // board: the work row takes its slots from the library's batch and writes the receipts back into it.
                 const auto device = static_cast<std::size_t>(c.workers.at(name));
                 const auto work = [&](const std::string& tool, const Bytes& settings, std::uint64_t program,
-                                      std::uint64_t programs) {
+                                      std::uint64_t programs,bool assigned=false) {
                     load_tool(h, tool);
                     load_tool(h, "gpu_work_row");
                     gpu::GpuWorkRowTool row;
-                    if (!row.configure(h.tool_ids.at(tool), settings, device + 1, program, programs, 4))
+                    if (!row.configure(h.tool_ids.at(tool), settings, device + 1, program, programs, 4,assigned))
                         throw std::runtime_error("The work row refused its job " + tool);
                     spec.work.push_back({"gpu_work_row", house_build::saved(row)});
                     jobs.resize(spec.work.size());
@@ -642,13 +676,16 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
                 // (its frame, slime and image programs); in its work row it runs in the board's pass, with its ports.
                 if (has_phong && rack.raster < 0)
                     work("phong_raster", house_build::saved(raster_settings(h,c)), phong_program, phong_job_still);
+                if(rack.archive && device+1==rack.archive->target)
+                    work("archive_gl_replay_job",house_build::saved(ArchiveJobBinding{rack.archive->job}),
+                         rack.archive->program,1,true);
             }
             t = board(h, R, name, cls("VolunteerWorker"), spec, &first);
             for (std::size_t i = 0; i < jobs.size(); ++i)
                 if (!jobs[i].empty()) h.job_rows[{R, t, jobs[i]}] = first + static_cast<int>(i);
             if (tool == "nodus.volunteer.work" && has_phong && rack.raster < 0) {
                 rack.raster = t;
-                rack.raster_row = first + static_cast<int>(spec.work.size()) - 1;
+                rack.raster_row = h.job_rows.at({R,t,"phong_raster"});
             }
             output_contact[name] = 1;
             input_count[name] = 1;
@@ -799,6 +836,7 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
         } else if (is_phong(tool)) {
             PhongSettings settings = phong_settings(c);
             settings.scene_inputs=h.has("map_material_library") ? 3u : 6u;
+            if(rack.archive)settings.refinement_archive=rack.archive->workspace.archive;
             for (const auto* row_name : phong_row_names) spec.work.push_back(row_of(row_name, settings));
             if (!h.lines_of("map_slime_core").empty()) spec.work.push_back({"slime_dvi", {}});
             t = board(h, R, name, phong_class, spec, &first);
@@ -969,6 +1007,42 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
         for (const auto& monitor : monitors)
             edge(R, monitor.table, pin(monitor.row, 1), rack.raster, pin(rack.raster_row, 24 + monitor.layer), tensor_fifo(2));
 
+    if(rack.archive && rack.library>=0 && rack.phong>=0) {
+        const auto& settings=*rack.archive;
+        rack.archive_workspace=c.rack+"/Archive workspace";
+        const auto replay_name=c.rack+"/Archive replay";
+        rack.archive_dispatch=c.rack+"/Archive render";
+        Layout workspace_layout,replay_layout,dispatch_layout;
+        workspace_layout.work.push_back(row_of("archive_workspace",settings.workspace));
+        replay_layout.work.push_back(row_of("archive_replay",ArchiveReplaySettings{settings.workspace.archive,true,true}));
+        ArchiveGlReplayDispatchSettings dispatch{settings.workspace.card,settings.workspace.process,settings.workspace.event_address(),
+            sizeof(ArchiveReplayEventHeader)+sizeof(ArchiveReplayTerminal),settings.program,1ull<<56,(1ull<<57)-1,settings.dispatch};
+        dispatch_layout.work.push_back(row_of("archive_gl_replay_dispatch",dispatch));
+        int workspace_row=-1,replay_row=-1,dispatch_row=-1;
+        const auto workspace=board(h,R,rack.archive_workspace,cls("ArchiveWorkspace"),workspace_layout,&workspace_row);
+        const auto replay=board(h,R,replay_name,cls("ArchiveReplay"),replay_layout,&replay_row);
+        const auto render=board(h,R,rack.archive_dispatch,cls("ArchiveRender"),dispatch_layout,&dispatch_row);
+        const auto order_pin=[&](int lane){return pin(rack.library_row,3+int(active.size())+c.order_ports+lane);};
+        const auto receipt_pin=[&](int lane){return pin(rack.library_row,3+int(active.size())+c.order_ports+3+lane);};
+        edge(R,rack.phong,pin(rack.phong_resolve,phong_refinement_source_pin),workspace,pin(workspace_row,0),bytes_fifo(sizeof(ArchiveRefinementSource),1));
+        edge(R,workspace,pin(workspace_row,3),replay,pin(replay_row,0),bytes_fifo(sizeof(ArchiveReplayOrder),1));
+        edge(R,replay,pin(replay_row,3),render,pin(dispatch_row,0),tensor_fifo(2));
+        edge(R,render,pin(dispatch_row,3),workspace,pin(workspace_row,4),bytes_fifo(sizeof(ArchiveReplayTerminal),1));
+        const std::array<std::pair<int,int>,3> lanes{{{workspace,workspace_row},{replay,replay_row},{render,dispatch_row}}};
+        for(std::size_t lane=0;lane<lanes.size();++lane) {
+            const auto [table,row]=lanes[lane];
+            edge(R,table,pin(row,1),rack.library,order_pin(int(lane)),tensor_fifo(1));
+            edge(R,rack.library,receipt_pin(int(lane)),table,pin(row,2),bytes_fifo(sizeof(gpu::TensorStateLibraryTool::Settled),1));
+            if(!nodus_headless_set_module_exec_mode(R,table,0) ||
+               !nodus_headless_set_module_empty_input(R,table,1) ||
+               !nodus_headless_set_port_empty(R,table,pin(row,0),nodus::kPortEmptySkip) ||
+               !nodus_headless_set_port_empty(R,table,pin(row,2),nodus::kPortEmptySkip))
+                throw std::runtime_error("Cannot schedule the deferred archive row");
+        }
+        if(!nodus_headless_set_port_empty(R,workspace,pin(workspace_row,4),nodus::kPortEmptySkip) ||
+           !nodus_headless_set_port_empty(R,workspace,pin(workspace_row,6),nodus::kPortEmptySkip))
+            throw std::runtime_error("Cannot schedule archive source completion");
+    }
     // The optical fibers: dispatch and return between the library and each worker, the orders into the library, and the
     // HDR monitors' fibers.
     std::set<std::string> dispatched, returned;
@@ -1313,9 +1387,29 @@ void lay_video(HouseBuild& h, const Rack* rack) {
             if (!std::filesystem::is_regular_file(ffmpeg))
                 throw std::runtime_error("The VCR needs a declared FFmpeg executable (NODUS_VCR_FFMPEG)");
             capture_layout.work.push_back(row_of("vcr_capture",studio::machines::VcrSettings{
-                (h.home/"vcr").generic_string(),ffmpeg.generic_string(),std::uint8_t(archive_geometry?2:1)}));
+                (h.home/"vcr").generic_string(),ffmpeg.generic_string(),std::uint8_t(archive_geometry?2:1),bool(rack->archive)}));
             int capture_pin=-1;
             const auto capture=board(h,recorder,name+"/Capture",cls("VcrCapture"),capture_layout,&capture_pin);
+            if(rack->archive) {
+                Layout candidates;
+                ArchiveRefinementCandidateSettings settings{rack->archive->workspace.archive,1,0,2048,1024,true};
+                candidates.work.push_back(row_of("archive_refinement_candidates",settings));
+                int candidate_row=-1;
+                const auto candidate_name=name+"/Refinement";
+                const auto candidate=board(h,recorder,candidate_name,cls("ArchiveRefinement"),candidates,&candidate_row);
+                if(!nodus_headless_set_module_exec_mode(recorder,candidate,0) ||
+                   !nodus_headless_set_module_empty_input(recorder,candidate,1) ||
+                   !nodus_headless_set_port_empty(recorder,candidate,pin(candidate_row,0),nodus::kPortEmptySkip))
+                    throw std::runtime_error("Cannot schedule idle archive candidates");
+                constexpr const char* lanes[]{"user-near refinement","backbone refinement","slice refinement"};
+                for(const auto* lane:lanes)
+                    h.cable("@"+candidate_name+".archive_refinement_candidates:"+lane+" > @"+rack->phong_name+
+                            ".phong_resolve:"+lane,"bytes "+std::to_string(sizeof(ArchiveRefinementRequest))+" slots 2 keep 0 empty skip");
+                h.cable("@"+rack->archive_dispatch+".archive_gl_replay_dispatch:archive panorama variant > @"+name+
+                        "/Capture.vcr_capture:retained panorama variant","bytes "+std::to_string(sizeof(PanoramaVariantFrame))+" slots 1 keep 0 empty skip");
+                h.cable("@"+name+"/Capture.vcr_capture:variant receipt > @"+rack->archive_workspace+
+                        ".archive_workspace:variant receipt","bytes "+std::to_string(sizeof(PanoramaVariantReceipt))+" slots 1 keep 0 empty skip");
+            }
             Layout session_layout;
             session_layout.work.push_back(row_of("remote_session",studio::machines::VcrSettings{(h.home/"vcr").generic_string()}));
             int session_pin=-1;

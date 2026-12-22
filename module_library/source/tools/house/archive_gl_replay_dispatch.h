@@ -7,18 +7,23 @@ namespace studio::machines {
 // volunteer program/work-id range. No worker or device is selected here.
 struct ArchiveGlReplayDispatchSettings {
     std::uint64_t card{},process{},address{},capacity{},program{},first_generation{},last_generation{};
+    std::string bound_id;
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        return house::open_settings(w,house::magic("ARGL"),1) &&
-            w(card)(process)(address)(capacity)(program)(first_generation)(last_generation).ok;
+        const auto version=bound_id.empty()?1u:2u;
+        return house::open_settings(w,house::magic("ARGL"),version) &&
+            w(card)(process)(address)(capacity)(program)(first_generation)(last_generation).ok &&
+            (version==1 || w(bound_id).ok);
     }
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
-        return house::open_settings(r,house::magic("ARGL"),1) &&
+        std::uint32_t magic{},version{};bound_id.clear();
+        return r(magic)(version).ok && magic==house::magic("ARGL") && (version==1 || version==2) &&
             r(card)(process)(address)(capacity)(program)(first_generation)(last_generation).ok &&
             card && process && address && program && last_generation &&
             (!first_generation || first_generation<=last_generation || first_generation-last_generation==1) &&
-            capacity>=sizeof(ArchiveReplayEventHeader)+sizeof(ArchiveReplayTerminal);
+            capacity>=sizeof(ArchiveReplayEventHeader)+sizeof(ArchiveReplayTerminal) &&
+            (version==1 || (r(bound_id).ok && !bound_id.empty()));
     }
 };
 ITool* make_archive_gl_replay_dispatch();

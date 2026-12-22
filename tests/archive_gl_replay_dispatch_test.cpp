@@ -25,13 +25,15 @@ int main() {
     Library library(16ull<<20,{},false);
     library.configure_worker_ports({Library::kCpuTarget});
     library.configure_program_targets({{program,{Library::kCpuTarget}}});
-    library.configure_order_ports({"archive replay"});
+    library.configure_order_ports({"legacy", "archive replay", "other"});
+    assert(library.configure_order_replies({{1,"archive settled"},{2,"other settled"}}));
     library.initialize({});
     const int settled_pin=library.settled_pin();
+    const int archive_pin=settled_pin+4,other_pin=settled_pin+5;
     house_test::Ports native;
-    native.available[1]=native.available[2]=native.available[settled_pin]=true;
-    const auto library_run=[&](std::uint64_t token) {
-        native.send(settled_pin+1,token);
+    native.available[1]=native.available[2]=native.available[settled_pin]=native.available[archive_pin]=native.available[other_pin]=true;
+    const auto library_run=[&](std::uint64_t token,int lane=1) {
+        if(token)native.send(settled_pin+1+lane,token);
         RawStackFrame frame{};
         raw_stack_init_frame(frame,4096);
         ToolStackContext context{};
@@ -54,9 +56,20 @@ int main() {
         return token;
     };
     library_run(request(Library::Operation::Card,0,0,1u<<20));
+    assert(native.take<Library::Settled>(archive_pin)[3]==0);
+    library_run(request(Library::Operation::Allocate,address,0,capacity));
+    assert(native.take<Library::Settled>(archive_pin)[3]==0);
+    assert(library.borrow_cpu(card,address,false).bytes()==capacity);
+    native.available[archive_pin]=false;
+    library_run(request(Library::Operation::Status,0,0));
+    assert(native.outputs[archive_pin].empty());
+    library_run(request(Library::Operation::Status,0,0),2);
+    assert(native.take<Library::Settled>(other_pin)[3]==0);
+    library_run(request(Library::Operation::Status,0,0),0);
     assert(native.take<Library::Settled>(settled_pin)[3]==0);
-    library_run(request(Library::Operation::Write,address,capacity));
-    assert(native.take<Library::Settled>(settled_pin)[3]==0);
+    native.available[archive_pin]=true;
+    library_run(0);
+    assert(native.take<Library::Settled>(archive_pin)[3]==0);
 
     auto dispatch=std::unique_ptr<ITool>(make_archive_gl_replay_dispatch());
     MemoryOutputArchive config;
@@ -84,7 +97,7 @@ int main() {
         pins.run(*dispatch);
         assert(pins.outputs[1].empty() && pins.outputs[3].empty());
         library_run(store);
-        const auto accepted=native.take<Library::Settled>(settled_pin);
+        const auto accepted=native.take<Library::Settled>(archive_pin);
         assert(accepted[0]==card && accepted[1]==address && !accepted[2] && !accepted[3]);
         {
             auto loan=library.borrow_cpu(card,address,false);
@@ -113,7 +126,7 @@ int main() {
         slot={9,status,Library::kCpuTarget,1,10,generation,address,0,10,status?0ull:1ull};
         assert(nodus_tensor_write(batch,0,slot.data(),sizeof(slot))==sizeof(slot));
         library_run(batch);
-        const auto done=native.take<Library::Settled>(settled_pin);
+        const auto done=native.take<Library::Settled>(archive_pin);
         assert(done[0]==card && done[1]==address && done[2]==generation && done[3]==status);
         pins.send(2,done);
         pins.run(*dispatch);
@@ -138,7 +151,7 @@ int main() {
     // prevents another event from overwriting the result range.
     constexpr std::uint64_t result_address=102;
     library_run(request(Library::Operation::Write,result_address,sizeof(PanoramaVariantFrame)));
-    assert(native.take<Library::Settled>(settled_pin)[3]==0);
+    assert(native.take<Library::Settled>(archive_pin)[3]==0);
     const ArchiveReplayBinding binding{result_address,0,sizeof(PanoramaVariantFrame)};
     dispatch.reset(make_archive_gl_replay_dispatch([&](const ArchiveRefinementSource& source,std::uint64_t generation) {
         return take_archive_variant_result(library,card,binding,source,generation);

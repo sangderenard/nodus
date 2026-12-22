@@ -84,18 +84,20 @@ inline std::optional<ArchiveReplayEventHeader> archive_replay_event_header(std::
 struct ArchiveReplaySettings {
     std::string archive;
     bool emit_regions{};
+    bool seed_static_mesh{};
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        const auto version=emit_regions?2u:1u;
+        const auto version=seed_static_mesh?3u:emit_regions?2u:1u;
         return house::open_settings(w,house::magic("ARPL"),version) && w(archive).ok &&
-            (version==1 || w(emit_regions).ok);
+            (version==1 || w(emit_regions).ok) && (version<3 || (emit_regions && w(seed_static_mesh).ok));
     }
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
         std::uint32_t tag{},version{};
-        emit_regions=false;
-        return r(tag)(version).ok && tag==house::magic("ARPL") && (version==1 || version==2) &&
-            r(archive).ok && !archive.empty() && (version==1 || (r(emit_regions).ok && emit_regions));
+        emit_regions=false;seed_static_mesh=false;
+        return r(tag)(version).ok && tag==house::magic("ARPL") && (version>=1 && version<=3) &&
+            r(archive).ok && !archive.empty() && (version==1 || (r(emit_regions).ok && emit_regions)) &&
+            (version<3 || (r(seed_static_mesh).ok && seed_static_mesh));
     }
 };
 ITool* make_archive_replay();

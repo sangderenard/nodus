@@ -5,16 +5,19 @@ namespace studio::machines {
 struct ArchiveRefinementCandidateSettings {
     std::string archive;
     std::uint32_t quality{1},exposure_variant{},width{2048},height{1024};
+    bool scan_completed{};
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        return house::open_settings(w,house::magic("ARFC"),1) &&
-            w(archive)(quality)(exposure_variant)(width)(height).ok;
+        const auto version=scan_completed?2u:1u;
+        return house::open_settings(w,house::magic("ARFC"),version) &&
+            w(archive)(quality)(exposure_variant)(width)(height).ok && (version==1 || w(scan_completed).ok);
     }
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
-        return house::open_settings(r,house::magic("ARFC"),1) &&
+        std::uint32_t magic{},version{};scan_completed=false;
+        return r(magic)(version).ok && magic==house::magic("ARFC") && (version==1 || version==2) &&
             r(archive)(quality)(exposure_variant)(width)(height).ok && !archive.empty() &&
-            quality && height && height<=4096 && width==2*height;
+            quality && height && height<=4096 && width==2*height && (version==1 || (r(scan_completed).ok && scan_completed));
     }
 };
 // Deduplicate against a completed native variant receipt and the retained

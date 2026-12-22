@@ -17,6 +17,7 @@
 #include <tuple>
 #include <utility>
 #include <chrono>
+#include <iterator>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -43,7 +44,7 @@ public:
     bool deserialize(InputArchive& in) override;
     enum class Operation : std::uint64_t {
         Card=1, Put=2, Remove=3, Status=4, ChooseResident=5,
-        Pin=6, Unpin=7, Write=8, WriteRegion=9, Scatter=10
+        Pin=6, Unpin=7, Write=8, WriteRegion=9, Scatter=10, Allocate=11
     };
     enum class Result : std::uint64_t {
         Ok=0, Invalid=1, CardUnknown=2, Quota=3, StateConflict=4,
@@ -64,6 +65,7 @@ public:
     // request[4] global linear indices, each naming a value of request[5]
     // bytes. The payload contains U64[count] indices followed by their packed
     // values; overlapping indices use the last value in FIFO order.
+    // Allocate reserves a U8 state of request[4] bytes without an initial payload.
     //
     // A request may also arrive as one token on the table's Input row, a request packet: a U8[96+n] tensor whose
     // first 96 bytes are the U64[12] request and whose n remaining bytes are its payload (a U8[n] tensor). A machine
@@ -99,6 +101,8 @@ public:
     // The library is one closed board: besides its Input row it takes work packets, request packets and returning
     // batches on its own named order ports (after "settled"), each drained in port order before the stack.
     void configure_order_ports(std::vector<std::string> names);
+    // Optional reply per named order input; unlisted orders keep the original settled port.
+    bool configure_order_replies(std::map<std::size_t,std::string> replies);
     // The installed work rows define which targets accept a program.
     // An unlisted program retains the legacy all-worker contract.
     void configure_program_targets(std::map<std::uint64_t,std::vector<std::uint64_t>> targets);
@@ -107,7 +111,7 @@ public:
     using Settled = std::array<std::uint64_t,4>;
     int32_t settled_pin() const {return 2+static_cast<int32_t>(worker_ports_.size());}
     int32_t row_port_count() const override {
-        return 3+static_cast<int32_t>(worker_ports_.size()+order_ports_.size());
+        return 3+static_cast<int32_t>(worker_ports_.size()+order_ports_.size()+order_replies_.size());
     }
     ToolRowPort row_port(int32_t index) const override {
         if(index==0)return ToolRowPort{ToolPortKind::Argument,0.0f,0.5f,"blank",8};
@@ -119,6 +123,12 @@ public:
             return ToolRowPort{ToolPortKind::Argument,0.0f,
                                (index-settled_pin()+0.f)/(order_ports_.size()+1),
                                order_ports_[index-settled_pin()-1].c_str(),8};
+        const auto first_reply=settled_pin()+1+static_cast<int32_t>(order_ports_.size());
+        if(index>=first_reply && static_cast<std::size_t>(index-first_reply)<order_replies_.size()) {
+            auto reply=order_replies_.begin();
+            std::advance(reply,index-first_reply);
+            return ToolRowPort{ToolPortKind::Return,1.0f,.9f,reply->second.c_str(),sizeof(Settled)};
+        }
         return ToolRowPort{};
     }
     struct CycleCounts {
@@ -299,8 +309,11 @@ private:
     bool eligible_target(std::uint64_t program,std::uint64_t target) const;
     std::uint64_t choose_target_locked(std::uint64_t program,std::uint64_t lanes);
     void fill_and_settle_locked(std::vector<std::uint64_t>& words);
+    void settle_locked(Settled result,int32_t order);
     mutable std::mutex cycle_mutex_;
     std::deque<Settled> settled_;  // waiting for room on the settled pin
+    std::map<std::size_t,std::deque<Settled>> order_settled_;
+    std::unordered_map<std::uint64_t,int32_t> work_reply_order_;
     std::deque<WorkPacket> work_queue_;
     std::unordered_map<std::uint64_t,WorkPacket> outstanding_;  // work id -> the packet as queued
     struct SentWork {std::chrono::steady_clock::time_point when;std::uint64_t target;};
@@ -311,6 +324,7 @@ private:
     std::vector<std::uint64_t> worker_targets_;
     std::vector<std::string> worker_ports_;
     std::vector<std::string> order_ports_;
+    std::map<std::size_t,std::string> order_replies_;
     std::map<std::uint64_t,std::vector<std::uint64_t>> program_targets_;
     std::size_t next_worker_=0;
     std::uint64_t completed_=0,retried_=0,completed_by_cpu_=0,failed_=0;

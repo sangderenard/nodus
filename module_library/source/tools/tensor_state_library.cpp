@@ -7,6 +7,7 @@
 #include "kernel_vulkan_runner.h"
 
 #include <algorithm>
+#include <set>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -92,13 +93,14 @@ void TensorStateLibraryTool::configure(std::uint64_t ram_budget_bytes,
 // then its worker targets and its order port names: the ports a canvas cables, so a loaded library has them again).
 // Version 1 (budgets only) still loads.
 namespace {
-constexpr std::uint32_t kTensorLibrarySettingsMagic=0x314c5354,kTensorLibrarySettingsVersion=3;
+constexpr std::uint32_t kTensorLibrarySettingsMagic=0x314c5354,kTensorLibrarySettingsVersion=4;
 }
 bool TensorStateLibraryTool::serialize(OutputArchive& out) const {
     std::lock_guard<std::mutex> lock(mutex_);
     auto u32=[&](std::uint32_t v){return out.write(&v,sizeof(v));};
     auto u64=[&](std::uint64_t v){return out.write(&v,sizeof(v));};
-    if(!u32(kTensorLibrarySettingsMagic)||!u32(kTensorLibrarySettingsVersion)||
+    const auto version=order_replies_.empty()?3u:kTensorLibrarySettingsVersion;
+    if(!u32(kTensorLibrarySettingsMagic)||!u32(version)||
        !u64(ram_budget_)||!u64(include_gpu_?1:0)||!u64(device_budget_bytes_.size()))return false;
     for(const auto budget:device_budget_bytes_)if(!u64(budget))return false;
     if(!u64(worker_targets_.size()))return false;
@@ -110,6 +112,11 @@ bool TensorStateLibraryTool::serialize(OutputArchive& out) const {
     for(const auto& [program,targets]:program_targets_){
         if(!u64(program)||!u64(targets.size()))return false;
         for(const auto target:targets)if(!u64(target))return false;
+    }
+    if(version>=4) {
+        if(!u64(order_replies_.size()))return false;
+        for(const auto& [order,name]:order_replies_)
+            if(!u64(order) || !u64(name.size()) || !out.write(name.data(),name.size()))return false;
     }
     return true;
 }
@@ -151,13 +158,26 @@ bool TensorStateLibraryTool::deserialize(InputArchive& in) {
             for(auto& target:allowed)if(!u64(target)||!target)return false;
         }
     }
+    std::map<std::size_t,std::string> replies;
+    if(version>=4) {
+        std::uint64_t count=0;
+        if(!u64(count) || count>orders.size())return false;
+        for(std::uint64_t i=0;i<count;++i) {
+            std::uint64_t order=0,size=0;
+            if(!u64(order) || order>=orders.size() || replies.contains(std::size_t(order)) ||
+               !u64(size) || !size || size>256)return false;
+            std::string name(std::size_t(size),'\0');
+            if(!in.read(name.data(),std::size_t(size)))return false;
+            replies.emplace(std::size_t(order),std::move(name));
+        }
+    }
     configure(ram,std::move(budgets),gpu!=0);
     if(version>=2){
         configure_worker_ports(std::move(targets));
         configure_order_ports(std::move(orders));
     }
     configure_program_targets(std::move(programs));
-    return true;
+    return configure_order_replies(std::move(replies));
 }
 
 void TensorStateLibraryTool::initialize(const ToolInitContext& ctx) {
@@ -359,6 +379,19 @@ TensorStateLibraryTool::Result TensorStateLibraryTool::handle(
         return set_gpu_pin_locked(card_id,address,
             static_cast<std::size_t>(request[5]),op==Operation::Pin);
     if(!address)return Result::Invalid;
+    if(op==Operation::Allocate){
+        if(address_card_.count(address))return Result::StateConflict;
+        const auto bytes=request[4];
+        if(!bytes || bytes>std::numeric_limits<std::size_t>::max())return Result::Invalid;
+        if(bytes>found->second.ram_quota-found->second.ram_used)return Result::Quota;
+        TensorStateLibrary::Spec spec;
+        spec.dtype=static_cast<nodus::tensors::TensorDType>(NODUS_DTYPE_U8);
+        spec.shape={bytes};
+        if(!library_->add(address,std::move(spec)))return Result::Quota;
+        found->second.ram_used+=bytes;
+        address_card_[address]=card_id;address_bytes_[address]=bytes;
+        return Result::Ok;
+    }
     if(op==Operation::Put){
         if(address_card_.count(address))return Result::StateConflict;
         NodusTensorDesc desc{};
@@ -499,6 +532,20 @@ void TensorStateLibraryTool::configure_order_ports(std::vector<std::string> name
     order_ports_=std::move(names);
 }
 
+bool TensorStateLibraryTool::configure_order_replies(std::map<std::size_t,std::string> replies) {
+    std::lock_guard<std::mutex> lock(cycle_mutex_);
+    if(replies==order_replies_)return true;
+    if(!work_reply_order_.empty() || std::ranges::any_of(order_settled_,[](const auto& entry){return !entry.second.empty();}))return false;
+    std::set<std::string> names;
+    for(const auto& [order,name]:replies)
+        if(order>=order_ports_.size() || name.empty() || name.size()>256 ||
+           !names.insert(name).second ||
+           std::find(order_ports_.begin(),order_ports_.end(),name)!=order_ports_.end())return false;
+    order_replies_=std::move(replies);
+    order_settled_.clear();
+    work_reply_order_.clear();
+    return true;
+}
 void TensorStateLibraryTool::configure_program_targets(std::map<std::uint64_t,std::vector<std::uint64_t>> targets) {
     program_targets_=std::move(targets);
 }
@@ -555,6 +602,11 @@ std::uint64_t TensorStateLibraryTool::choose_target_locked(std::uint64_t program
     return best;
 }
 
+void TensorStateLibraryTool::settle_locked(Settled result,int32_t order) {
+    if(order>=0 && order_replies_.contains(std::size_t(order)))
+        order_settled_[std::size_t(order)].push_back(result);
+    else settled_.push_back(result);
+}
 // One batch: receipts finish (rule 2: success completes it; failure re-queues it, first), then null slots take work.
 void TensorStateLibraryTool::fill_and_settle_locked(std::vector<std::uint64_t>& words) {
     const std::size_t slots=words.size()/kSlotWords;
@@ -584,9 +636,12 @@ void TensorStateLibraryTool::fill_and_settle_locked(std::vector<std::uint64_t>& 
             else if (receipt[0] == kTerminalWorkFailure) ++failed_;
             else{++retried_;work_queue_.push_front(found->second);}
             nodus::video_profile::mark("library_ack",found->second[3],found->second[0]);
-            if(receipt[0]==0&&completed)settled_.push_back({found->second[0],found->second[1],found->second[3],0});
-            else if(receipt[0]==kTerminalWorkFailure)
-                settled_.push_back({found->second[0],found->second[1],found->second[3],kTerminalWorkFailure});
+            if((receipt[0]==0&&completed) || receipt[0]==kTerminalWorkFailure) {
+                const auto origin=work_reply_order_.find(receipt[4]);
+                settle_locked({found->second[0],found->second[1],found->second[3],receipt[0]==0?0:kTerminalWorkFailure},
+                    origin==work_reply_order_.end()?-1:origin->second);
+                if(origin!=work_reply_order_.end())work_reply_order_.erase(origin);
+            }
             if(said_late_.erase(receipt[4]))
                 std::fprintf(stderr,"[tensor library] late work %llu came back: status %llu\n",
                              static_cast<unsigned long long>(receipt[4]),static_cast<unsigned long long>(receipt[0]));
@@ -669,7 +724,7 @@ bool TensorStateLibraryTool::cycle_step(ToolStackContext& context) {
     int kind=top(id);
     std::lock_guard<std::mutex> lock(cycle_mutex_);
     // The order ports, in port order, before the stack: what arrives on them is taken as from the Input row.
-    std::deque<std::pair<int,std::uint64_t>> ordered;
+    std::deque<std::tuple<int,std::uint64_t,int32_t>> ordered;
     if(context.row_ports&&context.row_ports->consume)
         for(std::size_t i=0;i<order_ports_.size();++i){
             const auto port=static_cast<int32_t>(settled_pin()+1+i);
@@ -679,13 +734,14 @@ bool TensorStateLibraryTool::cycle_step(ToolStackContext& context) {
                    written!=sizeof(handle))break;
                 const int k=kind_of(handle);
                 if(k==3){if(handle)nodus_tensor_destroy(handle);continue;}  // a port carries packets and batches only
-                ordered.emplace_back(k,handle);
+                ordered.emplace_back(k,handle,order_replies_.contains(i)?int32_t(i):-1);
             }
         }
     if(kind==3&&ordered.empty())return false;
-    if(kind==0&&ordered.empty()&&work_queue_.empty()&&batches_.empty()&&outstanding_.empty()&&settled_.empty())
+    if(kind==0&&ordered.empty()&&work_queue_.empty()&&batches_.empty()&&outstanding_.empty()&&settled_.empty() &&
+       std::ranges::all_of(order_settled_,[](const auto& value){return value.second.empty();}))
         return false;
-    auto absorb_locked=[&](int k,std::uint64_t token){
+    auto absorb_locked=[&](int k,std::uint64_t token,int32_t reply){
         if(k==5){
             NodusTensorDesc pd{};
             std::array<std::uint64_t,kRequestWords> request{};
@@ -709,7 +765,7 @@ bool TensorStateLibraryTool::cycle_step(ToolStackContext& context) {
                 }
                 if(payload)nodus_tensor_destroy(payload);
             }
-            settled_.push_back({request[1],request[3],0,static_cast<std::uint64_t>(result)});
+            settle_locked({request[1],request[3],0,static_cast<std::uint64_t>(result)},reply);
             return;
         }
         if(k==1){
@@ -717,8 +773,9 @@ bool TensorStateLibraryTool::cycle_step(ToolStackContext& context) {
             NodusTensorDesc pd{};
             const auto bytes=nodus_tensor_describe(token,&pd)==NODUS_OK?
                 static_cast<std::int64_t>(pd.shape[0]*sizeof(std::uint64_t)):0;
-            if(bytes&&nodus_tensor_read(token,0,packet.data(),bytes)==bytes&&
-               packet[0]&&packet[2]&&packet[3]&&
+            const bool identified=bytes&&nodus_tensor_read(token,0,packet.data(),bytes)==bytes&&
+               packet[0]&&packet[2]&&packet[3];
+            if(identified&&
                (packet[5]==kCpuTarget ? packet[4]==0 : packet[5]<=device_count())&&
                (!packet[5]||eligible_target(packet[6],packet[5]))&&
                (!packet[5]||worker_targets_.empty()||
@@ -726,24 +783,17 @@ bool TensorStateLibraryTool::cycle_step(ToolStackContext& context) {
             {
                 nodus::video_profile::mark("library_order",packet[3],packet[0]);
                 work_queue_.push_back(packet);
-            }
+                if(reply>=0)work_reply_order_[packet[3]]=reply;
+            } else if(identified && reply>=0)
+                settle_locked({packet[0],packet[1],packet[3],kTerminalWorkFailure},reply);
             nodus_tensor_destroy(token);  // the packet is read into the queue; the library keeps nothing else of it
         }else batches_.push_back(token);
     };
     // Ported orders first, then the stack's.
-    auto next=[&](nodus::tensors::AbstractTensorHandle& h)->int{
-        if(!ordered.empty()){
-            const auto [k,token]=ordered.front();
-            ordered.pop_front();
-            h={token};
-            return k;
-        }
-        return 0;
-    };
-    for(nodus::tensors::AbstractTensorHandle h{};;){
-        const int k=next(h);
-        if(!k)break;
-        absorb_locked(k,h.id);
+    while(!ordered.empty()) {
+        const auto [kind,token,reply]=ordered.front();
+        ordered.pop_front();
+        absorb_locked(kind,token,reply);
     }
     if(kind==3)kind=0;  // an ordinary request waits on the stack for execute_stack
     while(kind==1||kind==2||kind==4||kind==5){
@@ -757,7 +807,7 @@ bool TensorStateLibraryTool::cycle_step(ToolStackContext& context) {
         }
         nodus::tensors::AbstractTensorHandle h{};
         if(!raw_stack_pop_abstract_tensor(stack,h))break;
-        absorb_locked(kind,h.id);
+        absorb_locked(kind,h.id,-1);
         kind=top(id);
     }
     // Work waits and no batch is in hand: borrow an empty one from the mint.
@@ -848,7 +898,15 @@ bool TensorStateLibraryTool::cycle_step(ToolStackContext& context) {
         while(!settled_.empty()&&context.row_ports->publish(context.row_ports->host,settled_pin(),
                                                             settled_.front().data(),sizeof(Settled)))
             settled_.pop_front();
-    if(settled_.size()>4096)settled_.erase(settled_.begin(),settled_.end()-4096);  // nobody is listening
+    if(context.row_ports && context.row_ports->publish) {
+        int32_t pin=settled_pin()+1+static_cast<int32_t>(order_ports_.size());
+        for(const auto& [order,name]:order_replies_) {
+            auto& waiting=order_settled_[order];
+            while(!waiting.empty() && context.row_ports->publish(context.row_ports->host,pin,waiting.front().data(),sizeof(Settled)))
+                waiting.pop_front();
+            ++pin;
+        }
+    }    if(settled_.size()>4096)settled_.erase(settled_.begin(),settled_.end()-4096);  // nobody is listening
     context.succeeded=true;
     return true;
 }

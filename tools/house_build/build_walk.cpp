@@ -604,6 +604,7 @@ void lay_walker(HouseBuild& h) {
                     if (!(occupant>>std::quoted(identity))) throw std::runtime_error("Invalid playback identity");
                     playback.reserved.push_back(std::move(identity));
                 }
+                playback.refinement_observation=placed(h,recorder+"/Refinement")>=0;
                 playback.navigation=nav;
                 playback.navigation.solids.clear(); // room resolution only, no routing search
                 playback.navigation.object_faces.clear();
@@ -614,6 +615,10 @@ void lay_walker(HouseBuild& h) {
                 h.table_class(canvas,presented,std::string("nodus.table-class.v1\nclass PlaybackPresented\n")+kPowerBoardFields);
                 h.power_board(canvas,presented,always_on(),{});
                 const int presented_row=h.row(canvas,presented,"playback_presented",saved(playback));
+                if(playback.refinement_observation)
+                    h.cable("@"+playback_board+".playback_presented:accepted node observation > @"+recorder+
+                            "/Refinement.archive_refinement_candidates:accepted node observation",
+                            "bytes 16 slots 4 keep 4 empty skip");
                 if (!h.has("map_data_dish")) {
                     boundary_in(canvas,"playback_presented",presented,port(presented_row,0),fifo(sizeof(studio::machines::PlaybackPresented),64));
                     boundary_in(canvas,"playback_events",presented,port(presented_row,4),fifo(sizeof(studio::machines::PlaybackEvent),64));

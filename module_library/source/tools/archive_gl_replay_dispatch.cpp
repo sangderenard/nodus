@@ -1,5 +1,6 @@
 #include "house/archive_gl_replay_dispatch.h"
 #include "tensor_state_library_tool.h"
+#include "tool_registry.h"
 
 namespace studio::machines {
 namespace {
@@ -14,10 +15,11 @@ public:
     const char* id_cstr() const noexcept override{return "archive_gl_replay_dispatch";}
     const char* name_cstr() const noexcept override{return "Archive GL replay work";}
     void initialize(const ToolInitContext&) override{}
-    void shutdown() override{}
+    void shutdown() override{if(bound_){bound_->shutdown();bound_.reset();}}
     void tick(double,HostAPI&) override{}
     void render(RenderContext&) override{}
     bool serialize(OutputArchive& out) const override {
+        if(bound_)return bound_->serialize(out);
         auto settings=settings_;
         settings.first_generation=next_generation_;
         return settings.serialize(out);
@@ -27,19 +29,33 @@ public:
         next_generation_=settings_.first_generation;
         return true;
     }
-    int32_t row_port_count() const override{return take_?5:4;}
+    int32_t row_port_count() const override{return take_||!settings_.bound_id.empty()?5:4;}
     ToolRowPort row_port(int32_t pin) const override {
         switch(pin) {
         case 0:return {ToolPortKind::Argument,0.f,.3f,"accepted replay event",sizeof(std::uint64_t)};
         case 1:return {ToolPortKind::Return,1.f,.3f,"library work and inputs",sizeof(std::uint64_t)};
         case 2:return {ToolPortKind::Argument,0.f,.7f,"library settled",sizeof(Library::Settled)};
         case 3:return {ToolPortKind::Return,1.f,.7f,"assigned replay source",sizeof(ArchiveReplayTerminal)};
-        case 4:if(take_)return {ToolPortKind::Return,1.f,.9f,"archive panorama variant",sizeof(PanoramaVariantFrame)};return {};
+        case 4:if(take_||!settings_.bound_id.empty())return {ToolPortKind::Return,1.f,.9f,"archive panorama variant",sizeof(PanoramaVariantFrame)};return {};
         default:return {};
         }
     }
     void execute_stack(ToolStackContext& context) override {
         context.succeeded=true;
+        if(!take_ && !settings_.bound_id.empty()) {
+            if(!bound_) {
+                auto row=tool_registry_global().create(settings_.bound_id);
+                if(!row){context.succeeded=false;return;}
+                MemoryOutputArchive saved;
+                if(!settings_.serialize(saved)){context.succeeded=false;return;}
+                MemoryInputArchive in(saved.bytes);
+                if(!row->deserialize(in)){context.succeeded=false;return;}
+                row->initialize({});
+                bound_=std::move(row);
+            }
+            bound_->execute_stack(context);
+            return;
+        }
         if(!context.row_ports)return;
         const auto& p=*context.row_ports;
         if(result_) {
@@ -73,7 +89,7 @@ public:
         }
         if(!p.can_publish(p.host,1,1))return;
         if(stage_==Stage::idle) {
-            if(!p.connected || !p.connected(p.host,1) || !p.connected(p.host,2) || !p.connected(p.host,3) ||
+            if(!p.connected || !p.connected(p.host,1) || !p.connected(p.host,3) ||
                !p.can_publish(p.host,3,1) || (take_ && (!p.connected(p.host,4) || !p.can_publish(p.host,4,1))))return;
             std::uint64_t token{};
             std::size_t bytes{};
@@ -164,6 +180,7 @@ private:
     }
     ArchiveGlReplayDispatchSettings settings_;
     ArchiveVariantTake take_;
+    ToolRegistry::Factory::result_type bound_;
     std::optional<PanoramaVariantFrame> frame_;
     Stage stage_{Stage::idle};
     std::uint64_t request_{},next_generation_{},inflight_generation_{},failure_{};

@@ -201,7 +201,8 @@ inline std::optional<GeometryPose> geometry_archive_pose(const std::filesystem::
 // allocations. Resolve just the headers, walking the producer sequence
 // forward from the keyframe and taking each range's latest revision/count.
 inline std::optional<std::map<std::uint32_t,GeometrySliceHeader>> geometry_archive_mesh_headers(
-    const std::filesystem::path& directory,RecordedGeometryReference reference) {
+    const std::filesystem::path& directory,RecordedGeometryReference reference,
+    std::map<std::uint32_t,std::uint32_t>* changed_extents=nullptr) {
     const auto selected=geometry_archive_index(directory,reference);
     if(!selected)return {};
     std::map<std::uint32_t,GeometrySliceHeader> result;
@@ -229,6 +230,10 @@ inline std::optional<std::map<std::uint32_t,GeometrySliceHeader>> geometry_archi
                mesh.first>header.vertex_count || mesh.vertices>header.vertex_count-mesh.first)return {};
             offset+=sizeof(mesh);
             result[mesh.first]=mesh;
+            if(changed_extents) {
+                auto& extent=(*changed_extents)[mesh.first];
+                extent=std::max(extent,mesh.vertices);
+            }
             if(!skip(std::uint64_t(mesh.vertices)*6*sizeof(float)))return {};
         }
         if(sequence==reference.sequence)return result;
