@@ -325,7 +325,8 @@ std::vector<std::size_t> occluded_instances(std::span<const double> bounds, std:
 // machine and pin: the geometry index, the walker's pose output, the Player Camera, the Geometry Filter.
 const char* board_pin_name(int kind, int32_t pin) {
     switch (kind) {
-    case 0: return pin == 0 ? "bounds" : pin == 1 ? "backup" : nullptr;
+    case 0: return pin == 0 ? "bounds" : pin == 1 ? "backup" :
+                   pin == 3 ? "projectile backup" : nullptr;
     case 1: return pin == 0 ? "view_pose" : pin == 1 ? "geometry_override" : pin == 2 ? "camera_pose" : nullptr;
     case 2: switch (pin) {
         case 0: return "view";
@@ -460,8 +461,9 @@ class Desk final : public Board {
 public:
     // Settings: the geometry index (instances x 5 values, then the solid-face boxes), the mesh layout (empty, or
     // instances x 18 values and the layout tag) and the instance count.
-    Desk() : Board(0,3) {}
+    Desk() : Board(0,4) {}
 private:
+    int32_t fault_pin() const override { return 2; }
     house::Writer& save(house::Writer& w) const override {
         return RackDeskSettings{instances_,bounds_,layout_}.write(w);
     }
@@ -474,7 +476,7 @@ private:
         instances_ = std::size_t(instances);
         bounds_ = std::move(bounds);
         layout_ = std::move(layout);
-        desk_sent_ = backup_sent_ = layout_sent_ = false;
+        desk_sent_ = backup_sent_ = layout_sent_ = projectile_backup_sent_ = false;
         return true;
     }
     bool is_input(int32_t) const override { return false; }
@@ -482,11 +484,13 @@ private:
         if (bounds_.empty()) return;
         if (!desk_sent_) desk_sent_ = publish(p,0,bounds_);
         if (!backup_sent_) backup_sent_ = publish(p,1,std::span(bounds_).first(instances_*5));
+        if (!projectile_backup_sent_ && p.can_publish(p.host,3,1))
+            projectile_backup_sent_=publish(p,3,std::span(bounds_).first(instances_*5));
         if (desk_sent_ && !layout_.empty() && !layout_sent_ && publish(p,0,layout_)) layout_sent_ = true;
     }
     std::vector<double> bounds_, layout_;
     std::size_t instances_{};
-    bool desk_sent_{}, backup_sent_{}, layout_sent_{};
+    bool desk_sent_{}, backup_sent_{}, layout_sent_{}, projectile_backup_sent_{};
 };
 
 class PoseOutput final : public Board {

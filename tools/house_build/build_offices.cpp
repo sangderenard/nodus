@@ -422,6 +422,11 @@ void lay_blueprint(HouseBuild& h) {
         const auto filter_tool = h.tool_id("rack_filter");
         if (filter_tool.empty()) throw std::runtime_error("The row rack_filter did not build");
         find_tool_rows(h.top, filter_tool, filters);
+        if(h.has("map_projectile_ray_product")) {
+            const auto projectile_tool=h.tool_id("projectile_geometry");
+            if(projectile_tool.empty())throw std::runtime_error("The posed projectile geometry row did not build");
+            find_tool_rows(h.top,projectile_tool,filters);
+        }
         const auto ports = static_cast<std::uint32_t>(1 + filters.size());
         const auto fan_name = board + " mesh fan";
         const int fan = h.table(desk.canvas, fan_name);
@@ -1327,6 +1332,14 @@ void lay_data_dish(HouseBuild& h) {
         network.push_back({label,config.port,bytes,slots,outgoing});
     };
     const auto dish="@"+name+".data_dish:";
+    if(h.has("map_projectile_clock_settings")) {
+        std::vector<FoundRow> clocks;
+        find_tool_rows(h.top,h.tool_id("projectile_clock"),clocks);
+        if(clocks.size()!=1)throw std::runtime_error("Ballistic clock needs its archived geometry source");
+        h.cable(dish+"source geometry reference > @"+
+                h.identity(clocks[0].graph,clocks[0].table)+".*:source geometry reference",
+                "bytes "+std::to_string(sizeof(RecordedGeometryReference))+" slots 1 keep 1 empty skip");
+    }
     if(h.has("map_occupancy")) {
         lane("map_order",sizeof(MapOrder),256,false,dish+"0");
         head_codec(h,canvas,"Map state packet",false,false);

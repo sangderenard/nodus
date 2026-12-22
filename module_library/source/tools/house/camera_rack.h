@@ -180,7 +180,8 @@ struct RackFilterSettings {
     }
 };
 // The row "rack_desk", made with no arguments. Settings: the geometry index, the mesh layout and the instance count.
-// Desk pins: 0 bounds out, 1 backup out, 2 fault out (u8 text).
+// Desk pins: 0 bounds out, 1 backup out, 2 fault out (u8 text),
+// 3 projectile backup out (the same authored bounds, with independent tensor custody).
 ITool* make_rack_desk();
 // The row "rack_pose", made with no arguments. Settings: the instance count.
 // Pose output pins: 0 pose out, 1 override in, 2 camera pose in, 3 walker override out, 4 walk revision out

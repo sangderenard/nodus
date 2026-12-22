@@ -43,6 +43,7 @@
 #include "house/video_switch.h"
 #include "house/still_spool.h"
 #include "house/material_library.h"
+#include "house/projectile_geometry.h"
 #include "stack_fan_settings.h"
 #include "tensor_mint_settings.h"
 
@@ -2277,6 +2278,138 @@ void lay_projectile_boards(HouseBuild& h) {
         spec.work.push_back(flow(h,"flow_end"));
         spec.work.push_back(Row{"projectile_"+kind+"_out",adapter});
         board(h,h.place_parent(placement),placement,with_power(read_text(h.packaged(class_file))),spec);
+    }
+    auto rays=h.lines_of("map_projectile_ray_product");
+    if(!rays.empty()) {
+        using namespace studio::machines;
+        auto triggers=h.lines_of("map_projectile_trigger_board");
+        auto flights=h.lines_of("map_projectile_flight_settings");
+        if(rays.size()!=1||triggers.size()!=1||flights.size()!=1||
+           h.render_package_identity.size()!=64)
+            throw std::runtime_error("Projectile posed geometry needs one actual archived package and flight board");
+        auto& ray=rays.front();
+        const auto receipt=h.packaged(q(ray));
+        ProjectileGeometrySettings settings;
+        ray>>settings.tile_width>>settings.t_min;
+        if(!ray||!settings.tile_width)
+            throw std::runtime_error("Invalid projectile ray-row receipt");
+        settings.geometry_log=(h.home/"geometry-log").generic_string();
+        std::copy(h.render_package_identity.begin(),h.render_package_identity.end(),settings.package.begin());
+        std::map<std::string,std::uint64_t> parts;
+        std::map<std::uint32_t,std::uint64_t> part_by_instance;
+        for(auto& row:h.lines_of("map_projectile_part")) {
+            std::uint32_t instance{};
+            row>>instance;
+            const auto identity=q(row),material=q(row);
+            (void)material; // The existing Material Library supplies the instance's certificate.
+            if(!row||identity.empty())throw std::runtime_error("Projectile placement has no authored part");
+            const auto id=parts.try_emplace(identity,parts.size()+1).first->second;
+            if(!part_by_instance.emplace(instance,id).second)
+                throw std::runtime_error("Duplicate projectile placement identity");
+        }
+        for(const auto& [key,text]:h.ordered) {
+            if(key=="instance") {
+                std::istringstream row(text);
+                ProjectilePlacement placement;
+                placement.instance=static_cast<std::uint32_t>(settings.placements.size());
+                if(const auto part=part_by_instance.find(placement.instance);part!=part_by_instance.end())
+                    placement.part=part->second;
+                int material{},opaque{};
+                std::array<float,3> center{};
+                row>>placement.first>>placement.vertices>>material>>placement.pose>>opaque;
+                for(auto& value:center)row>>value;
+                for(std::size_t axis=0;axis<3;++axis)row>>placement.transform[12+axis];
+                for(std::size_t column=0;column<3;++column)
+                    for(std::size_t axis=0;axis<3;++axis)row>>placement.transform[4*column+axis];
+                placement.transform[15]=1.f;
+                if(!row)throw std::runtime_error("Cannot read actual projectile placement frame");
+                settings.placements.push_back(placement);
+            } else if(key=="mesh_detail"&&!settings.placements.empty()) {
+                auto& placement=settings.placements.back();
+                std::istringstream row(text);
+                if(!(row>>placement.detail_first>>placement.detail_vertices))
+                    throw std::runtime_error("Cannot read actual projectile detail geometry");
+            }
+        }
+        if(settings.placements.empty()||(!part_by_instance.empty()&&
+           part_by_instance.rbegin()->first>=settings.placements.size()))
+            throw std::runtime_error("Projectile part identity does not name an actual placement");
+        char tool[512]{},source[4096]{};
+        GP_TuringProductAdoptionReport adoption{};
+        if(!gp_turing_product_loaded_tool(receipt.string().c_str(),tool,sizeof(tool))&&
+           !gp_turing_product_adopt_and_load(receipt.string().c_str(),NODUS_REPO_ROOT,
+               h.built(receipt.parent_path()).string().c_str(),&adoption,tool,sizeof(tool),source,sizeof(source)))
+            throw std::runtime_error("Cannot adopt actual Turing projectile ray row");
+        h.tool_ids[tool]=tool;
+        auto& trigger=triggers.front();
+        const auto placement=q(trigger);
+        auto* parent=h.place_parent(placement);
+        const auto geometry_name=placement+" posed geometry";
+        Layout geometry;
+        geometry.work.push_back(row_of("projectile_geometry",settings));
+        int geometry_row{};
+        const int geometry_table=board(h,parent,geometry_name,cls("ProjectileGeometry"),geometry,&geometry_row);
+        Layout chip;
+        chip.inputs=6;
+        chip.outputs=2;
+        chip.work.push_back({tool,{}});
+        const int chip_table=board(h,parent,placement+" ray chip",cls("ProjectileRayColumns"),chip);
+        if(!nodus_headless_set_module_empty_input(parent,chip_table,1))
+            throw std::runtime_error("Cannot set the projectile ray chip to wait for a whole tile");
+        for(int k=0;k<6;++k) {
+            edge(parent,geometry_table,pin(geometry_row,3+k),chip_table,k,tensor_fifo(2));
+            if(!nodus_headless_set_port_empty(parent,chip_table,k,nodus::kPortEmptyWait))
+                throw std::runtime_error("Cannot set a projectile ray input to wait");
+        }
+        for(int k=0;k<2;++k)
+            edge(parent,chip_table,chip.inputs+k,geometry_table,pin(geometry_row,9+k),tensor_fifo(2));
+        std::vector<FoundRow> desks;
+        find_tool_rows(h.top,h.tool_id("rack_desk"),desks);
+        if(desks.size()!=1)throw std::runtime_error("Projectile geometry needs the actual Blueprint backup");
+        h.cable("@"+h.identity(desks[0].graph,desks[0].table)+".*:projectile backup > @"+
+                geometry_name+".*:geometry backup","bytes 8 slots 2 type abstract-tensor dtype 16");
+        // The static mesh fan is laid later by the Blueprint office.
+        Layout flight;
+        auto& flight_file=flights.front();
+        flight.work.push_back(Row{"projectile_flight",bytes(q(flight_file))});
+        int flight_row{};
+        const int flight_table=board(h,parent,placement+" flight",cls("ProjectileFlight"),flight,&flight_row);
+        auto clocks=h.lines_of("map_projectile_clock_settings");
+        if(clocks.size()!=1)throw std::runtime_error("Projectile flight needs one native ballistic clock");
+        Layout clock;
+        clock.work.push_back(Row{"projectile_clock",bytes(q(clocks.front()))});
+        int clock_row{};
+        const int clock_table=board(h,parent,placement+" clock",cls("ProjectileClock"),clock,&clock_row);
+        if(!nodus_headless_set_module_empty_input(parent,clock_table,1) ||
+           !nodus_headless_set_port_empty(parent,clock_table,pin(clock_row,0),nodus::kPortEmptySkip) ||
+           !nodus_headless_set_port_empty(parent,clock_table,pin(clock_row,1),nodus::kPortEmptySkip))
+            throw std::runtime_error("Cannot clock ballistic time between flight receipts");
+        edge(parent,flight_table,pin(flight_row,10),clock_table,pin(clock_row,0),
+             bytes_fifo(sizeof(ProjectileFlightProgress),8));
+        edge(parent,clock_table,pin(clock_row,2),flight_table,pin(flight_row,1),
+             bytes_fifo(sizeof(ProjectileFlightTick),8));
+        edge(parent,flight_table,pin(flight_row,4),geometry_table,pin(geometry_row,0),
+             bytes_fifo(sizeof(ProjectileGeometryQuery),8));
+        edge(parent,geometry_table,pin(geometry_row,11),flight_table,pin(flight_row,5),
+             bytes_fifo(sizeof(ProjectileGeometryResult),8));
+        std::vector<FoundRow> material_queries;
+        find_tool_rows(h.top,h.tool_id("matlib_query"),material_queries);
+        if(material_queries.size()!=1)
+            throw std::runtime_error("Projectile flight needs the actual Material Library query row");
+        const auto material_place=h.identity(material_queries[0].graph,material_queries[0].table);
+        h.cable("@"+placement+" flight.*:material query > @"+material_place+".*:query order",
+                "bytes "+std::to_string(sizeof(MaterialQuery))+" slots 8");
+        h.cable("@"+material_place+".*:query answer > @"+placement+" flight.*:material answer",
+                "bytes "+std::to_string(sizeof(MaterialAnswer))+" slots 8");
+        for(auto& law:h.lines_of("map_projectile_law_board")) {
+            const auto law_placement=q(law),kind=q(law);
+            if(kind=="trajectory") {
+                h.cable("@"+placement+" flight.*:trajectory advance > @"+law_placement+".*:advance",
+                        "bytes "+std::to_string(sizeof(FlightAdvance))+" slots 8");
+                h.cable("@"+law_placement+".*:segment > @"+placement+" flight.*:trajectory segment",
+                        "bytes "+std::to_string(sizeof(FlightSegment))+" slots 8");
+            }
+        }
     }
     // These are physical computation cards, not a flight integrator. Keep
     // the trigger's game admission cable absent until its native flight and
