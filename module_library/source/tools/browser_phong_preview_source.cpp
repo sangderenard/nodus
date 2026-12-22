@@ -1,6 +1,8 @@
 #include "house/archive_job_binding.h"
 #include "house/browser_phong_preview_settings.h"
 #include "house/playback_signals.h"
+#include "house/house_map.h"
+#include "house/data_dish.h"
 #include "tool_registry.h"
 
 namespace studio::machines {
@@ -16,13 +18,19 @@ public:
     void render(RenderContext&) override{}
     bool serialize(OutputArchive& out) const override{return settings_.serialize(out);}
     bool deserialize(InputArchive& in) override{return !row_&&settings_.deserialize(in);}
-    int32_t row_port_count() const override{return 5;}
+    int32_t row_port_count() const override{return settings_.browser_live?9:5;}
     ToolRowPort row_port(int32_t pin) const override {
-        if(pin==0)return {ToolPortKind::Argument,0.f,.2f,"qualified browser",sizeof(BrowserPreviewJoin)};
+        if(pin==0)return {ToolPortKind::Argument,0.f,.2f,"qualified browser",settings_.browser_live?sizeof(BrowserLiveJoin):sizeof(BrowserPreviewJoin)};
         if(pin==1)return {ToolPortKind::Return,1.f,.2f,"preview library order",8};
         if(pin==2)return {ToolPortKind::Argument,0.f,.8f,"preview settled",32};
         if(pin==3)return {ToolPortKind::Return,1.f,.8f,"browser preview frame",8};
         if(pin==4)return {ToolPortKind::Argument,0.f,.95f,"accepted browser view",sizeof(PlaybackPresented)};
+        if(settings_.browser_live) {
+            if(pin==5)return {ToolPortKind::Return,1.f,.96f,"live mode event",sizeof(PlaybackEvent)};
+            if(pin==6)return {ToolPortKind::Argument,0.f,.97f,"keyed actor camera",sizeof(MapActorMovement)};
+            if(pin==7)return {ToolPortKind::Argument,0.f,.98f,"live geometry reference",sizeof(RecordedGeometryReference)};
+            if(pin==8)return {ToolPortKind::Argument,0.f,.99f,"live actor leave",sizeof(BrowserPreviewJoin)};
+        }
         return {};
     }
     void execute_stack(ToolStackContext& context) override {

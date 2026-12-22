@@ -1417,7 +1417,9 @@ void lay_data_dish(HouseBuild& h) {
         const auto worker=rack+"/Browser preview worker",source=rack+"/Browser preview source";
         NodusHeadlessGraph* held=nullptr;
         if(nodus_headless_find_place(h.top,("@"+worker).c_str(),&held)<0)continue;
-        lane("browser_preview_join",sizeof(BrowserPreviewJoin),4,false,"@"+worker+".browser_phong_preview_host:browser join");
+        const bool live=h.has("map_occupancy")&&h.has("map_avatar_pose")&&h.has("map_walk_board")&&h.has("map_joystick_reader")&&h.pather_installed();
+        if(live)h.cable(dish+"browser geometry reference > @"+source+".browser_phong_preview_source:live geometry reference","bytes 16 slots 1 keep 1 empty skip");
+        lane("browser_preview_join",live?sizeof(BrowserLiveJoin):sizeof(BrowserPreviewJoin),4,false,"@"+worker+".browser_phong_preview_host:browser join");
         lane("browser_preview_grant",sizeof(BrowserPreviewGrant),4,true,"@"+worker+".browser_phong_preview_host:browser grant");
         head_codec(h,canvas,"Browser preview packet",false,true);
         h.cable("@"+source+".browser_phong_preview_source:browser preview frame > @Browser preview packet.frame_tensor_packet:tensor in",

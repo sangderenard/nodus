@@ -140,9 +140,10 @@ struct WalkCollideSettings {
     bool separate_bake{};
     std::vector<ActorSeat> actors;
     std::int64_t local_room{-1};
+    bool keyed_live_actors{};
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        if (!house::open_settings(w, house::magic("WALK"), 6)) return false;
+        if (!house::open_settings(w, house::magic("WALK"), keyed_live_actors?7:6)) return false;
         walk_collide_detail::write_world(w, world);
         w(resident)(controller)(player)(avatar_pose)(eye)(target)(authored_eye)(driven);
         w(std::uint64_t(places.size()));
@@ -152,13 +153,13 @@ struct WalkCollideSettings {
         w(lift)(ladder)(separate_bake);
         w(std::uint64_t(actors.size()));
         for(const auto& actor:actors)w(actor.identity)(actor.eye)(actor.room);
-        w(local_room);
+        w(local_room);if(keyed_live_actors)w(keyed_live_actors);
         return w.ok;
     }
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
         std::uint32_t magic{},version{};
-        if (!r(magic)(version).ok || magic!=house::magic("WALK") || version<2 || version>6) return false;
+        if (!r(magic)(version).ok || magic!=house::magic("WALK") || version<2 || version>7) return false;
         WalkCollideSettings read;
         walk_collide_detail::read_world(r, read.world);
         r(read.resident)(read.controller)(read.player)(read.avatar_pose)(read.eye)(read.target)(read.authored_eye)(read.driven);
@@ -186,6 +187,7 @@ struct WalkCollideSettings {
         }
         if (version>=6 && (!r(read.local_room).ok || read.local_room < -1 ||
             (read.local_room >= 0 && std::size_t(read.local_room) >= read.places.size()))) return false;
+        if(version>=7 && (!r(read.keyed_live_actors).ok || !read.keyed_live_actors))return false;
         if (read.lift.enabled()) for (int pose:{read.lift.car,read.lift.gate,read.lift.west,read.lift.east})
             if (pose<1 || size_t(pose)>=read.world.poses.size()) return false;
         if (!r.ok) return false;
@@ -202,6 +204,8 @@ struct AiMotion {
     int64_t resident;
 };
 using signals::PlayerControl;
+using machines::KeyedActorSeat;using machines::KeyedActorControl;using machines::WalkActorIdentity;
+using machines::MapOrder;using machines::MapActorMovement;using machines::LiveUseIntent;
 using signals::merge_control;
 using signals::player_sprint, signals::player_jump, signals::player_crouch, signals::player_bend;
 using nodus::gpu::kFabricBatch;
@@ -252,7 +256,7 @@ public:
     int32_t bake_pin() const { return pickup_pin()+9; }
     int32_t actor_pin() const { return bake_pin()+(settings_.separate_bake?4:0); }
     int32_t actor_moves_pin() const { return actor_pin()+2*int32_t(settings_.actors.size()); }
-    int32_t aim_pin() const { return actor_moves_pin()+(!settings_.actors.empty()); }
+    int32_t aim_pin() const { return actor_moves_pin()+(!settings_.actors.empty()||settings_.keyed_live_actors); }
     int32_t local_move_pin() const { return aim_pin()+1; }
     int32_t actor_use_pin() const {return local_move_pin()+1;}
     int32_t live_fire_pin() const {return actor_use_pin()+3;}
@@ -261,7 +265,7 @@ public:
     int32_t resident_navigation_pin() const {return actor_live_use_pin()+1;}
     static int32_t configured_port_count(const WalkCollideSettings& settings) {
         return first_drive+18+2*int32_t(settings.driven.size())+(settings.separate_bake?4:0)+
-            3*int32_t(settings.actors.size())+(!settings.actors.empty());
+            3*int32_t(settings.actors.size())+(!settings.actors.empty()||settings.keyed_live_actors);
     }
     int32_t row_port_count() const override { return resident_navigation_pin()+2; }
     ToolRowPort row_port(int32_t pin) const override {
@@ -276,8 +280,8 @@ public:
         if(pin==actor_use_pin()+2)return {ToolPortKind::Argument,0.f,.99f,"actor unclaimed use",sizeof(studio::machines::ActorUseRay)};
         if(pin==local_move_pin())return {ToolPortKind::Return,1.f,.99f,"local move",sizeof(studio::machines::MapOrder)};
         if(pin==aim_pin())return {ToolPortKind::Return,1.f,.99f,"control aim",sizeof(studio::machines::InventoryPickupRay)};
-        if(!settings_.actors.empty() && pin>=actor_pin()) {
-            if(pin==actor_moves_pin())return {ToolPortKind::Return,1.f,.99f,"actor moves",sizeof(studio::machines::MapOrder)};
+        if((!settings_.actors.empty()||settings_.keyed_live_actors) && pin>=actor_pin()) {
+            if(pin==actor_moves_pin())return {ToolPortKind::Return,1.f,.99f,"actor moves",settings_.keyed_live_actors?sizeof(studio::machines::MapActorMovement):sizeof(studio::machines::MapOrder)};
             const auto index=pin-actor_pin();
             const bool receipt=index%2;
             return {receipt?ToolPortKind::Return:ToolPortKind::Argument,receipt?1.f:0.f,.99f,
@@ -359,7 +363,7 @@ public:
         bool blocked=false;
         if (const auto* ports = context.row_ports) {
             std::size_t used{};
-            for (Edit edit{}; !(blocked=world->vertical_pending()) && ports->consume(ports->host,edit_pin,&edit,sizeof(edit),&used);)
+            for (Edit edit{}; !keyed_pending_ && !(blocked=world->vertical_pending()) && ports->consume(ports->host,edit_pin,&edit,sizeof(edit),&used);)
                 if (used==sizeof(edit)) apply(*world,edit);
             // The Avatar Projector's pose for the Resident's body.
             for (Edit edit{}; !(blocked=world->vertical_pending()) && ports->consume(ports->host,avatar_pin,&edit,sizeof(edit),&used);)
@@ -368,6 +372,7 @@ public:
                     apply(*world,edit);
                 }
         }
+        if(context.row_ports && settings_.keyed_live_actors)service_keyed_actor(*world,*context.row_ports,context.dt,first_pass);
         if (context.row_ports && !actor_states_.empty()) service_actors(*world,*context.row_ports);
         if (resident_ && context.row_ports && !(blocked=blocked||world->vertical_pending())) {
             const auto& ports = *context.row_ports;
@@ -943,6 +948,29 @@ private:
             if(edit.index==-1)local_admission_blocked_=v[0]!=0.;
             else if(edit.index>=0&&std::size_t(edit.index)<actor_states_.size())actor_states_[edit.index].blocked=v[0]!=0.;
             break;
+        case Edit::keyed_seat: {
+            if(!settings_.keyed_live_actors)break;
+            const auto seat=keyed_edit_value<KeyedActorSeat>(edit);
+            const auto identity=std::string(seat.identity.data(),std::ranges::find(seat.identity,'\0')-seat.identity.begin());
+            if(identity.empty()||seat.room<0||std::size_t(seat.room)>=settings_.places.size()||keyed_actors_.contains(identity))break;
+            WalkActor actor{};actor.position=seat.eye;actor.yaw=std::atan2(seat.direction[2],seat.direction[0]);actor.pitch=std::asin(std::clamp(seat.direction[1],-1.,1.));
+            actor.contacts.assign(world.colliders.size(),Collider::none);
+            keyed_actors_.emplace(identity,ActorState{std::move(actor),seat.room});
+            keyed_pending_=KeyedPending{identity,{},true};break;
+        }
+        case Edit::keyed_control: {
+            if(!settings_.keyed_live_actors)break;
+            const auto control=keyed_edit_value<KeyedActorControl>(edit);
+            const auto identity=std::string(control.identity.data(),std::ranges::find(control.identity,'\0')-control.identity.begin());
+            if(keyed_actors_.contains(identity))keyed_pending_=KeyedPending{identity,control.control,false};
+            break;
+        }
+        case Edit::keyed_leave: {
+            if(!settings_.keyed_live_actors)break;
+            const auto key=keyed_edit_value<WalkActorIdentity>(edit);
+            const auto identity=std::string(key.data(),std::ranges::find(key,'\0')-key.begin());
+            if(keyed_actors_.contains(identity))keyed_pending_=KeyedPending{identity,{},true,true};break;
+        }
         case Edit::player_gate:
             frozen_=v[0]!=0.;
             swapped_=v[1]!=0.;
@@ -1141,6 +1169,7 @@ private:
         start(*world_, settings_);
         bake_actor_=static_cast<const WalkActor&>(*world_);
         bake_receipt_.reset();
+        keyed_actors_.clear();keyed_pending_.reset();
         actor_ports_.clear();actor_observation_names_.clear();actor_states_.clear();actor_pending_.reset();actor_cursor_=0;
         for(const auto& seat:settings_.actors) {
             actor_ports_.push_back(seat.identity+" order");actor_ports_.push_back(seat.identity+" receipt");
@@ -1256,6 +1285,41 @@ private:
             state.actor.height(),world.sensitivity,world.move_speed};
         return ports.can_publish(ports.host,pin,1)&&ports.publish(ports.host,pin,&observation,sizeof(observation));
     }
+    bool publish_actor_move(WalkWorld& world,const ToolRowPortAccess& ports,const MapOrder& move,const WalkActor& actor,std::uint64_t keyed=0) {
+        if(!ports.can_publish(ports.host,actor_moves_pin(),1))return false;
+        if(!settings_.keyed_live_actors)return ports.publish(ports.host,actor_moves_pin(),&move,sizeof(move));
+        const MapActorMovement movement{move,world.eye(actor),world.heading(actor),UINT64_MAX,keyed};
+        return ports.publish(ports.host,actor_moves_pin(),&movement,sizeof(movement));
+    }
+    void service_keyed_actor(WalkWorld& world,const ToolRowPortAccess& ports,double dt,bool first_pass) {
+        if(!keyed_pending_ || world.vertical_pending())return;
+        auto& work=*keyed_pending_;auto& state=keyed_actors_.at(work.identity);auto& actor=state.actor;
+        if(!work.applied) {
+            if(!first_pass)return;
+            const auto& control=work.control;const auto flags=std::int64_t(control[6]);
+            if((flags&signals::player_fire)&&!ports.can_publish(ports.host,live_fire_pin(),1))return;
+            if((flags&signals::player_pickup)&&!ports.can_publish(ports.host,actor_live_use_pin(),1))return;
+            const auto sensitivity=world.sensitivity>0.?world.sensitivity:1.;
+            const WalkCommand look{WalkOperation::look,{control[2]+control[4]/sensitivity,control[3]+control[5]/sensitivity}};
+            if(look.parameters[0]||look.parameters[1])world.apply(actor,look);
+            if(flags&signals::player_fire)queue_fire(world,actor,work.identity,ports);
+            if(flags&signals::player_pickup) {
+                LiveUseIntent use{};std::ranges::copy(work.identity,use.identity.begin());
+                use.eye=world.eye(actor);use.direction=world.heading(actor);
+                if(!ports.publish(ports.host,actor_live_use_pin(),&use,sizeof(use)))throw std::runtime_error("Cannot publish admitted keyed actor use");
+            }
+            if(dt>0.)world.apply(actor,WalkCommand{WalkOperation::walk,{std::clamp(dt,1e-4,.1),control[0],control[1],double(flags&~(signals::player_pickup|signals::player_fire))}});
+            work.applied=true;
+            if(world.vertical_pending())return;
+        }
+        if(const auto room=crossing(state.room,actor.position,actor.height()))state.room=*room;
+        MapOrder move{MapOrder::occupant,0,state.room,0,++actor_move_tag_};
+        move.feet=actor.position-Vec{0.,actor.height(),0.};std::ranges::copy(work.identity,move.identity.begin());
+        if(publish_actor_move(world,ports,move,actor,work.departing?2:1)) {
+            if(work.departing)keyed_actors_.erase(work.identity);
+            keyed_pending_.reset();
+        }
+    }
     void service_actors(WalkWorld& world,const ToolRowPortAccess& ports) {
         if(world.vertical_pending())return;
         if(actor_pending_) {
@@ -1267,7 +1331,7 @@ private:
                 studio::machines::MapOrder move{studio::machines::MapOrder::occupant,0,state.room,0,++actor_move_tag_};
                 move.feet=feet;
                 std::ranges::copy(settings_.actors[pending.index].identity,move.identity.begin());
-                if(!ports.can_publish(ports.host,actor_moves_pin(),1)||!ports.publish(ports.host,actor_moves_pin(),&move,sizeof(move)))return;
+                if(!publish_actor_move(world,ports,move,state.actor))return;
                 pending.moved=true;
             }
             if(!pending.observed) {
@@ -1335,6 +1399,9 @@ private:
     std::optional<studio::machines::InventoryPickupRay> aim_pending_;
     std::vector<std::string> actor_ports_;
     std::vector<std::string> actor_observation_names_;
+    struct KeyedPending {std::string identity;PlayerControl control{};bool applied{},departing{};};
+    std::map<std::string,ActorState> keyed_actors_;
+    std::optional<KeyedPending> keyed_pending_;
     std::vector<ActorState> actor_states_;
     std::optional<ActorPending> actor_pending_;
     std::size_t actor_cursor_{};

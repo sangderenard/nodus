@@ -152,6 +152,17 @@ int main() {
     retry.send(2,JourneyResult{91,4,9,1,JourneyAction::approach_portal,{1.2,2.,3.},5});retry.run(*retry_session);
     assert(retry.take<VcrOrder>(3).operation==VcrOperation::finish);
     assert(retry.take<PanoramaRequest>(8).room==5);
+    auto stationary=std::unique_ptr<ITool>(make_remote_session());MemoryInputArchive stationary_input(saved.bytes);assert(stationary->deserialize(stationary_input));
+    house_test::Ports stationary_pins;stationary_pins.available[5]=stationary_pins.available[8]=true;
+    const PanoramaRequest returned{92,{15.71,4.644,-3.78},20,1024,512,1};
+    std::filesystem::create_directories(root/"take-92");
+    stationary_pins.send(18,RecordedModeAnchor{returned,{0.,0.,1.}});stationary_pins.run(*stationary);
+    const auto accepted=stationary_pins.take<PanoramaRequest>(8);assert(accepted.eye==returned.eye&&accepted.standalone==1&&accepted.room==20);
+    assert(stationary_pins.outputs[3].empty()&&stationary_pins.outputs[4].empty()&&stationary_pins.outputs[5].empty());
+    stationary_pins.send(9,PanoramaReceipt{92,1});stationary_pins.run(*stationary);
+    const auto settled=stationary_pins.take<RemoteDecisionResult>(5);assert(settled.recording.frames==0&&settled.recording.status&&settled.recording.width==1024&&settled.journey.action==JourneyAction::stationary_node);
+    assert(std::filesystem::exists(root/"take-92"/"decision.json"));
+    std::filesystem::remove(root/"take-92"/"decision.json");std::filesystem::remove(root/"take-92");
     manifest.close();
     std::filesystem::remove(root/"take-71"/"decision.json");
     std::filesystem::remove(root/"take-71");

@@ -19,11 +19,12 @@ public:
     ToolPortSpec port_spec(int32_t pin) const override {
         if(pin==0)return {ToolPortKind::Argument,1};if(pin==1)return {ToolPortKind::Return,1};return {};
     }
-    int32_t row_port_count() const override{return 3;}
+    int32_t row_port_count() const override{return settings_.browser_live?4:3;}
     ToolRowPort row_port(int32_t pin) const override {
-        if(pin==0)return {ToolPortKind::Argument,0.f,.2f,"browser join",sizeof(BrowserPreviewJoin)};
+        if(pin==0)return {ToolPortKind::Argument,0.f,.2f,"browser join",settings_.browser_live?sizeof(BrowserLiveJoin):sizeof(BrowserPreviewJoin)};
         if(pin==1)return {ToolPortKind::Return,1.f,.2f,"browser grant",sizeof(BrowserPreviewGrant)};
-        if(pin==2)return {ToolPortKind::Return,1.f,.8f,"qualified browser",sizeof(BrowserPreviewJoin)};
+        if(pin==2)return {ToolPortKind::Return,1.f,.8f,"qualified browser",settings_.browser_live?sizeof(BrowserLiveJoin):sizeof(BrowserPreviewJoin)};
+        if(pin==3&&settings_.browser_live)return {ToolPortKind::Return,1.f,.9f,"live actor leave",sizeof(BrowserPreviewJoin)};
         return {};
     }
     void execute_stack(ToolStackContext& context) override {

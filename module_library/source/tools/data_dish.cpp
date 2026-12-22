@@ -11,7 +11,7 @@ class DataDish final : public ITool {
 public:
     enum Pin : int {map_in,map_out,decision_in,decision_out,result_in,result_out,
                     progress_in,progress_out,bake_camera_in,bake_camera_out,geometry_in,geometry_out,
-                    playback_in,playback_out,trigger_in,trigger_out,source_geometry_out,pins};
+                    playback_in,playback_out,trigger_in,trigger_out,source_geometry_out,browser_geometry_out,pins};
     ~DataDish() override {if(geometry_)nodus_tensor_destroy(geometry_);}
     const char* id_cstr() const noexcept override{return "data_dish";}
     const char* name_cstr() const noexcept override{return "Data dish";}
@@ -30,6 +30,7 @@ public:
     void render(RenderContext&) override{}
     int32_t row_port_count() const override{return pins;}
     ToolRowPort row_port(int32_t pin) const override {
+        if(pin==browser_geometry_out)return {ToolPortKind::Return,1.f,.99f,"browser geometry reference",sizeof(RecordedGeometryReference)};
         if(pin==source_geometry_out)return {ToolPortKind::Return,1.f,.98f,"source geometry reference",sizeof(RecordedGeometryReference)};
         constexpr const char* names[]{"map order in","map order out","decision in","decision out","result in","result out",
             "progress in","progress out","bake camera in","bake camera out","geometry in","geometry out",
@@ -62,6 +63,8 @@ public:
         if(source_geometry_&&p.can_publish(p.host,source_geometry_out,1)&&
            p.publish(p.host,source_geometry_out,&*source_geometry_,sizeof(*source_geometry_)))
             source_geometry_.reset();
+        if(browser_geometry_&&p.can_publish(p.host,browser_geometry_out,1)&&
+           p.publish(p.host,browser_geometry_out,&*browser_geometry_,sizeof(*browser_geometry_)))browser_geometry_.reset();
     }
 private:
     template<class T> bool relay(const ToolRowPortAccess& p,int pin,std::optional<T>& pending) {
@@ -100,7 +103,7 @@ private:
                     throw std::runtime_error("Cannot archive source geometry packet");
                 }
                 const auto reference=archive_.source_reference();
-                if(reference.source_stream)source_geometry_=reference;
+                if(reference.source_stream){source_geometry_=reference;if(p.connected&&p.connected(p.host,browser_geometry_out))browser_geometry_=reference;}
                 if(h.version==2) {
                     const auto transport=geometry_transport_prefix(geometry_,transport_bytes);
                     nodus_tensor_destroy(geometry_);
@@ -130,7 +133,7 @@ private:
     GeometryDataState state_;
     GeometryArchiveSettings archive_settings_;
     GeometryArchive archive_;
-    std::optional<RecordedGeometryReference> source_geometry_;
+    std::optional<RecordedGeometryReference> source_geometry_,browser_geometry_;
     std::uint64_t geometry_{},sequence_{};
     bool geometry_key_{};
     std::chrono::steady_clock::time_point keyframe_at_{};

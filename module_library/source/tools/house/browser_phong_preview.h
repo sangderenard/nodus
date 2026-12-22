@@ -17,6 +17,7 @@ struct BrowserPhongPreviewOrder {
     // Actual owner-written resource ranges in the ordered request. A first
     // loan supplies all eight, a subsequent draw can reuse resident ranges.
     std::uint64_t writes{};
+    std::uint64_t browser_request{};
 };
 // Each draw range names its native global mesh address and compact resource
 // offsets into this owner's selected vertex/instance buffers.
@@ -32,11 +33,12 @@ class BrowserPhongPreviewOwner {
 public:
     using Lane=nodus::link::LibraryVolunteerLane;
     using Library=nodus::gpu::TensorStateLibraryTool;
-    BrowserPhongPreviewOwner(Library& library,std::uint64_t card,std::uint64_t program)
-        :library_(library),card_(card),program_(program){}
+    BrowserPhongPreviewOwner(Library& library,std::uint64_t card,std::uint64_t program,std::uint64_t request=0)
+        :library_(library),card_(card),program_(program),request_(request){}
+    bool authorized(const Lane::Slot& slot){const auto order=read_order(slot);return order&&(!request_||order->browser_request==request_);}
     std::optional<nodus::link::WorkItem> prepare(const Lane::Slot& slot) {
         const auto order=read_order(slot);
-        if(!order)return {};
+        if(!order || (request_&&order->browser_request!=request_))return {};
         const auto writes=resident_base_ && *resident_base_==order->base?order->writes:255ull;
         nodus::link::WorkItem work;work.id=slot[4];work.definition=program_;work.card=card_;
         const std::vector<std::uint64_t> control{order->base,order->first,order->width,order->height,order->ranges,
@@ -75,7 +77,7 @@ public:
     }
     bool admit(const Lane::Slot& slot,const nodus::link::WorkOutputs& output) {
         const auto exact=read_order(slot);
-        if(!exact || output.id!=slot[4] || output.status || !output.state.empty() ||
+        if(!exact || (request_&&exact->browser_request!=request_) || output.id!=slot[4] || output.status || !output.state.empty() ||
            output.row_output.dtype!=NODUS_DTYPE_U8 || output.row_output.shape!=std::vector<std::uint64_t>{exact->height,exact->width,4} ||
            output.row_output.bytes.size()!=exact->result.capacity)return false;
         auto loan=library_.borrow_cpu_region(card_,exact->result.address,std::size_t(exact->result.offset),std::size_t(exact->result.capacity),true,true,true);
@@ -106,7 +108,7 @@ private:
         return order;
     }
     Library& library_;
-    std::uint64_t card_,program_;
+    std::uint64_t card_,program_,request_;
     std::optional<std::uint64_t> resident_base_;
 };
 } // namespace studio::machines

@@ -39,6 +39,8 @@
 <button id="show-directions" hidden aria-pressed="false">Directions (N)</button>
 <label id="interaction-controls" hidden>Click action <select id="interaction-mode"><option value="approach">Approach</option><option value="back">Other side</option><option value="use">Use</option><option value="fire">Fire</option></select></label>
 <button id="traversal-pause" hidden>Pause traversal</button>
+<div id="browser-live-controls" hidden><button id="browser-live-toggle">Play live (browser shader)</button><button id="browser-live-return" hidden>Return to recorded</button><span id="browser-live-status" role="status"></span></div>
+<canvas id="browser-live-view" width="640" height="360" hidden aria-label="Live browser shader view"></canvas>
 <div id="status" role="status">Waiting for the house</div>
 <div id="auth" hidden><label for="token">Access token</label><input id="token" type="password" autocomplete="off"><button id="connect">Connect</button></div>
 <div id="exits" aria-label="Available destinations"></div>
@@ -87,6 +89,8 @@
     avatarIdentity="web-"+crypto.randomUUID();
     sessionStorage.setItem("marbleAvatar",avatarIdentity);
   }
+  let avatarCredential=sessionStorage.getItem("marbleAvatarCredential");
+  if(!avatarCredential){avatarCredential=Array.from(crypto.getRandomValues(new Uint8Array(32)),x=>x.toString(16).padStart(2,"0")).join("");sessionStorage.setItem("marbleAvatarCredential",avatarCredential);}
   let pendingPresentation=null, presenting=false, lastPresentation="";
   const pendingActions=[];
   let recordingsList=[];
@@ -94,9 +98,54 @@
   let busy = false, page = null, token = publicGame ? "" : sessionStorage.getItem("nodusRemoteToken") || "";
   const sharedMap=document.querySelector("#shared-map"), mapView=document.querySelector("#map-view");
   const browserPreview=document.querySelector("#browser-preview"), browserPreviewButton=document.querySelector("#browser-preview-toggle");
-  let browserPreviewMounted=false;
+  let browserPreviewMounted=false, liveMode=false, liveMounted=false, liveSession=null, liveStop=null, liveSending=false, liveTimer=null, liveMouse=[0,0], liveActions=0;
+  const liveKeys=new Set(),liveControls=document.querySelector("#browser-live-controls"),liveButton=document.querySelector("#browser-live-toggle"),liveReturn=document.querySelector("#browser-live-return"),liveStatus=document.querySelector("#browser-live-status"),liveView=document.querySelector("#browser-live-view");
+  const clearLiveInput=()=>{liveKeys.clear();liveMouse=[0,0];liveActions=0;};
+  async function liveControl() {
+    if(!liveSession||liveSending)return;
+    const axis=(positive,negative)=>Number(positive.some(key=>liveKeys.has(key)))-Number(negative.some(key=>liveKeys.has(key)));
+    const flags=(liveKeys.has("shift")?1:0)|(liveKeys.has(" ")?2:0)|(liveKeys.has("c")?4:0)|liveActions;
+    const control=[axis(["w","arrowup"],["s","arrowdown"]),axis(["d","arrowright"],["a","arrowleft"]),...liveMouse,0,0,flags,1];
+    liveSending=true;liveMouse=[0,0];liveActions=0;
+    try{await request("/api/live/control",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({identity:avatarIdentity,credential:avatarCredential,session:liveSession,control}),background:true});}
+    catch(error){liveStatus.textContent=error.message;liveMouse[0]+=control[2];liveMouse[1]+=control[3];liveActions|=flags&48;}
+    finally{liveSending=false;}
+  }
+  document.addEventListener("keydown",event=>{if(!liveSession||!liveMode)return;const key=event.key.toLowerCase();if(["w","a","s","d","arrowup","arrowdown","arrowleft","arrowright","shift"," ","c","e"].includes(key)){event.preventDefault();liveKeys.add(key);if(key==="e"&&!event.repeat)liveActions|=16;}});
+  document.addEventListener("keyup",event=>liveKeys.delete(event.key.toLowerCase()));
+  window.addEventListener("blur",clearLiveInput);
+  liveView.addEventListener("pointerdown",event=>{if(!liveSession)return;if(document.pointerLockElement===liveView)liveActions|=32;else liveView.requestPointerLock?.();});
+  document.addEventListener("mousemove",event=>{if(liveSession&&document.pointerLockElement===liveView){liveMouse[0]+=event.movementX;liveMouse[1]+=event.movementY;}});
+  liveButton.addEventListener("click",async event=>{
+    if(liveMounted){if(!liveSession&&!busy)liveMode=true;return;}
+    event.stopImmediatePropagation();if(busy||liveMode)return;
+    liveMode=true;liveButton.disabled=true;liveStatus.textContent="Loading the browser shader…";
+    try {
+      const {mountBrowserPreview}=await import("./assets/house_browser_preview.js");
+      liveStop=mountBrowserPreview({button:liveButton,canvas:liveView,status:liveStatus,request,identity:avatarIdentity,credential:avatarCredential,live:true,hasNode:()=>!!cameraPose?.recording,
+        requestView:()=>{lastPresentation="";presented(true);},onReady:session=>{
+          liveSession=session;sessionStorage.setItem("marbleLiveActive","1");closePanorama();canvas.hidden=video.hidden=true;liveView.hidden=false;liveReturn.hidden=false;exits.hidden=respawnButton.hidden=interactionControls.hidden=true;
+          liveStatus.textContent="Live albedo view · WASD, click to look, E to interact";liveTimer=setInterval(liveControl,50);
+        },onStop:()=>{clearInterval(liveTimer);liveSession=null;clearLiveInput();liveReturn.hidden=true;liveMode=false;}});
+      liveMounted=true;liveButton.disabled=false;liveButton.click();
+    }catch(error){liveMode=false;liveButton.disabled=false;liveStatus.textContent=error.message;}
+  });
+  liveReturn.addEventListener("click",async()=>{
+    if(!liveSession||busy)return;
+    clearInterval(liveTimer);clearLiveInput();document.exitPointerLock?.();
+    busy=true;liveReturn.disabled=true;const session=liveSession;liveSession=null;let admittedLeave=false;
+    try {
+      while(liveSending)await delay(25);
+      const ticket=Date.now()*1000+crypto.getRandomValues(new Uint32Array(1))[0]%1000;
+      const admitted=await request("/api/live/leave",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({identity:avatarIdentity,credential:avatarCredential,session,ticket})}).then(r=>r.json());
+      admittedLeave=true;liveStatus.textContent="Recording your settled location…";
+      for(;;){const response=await request(admitted.result);if(response.status===202){await delay(500);continue;}const result=await response.json();if(!result.panorama)throw Error("The settled location could not be recorded");
+        liveStop?.();sessionStorage.removeItem("marbleLiveActive");liveView.hidden=liveReturn.hidden=true;liveMode=false;exits.hidden=false;await showPanorama(result);await readDecisions();await readRecordings();break;}
+    }catch(error){liveStatus.textContent=error.message;if(!admittedLeave){liveSession=session;liveTimer=setInterval(liveControl,50);}else liveStop?.();}
+    finally{busy=false;liveReturn.disabled=false;}
+  });
   browserPreviewButton.addEventListener("click",async event=>{
-    if(browserPreviewMounted)return;
+    if(browserPreviewMounted)return;if(liveMode)return;
     event.stopImmediatePropagation();
     const previewStatus=document.querySelector("#browser-preview-status");
     try {
@@ -206,10 +255,10 @@
     clearTimeout(mapTimer);
     if(sharedMap.open)void refreshSharedMap();
   });
-  function presented() {
-    if(!page?.playback_presented || !cameraPose?.recording || !panoramaViewer || panorama.hidden)return;
+  function presented(force=false) {
+    if((liveMode&&!force)||!page?.playback_presented || !cameraPose?.recording || !panoramaViewer || panorama.hidden)return;
     const direction=panoramaViewer.viewDirection();
-    const payload=JSON.stringify({identity:avatarIdentity,recording:cameraPose.recording,
+    const payload=JSON.stringify({identity:avatarIdentity,credential:avatarCredential,recording:cameraPose.recording,
       frame:cameraPose.frame??null,direction});
     if(payload===lastPresentation)return;
     lastPresentation=payload;
@@ -255,6 +304,7 @@
     page=capabilities;
     sharedMap.hidden=!capabilities.map_state;
     browserPreview.hidden=!capabilities.browser_preview;
+    liveControls.hidden=!capabilities.browser_live||!window.WebGL2RenderingContext;if(liveMode)return true;
     const actions={approach:capabilities.object_decisions,back:capabilities.object_decisions,
       use:capabilities.playback_use,fire:capabilities.playback_trigger};
     interactionControls.hidden=!Object.values(actions).some(Boolean);
@@ -402,6 +452,7 @@
       panorama.hidden = lensControls.hidden = false;
       canvas.hidden = true;
       await panoramaViewer.load(await response.blob());
+      if(result.arrival_direction)await panoramaViewer.orient(result.arrival_direction,100);
       cameraPose=result.arrival_eye?{recording:result.ticket,eye:result.arrival_eye,room:result.arrival_room,frame:null,object_pick:result.object_pick}:null;
       if(page?.room_decisions&&result.reached&&cameraPose)sessionStorage.setItem("marbleNode",JSON.stringify({room:cameraPose.room,node:result.ticket}));
       presented();
@@ -680,7 +731,7 @@
     status.textContent = result.reached ? "Choose your next destination" : "The route was blocked";
   }
   async function choose(portal) {
-    if (busy || !page) return;
+    if (liveMode || busy || !page) return;
     busy = true;
     respawnButton.disabled = true;
     for (const button of exits.children) button.disabled = true;
@@ -742,7 +793,7 @@
     }
   }
   async function respawn() {
-    if (busy || !page) return;
+    if (liveMode || busy || !page) return;
     busy = true;
     respawnButton.disabled = true;
     for (const button of exits.children) button.disabled = true;
@@ -778,6 +829,7 @@
     try {
       while (!await readDecisions()) await delay(500);
       document.querySelector("#auth").hidden = true;
+      if(sessionStorage.getItem("marbleLiveActive")){canvas.hidden=video.hidden=panorama.hidden=true;exits.hidden=respawnButton.hidden=interactionControls.hidden=true;status.textContent=page?.browser_live?"Reconnect the live browser renderer":"Live browser rendering is currently unavailable";return;}
       const pending = sessionStorage.getItem("nodusPendingDecision");
       if (pending) {
         busy = true;
@@ -819,13 +871,13 @@
   panorama.addEventListener("pointermove",()=>{if(pressedAt)presented();});
   panorama.addEventListener("pointercancel",()=>{pressedAt=null;});
   panorama.addEventListener("pointerup", event=>{
-    if(!pressedAt || !panoramaViewer || !cameraPose?.eye) return;
+    if(liveMode||!pressedAt || !panoramaViewer || !cameraPose?.eye) return;
     const click=Math.hypot(event.clientX-pressedAt[0],event.clientY-pressedAt[1])<4;
     pressedAt=null;
     if(!click)return;
     const direction=panoramaViewer.ray(event.clientX,event.clientY);
     if(direction && cameraPose.recording) {
-      const reference={identity:avatarIdentity,recording:cameraPose.recording,frame:cameraPose.frame??null};
+      const reference={identity:avatarIdentity,credential:avatarCredential,recording:cameraPose.recording,frame:cameraPose.frame??null};
       const presentation=JSON.stringify({...reference,direction:panoramaViewer.viewDirection()});
       if((interactionMode.value==="approach" || interactionMode.value==="back") && page?.object_decisions) {
         void chooseObject(direction,interactionMode.value==="back"?1:0);
@@ -842,7 +894,7 @@
       frame:cameraPose.frame??null,room:cameraPose.room??page?.room
     }}));
   });
-  connect();
+  (async()=>{const key=Uint8Array.from(avatarCredential.match(/../g),x=>parseInt(x,16));const digest=await crypto.subtle.digest("SHA-256",key);avatarIdentity="web-live-"+Array.from(new Uint8Array(digest).slice(0,16),x=>x.toString(16).padStart(2,"0")).join("");sessionStorage.setItem("marbleAvatar",avatarIdentity);connect();})().catch(error=>status.textContent=error.message);
 </script>
 </body>
 </html>

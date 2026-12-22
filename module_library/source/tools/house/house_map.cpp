@@ -5,6 +5,7 @@
 #include "row_settings.h"
 #include "walk_world.h"
 #include "walk_signals.h"
+#include "vcr_capture.h"
 #include "tool_api.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 
@@ -13,6 +14,7 @@
 #include <string_view>
 #include <stdexcept>
 #include <optional>
+#include <set>
 #include <vector>
 
 namespace studio::machines {
@@ -25,7 +27,7 @@ class HouseMap final : public ITool {
 public:
     const char* id_cstr() const noexcept override { return "house_map"; }
     bool serialize(OutputArchive& out) const override {
-        return HouseMapSettings{local_, std::uint64_t(capacity_), std::uint64_t(identity_bytes_), hit_groups_,learning_actors_,circulation_enabled_}.serialize(out);
+        return HouseMapSettings{local_, std::uint64_t(capacity_), std::uint64_t(identity_bytes_), hit_groups_,learning_actors_,circulation_enabled_,keyed_live_actors_,keyed_spawn_room_,keyed_spawn_eye_,keyed_spawn_direction_}.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};
@@ -33,9 +35,10 @@ public:
         std::uint64_t capacity{}, bytes{};
         std::uint32_t magic{}, version{};
         std::vector<AvatarHitGroup> groups;
-        std::vector<std::string> actors;bool circulation{};
-        if (!r(magic)(version).ok || magic != house::magic("HMAP") || version<1||version>4 ||
-            !r(local)(capacity)(bytes).ok || (version>=2 && !r(groups).ok)||(version>=3&&!r(actors).ok)||(version>=4&&!r(circulation).ok)) return false;
+        std::vector<std::string> actors;bool circulation{},keyed{};
+        std::int64_t spawn_room{-1};std::array<double,3> spawn_eye{},spawn_direction{};
+        if (!r(magic)(version).ok || magic != house::magic("HMAP") || version<1||version>5 ||
+            !r(local)(capacity)(bytes).ok || (version>=2 && !r(groups).ok)||(version>=3&&!r(actors).ok)||(version>=4&&!r(circulation).ok)||(version>=5&&(!r(keyed)(spawn_room)(spawn_eye)(spawn_direction).ok||!keyed||spawn_room<0||!valid_direction(spawn_direction)||!finite(spawn_eye)))) return false;
         if (capacity == 0 || capacity > 4096 || bytes < 2 || bytes > 4096 || local < 0 || std::uint64_t(local) >= capacity) return false;
         std::ranges::sort(groups, {}, &AvatarHitGroup::instance);
         for (std::size_t i=0;i<groups.size();++i) {
@@ -49,7 +52,7 @@ public:
         hit_groups_=std::move(groups);
         learning_actors_=std::move(actors);learning_ports_.clear();learning_feedback_ports_.clear();learning_sent_.clear();
         for(const auto& actor:learning_actors_) {learning_ports_.push_back(actor+" map observation");learning_feedback_ports_.push_back(actor+" hit feedback");}
-        learning_sent_.resize(learning_actors_.size());admission_sent_.clear();circulation_enabled_=circulation;
+        learning_sent_.resize(learning_actors_.size());admission_sent_.clear();circulation_enabled_=circulation;keyed_live_actors_=keyed;keyed_spawn_room_=spawn_room;keyed_spawn_eye_=spawn_eye;keyed_spawn_direction_=spawn_direction;keyed_actors_.clear();departing_actors_.clear();movement_pending_.reset();
         local_ = local; capacity_ = std::size_t(capacity); identity_bytes_ = std::size_t(bytes);
         state_.clear(); sent_.clear(); console_sent_.clear(); avatar_sent_.clear(); network_sent_.clear();
         playback_pending_.reset();
@@ -63,7 +66,8 @@ public:
     int32_t live_use_pin() const {return pins+16+int32_t(learning_actors_.size());}
     int32_t learning_hit_pin() const {return live_use_pin()+1;}
     int32_t circulation_health_pin() const {return learning_hit_pin()+int32_t(learning_actors_.size());}
-    int32_t row_port_count() const override { return circulation_health_pin()+(circulation_enabled_?2:0); }
+    int32_t keyed_pin() const {return circulation_health_pin()+((circulation_enabled_||keyed_live_actors_)?2:0);}
+    int32_t row_port_count() const override { return keyed_pin()+(keyed_live_actors_?2:0); }
     ToolRowPort row_port(int32_t pin) const override {
         if (pin < pins) return {ToolPortKind::Argument,0.f,.5f,console_pins[pin],sizeof(std::int64_t)};
         if (pin == pins) return {ToolPortKind::Argument,0.f,.8f,"orders",sizeof(MapOrder)};
@@ -72,7 +76,7 @@ public:
         if (pin == pins+3) return {ToolPortKind::Argument,0.f,.9f,"resident moves",sizeof(MapOrder)};
         if (pin == pins+4) return {ToolPortKind::Return,1.f,.7f,"console state",sizeof(std::uint64_t)};
         if(pin==pins+5)return {ToolPortKind::Argument,0.f,.7f,"playback moves",sizeof(MapOrder)};
-        if(pin==pins+6)return {ToolPortKind::Argument,0.f,.7f,"actor moves",sizeof(MapOrder)};
+        if(pin==pins+6)return {ToolPortKind::Argument,0.f,.7f,"actor moves",keyed_live_actors_?sizeof(MapActorMovement):sizeof(MapOrder)};
         if(pin==pins+7)return {ToolPortKind::Argument,0.f,.7f,"local moves",sizeof(MapOrder)};
         if(pin==pins+8)return {ToolPortKind::Return,1.f,.7f,"avatar state",sizeof(std::uint64_t)};
         if(pin==pins+9)return {ToolPortKind::Return,1.f,.7f,"network state",sizeof(std::uint64_t)};
@@ -82,6 +86,8 @@ public:
         if(pin==pins+13)return {ToolPortKind::Argument,0.f,.95f,"live fire",sizeof(LiveFireIntent)};
         if(pin==pins+14)return {ToolPortKind::Argument,0.f,.96f,"confirmed avatar impact",sizeof(ConfirmedAvatarImpact)};
         if(pin==pins+15)return {ToolPortKind::Return,1.f,.96f,"avatar hit feedback",sizeof(AvatarHitFeedback)};
+        if(keyed_live_actors_&&pin==keyed_pin()+1)return {ToolPortKind::Return,1.f,.99f,"recorded mode anchor",sizeof(RecordedModeAnchor)};
+        if(keyed_live_actors_&&pin==keyed_pin())return {ToolPortKind::Return,1.f,.99f,"keyed actor camera",sizeof(MapActorMovement)};
         if(pin==live_use_pin())return {ToolPortKind::Argument,0.f,.97f,"live actor use",sizeof(LiveUseIntent)};
         if(pin==circulation_health_pin()+1)return {ToolPortKind::Return,1.f,.99f,"actor admission",sizeof(WalkEdit)};
         if(pin==circulation_health_pin())return {ToolPortKind::Argument,0.f,.98f,"circulation health",sizeof(AvatarCirculationHealth)};
@@ -108,10 +114,43 @@ public:
                 apply(o,order);
                 tag_ = order.c;
             }
-        for (MapOrder order; ports.consume(ports.host,pins+5,&order,sizeof(order),&size);)
-            if (size == sizeof(order) && order.kind == MapOrder::occupant) apply(o,order);
-        for (MapOrder order; ports.consume(ports.host,pins+6,&order,sizeof(order),&size);)
-            if (size == sizeof(order) && order.kind == MapOrder::occupant) apply(o,order);
+        for(MapOrder order;ports.consume(ports.host,pins+5,&order,sizeof(order),&size);)
+            if(size==sizeof(order)&&order.kind==MapOrder::occupant&&!keyed_actors_.contains(order.identity))apply(o,order);
+        if(keyed_live_actors_) {
+            while(true) {
+                if(!movement_pending_) {
+                    MapActorMovement movement{};
+                    if(!ports.consume(ports.host,pins+6,&movement,sizeof(movement),&size))break;
+                    if(size!=sizeof(movement)||movement.order.kind!=MapOrder::occupant||movement.keyed>2)continue;
+                    if(!movement.keyed){apply(o,movement.order);continue;}
+                    movement_pending_=movement;
+                }
+                auto& movement=*movement_pending_;
+                const auto& order=movement.order;
+                const auto slot=slot_of(o,identity_text(order.identity));
+                if(slot<0||!keyed_actors_.contains(order.identity)||order.a<0||!finite(order.feet)||!finite(movement.eye)||!valid_direction(movement.direction)) {
+                    movement_pending_.reset();continue;
+                }
+                const auto leaving=departing_actors_.find(order.identity);
+                const auto anchor=movement.keyed==2&&leaving!=departing_actors_.end()?leaving->second:0;
+                if(!ports.can_publish(ports.host,keyed_pin(),1)||(anchor&&!ports.can_publish(ports.host,keyed_pin()+1,1)))break;
+                // The walker is returning a previously admitted action. Its
+                // physical endpoint precedes any later freeze or mode change.
+                column<std::int64_t>(o,"occupant_room")[slot]=order.a;
+                std::copy(order.feet.begin(),order.feet.end(),column<double>(o,"occupant_feet")+3*slot);
+                movement.actor_slot=std::uint64_t(slot);
+                if(!ports.publish(ports.host,keyed_pin(),&movement,sizeof(movement)))break;
+                if(movement.keyed==2) {
+                    if(anchor) {
+                        const RecordedModeAnchor request{{anchor,movement.eye,int(order.a),1024,512,1},movement.direction};
+                        if(!ports.publish(ports.host,keyed_pin()+1,&request,sizeof(request)))throw std::runtime_error("Cannot publish the accepted recorded-mode anchor");
+                    }
+                    keyed_actors_.erase(order.identity);departing_actors_.erase(order.identity);
+                }
+                movement_pending_.reset();
+            }
+        } else for(MapOrder order;ports.consume(ports.host,pins+6,&order,sizeof(order),&size);)
+            if(size==sizeof(order)&&order.kind==MapOrder::occupant)apply(o,order);
         for (MapOrder order; ports.consume(ports.host,pins+7,&order,sizeof(order),&size);)
             if (size == sizeof(order) && order.kind == MapOrder::occupant && order.a>=0 &&
                 std::ranges::all_of(order.feet,[](double v){return std::isfinite(v);})) {
@@ -138,6 +177,7 @@ public:
         // Apply movements and panel restrictions before admitting the use. The map owns both
         // dynamic identity allocation and actor slots; an unaccepted or stale frame cannot use a machine.
         for(std::size_t i=0;i<64;++i)if(!playback(o,ports))break;
+
         for(LiveFireIntent intent{};ports.can_publish(ports.host,pins+12,1)&&
             ports.consume(ports.host,pins+13,&intent,sizeof(intent),&size);) {
             if(size!=sizeof(intent))continue;
@@ -200,6 +240,64 @@ private:
         }
         return -1;
     }
+    static bool finite(const std::array<double,3>& values){return std::ranges::all_of(values,[](double x){return std::isfinite(x);});}
+    static bool valid_direction(const std::array<double,3>& d){return finite(d)&&std::abs(d[0]*d[0]+d[1]*d[1]+d[2]*d[2]-1.)<=1.e-6;}
+    static std::string_view identity_text(const WalkActorIdentity& identity) {
+        const auto end=std::ranges::find(identity,'\0');
+        if(end==identity.end()||!std::all_of(end,identity.end(),[](char c){return c==0;}))return {};
+        return {identity.data(),std::size_t(end-identity.begin())};
+    }
+    std::optional<std::uint64_t> keyed_slot(const ToolTableObject& o,const WalkActorIdentity& identity) const {
+        if(!keyed_actors_.contains(identity)||departing_actors_.contains(identity))return {};
+        const auto slot=slot_of(o,identity_text(identity));
+        if(slot<0||slot==local_||(column<std::int64_t>(o,"occupant_flags")[slot]&(banned|frozen|unconscious)))return {};
+        return std::uint64_t(slot);
+    }
+    bool send_keyed(const ToolRowPortAccess& ports,const WalkEdit& edit) {
+        return ports.publish(ports.host,circulation_health_pin()+1,&edit,sizeof(edit));
+    }
+    bool apply_keyed_event(const ToolTableObject& o,const ToolRowPortAccess& ports,const MapPlaybackEvent& event) {
+        if(!ports.can_publish(ports.host,circulation_health_pin()+1,1))return false;
+        if(event.kind==MapPlaybackEvent::live_leave) {
+            const auto mode=map_mode(event);
+            if(!keyed_actors_.contains(mode.identity)||keyed_actors_.at(mode.identity)!=mode.session||departing_actors_.contains(mode.identity))return true;
+            if(!send_keyed(ports,keyed_edit(WalkEdit::keyed_leave,mode.identity)))return false;
+            departing_actors_.emplace(mode.identity,mode.return_ticket);return true;
+        }
+        if(event.kind==MapPlaybackEvent::live_enter) {
+            const auto mode=map_mode(event);auto seat=KeyedActorSeat{mode.identity,mode.room,mode.eye,mode.direction};
+            const auto identity=identity_text(seat.identity);
+            const auto session=mode.session;
+            if(!session||identity.empty()||!identity.starts_with("web-")||keyed_actors_.contains(seat.identity))return true;
+            auto slot=slot_of(o,identity);
+            if(slot<0) {
+                // A freshly qualified browser starts at the authored entrance.
+                // No presentation or VCR is required to create this actor.
+                seat.room=keyed_spawn_room_;seat.eye=keyed_spawn_eye_;seat.direction=keyed_spawn_direction_;
+                MapOrder spawn{MapOrder::occupant};spawn.identity=seat.identity;spawn.a=seat.room;
+                spawn.feet={seat.eye[0],seat.eye[1]-WalkActor::eye_height,seat.eye[2]};apply(o,spawn);
+                slot=slot_of(o,identity);
+            }
+            if(slot<0||slot==local_||(column<std::int64_t>(o,"occupant_flags")[slot]&(banned|frozen|unconscious)))return true;
+            const auto* feet=column<double>(o,"occupant_feet")+3*slot;
+            if(mode.room<0) {
+                seat.room=column<std::int64_t>(o,"occupant_room")[slot];
+                if(!valid_direction(seat.direction))seat.direction=keyed_spawn_direction_;
+                seat.eye={feet[0],feet[1]+WalkActor::eye_height,feet[2]};
+            } else {
+                MapUseCandidate candidate{seat.identity,seat.room,{feet[0],feet[1],feet[2]},seat.eye,seat.direction};
+                if(!admit(o,candidate))return true;
+            }
+            if(!send_keyed(ports,keyed_edit(WalkEdit::keyed_seat,seat)))return false;
+            keyed_actors_.emplace(seat.identity,session);return true;
+        }
+        const auto control=map_control(event);
+        if(!keyed_slot(o,control.identity)||keyed_actors_.at(control.identity)!=map_control_session(event))return true;
+        const auto& frame=control.control;
+        if(!std::ranges::all_of(frame,[](double x){return std::isfinite(x);})||std::hypot(frame[0],frame[1])>1.000001||frame[7]!=1.||
+           frame[6]<0.||frame[6]>63.||std::floor(frame[6])!=frame[6])return true;
+        return send_keyed(ports,keyed_edit(WalkEdit::keyed_control,control));
+    }
     std::optional<AdmittedUse> admit(const ToolTableObject& o,const MapUseCandidate& request) const {
         const auto end=std::ranges::find(request.identity,'\0');
         const std::string_view identity(request.identity.data(),std::size_t(end-request.identity.begin()));
@@ -235,10 +333,15 @@ private:
         if(!playback_pending_) {
             MapPlaybackEvent event{};std::size_t size{};
             if(!ports.consume(ports.host,pins+10,&event,sizeof(event),&size))return false;
-            if(size!=sizeof(event)||event.kind>MapPlaybackEvent::trigger)return true;
+            if(size!=sizeof(event)||event.kind>(keyed_live_actors_?MapPlaybackEvent::live_leave:MapPlaybackEvent::trigger))return true;
             playback_pending_=event;
         }
         const auto& event=*playback_pending_;
+        if(event.kind>=MapPlaybackEvent::live_enter) {
+            if(!apply_keyed_event(o,ports,event))return false;
+            playback_pending_.reset();return true;
+        }
+        if(keyed_actors_.contains(event.frame.identity)){playback_pending_.reset();return true;}
         if(event.kind==MapPlaybackEvent::present) {
             MapOrder move{MapOrder::occupant};move.identity=event.frame.identity;move.a=event.frame.room;move.feet=event.frame.feet;
             apply(o,move);
@@ -478,7 +581,11 @@ private:
     std::vector<std::string> learning_actors_,learning_ports_,learning_feedback_ports_;
     std::vector<std::vector<double>> learning_sent_;
     std::vector<std::int64_t> admission_sent_;
-    bool circulation_enabled_{};
+    bool circulation_enabled_{},keyed_live_actors_{};
+    std::int64_t keyed_spawn_room_{-1};std::array<double,3> keyed_spawn_eye_{},keyed_spawn_direction_{};
+    std::map<WalkActorIdentity,std::uint64_t> keyed_actors_;
+    std::map<WalkActorIdentity,std::uint64_t> departing_actors_;
+    std::optional<MapActorMovement> movement_pending_;
     ResidentPlace resident_sent_{-1.};
 };
 } // namespace

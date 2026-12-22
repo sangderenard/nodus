@@ -370,6 +370,11 @@ void lay_walker(HouseBuild& h) {
         actor.room=places.at(room);
         settings.actors.push_back(std::move(actor));
     }
+    std::string browser_source;
+    for(auto& rack:h.lines_of("map_compute_rack")) {
+        std::string name;if(rack>>std::quoted(name)&&placed(h,name+"/Browser preview source")>=0)browser_source=name+"/Browser preview source";
+    }
+    settings.keyed_live_actors=!browser_source.empty()&&h.has("map_occupancy")&&h.has("map_avatar_pose")&&h.has("map_joystick_reader")&&h.pather_installed();
     if (h.pather_installed()) nav.spawn=places.at(spawn);
     for (const auto& [key, rest] : h.ordered) {
         std::istringstream row(rest);
@@ -612,11 +617,7 @@ void lay_walker(HouseBuild& h) {
                     playback.reserved.push_back(std::move(identity));
                 }
                 playback.refinement_observation=placed(h,recorder+"/Refinement")>=0;
-                std::string browser_source;
-                for(auto& rack:h.lines_of("map_compute_rack")) {
-                    std::string name;if(rack>>std::quoted(name) && placed(h,name+"/Browser preview source")>=0)browser_source=name+"/Browser preview source";
-                }
-                playback.browser_observation=!browser_source.empty();
+                playback.browser_observation=!browser_source.empty();playback.keyed_live_mode=settings.keyed_live_actors;
                 playback.navigation=nav;
                 playback.navigation.solids.clear(); // room resolution only, no routing search
                 playback.navigation.object_faces.clear();
@@ -635,6 +636,9 @@ void lay_walker(HouseBuild& h) {
                     h.cable("@"+playback_board+".playback_presented:accepted browser view > @"+browser_source+
                             ".browser_phong_preview_source:accepted browser view",
                             "bytes 104 slots 2 keep 2 empty skip");
+                if(playback.keyed_live_mode)
+                    h.cable("@"+browser_source+".browser_phong_preview_source:live mode event > @"+playback_board+".playback_presented:events",
+                            "bytes "+std::to_string(sizeof(studio::machines::PlaybackEvent))+" slots 4 empty skip");
                 if (!h.has("map_data_dish")) {
                     boundary_in(canvas,"playback_presented",presented,port(presented_row,0),fifo(sizeof(studio::machines::PlaybackPresented),64));
                     boundary_in(canvas,"playback_events",presented,port(presented_row,4),fifo(sizeof(studio::machines::PlaybackEvent),64));

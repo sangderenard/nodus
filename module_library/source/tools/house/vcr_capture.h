@@ -119,7 +119,11 @@ struct PanoramaRequest {
     std::array<double,3> eye{};
     std::int32_t room{-1};
     std::uint32_t width{4096}, height{2048};
+    std::uint32_t standalone{}; // an explicitly requested stationary node, without traversal frames
 };
+static_assert(sizeof(PanoramaRequest)==48);
+struct RecordedModeAnchor {PanoramaRequest request{};std::array<double,3> direction{};};
+static_assert(sizeof(RecordedModeAnchor)==72);
 struct PanoramaFrame {
     PanoramaRequest request{};
     std::uint64_t pixels{};

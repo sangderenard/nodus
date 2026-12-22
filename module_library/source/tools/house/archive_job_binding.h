@@ -6,13 +6,15 @@ namespace studio::machines {
 // Its existing GPU work row owns the manager thread and the ordinary ticket.
 struct ArchiveJobBinding {
     std::string bound_id;
+    bool browser_live{};
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        return !bound_id.empty() && house::open_settings(w,house::magic("ARJB"),1) && w(bound_id).ok;
+        return !bound_id.empty() && house::open_settings(w,house::magic("ARJB"),browser_live?2:1) && w(bound_id).ok && (!browser_live||w(browser_live).ok);
     }
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
-        return house::open_settings(r,house::magic("ARJB"),1) && r(bound_id).ok && !bound_id.empty();
+        std::uint32_t magic{},version{};browser_live=false;
+        return r(magic)(version).ok&&magic==house::magic("ARJB")&&(version==1||version==2)&&r(bound_id).ok&&!bound_id.empty()&&(version==1||r(browser_live).ok);
     }
 };
 }

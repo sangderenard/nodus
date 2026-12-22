@@ -1216,11 +1216,13 @@ private:
         status.insert(status.end(),group_mask_.begin(),group_mask_.end());
         status.push_back(double(overrides_.size()));
         status.insert(status.end(),overrides_.begin(),overrides_.end());
-        if (status != status_sent_ && publish(p,14,status)) {
-            // The same status to the Phong board, whose draw reads the groups and the detail from the library.
-            publish(p,17,status);
-            status_sent_ = std::move(status);
-        }
+        if(status!=status_sent_&&publish(p,14,status))status_sent_=status;
+        // Native current optics are emitted even with no active display or
+        // requested view. Only the internal Phong status gets this tail.
+        const auto current=optics();const auto o=current.value_or(CameraOptics{});
+        status.insert(status.end(),{lens_fov_,player_focal_mm_,double(player_projection_),double(player_lens_enabled_),double(bool(current)),
+            o.focal_mm,o.focus_m,o.f_number,o.gate_width,o.gate_height,o.image_distance,o.pupil_radius,o.film_irradiance,camera_status::player_optics_tag});
+        if(status!=render_status_sent_&&publish(p,17,status))render_status_sent_=std::move(status);
     }
 
     CameraRackSetup s_;
@@ -1261,7 +1263,7 @@ private:
     std::deque<std::vector<double>> phong_views_, planned_views_;   // views planned, each feed's newest, for the wires
     std::vector<double> shadow_request_, shadow_reply_, light_request_, light_reply_, shadow_out_, light_out_;
     bool names_sent_{};
-    std::vector<double> status_sent_;
+    std::vector<double> status_sent_,render_status_sent_;
     std::vector<Shot> shots_;
 };
 
@@ -2023,11 +2025,6 @@ bool light_reaches_view(const Vec& position, double max_color, double intensity,
     };
     return std::min({segment(near,0.,near,near*slope),segment(near,near*slope,far,far*slope),
                      segment(far,far*slope,far,0.)})<=radius_sq;
-}
-
-double CameraOptics::field(double aspect) const {
-    const double height = std::min(gate_height,gate_width/aspect);
-    return 2.*std::atan(height/(2.*image_distance))*180./std::numbers::pi;
 }
 
 std::vector<double> encode_camera_view(int feed, const CameraPlan& plan, std::uint64_t render_revision,

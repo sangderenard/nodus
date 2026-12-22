@@ -110,6 +110,39 @@ class RemoteTransportTest(unittest.TestCase):
                 server.server_close()
                 thread.join()
 
+    def test_live_browser_controls_use_native_playback_fifo(self):
+        import hashlib
+        from types import SimpleNamespace
+        fixture=TransportFixture({"room":0,"exits":[]},{})
+        fixture.ports.update(browser_preview_join=SimpleNamespace(size=88),browser_preview_grant=None,playback_events=None)
+        fixture.browser_preview_grants={}
+        fixture.browser_actor_sessions={}
+        credential="01"*32
+        identity="web-live-"+hashlib.sha256(bytes.fromhex(credential)).hexdigest()[:32]
+        with tempfile.TemporaryDirectory() as folder:
+            server=ThreadingHTTPServer(("127.0.0.1",0),handler_for(fixture,Path(folder),"",True))
+            thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+            connection=http.client.HTTPConnection("127.0.0.1",server.server_port)
+            def post(path,body):
+                connection.request("POST",path,body=json.dumps(body));reply=connection.getresponse();return reply.status,json.loads(reply.read())
+            try:
+                connection.request("GET","/api/decisions");reply=connection.getresponse();self.assertTrue(json.loads(reply.read())["browser_live"])
+                body={"identity":identity,"credential":credential,"mode":1}
+                status,result=post("/api/render/volunteer",body);self.assertEqual(status,202)
+                request_id,_,name,mode=struct.unpack("<QQ64sQ",fixture.published.pop()[1]);self.assertEqual(mode,1);self.assertEqual(name.rstrip(b"\0").decode(),identity)
+                body.update(session=result["session"],control=[1.,0.,0.,0.,0.,0.,16.,1.])
+                self.assertEqual(post("/api/live/control",dict(body,credential="02"*32))[0],403)
+                self.assertFalse(fixture.published)
+                self.assertEqual(post("/api/live/control",body)[0],202)
+                port,packet=fixture.published.pop();self.assertEqual(port,"playback_events")
+                self.assertEqual(struct.unpack("<II64s8dQ",packet)[-1],request_id)
+                self.assertEqual(post("/api/live/leave",dict(body,ticket=123))[0],202)
+                port,packet=fixture.published.pop();self.assertEqual(port,"playback_events")
+                self.assertEqual(PLAYBACK_EVENT.unpack(packet)[:4],(5,0,123,2**64-1))
+                self.assertIn(123,fixture.results);self.assertFalse(fixture.requests)
+            finally:
+                connection.close();server.shutdown();server.server_close();thread.join()
+
     def test_browser_volunteer_relays_only_native_grant_and_frame(self):
         import base64
         fixture=TransportFixture({"room":0,"name":"Fixture","exits":[]}, {})

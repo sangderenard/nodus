@@ -585,6 +585,7 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
                 h.package.generic_string(),studio_browser_preview_port,
                 studio_browser_preview_target,studio_browser_preview_card,studio_browser_preview_program};
             settings.browser->archive=settings.workspace.archive;
+            settings.browser->live_controls=h.has("map_occupancy")&&h.has("map_avatar_pose")&&h.has("map_walk_board")&&h.has("map_joystick_reader")&&h.pather_installed();
             active.push_back(settings.browser->target);
             rack.archive=std::move(settings);
         }
@@ -1058,8 +1059,8 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             throw std::runtime_error("Cannot schedule archive source completion");
         if(settings.browser) {
             Layout worker_layout,source_layout;worker_layout.inputs=worker_layout.outputs=1;
-            worker_layout.work.push_back(row_of("browser_phong_preview_host",ArchiveJobBinding{settings.job+".browser"}));
-            source_layout.work.push_back(row_of("browser_phong_preview_source",ArchiveJobBinding{settings.job+".browser.source"}));
+            worker_layout.work.push_back(row_of("browser_phong_preview_host",ArchiveJobBinding{settings.job+".browser",settings.browser->live_controls}));
+            source_layout.work.push_back(row_of("browser_phong_preview_source",ArchiveJobBinding{settings.job+".browser.source",settings.browser->live_controls}));
             int worker_row=-1,source_row=-1;
             const auto worker=board(h,R,c.rack+"/Browser preview worker",cls("BrowserPreviewWorker"),worker_layout,&worker_row);
             const auto source=board(h,R,c.rack+"/Browser preview source",cls("BrowserPreviewSource"),source_layout,&source_row);
@@ -1067,7 +1068,8 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             // never eligible until the native host accepts a qualified peer.
             edge(R,rack.library,pin(rack.library_row,2+int(active.size())-1),worker,0,tensor_fifo(2));
             edge(R,worker,1,rack.library,c.order_ports+int(worker_target.size()),tensor_fifo(2));
-            edge(R,worker,pin(worker_row,2),source,pin(source_row,0),bytes_fifo(sizeof(BrowserPreviewJoin),1));
+            edge(R,worker,pin(worker_row,2),source,pin(source_row,0),bytes_fifo(settings.browser->live_controls?sizeof(BrowserLiveJoin):sizeof(BrowserPreviewJoin),1));
+            if(settings.browser->live_controls)edge(R,worker,pin(worker_row,3),source,pin(source_row,8),bytes_fifo(sizeof(BrowserPreviewJoin),2));
             edge(R,source,pin(source_row,1),rack.library,order_pin(3),tensor_fifo(1));
             edge(R,rack.library,receipt_pin(3),source,pin(source_row,2),bytes_fifo(sizeof(gpu::TensorStateLibraryTool::Settled),1));
             for(const auto [table,row]:std::array<std::pair<int,int>,2>{{{worker,worker_row},{source,source_row}}}) {
@@ -1078,6 +1080,8 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
                !nodus_headless_set_port_empty(R,source,pin(source_row,2),nodus::kPortEmptySkip) ||
                !nodus_headless_set_port_empty(R,source,pin(source_row,4),nodus::kPortEmptySkip))
                 throw std::runtime_error("Cannot schedule browser preview inputs");
+            if(settings.browser->live_controls)for(int p:{6,7,8})
+                if(!nodus_headless_set_port_empty(R,source,pin(source_row,p),nodus::kPortEmptySkip))throw std::runtime_error("Cannot schedule browser live camera inputs");
         }
     }
     // The optical fibers: dispatch and return between the library and each worker, the orders into the library, and the

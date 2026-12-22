@@ -14,6 +14,8 @@ import math
 import os
 from pathlib import Path
 import re
+import secrets
+import hashlib
 import shlex
 import shutil
 import socket
@@ -31,6 +33,8 @@ from portal_catalog import load_portal_catalog
 REQUEST = struct.Struct("<QiiQ")
 AVATAR_HEALTH = struct.Struct("<QddII")
 BROWSER_PREVIEW_JOIN = struct.Struct("<QQ64s")
+BROWSER_LIVE_JOIN = struct.Struct("<QQ64sQ")
+BROWSER_LIVE_CONTROL = struct.Struct("<II64s8dQ")
 BROWSER_PREVIEW_GRANT = struct.Struct("<QQII128s128s")
 BROWSER_PREVIEW_PROGRAM = str(0x535450524556)
 BROWSER_RENDER_MODULES = (
@@ -365,6 +369,7 @@ class GraphTransport:
         self.environment_state_packet = None
         self.avatar_health = {}
         self.browser_preview_grants = {}
+        self.browser_actor_sessions = {}
         self.browser_preview_frame = None
         self.failure = None
         self.render_assets = Path(map_path).parent if map_path else canvas.parent / "game"
@@ -718,7 +723,7 @@ def handler_for(transport, recordings, token, public_game=False):
         manifest=path.parent/"decision.json"
         if manifest.is_file():
             receipt=json.loads(manifest.read_text())
-            result={**result,**{key:receipt[key] for key in ("source_node","object","object_side","object_ray") if key in receipt}}
+            result={**result,**{key:receipt[key] for key in ("source_node","object","object_side","object_ray","arrival_direction") if key in receipt}}
             compatible, recorded_labels = recording_route(result["ticket"])
             result={**result,"archive_compatible":compatible}
             if not compatible:
@@ -813,7 +818,10 @@ def handler_for(transport, recordings, token, public_game=False):
                 try:
                     length=int(self.headers.get("Content-Length","0"))
                     if not 0<length<=1024:raise ValueError()
-                    identity=json.loads(self.rfile.read(length))["identity"].encode("utf-8")
+                    body=json.loads(self.rfile.read(length))
+                    identity=body["identity"].encode("utf-8")
+                    mode=body.get("mode",0)
+                    if type(mode)!=int or mode not in (0,1,2):raise ValueError()
                     if not 0<len(identity)<64 or not re.fullmatch(rb"web-[A-Za-z0-9_-]+",identity):raise ValueError()
                 except (ValueError,KeyError,TypeError,AttributeError):
                     return self.json(400,{"error":"Invalid browser volunteer request"})
@@ -823,14 +831,49 @@ def handler_for(transport, recordings, token, public_game=False):
                     now=time.monotonic()
                     transport.browser_preview_grants={key:value for key,value in transport.browser_preview_grants.items() if now-value[0]<120}
                     if len(transport.browser_preview_grants)>=8:return self.json(503,{"error":"Browser grant FIFO is full"})
-                    request_id=time.time_ns()
+                    request_id=secrets.randbits(63)
                     while request_id in transport.browser_preview_grants:request_id+=1
                     # This endpoint is the existing authenticated house bearer
                     # account; the native listener independently signs the link.
-                    if not transport.publish("browser_preview_join",BROWSER_PREVIEW_JOIN.pack(request_id,1,identity)):
+                    width=getattr(transport.ports["browser_preview_join"],"size",BROWSER_PREVIEW_JOIN.size)
+                    if mode and width!=BROWSER_LIVE_JOIN.size:return self.json(404,{"error":"Native live browser unavailable"})
+                    if mode:
+                        credential=body.get("credential","")
+                        if not isinstance(credential,str) or not re.fullmatch(r"[0-9a-f]{64}",credential) or identity!=b"web-live-"+hashlib.sha256(bytes.fromhex(credential)).hexdigest()[:32].encode("ascii"):return self.json(403,{"error":"Invalid actor capability"})
+                        owners=transport.browser_actor_sessions
+                        owner=owners.get(identity)
+                        if owner is not None and not secrets.compare_digest(owner[0],credential):return self.json(403,{"error":"Actor capability mismatch"})
+                    packet=BROWSER_LIVE_JOIN.pack(request_id,1,identity,mode) if width==BROWSER_LIVE_JOIN.size else BROWSER_PREVIEW_JOIN.pack(request_id,1,identity)
+                    if not transport.publish("browser_preview_join",packet):
                         return self.json(503,{"error":"Native browser grant FIFO is unavailable"})
                     transport.browser_preview_grants[request_id]=(now,None)
-                return self.json(202,{"result":f"/api/render/volunteer/{request_id}"})
+                    if mode:owners[identity]=(credential,request_id)
+                return self.json(202,{"result":f"/api/render/volunteer/{request_id}","session":str(request_id)})
+            if self.path in ("/api/live/control","/api/live/leave"):
+                try:
+                    length=int(self.headers.get("Content-Length","0"))
+                    if not 0<length<=1024:raise ValueError()
+                    body=json.loads(self.rfile.read(length));identity=body["identity"].encode("utf-8")
+                    session=int(body["session"]);credential=body["credential"]
+                    if not 0<session<2**63 or not re.fullmatch(rb"web-[A-Za-z0-9_-]+",identity) or len(identity)>=64:raise ValueError()
+                    if self.path.endswith("/control"):
+                        control=body["control"]
+                        if len(control)!=8 or any(type(x) not in (int,float) or not math.isfinite(x) for x in control):raise ValueError()
+                        if any(abs(x)>1 for x in control[:2]) or not 0<=control[6]<=63 or int(control[6])!=control[6] or control[7]!=1:raise ValueError()
+                        packet=BROWSER_LIVE_CONTROL.pack(4,0,identity,*control,session)
+                        ticket=None
+                    else:
+                        ticket=body["ticket"]
+                        if type(ticket)!=int or not 0<ticket<2**53:raise ValueError()
+                        packet=PLAYBACK_EVENT.pack(5,0,ticket,2**64-1,0.,0.,0.,identity,struct.pack("<Q",session))
+                except (ValueError,TypeError,KeyError,AttributeError,OverflowError):
+                    return self.json(400,{"error":"Invalid live player event"})
+                with transport.lock:
+                    owner=getattr(transport,"browser_actor_sessions",{}).get(identity)
+                    if owner is None or owner[1]!=session or not isinstance(credential,str) or not secrets.compare_digest(owner[0],credential):return self.json(403,{"error":"Actor capability mismatch"})
+                    if "playback_events" not in transport.ports or not transport.publish("playback_events",packet):return self.json(503,{"error":"Native player FIFO unavailable"})
+                    if ticket is not None:transport.results[ticket]=None
+                return self.json(202,{"accepted":True,**({"result":f"/api/results/{ticket}"} if ticket is not None else {})})
             if self.path=="/mcp/hal":
                 try:
                     length=int(self.headers.get("Content-Length","0"))
@@ -924,6 +967,9 @@ def handler_for(transport, recordings, token, public_game=False):
                         len(direction) != 3 or any(type(x) not in (float, int) or not math.isfinite(x) for x in direction) or
                         abs(math.hypot(*direction)-1.) > 1e-6):
                         raise ValueError("Invalid playback presentation")
+                    if identity.startswith(b"web-live-"):
+                        credential=frame.get("credential","")
+                        if not isinstance(credential,str) or not re.fullmatch(r"[0-9a-f]{64}",credential) or identity!=b"web-live-"+hashlib.sha256(bytes.fromhex(credential)).hexdigest()[:32].encode("ascii"):return self.json(403,{"error":"Invalid actor capability"})
                     values=(ticket, 2**64-1 if ordinal is None else ordinal, *direction, identity)
                     calibre=b""
                     if trigger:
@@ -1162,6 +1208,7 @@ def handler_for(transport, recordings, token, public_game=False):
                               "backbone_queue":"backbone_decision" in ports,
                               "object_decisions":"object_decision" in ports,
                               "browser_preview":"browser_preview_join" in ports and "browser_preview_grant" in ports,
+                              "browser_live":getattr(ports.get("browser_preview_join"),"size",0)==BROWSER_LIVE_JOIN.size and "playback_events" in ports,
                               "room_decisions":"room_decision_query" in ports or hasattr(transport,"cached_page")}
                 return self.json(200 if page else 202, page or {"state": "initializing"})
             if self.path == "/api/display":

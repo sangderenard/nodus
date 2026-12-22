@@ -234,11 +234,11 @@ private:
     }
 
     // ---- resolve: inputs and orders to the library on one wire, in order.
-    void send(std::uint64_t op, std::uint64_t address, const void* bytes, std::size_t n, std::uint64_t quota = 0) {
+    void send(std::uint64_t op, std::uint64_t address, const void* bytes, std::size_t n,std::uint64_t quota=0,bool library=true) {
         // The library writes a held state only at its held size: a state that changed size is removed first, and the
         // Write then puts it afresh (Write is Put for an address not held).
-        if (op == 1) held_.clear();
-        if (op == 8) {
+        if(library&&op==1)held_.clear();
+        if(library&&op==8) {
             const auto held = held_.find(address);
             if (held != held_.end() && held->second != n) send(3,address,nullptr,0);
             held_[address] = n;
@@ -251,16 +251,18 @@ private:
         std::vector<std::uint8_t> packet(sizeof(request)+n);
         std::memcpy(packet.data(),request.data(),sizeof(request));
         if (n) std::memcpy(packet.data()+sizeof(request),bytes,n);
-        const auto h = make_tensor(NODUS_DTYPE_U8,packet.data(),packet.size(),1);
-        if (!h) throw std::runtime_error("Cannot make a Phong library packet");
-        outbox_.push_back(h);
+        if(library) {
+            const auto h=make_tensor(NODUS_DTYPE_U8,packet.data(),packet.size(),1);
+            if(!h)throw std::runtime_error("Cannot make a Phong library packet");
+            outbox_.push_back(h);
+        }
         // The same packet goes on the mirror wire: the raster row takes the render job's inputs from its own port.
         if (op == 8) {
             const auto copy = make_tensor(NODUS_DTYPE_U8,packet.data(),packet.size(),1);
             if (copy) mirror_.push_back(copy);
         }
     }
-    void write_view(std::size_t feed, const std::vector<double>& packet) {
+    void write_view(std::size_t feed,const std::vector<double>& packet,bool library=true) {
         // No view yet: nothing held (an empty placeholder would only be resized by the first view). A view smaller than
         // the slot held is padded: the slot's first word is the view's length, and the raster reads only that much.
         if (packet.empty()) return;
@@ -271,12 +273,19 @@ private:
         std::vector<double> slot(words,0.);
         slot[0] = double(packet.size());
         std::copy(packet.begin(),packet.end(),slot.begin()+1);
-        send(8,a_.view+feed,slot.data(),slot.size()*sizeof(double));
+        send(8,a_.view+feed,slot.data(),slot.size()*sizeof(double),0,library);
     }
     void write_screen(int screen) {
         send(8,a_.screens+std::uint64_t(screen),&work_.screens[screen],sizeof(PhongScreen));
     }
     void resolve(const ToolRowPortAccess& port, const ToolTableObject& table) {
+        const bool mirror_connected=!port.connected||port.connected(port.host,phong_mirror_pin);
+        if(mirror_connected) {
+            while(!mirror_.empty()&&port.can_publish(port.host,phong_mirror_pin,1)&&port.publish(port.host,phong_mirror_pin,&mirror_.front(),sizeof(std::uint64_t)))mirror_.pop_front();
+            // Preserve accepted state changes on the native mirror FIFO.
+            // A downstream geometry consumer may apply lossless backpressure.
+            if(!mirror_.empty())return;
+        }
         const auto before = work_;
         std::size_t bytes{};
         // The worker the render job runs on: the card opens and every input takes its place.
@@ -337,7 +346,7 @@ private:
                 std::memcpy(object.data()+run.offset,record.data()+at,run.bytes);
                 at += run.bytes;
             }
-            if (whole && device_.device) send(8,a_.objects+head.object_class,object.data(),object.size());
+            if(whole)send(8,a_.objects+head.object_class,object.data(),object.size(),0,device_.device!=0);
         }
         // The draw's state inputs: the newest record on each wire becomes its library input.
         for (int k = 0; k < phong_state_inputs; ++k) {
@@ -356,7 +365,7 @@ private:
                 states_[k] = std::move(record);
                 arrived = true;
             }
-            if (arrived && device_.device) send(8,a_.state+std::uint64_t(k),states_[k].data(),states_[k].size());
+            if(arrived)send(8,a_.state+std::uint64_t(k),states_[k].data(),states_[k].size(),0,device_.device!=0);
         }
         // Drawn and failed orders, and the result of every packet, from the library.
         for (PhongSettled settled{}; port.consume(port.host,9,settled.data(),sizeof(settled),&bytes);) {
@@ -387,7 +396,7 @@ private:
                 continue;
             }
             views_[feed] = std::move(packet);
-            if (device_.device) write_view(feed,views_[feed]);
+            write_view(feed,views_[feed],device_.device!=0);
         }
         // The newest frame on each screen's wire becomes the render job's screen input.
         for (int screen : {0,1}) {
@@ -467,7 +476,7 @@ private:
                port.publish(port.host,phong_mirror_pin,&mirror_.front(),sizeof(std::uint64_t)))
             mirror_.pop_front();
         // A mirror nobody takes (no edge there, or full) keeps only the newest packets.
-        while (mirror_.size() > 512) { nodus_tensor_destroy(mirror_.front()); mirror_.pop_front(); }
+        if(!mirror_connected)while(mirror_.size()>512){nodus_tensor_destroy(mirror_.front());mirror_.pop_front();}
         if (std::memcmp(&before,&work_,sizeof(work_))) {
             ++work_.revision;
             port.publish(port.host,10,&work_,sizeof(work_));

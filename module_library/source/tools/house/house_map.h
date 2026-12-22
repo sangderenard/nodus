@@ -8,6 +8,7 @@
 //  20: the Avatar Projector's own copy of the state (F64 tensor), 21: the data dish's own copy.
 #include "row_settings.h"
 #include "projectile_signals.h"
+#include "walk_signals.h"
 
 #include <array>
 #include <cstddef>
@@ -40,6 +41,15 @@ struct MapOrder {
     std::array<double,3> feet{};
     std::array<char,64> identity{};
 };
+// An independent actor's completed physical movement, with the exact camera
+// that observed it. The map supplies the admitted actor slot on its output.
+struct MapActorMovement {
+    MapOrder order{};
+    std::array<double,3> eye{},direction{};
+    std::uint64_t actor_slot{UINT64_MAX};
+    std::uint64_t keyed{}; // 0 authored, 1 active live actor, 2 terminal physical seat
+};
+static_assert(sizeof(MapActorMovement)==184);
 // A use request resolved from native playback, before the map grants actor custody.
 // It names the same accepted feet as the preceding occupant move. No client-provided eye enters this record.
 struct MapUseCandidate {
@@ -65,10 +75,33 @@ struct LiveFireIntent {
 };
 using LiveUseIntent=LiveFireIntent;
 struct MapPlaybackEvent {
-    enum Kind : std::uint64_t { present, use, trigger };
+    enum Kind : std::uint64_t { present, use, trigger, live_enter, live_control, live_leave };
     Kind kind{present};
     MapUseCandidate frame{};
 };
+inline MapPlaybackEvent map_control_event(const KeyedActorControl& control,std::uint64_t session=0) {
+    MapPlaybackEvent event{};event.kind=MapPlaybackEvent::live_control;
+    static_assert(sizeof(KeyedActorControl)+sizeof(session)<=sizeof(MapUseCandidate));
+    auto* payload=reinterpret_cast<std::byte*>(&event.frame);
+    std::memcpy(payload,&control,sizeof(control));std::memcpy(payload+sizeof(control),&session,sizeof(session));return event;
+}
+inline KeyedActorControl map_control(const MapPlaybackEvent& event) {
+    KeyedActorControl control{};std::memcpy(&control,&event.frame,sizeof(control));return control;
+}
+inline std::uint64_t map_control_session(const MapPlaybackEvent& event) {
+    std::uint64_t session{};std::memcpy(&session,reinterpret_cast<const std::byte*>(&event.frame)+sizeof(KeyedActorControl),sizeof(session));return session;
+}
+struct MapLiveMode {
+    WalkActorIdentity identity{};
+    std::int64_t room{-1};
+    std::array<double,3> eye{},direction{};
+    std::uint64_t session{},return_ticket{};
+};
+inline MapPlaybackEvent map_mode_event(MapPlaybackEvent::Kind kind,const MapLiveMode& mode) {
+    MapPlaybackEvent event{};event.kind=kind;static_assert(sizeof(MapLiveMode)<=sizeof(MapUseCandidate));
+    std::memcpy(&event.frame,&mode,sizeof(mode));return event;
+}
+inline MapLiveMode map_mode(const MapPlaybackEvent& event){MapLiveMode mode{};std::memcpy(&mode,&event.frame,sizeof(mode));return mode;}
 // The Resident's entry: present, flags, room, feet, and the tag of the last move from Walk / Collide it applied.
 struct ResidentPlace {
     double present{}, flags{}, room{};
@@ -100,10 +133,13 @@ struct HouseMapSettings {
     std::vector<AvatarHitGroup> hit_groups;
     std::vector<std::string> learning_actors;
     bool circulation_enabled{};
+    bool keyed_live_actors{};
+    std::int64_t keyed_spawn_room{-1};
+    std::array<double,3> keyed_spawn_eye{},keyed_spawn_direction{};
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        if (!house::open_settings(w, house::magic("HMAP"), 4) || !w(local)(capacity)(identity_bytes).ok) return false;
-        return w(hit_groups)(learning_actors)(circulation_enabled).ok;
+        if (!house::open_settings(w, house::magic("HMAP"), keyed_live_actors?5:4) || !w(local)(capacity)(identity_bytes).ok) return false;
+        return w(hit_groups)(learning_actors)(circulation_enabled).ok && (!keyed_live_actors || w(keyed_live_actors)(keyed_spawn_room)(keyed_spawn_eye)(keyed_spawn_direction).ok);
     }
 };
 ITool* make_house_map();
