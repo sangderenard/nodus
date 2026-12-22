@@ -45,7 +45,7 @@ int main(int argc, char** argv) {
     if (argc > 2 && std::string(argv[2]) == "--abrupt") {
         GraphRunReport report(path.string(),"abrupt","Abrupt process test");
         const auto start=GraphRunReport::Clock::now();
-        report.start_clock(start);
+        CHECK(report.start_clock(start));
         report.offer(sample(0.999),start+1s,71);
         CHECK(wait_for_text(path,"\"s\":0.999000000"));
         std::quick_exit(42); // Simulate the process disappearing without flushing its normal finish.
@@ -67,11 +67,12 @@ int main(int argc, char** argv) {
         CHECK(wait_for_text(path,"\"status\":\"partial\""));
         CHECK(entry(read(path),"one").find("\"canvases\":[]") != std::string::npos);
         const auto start=GraphRunReport::Clock::now();
-        report.start_clock(start);
+        CHECK(report.start_clock(start,11));
+        CHECK(!report.start_clock(start+100ms,12));
         CHECK(report.due(start) && !report.due(start+100ms) && report.due(start+2s));
-        report.offer(sample(0.001),start+1s,20);
+        report.offer(sample(0.001),start+1s,31);
         CHECK(wait_for_text(path,"\"s\":0.001000000"));
-        report.offer(sample(0.123),start+4s,37);
+        report.offer(sample(0.123),start+4s,48);
         CHECK(wait_for_text(path,"\"s\":0.123000000"));
         report.finish(true);
     }

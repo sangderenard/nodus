@@ -3512,7 +3512,7 @@ void report_graph_checkpoint(NodusHeadlessGraph* g, std::chrono::steady_clock::t
         observed.canvas(g);
         observed.wires(g);
         if (!observed.snapshot.canvases.empty())
-            report->offer(std::move(observed.snapshot), now, g->clock_ticks.load(std::memory_order_relaxed));
+            report->offer(std::move(observed.snapshot), now, g->tick_id);
     } catch (...) {
         // Optional diagnostics cannot fault the scheduler. The writer's last complete
         // checkpoint remains readable if this observation could not be copied.
@@ -3732,6 +3732,11 @@ extern "C" int32_t nodus_headless_step(NodusHeadlessGraph* g, double dt) {
         if (level >= 2) std::abort();
     }
     if (g->clock_running.load(std::memory_order_acquire)) return 0;   // the graph's own clock advances it
+    if (g->graph_report) {
+        const auto now = std::chrono::steady_clock::now();
+        if (g->graph_report->start_clock(now, g->tick_id))
+            report_graph_checkpoint(g, now, true);
+    }
     g->contract_ports.pre_step();
     int32_t rc = gp_canvas_step(g->ctx, static_cast<float>(dt));
     // gp_canvas_step intentionally remains asynchronous for the interactive
@@ -3741,6 +3746,7 @@ extern "C" int32_t nodus_headless_step(NodusHeadlessGraph* g, double dt) {
     if (rc) ++g->tick_id;
     if (rc) serve_hook_ports(g);      // the quiescent boundary: the tick has run, the next has not begun
     g->contract_ports.post_step();
+    if (rc && g->graph_report) report_graph_checkpoint(g, std::chrono::steady_clock::now());
     return rc;
 }
 
@@ -3795,7 +3801,7 @@ extern "C" int32_t nodus_headless_clock_start(NodusHeadlessGraph* g, double peri
         const auto period = std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(period_s));
         auto last = clock::now();
         if (g->graph_report) {
-            g->graph_report->start_clock(last);
+            g->graph_report->start_clock(last, g->tick_id);
             report_graph_checkpoint(g, last, true);
             last = clock::now();
         }
@@ -3881,6 +3887,8 @@ extern "C" int32_t nodus_headless_graph_report_begin(NodusHeadlessGraph* g, cons
 
 extern "C" int32_t nodus_headless_graph_report_finish(NodusHeadlessGraph* g, int32_t complete) {
     if (!g || !g->graph_report || g->clock_running.load(std::memory_order_acquire)) return 0;
+    if (g->graph_report->started())
+        report_graph_checkpoint(g, g->graph_report->boundary(), true);
     g->graph_report->finish(complete != 0);
     g->graph_report.reset();
     return 1;

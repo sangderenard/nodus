@@ -844,8 +844,9 @@ NODUS_HEADLESS_API int32_t nodus_headless_set_module_timing_enabled(NodusHeadles
 NODUS_HEADLESS_API int32_t nodus_headless_get_module_timing(NodusHeadlessGraph* g, int32_t module,
     uint64_t* run_count, double* total_wall_seconds);
 // Optional interactive diagnostics. Begin before loading/starting the top graph, using a unique run id.
-// The graph's clock copies timing snapshots at its normal boundaries. A diagnostic thread updates the
-// existing HOUSE_RUN_GRAPH page until finish (after the normal clock stop). No graph is stepped here.
+// Native stepped execution and the graph's own clock copy timing snapshots at their normal boundaries.
+// A diagnostic thread updates the existing HOUSE_RUN_GRAPH page until finish after execution stops.
+// No additional graph ticks are performed for diagnostics.
 // A missing finish leaves the last partial checkpoint in the page. Finish with 0 records an incomplete session.
 NODUS_HEADLESS_API int32_t nodus_headless_graph_report_begin(NodusHeadlessGraph* g, const char* path,
     const char* run_id, const char* label);

@@ -281,12 +281,27 @@ int main(int argc, char** argv) {
     const uint16_t link_port = 47671;
 
     // The host, run to --ticks; while it runs, the restored contract port and the link listener take a connection.
+    const auto graph_report=(work/"graph-report.html").string();
+#ifdef _WIN32
+    _putenv_s("HOUSE_RUN_GRAPH",graph_report.c_str());
+    _putenv_s("HOUSE_RUN_ID","native-host-test");
+#else
+    setenv("HOUSE_RUN_GRAPH",graph_report.c_str(),1);
+    setenv("HOUSE_RUN_ID","native-host-test",1);
+#endif
     nodus::exec::Child child;
     std::string why, out;
     CHECK(child.start({exe, {"--canvas", canvas.string(), "--rate", "60", "--ticks", "600", "--offscreen",
                              "--acquire", std::string(kPrefix) + ":4:600",
                              "--link-host", "nh.link:mesh-x:" + std::to_string(link_port) + ":" + (work / "link.key").string()},
                        work.string(), {}}, why));
+#ifdef _WIN32
+    _putenv_s("HOUSE_RUN_GRAPH","");
+    _putenv_s("HOUSE_RUN_ID","");
+#else
+    unsetenv("HOUSE_RUN_GRAPH");
+    unsetenv("HOUSE_RUN_ID");
+#endif
     child.finish_input();
     std::string ready;
     for (auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(30); ready.empty() && child.running() && std::chrono::steady_clock::now() < give_up;) {
@@ -312,6 +327,11 @@ int main(int argc, char** argv) {
     std::printf("host exit %d; stdout:\n%s", child.exit_code(), out.c_str());
     CHECK(!child.running() && child.exit_code() == 0);
     CHECK(out.find("{\"ticks\": 600}") != std::string::npos);   // a text-mode line: \r\n on Windows, as run_canvas's is
+    const auto report=read_text(graph_report);
+    CHECK(report.find("\"id\":\"native-host-test\"")!=std::string::npos &&
+          report.find("\"status\":\"complete\"")!=std::string::npos &&
+          report.find("\"ticks\":600")!=std::string::npos &&
+          report.find("\"canvases\":[{")!=std::string::npos);
     CHECK(read_text(canvas) == saved);   // nothing changed it: not rewritten, every record kept
 
     // run_canvas's checks: each exits 2 before anything starts.

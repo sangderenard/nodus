@@ -27,16 +27,28 @@ public:
     GraphRunReport(const GraphRunReport&) = delete;
     GraphRunReport& operator=(const GraphRunReport&) = delete;
 
-    // Called only by the graph clock, before its first tick and afterwards at completed boundaries.
-    void start_clock(Clock::time_point now) { start_ = now; next_ = now; }
+    // Called by the graph scheduler before its first observed tick, for
+    // either native stepped execution or its autonomous clock.
+    bool start_clock(Clock::time_point now, uint64_t ticks = 0) {
+        if (started_) return false;
+        started_ = true;
+        start_ = now;
+        next_ = now;
+        boundary_ = now;
+        start_ticks_ = ticks;
+        return true;
+    }
+    bool started() const { return started_; }
+    Clock::time_point boundary() const { return boundary_; }
     bool due(Clock::time_point now, bool force = false) {
+        boundary_ = now;
         if (!force && now < next_) return false;
         next_ = now + std::chrono::seconds(2);
         return true;
     }
     void offer(Snapshot snapshot, Clock::time_point now, uint64_t ticks) {
         auto sample = std::make_shared<const Sample>(Sample{std::move(snapshot),
-            std::chrono::duration<double>(now - start_).count(), ticks});
+            std::chrono::duration<double>(now - start_).count(), ticks - start_ticks_});
         // There is at most one waiting sample. A slow disk never queues up work on the clock
         // or causes it to wait. The writer retains the frame it has taken until its write completes.
         latest_.store(std::move(sample), std::memory_order_release);
@@ -55,7 +67,9 @@ public:
 private:
     struct Sample { Snapshot snapshot; double seconds{}; uint64_t ticks{}; };
     const std::string path_, id_, label_;
-    Clock::time_point start_{}, next_{};
+    Clock::time_point start_{}, next_{}, boundary_{};
+    uint64_t start_ticks_{};
+    bool started_{};
     std::atomic<std::shared_ptr<const Sample>> latest_{};
     std::atomic<int> finished_{0};
     std::mutex wait_;
