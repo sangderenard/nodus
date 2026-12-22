@@ -448,14 +448,18 @@ private:
             if (port.consume(port.host,phong_panorama_pin,&request,sizeof(request),&bytes) && bytes==sizeof(request))
                 panorama_=request;
         }
-        if(scene_ready && device_.device && work_.finished>=work_.generation) {
-            const bool powered=*columns<std::int64_t>(table,"powered")!=0;
-            const auto generation=work_.generation;
+        const bool powered=*columns<std::int64_t>(table,"powered")!=0;
+        const auto generation=work_.generation;
+        if(scene_ready && device_.device && work_.finished>=generation)
             order(powered);
-            if(powered && work_.generation==generation && !panorama_ && !frame_due_ && !held_image_ &&
-               !(slime_frame_ && slime_seen_>slime_ordered_) && outbox_.empty() && mirror_.empty())
-                resolve_refinement(port);
-        }
+        // An archived exposure owns its retained package and distinct library
+        // workspace. Only actual pending live orders defer it; a headless
+        // live scene's delivery acknowledgements, adapter sample and idle
+        // raster mirror cannot be prerequisites for re-reading the archive.
+        if(powered && work_.finished>=generation && work_.generation==generation &&
+           !panorama_ && !frame_due_ && !held_image_ && !(slime_frame_ && slime_seen_>slime_ordered_) &&
+           outbox_.empty())
+            resolve_refinement(port);
         while (!outbox_.empty() && port.can_publish(port.host,0,1) &&
                port.publish(port.host,0,&outbox_.front(),sizeof(std::uint64_t)))
             outbox_.pop_front();

@@ -149,6 +149,7 @@ static void deferred_refinement_priority() {
     cfg.addresses={1,2,3,4,5,8,4096};
     cfg.addresses.panorama=500;
     cfg.addresses.devices.push_back({1,""});
+    cfg.scene_inputs=3;
     cfg.refinement_archive=archive.generic_string();
     MemoryOutputArchive setup;
     assert(cfg.serialize(setup));
@@ -169,8 +170,6 @@ static void deferred_refinement_priority() {
         p.run(*board,&table);
         for(int pin:{0,phong_mirror_pin})while(!p.outputs[pin].empty())nodus_tensor_destroy(p.take<std::uint64_t>(pin));
     };
-    p.send(8,NodusShellGpu{});
-    run();
     const ArchiveRefinementRequest near_request{{{71,0},3,0},8,4};
     const ArchiveRefinementRequest backbone{{{71,playback_panorama_frame},2,0},8,4};
     const ArchiveRefinementRequest slice{{{71,0},1,0},8,4};
@@ -232,7 +231,19 @@ static void deferred_refinement_priority() {
     cp.send(0,ArchiveNodeReference{71,0});
     cp.run(*candidates);
     assert(cp.outputs[3].empty()); // durable completed variant needs no duplicate request
+
+    // The archive is independently resident. It can proceed while a
+    // headless live renderer still has no adapter or scene acknowledgements.
+    run();
+    const auto headless=p.take<ArchiveRefinementSource>(phong_refinement_source_pin);
+    assert(headless.request.variant.quality==3 && headless.eye==camera.eye);
+    p.send(phong_refinement_pin,near_request);
+
     // Existing arrival and current frame are ordered before any deferred work.
+    p.send(8,NodusShellGpu{});
+    for(int i=0;i<3;++i)p.send(phong_delivery_pin+i,std::uint8_t{1});
+    // A live raster can have an idle scene mirror waiting for its next draw.
+    p.available[phong_mirror_pin]=false;
     p.send(phong_panorama_pin,panorama);
     p.send(3,PhongRequest{1280,720,1,0,41});
     run();
@@ -256,6 +267,8 @@ static void deferred_refinement_priority() {
     assert(selected_slice.request.variant.quality==1 && selected_slice.eye==camera.eye);
     run();
     assert(p.outputs[phong_refinement_source_pin].empty());
+    p.available[phong_mirror_pin]=true;
+    run();
     std::filesystem::remove_all(home);
 }
 
