@@ -17,6 +17,7 @@ import re
 import secrets
 import hashlib
 import shlex
+import select
 import shutil
 import socket
 from collections import deque
@@ -27,6 +28,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import house_live_socket
 from portal_catalog import load_portal_catalog
 
 
@@ -426,6 +428,14 @@ class GraphTransport:
     """
     def __init__(self, canvas, ports, map_path=None):
         self.lock = threading.Lock()
+        # Live sockets wait on this for new camera and geometry state.
+        self.changed = threading.Condition(self.lock)
+        self.generation = 0
+        self.live_cameras = {}
+        # A publisher wakes the relay, which owns every native socket.
+        self.woken, self.wake = socket.socketpair()
+        self.woken.setblocking(False)
+        self.wake.setblocking(False)
         self.stop = threading.Event()
         self.page = None
         self.display = None
@@ -529,7 +539,13 @@ class GraphTransport:
                 continue
 
     def publish(self, key, data):
-        return self.native_ready() and key in self.ports and self.ports[key].publish(data)
+        if not (self.native_ready() and key in self.ports and self.ports[key].publish(data)):
+            return False
+        try:
+            self.wake.send(b"\0")
+        except BlockingIOError:
+            pass    # a wake is already waiting
+        return True
 
     def native_ready(self):
         # A builder can bind a row's listening socket while laying a house.
@@ -580,10 +596,20 @@ class GraphTransport:
                                                   "eye":[x,y,z],"text":message.split(b"\0",1)[0].decode("utf-8","replace")}
                 if "data_geometry" in self.ports and not self.ports["data_geometry"].received_this_connection:
                     self.geometry_delivery.clear()
+                fresh=False
                 while (packet:=self.consume("data_geometry")) is not None:
                     self.geometry_delivery.accept(packet)
+                    fresh=True
+                map_state=None
                 while (packet:=self.consume("data_map_state")) is not None:
-                    self.map_state_packet=packet
+                    self.map_state_packet=map_state=packet
+                if map_state is not None:
+                    state=native_map_state(map_state)
+                    self.live_cameras=state[1] if state and state[1] is not None else {}
+                    fresh=True
+                if fresh:
+                    self.generation+=1
+                    self.changed.notify_all()
                 if "avatar_health" in self.ports and self.ports["avatar_health"].socket is None:self.avatar_health.clear()
                 while (packet:=self.consume("avatar_health",AVATAR_HEALTH.size)) is not None:
                     actor,volume,pressure,unconscious,reserved=AVATAR_HEALTH.unpack(packet)
@@ -622,7 +648,20 @@ class GraphTransport:
                     while (progress := self.consume("recording_progress",VCR_RECEIPT.size)) is not None:
                         ticket,frames,width,height,operation,status=VCR_RECEIPT.unpack(progress)
                         self.recording_progress[ticket]=frames
-            self.stop.wait(1 / 60)
+            self._await_house()
+
+    def _await_house(self):
+        """Sleep until the house sends, a publisher wakes the relay, or a reconnect is due."""
+        inbound=[port.socket for port in self.ports.values() if port.outgoing and port.socket is not None]
+        try:
+            if self.woken in select.select([self.woken,*inbound],[],[],1/60)[0]:
+                self.woken.recv(4096)
+        except (OSError,ValueError):
+            self.stop.wait(1/60)    # a port closed between the list and the wait
+
+    def live_camera(self,session,identity):
+        camera=self.live_cameras.get(session)
+        return camera if camera and camera["identity"].encode("utf-8")==identity else None
 
     def submit(self, ticket, room, portal, background=False, source_node=None):
         with self.lock:
@@ -703,6 +742,8 @@ class GraphTransport:
         self.stop.set()
         self.thread.join()
         for connection in self.ports.values():connection.close()
+        self.woken.close()
+        self.wake.close()
 
 
 def handler_for(transport, recordings, public_game=False):
@@ -1177,6 +1218,10 @@ def handler_for(transport, recordings, public_game=False):
                 return self.wfile.write(body)
             if not self.allowed():
                 return
+            if self.path=="/api/live/ws":
+                return house_live_socket.serve(
+                    self,transport,transport.live_camera,
+                    lambda identity,control,session:BROWSER_LIVE_CONTROL.pack(4,0,identity,*control,session))
             if match:=re.fullmatch(r"/api/render/volunteer/(\d{1,20})",self.path):
                 with transport.lock:
                     grant=getattr(transport,"browser_preview_grants",{}).get(int(match[1]))

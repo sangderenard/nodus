@@ -12,10 +12,12 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+from types import SimpleNamespace
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from house_remote import DECISION, PAGE_SIZE, RESULT, PLAYBACK_PRESENTED, PLAYBACK_TRIGGER, PLAYBACK_EVENT, OBJECT_REQUEST, HAL_ORDER, HAL_REPLY, GEOMETRY_HEADER, BROWSER_PREVIEW_JOIN, BROWSER_PREVIEW_GRANT, BROWSER_PREVIEW_PROGRAM, decode_browser_preview_grant, GeometryDelivery, GraphTransport, DataPort, decode_page, decode_result, handler_for, map_identities, archived_route
+from house_remote import DECISION, PAGE_SIZE, RESULT, PLAYBACK_PRESENTED, PLAYBACK_TRIGGER, PLAYBACK_EVENT, OBJECT_REQUEST, HAL_ORDER, HAL_REPLY, GEOMETRY_HEADER, BROWSER_PREVIEW_JOIN, BROWSER_PREVIEW_GRANT, BROWSER_PREVIEW_PROGRAM, decode_browser_preview_grant, GeometryDelivery, GraphTransport, DataPort, decode_page, decode_result, handler_for, map_identities, archived_route, native_map_state
 from portal_catalog import load_portal_catalog
 from http.server import ThreadingHTTPServer
 
@@ -136,8 +138,12 @@ class RemoteTransportTest(unittest.TestCase):
             body=struct.pack(f"<{len(state)}d",*state)
             return struct.pack("<8sIIIIQQ",b"NFRM001\0",2,1,0,0,len(body),len(state))+body
         fixture.map_state_packet=map_packet()
+        fixture.changed=threading.Condition(fixture.lock);fixture.generation=0
+        fixture.geometry_delivery=GeometryDelivery()
+        fixture.live_camera=lambda session,identity:GraphTransport.live_camera(
+            SimpleNamespace(live_cameras=native_map_state(fixture.map_state_packet)[1] or {}),session,identity)
         with tempfile.TemporaryDirectory() as folder:
-            server=ThreadingHTTPServer(("127.0.0.1",0),handler_for(fixture,Path(folder),"",True))
+            server=ThreadingHTTPServer(("127.0.0.1",0),handler_for(fixture,Path(folder),True))
             thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
             connection=http.client.HTTPConnection("127.0.0.1",server.server_port)
             def post(path,body):
@@ -166,6 +172,8 @@ class RemoteTransportTest(unittest.TestCase):
                 self.assertEqual(post("/api/live/control",body)[0],202)
                 port,packet=fixture.published.pop();self.assertEqual(port,"playback_events")
                 self.assertEqual(struct.unpack("<II64s8dQ",packet)[-1],request_id)
+                self.live_socket(fixture,server.server_port,dict(identity=identity,credential=credential,session=result["session"]),
+                                 request_id,map_packet(request_id))
                 self.assertEqual(post("/api/live/leave",dict(body,ticket=123))[0],202)
                 port,packet=fixture.published.pop();self.assertEqual(port,"playback_events")
                 self.assertEqual(PLAYBACK_EVENT.unpack(packet)[:4],(5,0,123,2**64-1))
@@ -175,6 +183,40 @@ class RemoteTransportTest(unittest.TestCase):
                 self.assertNotIn(0,fixture.results)
             finally:
                 connection.close();server.shutdown();server.server_close();thread.join()
+
+    def live_socket(self,fixture,port,player,session,map_packet):
+        with socket.create_connection(("127.0.0.1",port),timeout=5) as peer:
+            peer.sendall(b"GET /api/live/ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                         b"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+            stream=peer.makefile("rb")
+            self.assertIn(b"101",stream.readline())
+            headers=[]
+            while (line:=stream.readline())!=b"\r\n":headers.append(line.strip())
+            self.assertIn(b"Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",headers)
+            def send(opcode,payload):
+                mask=b"\1\2\3\4"
+                size=bytes([0x80|len(payload)]) if len(payload)<126 else bytes([0x80|126])+struct.pack(">H",len(payload))
+                peer.sendall(bytes([0x80|opcode])+size+mask+bytes(b^mask[i%4] for i,b in enumerate(payload)))
+            def receive():
+                first,size=stream.read(2)
+                if size==126:size=struct.unpack(">H",stream.read(2))[0]
+                return first&15,stream.read(size)
+            send(1,json.dumps(player).encode())
+            opcode,camera=receive()
+            self.assertEqual((opcode,camera[:4]),(2,b"CAM1"))
+            self.assertEqual(struct.unpack("<4sI6d",camera)[1:],(1,7.,1.65,8.,0.,0.,1.))
+            send(2,struct.pack("<8d",1.,0.,3.,0.,0.,0.,0.,1.))
+            keyframe=struct.pack("<4sIIIQQQQQ",b"SGD1",1,1,0,5,0,0,0,0)
+            with fixture.lock:
+                fixture.geometry_delivery.accept(keyframe);fixture.generation+=1;fixture.changed.notify_all()
+            send(1,b'{"geometry_after":0}')
+            self.assertEqual(receive(),(2,keyframe))
+            deadline=time.monotonic()+5
+            while not fixture.published and time.monotonic()<deadline:time.sleep(.01)
+            name,packet=fixture.published.pop()
+            self.assertEqual(name,"playback_events")
+            self.assertEqual(struct.unpack("<II64s8dQ",packet)[3:],(1.,0.,3.,0.,0.,0.,0.,1.,session))
+            send(8,b"")
 
     def test_browser_volunteer_relays_only_native_grant_and_frame(self):
         import base64

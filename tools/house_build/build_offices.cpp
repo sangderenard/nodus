@@ -37,6 +37,7 @@
 #include "house/freight_lift.h"
 #include "stack_fan_settings.h"
 #include "tcp_byte_stream_tool.h"
+#include "policy_port.h"
 #include "frame_tensor_packet_tool.h"
 
 #include <algorithm>
@@ -1446,6 +1447,10 @@ void lay_data_dish(HouseBuild& h) {
     if(!manifest)throw std::runtime_error("Cannot save native data dish port directory");
     if(h.has("map_native_head_peer"))lay_head_transport(h,canvas);
     refresh(machine);
+    const int policy=h.table(h.top,policy_table_name);
+    h.table_class(h.top,policy,classed("DataDishNetwork"));
+    h.power_board(h.top,policy,always_on(),{});
+    connect_policy_port(h.top,policy,h.row(h.top,policy,"tcp_byte_stream",saved(policy_stream_config())));
 }
 
 }  // namespace

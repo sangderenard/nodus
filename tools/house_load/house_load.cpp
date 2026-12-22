@@ -20,6 +20,7 @@
 #include "port_empty.h"
 #include "house/hdr_board.h"
 #include "common/tensors/abstraction/tensor_abi.h"
+#include "../house_build/policy_port.h"
 
 #include <chrono>
 #include <cstdlib>
@@ -484,6 +485,7 @@ int main(int argc, char** argv) {
     bool retain_source_seen=false;
     std::vector<std::string> plugin_sources;
     std::string nodus_root,module_library_root;
+    bool policy_port=false;
     double run_seconds = 0.0;
     for (int k = 2; k < argc; ++k) {
         const std::string a = argv[k];
@@ -502,6 +504,7 @@ int main(int argc, char** argv) {
             else if(!retention[spec.substr(0,separator)].insert(spec.substr(separator+1)).second)argc=0;
         }
         else if(a.rfind("--plugin-source=",0)==0)plugin_sources.push_back(a.substr(16));
+        else if(a=="--policy-port")policy_port=true;
         else if(a.rfind("--nodus-root=",0)==0)nodus_root=a.substr(13);
         else if(a.rfind("--module-library-root=",0)==0)module_library_root=a.substr(22);
         else argc = 0;
@@ -509,34 +512,64 @@ int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "usage: nodus_house_load <house.canvas> [--save=<house.canvas>] [--run=<seconds>]\n"
                              "       --plugin-source=<row.cpp> --nodus-root=<checkout> --module-library-root=<library> --save=<new.canvas>\n"
+                             "       --policy-port (with the two roots and --save): add the graph policy port on the root canvas\n"
                              "       --retain-from=<previous.canvas> --retain=<table-identity>:<field> [--retain=...] --save=<copy.canvas>\n");
         return 2;
     }
     if(!retain_export.empty()) {
-        if(!retain_from.empty()||!save_to.empty()||!plugin_sources.empty()||!nodus_root.empty()||!module_library_root.empty()||run_seconds!=0.)return 2;
+        if(!retain_from.empty()||!save_to.empty()||!plugin_sources.empty()||policy_port||!nodus_root.empty()||!module_library_root.empty()||run_seconds!=0.)return 2;
         try {export_fields(argv[1],retain_export,retention);return 0;}
         catch(const std::exception& error){std::fprintf(stderr,"house load: %s\n",error.what());return 1;}
     }
     if(!retain_from.empty()||!retention.empty()) {
-        if(!plugin_sources.empty()||!nodus_root.empty()||!module_library_root.empty()||run_seconds!=0.)return 2;
+        if(!plugin_sources.empty()||policy_port||!nodus_root.empty()||!module_library_root.empty()||run_seconds!=0.)return 2;
         try {retain_fields(argv[0],retain_from,argv[1],save_to,retention);return 0;}
         catch(const std::exception& error){std::fprintf(stderr,"house load: %s\n",error.what());return 1;}
     }
     // Native tool adoption by base id, then an ordinary load/save of the existing graph.
     // This path never runs the house or rewrites the input canvas.
-    if(!plugin_sources.empty()) {
+    if(!plugin_sources.empty()||policy_port) {
         if(nodus_root.empty()||module_library_root.empty()||save_to.empty()||run_seconds!=0.||
            std::filesystem::weakly_canonical(argv[1])==std::filesystem::weakly_canonical(save_to))return 2;
         std::vector<std::string> refreshed;
-        for(const auto& source:plugin_sources) {
+        const auto build=[&](const std::string& source) {
             char id[1024]{};
-            if(source.empty()||!nodus_headless_build_plugin_source(source.c_str(),nodus_root.c_str(),module_library_root.c_str(),id,sizeof(id))) {
+            if(source.empty()||!nodus_headless_build_plugin_source(source.c_str(),nodus_root.c_str(),module_library_root.c_str(),id,sizeof(id)))
+                return std::string();
+            return std::string(id);
+        };
+        for(const auto& source:plugin_sources) {
+            const auto id=build(source);
+            if(id.empty()) {
                 std::fprintf(stderr,"house load: cannot refresh plugin %s\n",source.c_str());return 1;
             }
             refreshed.emplace_back(id);
         }
+        const auto stream=policy_port?build(module_library_root+"/source/tools/tcp_byte_stream.cpp"):std::string();
+        if(policy_port&&stream.empty()){std::fprintf(stderr,"house load: cannot build the policy port's stream row\n");return 1;}
         auto* graph=nodus_headless_create();
-        const bool saved=graph&&nodus_headless_load_file(graph,argv[1])&&nodus_headless_save_file(graph,save_to.c_str());
+        bool saved=graph&&nodus_headless_load_file(graph,argv[1]);
+        NodusHeadlessGraph* held=nullptr;
+        if(saved&&policy_port&&nodus_headless_find_place(graph,(std::string("@")+house_build::policy_table_name).c_str(),&held)<0) {
+            try {
+                GP_CanvasModuleDesc desc{};
+                desc.w=420;desc.h=320;
+                std::snprintf(desc.label,sizeof(desc.label),"%s",house_build::policy_table_name);
+                const int table=nodus_headless_add_module(graph,&desc);
+                char given[1024]{};
+                MemoryOutputArchive settings;
+                if(table<0||!nodus_headless_claim_module_identity(graph,table,house_build::policy_table_name,given,sizeof(given))||
+                   !nodus_headless_set_module_stack_contract(graph,table,1)||!house_build::policy_stream_config().serialize(settings))
+                    throw std::runtime_error("Cannot lay the graph policy port table");
+                const int row=nodus_headless_bind_plugin_tool(graph,table,stream.c_str());
+                if(row<0||!nodus_headless_set_row_state(graph,table,row,settings.bytes.data(),settings.bytes.size()))
+                    throw std::runtime_error("Cannot put the stream row on the graph policy port");
+                house_build::connect_policy_port(graph,table,row);
+            } catch(const std::exception& error) {
+                std::fprintf(stderr,"house load: %s\n",error.what());saved=false;
+            }
+        }
+        saved=saved&&nodus_headless_save_file(graph,save_to.c_str());
         if(graph)nodus_headless_destroy(graph);
         if(!saved){std::fprintf(stderr,"house load: cannot save refreshed canvas %s\n",save_to.c_str());return 1;}
         for(const auto& id:refreshed)std::printf("house load: refreshed %s in %s\n",id.c_str(),save_to.c_str());

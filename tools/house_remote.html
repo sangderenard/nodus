@@ -110,6 +110,60 @@
   const browserPreview=document.querySelector("#browser-preview"), browserPreviewButton=document.querySelector("#browser-preview-toggle");
   let browserPreviewMounted=false,previewStop=null,liveMode=false, liveSession=null, liveStop=null, liveSending=false, liveTimer=null, liveMouse=[0,0], liveActions=0;
   let liveStateTimer=null, liveRenderer=null, livePose=null, liveFov=62;
+  // One socket carries the live player: controls up, the admitted camera and geometry deltas pushed down.
+  // Without it the page keeps the request-per-control path.
+  let liveSocket=null, livePlayer=null, livePackets=[], livePacketWaiter=null, liveGeometryAfter=null, liveInputFrame=0;
+  function receiveLive(event) {
+    if(typeof event.data==="string")return;
+    const view=new DataView(event.data),magic=view.getUint32(0,true);
+    if(magic===0x314d4143) {
+      if(!liveSession)return;
+      livePose={actor_slot:view.getUint32(4,true),eye:[8,16,24].map(at=>view.getFloat64(at,true)),direction:[32,40,48].map(at=>view.getFloat64(at,true))};
+      liveRenderer?.setView({...livePose,fov:liveFov});
+    } else if(magic===0x31444753) {
+      // A resubscription from zero starts at the next keyframe.
+      if(liveGeometryAfter===0n&&!livePackets.length&&view.getUint32(8,true)!==1)return;
+      livePackets.push(event.data);livePacketWaiter?.();
+    }
+  }
+  function openLiveSocket() {
+    const url=new URL("api/live/ws",location.href);url.protocol=url.protocol==="https:"?"wss:":"ws:";
+    return new Promise(resolve=>{
+      const socket=new WebSocket(url);socket.binaryType="arraybuffer";socket.onmessage=receiveLive;
+      socket.onopen=()=>resolve(socket);
+      socket.onclose=()=>{
+        resolve(null);
+        if(liveSocket!==socket)return;
+        liveSocket=null;livePacketWaiter?.();
+        if(liveSession&&livePlayer)void pollLiveState(liveSession);
+      };
+    });
+  }
+  function closeLiveSocket() {
+    const socket=liveSocket;liveSocket=null;livePlayer=null;livePackets=[];liveGeometryAfter=null;
+    livePacketWaiter?.();socket?.close();
+  }
+  // The renderer asks for the packet after a sequence; the socket has usually pushed it already.
+  async function liveRequest(url,options={}) {
+    const match=liveSocket&&/^\/api\/render\/geometry\/(\d+)$/.exec(url);
+    if(!match)return request(url,options);
+    const after=BigInt(match[1]);
+    if(after!==liveGeometryAfter){liveGeometryAfter=after;livePackets=[];liveSocket.send(`{"geometry_after":${after}}`);}
+    while(!livePackets.length&&liveSocket&&!options.signal?.aborted) {
+      await new Promise(resolve=>{
+        const done=()=>{options.signal?.removeEventListener("abort",done);resolve();};
+        livePacketWaiter=done;options.signal?.addEventListener("abort",done);
+      });
+      livePacketWaiter=null;
+    }
+    if(options.signal?.aborted)throw new DOMException("Aborted","AbortError");
+    const packet=livePackets.shift();
+    if(!packet){liveGeometryAfter=null;return request(url,options);}
+    liveGeometryAfter=new DataView(packet).getBigUint64(16,true);
+    return {status:200,arrayBuffer:async()=>packet};
+  }
+  // Input is sent as it happens, at most once per frame; the interval keeps held keys flowing.
+  const sendLiveSoon=()=>{if(liveSocket)liveInputFrame||=requestAnimationFrame(()=>{liveInputFrame=0;void liveControl();});};
   function disconnectLive() {
     if(!liveSession)return;
     const body=JSON.stringify({identity:avatarIdentity,credential:avatarCredential,session:liveSession,ticket:0});
@@ -128,13 +182,18 @@
     const forward=axis(["w","arrowup"],["s","arrowdown"]),side=axis(["d","arrowright"],["a","arrowleft"]);
     const magnitude=Math.max(1,Math.hypot(forward,side));
     const control=[forward/magnitude,side/magnitude,...liveMouse,0,0,flags,1];
+    if(liveSocket&&livePlayer) {
+      // A backed-up socket keeps accumulating here instead of queueing stale frames.
+      if(liveSocket.readyState!==WebSocket.OPEN||liveSocket.bufferedAmount>256)return;
+      liveMouse=[0,0];liveActions=0;liveSocket.send(new Float64Array(control));return;
+    }
     liveSending=true;liveMouse=[0,0];liveActions=0;
     try{await request("/api/live/control",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({identity:avatarIdentity,credential:avatarCredential,session:liveSession,control}),background:true});}
     catch(error){liveStatus.textContent=error.message;liveMouse[0]+=control[2];liveMouse[1]+=control[3];liveActions|=flags&48;}
     finally{liveSending=false;}
   }
-  document.addEventListener("keydown",event=>{if(!liveSession||!liveMode)return;const key=event.key.toLowerCase();if(["w","a","s","d","arrowup","arrowdown","arrowleft","arrowright","shift"," ","c","e"].includes(key)){event.preventDefault();liveKeys.add(key);if(key==="e"&&!event.repeat)liveActions|=16;}});
-  document.addEventListener("keyup",event=>liveKeys.delete(event.key.toLowerCase()));
+  document.addEventListener("keydown",event=>{if(!liveSession||!liveMode)return;const key=event.key.toLowerCase();if(["w","a","s","d","arrowup","arrowdown","arrowleft","arrowright","shift"," ","c","e"].includes(key)){event.preventDefault();liveKeys.add(key);if(key==="e"&&!event.repeat)liveActions|=16;if(!event.repeat)sendLiveSoon();}});
+  document.addEventListener("keyup",event=>{if(liveKeys.delete(event.key.toLowerCase()))sendLiveSoon();});
   window.addEventListener("blur",clearLiveInput);
   for(const button of liveTouch.querySelectorAll("button")) {
     const release=event=>{
@@ -146,6 +205,7 @@
       event.preventDefault();button.setPointerCapture(event.pointerId);
       if(button.dataset.liveKey!==undefined){touchPointers.set(event.pointerId,button.dataset.liveKey);liveKeys.add(button.dataset.liveKey);}
       else liveActions|=Number(button.dataset.liveAction);
+      sendLiveSoon();
     });
     for(const event of ["pointerup","pointercancel","lostpointercapture"])button.addEventListener(event,release);
   }
@@ -156,15 +216,15 @@
       event.preventDefault();liveView.setPointerCapture(event.pointerId);
       lookPointer={id:event.pointerId,x:event.clientX,y:event.clientY};return;
     }
-    if(document.pointerLockElement===liveView)liveActions|=32;else liveView.requestPointerLock?.();
+    if(document.pointerLockElement===liveView){liveActions|=32;sendLiveSoon();}else liveView.requestPointerLock?.();
   });
   liveView.addEventListener("pointermove",event=>{
     if(!liveSession||lookPointer?.id!==event.pointerId)return;
     liveMouse[0]+=event.clientX-lookPointer.x;liveMouse[1]+=event.clientY-lookPointer.y;
-    lookPointer.x=event.clientX;lookPointer.y=event.clientY;
+    lookPointer.x=event.clientX;lookPointer.y=event.clientY;sendLiveSoon();
   });
   for(const event of ["pointerup","pointercancel","lostpointercapture"])liveView.addEventListener(event,e=>{if(lookPointer?.id===e.pointerId)lookPointer=null;});
-  document.addEventListener("mousemove",event=>{if(liveSession&&document.pointerLockElement===liveView){liveMouse[0]+=event.movementX;liveMouse[1]+=event.movementY;}});
+  document.addEventListener("mousemove",event=>{if(liveSession&&document.pointerLockElement===liveView){liveMouse[0]+=event.movementX;liveMouse[1]+=event.movementY;sendLiveSoon();}});
   liveView.addEventListener("wheel",event=>{
     if(!liveSession||!livePose)return;
     event.preventDefault();liveFov=Math.max(20,Math.min(100,liveFov+Math.sign(event.deltaY)*3));
@@ -194,15 +254,18 @@
         await request("/api/presented",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({...join,recording:cameraPose.recording,frame:cameraPose.frame??null,direction})});
         Object.assign(join,{ticket:cameraPose.recording,ordinal:cameraPose.frame??null,direction});
       }
-      liveRenderer=await createStudioPhongLiveRenderer({canvas:liveView,request,status:message=>{liveStatus.textContent=message;},onError:error=>{
+      liveSocket=await openLiveSocket();
+      liveRenderer=await createStudioPhongLiveRenderer({canvas:liveView,request:liveRequest,status:message=>{liveStatus.textContent=message;},onError:error=>{
         disconnectLive();liveStop?.();liveStatus.textContent=error.message;
       }});
       const admission=await request("/api/live/join",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(join)}).then(r=>r.json());
       liveSession=admission.session;
-      liveStop=()=>{clearInterval(liveTimer);clearTimeout(liveStateTimer);liveRenderer?.close();liveRenderer=null;livePose=null;liveSession=null;clearLiveInput();liveReturn.hidden=liveTouch.hidden=liveHint.hidden=true;liveMode=false;liveButton.disabled=false;};
+      liveStop=()=>{clearInterval(liveTimer);clearTimeout(liveStateTimer);closeLiveSocket();liveRenderer?.close();liveRenderer=null;livePose=null;liveSession=null;clearLiveInput();liveReturn.hidden=liveTouch.hidden=liveHint.hidden=true;liveMode=false;liveButton.disabled=false;};
       sessionStorage.setItem("marbleLiveActive","1");closePanorama();canvas.hidden=video.hidden=true;liveView.hidden=false;liveReturn.hidden=false;liveTouch.hidden=false;exits.hidden=respawnButton.hidden=interactionControls.hidden=true;
-      liveHint.hidden=false;liveTimer=setInterval(liveControl,1000/60);void pollLiveState(liveSession);
-    }catch(error){liveRenderer?.close();liveRenderer=null;liveMode=false;liveButton.disabled=false;liveStatus.textContent=error.message;}
+      liveHint.hidden=false;liveTimer=setInterval(liveControl,1000/60);
+      if(liveSocket){livePlayer={identity:avatarIdentity,credential:avatarCredential,session:liveSession};liveSocket.send(JSON.stringify(livePlayer));}
+      else void pollLiveState(liveSession);
+    }catch(error){closeLiveSocket();liveRenderer?.close();liveRenderer=null;liveMode=false;liveButton.disabled=false;liveStatus.textContent=error.message;}
   });
   liveReturn.addEventListener("click",async()=>{
     if(!liveSession||busy)return;
@@ -215,7 +278,7 @@
       admittedLeave=true;liveStatus.textContent="Recording your settled location…";
       for(;;){const response=await request(admitted.result);if(response.status===202){await delay(500);continue;}const result=await response.json();if(!result.panorama)throw Error("The settled location could not be recorded");
         liveStop?.();sessionStorage.removeItem("marbleLiveActive");liveView.hidden=liveReturn.hidden=true;liveMode=false;exits.hidden=false;await showPanorama(result);await readDecisions();await readRecordings();break;}
-    }catch(error){liveStatus.textContent=error.message;if(!admittedLeave){liveSession=session;liveTouch.hidden=false;liveTimer=setInterval(liveControl,1000/60);void pollLiveState(session);}else liveStop?.();}
+    }catch(error){liveStatus.textContent=error.message;if(!admittedLeave){liveSession=session;liveTouch.hidden=false;liveTimer=setInterval(liveControl,1000/60);if(!liveSocket)void pollLiveState(session);}else liveStop?.();}
     finally{busy=false;liveReturn.disabled=false;}
   });
   browserPreviewButton.addEventListener("click",async event=>{
