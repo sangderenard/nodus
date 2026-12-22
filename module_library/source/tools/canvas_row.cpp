@@ -29,7 +29,6 @@ constexpr size_t kKidBytes = 32;
 constexpr uint32_t kMaxReaders = 4096;
 constexpr uint32_t kSnapshotMagic = 0x3153434E, kSnapshotVersion = 2;
 constexpr uint64_t kCanvasRowMaxBytes = uint64_t(1) << 32;
-constexpr size_t kTokenBytesMax = 256;
 constexpr int32_t kMetaRecordWords = 16;            // GP_META_RECORD_WORDS
 constexpr int32_t kMetaRecordsKept = 1024;          // a group FIFO's ring (table_abi_meta_feed.inl)
 
@@ -233,6 +232,7 @@ bool CanvasRow::adopt(const std::vector<uint8_t>& snap) {
             if (is_ring_port(name)) continue;   // the stack's way in and out (ring_in, ring_out): no row port
             Port p;
             p.name = name;
+            p.contact = contact;
             p.into_canvas = direction == 1;     // GP_CANVAS_PORT_IN
             p.tensor = nodus_headless_canvas_port_carries_tensors(graph, name) == 1;
             ports.push_back(std::move(p));
@@ -259,6 +259,7 @@ void* CanvasRow::nested_canvas() {
         if (is_ring_port(name)) continue;   // the stack's way in and out: no row port
         Port p;
         p.name = name;
+        p.contact = contact;
         p.into_canvas = direction == 1;     // GP_CANVAS_PORT_IN
         p.tensor = nodus_headless_canvas_port_carries_tensors(canvas_, name) == 1;
         ports_.push_back(std::move(p));
@@ -472,6 +473,28 @@ void CanvasRow::execute_stack(ToolStackContext& context) {
     else if (canvas_) host(context);
 }
 
+// A declared canvas boundary forwards the token extent of its actual
+// child-side FIFO. The cached index is checked against the declared root
+// contact because graph editing can move or replace edges. Query its current
+// configured width so a contract change is reflected without a new row.
+size_t CanvasRow::token_bytes(Port& p) const {
+    const auto root=nodus_headless_canvas_root_module(canvas_);
+    const auto matches=[&](int32_t edge) {
+        GP_CanvasEdgeDesc desc{};
+        int32_t type{};
+        return edge>=0 && nodus_headless_get_edge(canvas_,edge,&desc,&type) &&
+            (p.into_canvas?(desc.a_module==root && desc.a_contact_idx==p.contact):
+                           (desc.b_module==root && desc.b_contact_idx==p.contact));
+    };
+    if(!matches(p.edge)) {
+        p.edge=-1;
+        for(int32_t edge=0,n=nodus_headless_get_edge_count(canvas_);edge<n;++edge)
+            if(matches(edge)){p.edge=edge;break;}
+    }
+    NodusHeadlessFifoConfig fifo{};
+    if(p.edge<0 || !nodus_headless_get_edge_fifo_config(canvas_,p.edge,&fifo) || fifo.token_bytes<=0)return 0;
+    return static_cast<size_t>(fifo.token_bytes);
+}
 void CanvasRow::host(ToolStackContext& context) {
     const ToolRowPortAccess* rp = context.row_ports;
     // The table's stack into the canvas (its ring_in): packed whole, one tensor, as an 8228 lobe hands a machine the
@@ -493,14 +516,18 @@ void CanvasRow::host(ToolStackContext& context) {
     // Into the canvas: what waits on each Argument port, while the canvas takes it.
     for (size_t i = 0; i < ports_.size(); ++i) {
         Port& p = ports_[i];
-        if (!p.into_canvas) continue;
+        if (!p.into_canvas || !rp || !rp->consume) continue;
+        const auto capacity=token_bytes(p);
         for (;;) {
             if (p.held.empty()) {
-                if (!rp || !rp->consume) break;
-                uint8_t token[kTokenBytesMax];
+                if (!capacity) break;
+                p.held.resize(capacity);
                 size_t got = 0;
-                if (!rp->consume(rp->host, static_cast<int32_t>(i), token, sizeof(token), &got) || !got) break;
-                p.held.assign(token, token + got);
+                if (!rp->consume(rp->host, static_cast<int32_t>(i), p.held.data(), capacity, &got) || !got) {
+                    p.held.clear();
+                    break;
+                }
+                p.held.resize(got);
             }
             if (!nodus_headless_canvas_port_publish(canvas_, p.name.c_str(), p.held.data(), p.held.size())) break;
             p.held.clear();
@@ -528,14 +555,19 @@ void CanvasRow::host(ToolStackContext& context) {
     // Out of the canvas: what reached each OUT port, while the row's Return port edge can take it.
     for (size_t i = 0; i < ports_.size(); ++i) {
         Port& p = ports_[i];
-        if (p.into_canvas || !rp || !rp->publish || !rp->can_publish) continue;
+        if (p.into_canvas || !rp || !rp->publish || !rp->can_publish ||
+            !rp->can_publish(rp->host, static_cast<int32_t>(i), 1)) continue;
+        const auto capacity=token_bytes(p);
         while (rp->can_publish(rp->host, static_cast<int32_t>(i), 1)) {
             if (p.held.empty()) {
-                uint8_t token[kTokenBytesMax];
+                if (!capacity) break;
+                p.held.resize(capacity);
                 size_t got = 0;
-                if (!nodus_headless_canvas_port_consume(canvas_, p.name.c_str(), token, sizeof(token), &got) || !got)
+                if (!nodus_headless_canvas_port_consume(canvas_, p.name.c_str(), p.held.data(), capacity, &got) || !got) {
+                    p.held.clear();
                     break;
-                p.held.assign(token, token + got);
+                }
+                p.held.resize(got);
             }
             if (!rp->publish(rp->host, static_cast<int32_t>(i), p.held.data(), p.held.size())) break;   // held for next time
             p.held.clear();

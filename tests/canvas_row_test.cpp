@@ -21,6 +21,7 @@
 #include "../module_library/source/tools/canvas_row.cpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -673,6 +674,112 @@ void custody_case(const std::filesystem::path& dir) {
 }
 
 
+// A large typed raw value crosses both declared canvas boundaries without
+// a tensor wrapper. The native child echoes one exact 312-byte FIFO packet.
+constexpr size_t wide_bytes=312;
+class WideEcho final : public ITool {
+public:
+    const char* id_cstr() const noexcept override{return "test.canvas.wide.echo";}
+    const char* name_cstr() const noexcept override{return "Wide echo";}
+    void initialize(const ToolInitContext&) override{}
+    void shutdown() override{}
+    void tick(double,HostAPI&) override{}
+    void render(RenderContext&) override{}
+    int32_t row_port_count() const override{return 2;}
+    ToolRowPort row_port(int32_t index) const override {
+        return {index==0?ToolPortKind::Argument:ToolPortKind::Return,index==0?0.f:1.f,.5f,
+                index==0?"in":"out",wide_bytes};
+    }
+    void execute_stack(ToolStackContext& ctx) override {
+        ctx.succeeded=true;
+        const auto* ports=ctx.row_ports;
+        if(!ports || !ports->can_publish(ports->host,1,1))return;
+        std::array<uint8_t,wide_bytes> packet{};
+        size_t got{};
+        if(ports->consume(ports->host,0,packet.data(),packet.size(),&got)) {
+            CHECK(got==packet.size());
+            CHECK(ports->publish(ports->host,1,packet.data(),got));
+        }
+    }
+};
+struct WidePorts {
+    using Packet=std::array<uint8_t,wide_bytes>;
+    std::deque<Packet> input;
+    std::vector<Packet> output;
+    bool refuse=true;
+    ToolRowPortAccess access() {
+        ToolRowPortAccess ports{};
+        ports.host=this;
+        ports.consume=[](void* host,int32_t pin,void* out,size_t capacity,size_t* got)->int32_t {
+            auto& self=*static_cast<WidePorts*>(host);
+            if(pin!=0 || self.input.empty() || capacity<wide_bytes)return 0;
+            std::memcpy(out,self.input.front().data(),wide_bytes);
+            self.input.pop_front();*got=wide_bytes;return 1;
+        };
+        ports.publish=[](void* host,int32_t pin,const void* bytes,size_t count)->int32_t {
+            auto& self=*static_cast<WidePorts*>(host);
+            if(self.refuse || pin!=1 || count!=wide_bytes)return 0;
+            Packet packet{};
+            std::memcpy(packet.data(),bytes,count);
+            self.output.push_back(packet);
+            return 1;
+        };
+        ports.can_publish=[](void*,int32_t pin,int32_t)->int32_t{return pin==1;};
+        return ports;
+    }
+};
+void wide_boundary_case(const std::filesystem::path& dir) {
+    static const bool registered=tool_registry_global().register_tool(
+        {"test.canvas.wide.echo","Wide echo",ToolCaps::None,{},[]{
+            return ToolRegistry::Factory::result_type(new WideEcho,[](ITool* row){delete row;});
+        }});
+    CHECK(registered);
+    auto* child=nodus_headless_create();
+    CHECK(child);
+    if(!child)return;
+    const auto in=nodus_headless_declare_canvas_port(child,"in",kCanvasPortIn,1);
+    const auto out=nodus_headless_declare_canvas_port(child,"out",kCanvasPortOut,1);
+    const auto root=nodus_headless_canvas_root_module(child);
+    const auto echo=add_module(child,"wide echo");
+    const auto row=nodus_headless_bind_plugin_tool(child,echo,"test.canvas.wide.echo");
+    const NodusHeadlessFifoConfig fifo{wide_bytes,1,0,-1,2,0,0};
+    const GP_CanvasEdgeDesc input{root,in,echo,kRowPortBase+row*kRowPortStride};
+    const GP_CanvasEdgeDesc output{echo,kRowPortBase+row*kRowPortStride+1,root,out};
+    const auto first=nodus_headless_add_edge(child,&input,0),last=nodus_headless_add_edge(child,&output,0);
+    CHECK(first>=0 && last>=0 && nodus_headless_configure_edge_fifo(child,first,&fifo) &&
+          nodus_headless_configure_edge_fifo(child,last,&fifo));
+    const auto file=dir/"wide-child.canvas";
+    CHECK(nodus_headless_save_file(child,file.string().c_str()));
+    nodus_headless_destroy(child);
+    const auto state=row_state_of(read_file(file));
+    nodus::canvas_row::CanvasRow canvas;
+    MemoryInputArchive settings(state);
+    CHECK(canvas.deserialize(settings));
+    CHECK(canvas.row_port_count()==2);
+    WidePorts ports;
+    std::vector<WidePorts::Packet> expected;
+    for(unsigned n=0;n<5;++n) {
+        WidePorts::Packet packet{};
+        for(size_t i=0;i<packet.size();++i)packet[i]=uint8_t(n*19+i*31);
+        expected.push_back(packet);ports.input.push_back(packet);
+    }
+    const auto tick=[&] {
+        RawStackFrame frame{};raw_stack_init_frame(frame,4096);
+        const auto access=ports.access();
+        ToolStackContext context{};context.stack.raw=&frame;context.row_ports=&access;context.dt=1./60.;
+        canvas.execute_stack(context);
+        CHECK(context.succeeded);
+        raw_stack_free_mask(frame);
+        if(frame.backend)gp_mem_backend_release(frame.backend);
+    };
+    for(int i=0;i<3;++i)tick();
+    CHECK(ports.output.empty() && !ports.input.empty());
+    ports.refuse=false;
+    for(int i=0;i<25 && ports.output.size()<expected.size();++i)tick();
+    CHECK(ports.input.empty() && ports.output==expected);
+    std::printf("wide canvas boundary: %zu of %zu complete %zu-byte packets in order after backpressure\n",
+                ports.output.size(),expected.size(),wide_bytes);
+}
 // The parts of a saved row (NCR1 v4) around its snapshot: the bytes before its size, the snapshot, the held tokens.
 struct SavedParts {
     std::vector<uint8_t> head, snapshot, held;
@@ -975,6 +1082,10 @@ int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: canvas_row_test <work dir>\n"); return 2; }
     const auto dir = std::filesystem::path(argv[1]) / ("canvas_row_test_" + std::to_string(::time(nullptr)));
     std::filesystem::create_directories(dir);
+    if (argc==3 && std::string(argv[2])=="--wide-boundary") {
+        wide_boundary_case(dir);
+        return failures?1:0;
+    }
     const std::string row_id = headless_rows::build_named("canvas_row", dir / "module_library");
     if (row_id.empty()) return 2;
     const char* tool_id = row_id.c_str();
@@ -985,6 +1096,7 @@ int main(int argc, char** argv) {
     run_case(tool_id, dir, -1, "respects the tick:");
     run_case(tool_id, dir, 3, "free-runs:");
     custody_case(dir);
+    wide_boundary_case(dir);
     path_case(dir);
     tensor_custody_case(dir);
     across_case(tool_id, dir);
