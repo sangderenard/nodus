@@ -15,8 +15,9 @@
 using namespace studio::machines;
 
 int main(int argc,char** argv) {
-    const auto root=std::filesystem::temp_directory_path() /
+    const auto home=std::filesystem::temp_directory_path() /
         ("nodus-vcr-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto root=home/"vcr";
     auto vcr=std::unique_ptr<ITool>(make_vcr_capture());
     MemoryOutputArchive saved;
     const bool geometry=argc>1 && std::string_view(argv[argc-1])=="geometry";
@@ -24,7 +25,7 @@ int main(int argc,char** argv) {
     const std::string ffmpeg=argc>1 && std::string_view(argv[1])!="environment" && std::string_view(argv[1])!="geometry"?argv[1]:"";
     const bool tiny=ffmpeg.empty() || argc>2;
     const std::uint64_t width=tiny?3:32, height=tiny?2:16;
-    assert((VcrSettings{root.generic_string(),ffmpeg,std::uint8_t(geometry?2:environment?1:0)}.serialize(saved)));
+    assert((VcrSettings{root.generic_string(),ffmpeg,std::uint8_t(geometry?2:environment?1:0),geometry && !ffmpeg.empty()}.serialize(saved)));
     MemoryInputArchive input(saved.bytes);
     assert(vcr->deserialize(input));
     house_test::Ports pins;
@@ -192,7 +193,74 @@ int main(int argc,char** argv) {
         assert(pose_file.read(reinterpret_cast<char*>(&pose),sizeof(pose)) && pose.request.ticket==25 &&
                pose.request.room==9 && pose.request.eye==eye && pose.render_generation==7);
         pose_file.close();
+        if(geometry) {
+            const auto coarse_path=root/"take-25"/"panorama.webp";
+            const auto read_file=[](const std::filesystem::path& file) {
+                std::ifstream in(file,std::ios::binary);
+                return std::vector<std::uint8_t>((std::istreambuf_iterator<char>(in)),{});
+            };
+            const auto coarse=read_file(coarse_path);
+            GeometryArchive source;
+            source.configure((home/"geometry-log").generic_string());
+            GeometryHeader h;
+            h.version=2;h.flags=geometry_keyframe;h.sequence=base.source_stream;h.pose_count=1;
+            std::vector<PoseChange> poses{{0,pose_replace,GeometryPose{}}};
+            const std::array<std::uint8_t,4> material{1,2,3,4};
+            const std::array<GeometryRenderInput,1> state{{{40,material}}};
+            auto packet=geometry_tensor(h,poses,{},state);
+            assert(packet && source.append(packet,h));
+            nodus_tensor_destroy(packet);
+            h.flags=0;h.base_sequence=h.sequence;h.sequence=base.sequence;
+            packet=geometry_tensor(h,{},{},state);
+            assert(packet && source.append(packet,h));
+            nodus_tensor_destroy(packet);
+            source.configure({});
+
+            // A variant for take 25 remains eligible after take 26 has finished.
+            send(VcrOrder{26,0,VcrOperation::begin});
+            const std::uint64_t frame_shape[]{height,width,4};
+            const auto later_frame=nodus_tensor_create(NODUS_DTYPE_U8,3,frame_shape);
+            assert(later_frame && nodus_tensor_write(later_frame,0,expected.data(),height*width*4)==height*width*4);
+            send(VcrOrder{26,later_frame,VcrOperation::frame,1,RecordedCameraPose{1,{0.,0.,0.},{0.,0.,1.},1,0}},sky,base);
+            send(VcrOrder{26,0,VcrOperation::finish});
+            for(int i=0;i<5000 && pins.outputs[1].size()<3;++i) {
+                pins.run(*vcr);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            for(int i=0;i<3;++i)assert(pins.take<VcrReceipt>(1).status==1);
+
+            const auto middle=archived_node(root,{25,1});
+            assert(middle && middle->environment && middle->geometry_index);
+            pins.available[5]=true;
+            const PanoramaVariantKey key{{25,1},2,0};
+            const auto variant_image=[&](RecordedSky environment) {
+                const std::uint64_t variant_shape[]{4,8,4};
+                const auto token=nodus_tensor_create(NODUS_DTYPE_U8,3,variant_shape);
+                const std::vector<std::uint8_t> rgba(4*8*4,88);
+                assert(token && nodus_tensor_write(token,0,rgba.data(),rgba.size())==rgba.size());
+                return PanoramaVariantFrame{key,{{PanoramaRequest{25,middle->eye,-1,8,4},token,42},environment,base}};
+            };
+            pins.send(4,variant_image(sky)); // wrong historical sky must fail
+            for(int i=0;i<100 && pins.outputs[5].empty();++i)pins.run(*vcr);
+            assert(pins.take<PanoramaVariantReceipt>(5).status==0);
+            const auto destination=root/"take-25"/"variants"/panorama_variant_name(key,8);
+            assert(!std::filesystem::exists(destination));
+            pins.send(4,variant_image(*middle->environment));
+            for(int i=0;i<5000 && pins.outputs[5].empty();++i) {
+                pins.run(*vcr);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            const auto variant_receipt=pins.take<PanoramaVariantReceipt>(5);
+            assert(variant_receipt.status==1 && variant_receipt.variant.node.frame_ordinal==1 && variant_receipt.width==8);
+            assert(std::filesystem::file_size(destination/"panorama.webp")>0);
+            assert(std::filesystem::file_size(destination/"variant.native")==sizeof(RecordedPanoramaVariant));
+            const auto variant_bytes=read_file(destination/"panorama.webp");
+            pins.send(4,variant_image(*middle->environment));
+            for(int i=0;i<100 && pins.outputs[5].empty();++i)pins.run(*vcr);
+            assert(pins.take<PanoramaVariantReceipt>(5).status==0);
+            assert(read_file(coarse_path)==coarse && read_file(destination/"panorama.webp")==variant_bytes);
+        }
     }
     vcr->shutdown();
-    std::filesystem::remove_all(root);
+    std::filesystem::remove_all(home);
 }

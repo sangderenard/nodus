@@ -13,6 +13,10 @@ struct PlaybackPresented {
     std::array<char,64> identity{};
 };
 inline constexpr std::uint64_t playback_panorama_frame=std::numeric_limits<std::uint64_t>::max();
+struct ArchiveNodeReference {
+    std::uint64_t take_ticket{}, frame_ordinal{playback_panorama_frame};
+};
+static_assert(sizeof(ArchiveNodeReference)==16);
 static_assert(sizeof(PlaybackPresented)==104 && std::is_trivially_copyable_v<PlaybackPresented>);
 // A reliable click on a presented frame. `frame.direction` is the actual world ray
 // through the clicked pixel, which need not be the camera's central direction.

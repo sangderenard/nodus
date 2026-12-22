@@ -3,27 +3,32 @@
 #include "pather_signals.h"
 #include "heavens_ephemeris.h"
 #include "data_dish.h"
+#include "playback_signals.h"
 
 namespace studio::machines {
 struct VcrSettings {
     std::string directory;
     std::string ffmpeg;
     std::uint8_t record_environment{};
+    bool record_variants{};
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        const auto version=record_environment?3u:ffmpeg.empty()?1u:2u;
+        const auto version=record_variants?4u:record_environment?3u:ffmpeg.empty()?1u:2u;
         return house::open_settings(w,house::magic("HVCR"),version) && w(directory).ok &&
-            (version==1 || w(ffmpeg).ok) && (version<3 || w(record_environment).ok);
+            (version==1 || w(ffmpeg).ok) && (version<3 || w(record_environment).ok) &&
+            (version<4 || (record_environment==2 && !ffmpeg.empty() && w(record_variants).ok));
     }
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
         std::uint32_t tag{}, version{};
-        if (!r(tag)(version).ok || tag!=house::magic("HVCR") || version<1 || version>3) return false;
+        if (!r(tag)(version).ok || tag!=house::magic("HVCR") || version<1 || version>4) return false;
         if (!r(directory).ok || directory.empty()) return false;
         ffmpeg.clear();
         record_environment=0;
+        record_variants=false;
         return (version==1 || (r(ffmpeg).ok && (version>=3 || !ffmpeg.empty()))) &&
-            (version<3 || (r(record_environment).ok && record_environment<=2));
+            (version<3 || (r(record_environment).ok && record_environment<=2)) &&
+            (version<4 || (r(record_variants).ok && record_variants && record_environment==2 && !ffmpeg.empty()));
     }
 };
 
@@ -122,6 +127,32 @@ struct PanoramaFrame {
 };
 struct PanoramaExposureFrame { PanoramaFrame frame{}; RecordedSky environment{}; };
 struct PanoramaGeometryFrame { PanoramaFrame frame{}; RecordedSky environment{}; RecordedGeometryReference geometry{}; };
+// Native retained output for a trusted arrival or traversal time slice.
+// Quality and exposure variant identifiers are selected by the native draw
+// order; dimensions distinguish tiers without altering the coarse node.
+struct PanoramaVariantKey {
+    ArchiveNodeReference node{};
+    std::uint32_t quality{}, exposure_variant{};
+};
+struct PanoramaVariantFrame {
+    PanoramaVariantKey variant{};
+    PanoramaGeometryFrame exposure{};
+};
+struct PanoramaVariantReceipt {
+    PanoramaVariantKey variant{};
+    std::uint32_t width{}, height{}, status{}, reserved{};
+};
+struct RecordedPanoramaVariant {
+    std::uint32_t magic{house::magic("VCQV")}, version{1};
+    PanoramaVariantReceipt receipt{};
+};
+static_assert(sizeof(PanoramaVariantKey)==24 && sizeof(PanoramaVariantFrame)==336 &&
+              sizeof(PanoramaVariantReceipt)==40 && sizeof(RecordedPanoramaVariant)==48);
+inline std::string panorama_variant_name(const PanoramaVariantKey& variant,std::uint32_t width) {
+    const auto node=variant.node.frame_ordinal==playback_panorama_frame?
+        std::string("arrival"):"slice-"+std::to_string(variant.node.frame_ordinal);
+    return node+"-q"+std::to_string(variant.quality)+"-e"+std::to_string(variant.exposure_variant)+"-w"+std::to_string(width);
+}
 struct RecordedPanoramaEnvironment {
     std::uint32_t magic{house::magic("VCEP")}, version{1};
     std::uint64_t ticket{}, render_generation{};

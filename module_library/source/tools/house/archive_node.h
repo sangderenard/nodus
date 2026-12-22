@@ -12,11 +12,6 @@
 #include <optional>
 
 namespace studio::machines {
-struct ArchiveNodeReference {
-    std::uint64_t take_ticket{}, frame_ordinal{playback_panorama_frame};
-};
-static_assert(sizeof(ArchiveNodeReference)==16);
-
 struct ArchiveNodeSource {
     ArchiveNodeReference reference{};
     std::array<double,3> eye{};

@@ -1,4 +1,5 @@
 #include "house/vcr_capture.h"
+#include "house/archive_node.h"
 #include "house/video_profile.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 #include "exec_row.h"
@@ -35,6 +36,9 @@ class VcrCapture final : public ITool {
     RecordedGeometryReference panorama_geometry_{};
     std::optional<PanoramaReceipt> panorama_receipt_;
     bool panorama_sent_{};
+    std::optional<PanoramaVariantKey> panorama_variant_;
+    std::optional<PanoramaVariantReceipt> variant_receipt_;
+    std::filesystem::path panorama_directory_,variant_destination_;
 public:
     const char* id_cstr() const noexcept override { return "vcr_capture"; }
     const char* name_cstr() const noexcept override { return "VCR Capture"; }
@@ -49,14 +53,17 @@ public:
         settings_=std::move(settings);
         return true;
     }
-    int32_t row_port_count() const override { return 4; }
+    int32_t row_port_count() const override { return settings_.record_variants?6:4; }
     ToolRowPort row_port(int32_t pin) const override {
         if (!pin) return {ToolPortKind::Argument,0.f,.5f,"record stream",
             std::uint32_t(settings_.record_environment==2?sizeof(VcrGeometryOrder):settings_.record_environment?sizeof(VcrExposureOrder):sizeof(VcrOrder))};
         if (pin==1) return {ToolPortKind::Return,1.f,.5f,"record receipt",sizeof(VcrReceipt)};
         if (pin==2) return {ToolPortKind::Argument,0.f,.8f,"panorama image",
             std::uint32_t(settings_.record_environment==2?sizeof(PanoramaGeometryFrame):settings_.record_environment?sizeof(PanoramaExposureFrame):sizeof(PanoramaFrame))};
-        return {ToolPortKind::Return,1.f,.8f,"panorama receipt",sizeof(PanoramaReceipt)};
+        if(pin==3)return {ToolPortKind::Return,1.f,.8f,"panorama receipt",sizeof(PanoramaReceipt)};
+        if(settings_.record_variants && pin==4)return {ToolPortKind::Argument,0.f,.9f,"retained panorama variant",sizeof(PanoramaVariantFrame)};
+        if(settings_.record_variants && pin==5)return {ToolPortKind::Return,1.f,.9f,"variant receipt",sizeof(PanoramaVariantReceipt)};
+        return {};
     }
     void execute_stack(ToolStackContext& context) override {
         context.succeeded=true;
@@ -70,6 +77,8 @@ public:
             if (!p.can_publish(p.host,3,1) || !p.publish(p.host,3,&*panorama_receipt_,sizeof(PanoramaReceipt))) return;
             panorama_receipt_.reset();
         }
+        if(variant_receipt_ && p.can_publish(p.host,5,1) &&
+           p.publish(p.host,5,&*variant_receipt_,sizeof(PanoramaVariantReceipt)))variant_receipt_.reset();
         if (panorama_) { advance_panorama(); return; }
         if (!compressed_active_ && !output_.is_open() && p.can_publish(p.host,3,1)) {
             PanoramaGeometryFrame image{};
@@ -79,6 +88,7 @@ public:
                 if (bytes!=expected) throw std::runtime_error("Invalid panorama image packet");
                 panorama_environment_=image.environment;
                 panorama_geometry_=image.geometry;
+                panorama_directory_=take_;
                 start_panorama(image.frame);
                 return;
             }
@@ -214,6 +224,87 @@ private:
             failed_|=bool(error) || !geometry_frames_;
         }
     }
+    void finish_panorama_receipt(const PanoramaRequest& request,bool success) {
+        if(!panorama_variant_) {
+            panorama_receipt_=PanoramaReceipt{request.ticket,success?1u:0u};
+            return;
+        }
+        PanoramaVariantReceipt receipt{*panorama_variant_,request.width,request.height,success?1u:0u,0};
+        std::error_code error;
+        if(success) {
+            const RecordedPanoramaVariant recorded{house::magic("VCQV"),1,receipt};
+            std::ofstream meta(panorama_directory_/"variant.native",std::ios::binary);
+            meta.write(reinterpret_cast<const char*>(&recorded),sizeof(recorded));
+            meta.close();
+            if(meta && !std::filesystem::exists(variant_destination_,error) && !error)
+                std::filesystem::rename(panorama_directory_,variant_destination_,error);
+            else error=std::make_error_code(std::errc::file_exists);
+            success=bool(meta) && !error;
+        }
+        if(!success) {
+            // Only this encoder's known files in its exclusively created stage
+            // directory are removed. The coarse take and prior variants stay.
+            for(const char* name:{"panorama.webp.part","panorama.webp","panorama.json.part","panorama.json",
+                    "panorama.pose.part","panorama.pose","panorama.environment.part","panorama.environment",
+                    "panorama.geometry.part","panorama.geometry","variant.native"})
+                std::filesystem::remove(panorama_directory_/name,error);
+            std::filesystem::remove(panorama_directory_,error);
+        }
+        receipt.status=success?1u:0u;
+        variant_receipt_=receipt;
+        panorama_variant_.reset();
+        variant_destination_.clear();
+        panorama_directory_.clear();
+    }
+
+    void take_variant(const ToolRowPortAccess& p) {
+        if(!settings_.record_variants || compressed_active_ || variant_receipt_ || !p.can_publish(p.host,5,1))return;
+        PanoramaVariantFrame variant{};
+        std::size_t bytes{};
+        if(!p.consume(p.host,4,&variant,sizeof(variant),&bytes))return;
+        if(bytes!=sizeof(variant))throw std::runtime_error("Invalid native panorama variant packet");
+        const auto& image=variant.exposure;
+        const auto& request=image.frame.request;
+        const auto archive=std::filesystem::u8path(settings_.directory);
+        const auto source=archived_node(archive,variant.variant.node);
+        const auto geometry_log=archive.parent_path()/"geometry-log";
+        const bool matching=source && source->environment && source->geometry && source->geometry_index &&
+            request.ticket==variant.variant.node.take_ticket && source->eye==request.eye &&
+            (source->room<0 || source->room==request.room) &&
+            image.geometry.source_stream==source->geometry->source_stream &&
+            image.geometry.sequence==source->geometry->sequence &&
+            std::memcmp(&image.environment,&*source->environment,sizeof(RecordedSky))==0 &&
+            geometry_archive_render_inputs(geometry_log,*source->geometry).has_value() &&
+            geometry_archive_render_inputs(geometry_log,{source->geometry->source_stream,source->geometry_index->keyframe_sequence}).has_value();
+        const auto reject=[&]() {
+            if(image.frame.pixels)nodus_tensor_destroy(image.frame.pixels);
+            variant_receipt_=PanoramaVariantReceipt{variant.variant,request.width,request.height,0,0};
+        };
+        if(!matching || !variant.variant.quality || !image.frame.render_generation ||
+           !request.height || request.width!=2*request.height || request.width>8192) {
+            reject();
+            return;
+        }
+        const auto variants=archive/("take-"+std::to_string(request.ticket))/"variants";
+        const auto destination=variants/panorama_variant_name(variant.variant,request.width);
+        std::error_code error;
+        std::filesystem::create_directories(variants,error);
+        if(error || std::filesystem::exists(destination,error) || error) {
+            reject();
+            return;
+        }
+        const auto stage=variants/(destination.filename().generic_string()+".part-"+std::to_string(image.frame.render_generation));
+        if(!std::filesystem::create_directory(stage,error) || error) {
+            reject();
+            return;
+        }
+        panorama_variant_=variant.variant;
+        panorama_environment_=image.environment;
+        panorama_geometry_=image.geometry;
+        panorama_directory_=stage;
+        variant_destination_=destination;
+        start_panorama(image.frame);
+    }
     void start_panorama(PanoramaFrame frame) {
         struct Owner {
             std::uint64_t handle;
@@ -221,30 +312,30 @@ private:
         } pixels{frame.pixels};
         const auto& request=frame.request;
         NodusTensorDesc desc{};
-        if (!request.ticket || request.ticket!=state_.ticket || !state_.status || settings_.ffmpeg.empty() ||
+        if (!request.ticket || (!panorama_variant_ && (request.ticket!=state_.ticket || !state_.status)) || settings_.ffmpeg.empty() ||
             !pixels.handle || nodus_tensor_describe(pixels.handle,&desc)!=NODUS_OK || desc.dtype!=NODUS_DTYPE_U8 ||
             desc.rank!=3 || desc.shape[2]!=4 || desc.shape[0]!=request.height || desc.shape[1]!=request.width ||
             !request.height || request.width!=2*request.height || request.width>8192) {
-            panorama_receipt_=PanoramaReceipt{request.ticket,0};
+            finish_panorama_receipt(request,false);
             return;
         }
         pending_bytes_.emplace_back(std::size_t(request.width)*request.height*4,'\0');
         auto& rgba=pending_bytes_.back();
         if (nodus_tensor_read(pixels.handle,0,rgba.data(),rgba.size())!=static_cast<int64_t>(rgba.size())) {
             pending_bytes_.clear();
-            panorama_receipt_=PanoramaReceipt{request.ticket,0};
+            finish_panorama_receipt(request,false);
             return;
         }
         nodus::exec::Program program{settings_.ffmpeg,
             {"-hide_banner","-loglevel","error","-nostdin","-n","-f","rawvideo","-pixel_format","rgba",
              "-video_size",std::to_string(request.width)+"x"+std::to_string(request.height),"-i","pipe:0",
              "-frames:v","1","-c:v","libwebp","-lossless","1","-pix_fmt","bgra","-f","webp","panorama.webp.part"},
-            take_.generic_string(),nodus::exec::declared_core_roots(),{settings_.directory}};
+            panorama_directory_.generic_string(),nodus::exec::declared_core_roots(),{settings_.directory}};
         std::string why;
         if (!encoder_.start(program,why,true)) {
             std::fprintf(stderr,"[VCR] Panorama encoder: %s\n",why.c_str());
             pending_bytes_.clear();
-            panorama_receipt_=PanoramaReceipt{request.ticket,0};
+            finish_panorama_receipt(request,false);
             return;
         }
         frame.pixels=0;
@@ -263,14 +354,14 @@ private:
         std::error_code error;
         bool success=panorama_sent_ && encoder_.exit_code()==0;
         if (success) {
-            const auto size=std::filesystem::file_size(take_/"panorama.webp.part",error);
+            const auto size=std::filesystem::file_size(panorama_directory_/"panorama.webp.part",error);
             success=!error && size>0;
-            if (success) std::filesystem::rename(take_/"panorama.webp.part",take_/"panorama.webp",error);
+            if (success) std::filesystem::rename(panorama_directory_/"panorama.webp.part",panorama_directory_/"panorama.webp",error);
             success=success && !error;
         }
         if (success) {
             const auto& request=panorama_->request;
-            const auto partial=take_/"panorama.json.part";
+            const auto partial=panorama_directory_/"panorama.json.part";
             std::ofstream file(partial,std::ios::binary);
             file<<std::setprecision(17)<<"{\"ticket\":"<<request.ticket<<",\"room\":"<<request.room
                 <<",\"eye\":["<<request.eye[0]<<","<<request.eye[1]<<","<<request.eye[2]<<"]"
@@ -280,39 +371,39 @@ private:
             if(settings_.record_environment==2)write_geometry(file,panorama_geometry_);
             file<<"}\n";
             file.close();
-            if (file) std::filesystem::rename(partial,take_/"panorama.json",error);
+            if (file) std::filesystem::rename(partial,panorama_directory_/"panorama.json",error);
             success=bool(file) && !error;
             if (success) {
                 const RecordedPanoramaPose pose{house::magic("VCPP"),1,request,panorama_->render_generation};
-                const auto native_partial=take_/"panorama.pose.part";
+                const auto native_partial=panorama_directory_/"panorama.pose.part";
                 std::ofstream native(native_partial,std::ios::binary);
                 native.write(reinterpret_cast<const char*>(&pose),sizeof(pose));
                 native.close();
-                if (native) std::filesystem::rename(native_partial,take_/"panorama.pose",error);
+                if (native) std::filesystem::rename(native_partial,panorama_directory_/"panorama.pose",error);
                 success=bool(native) && !error;
             }
             if(success && settings_.record_environment) {
                 const RecordedPanoramaEnvironment environment{house::magic("VCEP"),1,request.ticket,
                     panorama_->render_generation,panorama_environment_};
-                const auto native_partial=take_/"panorama.environment.part";
+                const auto native_partial=panorama_directory_/"panorama.environment.part";
                 std::ofstream native(native_partial,std::ios::binary);
                 native.write(reinterpret_cast<const char*>(&environment),sizeof(environment));
                 native.close();
-                if(native)std::filesystem::rename(native_partial,take_/"panorama.environment",error);
+                if(native)std::filesystem::rename(native_partial,panorama_directory_/"panorama.environment",error);
                 success=bool(native) && !error;
             }
             if(success && settings_.record_environment==2) {
                 const RecordedPanoramaGeometry geometry{house::magic("VCPG"),1,request.ticket,
                     panorama_->render_generation,panorama_geometry_};
-                const auto native_partial=take_/"panorama.geometry.part";
+                const auto native_partial=panorama_directory_/"panorama.geometry.part";
                 std::ofstream native(native_partial,std::ios::binary);
                 native.write(reinterpret_cast<const char*>(&geometry),sizeof(geometry));
                 native.close();
-                if(native)std::filesystem::rename(native_partial,take_/"panorama.geometry",error);
+                if(native)std::filesystem::rename(native_partial,panorama_directory_/"panorama.geometry",error);
                 success=bool(native) && !error;
             }
         }
-        panorama_receipt_=PanoramaReceipt{panorama_->request.ticket,success?1u:0u};
+        finish_panorama_receipt(panorama_->request,success);
         encoder_.stop();
         panorama_.reset();
         pending_bytes_.clear();
@@ -438,7 +529,7 @@ private:
         if (finishing_) { complete_encoded(); return; }
         if (pending_frame_) { accept_encoded_frame(); return; }
         VcrGeometryOrder exposure{};
-        if(!take_order(p,exposure))return;
+        if(!take_order(p,exposure)) { take_variant(p); return; }
         const auto& order=exposure.order;
         switch (order.operation) {
             case VcrOperation::begin: {
