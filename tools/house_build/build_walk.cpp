@@ -546,6 +546,7 @@ void lay_walker(HouseBuild& h) {
     // scheduled idle slices, leaving live work and the window asynchronous.
     if (h.pather_installed()) {
         nav.locate_stair_treads(settings.world.surfaces);
+        nav.live_pose_backup=h.has("map_view_rack");
         const auto card=walk_board.substr(0,walk_board.rfind('.'))+".pather";
         const int pt=h.table(canvas,card);
         h.table_class(canvas,pt,std::string("nodus.table-class.v1\nclass Pather\n")+kPowerBoardFields);
@@ -556,6 +557,12 @@ void lay_walker(HouseBuild& h) {
                 "bytes "+std::to_string(sizeof(navigation::Position))+" slots 1 keep 1 on_change 1 empty skip");
         if(nav.door_opening_count)h.cable("@"+walk_board+".walk_collide:door openings > @"+card+".pather:door openings",
                 "bytes 8 slots 4 type abstract-tensor dtype 16 empty skip");
+        if(nav.live_pose_backup) {
+            auto views=h.lines_of("map_view_rack");std::string camera;
+            if(views.size()!=1||!(views.front()>>std::quoted(camera)))throw std::runtime_error("Missing live navigation geometry backup");
+            h.cable("@"+camera+".rack_camera:navigation poses > @"+card+".pather:geometry backup",
+                    "bytes 8 slots 4 keep 0 type abstract-tensor dtype 16 empty skip");
+        }
         if(h.has("map_hal_panel"))h.cable("@"+walk_board+".walk_collide:Resident navigation > @"+card+".pather:Resident navigation",
                 "bytes "+std::to_string(sizeof(navigation::ResidentNavigationReport))+" slots 4 empty skip");
         boundary_in(canvas,"pather_query",pt,port(chip,2),fifo(sizeof(navigation::Query),8));

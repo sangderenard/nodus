@@ -1,6 +1,7 @@
 #include "house/hal_navigation.h"
 #include "house/journey_follow.h"
 #include "house/pather.h"
+#include "house/pose_change.h"
 #include "house/walk_collide.h"
 #include "canvas_abi.h"
 #include "house_row_test_ports.h"
@@ -38,7 +39,7 @@ int main() {
                {"east",{{{0,0,-2},{2,0,0},{0,0,4}}}}};
     map.doors={{0,1,{0,0,0}}};
     map.door_opening_count=1;
-    Door physical_door;physical_door.pose=1;physical_door.panels=1;physical_door.axis={0,1,0};physical_door.open=90.;
+    Door physical_door;physical_door.pose=1;physical_door.panels=1;physical_door.axis={0,1,0};physical_door.hinge={0.,0.,-.45};physical_door.open=90.;
     Collider leaf;leaf.pose=1;leaf.center={0,1.,0};leaf.radius={.03,1.,.45};leaf.axes={Vec{1,0,0},Vec{0,1,0},Vec{0,0,1}};
     map.moving_leaves.push_back({0,0,physical_door,{leaf}});
     Routes routes;routes.install(map);
@@ -165,5 +166,32 @@ int main() {
     text_ports.send(5,actual_supply);command(3,"go east");
     CHECK(!text_ports.outputs[4].empty());
     CHECK(text_ports.take<HalNavigationReply>(4).status==HalNavigationStatus::refused&&text_ports.outputs[3].empty());
+    // The actual native Pather refuses to consume a route until its initial
+    // geometry backup arrives, then replaces a moved non-door obstacle from
+    // the latest pose on that same FIFO.
+    Card movable;
+    movable.rooms=map.rooms;movable.doors=map.doors;movable.live_pose_backup=true;
+    Collider partition;partition.pose=1;partition.center={0,1.5,0};partition.radius={.1,1.5,2.};
+    partition.axes={Vec{1,0,0},Vec{0,1,0},Vec{0,0,1}};partition.update(identity);
+    movable.solids={partition};
+    MemoryOutputArchive moved_bytes;CHECK(movable.serialize(moved_bytes));
+    MemoryInputArchive moved_source(moved_bytes.bytes);
+    std::unique_ptr<ITool> moving_path(NODUS_PLUGIN_FACTORY_NAME());CHECK(moving_path->deserialize(moved_source));
+    Ports moving_ports;moving_ports.available[6]=true;
+    moving_ports.send(0,resident.position);moving_ports.send(5,JourneyRequest{101,0,0});moving_ports.run(*moving_path);
+    CHECK(moving_ports.inputs[5].size()==1&&moving_ports.outputs[6].empty());
+    auto distant=identity;distant[12]=10.f;
+    moving_ports.send(19,pose_changes_tensor({{1,pose_replace,distant}}));
+    for(int i=0;i<1000&&moving_ports.outputs[6].empty();++i)moving_ports.run(*moving_path);
+    CHECK(!moving_ports.outputs[6].empty());
+    auto path=moving_ports.take<std::uint64_t>(6);JourneyHeader moving_plan{};
+    CHECK(nodus_tensor_read(path,0,&moving_plan,sizeof(moving_plan))==sizeof(moving_plan));nodus_tensor_destroy(path);
+    CHECK(moving_plan.ticket==101&&moving_plan.action==JourneyAction::approach_portal&&moving_plan.count>1);
+    moving_ports.send(19,pose_changes_tensor({{1,pose_replace,identity}}));
+    moving_ports.send(5,JourneyRequest{102,0,0});
+    for(int i=0;i<1000&&moving_ports.outputs[6].empty();++i)moving_ports.run(*moving_path);
+    CHECK(!moving_ports.outputs[6].empty());path=moving_ports.take<std::uint64_t>(6);
+    CHECK(nodus_tensor_read(path,0,&moving_plan,sizeof(moving_plan))==sizeof(moving_plan));nodus_tensor_destroy(path);
+    CHECK(moving_plan.ticket==102&&moving_plan.action==JourneyAction::blocked&&moving_plan.count==0);
     std::cout<<"HAL native supplies, admitted text portal request, actual continuous walker arrival and power-off refusal passed\n";
 }

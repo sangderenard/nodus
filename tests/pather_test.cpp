@@ -408,6 +408,30 @@ int main(int argc,char** argv) {
         while(!search.step(object_card,4096)){}
         const auto forward=object_routes.complete_journey(front,search);
         CHECK(!forward.empty() && forward.back()[2]>3.75);
+        // The archived click still identifies the same rack, now moved east.
+        // Routing and the final viewing point use the current physical poses.
+        auto moving_card=object_card;moving_card.solids[0].pose=1;moving_card.object_occluders[0].pose=1;
+        Routes moving_routes;moving_routes.install(moving_card);
+        moving_routes.observe({source[0],source[1],source[2],WalkActor::eye_height});
+        const PoseLookup live=[](int pose)->std::optional<Mat> {
+            if(pose==3)return studio::machines::pose_hidden();
+            auto m=identity;if(pose==1||pose==2)m[12]=1.f;return m;
+        };
+        auto snapshot=moving_card.live_obstacles({},-1,live);
+        CHECK(snapshot.replaced.contains(1)&&snapshot.dynamic.size()==1);
+        const auto moving_front=moving_routes.begin_object_journey(click,search,source,poses,
+            std::move(snapshot.dynamic),false,std::move(snapshot.replaced),live);
+        CHECK(moving_front.action==JourneyAction::approach_object&&moving_front.threshold[0]==4.);
+        while(!search.step(moving_card,4096)){}
+        const auto moving_forward=moving_routes.complete_journey(moving_front,search);
+        CHECK(!moving_forward.empty()&&std::abs(moving_forward.back()[0]-4.)<.2);
+        // A raw surface hit also follows its actual local surface transform.
+        moving_card.object_faces.clear();moving_routes.install(moving_card);
+        moving_routes.observe({source[0],source[1],source[2],WalkActor::eye_height});
+        snapshot=moving_card.live_obstacles({},-1,live);
+        const auto moving_surface=moving_routes.begin_object_journey(click,search,source,poses,
+            std::move(snapshot.dynamic),false,std::move(snapshot.replaced),live);
+        CHECK(moving_surface.action==JourneyAction::approach_object&&std::abs(moving_surface.threshold[0]-4.)<.01);
         click.side=ObjectSide::opposite;
         const auto back=object_routes.begin_object_journey(click,search,source,poses);
         CHECK(back.action==JourneyAction::approach_object && std::string(back.object)=="lab/rack.back_panel");

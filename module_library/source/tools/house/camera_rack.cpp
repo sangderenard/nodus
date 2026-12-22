@@ -271,6 +271,7 @@ const char* board_pin_name(int kind, int32_t pin) {
         case 25: return "bake walker";
         case 26: return "phong_bake";
         case 27: return "player lens";
+        case 28: return "navigation poses";
         default: return nullptr;
         }
     case 3: switch (pin) {
@@ -472,7 +473,7 @@ class Camera final : public Board {
 public:
     // Settings: its CameraRackSetup (instance count, group members and defaults, optics shape and profiles, head
     // placements, the sampled-visibility and Phong flags).
-    Camera() : Board(2,28) { apply(); }
+    Camera() : Board(2,29) { apply(); }
 private:
     house::Writer& save(house::Writer& w) const override {
         return s_.write(w);
@@ -504,6 +505,12 @@ private:
         s.video_feeds = (feeds & 1) != 0;
         s.ordered_video = (feeds & 2) != 0;
         s.independent_bake = (feeds & 4) != 0;
+        if(feeds&8) {
+            if(!r(s.navigation_pose_ids).ok || s.navigation_pose_ids.empty() ||
+               !std::ranges::is_sorted(s.navigation_pose_ids) ||
+               std::adjacent_find(s.navigation_pose_ids.begin(),s.navigation_pose_ids.end())!=s.navigation_pose_ids.end()||
+               !s.navigation_pose_ids.front())return false;
+        }
         s_ = std::move(s);
         names_sent_ = false;
         apply();
@@ -520,6 +527,7 @@ private:
         selected_.reset();
         head_pose_.clear();
         feeds_={};
+        navigation_sent_.clear();navigation_pending_=true;navigation_source_seen_=false;
         overrides_.assign(s_.group_defaults.size(),-1);
         head_poses_.assign(s_.heads.size(),{});
         head_detents_.assign(s_.heads.size(),{});
@@ -863,7 +871,12 @@ private:
                 display_live_=shown.visible && valid;
             }
         bool poses_changed=false;
-        for (Tensor packet; p.consume(p.host,24,&packet.id,sizeof(packet.id),&used);) {
+        // A full lossless navigation backup retains the source pose input on
+        // its existing edge. A Free camera can then wake on that waiting
+        // input once the Pather has taken the previous backup.
+        const bool navigation_can_sample=s_.navigation_pose_ids.empty()||!p.connected||
+            !p.connected(p.host,28)||p.can_publish(p.host,28,1);
+        for (Tensor packet; navigation_can_sample&&p.consume(p.host,24,&packet.id,sizeof(packet.id),&used);) {
             NodusTensorDesc desc{};
             if (used!=sizeof(packet.id) || !packet.id || nodus_tensor_describe(packet.id,&desc)!=NODUS_OK ||
                 desc.dtype!=NODUS_DTYPE_U8 || desc.rank!=1 || !desc.total_bytes || desc.total_bytes%sizeof(PoseChange))
@@ -875,10 +888,11 @@ private:
             if (changes!=inventory_poses_) { inventory_poses_=std::move(changes); poses_changed=true; }
         }
         // The walker wire: eye, heading, then every part pose (16 values each).
-        for (std::vector<double> signal; receive(p,11,signal);) {
+        for (std::vector<double> signal; navigation_can_sample&&receive(p,11,signal);) {
             if (signal.size() < 6 || (signal.size()-6) % 16)
                 throw std::runtime_error("Player Camera received an invalid walker signal");
             live_view_pending_=true;
+            navigation_source_seen_=true;
             walker_ = std::array<Vec,2>{Vec{signal[0],signal[1],signal[2]},Vec{signal[3],signal[4],signal[5]}};
             std::vector<RackMat> matrices((signal.size()-6)/16);
             for (std::size_t i = 0; i < matrices.size(); ++i)
@@ -890,6 +904,29 @@ private:
             apply_pose_changes(walker_poses_,inventory_poses_);
             ++walker_pose_revision_;
             redraw_pending_=true;
+        }
+        if(poses_changed)navigation_pending_=true;
+        if(navigation_pending_&&navigation_source_seen_&&!s_.navigation_pose_ids.empty()&&!walker_poses_.empty()&&p.can_publish(p.host,28,1)) {
+            const bool initial=navigation_sent_.empty();
+            if(s_.navigation_pose_ids.back()>=walker_poses_.size())throw std::runtime_error("Missing live navigation pose");
+            std::vector<PoseChange> changes;
+            std::vector<std::size_t> indices;
+            for(std::size_t i=0;i<s_.navigation_pose_ids.size();++i) {
+                const auto id=s_.navigation_pose_ids[i];
+                const auto& matrix=walker_poses_[id];
+                if(initial||navigation_sent_[i]!=matrix) {
+                    changes.push_back({id,pose_replace,matrix});indices.push_back(i);
+                }
+            }
+            if(changes.empty())navigation_pending_=false;
+            else {
+                const auto token=pose_changes_tensor(std::move(changes));
+                if(token&&p.publish(p.host,28,&token,sizeof(token))) {
+                    if(initial)navigation_sent_.resize(s_.navigation_pose_ids.size());
+                    for(const auto i:indices)navigation_sent_[i]=walker_poses_[s_.navigation_pose_ids[i]];
+                    navigation_pending_=false;
+                } else if(token)nodus_tensor_destroy(token);
+            }
         }
         // Every head's pose, by its index; the selected head's is the mounted view.
         for (std::vector<double> head; receive(p,4,head);) {
@@ -1210,7 +1247,8 @@ private:
     FrameOrder pending_frame_{};
     std::optional<std::array<Vec,2>> walker_;
     bool live_view_pending_{}, last_frame_bake_{};
-    std::vector<RackMat> base_poses_, walker_poses_, last_rendered_poses_;
+    std::vector<RackMat> base_poses_, walker_poses_, last_rendered_poses_,navigation_sent_;
+    bool navigation_pending_{},navigation_source_seen_{};
     std::vector<PoseChange> inventory_poses_;
     std::array<FeedPlan,3> feeds_;
     std::optional<std::size_t> inflight_;

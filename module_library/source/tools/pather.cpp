@@ -5,6 +5,7 @@
 #include "house/archive_node.h"
 #include "house/house_map.h"
 #include "house/hal_panel.h"
+#include "house/pose_change.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 #include <cstdlib>
 namespace studio::navigation {
@@ -21,6 +22,8 @@ class Pather final : public ITool {
     std::optional<ResidentNavigationReport> resident_report_;
     std::optional<studio::machines::HalSupply> resident_supply_;
     std::vector<double> door_openings_;
+    std::set<int> required_poses_;
+    std::map<int,Mat> live_poses_;
     Decisions resident_decisions_{};
     bool resident_journey_{};
     bool shown_=false, dirty_=true;
@@ -39,6 +42,7 @@ public:
         resident_report_.reset();
         resident_supply_.reset();
         door_openings_.clear();
+        live_poses_.clear();required_poses_.clear();
         resident_decisions_={};
     }
     void tick(double,HostAPI&) override {}
@@ -51,10 +55,11 @@ public:
         routes_.install(std::move(config));
         total_=routes_.remaining();
         shutdown();
+        if(routes_.card.live_pose_backup)required_poses_=routes_.card.navigation_pose_ids();
         active_.reset(); reply_.reset(); shown_=false; dirty_=true;
         return true;
     }
-    int32_t row_port_count() const override { return 19; }
+    int32_t row_port_count() const override { return 20; }
     ToolRowPort row_port(int32_t p) const override {
         switch (p) {
         case 0:return {ToolPortKind::Argument,0.f,.15f,"walker",sizeof(Position)};
@@ -75,7 +80,8 @@ public:
         case 15:return {ToolPortKind::Argument,0.f,.99f,"Resident journey supply",sizeof(studio::machines::HalSupply)};
         case 16:return {ToolPortKind::Return,1.f,.99f,"Resident report",sizeof(ResidentNavigationReport)};
         case 17:return {ToolPortKind::Argument,0.f,.99f,"door openings",sizeof(std::uint64_t)};
-        default:return {ToolPortKind::Return,1.f,.99f,"pond door openings",sizeof(std::uint64_t)};
+        case 18:return {ToolPortKind::Return,1.f,.99f,"pond door openings",sizeof(std::uint64_t)};
+        default:return {ToolPortKind::Argument,0.f,.99f,"geometry backup",sizeof(std::uint64_t)};
         }
     }
     void execute_stack(ToolStackContext& ctx) override {
@@ -83,6 +89,29 @@ public:
         if (!ctx.row_ports || routes_.card.rooms.empty()) return;
         const auto& p=*ctx.row_ports;
         size_t bytes{};
+        for(std::uint64_t handle{};p.consume(p.host,19,&handle,sizeof(handle),&bytes);) {
+            using studio::machines::PoseChange;
+            NodusTensorDesc desc{};
+            std::vector<PoseChange> changes;
+            if(bytes==sizeof(handle)&&handle&&nodus_tensor_describe(handle,&desc)==NODUS_OK&&
+                desc.dtype==NODUS_DTYPE_U8&&desc.rank==1&&desc.total_bytes&&desc.total_bytes%sizeof(PoseChange)==0&&
+                desc.total_bytes<=std::uint64_t(1u<<24)*sizeof(PoseChange)) {
+                changes.resize(desc.total_bytes/sizeof(PoseChange));
+                if(nodus_tensor_read(handle,0,changes.data(),desc.total_bytes)!=std::int64_t(desc.total_bytes))changes.clear();
+            }
+            if(handle)nodus_tensor_destroy(handle);
+            if(changes.empty()||!std::ranges::all_of(changes,[](const auto& change){
+                return change.mode==studio::machines::pose_replace&&std::ranges::all_of(change.matrix,[](float value){return std::isfinite(value);});
+            }))throw std::runtime_error("Invalid live navigation geometry backup");
+            for(const auto& change:changes)if(change.pose<=std::numeric_limits<int>::max()&&required_poses_.contains(int(change.pose)))
+                live_poses_[int(change.pose)]=change.matrix;
+        }
+        PoseLookup live_pose;
+        if(routes_.card.live_pose_backup)live_pose=[&](int pose)->std::optional<Mat> {
+            if(pose==0)return identity;
+            const auto it=live_poses_.find(pose);
+            return it==live_poses_.end()?std::optional<Mat>{}:std::optional<Mat>{it->second};
+        };
         for (Position at{};p.consume(p.host,0,&at,sizeof(at),&bytes);)
             if (bytes==sizeof(at)) dirty_|=routes_.observe(at);
         const bool pond=p.connected && p.connected(p.host,18);
@@ -141,16 +170,18 @@ public:
         }
         for (uint8_t show{};p.consume(p.host,1,&show,1,&bytes);)
             if (bytes==1 && shown_!=bool(show)) { shown_=show!=0; dirty_=true; }
-        if (!journey_ && !journey_reply_ && door_openings_.size()==routes_.card.door_opening_count) {
+        if (!journey_ && !journey_reply_ && door_openings_.size()==routes_.card.door_opening_count && live_poses_.size()==required_poses_.size()) {
             JourneyRequest request{};
             if(p.consume(p.host,12,&request,sizeof(request),&bytes) && bytes==sizeof(request)) {
                 resident_journey_=true;
+                auto obstacles=routes_.card.live_obstacles(door_openings_,request.portal,live_pose);
                 journey_=resident_ready()?routes_.begin_actor_journey(request,journey_search_,resident_->position,resident_->room,
-                    routes_.card.posed_leaves(door_openings_,request.portal)):
+                    std::move(obstacles.dynamic),std::move(obstacles.replaced)):
                     JourneyHeader{request.ticket,request.room,request.portal};
             } else if (p.consume(p.host,5,&request,sizeof(request),&bytes) && bytes==sizeof(request)) {
                 last_object_.reset();
-                journey_=routes_.begin_journey(request,journey_search_,routes_.card.posed_leaves(door_openings_,request.portal));
+                auto obstacles=routes_.card.live_obstacles(door_openings_,request.portal,live_pose);
+                journey_=routes_.begin_journey(request,journey_search_,std::move(obstacles.dynamic),std::move(obstacles.replaced));
             } else {
                 ObjectJourneyRequest clicked{};
                 if(p.consume(p.host,10,&clicked,sizeof(clicked),&bytes) && bytes==sizeof(clicked)) {
@@ -172,8 +203,9 @@ public:
                                     return found==poses->end()?std::optional<Mat>{}:std::optional<Mat>{found->second};
                                 };
                                 const bool retry=last_object_&&*last_object_==clicked;
+                                auto obstacles=routes_.card.live_obstacles(door_openings_,-1,live_pose);
                                 journey_=routes_.begin_object_journey(clicked,journey_search_,source->eye,pose,
-                                    routes_.card.posed_leaves(door_openings_,-1),retry);
+                                    std::move(obstacles.dynamic),retry,std::move(obstacles.replaced),live_pose);
                                 if(journey_->action==JourneyAction::approach_object)last_object_=clicked;
                             }
                         }

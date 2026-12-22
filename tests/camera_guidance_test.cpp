@@ -24,8 +24,9 @@ using namespace studio::machines;
 namespace {
 struct Ports {
     using Packet=std::vector<std::uint8_t>;
-    std::array<std::deque<Packet>,28> inputs, outputs;
-    std::array<bool,28> available{};
+    std::array<std::deque<Packet>,29> inputs, outputs;
+    std::array<bool,29> available{};
+    bool navigation_connected{};
     ToolRowPortAccess access{
         this,
         [](void* host,int pin,const void* data,std::size_t bytes)->int32_t {
@@ -44,7 +45,10 @@ struct Ports {
             return 1;
         },
         [](void* host,int pin,int)->int32_t { return static_cast<Ports*>(host)->available[pin]; },
-        [](void* host,int pin)->int32_t { return static_cast<Ports*>(host)->available[pin]; }
+        [](void* host,int pin)->int32_t {
+            const auto& p=*static_cast<Ports*>(host);
+            return p.available[pin]||(pin==28&&p.navigation_connected);
+        }
     };
     template<class T> void input(int pin,const T& value) {
         const auto* data=reinterpret_cast<const std::uint8_t*>(&value);
@@ -279,9 +283,37 @@ void native_player_lens() {
     assert(decoded && decoded->plan.player_focal_mm==21. && decoded->plan.player_projection==view.plan.player_projection);
 }
 
+void navigation_geometry_backup() {
+    auto camera=std::unique_ptr<ITool>(make_rack_camera());
+    CameraRackSetup settings;settings.instances=1;settings.group_members={0};settings.group_defaults={true};settings.navigation_pose_ids={1,3};
+    load(*camera,settings);
+    Ports c;c.navigation_connected=true;
+    std::vector<double> eye{0.,0.,0.,0.,0.,1.};
+    const auto identity=pose_rigid({0.,1.,0.},0.,{},{});
+    for(int i=0;i<4;++i)eye.insert(eye.end(),identity.begin(),identity.end());
+    c.tensor(11,eye);c.run(*camera);assert(c.outputs[28].empty()&&c.inputs[11].size()==1);
+    c.available[28]=true;c.run(*camera);
+    const auto read=[&] {
+        const auto token=c.take<std::uint64_t>(28);NodusTensorDesc desc{};
+        assert(nodus_tensor_describe(token,&desc)==NODUS_OK&&desc.dtype==NODUS_DTYPE_U8&&desc.total_bytes%sizeof(PoseChange)==0);
+        std::vector<PoseChange> changes(desc.total_bytes/sizeof(PoseChange));
+        assert(nodus_tensor_read(token,0,changes.data(),desc.total_bytes)==std::int64_t(desc.total_bytes));
+        nodus_tensor_destroy(token);return changes;
+    };
+    auto poses=read();assert(poses.size()==2&&poses[0].pose==1&&poses[1].pose==3);
+    eye[6+16*2+12]=10.;c.tensor(11,eye);c.run(*camera);assert(c.outputs[28].empty());
+    eye[6+16*3+12]=4.;c.available[28]=false;c.tensor(11,eye);c.run(*camera);
+    assert(c.inputs[11].size()==1&&c.outputs[28].empty());
+    c.available[28]=true;c.run(*camera);
+    poses=read();assert(poses.size()==1&&poses[0].pose==3&&poses[0].matrix[12]==4.f);
+    c.input(24,pose_changes_tensor({{1,pose_replace,pose_hidden()}}));c.run(*camera);
+    poses=read();assert(poses.size()==1&&poses[0].pose==1&&poses[0].matrix==pose_hidden());
+}
+
 int main() {
     inventory_camera();
     native_player_lens();
+    navigation_geometry_backup();
     cable_visibility();
     joined_faces();
     door_visibility();

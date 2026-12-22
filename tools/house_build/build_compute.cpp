@@ -1864,6 +1864,20 @@ ViewSetup read_view_setup(HouseBuild& h, bool has_phong) {
     if (bounds.empty() || bounds.size() % 5) throw std::runtime_error("Blueprint geometry index is missing or invalid");
     const auto instances = bounds.size() / 5;
     v.camera.instances = instances;
+    if(h.pather_installed()) {
+        // The geometry backup carries only the physical box and possible
+        // authored face transforms. It is independent of the visible view.
+        std::set<std::uint32_t> poses;
+        for(auto& row:h.lines_of("box")) {
+            int pose{},surface{};
+            if(row>>pose>>surface && pose>0&&!surface)poses.insert(std::uint32_t(pose));
+        }
+        for(auto& row:h.lines_of("inventory_part")) {
+            (void)q(row);(void)q(row);int pose{},tool{};
+            if(row>>pose>>tool && pose>0&&!tool)poses.insert(std::uint32_t(pose));
+        }
+        v.camera.navigation_pose_ids.assign(poses.begin(),poses.end());
+    }
     // The geometry groups: each one's identity and labels, which are on by default, and each instance's group.
     if (std::ifstream index(folder / "blueprint-geometry-groups.txt"); index) {
         std::ifstream settings(folder / "blueprint-geometry-excluded-labels.txt");
