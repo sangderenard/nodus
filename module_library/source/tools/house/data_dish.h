@@ -155,13 +155,15 @@ struct GeometrySlice {
 };
 using GeometryMeshes=std::map<std::uint32_t,GeometrySlice>;
 using GeometryPose=std::array<float,16>;
-// Find only the requested archived pose. The source packet index already
-// identifies the preceding producer keyframe. No scene or mesh is loaded,
-// and older v1 geometry logs remain usable for trusted geometric picks.
-inline std::optional<GeometryPose> geometry_archive_pose(const std::filesystem::path& directory,
-                                                         RecordedGeometryReference reference,std::uint32_t pose) {
+// Find only requested archived poses. Scan each relevant packet once, from
+// the source reference back to the producer keyframe. No mesh is loaded.
+inline std::optional<std::map<std::uint32_t,GeometryPose>> geometry_archive_poses(
+    const std::filesystem::path& directory,RecordedGeometryReference reference,std::span<const std::uint32_t> poses) {
     const auto selected=geometry_archive_index(directory,reference);
     if(!selected)return {};
+    std::set<std::uint32_t> missing(poses.begin(),poses.end());
+    std::map<std::uint32_t,GeometryPose> result;
+    if(missing.empty())return result;
     const auto path=directory/("geometry-"+std::to_string(reference.source_stream))/"packets.sgd";
     std::ifstream file(path,std::ios::binary);
     for(std::uint64_t sequence=reference.sequence;;--sequence) {
@@ -173,7 +175,7 @@ inline std::optional<GeometryPose> geometry_archive_pose(const std::filesystem::
         GeometryHeader header{};
         if(!file.read(reinterpret_cast<char*>(&bytes),sizeof(bytes)) ||
            !file.read(reinterpret_cast<char*>(&header),sizeof(header)) ||
-           header.pose_count<=pose || header.pose_changes>header.pose_count ||
+           header.pose_count<=*missing.rbegin() || header.pose_changes>header.pose_count ||
            bytes<sizeof(header) || std::uint64_t(header.pose_changes)*sizeof(PoseChange)>bytes-sizeof(header))return {};
         std::array<PoseChange,256> changes;
         for(std::uint32_t at=0;at<header.pose_changes;) {
@@ -182,14 +184,19 @@ inline std::optional<GeometryPose> geometry_archive_pose(const std::filesystem::
             for(std::uint32_t i=0;i<count;++i) {
                 const auto& change=changes[i];
                 if(change.mode!=pose_replace || change.pose>=header.pose_count)return {};
-                if(change.pose==pose)return change.matrix;
+                if(missing.erase(change.pose))result.emplace(change.pose,change.matrix);
             }
+            if(missing.empty())return result;
             at+=count;
         }
         if(sequence==selected->keyframe_sequence)return {};
     }
 }
-
+inline std::optional<GeometryPose> geometry_archive_pose(const std::filesystem::path& directory,
+                                                         RecordedGeometryReference reference,std::uint32_t pose) {
+    const auto result=geometry_archive_poses(directory,reference,std::span(&pose,1));
+    return result?std::optional{result->at(pose)}:std::nullopt;
+}
 // Version 2 is a native archive packet. Its prefix is the ordinary SGD1
 // geometry delta; the trailer carries changed, already-received raster inputs.
 // The data dish archives it before forwarding the v1 prefix to clients.

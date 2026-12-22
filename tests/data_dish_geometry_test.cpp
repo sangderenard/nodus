@@ -110,6 +110,9 @@ int main() {
     const auto held_pose=geometry_archive_pose(directory,{first.sequence,first.sequence+1},0);
     if(!original || (*original)[0]!=2.f || !changed_pose || *changed_pose!=two ||
        !held_pose || *held_pose!=one || geometry_archive_pose(directory,{first.sequence,first.sequence+1},2))return 24;
+    const std::array<std::uint32_t,3> requested{1,0,1};
+    const auto both=geometry_archive_poses(directory,{first.sequence,first.sequence+1},requested);
+    if(!both || both->size()!=2 || both->at(0)!=one || both->at(1)!=two)return 25;
     const auto archived=geometry_archive_render_inputs(directory,{first.sequence,first.sequence+1});
     if(!archived || archived->size()!=2 || (*archived)[0].channel!=40 || (*archived)[1].channel!=33 ||
        geometry_archive_render_inputs(directory,{first.sequence,first.sequence}))return 22;
