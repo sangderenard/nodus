@@ -285,13 +285,14 @@ void backlog(NodusHeadlessGraph* g) {
 
 int main(int argc, char** argv) {
     std::string save_to;
-    std::string plugin_source,nodus_root,module_library_root;
+    std::vector<std::string> plugin_sources;
+    std::string nodus_root,module_library_root;
     double run_seconds = 0.0;
     for (int k = 2; k < argc; ++k) {
         const std::string a = argv[k];
         if (a.rfind("--save=", 0) == 0) save_to = a.substr(7);
         else if (a.rfind("--run=", 0) == 0) run_seconds = std::atof(a.c_str() + 6);
-        else if(a.rfind("--plugin-source=",0)==0)plugin_source=a.substr(16);
+        else if(a.rfind("--plugin-source=",0)==0)plugin_sources.push_back(a.substr(16));
         else if(a.rfind("--nodus-root=",0)==0)nodus_root=a.substr(13);
         else if(a.rfind("--module-library-root=",0)==0)module_library_root=a.substr(22);
         else argc = 0;
@@ -303,18 +304,22 @@ int main(int argc, char** argv) {
     }
     // Native tool adoption by base id, then an ordinary load/save of the existing graph.
     // This path never runs the house or rewrites the input canvas.
-    if(!plugin_source.empty()) {
+    if(!plugin_sources.empty()) {
         if(nodus_root.empty()||module_library_root.empty()||save_to.empty()||run_seconds!=0.||
            std::filesystem::weakly_canonical(argv[1])==std::filesystem::weakly_canonical(save_to))return 2;
-        char id[1024]{};
-        if(!nodus_headless_build_plugin_source(plugin_source.c_str(),nodus_root.c_str(),module_library_root.c_str(),id,sizeof(id))) {
-            std::fprintf(stderr,"house load: cannot refresh plugin %s\n",plugin_source.c_str());return 1;
+        std::vector<std::string> refreshed;
+        for(const auto& source:plugin_sources) {
+            char id[1024]{};
+            if(source.empty()||!nodus_headless_build_plugin_source(source.c_str(),nodus_root.c_str(),module_library_root.c_str(),id,sizeof(id))) {
+                std::fprintf(stderr,"house load: cannot refresh plugin %s\n",source.c_str());return 1;
+            }
+            refreshed.emplace_back(id);
         }
         auto* graph=nodus_headless_create();
         const bool saved=graph&&nodus_headless_load_file(graph,argv[1])&&nodus_headless_save_file(graph,save_to.c_str());
         if(graph)nodus_headless_destroy(graph);
         if(!saved){std::fprintf(stderr,"house load: cannot save refreshed canvas %s\n",save_to.c_str());return 1;}
-        std::printf("house load: refreshed %s in %s\n",id,save_to.c_str());
+        for(const auto& id:refreshed)std::printf("house load: refreshed %s in %s\n",id.c_str(),save_to.c_str());
         return 0;
     }
     const auto start = std::chrono::steady_clock::now();
