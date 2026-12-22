@@ -4020,7 +4020,8 @@ private:
         if (!studio || !port || !port->connected || !port->connected(port->host,raster_data_geometry_pin)) return;
         if(s_.record_environment!=2 && !port->can_publish(port->host,raster_data_geometry_pin,1))return;
         const auto& scene=studio->scene();
-        const bool key=geometry_reset_ || geometry_poses_.size()!=scene.poses.size();
+        const bool key=geometry_reset_ || geometry_poses_.size()!=scene.poses.size() ||
+            render_input_changed_.contains(render_package_identity_channel);
         std::vector<PoseChange> changes;
         for (std::uint32_t i=0;i<scene.poses.size();++i)
             if (key || scene.poses[i]!=geometry_poses_[i]) changes.push_back({i,pose_replace,scene.poses[i]});
