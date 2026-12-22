@@ -27,6 +27,7 @@ from portal_catalog import load_portal_catalog
 
 
 REQUEST = struct.Struct("<QiiQ")
+OBJECT_REQUEST = struct.Struct("<QQiI3d")
 RESULT = struct.Struct("<QiiIiQQIIII")
 WALK_ORDER = struct.Struct("<qq4d")
 WALK_RECEIPT = struct.Struct("<qq")
@@ -242,6 +243,7 @@ class GraphTransport:
         for r in records:
             source=r.get("request_room",r["room"])
             portal=r.get("request_portal",r["portal"])
+            if portal<0:continue
             details=self.portal_catalog.get((source,portal),{})
             if source==room:
                 label=details.get("source_name",label)
@@ -272,6 +274,8 @@ class GraphTransport:
                 result["video"] = f"/api/video/{ticket}"
                 result["frame_url"] = f"/api/frames/{ticket}/"
                 request = (result["request_room"], result["request_portal"],result.get("source_node",0))
+                if result.get("object_ray") is not None:
+                    request+= (result["object_side"],tuple(result["object_ray"]))
                 self.results[ticket] = result
                 self.requests[ticket] = request
             except (OSError, ValueError, TypeError, KeyError):
@@ -368,6 +372,17 @@ class GraphTransport:
             self.room_answers[ticket]=None
             return True
 
+    def submit_object(self,ticket,room,source,side,direction):
+        with self.lock:
+            request=(room,-1,source,side,tuple(direction))
+            prior=self.requests.get(ticket)
+            if prior is not None:return 202 if prior==request else 409
+            if not self.publish("object_decision",OBJECT_REQUEST.pack(ticket,source,room,side,*direction)):
+                return 503
+            self.requests[ticket]=request
+            self.results[ticket]=None
+            return 202
+
     def respawn(self, ticket):
         with self.lock:
             if ticket in self.respawns:
@@ -425,13 +440,14 @@ def handler_for(transport, recordings, token):
         manifest=path.parent/"decision.json"
         if manifest.is_file():
             receipt=json.loads(manifest.read_text())
-            if "source_node" in receipt: result={**result,"source_node":receipt["source_node"]}
+            result={**result,**{key:receipt[key] for key in ("source_node","object","object_side","object_ray") if key in receipt}}
         if result.get("recording") and path.is_file() and path.stat().st_size:
             result = {**result, "playback": f'/api/playback/{result["ticket"]}'}
         if result.get("recording") and panorama_file(result["ticket"]):
             result = {**result, "panorama": f'/api/panorama/{result["ticket"]}'}
             metadata=json.loads((path.parent/"panorama.json").read_text())
-            result={**result,"arrival_eye":metadata.get("eye"),"arrival_room":metadata.get("room")}
+            result={**result,"arrival_eye":metadata.get("eye"),"arrival_room":metadata.get("room"),
+                    "object_pick":(path.parent/"panorama.geometry").is_file()}
         camera=path.parent/"camera.jsonl"
         if result.get("recording") and camera.is_file():
             with camera.open() as stream:
@@ -504,6 +520,23 @@ def handler_for(transport, recordings, token):
         def do_POST(self):
             if not self.allowed():
                 return
+            if self.path=="/api/object_decisions":
+                if "object_decision" not in getattr(transport,"ports",{}):
+                    return self.json(404,{"error":"Native object path unavailable"})
+                try:
+                    length=int(self.headers.get("Content-Length","0"))
+                    if not 0<length<=1024:raise ValueError()
+                    body=json.loads(self.rfile.read(length))
+                    ticket,source,room,side,direction=body["ticket"],body["source_node"],body["room"],body["side"],body["direction"]
+                    if (type(ticket)!=int or not 0<ticket<2**53 or type(source)!=int or not 0<source<2**53 or
+                        type(room)!=int or not 0<=room<2**31 or type(side)!=int or side not in (0,1) or
+                        len(direction)!=3 or any(type(x) not in (float,int) or not math.isfinite(x) for x in direction) or
+                        abs(math.hypot(*direction)-1.)>1e-6):raise ValueError()
+                except (ValueError,KeyError,TypeError,OverflowError):
+                    return self.json(400,{"error":"Expected a recorded node, room, object side and unit direction"})
+                accepted=transport.submit_object(ticket,room,source,side,direction)
+                if accepted!=202:return self.json(accepted,{"error":"Object request unavailable or conflicting ticket"})
+                return self.json(202,{"ticket":ticket,"result":f"/api/results/{ticket}"})
             if self.path == "/api/environment/clock":
                 if "environment_clock" not in getattr(transport,"ports",{}):
                     return self.json(404,{"error":"Native environment clock unavailable"})
@@ -753,6 +786,7 @@ def handler_for(transport, recordings, token):
                               "playback_use":"playback_events" in ports,
                               "playback_trigger":any(name in ports for name in ("playback_events","playback_trigger")),
                               "backbone_queue":"backbone_decision" in ports,
+                              "object_decisions":"object_decision" in ports,
                               "room_decisions":"room_decision_query" in ports or hasattr(transport,"cached_page")}
                 return self.json(200 if page else 202, page or {"state": "initializing"})
             if self.path == "/api/display":

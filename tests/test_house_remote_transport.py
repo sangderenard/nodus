@@ -14,7 +14,7 @@ import threading
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from house_remote import DECISION, PAGE_SIZE, RESULT, PLAYBACK_PRESENTED, PLAYBACK_TRIGGER, PLAYBACK_EVENT, GEOMETRY_HEADER, GeometryDelivery, GraphTransport, DataPort, decode_page, decode_result, handler_for
+from house_remote import DECISION, PAGE_SIZE, RESULT, PLAYBACK_PRESENTED, PLAYBACK_TRIGGER, PLAYBACK_EVENT, OBJECT_REQUEST, GEOMETRY_HEADER, GeometryDelivery, GraphTransport, DataPort, decode_page, decode_result, handler_for
 from portal_catalog import load_portal_catalog
 from http.server import ThreadingHTTPServer
 
@@ -47,6 +47,45 @@ class TransportFixture:
 
 
 class RemoteTransportTest(unittest.TestCase):
+    def test_object_route_transport_uses_the_presented_node_and_ray(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            transport=GraphTransport(root/"house.canvas",root/"data-ports.json")
+            sender=DataPort(dict(port=18770,bytes=48,slots=4,outgoing=False))
+            receiver=DataPort(dict(port=18771,bytes=4,slots=1,outgoing=True))
+            sender.socket=receiver.socket=object()
+            receiver.received_this_connection=True
+            transport.ports.update(object_decision=sender,state=receiver)
+            server=ThreadingHTTPServer(("127.0.0.1",0),handler_for(transport,root,None))
+            thread=threading.Thread(target=server.serve_forever,daemon=True)
+            thread.start()
+            connection=http.client.HTTPConnection("127.0.0.1",server.server_port)
+            try:
+                body={"ticket":91,"source_node":71,"room":3,"side":1,"direction":[0.,0.,1.]}
+                connection.request("POST","/api/object_decisions",json.dumps(body))
+                response=connection.getresponse()
+                self.assertEqual(response.status,202)
+                response.read()
+                self.assertEqual(bytes(sender.pending[0])[8:],OBJECT_REQUEST.pack(91,71,3,1,0.,0.,1.))
+                self.assertEqual(transport.requests[91],(3,-1,71,1,(0.,0.,1.)))
+                body["side"]=0
+                connection.request("POST","/api/object_decisions",json.dumps(body))
+                response=connection.getresponse()
+                self.assertEqual(response.status,409)
+                response.read()
+                body["ticket"]=92
+                body["direction"]=[0.,0.,2.]
+                connection.request("POST","/api/object_decisions",json.dumps(body))
+                response=connection.getresponse()
+                self.assertEqual(response.status,400)
+                response.read()
+                self.assertEqual(len(sender.pending),1)
+            finally:
+                connection.close()
+                server.shutdown()
+                server.server_close()
+                thread.join()
+
     def test_builder_listener_is_not_a_running_house(self):
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder)

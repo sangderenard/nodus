@@ -37,7 +37,7 @@
 <div id="panorama-stage"><canvas id="panorama-view" hidden aria-label="Look around the recorded location"></canvas><div id="portal-actions" aria-label="Travel portals" hidden></div></div>
 <div id="lens-controls" hidden><label>Projection <select aria-label="Lens projection"></select></label><label>Focal length (mm) <input type="range" min="8" max="50" value="20" aria-label="Focal length"></label><label><input type="checkbox" checked aria-label="Automatic eye exposure"> Automatic eye</label></div>
 <button id="show-directions" hidden aria-pressed="false">Directions (N)</button>
-<label id="interaction-controls" hidden>Click action <select id="interaction-mode"><option value="use">Use</option><option value="fire">Fire</option></select></label>
+<label id="interaction-controls" hidden>Click action <select id="interaction-mode"><option value="approach">Approach</option><option value="back">Other side</option><option value="use">Use</option><option value="fire">Fire</option></select></label>
 <button id="traversal-pause" hidden>Pause traversal</button>
 <div id="status" role="status">Waiting for the house</div>
 <div id="auth" hidden><label for="token">Access token</label><input id="token" type="password" autocomplete="off"><button id="connect">Connect</button></div>
@@ -225,11 +225,12 @@
     const capabilities=await response.json();
     page=capabilities;
     sharedMap.hidden=!capabilities.map_state;
-    interactionControls.hidden=!capabilities.playback_use && !capabilities.playback_trigger;
-    interactionMode.options[0].disabled=!capabilities.playback_use;
-    interactionMode.options[1].disabled=!capabilities.playback_trigger;
+    const actions={approach:capabilities.object_decisions,back:capabilities.object_decisions,
+      use:capabilities.playback_use,fire:capabilities.playback_trigger};
+    interactionControls.hidden=!Object.values(actions).some(Boolean);
+    for(const option of interactionMode.options)option.disabled=!actions[option.value];
     if(interactionMode.selectedOptions[0]?.disabled)
-      interactionMode.value=capabilities.playback_use?"use":"fire";
+      interactionMode.value=Object.keys(actions).find(action=>actions[action])??"approach";
     if(capabilities.room_decisions) {
       const saved=JSON.parse(sessionStorage.getItem("marbleNode")||"null");
       const displayed=cameraPose?.room!==undefined?{room:cameraPose.room,node:cameraPose.root?0:cameraPose.recording}:saved;
@@ -328,7 +329,7 @@
       panorama.hidden = lensControls.hidden = false;
       canvas.hidden = true;
       await panoramaViewer.load(await response.blob());
-      cameraPose=result.arrival_eye?{recording:result.ticket,eye:result.arrival_eye,room:result.arrival_room,frame:null}:null;
+      cameraPose=result.arrival_eye?{recording:result.ticket,eye:result.arrival_eye,room:result.arrival_room,frame:null,object_pick:result.object_pick}:null;
       if(page?.room_decisions&&result.reached&&cameraPose)sessionStorage.setItem("marbleNode",JSON.stringify({room:cameraPose.room,node:result.ticket}));
       presented();
       drawPortalActions();
@@ -526,7 +527,9 @@
     recordings.replaceChildren();
     for (const result of list.filter(record => record.video).reverse()) {
       const button = document.createElement("button");
-      const route = result.source_name && result.direction
+      const route = result.object
+        ? `${title(result.object.split("/").slice(-2).join(" / "))} · ${result.object_side===1?"Other side":"Approach"}`
+        : result.source_name && result.direction
         ? `${result.source_name} · ${result.direction} ${result.doorway} → ${result.destination_name}`
         : `Room ${result.room} · Portal ${result.portal}`;
       button.textContent = `${route} · ${(result.frames / 25).toFixed(1)} s${result.reached ? "" : " · Blocked"}`;
@@ -616,6 +619,37 @@
       try { await readDecisions(); await readRecordings(); } catch (error) { status.textContent = error.message; }
     }
   }
+  async function chooseObject(direction,side) {
+    if(busy || !page?.object_decisions || !cameraPose?.recording)return;
+    if(cameraPose.root || cameraPose.frame!==null) {
+      status.textContent="Stop at an arrival panorama to approach an object.";
+      return;
+    }
+    if(!cameraPose.object_pick) {
+      status.textContent="This older panorama needs a fresh native recording for object travel.";
+      return;
+    }
+    busy=true;
+    respawnButton.disabled=true;
+    for(const button of exits.children)button.disabled=true;
+    const ticket=Date.now()*1000+crypto.getRandomValues(new Uint32Array(1))[0]%1000;
+    const source_node=cameraPose.recording, room=cameraPose.room;
+    status.textContent=side?"Preparing a route to the other side":"Preparing a route to face the object";
+    try {
+      const cached=recordingsList.filter(item=>item.reached && item.panorama && item.object &&
+        item.source_node===source_node && item.object_side===side &&
+        Array.isArray(item.object_ray) && item.object_ray.every((value,i)=>value===direction[i])).sort((a,b)=>b.ticket-a.ticket)[0];
+      if(cached) {await replayArrival(cached);status.textContent="Choose your next destination";return;}
+      await request("/api/object_decisions",{method:"POST",headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({ticket,source_node,room,side,direction})});
+      sessionStorage.setItem("nodusPendingDecision",String(ticket));
+      await finishDecision(ticket);
+    } catch(error) {status.textContent=error.message;}
+    finally {
+      busy=false;
+      try{await readDecisions();await readRecordings();}catch(error){status.textContent=error.message;}
+    }
+  }
   async function respawn() {
     if (busy || !page) return;
     busy = true;
@@ -697,7 +731,9 @@
     if(direction && cameraPose.recording) {
       const reference={identity:avatarIdentity,recording:cameraPose.recording,frame:cameraPose.frame??null};
       const presentation=JSON.stringify({...reference,direction:panoramaViewer.viewDirection()});
-      if(interactionMode.value==="use" && page?.playback_use) {
+      if((interactionMode.value==="approach" || interactionMode.value==="back") && page?.object_decisions) {
+        void chooseObject(direction,interactionMode.value==="back"?1:0);
+      } else if(interactionMode.value==="use" && page?.playback_use) {
         pendingActions.push({presentation,endpoint:"/api/use",payload:JSON.stringify({...reference,direction}),presented:false});
         void sendPresentation();
       } else if(interactionMode.value==="fire" && page?.playback_trigger) {
