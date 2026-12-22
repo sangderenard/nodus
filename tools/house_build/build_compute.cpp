@@ -44,6 +44,7 @@
 #include "house/still_spool.h"
 #include "house/material_library.h"
 #include "house/projectile_geometry.h"
+#include "house/projectile_terminal.h"
 #include "stack_fan_settings.h"
 #include "tensor_mint_settings.h"
 
@@ -2218,6 +2219,8 @@ int add_table_machine(NodusHeadlessGraph* top, NodusHeadlessGraph* canvas, const
     return module;
 }
 
+AvatarCirculationSettings avatar_circulation_settings(HouseBuild& h);
+
 void lay_projectile_boards(HouseBuild& h) {
     const auto bytes=[&](const std::string& file) {
         const auto text=read_text(h.packaged(file));
@@ -2344,11 +2347,19 @@ void lay_projectile_boards(HouseBuild& h) {
         auto& trigger=triggers.front();
         const auto placement=q(trigger);
         auto* parent=h.place_parent(placement);
+        const auto poll_receipts=[&](int table,int row,std::initializer_list<int> inputs) {
+            if(!nodus_headless_set_module_empty_input(parent,table,1))
+                throw std::runtime_error("Cannot poll independent projectile receipts");
+            for(const int input:inputs)
+                if(!nodus_headless_set_port_empty(parent,table,pin(row,input),nodus::kPortEmptySkip))
+                    throw std::runtime_error("Cannot configure independent projectile input");
+        };
         const auto geometry_name=placement+" posed geometry";
         Layout geometry;
         geometry.work.push_back(row_of("projectile_geometry",settings));
         int geometry_row{};
         const int geometry_table=board(h,parent,geometry_name,cls("ProjectileGeometry"),geometry,&geometry_row);
+        poll_receipts(geometry_table,geometry_row,{0,1,2,9,10});
         Layout chip;
         chip.inputs=6;
         chip.outputs=2;
@@ -2374,16 +2385,14 @@ void lay_projectile_boards(HouseBuild& h) {
         flight.work.push_back(Row{"projectile_flight",bytes(q(flight_file))});
         int flight_row{};
         const int flight_table=board(h,parent,placement+" flight",cls("ProjectileFlight"),flight,&flight_row);
+        poll_receipts(flight_table,flight_row,{0,1,3,5,7,9});
         auto clocks=h.lines_of("map_projectile_clock_settings");
         if(clocks.size()!=1)throw std::runtime_error("Projectile flight needs one native ballistic clock");
         Layout clock;
         clock.work.push_back(Row{"projectile_clock",bytes(q(clocks.front()))});
         int clock_row{};
         const int clock_table=board(h,parent,placement+" clock",cls("ProjectileClock"),clock,&clock_row);
-        if(!nodus_headless_set_module_empty_input(parent,clock_table,1) ||
-           !nodus_headless_set_port_empty(parent,clock_table,pin(clock_row,0),nodus::kPortEmptySkip) ||
-           !nodus_headless_set_port_empty(parent,clock_table,pin(clock_row,1),nodus::kPortEmptySkip))
-            throw std::runtime_error("Cannot clock ballistic time between flight receipts");
+        poll_receipts(clock_table,clock_row,{0,1});
         edge(parent,flight_table,pin(flight_row,10),clock_table,pin(clock_row,0),
              bytes_fifo(sizeof(ProjectileFlightProgress),8));
         edge(parent,clock_table,pin(clock_row,2),flight_table,pin(flight_row,1),
@@ -2410,6 +2419,70 @@ void lay_projectile_boards(HouseBuild& h) {
                         "bytes "+std::to_string(sizeof(FlightSegment))+" slots 8");
             }
         }
+        if(h.has("map_projectile_preparation_product")&&h.has("map_projectile_classification_product")) {
+            ProjectileTerminalSettings terminal_settings;
+            terminal_settings.geometry_log=settings.geometry_log;
+            if(h.has("map_avatar_circulation_law"))terminal_settings.anatomy=avatar_circulation_settings(h);
+            for(auto& binding:h.lines_of("map_projectile_fluid")) {
+                ProjectileFluidBinding fluid;
+                if(!(binding>>fluid.instance>>fluid.present>>fluid.density_kg_m3>>fluid.drag>>fluid.pressure_pa)||
+                   fluid.instance!=terminal_settings.fluids.size())throw std::runtime_error("Invalid projectile fluid binding");
+                terminal_settings.fluids.push_back(fluid);
+            }
+            if(terminal_settings.fluids.size()!=part_by_instance.size())throw std::runtime_error("Projectile terminal fluid identity is incomplete");
+            const auto compiled_chip=[&](const std::string& key,const std::string& name,int inputs,int outputs) {
+                auto products=h.lines_of(key);
+                if(products.size()!=1)throw std::runtime_error("Expected one certified "+name);
+                const auto receipt=h.packaged(q(products.front()));
+                char tool_id[512]{},native_source[4096]{};
+                GP_TuringProductAdoptionReport report{};
+                if(!gp_turing_product_loaded_tool(receipt.string().c_str(),tool_id,sizeof(tool_id))&&
+                   !gp_turing_product_adopt_and_load(receipt.string().c_str(),NODUS_REPO_ROOT,
+                        h.built(receipt.parent_path()).string().c_str(),&report,tool_id,sizeof(tool_id),native_source,sizeof(native_source)))
+                    throw std::runtime_error("Cannot adopt "+name);
+                h.tool_ids[tool_id]=tool_id;
+                Layout spec;spec.inputs=inputs;spec.outputs=outputs;spec.work.push_back({tool_id,{}});
+                const int table=board(h,parent,placement+" "+name,cls("ProjectileTerminalColumns"),spec);
+                if(!nodus_headless_set_module_empty_input(parent,table,1))throw std::runtime_error("Cannot configure "+name);
+                for(int k=0;k<inputs;++k)
+                    if(!nodus_headless_set_port_empty(parent,table,k,nodus::kPortEmptyWait))throw std::runtime_error("Cannot wait for "+name+" input");
+                return table;
+            };
+            Layout terminal;terminal.work.push_back(row_of("projectile_terminal",terminal_settings));
+            int terminal_row{};
+            const auto terminal_name=placement+" terminal";
+            const int terminal_table=board(h,parent,terminal_name,cls("ProjectileTerminal"),terminal,&terminal_row);
+            poll_receipts(terminal_table,terminal_row,{0,2,12,13,14,15,16,17,18,19,20,21});
+            Layout classifier;classifier.work.push_back(Row{"projectile_classification",{}});
+            int classifier_row{};
+            const auto classifier_name=placement+" classifier";
+            const int classifier_table=board(h,parent,classifier_name,cls("ProjectileClassification"),classifier,&classifier_row);
+            poll_receipts(classifier_table,classifier_row,{0,21,22,23,24,25,26,27,28,29,30,31});
+            const int prep_table=compiled_chip("map_projectile_preparation_product","preparation chip",6,10);
+            const int classify_table=compiled_chip("map_projectile_classification_product","classification chip",19,11);
+            for(int k=0;k<6;++k)edge(parent,terminal_table,pin(terminal_row,6+k),prep_table,k,tensor_fifo(2));
+            for(int k=0;k<10;++k)edge(parent,prep_table,6+k,terminal_table,pin(terminal_row,12+k),tensor_fifo(2));
+            for(int k=0;k<19;++k)edge(parent,classifier_table,pin(classifier_row,2+k),classify_table,k,tensor_fifo(2));
+            for(int k=0;k<11;++k)edge(parent,classify_table,19+k,classifier_table,pin(classifier_row,21+k),tensor_fifo(2));
+            edge(parent,flight_table,pin(flight_row,8),terminal_table,pin(terminal_row,0),bytes_fifo(sizeof(BoundProjectileImpact),8));
+            edge(parent,terminal_table,pin(terminal_row,3),flight_table,pin(flight_row,9),bytes_fifo(sizeof(ProjectileFlightResolution),8));
+            edge(parent,classifier_table,pin(classifier_row,1),terminal_table,pin(terminal_row,2),bytes_fifo(sizeof(ClassifiedProjectileImpact),8));
+            for(auto& law:h.lines_of("map_projectile_law_board")) {
+                const auto law_placement=q(law),kind=q(law);
+                if(kind=="impact") {
+                    h.cable("@"+terminal_name+".*:impact order > @"+law_placement+".*:impact",
+                        "bytes "+std::to_string(sizeof(ImpactRequest))+" slots 8");
+                    h.cable("@"+law_placement+".*:candidates > @"+classifier_name+".*:impact candidates",
+                        "bytes "+std::to_string(sizeof(ImpactResponse))+" slots 8");
+                }
+            }
+            if(h.has("map_avatar_circulation_law"))
+                h.cable("@"+terminal_name+".*:wounds > @clinical_lab/avatar_rack/Circulation.avatar_circulation:wounds",
+                    "bytes "+std::to_string(sizeof(AvatarVesselWound))+" slots 32");
+            if(h.has("map_projectile_trigger"))
+                h.cable("@"+placement+".projectile_trigger:actor shot launch > @"+placement+" flight.*:actor launch",
+                    "bytes "+std::to_string(sizeof(ActorShotLaunch))+" slots 64");
+        }
     }
     // These are physical computation cards, not a flight integrator. Keep
     // the trigger's game admission cable absent until its native flight and
@@ -2417,10 +2490,7 @@ void lay_projectile_boards(HouseBuild& h) {
     // into a disconnected launch.
 }
 
-void lay_avatar_circulation(HouseBuild& h) {
-    auto laws=h.lines_of("map_avatar_circulation_law");
-    if(laws.empty())return;
-    if(laws.size()!=1)throw std::runtime_error("Expected a single circulation law product");
+AvatarCirculationSettings avatar_circulation_settings(HouseBuild& h) {
     AvatarCirculationSettings settings;
     auto occupancy=h.lines_of("map_occupancy");
     if(occupancy.size()!=1||!(occupancy.front()>>settings.actors))throw std::runtime_error("Circulation requires actual map actors");
@@ -2452,6 +2522,14 @@ void lay_avatar_circulation(HouseBuild& h) {
         if(!row||!regions.contains(region))throw std::runtime_error("Invalid circulation body binding");
         part.region=regions.at(region);settings.parts.push_back(part);
     }
+    return settings;
+}
+
+void lay_avatar_circulation(HouseBuild& h) {
+    auto laws=h.lines_of("map_avatar_circulation_law");
+    if(laws.empty())return;
+    if(laws.size()!=1)throw std::runtime_error("Expected a single circulation law product");
+    auto settings=avatar_circulation_settings(h);
     auto& row=laws.front();
     gpu::CpuLawSettings law;
     law.id="nodus.machine.avatar_circulation";law.dll=h.packaged(q(row)).string();law.entry=q(row);

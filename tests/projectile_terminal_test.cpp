@@ -16,10 +16,6 @@ template<class T> std::uint64_t scalar(std::uint32_t type,const T& x) {
     auto token=nodus_tensor_create(type,0,nullptr);
     assert(token&&nodus_tensor_write(token,0,&x,sizeof(x))==sizeof(x));return token;
 }
-std::uint64_t vector(const ShotVector& x) {
-    const std::uint64_t shape[]{3};auto token=nodus_tensor_create(NODUS_DTYPE_F64,1,shape);
-    assert(token&&nodus_tensor_write(token,0,x.data(),sizeof(x))==sizeof(x));return token;
-}
 int main() {
     const auto home=std::filesystem::temp_directory_path()/
         ("nodus-projectile-terminal-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -46,7 +42,7 @@ int main() {
     ports.send(0,bound);ports.run(*owner);
     for(int pin=6;pin<12;++pin)nodus_tensor_destroy(ports.take<std::uint64_t>(pin));
     for(int i=0;i<4;++i)ports.send(12+i,scalar(NODUS_DTYPE_F64,i==0||i==2?1.:0.));
-    ports.send(16,vector({1.,0.,0.}));ports.send(17,vector({-1.,0.,0.}));
+    for(int i=0;i<6;++i)ports.send(16+i,scalar(NODUS_DTYPE_F64,i==0?1.:i==3?-1.:0.));
     ports.available[1]=true;ports.run(*owner);
     const auto request=ports.take<ImpactRequest>(1);
     assert(request.crossed_thickness_m==1.&&request.incidence_cos==1.&&request.fluid_path_m==0.);

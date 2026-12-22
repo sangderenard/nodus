@@ -246,6 +246,14 @@ void lay_house_map(HouseBuild& h) {
     }
     map_settings.circulation_enabled=h.has("map_avatar_circulation_law");
     const int row = h.row(seat.canvas, seat.table, "house_map", saved(map_settings));
+    if(h.has("map_projectile_trigger")) {
+        std::string circuit,board,chip,trigger;
+        auto map=h.lines_of("map_machine"),triggers=h.lines_of("map_projectile_trigger");
+        if(map.size()!=1||triggers.size()!=1||!(map.front()>>std::quoted(circuit)>>std::quoted(board)>>std::quoted(chip))||
+           !(triggers.front()>>std::quoted(trigger)))throw std::runtime_error("Projectile impact needs its actual map actor receiver");
+        h.cable("@"+trigger+" terminal.*:confirmed avatar impact > @"+circuit+"/"+chip+".house_map:confirmed avatar impact",
+                "bytes "+std::to_string(sizeof(studio::machines::ConfirmedAvatarImpact))+" slots 32");
+    }
     if(h.has("map_avatar_circulation_law")) {
         std::string circuit,board,chip;
         auto map=h.lines_of("map_machine");

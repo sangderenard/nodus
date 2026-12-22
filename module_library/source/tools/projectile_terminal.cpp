@@ -54,7 +54,7 @@ SegmentContact segments2(const ShotVector& a,const ShotVector& b,const ShotVecto
 
 class ProjectileTerminal final : public ITool {
 public:
-    enum Pin {bound_in,impact_out,classification_in,resolution_out,hit_out,wound_out,prep_first,prep_result=prep_first+6,pins=prep_result+6};
+    enum Pin {bound_in,impact_out,classification_in,resolution_out,hit_out,wound_out,prep_first,prep_result=prep_first+6,pins=prep_result+10};
     ~ProjectileTerminal() override{clear();}
     const char* id_cstr() const noexcept override{return "projectile_terminal";}
     const char* name_cstr() const noexcept override{return "Projectile terminal custody";}
@@ -81,7 +81,7 @@ public:
     ToolRowPort row_port(int32_t pin) const override {
         static constexpr const char* names[]{"bound impact","impact order","classified impact","impact resolution","confirmed avatar impact","wounds",
             "crossed_m","segment_direction","projectile_velocity","normal","has_shell","shell_wall_m",
-            "resisting","fluid_path","incidence_cos","incidence_angle","direction","reflected"};
+            "resisting","fluid_path","incidence_cos","incidence_angle","direction_x","direction_y","direction_z","reflected_x","reflected_y","reflected_z"};
         if(pin<0||pin>=pins)return {};
         const bool output=pin==impact_out||pin==resolution_out||pin==hit_out||pin==wound_out||(pin>=prep_first&&pin<prep_result);
         constexpr std::uint32_t sizes[]{sizeof(BoundProjectileImpact),sizeof(ImpactRequest),sizeof(ClassifiedProjectileImpact),
@@ -107,7 +107,7 @@ public:
             has_shell_=value.terminal.has_shell!=0;
         }
         if(sent_<6&&!publish_preparation(p)){if(failed_)context.succeeded=false;return;}
-        if(received_<6&&!receive_preparation(p)){if(failed_)context.succeeded=false;return;}
+        if(received_<10&&!receive_preparation(p)){if(failed_)context.succeeded=false;return;}
         if(!impact_sent_) {
             const auto& b=*bound_;const auto& medium=settings_.fluids[b.traversal.instance];
             request_={b.segment.end,b.traversal,b.segment.speed_m_s,preparation_[0],preparation_[2],preparation_[3],
@@ -153,14 +153,14 @@ private:
         return true;
     }
     bool receive_preparation(const ToolRowPortAccess& p) {
-        while(received_<6) {
+        while(received_<10) {
             std::uint64_t token{};std::size_t bytes{};
             if(!p.consume(p.host,prep_result+int(received_),&token,sizeof(token),&bytes))return false;
             NodusTensorDesc desc{};
-            const bool vector=received_>=4;const auto size=vector?24u:8u;
-            void* target=received_<4?static_cast<void*>(&preparation_[received_]):received_==4?direction_.data():reflected_.data();
+            constexpr auto size=sizeof(double);
+            double* target=received_<4?&preparation_[received_]:received_<7?&direction_[received_-4]:&reflected_[received_-7];
             const bool valid=bytes==sizeof(token)&&token&&nodus_tensor_describe(token,&desc)==NODUS_OK&&
-                desc.dtype==NODUS_DTYPE_F64&&desc.rank==unsigned(vector)&&desc.total_bytes==size&&
+                desc.dtype==NODUS_DTYPE_F64&&desc.rank==0&&desc.total_bytes==size&&
                 nodus_tensor_read(token,0,target,size)==size;
             if(token)nodus_tensor_destroy(token);
             if(!valid){failed_=true;return false;}
