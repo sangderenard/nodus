@@ -35,36 +35,59 @@ AVATAR_HEALTH = struct.Struct("<QddII")
 MAP_STATE_HEADER = struct.Struct("<8sIIIIQQ")
 
 
-def occupied_health(packet, observations):
-    """Join native health slots to the current native map roster for presentation."""
+def native_map_state(packet):
+    """Decode the native map roster and optional admitted-camera observations."""
     if packet is None or len(packet) < MAP_STATE_HEADER.size + 14 * 8:
-        return []
+        return None
     magic, dtype, rank, _, _, size, values = MAP_STATE_HEADER.unpack_from(packet)
     if (magic, dtype, rank) != (b"NFRM001\0", 2, 1) or size != values * 8 or len(packet) != MAP_STATE_HEADER.size + size:
-        return []
+        return None
     def value(index):
         return struct.unpack_from("<d", packet, MAP_STATE_HEADER.size + index * 8)[0]
     count, capacity, identity_bytes = value(3), value(12), value(13)
     if not all(n.is_integer() for n in (count, capacity, identity_bytes)) or not 0 <= count <= capacity <= 4096 or not 2 <= identity_bytes <= 4096:
-        return []
+        return None
     stride = 5 + int(identity_bytes)
-    if values != 14 + int(capacity) * stride:
-        return []
-    result = []
+    end = 14 + int(capacity) * stride
+    if values < end:
+        return None
+    roster={}
     for actor in range(int(count)):
-        if actor not in observations:
-            continue
-        at = 14 + actor * stride + 5
-        codes = [value(at + i) for i in range(int(identity_bytes))]
+        at = 14 + actor * stride
+        codes = [value(at + 5 + i) for i in range(int(identity_bytes))]
         if any(not n.is_integer() or not 0 <= n <= 255 for n in codes):
             continue
         try:
             identity = bytes(int(n) for n in codes).split(b"\0", 1)[0].decode("utf-8")
         except UnicodeDecodeError:
             continue
-        if identity:
-            result.append({**observations[actor], "identity": identity})
-    return result
+        room,flags=value(at+1),value(at)
+        feet=[value(at+i) for i in (2,3,4)]
+        if identity and room.is_integer() and flags.is_integer() and all(math.isfinite(x) for x in feet):
+            roster[actor]={"identity":identity,"actor_slot":actor,"room":int(room),"flags":int(flags),"feet":feet}
+    cameras=None
+    if values!=end:
+        if values<end+3 or value(end)!=0x31434d48 or value(end+1)!=1:return None
+        records=value(end+2)
+        if not records.is_integer() or not 0<=records<=count or values!=end+3+int(records)*10:return None
+        cameras={}
+        for index in range(int(records)):
+            at=end+3+index*10
+            actor,lo,hi,keyed=[value(at+i) for i in range(4)]
+            if not all(x.is_integer() for x in (actor,lo,hi,keyed)) or actor not in roster or not (0<=lo<2**32 and 0<=hi<2**32) or keyed!=1:return None
+            session=int(lo)|(int(hi)<<32)
+            eye=[value(at+i) for i in range(4,7)];direction=[value(at+i) for i in range(7,10)]
+            if not session or session in cameras or not all(math.isfinite(x) for x in eye+direction) or abs(math.hypot(*direction)-1.)>1e-6:return None
+            cameras[session]={**roster[int(actor)],"eye":eye,"direction":direction,"keyed":int(keyed)}
+    return roster,cameras
+
+
+def occupied_health(packet, observations):
+    """Join native health slots to the current native map roster for presentation."""
+    state=native_map_state(packet)
+    if state is None:return []
+    roster,_=state
+    return [{**observations[actor],"identity":entry["identity"]} for actor,entry in roster.items() if actor in observations]
 
 
 BROWSER_PREVIEW_JOIN = struct.Struct("<QQ64s")
@@ -72,6 +95,23 @@ BROWSER_LIVE_JOIN = struct.Struct("<QQ64sQ")
 BROWSER_LIVE_CONTROL = struct.Struct("<II64s8dQ")
 BROWSER_PREVIEW_GRANT = struct.Struct("<QQII128s128s")
 BROWSER_PREVIEW_PROGRAM = str(0x535450524556)
+
+
+def native_live_available(ports, map_packet=None):
+    # The prior canvas advertises keyed actors through its versioned browser
+    # join declaration. New canvases expose the direct camera observation.
+    state=native_map_state(map_packet)
+    return "playback_events" in ports and ((state is not None and state[1] is not None) or
+        "live_actor_camera" in ports or getattr(ports.get("browser_preview_join"),"size",0)==BROWSER_LIVE_JOIN.size)
+
+
+def actor_capability(identity, credential):
+    if not isinstance(credential,str) or not re.fullmatch(r"[0-9a-f]{64}",credential):
+        return False
+    digest=hashlib.sha256(bytes.fromhex(credential)).hexdigest()[:32].encode("ascii")
+    return secrets.compare_digest(identity,b"web-live-"+digest)
+
+
 BROWSER_RENDER_MODULES = (
     "nodus_library_volunteer.js", "studio_phong_preview_worker.js", "studio_phong_gl.js",
     "marble_materials.js", "marble_light_strengths.js", "marble_field_categories.js",
@@ -237,6 +277,10 @@ class GeometryDelivery:
         self.packets = []
         self.bytes = 0
 
+    def clear(self):
+        self.packets.clear()
+        self.bytes=0
+
     def accept(self, packet):
         if len(packet) < GEOMETRY_HEADER.size:
             return
@@ -246,15 +290,13 @@ class GeometryDelivery:
         if flags == 1:
             if base:
                 return
-            self.packets.clear()
-            self.bytes = 0
+            self.clear()
         elif not self.packets or base != self.packets[-1][0] or sequence != base + 1:
             return
         if self.bytes + len(packet) > self.maximum_bytes:
             # Wait for the next complete native keyframe instead of retaining
             # a chain that a joining reader could not replay.
-            self.packets.clear()
-            self.bytes = 0
+            self.clear()
             return
         self.packets.append((sequence, packet))
         self.bytes += len(packet)
@@ -536,6 +578,8 @@ class GraphTransport:
                     if ticket in self.hal_orders:
                         self.hal_replies[ticket]={"ticket":ticket,"status":status,"room":room,"portal":portal,
                                                   "eye":[x,y,z],"text":message.split(b"\0",1)[0].decode("utf-8","replace")}
+                if "data_geometry" in self.ports and not self.ports["data_geometry"].received_this_connection:
+                    self.geometry_delivery.clear()
                 while (packet:=self.consume("data_geometry")) is not None:
                     self.geometry_delivery.accept(packet)
                 while (packet:=self.consume("data_map_state")) is not None:
@@ -849,6 +893,36 @@ def handler_for(transport, recordings, token, public_game=False):
         def do_POST(self):
             if not self.allowed():
                 return
+            if self.path=="/api/live/join":
+                try:
+                    length=int(self.headers.get("Content-Length","0"))
+                    if not 0<length<=1024:raise ValueError()
+                    body=json.loads(self.rfile.read(length));identity=body["identity"].encode("utf-8")
+                    credential=body["credential"]
+                    ticket=body.get("ticket",0);ordinal=body.get("ordinal");direction=body.get("direction",[0.,0.,0.])
+                    if type(ticket)!=int or not 0<=ticket<2**53 or (ordinal is not None and (type(ordinal)!=int or not 0<=ordinal<2**53)):
+                        raise ValueError()
+                    if len(direction)!=3 or any(type(x) not in (int,float) or not math.isfinite(x) for x in direction):raise ValueError()
+                    if ticket and abs(math.hypot(*direction)-1.)>1e-6:raise ValueError()
+                    if not ticket and ordinal is not None:raise ValueError()
+                except (ValueError,TypeError,KeyError,AttributeError,OverflowError):
+                    return self.json(400,{"error":"Invalid live player enrollment"})
+                if not actor_capability(identity,credential):return self.json(403,{"error":"Invalid actor capability"})
+                if ticket and not recording_route(ticket)[0]:return self.json(409,{"error":"Recorded route belongs to a different map layout"})
+                with transport.lock:
+                    if not native_live_available(getattr(transport,"ports",{}),getattr(transport,"map_state_packet",None)):
+                        return self.json(404,{"error":"Native live browser unavailable"})
+                    owners=transport.browser_actor_sessions
+                    owner=owners.get(identity)
+                    if owner is not None and not secrets.compare_digest(owner[0],credential):return self.json(403,{"error":"Actor capability mismatch"})
+                    # An identical capability may retry after a network reconnect.
+                    # Keep its native session so an already admitted seat cannot
+                    # be stranded by a second, different session identifier.
+                    session=owner[1] if owner else (int.from_bytes(hashlib.sha256(b"Nodus live session\0"+bytes.fromhex(credential)).digest()[:8],"little") & (2**63-1)) or 1
+                    packet=PLAYBACK_EVENT.pack(3,0,ticket,2**64-1 if ordinal is None else ordinal,*direction,identity,struct.pack("<Q",session))
+                    if not transport.publish("playback_events",packet):return self.json(503,{"error":"Native player FIFO unavailable"})
+                    owners[identity]=(credential,session)
+                return self.json(202,{"accepted":True,"session":str(session)})
             if self.path=="/api/render/volunteer":
                 try:
                     length=int(self.headers.get("Content-Length","0"))
@@ -856,7 +930,7 @@ def handler_for(transport, recordings, token, public_game=False):
                     body=json.loads(self.rfile.read(length))
                     identity=body["identity"].encode("utf-8")
                     mode=body.get("mode",0)
-                    if type(mode)!=int or mode not in (0,1,2):raise ValueError()
+                    if type(mode)!=int or mode!=0:raise ValueError()
                     if not 0<len(identity)<64 or not re.fullmatch(rb"web-[A-Za-z0-9_-]+",identity):raise ValueError()
                 except (ValueError,KeyError,TypeError,AttributeError):
                     return self.json(400,{"error":"Invalid browser volunteer request"})
@@ -871,18 +945,10 @@ def handler_for(transport, recordings, token, public_game=False):
                     # This endpoint is the existing authenticated house bearer
                     # account; the native listener independently signs the link.
                     width=getattr(transport.ports["browser_preview_join"],"size",BROWSER_PREVIEW_JOIN.size)
-                    if mode and width!=BROWSER_LIVE_JOIN.size:return self.json(404,{"error":"Native live browser unavailable"})
-                    if mode:
-                        credential=body.get("credential","")
-                        if not isinstance(credential,str) or not re.fullmatch(r"[0-9a-f]{64}",credential) or identity!=b"web-live-"+hashlib.sha256(bytes.fromhex(credential)).hexdigest()[:32].encode("ascii"):return self.json(403,{"error":"Invalid actor capability"})
-                        owners=transport.browser_actor_sessions
-                        owner=owners.get(identity)
-                        if owner is not None and not secrets.compare_digest(owner[0],credential):return self.json(403,{"error":"Actor capability mismatch"})
                     packet=BROWSER_LIVE_JOIN.pack(request_id,1,identity,mode) if width==BROWSER_LIVE_JOIN.size else BROWSER_PREVIEW_JOIN.pack(request_id,1,identity)
                     if not transport.publish("browser_preview_join",packet):
                         return self.json(503,{"error":"Native browser grant FIFO is unavailable"})
                     transport.browser_preview_grants[request_id]=(now,None)
-                    if mode:owners[identity]=(credential,request_id)
                 return self.json(202,{"result":f"/api/render/volunteer/{request_id}","session":str(request_id)})
             if self.path in ("/api/live/control","/api/live/leave"):
                 try:
@@ -899,7 +965,7 @@ def handler_for(transport, recordings, token, public_game=False):
                         ticket=None
                     else:
                         ticket=body["ticket"]
-                        if type(ticket)!=int or not 0<ticket<2**53:raise ValueError()
+                        if type(ticket)!=int or not 0<=ticket<2**53:raise ValueError()
                         packet=PLAYBACK_EVENT.pack(5,0,ticket,2**64-1,0.,0.,0.,identity,struct.pack("<Q",session))
                 except (ValueError,TypeError,KeyError,AttributeError,OverflowError):
                     return self.json(400,{"error":"Invalid live player event"})
@@ -907,8 +973,8 @@ def handler_for(transport, recordings, token, public_game=False):
                     owner=getattr(transport,"browser_actor_sessions",{}).get(identity)
                     if owner is None or owner[1]!=session or not isinstance(credential,str) or not secrets.compare_digest(owner[0],credential):return self.json(403,{"error":"Actor capability mismatch"})
                     if "playback_events" not in transport.ports or not transport.publish("playback_events",packet):return self.json(503,{"error":"Native player FIFO unavailable"})
-                    if ticket is not None:transport.results[ticket]=None
-                return self.json(202,{"accepted":True,**({"result":f"/api/results/{ticket}"} if ticket is not None else {})})
+                    if ticket:transport.results[ticket]=None
+                return self.json(202,{"accepted":True,**({"result":f"/api/results/{ticket}"} if ticket else {})})
             if self.path=="/mcp/hal":
                 try:
                     length=int(self.headers.get("Content-Length","0"))
@@ -1157,6 +1223,16 @@ def handler_for(transport, recordings, token, public_game=False):
                 with transport.lock:
                     health=occupied_health(getattr(transport,"map_state_packet",None),getattr(transport,"avatar_health",{}))
                 return self.json(200,{"actors":health})
+            if match:=re.fullmatch(r"/api/live/state/(\d{1,20})",self.path):
+                session=int(match[1])
+                with transport.lock:
+                    owners=getattr(transport,"browser_actor_sessions",{})
+                    identity=next((name for name,owner in owners.items() if owner[1]==session),None)
+                    state=native_map_state(getattr(transport,"map_state_packet",None))
+                    camera=state[1].get(session) if state and state[1] is not None else None
+                if identity is None:return self.json(404,{"error":"Unknown live player session"})
+                if camera is None or camera["identity"].encode("utf-8")!=identity:return self.json(202,{"state":"pending"})
+                return self.json(200,camera)
             if self.path in ("/api/map/state","/api/map/frame"):
                 name=self.path.rsplit("/",1)[1]
                 if f"data_map_{name}" not in getattr(transport,"ports",{}):
@@ -1243,7 +1319,7 @@ def handler_for(transport, recordings, token, public_game=False):
                               "backbone_queue":"backbone_decision" in ports,
                               "object_decisions":"object_decision" in ports,
                               "browser_preview":"browser_preview_join" in ports and "browser_preview_grant" in ports,
-                              "browser_live":getattr(ports.get("browser_preview_join"),"size",0)==BROWSER_LIVE_JOIN.size and "playback_events" in ports,
+                              "browser_live":native_live_available(ports,getattr(transport,"map_state_packet",None)),
                               "room_decisions":"room_decision_query" in ports or hasattr(transport,"cached_page")}
                 return self.json(200 if page else 202, page or {"state": "initializing"})
             if self.path == "/api/display":

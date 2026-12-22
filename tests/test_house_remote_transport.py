@@ -121,13 +121,21 @@ class RemoteTransportTest(unittest.TestCase):
 
     def test_live_browser_controls_use_native_playback_fifo(self):
         import hashlib
-        from types import SimpleNamespace
         fixture=TransportFixture({"room":0,"exits":[]},{})
-        fixture.ports.update(browser_preview_join=SimpleNamespace(size=88),browser_preview_grant=None,playback_events=None)
-        fixture.browser_preview_grants={}
+        fixture.ports.update(playback_events=None,data_map_state=None)
         fixture.browser_actor_sessions={}
         credential="01"*32
         identity="web-live-"+hashlib.sha256(bytes.fromhex(credential)).hexdigest()[:32]
+        def map_packet(session=None):
+            state=[0.]*14
+            state[3],state[12],state[13]=(2 if session is not None else 1),2,64
+            for occupant in (b"Player",identity.encode() if session is not None else b""):
+                state.extend([0.,3.,7.,0.,8.]);state.extend(occupant.ljust(64,b"\0"))
+            state.extend([0x31434d48,1,int(session is not None)])
+            if session is not None:state.extend([1,session&0xffffffff,session>>32,1,7.,1.65,8.,0.,0.,1.])
+            body=struct.pack(f"<{len(state)}d",*state)
+            return struct.pack("<8sIIIIQQ",b"NFRM001\0",2,1,0,0,len(body),len(state))+body
+        fixture.map_state_packet=map_packet()
         with tempfile.TemporaryDirectory() as folder:
             server=ThreadingHTTPServer(("127.0.0.1",0),handler_for(fixture,Path(folder),"",True))
             thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
@@ -136,9 +144,22 @@ class RemoteTransportTest(unittest.TestCase):
                 connection.request("POST",path,body=json.dumps(body));reply=connection.getresponse();return reply.status,json.loads(reply.read())
             try:
                 connection.request("GET","/api/decisions");reply=connection.getresponse();self.assertTrue(json.loads(reply.read())["browser_live"])
-                body={"identity":identity,"credential":credential,"mode":1}
-                status,result=post("/api/render/volunteer",body);self.assertEqual(status,202)
-                request_id,_,name,mode=struct.unpack("<QQ64sQ",fixture.published.pop()[1]);self.assertEqual(mode,1);self.assertEqual(name.rstrip(b"\0").decode(),identity)
+                body={"identity":identity,"credential":credential}
+                self.assertEqual(post("/api/live/join",dict(body,credential="02"*32))[0],403)
+                self.assertEqual(post("/api/render/volunteer",dict(body,mode=1))[0],400)
+                self.assertFalse(fixture.published)
+                status,result=post("/api/live/join",body);self.assertEqual(status,202)
+                request_id=int(result["session"])
+                port,packet=fixture.published.pop();self.assertEqual(port,"playback_events")
+                self.assertEqual(PLAYBACK_EVENT.unpack(packet)[:7],(3,0,0,2**64-1,0.,0.,0.))
+                self.assertEqual(PLAYBACK_EVENT.unpack(packet)[7].rstrip(b"\0").decode(),identity)
+                self.assertEqual(struct.unpack_from("<Q",packet,112)[0],request_id)
+                connection.request("GET",f"/api/live/state/{request_id}");reply=connection.getresponse();self.assertEqual(reply.status,202);reply.read()
+                fixture.map_state_packet=map_packet(request_id)
+                connection.request("GET",f"/api/live/state/{request_id}");reply=connection.getresponse();self.assertEqual(reply.status,200)
+                camera=json.loads(reply.read());self.assertEqual(camera["eye"],[7.,1.65,8.]);self.assertEqual(camera["direction"],[0.,0.,1.]);self.assertEqual(camera["actor_slot"],1)
+                status,retry=post("/api/live/join",dict(body,ticket=71,ordinal=4,direction=[0.,0.,1.]));self.assertEqual(status,202);self.assertEqual(retry["session"],result["session"])
+                self.assertEqual(PLAYBACK_EVENT.unpack(fixture.published.pop()[1])[:7],(3,0,71,4,0.,0.,1.))
                 body.update(session=result["session"],control=[1.,0.,0.,0.,0.,0.,16.,1.])
                 self.assertEqual(post("/api/live/control",dict(body,credential="02"*32))[0],403)
                 self.assertFalse(fixture.published)
@@ -149,6 +170,9 @@ class RemoteTransportTest(unittest.TestCase):
                 port,packet=fixture.published.pop();self.assertEqual(port,"playback_events")
                 self.assertEqual(PLAYBACK_EVENT.unpack(packet)[:4],(5,0,123,2**64-1))
                 self.assertIn(123,fixture.results);self.assertFalse(fixture.requests)
+                self.assertEqual(post("/api/live/leave",dict(body,ticket=0))[0],202)
+                self.assertEqual(PLAYBACK_EVENT.unpack(fixture.published.pop()[1])[:4],(5,0,0,2**64-1))
+                self.assertNotIn(0,fixture.results)
             finally:
                 connection.close();server.shutdown();server.server_close();thread.join()
 
