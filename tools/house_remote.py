@@ -199,6 +199,7 @@ class GraphTransport:
         self.room_answers = {}
         self.geometry_delivery = GeometryDelivery()
         self.map_state_packet = None
+        self.map_frame_packet = None
         self.failure = None
         self.render_assets = Path(map_path).parent if map_path else canvas.parent / "game"
         self.render_shaders = self.render_assets / "browser-shaders"
@@ -301,6 +302,8 @@ class GraphTransport:
                     self.geometry_delivery.accept(packet)
                 while (packet:=self.consume("data_map_state")) is not None:
                     self.map_state_packet=packet
+                while (packet:=self.consume("data_map_frame")) is not None:
+                    self.map_frame_packet=packet
                 while self.consume("data_bake_camera",64) is not None:
                     pass
                 while (page := self.consume("journey_decisions", PAGE_SIZE)) is not None:
@@ -618,11 +621,12 @@ def handler_for(transport, recordings, token):
                 return self.wfile.write(body)
             if not self.allowed():
                 return
-            if self.path == "/api/map/state":
-                if "data_map_state" not in getattr(transport,"ports",{}):
-                    return self.json(404,{"error":"Native map state feed unavailable"})
+            if self.path in ("/api/map/state","/api/map/frame"):
+                name=self.path.rsplit("/",1)[1]
+                if f"data_map_{name}" not in getattr(transport,"ports",{}):
+                    return self.json(404,{"error":f"Native map {name} feed unavailable"})
                 with transport.lock:
-                    body=getattr(transport,"map_state_packet",None)
+                    body=getattr(transport,f"map_{name}_packet",None)
                 self.send_response(200 if body is not None else 204)
                 self.send_header("Cache-Control","no-store")
                 if body is not None:

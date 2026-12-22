@@ -69,6 +69,15 @@ class RemoteTransportTest(unittest.TestCase):
                 response = connection.getresponse()
                 self.assertEqual(response.status, 200)
                 self.assertEqual(response.read(), packet)
+                transport.ports["data_map_frame"] = None
+                pixel = bytes([11, 22, 33, 255])
+                frame = struct.pack("<8s4I4Q", b"NFRM001\0", 16, 3, 1, 0, len(pixel), 1, 1, 4) + pixel
+                with transport.lock:
+                    transport.map_frame_packet = frame
+                connection.request("GET", "/api/map/frame")
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.read(), frame)
             finally:
                 connection.close()
                 server.shutdown()
