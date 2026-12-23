@@ -410,6 +410,43 @@ inline const char* contract_name(int32_t v) {   // native.py _contract_from_nati
     }
 }
 
+// Offers this instance's processors on link `id` for the laws `request` names, and no others: programs [{id, library,
+// entry, inputs, outputs[, concurrent]}][, threads, pending]. A relative library is looked for in `folder`.
+inline void offer_worker(NodusHeadlessGraph* g, const std::string& id, const Json& request, const std::string& folder = {}) {
+    const auto number = [&](const char* k, long long d) { const Json* v = request.get(k); return v ? *v : Json::integer(d); };
+    const char* takes = "worker_offer takes op, expected_revision, id, programs [{id, library, entry, inputs, outputs[, concurrent]}][, threads, pending]; a buffer is [dtype, [shape]]";
+    const Json* programs = request.get("programs");
+    const Json threads = number("threads", 0), pending = number("pending", 64);
+    if (!programs || programs->t != Json::T::Arr || threads.t != Json::T::Int || threads.i < 0 || threads.i > nodus::work::LawWorkerSettings::kMostThreads ||
+        pending.t != Json::T::Int || pending.i < 1 || pending.i > 65536)
+        throw ValueError(takes);
+    const auto buffers = [&](const Json* given) {
+        if (!given || given->t != Json::T::Arr) throw ValueError(takes);
+        std::vector<nodus::work::LawBuffer> all;
+        for (const auto& b : given->a) {
+            if (b.t != Json::T::Arr || b.a.size() != 2 || b.a[0].t != Json::T::Int || b.a[1].t != Json::T::Arr) throw ValueError(takes);
+            nodus::work::LawBuffer one;
+            one.dtype = int32_t(b.a[0].i);
+            for (const auto& n : b.a[1].a) { if (n.t != Json::T::Int || n.i < 1) throw ValueError(takes); one.shape.push_back(uint64_t(n.i)); }
+            all.push_back(std::move(one));
+        }
+        return all;
+    };
+    nodus::work::LawWorkerSettings settings;
+    settings.threads = uint32_t(threads.i);
+    settings.pending = uint32_t(pending.i);
+    for (const auto& p : programs->a) {
+        const Json *pid = p.t == Json::T::Obj ? p.get("id") : nullptr, *library = pid ? p.get("library") : nullptr, *entry = pid ? p.get("entry") : nullptr;
+        if (!pid || !pid->is_int() || !library || library->t != Json::T::Str || !entry || entry->t != Json::T::Str) throw ValueError(takes);
+        const Json* together = p.get("concurrent");
+        settings.programs.push_back({pid->t == Json::T::UInt ? pid->u : uint64_t(pid->i), std::filesystem::path(library->s).is_relative() && !folder.empty() ? (std::filesystem::path(folder) / library->s).string() : library->s, entry->s, buffers(p.get("inputs")),
+                                     buffers(p.get("outputs")), together && together->t == Json::T::Bool && together->b});
+    }
+    MemoryOutputArchive bytes;
+    if (!settings.serialize(bytes) || !nodus_headless_offer_worker(g, id.c_str(), bytes.bytes.data(), bytes.bytes.size()))
+        throw RuntimeError("the worker could not be offered on link " + id);
+}
+
 // What the stepping thread knows besides the graph (run_canvas's ConsoleServer fields).
 struct Context {
     NodusHeadlessGraph* g = nullptr;
@@ -1257,37 +1294,8 @@ private:
             return true;
         }
         if (op == "worker_offer") {   // this instance's processors, for the laws named here and no others
-            const char* takes = "worker_offer takes op, expected_revision, id, programs [{id, library, entry, inputs, outputs[, concurrent]}][, threads, pending]; a buffer is [dtype, [shape]]";
-            const Json* programs = request.get("programs");
-            const Json threads = value_or("threads", Json::integer(0)), pending = value_or("pending", Json::integer(64));
-            if (!programs || programs->t != Json::T::Arr || threads.t != Json::T::Int || threads.i < 0 || threads.i > nodus::work::LawWorkerSettings::kMostThreads ||
-                pending.t != Json::T::Int || pending.i < 1 || pending.i > 65536 || !subset({"op", "expected_revision", "id", "programs", "threads", "pending"}))
-                throw ValueError(takes);
-            const auto buffers = [&](const Json* given) {
-                if (!given || given->t != Json::T::Arr) throw ValueError(takes);
-                std::vector<nodus::work::LawBuffer> all;
-                for (const auto& b : given->a) {
-                    if (b.t != Json::T::Arr || b.a.size() != 2 || b.a[0].t != Json::T::Int || b.a[1].t != Json::T::Arr) throw ValueError(takes);
-                    nodus::work::LawBuffer one;
-                    one.dtype = int32_t(b.a[0].i);
-                    for (const auto& n : b.a[1].a) { if (n.t != Json::T::Int || n.i < 1) throw ValueError(takes); one.shape.push_back(uint64_t(n.i)); }
-                    all.push_back(std::move(one));
-                }
-                return all;
-            };
-            nodus::work::LawWorkerSettings settings;
-            settings.threads = uint32_t(threads.i);
-            settings.pending = uint32_t(pending.i);
-            for (const auto& p : programs->a) {
-                const Json *pid = p.t == Json::T::Obj ? p.get("id") : nullptr, *library = pid ? p.get("library") : nullptr, *entry = pid ? p.get("entry") : nullptr;
-                if (!pid || !pid->is_int() || !library || library->t != Json::T::Str || !entry || entry->t != Json::T::Str) throw ValueError(takes);
-                const Json* together = p.get("concurrent");
-                settings.programs.push_back({pid->t == Json::T::UInt ? pid->u : uint64_t(pid->i), library->s, entry->s, buffers(p.get("inputs")),
-                                             buffers(p.get("outputs")), together && together->t == Json::T::Bool && together->b});
-            }
-            MemoryOutputArchive bytes;
-            if (!settings.serialize(bytes) || !nodus_headless_offer_worker(c_.g, id.c_str(), bytes.bytes.data(), bytes.bytes.size()))
-                throw RuntimeError("the worker could not be offered on link " + id);
+            if (!subset({"op", "expected_revision", "id", "programs", "threads", "pending"})) throw ValueError("worker_offer takes op, expected_revision, id, programs[, threads, pending]");
+            offer_worker(c_.g, id, request);
             return true;
         }
         if (op == "link_udp") {

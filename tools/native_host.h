@@ -17,6 +17,12 @@
 //   --save-state-on-exit   save current canvas state on orderly host shutdown, even without a topology change.
 //   --nodus-root DIR   the Nodus checkout the compile host builds against (default: this build's source tree)
 //   --open-link ID:PREFIX:PORT:KEYFILE   a link declared in the canvas once it is loaded, unless the canvas has it already
+//   --open-routed-link ID:PREFIX:PORT:KEYFILE   the same, and its line is kept in the front's route map (--link-route-map)
+//   --keep-link ID:TRANSPORT:HOST:PORT:PREFIX:KEYFILE   a link this side dials and dials again whenever it closes; TRANSPORT
+//   is ws, wss, udp-host or udp-dialer (nodus_headless_open_link_dial)
+//   --offer-worker ID:FILE.json   offers this machine's processors on link ID for the laws FILE lists: one program, or a
+//   list of them, each {id, library, entry, inputs, outputs[, concurrent]} with the library beside the file
+//   --new-canvas   starts from an empty canvas when the --canvas file does not exist yet
 //   --share-graph ID   lets the peer of link ID look at this graph   --view-graph ID:PERIOD_MS:NAME   shows that peer's
 //   graph in this one's report under NAME (include/graph_peer.h); both are saved with the canvas
 //   --link-route-map PATH   the front's route map (RewriteMap txt:): a routed LINK_HOST of the canvas writes its line there
@@ -38,6 +44,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -73,7 +80,8 @@ inline std::mutex& raster_mutex() { static std::mutex m; return m; }
 struct Acquire { std::string prefix; int32_t capacity = 0; uint64_t loan = 0; };   // loan 0: the native default (60)
 struct CompileHost { std::string prefix; uint64_t id = 0; std::string jobs; };
 struct Cron { std::string prefix; uint64_t engine = 0; std::string jobs; };
-struct LinkHost { std::string id, prefix; uint16_t port = 0; std::string key_file; };
+struct LinkHost { std::string id, prefix; uint16_t port = 0; std::string key_file; bool routed = false; };
+struct LinkDial { std::string id, transport, host; uint16_t port = 0; std::string prefix, key_file; };
 
 struct Options {
     bool enabled = false;                 // --canvas given
@@ -84,6 +92,8 @@ struct Options {
     std::vector<CompileHost> compile_hosts;
     std::vector<Cron> crons;
     std::vector<LinkHost> link_hosts, open_links;
+    std::vector<LinkDial> keep_links;
+    std::vector<std::pair<std::string, std::string>> offer_workers;   // link id, the file naming the laws
     std::vector<std::string> share_graphs;
     struct ViewGraph { std::string id, name; int period_ms; };
     std::vector<ViewGraph> view_graphs;
@@ -95,6 +105,7 @@ struct Options {
     std::string console_token_file;
     bool offscreen = false;
     bool save_state_on_exit=false;
+    bool new_canvas = false;
 };
 
 namespace detail {
@@ -175,9 +186,9 @@ inline std::string json_string(const std::string& s) {
 // with run_canvas's message; the caller prints it and exits 2.
 inline bool parse(int argc, char** argv, Options& o) {
     static const std::set<std::string> kValued = {"--canvas", "--rate", "--ticks", "--acquire", "--compile-host", "--cron",
-        "--link-host", "--open-link", "--share-graph", "--view-graph", "--compile-python", "--turing-root", "--module-library-root", "--console-port", "--console-token-file",
+        "--link-host", "--open-link", "--open-routed-link", "--keep-link", "--offer-worker", "--share-graph", "--view-graph", "--compile-python", "--turing-root", "--module-library-root", "--console-port", "--console-token-file",
         "--nodus-root", "--link-route-map", "--prebuilt-tools"};
-    static const std::set<std::string> kFlags = {"--compile-adopt", "--offscreen","--save-state-on-exit"};
+    static const std::set<std::string> kFlags = {"--compile-adopt", "--offscreen","--save-state-on-exit", "--new-canvas"};
     bool any = false;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i] ? argv[i] : "", value;
@@ -187,6 +198,7 @@ inline bool parse(int argc, char** argv, Options& o) {
             if (eq != std::string::npos) throw std::invalid_argument(name + " takes no value");
             if (name == "--compile-adopt") o.compile_adopt = true;
             else if(name=="--save-state-on-exit")o.save_state_on_exit=true;
+            else if (name == "--new-canvas") o.new_canvas = true;
             else o.offscreen = true;
             continue;
         }
@@ -203,6 +215,18 @@ inline bool parse(int argc, char** argv, Options& o) {
         else if (name == "--cron") o.crons.push_back(detail::parse_engine<Cron>(value, "--cron", "ENGINE_ID"));
         else if (name == "--link-host") o.link_hosts.push_back(detail::parse_link_host(value));
         else if (name == "--open-link") o.open_links.push_back(detail::parse_link_host(value));
+        else if (name == "--open-routed-link") { o.open_links.push_back(detail::parse_link_host(value)); o.open_links.back().routed = true; }
+        else if (name == "--keep-link") {
+            const auto p = detail::split_first(value, 5);
+            if (p.size() != 6 || p[5].empty() || !detail::digits(p[3]) || std::stoull(p[3]) == 0 || std::stoull(p[3]) > 65535)
+                throw std::invalid_argument("--keep-link expects ID:TRANSPORT:HOST:PORT:PREFIX:KEYFILE, got '" + value + "'");
+            o.keep_links.push_back({p[0], p[1], p[2], uint16_t(std::stoull(p[3])), p[4], p[5]});
+        }
+        else if (name == "--offer-worker") {
+            const auto p = detail::split_first(value, 1);
+            if (p.size() != 2 || p[0].empty() || p[1].empty()) throw std::invalid_argument("--offer-worker expects ID:FILE, got '" + value + "'");
+            o.offer_workers.push_back({p[0], p[1]});
+        }
         else if (name == "--share-graph") o.share_graphs.push_back(value);
         else if (name == "--view-graph") {
             const size_t a = value.find(':'), b = a == std::string::npos ? a : value.find(':', a + 1);
@@ -311,13 +335,32 @@ public:
                 if (bound <= 0) throw std::runtime_error("native link host registration refused: " + l.id);
                 links_.push_back({l, bound});
             }
+            if (o_.new_canvas && !std::filesystem::exists(o_.canvas)) {
+                if (!nodus_headless_save_file(g_, o_.canvas.c_str())) throw std::runtime_error("the new canvas could not be written: " + o_.canvas);
+            }
             if (!nodus_headless_load_file(g_, o_.canvas.c_str())) throw std::runtime_error("native load failed: " + o_.canvas);
             for (const auto& l : o_.open_links) {
                 int32_t state = 0;
                 uint64_t counts[16] = {};
                 if (nodus_headless_link_report(l.id.c_str(), &state, counts)) continue;   // recorded in the canvas
-                if (nodus_headless_open_link_host(g_, l.id.c_str(), l.prefix.c_str(), l.port, 0, l.key_file.c_str()) <= 0)
+                if (nodus_headless_open_link_host(g_, l.id.c_str(), l.prefix.c_str(), l.port, l.routed ? NODUS_LINK_ROUTE : 0, l.key_file.c_str()) <= 0)
                     throw std::runtime_error("the link could not be opened: " + l.id);
+            }
+            for (const auto& l : o_.keep_links) {
+                int32_t state = 0;
+                uint64_t counts[16] = {};
+                if (nodus_headless_link_report(l.id.c_str(), &state, counts)) continue;   // recorded in the canvas
+                if (!nodus_headless_open_link_dial(g_, l.id.c_str(), l.transport.c_str(), l.host.c_str(), l.port, l.prefix.c_str(), l.key_file.c_str()))
+                    throw std::runtime_error("the link could not be opened: " + l.id);
+            }
+            for (const auto& [link, file] : o_.offer_workers) {
+                std::ifstream in(file, std::ios::binary);
+                const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                nodus::console::Json laws;
+                if (!nodus::console::Parser(text).parse(laws)) throw std::runtime_error("no list of laws could be read from " + file);
+                if (laws.t != nodus::console::Json::T::Arr) { auto list = nodus::console::Json::array(); list.a.push_back(laws); laws = list; }
+                nodus::console::offer_worker(g_, link, nodus::console::Json::object().set("programs", laws),
+                                             std::filesystem::absolute(file).parent_path().string());
             }
             for (const auto& id : o_.share_graphs)
                 if (!nodus_headless_share_graph(g_, id.c_str())) throw std::runtime_error("the graph could not be shared on link " + id);
