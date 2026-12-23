@@ -119,6 +119,19 @@ inline RowParcel parcel_of_version(const std::filesystem::path& repo, const std:
     return p;
 }
 
+// Is the source in the checkout what this library was built from? Shared headers may have moved on: they are the host's too.
+inline bool built_from_here(const std::filesystem::path& repo, const std::string& library, std::string& why) {
+    const auto was = parcel_of_version(repo, plugin_versions::version_of(library), why);
+    if (!was.ok()) return false;
+    for (const auto& [file, text] : was.files) {
+        if (file.rfind("include/", 0) == 0 || (file.size() > 3 && file.compare(file.size() - 3, 3, ".py") == 0)) continue;
+        std::string now = plugin_versions::text_of(repo / file);
+        now.erase(std::remove(now.begin(), now.end(), '\r'), now.end());
+        if (now != text) { why = "it runs an older " + file + " than the one here"; return false; }
+    }
+    return true;
+}
+
 // ---- what a worker lets itself be sent -------------------------------------------------------------------------------
 struct RowWorkerSettings {
     static constexpr uint32_t kMagic = 0x31575257u;

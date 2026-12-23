@@ -299,7 +299,8 @@ def edit_contract(entry, body, port=PolicyPort):
 
 
 class GraphInspector:
-    def __init__(self, report, renew=renew_meter, clock=time.monotonic, edit_anywhere=False):
+    def __init__(self, report, renew=renew_meter, clock=time.monotonic, edit_anywhere=False, public_peers=()):
+        self.public_peers = frozenset(public_peers)   # linked instances everyone may look at, by name
         self.edit_anywhere = edit_anywhere
         self.report, self.renew, self.clock = Path(report), renew, clock
         self.lock = threading.Lock()
@@ -352,9 +353,11 @@ class GraphInspector:
             if line.startswith(b'PAGES.push({"id":"') and suffix in line[:300]:
                 entry = line[len(b"PAGES.push("):line.rindex(b");")]
                 self.body = self.own = gzip.compress(entry, 5)
-                if b'"peers":[' in entry:   # they shared their graphs with this machine, not with the public
+                if b'"peers":[' in entry:   # they shared their graphs with this machine; the public sees those named for it
                     alone = json.loads(entry)
-                    alone.pop("peers", None)
+                    seen = [peer for peer in alone.pop("peers") if "all" in self.public_peers or peer.get("name") in self.public_peers]
+                    if seen:
+                        alone["peers"] = seen
                     self.own = gzip.compress(json.dumps(alone, separators=(",", ":")).encode(), 5)
                 break
 

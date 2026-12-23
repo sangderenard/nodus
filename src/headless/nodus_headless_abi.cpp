@@ -1229,10 +1229,36 @@ struct FusePlan {
     struct Outer { int32_t module, contact; bool output; };
     std::vector<Outer> outer;                                           // the cable end each port takes over
     int32_t mode = -1, clock = 0, skip = 0;
+    std::set<std::string> libraries;                                    // the rows' present ones
 };
+// How closely a group is looked at: whether its shape allows it; also what its rows are set to; also that their source is
+// the one they were built from, which asks Git and takes a while.
+enum class Look { shape, settings, whole };
+
+// Why a row of that library cannot be inside another one, or "".
+const std::string& row_cannot(const std::string& library) {
+    static std::mutex mutex;
+    static std::map<std::string, std::string> known;
+    std::lock_guard lock(mutex);
+    const auto at = known.find(library);
+    if (at != known.end()) return at->second;
+    std::string cannot = " cannot be loaded";
+    if (void* handle = platform_library_open(library.c_str())) {
+        const auto make = reinterpret_cast<ITool* (*)()>(platform_library_symbol(handle, "create_tool"));
+        const auto end = reinterpret_cast<void (*)(ITool*)>(platform_library_symbol(handle, "destroy_tool"));
+        cannot = " makes no row";
+        if (ITool* row = make && end ? make() : nullptr) {
+            cannot = row->nested_canvas() ? " holds a canvas" : row->flow_role() != ToolFlow::None ? " steers the table's flow"
+                   : row->tensor_role() == ToolTensorRole::Returns ? " takes the table's used-up tensors" : "";
+            end(row);
+        }
+        platform_library_close(handle);
+    }
+    return known.emplace(library, cannot).first->second;
+}
 
 // What of `modules` can be one row, or "" and why not.
-bool plan_fuse(NodusHeadlessGraph* g, std::vector<int32_t> modules, const std::filesystem::path& repo, FusePlan& plan, std::string& why) {
+bool plan_fuse(NodusHeadlessGraph* g, std::vector<int32_t> modules, const std::filesystem::path& repo, Look look, FusePlan& plan, std::string& why) {
     namespace fused = nodus::fused;
     const auto no = [&](const std::string& w) { why = w; return false; };
     if (!g || !g->ctx || modules.empty() || modules.size() > 64) return no("one to 64 tables");
@@ -1255,7 +1281,7 @@ bool plan_fuse(NodusHeadlessGraph* g, std::vector<int32_t> modules, const std::f
     std::map<std::string, int32_t> source_index;
     MemoryOutputArchive state;
     std::vector<std::vector<uint8_t>> states;
-    std::set<std::string> checked;
+    std::set<std::string> checked;                                       // libraries whose source was compared
     for (const int32_t m : modules) {
         const int32_t place = of[m];
         const std::string label = name_of(m);
@@ -1288,35 +1314,19 @@ bool plan_fuse(NodusHeadlessGraph* g, std::vector<int32_t> modules, const std::f
             source = source.lexically_normal();
             std::error_code e;
             if (entry->source_path.empty() || !std::filesystem::is_regular_file(source, e)) return no(std::string(id) + " has no source here");
-            if (checked.insert(entry->library_path).second) {           // the source is what the running row was built from
+            if (look == Look::whole && checked.insert(entry->library_path).second) {
                 std::string said;
-                const auto was = nodus::work::parcel_of_version(repo, nodus::plugin_versions::version_of(entry->library_path), said);
-                if (!was.ok()) return no(std::string(id) + ": " + said);
-                for (const auto& [file, text] : was.files) {
-                    if (file.size() > 3 && file.compare(file.size() - 3, 3, ".py") == 0) continue;
-                    std::string now = nodus::plugin_versions::text_of(repo / file);
-                    now.erase(std::remove(now.begin(), now.end(), '\r'), now.end());
-                    if (now != text && file.rfind("include/", 0) != 0) return no(std::string(id) + " runs an older " + file + " than the one here");
-                }
+                if (!nodus::work::built_from_here(repo, entry->library_path, said)) return no(std::string(id) + ": " + said);
             }
-            size_t bytes = 0;
-            nodus_headless_get_row_state(g, m, r, nullptr, 0, &bytes);
-            std::vector<uint8_t> set(bytes);
-            if (bytes && !nodus_headless_get_row_state(g, m, r, set.data(), bytes, &bytes)) return no(std::string(id) + " does not give its settings");
-            ITool* row = nullptr;
-            if (void* handle = platform_library_open(entry->library_path.c_str())) {
-                const auto make = reinterpret_cast<ITool* (*)()>(platform_library_symbol(handle, "create_tool"));
-                const auto end = reinterpret_cast<void (*)(ITool*)>(platform_library_symbol(handle, "destroy_tool"));
-                std::string cannot;
-                if (make && end && (row = make())) {
-                    if (row->nested_canvas()) cannot = " holds a canvas";
-                    else if (row->flow_role() != ToolFlow::None) cannot = " steers the table's flow";
-                    else if (row->tensor_role() == ToolTensorRole::Returns) cannot = " takes the table's used-up tensors";
-                    end(row);
-                } else cannot = " makes no row";
-                platform_library_close(handle);
-                if (!cannot.empty()) return no(id + cannot);
-            } else return no(std::string(id) + " cannot be loaded");
+            std::vector<uint8_t> set;
+            if (look != Look::shape) {
+                size_t bytes = 0;
+                nodus_headless_get_row_state(g, m, r, nullptr, 0, &bytes);
+                set.resize(bytes);
+                if (bytes && !nodus_headless_get_row_state(g, m, r, set.data(), bytes, &bytes)) return no(std::string(id) + " does not give its settings");
+            }
+            if (const auto& cannot = row_cannot(entry->library_path); !cannot.empty()) return no(id + cannot);
+            plan.libraries.insert(entry->library_path);
             const auto found = source_index.emplace(source.generic_string(), int32_t(plan.group.sources.size()));
             if (found.second) plan.group.sources.push_back(source);
             laid[size_t(place)].steps.push_back({place, fused::Do::Run, int32_t(plan.group.rows.size())});
@@ -1392,10 +1402,10 @@ bool plan_fuse(NodusHeadlessGraph* g, std::vector<int32_t> modules, const std::f
     plan.state = std::move(state.bytes);
     return true;
 }
-std::string fuse_text(NodusHeadlessGraph* g, const int32_t* modules, int32_t count, const char* repo, FusePlan& plan, std::string& id, std::string& why) {
+std::string fuse_text(NodusHeadlessGraph* g, const int32_t* modules, int32_t count, const char* repo, Look look, FusePlan& plan, std::string& id, std::string& why) {
     if (!modules || count <= 0 || !repo || !*repo) { why = "which tables, and which checkout"; return {}; }
     const auto root = std::filesystem::absolute(repo).lexically_normal();
-    return plan_fuse(g, {modules, modules + count}, root, plan, why) ? nodus::fused::source_of(plan.group, root, id, why) : std::string();
+    return plan_fuse(g, {modules, modules + count}, root, look, plan, why) ? nodus::fused::source_of(plan.group, root, id, why) : std::string();
 }
 }  // namespace
 
@@ -1403,7 +1413,7 @@ extern "C" int32_t nodus_headless_fuse_source(NodusHeadlessGraph* g, const int32
                                               char* out_source, int32_t capacity, char* error, int32_t error_capacity) {
     FusePlan plan;
     std::string id, why;
-    const std::string text = fuse_text(g, modules, count, repo, plan, id, why);
+    const std::string text = fuse_text(g, modules, count, repo, Look::whole, plan, id, why);
     if (!text.empty()) {
         const auto folder = std::filesystem::absolute(repo).lexically_normal() / "module_library" / "source" / "fused";
         std::error_code e;
@@ -1428,7 +1438,7 @@ extern "C" int32_t nodus_headless_fuse_tables(NodusHeadlessGraph* g, const int32
     };
     FusePlan plan;
     std::string id, why;
-    if (fuse_text(g, modules, count, repo, plan, id, why).empty()) return fail(why);
+    if (fuse_text(g, modules, count, repo, library && *library ? Look::settings : Look::whole, plan, id, why).empty()) return fail(why);
     if (!tool_registry_global().find(tool_registry_global().resolve(id))) {
         char made[1024] = {}, source[4096] = {};
         if (library && *library) { if (!gp_plugin_load_from_path(library, made, sizeof(made))) return fail(std::string("cannot load ") + library); }
