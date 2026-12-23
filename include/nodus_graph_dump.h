@@ -5,6 +5,8 @@
 #pragma once
 #include "nodus_headless_abi.h"
 #include "canvas_timing_snapshot.h"
+#include "nodus_graph_edges_page.h"
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -172,40 +174,71 @@ struct GraphDump {
             add(kids[size_t(c.parent_canvas)][size_t(c.parent_module)], std::to_string(ci));
         }
         std::vector<std::string> tables(snapshot.canvases.size()), edges(snapshot.canvases.size());
-        size_t row = 0;
+        size_t row = 0, table_index = 0;
+        // The measuring is taken out of each table's time and given beside it: "s" is the code, "o" the looking.
+        const auto measuring = measuring_ns(snapshot);
         for (const auto& table : snapshot.tables) {
             const auto& t = table.head;
+            const double looking = std::min(measuring[table_index++] * 1e-9, t.wall_seconds);
             std::string rows;
             for (uint32_t k = 0; k < t.row_count; ++k) {
                 const auto& r = snapshot.rows[row++];
                 add(rows, json_text(r.name.empty() ? (r.head.kind == 0 ? "IN" : r.head.kind == 2 ? "OUT" : "row") : r.name));
             }
             char numbers[224]{};
-            std::snprintf(numbers, sizeof numbers, "\"mode\":%d,\"runs\":%llu,\"s\":%.9f,\"measured\":%s",
-                          t.mode, (unsigned long long)t.runs, t.wall_seconds,
+            std::snprintf(numbers, sizeof numbers, "\"mode\":%d,\"runs\":%llu,\"s\":%.9f,\"o\":%.9f,\"measured\":%s",
+                          t.mode, (unsigned long long)t.runs, t.wall_seconds - looking, looking,
                           t.flags & timing_table_measured ? "true" : "false");
             add(tables[size_t(t.canvas)], "{\"name\":" + json_text(table.name.empty() ? "#" + std::to_string(t.module) : table.name) +
                 "," + numbers + ",\"rows\":[" + rows + "],\"kids\":[" + kids[size_t(t.canvas)][size_t(t.module)] + "]}");
         }
-        for (const auto& e : snapshot.edges)
-            add(edges[size_t(e.canvas)], "[" + std::to_string(e.from_module) + "," + std::to_string(e.to_module) + "]");
+        // With the edge meter on, each edge and wire also carries [contact from, contact to, readings]; a page without
+        // them has only the ends.
+        const bool metered = snapshot.edge_readings.size() == snapshot.edges.size() &&
+                             snapshot.wire_readings.size() == snapshot.wires.size() &&
+                             snapshot.edges.size() + snapshot.wires.size() > 0;
+        const auto reading = [&](const PathReading& r, int32_t from, int32_t to) {
+            char text[420]{};
+            std::snprintf(text, sizeof text, ",%d,%d,[%d,%llu,%llu,%llu,%llu,%llu,%llu,%.3f,%llu,%u,%u,%d,%d,%d,%d]", from, to,
+                (r.metered ? 1 : 0) | (r.tensor ? 2 : 0) | (r.joined ? 4 : 0), (unsigned long long)r.feeds,
+                (unsigned long long)r.writes, (unsigned long long)r.reads, (unsigned long long)r.bytes,
+                (unsigned long long)r.refused, (unsigned long long)r.dropped,
+                r.feeds ? double(r.occupancy_sum) / double(r.feeds) : 0., (unsigned long long)r.full_ticks,
+                r.occupancy, r.slots, r.keep, r.on_change, r.empty, r.delay);
+            return std::string(text);
+        };
+        for (size_t i = 0; i < snapshot.edges.size(); ++i) {
+            const auto& e = snapshot.edges[i];
+            add(edges[size_t(e.canvas)], "[" + std::to_string(e.from_module) + "," + std::to_string(e.to_module) +
+                (metered ? reading(snapshot.edge_readings[i], e.from_contact, e.to_contact) : "") + "]");
+        }
         std::string list, wires;
         for (size_t i = 0; i < tables.size(); ++i)
             add(list, "{\"id\":" + std::to_string(i) + ",\"tables\":[" + tables[i] + "],\"edges\":[" + edges[i] + "]}");
-        for (const auto& w : snapshot.wires) {
+        for (size_t i = 0; i < snapshot.wires.size(); ++i) {
+            const auto& w = snapshot.wires[i];
             if (!w.plugged || w.from_canvas < 0 || w.to_canvas < 0) continue;
             add(wires, "[" + std::to_string(w.from_canvas) + "," + std::to_string(w.from_module) + "," +
-                std::to_string(w.to_canvas) + "," + std::to_string(w.to_module) + "]");
+                std::to_string(w.to_canvas) + "," + std::to_string(w.to_module) +
+                (metered ? reading(snapshot.wire_readings[i], w.from_contact, w.to_contact) : "") + "]");
         }
+        // All of the measuring in the run: what is in the root's tables, their second clock reads, and the listening at
+        // the root and on the wires. An observation is made every two seconds, between ticks.
+        double all = double(snapshot.wires_meter_ns) + (snapshot.canvas_meter_ns.empty() ? 0. : double(snapshot.canvas_meter_ns[0]));
+        for (size_t t = 0; t < snapshot.tables.size() && snapshot.tables[t].head.canvas == 0; ++t)
+            all += measuring[t] + double(snapshot.tables[t].head.runs) * snapshot.clock_ns;
+        char looking[160]{};
+        std::snprintf(looking, sizeof looking, "\"looking\":{\"s\":%.9f,\"observe\":%.9f,\"tensor_ns\":%.1f,\"clock_ns\":%.1f}",
+                      all * 1e-9, double(snapshot.observe_ns) * 1e-9, snapshot.tensor_ns, snapshot.clock_ns);
         return write_page(path, id, label, complete ? "complete" : "partial", run_seconds, ticks, list, wires,
-                          (snapshot.header.flags & timing_topology_partial) != 0);
+                          (snapshot.header.flags & timing_topology_partial) != 0, looking);
     }
 
     // One stable id is updated in place while an interactive session runs. Older pages have no id and
     // keep their original bytes. The replacement file is completed before moving it over the old one.
     static bool write_page(const char* path, const std::string& id, const std::string& label, const char* status,
                            double run_seconds, uint64_t ticks, const std::string& list, const std::string& wires,
-                           bool partial_topology) {
+                           bool partial_topology, const std::string& extra = "") {
         if (!path || !*path || !std::isfinite(run_seconds) || run_seconds < 0.) return false;
         char seconds[48];
         std::snprintf(seconds, sizeof seconds, "%.3f", run_seconds);
@@ -213,7 +246,7 @@ struct GraphDump {
         const std::string page = (id.empty() ? "PAGES.push({" : prefix) +
             "\"label\":" + json_text(label) + ",\"status\":" + json_text(status) + ",\"checkpoint\":" + json_text(graph_report_time()) +
             ",\"ticks\":" + std::to_string(ticks) + ",\"partial_topology\":" + (partial_topology ? "true" : "false") +
-            ",\"run\":" + seconds + ",\"canvases\":[" + list + "],\"wires\":[" + wires + "]});\n";
+            ",\"run\":" + seconds + ",\"canvases\":[" + list + "],\"wires\":[" + wires + "]" + (extra.empty() ? "" : "," + extra) + "});\n";
         const std::filesystem::path target(path);
         GraphPageLock lock(target);
         if (!lock.held()) return false;
@@ -247,7 +280,7 @@ struct GraphDump {
         temporary += ".tmp";
         std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
         if (!out) return false;
-        out << page_head << pages_begin << kept << pages_end << page_tail;
+        out << page_head << pages_begin << kept << pages_end << graph_edges_page << page_tail;
         out.close();
         if (!out) return false;
 #if defined(_WIN32)
@@ -268,7 +301,7 @@ body{margin:0;font:12px system-ui,sans-serif;background:#111;color:#ddd}
 #bar{padding:6px 10px;background:#1b1b1b;border-bottom:1px solid #333;display:flex;gap:14px;align-items:center;flex-wrap:wrap}
 #bar select{background:#222;color:#ddd;border:1px solid #444;font:12px system-ui}
 #legend{color:#aaa}
-#info{white-space:pre;font:12px ui-monospace,monospace;padding:6px 10px;background:#181818;border-bottom:1px solid #333;min-height:4.5em}
+#info{white-space:pre-wrap;font:12px ui-monospace,monospace;padding:6px 10px;background:#181818;border-bottom:1px solid #333;min-height:4.5em}
 #maps{display:flex}
 svg{display:block}
 .t{stroke:#000;stroke-width:.6}.free{stroke:#fff;stroke-dasharray:4 2;stroke-width:1.4}
@@ -279,7 +312,7 @@ text{pointer-events:none;fill:#000;font-size:10px}
 <div id="bar">
  <label>A <select id="a"></select></label>
  <label>B <select id="b"></select></label>
- <label>View <select id="view"><option value="a">A</option><option value="ab">A beside B</option><option value="diff">B against A</option></select></label>
+ <label>View <select id="view"><option value="a">A</option><option value="ab">A beside B</option><option value="diff">B against A</option><option value="edges">Edges of B</option><option value="edgediff">Edges, B against A</option></select></label>
  <span id="legend"></span>
 </div>
 <div id="info">Hover a table.</div><div id="maps"></div>
@@ -289,16 +322,19 @@ text{pointer-events:none;fill:#000;font-size:10px}
     static constexpr const char* page_tail = R"HTML(
 const NS='http://www.w3.org/2000/svg', MODE={'-1':'inherit (Pooled)',0:'Sequential',1:'Pooled',2:'Slip',3:'Free'};
 // Each page: its tables flattened, keyed by name (a repeated name gets #2, #3 ...) so pages can be matched.
-PAGES.forEach(p=>{ p.all=[]; p.byKey={}; const seen={};
+const prepare=p=>{ p.all=[]; p.byKey={}; const seen={};
   p.canvases.forEach(c=>c.tables.forEach((t,i)=>{ t.canvas=c.id; t.index=i; seen[t.name]=(seen[t.name]||0)+1;
     t.key=seen[t.name]>1?t.name+' #'+seen[t.name]:t.name; p.all.push(t); p.byKey[t.key]=t; }));
-  p.total=p.all.reduce((a,t)=>a+t.s,0); });
+  p.total=p.all.reduce((a,t)=>a+t.s,0); };
+PAGES.forEach(prepare);
 const selA=document.getElementById('a'), selB=document.getElementById('b'), selV=document.getElementById('view');
 PAGES.forEach((p,i)=>{ const text=(i+1)+'. '+p.label+' ('+p.run.toFixed(1)+' s)'+(p.status==='partial'?' [partial checkpoint]':'');
   selA.add(new Option(text,i)); selB.add(new Option(text,i)); });
 selA.value=Math.max(0,PAGES.length-2); selB.value=PAGES.length-1;
 if(PAGES.length>1 && PAGES[PAGES.length-1].all.length) selV.value='diff';
 else if(PAGES.length) selA.value=PAGES.length-1;
+// A run with edge readings opens on its edges, against the one before it if that has them too.
+if(metered(PAGES[PAGES.length-1])) selV.value=metered(PAGES[PAGES.length-2])?'edgediff':'edges';
 function ramp(x,stops){ x=Math.max(0,Math.min(1,x));
   for(let i=1;i<stops.length;i++) if(x<=stops[i][0]){const [a,ca]=stops[i-1],[b,cb]=stops[i],f=(x-a)/(b-a||1);
     return 'rgb('+ca.map((v,k)=>Math.round(v+(cb[k]-v)*f)).join(',')+')';}
@@ -365,11 +401,37 @@ function summary(p){ return p.all.length+' tables, '+p.canvases.length+' canvase
   p.total.toFixed(2)+' s of table time in '+p.run.toFixed(1)+' s'+
   (p.status==='partial'?' — partial checkpoint (the session may have stopped abruptly)':'')+
   (p.checkpoint?' at '+p.checkpoint:'')+(p.ticks?' — '+p.ticks+' ticks':'')+
-  (p.partial_topology?' — some topology unavailable':''); }
-function show(){ const maps=document.getElementById('maps'); maps.innerHTML='';
+  (p.partial_topology?' — some topology unavailable':'')+lookingText(p); }
+// The cost of the measuring, already taken out of every table's time.
+function lookingText(p){ const l=p.looking; if(!l||!p.ticks) return '';
+  return ' — measuring took '+(1e6*l.s/p.ticks).toFixed(0)+' us a tick ('+(p.run>0?100*l.s/p.run:0).toFixed(2)+'% of the time), not counted in the tables, and '+(1e3*l.observe).toFixed(1)+' ms every 2 s between ticks'; }
+// Served by a running house's gateway: the readings of the last couple of seconds, over and over. What the house gives
+// counts from when the looking began, so each picture is one sample less the one before it.
+function between(a,b){ const p=JSON.parse(JSON.stringify(b)), less=(v,w)=>Math.max(0,v-w);
+  p.run=less(b.run,a.run); p.ticks=less(b.ticks,a.ticks); if(p.looking&&a.looking) p.looking.s=less(b.looking.s,a.looking.s);
+  const path=(e,o,at)=>{ const r=e[at],q=o&&o[at]; if(!r||!q||r[1]<q[1]) return; const mean=r[7]*r[1]-q[7]*q[1]; [1,2,3,4,5,6,8].forEach(i=>r[i]=less(r[i],q[i])); r[7]=r[1]?Math.max(0,mean/r[1]):0; };
+  p.canvases.forEach((c,i)=>{ const o=a.canvases[i]; if(!o) return; c.tables.forEach((t,m)=>{ const u=o.tables[m]; if(u&&u.name===t.name){ t.s=less(t.s,u.s); t.o=less(t.o||0,u.o||0); t.runs=less(t.runs,u.runs); } });
+    c.edges.forEach((e,k)=>path(e,o.edges[k],4)); }); p.wires.forEach((w,k)=>path(w,a.wires[k],6)); return p; }
+function live(){ const legend=document.getElementById('legend'), hold=document.createElement('button'), bar=document.getElementById('bar'); let last=null, version='', now=null, held=null;
+  [selA,selB].forEach(s=>s.parentNode.style.display='none'); [...selV.options].forEach(o=>{ if(o.value==='ab') o.remove(); });
+  hold.textContent='Compare from now'; hold.disabled=true; bar.insertBefore(hold,legend); legend.textContent='Asking the house for its readings...';
+  hold.onclick=()=>{ held=held?null:now; hold.textContent=held?'Stop comparing':'Compare from now'; selV.value=held?'edgediff':'edges'; draw(); };
+  const draw=()=>{ if(!now) return; PAGES.length=0; PAGES.push(held||now,now); PAGES[0].label='Held'; now.label='Now'; [selA,selB].forEach((s,i)=>{ s.length=0; s.add(new Option('',0)); s.add(new Option('',1)); s.value=i; }); if(!held&&/diff/.test(selV.value)) selV.value='edges'; show(); };
+  async function look(){ try{ if(!document.hidden){ const r=await fetch(LIVE,{cache:'no-store'});
+        if(r.status===200&&r.headers.get('X-Graph-Version')!==version){ version=r.headers.get('X-Graph-Version'); kept.mayEdit=r.headers.get('X-Graph-Edit')==='1'; const p=await r.json();
+          const next=last&&p.id===last.id&&p.ticks>last.ticks?between(last,p):p; last=p; if(next.ticks){ prepare(next); if(held===now) held=now; now=next; hold.disabled=false; draw(); } }
+        else if(r.status!==200&&!now) legend.textContent=r.status===202?'The house is starting to listen to its edges...':'The house is not giving readings just now.'; } }
+    catch(e){ if(!now) legend.textContent='The house did not answer.'; }
+    setTimeout(look,document.hidden?3000:1500); }
+  selV.value='edges'; look(); }
+function show(){ stopEdges(); const maps=document.getElementById('maps');
   const A=PAGES[+selA.value], B=PAGES[+selB.value], v=selV.value, W=window.innerWidth, H=window.innerHeight-100;
   const legend=document.getElementById('legend');
   if(!A || !B) { legend.textContent='No graph runs recorded.'; return; }
+  if(v==='edges'||v==='edgediff'){ const other=v==='edgediff'?A:null; legend.innerHTML=edgeLegend(B,other);
+    const made=renderEdges(B,other,document.documentElement.clientWidth,Math.max(320,window.innerHeight-maps.getBoundingClientRect().top-2));
+    if(maps.firstChild!==made||maps.childNodes.length>1) maps.replaceChildren(made); return; }
+  maps.innerHTML='';
   if(v==='a'){ maps.appendChild(render(A,W,H,t=>heat(t,A),'',null));
     legend.textContent='A: '+summary(A)+'. Area: time in the table and what it holds. Colour: table wall time divided by elapsed time, 1e-5 (blue) to 1 (red). Timings can overlap. Dashed: Free.'; }
   else if(v==='ab'){ maps.appendChild(render(A,W/2-2,H,t=>heat(t,A),'A '+A.label,B)); maps.appendChild(render(B,W/2-2,H,t=>heat(t,B),'B '+B.label,A));
@@ -377,7 +439,7 @@ function show(){ const maps=document.getElementById('maps'); maps.innerHTML='';
   else { maps.appendChild(render(B,W,H,t=>change(t,B,A),'',A));
     const gone=A.all.filter(t=>!B.byKey[t.key]).length;
     legend.textContent='A: '+summary(A)+'. B: '+summary(B)+'. B laid out by its own time, coloured by its change from A: blue less, grey the same, red more (10x at the ends); violet only in B. '+gone+' of A\'s tables are not in B.'; } }
-[selA,selB,selV].forEach(s=>s.onchange=show); window.onresize=show; show();
+[selA,selB,selV].forEach(s=>s.onchange=show); window.onresize=show; if(typeof LIVE==='undefined') show(); else live();
 </script></body></html>
 )HTML";
 };

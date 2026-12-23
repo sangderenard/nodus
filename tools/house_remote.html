@@ -56,6 +56,9 @@
 <div id="exits" aria-label="Available destinations"></div>
 <button id="respawn" hidden>Respawn at the starting point</button>
 <details id="shared-map" hidden><summary>Shared house map</summary><p id="map-status" role="status"></p><canvas id="map-view" hidden aria-label="Native house map"></canvas><ul id="map-occupants" aria-label="Current map occupants"></ul></details>
+<details id="inspect-system" hidden><summary>Inspect the running system</summary>
+  <p>The house's own graph, live: every table and cable, what they carry and how full they are. Looking changes nothing. <a href="graph" target="_blank" rel="noopener">Open in its own tab</a></p>
+</details>
 <details id="archive" hidden><summary>Recorded traversals</summary><div id="recordings"></div></details>
 <details id="browser-preview" hidden><summary>Recorded-view GPU preview</summary>
   <button id="browser-preview-toggle">Render recorded preview</button><p id="browser-preview-status" role="status">To move around in live mode, use Play live above.</p>
@@ -1022,6 +1025,8 @@
     }}));
   });
   (async()=>{const key=Uint8Array.from(avatarCredential.match(/../g),x=>parseInt(x,16));const digest=await crypto.subtle.digest("SHA-256",key);avatarIdentity="web-live-"+Array.from(new Uint8Array(digest).slice(0,16),x=>x.toString(16).padStart(2,"0")).join("");sessionStorage.setItem("marbleAvatar",avatarIdentity);connect();})().catch(error=>status.textContent=error.message);
+  // Offered only by a gateway which has the house's graph report.
+  fetch("graph",{method:"GET",cache:"no-store"}).then(r=>{document.querySelector("#inspect-system").hidden=!r.ok;r.body?.cancel();}).catch(()=>{});
 </script>
 </body>
 </html>

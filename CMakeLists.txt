@@ -852,6 +852,13 @@ if(WIN32)
   target_link_libraries(hook_settings_test PRIVATE ${NODUS_NET_LIBS})
 endif()
 
+# The edge meter: every edge and wire of a tree listened to, on the graph page, for its cost. Run it with a work folder.
+add_executable(edge_meter_test tests/edge_meter_test.cpp)
+target_include_directories(edge_meter_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(edge_meter_test PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
+target_compile_features(edge_meter_test PUBLIC cxx_std_20)
+target_compile_definitions(edge_meter_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
+
 # A machine bench with a rack: the rack a table in its place, its machines its canvas rows.
 add_executable(bench_rack_test tests/bench_rack_test.cpp src/headless/nodus_headless_abi.cpp
                src/headless/machine_table.cpp)

@@ -31,14 +31,17 @@ int32_t gp_table_serialize(GP_TableContext* ctx, char* out_buf, int32_t out_len)
     // meta-group ids). The atlas will be written immediately after the
     // version so loaders can read it first and reserve/register any
     // required identities before reconstructing dependent structures.
+    // The edge meter is somebody looking, not part of the graph: it is not saved.
+    std::vector<GP_MetaGroup*> saved_groups;
+    for (auto& group : ctx->meta_groups) if (!group || !group->meter) saved_groups.push_back(group.get());
     std::unordered_set<uint64_t> _atlas_set;
     if (ctx->module_uuid != 0ull) _atlas_set.insert(ctx->module_uuid);
     for (const auto &fpe : ctx->frame_port_uuids) if (fpe.uuid != 0ull) _atlas_set.insert(fpe.uuid);
     for (auto ru : ctx->rope_ids) if (ru != 0ull) _atlas_set.insert(ru);
     for (const auto &e : ctx->edges) { if (e.first != 0ull) _atlas_set.insert(e.first); if (e.second != 0ull) _atlas_set.insert(e.second); }
     for (const auto &re : ctx->rings) if (re.key != 0ull) _atlas_set.insert(re.key);
-    for (size_t mi = 0; mi < ctx->meta_groups.size(); ++mi) {
-        GP_MetaGroup* mg = ctx->meta_groups[mi].get();
+    for (size_t mi = 0; mi < saved_groups.size(); ++mi) {
+        GP_MetaGroup* mg = saved_groups[mi];
         if (!mg) continue;
         if (mg->overlay_key_a != 0ull) _atlas_set.insert(mg->overlay_key_a);
         if (mg->overlay_key_b != 0ull) _atlas_set.insert(mg->overlay_key_b);
@@ -85,10 +88,10 @@ int32_t gp_table_serialize(GP_TableContext* ctx, char* out_buf, int32_t out_len)
     need += 4; // rope_blob_len
     need += rope_blob_len;
     // meta-groups (version 2)
-    int32_t mg_count = static_cast<int32_t>(ctx->meta_groups.size());
+    int32_t mg_count = static_cast<int32_t>(saved_groups.size());
     need += 4; // mg_count
     for (int i = 0; i < mg_count; ++i) {
-        GP_MetaGroup* mg = ctx->meta_groups[static_cast<size_t>(i)].get();
+        GP_MetaGroup* mg = saved_groups[static_cast<size_t>(i)];
         int32_t vcount = static_cast<int32_t>(mg ? mg->vertices.size() : 0);
         need += 4; // vcount
         need += vcount * (8 + 4); // rope_uid,uint64 + vertex_idx,int32
@@ -199,7 +202,7 @@ int32_t gp_table_serialize(GP_TableContext* ctx, char* out_buf, int32_t out_len)
     // write meta-groups (version 3)
     memcpy(p, &mg_count, 4); p += 4;
     for (int i = 0; i < mg_count; ++i) {
-        GP_MetaGroup* mg = ctx->meta_groups[static_cast<size_t>(i)].get();
+        GP_MetaGroup* mg = saved_groups[static_cast<size_t>(i)];
         if (mg) {
             LassoConfig lc = mg->lasso_config;
             SERIALIZE_DEBUGF("gp_table_serialize: mg id=%llu vcount=%d sim_idx=%d lasso.spring_min_rest=%.2f spring_reduce_rate=%.2f spring_mode=%u\n",

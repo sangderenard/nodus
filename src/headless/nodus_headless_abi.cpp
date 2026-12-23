@@ -169,6 +169,10 @@ struct NodusHeadlessGraph {
     std::vector<PolicySetting> policy_undo;
     uint64_t policy_deadline = 0, policy_generation = 0, policy_expired = 0;
     bool policy_trial = false;
+    // At the top of a tree: the edge meter's lease (canvas_hook.h MeterEdges). 0: off.
+    uint64_t meter_until = 0;
+    std::string meter_name;
+    double meter_tensor_ns = 0.;     // what sizing one tensor at a publish costs here, timed when the meter begins
 };
 
 namespace {
@@ -3454,6 +3458,29 @@ struct TimingObservation {
     nodus::canvas_hook::TimingSnapshot snapshot;
     std::map<NodusHeadlessGraph*, int32_t> ordinals;   // temporary host-only map used to number wire endpoints
     bool enable = false;
+    bool meter = false;         // the edge meter is on: copy each path's readings and settings
+
+    static nodus::canvas_hook::PathReading reading(const std::vector<GP_EdgeMeterTotals>& totals, int32_t slot,
+                                                   const NodusCableContract& now) {
+        nodus::canvas_hook::PathReading r;
+        r.keep = now.fifo.top_k; r.on_change = now.on_change; r.empty = now.empty; r.delay = now.delay;
+        r.slots = uint32_t(now.fifo.slots);
+        if (slot < 0 || size_t(slot) >= totals.size()) return r;
+        const auto& t = totals[size_t(slot)];
+        if (!t.feeds || !(t.flags & GP_META_FLAG_CONFIGURED)) return r;
+        r.feeds = t.feeds; r.writes = t.writes; r.reads = t.reads; r.bytes = t.bytes; r.refused = t.refused;
+        r.dropped = t.dropped; r.occupancy_sum = t.occupancy_sum; r.full_ticks = t.full_ticks;
+        r.occupancy = t.occupancy; r.slots = t.slots;
+        r.metered = true; r.tensor = (t.flags & GP_EDGE_METER_TENSOR) != 0;
+        return r;
+    }
+    static std::vector<GP_EdgeMeterTotals> totals(GP_TableContext* table) {
+        // Again each time: edges added since the last look are listened to from here on.
+        const int32_t n = table ? gp_table_meter_edges(table, 1) : 0;
+        std::vector<GP_EdgeMeterTotals> out(size_t(std::max(n, 0)));
+        if (n > 0) out.resize(size_t(gp_table_meter_read(table, out.data(), n)));
+        return out;
+    }
 
     void partial() { snapshot.header.flags |= nodus::canvas_hook::timing_topology_partial; }
 
@@ -3517,6 +3544,11 @@ struct TimingObservation {
             }
             snapshot.tables.push_back(std::move(table));
         }
+        const auto metered = meter ? totals(g->table) : std::vector<GP_EdgeMeterTotals>{};
+        if (meter) {
+            snapshot.canvas_meter_ns.resize(snapshot.canvases.size());
+            snapshot.canvas_meter_ns[size_t(index)] = gp_table_meter_own_ns(g->table);
+        }
         for (int32_t e = 0, count = nodus_headless_get_edge_count(g); e < count; ++e) {
             GP_CanvasEdgeDesc edge{};
             int32_t type = 0;
@@ -3525,6 +3557,10 @@ struct TimingObservation {
                 partial(); continue;
             }
             snapshot.edges.push_back({index, edge.a_module, edge.a_contact_idx, edge.b_module, edge.b_contact_idx, type});
+            if (!meter) continue;
+            NodusCableContract now{};
+            nodus_headless_get_edge_contract(g, e, &now);
+            snapshot.edge_readings.push_back(reading(metered, g->edges[size_t(e)].table_edge_idx, now));
         }
         for (const auto& child : children) canvas(child.graph, index, child.module, child.row);
     }
@@ -3534,6 +3570,8 @@ struct TimingObservation {
             const auto at = ordinals.find(canvas);
             return at == ordinals.end() ? int32_t{-1} : at->second;
         };
+        auto* top = tree_top(g);
+        std::map<GP_TableContext*, std::vector<GP_EdgeMeterTotals>> metered;
         for (int32_t w = 0, count = nodus_headless_wire_count(g); w < count; ++w) {
             NodusHeadlessGraph *from = nullptr, *to = nullptr;
             int32_t fm = -1, fc = -1, tm = -1, tc = -1;
@@ -3541,23 +3579,55 @@ struct TimingObservation {
             const int32_t fi = id(from), ti = id(to);
             if (fi < 0 && ti < 0) continue; // neither end belongs to the observed subtree
             snapshot.wires.push_back({fi, fm, fc, ti, tm, tc, nodus_headless_wire_plugged(g, w)});
+            if (!meter) continue;
+            NodusCableContract now{};
+            nodus_headless_get_wire_contract(g, w, &now);
+            int32_t slot = -1;
+            const auto& ends = top->tree_wire_ends[size_t(w)];
+            GP_TableContext* fifo = wire_fifo(top, ends, &slot);
+            // A joined wire's store is in its writing canvas's table, metered with that canvas if it was reached.
+            auto at = metered.find(fifo);
+            if (at == metered.end()) at = metered.emplace(fifo, ends.joined && fi < 0 ? std::vector<GP_EdgeMeterTotals>{} : totals(fifo)).first;
+            snapshot.wire_readings.push_back(reading(at->second, slot, now));
+            snapshot.wire_readings.back().joined = ends.joined;
         }
     }
 };
+
+// What one call costs here: the quickest of a few short rounds, so a pause of the machine is not counted.
+template<class Work> double nanoseconds_each(const Work& work) {
+    double best = std::numeric_limits<double>::max();
+    for (int round = 0; round < 5; ++round) {
+        const auto a = std::chrono::steady_clock::now();
+        for (int k = 0; k < 256; ++k) work();
+        best = std::min(best, std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - a).count() / 256.);
+    }
+    return best;
+}
 
 void report_graph_checkpoint(NodusHeadlessGraph* g, std::chrono::steady_clock::time_point now,
                              bool force = false) noexcept {
     auto* report = g->graph_report.get();
     if (!report || !report->due(now, force)) return;
+    const auto began = std::chrono::steady_clock::now();
     try {
         TimingObservation observed;
         // A new canvas added since the last sample needs measurement enabled as well.
         observed.enable = true;
+        observed.meter = g->meter_until != 0;
         observed.snapshot.header.flags |= nodus::canvas_hook::timing_measurement_enabled;
         observed.snapshot.header.monotonic_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
             now.time_since_epoch()).count());
         observed.canvas(g);
         observed.wires(g);
+        static const double clock_ns = nanoseconds_each([] { (void)std::chrono::high_resolution_clock::now(); });
+        observed.snapshot.clock_ns = clock_ns;
+        if (observed.meter) {
+            observed.snapshot.tensor_ns = g->meter_tensor_ns;
+            if (g->tree_wires) observed.snapshot.wires_meter_ns = gp_table_meter_own_ns(g->tree_wires);
+        }
+        observed.snapshot.observe_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - began).count());
         if (!observed.snapshot.canvases.empty())
             report->offer(std::move(observed.snapshot), now, g->tick_id);
     } catch (...) {
@@ -3653,6 +3723,53 @@ struct PolicyTopology {
         if (!fingerprint) fingerprint = 1;   // 0 is a request's "unchecked"
     }
 };
+
+// The edge meter over the whole tree, on or off, at the top's boundary. A Free table holding a canvas may be stepping
+// it, so PolicyTopology holds its worker while the canvas's group is made or taken away. Returns the paths listened to,
+// or -1 if a worker could not be held (nothing changed).
+int32_t meter_tree(NodusHeadlessGraph* top, bool on) {
+    PolicySuspension held;
+    const PolicyTopology tree(top, held);
+    if (!held.ok) return -1;
+    int64_t paths = 0;
+    for (auto* g : tree.canvases) paths += gp_table_meter_edges(g->table, on ? 1 : 0);
+    if (top->tree_wires) paths += gp_table_meter_edges(top->tree_wires, on ? 1 : 0);
+    return int32_t(std::min<int64_t>(paths, INT32_MAX));
+}
+
+// a tick count of 0 stops. A new name starts the readings and the page's window again from zero.
+int32_t request_edge_meter(NodusHeadlessGraph* top, int32_t ticks, const std::string& name) {
+    if (top->parent || ticks < 0 || name.size() > 200) return -1;
+    if (top->meter_until && (!ticks || name != top->meter_name)) {
+        report_graph_checkpoint(top, std::chrono::steady_clock::now(), true);   // the window's last readings
+        if (meter_tree(top, false) < 0) return -1;
+        top->meter_until = 0;
+        if (top->graph_report) top->graph_report->end_window();
+    }
+    if (!ticks) return 0;
+    const bool fresh = !top->meter_until;
+    const int32_t paths = meter_tree(top, true);
+    if (paths < 0) return -1;
+    top->meter_until = top->tick_id + uint64_t(ticks);
+    if (fresh) {
+        const uint64_t shape[1] = {1};
+        const uint64_t sample = nodus_tensor_create(NODUS_DTYPE_U8, 1, shape);
+        NodusTensorDesc desc{};
+        top->meter_tensor_ns = sample ? nanoseconds_each([&] { nodus_tensor_describe(sample, &desc); }) : 0.;
+        if (sample) nodus_tensor_destroy(sample);
+        top->meter_name = name;
+        if (top->graph_report) top->graph_report->begin_window(name.empty() ? "edges" : name);
+        report_graph_checkpoint(top, std::chrono::steady_clock::now(), true);   // where the window's times start
+    }
+    return paths;
+}
+
+// Each boundary of a metered tree: the wires between canvases are in a table no scheduler steps, so it is fed here.
+void serve_edge_meter(NodusHeadlessGraph* top) {
+    if (!top->meter_until) return;
+    if (top->tick_id >= top->meter_until) { request_edge_meter(top, 0, ""); return; }
+    if (top->tree_wires) gp_table_meta_feed_tick(top->tree_wires, top->tick_id);
+}
 
 using PolicySetting = NodusHeadlessGraph::PolicySetting;
 
@@ -3975,6 +4092,8 @@ int32_t run_hook_request(NodusHeadlessGraph* g, const nodus::canvas_hook::Reques
         return -1;   // handled before the single-table operations
     case Op::SetGraphPolicy:
         return -1;   // answered with a Receipt by answer_hook_request
+    case Op::MeterEdges:
+        return h.data_bytes ? -1 : request_edge_meter(g, h.a, text);
     }
     return -1;
 }
@@ -4035,6 +4154,7 @@ void answer_hook_request(NodusHeadlessGraph* g, const char* name, const std::vec
 
 void serve_hook_ports(NodusHeadlessGraph* g) {
     if (g->policy_trial) expire_policy_trial(g);
+    serve_edge_meter(g);
     // The requests parked for tables that were Free: those tables ran this tick Sequential, so they are quiescent now.
     if (!g->hook_parked.empty()) {
         auto parked = std::move(g->hook_parked);
@@ -4078,7 +4198,8 @@ void serve_hook_ports(NodusHeadlessGraph* g) {
             if (nodus::canvas_hook::parse(bytes.data(), bytes.size(), h, text, data) &&
                 !nodus::canvas_hook::is_timing_request(h) &&
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::SetPathPolicy) &&
-                h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::SetGraphPolicy) && h.module >= 0 &&
+                h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::SetGraphPolicy) &&
+                h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::MeterEdges) && h.module >= 0 &&
                 h.module < nodus_headless_get_module_count(g) && nodus_headless_get_module_exec_mode(g, h.module, &mode) &&
                 mode == 3) {
                 nodus_headless_set_module_exec_mode(g, h.module, 0);
@@ -4303,6 +4424,11 @@ extern "C" int32_t nodus_headless_graph_report_finish(NodusHeadlessGraph* g, int
     g->graph_report->finish(complete != 0);
     g->graph_report.reset();
     return 1;
+}
+
+extern "C" int32_t nodus_headless_meter_edges(NodusHeadlessGraph* top, int32_t ticks, const char* name) {
+    if (!top || !top->ctx || top->clock_running.load(std::memory_order_acquire)) return -1;
+    return request_edge_meter(top, ticks, name ? name : "");
 }
 
 extern "C" int32_t nodus_headless_running(NodusHeadlessGraph* g) {

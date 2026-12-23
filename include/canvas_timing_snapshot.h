@@ -70,6 +70,15 @@ struct TimingWire {
 };
 static_assert(sizeof(TimingWire) == 28);
 
+// One edge's or wire's readings while the edge meter runs (table_abi.h gp_table_meter_edges) and its settings now.
+// These stay in the process: NHT1's bytes do not carry them.
+struct PathReading {
+    uint64_t feeds = 0, writes = 0, reads = 0, bytes = 0, refused = 0, dropped = 0, occupancy_sum = 0, full_ticks = 0;
+    uint32_t occupancy = 0, slots = 0;
+    int32_t keep = 0, on_change = 0, empty = 0, delay = 0;
+    bool metered = false, tensor = false, joined = false;
+};
+
 struct TimingSnapshot {
     TimingHeader header;
     std::vector<TimingCanvas> canvases;
@@ -77,6 +86,12 @@ struct TimingSnapshot {
     std::vector<TimingRow> rows;
     std::vector<TimingEdge> edges;
     std::vector<TimingWire> wires;
+    std::vector<PathReading> edge_readings, wire_readings;   // one per edge and per wire, or empty: the meter is off
+    // What the looking itself costs, so it can be taken out of the tables' times: each canvas's listening since the
+    // meter began, one tensor sized at a publish, one clock read, and the last whole observation.
+    std::vector<uint64_t> canvas_meter_ns;
+    uint64_t wires_meter_ns = 0, observe_ns = 0;
+    double tensor_ns = 0., clock_ns = 0.;
 };
 
 // A table/row is addressed by the canvas ordinal and its local index. Check the record association
@@ -117,6 +132,31 @@ inline bool valid_timing_topology(const TimingSnapshot& s) {
             wire.from_canvas < -1 || wire.to_canvas < -1 || (wire.from_canvas < 0 && wire.to_canvas < 0) ||
             (wire.plugged != 0 && wire.plugged != 1)) return false;
     return true;
+}
+
+// Nanoseconds of measuring inside each table's wall time, in table order, for the runs and readings the snapshot has.
+// A table's own: one clock read a run and the sizing of each tensor it sent. The table holding a canvas also contains
+// that canvas's: its tables' own, their second clock read, and its listening. A canvas follows the one that holds it.
+inline std::vector<double> measuring_ns(const TimingSnapshot& s) {
+    std::vector<double> own(s.tables.size(), 0.);
+    std::vector<size_t> first(s.canvases.size() + 1, 0);
+    for (size_t c = 0; c < s.canvases.size(); ++c) first[c + 1] = first[c] + s.canvases[c].module_count;
+    const auto sent = [&](int32_t c, int32_t m, const PathReading& r) {
+        if (r.tensor && c >= 0 && m >= 0) own[first[size_t(c)] + size_t(m)] += double(r.writes) * s.tensor_ns;
+    };
+    for (size_t i = 0; i < s.edge_readings.size(); ++i) sent(s.edges[i].canvas, s.edges[i].from_module, s.edge_readings[i]);
+    for (size_t i = 0; i < s.wire_readings.size(); ++i) sent(s.wires[i].from_canvas, s.wires[i].from_module, s.wire_readings[i]);
+    for (size_t c = s.canvases.size(); c-- > 0;) {
+        double all = c < s.canvas_meter_ns.size() ? double(s.canvas_meter_ns[c]) : 0.;
+        for (size_t t = first[c]; t < first[c + 1]; ++t) {
+            const double reads = s.tables[t].head.flags & timing_table_measured ? double(s.tables[t].head.runs) * s.clock_ns : 0.;
+            own[t] += reads;
+            all += own[t] + reads;
+        }
+        const auto& at = s.canvases[c];
+        if (at.parent_canvas >= 0) own[first[size_t(at.parent_canvas)] + size_t(at.parent_module)] += all;
+    }
+    return own;
 }
 
 inline std::vector<uint8_t> timing_request(uint64_t tag, bool enable_measurement = false) {

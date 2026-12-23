@@ -1,0 +1,196 @@
+// The edge meter (table_abi.h gp_table_meter_edges, nodus_headless_meter_edges): every edge of a tree and every wire
+// between its canvases listened to for a while, tensors counted by their own bytes, the readings on the graph page as a
+// window of their own, nothing of it saved, and what a tick of it costs.
+//   edge_meter_test <work folder> [the page to write]
+#include "headless_rows.h"
+#include "nodus_headless_abi.h"
+#include "table_abi.h"
+#include "common/tensors/abstraction/tensor_abi.h"
+
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace fs = std::filesystem;
+namespace {
+int failures = 0;
+#define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
+int port(int row, int pin) { return GP_CANVAS_ROW_PORT_CONTACT_BASE + row * GP_CANVAS_ROW_PORT_STRIDE + pin; }
+NodusHeadlessFifoConfig tensors(int slots) {
+    return NodusHeadlessFifoConfig{8, slots, 0, nodus_headless_abstract_tensor_type_id(), 2, 0, 0};
+}
+std::string read(const fs::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    return {std::istreambuf_iterator<char>(in), {}};
+}
+int add(NodusHeadlessGraph* g, const char* label) {
+    GP_CanvasModuleDesc d{};
+    d.w = 300; d.h = 200;
+    std::snprintf(d.label, sizeof(d.label), "%s", label);
+    const int m = nodus_headless_add_module(g, &d);
+    CHECK(m >= 0 && nodus_headless_set_module_identity(g, m, label));
+    return m;
+}
+int pass(NodusHeadlessGraph* g, const char* label) {
+    const int m = add(g, label);
+    const GP_CanvasModuleRowDesc rows[2] = {{0, 0, 1, 0, nullptr}, {2, 0, 1, 0, nullptr}};
+    CHECK(nodus_headless_set_module_rows(g, m, rows, 2) && nodus_headless_set_module_stack_contract(g, m, 1));
+    return m;
+}
+int cable(NodusHeadlessGraph* g, int a, int ac, int b, int bc, int slots = 8) {
+    const GP_CanvasEdgeDesc d{a, ac, b, bc};
+    const int e = nodus_headless_add_edge(g, &d, 0);
+    const auto f = tensors(slots);
+    CHECK(e >= 0 && nodus_headless_configure_edge_fifo(g, e, &f));
+    return e;
+}
+std::vector<uint8_t> state_of(NodusHeadlessGraph* g, const fs::path& path) {
+    CHECK(nodus_headless_save_file(g, path.string().c_str()));
+    nodus_headless_destroy(g);
+    const std::string canvas = read(path);
+    const uint32_t head[2] = {0x3152434E, 1};
+    const uint64_t size = canvas.size();
+    std::vector<uint8_t> b(reinterpret_cast<const uint8_t*>(head), reinterpret_cast<const uint8_t*>(head) + 8);
+    b.insert(b.end(), reinterpret_cast<const uint8_t*>(&size), reinterpret_cast<const uint8_t*>(&size) + 8);
+    b.insert(b.end(), canvas.begin(), canvas.end());
+    return b;
+}
+int hold(NodusHeadlessGraph* g, const char* label, const std::string& row_id, const std::vector<uint8_t>& state) {
+    const int m = add(g, label), row = nodus_headless_bind_plugin_tool(g, m, row_id.c_str());
+    CHECK(row == 0 && nodus_headless_set_row_state(g, m, row, state.data(), state.size()));
+    return m;
+}
+
+// One tick over `edges` configured edges of one table, all of them written that tick or none.
+void cost(int edges) {
+    GP_TableContext* t = gp_table_create(nullptr);
+    GP_TableEdgeTensorSpecTyped spec{};
+    for (int e = 0; e < edges; ++e) gp_table_add_edge(t, 1000u + uint64_t(e), 900000u + uint64_t(e));
+    spec.dims[0] = 4; spec.dim_count = 1; spec.slots = 8; spec.top_k = 4; spec.elem_size = 1; spec.type_id = -1;
+    int configured = 0;
+    for (int e = 0; e < edges; ++e) configured += gp_table_edge_set_tensor_spec(t, e, &spec) != 0;
+    const float one = 1.f;
+    const auto publish = [&] { for (int e = 0; e < edges; ++e) gp_table_edge_publish(t, e, 7, &one, sizeof(one), nullptr); };
+    const auto time = [&](const auto& work) {
+        double best = 1e9;
+        for (int round = 0; round < 9; ++round) {
+            const auto a = std::chrono::steady_clock::now();
+            for (int k = 0; k < 40; ++k) work(k);
+            best = std::min(best, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - a).count() / 40);
+        }
+        return best;
+    };
+    const double push_off = time([&](int) { publish(); });
+    CHECK(gp_table_meter_edges(t, 1) == edges);
+    const double push_on = time([&](int) { publish(); });
+    const double quiet = time([&](int k) { gp_table_meta_feed_tick(t, uint64_t(k)); });
+    const double both = time([&](int k) { publish(); gp_table_meta_feed_tick(t, uint64_t(k)); });
+    std::printf("cost over %d edges (%d configured), us a tick: listening quiet %.1f, all written %.1f; publishing off %.1f, on %.1f\n",
+                edges, configured, quiet, both - push_on, push_off, push_on);
+    CHECK(gp_table_meter_edges(t, 0) == 0 && gp_table_get_meta_group_count(t) == 0);
+    gp_table_destroy(t);
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 2) { std::printf("usage: edge_meter_test <work folder> [page]\n"); return 2; }
+    const fs::path work = fs::path(argv[1]) / ("edge_meter_" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count() / 1000000));
+    fs::create_directories(work);
+    const fs::path page = argc > 2 ? fs::path(argv[2]) : work / "page.html";
+    cost(1500);
+    const std::string row = headless_rows::build_named("canvas_row", work / "module_library");
+    if (row.empty()) { std::printf("FAIL the canvas row did not build\n"); return 1; }
+
+    // machine: canvas port in -> pass -> canvas port out. room: a table holding a machine.
+    NodusHeadlessGraph* g = nodus_headless_create();
+    const int in = nodus_headless_declare_canvas_port(g, "in", GP_CANVAS_PORT_IN, 1), out = nodus_headless_declare_canvas_port(g, "out", GP_CANVAS_PORT_OUT, 1);
+    int root = nodus_headless_canvas_root_module(g);
+    const int inner = pass(g, "machine/pass");
+    cable(g, root, in, inner, 0); cable(g, inner, 1, root, out);
+    const auto machine = state_of(g, work / "machine.canvas");
+    g = nodus_headless_create();
+    CHECK(hold(g, "room/machine", row, machine) == 0);
+    const auto room = state_of(g, work / "room.canvas");
+
+    // top: feed (IN) -> "sender", whose output crosses straight into the machine inside "room", which nobody reads.
+    NodusHeadlessGraph* top = nodus_headless_create();
+    const int feed = nodus_headless_declare_canvas_port(top, "feed", GP_CANVAS_PORT_IN, 1);
+    root = nodus_headless_canvas_root_module(top);
+    const int sender = hold(top, "sender", row, machine), holder = hold(top, "room", row, room);
+    const int entry = cable(top, root, feed, sender, port(0, 0));
+    NodusHeadlessGraph* inside = nodus_headless_row_canvas(top, holder, 0);
+    CHECK(inside && nodus_headless_row_canvas(top, sender, 0) && nodus_headless_row_canvas(inside, 0, 0));
+    char why[256] = {};
+    const auto wire_fifo = tensors(6);
+    const int wire = nodus_headless_connect_across(top, sender, port(0, 1), inside, 0, port(0, 0), "", &wire_fifo, why, sizeof(why));
+    CHECK(wire >= 0);
+    if (wire < 0) std::printf("connect_across: %s\n", why);
+    CHECK(nodus_headless_graph_report_begin(top, page.string().c_str(), "run", "Edge meter test"));
+
+    std::vector<uint8_t> payload(1000, 7);
+    int sent = 0;
+    const auto tick = [&](int n, size_t bytes) {
+        for (int k = 0; k < n; ++k) {
+            const uint64_t shape[1] = {bytes};
+            const uint64_t t = nodus_tensor_create(NODUS_DTYPE_U8, 1, shape);
+            payload[0] = uint8_t(k);
+            CHECK(t && nodus_tensor_write(t, 0, payload.data(), bytes) == int64_t(bytes));
+            if (nodus_headless_canvas_port_publish(top, "feed", &t, sizeof(t))) ++sent; else nodus_tensor_destroy(t);
+            CHECK(nodus_headless_step(top, 1.0 / 60.0));
+        }
+    };
+    tick(3, 1000);
+    const int paths = nodus_headless_meter_edges(top, 1000, "before");
+    CHECK(paths >= 6);   // the entry, two in each of two machines, and the wire
+    sent = 0;
+    tick(30, 1000);
+    const int in_window = sent;
+    // Saved while metered: the file has nothing of the meter.
+    const fs::path metered_file = work / "metered.canvas", plain_file = work / "plain.canvas";
+    CHECK(nodus_headless_save_file(top, metered_file.string().c_str()));
+    CHECK(nodus_headless_meter_edges(top, 0, "") == 0);
+    CHECK(nodus_headless_save_file(top, plain_file.string().c_str()));
+    const std::string with = read(metered_file), without = read(plain_file);
+    CHECK(!with.empty() && with.size() == without.size());
+    std::printf("%s nothing of the meter is saved\n", with.size() == without.size() ? "ok  " : "FAIL");
+
+    // A second window under another name, with smaller tensors: its own entry, from zero, and it ends by itself.
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    CHECK(nodus_headless_meter_edges(top, 20, "after") == paths);
+    tick(12, 250);
+    CHECK(nodus_headless_meter_edges(top, 20, "after") == paths);   // asked again: the lease is longer, the readings go on
+    tick(22, 250);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    CHECK(nodus_headless_graph_report_finish(top, 1));
+    const std::string text = read(page);
+    const auto entry_of = [&](const char* id) {
+        const auto at = text.find(std::string("PAGES.push({\"id\":\"") + id + "\"");
+        return at == std::string::npos ? std::string() : text.substr(at, text.find('\n', at) - at);
+    };
+    const std::string before = entry_of("run/before"), after = entry_of("run/after"), whole = entry_of("run");
+    CHECK(!before.empty() && !after.empty() && !whole.empty());
+    CHECK(before.find("\"ticks\":30") != std::string::npos);
+    // The feed's edge: flags 3 (metered, tensors), 30 ticks, every packet, 1,000 bytes each.
+    const std::string fed = "[3,30," + std::to_string(in_window) + ",";
+    const auto at = before.find(fed);
+    const bool counted = at != std::string::npos && before.find("," + std::to_string(in_window * 1000) + ",", at) != std::string::npos;
+    CHECK(in_window > 0 && counted);
+    std::printf("%s the page has %d packets of 1,000 bytes as %d bytes, not %d handles\n", counted ? "ok  " : "FAIL", in_window, in_window * 1000, in_window);
+    // The wire between canvases is in no scheduler's table: it is read all the same.
+    const auto wires = before.find("\"wires\":[[");
+    CHECK(wires != std::string::npos && before.find(",[3,30,", wires) != std::string::npos &&
+          before.find(",[3,30,0,", wires) == std::string::npos);
+    std::printf("wire: %s\n", wires == std::string::npos ? "missing" : before.substr(wires, 120).c_str());
+    CHECK(whole.find(",[3,30,") == std::string::npos && whole.find(",[3,3") == std::string::npos);
+    CHECK(nodus_headless_meter_edges(inside, 5, "x") == -1 && nodus_headless_meter_edges(top, -1, "x") == -1);
+    (void)entry;
+    nodus_headless_destroy(top);
+    std::printf("%d failures\npage %s\n", failures, page.string().c_str());
+    return failures ? 1 : 0;
+}

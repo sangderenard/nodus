@@ -76,7 +76,108 @@ bool meta_read_ring_record(EdgeTensorFifo& f, uint64_t seq, uint64_t* out) {
     return f.impl->slot_seq[slot].load(std::memory_order_acquire) == seq + 1;   // not overwritten while reading
 }
 
+// One tick of the edge meter (caller holds feed_mu): the same FIFO header a member's record reads, kept as totals.
+void edge_meter_feed(GP_TableContext* ctx, GP_MetaGroup* mg) {
+    const size_t count = std::min(mg->totals.size(), ctx->edge_fifos.size());
+    const auto* payload = ctx->payload_meter.load(std::memory_order_acquire);
+    static const ValueTypeId tensor_type = ValueTypeRegistry::global().builtin(VT_ABSTRACT_TENSOR);
+    for (size_t e = 0; e < count; ++e) {
+        auto& t = mg->totals[e];
+        auto& was = mg->marks[e];
+        auto& f = ctx->edge_fifos[e];
+        ++t.feeds;
+        t.flags = 0;
+        if (!f.impl) { t.flags = GP_META_FLAG_LOST; continue; }
+        if (!f.impl->configured) continue;
+        auto& i = *f.impl;
+        t.flags = GP_META_FLAG_CONFIGURED;
+        const uint64_t head = i.write_seq.load(std::memory_order_acquire);
+        t.slots = static_cast<uint32_t>(i.slots);
+        const uint64_t refused = i.refused_pushes.load(std::memory_order_relaxed);
+        const uint64_t dropped = i.dropped_pushes.load(std::memory_order_relaxed);
+        // The readers' table is walked only where something moved or is waiting: a quiet, drained edge costs a few loads.
+        const uint64_t read = head == was.head && was.read == head ? head : std::min(head, f.min_reader_seq(head));
+        // A reseated wire or a new contract is a fresh FIFO: its counters start again below the old ones.
+        const auto since = [](uint64_t now, uint64_t before) { return now >= before ? now - before : now; };
+        const uint64_t written = since(head, was.head);
+        t.writes += written;
+        t.reads += since(read, was.read);
+        t.refused += since(refused, was.refused);
+        t.dropped += since(dropped, was.dropped);
+        was = {head, read, refused, dropped};
+        t.occupancy = static_cast<uint32_t>(std::min<uint64_t>(head - read, i.slots));
+        t.occupancy_sum += t.occupancy;
+        if (t.occupancy >= t.slots) { ++t.full_ticks; t.flags |= GP_META_FLAG_FULL; }
+        if (i.type_id == tensor_type && payload && e < payload->bytes.size()) {
+            t.flags |= GP_EDGE_METER_TENSOR;
+            t.bytes = payload->bytes[e].load(std::memory_order_relaxed);
+        } else t.bytes += written * i.stride * i.elem_size;
+    }
+}
+
+GP_MetaGroup* edge_meter_group(GP_TableContext* ctx) {
+    for (auto& mg : ctx->meta_groups) if (mg && mg->meter) return mg.get();
+    return nullptr;
+}
+
 }  // namespace
+
+extern "C" int32_t gp_table_meter_edges(GP_TableContext* ctx, int32_t on) {
+    if (!ctx) return 0;
+    GP_MetaGroup* mg = edge_meter_group(ctx);
+    if (!on) {
+        ctx->payload_meter.store(nullptr, std::memory_order_release);
+        if (mg) gp_table_meta_destroy(ctx, mg);
+        return 0;
+    }
+    ensure_edge_fifos(ctx);
+    const size_t edges = ctx->edges.size();
+    if (mg && mg->totals.size() == edges) return static_cast<int32_t>(edges);
+    if (!edges) return 0;
+    if (!mg) {
+        mg = gp_table_meta_create(ctx);
+        if (!mg) return 0;
+        mg->meter = true;
+        mg->channel_group = INT32_MIN;   // no channel's reader finds it
+    }
+    std::lock_guard<std::mutex> lk(mg->feed_mu);
+    // Edges added since keep the others' totals; the tensor counters continue from what was counted.
+    auto counters = std::make_unique<GP_TableContext::PayloadMeter>(edges);
+    if (const auto* old = ctx->payload_meter.load(std::memory_order_acquire))
+        for (size_t e = 0; e < std::min(edges, old->bytes.size()); ++e)
+            counters->bytes[e].store(old->bytes[e].load(std::memory_order_relaxed), std::memory_order_relaxed);
+    mg->totals.resize(edges);
+    for (size_t e = mg->marks.size(); e < edges; ++e) {   // counted from here on
+        GP_MetaGroup::MeterMark mark;
+        if (const auto& f = ctx->edge_fifos[e]; f.impl && f.impl->configured) {
+            mark.head = f.impl->write_seq.load(std::memory_order_acquire);
+            mark.read = std::min(mark.head, f.min_reader_seq(mark.head));
+            mark.refused = f.impl->refused_pushes.load(std::memory_order_relaxed);
+            mark.dropped = f.impl->dropped_pushes.load(std::memory_order_relaxed);
+        }
+        mg->marks.push_back(mark);
+    }
+    ctx->payload_meters.push_back(std::move(counters));
+    ctx->payload_meter.store(ctx->payload_meters.back().get(), std::memory_order_release);
+    return static_cast<int32_t>(edges);
+}
+
+extern "C" uint64_t gp_table_meter_own_ns(GP_TableContext* ctx) {
+    GP_MetaGroup* mg = ctx ? edge_meter_group(ctx) : nullptr;
+    if (!mg) return 0;
+    std::lock_guard<std::mutex> lk(mg->feed_mu);
+    return mg->meter_own_ns;
+}
+
+extern "C" int32_t gp_table_meter_read(GP_TableContext* ctx, GP_EdgeMeterTotals* out, int32_t capacity) {
+    if (!ctx || !out || capacity <= 0) return 0;
+    GP_MetaGroup* mg = edge_meter_group(ctx);
+    if (!mg) return 0;
+    std::lock_guard<std::mutex> lk(mg->feed_mu);
+    const size_t n = std::min(mg->totals.size(), static_cast<size_t>(capacity));
+    std::copy_n(mg->totals.begin(), n, out);
+    return static_cast<int32_t>(n);
+}
 
 extern "C" int32_t gp_table_meta_feed_tick(GP_TableContext* ctx, uint64_t tick_id) {
     if (!ctx || ctx->meta_groups.empty()) return 0;   // no groups: the scheduler pays one branch
@@ -84,6 +185,14 @@ extern "C" int32_t gp_table_meta_feed_tick(GP_TableContext* ctx, uint64_t tick_i
     int32_t groups = 0;
     for (auto& up : ctx->meta_groups) {
         GP_MetaGroup* mg = up.get();
+        if (mg && mg->meter) {
+            std::lock_guard<std::mutex> lk(mg->feed_mu);
+            const auto began = std::chrono::steady_clock::now();
+            edge_meter_feed(ctx, mg);
+            mg->meter_own_ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - began).count());
+            ++groups;
+            continue;
+        }
         if (!mg || mg->vertices.empty()) continue;
         std::lock_guard<std::mutex> lk(mg->feed_mu);
         meta_sync_members(ctx, mg);

@@ -747,6 +747,32 @@ int32_t gp_table_edge_unsubscribe(GP_TableContext* ctx, int32_t edge_idx, unsign
     return 1;
 }
 
+// The edge meter's tensor sizes: the publisher still owns the handle before the push, so its bytes are asked for then
+// and counted only if the FIFO advanced (a refused or unchanged token moves nothing).
+struct EdgePayloadCount {
+    std::atomic<uint64_t>* total = nullptr;
+    EdgeTensorFifo* fifo = nullptr;
+    uint64_t bytes = 0, before = 0;
+    EdgePayloadCount(GP_TableContext* ctx, int32_t edge_idx, EdgeTensorFifo& f, const void* sample, int32_t length) {
+        auto* meter = ctx->payload_meter.load(std::memory_order_acquire);
+        if (!meter || static_cast<size_t>(edge_idx) >= meter->bytes.size() || length != sizeof(uint64_t) || !f.impl) return;
+        static const ValueTypeId tensor_type = ValueTypeRegistry::global().builtin(VT_ABSTRACT_TENSOR);
+        if (f.impl->type_id != tensor_type) return;
+        uint64_t id = 0;
+        std::memcpy(&id, sample, sizeof(id));
+        NodusTensorDesc desc{};
+        if (!id || nodus_tensor_describe(id, &desc) != NODUS_OK) return;
+        total = &meter->bytes[static_cast<size_t>(edge_idx)];
+        fifo = &f;
+        bytes = desc.total_bytes;
+        before = f.impl->write_seq.load(std::memory_order_relaxed);
+    }
+    void pushed() {
+        if (total && fifo->impl->write_seq.load(std::memory_order_relaxed) != before)
+            total->fetch_add(bytes, std::memory_order_relaxed);
+    }
+};
+
 int32_t gp_table_edge_publish(GP_TableContext* ctx, int32_t edge_idx, unsigned long long writer_key, const void* sample_bytes, int32_t sample_len_bytes, int32_t* out_dropped) {
     if (out_dropped) *out_dropped = 0;
     if (!ctx || !sample_bytes || sample_len_bytes < 0) return 0;
@@ -762,6 +788,7 @@ int32_t gp_table_edge_publish(GP_TableContext* ctx, int32_t edge_idx, unsigned l
     if (static_cast<size_t>(edge_idx) < ctx->edge_subgroup_flags.size()) flags = ctx->edge_subgroup_flags[static_cast<size_t>(edge_idx)];
     bool ok = false;
     bool effective_byref = fifo_effective_byref(fifo, flags);
+    EdgePayloadCount payload_count(ctx, edge_idx, fifo, sample_bytes, sample_len_bytes);
     if (effective_byref) {
         // BYREF: box the raw sample bytes and publish its pointer instead so
         // consumers receive by-reference payloads. Box format: [BoxedSample][raw bytes]
@@ -779,6 +806,7 @@ int32_t gp_table_edge_publish(GP_TableContext* ctx, int32_t edge_idx, unsigned l
         // Normal byte-path
         ok = fifo.push(edge_id, writer_key, sample_bytes, static_cast<size_t>(sample_len_bytes), &dropped);
     }
+    if (ok) payload_count.pushed();
     if (out_dropped && dropped) *out_dropped = 1;
     // After a publish, the FIFO implementation may have advanced reader sequences
     // (e.g., during top-k trimming). Ensure the ThreadManager has up-to-date
@@ -812,7 +840,9 @@ int32_t gp_table_edge_publish_blocking(GP_TableContext* ctx, int32_t edge_idx, u
     EdgeTensorFifo &fifo = ctx->edge_fifos[static_cast<size_t>(edge_idx)];
     bool dropped = false;
     uint64_t edge_id = ctx->edge_ids[static_cast<size_t>(edge_idx)];
+    EdgePayloadCount payload_count(ctx, edge_idx, fifo, sample_bytes, sample_len_bytes);
     bool ok = fifo.push_blocking(edge_id, writer_key, sample_bytes, static_cast<size_t>(sample_len_bytes), &dropped, timeout_ms);
+    if (ok) payload_count.pushed();
     if (out_dropped && dropped) *out_dropped = 1;
     if (!ok) return 0;
     ThreadManager* tm = table_thread_manager(ctx);

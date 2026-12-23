@@ -771,6 +771,27 @@ int32_t gp_table_meta_get_latest_records(GP_TableContext* ctx, GP_MetaGroup* mg,
 // Records from the group FIFO with sequence >= from_seq that are still in the ring, oldest first; *out_write_seq = next sequence.
 int32_t gp_table_meta_read_records(GP_TableContext* ctx, GP_MetaGroup* mg, uint64_t from_seq, uint64_t* out_words, int32_t max_records, uint64_t* out_write_seq);
 int32_t gp_table_meta_snapshot_u64(GP_TableContext* ctx, GP_MetaGroup* mg, uint64_t* out_words, int32_t capacity);
+// ---- The edge meter: one meta group listening to every edge of a table, for looking at a running graph ------------
+// Temporary: it is never written by gp_table_serialize, belongs to no channel, and keeps running totals per edge in
+// place of a record FIFO. Off, a publish pays one relaxed load. Turn it on, off and read it at a quiescent boundary.
+typedef struct GP_EdgeMeterTotals {
+    uint64_t feeds;          // scheduler ticks observed; this and every total below count from when metering began
+    uint64_t writes, reads;  // tokens written, and the slowest reader's advance
+    uint64_t bytes;          // token bytes written; on an edge of tensor handles, the tensors' own bytes
+    uint64_t refused, dropped;
+    uint64_t occupancy_sum;  // slots in use, summed over feeds
+    uint64_t full_ticks;     // feeds that found it full
+    uint32_t occupancy, slots;
+    uint32_t flags;          // GP_MetaRecordFlag, GP_EDGE_METER_TENSOR
+    uint32_t reserved;
+} GP_EdgeMeterTotals;
+enum { GP_EDGE_METER_TENSOR = 16 };
+// on != 0 listens to every edge the table has now (again after edges were added); 0 stops. Returns edges listened to.
+int32_t gp_table_meter_edges(GP_TableContext* ctx, int32_t on);
+// Totals by table edge index; returns entries written, 0 when the meter is off.
+int32_t gp_table_meter_read(GP_TableContext* ctx, GP_EdgeMeterTotals* out, int32_t capacity);
+// Nanoseconds the meter's own listening has taken on this table since it was turned on.
+uint64_t gp_table_meter_own_ns(GP_TableContext* ctx);
 // A replica's records: another node's records of its members, appended as they were (latest per member, and the FIFO).
 int32_t gp_table_meta_append_records(GP_TableContext* ctx, GP_MetaGroup* mg, const uint64_t* words, int32_t count);
 // Enable/disable edge-springs for a meta-group. Springs connect consecutive

@@ -28,6 +28,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import house_graph
 import house_live_socket
 from portal_catalog import load_portal_catalog
 
@@ -746,7 +747,7 @@ class GraphTransport:
         self.wake.close()
 
 
-def handler_for(transport, recordings, public_game=False):
+def handler_for(transport, recordings, public_game=False, inspector=None):
     ffmpeg = os.environ.get("NODUS_VCR_FFMPEG") or shutil.which("ffmpeg")
     decode_lock = threading.Lock()
 
@@ -928,6 +929,8 @@ def handler_for(transport, recordings, public_game=False):
         def do_POST(self):
             if not self.allowed():
                 return
+            if self.path=="/api/graph/contract":
+                return house_graph.change(self, inspector) if inspector else self.json(404, {"error": "No graph report here"})
             if self.path=="/api/live/join":
                 try:
                     length=int(self.headers.get("Content-Length","0"))
@@ -1207,6 +1210,8 @@ def handler_for(transport, recordings, public_game=False):
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 return self.wfile.write(body)
+            if self.path in ("/graph", "/api/graph"):
+                return house_graph.serve(self, inspector) if inspector else self.json(404, {"error": "No graph report here"})
             if self.path == "/":
                 body = Path(__file__).with_name("house_remote.html").read_bytes()
                 if public_game:
@@ -1499,10 +1504,13 @@ def main():
     parser.add_argument("--bind", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--public-game", action="store_true", help="Serve the page as the public game")
+    parser.add_argument("--graph", type=Path, help="The house's graph report (HOUSE_RUN_GRAPH), to look at from the page")
+    parser.add_argument("--graph-edit", action="store_true", help="Let anyone who can open the page change path contracts, not only this machine")
     args = parser.parse_args()
     transport = GraphTransport(args.canvas.resolve(), args.ports or args.canvas.resolve().parent / "data-ports.json", args.map)
     server = ThreadingHTTPServer((args.bind, args.port),
-                                 handler_for(transport, args.canvas.resolve().parent / "vcr", args.public_game))
+                                 handler_for(transport, args.canvas.resolve().parent / "vcr", args.public_game,
+                                             house_graph.GraphInspector(args.graph, edit_anywhere=args.graph_edit) if args.graph else None))
     transport.start()
     print(f"Remote decision interface: http://{args.bind}:{args.port}/", flush=True)
     try:

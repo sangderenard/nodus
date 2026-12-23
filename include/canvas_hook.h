@@ -53,6 +53,10 @@ enum class Op : uint32_t {
     // Root hook. data = a graph_policy.h record: run modes and edge and port contracts by index, one change for
     // the whole graph, with a trial that undoes itself. The result carries a Receipt.
     SetGraphPolicy = 12,
+    // Root hook. Meters every edge and wire of the tree for a = ticks (0 stops now), for the graph report's page; the
+    // lease runs out by itself, so nothing stays on after its viewer has gone. Asking again under the same name
+    // extends it; under another it starts again from zero. text = the window's name on the page. value = paths metered.
+    MeterEdges = 13,
 };
 // In table requests, module -1 is the table whose edge carried the request to the hook port: a row asks about its own
 // table without knowing its index. A TimingSnapshot request is independent of this field.

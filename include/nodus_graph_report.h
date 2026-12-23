@@ -3,9 +3,11 @@
 // A diagnostic-only thread formats and writes those bytes. It never sees or advances a graph.
 #include "nodus_graph_dump.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -46,9 +48,30 @@ public:
         next_ = now + std::chrono::seconds(2);
         return true;
     }
+    // A named window over part of the run (the edge meter's): its own entry on the page, its table times and ticks
+    // counted from its first sample. The same name in one run replaces its entry. While one is open the run's own
+    // entry waits, so there is still one page write per sample.
+    void begin_window(std::string name) { window_ = std::make_shared<Window>(); window_->name = std::move(name); }
+    void end_window() { window_.reset(); }
     void offer(Snapshot snapshot, Clock::time_point now, uint64_t ticks) {
+        const double seconds = std::chrono::duration<double>(now - start_).count();
+        const uint64_t run_ticks = ticks - start_ticks_;
+        if (window_ && !window_->opened) {
+            window_->opened = true;
+            window_->seconds = seconds; window_->ticks = run_ticks;
+            for (const auto& t : snapshot.tables)
+                window_->tables.emplace(std::make_pair(t.head.canvas, t.head.module), std::make_pair(t.head.runs, t.head.wall_seconds));
+            return;
+        }
+        if (window_) {
+            for (auto& t : snapshot.tables)
+                if (const auto was = window_->tables.find({t.head.canvas, t.head.module}); was != window_->tables.end()) {
+                    t.head.runs -= std::min(t.head.runs, was->second.first);
+                    t.head.wall_seconds = std::max(0., t.head.wall_seconds - was->second.second);
+                }
+        }
         auto sample = std::make_shared<const Sample>(Sample{std::move(snapshot),
-            std::chrono::duration<double>(now - start_).count(), ticks - start_ticks_});
+            seconds - (window_ ? window_->seconds : 0.), run_ticks - (window_ ? window_->ticks : 0), window_ ? window_->name : ""});
         // There is at most one waiting sample. A slow disk never queues up work on the clock
         // or causes it to wait. The writer retains the frame it has taken until its write completes.
         latest_.store(std::move(sample), std::memory_order_release);
@@ -65,7 +88,15 @@ public:
     }
 
 private:
-    struct Sample { Snapshot snapshot; double seconds{}; uint64_t ticks{}; };
+    struct Sample { Snapshot snapshot; double seconds{}; uint64_t ticks{}; std::string window; };
+    struct Window {
+        std::string name;
+        bool opened = false;
+        double seconds{};
+        uint64_t ticks{};
+        std::map<std::pair<int32_t, int32_t>, std::pair<uint64_t, double>> tables;   // runs and seconds at its start
+    };
+    std::shared_ptr<Window> window_;
     const std::string path_, id_, label_;
     Clock::time_point start_{}, next_{}, boundary_{};
     uint64_t start_ticks_{};
@@ -87,7 +118,9 @@ private:
             if ((changed || finished || retry) && last) {
                 bool written = false;
                 try {
-                    written = house_load::GraphDump::write_snapshot(path_.c_str(), id_, label_, finished == 2,
+                    written = house_load::GraphDump::write_snapshot(path_.c_str(),
+                        last->window.empty() ? id_ : id_ + "/" + last->window,
+                        last->window.empty() ? label_ : last->window, finished == 2 || !last->window.empty(),
                                                                      last->seconds, last->ticks, last->snapshot);
                 } catch (...) { /* Reporting cannot bring the graph down. */ }
                 if (!written && !warned) {

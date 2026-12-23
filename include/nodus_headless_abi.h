@@ -862,6 +862,11 @@ NODUS_HEADLESS_API int32_t nodus_headless_get_module_timing(NodusHeadlessGraph* 
 NODUS_HEADLESS_API int32_t nodus_headless_graph_report_begin(NodusHeadlessGraph* g, const char* path,
     const char* run_id, const char* label);
 NODUS_HEADLESS_API int32_t nodus_headless_graph_report_finish(NodusHeadlessGraph* g, int32_t complete);
+// The edge meter over a whole tree (canvas_hook.h MeterEdges is the same request on the top's hook port): every edge
+// and wire is listened to for the next `ticks` ticks, then it stops by itself; 0 stops now. The graph report writes
+// the readings as its own page entry, `name`. Off, it costs a publish one load and a tick nothing. At a quiescent
+// boundary of the top canvas. Returns the paths listened to, or -1.
+NODUS_HEADLESS_API int32_t nodus_headless_meter_edges(NodusHeadlessGraph* top, int32_t ticks, const char* name);
 NODUS_HEADLESS_API int32_t nodus_headless_run_to_quiescence(NodusHeadlessGraph* g, double dt, int32_t max_ticks);
 
 // The graph's own clock. Only the top of a tree has one (a nested canvas runs on its holder row's ticks).
