@@ -47,6 +47,8 @@ struct Reading {
     double looking{}, observe{}, ticks{};
     double pps(const Path& p) const { return run > 0. ? double(p.r.writes) / run : 0.; }
     double bps(const Path& p) const { return run > 0. ? double(p.r.bytes) / run : 0.; }
+    // All the time a table used in a game tick of the house, however many passes it made, in milliseconds.
+    double per_tick(const Table& t) const { return ticks > 0. ? 1e3 * t.seconds / ticks : 0.; }
     static double full(const Path& p) { return p.r.feeds ? double(p.r.full_ticks) / double(p.r.feeds) : 0.; }
     // Full is a queue that would refuse the next packet; one kept at its latest few never does.
     static bool alert(const Path& p) { return p.r.refused > 0 || (full(p) > .5 && p.r.writes > 0 && !p.r.keep); }

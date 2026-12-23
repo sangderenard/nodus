@@ -616,7 +616,7 @@ private:
         for (const auto& [q, t] : dots) {
             const auto& of = g->tables[std::size_t(t)];
             s.disc(q[0], q[1], std::min(2.4f, .7f + room * .03f) + 5 * std::sqrt(float((of.kids.empty() ? of.seconds : 0) / own)),
-                   {.91f, .91f, .93f, focused && !near_to.count(t) ? .14f : std::clamp(.62f + .5f * q[2], .22f, 1.f)});
+                   cost_ink(g->per_tick(of), focused && !near_to.count(t) ? .14f : std::clamp(.62f + .5f * q[2], .22f, 1.f)));
         }
         if (!focused) {
             std::vector<const Node*> heads;
@@ -641,6 +641,17 @@ private:
             Scene::line(s.front, mx_, my_ - 9, mx_, my_ + 9, wide, ink);
         }
     }
+    // A table's time a game tick as a colour, by the page's own steps: 10 ms is the brightest.
+    static Color cost_ink(double ms, float alpha) {
+        static constexpr float at[4]{0, .35f, .7f, 1}, ink[4][3]{{96, 92, 96}, {176, 92, 52}, {255, 140, 40}, {255, 236, 190}};
+        const float x = std::clamp(float(std::log10(1 + 100 * ms) / 3), 0.f, 1.f);
+        int k = 1;
+        while (k < 3 && x > at[k]) ++k;
+        const float f = (x - at[k - 1]) / (at[k] - at[k - 1]);
+        const auto mix = [&](int c) { return (ink[k - 1][c] + (ink[k][c] - ink[k - 1][c]) * f) / 255; };
+        return {mix(0), mix(1), mix(2), alpha};
+    }
+    static std::string time_text(double ms) { return ms >= .0995 ? number(ms, ms >= 10 ? "%.1f ms" : "%.2f ms") : number(1e3 * ms, ms >= .00995 ? "%.0f us" : "%.1f us"); }
     static int cycle(int v, int way, int n) { return (v + way + n) % n; }
     void bar(const Reading& g, const Reading* old, int w) {
         auto& s = *scene_;
@@ -676,13 +687,14 @@ private:
         } else if (table_ >= 0) {
             const auto& t = g.tables[std::size_t(table_)];
             static constexpr const char* modes[]{"as the graph", "Sequential", "Pooled", "Slip", "Free"};
-            first = t.name + "   runs " + modes[std::clamp(t.mode, -1, 3) + 1] + "   " + (t.runs ? number(1e6 * t.seconds / double(t.runs), "%.1f us/run") : std::string("no runs"));
+            first = t.name + "   runs " + modes[std::clamp(t.mode, -1, 3) + 1] + "   " + time_text(g.per_tick(t)) + " a game tick   " +
+                    number(g.ticks > 0 ? double(t.runs) / g.ticks : 0, "%.2f runs a game tick") + (t.runs ? number(1e6 * t.seconds / double(t.runs), ", %.1f us each") : std::string());
             second = "rows: " + t.rows;
         } else {
             double moving = 0, bytes = 0;
             for (const auto& p : g.paths) { moving += p.r.writes > 0; bytes += g.bps(p); }
             first = number(moving, "%.0f") + " of " + std::to_string(g.paths.size()) + " paths moving, " + metric(bytes) + " B/s over " + number(g.run, g.run < 10 ? "%.1f s.   " : "%.0f s.   ") +
-                    (old ? "Colour: bytes/s, blue less than A, orange more." : "Colour: packets/s, violet few, yellow many.") + " Width: bytes/s. Red: full or refusing.";
+                    (old ? "Colour: bytes/s, blue less than A, orange more." : "Colour: packets/s, violet few, yellow many.") + " Width: bytes/s. Red stripes: full or refusing. Dots: time a game tick.";
             second = view_ == change_b && !old ? "A was held from a graph that has since changed, so the two cannot be compared" :
                      "Measuring took " + number(g.ticks > 0 ? 1e6 * g.looking / g.ticks : 0, "%.0f") + " us a tick (" + number(g.run > 0 ? 100 * g.looking / g.run : 0, "%.2f") +
                      "% of the time), not counted in the tables";
@@ -695,8 +707,8 @@ private:
         const float x = list_x_, wide = float(w) - x;
         s.box(x, 84, wide, float(h) - 84, {.08f, .08f, .1f, .94f});
         s.text(x + 10, 91, find_.empty() ? "Type to find a table" : s.fit("Find: " + find_, wide - 150), find_.empty() ? dim : white);
-        static constexpr const char* sorts[]{"Bytes/s", "Packets/s", "Full"};
-        button(x + wide - 130, 89, std::string("By ") + sorts[sort_], white, [this](int way) { sort_ = cycle(sort_, way, 3); });
+        static constexpr const char* sorts[]{"Bytes/s", "Packets/s", "Full", "Time cost"};
+        button(x + wide - 130, 89, std::string("By ") + sorts[sort_], white, [this](int way) { sort_ = cycle(sort_, way, 4); scroll_ = 0; });
         const auto value = [&](const Path& p) { return sort_ == 0 ? g.bps(p) : sort_ == 1 ? g.pps(p) : Reading::full(p); };
         std::vector<std::pair<double, int>> order;
         for (std::size_t i = 0; i < g.paths.size(); ++i) if (found(g.paths[i])) order.emplace_back(-value(g.paths[i]), int(i));
@@ -718,6 +730,25 @@ private:
             top += 24;
         }
         const int rows = std::max(1, (h - int(top) - 4) / 24);
+        if (sort_ == 3) {   // what the tables cost, the dearest first; a canvas's time is its tables' and is not listed again
+            std::vector<std::pair<double, int>> dear;
+            for (std::size_t t = 0; t < g.tables.size(); ++t)
+                if (g.tables[t].kids.empty() && (find_.empty() || named_like(int(t)))) dear.emplace_back(-g.per_tick(g.tables[t]), int(t));
+            std::sort(dear.begin(), dear.end());
+            scroll_ = std::clamp(scroll_, 0, std::max(0, int(dear.size()) - rows));
+            for (int k = 0; k < rows && k + scroll_ < int(dear.size()); ++k) {
+                const int t = dear[std::size_t(k + scroll_)].second;
+                const auto& of = g.tables[std::size_t(t)];
+                const float y = top + float(k) * 24;
+                if (t == table_ || (mx_ >= x && my_ >= y && my_ < y + 24)) s.box(x, y, wide, 24, {.2f, .2f, .25f, 1});
+                s.box(x, y + 2, 3, 20, cost_ink(g.per_tick(of), 1));
+                const auto numbers = time_text(g.per_tick(of)) + "   " + number(g.ticks > 0 ? double(of.runs) / g.ticks : 0, "%.1f runs");
+                s.text(x + 10, y + 2, s.fit(tail(of.name, 60) + (of.mode == 3 ? " (Free)" : ""), wide - s.width(numbers) - 34), soft);
+                s.text(x + wide - s.width(numbers) - 10, y + 2, numbers, dim);
+                hits_.push_back({x, y, wide, 24, [this, t](int way) { if (way > 0) look(t, -1, true); else look(-1, -1, false); }});
+            }
+            return;
+        }
         scroll_ = std::clamp(scroll_, 0, std::max(0, int(order.size()) - rows));
         for (int k = 0; k < rows && k + scroll_ < int(order.size()); ++k) {
             const int i = order[std::size_t(k + scroll_)].second;
@@ -725,7 +756,8 @@ private:
             const float y = top + float(k) * 24;
             if (i == path_ || (mx_ >= x && my_ >= y && my_ < y + 24)) s.box(x, y, wide, 24, {.2f, .2f, .25f, 1});
             const bool alert = Reading::alert(p);
-            s.box(x, y + 2, 3, 20, alert ? red : p.r.writes ? Color{.25f, .45f, .95f, 1} : Color{.3f, .3f, .34f, 1});
+            s.box(x, y + 2, 3, 20, p.r.writes ? Color{.25f, .45f, .95f, 1} : Color{.3f, .3f, .34f, 1});
+            if (alert) s.box(x + 3, y + 2, 3, 20, red);
             const auto numbers = metric(g.bps(p)) + " B/s   " + metric(g.pps(p)) + "/s";
             s.text(x + 10, y + 2, s.fit(tail(g.tables[std::size_t(p.a)].name, 60) + " -> " + tail(g.tables[std::size_t(p.b)].name, 60), wide - s.width(numbers) - 34), alert ? amber : soft);
             s.text(x + wide - s.width(numbers) - 10, y + 2, numbers, dim);

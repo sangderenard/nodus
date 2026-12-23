@@ -11,6 +11,10 @@ inline constexpr const char* graph_edges_page = R"JS(
 const EMPTY=['as the table','zero','wait','hold','skip','any'];
 const TRAFFIC=[[0,[92,60,170]],[.3,[60,110,245]],[.6,[30,195,225]],[.82,[110,235,150]],[1,[255,245,140]]];
 const CHANGE=[[0,[60,150,255]],[.5,[96,96,96]],[1,[255,170,50]]];
+// A table's time is all it used in a game tick of the house, however many passes it made: a Free one's too.
+const COST=[[0,[96,92,96]],[.35,[176,92,52]],[.7,[255,140,40]],[1,[255,236,190]]];
+const perTick=(p,t)=>p.ticks?1e3*t.s/p.ticks:0, costShade=ms=>Math.log10(1+100*ms)/3;   // 10 ms is the brightest
+const ms=v=>v>=10?v.toFixed(1)+' ms':v>=.0995?v.toFixed(2)+' ms':(1e3*v).toFixed(v>=.00995?0:1)+' us';
 const IDLE=[78,78,88], ONLYB=[200,120,255], ALERT=[235,55,60];
 function mix(x,stops){ x=Math.max(0,Math.min(1,x));
   for(let i=1;i<stops.length;i++) if(x<=stops[i][0]){ const [a,p]=stops[i-1],[b,q]=stops[i],f=(x-a)/(b-a||1); return p.map((v,k)=>v+(q[k]-v)*f); }
@@ -169,7 +173,7 @@ R"JS(  function overlay(){ stale=false; [o2,n2].forEach(g=>{ g.setTransform(dpr,
       if(used.some(u=>Math.abs(u[1]-y)<15&&x<u[0]+u[2]+5&&u[0]<x+tw+5)) return; used.push([x,y,tw]); n2.fillStyle='rgba(11,11,16,.74)'; n2.fillRect(x-3,y-8,tw+6,16); n2.fillStyle=strong?'#fff':'#ddd'; n2.fillText(text,x,y); };
     n2.textBaseline='middle'; p.all.forEach(t=>{ const x=lay.leaf.get(t.key), q=x&&seen(x.p); if(q&&q[0]>-40&&q[1]>-40&&q[0]<w+40&&q[1]<H+40) dots.push([t,q]); });
     dots.sort((a,b)=>a[1][2]-b[1][2]).forEach(([t,q])=>{ const r=Math.min(2.4,.7+room*.03)+5*Math.sqrt((t.kids.length?0:t.s)/own);
-      n2.fillStyle='rgba(232,232,238,'+(focus&&!near.has(t)?.14:Math.max(.22,Math.min(1,.62+.5*q[2]))).toFixed(2)+')'; n2.beginPath(); n2.arc(q[0],q[1],r,0,7); n2.fill(); });
+      n2.fillStyle='rgba('+mix(costShade(perTick(p,t)),COST).map(Math.round).join(',')+','+(focus&&!near.has(t)?.14:Math.max(.22,Math.min(1,.62+.5*q[2]))).toFixed(2)+')'; n2.beginPath(); n2.arc(q[0],q[1],r,0,7); n2.fill(); });
     // The canvases' own names where their branches begin, the larger first; then the tables' where there is room.
     if(!focus){ const heads=[]; (function find(x){ if(x.kids){ if(x.holder) heads.push(x); x.kids.forEach(find); } })(root);
       heads.sort((a,b)=>b.size-a.size).forEach(x=>{ const q=seen(x.p); if(Math.sqrt(x.size)*room>=70) label(x.holder.name.split('/').pop().slice(0,28),q[0],q[1],true); }); }
@@ -181,7 +185,7 @@ R"JS(  function overlay(){ stale=false; [o2,n2].forEach(g=>{ g.setTransform(dpr,
     if(f.path){ const e=f.path; info.textContent=e.a.name+' '+port(e.a,e.ca)+'  ->  '+e.b.name+' '+port(e.b,e.cb)+(e.wire?(!e.plugged?'  (wire, pulled out)':e.joined?'  (joined wire)':'  (wire between canvases)'):'')+'\n'+
       reading(e,peer?'B':'now')+(peer?'\n'+reading(was(e),'A'):''); return; }
     if(f.table){ const t=f.table, of=paths.filter(e=>e.a===t||e.b===t), sum=(k,d)=>of.filter(e=>e[d]===t).reduce((a,e)=>a+e[k],0);
-      info.textContent=t.name+'\nmode '+MODE[t.mode]+'   runs '+t.runs+'   '+(t.runs?(1e6*t.s/t.runs).toFixed(1)+' us/run':'')+'   '+of.length+' paths   in '+metric(sum('pps','b'))+' packets/s '+metric(sum('bps','b'))+
+      info.textContent=t.name+'\nmode '+MODE[t.mode]+'   '+ms(perTick(p,t))+' a game tick'+(peer&&peer.byKey[t.key]?' (A: '+ms(perTick(peer,peer.byKey[t.key]))+')':'')+'   '+(p.ticks?(t.runs/p.ticks).toFixed(2):0)+' runs a game tick'+(t.runs?', '+(1e6*t.s/t.runs).toFixed(1)+' us each':'')+'   '+of.length+' paths   in '+metric(sum('pps','b'))+' packets/s '+metric(sum('bps','b'))+
         ' B/s   out '+metric(sum('pps','a'))+' packets/s '+metric(sum('bps','a'))+' B/s\nrows: '+t.rows.join(' | '); return; }
     info.textContent=f.set.size+' paths whose tables match'; }
   // What is looked at is kept by name, so the next readings find it again.
@@ -205,7 +209,7 @@ R"JS(  function overlay(){ stale=false; [o2,n2].forEach(g=>{ g.setTransform(dpr,
   window.onkeydown=v=>{ if(v.key==='Escape'){ find.value=''; look(null); fill(); } };
 )JS"
 R"JS(  // The same readings as a table: every number the picture encodes.
-  const orders=(peer?[['d','Largest change']]:[]).concat([['bps','Bytes/s'],['pps','Packets/s'],['alert','Full or refusing']]);
+  const orders=(peer?[['d','Largest change']]:[]).concat([['bps','Bytes/s'],['pps','Packets/s'],['alert','Full or refusing'],['time','Time cost']]);
   if(sort.length!==orders.length){ const old=sort.value; sort.length=0; orders.forEach(([v,t])=>sort.add(new Option(t,v))); if(orders.some(o=>o[0]===old)&&!peer) sort.value=old; }
   function fill(){ const word=find.value.trim().toLowerCase(), k=sort.value, body=[];
     let of=paths.filter(e=>e.on&&(!word||(e.a.name+' '+e.b.name).toLowerCase().includes(word))); if(k==='alert') of=of.filter(e=>e.alert);
@@ -215,9 +219,13 @@ R"JS(  // The same readings as a table: every number the picture encodes.
     // Tables first: those the word finds, the shortest names first, or with no word the ones that hold the whole graph.
     p.all.filter(t=>word?t.name.toLowerCase().includes(word):t.canvas===0&&t.kids.length).sort((a,b)=>a.name.length-b.name.length).slice(0,6).forEach(t=>{ const r=line([t.name.split('/').pop(),t.kids.length?'canvas':'table','']);
       r.title=t.name; r.style.cursor='pointer'; r.onclick=()=>{ look({table:t},true); editor(); }; });
+    // What the tables cost a game tick, the dearest first; a canvas's time is its tables' and is not listed again.
+    if(k==='time'){ const old=t=>peer&&peer.byKey[t.key]?perTick(peer,peer.byKey[t.key]):0, leaf=p.all.filter(t=>!t.kids.length&&(!word||t.name.toLowerCase().includes(word))), v=t=>peer?perTick(p,t)-old(t):perTick(p,t);
+      line(['Table, by time a game tick',peer?'change':'time','runs/tick'],true); leaf.sort((a,b)=>Math.abs(v(b))-Math.abs(v(a))).slice(0,150).forEach(t=>{ const r=line([t.name.split('/').pop()+(t.mode===3?' (Free)':''),(peer?(v(t)>=0?'+':'-'):'')+ms(Math.abs(v(t))),p.ticks?(t.runs/p.ticks).toFixed(1):'0']);
+        r.cells[0].style.boxShadow='inset 3px 0 '+css(mix(costShade(perTick(p,t)),COST)); r.title=t.name; r.style.cursor='pointer'; r.onclick=()=>{ look({table:t},true); editor(); }; }); rows.replaceChildren(...body); return; }
     line(['Path',peer?'B/s change':'B/s','Pkt/s'],true);
     of.slice(0,150).forEach(e=>{ const n=t=>t.name.split('/').pop(), v=delta(e), r=line([(e.alert?'\u26a0 ':'')+n(e.a)+' \u2192 '+n(e.b),peer?(v>=0?'+':'-')+metric(Math.abs(v)):metric(e.bps),metric(e.pps)]);
-      r.cells[0].style.boxShadow='inset 3px 0 '+css(e.alert?ALERT:colour(e)); r.title=e.a.name+' -> '+e.b.name; r.style.cursor='pointer'; r.onclick=()=>{ look({path:e},true); editor(); }; });
+      r.cells[0].style.boxShadow='inset 3px 0 '+css(colour(e))+(e.alert?',inset 6px 0 '+css(ALERT):''); r.title=e.a.name+' -> '+e.b.name; r.style.cursor='pointer'; r.onclick=()=>{ look({path:e},true); editor(); }; });
     if(!of.length) line([k==='alert'?'No path was full or refused a packet.':'Nothing matches.','','']); rows.replaceChildren(...body); }
 )JS"
 R"JS(  // What is held can be changed: a table's running, or a path's contract with the running of the tables at its ends. A
@@ -268,6 +276,6 @@ R"JS(  // What is held can be changed: a table's running, or a path's contract w
 function edgeLegend(p,peer){ const e=pathsOf(p).filter(x=>x.on), live=e.filter(x=>x.pps>0), swatch=(stops)=>'<span style="display:inline-block;width:90px;height:9px;vertical-align:middle;background:linear-gradient(90deg,'+stops.map(s=>css(s[1])+' '+100*s[0]+'%').join(',')+')"></span>';
   const total=live.reduce((a,x)=>a+x.bps,0);
   return live.length+' of '+e.length+' metered paths moving, '+metric(total)+' B/s. '+(peer?'Bytes/s, less '+swatch(CHANGE)+' more (10x at the ends), violet only in B':'Packets/s, few '+swatch(TRAFFIC)+' many')+
-    '. Width: bytes/s. Comets run from writer to reader. <span style="color:'+css(ALERT)+'">\u26a0 Red</span>: full or refusing. Dots: tables, by their own time.'+lookingText(p); }
+    '. Width: bytes/s. Comets run from writer to reader. <span style="color:'+css(ALERT)+'">\u26a0 Red stripes</span>: full or refusing. Dots: tables, by their time a game tick, little '+swatch(COST)+' 10 ms.'+lookingText(p); }
 )JS";
 }  // namespace house_load

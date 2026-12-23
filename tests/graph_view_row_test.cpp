@@ -164,6 +164,13 @@ int main(int argc, char** argv) {
         step(*row, i);
     };
     const auto click = [&] { auto i = key(0); i.mouse_presses[0] = 1; step(*row, i); };
+    // The list by time cost: the fourth way of sorting, three clicks from the first.
+    move(1500, 101);
+    for (int i = 0; i < 3; ++i) { click(); step(*row, key(0)); }
+    for (int i = 0; i < 5; ++i) step(*row, key(0));
+    save(argc > 8 ? argv[8] : nullptr);
+    click();
+    step(*row, key(0));
     move(1400, 154);   // under the row of the table that holds the rest
     const auto before = asked.size();
     click();
