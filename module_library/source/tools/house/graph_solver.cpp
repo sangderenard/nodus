@@ -80,12 +80,12 @@ public:
             if (handle) nodus_tensor_destroy(handle);
         }
         while (port_->consume(port_->host, in_waits, &handle, sizeof(handle), &n) && n == sizeof(handle)) {
-            // Each packet is the waits heard since the last one, in milliseconds; those of an open window are its own.
+            // Pairs: a wait in milliseconds, and the pace the player had, in metres a second. Those of an open window are its own.
             NodusTensorDesc d{};
-            if (handle && nodus_tensor_describe(handle, &d) == NODUS_OK && d.dtype == NODUS_DTYPE_F64 && d.rank == 1 && d.shape[0] && first_) {
-                const auto had = waits_.size();
-                waits_.resize(had + std::size_t(d.shape[0]));
-                nodus_tensor_read(handle, 0, waits_.data() + had, std::size_t(d.shape[0]) * sizeof(double));
+            if (handle && nodus_tensor_describe(handle, &d) == NODUS_OK && d.dtype == NODUS_DTYPE_F64 && d.rank == 1 && d.shape[0] % 2 == 0 && d.shape[0] <= 4096 && first_) {
+                std::vector<double> heard(std::size_t(d.shape[0]));
+                if (nodus_tensor_read(handle, 0, heard.data(), heard.size() * sizeof(double)) == NODUS_OK)
+                    for (std::size_t i = 0; i < heard.size(); i += 2) { waits_.push_back(heard[i]); paces_.push_back(heard[i + 1]); }
             }
             if (handle) nodus_tensor_destroy(handle);
         }
@@ -101,7 +101,7 @@ private:
     std::vector<Start> start_;
     std::string from_, to_;                 // the ends of the names of the tables an input comes in at and its camera goes out at
     bool players_ = false;
-    std::vector<double> waits_;
+    std::vector<double> waits_, paces_, usual_paces_;
     std::vector<int> way_;                  // the tables between them
     int silent_{};
 
@@ -139,6 +139,7 @@ private:
     policy::Policy present_;
     std::deque<Reading> before_;            // windows of the untouched graph, the newest few
     Usual usual_;                           // those taken together
+    int mending_{};                         // looks at a graph that still refuses what it did not before
     Usual first_usual_;                     // before any trial
     int fresh_{};                           // taken since the baseline began
     int same_{};                            // trials in a row that failed over the same thing,
@@ -233,7 +234,7 @@ private:
             hook::TimingSnapshot s;
             if (!hook::decode_timing_snapshot(b.data(), b.size(), result, s) || s.edge_readings.size() != s.edges.size()) { not_before_ = in(.5); return; }
             auto now = graph_view::read(s);
-            if (kind == Kind::first) { first_ = std::move(now); waits_.clear(); not_before_ = in(window_); return; }
+            if (kind == Kind::first) { first_ = std::move(now); waits_.clear(); paces_.clear(); not_before_ = in(window_); return; }
             if (!first_) return;
             if (!first_->same_graph(now)) { end("the graph changed"); return; }
             const auto window = graph_view::between(*first_, std::move(now));
@@ -281,14 +282,17 @@ private:
         if (phase_ == Phase::baseline) {
             auto m = judge(r, usual(std::array{r}), {});
             if (players_ && way_.empty()) way_ = route(r, from_, to_);
-            if (players_) feel(m, r, usual(std::array{r}), way_, waits_);
+            if (players_) { feel(m, r, usual(std::array{r}), way_, waits_); walked(m, paces_, 0); usual_paces_.push_back(m.pace); }
             note(m, &r);
             remember(r);
             wanted_.reset();
             if (++fresh_ < untouched) return;
             if (search_) {
                 const std::vector<Reading> lately(before_.end() - std::min<std::ptrdiff_t>(untouched / 2, std::ptrdiff_t(before_.size())), before_.end());
-                if (const auto where = broken(first_usual_, usual(lately)); !where.empty()) { end("the graph did not come back from a trial: packets refused on " + where); return; }
+                if (const auto where = broken(first_usual_, usual(lately)); where.empty()) mending_ = 0;
+                // A backlog a trial left drains by itself, but slowly where the reader takes just what arrives.
+                else if (++mending_ <= 6) { fresh_ = untouched / 2; return; }
+                else { end("the graph did not come back from a trial: packets refused on " + where); return; }
             }
             usual_ = usual(before_);
             if (!search_) first_usual_ = usual_;
@@ -313,7 +317,12 @@ private:
             return;
         }
         auto m = judge(r, usual_, *wanted_);
-        if (players_) feel(m, r, usual_, way_, waits_);
+        if (players_) {
+            feel(m, r, usual_, way_, waits_);
+            if (wanted_->empty()) usual_paces_.push_back(mean(paces_));
+            if (usual_paces_.size() > 12) usual_paces_.erase(usual_paces_.begin(), usual_paces_.end() - 12);
+            walked(m, paces_, middle(usual_paces_), r.ticks / r.run / (usual_.all.ticks / usual_.all.run));
+        }
         const bool reference = search_->on_reference();
         note(m, &r);
         if (wanted_->empty()) { remember(r); usual_ = usual(before_); }
@@ -375,7 +384,7 @@ private:
         std::string out = b;
         out += "\"why\":" + quoted(m.why) + ",\"state\":" + settings_of(wanted_ ? *wanted_ : State{});
         if (r) {
-            std::snprintf(b, sizeof b, ",\"response\":%.2f,\"frame\":%.2f,\"heard\":%d,\"run\":%.3f,\"ticks\":%.0f,\"us\":[", m.response, m.frame, int(waits_.size()), r->run, r->ticks);
+            std::snprintf(b, sizeof b, ",\"response\":%.2f,\"frame\":%.2f,\"pace\":%.3f,\"heard\":%d,\"run\":%.3f,\"ticks\":%.0f,\"us\":[", m.response, m.frame, m.pace, int(waits_.size()), r->run, r->ticks);
             out += b;
             for (std::size_t t = 0; t < r->tables.size(); ++t) {
                 std::snprintf(b, sizeof b, "%s%.3g", t ? "," : "", r->ticks > 0 ? 1e6 * r->tables[t].seconds / r->ticks : 0.);

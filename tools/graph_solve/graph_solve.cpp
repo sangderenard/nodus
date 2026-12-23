@@ -105,11 +105,11 @@ int main(int argc, char** argv) {
     if (players) std::thread([g] {
         char line[64];
         while (std::fgets(line, sizeof line, stdin)) {
-            const double wait = std::atof(line);
-            const std::uint64_t shape[1]{1};
-            const auto h = wait > 0 ? nodus_tensor_create(NODUS_DTYPE_F64, 1, shape) : 0;
+            double heard[2]{};   // the wait and the pace
+            const std::uint64_t shape[1]{2};
+            const auto h = std::sscanf(line, "%lf %lf", &heard[0], &heard[1]) == 2 && heard[0] > 0 ? nodus_tensor_create(NODUS_DTYPE_F64, 1, shape) : 0;
             if (!h) continue;
-            nodus_tensor_write(h, 0, &wait, sizeof wait);
+            nodus_tensor_write(h, 0, heard, sizeof heard);
             if (!nodus_headless_canvas_port_publish(g, "player_waits", &h, sizeof h)) nodus_tensor_destroy(h);
         }
     }).detach();

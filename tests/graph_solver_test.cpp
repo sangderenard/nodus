@@ -168,6 +168,14 @@ int main() {
     feel(felt, r, u, {2, 3}, {50, 40, 50, 50, 90, 50, 45, 50, 50, 90});
     CHECK(felt.response == 70 && std::fabs(felt.cost - (70 + 1000. / 60 + 11 * work_share)) < 1e-9);
     less = r; less.tables[2].runs = 300;   // it was given half the frames
+    Measure same, slowed;
+    walked(same, {1.6, 1.7, .5}, 1.3);
+    walked(slowed, {.37, .36, .38}, 1.65);
+    CHECK(same.sound && !slowed.sound);
+    Measure mended, racing;
+    walked(mended, {1.95}, 1.6, 1.2);   // it has the ticks it lacked
+    walked(racing, {1.95}, 1.6, 1);
+    CHECK(mended.sound && !racing.sound);
     feel(felt, less, u, {2, 3}, {50});
     CHECK(std::fabs(felt.frame - 1000. / 30) < 1e-9);
     std::printf("%d failures\n", failures);

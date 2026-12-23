@@ -2,15 +2,18 @@
 
 graph_solve_players.py [--players=2] [--gateway=127.0.0.1:8767] [--seconds=0]
 
-Every player joins live mode through the gateway, sends its control frame 60 times a second and four times a second
-looks left or right. What is printed, a line each, is the milliseconds from a look being sent to the first camera that
-shows it: 1000 when none did within a second. Pipe it to ``nodus_graph_solve --players``. It ends when its reader does,
+Every player joins live mode through the gateway, sends its control frame 60 times a second, walks to and fro, and four
+times a second looks left or right. What is printed, a line each, is the milliseconds from a look being sent to the first
+camera that shows it, 1000 when none did within a second, and how fast the player was getting along by then, in metres
+a second over the last second. Pipe it to ``nodus_graph_solve --players``. It ends when its reader does,
 or after ``--seconds``. The players keep one identity each (~/.nodus/graph-solver-players.json), so they do not leave a
 new body behind every time.
 """
 import base64
+from collections import deque
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import socket
@@ -27,6 +30,7 @@ seconds = float(options.get("seconds", 0))
 over = threading.Event()
 printing = threading.Lock()
 LOST = 1.0
+PACE = 1.0   # and as long each way, so that every reading has one turn in it
 
 
 def credentials(count):
@@ -69,7 +73,7 @@ class Player:
         self.socket.sendall(bytes([0x80 | opcode]) + size + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
 
     def camera(self, wait):
-        """The newest direction pushed within ``wait`` seconds, or None."""
+        """The newest eye and direction pushed within ``wait`` seconds, or None."""
         self.socket.settimeout(max(wait, .0005))
         try:
             data = self.socket.recv(1 << 16)
@@ -88,29 +92,40 @@ class Player:
             if len(self.buffer) < at + size:
                 break
             if self.buffer[at:at + 4] == b"CAM1":
-                found = struct.unpack_from("<4sI6d", self.buffer, at)[5:]
+                found = struct.unpack_from("<4sI6d", self.buffer, at)[2:]
             del self.buffer[:at + size]
         return found
 
     def play(self, late):
         seen, looked, turn = None, None, 25.0
-        frame = look = time.perf_counter() + late
+        trail, began = deque(), time.perf_counter()
+
+        def pace():
+            return sum(d for _, d in trail) / PACE
+        was = None
+        frame = look = began + late
         while not over.is_set():
             now = time.perf_counter()
             if looked is not None and now - looked > LOST:
-                tell(1000 * LOST)
+                tell(1000 * LOST, pace())
                 looked, look = None, now + .25
             if now >= frame:
                 dx = 0.0
                 if seen is not None and looked is None and now >= look:
                     dx, turn, looked = turn, -turn, now
-                self.send(2, struct.pack("<8d", 0, 0, dx, 0, 0, 0, 0, 1))
+                self.send(2, struct.pack("<8d", 0, 1 if int(now - began) % 2 else -1, dx, 0, 0, 0, 0, 1))
                 frame = max(frame + 1 / 60, now)
             camera = self.camera(frame - time.perf_counter())
+            while trail and trail[0][0] < time.perf_counter() - PACE:
+                trail.popleft()
             if camera is None:
                 continue
+            eye, camera = camera[:3], camera[3:]
+            if was is not None:
+                trail.append((time.perf_counter(), math.dist(eye, was)))
+            was = eye
             if looked is not None and camera != seen:
-                tell(1000 * (time.perf_counter() - looked))
+                tell(1000 * (time.perf_counter() - looked), pace())
                 look, looked = looked + .25, None
             seen = camera
 
@@ -118,10 +133,10 @@ class Player:
         post("/api/live/leave", dict(self.name, session=self.session, ticket=0))
 
 
-def tell(wait):
+def tell(wait, pace):
     try:
         with printing:
-            print(f"{wait:.2f}", flush=True)
+            print(f"{wait:.2f} {pace:.3f}", flush=True)
     except OSError:
         over.set()
 

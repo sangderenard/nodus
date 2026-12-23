@@ -43,6 +43,7 @@ struct Measure {
     double tick = 0;        // milliseconds a tick
     double response = 0;    // milliseconds from a player's input to the camera that shows it, when players are on
     double frame = 0;       // milliseconds between the frames they are given
+    double pace = 0;        // metres a second they got, walking
     bool sound = true;      // everything that was delivered still is
     std::string why;        // what was not
 };
@@ -97,28 +98,31 @@ inline Measure judge(const Reading& now, const Usual& before, const State& state
     for (const auto& t : now.tables) if (t.kids.empty()) work += t.seconds;
     m.tick = tick_ms(now);
     m.cost = m.tick + cpu_charge * 1e3 * work / now.ticks;
+    // Some of what a graph does goes by its ticks and some by the time: a state that ticks faster owes no more a second.
+    const double owed = std::min(now.ticks, now.run * before.all.ticks / before.all.run);
     double few = 0, few_due = 0;
     const auto miss = [&](const std::string& what) { if (m.sound) m.why = what; m.sound = false; };
     for (std::size_t i = 0; i < now.paths.size(); ++i) {
         const auto& p = now.paths[i].r;
-        const double due = before.reads[i] * now.ticks;
+        const double due = before.reads[i] * owed;
         const auto name = [&] { return now.tables[std::size_t(now.paths[i].a)].name + " -> " + now.tables[std::size_t(now.paths[i].b)].name; };
         if (due >= enough) {
             if (double(p.reads) < least_share * due) miss("fewer packets on " + name());
             m.cost += wait_charge * std::clamp(waited(p) - before.waits[i], 0., 20.);
         } else {
-            const double mean = double(before.all.paths[i].r.reads) / before.all.ticks * now.ticks;
+            const double mean = double(before.all.paths[i].r.reads) / before.all.ticks * owed;
             few += std::min(double(p.reads), mean); few_due += mean;
         }
-        // Refusals and losses a path had already are its own; new ones are the change's.
-        const auto worse = [&](double a, double most) { return a > enough / 4 && a > 1.5 * most * now.ticks + 4; };
+        // Refusals and losses a path had already are its own; new ones are the change's. One whose writer met a full queue
+        // most ticks before meets it as often as it tries, which is more often in a faster state.
+        const auto worse = [&](double a, double most) { return most < .5 && a > enough / 4 && a > 1.5 * most * now.ticks + 4; };
         if (worse(double(p.refused), before.refused[i]) || (!p.keep && worse(double(p.dropped), before.dropped[i]))) miss("packets refused on " + name());
     }
     if (few_due >= enough && few < .3 * few_due) miss("fewer of the rare packets");
     for (std::size_t t = 0; t < now.tables.size(); ++t) {
         const auto set = state.find(int(t));
         if (set != state.end() && set->second.slower()) continue;   // judged by what its paths carry
-        const double due = std::min(before.runs[t], 1.) * now.ticks;
+        const double due = std::min(before.runs[t], 1.) * owed;
         if (due >= enough && double(now.tables[t].runs) < least_share * due) miss(now.tables[t].name + " runs less");
     }
     return m;
@@ -140,6 +144,23 @@ inline void feel(Measure& m, const Reading& now, const Usual& before, const std:
     for (const int t : on_route) if (before.runs[std::size_t(t)] > .9) frames = std::min(frames, double(now.tables[std::size_t(t)].runs));
     m.frame = 1e3 * now.run / std::max(frames, 1.);
     m.cost = m.response + m.frame + work_share * m.cost;
+}
+// A world that runs fast or slow for its players is not the same world, however smooth. `usual` is their pace in it
+// untouched, and `quicker` how many times the ticks a second it has now: a world short of ticks was slow to begin with.
+inline double middle(std::vector<double> v) {
+    if (v.empty()) return 0;
+    std::nth_element(v.begin(), v.begin() + std::ptrdiff_t(v.size() / 2), v.end());
+    return v[v.size() / 2];
+}
+inline double mean(const std::vector<double>& v) {   // of players some of whom may be against a wall
+    double all = 0;
+    for (const double x : v) all += x;
+    return v.empty() ? 0 : all / double(v.size());
+}
+inline void walked(Measure& m, const std::vector<double>& paces, double usual, double quicker = 1) {
+    m.pace = mean(paces);
+    const double share = usual > 0 ? m.pace / usual : 1;
+    if ((share < least_share || share > (2 - least_share) * std::max(quicker, 1.)) && m.sound) { m.sound = false; m.why = "the players do not walk at their usual pace"; }
 }
 // The tables between two, on the shortest ways along the paths and those up to two longer (what a table hands to another
 // and has back), and the tables that hold them. Named by the ends of their names.
