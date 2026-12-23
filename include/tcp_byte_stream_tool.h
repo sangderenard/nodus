@@ -53,7 +53,8 @@ public:
         if(index==1&&!config_.broadcast_readers)return {ToolPortKind::Return,1};
         return {};
     }
-    int32_t row_port_count() const override { return config_.send_bytes || config_.receive_bytes ? 2 : 0; }
+    // send, receive and, on a reconnecting dialer, whether it is connected (int32, sent when it changes)
+    int32_t row_port_count() const override { return config_.send_bytes || config_.receive_bytes ? config_.dial && config_.reconnectable ? 3 : 2 : 0; }
     ToolRowPort row_port(int32_t pin) const override;
     void initialize(const ToolInitContext&) override;
     void shutdown() override;

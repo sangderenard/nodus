@@ -37,6 +37,9 @@ inline constexpr char nodus_shell_pointer[] = "shell.pointer";
 inline constexpr char nodus_shell_audio[] = "shell.audio";
 inline constexpr std::uint32_t nodus_shell_audio_rate_hz = 48000;
 inline constexpr std::uint32_t nodus_shell_audio_channels = 2;
+// OUT: when what the graph shows comes from another program: 1 while that program is connected, 0 while it is not (an
+// int32, sent when it changes). The shell keeps the last frame up, says so, and offers no input until it is back.
+inline constexpr char nodus_shell_link[] = "shell.link";
 // IN: the wall clock, once a frame.
 inline constexpr char nodus_shell_clock[] = "shell.clock";
 // IN: the graphics adapter the shell opened, once.

@@ -1485,6 +1485,7 @@ void build_device_peer(HouseBuild& house,const std::filesystem::path& file) {
             edge(canvas,sounds.table,contact(sounds.row,1),unpack.table,contact(unpack.row,0),tensors,"audio packet");
             port_out(canvas,nodus_shell_audio,unpack.table,contact(unpack.row,1),tensors);
         }
+        lay_shell_link(canvas);
         if(const auto view=peer.tool_id("graph_view");!view.empty())lay_graph_view(canvas,view.c_str(),peer.tool_id("tcp_byte_stream").c_str());
         if(!nodus_headless_save_file(canvas,file.string().c_str()))throw std::runtime_error("Cannot save the device peer canvas");
         nodus_headless_destroy(peer.top);

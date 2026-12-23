@@ -126,4 +126,17 @@ inline void lay_graph_view(NodusHeadlessGraph* canvas, const char* view_tool, co
         throw std::runtime_error("Cannot clock the graph view");
 }
 
+// A device peer tells its shell whether the house is there: the picture stream's "connected" on the shell's link port.
+inline constexpr const char* peer_pictures_table_name = "Device display";
+inline void lay_shell_link(NodusHeadlessGraph* canvas) {
+    NodusHeadlessGraph* held = nullptr;
+    const int table = nodus_headless_find_place(canvas, (std::string("@") + peer_pictures_table_name).c_str(), &held);
+    if (table < 0 || !held) throw std::runtime_error("The device peer has no picture stream");
+    const int port = nodus_headless_declare_canvas_port(held, nodus_shell_link, 0, 1);
+    const GP_CanvasEdgeDesc desc{table, GP_CANVAS_ROW_PORT_CONTACT_BASE + 2, nodus_headless_canvas_root_module(held), port};
+    const NodusHeadlessFifoConfig fifo{4, 4, 0, -1, 2, 0, 0};
+    const auto edge = port < 0 ? -1 : nodus_headless_add_edge(held, &desc, 0);
+    if (edge < 0 || !nodus_headless_configure_edge_fifo(held, edge, &fifo)) throw std::runtime_error("Cannot cable the shell's link port");
+}
+
 }  // namespace house_build

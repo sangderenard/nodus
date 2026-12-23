@@ -70,6 +70,7 @@ struct TcpByteStreamTool::Impl {
     std::size_t length_read=0,body_read=0;
     std::vector<std::uint8_t> body;
     bool uncertain=false;
+    std::int32_t told=-1;                                  // the last state sent on "connected"
 
     void close_peer(){
         if(peer!=INVALID_SOCKET)contracts::WireSocket::close_socket(peer);
@@ -225,6 +226,7 @@ constexpr std::uint32_t kTcpSettingsMagic=0x31424354,kTcpSettingsVersion=3;
 }
 bool TcpByteStreamTool::serialize(OutputArchive& out) const { return config_.serialize(out); }
 ToolRowPort TcpByteStreamTool::row_port(int32_t pin) const {
+    if(pin==2)return {ToolPortKind::Return,1.f,.9f,"connected",4};
     const auto bytes=pin==0?config_.send_bytes:config_.receive_bytes;
     return {pin==0?ToolPortKind::Argument:ToolPortKind::Return,pin==0?0.f:1.f,.5f,pin==0?"send":"receive",std::uint32_t(bytes<0?8:bytes)};
 }
@@ -289,6 +291,11 @@ void TcpByteStreamTool::execute_stack(ToolStackContext& context){
     if(row_port_count()) {
         if(!context.row_ports)return;
         const auto& ports=*context.row_ports;
+        const auto tell=[&] {
+            const std::int32_t connected=impl_->peer!=INVALID_SOCKET;
+            if(row_port_count()==3 && connected!=impl_->told && ports.publish(ports.host,2,&connected,sizeof(connected)))impl_->told=connected;
+        };
+        tell();
         // Take every waiting packet, at most a queue's worth per visit so a live producer cannot hold the row.
         for(std::size_t taken=0;taken<impl_->capacity && config_.send_bytes && !impl_->uncertain &&
             (config_.broadcast_readers || (impl_->peer!=INVALID_SOCKET && impl_->outbound.size()<impl_->capacity));++taken) {
@@ -339,6 +346,7 @@ void TcpByteStreamTool::execute_stack(ToolStackContext& context){
             impl_->inbound.pop_front();
         }
         impl_->poll();
+        tell();
         context.succeeded=true;
         return;
     }

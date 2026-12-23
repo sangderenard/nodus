@@ -485,7 +485,7 @@ int main(int argc, char** argv) {
     bool retain_source_seen=false;
     std::vector<std::string> plugin_sources;
     std::string nodus_root,module_library_root;
-    bool policy_port=false,graph_view=false;int policy_first=0;
+    bool policy_port=false,graph_view=false,shell_link=false;int policy_first=0;
     double run_seconds = 0.0;
     for (int k = 2; k < argc; ++k) {
         const std::string a = argv[k];
@@ -510,6 +510,7 @@ int main(int argc, char** argv) {
             if(policy_first<1024||policy_first>65533)argc=0;
         }
         else if(a=="--graph-view")graph_view=true;
+        else if(a=="--shell-link")shell_link=true;
         else if(a.rfind("--nodus-root=",0)==0)nodus_root=a.substr(13);
         else if(a.rfind("--module-library-root=",0)==0)module_library_root=a.substr(22);
         else argc = 0;
@@ -520,22 +521,23 @@ int main(int argc, char** argv) {
                              "       --policy-port[=first] (with the two roots and --save): add the graph policy ports the root canvas lacks,\n"
                              "                     for the graph page, the solver and the head; =first on three ports from there\n"
                              "       --graph-view (likewise, for a device peer canvas): put the graph view between it and its shell\n"
+                             "       --shell-link (likewise): tell the shell whether the house is connected\n"
                              "       --retain-from=<previous.canvas> --retain=<table-identity>:<field> [--retain=...] --save=<copy.canvas>\n");
         return 2;
     }
     if(!retain_export.empty()) {
-        if(!retain_from.empty()||!save_to.empty()||!plugin_sources.empty()||policy_port||graph_view||!nodus_root.empty()||!module_library_root.empty()||run_seconds!=0.)return 2;
+        if(!retain_from.empty()||!save_to.empty()||!plugin_sources.empty()||policy_port||graph_view||shell_link||!nodus_root.empty()||!module_library_root.empty()||run_seconds!=0.)return 2;
         try {export_fields(argv[1],retain_export,retention);return 0;}
         catch(const std::exception& error){std::fprintf(stderr,"house load: %s\n",error.what());return 1;}
     }
     if(!retain_from.empty()||!retention.empty()) {
-        if(!plugin_sources.empty()||policy_port||graph_view||!nodus_root.empty()||!module_library_root.empty()||run_seconds!=0.)return 2;
+        if(!plugin_sources.empty()||policy_port||graph_view||shell_link||!nodus_root.empty()||!module_library_root.empty()||run_seconds!=0.)return 2;
         try {retain_fields(argv[0],retain_from,argv[1],save_to,retention);return 0;}
         catch(const std::exception& error){std::fprintf(stderr,"house load: %s\n",error.what());return 1;}
     }
     // Native tool adoption by base id, then an ordinary load/save of the existing graph.
     // This path never runs the house or rewrites the input canvas.
-    if(!plugin_sources.empty()||policy_port||graph_view) {
+    if(!plugin_sources.empty()||policy_port||graph_view||shell_link) {
         if(nodus_root.empty()||module_library_root.empty()||save_to.empty()||run_seconds!=0.||
            std::filesystem::weakly_canonical(argv[1])==std::filesystem::weakly_canonical(save_to))return 2;
         std::vector<std::string> refreshed;
@@ -568,6 +570,14 @@ int main(int argc, char** argv) {
                 const auto link=house_build::from_port(usual,policy_first);
                 const auto [table,row]=house_build::lay_policy_stream(graph,link,stream.c_str(),false);
                 house_build::connect_policy_port(graph,table,row,link);
+            }
+            if(saved&&shell_link) {
+                bool has=false;
+                for(int i=0;i<nodus_headless_canvas_port_count(graph);i++) {
+                    char name[128]{};
+                    has=has||(nodus_headless_canvas_port_at(graph,i,name,sizeof(name),nullptr,nullptr,nullptr)&&std::string(name)==nodus_shell_link);
+                }
+                if(!has)house_build::lay_shell_link(graph);
             }
             if(saved&&graph_view&&lacks(house_build::graph_view_table_name))house_build::lay_graph_view(graph,view.c_str(),stream.c_str());
         } catch(const std::exception& error) {
