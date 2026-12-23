@@ -538,7 +538,7 @@ private:
         const float s = std::chrono::duration<float>(Clock::now() - changed_).count(), k = std::min(1.f, s / ease);
         return {k * k * (3 - 2 * k), s, ease * (k * k * k - k * k * k * k / 2) + std::max(0.f, s - ease)};
     }
-    static float rate(float x) { return (30 + 22 * x) / (150 - 124 * std::clamp(x / 12, 0.f, 1.f)); }   // the shader's own
+    static float rate(float x) { const float r = (30 + 22 * x) / (150 - 124 * std::clamp(x / 12, 0.f, 1.f)); return r / (1 + r / 8); }   // the shader's own
     // From where `o` is now to a new look, beat, moving and alert. A path that stops or starts fades at the one spacing.
     static Flow flow_to(const Flow& o, const std::array<float, 3>& at, const std::array<float, 4>& look, float x, float moving, float alert) {
         const auto m = [&](int a, int b) { return o[std::size_t(a)] + (o[std::size_t(b)] - o[std::size_t(a)]) * at[0]; };

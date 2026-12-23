@@ -107,7 +107,7 @@ R"JS(`;
 // What a path carries, as the shader has it: its look before and after the last change (colour, width), its beat, its flags.
 const FLOW=15, EASE=1.2;   // seconds a change takes
 const tweenAt=s=>{ const k=Math.min(1,s/EASE); return [k*k*(3-2*k),s,EASE*(k*k*k-k*k*k*k/2)+Math.max(0,s-EASE)]; };
-const rate=x=>(30+22*x)/(150-124*Math.max(0,Math.min(1,x/12)));   // the shader's own
+const rate=x=>{ const r=(30+22*x)/(150-124*Math.max(0,Math.min(1,x/12))); return r/(1+r/8); };   // the shader's own
 // From where `o` is now to a new look, beat, moving and alert. A path that stops or starts fades at the one spacing.
 function flowTo(o,[e,s,E],look,x,moving,alert,phase){ const m=(a,b)=>a+(b-a)*e; if(!o) return [...look,...look,x,x,phase,moving,moving,alert,alert];
   const was=m(o[11],o[12]), x0=was>0?m(o[8],o[9]):x, f=o[10]+rate(o[8])*(s-E)+rate(o[9])*E;

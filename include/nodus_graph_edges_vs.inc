@@ -2,11 +2,12 @@
 // A path goes from its last look to its new one: look0, look1 are colour and width; beat is log2(1 + packets a second),
 // old and new, and how far its comets had come; flag is moving and alert, old and new. tween is how much of the change is
 // done, the seconds since it began, and that share summed over them, so a comet's speed changes and its place does not.
+// Its speed levels off, under 8 gaps a second: past half a gap a frame it would seem to run backwards.
 R"GL(attribute vec3 p,t,beat; attribute vec2 way; attribute vec4 look0,look1,flag; attribute float lit;
 uniform mat3 turn; uniform vec4 view; uniform vec2 size; uniform vec3 tween; varying vec4 vLook,vBeat; varying vec2 vWay; varying float vLit,vHalf;
 vec2 seen(vec3 r){ return view.xy+r.xy*view.z*3.4/(3.4-r.z); }
 float gapOf(float x){ return mix(150.,26.,clamp(x/12.,0.,1.)); }
-float rate(float x){ return (30.+22.*x)/gapOf(x); }
+float rate(float x){ float r=(30.+22.*x)/gapOf(x); return r/(1.+r/8.); }
 void main(){ vec3 r=turn*p; vec4 look=mix(look0,look1,tween.x); vec2 q=seen(r), d=seen(turn*(p+t*.004))-q; float l=length(d); d=l>1e-5?d/l:vec2(1.,0.);
  float wide=look.a*.5*clamp(sqrt(view.w),1.,3.); vHalf=wide+1.6; vLook=look; 
  vBeat=vec4(gapOf(mix(beat.x,beat.y,tween.x)),fract(beat.z+rate(beat.x)*(tween.y-tween.z)+rate(beat.y)*tween.z),mix(flag.z,flag.w,tween.x),mix(flag.x,flag.y,tween.x));
