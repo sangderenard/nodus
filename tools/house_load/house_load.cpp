@@ -559,7 +559,7 @@ int main(int argc, char** argv) {
             return nodus_headless_find_place(graph,(std::string("@")+name).c_str(),&held)<0;
         };
         try {
-            if(saved&&policy_port)for(const auto& link:{house_build::page_policy,house_build::head_policy})if(lacks(link.table)) {
+            if(saved&&policy_port)for(const auto& link:{house_build::page_policy,house_build::head_policy,house_build::solver_policy})if(lacks(link.table)) {
                 const auto [table,row]=house_build::lay_policy_stream(graph,link,stream.c_str(),false);
                 house_build::connect_policy_port(graph,table,row,link);
             }

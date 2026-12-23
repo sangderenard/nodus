@@ -1,0 +1,148 @@
+// The graph solver's search on made-up graphs whose best state is known, with readings as noisy as a real house's, and
+// its score on readings where something stopped being delivered.
+#include "graph_solver.h"
+
+#include <cstdio>
+using namespace studio::graph_solver;
+
+namespace {
+int failures = 0;
+#define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
+
+// Each table costs its own time in line; Pooled costs `pooled` of it, once a frame off the tick costs only the charge.
+// Some stop delivering when they are Free, and any that is slowed does.
+struct Made {
+    std::vector<double> ms;
+    std::vector<bool> breaks_free;
+    double pooled = .6, off = .1, fixed = 4, noise = .05;
+    // Two joined tables: Free one at a time costs more, both together saves; and Pooled, which helps each alone, is
+    // the choice in the way.
+    struct Pair { int a, b; double alone, both; };
+    std::vector<Pair> joined;
+    std::mt19937_64 random{7};
+    double one(std::size_t t, const Setting& s, bool& sound) const {
+        if (s.slower() || (s.mode == 3 && breaks_free[t])) sound = false;
+        if (s.mode == 3) return ms[t] * off + (s.clock == 0 ? 1.5 : 0);   // greedy: a core spinning
+        return s.mode == 1 ? ms[t] * pooled : ms[t];
+    }
+    double exact(const State& s, bool& sound) const {
+        double all = fixed;
+        for (std::size_t t = 0; t < ms.size(); ++t) { const auto at = s.find(int(t)); all += one(t, at == s.end() ? Setting{} : at->second, sound); }
+        const auto is_free = [&](int t) { const auto at = s.find(t); return at != s.end() && at->second.mode == 3; };
+        for (const auto& p : joined) if (is_free(p.a) != is_free(p.b)) all += p.alone; else if (is_free(p.a)) all -= p.both;
+        return all;
+    }
+    Measure measure(const State& s) {
+        Measure m;
+        m.cost = exact(s, m.sound) * (1 + noise * std::normal_distribution<double>()(random));
+        if (chance() < .03) m.cost *= 1.6;   // a hiccup of the machine
+        return m;
+    }
+    double chance() { return std::uniform_real_distribution<double>(0, 1)(random); }
+    double best() const {
+        double all = fixed;
+        for (std::size_t t = 0; t < ms.size(); ++t) all += ms[t] * (breaks_free[t] ? pooled : off);
+        for (const auto& p : joined) all -= p.both;
+        return all;
+    }
+};
+void run(Search& search, Made& made, int windows) {
+    for (int w = 0; w < windows; ++w) search.measured(made.measure(search.next()));
+    search.finish();
+    for (int w = 0; w < 40 && !search.done(); ++w) search.measured(made.measure(search.next()));
+}
+std::vector<Candidate> all_of(const Made& m) {
+    std::vector<Candidate> c(m.ms.size());
+    double sum = 0;
+    for (const double x : m.ms) sum += x;
+    for (std::size_t t = 0; t < c.size(); ++t) c[t] = {std::sqrt(m.ms[t] / sum) + 1e-3, t % 3 == 0, {}, {}};
+    for (const auto& p : m.joined) { c[std::size_t(p.a)].near.push_back(p.b); c[std::size_t(p.b)].near.push_back(p.a); }
+    return c;
+}
+}  // namespace
+
+int main() {
+    // Few tables carry most of the work, as in the house.
+    Made made;
+    for (int t = 0; t < 300; ++t) { made.ms.push_back(12. * std::pow(.8, t)); made.breaks_free.push_back(t % 4 == 1); }
+    const auto trials = [&](const char* name, Made& m, int windows, double least, double well) {
+        bool ok = true;
+        const double from = m.exact({}, ok), to = m.best();
+        double sum = 0;
+        for (int seed = 1; seed <= 10; ++seed) {
+            m.random.seed(std::uint64_t(seed) * 101);
+            Search search(all_of(m), std::uint64_t(seed));
+            run(search, m, windows);
+            ok = true;
+            const double found = m.exact(search.best(), ok), share = (from - found) / (from - to);
+            sum += share / 10;
+            CHECK(search.done() && ok && share > least);
+            CHECK(std::fabs(search.gain() - (from - found) / from) < 5 * search.doubt() + .1);
+            int solved = 0;
+            for (const auto& p : m.joined) {
+                const auto a = search.best().find(p.a), b = search.best().find(p.b);
+                solved += a != search.best().end() && b != search.best().end() && a->second.mode == 3 && b->second.mode == 3;
+            }
+            std::printf("%s %d: %.1f -> %.1f ms, best %.1f (%.0f%% of the gain), pairs %d/%d, %d tried, %d best, %d restarts, told %.0f%% +- %.0f%%\n", name, seed,
+                        from, found, to, 100 * share, solved, int(m.joined.size()), search.tried(), search.kept(), search.restarts(), 100 * search.gain(), 100 * search.doubt());
+        }
+        std::printf("%s: %.0f%% of the gain on average\n", name, 100 * sum);
+        CHECK(sum > well);
+    };
+    trials("separate", made, 1500, .5, .8);
+    // The same graph where the tables act on one another.
+    Made joined = made;
+    joined.joined = {{0, 2, 9, 5}, {3, 4, 7, 5}, {6, 7, 6, 4}, {8, 10, 5, 4}};
+    trials("joined", joined, 1500, .5, .8);
+
+    // Where no setting helps, nothing is claimed.
+    Made flat = made;
+    flat.pooled = 1.02; flat.off = 1.05;
+    int claimed = 0;
+    for (int seed = 1; seed <= 20; ++seed) {
+        flat.random.seed(std::uint64_t(seed) * 77);
+        Search search(all_of(flat), std::uint64_t(seed));
+        run(search, flat, 600);
+        claimed += !search.best().empty() && search.gain() > 2.6 * search.doubt();
+    }
+    std::printf("no gain to find: claimed in %d of 20\n", claimed);
+    CHECK(claimed <= 2);
+
+    // An earlier best is where a new search starts.
+    Search again(all_of(made), 3, State{{0, {3, 0, 1}}, {2, {3, 0, 1}}});
+    run(again, made, 60);
+    CHECK(again.best().count(0));
+
+    // The score: a control that is idle is not slowed, and packets or runs lost are not a gain.
+    Reading r;
+    r.run = 10; r.ticks = 600;
+    r.canvases = {0, 1};
+    const auto table = [&](int canvas, int module, const char* name, std::vector<int> kids, double seconds) {
+        studio::graph_view::Table t;
+        t.canvas = canvas; t.module = module; t.name = name; t.kids = std::move(kids); t.runs = 600; t.seconds = seconds;
+        r.tables.push_back(t);
+    };
+    table(0, 0, "House", {1}, 6); table(1, 0, "controls", {}, 1); table(1, 1, "walk", {}, 3); table(1, 2, "display", {}, 2);
+    const auto path = [&](int a, int b, std::uint64_t reads) {
+        studio::graph_view::Path p;
+        p.a = a; p.b = b; p.canvas = 1; p.r.metered = true; p.r.reads = p.r.writes = reads; p.r.slots = 8;
+        r.paths.push_back(p);
+    };
+    path(1, 2, 0); path(2, 3, 600); path(3, 1, 600);
+    const auto c = candidates(r);
+    CHECK(c[0].weight == 0 && c[1].weight > 0 && !c[2].may_slow && c[3].may_slow);
+    const auto u = usual(std::vector{r});
+    CHECK(judge(r, u, {}).sound && std::fabs(judge(r, u, {}).tick - 10) < 1e-9 && std::fabs(judge(r, u, {}).cost - 11) < 1e-9);
+    auto less = r;
+    less.paths[1].r.reads = 400;
+    CHECK(!judge(less, u, {}).sound);
+    CHECK(judge(less, usual(std::vector{r, less}), {}).sound);   // it does that untouched, too
+    less = r; less.tables[3].runs = 300;
+    CHECK(!judge(less, u, {}).sound && judge(less, u, {{3, {leave, 1, leave}}}).sound);
+    less = r; less.paths[2].r.refused = 50;
+    CHECK(!judge(less, u, {}).sound);
+    less = r; less.paths[2].r.occupancy_sum = 1200;              // each packet two ticks later
+    CHECK(judge(less, u, {}).sound && std::fabs(judge(less, u, {}).cost - 12) < 1e-9);
+    std::printf("%d failures\n", failures);
+    return failures ? 1 : 0;
+}

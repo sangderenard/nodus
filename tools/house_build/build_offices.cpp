@@ -1447,7 +1447,7 @@ void lay_data_dish(HouseBuild& h) {
     if(!manifest)throw std::runtime_error("Cannot save native data dish port directory");
     if(h.has("map_native_head_peer"))lay_head_transport(h,canvas);
     refresh(machine);
-    for(const auto& link:{page_policy,head_policy}) {
+    for(const auto& link:{page_policy,head_policy,solver_policy}) {
         if(link.port==head_policy.port&&!h.has("map_native_head_peer"))continue;
         const int policy=h.table(h.top,link.table);
         h.table_class(h.top,policy,classed("DataDishNetwork"));

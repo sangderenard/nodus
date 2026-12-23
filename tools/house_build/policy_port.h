@@ -1,7 +1,7 @@
 #pragma once
 // The running house's graph policy ports (graph_policy.h): TCP byte-stream rows on the root canvas, their records
 // carried to a hook port of the canvas and the answers back. Loopback only; no gateway lists them. A stream serves one
-// peer at a time, so the web page's gateway and the native head have one each.
+// peer at a time, so the web page's gateway, the native head and the graph solver have one each.
 #include "canvas_abi.h"
 #include "nodus_headless_abi.h"
 #include "port_empty.h"
@@ -18,7 +18,8 @@
 namespace house_build {
 
 struct PolicyLink { const char* table; const char* hook; std::uint16_t port; };
-inline constexpr PolicyLink page_policy{"Graph policy port", "graph_policy", 18830}, head_policy{"Native head graph link", "graph_policy_head", 18816};
+inline constexpr PolicyLink page_policy{"Graph policy port", "graph_policy", 18830}, head_policy{"Native head graph link", "graph_policy_head", 18816},
+                            solver_policy{"Graph solver link", "graph_policy_solver", 18831};
 
 inline nodus::net::TcpByteStreamConfig policy_stream_config(const PolicyLink& link, bool dial = false) {
     nodus::net::TcpByteStreamConfig config;
