@@ -374,6 +374,7 @@ public:
         }
         if(context.row_ports && settings_.keyed_live_actors)service_keyed_actors(*world,*context.row_ports,context.dt,first_pass);
         if (context.row_ports && !actor_states_.empty()) service_actors(*world,*context.row_ports);
+        if (first_pass) resident_stride_.pass(context.dt);
         if (resident_ && context.row_ports && !(blocked=blocked||world->vertical_pending())) {
             const auto& ports = *context.row_ports;
             std::size_t size{};
@@ -490,7 +491,7 @@ public:
             }
             if (control[7]!=0. && !frozen_ && !local_admission_blocked_ && (settings_.separate_bake || (!journey_.active() && !journey_result_)) &&
                 !world->vertical_pending()) {
-                const double dt=context.dt, sensitivity=world->sensitivity>0.?world->sensitivity:1.;
+                const double dt=resident_stride_.take(context.dt), sensitivity=world->sensitivity>0.?world->sensitivity:1.;
                 double applied_x{},applied_y{};
                 if(!swapped_)for(const auto& checkpoint:fire_looks) {
                     const double x=checkpoint[0]+checkpoint[2]/sensitivity,y=checkpoint[1]+checkpoint[3]/sensitivity;
@@ -1285,7 +1286,14 @@ private:
     }
     struct ResolvedCrossing { int64_t from{}, to{}; Vec approach{}; };
 
-    struct ActorState { WalkActor actor; std::int64_t room; bool observed{},blocked{}; };
+    // A player's control moves them by the time since their last one, however often the table runs. After a pause it is
+    // worth the run it came in: standing still saves up no steps.
+    struct Stride {
+        double since{1.};
+        void pass(double dt) { if(dt>0.&&std::isfinite(dt))since=std::min(since+dt,1.); }
+        double take(double dt) { const double worth=since<=.1?since:dt;since=0.;return worth; }
+    };
+    struct ActorState { WalkActor actor; std::int64_t room; bool observed{},blocked{}; Stride stride{}; };
     struct ActorPending { std::size_t index; WalkReceipt receipt; bool moved{},observed{}; };
     bool send_actor_observation(WalkWorld& world,const ToolRowPortAccess& ports,std::size_t index,WalkReceipt receipt) {
         const int pin=actor_observation_pin()+int(index);
@@ -1311,7 +1319,10 @@ private:
     // Each live actor's waiting controls are applied once a tick. A walk's vertical step ends the pass; the actors
     // still due take theirs on the tick's next passes. A blocked output holds back only its own actor.
     void service_keyed_actors(WalkWorld& world,const ToolRowPortAccess& ports,double dt,bool first_pass) {
-        if(first_pass)for(auto& [identity,work]:keyed_pending_)work.due=work.controlled;
+        if(first_pass) {
+            for(auto& [identity,state]:keyed_actors_)state.stride.pass(dt);
+            for(auto& [identity,work]:keyed_pending_)work.due=work.controlled;
+        }
         std::vector<Edit> replay;
         for(auto at=keyed_pending_.begin();at!=keyed_pending_.end()&&!world.vertical_pending();) {
             const auto& identity=at->first;auto& work=at->second;
@@ -1337,7 +1348,8 @@ private:
                     use.eye=world.eye(actor);use.direction=world.heading(actor);
                     if(!ports.publish(ports.host,actor_live_use_pin(),&use,sizeof(use)))throw std::runtime_error("Cannot publish admitted keyed actor use");
                 }
-                if(dt>0.)world.apply(actor,WalkCommand{WalkOperation::walk,{std::clamp(dt,1e-4,.1),control[0],control[1],double(flags&~(signals::player_pickup|signals::player_fire))}});
+                if(const double worth=state.stride.take(dt);worth>0.)
+                    world.apply(actor,WalkCommand{WalkOperation::walk,{std::clamp(worth,1e-4,.1),control[0],control[1],double(flags&~(signals::player_pickup|signals::player_fire))}});
                 work.control={};work.fire_looks.clear();
                 work.controlled=work.due=false;work.moved=true;
                 if(world.vertical_pending())break;
@@ -1428,6 +1440,7 @@ private:
     std::vector<double> sent_samples_;
     bool resident_{}, controller_{};
     WalkActor resident_actor_;
+    Stride resident_stride_;
     WalkActor bake_actor_;
     std::optional<WalkReceipt> bake_receipt_;
     bool bake_camera_pending_{};

@@ -652,7 +652,8 @@ void keyed_live_actor_controls(const char* receipt_path=nullptr) {
     const auto empty=cameras(0),initial_avatar=latest_tensor(avatar);
     assert(initial_avatar.size()==prefix&&std::equal(initial_avatar.begin(),initial_avatar.end(),empty.begin()));
     body.available[walker.actor_moves_pin()]=body.available[walker.local_move_pin()]=body.available[walker.bake_pin()+3]=true;
-    const auto walk_tick=[&](){ToolStackContext context{};context.object=&collision;context.row_ports=&body.access;context.dt=.04;walker.execute_stack(context);assert(context.succeeded);};
+    double run_dt=.04;
+    const auto walk_tick=[&](){ToolStackContext context{};context.object=&collision;context.row_ports=&body.access;context.dt=run_dt;walker.execute_stack(context);assert(context.succeeded);};
     const auto exchange=[&](){
         roster.run(*map,&object);while(!roster.outputs[edits].empty())body.send(WalkCollideTool::edit_pin,roster.take<WalkEdit>(edits));
         walk_tick();while(!body.outputs[walker.actor_moves_pin()].empty())roster.send(map_console::pins+6,body.take<MapActorMovement>(walker.actor_moves_pin()));
@@ -731,6 +732,7 @@ void keyed_live_actor_controls(const char* receipt_path=nullptr) {
     const auto seat_c=edits_for(map_mode_event(MapPlaybackEvent::live_enter,MapLiveMode{c,-1,{},{},303}));
     KeyedActorControl step{c,{0.,0.,10.,0.,0.,0.,0.,1.}};
     const auto control_c=edits_for(map_control_event(step,303));
+    const auto ahead=edits_for(map_control_event(KeyedActorControl{c,{0.,1.,0.,0.,0.,0.,0.,1.}},303));
     step.identity=b;
     const auto control_b=edits_for(map_control_event(step,202));
     const auto leave_c=edits_for(map_mode_event(MapPlaybackEvent::live_leave,MapLiveMode{c,-1,{},{},303,98766}));
@@ -745,6 +747,20 @@ void keyed_live_actor_controls(const char* receipt_path=nullptr) {
     const auto left=moves();assert(left.size()==1&&left[0].keyed==2&&std::abs(turn(batch[1],left[0])-single)<1e-9);
     const auto back=moves();assert(back.size()==1&&back[0].keyed==1&&std::abs(turn(seated[0],back[0])-single)<1e-9);
     assert(moves().empty());
+    // A second of walking is as far however often the table runs: 25 runs and as many controls, or 500 with one in 20.
+    const auto walked=[&](double dt,int runs,int every) {
+        run_dt=.04;give(leave_c);moves();give(seat_c);
+        const auto start=moves().at(0).eye;auto end=start;run_dt=dt;
+        for(int i=1;i<=runs;++i) { if(i%every==0)give(ahead);for(const auto& move:moves())end=move.eye; }
+        return std::hypot(end[0]-start[0],end[2]-start[2]);
+    };
+    const double usual_way=walked(.04,25,1),often=walked(.002,500,20);
+    // All but the first control, which is worth the run it came in.
+    assert(usual_way>.5&&std::abs(often/usual_way-(24*.04+.002)/(25*.04))<.005);
+    // Standing still saves up no steps.
+    const auto rested=[&](int idle) { run_dt=.002;for(int i=0;i<idle;++i)moves();give(ahead);const auto at=moves().at(0).eye;give(ahead);const auto on=moves().at(0).eye;
+        return std::hypot(on[0]-at[0],on[2]-at[2]); };
+    assert(rested(400)<.02);
 }
 }
 
