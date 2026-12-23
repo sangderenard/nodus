@@ -56,7 +56,7 @@ struct Reading {
     // Tables that would do well as one, or that a unit stands for already (graph_cluster.h), by this reading's numbers.
     struct Unit {
         std::vector<int> tables;     // in the order they were taken in
-        double inside{}, across{};
+        double inside{}, across{}, moving{};
         int cables{}, unit{-1}, inst{};
         std::string to;              // the link they were handed over by
         std::string key() const {
@@ -150,7 +150,7 @@ inline Reading read(const nodus::canvas_hook::TimingSnapshot& s) {
     for (const auto& f : nodus::graph_cluster::found_in(s)) {
         Reading::Unit u;
         for (const std::int32_t m : f.tables) u.tables.push_back(at(f.canvas, m));
-        u.inside = f.inside; u.across = f.across; u.cables = f.cables; u.unit = f.unit >= 0 ? at(f.canvas, f.unit) : -1; u.to = f.to;
+        u.inside = f.inside; u.across = f.across; u.moving = f.moving; u.cables = f.cables; u.unit = f.unit >= 0 ? at(f.canvas, f.unit) : -1; u.to = f.to;
         out.groups.push_back(std::move(u));
     }
     double all = double(s.wires_meter_ns) + (s.canvas_meter_ns.empty() ? 0. : double(s.canvas_meter_ns[0]));

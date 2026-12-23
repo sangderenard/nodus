@@ -271,16 +271,20 @@ struct GraphDump {
         std::snprintf(looking, sizeof looking, "\"looking\":{\"s\":%.9f,\"observe\":%.9f,\"tensor_ns\":%.1f,\"clock_ns\":%.1f}",
                       all * 1e-9, double(snapshot.observe_ns) * 1e-9, snapshot.tensor_ns, snapshot.clock_ns);
         // Units and groups that would do well as one (graph_cluster.h): [canvas, [tables, as taken in], packets a tick inside,
-        // across, cables across, the table that stands for them or -1, the link they went over].
+        // across, cables across, the table that stands for them or -1, the link they went over, packets a tick that really passed
+        // among them]. "joinable": how many tables could be part of one at all.
         std::string groups;
         for (const auto& g : nodus::graph_cluster::found_in(snapshot)) {
             std::string members;
             for (const int32_t t : g.tables) add(members, std::to_string(t));
             char numbers[96]{};
             std::snprintf(numbers, sizeof numbers, "%.3f,%.3f,%d,%d", g.inside, g.across, g.cables, g.unit);
-            add(groups, "[" + std::to_string(g.canvas) + ",[" + members + "]," + numbers + "," + json_text(g.to) + "]");
+            char moving[32]{};
+            std::snprintf(moving, sizeof moving, ",%.3f", g.moving);
+            add(groups, "[" + std::to_string(g.canvas) + ",[" + members + "]," + numbers + "," + json_text(g.to) + moving + "]");
         }
-        out = {std::move(list), std::move(wires), looking + std::string(",\"groups\":[") + groups + "]"};
+        out = {std::move(list), std::move(wires), looking + std::string(",\"groups\":[") + groups + "],\"joinable\":" +
+               std::to_string(std::count_if(snapshot.tables.begin(), snapshot.tables.end(), [](const auto& t) { return (t.head.flags & timing_table_joinable) != 0; }))};
         return true;
     }
 

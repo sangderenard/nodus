@@ -15,7 +15,7 @@ const GOLD=[255,196,62], MINT=[176,240,204], INTO=[112,200,255], AWAY=[255,164,1
 const unitOf=v=>{ const l=len(v); return v.map(x=>x/l); }, plus=(a,b,s=1)=>a.map((v,i)=>v+b[i]*s), bend=(a,b,c,d,u)=>a.map((v,i)=>(1-u)**3*v+3*u*(1-u)**2*b[i]+3*u*u*(1-u)*c[i]+u**3*d[i]);
 // The groups of a reading as tables of its own: [{tables, inside, across, cables, unit, to, key}], units first.
 function groupsOf(p){ if(p.budding) return p.budding; const out=[], take=(list,at,inst)=>(list||[]).forEach(g=>{ const c=p.canvases[g[0]+at], ts=c?g[1].map(m=>c.tables[m]):[]; if(!ts.length||ts.some(t=>!t)) return;
-    out.push({tables:ts,inside:g[2],across:g[3],cables:g[4],unit:g[5]>=0?c.tables[g[5]]:null,to:g[6],inst,key:ts.map(t=>t.key).sort().join('|')}); });
+    out.push({tables:ts,inside:g[2],across:g[3],cables:g[4],unit:g[5]>=0?c.tables[g[5]]:null,to:g[6],moving:g[7]||0,inst,key:ts.map(t=>t.key).sort().join('|')}); });
   take(p.groups,0,null); (p.peers||[]).forEach((q,i)=>{ if(p.instances&&p.instances[i]) take(q.groups,p.instances[i].at,p.instances[i].inst); }); return p.budding=out; }
 // Tables a unit stands for, and the unit: what gold bands mark.
 const goldOf=p=>{ const s=new Set(); groupsOf(p).forEach(g=>{ if(g.unit){ s.add(g.unit); g.tables.forEach(t=>s.add(t)); } }); return s; };
@@ -45,7 +45,7 @@ function budOf(g,p,lay,ball,bed){ const strips=[], n=g.tables.length, at=(d,h)=>
   const mid=at(A,top.h*.55), seat=at(A,.17);
   if(g.unit) [[A,side],[side,up],[up,A]].forEach(([x,y])=>{ const R=ball.r*.3*.5, f=.5523*R, P=(q,l)=>plus(plus(seat,x,R*Math.cos(q)-l*Math.sin(q)),y,R*Math.sin(q)+l*Math.cos(q)); for(let k=0;k<4;k++){ const c=k*Math.PI/2; strip(P(c,0),P(c,f),P(c+Math.PI/2,-f),P(c+Math.PI/2,0),2,2,GOLD,2.2,2.2,8); } });
   if(g.unit){ const u=lay.leaf.get(g.unit.key).p, k=at(unitOf(plus(u,ball.c,-1)),.1); strip(u,k,plus(seat,plus(k,seat,-1),.5),seat,2,2,GOLD,1.2); }   // the table that stands for them, tied to it
-  return {g,strips,dots,mid,seat,name:g.unit?n+(g.to?' handed to '+g.to:' tables as one'):n+' tables would do as one'}; }
+  return {g,strips,dots,mid,seat,name:g.unit?n+(g.to?' handed to '+g.to:' tables as one'):n+(g.moving>0?' tables would do as one':' tables could be one, idle now')}; }
 )JS"
 R"JS(// The spheres the instances sit on, this one first, and each group's bud; the best one here roots in the first linked machine
 // that has a table to run rows sent to it (a row worker), at that table.

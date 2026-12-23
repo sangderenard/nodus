@@ -130,7 +130,7 @@ inline Bud bud_of(const Reading& g, const Shape& shape, int which, const Ball& b
         const V u = shape.nodes[std::size_t(shape.leaf[std::size_t(group.unit)])].p, d = unit_of(u - ball.c);
         strip(u, at(d, .1f), out.seat + (at(d, .1f) - out.seat) * .5f, out.seat, 2, 2, gold_ink, 1.2f, 1.2f);
     }
-    out.name = std::to_string(n) + (out.unit ? (group.to.empty() ? " tables as one" : " handed to " + group.to) : " tables would do as one");
+    out.name = std::to_string(n) + (out.unit ? (group.to.empty() ? " tables as one" : " handed to " + group.to) : (group.moving > 0 ? " tables would do as one" : " tables could be one, idle now"));
     return out;
 }
 

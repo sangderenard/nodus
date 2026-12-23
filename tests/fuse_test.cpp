@@ -142,7 +142,7 @@ int main() {
             TimingRow r; r.head.canvas = 0; r.head.module = m; r.head.row = 0; r.head.kind = 1; r.name = m == 5 ? "nodus.fused.abc_ver_1" : "some.row";
             t.rows.push_back(r);
         }
-        const auto cable = [&](int a, int b, uint64_t packets) { t.edges.push_back({0, a, 20000, b, 20000, 0}); PathReading r; r.metered = true; r.feeds = 100; r.writes = packets; t.edge_readings.push_back(r); };
+        const auto cable = [&](int a, int b, uint64_t packets) { const int k = int(t.edges.size()); t.edges.push_back({0, a, 20000 + k, b, 20100 + k, 0}); PathReading r; r.metered = true; r.feeds = 100; r.writes = packets; t.edge_readings.push_back(r); };
         cable(0, 1, 800); cable(1, 2, 700); cable(2, 3, 5); cable(2, 4, 900); cable(5, 3, 40);
         const auto found = nodus::graph_cluster::found_in(t);
         CHECK(found.size() == 2);

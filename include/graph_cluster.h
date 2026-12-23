@@ -86,7 +86,7 @@ inline std::vector<Group> groups_of(const std::vector<bool>& able, const std::ve
 }
 
 // What a snapshot with readings has of them: the units there are already, then the groups that would do well as one, the
-// best first. Tables are module numbers of `canvas`. Tables nothing passes among are no group: there is nothing to gain.
+// best first: those something passes among before those that only could be one. Tables are module numbers of `canvas`.
 struct Found : Group {
     int32_t canvas = 0;
     int32_t unit = -1;                // the table that stands for them: several compiled into one row, or handed over
@@ -110,7 +110,7 @@ inline std::vector<int32_t> stands_for(const std::string& name, const std::strin
     }
     return out;
 }
-inline std::vector<Found> found_in(const canvas_hook::TimingSnapshot& s, const Limits& limits = {14, 48, .5, 10, .25}) {
+inline std::vector<Found> found_in(const canvas_hook::TimingSnapshot& s, const Limits& limits = {14, 48, .5, 10, 0}) {
     using namespace canvas_hook;
     std::vector<Found> units, groups;
     if (s.edge_readings.size() != s.edges.size() || s.wire_readings.size() != s.wires.size()) return units;
@@ -162,7 +162,7 @@ inline std::vector<Found> found_in(const canvas_hook::TimingSnapshot& s, const L
             units.push_back(std::move(f));
         }
     }
-    std::stable_sort(groups.begin(), groups.end(), [](const Found& x, const Found& y) { return x.inside * x.quiet() > y.inside * y.quiet(); });
+    std::stable_sort(groups.begin(), groups.end(), [](const Found& x, const Found& y) { return x.moving > 0 != y.moving > 0 ? x.moving > 0 : x.inside * x.quiet() > y.inside * y.quiet(); });
     if (int32_t(groups.size()) > limits.groups) groups.resize(size_t(limits.groups));
     units.insert(units.end(), std::make_move_iterator(groups.begin()), std::make_move_iterator(groups.end()));
     return units;
