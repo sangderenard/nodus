@@ -104,26 +104,34 @@ R"JS(`;
 const EDGE_FS=`precision highp float; )JS"
 #include "nodus_graph_edges_fs.inc"
 R"JS(`;
+// What a path carries, as the shader has it: its look before and after the last change (colour, width), its beat, its flags.
+const FLOW=15, EASE=1.2;   // seconds a change takes
+const tweenAt=s=>{ const k=Math.min(1,s/EASE); return [k*k*(3-2*k),s,EASE*(k*k*k-k*k*k*k/2)+Math.max(0,s-EASE)]; };
+const rate=x=>(30+22*x)/(150-124*Math.max(0,Math.min(1,x/12)));   // the shader's own
+// From where `o` is now to a new look, beat, moving and alert. A path that stops or starts fades at the one spacing.
+function flowTo(o,[e,s,E],look,x,moving,alert,phase){ const m=(a,b)=>a+(b-a)*e; if(!o) return [...look,...look,x,x,phase,moving,moving,alert,alert];
+  const was=m(o[11],o[12]), x0=was>0?m(o[8],o[9]):x, f=o[10]+rate(o[8])*(s-E)+rate(o[9])*E;
+  return [0,1,2,3].map(k=>m(o[k],o[k+4])).concat(look,[x0,moving?x:x0,f-Math.floor(f),was,moving,m(o[13],o[14]),alert]); }
 // The picture's own things on the graphics card: the curves, which change only when the graph does, and what they carry.
 function edgeScene(gl){ const build=(type,text)=>{ const s=gl.createShader(type); gl.shaderSource(s,text); gl.compileShader(s);
     if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; };
   if(!gl.getExtension('OES_element_index_uint')) throw new Error('This browser draws too few points at once.');
   const prog=gl.createProgram(); gl.attachShader(prog,build(gl.VERTEX_SHADER,EDGE_VS)); gl.attachShader(prog,build(gl.FRAGMENT_SHADER,EDGE_FS));
   gl.linkProgram(prog); if(!gl.getProgramParameter(prog,gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog)); gl.useProgram(prog);
-  const uni={}; ['turn','view','size','time'].forEach(k=>uni[k]=gl.getUniformLocation(prog,k));
+  const uni={}; ['turn','view','size','tween'].forEach(k=>uni[k]=gl.getUniformLocation(prog,k));
   const buffer=(floats,parts)=>{ const b=gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,b); parts.forEach(([k,n,o])=>{ const at=gl.getAttribLocation(prog,k); gl.enableVertexAttribArray(at); gl.vertexAttribPointer(at,n,gl.FLOAT,false,floats*4,o*4); });
     return (v,use)=>{ gl.bindBuffer(gl.ARRAY_BUFFER,b); gl.bufferData(gl.ARRAY_BUFFER,v,use); }; };
-  const shape=buffer(8,[['p',3,0],['t',3,3],['way',2,6]]), carried=buffer(8,[['look',4,0],['beat',4,4]]), lit=buffer(1,[['lit',1,0]]);
+  const shape=buffer(8,[['p',3,0],['t',3,3],['way',2,6]]), carried=buffer(FLOW,[['look0',4,0],['look1',4,4],['beat',3,8],['flag',4,11]]), lit=buffer(1,[['lit',1,0]]);
   const index=gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,index); let count=0;
   gl.enable(gl.BLEND); gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
   return { shape(v,i){ shape(v,gl.STATIC_DRAW); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,i,gl.STATIC_DRAW); count=i.length; },
     carried(v){ carried(v,gl.DYNAMIC_DRAW); }, lit(v){ lit(v,gl.DYNAMIC_DRAW); },
-    draw(w,h,dpr,cam,time){ gl.viewport(0,0,w*dpr,h*dpr); gl.clearColor(0,0,0,0); gl.clear(gl.COLOR_BUFFER_BIT); gl.uniformMatrix3fv(uni.turn,false,cam.turn);
-      gl.uniform4f(uni.view,cam.x,cam.y,cam.r,cam.k); gl.uniform2f(uni.size,w,h); gl.uniform1f(uni.time,time); gl.drawElements(gl.TRIANGLES,count,gl.UNSIGNED_INT,0); } }; }
+    draw(w,h,dpr,cam,tween){ gl.viewport(0,0,w*dpr,h*dpr); gl.clearColor(0,0,0,0); gl.clear(gl.COLOR_BUFFER_BIT); gl.uniformMatrix3fv(uni.turn,false,cam.turn);
+      gl.uniform4f(uni.view,cam.x,cam.y,cam.r,cam.k); gl.uniform2f(uni.size,w,h); gl.uniform3fv(uni.tween,tween); gl.drawElements(gl.TRIANGLES,count,gl.UNSIGNED_INT,0); } }; }
 )JS"
 R"JS(let edgeFrame=0;
 // What stays while the readings change under it: the elements, the curves, and what the viewer chose.
-const kept={view:{k:1,x:0,y:0,yaw:0,pitch:.62},ui:null,shape:null,focus:null,held:false,drag:null,over:false,mayEdit:false,canEdit:false,trial:null,inside:false,side:'both',start:performance.now()};
+const kept={view:{k:1,x:0,y:0,yaw:0,pitch:.62},ui:null,shape:null,focus:null,held:false,drag:null,over:false,mayEdit:false,canEdit:false,trial:null,inside:false,side:'both',flow:new Map(),dots:new Map(),changed:performance.now()};
 function stopEdges(){ cancelAnimationFrame(edgeFrame); edgeFrame=0; }
 function edgeElements(){ const make=(tag,css,into)=>{ const e=document.createElement(tag); e.style.cssText=css; if(into) into.appendChild(e); return e; };
   const u={holder:make('div','position:relative;display:flex;width:100%')}; u.stage=make('div','position:relative;background:#0b0b10;cursor:grab;touch-action:none',u.holder);
@@ -159,9 +167,11 @@ function renderEdges(p,peer,W,H){ stopEdges(); const info=document.getElementByI
   const ratio=e=>{ const o=was(e); return o&&o.on?Math.log10((e.bps+1)/(o.bps+1)):null; };
   const colour=e=>{ if(!e.on) return IDLE; if(!peer) return e.pps>0?mix(log(e.pps,top),TRAFFIC):IDLE;
     const r=ratio(e); return r===null?ONLYB:e.pps<=0&&was(e).pps<=0?IDLE:mix(.5+r/2,CHANGE); };
-  const per=(STEPS+1)*2, carried=new Float32Array(paths.length*per*8), lit=new Float32Array(paths.length*per);
-  paths.forEach((e,i)=>{ const c=colour(e), one=[c[0]/255,c[1]/255,c[2]/255,e.bps>0?.8+5.2*Math.pow(log(e.bps,topB),1.6):.7,e.pps,(i*.618)%1,e.alert?1:0,e.pps>0?1:0];
-    for(let k=0;k<per;k++) carried.set(one,(i*per+k)*8); }); scene.carried(carried);
+  const per=(STEPS+1)*2, carried=new Float32Array(paths.length*per*FLOW), lit=new Float32Array(paths.length*per);
+  // Each path goes on from how it looks at this moment, so its comets keep their places and its colour eases over.
+  const began=performance.now(), before=calm?[1,0,0]:tweenAt((began-kept.changed)/1000), flow=new Map(), tweenNow=now=>calm?[1,0,0]:tweenAt(Math.max(0,now-began)/1000); kept.changed=began;
+  paths.forEach((e,i)=>{ const c=colour(e), one=flowTo(kept.flow.get(e.key),before,[c[0]/255,c[1]/255,c[2]/255,e.bps>0?.8+5.2*Math.pow(log(e.bps,topB),1.6):.7],Math.log2(1+e.pps),e.pps>0?1:0,e.alert?1:0,(i*.618)%1); flow.set(e.key,one);
+    for(let k=0;k<per;k++) carried.set(one,(i*per+k)*FLOW); }); scene.carried(carried); kept.flow=flow;
   // The same projection as the shader's: the band's axis toward the viewer, turned about it, then tilted.
   let cam=null, flat=null, stale=true;
   function look3(){ const a=Math.cos(view.yaw),b=Math.sin(view.yaw),c=Math.cos(view.pitch),d=Math.sin(view.pitch);
@@ -170,6 +180,9 @@ function renderEdges(p,peer,W,H){ stopEdges(); const info=document.getElementByI
   let focus=null; const inFocus=e=>!focus||(focus.path?focus.path===e:focus.table?e.a===focus.table||e.b===focus.table:focus.set.has(e));
   function light(){ paths.forEach((e,i)=>lit.fill(inFocus(e)?1:.06,i*per,(i+1)*per)); scene.lit(lit); stale=true; }
   const o2=ui.back.getContext('2d'), n2=ui.names.getContext('2d'), own=Math.max(1e-9,...p.all.filter(t=>!t.kids.length).map(t=>t.s));
+  // A table's dot eases the same way: its cost's shade and its size, before and after.
+  const dotsTo=new Map(); p.all.forEach(t=>{ const o=kept.dots.get(t.key), to=[costShade(perTick(p,t)),Math.sqrt((t.kids.length?0:t.s)/own)], m=k=>o?o[k]+(o[k+2]-o[k])*before[0]:to[k]; dotsTo.set(t.key,[m(0),m(1),...to]); }); kept.dots=dotsTo;
+  let share=0;
 )JS"
 R"JS(  function overlay(){ stale=false; [o2,n2].forEach(g=>{ g.setTransform(dpr,0,0,dpr,0,0); g.clearRect(0,0,w,H); });
     const strands=[new Path2D(),new Path2D()]; (function branch(x,a){ if(!x.kids) return; x.kids.forEach(c=>{ const b=seen(c.p), g=strands[x.canvas||x.holder?1:0]; g.moveTo(a[0],a[1]); g.lineTo(b[0],b[1]); branch(c,b); }); })(root,seen(root.p));
@@ -179,8 +192,8 @@ R"JS(  function overlay(){ stale=false; [o2,n2].forEach(g=>{ g.setTransform(dpr,
     const label=(text,x,y,strong)=>{ n2.font=(strong?'600 12px':'11px')+' system-ui,sans-serif'; const tw=n2.measureText(text).width; x=Math.max(3,Math.min(w-tw-3,strong?x-tw/2:x));
       if(used.some(u=>Math.abs(u[1]-y)<15&&x<u[0]+u[2]+5&&u[0]<x+tw+5)) return; used.push([x,y,tw]); n2.fillStyle='rgba(11,11,16,.74)'; n2.fillRect(x-3,y-8,tw+6,16); n2.fillStyle=strong?'#fff':'#ddd'; n2.fillText(text,x,y); };
     n2.textBaseline='middle'; p.all.forEach(t=>{ const x=lay.leaf.get(t.key), q=x&&seen(x.p); if(q&&q[0]>-40&&q[1]>-40&&q[0]<w+40&&q[1]<H+40) dots.push([t,q]); });
-    dots.sort((a,b)=>a[1][2]-b[1][2]).forEach(([t,q])=>{ const r=Math.min(2.4,.7+room*.03)+5*Math.sqrt((t.kids.length?0:t.s)/own);
-      n2.fillStyle='rgba('+mix(costShade(perTick(p,t)),COST).map(Math.round).join(',')+','+(focus&&!near.has(t)?.14:Math.max(.22,Math.min(1,.62+.5*q[2]))).toFixed(2)+')'; n2.beginPath(); n2.arc(q[0],q[1],r,0,7); n2.fill(); });
+    dots.sort((a,b)=>a[1][2]-b[1][2]).forEach(([t,q])=>{ const v=dotsTo.get(t.key), r=Math.min(2.4,.7+room*.03)+5*(v[1]+(v[3]-v[1])*share);
+      n2.fillStyle='rgba('+mix(v[0]+(v[2]-v[0])*share,COST).map(Math.round).join(',')+','+(focus&&!near.has(t)?.14:Math.max(.22,Math.min(1,.62+.5*q[2]))).toFixed(2)+')'; n2.beginPath(); n2.arc(q[0],q[1],r,0,7); n2.fill(); });
     // The canvases' own names where their branches begin, the larger first; then the tables' where there is room.
     if(!focus){ const heads=[]; (function find(x){ if(x.kids){ if(x.holder) heads.push(x); x.kids.forEach(find); } })(root);
       heads.sort((a,b)=>b.size-a.size).forEach(x=>{ const q=seen(x.p); if(Math.sqrt(x.size)*room>=70) label(x.holder.name.split('/').pop().slice(0,28),q[0],q[1],true); }); }
@@ -284,7 +297,7 @@ R"JS(  // What is held can be changed: a table's running, or a path's contract w
   find.oninput=()=>{ fill(); search(); }; sort.onchange=fill; fill();
   const f=kept.focus, e=f&&f.path&&p.pathBy[f.path], t=f&&f.table&&p.byKey[f.table]; look3(); focus=e?{path:e}:t?{table:t}:null; light(); tell(); editor(); if(!focus&&find.value) search();
   let last=0; (function frame(now){ if(ui.gl.isContextLost()) return; if(!calm&&!kept.over&&!kept.held&&last){ view.yaw+=Math.min(.1,(now-last)/1000)*.05; look3(); } last=now;
-    if(stale) overlay(); scene.draw(w,H,dpr,cam,calm?0:(now-kept.start)/1000); edgeFrame=requestAnimationFrame(frame); })(performance.now());
+    const tween=tweenNow(now); if(tween[0]!==share){ share=tween[0]; stale=true; } if(stale) overlay(); scene.draw(w,H,dpr,cam,tween); edgeFrame=requestAnimationFrame(frame); })(performance.now());
   return ui.holder; }
 function edgeLegend(p,peer){ const e=pathsOf(p).filter(x=>x.on), live=e.filter(x=>x.pps>0), swatch=(stops)=>'<span style="display:inline-block;width:90px;height:9px;vertical-align:middle;background:linear-gradient(90deg,'+stops.map(s=>css(s[1])+' '+100*s[0]+'%').join(',')+')"></span>';
   const total=live.reduce((a,x)=>a+x.bps,0);

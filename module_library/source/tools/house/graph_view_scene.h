@@ -28,13 +28,17 @@ using Color = std::array<float, 4>;
     X(void, LinkProgram, (GLuint)) X(void, GetProgramiv, (GLuint, GLenum, GLint*)) X(void, UseProgram, (GLuint)) \
     X(GLint, GetUniformLocation, (GLuint, const char*)) X(void, UniformMatrix3fv, (GLint, GLsizei, GLboolean, const GLfloat*)) \
     X(void, Uniform4f, (GLint, GLfloat, GLfloat, GLfloat, GLfloat)) X(void, Uniform2f, (GLint, GLfloat, GLfloat)) \
-    X(void, Uniform1f, (GLint, GLfloat)) X(void, GenBuffers, (GLsizei, GLuint*)) X(void, BindBuffer, (GLenum, GLuint)) \
+    X(void, Uniform3f, (GLint, GLfloat, GLfloat, GLfloat)) X(void, GenBuffers, (GLsizei, GLuint*)) X(void, BindBuffer, (GLenum, GLuint)) \
     X(void, BufferData, (GLenum, std::ptrdiff_t, const void*, GLenum)) X(void, EnableVertexAttribArray, (GLuint)) \
     X(void, DisableVertexAttribArray, (GLuint)) X(void, VertexAttribPointer, (GLuint, GLint, GLenum, GLboolean, GLsizei, const void*)) \
     X(void, GenFramebuffers, (GLsizei, GLuint*)) X(void, BindFramebuffer, (GLenum, GLuint)) X(void, GenRenderbuffers, (GLsizei, GLuint*)) \
     X(void, BindRenderbuffer, (GLenum, GLuint)) X(void, RenderbufferStorageMultisample, (GLenum, GLsizei, GLenum, GLsizei, GLsizei)) \
     X(void, FramebufferRenderbuffer, (GLenum, GLenum, GLenum, GLuint)) X(GLenum, CheckFramebufferStatus, (GLenum)) \
     X(void, BlitFramebuffer, (GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum))
+
+// What a path carries, as the shader has it: its look before and after the last change (colour, width), its beat, its flags.
+constexpr int flow_size = 15;
+using Flow = std::array<float, flow_size>;
 
 class Scene {
     static constexpr GLenum array_buffer = 0x8892, index_buffer = 0x8893, static_draw = 0x88E4, dynamic_draw = 0x88E8,
@@ -69,7 +73,7 @@ public:
         static constexpr const char* curve_fragment =
 #include "nodus_graph_edges_fs.inc"
             ;
-        curves_ = program(curve_vertex, curve_fragment, {"p", "t", "way", "look", "beat", "lit"});
+        curves_ = program(curve_vertex, curve_fragment, {"p", "t", "way", "look0", "look1", "beat", "flag", "lit"});
         flat_ = program("attribute vec2 at,uv; attribute vec4 ink; uniform vec2 size; varying vec2 vUv; varying vec4 vInk;"
                         "void main(){ vUv=uv; vInk=ink; gl_Position=vec4(at.x/size.x*2.-1.,1.-at.y/size.y*2.,0.,1.); }",
                         "uniform sampler2D letters; varying vec2 vUv; varying vec4 vInk;"
@@ -148,7 +152,7 @@ public:
     }
 
     // The whole picture, as the display's tensor; 0 when it could not be made. Takes what was put in `back` and `front`.
-    std::uint64_t draw(int w, int h, const std::array<float, 9>& turn, float cx, float cy, float radius, float zoom, float time) {
+    std::uint64_t draw(int w, int h, const std::array<float, 9>& turn, float cx, float cy, float radius, float zoom, const std::array<float, 3>& tween) {
         if (w != wide_ || h != high_) {
             for (int i = 0; i < 2; ++i) {
                 BindRenderbuffer(renderbuffer, stores_[i]);
@@ -171,13 +175,13 @@ public:
             UniformMatrix3fv(GetUniformLocation(curves_, "turn"), 1, 0, turn.data());
             Uniform4f(GetUniformLocation(curves_, "view"), cx, cy, radius, zoom);
             Uniform2f(GetUniformLocation(curves_, "size"), float(w), float(h));
-            Uniform1f(GetUniformLocation(curves_, "time"), time);
+            Uniform3f(GetUniformLocation(curves_, "tween"), tween[0], tween[1], tween[2]);
             point(0, {{0, 3, 0}, {1, 3, 3}, {2, 2, 6}}, 8);
-            point(1, {{3, 4, 0}, {4, 4, 4}}, 8);
-            point(2, {{5, 1, 0}}, 1);
+            point(1, {{3, 4, 0}, {4, 4, 4}, {5, 3, 8}, {6, 4, 11}}, flow_size);
+            point(2, {{7, 1, 0}}, 1);
             BindBuffer(index_buffer, buffers_[3]);
             glDrawElements(GL_TRIANGLES, count_, GL_UNSIGNED_INT, nullptr);
-            for (GLuint i = 0; i < 6; ++i) DisableVertexAttribArray(i);
+            for (GLuint i = 0; i < 8; ++i) DisableVertexAttribArray(i);
         }
         flat(front, w, h);
         back.clear(); front.clear();

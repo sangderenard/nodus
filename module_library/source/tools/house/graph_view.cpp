@@ -241,7 +241,9 @@ private:
     NodusShellInputV2 before_{};
     float mx_{640}, my_{360}, yaw_{}, pitch_{.62f}, zoom_{1}, px_{}, py_{};
     int table_{-1}, path_{-1};                       // what is looked at
-    Clock::time_point began_{Clock::now()};
+    std::vector<Flow> flow_;                         // each path's, and each table's dot; `changed_` is when they began
+    std::vector<std::array<float, 4>> dots_;
+    Clock::time_point changed_{Clock::now()};
     std::uint64_t topology_{};
     policy::Policy present_;
     struct Hit { float x, y, w, h; std::function<void(int)> press; };
@@ -528,6 +530,20 @@ private:
                (r.keep ? "latest " + std::to_string(r.keep) : std::string("keeps all")) + (r.on_change ? ", delta-only" : "") + ", empty: " +
                empties[std::clamp(int(r.empty), 0, 5)] + "]";
     }
+    // A change eases in, as the page's does (nodus_graph_edges_page.h): how much of it is done, the seconds since it began,
+    // and that share summed over them.
+    std::array<float, 3> tween() const {
+        constexpr float ease = 1.2f;
+        const float s = std::chrono::duration<float>(Clock::now() - changed_).count(), k = std::min(1.f, s / ease);
+        return {k * k * (3 - 2 * k), s, ease * (k * k * k - k * k * k * k / 2) + std::max(0.f, s - ease)};
+    }
+    static float rate(float x) { return (30 + 22 * x) / (150 - 124 * std::clamp(x / 12, 0.f, 1.f)); }   // the shader's own
+    // From where `o` is now to a new look, beat, moving and alert. A path that stops or starts fades at the one spacing.
+    static Flow flow_to(const Flow& o, const std::array<float, 3>& at, const std::array<float, 4>& look, float x, float moving, float alert) {
+        const auto m = [&](int a, int b) { return o[std::size_t(a)] + (o[std::size_t(b)] - o[std::size_t(a)]) * at[0]; };
+        const float was = m(11, 12), x0 = was > 0 ? m(8, 9) : x, f = o[10] + rate(o[8]) * (at[1] - at[2]) + rate(o[9]) * at[2];
+        return {m(0, 4), m(1, 5), m(2, 6), m(3, 7), look[0], look[1], look[2], look[3], x0, moving > 0 ? x : x0, f - std::floor(f), was, moving, m(13, 14), alert};
+    }
     // How each path looks: its colour, width and comets, and whether it is lit.
     void dress(const Reading& g, const Reading* old) {
         double top = 1, wide = 1;
@@ -535,7 +551,10 @@ private:
         const auto log = [](double v, double m) { return float(std::log10(1 + v) / std::log10(1 + m)); };
         constexpr std::size_t per = (steps + 1) * 2;
         std::vector<float> look, lit;
-        look.reserve(g.paths.size() * per * 8);
+        const auto at = tween();
+        const bool fresh = flow_.size() != g.paths.size();
+        bool same = !fresh;
+        std::vector<Flow> next(g.paths.size());
         lit.reserve(g.paths.size() * per);
         for (std::size_t i = 0; i < g.paths.size(); ++i) {
             const auto& p = g.paths[i];
@@ -545,12 +564,36 @@ private:
                 const auto& q = old->paths[i];
                 if (pps > 0 || old->pps(q) > 0) c = mix(.5f + float(std::log10((bps + 1) / (old->bps(q) + 1))) / 2, changed);
             } else if (pps > 0) c = mix(log(pps, top), traffic);
-            const float one[8]{c[0], c[1], c[2], bps > 0 ? .8f + 5.2f * std::pow(log(bps, wide), 1.6f) : .7f, float(pps),
-                               float(std::fmod(double(i) * .618, 1.)), Reading::alert(p) ? 1.f : 0.f, pps > 0 ? 1.f : 0.f};
-            for (std::size_t k = 0; k < per; ++k) look.insert(look.end(), one, one + 8);
+            const std::array<float, 4> to{c[0], c[1], c[2], bps > 0 ? .8f + 5.2f * std::pow(log(bps, wide), 1.6f) : .7f};
+            const float x = float(std::log2(1 + pps)), moving = pps > 0 ? 1.f : 0.f, alert = Reading::alert(p) ? 1.f : 0.f;
+            if (fresh) next[i] = {to[0], to[1], to[2], to[3], to[0], to[1], to[2], to[3], x, x, float(std::fmod(double(i) * .618, 1.)), moving, moving, alert, alert};
+            else {
+                const auto& o = flow_[i];
+                next[i] = flow_to(o, at, to, x, moving, alert);
+                same = same && std::equal(to.begin(), to.end(), o.begin() + 4) && (moving == 0 || o[9] == x) && o[12] == moving && o[14] == alert;
+            }
             lit.insert(lit.end(), per, in_focus(int(i)) ? 1.f : .06f);
         }
-        scene_->carried(look);
+        // A table's dot eases the same way: its cost's shade and its size, before and after.
+        double own = 1e-9;
+        for (const auto& t : g.tables) if (t.kids.empty()) own = std::max(own, t.seconds);
+        std::vector<std::array<float, 4>> dots(g.tables.size());
+        for (std::size_t i = 0; i < dots.size(); ++i) {
+            const auto& t = g.tables[i];
+            const std::array<float, 2> to{cost_shade(g.per_tick(t)), std::sqrt(float((t.kids.empty() ? t.seconds : 0) / own))};
+            const auto from = [&](std::size_t k) { return fresh ? to[k] : dots_[i][k] + (dots_[i][k + 2] - dots_[i][k]) * at[0]; };
+            dots[i] = {from(0), from(1), to[0], to[1]};
+            same = same && dots_[i][2] == to[0] && dots_[i][3] == to[1];
+        }
+        // Looking at another path changes only what is lit, and leaves a change that is under way alone.
+        if (!same) {
+            look.reserve(next.size() * per * flow_size);
+            for (const auto& one : next) for (std::size_t k = 0; k < per; ++k) look.insert(look.end(), one.begin(), one.end());
+            scene_->carried(look);
+            flow_ = std::move(next);
+            dots_ = std::move(dots);
+            changed_ = Clock::now();
+        }
         scene_->lit(lit);
     }
     void picture() {
@@ -559,8 +602,7 @@ private:
             else if (!scene_->current()) throw std::runtime_error("The graph view lost its context");
             const int w = std::clamp(width_, 640, 2560), h = std::clamp(height_, 400, 1440);
             compose(w, h);
-            const float time = std::chrono::duration<float>(Clock::now() - began_).count();
-            const auto made = scene_->draw(w, h, turn_, cx_, cy_, radius_, zoom_, time);
+            const auto made = scene_->draw(w, h, turn_, cx_, cy_, radius_, zoom_, tween());
             if (made && !put(out_picture, made)) nodus_tensor_destroy(made);
             scene_->leave();
         } catch (const std::exception& e) {
@@ -590,6 +632,7 @@ private:
             shaped_ = *g;
             s.shape(*shape_);
             table_ = path_ = -1; hold_ = false; stale_ = true;
+            flow_.clear(); dots_.clear();
             draft_.clear();
         }
         const auto* old = peer();
@@ -606,8 +649,7 @@ private:
         std::set<int> near_to;
         if (focused) for (std::size_t i = 0; i < g->paths.size(); ++i) if (in_focus(int(i))) { near_to.insert(g->paths[i].a); near_to.insert(g->paths[i].b); }
         if (table_ >= 0) near_to.insert(table_);
-        double own = 1e-9;
-        for (const auto& t : g->tables) if (t.kids.empty()) own = std::max(own, t.seconds);
+        const float share = tween()[0];
         const float room = std::sqrt(4 * 3.1415927f * std::sin(band) / float(g->tables.size())) * radius_;
         std::vector<std::array<float, 3>> used;
         const auto label = [&](const std::string& text, float x, float y, Color ink) {
@@ -622,9 +664,9 @@ private:
         std::vector<std::pair<V, int>> dots;
         for (std::size_t t = 0; t < g->tables.size(); ++t) dots.emplace_back(seen(shape_->nodes[std::size_t(shape_->leaf[t])].p), int(t));
         for (const auto& [q, t] : dots) {
-            const auto& of = g->tables[std::size_t(t)];
-            s.disc(q[0], q[1], std::min(2.4f, .7f + room * .03f) + 5 * std::sqrt(float((of.kids.empty() ? of.seconds : 0) / own)),
-                   cost_ink(g->per_tick(of), focused && !near_to.count(t) ? .14f : std::clamp(.62f + .5f * q[2], .22f, 1.f)));
+            const auto& v = dots_[std::size_t(t)];
+            s.disc(q[0], q[1], std::min(2.4f, .7f + room * .03f) + 5 * (v[1] + (v[3] - v[1]) * share),
+                   cost_ink(v[0] + (v[2] - v[0]) * share, focused && !near_to.count(t) ? .14f : std::clamp(.62f + .5f * q[2], .22f, 1.f)));
         }
         if (!focused) {
             std::vector<const Node*> heads;
@@ -650,9 +692,10 @@ private:
         }
     }
     // A table's time a game tick as a colour, by the page's own steps: 10 ms is the brightest.
-    static Color cost_ink(double ms, float alpha) {
+    static float cost_shade(double ms) { return float(std::log10(1 + 100 * ms) / 3); }
+    static Color cost_ink(float shade, float alpha) {
         static constexpr float at[4]{0, .35f, .7f, 1}, ink[4][3]{{96, 92, 96}, {176, 92, 52}, {255, 140, 40}, {255, 236, 190}};
-        const float x = std::clamp(float(std::log10(1 + 100 * ms) / 3), 0.f, 1.f);
+        const float x = std::clamp(shade, 0.f, 1.f);
         int k = 1;
         while (k < 3 && x > at[k]) ++k;
         const float f = (x - at[k - 1]) / (at[k] - at[k - 1]);
@@ -753,7 +796,7 @@ private:
                 const auto& of = g.tables[std::size_t(t)];
                 const float y = top + float(k) * 24;
                 if (t == table_ || (mx_ >= x && my_ >= y && my_ < y + 24)) s.box(x, y, wide, 24, {.2f, .2f, .25f, 1});
-                s.box(x, y + 2, 3, 20, cost_ink(g.per_tick(of), 1));
+                s.box(x, y + 2, 3, 20, cost_ink(cost_shade(g.per_tick(of)), 1));
                 const auto numbers = time_text(g.per_tick(of)) + "   " + number(g.ticks > 0 ? double(of.runs) / g.ticks : 0, "%.1f runs");
                 s.text(x + 10, y + 2, s.fit(tail(of.name, 60) + (of.mode == 3 ? " (Free)" : ""), wide - s.width(numbers) - 34), soft);
                 s.text(x + wide - s.width(numbers) - 10, y + 2, numbers, dim);
