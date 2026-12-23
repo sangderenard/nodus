@@ -257,9 +257,35 @@ NODUS_HEADLESS_API int32_t nodus_headless_cross_cable(NodusHeadlessGraph* g, con
 // and in, and the pauses asked for and received. 1, or 0 for no such link.
 NODUS_HEADLESS_API int32_t nodus_headless_set_link_buffer(const char* link_id, uint64_t out_bytes, uint64_t in_bytes);
 NODUS_HEADLESS_API int32_t nodus_headless_link_buffer(const char* link_id, uint64_t* out6);
+// What a link does to what it carries, on any transport; -1 does as the peer does.
+//   pack    1: tensors go smaller, lossless, where that is worth it (include/nodus_link_pack.h); 0 never. It starts once the
+//           peer is known to read them: after its first tensor, or its first word over a hub.
+//   repair  n: one repair datagram for every n (1..64), so a lost one is made again on arrival; 0 none. Only a UDP link can
+//           lose any; a web socket runs on TCP, which hides loss, so there it changes nothing.
+//   seal    1: a web socket is encrypted from end to end from its next connection on (UDP always is). Both ends set it, or
+//           the side that offers the link over a hub does.
+// Saved with the canvas, with the link's buffer sizes. The second call reads them (out3).
+NODUS_HEADLESS_API int32_t nodus_headless_set_link_options(const char* link_id, int32_t pack, int32_t repair, int32_t seal);
+NODUS_HEADLESS_API int32_t nodus_headless_link_options(const char* link_id, int32_t* out3);
+// What the link has carried: tensor bytes out before packing and as sent, us spent packing; the same three for what came in;
+// datagrams sent, sent again, repaired here, and the round trip in us (0 for these four on a web socket).
+NODUS_HEADLESS_API int32_t nodus_headless_link_traffic(const char* link_id, uint64_t* out10);
 // Offers this instance's processors to the peer of that link: a law worker (include/law_worker.h, whose saved settings
 // these are) on a table of its own, cabled to the link both ways. The peer can run only the laws the settings name.
 NODUS_HEADLESS_API int32_t nodus_headless_offer_worker(NodusHeadlessGraph* g, const char* link_id, const uint8_t* settings, size_t bytes);
+// Offers this instance's processors for ROWS the peer of that link sends (row_worker.cpp): their source, which is compiled
+// here by `builder` (the nodus_row_build program) and kept in `folder`. This lets the peer run its own code here. threads 0:
+// one for each processor. Saved with the canvas, laid once however often it is asked for.
+NODUS_HEADLESS_API int32_t nodus_headless_offer_rows(NodusHeadlessGraph* g, const char* link_id, const char* folder,
+                                                     const char* builder, int32_t threads);
+// Hands table `module` over to a work shift (work_shift.cpp) with the row worker at the far end of that link. The table is
+// one Input, plugin rows that work on the stack alone, one Output; a new table runs those rows, same settings and versions,
+// and moves the costly ones out bit by bit. Its two cables are plugged into the new table and the old one is paused, kept as
+// it was. `repo`: the checkout whose Git holds the rows' versions. The new table's index, or -1 with why.
+// nodus_headless_unshift_table takes that index: the cables go back, the old table runs, the new one is left unplugged.
+NODUS_HEADLESS_API int32_t nodus_headless_shift_table(NodusHeadlessGraph* g, int32_t module, const char* link_id, const char* repo,
+                                                      char* error, int32_t error_capacity);
+NODUS_HEADLESS_API int32_t nodus_headless_unshift_table(NodusHeadlessGraph* g, int32_t shift, int32_t module);
 // Linked instances looking at each other's graphs (include/graph_peer.h), on a link whose tables are composed. Sharing is
 // this canvas's own consent: it lets the peer of that link read this graph's shape, names and readings, and change
 // nothing. Without it nothing is answered. Both are ordinary rows and cables, saved with the canvas; asking again is

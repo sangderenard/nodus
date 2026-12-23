@@ -2,6 +2,8 @@
 // A running graph takes the library it prints with canvas_hook.h ReplaceRows. Nothing here runs a graph.
 //
 //   nodus_row_build <source.cpp> [--note=<text>]     build and record; prints "row <id>", "library <file>", "version <commit>"
+//   nodus_row_build <source.cpp> --repo=<folder>     against that folder's include/ instead of this build's checkout: a row
+//                                                    that came from another instance with its own files (row_worker.cpp)
 //   nodus_row_build <source.cpp> --sources           the files the row is made from, the main one first
 //   nodus_row_build <source.cpp> --adopt=<library>   begin the history of a row built before rows were recorded: its source
 //                                                    as found, which may be newer than that library
@@ -17,12 +19,13 @@
 int main(int argc, char** argv) {
     namespace fs = std::filesystem;
     namespace versions = nodus::plugin_versions;
-    std::string source, note, adopt;
+    std::string source, note, adopt, root = NODUS_REPO_ROOT;
     bool list = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a.rfind("--note=", 0) == 0) note = a.substr(7);
         else if (a.rfind("--adopt=", 0) == 0) adopt = a.substr(8);
+        else if (a.rfind("--repo=", 0) == 0) root = a.substr(7);
         else if (a == "--sources") list = true;
         else source = a;
     }
@@ -31,7 +34,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "nodus_row_build <source.cpp> [--note=<text>] [--sources] [--adopt=<library>]\n");
         return 2;
     }
-    const fs::path main = fs::absolute(source).lexically_normal(), repo = NODUS_REPO_ROOT;
+    const fs::path main = fs::absolute(source).lexically_normal(), repo = fs::absolute(root).lexically_normal();
     if (list) {
         for (const auto& f : versions::sources_of(main, repo)) std::printf("%s\n", f.generic_string().c_str());
         return 0;

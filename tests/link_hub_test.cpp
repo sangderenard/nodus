@@ -5,6 +5,8 @@
 //   3 each side knows how the other end of the cable stands; ordinary control packets still pass the hub
 //   4 the hosting side restarts from its file: the hub and then the cable come back by themselves; so does the asking side
 //   5 the asking side's file names no key and no address for the cable
+//   7 a cable that packs and seals: every tensor whole, fewer bytes sent; the options come back with the file; a side that
+//     does not hold the seal gets nothing
 //   6 given a broker, a UDP cable: the two sides meet there with a key that came over the hub, then talk directly
 #include "nodus_work_records.h"   // first: winsock2.h before windows.h
 #include "nodus_headless_abi.h"
@@ -108,11 +110,48 @@ int main(int argc, char** argv) {
         encode_control(p, b.data());
         CHECK(carries(hosts, "hub.here.control", asks, "hub.there.control.received", b));
     }
+    // Numbers that hardly change from one tensor to the next, then noise, then a picture-like tensor.
+    CHECK(!nodus_headless_set_link_options("jobs", 2, 0, 0) && !nodus_headless_set_link_options("nowhere", 1, 0, 0));
+    CHECK(nodus_headless_set_link_options("jobs", 1, 8, 1));
+    std::vector<double> numbers(4000);
+    for (size_t i = 0; i < numbers.size(); ++i) numbers[i] = 1. + double(i) * .37;
+    std::vector<uint8_t> noise(100000);
+    random_bytes(noise.data(), noise.size());
+    uint64_t was[10] = {}, now[10] = {};
+    CHECK(nodus_headless_link_traffic("jobs", was));
+    for (int i = 0; i < 6; ++i) {
+        numbers[size_t(i) * 7] += .5;
+        const auto* p = reinterpret_cast<const uint8_t*>(numbers.data());
+        CHECK(carries(hosts, "jobs.send", asks, "work.received", std::vector<uint8_t>(p, p + numbers.size() * 8)));
+        CHECK(carries(asks, "work.send", hosts, "jobs.received", std::vector<uint8_t>(p, p + 8000)));
+    }
+    CHECK(nodus_headless_link_traffic("jobs", now));
+    std::printf("packed: %llu bytes went as %llu\n", (unsigned long long)(now[0] - was[0]), (unsigned long long)(now[1] - was[1]));
+    CHECK(now[0] - was[0] == 6 * 32000 && now[1] - was[1] < 6 * 32000 / 3);
+    CHECK(nodus_headless_link_traffic("work", now) && now[1] < now[0]);                               // the other side answers in kind
+    for (int i = 0; i < 12; ++i) CHECK(carries(hosts, "jobs.send", asks, "work.received", noise));
+    CHECK(carries(hosts, "jobs.send", asks, "work.received", std::vector<uint8_t>(3 << 20, 5)));
+    {
+        const int32_t sealed = nodus_headless_open_link_host(hosts, "sealed", "sealed", 0, 0, cable_key.c_str());
+        CHECK(sealed > 0 && nodus_headless_set_link_options("sealed", 0, 0, 1));
+        const auto own_key = work / "keyless.key";   // the same key in a file of its own: the asking side never names the cable's
+        std::filesystem::copy_file(cable_key, own_key);
+        CHECK(nodus_headless_open_link_dial(asks, "keyless", "ws", "127.0.0.1", uint16_t(sealed), "sealed", own_key.string().c_str()));
+        uint64_t h = handle_of(tensor1(NODUS_DTYPE_U8, noise)), got = 0;
+        NodusHeadlessPublishResult pushed{};
+        size_t n = 0;
+        nodus_headless_push_token_ex(asks, "keyless.send", &h, sizeof(h), &pushed);
+        CHECK(!until([&] { return nodus_headless_pull_token(hosts, "sealed.received", &got, sizeof(got), &n) && got; }, 3));
+        CHECK(nodus_headless_set_link_options("keyless", 0, 0, 1));
+        CHECK(carries(asks, "keyless.send", hosts, "sealed.received", noise));
+        CHECK(carries(hosts, "sealed.send", asks, "keyless.received", noise));
+    }
     const auto hosts_file = work / "hosts.canvas", asks_file = work / "asks.canvas";
     CHECK(nodus_headless_save_file(hosts, hosts_file.string().c_str()) && nodus_headless_save_file(asks, asks_file.string().c_str()));
     const auto saved = text_of(asks_file);
     CHECK(saved.find("LINK_CABLE hub.there work jobs") != std::string::npos && saved.find("cable.key") == std::string::npos &&
           saved.find("127.0.0.1 " + std::to_string(cable)) == std::string::npos);
+    CHECK(text_of(hosts_file).find("LINK_OPTIONS jobs 1 8 1 ") != std::string::npos);
     CHECK(text_of(hosts_file).find("LINK_OFFER hub.here jobs ws 127.0.0.1 " + std::to_string(cable)) != std::string::npos);
     for (int side = 0; side < 2; ++side) {
         auto*& g = side ? asks : hosts;
@@ -121,6 +160,7 @@ int main(int argc, char** argv) {
         if (!side) {   // it listened on ports the system picked: the same ones, so its offers stay true
             CHECK(nodus_headless_open_link_host(g, "hub.here", "hub", uint16_t(hub), 0, hub_key.c_str()) == hub);
             CHECK(nodus_headless_open_link_host(g, "jobs", "jobs", uint16_t(cable), 0, cable_key.c_str()) == cable);
+            CHECK(nodus_headless_open_link_host(g, "sealed", "sealed", 0, 0, cable_key.c_str()) > 0);
             CHECK(nodus_headless_open_link_host(g, "secret", "secret", uint16_t(other), 0, cable_key.c_str()) == other);
         }
         CHECK(nodus_headless_load_file(g, (side ? asks_file : hosts_file).string().c_str()));
@@ -129,6 +169,8 @@ int main(int argc, char** argv) {
         CHECK(carries(asks, "work.send", hosts, "jobs.received", std::vector<uint8_t>(5000, uint8_t(30 + side))));
         std::printf("%s restarted from its file: back in both ways after %.1f s\n", side ? "asking side" : "hosting side",
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - again).count());
+        int32_t kept[3] = {};
+        CHECK(nodus_headless_link_options("jobs", kept) && kept[0] == 1 && kept[1] == 8 && kept[2] == 1);
     }
     if (argc == 5) {
         const uint16_t broker = uint16_t(std::atoi(argv[3]));

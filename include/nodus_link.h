@@ -143,6 +143,7 @@ using contracts::WireSocket;
 // ---- wire constants -------------------------------------------------------------------------------------------------
 constexpr size_t kControlPacketBytes = 256, kControlHeaderBytes = 16, kControlPayloadBytes = 240;
 constexpr size_t kTicketBytes = 128;
+constexpr size_t kSealBytes = 16;                              // what a sealed stream adds to a message (nodus_link_seal.h)
 constexpr size_t kBulkHeaderBytes = 40, kBulkChunkBytes = size_t(1) << 20, kBulkDescriptorBytes = 4096;
 constexpr size_t kBulkMaxStreams = 16;                         // concurrent streams per direction
 constexpr size_t kControlQueuePackets = 1024;                  // each direction
@@ -280,6 +281,11 @@ public:
     // True when one complete binary message is in `out`.
     virtual bool next(std::vector<uint8_t>& out, size_t budget) = 0;
     virtual void close(uint16_t code) = 0;
+    // For a stream that carries its own datagrams (UDP): one repair datagram for every n sent, 0 none, -1 as the peer does.
+    virtual void repair(int) {}
+    // Datagrams sent, sent again, repaired here without asking, and the round trip in microseconds. Zeros where the
+    // system's TCP does all that unseen.
+    virtual std::array<uint64_t, 4> traffic() const { return {}; }
 };
 
 // ---- one WebSocket over one nonblocking socket ----------------------------------------------------------------------
@@ -450,6 +456,14 @@ public:
     const LinkStats& stats() const { return stats_; }
     bool closed() const { return control_->closed() || bulk_->closed(); }
     void close(uint16_t code = 1000) { control_->close(code); bulk_->close(code); }
+
+    void repair(int n) { control_->repair(n); bulk_->repair(n); }
+    std::array<uint64_t, 4> traffic() const { return bulk_->traffic(); }
+    // Replaces both streams by what `wrap` makes of them; before anything is sent or read.
+    template <class F> void wrap(F&& wrap) {
+        control_ = wrap(std::move(control_), Channel::Control);
+        bulk_ = wrap(std::move(bulk_), Channel::Bulk);
+    }
 
     // control.out / control.in
     bool send_control(const ControlPacket& p) {
@@ -696,8 +710,8 @@ private:
             if (n < 0 && !WireSocket::would_block()) { WireSocket::close_socket(p.s); ++counters_.refused_handshake; return true; }
             if (n > 0) p.sent += size_t(n);
             if (p.sent < p.response.size()) return false;
-            size_t max_message = p.channel == Channel::Control ? kControlPacketBytes : kBulkHeaderBytes + kBulkChunkBytes;
-            size_t out_limit = p.channel == Channel::Control ? kControlQueuePackets * (kControlPacketBytes + 4) : kBulkWindowBytes + kBulkHeaderBytes + 16;
+            size_t max_message = p.channel == Channel::Control ? kControlPacketBytes + kSealBytes : kBulkHeaderBytes + kBulkChunkBytes + kSealBytes;
+            size_t out_limit = p.channel == Channel::Control ? kControlQueuePackets * (kControlPacketBytes + kSealBytes + 4) : kBulkWindowBytes + kBulkHeaderBytes + 16 + 16 * kSealBytes;
             SOCKET s = p.s; p.s = INVALID_SOCKET;
             p.ws = std::make_unique<WsStream>(s, false, max_message, out_limit, std::vector<uint8_t>(p.head.begin(), p.head.end()));
             p.stage = Stage::Ticket;
@@ -828,8 +842,8 @@ private:
         if (!detail::parse_http(h.head, first, hd) || first.rfind("HTTP/1.1 101", 0) != 0 || hd["sec-websocket-accept"] != websocket_accept(h.key)) {
             reason_ = "upgrade refused"; return false;
         }
-        size_t max_message = h.channel == Channel::Control ? kControlPacketBytes : kBulkHeaderBytes + kBulkChunkBytes;
-        size_t out_limit = h.channel == Channel::Control ? kControlQueuePackets * (kControlPacketBytes + 8) : kBulkWindowBytes + kBulkHeaderBytes + 16;
+        size_t max_message = h.channel == Channel::Control ? kControlPacketBytes + kSealBytes : kBulkHeaderBytes + kBulkChunkBytes + kSealBytes;
+        size_t out_limit = h.channel == Channel::Control ? kControlQueuePackets * (kControlPacketBytes + kSealBytes + 8) : kBulkWindowBytes + kBulkHeaderBytes + 16 + 16 * kSealBytes;
         SOCKET s = h.s; h.s = INVALID_SOCKET;
         h.ws = std::make_unique<WsStream>(s, true, max_message, out_limit, std::move(leftover));
         if (!h.ws->queue(h.ticket.data(), h.ticket.size())) { reason_ = "ticket refused by own queue"; return false; }

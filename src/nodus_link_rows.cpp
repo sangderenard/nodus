@@ -73,6 +73,21 @@
 #define NODUS_PLUGIN_DESTROY_NAME nodus_law_worker_destroy
 #define NODUS_PLUGIN_SOURCE_NAME nodus_law_worker_source
 #include "../module_library/source/tools/law_worker.cpp"
+// Rows that travel (row_program.h): the worker that builds and runs them, and the row that hands them over.
+#undef NODUS_PLUGIN_FACTORY_NAME
+#undef NODUS_PLUGIN_DESTROY_NAME
+#undef NODUS_PLUGIN_SOURCE_NAME
+#define NODUS_PLUGIN_FACTORY_NAME nodus_row_worker_create
+#define NODUS_PLUGIN_DESTROY_NAME nodus_row_worker_destroy
+#define NODUS_PLUGIN_SOURCE_NAME nodus_row_worker_source
+#include "../module_library/source/tools/row_worker.cpp"
+#undef NODUS_PLUGIN_FACTORY_NAME
+#undef NODUS_PLUGIN_DESTROY_NAME
+#undef NODUS_PLUGIN_SOURCE_NAME
+#define NODUS_PLUGIN_FACTORY_NAME nodus_work_shift_create
+#define NODUS_PLUGIN_DESTROY_NAME nodus_work_shift_destroy
+#define NODUS_PLUGIN_SOURCE_NAME nodus_work_shift_source
+#include "../module_library/source/tools/work_shift.cpp"
 // The hub's two rows (module_library/source/tools/link_hub.cpp, registered per link as <id>.hub, and link_hub_sort.cpp), likewise.
 #undef NODUS_PLUGIN_FACTORY_NAME
 #undef NODUS_PLUGIN_DESTROY_NAME
@@ -187,6 +202,10 @@ bool register_rows(ToolRegistry& registry, const std::string& id, std::shared_pt
                   []() -> ITool* { return new LinkHubSortTool("nodus.link.hub.sort"); }, [](ITool* t) { nodus_link_hub_sort_destroy(t); });
         graph_row("nodus.law.worker", "Law worker", nodus_law_worker_source(),
                   []() -> ITool* { return new LawWorkerTool(); }, [](ITool* t) { nodus_law_worker_destroy(t); });
+        graph_row("nodus.row.worker", "Row worker", nodus_row_worker_source(),
+                  []() -> ITool* { return nodus_row_worker_create(); }, [](ITool* t) { nodus_row_worker_destroy(t); });
+        graph_row("nodus.work.shift", "Work shift", nodus_work_shift_source(),
+                  []() -> ITool* { return nodus_work_shift_create(); }, [](ITool* t) { nodus_work_shift_destroy(t); });
     }
     std::lock_guard<std::mutex> g(endpoints_mutex());
     endpoints()[id] = std::move(ep);
@@ -258,6 +277,20 @@ bool set_link_buffer(const std::string& id, uint64_t out, uint64_t in) {
     if (!ep) return false;
     std::lock_guard<std::mutex> g(ep->mutex());
     ep->set_buffer(out, in);
+    return true;
+}
+
+bool set_link_options(const std::string& id, const LinkOptions& options) {
+    auto ep = find_endpoint(id);
+    if (!ep || options.pack < -1 || options.pack > 1 || options.repair < -1 || options.repair > kUdpMostRepair || options.seal < 0 || options.seal > 1) return false;
+    std::lock_guard<std::mutex> g(ep->mutex());
+    return ep->set_options(options);
+}
+bool link_options(const std::string& id, LinkOptions* out) {
+    auto ep = find_endpoint(id);
+    if (!ep || !out) return false;
+    std::lock_guard<std::mutex> g(ep->mutex());
+    *out = ep->options();
     return true;
 }
 

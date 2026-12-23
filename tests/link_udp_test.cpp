@@ -45,7 +45,7 @@ static std::vector<uint8_t> message(size_t n, int which) {
     return m;
 }
 
-static void over(const char* name, const Path& path, double least_part) {
+static void over(const char* name, const Path& path, double least_part, int repair = 0) {
     const uint32_t here = 0x0100007F;   // 127.0.0.1 in network order
     UdpSocket broker, relay[2];
     Key keys[2]; LinkId ids[2], pair;
@@ -62,6 +62,7 @@ static void over(const char* name, const Path& path, double least_part) {
         t.role = k ? Role::Dialer : Role::Host; t.link_id = ids[k]; t.key = keys[k];
         side[k] = std::make_unique<UdpCore>(t, 1 << 20, 64 << 20);
     }
+    side[0]->repair(repair);
     uint16_t ports[2] = {};
     Way way[2];
     const auto pump = [&] {
@@ -113,6 +114,10 @@ static void over(const char* name, const Path& path, double least_part) {
     const double took = since(), full = count * each / 1200. / path.packets_a_ms / 1000;
     std::printf("%s: %d of %d back in %.2f s, %.0f%% of what the path can carry; %zu packets lost of %zu; slowest control message %.0f ms\n",
                 name, got, count, took, 100 * full / took, way[0].dropped, way[0].dropped + way[0].carried, slowest);
+    const auto sent = side[0]->traffic(), taken = side[1]->traffic();
+    std::printf("    %llu datagrams, %llu sent again, %llu made from repairs, round trip %.0f ms\n", (unsigned long long)sent[0],
+                (unsigned long long)sent[1], (unsigned long long)taken[2], double(sent[3]) / 1000);
+    CHECK((taken[2] > 0) == (repair > 0 && way[0].dropped > 10));
     CHECK(got == count && back == 20 && told > 3);
     CHECK(full / took >= least_part);
 }
@@ -121,6 +126,9 @@ int main() {
     over("clean, 30 ms each way", {4, 30, 0, 200}, 0.5);
     over("short queue", {4, 30, 0, 40}, 0.4);
     over("one in 200 lost", {4, 30, 0.005, 200}, 0.25);
+    over("one in 200 lost, repairs", {4, 30, 0.005, 200}, 0.25, 8);
+    over("one in 30 lost", {4, 30, 0.033, 200}, 0.02);
+    over("one in 30 lost, repairs", {4, 30, 0.033, 200}, 0.02, 8);
     over("near", {40, 0.5, 0, 400}, 0.2);
     std::printf("link_udp_test: %d failures\n", failures);
     return failures ? 1 : 0;

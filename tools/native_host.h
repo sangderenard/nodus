@@ -23,8 +23,11 @@
 //   --hub-offer HUB:ID:TRANSPORT:HOST:PORT   the peer of link HUB may have link ID, dialed there; TRANSPORT is ws, wss or udp
 //   --hub-cable HUB:ID:OFFERED   opens link ID here as the one the peer of link HUB offers as OFFERED: no address, no key
 //   (nodus_headless_hub_offer, nodus_headless_hub_cable; both are saved with the canvas)
+//   --link-options ID:PACK:REPAIR:SEAL   what link ID does to what it carries (nodus_headless_set_link_options)
 //   --offer-worker ID:FILE.json   offers this machine's processors on link ID for the laws FILE lists: one program, or a
 //   list of them, each {id, library, entry, inputs, outputs[, concurrent]} with the library beside the file
+//   --offer-rows ID:FOLDER   lets the peer of link ID send rows as source, compiled here into FOLDER by the nodus_row_build
+//   beside this program, and run them (nodus_headless_offer_rows)
 //   --new-canvas   starts from an empty canvas when the --canvas file does not exist yet
 //   --share-graph ID   lets the peer of link ID look at this graph   --view-graph ID:PERIOD_MS:NAME   shows that peer's
 //   graph in this one's report under NAME (include/graph_peer.h); both are saved with the canvas
@@ -98,8 +101,12 @@ struct Options {
     std::vector<LinkDial> keep_links;
     struct HubOffer { std::string hub, id, transport, host; uint16_t port = 0; };
     struct HubCable { std::string hub, id, offered; };
+    struct LinkOptions { std::string id; int v[3]; };
+    std::vector<LinkOptions> link_options;
     std::vector<HubOffer> hub_offers;
     std::vector<HubCable> hub_cables;
+    std::vector<std::pair<std::string, std::string>> offer_rows;      // link id, the folder rows are built in
+    std::string beside;                                               // the folder this program stands in
     std::vector<std::pair<std::string, std::string>> offer_workers;   // link id, the file naming the laws
     std::vector<std::string> share_graphs;
     struct ViewGraph { std::string id, name; int period_ms; };
@@ -193,10 +200,11 @@ inline std::string json_string(const std::string& s) {
 // with run_canvas's message; the caller prints it and exits 2.
 inline bool parse(int argc, char** argv, Options& o) {
     static const std::set<std::string> kValued = {"--canvas", "--rate", "--ticks", "--acquire", "--compile-host", "--cron",
-        "--link-host", "--open-link", "--open-routed-link", "--keep-link", "--hub-offer", "--hub-cable", "--offer-worker", "--share-graph", "--view-graph", "--compile-python", "--turing-root", "--module-library-root", "--console-port", "--console-token-file",
+        "--link-host", "--open-link", "--open-routed-link", "--keep-link", "--hub-offer", "--hub-cable", "--link-options", "--offer-worker", "--offer-rows", "--share-graph", "--view-graph", "--compile-python", "--turing-root", "--module-library-root", "--console-port", "--console-token-file",
         "--nodus-root", "--link-route-map", "--prebuilt-tools"};
     static const std::set<std::string> kFlags = {"--compile-adopt", "--offscreen","--save-state-on-exit", "--new-canvas"};
     bool any = false;
+    if (argc > 0 && argv[0]) o.beside = std::filesystem::absolute(argv[0]).parent_path().string();
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i] ? argv[i] : "", value;
         const size_t eq = arg.find('=');
@@ -240,10 +248,23 @@ inline bool parse(int argc, char** argv, Options& o) {
             if (p.size() != 3) throw std::invalid_argument("--hub-cable expects HUB:ID:OFFERED, got '" + value + "'");
             o.hub_cables.push_back({p[0], p[1], p[2]});
         }
+        else if (name == "--link-options") {
+            const auto p = detail::split_first(value, 3);
+            Options::LinkOptions l;
+            if (p.size() != 4) throw std::invalid_argument("--link-options expects ID:PACK:REPAIR:SEAL, got '" + value + "'");
+            l.id = p[0];
+            for (int i = 0; i < 3; ++i) l.v[i] = std::stoi(p[size_t(i) + 1]);
+            o.link_options.push_back(l);
+        }
         else if (name == "--offer-worker") {
             const auto p = detail::split_first(value, 1);
             if (p.size() != 2 || p[0].empty() || p[1].empty()) throw std::invalid_argument("--offer-worker expects ID:FILE, got '" + value + "'");
             o.offer_workers.push_back({p[0], p[1]});
+        }
+        else if (name == "--offer-rows") {
+            const auto p = detail::split_first(value, 1);
+            if (p.size() != 2 || p[0].empty() || p[1].empty()) throw std::invalid_argument("--offer-rows expects ID:FOLDER, got '" + value + "'");
+            o.offer_rows.push_back({p[0], p[1]});
         }
         else if (name == "--share-graph") o.share_graphs.push_back(value);
         else if (name == "--view-graph") {
@@ -377,6 +398,8 @@ public:
             for (const auto& h : o_.hub_cables)
                 if (!nodus_headless_hub_cable(g_, h.hub.c_str(), h.id.c_str(), h.offered.c_str()))
                     throw std::runtime_error("link " + h.id + " could not be opened over hub " + h.hub);
+            for (const auto& l : o_.link_options)
+                if (!nodus_headless_set_link_options(l.id.c_str(), l.v[0], l.v[1], l.v[2])) throw std::runtime_error("link " + l.id + " cannot take these options");
             for (const auto& [link, file] : o_.offer_workers) {
                 std::ifstream in(file, std::ios::binary);
                 const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -385,6 +408,15 @@ public:
                 if (laws.t != nodus::console::Json::T::Arr) { auto list = nodus::console::Json::array(); list.a.push_back(laws); laws = list; }
                 nodus::console::offer_worker(g_, link, nodus::console::Json::object().set("programs", laws),
                                              std::filesystem::absolute(file).parent_path().string());
+            }
+            for (const auto& [link, folder] : o_.offer_rows) {
+#if defined(_WIN32)
+                const auto builder = std::filesystem::path(o_.beside) / "nodus_row_build.exe";
+#else
+                const auto builder = std::filesystem::path(o_.beside) / "nodus_row_build";
+#endif
+                if (!nodus_headless_offer_rows(g_, link.c_str(), folder.c_str(), builder.string().c_str(), 0))
+                    throw std::runtime_error("rows could not be offered on link " + link + " (is " + builder.string() + " there?)");
             }
             for (const auto& id : o_.share_graphs)
                 if (!nodus_headless_share_graph(g_, id.c_str())) throw std::runtime_error("the graph could not be shared on link " + id);

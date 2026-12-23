@@ -9,6 +9,7 @@
 // that one connection and soon expires. The cable's own key never leaves the instance that holds it. A cable that closes
 // is asked for again. Both sides also tell each other how each such cable stands: held bytes, pauses, tensors.
 #include "nodus_link_rows.h"
+#include "common/tensors/abstraction/tensor_abi.h"
 
 #include <algorithm>
 #include <array>
@@ -74,7 +75,7 @@ private:
     // One packet: op u8 | name length u8 | name | the op's bytes. Names are 1..60 bytes.
     //   Want, Refuse: nothing.
     //   Meet: kind u8 (0 ws, 1 wss, 2 udp) | port u16 | expires u64 | link id [16] | host length u8 | host | prefix length u8 | prefix
-    //   Pass: which u8 (0 control ticket, 1 bulk ticket, 2 rendezvous key) | its bytes. A Meet's follow it, in this order.
+    //   Pass: which u8 (0 control ticket, 1 bulk ticket, 2 rendezvous key, 3 seal key) | its bytes. A Meet's follow it, in this order.
     //   State: EndpointState u8 | the eight counts of LinkPeerState, u64 each
     enum class Op : uint8_t { Want = 1, Refuse = 2, Meet = 3, Pass = 4, State = 5 };
     static constexpr size_t kMostWaiting = 256;
@@ -145,7 +146,11 @@ private:
         if (op != Op::Pass || to == meeting_.end() || body.empty()) return;
         const bool udp = to->second.kind == 2;
         if (body[0] == 2 && udp && body.size() == 33) std::memcpy(to->second.key.data(), body.data() + 1, 32);
-        else if (body[0] < 2 && !udp && body.size() == 1 + kTicketBytes) {
+        else if (body[0] == 3 && !udp && body.size() == 33) {
+            std::memcpy(to->second.key.data(), body.data() + 1, 32);
+            to->second.sealed = true;
+            return;   // the tickets are still to come
+        } else if (body[0] < 2 && !udp && body.size() == 1 + kTicketBytes) {
             std::memcpy((body[0] ? to->second.bulk : to->second.control).data(), body.data() + 1, kTicketBytes);
             if (!body[0]) return;   // the bulk ticket is still to come
         } else return;
@@ -166,6 +171,7 @@ private:
             say(Op::Pass, name, v);
         };
         if (to.kind == 2) return pass(2, to.key.data(), to.key.size());
+        if (to.sealed) pass(3, to.key.data(), to.key.size());
         pass(0, to.control.data(), to.control.size());
         pass(1, to.bulk.data(), to.bulk.size());
     }

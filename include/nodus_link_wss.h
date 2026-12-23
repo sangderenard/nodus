@@ -551,8 +551,8 @@ public:
         : tickets_{control_ticket, bulk_ticket} {
         std::memcpy(id_.data(), control_ticket.data() + 8, 16);    // unverified: the dialer holds no key
         account_ = get_le(control_ticket.data() + 56, 8);
-        control_ = std::make_unique<PlatformWssStream>(t, Channel::Control, kControlPacketBytes, kControlQueuePackets * kControlPacketBytes);
-        bulk_ = std::make_unique<PlatformWssStream>(t, Channel::Bulk, kBulkHeaderBytes + kBulkChunkBytes, kBulkWindowBytes + kBulkHeaderBytes + 16);
+        control_ = std::make_unique<PlatformWssStream>(t, Channel::Control, kControlPacketBytes + kSealBytes, kControlQueuePackets * (kControlPacketBytes + kSealBytes));
+        bulk_ = std::make_unique<PlatformWssStream>(t, Channel::Bulk, kBulkHeaderBytes + kBulkChunkBytes + kSealBytes, kBulkWindowBytes + kBulkHeaderBytes + 16 + 16 * kSealBytes);
     }
     void poll() {
         if (failed_ || ready_ || taken_) return;

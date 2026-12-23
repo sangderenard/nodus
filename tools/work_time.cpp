@@ -1,6 +1,7 @@
 // nodus_work_time: times law orders sent to another instance over a cable, by whichever transport the cable's link uses.
 //   nodus_work_time <law library> <entry> <program id> <in dtype:NxM,...> <out dtype:NxM,...> <transport> <host> <port>
 //                   <link name> <key file> [orders] [waiting at once] [ticks a second, 0 = as fast as it goes]
+//                   [pack] [repair] [seal]   the link's options (nodus_headless_set_link_options)
 // transport: host (this side listens on 127.0.0.1:port), ws, wss, udp-host, udp-dialer (nodus_headless_open_link_dial).
 // hub-udp: a hub link meets the worker's instance at the UDP broker, and the timed cable, a second UDP link, is offered over
 // it as "time" (the worker's side: --keep-link HUB:udp-dialer:..., --hub-cable HUB:ID:time, --offer-worker ID:...).
@@ -86,7 +87,7 @@ int main(int argc, char** argv) try {
 
     std::mt19937_64 random(7);
     std::uniform_real_distribution<double> spread(0.05, 1.);
-    for (auto& t : inputs) for (size_t i = 0; i < t.bytes.size(); i += 8) { const double v = spread(random); std::memcpy(t.bytes.data() + i, &v, 8); }
+    for (auto& t : inputs) for (size_t i = 0; i < t.bytes.size(); i += 8) { const double v = double(float(spread(random))); std::memcpy(t.bytes.data() + i, &v, 8); }   // as scene data has it: float32 values
     std::vector<void*> at;
     for (auto& t : inputs) at.push_back(t.bytes.data());
     for (auto& t : outputs) at.push_back(t.bytes.data());
@@ -103,6 +104,7 @@ int main(int argc, char** argv) try {
                     : transport == "host" ? nodus_headless_open_link_host(g, "time", argv[9], port, 0, argv[10]) > 0
                                           : nodus_headless_open_link_dial(g, "time", transport.c_str(), argv[7], port, argv[9], argv[10]) != 0;
     if (!open || !take_all(g)) throw std::runtime_error("the link was refused");
+    if (argc > 16 && !nodus_headless_set_link_options("time", std::atoi(argv[14]), std::atoi(argv[15]), std::atoi(argv[16]))) throw std::runtime_error("the link cannot take these options");
     int32_t state = 0;
     uint64_t counts[16] = {};
     for (began = Clock::now(); state != 1 && seconds(Clock::now() - began) < 60; std::this_thread::sleep_for(std::chrono::milliseconds(2))) {
@@ -172,6 +174,12 @@ int main(int argc, char** argv) try {
     };
     run(std::min<size_t>(orders, 30), 1, "one at a time");
     run(orders, window, "many at once");
+    uint64_t t[10] = {};
+    nodus_headless_link_traffic("time", t);
+    const auto part = [](uint64_t a, uint64_t b) { return b ? 100. * double(a) / double(b) : 100.; };
+    std::printf("out %llu bytes went as %.0f%%, packing %.2f ms an order; in %llu went as %.0f%%, %.2f ms; %llu datagrams, %llu sent again, %llu repaired, round trip %.1f ms\n",
+                (unsigned long long)t[0], part(t[1], t[0]), double(t[2]) / 1000 / double(std::max<uint64_t>(1, next - 1)), (unsigned long long)t[3], part(t[4], t[3]),
+                double(t[5]) / 1000 / double(std::max<uint64_t>(1, next - 1)), (unsigned long long)t[6], (unsigned long long)t[7], (unsigned long long)t[8], double(t[9]) / 1000);
     uint64_t buffer[6] = {};
     nodus_headless_link_buffer("time", buffer);
     std::printf("wrong answers %d; pauses asked %llu, taken %llu\n", wrong, (unsigned long long)buffer[4], (unsigned long long)buffer[5]);

@@ -1275,6 +1275,14 @@ private:
             if (!nodus_headless_view_graph(c_.g, id.c_str(), name->s.c_str(), int32_t(period.i))) throw RuntimeError("the graph on link " + id + " could not be looked at");
             return true;
         }
+        if (op == "link_options") {   // what the link does to what it carries
+            const Json pack = value_or("pack", Json::integer(-1)), repair = value_or("repair", Json::integer(-1)), seal = value_or("seal", Json::integer(0));
+            for (const auto* v : {&pack, &repair, &seal})
+                if (v->t != Json::T::Int || v->i < -1 || v->i > 64 || !subset({"op", "expected_revision", "id", "pack", "repair", "seal"}))
+                    throw ValueError("link_options takes op, expected_revision, id[, pack -1..1, repair -1..64, seal 0..1]");
+            if (!nodus_headless_set_link_options(id.c_str(), int32_t(pack.i), int32_t(repair.i), int32_t(seal.i))) throw RuntimeError("no such link, or it cannot take these options: " + id);
+            return true;
+        }
         if (op == "link_buffer") {   // the link's own buffer, bytes each way
             const Json *out = request.get("out"), *in = request.get("in");
             if (!out || !in || out->t != Json::T::Int || in->t != Json::T::Int || out->i < 0 || in->i < 0 || !subset({"op", "expected_revision", "id", "out", "in"}))
@@ -1313,6 +1321,23 @@ private:
         if (op == "worker_offer") {   // this instance's processors, for the laws named here and no others
             if (!subset({"op", "expected_revision", "id", "programs", "threads", "pending"})) throw ValueError("worker_offer takes op, expected_revision, id, programs[, threads, pending]");
             offer_worker(c_.g, id, request);
+            return true;
+        }
+        if (op == "rows_offer") {   // this instance's processors, for rows the peer sends as source: the peer's code runs here
+            const Json *folder = request.get("folder"), *builder = request.get("builder");
+            const Json threads = value_or("threads", Json::integer(0));
+            if (!folder || !builder || folder->t != Json::T::Str || builder->t != Json::T::Str || threads.t != Json::T::Int || threads.i < 0 || threads.i > 256 ||
+                !subset({"op", "expected_revision", "id", "folder", "builder", "threads"}))
+                throw ValueError("rows_offer takes op, expected_revision, id, folder, builder[, threads]");
+            if (!nodus_headless_offer_rows(c_.g, id.c_str(), folder->s.c_str(), builder->s.c_str(), int32_t(threads.i))) throw RuntimeError("rows could not be offered on link " + id);
+            return true;
+        }
+        if (op == "table_shift") {   // a table's rows handed bit by bit to the row worker at the far end of link `id`
+            const Json *module = request.get("module"), *repo = request.get("repo");
+            if (!module || !repo || module->t != Json::T::Int || module->i < 0 || module->i > INT32_MAX || repo->t != Json::T::Str || !subset({"op", "expected_revision", "id", "module", "repo"}))
+                throw ValueError("table_shift takes op, expected_revision, id, module, repo");
+            char why[400] = {};
+            if (nodus_headless_shift_table(c_.g, int32_t(module->i), id.c_str(), repo->s.c_str(), why, int32_t(sizeof(why))) < 0) throw RuntimeError(std::string("the table was not handed over: ") + why);
             return true;
         }
         if (op == "link_udp") {
@@ -1448,7 +1473,7 @@ private:
             if (r < 0) throw RuntimeError("native canvas UI key could not synchronize edges");
             handled = r != 0;
         } else if (op == "link_host" || op == "link_dial" || op == "link_udp" || op == "link_send" || op == "link_report" || op == "link_renew" ||
-                   op == "link_keep" || op == "graph_share" || op == "graph_view" || op == "link_buffer" || op == "cross_cable" || op == "worker_offer" || op == "hub_offer" || op == "hub_cable") {
+                   op == "link_keep" || op == "graph_share" || op == "graph_view" || op == "link_buffer" || op == "link_options" || op == "cross_cable" || op == "worker_offer" || op == "rows_offer" || op == "table_shift" || op == "hub_offer" || op == "hub_cable") {
             const Json* idv = request.get("id");
             static const auto valid = [](const std::string& s) {
                 if (s.empty() || s.size() > 60) return false;

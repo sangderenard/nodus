@@ -24,6 +24,8 @@
 //   ACK 5: next expected seq u64 | bitmap u64 (bit i: seq next+1+i already held).
 //   HELD 8: next expected seq u64 | up to 32 words of the same bitmap, sent beside ACK when more than 64 segments past the
 //   gap are held (a peer that does not know it goes by the ACK).
+//   REPAIR 9, when asked for: seq = the first of n segments; n u8 | xor of their lengths u16 | xor of their bytes, the short
+//   ones filled with zeros. Whoever has all but one of them makes the missing one without waiting for it to be sent again.
 // Reliability is selective-ack; every message arrives once, in order. How much is in flight follows the path: the window
 // grows while nearly everything arrives and shrinks when more is lost than a noisy path loses by chance, one window for both channels, sent evenly over a round
 // trip. A segment is sent again as soon as later ones have arrived without it, or after a time taken from the round trip.
@@ -242,7 +244,7 @@ namespace nodus::link {
 
 constexpr uint32_t kRendezvousMagic = 0x31524C4E;   // "NLR1"
 constexpr uint32_t kUdpMagic = 0x31554C4E;          // "NLU1"
-enum class UdpKind : uint8_t { Hello = 1, Intro = 2, Punch = 3, Data = 4, Ack = 5, Keepalive = 6, Close = 7, Held = 8 };
+enum class UdpKind : uint8_t { Hello = 1, Intro = 2, Punch = 3, Data = 4, Ack = 5, Keepalive = 6, Close = 7, Held = 8, Repair = 9 };
 constexpr size_t kUdpHeaderBytes = 16, kUdpTagBytes = 16, kUdpDataHead = 8;
 constexpr size_t kUdpSegmentBytes = 1200;           // message bytes per DATA datagram: 1240 on the wire, under a 1472 MTU
 constexpr size_t kUdpWindow = 2048;                 // most segments in flight per channel
@@ -251,6 +253,8 @@ constexpr int kUdpReordered = 3;                    // segments sent later that 
 constexpr double kUdpNoise = 0.02;                  // this part lost within a round trip is noise, not a full path
 constexpr double kUdpGrowth = 0.06;                 // how much of itself the window gains in a round trip, once past the fast start
 constexpr size_t kUdpHeldWords = 32;
+constexpr size_t kUdpRepairHead = 3, kUdpRecent = 256;
+constexpr int kUdpMostRepair = 64, kUdpUsualRepair = 8;   // segments one repair covers
 constexpr int kUdpResendMs = 250, kUdpHelloMs = 500, kUdpPunchMs = 100, kUdpKeepaliveMs = 5000, kUdpDeadMs = 30000;
 
 struct UdpTarget {
@@ -347,6 +351,8 @@ public:
         if (ch.complete.empty()) return false;
         out = std::move(ch.complete.front()); ch.complete.pop_front(); return true;
     }
+    void repair(int n) { every_ = std::clamp(n, -1, kUdpMostRepair); }
+    std::array<uint64_t, 4> traffic() const { return {datagrams_, again_, repaired_, uint64_t(trip_ * 1000)}; }
     void close(uint16_t code) {
         if (closed()) return;
         if (state_ == State::Open) { uint8_t b[2]; put_le(b, code, 2); send_small(UdpKind::Close, 0, b, 2); }
@@ -365,6 +371,11 @@ private:
         uint64_t expected = 0; bool ack_due = false;
         std::vector<uint8_t> assembling; size_t assembled = 0;
         std::deque<std::vector<uint8_t>> complete;
+        // Repairs: what the segments sent since the last one add up to, and the last segments that arrived, to mend with.
+        uint64_t sum_first = 0; int summed = 0; uint16_t sum_length = 0; std::vector<uint8_t> sum;
+        std::map<uint64_t, std::vector<uint8_t>> recent;
+        struct Mend { int count = 0; uint16_t length = 0; std::vector<uint8_t> bytes; };
+        std::map<uint64_t, Mend> mends;                // repairs that still miss more than one segment
     };
 
     bool late(Clock::time_point now) const { return now - start_ > std::chrono::milliseconds(t_.timeout_ms); }
@@ -399,12 +410,12 @@ private:
         out[0] = role; out[1] = uint8_t(kind); out[2] = channel; out[3] = 0; put_le(out + 4, seq, 8);
     }
     void send_sealed(UdpKind kind, uint8_t channel, uint64_t seq, const uint8_t* p, size_t n) {
-        uint8_t d[kUdpHeaderBytes + kUdpDataHead + kUdpSegmentBytes + kUdpTagBytes];
+        uint8_t d[kUdpHeaderBytes + kUdpRepairHead + kUdpDataHead + kUdpSegmentBytes + kUdpTagBytes];
         put_le(d, kUdpMagic, 4); d[4] = uint8_t(kind); d[5] = channel; put_le(d + 6, 0, 2); put_le(d + 8, seq, 8);
         uint8_t iv[12]; nonce(iv, uint8_t(t_.role), kind, channel, seq);
         if (!session_->seal(iv, d, kUdpHeaderBytes, p, n, d + kUdpHeaderBytes)) return;
         sock_.send(peer_ip_, peer_port_, d, kUdpHeaderBytes + n + kUdpTagBytes);
-        sent_ = Clock::now();
+        sent_ = Clock::now(); ++datagrams_;
     }
     void send_small(UdpKind kind, uint8_t channel, const uint8_t* p, size_t n) { send_sealed(kind, channel, small_seq_[uint8_t(kind) & 7]++, p, n); }
 
@@ -426,6 +437,7 @@ private:
             peer_ip_ = ip; peer_port_ = port; heard_ = now;           // the address that authenticates is the peer's
             if (state_ == State::Punching) { state_ = State::Open; was_open_ = true; send_small(UdpKind::Punch, 0, pair_.data(), pair_.size()); }
             if (kind == UdpKind::Data && (channel == 1 || channel == 2)) take_data(ch_[channel - 1], seq, plain, m);
+            else if (kind == UdpKind::Repair && (channel == 1 || channel == 2) && m > kUdpRepairHead + kUdpDataHead) take_repair(ch_[channel - 1], seq, plain, m);
             else if (kind == UdpKind::Ack && (channel == 1 || channel == 2) && m == 16) take_ack(ch_[channel - 1], plain, 1, now);
             else if (kind == UdpKind::Held && (channel == 1 || channel == 2) && m > 8 && m % 8 == 0 && m <= 8 + 8 * kUdpHeldWords)
                 take_ack(ch_[channel - 1], plain, m / 8 - 1, now);
@@ -435,7 +447,54 @@ private:
     void take_data(Chan& ch, uint64_t seq, const uint8_t* p, size_t n) {
         ch.ack_due = true;
         if (seq < ch.expected || seq >= ch.expected + 2 * kUdpWindow || n < kUdpDataHead) return;
-        ch.held.emplace(seq, std::vector<uint8_t>(p, p + n));
+        if (!ch.held.emplace(seq, std::vector<uint8_t>(p, p + n)).second) return;
+        if (mending_) {
+            ch.recent.emplace(seq, std::vector<uint8_t>(p, p + n));
+            while (ch.recent.size() > kUdpRecent) ch.recent.erase(ch.recent.begin());
+        }
+        deliver(ch);
+        if (!ch.mends.empty()) mend(ch);
+    }
+    void take_repair(Chan& ch, uint64_t first, const uint8_t* p, size_t n) {
+        if (!mending_) { mending_ = true; return; }            // from here on, what arrives is kept for a while
+        typename Chan::Mend m;
+        m.count = p[0]; m.length = uint16_t(get_le(p + 1, 2)); m.bytes.assign(p + kUdpRepairHead, p + n);
+        if (m.count < 1 || m.count > kUdpMostRepair || first + uint64_t(m.count) <= ch.expected || first > ch.expected + 2 * kUdpWindow) return;
+        ch.mends.emplace(first, std::move(m));
+        while (ch.mends.size() > 64) ch.mends.erase(ch.mends.begin());
+        mend(ch);
+    }
+    void mend(Chan& ch) {
+        for (auto it = ch.mends.begin(); it != ch.mends.end();) {
+            auto& m = it->second;
+            const uint64_t first = it->first, end = first + uint64_t(m.count);
+            if (end <= ch.expected) { it = ch.mends.erase(it); continue; }
+            uint64_t gone = 0; int missing = 0;
+            for (uint64_t s = first; s < end && missing < 2; ++s) if (!ch.recent.count(s)) { gone = s; ++missing; }
+            if (missing > 1) { ++it; continue; }
+            if (missing == 1 && gone >= ch.expected && !ch.held.count(gone)) {
+                for (uint64_t s = first; s < end; ++s) {
+                    if (s == gone) continue;
+                    const auto& b = ch.recent[s];
+                    m.length = uint16_t(m.length ^ b.size());
+                    if (b.size() > m.bytes.size()) m.bytes.resize(b.size());
+                    for (size_t i = 0; i < b.size(); ++i) m.bytes[i] ^= b[i];
+                }
+                if (m.length >= kUdpDataHead && m.length <= m.bytes.size()) {
+                    m.bytes.resize(m.length);
+                    ch.recent.emplace(gone, m.bytes);
+                    ch.held.emplace(gone, std::move(m.bytes));
+                    ch.ack_due = true; ++repaired_;
+                    ch.mends.erase(it);
+                    deliver(ch);
+                    it = ch.mends.begin();                    // the one made may complete another
+                    continue;
+                }
+            }
+            it = ch.mends.erase(it);
+        }
+    }
+    void deliver(Chan& ch) {
         for (auto it = ch.held.find(ch.expected); it != ch.held.end(); it = ch.held.find(ch.expected)) {
             const std::vector<uint8_t>& s = it->second;
             const size_t total = size_t(get_le(s.data(), 4)), off = size_t(get_le(s.data() + 4, 4)), len = s.size() - kUdpDataHead;
@@ -453,19 +512,22 @@ private:
     std::map<uint64_t, Segment>::iterator arrived(Chan& ch, std::map<uint64_t, Segment>::iterator it, Clock::time_point now) {
         const Segment& s = it->second;
         ch.queued_bytes -= std::min(ch.queued_bytes, s.bytes.size() - kUdpDataHead);
+        // A segment sent twice does not say which copy was answered, and one answered long after its followers was made
+        // from a repair: neither says how long the path takes.
+        const bool tells = !s.again && s.turn + kUdpReordered > ch.newest;
         ch.newest = std::max(ch.newest, s.turn);
-        if (!s.again) {   // a segment sent twice does not say which copy was answered
+        if (tells) {
             const double ms = std::chrono::duration<double, std::milli>(now - s.sent).count();
             if (trip_ <= 0) { trip_ = ms; wander_ = ms / 2; }
             else { wander_ += (std::abs(trip_ - ms) - wander_) / 4; trip_ += (ms - trip_) / 8; }
         }
-        if (!s.again) {
+        if (tells) {
             const double ms = std::chrono::duration<double, std::milli>(now - s.sent).count();
             least_ = least_ > 0 ? std::min(least_, ms) : ms;
             if (window_ < threshold_ && trip_ > least_ * 1.25 + 4) threshold_ = window_;   // a queue is forming: the path is full
         }
         timeouts_ = 0; answered_ = now;
-        if (filled_) window_ = std::min(double(kUdpWindow), window_ + (window_ < threshold_ ? 1. : std::max(kUdpGrowth, 1. / window_)));
+        if (filled_ && trip_ < least_ * 2 + 10) window_ = std::min(double(kUdpWindow), window_ + (window_ < threshold_ ? 1. : std::max(kUdpGrowth, 1. / window_)));
         if (s.turn > round_) { round_ = turn_; gone_ = 0; }
         return ch.unacked.erase(it);
     }
@@ -515,27 +577,50 @@ private:
         s.sent = now; s.turn = ++turn_; allowed_ -= 1;
         send_sealed(UdpKind::Data, uint8_t(c + 1), s.seq, s.bytes.data(), s.bytes.size());
     }
+    void add_up(int c, const Segment& s) {
+        Chan& ch = ch_[c];
+        if (!ch.summed) { ch.sum_first = s.seq; ch.sum.clear(); ch.sum_length = 0; }
+        if (ch.sum.size() < s.bytes.size()) ch.sum.resize(s.bytes.size());
+        for (size_t i = 0; i < s.bytes.size(); ++i) ch.sum[i] ^= s.bytes[i];
+        ch.sum_length = uint16_t(ch.sum_length ^ s.bytes.size());
+        ++ch.summed;
+    }
+    void send_repair(int c) {
+        Chan& ch = ch_[c];
+        if (!ch.summed) return;
+        std::vector<uint8_t> b(kUdpRepairHead);
+        b[0] = uint8_t(ch.summed); put_le(b.data() + 1, ch.sum_length, 2);
+        b.insert(b.end(), ch.sum.begin(), ch.sum.end());
+        send_sealed(UdpKind::Repair, uint8_t(c + 1), ch.sum_first, b.data(), b.size());
+        ch.summed = 0; allowed_ -= 1;
+    }
     void send_segments(int c, Clock::time_point now) {
         Chan& ch = ch_[c];
         const double wait = trip_ > 0 ? std::clamp(trip_ + 4 * wander_ + 20, 40., 2000.) : double(kUdpResendMs);
         const auto patience = std::chrono::duration<double, std::milli>(wait * double(1 << timeouts_));
         const auto room = [&] { return c == 0 || allowed_ >= 1; };   // the control channel is small and never waits for bulk
+        const int every = every_ >= 0 ? every_ : mending_ ? kUdpUsualRepair : 0;
+        const uint64_t behind = kUdpReordered + uint64_t(every > 0 ? every + 1 : 0);   // a repair gets its chance first
         for (auto& kv : ch.unacked) {
             Segment& s = kv.second;
-            const bool passed = s.turn + kUdpReordered <= ch.newest, late = now - s.sent > patience;
+            const bool passed = s.turn + behind <= ch.newest, late = now - s.sent > patience;
             if (!passed && !late) continue;
             if (!room()) break;
             lost(s.turn, !passed && now - answered_ > patience);   // silence, not one late segment, empties the window
-            s.again = true;
+            s.again = true; ++again_;
             send(c, s, now);
         }
+        if (every <= 0) ch.summed = 0;
         while (!ch.waiting.empty() && ch.unacked.size() < kUdpWindow && room() &&
                (c == 0 || double(ch_[0].unacked.size() + ch.unacked.size()) < window_)) {
             Segment s = std::move(ch.waiting.front()); ch.waiting.pop_front();
             s.seq = ch.next_seq++;
             send(c, s, now);
+            if (every > 0) add_up(c, s);
             ch.unacked.emplace(s.seq, std::move(s));
+            if (ch.summed >= every && every > 0) send_repair(c);
         }
+        if (ch.waiting.empty() && every > 0) send_repair(c);   // the last few of a burst are covered too
     }
 
     UdpTarget t_;
@@ -558,6 +643,9 @@ private:
     size_t gone_ = 0;                                  // lost in it
     int timeouts_ = 0;
     bool filled_ = false;
+    int every_ = -1;                                    // segments to one repair; -1: repairs if the peer sends them
+    bool mending_ = false;                              // the peer sends repairs
+    uint64_t datagrams_ = 0, again_ = 0, repaired_ = 0;
     Clock::time_point paced_{}, answered_{};
     Chan ch_[2];
 };
@@ -571,6 +659,8 @@ public:
     void flush(size_t) override { core_->pump(); }
     bool next(std::vector<uint8_t>& out, size_t) override { core_->pump(); return core_->next(c_, out); }
     void close(uint16_t code) override { core_->close(code); }
+    void repair(int n) override { core_->repair(n); }
+    std::array<uint64_t, 4> traffic() const override { return core_->traffic(); }
 private:
     std::shared_ptr<UdpCore> core_; int c_;
 };

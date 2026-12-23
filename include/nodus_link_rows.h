@@ -17,6 +17,7 @@
 #include "nodus_link.h"
 #include "nodus_link_wss.h"
 #include "nodus_link_udp.h"
+#include "nodus_link_seal.h"
 #include "tool_registry.h"
 
 #include <array>
@@ -122,7 +123,19 @@ struct EndpointReport {
     uint64_t buffer_out = uint64_t(64) << 20, buffer_in = uint64_t(64) << 20;   // the link's own buffer, bytes each way
     uint64_t held_out = 0, held_in = 0;     // what it holds of them now
     uint64_t pauses_sent = 0, pauses_received = 0;
+    // Tensor bytes before packing and as sent, time spent packing in us; the same for what arrived. Then Stream::traffic.
+    uint64_t raw_out = 0, wire_out = 0, pack_us = 0, raw_in = 0, wire_in = 0, unpack_us = 0;
+    std::array<uint64_t, 4> traffic{};
     std::string reason;                     // why a wss dial failed (WinHTTP, TLS, pin), when it did
+};
+
+// What a link does to what it carries, each on its own and on every transport. -1 does as the peer does.
+struct LinkOptions {
+    int32_t pack = -1;                      // tensors go lossless and smaller where that is worth it (nodus_link_pack.h): 1, 0
+    int32_t repair = -1;                    // one repair datagram for every so many, 1..64; 0 none. Only UDP can lose any:
+                                            // TCP, under a web socket, sends again by itself and never shows a loss
+    int32_t seal = 0;                       // 1: a web socket is sealed from end to end (nodus_link_seal.h) from its next
+                                            // connection on. Both ends say so, or the side that offers it over a hub does
 };
 
 // What one side of a hub gives the other so that it can open a cable: where to dial, and what lets it in, once.
@@ -134,6 +147,7 @@ struct LinkIntroduction {
     LinkId link_id{};                       // udp
     Key key{};                              // udp: this rendezvous's key, not the broker's
     TicketBytes control{}, bulk{};          // ws, wss
+    bool sealed = false;                    // ws, wss: `key` is then this connection's seal key
 };
 // How a cable stands at one end: bytes held out and in, pauses sent and received, tensors sent, received, refused, dropped.
 struct LinkPeerState {
@@ -162,6 +176,8 @@ bool register_link_route(ToolRegistry& registry, const std::string& id, const st
 bool link_endpoint_report(const std::string& id, EndpointReport* out);
 // The most bytes of tensors a link holds each way (EndpointReport::buffer_out, buffer_in), while it runs.
 bool set_link_buffer(const std::string& id, uint64_t out, uint64_t in);
+bool set_link_options(const std::string& id, const LinkOptions& options);
+bool link_options(const std::string& id, LinkOptions* out);
 // Renew a closed or failed ticket dialer on its original transport, peer and prefix.
 bool renew_link_dialer(const std::string& id, const TicketBytes& control, const TicketBytes& bulk);
 // Hubs. A hosted link, or one kept at a UDP broker as the host, may be offered over the hub of link `hub`, dialed at kind
