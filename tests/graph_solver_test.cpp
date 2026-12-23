@@ -49,7 +49,7 @@ struct Made {
 void run(Search& search, Made& made, int windows) {
     for (int w = 0; w < windows; ++w) search.measured(made.measure(search.next()));
     search.finish();
-    for (int w = 0; w < 40 && !search.done(); ++w) search.measured(made.measure(search.next()));
+    for (int w = 0; w < 240 && !search.done(); ++w) search.measured(made.measure(search.next()));
 }
 std::vector<Candidate> all_of(const Made& m) {
     std::vector<Candidate> c(m.ms.size());
@@ -68,7 +68,7 @@ int main() {
     const auto trials = [&](const char* name, Made& m, int windows, double least, double well) {
         bool ok = true;
         const double from = m.exact({}, ok), to = m.best();
-        double sum = 0;
+        double sum = 0, set = 0;
         for (int seed = 1; seed <= 10; ++seed) {
             m.random.seed(std::uint64_t(seed) * 101);
             Search search(all_of(m), std::uint64_t(seed));
@@ -77,17 +77,19 @@ int main() {
             const double found = m.exact(search.best(), ok), share = (from - found) / (from - to);
             sum += share / 10;
             CHECK(search.done() && ok && share > least);
+            set += double(search.best().size()) / 10;
             CHECK(std::fabs(search.gain() - (from - found) / from) < 5 * search.doubt() + .1);
             int solved = 0;
             for (const auto& p : m.joined) {
                 const auto a = search.best().find(p.a), b = search.best().find(p.b);
                 solved += a != search.best().end() && b != search.best().end() && a->second.mode == 3 && b->second.mode == 3;
             }
-            std::printf("%s %d: %.1f -> %.1f ms, best %.1f (%.0f%% of the gain), pairs %d/%d, %d tried, %d best, %d restarts, told %.0f%% +- %.0f%%\n", name, seed,
-                        from, found, to, 100 * share, solved, int(m.joined.size()), search.tried(), search.kept(), search.restarts(), 100 * search.gain(), 100 * search.doubt());
+            std::printf("%s %d: %.1f -> %.1f ms, best %.1f (%.0f%% of the gain) with %d set, pairs %d/%d, %d tried, %d best, %d restarts, told %.0f%% +- %.0f%%\n", name, seed,
+                        from, found, to, 100 * share, int(search.best().size()), solved, int(m.joined.size()), search.tried(), search.kept(), search.restarts(), 100 * search.gain(), 100 * search.doubt());
         }
         std::printf("%s: %.0f%% of the gain on average\n", name, 100 * sum);
         CHECK(sum > well);
+        CHECK(set < 60);   // of 300: what earns nothing is not kept
     };
     trials("separate", made, 1500, .5, .8);
     // The same graph where the tables act on one another.

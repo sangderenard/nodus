@@ -196,16 +196,24 @@ public:
         open_ = true;
         now_ = Now::reference;
     }
-    // The time is up: what is best is measured against the untouched graph, `pairs` times.
+    // The time is up. The best first sheds what it does not need: groups of its settings are taken back, and stay so when
+    // it is no slower without them. Then it is measured against the untouched graph, `pairs` times.
     void finish() {
-        if (job_ == Job::finish) return;
-        job_ = Job::finish;
+        if (ending_) return;
+        ending_ = true;
         drop();
-        trying_ = {best_, 0, {}};
-        now_ = Now::reference;
-        done_ = best_.empty();
+        std::map<Setting, std::vector<int>> alike;
+        for (const auto& [t, s] : best_) alike[s].push_back(t);
+        // The many light ones first, nine tenths at a time.
+        for (auto& [s, on] : alike)
+            for (heaviest(on); !on.empty();) {
+                const auto from = std::ptrdiff_t(on.size() / 10);
+                shed_.emplace_back(on.begin() + from, on.end());
+                on.resize(std::size_t(from));
+            }
+        shed();
     }
-    bool finishing() const { return job_ == Job::finish; }
+    bool finishing() const { return ending_; }
     bool done() const { return done_; }
     const State& best() const { return best_; }
     double gain() const { return gain_; }           // the share of the untouched graph's cost saved, once done
@@ -224,10 +232,10 @@ public:
 
 private:
     enum class Now { reference, candidate };
-    enum class Job { walk, enter, duel, finish };   // a step of a walk; a walk's new start; a walk against the best; the end
+    enum class Job { walk, enter, duel, shed, finish };   // a step of a walk; its new start; it against the best; the end
     struct Move { State state; int kind; std::vector<int> on; };
     struct Walk { State state; std::deque<Move> queue; int age = 0, idle = 0, turns = 0; bool fresh = false, risen = false; };
-    static constexpr int pairs = 8, looks = 7, turn = 12, patience = 45;
+    static constexpr int pairs = 8, looks = 7, turn = 12, patience = 45, sheds = 160;
     std::vector<Candidate> tables_;
     std::vector<int> order_;
     std::mt19937_64 random_;
@@ -237,7 +245,9 @@ private:
     Move trying_;
     Job job_ = Job::walk;
     Now now_ = Now::reference;
-    bool open_{}, done_{};
+    bool open_{}, done_{}, ending_{};
+    std::deque<std::vector<int>> shed_;
+    int shed_until_{};
     double last_{}, trial_cost_{}, gain_{}, doubt_{};
     std::vector<double> differences_;
     std::deque<double> drift_;
@@ -315,6 +325,13 @@ private:
             done_ = n >= pairs;
             return;
         }
+        if (job_ == Job::shed) {
+            // A hundredth slower is no slower, for one setting less to trust.
+            const double spread = std::max(n > 1 ? e : 0, noise() * 1.22 / std::sqrt(double(n)));
+            if (m > .01 + 2 * spread || n >= 6) settle(m < .01);
+            else if (n >= 3 && m < .01 - spread) settle(true);
+            return;
+        }
         if (job_ == Job::enter) { settle(m < .5); return; }   // a new start need not be good, only not hopeless
         // Few differences understate their own spread: it is never taken as less than the readings' noise.
         e = std::max(e > 1e8 ? 0 : e, noise() * 1.22 / std::sqrt(double(n)));
@@ -337,6 +354,18 @@ private:
         lulls_ = 0;
         open_ = false;
         differences_.clear();
+        if (job == Job::shed) {
+            if (yes) best_ = trying_.state;
+            else if (trying_.on.size() > 1) {
+                auto [one, other] = halves(trying_.on);
+                shed_.push_back(std::move(one));
+                shed_.push_back(std::move(other));
+            }
+            const double stands = yes ? 0 : last_;   // the best's own reading, when it is still the best
+            shed();
+            if (job_ == Job::shed && stands > 0) { last_ = stands; now_ = Now::candidate; }
+            return;
+        }
         if (job == Job::duel) {
             w.risen = false;
             if (yes) { best_ = w.state; ++kept_; why_.clear(); }
@@ -359,6 +388,25 @@ private:
         choose();
         // The reading of the reference still stands when the next is compared with the same state.
         if (against() == was && last_ > 0) now_ = Now::candidate; else { last_ = 0; now_ = Now::reference; }
+    }
+    void shed() {
+        if (!shed_until_) shed_until_ = windows_ + sheds;
+        while (!shed_.empty() && windows_ < shed_until_) {
+            Move m{best_, 0, std::move(shed_.front())};
+            shed_.pop_front();
+            for (const int t : m.on) m.state.erase(t);
+            if (m.state.empty() || m.state == best_) { if (m.on.size() > 1) { auto [one, other] = halves(m.on); shed_.push_back(std::move(one)); shed_.push_back(std::move(other)); } continue; }
+            job_ = Job::shed;
+            trying_ = std::move(m);
+            last_ = 0;
+            now_ = Now::reference;
+            return;
+        }
+        job_ = Job::finish;
+        drop();
+        trying_ = {best_, 0, {}};
+        now_ = Now::reference;
+        done_ = best_.empty();
     }
     int some(const std::vector<int>& of) {
         double all = 0;
