@@ -325,6 +325,28 @@ static void trace_row_transfer(const RowPortBinding& b, int port, const char* op
 static int row_port_contact(int row, int port) {
     return GP_CANVAS_ROW_PORT_CONTACT_BASE + row * GP_CANVAS_ROW_PORT_STRIDE + port;
 }
+// An output of this table had no room: a table that runs on any input runs again once it has (port_empty.h).
+static void refuse_output(const ThreadManager::TickRequest& req, int mod_idx, int contact, int32_t count) {
+    if (const auto& settings = req.modules[static_cast<size_t>(mod_idx)].port_empty) settings->refuse(contact, count);
+}
+// The queue an output contact writes: its cable, else a declared port's own, else its wire to another canvas.
+static bool output_queue(const ThreadManager::TickRequest& req, int mod_idx, int contact, GP_TableContext** table, int* edge) {
+    *table = req.root_table ? req.root_table : req.modules[static_cast<size_t>(mod_idx)].table;
+    for (const auto& e : req.edges)
+        if (e.a_module == mod_idx && e.a_contact_idx == contact) { *edge = e.edge_idx; return *table != nullptr; }
+    GP_CanvasContext* const canvas = tick_canvas(req);
+    const uint64_t key = canvas && contact < GP_CANVAS_ROW_PORT_CONTACT_BASE ? gp_canvas_get_tool_row_id(canvas, mod_idx, contact) : 0;
+    if (key && *table && gp_table_edge_index_for_key(*table, key, edge) && *edge >= 0) return true;
+    return canvas && gp_canvas_find_tree_wire(canvas, mod_idx, contact, 1, table, edge) && *table;
+}
+static bool refused_has_room(const ThreadManager::TickRequest& req, int mod_idx) {
+    const auto& settings = req.modules[static_cast<size_t>(mod_idx)].port_empty;
+    return settings && std::any_of(settings->refused.begin(), settings->refused.end(), [&](const auto& r) {
+        GP_TableContext* table = nullptr;
+        int edge = -1;
+        return output_queue(req, mod_idx, r.first, &table, &edge) && gp_table_edge_can_publish(table, edge, r.second);
+    });
+}
 static int32_t row_port_publish(void* host, int32_t port, const void* bytes, size_t len) {
     auto* b = static_cast<RowPortBinding*>(host);
     if (!b || !b->req || !b->fifo_table || !bytes || port < 0 || port >= GP_CANVAS_ROW_PORT_STRIDE) return 0;
@@ -342,6 +364,7 @@ static int32_t row_port_publish(void* host, int32_t port, const void* bytes, siz
             for (int32_t n; (n = gp_table_edge_take_overwritten(table, edge, ids, 16)) > 0;)
                 for (int32_t i = 0; i < n; ++i) nodus_tensor_destroy(ids[i]);
         }
+        if (!accepted) refuse_output(*b->req, b->mod_idx, contact, 1);
         return accepted ? 1 : 0;
     };
     for (const auto& e : b->req->edges) {
@@ -361,12 +384,17 @@ static int32_t row_port_can_publish(void* host, int32_t port, int32_t count) {
     const int contact = row_port_contact(b->row, port);
     for (const auto& e : b->req->edges) {
         if (e.a_module != b->mod_idx || e.a_contact_idx != contact) continue;
-        return gp_table_edge_can_publish(b->fifo_table, e.edge_idx, count) ? 1 : 0;
+        if (gp_table_edge_can_publish(b->fifo_table, e.edge_idx, count)) return 1;
+        refuse_output(*b->req, b->mod_idx, contact, count);
+        return 0;
     }
     GP_TableContext* wire = nullptr;
     int wire_edge = -1;
     if (gp_canvas_find_tree_wire(tick_canvas(*b->req), b->mod_idx, contact, 1, &wire, &wire_edge))
-        return gp_table_edge_can_publish(wire, wire_edge, count) ? 1 : 0;
+    {
+        if (gp_table_edge_can_publish(wire, wire_edge, count)) return 1;
+        refuse_output(*b->req, b->mod_idx, contact, count);
+    }
     return 0;
 }
 static int32_t row_port_connected(void* host, int32_t port) {
@@ -802,6 +830,7 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
         std::vector<std::pair<int, int>> outputs;
         std::vector<RowPortInput> row_inputs;
         std::vector<std::pair<GP_TableContext*,int>> row_outputs;
+        std::vector<std::pair<GP_TableContext*,int>> relief;   // an any table's outputs: room in one may let it finish its work
     };
     std::vector<ChannelSet> channels;
     channels.reserve(indices.size());
@@ -892,6 +921,20 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
                         set.row_inputs.push_back({wire, wire_edge, reader, contact, waits, any});
                 }
         }
+        const auto& settings = req.modules[static_cast<size_t>(idx)].port_empty;
+        if (settings && settings->has_any() && canvas && set.table) {
+            const auto relieves = [&](int contact) {
+                GP_TableContext* table = nullptr;
+                int edge = -1;
+                if (output_queue(req, idx, contact, &table, &edge)) set.relief.emplace_back(table, edge);
+            };
+            if (graph_runtime_ && idx < static_cast<int>(graph_runtime_->module_plugin_instances.size())) {
+                const auto& rows = graph_runtime_->module_plugin_instances[static_cast<size_t>(idx)];
+                for (int r = 0; r < static_cast<int>(rows.size()); ++r)
+                    for (int port = 0, n = rows[static_cast<size_t>(r)] ? rows[static_cast<size_t>(r)]->row_port_count() : 0; port < n; ++port)
+                        relieves(row_port_contact(r, port));
+            }
+        }
         channels.push_back(std::move(set));
     }
     // Register every reader before any producer starts. This preserves seed
@@ -912,6 +955,7 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
         for (const auto& i:set.row_inputs) if (i.waits || i.any) subscribed &= gp_table_watch_fifo(i.table,i.edge,false,wake);
         for (const auto& o:set.outputs) subscribed &= gp_table_watch_fifo(set.table,o.first,true,wake);
         for (const auto& o:set.row_outputs) subscribed &= gp_table_watch_fifo(o.first,o.second,true,wake);
+        for (const auto& o:set.relief) subscribed &= gp_table_watch_fifo(o.first,o.second,true,wake);
         const int32_t clock = req.modules[static_cast<size_t>(set.module)].free_clock;
         if (clock == 1) free_frame_wakes_.push_back(wake);
         if (clock > 1 && !free_period_stop_) free_period_stop_ = std::make_shared<FreePeriodStop>();
@@ -947,7 +991,7 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
                     if (set.row_inputs[i - 1].any) { any_ports = true; any_holds = any_holds || holds; continue; }
                     if (waits && !holds) return false;
                 }
-                return !any_ports || any_holds;
+                return !any_ports || any_holds || refused_has_room(local, set.module);
             };
             if (clock == 1) {
                 // Once per frame, with the time of every frame since its last run. It sleeps on its wake counter, which
@@ -1374,11 +1418,12 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                         return;
                     }
                 }
-            if (any_ports && !any_holds) {
+            if (any_ports && !any_holds && !refused_has_room(req, mod_idx)) {
                 mod.port_empty->waits.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
         }
+        if (mod.port_empty) mod.port_empty->refused.clear();   // this run finds out anew
         int row_count = static_cast<int>(io_rows.size());
         RawStackFrame* module_stack = (mod.module_idx >= 0) ? ensure_module_tool_stack(mod.module_idx) : nullptr;
         if (!module_stack) return;
@@ -2390,6 +2435,10 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                             ValueTypeRegistry::global().get(edge_spec.type_id);
                         if (typed_output) {
                             nodus::tensors::AbstractTensorHandle outgoing{};
+                            if (mod.stack_loopback && !gp_table_edge_can_publish(output_fifo_table, edge_idx, 1)) {
+                                ValueTypeId top = kInvalidValueTypeId;
+                                if (raw_stack_peek_type(*module_stack, top) && top == edge_spec.type_id) refuse_output(req, mod_idx, contact_idx, 1);
+                            }
                             if (pending_returns) raw_stack_peek_abstract_tensor(*module_stack, outgoing);
                             if (gp_table_edge_publish_from_frame(
                                 output_fifo_table, edge_idx, writer_key, module_stack,
