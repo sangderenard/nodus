@@ -88,14 +88,15 @@ inline bool decode_work(const std::vector<uint8_t>& b, WorkItem& w) {
     for (uint64_t i = 0, n = r.u(); i < n && r.ok; ++i) w.outputs.push_back(r.u());
     return r.ok;
 }
+constexpr uint32_t kWorkOutputsMagic = 0x3154554F;   // "OUT1"
 inline std::vector<uint8_t> encode_outputs(const WorkOutputs& x) {
-    Writer o; o.u(0x3154554F, 4); o.u(x.id); o.u(x.status); write_tensor(o, x.row_output);
+    Writer o; o.u(kWorkOutputsMagic, 4); o.u(x.id); o.u(x.status); write_tensor(o, x.row_output);
     o.u(x.state.size()); for (const auto& [a, v] : x.state) { o.u(a); o.blob(v); }
     o.u(uint64_t(x.ms * 1e6));
     return o.b;
 }
 inline bool decode_outputs(const std::vector<uint8_t>& b, WorkOutputs& x) {
-    Reader r(b); if (r.u(4) != 0x3154554F) return false;
+    Reader r(b); if (r.u(4) != kWorkOutputsMagic) return false;
     x = {}; x.id = r.u(); x.status = r.u(); x.row_output = read_tensor(r);
     for (uint64_t i = 0, n = r.u(); i < n && r.ok; ++i) { const auto a = r.u(); x.state.push_back({a, r.blob()}); }
     x.ms = double(r.u()) / 1e6;

@@ -1293,6 +1293,23 @@ private:
                 throw RuntimeError("the cable could not be laid to link " + id);
             return true;
         }
+        if (op == "hub_offer") {   // the peer of link `id` may have link `cable`, dialed at transport host:port
+            const Json *cable = request.get("cable"), *transport = request.get("transport"), *host = request.get("host"), *port = request.get("port");
+            if (!cable || !transport || !host || !port || cable->t != Json::T::Str || transport->t != Json::T::Str || host->t != Json::T::Str ||
+                port->t != Json::T::Int || port->i < 1 || port->i > 65535 || !subset({"op", "expected_revision", "id", "cable", "transport", "host", "port"}))
+                throw ValueError("hub_offer takes op, expected_revision, id, cable, transport (ws, wss, udp), host, port");
+            if (!nodus_headless_hub_offer(c_.g, id.c_str(), cable->s.c_str(), transport->s.c_str(), host->s.c_str(), uint16_t(port->i)))
+                throw RuntimeError("link " + cable->s + " could not be offered on hub " + id);
+            return true;
+        }
+        if (op == "hub_cable") {   // link `cable` here is the one the peer of link `id` offers as `offered`
+            const Json *cable = request.get("cable"), *offered = request.get("offered");
+            if (!cable || !offered || cable->t != Json::T::Str || offered->t != Json::T::Str || !subset({"op", "expected_revision", "id", "cable", "offered"}))
+                throw ValueError("hub_cable takes op, expected_revision, id, cable, offered");
+            if (!nodus_headless_hub_cable(c_.g, id.c_str(), cable->s.c_str(), offered->s.c_str()))
+                throw RuntimeError("link " + cable->s + " could not be opened over hub " + id);
+            return true;
+        }
         if (op == "worker_offer") {   // this instance's processors, for the laws named here and no others
             if (!subset({"op", "expected_revision", "id", "programs", "threads", "pending"})) throw ValueError("worker_offer takes op, expected_revision, id, programs[, threads, pending]");
             offer_worker(c_.g, id, request);
@@ -1431,7 +1448,7 @@ private:
             if (r < 0) throw RuntimeError("native canvas UI key could not synchronize edges");
             handled = r != 0;
         } else if (op == "link_host" || op == "link_dial" || op == "link_udp" || op == "link_send" || op == "link_report" || op == "link_renew" ||
-                   op == "link_keep" || op == "graph_share" || op == "graph_view" || op == "link_buffer" || op == "cross_cable" || op == "worker_offer") {
+                   op == "link_keep" || op == "graph_share" || op == "graph_view" || op == "link_buffer" || op == "cross_cable" || op == "worker_offer" || op == "hub_offer" || op == "hub_cable") {
             const Json* idv = request.get("id");
             static const auto valid = [](const std::string& s) {
                 if (s.empty() || s.size() > 60) return false;

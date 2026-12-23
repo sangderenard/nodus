@@ -3,6 +3,7 @@
 // plugin DLL, and the image registers it from it (src/tensor_state_library_tool.cpp).
 // Its settings (budgets) are its saved state (serialize/deserialize); a row made with no settings has the defaults.
 #include "house/video_profile.h"
+#include "nodus_work_records.h"   // winsock2.h before windows.h
 #include "tensor_state_library_tool.h"
 #include "kernel_vulkan_runner.h"
 
@@ -93,13 +94,13 @@ void TensorStateLibraryTool::configure(std::uint64_t ram_budget_bytes,
 // then its worker targets and its order port names: the ports a canvas cables, so a loaded library has them again).
 // Version 1 (budgets only) still loads.
 namespace {
-constexpr std::uint32_t kTensorLibrarySettingsMagic=0x314c5354,kTensorLibrarySettingsVersion=4;
+constexpr std::uint32_t kTensorLibrarySettingsMagic=0x314c5354,kTensorLibrarySettingsVersion=5;
 }
 bool TensorStateLibraryTool::serialize(OutputArchive& out) const {
     std::lock_guard<std::mutex> lock(mutex_);
     auto u32=[&](std::uint32_t v){return out.write(&v,sizeof(v));};
     auto u64=[&](std::uint64_t v){return out.write(&v,sizeof(v));};
-    const auto version=order_replies_.empty()?3u:kTensorLibrarySettingsVersion;
+    const auto version=!laws_.empty()?kTensorLibrarySettingsVersion:order_replies_.empty()?3u:4u;
     if(!u32(kTensorLibrarySettingsMagic)||!u32(version)||
        !u64(ram_budget_)||!u64(include_gpu_?1:0)||!u64(device_budget_bytes_.size()))return false;
     for(const auto budget:device_budget_bytes_)if(!u64(budget))return false;
@@ -117,6 +118,19 @@ bool TensorStateLibraryTool::serialize(OutputArchive& out) const {
         if(!u64(order_replies_.size()))return false;
         for(const auto& [order,name]:order_replies_)
             if(!u64(order) || !u64(name.size()) || !out.write(name.data(),name.size()))return false;
+    }
+    if(version>=5) {
+        const auto buffers=[&](const std::vector<work::LawBuffer>& all){
+            if(!u64(all.size()))return false;
+            for(const auto& buffer:all) {
+                if(!u32(std::uint32_t(buffer.dtype)) || !u32(std::uint32_t(buffer.shape.size())))return false;
+                for(const auto extent:buffer.shape)if(!u64(extent))return false;
+            }
+            return true;
+        };
+        if(!u32(law_at_once_) || !u32(law_patience_ms_) || !u64(laws_.size()))return false;
+        for(const auto& [program,law]:laws_)
+            if(!u64(program) || !buffers(law.inputs) || !buffers(law.outputs))return false;
     }
     return true;
 }
@@ -171,13 +185,34 @@ bool TensorStateLibraryTool::deserialize(InputArchive& in) {
             replies.emplace(std::size_t(order),std::move(name));
         }
     }
+    std::vector<Law> laws;
+    std::uint32_t at_once=64,patience=10000;
+    if(version>=5) {
+        const auto buffers=[&](std::vector<work::LawBuffer>& all){
+            std::uint64_t n=0;
+            if(!u64(n) || n>1024)return false;
+            all.resize(std::size_t(n));
+            for(auto& buffer:all) {
+                std::uint32_t dtype=0,rank=0;
+                if(!u32(dtype) || !u32(rank) || rank>NODUS_TENSOR_MAX_RANK)return false;
+                buffer.dtype=std::int32_t(dtype);
+                buffer.shape.resize(rank);
+                for(auto& extent:buffer.shape)if(!u64(extent))return false;
+            }
+            return true;
+        };
+        std::uint64_t n=0;
+        if(!u32(at_once) || !u32(patience) || !u64(n) || n>1024)return false;
+        laws.resize(std::size_t(n));
+        for(auto& law:laws)if(!u64(law.program) || !buffers(law.inputs) || !buffers(law.outputs))return false;
+    }
     configure(ram,std::move(budgets),gpu!=0);
     if(version>=2){
         configure_worker_ports(std::move(targets));
         configure_order_ports(std::move(orders));
     }
     configure_program_targets(std::move(programs));
-    return configure_order_replies(std::move(replies));
+    return configure_laws(std::move(laws),at_once,patience) && configure_order_replies(std::move(replies));
 }
 
 void TensorStateLibraryTool::initialize(const ToolInitContext& ctx) {
@@ -533,7 +568,8 @@ void TensorStateLibraryTool::configure_worker_ports(std::vector<std::uint64_t> t
     worker_targets_=std::move(targets);
     worker_ports_.clear();
     for(const auto target:worker_targets_)
-        worker_ports_.push_back(target==kCpuTarget ? "cpu_0_work" : remote_target(target)?
+        worker_ports_.push_back(target==kCpuTarget ? "cpu_0_work" :
+            law_target(target) ? "law_"+std::to_string(target-kLawTargetBase)+"_work" : remote_target(target)?
             "remote_"+std::to_string(target-kRemoteTargetBase)+"_work" : "gpu_"+std::to_string(target-1)+"_work");
     ready_remote_workers_.clear();
     next_worker_=0;
@@ -584,6 +620,122 @@ bool TensorStateLibraryTool::eligible_target(std::uint64_t program,std::uint64_t
         std::find(allowed->second.begin(),allowed->second.end(),target)!=allowed->second.end();
 }
 
+bool TensorStateLibraryTool::configure_laws(std::vector<Law> laws,std::uint32_t at_once,std::uint32_t patience_ms) {
+    std::map<std::uint64_t,Law> named;
+    if(!at_once || !patience_ms)return false;
+    for(auto& law:laws) {
+        const auto program=law.program;
+        if(!program || law.outputs.empty() || !named.emplace(program,std::move(law)).second)return false;
+    }
+    std::lock_guard lock(cycle_mutex_);
+    laws_=std::move(named);law_at_once_=at_once;law_patience_ms_=patience_ms;
+    return true;
+}
+bool TensorStateLibraryTool::law_only(std::uint64_t program) const {
+    const auto allowed=program_targets_.find(program);
+    return laws_.contains(program) && allowed!=program_targets_.end() && std::ranges::all_of(allowed->second,law_target);
+}
+
+// Law orders leave one by one with their tensors in them, each to the worker the library's metrics choose.
+void TensorStateLibraryTool::send_laws_locked(ToolStackContext& context) {
+    if(laws_.empty() || !context.row_ports || !context.row_ports->publish)return;
+    const auto& ports=*context.row_ports;
+    const auto now=std::chrono::steady_clock::now();
+    const auto patience=std::chrono::milliseconds(law_patience_ms_);
+    for(auto at=outstanding_.begin();at!=outstanding_.end();) {
+        const auto sent=sent_at_.find(at->first);
+        if(sent==sent_at_.end() || !law_target(sent->second.target) || now-sent->second.when<patience){++at;continue;}
+        law_silent_[sent->second.target]=now+patience;
+        law_again_.insert(at->first);
+        ++retried_;
+        work_queue_.push_front(at->second);
+        sent_at_.erase(sent);
+        at=outstanding_.erase(at);
+    }
+    law_full_.clear();
+    for(auto at=work_queue_.begin();at!=work_queue_.end();) {
+        const WorkPacket packet=*at;
+        const auto law=laws_.find(packet[6]);
+        const auto target=law==laws_.end()?0:packet[5]?packet[5]:choose_target_locked(packet[6],packet[2]);
+        const auto port=std::find(worker_targets_.begin(),worker_targets_.end(),target);
+        if(!law_target(target) || port==worker_targets_.end() || law_full_.contains(target)){++at;continue;}
+        link::WorkItem item;
+        item.id=packet[3];item.definition=packet[6];item.card=packet[0];
+        bool whole=true;
+        for(std::size_t i=0;i<law->second.inputs.size() && whole;++i) {
+            const auto& wanted=law->second.inputs[i];
+            const auto held=borrow_cpu_region(packet[0],packet[1]+i,0,0,false);
+            std::uint64_t bytes=nodus_tensor_dtype_size(wanted.dtype);
+            for(const auto extent:wanted.shape)bytes*=extent;
+            whole=held && held.bytes()==bytes;
+            if(!whole)break;
+            const auto* from=static_cast<const std::uint8_t*>(held.data());
+            item.inputs.push_back({wanted.dtype,wanted.shape,{from,from+bytes}});
+        }
+        for(std::size_t i=0;i<law->second.outputs.size();++i)item.outputs.push_back(packet[1]+law->second.inputs.size()+i);
+        if(!whole) {   // an input is missing, another card's, or not the size the law reads
+            const auto origin=work_reply_order_.find(packet[3]);
+            settle_locked({packet[0],packet[1],packet[3],kTerminalWorkFailure},origin==work_reply_order_.end()?-1:origin->second);
+            if(origin!=work_reply_order_.end())work_reply_order_.erase(origin);
+            ++failed_;
+            at=work_queue_.erase(at);
+            continue;
+        }
+        const auto token=link::handle_of(link::tensor1(NODUS_DTYPE_U8,link::encode_work(item)));
+        if(!token || !ports.publish(ports.host,std::int32_t(port-worker_targets_.begin())+2,&token,sizeof(token))) {
+            if(token)nodus_tensor_destroy(token);
+            law_full_.insert(target);   // no room on that cable: this work may go to another worker
+            continue;
+        }
+        outstanding_[packet[3]]=packet;
+        sent_at_[packet[3]]={now,target};
+        at=work_queue_.erase(at);
+    }
+}
+
+void TensorStateLibraryTool::take_law_answer_locked(std::uint64_t token) {
+    link::WorkOutputs answer;
+    const bool read=link::decode_outputs(link::tensor_of(token).bytes,answer);
+    nodus_tensor_destroy(token);
+    const auto found=read?outstanding_.find(answer.id):outstanding_.end();
+    if(found==outstanding_.end())return;   // not ours, or the second answer of work that was sent twice
+    const auto sent=sent_at_.find(answer.id);
+    const auto packet=found->second;
+    const auto law=laws_.find(packet[6]);
+    if(sent==sent_at_.end() || !law_target(sent->second.target) || law==laws_.end())return;
+    bool done=answer.status==0 && answer.state.size()==law->second.outputs.size();
+    const auto first=packet[1]+law->second.inputs.size();
+    for(std::size_t i=0;i<answer.state.size() && done;++i) {
+        const auto& [address,bytes]=answer.state[i];
+        std::uint64_t size=nodus_tensor_dtype_size(law->second.outputs[i].dtype);
+        for(const auto extent:law->second.outputs[i].shape)size*=extent;
+        done=address==first+i && bytes.size()==size;
+    }
+    for(std::size_t i=0;i<answer.state.size() && done;++i) {
+        const auto payload=link::handle_of(link::tensor1(NODUS_DTYPE_U8,answer.state[i].second));
+        const std::array<std::uint64_t,kRequestWords> request{std::uint64_t(Operation::Write),packet[0],0,first+i};
+        std::array<std::uint64_t,kReceiptWords> receipt{};
+        std::lock_guard lock(mutex_);
+        done=payload && handle(request,payload,receipt)==Result::Ok;
+        if(payload)nodus_tensor_destroy(payload);
+    }
+    const auto target=sent->second.target;
+    if(done) {
+        ++completed_;
+        law_silent_.erase(target);
+        const auto total=std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now()-sent->second.when).count());
+        if(!law_again_.contains(answer.id))
+            record_work_completion(ExecutionApi::Volunteer,target-1,packet[6],packet[2],0,std::uint64_t(answer.ms*1e6),total);
+    } else ++failed_;
+    const auto origin=work_reply_order_.find(answer.id);
+    settle_locked({packet[0],packet[1],packet[3],done?0:kTerminalWorkFailure},origin==work_reply_order_.end()?-1:origin->second);
+    if(origin!=work_reply_order_.end())work_reply_order_.erase(origin);
+    law_again_.erase(answer.id);said_late_.erase(answer.id);
+    sent_at_.erase(sent);
+    outstanding_.erase(answer.id);
+}
+
 std::string TensorStateLibraryTool::device_name(std::size_t device) const {
     std::lock_guard<std::mutex> lock(mutex_);
     kernels::VulkanBackendStatus status;
@@ -605,29 +757,34 @@ std::uint64_t TensorStateLibraryTool::choose_target_locked(std::uint64_t program
     long double best_score=std::numeric_limits<long double>::infinity();
     for(const auto target:candidates){
         if(!target || !eligible_target(program,target))continue;
-        const bool cpu=target==kCpuTarget,remote=remote_target(target);
-        if((cpu || remote) && !program_targets_.contains(program))continue;
+        const bool cpu=target==kCpuTarget,remote=remote_target(target),law=law_target(target);
+        if((cpu || remote || law) && !program_targets_.contains(program))continue;
+        if(law && (!laws_.contains(program) || law_full_.contains(target)))continue;
         if(remote && !ready_remote_workers_.contains(target))continue;
-        if(!cpu && !remote && target>devices)continue;
+        if(!cpu && !remote && !law && target>devices)continue;
         const auto device=cpu?kCpuTarget:target-1;
-        const std::uint64_t queued=(cpu||remote)?
+        const std::uint64_t queued=(cpu||remote||law)?
             std::count_if(sent_at_.begin(),sent_at_.end(),[target](const auto& work){return work.second.target==target;}):
             inflight_by_device_[device];
         // A transport lane offers one native loan at a time.
         if(remote && queued)continue;
+        if(law && queued>=law_at_once_)continue;
         // An exact completion measures end-to-end turnaround (including device
         // queue wait); the number already assigned estimates the extra wait.
         // Explore an unmeasured idle eligible target before preferring a measured one.
         std::uint64_t average=0;
         if(const auto work=program?work_performance(ExecutionApi::Volunteer,device,program,lanes):std::nullopt;
            work&&work->samples)average=work->average_total_ns;
-        else if(!cpu && !remote){
+        else if(!cpu && !remote && !law){
             if(const auto work=program?work_performance(ExecutionApi::Vulkan,device,program,lanes):std::nullopt;
                work&&work->samples)average=work->average_total_ns;
             else if(const auto perf=device_performance(device);perf&&perf->samples)average=perf->average_total_ns;
         }
         // An unmeasured busy lane must yield to an unmeasured idle lane.
-        const long double score=(static_cast<long double>(queued)+1)*(static_cast<long double>(average)+1);
+        long double score=(static_cast<long double>(queued)+1)*(static_cast<long double>(average)+1);
+        // A worker that let work go unanswered is the last choice until its silence is over or it answers.
+        if(const auto silent=law_silent_.find(target);silent!=law_silent_.end() && std::chrono::steady_clock::now()<silent->second)
+            score=(score+1)*1e12L;
         if(score<best_score){best_score=score;best=target;}
     }
     return best;
@@ -691,11 +848,13 @@ void TensorStateLibraryTool::fill_and_settle_locked(std::vector<std::uint64_t>& 
         std::uint64_t target{};
         for(;selected!=work_queue_.end();++selected) {
             const auto& candidate=*selected;
+            if(law_only(candidate[6]) || law_target(candidate[5]))continue;   // these leave with their tensors, not in a batch
             // Preserve FIFO within each program. An independent remote-only
             // program whose lane has departed or is busy must not block an
             // unrelated locally executable program behind its pending work.
             if(std::find_if(work_queue_.begin(),selected,[&](const auto& earlier){return earlier[6]==candidate[6];})!=selected)continue;
             target=candidate[5]?candidate[5]:choose_target_locked(candidate[6],candidate[2]);
+            if(law_target(target)){target=0;continue;}
             if(target && (!remote_target(target) || (ready_remote_workers_.contains(target) &&
                std::none_of(sent_at_.begin(),sent_at_.end(),[target](const auto& work){return work.second.target==target;}))))break;
             target=0;
@@ -732,7 +891,12 @@ bool TensorStateLibraryTool::cycle_step(ToolStackContext& context) {
     const ValueTypeId tensor_type=ValueTypeRegistry::global().builtin(VT_ABSTRACT_TENSOR);
     // 0 nothing on the stack, 1 work packet, 2 batch, 3 anything else (an ordinary library request), 4 the 0 an
     // Input row pushes for an empty edge (its pad: nothing arrived there; the mint reads a 0 the same way),
-    // 5 a request packet (U8[96+n]: the request, then its payload).
+    // 5 a request packet (U8[96+n]: the request, then its payload), 6 a law worker's answer.
+    const auto law_answer=[&](std::uint64_t handle,const NodusTensorDesc& d) {
+        std::uint32_t magic=0;
+        return !laws_.empty() && d.dtype==NODUS_DTYPE_U8 && d.rank==1 && d.shape[0]>=sizeof(magic) &&
+            nodus_tensor_read(handle,0,&magic,sizeof(magic))==sizeof(magic) && magic==link::kWorkOutputsMagic;
+    };
     auto top=[&](std::uint64_t& id)->int{
         ValueTypeId tid=kInvalidValueTypeId;
         if(!raw_stack_peek_type(stack,tid))return 0;
@@ -751,6 +915,7 @@ bool TensorStateLibraryTool::cycle_step(ToolStackContext& context) {
         NodusTensorDesc d{};
         if(!raw_stack_peek_abstract_tensor(stack,h))return 3;
         if(!h.id)return 4;  // in a tensor table the Input row's pad for an empty edge is the null handle
+        if(nodus_tensor_describe(h.id,&d)==NODUS_OK&&law_answer(h.id,d)){id=h.id;return 6;}
         if(nodus_tensor_describe(h.id,&d)==NODUS_OK&&d.dtype==NODUS_DTYPE_U8&&d.rank==1&&
            d.shape[0]>=kRequestWords*sizeof(std::uint64_t)){id=h.id;return 5;}
         if(nodus_tensor_describe(h.id,&d)!=NODUS_OK||d.dtype!=NODUS_DTYPE_U64)return 3;
@@ -759,10 +924,11 @@ bool TensorStateLibraryTool::cycle_step(ToolStackContext& context) {
         if(d.rank==2&&d.shape[1]==kSlotWords&&d.shape[0])return 2;
         return 3;
     };
-    // What a handle carries: 1 work packet, 2 batch, 5 request packet, 3 anything else.
+    // What a handle carries: 1 work packet, 2 batch, 5 request packet, 6 a law worker's answer, 3 anything else.
     auto kind_of=[&](std::uint64_t handle)->int{
         NodusTensorDesc d{};
         if(!handle||nodus_tensor_describe(handle,&d)!=NODUS_OK)return 3;
+        if(law_answer(handle,d))return 6;
         if(d.dtype==NODUS_DTYPE_U8&&d.rank==1&&d.shape[0]>=kRequestWords*sizeof(std::uint64_t))return 5;
         if(d.dtype!=NODUS_DTYPE_U64)return 3;
         if(d.rank==1&&(d.shape[0]==6||d.shape[0]==7))return 1;
@@ -791,6 +957,7 @@ bool TensorStateLibraryTool::cycle_step(ToolStackContext& context) {
        std::ranges::all_of(order_settled_,[](const auto& value){return value.second.empty();}))
         return false;
     auto absorb_locked=[&](int k,std::uint64_t token,int32_t reply){
+        if(k==6)return take_law_answer_locked(token);
         if(k==5){
             NodusTensorDesc pd{};
             std::array<std::uint64_t,kRequestWords> request{};
@@ -825,7 +992,7 @@ bool TensorStateLibraryTool::cycle_step(ToolStackContext& context) {
             const bool identified=bytes&&nodus_tensor_read(token,0,packet.data(),bytes)==bytes&&
                packet[0]&&packet[2]&&packet[3];
             if(identified&&
-               (packet[5]==kCpuTarget ? packet[4]==0 : remote_target(packet[5])?
+               (packet[5]==kCpuTarget ? packet[4]==0 : law_target(packet[5])?laws_.contains(packet[6]):remote_target(packet[5])?
                     program_targets_.contains(packet[6]):packet[5]<=device_count())&&
                (!packet[5]||eligible_target(packet[6],packet[5]))&&
                (!packet[5]||worker_targets_.empty()||
@@ -846,7 +1013,7 @@ bool TensorStateLibraryTool::cycle_step(ToolStackContext& context) {
         absorb_locked(kind,token,reply);
     }
     if(kind==3)kind=0;  // an ordinary request waits on the stack for execute_stack
-    while(kind==1||kind==2||kind==4||kind==5){
+    while(kind==1||kind==2||kind==4||kind==5||kind==6){
         if(kind==4){
             ValueTypeId tid=kInvalidValueTypeId;
             const ValueType* vt=raw_stack_peek_type(stack,tid)?ValueTypeRegistry::global().get(tid):nullptr;
@@ -860,8 +1027,12 @@ bool TensorStateLibraryTool::cycle_step(ToolStackContext& context) {
         absorb_locked(kind,h.id,-1);
         kind=top(id);
     }
+    send_laws_locked(context);
+    // What travels in batches: everything but law orders.
+    const bool batched=std::ranges::any_of(work_queue_,[&](const auto& work){return !law_only(work[6]) && !law_target(work[5]);});
+    const bool batch_out=std::ranges::any_of(sent_at_,[](const auto& work){return !law_target(work.second.target);});
     // Work waits and no batch is in hand: borrow an empty one from the mint.
-    if(batches_.empty()&&!work_queue_.empty()&&context.row_ports&&context.row_ports->consume){
+    if(batches_.empty()&&batched&&context.row_ports&&context.row_ports->consume){
         std::uint64_t blank=0;
         std::size_t written=0;
         if(context.row_ports->consume(context.row_ports->host,0,&blank,sizeof(blank),&written)&&
@@ -891,7 +1062,7 @@ bool TensorStateLibraryTool::cycle_step(ToolStackContext& context) {
     // bring the receipts back. Empty batches beyond that go back to the mint.
     std::size_t leave=batches_.size();
     for(std::size_t i=0;i<batches_.size()&&leave==batches_.size();++i)if(carrying[i])leave=i;
-    if(leave==batches_.size()&&!batches_.empty()&&(!outstanding_.empty()||!work_queue_.empty()))leave=0;
+    if(leave==batches_.size()&&!batches_.empty()&&(batch_out||batched))leave=0;
     std::deque<std::uint64_t> kept;
     for(std::size_t i=0;i<batches_.size();++i){
         const auto batch=batches_[i];
@@ -908,6 +1079,7 @@ bool TensorStateLibraryTool::cycle_step(ToolStackContext& context) {
                         for(std::size_t offset=0;offset<worker_targets_.size()&&!sent;++offset){
                             const auto route=(next_worker_+offset)%worker_targets_.size();
                             const auto target=worker_targets_[route];
+                            if(law_target(target))continue;
                             bool needed=target==kCpuTarget || remote_target(target)
                                 ? std::any_of(sent_at_.begin(),sent_at_.end(),[target](const auto& job){return job.second.target==target;})
                                 : target<=inflight_by_device_.size()&&inflight_by_device_[target-1];

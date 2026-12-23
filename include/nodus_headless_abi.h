@@ -216,6 +216,23 @@ NODUS_HEADLESS_API int32_t nodus_headless_open_link_host(NodusHeadlessGraph* g, 
 // records it, "LINK_DIAL <id> <transport> <host> <port> <name> <key file>", so a load opens it again. 1, or 0 refused.
 NODUS_HEADLESS_API int32_t nodus_headless_open_link_dial(NodusHeadlessGraph* g, const char* tool_id, const char* transport,
     const char* host, uint16_t port, const char* name, const char* key_file);
+// Hubs: every cable between two instances that is a link of its own is introduced over a link they already have, on the
+// control pair between their top canvases (module_library/source/tools/link_hub.cpp).
+// link_hub gives link `link_id` its hub row; the two calls below do so themselves.
+// hub_offer: the peer of `hub` may have link `link_id`, which this instance hosts (open_link_host) or keeps at a UDP broker
+//   as "udp-host". The peer dials it at host:port: transport "ws" or "wss" (the host or its front), or "udp" (the broker).
+//   Each time it asks it gets what opens one connection and expires in two minutes, never the link's key.
+// hub_cable: link `link_id` here is the one the peer offers as `offered`. No address and no key: both come over the hub,
+//   again whenever the cable closes. Its tables are composed; cable tables to it as to any link (cross_cable).
+// Both are saved with the canvas: "LINK_OFFER <hub> <id> <transport> <host> <port>", "LINK_CABLE <hub> <id> <offered>".
+// Whoever can read the hub's link can use what an introduction opens: a hub link that leaves the machine uses wss or UDP.
+NODUS_HEADLESS_API int32_t nodus_headless_link_hub(NodusHeadlessGraph* g, const char* link_id);
+NODUS_HEADLESS_API int32_t nodus_headless_hub_offer(NodusHeadlessGraph* g, const char* hub, const char* link_id,
+    const char* transport, const char* host, uint16_t port);
+NODUS_HEADLESS_API int32_t nodus_headless_hub_cable(NodusHeadlessGraph* g, const char* hub, const char* link_id, const char* offered);
+// How the other end of a hub's cable stands, as it last said over the hub: state (0 waiting, 1 linked, 2 closed, 3 failed),
+// bytes held out and in, pauses sent and received, tensors sent, received, refused, dropped. 0 if it has said nothing yet.
+NODUS_HEADLESS_API int32_t nodus_headless_hub_peer(const char* link_id, uint64_t* out9);
 // The tables a registered link's rows live in, one duty each, every one in stack loopback; made once, found again by
 // label and given their rows again (so a link registered after its saved tables loaded binds them):
 //   "link <id> bulk send"        Input (declared input port <id>.send) | <id>.bulk.send | nodus.link.returns

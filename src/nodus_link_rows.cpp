@@ -73,6 +73,21 @@
 #define NODUS_PLUGIN_DESTROY_NAME nodus_law_worker_destroy
 #define NODUS_PLUGIN_SOURCE_NAME nodus_law_worker_source
 #include "../module_library/source/tools/law_worker.cpp"
+// The hub's two rows (module_library/source/tools/link_hub.cpp, registered per link as <id>.hub, and link_hub_sort.cpp), likewise.
+#undef NODUS_PLUGIN_FACTORY_NAME
+#undef NODUS_PLUGIN_DESTROY_NAME
+#undef NODUS_PLUGIN_SOURCE_NAME
+#define NODUS_PLUGIN_FACTORY_NAME nodus_link_hub_create
+#define NODUS_PLUGIN_DESTROY_NAME nodus_link_hub_destroy
+#define NODUS_PLUGIN_SOURCE_NAME nodus_link_hub_source
+#include "../module_library/source/tools/link_hub.cpp"
+#undef NODUS_PLUGIN_FACTORY_NAME
+#undef NODUS_PLUGIN_DESTROY_NAME
+#undef NODUS_PLUGIN_SOURCE_NAME
+#define NODUS_PLUGIN_FACTORY_NAME nodus_link_hub_sort_create
+#define NODUS_PLUGIN_DESTROY_NAME nodus_link_hub_sort_destroy
+#define NODUS_PLUGIN_SOURCE_NAME nodus_link_hub_sort_source
+#include "../module_library/source/tools/link_hub_sort.cpp"
 
 namespace nodus::link {
 namespace {
@@ -133,6 +148,14 @@ bool register_rows(ToolRegistry& registry, const std::string& id, std::shared_pt
         };
         registry.register_tool(std::move(generic));   // already there from an earlier link: fine
     }
+    {   // This link's end of its hub; a table has it only where one was asked for (nodus_headless_link_hub).
+        ToolRegistry::Entry hub;
+        hub.id = id + ".hub"; hub.name = "Link hub"; hub.caps = ToolCaps::None; hub.source_path = nodus_link_hub_source();
+        hub.factory = [rid = hub.id, id] {
+            return std::unique_ptr<ITool, std::function<void(ITool*)>>(new LinkHubRow(rid, id), [](ITool* t) { nodus_link_hub_destroy(t); });
+        };
+        registry.register_tool(std::move(hub));
+    }
     {   // The send tables' returns row and their trash (nodus_headless_compose_link_tables); registered once.
         ToolRegistry::Entry returns;
         returns.id = "nodus.link.returns"; returns.name = "Link returns"; returns.caps = ToolCaps::None;
@@ -160,6 +183,8 @@ bool register_rows(ToolRegistry& registry, const std::string& id, std::shared_pt
                   []() -> ITool* { return new GraphShareTool("nodus.graph.share"); }, [](ITool* t) { nodus_graph_share_destroy(t); });
         graph_row("nodus.graph.view", "Look at a linked graph", nodus_graph_view_peer_source(),
                   []() -> ITool* { return new GraphViewPeerTool("nodus.graph.view"); }, [](ITool* t) { nodus_graph_view_peer_destroy(t); });
+        graph_row("nodus.link.hub.sort", "Hub packets", nodus_link_hub_sort_source(),
+                  []() -> ITool* { return new LinkHubSortTool("nodus.link.hub.sort"); }, [](ITool* t) { nodus_link_hub_sort_destroy(t); });
         graph_row("nodus.law.worker", "Law worker", nodus_law_worker_source(),
                   []() -> ITool* { return new LawWorkerTool(); }, [](ITool* t) { nodus_law_worker_destroy(t); });
     }
@@ -181,7 +206,7 @@ bool register_link_host(ToolRegistry& registry, LinkHostConfig config, uint16_t*
 }
 
 bool register_link_dialer(ToolRegistry& registry, LinkDialConfig config, std::string* error) {
-    const bool target_ok = config.udp ? !config.udp_target.broker_host.empty() && !config.udp_target.prefix.empty() && config.udp_target.broker_port
+    const bool target_ok = !config.offered.empty() ? !config.hub.empty() : config.udp ? !config.udp_target.broker_host.empty() && !config.udp_target.prefix.empty() && config.udp_target.broker_port
                          : config.wss ? !config.wss_target.host.empty() && !config.wss_target.prefix.empty() && config.wss_target.port
                                       : !config.target.prefix.empty() && config.target.port;
     if (config.id.empty() || !target_ok || !config.maximum_bulk_bytes) {
@@ -236,6 +261,60 @@ bool set_link_buffer(const std::string& id, uint64_t out, uint64_t in) {
     return true;
 }
 
+// The endpoints of one hub, by the name both sides know: each locked alone, never under endpoints_mutex().
+template <class F> static void each_on_hub(const std::string& hub, F&& f) {
+    std::vector<std::pair<std::string, std::shared_ptr<LinkEndpoint>>> all;
+    {
+        std::lock_guard<std::mutex> g(endpoints_mutex());
+        all.assign(endpoints().begin(), endpoints().end());
+    }
+    for (auto& [id, ep] : all) {
+        std::lock_guard<std::mutex> g(ep->mutex());
+        if (ep->hub() == hub) f(ep->offered().empty() ? id : ep->offered(), *ep);
+    }
+}
+bool offer_link(const std::string& id, const std::string& hub, uint8_t kind, const std::string& host, uint16_t port) {
+    auto ep = find_endpoint(id);
+    if (!ep || id == hub || !find_endpoint(hub) || host.empty() || host.size() > 100 || !port) return false;
+    std::lock_guard<std::mutex> g(ep->mutex());
+    return ep->offer(hub, kind, host, port);
+}
+bool link_introduction(const std::string& hub, const std::string& id, LinkIntroduction* out) {
+    auto ep = find_endpoint(id);
+    if (!ep || !out) return false;
+    std::lock_guard<std::mutex> g(ep->mutex());
+    if (!ep->offers() || ep->hub() != hub) return false;
+    *out = ep->introduction();
+    return true;
+}
+std::vector<std::string> links_wanted(const std::string& hub) {
+    std::vector<std::string> names;
+    each_on_hub(hub, [&](const std::string& name, LinkEndpoint& ep) { if (ep.wanted()) names.push_back(name); });
+    return names;
+}
+void introduce_link(const std::string& hub, const std::string& name, const LinkIntroduction& to) {
+    each_on_hub(hub, [&](const std::string&, LinkEndpoint& ep) { if (ep.offered() == name) ep.introduce(to); });
+}
+void link_refused(const std::string& hub, const std::string& name) {
+    each_on_hub(hub, [&](const std::string&, LinkEndpoint& ep) { if (ep.offered() == name) ep.refused(); });
+}
+std::vector<std::pair<std::string, LinkPeerState>> hub_links(const std::string& hub) {
+    std::vector<std::pair<std::string, LinkPeerState>> all;
+    each_on_hub(hub, [&](const std::string& name, LinkEndpoint& ep) { all.push_back({name, ep.standing()}); });
+    return all;
+}
+void set_link_peer_state(const std::string& hub, const std::string& name, const LinkPeerState& state) {
+    each_on_hub(hub, [&](const std::string& n, LinkEndpoint& ep) { if (n == name) ep.peer = state; });
+}
+bool link_peer_state(const std::string& id, LinkPeerState* out) {
+    auto ep = find_endpoint(id);
+    if (!ep || !out) return false;
+    std::lock_guard<std::mutex> g(ep->mutex());
+    if (!ep->peer) return false;
+    *out = *ep->peer;
+    return true;
+}
+
 void set_link_metrics_channel(const std::string& id, int32_t channel) {
     std::lock_guard<std::mutex> g(endpoints_mutex());
     if (channel > 0) metrics_channels()[id] = channel; else metrics_channels().erase(id);
@@ -245,6 +324,7 @@ void unregister_link(ToolRegistry& registry, const std::string& id) {
     for (LinkRowRole role : {LinkRowRole::ControlSend, LinkRowRole::ControlReceive, LinkRowRole::BulkSend, LinkRowRole::BulkReceive})
         registry.unregister_tool(id + link_row_suffix(role));
     registry.unregister_tool(id + ".metrics");
+    registry.unregister_tool(id + ".hub");
     registry.unregister_tool(id + ".route");   // registered only for a routed host; absent is fine
     std::lock_guard<std::mutex> g(endpoints_mutex());
     endpoints().erase(id);

@@ -1,6 +1,7 @@
 #pragma once
 // The row's source: module_library/source/tools/tensor_state_library.cpp.
 #include "tensor_state_library.h"
+#include "law_worker.h"
 #include "tool_api.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 #include "mem_backend_opengl.h"
@@ -57,6 +58,13 @@ public:
     static constexpr std::uint64_t kRemoteTargetBase=std::uint64_t{1}<<63;
     static constexpr bool remote_target(std::uint64_t target) noexcept {
         return target>=kRemoteTargetBase && target!=kCpuTarget;
+    }
+    // Law workers (nodus.law.worker), targets kLawTargetBase + n. They share no memory with this row, so what one is sent on
+    // its port "law_<n>_work" carries its tensors (include/nodus_work_records.h), and it is the same whether the port's
+    // cable stays in this canvas or crosses to another instance. Their answers come in on any order port.
+    static constexpr std::uint64_t kLawTargetBase=std::uint64_t{1}<<62;
+    static constexpr bool law_target(std::uint64_t target) noexcept {
+        return target>=kLawTargetBase && target<kRemoteTargetBase;
     }
     // Request U64[12]: op, card, process, address, RAM quota, GPU0 quota,
     // GPU1 quota, GPU2 quota, flags, reserved... . A Card with flag
@@ -121,6 +129,15 @@ public:
     // The native session may narrow a placed program after verifying the
     // actual devices. Empty eligibility represents no verified worker.
     bool restrict_program_targets(std::uint64_t program,std::vector<std::uint64_t> targets);
+    // The laws law workers run for this library: program id, and its buffers in the law's own order. A work packet's base is
+    // the address of the first input; the other inputs and then the outputs follow it, one address each. A program is
+    // offered only to the law targets program_targets names for it. `at_once` orders may be out at one worker; one not
+    // answered in `patience_ms` is sent again, to another worker where there is one, and whichever answer is first counts.
+    struct Law {
+        std::uint64_t program=0;
+        std::vector<work::LawBuffer> inputs,outputs;
+    };
+    bool configure_laws(std::vector<Law> laws,std::uint32_t at_once=64,std::uint32_t patience_ms=10000);
     // Settled: each finished work packet {card, base, work id, status} (status 0 done, otherwise the terminal
     // failure), and each request packet's {card, address, 0, result}, for whoever ordered it.
     using Settled = std::array<std::uint64_t,4>;
@@ -345,6 +362,16 @@ private:
     std::size_t next_worker_=0;
     std::uint64_t completed_=0,retried_=0,completed_by_cpu_=0,failed_=0;
     std::array<std::uint64_t,4> completed_by_device_{};
+
+    // Law workers.
+    bool law_only(std::uint64_t program) const;
+    void send_laws_locked(ToolStackContext& context);
+    void take_law_answer_locked(std::uint64_t token);
+    std::map<std::uint64_t,Law> laws_;
+    std::uint32_t law_at_once_=64,law_patience_ms_=10000;
+    std::unordered_set<std::uint64_t> law_full_;       // targets whose cable had no room in this turn
+    std::unordered_set<std::uint64_t> law_again_;      // work ids sent more than once: whose answer it is is not known
+    std::map<std::uint64_t,std::chrono::steady_clock::time_point> law_silent_;  // targets that let work go unanswered, until when
 };
 
 } // namespace nodus::gpu

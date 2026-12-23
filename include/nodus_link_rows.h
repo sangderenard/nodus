@@ -19,9 +19,12 @@
 #include "nodus_link_udp.h"
 #include "tool_registry.h"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace nodus::link {
 
@@ -45,6 +48,9 @@ struct LinkDialConfig {
     // broker's. Tensors waiting to be sent wait for the next connection.
     bool keyed = false;
     Key key{};
+    // With `offered`, nothing else is needed: this link is the cable the peer of link `hub` offers under that name. Where
+    // to dial and what opens it come over that hub, again for each connection (module_library/source/tools/link_hub.cpp).
+    std::string hub, offered;
     uint64_t maximum_bulk_bytes = uint64_t(256) << 20;
 };
 
@@ -119,6 +125,22 @@ struct EndpointReport {
     std::string reason;                     // why a wss dial failed (WinHTTP, TLS, pin), when it did
 };
 
+// What one side of a hub gives the other so that it can open a cable: where to dial, and what lets it in, once.
+struct LinkIntroduction {
+    uint8_t kind = 0;                       // 0 ws, 1 wss, 2 udp (a broker at host:port)
+    std::string host, prefix;
+    uint16_t port = 0;
+    uint64_t expires_at = 0;
+    LinkId link_id{};                       // udp
+    Key key{};                              // udp: this rendezvous's key, not the broker's
+    TicketBytes control{}, bulk{};          // ws, wss
+};
+// How a cable stands at one end: bytes held out and in, pauses sent and received, tensors sent, received, refused, dropped.
+struct LinkPeerState {
+    EndpointState state = EndpointState::Waiting;
+    std::array<uint64_t, 8> counts{};
+};
+
 // The 16 counters of nodus_headless_link_report, in its order (one definition: the report and the metrics row use it).
 inline void link_report_counters(const EndpointReport& r, uint64_t out[16]) {
     const uint64_t v[16] = {r.listen_port, r.account, r.link.control_sent, r.link.control_received,
@@ -142,6 +164,16 @@ bool link_endpoint_report(const std::string& id, EndpointReport* out);
 bool set_link_buffer(const std::string& id, uint64_t out, uint64_t in);
 // Renew a closed or failed ticket dialer on its original transport, peer and prefix.
 bool renew_link_dialer(const std::string& id, const TicketBytes& control, const TicketBytes& bulk);
+// Hubs. A hosted link, or one kept at a UDP broker as the host, may be offered over the hub of link `hub`, dialed at kind
+// host:port; no other link is ever introduced there.
+bool offer_link(const std::string& id, const std::string& hub, uint8_t kind, const std::string& host, uint16_t port);
+bool link_introduction(const std::string& hub, const std::string& id, LinkIntroduction* out);   // a fresh one, if offered
+std::vector<std::string> links_wanted(const std::string& hub);     // names to ask the peer for now
+void introduce_link(const std::string& hub, const std::string& name, const LinkIntroduction& to);
+void link_refused(const std::string& hub, const std::string& name);
+std::vector<std::pair<std::string, LinkPeerState>> hub_links(const std::string& hub);   // by the name both sides know
+void set_link_peer_state(const std::string& hub, const std::string& name, const LinkPeerState& state);
+bool link_peer_state(const std::string& id, LinkPeerState* out);   // what the other end last said of this cable
 // The meta-edge channel group the NEXT "<id>.metrics" row created for this link starts with (0 = none, the default):
 // the row then appends the meta-edge observations of that channel to its samples (module_library/source/tools/link_metrics.cpp).
 // A row already created keeps its own (saved state); a canvas-loaded copy takes it from its saved state.

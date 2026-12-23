@@ -14,6 +14,7 @@
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -44,12 +45,15 @@ inline bool decode_descriptor(const std::vector<uint8_t>& b, int32_t& dtype, uin
 class LinkEndpoint {
 public:
     explicit LinkEndpoint(LinkHostConfig c) : maximum_(c.maximum_bulk_bytes) {
+        key_ = c.key; prefix_ = c.prefix;
         ListenerConfig lc; lc.port = c.port; lc.prefix = c.prefix; lc.key = c.key;
         listener_ = std::make_unique<LinkListener>(std::move(lc));
         report_.listen_port = listener_->port();
     }
     explicit LinkEndpoint(LinkDialConfig c) : maximum_(c.maximum_bulk_bytes), target_(std::move(c.target)), wss_target_(std::move(c.wss_target)),
-        udp_target_(std::move(c.udp_target)), key_(c.key), keyed_(c.keyed), over_udp_(c.udp) {
+        udp_target_(std::move(c.udp_target)), key_(c.key), keyed_(c.keyed), over_udp_(c.udp),
+        hub_(std::move(c.hub)), offered_(std::move(c.offered)) {
+        if (!offered_.empty()) { asking_ = true; return; }
         if (keyed_) { dial_keyed(); return; }
         if (c.udp) udp_ = std::make_unique<UdpDialer>(udp_target_);
         else if (c.wss) wss_ = std::make_unique<WssDialer>(wss_target_, c.control_ticket, c.bulk_ticket);
@@ -79,6 +83,11 @@ public:
 
     // Advance whichever side this is, then the link and the bulk pumps. Caller holds mutex().
     void poll() {
+        if (!offered_.empty() && !asking_ && (report_.state == EndpointState::Closed || report_.state == EndpointState::Failed)) {
+            asking_ = true;                                   // the hub's row asks for another introduction
+            again_ = std::chrono::steady_clock::now() + std::chrono::seconds(pause_);
+            pause_ = std::min(pause_ * 2, 30);
+        }
         if (keyed_ && (report_.state == EndpointState::Closed || report_.state == EndpointState::Failed)) {
             const auto now = std::chrono::steady_clock::now();
             if (!waiting_) { waiting_ = true; again_ = now + std::chrono::seconds(pause_); pause_ = std::min(pause_ * 2, 30); }
@@ -132,6 +141,64 @@ public:
         const auto [h, bytes] = completed_.front(); completed_.pop_front();
         report_.held_in -= bytes; return h;
     }
+    // Hubs (nodus_link_rows.h). The caller holds mutex().
+    bool offer(std::string hub, uint8_t kind, std::string host, uint16_t port) {
+        const bool udp = keyed_ && over_udp_ && udp_target_.role == Role::Host;
+        if (kind > 2 || (kind == 2 ? !udp : !listener_)) return false;
+        hub_ = std::move(hub); offer_.kind = kind; offer_.host = std::move(host); offer_.port = port;
+        offer_.prefix = udp ? udp_target_.prefix : prefix_;
+        offers_ = true;
+        return true;
+    }
+    const std::string& hub() const { return hub_; }
+    const std::string& offered() const { return offered_; }
+    bool offers() const { return offers_; }
+    LinkIntroduction introduction() {
+        LinkIntroduction to = offer_;
+        const uint64_t now = uint64_t(std::time(nullptr)), life = 120;
+        to.expires_at = now + life;
+        to.link_id = new_link_id();
+        if (to.kind == 2) {
+            to.key = rendezvous_key(key_, to.link_id, Role::Dialer, to.expires_at, to.prefix);
+            again_ = {}; pause_ = 1;                          // this side says hello to the broker now, not after its pause
+        } else {
+            to.control = sign_ticket(make_ticket(Channel::Control, Role::Dialer, to.link_id, to.prefix, 0, now, life), key_);
+            to.bulk = sign_ticket(make_ticket(Channel::Bulk, Role::Dialer, to.link_id, to.prefix, 0, now, life), key_);
+        }
+        return to;
+    }
+    bool wanted() {                                           // ask now; and again in 2 s if no answer comes
+        const auto now = std::chrono::steady_clock::now();
+        if (!asking_ || now < again_) return false;
+        again_ = now + std::chrono::seconds(2);
+        return true;
+    }
+    void introduce(const LinkIntroduction& to) {
+        if (!asking_) return;
+        link_.reset(); wss_.reset(); udp_.reset(); drop_partials();
+        asking_ = false;
+        if (to.kind == 2) {
+            udp_target_ = {};
+            udp_target_.broker_host = to.host; udp_target_.broker_port = to.port; udp_target_.prefix = to.prefix;
+            udp_target_.link_id = to.link_id; udp_target_.expires_at = to.expires_at; udp_target_.key = to.key;
+            udp_ = std::make_unique<UdpDialer>(udp_target_);
+        } else {
+            wss_target_ = {};
+            wss_target_.host = to.host; wss_target_.port = to.port; wss_target_.prefix = to.prefix; wss_target_.secure = to.kind == 1;
+            wss_ = std::make_unique<WssDialer>(wss_target_, to.control, to.bulk);
+        }
+        report_.state = EndpointState::Waiting;
+    }
+    void refused() { if (asking_) report_.reason = "the peer does not offer this cable"; }
+    LinkPeerState standing() const {
+        LinkPeerState s;
+        s.state = report_.state;
+        s.counts = {report_.held_out, report_.held_in, report_.pauses_sent, report_.pauses_received, report_.bulk_tensors_sent,
+                    report_.bulk_tensors_received, report_.bulk_refused, report_.bulk_dropped};
+        return s;
+    }
+    std::optional<LinkPeerState> peer;                        // what the other end last said of this cable
+
     uint64_t maximum() const { return maximum_; }
     EndpointReport& report() { return report_; }
 
@@ -155,7 +222,7 @@ private:
     }
     void adopt(std::unique_ptr<Link> l) {
         drop_partials();
-        if (keyed_) { if (!out_.empty()) { out_.front().stream = 0; out_.front().written = 0; } pause_ = 1; report_.reason.clear(); }
+        if (keyed_ || !offered_.empty()) { if (!out_.empty()) { out_.front().stream = 0; out_.front().written = 0; } pause_ = 1; report_.reason.clear(); }
         else { out_.clear(); report_.held_out = 0; }
         paused_ = false;
         asked_ = peer_knows_ = false;
@@ -225,6 +292,10 @@ private:
     UdpTarget udp_target_;
     Key key_{};
     bool keyed_ = false, over_udp_ = false, waiting_ = false;
+    std::string prefix_;                                     // a hosted link's
+    std::string hub_, offered_;                              // the hub this cable is offered on, or asked for on by this name
+    LinkIntroduction offer_;
+    bool offers_ = false, asking_ = false;
     int pause_ = 1;                                          // seconds before the next dial of a keyed link
     std::chrono::steady_clock::time_point again_{};
     std::unique_ptr<LinkListener> listener_;

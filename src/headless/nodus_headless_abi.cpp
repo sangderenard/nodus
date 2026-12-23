@@ -115,6 +115,11 @@ struct NodusHeadlessGraph {
     // Links this canvas keeps open by dialing, with their own key: LINK_DIAL records (nodus_headless_open_link_dial).
     struct LinkDialRecord { std::string id, transport, host, name; uint16_t port = 0; std::string key_file; };
     std::vector<LinkDialRecord> link_dials;
+    // Cables of a hub: LINK_CABLE (asked for by name) and LINK_OFFER (offered) records (nodus_headless_hub_cable, _hub_offer).
+    struct LinkCableRecord { std::string hub, id, offered; };
+    struct LinkOfferRecord { std::string hub, id, transport, host; uint16_t port = 0; };
+    std::vector<LinkCableRecord> link_cables;
+    std::vector<LinkOfferRecord> link_offers;
 
     // The graph's own clock (nodus_headless_clock_start): a runtime thread ticking the top canvas in real time.
     std::thread clock;
@@ -823,7 +828,82 @@ int32_t register_recorded_link_dial(NodusHeadlessGraph* g, const NodusHeadlessGr
     return 1;
 }
 
+int32_t register_recorded_link_cable(NodusHeadlessGraph* g, const NodusHeadlessGraph::LinkCableRecord& r) {
+    if (!link_name_ok(r.id, 60) || !link_name_ok(r.hub, 60) || !link_name_ok(r.offered, 60) || r.id == r.hub) return 0;
+    nodus::link::LinkDialConfig config;
+    config.id = r.id; config.hub = r.hub; config.offered = r.offered;
+    std::string error;
+    if (!nodus::link::register_link_dialer(tool_registry_global(), std::move(config), &error)) {
+        std::fprintf(stderr, "nodus link %s: %s\n", r.id.c_str(), error.c_str());
+        return 0;
+    }
+    g->registered_links.push_back(r.id);
+    return 1;
+}
+int32_t offer_recorded_link(const NodusHeadlessGraph::LinkOfferRecord& r) {
+    const int kind = r.transport == "ws" ? 0 : r.transport == "wss" ? 1 : r.transport == "udp" ? 2 : -1;
+    return kind >= 0 && link_name_ok(r.id, 60) && link_name_ok(r.host, 100) &&
+        nodus::link::offer_link(r.id, r.hub, uint8_t(kind), r.host, r.port);
+}
+
 } // namespace
+
+extern "C" int32_t nodus_headless_link_hub(NodusHeadlessGraph* g, const char* link_id) {
+    if (!g || !g->ctx || g->parent || !link_id || !link_name_ok(link_id, 60)) return 0;
+    const std::string id = link_id, row = id + ".hub";
+    const int32_t receive = module_by_label(g, "link " + id + " control receive"), send = module_by_label(g, "link " + id + " control send");
+    if (receive < 0 || send < 0) return 0;
+    if (row_of(g, send, row) >= 0) return 1;
+    const int32_t from = row_of(g, receive, id + ".control.receive"), before = row_of(g, send, id + ".control.send");
+    const int32_t sorter = from < 0 || before < 0 ? -1 : nodus_headless_insert_row(g, receive, from + 1, "nodus.link.hub.sort", nullptr, 0);
+    const int32_t at = sorter < 0 ? -1 : nodus_headless_insert_row(g, send, before, row.c_str(), nullptr, 0);
+    if (at >= 0) {
+        NodusHeadlessFifoConfig fifo{};
+        fifo.token_bytes = 8; fifo.slots = 64; fifo.type_id = nodus_headless_abstract_tensor_type_id();
+        fifo.layout = 2; fifo.dtype = 16;
+        GP_CanvasEdgeDesc cable{};
+        cable.a_module = receive; cable.a_contact_idx = GP_CANVAS_ROW_PORT_CONTACT_BASE + sorter * GP_CANVAS_ROW_PORT_STRIDE;
+        cable.b_module = send; cable.b_contact_idx = GP_CANVAS_ROW_PORT_CONTACT_BASE + at * GP_CANVAS_ROW_PORT_STRIDE;
+        const int32_t edge = nodus_headless_add_edge(g, &cable, 0);
+        if (edge >= 0 && nodus_headless_configure_edge_fifo(g, edge, &fifo) && gp_canvas_set_module_batch(g->ctx, send, 16) &&
+            gp_canvas_set_module_batch(g->ctx, receive, 16)) return 1;
+        nodus_headless_remove_row(g, send, at, nullptr, 0);   // nothing half made: its cable goes with it
+    }
+    if (sorter >= 0) nodus_headless_remove_row(g, receive, sorter, nullptr, 0);
+    return 0;
+}
+
+extern "C" int32_t nodus_headless_hub_offer(NodusHeadlessGraph* g, const char* hub, const char* link_id, const char* transport,
+                                            const char* host, uint16_t port) {
+    if (!g || !g->ctx || !hub || !link_id || !transport || !host || !port) return 0;
+    NodusHeadlessGraph::LinkOfferRecord r{hub, link_id, transport, host, port};
+    if (!nodus_headless_link_hub(g, hub) || !offer_recorded_link(r)) return 0;
+    std::erase_if(g->link_offers, [&](const auto& o) { return o.id == r.id; });
+    g->link_offers.push_back(std::move(r));
+    return 1;
+}
+
+extern "C" int32_t nodus_headless_hub_cable(NodusHeadlessGraph* g, const char* hub, const char* link_id, const char* offered) {
+    if (!g || !g->ctx || !hub || !link_id || !offered) return 0;
+    for (const auto& r : g->link_cables) if (r.id == link_id) return r.hub == hub && r.offered == offered;
+    const NodusHeadlessGraph::LinkCableRecord r{hub, link_id, offered};
+    if (!nodus_headless_link_hub(g, hub) || !register_recorded_link_cable(g, r)) return 0;
+    if (!nodus_headless_compose_link_tables(g, link_id, 0)) {
+        nodus::link::unregister_link(tool_registry_global(), r.id);
+        std::erase(g->registered_links, r.id);
+        return 0;
+    }
+    g->link_cables.push_back(r);
+    return 1;
+}
+
+extern "C" int32_t nodus_headless_hub_peer(const char* link_id, uint64_t* out9) {
+    nodus::link::LinkPeerState s;
+    if (!link_id || !out9 || !nodus::link::link_peer_state(link_id, &s)) return 0;
+    out9[0] = uint64_t(s.state);
+    std::copy(s.counts.begin(), s.counts.end(), out9 + 1);
+    return 1;
+}
 
 extern "C" int32_t nodus_headless_open_link_dial(NodusHeadlessGraph* g, const char* tool_id, const char* transport,
                                                  const char* host, uint16_t port, const char* name, const char* key_file) {
@@ -1126,6 +1206,8 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
     // its tables name resolve as they load (run_canvas registered --link-host before its load for the same reason).
     std::vector<NodusHeadlessGraph::LinkHostRecord> trailer_links;
     std::vector<NodusHeadlessGraph::LinkDialRecord> trailer_dials;
+    std::vector<NodusHeadlessGraph::LinkCableRecord> trailer_cables;
+    std::vector<NodusHeadlessGraph::LinkOfferRecord> trailer_offers;
     {
         std::ifstream ifs(path, std::ios::binary);
         std::string line;
@@ -1154,6 +1236,21 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
                 if (!r.key_file.empty() && r.key_file[0] == ' ') r.key_file.erase(0, 1);
                 r.port = static_cast<uint16_t>(port);
                 trailer_dials.push_back(std::move(r));
+                continue;
+            }
+            if (line.rfind("LINK_CABLE ", 0) == 0 || line.rfind("LINK_OFFER ", 0) == 0) {
+                std::istringstream ss(line.substr(11));
+                const bool cable = line[5] == 'C';
+                NodusHeadlessGraph::LinkCableRecord c;
+                NodusHeadlessGraph::LinkOfferRecord o;
+                unsigned long port = 1;
+                if (cable ? !(ss >> c.hub >> c.id >> c.offered) : !(ss >> o.hub >> o.id >> o.transport >> o.host >> port) || !port || port > 65535) {
+                    std::fprintf(stderr, "nodus_headless_load_file: malformed record: %s\n", line.c_str());
+                    return 0;
+                }
+                o.port = static_cast<uint16_t>(port);
+                if (cable) trailer_cables.push_back(std::move(c));
+                else trailer_offers.push_back(std::move(o));
                 continue;
             }
             if (line.rfind("LINK_HOST ", 0) != 0) continue;
@@ -1186,6 +1283,14 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
             std::fprintf(stderr, "nodus_headless_load_file: cannot open LINK_DIAL %s\n", r.id.c_str());
             return 0;
         }
+    std::erase_if(trailer_cables, [&](const auto& r) {
+        return std::any_of(g->link_cables.begin(), g->link_cables.end(), [&](const auto& h) { return h.id == r.id; });
+    });
+    for (const auto& r : trailer_cables)
+        if (!register_recorded_link_cable(g, r)) {
+            std::fprintf(stderr, "nodus_headless_load_file: cannot open LINK_CABLE %s\n", r.id.c_str());
+            return 0;
+        }
     int32_t rc;
     {
         ScopedModuleRoot root(g->ctx, std::string(path) + ".modules", false);
@@ -1193,6 +1298,15 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
     }
     if (!rc) return 0;
     for (auto& r : trailer_dials) g->link_dials.push_back(std::move(r));
+    for (auto& r : trailer_cables) g->link_cables.push_back(std::move(r));
+    for (auto& r : trailer_offers) {
+        if (!offer_recorded_link(r)) {
+            std::fprintf(stderr, "nodus_headless_load_file: cannot offer %s on hub %s\n", r.id.c_str(), r.hub.c_str());
+            continue;
+        }
+        std::erase_if(g->link_offers, [&](const auto& o) { return o.id == r.id; });
+        g->link_offers.push_back(std::move(r));
+    }
     if (append) {
         for (auto& r : trailer_links) {
             bool held = false;
@@ -1803,6 +1917,9 @@ extern "C" int32_t nodus_headless_save_file(NodusHeadlessGraph* g, const char* p
     g->contract_ports.write_trailer(trailer);
     for (const auto& r : g->link_dials)
         trailer << "LINK_DIAL " << r.id << " " << r.transport << " " << r.host << " " << r.port << " " << r.name << " " << r.key_file << "\n";
+    for (const auto& r : g->link_cables) trailer << "LINK_CABLE " << r.hub << " " << r.id << " " << r.offered << "\n";
+    for (const auto& r : g->link_offers)
+        trailer << "LINK_OFFER " << r.hub << " " << r.id << " " << r.transport << " " << r.host << " " << r.port << "\n";
     for (const auto& r : g->link_hosts)   // the key stays in its file; the record names the file
         trailer << "LINK_HOST " << r.id << " " << r.name << " " << r.port << " " << r.flags << " " << r.key_file << "\n";
     // The contract pairs this canvas's rows are: a row "<prefix>.market" or "<prefix>.worker" is the process-owned

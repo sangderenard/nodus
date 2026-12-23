@@ -6,6 +6,7 @@
 // address that is not held and overwrites one that is; a Write of another size is refused; the results arrive on the
 // settled pin in the order the packets came; packets and pads mixed on one stack are all taken.
 #include "nodus_link_volunteer_lane.h"
+#include "nodus_work_records.h"
 #include "tensor_state_library_tool.h"
 #include "gpu_work_row_tool.h"
 #include "tool_registry.h"
@@ -15,10 +16,14 @@
 #include <cstring>
 #include <deque>
 #include <ctime>
+#include <chrono>
+#include <thread>
 #include <vector>
 
 namespace {
 using Library = nodus::gpu::TensorStateLibraryTool;
+namespace link=nodus::link;
+namespace work=nodus::work;
 constexpr std::uint64_t kCard = 31, kAddress = 4001;
 
 struct Pins {
@@ -305,6 +310,124 @@ void program_card_quota() {
     check(pins.settled.size()==1 && !pins.settled.front()[3],"ordinary CPU card remains unchanged");
     library.shutdown();
 }
+
+// Orders of a law leave with their tensors, on the port of the law worker they are for, and the answer's outputs land in
+// this library's own states. The two workers here are the test's: pins 2 and 3.
+struct LawPins {
+    std::deque<std::uint64_t> settled;             // status of each settled order, by its work id's order
+    std::deque<std::uint64_t> sent[2];
+    std::size_t room[2]{64,64};
+};
+int32_t law_publish(void* host, int32_t pin, const void* data, std::size_t bytes) {
+    auto& pins=*static_cast<LawPins*>(host);
+    std::uint64_t words[4]{};
+    if(bytes>sizeof(words))return 0;
+    std::memcpy(words,data,bytes);
+    if(pin==2 || pin==3) {
+        if(pins.sent[pin-2].size()>=pins.room[pin-2])return 0;
+        pins.sent[pin-2].push_back(words[0]);
+        return 1;
+    }
+    if(bytes==sizeof(Library::Settled) && words[2]){pins.settled.push_back(words[2]);pins.settled.push_back(words[3]);}
+    return 1;
+}
+void law_orders() {
+    constexpr std::uint64_t program=0x71,a=Library::kLawTargetBase,b=a+1,base=9000;
+    const work::LawBuffer four{NODUS_DTYPE_F32,{4}},one{NODUS_DTYPE_F32,{1}};
+    const std::vector<Library::Law> laws{{program,{four,one},{four}}};
+    Library library;
+    library.configure(64ull<<20,{},false);
+    library.configure_worker_ports({a,b});
+    library.configure_program_targets({{program,{a,b}}});
+    check(library.configure_laws(laws,2,80),"a law's buffers are declared");
+    library.initialize({});
+    check(std::strcmp(library.row_port(2).name,"law_0_work")==0 && std::strcmp(library.row_port(3).name,"law_1_work")==0,
+          "each law worker has a named port");
+    LawPins pins;
+    ToolRowPortAccess ports{&pins,law_publish,consume,can_publish,nullptr};
+    const auto run=[&](const std::vector<std::uint64_t>& tokens={}) {
+        RawStackFrame frame{};raw_stack_init_frame(frame,4096);
+        for(const auto t:tokens)raw_stack_push_abstract_tensor(frame,{t});
+        ToolStackContext context{};context.stack.raw=&frame;
+        ToolRowPortAccess quiet=ports;quiet.consume=[](void*,int32_t,void*,std::size_t,std::size_t*)->int32_t{return 0;};
+        context.row_ports=&quiet;
+        library.execute_stack(context);raw_stack_free_mask(frame);if(frame.backend)gp_mem_backend_release(frame.backend);
+    };
+    const auto floats=[](const std::vector<float>& v){
+        std::vector<std::uint8_t> bytes(v.size()*4);std::memcpy(bytes.data(),v.data(),bytes.size());return bytes;};
+    run({packet(1,0,{})});
+    const auto order=[&](std::uint64_t id,std::uint64_t at) {
+        const std::uint64_t shape[]{7},words[]{kCard,at,1,id,0,0,program};
+        const auto t=nodus_tensor_create(NODUS_DTYPE_U64,1,shape);nodus_tensor_write(t,0,words,sizeof(words));run({t});
+    };
+    const auto states=[&](std::uint64_t at,float scale) {
+        run({packet(8,at+1,floats({scale}))});run({packet(8,at,floats({1,2,3,4}))});
+    };
+    const auto take=[&](int worker) {
+        link::WorkItem item;
+        if(pins.sent[worker].empty())return item;
+        const auto t=pins.sent[worker].front();pins.sent[worker].pop_front();
+        link::decode_work(link::tensor_of(t).bytes,item);nodus_tensor_destroy(t);return item;
+    };
+    const auto answer=[&](const link::WorkItem& item,std::uint64_t status=0,std::size_t extra=0) {
+        link::WorkOutputs out;out.id=item.id;out.status=status;out.ms=1;
+        if(item.inputs.size()==2) {
+            float v[4],s;std::memcpy(v,item.inputs[0].bytes.data(),16);std::memcpy(&s,item.inputs[1].bytes.data(),4);
+            std::vector<float> y;for(const auto x:v)y.push_back(x*s);
+            y.resize(4+extra);
+            if(!status)out.state.push_back({item.outputs.at(0),floats(y)});
+        }
+        run({link::handle_of(link::tensor1(NODUS_DTYPE_U8,link::encode_outputs(out)))});
+    };
+    const auto held=[&](std::uint64_t at,std::vector<float> wanted) {
+        const auto loan=library.borrow_cpu(kCard,at,false);
+        return loan && loan.bytes()==wanted.size()*4 && std::memcmp(loan.data(),wanted.data(),loan.bytes())==0;
+    };
+    states(base,3);order(1,base);
+    const auto first=take(pins.sent[0].empty()?1:0);
+    check(first.id==1 && first.definition==program && first.inputs.size()==2 && first.inputs[0].bytes==floats({1,2,3,4}) &&
+          first.inputs[1].shape==std::vector<std::uint64_t>{1} && first.outputs==std::vector<std::uint64_t>{base+2},
+          "an order leaves with its input tensors in it");
+    answer(first);
+    check(pins.settled==std::deque<std::uint64_t>{1,0} && held(base+2,{3,6,9,12}) && !library.cycle_counts().outstanding,
+          "the answer's outputs land in this library's states and the order settles");
+    answer(first);
+    check(pins.settled.size()==2,"a second answer of the same order counts for nothing");
+    pins.settled.clear();order(2,base+100);
+    check(pins.settled==std::deque<std::uint64_t>{2,Library::kTerminalWorkFailure} && pins.sent[0].empty() && pins.sent[1].empty(),
+          "an order whose inputs are not here fails without being sent");
+    pins.settled.clear();order(3,base);
+    answer(take(pins.sent[0].empty()?1:0),0,1);
+    check(pins.settled==std::deque<std::uint64_t>{3,Library::kTerminalWorkFailure} && held(base+2,{3,6,9,12}),
+          "an answer of another size is refused and changes nothing");
+    pins.settled.clear();pins.room[0]=0;
+    for(std::uint64_t id=10;id<12;++id)order(id,base);
+    check(pins.sent[1].size()==2,"a worker with no room passes its orders to the other");
+    order(12,base);
+    check(pins.sent[1].size()==2 && library.cycle_counts().queued==1,"no more than the set number are out at one worker");
+    pins.room[0]=64;run();
+    check(pins.sent[0].size()==1,"waiting work leaves as soon as there is room");
+    answer(take(0));answer(take(1));answer(take(1));
+    check(pins.settled.size()==6 && !library.cycle_counts().outstanding && !library.cycle_counts().queued,"all three settle");
+    // The worker the order went to says nothing: it goes to the other one, once the patience set above is over.
+    pins.settled.clear();order(20,base);
+    const int silent=pins.sent[0].empty()?1:0;
+    const auto lost=take(silent);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));run();
+    const auto again=take(1-silent);
+    check(lost.id==20 && again.id==20 && again.inputs[0].bytes==lost.inputs[0].bytes,"unanswered work goes to another worker");
+    order(21,base);
+    check(pins.sent[silent].empty() && pins.sent[1-silent].size()==1,"a silent worker is the last choice for a while");
+    answer(again);answer(lost);answer(take(1-silent));
+    check(pins.settled==std::deque<std::uint64_t>{20,0,21,0},"whichever answer is first counts, once");
+    MemoryOutputArchive saved;
+    check(library.serialize(saved),"law settings are saved");
+    Library reopened;
+    MemoryInputArchive in(saved.bytes);
+    MemoryOutputArchive twice;
+    check(reopened.deserialize(in) && reopened.serialize(twice) && twice.bytes==saved.bytes,"and come back the same");
+    library.shutdown();
+}
 }  // namespace
 
 int main() {
@@ -494,6 +617,7 @@ int main() {
     linked_volunteer();
     malformed_remote_output();
     program_card_quota();
+    law_orders();
     std::printf("%d failures\n", failures);
     return failures;
 }

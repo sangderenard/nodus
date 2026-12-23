@@ -156,7 +156,8 @@ enum class Channel : uint8_t { Control = 1, Bulk = 2 };
 enum class Role : uint8_t { Host = 1, Dialer = 2 };
 // Contract = one 72-byte contract-negotiator frame (contract_socket.h WireSocket encoding) in the payload: the work
 // market carried over the link (volunteer case a11b5c9b1be74c9b9fb684790f7fd5a3, stage 1).
-enum class ControlKind : uint16_t { Instruction = 1, Api = 2, Metric = 3, Receipt = 4, Contract = 5 };
+// Hub = the two top canvases introducing and watching the cables between them (module_library/source/tools/link_hub.cpp).
+enum class ControlKind : uint16_t { Instruction = 1, Api = 2, Metric = 3, Receipt = 4, Contract = 5, Hub = 6 };
 // Pause and Resume (header only, stream 0) are the receiver's: its buffer is filling, or has room again. A paused sender
 // finishes the tensor it began and begins no other. Sent only to a peer that said it knows them (nodus_link_endpoint.h).
 enum class BulkKind : uint16_t { Begin = 1, Chunk = 2, End = 3, Abort = 4, Pause = 5, Resume = 6 };

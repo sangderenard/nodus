@@ -20,6 +20,9 @@
 //   --open-routed-link ID:PREFIX:PORT:KEYFILE   the same, and its line is kept in the front's route map (--link-route-map)
 //   --keep-link ID:TRANSPORT:HOST:PORT:PREFIX:KEYFILE   a link this side dials and dials again whenever it closes; TRANSPORT
 //   is ws, wss, udp-host or udp-dialer (nodus_headless_open_link_dial)
+//   --hub-offer HUB:ID:TRANSPORT:HOST:PORT   the peer of link HUB may have link ID, dialed there; TRANSPORT is ws, wss or udp
+//   --hub-cable HUB:ID:OFFERED   opens link ID here as the one the peer of link HUB offers as OFFERED: no address, no key
+//   (nodus_headless_hub_offer, nodus_headless_hub_cable; both are saved with the canvas)
 //   --offer-worker ID:FILE.json   offers this machine's processors on link ID for the laws FILE lists: one program, or a
 //   list of them, each {id, library, entry, inputs, outputs[, concurrent]} with the library beside the file
 //   --new-canvas   starts from an empty canvas when the --canvas file does not exist yet
@@ -93,6 +96,10 @@ struct Options {
     std::vector<Cron> crons;
     std::vector<LinkHost> link_hosts, open_links;
     std::vector<LinkDial> keep_links;
+    struct HubOffer { std::string hub, id, transport, host; uint16_t port = 0; };
+    struct HubCable { std::string hub, id, offered; };
+    std::vector<HubOffer> hub_offers;
+    std::vector<HubCable> hub_cables;
     std::vector<std::pair<std::string, std::string>> offer_workers;   // link id, the file naming the laws
     std::vector<std::string> share_graphs;
     struct ViewGraph { std::string id, name; int period_ms; };
@@ -186,7 +193,7 @@ inline std::string json_string(const std::string& s) {
 // with run_canvas's message; the caller prints it and exits 2.
 inline bool parse(int argc, char** argv, Options& o) {
     static const std::set<std::string> kValued = {"--canvas", "--rate", "--ticks", "--acquire", "--compile-host", "--cron",
-        "--link-host", "--open-link", "--open-routed-link", "--keep-link", "--offer-worker", "--share-graph", "--view-graph", "--compile-python", "--turing-root", "--module-library-root", "--console-port", "--console-token-file",
+        "--link-host", "--open-link", "--open-routed-link", "--keep-link", "--hub-offer", "--hub-cable", "--offer-worker", "--share-graph", "--view-graph", "--compile-python", "--turing-root", "--module-library-root", "--console-port", "--console-token-file",
         "--nodus-root", "--link-route-map", "--prebuilt-tools"};
     static const std::set<std::string> kFlags = {"--compile-adopt", "--offscreen","--save-state-on-exit", "--new-canvas"};
     bool any = false;
@@ -221,6 +228,17 @@ inline bool parse(int argc, char** argv, Options& o) {
             if (p.size() != 6 || p[5].empty() || !detail::digits(p[3]) || std::stoull(p[3]) == 0 || std::stoull(p[3]) > 65535)
                 throw std::invalid_argument("--keep-link expects ID:TRANSPORT:HOST:PORT:PREFIX:KEYFILE, got '" + value + "'");
             o.keep_links.push_back({p[0], p[1], p[2], uint16_t(std::stoull(p[3])), p[4], p[5]});
+        }
+        else if (name == "--hub-offer") {
+            const auto p = detail::split_first(value, 4);
+            if (p.size() != 5 || !detail::digits(p[4]) || std::stoull(p[4]) == 0 || std::stoull(p[4]) > 65535)
+                throw std::invalid_argument("--hub-offer expects HUB:ID:TRANSPORT:HOST:PORT, got '" + value + "'");
+            o.hub_offers.push_back({p[0], p[1], p[2], p[3], uint16_t(std::stoull(p[4]))});
+        }
+        else if (name == "--hub-cable") {
+            const auto p = detail::split_first(value, 2);
+            if (p.size() != 3) throw std::invalid_argument("--hub-cable expects HUB:ID:OFFERED, got '" + value + "'");
+            o.hub_cables.push_back({p[0], p[1], p[2]});
         }
         else if (name == "--offer-worker") {
             const auto p = detail::split_first(value, 1);
@@ -353,6 +371,12 @@ public:
                 if (!nodus_headless_open_link_dial(g_, l.id.c_str(), l.transport.c_str(), l.host.c_str(), l.port, l.prefix.c_str(), l.key_file.c_str()))
                     throw std::runtime_error("the link could not be opened: " + l.id);
             }
+            for (const auto& h : o_.hub_offers)
+                if (!nodus_headless_hub_offer(g_, h.hub.c_str(), h.id.c_str(), h.transport.c_str(), h.host.c_str(), h.port))
+                    throw std::runtime_error("link " + h.id + " could not be offered on hub " + h.hub);
+            for (const auto& h : o_.hub_cables)
+                if (!nodus_headless_hub_cable(g_, h.hub.c_str(), h.id.c_str(), h.offered.c_str()))
+                    throw std::runtime_error("link " + h.id + " could not be opened over hub " + h.hub);
             for (const auto& [link, file] : o_.offer_workers) {
                 std::ifstream in(file, std::ios::binary);
                 const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
