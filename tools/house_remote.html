@@ -52,6 +52,7 @@
   <button data-live-key="w">Forward</button><button data-live-key="s">Back</button><button data-live-key="a">Left</button><button data-live-key="d">Right</button>
   <button data-live-key=" ">Jump</button><button data-live-key="c">Crouch</button><button data-live-action="16">Use</button><button data-live-action="32">Fire</button>
 </div>
+<div id="house-down" role="alert" hidden style="position:fixed;top:10px;left:50%;transform:translateX(-50%);z-index:50;padding:8px 18px;border-radius:6px;background:#a3182a;color:#fff;font-weight:600;box-shadow:0 2px 12px #000a"></div>
 <div id="status" role="status">Waiting for the house</div>
 <div id="exits" aria-label="Available destinations"></div>
 <button id="respawn" hidden>Respawn at the starting point</button>
@@ -233,6 +234,24 @@
     event.preventDefault();liveFov=Math.max(20,Math.min(100,liveFov+Math.sign(event.deltaY)*3));
     liveRenderer?.setView({...livePose,fov:liveFov});
   },{passive:false});
+  // Whether the house itself is there: its server can answer for it, or not answer either.
+  {
+    const note=document.querySelector("#house-down");let since=0,wasLive=false;
+    const check=async()=>{
+      let up=false,server=true;
+      try{const r=await fetch("api/house",{cache:"no-store",signal:AbortSignal.timeout(5000)});up=r.ok&&(await r.json()).up;}catch(_){server=false;}
+      if(!up){
+        since||=Date.now();wasLive||=!!liveSession;const s=Math.round((Date.now()-since)/1000);
+        note.textContent=`${server?"The house is down":"The server is not answering"}${s>2?` (${s<90?s+" s":Math.round(s/60)+" min"})`:""}. This page will carry on when it is back.`;
+        note.hidden=false;
+      } else if(since) {
+        since=0;note.hidden=!wasLive;
+        if(wasLive){note.textContent="The house is back. Leave live and go live again to rejoin it.";wasLive=false;setTimeout(()=>{if(!since)note.hidden=true;},15000);}
+      }
+      setTimeout(check,document.hidden?10000:3000);
+    };
+    void check();
+  }
   async function pollLiveState(session) {
     if(liveSession!==session)return;
     try {

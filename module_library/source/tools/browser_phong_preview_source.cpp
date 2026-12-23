@@ -18,7 +18,7 @@ public:
     void render(RenderContext&) override{}
     bool serialize(OutputArchive& out) const override{return settings_.serialize(out);}
     bool deserialize(InputArchive& in) override{return !row_&&settings_.deserialize(in);}
-    int32_t row_port_count() const override{return settings_.browser_live?9:5;}
+    int32_t row_port_count() const override{return settings_.browser_live?11:5;}
     ToolRowPort row_port(int32_t pin) const override {
         if(pin==0)return {ToolPortKind::Argument,0.f,.2f,"qualified browser",settings_.browser_live?sizeof(BrowserLiveJoin):sizeof(BrowserPreviewJoin)};
         if(pin==1)return {ToolPortKind::Return,1.f,.2f,"preview library order",8};
@@ -29,6 +29,8 @@ public:
             if(pin==5)return {ToolPortKind::Return,1.f,.96f,"live mode event",sizeof(PlaybackEvent)};
             if(pin==6)return {ToolPortKind::Argument,0.f,.97f,"keyed actor camera",sizeof(MapActorMovement)};
             if(pin==7)return {ToolPortKind::Argument,0.f,.98f,"live geometry reference",sizeof(RecordedGeometryReference)};
+            if(pin==9)return {ToolPortKind::Return,1.f,.98f,"live geometry request",sizeof(RecordedGeometryReference)};
+            if(pin==10)return {ToolPortKind::Argument,0.f,.985f,"live geometry",8};
             if(pin==8)return {ToolPortKind::Argument,0.f,.99f,"live actor leave",sizeof(BrowserPreviewJoin)};
         }
         return {};

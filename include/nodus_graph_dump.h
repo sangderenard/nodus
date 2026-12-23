@@ -467,17 +467,22 @@ function live(){ const legend=document.getElementById('legend'), hold=document.c
   // Held: A becomes this moment and B the live house, compared. Nine are kept; the oldest one not being looked at goes.
   hold.textContent='Hold this reading as A'; hold.disabled=true; bar.insertBefore(hold,legend); legend.textContent='Asking the house for its readings...';
   hold.onclick=()=>{ PAGES.push({...PAGES[0],label:'Held '+new Date().toLocaleTimeString()}); if(PAGES.length>10) PAGES.splice(1,1); list(PAGES.length-1,0); selV.value='edgediff'; show(); };
+  // The house can stop while its last reading is on the screen: say so over it, until it answers again.
+  const gone=document.createElement('div'); gone.style.cssText='position:fixed;top:64px;left:50%;transform:translateX(-50%);z-index:9;padding:8px 18px;border-radius:6px;background:#a3182a;color:#fff;font:600 15px system-ui;box-shadow:0 2px 12px #000a'; gone.hidden=true; gone.setAttribute('role','alert'); document.body.append(gone);
+  let since=0; const away=(down,why)=>{ if(!down){ if(away.on){ away.on=false; gone.hidden=true; since=0; if(PAGES.length) show(); } return; } if(!since) since=Date.now()-1000*(down===true?0:+down);
+    const s=Math.round((Date.now()-since)/1000); gone.textContent=why+' for '+(s<90?s+' s':Math.round(s/60)+' min')+(PAGES.length?'. This is its last reading.':'.'); gone.hidden=false; if(!away.on){ away.on=true; if(PAGES.length) show(); } }; live.away=away;
   async function look(){ const mine=++turn; try{ if(!document.hidden){ const r=await fetch(LIVE+'?every='+every.value+'&have='+version,{cache:'no-store'});
         if(mine!==turn) return;
+        if(r.status===202){ const told=await r.json(); away(told.down===null||told.down===undefined?false:String(told.down),'The house has been down'); } else away(r.headers.get('X-Graph-Down')||(r.status>=500),'The house has been down');
         if(r.status===200){ version=r.headers.get('X-Graph-Version'); kept.mayEdit=r.headers.get('X-Graph-Edit')==='1'; const p=await r.json();
           const next=step(p); if(next.ticks){ prepare(next); next.label='Live'; const first=!PAGES.length; PAGES[0]=next; if(first){ list(0,0); hold.disabled=false; } if(shown().includes(next)) show(); } }
         else if(r.status!==204&&!PAGES.length) legend.textContent=r.status===202?'The house is starting to listen to its edges...':'The house is not giving readings just now.'; } }
-    catch(e){ if(!PAGES.length) legend.textContent='The house did not answer.'; }
+    catch(e){ away(true,'The server has not answered'); }
     if(mine===turn) timer=setTimeout(look,document.hidden?3000:1500); }
   PAGES.length=0; list(0,0); selV.value='edgesa'; look(); }
 // The runs the chosen view draws, the one it is laid out by first.
 function shown(){ const A=PAGES[+selA.value], B=PAGES[+selB.value]; return {a:[A],edgesa:[A],b:[B],edges:[B]}[selV.value]||(selV.value==='ab'?[A,B]:[B,A]); }
-const tagged=(name,p)=>typeof LIVE==='undefined'?'':'<b style="color:'+(p===PAGES[0]?'#5fe08a':'#ffc46b')+'">'+name+': '+(p===PAGES[0]?'\u25cf LIVE':p.label)+'</b> over '+(p.run<10?p.run.toFixed(1):p.run.toFixed(0))+' s  ';
+const tagged=(name,p)=>typeof LIVE==='undefined'?'':'<b style="color:'+(p===PAGES[0]?(live.away&&live.away.on?'#ff7a7a':'#5fe08a'):'#ffc46b')+'">'+name+': '+(p===PAGES[0]?(live.away&&live.away.on?'LAST READING, house down':'\u25cf LIVE'):p.label)+'</b> over '+(p.run<10?p.run.toFixed(1):p.run.toFixed(0))+' s  ';
 function show(){ stopEdges(); const maps=document.getElementById('maps');
   const A=PAGES[+selA.value], B=PAGES[+selB.value], v=selV.value, W=window.innerWidth, H=window.innerHeight-100;
   const legend=document.getElementById('legend');

@@ -304,7 +304,7 @@ class GraphInspector:
         self.report, self.renew, self.clock = Path(report), renew, clock
         self.lock = threading.Lock()
         self.renewed = None
-        self.failure = None
+        self.failure = self.down_since = None   # why the house did not answer, and since when
         self.renewing = False
         self.seen = self.body = self.shell = self.own = None   # `own`: the body without linked instances' graphs
         self.wanted, self.every = {}, None   # each spacing asked for and when last; the one the house was told
@@ -317,6 +317,12 @@ class GraphInspector:
             failure = str(error)
         with self.lock:
             self.failure, self.renewing = failure, False
+            self.down_since = None if failure is None else self.down_since or self.clock()
+
+    def down(self):
+        """How long the house has not answered, in seconds, or None while it does."""
+        with self.lock:
+            return None if self.down_since is None else max(0, self.clock() - self.down_since)
 
     def watched(self, every=USUAL):
         """Somebody is looking, for a reading each `every` seconds: the house is told the shortest anyone wants, at most
@@ -326,7 +332,7 @@ class GraphInspector:
             self.wanted[every] = now
             self.wanted = {e: at for e, at in self.wanted.items() if now - at < 10}
             shortest = min(self.wanted)
-            if self.renewing or shortest == self.every and now - self.renewed < RENEW_SECONDS:
+            if self.renewing or shortest == self.every and now - self.renewed < (RENEW_SECONDS if self.failure is None else 1.5):
                 return
             self.renewed, self.renewing, self.every = now, True, shortest
         threading.Thread(target=self._renew, args=(shortest,), daemon=True).start()
@@ -416,14 +422,18 @@ def serve(handler, inspector):
             if not EVERY[0] <= every <= EVERY[1]:
                 return handler.json(400, {"error": "Ask for readings 1 to 300 seconds apart"})
             body, version = inspector.latest(every, linked=may_edit(handler, inspector))
+            down = inspector.down()
+            away = {} if down is None else {"X-Graph-Down": str(int(down))}   # what is shown is the last there was
             if body is not None and asked.get("have") == [version]:
                 handler.send_response(204)
                 handler.send_header("Cache-Control", "no-store")
+                for name, value in away.items():
+                    handler.send_header(name, value)
                 return handler.end_headers()
             if body is None:
-                return handler.json(202, {"state": version})
+                return handler.json(202, {"state": version, "down": down})
             kind, headers = "application/json", {"Content-Encoding": "gzip", "X-Graph-Version": version,
-                                                 "X-Graph-Edit": "1" if may_edit(handler, inspector) else "0"}
+                                                 "X-Graph-Edit": "1" if may_edit(handler, inspector) else "0", **away}
     except (OSError, ValueError):
         return handler.json(503, {"error": "No graph report is being written"})
     handler.send_response(200)

@@ -1213,6 +1213,10 @@ def handler_for(transport, recordings, public_game=False, inspector=None):
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 return self.wfile.write(body)
+            if self.path == "/api/house":
+                with transport.lock:
+                    up = transport.native_ready()
+                return self.json(200, {"up": bool(up)})
             if self.path.split("?", 1)[0] in ("/graph/row", "/api/graph/row"):
                 return house_rows.serve(self, inspector) if inspector else self.json(404, {"error": "No graph report here"})
             if self.path.split("?", 1)[0] in ("/graph", "/api/graph"):
