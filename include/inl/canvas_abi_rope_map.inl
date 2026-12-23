@@ -6034,8 +6034,15 @@ extern "C" int gp_canvas_remove_module_row(GP_CanvasContext* ctx_, int module_id
     return 1;
 }
 
+extern "C" int gp_canvas_module_row_apart(GP_CanvasContext* ctx_, int module_idx, int row) {
+    auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!ctx || module_idx < 0 || row < 0 || module_idx >= static_cast<int>(ctx->module_plugin_instances.size())) return 0;
+    const auto& insts = ctx->module_plugin_instances[static_cast<size_t>(module_idx)];
+    return row < static_cast<int>(insts.size()) && nodus::is_row_apart(insts[static_cast<size_t>(row)].get()) ? 1 : 0;
+}
+
 extern "C" int gp_canvas_replace_module_row(GP_CanvasContext* ctx_, int module_idx, int row, const char* plugin_id,
-                                            int* out_fresh, char* error, int error_capacity) {
+                                            const void* process, int* out_fresh, char* error, int error_capacity) {
     const auto fail = [&](const char* why) {
         if (error && error_capacity > 0) std::snprintf(error, static_cast<size_t>(error_capacity), "%s", why);
         return 0;
@@ -6049,6 +6056,13 @@ extern "C" int gp_canvas_replace_module_row(GP_CanvasContext* ctx_, int module_i
         rows[static_cast<size_t>(row)].tool_origin != ModuleToolOrigin::Plugin) return fail("not a plugin row");
     auto& old = insts[static_cast<size_t>(row)];
     if (old->nested_canvas()) return fail("the row holds a canvas");
+    if (process) {
+        const auto* entry = tool_registry_global().find(plugin_id);
+        const auto& graph = ctx->graph;
+        const auto* object = graph && module_idx < static_cast<int>(graph->module_object.size()) ? graph->module_object[static_cast<size_t>(module_idx)].get() : nullptr;
+        const std::string no = nodus::why_not_apart(*old, entry ? entry->library_path : "", object ? static_cast<size_t>(object->table_class().bytes) : 0);
+        if (!no.empty()) return fail(("it cannot run in a process of its own: " + no).c_str());
+    }
     MemoryOutputArchive state;
     bool saved = false;
     // Neither version may bring the graph down here: the present one may be the one that failed, the new one is untried.
@@ -6060,7 +6074,9 @@ extern "C" int gp_canvas_replace_module_row(GP_CanvasContext* ctx_, int module_i
     std::remove_reference_t<decltype(old)> gone;
     try {
         if (!nodus::guarded([&] { done = [&]() -> int {
-        auto made = tool_registry_global().create(plugin_id);
+        std::remove_reference_t<decltype(old)> made;
+        if (process) made = nodus::row_apart(*static_cast<const std::shared_ptr<nodus::RowProcess>*>(process));
+        else made = tool_registry_global().create(plugin_id);
         if (!made) return fail("the new version makes no row");
         ToolInitContext tctx{};
         tctx.user = reinterpret_cast<void*>(static_cast<intptr_t>(module_idx));
@@ -6081,6 +6097,7 @@ extern "C" int gp_canvas_replace_module_row(GP_CanvasContext* ctx_, int module_i
         old = std::move(made);
         return 1;
         }(); }, why)) return fail(("the new version failed while it was made: " + why).c_str());
+    } catch (const std::exception& e) { return fail((std::string("the new version failed while it was made: ") + e.what()).c_str());
     } catch (...) { return fail("the new version failed while it was made"); }
     if (!done) return 0;
     try { (void)nodus::guarded([&] { gone.reset(); }, why); } catch (...) {}   // one that failed may not come apart either; it is left

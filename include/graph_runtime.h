@@ -25,6 +25,7 @@
 // with a live canvas, not a graph-execution concern in the headless sense).
 
 #include "row_guard.h"
+#include "row_process.h"
 #include <functional>
 #include <memory>
 #include <mutex>

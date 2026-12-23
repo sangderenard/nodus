@@ -6,7 +6,8 @@ GET  /api/graph/row?id=<row>&file=<path>[&version=<commit>]     one file's text,
 GET  /api/graph/row?id=<row>&from=<commit>&to=<commit>          what changed between two versions
 POST /api/graph/row  {"id", "do": "save", "file", "text", "seen"}        write a file nobody changed since it was read
                      {"id", "do": "build", "note"}                       build it apart from the house, as a version
-                     {"id", "do": "run", "version", "ticks", "empty", "guard"}    the house takes that version's library
+                     {"id", "do": "run", "version", "ticks", "empty", "guard", "apart"}    the house takes that version's
+                     library; "apart": each row in a process of its own (row_process.h), always guarded
                      {"id", "do": "guard", "on"}                         a failing row pauses its table, or not (row_guard.h)
                      {"id", "do": "state"}                               how the last build and the last change went
 
@@ -131,7 +132,7 @@ class Rows:
         files = self.files(main)
         versions = self.history(main)
         now = Path(found["library"]).name
-        return {"id": row, "rows": found["rows"], "last": found.get("last"), "library": now, "guarded": found.get("guarded", 0), "failed": found.get("failed", 0),
+        return {"id": row, "rows": found["rows"], "last": found.get("last"), "library": now, "guarded": found.get("guarded", 0), "failed": found.get("failed", 0), "apart": found.get("apart", 0),
                 "runs": next((v["version"] for v in versions if v["library"] == now), None), "versions": versions,
                 "files": [{"file": self.name(f), "why": self.why_not(f, main)} for f in files], "job": self.job}
 
@@ -215,15 +216,15 @@ class Rows:
         threading.Thread(target=work, daemon=True).start()
         return job
 
-    def run(self, row, version, ticks, empty, guard=True):
-        if not isinstance(version, str) or not COMMIT.fullmatch(version) or type(ticks) is not int or not 0 <= ticks <= 3600 or type(empty) is not bool or type(guard) is not bool:
+    def run(self, row, version, ticks, empty, guard=True, apart=False):
+        if not isinstance(version, str) or not COMMIT.fullmatch(version) or type(ticks) is not int or not 0 <= ticks <= 3600 or type(empty) is not bool or type(guard) is not bool or type(apart) is not bool:
             raise Refused(400, "Name a version and up to 3600 ticks")
         found = self.running(row)
         library = self.library(self.history(self.main(found)), version)
         with self.port() as house:
-            status, value, _ = house.ask(REPLACE_ROWS, f"{row}\n{library}".encode(), a=ticks, b=int(empty) + 2 * int(guard))
+            status, value, _ = house.ask(REPLACE_ROWS, f"{row}\n{library}".encode(), a=ticks, b=int(empty) + 2 * int(guard) + 4 * int(apart))
         if status != 1:
-            raise Refused(409, "The house refused; another row may be changing")
+            raise Refused(409, "The house refused; another row may be changing, or too many rows were to run apart")
         return {"state": "waiting", "rows": value}
 
     def adopt(self, row):
@@ -247,7 +248,7 @@ class Rows:
         if what == "build":
             return self.build(row, body.get("note", ""))
         if what == "run":
-            return self.run(row, body.get("version"), body.get("ticks", 120), body.get("empty", False), body.get("guard", True))
+            return self.run(row, body.get("version"), body.get("ticks", 120), body.get("empty", False), body.get("guard", True), body.get("apart", False))
         if what == "guard":
             if type(body.get("on")) is not bool:
                 raise Refused(400, "Say on or off")

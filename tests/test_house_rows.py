@@ -100,6 +100,10 @@ class RowsTest(unittest.TestCase):
         self.assertIn("+int b;", self.rows.diff("lamp", first, job["version"])["diff"])
         self.assertEqual(self.rows.do({"do": "run", "id": "lamp", "version": job["version"], "ticks": 60, "empty": True})["rows"], 2)
         self.assertEqual(self.asked[-1], (house_rows.REPLACE_ROWS, f"lamp\n{self.libraries / 'lamp-2.dll'}", 60, 3))
+        self.rows.do({"do": "run", "id": "lamp", "version": job["version"], "ticks": 0, "apart": True})
+        self.assertEqual(self.asked[-1][2:], (0, 6))   # in a process of its own, and guarded
+        with self.assertRaises(house_rows.Refused):
+            self.rows.do({"do": "run", "id": "lamp", "version": job["version"], "apart": 1})
         self.rows.do({"do": "save", "id": "lamp", "file": name, "text": "broken", "seen": saved["seen"]})
         self.assertEqual(self.built(), {"state": "failed", "row": "lamp", "why": "lamp.cpp(1): error C1: broken [x]"})
         self.assertEqual(len(self.rows.history(self.source)), 2)

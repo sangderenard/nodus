@@ -15,7 +15,8 @@ aside{overflow:auto;padding:10px;border-left:1px solid #333}.version{padding:8px
 <aside><b>Versions</b><div class="muted">Running one closes the inputs of its tables, lets them use up what waits, then changes every row of this kind.</div>
 <label>Wait up to <select id="ticks"><option value="0">not at all</option><option value="120" selected>120 ticks</option><option value="600">600 ticks</option></select></label><br>
 <label><input type="checkbox" id="empty"> Only if they are empty by then</label><br>
-<label title="Catches errors and bad memory access. A row that never returns, or spoils memory it can reach, can still stop the house."><input type="checkbox" id="guard" checked> Guard it: if it fails, pause its table and keep the house running</label>
+<label title="Catches errors and bad memory access. A row that never returns, or spoils memory it can reach, can still stop the house."><input type="checkbox" id="guard" checked> Guard it: if it fails, pause its table and keep the house running</label><br>
+<label title="A row that crashes, spoils memory or never returns then stops only its own table. Every run costs a trip to the other process and a copy of each tensor."><input type="checkbox" id="apart"> Run it in a process of its own</label>
 <div id="guarded"></div><div id="versions"></div></aside>
 <footer><span id="status" role="status"></span><span id="why"></span><pre id="more" hidden></pre></footer>
 <script>
@@ -46,7 +47,7 @@ async function begin(){ await load(look.files[0].file);
   for(let i=0;i<3;i++){ const code=$('text').value.split('\n').filter(x=>x.trim()&&!/^\s*(\/\/|#)/.test(x)), next=includes().filter(x=>!x[1].why&&x[1].file!==open.file);
     if(code.length>5||!next.length) return; trail.push(open.file); await load((next.find(x=>x[0].endsWith('.cpp'))||next[0])[1].file); } }
 async function refresh(first){ look=await get({}); document.title=$('name').textContent=look.id; $('rows').textContent=look.rows+(look.rows===1?' row':' rows')+' in the running graph';
-  $('guarded').replaceChildren(); if(look.failed) $('guarded').append('It failed, so its table is paused. Run another version to start it again.');
+  $('guarded').replaceChildren(); $('apart').checked=look.apart>0; if(look.apart) $('guarded').append('It runs in a process of its own. '); if(look.failed) $('guarded').append('It failed, so its table is paused. Run another version to start it again.');
   if(look.guarded){ const b=document.createElement('button'); b.textContent='Take the guard off'; b.onclick=guard(async()=>{ await post({do:'guard',on:false}); await refresh(); say('The guard is off.'); }); $('guarded').append(b); }
   const box=$('versions'); box.replaceChildren(); if(!look.versions.length) box.textContent='None recorded yet. The first save records the source as it is now.';
   look.versions.forEach((v,i)=>{ const e=document.createElement('div'); e.className='version'; const runs=v.version===look.runs, line=(text,cls)=>{ const x=document.createElement('div'); x.textContent=text; if(cls) x.className=cls; e.append(x); };
@@ -63,7 +64,7 @@ async function saveAll(){ if(changed()) await save(); drafts.delete(open.file);
 async function build(){ await saveAll(); $('build').disabled=true; try{ await post({do:'build',note:$('note').value}); const began=Date.now(); let d;
     do{ say('Building… '+Math.round((Date.now()-began)/1000)+' s. The house keeps running the present version.'); await pause(1000); d=(await post({do:'state'})).job; }while(d.state==='building');
     if(d.state!=='built') return say('It did not build. The house is unchanged.',d.why); await refresh(); say('Built as '+d.version.slice(0,8)+'. Choose “Run this” to put it in the house.'); } finally{ $('build').disabled=false; } }
-async function run(version){ await post({do:'run',version,ticks:+$('ticks').value,empty:$('empty').checked,guard:$('guard').checked}); let d;
+async function run(version){ await post({do:'run',version,ticks:+$('ticks').value,empty:$('empty').checked,guard:$('guard').checked,apart:$('apart').checked}); let d;
   do{ say('Letting the inputs empty…'); await pause(300); d=(await post({do:'state'})).last; }while(d&&d.state==='waiting');
   await pause(400); await refresh(); if(look.failed) return say('It failed as soon as it ran. Its table is paused and the house is still running.'); if(!d||d.state!=='done') return say('Not changed: '+(d?d.why:'the house did not say why')+'.');
   say('Running in '+d.rows+(d.rows===1?' row':' rows')+' after '+d.ticks+' ticks.'+(d.left?' '+d.left+' packets that were waiting went to it.':'')+(d.fresh?' '+d.fresh+' rows save no state, so they started afresh.':'')); }

@@ -303,20 +303,6 @@ static uint64_t canvas_contact_key(GP_CanvasContext* cvs, int module_idx, int co
     return trid;
 }
 
-// A stateful table's object, as its rows see it (ToolTableObject): the table's fields, by name.
-static const char* table_object_identity(void* host) {
-    return static_cast<nodus::TableObject*>(host)->table_class().identity.c_str();
-}
-static void* table_object_field(void* host, const char* name, uint64_t* out_count, const char** out_storage) {
-    if (!host || !name) return nullptr;
-    const nodus::TableClassField* f = nullptr;
-    void* data = static_cast<nodus::TableObject*>(host)->field(name, &f);
-    if (!data) return nullptr;
-    if (out_count) *out_count = f->count;
-    if (out_storage) *out_storage = f->storage.c_str();
-    return data;
-}
-
 // A row's authority over its own ports during its tick (research case 075069677cb74e3f9794914c9009cec5). The row's port
 // p is the contact GP_CANVAS_ROW_PORT_CONTACT_BASE + row x GP_CANVAS_ROW_PORT_STRIDE + p; its edge is found and keyed
 // exactly as an Output row (writer) or Input row (reader) finds and keys the edge at its contact.
@@ -390,6 +376,24 @@ static int32_t row_port_connected(void* host, int32_t port) {
     for (const auto& e : b->req->edges)
         if (e.a_module == b->mod_idx && e.a_contact_idx == contact) return 1;
     return gp_canvas_find_tree_wire(tick_canvas(*b->req), b->mod_idx, contact, 1, nullptr, nullptr) ? 1 : 0;
+}
+static int32_t row_port_carries(void* host, int32_t port, int32_t output) {
+    auto* b = static_cast<RowPortBinding*>(host);
+    if (!b || !b->req || !b->fifo_table || port < 0 || port >= GP_CANVAS_ROW_PORT_STRIDE) return 0;
+    const int contact = row_port_contact(b->row, port);
+    const auto of = [](GP_TableContext* table, int edge) {
+        static const ValueTypeId tensor = ValueTypeRegistry::global().builtin(VT_ABSTRACT_TENSOR);
+        static const ValueTypeId pointer = ValueTypeRegistry::global().builtin(VT_VOID_PTR);
+        GP_TableEdgeTensorSpecTyped spec{};
+        if (!gp_table_edge_get_tensor_spec(table, edge, &spec)) return 0;
+        return spec.type_id == tensor ? 1 : spec.type_id == pointer ? 2 : 0;
+    };
+    for (const auto& e : b->req->edges)
+        if (output ? e.a_module == b->mod_idx && e.a_contact_idx == contact : e.b_module == b->mod_idx && e.b_contact_idx == contact)
+            return of(b->fifo_table, e.edge_idx);
+    GP_TableContext* wire = nullptr;
+    int wire_edge = -1;
+    return gp_canvas_find_tree_wire(tick_canvas(*b->req), b->mod_idx, contact, output ? 1 : 0, &wire, &wire_edge) ? of(wire, wire_edge) : 0;
 }
 static int32_t row_port_consume(void* host, int32_t port, void* out, size_t capacity, size_t* written) {
     auto* b = static_cast<RowPortBinding*>(host);
@@ -1349,12 +1353,7 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
             carried_top = carried_low = module_stack->byte_count;   // the carried stack when it is not lifted
         }
         // A stateful table: every row of this tick shares the table's object.
-        ToolTableObject table_object;
-        if (mod.object) {
-            table_object.host = mod.object.get();
-            table_object.identity = &table_object_identity;
-            table_object.field = &table_object_field;
-        }
+        ToolTableObject table_object = nodus::table_object_access(mod.object.get());
         std::vector<float> stack_snapshot;
         auto push_value = [&](float value) {
             double dv = static_cast<double>(value);
@@ -1752,6 +1751,7 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                             row_port_access.consume = &row_port_consume;
                             row_port_access.can_publish = &row_port_can_publish;
                             row_port_access.connected = &row_port_connected;
+                            row_port_access.carries = &row_port_carries;
                             tctx.row_ports = &row_port_access;
                         }
                         ToolInputState tinp;

@@ -148,6 +148,8 @@ struct ToolRowPortAccess {
     // 1 when an edge starts at this (output) port, full or not; 0 when none does. Trailing, as can_publish: a mint row
     // with no size is a bin's gate when its "passed" port is connected, and a plain trash when not (tensor_mint.cpp).
     int32_t (*connected)(void* host, int32_t port) = nullptr;
+    // What the edge at this port carries: 1 AbstractTensor handles, 2 pointers, 0 plain bytes or no edge. Trailing.
+    int32_t (*carries)(void* host, int32_t port, int32_t output) = nullptr;
 };
 
 // The table's object (include/table_object.h), for a table given a representative class: every row of the table reads

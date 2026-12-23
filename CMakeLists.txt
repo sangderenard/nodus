@@ -859,6 +859,14 @@ target_link_libraries(nodus_row_build PRIVATE nodus_headless nodus_tensor_core c
 target_compile_features(nodus_row_build PUBLIC cxx_std_20)
 target_compile_definitions(nodus_row_build PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
 
+# The process of a row that runs apart from its graph (include/row_process.h); beside nodus_tensor_core.
+add_executable(nodus_row_host tools/row_host/row_host.cpp)
+target_include_directories(nodus_row_host PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(nodus_row_host PRIVATE nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
+target_compile_features(nodus_row_host PUBLIC cxx_std_20)
+target_compile_definitions(nodus_row_host PRIVATE NOMINMAX)
+add_dependencies(nodus_headless nodus_row_host)
+
 # Rows put in, taken out and replaced by another version on a running graph, and a row's version history.
 function(swap_row name)
   add_library(swap_row_${name} SHARED EXCLUDE_FROM_ALL tests/fixtures/swap_row.cpp)
@@ -882,6 +890,20 @@ add_dependencies(row_replace_test swap_row_one swap_row_hundred swap_row_port sw
 add_test(NAME row_replace_test COMMAND row_replace_test ${CMAKE_CURRENT_BINARY_DIR}/row-replace $<TARGET_FILE:swap_row_one>
          $<TARGET_FILE:swap_row_hundred> $<TARGET_FILE:swap_row_port> $<TARGET_FILE:swap_row_stubborn>
          $<TARGET_FILE:swap_row_fault> $<TARGET_FILE:swap_row_throw>)
+
+# A row moved into a process of its own and back, and what that costs (include/row_process.h).
+add_library(apart_row SHARED EXCLUDE_FROM_ALL tests/fixtures/apart_row.cpp)
+target_include_directories(apart_row PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(apart_row PRIVATE nodus_tensor_core canvas_tables_static)
+target_compile_features(apart_row PUBLIC cxx_std_20)
+target_compile_definitions(apart_row PRIVATE NOMINMAX)
+add_executable(row_process_test tests/row_process_test.cpp)
+target_include_directories(row_process_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(row_process_test PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
+target_compile_features(row_process_test PUBLIC cxx_std_20)
+target_compile_definitions(row_process_test PRIVATE NOMINMAX)
+add_dependencies(row_process_test apart_row nodus_row_host)
+add_test(NAME row_process_test COMMAND row_process_test ${CMAKE_CURRENT_BINARY_DIR}/row-process $<TARGET_FILE:apart_row>)
 
 # The edge meter: every edge and wire of a tree listened to, on the graph page, for its cost. Run it with a work folder.
 add_executable(edge_meter_test tests/edge_meter_test.cpp)

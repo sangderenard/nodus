@@ -586,8 +586,12 @@ int gp_canvas_remove_module_row(GP_CanvasContext* ctx, int module_idx, int row);
 // what waits on them stay, and the new row takes the old one's saved state (serialize / deserialize); what a row does not
 // save starts afresh (out_fresh = 1 when it saves nothing). Refused with the old row left as it was when the row holds a
 // canvas, the new one's ports differ, or it does not take the state. 1, or 0 with a reason.
-int gp_canvas_replace_module_row(GP_CanvasContext* ctx, int module_idx, int row, const char* plugin_id, int* out_fresh,
-                                 char* error, int error_capacity);
+// `process` null: it runs here. Else a const std::shared_ptr<nodus::RowProcess>* started from plugin_id's library: it runs
+// there (row_process.h), refused when it is a row that cannot.
+int gp_canvas_replace_module_row(GP_CanvasContext* ctx, int module_idx, int row, const char* plugin_id, const void* process,
+                                 int* out_fresh, char* error, int error_capacity);
+// 1 when the row runs in a process of its own.
+int gp_canvas_module_row_apart(GP_CanvasContext* ctx, int module_idx, int row);
 int gp_canvas_set_module_rows(GP_CanvasContext* ctx, int module_idx,
                               const GP_CanvasModuleRowDesc* rows, int row_count);
 // Read one materialized semantic row.  Plugin stack effects are obtained from
