@@ -75,12 +75,38 @@ public:
                     t.head.wall_seconds = std::max(0., t.head.wall_seconds - was->second.second);
                 }
         }
+        std::erase_if(peers_, [&](const auto& p) { return Clock::now() - p.second.came > quiet; });
         auto sample = std::make_shared<const Sample>(Sample{std::move(snapshot),
-            seconds - (window_ ? window_->seconds : 0.), run_ticks - (window_ ? window_->ticks : 0), window_ ? window_->name : ""});
+            seconds - (window_ ? window_->seconds : 0.), run_ticks - (window_ ? window_->ticks : 0), window_ ? window_->name : "", peers_});
         // There is at most one waiting sample. A slow disk never queues up work on the clock
         // or causes it to wait. The writer retains the frame it has taken until its write completes.
         latest_.store(std::move(sample), std::memory_order_release);
         wake_.notify_one();
+    }
+
+    // A linked instance's snapshot (graph_peer.h), shown beside this graph's from the next page on. Its counters are taken
+    // from the first one that came, over that instance's own clock: two hosts' ticks are not comparable. One that starts
+    // its counting again, or whose graph changed, is measured from there. At most `most_peers`; one gone quiet leaves.
+    bool offer_peer(const std::string& name, Snapshot snapshot, house_load::GraphPeerLink link) {
+        const auto at = peers_.find(name);
+        if (at == peers_.end() && peers_.size() >= most_peers) return false;
+        auto& peer = peers_[name];
+        if (!peer.first || !follows(*peer.first, snapshot) || (peer.last && !follows(*peer.last, snapshot)))
+            peer.first = std::make_shared<const Snapshot>(snapshot), peer.link_first = link;
+        peer.last = std::make_shared<const Snapshot>(std::move(snapshot));
+        peer.link = link;
+        peer.came = Clock::now();
+        return true;
+    }
+    void drop_peer(const std::string& name) { peers_.erase(name); }
+    // How many peers there are now; the one at `which`, in name order, is put in `out`.
+    int32_t peer(int32_t which, nodus::graph_peer::Peer& out) {
+        std::erase_if(peers_, [&](const auto& p) { return Clock::now() - p.second.came > quiet; });
+        if (which >= 0 && size_t(which) < peers_.size()) {
+            const auto& [name, held] = *std::next(peers_.begin(), which);
+            out = {name, held.link, *held.last};
+        }
+        return int32_t(peers_.size());
     }
 
     // Only after the normal clock stop. This joins a diagnostic writer, never a graph scheduler.
@@ -93,7 +119,53 @@ public:
     }
 
 private:
-    struct Sample { Snapshot snapshot; double seconds{}; uint64_t ticks{}; std::string window; };
+    struct Peer { std::shared_ptr<const Snapshot> first, last; house_load::GraphPeerLink link_first, link; Clock::time_point came{}; };
+    static constexpr size_t most_peers = 32;
+    static constexpr Clock::duration quiet = std::chrono::seconds(30);
+    std::map<std::string, Peer> peers_;   // the graph's own thread only; a sample carries shared copies to the writer
+    struct Sample { Snapshot snapshot; double seconds{}; uint64_t ticks{}; std::string window; std::map<std::string, Peer> peers; };
+
+    // The same graph, counted on from `was`.
+    static bool follows(const Snapshot& was, const Snapshot& now) {
+        if (now.header.monotonic_ns < was.header.monotonic_ns || now.canvases.size() != was.canvases.size() ||
+            now.tables.size() != was.tables.size() || now.edges.size() != was.edges.size() || now.wires.size() != was.wires.size() ||
+            now.edge_readings.size() != was.edge_readings.size() || now.wire_readings.size() != was.wire_readings.size()) return false;
+        for (size_t i = 0; i < now.tables.size(); ++i)
+            if (now.tables[i].name != was.tables[i].name || now.tables[i].head.runs < was.tables[i].head.runs) return false;
+        for (size_t i = 0; i < now.edges.size(); ++i)
+            if (std::memcmp(&now.edges[i], &was.edges[i], sizeof(now.edges[i]))) return false;
+        for (size_t i = 0; i < now.edge_readings.size(); ++i) if (now.edge_readings[i].feeds < was.edge_readings[i].feeds) return false;
+        for (size_t i = 0; i < now.wire_readings.size(); ++i) if (now.wire_readings[i].feeds < was.wire_readings[i].feeds) return false;
+        return true;
+    }
+    static house_load::GraphPeer since(const std::string& name, const Peer& peer) {
+        house_load::GraphPeer out{name, 0., 0, peer.link, *peer.last};
+        const auto& was = *peer.first;
+        auto& now = out.snapshot;
+        out.seconds = double(now.header.monotonic_ns - was.header.monotonic_ns) * 1e-9;
+        const auto less = [](auto& value, auto before) { value -= std::min(value, before); };
+        out.ticks = now.ticks - std::min(now.ticks, was.ticks);
+        for (size_t i = 0; i < out.link.counts.size(); ++i) less(out.link.counts[i], peer.link_first.counts[i]);
+        for (size_t i = 0; i < now.tables.size(); ++i) {
+            less(now.tables[i].head.runs, was.tables[i].head.runs);
+            less(now.tables[i].head.wall_seconds, was.tables[i].head.wall_seconds);
+        }
+        const auto paths = [&](auto& readings, const auto& before) {
+            for (size_t i = 0; i < readings.size(); ++i) {
+                auto& r = readings[i]; const auto& b = before[i];
+                less(r.feeds, b.feeds); less(r.writes, b.writes); less(r.reads, b.reads); less(r.bytes, b.bytes);
+                less(r.refused, b.refused); less(r.dropped, b.dropped); less(r.occupancy_sum, b.occupancy_sum);
+                less(r.full_ticks, b.full_ticks); less(r.turns, b.turns); less(r.several, b.several); less(r.left, b.left);
+                less(r.found, b.found); less(r.taken, b.taken);
+            }
+        };
+        paths(now.edge_readings, was.edge_readings);
+        paths(now.wire_readings, was.wire_readings);
+        for (size_t i = 0; i < now.canvas_meter_ns.size() && i < was.canvas_meter_ns.size(); ++i)
+            less(now.canvas_meter_ns[i], was.canvas_meter_ns[i]);
+        less(now.wires_meter_ns, was.wires_meter_ns);
+        return out;
+    }
     struct Window {
         std::string name;
         bool opened = false;
@@ -125,10 +197,12 @@ private:
             if ((changed || finished || retry) && last) {
                 bool written = false;
                 try {
+                    std::vector<house_load::GraphPeer> peers;
+                    for (const auto& [name, peer] : last->peers) peers.push_back(since(name, peer));
                     written = house_load::GraphDump::write_snapshot(path_.c_str(),
                         last->window.empty() ? id_ : id_ + "/" + last->window,
                         last->window.empty() ? label_ : last->window, finished == 2 || !last->window.empty(),
-                                                                     last->seconds, last->ticks, last->snapshot);
+                                                                     last->seconds, last->ticks, last->snapshot, peers);
                 } catch (...) { /* Reporting cannot bring the graph down. */ }
                 if (!written && !warned) {
                     std::fprintf(stderr, "Nodus graph report: cannot update %s; preserving previous checkpoint\n", path_.c_str());

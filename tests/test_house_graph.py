@@ -48,6 +48,15 @@ class GraphTest(unittest.TestCase):
             pass
         self.assertEqual(asked[-1], 5)
 
+    def test_linked_instances_are_shown_only_to_this_machine(self):
+        entry = {**ENTRY, "peers": [{"name": "Second", "canvases": []}]}
+        inspector = graph.GraphInspector(self.report(entry), lambda every: None)
+        public, _ = inspector.latest()
+        here, _ = inspector.latest(linked=True)
+        self.assertEqual(json.loads(gzip.decompress(public)), ENTRY)
+        self.assertEqual(json.loads(gzip.decompress(here)), entry)
+        self.assertNotIn(b"Second", inspector.page())
+
     def test_an_edit_is_a_trial_on_the_named_path(self):
         sent = []
         class Port:

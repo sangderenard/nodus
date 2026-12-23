@@ -16,6 +16,9 @@
 //   --offscreen   no window: no SDL video and no GL. The rasterizer draws only when something asks for a frame.
 //   --save-state-on-exit   save current canvas state on orderly host shutdown, even without a topology change.
 //   --nodus-root DIR   the Nodus checkout the compile host builds against (default: this build's source tree)
+//   --open-link ID:PREFIX:PORT:KEYFILE   a link declared in the canvas once it is loaded, unless the canvas has it already
+//   --share-graph ID   lets the peer of link ID look at this graph   --view-graph ID:PERIOD_MS:NAME   shows that peer's
+//   graph in this one's report under NAME (include/graph_peer.h); both are saved with the canvas
 //   --link-route-map PATH   the front's route map (RewriteMap txt:): a routed LINK_HOST of the canvas writes its line there
 // Links are declared in the canvas (LINK_HOST records, nodus_headless_abi.h) and restored as it loads; --link-host
 // registers one for this run only, as run_canvas did.
@@ -80,7 +83,10 @@ struct Options {
     std::vector<Acquire> acquires;
     std::vector<CompileHost> compile_hosts;
     std::vector<Cron> crons;
-    std::vector<LinkHost> link_hosts;
+    std::vector<LinkHost> link_hosts, open_links;
+    std::vector<std::string> share_graphs;
+    struct ViewGraph { std::string id, name; int period_ms; };
+    std::vector<ViewGraph> view_graphs;
     std::vector<std::string> prebuilt_tool_packages;
     std::string compile_python, turing_root, module_library_root, nodus_root = NODUS_REPO_ROOT;
     bool compile_adopt = false;
@@ -169,7 +175,7 @@ inline std::string json_string(const std::string& s) {
 // with run_canvas's message; the caller prints it and exits 2.
 inline bool parse(int argc, char** argv, Options& o) {
     static const std::set<std::string> kValued = {"--canvas", "--rate", "--ticks", "--acquire", "--compile-host", "--cron",
-        "--link-host", "--compile-python", "--turing-root", "--module-library-root", "--console-port", "--console-token-file",
+        "--link-host", "--open-link", "--share-graph", "--view-graph", "--compile-python", "--turing-root", "--module-library-root", "--console-port", "--console-token-file",
         "--nodus-root", "--link-route-map", "--prebuilt-tools"};
     static const std::set<std::string> kFlags = {"--compile-adopt", "--offscreen","--save-state-on-exit"};
     bool any = false;
@@ -196,6 +202,13 @@ inline bool parse(int argc, char** argv, Options& o) {
         else if (name == "--compile-host") o.compile_hosts.push_back(detail::parse_engine<CompileHost>(value, "--compile-host", "HOST_ID"));
         else if (name == "--cron") o.crons.push_back(detail::parse_engine<Cron>(value, "--cron", "ENGINE_ID"));
         else if (name == "--link-host") o.link_hosts.push_back(detail::parse_link_host(value));
+        else if (name == "--open-link") o.open_links.push_back(detail::parse_link_host(value));
+        else if (name == "--share-graph") o.share_graphs.push_back(value);
+        else if (name == "--view-graph") {
+            const size_t a = value.find(':'), b = a == std::string::npos ? a : value.find(':', a + 1);
+            if (b == std::string::npos || !a || b + 1 == value.size()) throw std::invalid_argument("--view-graph expects ID:PERIOD_MS:NAME, got '" + value + "'");
+            o.view_graphs.push_back({value.substr(0, a), value.substr(b + 1), std::stoi(value.substr(a + 1, b - a - 1))});
+        }
         else if (name == "--compile-python") o.compile_python = value;
         else if (name == "--turing-root") o.turing_root = value;
         else if (name == "--module-library-root") o.module_library_root = value;
@@ -299,6 +312,18 @@ public:
                 links_.push_back({l, bound});
             }
             if (!nodus_headless_load_file(g_, o_.canvas.c_str())) throw std::runtime_error("native load failed: " + o_.canvas);
+            for (const auto& l : o_.open_links) {
+                int32_t state = 0;
+                uint64_t counts[16] = {};
+                if (nodus_headless_link_report(l.id.c_str(), &state, counts)) continue;   // recorded in the canvas
+                if (nodus_headless_open_link_host(g_, l.id.c_str(), l.prefix.c_str(), l.port, 0, l.key_file.c_str()) <= 0)
+                    throw std::runtime_error("the link could not be opened: " + l.id);
+            }
+            for (const auto& id : o_.share_graphs)
+                if (!nodus_headless_share_graph(g_, id.c_str())) throw std::runtime_error("the graph could not be shared on link " + id);
+            for (const auto& v : o_.view_graphs)
+                if (!nodus_headless_view_graph(g_, v.id.c_str(), v.name.c_str(), v.period_ms))
+                    throw std::runtime_error("the graph on link " + v.id + " could not be looked at");
             clock_port_=nodus::shell::find_port(g_,nodus_shell_clock);
             gpu_port_=nodus::shell::find_port(g_,nodus_shell_gpu);
             if(gpu_port_) {

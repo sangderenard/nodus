@@ -15,6 +15,7 @@ inline constexpr uint32_t kTimingVersion = 2;
 enum TimingSnapshotFlag : uint32_t {
     timing_topology_partial = 1, // a nested Free holder was inaccessible or a declared topology record failed to copy
     timing_measurement_enabled = 2, // measurement enablement was requested for the observed subtree
+    timing_clock = 8, // the graph's own tick count and the table that asked follow everything else (a request with row = 1)
     timing_readings = 4, // the edge meter's readings follow the wires (a request with b = 1, while the meter runs)
 };
 enum TimingTableFlag : uint32_t {
@@ -117,6 +118,8 @@ struct TimingSnapshot {
     std::vector<uint64_t> canvas_meter_ns;
     uint64_t wires_meter_ns = 0, observe_ns = 0;
     double tensor_ns = 0., clock_ns = 0.;
+    uint64_t ticks = 0;        // with timing_clock: this graph's ticks, and the root table whose request this answers
+    int32_t asked_by = -1;
 };
 
 // A table/row is addressed by the canvas ordinal and its local index. Check the record association
@@ -184,8 +187,8 @@ inline std::vector<double> measuring_ns(const TimingSnapshot& s) {
     return own;
 }
 
-inline std::vector<uint8_t> timing_request(uint64_t tag, bool enable_measurement = false, bool readings = false) {
-    return request(Op::TimingSnapshot, tag, -1, -1, enable_measurement ? 1 : 0, readings ? 1 : -1, "", nullptr, 0);
+inline std::vector<uint8_t> timing_request(uint64_t tag, bool enable_measurement = false, bool readings = false, bool clock = false) {
+    return request(Op::TimingSnapshot, tag, -1, clock ? 1 : -1, enable_measurement ? 1 : 0, readings ? 1 : -1, "", nullptr, 0);
 }
 
 inline bool is_timing_request(const RequestHead& head) {
@@ -262,6 +265,7 @@ inline bool encode_timing_snapshot(const Result& result, const TimingSnapshot& s
         append(encoded, snapshot.wires_meter_ns); append(encoded, snapshot.observe_ns);
         append(encoded, snapshot.tensor_ns); append(encoded, snapshot.clock_ns);
     }
+    if (h.flags & timing_clock) { append(encoded, snapshot.ticks); append(encoded, int64_t(snapshot.asked_by)); }
     bytes = std::move(encoded);
     return true;
 }
@@ -288,8 +292,9 @@ inline bool decode_timing_snapshot(const uint8_t* bytes, size_t length, Result& 
     for (auto& row : next.rows) if (!r.read(row.head) || !r.text(row.name, row.head.name_bytes)) return false;
     for (auto& edge : next.edges) if (!r.read(edge)) return false;
     for (auto& wire : next.wires) if (!r.read(wire)) return false;
+    const size_t clock = h.flags & timing_clock ? 16 : 0;
     if (h.flags & timing_readings) {
-        if (r.remaining() != (next.edges.size() + next.wires.size()) * sizeof(PathRecord) + next.canvases.size() * 8 + 32) return false;
+        if (r.remaining() != (next.edges.size() + next.wires.size()) * sizeof(PathRecord) + next.canvases.size() * 8 + 32 + clock) return false;
         for (size_t i = 0; i < next.edges.size() + next.wires.size(); ++i) {
             PathRecord record;
             if (!r.read(record)) return false;
@@ -299,6 +304,11 @@ inline bool decode_timing_snapshot(const uint8_t* bytes, size_t length, Result& 
         for (auto& ns : next.canvas_meter_ns) if (!r.read(ns)) return false;
         if (!r.read(next.wires_meter_ns) || !r.read(next.observe_ns) || !r.read(next.tensor_ns) || !r.read(next.clock_ns) ||
             !std::isfinite(next.tensor_ns) || !std::isfinite(next.clock_ns)) return false;
+    }
+    if (clock) {
+        int64_t by = -1;
+        if (!r.read(next.ticks) || !r.read(by) || by < -1 || by >= int64_t(next.canvases[0].module_count)) return false;
+        next.asked_by = int32_t(by);
     }
     if (r.remaining() || !valid_timing_topology(next)) return false;
     result = reply;

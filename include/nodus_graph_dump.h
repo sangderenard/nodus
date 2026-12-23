@@ -5,6 +5,7 @@
 #pragma once
 #include "nodus_headless_abi.h"
 #include "canvas_timing_snapshot.h"
+#include "graph_peer.h"
 #include "nodus_graph_edges_page.h"
 #include <algorithm>
 #include <cstdio>
@@ -92,6 +93,17 @@ inline std::string graph_report_time() {
     return stamp;
 }
 
+using GraphPeerLink = nodus::graph_peer::Link;
+
+// A linked instance's graph (graph_peer.h), its counters over `seconds` and `ticks` of its own clock.
+struct GraphPeer {
+    std::string name;
+    double seconds = 0.;
+    uint64_t ticks = 0;
+    GraphPeerLink link;
+    nodus::canvas_hook::TimingSnapshot snapshot;
+};
+
 struct GraphDump {
     std::map<NodusHeadlessGraph*, int> ids;
     std::string canvases;   // JSON objects, in id order
@@ -160,7 +172,29 @@ struct GraphDump {
     // The live runtime provides a copied, immutable TimingSnapshot. The diagnostic writer never
     // receives a graph pointer and performs the JSON conversion and disk operations on its own thread.
     static bool write_snapshot(const char* path, const std::string& id, const std::string& label, bool complete,
-                               double run_seconds, uint64_t ticks, const nodus::canvas_hook::TimingSnapshot& snapshot) {
+                               double run_seconds, uint64_t ticks, const nodus::canvas_hook::TimingSnapshot& snapshot,
+                               const std::vector<GraphPeer>& peers = {}) {
+        Parts own;
+        if (!parts(snapshot, own)) return false;
+        std::string joined;
+        for (const auto& peer : peers) {
+            Parts p;
+            if (!parts(peer.snapshot, p)) continue;
+            char seconds[48];
+            std::snprintf(seconds, sizeof seconds, "%.3f", peer.seconds);
+            std::string counts;
+            for (const auto n : peer.link.counts) counts += (counts.empty() ? "" : ",") + std::to_string(n);
+            joined += (joined.empty() ? "" : ",") + std::string("{\"name\":") + json_text(peer.name) + ",\"run\":" + seconds + ",\"ticks\":" + std::to_string(peer.ticks) +
+                      ",\"here\":" + std::to_string(peer.link.here) + ",\"there\":" + std::to_string(peer.snapshot.asked_by) + ",\"link\":[" + counts + "]" +
+                      ",\"canvases\":[" + p.canvases + "],\"wires\":[" + p.wires + "]," + p.looking + "}";
+        }
+        return write_page(path, id, label, complete ? "complete" : "partial", run_seconds, ticks, own.canvases, own.wires,
+                          (snapshot.header.flags & nodus::canvas_hook::timing_topology_partial) != 0,
+                          own.looking + (joined.empty() ? "" : ",\"peers\":[" + joined + "]"));
+    }
+
+    struct Parts { std::string canvases, wires, looking; };
+    static bool parts(const nodus::canvas_hook::TimingSnapshot& snapshot, Parts& out) {
         using namespace nodus::canvas_hook;
         if (!snapshot.canvases.empty() && !valid_timing_topology(snapshot)) return false;
         std::vector<std::vector<std::string>> kids(snapshot.canvases.size());
@@ -234,8 +268,8 @@ struct GraphDump {
         char looking[160]{};
         std::snprintf(looking, sizeof looking, "\"looking\":{\"s\":%.9f,\"observe\":%.9f,\"tensor_ns\":%.1f,\"clock_ns\":%.1f}",
                       all * 1e-9, double(snapshot.observe_ns) * 1e-9, snapshot.tensor_ns, snapshot.clock_ns);
-        return write_page(path, id, label, complete ? "complete" : "partial", run_seconds, ticks, list, wires,
-                          (snapshot.header.flags & timing_topology_partial) != 0, looking);
+        out = {std::move(list), std::move(wires), looking};
+        return true;
     }
 
     // One stable id is updated in place while an interactive session runs. Older pages have no id and
@@ -326,7 +360,7 @@ text{pointer-events:none;fill:#000;font-size:10px}
     static constexpr const char* page_tail = R"HTML(
 const NS='http://www.w3.org/2000/svg', MODE={'-1':'inherit (Pooled)',0:'Sequential',1:'Pooled',2:'Slip',3:'Free'};
 // Each page: its tables flattened, keyed by name (a repeated name gets #2, #3 ...) so pages can be matched.
-const prepare=p=>{ p.all=[]; p.byKey={}; const seen={};
+const prepare=p=>{ join(p); p.all=[]; p.byKey={}; const seen={};
   p.canvases.forEach(c=>c.tables.forEach((t,i)=>{ t.canvas=c.id; t.index=i; seen[t.name]=(seen[t.name]||0)+1;
     t.key=seen[t.name]>1?t.name+' #'+seen[t.name]:t.name; p.all.push(t); p.byKey[t.key]=t; }));
   p.total=p.all.reduce((a,t)=>a+t.s,0); };
@@ -345,7 +379,7 @@ function ramp(x,stops){ x=Math.max(0,Math.min(1,x));
   return 'rgb('+stops[stops.length-1][1].join(',')+')'; }
 const HEAT=[[0,[40,60,140]],[.4,[40,160,160]],[.65,[230,220,60]],[.85,[240,130,30]],[1,[220,30,30]]];
 const SPLIT=[[0,[40,110,230]],[.5,[70,70,70]],[1,[230,50,40]]];
-function share(t,p){ return p.run>0 && t.measured!==false ? t.s/p.run : 0; }
+function share(t,p){ const run=(t.inst||p).run; return run>0 && t.measured!==false ? t.s/run : 0; }
 function heat(t,p){ const s=share(t,p); return s<=0?'#2a2a2a':ramp((Math.log10(s)+5)/5,HEAT); }
 // B against A: each table of B coloured by how its share of one core changed; blue less, red more, grey the same
 // (a factor of 10 either way is the end of the scale); violet: a table only B has.
@@ -411,11 +445,14 @@ function lookingText(p){ const l=p.looking; if(!l||!p.ticks) return '';
   return ' — measuring took '+(1e6*l.s/p.ticks).toFixed(0)+' us a tick ('+(p.run>0?100*l.s/p.run:0).toFixed(2)+'% of the time), not counted in the tables, and '+(1e3*l.observe).toFixed(1)+' ms a reading, between ticks'; }
 // Served by a running house's gateway: its readings, over and over. What the house gives counts from when the looking
 // began, so each picture is one sample less an earlier one: the last, or the one an average's length ago.
-function between(a,b){ const p=JSON.parse(JSON.stringify(b)), less=(v,w)=>Math.max(0,v-w);
+function between(a,b){ const p=structuredClone(b); deduct(p,a);
+  // A linked instance counts from its own beginning; one that began again since is left as it is.
+  (p.peers||[]).forEach(q=>{ const o=(a.peers||[]).find(x=>x.name===q.name); if(!o||q.run<=o.run||q.ticks<o.ticks||q.canvases.length!==o.canvases.length) return; deduct(q,o); q.link=q.link.map((v,i)=>Math.max(0,v-o.link[i])); }); return p; }
+function deduct(p,a){ const b=p, less=(v,w)=>Math.max(0,v-w);
   p.run=less(b.run,a.run); p.ticks=less(b.ticks,a.ticks); if(p.looking&&a.looking) p.looking.s=less(b.looking.s,a.looking.s);
   const path=(e,o,at)=>{ const r=e[at],q=o&&o[at]; if(!r||!q||r[1]<q[1]) return; const mean=r[7]*r[1]-q[7]*q[1]; [1,2,3,4,5,6,8,15,16,17,18,19].forEach(i=>r[i]=less(r[i],q[i])); r[7]=r[1]?Math.max(0,mean/r[1]):0; };
   p.canvases.forEach((c,i)=>{ const o=a.canvases[i]; if(!o) return; c.tables.forEach((t,m)=>{ const u=o.tables[m]; if(u&&u.name===t.name){ t.s=less(t.s,u.s); t.o=less(t.o||0,u.o||0); t.runs=less(t.runs,u.runs); } });
-    c.edges.forEach((e,k)=>path(e,o.edges[k],4)); }); p.wires.forEach((w,k)=>path(w,a.wires[k],6)); return p; }
+    c.edges.forEach((e,k)=>path(e,o.edges[k],4)); }); p.wires.forEach((w,k)=>path(w,a.wires[k],6)); }
 // A and B are each the live house or a reading held from it; the live one is always the first in both lists.
 function live(){ const legend=document.getElementById('legend'), hold=document.createElement('button'), bar=document.getElementById('bar'); let past=[], version='', timer=0, turn=0;
   const choice=(name,values,text)=>{ const l=document.createElement('label'), s=document.createElement('select'); l.append(name+' ',s); bar.insertBefore(l,legend); values.forEach(v=>s.add(new Option(text(v),v)));
@@ -425,7 +462,7 @@ function live(){ const legend=document.getElementById('legend'), hold=document.c
   // until there is one, the average is over what there is.
   const step=p=>{ const w=+over.value; if(past.length&&(p.id!==past[0].id||p.ticks<past[past.length-1].ticks)) past=[];
     while(past.length>1&&p.run-past[1].run>=w) past.shift(); const from=past[0];
-    if(past.length>1&&past[past.length-1].run-past[past.length-2].run<w/15) past.pop(); past.push(p); return from&&p.ticks>from.ticks?between(from,p):p; };
+    if(past.length>1&&past[past.length-1].run-past[past.length-2].run<w/15) past.pop(); past.push(p); return from&&p.ticks>from.ticks?between(from,p):structuredClone(p); };
   const list=(a,b)=>[selA,selB].forEach((s,i)=>{ s.length=0; PAGES.forEach((p,k)=>s.add(new Option(k?p.label:'\u25cf Live now',k))); s.value=[a,b][i]; });
   // Held: A becomes this moment and B the live house, compared. Nine are kept; the oldest one not being looked at goes.
   hold.textContent='Hold this reading as A'; hold.disabled=true; bar.insertBefore(hold,legend); legend.textContent='Asking the house for its readings...';

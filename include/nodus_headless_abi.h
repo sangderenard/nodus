@@ -221,6 +221,12 @@ NODUS_HEADLESS_API int32_t nodus_headless_open_link_host(NodusHeadlessGraph* g, 
 //   "link <id> route"            <id>.route               (flags & NODUS_LINK_ROUTE)
 // The ports carry 8-byte AbstractTensor handles, 4 slots, lossless. 1, or 0 on refusal.
 NODUS_HEADLESS_API int32_t nodus_headless_compose_link_tables(NodusHeadlessGraph* g, const char* tool_id, int32_t flags);
+// Linked instances looking at each other's graphs (include/graph_peer.h), on a link whose tables are composed. Sharing is
+// this canvas's own consent: it lets the peer of that link read this graph's shape, names and readings, and change
+// nothing. Without it nothing is answered. Both are ordinary rows and cables, saved with the canvas; asking again is
+// harmless. `name` is what this instance calls the other in its graph report; period_ms 500 to 600000. 1, or 0 refused.
+NODUS_HEADLESS_API int32_t nodus_headless_share_graph(NodusHeadlessGraph* g, const char* link_id);
+NODUS_HEADLESS_API int32_t nodus_headless_view_graph(NodusHeadlessGraph* g, const char* link_id, const char* name, int32_t period_ms);
 // Why a link endpoint failed (empty while it has not); the reason's length, or -1 for an unknown id.
 NODUS_HEADLESS_API int32_t nodus_headless_link_reason(const char* tool_id, char* out, int32_t capacity);
 NODUS_HEADLESS_API int32_t nodus_headless_register_link_udp_dialer(

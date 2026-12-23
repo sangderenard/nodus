@@ -15,7 +15,8 @@
 // Links (stage C): link_host opens a link declared in the canvas (nodus_headless_open_link_host: a LINK_HOST record the
 // next save writes; port 0 lets the system pick; "route": true adds the front route row); link_dial and link_udp open a
 // dialed link and compose its tables (nodus_headless_compose_link_tables: the four rows in their own tables); link_send
-// pushes a tensor into the declared port <id>.send. run_canvas.py placed <id>.bulk and <id>.control, rows that no longer
+// pushes a tensor into the declared port <id>.send. graph_share lets the link's peer look at this graph; graph_view shows
+// the peer's in this one's report (include/graph_peer.h). run_canvas.py placed <id>.bulk and <id>.control, rows that no longer
 // exist since the four-row split.
 #pragma once
 
@@ -1221,6 +1222,20 @@ private:
             }
             return true;
         }
+        if (op == "graph_share") {
+            if (!subset({"op", "expected_revision", "id"})) throw ValueError("graph_share takes op, expected_revision, id");
+            if (!nodus_headless_share_graph(c_.g, id.c_str())) throw RuntimeError("the graph could not be shared on link " + id);
+            return true;
+        }
+        if (op == "graph_view") {
+            const Json* name = request.get("name");
+            const Json period = value_or("period_ms", Json::integer(2000));
+            if (!name || name->t != Json::T::Str || period.t != Json::T::Int || period.i < 500 || period.i > 600000 ||
+                !subset({"op", "expected_revision", "id", "name", "period_ms"}))
+                throw ValueError("graph_view takes op, expected_revision, id, name[, period_ms 500-600000]");
+            if (!nodus_headless_view_graph(c_.g, id.c_str(), name->s.c_str(), int32_t(period.i))) throw RuntimeError("the graph on link " + id + " could not be looked at");
+            return true;
+        }
         if (op == "link_udp") {
             static const std::set<std::string> keys = {"op", "expected_revision", "id", "broker_host", "broker_port", "prefix", "role", "link_id", "key", "expires_at"};
             for (const auto& k : keys) if (!request.get(k)) throw ValueError("link_udp takes op, expected_revision, id, broker_host, broker_port, prefix, role, link_id, key, expires_at[, account, metrics, metrics_channel]");
@@ -1343,7 +1358,8 @@ private:
             const int32_t r = nodus_headless_ui_key(c_.g, int32_t(values[0].i), int32_t(values[1].i), int32_t(values[2].i), int32_t(values[3].i));
             if (r < 0) throw RuntimeError("native canvas UI key could not synchronize edges");
             handled = r != 0;
-        } else if (op == "link_host" || op == "link_dial" || op == "link_udp" || op == "link_send" || op == "link_report" || op == "link_renew") {
+        } else if (op == "link_host" || op == "link_dial" || op == "link_udp" || op == "link_send" || op == "link_report" || op == "link_renew" ||
+                   op == "graph_share" || op == "graph_view") {
             const Json* idv = request.get("id");
             static const auto valid = [](const std::string& s) {
                 if (s.empty() || s.size() > 60) return false;

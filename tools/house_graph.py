@@ -306,7 +306,7 @@ class GraphInspector:
         self.renewed = None
         self.failure = None
         self.renewing = False
-        self.seen = self.body = self.shell = None
+        self.seen = self.body = self.shell = self.own = None   # `own`: the body without linked instances' graphs
         self.wanted, self.every = {}, None   # each spacing asked for and when last; the one the house was told
 
     def _renew(self, every):
@@ -339,12 +339,17 @@ class GraphInspector:
         data = self.report.read_bytes()
         begin, end = data.index(BEGIN), data.rindex(END)
         self.shell = data[:begin] + b"const LIVE='api/graph';\n" + BEGIN + data[end:]
-        self.body, self.seen = None, stamp
+        self.body, self.own, self.seen = None, None, stamp
         # The report's newest run is its last; its window for viewers has an id ending in the window's name.
         suffix = ("/" + WINDOW + '",').encode()
         for line in reversed(data[begin + len(BEGIN):end].splitlines()):
             if line.startswith(b'PAGES.push({"id":"') and suffix in line[:300]:
-                self.body = gzip.compress(line[len(b"PAGES.push("):line.rindex(b");")], 5)
+                entry = line[len(b"PAGES.push("):line.rindex(b");")]
+                self.body = self.own = gzip.compress(entry, 5)
+                if b'"peers":[' in entry:   # they shared their graphs with this machine, not with the public
+                    alone = json.loads(entry)
+                    alone.pop("peers", None)
+                    self.own = gzip.compress(json.dumps(alone, separators=(",", ":")).encode(), 5)
                 break
 
     def page(self):
@@ -352,15 +357,15 @@ class GraphInspector:
             self._read()
             return self.shell
 
-    def latest(self, every=USUAL):
-        """(the entry as gzip JSON, its version), or (None, why there is none yet)."""
+    def latest(self, every=USUAL, linked=False):
+        """(the entry as gzip JSON, its version), with linked instances' graphs only when `linked`, or (None, why there is none yet)."""
         self.watched(every)
         with self.lock:
             self._read()
             fresh = time.time() - self.seen / 1e9 < 30 + 2 * self.every
             if self.body is None or not fresh:
                 return None, self.failure or "starting"
-            return self.body, str(self.seen)
+            return (self.body if linked else self.own), str(self.seen)
 
 
 def may_edit(handler, inspector):
@@ -410,7 +415,7 @@ def serve(handler, inspector):
             every = int(asked.get("every", [str(USUAL)])[0])
             if not EVERY[0] <= every <= EVERY[1]:
                 return handler.json(400, {"error": "Ask for readings 1 to 300 seconds apart"})
-            body, version = inspector.latest(every)
+            body, version = inspector.latest(every, linked=may_edit(handler, inspector))
             if body is not None and asked.get("have") == [version]:
                 handler.send_response(204)
                 handler.send_header("Cache-Control", "no-store")

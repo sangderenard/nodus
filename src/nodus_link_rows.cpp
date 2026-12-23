@@ -42,6 +42,29 @@
 #define NODUS_PLUGIN_DESTROY_NAME nodus_link_trash_destroy
 #define NODUS_PLUGIN_SOURCE_NAME nodus_link_trash_source
 #include "../module_library/source/tools/tensor_mint.cpp"
+// The rows that let linked instances look at each other's graphs (graph_peer.h), likewise. Registered once; a table has
+// them only where the canvas's owner put them (nodus_headless_share_graph, nodus_headless_view_graph).
+#undef NODUS_PLUGIN_FACTORY_NAME
+#undef NODUS_PLUGIN_DESTROY_NAME
+#undef NODUS_PLUGIN_SOURCE_NAME
+#define NODUS_PLUGIN_FACTORY_NAME nodus_graph_sort_create
+#define NODUS_PLUGIN_DESTROY_NAME nodus_graph_sort_destroy
+#define NODUS_PLUGIN_SOURCE_NAME nodus_graph_sort_source
+#include "../module_library/source/tools/graph_sort.cpp"
+#undef NODUS_PLUGIN_FACTORY_NAME
+#undef NODUS_PLUGIN_DESTROY_NAME
+#undef NODUS_PLUGIN_SOURCE_NAME
+#define NODUS_PLUGIN_FACTORY_NAME nodus_graph_share_create
+#define NODUS_PLUGIN_DESTROY_NAME nodus_graph_share_destroy
+#define NODUS_PLUGIN_SOURCE_NAME nodus_graph_share_source
+#include "../module_library/source/tools/graph_share.cpp"
+#undef NODUS_PLUGIN_FACTORY_NAME
+#undef NODUS_PLUGIN_DESTROY_NAME
+#undef NODUS_PLUGIN_SOURCE_NAME
+#define NODUS_PLUGIN_FACTORY_NAME nodus_graph_view_peer_create
+#define NODUS_PLUGIN_DESTROY_NAME nodus_graph_view_peer_destroy
+#define NODUS_PLUGIN_SOURCE_NAME nodus_graph_view_peer_source
+#include "../module_library/source/tools/graph_view_peer.cpp"
 
 namespace nodus::link {
 namespace {
@@ -117,6 +140,18 @@ bool register_rows(ToolRegistry& registry, const std::string& id, std::shared_pt
             return std::unique_ptr<ITool, std::function<void(ITool*)>>(new TensorMintTool("nodus.link.trash"), [](ITool* t) { nodus_link_trash_destroy(t); });
         };
         registry.register_tool(std::move(trash));
+        const auto graph_row = [&](const char* row, const char* name, const char* source, ITool* (*make)(), void (*destroy)(ITool*)) {
+            ToolRegistry::Entry e;
+            e.id = row; e.name = name; e.caps = ToolCaps::None; e.source_path = source;
+            e.factory = [make, destroy] { return std::unique_ptr<ITool, std::function<void(ITool*)>>(make(), destroy); };
+            registry.register_tool(std::move(e));
+        };
+        graph_row("nodus.graph.sort", "Graph records", nodus_graph_sort_source(),
+                  []() -> ITool* { return new GraphSortTool("nodus.graph.sort"); }, [](ITool* t) { nodus_graph_sort_destroy(t); });
+        graph_row("nodus.graph.share", "Share this graph", nodus_graph_share_source(),
+                  []() -> ITool* { return new GraphShareTool("nodus.graph.share"); }, [](ITool* t) { nodus_graph_share_destroy(t); });
+        graph_row("nodus.graph.view", "Look at a linked graph", nodus_graph_view_peer_source(),
+                  []() -> ITool* { return new GraphViewPeerTool("nodus.graph.view"); }, [](ITool* t) { nodus_graph_view_peer_destroy(t); });
     }
     std::lock_guard<std::mutex> g(endpoints_mutex());
     endpoints()[id] = std::move(ep);

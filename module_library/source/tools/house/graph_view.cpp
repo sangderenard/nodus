@@ -120,9 +120,11 @@ private:
     }
 
     // ---- the house ---------------------------------------------------------------------------------------------------
-    enum class Kind { meter, sample, settings, built, apply, keep, undo };
+    enum class Kind { meter, sample, peer, settings, built, apply, keep, undo };
     std::deque<std::pair<Kind, policy::Policy>> orders_;   // the viewer's, before the regular ones
     std::optional<Kind> out_;
+    std::optional<Reading> gathering_;                     // a sample whose linked instances are still being asked for
+    int next_{};
     std::uint64_t tag_{}, waiting_{};
     Clock::time_point sent_{}, metered_{}, sampled_{}, trial_end_{};
     static bool past(Clock::time_point t, double seconds) { return std::chrono::duration<double>(Clock::now() - t).count() >= seconds; }
@@ -144,6 +146,9 @@ private:
             kind = Kind::meter;
             metered_ = Clock::now();
             bytes = hook::request(hook::Op::MeterEdges, tag_, -1, -1, lease_ticks, -1, window_name, nullptr, 0);
+        } else if (gathering_) {
+            kind = Kind::peer;
+            bytes = hook::request(hook::Op::PeerGraph, tag_, -1, next_, -2, -1, "", nullptr, 0);
         } else if (!orders_.empty()) {
             auto next = std::move(orders_.front());
             orders_.pop_front();
@@ -188,7 +193,17 @@ private:
         if (kind == Kind::sample) {
             hook::TimingSnapshot s;
             if (!hook::decode_timing_snapshot(b.data(), b.size(), result, s) || s.edge_readings.size() != s.edges.size()) return;
-            auto now = read(s);
+            gathering_ = read(s);
+            next_ = 0;
+            return;
+        }
+        if (kind == Kind::peer) {   // one at a time until there are no more; a house that has none says so at once
+            if (!gathering_) return;
+            nodus::graph_peer::Peer peer;
+            if (result.status == 1 && next_ < result.value && nodus::graph_peer::decode_peer(b.data(), b.size(), peer)) join(*gathering_, peer);
+            if (result.status == 1 && ++next_ < result.value) return;
+            auto now = std::move(*gathering_);
+            gathering_.reset();
             // The samples an average may start from, about a fifteenth of its length apart: the newest one old enough is
             // the start, and until there is one, the average is over what there is. The page does the same.
             const double wide = widths[over_];
@@ -394,6 +409,8 @@ private:
         ends_.clear();
         if (!hold_ || readings_.empty()) return;
         const auto& g = readings_[0];
+        if ((table_ >= 0 && table_ < int(g.tables.size()) && g.tables[std::size_t(table_)].inst) ||
+            (path_ >= 0 && path_ < int(g.paths.size()) && g.paths[std::size_t(path_)].inst)) return;
         const Options runs{{"as the graph", -1}, {"Sequential", 0}, {"Pooled", 1}, {"Slip", 2}, {"Free", 3}};
         if (table_ >= 0 && table_ < int(g.tables.size())) {
             const auto* t = setting(table_);
@@ -463,7 +480,7 @@ private:
             }
             if (touched.count(0)) for (const int i : paths_of(ends_)) {
                 const auto& p = g.paths[std::size_t(i)];
-                if (!p.r.slots) continue;
+                if (!p.r.slots || p.inst) continue;
                 auto r = path;
                 r.canvas = p.canvas; r.index = p.index;
                 // One queue of many keeps no more than it is long.
@@ -654,11 +671,13 @@ private:
         const float share = tween()[0];
         const float room = std::sqrt(4 * 3.1415927f * std::sin(band) / float(g->tables.size())) * radius_;
         std::vector<std::array<float, 3>> used;
-        const auto label = [&](const std::string& text, float x, float y, Color ink) {
+        const auto label = [&](const std::string& text, float x, float y, Color ink, bool keep = false) {
             const float tw = s.width(text);
             x = std::clamp(x, 3.f, std::max(3.f, list_x_ - tw - 3));
             y -= 10;
-            for (const auto& u : used) if (std::fabs(u[1] - y) < 18 && x < u[0] + u[2] + 5 && u[0] < x + tw + 5) return;
+            const auto taken = [&] { return std::any_of(used.begin(), used.end(), [&](const auto& u) { return std::fabs(u[1] - y) < 18 && x < u[0] + u[2] + 5 && u[0] < x + tw + 5; }); };
+            if (keep) for (int up = 0; up < 32 && taken(); ++up) y -= 20;   // an instance's name moves aside rather than going missing
+            if (taken()) return;
             used.push_back({x, y, tw});
             s.box(x - 3, y, tw + 6, 19, {.04f, .04f, .06f, .74f});
             s.text(x, y, text, ink);
@@ -672,12 +691,12 @@ private:
         }
         if (!focused) {
             std::vector<const Node*> heads;
-            for (const auto& n : shape_->nodes) if (n.holder >= 0) heads.push_back(&n);
-            std::stable_sort(heads.begin(), heads.end(), [](const Node* x, const Node* y) { return x->size > y->size; });
-            for (const auto* n : heads) if (std::sqrt(float(n->size)) * room >= 70) {
+            for (const auto& n : shape_->nodes) if (n.holder >= 0 || n.instance >= 0) heads.push_back(&n);
+            std::stable_sort(heads.begin(), heads.end(), [](const Node* x, const Node* y) { return std::pair(x->instance >= 0, x->size) > std::pair(y->instance >= 0, y->size); });
+            for (const auto* n : heads) if (n->instance >= 0 || std::sqrt(float(n->size)) * room >= 70) {
                 const V q = seen(n->p);
-                const auto text = tail(g->tables[std::size_t(n->holder)].name, 28);
-                label(text, q[0] - s.width(text) / 2, q[1], white);
+                const auto text = n->instance == 0 ? std::string("This instance") : n->instance > 0 ? g->joined[std::size_t(n->instance - 1)].name : tail(g->tables[std::size_t(n->holder)].name, 28);
+                label(text, q[0] - s.width(text) / 2, q[1], white, n->instance >= 0);
             }
         }
         std::stable_sort(dots.begin(), dots.end(), [](const auto& x, const auto& y) { return x.first[2] > y.first[2]; });
@@ -734,14 +753,14 @@ private:
         std::string first, second;
         if (path_ >= 0) {
             const auto& p = g.paths[std::size_t(path_)];
-            first = g.tables[std::size_t(p.a)].name + "  ->  " + g.tables[std::size_t(p.b)].name + (p.canvas >= 0 ? "" : p.plugged ? "  (wire between canvases)" : "  (wire, pulled out)");
+            first = g.tables[std::size_t(p.a)].name + "  ->  " + g.tables[std::size_t(p.b)].name + (p.link ? "  (link between instances)" : p.canvas >= 0 ? "" : p.plugged ? "  (wire between canvases)" : "  (wire, pulled out)");
             second = told(g, p);
             if (old) { const auto& q = old->paths[std::size_t(path_)]; second = "A: " + metric(old->pps(q)) + " packets/s, " + metric(old->bps(q)) + " B/s     B: " + second; }
         } else if (table_ >= 0) {
             const auto& t = g.tables[std::size_t(table_)];
             static constexpr const char* modes[]{"as the graph", "Sequential", "Pooled", "Slip", "Free"};
             first = t.name + "   runs " + modes[std::clamp(t.mode, -1, 3) + 1] + "   " + time_text(g.per_tick(t)) + " a game tick   " +
-                    number(g.ticks > 0 ? double(t.runs) / g.ticks : 0, "%.2f runs a game tick") + (t.runs ? number(1e6 * t.seconds / double(t.runs), ", %.1f us each") : std::string());
+                    number(g.runs_a_tick(t), "%.2f runs a game tick") + (t.runs ? number(1e6 * t.seconds / double(t.runs), ", %.1f us each") : std::string());
             const Path* worst = nullptr;
             double got = 0;
             for (const auto& p : g.paths) if (p.b == table_ && p.r.turns) { got += double(p.r.taken); if (!worst || Reading::passed(p) > Reading::passed(*worst)) worst = &p; }
@@ -799,7 +818,7 @@ private:
                 const float y = top + float(k) * 24;
                 if (t == table_ || (mx_ >= x && my_ >= y && my_ < y + 24)) s.box(x, y, wide, 24, {.2f, .2f, .25f, 1});
                 s.box(x, y + 2, 3, 20, cost_ink(cost_shade(g.per_tick(of)), 1));
-                const auto numbers = time_text(g.per_tick(of)) + "   " + number(g.ticks > 0 ? double(of.runs) / g.ticks : 0, "%.1f runs");
+                const auto numbers = time_text(g.per_tick(of)) + "   " + number(g.runs_a_tick(of), "%.1f runs");
                 s.text(x + 10, y + 2, s.fit(tail(of.name, 60) + (of.mode == 3 ? " (Free)" : ""), wide - s.width(numbers) - 34), soft);
                 s.text(x + wide - s.width(numbers) - 10, y + 2, numbers, dim);
                 hits_.push_back({x, y, wide, 24, [this, t](int way) { if (way > 0) look(t, -1, true); else look(-1, -1, false); }});
@@ -842,7 +861,7 @@ private:
             return;
         }
         if (!may || draft_.empty()) {
-            s.text(24, y0 + 10, may ? "Reading its settings..." : "A held reading cannot be changed. Show the live one to edit.", soft);
+            s.text(24, y0 + 10, may ? (table_ >= 0 ? readings_[0].tables[std::size_t(table_)].inst : readings_[0].paths[std::size_t(path_)].inst) ? "A linked instance: only looked at from here." : "Reading its settings..." : "A held reading cannot be changed. Show the live one to edit.", soft);
             s.text(24, foot + 2, note_, amber);
             return;
         }

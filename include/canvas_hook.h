@@ -57,6 +57,7 @@ enum class Op : uint32_t {
     // lease runs out by itself, so nothing stays on after its viewer has gone. Asking again under the same name
     // extends it; under another it starts again from zero. text = the window's name on the page. value = paths metered.
     // b = milliseconds between the page's readings (500 to 600000), or -1 to leave that as it is.
+    // Without a name it only lengthens the listening that is on, whoever began it, and never restarts it.
     MeterEdges = 13,
     InsertRow = 14,       // module, row = where it goes; text = plugin id; data = its saved state (optional). The rows from
                           // there on move down one, their cables re-laid (what waited on those is lost). value = the row.
@@ -72,6 +73,11 @@ enum class Op : uint32_t {
     // tables. value = its rows; after the result, UTF-8 JSON: the library and source they run, how many are guarded, failed or apart,
     // and how the last ReplaceRows went.
     RowVersion = 17,
+    // Root hook. text = the name this instance gives a linked one; data = that one's whole TimingSnapshot result
+    // (graph_peer.h). The graph report shows it beside this graph until it is 30 s old. a = -1 with no data takes it away.
+    // a = -2 reads back peer `row` as the report holds it (graph_peer::encode_peer), value = how many there are.
+    // It changes nothing in either graph. value = its tables.
+    PeerGraph = 18,
 };
 // In table requests, module -1 is the table whose edge carried the request to the hook port: a row asks about its own
 // table without knowing its index. A TimingSnapshot request is independent of this field.

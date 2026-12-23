@@ -776,6 +776,12 @@ target_include_directories(link_canvas_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} 
 target_link_libraries(link_canvas_test PRIVATE nodus_headless nodus_tensor_core ${NODUS_LINK_LIBS})
 target_compile_features(link_canvas_test PUBLIC cxx_std_20)
 
+# Two plain graphs joined by a link, one looking at the other's graph (include/graph_peer.h). Run it with a work folder.
+add_executable(graph_peer_test tests/graph_peer_test.cpp)
+target_include_directories(graph_peer_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(graph_peer_test PRIVATE nodus_headless nodus_tensor_core ${NODUS_LINK_LIBS})
+target_compile_features(graph_peer_test PUBLIC cxx_std_20)
+
 # The front route map: many links on one public port, each routed by its name to its own loopback port (the row
 # nodus.link.route). Run it with a work folder; tests/link_route_front.ps1 runs it through a private Apache front.
 add_executable(link_route_test tests/link_route_test.cpp)

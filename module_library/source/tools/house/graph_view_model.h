@@ -4,6 +4,7 @@
 // (include/nodus_graph_edges_page.h) places the same graph by the same rules, so both show one shape.
 #include "canvas_abi.h"
 #include "canvas_timing_snapshot.h"
+#include "graph_peer.h"
 
 #include <algorithm>
 #include <array>
@@ -29,6 +30,7 @@ struct Table {
     std::vector<int> kids;           // the canvases its rows hold
     std::uint64_t runs{};
     double seconds{};                // its own work, the measuring taken out
+    int inst{};                      // which of the reading's instances it runs in; 0 the one looked at
 };
 struct Path {
     int a{}, b{};                    // tables
@@ -36,7 +38,11 @@ struct Path {
     int canvas{-1}, index{};         // the house's own numbering; canvas -1 a wire between canvases
     bool plugged{true};
     nodus::canvas_hook::PathReading r;
+    int inst{};                      // a linked instance's path (canvas -2 for its wires), or one of the link to it
+    bool link{};
 };
+// A linked instance (graph_peer.h): its tables count over its own seconds and ticks.
+struct Instance { std::string name; double run{}, ticks{}; int canvas{}; };
 // The counts so far, or, after `between`, of one interval.
 struct Reading {
     std::string label;
@@ -45,10 +51,14 @@ struct Reading {
     std::vector<Table> tables;
     std::vector<Path> paths;
     double looking{}, observe{}, ticks{};
-    double pps(const Path& p) const { return run > 0. ? double(p.r.writes) / run : 0.; }
-    double bps(const Path& p) const { return run > 0. ? double(p.r.bytes) / run : 0.; }
+    std::vector<Instance> joined;    // instance 1 and on
+    double run_of(int inst) const { return inst ? joined[std::size_t(inst - 1)].run : run; }
+    double ticks_of(int inst) const { return inst ? joined[std::size_t(inst - 1)].ticks : ticks; }
+    double runs_a_tick(const Table& t) const { const double n = ticks_of(t.inst); return n > 0. ? double(t.runs) / n : 0.; }
+    double pps(const Path& p) const { const double s = run_of(p.inst); return s > 0. ? double(p.r.writes) / s : 0.; }
+    double bps(const Path& p) const { const double s = run_of(p.inst); return s > 0. ? double(p.r.bytes) / s : 0.; }
     // All the time a table used in a game tick of the house, however many passes it made, in milliseconds.
-    double per_tick(const Table& t) const { return ticks > 0. ? 1e3 * t.seconds / ticks : 0.; }
+    double per_tick(const Table& t) const { const double n = ticks_of(t.inst); return n > 0. ? 1e3 * t.seconds / n : 0.; }
     static double full(const Path& p) { return p.r.feeds ? double(p.r.full_ticks) / double(p.r.feeds) : 0.; }
     // Full is a queue that would refuse the next packet; one kept at its latest few never does.
     static bool alert(const Path& p) { return p.r.refused > 0 || (full(p) > .5 && p.r.writes > 0 && !p.r.keep); }
@@ -64,7 +74,8 @@ struct Reading {
                serial(p) ? "takes some, leaves some" : "mostly greedy";
     }
     bool same_graph(const Reading& o) const {
-        if (tables.size() != o.tables.size() || paths.size() != o.paths.size()) return false;
+        if (tables.size() != o.tables.size() || paths.size() != o.paths.size() || joined.size() != o.joined.size()) return false;
+        for (std::size_t i = 0; i < joined.size(); ++i) if (joined[i].name != o.joined[i].name) return false;
         for (std::size_t i = 0; i < tables.size(); ++i) if (tables[i].name != o.tables[i].name) return false;
         for (std::size_t i = 0; i < paths.size(); ++i)
             if (paths[i].a != o.paths[i].a || paths[i].b != o.paths[i].b || paths[i].from != o.paths[i].from ||
@@ -123,16 +134,64 @@ inline Reading read(const nodus::canvas_hook::TimingSnapshot& s) {
     return out;
 }
 
+// A linked instance's reading joins after this one's tables and canvases, whose numbers stay as they are.
+inline void join(Reading& to, const nodus::graph_peer::Peer& peer) {
+    auto from = read(peer.snapshot);
+    const int tables = int(to.tables.size()), canvases = int(to.canvases.size()), inst = int(to.joined.size()) + 1;
+    to.joined.push_back({peer.name, from.run, double(peer.snapshot.ticks), canvases});
+    for (int c : from.canvases) to.canvases.push_back(c + tables);
+    for (auto& t : from.tables) {
+        t.name = peer.name + "/" + t.name; t.canvas += canvases; t.inst = inst;
+        for (int& k : t.kids) k += canvases;
+        to.tables.push_back(std::move(t));
+    }
+    for (auto& p : from.paths) {
+        p.a += tables; p.b += tables; p.canvas = p.canvas < 0 ? -2 : p.canvas + canvases; p.inst = inst;
+        to.paths.push_back(p);
+    }
+    // The link's two ends, by the rows of the table that sends on it on either side.
+    const auto ends = [&](int first, int last, int sender, const char* kind) -> std::pair<int, int> {
+        const auto rows = [&](int t) { std::vector<std::string> of; const auto& all = to.tables[std::size_t(t)].rows; for (std::size_t at = 0; at <= all.size();) { const auto end = std::min(all.find(" | ", at), all.size()); of.push_back(all.substr(at, end - at)); at = end + 3; } return of; };
+        if (sender < 0 || first + sender >= last) return {-1, 0};
+        std::string id;
+        for (const auto& r : rows(first + sender)) if (r.ends_with(".bulk.send")) { id = r.substr(0, r.size() - 10); break; }
+        if (!id.empty()) for (int t = first; t < last; ++t) { const auto of = rows(t); for (std::size_t r = 0; r < of.size(); ++r) if (of[r] == id + kind) return {t, int(r)}; }
+        return {-1, 0};
+    };
+    const int own = to.canvases.size() > 1 && canvases > 1 ? to.canvases[1] : tables;
+    const int theirs = from.canvases.size() > 1 ? from.canvases[1] + tables : int(to.tables.size());
+    const auto& n = peer.link.counts;
+    const auto lay = [&](bool out, const char* kind, std::uint64_t packets, std::uint64_t bytes, std::uint64_t refused, std::uint64_t dropped) {
+        const std::string send = std::string(kind) + ".send", receive = std::string(kind) + ".receive";
+        const auto a = out ? ends(0, own, peer.link.here, send.c_str()) : ends(tables, theirs, peer.snapshot.asked_by, send.c_str());
+        const auto b = out ? ends(tables, theirs, peer.snapshot.asked_by, receive.c_str()) : ends(0, own, peer.link.here, receive.c_str());
+        if (a.first < 0 || b.first < 0) return;
+        Path p{a.first, b.first, a.second, b.second, -2, int(to.paths.size()), true, {}, inst, true};
+        p.r.feeds = 1; p.r.slots = 1; p.r.metered = true; p.r.writes = p.r.reads = packets; p.r.bytes = bytes; p.r.refused = refused; p.r.dropped = dropped;
+        to.paths.push_back(p);
+    };
+    lay(true, ".bulk", n[4], n[2], n[7], 0); lay(false, ".bulk", n[5], n[3], 0, n[8]);
+    lay(true, ".control", n[0], 256 * n[0], n[6], 0); lay(false, ".control", n[1], 256 * n[1], 0, 0);
+}
+
 // One interval: the later sample less the earlier of the same graph. A meter that began again in between is taken whole.
 inline Reading between(const Reading& a, Reading b) {
     const auto less = [](auto& v, const auto& w) { v = v > w ? v - w : 0; };
     less(b.run, a.run); less(b.looking, a.looking); less(b.ticks, a.ticks);
-    for (std::size_t i = 0; i < b.tables.size(); ++i) { less(b.tables[i].runs, a.tables[i].runs); less(b.tables[i].seconds, a.tables[i].seconds); }
+    // A linked instance not heard from since, or begun again, is left counting from its own beginning.
+    std::vector<char> on(b.joined.size() + 1, 1);
+    for (std::size_t i = 0; i < b.joined.size(); ++i) {
+        auto& now = b.joined[i];
+        const auto& was = a.joined[i];
+        if ((on[i + 1] = now.run > was.run && now.ticks >= was.ticks)) { now.run -= was.run; now.ticks -= was.ticks; }
+    }
+    for (std::size_t i = 0; i < b.tables.size(); ++i) if (on[std::size_t(b.tables[i].inst)]) { less(b.tables[i].runs, a.tables[i].runs); less(b.tables[i].seconds, a.tables[i].seconds); }
     for (std::size_t i = 0; i < b.paths.size(); ++i) {
         auto& r = b.paths[i].r;
         const auto& q = a.paths[i].r;
-        if (r.feeds < q.feeds) continue;
-        less(r.feeds, q.feeds); less(r.writes, q.writes); less(r.reads, q.reads); less(r.bytes, q.bytes); less(r.refused, q.refused);
+        if (r.feeds < q.feeds || !on[std::size_t(b.paths[i].inst)]) continue;
+        if (!b.paths[i].link) less(r.feeds, q.feeds);
+ less(r.writes, q.writes); less(r.reads, q.reads); less(r.bytes, q.bytes); less(r.refused, q.refused);
         less(r.dropped, q.dropped); less(r.occupancy_sum, q.occupancy_sum); less(r.full_ticks, q.full_ticks);
         less(r.turns, q.turns); less(r.several, q.several); less(r.left, q.left); less(r.found, q.found); less(r.taken, q.taken);
     }
@@ -140,7 +199,7 @@ inline Reading between(const Reading& a, Reading b) {
 }
 
 // A node of the tree: one table, or a branch of one or two.
-struct Node { int table{-1}, kids[2]{-1, -1}, holder{-1}, up{-1}, depth{}, size{1}; bool canvas{}; V p{}; };
+struct Node { int table{-1}, kids[2]{-1, -1}, holder{-1}, up{-1}, depth{}, size{1}; bool canvas{}; V p{}; int instance{-1}; bool apart{}; };
 inline constexpr float band = .6f;
 inline constexpr int steps = 40;
 
@@ -154,10 +213,27 @@ struct Shape {
         if (g.canvases.empty() || g.tables.empty()) return;
         for (const auto& p : g.paths) if (p.a != p.b) { ++links[std::size_t(p.a)][p.b]; ++links[std::size_t(p.b)][p.a]; }
         root = canvas(0);
+        std::vector<int> own;
+        if (!g.joined.empty() && root >= 0) {   // each instance a tree of its own, under its name
+            nodes[std::size_t(root)].instance = 0;
+            std::vector<int> slices{root};
+            for (std::size_t i = 0; i < g.joined.size(); ++i)
+                if (const int n = canvas(g.joined[i].canvas); n >= 0) { nodes[std::size_t(n)].instance = int(i) + 1; slices.push_back(n); }
+            own = slices;
+            while (slices.size() > 1) {
+                std::vector<int> next;
+                for (std::size_t i = 0; i < slices.size(); i += 2)
+                    if (i + 1 == slices.size()) next.push_back(slices[i]);
+                    else { next.push_back(branch(slices[i], slices[i + 1])); nodes[std::size_t(next.back())].apart = true; }
+                slices = std::move(next);
+            }
+            root = slices[0];
+        }
         if (root < 0) return;
         int deep = 1;
         walk(root, 0, -1, deep);
-        put(root, deep, -1.5707963f, 4.7123890f, -band, band);
+        if (own.size() > 1) spread(own, deep);
+        else put(root, deep, -1.5707963f, 4.7123890f, -band, band);
         std::map<std::pair<int, int>, int> lanes;
         for (const auto& p : g.paths) {
             const int j = ++lanes[std::minmax(p.a, p.b)];
@@ -236,10 +312,42 @@ private:
         for (int k : x.kids) if (k >= 0) size += walk(k, depth + 1, n, deep);
         return x.size = size;
     }
+    void pull(int n, float r, const V& by) {
+        auto& x = nodes[std::size_t(n)];
+        x.p = x.p * r + by;
+        for (int k : x.kids) if (k >= 0) pull(k, r, by);
+    }
+    // Each instance is a sphere of its own, sized by its tables: this one in the middle, its peers around it with space
+    // between. The nodes that join them stay at this one's centre, so a link runs straight from centre to centre.
+    void spread(const std::vector<int>& own, int deep) {
+        int most = 1;
+        for (int n : own) most = std::max(most, nodes[std::size_t(n)].size);
+        const auto radius = [&](int n) { return std::max(.4f, std::sqrt(float(nodes[std::size_t(n)].size) / float(most))); };
+        constexpr float gap = .6f;
+        float wide = 0;
+        for (std::size_t i = 1; i < own.size(); ++i) wide = std::max(wide, radius(own[i]));
+        const float turn = 6.2831853f / float(own.size() - 1);
+        const float away = std::max(radius(own[0]) + gap + wide, own.size() > 2 ? (wide + gap / 2) / std::sin(turn / 2) : 0.f);
+        std::vector<std::array<float, 3>> at;
+        float x0 = 9e9f, x1 = -9e9f, y0 = 9e9f, y1 = -9e9f;
+        for (std::size_t i = 0; i < own.size(); ++i) {
+            const float r = radius(own[i]), a = turn * float(i ? i - 1 : 0), d = i ? away : 0;
+            at.push_back({d * std::cos(a), d * std::sin(a), r});
+            x0 = std::min(x0, at[i][0] - r); x1 = std::max(x1, at[i][0] + r); y0 = std::min(y0, at[i][1] - r); y1 = std::max(y1, at[i][1] + r);
+        }
+        const float fit = 2 / std::max(x1 - x0, y1 - y0), mx = (x0 + x1) / 2, my = (y0 + y1) / 2;
+        for (std::size_t i = 0; i < own.size(); ++i) {
+            base = nodes[std::size_t(own[i])].depth;
+            put(own[i], deep, -1.5707963f, 4.7123890f, -band, band);
+            pull(own[i], at[i][2] * fit, {(at[i][0] - mx) * fit, (at[i][1] - my) * fit, 0});
+        }
+        for (auto& x : nodes) if (x.apart) x.p = {(at[0][0] - mx) * fit, (at[0][1] - my) * fit, 0};
+    }
+    int base{};   // the depth an instance's own tree begins at
     // The leaves fill a band around the sphere's rim, each branch a patch of it, halved along its longer side.
     void put(int n, int deep, float l0, float l1, float b0, float b1) {
         auto& x = nodes[std::size_t(n)];
-        const float l = (l0 + l1) / 2, b = (b0 + b1) / 2, f = x.table >= 0 ? 1.f : .9f * std::pow(float(x.depth) / float(deep), .8f);
+        const float l = (l0 + l1) / 2, b = (b0 + b1) / 2, f = x.table >= 0 ? 1.f : .9f * std::pow(float(x.depth - base) / float(std::max(1, deep - base)), .8f);
         x.p = {f * std::cos(b) * std::cos(l), f * std::cos(b) * std::sin(l), f * std::sin(b)};
         if (x.table >= 0) return;
         if (x.kids[1] < 0) { put(x.kids[0], deep, l0, l1, b0, b1); return; }

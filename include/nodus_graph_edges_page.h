@@ -13,7 +13,8 @@ const TRAFFIC=[[0,[92,60,170]],[.3,[60,110,245]],[.6,[30,195,225]],[.82,[110,235
 const CHANGE=[[0,[60,150,255]],[.5,[96,96,96]],[1,[255,170,50]]];
 // A table's time is all it used in a game tick of the house, however many passes it made: a Free one's too.
 const COST=[[0,[96,92,96]],[.35,[176,92,52]],[.7,[255,140,40]],[1,[255,236,190]]];
-const perTick=(p,t)=>p.ticks?1e3*t.s/p.ticks:0, costShade=ms=>Math.log10(1+100*ms)/3;   // 10 ms is the brightest
+// A linked instance's tables count over its own ticks and seconds.
+const clockOf=(p,t)=>t.inst||p, perTick=(p,t)=>clockOf(p,t).ticks?1e3*t.s/clockOf(p,t).ticks:0, runsATick=(p,t)=>clockOf(p,t).ticks?t.runs/clockOf(p,t).ticks:0, costShade=ms=>Math.log10(1+100*ms)/3;   // 10 ms is the brightest
 const ms=v=>v>=10?v.toFixed(1)+' ms':v>=.0995?v.toFixed(2)+' ms':(1e3*v).toFixed(v>=.00995?0:1)+' us';
 const IDLE=[78,78,88], ONLYB=[200,120,255], ALERT=[235,55,60];
 function mix(x,stops){ x=Math.max(0,Math.min(1,x));
@@ -25,9 +26,9 @@ const metric=n=>n>=1e9?(n/1e9).toFixed(1)+'G':n>=1e6?(n/1e6).toFixed(1)+'M':n>=1
 function port(t,c){ const row=c>=20000?Math.floor((c-20000)/64):c, pin=c>=20000?':'+(c-20000)%64:'';
   return (t.rows&&t.rows[row]?t.rows[row].replace(/_ver_.*/,''):'row '+row)+pin; }
 function pathsOf(p){ if(p.paths) return p.paths; const out=[], count={};
-  const add=(a,b,ca,cb,r,wire,canvas,index,plugged=1)=>{ if(!a||!b||!r) return; const run=p.run||0, per=v=>run>0?v/run:0;
+  const add=(a,b,ca,cb,r,wire,canvas,index,plugged=1,link=false)=>{ if(!a||!b||!r) return; const run=(a.inst||b.inst||p).run||0, per=v=>run>0?v/run:0;
     let key=a.key+'|'+ca+'>'+b.key+'|'+cb; count[key]=(count[key]||0)+1; if(count[key]>1) key+='#'+count[key];
-    out.push({a,b,ca,cb,wire,key,canvas,index,plugged,on:!!(r[0]&1),tensor:!!(r[0]&2),joined:!!(r[0]&4),feeds:r[1],writes:r[2],reads:r[3],bytes:r[4],refused:r[5],
+    out.push({a,b,ca,cb,wire,link,key,canvas,index,plugged,on:!!(r[0]&1),tensor:!!(r[0]&2),joined:!!(r[0]&4),feeds:r[1],writes:r[2],reads:r[3],bytes:r[4],refused:r[5],
       dropped:r[6],mean:r[7],full:r[8],now:r[9],slots:r[10],keep:r[11],change:r[12],empty:r[13],delay:r[14],
       turns:r[15]||0,several:r[16]||0,left:r[17]||0,found:r[18]||0,taken:r[19]||0,most:r[20]||0,
       pps:per(r[2]),bps:per(r[4]),
@@ -35,6 +36,7 @@ function pathsOf(p){ if(p.paths) return p.paths; const out=[], count={};
       fullShare:r[1]?r[8]/r[1]:0, alert:r[5]>0||(r[1]>0&&r[8]/r[1]>.5&&r[2]>0&&!r[11])}); };
   p.canvases.forEach(c=>c.edges.forEach((e,i)=>add(c.tables[e[0]],c.tables[e[1]],e[2],e[3],e[4],false,c.id,i)));
   p.wires.forEach((w,i)=>add(p.canvases[w[0]]&&p.canvases[w[0]].tables[w[1]],p.canvases[w[2]]&&p.canvases[w[2]].tables[w[3]],w[4],w[5],w[6],true,-1,w[7]===undefined?i:w[7],w[8]));
+  (p.crossing||[]).forEach(x=>add(...x,true,-2,-1,1,true));
   p.pathBy={}; out.forEach(e=>p.pathBy[e.key]=e); return p.paths=out; }
 // How a table takes its queue, by its own runs and not by the house's tick: a run that finds several packets waiting and
 // takes them all is greedy; one that leaves some, run after run, works through them serially.
@@ -43,6 +45,18 @@ const queueText=e=>!e.turns?(e.mean>0?'no run took from it, though packets wait'
   (e.several?', leaves some '+(100*e.left/e.several).toFixed(0)+'% of the times several wait':'')+': '+habit(e);
 const passed=e=>Math.max(0,e.found-e.taken);   // packets found waiting and left, summed over runs
 const metered=p=>!!p&&pathsOf(p).some(e=>e.on);
+// Linked instances (nodus_graph_report.h) join the page after this one's canvases, so this one's numbers stay as they are.
+// The ends of the link between them are the tables its rows stand in: here `here`, there the one that answered.
+function join(p){ if(p.instances||!p.peers||!p.peers.length) return; p.instances=[]; p.crossing=[];
+  p.peers.forEach(q=>{ const at=p.canvases.length, inst={name:q.name,run:q.run,ticks:q.ticks};
+    q.canvases.forEach(c=>{ c.id+=at; c.tables.forEach(t=>{ t.inst=inst; t.name=q.name+'/'+t.name; t.kids=t.kids.map(k=>k+at); }); p.canvases.push(c); });
+    q.wires.forEach(w=>{ w[0]+=at; w[2]+=at; p.wires.push(w); }); p.instances.push({at,inst});
+    const ends=(c,m)=>{ const t=c&&c.tables[m], row=t&&t.rows.find(r=>r.endsWith('.bulk.send')); if(!row) return ()=>null; const id=row.slice(0,-10);
+      return kind=>{ for(const x of c.tables){ const r=x.rows.indexOf(id+kind); if(r>=0) return [x,r]; } return null; }; };
+    const mine=ends(p.canvases[0],q.here), its=ends(p.canvases[at],q.there), l=q.link||[], n=i=>l[i]||0;
+    const lay=(from,to,packets,bytes,refused,dropped)=>{ if(from&&to) p.crossing.push([from[0],to[0],from[1],to[1],[3,1,packets,packets,bytes,refused,dropped,0,0,0,0,0,0,0,0]]); };
+    lay(mine('.bulk.send'),its('.bulk.receive'),n(4),n(2),n(7),0); lay(its('.bulk.send'),mine('.bulk.receive'),n(5),n(3),0,n(8));
+    lay(mine('.control.send'),its('.control.receive'),n(0),256*n(0),n(6),0); lay(its('.control.send'),mine('.control.receive'),n(1),256*n(1),0,0); }); }
 // The binary tree. Inside a canvas, tables and the canvases they hold are paired round by round, the most connected
 // first, so tables that talk sit on near branches. It uses only which cables exist, never their traffic: the same
 // house keeps its shape between runs and settings.
@@ -66,19 +80,32 @@ function bitree(p){
   const canvas=c=>{ const made=pair(c.tables.map(t=>{ const leaf={table:t}; const held=t.kids.map(k=>p.canvases[k]&&canvas(p.canvases[k])).filter(Boolean);
       if(!held.length) return leaf; const inner=pair(held); inner.holder=t; return {kids:[leaf,inner]}; }));
     if(made&&!made.table) made.canvas=c; return made; };
-  return p.canvases.length?canvas(p.canvases[0]):null; }
+  if(!p.canvases.length) return null; if(!p.instances) return canvas(p.canvases[0]);
+  // Each instance is a slice of its own, under its name, however few its tables.
+  const all=[{at:0,inst:{name:'This instance'}}].concat(p.instances).map(i=>{ const x=canvas(p.canvases[i.at]); if(x&&!x.table) { x.holder={name:i.inst.name}; x.slice=true; } return x; }).filter(Boolean);
+  const own=new Set(all), root=pair(all); (function split(x){ if(own.has(x)) return; x.apart=true; x.kids.forEach(split); })(root); root.own=all; return root; }
 // Placed on a sphere. The leaves fill a band around its rim, each branch a patch of it, halved along its longer side, so
 // neighbours in the tree are neighbours both along the rim and across it. Inner branches lie nearer the middle.
 const BAND=.6;
-function place(root){ let deep=1; const size=x=>x.size||(x.size=x.table?1:size(x.kids[0])+(x.kids[1]?size(x.kids[1]):0));
+function place(root){ let deep=1, base=0; const size=x=>x.size||(x.size=x.table?1:size(x.kids[0])+(x.kids[1]?size(x.kids[1]):0));
   (function walk(x,d,up){ x.up=up; x.depth=d; deep=Math.max(deep,d); if(x.kids) x.kids.forEach(k=>walk(k,d+1,x)); })(root,0,null); size(root);
   const leaf=new Map();
-  (function put(x,l0,l1,b0,b1){ const l=(l0+l1)/2,b=(b0+b1)/2,f=x.table?1:.9*Math.pow(x.depth/deep,.8);
+  function put(x,l0,l1,b0,b1){ const l=(l0+l1)/2,b=(b0+b1)/2,f=x.table?1:.9*Math.pow((x.depth-base)/Math.max(1,deep-base),.8);
     x.p=[f*Math.cos(b)*Math.cos(l),f*Math.cos(b)*Math.sin(l),f*Math.sin(b)]; if(x.table){ leaf.set(x.table.key,x); return; }
     if(x.kids.length<2){ put(x.kids[0],l0,l1,b0,b1); return; }
-    const q=size(x.kids[0])/size(x);
+    let q=size(x.kids[0])/size(x);
     if(l1-l0>=b1-b0){ const m=l0+(l1-l0)*q; put(x.kids[0],l0,m,b0,b1); put(x.kids[1],m,l1,b0,b1); }
-    else { const m=b0+(b1-b0)*q; put(x.kids[0],l0,l1,b0,m); put(x.kids[1],l0,l1,m,b1); } })(root,-Math.PI/2,1.5*Math.PI,-BAND,BAND);
+    else { const m=b0+(b1-b0)*q; put(x.kids[0],l0,l1,b0,m); put(x.kids[1],l0,l1,m,b1); } }
+  const all=x=>put(x,-Math.PI/2,1.5*Math.PI,-BAND,BAND), own=root.own;
+  // Each instance is a sphere of its own, sized by its tables: this one in the middle, its peers around it with space
+  // between. The nodes that join them stay at this one's centre, so a link runs straight from centre to centre.
+  if(!own||own.length<2) all(root);
+  else { const most=Math.max(...own.map(size)), R=own.map(x=>Math.max(.4,Math.sqrt(size(x)/most))), gap=.6, wide=Math.max(...R.slice(1)), turn=2*Math.PI/(own.length-1);
+    const away=Math.max(R[0]+gap+wide,own.length>2?(wide+gap/2)/Math.sin(turn/2):0), at=own.map((x,i)=>i?[away*Math.cos(turn*(i-1)),away*Math.sin(turn*(i-1))]:[0,0]);
+    const lo=d=>Math.min(...at.map((c,i)=>c[d]-R[i])), hi=d=>Math.max(...at.map((c,i)=>c[d]+R[i])), fit=2/Math.max(hi(0)-lo(0),hi(1)-lo(1)), mid=[(hi(0)+lo(0))/2,(hi(1)+lo(1))/2];
+    const spot=i=>[(at[i][0]-mid[0])*fit,(at[i][1]-mid[1])*fit,0];
+    own.forEach((x,i)=>{ base=x.depth; all(x); const c=spot(i), r=R[i]*fit; (function pull(y){ y.p=y.p.map((v,d)=>v*r+c[d]); if(y.kids) y.kids.forEach(pull); })(x); });
+    (function join(x){ if(!x.apart) return; x.p=spot(0); x.kids.forEach(join); })(root); }
   return {root,leaf,n:leaf.size}; }
 const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]], len=a=>Math.hypot(a[0],a[1],a[2])||1;
 // One path's curve: up its branch to where the two meet, down the other, pulled toward the straight line a little.
@@ -189,23 +216,24 @@ R"JS(  function overlay(){ stale=false; [o2,n2].forEach(g=>{ g.setTransform(dpr,
     o2.lineWidth=1; o2.strokeStyle='rgba(120,120,150,.13)'; o2.stroke(strands[0]); o2.strokeStyle='rgba(150,150,190,.28)'; o2.stroke(strands[1]);
     const near=new Set(); if(focus) paths.forEach(e=>{ if(inFocus(e)){ near.add(e.a); near.add(e.b); } }); if(focus&&focus.table) near.add(focus.table);
     const room=Math.sqrt(4*Math.PI*Math.sin(BAND)/lay.n)*cam.r, used=[], dots=[];
-    const label=(text,x,y,strong)=>{ n2.font=(strong?'600 12px':'11px')+' system-ui,sans-serif'; const tw=n2.measureText(text).width; x=Math.max(3,Math.min(w-tw-3,strong?x-tw/2:x));
-      if(used.some(u=>Math.abs(u[1]-y)<15&&x<u[0]+u[2]+5&&u[0]<x+tw+5)) return; used.push([x,y,tw]); n2.fillStyle='rgba(11,11,16,.74)'; n2.fillRect(x-3,y-8,tw+6,16); n2.fillStyle=strong?'#fff':'#ddd'; n2.fillText(text,x,y); };
+    const label=(text,x,y,strong,keep)=>{ n2.font=(strong?'600 12px':'11px')+' system-ui,sans-serif'; const tw=n2.measureText(text).width; x=Math.max(3,Math.min(w-tw-3,strong?x-tw/2:x));
+      const taken=()=>used.some(u=>Math.abs(u[1]-y)<15&&x<u[0]+u[2]+5&&u[0]<x+tw+5);
+      if(keep) for(let up=0;up<32&&taken();up++) y-=17; if(taken()) return; used.push([x,y,tw]); n2.fillStyle='rgba(11,11,16,.74)'; n2.fillRect(x-3,y-8,tw+6,16); n2.fillStyle=strong?'#fff':'#ddd'; n2.fillText(text,x,y); };
     n2.textBaseline='middle'; p.all.forEach(t=>{ const x=lay.leaf.get(t.key), q=x&&seen(x.p); if(q&&q[0]>-40&&q[1]>-40&&q[0]<w+40&&q[1]<H+40) dots.push([t,q]); });
     dots.sort((a,b)=>a[1][2]-b[1][2]).forEach(([t,q])=>{ const v=dotsTo.get(t.key), r=Math.min(2.4,.7+room*.03)+5*(v[1]+(v[3]-v[1])*share);
       n2.fillStyle='rgba('+mix(v[0]+(v[2]-v[0])*share,COST).map(Math.round).join(',')+','+(focus&&!near.has(t)?.14:Math.max(.22,Math.min(1,.62+.5*q[2]))).toFixed(2)+')'; n2.beginPath(); n2.arc(q[0],q[1],r,0,7); n2.fill(); });
     // The canvases' own names where their branches begin, the larger first; then the tables' where there is room.
     if(!focus){ const heads=[]; (function find(x){ if(x.kids){ if(x.holder) heads.push(x); x.kids.forEach(find); } })(root);
-      heads.sort((a,b)=>b.size-a.size).forEach(x=>{ const q=seen(x.p); if(Math.sqrt(x.size)*room>=70) label(x.holder.name.split('/').pop().slice(0,28),q[0],q[1],true); }); }
+      heads.sort((a,b)=>!!b.slice-!!a.slice||b.size-a.size).forEach(x=>{ const q=seen(x.p); if(x.slice||Math.sqrt(x.size)*room>=70) label(x.holder.name.split('/').pop().slice(0,28),q[0],q[1],true,x.slice); }); }
     if(room>46||near.size&&near.size<=80) dots.reverse().forEach(([t,q])=>{ if(near.has(t)||!focus&&room>46&&q[2]>-.2) label(t.name.split('/').pop().slice(0,34),q[0]+7,q[1],false); }); }
-  const settings=e=>'queue '+e.slots+(e.keep?', keeps the latest '+e.keep:', keeps all')+(e.change?', delta-only':'')+(e.delay?', delay '+e.delay:'')+', when empty: '+(EMPTY[e.empty]||e.empty);
+  const settings=e=>e.link?'a link between two instances':'queue '+e.slots+(e.keep?', keeps the latest '+e.keep:', keeps all')+(e.change?', delta-only':'')+(e.delay?', delay '+e.delay:'')+', when empty: '+(EMPTY[e.empty]||e.empty);
   const reading=(e,tag)=>!e?tag+': no such path':!e.on?tag+': not metered   '+settings(e):tag+': '+metric(e.pps)+' packets/s   '+metric(e.bps)+' B/s'+(e.writes?' ('+metric(e.bytes/e.writes)+' B each)':'')+
-    '   waiting '+e.mean.toFixed(1)+' of '+e.slots+' on average, full '+(100*e.fullShare).toFixed(1)+'% of ticks   refused '+e.refused+'   dropped '+e.dropped+'\n'+(tag==='now'?'':tag+': ')+queueText(e)+'   ['+settings(e)+']';
+    '   waiting '+e.mean.toFixed(1)+' of '+e.slots+' on average, full '+(100*e.fullShare).toFixed(1)+'% of ticks   refused '+e.refused+'   dropped '+e.dropped+'\n'+(tag==='now'?'':tag+': ')+(e.link?'':queueText(e))+'   ['+settings(e)+']';
   function tell(){ const f=focus; if(!f){ info.textContent='Drag turns the sphere, wheel zooms, right-drag moves. Hover a path or a table; click to hold it, Escape lets go.'; return; }
-    if(f.path){ const e=f.path; info.textContent=e.a.name+' '+port(e.a,e.ca)+'  ->  '+e.b.name+' '+port(e.b,e.cb)+(e.wire?(!e.plugged?'  (wire, pulled out)':e.joined?'  (joined wire)':'  (wire between canvases)'):'')+'\n'+
+    if(f.path){ const e=f.path; info.textContent=e.a.name+' '+port(e.a,e.ca)+'  ->  '+e.b.name+' '+port(e.b,e.cb)+(e.link?'  (link)':e.wire?(!e.plugged?'  (wire, pulled out)':e.joined?'  (joined wire)':'  (wire between canvases)'):'')+'\n'+
       reading(e,peer?'B':'now')+(peer?'\n'+reading(was(e),'A'):''); return; }
     if(f.table){ const t=f.table, of=paths.filter(e=>e.a===t||e.b===t), sum=(k,d)=>of.filter(e=>e[d]===t).reduce((a,e)=>a+e[k],0);
-      info.textContent=t.name+'\nmode '+MODE[t.mode]+'   '+ms(perTick(p,t))+' a game tick'+(peer&&peer.byKey[t.key]?' (A: '+ms(perTick(peer,peer.byKey[t.key]))+')':'')+'   '+(p.ticks?(t.runs/p.ticks).toFixed(2):0)+' runs a game tick'+(t.runs?', '+(1e6*t.s/t.runs).toFixed(1)+' us each':'')+'   '+of.length+' paths   in '+metric(sum('pps','b'))+' packets/s '+metric(sum('bps','b'))+
+      info.textContent=t.name+'\nmode '+MODE[t.mode]+'   '+ms(perTick(p,t))+' a game tick'+(peer&&peer.byKey[t.key]?' (A: '+ms(perTick(peer,peer.byKey[t.key]))+')':'')+'   '+runsATick(p,t).toFixed(2)+' runs a game tick'+(t.runs?', '+(1e6*t.s/t.runs).toFixed(1)+' us each':'')+'   '+of.length+' paths   in '+metric(sum('pps','b'))+' packets/s '+metric(sum('bps','b'))+
         ' B/s   out '+metric(sum('pps','a'))+' packets/s '+metric(sum('bps','a'))+' B/s\n'+(()=>{ const q=of.filter(e=>e.b===t&&e.turns).sort((a,b)=>passed(b)-passed(a)), got=q.reduce((a,e)=>a+e.taken,0), out=of.filter(e=>e.a===t).reduce((a,e)=>a+e.writes,0);
         return (t.runs?'each run of its own: takes '+(got/t.runs).toFixed(2)+' packets, sends '+(out/t.runs).toFixed(2)+'   ':'')+(q.length?'worst queue: '+port(t,q[0].cb)+' '+queueText(q[0]):''); })()+'\nrows: '+t.rows.join(' | '); return; }
     info.textContent=f.set.size+' paths whose tables match'; }
@@ -242,7 +270,7 @@ R"JS(  // The same readings as a table: every number the picture encodes.
       r.title=t.name; r.style.cursor='pointer'; r.onclick=()=>{ look({table:t},true); editor(); }; });
     // What the tables cost a game tick, the dearest first; a canvas's time is its tables' and is not listed again.
     if(k==='time'){ const old=t=>peer&&peer.byKey[t.key]?perTick(peer,peer.byKey[t.key]):0, leaf=p.all.filter(t=>!t.kids.length&&(!word||t.name.toLowerCase().includes(word))), v=t=>peer?perTick(p,t)-old(t):perTick(p,t);
-      line(['Table, by time a game tick',peer?'change':'time','runs/tick'],true); leaf.sort((a,b)=>Math.abs(v(b))-Math.abs(v(a))).slice(0,150).forEach(t=>{ const r=line([t.name.split('/').pop()+(t.mode===3?' (Free)':''),(peer?(v(t)>=0?'+':'-'):'')+ms(Math.abs(v(t))),p.ticks?(t.runs/p.ticks).toFixed(1):'0']);
+      line(['Table, by time a game tick',peer?'change':'time','runs/tick'],true); leaf.sort((a,b)=>Math.abs(v(b))-Math.abs(v(a))).slice(0,150).forEach(t=>{ const r=line([t.name.split('/').pop()+(t.mode===3?' (Free)':''),(peer?(v(t)>=0?'+':'-'):'')+ms(Math.abs(v(t))),runsATick(p,t).toFixed(1)]);
         r.cells[0].style.boxShadow='inset 3px 0 '+css(mix(costShade(perTick(p,t)),COST)); r.title=t.name; r.style.cursor='pointer'; r.onclick=()=>{ look({table:t},true); editor(); }; }); rows.replaceChildren(...body); return; }
     // How each table takes each queue it reads, by its own runs: those that leave the most behind first.
     if(k==='queue'){ const read=of.filter(e=>e.turns); read.sort((a,b)=>passed(b)-passed(a)||b.found/b.turns-a.found/a.turns);
@@ -269,6 +297,7 @@ R"JS(  // What is held can be changed: a table's running, or a path's contract w
     const defaults=(t,what)=>{ add('button',t).onclick=async()=>{ const d=await post({do:'defaults',...(typeof what==='function'?what():what)}); if(d.error||d.state!=='trial') return again(d.error||'Already as the house was built.');
         kept.trial={text:'defaults for '+d.tables+' tables and '+d.paths+' paths',until:performance.now()+15000}; again(); }; };
     if(!held){ defaults('Load all defaults',{}); add('span',kept.note||'Select a table or path to change it.').style.color='#aaa'; kept.note=''; return; }
+    const theirs=[held.table,held.path&&held.path.a,held.path&&held.path.b].find(t=>t&&t.inst); if(theirs){ add('span',(held.path&&held.path.link?'The link to ':'')+theirs.inst.name+(held.path&&held.path.link?'':' is a linked instance')+': only looked at from here.').style.color='#aaa'; return; }
     const parts=[], choose=(into,k,name,options,now,odd)=>{ const l=add('label',name+' '), s=add('select'); options.forEach(([t,v])=>s.add(new Option(t,v))); if(!options.some(o=>o[1]===now)) s.add(new Option(odd?odd(now):now,now));
       s.value=now; l.append(s); parts.push(()=>{ const v=+s.value; if(v===now) return null; into[k]=v; return name.toLowerCase()+' '+s.selectedOptions[0].text; }); };
     const send=body=>{ add('button','Try for 15 s').onclick=async()=>{ const text=parts.map(f=>f()).filter(Boolean); if(!text.length){ note.textContent='Nothing is different.'; return; }

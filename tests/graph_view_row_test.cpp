@@ -30,7 +30,7 @@ std::vector<std::uint8_t> snapshot(std::uint64_t tag) {
         t.head.canvas = c; t.head.module = m; t.head.mode = c == 1 && m == 18 ? mode_now : -1; t.head.runs = ticks; t.head.wall_seconds = double(ticks) * 1e-5 * (m + 1);
         t.head.row_count = 1;
         s.tables.push_back(t);
-        s.rows.push_back({{c, m, 0, 1, 0, 1, 0}, "lamp_ver_1"});
+        s.rows.push_back({{c, m, 0, 1, 0, 1, 0}, c ? "lamp_ver_1" : m == 1 ? "up.bulk.send" : m == 2 ? "up.bulk.receive" : "lamp_ver_1"});
     }
     for (int c = 0; c < 2; ++c) for (int m = 1; m < (c ? 20 : 12); ++m) {
         s.edges.push_back({c, m - 1, 7, m, 2, 0});
@@ -46,6 +46,20 @@ std::vector<std::uint8_t> snapshot(std::uint64_t tag) {
     std::vector<std::uint8_t> bytes;
     assert(hook::encode_timing_snapshot(result, s, bytes));
     return bytes;
+}
+// The same graph as a linked instance's.
+bool joined = false;
+int peer_asks = 0;
+nodus::graph_peer::Peer other(std::uint64_t tag) {
+    nodus::graph_peer::Peer p;
+    p.name = "Second";
+    p.link.here = 1;
+    p.link.counts = {0, 0, ticks * 10, ticks * 20, ticks, ticks * 2, 0, 0, 0};
+    const auto bytes = snapshot(tag);
+    hook::Result r;
+    assert(hook::decode_timing_snapshot(bytes.data(), bytes.size(), r, p.snapshot));
+    p.snapshot.ticks = ticks; p.snapshot.asked_by = 1; p.snapshot.header.flags |= hook::timing_clock;
+    return p;
 }
 // The hook port's side: what the house answers to one request.
 void house() {
@@ -72,6 +86,13 @@ void house() {
             ++samples;
             ticks += 120;
             answer = snapshot(head.tag);
+        } else if (hook::Op(head.op) == hook::Op::PeerGraph) {
+            assert(head.a == -2 && head.row == 0 && !head.data_bytes);
+            ++peer_asks;
+            hook::Result r;
+            r.op = head.op; r.tag = head.tag; r.status = 1; r.value = joined;
+            if (joined) assert(nodus::graph_peer::encode_peer(r, other(1), answer));
+            else { answer.resize(sizeof(r)); std::memcpy(answer.data(), &r, sizeof(r)); }
         } else {
             policy::Policy p;
             assert(hook::Op(head.op) == hook::Op::SetGraphPolicy && policy::decode(data, head.data_bytes, p));
@@ -194,8 +215,8 @@ int main(int argc, char** argv) {
         click();
         until([&] { return asked.size() > held_at; });
         for (int i = 0; i < 5; ++i) step(*row, key(0));
-        const auto setting = [&](int k, int times) { move(300, float(high - 40 - 308 + 8 + 26 * k + 10)); while (times--) { click(); step(*row, key(0)); } };
-        setting(0, 1); setting(1, 5); setting(5, 1); setting(7, 2);
+        const auto setting = [&](int k, int times) { move(300, float(high - 40 - 360 + 8 + 26 * k + 10)); while (times--) { click(); step(*row, key(0)); } };
+        setting(0, 1); setting(1, 5); setting(7, 1); setting(9, 2);
         for (int i = 0; i < 5; ++i) step(*row, key(0));
         save(argc > 7 ? argv[7] : nullptr);
         move(60, float(high - 60)); click();
@@ -216,6 +237,34 @@ int main(int argc, char** argv) {
         move(60, float(high - 60)); click();
         until([&] { return mode_now == -1; });
     }
+
+    // A linked instance joins: its tables and paths after the house's own, and the link's two ways between the two.
+    {
+        ticks += 120;
+        hook::Result r;
+        hook::TimingSnapshot s;
+        const auto one = snapshot(1);
+        assert(hook::decode_timing_snapshot(one.data(), one.size(), r, s));
+        auto before = read(s), after = read(s);
+        const auto tables = before.tables.size(), paths = before.paths.size();
+        join(before, other(1));
+        ticks += 120;
+        join(after, other(1));
+        assert(before.tables.size() == 2 * tables && before.paths.size() == 2 * paths + 2 && before.same_graph(after));
+        assert(before.tables[tables].name == "Second/board 0" && before.tables[tables].canvas == 2 && before.paths[2 * paths].link);
+        const auto step = between(before, after);
+        const auto& way = step.paths[2 * paths];
+        assert(way.a == 1 && way.b == int(tables) + 2 && way.r.writes == 120 && way.r.bytes == 1200 && step.joined[0].ticks == 120);
+        const Shape shape(step);
+        assert(shape.root >= 0 && shape.nodes[std::size_t(shape.root)].apart && shape.curves.size() == step.paths.size());
+        for (const int leaf : shape.leaf) assert(leaf >= 0);
+    }
+    { auto i = key(0); i.mouse_presses[2] = 1; step(*row, i); }
+    joined = true;
+    const int asks = peer_asks;
+    until([&] { return peer_asks > asks + 2; });
+    for (int i = 0; i < 40; ++i) step(*row, key(0));
+    save(argc > 9 ? argv[9] : nullptr);
 
     // Closed again: the camera is back.
     step(*row, key(key_f9));

@@ -62,3 +62,27 @@ Recommended: A, with the funnel. Then B for the paths whose measurements ask for
 A is built from core pieces only: the canvas hook's `TimingSnapshot` answer (the whole graph and its readings in one U8
 tensor, `canvas_timing_snapshot.h`) carried by the link's bulk rows, behind a gate that lets a peer read and never change.
 It is proven first between two plain Nodus graphs. The house and Meowdoku's Nodus then join as ordinary instances.
+
+## A, as built (2026-12-23)
+
+Core Nodus only: nothing in it knows which product a graph belongs to.
+
+- **Share** (`nodus_headless_share_graph`, host `--share-graph ID`, console `graph_share`): lets the peer of link ID look at
+  this graph. Off until asked for; saved with the canvas. A peer can only ask for the graph and its readings: any other
+  request it sends is ignored, and no setting can be changed through it.
+- **View** (`nodus_headless_view_graph`, host `--view-graph ID:PERIOD_MS:NAME`, console `graph_view`): asks that peer on a
+  period and keeps its last answer in this graph's report under NAME. Seeing and being seen are separate choices.
+- **Open** (host `--open-link ID:PREFIX:PORT:KEYFILE`): a link declared in the canvas once it is loaded, unless it is there.
+- **How:** three rows in the link's own tables (`nodus.graph.sort`, `.share`, `.view`), hook operation `PeerGraph`, one U8
+  tensor per answer over the bulk rows. The funnel is therefore the official connection, never a second socket.
+- **Drawn** as one sphere per instance, each on its own centre with space between; the link's two ends are paired into
+  crossing paths. It is one sphere per Nodus instance, so two instances on one machine are two spheres.
+- **Limits:** 32 peers; a peer silent for 30 s goes away. A dialer's tickets last at most 300 s, so after a dropped link it
+  needs new ones (`link_renew`). A peer's settings cannot be edited from here.
+- **Test:** `graph_peer_test` (two plain graphs over a real link).
+- **Rejoining:** a dialled link's tables are saved with the canvas and keep every row and cable when the link is dialled
+  again. A dialer that looks at its peer must ask to view again after a restart: the name is not restored by the dial.
+- **End goal (owner, 2026-12-23):** the tensor library and workers on this PC, Oracle and Modal, joined like this, with steps
+  of the rendering stack reproduced as CPU kernels so CPUs take work off the GPU. Modal gets GPU and CPU workers, Oracle CPU
+  only (it has no GPU). Starting points: `src/kernels/kernel_cpu.cpp`, `module_library/source/tools/house/phong_raster.cpp`,
+  and Turing's `examples/meowdoku/deploy/modal/subordinate_modal.py`. Nothing of this is built.

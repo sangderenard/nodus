@@ -1,0 +1,136 @@
+// graph_peer_test <work dir>: two plain Nodus graphs in one process, joined by a link, one looking at the other
+// (graph_peer.h). Nothing in either canvas is made for this.
+//   1 nothing is answered until the other instance shares
+//   2 once it does, its tables stand under its name in the viewer's report, with readings over its own clock
+//   3 a peer cannot ask for anything else: a hook request sent over the link changes nothing and is not answered
+//   4 other tensors still pass over the same link, both ways of looking work at once, and no tensor is left behind
+//   5 sharing and viewing are saved with the canvas
+//   6 an instance that restarts from its saved canvas and dials again is looked at again, with no row or cable doubled
+#include "nodus_link.h"          // first: winsock2.h before windows.h
+#include "graph_peer.h"
+#include "nodus_headless_abi.h"
+
+#include <chrono>
+#include <cstdio>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <thread>
+
+namespace fs = std::filesystem;
+namespace hook = nodus::canvas_hook;
+static int failures = 0;
+#define CHECK(c) do { if (!(c)) { std::printf("FAIL %d %s\n", __LINE__, #c); ++failures; } } while (0)
+
+static std::string text(const fs::path& p) { std::ifstream in(p, std::ios::binary); std::stringstream s; s << in.rdbuf(); return s.str(); }
+static int live_tensors() {
+    int n = 0;
+    for (uint64_t id = 1; id <= (1u << 16); ++id) { NodusTensorDesc d{}; if (nodus_tensor_describe(id, &d) == NODUS_OK) ++n; }
+    return n;
+}
+static int32_t table(NodusHeadlessGraph* g, const char* label) {
+    GP_CanvasModuleDesc d{};
+    d.x = 20; d.y = 20; d.w = 200; d.h = 100;
+    std::snprintf(d.label, sizeof(d.label), "%s", label);
+    return nodus_headless_add_module(g, &d);
+}
+
+int main(int argc, char** argv) {
+    if (argc != 2) return 2;
+    const fs::path work = fs::absolute(fs::path(argv[1]) / ("graph_peer_test_" + std::to_string(std::time(nullptr))));
+    fs::create_directories(work);
+    nodus::link::Key key{};
+    nodus::link::random_bytes(key.data(), key.size());
+    { std::ofstream k(work / "link.key", std::ios::binary); k.write(reinterpret_cast<const char*>(key.data()), key.size()); }
+
+    NodusHeadlessGraph *a = nodus_headless_create(), *b = nodus_headless_create();
+    const fs::path page = work / "a.html", page_b = work / "b.html";
+    CHECK(nodus_headless_graph_report_begin(a, page.string().c_str(), "run-a", "A"));
+    CHECK(nodus_headless_graph_report_begin(b, page_b.string().c_str(), "run-b", "B"));
+    CHECK(table(a, "a table of A") >= 0 && table(b, "a table of B") >= 0);
+    const int32_t port = nodus_headless_open_link_host(b, "up", "plain", 0, 0, (work / "link.key").string().c_str());
+    CHECK(port > 0);
+    const uint64_t now = uint64_t(std::time(nullptr)), life = nodus::link::ListenerConfig{}.max_ticket_life;
+    const auto link = nodus::link::new_link_id();
+    const auto ticket = [&](nodus::link::Channel c) {
+        return nodus::link::sign_ticket(nodus::link::make_ticket(c, nodus::link::Role::Dialer, link, "plain", 7, now, life), key);
+    };
+    const auto ct = ticket(nodus::link::Channel::Control), bt = ticket(nodus::link::Channel::Bulk);
+    CHECK(!nodus_headless_share_graph(a, "down") && !nodus_headless_view_graph(a, "down", "Second", 500));   // no such link yet
+    CHECK(nodus_headless_register_link_dialer(a, "down", "127.0.0.1", uint16_t(port), "plain", ct.data(), bt.data(), 5000, 0));
+    CHECK(nodus_headless_compose_link_tables(a, "down", 0));
+    CHECK(!nodus_headless_view_graph(a, "down", "", 500) && !nodus_headless_view_graph(a, "down", "Second", 10));
+    CHECK(nodus_headless_view_graph(a, "down", "Second", 500));
+
+    const auto run = [&](double seconds, auto&& done) {
+        const auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
+        while (std::chrono::steady_clock::now() < end) {
+            nodus_headless_step(a, 1. / 60.); nodus_headless_step(b, 1. / 60.);
+            if (done()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(4));
+        }
+        return false;
+    };
+    const auto never = [] { return false; };
+    run(5, never);
+    CHECK(text(page).find("a table of B") == std::string::npos);
+
+    CHECK(nodus_headless_share_graph(b, "up") && nodus_headless_share_graph(b, "up"));   // again: harmless
+    CHECK(run(15, [&] { return text(page).find("\"peers\":[{\"name\":\"Second\"") != std::string::npos; }));
+    run(5, never);
+    const std::string seen = text(page), joined = seen.substr(std::min(seen.size(), seen.find("\"peers\":")));
+    CHECK(joined.find("a table of B") != std::string::npos && joined.find("a table of A") == std::string::npos && seen.find("a table of A") != std::string::npos);
+    const auto at = joined.find("\"run\":");
+    CHECK(at != std::string::npos && std::strtod(joined.c_str() + at + 6, nullptr) > 1.);
+    CHECK(text(page_b).find("a table of A") == std::string::npos);   // looking shows nothing of the one who looks
+
+    // A whole hook request, sent as if by a bad peer: it arrives as an ordinary tensor and no hook sees it.
+    const int before = nodus_headless_get_module_count(b);
+    const auto bad = hook::request(hook::Op::RemoveRow, 1, 0, 0, -1, -1, "", nullptr, 0);
+    const uint64_t sent = nodus::graph_peer::tensor_of(bad.data(), bad.size());
+    NodusHeadlessPublishResult pushed{};
+    CHECK(nodus_headless_push_token_ex(a, "down.send", &sent, sizeof(sent), &pushed) && pushed.accepted);
+    uint64_t arrived = 0;
+    CHECK(run(10, [&] { size_t n = 0; return nodus_headless_pull_token(b, "up.received", &arrived, sizeof(arrived), &n) && n == 8 && arrived; }));
+    if (arrived) nodus_tensor_destroy(arrived);
+    CHECK(nodus_headless_get_module_count(b) == before);
+
+    CHECK(nodus_headless_view_graph(b, "up", "First", 500) && nodus_headless_share_graph(a, "down"));
+    CHECK(run(15, [&] { return text(page_b).find("a table of A") != std::string::npos; }));
+    const int alive = live_tensors();
+    run(8, never);
+    const int later = live_tensors();
+    std::printf("tensors alive %d, 8 s on %d\n", alive, later);
+    CHECK(later <= alive + 6);
+
+    const int32_t cables = nodus_headless_get_edge_count(a), tables = nodus_headless_get_module_count(a);
+    CHECK(nodus_headless_save_file(a, (work / "a.nodus.txt").string().c_str()));
+    nodus_headless_destroy(a);
+    a = nodus_headless_create();
+    CHECK(nodus_headless_load_file(a, (work / "a.nodus.txt").string().c_str()));
+    const auto again = nodus::link::new_link_id();
+    const auto fresh = [&](nodus::link::Channel c) {
+        return nodus::link::sign_ticket(nodus::link::make_ticket(c, nodus::link::Role::Dialer, again, "plain", 7, uint64_t(std::time(nullptr)), life), key);
+    };
+    const auto ct2 = fresh(nodus::link::Channel::Control), bt2 = fresh(nodus::link::Channel::Bulk);
+    CHECK(nodus_headless_register_link_dialer(a, "down", "127.0.0.1", uint16_t(port), "plain", ct2.data(), bt2.data(), 5000, 0));
+    CHECK(nodus_headless_compose_link_tables(a, "down", 0) && nodus_headless_share_graph(a, "down"));
+    CHECK(nodus_headless_get_edge_count(a) == cables && nodus_headless_get_module_count(a) == tables);
+    uint64_t counts[16]{};
+    CHECK(run(20, [&] { int32_t state = 0; return nodus_headless_link_report("down", &state, counts) && counts[6] >= 3; }));   // answers, not only questions
+
+    CHECK(nodus_headless_save_file(b, (work / "b.nodus.txt").string().c_str()));
+    const std::string saved = text(work / "b.nodus.txt");
+    CHECK(saved.find("nodus.graph.share") != std::string::npos && saved.find("nodus.graph.view") != std::string::npos &&
+          saved.find("nodus.graph.sort") != std::string::npos);
+    nodus_headless_destroy(b);
+    b = nodus_headless_create();
+    CHECK(nodus_headless_load_file(b, (work / "b.nodus.txt").string().c_str()));
+    CHECK(nodus_headless_share_graph(b, "up"));   // there already, from the file
+    nodus_headless_destroy(a);
+    nodus_headless_destroy(b);
+    std::printf("graph_peer_test: %d failures\n", failures);
+    return failures ? 1 : 0;
+}
