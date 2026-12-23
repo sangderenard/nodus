@@ -29,6 +29,7 @@ LEAVE = -2
 CURRENT, APPLY, CONFIRM, REVERT = range(4)
 TRIAL_TICKS = 900      # about 15 s: an edit nobody keeps is undone by the house
 FIELDS = {"keep": (0, 1 << 20), "on_change": (0, 1), "empty": (0, 5), "plugged": (0, 1)}
+TABLE_FIELDS = {"mode": (-1, 3), "skip": (0, 1_000_000), "paused": (0, 1), "clock": (0, 10_000_000)}   # graph_policy.h Table
 REFUSALS = {0: "malformed", -1: "the graph has changed; look again", -2: "out of range", -3: "conflicts with another setting",
             -4: "another edit is on trial", -5: "nothing is on trial any more", -6: "the house could not apply it"}
 
@@ -88,14 +89,18 @@ class PolicyPort:
             if len(reply) >= 24 and struct.unpack_from("<IIQ", reply) == (0x3152484E, op, tag):
                 return (*struct.unpack_from("<ii", reply, 16), reply[24:])
 
-    def policy(self, command, topology=0, paths=(), trial=0):
-        """A graph_policy.h request: (status, topology)."""
-        record = struct.pack("<IIIIQII", 0x3150474E, 1, command, trial, topology, 0, len(paths))
-        record += b"".join(struct.pack("<6i", *path) for path in paths)
+    def policy(self, command, topology=0, paths=(), trial=0, tables=()):
+        """A graph_policy.h request: (status, topology). `current` also refreshes `tables`, {(canvas, module): settings}."""
+        record = struct.pack("<IIIIQII", 0x3150474E, 1, command, trial, topology, len(tables), len(paths))
+        record += b"".join(struct.pack("<6i", *each) for each in (*tables, *paths))
         _, _, rest = self.ask(SET_GRAPH_POLICY, data=record)
         if len(rest) < 64:
             raise ConnectionError("the house gave no receipt")
         receipt = struct.unpack_from("<IIiiQ", rest)
+        if command == CURRENT and len(rest) >= 96:
+            count = struct.unpack_from("<I", rest, 88)[0]
+            settings = (struct.unpack_from("<6i", rest, 96 + 24 * i) for i in range(count))
+            self.tables = {(c, m): dict(zip(TABLE_FIELDS, values)) for c, m, *values in settings}
         return receipt[2], receipt[4]
 
 
@@ -108,40 +113,88 @@ def renew_meter(ticks=LEASE_TICKS):
     return value
 
 
-def edit_contract(entry, body, port=PolicyPort):
-    """Try, keep or undo a change to one path's contract. `entry` is the readings the viewer saw, so a path is named
-    twice, by index and by its tables, and an index which now means another path is refused."""
-    if body.get("do") in ("keep", "undo"):
-        with port() as house:
-            status, _ = house.policy(CONFIRM if body["do"] == "keep" else REVERT, house.topology)
-        return (200, {"state": body["do"]}) if status == 1 else (409, {"error": REFUSALS.get(status, "refused")})
-    canvas, index, change = body.get("canvas"), body.get("index"), body.get("set")
-    if type(canvas) is not int or type(index) is not int or not isinstance(change, dict) or not change:
-        return 400, {"error": "Name a path and a setting"}
+def refused(status):
+    return 409, {"error": REFUSALS.get(status, "refused")}
+
+
+def settings_of(change, fields):
+    """The change's values in record order, or None when it names something else or a value out of range."""
+    if not isinstance(change, dict) or not change:
+        return None
     for name, value in change.items():
-        if name not in FIELDS or type(value) is not int or not FIELDS[name][0] <= value <= FIELDS[name][1]:
-            return 400, {"error": f"{name} is not a setting in range"}
-    if "plugged" in change and canvas != -1:
-        return 400, {"error": "Only a wire between canvases can be pulled"}
+        if name not in fields or type(value) is not int or not fields[name][0] <= value <= fields[name][1]:
+            return None
+    if 1 < change.get("clock", 0) < 100:   # a table's own period is at least 100 us
+        return None
+    return [change.get(name, LEAVE) for name in fields]
+
+
+def table_at(entry, canvas, module, name):
+    """Whether this place still holds the table the viewer saw there."""
     try:
-        if index < 0 or canvas < -1:
-            raise IndexError
-        if canvas == -1:
-            wire = entry["wires"][index]
-            ends = entry["canvases"][wire[0]]["tables"][wire[1]]["name"], entry["canvases"][wire[2]]["tables"][wire[3]]["name"]
-        else:
-            tables, edge = entry["canvases"][canvas]["tables"], entry["canvases"][canvas]["edges"][index]
-            ends = tables[edge[0]]["name"], tables[edge[1]]["name"]
+        return type(canvas) is int and type(module) is int and min(canvas, module) >= 0 and \
+            entry["canvases"][canvas]["tables"][module]["name"] == name
     except (IndexError, KeyError, TypeError):
-        return 409, {"error": REFUSALS[-1]}
-    if ends != (body.get("from"), body.get("to")):
-        return 409, {"error": REFUSALS[-1]}
-    path = (canvas, index, *(change.get(name, LEAVE) for name in ("keep", "on_change", "empty", "plugged")))
+        return False
+
+
+def path_at(entry, canvas, index, ends):
+    try:
+        if type(canvas) is not int or type(index) is not int or index < 0 or canvas < -1:
+            return False
+        if canvas == -1:
+            a, m, b, n = entry["wires"][index][:4]
+        else:
+            a = b = canvas
+            m, n = entry["canvases"][canvas]["edges"][index][:2]
+        return ends == (entry["canvases"][a]["tables"][m]["name"], entry["canvases"][b]["tables"][n]["name"])
+    except (IndexError, KeyError, TypeError):
+        return False
+
+
+def edit_contract(entry, body, port=PolicyPort):
+    """Try, keep or undo a change to one path's contract, to how tables run, or to both at once. `entry` is the readings
+    the viewer saw, so each is named twice, by index and by name, and an index which now means another is refused.
+
+    {"do": "keep" | "undo"}
+    {"do": "read", "canvas", "module", "name"}: the table's present settings
+    {"canvas", "index", "from", "to", "set": {FIELDS}, "tables": [{"canvas", "module", "name", "set": {TABLE_FIELDS}}]}"""
+    do = body.get("do")
+    if do in ("keep", "undo"):
+        with port() as house:
+            status, _ = house.policy(CONFIRM if do == "keep" else REVERT, house.topology)
+        return (200, {"state": do}) if status == 1 else refused(status)
+    if do == "read":
+        if not table_at(entry, body.get("canvas"), body.get("module"), body.get("name")):
+            return refused(-1)
+        with port() as house:
+            found = house.tables.get((body["canvas"], body["module"]))
+        return (200, {"set": found}) if found else refused(-1)
+    wanted = body.get("tables", [])
+    if not isinstance(wanted, list) or len(wanted) > 2 or not all(isinstance(each, dict) for each in wanted):
+        return 400, {"error": "Name at most two tables"}
+    paths, tables = [], []
+    if "set" in body:
+        values = settings_of(body["set"], FIELDS)
+        if values is None:
+            return 400, {"error": "Name a path and settings in range"}
+        if "plugged" in body["set"] and body.get("canvas") != -1:
+            return 400, {"error": "Only a wire between canvases can be pulled"}
+        if not path_at(entry, body.get("canvas"), body.get("index"), (body.get("from"), body.get("to"))):
+            return refused(-1)
+        paths.append((body["canvas"], body["index"], *values))
+    for each in wanted:
+        values = settings_of(each.get("set"), TABLE_FIELDS)
+        if values is None:
+            return 400, {"error": "Name a table and settings in range"}
+        if not table_at(entry, each.get("canvas"), each.get("module"), each.get("name")):
+            return refused(-1)
+        tables.append((each["canvas"], each["module"], *values))
+    if not paths and not tables:
+        return 400, {"error": "Name a path or a table"}
     with port() as house:
-        status, _ = house.policy(APPLY, house.topology, [path], TRIAL_TICKS)
-    if status != 1:
-        return 409, {"error": REFUSALS.get(status, "refused")}
-    return 200, {"state": "trial", "ticks": TRIAL_TICKS}
+        status, _ = house.policy(APPLY, house.topology, paths, TRIAL_TICKS, tables)
+    return (200, {"state": "trial", "ticks": TRIAL_TICKS}) if status == 1 else refused(status)
 
 
 class GraphInspector:

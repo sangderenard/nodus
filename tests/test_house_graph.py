@@ -39,12 +39,13 @@ class GraphTest(unittest.TestCase):
         sent = []
         class Port:
             topology = 77
+            tables = {(0, 1): {"mode": -1, "skip": 0, "paused": 0, "clock": 0}}
             def __enter__(self):
                 return self
             def __exit__(self, *_):
                 pass
-            def policy(self, command, topology=0, paths=(), trial=0):
-                sent.append((command, topology, list(paths), trial))
+            def policy(self, command, topology=0, paths=(), trial=0, tables=()):
+                sent.append((command, topology, list(paths), trial, *map(tuple, tables)))
                 return 1, 77
         good = {"canvas": 0, "index": 1, "from": "b", "to": "a", "set": {"on_change": 1}}
         self.assertEqual(graph.edit_contract(ENTRY, good, Port)[0], 200)
@@ -55,6 +56,17 @@ class GraphTest(unittest.TestCase):
             self.assertEqual(graph.edit_contract(ENTRY, {"do": word}, Port)[0], 200)
             self.assertEqual(sent, [(command, 77, [], 0)])
         sent.clear()
+        table = {"canvas": 0, "module": 1, "name": "b"}
+        self.assertEqual(graph.edit_contract(ENTRY, {"do": "read", **table}, Port), (200, {"set": Port.tables[0, 1]}))
+        self.assertEqual(graph.edit_contract(ENTRY, {"tables": [{**table, "set": {"mode": 3, "clock": 1}}]}, Port)[0], 200)
+        self.assertEqual(sent, [(graph.APPLY, 77, [], graph.TRIAL_TICKS, (0, 1, 3, -2, -2, 1))])
+        self.assertEqual(graph.edit_contract(ENTRY, {**good, "tables": [{**table, "set": {"mode": -1}}]}, Port)[0], 200)
+        self.assertEqual(sent[1], (graph.APPLY, 77, [(0, 1, -2, 1, -2, -2)], graph.TRIAL_TICKS, (0, 1, -1, -2, -2, -2)))
+        sent.clear()
+        for bad, status in (({**table, "name": "a", "set": {"mode": 3}}, 409), ({**table, "module": 7, "set": {"mode": 3}}, 409),
+                            ({**table, "set": {"mode": 4}}, 400), ({**table, "set": {"clock": 50}}, 400), (table, 400)):
+            self.assertEqual(graph.edit_contract(ENTRY, {"tables": [bad]}, Port)[0], status, bad)
+        self.assertEqual(sent, [])
         wire = {"canvas": -1, "index": 0, "from": "b", "to": "a", "set": {"plugged": 0}}
         self.assertEqual(graph.edit_contract(ENTRY, wire, Port)[0], 200)
         sent.clear()

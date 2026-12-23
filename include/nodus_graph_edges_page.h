@@ -224,22 +224,31 @@ R"JS(  // The same readings as a table: every number the picture encodes.
     of.slice(0,150).forEach(e=>{ const n=t=>t.name.split('/').pop(), v=delta(e), r=line([(e.alert?'\u26a0 ':'')+n(e.a)+' \u2192 '+n(e.b),peer?(v>=0?'+':'-')+metric(Math.abs(v)):metric(e.bps),metric(e.pps)]);
       r.cells[0].style.boxShadow='inset 3px 0 '+css(e.alert?ALERT:colour(e)); r.title=e.a.name+' -> '+e.b.name; r.style.cursor='pointer'; r.onclick=()=>{ look({path:e},true); editor(); }; });
     if(!of.length) line([k==='alert'?'No path was full or refused a packet.':'Nothing matches.','','']); rows.replaceChildren(...body); }
-  // One held path's contract. A change is tried first: the house undoes it by itself unless it is kept.
-  function editor(){ const box=ui.edit, e=kept.held&&focus&&focus.path, trial=kept.trial; if(!kept.mayEdit||!e&&!trial){ box.style.display='none'; box.dataset.of=''; return; }
-    const of=trial?'trial':e.key; box.style.display='flex'; if(box.dataset.of===of) return; box.dataset.of=of; box.replaceChildren();
+  // What is held can be changed: a table's running, or a path's contract with the running of the tables at its ends. A
+  // change is tried first: the house undoes it by itself unless it is kept.
+  const RUNS=[['as the graph',-1],['Sequential',0],['Pooled',1],['Slip',2],['Free',3]];
+  function editor(){ const box=ui.edit, held=kept.held&&focus&&!focus.set?focus:null, trial=kept.trial; if(!kept.mayEdit||!held&&!trial){ box.style.display='none'; box.dataset.of=''; return; }
+    const of=trial?'trial':held.path?'path '+held.path.key:'table '+held.table.key; box.style.display='flex'; if(box.dataset.of===of) return; box.dataset.of=of; box.replaceChildren();
     const add=(tag,text)=>{ const x=document.createElement(tag); if(text) x.textContent=text; if(tag!=='span'&&tag!=='label') x.style.cssText='background:#26262c;color:#eee;border:1px solid #666;font:12px system-ui;padding:3px 7px'; box.append(x); return x; };
     const post=async body=>{ try{ const r=await fetch(LIVE+'/contract',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}), d=await r.json(); return r.ok?d:{error:d.error||'refused'}; } catch(_){ return {error:'The house did not answer'}; } };
-    const again=note=>{ box.dataset.of=''; kept.note=note||''; if(kept.ui.redo) kept.ui.redo(); };
+    const again=note=>{ box.dataset.of=''; kept.note=note||''; if(kept.ui.redo) kept.ui.redo(); }, short=t=>t.name.split('/').pop();
     if(trial){ add('span','On trial: '+trial.text); const left=add('span'), clock=setInterval(()=>{ const s=Math.ceil((trial.until-performance.now())/1000); if(kept.trial!==trial) return clearInterval(clock); if(s<=0){ clearInterval(clock); kept.trial=null; again('Undone: nobody kept it.'); } else left.textContent='undone in '+s+' s'; },250);
       [['Keep it','keep'],['Undo now','undo']].forEach(([t,what])=>{ add('button',t).onclick=async()=>{ const d=await post({do:what}); kept.trial=null; again(d.error||(what==='keep'?'Kept.':'Undone.')); }; }); return; }
-    const pick=(name,options,now)=>{ const l=add('label',name+' '), s=add('select'); options.forEach(([t,v])=>s.add(new Option(t,v))); if(![...s.options].some(o=>+o.value===now)) s.add(new Option(name==='Keeps'?'latest '+now:now,now)); s.value=now; l.append(s); return ()=>+s.value; };
-    const has=e.slots>0; if(!has){ add('span','This path has no queue, so there is no contract to change.'); return; }
-    const parts=[['keep','Keeps',[['all',0]].concat([1,2,4,8].filter(n=>n<=e.slots).map(n=>['latest '+n,n])),e.keep],['on_change','Sends',[['every packet',0],['only changes',1]],e.change?1:0],['empty','When empty',EMPTY.map((t,i)=>[t,i]),e.empty]];
-    if(e.wire) parts.push(['plugged','Wire',[['plugged in',1],['pulled out',0]],1]); const read=parts.map(([k,name,options,now])=>[k,name,pick(name,options,now),now]);
-    add('button','Try for 15 s').onclick=async()=>{ const set={}, text=[]; read.forEach(([k,name,value,now])=>{ if(value()!==now){ set[k]=value(); text.push(name.toLowerCase()+' '+parts.find(x=>x[0]===k)[2].find(o=>o[1]===value())[0]); } });
-      if(!text.length){ note.textContent='Nothing is different.'; return; } const d=await post({canvas:e.canvas,index:e.index,from:e.a.name,to:e.b.name,set});
-      if(d.error){ note.textContent=d.error; return; } kept.trial={text:e.a.name.split('/').pop()+' \u2192 '+e.b.name.split('/').pop()+': '+text.join(', '),until:performance.now()+15000}; again(); };
-    const note=add('span',kept.note||''); kept.note=''; note.style.color='#aaa'; }
+    const parts=[], choose=(into,k,name,options,now,odd)=>{ const l=add('label',name+' '), s=add('select'); options.forEach(([t,v])=>s.add(new Option(t,v))); if(!options.some(o=>o[1]===now)) s.add(new Option(odd?odd(now):now,now));
+      s.value=now; l.append(s); parts.push(()=>{ const v=+s.value; if(v===now) return null; into[k]=v; return name.toLowerCase()+' '+s.selectedOptions[0].text; }); };
+    const send=body=>{ add('button','Try for 15 s').onclick=async()=>{ const text=parts.map(f=>f()).filter(Boolean); if(!text.length){ note.textContent='Nothing is different.'; return; }
+        const d=await post(body()); if(d.error){ note.textContent=d.error; return; } kept.trial={text:(held.path?short(held.path.a)+' \u2192 '+short(held.path.b):short(held.table))+': '+text.join(', '),until:performance.now()+15000}; again(); };
+      const note=add('span',kept.note||''); kept.note=''; note.style.color='#aaa'; };
+    const place=t=>({canvas:t.canvas,module:t.index,name:t.name});
+    if(held.table){ const t=held.table; add('span','Reading its settings...'); post({do:'read',...place(t)}).then(d=>{ if(box.dataset.of!==of) return; box.replaceChildren(); if(d.error){ add('span',d.error); return; } const now=d.set, set={};
+        choose(set,'mode','Run mode',RUNS,now.mode); choose(set,'clock','When Free',[['as its ports allow',0],['once a frame',1],['every 10 ms',10000],['every 100 ms',100000],['every second',1000000]],now.clock,v=>'every '+v+' us');
+        choose(set,'skip','Runs',[['every tick',0],['every 2nd tick',1],['every 4th tick',3],['every 8th tick',7],['every 60th tick',59]],now.skip,v=>'every '+(v+1)+' ticks'); choose(set,'paused','State',[['running',0],['paused',1]],now.paused);
+        send(()=>({tables:[{...place(t),set}]})); }); return; }
+    const e=held.path, set={}, ends=[{},{}];
+    if(e.slots>0){ choose(set,'keep','Keeps',[['all',0]].concat([1,2,4,8].filter(n=>n<=e.slots).map(n=>['latest '+n,n])),e.keep,v=>'latest '+v); choose(set,'on_change','Sends',[['every packet',0],['only changes',1]],e.change?1:0);
+      choose(set,'empty','When empty',EMPTY.map((t,i)=>[t,i]),e.empty); if(e.wire) choose(set,'plugged','Wire',[['plugged in',1],['pulled out',0]],1); } else add('span','This path has no queue to change.');
+    [e.a].concat(e.b===e.a?[]:[e.b]).forEach((t,i)=>choose(ends[i],'mode',short(t).slice(0,24)+' runs',RUNS,t.mode));
+    send(()=>{ const body={tables:[e.a,e.b].map((t,i)=>({...place(t),set:ends[i]})).filter(x=>Object.keys(x.set).length)}; return Object.keys(set).length?{...body,canvas:e.canvas,index:e.index,from:e.a.name,to:e.b.name,set}:body; }); }
   ui.redo=editor;
   const search=()=>{ const word=find.value.trim().toLowerCase(); look(word?{set:new Set(paths.filter(e=>(e.a.name+' '+e.b.name).toLowerCase().includes(word)))}:null,true); };
   find.oninput=()=>{ fill(); search(); }; sort.onchange=fill; fill();
