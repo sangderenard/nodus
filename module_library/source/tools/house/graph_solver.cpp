@@ -84,7 +84,7 @@ public:
             NodusTensorDesc d{};
             if (handle && nodus_tensor_describe(handle, &d) == NODUS_OK && d.dtype == NODUS_DTYPE_F64 && d.rank == 1 && d.shape[0] % 2 == 0 && d.shape[0] <= 4096 && first_) {
                 std::vector<double> heard(std::size_t(d.shape[0]));
-                if (nodus_tensor_read(handle, 0, heard.data(), heard.size() * sizeof(double)) == NODUS_OK)
+                if (nodus_tensor_read(handle, 0, heard.data(), heard.size() * sizeof(double)) == std::int64_t(heard.size() * sizeof(double)))
                     for (std::size_t i = 0; i < heard.size(); i += 2) { waits_.push_back(heard[i]); paces_.push_back(heard[i + 1]); }
             }
             if (handle) nodus_tensor_destroy(handle);
