@@ -3,6 +3,9 @@
 // a time. Every state is a trial, so whatever happens to this row the graph goes back to its own settings by itself.
 // Nothing is kept at the end unless the settings say so.
 //
+// With players on, what their inputs waited for a camera comes in on its own pin, and a state is scored by that
+// (graph_solver.h, `feel`).
+//
 // Every reading goes out on the record pin, as a line of JSON: the graph once, then for each window the state, what each
 // table cost and what each path carried. That is what a model of the graph would be trained on.
 #include "graph_solver.h"
@@ -34,7 +37,7 @@ std::string quoted(const std::string& s) {
 
 class GraphSolver final : public ITool {
 public:
-    enum Pin { in_answer, out_request, out_record, pins };
+    enum Pin { in_answer, out_request, out_record, in_waits, pins };
     ~GraphSolver() override { if (waiting_) nodus_tensor_destroy(waiting_); for (const auto h : lines_) nodus_tensor_destroy(h); }
     const char* id_cstr() const noexcept override { return "graph_solver"; }
     const char* name_cstr() const noexcept override { return "Graph solver"; }
@@ -44,23 +47,26 @@ public:
     void render(RenderContext&) override {}
     int32_t row_port_count() const override { return pins; }
     ToolRowPort row_port(int32_t pin) const override {
-        static constexpr const char* names[pins]{"graph answer", "graph request", "record"};
+        static constexpr const char* names[pins]{"graph answer", "graph request", "record", "player waits"};
         if (pin < 0 || pin >= pins) return {};
-        return {pin ? ToolPortKind::Return : ToolPortKind::Argument, pin ? 1.f : 0.f, .2f + .3f * float(pin), names[pin], 8};
+        const bool in = pin == in_answer || pin == in_waits;
+        return {in ? ToolPortKind::Argument : ToolPortKind::Return, in ? 0.f : 1.f, .2f + .2f * float(pin), names[pin], 8};
     }
     bool serialize(OutputArchive& out) const override {
         house::Writer w{out};
-        return house::open_settings(w, house::magic("GSLV"), 1) && w(seconds_)(window_)(settle_)(seed_)(std::uint8_t(keep_))(start_).ok;
+        return house::open_settings(w, house::magic("GSLV"), 2) && w(seconds_)(window_)(settle_)(seed_)(std::uint8_t(keep_))(start_)(from_)(to_)(std::uint8_t(players_)).ok;
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};
         double seconds, window, settle;
         std::uint64_t seed;
-        std::uint8_t keep;
+        std::uint8_t keep, players;
+        std::string from, to;
         std::vector<Start> start;
-        if (!house::open_settings(r, house::magic("GSLV"), 1) || !r(seconds)(window)(settle)(seed)(keep)(start).ok ||
+        if (!house::open_settings(r, house::magic("GSLV"), 2) || !r(seconds)(window)(settle)(seed)(keep)(start)(from)(to)(players).ok ||
             !(seconds > 0) || !(window >= .1 && window <= 10) || !(settle >= 0 && settle <= 5)) return false;
         seconds_ = seconds; window_ = window; settle_ = settle; seed_ = seed; keep_ = keep != 0; start_ = std::move(start);
+        from_ = std::move(from); to_ = std::move(to); players_ = players != 0;
         return true;
     }
     void execute_stack(ToolStackContext& context) override {
@@ -73,16 +79,31 @@ public:
             answer(bytes_of(handle));
             if (handle) nodus_tensor_destroy(handle);
         }
+        while (port_->consume(port_->host, in_waits, &handle, sizeof(handle), &n) && n == sizeof(handle)) {
+            // Each packet is the waits heard since the last one, in milliseconds; those of an open window are its own.
+            NodusTensorDesc d{};
+            if (handle && nodus_tensor_describe(handle, &d) == NODUS_OK && d.dtype == NODUS_DTYPE_F64 && d.rank == 1 && d.shape[0] && first_) {
+                const auto had = waits_.size();
+                waits_.resize(had + std::size_t(d.shape[0]));
+                nodus_tensor_read(handle, 0, waits_.data() + had, std::size_t(d.shape[0]) * sizeof(double));
+            }
+            if (handle) nodus_tensor_destroy(handle);
+        }
         while (!lines_.empty() && put(out_record, lines_.front())) lines_.pop_front();
         if (waiting_ || phase_ != Phase::over) ask();
     }
 
 private:
-    struct Start { std::int32_t canvas, module, mode, skip, clock; };
+    struct Start { std::int32_t state, canvas, module, mode, skip, clock; };   // which of the states to start from
     double seconds_ = 1200, window_ = 2, settle_ = .4;
     std::uint64_t seed_ = 1;
     bool keep_ = false;
     std::vector<Start> start_;
+    std::string from_, to_;                 // the ends of the names of the tables an input comes in at and its camera goes out at
+    bool players_ = false;
+    std::vector<double> waits_;
+    std::vector<int> way_;                  // the tables between them
+    int silent_{};
 
     const ToolRowPortAccess* port_{};
     bool put(int pin, std::uint64_t h) { return port_->publish(port_->host, pin, &h, sizeof(h)) != 0; }
@@ -118,7 +139,10 @@ private:
     policy::Policy present_;
     std::deque<Reading> before_;            // windows of the untouched graph, the newest few
     Usual usual_;                           // those taken together
+    Usual first_usual_;                     // before any trial
     int fresh_{};                           // taken since the baseline began
+    int same_{};                            // trials in a row that failed over the same thing,
+    std::string failed_;                    // and what it was
     std::vector<graph_view::Table> tables_; // the graph's, from its first reading
     std::unique_ptr<Search> search_;
     int odd_{};
@@ -209,7 +233,7 @@ private:
             hook::TimingSnapshot s;
             if (!hook::decode_timing_snapshot(b.data(), b.size(), result, s) || s.edge_readings.size() != s.edges.size()) { not_before_ = in(.5); return; }
             auto now = graph_view::read(s);
-            if (kind == Kind::first) { first_ = std::move(now); not_before_ = in(window_); return; }
+            if (kind == Kind::first) { first_ = std::move(now); waits_.clear(); not_before_ = in(window_); return; }
             if (!first_) return;
             if (!first_->same_graph(now)) { end("the graph changed"); return; }
             const auto window = graph_view::between(*first_, std::move(now));
@@ -246,24 +270,50 @@ private:
     // ---- a window ----------------------------------------------------------------------------------------------------
     void taken(const Reading& r) {
         if (tables_.empty()) { tables_ = r.tables; describe(r); }
+        if (players_ && waits_.size() < 4) {
+            // The players come and settle first. Later a state they hear too little in is none to keep.
+            if (phase_ == Phase::search && !wanted_->empty() && !search_->on_reference()) { fail("the players waited in vain"); return; }
+            wanted_.reset();
+            if (++silent_ > 30) end("no player is heard");
+            return;
+        }
+        silent_ = 0;
         if (phase_ == Phase::baseline) {
-            note(judge(r, usual(std::array{r}), {}), &r);
+            auto m = judge(r, usual(std::array{r}), {});
+            if (players_ && way_.empty()) way_ = route(r, from_, to_);
+            if (players_) feel(m, r, usual(std::array{r}), way_, waits_);
+            note(m, &r);
             remember(r);
             wanted_.reset();
             if (++fresh_ < untouched) return;
+            if (search_) {
+                const std::vector<Reading> lately(before_.end() - std::min<std::ptrdiff_t>(untouched / 2, std::ptrdiff_t(before_.size())), before_.end());
+                if (const auto where = broken(first_usual_, usual(lately)); !where.empty()) { end("the graph did not come back from a trial: packets refused on " + where); return; }
+            }
             usual_ = usual(before_);
+            if (!search_) first_usual_ = usual_;
             if (!search_) {
-                State from;
-                for (const auto& s : start_)
-                    for (std::size_t t = 0; t < tables_.size(); ++t)
-                        if (tables_[t].canvas == s.canvas && tables_[t].module == s.module) from[int(t)] = {s.mode, s.skip, s.clock};
-                search_ = std::make_unique<Search>(candidates(usual_.all), seed_, std::move(from));
+                std::vector<State> from;
+                std::map<std::pair<int, int>, int> at;
+                for (std::size_t t = 0; t < tables_.size(); ++t) at[{tables_[t].canvas, tables_[t].module}] = int(t);
+                for (const auto& s : start_) {
+                    if (s.state < 0 || s.state > 1000) continue;
+                    if (from.size() <= std::size_t(s.state)) from.resize(std::size_t(s.state) + 1);
+                    if (const auto t = at.find({s.canvas, s.module}); t != at.end()) from[std::size_t(s.state)][t->second] = {s.mode, s.skip, s.clock};
+                }
+                if (players_) {
+                    std::string line = "{\"kind\":\"route\",\"tables\":[";
+                    for (const int t : way_) line += (line.back() == '[' ? "" : ",") + std::to_string(t);
+                    say(line + "]}");
+                }
+                search_ = std::make_unique<Search>(candidates(usual_.all, way_), seed_, std::move(from));
                 began_ = Clock::now();
             }
             phase_ = Phase::search;
             return;
         }
-        const auto m = judge(r, usual_, *wanted_);
+        auto m = judge(r, usual_, *wanted_);
+        if (players_) feel(m, r, usual_, way_, waits_);
         const bool reference = search_->on_reference();
         note(m, &r);
         if (wanted_->empty()) { remember(r); usual_ = usual(before_); }
@@ -275,6 +325,13 @@ private:
             return;
         }
         if (reference) odd_ = 0;
+        // One state after another failing over the same path may be the graph itself having changed: work that was under way
+        // in the baseline is over. The untouched graph is looked at again.
+        if (!reference) {
+            same_ = !m.sound && m.why == failed_ ? same_ + 1 : m.sound ? 0 : 1;
+            failed_ = m.why;
+            if (same_ >= 4 && !search_->finishing()) { same_ = 0; fresh_ = untouched / 2; phase_ = Phase::baseline; }
+        }
         const int kept = search_->kept();
         search_->measured(m);
         if (search_->kept() != kept) best("best", search_->best());
@@ -318,7 +375,7 @@ private:
         std::string out = b;
         out += "\"why\":" + quoted(m.why) + ",\"state\":" + settings_of(wanted_ ? *wanted_ : State{});
         if (r) {
-            std::snprintf(b, sizeof b, ",\"run\":%.3f,\"ticks\":%.0f,\"us\":[", r->run, r->ticks);
+            std::snprintf(b, sizeof b, ",\"response\":%.2f,\"frame\":%.2f,\"heard\":%d,\"run\":%.3f,\"ticks\":%.0f,\"us\":[", m.response, m.frame, int(waits_.size()), r->run, r->ticks);
             out += b;
             for (std::size_t t = 0; t < r->tables.size(); ++t) {
                 std::snprintf(b, sizeof b, "%s%.3g", t ? "," : "", r->ticks > 0 ? 1e6 * r->tables[t].seconds / r->ticks : 0.);

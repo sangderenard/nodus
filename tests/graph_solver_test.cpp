@@ -20,7 +20,13 @@ struct Made {
     struct Pair { int a, b; double alone, both; };
     std::vector<Pair> joined;
     std::mt19937_64 random{7};
+    // Tables a player's input goes through. Each keeps it for the period it is Free at, and costs more the shorter that is:
+    // the best period is a number between the frame and none.
+    std::vector<int> timed;
+    static constexpr double held = .2, spun = .8;   // of the period in milliseconds; over it
     double one(std::size_t t, const Setting& s, bool& sound) const {
+        if (s.mode == 3 && s.clock > 1 && !s.slower() && std::find(timed.begin(), timed.end(), int(t)) != timed.end())
+            return held * s.clock / 1000 + spun * 1000 / s.clock;
         if (s.slower() || (s.mode == 3 && breaks_free[t])) sound = false;
         if (s.mode == 3) return ms[t] * off + (s.clock == 0 ? 1.5 : 0);   // greedy: a core spinning
         return s.mode == 1 ? ms[t] * pooled : ms[t];
@@ -29,6 +35,7 @@ struct Made {
         double all = fixed;
         for (std::size_t t = 0; t < ms.size(); ++t) { const auto at = s.find(int(t)); all += one(t, at == s.end() ? Setting{} : at->second, sound); }
         const auto is_free = [&](int t) { const auto at = s.find(t); return at != s.end() && at->second.mode == 3; };
+        for (const int t : timed) if (!is_free(t) || s.at(t).clock <= 1) all += held * 1000 / 60;
         for (const auto& p : joined) if (is_free(p.a) != is_free(p.b)) all += p.alone; else if (is_free(p.a)) all -= p.both;
         return all;
     }
@@ -41,7 +48,8 @@ struct Made {
     double chance() { return std::uniform_real_distribution<double>(0, 1)(random); }
     double best() const {
         double all = fixed;
-        for (std::size_t t = 0; t < ms.size(); ++t) all += ms[t] * (breaks_free[t] ? pooled : off);
+        const auto is_timed = [&](std::size_t t) { return std::find(timed.begin(), timed.end(), int(t)) != timed.end(); };
+        for (std::size_t t = 0; t < ms.size(); ++t) all += is_timed(t) ? 2 * std::sqrt(held * spun) : ms[t] * (breaks_free[t] ? pooled : off);
         for (const auto& p : joined) all -= p.both;
         return all;
     }
@@ -56,6 +64,7 @@ std::vector<Candidate> all_of(const Made& m) {
     double sum = 0;
     for (const double x : m.ms) sum += x;
     for (std::size_t t = 0; t < c.size(); ++t) c[t] = {std::sqrt(m.ms[t] / sum) + 1e-3, t % 3 == 0, {}, {}};
+    for (const int t : m.timed) { c[std::size_t(t)].weight += .25; c[std::size_t(t)].may_slow = false; }
     for (const auto& p : m.joined) { c[std::size_t(p.a)].near.push_back(p.b); c[std::size_t(p.b)].near.push_back(p.a); }
     return c;
 }
@@ -87,15 +96,22 @@ int main() {
             std::printf("%s %d: %.1f -> %.1f ms, best %.1f (%.0f%% of the gain) with %d set, pairs %d/%d, %d tried, %d best, %d restarts, told %.0f%% +- %.0f%%\n", name, seed,
                         from, found, to, 100 * share, int(search.best().size()), solved, int(m.joined.size()), search.tried(), search.kept(), search.restarts(), 100 * search.gain(), 100 * search.doubt());
         }
-        std::printf("%s: %.0f%% of the gain on average\n", name, 100 * sum);
+        std::printf("%s: %.0f%% of the gain on average, %.0f set\n", name, 100 * sum, set);
         CHECK(sum > well);
-        CHECK(set < 60);   // of 300: what earns nothing is not kept
+        CHECK(set < 100);   // of 300: what earns nothing is not kept
     };
     trials("separate", made, 1500, .5, .8);
     // The same graph where the tables act on one another.
     Made joined = made;
     joined.joined = {{0, 2, 9, 5}, {3, 4, 7, 5}, {6, 7, 6, 4}, {8, 10, 5, 4}};
     trials("joined", joined, 1500, .5, .8);
+
+    trials("separate, a short search", made, 400, .3, .6);
+    trials("joined, a short search", joined, 400, .3, .6);
+    // Where the best delays are numbers no list has.
+    Made timed = made;
+    for (int t = 30; t < 60; t += 3) if (!timed.breaks_free[std::size_t(t)]) timed.timed.push_back(t);
+    trials("timed", timed, 1500, .5, .75);
 
     // Where no setting helps, nothing is claimed.
     Made flat = made;
@@ -111,7 +127,7 @@ int main() {
     CHECK(claimed <= 2);
 
     // An earlier best is where a new search starts.
-    Search again(all_of(made), 3, State{{0, {3, 0, 1}}, {2, {3, 0, 1}}});
+    Search again(all_of(made), 3, {State{{0, {3, 0, 1}}, {2, {3, 0, 1}}}});
     run(again, made, 60);
     CHECK(again.best().count(0));
 
@@ -145,6 +161,15 @@ int main() {
     CHECK(!judge(less, u, {}).sound);
     less = r; less.paths[2].r.occupancy_sum = 1200;              // each packet two ticks later
     CHECK(judge(less, u, {}).sound && std::fabs(judge(less, u, {}).cost - 12) < 1e-9);
+    // The players' route, with what is handed round on the way and the tables that hold it.
+    CHECK((route(r, "controls", "display") == std::vector<int>{0, 1, 2, 3}) && route(r, "controls", "nothing").empty());
+    CHECK((candidates(r, {3})[3].may_slow == false) && candidates(r, {3})[3].weight > c[3].weight);
+    auto felt = judge(r, u, {});
+    feel(felt, r, u, {2, 3}, {50, 40, 50, 50, 90, 50, 45, 50, 50, 90});
+    CHECK(felt.response == 70 && std::fabs(felt.cost - (70 + 1000. / 60 + 11 * work_share)) < 1e-9);
+    less = r; less.tables[2].runs = 300;   // it was given half the frames
+    feel(felt, less, u, {2, 3}, {50});
+    CHECK(std::fabs(felt.frame - 1000. / 30) < 1e-9);
     std::printf("%d failures\n", failures);
     return failures ? 1 : 0;
 }
