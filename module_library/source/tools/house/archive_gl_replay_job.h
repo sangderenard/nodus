@@ -6,8 +6,7 @@
 #include "archive_variant_result.h"
 #include "archive_gl_replay_dispatch.h"
 #include "kernel_library_session.h"
-#if defined(_WIN32)
-#include "opengl_wgl_context_owner.h"
+#include "opengl_context_owner.h"
 
 namespace studio::machines {
 struct ArchiveGlReplayJobConfig {
@@ -135,7 +134,7 @@ public:
 private:
     void open(const nodus::gpu::OpenGLDeviceIdentity& identity) {
         if(!context_) {
-            auto owner=std::make_unique<nodus::gpu::wgl::WglContextOwner>();
+            auto owner=std::make_unique<nodus::gpu::gl_context::ContextOwner>();
             std::string error;
             if(!owner->open(identity.adapter,config_.policy,error) || !owner->register_verified_context(identity,error))
                 throw std::runtime_error(error);
@@ -145,7 +144,7 @@ private:
     }
     nodus::gpu::TensorStateLibraryTool& library_;
     ArchiveGlReplayJobConfig config_;
-    std::unique_ptr<nodus::gpu::wgl::WglContextOwner> context_;
+    std::unique_ptr<nodus::gpu::gl_context::ContextOwner> context_;
     std::unique_ptr<ArchiveGlReplayOwner> owner_;
     std::unique_ptr<ArchivePhongRenderer> renderer_;
     std::optional<ArchiveGlReplayResult> ready_;
@@ -174,4 +173,3 @@ inline bool register_bound_archive_dispatch(nodus::gpu::KernelLibrarySession& se
         });
 }
 }
-#endif

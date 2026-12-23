@@ -25,19 +25,8 @@
 #include "row_settings.h"
 #include "tool_api.h"
 #include "opengl_device_identity.h"
-#include "opengl_wgl_context_owner.h"
+#include "opengl_context_owner.h"
 #include "common/tensors/abstraction/tensor_abi.h"
-
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#pragma comment(lib,"opengl32.lib")
-#pragma comment(lib,"user32.lib")
-#pragma comment(lib,"gdi32.lib")
 
 #include <algorithm>
 #include <array>
@@ -127,14 +116,8 @@ enum : unsigned {
     X(void,BufferSubData,(GLenum,GLintptr,GLsizeiptr,const void*)) X(void,TexSubImage2D,(GLenum,GLint,GLint,GLint,GLsizei,GLsizei,GLenum,GLenum,const void*)) \
     X(void,Uniform4f,(GLint,GLfloat,GLfloat,GLfloat,GLfloat))
 
-// An OpenGL entry point of the current context: wglGetProcAddress for the extensions, opengl32 for 1.1.
-void* proc(const char* name) {
-    void* p = reinterpret_cast<void*>(wglGetProcAddress(name));
-    if (!p || p == reinterpret_cast<void*>(1) || p == reinterpret_cast<void*>(2) || p == reinterpret_cast<void*>(3) ||
-        p == reinterpret_cast<void*>(-1))
-        p = reinterpret_cast<void*>(GetProcAddress(GetModuleHandleA("opengl32.dll"),name));
-    return p;
-}
+// An OpenGL entry point of the current context.
+void* proc(const char* name) { return nodus::gpu::gl_context::procedure(name,nullptr); }
 
 struct Gl {
 #define PR_DECLARE(R,N,A) R (*N) A = nullptr;
@@ -3100,7 +3083,7 @@ public:
     Raster& operator=(const Raster&) = delete;
     ~Raster() { close(); }
 
-    bool ready() const { return context_ != nullptr; }
+    bool ready() const { return context_ != 0; }
     // Opens the hidden window's context and the programs; false (and why) when no context opens.
     bool open(const std::string& geometry,std::string& error,
               const nodus::gpu::OpenGLDeviceIdentity* expected=nullptr,
@@ -3114,34 +3097,22 @@ public:
             return false;
         }
         if(expected) {
-            assigned_=std::make_unique<nodus::gpu::wgl::WglContextOwner>();
+            assigned_=std::make_unique<nodus::gpu::gl_context::ContextOwner>();
             if(!assigned_->open(expected->adapter,policy,error) || !assigned_->register_verified_context(*expected,error)) {
                 assigned_.reset();
                 return false;
             }
-            dc_=assigned_->affinity_dc?assigned_->affinity_dc:assigned_->bootstrap_dc;
-            context_=assigned_->context;
+            context_=assigned_->id();
             assigned_identity_=*expected;
         } else {
-        // A bootstrap context for the extension, then the 4.3 core context.
-        if (!make_window(error)) { close(); return false; }
-        const HGLRC bootstrap = wglCreateContext(dc_);
-        if (!bootstrap || !wglMakeCurrent(dc_,bootstrap)) { error = "No bootstrap OpenGL context"; if (bootstrap) wglDeleteContext(bootstrap); close(); return false; }
-        using CreateAttribs = HGLRC (WINAPI*)(HDC,HGLRC,const int*);
-        const auto create = reinterpret_cast<CreateAttribs>(proc("wglCreateContextAttribsARB"));
-        const int attributes[]{0x2091,4,0x2092,3,0x9126,0x1,0};   // major 4, minor 3, core profile
-        context_ = create ? create(dc_,nullptr,attributes) : nullptr;
-        wglMakeCurrent(nullptr,nullptr);
-        wglDeleteContext(bootstrap);
-        if (!context_ || !wglMakeCurrent(dc_,context_)) { error = "No OpenGL 4.3 core context"; close(); return false; }
+            if (!own_.open(true,error)) { close(); return false; }
+            context_=own_.id();
         }
         if (diagnostics().profile) {
-            const auto get = reinterpret_cast<const unsigned char* (WINAPI*)(unsigned)>(proc("glGetString"));
+            const auto get = reinterpret_cast<const unsigned char* (*)(unsigned)>(proc("glGetString"));
             if (get) if (const auto* renderer=get(0x1F01)) // GL_RENDERER
                 std::fprintf(stderr,"[phong_raster] renderer %s\n",reinterpret_cast<const char*>(renderer));
-            const gp_gl_compute_context native{reinterpret_cast<std::uintptr_t>(context_),
-                [](const char* name,void*){return proc(name);},
-                [](void*){return reinterpret_cast<std::uintptr_t>(wglGetCurrentContext());},nullptr};
+            const gp_gl_compute_context native{context_,nodus::gpu::gl_context::procedure,nodus::gpu::gl_context::current_context,nullptr};
             nodus::gpu::OpenGLDeviceIdentity identity{};
             if (nodus::gpu::query_opengl_device_identity(native,identity)==nodus::gpu::OpenGLIdentityStatus::available) {
                 std::fprintf(stderr,"[phong_raster] adapter-luid=");
@@ -3191,55 +3162,23 @@ public:
             mesh_buffer_ = cloud_buffer_ = mesh_vao_ = cloud_vao_ = mesh_program_ = cloud_program_ = 0;
         }
         if(assigned_) assigned_.reset();
-        else if(!borrowed_context_.context_id) {
-            wglMakeCurrent(nullptr,nullptr);
-            if (context_) wglDeleteContext(context_);
-            if (window_ && dc_) ReleaseDC(window_,dc_);
-            if (window_) DestroyWindow(window_);
-        }
-        context_ = nullptr;
-        window_ = nullptr;
-        dc_ = nullptr;
+        else if(!borrowed_context_.context_id) own_.close();
+        context_ = 0;
         assigned_identity_.reset();
         borrowed_context_={};
     }
 
-    bool make_window(std::string& error) {
-        // A hidden window and its device context.
-        static const wchar_t* window_class = L"nodus_phong_raster";
-        WNDCLASSW cls{};
-        cls.lpfnWndProc = DefWindowProcW;
-        cls.hInstance = GetModuleHandleW(nullptr);
-        cls.lpszClassName = window_class;
-        RegisterClassW(&cls);
-        window_ = CreateWindowExW(0,window_class,L"",WS_POPUP,0,0,1,1,nullptr,nullptr,cls.hInstance,nullptr);
-        if (!window_) { error = "Cannot make the Phong raster's window"; return false; }
-        dc_ = GetDC(window_);
-        PIXELFORMATDESCRIPTOR pixel{};
-        pixel.nSize = sizeof(pixel);
-        pixel.nVersion = 1;
-        pixel.dwFlags = PFD_DRAW_TO_WINDOW|PFD_SUPPORT_OPENGL|PFD_DOUBLEBUFFER;
-        pixel.iPixelType = PFD_TYPE_RGBA;
-        pixel.cColorBits = 32;
-        pixel.cDepthBits = 24;
-        const int format = ChoosePixelFormat(dc_,&pixel);
-        if (!format || !SetPixelFormat(dc_,format,&pixel)) { error = "No pixel format for the Phong raster"; return false; }
-        return true;
-    }
     bool current() {
         if(borrowed_context_.context_id)return borrowed_context_.current_context(borrowed_context_.user)==borrowed_context_.context_id;
         if (!context_) return false;
-        // A window goes with the thread that made it. The context does not: it needs only another window of its format.
-        std::string error;
-        if (!assigned_ && !IsWindow(window_) && !make_window(error)) return false;
-        return wglMakeCurrent(dc_,context_);
+        return assigned_ ? assigned_->make_current() : own_.make_current();
     }
     gp_gl_compute_context assigned_context() const {return assigned_?assigned_->callbacks():borrowed_context_;}
     // The table's next run may be on another thread (its run mode can change at any tick), and a context current on one
     // thread cannot be made current on another: every run lets go of it.
     void release_current() const {
         if(assigned_)assigned_->release_current();
-        else if(!borrowed_context_.context_id && context_ && wglGetCurrentContext()==context_)wglMakeCurrent(nullptr,nullptr);
+        else if(!borrowed_context_.context_id)own_.release_current();
     }
 
     // Adopt the native library's current manager context for archive drawing.
@@ -3256,8 +3195,7 @@ public:
         }
         if(!gl_.load()){error="The assigned OpenGL entry points did not load";return false;}
         borrowed_context_=context;
-        context_=reinterpret_cast<HGLRC>(context.context_id);
-        dc_=wglGetCurrentDC();
+        context_=context.context_id;
         assigned_identity_=expected;
         return true;
     }
@@ -3424,10 +3362,9 @@ private:
     }
 
     Gl gl_;
-    HWND window_{};
-    HDC dc_{};
-    HGLRC context_{};
-    std::unique_ptr<nodus::gpu::wgl::WglContextOwner> assigned_;
+    std::uintptr_t context_{};
+    nodus::gpu::gl_context::Offscreen own_;
+    std::unique_ptr<nodus::gpu::gl_context::ContextOwner> assigned_;
     gp_gl_compute_context borrowed_context_{};
     std::optional<nodus::gpu::OpenGLDeviceIdentity> assigned_identity_;
     GLuint mesh_program_{}, cloud_program_{}, mesh_vao_{}, mesh_buffer_{}, cloud_vao_{}, cloud_buffer_{};

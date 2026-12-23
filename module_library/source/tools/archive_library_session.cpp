@@ -51,14 +51,14 @@ std::uint64_t select_archive_target(nodus::gpu::TensorStateLibraryTool& library,
     if(settings.policy!=nodus::gpu::ProtectedContextPolicy::VerifiedDefaultDc)return 0;
     nodus::gpu::OpenGLDeviceIdentity actual{};
     std::string error;
-    const auto previous=wglGetCurrentContext();const auto previous_dc=wglGetCurrentDC();
+    const nodus::gpu::gl_context::Current previous;
     bool available=false;
     {
-        nodus::gpu::wgl::WglContextOwner probe;
+        nodus::gpu::gl_context::ContextOwner probe;
         available=probe.open({},settings.policy,error) &&
             nodus::gpu::query_opengl_device_identity(probe.callbacks(),actual)==nodus::gpu::OpenGLIdentityStatus::available && actual.node_mask;
     }
-    if(previous && !wglMakeCurrent(previous_dc,previous))throw std::runtime_error("Cannot restore previous WGL context after archive identity probe");
+    if(!previous.restore())throw std::runtime_error("Cannot restore the previous OpenGL context after archive identity probe");
     if(!available)return 0;
     std::uint64_t selected{};
     for(const auto candidate:settings.candidate_targets) {

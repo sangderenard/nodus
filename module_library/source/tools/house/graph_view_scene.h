@@ -4,19 +4,19 @@
 #include "graph_view_model.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
+#include "opengl_context_owner.h"
 #include <GL/gl.h>
+#if !defined(_WIN32)
+#include "stb_easy_font.h"
+#ifndef APIENTRY
+#define APIENTRY
+#endif
+#endif
 
 #include <cstddef>
 #include <cstring>
 #include <initializer_list>
 #include <stdexcept>
-#pragma comment(lib, "opengl32.lib")
-#pragma comment(lib, "user32.lib")
-#pragma comment(lib, "gdi32.lib")
 
 namespace studio::graph_view {
 using Color = std::array<float, 4>;
@@ -34,7 +34,13 @@ using Color = std::array<float, 4>;
     X(void, GenFramebuffers, (GLsizei, GLuint*)) X(void, BindFramebuffer, (GLenum, GLuint)) X(void, GenRenderbuffers, (GLsizei, GLuint*)) \
     X(void, BindRenderbuffer, (GLenum, GLuint)) X(void, RenderbufferStorageMultisample, (GLenum, GLsizei, GLenum, GLsizei, GLsizei)) \
     X(void, FramebufferRenderbuffer, (GLenum, GLenum, GLenum, GLuint)) X(GLenum, CheckFramebufferStatus, (GLenum)) \
-    X(void, BlitFramebuffer, (GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum))
+    X(void, BlitFramebuffer, (GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum)) \
+    X(void, BindTexture, (GLenum, GLuint)) X(void, BlendFunc, (GLenum, GLenum)) X(void, Clear, (GLbitfield)) \
+    X(void, ClearColor, (GLfloat, GLfloat, GLfloat, GLfloat)) X(void, DrawArrays, (GLenum, GLint, GLsizei)) \
+    X(void, DrawElements, (GLenum, GLsizei, GLenum, const void*)) X(void, Enable, (GLenum)) X(void, GenTextures, (GLsizei, GLuint*)) \
+    X(void, PixelStorei, (GLenum, GLint)) X(void, ReadPixels, (GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void*)) \
+    X(void, TexImage2D, (GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void*)) \
+    X(void, TexParameteri, (GLenum, GLenum, GLint)) X(void, Viewport, (GLint, GLint, GLsizei, GLsizei))
 
 // What a path carries, as the shader has it: its look before and after the last change (colour, width), its beat, its flags.
 constexpr int flow_size = 15;
@@ -47,24 +53,11 @@ public:
     Scene() = default;
     Scene(const Scene&) = delete;
     Scene& operator=(const Scene&) = delete;
-    ~Scene() {
-        if (context_) { wglMakeCurrent(nullptr, nullptr); wglDeleteContext(context_); }   // its objects go with it
-        if (window_ && dc_) ReleaseDC(window_, dc_);
-        if (window_) DestroyWindow(window_);
-    }
     // Leaves the context current.
     void open() {
-        WNDCLASSW cls{};
-        cls.style = CS_OWNDC; cls.lpfnWndProc = DefWindowProcW; cls.hInstance = GetModuleHandleW(nullptr); cls.lpszClassName = L"nodus_graph_view";
-        RegisterClassW(&cls);
-        window_ = CreateWindowExW(0, cls.lpszClassName, L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, cls.hInstance, nullptr);
-        dc_ = window_ ? GetDC(window_) : nullptr;
-        PIXELFORMATDESCRIPTOR pixel{};
-        pixel.nSize = sizeof(pixel); pixel.nVersion = 1; pixel.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL; pixel.cColorBits = 32;
-        const int format = dc_ ? ChoosePixelFormat(dc_, &pixel) : 0;
-        if (!format || !SetPixelFormat(dc_, format, &pixel) || !(context_ = wglCreateContext(dc_)) || !wglMakeCurrent(dc_, context_))
-            throw std::runtime_error("The graph view has no OpenGL context");
-#define X(R, N, A) N = reinterpret_cast<R(APIENTRY*) A>(wglGetProcAddress("gl" #N)); if (!N) throw std::runtime_error("The graph view has no gl" #N);
+        std::string why;
+        if (!context_.open(false, why)) throw std::runtime_error("The graph view has no OpenGL context: " + why);
+#define X(R, N, A) N = reinterpret_cast<R(APIENTRY*) A>(nodus::gpu::gl_context::procedure("gl" #N, nullptr)); if (!N) throw std::runtime_error("The graph view has no gl" #N);
         GV_GL(X)
 #undef X
         static constexpr const char* curve_vertex =
@@ -81,8 +74,8 @@ public:
         GenBuffers(5, buffers_); GenFramebuffers(2, frames_); GenRenderbuffers(2, stores_);
         letter();
     }
-    bool current() const { return wglMakeCurrent(dc_, context_) != 0; }
-    void leave() const { wglMakeCurrent(nullptr, nullptr); }
+    bool current() { return context_.make_current(); }
+    void leave() const { context_.release_current(); }
 
     // The curves, which change only when the graph does; what each vertex carries; and how lit it is.
     void shape(const Shape& s) {
@@ -164,11 +157,11 @@ public:
             wide_ = w; high_ = h;
         }
         BindFramebuffer(framebuffer, frames_[0]);
-        glViewport(0, 0, w, h);
-        glClearColor(11 / 255.f, 11 / 255.f, 16 / 255.f, 1.f);
-        glClear(GL_COLOR_BUFFER_BIT);
-        glEnable(GL_BLEND);
-        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        Viewport(0, 0, w, h);
+        ClearColor(11 / 255.f, 11 / 255.f, 16 / 255.f, 1.f);
+        Clear(GL_COLOR_BUFFER_BIT);
+        Enable(GL_BLEND);
+        BlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
         flat(back, w, h);
         if (count_) {
             UseProgram(curves_);
@@ -180,7 +173,7 @@ public:
             point(1, {{3, 4, 0}, {4, 4, 4}, {5, 3, 8}, {6, 4, 11}}, flow_size);
             point(2, {{7, 1, 0}}, 1);
             BindBuffer(index_buffer, buffers_[3]);
-            glDrawElements(GL_TRIANGLES, count_, GL_UNSIGNED_INT, nullptr);
+            DrawElements(GL_TRIANGLES, count_, GL_UNSIGNED_INT, nullptr);
             for (GLuint i = 0; i < 8; ++i) DisableVertexAttribArray(i);
         }
         flat(front, w, h);
@@ -192,8 +185,8 @@ public:
         // OpenGL's first row is the lowest; the display's is the top one.
         const std::size_t row = std::size_t(w) * 4, size = row * std::size_t(h);
         pixels_.resize(size * 2);
-        glPixelStorei(GL_PACK_ALIGNMENT, 4);
-        glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, pixels_.data());
+        PixelStorei(GL_PACK_ALIGNMENT, 4);
+        ReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, pixels_.data());
         auto* upright = pixels_.data() + size;
         for (std::size_t y = 0; y < std::size_t(h); ++y) std::memcpy(upright + row * y, pixels_.data() + row * (std::size_t(h) - 1 - y), row);
         const std::uint64_t dims[3]{std::uint64_t(h), std::uint64_t(w), 4};
@@ -206,9 +199,7 @@ private:
 #define X(R, N, A) R(APIENTRY* N) A = nullptr;
     GV_GL(X)
 #undef X
-    HWND window_{};
-    HDC dc_{};
-    HGLRC context_{};
+    nodus::gpu::gl_context::Offscreen context_;   // its objects go with it
     GLuint curves_{}, flat_{}, letters_{}, buffers_[5]{}, frames_[2]{}, stores_[2]{};
     GLsizei count_{};
     int wide_{}, high_{};
@@ -256,15 +247,27 @@ private:
         if (ink.empty()) return;
         UseProgram(flat_);
         Uniform2f(GetUniformLocation(flat_, "size"), float(w), float(h));
-        glBindTexture(GL_TEXTURE_2D, letters_);
+        BindTexture(GL_TEXTURE_2D, letters_);
         BindBuffer(array_buffer, buffers_[4]);
         BufferData(array_buffer, std::ptrdiff_t(ink.size() * sizeof(Ink)), ink.data(), dynamic_draw);
         point(4, {{0, 2, 0}, {1, 2, 2}, {2, 4, 4}}, 8);
-        glDrawArrays(GL_TRIANGLES, 0, GLsizei(ink.size()));
+        DrawArrays(GL_TRIANGLES, 0, GLsizei(ink.size()));
         for (GLuint i = 0; i < 3; ++i) DisableVertexAttribArray(i);
     }
-    // The letters from the system's own font, 32 pixels a cell, 16 cells a row.
+    // The letters, 32 pixels a cell, 16 cells a row: how much each pixel is covered.
     void letter() {
+        std::vector<std::uint8_t> rgba(512 * 256 * 4);
+        draw_letters(rgba.data());
+        GenTextures(1, &letters_);
+        BindTexture(GL_TEXTURE_2D, letters_);
+        TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 512, 256, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+    }
+    // ===== PLATFORM REGION: letters. Fills each cell's coverage (the fourth byte of a pixel) and advance_. =====
+#if defined(_WIN32)
+    // The system's own font.
+    void draw_letters(std::uint8_t* rgba) {
         BITMAPINFO info{};
         info.bmiHeader.biSize = sizeof(info.bmiHeader);
         info.bmiHeader.biWidth = 512; info.bmiHeader.biHeight = -256;
@@ -285,16 +288,28 @@ private:
             TextOutW(dc, k % 16 * 32 + inset, k / 16 * 32, &c, 1);
         }
         GdiFlush();
-        std::vector<std::uint8_t> rgba(512 * 256 * 4);
         for (std::size_t i = 0; i < 512 * 256; ++i) rgba[i * 4 + 3] = static_cast<const std::uint8_t*>(bits)[i * 4 + 1];
-        glGenTextures(1, &letters_);
-        glBindTexture(GL_TEXTURE_2D, letters_);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 512, 256, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
         SelectObject(dc, old_sheet); SelectObject(dc, old_font);
         DeleteObject(font); DeleteObject(sheet); DeleteDC(dc);
     }
+#else
+    // No system font to count on: the built-in one, whose strokes are whole pixels.
+    void draw_letters(std::uint8_t* rgba) {
+        struct Corner { float x, y, z; unsigned char ink[4]; } corners[256];
+        for (int k = 0; k < 95; ++k) {
+            char text[2]{char(32 + k), 0};
+            advance_[k] = float(stb_easy_font_width(text));
+            const int quads = stb_easy_font_print(0, 0, text, nullptr, corners, sizeof corners);
+            for (int q = 0; q < quads; ++q) {
+                const auto& a = corners[q * 4]; const auto& b = corners[q * 4 + 2];
+                for (int y = int(a.y); y < int(b.y); ++y)
+                    for (int x = int(a.x); x < int(b.x); ++x)
+                        rgba[((k / 16 * 32 + y + 3) * 512 + k % 16 * 32 + inset + x) * 4 + 3] = 255;
+            }
+        }
+    }
+#endif
+    // ===== END PLATFORM REGION =====
 };
 #undef GV_GL
 }  // namespace studio::graph_view
