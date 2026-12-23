@@ -74,6 +74,7 @@ inline int send_datagram(socket_handle s, const void* data, size_t bytes, const 
 #include <mutex>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 
@@ -100,11 +101,11 @@ struct Config {
     uint16_t pcm_port = 0;
 };
 
-struct RadioFrame;
+// What the rows share: the settings they are made with, the FFT's declared state library, the output port, and the counts
+// the status calls read. What one row makes for the next travels between them as a tensor (RadioFrame), never here.
 struct Shared {
     Config config;
     std::unique_ptr<nodus::gpu::TensorStateLibraryTool> fft_states;
-    RadioFrame* current_frame = nullptr;
     static constexpr uint64_t fft_card = 0x524144494fULL;
     static constexpr uint64_t fft_input = 0x100;
     static constexpr uint64_t fft_real = 0x101;
@@ -142,6 +143,19 @@ struct RadioFrame {
     PcmBlock pcm{}; // Same captured samples, made available to a stack conversion row.
     bool terminal = false; // Internal row control, never part of NRAD.
 };
+static_assert(std::is_trivially_copyable_v<RadioFrame>);
+
+// The frame travels as a byte tensor its source row owns: a reader takes a copy, the band row writes its bands back.
+inline uint64_t radio_frame_tensor() {
+    const uint64_t shape[1] = {sizeof(RadioFrame)};
+    return nodus_tensor_create(NODUS_DTYPE_U8, 1, shape);
+}
+inline bool radio_frame_write(uint64_t token, const RadioFrame& frame) {
+    return token && nodus_tensor_write(token, 0, &frame, sizeof(frame)) == static_cast<int64_t>(sizeof(frame));
+}
+inline bool radio_frame_read(uint64_t token, RadioFrame& frame) {
+    return token && nodus_tensor_read(token, 0, &frame, sizeof(frame)) == static_cast<int64_t>(sizeof(frame)) && frame.magic == kFrameMagic;
+}
 
 using scope_create_capture_fn = void* (NODUS_RADIO_CALL *)();
 using scope_start_fn = int (NODUS_RADIO_CALL *)(void*);

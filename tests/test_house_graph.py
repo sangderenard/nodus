@@ -72,9 +72,9 @@ class GraphTest(unittest.TestCase):
         table = {"canvas": 0, "module": 1, "name": "b"}
         self.assertEqual(graph.edit_contract(ENTRY, {"do": "read", **table}, Port), (200, {"set": Port.tables[0, 1]}))
         self.assertEqual(graph.edit_contract(ENTRY, {"tables": [{**table, "set": {"mode": 3, "clock": 1}}]}, Port)[0], 200)
-        self.assertEqual(sent, [(graph.APPLY, 77, [], graph.TRIAL_TICKS, (0, 1, 3, -2, -2, 1, -2))])
+        self.assertEqual(sent, [(graph.APPLY, 77, [], graph.TRIAL_TICKS, (0, 1, 3, -2, -2, 1, -2, -2))])
         self.assertEqual(graph.edit_contract(ENTRY, {**good, "tables": [{**table, "set": {"mode": -1}}]}, Port)[0], 200)
-        self.assertEqual(sent[1], (graph.APPLY, 77, [(0, 1, -2, 1, -2, -2, -2)], graph.TRIAL_TICKS, (0, 1, -1, -2, -2, -2, -2)))
+        self.assertEqual(sent[1], (graph.APPLY, 77, [(0, 1, -2, 1, -2, -2, -2)], graph.TRIAL_TICKS, (0, 1, -1, -2, -2, -2, -2, -2)))
         sent.clear()
         for bad, status in (({**table, "name": "a", "set": {"mode": 3}}, 409), ({**table, "module": 7, "set": {"mode": 3}}, 409),
                             ({**table, "set": {"mode": 4}}, 400), ({**table, "set": {"clock": 50}}, 400), (table, 400)):
@@ -143,7 +143,7 @@ class GraphTest(unittest.TestCase):
                 return 1, 77
         ask = {"do": "group", "group": house, "set": {"mode": 3}, "ways": {"keep": 4}}
         self.assertEqual(graph.edit_contract(entry, ask, Port)[1], {"state": "trial", "group": True, "tables": 4, "paths": 2})
-        self.assertEqual(sent.pop(), (graph.APPLY, graph.TRIAL_TICKS, [(c, m, 3, -2, -2, -2, -2) for c, m in ((0, 0), (1, 0), (1, 1), (2, 0))],
+        self.assertEqual(sent.pop(), (graph.APPLY, graph.TRIAL_TICKS, [(c, m, 3, -2, -2, -2, -2, -2) for c, m in ((0, 0), (1, 0), (1, 1), (2, 0))],
                                       [(0, 0, 2, -2, -2, -2, -2), (1, 0, 2, -2, -2, -2, -2)]))
         # A queue made shorter than what it keeps keeps only that many; a longer one leaves it.
         for length, keep in ((1, 1), (9, -2)):
@@ -167,11 +167,11 @@ class GraphTest(unittest.TestCase):
 
 class Answer(unittest.TestCase):
     def test_the_settings_in_an_answer_are_read_at_their_own_size(self):
-        """graph_policy.h: a 64 byte receipt, a 32 byte head, then 28 bytes a table and 28 a path."""
+        """graph_policy.h: a 64 byte receipt, a 32 byte head, then 32 bytes a table and 28 a path."""
         port = graph.PolicyPort(1)
-        receipt = struct.pack("<IIiiQ", 0x3152474E, 3, 1, -1, 77).ljust(64, b"\0")
-        body = receipt + struct.pack("<IIIIQII", 0x3150474E, 3, 0, 0, 77, 3, 2)
-        body += b"".join(struct.pack("<7i", 0, m, 3, 0, 0, 0, 2 + m) for m in range(3))
+        receipt = struct.pack("<IIiiQ", 0x3152474E, 4, 1, -1, 77).ljust(64, b"\0")
+        body = receipt + struct.pack("<IIIIQII", 0x3150474E, 4, 0, 0, 77, 3, 2)
+        body += b"".join(struct.pack("<8i", 0, m, 3, 0, 0, 0, 2 + m, 64) for m in range(3))
         body += b"".join(struct.pack("<7i", 0, e, 0, 1, 0, -2, 8 + e) for e in range(2))
         port.ask = lambda *a, **k: (1, 0, body)
         self.assertEqual(port.policy(graph.CURRENT), (1, 77))

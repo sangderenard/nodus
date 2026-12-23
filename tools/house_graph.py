@@ -38,7 +38,7 @@ LEAVE = -2
 CURRENT, APPLY, CONFIRM, REVERT, BUILT = range(5)
 TRIAL_TICKS = 900      # about 15 s: an edit nobody keeps is undone by the house
 FIELDS = {"keep": (0, 1 << 20), "on_change": (0, 1), "empty": (0, 5), "plugged": (0, 1), "length": (1, 65536)}
-TABLE_FIELDS = {"mode": (-1, 3), "skip": (0, 1_000_000), "paused": (0, 1), "clock": (0, 10_000_000), "guard": (0, 1 << 20)}   # graph_policy.h Table
+TABLE_FIELDS = {"mode": (-1, 3), "skip": (0, 1_000_000), "paused": (0, 1), "clock": (0, 10_000_000), "guard": (0, 1 << 20), "batch": (0, 1 << 20)}   # graph_policy.h Table
 REFUSALS = {0: "malformed", -1: "the graph has changed; look again", -2: "out of range", -3: "conflicts with another setting",
             -4: "another edit is on trial", -5: "nothing is on trial any more", -6: "the house could not apply it"}
 
@@ -101,16 +101,16 @@ class PolicyPort:
     def policy(self, command, topology=0, paths=(), trial=0, tables=()):
         """A graph_policy.h request: (status, topology). `current` and `built` also refresh `tables`, {(canvas, module):
         settings}, and `paths`, {(canvas, index): settings}."""
-        record = struct.pack("<IIIIQII", 0x3150474E, 3, command, trial, topology, len(tables), len(paths))
-        record += b"".join(struct.pack("<7i", *each) for each in tables) + b"".join(struct.pack("<7i", *each) for each in paths)
+        record = struct.pack("<IIIIQII", 0x3150474E, 4, command, trial, topology, len(tables), len(paths))
+        record += b"".join(struct.pack("<8i", *each) for each in tables) + b"".join(struct.pack("<7i", *each) for each in paths)
         _, _, rest = self.ask(SET_GRAPH_POLICY, data=record)
         if len(rest) < 64:
             raise ConnectionError("the house gave no receipt")
         receipt = struct.unpack_from("<IIiiQ", rest)
         if command in (CURRENT, BUILT) and len(rest) >= 96:
             tables, paths = struct.unpack_from("<II", rest, 88)
-            end = 96 + 28 * tables
-            self.tables = {(c, m): dict(zip(TABLE_FIELDS, values)) for c, m, *values in struct.iter_unpack("<7i", rest[96:end])}
+            end = 96 + 32 * tables
+            self.tables = {(c, m): dict(zip(TABLE_FIELDS, values)) for c, m, *values in struct.iter_unpack("<8i", rest[96:end])}
             self.paths = {(c, i): dict(zip(FIELDS, values)) for c, i, *values in struct.iter_unpack("<7i", rest[end:end + 28 * paths])}
         return receipt[2], receipt[4]
 

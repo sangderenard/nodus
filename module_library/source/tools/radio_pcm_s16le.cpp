@@ -7,7 +7,7 @@
 #if defined(_WIN32)
 namespace nodus::radio {
 
-// Stack bridge: the RadioFrame pointer stays on top for the spectrum exit;
+// Stack bridge: the RadioFrame tensor stays on top for the spectrum exit;
 // an s16le byte tensor sits beneath it for a later declared exec row.
 class RadioPcmS16le final : public ITool {
 public:
@@ -21,19 +21,19 @@ public:
     void execute_stack(ToolStackContext& ctx) override {
         if (!ctx.stack.raw) { ctx.succeeded = false; return; }
         shutdown(); // The previous tick's exec row has already copied its bytes.
-        void* value = nullptr;
-        const auto pointer_type = ValueTypeRegistry::global().builtin(VT_VOID_PTR);
-        if (!raw_stack_pop_typed(*ctx.stack.raw, &value, pointer_type)) { ctx.succeeded = false; return; }
-        const auto* frame = static_cast<const RadioFrame*>(value);
-        if (!frame || frame->magic != kFrameMagic || frame->pcm.frames > 256 ||
+        nodus::tensors::AbstractTensorHandle value{};
+        if (!raw_stack_pop_abstract_tensor(*ctx.stack.raw, value)) { ctx.succeeded = false; return; }
+        RadioFrame now;
+        const auto* frame = &now;
+        if (!radio_frame_read(value.id, now) || frame->pcm.frames > 256 ||
             (frame->pcm.frames && frame->pcm.sample_rate != 48000)) {
-            raw_stack_push_typed(*ctx.stack.raw, &value, pointer_type);
+            raw_stack_push_abstract_tensor(*ctx.stack.raw, value);
             ctx.succeeded = false; return;
         }
         if (frame->pcm.frames && !frame->terminal) {
             const uint64_t shape[1] = {static_cast<uint64_t>(frame->pcm.frames) * 4};
             owned_ = nodus_tensor_create(NODUS_DTYPE_U8, 1, shape);
-            if (!owned_) { raw_stack_push_typed(*ctx.stack.raw, &value, pointer_type); ctx.succeeded = false; return; }
+            if (!owned_) { raw_stack_push_abstract_tensor(*ctx.stack.raw, value); ctx.succeeded = false; return; }
             std::array<uint8_t, 1024> pcm{};
             for (size_t i = 0; i < frame->pcm.frames * 2; ++i) {
                 const float sample = std::clamp(frame->pcm.stereo[i], -1.0f, 1.0f);
@@ -43,11 +43,11 @@ public:
             }
             if (nodus_tensor_write(owned_, 0, pcm.data(), shape[0]) != static_cast<int64_t>(shape[0]) ||
                 !raw_stack_push_abstract_tensor(*ctx.stack.raw, {owned_})) {
-                shutdown(); raw_stack_push_typed(*ctx.stack.raw, &value, pointer_type);
+                shutdown(); raw_stack_push_abstract_tensor(*ctx.stack.raw, value);
                 ctx.succeeded = false; return;
             }
         }
-        if (!raw_stack_push_typed(*ctx.stack.raw, &value, pointer_type)) ctx.succeeded = false;
+        if (!raw_stack_push_abstract_tensor(*ctx.stack.raw, value)) ctx.succeeded = false;
     }
 private:
     uint64_t owned_ = 0;

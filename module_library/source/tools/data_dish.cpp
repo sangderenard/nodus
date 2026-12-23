@@ -2,6 +2,7 @@
 #include "house/house_map.h"
 #include "house/playback_signals.h"
 #include "house/vcr_capture.h"
+#include "row_batch.h"
 #include "tool_api.h"
 #include <chrono>
 #include <optional>
@@ -45,11 +46,13 @@ public:
         context.succeeded=true;
         if(!context.row_ports)return;
         const auto& p=*context.row_ports;
-        relay(p,map_in,map_);
-        relay(p,decision_in,decision_);
-        relay(p,result_in,result_);
-        relay(p,progress_in,progress_);
-        relay(p,bake_camera_in,camera_);
+        const int most=nodus::row_batch(p,1);
+        const auto each=[&](int pin,auto& pending){for(int n=0;n<most&&relay(p,pin,pending);++n);};
+        each(map_in,map_);
+        each(decision_in,decision_);
+        each(result_in,result_);
+        each(progress_in,progress_);
+        each(bake_camera_in,camera_);
         // The browser queues a click behind its exact frame acknowledgement.
         // Drain the bounded presentation lane first so a later transient frame
         // or presentation backpressure cannot overtake that reliable click.
@@ -59,12 +62,16 @@ public:
             break;
         }
         if(presentation_drained) relay(p,trigger_in,trigger_);
-        geometry(p);
-        if(source_geometry_&&p.can_publish(p.host,source_geometry_out,1)&&
-           p.publish(p.host,source_geometry_out,&*source_geometry_,sizeof(*source_geometry_)))
-            source_geometry_.reset();
-        if(browser_geometry_&&p.can_publish(p.host,browser_geometry_out,1)&&
-           p.publish(p.host,browser_geometry_out,&*browser_geometry_,sizeof(*browser_geometry_)))browser_geometry_.reset();
+        // One pass more only while its two references to the packet before have gone too.
+        for(int n=0;n<most;++n) {
+            const bool sent=geometry(p);
+            if(source_geometry_&&p.can_publish(p.host,source_geometry_out,1)&&
+               p.publish(p.host,source_geometry_out,&*source_geometry_,sizeof(*source_geometry_)))
+                source_geometry_.reset();
+            if(browser_geometry_&&p.can_publish(p.host,browser_geometry_out,1)&&
+               p.publish(p.host,browser_geometry_out,&*browser_geometry_,sizeof(*browser_geometry_)))browser_geometry_.reset();
+            if(!sent||source_geometry_||browser_geometry_)break;
+        }
     }
 private:
     template<class T> bool relay(const ToolRowPortAccess& p,int pin,std::optional<T>& pending) {
@@ -79,18 +86,19 @@ private:
         pending.reset();
         return true;
     }
-    void geometry(const ToolRowPortAccess& p) {
+    // Whether a packet went out.
+    bool geometry(const ToolRowPortAccess& p) {
         using Clock=std::chrono::steady_clock;
-        if(!p.can_publish(p.host,geometry_out,1))return;
+        if(!p.can_publish(p.host,geometry_out,1))return false;
         if(!geometry_){
             const auto due=state_.present() && Clock::now()-keyframe_at_>=std::chrono::seconds(5);
             if(due){
                 geometry_=state_.keyframe(sequence_+1);
-                if(!geometry_)return;
+                if(!geometry_)return false;
                 geometry_key_=true;
             } else {
                 std::size_t bytes{};
-                if(!p.consume(p.host,geometry_in,&geometry_,sizeof(geometry_),&bytes))return;
+                if(!p.consume(p.host,geometry_in,&geometry_,sizeof(geometry_),&bytes))return false;
                 GeometryHeader h;
                 std::uint64_t transport_bytes{};
                 if(bytes!=sizeof(geometry_) || !state_.absorb(geometry_,h,&transport_bytes)){
@@ -121,7 +129,9 @@ private:
         if(p.publish(p.host,geometry_out,&geometry_,sizeof(geometry_))){
             geometry_=0;++sequence_;
             if(geometry_key_)keyframe_at_=Clock::now();
+            return true;
         }
+        return false;
     }
     std::optional<MapOrder> map_;
     std::optional<navigation::JourneyRequest> decision_;

@@ -150,6 +150,8 @@ struct ToolRowPortAccess {
     int32_t (*connected)(void* host, int32_t port) = nullptr;
     // What the edge at this port carries: 1 AbstractTensor handles, 2 pointers, 0 plain bytes or no edge. Trailing.
     int32_t (*carries)(void* host, int32_t port, int32_t output) = nullptr;
+    // How many packets this run may take where the row would take `usual` (row_batch.h). Trailing.
+    int32_t (*batch)(void* host, int32_t usual) = nullptr;
 };
 
 // The table's object (include/table_object.h), for a table given a representative class: every row of the table reads

@@ -285,6 +285,7 @@ R"JS(  // What is held can be changed: a table's running, or a path's contract w
         if(t.kids.length) pick('Change',[['only this table',0],['this and all inside it',1]],kept.inside?1:0,v=>{ kept.inside=v==='1'; again(); });
         each('mode','Run mode',RUNS); each('clock','When Free',[['as its ports allow',0],['once a frame',1],['every 10 ms',10000],['every 100 ms',100000],['every second',1000000]],v=>'every '+v+' us');
         each('skip','Runs',[['every tick',0],['every 2nd tick',1],['every 4th tick',3],['every 8th tick',7],['every 60th tick',59]],v=>'every '+(v+1)+' ticks'); each('paused','State',[['running',0],['paused',1]]);
+        each('batch','Takes in one run',[['as built',0],['1',1],['2',2],['4',4],['8',8],['16',16],['64',64],['all that waits',1048576]],v=>'up to '+v);
         each('guard','If a row fails',[['as it is',0],['pause this table',1]].concat(kept.inside?[]:t.rows.map((r,i)=>['pause it for '+r.replace(/_ver_[^]*$/,'')+' only',i+2]).filter(o=>!/for (IN|OUT|row) only/.test(o[0]))),v=>'guarding row '+(v-2));
         pick('Paths',[['inputs','in'],['outputs','out'],['inputs and outputs','both']],kept.side,v=>{ kept.side=v; });
         choose(ways,'length','Queue length',leave.concat([[1,1],[2,2],[4,4],[8,8],[16,16],[32,32],[64,64],[128,128],[256,256],[1024,1024]]),-2); choose(ways,'keep','Keep',leave.concat([['all',0],['latest 1',1],['latest 2',2],['latest 4',4]]),-2); choose(ways,'on_change','Send',leave.concat([['every packet',0],['only changes',1]]),-2);

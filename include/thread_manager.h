@@ -1,6 +1,7 @@
 #pragma once
 
 #include "row_guard.h"
+#include "row_batch.h"
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -169,6 +170,7 @@ public:
             std::shared_ptr<nodus::StackAddressing> addressing;  // row addressing, null = off (stack_address.h)
             std::shared_ptr<nodus::StackLoopbackState> loopback;  // loopback options, null = plain (stack_loopback.h)
             std::shared_ptr<nodus::RowGuard> guard;               // null = none (row_guard.h)
+            std::shared_ptr<nodus::RowBatch> batch;               // null = as its rows are built (row_batch.h)
             std::shared_ptr<nodus::PortEmptyState> port_empty;    // per port empty settings, null = the table's (port_empty.h)
         };
 
@@ -371,7 +373,9 @@ private:
 
     void run_loop();
     void run_scheduled_tick(const TickRequest& req, bool preserve_free_tables = false);
-    void execute_module_iteration(const TickRequest& req, int mod_idx, bool channels_checked = false);
+    void execute_module_iteration(const TickRequest& req, int mod_idx, bool channels_checked = false, bool again = false);
+    // The rest of a table's batch after its run of this tick (row_batch.h).
+    void run_again(const TickRequest& req, int mod_idx);
     void start_free_workers(const TickRequest& req);
     void stop_free_workers();
 public:

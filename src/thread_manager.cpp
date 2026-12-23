@@ -377,6 +377,14 @@ static int32_t row_port_connected(void* host, int32_t port) {
         if (e.a_module == b->mod_idx && e.a_contact_idx == contact) return 1;
     return gp_canvas_find_tree_wire(tick_canvas(*b->req), b->mod_idx, contact, 1, nullptr, nullptr) ? 1 : 0;
 }
+static int32_t row_port_batch(void* host, int32_t usual) {
+    auto* b = static_cast<RowPortBinding*>(host);
+    if (!b || !b->req || b->mod_idx < 0) return usual;
+    const auto& batch = b->req->modules[static_cast<size_t>(b->mod_idx)].batch;
+    if (!batch) return usual;
+    batch->by_row.store(true, std::memory_order_relaxed);
+    return batch->most;
+}
 static int32_t row_port_carries(void* host, int32_t port, int32_t output) {
     auto* b = static_cast<RowPortBinding*>(host);
     if (!b || !b->req || !b->fifo_table || port < 0 || port >= GP_CANVAS_ROW_PORT_STRIDE) return 0;
@@ -1118,7 +1126,61 @@ bool ThreadManager::get_module_timing(int module_idx, ModuleTiming* out) const {
     return true;
 }
 
-void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx, bool channels_checked) {
+void ThreadManager::run_again(const TickRequest& req, int idx) {
+    const auto& mod = req.modules[static_cast<size_t>(idx)];
+    const auto batch = mod.batch;
+    GP_TableContext* const root = req.root_table ? req.root_table : mod.table;
+    if (batch->most < 2 || !root || mod.module_skip != 0 || mod.exec_mode == ExecMode::Free) return;
+    GP_CanvasContext* const canvas = tick_canvas(req);
+    // What waits for the table, on its Input rows' edges and on its rows' own ports; and whether there is room after it.
+    struct End { GP_TableContext* table; int edge; uint64_t reader; bool needed; };
+    std::vector<End> in;
+    std::vector<std::pair<GP_TableContext*, int>> out;
+    for (const auto& e : req.edges) {
+        if (e.b_module == idx) {
+            const uint64_t reader = canvas_contact_key(canvas, idx, e.b_contact_idx);
+            // An empty Input row reads as zero: another run waits for a whole set, as a Free table does.
+            const int8_t empty = mod.port_empty ? mod.port_empty->of(e.b_contact_idx) : nodus::kPortEmptyTable;
+            in.push_back({root, e.edge_idx, reader ? reader : 0x8000000000000000ull, e.b_contact_idx < GP_CANVAS_ROW_PORT_CONTACT_BASE &&
+                          (empty == nodus::kPortEmptyTable || empty == nodus::kPortEmptyWait)});
+        }
+        if (e.a_module == idx) out.emplace_back(root, e.edge_idx);
+    }
+    if (canvas && graph_runtime_ && idx < static_cast<int>(graph_runtime_->module_plugin_instances.size())) {
+        const auto& rows = graph_runtime_->module_plugin_instances[static_cast<size_t>(idx)];
+        for (int r = 0; r < static_cast<int>(rows.size()); ++r)
+            for (int port = 0, ports = rows[static_cast<size_t>(r)] ? rows[static_cast<size_t>(r)]->row_port_count() : 0; port < ports; ++port) {
+                const int contact = row_port_contact(r, port);
+                GP_TableContext* wire = nullptr;
+                int edge = -1;
+                for (int n = 0; gp_canvas_tree_wire_at(canvas, idx, contact, 0, n, &wire, &edge); ++n)
+                    in.push_back({wire, edge, canvas_contact_key(canvas, idx, contact), false});
+                if (gp_canvas_find_tree_wire(canvas, idx, contact, 1, &wire, &edge) && wire) out.emplace_back(wire, edge);
+            }
+    }
+    const auto waiting = [&] {
+        int64_t n = 0;
+        for (const auto& e : in) {
+            int32_t unread = 0;
+            gp_table_edge_unread(e.table, e.edge, e.reader, &unread);
+            if (e.needed && unread < 1) return int64_t(0);
+            n += unread;
+        }
+        return n;
+    };
+    const auto room = [&] {
+        return std::all_of(out.begin(), out.end(), [](const auto& e) { return gp_table_edge_can_publish(e.first, e.second, 1) != 0; });
+    };
+    int64_t left = waiting();
+    for (int n = 1; n < batch->most && left > 0 && room() && !batch->by_row.load(std::memory_order_relaxed); ++n) {
+        execute_module_iteration(req, idx, false, true);
+        const int64_t now = waiting();
+        if (now >= left) break;   // it took nothing, or no faster than more comes
+        left = now;
+    }
+}
+
+void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx, bool channels_checked, bool again) {
         if (mod_idx < 0 || mod_idx >= (int)req.modules.size()) return;
         const auto& mod = req.modules[static_cast<size_t>(mod_idx)];
         // Skip modules that have no table or are marked to skip entirely by canvas UI
@@ -1139,7 +1201,7 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
         }
         uint64_t exec_skip = 0;
         if (mod.exec_skip_count > 0) exec_skip = static_cast<uint64_t>(mod.exec_skip_count);
-        if (exec_skip > 0) {
+        if (exec_skip > 0 && !again) {
             // check ledger counter and possibly skip this module execution this tick
             bool should_execute = false;
             if (mod.module_idx >= 0) {
@@ -1326,7 +1388,7 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                     nodus::StackItemAge age{items[i].at, items[i].bytes, 0, 0.0};
                     if (i < last.size() && last[i].at == items[i].at && last[i].bytes == items[i].bytes) age = last[i];
                     age.ticks += 1;
-                    age.seconds += req.dt;
+                    age.seconds += again ? 0. : req.dt;
                     if ((policy.expire_ticks && age.ticks > policy.expire_ticks) ||
                         (policy.expire_seconds > 0.0 && age.seconds > policy.expire_seconds)) {
                         keep[i] = 0;
@@ -1727,7 +1789,7 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                         frame.default_type = stack_default_type;
                         ToolStackContext tctx;
                         tctx.stack = frame;
-                        tctx.dt = req.dt;
+                        tctx.dt = again ? 0. : req.dt;
                         tctx.tick_id = req.tick_id;
                         tctx.object = mod.object ? &table_object : nullptr;
                         tctx.flow_arrival = flow.any ? flow.arrival_at(row) : 0;
@@ -1752,6 +1814,7 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                             row_port_access.can_publish = &row_port_can_publish;
                             row_port_access.connected = &row_port_connected;
                             row_port_access.carries = &row_port_carries;
+                            row_port_access.batch = &row_port_batch;
                             tctx.row_ports = &row_port_access;
                         }
                         ToolInputState tinp;
@@ -2661,7 +2724,12 @@ void ThreadManager::run_scheduled_tick(const TickRequest& req, bool preserve_fre
     }
     // Per-module, row-sequential, stack-based tool pipeline execution
     // For each module, wire up IO row metadata and FIFO consume/publish
-    auto execute_module = [&](int mod_idx) { execute_module_iteration(req, mod_idx); };
+    auto execute_module = [&](int mod_idx) {
+        const auto* batch = mod_idx >= 0 && mod_idx < static_cast<int>(req.modules.size()) ? req.modules[static_cast<size_t>(mod_idx)].batch.get() : nullptr;
+        if (batch) batch->by_row.store(false, std::memory_order_relaxed);
+        execute_module_iteration(req, mod_idx);
+        if (batch) run_again(req, mod_idx);
+    };
 
     auto run_sequential = [&]() {
         for (int mod_idx : order) {

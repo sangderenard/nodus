@@ -25,6 +25,7 @@
 // with a live canvas, not a graph-execution concern in the headless sense).
 
 #include "row_guard.h"
+#include "row_batch.h"
 #include "row_process.h"
 #include <functional>
 #include <memory>
@@ -99,6 +100,7 @@ public:
     // Stack loopback options (stack_loopback.h): null = the plain loopback (the default).
     std::vector<std::shared_ptr<nodus::StackLoopbackState>> module_loopback;
     std::vector<std::shared_ptr<nodus::RowGuard>> module_guard;   // null = none (row_guard.h)
+    std::vector<std::shared_ptr<nodus::RowBatch>> module_batch;   // null = as its rows are built (row_batch.h)
     std::vector<std::shared_ptr<nodus::PortEmptyState>> module_port_empty;   // per port empty settings (port_empty.h)
     // A table's empty-input policy in a scheduled tick (owner, 2026-12-11): 0 = an Input row whose edge holds no
     // packet reads zero and the table runs (the default), 1 = the table waits: it does not run this tick until every

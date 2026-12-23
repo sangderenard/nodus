@@ -1,6 +1,7 @@
 // A row moved into a process of its own and back while its graph runs (row_process.h), and what that costs.
 //   row_process_test <work folder> <apart_row library>
 #include "canvas_hook.h"
+#include "graph_policy.h"
 #include "nodus_headless_abi.h"
 #include "plugin_manager.h"
 #include "common/tensors/abstraction/tensor_abi.h"
@@ -122,6 +123,52 @@ void cost(const char* where) {
     }
     std::printf("\n");
 }
+// How much the table takes in one run, set as the editors set it.
+void batch(int target, int most) {
+    namespace gp = nodus::graph_policy;
+    const auto call = [](const gp::Policy& p, std::vector<uint8_t>& out) {
+        const auto bytes = gp::encode(p);
+        out.assign(1 << 16, 0);
+        out.resize(size_t(nodus_headless_graph_policy(g, bytes.data(), int64_t(bytes.size()), out.data(), int64_t(out.size()))));
+        gp::Receipt r;
+        std::memcpy(&r, out.data(), sizeof(r));
+        CHECK(r.status == 1);
+        return r;
+    };
+    std::vector<uint8_t> out;
+    gp::Policy p, now;
+    p.head.topology = call(p, out).topology;
+    p.head.command = uint32_t(gp::Command::apply);
+    p.tables.push_back({0, target});
+    p.tables[0].batch = most;
+    call(p, out);
+    call(gp::Policy{}, out);
+    CHECK(gp::decode(out.data() + sizeof(gp::Receipt), out.size() - sizeof(gp::Receipt), now));
+    int32_t is = -1;
+    for (const auto& t : now.tables) if (t.canvas == 0 && t.module == target) is = t.batch;
+    CHECK(is == most);
+}
+// How many of five waiting tensors one tick takes, each once and in order.
+int taken(int first) {
+    for (int i = 0; i < 5; ++i) put(tensor(first - (i && first == 240 ? 100 : 0) + i, 64));
+    int came = 0, in_one = 0;
+    for (int k = 0; k < 12; ++k) {
+        step(1);
+        uint64_t h = 0;
+        size_t n = 0;
+        int now = 0;
+        for (; nodus_headless_canvas_port_consume(g, "same", &h, sizeof(h), &n); ++now, ++came) {
+            uint8_t v = 0;
+            nodus_tensor_read(h, 0, &v, 1);
+            CHECK(v == first - (came && first == 240 ? 100 : 0) + came + 1);
+            nodus_tensor_destroy(h);
+        }
+        while (nodus_headless_canvas_port_consume(g, "made", &h, sizeof(h), &n)) nodus_tensor_destroy(h);
+        in_one = (std::max)(in_one, now);
+    }
+    CHECK(came == 5);
+    return in_one;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -155,6 +202,16 @@ int main(int argc, char** argv) {
     CHECK(s.came && s.same && s.first == 4 && s.pid == _getpid() && s.runs == 1);
     cost("in the house");
     s = through(tensor(3, 64));
+
+    // Run again within the tick (first byte 10), or taking them all in its one run (240).
+    CHECK(taken(10) == 1 && taken(240) == 1);
+    batch(target, 3);
+    CHECK(taken(10) == 3 && taken(240) == 3);
+    batch(target, 64);
+    CHECK(taken(10) == 5 && taken(240) == 5);
+    const int64_t all = total()[2];
+    s = through(tensor(3, 64));
+    CHECK(total()[2] == all + 10);
     const int64_t before = s.runs;
 
     const double ms = us_each(1, [&] {
@@ -178,6 +235,7 @@ int main(int argc, char** argv) {
         CHECK(s.came && s.same && s.first == 31 && s.pid == pid);
     }
     cost("apart");
+    CHECK(taken(10) == 5 && taken(240) == 5);
 
     NodusArenaStats was{}, now{};
     for (int i = 0; i < 20; ++i) through(tensor(1, 4096));
@@ -191,6 +249,7 @@ int main(int argc, char** argv) {
     CHECK(nodus_headless_save_file(g, file.c_str()));
     std::ostringstream text;
     text << std::ifstream(file, std::ios::binary).rdbuf();
+    CHECK(text.str().find("MODULE_BATCH " + std::to_string(target) + " 64") != std::string::npos);
     CHECK(text.str().find("ROW_APART " + std::to_string(target) + " 0") != std::string::npos);
     const int64_t runs = through(tensor(1, 64)).runs;
     auto* first = g;

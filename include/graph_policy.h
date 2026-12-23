@@ -30,7 +30,7 @@ namespace nodus::graph_policy {
 
 inline constexpr uint32_t kMagic = 0x3150474Eu;          // "NGP1"
 inline constexpr uint32_t kReceiptMagic = 0x3152474Eu;   // "NGR1"
-inline constexpr uint32_t kVersion = 3;
+inline constexpr uint32_t kVersion = 4;
 inline constexpr int32_t kLeave = -2;                    // this setting stays as it is
 
 enum class Command : uint32_t { current = 0, apply = 1, confirm = 2, revert = 3, built = 4 };
@@ -49,8 +49,9 @@ struct Table {
     int32_t paused = kLeave;      // 0 or 1
     int32_t clock = kLeave;       // when a Free table runs: 0 as its ports allow, 1 each frame, else its period in us
     int32_t guard = kLeave;       // a failing row pauses the table: 0 none, 1 every row, 2 + r row r alone (row_guard.h)
+    int32_t batch = kLeave;       // the most of what waits it takes in one run, 0 as its rows are built (row_batch.h)
 };
-static_assert(sizeof(Table) == 28);
+static_assert(sizeof(Table) == 32);
 
 struct Path {
     int32_t canvas = -1;          // the canvas an edge is on; -1 a tree wire
@@ -91,7 +92,7 @@ static_assert(sizeof(Receipt) == 64);
 inline constexpr bool in(int32_t v, int32_t lo, int32_t hi) { return v == kLeave || (v >= lo && v <= hi); }
 inline bool valid(const Table& t) {
     return in(t.mode, -1, 3) && in(t.skip, 0, 1000000) && in(t.paused, 0, 1) &&
-           in(t.guard, 0, 1 << 20) && (in(t.clock, 0, 1) || (t.clock >= 100 && t.clock <= 10000000));
+           in(t.guard, 0, 1 << 20) && in(t.batch, 0, 1 << 20) && (in(t.clock, 0, 1) || (t.clock >= 100 && t.clock <= 10000000));
 }
 inline bool valid(const Path& p) {
     return in(p.keep, 0, INT32_MAX) && in(p.on_change, 0, 1) && in(p.empty, 0, 5) && in(p.plugged, 0, 1) &&
@@ -110,7 +111,7 @@ inline Policy differing(const Policy& from, const Policy& to) {
             if (any && a[i].canvas == b[i].canvas && a[i].*at == b[i].*at) records.push_back(r);
         }
     };
-    pick(from.tables, to.tables, out.tables, &Table::module, &Table::mode, &Table::skip, &Table::paused, &Table::clock, &Table::guard);
+    pick(from.tables, to.tables, out.tables, &Table::module, &Table::mode, &Table::skip, &Table::paused, &Table::clock, &Table::guard, &Table::batch);
     pick(from.paths, to.paths, out.paths, &Path::index, &Path::keep, &Path::on_change, &Path::empty, &Path::plugged, &Path::length);
     return out;
 }

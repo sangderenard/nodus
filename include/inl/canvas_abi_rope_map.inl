@@ -918,6 +918,7 @@ static void canvas_clear_workspace(GP_CanvasContextImpl* ctx) {
     ctx->graph->module_empty_input.clear();
     ctx->graph->module_free_clock.clear();
     ctx->graph->module_guard.clear();
+    ctx->graph->module_batch.clear();
     ctx->graph->module_object.clear();
     ctx->module_table_rows.clear();
     ctx->module_frame_leds.clear();
@@ -1067,6 +1068,8 @@ static int canvas_clone_module(GP_CanvasContextImpl* ctx, int module_idx) {
     if (ctx->graph) copy_mode(ctx->graph->module_free_clock, 0);
     int guard = 0;
     if (gp_canvas_get_module_guard(reinterpret_cast<GP_CanvasContext*>(ctx), module_idx, &guard, nullptr) && guard) gp_canvas_set_module_guard(reinterpret_cast<GP_CanvasContext*>(ctx), new_idx, guard);
+    int batch = 0;
+    if (gp_canvas_get_module_batch(reinterpret_cast<GP_CanvasContext*>(ctx), module_idx, &batch) && batch) gp_canvas_set_module_batch(reinterpret_cast<GP_CanvasContext*>(ctx), new_idx, batch);
     // The clone carries each row's saved state (ITool::serialize), so a cloned table is configured as its source is:
     // parallel expansion of tables (owner, 2026-12-04) copies a working table, not a blank one.
     if (module_idx < static_cast<int>(ctx->module_plugin_instances.size()) &&
@@ -1197,6 +1200,7 @@ static void canvas_destroy_module(GP_CanvasContextImpl* ctx, int module_idx) {
     erase_at(ctx->module_exec_skip_count);
     erase_at(ctx->graph->module_free_clock);
     erase_at(ctx->graph->module_guard);
+    erase_at(ctx->graph->module_batch);
     erase_at(ctx->graph->module_object);
     erase_at(ctx->module_table_rows);
     erase_at(ctx->module_frame_leds);
@@ -6523,6 +6527,27 @@ extern "C" int gp_canvas_get_module_free_clock(GP_CanvasContext* ctx_, int modul
         return 0;
     const auto& clocks = ctx->graph->module_free_clock;
     *out_clock = module_idx < static_cast<int>(clocks.size()) ? clocks[static_cast<size_t>(module_idx)] : 0;
+    return 1;
+}
+
+extern "C" int gp_canvas_set_module_batch(GP_CanvasContext* ctx_, int module_idx, int batch) {
+    auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!ctx || !ctx->graph || batch < 0 || batch > nodus::kBatchAll || module_idx < 0 || module_idx >= static_cast<int>(ctx->modules.size())) return 0;
+    auto& all = ctx->graph->module_batch;
+    if (module_idx >= static_cast<int>(all.size())) {
+        if (!batch) return 1;
+        all.resize(static_cast<size_t>(module_idx) + 1);
+    }
+    auto& b = all[static_cast<size_t>(module_idx)];
+    if ((b ? b->most : 0) != batch) b = batch ? std::make_shared<nodus::RowBatch>(batch) : nullptr;
+    return 1;
+}
+
+extern "C" int gp_canvas_get_module_batch(GP_CanvasContext* ctx_, int module_idx, int* out_batch) {
+    auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!ctx || !ctx->graph || !out_batch || module_idx < 0 || module_idx >= static_cast<int>(ctx->modules.size())) return 0;
+    const auto& all = ctx->graph->module_batch;
+    *out_batch = module_idx < static_cast<int>(all.size()) && all[static_cast<size_t>(module_idx)] ? all[static_cast<size_t>(module_idx)]->most : 0;
     return 1;
 }
 

@@ -46,7 +46,7 @@ enum class Op : uint32_t {
     // the row's process answers
     Done, Failed,
     // the row asks, during a run
-    Publish, Consume, CanPublish, Connected, Carries, Describe, Fill, Take,
+    Publish, Consume, CanPublish, Connected, Carries, Batch, Describe, Fill, Take,
 };
 enum : uint32_t { House = 0, Row = 1 };
 
@@ -327,6 +327,7 @@ private:
         case Op::CanPublish: w.a = p && p->can_publish ? p->can_publish(p->host, w.a, w.b) : 0; return;
         case Op::Connected: w.a = p && p->connected ? p->connected(p->host, w.a) : 0; return;
         case Op::Carries: w.a = p && p->carries ? p->carries(p->host, w.a, 1) : 0; return;
+        case Op::Batch: w.a = p && p->batch ? p->batch(p->host, w.a) : w.a; return;
         case Op::Describe: {
             NodusTensorDesc d{};
             w.a = nodus_tensor_describe(w.id, &d) == NODUS_OK && d.dtype != NODUS_DTYPE_PTR;
@@ -688,6 +689,7 @@ struct Host {
         return 1;
     }
     static int32_t can_publish(void* host, int32_t port, int32_t count) { auto& h = *static_cast<Host*>(host); h.call(Op::CanPublish, port, count); return h.w().a; }
+    static int32_t batch(void* host, int32_t usual) { auto& h = *static_cast<Host*>(host); h.call(Op::Batch, usual); return h.w().a; }
     static int32_t connected(void* host, int32_t port) { auto& h = *static_cast<Host*>(host); h.call(Op::Connected, port); return h.w().a; }
 
     void look(Out& out) {
@@ -739,7 +741,7 @@ struct Host {
         if (!gp_raw_stack_frame_deserialize(&frame, stack.data(), stack.size())) throw std::runtime_error("its stack could not be set up");
 
         ToolRowPortAccess ports{};
-        ports.host = this; ports.publish = publish; ports.consume = consume; ports.can_publish = can_publish; ports.connected = connected;
+        ports.host = this; ports.publish = publish; ports.consume = consume; ports.can_publish = can_publish; ports.connected = connected; ports.batch = batch;
         ToolStackContext c{};
         c.stack.raw = &frame; c.stack.default_type = ValueTypeId(h.default_type);
         c.input = h.has_input ? &h.input : nullptr;

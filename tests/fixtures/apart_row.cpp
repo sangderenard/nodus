@@ -1,5 +1,7 @@
 // A row for tests/row_process_test.cpp: takes a byte tensor, adds one to its first byte where it is and hands it on, and
-// makes another of its own that says which process made it. A first byte of 250 touches bad memory, 251 never returns.
+// makes another of its own that says which process made it. A first byte of 250 touches bad memory, 251 never returns,
+// and 240 takes as many more as its table may in one run (row_batch.h).
+#include "row_batch.h"
 #include "tool_api.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 #include <cstring>
@@ -25,13 +27,17 @@ public:
     }
     void execute_stack(ToolStackContext& c) override {
         if (!c.row_ports) return;
+        if (one(c) == 240)
+            for (int32_t n = 1, most = nodus::row_batch(*c.row_ports, 1); n < most && one(c) >= 0; ++n) {}
+    }
+    int one(ToolStackContext& c) {   // the first byte of the tensor it took, -1 with none
         const auto& p = *c.row_ports;
         uint64_t id = 0;
         size_t n = 0;
-        if (!p.can_publish(p.host, 1, 1) || !p.consume(p.host, 0, &id, sizeof(id), &n) || n != sizeof(id)) return;
+        if (!p.can_publish(p.host, 1, 1) || !p.consume(p.host, 0, &id, sizeof(id), &n) || n != sizeof(id)) return -1;
         void* data = nullptr;
         uint64_t bytes = 0;
-        if (nodus_tensor_map(id, &data, &bytes) != NODUS_OK || !bytes) return;
+        if (nodus_tensor_map(id, &data, &bytes) != NODUS_OK || !bytes) return -1;
         const int first = *static_cast<uint8_t*>(data);
         if (first == 250) *static_cast<volatile int*>(nullptr) = 1;
         if (first == 251) for (volatile bool forever = true; forever;) {}
@@ -48,6 +54,7 @@ public:
         nodus_tensor_write(made, 0, say, sizeof(say));
         if (!p.connected(p.host, 2) || !p.publish(p.host, 2, &made, sizeof(made))) nodus_tensor_destroy(made);
         if (!p.publish(p.host, 1, &id, sizeof(id))) nodus_tensor_destroy(id);
+        return first;
     }
     bool serialize(OutputArchive& out) const override { return out.write(&runs_, sizeof(runs_)); }
     bool deserialize(InputArchive& in) override { return in.read(&runs_, sizeof(runs_)); }
