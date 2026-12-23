@@ -1,4 +1,9 @@
-"""The running graph's edges and tables, for looking at from the playing page.
+"""The running graph's edges and tables, for looking at from the playing page, or by itself for any Nodus graph:
+
+    house_graph.py --report=<its graph report> --policy-port=<its page port> [--port=8794]
+
+A graph has the port once ``nodus_house_load --policy-port[=first]`` has added it to the saved canvas, and writes a report
+when its host is told to (run_canvas.py --graph-report, HOUSE_RUN_GRAPH for the native hosts).
 
 The house's graph report is the source: its page is served as the viewer, and its live window's entry as the data. A
 viewer's requests keep the edge meter on through the loopback graph policy port (canvas_hook.h MeterEdges); when they
@@ -13,6 +18,7 @@ from pathlib import Path
 import secrets
 import socket
 import struct
+import sys
 import threading
 import time
 from urllib.parse import parse_qs
@@ -43,8 +49,8 @@ PORT_TURN = threading.Lock()   # the house's port serves one client at a time
 class PolicyPort:
     """One exchange with the root canvas's hook port: every request of it on one connection. It opens by asking for the
     present settings, which changes nothing, so only that is repeated when the port was still letting go of another."""
-    def __init__(self, port=POLICY_PORT, attempts=8):
-        self.port, self.attempts = port, attempts
+    def __init__(self, port=None, attempts=8):
+        self.port, self.attempts = port or POLICY_PORT, attempts
 
     def __enter__(self):
         PORT_TURN.acquire()
@@ -414,3 +420,48 @@ def serve(handler, inspector):
     handler.send_header("Content-Length", str(len(body)))
     handler.end_headers()
     handler.wfile.write(body)
+
+
+def main(argv):
+    """The viewer by itself, on this machine only."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    global POLICY_PORT
+    options = dict(a[2:].split("=", 1) for a in argv if a.startswith("--") and "=" in a)
+    if not {"report", "policy-port"} <= options.keys() or options.keys() - {"report", "policy-port", "port"}:
+        print(__doc__, file=sys.stderr)
+        return 2
+    POLICY_PORT = int(options["policy-port"])
+    inspector = GraphInspector(options["report"])
+
+    class Handler(BaseHTTPRequestHandler):
+        def json(self, status, data):
+            body = json.dumps(data).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            path = self.path.partition("?")[0]
+            if path == "/":
+                self.path = "/graph"
+            return serve(self, inspector) if path in ("/", "/graph", "/api/graph") else self.json(404, {"error": "Not here"})
+
+        def do_POST(self):
+            return change(self, inspector) if self.path == "/api/graph/contract" else self.json(404, {"error": "Not here"})
+
+        def log_message(self, *_):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", int(options.get("port", 8794))), Handler)
+    print(f"http://127.0.0.1:{server.server_port}/graph", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

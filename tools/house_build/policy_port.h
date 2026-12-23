@@ -20,6 +20,12 @@ namespace house_build {
 struct PolicyLink { const char* table; const char* hook; std::uint16_t port; };
 inline constexpr PolicyLink page_policy{"Graph policy port", "graph_policy", 18830}, head_policy{"Native head graph link", "graph_policy_head", 18816},
                             solver_policy{"Graph solver link", "graph_policy_solver", 18831};
+// Any graph can have these ports. Two on one machine need ports of their own: the page's is `first`, the solver's the
+// next, the head's the one after.
+inline PolicyLink from_port(PolicyLink link, int first) {
+    if (first) link.port = std::uint16_t(first + (link.table == solver_policy.table ? 1 : link.table == head_policy.table ? 2 : 0));
+    return link;
+}
 
 inline nodus::net::TcpByteStreamConfig policy_stream_config(const PolicyLink& link, bool dial = false) {
     nodus::net::TcpByteStreamConfig config;

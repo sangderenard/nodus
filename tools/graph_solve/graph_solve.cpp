@@ -3,7 +3,7 @@
 // down what comes off the record port. It reaches the house only through that link.
 //   nodus_graph_solve --nodus-root=<checkout> --module-library-root=<library> --out=<folder>
 //                     [--minutes=20] [--window=2] [--settle=0.4] [--seed=1] [--start=<best.txt>]... [--keep] [--players]
-//                     [--from=<table>] [--to=<table>]
+//                     [--from=<table>] [--to=<table>] [--policy-port=<the graph's solver port, 18831>]
 // --start may be given many times: each file is a state the search starts from. With --players, standard input carries what
 // players' inputs waited for their cameras, one number of milliseconds a line (graph_solve_players.py), and a state is
 // scored by that; --from and --to end the names of the tables an input comes in at and its camera goes out at.
@@ -32,6 +32,7 @@ std::string value(const std::string& line, const char* key) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    int policy_port = 0;
     std::string root, library, out, from_table = "network/playback_events", to_table = "network/data_map_state";
     std::vector<std::string> starts;
     double minutes = 20, window = 2, settle = .4;
@@ -51,6 +52,7 @@ int main(int argc, char** argv) {
         else if (name == "--players") players = true;
         else if (name == "--from") from_table = v;
         else if (name == "--to") to_table = v;
+        else if (name == "--policy-port") policy_port = std::atoi(v.c_str());
         else good = false;
     }
     if (!good || root.empty() || library.empty() || out.empty()) { std::fprintf(stderr, "see the top of graph_solve.cpp\n"); return 2; }
@@ -79,8 +81,10 @@ int main(int argc, char** argv) {
         if (!house::open_settings(w, house::magic("GSLV"), 2) ||
             !w(minutes * 60)(window)(settle)(seed)(std::uint8_t(keep))(from)(from_table)(to_table)(std::uint8_t(players)).ok)
             throw std::runtime_error("cannot write the settings");
+        auto to = house_build::solver_policy;
+        if (policy_port) to.port = std::uint16_t(policy_port);
         const auto [solver, row] = house_build::lay_row(g, "Graph solver", build("graph_solver").c_str(), settings.bytes);
-        const auto [link, stream] = house_build::lay_policy_stream(g, house_build::solver_policy, build("tcp_byte_stream").c_str(), true);
+        const auto [link, stream] = house_build::lay_policy_stream(g, to, build("tcp_byte_stream").c_str(), true);
         const auto contact = [](int r, int pin) { return GP_CANVAS_ROW_PORT_CONTACT_BASE + r * GP_CANVAS_ROW_PORT_STRIDE + pin; };
         const auto cable = [&](GP_CanvasEdgeDesc desc, int slots) {
             const NodusHeadlessFifoConfig tensors{8, slots, 0, nodus_headless_abstract_tensor_type_id(), 2, 0, 0};

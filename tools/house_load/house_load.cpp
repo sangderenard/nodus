@@ -485,7 +485,7 @@ int main(int argc, char** argv) {
     bool retain_source_seen=false;
     std::vector<std::string> plugin_sources;
     std::string nodus_root,module_library_root;
-    bool policy_port=false,graph_view=false;
+    bool policy_port=false,graph_view=false;int policy_first=0;
     double run_seconds = 0.0;
     for (int k = 2; k < argc; ++k) {
         const std::string a = argv[k];
@@ -505,6 +505,10 @@ int main(int argc, char** argv) {
         }
         else if(a.rfind("--plugin-source=",0)==0)plugin_sources.push_back(a.substr(16));
         else if(a=="--policy-port")policy_port=true;
+        else if(a.rfind("--policy-port=",0)==0) {
+            policy_port=true;policy_first=std::atoi(a.c_str()+14);
+            if(policy_first<1024||policy_first>65533)argc=0;
+        }
         else if(a=="--graph-view")graph_view=true;
         else if(a.rfind("--nodus-root=",0)==0)nodus_root=a.substr(13);
         else if(a.rfind("--module-library-root=",0)==0)module_library_root=a.substr(22);
@@ -513,7 +517,8 @@ int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "usage: nodus_house_load <house.canvas> [--save=<house.canvas>] [--run=<seconds>]\n"
                              "       --plugin-source=<row.cpp> --nodus-root=<checkout> --module-library-root=<library> --save=<new.canvas>\n"
-                             "       --policy-port (with the two roots and --save): add the graph policy ports a house's root canvas lacks\n"
+                             "       --policy-port[=first] (with the two roots and --save): add the graph policy ports the root canvas lacks,\n"
+                             "                     for the graph page, the solver and the head; =first on three ports from there\n"
                              "       --graph-view (likewise, for a device peer canvas): put the graph view between it and its shell\n"
                              "       --retain-from=<previous.canvas> --retain=<table-identity>:<field> [--retain=...] --save=<copy.canvas>\n");
         return 2;
@@ -559,7 +564,8 @@ int main(int argc, char** argv) {
             return nodus_headless_find_place(graph,(std::string("@")+name).c_str(),&held)<0;
         };
         try {
-            if(saved&&policy_port)for(const auto& link:{house_build::page_policy,house_build::head_policy,house_build::solver_policy})if(lacks(link.table)) {
+            if(saved&&policy_port)for(const auto& usual:{house_build::page_policy,house_build::head_policy,house_build::solver_policy})if(lacks(usual.table)) {
+                const auto link=house_build::from_port(usual,policy_first);
                 const auto [table,row]=house_build::lay_policy_stream(graph,link,stream.c_str(),false);
                 house_build::connect_policy_port(graph,table,row,link);
             }
