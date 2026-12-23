@@ -15,18 +15,21 @@ import socket
 import struct
 import threading
 import time
+from urllib.parse import parse_qs
 
 POLICY_PORT = 18830
 METER_EDGES = 13
 WINDOW = "live page"
-LEASE_TICKS = 900      # about 15 s at the house's rate
+LEASE_TICKS = 900      # about 15 s at the house's rate, and as much again as the readings are apart
+EVERY = (1, 300)       # seconds between readings a viewer may ask for
+USUAL = 2
 RENEW_SECONDS = 5.0
 BEGIN, END = b"const PAGES=[];\n// pages begin\n", b"// pages end\n"
 
 
 SET_GRAPH_POLICY = 12
 LEAVE = -2
-CURRENT, APPLY, CONFIRM, REVERT = range(4)
+CURRENT, APPLY, CONFIRM, REVERT, BUILT = range(5)
 TRIAL_TICKS = 900      # about 15 s: an edit nobody keeps is undone by the house
 FIELDS = {"keep": (0, 1 << 20), "on_change": (0, 1), "empty": (0, 5), "plugged": (0, 1)}
 TABLE_FIELDS = {"mode": (-1, 3), "skip": (0, 1_000_000), "paused": (0, 1), "clock": (0, 10_000_000)}   # graph_policy.h Table
@@ -79,10 +82,10 @@ class PolicyPort:
             received += part
         return received
 
-    def ask(self, op, text=b"", data=b"", a=0):
+    def ask(self, op, text=b"", data=b"", a=0, b=0):
         """(status, value, what follows the result)."""
         tag = secrets.randbits(62)
-        request = struct.pack("<IIIIQiiiiII", 0x314B484E, 1, op, len(text), tag, -1, -1, a, 0, len(data), 0) + text + data
+        request = struct.pack("<IIIIQiiiiII", 0x314B484E, 1, op, len(text), tag, -1, -1, a, b, len(data), 0) + text + data
         self.connection.sendall(struct.pack("<Q", len(request)) + request)
         while True:
             reply = self.read(struct.unpack("<Q", self.read(8))[0])
@@ -90,24 +93,26 @@ class PolicyPort:
                 return (*struct.unpack_from("<ii", reply, 16), reply[24:])
 
     def policy(self, command, topology=0, paths=(), trial=0, tables=()):
-        """A graph_policy.h request: (status, topology). `current` also refreshes `tables`, {(canvas, module): settings}."""
+        """A graph_policy.h request: (status, topology). `current` and `built` also refresh `tables`, {(canvas, module):
+        settings}, and `paths`, {(canvas, index): settings}."""
         record = struct.pack("<IIIIQII", 0x3150474E, 1, command, trial, topology, len(tables), len(paths))
         record += b"".join(struct.pack("<6i", *each) for each in (*tables, *paths))
         _, _, rest = self.ask(SET_GRAPH_POLICY, data=record)
         if len(rest) < 64:
             raise ConnectionError("the house gave no receipt")
         receipt = struct.unpack_from("<IIiiQ", rest)
-        if command == CURRENT and len(rest) >= 96:
-            count = struct.unpack_from("<I", rest, 88)[0]
-            settings = (struct.unpack_from("<6i", rest, 96 + 24 * i) for i in range(count))
-            self.tables = {(c, m): dict(zip(TABLE_FIELDS, values)) for c, m, *values in settings}
+        if command in (CURRENT, BUILT) and len(rest) >= 96:
+            tables, paths = struct.unpack_from("<II", rest, 88)
+            settings = [struct.unpack_from("<6i", rest, 96 + 24 * i) for i in range(tables + paths)]
+            self.tables = {(c, m): dict(zip(TABLE_FIELDS, values)) for c, m, *values in settings[:tables]}
+            self.paths = {(c, i): dict(zip(FIELDS, values)) for c, i, *values in settings[tables:]}
         return receipt[2], receipt[4]
 
 
-def renew_meter(ticks=LEASE_TICKS):
-    """Ask the house to listen to every edge for `ticks` more ticks; returns the paths it listens to."""
+def renew_meter(every=USUAL):
+    """Ask the house to go on listening to every edge, with a reading each `every` seconds; returns the paths it listens to."""
     with PolicyPort() as port:
-        status, value, _ = port.ask(METER_EDGES, WINDOW.encode(), a=ticks)
+        status, value, _ = port.ask(METER_EDGES, WINDOW.encode(), a=LEASE_TICKS + 60 * every, b=1000 * every)
     if status != 1:
         raise ConnectionError("the house refused the edge meter")
     return value
@@ -143,13 +148,87 @@ def path_at(entry, canvas, index, ends):
         if type(canvas) is not int or type(index) is not int or index < 0 or canvas < -1:
             return False
         if canvas == -1:
-            a, m, b, n = entry["wires"][index][:4]
+            wire = next(w for w in entry["wires"] if w[7] == index)   # the house's own number, not the place in the list
+            a, m, b, n = wire[:4]
         else:
             a = b = canvas
             m, n = entry["canvases"][canvas]["edges"][index][:2]
         return ends == (entry["canvases"][a]["tables"][m]["name"], entry["canvases"][b]["tables"][n]["name"])
-    except (IndexError, KeyError, TypeError):
+    except (IndexError, KeyError, TypeError, StopIteration):
         return False
+
+
+def differing(now, built):
+    """The records that take `now` to `built`, each with only the settings that differ."""
+    return [(*at, *(LEAVE if value == now[at][name] else value for name, value in settings.items()))
+            for at, settings in built.items() if at in now and settings != now[at]]
+
+
+def group_of(entry, group):
+    """A table, with every table inside the canvases it holds when `inside`, and the paths into them, out of them or
+    both: ([(canvas, module)], {(canvas, index): slots}), or None when the table is not the one the viewer saw."""
+    if not isinstance(group, dict) or group.get("ends") not in ("in", "out", "both") or \
+            not table_at(entry, group.get("canvas"), group.get("module"), group.get("name")):
+        return None
+    tables, waiting = [], [(group["canvas"], group["module"])]
+    while waiting:
+        c, m = waiting.pop()
+        tables.append((c, m))
+        if group.get("inside") is True:
+            waiting += [(kid, k) for kid in entry["canvases"][c]["tables"][m].get("kids", ()) for k in range(len(entry["canvases"][kid]["tables"]))]
+    within = set(tables)
+    paths = [((c["id"], i), (c["id"], e[0]), (c["id"], e[1]), e[4]) for c in entry["canvases"] for i, e in enumerate(c["edges"])]
+    paths += [((-1, w[7]), tuple(w[:2]), tuple(w[2:4]), w[6]) for w in entry["wires"]]
+    return tables, {at: reading[10] for at, a, b, reading in paths
+                    if (b in within and group["ends"] != "out") or (a in within and group["ends"] != "in")}
+
+
+def edit_group(entry, body, port):
+    """One change to a table or to all inside it, and one to their paths; a path with no queue has none to change."""
+    group = group_of(entry, body.get("group"))
+    if group is None:
+        return refused(-1)
+    set_, ways = body.get("set") or {}, body.get("ways") or {}
+    runs, contract = settings_of(set_, TABLE_FIELDS) if set_ else None, settings_of(ways, FIELDS) if ways else None
+    if (set_ and runs is None) or (ways and (contract is None or "plugged" in ways)) or not (set_ or ways):
+        return 400, {"error": "Name settings in range"}
+    tables = [(*at, *runs) for at in group[0]] if runs else []
+    paths = [(*at, min(contract[0], slots), *contract[1:]) for at, slots in group[1].items() if slots] if contract else []
+    if not tables and not paths:
+        return 400, {"error": "It has no such paths"}
+    with port() as house:
+        status, _ = house.policy(APPLY, house.topology, paths, TRIAL_TICKS, tables)
+    return (200, {"state": "trial", "group": True, "tables": len(tables), "paths": len(paths)}) if status == 1 else refused(status)
+
+
+def load_defaults(entry, body, port):
+    """The settings the house was built with, for the path and tables named, or for the whole graph when none is."""
+    tables = body.get("tables", [])
+    if not isinstance(tables, list) or len(tables) > 2 or not all(isinstance(each, dict) for each in tables):
+        return 400, {"error": "Name at most two tables"}
+    if not all(table_at(entry, each.get("canvas"), each.get("module"), each.get("name")) for each in tables) or \
+            "index" in body and not path_at(entry, body.get("canvas"), body["index"], (body.get("from"), body.get("to"))):
+        return refused(-1)
+    group = group_of(entry, body["group"]) if "group" in body else None
+    if "group" in body and group is None:
+        return refused(-1)
+    with port() as house:
+        now = house.tables, house.paths
+        status, _ = house.policy(BUILT, house.topology)
+        if status != 1:
+            return refused(status)
+        table_changes, path_changes = differing(now[0], house.tables), differing(now[1], house.paths)
+        if group:
+            table_changes = [each for each in table_changes if each[:2] in set(group[0])]
+            path_changes = [each for each in path_changes if each[:2] in group[1]]
+        elif tables or "index" in body:
+            named = {(each["canvas"], each["module"]) for each in tables}
+            table_changes = [each for each in table_changes if each[:2] in named]
+            path_changes = [each for each in path_changes if each[:2] == (body.get("canvas"), body.get("index"))]
+        if not table_changes and not path_changes:
+            return 200, {"state": "same"}
+        status, _ = house.policy(APPLY, house.topology, path_changes, TRIAL_TICKS, table_changes)
+    return (200, {"state": "trial", "tables": len(table_changes), "paths": len(path_changes)}) if status == 1 else refused(status)
 
 
 def edit_contract(entry, body, port=PolicyPort):
@@ -157,6 +236,9 @@ def edit_contract(entry, body, port=PolicyPort):
     the viewer saw, so each is named twice, by index and by name, and an index which now means another is refused.
 
     {"do": "keep" | "undo"}
+    {"do": "group", "group": {"canvas", "module", "name", "inside": bool, "ends": "in" | "out" | "both"},
+     "set": {TABLE_FIELDS}, "ways": {FIELDS}}: one change for a table, or it and all inside it, and for their paths
+    {"do": "defaults", and a "group", or the path and tables to put back as below without "set"; none: the whole graph}
     {"do": "read", "canvas", "module", "name"}: the table's present settings
     {"canvas", "index", "from", "to", "set": {FIELDS}, "tables": [{"canvas", "module", "name", "set": {TABLE_FIELDS}}]}"""
     do = body.get("do")
@@ -164,6 +246,10 @@ def edit_contract(entry, body, port=PolicyPort):
         with port() as house:
             status, _ = house.policy(CONFIRM if do == "keep" else REVERT, house.topology)
         return (200, {"state": do}) if status == 1 else refused(status)
+    if do == "group":
+        return edit_group(entry, body, port)
+    if do == "defaults":
+        return load_defaults(entry, body, port)
     if do == "read":
         if not table_at(entry, body.get("canvas"), body.get("module"), body.get("name")):
             return refused(-1)
@@ -206,24 +292,29 @@ class GraphInspector:
         self.failure = None
         self.renewing = False
         self.seen = self.body = self.shell = None
+        self.wanted, self.every = {}, None   # each spacing asked for and when last; the one the house was told
 
-    def _renew(self):
+    def _renew(self, every):
         failure = None
         try:
-            self.renew()
+            self.renew(every)
         except (OSError, struct.error) as error:
             failure = str(error)
         with self.lock:
             self.failure, self.renewing = failure, False
 
-    def watched(self):
-        """Somebody is looking: at most one lease request every RENEW_SECONDS, whoever and however many they are."""
+    def watched(self, every=USUAL):
+        """Somebody is looking, for a reading each `every` seconds: the house is told the shortest anyone wants, at most
+        once every RENEW_SECONDS while that stays the same, however many they are."""
         with self.lock:
             now = self.clock()
-            if self.renewing or self.renewed is not None and now - self.renewed < RENEW_SECONDS:
+            self.wanted[every] = now
+            self.wanted = {e: at for e, at in self.wanted.items() if now - at < 10}
+            shortest = min(self.wanted)
+            if self.renewing or shortest == self.every and now - self.renewed < RENEW_SECONDS:
                 return
-            self.renewed, self.renewing = now, True
-        threading.Thread(target=self._renew, daemon=True).start()
+            self.renewed, self.renewing, self.every = now, True, shortest
+        threading.Thread(target=self._renew, args=(shortest,), daemon=True).start()
 
     def _read(self):
         """The report as last completed; read again only when it was replaced."""
@@ -246,12 +337,12 @@ class GraphInspector:
             self._read()
             return self.shell
 
-    def latest(self):
+    def latest(self, every=USUAL):
         """(the entry as gzip JSON, its version), or (None, why there is none yet)."""
-        self.watched()
+        self.watched(every)
         with self.lock:
             self._read()
-            fresh = time.time() - self.seen / 1e9 < 30
+            fresh = time.time() - self.seen / 1e9 < 30 + 2 * self.every
             if self.body is None or not fresh:
                 return None, self.failure or "starting"
             return self.body, str(self.seen)
@@ -293,12 +384,22 @@ def change(handler, inspector):
 
 
 def serve(handler, inspector):
-    """GET /graph and /api/graph on the gateway's request handler."""
+    """GET /graph and /api/graph on the gateway's request handler. /api/graph?every=<seconds>&have=<version> says how far
+    apart the viewer wants its readings, and gives 204 while the one it has is the latest."""
+    path, _, query = handler.path.partition("?")
+    asked = parse_qs(query)
     try:
-        if handler.path == "/graph":
+        if path == "/graph":
             body, kind, headers = inspector.page(), "text/html; charset=utf-8", {}
         else:
-            body, version = inspector.latest()
+            every = int(asked.get("every", [str(USUAL)])[0])
+            if not EVERY[0] <= every <= EVERY[1]:
+                return handler.json(400, {"error": "Ask for readings 1 to 300 seconds apart"})
+            body, version = inspector.latest(every)
+            if body is not None and asked.get("have") == [version]:
+                handler.send_response(204)
+                handler.send_header("Cache-Control", "no-store")
+                return handler.end_headers()
             if body is None:
                 return handler.json(202, {"state": version})
             kind, headers = "application/json", {"Content-Encoding": "gzip", "X-Graph-Version": version,

@@ -165,8 +165,14 @@ struct NodusHeadlessGraph {
         const void* fifo;             // the store a path setting lands in, so two names of one FIFO are one setting
         int32_t slot, value, before;
         uint32_t record;
+        int32_t from_module = -1, from_contact = -1, to_module = -1, to_contact = -1;   // a path setting's ends
     };
     std::vector<PolicySetting> policy_undo;
+    // At the top of a tree: what each setting a policy has changed was when the graph was built, by the setting's kind
+    // and its place, which hold across a save and an edit of the graph. A setting that is back is not here.
+    using BuiltPlace = std::tuple<int32_t, std::string, int32_t, std::string, int32_t>;
+    std::map<BuiltPlace, int32_t> policy_built;
+    std::chrono::steady_clock::time_point policy_until{};   // and the time it ends, should the ticks themselves slow down
     uint64_t policy_deadline = 0, policy_generation = 0, policy_expired = 0;
     bool policy_trial = false;
     // At the top of a tree: the edge meter's lease (canvas_hook.h MeterEdges). 0: off.
@@ -1117,6 +1123,15 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
                 c.desc.a_module += base;
                 c.desc.b_module += base;
                 trailer_edge_contracts.push_back(std::move(c));
+            } else if (tag == "BUILT_SETTING") {
+                int32_t kind = -1, from_contact = -1, to_contact = -1, value = 0;
+                std::string from, to;
+                if (!(ss >> kind >> std::quoted(from) >> from_contact >> std::quoted(to) >> to_contact >> value) || kind < 0 ||
+                    kind > NodusHeadlessGraph::PolicySetting::plugged) {
+                    std::fprintf(stderr, "nodus_headless_load_file: malformed record: %s\n", line.c_str());
+                    return 0;
+                }
+                if (!base) g->policy_built[{kind, from, from_contact, to, to_contact}] = value;
             } else if (tag == "TREE_WIRE") {
                 TreeWire w{};
                 if (!(ss >> std::quoted(w.from) >> w.from_contact >> std::quoted(w.to) >> w.to_contact) ||
@@ -1346,8 +1361,11 @@ extern "C" int32_t nodus_headless_union_file(NodusHeadlessGraph* g, const char* 
     return headless_load_impl(g, path, true);
 }
 
+namespace { bool end_policy_trial(NodusHeadlessGraph* g); }
+
 extern "C" int32_t nodus_headless_save_file(NodusHeadlessGraph* g, const char* path) {
     if (!g || !g->ctx || !path) return 0;
+    if (g->policy_trial && !end_policy_trial(g)) return 0;   // a change nobody kept is not saved
     // Collect trailer state first so a refusal leaves no file behind.
     struct OutPort { const std::string* name; const PortBinding* pb; int32_t is_output; };
     std::vector<OutPort> ports;
@@ -1481,6 +1499,9 @@ extern "C" int32_t nodus_headless_save_file(NodusHeadlessGraph* g, const char* p
             trailer << "TREE_WIRE " << std::quoted(std::string(from_place)) << " " << fc << " "
                     << std::quoted(std::string(to_place)) << " " << tc << " " << text << "\n";
         }
+        for (const auto& [at, value] : g->policy_built)
+            trailer << "BUILT_SETTING " << std::get<0>(at) << " " << std::quoted(std::get<1>(at)) << " " << std::get<2>(at) << " "
+                    << std::quoted(std::get<3>(at)) << " " << std::get<4>(at) << " " << value << "\n";
     }
     for (const auto& p : ports) {
         if (p.name->find_first_of("\r\n") != std::string::npos) {
@@ -3605,6 +3626,18 @@ template<class Work> double nanoseconds_each(const Work& work) {
     return best;
 }
 
+// What the looking costs, put with the readings it took.
+void observe_costs(NodusHeadlessGraph* g, TimingObservation& observed, std::chrono::steady_clock::time_point began) {
+    static const double clock_ns = nanoseconds_each([] { (void)std::chrono::high_resolution_clock::now(); });
+    observed.snapshot.clock_ns = clock_ns;
+    if (observed.meter) {
+        observed.snapshot.tensor_ns = g->meter_tensor_ns;
+        if (g->tree_wires) observed.snapshot.wires_meter_ns = gp_table_meter_own_ns(g->tree_wires);
+    }
+    observed.snapshot.observe_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - began).count());
+}
+
 void report_graph_checkpoint(NodusHeadlessGraph* g, std::chrono::steady_clock::time_point now,
                              bool force = false) noexcept {
     auto* report = g->graph_report.get();
@@ -3620,14 +3653,7 @@ void report_graph_checkpoint(NodusHeadlessGraph* g, std::chrono::steady_clock::t
             now.time_since_epoch()).count());
         observed.canvas(g);
         observed.wires(g);
-        static const double clock_ns = nanoseconds_each([] { (void)std::chrono::high_resolution_clock::now(); });
-        observed.snapshot.clock_ns = clock_ns;
-        if (observed.meter) {
-            observed.snapshot.tensor_ns = g->meter_tensor_ns;
-            if (g->tree_wires) observed.snapshot.wires_meter_ns = gp_table_meter_own_ns(g->tree_wires);
-        }
-        observed.snapshot.observe_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now() - began).count());
+        observe_costs(g, observed, began);
         if (!observed.snapshot.canvases.empty())
             report->offer(std::move(observed.snapshot), now, g->tick_id);
     } catch (...) {
@@ -3738,8 +3764,8 @@ int32_t meter_tree(NodusHeadlessGraph* top, bool on) {
 }
 
 // a tick count of 0 stops. A new name starts the readings and the page's window again from zero.
-int32_t request_edge_meter(NodusHeadlessGraph* top, int32_t ticks, const std::string& name) {
-    if (top->parent || ticks < 0 || name.size() > 200) return -1;
+int32_t request_edge_meter(NodusHeadlessGraph* top, int32_t ticks, const std::string& name, int32_t every_ms = -1) {
+    if (top->parent || ticks < 0 || name.size() > 200 || (every_ms != -1 && (every_ms < 500 || every_ms > 600000))) return -1;
     if (top->meter_until && (!ticks || name != top->meter_name)) {
         report_graph_checkpoint(top, std::chrono::steady_clock::now(), true);   // the window's last readings
         if (meter_tree(top, false) < 0) return -1;
@@ -3761,6 +3787,7 @@ int32_t request_edge_meter(NodusHeadlessGraph* top, int32_t ticks, const std::st
         if (top->graph_report) top->graph_report->begin_window(name.empty() ? "edges" : name);
         report_graph_checkpoint(top, std::chrono::steady_clock::now(), true);   // where the window's times start
     }
+    if (every_ms > 0 && top->graph_report) top->graph_report->window_every(std::chrono::milliseconds(every_ms));
     return paths;
 }
 
@@ -3799,7 +3826,8 @@ bool set_policy(NodusHeadlessGraph* top, const PolicySetting& s, int32_t value) 
 struct PolicyPath {
     NodusCableContract now{};
     NodusHeadlessGraph *from = nullptr, *to = nullptr;
-    int32_t to_module = -1, to_contact = -1, slot = -1, wire = -1;
+    int32_t from_module = -1, from_contact = -1, to_module = -1, to_contact = -1, slot = -1, wire = -1;
+    int32_t end_module = -1, end_contact = -1;   // the path's own last port; a joined one's reader may be this edge's end
     GP_TableContext* fifo = nullptr;
     bool joined = false;
 };
@@ -3809,6 +3837,7 @@ bool policy_path(NodusHeadlessGraph* top, const PolicyTopology& t, int32_t canva
         if (canvas != -1 || !nodus_headless_get_wire_contract(top, index, &out.now)) return false;
         const auto& ends = top->tree_wire_ends[size_t(index)];
         out.from = ends.from; out.to = ends.to; out.to_module = ends.to_module; out.to_contact = ends.to_contact;
+        out.from_module = ends.from_module; out.from_contact = ends.from_contact; out.end_module = ends.to_module; out.end_contact = ends.to_contact;
         out.fifo = wire_fifo(top, ends, &out.slot);
         out.wire = index; out.joined = ends.joined;
         return true;
@@ -3818,7 +3847,8 @@ bool policy_path(NodusHeadlessGraph* top, const PolicyTopology& t, int32_t canva
     if (size_t(index) >= g->edges.size() || !nodus_headless_get_edge_contract(g, index, &out.now)) return false;
     const auto& edge = g->edges[size_t(index)];
     out.from = out.to = g;
-    out.to_module = edge.desc.b_module; out.to_contact = edge.desc.b_contact_idx;
+    out.to_module = out.end_module = edge.desc.b_module; out.to_contact = out.end_contact = edge.desc.b_contact_idx;
+    out.from_module = edge.desc.a_module; out.from_contact = edge.desc.a_contact_idx;
     out.fifo = g->table; out.slot = edge.table_edge_idx;
     // A joined canvas endpoint and its tree wire share one FIFO: both names give the same store.
     // The reading port stays the one this edge ends at.
@@ -3826,19 +3856,76 @@ bool policy_path(NodusHeadlessGraph* top, const PolicyTopology& t, int32_t canva
         const auto& ends = top->tree_wire_ends[size_t(at->second)];
         out.fifo = wire_fifo(top, ends, &out.slot);
         out.from = ends.from; out.to = ends.to; out.wire = at->second; out.joined = true;
+        out.from_module = ends.from_module; out.from_contact = ends.from_contact; out.end_module = ends.to_module; out.end_contact = ends.to_contact;
     }
     return true;
+}
+
+std::string place_text(NodusHeadlessGraph* g, int32_t module) {
+    char place[1024] = {};
+    return g && nodus_headless_place_of(g, module, place, sizeof(place)) >= 0 ? place : "";
+}
+// A setting went from one value to another: what it was built with stays known until it is back.
+void remember_built(NodusHeadlessGraph* top, const PolicySetting& s, int32_t was, int32_t now) {
+    if (was == now) return;
+    NodusHeadlessGraph::BuiltPlace at{s.kind, "", 0, "", 0};
+    if (s.kind == PolicySetting::empty) at = {s.kind, "", 0, place_text(s.canvas, s.a), s.b};
+    else if (s.from_module >= 0) at = {s.kind, place_text(s.from, s.from_module), s.from_contact, place_text(s.to, s.to_module), s.to_contact};
+    else at = {s.kind, place_text(s.canvas, s.a), 0, "", 0};
+    const auto [found, fresh] = top->policy_built.emplace(std::move(at), was);
+    if (!fresh && found->second == now) top->policy_built.erase(found);
+}
+
+// The settings as the graph was built, over the present ones in `p`.
+void built_policy(NodusHeadlessGraph* top, const PolicyTopology& topology, nodus::graph_policy::Policy& p) {
+    if (top->policy_built.empty()) return;
+    using At = std::tuple<const NodusHeadlessGraph*, int32_t, int32_t>;
+    std::map<std::pair<const NodusHeadlessGraph*, int32_t>, size_t> tables;
+    std::multimap<std::pair<At, At>, size_t> paths;
+    std::multimap<At, size_t> readers;
+    for (size_t i = 0; i < p.tables.size(); ++i) tables.emplace(std::make_pair(topology.canvases[size_t(p.tables[i].canvas)], p.tables[i].module), i);
+    for (size_t i = 0; i < p.paths.size(); ++i) {
+        PolicyPath at;
+        if (!policy_path(top, topology, p.paths[i].canvas, p.paths[i].index, at)) continue;
+        paths.emplace(std::make_pair(At{at.from, at.from_module, at.from_contact}, At{at.to, at.end_module, at.end_contact}), i);
+        readers.emplace(At{p.paths[i].canvas >= 0 ? topology.canvases[size_t(p.paths[i].canvas)] : at.to, at.to_module, at.to_contact}, i);
+    }
+    for (const auto& [place, value] : top->policy_built) {
+        const auto& [kind, from_place, from_contact, to_place, to_contact] = place;
+        NodusHeadlessGraph *from = nullptr, *to = nullptr;
+        const int32_t fm = from_place.empty() ? -1 : nodus_headless_find_place(top, from_place.c_str(), &from);
+        const int32_t tm = to_place.empty() ? -1 : nodus_headless_find_place(top, to_place.c_str(), &to);
+        if (kind == PolicySetting::empty) {
+            const auto [first, last] = readers.equal_range(At{to, tm, to_contact});
+            for (auto i = first; i != last; ++i) p.paths[i->second].empty = value;
+        } else if (to_place.empty()) {
+            const auto found = tables.find({from, fm});
+            if (found == tables.end()) continue;
+            auto& t = p.tables[found->second];
+            (kind == PolicySetting::mode ? t.mode : kind == PolicySetting::skip ? t.skip : kind == PolicySetting::clock ? t.clock : t.paused) = value;
+        } else {
+            const auto [first, last] = paths.equal_range(std::make_pair(At{from, fm, from_contact}, At{to, tm, to_contact}));
+            for (auto i = first; i != last; ++i) {
+                auto& e = p.paths[i->second];
+                (kind == PolicySetting::keep ? e.keep : kind == PolicySetting::on_change ? e.on_change : e.plugged) = value;
+            }
+        }
+    }
 }
 
 // Every setting of `settings` that differs, in order; on a failure the ones already set are put back.
 bool change_policy(NodusHeadlessGraph* top, const std::vector<PolicySetting>& settings, bool undo) {
     for (size_t i = 0; i < settings.size(); ++i) {
         const auto& s = undo ? settings[settings.size() - 1 - i] : settings[i];
-        if (set_policy(top, s, undo ? s.before : s.value)) continue;
+        if (set_policy(top, s, undo ? s.before : s.value)) {
+            if (undo) remember_built(top, s, s.value, s.before);
+            continue;
+        }
         if (undo) continue;   // put back all that can be
         while (i-- > 0) set_policy(top, settings[i], settings[i].before);
         return false;
     }
+    if (!undo) for (const auto& s : settings) remember_built(top, s, s.before, s.value);
     return true;
 }
 
@@ -3886,10 +3973,10 @@ nodus::graph_policy::Receipt run_graph_policy(NodusHeadlessGraph* top, const uin
     if (!held.ok) return finish(Status::failed);
     receipt.topology = topology.fingerprint;
     const auto command = Command(policy.head.command);
-    if (policy.head.topology != topology.fingerprint && (command != Command::current || policy.head.topology))
+    if (policy.head.topology != topology.fingerprint && ((command != Command::current && command != Command::built) || policy.head.topology))
         return finish(Status::stale);
 
-    if (command == Command::current) {
+    if (command == Command::current || command == Command::built) {
         if (!current) return finish(Status::malformed);
         *current = {};
         current->head.topology = topology.fingerprint;
@@ -3918,6 +4005,7 @@ nodus::graph_policy::Receipt run_graph_policy(NodusHeadlessGraph* top, const uin
         for (size_t c = 0; c < topology.canvases.size(); ++c)
             for (size_t e = 0; e < topology.canvases[c]->edges.size(); ++e) path(int32_t(c), int32_t(e));
         for (size_t w = 0; w < top->tree_wire_ends.size(); ++w) path(-1, int32_t(w));
+        if (command == Command::built) built_policy(top, topology, *current);
         return finish(Status::done);
     }
     if (command == Command::confirm || command == Command::revert) {
@@ -3935,8 +4023,13 @@ nodus::graph_policy::Receipt run_graph_policy(NodusHeadlessGraph* top, const uin
     settings.reserve(policy.tables.size() + policy.paths.size());
     const auto want = [&](PolicySetting::Kind kind, NodusHeadlessGraph* canvas, NodusHeadlessGraph* from,
                           NodusHeadlessGraph* to, int32_t a, int32_t b, const void* fifo, int32_t slot, int32_t value,
-                          int32_t before, size_t record) {
-        if (value != kLeave) settings.push_back({kind, canvas, from, to, a, b, fifo, slot, value, before, uint32_t(record)});
+                          int32_t before, size_t record, const PolicyPath* path = nullptr) {
+        if (value == kLeave) return;
+        settings.push_back({kind, canvas, from, to, a, b, fifo, slot, value, before, uint32_t(record)});
+        if (!path) return;
+        auto& s = settings.back();
+        s.from_module = path->from_module; s.from_contact = path->from_contact;
+        s.to_module = path->end_module; s.to_contact = path->end_contact;
     };
     for (size_t i = 0; i < policy.tables.size(); ++i) {
         const auto& t = policy.tables[i];
@@ -3967,11 +4060,11 @@ nodus::graph_policy::Receipt run_graph_policy(NodusHeadlessGraph* top, const uin
         auto* owner = at.wire >= 0 && !at.joined ? nullptr : at.from;
         const int32_t index = at.wire >= 0 ? at.wire : p.index;
         auto* reader = p.canvas >= 0 ? topology.canvases[size_t(p.canvas)] : at.to;
-        want(PolicySetting::keep, owner, at.from, at.to, index, 0, at.fifo, at.slot, p.keep, at.now.fifo.top_k, record);
-        want(PolicySetting::on_change, owner, at.from, at.to, index, 0, at.fifo, at.slot, p.on_change, at.now.on_change, record);
+        want(PolicySetting::keep, owner, at.from, at.to, index, 0, at.fifo, at.slot, p.keep, at.now.fifo.top_k, record, &at);
+        want(PolicySetting::on_change, owner, at.from, at.to, index, 0, at.fifo, at.slot, p.on_change, at.now.on_change, record, &at);
         want(PolicySetting::empty, reader, reader, reader, at.to_module, at.to_contact, nullptr, 0, p.empty, at.now.empty, record);
         if (p.canvas < 0 && !at.joined)
-            want(PolicySetting::plugged, nullptr, at.from, at.to, index, 0, at.fifo, at.slot, p.plugged, at.now.plugged, record);
+            want(PolicySetting::plugged, nullptr, at.from, at.to, index, 0, at.fifo, at.slot, p.plugged, at.now.plugged, record, &at);
     }
     // Two records asking one setting for different values: refused. The order is the one they are set in.
     const auto key = [](const PolicySetting& s) {
@@ -4002,6 +4095,8 @@ nodus::graph_policy::Receipt run_graph_policy(NodusHeadlessGraph* top, const uin
     if (policy.head.trial_ticks) {
         top->policy_undo = std::move(settings);
         top->policy_deadline = top->tick_id + policy.head.trial_ticks;
+        top->policy_until = std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(std::max<int64_t>(1000, int64_t(policy.head.trial_ticks) * 1000 / 60));
         top->policy_trial = true;
     }
     return finish(Status::done);
@@ -4009,10 +4104,16 @@ nodus::graph_policy::Receipt run_graph_policy(NodusHeadlessGraph* top, const uin
 
 // The boundary after a tick: a trial nobody confirmed ends.
 void expire_policy_trial(NodusHeadlessGraph* g) {
-    if (!g->policy_trial || g->tick_id < g->policy_deadline) return;
+    if (!g->policy_trial || (g->tick_id < g->policy_deadline && std::chrono::steady_clock::now() < g->policy_until)) return;
     PolicySuspension held;
     const PolicyTopology topology(g, held);
     if (held.ok && revert_policy(g, topology, held)) ++g->policy_expired;
+}
+
+bool end_policy_trial(NodusHeadlessGraph* g) {
+    PolicySuspension held;
+    const PolicyTopology topology(g, held);
+    return held.ok && revert_policy(g, topology, held);
 }
 
 int32_t run_hook_request(NodusHeadlessGraph* g, const nodus::canvas_hook::RequestHead& h, const std::string& text,
@@ -4093,7 +4194,7 @@ int32_t run_hook_request(NodusHeadlessGraph* g, const nodus::canvas_hook::Reques
     case Op::SetGraphPolicy:
         return -1;   // answered with a Receipt by answer_hook_request
     case Op::MeterEdges:
-        return h.data_bytes ? -1 : request_edge_meter(g, h.a, text);
+        return h.data_bytes ? -1 : request_edge_meter(g, h.a, text, h.b);
     }
     return -1;
 }
@@ -4110,13 +4211,19 @@ void answer_hook_request(NodusHeadlessGraph* g, const char* name, const std::vec
         result.tag = h.tag;
         if (nodus::canvas_hook::is_timing_request(h)) {
             if (nodus::canvas_hook::valid_timing_request(h)) {
+                const auto began = std::chrono::steady_clock::now();
                 TimingObservation observed;
                 observed.enable = h.a == 1;
+                observed.meter = h.b == 1 && !g->parent && g->meter_until != 0;
                 if (observed.enable) observed.snapshot.header.flags |= nodus::canvas_hook::timing_measurement_enabled;
                 observed.snapshot.header.monotonic_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now().time_since_epoch()).count());
                 observed.canvas(g);
                 observed.wires(g);
+                if (observed.meter) {
+                    observe_costs(g, observed, began);
+                    observed.snapshot.header.flags |= nodus::canvas_hook::timing_readings;
+                }
                 if (observed.snapshot.tables.size() <= size_t(INT32_MAX)) {
                     result.status = 1;
                     result.value = static_cast<int32_t>(observed.snapshot.tables.size());

@@ -122,6 +122,31 @@ void graph_policy(NodusHeadlessGraph* g, int target, int edge) {
     CHECK(is(call(g, p).receipt) == done && is(call(g, make(gp::Command::confirm, topology)).receipt) == done);
     for (int k = 0; k < 8; ++k) nodus_headless_step(g, 1.0 / 60.0);
     CHECK(!same(now()));
+    // What it was built with is known while it differs, across a save too, and a trial open at a save is not in the file.
+    const auto built = [&](NodusHeadlessGraph* of) { return call(of, make(gp::Command::built, 0)).policy; };
+    CHECK(same(built(g)));
+    {
+        const char* file = "hook_settings_test.canvas";
+        const auto kept = now();
+        auto more = make(gp::Command::apply, topology, 1000);
+        more.tables.push_back({0, target, gp::kLeave, 9});
+        CHECK(is(call(g, more).receipt) == done && nodus_headless_save_file(g, file));
+        CHECK(is(call(g, make(gp::Command::confirm, topology)).receipt) == none);
+        auto* again = nodus_headless_create();
+        CHECK(nodus_headless_load_file(again, file));
+        const auto loaded = call(again, make(gp::Command::current, 0));
+        const auto alike = [](const gp::Policy& a, const gp::Policy& b) {
+            const auto d = gp::differing(a, b);
+            return a.tables.size() == b.tables.size() && a.paths.size() == b.paths.size() && d.tables.empty() && d.paths.empty();
+        };
+        CHECK(alike(loaded.policy, kept) && alike(built(again), seen.policy) && !alike(loaded.policy, seen.policy));
+        auto back = gp::differing(loaded.policy, built(again));
+        CHECK(back.tables.size() == 1 && back.paths.size() == 1);
+        back.head = make(gp::Command::apply, loaded.receipt.topology).head;
+        CHECK(is(call(again, back).receipt) == done && alike(call(again, make(gp::Command::current, 0)).policy, seen.policy));
+        nodus_headless_destroy(again);
+        std::remove(file);
+    }
     p = seen.policy;
     p.head = make(gp::Command::apply, topology).head;
     CHECK(is(call(g, p).receipt) == done && same(now()));

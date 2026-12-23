@@ -217,10 +217,12 @@ struct GraphDump {
             add(list, "{\"id\":" + std::to_string(i) + ",\"tables\":[" + tables[i] + "],\"edges\":[" + edges[i] + "]}");
         for (size_t i = 0; i < snapshot.wires.size(); ++i) {
             const auto& w = snapshot.wires[i];
-            if (!w.plugged || w.from_canvas < 0 || w.to_canvas < 0) continue;
+            // A pulled wire is given only with readings, so it can be seen and plugged back; its number is the house's own.
+            if ((!w.plugged && !metered) || w.from_canvas < 0 || w.to_canvas < 0) continue;
             add(wires, "[" + std::to_string(w.from_canvas) + "," + std::to_string(w.from_module) + "," +
                 std::to_string(w.to_canvas) + "," + std::to_string(w.to_module) +
-                (metered ? reading(snapshot.wire_readings[i], w.from_contact, w.to_contact) : "") + "]");
+                (metered ? reading(snapshot.wire_readings[i], w.from_contact, w.to_contact) + "," + std::to_string(i) + "," +
+                           std::to_string(w.plugged) : "") + "]");
         }
         // All of the measuring in the run: what is in the root's tables, their second clock reads, and the listening at
         // the root and on the wires. An observation is made every two seconds, between ticks.
@@ -312,7 +314,7 @@ text{pointer-events:none;fill:#000;font-size:10px}
 <div id="bar">
  <label>A <select id="a"></select></label>
  <label>B <select id="b"></select></label>
- <label>View <select id="view"><option value="a">A</option><option value="ab">A beside B</option><option value="diff">B against A</option><option value="edges">Edges of B</option><option value="edgediff">Edges, B against A</option></select></label>
+ <label>View <select id="view"><option value="a">A</option><option value="b">B</option><option value="ab">A beside B</option><option value="diff">B against A</option><option value="edgesa">Edges of A</option><option value="edges">Edges of B</option><option value="edgediff">Edges, B against A</option></select></label>
  <span id="legend"></span>
 </div>
 <div id="info">Hover a table.</div><div id="maps"></div>
@@ -404,36 +406,50 @@ function summary(p){ return p.all.length+' tables, '+p.canvases.length+' canvase
   (p.partial_topology?' — some topology unavailable':'')+lookingText(p); }
 // The cost of the measuring, already taken out of every table's time.
 function lookingText(p){ const l=p.looking; if(!l||!p.ticks) return '';
-  return ' — measuring took '+(1e6*l.s/p.ticks).toFixed(0)+' us a tick ('+(p.run>0?100*l.s/p.run:0).toFixed(2)+'% of the time), not counted in the tables, and '+(1e3*l.observe).toFixed(1)+' ms every 2 s between ticks'; }
-// Served by a running house's gateway: the readings of the last couple of seconds, over and over. What the house gives
-// counts from when the looking began, so each picture is one sample less the one before it.
+  return ' — measuring took '+(1e6*l.s/p.ticks).toFixed(0)+' us a tick ('+(p.run>0?100*l.s/p.run:0).toFixed(2)+'% of the time), not counted in the tables, and '+(1e3*l.observe).toFixed(1)+' ms a reading, between ticks'; }
+// Served by a running house's gateway: its readings, over and over. What the house gives counts from when the looking
+// began, so each picture is one sample less an earlier one: the last, or the one an average's length ago.
 function between(a,b){ const p=JSON.parse(JSON.stringify(b)), less=(v,w)=>Math.max(0,v-w);
   p.run=less(b.run,a.run); p.ticks=less(b.ticks,a.ticks); if(p.looking&&a.looking) p.looking.s=less(b.looking.s,a.looking.s);
   const path=(e,o,at)=>{ const r=e[at],q=o&&o[at]; if(!r||!q||r[1]<q[1]) return; const mean=r[7]*r[1]-q[7]*q[1]; [1,2,3,4,5,6,8].forEach(i=>r[i]=less(r[i],q[i])); r[7]=r[1]?Math.max(0,mean/r[1]):0; };
   p.canvases.forEach((c,i)=>{ const o=a.canvases[i]; if(!o) return; c.tables.forEach((t,m)=>{ const u=o.tables[m]; if(u&&u.name===t.name){ t.s=less(t.s,u.s); t.o=less(t.o||0,u.o||0); t.runs=less(t.runs,u.runs); } });
     c.edges.forEach((e,k)=>path(e,o.edges[k],4)); }); p.wires.forEach((w,k)=>path(w,a.wires[k],6)); return p; }
-function live(){ const legend=document.getElementById('legend'), hold=document.createElement('button'), bar=document.getElementById('bar'); let last=null, version='', now=null, held=null;
-  [selA,selB].forEach(s=>s.parentNode.style.display='none'); [...selV.options].forEach(o=>{ if(o.value==='ab') o.remove(); });
-  hold.textContent='Compare from now'; hold.disabled=true; bar.insertBefore(hold,legend); legend.textContent='Asking the house for its readings...';
-  hold.onclick=()=>{ held=held?null:now; hold.textContent=held?'Stop comparing':'Compare from now'; selV.value=held?'edgediff':'edges'; draw(); };
-  const draw=()=>{ if(!now) return; PAGES.length=0; PAGES.push(held||now,now); PAGES[0].label='Held'; now.label='Now'; [selA,selB].forEach((s,i)=>{ s.length=0; s.add(new Option('',0)); s.add(new Option('',1)); s.value=i; }); if(!held&&/diff/.test(selV.value)) selV.value='edges'; show(); };
-  async function look(){ try{ if(!document.hidden){ const r=await fetch(LIVE,{cache:'no-store'});
-        if(r.status===200&&r.headers.get('X-Graph-Version')!==version){ version=r.headers.get('X-Graph-Version'); kept.mayEdit=r.headers.get('X-Graph-Edit')==='1'; const p=await r.json();
-          const next=last&&p.id===last.id&&p.ticks>last.ticks?between(last,p):p; last=p; if(next.ticks){ prepare(next); if(held===now) held=now; now=next; hold.disabled=false; draw(); } }
-        else if(r.status!==200&&!now) legend.textContent=r.status===202?'The house is starting to listen to its edges...':'The house is not giving readings just now.'; } }
-    catch(e){ if(!now) legend.textContent='The house did not answer.'; }
-    setTimeout(look,document.hidden?3000:1500); }
-  selV.value='edges'; look(); }
+// A and B are each the live house or a reading held from it; the live one is always the first in both lists.
+function live(){ const legend=document.getElementById('legend'), hold=document.createElement('button'), bar=document.getElementById('bar'); let past=[], version='', timer=0, turn=0;
+  const choice=(name,values,text)=>{ const l=document.createElement('label'), s=document.createElement('select'); l.append(name+' ',s); bar.insertBefore(l,legend); values.forEach(v=>s.add(new Option(text(v),v)));
+    try{ const kept=localStorage.getItem('graph '+name); if(values.includes(+kept)&&kept!==null) s.value=kept; }catch(e){} s.addEventListener('change',()=>{ try{ localStorage.setItem('graph '+name,s.value); }catch(e){} clearTimeout(timer); look(); }); return s; };
+  const long=v=>v<60?v+' s':v/60+' min', every=choice('Update every',[2,5,10,30,60,300],long), over=choice('Average over',[0,10,30,60,300,900],v=>v?'the last '+long(v):'each update');
+  // The samples an average may start from, about a fifteenth of its length apart. The newest one old enough is the start;
+  // until there is one, the average is over what there is.
+  const step=p=>{ const w=+over.value; if(past.length&&(p.id!==past[0].id||p.ticks<past[past.length-1].ticks)) past=[];
+    while(past.length>1&&p.run-past[1].run>=w) past.shift(); const from=past[0];
+    if(past.length>1&&past[past.length-1].run-past[past.length-2].run<w/15) past.pop(); past.push(p); return from&&p.ticks>from.ticks?between(from,p):p; };
+  const list=(a,b)=>[selA,selB].forEach((s,i)=>{ s.length=0; PAGES.forEach((p,k)=>s.add(new Option(k?p.label:'\u25cf Live now',k))); s.value=[a,b][i]; });
+  // Held: A becomes this moment and B the live house, compared. Nine are kept; the oldest one not being looked at goes.
+  hold.textContent='Hold this reading as A'; hold.disabled=true; bar.insertBefore(hold,legend); legend.textContent='Asking the house for its readings...';
+  hold.onclick=()=>{ PAGES.push({...PAGES[0],label:'Held '+new Date().toLocaleTimeString()}); if(PAGES.length>10) PAGES.splice(1,1); list(PAGES.length-1,0); selV.value='edgediff'; show(); };
+  async function look(){ const mine=++turn; try{ if(!document.hidden){ const r=await fetch(LIVE+'?every='+every.value+'&have='+version,{cache:'no-store'});
+        if(mine!==turn) return;
+        if(r.status===200){ version=r.headers.get('X-Graph-Version'); kept.mayEdit=r.headers.get('X-Graph-Edit')==='1'; const p=await r.json();
+          const next=step(p); if(next.ticks){ prepare(next); next.label='Live'; const first=!PAGES.length; PAGES[0]=next; if(first){ list(0,0); hold.disabled=false; } if(shown().includes(next)) show(); } }
+        else if(r.status!==204&&!PAGES.length) legend.textContent=r.status===202?'The house is starting to listen to its edges...':'The house is not giving readings just now.'; } }
+    catch(e){ if(!PAGES.length) legend.textContent='The house did not answer.'; }
+    if(mine===turn) timer=setTimeout(look,document.hidden?3000:1500); }
+  PAGES.length=0; list(0,0); selV.value='edgesa'; look(); }
+// The runs the chosen view draws, the one it is laid out by first.
+function shown(){ const A=PAGES[+selA.value], B=PAGES[+selB.value]; return {a:[A],edgesa:[A],b:[B],edges:[B]}[selV.value]||(selV.value==='ab'?[A,B]:[B,A]); }
+const tagged=(name,p)=>typeof LIVE==='undefined'?'':'<b style="color:'+(p===PAGES[0]?'#5fe08a':'#ffc46b')+'">'+name+': '+(p===PAGES[0]?'\u25cf LIVE':p.label)+'</b> over '+(p.run<10?p.run.toFixed(1):p.run.toFixed(0))+' s  ';
 function show(){ stopEdges(); const maps=document.getElementById('maps');
   const A=PAGES[+selA.value], B=PAGES[+selB.value], v=selV.value, W=window.innerWidth, H=window.innerHeight-100;
   const legend=document.getElementById('legend');
   if(!A || !B) { legend.textContent='No graph runs recorded.'; return; }
-  if(v==='edges'||v==='edgediff'){ const other=v==='edgediff'?A:null; legend.innerHTML=edgeLegend(B,other);
-    const made=renderEdges(B,other,document.documentElement.clientWidth,Math.max(320,window.innerHeight-maps.getBoundingClientRect().top-2));
+  kept.canEdit=kept.mayEdit&&shown()[0]===PAGES[0]; const both=tagged('A',A)+tagged('B',B);
+  if(/^edge/.test(v)){ const main=v==='edgesa'?A:B, other=v==='edgediff'?A:null; legend.innerHTML=(other?both:tagged(v==='edgesa'?'A':'B',main))+edgeLegend(main,other);
+    const made=renderEdges(main,other,document.documentElement.clientWidth,Math.max(320,window.innerHeight-maps.getBoundingClientRect().top-2));
     if(maps.firstChild!==made||maps.childNodes.length>1) maps.replaceChildren(made); return; }
   maps.innerHTML='';
-  if(v==='a'){ maps.appendChild(render(A,W,H,t=>heat(t,A),'',null));
-    legend.textContent='A: '+summary(A)+'. Area: time in the table and what it holds. Colour: table wall time divided by elapsed time, 1e-5 (blue) to 1 (red). Timings can overlap. Dashed: Free.'; }
+  if(v==='a'||v==='b'){ const P=v==='a'?A:B; maps.appendChild(render(P,W,H,t=>heat(t,P),'',null));
+    legend.textContent=v.toUpperCase()+': '+summary(P)+'. Area: time in the table and what it holds. Colour: table wall time divided by elapsed time, 1e-5 (blue) to 1 (red). Timings can overlap. Dashed: Free.'; }
   else if(v==='ab'){ maps.appendChild(render(A,W/2-2,H,t=>heat(t,A),'A '+A.label,B)); maps.appendChild(render(B,W/2-2,H,t=>heat(t,B),'B '+B.label,A));
     legend.textContent='A: '+summary(A)+'.  B: '+summary(B)+'. Same colour scale both sides.'; }
   else { maps.appendChild(render(B,W,H,t=>change(t,B,A),'',A));

@@ -10,7 +10,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import house_graph as graph
 
-ENTRY = {"id": "run/live page", "canvases": [{"tables": [{"name": "a"}, {"name": "b"}], "edges": [[0, 1], [1, 0]]}], "wires": [[0, 1, 0, 0]]}
+ENTRY = {"id": "run/live page", "canvases": [{"tables": [{"name": "a"}, {"name": "b"}], "edges": [[0, 1], [1, 0]]}], "wires": [[0, 1, 0, 0, 7, 8, [1], 0, 1]]}
 
 
 class GraphTest(unittest.TestCase):
@@ -22,7 +22,7 @@ class GraphTest(unittest.TestCase):
 
     def test_serves_the_window_and_renews_once_however_many_look(self):
         asked, now = [], [0.0]
-        inspector = graph.GraphInspector(self.report({"id": "run/other"}, ENTRY, {"id": "run"}), lambda: asked.append(1), lambda: now[0])
+        inspector = graph.GraphInspector(self.report({"id": "run/other"}, ENTRY, {"id": "run"}), asked.append, lambda: now[0])
         for _ in range(3):
             body, _ = inspector.latest()
         while inspector.renewing:
@@ -33,7 +33,19 @@ class GraphTest(unittest.TestCase):
         inspector.latest()
         while inspector.renewing:
             pass
-        self.assertEqual(len(asked), 2)
+        self.assertEqual(asked, [2, 2])
+        # One viewer wants readings a minute apart: the other still gets its own, until it has gone.
+        inspector.latest(60)
+        self.assertEqual(asked, [2, 2])
+        for now[0], expected in ((12.0, [2, 2, 2]), (17.5, [2, 2, 2, 60]), (18.0, [2, 2, 2, 60])):
+            inspector.latest(60)
+            while inspector.renewing:
+                pass
+            self.assertEqual(asked, expected)
+        inspector.latest(5)
+        while inspector.renewing:
+            pass
+        self.assertEqual(asked[-1], 5)
 
     def test_an_edit_is_a_trial_on_the_named_path(self):
         sent = []
@@ -74,6 +86,66 @@ class GraphTest(unittest.TestCase):
                             ({**good, "set": {"empty": 9}}, 400), ({**good, "set": {"slots": 1}}, 400),
                             ({**good, "set": {"plugged": 0}}, 400), ({}, 400)):
             self.assertEqual(graph.edit_contract(ENTRY, bad, Port)[0], status, bad)
+        self.assertEqual(sent, [])
+
+    def test_defaults_are_what_differs_from_the_built_graph(self):
+        plain = {"mode": -1, "skip": 0, "paused": 0, "clock": 0}
+        path = {"keep": 0, "on_change": 0, "empty": 0, "plugged": 1}
+        sent = []
+        class Port:
+            topology = 77
+            def __enter__(self):
+                self.tables = {(0, 0): {**plain, "skip": 3}, (0, 1): {**plain, "mode": 3, "clock": 1}}
+                self.paths = {(0, 0): {**path, "keep": 1}, (0, 1): path}
+                return self
+            def __exit__(self, *_):
+                pass
+            def policy(self, command, topology=0, paths=(), trial=0, tables=()):
+                if command == graph.BUILT:
+                    self.tables, self.paths = {(0, 0): plain, (0, 1): plain}, {(0, 0): path, (0, 1): path}
+                else:
+                    sent.append((command, trial, list(tables), list(paths)))
+                return 1, 77
+        everything = (graph.APPLY, graph.TRIAL_TICKS, [(0, 0, -2, 0, -2, -2), (0, 1, -1, -2, -2, 0)], [(0, 0, 0, -2, -2, -2)])
+        self.assertEqual(graph.edit_contract(ENTRY, {"do": "defaults"}, Port), (200, {"state": "trial", "tables": 2, "paths": 1}))
+        self.assertEqual(sent.pop(), everything)
+        b = {"canvas": 0, "module": 1, "name": "b"}
+        self.assertEqual(graph.edit_contract(ENTRY, {"do": "defaults", "tables": [b]}, Port)[1]["tables"], 1)
+        self.assertEqual(sent.pop()[2:], ([(0, 1, -1, -2, -2, 0)], []))
+        same = {"canvas": 0, "index": 1, "from": "b", "to": "a"}
+        self.assertEqual(graph.edit_contract(ENTRY, {"do": "defaults", **same}, Port), (200, {"state": "same"}))
+        self.assertEqual(graph.edit_contract(ENTRY, {"do": "defaults", "tables": [{**b, "name": "a"}]}, Port)[0], 409)
+        self.assertEqual(graph.edit_contract(ENTRY, {"do": "defaults", **same, "from": "a"}, Port)[0], 409)
+        self.assertEqual(sent, [])
+
+    def test_a_group_is_a_table_all_inside_it_and_their_paths(self):
+        reading = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+        entry = {"canvases": [{"id": 0, "tables": [{"name": "House", "kids": [1]}, {"name": "port", "kids": []}], "edges": [[1, 0, 0, 0, reading]]},
+                              {"id": 1, "tables": [{"name": "House/a", "kids": [2]}, {"name": "House/b", "kids": []}], "edges": [[0, 1, 0, 0, reading]]},
+                              {"id": 2, "tables": [{"name": "House/a/c", "kids": []}], "edges": []}],
+                 "wires": [[2, 0, 0, 1, 0, 0, [0] * 11, 4, 1]]}
+        house = {"canvas": 0, "module": 0, "name": "House", "inside": True, "ends": "both"}
+        self.assertEqual((sorted(graph.group_of(entry, house)[0]), graph.group_of(entry, house)[1]),
+                         ([(0, 0), (1, 0), (1, 1), (2, 0)], {(0, 0): 2, (1, 0): 2, (-1, 4): 0}))
+        self.assertEqual(set(graph.group_of(entry, {**house, "ends": "in"})[1]), {(0, 0), (1, 0)})
+        self.assertEqual(graph.group_of(entry, {**house, "inside": False, "ends": "out"}), ([(0, 0)], {}))
+        self.assertIsNone(graph.group_of(entry, {**house, "name": "port"}))
+        sent = []
+        class Port:
+            topology = 77
+            def __enter__(self):
+                return self
+            def __exit__(self, *_):
+                pass
+            def policy(self, command, topology=0, paths=(), trial=0, tables=()):
+                sent.append((command, trial, sorted(tables), sorted(paths)))
+                return 1, 77
+        ask = {"do": "group", "group": house, "set": {"mode": 3}, "ways": {"keep": 4}}
+        self.assertEqual(graph.edit_contract(entry, ask, Port)[1], {"state": "trial", "group": True, "tables": 4, "paths": 2})
+        self.assertEqual(sent.pop(), (graph.APPLY, graph.TRIAL_TICKS, [(c, m, 3, -2, -2, -2) for c, m in ((0, 0), (1, 0), (1, 1), (2, 0))],
+                                      [(0, 0, 2, -2, -2, -2), (1, 0, 2, -2, -2, -2)]))
+        for bad in ({"set": {}, "ways": {}}, {"set": {"mode": 9}}, {"ways": {"plugged": 0}}):
+            self.assertEqual(graph.edit_contract(entry, {"do": "group", "group": house, **bad}, Port)[0], 400)
         self.assertEqual(sent, [])
 
     def test_only_this_machine_edits_unless_opened(self):

@@ -894,6 +894,20 @@ target_link_libraries(house_rows_test PRIVATE nodus_headless nodus_tensor_core c
 target_compile_features(house_rows_test PUBLIC cxx_std_20)
 target_compile_definitions(house_rows_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
 
+# The head's graph view row between a shell and a house that this test plays.
+add_executable(graph_view_row_test tests/graph_view_row_test.cpp)
+target_include_directories(graph_view_row_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools/house)
+target_link_libraries(graph_view_row_test PRIVATE nodus_tensor_core)
+target_compile_features(graph_view_row_test PUBLIC cxx_std_20)
+target_compile_definitions(graph_view_row_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
+
+# The head's own canvas without a window, against the running house. Not a test on its own: it needs that house.
+add_executable(graph_view_peer_run EXCLUDE_FROM_ALL tests/graph_view_peer_run.cpp)
+target_include_directories(graph_view_peer_run PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(graph_view_peer_run PRIVATE nodus_headless nodus_tensor_core)
+target_compile_features(graph_view_peer_run PUBLIC cxx_std_20)
+
 add_executable(inventory_pickup_test tests/inventory_pickup_test.cpp
   module_library/source/tools/house/inventory.cpp module_library/source/tools/house/inventory_poses.cpp)
 target_include_directories(inventory_pickup_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include

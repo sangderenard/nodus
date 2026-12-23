@@ -45,14 +45,19 @@ public:
     bool due(Clock::time_point now, bool force = false) {
         boundary_ = now;
         if (!force && now < next_) return false;
-        next_ = now + std::chrono::seconds(2);
+        next_ = now + every_;
         return true;
     }
     // A named window over part of the run (the edge meter's): its own entry on the page, its table times and ticks
     // counted from its first sample. The same name in one run replaces its entry. While one is open the run's own
     // entry waits, so there is still one page write per sample.
     void begin_window(std::string name) { window_ = std::make_shared<Window>(); window_->name = std::move(name); }
-    void end_window() { window_.reset(); }
+    void end_window() { window_.reset(); every_ = usual; }
+    // How often a sample is taken while the window is open; a shorter wait begins at once.
+    void window_every(Clock::duration every) {
+        if (window_ && every < every_) next_ = std::min(next_, boundary_ + every);
+        if (window_) every_ = every;
+    }
     void offer(Snapshot snapshot, Clock::time_point now, uint64_t ticks) {
         const double seconds = std::chrono::duration<double>(now - start_).count();
         const uint64_t run_ticks = ticks - start_ticks_;
@@ -99,6 +104,8 @@ private:
     std::shared_ptr<Window> window_;
     const std::string path_, id_, label_;
     Clock::time_point start_{}, next_{}, boundary_{};
+    static constexpr Clock::duration usual = std::chrono::seconds(2);
+    Clock::duration every_ = usual;
     uint64_t start_ticks_{};
     bool started_{};
     std::atomic<std::shared_ptr<const Sample>> latest_{};

@@ -21,15 +21,15 @@ const metric=n=>n>=1e9?(n/1e9).toFixed(1)+'G':n>=1e6?(n/1e6).toFixed(1)+'M':n>=1
 function port(t,c){ const row=c>=20000?Math.floor((c-20000)/64):c, pin=c>=20000?':'+(c-20000)%64:'';
   return (t.rows&&t.rows[row]?t.rows[row].replace(/_ver_.*/,''):'row '+row)+pin; }
 function pathsOf(p){ if(p.paths) return p.paths; const out=[], count={};
-  const add=(a,b,ca,cb,r,wire,canvas,index)=>{ if(!a||!b||!r) return; const run=p.run||0, per=v=>run>0?v/run:0;
+  const add=(a,b,ca,cb,r,wire,canvas,index,plugged=1)=>{ if(!a||!b||!r) return; const run=p.run||0, per=v=>run>0?v/run:0;
     let key=a.key+'|'+ca+'>'+b.key+'|'+cb; count[key]=(count[key]||0)+1; if(count[key]>1) key+='#'+count[key];
-    out.push({a,b,ca,cb,wire,key,canvas,index,on:!!(r[0]&1),tensor:!!(r[0]&2),joined:!!(r[0]&4),feeds:r[1],writes:r[2],reads:r[3],bytes:r[4],refused:r[5],
+    out.push({a,b,ca,cb,wire,key,canvas,index,plugged,on:!!(r[0]&1),tensor:!!(r[0]&2),joined:!!(r[0]&4),feeds:r[1],writes:r[2],reads:r[3],bytes:r[4],refused:r[5],
       dropped:r[6],mean:r[7],full:r[8],now:r[9],slots:r[10],keep:r[11],change:r[12],empty:r[13],delay:r[14],
       pps:per(r[2]),bps:per(r[4]),
       // Full is a queue that would refuse the next packet; one kept at its latest few never does, its loss is `dropped`.
       fullShare:r[1]?r[8]/r[1]:0, alert:r[5]>0||(r[1]>0&&r[8]/r[1]>.5&&r[2]>0&&!r[11])}); };
   p.canvases.forEach(c=>c.edges.forEach((e,i)=>add(c.tables[e[0]],c.tables[e[1]],e[2],e[3],e[4],false,c.id,i)));
-  p.wires.forEach((w,i)=>add(p.canvases[w[0]]&&p.canvases[w[0]].tables[w[1]],p.canvases[w[2]]&&p.canvases[w[2]].tables[w[3]],w[4],w[5],w[6],true,-1,i));
+  p.wires.forEach((w,i)=>add(p.canvases[w[0]]&&p.canvases[w[0]].tables[w[1]],p.canvases[w[2]]&&p.canvases[w[2]].tables[w[3]],w[4],w[5],w[6],true,-1,w[7]===undefined?i:w[7],w[8]));
   p.pathBy={}; out.forEach(e=>p.pathBy[e.key]=e); return p.paths=out; }
 const metered=p=>!!p&&pathsOf(p).some(e=>e.on);
 // The binary tree. Inside a canvas, tables and the canvases they hold are paired round by round, the most connected
@@ -87,20 +87,12 @@ function curve(a,b,lane){ const S=STEPS, pts=[];
     if(l>1e-7) pts[s]=line[s].map((v,d)=>v+n[d]/l*o); } }
   return pts; }
 const EYE=3.4;
-const EDGE_VS=`attribute vec3 p,t; attribute vec2 way; attribute vec4 look,beat; attribute float lit;
-uniform mat3 turn; uniform vec4 view; uniform vec2 size; varying vec4 vLook,vBeat; varying vec2 vWay; varying float vLit,vHalf;
-vec2 seen(vec3 r){ return view.xy+r.xy*view.z*${EYE.toFixed(1)}/(${EYE.toFixed(1)}-r.z); }
-void main(){ vec3 r=turn*p; vec2 q=seen(r), d=seen(turn*(p+t*.004))-q; float l=length(d); d=l>1e-5?d/l:vec2(1.,0.);
- float wide=look.a*.5*clamp(sqrt(view.w),1.,3.); vHalf=wide+1.6; vLook=look; vBeat=beat; vWay=vec2(way.x,way.y*view.z);
- vLit=lit*mix(.28,1.,smoothstep(-1.,.7,r.z)); q+=vec2(-d.y,d.x)*way.x*vHalf; gl_Position=vec4(q.x/size.x*2.-1.,1.-q.y/size.y*2.,0.,1.); }`;
-const EDGE_FS=`precision highp float; uniform float time; varying vec4 vLook,vBeat; varying vec2 vWay; varying float vLit,vHalf;
-void main(){ float d=abs(vWay.x)*vHalf, wide=vHalf-1.6, body=1.-smoothstep(wide-.6,wide+.7,d); if(vLit<=0.) discard;
- // beat: packets a second, phase, alert, moving. A comet runs from writer to reader; more packets, closer and quicker.
- float gap=mix(150.,26.,clamp(log2(1.+vBeat.x)/12.,0.,1.)), speed=30.+22.*log2(1.+vBeat.x);
- float s=fract((vWay.y-time*speed)/gap+vBeat.y), head=pow(s,5.)*(1.-smoothstep(.9,1.,s))*1.7*vBeat.w;
- float blink=vBeat.z*(.55+.45*sin(time*5.+vWay.y*.05)); vec3 c=mix(vLook.rgb,vec3(.94,.18,.2),clamp(vBeat.z*.75+blink*.25,0.,1.));
- float a=body*(vBeat.w>0.?.3:.12)+body*head*.9+vBeat.z*body*.35; vec3 lightC=mix(c,vec3(1.),head*.45);
- a*=vLit; gl_FragColor=vec4(lightC*a,a); }`;
+const EDGE_VS=`)JS"
+#include "nodus_graph_edges_vs.inc"
+R"JS(`;
+const EDGE_FS=`precision highp float; )JS"
+#include "nodus_graph_edges_fs.inc"
+R"JS(`;
 // The picture's own things on the graphics card: the curves, which change only when the graph does, and what they carry.
 function edgeScene(gl){ const build=(type,text)=>{ const s=gl.createShader(type); gl.shaderSource(s,text); gl.compileShader(s);
     if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; };
@@ -120,7 +112,7 @@ function edgeScene(gl){ const build=(type,text)=>{ const s=gl.createShader(type)
 )JS"
 R"JS(let edgeFrame=0;
 // What stays while the readings change under it: the elements, the curves, and what the viewer chose.
-const kept={view:{k:1,x:0,y:0,yaw:0,pitch:.62},ui:null,shape:null,focus:null,held:false,drag:null,over:false,mayEdit:false,trial:null,start:performance.now()};
+const kept={view:{k:1,x:0,y:0,yaw:0,pitch:.62},ui:null,shape:null,focus:null,held:false,drag:null,over:false,mayEdit:false,canEdit:false,trial:null,inside:false,side:'both',start:performance.now()};
 function stopEdges(){ cancelAnimationFrame(edgeFrame); edgeFrame=0; }
 function edgeElements(){ const make=(tag,css,into)=>{ const e=document.createElement(tag); e.style.cssText=css; if(into) into.appendChild(e); return e; };
   const u={holder:make('div','position:relative;display:flex;width:100%')}; u.stage=make('div','position:relative;background:#0b0b10;cursor:grab;touch-action:none',u.holder);
@@ -186,14 +178,14 @@ R"JS(  function overlay(){ stale=false; [o2,n2].forEach(g=>{ g.setTransform(dpr,
   const reading=(e,tag)=>!e?tag+': no such path':!e.on?tag+': not metered   '+settings(e):tag+': '+metric(e.pps)+' packets/s   '+metric(e.bps)+' B/s'+(e.writes?' ('+metric(e.bytes/e.writes)+' B each)':'')+
     '   waiting '+e.mean.toFixed(1)+' of '+e.slots+' on average, full '+(100*e.fullShare).toFixed(1)+'% of ticks   refused '+e.refused+'   dropped '+e.dropped+'   ['+settings(e)+']';
   function tell(){ const f=focus; if(!f){ info.textContent='Drag turns the sphere, wheel zooms, right-drag moves. Hover a path or a table; click to hold it, Escape lets go.'; return; }
-    if(f.path){ const e=f.path; info.textContent=e.a.name+' '+port(e.a,e.ca)+'  ->  '+e.b.name+' '+port(e.b,e.cb)+(e.wire?(e.joined?'  (joined wire)':'  (wire between canvases)'):'')+'\n'+
+    if(f.path){ const e=f.path; info.textContent=e.a.name+' '+port(e.a,e.ca)+'  ->  '+e.b.name+' '+port(e.b,e.cb)+(e.wire?(!e.plugged?'  (wire, pulled out)':e.joined?'  (joined wire)':'  (wire between canvases)'):'')+'\n'+
       reading(e,peer?'B':'now')+(peer?'\n'+reading(was(e),'A'):''); return; }
     if(f.table){ const t=f.table, of=paths.filter(e=>e.a===t||e.b===t), sum=(k,d)=>of.filter(e=>e[d]===t).reduce((a,e)=>a+e[k],0);
       info.textContent=t.name+'\nmode '+MODE[t.mode]+'   runs '+t.runs+'   '+(t.runs?(1e6*t.s/t.runs).toFixed(1)+' us/run':'')+'   '+of.length+' paths   in '+metric(sum('pps','b'))+' packets/s '+metric(sum('bps','b'))+
         ' B/s   out '+metric(sum('pps','a'))+' packets/s '+metric(sum('bps','a'))+' B/s\nrows: '+t.rows.join(' | '); return; }
     info.textContent=f.set.size+' paths whose tables match'; }
   // What is looked at is kept by name, so the next readings find it again.
-  function look(f,hold){ kept.held=!!f&&!!hold; kept.focus=!f||f.set?null:f.path?{path:f.path.key}:{table:f.table.key};
+  function look(f,hold){ if(!f||!focus||f.table!==focus.table){ kept.inside=false; kept.side='both'; } kept.held=!!f&&!!hold; kept.focus=!f||f.set?null:f.path?{path:f.path.key}:{table:f.table.key};
     if(f&&focus&&f.path===focus.path&&f.table===focus.table&&f.set===focus.set||!f&&!focus) return; focus=f; light(); tell(); editor(); }
   function pick(mx,my){ let best=9, hit=null; p.all.forEach(t=>{ const x=lay.leaf.get(t.key), q=x&&seen(x.p); if(!q) return; const d=Math.hypot(q[0]-mx,q[1]-my)-q[2]*2; if(d<best){ best=d; hit={table:t}; } }); if(hit) return hit;
     if(!flat){ flat=new Float32Array(curves.length*(STEPS+1)*2); let o=0; curves.forEach(c=>c.forEach(v=>{ const q=seen(v); flat[o++]=q[0]; flat[o++]=q[1]; })); } best=6;
@@ -220,33 +212,50 @@ R"JS(  // The same readings as a table: every number the picture encodes.
     const delta=e=>{ const o=was(e); return e.bps-(o&&o.on?o.bps:0); };
     const value=e=>k==='d'?Math.abs(delta(e)):k==='alert'?e.refused+e.full:e[k]; of.sort((a,b)=>value(b)-value(a));
     const line=(cells,head)=>{ const r=document.createElement('tr'); cells.forEach((c,i)=>{ const d=r.insertCell(); d.textContent=c; d.style.cssText='padding:3px 6px;border-bottom:1px solid #26262c;'+(i?'text-align:right;white-space:nowrap;':'max-width:'+(side-170)+'px;overflow:hidden;text-overflow:ellipsis;')+(head?'color:#999':''); }); body.push(r); return r; };
+    // Tables first: those the word finds, the shortest names first, or with no word the ones that hold the whole graph.
+    p.all.filter(t=>word?t.name.toLowerCase().includes(word):t.canvas===0&&t.kids.length).sort((a,b)=>a.name.length-b.name.length).slice(0,6).forEach(t=>{ const r=line([t.name.split('/').pop(),t.kids.length?'canvas':'table','']);
+      r.title=t.name; r.style.cursor='pointer'; r.onclick=()=>{ look({table:t},true); editor(); }; });
     line(['Path',peer?'B/s change':'B/s','Pkt/s'],true);
     of.slice(0,150).forEach(e=>{ const n=t=>t.name.split('/').pop(), v=delta(e), r=line([(e.alert?'\u26a0 ':'')+n(e.a)+' \u2192 '+n(e.b),peer?(v>=0?'+':'-')+metric(Math.abs(v)):metric(e.bps),metric(e.pps)]);
       r.cells[0].style.boxShadow='inset 3px 0 '+css(e.alert?ALERT:colour(e)); r.title=e.a.name+' -> '+e.b.name; r.style.cursor='pointer'; r.onclick=()=>{ look({path:e},true); editor(); }; });
     if(!of.length) line([k==='alert'?'No path was full or refused a packet.':'Nothing matches.','','']); rows.replaceChildren(...body); }
-  // What is held can be changed: a table's running, or a path's contract with the running of the tables at its ends. A
-  // change is tried first: the house undoes it by itself unless it is kept.
+)JS"
+R"JS(  // What is held can be changed: a table's running, or a path's contract with the running of the tables at its ends. A
+  // change is tried first: the house undoes it by itself unless it is kept. A table's change goes to it alone or to all
+  // inside it too, and to the paths into them, out of them, or both.
   const RUNS=[['as the graph',-1],['Sequential',0],['Pooled',1],['Slip',2],['Free',3]];
-  function editor(){ const box=ui.edit, held=kept.held&&focus&&!focus.set?focus:null, trial=kept.trial; if(!kept.mayEdit||!held&&!trial){ box.style.display='none'; box.dataset.of=''; return; }
-    const of=trial?'trial':held.path?'path '+held.path.key:'table '+held.table.key; box.style.display='flex'; if(box.dataset.of===of) return; box.dataset.of=of; box.replaceChildren();
+  function editor(){ const box=ui.edit, held=kept.held&&focus&&!focus.set?focus:null, trial=kept.trial; if(!trial&&!kept.canEdit){ box.style.display='none'; box.dataset.of=''; return; }
+    const of=trial?'trial':!held?'graph':held.path?'path '+held.path.key:'table '+held.table.key+kept.inside; box.style.display='flex'; if(box.dataset.of===of) return; box.dataset.of=of; box.replaceChildren();
     const add=(tag,text)=>{ const x=document.createElement(tag); if(text) x.textContent=text; if(tag!=='span'&&tag!=='label') x.style.cssText='background:#26262c;color:#eee;border:1px solid #666;font:12px system-ui;padding:3px 7px'; box.append(x); return x; };
     const post=async body=>{ try{ const r=await fetch(LIVE+'/contract',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}), d=await r.json(); return r.ok?d:{error:d.error||'refused'}; } catch(_){ return {error:'The house did not answer'}; } };
     const again=note=>{ box.dataset.of=''; kept.note=note||''; if(kept.ui.redo) kept.ui.redo(); }, short=t=>t.name.split('/').pop();
     if(trial){ add('span','On trial: '+trial.text); const left=add('span'), clock=setInterval(()=>{ const s=Math.ceil((trial.until-performance.now())/1000); if(kept.trial!==trial) return clearInterval(clock); if(s<=0){ clearInterval(clock); kept.trial=null; again('Undone: nobody kept it.'); } else left.textContent='undone in '+s+' s'; },250);
       [['Keep it','keep'],['Undo now','undo']].forEach(([t,what])=>{ add('button',t).onclick=async()=>{ const d=await post({do:what}); kept.trial=null; again(d.error||(what==='keep'?'Kept.':'Undone.')); }; }); return; }
+    // Back to the settings the house was built with: `what` is held, or nothing for the whole graph.
+    const defaults=(t,what)=>{ add('button',t).onclick=async()=>{ const d=await post({do:'defaults',...(typeof what==='function'?what():what)}); if(d.error||d.state!=='trial') return again(d.error||'Already as the house was built.');
+        kept.trial={text:'defaults for '+d.tables+' tables and '+d.paths+' paths',until:performance.now()+15000}; again(); }; };
+    if(!held){ defaults('Load all defaults',{}); add('span',kept.note||'Select a table or path to change it.').style.color='#aaa'; kept.note=''; return; }
     const parts=[], choose=(into,k,name,options,now,odd)=>{ const l=add('label',name+' '), s=add('select'); options.forEach(([t,v])=>s.add(new Option(t,v))); if(!options.some(o=>o[1]===now)) s.add(new Option(odd?odd(now):now,now));
       s.value=now; l.append(s); parts.push(()=>{ const v=+s.value; if(v===now) return null; into[k]=v; return name.toLowerCase()+' '+s.selectedOptions[0].text; }); };
     const send=body=>{ add('button','Try for 15 s').onclick=async()=>{ const text=parts.map(f=>f()).filter(Boolean); if(!text.length){ note.textContent='Nothing is different.'; return; }
-        const d=await post(body()); if(d.error){ note.textContent=d.error; return; } kept.trial={text:(held.path?short(held.path.a)+' \u2192 '+short(held.path.b):short(held.table))+': '+text.join(', '),until:performance.now()+15000}; again(); };
+        const d=await post(body()); if(d.error){ note.textContent=d.error; return; } kept.trial={text:(held.path?short(held.path.a)+' \u2192 '+short(held.path.b):short(held.table))+(d.group?' ('+d.tables+' tables, '+d.paths+' paths)':'')+': '+text.join(', '),until:performance.now()+15000}; again(); };
+      defaults('Load default',held.path?{canvas:held.path.canvas,index:held.path.index,from:held.path.a.name,to:held.path.b.name,tables:[held.path.a,held.path.b].map(place)}:()=>({group:group(held.table)}));
       const note=add('span',kept.note||''); kept.note=''; note.style.color='#aaa'; };
-    const place=t=>({canvas:t.canvas,module:t.index,name:t.name});
-    if(held.table){ const t=held.table; add('span','Reading its settings...'); post({do:'read',...place(t)}).then(d=>{ if(box.dataset.of!==of) return; box.replaceChildren(); if(d.error){ add('span',d.error); return; } const now=d.set, set={};
-        choose(set,'mode','Run mode',RUNS,now.mode); choose(set,'clock','When Free',[['as its ports allow',0],['once a frame',1],['every 10 ms',10000],['every 100 ms',100000],['every second',1000000]],now.clock,v=>'every '+v+' us');
-        choose(set,'skip','Runs',[['every tick',0],['every 2nd tick',1],['every 4th tick',3],['every 8th tick',7],['every 60th tick',59]],now.skip,v=>'every '+(v+1)+' ticks'); choose(set,'paused','State',[['running',0],['paused',1]],now.paused);
-        send(()=>({tables:[{...place(t),set}]})); }); return; }
+    const place=t=>({canvas:t.canvas,module:t.index,name:t.name}), group=t=>({...place(t),inside:kept.inside,ends:kept.side});
+    if(held.table){ const t=held.table; add('span','Reading its settings...'); post({do:'read',...place(t)}).then(d=>{ if(box.dataset.of!==of) return; box.replaceChildren(); if(d.error){ add('span',d.error); return; } const now=d.set, set={}, ways={}, leave=[['leave as is',-2]];
+        // Across several tables there is no one present setting, so each starts as "leave as is".
+        const each=(k,name,options,odd)=>kept.inside?choose(set,k,name,leave.concat(options),-2):choose(set,k,name,options,now[k],odd);
+        const pick=(name,options,now,then)=>{ const l=add('label',name+' '), s=add('select'); options.forEach(([t,v])=>s.add(new Option(t,v))); s.value=now; l.append(s); s.onchange=()=>then(s.value); };
+        if(t.kids.length) pick('Change',[['only this table',0],['this and all inside it',1]],kept.inside?1:0,v=>{ kept.inside=v==='1'; again(); });
+        each('mode','Run mode',RUNS); each('clock','When Free',[['as its ports allow',0],['once a frame',1],['every 10 ms',10000],['every 100 ms',100000],['every second',1000000]],v=>'every '+v+' us');
+        each('skip','Runs',[['every tick',0],['every 2nd tick',1],['every 4th tick',3],['every 8th tick',7],['every 60th tick',59]],v=>'every '+(v+1)+' ticks'); each('paused','State',[['running',0],['paused',1]]);
+        pick('Paths',[['inputs','in'],['outputs','out'],['inputs and outputs','both']],kept.side,v=>{ kept.side=v; });
+        choose(ways,'keep','Keep',leave.concat([['all',0],['latest 1',1],['latest 2',2],['latest 4',4]]),-2); choose(ways,'on_change','Send',leave.concat([['every packet',0],['only changes',1]]),-2);
+        choose(ways,'empty','When empty',leave.concat(EMPTY.map((t,i)=>[t,i]).filter(o=>o[1]!==3)),-2);
+        send(()=>({do:'group',group:group(t),set,ways})); }); return; }
     const e=held.path, set={}, ends=[{},{}];
     if(e.slots>0){ choose(set,'keep','Keeps',[['all',0]].concat([1,2,4,8].filter(n=>n<=e.slots).map(n=>['latest '+n,n])),e.keep,v=>'latest '+v); choose(set,'on_change','Sends',[['every packet',0],['only changes',1]],e.change?1:0);
-      choose(set,'empty','When empty',EMPTY.map((t,i)=>[t,i]),e.empty); if(e.wire) choose(set,'plugged','Wire',[['plugged in',1],['pulled out',0]],1); } else add('span','This path has no queue to change.');
+      choose(set,'empty','When empty',EMPTY.map((t,i)=>[t,i]),e.empty); if(e.wire) choose(set,'plugged','Wire',[['plugged in',1],['pulled out',0]],e.plugged); } else add('span','This path has no queue to change.');
     [e.a].concat(e.b===e.a?[]:[e.b]).forEach((t,i)=>choose(ends[i],'mode',short(t).slice(0,24)+' runs',RUNS,t.mode));
     send(()=>{ const body={tables:[e.a,e.b].map((t,i)=>({...place(t),set:ends[i]})).filter(x=>Object.keys(x.set).length)}; return Object.keys(set).length?{...body,canvas:e.canvas,index:e.index,from:e.a.name,to:e.b.name,set}:body; }); }
   ui.redo=editor;

@@ -56,6 +56,7 @@ enum class Op : uint32_t {
     // Root hook. Meters every edge and wire of the tree for a = ticks (0 stops now), for the graph report's page; the
     // lease runs out by itself, so nothing stays on after its viewer has gone. Asking again under the same name
     // extends it; under another it starts again from zero. text = the window's name on the page. value = paths metered.
+    // b = milliseconds between the page's readings (500 to 600000), or -1 to leave that as it is.
     MeterEdges = 13,
 };
 // In table requests, module -1 is the table whose edge carried the request to the hook port: a row asks about its own

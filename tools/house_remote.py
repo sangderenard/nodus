@@ -1210,7 +1210,7 @@ def handler_for(transport, recordings, public_game=False, inspector=None):
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 return self.wfile.write(body)
-            if self.path in ("/graph", "/api/graph"):
+            if self.path.split("?", 1)[0] in ("/graph", "/api/graph"):
                 return house_graph.serve(self, inspector) if inspector else self.json(404, {"error": "No graph report here"})
             if self.path == "/":
                 body = Path(__file__).with_name("house_remote.html").read_bytes()

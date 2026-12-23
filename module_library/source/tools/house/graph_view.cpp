@@ -1,0 +1,784 @@
+// The head's graph view: F9 puts the running house's own graph on the head's display in place of the camera, and takes
+// it away. It sits between the shell's ports and the house's: closed, everything passes straight through; open, the
+// keys and mouse are this view's and the house is told that no key is held.
+//
+// What it shows and changes goes through the root canvas's hook port (canvas_hook.h) as records on this row's own
+// request and answer wires: MeterEdges while it is open (the lease ends by itself when it is not), a TimingSnapshot with
+// readings as often as the viewer chose, and SetGraphPolicy (graph_policy.h) for the present settings, a change on trial, keep and
+// undo. One request is out at a time.
+#include "graph_view_scene.h"
+#include "graph_policy.h"
+#include "nodus_shell_contract.h"
+#include "row_settings.h"
+#include "tool_api.h"
+
+#include <chrono>
+#include <cstdio>
+#include <ctime>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <set>
+
+namespace studio::graph_view {
+namespace {
+namespace hook = nodus::canvas_hook;
+namespace policy = nodus::graph_policy;
+using Clock = std::chrono::steady_clock;
+
+constexpr int key_f9 = 66, key_backspace = 42, key_right = 79, key_left = 80, key_down = 81, key_up = 82, key_shift = 225;
+constexpr const char* window_name = "live page";   // the page's lease and this one are one lease (tools/house_graph.py)
+constexpr int lease_ticks = 900, trial_ticks = 900;
+constexpr float eye = 3.4f;                        // the shader's
+
+std::string number(double v, const char* form) { char b[64]; std::snprintf(b, sizeof b, form, v); return b; }
+std::string metric(double n) {
+    if (n >= 1e9) return number(n / 1e9, "%.1fG");
+    if (n >= 1e6) return number(n / 1e6, "%.1fM");
+    if (n >= 1e3) return number(n / 1e3, "%.1fk");
+    return number(n, n >= 100 || n == std::floor(n) ? "%.0f" : "%.1f");
+}
+std::string tail(const std::string& name, std::size_t most) { return name.substr(name.rfind('/') + 1).substr(0, most); }
+
+struct Stop { float at, r, g, b; };
+constexpr Stop traffic[]{{0, 92, 60, 170}, {.3f, 60, 110, 245}, {.6f, 30, 195, 225}, {.82f, 110, 235, 150}, {1, 255, 245, 140}};
+constexpr Stop changed[]{{0, 60, 150, 255}, {.5f, 96, 96, 96}, {1, 255, 170, 50}};
+template<std::size_t N> Color mix(float x, const Stop (&s)[N]) {
+    x = std::clamp(x, 0.f, 1.f);
+    for (std::size_t i = 1; i < N; ++i)
+        if (x <= s[i].at) {
+            const float f = (x - s[i - 1].at) / (s[i].at - s[i - 1].at);
+            const auto part = [&](float a, float b) { return (a + (b - a) * f) / 255.f; };
+            return {part(s[i - 1].r, s[i].r), part(s[i - 1].g, s[i].g), part(s[i - 1].b, s[i].b), 1.f};
+        }
+    return {s[N - 1].r / 255.f, s[N - 1].g / 255.f, s[N - 1].b / 255.f, 1.f};
+}
+
+class GraphView final : public ITool {
+public:
+    enum Pin { in_input, in_info, in_wheel, in_picture, in_pointer, in_answer, out_input, out_info, out_wheel, out_picture, out_pointer, out_request, pins };
+    ~GraphView() override { if (waiting_) nodus_tensor_destroy(waiting_); }
+    const char* id_cstr() const noexcept override { return "graph_view"; }
+    const char* name_cstr() const noexcept override { return "Graph view"; }
+    void initialize(const ToolInitContext&) override {}
+    void shutdown() override {}
+    void tick(double, HostAPI&) override {}
+    void render(RenderContext&) override {}
+    int32_t row_port_count() const override { return pins; }
+    ToolRowPort row_port(int32_t pin) const override {
+        static constexpr const char* names[pins]{"input", "display info", "wheel", "picture", "pointer", "house answer",
+                                                 "input to house", "info to house", "wheel to house", "picture out", "pointer out", "house request"};
+        static constexpr int sizes[out_input]{sizeof(NodusShellInputV2), sizeof(NodusShellDisplayInfo), 8, 8, sizeof(NodusShellPointer), 8};
+        if (pin < 0 || pin >= pins) return {};
+        const bool out = pin >= out_input;
+        return {out ? ToolPortKind::Return : ToolPortKind::Argument, out ? 1.f : 0.f, .1f + .15f * float(pin % out_input), names[pin], std::uint32_t(sizes[pin % out_input])};
+    }
+    void execute_stack(ToolStackContext& context) override {
+        context.succeeded = true;
+        if (!context.row_ports) return;
+        port_ = context.row_ports;
+        // What passes through waits in its own queue while the other side is full.
+        NodusShellDisplayInfo info{};
+        while (can(out_info) && take(in_info, info)) {
+            if (int(info.width) != width_ || int(info.height) != height_) { width_ = int(info.width); height_ = int(info.height); }
+            put(out_info, info);
+        }
+        NodusShellInputV2 input{};
+        while (can(out_input) && take(in_input, input)) {
+            if (held(input, key_f9) && !held(before_, key_f9)) set_open(!open_);
+            else if (open_) hand(input);
+            before_ = input;
+            put(out_input, open_ ? NodusShellInputV2{} : input);
+        }
+        double turned = 0;
+        while ((open_ || can(out_wheel)) && take(in_wheel, turned)) { if (open_) wheel(turned); else put(out_wheel, turned); }
+        NodusShellPointer dot{};
+        while (can(out_pointer) && take(in_pointer, dot)) put(out_pointer, open_ ? NodusShellPointer{} : dot);
+        std::uint64_t handle = 0;
+        while (take(in_answer, handle)) { answer(bytes_of(handle)); if (handle) nodus_tensor_destroy(handle); }
+        while ((open_ || can(out_picture)) && take(in_picture, handle)) { if (open_) nodus_tensor_destroy(handle); else put(out_picture, handle); }
+        if (!open_) return;
+        ask();
+        if (can(out_picture)) picture();
+    }
+
+private:
+    // ---- wires -------------------------------------------------------------------------------------------------------
+    const ToolRowPortAccess* port_{};
+    template<class T> bool take(int pin, T& v) { std::size_t n = 0; return port_->consume(port_->host, pin, &v, sizeof(v), &n) && n == sizeof(v); }
+    template<class T> bool put(int pin, const T& v) { return port_->publish(port_->host, pin, &v, sizeof(v)) != 0; }
+    bool can(int pin) const { return port_->can_publish(port_->host, pin, 1) != 0; }
+    static bool held(const NodusShellInputV2& i, int code) { return ((i.devices.keys[code >> 6] >> (code & 63)) & 1u) != 0; }
+    static std::vector<std::uint8_t> bytes_of(std::uint64_t handle) {
+        NodusTensorDesc d{};
+        std::vector<std::uint8_t> b;
+        if (!handle || nodus_tensor_describe(handle, &d) != NODUS_OK || d.dtype != NODUS_DTYPE_U8 || d.rank != 1) return b;
+        b.resize(std::size_t(d.shape[0]));
+        if (nodus_tensor_read(handle, 0, b.data(), b.size()) != std::int64_t(b.size())) b.clear();
+        return b;
+    }
+
+    // ---- the house ---------------------------------------------------------------------------------------------------
+    enum class Kind { meter, sample, settings, built, apply, keep, undo };
+    std::deque<std::pair<Kind, policy::Policy>> orders_;   // the viewer's, before the regular ones
+    std::optional<Kind> out_;
+    std::uint64_t tag_{}, waiting_{};
+    Clock::time_point sent_{}, metered_{}, sampled_{}, trial_end_{};
+    static bool past(Clock::time_point t, double seconds) { return std::chrono::duration<double>(Clock::now() - t).count() >= seconds; }
+    void order(Kind kind, policy::Policy change = {}) { orders_.emplace_back(kind, std::move(change)); }
+    void ask() {
+        // An answer lost with its connection is asked for again; a change is not: the settings are read back instead.
+        if (out_ && past(sent_, 5.)) {
+            if (int(*out_) >= int(Kind::apply)) { note_ = "The house did not answer"; order(Kind::settings); }
+            out_.reset();
+            metered_ = {};
+        }
+        if (trial_ && Clock::now() >= trial_end_) { trial_ = false; note_ = "Undone: nobody kept it"; order(Kind::settings); }
+        if (waiting_) { if (put(out_request, waiting_)) waiting_ = 0; return; }
+        if (out_) return;
+        std::vector<std::uint8_t> bytes;
+        Kind kind;
+        ++tag_;
+        if (past(metered_, 5.)) {
+            kind = Kind::meter;
+            metered_ = Clock::now();
+            bytes = hook::request(hook::Op::MeterEdges, tag_, -1, -1, lease_ticks, -1, window_name, nullptr, 0);
+        } else if (!orders_.empty()) {
+            auto next = std::move(orders_.front());
+            orders_.pop_front();
+            kind = next.first;
+            auto& head = next.second.head;
+            head.command = std::uint32_t(kind == Kind::settings ? policy::Command::current : kind == Kind::built ? policy::Command::built : kind == Kind::apply ? policy::Command::apply :
+                                         kind == Kind::keep ? policy::Command::confirm : policy::Command::revert);
+            head.topology = kind == Kind::settings || kind == Kind::built ? 0 : topology_;
+            head.trial_ticks = kind == Kind::apply ? trial_ticks : 0;
+            bytes = policy::request(tag_, next.second);
+        } else if (past(sampled_, spacings[every_])) {
+            kind = Kind::sample;
+            sampled_ = Clock::now();
+            bytes = hook::timing_request(tag_, true, true);
+        } else return;
+        const std::uint64_t shape[1]{bytes.size()};
+        waiting_ = nodus_tensor_create(NODUS_DTYPE_U8, 1, shape);
+        if (!waiting_) return;
+        nodus_tensor_write(waiting_, 0, bytes.data(), bytes.size());
+        out_ = kind;
+        sent_ = Clock::now();
+        if (put(out_request, waiting_)) waiting_ = 0;
+    }
+    static const char* refusal(std::int32_t status) {
+        switch (policy::Status(status)) {
+            case policy::Status::stale: return "The graph has changed; look again";
+            case policy::Status::out_of_range: return "Out of range";
+            case policy::Status::conflict: return "Conflicts with another setting";
+            case policy::Status::trial_open: return "Another change is on trial";
+            case policy::Status::no_trial: return "Nothing is on trial any more";
+            default: return "The house could not apply it";
+        }
+    }
+    void answer(const std::vector<std::uint8_t>& b) {
+        hook::Result result;
+        if (b.size() < sizeof(result)) return;
+        std::memcpy(&result, b.data(), sizeof(result));
+        if (!out_ || result.tag != tag_) return;
+        const Kind kind = *out_;
+        out_.reset();
+        if (kind == Kind::meter) return;
+        if (kind == Kind::sample) {
+            hook::TimingSnapshot s;
+            if (!hook::decode_timing_snapshot(b.data(), b.size(), result, s) || s.edge_readings.size() != s.edges.size()) return;
+            auto now = read(s);
+            // The samples an average may start from, about a fifteenth of its length apart: the newest one old enough is
+            // the start, and until there is one, the average is over what there is. The page does the same.
+            const double wide = widths[over_];
+            if (!past_.empty() && (!past_.back().same_graph(now) || now.run <= past_.back().run || now.ticks < past_.back().ticks)) past_.clear();
+            while (past_.size() > 1 && now.run - past_[1].run >= wide) past_.pop_front();
+            if (!past_.empty()) {
+                auto step = between(past_.front(), now);
+                step.label = "Live";
+                if (readings_.empty()) { readings_.push_back(std::move(step)); order(Kind::settings); }
+                else readings_[0] = std::move(step);
+                stale_ = true;
+            }
+            if (past_.size() > 1 && past_.back().run - past_[past_.size() - 2].run < wide / 15) past_.pop_back();
+            past_.push_back(std::move(now));
+            return;
+        }
+        policy::Receipt receipt;
+        policy::Policy present;
+        if (!policy::decode_answer(b.data(), b.size(), result, receipt, &present)) { note_ = "The house's answer made no sense"; return; }
+        const bool done = receipt.status == std::int32_t(policy::Status::done);
+        if (kind == Kind::settings) {
+            if (done) { present_ = std::move(present); topology_ = receipt.topology; settle(); }
+            return;
+        }
+        if (kind == Kind::built) {
+            if (done) restore(present); else note_ = refusal(receipt.status);
+            return;
+        }
+        if (kind == Kind::apply && done) {
+            trial_ = true;
+            trial_end_ = Clock::now() + std::chrono::milliseconds(trial_ticks * 1000 / 60);
+            note_.clear();
+        } else if (kind == Kind::apply) note_ = refusal(receipt.status);
+        else { trial_ = false; note_ = !done ? refusal(receipt.status) : kind == Kind::keep ? "Kept" : "Undone"; }
+        order(Kind::settings);
+    }
+
+    // ---- what is shown -----------------------------------------------------------------------------------------------
+    enum View { edges_a, edges_b, change_b };
+    bool open_{}, stale_{true}, trial_{}, hold_{};
+    int width_{1280}, height_{720}, a_{}, b_{}, view_{edges_a}, sort_{}, scroll_{};
+    static constexpr double spacings[]{2, 5, 10, 30, 60, 300}, widths[]{0, 10, 30, 60, 300, 900};
+    int every_{}, over_{};                           // of those: seconds between readings, and an average's length
+    std::deque<Reading> past_;                       // samples, oldest first
+    std::optional<Reading> shaped_;                  // the graph the shape was made of
+    std::vector<Reading> readings_;                  // the live one first, then those held
+    std::unique_ptr<Shape> shape_;
+    std::unique_ptr<Scene> scene_;
+    std::string find_, note_, trial_text_;
+    NodusShellInputV2 before_{};
+    float mx_{640}, my_{360}, yaw_{}, pitch_{.62f}, zoom_{1}, px_{}, py_{};
+    int table_{-1}, path_{-1};                       // what is looked at
+    Clock::time_point began_{Clock::now()};
+    std::uint64_t topology_{};
+    policy::Policy present_;
+    struct Hit { float x, y, w, h; std::function<void(int)> press; };
+    std::vector<Hit> hits_;
+    std::array<float, 9> turn_{};
+    float cx_{}, cy_{}, radius_{}, list_x_{};
+
+    const Reading* main() const { return readings_.empty() ? nullptr : &readings_[std::size_t(view_ == edges_a ? a_ : b_)]; }
+    const Reading* peer() const {
+        if (view_ != change_b || readings_.empty()) return nullptr;
+        const auto& a = readings_[std::size_t(a_)];
+        return a.same_graph(*main()) ? &a : nullptr;
+    }
+    bool live() const { return !readings_.empty() && main() == &readings_[0]; }
+
+    void set_open(bool on) {
+        open_ = on;
+        orders_.clear();
+        past_.clear();
+        metered_ = sampled_ = {};
+        if (on && hold_) order(Kind::settings);
+    }
+    void look(int table, int path, bool hold) {
+        if (table == table_ && path == path_ && hold == hold_) return;
+        if (table != table_ || path != path_) { inside_ = false; side_ = 2; }
+        table_ = table; path_ = path; hold_ = hold; stale_ = true;
+        if (hold) { note_.clear(); draft_.clear(); order(Kind::settings); }
+    }
+    void hand(const NodusShellInputV2& i) {
+        const auto pressed = [&](int code) { return held(i, code) && !held(before_, code); };
+        const float dx = float(i.devices.mouse_dx), dy = float(i.devices.mouse_dy);
+        if (held(i, key_shift)) { yaw_ -= dx * .006f; pitch_ += dy * .006f; }
+        else { mx_ = std::clamp(mx_ + dx, 0.f, float(std::max(1, width_) - 1)); my_ = std::clamp(my_ + dy, 0.f, float(std::max(1, height_) - 1)); }
+        yaw_ += (held(i, key_right) ? .03f : 0.f) - (held(i, key_left) ? .03f : 0.f);
+        pitch_ = std::clamp(pitch_ + (held(i, key_down) ? .03f : 0.f) - (held(i, key_up) ? .03f : 0.f), -3.1f, 3.1f);
+        const auto was = find_;
+        for (int k = 0; k < 26; ++k) if (pressed(4 + k)) find_ += char('a' + k);
+        for (int k = 0; k < 10; ++k) if (pressed(30 + k)) find_ += "1234567890"[k];
+        if (pressed(45)) find_ += held(i, key_shift) ? '_' : '-';
+        if (pressed(55)) find_ += '.';
+        if (pressed(56)) find_ += '/';
+        if (pressed(key_backspace) && !find_.empty()) find_.pop_back();
+        if (find_ != was) { scroll_ = 0; stale_ = true; }
+        if (i.mouse_presses[0]) press(1);
+        if (i.mouse_presses[2]) press(-1);
+    }
+    void press(int way) {
+        for (auto it = hits_.rbegin(); it != hits_.rend(); ++it)
+            if (mx_ >= it->x && my_ >= it->y && mx_ < it->x + it->w && my_ < it->y + it->h) { const auto act = it->press; act(way); return; }
+        const auto [t, p] = pick();
+        if (way < 0 || (t < 0 && p < 0)) look(-1, -1, false); else look(t, p, true);
+    }
+    void wheel(double y) {
+        if (mx_ >= list_x_) { scroll_ = std::max(0, scroll_ - int(y * 3)); return; }
+        const float next = std::clamp(zoom_ * std::exp(float(y) * .16f), .5f, 24.f), f = next / zoom_, ox = cx_ - px_, oy = cy_ - py_;
+        px_ = mx_ - ox - (mx_ - ox - px_) * f;
+        py_ = my_ - oy - (my_ - oy - py_) * f;
+        zoom_ = next;
+    }
+    V seen(V q) const {
+        const auto& m = turn_;
+        const float x = m[0] * q[0] + m[3] * q[1] + m[6] * q[2], y = m[1] * q[0] + m[4] * q[1] + m[7] * q[2], z = m[2] * q[0] + m[5] * q[1] + m[8] * q[2];
+        const float f = radius_ * eye / (eye - z);
+        return {cx_ + x * f, cy_ + y * f, z};
+    }
+    std::pair<int, int> pick() const {
+        std::pair<int, int> hit{-1, -1};
+        if (!shape_ || !main() || mx_ >= list_x_) return hit;
+        float best = 9;
+        for (std::size_t t = 0; t < shape_->leaf.size(); ++t) {
+            const V q = seen(shape_->nodes[std::size_t(shape_->leaf[t])].p);
+            if (const float d = std::hypot(q[0] - mx_, q[1] - my_) - q[2] * 2; d < best) { best = d; hit = {int(t), -1}; }
+        }
+        if (hit.first >= 0) return hit;
+        best = 6;
+        for (std::size_t i = 0; i < shape_->curves.size(); ++i) {
+            if (hold_ && !in_focus(int(i))) continue;
+            V a = seen(shape_->curves[i][0]);
+            for (int s = 1; s <= steps; ++s) {
+                const V b = seen(shape_->curves[i][std::size_t(s)]);
+                const float vx = b[0] - a[0], vy = b[1] - a[1];
+                const float u = std::clamp(((mx_ - a[0]) * vx + (my_ - a[1]) * vy) / std::max(1e-6f, vx * vx + vy * vy), 0.f, 1.f);
+                if (const float d = std::hypot(a[0] + vx * u - mx_, a[1] + vy * u - my_); d < best) { best = d; hit = {-1, int(i)}; }
+                a = b;
+            }
+        }
+        return hit;
+    }
+    bool named_like(int t) const {
+        auto n = main()->tables[std::size_t(t)].name;
+        for (auto& c : n) if (c >= 'A' && c <= 'Z') c = char(c + 32);
+        return n.find(find_) != std::string::npos;
+    }
+    bool found(const Path& p) const { return find_.empty() || named_like(p.a) || named_like(p.b); }
+    bool in_focus(int i) const {
+        const auto& p = main()->paths[std::size_t(i)];
+        return path_ >= 0 ? path_ == i : table_ >= 0 ? p.a == table_ || p.b == table_ : found(p);
+    }
+
+    // ---- changing it -------------------------------------------------------------------------------------------------
+    // A setting of the path held, or of a table: `part` 0 the path, else 1 + the place in ends_. For a table held, a
+    // change goes to it alone or to every table inside it too, and to the paths that end at those (part 0), start there,
+    // or both; part -1 chooses which.
+    bool inside_{};
+    int side_{2};
+    static constexpr int leave = nodus::graph_policy::kLeave;
+    std::vector<int> members() const {
+        std::vector<int> of;
+        const auto& g = readings_[0];
+        if (path_ >= 0) { of = {g.paths[std::size_t(path_)].a}; if (const int b = g.paths[std::size_t(path_)].b; b != of[0]) of.push_back(b); return of; }
+        std::set<int> within;   // canvases; one is always numbered after the canvas it is in
+        for (int t = 0; t < int(g.tables.size()); ++t) {
+            const auto& at = g.tables[std::size_t(t)];
+            if (t != table_ && !within.count(at.canvas)) continue;
+            of.push_back(t);
+            if (inside_) within.insert(at.kids.begin(), at.kids.end());
+        }
+        return of;
+    }
+    std::vector<int> paths_of(const std::vector<int>& tables) const {
+        const std::set<int> in(tables.begin(), tables.end());
+        std::vector<int> of;
+        for (int i = 0; i < int(readings_[0].paths.size()); ++i) {
+            const auto& p = readings_[0].paths[std::size_t(i)];
+            if ((side_ != 1 && in.count(p.b)) || (side_ != 0 && in.count(p.a))) of.push_back(i);
+        }
+        return of;
+    }
+    using Options = std::vector<std::pair<std::string, int>>;
+    struct Setting { std::string name; Options options; int now{}, chosen{}, part{}, field{}; };
+    std::vector<Setting> draft_;
+    std::vector<int> ends_;
+    static constexpr std::int32_t policy::Table::* table_fields[4]{&policy::Table::mode, &policy::Table::skip, &policy::Table::paused, &policy::Table::clock};
+    static constexpr std::int32_t policy::Path::* path_fields[4]{&policy::Path::keep, &policy::Path::on_change, &policy::Path::empty, &policy::Path::plugged};
+    void offer(std::string name, Options options, int now, int part, int field) {
+        if (std::none_of(options.begin(), options.end(), [&](const auto& o) { return o.second == now; })) options.emplace_back(std::to_string(now), now);
+        draft_.push_back({std::move(name), std::move(options), now, now, part, field});
+    }
+    const policy::Table* setting(int t) const {
+        const auto& at = readings_[0].tables[std::size_t(t)];
+        for (const auto& x : present_.tables) if (x.canvas == at.canvas && x.module == at.module) return &x;
+        return nullptr;
+    }
+    // The draft made afresh from the house's present settings.
+    void settle() {
+        draft_.clear();
+        ends_.clear();
+        if (!hold_ || readings_.empty()) return;
+        const auto& g = readings_[0];
+        const Options runs{{"as the graph", -1}, {"Sequential", 0}, {"Pooled", 1}, {"Slip", 2}, {"Free", 3}};
+        if (table_ >= 0 && table_ < int(g.tables.size())) {
+            const auto* t = setting(table_);
+            if (!t) return;
+            ends_ = members();
+            // Across several tables there is no one present setting, so each starts as "leave as is".
+            const auto several = [&](Options o, int now) { if (inside_) o.insert(o.begin(), {"leave as is", leave}); return std::pair{std::move(o), inside_ ? leave : now}; };
+            const auto each = [&](const char* name, Options o, int now, int field) { auto [options, value] = several(std::move(o), now); offer(name, std::move(options), value, 1, field); };
+            if (!g.tables[std::size_t(table_)].kids.empty()) {
+                inside_ = !inside_; const auto all = members().size(); inside_ = !inside_;
+                offer("Change", {{"only this table", 0}, {"with all " + std::to_string((inside_ ? ends_.size() : all) - 1) + " inside", 1}}, inside_, -1, 0);
+            }
+            each("Run mode", runs, t->mode, 0);
+            each("When Free", {{"as its ports allow", 0}, {"once a frame", 1}, {"every 10 ms", 10000}, {"every 100 ms", 100000}, {"every second", 1000000}}, t->clock, 3);
+            each("Runs", {{"every tick", 0}, {"every 2nd tick", 1}, {"every 4th tick", 3}, {"every 8th tick", 7}, {"every 60th tick", 59}}, t->skip, 1);
+            each("State", {{"running", 0}, {"paused", 1}}, t->paused, 2);
+            offer("Paths", {{"inputs", 0}, {"outputs", 1}, {"inputs and outputs", 2}}, side_, -1, 1);
+            offer("  Keep", {{"leave as is", leave}, {"all", 0}, {"latest 1", 1}, {"latest 2", 2}, {"latest 4", 4}}, leave, 0, 0);
+            offer("  Send", {{"leave as is", leave}, {"every packet", 0}, {"only changes", 1}}, leave, 0, 1);
+            offer("  When empty", {{"leave as is", leave}, {"as the table", 0}, {"zero", 1}, {"wait", 2}, {"skip", 4}, {"any", 5}}, leave, 0, 2);
+        } else if (path_ >= 0 && path_ < int(g.paths.size())) {
+            const auto& p = g.paths[std::size_t(path_)];
+            for (const auto& x : present_.paths) {
+                if (x.canvas != p.canvas || x.index != p.index) continue;
+                if (p.r.slots) {
+                    Options keep{{"all", 0}};
+                    for (int n : {1, 2, 4, 8}) if (n <= int(p.r.slots)) keep.emplace_back("latest " + std::to_string(n), n);
+                    offer("Keeps", std::move(keep), x.keep, 0, 0);
+                    offer("Sends", {{"every packet", 0}, {"only changes", 1}}, x.on_change, 0, 1);
+                    offer("When empty", {{"as the table", 0}, {"zero", 1}, {"wait", 2}, {"hold", 3}, {"skip", 4}, {"any", 5}}, x.empty, 0, 2);
+                }
+                if (p.canvas < 0) offer("Wire", {{"plugged in", 1}, {"pulled out", 0}}, x.plugged, 0, 3);
+                break;
+            }
+            ends_ = {p.a};
+            if (p.b != p.a) ends_.push_back(p.b);
+            for (std::size_t k = 0; k < ends_.size(); ++k)
+                if (const auto* t = setting(ends_[k])) offer(tail(g.tables[std::size_t(ends_[k])].name, 28) + " runs", runs, t->mode, int(k) + 1, 0);
+        }
+    }
+    void attempt() {
+        policy::Policy change;
+        policy::Path path;
+        std::vector<policy::Table> tables(ends_.size());
+        std::set<int> touched;
+        const auto& g = readings_[0];
+        std::string text;
+        for (const auto& s : draft_) {
+            if (s.part < 0 || s.chosen == s.now) continue;
+            touched.insert(s.part);
+            if (s.part) tables[std::size_t(s.part - 1)].*table_fields[s.field] = s.chosen; else path.*path_fields[s.field] = s.chosen;
+            for (const auto& o : s.options) if (o.second == s.chosen) text += (text.empty() ? "" : ", ") + s.name + ": " + o.first;
+        }
+        if (touched.empty()) { note_ = "Nothing is different"; return; }
+        trial_text_ = text;
+        if (table_ >= 0) {
+            if (touched.count(1)) for (const int t : ends_) {
+                auto r = tables[0];
+                r.canvas = g.tables[std::size_t(t)].canvas; r.module = g.tables[std::size_t(t)].module;
+                change.tables.push_back(r);
+            }
+            if (touched.count(0)) for (const int i : paths_of(ends_)) {
+                const auto& p = g.paths[std::size_t(i)];
+                if (!p.r.slots) continue;
+                auto r = path;
+                r.canvas = p.canvas; r.index = p.index;
+                r.keep = std::min(r.keep, std::int32_t(p.r.slots));
+                change.paths.push_back(r);
+            }
+            if (change.tables.empty() && change.paths.empty()) { note_ = "It has no such paths"; return; }
+            trial_text_ += "  (" + std::to_string(change.tables.size()) + " tables, " + std::to_string(change.paths.size()) + " paths)";
+            order(Kind::apply, std::move(change));
+            return;
+        }
+        if (touched.count(0)) {
+            const auto& p = g.paths[std::size_t(path_)];
+            path.canvas = p.canvas; path.index = p.index;
+            change.paths.push_back(path);
+        }
+        for (std::size_t k = 0; k < tables.size(); ++k)
+            if (touched.count(int(k) + 1)) {
+                const auto& at = g.tables[std::size_t(ends_[k])];
+                tables[k].canvas = at.canvas; tables[k].module = at.module;
+                change.tables.push_back(tables[k]);
+            }
+        order(Kind::apply, std::move(change));
+    }
+
+    // Back to the settings the house was built with: of what is held, or of the whole graph. Tried first, like any change.
+    bool whole_{};
+    void defaults(bool whole) { whole_ = whole; order(Kind::settings); order(Kind::built); }
+    void restore(const policy::Policy& built) {
+        auto change = policy::differing(present_, built);
+        if (!whole_) {
+            if (!hold_ || readings_.empty()) return;
+            const auto& g = readings_[0];
+            std::set<std::pair<int, int>> tables, paths;
+            for (const int t : ends_) tables.emplace(g.tables[std::size_t(t)].canvas, g.tables[std::size_t(t)].module);
+            for (const int i : path_ >= 0 ? std::vector<int>{path_} : paths_of(ends_)) paths.emplace(g.paths[std::size_t(i)].canvas, g.paths[std::size_t(i)].index);
+            std::erase_if(change.tables, [&](const auto& t) { return !tables.count({t.canvas, t.module}); });
+            std::erase_if(change.paths, [&](const auto& p) { return !paths.count({p.canvas, p.index}); });
+        }
+        if (change.tables.empty() && change.paths.empty()) { note_ = "Already as the house was built"; return; }
+        trial_text_ = "defaults for " + std::to_string(change.tables.size()) + " tables and " + std::to_string(change.paths.size()) + " paths";
+        order(Kind::apply, std::move(change));
+    }
+
+    // ---- the picture -------------------------------------------------------------------------------------------------
+    static constexpr Color white{1, 1, 1, 1}, soft{.78f, .78f, .82f, 1}, dim{.55f, .55f, .6f, 1}, green{.37f, .88f, .54f, 1}, amber{1, .77f, .42f, 1},
+                           red{.92f, .22f, .24f, 1};
+    float button(float x, float y, const std::string& text, Color ink, std::function<void(int)> act) {
+        auto& s = *scene_;
+        const float w = s.width(text) + 16;
+        const bool over = mx_ >= x && mx_ < x + w && my_ >= y && my_ < y + 24;
+        s.box(x, y, w, 24, over ? Color{.3f, .3f, .36f, 1} : Color{.16f, .16f, .19f, 1});
+        s.text(x + 8, y + 2, text, ink);
+        hits_.push_back({x, y, w, 24, std::move(act)});
+        return x + w + 8;
+    }
+    std::string named(int i) const { return i ? readings_[std::size_t(i)].label : "LIVE now"; }
+    static std::string told(const Reading& g, const Path& p) {
+        static constexpr const char* empties[]{"as the table", "zero", "wait", "hold", "skip", "any"};
+        const auto& r = p.r;
+        return metric(g.pps(p)) + " packets/s   " + metric(g.bps(p)) + " B/s" + (r.writes ? " (" + metric(double(r.bytes) / double(r.writes)) + " B each)" : "") +
+               "   waiting " + number(r.feeds ? double(r.occupancy_sum) / double(r.feeds) : 0., "%.1f") + " of " + std::to_string(r.slots) + ", full " +
+               number(100 * Reading::full(p), "%.1f") + "%   refused " + std::to_string(r.refused) + "   dropped " + std::to_string(r.dropped) + "   [" +
+               (r.keep ? "latest " + std::to_string(r.keep) : std::string("keeps all")) + (r.on_change ? ", delta-only" : "") + ", empty: " +
+               empties[std::clamp(int(r.empty), 0, 5)] + "]";
+    }
+    // How each path looks: its colour, width and comets, and whether it is lit.
+    void dress(const Reading& g, const Reading* old) {
+        double top = 1, wide = 1;
+        for (const auto& p : g.paths) { top = std::max(top, g.pps(p)); wide = std::max(wide, g.bps(p)); }
+        const auto log = [](double v, double m) { return float(std::log10(1 + v) / std::log10(1 + m)); };
+        constexpr std::size_t per = (steps + 1) * 2;
+        std::vector<float> look, lit;
+        look.reserve(g.paths.size() * per * 8);
+        lit.reserve(g.paths.size() * per);
+        for (std::size_t i = 0; i < g.paths.size(); ++i) {
+            const auto& p = g.paths[i];
+            const double pps = g.pps(p), bps = g.bps(p);
+            Color c{78 / 255.f, 78 / 255.f, 88 / 255.f, 1};
+            if (old) {
+                const auto& q = old->paths[i];
+                if (pps > 0 || old->pps(q) > 0) c = mix(.5f + float(std::log10((bps + 1) / (old->bps(q) + 1))) / 2, changed);
+            } else if (pps > 0) c = mix(log(pps, top), traffic);
+            const float one[8]{c[0], c[1], c[2], bps > 0 ? .8f + 5.2f * std::pow(log(bps, wide), 1.6f) : .7f, float(pps),
+                               float(std::fmod(double(i) * .618, 1.)), Reading::alert(p) ? 1.f : 0.f, pps > 0 ? 1.f : 0.f};
+            for (std::size_t k = 0; k < per; ++k) look.insert(look.end(), one, one + 8);
+            lit.insert(lit.end(), per, in_focus(int(i)) ? 1.f : .06f);
+        }
+        scene_->carried(look);
+        scene_->lit(lit);
+    }
+    void picture() {
+        try {
+            if (!scene_) { auto made = std::make_unique<Scene>(); made->open(); scene_ = std::move(made); shape_.reset(); }
+            else if (!scene_->current()) throw std::runtime_error("The graph view lost its context");
+            const int w = std::clamp(width_, 640, 2560), h = std::clamp(height_, 400, 1440);
+            compose(w, h);
+            const float time = std::chrono::duration<float>(Clock::now() - began_).count();
+            const auto made = scene_->draw(w, h, turn_, cx_, cy_, radius_, zoom_, time);
+            if (made && !put(out_picture, made)) nodus_tensor_destroy(made);
+            scene_->leave();
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "graph view: %s\n", e.what());
+            scene_.reset();
+            open_ = false;   // the camera comes back
+        }
+    }
+    void compose(int w, int h) {
+        auto& s = *scene_;
+        hits_.clear();
+        const float side = w < 900 ? 0.f : std::min(420.f, float(w) * .32f);
+        list_x_ = float(w) - side;
+        const float a = std::cos(yaw_), b = std::sin(yaw_), c = std::cos(pitch_), d = std::sin(pitch_);
+        turn_ = {a, b * c, b * d, -b, a * c, a * d, 0, -d, c};
+        cx_ = list_x_ / 2 + px_;
+        cy_ = float(h) / 2 + 40 + py_;
+        radius_ = (std::min(list_x_, float(h) - 84) / 2 - 34) * zoom_ * .92f;
+        const auto* g = main();
+        if (!g) {
+            s.text(20, 20, "Asking the house for its readings...   F9 goes back", soft);
+            s.text(20, 44, note_, amber);
+            return;
+        }
+        if (!shape_ || !shaped_->same_graph(*g)) {
+            shape_ = std::make_unique<Shape>(*g);
+            shaped_ = *g;
+            s.shape(*shape_);
+            table_ = path_ = -1; hold_ = false; stale_ = true;
+            draft_.clear();
+        }
+        const auto* old = peer();
+        if (!hold_) { const auto at = my_ > 84 && before_.devices.mouse_captured != 0. ? pick() : std::pair{-1, -1}; look(at.first, at.second, false); }
+        if (stale_) { dress(*g, old); stale_ = false; }
+
+        // The tree under the curves, the tables over them.
+        for (const auto& n : shape_->nodes) {
+            const V from = seen(n.p);
+            const Color ink = n.canvas || n.holder >= 0 ? Color{.59f, .59f, .75f, .28f} : Color{.47f, .47f, .59f, .13f};
+            for (int k : n.kids) if (k >= 0) { const V to = seen(shape_->nodes[std::size_t(k)].p); Scene::line(s.back, from[0], from[1], to[0], to[1], 1, ink); }
+        }
+        const bool focused = table_ >= 0 || path_ >= 0 || !find_.empty();
+        std::set<int> near_to;
+        if (focused) for (std::size_t i = 0; i < g->paths.size(); ++i) if (in_focus(int(i))) { near_to.insert(g->paths[i].a); near_to.insert(g->paths[i].b); }
+        if (table_ >= 0) near_to.insert(table_);
+        double own = 1e-9;
+        for (const auto& t : g->tables) if (t.kids.empty()) own = std::max(own, t.seconds);
+        const float room = std::sqrt(4 * 3.1415927f * std::sin(band) / float(g->tables.size())) * radius_;
+        std::vector<std::array<float, 3>> used;
+        const auto label = [&](const std::string& text, float x, float y, Color ink) {
+            const float tw = s.width(text);
+            x = std::clamp(x, 3.f, std::max(3.f, list_x_ - tw - 3));
+            y -= 10;
+            for (const auto& u : used) if (std::fabs(u[1] - y) < 18 && x < u[0] + u[2] + 5 && u[0] < x + tw + 5) return;
+            used.push_back({x, y, tw});
+            s.box(x - 3, y, tw + 6, 19, {.04f, .04f, .06f, .74f});
+            s.text(x, y, text, ink);
+        };
+        std::vector<std::pair<V, int>> dots;
+        for (std::size_t t = 0; t < g->tables.size(); ++t) dots.emplace_back(seen(shape_->nodes[std::size_t(shape_->leaf[t])].p), int(t));
+        for (const auto& [q, t] : dots) {
+            const auto& of = g->tables[std::size_t(t)];
+            s.disc(q[0], q[1], std::min(2.4f, .7f + room * .03f) + 5 * std::sqrt(float((of.kids.empty() ? of.seconds : 0) / own)),
+                   {.91f, .91f, .93f, focused && !near_to.count(t) ? .14f : std::clamp(.62f + .5f * q[2], .22f, 1.f)});
+        }
+        if (!focused) {
+            std::vector<const Node*> heads;
+            for (const auto& n : shape_->nodes) if (n.holder >= 0) heads.push_back(&n);
+            std::stable_sort(heads.begin(), heads.end(), [](const Node* x, const Node* y) { return x->size > y->size; });
+            for (const auto* n : heads) if (std::sqrt(float(n->size)) * room >= 70) {
+                const V q = seen(n->p);
+                const auto text = tail(g->tables[std::size_t(n->holder)].name, 28);
+                label(text, q[0] - s.width(text) / 2, q[1], white);
+            }
+        }
+        std::stable_sort(dots.begin(), dots.end(), [](const auto& x, const auto& y) { return x.first[2] > y.first[2]; });
+        for (const auto& [q, t] : dots)
+            if ((near_to.count(t) && near_to.size() <= 80) || (!focused && room > 46 && q[2] > -.2f)) label(tail(g->tables[std::size_t(t)].name, 34), q[0] + 7, q[1], soft);
+        bar(*g, old, w);
+        if (side > 0) list(*g, w, h);
+        if (hold_ || trial_ || live()) panel(h);
+        if (before_.devices.mouse_captured == 0.) s.text(20, float(h) - 28, "Click the window to use the mouse", amber);
+        // The mouse, which the shell holds.
+        for (const auto& [wide, ink] : {std::pair{4.f, Color{0, 0, 0, .8f}}, std::pair{2.f, white}}) {
+            Scene::line(s.front, mx_ - 9, my_, mx_ + 9, my_, wide, ink);
+            Scene::line(s.front, mx_, my_ - 9, mx_, my_ + 9, wide, ink);
+        }
+    }
+    static int cycle(int v, int way, int n) { return (v + way + n) % n; }
+    void bar(const Reading& g, const Reading* old, int w) {
+        auto& s = *scene_;
+        s.box(0, 0, float(w), 84, {.09f, .09f, .11f, .92f});
+        float x = 12;
+        x = button(x, 6, "A: " + named(a_), a_ ? amber : green, [this](int way) { a_ = cycle(a_, way, int(readings_.size())); stale_ = true; });
+        x = button(x, 6, "B: " + named(b_), b_ ? amber : green, [this](int way) { b_ = cycle(b_, way, int(readings_.size())); stale_ = true; });
+        static constexpr const char* views[]{"Edges of A", "Edges of B", "Edges, B against A"};
+        x = button(x, 6, std::string("View: ") + views[view_], white, [this](int way) { view_ = cycle(view_, way, 3); stale_ = true; });
+        x = button(x, 6, "Hold this reading as A", white, [this](int) {
+            auto kept = readings_[0];
+            const auto now = std::time(nullptr);
+            std::tm at{};
+            localtime_s(&at, &now);
+            char text[32];
+            std::strftime(text, sizeof text, "Held %H:%M:%S", &at);
+            kept.label = text;
+            if (readings_.size() > 9) readings_.erase(readings_.begin() + 1);
+            readings_.push_back(std::move(kept));
+            a_ = int(readings_.size()) - 1; b_ = 0; view_ = change_b; stale_ = true;
+        });
+        const auto span = [](double v) { return v < 60 ? number(v, "%.0f s") : number(v / 60, "%.0f min"); };
+        x = button(x, 6, "Every " + span(spacings[every_]), white, [this](int way) { every_ = cycle(every_, way, int(std::size(spacings))); });
+        x = button(x, 6, "Average: " + (widths[over_] ? "last " + span(widths[over_]) : std::string("each update")), white,
+                   [this](int way) { over_ = cycle(over_, way, int(std::size(widths))); });
+        s.text(x + 4, 8, s.fit("F9 back   Shift+mouse or arrows turn   wheel zooms   type to find", float(w) - x - 12), dim);
+        std::string first, second;
+        if (path_ >= 0) {
+            const auto& p = g.paths[std::size_t(path_)];
+            first = g.tables[std::size_t(p.a)].name + "  ->  " + g.tables[std::size_t(p.b)].name + (p.canvas >= 0 ? "" : p.plugged ? "  (wire between canvases)" : "  (wire, pulled out)");
+            second = told(g, p);
+            if (old) { const auto& q = old->paths[std::size_t(path_)]; second = "A: " + metric(old->pps(q)) + " packets/s, " + metric(old->bps(q)) + " B/s     B: " + second; }
+        } else if (table_ >= 0) {
+            const auto& t = g.tables[std::size_t(table_)];
+            static constexpr const char* modes[]{"as the graph", "Sequential", "Pooled", "Slip", "Free"};
+            first = t.name + "   runs " + modes[std::clamp(t.mode, -1, 3) + 1] + "   " + (t.runs ? number(1e6 * t.seconds / double(t.runs), "%.1f us/run") : std::string("no runs"));
+            second = "rows: " + t.rows;
+        } else {
+            double moving = 0, bytes = 0;
+            for (const auto& p : g.paths) { moving += p.r.writes > 0; bytes += g.bps(p); }
+            first = number(moving, "%.0f") + " of " + std::to_string(g.paths.size()) + " paths moving, " + metric(bytes) + " B/s over " + number(g.run, g.run < 10 ? "%.1f s.   " : "%.0f s.   ") +
+                    (old ? "Colour: bytes/s, blue less than A, orange more." : "Colour: packets/s, violet few, yellow many.") + " Width: bytes/s. Red: full or refusing.";
+            second = view_ == change_b && !old ? "A was held from a graph that has since changed, so the two cannot be compared" :
+                     "Measuring took " + number(g.ticks > 0 ? 1e6 * g.looking / g.ticks : 0, "%.0f") + " us a tick (" + number(g.run > 0 ? 100 * g.looking / g.run : 0, "%.2f") +
+                     "% of the time), not counted in the tables";
+        }
+        s.text(12, 36, s.fit(first, float(w) - 24), white);
+        s.text(12, 58, s.fit(second, float(w) - 24), soft);
+    }
+    void list(const Reading& g, int w, int h) {
+        auto& s = *scene_;
+        const float x = list_x_, wide = float(w) - x;
+        s.box(x, 84, wide, float(h) - 84, {.08f, .08f, .1f, .94f});
+        s.text(x + 10, 91, find_.empty() ? "Type to find a table" : s.fit("Find: " + find_, wide - 150), find_.empty() ? dim : white);
+        static constexpr const char* sorts[]{"Bytes/s", "Packets/s", "Full"};
+        button(x + wide - 130, 89, std::string("By ") + sorts[sort_], white, [this](int way) { sort_ = cycle(sort_, way, 3); });
+        const auto value = [&](const Path& p) { return sort_ == 0 ? g.bps(p) : sort_ == 1 ? g.pps(p) : Reading::full(p); };
+        std::vector<std::pair<double, int>> order;
+        for (std::size_t i = 0; i < g.paths.size(); ++i) if (found(g.paths[i])) order.emplace_back(-value(g.paths[i]), int(i));
+        std::sort(order.begin(), order.end());
+        // Tables first: those the word finds, the shortest names first, or with no word the ones that hold the whole graph.
+        std::vector<std::pair<std::size_t, int>> tables;
+        for (std::size_t t = 0; t < g.tables.size(); ++t)
+            if (find_.empty() ? g.tables[t].canvas == 0 && !g.tables[t].kids.empty() : named_like(int(t))) tables.emplace_back(g.tables[t].name.size(), int(t));
+        std::sort(tables.begin(), tables.end());
+        if (tables.size() > 6) tables.resize(6);
+        float top = 120;
+        for (const auto& [size, t] : tables) {
+            if (t == table_ || (mx_ >= x && my_ >= top && my_ < top + 24)) s.box(x, top, wide, 24, {.2f, .2f, .25f, 1});
+            const auto& of = g.tables[std::size_t(t)];
+            const std::string kind = of.kids.empty() ? "table" : "canvas";
+            s.text(x + 10, top + 2, s.fit(tail(of.name, 60), wide - s.width(kind) - 34), white);
+            s.text(x + wide - s.width(kind) - 10, top + 2, kind, dim);
+            hits_.push_back({x, top, wide, 24, [this, t](int way) { if (way > 0) look(t, -1, true); else look(-1, -1, false); }});
+            top += 24;
+        }
+        const int rows = std::max(1, (h - int(top) - 4) / 24);
+        scroll_ = std::clamp(scroll_, 0, std::max(0, int(order.size()) - rows));
+        for (int k = 0; k < rows && k + scroll_ < int(order.size()); ++k) {
+            const int i = order[std::size_t(k + scroll_)].second;
+            const auto& p = g.paths[std::size_t(i)];
+            const float y = top + float(k) * 24;
+            if (i == path_ || (mx_ >= x && my_ >= y && my_ < y + 24)) s.box(x, y, wide, 24, {.2f, .2f, .25f, 1});
+            const bool alert = Reading::alert(p);
+            s.box(x, y + 2, 3, 20, alert ? red : p.r.writes ? Color{.25f, .45f, .95f, 1} : Color{.3f, .3f, .34f, 1});
+            const auto numbers = metric(g.bps(p)) + " B/s   " + metric(g.pps(p)) + "/s";
+            s.text(x + 10, y + 2, s.fit(tail(g.tables[std::size_t(p.a)].name, 60) + " -> " + tail(g.tables[std::size_t(p.b)].name, 60), wide - s.width(numbers) - 34), alert ? amber : soft);
+            s.text(x + wide - s.width(numbers) - 10, y + 2, numbers, dim);
+            hits_.push_back({x, y, wide, 24, [this, i](int way) { if (way > 0) look(-1, i, true); else look(-1, -1, false); }});
+        }
+    }
+    void panel(int h) {
+        auto& s = *scene_;
+        const bool may = live() && hold_ && !trial_;
+        const float tall = 48 + 26 * float(may ? std::max<std::size_t>(1, draft_.size()) : 1), y0 = float(h) - tall - 40, wide = std::min(560.f, list_x_ - 24);
+        s.box(12, y0, wide, tall, {.11f, .11f, .14f, .96f});
+        hits_.push_back({12, y0, wide, tall, [](int) {}});
+        const float foot = y0 + tall - 32;
+        if (!hold_ && !trial_) {
+            s.text(24, y0 + 10, "Select a table or path to change it.", soft);
+            const float x = button(24, foot, "Load all defaults", white, [this](int) { note_.clear(); defaults(true); });
+            s.text(x + 4, foot + 2, note_, amber);
+            return;
+        }
+        if (trial_) {
+            s.text(24, y0 + 10, s.fit("On trial: " + trial_text_, wide - 24), white);
+            float x = button(24, foot, "Keep it", green, [this](int) { order(Kind::keep); });
+            x = button(x, foot, "Undo now", white, [this](int) { order(Kind::undo); });
+            s.text(x + 4, foot + 2, number(std::max(0., std::ceil(std::chrono::duration<double>(trial_end_ - Clock::now()).count())), "undone in %.0f s"), amber);
+            return;
+        }
+        if (!may || draft_.empty()) {
+            s.text(24, y0 + 10, may ? "Reading its settings..." : "A held reading cannot be changed. Show the live one to edit.", soft);
+            s.text(24, foot + 2, note_, amber);
+            return;
+        }
+        for (std::size_t k = 0; k < draft_.size(); ++k) {
+            const auto& f = draft_[k];
+            const float y = y0 + 8 + 26 * float(k);
+            s.text(24, y + 2, s.fit(f.name, 235), soft);
+            std::string now;
+            for (const auto& o : f.options) if (o.second == f.chosen) now = o.first;
+            button(270, y, "<  " + now + "  >", f.chosen == f.now ? white : amber, [this, k](int way) {
+                if (k >= draft_.size()) return;
+                auto& e = draft_[k];
+                const int n = int(e.options.size());
+                for (int i = 0; i < n; ++i) if (e.options[std::size_t(i)].second == e.chosen) { e.chosen = e.options[std::size_t(cycle(i, way, n))].second; break; }
+                if (e.part >= 0) return;
+                if (e.field) { side_ = e.now = e.chosen; return; }
+                inside_ = e.chosen != 0;
+                settle();
+            });
+        }
+        float x = button(24, foot, "Try for 15 s", white, [this](int) { attempt(); });
+        x = button(x, foot, "Load default", white, [this](int) { note_.clear(); defaults(false); });
+        s.text(x + 4, foot + 2, note_, amber);
+    }
+};
+}  // namespace
+ITool* make_graph_view() { return new GraphView; }
+}  // namespace studio::graph_view

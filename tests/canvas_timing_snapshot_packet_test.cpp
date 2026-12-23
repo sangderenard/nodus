@@ -18,6 +18,8 @@ int main() {
     CHECK(h.tag == 909 && h.a == 1 && h.module == -1 && valid_timing_request(h));
     h.a = 2;
     CHECK(is_timing_request(h) && !valid_timing_request(h));
+    const auto readings = timing_request(5, true, true);
+    CHECK(parse(readings.data(), readings.size(), h, text, data) && h.b == 1 && valid_timing_request(h));
     const auto observation = timing_request(17);
     CHECK(parse(observation.data(), observation.size(), h, text, data) && h.a == 0 && valid_timing_request(h));
     const auto ordinary = nodus::canvas_hook::request(Op::SetPaused, 18, 0, -1, 1, -1, "", nullptr, 0);
@@ -85,6 +87,24 @@ int main() {
     CHECK(reply.tag == 909 && back.tables.size() == 3);   // a refused frame never replaces last good state
     snapshot.tables[0].head.wall_seconds = std::numeric_limits<double>::quiet_NaN();
     CHECK(!encode_timing_snapshot(result, snapshot, damaged));
+    // With the meter's readings: every one arrives, and a packet cut anywhere is refused.
+    TimingSnapshot plain;
+    plain.header.flags = timing_readings;
+    plain.canvases.push_back({-1, -1, -1, 1, 0});
+    plain.tables.push_back({{0, 3, 1e-3, 0, 0, 1, timing_table_measured, 0, 0}, "one"});
+    plain.edges.push_back({0, 0, 1, 0, 2, 0});
+    plain.wires.push_back({0, 0, 3, -1, 0, 4, 0});
+    CHECK(!encode_timing_snapshot({kResultMagic, uint32_t(Op::TimingSnapshot), 1, 1, 1}, plain, bytes));
+    plain.edge_readings.push_back({10, 9, 8, 7000, 6, 5, 4, 3, 2, 64, 1, 1, 4, 0, true, true, false});
+    plain.wire_readings.push_back({1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, true, false, true});
+    plain.canvas_meter_ns = {77}; plain.wires_meter_ns = 5; plain.observe_ns = 6; plain.tensor_ns = 21.5; plain.clock_ns = 18.;
+    CHECK(encode_timing_snapshot({kResultMagic, uint32_t(Op::TimingSnapshot), 1, 1, 1}, plain, bytes));
+    Result answered; TimingSnapshot told;
+    CHECK(decode_timing_snapshot(bytes.data(), bytes.size(), answered, told));
+    CHECK(told.edge_readings.size() == 1 && told.edge_readings[0].bytes == 7000 && told.edge_readings[0].slots == 64 &&
+          told.edge_readings[0].tensor && !told.edge_readings[0].joined && told.edge_readings[0].empty == 4);
+    CHECK(told.wire_readings.size() == 1 && told.wire_readings[0].joined && told.canvas_meter_ns[0] == 77 && told.tensor_ns == 21.5);
+    for (size_t n = 0; n < bytes.size(); ++n) CHECK(!decode_timing_snapshot(bytes.data(), n, answered, told));
     std::puts("TimingSnapshot packet round-trip and rejection checks passed");
     return 0;
 }

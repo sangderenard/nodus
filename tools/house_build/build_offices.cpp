@@ -1447,10 +1447,13 @@ void lay_data_dish(HouseBuild& h) {
     if(!manifest)throw std::runtime_error("Cannot save native data dish port directory");
     if(h.has("map_native_head_peer"))lay_head_transport(h,canvas);
     refresh(machine);
-    const int policy=h.table(h.top,policy_table_name);
-    h.table_class(h.top,policy,classed("DataDishNetwork"));
-    h.power_board(h.top,policy,always_on(),{});
-    connect_policy_port(h.top,policy,h.row(h.top,policy,"tcp_byte_stream",saved(policy_stream_config())));
+    for(const auto& link:{page_policy,head_policy}) {
+        if(link.port==head_policy.port&&!h.has("map_native_head_peer"))continue;
+        const int policy=h.table(h.top,link.table);
+        h.table_class(h.top,policy,classed("DataDishNetwork"));
+        h.power_board(h.top,policy,always_on(),{});
+        connect_policy_port(h.top,policy,h.row(h.top,policy,"tcp_byte_stream",saved(policy_stream_config(link))),link);
+    }
 }
 
 }  // namespace
@@ -1482,6 +1485,7 @@ void build_device_peer(HouseBuild& house,const std::filesystem::path& file) {
             edge(canvas,sounds.table,contact(sounds.row,1),unpack.table,contact(unpack.row,0),tensors,"audio packet");
             port_out(canvas,nodus_shell_audio,unpack.table,contact(unpack.row,1),tensors);
         }
+        if(const auto view=peer.tool_id("graph_view");!view.empty())lay_graph_view(canvas,view.c_str(),peer.tool_id("tcp_byte_stream").c_str());
         if(!nodus_headless_save_file(canvas,file.string().c_str()))throw std::runtime_error("Cannot save the device peer canvas");
         nodus_headless_destroy(peer.top);
     } catch(...) {
