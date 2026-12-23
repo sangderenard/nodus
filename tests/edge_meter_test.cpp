@@ -167,6 +167,12 @@ int main(int argc, char** argv) {
     CHECK(nodus_headless_meter_edges(top, 20, "after") == paths);   // asked again: the lease is longer, the readings go on
     tick(22, 250);
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    // The table holding the room runs Free: the room and the machine in it are still read, and it runs on.
+    CHECK(nodus_headless_set_module_exec_mode(top, holder, 3) && nodus_headless_meter_edges(top, 20, "free") == paths);
+    for (int k = 0; k < 24; ++k) { tick(1, 250); std::this_thread::sleep_for(std::chrono::milliseconds(3)); }
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    int32_t mode = -1;
+    CHECK(nodus_headless_get_module_exec_mode(top, holder, &mode) && mode == 3);
     CHECK(nodus_headless_graph_report_finish(top, 1));
     const std::string text = read(page);
     const auto entry_of = [&](const char* id) {
@@ -175,6 +181,10 @@ int main(int argc, char** argv) {
     };
     const std::string before = entry_of("run/before"), after = entry_of("run/after"), whole = entry_of("run");
     CHECK(!before.empty() && !after.empty() && !whole.empty());
+    const std::string free = entry_of("run/free");
+    const bool nested = free.find("room/machine") != std::string::npos;
+    CHECK(nested);
+    std::printf("%s a canvas under a Free table is read\n", nested ? "ok  " : "FAIL");
     CHECK(before.find("\"ticks\":30") != std::string::npos);
     // The feed's edge: flags 3 (metered, tensors), 30 ticks, every packet, 1,000 bytes each.
     const std::string fed = "[3,30," + std::to_string(in_window) + ",";

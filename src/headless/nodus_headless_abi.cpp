@@ -3475,8 +3475,26 @@ namespace {
 // canvas operators, and its result goes out on the port's result edge (destroyed if that edge refuses it).
 // The timing request is serviced here too. This observer reads the scheduler's existing, locked counters and
 // the declared topology. It never waits on or advances the graph and its result is copied bytes.
+// Canvases whose Free workers were stopped for a change or a look; they start again on the canvas's next tick.
+struct PolicySuspension {
+    std::vector<NodusHeadlessGraph*> canvases;
+    bool ok = true;
+    // A canvas's tables may be run by a Free table above it, so the workers above it stop first.
+    void hold(NodusHeadlessGraph* g) {
+        if (!g || !ok) return;
+        hold(g->parent);
+        if (!ok || !gp_canvas_free_workers_running(g->ctx)) return;
+        if (gp_canvas_suspend_workers(g->ctx)) canvases.push_back(g);
+        else ok = false;
+    }
+    ~PolicySuspension() {
+        for (auto it = canvases.rbegin(); it != canvases.rend(); ++it) gp_canvas_resume_workers((*it)->ctx);
+    }
+};
+
 struct TimingObservation {
     nodus::canvas_hook::TimingSnapshot snapshot;
+    PolicySuspension held;      // while the meter is on, a canvas under a Free table is read too: its stepping waits
     std::map<NodusHeadlessGraph*, int32_t> ordinals;   // temporary host-only map used to number wire endpoints
     bool enable = false;
     bool meter = false;         // the edge meter is on: copy each path's readings and settings
@@ -3551,9 +3569,11 @@ struct TimingObservation {
                     row.name.resize(size_t(needed));
                 }
                 if (canvas_holder(row.name)) {
-                    // A Free holder may be passing its tick to the child right now. Its own ledger is safe to
-                    // read, but do not touch its live row or child topology. Report the omission explicitly.
-                    if (t.mode == 3) {
+                    // A Free holder may be passing its tick to the child right now. For a viewer its workers wait
+                    // for the reading; otherwise its own ledger is safe to read, but its live row and the child's
+                    // topology are not touched, and the omission is reported.
+                    if (t.mode == 3 && meter) held.hold(g);
+                    if (t.mode == 3 && (!meter || !held.ok)) {
                         t.flags |= timing_table_nested_unavailable;
                         partial();
                     } else if (auto* nested = static_cast<NodusHeadlessGraph*>(gp_canvas_row_nested_canvas(g->ctx, m, r))) {
@@ -3663,23 +3683,6 @@ void report_graph_checkpoint(NodusHeadlessGraph* g, std::chrono::steady_clock::t
 }
 
 // ---- graph policy (graph_policy.h): run modes and edge and port contracts as numbers, one change for the tree ----
-
-// Canvases whose Free workers were stopped for a change; they start again on the canvas's next tick.
-struct PolicySuspension {
-    std::vector<NodusHeadlessGraph*> canvases;
-    bool ok = true;
-    // A canvas's tables may be run by a Free table above it, so the workers above it stop first.
-    void hold(NodusHeadlessGraph* g) {
-        if (!g || !ok) return;
-        hold(g->parent);
-        if (!ok || !gp_canvas_free_workers_running(g->ctx)) return;
-        if (gp_canvas_suspend_workers(g->ctx)) canvases.push_back(g);
-        else ok = false;
-    }
-    ~PolicySuspension() {
-        for (auto it = canvases.rbegin(); it != canvases.rend(); ++it) gp_canvas_resume_workers((*it)->ctx);
-    }
-};
 
 // The canvases in the order a TimingSnapshot numbers them, and the fingerprint of everything an index can name.
 struct PolicyTopology {
