@@ -6,7 +6,7 @@
 # SHARE_GRAPH=1 in front of start also lets the other instance look at this one's graph (read only); it is off otherwise.
 # The hub link meets the other instance at its UDP broker. The work cable has no key here: it is asked for over the hub.
 set -euo pipefail
-unit=nodus-worker
+unit=${WORKER_UNIT:-nodus-worker}   # another name runs a second worker beside the first
 case "${1:-}" in
   start)
     [ $# -eq 10 ] || [ $# -eq 11 ] || { sed -n '2,8p' "$0"; exit 2; }

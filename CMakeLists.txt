@@ -952,6 +952,14 @@ target_link_libraries(row_travel_test PRIVATE nodus_headless nodus_tensor_core c
 target_compile_features(row_travel_test PUBLIC cxx_std_20)
 target_compile_definitions(row_travel_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
 add_dependencies(row_travel_test nodus_row_build)
+# Tables compiled into one row and back (include/fused_rows.h), against the same tables running apart.
+add_executable(fuse_test tests/fuse_test.cpp)
+target_include_directories(fuse_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(fuse_test PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
+target_compile_features(fuse_test PUBLIC cxx_std_20)
+target_compile_definitions(fuse_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
+add_test(NAME fuse_test COMMAND fuse_test)
+
 add_test(NAME row_travel_test COMMAND row_travel_test ${CMAKE_CURRENT_BINARY_DIR}/row-travel $<TARGET_FILE:nodus_row_build>)
 
 # The edge meter: every edge and wire of a tree listened to, on the graph page, for its cost. Run it with a work folder.

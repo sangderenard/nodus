@@ -1,0 +1,133 @@
+// fuse_test: a line of tables compiled into one row (nodus_headless_fuse_tables), and put back.
+//   1 the same tensors, in order, before, during and after; none lost to the fused row, none left over
+//   2 rows of the same class name, and a row that works on its own ports, live side by side in it
+//   3 what cannot be one row is refused, and nothing is touched
+//   4 it is timed against the tables apart: us a tick, and ticks from in to out
+#include "nodus_headless_abi.h"
+#include "common/tensors/abstraction/tensor_abi.h"
+
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+static int failures = 0;
+#define CHECK(c) do { if (!(c)) { std::printf("FAIL %d %s\n", __LINE__, #c); ++failures; } } while (0)
+using Clock = std::chrono::steady_clock;
+
+int main() {
+    const std::string repo = NODUS_REPO_ROOT;
+    auto* g = nodus_headless_create();
+    const auto build = [&](const char* name) {
+        char id[1024] = {};
+        CHECK(nodus_headless_build_plugin_source((repo + "/tests/fixtures/" + name + ".cpp").c_str(), repo.c_str(), (repo + "/module_library").c_str(), id, sizeof(id)));
+        return std::string(id);
+    };
+    const auto widen = build("chain_widen"), narrow = build("chain_narrow"), keep = build("keep_row");
+    const int32_t type = nodus_headless_abstract_tensor_type_id();
+    const auto table = [&](const char* label, const std::string& id, bool ports) {
+        GP_CanvasModuleDesc d{};
+        d.w = 200; d.h = 100;
+        std::snprintf(d.label, sizeof(d.label), "%s", label);
+        const int32_t m = nodus_headless_add_module(g, &d);
+        std::vector<GP_CanvasModuleRowDesc> rows;
+        if (!ports) rows.push_back({0, 0, 1, 0, nullptr});
+        rows.push_back({1, 0, 0, 1, id.c_str()});
+        if (!ports) rows.push_back({2, 0, 1, 0, nullptr});
+        CHECK(m >= 0 && nodus_headless_set_module_rows(g, m, rows.data(), int(rows.size())));
+        if (!ports) CHECK(nodus_headless_set_module_stack_contract(g, m, 1) && nodus_headless_set_port_empty(g, m, 0, 5));
+        return m;
+    };
+    const auto lay = [&](int32_t a, int32_t ac, int32_t b, int32_t bc) {
+        const GP_CanvasEdgeDesc e{a, ac, b, bc};
+        const NodusHeadlessFifoConfig fifo{8, 64, 0, type, 2, 0, 0};
+        const int32_t edge = nodus_headless_add_edge(g, &e, 0);
+        CHECK(edge >= 0 && nodus_headless_configure_edge_fifo(g, edge, &fifo));
+        return edge;
+    };
+    // widen -> narrow -> keep -> widen -> narrow -> ... : each pair of the line leaves the values as they were, plus .075
+    const int32_t in = nodus_headless_declare_canvas_port(g, "given", GP_CANVAS_PORT_IN, 0), out = nodus_headless_declare_canvas_port(g, "made", GP_CANVAS_PORT_OUT, 0);
+    const int32_t root = nodus_headless_canvas_root_module(g);   // there once a port is declared
+    std::vector<int32_t> line;
+    const int pairs = 4, row_port = GP_CANVAS_ROW_PORT_CONTACT_BASE;
+    int32_t from = root, contact = in;
+    for (int k = 0; k < pairs; ++k) {
+        const int32_t w = table(("widen " + std::to_string(k)).c_str(), widen, false), n = table(("narrow " + std::to_string(k)).c_str(), narrow, false);
+        lay(from, contact, w, 0); lay(w, 1, n, 0);
+        line.push_back(w); line.push_back(n);
+        from = n; contact = 1;
+        if (k == 1) {
+            const int32_t p = table("keep", keep, true);
+            lay(n, 1, p, row_port);
+            line.push_back(p);
+            from = p; contact = row_port + 1;
+        }
+    }
+    lay(from, contact, root, out);
+
+    int sent = 0, came = 0, wrong = 0;
+    const auto give = [&] {
+        std::vector<double> v(16);
+        for (int i = 0; i < 16; ++i) v[size_t(i)] = sent + i * .01;
+        const uint64_t shape[1] = {v.size()};
+        const uint64_t h = nodus_tensor_create(NODUS_DTYPE_F64, 1, shape);
+        nodus_tensor_write(h, 0, v.data(), v.size() * 8);
+        if (nodus_headless_canvas_port_publish(g, "given", &h, sizeof(h))) ++sent; else nodus_tensor_destroy(h);
+    };
+    const auto step = [&] {
+        nodus_headless_step(g, 1. / 60.);
+        uint64_t h = 0;
+        for (size_t n = 0; nodus_headless_canvas_port_consume(g, "made", &h, sizeof(h), &n) && h; h = 0) {
+            std::vector<double> v(16);
+            const bool read = nodus_tensor_read(h, 0, v.data(), v.size() * 8) == int64_t(v.size() * 8);
+            nodus_tensor_destroy(h);
+            bool good = read;
+            for (int i = 0; good && i < 16; ++i) good = std::abs(v[size_t(i)] - (came + i * .01 + pairs * .075)) < 1e-9;
+            wrong += !good; ++came;
+        }
+    };
+    const auto drain = [&] { int ticks = 0; while (came < sent && ticks < 500) { step(); ++ticks; } return ticks; };
+    const auto tensors = [] { int n = 0; for (uint64_t id = 1; id <= 65536; ++id) { NodusTensorDesc d{}; n += nodus_tensor_describe(id, &d) == NODUS_OK; } return n; };
+    const auto measure = [&](const char* what) {
+        drain();
+        give();
+        const int ticks = drain(), n = 3000, before = came;
+        const auto began = Clock::now();
+        for (int i = 0; i < n; ++i) { give(); step(); }
+        const double us = std::chrono::duration<double, std::micro>(Clock::now() - began).count() / n;
+        drain();
+        std::printf("%-22s %7.1f us a tick at one item a tick, %d ticks from in to out, %d items\n", what, us, ticks, came - before);
+        return us;
+    };
+    const int before = tensors();
+    const double apart = measure("apart");
+    CHECK(came == sent && !wrong);
+    char why[600] = {};
+    const auto fuse = [&](std::vector<int32_t> m) { why[0] = 0; return nodus_headless_fuse_tables(g, m.data(), int32_t(m.size()), repo.c_str(), nullptr, why, sizeof(why)); };
+
+    const int32_t tables = nodus_headless_get_module_count(g);
+    CHECK(fuse({line[0], line[0]}) < 0 && why[0]);
+    CHECK(fuse({root, line[0]}) < 0 && why[0]);
+    CHECK(nodus_headless_set_module_exec_skip_count(g, line[2], 3) && fuse({line[1], line[2]}) < 0 && why[0]);
+    std::printf("refused: %s\n", why);
+    CHECK(nodus_headless_set_module_exec_skip_count(g, line[2], 0) && nodus_headless_get_module_count(g) == tables);
+
+    const auto began = Clock::now();
+    const int32_t fused = fuse(line);
+    std::printf("fused as table %d in %.1f s %s\n", fused, std::chrono::duration<double>(Clock::now() - began).count(), why);
+    CHECK(fused >= 0);
+    if (fused >= 0) {
+        const double one = measure("as one row");
+        CHECK(came == sent && !wrong);
+        std::printf("%.1f times the speed\n", apart / one);
+        CHECK(fuse({line[0]}) < 0);                                    // it is paused: it has no work of its own now
+        CHECK(nodus_headless_unfuse_tables(g, fused));
+        measure("apart again");
+        CHECK(came == sent && !wrong);
+    }
+    CHECK(tensors() == before);
+    nodus_headless_destroy(g);
+    std::printf("fuse_test: %d failures\n", failures);
+    return failures ? 1 : 0;
+}

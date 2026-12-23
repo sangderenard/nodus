@@ -286,6 +286,19 @@ NODUS_HEADLESS_API int32_t nodus_headless_offer_rows(NodusHeadlessGraph* g, cons
 NODUS_HEADLESS_API int32_t nodus_headless_shift_table(NodusHeadlessGraph* g, int32_t module, const char* link_id, const char* repo,
                                                       char* error, int32_t error_capacity);
 NODUS_HEADLESS_API int32_t nodus_headless_unshift_table(NodusHeadlessGraph* g, int32_t shift, int32_t module);
+// Several tables of one canvas as ONE row (include/fused_rows.h): their rows' own sources, written into one source under
+// <repo>/module_library/source/fused and built like any row, versions and all. The cables among them become queues inside;
+// the cables that leave the group move to the new table's ports, contracts and all. The old tables are paused and kept, so
+// nodus_headless_unfuse_tables puts everything back. `library`: null builds it here, which takes as long as a compile; or
+// a library of the same group built beforehand, from the source nodus_headless_fuse_source wrote.
+// A group that would not behave the same is refused with why: rows that hold a canvas, steer the table's flow, or use the
+// table's object, cables among them that wait, thin out or drop, tables of different run settings, a source that is no
+// longer what the running row was built from.
+NODUS_HEADLESS_API int32_t nodus_headless_fuse_source(NodusHeadlessGraph* g, const int32_t* modules, int32_t count, const char* repo,
+                                                      char* out_source, int32_t capacity, char* error, int32_t error_capacity);
+NODUS_HEADLESS_API int32_t nodus_headless_fuse_tables(NodusHeadlessGraph* g, const int32_t* modules, int32_t count, const char* repo,
+                                                      const char* library, char* error, int32_t error_capacity);
+NODUS_HEADLESS_API int32_t nodus_headless_unfuse_tables(NodusHeadlessGraph* g, int32_t fused);
 // Linked instances looking at each other's graphs (include/graph_peer.h), on a link whose tables are composed. Sharing is
 // this canvas's own consent: it lets the peer of that link read this graph's shape, names and readings, and change
 // nothing. Without it nothing is answered. Both are ordinary rows and cables, saved with the canvas; asking again is

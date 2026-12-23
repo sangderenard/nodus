@@ -1,0 +1,172 @@
+#pragma once
+// The source of one row made of several tables' rows (fused_rows.h). Each different row's own source is taken in whole, by
+// name, inside a namespace of its own, so two rows may use the same names. What a row includes is included once outside.
+#include "fused_rows.h"
+#include "plugin_versions.h"
+
+#include <cctype>
+#include <map>
+#include <set>
+
+namespace nodus::fused {
+namespace fs = std::filesystem;
+
+struct PortText { bool output; std::string name; uint32_t bytes; };
+struct Group {                                // what is to be fused; indices as in Plan
+    std::vector<fs::path> sources;            // the different rows
+    std::vector<int32_t> rows;                // each row's source
+    std::vector<Cable> cables;
+    std::vector<Step> steps;
+    std::vector<Pin> pins;
+    std::vector<PortText> ports;
+    int32_t tables = 0;
+    std::string label;
+};
+
+// C++ text with comments and what raw strings hold taken out (a shader's own # lines are not this file's), lines kept.
+inline std::string code_of(const std::string& t, bool strings_too) {
+    std::string out;
+    const auto blank = [&](size_t from, size_t to) { for (size_t i = from; i < to && i < t.size(); ++i) if (t[i] == '\n') out += '\n'; };
+    for (size_t i = 0; i < t.size();) {
+        if (t.compare(i, 2, "//") == 0) { while (i < t.size() && t[i] != '\n') ++i; continue; }
+        if (t.compare(i, 2, "/*") == 0) { const size_t e = t.find("*/", i + 2), to = e == std::string::npos ? t.size() : e + 2; blank(i, to); out += ' '; i = to; continue; }
+        if (t.compare(i, 2, "R\"") == 0 && (i == 0 || !std::isalnum(static_cast<unsigned char>(t[i - 1])))) {
+            const size_t p = t.find('(', i);
+            if (p == std::string::npos) break;
+            const std::string close = ")" + t.substr(i + 2, p - i - 2) + "\"";
+            const size_t e = t.find(close, p), to = e == std::string::npos ? t.size() : e + close.size();
+            out += "\"\""; blank(i, to); i = to; continue;
+        }
+        const bool quote = t[i] == '"' || (t[i] == '\'' && (i == 0 || !std::isalnum(static_cast<unsigned char>(t[i - 1]))));
+        if (quote) {
+            const char q = t[i];
+            size_t e = i + 1;
+            while (e < t.size() && t[e] != q && t[e] != '\n') e += t[e] == '\\' ? 2 : 1;
+            e = std::min(t.size(), e + (e < t.size() && t[e] == q));
+            if (!strings_too) out.append(t, i, e - i);
+            i = e; continue;
+        }
+        out += t[i++];
+    }
+    return out;
+}
+
+struct Outside { std::string includes; std::set<std::string> macros, spaces; };
+// What of a row's source belongs outside its namespace: its includes, with the conditions and macros they stand under. A
+// quoted file that has no include guard is part of the row's own text, and is looked through as such.
+inline bool look_outside(const fs::path& file, const fs::path& repo, Outside& out, std::string& why, int depth = 0) {
+    if (depth > 16) { why = "its sources include each other"; return false; }
+    const std::string text = plugin_versions::text_of(file);
+    if (text.empty()) { why = "no source at " + file.generic_string(); return false; }
+    std::istringstream lines(code_of(text, false));
+    static const std::regex include("^\\s*#\\s*include\\s*([<\"])([^>\"]+)[>\"]"), define("^\\s*#\\s*define\\s+(\\w+)"), kept("^\\s*#\\s*(if|ifdef|ifndef|elif|else|endif|undef|define)\\b");
+    const fs::path search[] = {file.parent_path(), repo / "include", repo};
+    for (std::string line; std::getline(lines, line);) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        std::smatch m;
+        if (std::regex_search(line, m, include)) {
+            fs::path found;
+            std::error_code e;
+            if (m[1] == "\"") for (const auto& d : search) if (fs::is_regular_file(d / m[2].str(), e)) { found = fs::absolute(d / m[2].str()).lexically_normal(); break; }
+            if (found.empty()) { out.includes += line + "\n"; continue; }
+            const std::string head = code_of(plugin_versions::text_of(found), true);
+            static const std::regex guard("^\\s*#\\s*(pragma\\s+once|ifndef\\s+(\\w+)\\s*\\n\\s*#\\s*define\\s+\\2)");
+            if (!std::regex_search(head, guard, std::regex_constants::match_continuous)) { if (!look_outside(found, repo, out, why, depth + 1)) return false; continue; }
+            const auto at = found.lexically_relative(repo).generic_string();
+            out.includes += "#include \"" + (at.empty() || at.rfind("..", 0) == 0 ? found.generic_string() : at) + "\"\n";
+        } else if (std::regex_search(line, m, kept)) {
+            std::smatch d;
+            if (std::regex_search(line, d, define)) out.macros.insert(d[1]);
+            out.includes += line + "\n";
+            while (!line.empty() && line.back() == '\\' && std::getline(lines, line)) { if (!line.empty() && line.back() == '\r') line.pop_back(); out.includes += line + "\n"; }
+        }
+    }
+    // Namespaces the row opens: inside its own namespace they are new ones, and are told to look in the real ones too.
+    const std::string bare = code_of(text, true);
+    static const std::regex opening("\\bnamespace\\s+([A-Za-z_][\\w:]*)\\s*$");
+    std::vector<std::string> open;
+    std::string since;
+    for (const char c : bare) {
+        if (c == '{') {
+            std::smatch m;
+            const std::string name = std::regex_search(since, m, opening) ? m[1].str() : std::string();
+            std::string whole;
+            for (const auto& o : open) if (!o.empty()) whole += o + "::";
+            if (!name.empty()) out.spaces.insert(whole + name);
+            open.push_back(name); since.clear();
+        } else if (c == '}') { if (!open.empty()) open.pop_back(); since.clear(); }
+        else if (c == ';') since.clear();
+        else if (since.size() < 400) since += c;
+        else since.erase(0, 200);
+    }
+    return true;
+}
+
+inline std::string quoted(const std::string& s) { std::string o = "\""; for (const char c : s) { if (c == '"' || c == '\\') o += '\\'; if (c >= ' ') o += c; } return o + "\""; }
+
+// The whole source, or "" with why. The same group gives the same text, and the same id, wherever it is written.
+inline std::string source_of(const Group& g, const fs::path& repo, std::string& id, std::string& why) {
+    std::ostringstream o;
+    o << "// Several tables as one row (include/fused_rows.h). Written by nodus_headless_fuse_tables; made again, not edited.\n#include \"fused_rows.h\"\n\n";
+    static const char* const renamed[] = {"create_tool", "destroy_tool", "plugin_source_path", "register_types", "plugin_init", "plugin_shutdown", "nodus_autobind_mouse_ports", "nodus_autobind_keyboard_ports"};
+    for (size_t i = 0; i < g.sources.size(); ++i) {
+        Outside out;
+        const fs::path file = fs::absolute(g.sources[i]).lexically_normal();
+        if (!look_outside(file, repo, out, why)) return {};
+        const std::string at = file.lexically_relative(repo).generic_string(), n = std::to_string(i);
+        if (at.empty() || at.rfind("..", 0) == 0) { why = file.generic_string() + " is outside the checkout"; return {}; }
+        o << "// ---- " << at << "\n" << out.includes;
+        const auto forget = [&] { for (const auto& m : out.macros) o << "#undef " << m << "\n"; };
+        forget();
+        for (const auto& s : out.spaces) o << "namespace " << s << " {}\n";
+        o << "namespace row_" << n << " {\n";
+        for (const auto& s : out.spaces) o << "namespace " << s << " { using namespace ::" << s << "; }\n";
+        for (const char* r : renamed) o << "#undef " << r << "\n#define " << r << " " << r << "_" << n << "\n";
+        o << "#include \"" << at << "\"\n";
+        for (const char* r : renamed) o << "#undef " << r << "\n";
+        o << "}\n";
+        forget();
+        o << "\n";
+    }
+    std::ostringstream p;
+    p << "namespace {\nusing namespace nodus::fused;\nconst Row kRows[] = {";
+    for (const int32_t r : g.rows) p << "{row_" << r << "::create_tool_" << r << ", row_" << r << "::destroy_tool_" << r << "}, ";
+    p << "};\nconst Cable kCables[] = {";
+    for (const auto& c : g.cables) p << "{" << c.port << ", " << c.bytes << "u, " << c.slots << "u, " << c.carries << "}, ";
+    p << "};\nconst Step kSteps[] = {";
+    for (const auto& s : g.steps) p << "{" << s.table << ", Do(" << int(s.what) << "), " << s.a << "}, ";
+    p << "};\nconst Pin kPins[] = {";
+    for (const auto& x : g.pins) p << "{" << x.row << ", " << x.port << ", " << x.cable << ", " << (x.output ? "true" : "false") << "}, ";
+    if (g.pins.empty()) p << "{}";
+    p << "};\nconst ToolRowPort kPorts[] = {";
+    int32_t in = 0, out = 0, ins = 0, outs = 0;
+    for (const auto& x : g.ports) (x.output ? outs : ins)++;
+    for (const auto& x : g.ports) {
+        const int32_t k = x.output ? out++ : in++, of = x.output ? outs : ins;
+        p << "{ToolPortKind::" << (x.output ? "Return, 1.f, " : "Argument, 0.f, ") << (k + 1) << ".f / " << (of + 1) << ".f, " << quoted(x.name) << ", " << x.bytes << "u}, ";
+    }
+    if (g.ports.empty()) p << "{}";
+    p << "};\n";
+    const std::string body = o.str() + p.str();
+    // The name follows from what is inside: FNV-1a over the text.
+    uint64_t h = 1469598103934665603ull;
+    for (const unsigned char c : body + g.label) h = (h ^ c) * 1099511628211ull;
+    char hex[17]; std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(h));
+    id = std::string("nodus.fused.") + hex;
+    std::ostringstream e;
+    e << "const Plan kPlan{" << quoted(id) << ", " << quoted(g.label) << ", kRows, " << g.rows.size() << ", kCables, " << g.cables.size() << ", kSteps, " << g.steps.size()
+      << ", kPins, " << g.pins.size() << ", kPorts, " << g.ports.size() << ", " << g.tables << "};\n}  // namespace\n"
+      << "extern \"C\" NODUS_PLUGIN_EXPORT ITool* create_tool() { return new nodus::fused::FusedRow(kPlan); }\n"
+      << "extern \"C\" NODUS_PLUGIN_EXPORT void destroy_tool(ITool* t) { delete t; }\n"
+      << "extern \"C\" NODUS_PLUGIN_EXPORT const char* plugin_source_path() { return __FILE__; }\n";
+    return body + e.str();
+}
+
+// The rows' settings as FusedRow reads them.
+inline bool write_states(const std::vector<std::vector<uint8_t>>& all, OutputArchive& out) {
+    const uint64_t head[2] = {kStateMagic, all.size()};
+    bool good = out.write(head, sizeof(head));
+    for (const auto& one : all) { const uint64_t n = one.size(); good = good && out.write(&n, sizeof(n)) && (!n || out.write(one.data(), one.size())); }
+    return good;
+}
+}  // namespace nodus::fused

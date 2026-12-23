@@ -5,6 +5,9 @@
 //   3 the stretch grows to where the least data crosses, and a row whose results differ over there stays here
 //   4 the worker goes away in the middle: nothing is lost
 //   5 the table is given back; no tensor is left
+// row_travel_test <work dir> <nodus_row_build> <broker host> <port> <prefix> <key file> [<pack> <repair>]: the same rows sent
+// to a real worker elsewhere, met over a hub at the UDP broker (tools/linux/worker_host.sh, rows offered as "rowwork");
+// stages 1 to 3 and 5, timed.
 #include "row_program.h"   // first: winsock2.h before windows.h
 #include "nodus_headless_abi.h"
 #include "plugin_manager.h"
@@ -38,13 +41,14 @@ static std::vector<double> wanted(int k) {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 3) return 2;
+    const bool away = argc == 7 || argc == 9;
+    if (argc != 3 && !away) return 2;
     const fs::path repo = NODUS_REPO_ROOT, at = fs::absolute(fs::path(argv[1]) / ("row_travel_test_" + std::to_string(std::time(nullptr))));
     fs::create_directories(at);
     CHECK(work::row_file_name_ok("include/a b/c.h") && !work::row_file_name_ok("../a") && !work::row_file_name_ok("a/../b") && !work::row_file_name_ok("/a") &&
           !work::row_file_name_ok("C:/a") && !work::row_file_name_ok("a\\b") && !work::row_file_name_ok("a//b") && !work::row_file_name_ok(""));
 
-    NodusHeadlessGraph *asks = nodus_headless_create(), *works = nodus_headless_create();
+    NodusHeadlessGraph *asks = nodus_headless_create(), *works = away ? nullptr : nodus_headless_create();
     std::vector<std::string> ids;
     for (const char* name : {"chain_widen", "chain_heavy", "chain_narrow", "chain_odd"}) {
         char id[1024] = {};
@@ -67,10 +71,18 @@ int main(int argc, char** argv) {
     Key key{};
     random_bytes(key.data(), key.size());
     { std::ofstream k(at / "link.key", std::ios::binary); k.write(reinterpret_cast<const char*>(key.data()), key.size()); }
-    const int32_t port = nodus_headless_open_link_host(asks, "rows", "rows", 0, 0, (at / "link.key").string().c_str());
-    CHECK(port > 0 && nodus_headless_open_link_dial(works, "home", "ws", "127.0.0.1", uint16_t(port), "rows", (at / "link.key").string().c_str()));
-    CHECK(!nodus_headless_offer_rows(works, "home", (at / "there").string().c_str(), "no such builder", 2));
-    CHECK(nodus_headless_offer_rows(works, "home", (at / "there").string().c_str(), argv[2], 2));
+    const char* const cable = away ? "rowwork" : "rows";     // the link the rows go over: offered by its own name
+    if (away) {
+        const auto broker = uint16_t(std::atoi(argv[4]));
+        CHECK(nodus_headless_open_link_dial(asks, "hub", "udp-host", argv[3], broker, argv[5], argv[6]) &&
+              nodus_headless_open_link_dial(asks, cable, "udp-host", argv[3], broker, (std::string(argv[5]) + ".rows").c_str(), argv[6]) &&
+              nodus_headless_hub_offer(asks, "hub", cable, "udp", argv[3], broker));
+        if (argc == 9) CHECK(nodus_headless_set_link_options(cable, std::atoi(argv[7]), std::atoi(argv[8]), 0));
+    }
+    const int32_t port = away ? 0 : nodus_headless_open_link_host(asks, "rows", "rows", 0, 0, (at / "link.key").string().c_str());
+    if (!away) CHECK(port > 0 && nodus_headless_open_link_dial(works, "home", "ws", "127.0.0.1", uint16_t(port), "rows", (at / "link.key").string().c_str()));
+    if (!away) CHECK(!nodus_headless_offer_rows(works, "home", (at / "there").string().c_str(), "no such builder", 2));
+    if (!away) CHECK(nodus_headless_offer_rows(works, "home", (at / "there").string().c_str(), argv[2], 2));
 
     GP_CanvasModuleDesc d{};
     d.w = 300; d.h = 200;
@@ -127,7 +139,7 @@ int main(int argc, char** argv) {
 
     char why[400] = {};
     CHECK(nodus_headless_shift_table(asks, m, "nowhere", repo.string().c_str(), why, sizeof(why)) < 0 && why[0]);
-    const int shift = nodus_headless_shift_table(asks, m, "rows", repo.string().c_str(), why, sizeof(why));
+    const int shift = nodus_headless_shift_table(asks, m, cable, repo.string().c_str(), why, sizeof(why));
     std::printf("handed over as table %d %s\n", shift, shift < 0 ? why : "");
     CHECK(shift >= 0);
     lay(shift, GP_CANVAS_ROW_PORT_CONTACT_BASE + 4, root, said, 80, 0);
@@ -139,7 +151,19 @@ int main(int argc, char** argv) {
     CHECK(until([&] { return came == sent; }, 30));
     std::printf("%d of %d back, %d wrong\n", came, sent, wrong);
     CHECK(!wrong);
+    if (away) {   // how fast it goes once the stretch is there
+        const auto t0 = std::chrono::steady_clock::now();
+        const int first = came;
+        until([&] { if (sent - came < 24) give(); return came - first >= 400; }, 60);
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        uint64_t t[10] = {};
+        nodus_headless_link_traffic(cable, t);
+        std::printf("there: %.0f a second; %.1f kB out before packing, %.1f sent; %.1f kB in, %.1f came; %llu datagrams, %llu again, %llu repaired, round trip %.1f ms\n", (came - first) / s,
+                    t[0] / 1e3, t[1] / 1e3, t[3] / 1e3, t[4] / 1e3, (unsigned long long)t[6], (unsigned long long)t[7], (unsigned long long)t[8], t[9] / 1e3);
+        CHECK(until([&] { return came == sent; }, 30) && !wrong);
+    }
     // The worker goes away with work in its hands.
+    if (!away) {
     for (int i = 0; i < 24; ++i) give();
     step(); step();
     nodus_headless_destroy(works);
@@ -148,6 +172,7 @@ int main(int argc, char** argv) {
     CHECK(until([&] { return came == sent; }, 60));
     std::printf("worker gone: %d of %d back, %d wrong, %.0f late\n", came, sent, wrong, state[6]);
     CHECK(!wrong);
+    }
     CHECK(nodus_headless_unshift_table(asks, shift, m));
     for (int i = 0; i < 5; ++i) give();
     CHECK(until([&] { return came == sent; }, 10) && !wrong);

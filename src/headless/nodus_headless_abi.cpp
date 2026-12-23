@@ -38,6 +38,7 @@
 #include "nodus_names.h"
 #include "law_feed_tools.h"
 #include "row_program.h"
+#include "fuse_source.h"
 #include "plugin_versions.h"
 #include "row_chain.h"
 #include "cpu_fabric_dispatch_tool.h"
@@ -1213,6 +1214,284 @@ extern "C" int32_t nodus_headless_unshift_table(NodusHeadlessGraph* g, int32_t s
     const int32_t at = GP_CANVAS_ROW_PORT_CONTACT_BASE;
     return move_cables(g, shift, at, module, in.contact_idx, false) && move_cables(g, shift, at + 1, module, out.contact_idx, true) &&
            nodus_headless_set_module_paused(g, module, 0) && nodus_headless_set_module_paused(g, shift, 1) ? 1 : 0;
+}
+
+// ---- several tables as one row (fused_rows.h, fuse_source.h) ------------------------------------------------------------
+namespace {
+std::string label_of(NodusHeadlessGraph* g, int32_t m) {
+    GP_CanvasModuleDesc d{};
+    return nodus_headless_get_module_desc(g, m, &d) ? std::string(d.label, strnlen(d.label, sizeof(d.label))) : std::string();
+}
+constexpr int32_t kRowPorts = GP_CANVAS_ROW_PORT_CONTACT_BASE, kRowStride = GP_CANVAS_ROW_PORT_STRIDE;
+struct FusePlan {
+    nodus::fused::Group group;
+    std::vector<uint8_t> state;                                         // what the rows are set to, as FusedRow reads it
+    struct Outer { int32_t module, contact; bool output; };
+    std::vector<Outer> outer;                                           // the cable end each port takes over
+    int32_t mode = -1, clock = 0, skip = 0;
+};
+
+// What of `modules` can be one row, or "" and why not.
+bool plan_fuse(NodusHeadlessGraph* g, std::vector<int32_t> modules, const std::filesystem::path& repo, FusePlan& plan, std::string& why) {
+    namespace fused = nodus::fused;
+    const auto no = [&](const std::string& w) { why = w; return false; };
+    if (!g || !g->ctx || modules.empty() || modules.size() > 64) return no("one to 64 tables");
+    std::sort(modules.begin(), modules.end());
+    if (std::adjacent_find(modules.begin(), modules.end()) != modules.end()) return no("a table is named twice");
+    const int32_t total = nodus_headless_get_module_count(g);
+    std::map<int32_t, int32_t> of;                                      // module -> its place in the group
+    for (const int32_t m : modules) {
+        if (m < 0 || m >= total) return no("no such table");
+        of.emplace(m, int32_t(of.size()));
+    }
+    const auto name_of = [&](int32_t m) { const auto l = label_of(g, m); return l.empty() ? "table " + std::to_string(m) : l; };
+    struct Laid { std::vector<fused::Step> steps; std::vector<int32_t> to; };
+    std::vector<Laid> laid(modules.size());
+    std::map<std::pair<int32_t, int32_t>, int32_t> in_at, out_at;       // (module, contact) -> cable
+    struct Need { int32_t place; size_t step; int32_t contact; bool output; };
+    std::vector<Need> needs;
+    struct RowPin { int32_t row, module, base; };
+    std::vector<RowPin> rows;
+    std::map<std::string, int32_t> source_index;
+    MemoryOutputArchive state;
+    std::vector<std::vector<uint8_t>> states;
+    std::set<std::string> checked;
+    for (const int32_t m : modules) {
+        const int32_t place = of[m];
+        const std::string label = name_of(m);
+        int32_t mode = 0, clock = 0, skip = 0, paused = 0, loops = 0, needed = 0;
+        nodus_headless_get_module_exec_mode(g, m, &mode); nodus_headless_get_module_free_clock(g, m, &clock); nodus_headless_get_module_exec_skip_count(g, m, &skip);
+        nodus_headless_get_module_paused(g, m, &paused); nodus_headless_get_module_stack_loopback(g, m, &loops);
+        if (paused || loops) return no(label + (paused ? " is paused" : " keeps its stack between runs"));
+        if (nodus_headless_get_module_class(g, m, nullptr, 0, &needed) && needed > 1) return no(label + " has an object its rows share");
+        if (place == 0) { plan.mode = mode; plan.clock = clock; plan.skip = skip; }
+        else if (mode != plan.mode || clock != plan.clock || skip != plan.skip) return no(label + " runs by other settings than " + name_of(modules[0]));
+        const int32_t n = nodus_headless_get_module_row_count(g, m);
+        if (n <= 0) return no(label + " has no rows");
+        int32_t inputs = 0;
+        for (int32_t r = 0; r < n; ++r) {
+            GP_CanvasModuleRowInfo info{};
+            char id[512] = {};
+            if (gp_canvas_get_declared_module_row(g->ctx, m, r, &info, id, sizeof(id)) < 0) return no(label + ": row " + std::to_string(r) + " cannot be read");
+            if (info.kind == 0 || info.kind == 2) {
+                if (info.attachment_count > 1) return no(label + " has an Input or Output of several contacts");
+                inputs += info.kind == 0;
+                needs.push_back({place, laid[size_t(place)].steps.size(), info.contact_idx, info.kind == 2});
+                laid[size_t(place)].steps.push_back({place, info.kind == 0 ? fused::Do::In : fused::Do::Out, -1});
+                continue;
+            }
+            if (info.kind != 1 || !id[0]) return no(label + " has a row that is no plugin");
+            const auto* entry = tool_registry_global().find(tool_registry_global().resolve(id));
+            if (!entry || entry->library_path.empty()) return no(std::string(id) + " has no library of its own");
+            std::filesystem::path source = entry->source_path;
+            if (source.is_relative()) source = repo / source;
+            source = source.lexically_normal();
+            std::error_code e;
+            if (entry->source_path.empty() || !std::filesystem::is_regular_file(source, e)) return no(std::string(id) + " has no source here");
+            if (checked.insert(entry->library_path).second) {           // the source is what the running row was built from
+                std::string said;
+                const auto was = nodus::work::parcel_of_version(repo, nodus::plugin_versions::version_of(entry->library_path), said);
+                if (!was.ok()) return no(std::string(id) + ": " + said);
+                for (const auto& [file, text] : was.files) {
+                    if (file.size() > 3 && file.compare(file.size() - 3, 3, ".py") == 0) continue;
+                    std::string now = nodus::plugin_versions::text_of(repo / file);
+                    now.erase(std::remove(now.begin(), now.end(), '\r'), now.end());
+                    if (now != text && file.rfind("include/", 0) != 0) return no(std::string(id) + " runs an older " + file + " than the one here");
+                }
+            }
+            size_t bytes = 0;
+            nodus_headless_get_row_state(g, m, r, nullptr, 0, &bytes);
+            std::vector<uint8_t> set(bytes);
+            if (bytes && !nodus_headless_get_row_state(g, m, r, set.data(), bytes, &bytes)) return no(std::string(id) + " does not give its settings");
+            ITool* row = nullptr;
+            if (void* handle = platform_library_open(entry->library_path.c_str())) {
+                const auto make = reinterpret_cast<ITool* (*)()>(platform_library_symbol(handle, "create_tool"));
+                const auto end = reinterpret_cast<void (*)(ITool*)>(platform_library_symbol(handle, "destroy_tool"));
+                std::string cannot;
+                if (make && end && (row = make())) {
+                    if (row->nested_canvas()) cannot = " holds a canvas";
+                    else if (row->flow_role() != ToolFlow::None) cannot = " steers the table's flow";
+                    else if (row->tensor_role() == ToolTensorRole::Returns) cannot = " takes the table's used-up tensors";
+                    end(row);
+                } else cannot = " makes no row";
+                platform_library_close(handle);
+                if (!cannot.empty()) return no(id + cannot);
+            } else return no(std::string(id) + " cannot be loaded");
+            const auto found = source_index.emplace(source.generic_string(), int32_t(plan.group.sources.size()));
+            if (found.second) plan.group.sources.push_back(source);
+            laid[size_t(place)].steps.push_back({place, fused::Do::Run, int32_t(plan.group.rows.size())});
+            rows.push_back({int32_t(plan.group.rows.size()), m, kRowPorts + r * kRowStride});
+            plan.group.rows.push_back(found.first->second);
+            states.push_back(std::move(set));
+        }
+        if (inputs) for (const auto& need : needs) if (need.place == place && !need.output) {
+            int32_t empty = 0;
+            nodus_headless_get_port_empty(g, m, need.contact, &empty, nullptr);
+            if (inputs > 1 && (empty == nodus::kPortEmptyAny || empty == nodus::kPortEmptyHold)) return no(label + " runs when only some of its Inputs hold something");
+        }
+    }
+    // The cables. Row ports are named by contact; an Input or Output by its own.
+    const int32_t tensor = nodus_headless_abstract_tensor_type_id();
+    int32_t in_ports = 0, ports = 0;
+    std::vector<std::vector<int32_t>> after(modules.size());
+    for (int pass = 0; pass < 3; ++pass)                                // inside, then in, then out: ports in a steady order
+        for (int32_t e = 0, n = nodus_headless_get_edge_count(g); e < n; ++e) {
+            GP_CanvasEdgeDesc d{};
+            int32_t type = 0;
+            if (!nodus_headless_get_edge(g, e, &d, &type)) continue;
+            const auto from = of.find(d.a_module), to = of.find(d.b_module);
+            const bool leaves = from != of.end(), arrives = to != of.end();
+            if (pass != (leaves && arrives ? 0 : arrives ? 1 : leaves ? 2 : -1)) continue;
+            NodusCableContract c{};
+            if (!nodus_headless_get_edge_contract(g, e, &c)) return no("a cable's contract cannot be read");
+            type = c.fifo.type_id;
+            const bool inside = leaves && arrives;
+            if (inside && (c.delay || c.on_change || c.sparse || !c.plugged || c.medium[0])) return no("a cable inside does more than carry");
+            if (c.fifo.token_bytes <= 0 || c.fifo.slots <= 0) return no("a cable has no size");
+            if (type != 0 && type != tensor && type != ValueTypeRegistry::global().builtin(VT_VOID_PTR)) return no("a cable carries values that are neither bytes nor tensors");
+            const int32_t cable = int32_t(plan.group.cables.size());
+            plan.group.cables.push_back({inside ? -1 : ports, uint32_t(c.fifo.token_bytes), uint32_t(c.fifo.slots), type == tensor ? 1 : type ? 2 : 0});
+            if (leaves && !out_at.emplace(std::pair{d.a_module, d.a_contact_idx}, cable).second) return no(name_of(d.a_module) + " sends one output down several cables");
+            if (arrives && !in_at.emplace(std::pair{d.b_module, d.b_contact_idx}, cable).second) return no(name_of(d.b_module) + " has several cables on one input");
+            if (inside) { if (d.a_module != d.b_module) after[size_t(from->second)].push_back(to->second); continue; }
+            const int32_t m = leaves ? d.a_module : d.b_module, at = leaves ? d.a_contact_idx : d.b_contact_idx;
+            plan.outer.push_back({m, at, leaves});
+            plan.group.ports.push_back({leaves, std::to_string(of[m]) + ":" + std::to_string(at) + " " + name_of(m), uint32_t(c.fifo.token_bytes)});
+            if (++ports > kRowStride) return no("more than " + std::to_string(kRowStride) + " cables leave the group");
+            in_ports += arrives;
+        }
+    const NodusHeadlessGraph* top = g;
+    while (top->parent) top = top->parent;
+    for (const auto& w : top->tree_wire_ends)
+        for (const int32_t m : {w.from == g ? w.from_module : -1, w.to == g ? w.to_module : -1}) if (of.count(m)) return no(name_of(m) + " is wired to another canvas");
+    for (const auto& need : needs) {
+        const auto& at = need.output ? out_at : in_at;
+        const auto c = at.find({modules[size_t(need.place)], need.contact});
+        if (c == at.end()) return no(name_of(modules[size_t(need.place)]) + (need.output ? " has an Output" : " has an Input") + " with no cable");
+        if (plan.group.cables[size_t(c->second)].carries != 1) return no(name_of(modules[size_t(need.place)]) + " has an Input or Output that is no tensor");
+        laid[size_t(need.place)].steps[need.step].a = c->second;
+    }
+    for (const auto& r : rows)
+        for (int out = 0; out < 2; ++out)
+            for (const auto& [at, cable] : out ? out_at : in_at)
+                if (at.first == r.module && at.second >= r.base && at.second < r.base + kRowStride) plan.group.pins.push_back({r.row, at.second - r.base, cable, out == 1});
+    // The order data flows in; a ring is entered where the table list begins.
+    std::vector<int> waits(modules.size(), 0);
+    for (const auto& a : after) for (const int32_t b : a) ++waits[size_t(b)];
+    std::vector<bool> done(modules.size(), false);
+    for (size_t n = 0; n < modules.size(); ++n) {
+        size_t next = modules.size();
+        for (size_t i = 0; i < modules.size(); ++i) if (!done[i] && (next == modules.size() || (waits[i] <= 0 && waits[next] > 0))) next = i;
+        done[next] = true;
+        for (const int32_t b : after[next]) --waits[size_t(b)];
+        for (auto s : laid[next].steps) plan.group.steps.push_back(s);
+    }
+    plan.group.tables = int32_t(modules.size());
+    for (size_t i = 0; i < modules.size() && plan.group.label.size() < 90; ++i) plan.group.label += (i ? " + " : "") + name_of(modules[i]);
+    if (!nodus::fused::write_states(states, state)) return no("the settings could not be written");
+    plan.state = std::move(state.bytes);
+    return true;
+}
+std::string fuse_text(NodusHeadlessGraph* g, const int32_t* modules, int32_t count, const char* repo, FusePlan& plan, std::string& id, std::string& why) {
+    if (!modules || count <= 0 || !repo || !*repo) { why = "which tables, and which checkout"; return {}; }
+    const auto root = std::filesystem::absolute(repo).lexically_normal();
+    return plan_fuse(g, {modules, modules + count}, root, plan, why) ? nodus::fused::source_of(plan.group, root, id, why) : std::string();
+}
+}  // namespace
+
+extern "C" int32_t nodus_headless_fuse_source(NodusHeadlessGraph* g, const int32_t* modules, int32_t count, const char* repo,
+                                              char* out_source, int32_t capacity, char* error, int32_t error_capacity) {
+    FusePlan plan;
+    std::string id, why;
+    const std::string text = fuse_text(g, modules, count, repo, plan, id, why);
+    if (!text.empty()) {
+        const auto folder = std::filesystem::absolute(repo).lexically_normal() / "module_library" / "source" / "fused";
+        std::error_code e;
+        std::filesystem::create_directories(folder, e);
+        const auto file = folder / (id.substr(id.rfind('.') + 1).insert(0, "fused_") + ".cpp");
+        if (nodus::plugin_versions::text_of(file) != text) std::ofstream(file, std::ios::binary) << text;
+        if (nodus::plugin_versions::text_of(file) == text && out_source && size_t(capacity) > file.generic_string().size()) {
+            std::snprintf(out_source, size_t(capacity), "%s", file.generic_string().c_str());
+            return 1;
+        }
+        why = "the source could not be written to " + file.generic_string();
+    }
+    if (error && error_capacity > 0) std::snprintf(error, size_t(error_capacity), "%s", why.c_str());
+    return 0;
+}
+
+extern "C" int32_t nodus_headless_fuse_tables(NodusHeadlessGraph* g, const int32_t* modules, int32_t count, const char* repo,
+                                              const char* library, char* error, int32_t error_capacity) {
+    const auto fail = [&](const std::string& why) {
+        if (error && error_capacity > 0) std::snprintf(error, size_t(error_capacity), "%s", why.c_str());
+        return -1;
+    };
+    FusePlan plan;
+    std::string id, why;
+    if (fuse_text(g, modules, count, repo, plan, id, why).empty()) return fail(why);
+    if (!tool_registry_global().find(tool_registry_global().resolve(id))) {
+        char made[1024] = {}, source[4096] = {};
+        if (library && *library) { if (!gp_plugin_load_from_path(library, made, sizeof(made))) return fail(std::string("cannot load ") + library); }
+        else if (!nodus_headless_fuse_source(g, modules, count, repo, source, sizeof(source), error, error_capacity)) return -1;
+        else if (!nodus_headless_build_plugin_source(source, repo, (std::filesystem::path(repo) / "module_library").string().c_str(), made, sizeof(made)))
+            return fail(std::string("the rows do not compile as one: ") + source);
+        if (row_base(made) != id) return fail("that library is another group's: " + row_base(made));
+    }
+    GP_CanvasModuleDesc d{};
+    d.x = 40; d.y = 220 + 180 * (nodus_headless_get_module_count(g) / 6); d.w = 260; d.h = 60 + 20 * float(plan.outer.size());
+    std::string label = "fused";
+    for (int32_t i = 0; i < count; ++i) label += (i ? "," : " ") + std::to_string(modules[i]);
+    std::snprintf(d.label, sizeof(d.label), "%s", label.c_str());
+    if (label.size() >= sizeof(d.label)) return fail("too many tables for one label");
+    if (module_by_label(g, label) >= 0) return fail("those tables are fused already");
+    const int32_t table = nodus_headless_add_module(g, &d);
+    const std::string laid = tool_registry_global().resolve(id);
+    const GP_CanvasModuleRowDesc row{1, 0, 0, 1, laid.c_str()};
+    if (table < 0 || !nodus_headless_set_module_rows(g, table, &row, 1) || !nodus_headless_set_row_state(g, table, 0, plan.state.data(), plan.state.size()))
+        return fail("the new table could not be laid");
+    for (size_t p = 0; p < plan.outer.size(); ++p) {
+        const auto& o = plan.outer[p];
+        // Its inside decides what an empty port means; the row itself always runs.
+        if (!o.output) nodus_headless_set_port_empty(g, table, kRowPorts + int32_t(p), nodus::kPortEmptySkip);
+        if (!move_cables(g, o.module, o.contact, table, kRowPorts + int32_t(p), o.output)) return fail("its cables could not all be moved");
+    }
+    nodus_headless_set_module_exec_mode(g, table, plan.mode); nodus_headless_set_module_free_clock(g, table, plan.clock); nodus_headless_set_module_exec_skip_count(g, table, plan.skip);
+    for (int32_t i = 0; i < count; ++i) nodus_headless_set_module_paused(g, modules[i], 1);
+    return table;
+}
+
+extern "C" int32_t nodus_headless_unfuse_tables(NodusHeadlessGraph* g, int32_t fused) {
+    if (!g || !g->ctx) return 0;
+    GP_CanvasModuleRowInfo info{};
+    char id[512] = {};
+    if (gp_canvas_get_declared_module_row(g->ctx, fused, 0, &info, id, sizeof(id)) < 0 || std::string(id).rfind("nodus.fused.", 0) != 0) return 0;
+    const std::string label = label_of(g, fused);
+    if (label.rfind("fused ", 0) != 0) return 0;
+    // Each port is named after the end it took over: "<place in the list, sorted>:<contact> <table>".
+    std::vector<int32_t> modules;
+    std::istringstream list(label.substr(6));
+    for (std::string n; std::getline(list, n, ',');) modules.push_back(std::atoi(n.c_str()));
+    const auto* entry = tool_registry_global().find(tool_registry_global().resolve(id));
+    if (modules.empty() || !entry) return 0;
+    std::sort(modules.begin(), modules.end());
+    std::vector<FusePlan::Outer> ends;
+    void* handle = platform_library_open(entry->library_path.c_str());
+    if (!handle) return 0;
+    const auto make = reinterpret_cast<ITool* (*)()>(platform_library_symbol(handle, "create_tool"));
+    const auto end = reinterpret_cast<void (*)(ITool*)>(platform_library_symbol(handle, "destroy_tool"));
+    if (ITool* row = make && end ? make() : nullptr) {
+        for (int32_t p = 0; p < row->row_port_count(); ++p) {
+            int place = -1, contact = -1;
+            const auto port = row->row_port(p);
+            if (std::sscanf(port.name, "%d:%d", &place, &contact) == 2 && place >= 0 && size_t(place) < modules.size()) ends.push_back({modules[size_t(place)], contact, port.kind == ToolPortKind::Return});
+        }
+        end(row);
+    }
+    platform_library_close(handle);
+    bool good = !ends.empty();
+    for (size_t p = 0; p < ends.size(); ++p) good = move_cables(g, fused, kRowPorts + int32_t(p), ends[p].module, ends[p].contact, ends[p].output) && good;
+    if (good) { for (const int32_t m : modules) nodus_headless_set_module_paused(g, m, 0); nodus_headless_set_module_paused(g, fused, 1); }
+    return good ? 1 : 0;
 }
 
 extern "C" int32_t nodus_headless_share_graph(NodusHeadlessGraph* g, const char* link_id) {
