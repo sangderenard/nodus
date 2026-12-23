@@ -86,3 +86,44 @@ Core Nodus only: nothing in it knows which product a graph belongs to.
   of the rendering stack reproduced as CPU kernels so CPUs take work off the GPU. Modal gets GPU and CPU workers, Oracle CPU
   only (it has no GPU). Starting points: `src/kernels/kernel_cpu.cpp`, `module_library/source/tools/house/phong_raster.cpp`,
   and Turing's `examples/meowdoku/deploy/modal/subordinate_modal.py`. Nothing of this is built.
+
+## B, as built (2026-12-23)
+
+The owner asked for B: a FIFO from a canvas here to a canvas on another machine, over whichever network suits it, so
+that work does not travel on the main link. Core Nodus only.
+
+- **A crossing cable is a link of its own.** It has its own socket, windows and buffer, so it never waits for another
+  cable's traffic. Console `cross_cable` joins it to a table on either side.
+- **Buffer and pauses.** Each link has a large buffer. A side that is filling asks the other to pause before it is full
+  and lets it go on when it has drained, so there is little back and forth. Sizes are not yet saved with the canvas.
+- **The hub** (rows `nodus.link.hub` and `nodus.link.hub.sort`). Any link's control pair, top canvas to top canvas, also
+  carries what the other cables between the same two instances need:
+  - *Authentication.* The side that owns a cable offers it (`--hub-offer HUB:ID:TRANSPORT:HOST:PORT`, console
+    `hub_offer`). The other side asks for it by name (`--hub-cable HUB:ID:OFFERED`, console `hub_cable`) and is sent where
+    to dial and a credential for one connection that expires in 120 s. The cable's key never leaves its owner, and the
+    asking side's saved canvas holds no key or address. A cable nobody offered is refused.
+  - *Metadata.* Each side tells the other how its end of every cable stands (`nodus_headless_hub_peer`).
+  Only the hub itself needs a key on both machines. Offers and cables are saved with the canvas (`LINK_OFFER`,
+  `LINK_CABLE`) and open again after either side restarts.
+- **Transports:** `ws`, `wss` and `udp`. UDP is Nodus's existing mechanism, unchanged: both sides greet the broker
+  (`link_broker.py` behind `udp_router`), it tells each where the other is, they open a path to each other and then talk
+  directly, encrypted. No link data passes through the broker.
+- **Workers.** `--offer-worker ID:FILE.json` runs compiled laws for the peer of a link. The tensor state library can send
+  a law order with its input tensors to such a worker, here or across a cable, put the outputs back into its own states,
+  pass over a full worker and send unanswered work to another. The first law is the unshadowed light sum of the Phong
+  shader (`turing/examples/nodus_laws/light_sum.py`), built for this PC and for Oracle's ARM processor.
+
+| 256 points, 128 lamps, 36,004 bytes an order, this PC only | One at a time | 32 waiting at once |
+|---|---|---|
+| WebSocket on the loopback | 31.7 ms | 247 orders a second |
+| UDP, met at the broker by the public name, cable offered over the hub | 46.5 ms | 251 orders a second |
+| The law itself | 3.8 ms | 7.6 ms each |
+
+**Not proven:** any of it between two machines or two networks. Hole punching through a real NAT is untested. The house's
+own tensor library is not cabled to a worker.
+
+**Limits:** an order in flight when a link drops is lost unless its sender sends it again (the library does). A cable laid
+onto a table's Input row makes that row stop reading the host's own port; use a port of its own.
+
+**Tests:** `link_hub_test` (add a broker's host, port and key file for the UDP case), `work_cable_test`,
+`test_tensor_state_library_packets`. Timer: `nodus_work_time`, transport `hub-udp` for the last row.
