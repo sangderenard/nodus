@@ -2,7 +2,10 @@
 
 Owner: every connected instance shown as its own sphere slice with its edges; where an edge crosses to a remote canvas,
 either funnel it through the official connection or negotiate end-to-end network nodes on either side.
-Nothing here is built. The choices at the end are the owner's.
+
+**Decided by the owner, 2026-12-23:** build A, until it is time to try B. Linking is strictly clean, base-level Nodus:
+nothing in it is made for a game, the house or Meowdoku, which are only canvases that may use it. Oracle has no GPU:
+never plan, offer or place GPU work there.
 
 ## What exists, and how far it was proven
 
@@ -11,12 +14,13 @@ Nothing here is built. The choices at the end are the owner's.
 | Nodus link (`nodus_link.h`, `nodus.link` rows) | One authenticated connection, a control and a bulk FIFO each way; dialled out over `wss` through Apache; `LINK_HOST` / `LINK_DIAL` records in the canvas file | Windows <-> Oracle, 2026-11-23: 311/311, 926/926 after a 25 s outage, 323/323 after key rotation (`f0eaac4`) |
 | Mesh rows (`mesh_seal/sign/verify/open`, canvas row) | One writer per canvas, encrypted read copies of it on other nodes | The same Windows <-> Oracle runs |
 | UDP link (`nodus_link_udp.h`, `link_broker.py`) | A broker introduces two instances, which then talk directly, AES-256-GCM; the broker carries no link data | Code and broker exist (the broker is running); no two-network run found in this repo's record |
-| Work sharing (`nodus_link_contracts.h`, `nodus_link_jobs.h`, `link_volunteer`, `LibraryVolunteerLane`) | Offers, leases, inputs and results of GPU/CPU jobs over a link | Between processes on this machine; no run on a second machine found |
+| Work sharing (`nodus_link_contracts.h`, `nodus_link_jobs.h`, `link_volunteer`, `LibraryVolunteerLane`) | Offers, leases, inputs and results of jobs over a link (GPU ones only to peers that have a GPU) | Between processes on this machine; no run on a second machine found |
 | Contract ports | Work offers on 127.0.0.1 | Local by design |
 | `udp_router`, `tcp_byte_stream`, REST rows | Service datagrams, raw byte streams, HTTP | In use, but they carry bytes: no instance identity, no edges |
 | Graph report, edge meter, policy port | Everything the sphere draws and edits | Live on the house, and on a small second graph |
 
-So canvas state shared with Oracle was verified. A shared GPU *job* on Oracle was not found.
+So canvas state shared with Oracle was verified. Oracle has no GPU, so any work shared with it is CPU work; no record of
+such a job run there was found.
 
 Running now: the house (no link records), `nodus-messenger` (Meowdoku's Nodus; an older host without the graph report or
 policy port), the broker and two UDP routers. Oracle was not contacted for this audit.
@@ -55,5 +59,6 @@ policy port), the broker and two UDP routers. Oracle was not contacted for this 
 
 Recommended: A, with the funnel. Then B for the paths whose measurements ask for a direct route. A does not block C.
 
-First step of A: update Meowdoku's host to a build with the graph report, and join it with the house on this machine.
-Then Oracle. Both hosts belong to the live service, so each switch needs the owner's yes.
+A is built from core pieces only: the canvas hook's `TimingSnapshot` answer (the whole graph and its readings in one U8
+tensor, `canvas_timing_snapshot.h`) carried by the link's bulk rows, behind a gate that lets a peer read and never change.
+It is proven first between two plain Nodus graphs. The house and Meowdoku's Nodus then join as ordinary instances.
