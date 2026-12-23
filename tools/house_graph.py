@@ -440,6 +440,8 @@ def main(argv):
         print(__doc__, file=sys.stderr)
         return 2
     POLICY_PORT = int(options["policy-port"])
+    sys.modules["house_graph"] = sys.modules[__name__]   # one port and one set of rules, though this file is the program
+    import house_rows
     inspector = GraphInspector(options["report"])
 
     class Handler(BaseHTTPRequestHandler):
@@ -453,11 +455,15 @@ def main(argv):
 
         def do_GET(self):
             path = self.path.partition("?")[0]
+            if path in ("/graph/row", "/api/graph/row"):
+                return house_rows.serve(self, inspector)
             if path == "/":
                 self.path = "/graph"
             return serve(self, inspector) if path in ("/", "/graph", "/api/graph") else self.json(404, {"error": "Not here"})
 
         def do_POST(self):
+            if self.path == "/api/graph/row":
+                return house_rows.change(self, inspector)
             return change(self, inspector) if self.path == "/api/graph/contract" else self.json(404, {"error": "Not here"})
 
         def log_message(self, *_):

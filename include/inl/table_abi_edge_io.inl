@@ -695,6 +695,17 @@ int32_t gp_table_edge_set_length(GP_TableContext* ctx, int32_t edge_idx, int32_t
            ctx->edge_fifos[static_cast<size_t>(edge_idx)].set_length(static_cast<size_t>(length)) ? 1 : 0;
 }
 
+int32_t gp_table_edge_pinch(GP_TableContext* ctx, int32_t edge_idx, int32_t pinched) {
+    if (!ctx || edge_idx < 0) return -1;
+    ensure_edge_fifos(ctx);
+    if (static_cast<size_t>(edge_idx) >= ctx->edge_fifos.size()) return -1;
+    EdgeTensorFifo& fifo = ctx->edge_fifos[static_cast<size_t>(edge_idx)];
+    if (!fifo.impl || !fifo.impl->configured) return -1;
+    if (fifo.impl->pinched.exchange(pinched != 0, std::memory_order_acq_rel) && !pinched) fifo.impl->signal(false);
+    const uint64_t head = fifo.impl->write_seq.load(std::memory_order_acquire), tail = fifo.min_reader_seq(head);
+    return static_cast<int32_t>(std::min<uint64_t>(head > tail ? head - tail : 0, INT32_MAX));
+}
+
 // Every run has a number of its own: the thread's in the high bits, its count of runs below.
 unsigned long long gp_table_run_begin(void) {
     static std::atomic<uint64_t> threads{0};
@@ -1314,6 +1325,7 @@ int32_t gp_table_edge_can_publish(GP_TableContext* ctx, int32_t edge_idx, int32_
     const EdgeTensorFifo& fifo = ctx->edge_fifos[static_cast<size_t>(edge_idx)];
     if (!fifo.impl || !fifo.impl->configured) return 0;
     const auto* impl = fifo.impl.get();
+    if (impl->pinched.load(std::memory_order_acquire)) return 0;
     if (impl->top_k > 0) return 1;
     const uint64_t required = static_cast<uint64_t>(sample_count);
     if (required > impl->limit) return 0;

@@ -582,6 +582,12 @@ int gp_canvas_move_module_row_ex(GP_CanvasContext* ctx, int module_idx, int from
 // instance (a canvas row keeps its canvas), and the stack runs without it. Moves no cable: the caller unplugs the
 // row's own and re-lays the shifted rows' (nodus_headless_remove_row does). Input and Output rows are not removed.
 int gp_canvas_remove_module_row(GP_CanvasContext* ctx, int module_idx, int row);
+// A plugin row made again as `plugin_id` (another version of it) where it stands, at a quiescent boundary: its cables and
+// what waits on them stay, and the new row takes the old one's saved state (serialize / deserialize); what a row does not
+// save starts afresh (out_fresh = 1 when it saves nothing). Refused with the old row left as it was when the row holds a
+// canvas, the new one's ports differ, or it does not take the state. 1, or 0 with a reason.
+int gp_canvas_replace_module_row(GP_CanvasContext* ctx, int module_idx, int row, const char* plugin_id, int* out_fresh,
+                                 char* error, int error_capacity);
 int gp_canvas_set_module_rows(GP_CanvasContext* ctx, int module_idx,
                               const GP_CanvasModuleRowDesc* rows, int row_count);
 // Read one materialized semantic row.  Plugin stack effects are obtained from

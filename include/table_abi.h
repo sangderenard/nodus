@@ -446,6 +446,9 @@ int32_t gp_table_edge_set_keep(GP_TableContext* ctx, int32_t edge_idx, int32_t k
 // The queue's length (its slots) on a running graph, at a quiescent boundary: nothing unread is lost, and a queue made
 // shorter than what it holds refuses writes until it has drained. 0 below what it keeps, or for a device's ring.
 int32_t gp_table_edge_set_length(GP_TableContext* ctx, int32_t edge_idx, int32_t length);
+// Refuse every write (1) or take them again (0); returns the packets still unread, or -1 for no such queue. Its reader goes
+// on, so a pinched queue drains and stays empty. Not saved.
+int32_t gp_table_edge_pinch(GP_TableContext* ctx, int32_t edge_idx, int32_t pinched);
 // Around one run of a table's rows on this thread, so the edge meter counts packets by the table's own runs. A table may
 // step another inside its run: begin answers the run it interrupts, for end.
 unsigned long long gp_table_run_begin(void);

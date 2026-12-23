@@ -1,4 +1,6 @@
 #include "plugin_manager.h"
+#include "plugin_versions.h"
+#include <iostream>
 #include "plugin_loader.h"
 #include "tool_registry.h"
 #include "module_library.h"
@@ -356,6 +358,16 @@ int gp_plugin_build_module_and_load(const char* module_src,
         const fs::path repo = resolve_repo_root(abs_src);
         fs::path cached, keyed;
         char hex[32] = {};
+        // Every version of a row is recorded with all of its source (plugin_versions.h). A row that cannot be recorded
+        // (no Git here) is still built, and says so.
+        std::vector<fs::path> sources = nodus::plugin_versions::sources_of(abs_src, repo);
+        const auto record = [&](const char* note) {
+            if (!nodus::plugin_versions::version_of(keyed).empty()) return;
+            std::string why;
+            const char* said = std::getenv("NODUS_ROW_NOTE");
+            if (nodus::plugin_versions::record_library(repo, sources, keyed, said && *said ? said : note, why).empty())
+                std::cerr << "row build: " << module_name << " has no version record: " << why << "\n";
+        };
         {
             static std::mutex memo_lock;
             static std::unordered_map<std::string, std::pair<std::int64_t, std::string>> memo;   // path -> (mtime, text)
@@ -421,6 +433,7 @@ int gp_plugin_build_module_and_load(const char* module_src,
                     id = g_plugin_loader.load_module(keyed.string(), host);
                 }
                 if (id.empty()) return 0;
+                record("built");   // the same key is the same source
                 (void)tool_registry_global().set_source_path(id, normalize_source_path_for_registry(abs_src_str));
                 int copy_len = static_cast<int>(std::min<size_t>(id.size(), static_cast<size_t>(out_id_capacity - 1)));
                 std::memcpy(out_id, id.c_str(), static_cast<size_t>(copy_len));
@@ -428,6 +441,9 @@ int gp_plugin_build_module_and_load(const char* module_src,
                 return 1;
             }
         }
+        // The compiler reports every file it read, so the record lacks none (it is no part of the key).
+        const fs::path read_files = scratch / "read.json";
+        cm << "if(MSVC)\n  target_compile_options(" << module_name << " PRIVATE \"SHELL:/sourceDependencies \\\"" << read_files.generic_string() << "\\\"\")\nendif()\n";
 
         fs::path cmake_file = scratch / "CMakeLists.txt";
         {
@@ -478,6 +494,13 @@ int gp_plugin_build_module_and_load(const char* module_src,
         }
 
         std::string id = g_plugin_loader.load_module(destpath.string(), host);
+        if (!id.empty()) {
+            for (auto& f : nodus::plugin_versions::unlisted(read_files, repo, sources)) {
+                std::cerr << "row build: " << module_name << " also reads " << f.generic_string() << "\n";
+                sources.push_back(std::move(f));
+            }
+            record("built");
+        }
         {   // the scratch folder is only scratch: a file still held in it never undoes a row that built and loaded
             std::error_code ec;
             fs::remove_all(scratch, ec);

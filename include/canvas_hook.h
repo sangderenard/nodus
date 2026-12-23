@@ -58,6 +58,17 @@ enum class Op : uint32_t {
     // extends it; under another it starts again from zero. text = the window's name on the page. value = paths metered.
     // b = milliseconds between the page's readings (500 to 600000), or -1 to leave that as it is.
     MeterEdges = 13,
+    InsertRow = 14,       // module, row = where it goes; text = plugin id; data = its saved state (optional). The rows from
+                          // there on move down one, their cables re-laid (what waited on those is lost). value = the row.
+    RemoveRow = 15,       // module, row. Its own cables are unplugged; the later rows' re-laid. value = 1.
+    // Root hook. Every row of one kind made again from another library, where it stands (gp_canvas_replace_module_row).
+    // text = the row's base id, a line break, the library file. a = ticks (0 to 3600) the paths into its tables refuse
+    // new packets first, so what waits there is used up by the present version; past that the new one takes the rest,
+    // or with b = 1 nothing is changed. All of them are replaced or none. value = the rows it will replace.
+    ReplaceRows = 16,
+    // Root hook. text = a row's base id. value = its rows; after the result, UTF-8 JSON: the library and source they run,
+    // and how the last ReplaceRows went.
+    RowVersion = 17,
 };
 // In table requests, module -1 is the table whose edge carried the request to the hook port: a row asks about its own
 // table without knowing its index. A TimingSnapshot request is independent of this field.

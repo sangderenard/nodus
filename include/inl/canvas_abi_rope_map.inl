@@ -6019,6 +6019,50 @@ extern "C" int gp_canvas_remove_module_row(GP_CanvasContext* ctx_, int module_id
     return 1;
 }
 
+extern "C" int gp_canvas_replace_module_row(GP_CanvasContext* ctx_, int module_idx, int row, const char* plugin_id,
+                                            int* out_fresh, char* error, int error_capacity) {
+    const auto fail = [&](const char* why) {
+        if (error && error_capacity > 0) std::snprintf(error, static_cast<size_t>(error_capacity), "%s", why);
+        return 0;
+    };
+    GP_CanvasContextImpl* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!ctx || !plugin_id || module_idx < 0 || row < 0 || module_idx >= static_cast<int>(ctx->module_io_rows.size()) ||
+        module_idx >= static_cast<int>(ctx->module_plugin_instances.size())) return fail("no such row");
+    auto& rows = ctx->module_io_rows[static_cast<size_t>(module_idx)];
+    auto& insts = ctx->module_plugin_instances[static_cast<size_t>(module_idx)];
+    if (row >= static_cast<int>(rows.size()) || row >= static_cast<int>(insts.size()) || !insts[static_cast<size_t>(row)] ||
+        rows[static_cast<size_t>(row)].tool_origin != ModuleToolOrigin::Plugin) return fail("not a plugin row");
+    auto& old = insts[static_cast<size_t>(row)];
+    if (old->nested_canvas()) return fail("the row holds a canvas");
+    MemoryOutputArchive state;
+    bool saved = false;
+    try { saved = old->serialize(state); } catch (...) { return fail("the present row could not save its state"); }
+    try {
+        auto made = tool_registry_global().create(plugin_id);
+        if (!made) return fail("the new version makes no row");
+        ToolInitContext tctx{};
+        tctx.user = reinterpret_cast<void*>(static_cast<intptr_t>(module_idx));
+        made->initialize(tctx);
+        // The state first: a row's settings are in it, and its ports may come from them.
+        if (saved) {
+            MemoryInputArchive in(state.bytes);
+            if (!made->deserialize(in)) return fail("the new version does not take the present row's state");
+        }
+        const int ports = old->row_port_count();
+        bool same = made->row_port_count() == ports && !made->nested_canvas();
+        for (int p = 0; p < ports && same; ++p) {
+            const auto a = old->row_port(p), b = made->row_port(p);
+            same = a.kind == b.kind && a.token_bytes == b.token_bytes && std::strcmp(a.name ? a.name : "", b.name ? b.name : "") == 0;
+        }
+        if (!same) return fail("its ports are not the same, so its cables would not fit");
+        old = std::move(made);
+    } catch (...) { return fail("the new version failed while it was made"); }
+    rows[static_cast<size_t>(row)].plugin_id = plugin_id;
+    if (out_fresh) *out_fresh = saved ? 0 : 1;
+    sync_module_table_io_layout(ctx, module_idx);
+    return 1;
+}
+
 extern "C" int gp_canvas_set_module_rows(GP_CanvasContext* ctx_, int module_idx,
                                            const GP_CanvasModuleRowDesc* row_descs,
                                            int row_count) {

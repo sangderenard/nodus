@@ -275,6 +275,8 @@ R"JS(  // What is held can be changed: a table's running, or a path's contract w
         const d=await post(body()); if(d.error){ note.textContent=d.error; return; } kept.trial={text:(held.path?short(held.path.a)+' \u2192 '+short(held.path.b):short(held.table))+(d.group?' ('+d.tables+' tables, '+d.paths+' paths)':'')+': '+text.join(', '),until:performance.now()+15000}; again(); };
       defaults('Load default',held.path?{canvas:held.path.canvas,index:held.path.index,from:held.path.a.name,to:held.path.b.name,tables:[held.path.a,held.path.b].map(place)}:()=>({group:group(held.table)}));
       const note=add('span',kept.note||''); kept.note=''; note.style.color='#aaa'; };
+    // The source of what a table runs, to edit and put back into the running graph (tools/house_rows.py).
+    const sources=ts=>{ if(!kept.mayEdit) return; const ids=[...new Set(ts.flatMap(t=>t.rows).filter(r=>!['IN','OUT','row'].includes(r)).map(r=>r.replace(/_ver_[^]*$/,'')))]; if(!ids.length) return; const l=add('span','Source '); ids.forEach(r=>{ const a=document.createElement('a'); a.textContent=r; a.href='/graph/row?id='+encodeURIComponent(r); a.target='_blank'; a.style.cssText='color:#8cf;margin-right:8px'; l.append(a); }); };
     const place=t=>({canvas:t.canvas,module:t.index,name:t.name}), group=t=>({...place(t),inside:kept.inside,ends:kept.side});
     if(held.table){ const t=held.table; add('span','Reading its settings...'); post({do:'read',...place(t)}).then(d=>{ if(box.dataset.of!==of) return; box.replaceChildren(); if(d.error){ add('span',d.error); return; } const now=d.set, set={}, ways={}, leave=[['leave as is',-2]];
         // Across several tables there is no one present setting, so each starts as "leave as is".
@@ -286,12 +288,12 @@ R"JS(  // What is held can be changed: a table's running, or a path's contract w
         pick('Paths',[['inputs','in'],['outputs','out'],['inputs and outputs','both']],kept.side,v=>{ kept.side=v; });
         choose(ways,'length','Queue length',leave.concat([[1,1],[2,2],[4,4],[8,8],[16,16],[32,32],[64,64],[128,128],[256,256],[1024,1024]]),-2); choose(ways,'keep','Keep',leave.concat([['all',0],['latest 1',1],['latest 2',2],['latest 4',4]]),-2); choose(ways,'on_change','Send',leave.concat([['every packet',0],['only changes',1]]),-2);
         choose(ways,'empty','When empty',leave.concat(EMPTY.map((t,i)=>[t,i]).filter(o=>o[1]!==3)),-2);
-        send(()=>({do:'group',group:group(t),set,ways})); }); return; }
+        send(()=>({do:'group',group:group(t),set,ways})); sources([t]); }); return; }
     const e=held.path, set={}, ends=[{},{}];
     if(e.slots>0){ choose(set,'length','Queue length',[[1,1],[2,2],[4,4],[8,8],[16,16],[32,32],[64,64],[128,128],[256,256],[1024,1024]],e.slots); choose(set,'keep','Keeps',[['all',0]].concat([1,2,4,8].map(n=>['latest '+n,n])),e.keep,v=>'latest '+v); choose(set,'on_change','Sends',[['every packet',0],['only changes',1]],e.change?1:0);
       choose(set,'empty','When empty',EMPTY.map((t,i)=>[t,i]),e.empty); if(e.wire) choose(set,'plugged','Wire',[['plugged in',1],['pulled out',0]],e.plugged); } else add('span','This path has no queue to change.');
     [e.a].concat(e.b===e.a?[]:[e.b]).forEach((t,i)=>choose(ends[i],'mode',short(t).slice(0,24)+' runs',RUNS,t.mode));
-    send(()=>{ const body={tables:[e.a,e.b].map((t,i)=>({...place(t),set:ends[i]})).filter(x=>Object.keys(x.set).length)}; return Object.keys(set).length?{...body,canvas:e.canvas,index:e.index,from:e.a.name,to:e.b.name,set}:body; }); }
+    send(()=>{ const body={tables:[e.a,e.b].map((t,i)=>({...place(t),set:ends[i]})).filter(x=>Object.keys(x.set).length)}; return Object.keys(set).length?{...body,canvas:e.canvas,index:e.index,from:e.a.name,to:e.b.name,set}:body; }); sources([e.a,e.b]); }
   ui.redo=editor;
   const search=()=>{ const word=find.value.trim().toLowerCase(); look(word?{set:new Set(paths.filter(e=>(e.a.name+' '+e.b.name).toLowerCase().includes(word)))}:null,true); };
   find.oninput=()=>{ fill(); search(); }; sort.onchange=fill; fill();

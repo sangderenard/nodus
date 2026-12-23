@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Row source</title><meta name="viewport" content="width=device-width">
+<style>
+body{margin:0;height:100vh;display:grid;grid-template:auto 1fr auto/1fr 330px;background:#151518;color:#ddd;font:13px system-ui}
+header,footer{grid-column:1/3;display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:8px 12px;background:#1d1d22}
+h1{font-size:15px;margin:0 8px 0 0}button,select,input{background:#26262c;color:#eee;border:1px solid #666;padding:4px 9px;font:inherit}
+button:disabled{opacity:.45}textarea{border:0;resize:none;background:#0e0e12;color:#e4e4ea;font:13px/1.45 ui-monospace,Consolas,monospace;padding:12px;tab-size:4;outline:none;white-space:pre}
+aside{overflow:auto;padding:10px;border-left:1px solid #333}.version{padding:8px 0;border-bottom:1px solid #2c2c33}.runs{color:#8fd694}
+.version button{margin:5px 5px 0 0}.muted{color:#a5a5ae}pre{margin:0;white-space:pre-wrap;max-height:28vh;overflow:auto;flex-basis:100%;font:12px ui-monospace,Consolas,monospace}
+#why{color:#f0c674}
+</style></head><body>
+<header><h1 id="name"></h1><label>File <select id="file"></select></label><button id="save">Save</button>
+<label>What changed <input id="note" maxlength="200" size="34"></label><button id="build">Build a version</button><span id="rows" class="muted"></span><nav id="includes" style="flex-basis:100%;max-height:15vh;overflow:auto"></nav></header>
+<textarea id="text" spellcheck="false" aria-label="Source"></textarea>
+<aside><b>Versions</b><div class="muted">Running one closes the inputs of its tables, lets them use up what waits, then changes every row of this kind.
+A version that crashes stops the house.</div>
+<label>Wait up to <select id="ticks"><option value="0">not at all</option><option value="120" selected>120 ticks</option><option value="600">600 ticks</option></select></label><br>
+<label><input type="checkbox" id="empty"> Only if they are empty by then</label><div id="versions"></div></aside>
+<footer><span id="status" role="status"></span><span id="why"></span><pre id="more" hidden></pre></footer>
+<script>
+const $=id=>document.getElementById(id), id=new URLSearchParams(location.search).get('id')||'', at='/api/graph/row';
+let look=null, open=null, clean='';
+const drafts=new Map(), trail=[];   // files left with changes not yet saved; the way here
+const say=(text,more)=>{ $('status').textContent=text; $('more').textContent=more||''; $('more').hidden=!more; };
+async function get(query){ const r=await fetch(at+'?'+new URLSearchParams({id,...query})), d=await r.json(); if(!r.ok) throw new Error(d.error); return d; }
+async function post(body){ const r=await fetch(at,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id,...body})}), d=await r.json(); if(!r.ok) throw new Error(d.error); return d; }
+const guard=f=>async(...a)=>{ try{ await f(...a); }catch(e){ say(e.message); } };
+const pause=ms=>new Promise(r=>setTimeout(r,ms)), changed=()=>!!open&&$('text').value!==clean;
+function show(d,readonly,why){ open.seen=d.seen; clean=d.text.replace(/\r\n/g,'\n'); $('text').value=clean; $('text').readOnly=readonly; $('why').textContent=why||''; $('save').disabled=readonly; }
+// A file as opened, or as it was left. Going to another keeps what was changed here.
+async function load(name){ const f=look.files.find(x=>x.file===name), left=drafts.get(name), d=left||await get({file:name});
+  if(changed()) drafts.set(open.file,{text:$('text').value,seen:open.seen,clean}); else if(open) drafts.delete(open.file);
+  open={file:name}; show(d,!!f.why,f.why?'Read only: '+f.why+'.':f===look.files[0]?'':'Other rows may be made from this file too. Only '+look.id+' is built and changed here.');
+  if(left) clean=left.clean; $('file').value=name; $('text').scrollTop=0; $('build').disabled=look.files[0].file.endsWith('_cpython.cpp'); follow(); }
+// The row's file an #include names, looked for where the build looks (plugin_versions.h sources_of).
+function included(name){ const tidy=p=>{ const o=[]; p.split('/').forEach(x=>x==='..'&&o.length?o.pop():x==='.'||x===''||o.push(x)); return o.join('/'); };
+  return [open.file.replace(/[^/]*$/,''),'include/','','module_library/source/tools/','module_library/source/'].map(d=>tidy(d+name)).map(p=>look.files.find(f=>f.file===p)).find(Boolean); }
+const includes=()=>[...new Set([...$('text').value.matchAll(/^[ \t]*#[ \t]*include[ \t]*"([^"]+)"/gm)].map(m=>m[1]))].map(name=>[name,included(name)]).filter(x=>x[1]);
+const go=guard(async name=>{ trail.push(open.file); await load(name); });
+function follow(){ const nav=$('includes'); nav.replaceChildren(); const button=(text,f)=>{ const b=document.createElement('button'); b.textContent=text; b.style.margin='0 6px 4px 0'; b.onclick=f; nav.append(b); };
+  if(trail.length) button('\u2190 Back',guard(()=>load(trail.pop()))); const list=includes(); if(list.length) nav.append('Includes: ');
+  list.sort((a,b)=>!!a[1].why-!!b[1].why).forEach(([name,f])=>button(name+(f.why?' (read only)':''),()=>go(f.file))); }
+// A main file that only wraps the row is not where its work is: begin at what it wraps.
+async function begin(){ await load(look.files[0].file);
+  for(let i=0;i<3;i++){ const code=$('text').value.split('\n').filter(x=>x.trim()&&!/^\s*(\/\/|#)/.test(x)), next=includes().filter(x=>!x[1].why&&x[1].file!==open.file);
+    if(code.length>5||!next.length) return; trail.push(open.file); await load((next.find(x=>x[0].endsWith('.cpp'))||next[0])[1].file); } }
+async function refresh(first){ look=await get({}); document.title=$('name').textContent=look.id; $('rows').textContent=look.rows+(look.rows===1?' row':' rows')+' in the running graph';
+  const box=$('versions'); box.replaceChildren(); if(!look.versions.length) box.textContent='None recorded yet. The first save records the source as it is now.';
+  look.versions.forEach((v,i)=>{ const e=document.createElement('div'); e.className='version'; const runs=v.version===look.runs, line=(text,cls)=>{ const x=document.createElement('div'); x.textContent=text; if(cls) x.className=cls; e.append(x); };
+    line(v.note); line(new Date(v.time*1000).toLocaleString()+' · '+v.version.slice(0,8),'muted'); if(runs) line('Running now','runs');
+    const button=(text,f)=>{ const b=document.createElement('button'); b.textContent=text; b.onclick=guard(f); e.append(b); };
+    if(!runs) button('Run this',()=>run(v.version));
+    button('Open its source',async()=>{ if(changed()&&!confirm('Discard what you have not saved?')) return; const d=await get({file:open.file,version:v.version}), seen=open.seen, was=clean; show(d,$('text').readOnly,$('why').textContent); open.seen=seen; clean=was; say('This is '+open.file+' as version '+v.version.slice(0,8)+' had it. Save to put it back.'); });
+    if(look.versions[i+1]) button('What changed',async()=>{ const d=await get({from:look.versions[i+1].version,to:v.version}); say('Changes in '+v.version.slice(0,8),d.diff||'Nothing in the source.'); });
+    box.append(e); });
+  if(first){ look.files.forEach(f=>$('file').add(new Option(f.file+(f.why?' (read only)':''),f.file))); await begin(); say('Ctrl+click an #include line to open that file.'); } }
+async function save(){ const d=await post({do:'save',file:open.file,text:$('text').value,seen:open.seen}); open.seen=d.seen; clean=$('text').value; say('Saved '+open.file+'.'); }
+async function saveAll(){ if(changed()) await save(); drafts.delete(open.file);
+  for(const [file,d] of drafts){ await post({do:'save',file,text:d.text,seen:d.seen}); drafts.delete(file); } }
+async function build(){ await saveAll(); $('build').disabled=true; try{ await post({do:'build',note:$('note').value}); const began=Date.now(); let d;
+    do{ say('Building… '+Math.round((Date.now()-began)/1000)+' s. The house keeps running the present version.'); await pause(1000); d=(await post({do:'state'})).job; }while(d.state==='building');
+    if(d.state!=='built') return say('It did not build. The house is unchanged.',d.why); await refresh(); say('Built as '+d.version.slice(0,8)+'. Choose “Run this” to put it in the house.'); } finally{ $('build').disabled=false; } }
+async function run(version){ await post({do:'run',version,ticks:+$('ticks').value,empty:$('empty').checked}); let d;
+  do{ say('Letting the inputs empty…'); await pause(300); d=(await post({do:'state'})).last; }while(d&&d.state==='waiting');
+  await refresh(); if(!d||d.state!=='done') return say('Not changed: '+(d?d.why:'the house did not say why')+'.');
+  say('Running in '+d.rows+(d.rows===1?' row':' rows')+' after '+d.ticks+' ticks.'+(d.left?' '+d.left+' packets that were waiting went to it.':'')+(d.fresh?' '+d.fresh+' rows save no state, so they started afresh.':'')); }
+$('save').onclick=guard(save); $('build').onclick=guard(build);
+$('file').onchange=()=>go($('file').value);
+$('text').onclick=e=>{ if(!e.ctrlKey&&!e.metaKey) return; const t=$('text').value, at=$('text').selectionStart, line=t.slice(t.lastIndexOf('\n',at-1)+1).split('\n')[0], m=/^\s*#\s*include\s*"([^"]+)"/.exec(line), f=m&&included(m[1]);
+  if(f) go(f.file); else if(m) say('That file is not one of this row\u2019s.'); };
+$('text').onkeydown=e=>{ if(e.key==='s'&&(e.ctrlKey||e.metaKey)){ e.preventDefault(); if(!$('save').disabled) $('save').click(); } };
+addEventListener('beforeunload',e=>{ if(changed()||drafts.size) e.preventDefault(); });
+say('Opening…'); guard(()=>refresh(true))();
+</script></body></html>

@@ -61,6 +61,7 @@ struct EdgeTensorFifo {
         std::atomic<int32_t> friction_regions{8};
         // Observability counters (meta edges read them; nothing in the FIFO's own behavior depends on them):
         // writes refused because the ring was full, and writes that made room by dropping the oldest unread slots.
+        std::atomic<bool> pinched{false};   // every write is refused, whatever the room: the reader empties it
         std::atomic<uint64_t> refused_pushes{0};
         std::atomic<uint64_t> dropped_pushes{0};
         // While the edge meter listens: what the reading table finds and takes at each of its own runs (table_run),
@@ -942,6 +943,7 @@ public:
     bool is_full(uint64_t seq, uint64_t edge_id = 0) const {
         (void)edge_id; // retained for source compatibility with table callers
         if (!impl) return false;
+        if (impl->pinched.load(std::memory_order_acquire)) return true;
         uint64_t head = impl->write_seq.load(std::memory_order_acquire);
         uint64_t min_seq = min_reader_seq(head);
         uint64_t used = (seq >= min_seq) ? (seq - min_seq) : 0;
@@ -1006,6 +1008,7 @@ public:
         (void)edge_id; // retained for source compatibility with table callers
         if (!impl) return false;
         if (out_dropped) *out_dropped = false;
+        if (impl->pinched.load(std::memory_order_acquire)) { impl->refused_pushes.fetch_add(1, std::memory_order_relaxed); return false; }
         uint64_t head = impl->write_seq.load(std::memory_order_acquire);
         uint64_t min_seq = min_reader_seq(head);
         uint64_t used = (seq >= min_seq) ? (seq - min_seq) : 0;

@@ -175,6 +175,13 @@ struct NodusHeadlessGraph {
     std::chrono::steady_clock::time_point policy_until{};   // and the time it ends, should the ticks themselves slow down
     uint64_t policy_deadline = 0, policy_generation = 0, policy_expired = 0;
     bool policy_trial = false;
+    // At the top of a tree: rows being replaced by another version (canvas_hook.h ReplaceRows), and how the last went.
+    struct Replacement {
+        std::string base, library, state = "none", why;
+        uint64_t deadline = 0, begun = 0, ended = 0;
+        int32_t rows = 0, left = 0, fresh = 0;
+        bool must_drain = false, waiting = false;
+    } replacement;
     // At the top of a tree: the edge meter's lease (canvas_hook.h MeterEdges). 0: off.
     uint64_t meter_until = 0;
     std::string meter_name;
@@ -1737,6 +1744,24 @@ static int32_t move_row_impl(NodusHeadlessGraph* g, int32_t module, int32_t from
     refresh_row_addresses(g, module);
     if (!lost.empty()) return fail("moved, but cables not re-laid: " + lost);
     return 1;
+}
+
+extern "C" int32_t nodus_headless_insert_row(NodusHeadlessGraph* g, int32_t module, int32_t row, const char* plugin_id,
+                                             char* error, int32_t error_capacity) {
+    auto fail = [&](const char* why) {
+        if (error && error_capacity > 0) std::snprintf(error, static_cast<size_t>(error_capacity), "%s", why);
+        return -1;
+    };
+    if (!g || !g->ctx || !plugin_id) return fail("no canvas");
+    const int32_t rows = nodus_headless_get_module_row_count(g, module);
+    if (row < 0 || row > rows) return fail("no such place");
+    if (!tool_registry_global().find(plugin_id)) return fail("no such row tool");
+    const int32_t at = gp_canvas_module_push_plugin_row(g->ctx, module, plugin_id);
+    if (at < 0) return fail("the row did not mount");
+    if (at == row) { refresh_row_addresses(g, module); return row; }
+    if (move_row_impl(g, module, at, row, error, error_capacity, true)) return row;
+    gp_canvas_remove_module_row(g->ctx, module, at);
+    return -1;
 }
 
 extern "C" int32_t nodus_headless_remove_row(NodusHeadlessGraph* g, int32_t module, int32_t row, char* error,
@@ -4132,6 +4157,139 @@ bool end_policy_trial(NodusHeadlessGraph* g) {
     return held.ok && revert_policy(g, topology, held);
 }
 
+// ---- Replacing a kind of row with another version of itself, on the running tree (canvas_hook.h ReplaceRows) ----
+std::string row_base(const std::string& id) { return id.substr(0, id.rfind("_ver_")); }
+
+struct RowPlace { NodusHeadlessGraph* canvas; int32_t module, row; std::string id; };
+std::vector<RowPlace> rows_of(const PolicyTopology& topology, const std::string& base) {
+    std::vector<RowPlace> out;
+    for (auto* g : topology.canvases)
+        for (int32_t m = 0, modules = nodus_headless_get_module_count(g); m < modules; ++m)
+            for (int32_t r = 0, rows = nodus_headless_get_module_row_count(g, m); r < rows; ++r) {
+                GP_CanvasModuleRowInfo info{};
+                char name[512] = {};
+                if (gp_canvas_get_declared_module_row(g->ctx, m, r, &info, name, sizeof(name)) > 0 && name[0] && row_base(name) == base)
+                    out.push_back({g, m, r, name});
+            }
+    return out;
+}
+
+// Closes or opens the paths into the rows' tables; the packets still waiting on them. A path a table has to itself stays.
+int32_t pinch_supply(NodusHeadlessGraph* top, const PolicyTopology& topology, const std::vector<RowPlace>& rows, bool closed) {
+    std::set<std::pair<NodusHeadlessGraph*, int32_t>> tables;
+    for (const auto& r : rows) tables.emplace(r.canvas, r.module);
+    std::set<std::pair<const void*, int32_t>> done;
+    int64_t left = 0;
+    const auto path = [&](int32_t canvas, int32_t index) {
+        PolicyPath p;
+        if (!policy_path(top, topology, canvas, index, p) || !p.fifo || p.slot < 0) return;
+        const bool reads = tables.count({canvas >= 0 ? topology.canvases[size_t(canvas)] : p.to, p.to_module}) || tables.count({p.to, p.end_module});
+        if (!reads || tables.count({p.from, p.from_module}) || !done.emplace(p.fifo, p.slot).second) return;
+        left += std::max(0, gp_table_edge_pinch(p.fifo, p.slot, closed ? 1 : 0));
+    };
+    for (size_t c = 0; c < topology.canvases.size(); ++c)
+        for (size_t e = 0; e < topology.canvases[c]->edges.size(); ++e) path(int32_t(c), int32_t(e));
+    for (size_t w = 0; w < top->tree_wire_ends.size(); ++w) path(-1, int32_t(w));
+    return int32_t(std::min<int64_t>(left, INT32_MAX));
+}
+
+// The id a library's row is registered under, loading it when no copy is loaded yet.
+std::string library_row(const std::string& library, const std::string& base, std::string& why) {
+    std::error_code e;
+    for (const auto& entry : tool_registry_global().entries())
+        if (!entry.library_path.empty() && row_base(entry.id) == base && std::filesystem::equivalent(entry.library_path, library, e)) return entry.id;
+    char id[1024] = {};
+    if (!gp_plugin_load_from_path(library.c_str(), id, int(sizeof(id)))) { why = "the library did not load"; return {}; }
+    if (row_base(id) != base) { why = "the library holds another row: " + row_base(id); return {}; }
+    return id;
+}
+
+void replace_rows(const std::vector<RowPlace>& rows, NodusHeadlessGraph::Replacement& r, PolicySuspension& held) {
+    for (const auto& at : rows) held.hold(at.canvas);
+    if (!held.ok) { r.why = "the graph's workers did not stop"; return; }
+    const std::string before = tool_registry_global().resolve(rows.front().id), id = library_row(r.library, r.base, r.why);
+    if (!id.empty()) {
+        size_t i = 0;
+        char why[256] = {};
+        int fresh = 0;
+        for (; i < rows.size(); ++i, r.fresh += fresh)
+            if (!gp_canvas_replace_module_row(rows[i].canvas->ctx, rows[i].module, rows[i].row, id.c_str(), &fresh, why, int(sizeof(why)))) break;
+        if (i == rows.size()) {
+            tool_registry_global().register_alias(r.base, id);   // a row added from now on is this version too
+            r.state = "done";
+            return;
+        }
+        r.why = why;
+        while (i-- > 0)   // all or none
+            if (!gp_canvas_replace_module_row(rows[i].canvas->ctx, rows[i].module, rows[i].row, before.c_str(), &fresh, why, int(sizeof(why))))
+                r.why += "; one row could not be put back: " + std::string(why);
+    }
+    if (!before.empty()) tool_registry_global().register_alias(r.base, before);   // loading had pointed it at the new one
+}
+
+// Each boundary while rows wait to be replaced: when their paths are empty, or the time is up, the change itself.
+void serve_replacement(NodusHeadlessGraph* top) {
+    auto& r = top->replacement;
+    if (!r.waiting || (top->tick_id < r.deadline && (top->tick_id - r.begun) % 4)) return;
+    PolicySuspension held;
+    const PolicyTopology topology(top, held);
+    if (!held.ok && top->tick_id < r.deadline) return;
+    const auto rows = rows_of(topology, r.base);
+    r.left = pinch_supply(top, topology, rows, true);
+    if (r.left && top->tick_id < r.deadline) return;
+    r.state = "refused";
+    if (r.left && r.must_drain) r.why = "its inputs did not empty in time";
+    else if (rows.empty()) r.why = "its rows are gone";
+    else replace_rows(rows, r, held);
+    pinch_supply(top, topology, rows, false);
+    r.waiting = false;
+    r.ended = top->tick_id;
+}
+
+int32_t begin_replacement(NodusHeadlessGraph* top, const std::string& text, int32_t ticks, int32_t must_drain) {
+    const auto at = text.find('\n');
+    if (top->parent || top->replacement.waiting || at == std::string::npos || !at || ticks < 0 || ticks > 3600 || must_drain < 0 || must_drain > 1) return -1;
+    std::error_code e;
+    const std::filesystem::path library = text.substr(at + 1);
+    if (!library.is_absolute() || !std::filesystem::is_regular_file(library, e)) return -1;
+    PolicySuspension held;
+    const PolicyTopology topology(top, held);
+    const auto rows = held.ok ? rows_of(topology, text.substr(0, at)) : std::vector<RowPlace>{};
+    if (rows.empty()) return -1;
+    auto& r = top->replacement = {};
+    r.base = text.substr(0, at); r.library = library.string(); r.state = "waiting"; r.waiting = true;
+    r.rows = int32_t(rows.size()); r.must_drain = must_drain != 0;
+    r.begun = top->tick_id; r.deadline = top->tick_id + uint64_t(ticks);
+    if (ticks) r.left = pinch_supply(top, topology, rows, true);
+    return r.rows;
+}
+
+std::string json_string(const std::string& s) {
+    std::string out = "\"";
+    for (const char c : s) {
+        if (c == '"' || c == '\\') out += '\\';
+        out += static_cast<unsigned char>(c) < 0x20 ? ' ' : c;
+    }
+    return out + "\"";
+}
+int32_t row_version(NodusHeadlessGraph* top, const std::string& base, std::string& out) {
+    if (top->parent || base.empty()) return -1;
+    PolicySuspension held;
+    const PolicyTopology topology(top, held);
+    if (!held.ok) return -1;
+    const auto rows = rows_of(topology, base);
+    const auto* entry = rows.empty() ? nullptr : tool_registry_global().find(rows.front().id);
+    const auto& r = top->replacement;
+    out = "{\"rows\":" + std::to_string(rows.size()) + ",\"library\":" + json_string(entry ? entry->library_path : "") +
+          ",\"source\":" + json_string(entry ? entry->source_path : "");
+    if (r.base == base)
+        out += ",\"last\":{\"state\":" + json_string(r.state) + ",\"why\":" + json_string(r.why) + ",\"library\":" + json_string(r.library) +
+               ",\"rows\":" + std::to_string(r.rows) + ",\"left\":" + std::to_string(r.left) + ",\"fresh\":" + std::to_string(r.fresh) +
+               ",\"ticks\":" + std::to_string((r.waiting ? top->tick_id : r.ended) - r.begun) + "}";
+    out += "}";
+    return int32_t(rows.size());
+}
+
 int32_t run_hook_request(NodusHeadlessGraph* g, const nodus::canvas_hook::RequestHead& h, const std::string& text,
                          const uint8_t* data) {
     using nodus::canvas_hook::Op;
@@ -4163,6 +4321,16 @@ int32_t run_hook_request(NodusHeadlessGraph* g, const nodus::canvas_hook::Reques
         if (row >= 0 && h.data_bytes && !nodus_headless_set_row_state(g, h.module, row, data, h.data_bytes)) return -1;
         return row;
     }
+    case Op::InsertRow: {
+        const int32_t row = text.empty() ? -1 : nodus_headless_insert_row(g, h.module, h.row, text.c_str(), nullptr, 0);
+        if (row >= 0 && h.data_bytes && !nodus_headless_set_row_state(g, h.module, row, data, h.data_bytes)) {
+            nodus_headless_remove_row(g, h.module, row, nullptr, 0);
+            return -1;
+        }
+        return row;
+    }
+    case Op::RemoveRow:
+        return nodus_headless_remove_row(g, h.module, h.row, nullptr, 0) ? 1 : -1;
     case Op::SetRowState:
         return nodus_headless_set_row_state(g, h.module, h.row, data, h.data_bytes) ? 1 : -1;
     case Op::ModuleAction:
@@ -4209,6 +4377,9 @@ int32_t run_hook_request(NodusHeadlessGraph* g, const nodus::canvas_hook::Reques
         return -1;   // handled before the single-table operations
     case Op::SetGraphPolicy:
         return -1;   // answered with a Receipt by answer_hook_request
+    case Op::ReplaceRows:
+    case Op::RowVersion:
+        return -1;   // the tree's own, answered by answer_hook_request
     case Op::MeterEdges:
         return h.data_bytes ? -1 : request_edge_meter(g, h.a, text, h.b);
     }
@@ -4260,6 +4431,16 @@ void answer_hook_request(NodusHeadlessGraph* g, const char* name, const std::vec
                 std::memcpy(payload.data() + sizeof(result), &receipt, sizeof(receipt));
                 if (!settings.empty()) std::memcpy(payload.data() + sizeof(result) + sizeof(receipt), settings.data(), settings.size());
             }
+        } else if (h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::ReplaceRows)) {
+            result.value = h.data_bytes ? -1 : begin_replacement(g, text, h.a, h.b);
+            result.status = result.value >= 0 ? 1 : 0;
+        } else if (h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::RowVersion)) {
+            std::string said;
+            result.value = row_version(g, text, said);
+            result.status = result.value >= 0 ? 1 : 0;
+            payload.resize(sizeof(result) + said.size());
+            std::memcpy(payload.data(), &result, sizeof(result));
+            if (!said.empty()) std::memcpy(payload.data() + sizeof(result), said.data(), said.size());
         } else {
             result.value = run_hook_request(g, h, text, data);
             result.status = result.value >= 0 ? 1 : 0;
@@ -4278,6 +4459,7 @@ void answer_hook_request(NodusHeadlessGraph* g, const char* name, const std::vec
 void serve_hook_ports(NodusHeadlessGraph* g) {
     if (g->policy_trial) expire_policy_trial(g);
     serve_edge_meter(g);
+    serve_replacement(g);
     // The requests parked for tables that were Free: those tables ran this tick Sequential, so they are quiescent now.
     if (!g->hook_parked.empty()) {
         auto parked = std::move(g->hook_parked);
@@ -4322,7 +4504,9 @@ void serve_hook_ports(NodusHeadlessGraph* g) {
                 !nodus::canvas_hook::is_timing_request(h) &&
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::SetPathPolicy) &&
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::SetGraphPolicy) &&
-                h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::MeterEdges) && h.module >= 0 &&
+                h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::MeterEdges) &&
+                h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::ReplaceRows) &&
+                h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::RowVersion) && h.module >= 0 &&
                 h.module < nodus_headless_get_module_count(g) && nodus_headless_get_module_exec_mode(g, h.module, &mode) &&
                 mode == 3) {
                 nodus_headless_set_module_exec_mode(g, h.module, 0);
