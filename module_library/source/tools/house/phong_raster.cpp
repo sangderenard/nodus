@@ -71,7 +71,7 @@ enum : unsigned {
     GL_COLOR_BUFFER_BIT = 0x4000, GL_DEPTH_BUFFER_BIT = 0x100, GL_NO_ERROR = 0, GL_TRUE = 1, GL_BLEND = 0x0BE2, GL_ONE = 1,
     GL_PROGRAM_POINT_SIZE = 0x8642, GL_LESS = 0x0201,
     GL_TEXTURE0 = 0x84C0, GL_TEXTURE_2D_ARRAY = 0x8C1A, GL_TEXTURE_BUFFER = 0x8C2A, GL_TEXTURE_3D = 0x806F, GL_R32F = 0x822E,
-    GL_RED = 0x1903, GL_RGBA8 = 0x8058, GL_INT = 0x1404, GL_DRAW_INDIRECT_BUFFER = 0x8F3F, GL_DYNAMIC_DRAW = 0x88E8,
+    GL_RED = 0x1903, GL_RG = 0x8227, GL_RG32F = 0x8230, GL_RGBA8 = 0x8058, GL_INT = 0x1404, GL_DRAW_INDIRECT_BUFFER = 0x8F3F, GL_DYNAMIC_DRAW = 0x88E8,
     GL_CLAMP_TO_EDGE = 0x812F, GL_TEXTURE_WRAP_S = 0x2802, GL_TEXTURE_WRAP_T = 0x2803, GL_UNSIGNED_BYTE = 0x1401, GL_NONE = 0,
     GL_POLYGON_OFFSET_FILL = 0x8037, GL_ONE_MINUS_SRC_ALPHA = 0x0303, GL_READ_FRAMEBUFFER = 0x8CA8, GL_DRAW_FRAMEBUFFER = 0x8CA9,
     GL_RENDERBUFFER = 0x8D41, GL_NUM_SAMPLE_COUNTS = 0x9380, GL_SAMPLES = 0x80A9, GL_CULL_FACE = 0x0B44, GL_FALSE = 0,
@@ -3153,6 +3153,11 @@ public:
             studio_.reset();
             for (auto& feed : feeds_) for (auto& t : feed) release(t);
             release(still_);
+            release(lens_);
+            if (lens_map_) gl_.DeleteTextures(1,&lens_map_);
+            if (lens_vao_) gl_.DeleteVertexArrays(1,&lens_vao_);
+            if (lens_program_) gl_.DeleteProgram(lens_program_);
+            lens_map_ = lens_vao_ = lens_program_ = 0;
             if (mesh_buffer_) gl_.DeleteBuffers(1,&mesh_buffer_);
             if (cloud_buffer_) gl_.DeleteBuffers(1,&cloud_buffer_);
             if (mesh_vao_) gl_.DeleteVertexArrays(1,&mesh_vao_);
@@ -3228,6 +3233,60 @@ public:
         studio_=std::make_unique<Studio>(gl_,vertex,fragment,std::make_shared<StudioGeometryState>(std::move(parsed)),mesh_for_bounds,materials,std::filesystem::path(shaders),&views);
     }
     Studio* studio() { return studio_.get(); }
+    // The straight picture seen through a lens: every output pixel reads the place the map names, between its four
+    // neighbours. The map goes to the card once per lens (its revision); outside the lens is black.
+    Target& bend(const Target& source,const std::vector<std::array<float,2>>& map,std::uint64_t revision) {
+        if(map.size()!=std::size_t(source.width)*source.height)throw std::runtime_error("The lens map is not the picture's size");
+        if(!lens_program_) {
+            lens_program_=program(R"(#version 430 core
+void main() {
+    vec2 corner = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+    gl_Position = vec4(corner*2.-1.,0.,1.);
+})",R"(#version 430 core
+uniform sampler2D uPicture;
+uniform sampler2D uMap;
+out vec4 color;
+void main() {
+    ivec2 size = textureSize(uPicture,0), at = ivec2(gl_FragCoord.xy);
+    vec2 place = texelFetch(uMap,ivec2(at.x,size.y-1-at.y),0).xy;
+    color = vec4(0.,0.,0.,1.);
+    if (place.x < -.5 || place.y < -.5) return;
+    place = clamp(place,vec2(0.),vec2(size-1));
+    ivec2 low = ivec2(place), high = min(low+1,size-1);
+    vec2 part = place-vec2(low);
+    int upper = size.y-1-low.y, lower = size.y-1-high.y;   // the map counts rows from the top
+    vec3 a = mix(texelFetch(uPicture,ivec2(low.x,upper),0).rgb,texelFetch(uPicture,ivec2(high.x,upper),0).rgb,part.x);
+    vec3 b = mix(texelFetch(uPicture,ivec2(low.x,lower),0).rgb,texelFetch(uPicture,ivec2(high.x,lower),0).rgb,part.x);
+    color.rgb = mix(a,b,part.y);
+})");
+            gl_.GenVertexArrays(1,&lens_vao_);
+            gl_.GenTextures(1,&lens_map_);
+            lens_revision_=0;
+        }
+        ensure(lens_,source.width,source.height,GL_RGBA8);
+        gl_.ActiveTexture(GL_TEXTURE0+22);
+        gl_.BindTexture(GL_TEXTURE_2D,lens_map_);
+        if(lens_revision_!=revision) {
+            gl_.TexImage2D(GL_TEXTURE_2D,0,GLint(GL_RG32F),source.width,source.height,0,GL_RG,GL_FLOAT,map.data());
+            gl_.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+            gl_.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+            lens_revision_=revision;
+        }
+        gl_.ActiveTexture(GL_TEXTURE0+21);
+        gl_.BindTexture(GL_TEXTURE_2D,source.color);
+        gl_.BindFramebuffer(GL_FRAMEBUFFER,lens_.fbo);
+        gl_.Viewport(0,0,source.width,source.height);
+        gl_.Disable(GL_DEPTH_TEST);
+        gl_.Disable(GL_BLEND);
+        gl_.DepthMask(0);
+        gl_.UseProgram(lens_program_);
+        gl_.Uniform1i(gl_.GetUniformLocation(lens_program_,"uPicture"),21);
+        gl_.Uniform1i(gl_.GetUniformLocation(lens_program_,"uMap"),22);
+        gl_.BindVertexArray(lens_vao_);
+        gl_.DrawArrays(GL_TRIANGLES,0,3);
+        gl_.DepthMask(GL_TRUE);
+        return lens_;
+    }
     Target& prepare(Target& target, int width, int height, GLenum format) { ensure(target,width,height,format); return target; }
     // The target's pixels as 8-bit RGBA, top row first.
     std::vector<std::uint8_t> read8(const Target& target) {
@@ -3370,7 +3429,9 @@ private:
     GLuint mesh_program_{}, cloud_program_{}, mesh_vao_{}, mesh_buffer_{}, cloud_vao_{}, cloud_buffer_{};
     GLsizei vertices_{};
     std::array<std::array<Target,2>,phong_bake_feed+1> feeds_{};
-    Target still_{};
+    Target still_{}, lens_{};
+    GLuint lens_program_{}, lens_vao_{}, lens_map_{};
+    std::uint64_t lens_revision_{};
     std::unique_ptr<Studio> studio_;
 };
 
@@ -3721,7 +3782,24 @@ private:
 // projection contained by one rectilinear view; the mapping changes only with the lens and gate.
 struct PlayerLensMap {
     std::array<double,5> key{};
-    std::vector<std::array<float,2>> map;
+    std::vector<std::array<float,2>> map;   // per output pixel, top row first: where the straight picture has it, or -1
+    std::uint64_t revision{};               // counts the lenses, so the card takes the map again only for a new one
+    void update(const DrawRequest& draw) {
+        const int width=draw.width,height=draw.height;
+        const double aspect=double(width)/height,half=panorama::player_gate_mm*.5;
+        const std::array<double,5> next{double(width),double(height),draw.player_focal_mm,double(draw.player_projection),draw.fov};
+        if(key==next)return;
+        key=next;++revision;map.resize(std::size_t(width)*height);
+        const auto tangent=std::tan(draw.fov*std::numbers::pi/360.);
+        for(int y=0;y<height;++y)for(int x=0;x<width;++x) {
+            const auto ray=panorama::film_ray(draw.player_projection,draw.player_focal_mm,
+                (2.*(x+.5)/width-1.)*half*aspect,(1.-2.*(y+.5)/height)*half);
+            auto& target=map[std::size_t(y)*width+x];
+            if(!ray||(*ray)[2]<=0.)target={-1.f,-1.f};
+            else target={float(((*ray)[0]/(*ray)[2]/tangent/aspect+1.)*.5*width-.5),
+                         float((1.-(*ray)[1]/(*ray)[2]/tangent)*.5*height-.5)};
+        }
+    }
     static void sample(std::span<const std::uint8_t> source,int width,int height,double x,double y,
                        std::uint8_t* out,bool wrap=false) {
         if(wrap)x=x-std::floor(x/width)*width;
@@ -3735,34 +3813,16 @@ struct PlayerLensMap {
         }
         out[3]=255;
     }
-    std::vector<std::uint8_t> project(std::span<const std::uint8_t> source,const DrawRequest& draw,int source_width,int source_height,bool sphere) {
+    std::vector<std::uint8_t> project_sphere(std::span<const std::uint8_t> source,const DrawRequest& draw,int source_width,int source_height) {
         const int width=draw.width,height=draw.height;
         const double aspect=double(width)/height,half=panorama::player_gate_mm*.5;
         std::vector<std::uint8_t> result(std::size_t(width)*height*4);
         const auto f=unit(draw.direction);
         const auto right=std::abs(f[1])>.9999?V3{1.,0.,0.}:unit({-f[2],0.,f[0]});
         const V3 up{right[1]*f[2]-right[2]*f[1],right[2]*f[0]-right[0]*f[2],right[0]*f[1]-right[1]*f[0]};
-        const std::array<double,5> next{double(width),double(height),draw.player_focal_mm,double(draw.player_projection),draw.fov};
-        if(!sphere&&key!=next) {
-            key=next;map.resize(std::size_t(width)*height);
-            const auto tangent=std::tan(draw.fov*std::numbers::pi/360.);
-            for(int y=0;y<height;++y)for(int x=0;x<width;++x) {
-                const auto ray=panorama::film_ray(draw.player_projection,draw.player_focal_mm,
-                    (2.*(x+.5)/width-1.)*half*aspect,(1.-2.*(y+.5)/height)*half);
-                auto& target=map[std::size_t(y)*width+x];
-                if(!ray||(*ray)[2]<=0.)target={-1.f,-1.f};
-                else target={float(((*ray)[0]/(*ray)[2]/tangent/aspect+1.)*.5*width-.5),
-                             float((1.-(*ray)[1]/(*ray)[2]/tangent)*.5*height-.5)};
-            }
-        }
         for(int y=0;y<height;++y)for(int x=0;x<width;++x) {
             auto* pixel=result.data()+(std::size_t(y)*width+x)*4;
             pixel[3]=255;
-            if(!sphere) {
-                const auto uv=map[std::size_t(y)*width+x];
-                if(uv[0]>=-.5f && uv[1]>=-.5f)sample(source,source_width,source_height,uv[0],uv[1],pixel);
-                continue;
-            }
             const auto ray=panorama::film_ray(draw.player_projection,draw.player_focal_mm,
                 (2.*(x+.5)/width-1.)*half*aspect,(1.-2.*(y+.5)/height)*half);
             if(!ray)continue;
@@ -4684,6 +4744,7 @@ private:
             if (!feed) nodus::video_profile::mark("draw",generation_);
             if (!feed) draw->signs=&signs_;
             std::vector<std::uint8_t> captured;
+            Target* shown=&target;   // what goes out: the draw, or the draw seen through the player's lens
             if (spherical) {
                 // DVI carries the whole sphere. Playback uses the same lens
                 // and adaptive eye as a stationary node.
@@ -4717,17 +4778,17 @@ private:
                 if(sphere) {
                     const auto surround_height=std::clamp(height,320,1024),surround_width=2*surround_height;
                     const auto surround=capture_panorama(raster_,draw->eye,surround_width,surround_height,draw->ev,true,true);
-                    captured=player_lens_map_.project(surround,*draw,surround_width,surround_height,true);
+                    captured=player_lens_map_.project_sphere(surround,*draw,surround_width,surround_height);
                 } else {
                     studio->draw(*draw);
-                    const auto image=raster_.read8(target);
-                    captured=player_lens_map_.project(image,*draw,width,height,false);
+                    player_lens_map_.update(*draw);
+                    shown=&raster_.bend(target,player_lens_map_.map,player_lens_map_.revision);
                 }
             } else studio->draw(*draw);
             if (!feed) nodus::video_profile::mark("rendered",generation_);
             const auto rendered = diagnostics().profile ? Clock::now() : Clock::time_point{};
             ++sequence_;
-            const bool sent = publish_frame(context,feed,target,paired,captured);
+            const bool sent = publish_frame(context,feed,*shown,paired,captured);
             if (paired) {
                 if (!sent) return false;
                 paired_sent_|=bit;

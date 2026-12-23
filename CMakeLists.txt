@@ -983,12 +983,12 @@ target_compile_definitions(rack_ring_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRE
 # The clock on the ring: tick contracts on change to a machine's timing mezzanine; quiet clocks; settings inside.
 # The house rows in the catalogue: each builds, is made with no arguments, and its settings load back as saved.
 # The Phong raster row draws one frame headless on a context of its own (tests/phong_raster_test.cpp).
-add_executable(phong_raster_test tests/phong_raster_test.cpp)
+add_executable(phong_raster_test tests/phong_raster_test.cpp module_library/source/tools/house/camera_rack.cpp)
 target_include_directories(phong_raster_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
   ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
 target_link_libraries(phong_raster_test PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
 target_compile_features(phong_raster_test PUBLIC cxx_std_20)
-target_compile_definitions(phong_raster_test PRIVATE NOMINMAX)
+target_compile_definitions(phong_raster_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 
 add_executable(house_rows_test tests/house_rows_test.cpp)
 target_include_directories(house_rows_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)

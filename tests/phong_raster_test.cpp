@@ -133,6 +133,49 @@ int main(int argc, char** argv) {
                 width*height,differs,loaded ? "round trip" : "DO NOT round trip");
     if (!ok) return 1;
 
+    // The player's lens is bent on the card. Every pixel must be the one the map names, blended as PlayerLensMap::sample
+    // blends it, to one step of 255; a second frame with the same lens, and a new lens, must hold too.
+    {
+        using namespace studio::machines;
+        using Clock=std::chrono::steady_clock;
+        Raster raster;
+        std::string why;
+        if(!raster.open("",why)){std::printf("FAIL lens pass: %s\n",why.c_str());return 1;}
+        constexpr int w=1280,h=720;
+        Target straight{};
+        raster.draw_scene(straight,w,h,GL_RGBA8,PhongRasterView{});
+        const auto source=raster.read8(straight);
+        PlayerLensMap lens;
+        for(const double focal:{20.,20.,30.}) {
+            DrawRequest draw{};
+            draw.width=w;draw.height=h;draw.player_focal_mm=focal;draw.player_projection=panorama::Projection::equisolid;
+            const auto field=panorama::perspective_field(draw.player_projection,focal,double(w)/h);
+            if(!field){std::puts("FAIL lens pass: no field");return 1;}
+            draw.fov=*field;
+            lens.update(draw);
+            auto start=Clock::now();
+            const auto card=raster.read8(raster.bend(straight,lens.map,lens.revision));
+            const double card_ms=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+            start=Clock::now();
+            std::vector<std::uint8_t> expected(card.size());
+            for(int i=0;i<w*h;++i) {
+                auto* out=&expected[std::size_t(i)*4];
+                out[3]=255;
+                if(const auto at=lens.map[i];at[0]>=-.5f && at[1]>=-.5f)PlayerLensMap::sample(source,w,h,at[0],at[1],out);
+            }
+            const double cpu_ms=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+            int worst=0;std::size_t moved=0;
+            for(std::size_t i=0;i<card.size();++i) {
+                worst=std::max(worst,std::abs(int(card[i])-int(expected[i])));
+                moved+=card[i]!=source[i];
+            }
+            const bool same=worst<=1 && moved>card.size()/100;
+            std::printf("%s lens pass %.0f mm: worst difference %d of 255, %zu bytes bent, card %.2f ms with readback, CPU %.2f ms\n",
+                        same?"ok  ":"FAIL",focal,worst,moved,card_ms,cpu_ms);
+            if(!same)return 1;
+        }
+    }
+
     // A raster using the assigned-device context path must prove the same
     // device identity as the actual current context before registration.
     {
@@ -155,7 +198,7 @@ int main(int argc, char** argv) {
             const auto context=assigned.assigned_context();
             if (!context.context_id || gp_mem_backend_get_registered_gl_context(context.context_id)!=context.context_id)
                 return 1;
-            assigned.release_assigned_current();
+            assigned.release_current();
             if (!assigned.current()) return 1;
             assigned.close();
             if (gp_mem_backend_get_registered_gl_context(context.context_id)) return 1;
