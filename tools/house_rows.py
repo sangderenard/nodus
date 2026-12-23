@@ -6,7 +6,8 @@ GET  /api/graph/row?id=<row>&file=<path>[&version=<commit>]     one file's text,
 GET  /api/graph/row?id=<row>&from=<commit>&to=<commit>          what changed between two versions
 POST /api/graph/row  {"id", "do": "save", "file", "text", "seen"}        write a file nobody changed since it was read
                      {"id", "do": "build", "note"}                       build it apart from the house, as a version
-                     {"id", "do": "run", "version", "ticks", "empty"}    the house takes that version's library
+                     {"id", "do": "run", "version", "ticks", "empty", "guard"}    the house takes that version's library
+                     {"id", "do": "guard", "on"}                         a failing row pauses its table, or not (row_guard.h)
                      {"id", "do": "state"}                               how the last build and the last change went
 
 The row's source, library and version come from the house and from the row's own history (include/plugin_versions.h),
@@ -54,12 +55,12 @@ class Rows:
         self.lock = threading.Lock()
         self.job = {"state": "none"}
 
-    def running(self, row):
+    def running(self, row, guard=0):
         """The house's own answer about a kind of row."""
         if not isinstance(row, str) or not ROW.fullmatch(row):
             raise Refused(400, "Name a row")
         with self.port() as house:
-            status, _, said = house.ask(ROW_VERSION, row.encode())
+            status, _, said = house.ask(ROW_VERSION, row.encode(), a=guard)
         if status != 1 or not said:
             raise Refused(502, "The house could not say")
         found = json.loads(said.decode("utf-8", "replace"))
@@ -130,7 +131,7 @@ class Rows:
         files = self.files(main)
         versions = self.history(main)
         now = Path(found["library"]).name
-        return {"id": row, "rows": found["rows"], "last": found.get("last"), "library": now,
+        return {"id": row, "rows": found["rows"], "last": found.get("last"), "library": now, "guarded": found.get("guarded", 0), "failed": found.get("failed", 0),
                 "runs": next((v["version"] for v in versions if v["library"] == now), None), "versions": versions,
                 "files": [{"file": self.name(f), "why": self.why_not(f, main)} for f in files], "job": self.job}
 
@@ -214,13 +215,13 @@ class Rows:
         threading.Thread(target=work, daemon=True).start()
         return job
 
-    def run(self, row, version, ticks, empty):
-        if not isinstance(version, str) or not COMMIT.fullmatch(version) or type(ticks) is not int or not 0 <= ticks <= 3600 or type(empty) is not bool:
+    def run(self, row, version, ticks, empty, guard=True):
+        if not isinstance(version, str) or not COMMIT.fullmatch(version) or type(ticks) is not int or not 0 <= ticks <= 3600 or type(empty) is not bool or type(guard) is not bool:
             raise Refused(400, "Name a version and up to 3600 ticks")
         found = self.running(row)
         library = self.library(self.history(self.main(found)), version)
         with self.port() as house:
-            status, value, _ = house.ask(REPLACE_ROWS, f"{row}\n{library}".encode(), a=ticks, b=int(empty))
+            status, value, _ = house.ask(REPLACE_ROWS, f"{row}\n{library}".encode(), a=ticks, b=int(empty) + 2 * int(guard))
         if status != 1:
             raise Refused(409, "The house refused; another row may be changing")
         return {"state": "waiting", "rows": value}
@@ -246,7 +247,11 @@ class Rows:
         if what == "build":
             return self.build(row, body.get("note", ""))
         if what == "run":
-            return self.run(row, body.get("version"), body.get("ticks", 120), body.get("empty", False))
+            return self.run(row, body.get("version"), body.get("ticks", 120), body.get("empty", False), body.get("guard", True))
+        if what == "guard":
+            if type(body.get("on")) is not bool:
+                raise Refused(400, "Say on or off")
+            return {"guarded": self.running(row, 1 if body["on"] else 2).get("guarded", 0)}
         if what == "state":
             return self.state(row)
         raise Refused(400, "Ask to save, build, run or for the state")

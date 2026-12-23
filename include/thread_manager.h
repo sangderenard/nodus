@@ -1,5 +1,6 @@
 #pragma once
 
+#include "row_guard.h"
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -167,6 +168,7 @@ public:
             std::shared_ptr<nodus::TableObject> object;  // the table's object when it has a class (GraphRuntime)
             std::shared_ptr<nodus::StackAddressing> addressing;  // row addressing, null = off (stack_address.h)
             std::shared_ptr<nodus::StackLoopbackState> loopback;  // loopback options, null = plain (stack_loopback.h)
+            std::shared_ptr<nodus::RowGuard> guard;               // null = none (row_guard.h)
             std::shared_ptr<nodus::PortEmptyState> port_empty;    // per port empty settings, null = the table's (port_empty.h)
         };
 

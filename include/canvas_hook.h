@@ -64,9 +64,11 @@ enum class Op : uint32_t {
     // Root hook. Every row of one kind made again from another library, where it stands (gp_canvas_replace_module_row).
     // text = the row's base id, a line break, the library file. a = ticks (0 to 3600) the paths into its tables refuse
     // new packets first, so what waits there is used up by the present version; past that the new one takes the rest,
-    // or with b = 1 nothing is changed. All of them are replaced or none. value = the rows it will replace.
+    // or with bit 0 of b nothing is changed; with bit 1 they are put under guard (row_guard.h). A stopped table is not
+    // waited for and starts again. All of them are replaced or none. value = the rows it will replace.
     ReplaceRows = 16,
-    // Root hook. text = a row's base id. value = its rows; after the result, UTF-8 JSON: the library and source they run,
+    // Root hook. text = a row's base id; a = 1 puts its rows under guard (row_guard.h), 2 takes the guards off their
+    // tables. value = its rows; after the result, UTF-8 JSON: the library and source they run, how many are guarded or failed,
     // and how the last ReplaceRows went.
     RowVersion = 17,
 };

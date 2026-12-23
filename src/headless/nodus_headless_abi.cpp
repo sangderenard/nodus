@@ -157,7 +157,7 @@ struct NodusHeadlessGraph {
     // The last graph policy change (graph_policy.h), at the top of a tree: what each changed setting was, while the
     // change is on trial, and the tick the trial ends.
     struct PolicySetting {
-        enum Kind : int32_t { keep, on_change, empty, skip, clock, mode, paused, plugged, length };
+        enum Kind : int32_t { keep, on_change, empty, skip, clock, mode, paused, plugged, length, guard };
         Kind kind;
         NodusHeadlessGraph* canvas;   // null: a tree wire's own setting, `a` its index
         NodusHeadlessGraph *from, *to;   // the canvases whose tables the setting reaches
@@ -180,7 +180,7 @@ struct NodusHeadlessGraph {
         std::string base, library, state = "none", why;
         uint64_t deadline = 0, begun = 0, ended = 0;
         int32_t rows = 0, left = 0, fresh = 0;
-        bool must_drain = false, waiting = false;
+        bool must_drain = false, waiting = false, guard = false;
     } replacement;
     // At the top of a tree: the edge meter's lease (canvas_hook.h MeterEdges). 0: off.
     uint64_t meter_until = 0;
@@ -1001,6 +1001,7 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
     struct RowAddress { int32_t module, row; uint64_t address; };
     std::vector<RowAddress> trailer_row_addresses;                 // MODULE_ROW_ADDRESS module row address
     std::vector<std::pair<int32_t, int32_t>> trailer_empty_inputs;  // MODULE_EMPTY_INPUT module policy
+    std::vector<std::pair<int32_t, int32_t>> trailer_guards;        // MODULE_GUARD module guard
     std::vector<std::pair<int32_t, int32_t>> trailer_free_clocks;   // MODULE_FREE_CLOCK module clock
     struct EdgeDelay { GP_CanvasEdgeDesc desc; int32_t frames; };
     std::vector<EdgeDelay> trailer_delays;                         // EDGE_DELAY a_module a_contact b_module b_contact frames
@@ -1095,6 +1096,13 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
                     return 0;
                 }
                 trailer_empty_inputs.emplace_back(module + base, policy);
+            } else if (tag == "MODULE_GUARD") {
+                int32_t module = -1, guard = 0;
+                if (!(ss >> module >> guard) || module < 0) {
+                    std::fprintf(stderr, "nodus_headless_load_file: malformed record: %s\n", line.c_str());
+                    return 0;
+                }
+                trailer_guards.emplace_back(module + base, guard);
             } else if (tag == "MODULE_FREE_CLOCK") {
                 int32_t module = -1, clock = 0;
                 if (!(ss >> module >> clock) || module < 0) {
@@ -1134,7 +1142,7 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
                 int32_t kind = -1, from_contact = -1, to_contact = -1, value = 0;
                 std::string from, to;
                 if (!(ss >> kind >> std::quoted(from) >> from_contact >> std::quoted(to) >> to_contact >> value) || kind < 0 ||
-                    kind > NodusHeadlessGraph::PolicySetting::length) {
+                    kind > NodusHeadlessGraph::PolicySetting::guard) {
                     std::fprintf(stderr, "nodus_headless_load_file: malformed record: %s\n", line.c_str());
                     return 0;
                 }
@@ -1200,6 +1208,12 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
             }
             for (uint64_t b = 0; b < bytes; ++b) data[b] = static_cast<uint8_t>(std::stoul(hex.substr(2 * b, 2), nullptr, 16));
         }
+    for (const auto& [module, guard] : trailer_guards) {
+        if (!gp_canvas_set_module_guard(g->ctx, module, guard)) {
+            std::fprintf(stderr, "nodus_headless_load_file: cannot restore MODULE_GUARD %d\n", module);
+            return 0;
+        }
+    }
     for (const auto& [module, clock] : trailer_free_clocks) {
         if (!nodus_headless_set_module_free_clock(g, module, clock)) {
             std::fprintf(stderr, "nodus_headless_load_file: cannot restore MODULE_FREE_CLOCK %d\n", module);
@@ -1423,7 +1437,8 @@ extern "C" int32_t nodus_headless_save_file(NodusHeadlessGraph* g, const char* p
         int32_t empty_input = 0;
         if (!nodus_headless_get_module_empty_input(g, module, &empty_input)) return 0;
         if (empty_input) trailer << "MODULE_EMPTY_INPUT " << module << " " << empty_input << "\n";
-        int32_t free_clock = 0;
+        int32_t guard = 0, free_clock = 0;
+        if (gp_canvas_get_module_guard(g->ctx, module, &guard, nullptr) && guard) trailer << "MODULE_GUARD " << module << " " << guard << "\n";
         if (!nodus_headless_get_module_free_clock(g, module, &free_clock)) return 0;
         if (free_clock) trailer << "MODULE_FREE_CLOCK " << module << " " << free_clock << "\n";
         int32_t needed = 0;
@@ -1668,6 +1683,12 @@ extern "C" int32_t nodus_headless_set_edge_delay(NodusHeadlessGraph* g, int32_t 
     return gp_canvas_set_edge_delay(g->ctx, canvas_edge_idx, frames);
 }
 
+// One row's guard goes with it.
+template <class To> static void guard_moves(NodusHeadlessGraph* g, int32_t module, To to) {
+    int32_t guard = 0;
+    if (gp_canvas_get_module_guard(g->ctx, module, &guard, nullptr) && guard >= nodus::kGuardRow)
+        gp_canvas_set_module_guard(g->ctx, module, nodus::kGuardRow + to(guard - nodus::kGuardRow));
+}
 static int32_t move_row_impl(NodusHeadlessGraph* g, int32_t module, int32_t from, int32_t to, char* error,
                              int32_t error_capacity, bool through_io);
 extern "C" int32_t nodus_headless_move_row(NodusHeadlessGraph* g, int32_t module, int32_t from, int32_t to, char* error,
@@ -1728,6 +1749,7 @@ static int32_t move_row_impl(NodusHeadlessGraph* g, int32_t module, int32_t from
         if (!nodus_headless_remove_edge(g, *it)) return fail("cannot unplug edge " + std::to_string(*it));
     if (!gp_canvas_move_module_row_ex(g->ctx, module, from, to, through_io ? 1 : 0))
         return fail("only Tool rows move, past no Input or Output row");
+    guard_moves(g, module, moved);
     auto renumber = [&](int contact) {
         int r = 0, p = 0;
         if (!shifted(contact, &r, &p)) return contact;
@@ -3847,6 +3869,7 @@ bool set_policy(NodusHeadlessGraph* top, const PolicySetting& s, int32_t value) 
     case PolicySetting::empty: return nodus_headless_set_port_empty(s.canvas, s.a, s.b, value) != 0;
     case PolicySetting::skip: return nodus_headless_set_module_exec_skip_count(s.canvas, s.a, value) != 0;
     case PolicySetting::clock: return nodus_headless_set_module_free_clock(s.canvas, s.a, value) != 0;
+    case PolicySetting::guard: return gp_canvas_set_module_guard(s.canvas->ctx, s.a, value) != 0;
     case PolicySetting::mode: return nodus_headless_set_module_exec_mode(s.canvas, s.a, value) != 0;
     case PolicySetting::paused: return nodus_headless_set_module_paused(s.canvas, s.a, value) != 0;
     case PolicySetting::plugged: return nodus_headless_set_wire_plugged(top, s.a, value) != 0;
@@ -3934,7 +3957,7 @@ void built_policy(NodusHeadlessGraph* top, const PolicyTopology& topology, nodus
             const auto found = tables.find({from, fm});
             if (found == tables.end()) continue;
             auto& t = p.tables[found->second];
-            (kind == PolicySetting::mode ? t.mode : kind == PolicySetting::skip ? t.skip : kind == PolicySetting::clock ? t.clock : t.paused) = value;
+            (kind == PolicySetting::mode ? t.mode : kind == PolicySetting::skip ? t.skip : kind == PolicySetting::clock ? t.clock : kind == PolicySetting::guard ? t.guard : t.paused) = value;
         } else {
             const auto [first, last] = paths.equal_range(std::make_pair(At{from, fm, from_contact}, At{to, tm, to_contact}));
             for (auto i = first; i != last; ++i) {
@@ -4021,6 +4044,7 @@ nodus::graph_policy::Receipt run_graph_policy(NodusHeadlessGraph* top, const uin
                 nodus_headless_get_module_exec_skip_count(g, m, &t.skip);
                 nodus_headless_get_module_paused(g, m, &t.paused);
                 nodus_headless_get_module_free_clock(g, m, &t.clock);
+                gp_canvas_get_module_guard(g->ctx, m, &t.guard, nullptr);
                 current->tables.push_back(t);
             }
         }
@@ -4066,13 +4090,15 @@ nodus::graph_policy::Receipt run_graph_policy(NodusHeadlessGraph* top, const uin
     };
     for (size_t i = 0; i < policy.tables.size(); ++i) {
         const auto& t = policy.tables[i];
-        int32_t mode = 0, skip = 0, paused = 0, clock = 0;
+        int32_t mode = 0, skip = 0, paused = 0, clock = 0, guard = 0;
         if (!valid(t) || t.canvas < 0 || size_t(t.canvas) >= topology.canvases.size()) return finish(Status::out_of_range, i);
         auto* g = topology.canvases[size_t(t.canvas)];
         if (t.module < 0 || t.module >= nodus_headless_get_module_count(g) || !nodus_headless_get_module_exec_mode(g, t.module, &mode) ||
             !nodus_headless_get_module_exec_skip_count(g, t.module, &skip) ||
             !nodus_headless_get_module_paused(g, t.module, &paused) ||
-            !nodus_headless_get_module_free_clock(g, t.module, &clock)) return finish(Status::out_of_range, i);
+            !nodus_headless_get_module_free_clock(g, t.module, &clock) || !gp_canvas_get_module_guard(g->ctx, t.module, &guard, nullptr) ||
+            t.guard >= nodus::kGuardRow + nodus_headless_get_module_row_count(g, t.module)) return finish(Status::out_of_range, i);
+        want(PolicySetting::guard, g, g, g, t.module, 0, nullptr, 0, t.guard, guard, i);
         want(PolicySetting::skip, g, g, g, t.module, 0, nullptr, 0, t.skip, skip, i);
         want(PolicySetting::clock, g, g, g, t.module, 0, nullptr, 0, t.clock, clock, i);
         want(PolicySetting::mode, g, g, g, t.module, 0, nullptr, 0, t.mode, mode, i);
@@ -4227,6 +4253,38 @@ void replace_rows(const std::vector<RowPlace>& rows, NodusHeadlessGraph::Replace
     if (!before.empty()) tool_registry_global().register_alias(r.base, before);   // loading had pointed it at the new one
 }
 
+// Whether a row's table was stopped by its guard, with which row did it.
+int32_t failed_row(const RowPlace& at) {
+    int32_t guard = 0, row = -1;
+    return gp_canvas_get_module_guard(at.canvas->ctx, at.module, &guard, &row) ? row : -1;
+}
+// Puts these rows under guard, or takes the guards off their tables. A table with another row guarded already is guarded whole.
+void guard_rows(NodusHeadlessGraph* top, const std::vector<RowPlace>& rows, bool on) {
+    for (const auto& at : rows) {
+        int32_t was = 0;
+        if (!gp_canvas_get_module_guard(at.canvas->ctx, at.module, &was, nullptr)) continue;
+        const int32_t one = nodus::kGuardRow + at.row, now = !on ? 0 : was && was != one ? nodus::kGuardAll : one;
+        if (now != was && gp_canvas_set_module_guard(at.canvas->ctx, at.module, now))
+            remember_built(top, {PolicySetting::guard, at.canvas, at.canvas, at.canvas, at.module, 0, nullptr, 0, now, was, 0}, was, now);
+    }
+}
+// The boundary after a guarded row failed: its table is paused, as its own button would.
+void serve_guards(NodusHeadlessGraph* top) {
+    if (!nodus::row_guard_faults.load(std::memory_order_relaxed)) return;
+    PolicySuspension held;
+    const PolicyTopology topology(top, held);
+    if (!held.ok) return;
+    nodus::row_guard_faults.store(0, std::memory_order_relaxed);
+    for (auto* g : topology.canvases)
+        for (int32_t m = 0, n = nodus_headless_get_module_count(g); m < n; ++m) {
+            int32_t guard = 0, row = -1, paused = 0;
+            if (!gp_canvas_get_module_guard(g->ctx, m, &guard, &row) || row < 0 || !nodus_headless_get_module_paused(g, m, &paused) || paused) continue;
+            nodus_headless_set_module_paused(g, m, 1);
+            remember_built(top, {PolicySetting::paused, g, g, g, m, 0, nullptr, 0, 1, 0, 0}, 0, 1);
+            std::fprintf(stderr, "[row guard] %s row %d failed; the table is paused\n", place_text(g, m).c_str(), row);
+        }
+}
+
 // Each boundary while rows wait to be replaced: when their paths are empty, or the time is up, the change itself.
 void serve_replacement(NodusHeadlessGraph* top) {
     auto& r = top->replacement;
@@ -4236,19 +4294,27 @@ void serve_replacement(NodusHeadlessGraph* top) {
     if (!held.ok && top->tick_id < r.deadline) return;
     const auto rows = rows_of(topology, r.base);
     r.left = pinch_supply(top, topology, rows, true);
-    if (r.left && top->tick_id < r.deadline) return;
+    const bool stopped = std::any_of(rows.begin(), rows.end(), [](const RowPlace& at) { return failed_row(at) >= 0; });
+    if (r.left && top->tick_id < r.deadline && !stopped) return;   // a failed table uses nothing up
     r.state = "refused";
-    if (r.left && r.must_drain) r.why = "its inputs did not empty in time";
+    if (r.left && r.must_drain && !stopped) r.why = "its inputs did not empty in time";
     else if (rows.empty()) r.why = "its rows are gone";
-    else replace_rows(rows, r, held);
+    else {
+        if (r.guard) { for (const auto& at : rows) held.hold(at.canvas); if (held.ok) guard_rows(top, rows, true); }
+        replace_rows(rows, r, held);
+        if (r.state == "done")
+            for (const auto& at : rows)
+                if (failed_row(at) >= 0 && nodus_headless_set_module_paused(at.canvas, at.module, 0))
+                    remember_built(top, {PolicySetting::paused, at.canvas, at.canvas, at.canvas, at.module, 0, nullptr, 0, 0, 1, 0}, 1, 0);
+    }
     pinch_supply(top, topology, rows, false);
     r.waiting = false;
     r.ended = top->tick_id;
 }
 
-int32_t begin_replacement(NodusHeadlessGraph* top, const std::string& text, int32_t ticks, int32_t must_drain) {
+int32_t begin_replacement(NodusHeadlessGraph* top, const std::string& text, int32_t ticks, int32_t how) {
     const auto at = text.find('\n');
-    if (top->parent || top->replacement.waiting || at == std::string::npos || !at || ticks < 0 || ticks > 3600 || must_drain < 0 || must_drain > 1) return -1;
+    if (top->parent || top->replacement.waiting || at == std::string::npos || !at || ticks < 0 || ticks > 3600 || how < 0 || how > 3) return -1;
     std::error_code e;
     const std::filesystem::path library = text.substr(at + 1);
     if (!library.is_absolute() || !std::filesystem::is_regular_file(library, e)) return -1;
@@ -4258,7 +4324,7 @@ int32_t begin_replacement(NodusHeadlessGraph* top, const std::string& text, int3
     if (rows.empty()) return -1;
     auto& r = top->replacement = {};
     r.base = text.substr(0, at); r.library = library.string(); r.state = "waiting"; r.waiting = true;
-    r.rows = int32_t(rows.size()); r.must_drain = must_drain != 0;
+    r.rows = int32_t(rows.size()); r.must_drain = (how & 1) != 0; r.guard = (how & 2) != 0;
     r.begun = top->tick_id; r.deadline = top->tick_id + uint64_t(ticks);
     if (ticks) r.left = pinch_supply(top, topology, rows, true);
     return r.rows;
@@ -4272,16 +4338,29 @@ std::string json_string(const std::string& s) {
     }
     return out + "\"";
 }
-int32_t row_version(NodusHeadlessGraph* top, const std::string& base, std::string& out) {
-    if (top->parent || base.empty()) return -1;
+int32_t row_version(NodusHeadlessGraph* top, const std::string& base, int32_t guard, std::string& out) {
+    if (top->parent || base.empty() || guard < 0 || guard > 2) return -1;
     PolicySuspension held;
     const PolicyTopology topology(top, held);
     if (!held.ok) return -1;
     const auto rows = rows_of(topology, base);
+    if (guard) {
+        for (const auto& at : rows) held.hold(at.canvas);
+        if (!held.ok) return -1;
+        guard_rows(top, rows, guard == 1);
+    }
+    int32_t guarded = 0, failed = 0;
+    for (const auto& at : rows) {
+        int32_t which = 0, row = -1;
+        if (!gp_canvas_get_module_guard(at.canvas->ctx, at.module, &which, &row)) continue;
+        guarded += which == nodus::kGuardAll || which == nodus::kGuardRow + at.row;
+        failed += row == at.row;
+    }
     const auto* entry = rows.empty() ? nullptr : tool_registry_global().find(rows.front().id);
     const auto& r = top->replacement;
     out = "{\"rows\":" + std::to_string(rows.size()) + ",\"library\":" + json_string(entry ? entry->library_path : "") +
-          ",\"source\":" + json_string(entry ? entry->source_path : "");
+          ",\"source\":" + json_string(entry ? entry->source_path : "") +
+          ",\"guarded\":" + std::to_string(guarded) + ",\"failed\":" + std::to_string(failed);
     if (r.base == base)
         out += ",\"last\":{\"state\":" + json_string(r.state) + ",\"why\":" + json_string(r.why) + ",\"library\":" + json_string(r.library) +
                ",\"rows\":" + std::to_string(r.rows) + ",\"left\":" + std::to_string(r.left) + ",\"fresh\":" + std::to_string(r.fresh) +
@@ -4436,7 +4515,7 @@ void answer_hook_request(NodusHeadlessGraph* g, const char* name, const std::vec
             result.status = result.value >= 0 ? 1 : 0;
         } else if (h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::RowVersion)) {
             std::string said;
-            result.value = row_version(g, text, said);
+            result.value = row_version(g, text, std::max(h.a, 0), said);
             result.status = result.value >= 0 ? 1 : 0;
             payload.resize(sizeof(result) + said.size());
             std::memcpy(payload.data(), &result, sizeof(result));
@@ -4459,6 +4538,7 @@ void answer_hook_request(NodusHeadlessGraph* g, const char* name, const std::vec
 void serve_hook_ports(NodusHeadlessGraph* g) {
     if (g->policy_trial) expire_policy_trial(g);
     serve_edge_meter(g);
+    serve_guards(g);
     serve_replacement(g);
     // The requests parked for tables that were Free: those tables ran this tick Sequential, so they are quiescent now.
     if (!g->hook_parked.empty()) {

@@ -917,6 +917,7 @@ static void canvas_clear_workspace(GP_CanvasContextImpl* ctx) {
     ctx->graph->module_port_empty.clear();
     ctx->graph->module_empty_input.clear();
     ctx->graph->module_free_clock.clear();
+    ctx->graph->module_guard.clear();
     ctx->graph->module_object.clear();
     ctx->module_table_rows.clear();
     ctx->module_frame_leds.clear();
@@ -1064,6 +1065,8 @@ static int canvas_clone_module(GP_CanvasContextImpl* ctx, int module_idx) {
     copy_mode(ctx->module_exec_mode, -1);
     copy_mode(ctx->module_exec_skip_count, 0);
     if (ctx->graph) copy_mode(ctx->graph->module_free_clock, 0);
+    int guard = 0;
+    if (gp_canvas_get_module_guard(reinterpret_cast<GP_CanvasContext*>(ctx), module_idx, &guard, nullptr) && guard) gp_canvas_set_module_guard(reinterpret_cast<GP_CanvasContext*>(ctx), new_idx, guard);
     // The clone carries each row's saved state (ITool::serialize), so a cloned table is configured as its source is:
     // parallel expansion of tables (owner, 2026-12-04) copies a working table, not a blank one.
     if (module_idx < static_cast<int>(ctx->module_plugin_instances.size()) &&
@@ -1193,6 +1196,7 @@ static void canvas_destroy_module(GP_CanvasContextImpl* ctx, int module_idx) {
     erase_at(ctx->graph->module_empty_input);
     erase_at(ctx->module_exec_skip_count);
     erase_at(ctx->graph->module_free_clock);
+    erase_at(ctx->graph->module_guard);
     erase_at(ctx->graph->module_object);
     erase_at(ctx->module_table_rows);
     erase_at(ctx->module_frame_leds);
@@ -5996,6 +6000,16 @@ extern "C" int gp_canvas_move_module_row_ex(GP_CanvasContext* ctx_, int module_i
     return 1;
 }
 
+// The guard of one row goes where the row goes: `to` gives a row's new place, -1 when it is gone.
+template <class To> static void guard_follows(GP_CanvasContextImpl* ctx, int module_idx, To to) {
+    if (!ctx->graph || module_idx >= static_cast<int>(ctx->graph->module_guard.size())) return;
+    auto& g = ctx->graph->module_guard[static_cast<size_t>(module_idx)];
+    if (!g || g->which < nodus::kGuardRow) return;
+    const int row = to(g->which - nodus::kGuardRow);
+    if (row < 0) g.reset();
+    else g->which = nodus::kGuardRow + row;
+}
+
 extern "C" int gp_canvas_remove_module_row(GP_CanvasContext* ctx_, int module_idx, int row) {
     GP_CanvasContextImpl* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
     if (!ctx || module_idx < 0 || module_idx >= static_cast<int>(ctx->modules.size())) return 0;
@@ -6009,6 +6023,7 @@ extern "C" int gp_canvas_remove_module_row(GP_CanvasContext* ctx_, int module_id
     if (insts.size() < rows.size()) insts.resize(rows.size());
     rows.erase(rows.begin() + row);
     insts.erase(insts.begin() + row);
+    guard_follows(ctx, module_idx, [&](int r) { return r == row ? -1 : r > row ? r - 1 : r; });
     if (module_idx < static_cast<int>(ctx->module_tool_stack.size())) {
         auto& tools = ctx->module_tool_stack[module_idx];
         tools.clear();
@@ -6036,8 +6051,15 @@ extern "C" int gp_canvas_replace_module_row(GP_CanvasContext* ctx_, int module_i
     if (old->nested_canvas()) return fail("the row holds a canvas");
     MemoryOutputArchive state;
     bool saved = false;
-    try { saved = old->serialize(state); } catch (...) { return fail("the present row could not save its state"); }
+    // Neither version may bring the graph down here: the present one may be the one that failed, the new one is untried.
+    std::string why;
     try {
+        if (!nodus::guarded([&] { saved = old->serialize(state); }, why)) return fail(("the present row could not save its state: " + why).c_str());
+    } catch (...) { return fail("the present row could not save its state"); }
+    int done = 0;
+    std::remove_reference_t<decltype(old)> gone;
+    try {
+        if (!nodus::guarded([&] { done = [&]() -> int {
         auto made = tool_registry_global().create(plugin_id);
         if (!made) return fail("the new version makes no row");
         ToolInitContext tctx{};
@@ -6055,8 +6077,13 @@ extern "C" int gp_canvas_replace_module_row(GP_CanvasContext* ctx_, int module_i
             same = a.kind == b.kind && a.token_bytes == b.token_bytes && std::strcmp(a.name ? a.name : "", b.name ? b.name : "") == 0;
         }
         if (!same) return fail("its ports are not the same, so its cables would not fit");
+        gone = std::move(old);
         old = std::move(made);
+        return 1;
+        }(); }, why)) return fail(("the new version failed while it was made: " + why).c_str());
     } catch (...) { return fail("the new version failed while it was made"); }
+    if (!done) return 0;
+    try { (void)nodus::guarded([&] { gone.reset(); }, why); } catch (...) {}   // one that failed may not come apart either; it is left
     rows[static_cast<size_t>(row)].plugin_id = plugin_id;
     if (out_fresh) *out_fresh = saved ? 0 : 1;
     sync_module_table_io_layout(ctx, module_idx);
@@ -6482,6 +6509,31 @@ extern "C" int gp_canvas_get_module_free_clock(GP_CanvasContext* ctx_, int modul
     return 1;
 }
 
+extern "C" int gp_canvas_set_module_guard(GP_CanvasContext* ctx_, int module_idx, int guard) {
+    auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!ctx || !ctx->graph || guard < 0 || module_idx < 0 || module_idx >= static_cast<int>(ctx->modules.size()) ||
+        (guard >= nodus::kGuardRow && (module_idx >= static_cast<int>(ctx->module_io_rows.size()) ||
+                                       guard - nodus::kGuardRow >= static_cast<int>(ctx->module_io_rows[static_cast<size_t>(module_idx)].size())))) return 0;
+    auto& guards = ctx->graph->module_guard;
+    if (module_idx >= static_cast<int>(guards.size())) {
+        if (!guard) return 1;
+        guards.resize(static_cast<size_t>(module_idx) + 1);
+    }
+    auto& g = guards[static_cast<size_t>(module_idx)];
+    if ((g ? g->which : 0) != guard) g = guard ? std::make_shared<nodus::RowGuard>(guard) : nullptr;
+    return 1;
+}
+
+extern "C" int gp_canvas_get_module_guard(GP_CanvasContext* ctx_, int module_idx, int* out_guard, int* out_failed_row) {
+    auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!ctx || !ctx->graph || !out_guard || module_idx < 0 || module_idx >= static_cast<int>(ctx->modules.size())) return 0;
+    const auto& guards = ctx->graph->module_guard;
+    const auto* g = module_idx < static_cast<int>(guards.size()) ? guards[static_cast<size_t>(module_idx)].get() : nullptr;
+    *out_guard = g ? g->which : 0;
+    if (out_failed_row) *out_failed_row = g ? g->row.load(std::memory_order_acquire) : -1;
+    return 1;
+}
+
 extern "C" int gp_canvas_set_module_exec_skip_count(GP_CanvasContext* ctx_, int module_idx, int count) {
     auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
     if (!ctx || module_idx < 0 || module_idx >= static_cast<int>(ctx->modules.size()) || count < 0) return 0;
@@ -6505,6 +6557,8 @@ extern "C" int gp_canvas_set_module_paused(GP_CanvasContext* ctx_, int module_id
     const auto index = static_cast<std::size_t>(module_idx);
     if (index >= ctx->module_skip.size()) ctx->module_skip.resize(index + 1, 0);
     ctx->module_skip[index] = paused ? 1 : 0;
+    if (!paused && ctx->graph && index < ctx->graph->module_guard.size() && ctx->graph->module_guard[index])
+        ctx->graph->module_guard[index]->row.store(-1, std::memory_order_release);   // to be tried again
     return 1;
 }
 

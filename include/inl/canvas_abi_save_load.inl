@@ -24,7 +24,8 @@ static std::vector<CanvasRowStateBytes> canvas_row_states(GP_CanvasContextImpl* 
             if (!insts[ri]) continue;
             MemoryOutputArchive state;
             bool saved = false;
-            try { saved = insts[ri]->serialize(state); } catch (...) { saved = false; }
+            std::string why;
+            try { if (!nodus::guarded([&] { saved = insts[ri]->serialize(state); }, why)) saved = false; } catch (...) { saved = false; }
             if (saved) out.push_back(CanvasRowStateBytes{mi, ri, std::move(state.bytes)});
         }
     }

@@ -376,7 +376,7 @@ private:
     struct Setting { std::string name; Options options; int now{}, chosen{}, part{}, field{}; };
     std::vector<Setting> draft_;
     std::vector<int> ends_;
-    static constexpr std::int32_t policy::Table::* table_fields[4]{&policy::Table::mode, &policy::Table::skip, &policy::Table::paused, &policy::Table::clock};
+    static constexpr std::int32_t policy::Table::* table_fields[5]{&policy::Table::mode, &policy::Table::skip, &policy::Table::paused, &policy::Table::clock, &policy::Table::guard};
     static constexpr std::int32_t policy::Path::* path_fields[5]{&policy::Path::keep, &policy::Path::on_change, &policy::Path::empty, &policy::Path::plugged, &policy::Path::length};
     static Options lengths() { Options o; for (int n : {1, 2, 4, 8, 16, 32, 64, 128, 256, 1024}) o.emplace_back(std::to_string(n), n); return o; }
     void offer(std::string name, Options options, int now, int part, int field) {
@@ -410,6 +410,7 @@ private:
             each("When Free", {{"as its ports allow", 0}, {"once a frame", 1}, {"every 10 ms", 10000}, {"every 100 ms", 100000}, {"every second", 1000000}}, t->clock, 3);
             each("Runs", {{"every tick", 0}, {"every 2nd tick", 1}, {"every 4th tick", 3}, {"every 8th tick", 7}, {"every 60th tick", 59}}, t->skip, 1);
             each("State", {{"running", 0}, {"paused", 1}}, t->paused, 2);
+            each("If a row fails", {{"as it is", 0}, {"pause the table", 1}}, t->guard, 4);
             offer("Paths", {{"inputs", 0}, {"outputs", 1}, {"inputs and outputs", 2}}, side_, -1, 1);
             auto longer = lengths();
             longer.insert(longer.begin(), {"leave as is", leave});

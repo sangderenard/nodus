@@ -669,6 +669,10 @@ int gp_canvas_set_module_free_clock(GP_CanvasContext* ctx, int module_idx, int c
 int gp_canvas_get_module_free_clock(GP_CanvasContext* ctx, int module_idx, int* out_clock);
 int gp_canvas_set_module_exec_skip_count(GP_CanvasContext* ctx, int module_idx, int count);
 int gp_canvas_get_module_exec_skip_count(GP_CanvasContext* ctx, int module_idx, int* out_count);
+// An optional guard round a table's rows (row_guard.h): 0 none, 1 every row, 2 + r row r alone. A guarded row that fails
+// pauses its table instead of stopping the process. Saved. The row that failed, or -1.
+int gp_canvas_set_module_guard(GP_CanvasContext* ctx, int module_idx, int guard);
+int gp_canvas_get_module_guard(GP_CanvasContext* ctx, int module_idx, int* out_guard, int* out_failed_row);
 // A paused table does no work at all on any tick (the table's pause button: its module skip flag). Saved.
 int gp_canvas_set_module_paused(GP_CanvasContext* ctx, int module_idx, int paused);
 int gp_canvas_get_module_paused(GP_CanvasContext* ctx, int module_idx, int* out_paused);

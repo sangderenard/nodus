@@ -24,7 +24,15 @@ public:
         return {ToolPortKind::Return, 1.f, .5f, "seen", 8};
 #endif
     }
-    void execute_stack(ToolStackContext&) override { total_ += SWAP_STEP; }
+    void execute_stack(ToolStackContext&) override {
+        total_ += SWAP_STEP;
+#ifdef SWAP_FAULT
+        *static_cast<volatile int*>(nullptr) = 1;
+#endif
+#ifdef SWAP_THROW
+        throw 1;
+#endif
+    }
     bool serialize(OutputArchive& out) const override { return out.write(&total_, sizeof(total_)); }
     bool deserialize(InputArchive& in) override { return SWAP_TAKES && in.read(&total_, sizeof(total_)); }
 private:

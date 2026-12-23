@@ -871,14 +871,17 @@ swap_row(one)
 swap_row(hundred SWAP_STEP=100)
 swap_row(port SWAP_OTHER_PORT)
 swap_row(stubborn SWAP_TAKES=0)
+swap_row(fault SWAP_FAULT)
+swap_row(throw SWAP_THROW)
 add_executable(row_replace_test tests/row_replace_test.cpp)
 target_include_directories(row_replace_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(row_replace_test PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
 target_compile_features(row_replace_test PUBLIC cxx_std_20)
 target_compile_definitions(row_replace_test PRIVATE NOMINMAX)
-add_dependencies(row_replace_test swap_row_one swap_row_hundred swap_row_port swap_row_stubborn)
+add_dependencies(row_replace_test swap_row_one swap_row_hundred swap_row_port swap_row_stubborn swap_row_fault swap_row_throw)
 add_test(NAME row_replace_test COMMAND row_replace_test ${CMAKE_CURRENT_BINARY_DIR}/row-replace $<TARGET_FILE:swap_row_one>
-         $<TARGET_FILE:swap_row_hundred> $<TARGET_FILE:swap_row_port> $<TARGET_FILE:swap_row_stubborn>)
+         $<TARGET_FILE:swap_row_hundred> $<TARGET_FILE:swap_row_port> $<TARGET_FILE:swap_row_stubborn>
+         $<TARGET_FILE:swap_row_fault> $<TARGET_FILE:swap_row_throw>)
 
 # The edge meter: every edge and wire of a tree listened to, on the graph page, for its cost. Run it with a work folder.
 add_executable(edge_meter_test tests/edge_meter_test.cpp)

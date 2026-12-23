@@ -1,6 +1,6 @@
 // A running graph's rows put in, taken out, and replaced by another version of themselves (canvas_hook.h InsertRow,
 // RemoveRow, ReplaceRows, RowVersion), and a row's version history (plugin_versions.h).
-//   row_replace_test <work folder> <adds 1> <adds 100> <other port> <refuses the state>
+//   row_replace_test <work folder> <adds 1> <adds 100> <other port> <refuses the state> <bad memory access> <throws>
 #include "canvas_hook.h"
 #include "nodus_headless_abi.h"
 #include "plugin_manager.h"
@@ -103,13 +103,13 @@ void versions(const fs::path& work) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 6) return 2;
+    if (argc < 8) return 2;
     const fs::path work = fs::absolute(argv[1]);
     fs::create_directories(work);
     versions(work);
-    std::string library[4];
-    for (int i = 0; i < 4; ++i) library[i] = fs::absolute(argv[2 + i]).string();
-    const auto& [one, hundred, port, stubborn] = library;
+    std::string library[6];
+    for (int i = 0; i < 6; ++i) library[i] = fs::absolute(argv[2 + i]).string();
+    const auto& [one, hundred, port, stubborn, fault, throws] = library;
     g = nodus_headless_create();
     // Through the headless ABI, so the graph's own registry has it.
     CHECK(g);
@@ -179,6 +179,27 @@ int main(int argc, char** argv) {
     const int64_t back = total(other, 1);
     step(5);
     CHECK(total(other, 1) == back + 5);
+
+    // A version that fails under guard pauses its tables, not the process; the next one starts them again with the count.
+    for (const auto& bad : {fault, throws}) {
+        const int64_t had = total(other, 1), below = total(other, 2);
+        CHECK(ask(Op::ReplaceRows, -1, -1, 0, 2, "swap_row\n" + bad).status == 1);
+        step(4);
+        a = ask(Op::RowVersion, -1, -1, 0, 0, "swap_row");
+        std::printf("%s\n", a.text.c_str());
+        int32_t paused = 0, guard = 0;
+        CHECK(has(a, "\"guarded\":3") && has(a, "\"failed\":2") && nodus_headless_get_module_paused(g, other, &paused) && paused);
+        CHECK(gp_canvas_get_module_guard(nodus_headless_canvas_context(g), target, &guard, nullptr) && guard == 3);   // row 1 alone
+        const int64_t at = total(other, 1);
+        CHECK(at > had && at - had == total(other, 2) - below + 1);   // it ran once, and the row below it did not
+        step(3);
+        CHECK(total(other, 1) == at);
+        CHECK(ask(Op::ReplaceRows, -1, -1, 600, 2, "swap_row\n" + one).status == 1);   // does not wait for a stopped table
+        step(8);
+        CHECK(total(other, 1) > at && nodus_headless_get_module_paused(g, other, &paused) && !paused);
+    }
+    a = ask(Op::RowVersion, -1, -1, 2, 0, "swap_row");
+    CHECK(has(a, "\"guarded\":0"));
 
     // A row put in at a chosen place with its state, and taken out again; a Free table's waits for its worker.
     CHECK(nodus_headless_set_module_exec_mode(g, other, 3));

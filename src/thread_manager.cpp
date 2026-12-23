@@ -711,7 +711,7 @@ bool ThreadManager::free_request_matches(const TickRequest& req) const {
         if (a.module_idx != b.module_idx || a.table != b.table || a.in_count != b.in_count ||
             a.out_count != b.out_count || a.sim_enabled != b.sim_enabled ||
             a.module_skip != b.module_skip || a.exec_skip_count != b.exec_skip_count ||
-            a.exec_mode != b.exec_mode || a.free_clock != b.free_clock || a.stack_contract != b.stack_contract || a.object != b.object) return false;
+            a.exec_mode != b.exec_mode || a.free_clock != b.free_clock || a.guard != b.guard || a.stack_contract != b.stack_contract || a.object != b.object) return false;
     }
     for (size_t i = 0; i < req.edges.size(); ++i) {
         const auto& a = old.edges[i];
@@ -1120,6 +1120,7 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
         // Skip modules that have no table or are marked to skip entirely by canvas UI
         if (!mod.table) return;
         if (mod.module_skip != 0) return;
+        if (mod.guard && mod.guard->row.load(std::memory_order_acquire) >= 0) return;   // failed: paused at the next boundary
         struct Run {   // the packets its rows take are this run's
             const unsigned long long outer = gp_table_run_begin();
             ~Run() { gp_table_run_end(outer); }
@@ -1789,13 +1790,22 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                             returns_view.count = pending_returns->size();
                             tctx.returns = &returns_view;
                         }
+                        const bool guard = mod.guard && mod.guard->on(row);
+                        bool failed = false;
                         try {
                             RowScope scope(inst,tctx.dt);
-                            inst->execute_stack(tctx);
+                            if (!guard) inst->execute_stack(tctx);
+                            else if (std::string why; !nodus::guarded([&] { inst->execute_stack(tctx); }, why)) {
+                                failed = true;
+                                tctx.succeeded = false;
+                                report_row_fault(inst, why.c_str());
+                            }
                         } catch (const std::exception& e) {
+                            failed = guard;
                             tctx.succeeded = false;
                             report_row_fault(inst, e.what());
                         } catch (...) {
+                            failed = guard;
                             tctx.succeeded = false;
                             report_row_fault(inst, "an exception that is not a std::exception");
                         }
@@ -1807,6 +1817,11 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                         if (tctx.returns) {
                             const size_t taken = std::min(returns_view.taken, pending_returns->size());
                             pending_returns->erase(pending_returns->begin(), pending_returns->begin() + static_cast<std::ptrdiff_t>(taken));
+                        }
+                        if (failed) {   // the table stops here, and does not run again until it is told to
+                            mod.guard->row.store(row, std::memory_order_release);
+                            nodus::row_guard_faults.fetch_add(1, std::memory_order_release);
+                            break;
                         }
                         if (track_used && tctx.succeeded) {
                             // A popped handle that no stack entry names any more is used up: every use of a duplicated

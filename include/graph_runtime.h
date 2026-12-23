@@ -24,6 +24,7 @@
 // MouseListener/KeyboardListener/StackDisplay tool kinds -- meaningful only
 // with a live canvas, not a graph-execution concern in the headless sense).
 
+#include "row_guard.h"
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -96,6 +97,7 @@ public:
     std::vector<std::shared_ptr<nodus::StackAddressing>> module_addressing;
     // Stack loopback options (stack_loopback.h): null = the plain loopback (the default).
     std::vector<std::shared_ptr<nodus::StackLoopbackState>> module_loopback;
+    std::vector<std::shared_ptr<nodus::RowGuard>> module_guard;   // null = none (row_guard.h)
     std::vector<std::shared_ptr<nodus::PortEmptyState>> module_port_empty;   // per port empty settings (port_empty.h)
     // A table's empty-input policy in a scheduled tick (owner, 2026-12-11): 0 = an Input row whose edge holds no
     // packet reads zero and the table runs (the default), 1 = the table waits: it does not run this tick until every

@@ -99,7 +99,7 @@ class RowsTest(unittest.TestCase):
         self.assertEqual(self.rows.read("lamp", name, first)["text"], "int a;\r\n")   # recorded before the edit
         self.assertIn("+int b;", self.rows.diff("lamp", first, job["version"])["diff"])
         self.assertEqual(self.rows.do({"do": "run", "id": "lamp", "version": job["version"], "ticks": 60, "empty": True})["rows"], 2)
-        self.assertEqual(self.asked[-1], (house_rows.REPLACE_ROWS, f"lamp\n{self.libraries / 'lamp-2.dll'}", 60, 1))
+        self.assertEqual(self.asked[-1], (house_rows.REPLACE_ROWS, f"lamp\n{self.libraries / 'lamp-2.dll'}", 60, 3))
         self.rows.do({"do": "save", "id": "lamp", "file": name, "text": "broken", "seen": saved["seen"]})
         self.assertEqual(self.built(), {"state": "failed", "row": "lamp", "why": "lamp.cpp(1): error C1: broken [x]"})
         self.assertEqual(len(self.rows.history(self.source)), 2)
