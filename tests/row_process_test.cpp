@@ -15,6 +15,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -209,6 +210,23 @@ int main(int argc, char** argv) {
     CHECK(taken(10) == 3 && taken(240) == 3);
     batch(target, 64);
     CHECK(taken(10) == 5 && taken(240) == 5);
+    // What eight waiting tensors cost: a tick each, run again within a tick, and in the row's one run.
+    for (const auto& [most, first, how] : {std::tuple{0, 10, "a tick each"}, {8, 10, "run again in one tick"}, {8, 240, "in the row's one run"}}) {
+        batch(target, most);
+        int ticks = 0;
+        const double us = us_each(200, [&] {
+            for (int i = 0; i < 8; ++i) put(tensor(i ? 10 : first, 64));
+            for (int came = 0; came < 8;) {
+                step(1); ++ticks;
+                uint64_t h = 0;
+                size_t n = 0;
+                while (nodus_headless_canvas_port_consume(g, "same", &h, sizeof(h), &n)) { nodus_tensor_destroy(h); ++came; }
+                while (nodus_headless_canvas_port_consume(g, "made", &h, sizeof(h), &n)) nodus_tensor_destroy(h);
+            }
+        });
+        std::printf("eight waiting, %s: %.1f us, %.1f ticks\n", how, us, ticks / 200.);
+    }
+    batch(target, 64);
     const int64_t all = total()[2];
     s = through(tensor(3, 64));
     CHECK(total()[2] == all + 10);
