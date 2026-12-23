@@ -76,7 +76,7 @@ public:
     void shutdown() override{}
     void tick(double,HostAPI&) override{}
     void render(RenderContext&) override{}
-    int32_t row_port_count() const override{return config_.live_controls?9:5;}
+    int32_t row_port_count() const override{return config_.live_controls?11:5;}
     ToolRowPort row_port(int32_t pin) const override {
         if(pin==0)return {ToolPortKind::Argument,0.f,.2f,"qualified browser",config_.live_controls?sizeof(BrowserLiveJoin):sizeof(BrowserPreviewJoin)};
         if(pin==1)return {ToolPortKind::Return,1.f,.2f,"preview library order",8};
@@ -87,6 +87,8 @@ public:
             if(pin==5)return {ToolPortKind::Return,1.f,.96f,"live mode event",sizeof(PlaybackEvent)};
             if(pin==6)return {ToolPortKind::Argument,0.f,.97f,"keyed actor camera",sizeof(MapActorMovement)};
             if(pin==7)return {ToolPortKind::Argument,0.f,.98f,"live geometry reference",sizeof(RecordedGeometryReference)};
+            if(pin==9)return {ToolPortKind::Return,1.f,.98f,"live geometry request",sizeof(RecordedGeometryReference)};
+            if(pin==10)return {ToolPortKind::Argument,0.f,.985f,"live geometry",8};
             if(pin==8)return {ToolPortKind::Argument,0.f,.99f,"live actor leave",sizeof(BrowserPreviewJoin)};
         }
         return {};
@@ -137,11 +139,11 @@ public:
                     // A live camera arrives only after the map accepted the
                     // actual keyed physical walker. Geometry references come
                     // from the existing native Data Dish archive receipt.
-                    if(!live_view_||!live_geometry_)return;
-                    const std::array<std::uint64_t,3> attempt{std::uint64_t(live_view_->order.c),live_geometry_->source_stream,live_geometry_->sequence};
+                    if(!live_view_||!live_scene_)return;
+                    const std::array<std::uint64_t,3> attempt{std::uint64_t(live_view_->order.c),live_scene_->reference.source_stream,live_scene_->reference.sequence};
                     if(live_attempt_&&*live_attempt_==attempt)return;
                     live_attempt_=attempt;qualification_=false;second_=false;
-                    source_=archived_.prepare_live(std::filesystem::u8path(config_.archive),*live_geometry_,*live_view_,base_,result_address_,resident_?&*resident_:nullptr,
+                    source_=archived_.prepare_live(std::filesystem::u8path(config_.archive),live_scene_,*live_view_,base_,result_address_,resident_?&*resident_:nullptr,
                         resident_ranges_,640,360,std::filesystem::u8path(config_.package),resident_selection_);
                 } else {
                     PlaybackPresented view{};
@@ -215,6 +217,15 @@ private:
             }
         for(RecordedGeometryReference reference{};ports.consume(ports.host,7,&reference,sizeof(reference),&bytes);)
             if(bytes==sizeof(reference)&&reference.source_stream&&reference.sequence>=reference.source_stream)live_geometry_=reference;
+        // Someone is playing: ask for the newest whole geometry, one request at a time.
+        std::uint64_t scene{};
+        if(ports.consume(ports.host,10,&scene,sizeof(scene),&bytes)&&bytes==sizeof(scene)) {
+            if(auto next=geometry_snapshot(scene,{},asked_stream_))live_scene_=std::move(next);
+            nodus_tensor_destroy(scene);asked_stream_=0;
+        }
+        if(mode_==BrowserLiveJoin::live&&live_view_&&live_geometry_&&!asked_stream_&&
+           (!live_scene_||live_scene_->reference.sequence!=live_geometry_->sequence)&&ports.can_publish(ports.host,9,1)&&
+           ports.publish(ports.host,9,&*live_geometry_,sizeof(*live_geometry_)))asked_stream_=live_geometry_->source_stream;
     }
     enum class Stage{card,allocate_inputs,result,write_inputs,order,work};
     void make_request(Library::Operation operation,std::uint64_t address,const void* value,std::size_t bytes,std::uint64_t quota=0) {
@@ -244,6 +255,7 @@ private:
     std::array<char,64> identity_{};
     std::uint64_t request_{},mode_{BrowserLiveJoin::preview},departed_request_{};
     std::optional<PlaybackEvent> enrollment_;std::optional<MapActorMovement> live_view_;std::optional<RecordedGeometryReference> live_geometry_;
+    GeometrySnapshotPtr live_scene_;std::uint64_t asked_stream_{};
     std::optional<std::array<std::uint64_t,3>> live_attempt_;
     std::uint64_t token_{},frame_{},waiting_address_{},waiting_generation_{},generation_{1ull<<55};
     std::size_t written_{},allocated_{};Stage stage_{Stage::card};

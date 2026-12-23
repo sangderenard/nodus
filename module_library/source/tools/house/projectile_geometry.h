@@ -1,7 +1,7 @@
 #pragma once
 
 #include "projectile_flight.h"
-#include "data_dish.h"
+#include "geometry_snapshot.h"
 
 #include <optional>
 #include <span>
@@ -78,11 +78,11 @@ struct ProjectileGeometrySettings {
 };
 
 // Select and pose only the triangles needed by the ray. The mesh handle is
-// the Blueprint's static CPU-file geometry input, and the archive supplies
-// exact source-stream revisions of poses and changed mesh ranges.
+// the Blueprint's static CPU-file geometry input, and the snapshot holds the
+// exact poses and changed mesh ranges at the query's source sequence.
 class ArchivedProjectileScene {
 public:
-    ArchivedProjectileScene(const std::filesystem::path& log,
+    ArchivedProjectileScene(GeometrySnapshotPtr geometry,
         const ArchivedRenderPackageIdentity& package,std::uint64_t mesh,
         std::span<const ProjectilePlacement> placements,std::span<const double> bounds,
         const ProjectileGeometryQuery& query);
@@ -102,11 +102,9 @@ private:
     ProjectileGeometryQuery query_;
     ShotVector direction_{};
     std::uint64_t mesh_{},mesh_bytes_{};
-    std::map<std::uint32_t,GeometryPose> poses_;
-    std::map<std::uint32_t,GeometrySliceHeader> changed_;
-    std::vector<ArchivedGeometryMeshRange> ranges_;
+    GeometrySnapshotPtr geometry_;
+    std::vector<const GeometrySlice*> ranges_;
     std::vector<std::pair<std::uint64_t,std::uint64_t>> changed_ranges_;
-    std::ifstream archive_;
     std::size_t placement_{};
     std::uint32_t first_{},remaining_{};
     GeometryPose model_{};

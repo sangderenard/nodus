@@ -1,6 +1,7 @@
 #include "house/vcr_capture.h"
 #include "house/archive_node.h"
 #include "house/archive_retention.h"
+#include "house/geometry_snapshot.h"
 #include "house/video_profile.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 #include "exec_row.h"
@@ -54,7 +55,7 @@ public:
         settings_=std::move(settings);
         return true;
     }
-    int32_t row_port_count() const override { return settings_.record_variants?6:4; }
+    int32_t row_port_count() const override { return settings_.record_environment==2?7:settings_.record_variants?6:4; }
     ToolRowPort row_port(int32_t pin) const override {
         if (!pin) return {ToolPortKind::Argument,0.f,.5f,"record stream",
             std::uint32_t(settings_.record_environment==2?sizeof(VcrGeometryOrder):settings_.record_environment?sizeof(VcrExposureOrder):sizeof(VcrOrder))};
@@ -64,6 +65,7 @@ public:
         if(pin==3)return {ToolPortKind::Return,1.f,.8f,"panorama receipt",sizeof(PanoramaReceipt)};
         if(settings_.record_variants && pin==4)return {ToolPortKind::Argument,0.f,.9f,"retained panorama variant",sizeof(PanoramaVariantFrame)};
         if(settings_.record_variants && pin==5)return {ToolPortKind::Return,1.f,.9f,"variant receipt",sizeof(PanoramaVariantReceipt)};
+        if(settings_.record_environment==2 && pin==6)return {ToolPortKind::Return,1.f,.95f,"keep geometry",sizeof(RecordedGeometryReference)};
         return {};
     }
     void execute_stack(ToolStackContext& context) override {
@@ -89,6 +91,10 @@ public:
                 if (bytes!=expected) throw std::runtime_error("Invalid panorama image packet");
                 panorama_environment_=image.environment;
                 panorama_geometry_=image.geometry;
+                // The view keeps its own complete geometry; the data dish writes it beside the graph.
+                if(settings_.record_environment==2 && image.geometry.sequence && p.connected && p.connected(p.host,6) &&
+                   p.publish(p.host,6,&image.geometry,sizeof(image.geometry)))
+                    panorama_geometry_=GeometryKeeper::kept(image.geometry);
                 panorama_directory_=take_;
                 if(image.frame.request.standalone==1) {
                     panorama_directory_=std::filesystem::u8path(settings_.directory)/("take-"+std::to_string(image.frame.request.ticket));

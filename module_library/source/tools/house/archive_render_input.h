@@ -3,6 +3,7 @@
 // read only indexed record headers and the selected input range.
 #include "archive_node.h"
 #include "archived_render_exposure.h"
+#include "geometry_snapshot.h"
 #include <type_traits>
 
 namespace studio::machines {
@@ -38,6 +39,49 @@ template<class T> std::optional<T> geometry_archive_exact_input(const std::files
     T value{};
     if(!file.read(reinterpret_cast<char*>(&value),sizeof(value)))return {};
     return value;
+}
+
+// The snapshot at a recorded reference: a kept view's own keyframe, or the optional packet log walked back to one.
+// Poses and changed ranges are complete; of the inputs only the named channels are read.
+inline GeometrySnapshotPtr recorded_geometry_snapshot(const std::filesystem::path& log,RecordedGeometryReference reference,
+                                                      std::span<const std::uint64_t> channels) {
+    const auto index=geometry_archive_index(log,reference);
+    if(!index)return {};
+    std::ifstream file(log/("geometry-"+std::to_string(reference.source_stream))/"packets.sgd",std::ios::binary);
+    GeometryHeader h;
+    file.seekg(std::streamoff(index->packet_offset+sizeof(std::uint64_t)));
+    if(!file.read(reinterpret_cast<char*>(&h),sizeof(h)) || !h.pose_count || h.pose_count>(1u<<24))return {};
+    auto next=std::make_shared<GeometrySnapshot>();
+    next->reference=reference;next->pose_count=h.pose_count;next->vertices=h.vertex_count;
+    std::vector<std::uint32_t> all(h.pose_count);
+    for(std::uint32_t i=0;i<h.pose_count;++i)all[i]=i;
+    const auto poses=geometry_archive_poses(log,reference,all);
+    std::vector<ArchivedGeometryMeshRange> ranges;
+    if(!poses || !geometry_archive_mesh_headers(log,reference,nullptr,&ranges))return {};
+    std::vector<std::shared_ptr<GeometrySnapshot::Poses>> blocks((h.pose_count+GeometrySnapshot::block-1)/GeometrySnapshot::block);
+    for(auto& block:blocks)block=std::make_shared<GeometrySnapshot::Poses>();
+    for(const auto& [pose,matrix]:*poses)(*blocks[pose/GeometrySnapshot::block])[pose%GeometrySnapshot::block]=matrix;
+    next->poses.assign(blocks.begin(),blocks.end());
+    std::map<std::uint32_t,const ArchivedGeometryMeshRange*> last;
+    for(const auto& range:ranges)last[range.header.first]=&range;
+    for(const auto& range:ranges) {
+        if(last[range.header.first]!=&range)continue;
+        auto slice=std::make_shared<GeometrySlice>();
+        slice->header=range.header;slice->order=++next->order;slice->vertices.resize(std::size_t(range.header.vertices)*6);
+        file.clear();file.seekg(std::streamoff(range.file_offset));
+        if(!slice->vertices.empty() &&
+           !file.read(reinterpret_cast<char*>(slice->vertices.data()),std::streamsize(slice->vertices.size()*sizeof(float))))return {};
+        next->meshes[range.header.first]=std::move(slice);
+    }
+    for(const auto channel:channels) {
+        const auto location=geometry_archive_latest_input(log,reference,channel);
+        if(!location || location->range.bytes>(64ull<<20))continue;
+        auto bytes=std::make_shared<GeometrySnapshot::Bytes>(std::size_t(location->range.bytes));
+        file.clear();file.seekg(std::streamoff(location->range.file_offset));
+        if(!bytes->empty() && !file.read(reinterpret_cast<char*>(bytes->data()),std::streamsize(bytes->size())))return {};
+        next->inputs[channel]=std::move(bytes);
+    }
+    return next;
 }
 
 inline std::optional<ArchivedRenderExposure> archived_refinement_exposure(

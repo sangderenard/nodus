@@ -1340,6 +1340,18 @@ void lay_data_dish(HouseBuild& h) {
         h.cable(dish+"source geometry reference > @"+
                 h.identity(clocks[0].graph,clocks[0].table)+".*:source geometry reference",
                 "bytes "+std::to_string(sizeof(RecordedGeometryReference))+" slots 1 keep 1 empty skip");
+        std::vector<FoundRow> shots;
+        find_tool_rows(h.top,h.tool_id("projectile_geometry"),shots);
+        if(shots.size()==1) {
+            const auto shot="@"+h.identity(shots[0].graph,shots[0].table)+".*:";
+            h.cable(shot+"geometry request > "+dish+"shot geometry request","bytes 16 slots 1 empty skip");
+            h.cable(dish+"shot geometry > "+shot+"geometry","bytes 8 slots 1 type abstract-tensor dtype 16 empty skip");
+        }
+    }
+    if(std::vector<FoundRow> recorders;h.has("map_video_lab_vcr")) {
+        find_tool_rows(h.top,h.tool_id("vcr_capture"),recorders);
+        if(recorders.size()==1)h.cable("@"+h.identity(recorders[0].graph,recorders[0].table)+".*:keep geometry > "+dish+"keep geometry",
+                                       "bytes 16 slots 4 empty skip");
     }
     if(h.has("map_occupancy")) {
         lane("map_order",sizeof(MapOrder),256,false,dish+"0");
@@ -1419,6 +1431,11 @@ void lay_data_dish(HouseBuild& h) {
         NodusHeadlessGraph* held=nullptr;
         if(nodus_headless_find_place(h.top,("@"+worker).c_str(),&held)<0)continue;
         const bool live=h.has("map_occupancy")&&h.has("map_avatar_pose")&&h.has("map_walk_board")&&h.has("map_joystick_reader")&&h.pather_installed();
+        if(live) {
+            // The browser asks for the whole geometry at a sequence and the dish answers from memory.
+            h.cable("@"+source+".browser_phong_preview_source:live geometry request > "+dish+"live geometry request","bytes 16 slots 1 empty skip");
+            h.cable(dish+"live geometry > @"+source+".browser_phong_preview_source:live geometry","bytes 8 slots 1 type abstract-tensor dtype 16 empty skip");
+        }
         if(live)h.cable(dish+"browser geometry reference > @"+source+".browser_phong_preview_source:live geometry reference","bytes 16 slots 1 keep 1 empty skip");
         lane("browser_preview_join",live?sizeof(BrowserLiveJoin):sizeof(BrowserPreviewJoin),4,false,"@"+worker+".browser_phong_preview_host:browser join");
         lane("browser_preview_grant",sizeof(BrowserPreviewGrant),4,true,"@"+worker+".browser_phong_preview_host:browser grant");

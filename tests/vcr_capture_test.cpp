@@ -225,7 +225,7 @@ int main(int argc,char** argv) {
             packet=geometry_tensor(h,{},{},state);
             assert(packet && source.append(packet,h));
             nodus_tensor_destroy(packet);
-            source.configure({});
+            source.configure(GeometryArchiveSettings{});
 
             // A variant for take 25 remains eligible after take 26 has finished.
             send(VcrOrder{26,0,VcrOperation::begin});

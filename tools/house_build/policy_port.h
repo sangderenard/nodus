@@ -132,8 +132,16 @@ inline void lay_shell_link(NodusHeadlessGraph* canvas) {
     NodusHeadlessGraph* held = nullptr;
     const int table = nodus_headless_find_place(canvas, (std::string("@") + peer_pictures_table_name).c_str(), &held);
     if (table < 0 || !held) throw std::runtime_error("The device peer has no picture stream");
+    int stream = -1;   // the board's power rows come first
+    for (int row = 0; row < nodus_headless_get_module_row_count(held, table); ++row) {
+        GP_CanvasModuleRowInfo info{};
+        char id[512]{};
+        if (nodus_headless_get_module_row(held, table, row, &info, id, sizeof(id)) && std::string(id).starts_with("tcp_byte_stream")) stream = row;
+    }
+    if (stream < 0) throw std::runtime_error("The device peer's picture stream has no stream row");
     const int port = nodus_headless_declare_canvas_port(held, nodus_shell_link, 0, 1);
-    const GP_CanvasEdgeDesc desc{table, GP_CANVAS_ROW_PORT_CONTACT_BASE + 2, nodus_headless_canvas_root_module(held), port};
+    const GP_CanvasEdgeDesc desc{table, GP_CANVAS_ROW_PORT_CONTACT_BASE + stream * GP_CANVAS_ROW_PORT_STRIDE + 2,
+                                 nodus_headless_canvas_root_module(held), port};
     const NodusHeadlessFifoConfig fifo{4, 4, 0, -1, 2, 0, 0};
     const auto edge = port < 0 ? -1 : nodus_headless_add_edge(held, &desc, 0);
     if (edge < 0 || !nodus_headless_configure_edge_fifo(held, edge, &fifo)) throw std::runtime_error("Cannot cable the shell's link port");

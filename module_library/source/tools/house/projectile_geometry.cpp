@@ -145,7 +145,7 @@ ProjectileGeometryResult PosedProjectileRay::finish() const {
     return result;
 }
 
-ArchivedProjectileScene::ArchivedProjectileScene(const std::filesystem::path& log,
+ArchivedProjectileScene::ArchivedProjectileScene(GeometrySnapshotPtr geometry,
     const ArchivedRenderPackageIdentity& package,std::uint64_t mesh,
     std::span<const ProjectilePlacement> placements,std::span<const double> bounds,
     const ProjectileGeometryQuery& query)
@@ -156,24 +156,14 @@ ArchivedProjectileScene::ArchivedProjectileScene(const std::filesystem::path& lo
        desc.total_bytes%(6*sizeof(float))||
        placements_.empty()||bounds_.size()!=placements_.size()*5)return;
     mesh_bytes_=desc.total_bytes;
-    const RecordedGeometryReference reference{query.geometry_stream,query.geometry_sequence};
-    const auto index=geometry_archive_index(log,reference);
-    if(!index||geometry_archive_package(log,{reference.source_stream,index->keyframe_sequence})!=
-               std::optional{package})return;
-    std::vector<std::uint32_t> wanted;
-    wanted.reserve(placements_.size());
-    for(const auto& placement:placements_)wanted.push_back(placement.pose);
-    std::sort(wanted.begin(),wanted.end());
-    wanted.erase(std::unique(wanted.begin(),wanted.end()),wanted.end());
-    auto poses=geometry_archive_poses(log,reference,wanted);
-    auto changes=geometry_archive_mesh_headers(log,reference,nullptr,&ranges_);
-    if(!poses||!changes)return;
-    poses_=std::move(*poses);
-    changed_=std::move(*changes);
+    if(!geometry||geometry->reference.sequence!=query.geometry_sequence||geometry->package()!=std::optional{package}||
+       !std::ranges::all_of(placements_,[&](const auto& p){return p.pose<geometry->pose_count;}))return;
+    geometry_=std::move(geometry);
+    ranges_=geometry_->ordered();
     std::vector<std::pair<std::uint64_t,std::uint64_t>> intervals;
     intervals.reserve(ranges_.size());
-    for(const auto& range:ranges_)
-        intervals.emplace_back(range.header.first,std::uint64_t(range.header.first)+range.header.vertices);
+    for(const auto* range:ranges_)
+        intervals.emplace_back(range->header.first,std::uint64_t(range->header.first)+range->header.vertices);
     std::sort(intervals.begin(),intervals.end());
     for(const auto& interval:intervals) {
         if(interval.first==interval.second)continue;
@@ -182,8 +172,6 @@ ArchivedProjectileScene::ArchivedProjectileScene(const std::filesystem::path& lo
         else
             changed_ranges_.back().second=std::max(changed_ranges_.back().second,interval.second);
     }
-    archive_.open(log/("geometry-"+std::to_string(reference.source_stream))/"packets.sgd",std::ios::binary);
-    if(!archive_)return;
     const auto& start=query.segment.start;
     const auto& end=query.segment.end.position;
     ShotVector delta{end[0]-start[0],end[1]-start[1],end[2]-start[2]};
@@ -227,16 +215,16 @@ bool ArchivedProjectileScene::ray_may_cross(std::size_t placement,const Geometry
 
 bool ArchivedProjectileScene::begin_placement() {
     const auto& placement=placements_[placement_];
-    const auto pose=poses_.find(placement.pose);
-    if(pose==poses_.end())return false;
-    if(!ray_may_cross(placement_,pose->second))return true;
-    model_=pose_product(pose->second,placement.transform);
+    const auto* pose=geometry_->pose(placement.pose);
+    if(!pose)return false;
+    if(!ray_may_cross(placement_,*pose))return true;
+    model_=pose_product(*pose,placement.transform);
     // The shared pose_hidden transform collapses every vertex to one point.
     if(model_==pose_hidden())return true;
     first_=placement.detail_vertices?placement.detail_first:placement.first;
     remaining_=placement.detail_vertices?placement.detail_vertices:placement.vertices;
-    if(const auto change=changed_.find(first_);change!=changed_.end())
-        remaining_=change->second.vertices;
+    if(const auto change=geometry_->meshes.find(first_);change!=geometry_->meshes.end())
+        remaining_=change->second->header.vertices;
     const auto end=std::uint64_t(first_)+remaining_;
     return remaining_%3==0 && end<=std::numeric_limits<std::uint32_t>::max() &&
         end<=mesh_bytes_/(6*sizeof(float));
@@ -249,16 +237,12 @@ bool ArchivedProjectileScene::read_vertices(std::uint32_t first,std::span<float>
     const auto bytes=vertices.size_bytes();
     if(begin>mesh_bytes_||bytes>mesh_bytes_-begin||
        nodus_tensor_read(mesh_,begin,vertices.data(),bytes)!=std::int64_t(bytes))return false;
-    for(const auto& range:ranges_) {
-        const auto low=std::max<std::uint64_t>(first,range.header.first);
+    for(const auto* range:ranges_) {
+        const auto low=std::max<std::uint64_t>(first,range->header.first);
         const auto high=std::min<std::uint64_t>(std::uint64_t(first)+count,
-                                              std::uint64_t(range.header.first)+range.header.vertices);
+                                              std::uint64_t(range->header.first)+range->header.vertices);
         if(low>=high)continue;
-        constexpr auto stride=6*sizeof(float);
-        archive_.clear();
-        archive_.seekg(std::streamoff(range.file_offset+(low-range.header.first)*stride));
-        if(!archive_.read(reinterpret_cast<char*>(vertices.data()+(low-first)*6),
-                          std::streamsize((high-low)*stride)))return false;
+        std::copy_n(range->vertices.data()+(low-range->header.first)*6,(high-low)*6,vertices.data()+(low-first)*6);
     }
     return true;
 }
@@ -336,7 +320,7 @@ bool receive_vector(const ToolRowPortAccess& ports,int pin,std::uint32_t dtype,
 class ProjectileGeometry final : public ITool {
 public:
     enum Pin {query_in,mesh_in,backup_in,v0_out,e1_out,e2_out,origin_out,direction_out,
-              t_min_out,distance_in,mask_in,result_out,pins};
+              t_min_out,distance_in,mask_in,result_out,geometry_request_out,geometry_in,pins};
     ~ProjectileGeometry() override {clear();}
     const char* id_cstr() const noexcept override{return "projectile_geometry";}
     const char* name_cstr() const noexcept override{return "Projectile posed geometry";}
@@ -367,11 +351,12 @@ public:
     int32_t row_port_count() const override{return pins;}
     ToolRowPort row_port(int32_t pin) const override {
         static constexpr const char* names[]{"query","mesh","geometry backup","v0","e1","e2","origin","direction",
-                                            "t min","distance","mask","result"};
+                                            "t min","distance","mask","result","geometry request","geometry"};
         if(pin<0||pin>=pins)return {};
-        const bool output=(pin>=v0_out&&pin<=t_min_out)||pin==result_out;
+        const bool output=(pin>=v0_out&&pin<=t_min_out)||pin==result_out||pin==geometry_request_out;
         const auto size=pin==query_in?sizeof(ProjectileGeometryQuery):
-                        pin==result_out?sizeof(ProjectileGeometryResult):sizeof(std::uint64_t);
+                        pin==result_out?sizeof(ProjectileGeometryResult):
+                        pin==geometry_request_out?sizeof(RecordedGeometryReference):sizeof(std::uint64_t);
         return {output?ToolPortKind::Return:ToolPortKind::Argument,output?1.f:0.f,
                 float(pin+1)/float(pins+1),names[pin],static_cast<std::uint32_t>(size)};
     }
@@ -398,12 +383,20 @@ public:
                 unavailable();
                 return;
             }
-            // The Data Dish may not yet have accepted the producer's latest
-            // packet. Keep the query until that exact source index arrives.
-            const auto log=std::filesystem::u8path(settings_.geometry_log);
-            if(!geometry_archive_index(log,{query_->geometry_stream,query_->geometry_sequence}))return;
+            // Ask the data dish for the geometry this query was made in, and
+            // read its answer when it comes.
+            if(!asked_) {
+                const RecordedGeometryReference reference{query_->geometry_stream,query_->geometry_sequence};
+                asked_=ports.can_publish(ports.host,geometry_request_out,1)&&
+                    ports.publish(ports.host,geometry_request_out,&reference,sizeof(reference));
+            }
+            std::uint64_t token{};
+            std::size_t bytes{};
+            if(!asked_||!ports.consume(ports.host,geometry_in,&token,sizeof(token),&bytes))return;
+            auto geometry=geometry_snapshot(token,{},query_->geometry_stream);
+            destroy_tensor(token);
             ray_.emplace(*query_,settings_.tile_width,settings_.t_min);
-            scene_.emplace(log,settings_.package,mesh_,settings_.placements,bounds_,*query_);
+            scene_.emplace(std::move(geometry),settings_.package,mesh_,settings_.placements,bounds_,*query_);
             if(!ray_->valid()||!scene_->valid()){unavailable();return;}
         }
         if(ray_->pending()) {
@@ -470,6 +463,7 @@ private:
         result_=result;
     }
     void reset_query() {
+        asked_=false;
         scene_.reset();
         ray_.reset();
         query_.reset();
@@ -493,7 +487,7 @@ private:
     std::optional<PosedProjectileRay> ray_;
     std::optional<ArchivedProjectileScene> scene_;
     std::array<std::uint64_t,6> handles_{};
-    bool tile_prepared_{},received_distance_{},received_mask_{},malformed_{};
+    bool asked_{},tile_prepared_{},received_distance_{},received_mask_{},malformed_{};
 };
 }
 

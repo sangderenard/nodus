@@ -42,8 +42,7 @@ int main(int argc,char** argv) {
         1,-1,-1,-1,0,0, 1,1,-1,-1,0,0, 1,0,1,-1,0,0,
         2,-1,-1,1,0,0, 2,0,1,1,0,0, 2,1,-1,1,0,0
     };
-    GeometryArchive archive;
-    archive.configure(log.generic_string());
+    GeometryHistory history;
     GeometryHeader header{};
     header.version=2;
     header.flags=geometry_keyframe;
@@ -55,7 +54,7 @@ int main(int argc,char** argv) {
         {render_package_identity_channel,{reinterpret_cast<const std::uint8_t*>(package.data()),package.size()}}
     }};
     auto packet=geometry_tensor(header,first_poses,{},inputs);
-    assert(packet&&archive.append(packet,header));
+    assert(packet&&history.absorb(packet));
     nodus_tensor_destroy(packet);
     header.flags=0;
     header.sequence=92;
@@ -65,9 +64,8 @@ int main(int argc,char** argv) {
     for(std::size_t i=0;i<changed.vertices.size();i+=6)changed.vertices[i]+=.25f;
     const std::array<const GeometrySlice*,1> changed_spans{{&changed}};
     packet=geometry_tensor(header,delta,changed_spans);
-    assert(packet&&archive.append(packet,header));
+    assert(packet&&history.absorb(packet));
     nodus_tensor_destroy(packet);
-    archive.configure({});
 
     ProjectileGeometryQuery query{};
     query.geometry_stream=91;
@@ -89,6 +87,13 @@ int main(int argc,char** argv) {
     ports.send(1,tensor(NODUS_DTYPE_F32,mesh));
     ports.send(2,tensor(NODUS_DTYPE_F64,bounds));
     for(int pin=3;pin<=8;++pin)ports.available[pin]=true;
+    // The row asks for the geometry its shot was made in and waits for it.
+    ports.available[12]=true;
+    ports.run(*row);ports.run(*row);
+    const auto asked=ports.take<RecordedGeometryReference>(12);
+    assert(asked.source_stream==91&&asked.sequence==92&&ports.outputs[12].empty()&&ports.outputs[3].empty());
+    assert(!history.ahead(asked)&&history.find(asked));
+    ports.send(13,history.find(asked)->tensor(true));
     ports.available[8]=false;
     ports.run(*row);ports.run(*row);
     assert(ports.outputs[8].empty()&&ports.outputs[11].empty());

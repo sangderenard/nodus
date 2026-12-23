@@ -1,3 +1,4 @@
+#include "house/archive_render_input.h"
 #include "house/data_dish.h"
 #include "house/house_map.h"
 #include "house/playback_signals.h"
@@ -126,6 +127,60 @@ int main() {
     if(!file.read(reinterpret_cast<char*>(archived_material.data()),archived_material.size()) || archived_material!=material)return 23;
     file.close();
     std::filesystem::remove_all(directory);
+    // A declared directory records nothing until a row asks, also after a saved round trip.
+    for(const bool record:{false,true}) {
+        GeometryArchiveSettings written{directory.generic_string()},read;
+        written.record=record;
+        MemoryOutputArchive saved;
+        if(!written.serialize(saved))return 27;
+        MemoryInputArchive state_in(saved.bytes);
+        if(!read.deserialize(state_in) || read.record!=record || read.directory!=written.directory)return 28;
+        GeometryArchive opted;
+        opted.configure(read);
+        auto keyframe=state.keyframe(9);
+        GeometryHeader header;
+        if(!keyframe || nodus_tensor_read(keyframe,0,&header,sizeof(header))!=sizeof(header) || !opted.append(keyframe,header))return 29;
+        nodus_tensor_destroy(keyframe);
+        opted.configure(GeometryArchiveSettings{});
+        if(std::filesystem::exists(directory)!=record)return 30;
+    }
+    std::filesystem::remove_all(directory);
+    // A view kept from memory reads back whole, by the recorded readers, from one keyframe of its own.
+    {
+        const std::array<PoseChange,2> all{{{0,pose_replace,one},{1,pose_replace,one}}};
+        const std::vector<std::uint8_t> table(100,7),picture(5000,9);
+        const std::array<GeometryRenderInput,2> state{{{8,table},{render_view_channel,picture}}};
+        GeometryHeader h;h.version=2;h.flags=geometry_keyframe;h.sequence=500;h.pose_count=2;h.vertex_count=20;
+        GeometrySlice slice{{4,1,3},{1,2,3,4,5,6},1};
+        const std::array<const GeometrySlice*,1> changed{&slice};
+        GeometryHistory history;
+        auto packet=geometry_tensor(h,all,changed,state);
+        if(!history.absorb(packet))return 40;
+        nodus_tensor_destroy(packet);
+        auto two=one;two[13]=3.f;
+        const std::array<PoseChange,1> moved{{{1,pose_replace,two}}};
+        h.flags=0;h.base_sequence=500;h.sequence=501;slice.vertices[0]=8;
+        packet=geometry_tensor(h,moved,changed);
+        if(!history.absorb(packet) || history.absorb(packet))return 41;
+        nodus_tensor_destroy(packet);
+        const RecordedGeometryReference live{500,501};
+        if(history.find({500,502}) || !history.ahead({500,502}) || !history.find({500,500}) ||
+           (*history.find({500,500})->pose(1))!=one || history.find({500,500})->meshes.at(4)->vertices[0]!=1)return 42;
+        GeometryKeeper keeper;
+        keeper.configure(GeometryArchiveSettings{directory.generic_string()});
+        if(!keeper.keep(history.find(live)))return 43;
+        keeper.stop();
+        const std::array<std::uint64_t,2> wanted{8,render_view_channel};
+        const auto kept=recorded_geometry_snapshot(directory,GeometryKeeper::kept(live),wanted);
+        if(!kept || *kept->pose(0)!=one || *kept->pose(1)!=two || kept->meshes.at(4)->vertices[0]!=8 ||
+           !std::ranges::equal(kept->input(8),table) || !std::ranges::equal(kept->input(render_view_channel),picture))return 44;
+        const auto sent=history.find(live)->tensor(true);
+        const auto received=geometry_snapshot(sent,{},500);
+        nodus_tensor_destroy(sent);
+        if(!received || *received->pose(1)!=two || received->reference.source_stream!=500 ||
+           !std::ranges::equal(received->input(8),table) || !received->input(render_view_channel).empty())return 45;
+        std::filesystem::remove_all(directory);
+    }
     std::puts("PASS native data-dish geometry: exact delta, rejected gap, complete periodic keyframe");
     return 0;
 }
