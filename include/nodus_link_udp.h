@@ -22,12 +22,18 @@
 //   PUNCH 3, KEEPALIVE 6: pair id [16].   CLOSE 7: code u16.
 //   DATA 4 (channel 1 control, 2 bulk): message length u32 | offset u32 | bytes; seq counts the channel's segments.
 //   ACK 5: next expected seq u64 | bitmap u64 (bit i: seq next+1+i already held).
-// Reliability is selective-ack with a fixed window and a fixed resend time; every message arrives once, in order.
+//   HELD 8: next expected seq u64 | up to 32 words of the same bitmap, sent beside ACK when more than 64 segments past the
+//   gap are held (a peer that does not know it goes by the ACK).
+// Reliability is selective-ack; every message arrives once, in order. How much is in flight follows the path: the window
+// grows while nearly everything arrives and shrinks when more is lost than a noisy path loses by chance, one window for both channels, sent evenly over a round
+// trip. A segment is sent again as soon as later ones have arrived without it, or after a time taken from the round trip.
 //
 // Platform: the classes in the platform region (UdpSocket, Aead, secure_zero) are the only system calls: Windows uses
 // Winsock and CNG, POSIX uses BSD sockets and OpenSSL libcrypto (-lcrypto).
 #include "nodus_link.h"
 
+#include <algorithm>
+#include <cmath>
 #include <future>
 #include <map>
 
@@ -236,10 +242,15 @@ namespace nodus::link {
 
 constexpr uint32_t kRendezvousMagic = 0x31524C4E;   // "NLR1"
 constexpr uint32_t kUdpMagic = 0x31554C4E;          // "NLU1"
-enum class UdpKind : uint8_t { Hello = 1, Intro = 2, Punch = 3, Data = 4, Ack = 5, Keepalive = 6, Close = 7 };
+enum class UdpKind : uint8_t { Hello = 1, Intro = 2, Punch = 3, Data = 4, Ack = 5, Keepalive = 6, Close = 7, Held = 8 };
 constexpr size_t kUdpHeaderBytes = 16, kUdpTagBytes = 16, kUdpDataHead = 8;
 constexpr size_t kUdpSegmentBytes = 1200;           // message bytes per DATA datagram: 1240 on the wire, under a 1472 MTU
-constexpr size_t kUdpWindow = 2048;                 // segments in flight per channel
+constexpr size_t kUdpWindow = 2048;                 // most segments in flight per channel
+constexpr size_t kUdpFirstWindow = 32, kUdpLeastWindow = 8;
+constexpr int kUdpReordered = 3;                    // segments sent later that arrive first before one counts as lost
+constexpr double kUdpNoise = 0.02;                  // this part lost within a round trip is noise, not a full path
+constexpr double kUdpGrowth = 0.06;                 // how much of itself the window gains in a round trip, once past the fast start
+constexpr size_t kUdpHeldWords = 32;
 constexpr int kUdpResendMs = 250, kUdpHelloMs = 500, kUdpPunchMs = 100, kUdpKeepaliveMs = 5000, kUdpDeadMs = 30000;
 
 struct UdpTarget {
@@ -309,6 +320,7 @@ public:
             }
         } else if (state_ == State::Open) {
             if (now - heard_ > std::chrono::milliseconds(kUdpDeadMs)) { fail("the peer went silent"); return; }
+            refill(now);
             for (int c = 0; c < 2; ++c) { send_acks(c); send_segments(c, now); }
             if (now - sent_ > std::chrono::milliseconds(kUdpKeepaliveMs)) send_small(UdpKind::Keepalive, 0, pair_.data(), pair_.size());
         }
@@ -343,11 +355,12 @@ public:
 
 private:
     enum class State { Resolving, Hello, Punching, Open, Closed };
-    struct Segment { std::vector<uint8_t> bytes; uint64_t seq = 0; Clock::time_point sent{}; };
+    struct Segment { std::vector<uint8_t> bytes; uint64_t seq = 0, turn = 0; Clock::time_point sent{}; bool again = false; };
     struct Chan {
         std::deque<Segment> waiting;                    // not yet given a seq
         std::map<uint64_t, Segment> unacked;            // in flight
         uint64_t next_seq = 0; size_t queued_bytes = 0;
+        uint64_t newest = 0;                            // the latest send that arrived; the other channel's answers come apart
         std::map<uint64_t, std::vector<uint8_t>> held; // arrived ahead of `expected`
         uint64_t expected = 0; bool ack_due = false;
         std::vector<uint8_t> assembling; size_t assembled = 0;
@@ -413,7 +426,9 @@ private:
             peer_ip_ = ip; peer_port_ = port; heard_ = now;           // the address that authenticates is the peer's
             if (state_ == State::Punching) { state_ = State::Open; was_open_ = true; send_small(UdpKind::Punch, 0, pair_.data(), pair_.size()); }
             if (kind == UdpKind::Data && (channel == 1 || channel == 2)) take_data(ch_[channel - 1], seq, plain, m);
-            else if (kind == UdpKind::Ack && (channel == 1 || channel == 2) && m == 16) take_ack(ch_[channel - 1], get_le(plain, 8), get_le(plain + 8, 8));
+            else if (kind == UdpKind::Ack && (channel == 1 || channel == 2) && m == 16) take_ack(ch_[channel - 1], plain, 1, now);
+            else if (kind == UdpKind::Held && (channel == 1 || channel == 2) && m > 8 && m % 8 == 0 && m <= 8 + 8 * kUdpHeldWords)
+                take_ack(ch_[channel - 1], plain, m / 8 - 1, now);
             else if (kind == UdpKind::Close) { state_ = State::Closed; why_ = "the peer closed"; return; }
         }
     }
@@ -434,41 +449,91 @@ private:
             ch.held.erase(it); ++ch.expected;
         }
     }
-    void take_ack(Chan& ch, uint64_t next, uint64_t bits) {
-        while (!ch.unacked.empty() && ch.unacked.begin()->first < next) {
-            ch.queued_bytes -= std::min(ch.queued_bytes, ch.unacked.begin()->second.bytes.size() - kUdpDataHead);
-            ch.unacked.erase(ch.unacked.begin());
+    // One segment reached the peer: what it says of the round trip and the window.
+    std::map<uint64_t, Segment>::iterator arrived(Chan& ch, std::map<uint64_t, Segment>::iterator it, Clock::time_point now) {
+        const Segment& s = it->second;
+        ch.queued_bytes -= std::min(ch.queued_bytes, s.bytes.size() - kUdpDataHead);
+        ch.newest = std::max(ch.newest, s.turn);
+        if (!s.again) {   // a segment sent twice does not say which copy was answered
+            const double ms = std::chrono::duration<double, std::milli>(now - s.sent).count();
+            if (trip_ <= 0) { trip_ = ms; wander_ = ms / 2; }
+            else { wander_ += (std::abs(trip_ - ms) - wander_) / 4; trip_ += (ms - trip_) / 8; }
         }
-        for (int i = 0; i < 64; ++i) {
-            if (!(bits >> i & 1)) continue;
-            auto it = ch.unacked.find(next + 1 + uint64_t(i));
-            if (it == ch.unacked.end()) continue;
-            ch.queued_bytes -= std::min(ch.queued_bytes, it->second.bytes.size() - kUdpDataHead);
-            ch.unacked.erase(it);
+        if (!s.again) {
+            const double ms = std::chrono::duration<double, std::milli>(now - s.sent).count();
+            least_ = least_ > 0 ? std::min(least_, ms) : ms;
+            if (window_ < threshold_ && trip_ > least_ * 1.25 + 4) threshold_ = window_;   // a queue is forming: the path is full
+        }
+        timeouts_ = 0; answered_ = now;
+        if (filled_) window_ = std::min(double(kUdpWindow), window_ + (window_ < threshold_ ? 1. : std::max(kUdpGrowth, 1. / window_)));
+        if (s.turn > round_) { round_ = turn_; gone_ = 0; }
+        return ch.unacked.erase(it);
+    }
+    void take_ack(Chan& ch, const uint8_t* p, size_t words, Clock::time_point now) {
+        const uint64_t next = get_le(p, 8);
+        filled_ = double(ch_[0].unacked.size() + ch_[1].unacked.size()) * 2 >= window_;   // an idle path says nothing of its room
+        while (!ch.unacked.empty() && ch.unacked.begin()->first < next) arrived(ch, ch.unacked.begin(), now);
+        for (auto it = ch.unacked.upper_bound(next); it != ch.unacked.end();) {
+            const uint64_t bit = it->first - next - 1;
+            if (bit >= words * 64) break;
+            it = get_le(p + 8 + 8 * size_t(bit / 64), 8) >> (bit % 64) & 1 ? arrived(ch, it, now) : std::next(it);
         }
     }
     void send_acks(int c) {
         Chan& ch = ch_[c];
         if (!ch.ack_due) return;
-        uint64_t bits = 0;
-        for (int i = 0; i < 64; ++i) if (ch.held.count(ch.expected + 1 + uint64_t(i))) bits |= uint64_t(1) << i;
-        uint8_t b[16]; put_le(b, ch.expected, 8); put_le(b + 8, bits, 8);
+        uint8_t b[8 + 8 * kUdpHeldWords] = {};
+        uint64_t bits[kUdpHeldWords] = {};
+        size_t words = 1;
+        for (auto it = ch.held.upper_bound(ch.expected); it != ch.held.end(); ++it) {
+            const uint64_t bit = it->first - ch.expected - 1;
+            if (bit >= kUdpHeldWords * 64) break;
+            bits[bit / 64] |= uint64_t(1) << (bit % 64); words = size_t(bit / 64) + 1;
+        }
+        put_le(b, ch.expected, 8);
+        for (size_t i = 0; i < words; ++i) put_le(b + 8 + 8 * i, bits[i], 8);
         send_small(UdpKind::Ack, uint8_t(c + 1), b, 16);
+        if (words > 1) send_small(UdpKind::Held, uint8_t(c + 1), b, 8 + 8 * words);
         ch.ack_due = false;
+    }
+    // What may leave now: a window's worth over one round trip, never saved up for long.
+    void refill(Clock::time_point now) {
+        const double ms = paced_.time_since_epoch().count() ? std::chrono::duration<double, std::milli>(now - paced_).count() : 0;
+        paced_ = now;
+        const double each_ms = (window_ < threshold_ ? 2. : 1.25) * window_ / std::max(1., trip_ > 0 ? trip_ : 100.);
+        allowed_ = std::min(allowed_ + each_ms * ms, std::max(double(kUdpFirstWindow), each_ms * 20));
+    }
+    void lost(uint64_t turn, bool by_time) {   // one shrink for all that was in flight together
+        ++gone_;
+        if (turn <= shrunk_at_ || (!by_time && double(gone_) <= std::max(3., kUdpNoise * window_))) return;
+        shrunk_at_ = turn_;
+        threshold_ = std::max(double(kUdpLeastWindow), window_ * (by_time ? 0.5 : 0.7));
+        window_ = by_time ? double(kUdpLeastWindow) : threshold_;
+        if (by_time) timeouts_ = std::min(timeouts_ + 1, 5);
+    }
+    void send(int c, Segment& s, Clock::time_point now) {
+        s.sent = now; s.turn = ++turn_; allowed_ -= 1;
+        send_sealed(UdpKind::Data, uint8_t(c + 1), s.seq, s.bytes.data(), s.bytes.size());
     }
     void send_segments(int c, Clock::time_point now) {
         Chan& ch = ch_[c];
-        int resent = 0;
+        const double wait = trip_ > 0 ? std::clamp(trip_ + 4 * wander_ + 20, 40., 2000.) : double(kUdpResendMs);
+        const auto patience = std::chrono::duration<double, std::milli>(wait * double(1 << timeouts_));
+        const auto room = [&] { return c == 0 || allowed_ >= 1; };   // the control channel is small and never waits for bulk
         for (auto& kv : ch.unacked) {
-            if (resent >= 256) break;
-            if (now - kv.second.sent < std::chrono::milliseconds(kUdpResendMs)) continue;
-            send_sealed(UdpKind::Data, uint8_t(c + 1), kv.first, kv.second.bytes.data(), kv.second.bytes.size());
-            kv.second.sent = now; ++resent;
+            Segment& s = kv.second;
+            const bool passed = s.turn + kUdpReordered <= ch.newest, late = now - s.sent > patience;
+            if (!passed && !late) continue;
+            if (!room()) break;
+            lost(s.turn, !passed && now - answered_ > patience);   // silence, not one late segment, empties the window
+            s.again = true;
+            send(c, s, now);
         }
-        while (!ch.waiting.empty() && ch.unacked.size() < kUdpWindow) {
+        while (!ch.waiting.empty() && ch.unacked.size() < kUdpWindow && room() &&
+               (c == 0 || double(ch_[0].unacked.size() + ch.unacked.size()) < window_)) {
             Segment s = std::move(ch.waiting.front()); ch.waiting.pop_front();
-            s.seq = ch.next_seq++; s.sent = now;
-            send_sealed(UdpKind::Data, uint8_t(c + 1), s.seq, s.bytes.data(), s.bytes.size());
+            s.seq = ch.next_seq++;
+            send(c, s, now);
             ch.unacked.emplace(s.seq, std::move(s));
         }
     }
@@ -486,6 +551,14 @@ private:
     LinkId pair_{};
     Clock::time_point start_, last_hello_{}, last_punch_{}, heard_{}, sent_{};
     uint64_t small_seq_[8] = {};
+    // The path, for both channels: round trip and its spread in ms (0: not known yet), the window and where slow growth
+    // starts, sends in order (turn_) and the last one covered by a shrink.
+    double trip_ = 0, least_ = 0, wander_ = 0, window_ = double(kUdpFirstWindow), threshold_ = double(kUdpWindow), allowed_ = double(kUdpFirstWindow);
+    uint64_t turn_ = 0, shrunk_at_ = 0, round_ = 0;     // round_: the last send of the round trip being counted
+    size_t gone_ = 0;                                  // lost in it
+    int timeouts_ = 0;
+    bool filled_ = false;
+    Clock::time_point paced_{}, answered_{};
     Chan ch_[2];
 };
 

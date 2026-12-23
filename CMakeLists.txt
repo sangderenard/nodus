@@ -793,6 +793,10 @@ target_include_directories(work_cable_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} $
 target_link_libraries(work_cable_test PRIVATE nodus_headless nodus_tensor_core ${NODUS_LINK_LIBS})
 target_compile_features(work_cable_test PUBLIC cxx_std_20)
 # Cables introduced over a hub: an instance opens one with no address and no key of its own.
+add_executable(link_udp_test tests/link_udp_test.cpp)
+target_include_directories(link_udp_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(link_udp_test PRIVATE ${NODUS_LINK_LIBS})
+target_compile_features(link_udp_test PUBLIC cxx_std_20)
 add_executable(link_hub_test tests/link_hub_test.cpp)
 target_include_directories(link_hub_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(link_hub_test PRIVATE nodus_headless nodus_tensor_core ${NODUS_LINK_LIBS})
