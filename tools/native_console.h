@@ -1335,6 +1335,16 @@ private:
                 throw RuntimeError("native link host registration refused: " + id);
             return true;
         }
+        if (op == "link_keep") {   // dialed with the link's own key, and dialed again whenever it closes
+            const char* takes = "link_keep takes op, expected_revision, id, transport (ws, wss, udp-host, udp-dialer), host, port, prefix, key_file";
+            if (!subset({"op", "expected_revision", "id", "transport", "host", "port", "prefix", "key_file"})) throw ValueError(takes);
+            const Json transport = value_or("transport", Json::null()), at = value_or("host", Json::null()), key_file = value_or("key_file", Json::null());
+            if (transport.t != Json::T::Str || at.t != Json::T::Str || key_file.t != Json::T::Str || port.t != Json::T::Int || port.i <= 0 || port.i > 65535)
+                throw ValueError(takes);
+            if (!nodus_headless_open_link_dial(c_.g, id.c_str(), transport.s.c_str(), at.s.c_str(), uint16_t(port.i), prefix.s.c_str(), key_file.s.c_str()))
+                throw RuntimeError("the link was refused: " + id);
+            return true;
+        }
         if (op != "link_dial") throw ValueError("unknown canvas UI action");
         if (!(port.t == Json::T::Int && port.i > 0 && port.i < 65536)) throw ValueError("link port is 1-65535");
         for (const char* k : {"host", "control_ticket", "bulk_ticket"})
@@ -1413,7 +1423,7 @@ private:
             if (r < 0) throw RuntimeError("native canvas UI key could not synchronize edges");
             handled = r != 0;
         } else if (op == "link_host" || op == "link_dial" || op == "link_udp" || op == "link_send" || op == "link_report" || op == "link_renew" ||
-                   op == "graph_share" || op == "graph_view" || op == "link_buffer" || op == "cross_cable" || op == "worker_offer") {
+                   op == "link_keep" || op == "graph_share" || op == "graph_view" || op == "link_buffer" || op == "cross_cable" || op == "worker_offer") {
             const Json* idv = request.get("id");
             static const auto valid = [](const std::string& s) {
                 if (s.empty() || s.size() > 60) return false;

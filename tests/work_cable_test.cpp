@@ -3,7 +3,8 @@
 //   1 every order comes back once, computed, under the address it named, many at a time
 //   2 a law the worker was not given, inputs of another shape, and bytes that are no order run nothing
 //   3 a side that falls behind has the other pause, and nothing is lost
-//   4 the worker and its cables are saved with the canvas and laid once however often it is offered; no tensor is left
+//   4 the asking instance goes away and comes back: the other dials again by itself and the work goes on
+//   5 the worker and its cables are saved with the canvas and laid once however often it is offered; no tensor is left
 #include "nodus_work_records.h"   // first: winsock2.h before windows.h
 #include "graph_policy.h"
 #include "law_worker.h"
@@ -48,10 +49,6 @@ int main(int argc, char** argv) {
     NodusHeadlessGraph *asks = nodus_headless_create(), *works = nodus_headless_create();
     const int32_t port = nodus_headless_open_link_host(asks, "jobs", "jobs", 0, 0, (work / "link.key").string().c_str());
     CHECK(port > 0);
-    const uint64_t now = uint64_t(std::time(nullptr)), life = ListenerConfig{}.max_ticket_life;
-    const auto id = new_link_id();
-    const auto ticket = [&](Channel c) { return sign_ticket(make_ticket(c, Role::Dialer, id, "jobs", 7, now, life), key); };
-    const auto ct = ticket(Channel::Control), bt = ticket(Channel::Bulk);
 
     nodus::work::LawWorkerSettings settings;
     settings.pending = 1;   // it falls behind on purpose
@@ -61,8 +58,8 @@ int main(int argc, char** argv) {
     CHECK(settings.serialize(saved));
     const auto& bytes = saved.bytes;
     CHECK(!nodus_headless_offer_worker(works, "home", bytes.data(), bytes.size()));   // no such cable yet
-    CHECK(nodus_headless_register_link_dialer(works, "home", "127.0.0.1", uint16_t(port), "jobs", ct.data(), bt.data(), 5000, 0));
-    CHECK(nodus_headless_compose_link_tables(works, "home", 0));
+    CHECK(!nodus_headless_open_link_dial(works, "home", "post", "127.0.0.1", uint16_t(port), "jobs", (work / "link.key").string().c_str()));
+    CHECK(nodus_headless_open_link_dial(works, "home", "ws", "127.0.0.1", uint16_t(port), "jobs", (work / "link.key").string().c_str()));
     CHECK(nodus_headless_offer_worker(works, "home", bytes.data(), bytes.size()));
     const int32_t modules = nodus_headless_get_module_count(works), edges = nodus_headless_get_edge_count(works);
     CHECK(nodus_headless_offer_worker(works, "home", bytes.data(), bytes.size()));
@@ -153,6 +150,38 @@ int main(int argc, char** argv) {
     std::ifstream in(file, std::ios::binary);
     std::stringstream text; text << in.rdbuf();
     CHECK(text.str().find("nodus.law.worker") != std::string::npos);
+    CHECK(text.str().find("LINK_DIAL home ws 127.0.0.1 " + std::to_string(port) + " jobs ") != std::string::npos);
+    // The asking instance restarts on the same address; the worker's instance is loaded from its file, which opens the
+    // link again, and then stays as it is through another restart.
+    for (int restart = 0; restart < 2; ++restart) {
+        if (!restart) {
+            nodus_headless_destroy(works);
+            works = nodus_headless_create();
+        }
+        nodus_headless_destroy(asks);
+        asks = nodus_headless_create();
+        CHECK(nodus_headless_open_link_host(asks, "jobs", "jobs", uint16_t(port), 0, (work / "link.key").string().c_str()) == port);
+        if (!restart) CHECK(nodus_headless_load_file(works, file.string().c_str()));
+        uint64_t one = order(400 + uint64_t(restart), 41, 2.);
+        bool came = false, gone = false;
+        const auto from = std::chrono::steady_clock::now();
+        while (!came && std::chrono::steady_clock::now() - from < std::chrono::seconds(20)) {
+            NodusHeadlessPublishResult pushed{};
+            if (!gone) gone = nodus_headless_push_token_ex(asks, "jobs.send", &one, sizeof(one), &pushed) && pushed.accepted;
+            nodus_headless_step(asks, 1. / 60.); nodus_headless_step(works, 1. / 60.);
+            uint64_t h = 0;
+            size_t got = 0;
+            while (nodus_headless_pull_token(asks, "jobs.received", &h, sizeof(h), &got) && got == sizeof(h) && h) {
+                WorkOutputs out;
+                came = decode_outputs(tensor_of(h).bytes, out) && out.id == 400 + uint64_t(restart) && !out.status;
+                nodus_tensor_destroy(h);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        std::printf("%s: work goes on after %.1f s\n", restart ? "asking side restarted" : "both restarted, the worker from its file",
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count());
+        CHECK(came);
+    }
     nodus_headless_destroy(works); nodus_headless_destroy(asks);
     std::printf("work_cable_test: %d failures\n", failures);
     return failures ? 1 : 0;

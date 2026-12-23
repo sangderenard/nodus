@@ -6,6 +6,8 @@
 
 #include "common/tensors/abstraction/tensor_abi.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <ctime>
 #include <deque>
@@ -46,8 +48,10 @@ public:
         listener_ = std::make_unique<LinkListener>(std::move(lc));
         report_.listen_port = listener_->port();
     }
-    explicit LinkEndpoint(LinkDialConfig c) : maximum_(c.maximum_bulk_bytes), target_(std::move(c.target)), wss_target_(std::move(c.wss_target)) {
-        if (c.udp) udp_ = std::make_unique<UdpDialer>(c.udp_target);
+    explicit LinkEndpoint(LinkDialConfig c) : maximum_(c.maximum_bulk_bytes), target_(std::move(c.target)), wss_target_(std::move(c.wss_target)),
+        udp_target_(std::move(c.udp_target)), key_(c.key), keyed_(c.keyed), over_udp_(c.udp) {
+        if (keyed_) { dial_keyed(); return; }
+        if (c.udp) udp_ = std::make_unique<UdpDialer>(udp_target_);
         else if (c.wss) wss_ = std::make_unique<WssDialer>(wss_target_, c.control_ticket, c.bulk_ticket);
         else dialer_ = std::make_unique<LinkDialer>(target_, c.control_ticket, c.bulk_ticket);
     }
@@ -75,6 +79,13 @@ public:
 
     // Advance whichever side this is, then the link and the bulk pumps. Caller holds mutex().
     void poll() {
+        if (keyed_ && (report_.state == EndpointState::Closed || report_.state == EndpointState::Failed)) {
+            const auto now = std::chrono::steady_clock::now();
+            if (!waiting_) { waiting_ = true; again_ = now + std::chrono::seconds(pause_); pause_ = std::min(pause_ * 2, 30); }
+            if (now < again_) return;
+            waiting_ = false;
+            dial_keyed();
+        }
         if (listener_) {
             listener_->poll(uint64_t(std::time(nullptr)));
             while (auto l = listener_->take()) {
@@ -128,8 +139,25 @@ private:
     struct Out { std::vector<uint8_t> descriptor, bytes; uint64_t stream = 0; size_t written = 0; };
     struct Partial { uint64_t handle = 0, total = 0; bool dropped = false; };
 
+    void dial_keyed() {
+        link_.reset(); wss_.reset(); udp_.reset(); drop_partials();
+        const auto id = new_link_id();
+        const uint64_t now = uint64_t(std::time(nullptr)), life = 240;
+        if (over_udp_) {
+            udp_target_.link_id = id; udp_target_.expires_at = now + life;
+            udp_target_.key = rendezvous_key(key_, id, udp_target_.role, now + life, udp_target_.prefix);
+            udp_ = std::make_unique<UdpDialer>(udp_target_);
+        } else {
+            const auto ticket = [&](Channel c) { return sign_ticket(make_ticket(c, Role::Dialer, id, wss_target_.prefix, 0, now, life), key_); };
+            wss_ = std::make_unique<WssDialer>(wss_target_, ticket(Channel::Control), ticket(Channel::Bulk));
+        }
+        report_.state = EndpointState::Waiting;
+    }
     void adopt(std::unique_ptr<Link> l) {
-        drop_partials(); out_.clear(); report_.held_out = 0;
+        drop_partials();
+        if (keyed_) { if (!out_.empty()) { out_.front().stream = 0; out_.front().written = 0; } pause_ = 1; report_.reason.clear(); }
+        else { out_.clear(); report_.held_out = 0; }
+        paused_ = false;
         asked_ = peer_knows_ = false;
         link_ = std::move(l); report_.state = EndpointState::Linked; report_.account = link_->account();
     }
@@ -194,6 +222,11 @@ private:
     uint64_t maximum_;
     DialTarget target_;
     WssTarget wss_target_;
+    UdpTarget udp_target_;
+    Key key_{};
+    bool keyed_ = false, over_udp_ = false, waiting_ = false;
+    int pause_ = 1;                                          // seconds before the next dial of a keyed link
+    std::chrono::steady_clock::time_point again_{};
     std::unique_ptr<LinkListener> listener_;
     std::unique_ptr<LinkDialer> dialer_;
     std::unique_ptr<WssDialer> wss_;

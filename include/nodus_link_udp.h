@@ -254,6 +254,15 @@ struct UdpTarget {
     int timeout_ms = 15000;         // from start to an open path (hello, intro and punch together)
 };
 
+// The rendezvous key of one hello, from the broker's key (link_broker.py rendezvous_key): for a side that holds it.
+inline Key rendezvous_key(const Key& broker, const LinkId& id, Role role, uint64_t expires_at, const std::string& prefix) {
+    std::vector<uint8_t> b(29);
+    put_le(b.data(), kRendezvousMagic, 4); std::memcpy(b.data() + 4, id.data(), 16);
+    b[20] = uint8_t(role); put_le(b.data() + 21, expires_at, 8);
+    b.insert(b.end(), prefix.begin(), prefix.end());
+    return hmac_sha256(broker, b.data(), b.size());
+}
+
 // One UDP socket, the rendezvous and both channels. Shared by the two channel streams; driven by whoever polls.
 class UdpCore {
 public:

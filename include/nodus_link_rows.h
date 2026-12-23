@@ -40,6 +40,11 @@ struct LinkDialConfig {
     bool udp = false;               // rendezvous at a broker, then direct UDP (nodus_link_udp.h); `target`, `wss_target`
     UdpTarget udp_target;           // and the tickets are unused
     TicketBytes control_ticket{}, bulk_ticket{};
+    // With the link's own 32-byte key (wss and udp), the tickets are unused: this side signs what it needs for each dial
+    // and dials again whenever the link closes, after 1 s, then twice as long each time up to 30 s. For UDP the key is the
+    // broker's. Tensors waiting to be sent wait for the next connection.
+    bool keyed = false;
+    Key key{};
     uint64_t maximum_bulk_bytes = uint64_t(256) << 20;
 };
 

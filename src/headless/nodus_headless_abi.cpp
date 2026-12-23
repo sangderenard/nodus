@@ -112,6 +112,9 @@ struct NodusHeadlessGraph {
     // Hosted links of this canvas: LINK_HOST records, written by a save (nodus_headless_open_link_host, load).
     struct LinkHostRecord { std::string id, name; uint16_t port = 0; int32_t flags = 0; std::string key_file; };
     std::vector<LinkHostRecord> link_hosts;
+    // Links this canvas keeps open by dialing, with their own key: LINK_DIAL records (nodus_headless_open_link_dial).
+    struct LinkDialRecord { std::string id, transport, host, name; uint16_t port = 0; std::string key_file; };
+    std::vector<LinkDialRecord> link_dials;
 
     // The graph's own clock (nodus_headless_clock_start): a runtime thread ticking the top canvas in real time.
     std::thread clock;
@@ -789,7 +792,54 @@ int32_t register_recorded_link_host(NodusHeadlessGraph* g, const NodusHeadlessGr
     return bound;
 }
 
+int32_t register_recorded_link_dial(NodusHeadlessGraph* g, const NodusHeadlessGraph::LinkDialRecord& r) {
+    const bool udp = r.transport == "udp-host" || r.transport == "udp-dialer";
+    if (!link_name_ok(r.id, 60) || !link_name_ok(r.name, 60) || !link_name_ok(r.host, 253) || !r.port ||
+        (!udp && r.transport != "wss" && r.transport != "ws")) return 0;
+    std::ifstream in(r.key_file, std::ios::binary);
+    std::string key((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (key.size() != 32) {
+        std::fprintf(stderr, "nodus link %s: the key file %s does not hold 32 bytes\n", r.id.c_str(), r.key_file.c_str());
+        return 0;
+    }
+    nodus::link::LinkDialConfig config;
+    config.id = r.id; config.keyed = true;
+    std::memcpy(config.key.data(), key.data(), key.size());
+    if (udp) {
+        config.udp = true;
+        config.udp_target.broker_host = r.host; config.udp_target.broker_port = r.port; config.udp_target.prefix = r.name;
+        config.udp_target.role = r.transport == "udp-host" ? nodus::link::Role::Host : nodus::link::Role::Dialer;
+    } else {
+        config.wss = true;
+        config.wss_target.host = r.host; config.wss_target.port = r.port; config.wss_target.prefix = r.name;
+        config.wss_target.secure = r.transport == "wss";
+    }
+    std::string error;
+    if (!nodus::link::register_link_dialer(tool_registry_global(), std::move(config), &error)) {
+        std::fprintf(stderr, "nodus link %s: %s\n", r.id.c_str(), error.c_str());
+        return 0;
+    }
+    g->registered_links.push_back(r.id);
+    return 1;
+}
+
 } // namespace
+
+extern "C" int32_t nodus_headless_open_link_dial(NodusHeadlessGraph* g, const char* tool_id, const char* transport,
+                                                 const char* host, uint16_t port, const char* name, const char* key_file) {
+    if (!g || !g->ctx || !tool_id || !transport || !host || !name || !key_file || !*key_file || std::strpbrk(key_file, "\r\n")) return 0;
+    for (const auto& r : g->link_dials)
+        if (r.id == tool_id) { std::fprintf(stderr, "nodus_headless_open_link_dial: %s is already open\n", tool_id); return 0; }
+    NodusHeadlessGraph::LinkDialRecord record{tool_id, transport, host, name, port, key_file};
+    if (!register_recorded_link_dial(g, record)) return 0;
+    if (!nodus_headless_compose_link_tables(g, tool_id, 0)) {
+        nodus::link::unregister_link(tool_registry_global(), tool_id);
+        g->registered_links.erase(std::remove(g->registered_links.begin(), g->registered_links.end(), record.id), g->registered_links.end());
+        return 0;
+    }
+    g->link_dials.push_back(std::move(record));
+    return 1;
+}
 
 extern "C" int32_t nodus_headless_set_link_route_map(const char* path) {
     std::lock_guard<std::mutex> lk(link_route_map_mutex());
@@ -1075,6 +1125,7 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
     // LINK_HOST records first: the link's endpoint and rows are registered before the canvas body loads, so the rows
     // its tables name resolve as they load (run_canvas registered --link-host before its load for the same reason).
     std::vector<NodusHeadlessGraph::LinkHostRecord> trailer_links;
+    std::vector<NodusHeadlessGraph::LinkDialRecord> trailer_dials;
     {
         std::ifstream ifs(path, std::ios::binary);
         std::string line;
@@ -1089,6 +1140,20 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
                     std::fprintf(stderr, "nodus_headless_load_file: cannot acquire %s\n", line.c_str());
                     return 0;
                 }
+                continue;
+            }
+            if (line.rfind("LINK_DIAL ", 0) == 0) {
+                std::istringstream ss(line.substr(10));
+                NodusHeadlessGraph::LinkDialRecord r;
+                unsigned long port = 0;
+                if (!(ss >> r.id >> r.transport >> r.host >> port >> r.name) || !port || port > 65535) {
+                    std::fprintf(stderr, "nodus_headless_load_file: malformed record: %s\n", line.c_str());
+                    return 0;
+                }
+                std::getline(ss, r.key_file);
+                if (!r.key_file.empty() && r.key_file[0] == ' ') r.key_file.erase(0, 1);
+                r.port = static_cast<uint16_t>(port);
+                trailer_dials.push_back(std::move(r));
                 continue;
             }
             if (line.rfind("LINK_HOST ", 0) != 0) continue;
@@ -1113,12 +1178,21 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
             return 0;
         }
     }
+    std::erase_if(trailer_dials, [&](const auto& r) {   // this graph keeps it open already
+        return std::any_of(g->link_dials.begin(), g->link_dials.end(), [&](const auto& h) { return h.id == r.id; });
+    });
+    for (const auto& r : trailer_dials)
+        if (!register_recorded_link_dial(g, r)) {
+            std::fprintf(stderr, "nodus_headless_load_file: cannot open LINK_DIAL %s\n", r.id.c_str());
+            return 0;
+        }
     int32_t rc;
     {
         ScopedModuleRoot root(g->ctx, std::string(path) + ".modules", false);
         rc = append ? gp_canvas_union_from_file(g->ctx, path) : gp_canvas_load_from_file(g->ctx, path);
     }
     if (!rc) return 0;
+    for (auto& r : trailer_dials) g->link_dials.push_back(std::move(r));
     if (append) {
         for (auto& r : trailer_links) {
             bool held = false;
@@ -1727,6 +1801,8 @@ extern "C" int32_t nodus_headless_save_file(NodusHeadlessGraph* g, const char* p
         trailer << " " << *p.name << "\n";
     }
     g->contract_ports.write_trailer(trailer);
+    for (const auto& r : g->link_dials)
+        trailer << "LINK_DIAL " << r.id << " " << r.transport << " " << r.host << " " << r.port << " " << r.name << " " << r.key_file << "\n";
     for (const auto& r : g->link_hosts)   // the key stays in its file; the record names the file
         trailer << "LINK_HOST " << r.id << " " << r.name << " " << r.port << " " << r.flags << " " << r.key_file << "\n";
     // The contract pairs this canvas's rows are: a row "<prefix>.market" or "<prefix>.worker" is the process-owned

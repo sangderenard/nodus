@@ -209,6 +209,13 @@ NODUS_HEADLESS_API int32_t nodus_headless_set_link_route_map(const char* path);
 // its tables (nodus_headless_compose_link_tables) and records it for the next save. Returns the bound port, 0 on refusal.
 NODUS_HEADLESS_API int32_t nodus_headless_open_link_host(NodusHeadlessGraph* g, const char* tool_id, const char* name,
     uint16_t port, int32_t flags, const char* key_file);
+// Keeps a link open from this side with the link's own key (32 bytes in key_file), and dials again whenever it closes.
+// transport "wss" or "ws": a web socket at host:port (host's side: nodus_headless_open_link_host, directly or behind a
+// front); "udp-host" or "udp-dialer": the two sides meet at the UDP broker at host:port, whose key this is, and then talk
+// directly. Neither side of a UDP link has to accept incoming connections. Its tables are composed, and the canvas file
+// records it, "LINK_DIAL <id> <transport> <host> <port> <name> <key file>", so a load opens it again. 1, or 0 refused.
+NODUS_HEADLESS_API int32_t nodus_headless_open_link_dial(NodusHeadlessGraph* g, const char* tool_id, const char* transport,
+    const char* host, uint16_t port, const char* name, const char* key_file);
 // The tables a registered link's rows live in, one duty each, every one in stack loopback; made once, found again by
 // label and given their rows again (so a link registered after its saved tables loaded binds them):
 //   "link <id> bulk send"        Input (declared input port <id>.send) | <id>.bulk.send | nodus.link.returns
