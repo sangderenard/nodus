@@ -3123,25 +3123,8 @@ public:
             context_=assigned_->context;
             assigned_identity_=*expected;
         } else {
-        // A hidden window's device context, a bootstrap context for the extension, then the 4.3 core context.
-        static const wchar_t* window_class = L"nodus_phong_raster";
-        WNDCLASSW cls{};
-        cls.lpfnWndProc = DefWindowProcW;
-        cls.hInstance = GetModuleHandleW(nullptr);
-        cls.lpszClassName = window_class;
-        RegisterClassW(&cls);
-        window_ = CreateWindowExW(0,window_class,L"",WS_POPUP,0,0,1,1,nullptr,nullptr,cls.hInstance,nullptr);
-        if (!window_) { error = "Cannot make the Phong raster's window"; return false; }
-        dc_ = GetDC(window_);
-        PIXELFORMATDESCRIPTOR pixel{};
-        pixel.nSize = sizeof(pixel);
-        pixel.nVersion = 1;
-        pixel.dwFlags = PFD_DRAW_TO_WINDOW|PFD_SUPPORT_OPENGL|PFD_DOUBLEBUFFER;
-        pixel.iPixelType = PFD_TYPE_RGBA;
-        pixel.cColorBits = 32;
-        pixel.cDepthBits = 24;
-        const int format = ChoosePixelFormat(dc_,&pixel);
-        if (!format || !SetPixelFormat(dc_,format,&pixel)) { error = "No pixel format for the Phong raster"; close(); return false; }
+        // A bootstrap context for the extension, then the 4.3 core context.
+        if (!make_window(error)) { close(); return false; }
         const HGLRC bootstrap = wglCreateContext(dc_);
         if (!bootstrap || !wglMakeCurrent(dc_,bootstrap)) { error = "No bootstrap OpenGL context"; if (bootstrap) wglDeleteContext(bootstrap); close(); return false; }
         using CreateAttribs = HGLRC (WINAPI*)(HDC,HGLRC,const int*);
@@ -3221,12 +3204,43 @@ public:
         borrowed_context_={};
     }
 
-    bool current() const {
+    bool make_window(std::string& error) {
+        // A hidden window and its device context.
+        static const wchar_t* window_class = L"nodus_phong_raster";
+        WNDCLASSW cls{};
+        cls.lpfnWndProc = DefWindowProcW;
+        cls.hInstance = GetModuleHandleW(nullptr);
+        cls.lpszClassName = window_class;
+        RegisterClassW(&cls);
+        window_ = CreateWindowExW(0,window_class,L"",WS_POPUP,0,0,1,1,nullptr,nullptr,cls.hInstance,nullptr);
+        if (!window_) { error = "Cannot make the Phong raster's window"; return false; }
+        dc_ = GetDC(window_);
+        PIXELFORMATDESCRIPTOR pixel{};
+        pixel.nSize = sizeof(pixel);
+        pixel.nVersion = 1;
+        pixel.dwFlags = PFD_DRAW_TO_WINDOW|PFD_SUPPORT_OPENGL|PFD_DOUBLEBUFFER;
+        pixel.iPixelType = PFD_TYPE_RGBA;
+        pixel.cColorBits = 32;
+        pixel.cDepthBits = 24;
+        const int format = ChoosePixelFormat(dc_,&pixel);
+        if (!format || !SetPixelFormat(dc_,format,&pixel)) { error = "No pixel format for the Phong raster"; return false; }
+        return true;
+    }
+    bool current() {
         if(borrowed_context_.context_id)return borrowed_context_.current_context(borrowed_context_.user)==borrowed_context_.context_id;
-        return context_ && wglMakeCurrent(dc_,context_);
+        if (!context_) return false;
+        // A window goes with the thread that made it. The context does not: it needs only another window of its format.
+        std::string error;
+        if (!assigned_ && !IsWindow(window_) && !make_window(error)) return false;
+        return wglMakeCurrent(dc_,context_);
     }
     gp_gl_compute_context assigned_context() const {return assigned_?assigned_->callbacks():borrowed_context_;}
-    void release_assigned_current() const {if(assigned_)assigned_->release_current();}
+    // The table's next run may be on another thread (its run mode can change at any tick), and a context current on one
+    // thread cannot be made current on another: every run lets go of it.
+    void release_current() const {
+        if(assigned_)assigned_->release_current();
+        else if(!borrowed_context_.context_id && context_ && wglGetCurrentContext()==context_)wglMakeCurrent(nullptr,nullptr);
+    }
 
     // Adopt the native library's current manager context for archive drawing.
     // It remains owned, registered and closed by the bound native job.
@@ -3898,7 +3912,7 @@ public:
     void execute_stack(ToolStackContext& context) override {
         context.succeeded = false;
         if (!context.stack.raw) return;
-        struct ContextRelease { Raster& raster;~ContextRelease(){raster.release_assigned_current();} } release{raster_};
+        struct ContextRelease { Raster& raster;~ContextRelease(){raster.release_current();} } release{raster_};
         if (diagnostics().profile) row_start_=std::chrono::steady_clock::now();
         nodus::tensors::AbstractTensorHandle assigned_work{};
         const bool assigned=raw_stack_peek_abstract_tensor(*context.stack.raw,assigned_work)!=0;
