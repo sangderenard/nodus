@@ -4359,8 +4359,42 @@ struct PolicySuspension {
     }
 };
 
+// Whether a table's rows can be compiled into one row with others, as far as the table itself goes (plan_fuse looks at
+// everything, its cables too). A library is asked once; at most `asks` new ones in a reading, so a reading stays short.
+struct Joinable {
+    int asks = 4;
+    static std::map<std::string, bool>& known() { static std::map<std::string, bool> k; return k; }
+    bool row(const std::string& id) {
+        static std::mutex mutex;
+        std::lock_guard lock(mutex);
+        const auto laid = tool_registry_global().resolve(id);
+        if (const auto at = known().find(laid); at != known().end()) return at->second;
+        if (asks-- <= 0) return false;
+        const auto* entry = tool_registry_global().find(laid);
+        return known()[laid] = entry && !entry->library_path.empty() && !entry->source_path.empty() && row_cannot(entry->library_path).empty();
+    }
+};
+
 struct TimingObservation {
     nodus::canvas_hook::TimingSnapshot snapshot;
+    Joinable joinable;
+    bool may_join(NodusHeadlessGraph* g, int32_t m, bool runs) {
+        int32_t loops = 0, needed = 0;
+        nodus_headless_get_module_stack_loopback(g, m, &loops);
+        if (!runs || loops || (nodus_headless_get_module_class(g, m, nullptr, 0, &needed) && needed > 1)) return false;
+        const int32_t rows = nodus_headless_get_module_row_count(g, m);
+        int32_t tools = 0;
+        char id[512];
+        for (int32_t r = 0; r < rows; ++r) {
+            GP_CanvasModuleRowInfo info{};
+            id[0] = 0;
+            if (gp_canvas_get_declared_module_row(g->ctx, m, r, &info, id, sizeof(id)) < 0) return false;
+            if (info.kind == 0 || info.kind == 2) { if (info.attachment_count > 1) return false; continue; }
+            if (info.kind != 1 || !id[0] || std::strncmp(id, "nodus.fused.", 12) == 0 || std::strncmp(id, "nodus.work.shift", 16) == 0 || !joinable.row(id)) return false;
+            ++tools;
+        }
+        return tools > 0;
+    }
     PolicySuspension held;      // while the meter is on, a canvas under a Free table is read too: its stepping waits
     std::map<NodusHeadlessGraph*, int32_t> ordinals;   // temporary host-only map used to number wire endpoints
     bool enable = false;
@@ -4423,6 +4457,7 @@ struct TimingObservation {
             else if (GP_CanvasModuleDesc d{}; nodus_headless_get_module_desc(g, m, &d)) table.name.assign(d.label, strnlen(d.label, sizeof(d.label)));
             const int32_t rows = nodus_headless_get_module_row_count(g, m);
             if (rows < 0) partial();
+            if (meter && may_join(g, m, !paused)) t.flags |= timing_table_joinable;
             for (int32_t r = 0; r < rows; ++r) {
                 GP_CanvasModuleRowInfo info{};
                 const int needed = gp_canvas_get_declared_module_row(g->ctx, m, r, &info, nullptr, 0);

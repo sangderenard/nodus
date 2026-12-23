@@ -5,7 +5,9 @@
 #pragma once
 #include "nodus_headless_abi.h"
 #include "canvas_timing_snapshot.h"
+#include "graph_cluster.h"
 #include "graph_peer.h"
+#include "nodus_graph_buds_page.h"
 #include "nodus_graph_edges_page.h"
 #include <algorithm>
 #include <cstdio>
@@ -268,7 +270,17 @@ struct GraphDump {
         char looking[160]{};
         std::snprintf(looking, sizeof looking, "\"looking\":{\"s\":%.9f,\"observe\":%.9f,\"tensor_ns\":%.1f,\"clock_ns\":%.1f}",
                       all * 1e-9, double(snapshot.observe_ns) * 1e-9, snapshot.tensor_ns, snapshot.clock_ns);
-        out = {std::move(list), std::move(wires), looking};
+        // Units and groups that would do well as one (graph_cluster.h): [canvas, [tables, as taken in], packets a tick inside,
+        // across, cables across, the table that stands for them or -1, the link they went over].
+        std::string groups;
+        for (const auto& g : nodus::graph_cluster::found_in(snapshot)) {
+            std::string members;
+            for (const int32_t t : g.tables) add(members, std::to_string(t));
+            char numbers[96]{};
+            std::snprintf(numbers, sizeof numbers, "%.3f,%.3f,%d,%d", g.inside, g.across, g.cables, g.unit);
+            add(groups, "[" + std::to_string(g.canvas) + ",[" + members + "]," + numbers + "," + json_text(g.to) + "]");
+        }
+        out = {std::move(list), std::move(wires), looking + std::string(",\"groups\":[") + groups + "]"};
         return true;
     }
 
@@ -318,7 +330,7 @@ struct GraphDump {
         temporary += ".tmp";
         std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
         if (!out) return false;
-        out << page_head << pages_begin << kept << pages_end << graph_edges_page << page_tail;
+        out << page_head << pages_begin << kept << pages_end << graph_edges_page << graph_buds_page << page_tail;
         out.close();
         if (!out) return false;
 #if defined(_WIN32)

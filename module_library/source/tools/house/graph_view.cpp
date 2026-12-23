@@ -251,6 +251,24 @@ private:
     std::optional<Reading> shaped_;                  // the graph the shape was made of
     std::vector<Reading> readings_;                  // the live one first, then those held
     std::unique_ptr<Shape> shape_;
+    std::vector<Bud> buds_;                          // made again when the groups change; one that was there goes on
+    std::string bud_key_;
+    std::map<std::string, std::pair<Clock::time_point, Clock::time_point>> bud_seen_;   // first seen; first seen as a unit
+    // How far a bud has come: six seconds to grow out, then, once it is a unit, two and a half to become small.
+    std::array<float, 2> bud_stage(const Bud& b) const {
+        const auto at = bud_seen_.find(b.key);
+        if (at == bud_seen_.end()) return {1.f, b.unit ? 1.f : 0.f};
+        const auto now = Clock::now();
+        const float grown = std::min(1.f, std::chrono::duration<float>(now - at->second.first).count() / 6);
+        if (!b.unit) return {grown, 0.f};
+        const float u = std::clamp(std::chrono::duration<float>(now - std::max(at->second.second, at->second.first + std::chrono::seconds(6))).count() / 2.5f, 0.f, 1.f);
+        return {grown, u * u * (3 - 2 * u)};
+    }
+    bool bud_lit(const Bud& b, const Reading& g) const {
+        const auto& u = g.groups[std::size_t(b.group)];
+        if (table_ >= 0) return u.unit == table_ || std::find(u.tables.begin(), u.tables.end(), table_) != u.tables.end();
+        return path_ < 0 && find_.empty();
+    }
     std::unique_ptr<Scene> scene_;
     std::string find_, note_, trial_text_;
     NodusShellInputV2 before_{};
@@ -639,8 +657,8 @@ private:
         turn_ = {a, b * c, b * d, -b, a * c, a * d, 0, -d, c};
         cx_ = list_x_ / 2 + px_;
         cy_ = float(h) / 2 + 40 + py_;
-        radius_ = (std::min(list_x_, float(h) - 84) / 2 - 34) * zoom_ * .92f;
         const auto* g = main();
+        radius_ = (std::min(list_x_, float(h) - 84) / 2 - 34) * zoom_ * (g && !g->groups.empty() ? .76f : .92f);   // room for what grows off the surface
         if (!g) {
             s.text(20, 20, "Asking the house for its readings...   F9 goes back", soft);
             s.text(20, 44, note_, amber);
@@ -649,11 +667,31 @@ private:
         if (!shape_ || !shaped_->same_graph(*g)) {
             shape_ = std::make_unique<Shape>(*g);
             shaped_ = *g;
-            s.shape(*shape_);
+            bud_key_ = "\x01";
             table_ = path_ = -1; hold_ = false; stale_ = true;
             flow_.clear(); dots_.clear();
             draft_.clear();
         }
+        std::string buds_now;
+        for (const auto& u : g->groups) buds_now += u.key() + (u.unit >= 0 ? "!" : "") + "\n";
+        if (buds_now != bud_key_) {
+            bud_key_ = buds_now;
+            buds_ = buds_of(*g, *shape_);
+            const auto on = g->gold();
+            std::vector<char> gold;
+            for (const auto& p : g->paths) gold.push_back(on[std::size_t(p.a)] || on[std::size_t(p.b)]);
+            s.shape(*shape_, gold);
+            s.buds(buds_);
+            const auto now = Clock::now();
+            decltype(bud_seen_) next;
+            for (const auto& b : buds_) {
+                const auto was = bud_seen_.find(b.key);
+                next[b.key] = {was != bud_seen_.end() ? was->second.first : now, !b.unit ? Clock::time_point{} : was != bud_seen_.end() && was->second.second != Clock::time_point{} ? was->second.second : now};
+            }
+            bud_seen_ = std::move(next);
+        }
+        s.stages.clear();
+        for (const auto& b : buds_) { const auto at = bud_stage(b); s.stages.push_back({at[0], at[1], bud_lit(b, *g) ? 1.f : .1f}); }
         const auto* old = peer();
         if (!hold_) { const auto at = my_ > 84 && before_.devices.mouse_captured != 0. ? pick() : std::pair{-1, -1}; look(at.first, at.second, false); }
         if (stale_) { dress(*g, old); stale_ = false; }
@@ -688,6 +726,15 @@ private:
             const auto& v = dots_[std::size_t(t)];
             s.disc(q[0], q[1], std::min(2.4f, .7f + room * .03f) + 5 * (v[1] + (v[3] - v[1]) * share),
                    cost_ink(v[0] + (v[2] - v[0]) * share, focused && !near_to.count(t) ? .14f : std::clamp(.62f + .5f * q[2], .22f, 1.f)));
+        }
+        // Mirrored tables, and each bud's own words.
+        for (std::size_t i = 0; i < buds_.size(); ++i) {
+            const auto& b = buds_[i];
+            const float grown = s.stages[i][0], shrunk = s.stages[i][1];
+            if (s.stages[i][2] < 1) continue;
+            const Color ink = b.unit ? Color{gold_ink[0], gold_ink[1], gold_ink[2], 1} : Color{mint_ink[0], mint_ink[1], mint_ink[2], 1};
+            for (const auto& [p, born] : b.dots) if (born <= grown) { const V q = seen(p + (b.seat + (p - b.mid) * .26f - p) * shrunk); s.disc(q[0], q[1], 2.4f - 1.2f * shrunk, ink); }
+            if (grown >= .62f && (b.unit || focused || buds_.size() <= 4)) { const V q = seen(b.unit ? b.seat : b.mid); label(b.name, q[0] - s.width(b.name) / 2, q[1] - 14, white); }
         }
         if (!focused) {
             std::vector<const Node*> heads;

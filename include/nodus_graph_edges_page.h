@@ -104,7 +104,7 @@ function place(root){ let deep=1, base=0; const size=x=>x.size||(x.size=x.table?
     const away=Math.max(R[0]+gap+wide,own.length>2?(wide+gap/2)/Math.sin(turn/2):0), at=own.map((x,i)=>i?[away*Math.cos(turn*(i-1)),away*Math.sin(turn*(i-1))]:[0,0]);
     const lo=d=>Math.min(...at.map((c,i)=>c[d]-R[i])), hi=d=>Math.max(...at.map((c,i)=>c[d]+R[i])), fit=2/Math.max(hi(0)-lo(0),hi(1)-lo(1)), mid=[(hi(0)+lo(0))/2,(hi(1)+lo(1))/2];
     const spot=i=>[(at[i][0]-mid[0])*fit,(at[i][1]-mid[1])*fit,0];
-    own.forEach((x,i)=>{ base=x.depth; all(x); const c=spot(i), r=R[i]*fit; (function pull(y){ y.p=y.p.map((v,d)=>v*r+c[d]); if(y.kids) y.kids.forEach(pull); })(x); });
+    own.forEach((x,i)=>{ base=x.depth; all(x); const c=spot(i), r=R[i]*fit; x.ball={c,r}; (function pull(y){ y.p=y.p.map((v,d)=>v*r+c[d]); if(y.kids) y.kids.forEach(pull); })(x); });
     (function join(x){ if(!x.apart) return; x.p=spot(0); x.kids.forEach(join); })(root); }
   return {root,leaf,n:leaf.size}; }
 const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]], len=a=>Math.hypot(a[0],a[1],a[2])||1;
@@ -146,19 +146,19 @@ function edgeScene(gl){ const build=(type,text)=>{ const s=gl.createShader(type)
   const prog=gl.createProgram(); gl.attachShader(prog,build(gl.VERTEX_SHADER,EDGE_VS)); gl.attachShader(prog,build(gl.FRAGMENT_SHADER,EDGE_FS));
   gl.linkProgram(prog); if(!gl.getProgramParameter(prog,gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog)); gl.useProgram(prog);
   const uni={}; ['turn','view','size','tween'].forEach(k=>uni[k]=gl.getUniformLocation(prog,k));
-  const buffer=(floats,parts)=>{ const b=gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,b); parts.forEach(([k,n,o])=>{ const at=gl.getAttribLocation(prog,k); gl.enableVertexAttribArray(at); gl.vertexAttribPointer(at,n,gl.FLOAT,false,floats*4,o*4); });
-    return (v,use)=>{ gl.bindBuffer(gl.ARRAY_BUFFER,b); gl.bufferData(gl.ARRAY_BUFFER,v,use); }; };
-  const shape=buffer(8,[['p',3,0],['t',3,3],['way',2,6]]), carried=buffer(FLOW,[['look0',4,0],['look1',4,4],['beat',3,8],['flag',4,11]]), lit=buffer(1,[['lit',1,0]]);
-  const index=gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,index); let count=0;
+  const buffer=(floats,parts)=>{ const b=gl.createBuffer(), at=parts.map(([k,n,o])=>[gl.getAttribLocation(prog,k),n,o]);
+    return {use(){ gl.bindBuffer(gl.ARRAY_BUFFER,b); at.forEach(([k,n,o])=>{ gl.enableVertexAttribArray(k); gl.vertexAttribPointer(k,n,gl.FLOAT,false,floats*4,o*4); }); }, set(v,use){ gl.bindBuffer(gl.ARRAY_BUFFER,b); gl.bufferData(gl.ARRAY_BUFFER,v,use); }}; };
+  const shape=buffer(9,[['p',3,0],['t',3,3],['way',3,6]]), carried=buffer(FLOW,[['look0',4,0],['look1',4,4],['beat',3,8],['flag',4,11]]), lit=buffer(1,[['lit',1,0]]);
+  const index=gl.createBuffer(), buds=budScene(gl,build); let count=0;
   gl.enable(gl.BLEND); gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
-  return { shape(v,i){ shape(v,gl.STATIC_DRAW); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,i,gl.STATIC_DRAW); count=i.length; },
-    carried(v){ carried(v,gl.DYNAMIC_DRAW); }, lit(v){ lit(v,gl.DYNAMIC_DRAW); },
-    draw(w,h,dpr,cam,tween){ gl.viewport(0,0,w*dpr,h*dpr); gl.clearColor(0,0,0,0); gl.clear(gl.COLOR_BUFFER_BIT); gl.uniformMatrix3fv(uni.turn,false,cam.turn);
+  return { buds, shape(v,i){ shape.set(v,gl.STATIC_DRAW); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,index); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,i,gl.STATIC_DRAW); count=i.length; },
+    carried(v){ carried.set(v,gl.DYNAMIC_DRAW); }, lit(v){ lit.set(v,gl.DYNAMIC_DRAW); },
+    draw(w,h,dpr,cam,tween){ gl.viewport(0,0,w*dpr,h*dpr); gl.clearColor(0,0,0,0); gl.clear(gl.COLOR_BUFFER_BIT); gl.useProgram(prog); shape.use(); carried.use(); lit.use(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,index); gl.uniformMatrix3fv(uni.turn,false,cam.turn);
       gl.uniform4f(uni.view,cam.x,cam.y,cam.r,cam.k); gl.uniform2f(uni.size,w,h); gl.uniform3fv(uni.tween,tween); gl.drawElements(gl.TRIANGLES,count,gl.UNSIGNED_INT,0); } }; }
 )JS"
 R"JS(let edgeFrame=0;
 // What stays while the readings change under it: the elements, the curves, and what the viewer chose.
-const kept={view:{k:1,x:0,y:0,yaw:0,pitch:.62},ui:null,shape:null,focus:null,held:false,drag:null,over:false,mayEdit:false,canEdit:false,trial:null,inside:false,side:'both',flow:new Map(),dots:new Map(),changed:performance.now()};
+const kept={view:{k:1,x:0,y:0,yaw:0,pitch:.62},ui:null,shape:null,focus:null,held:false,drag:null,over:false,mayEdit:false,canEdit:false,trial:null,inside:false,side:'both',flow:new Map(),dots:new Map(),buds:new Map(),changed:performance.now()};
 function stopEdges(){ cancelAnimationFrame(edgeFrame); edgeFrame=0; }
 function edgeElements(){ const make=(tag,css,into)=>{ const e=document.createElement(tag); e.style.cssText=css; if(into) into.appendChild(e); return e; };
   const u={holder:make('div','position:relative;display:flex;width:100%')}; u.stage=make('div','position:relative;background:#0b0b10;cursor:grab;touch-action:none',u.holder);
@@ -170,14 +170,16 @@ function edgeElements(){ const make=(tag,css,into)=>{ const e=document.createEle
   ['pointerdown','pointerup','pointermove','wheel'].forEach(k=>u.edit.addEventListener(k,v=>v.stopPropagation()));
   const gl=u.paths.getContext('webgl',{alpha:true,premultipliedAlpha:true,antialias:true}); u.scene=gl&&edgeScene(gl); u.gl=gl; return u; }
 // The curves of this graph: made once, and again only when its tables or cables change.
-function shapeOf(p,paths,scene){ const key=p.all.length+'\n'+paths.map(e=>e.key).join('\n'); if(kept.shape&&kept.shape.key===key) return kept.shape;
-  const lay=place(bitree(p)), N=STEPS+1, v=new Float32Array(paths.length*N*16), index=new Uint32Array(paths.length*STEPS*6), lanes={}, curves=[]; let o=0,q=0;
+function shapeOf(p,paths,scene){ const gold=goldOf(p), key=p.all.length+'\n'+paths.map(e=>e.key).join('\n')+'\n'+[...gold].map(t=>t.key).join('\n'); if(kept.shape&&kept.shape.key===key) return kept.shape;
+  const lay=place(bitree(p)), N=STEPS+1, v=new Float32Array(paths.length*N*18), index=new Uint32Array(paths.length*STEPS*6), lanes={}, curves=[]; let o=0,q=0;
   paths.forEach((e,i)=>{ const pair=[e.a.key,e.b.key].sort().join('|'), j=lanes[pair]=(lanes[pair]||0)+1;
-    const pts=curve(lay.leaf.get(e.a.key),lay.leaf.get(e.b.key),((j-1)%2?-1:1)*Math.min(6,Math.ceil((j-1)/2))); curves.push(pts); let along=0;
+    const g=gold.has(e.a)||gold.has(e.b)?1:0, pts=curve(lay.leaf.get(e.a.key),lay.leaf.get(e.b.key),((j-1)%2?-1:1)*Math.min(6,Math.ceil((j-1)/2))); curves.push(pts); let along=0;
     pts.forEach((c,s)=>{ const d=pts[Math.min(STEPS,s+1)].map((x,k)=>x-pts[Math.max(0,s-1)][k]), l=len(d); if(s) along+=len(c.map((x,k)=>x-pts[s-1][k]));
-      for(const side of [-1,1]){ v.set([c[0],c[1],c[2],d[0]/l,d[1]/l,d[2]/l,side,along],o); o+=8; }
+      for(const side of [-1,1]){ v.set([c[0],c[1],c[2],d[0]/l,d[1]/l,d[2]/l,side,along,g],o); o+=9; }
       if(s<STEPS){ const b=(i*N+s)*2; index.set([b,b+1,b+2,b+2,b+1,b+3],q); q+=6; } }); });
-  scene.shape(v,index); return kept.shape={key,lay,curves}; }
+  scene.shape(v,index); return kept.shape={key,lay,curves,budKey:null,buds:[]}; }
+// The buds, made again when the groups change; one that was there goes on from where it was.
+function budding(p,scene,now){ const s=kept.shape, key=groupsOf(p).map(g=>g.key+(g.unit?'!':'')).join('\n'); if(s.budKey!==key){ s.budKey=key; s.buds=budsOf(p,s.lay); budsSeen(s.buds,now); scene.buds.shape(s.buds); } return s.buds; }
 // `peer`: the run this one is compared with, or null.
 function renderEdges(p,peer,W,H){ stopEdges(); const info=document.getElementById('info'), paths=pathsOf(p);
   const say=text=>{ const d=document.createElement('div'); d.textContent=text; d.style.padding='12px'; return d; };
@@ -187,7 +189,7 @@ function renderEdges(p,peer,W,H){ stopEdges(); const info=document.getElementByI
   const side=W<560?0:Math.min(400,Math.floor(W*.32)), w=W-side, dpr=window.devicePixelRatio||1, {stage,scene,find,sort,rows,list}=ui;
   [stage,list].forEach((e,i)=>{ e.style.width=(i?side:w)+'px'; e.style.height=H+'px'; }); list.style.display=side?'':'none';
   [ui.back,ui.paths,ui.names].forEach(c=>{ const cw=Math.round(w*dpr),ch=Math.round(H*dpr); if(c.width!==cw||c.height!==ch){ c.width=cw; c.height=ch; } });
-  const {lay,curves}=shapeOf(p,paths,scene), root=lay.root, view=kept.view, calm=matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const {lay,curves}=shapeOf(p,paths,scene), buds=budding(p,scene,performance.now()), root=lay.root, view=kept.view, calm=matchMedia('(prefers-reduced-motion: reduce)').matches;
   const top=Math.max(1,...paths.map(e=>e.pps)), topB=Math.max(1,...paths.map(e=>e.bps)), log=(v,m)=>Math.log10(1+v)/Math.log10(1+m);
   const was=e=>peer?peer.pathBy[e.key]:null;
   // Compared by bytes a second; tensor sizes and plain tokens are both counted, so a smaller payload shows as well as a rarer one.
@@ -202,7 +204,7 @@ function renderEdges(p,peer,W,H){ stopEdges(); const info=document.getElementByI
   // The same projection as the shader's: the band's axis toward the viewer, turned about it, then tilted.
   let cam=null, flat=null, stale=true;
   function look3(){ const a=Math.cos(view.yaw),b=Math.sin(view.yaw),c=Math.cos(view.pitch),d=Math.sin(view.pitch);
-    cam={turn:[a,b*c,b*d,-b,a*c,a*d,0,-d,c],x:w/2+view.x,y:H/2+view.y,r:(Math.min(w,H)/2-34)*view.k*.92,k:view.k}; flat=null; stale=true; }
+    cam={turn:[a,b*c,b*d,-b,a*c,a*d,0,-d,c],x:w/2+view.x,y:H/2+view.y,r:(Math.min(w,H)/2-34)*view.k*(buds.length?.76:.92),k:view.k}; flat=null; stale=true; }
   const seen=q=>{ const m=cam.turn,x=m[0]*q[0]+m[3]*q[1]+m[6]*q[2],y=m[1]*q[0]+m[4]*q[1]+m[7]*q[2],z=m[2]*q[0]+m[5]*q[1]+m[8]*q[2],f=cam.r*EYE/(EYE-z); return [cam.x+x*f,cam.y+y*f,z]; };
   let focus=null; const inFocus=e=>!focus||(focus.path?focus.path===e:focus.table?e.a===focus.table||e.b===focus.table:focus.set.has(e));
   function light(){ paths.forEach((e,i)=>lit.fill(inFocus(e)?1:.06,i*per,(i+1)*per)); scene.lit(lit); stale=true; }
@@ -222,6 +224,9 @@ R"JS(  function overlay(){ stale=false; [o2,n2].forEach(g=>{ g.setTransform(dpr,
     n2.textBaseline='middle'; p.all.forEach(t=>{ const x=lay.leaf.get(t.key), q=x&&seen(x.p); if(q&&q[0]>-40&&q[1]>-40&&q[0]<w+40&&q[1]<H+40) dots.push([t,q]); });
     dots.sort((a,b)=>a[1][2]-b[1][2]).forEach(([t,q])=>{ const v=dotsTo.get(t.key), r=Math.min(2.4,.7+room*.03)+5*(v[1]+(v[3]-v[1])*share);
       n2.fillStyle='rgba('+mix(v[0]+(v[2]-v[0])*share,COST).map(Math.round).join(',')+','+(focus&&!near.has(t)?.14:Math.max(.22,Math.min(1,.62+.5*q[2]))).toFixed(2)+')'; n2.beginPath(); n2.arc(q[0],q[1],r,0,7); n2.fill(); });
+    // Mirrored tables, and each bud's own words.
+    buds.forEach(b=>{ const [g,s]=budStage(b,overlay.now||performance.now(),calm), at=q=>q.map((v,i)=>v+(b.seat[i]+(v-b.mid[i])*.26-v)*s), hot=!focus||focus.table&&(b.g.unit===focus.table||b.g.tables.includes(focus.table)); if(!hot) return;
+      n2.fillStyle=css(b.g.unit?GOLD:MINT); b.dots.forEach(d=>{ if(d.born>g) return; const q=seen(at(d.p)); n2.beginPath(); n2.arc(q[0],q[1],2.4-1.2*s,0,7); n2.fill(); }); if(g>=.62&&(b.g.unit||focus||buds.length<=4)){ const q=seen(b.g.unit?b.seat:b.dots.length?b.mid:b.seat); label(b.name,q[0],q[1]-14,true,false); } });
     // The canvases' own names where their branches begin, the larger first; then the tables' where there is room.
     if(!focus){ const heads=[]; (function find(x){ if(x.kids){ if(x.holder) heads.push(x); x.kids.forEach(find); } })(root);
       heads.sort((a,b)=>!!b.slice-!!a.slice||b.size-a.size).forEach(x=>{ const q=seen(x.p); if(x.slice||Math.sqrt(x.size)*room>=70) label(x.holder.name.split('/').pop().slice(0,28),q[0],q[1],true,x.slice); }); }
@@ -330,11 +335,12 @@ R"JS(  // What is held can be changed: a table's running, or a path's contract w
   find.oninput=()=>{ fill(); search(); }; sort.onchange=fill; fill();
   const f=kept.focus, e=f&&f.path&&p.pathBy[f.path], t=f&&f.table&&p.byKey[f.table]; look3(); focus=e?{path:e}:t?{table:t}:null; light(); tell(); editor(); if(!focus&&find.value) search();
   let last=0; (function frame(now){ if(ui.gl.isContextLost()) return; if(!calm&&!kept.over&&!kept.held&&last){ view.yaw+=Math.min(.1,(now-last)/1000)*.05; look3(); } last=now;
-    const tween=tweenNow(now); if(tween[0]!==share){ share=tween[0]; stale=true; } if(stale) overlay(); scene.draw(w,H,dpr,cam,tween); edgeFrame=requestAnimationFrame(frame); })(performance.now());
+    const tween=tweenNow(now); if(tween[0]!==share){ share=tween[0]; stale=true; } if(!calm&&buds.some(b=>{ const s=budStage(b,now,calm); return s[0]<1||b.g.unit&&s[1]<1; })) stale=true; overlay.now=now; if(stale) overlay(); scene.draw(w,H,dpr,cam,tween);
+    scene.buds.draw(w,H,cam,b=>[...budStage(b,now,calm),!focus||focus.table&&(b.g.unit===focus.table||b.g.tables.includes(focus.table))?1:.1]); edgeFrame=requestAnimationFrame(frame); })(performance.now());
   return ui.holder; }
 function edgeLegend(p,peer){ const e=pathsOf(p).filter(x=>x.on), live=e.filter(x=>x.pps>0), swatch=(stops)=>'<span style="display:inline-block;width:90px;height:9px;vertical-align:middle;background:linear-gradient(90deg,'+stops.map(s=>css(s[1])+' '+100*s[0]+'%').join(',')+')"></span>';
   const total=live.reduce((a,x)=>a+x.bps,0);
   return live.length+' of '+e.length+' metered paths moving, '+metric(total)+' B/s. '+(peer?'Bytes/s, less '+swatch(CHANGE)+' more (10x at the ends), violet only in B':'Packets/s, few '+swatch(TRAFFIC)+' many')+
-    '. Width: bytes/s. Comets run from writer to reader. <span style="color:'+css(ALERT)+'">\u26a0 Red stripes</span>: full or refusing. Dots: tables, by their time a game tick, little '+swatch(COST)+' 10 ms.'+lookingText(p); }
+    '. Width: bytes/s. Comets run from writer to reader. <span style="color:'+css(ALERT)+'">\u26a0 Red stripes</span>: full or refusing. Dots: tables, by their time a game tick, little '+swatch(COST)+' 10 ms.'+(groupsOf(p).length?' <span style="color:'+css(MINT)+'">Buds</span>: tables that would do as one, mirrored on the surface. <span style="color:'+css(GOLD)+'">Gold bands</span>: one unit stands for them.':'')+lookingText(p); }
 )JS";
 }  // namespace house_load

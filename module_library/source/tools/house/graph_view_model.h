@@ -4,6 +4,7 @@
 // (include/nodus_graph_edges_page.h) places the same graph by the same rules, so both show one shape.
 #include "canvas_abi.h"
 #include "canvas_timing_snapshot.h"
+#include "graph_cluster.h"
 #include "graph_peer.h"
 
 #include <algorithm>
@@ -52,6 +53,27 @@ struct Reading {
     std::vector<Path> paths;
     double looking{}, observe{}, ticks{};
     std::vector<Instance> joined;    // instance 1 and on
+    // Tables that would do well as one, or that a unit stands for already (graph_cluster.h), by this reading's numbers.
+    struct Unit {
+        std::vector<int> tables;     // in the order they were taken in
+        double inside{}, across{};
+        int cables{}, unit{-1}, inst{};
+        std::string to;              // the link they were handed over by
+        std::string key() const {
+            auto sorted = tables;
+            std::sort(sorted.begin(), sorted.end());
+            std::string k;
+            for (int t : sorted) k += std::to_string(t) + "|";
+            return k;
+        }
+    };
+    std::vector<Unit> groups;
+    // The tables a unit stands for, and the unit: what gold bands mark.
+    std::vector<char> gold() const {
+        std::vector<char> on(tables.size(), 0);
+        for (const auto& g : groups) if (g.unit >= 0) { on[std::size_t(g.unit)] = 1; for (int t : g.tables) on[std::size_t(t)] = 1; }
+        return on;
+    }
     double run_of(int inst) const { return inst ? joined[std::size_t(inst - 1)].run : run; }
     double ticks_of(int inst) const { return inst ? joined[std::size_t(inst - 1)].ticks : ticks; }
     double runs_a_tick(const Table& t) const { const double n = ticks_of(t.inst); return n > 0. ? double(t.runs) / n : 0.; }
@@ -125,6 +147,12 @@ inline Reading read(const nodus::canvas_hook::TimingSnapshot& s) {
         if (i < s.wire_readings.size()) p.r = s.wire_readings[i];
         out.paths.push_back(p);
     }
+    for (const auto& f : nodus::graph_cluster::found_in(s)) {
+        Reading::Unit u;
+        for (const std::int32_t m : f.tables) u.tables.push_back(at(f.canvas, m));
+        u.inside = f.inside; u.across = f.across; u.cables = f.cables; u.unit = f.unit >= 0 ? at(f.canvas, f.unit) : -1; u.to = f.to;
+        out.groups.push_back(std::move(u));
+    }
     double all = double(s.wires_meter_ns) + (s.canvas_meter_ns.empty() ? 0. : double(s.canvas_meter_ns[0]));
     for (std::size_t t = 0; t < s.tables.size() && s.tables[t].head.canvas == 0; ++t) {
         all += measuring[t] + double(s.tables[t].head.runs) * s.clock_ns;
@@ -148,6 +176,12 @@ inline void join(Reading& to, const nodus::graph_peer::Peer& peer) {
     for (auto& p : from.paths) {
         p.a += tables; p.b += tables; p.canvas = p.canvas < 0 ? -2 : p.canvas + canvases; p.inst = inst;
         to.paths.push_back(p);
+    }
+    for (auto& u : from.groups) {
+        for (int& t : u.tables) t += tables;
+        if (u.unit >= 0) u.unit += tables;
+        u.inst = inst;
+        to.groups.push_back(std::move(u));
     }
     // The link's two ends, by the rows of the table that sends on it on either side.
     const auto ends = [&](int first, int last, int sender, const char* kind) -> std::pair<int, int> {
@@ -198,6 +232,7 @@ inline Reading between(const Reading& a, Reading b) {
     return b;
 }
 
+struct Ball { V c{}; float r{1}; V to{}; bool worker{}; };   // the sphere an instance sits on; the table there that runs rows sent to it
 // A node of the tree: one table, or a branch of one or two.
 struct Node { int table{-1}, kids[2]{-1, -1}, holder{-1}, up{-1}, depth{}, size{1}; bool canvas{}; V p{}; int instance{-1}; bool apart{}; };
 inline constexpr float band = .6f;
@@ -208,6 +243,7 @@ struct Shape {
     std::vector<int> leaf;                          // each table's node
     int root{-1};
     std::vector<std::array<V, steps + 1>> curves;   // one a path
+    std::vector<Ball> balls{Ball{}};                // one an instance, this one first
 
     explicit Shape(const Reading& g) : graph(g), leaf(g.tables.size(), -1), links(g.tables.size()) {
         if (g.canvases.empty() || g.tables.empty()) return;
@@ -340,6 +376,8 @@ private:
             base = nodes[std::size_t(own[i])].depth;
             put(own[i], deep, -1.5707963f, 4.7123890f, -band, band);
             pull(own[i], at[i][2] * fit, {(at[i][0] - mx) * fit, (at[i][1] - my) * fit, 0});
+            if (!i) balls.clear();
+            balls.push_back({{(at[i][0] - mx) * fit, (at[i][1] - my) * fit, 0}, at[i][2] * fit});
         }
         for (auto& x : nodes) if (x.apart) x.p = {(at[0][0] - mx) * fit, (at[0][1] - my) * fit, 0};
     }

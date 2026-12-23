@@ -29,8 +29,12 @@ std::vector<std::uint8_t> snapshot(std::uint64_t tag) {
         t.name = (c ? "room/lamp " : "board ") + std::to_string(m);
         t.head.canvas = c; t.head.module = m; t.head.mode = c == 1 && m == 18 ? mode_now : -1; t.head.runs = ticks; t.head.wall_seconds = double(ticks) * 1e-5 * (m + 1);
         t.head.row_count = 1;
+        // Lamps 5 to 12 could be one row; 14 to 16 are one already, as table 19; board 6 runs rows sent to it.
+        if (c && m >= 5 && m <= 12) t.head.flags |= hook::timing_table_joinable;
+        if (c && m >= 14 && m <= 16) t.head.flags |= hook::timing_table_paused;
+        if (c && m == 19) t.name = "fused 14,15,16";
         s.tables.push_back(t);
-        s.rows.push_back({{c, m, 0, 1, 0, 1, 0}, c ? "lamp_ver_1" : m == 1 ? "up.bulk.send" : m == 2 ? "up.bulk.receive" : "lamp_ver_1"});
+        s.rows.push_back({{c, m, 0, 1, 0, 1, 0}, c ? (m == 19 ? "nodus.fused.lamps_ver_1" : "lamp_ver_1") : m == 1 ? "up.bulk.send" : m == 2 ? "up.bulk.receive" : m == 6 ? "nodus.row.worker_ver_1" : "lamp_ver_1"});
     }
     for (int c = 0; c < 2; ++c) for (int m = 1; m < (c ? 20 : 12); ++m) {
         s.edges.push_back({c, m - 1, 7, m, 2, 0});

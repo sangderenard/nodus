@@ -22,6 +22,7 @@ enum TimingTableFlag : uint32_t {
     timing_table_measured = 1,   // the scheduler supplied the run and total-wall-time counters
     timing_table_nested_unavailable = 2, // the table holds a canvas but it is running Free
     timing_table_paused = 4,
+    timing_table_joinable = 8,   // its rows, source at hand, can be compiled into one row with others (graph_cluster.h)
 };
 
 struct TimingHeader {

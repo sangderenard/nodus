@@ -4,6 +4,7 @@
 //   3 what cannot be one row is refused, and nothing is touched
 //   4 it is timed against the tables apart: us a tick, and ticks from in to out
 #include "nodus_headless_abi.h"
+#include "graph_cluster.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 
 #include <chrono>
@@ -128,6 +129,32 @@ int main() {
     }
     CHECK(tensors() == before);
     nodus_headless_destroy(g);
+    {   // The group finder, on readings made by hand: a busy chain 0>1>2 with a quiet cable on to 3, which costs no more cut cables
+        // to take in, and 4 that cannot join.
+        using namespace nodus::canvas_hook;
+        TimingSnapshot t;
+        t.canvases.push_back({-1, -1, -1, 6, 0});
+        const char* names[6]{"a", "b", "c", "d", "e", "fused 0,1"};
+        for (int m = 0; m < 6; ++m) {
+            TimingTable x; x.head.canvas = 0; x.head.module = m; x.head.mode = 0; x.head.row_count = 1; x.name = names[m];
+            x.head.flags = m == 4 || m == 5 ? 0u : uint32_t(timing_table_joinable);
+            t.tables.push_back(x);
+            TimingRow r; r.head.canvas = 0; r.head.module = m; r.head.row = 0; r.head.kind = 1; r.name = m == 5 ? "nodus.fused.abc_ver_1" : "some.row";
+            t.rows.push_back(r);
+        }
+        const auto cable = [&](int a, int b, uint64_t packets) { t.edges.push_back({0, a, 20000, b, 20000, 0}); PathReading r; r.metered = true; r.feeds = 100; r.writes = packets; t.edge_readings.push_back(r); };
+        cable(0, 1, 800); cable(1, 2, 700); cable(2, 3, 5); cable(2, 4, 900); cable(5, 3, 40);
+        const auto found = nodus::graph_cluster::found_in(t);
+        CHECK(found.size() == 2);
+        if (found.size() == 2) {
+            CHECK(found[0].unit == 5 && found[0].tables == std::vector<int32_t>({0, 1}) && found[0].to.empty() && found[0].cables == 1);
+            auto in = found[1].tables; std::sort(in.begin(), in.end());
+            CHECK(found[1].unit == -1 && in == std::vector<int32_t>({0, 1, 2, 3}) && found[1].cables == 2 && found[1].quiet() > .6);
+        }
+        std::string to;
+        CHECK(nodus::graph_cluster::stands_for("shift 7 to oracle", "nodus.work.shift_ver_9", to) == std::vector<int32_t>({7}) && to == "oracle");
+        CHECK(nodus::graph_cluster::stands_for("fused 3,x", "nodus.fused.q", to).empty());
+    }
     std::printf("fuse_test: %d failures\n", failures);
     return failures ? 1 : 0;
 }

@@ -1,7 +1,7 @@
 #pragma once
 // The graph view's offscreen picture (graph_view.cpp): the curves drawn by the page's own shaders, with flat shapes and
 // lettering under and over them, on an OpenGL context of its own, read back as the display's U8 [h, w, 4] tensor.
-#include "graph_view_model.h"
+#include "graph_view_buds.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 
 #include "opengl_context_owner.h"
@@ -71,17 +71,49 @@ public:
                         "void main(){ vUv=uv; vInk=ink; gl_Position=vec4(at.x/size.x*2.-1.,1.-at.y/size.y*2.,0.,1.); }",
                         "uniform sampler2D letters; varying vec2 vUv; varying vec4 vInk;"
                         "void main(){ float a=vInk.a*(vUv.x<0.?1.:texture2D(letters,vUv).a); gl_FragColor=vec4(vInk.rgb*a,a); }", {"at", "uv", "ink"});
-        GenBuffers(5, buffers_); GenFramebuffers(2, frames_); GenRenderbuffers(2, stores_);
+        static constexpr const char* bud_vertex =
+#include "nodus_graph_buds_vs.inc"
+            ;
+        static constexpr const char* bud_fragment =
+#include "nodus_graph_buds_fs.inc"
+            ;
+        buds_ = program(bud_vertex, bud_fragment, {"p", "t", "way", "ink"});
+        GenBuffers(7, buffers_); GenFramebuffers(2, frames_); GenRenderbuffers(2, stores_);
         letter();
     }
     bool current() { return context_.make_current(); }
     void leave() const { context_.release_current(); }
 
     // The curves, which change only when the graph does; what each vertex carries; and how lit it is.
-    void shape(const Shape& s) {
+    // The buds' strips (graph_view_buds.h); `stages` is how far each has grown, shrunk to a unit, and how lit it is.
+    std::vector<std::array<float, 3>> stages;
+    void buds(const std::vector<Bud>& all) {
         std::vector<float> v;
         std::vector<std::uint32_t> index;
-        v.reserve(s.curves.size() * (steps + 1) * 16);
+        runs_.clear();
+        for (const auto& b : all) {
+            const auto from = index.size();
+            for (const auto& s : b.strips) {
+                const int m = int(s.pts.size()) - 1;
+                const auto base = std::uint32_t(v.size() / 12);
+                for (int i = 0; i <= m; ++i) {
+                    const V c = s.pts[std::size_t(i)], d = unit_of(s.pts[std::size_t(std::min(m, i + 1))] - s.pts[std::size_t(std::max(0, i - 1))]);
+                    const float f = float(i) / float(m);
+                    for (float side : {-1.f, 1.f}) v.insert(v.end(), {c[0], c[1], c[2], d[0], d[1], d[2], side, s.b0 + (s.b1 - s.b0) * f, s.ink[0], s.ink[1], s.ink[2], s.w0 + (s.w1 - s.w0) * f});
+                    if (i < m) { const auto k = base + std::uint32_t(i) * 2; index.insert(index.end(), {k, k + 1, k + 2, k + 2, k + 1, k + 3}); }
+                }
+            }
+            runs_.push_back({from, index.size() - from, b.mid, b.seat});
+        }
+        fill(5, v, static_draw);
+        BindBuffer(index_buffer, buffers_[6]);
+        BufferData(index_buffer, std::ptrdiff_t(index.size() * 4), index.data(), static_draw);
+    }
+    // `gold`: for each path, whether a unit stands for a table at its end.
+    void shape(const Shape& s, const std::vector<char>& gold) {
+        std::vector<float> v;
+        std::vector<std::uint32_t> index;
+        v.reserve(s.curves.size() * (steps + 1) * 18);
         index.reserve(s.curves.size() * steps * 6);
         for (std::size_t i = 0; i < s.curves.size(); ++i) {
             const auto& c = s.curves[i];
@@ -90,7 +122,7 @@ public:
                 const V at = c[std::size_t(k)], d = c[std::size_t(std::min(steps, k + 1))] - c[std::size_t(std::max(0, k - 1))];
                 const float l = length(d);
                 if (k) { const V e = at - c[std::size_t(k - 1)]; along += std::sqrt(e[0] * e[0] + e[1] * e[1] + e[2] * e[2]); }
-                for (float side : {-1.f, 1.f}) v.insert(v.end(), {at[0], at[1], at[2], d[0] / l, d[1] / l, d[2] / l, side, along});
+                for (float side : {-1.f, 1.f}) v.insert(v.end(), {at[0], at[1], at[2], d[0] / l, d[1] / l, d[2] / l, side, along, i < gold.size() && gold[i] ? 1.f : 0.f});
                 if (k < steps) {
                     const auto b = std::uint32_t((i * (steps + 1) + std::size_t(k)) * 2);
                     index.insert(index.end(), {b, b + 1, b + 2, b + 2, b + 1, b + 3});
@@ -169,12 +201,28 @@ public:
             Uniform4f(GetUniformLocation(curves_, "view"), cx, cy, radius, zoom);
             Uniform2f(GetUniformLocation(curves_, "size"), float(w), float(h));
             Uniform3f(GetUniformLocation(curves_, "tween"), tween[0], tween[1], tween[2]);
-            point(0, {{0, 3, 0}, {1, 3, 3}, {2, 2, 6}}, 8);
+            point(0, {{0, 3, 0}, {1, 3, 3}, {2, 3, 6}}, 9);
             point(1, {{3, 4, 0}, {4, 4, 4}, {5, 3, 8}, {6, 4, 11}}, flow_size);
             point(2, {{7, 1, 0}}, 1);
             BindBuffer(index_buffer, buffers_[3]);
             DrawElements(GL_TRIANGLES, count_, GL_UNSIGNED_INT, nullptr);
             for (GLuint i = 0; i < 8; ++i) DisableVertexAttribArray(i);
+        }
+        if (!runs_.empty() && stages.size() == runs_.size()) {
+            UseProgram(buds_);
+            UniformMatrix3fv(GetUniformLocation(buds_, "turn"), 1, 0, turn.data());
+            Uniform4f(GetUniformLocation(buds_, "view"), cx, cy, radius, zoom);
+            Uniform2f(GetUniformLocation(buds_, "size"), float(w), float(h));
+            point(5, {{0, 3, 0}, {1, 3, 3}, {2, 2, 6}, {3, 4, 8}}, 12);
+            BindBuffer(index_buffer, buffers_[6]);
+            for (std::size_t i = 0; i < runs_.size(); ++i) {
+                const auto& r = runs_[i];
+                Uniform3f(GetUniformLocation(buds_, "stage"), stages[i][0], stages[i][1], stages[i][2]);
+                Uniform3f(GetUniformLocation(buds_, "mid"), r.mid[0], r.mid[1], r.mid[2]);
+                Uniform3f(GetUniformLocation(buds_, "seat"), r.seat[0], r.seat[1], r.seat[2]);
+                DrawElements(GL_TRIANGLES, GLsizei(r.count), GL_UNSIGNED_INT, reinterpret_cast<const void*>(std::uintptr_t(r.from * 4)));
+            }
+            for (GLuint i = 0; i < 4; ++i) DisableVertexAttribArray(i);
         }
         flat(front, w, h);
         back.clear(); front.clear();
@@ -200,7 +248,9 @@ private:
     GV_GL(X)
 #undef X
     nodus::gpu::gl_context::Offscreen context_;   // its objects go with it
-    GLuint curves_{}, flat_{}, letters_{}, buffers_[5]{}, frames_[2]{}, stores_[2]{};
+    GLuint curves_{}, flat_{}, buds_{}, letters_{}, buffers_[7]{}, frames_[2]{}, stores_[2]{};
+    struct Run { std::size_t from, count; V mid, seat; };
+    std::vector<Run> runs_;
     GLsizei count_{};
     int wide_{}, high_{};
     float advance_[95]{};
