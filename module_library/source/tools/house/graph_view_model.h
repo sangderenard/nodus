@@ -52,6 +52,17 @@ struct Reading {
     static double full(const Path& p) { return p.r.feeds ? double(p.r.full_ticks) / double(p.r.feeds) : 0.; }
     // Full is a queue that would refuse the next packet; one kept at its latest few never does.
     static bool alert(const Path& p) { return p.r.refused > 0 || (full(p) > .5 && p.r.writes > 0 && !p.r.keep); }
+    // How a table takes a queue, by its own runs and not by the house's tick: one that finds several packets waiting and
+    // takes them all is greedy; one that leaves some, run after run, works through them serially.
+    static double found(const Path& p) { return p.r.turns ? double(p.r.found) / double(p.r.turns) : 0.; }
+    static double taken(const Path& p) { return p.r.turns ? double(p.r.taken) / double(p.r.turns) : 0.; }
+    static double passed(const Path& p) { return p.r.found > p.r.taken ? double(p.r.found - p.r.taken) : 0.; }   // found and left
+    static bool serial(const Path& p) { return p.r.several >= 8 && 2 * p.r.left >= p.r.several; }
+    static const char* habit(const Path& p) {
+        return !p.r.turns ? "no run took from it" : p.r.several < 8 ? "rarely more than one waiting" :
+               20 * p.r.left <= p.r.several ? "greedy" : p.r.most == 1 ? "one at a time" :
+               serial(p) ? "takes some, leaves some" : "mostly greedy";
+    }
     bool same_graph(const Reading& o) const {
         if (tables.size() != o.tables.size() || paths.size() != o.paths.size()) return false;
         for (std::size_t i = 0; i < tables.size(); ++i) if (tables[i].name != o.tables[i].name) return false;
@@ -123,6 +134,7 @@ inline Reading between(const Reading& a, Reading b) {
         if (r.feeds < q.feeds) continue;
         less(r.feeds, q.feeds); less(r.writes, q.writes); less(r.reads, q.reads); less(r.bytes, q.bytes); less(r.refused, q.refused);
         less(r.dropped, q.dropped); less(r.occupancy_sum, q.occupancy_sum); less(r.full_ticks, q.full_ticks);
+        less(r.turns, q.turns); less(r.several, q.several); less(r.left, q.left); less(r.found, q.found); less(r.taken, q.taken);
     }
     return b;
 }

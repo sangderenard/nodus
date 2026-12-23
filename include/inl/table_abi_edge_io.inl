@@ -681,12 +681,27 @@ int32_t gp_table_edge_set_keep(GP_TableContext* ctx, int32_t edge_idx, int32_t k
     ensure_edge_fifos(ctx);
     if (static_cast<size_t>(edge_idx) >= ctx->edge_fifos.size()) return 0;
     auto& fifo = ctx->edge_fifos[static_cast<size_t>(edge_idx)];
-    if (!fifo.impl || !fifo.impl->configured || static_cast<size_t>(keep) > fifo.impl->slots) return 0;
+    if (!fifo.impl || !fifo.impl->configured || static_cast<size_t>(keep) > fifo.impl->limit) return 0;
     fifo.impl->top_k = static_cast<size_t>(keep);
     fifo.impl->cv.notify_all();
     fifo.impl->signal(false);
     return 1;
 }
+
+int32_t gp_table_edge_set_length(GP_TableContext* ctx, int32_t edge_idx, int32_t length) {
+    if (!ctx || edge_idx < 0 || length < 1) return 0;
+    ensure_edge_fifos(ctx);
+    return static_cast<size_t>(edge_idx) < ctx->edge_fifos.size() &&
+           ctx->edge_fifos[static_cast<size_t>(edge_idx)].set_length(static_cast<size_t>(length)) ? 1 : 0;
+}
+
+// Every run has a number of its own: the thread's in the high bits, its count of runs below.
+unsigned long long gp_table_run_begin(void) {
+    static std::atomic<uint64_t> threads{0};
+    thread_local uint64_t next = (threads.fetch_add(1, std::memory_order_relaxed) + 1) << 40;
+    return std::exchange(EdgeTensorFifo::table_run, ++next);
+}
+void gp_table_run_end(unsigned long long outer) { EdgeTensorFifo::table_run = outer; }
 
 int32_t gp_table_edge_share(GP_TableContext* ctx, int32_t edge_idx, GP_TableContext* from, int32_t from_edge) {
     if (!ctx || !from) return 0;
@@ -1301,10 +1316,10 @@ int32_t gp_table_edge_can_publish(GP_TableContext* ctx, int32_t edge_idx, int32_
     const auto* impl = fifo.impl.get();
     if (impl->top_k > 0) return 1;
     const uint64_t required = static_cast<uint64_t>(sample_count);
-    if (required > impl->slots) return 0;
+    if (required > impl->limit) return 0;
     const uint64_t head = impl->write_seq.load(std::memory_order_acquire);
     const uint64_t tail = fifo.min_reader_seq(head);
-    return head >= tail && head - tail <= impl->slots - required ? 1 : 0;
+    return head >= tail && head - tail <= impl->limit - required ? 1 : 0;
 }
 
 int32_t gp_table_edge_set_batch_metadata(GP_TableContext* ctx, int32_t edge_idx, const GP_TableEdgeBatchMetadata* metadata) {

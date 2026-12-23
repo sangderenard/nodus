@@ -198,13 +198,15 @@ struct GraphDump {
                              snapshot.wire_readings.size() == snapshot.wires.size() &&
                              snapshot.edges.size() + snapshot.wires.size() > 0;
         const auto reading = [&](const PathReading& r, int32_t from, int32_t to) {
-            char text[420]{};
-            std::snprintf(text, sizeof text, ",%d,%d,[%d,%llu,%llu,%llu,%llu,%llu,%llu,%.3f,%llu,%u,%u,%d,%d,%d,%d]", from, to,
+            char text[640]{};
+            std::snprintf(text, sizeof text, ",%d,%d,[%d,%llu,%llu,%llu,%llu,%llu,%llu,%.3f,%llu,%u,%u,%d,%d,%d,%d,%llu,%llu,%llu,%llu,%llu,%u]", from, to,
                 (r.metered ? 1 : 0) | (r.tensor ? 2 : 0) | (r.joined ? 4 : 0), (unsigned long long)r.feeds,
                 (unsigned long long)r.writes, (unsigned long long)r.reads, (unsigned long long)r.bytes,
                 (unsigned long long)r.refused, (unsigned long long)r.dropped,
                 r.feeds ? double(r.occupancy_sum) / double(r.feeds) : 0., (unsigned long long)r.full_ticks,
-                r.occupancy, r.slots, r.keep, r.on_change, r.empty, r.delay);
+                r.occupancy, r.slots, r.keep, r.on_change, r.empty, r.delay,
+                (unsigned long long)r.turns, (unsigned long long)r.several, (unsigned long long)r.left,
+                (unsigned long long)r.found, (unsigned long long)r.taken, r.most);
             return std::string(text);
         };
         for (size_t i = 0; i < snapshot.edges.size(); ++i) {
@@ -411,7 +413,7 @@ function lookingText(p){ const l=p.looking; if(!l||!p.ticks) return '';
 // began, so each picture is one sample less an earlier one: the last, or the one an average's length ago.
 function between(a,b){ const p=JSON.parse(JSON.stringify(b)), less=(v,w)=>Math.max(0,v-w);
   p.run=less(b.run,a.run); p.ticks=less(b.ticks,a.ticks); if(p.looking&&a.looking) p.looking.s=less(b.looking.s,a.looking.s);
-  const path=(e,o,at)=>{ const r=e[at],q=o&&o[at]; if(!r||!q||r[1]<q[1]) return; const mean=r[7]*r[1]-q[7]*q[1]; [1,2,3,4,5,6,8].forEach(i=>r[i]=less(r[i],q[i])); r[7]=r[1]?Math.max(0,mean/r[1]):0; };
+  const path=(e,o,at)=>{ const r=e[at],q=o&&o[at]; if(!r||!q||r[1]<q[1]) return; const mean=r[7]*r[1]-q[7]*q[1]; [1,2,3,4,5,6,8,15,16,17,18,19].forEach(i=>r[i]=less(r[i],q[i])); r[7]=r[1]?Math.max(0,mean/r[1]):0; };
   p.canvases.forEach((c,i)=>{ const o=a.canvases[i]; if(!o) return; c.tables.forEach((t,m)=>{ const u=o.tables[m]; if(u&&u.name===t.name){ t.s=less(t.s,u.s); t.o=less(t.o||0,u.o||0); t.runs=less(t.runs,u.runs); } });
     c.edges.forEach((e,k)=>path(e,o.edges[k],4)); }); p.wires.forEach((w,k)=>path(w,a.wires[k],6)); return p; }
 // A and B are each the live house or a reading held from it; the live one is always the first in both lists.

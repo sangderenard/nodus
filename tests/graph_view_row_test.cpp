@@ -164,12 +164,12 @@ int main(int argc, char** argv) {
         step(*row, i);
     };
     const auto click = [&] { auto i = key(0); i.mouse_presses[0] = 1; step(*row, i); };
-    // The list by time cost: the fourth way of sorting, three clicks from the first.
+    // The list by time cost: the fourth way of sorting, three clicks from the first; the queue habits follow it.
     move(1500, 101);
     for (int i = 0; i < 3; ++i) { click(); step(*row, key(0)); }
     for (int i = 0; i < 5; ++i) step(*row, key(0));
     save(argc > 8 ? argv[8] : nullptr);
-    click();
+    for (int i = 0; i < 2; ++i) { click(); step(*row, key(0)); }
     step(*row, key(0));
     move(1400, 154);   // under the row of the table that holds the rest
     const auto before = asked.size();
@@ -194,8 +194,8 @@ int main(int argc, char** argv) {
         click();
         until([&] { return asked.size() > held_at; });
         for (int i = 0; i < 5; ++i) step(*row, key(0));
-        const auto setting = [&](int k, int times) { move(300, float(high - 40 - 282 + 8 + 26 * k + 10)); while (times--) { click(); step(*row, key(0)); } };
-        setting(0, 1); setting(1, 5); setting(5, 1); setting(6, 2);
+        const auto setting = [&](int k, int times) { move(300, float(high - 40 - 308 + 8 + 26 * k + 10)); while (times--) { click(); step(*row, key(0)); } };
+        setting(0, 1); setting(1, 5); setting(5, 1); setting(7, 2);
         for (int i = 0; i < 5; ++i) step(*row, key(0));
         save(argc > 7 ? argv[7] : nullptr);
         move(60, float(high - 60)); click();

@@ -375,7 +375,8 @@ private:
     std::vector<Setting> draft_;
     std::vector<int> ends_;
     static constexpr std::int32_t policy::Table::* table_fields[4]{&policy::Table::mode, &policy::Table::skip, &policy::Table::paused, &policy::Table::clock};
-    static constexpr std::int32_t policy::Path::* path_fields[4]{&policy::Path::keep, &policy::Path::on_change, &policy::Path::empty, &policy::Path::plugged};
+    static constexpr std::int32_t policy::Path::* path_fields[5]{&policy::Path::keep, &policy::Path::on_change, &policy::Path::empty, &policy::Path::plugged, &policy::Path::length};
+    static Options lengths() { Options o; for (int n : {1, 2, 4, 8, 16, 32, 64, 128, 256, 1024}) o.emplace_back(std::to_string(n), n); return o; }
     void offer(std::string name, Options options, int now, int part, int field) {
         if (std::none_of(options.begin(), options.end(), [&](const auto& o) { return o.second == now; })) options.emplace_back(std::to_string(now), now);
         draft_.push_back({std::move(name), std::move(options), now, now, part, field});
@@ -408,6 +409,9 @@ private:
             each("Runs", {{"every tick", 0}, {"every 2nd tick", 1}, {"every 4th tick", 3}, {"every 8th tick", 7}, {"every 60th tick", 59}}, t->skip, 1);
             each("State", {{"running", 0}, {"paused", 1}}, t->paused, 2);
             offer("Paths", {{"inputs", 0}, {"outputs", 1}, {"inputs and outputs", 2}}, side_, -1, 1);
+            auto longer = lengths();
+            longer.insert(longer.begin(), {"leave as is", leave});
+            offer("  Queue length", std::move(longer), leave, 0, 4);
             offer("  Keep", {{"leave as is", leave}, {"all", 0}, {"latest 1", 1}, {"latest 2", 2}, {"latest 4", 4}}, leave, 0, 0);
             offer("  Send", {{"leave as is", leave}, {"every packet", 0}, {"only changes", 1}}, leave, 0, 1);
             offer("  When empty", {{"leave as is", leave}, {"as the table", 0}, {"zero", 1}, {"wait", 2}, {"skip", 4}, {"any", 5}}, leave, 0, 2);
@@ -417,7 +421,8 @@ private:
                 if (x.canvas != p.canvas || x.index != p.index) continue;
                 if (p.r.slots) {
                     Options keep{{"all", 0}};
-                    for (int n : {1, 2, 4, 8}) if (n <= int(p.r.slots)) keep.emplace_back("latest " + std::to_string(n), n);
+                    for (int n : {1, 2, 4, 8}) keep.emplace_back("latest " + std::to_string(n), n);
+                    offer("Queue length", lengths(), x.length, 0, 4);
                     offer("Keeps", std::move(keep), x.keep, 0, 0);
                     offer("Sends", {{"every packet", 0}, {"only changes", 1}}, x.on_change, 0, 1);
                     offer("When empty", {{"as the table", 0}, {"zero", 1}, {"wait", 2}, {"hold", 3}, {"skip", 4}, {"any", 5}}, x.empty, 0, 2);
@@ -457,7 +462,9 @@ private:
                 if (!p.r.slots) continue;
                 auto r = path;
                 r.canvas = p.canvas; r.index = p.index;
-                r.keep = std::min(r.keep, std::int32_t(p.r.slots));
+                // One queue of many keeps no more than it is long.
+                const auto length = r.length == leave ? std::int32_t(p.r.slots) : r.length;
+                if (r.keep > length || (r.keep == leave && p.r.keep > length)) r.keep = length;
                 change.paths.push_back(r);
             }
             if (change.tables.empty() && change.paths.empty()) { note_ = "It has no such paths"; return; }
@@ -514,9 +521,10 @@ private:
     static std::string told(const Reading& g, const Path& p) {
         static constexpr const char* empties[]{"as the table", "zero", "wait", "hold", "skip", "any"};
         const auto& r = p.r;
+        const auto queue = r.turns ? "   a run finds " + number(Reading::found(p), "%.1f") + ", takes " + number(Reading::taken(p), "%.1f") + " (most " + std::to_string(r.most) + "): " + Reading::habit(p) : std::string();
         return metric(g.pps(p)) + " packets/s   " + metric(g.bps(p)) + " B/s" + (r.writes ? " (" + metric(double(r.bytes) / double(r.writes)) + " B each)" : "") +
                "   waiting " + number(r.feeds ? double(r.occupancy_sum) / double(r.feeds) : 0., "%.1f") + " of " + std::to_string(r.slots) + ", full " +
-               number(100 * Reading::full(p), "%.1f") + "%   refused " + std::to_string(r.refused) + "   dropped " + std::to_string(r.dropped) + "   [" +
+               number(100 * Reading::full(p), "%.1f") + "%" + queue + "   refused " + std::to_string(r.refused) + "   dropped " + std::to_string(r.dropped) + "   [" +
                (r.keep ? "latest " + std::to_string(r.keep) : std::string("keeps all")) + (r.on_change ? ", delta-only" : "") + ", empty: " +
                empties[std::clamp(int(r.empty), 0, 5)] + "]";
     }
@@ -689,7 +697,11 @@ private:
             static constexpr const char* modes[]{"as the graph", "Sequential", "Pooled", "Slip", "Free"};
             first = t.name + "   runs " + modes[std::clamp(t.mode, -1, 3) + 1] + "   " + time_text(g.per_tick(t)) + " a game tick   " +
                     number(g.ticks > 0 ? double(t.runs) / g.ticks : 0, "%.2f runs a game tick") + (t.runs ? number(1e6 * t.seconds / double(t.runs), ", %.1f us each") : std::string());
-            second = "rows: " + t.rows;
+            const Path* worst = nullptr;
+            double got = 0;
+            for (const auto& p : g.paths) if (p.b == table_ && p.r.turns) { got += double(p.r.taken); if (!worst || Reading::passed(p) > Reading::passed(*worst)) worst = &p; }
+            second = (t.runs ? number(got / double(t.runs), "takes %.2f packets a run of its own   ") : std::string()) +
+                     (worst ? "worst queue: finds " + number(Reading::found(*worst), "%.1f") + ", takes " + number(Reading::taken(*worst), "%.1f") + ": " + Reading::habit(*worst) + "   " : std::string()) + "rows: " + t.rows;
         } else {
             double moving = 0, bytes = 0;
             for (const auto& p : g.paths) { moving += p.r.writes > 0; bytes += g.bps(p); }
@@ -707,11 +719,11 @@ private:
         const float x = list_x_, wide = float(w) - x;
         s.box(x, 84, wide, float(h) - 84, {.08f, .08f, .1f, .94f});
         s.text(x + 10, 91, find_.empty() ? "Type to find a table" : s.fit("Find: " + find_, wide - 150), find_.empty() ? dim : white);
-        static constexpr const char* sorts[]{"Bytes/s", "Packets/s", "Full", "Time cost"};
-        button(x + wide - 130, 89, std::string("By ") + sorts[sort_], white, [this](int way) { sort_ = cycle(sort_, way, 4); scroll_ = 0; });
-        const auto value = [&](const Path& p) { return sort_ == 0 ? g.bps(p) : sort_ == 1 ? g.pps(p) : Reading::full(p); };
+        static constexpr const char* sorts[]{"Bytes/s", "Packets/s", "Full", "Time cost", "Queue habits"};
+        button(x + wide - 130, 89, std::string("By ") + sorts[sort_], white, [this](int way) { sort_ = cycle(sort_, way, 5); scroll_ = 0; });
+        const auto value = [&](const Path& p) { return sort_ == 0 ? g.bps(p) : sort_ == 1 ? g.pps(p) : sort_ == 4 ? Reading::passed(p) : Reading::full(p); };
         std::vector<std::pair<double, int>> order;
-        for (std::size_t i = 0; i < g.paths.size(); ++i) if (found(g.paths[i])) order.emplace_back(-value(g.paths[i]), int(i));
+        for (std::size_t i = 0; i < g.paths.size(); ++i) if (found(g.paths[i]) && (sort_ != 4 || g.paths[i].r.turns)) order.emplace_back(-value(g.paths[i]), int(i));
         std::sort(order.begin(), order.end());
         // Tables first: those the word finds, the shortest names first, or with no word the ones that hold the whole graph.
         std::vector<std::pair<std::size_t, int>> tables;
@@ -755,10 +767,10 @@ private:
             const auto& p = g.paths[std::size_t(i)];
             const float y = top + float(k) * 24;
             if (i == path_ || (mx_ >= x && my_ >= y && my_ < y + 24)) s.box(x, y, wide, 24, {.2f, .2f, .25f, 1});
-            const bool alert = Reading::alert(p);
+            const bool alert = sort_ == 4 ? Reading::serial(p) : Reading::alert(p);
             s.box(x, y + 2, 3, 20, p.r.writes ? Color{.25f, .45f, .95f, 1} : Color{.3f, .3f, .34f, 1});
             if (alert) s.box(x + 3, y + 2, 3, 20, red);
-            const auto numbers = metric(g.bps(p)) + " B/s   " + metric(g.pps(p)) + "/s";
+            const auto numbers = sort_ == 4 ? "finds " + number(Reading::found(p), "%.1f") + ", takes " + number(Reading::taken(p), "%.1f") : metric(g.bps(p)) + " B/s   " + metric(g.pps(p)) + "/s";
             s.text(x + 10, y + 2, s.fit(tail(g.tables[std::size_t(p.a)].name, 60) + " -> " + tail(g.tables[std::size_t(p.b)].name, 60), wide - s.width(numbers) - 34), alert ? amber : soft);
             s.text(x + wide - s.width(numbers) - 10, y + 2, numbers, dim);
             hits_.push_back({x, y, wide, 24, [this, i](int way) { if (way > 0) look(-1, i, true); else look(-1, -1, false); }});

@@ -11,7 +11,7 @@
 namespace nodus::canvas_hook {
 
 inline constexpr uint32_t kTimingMagic = 0x3154484Eu; // "NHT1"
-inline constexpr uint32_t kTimingVersion = 1;
+inline constexpr uint32_t kTimingVersion = 2;
 enum TimingSnapshotFlag : uint32_t {
     timing_topology_partial = 1, // a nested Free holder was inaccessible or a declared topology record failed to copy
     timing_measurement_enabled = 2, // measurement enablement was requested for the observed subtree
@@ -79,24 +79,30 @@ struct PathReading {
     uint32_t occupancy = 0, slots = 0;
     int32_t keep = 0, on_change = 0, empty = 0, delay = 0;
     bool metered = false, tensor = false, joined = false;
+    // By the reading table's own runs, whatever the house's tick: runs that took from here, of these those that found
+    // several packets and those that left some of what they found, the packets found and taken, the most in one run.
+    uint64_t turns = 0, several = 0, left = 0, found = 0, taken = 0;
+    uint32_t most = 0;
 };
 
 struct PathRecord {
-    uint64_t counts[8]{};
+    uint64_t counts[13]{};
     uint32_t occupancy = 0, slots = 0;
     int32_t keep = 0, on_change = 0, empty = 0, delay = 0;
-    uint32_t flags = 0, reserved = 0;   // 1 metered, 2 tensor, 4 joined
+    uint32_t flags = 0, most = 0;   // 1 metered, 2 tensor, 4 joined
     PathRecord() = default;
     explicit PathRecord(const PathReading& r)
-        : counts{r.feeds, r.writes, r.reads, r.bytes, r.refused, r.dropped, r.occupancy_sum, r.full_ticks},
+        : counts{r.feeds, r.writes, r.reads, r.bytes, r.refused, r.dropped, r.occupancy_sum, r.full_ticks,
+                 r.turns, r.several, r.left, r.found, r.taken},
           occupancy(r.occupancy), slots(r.slots), keep(r.keep), on_change(r.on_change), empty(r.empty), delay(r.delay),
-          flags((r.metered ? 1u : 0u) | (r.tensor ? 2u : 0u) | (r.joined ? 4u : 0u)) {}
+          flags((r.metered ? 1u : 0u) | (r.tensor ? 2u : 0u) | (r.joined ? 4u : 0u)), most(r.most) {}
     PathReading reading() const {
         return {counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], counts[6], counts[7], occupancy, slots,
-                keep, on_change, empty, delay, (flags & 1u) != 0, (flags & 2u) != 0, (flags & 4u) != 0};
+                keep, on_change, empty, delay, (flags & 1u) != 0, (flags & 2u) != 0, (flags & 4u) != 0,
+                counts[8], counts[9], counts[10], counts[11], counts[12], most};
     }
 };
-static_assert(sizeof(PathRecord) == 96);
+static_assert(sizeof(PathRecord) == 136);
 
 struct TimingSnapshot {
     TimingHeader header;

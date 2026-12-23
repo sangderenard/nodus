@@ -37,7 +37,7 @@ SET_GRAPH_POLICY = 12
 LEAVE = -2
 CURRENT, APPLY, CONFIRM, REVERT, BUILT = range(5)
 TRIAL_TICKS = 900      # about 15 s: an edit nobody keeps is undone by the house
-FIELDS = {"keep": (0, 1 << 20), "on_change": (0, 1), "empty": (0, 5), "plugged": (0, 1)}
+FIELDS = {"keep": (0, 1 << 20), "on_change": (0, 1), "empty": (0, 5), "plugged": (0, 1), "length": (1, 65536)}
 TABLE_FIELDS = {"mode": (-1, 3), "skip": (0, 1_000_000), "paused": (0, 1), "clock": (0, 10_000_000)}   # graph_policy.h Table
 REFUSALS = {0: "malformed", -1: "the graph has changed; look again", -2: "out of range", -3: "conflicts with another setting",
             -4: "another edit is on trial", -5: "nothing is on trial any more", -6: "the house could not apply it"}
@@ -101,17 +101,17 @@ class PolicyPort:
     def policy(self, command, topology=0, paths=(), trial=0, tables=()):
         """A graph_policy.h request: (status, topology). `current` and `built` also refresh `tables`, {(canvas, module):
         settings}, and `paths`, {(canvas, index): settings}."""
-        record = struct.pack("<IIIIQII", 0x3150474E, 1, command, trial, topology, len(tables), len(paths))
-        record += b"".join(struct.pack("<6i", *each) for each in (*tables, *paths))
+        record = struct.pack("<IIIIQII", 0x3150474E, 2, command, trial, topology, len(tables), len(paths))
+        record += b"".join(struct.pack("<6i", *each) for each in tables) + b"".join(struct.pack("<7i", *each) for each in paths)
         _, _, rest = self.ask(SET_GRAPH_POLICY, data=record)
         if len(rest) < 64:
             raise ConnectionError("the house gave no receipt")
         receipt = struct.unpack_from("<IIiiQ", rest)
         if command in (CURRENT, BUILT) and len(rest) >= 96:
             tables, paths = struct.unpack_from("<II", rest, 88)
-            settings = [struct.unpack_from("<6i", rest, 96 + 24 * i) for i in range(tables + paths)]
-            self.tables = {(c, m): dict(zip(TABLE_FIELDS, values)) for c, m, *values in settings[:tables]}
-            self.paths = {(c, i): dict(zip(FIELDS, values)) for c, i, *values in settings[tables:]}
+            end = 96 + 24 * tables
+            self.tables = {(c, m): dict(zip(TABLE_FIELDS, values)) for c, m, *values in struct.iter_unpack("<6i", rest[96:end])}
+            self.paths = {(c, i): dict(zip(FIELDS, values)) for c, i, *values in struct.iter_unpack("<7i", rest[end:end + 28 * paths])}
         return receipt[2], receipt[4]
 
 
@@ -172,7 +172,7 @@ def differing(now, built):
 
 def group_of(entry, group):
     """A table, with every table inside the canvases it holds when `inside`, and the paths into them, out of them or
-    both: ([(canvas, module)], {(canvas, index): slots}), or None when the table is not the one the viewer saw."""
+    both: ([(canvas, module)], {(canvas, index): (length, keep)}), or None when the table is not the one the viewer saw."""
     if not isinstance(group, dict) or group.get("ends") not in ("in", "out", "both") or \
             not table_at(entry, group.get("canvas"), group.get("module"), group.get("name")):
         return None
@@ -185,8 +185,17 @@ def group_of(entry, group):
     within = set(tables)
     paths = [((c["id"], i), (c["id"], e[0]), (c["id"], e[1]), e[4]) for c in entry["canvases"] for i, e in enumerate(c["edges"])]
     paths += [((-1, w[7]), tuple(w[:2]), tuple(w[2:4]), w[6]) for w in entry["wires"]]
-    return tables, {at: reading[10] for at, a, b, reading in paths
+    return tables, {at: (reading[10], reading[11]) for at, a, b, reading in paths
                     if (b in within and group["ends"] != "out") or (a in within and group["ends"] != "in")}
+
+
+def fitted(contract, slots, kept):
+    """The contract for one queue of many: it keeps no more than it is long."""
+    settings = dict(zip(FIELDS, contract))
+    length = slots if settings["length"] == LEAVE else settings["length"]
+    if settings["keep"] > length or settings["keep"] == LEAVE and kept > length:
+        settings["keep"] = length
+    return settings.values()
 
 
 def edit_group(entry, body, port):
@@ -199,7 +208,7 @@ def edit_group(entry, body, port):
     if (set_ and runs is None) or (ways and (contract is None or "plugged" in ways)) or not (set_ or ways):
         return 400, {"error": "Name settings in range"}
     tables = [(*at, *runs) for at in group[0]] if runs else []
-    paths = [(*at, min(contract[0], slots), *contract[1:]) for at, slots in group[1].items() if slots] if contract else []
+    paths = [(*at, *fitted(contract, slots, kept)) for at, (slots, kept) in group[1].items() if slots] if contract else []
     if not tables and not paths:
         return 400, {"error": "It has no such paths"}
     with port() as house:

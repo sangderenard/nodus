@@ -270,6 +270,9 @@ EXPORTS
     gp_table_edge_get_subgroup_flags
     gp_table_edge_get_tensor_spec
     gp_table_edge_set_keep
+    gp_table_edge_set_length
+    gp_table_run_begin
+    gp_table_run_end
     gp_table_edge_index_for_key
     gp_table_edge_index_for_pair
     gp_table_edge_peek

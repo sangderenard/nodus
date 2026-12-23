@@ -96,6 +96,52 @@ void cost(int edges) {
     CHECK(gp_table_meter_edges(t, 0) == 0 && gp_table_get_meta_group_count(t) == 0);
     gp_table_destroy(t);
 }
+
+// What a table's own runs take: one that takes a packet a run leaves the rest, one that drains leaves none, whatever the
+// scheduler's ticks; and a queue lengthened and shortened with packets in it loses none and keeps their order.
+void runs_and_length() {
+    GP_TableContext* t = gp_table_create(nullptr);
+    const int e = 0;
+    gp_table_add_edge(t, 1000, 2000);
+    GP_TableEdgeTensorSpecTyped spec{};
+    spec.dims[0] = 2; spec.dim_count = 1; spec.slots = 4; spec.elem_size = 4; spec.type_id = -1;
+    CHECK(gp_table_edge_set_tensor_spec(t, e, &spec));
+    CHECK(gp_table_edge_subscribe(t, e, 9));
+    CHECK(gp_table_meter_edges(t, 1) == 1);
+    uint64_t sent = 0, got = 0;
+    const auto send = [&] { const bool ok = gp_table_edge_publish(t, e, 7, &sent, sizeof(sent), nullptr) != 0; sent += ok; return ok; };
+    const auto take = [&] {
+        uint64_t v = 0; int32_t n = 0;
+        if (!gp_table_edge_consume(t, e, 9, &v, sizeof(v), &n) || !n) return false;
+        CHECK(v == got); ++got;
+        return true;
+    };
+    const auto run = [&](int most) { const auto outer = gp_table_run_begin(); for (int k = 0; k < most && take(); ++k) {} gp_table_run_end(outer); };
+    const auto totals = [&] { gp_table_meta_feed_tick(t, 1); GP_EdgeMeterTotals m{}; CHECK(gp_table_meter_read(t, &m, 1) == 1); return m; };
+    for (int k = 0; k < 4; ++k) CHECK(send());
+    CHECK(!send());
+    run(1); run(1);          // finds 4, then 3; takes one of each
+    auto m = totals();
+    CHECK(m.turns == 2 && m.several == 2 && m.left == 2 && m.found == 7 && m.taken == 2 && m.most == 1);
+    run(9);                  // finds 2 and takes both
+    run(9);                  // nothing there: not a turn
+    m = totals();
+    CHECK(m.turns == 3 && m.several == 3 && m.left == 2 && m.found == 9 && m.taken == 4 && m.most == 2);
+    CHECK(send() && take());   // outside any run: no table's
+    CHECK(totals().turns == 3);
+
+    for (int k = 0; k < 3; ++k) CHECK(send());
+    CHECK(gp_table_edge_set_length(t, e, 9));
+    for (int k = 0; k < 6; ++k) CHECK(send());
+    CHECK(!send() && gp_table_edge_set_length(t, e, 2) && !send() && totals().slots == 2);
+    for (int k = 0; k < 7; ++k) CHECK(take());
+    CHECK(!send() && take() && send() && !send());   // it takes more only once below its new length
+    CHECK(gp_table_edge_set_length(t, e, 3) && send() && !send());
+    while (take()) {}
+    CHECK(got == sent && !gp_table_edge_set_length(t, e, 0));
+    std::printf("%s runs counted by the table's own, and no packet lost in %llu over three lengths\n", got == sent ? "ok  " : "FAIL", (unsigned long long)sent);
+    gp_table_destroy(t);
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -104,6 +150,7 @@ int main(int argc, char** argv) {
     fs::create_directories(work);
     const fs::path page = argc > 2 ? fs::path(argv[2]) : work / "page.html";
     cost(1500);
+    runs_and_length();
     const std::string row = headless_rows::build_named("canvas_row", work / "module_library");
     if (row.empty()) { std::printf("FAIL the canvas row did not build\n"); return 1; }
 

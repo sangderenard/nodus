@@ -443,6 +443,13 @@ int32_t gp_table_edge_get_tensor_spec(GP_TableContext* ctx, int32_t edge_idx, GP
 // Change the retention policy in place at a quiescent graph boundary.
 // No samples, reader positions, or shared FIFO bindings are replaced.
 int32_t gp_table_edge_set_keep(GP_TableContext* ctx, int32_t edge_idx, int32_t keep);
+// The queue's length (its slots) on a running graph, at a quiescent boundary: nothing unread is lost, and a queue made
+// shorter than what it holds refuses writes until it has drained. 0 below what it keeps, or for a device's ring.
+int32_t gp_table_edge_set_length(GP_TableContext* ctx, int32_t edge_idx, int32_t length);
+// Around one run of a table's rows on this thread, so the edge meter counts packets by the table's own runs. A table may
+// step another inside its run: begin answers the run it interrupts, for end.
+unsigned long long gp_table_run_begin(void);
+void gp_table_run_end(unsigned long long outer);
 
 // Enable or disable simulator stepping for this table. When disabled the
 // table's `RopeSim` will not be advanced by table-side ticks. Defaults to enabled (1).
@@ -783,7 +790,10 @@ typedef struct GP_EdgeMeterTotals {
     uint64_t full_ticks;     // feeds that found it full
     uint32_t occupancy, slots;
     uint32_t flags;          // GP_MetaRecordFlag, GP_EDGE_METER_TENSOR
-    uint32_t reserved;
+    uint32_t most;           // the most packets one run of the reading table took
+    // By the reading table's own runs: those that took from here; of these, those that found several packets waiting, and
+    // those that left some of what they had found; the packets found and taken, summed over the runs that took.
+    uint64_t turns, several, left, found, taken;
 } GP_EdgeMeterTotals;
 enum { GP_EDGE_METER_TENSOR = 16 };
 // on != 0 listens to every edge the table has now (again after edges were added); 0 stops. Returns edges listened to.

@@ -46,7 +46,9 @@ struct EdgeTensorFifo {
         int32_t type_id = -1;                              // schema id
         std::unique_ptr<ReaderEntry[]> readers;
         size_t stride = 1;
-        size_t slots = 1;
+        size_t slots = 1;        // the ring's own size, which places a sequence number
+        size_t limit = 1;        // the queue's length: a write that would leave more unread is refused. At most `slots`,
+                                 // which stays larger only while a shortened queue still holds more than its length
         size_t top_k = 0;
         std::atomic<float> write_friction{0.0f};
         std::atomic<float> read_friction{0.0f};
@@ -61,6 +63,18 @@ struct EdgeTensorFifo {
         // writes refused because the ring was full, and writes that made room by dropping the oldest unread slots.
         std::atomic<uint64_t> refused_pushes{0};
         std::atomic<uint64_t> dropped_pushes{0};
+        // While the edge meter listens: what the reading table finds and takes at each of its own runs (table_run),
+        // not at the scheduler's ticks. One table reads an edge, so the counts have one writer.
+        struct Runs {
+            std::atomic<bool> on{false};
+            std::atomic<uint64_t> turns{0};     // runs that took from here
+            std::atomic<uint64_t> several{0};   // of those, runs that found more than one packet waiting
+            std::atomic<uint64_t> left{0};      // of those, runs that did not take all they had found
+            std::atomic<uint64_t> found{0};     // packets waiting at a run's first take, summed over turns
+            std::atomic<uint64_t> taken{0};
+            std::atomic<uint32_t> most{0};      // the most one run took
+            uint64_t run = 0, held = 0, got = 0;
+        } runs;
         // A wheel (top_k > 0) on an edge of tensor handles: each handle it overwrites before any reader took it, kept
         // here until the reading table takes them (take_overwritten) and hands them to its Returns row (owner,
         // 2026-11-23: "an edge wheel hands the tensors it overwrites to the trash mint"). A handle is a loan: dropped
@@ -236,7 +250,7 @@ struct EdgeTensorFifo {
             stride_local *= static_cast<size_t>(std::max<int32_t>(1, d));
         }
         impl->stride = std::max<size_t>(1, stride_local);
-        impl->slots = std::max<size_t>(1, slot_count);
+        impl->slots = impl->limit = std::max<size_t>(1, slot_count);
         impl->top_k = topk;
         impl->elem_size = std::max<size_t>(1, elem_size_bytes);
         impl->type_id = type_id_in;
@@ -364,6 +378,67 @@ struct EdgeTensorFifo {
     }
     gp_mem_backend_handle_t get_storage_backend() const {
         return impl ? impl->storage_handle : nullptr;
+    }
+
+    // The queue's length on a running graph, at a quiescent boundary. No packet is lost: what is unread moves to the new
+    // ring, every sequence number and reader stays, and a queue made shorter than what it holds takes no more until it
+    // has drained below its new length. Refused below the newest it keeps, and for a ring in a device's memory.
+    bool set_length(size_t length) {
+        if (!impl || !impl->configured || !length || length < impl->top_k || impl->backend) return false;
+        if (length == impl->limit) return true;
+        const uint64_t head = impl->write_seq.load(std::memory_order_acquire);
+        const size_t ring = std::max<size_t>(length, static_cast<size_t>(head - std::min(head, min_reader_seq(head))));
+        if (ring != impl->slots) {
+            const size_t bytes = impl->stride * impl->elem_size;
+            gp_mem_backend_handle_t made = nullptr;
+            std::unique_ptr<std::atomic<uint64_t>[]> tags;
+            try { tags.reset(new std::atomic<uint64_t>[ring]); } catch (...) { return false; }
+            for (size_t i = 0; i < ring; ++i) tags[i].store(0, std::memory_order_relaxed);
+            made = gp_mem_backend_create_host(ring * bytes);
+            void* to = made ? gp_mem_backend_map_or_null(made) : nullptr;
+            const void* from = to && impl->storage_handle ? gp_mem_backend_map_or_null(impl->storage_handle) : nullptr;
+            if (from) {
+                std::memset(to, 0, ring * bytes);
+                for (uint64_t seq = head - std::min<uint64_t>(head, std::min(ring, impl->slots)); seq < head; ++seq) {
+                    const size_t at = static_cast<size_t>(seq % impl->slots), put = static_cast<size_t>(seq % ring);
+                    if (impl->slot_seq[at].load(std::memory_order_acquire) != seq + 1) continue;
+                    std::memcpy(static_cast<uint8_t*>(to) + put * bytes, static_cast<const uint8_t*>(from) + at * bytes, bytes);
+                    tags[put].store(seq + 1, std::memory_order_relaxed);
+                }
+                gp_mem_backend_unmap(impl->storage_handle);
+            }
+            if (to) gp_mem_backend_unmap(made);
+            if (!from) { if (made) gp_mem_backend_release(made); return false; }
+            impl->release_storage();
+            impl->storage_handle = made;
+            (void)gp_mem_backend_pin_fixed_cpu_buffer(made);
+            impl->slot_seq = std::move(tags);
+            impl->slots = ring;
+        }
+        impl->limit = length;
+        impl->cv.notify_all();
+        impl->signal(false);
+        return true;
+    }
+
+    // The run of a table this thread is in (gp_table_run_begin), 0 outside one. A packet taken outside a run is no
+    // table's and is not counted.
+    static inline thread_local uint64_t table_run = 0;
+    void count_taken(uint64_t next) {
+        auto& r = impl->runs;
+        if (!r.on.load(std::memory_order_relaxed) || !table_run) return;
+        const auto add = [](auto& v, uint64_t n) { v.store(v.load(std::memory_order_relaxed) + n, std::memory_order_relaxed); };
+        if (r.run != table_run) {
+            r.run = table_run;
+            r.got = 0;
+            r.held = impl->write_seq.load(std::memory_order_acquire) - (next - 1);
+            add(r.turns, 1); add(r.found, r.held);
+            if (r.held > 1) { add(r.several, 1); add(r.left, 1); }   // until it has taken them all
+        }
+        ++r.got;
+        add(r.taken, 1);
+        if (r.got == r.held && r.held > 1) add(r.left, ~uint64_t(0));
+        if (r.got > r.most.load(std::memory_order_relaxed)) r.most.store(static_cast<uint32_t>(r.got), std::memory_order_relaxed);
     }
 
     size_t elem_count() const { return impl ? impl->stride : 0; }
@@ -803,6 +878,7 @@ public:
                        std::atomic<float>& phase) {
         if (!impl || impl->slots == 0) return;
         impl->signal(&last_seq==&impl->last_write_seq);
+        if (&last_seq == &impl->last_read_seq) count_taken(seq);
         uint64_t prev = last_seq.exchange(seq, std::memory_order_relaxed);
         if (seq <= prev) return;
         uint64_t delta = seq - prev;
@@ -856,7 +932,7 @@ public:
         uint64_t head = impl->write_seq.load(std::memory_order_acquire);
         uint64_t min_seq = min_reader_seq(head);
         uint64_t used = (head >= min_seq) ? (head - min_seq) : 0;
-        float fill = static_cast<float>(used) / static_cast<float>(impl->slots);
+        float fill = static_cast<float>(used) / static_cast<float>(impl->limit);
         out_fill = std::clamp(fill, 0.0f, 1.0f);
         out_head_phase = static_cast<float>(head % static_cast<uint64_t>(impl->slots)) / static_cast<float>(impl->slots);
         out_tail_phase = static_cast<float>(min_seq % static_cast<uint64_t>(impl->slots)) / static_cast<float>(impl->slots);
@@ -869,7 +945,7 @@ public:
         uint64_t head = impl->write_seq.load(std::memory_order_acquire);
         uint64_t min_seq = min_reader_seq(head);
         uint64_t used = (seq >= min_seq) ? (seq - min_seq) : 0;
-        return used >= static_cast<uint64_t>(impl->slots);
+        return used >= static_cast<uint64_t>(impl->limit);
     }
 
     // One published slot's bytes, read the way pop() reads them.
@@ -933,9 +1009,9 @@ public:
         uint64_t head = impl->write_seq.load(std::memory_order_acquire);
         uint64_t min_seq = min_reader_seq(head);
         uint64_t used = (seq >= min_seq) ? (seq - min_seq) : 0;
-        if (used < static_cast<uint64_t>(impl->slots)) return true;
+        if (used < static_cast<uint64_t>(impl->limit)) return true;
         if (impl->top_k == 0) { impl->refused_pushes.fetch_add(1, std::memory_order_relaxed); return false; }
-        uint64_t window = std::min<uint64_t>(static_cast<uint64_t>(impl->top_k), static_cast<uint64_t>(impl->slots));
+        uint64_t window = std::min<uint64_t>(static_cast<uint64_t>(impl->top_k), static_cast<uint64_t>(impl->limit));
         uint64_t target_min = (window > 0 && seq >= (window - 1)) ? (seq - (window - 1)) : 0;
         if (target_min <= min_seq) { impl->refused_pushes.fetch_add(1, std::memory_order_relaxed); return false; }
         auto ownership = wheel_ownership();
@@ -949,7 +1025,7 @@ public:
         impl->dropped_pushes.fetch_add(1, std::memory_order_relaxed);
         min_seq = min_reader_seq(head);
         used = (seq >= min_seq) ? (seq - min_seq) : 0;
-        if (used >= static_cast<uint64_t>(impl->slots)) { impl->refused_pushes.fetch_add(1, std::memory_order_relaxed); return false; }
+        if (used >= static_cast<uint64_t>(impl->limit)) { impl->refused_pushes.fetch_add(1, std::memory_order_relaxed); return false; }
         return true;
     }
 

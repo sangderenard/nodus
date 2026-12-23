@@ -61,7 +61,7 @@ class GraphTest(unittest.TestCase):
                 return 1, 77
         good = {"canvas": 0, "index": 1, "from": "b", "to": "a", "set": {"on_change": 1}}
         self.assertEqual(graph.edit_contract(ENTRY, good, Port)[0], 200)
-        self.assertEqual(sent, [(graph.APPLY, 77, [(0, 1, -2, 1, -2, -2)], graph.TRIAL_TICKS)])
+        self.assertEqual(sent, [(graph.APPLY, 77, [(0, 1, -2, 1, -2, -2, -2)], graph.TRIAL_TICKS)])
         sent.clear()
         for word, command in (("keep", graph.CONFIRM), ("undo", graph.REVERT)):
             sent.clear()
@@ -73,7 +73,7 @@ class GraphTest(unittest.TestCase):
         self.assertEqual(graph.edit_contract(ENTRY, {"tables": [{**table, "set": {"mode": 3, "clock": 1}}]}, Port)[0], 200)
         self.assertEqual(sent, [(graph.APPLY, 77, [], graph.TRIAL_TICKS, (0, 1, 3, -2, -2, 1))])
         self.assertEqual(graph.edit_contract(ENTRY, {**good, "tables": [{**table, "set": {"mode": -1}}]}, Port)[0], 200)
-        self.assertEqual(sent[1], (graph.APPLY, 77, [(0, 1, -2, 1, -2, -2)], graph.TRIAL_TICKS, (0, 1, -1, -2, -2, -2)))
+        self.assertEqual(sent[1], (graph.APPLY, 77, [(0, 1, -2, 1, -2, -2, -2)], graph.TRIAL_TICKS, (0, 1, -1, -2, -2, -2)))
         sent.clear()
         for bad, status in (({**table, "name": "a", "set": {"mode": 3}}, 409), ({**table, "module": 7, "set": {"mode": 3}}, 409),
                             ({**table, "set": {"mode": 4}}, 400), ({**table, "set": {"clock": 50}}, 400), (table, 400)):
@@ -84,13 +84,13 @@ class GraphTest(unittest.TestCase):
         sent.clear()
         for bad, status in (({**good, "from": "a"}, 409), ({**good, "index": 9}, 409), ({**good, "index": -1}, 409),
                             ({**good, "set": {"empty": 9}}, 400), ({**good, "set": {"slots": 1}}, 400),
-                            ({**good, "set": {"plugged": 0}}, 400), ({}, 400)):
+                            ({**good, "set": {"plugged": 0}}, 400), ({**good, "set": {"length": 0}}, 400), ({}, 400)):
             self.assertEqual(graph.edit_contract(ENTRY, bad, Port)[0], status, bad)
         self.assertEqual(sent, [])
 
     def test_defaults_are_what_differs_from_the_built_graph(self):
         plain = {"mode": -1, "skip": 0, "paused": 0, "clock": 0}
-        path = {"keep": 0, "on_change": 0, "empty": 0, "plugged": 1}
+        path = {"keep": 0, "on_change": 0, "empty": 0, "plugged": 1, "length": 8}
         sent = []
         class Port:
             topology = 77
@@ -106,7 +106,7 @@ class GraphTest(unittest.TestCase):
                 else:
                     sent.append((command, trial, list(tables), list(paths)))
                 return 1, 77
-        everything = (graph.APPLY, graph.TRIAL_TICKS, [(0, 0, -2, 0, -2, -2), (0, 1, -1, -2, -2, 0)], [(0, 0, 0, -2, -2, -2)])
+        everything = (graph.APPLY, graph.TRIAL_TICKS, [(0, 0, -2, 0, -2, -2), (0, 1, -1, -2, -2, 0)], [(0, 0, 0, -2, -2, -2, -2)])
         self.assertEqual(graph.edit_contract(ENTRY, {"do": "defaults"}, Port), (200, {"state": "trial", "tables": 2, "paths": 1}))
         self.assertEqual(sent.pop(), everything)
         b = {"canvas": 0, "module": 1, "name": "b"}
@@ -119,14 +119,14 @@ class GraphTest(unittest.TestCase):
         self.assertEqual(sent, [])
 
     def test_a_group_is_a_table_all_inside_it_and_their_paths(self):
-        reading = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+        reading = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2]
         entry = {"canvases": [{"id": 0, "tables": [{"name": "House", "kids": [1]}, {"name": "port", "kids": []}], "edges": [[1, 0, 0, 0, reading]]},
                               {"id": 1, "tables": [{"name": "House/a", "kids": [2]}, {"name": "House/b", "kids": []}], "edges": [[0, 1, 0, 0, reading]]},
                               {"id": 2, "tables": [{"name": "House/a/c", "kids": []}], "edges": []}],
-                 "wires": [[2, 0, 0, 1, 0, 0, [0] * 11, 4, 1]]}
+                 "wires": [[2, 0, 0, 1, 0, 0, [0] * 12, 4, 1]]}
         house = {"canvas": 0, "module": 0, "name": "House", "inside": True, "ends": "both"}
         self.assertEqual((sorted(graph.group_of(entry, house)[0]), graph.group_of(entry, house)[1]),
-                         ([(0, 0), (1, 0), (1, 1), (2, 0)], {(0, 0): 2, (1, 0): 2, (-1, 4): 0}))
+                         ([(0, 0), (1, 0), (1, 1), (2, 0)], {(0, 0): (2, 2), (1, 0): (2, 2), (-1, 4): (0, 0)}))
         self.assertEqual(set(graph.group_of(entry, {**house, "ends": "in"})[1]), {(0, 0), (1, 0)})
         self.assertEqual(graph.group_of(entry, {**house, "inside": False, "ends": "out"}), ([(0, 0)], {}))
         self.assertIsNone(graph.group_of(entry, {**house, "name": "port"}))
@@ -143,7 +143,11 @@ class GraphTest(unittest.TestCase):
         ask = {"do": "group", "group": house, "set": {"mode": 3}, "ways": {"keep": 4}}
         self.assertEqual(graph.edit_contract(entry, ask, Port)[1], {"state": "trial", "group": True, "tables": 4, "paths": 2})
         self.assertEqual(sent.pop(), (graph.APPLY, graph.TRIAL_TICKS, [(c, m, 3, -2, -2, -2) for c, m in ((0, 0), (1, 0), (1, 1), (2, 0))],
-                                      [(0, 0, 2, -2, -2, -2), (1, 0, 2, -2, -2, -2)]))
+                                      [(0, 0, 2, -2, -2, -2, -2), (1, 0, 2, -2, -2, -2, -2)]))
+        # A queue made shorter than what it keeps keeps only that many; a longer one leaves it.
+        for length, keep in ((1, 1), (9, -2)):
+            graph.edit_contract(entry, {"do": "group", "group": house, "ways": {"length": length}}, Port)
+            self.assertEqual(sent.pop()[3][0], (0, 0, keep, -2, -2, -2, length))
         for bad in ({"set": {}, "ways": {}}, {"set": {"mode": 9}}, {"ways": {"plugged": 0}}):
             self.assertEqual(graph.edit_contract(entry, {"do": "group", "group": house, **bad}, Port)[0], 400)
         self.assertEqual(sent, [])

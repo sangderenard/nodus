@@ -1120,6 +1120,10 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
         // Skip modules that have no table or are marked to skip entirely by canvas UI
         if (!mod.table) return;
         if (mod.module_skip != 0) return;
+        struct Run {   // the packets its rows take are this run's
+            const unsigned long long outer = gp_table_run_begin();
+            ~Run() { gp_table_run_end(outer); }
+        } const run;
         // Handle per-module execution cadence (exec_skip_count): manager maintains a persistent
         // counter per module and only executes the module once every (exec_skip_count+1) frames.
         if (mod.module_idx >= 0) {

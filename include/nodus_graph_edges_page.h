@@ -29,12 +29,19 @@ function pathsOf(p){ if(p.paths) return p.paths; const out=[], count={};
     let key=a.key+'|'+ca+'>'+b.key+'|'+cb; count[key]=(count[key]||0)+1; if(count[key]>1) key+='#'+count[key];
     out.push({a,b,ca,cb,wire,key,canvas,index,plugged,on:!!(r[0]&1),tensor:!!(r[0]&2),joined:!!(r[0]&4),feeds:r[1],writes:r[2],reads:r[3],bytes:r[4],refused:r[5],
       dropped:r[6],mean:r[7],full:r[8],now:r[9],slots:r[10],keep:r[11],change:r[12],empty:r[13],delay:r[14],
+      turns:r[15]||0,several:r[16]||0,left:r[17]||0,found:r[18]||0,taken:r[19]||0,most:r[20]||0,
       pps:per(r[2]),bps:per(r[4]),
       // Full is a queue that would refuse the next packet; one kept at its latest few never does, its loss is `dropped`.
       fullShare:r[1]?r[8]/r[1]:0, alert:r[5]>0||(r[1]>0&&r[8]/r[1]>.5&&r[2]>0&&!r[11])}); };
   p.canvases.forEach(c=>c.edges.forEach((e,i)=>add(c.tables[e[0]],c.tables[e[1]],e[2],e[3],e[4],false,c.id,i)));
   p.wires.forEach((w,i)=>add(p.canvases[w[0]]&&p.canvases[w[0]].tables[w[1]],p.canvases[w[2]]&&p.canvases[w[2]].tables[w[3]],w[4],w[5],w[6],true,-1,w[7]===undefined?i:w[7],w[8]));
   p.pathBy={}; out.forEach(e=>p.pathBy[e.key]=e); return p.paths=out; }
+// How a table takes its queue, by its own runs and not by the house's tick: a run that finds several packets waiting and
+// takes them all is greedy; one that leaves some, run after run, works through them serially.
+const habit=e=>!e.turns?'':e.several<8?'rarely more than one waiting':e.left<=.05*e.several?'greedy':e.most===1?'one at a time':e.left>=.5*e.several?'takes some, leaves some':'mostly greedy';
+const queueText=e=>!e.turns?(e.mean>0?'no run took from it, though packets wait':'no run took from it'):(e.found/e.turns).toFixed(1)+' waiting at a run, takes '+(e.taken/e.turns).toFixed(1)+' (most '+e.most+')'+
+  (e.several?', leaves some '+(100*e.left/e.several).toFixed(0)+'% of the times several wait':'')+': '+habit(e);
+const passed=e=>Math.max(0,e.found-e.taken);   // packets found waiting and left, summed over runs
 const metered=p=>!!p&&pathsOf(p).some(e=>e.on);
 // The binary tree. Inside a canvas, tables and the canvases they hold are paired round by round, the most connected
 // first, so tables that talk sit on near branches. It uses only which cables exist, never their traffic: the same
@@ -180,13 +187,14 @@ R"JS(  function overlay(){ stale=false; [o2,n2].forEach(g=>{ g.setTransform(dpr,
     if(room>46||near.size&&near.size<=80) dots.reverse().forEach(([t,q])=>{ if(near.has(t)||!focus&&room>46&&q[2]>-.2) label(t.name.split('/').pop().slice(0,34),q[0]+7,q[1],false); }); }
   const settings=e=>'queue '+e.slots+(e.keep?', keeps the latest '+e.keep:', keeps all')+(e.change?', delta-only':'')+(e.delay?', delay '+e.delay:'')+', when empty: '+(EMPTY[e.empty]||e.empty);
   const reading=(e,tag)=>!e?tag+': no such path':!e.on?tag+': not metered   '+settings(e):tag+': '+metric(e.pps)+' packets/s   '+metric(e.bps)+' B/s'+(e.writes?' ('+metric(e.bytes/e.writes)+' B each)':'')+
-    '   waiting '+e.mean.toFixed(1)+' of '+e.slots+' on average, full '+(100*e.fullShare).toFixed(1)+'% of ticks   refused '+e.refused+'   dropped '+e.dropped+'   ['+settings(e)+']';
+    '   waiting '+e.mean.toFixed(1)+' of '+e.slots+' on average, full '+(100*e.fullShare).toFixed(1)+'% of ticks   refused '+e.refused+'   dropped '+e.dropped+'\n'+(tag==='now'?'':tag+': ')+queueText(e)+'   ['+settings(e)+']';
   function tell(){ const f=focus; if(!f){ info.textContent='Drag turns the sphere, wheel zooms, right-drag moves. Hover a path or a table; click to hold it, Escape lets go.'; return; }
     if(f.path){ const e=f.path; info.textContent=e.a.name+' '+port(e.a,e.ca)+'  ->  '+e.b.name+' '+port(e.b,e.cb)+(e.wire?(!e.plugged?'  (wire, pulled out)':e.joined?'  (joined wire)':'  (wire between canvases)'):'')+'\n'+
       reading(e,peer?'B':'now')+(peer?'\n'+reading(was(e),'A'):''); return; }
     if(f.table){ const t=f.table, of=paths.filter(e=>e.a===t||e.b===t), sum=(k,d)=>of.filter(e=>e[d]===t).reduce((a,e)=>a+e[k],0);
       info.textContent=t.name+'\nmode '+MODE[t.mode]+'   '+ms(perTick(p,t))+' a game tick'+(peer&&peer.byKey[t.key]?' (A: '+ms(perTick(peer,peer.byKey[t.key]))+')':'')+'   '+(p.ticks?(t.runs/p.ticks).toFixed(2):0)+' runs a game tick'+(t.runs?', '+(1e6*t.s/t.runs).toFixed(1)+' us each':'')+'   '+of.length+' paths   in '+metric(sum('pps','b'))+' packets/s '+metric(sum('bps','b'))+
-        ' B/s   out '+metric(sum('pps','a'))+' packets/s '+metric(sum('bps','a'))+' B/s\nrows: '+t.rows.join(' | '); return; }
+        ' B/s   out '+metric(sum('pps','a'))+' packets/s '+metric(sum('bps','a'))+' B/s\n'+(()=>{ const q=of.filter(e=>e.b===t&&e.turns).sort((a,b)=>passed(b)-passed(a)), got=q.reduce((a,e)=>a+e.taken,0), out=of.filter(e=>e.a===t).reduce((a,e)=>a+e.writes,0);
+        return (t.runs?'each run of its own: takes '+(got/t.runs).toFixed(2)+' packets, sends '+(out/t.runs).toFixed(2)+'   ':'')+(q.length?'worst queue: '+port(t,q[0].cb)+' '+queueText(q[0]):''); })()+'\nrows: '+t.rows.join(' | '); return; }
     info.textContent=f.set.size+' paths whose tables match'; }
   // What is looked at is kept by name, so the next readings find it again.
   function look(f,hold){ if(!f||!focus||f.table!==focus.table){ kept.inside=false; kept.side='both'; } kept.held=!!f&&!!hold; kept.focus=!f||f.set?null:f.path?{path:f.path.key}:{table:f.table.key};
@@ -209,7 +217,7 @@ R"JS(  function overlay(){ stale=false; [o2,n2].forEach(g=>{ g.setTransform(dpr,
   window.onkeydown=v=>{ if(v.key==='Escape'){ find.value=''; look(null); fill(); } };
 )JS"
 R"JS(  // The same readings as a table: every number the picture encodes.
-  const orders=(peer?[['d','Largest change']]:[]).concat([['bps','Bytes/s'],['pps','Packets/s'],['alert','Full or refusing'],['time','Time cost']]);
+  const orders=(peer?[['d','Largest change']]:[]).concat([['bps','Bytes/s'],['pps','Packets/s'],['alert','Full or refusing'],['time','Time cost'],['queue','Queue habits']]);
   if(sort.length!==orders.length){ const old=sort.value; sort.length=0; orders.forEach(([v,t])=>sort.add(new Option(t,v))); if(orders.some(o=>o[0]===old)&&!peer) sort.value=old; }
   function fill(){ const word=find.value.trim().toLowerCase(), k=sort.value, body=[];
     let of=paths.filter(e=>e.on&&(!word||(e.a.name+' '+e.b.name).toLowerCase().includes(word))); if(k==='alert') of=of.filter(e=>e.alert);
@@ -223,6 +231,11 @@ R"JS(  // The same readings as a table: every number the picture encodes.
     if(k==='time'){ const old=t=>peer&&peer.byKey[t.key]?perTick(peer,peer.byKey[t.key]):0, leaf=p.all.filter(t=>!t.kids.length&&(!word||t.name.toLowerCase().includes(word))), v=t=>peer?perTick(p,t)-old(t):perTick(p,t);
       line(['Table, by time a game tick',peer?'change':'time','runs/tick'],true); leaf.sort((a,b)=>Math.abs(v(b))-Math.abs(v(a))).slice(0,150).forEach(t=>{ const r=line([t.name.split('/').pop()+(t.mode===3?' (Free)':''),(peer?(v(t)>=0?'+':'-'):'')+ms(Math.abs(v(t))),p.ticks?(t.runs/p.ticks).toFixed(1):'0']);
         r.cells[0].style.boxShadow='inset 3px 0 '+css(mix(costShade(perTick(p,t)),COST)); r.title=t.name; r.style.cursor='pointer'; r.onclick=()=>{ look({table:t},true); editor(); }; }); rows.replaceChildren(...body); return; }
+    // How each table takes each queue it reads, by its own runs: those that leave the most behind first.
+    if(k==='queue'){ const read=of.filter(e=>e.turns); read.sort((a,b)=>passed(b)-passed(a)||b.found/b.turns-a.found/a.turns);
+      line(['Reader \u2190 writer, by its own runs','waiting/run','takes/run'],true); read.slice(0,150).forEach(e=>{ const n=t=>t.name.split('/').pop(), slow=e.several>=8&&e.left>=.5*e.several, r=line([(slow?'\u26a0 ':'')+n(e.b)+' \u2190 '+n(e.a),(e.found/e.turns).toFixed(1),(e.taken/e.turns).toFixed(1)]);
+        r.cells[0].style.boxShadow='inset 3px 0 '+css(slow?ALERT:colour(e)); r.title=e.b.name+' '+port(e.b,e.cb)+' <- '+e.a.name+'\n'+queueText(e); r.style.cursor='pointer'; r.onclick=()=>{ look({path:e},true); editor(); }; });
+      if(!read.length) line(['No run has taken a packet yet.','','']); rows.replaceChildren(...body); return; }
     line(['Path',peer?'B/s change':'B/s','Pkt/s'],true);
     of.slice(0,150).forEach(e=>{ const n=t=>t.name.split('/').pop(), v=delta(e), r=line([(e.alert?'\u26a0 ':'')+n(e.a)+' \u2192 '+n(e.b),peer?(v>=0?'+':'-')+metric(Math.abs(v)):metric(e.bps),metric(e.pps)]);
       r.cells[0].style.boxShadow='inset 3px 0 '+css(colour(e))+(e.alert?',inset 6px 0 '+css(ALERT):''); r.title=e.a.name+' -> '+e.b.name; r.style.cursor='pointer'; r.onclick=()=>{ look({path:e},true); editor(); }; });
@@ -258,11 +271,11 @@ R"JS(  // What is held can be changed: a table's running, or a path's contract w
         each('mode','Run mode',RUNS); each('clock','When Free',[['as its ports allow',0],['once a frame',1],['every 10 ms',10000],['every 100 ms',100000],['every second',1000000]],v=>'every '+v+' us');
         each('skip','Runs',[['every tick',0],['every 2nd tick',1],['every 4th tick',3],['every 8th tick',7],['every 60th tick',59]],v=>'every '+(v+1)+' ticks'); each('paused','State',[['running',0],['paused',1]]);
         pick('Paths',[['inputs','in'],['outputs','out'],['inputs and outputs','both']],kept.side,v=>{ kept.side=v; });
-        choose(ways,'keep','Keep',leave.concat([['all',0],['latest 1',1],['latest 2',2],['latest 4',4]]),-2); choose(ways,'on_change','Send',leave.concat([['every packet',0],['only changes',1]]),-2);
+        choose(ways,'length','Queue length',leave.concat([[1,1],[2,2],[4,4],[8,8],[16,16],[32,32],[64,64],[128,128],[256,256],[1024,1024]]),-2); choose(ways,'keep','Keep',leave.concat([['all',0],['latest 1',1],['latest 2',2],['latest 4',4]]),-2); choose(ways,'on_change','Send',leave.concat([['every packet',0],['only changes',1]]),-2);
         choose(ways,'empty','When empty',leave.concat(EMPTY.map((t,i)=>[t,i]).filter(o=>o[1]!==3)),-2);
         send(()=>({do:'group',group:group(t),set,ways})); }); return; }
     const e=held.path, set={}, ends=[{},{}];
-    if(e.slots>0){ choose(set,'keep','Keeps',[['all',0]].concat([1,2,4,8].filter(n=>n<=e.slots).map(n=>['latest '+n,n])),e.keep,v=>'latest '+v); choose(set,'on_change','Sends',[['every packet',0],['only changes',1]],e.change?1:0);
+    if(e.slots>0){ choose(set,'length','Queue length',[[1,1],[2,2],[4,4],[8,8],[16,16],[32,32],[64,64],[128,128],[256,256],[1024,1024]],e.slots); choose(set,'keep','Keeps',[['all',0]].concat([1,2,4,8].map(n=>['latest '+n,n])),e.keep,v=>'latest '+v); choose(set,'on_change','Sends',[['every packet',0],['only changes',1]],e.change?1:0);
       choose(set,'empty','When empty',EMPTY.map((t,i)=>[t,i]),e.empty); if(e.wire) choose(set,'plugged','Wire',[['plugged in',1],['pulled out',0]],e.plugged); } else add('span','This path has no queue to change.');
     [e.a].concat(e.b===e.a?[]:[e.b]).forEach((t,i)=>choose(ends[i],'mode',short(t).slice(0,24)+' runs',RUNS,t.mode));
     send(()=>{ const body={tables:[e.a,e.b].map((t,i)=>({...place(t),set:ends[i]})).filter(x=>Object.keys(x.set).length)}; return Object.keys(set).length?{...body,canvas:e.canvas,index:e.index,from:e.a.name,to:e.b.name,set}:body; }); }

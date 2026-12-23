@@ -157,7 +157,7 @@ struct NodusHeadlessGraph {
     // The last graph policy change (graph_policy.h), at the top of a tree: what each changed setting was, while the
     // change is on trial, and the tick the trial ends.
     struct PolicySetting {
-        enum Kind : int32_t { keep, on_change, empty, skip, clock, mode, paused, plugged };
+        enum Kind : int32_t { keep, on_change, empty, skip, clock, mode, paused, plugged, length };
         Kind kind;
         NodusHeadlessGraph* canvas;   // null: a tree wire's own setting, `a` its index
         NodusHeadlessGraph *from, *to;   // the canvases whose tables the setting reaches
@@ -1127,7 +1127,7 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
                 int32_t kind = -1, from_contact = -1, to_contact = -1, value = 0;
                 std::string from, to;
                 if (!(ss >> kind >> std::quoted(from) >> from_contact >> std::quoted(to) >> to_contact >> value) || kind < 0 ||
-                    kind > NodusHeadlessGraph::PolicySetting::plugged) {
+                    kind > NodusHeadlessGraph::PolicySetting::length) {
                     std::fprintf(stderr, "nodus_headless_load_file: malformed record: %s\n", line.c_str());
                     return 0;
                 }
@@ -3510,6 +3510,7 @@ struct TimingObservation {
         r.feeds = t.feeds; r.writes = t.writes; r.reads = t.reads; r.bytes = t.bytes; r.refused = t.refused;
         r.dropped = t.dropped; r.occupancy_sum = t.occupancy_sum; r.full_ticks = t.full_ticks;
         r.occupancy = t.occupancy; r.slots = t.slots;
+        r.turns = t.turns; r.several = t.several; r.left = t.left; r.found = t.found; r.taken = t.taken; r.most = t.most;
         r.metered = true; r.tensor = (t.flags & GP_EDGE_METER_TENSOR) != 0;
         return r;
     }
@@ -3806,12 +3807,15 @@ using PolicySetting = NodusHeadlessGraph::PolicySetting;
 bool set_policy(NodusHeadlessGraph* top, const PolicySetting& s, int32_t value) {
     switch (s.kind) {
     case PolicySetting::keep:
+    case PolicySetting::length: {
+        const auto set = s.kind == PolicySetting::keep ? gp_table_edge_set_keep : gp_table_edge_set_length;
         if (!s.canvas) {   // a reseated wire has a fresh FIFO: the one it has now
             int32_t slot = -1;
             auto* fifo = wire_fifo(top, top->tree_wire_ends[size_t(s.a)], &slot);
-            return gp_table_edge_set_keep(fifo, slot, value) != 0;
+            return set(fifo, slot, value) != 0;
         }
-        return gp_table_edge_set_keep(static_cast<GP_TableContext*>(const_cast<void*>(s.fifo)), s.slot, value) != 0;
+        return set(static_cast<GP_TableContext*>(const_cast<void*>(s.fifo)), s.slot, value) != 0;
+    }
     case PolicySetting::on_change:
         return s.canvas ? gp_table_edge_set_delta_mode(static_cast<GP_TableContext*>(const_cast<void*>(s.fifo)), s.slot, value) != 0
                         : nodus_headless_set_wire_on_change(top, s.a, value) != 0;
@@ -3910,7 +3914,7 @@ void built_policy(NodusHeadlessGraph* top, const PolicyTopology& topology, nodus
             const auto [first, last] = paths.equal_range(std::make_pair(At{from, fm, from_contact}, At{to, tm, to_contact}));
             for (auto i = first; i != last; ++i) {
                 auto& e = p.paths[i->second];
-                (kind == PolicySetting::keep ? e.keep : kind == PolicySetting::on_change ? e.on_change : e.plugged) = value;
+                (kind == PolicySetting::keep ? e.keep : kind == PolicySetting::on_change ? e.on_change : kind == PolicySetting::length ? e.length : e.plugged) = value;
             }
         }
     }
@@ -4002,6 +4006,7 @@ nodus::graph_policy::Receipt run_graph_policy(NodusHeadlessGraph* top, const uin
             if (policy_path(top, topology, canvas, index, at)) {
                 p.keep = at.now.fifo.top_k; p.on_change = at.now.on_change; p.empty = at.now.empty;
                 p.plugged = at.now.plugged;
+                if (at.now.fifo.slots > 0) p.length = at.now.fifo.slots;
             }
             current->paths.push_back(p);
         };
@@ -4052,10 +4057,13 @@ nodus::graph_policy::Receipt run_graph_policy(NodusHeadlessGraph* top, const uin
         const auto& p = policy.paths[i];
         const size_t record = policy.tables.size() + i;
         if (!valid(p)) return finish(Status::out_of_range, record);
-        if (p.keep == kLeave && p.on_change == kLeave && p.empty == kLeave && p.plugged == kLeave) continue;
+        if (p.keep == kLeave && p.on_change == kLeave && p.empty == kLeave && p.plugged == kLeave && p.length == kLeave) continue;
         PolicyPath at;
-        if (!policy_path(top, topology, p.canvas, p.index, at) ||
-            (p.keep != kLeave && p.keep > at.now.fifo.slots) ||
+        const bool named = policy_path(top, topology, p.canvas, p.index, at);
+        const int32_t length = p.length == kLeave ? at.now.fifo.slots : p.length;
+        if (!named || (p.keep == kLeave ? length != at.now.fifo.slots && at.now.fifo.top_k > length : p.keep > length) ||
+            (length != at.now.fifo.slots && (length > kLongest || at.now.fifo.backend_type != GP_MEM_BACKEND_CPU ||
+                                             int64_t(length) * at.now.fifo.token_bytes > kLargestRing)) ||
             (p.empty == nodus::kPortEmptyHold && at.now.empty != p.empty && at.now.fifo.type_id == nodus_headless_abstract_tensor_type_id()) ||
             (p.plugged != kLeave && p.plugged != at.now.plugged && (p.canvas >= 0 || at.joined)))
             return finish(Status::out_of_range, record);
@@ -4064,6 +4072,7 @@ nodus::graph_policy::Receipt run_graph_policy(NodusHeadlessGraph* top, const uin
         const int32_t index = at.wire >= 0 ? at.wire : p.index;
         auto* reader = p.canvas >= 0 ? topology.canvases[size_t(p.canvas)] : at.to;
         want(PolicySetting::keep, owner, at.from, at.to, index, 0, at.fifo, at.slot, p.keep, at.now.fifo.top_k, record, &at);
+        want(PolicySetting::length, owner, at.from, at.to, index, 0, at.fifo, at.slot, p.length, at.now.fifo.slots, record, &at);
         want(PolicySetting::on_change, owner, at.from, at.to, index, 0, at.fifo, at.slot, p.on_change, at.now.on_change, record, &at);
         want(PolicySetting::empty, reader, reader, reader, at.to_module, at.to_contact, nullptr, 0, p.empty, at.now.empty, record);
         if (p.canvas < 0 && !at.joined)
@@ -4071,7 +4080,7 @@ nodus::graph_policy::Receipt run_graph_policy(NodusHeadlessGraph* top, const uin
     }
     // Two records asking one setting for different values: refused. The order is the one they are set in.
     const auto key = [](const PolicySetting& s) {
-        const bool stored = s.kind == PolicySetting::keep || s.kind == PolicySetting::on_change;
+        const bool stored = s.kind == PolicySetting::keep || s.kind == PolicySetting::on_change || s.kind == PolicySetting::length;
         return std::make_tuple(int32_t(s.kind), stored ? uintptr_t(s.fifo) : uintptr_t(s.canvas),
                                stored ? s.slot : s.a, stored ? 0 : s.b);
     };
@@ -4085,6 +4094,10 @@ nodus::graph_policy::Receipt run_graph_policy(NodusHeadlessGraph* top, const uin
                    settings.end());
     std::erase_if(settings, [](const PolicySetting& s) { return s.value == s.before; });
     if (settings.empty()) return finish(Status::done);
+    // A queue grows before what it keeps is set and shrinks after; undone in the opposite order, both hold again.
+    std::stable_partition(settings.begin(), settings.end(), [](const PolicySetting& s) {
+        return s.kind == PolicySetting::length && s.value > s.before;
+    });
 
     std::unordered_set<uint32_t> records;
     for (const auto& s : settings) {

@@ -535,7 +535,7 @@ static GP_TableEdgeTensorSpecTyped edge_fifo_to_table_spec(const EdgeTensorFifo&
     for (int32_t i = 0; i < spec.dim_count; ++i) {
         spec.dims[i] = fifo.shape[static_cast<size_t>(i)];
     }
-    spec.slots = fifo.impl ? static_cast<int32_t>(fifo.impl->slots) : 0;
+    spec.slots = fifo.impl ? static_cast<int32_t>(fifo.impl->limit) : 0;
     spec.top_k = fifo.impl ? static_cast<int32_t>(fifo.impl->top_k) : 0;
     spec.elem_size = fifo.impl
         ? static_cast<int32_t>(fifo.impl->elem_size)

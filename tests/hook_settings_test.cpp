@@ -151,6 +151,35 @@ void graph_policy(NodusHeadlessGraph* g, int target, int edge) {
     p.head = make(gp::Command::apply, topology).head;
     CHECK(is(call(g, p).receipt) == done && same(now()));
 
+    // A queue's length: longer, shorter, too short for what it keeps, undone and as built.
+    {
+        const auto length = [&](int32_t n, int32_t keep = gp::kLeave, uint32_t trial = 0) {
+            auto q = make(gp::Command::apply, topology, trial);
+            gp::Path x; x.canvas = 0; x.index = edge; x.length = n; x.keep = keep;
+            q.paths.push_back(x);
+            return is(call(g, q).receipt);
+        };
+        const auto at = [&] { return now().paths[e]; };
+        const int32_t first = was_e.length;
+        CHECK(first > 1 && length(first + 5, first + 5) == done && at().length == first + 5 && at().keep == first + 5);
+        CHECK(length(2) == range && at().length == first + 5);           // it keeps more than that
+        CHECK(length(2, 1) == done && at().length == 2 && at().keep == 1);
+        CHECK(length(0) == range && length(1 << 30) == range && length(2, 3) == range);
+        CHECK(length(40, 30, 2) == done && at().length == 40 && at().keep == 30);
+        for (int k = 0; k < 2; ++k) nodus_headless_step(g, 1.0 / 60.0);
+        CHECK(at().length == 2 && at().keep == 1 && built(g).paths[e].length == first);
+        const char* file = "hook_settings_length.canvas";
+        CHECK(nodus_headless_save_file(g, file));
+        auto* again = nodus_headless_create();
+        CHECK(nodus_headless_load_file(again, file));
+        CHECK(call(again, make(gp::Command::current, 0)).policy.paths[e].length == 2 && built(again).paths[e].length == first);
+        nodus_headless_destroy(again);
+        std::remove(file);
+        p = seen.policy;
+        p.head = make(gp::Command::apply, topology).head;
+        CHECK(is(call(g, p).receipt) == done && same(now()));
+    }
+
     // Through the hook port, from a table, while the target's worker is Free: the workers stop for the change.
     CHECK(nodus_headless_set_module_exec_mode(g, target, 3));
     for (int k = 0; k < 2; ++k) nodus_headless_step(g, 1.0 / 60.0);

@@ -76,6 +76,18 @@ bool meta_read_ring_record(EdgeTensorFifo& f, uint64_t seq, uint64_t* out) {
     return f.impl->slot_seq[slot].load(std::memory_order_acquire) == seq + 1;   // not overwritten while reading
 }
 
+// Counting what the reading table's runs take, from zero, or no longer.
+void count_runs(EdgeTensorFifo::Impl& i, bool on) {
+    auto& r = i.runs;
+    if (on == r.on.load(std::memory_order_relaxed)) return;   // a joined wire's store is in two tables
+    if (on) {
+        for (auto* v : {&r.turns, &r.several, &r.left, &r.found, &r.taken}) v->store(0, std::memory_order_relaxed);
+        r.most.store(0, std::memory_order_relaxed);
+        r.run = r.held = r.got = 0;
+    }
+    r.on.store(on, std::memory_order_release);
+}
+
 // One tick of the edge meter (caller holds feed_mu): the same FIFO header a member's record reads, kept as totals.
 void edge_meter_feed(GP_TableContext* ctx, GP_MetaGroup* mg) {
     const size_t count = std::min(mg->totals.size(), ctx->edge_fifos.size());
@@ -92,7 +104,7 @@ void edge_meter_feed(GP_TableContext* ctx, GP_MetaGroup* mg) {
         auto& i = *f.impl;
         t.flags = GP_META_FLAG_CONFIGURED;
         const uint64_t head = i.write_seq.load(std::memory_order_acquire);
-        t.slots = static_cast<uint32_t>(i.slots);
+        t.slots = static_cast<uint32_t>(i.limit);
         const uint64_t refused = i.refused_pushes.load(std::memory_order_relaxed);
         const uint64_t dropped = i.dropped_pushes.load(std::memory_order_relaxed);
         // The readers' table is walked only where something moved or is waiting: a quiet, drained edge costs a few loads.
@@ -104,7 +116,14 @@ void edge_meter_feed(GP_TableContext* ctx, GP_MetaGroup* mg) {
         t.reads += since(read, was.read);
         t.refused += since(refused, was.refused);
         t.dropped += since(dropped, was.dropped);
-        was = {head, read, refused, dropped};
+        if (was.fifo != &i) count_runs(i, true);   // a reseated wire's
+        was = {head, read, refused, dropped, &i};
+        t.turns = i.runs.turns.load(std::memory_order_relaxed);
+        t.several = i.runs.several.load(std::memory_order_relaxed);
+        t.left = i.runs.left.load(std::memory_order_relaxed);
+        t.found = i.runs.found.load(std::memory_order_relaxed);
+        t.taken = i.runs.taken.load(std::memory_order_relaxed);
+        t.most = i.runs.most.load(std::memory_order_relaxed);
         t.occupancy = static_cast<uint32_t>(std::min<uint64_t>(head - read, i.slots));
         t.occupancy_sum += t.occupancy;
         if (t.occupancy >= t.slots) { ++t.full_ticks; t.flags |= GP_META_FLAG_FULL; }
@@ -127,6 +146,8 @@ extern "C" int32_t gp_table_meter_edges(GP_TableContext* ctx, int32_t on) {
     GP_MetaGroup* mg = edge_meter_group(ctx);
     if (!on) {
         ctx->payload_meter.store(nullptr, std::memory_order_release);
+        for (size_t e = 0; mg && e < ctx->edge_fifos.size(); ++e)
+            if (auto& f = ctx->edge_fifos[e]; f.impl) count_runs(*f.impl, false);
         if (mg) gp_table_meta_destroy(ctx, mg);
         return 0;
     }
@@ -154,6 +175,8 @@ extern "C" int32_t gp_table_meter_edges(GP_TableContext* ctx, int32_t on) {
             mark.read = std::min(mark.head, f.min_reader_seq(mark.head));
             mark.refused = f.impl->refused_pushes.load(std::memory_order_relaxed);
             mark.dropped = f.impl->dropped_pushes.load(std::memory_order_relaxed);
+            mark.fifo = f.impl.get();
+            count_runs(*f.impl, true);
         }
         mg->marks.push_back(mark);
     }
@@ -218,7 +241,7 @@ extern "C" int32_t gp_table_meta_feed_tick(GP_TableContext* ctx, uint64_t tick_i
                 flags |= GP_META_FLAG_CONFIGURED;
                 const uint64_t head = impl->write_seq.load(std::memory_order_acquire);
                 const uint64_t tail = ef->min_reader_seq(head);
-                const uint64_t slots = static_cast<uint64_t>(impl->slots);
+                const uint64_t slots = static_cast<uint64_t>(impl->limit);
                 const uint64_t occupancy = std::min<uint64_t>(head >= tail ? head - tail : 0, slots);
                 const uint64_t refused = impl->refused_pushes.load(std::memory_order_relaxed);
                 const uint64_t dropped = impl->dropped_pushes.load(std::memory_order_relaxed);

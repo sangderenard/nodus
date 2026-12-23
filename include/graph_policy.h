@@ -30,7 +30,7 @@ namespace nodus::graph_policy {
 
 inline constexpr uint32_t kMagic = 0x3150474Eu;          // "NGP1"
 inline constexpr uint32_t kReceiptMagic = 0x3152474Eu;   // "NGR1"
-inline constexpr uint32_t kVersion = 1;
+inline constexpr uint32_t kVersion = 2;
 inline constexpr int32_t kLeave = -2;                    // this setting stays as it is
 
 enum class Command : uint32_t { current = 0, apply = 1, confirm = 2, revert = 3, built = 4 };
@@ -58,8 +58,11 @@ struct Path {
     int32_t on_change = kLeave;   // 1: the path advances only on a packet that differs from the last
     int32_t empty = kLeave;       // its reading port when it holds nothing (port_empty.h, 0..5)
     int32_t plugged = kLeave;     // a direct wire: 1 seated, 0 pulled
+    int32_t length = kLeave;      // the packets its queue holds before a write is refused; at least `keep`
 };
-static_assert(sizeof(Path) == 24);
+static_assert(sizeof(Path) == 28);
+inline constexpr int32_t kLongest = 65536;               // the most a queue is lengthened to, and the bytes its ring may take
+inline constexpr int64_t kLargestRing = int64_t(256) << 20;
 
 struct Policy {
     Head head;
@@ -90,7 +93,8 @@ inline bool valid(const Table& t) {
            (in(t.clock, 0, 1) || (t.clock >= 100 && t.clock <= 10000000));
 }
 inline bool valid(const Path& p) {
-    return in(p.keep, 0, INT32_MAX) && in(p.on_change, 0, 1) && in(p.empty, 0, 5) && in(p.plugged, 0, 1);
+    return in(p.keep, 0, INT32_MAX) && in(p.on_change, 0, 1) && in(p.empty, 0, 5) && in(p.plugged, 0, 1) &&
+           in(p.length, 1, INT32_MAX);
 }
 
 // Each record of `to` whose settings differ from the same record of `from`, with only those settings: applying it takes
@@ -106,7 +110,7 @@ inline Policy differing(const Policy& from, const Policy& to) {
         }
     };
     pick(from.tables, to.tables, out.tables, &Table::module, &Table::mode, &Table::skip, &Table::paused, &Table::clock);
-    pick(from.paths, to.paths, out.paths, &Path::index, &Path::keep, &Path::on_change, &Path::empty, &Path::plugged);
+    pick(from.paths, to.paths, out.paths, &Path::index, &Path::keep, &Path::on_change, &Path::empty, &Path::plugged, &Path::length);
     return out;
 }
 
