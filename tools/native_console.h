@@ -16,13 +16,15 @@
 // next save writes; port 0 lets the system pick; "route": true adds the front route row); link_dial and link_udp open a
 // dialed link and compose its tables (nodus_headless_compose_link_tables: the four rows in their own tables); link_send
 // pushes a tensor into the declared port <id>.send. graph_share lets the link's peer look at this graph; graph_view shows
-// the peer's in this one's report (include/graph_peer.h). run_canvas.py placed <id>.bulk and <id>.control, rows that no longer
+// the peer's in this one's report (include/graph_peer.h). link_buffer sizes a link's own buffer; cross_cable joins a table's
+// contact to a link of its own; worker_offer lets a link's peer run the named laws on this machine (include/law_worker.h). run_canvas.py placed <id>.bulk and <id>.control, rows that no longer
 // exist since the four-row split.
 #pragma once
 
 #include "contract_listener.h"   // ensure_sockets, SOCKET and the socket includes (contract_socket.h)
 #include "nodus_link.h"          // nodus::link::sha256
 #include "nodus_headless_abi.h"
+#include "law_worker.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1236,6 +1238,58 @@ private:
             if (!nodus_headless_view_graph(c_.g, id.c_str(), name->s.c_str(), int32_t(period.i))) throw RuntimeError("the graph on link " + id + " could not be looked at");
             return true;
         }
+        if (op == "link_buffer") {   // the link's own buffer, bytes each way
+            const Json *out = request.get("out"), *in = request.get("in");
+            if (!out || !in || out->t != Json::T::Int || in->t != Json::T::Int || out->i < 0 || in->i < 0 || !subset({"op", "expected_revision", "id", "out", "in"}))
+                throw ValueError("link_buffer takes op, expected_revision, id, out, in (bytes, 64 KiB to 16 GiB)");
+            if (!nodus_headless_set_link_buffer(id.c_str(), uint64_t(out->i), uint64_t(in->i))) throw RuntimeError("no such link, or a size out of range: " + id);
+            return true;
+        }
+        if (op == "cross_cable") {   // a cable that leaves this instance on the link of its own
+            const Json *module = request.get("module"), *contact = request.get("contact"), *outward = request.get("outward");
+            const Json slots = value_or("slots", Json::integer(64));
+            if (!module || !contact || !outward || module->t != Json::T::Int || contact->t != Json::T::Int || outward->t != Json::T::Bool ||
+                slots.t != Json::T::Int || module->i < 0 || module->i > INT32_MAX || contact->i < 0 || contact->i > INT32_MAX || slots.i < 1 || slots.i > 65536 ||
+                !subset({"op", "expected_revision", "id", "module", "contact", "outward", "slots"}))
+                throw ValueError("cross_cable takes op, expected_revision, id, module, contact, outward[, slots 1-65536]");
+            if (!nodus_headless_cross_cable(c_.g, id.c_str(), int32_t(module->i), int32_t(contact->i), outward->b, int32_t(slots.i)))
+                throw RuntimeError("the cable could not be laid to link " + id);
+            return true;
+        }
+        if (op == "worker_offer") {   // this instance's processors, for the laws named here and no others
+            const char* takes = "worker_offer takes op, expected_revision, id, programs [{id, library, entry, inputs, outputs[, concurrent]}][, threads, pending]; a buffer is [dtype, [shape]]";
+            const Json* programs = request.get("programs");
+            const Json threads = value_or("threads", Json::integer(0)), pending = value_or("pending", Json::integer(64));
+            if (!programs || programs->t != Json::T::Arr || threads.t != Json::T::Int || threads.i < 0 || threads.i > nodus::work::LawWorkerSettings::kMostThreads ||
+                pending.t != Json::T::Int || pending.i < 1 || pending.i > 65536 || !subset({"op", "expected_revision", "id", "programs", "threads", "pending"}))
+                throw ValueError(takes);
+            const auto buffers = [&](const Json* given) {
+                if (!given || given->t != Json::T::Arr) throw ValueError(takes);
+                std::vector<nodus::work::LawBuffer> all;
+                for (const auto& b : given->a) {
+                    if (b.t != Json::T::Arr || b.a.size() != 2 || b.a[0].t != Json::T::Int || b.a[1].t != Json::T::Arr) throw ValueError(takes);
+                    nodus::work::LawBuffer one;
+                    one.dtype = int32_t(b.a[0].i);
+                    for (const auto& n : b.a[1].a) { if (n.t != Json::T::Int || n.i < 1) throw ValueError(takes); one.shape.push_back(uint64_t(n.i)); }
+                    all.push_back(std::move(one));
+                }
+                return all;
+            };
+            nodus::work::LawWorkerSettings settings;
+            settings.threads = uint32_t(threads.i);
+            settings.pending = uint32_t(pending.i);
+            for (const auto& p : programs->a) {
+                const Json *pid = p.t == Json::T::Obj ? p.get("id") : nullptr, *library = pid ? p.get("library") : nullptr, *entry = pid ? p.get("entry") : nullptr;
+                if (!pid || !pid->is_int() || !library || library->t != Json::T::Str || !entry || entry->t != Json::T::Str) throw ValueError(takes);
+                const Json* together = p.get("concurrent");
+                settings.programs.push_back({pid->t == Json::T::UInt ? pid->u : uint64_t(pid->i), library->s, entry->s, buffers(p.get("inputs")),
+                                             buffers(p.get("outputs")), together && together->t == Json::T::Bool && together->b});
+            }
+            MemoryOutputArchive bytes;
+            if (!settings.serialize(bytes) || !nodus_headless_offer_worker(c_.g, id.c_str(), bytes.bytes.data(), bytes.bytes.size()))
+                throw RuntimeError("the worker could not be offered on link " + id);
+            return true;
+        }
         if (op == "link_udp") {
             static const std::set<std::string> keys = {"op", "expected_revision", "id", "broker_host", "broker_port", "prefix", "role", "link_id", "key", "expires_at"};
             for (const auto& k : keys) if (!request.get(k)) throw ValueError("link_udp takes op, expected_revision, id, broker_host, broker_port, prefix, role, link_id, key, expires_at[, account, metrics, metrics_channel]");
@@ -1359,7 +1413,7 @@ private:
             if (r < 0) throw RuntimeError("native canvas UI key could not synchronize edges");
             handled = r != 0;
         } else if (op == "link_host" || op == "link_dial" || op == "link_udp" || op == "link_send" || op == "link_report" || op == "link_renew" ||
-                   op == "graph_share" || op == "graph_view") {
+                   op == "graph_share" || op == "graph_view" || op == "link_buffer" || op == "cross_cable" || op == "worker_offer") {
             const Json* idv = request.get("id");
             static const auto valid = [](const std::string& s) {
                 if (s.empty() || s.size() > 60) return false;

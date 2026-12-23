@@ -152,6 +152,9 @@ struct ToolRowPortAccess {
     int32_t (*carries)(void* host, int32_t port, int32_t output) = nullptr;
     // How many packets this run may take where the row would take `usual` (row_batch.h). Trailing.
     int32_t (*batch)(void* host, int32_t usual) = nullptr;
+    // A row whose input comes from outside the canvas (a link's arrivals) says how many more it holds, so a table set to
+    // take many is run again for them as it is for what waits on its cables (row_batch.h). Trailing.
+    void (*holds)(void* host, int32_t count) = nullptr;
 };
 
 // The table's object (include/table_object.h), for a table given a representative class: every row of the table reads

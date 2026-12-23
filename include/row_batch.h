@@ -20,6 +20,7 @@ inline constexpr int32_t kBatchAll = 1 << 20;
 struct RowBatch {
     explicit RowBatch(int32_t most) : most(most) {}
     const int32_t most;
+    mutable std::atomic<int32_t> held{0};      // what its rows said they still hold from outside, in the last run
     mutable std::atomic<bool> by_row{false};   // one of its rows asked in this tick's run, so the table is not run again
 };
 

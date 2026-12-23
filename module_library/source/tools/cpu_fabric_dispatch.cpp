@@ -16,30 +16,7 @@
 #include <string>
 #include <type_traits>
 #include <vector>
-// ---- platform region: run-time library loading (the only OS calls in this file) ----
-#if defined(_WIN32)
-#include <windows.h>
-namespace {
-void* platform_library_open(const char* path){
-    return LoadLibraryExA(path,nullptr,
-        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-}
-void* platform_library_symbol(void* module,const char* name){
-    return reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(module),name));
-}
-void platform_library_close(void* module){
-    if(module)FreeLibrary(static_cast<HMODULE>(module));
-}
-}
-#else
-#include <dlfcn.h>
-namespace {
-void* platform_library_open(const char* path){return dlopen(path,RTLD_NOW|RTLD_LOCAL);}
-void* platform_library_symbol(void* module,const char* name){return dlsym(module,name);}
-void platform_library_close(void* module){if(module)dlclose(module);}
-}
-#endif
-// ---- end platform region ----
+#include "platform_library.h"
 
 namespace nodus::gpu {
 namespace {

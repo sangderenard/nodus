@@ -781,6 +781,13 @@ add_executable(graph_peer_test tests/graph_peer_test.cpp)
 target_include_directories(graph_peer_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(graph_peer_test PRIVATE nodus_headless nodus_tensor_core ${NODUS_LINK_LIBS})
 target_compile_features(graph_peer_test PUBLIC cxx_std_20)
+# A worker at the far end of a cable that is a link of its own (nodus_headless_cross_cable, nodus_headless_offer_worker).
+add_library(scale_law MODULE tests/fixtures/scale_law.cpp)
+set_target_properties(scale_law PROPERTIES PREFIX "")
+add_executable(work_cable_test tests/work_cable_test.cpp)
+target_include_directories(work_cable_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(work_cable_test PRIVATE nodus_headless nodus_tensor_core ${NODUS_LINK_LIBS})
+target_compile_features(work_cable_test PUBLIC cxx_std_20)
 
 # The front route map: many links on one public port, each routed by its name to its own loopback port (the row
 # nodus.link.route). Run it with a work folder; tests/link_route_front.ps1 runs it through a private Apache front.

@@ -18,14 +18,14 @@
 namespace nodus::link {
 namespace {
 
-// Bulk descriptor carried by Begin: magic "NLD1" u32 | dtype u32 | rank u32 | reserved u32 | shape u64[rank].
+// Bulk descriptor carried by Begin: magic "NLD1" u32 | dtype u32 | rank u32 | flags u32 | shape u64[rank]. Flag 1: the
+// sender knows Pause and Resume (an older one leaves it 0 and is never sent them; its socket simply goes unread).
 constexpr uint32_t kDescriptorMagic = 0x31444C4E;
-constexpr size_t kPendingOut = 2;      // tensors copied and waiting to go, per endpoint
-constexpr size_t kCompletedIn = 4;     // arrived tensors waiting to be popped
+constexpr uint32_t kKnowsPauses = 1;
 
 inline std::vector<uint8_t> encode_descriptor(const NodusTensorDesc& d) {
     std::vector<uint8_t> b(16 + 8 * size_t(d.rank));
-    put_le(b.data(), kDescriptorMagic, 4); put_le(b.data() + 4, d.dtype, 4); put_le(b.data() + 8, d.rank, 4); put_le(b.data() + 12, 0, 4);
+    put_le(b.data(), kDescriptorMagic, 4); put_le(b.data() + 4, d.dtype, 4); put_le(b.data() + 8, d.rank, 4); put_le(b.data() + 12, kKnowsPauses, 4);
     for (uint32_t i = 0; i < d.rank; ++i) put_le(b.data() + 16 + 8 * i, d.shape[i], 8);
     return b;
 }
@@ -60,6 +60,7 @@ public:
         link_.reset();
         drop_partials();
         out_.clear();
+        report_.held_out = 0;
         report_.state = EndpointState::Waiting;
         report_.account = 0;
         report_.reason.clear();
@@ -67,7 +68,7 @@ public:
     }
     ~LinkEndpoint() {
         for (auto& p : partial_) nodus_tensor_destroy(p.second.handle);
-        for (auto h : completed_) nodus_tensor_destroy(h);
+        for (const auto& c : completed_) nodus_tensor_destroy(c.first);
     }
     uint16_t listen_port() const { return report_.listen_port; }
     std::mutex& mutex() { return mutex_; }
@@ -103,15 +104,22 @@ public:
     bool linked() const { return link_ && !link_->closed(); }
 
     bool send_control(const ControlPacket& p) { return linked() && link_->send_control(p); }
+    // The link's own buffer (owner, 2026-12-23: "the link can have its own buffer of considerable size to accommodate
+    // handling these sustains ... with the larger buffer have time to negotiate pauses"): the most bytes of tensors it holds
+    // each way. Only what is held is allocated. One tensor larger than the buffer still passes, alone.
+    void set_buffer(uint64_t out, uint64_t in) { report_.buffer_out = out; report_.buffer_in = in; }
+    int32_t arrivals() const { return int32_t(completed_.size()); }   // whole tensors no row has taken yet
     bool receive_control(ControlPacket& p) { return link_ && link_->receive_control(p); }
 
     bool queue_bulk(const NodusTensorDesc& d, std::vector<uint8_t> bytes) {
-        if (!linked() || out_.size() >= kPendingOut) return false;
+        if (!linked() || (!out_.empty() && report_.held_out + bytes.size() > report_.buffer_out)) return false;
+        report_.held_out += bytes.size();
         Out o; o.descriptor = encode_descriptor(d); o.bytes = std::move(bytes); out_.push_back(std::move(o)); return true;
     }
     uint64_t take_bulk() {
         if (completed_.empty()) return 0;
-        uint64_t h = completed_.front(); completed_.pop_front(); return h;
+        const auto [h, bytes] = completed_.front(); completed_.pop_front();
+        report_.held_in -= bytes; return h;
     }
     uint64_t maximum() const { return maximum_; }
     EndpointReport& report() { return report_; }
@@ -121,28 +129,32 @@ private:
     struct Partial { uint64_t handle = 0, total = 0; bool dropped = false; };
 
     void adopt(std::unique_ptr<Link> l) {
-        drop_partials(); out_.clear();
+        drop_partials(); out_.clear(); report_.held_out = 0;
+        asked_ = peer_knows_ = false;
         link_ = std::move(l); report_.state = EndpointState::Linked; report_.account = link_->account();
     }
     void drop_partials() {
-        for (auto& p : partial_) nodus_tensor_destroy(p.second.handle);
+        for (auto& p : partial_) if (p.second.handle) { nodus_tensor_destroy(p.second.handle); report_.held_in -= p.second.total; }
         partial_.clear();
     }
     void pump_out() {
         while (!out_.empty()) {
             Out& o = out_.front();
             if (!o.stream) {
+                if (link_->paused_by_peer() != paused_) { paused_ = !paused_; report_.pauses_received += paused_; }
+                if (paused_) return;
                 o.stream = link_->begin_bulk(o.descriptor.data(), o.descriptor.size(), o.bytes.size());
                 if (!o.stream) return;
             }
             if (o.written < o.bytes.size()) o.written += link_->write_bulk(o.stream, o.bytes.data() + o.written, o.bytes.size() - o.written);
             if (o.written < o.bytes.size() || !link_->end_bulk(o.stream)) return;
-            ++report_.bulk_tensors_sent; out_.pop_front();
+            ++report_.bulk_tensors_sent; report_.held_out -= o.bytes.size(); out_.pop_front();
         }
     }
     void pump_in() {
         BulkEvent e;
-        while (completed_.size() < kCompletedIn && link_->receive_bulk(e)) {
+        // A tensor begun is always finished; past that, the buffer's size is the limit.
+        while ((report_.held_in < report_.buffer_in || completed_.empty() || !partial_.empty()) && link_->receive_bulk(e)) {
             if (e.kind == BulkKind::Begin) {
                 Partial p; p.total = e.total;
                 int32_t dtype = 0; uint32_t rank = 0; uint64_t shape[NODUS_TENSOR_MAX_RANK] = {};
@@ -152,6 +164,9 @@ private:
                     || nodus_tensor_describe(p.handle, &d) != NODUS_OK || d.total_bytes != e.total) {
                     if (p.handle) nodus_tensor_destroy(p.handle);
                     p.handle = 0; p.dropped = true; ++report_.bulk_dropped;
+                } else {
+                    report_.held_in += p.total;
+                    peer_knows_ = peer_knows_ || (get_le(e.data.data() + 12, 4) & kKnowsPauses);
                 }
                 partial_[e.stream] = p;
             } else if (e.kind == BulkKind::Chunk) {
@@ -159,15 +174,20 @@ private:
                 if (it == partial_.end() || it->second.dropped) continue;
                 if (nodus_tensor_write(it->second.handle, e.offset, e.data.data(), e.data.size()) != int64_t(e.data.size())) {
                     nodus_tensor_destroy(it->second.handle); it->second.handle = 0; it->second.dropped = true; ++report_.bulk_dropped;
+                    report_.held_in -= it->second.total;
                 }
             } else {
                 auto it = partial_.find(e.stream);
                 if (it == partial_.end()) continue;
-                if (e.kind == BulkKind::End && !it->second.dropped) { completed_.push_back(it->second.handle); ++report_.bulk_tensors_received; }
-                else if (it->second.handle) nodus_tensor_destroy(it->second.handle);
+                if (e.kind == BulkKind::End && !it->second.dropped) { completed_.emplace_back(it->second.handle, it->second.total); ++report_.bulk_tensors_received; }
+                else if (it->second.handle) { nodus_tensor_destroy(it->second.handle); report_.held_in -= it->second.total; }
                 partial_.erase(it);
             }
         }
+        // One message when the buffer is three quarters full, one when it is down to half: the last quarter takes what was
+        // already on its way.
+        const bool ask = asked_ ? report_.held_in > report_.buffer_in / 2 : report_.held_in >= report_.buffer_in / 4 * 3;
+        if (peer_knows_ && ask != asked_ && link_->ask_pause(ask)) { asked_ = ask; report_.pauses_sent += ask; }
     }
 
     std::mutex mutex_;
@@ -181,7 +201,8 @@ private:
     std::unique_ptr<Link> link_;
     std::deque<Out> out_;
     std::unordered_map<uint64_t, Partial> partial_;
-    std::deque<uint64_t> completed_;
+    std::deque<std::pair<uint64_t, uint64_t>> completed_;   // handle, bytes
+    bool asked_ = false, peer_knows_ = false, paused_ = false;
     EndpointReport report_;
 };
 

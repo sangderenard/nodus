@@ -65,6 +65,14 @@
 #define NODUS_PLUGIN_DESTROY_NAME nodus_graph_view_peer_destroy
 #define NODUS_PLUGIN_SOURCE_NAME nodus_graph_view_peer_source
 #include "../module_library/source/tools/graph_view_peer.cpp"
+// The law worker (law_worker.h), likewise: compiled in, so an instance can offer its processors with no compiler of its own.
+#undef NODUS_PLUGIN_FACTORY_NAME
+#undef NODUS_PLUGIN_DESTROY_NAME
+#undef NODUS_PLUGIN_SOURCE_NAME
+#define NODUS_PLUGIN_FACTORY_NAME nodus_law_worker_create
+#define NODUS_PLUGIN_DESTROY_NAME nodus_law_worker_destroy
+#define NODUS_PLUGIN_SOURCE_NAME nodus_law_worker_source
+#include "../module_library/source/tools/law_worker.cpp"
 
 namespace nodus::link {
 namespace {
@@ -152,6 +160,8 @@ bool register_rows(ToolRegistry& registry, const std::string& id, std::shared_pt
                   []() -> ITool* { return new GraphShareTool("nodus.graph.share"); }, [](ITool* t) { nodus_graph_share_destroy(t); });
         graph_row("nodus.graph.view", "Look at a linked graph", nodus_graph_view_peer_source(),
                   []() -> ITool* { return new GraphViewPeerTool("nodus.graph.view"); }, [](ITool* t) { nodus_graph_view_peer_destroy(t); });
+        graph_row("nodus.law.worker", "Law worker", nodus_law_worker_source(),
+                  []() -> ITool* { return new LawWorkerTool(); }, [](ITool* t) { nodus_law_worker_destroy(t); });
     }
     std::lock_guard<std::mutex> g(endpoints_mutex());
     endpoints()[id] = std::move(ep);
@@ -215,6 +225,14 @@ bool link_endpoint_report(const std::string& id, EndpointReport* out) {
     if (!ep) return false;
     std::lock_guard<std::mutex> g(ep->mutex());
     if (out) *out = ep->report();
+    return true;
+}
+
+bool set_link_buffer(const std::string& id, uint64_t out, uint64_t in) {
+    auto ep = find_endpoint(id);
+    if (!ep) return false;
+    std::lock_guard<std::mutex> g(ep->mutex());
+    ep->set_buffer(out, in);
     return true;
 }
 

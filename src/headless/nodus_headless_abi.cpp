@@ -901,6 +901,63 @@ int32_t graph_peer_row(NodusHeadlessGraph* g, const char* link_id, const char* r
 
 } // namespace
 
+extern "C" int32_t nodus_headless_set_link_buffer(const char* link_id, uint64_t out_bytes, uint64_t in_bytes) {
+    constexpr uint64_t least = uint64_t(1) << 16, most = uint64_t(16) << 30;
+    if (!link_id || out_bytes < least || in_bytes < least || out_bytes > most || in_bytes > most) return 0;
+    return nodus::link::set_link_buffer(link_id, out_bytes, in_bytes) ? 1 : 0;
+}
+
+extern "C" int32_t nodus_headless_link_buffer(const char* link_id, uint64_t* out6) {
+    nodus::link::EndpointReport r;
+    if (!link_id || !out6 || !nodus::link::link_endpoint_report(link_id, &r)) return 0;
+    const uint64_t v[6] = {r.buffer_out, r.buffer_in, r.held_out, r.held_in, r.pauses_sent, r.pauses_received};
+    std::copy(v, v + 6, out6);
+    return 1;
+}
+
+extern "C" int32_t nodus_headless_cross_cable(NodusHeadlessGraph* g, const char* link_id, int32_t module, int32_t contact,
+                                              int32_t outward, int32_t slots) {
+    if (!g || !g->ctx || g->parent || !link_id || !link_name_ok(link_id, 60) || slots < 1 || slots > 65536) return 0;
+    const int32_t end = module_by_label(g, std::string("link ") + link_id + (outward ? " bulk send" : " bulk receive"));
+    if (end < 0 || module == end) return 0;
+    // The link's own Input or Output row is its contact 0: the cable is an ordinary one, and the link its far half.
+    GP_CanvasEdgeDesc cable{};
+    cable.a_module = outward ? module : end; cable.a_contact_idx = outward ? contact : 0;
+    cable.b_module = outward ? end : module; cable.b_contact_idx = outward ? 0 : contact;
+    for (int32_t k = 0, n = nodus_headless_get_edge_count(g); k < n; ++k) {
+        GP_CanvasEdgeDesc d{};
+        int32_t type_id = 0;
+        if (nodus_headless_get_edge(g, k, &d, &type_id) && d.a_module == cable.a_module && d.a_contact_idx == cable.a_contact_idx &&
+            d.b_module == cable.b_module && d.b_contact_idx == cable.b_contact_idx) return 1;   // a load brought it back
+    }
+    NodusHeadlessFifoConfig fifo{};
+    fifo.token_bytes = 8; fifo.slots = slots; fifo.type_id = nodus_headless_abstract_tensor_type_id();
+    fifo.layout = 2; fifo.dtype = 16;
+    const int32_t edge = nodus_headless_add_edge(g, &cable, 0);
+    // The link's table takes all that waits in one run, not one tensor a tick (row_batch.h; the owner's setting after this).
+    if (edge >= 0 && nodus_headless_configure_edge_fifo(g, edge, &fifo) && gp_canvas_set_module_batch(g->ctx, end, slots)) return 1;
+    if (edge >= 0) nodus_headless_remove_edge(g, edge);
+    return 0;
+}
+
+extern "C" int32_t nodus_headless_offer_worker(NodusHeadlessGraph* g, const char* link_id, const uint8_t* settings, size_t bytes) {
+    if (!g || !g->ctx || g->parent || !link_id || !link_name_ok(link_id, 60) || !settings || !bytes) return 0;
+    const std::string label = std::string("link ") + link_id + " worker";
+    int32_t table = module_by_label(g, label);
+    if (const bool laid = table >= 0; !laid) {
+        GP_CanvasModuleDesc d{};
+        d.x = 40; d.y = 220 + 180 * (nodus_headless_get_module_count(g) / 6); d.w = 220; d.h = 140;
+        std::snprintf(d.label, sizeof(d.label), "%s", label.c_str());
+        table = nodus_headless_add_module(g, &d);
+        const GP_CanvasModuleRowDesc worker{1, 0, 0, 1, "nodus.law.worker"};
+        if (table < 0 || !nodus_headless_set_module_rows(g, table, &worker, 1)) return 0;
+    }
+    const int32_t row = row_of(g, table, "nodus.law.worker");
+    const int32_t at = GP_CANVAS_ROW_PORT_CONTACT_BASE + row * GP_CANVAS_ROW_PORT_STRIDE;
+    return row >= 0 && nodus_headless_set_row_state(g, table, row, settings, bytes) &&
+           nodus_headless_cross_cable(g, link_id, table, at, 0, 64) && nodus_headless_cross_cable(g, link_id, table, at + 1, 1, 64) ? 1 : 0;
+}
+
 extern "C" int32_t nodus_headless_share_graph(NodusHeadlessGraph* g, const char* link_id) {
     return graph_peer_row(g, link_id, "nodus.graph.share", 0, {});
 }

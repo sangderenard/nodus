@@ -385,6 +385,11 @@ static int32_t row_port_batch(void* host, int32_t usual) {
     batch->by_row.store(true, std::memory_order_relaxed);
     return batch->most;
 }
+static void row_port_holds(void* host, int32_t count) {
+    auto* b = static_cast<RowPortBinding*>(host);
+    if (!b || !b->req || b->mod_idx < 0 || count <= 0) return;
+    if (const auto& batch = b->req->modules[static_cast<size_t>(b->mod_idx)].batch) batch->held.fetch_add(count, std::memory_order_relaxed);
+}
 static int32_t row_port_carries(void* host, int32_t port, int32_t output) {
     auto* b = static_cast<RowPortBinding*>(host);
     if (!b || !b->req || !b->fifo_table || port < 0 || port >= GP_CANVAS_ROW_PORT_STRIDE) return 0;
@@ -1146,6 +1151,22 @@ void ThreadManager::run_again(const TickRequest& req, int idx) {
         }
         if (e.a_module == idx) out.emplace_back(root, e.edge_idx);
     }
+    // A declared port is not among the canvas's cables: its queue is found by the row's own id, as the Input row finds it.
+    static const std::vector<ModuleIORow> kNoRows;
+    const auto& io_rows = graph_runtime_ && idx < static_cast<int>(graph_runtime_->module_io_rows.size())
+        ? graph_runtime_->module_io_rows[static_cast<size_t>(idx)] : kNoRows;
+    for (const auto& meta : io_rows) {
+        if (meta.kind != ModuleRowKind::Input) continue;
+        for (int at = meta.contact_idx, end = at + std::max(1, meta.attachment_count); at < end; ++at) {
+            if (std::any_of(req.edges.begin(), req.edges.end(), [&](const auto& e) { return e.b_module == idx && e.b_contact_idx == at; }))
+                continue;   // a cable there is what the row reads
+            const uint64_t id = canvas ? gp_canvas_get_tool_row_id(canvas, idx, at) : 0;
+            int edge = -1;
+            if (!id || !gp_table_edge_index_for_key(root, id, &edge) || edge < 0) continue;
+            const uint64_t reader = canvas_contact_key(canvas, idx, at);
+            in.push_back({root, edge, reader ? reader : 0x8000000000000000ull, true});
+        }
+    }
     if (canvas && graph_runtime_ && idx < static_cast<int>(graph_runtime_->module_plugin_instances.size())) {
         const auto& rows = graph_runtime_->module_plugin_instances[static_cast<size_t>(idx)];
         for (int r = 0; r < static_cast<int>(rows.size()); ++r)
@@ -1159,7 +1180,7 @@ void ThreadManager::run_again(const TickRequest& req, int idx) {
             }
     }
     const auto waiting = [&] {
-        int64_t n = 0;
+        int64_t n = batch->held.load(std::memory_order_relaxed);
         for (const auto& e : in) {
             int32_t unread = 0;
             gp_table_edge_unread(e.table, e.edge, e.reader, &unread);
@@ -1173,9 +1194,11 @@ void ThreadManager::run_again(const TickRequest& req, int idx) {
     };
     int64_t left = waiting();
     for (int n = 1; n < batch->most && left > 0 && room() && !batch->by_row.load(std::memory_order_relaxed); ++n) {
+        batch->held.store(0, std::memory_order_relaxed);
         execute_module_iteration(req, idx, false, true);
         const int64_t now = waiting();
-        if (now >= left) break;   // it took nothing, or no faster than more comes
+        // It took nothing, or no faster than more comes on its cables. Arrivals from outside refill as they are taken.
+        if (now >= left && !batch->held.load(std::memory_order_relaxed)) break;
         left = now;
     }
 }
@@ -1796,7 +1819,7 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                         // The row's own ports, if it declares any: it reads and writes them itself during this tick.
                         RowPortBinding row_port_binding;
                         ToolRowPortAccess row_port_access;
-                        if (inst->row_port_count() > 0) {
+                        if (inst->row_port_count() > 0 || mod.batch) {   // or it may say what it holds (row_batch.h)
                             row_port_binding.req = &req;
                             row_port_binding.fifo_table = req.root_table ? req.root_table : mod.table;
                             row_port_binding.mod_idx = mod_idx;
@@ -1815,6 +1838,7 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                             row_port_access.connected = &row_port_connected;
                             row_port_access.carries = &row_port_carries;
                             row_port_access.batch = &row_port_batch;
+                            row_port_access.holds = &row_port_holds;
                             tctx.row_ports = &row_port_access;
                         }
                         ToolInputState tinp;
@@ -2726,7 +2750,7 @@ void ThreadManager::run_scheduled_tick(const TickRequest& req, bool preserve_fre
     // For each module, wire up IO row metadata and FIFO consume/publish
     auto execute_module = [&](int mod_idx) {
         const auto* batch = mod_idx >= 0 && mod_idx < static_cast<int>(req.modules.size()) ? req.modules[static_cast<size_t>(mod_idx)].batch.get() : nullptr;
-        if (batch) batch->by_row.store(false, std::memory_order_relaxed);
+        if (batch) { batch->by_row.store(false, std::memory_order_relaxed); batch->held.store(0, std::memory_order_relaxed); }
         execute_module_iteration(req, mod_idx);
         if (batch) run_again(req, mod_idx);
     };

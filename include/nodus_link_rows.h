@@ -108,6 +108,9 @@ struct EndpointReport {
     uint64_t control_refused = 0;           // inputs restored: not linked, not one packet, FIFO full
     uint64_t bulk_dropped = 0;              // arrivals that could not become a tensor (descriptor, create, size)
     uint64_t peers_refused = 0;             // a second peer while one is linked
+    uint64_t buffer_out = uint64_t(64) << 20, buffer_in = uint64_t(64) << 20;   // the link's own buffer, bytes each way
+    uint64_t held_out = 0, held_in = 0;     // what it holds of them now
+    uint64_t pauses_sent = 0, pauses_received = 0;
     std::string reason;                     // why a wss dial failed (WinHTTP, TLS, pin), when it did
 };
 
@@ -130,6 +133,8 @@ bool register_link_route(ToolRegistry& registry, const std::string& id, const st
                          std::string* error = nullptr);
 // State and counters of a registered endpoint (by the id given at registration).
 bool link_endpoint_report(const std::string& id, EndpointReport* out);
+// The most bytes of tensors a link holds each way (EndpointReport::buffer_out, buffer_in), while it runs.
+bool set_link_buffer(const std::string& id, uint64_t out, uint64_t in);
 // Renew a closed or failed ticket dialer on its original transport, peer and prefix.
 bool renew_link_dialer(const std::string& id, const TicketBytes& control, const TicketBytes& bulk);
 // The meta-edge channel group the NEXT "<id>.metrics" row created for this link starts with (0 = none, the default):

@@ -221,6 +221,21 @@ NODUS_HEADLESS_API int32_t nodus_headless_open_link_host(NodusHeadlessGraph* g, 
 //   "link <id> route"            <id>.route               (flags & NODUS_LINK_ROUTE)
 // The ports carry 8-byte AbstractTensor handles, 4 slots, lossless. 1, or 0 on refusal.
 NODUS_HEADLESS_API int32_t nodus_headless_compose_link_tables(NodusHeadlessGraph* g, const char* tool_id, int32_t flags);
+// A cable that leaves this instance. Each such cable is a link of its own (hosted or dialed, over any of the link's
+// transports: TCP, web socket, UDP) with its tables composed, so what it carries shares no connection with other cables.
+// This joins the table contact to that link's tables: outward 1 sends what the contact writes, 0 delivers what arrives.
+// The tokens are tensor handles; slots is the queue on this side. Saved with the canvas; asking again is harmless.
+NODUS_HEADLESS_API int32_t nodus_headless_cross_cable(NodusHeadlessGraph* g, const char* link_id, int32_t module, int32_t contact,
+                                                      int32_t outward, int32_t slots);
+// A link's own buffer: the most bytes of tensors it holds each way, 64 KiB to 16 GiB, 64 MiB unless set. It keeps a
+// sustained flow moving between ticks. When the receiving side is three quarters full it asks its peer to pause, and to go
+// on once it is down to half. Only what is held takes memory. The second call reads it: the two sizes, what is held out
+// and in, and the pauses asked for and received. 1, or 0 for no such link.
+NODUS_HEADLESS_API int32_t nodus_headless_set_link_buffer(const char* link_id, uint64_t out_bytes, uint64_t in_bytes);
+NODUS_HEADLESS_API int32_t nodus_headless_link_buffer(const char* link_id, uint64_t* out6);
+// Offers this instance's processors to the peer of that link: a law worker (include/law_worker.h, whose saved settings
+// these are) on a table of its own, cabled to the link both ways. The peer can run only the laws the settings name.
+NODUS_HEADLESS_API int32_t nodus_headless_offer_worker(NodusHeadlessGraph* g, const char* link_id, const uint8_t* settings, size_t bytes);
 // Linked instances looking at each other's graphs (include/graph_peer.h), on a link whose tables are composed. Sharing is
 // this canvas's own consent: it lets the peer of that link read this graph's shape, names and readings, and change
 // nothing. Without it nothing is answered. Both are ordinary rows and cables, saved with the canvas; asking again is

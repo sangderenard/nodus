@@ -157,7 +157,9 @@ enum class Role : uint8_t { Host = 1, Dialer = 2 };
 // Contract = one 72-byte contract-negotiator frame (contract_socket.h WireSocket encoding) in the payload: the work
 // market carried over the link (volunteer case a11b5c9b1be74c9b9fb684790f7fd5a3, stage 1).
 enum class ControlKind : uint16_t { Instruction = 1, Api = 2, Metric = 3, Receipt = 4, Contract = 5 };
-enum class BulkKind : uint16_t { Begin = 1, Chunk = 2, End = 3, Abort = 4 };
+// Pause and Resume (header only, stream 0) are the receiver's: its buffer is filling, or has room again. A paused sender
+// finishes the tensor it began and begins no other. Sent only to a peer that said it knows them (nodus_link_endpoint.h).
+enum class BulkKind : uint16_t { Begin = 1, Chunk = 2, End = 3, Abort = 4, Pause = 5, Resume = 6 };
 
 using Key = std::array<uint8_t, 32>;
 using LinkId = std::array<uint8_t, 16>;
@@ -483,6 +485,13 @@ public:
     bool end_bulk(uint64_t stream) { return finish(stream, BulkKind::End); }
     bool abort_bulk(uint64_t stream) { return finish(stream, BulkKind::Abort); }
 
+    // Ask the peer to begin nothing more, or to go on. False when the out queue has no room for it yet.
+    bool ask_pause(bool pause) {
+        uint8_t h[kBulkHeaderBytes]; encode_bulk_header(h, pause ? BulkKind::Pause : BulkKind::Resume, 0, 0, 0, 0);
+        return bulk_->queue(h, sizeof(h));
+    }
+    bool paused_by_peer() const { return paused_; }
+
     // bulk.in: Begin (data = descriptor), Chunk (data at offset, in order), End, Abort.
     bool receive_bulk(BulkEvent& e) {
         if (bulk_in_.empty()) return false;
@@ -525,6 +534,10 @@ private:
         e.stream = get_le(m.data() + 8, 8); e.offset = get_le(m.data() + 16, 8); e.total = get_le(m.data() + 24, 8);
         uint64_t length = get_le(m.data() + 32, 4);
         if (length != m.size() - kBulkHeaderBytes) return false;
+        if (kind == uint64_t(BulkKind::Pause) || kind == uint64_t(BulkKind::Resume)) {
+            if (e.stream || length) return false;
+            paused_ = kind == uint64_t(BulkKind::Pause); return true;
+        }
         auto it = in_streams_.find(e.stream);
         switch (kind) {
         case uint64_t(BulkKind::Begin):
@@ -552,6 +565,7 @@ private:
     LinkStats stats_;
     std::deque<ControlPacket> control_in_;
     std::deque<BulkEvent> bulk_in_; size_t bulk_in_bytes_ = 0;
+    bool paused_ = false;
     std::map<uint64_t, OutStream> out_streams_; uint64_t next_stream_ = 0;
     std::map<uint64_t, InStream> in_streams_; uint64_t last_in_stream_ = 0;
 };
