@@ -2,6 +2,8 @@
 //   nodus_work_time <law library> <entry> <program id> <in dtype:NxM,...> <out dtype:NxM,...> <transport> <host> <port>
 //                   <link name> <key file> [orders] [waiting at once] [ticks a second, 0 = as fast as it goes]
 // transport: host (this side listens on 127.0.0.1:port), ws, wss, udp-host, udp-dialer (nodus_headless_open_link_dial).
+// hub-udp: a hub link meets the worker's instance at the UDP broker, and the timed cable, a second UDP link, is offered over
+// it as "time" (the worker's side: --keep-link HUB:udp-dialer:..., --hub-cable HUB:ID:time, --offer-worker ID:...).
 // Every answer is compared with the same law run here, on the same inputs; that run is also the time to compare with.
 #include "nodus_work_records.h"   // first: winsock2.h before windows.h
 #include "graph_policy.h"
@@ -94,7 +96,11 @@ int main(int argc, char** argv) try {
     const double here = seconds(Clock::now() - began) / 50;
 
     NodusHeadlessGraph* g = nodus_headless_create();
-    const bool open = transport == "host" ? nodus_headless_open_link_host(g, "time", argv[9], port, 0, argv[10]) > 0
+    const std::string name = argv[9], cable = name + ".work";
+    const bool open = transport == "hub-udp" ? nodus_headless_open_link_dial(g, "hub", "udp-host", argv[7], port, argv[9], argv[10]) &&
+                                                   nodus_headless_open_link_dial(g, "time", "udp-host", argv[7], port, cable.c_str(), argv[10]) &&
+                                                   nodus_headless_hub_offer(g, "hub", "time", "udp", argv[7], port)
+                    : transport == "host" ? nodus_headless_open_link_host(g, "time", argv[9], port, 0, argv[10]) > 0
                                           : nodus_headless_open_link_dial(g, "time", transport.c_str(), argv[7], port, argv[9], argv[10]) != 0;
     if (!open || !take_all(g)) throw std::runtime_error("the link was refused");
     int32_t state = 0;
