@@ -121,6 +121,9 @@ struct TimingKit {
     uint8_t local = 0;                   // its place is this instance: its table is `table`, in the same canvas as the group, and it has no roots
     int32_t table = -1;                  // with local: that table (-1 until it is laid)
     std::string name, peer, said;        // its table over there is "kit <name>"; the hub's link it went over; why it was refused
+    // A kit carried whole: the row libraries it takes with it, how many of them are packed here so far, and how many the
+    // other side has built. All 0 for a kit compiled as one row.
+    uint32_t parts = 0, packed = 0, built = 0;
 };
 
 // A copy of this whole instance as a process of its own (kit_records.h CopyStage), as far as it has really got.
@@ -299,11 +302,12 @@ inline bool encode_timing_snapshot(const Result& result, const TimingSnapshot& s
     if (h.flags & timing_kits) {
         append(encoded, uint32_t(snapshot.kits.size()));
         for (const auto& k : snapshot.kits) {
-            const uint32_t head[8] = {uint32_t(k.canvas), uint32_t(k.tables.size()), uint32_t(k.ends.size()), k.stage, uint32_t(k.handed | k.lifted << 1 | k.local << 2),
+            const uint32_t head[8] = {uint32_t(k.canvas), uint32_t(k.tables.size()), uint32_t(k.ends.size()), k.stage, uint32_t(k.handed | k.lifted << 1 | k.local << 2 | (k.parts ? 8 : 0)),
                                       uint32_t(k.name.size()), uint32_t(k.peer.size()), uint32_t(k.said.size())};
             append(encoded, head);
             for (const int32_t t : k.tables) append(encoded, t);
             if (k.local) append(encoded, k.table);
+            if (k.parts) { append(encoded, k.parts); append(encoded, k.packed); append(encoded, k.built); }
             for (const auto& e : k.ends) { append(encoded, e.table); append(encoded, uint32_t(e.output | e.up << 1 | uint32_t(e.root) << 8)); append(encoded, e.moved); }
             append(encoded, k.name); append(encoded, k.peer); append(encoded, k.said);
         }
@@ -373,6 +377,7 @@ inline bool decode_timing_snapshot(const uint8_t* bytes, size_t length, Result& 
             const int32_t modules = int32_t(next.canvases[head[0]].module_count);
             for (auto& t : k.tables) if (!r.read(t) || t < 0 || t >= modules) return false;
             if (k.local && (!r.read(k.table) || k.table < -1 || k.table >= modules)) return false;
+            if ((head[4] & 8) && (!r.read(k.parts) || !r.read(k.packed) || !r.read(k.built))) return false;
             for (auto& e : k.ends) {
                 uint32_t f = 0;
                 if (!r.read(e.table) || !r.read(f) || !r.read(e.moved) || e.table < 0 || e.table >= modules) return false;

@@ -103,6 +103,7 @@ void see_kits(NodusHeadlessGraph* top, const std::map<NodusHeadlessGraph*, int32
             nodus::canvas_hook::TimingKit seen;
             seen.canvas = ordinals.at(canvas); seen.tables = k.tables; seen.stage = k.stage; seen.handed = k.handed; seen.lifted = k.lifted;
             seen.name = nodus::work::kit_name(k.key); seen.peer = hub; seen.said = k.said.substr(0, 400);
+            if (k.carried) { seen.packed = uint32_t(k.packed()); seen.parts = uint32_t(k.packed() + k.wants.size()); seen.built = k.stage >= nodus::work::kKitBuilt && k.stage != nodus::work::kKitRefused ? seen.parts : std::min(k.built, seen.packed); }
             if (seen.said.empty()) { std::lock_guard<std::mutex> lock(top->kit_mu); if (const auto note = top->kit_notes.find(k.key); note != top->kit_notes.end()) seen.said = note->second; }
             if (k.local) {   // its table is in the group's own canvas, and it has got as far as that table is there
                 seen.local = 1; seen.table = module_by_label(canvas, "kit " + seen.name);
@@ -380,9 +381,37 @@ bool kit_link(NodusHeadlessGraph* top, const std::string& link, KitLink& how, st
     return true;
 }
 // The planter table of a link's kits, laid if it is not there yet; -1 with why.
+// The packer beside a planter (kit_pack.cpp): a Free table of its own, which runs while an order waits and at no other
+// time, cabled to the planter's "pack" and "parts" ports. Laid once; a planter from before packers gets one here.
+bool lay_packer(NodusHeadlessGraph* top, int32_t planter, const std::string& link) {
+    const std::string label = "kits packed for " + link;
+    int32_t packer = module_by_label(top, label);
+    NodusHeadlessFifoConfig fifo{};
+    fifo.token_bytes = 8; fifo.slots = 4; fifo.type_id = nodus_headless_abstract_tensor_type_id(); fifo.layout = 2; fifo.dtype = 16;
+    if (packer < 0) {
+        nodus::link::register_shared_rows(tool_registry_global());
+        GP_CanvasModuleDesc d{};
+        d.x = 300; d.y = 220 + 180 * (nodus_headless_get_module_count(top) / 6); d.w = 220; d.h = 80;
+        std::snprintf(d.label, sizeof(d.label), "%s", label.c_str());
+        packer = nodus_headless_add_module(top, &d);
+        const GP_CanvasModuleRowDesc row{1, 0, 0, 1, "nodus.kit.pack"};
+        if (packer < 0 || !nodus_headless_set_module_rows(top, packer, &row, 1)) return false;
+        nodus_headless_set_port_empty(top, packer, kRowPorts, nodus::kPortEmptySkip);
+        nodus_headless_set_module_exec_mode(top, packer, 3);
+    }
+    for (const GP_CanvasEdgeDesc cable : {GP_CanvasEdgeDesc{planter, kRowPorts + 2, packer, kRowPorts}, GP_CanvasEdgeDesc{packer, kRowPorts + 1, planter, kRowPorts + 3}}) {
+        if (has_cable(top, cable)) continue;
+        const int32_t edge = nodus_headless_add_edge(top, &cable, 0);
+        if (edge < 0 || !nodus_headless_configure_edge_fifo(top, edge, &fifo)) return false;
+    }
+    return true;
+}
 int32_t lay_planter(NodusHeadlessGraph* top, const std::string& link, bool local, std::string& why) {
     int32_t planter = planter_of(top, link);
-    if (planter >= 0) return planter;
+    if (planter >= 0) {
+        if (!local && !lay_packer(top, planter, link)) { why = "no packer could be laid beside the planter of link " + link; return -1; }
+        return planter;
+    }
     nodus::link::register_shared_rows(tool_registry_global());      // the planter's row, where no link has brought it yet
     GP_CanvasModuleDesc d{};
     d.x = 40; d.y = 220 + 180 * (nodus_headless_get_module_count(top) / 6); d.w = 220; d.h = 120;
@@ -394,6 +423,7 @@ int32_t lay_planter(NodusHeadlessGraph* top, const std::string& link, bool local
         why = local ? std::string("no planter could be laid for the kits of this instance") : "no planter could be laid beside link " + link;
         return -1;
     }
+    if (!local && !lay_packer(top, planter, link)) { why = "no packer could be laid beside the planter of link " + link; return -1; }
     return planter;
 }
 // The first `count` roots of a kit, each a link of its own in the kit's canvas, offered over the hub.
@@ -449,14 +479,6 @@ extern "C" int32_t nodus_headless_plant_canvas_kit(NodusHeadlessGraph* g, int32_
     KitLink how;
     std::string why;
     if (!kit_link(top, link, how, why)) return fail(why);
-    PolicySuspension held;
-    const PolicyTopology tree(top, held);
-    held.hold(g);
-    if (!held.ok) return fail("the canvas's workers did not stop");
-    std::set<NodusHeadlessGraph*> under;
-    for (auto* c : tree.canvases) if (held_under(c, g, module)) under.insert(c);
-    if (under.empty()) return fail(label + " holds no canvas");
-
     // The table's rows as they are now, and every row library it and its canvases use.
     nodus::work::Kit kit;
     kit.carried = true;
@@ -481,30 +503,31 @@ extern "C" int32_t nodus_headless_plant_canvas_kit(NodusHeadlessGraph* g, int32_
             kit.plan.rows.push_back(std::move(row));
         }
     };
-    // Which libraries first, and whether each has its history: a canvas tree may use hundreds, and the asker gives every
-    // one that lacks it a history before asking again. So they are named together (as many as a refusal holds), before
-    // anything is read that takes long.
-    rows_at(g, module, false);
+    // The workers stand still only while the canvases are read. Which libraries the tree uses, and whether each has its
+    // history, is all that is asked of them here: a canvas tree may use hundreds, the asker gives every one that lacks a
+    // history one before asking again (so they are named together, as many as a refusal holds), and reading each one's
+    // source out of Git is the packer's work afterwards, on its own Free table, with everything running (kit_pack.cpp).
+    PolicySuspension held;
+    const PolicyTopology tree(top, held);
+    held.hold(g);
+    if (!held.ok) return fail("the canvas's workers did not stop");
+    std::set<NodusHeadlessGraph*> under;
+    for (auto* c : tree.canvases) if (held_under(c, g, module)) under.insert(c);
+    if (under.empty()) return fail(label + " holds no canvas");
     for (auto* c : under) for (int32_t m = 0, n = nodus_headless_get_module_count(c); m < n; ++m) rows_at(c, m, false);
-    std::string lacking;
+    rows_at(g, module, false);
+    std::string lacking, needs;
     for (const auto& [library, row] : libraries) {
         const std::string version = nodus::plugin_versions::version_of(library);
-        if (version.size() == 40 && version.find_first_not_of("0123456789abcdef") == std::string::npos) continue;
+        if (version.size() == 40 && version.find_first_not_of("0123456789abcdef") == std::string::npos) { kit.wants.push_back({version, row}); needs += version; continue; }
         if (lacking.size() + row.size() > 380) break;
         lacking += (lacking.empty() ? "" : ", ") + row;
     }
     if (!lacking.empty()) return fail(lacking + ": the row has no version record");
-    rows_at(g, module, true);
-    std::vector<std::vector<uint8_t>> parcels;
-    std::string needs;
-    for (const auto& [library, row] : libraries) {
-        const auto parcel = nodus::work::parcel_of_version(repo, nodus::plugin_versions::version_of(library), why);
-        if (!parcel.ok()) return fail(row + ": " + why);
-        kit.plan.needs.push_back(parcel.key());
-        parcels.push_back(parcel.encode());
-        needs += nodus::work::kit_name(parcel.key());
-    }
-    if (parcels.empty() || kit.plan.rows.empty()) return fail(label + " has no row whose source can be sent");
+    libraries.clear();
+    rows_at(g, module, true);      // the rows' settings as they are at this moment
+    if (kit.wants.empty() || kit.plan.rows.empty()) return fail(label + " has no row whose source can be sent");
+    kit.repo = repo;
     kit.place = place_text(g, module);
     if (kit.place.empty()) return fail("the table has no place");
     kit.key = kit.plan.key = text_key(kit.place + "\n" + needs);
@@ -573,13 +596,12 @@ extern "C" int32_t nodus_headless_plant_canvas_kit(NodusHeadlessGraph* g, int32_
     for (const auto& port : kit.plan.ports)      // a wire of bytes: what goes into the kit is sent, what comes out of it received
         if (port.bytes && byte_end(g, port.link, !port.output, port.bytes, port.slots) < 0) return undone("root " + port.link + " could not be given a table for its bytes");
     kit.tables = {module};
-    kit.parcel = parcels[0];
-    kit.more.assign(parcels.begin() + 1, parcels.end());
+    const size_t libraries_wanted = kit.wants.size();
     held_kits.kits.push_back(kit);
     if (!write_kits(top, planter, held_kits)) return undone("the planter would not take the kit");
     if (out_key) *out_key = kit.key;
-    std::fprintf(stderr, "[kit] %s planted whole for %s: %s with %zu canvases, %zu row libraries, %zu in and %zu out (%zu of them wires), %zu wires inside\n",
-                 nodus::work::kit_name(kit.key).c_str(), link.c_str(), label.c_str(), under.size(), parcels.size(), ins, outs,
+    std::fprintf(stderr, "[kit] %s planted whole for %s: %s with %zu canvases, %zu row libraries to pack, %zu in and %zu out (%zu of them wires), %zu wires inside\n",
+                 nodus::work::kit_name(kit.key).c_str(), link.c_str(), label.c_str(), under.size(), libraries_wanted, ins, outs,
                  size_t(std::count_if(kit.ends.begin(), kit.ends.end(), [](const auto& e) { return !e.inner.empty(); })), kit.plan.wires.size());
     return planter;
 }

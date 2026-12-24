@@ -75,6 +75,7 @@ struct Reading {
         std::vector<int> tables;
         std::vector<End> ends;
         int stage{}, inst{};
+        int parts{}, packed{}, built{};   // a kit carried whole: its row libraries, those packed here, those built there
         bool handed{}, lifted{};
         bool local{};                // its place is this instance: `table` is its own, beside the group
         int table{-1};
@@ -175,6 +176,7 @@ inline Reading read(const nodus::canvas_hook::TimingSnapshot& s) {
         for (const std::int32_t m : k.tables) kit.tables.push_back(at(k.canvas, m));
         for (const auto& e : k.ends) kit.ends.push_back({at(k.canvas, e.table), e.output != 0, e.up != 0, double(e.moved), int(e.root)});
         kit.stage = int(k.stage); kit.handed = k.handed != 0; kit.lifted = k.lifted != 0; kit.local = k.local != 0; kit.table = k.table >= 0 ? at(k.canvas, k.table) : -1; kit.name = k.name; kit.peer = k.peer; kit.said = k.said;
+        kit.parts = int(k.parts); kit.packed = int(k.packed); kit.built = int(k.built);
         out.kits.push_back(std::move(kit));
     }
     for (const auto& c : s.copies) out.copies.push_back({int(c.stage), int(c.libraries), int(c.done), int(c.built), int(c.pid), c.child != 0, c.name, c.said});

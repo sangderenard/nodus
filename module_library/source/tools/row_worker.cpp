@@ -234,7 +234,17 @@ private:
                                                              "\" \"--repo=" + root.generic_string() + "\" 2>&1"), &said);
         const size_t at = said.rfind("\nlibrary ");
         if (!good || at == std::string::npos) {
-            if (said.size() > 6000) said = said.substr(said.size() - 6000);
+            // What the compiler said, not the build's last lines: the lines that name an error, as many as fit.
+            std::string errors;
+            for (size_t i = 0; i < said.size();) {
+                size_t end = said.find('\n', i);
+                if (end == std::string::npos) end = said.size();
+                const std::string line = said.substr(i, end - i);
+                if ((line.find("error") != std::string::npos || line.find("Error") != std::string::npos) && errors.size() + line.size() < 1500) errors += line + "\n";
+                i = end + 1;
+            }
+            if (errors.empty()) errors = said.size() > 1500 ? said.substr(said.size() - 1500) : said;
+            said = parcel.main + " was not built there: " + errors;
             out.row_output = bytes_tensor({said.begin(), said.end()});
             std::fprintf(stderr, "[row worker] %s was not built here\n", parcel.main.c_str());
             return kRowNotBuilt;

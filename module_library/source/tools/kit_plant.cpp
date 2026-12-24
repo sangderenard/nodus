@@ -1,5 +1,9 @@
 // kit_plant: keeps this instance's kits with one other instance (kit_records.h). Ports: "orders" out and "results" in,
-// cabled to the link that reaches that instance's row worker (row_worker.cpp).
+// cabled to the link that reaches that instance's row worker (row_worker.cpp); "pack" out and "parts" in, cabled to the
+// packer row on the Free table beside it (kit_pack.cpp), which reads the sources of a kit carried whole one at a time.
+// Such a kit is planted with only the list of what it needs (`wants`); each part that comes back joins the kit, and the
+// other side is asked to build it at once, so packing here and building there go on together and nothing waits for the
+// whole. Its table is laid there when the last part is built.
 //
 // A kit is a group of tables compiled as one row. For each one the row sees to it that the other side holds what the
 // settings say: it asks whether the row is built there, sends its source if not, then has its table laid, and goes on
@@ -37,6 +41,7 @@ public:
             k.stage = kKitPlanned; k.said.clear();
             for (const auto& had : settings_.kits)
                 if (had.key == k.key) { k.stage = had.stage; k.said = had.said; }
+            for (const auto& had : settings_.kits) if (had.key == k.key) k.built = had.built;
             if (k.local) k.stage = k.lifted ? kKitLifted : kKitLaid;      // laid in the group's canvas before it was kept
             if (!k.lifted && (k.stage == kKitLifted || k.stage == kKitRefused)) { k.stage = kKitPlanned; k.said.clear(); }
         }
@@ -45,10 +50,12 @@ public:
     }
     int32_t port_count() const override { return 0; }
     ToolPortSpec port_spec(int32_t) const override { return {}; }
-    int32_t row_port_count() const override { return 2; }
+    int32_t row_port_count() const override { return 4; }
     ToolRowPort row_port(int32_t i) const override {
-        if (i == 0) return {ToolPortKind::Return, 1.f, .5f, "orders", 8};
-        if (i == 1) return {ToolPortKind::Argument, 0.f, .5f, "results", 8};
+        if (i == 0) return {ToolPortKind::Return, 1.f, .3f, "orders", 8};
+        if (i == 1) return {ToolPortKind::Argument, 0.f, .3f, "results", 8};
+        if (i == 2) return {ToolPortKind::Return, 1.f, .7f, "pack", 8};
+        if (i == 3) return {ToolPortKind::Argument, 0.f, .7f, "parts", 8};
         return {};
     }
     void execute_stack(ToolStackContext& ctx) override {
@@ -62,13 +69,31 @@ public:
             answered(link::tensor_of(h));
             nodus_tensor_destroy(h);
         }
+        for (uint64_t h = 0;;) {
+            size_t n = 0;
+            if (!ports->consume(ports->host, 3, &h, sizeof(h), &n) || n != sizeof(h)) break;
+            if (!h) continue;
+            packed(link::tensor_of(h));
+            nodus_tensor_destroy(h);
+        }
         const auto now = Clock::now();
+        // What a carried kit still needs is asked of the packer one at a time, so the parts come in the kit's own order.
+        for (auto& k : settings_.kits) {
+            if (k.wants.empty() || k.lifted || k.stage == kKitRefused) continue;
+            auto& w = waits_[k.key];
+            if (w.packing && now < w.pack_until) continue;
+            PackOrder order;
+            order.kit = k.key; order.index = uint32_t(k.packed()); order.repo = k.repo; order.version = k.wants.front().version; order.row = k.wants.front().row;
+            const uint64_t h = link::handle_of(bytes_tensor(order.encode()));
+            if (!h || !ports->publish(ports->host, 2, &h, sizeof(h))) { if (h) nodus_tensor_destroy(h); continue; }
+            w.packing = true; w.pack_until = now + std::chrono::minutes(5);
+        }
         for (auto& k : settings_.kits) {
             if (k.local) continue;      // nothing is sent: its table is in the group's own canvas
             auto& w = waits_[k.key];
-            const auto parts = kit_parts(k);      // a kit carried whole has a source for each row library it needs
-            if (parts.empty()) continue;
-            if (w.part >= parts.size()) w.part = 0;
+            const size_t parts = k.packed();      // a kit carried whole has a source for each row library it needs
+            if (!parts) continue;                 // none packed yet
+            if (w.part >= parts) { if (!k.wants.empty() && !k.lifted) continue; w.part = 0; }      // the next one is being packed
             // An order whose answer has not come is not asked again before its time: a build may take minutes.
             if (w.id && now < w.until) continue;
             if (now < w.next) continue;
@@ -80,13 +105,14 @@ public:
                 TensorBytes named; named.dtype = NODUS_DTYPE_U64; named.shape = {1}; named.bytes.assign(key, key + 8);
                 return named;
             };
-            const TensorBytes named = name(k.key), part = name(parts[w.part].first);
+            const TensorBytes named = name(k.key), part = name(k.part_key(w.part));
             if (k.lifted) {
                 if (k.stage == kKitLifted || k.stage == kKitPlanned) continue;
                 kind = kLift; item.definition = kLiftKit; item.inputs = {named};
             } else if (k.stage == kKitRefused) continue;
+            else if (k.stage >= kKitBuilt && !k.wants.empty()) { k.stage = kKitAsked; continue; }      // it has grown since
             else if (k.stage >= kKitBuilt) { kind = kLay; item.definition = kLayKit; item.inputs = {named, bytes_tensor(k.plan.encode())}; }
-            else if (k.stage == kKitSent && !w.id) { kind = kSendSource; item.definition = kBuildRow; item.inputs = {part, bytes_tensor(*parts[w.part].second)}; }
+            else if (k.stage == kKitSent && !w.id) { kind = kSendSource; item.definition = kBuildRow; item.inputs = {part, bytes_tensor(k.part(w.part))}; }
             else { kind = kAskBuilt; item.definition = kBuildRow; item.inputs = {part}; }
             item.id = next_ += 2;
             const uint64_t h = link::handle_of(bytes_tensor(link::encode_work(item)));
@@ -99,7 +125,27 @@ public:
     }
 
 private:
-    struct Wait { uint64_t id = 0; Kind kind = kAskBuilt; Clock::time_point until{}, next{}; size_t part = 0; };
+    struct Wait { uint64_t id = 0; Kind kind = kAskBuilt; Clock::time_point until{}, next{}, pack_until{}; size_t part = 0; bool packing = false; };
+    // A part from the packer: the next source of the kit it names, or why there is none.
+    void packed(const TensorBytes& t) {
+        PackPart part;
+        if (t.dtype != NODUS_DTYPE_U8 || !part.decode(t.bytes)) return;
+        for (auto& k : settings_.kits) {
+            if (k.key != part.kit) continue;
+            waits_[k.key].packing = false;
+            if (k.wants.empty() || part.index != k.packed()) return;      // the answer to an order that was asked twice
+            RowParcel parcel;
+            if (part.parcel.empty() || !parcel.decode(part.parcel)) {
+                k.stage = kKitRefused; k.said = k.wants.front().row + ": " + (part.why.empty() ? std::string("its source could not be packed") : part.why);
+                std::fprintf(stderr, "[kit planter] kit %s: %s\n", kit_name(k.key).c_str(), k.said.c_str());
+                return;
+            }
+            k.plan.needs.push_back(parcel.key());
+            if (k.parcel.empty()) k.parcel = std::move(part.parcel); else k.more.push_back(std::move(part.parcel));
+            k.wants.erase(k.wants.begin());
+            return;
+        }
+    }
     void answered(const TensorBytes& t) {
         WorkOutputs out;
         if (t.dtype != NODUS_DTYPE_U8 || !link::decode_outputs(t.bytes, out) || !out.id) return;
@@ -116,7 +162,10 @@ private:
             else if (k.lifted) {}
             else if (w.kind == kAskBuilt || w.kind == kSendSource) {
                 // Built there: the next source is asked after, and with the last one the kit is built.
-                if (out.status == kRowDone) { w.next = {}; if (++w.part >= kit_parts(k).size()) { w.part = 0; k.stage = kKitBuilt; } else k.stage = kKitAsked; }
+                if (out.status == kRowDone) {
+                    w.next = {}; k.built = uint32_t(++w.part);
+                    if (w.part >= k.packed() && k.wants.empty()) { w.part = 0; k.stage = kKitBuilt; } else k.stage = kKitAsked;
+                }
                 else if (w.kind == kAskBuilt && out.status == kRowMissing) { k.stage = kKitSent; w.next = {}; }
                 else refuse(w.kind == kAskBuilt ? "the worker takes no rows" : "it was not built there");
             } else if (out.status == kRowDone) { k.stage = kKitLaid; k.said = says; }

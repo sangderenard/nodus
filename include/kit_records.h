@@ -117,6 +117,8 @@ enum CopyStage : int32_t {
 // A cable end of the group that the kit's port stands for: table and contact in the group's canvas.
 // A carried kit's end may be a wire instead: the one between `outer` (a table's place in this tree, and its contact)
 // and `inner` (the same for the table inside the kit), whose FIFO the root takes.
+// A row library a carried kit still needs packed: the version its history names (40 hex), and a row it makes.
+struct KitWant { std::string version, row; };
 struct KitEnd { int32_t module = -1, contact = -1; bool output = false; std::string outer, inner; int32_t outer_contact = 0, inner_contact = 0; };
 // One kit as its planter keeps it.
 struct Kit {
@@ -132,49 +134,68 @@ struct Kit {
     bool stays = false;                  // handed over, it stays so when a root loses its link; otherwise it comes home at once
     bool carried = false;                // a table carried whole with its canvas; `parcel` and `more` are its row libraries' sources
     std::vector<std::vector<uint8_t>> more;
-    // not saved: where it stands
-    uint32_t stage = kKitPlanned;
+    // A carried kit is packed after it is planted, a library at a time, by the packer row beside its planter
+    // (kit_pack.cpp): `wants` is what is still to come, read from the checkout `repo`. Each one packed joins `parcel`
+    // and `more`, and its key joins the plan's `needs`, in the same order.
+    std::string repo;
+    std::vector<KitWant> wants;
+    // not saved: where it stands. `built`: how many of its sources the other side has built.
+    uint32_t stage = kKitPlanned, built = 0;
     std::string said;
+    size_t packed() const { return carried ? plan.needs.size() : 1; }
+    const std::vector<uint8_t>& part(size_t i) const { return i ? more[i - 1] : parcel; }
+    uint64_t part_key(size_t i) const { return carried ? plan.needs[i] : key; }
 };
 struct KitPlantSettings {
     static constexpr uint32_t kMagic = 0x31544C50u;
     std::vector<Kit> kits;
     // `stages`: also where each stands, for a reader. A planter set from these bytes keeps what it has heard itself.
     std::vector<uint8_t> encode(bool stages) const {
-        Writer w; w.u(kMagic, 4); w.u(stages, 4); w.u(kits.size());
+        Writer w; w.u(kMagic, 4); w.u(stages ? 2 : 0, 4); w.u(kits.size());
         for (const auto& k : kits) {
             w.u(k.key); w.str(k.place); w.u(k.tables.size());
             for (const auto t : k.tables) w.u(uint32_t(t), 4);
             w.u(k.ends.size());
             for (const auto& e : k.ends) { w.u(uint32_t(e.module), 4); w.u(uint32_t(e.contact), 4); w.u(e.output, 1); }
             const bool wired = std::any_of(k.ends.begin(), k.ends.end(), [](const KitEnd& e) { return !e.inner.empty(); });
-            w.blob(k.parcel); w.blob(k.plan.encode()); w.u(uint32_t(k.handed) | uint32_t(k.local) << 1 | uint32_t(k.carried) << 2 | uint32_t(wired) << 3 | uint32_t(k.stays) << 4, 1); w.u(k.lifted, 1);
+            w.blob(k.parcel); w.blob(k.plan.encode()); w.u(uint32_t(k.handed) | uint32_t(k.local) << 1 | uint32_t(k.carried) << 2 | uint32_t(wired) << 3 | uint32_t(k.stays) << 4 | uint32_t(!k.wants.empty()) << 5, 1); w.u(k.lifted, 1);
             if (k.carried) {
                 w.u(k.more.size());
                 for (const auto& p : k.more) w.blob(p);
             }
             if (wired) for (const auto& e : k.ends) { w.str(e.outer); w.u(uint32_t(e.outer_contact), 4); w.str(e.inner); w.u(uint32_t(e.inner_contact), 4); }
-            if (stages) { w.u(k.stage, 4); w.str(k.said); }
+            if (!k.wants.empty()) {
+                w.str(k.repo); w.u(k.wants.size());
+                for (const auto& x : k.wants) { w.str(x.version); w.str(x.row); }
+            }
+            if (stages) { w.u(k.stage, 4); w.str(k.said); w.u(k.built, 4); }
         }
         return w.b;
     }
     bool decode(const std::vector<uint8_t>& b) {
         Reader r(b); KitPlantSettings s;
         if (r.u(4) != kMagic) return false;
-        const bool stages = r.u(4) != 0;
+        const uint64_t stages = r.u(4);      // 1: each kit's stage and what was said; 2: also how many sources are built there
         for (uint64_t i = 0, n = r.u(); i < n && r.ok && n <= 4096; ++i) {
             Kit k;
             k.key = r.u(); k.place = r.str();
             for (uint64_t t = 0, c = r.u(); t < c && r.ok && c <= 4096; ++t) k.tables.push_back(int32_t(r.u(4)));
             for (uint64_t e = 0, c = r.u(); e < c && r.ok && c <= 256; ++e) { KitEnd x; x.module = int32_t(r.u(4)); x.contact = int32_t(r.u(4)); x.output = r.u(1) != 0; k.ends.push_back(x); }
             k.parcel = r.blob();
-            if (k.parcel.empty() || !k.plan.decode(r.blob())) return false;
-            bool wired = false;
-            { const uint64_t f = r.u(1); k.handed = (f & 1) != 0; k.local = (f & 2) != 0; k.carried = (f & 4) != 0; wired = (f & 8) != 0; k.stays = (f & 16) != 0; }
+            if (!k.plan.decode(r.blob())) return false;
+            bool wired = false, packing = false;
+            { const uint64_t f = r.u(1); k.handed = (f & 1) != 0; k.local = (f & 2) != 0; k.carried = (f & 4) != 0; wired = (f & 8) != 0; k.stays = (f & 16) != 0; packing = (f & 32) != 0; }
+            if (k.parcel.empty() && !packing) return false;
             k.lifted = r.u(1) != 0;
             if (k.carried) for (uint64_t p = 0, c = r.u(); p < c && r.ok && c <= 4096; ++p) k.more.push_back(r.blob());
             if (wired) for (auto& e : k.ends) { e.outer = r.str(); e.outer_contact = int32_t(r.u(4)); e.inner = r.str(); e.inner_contact = int32_t(r.u(4)); }
-            if (stages) { k.stage = uint32_t(r.u(4)); k.said = r.str(); }
+            if (packing) {
+                k.repo = r.str();
+                for (uint64_t x = 0, c = r.u(); x < c && r.ok && c <= 4096; ++x) { KitWant want; want.version = r.str(); want.row = r.str(); k.wants.push_back(std::move(want)); }
+                if (!k.carried || k.wants.empty()) return false;
+            }
+            if (stages) { k.stage = uint32_t(r.u(4)); k.said = r.str(); if (stages >= 2) k.built = uint32_t(r.u(4)); }
+            if (k.carried && k.plan.needs.size() != (k.parcel.empty() ? 0 : 1 + k.more.size())) return false;
             if (k.key != k.plan.key || k.ends.size() != k.plan.ports.size()) return false;
             s.kits.push_back(std::move(k));
         }
@@ -194,16 +215,27 @@ struct KitPlantSettings {
     }
 };
 
-// The sources a kit's other side builds, in order, each with its own key: one for a kit compiled as one row, one for
-// each row library of a kit carried whole.
-inline std::vector<std::pair<uint64_t, const std::vector<uint8_t>*>> kit_parts(const Kit& k) {
-    std::vector<std::pair<uint64_t, const std::vector<uint8_t>*>> out;
-    if (!k.carried) { out.push_back({k.key, &k.parcel}); return out; }
-    const auto add = [&](const std::vector<uint8_t>& bytes) { RowParcel p; if (p.decode(bytes)) out.push_back({p.key(), &bytes}); };
-    add(k.parcel);
-    for (const auto& m : k.more) add(m);
-    return out;
-}
+// What a planter asks its packer for (kit_pack.cpp), and what comes back: one row library's source as a RowParcel, read
+// from the history the library's version names. `index`: which of the kit's sources this is, so an order asked twice is
+// answered twice harmlessly. A part with no parcel says why there is none.
+struct PackOrder {
+    uint64_t kit = 0; uint32_t index = 0; std::string repo, version, row;
+    std::vector<uint8_t> encode() const { Writer w; w.u(0x314F4B50, 4); w.u(kit); w.u(index, 4); w.str(repo); w.str(version); w.str(row); return w.b; }
+    bool decode(const std::vector<uint8_t>& b) {
+        Reader r(b); if (r.u(4) != 0x314F4B50) return false;
+        kit = r.u(); index = uint32_t(r.u(4)); repo = r.str(); version = r.str(); row = r.str();
+        return r.ok && r.at == b.size() && kit;
+    }
+};
+struct PackPart {
+    uint64_t kit = 0; uint32_t index = 0; std::string why; std::vector<uint8_t> parcel;
+    std::vector<uint8_t> encode() const { Writer w; w.u(0x31504B50, 4); w.u(kit); w.u(index, 4); w.str(why); w.blob(parcel); return w.b; }
+    bool decode(const std::vector<uint8_t>& b) {
+        Reader r(b); if (r.u(4) != 0x31504B50) return false;
+        kit = r.u(); index = uint32_t(r.u(4)); why = r.str(); parcel = r.blob();
+        return r.ok && r.at == b.size() && kit;
+    }
+};
 
 inline std::string kit_name(uint64_t key) { char b[20]; std::snprintf(b, sizeof(b), "%016llx", static_cast<unsigned long long>(key)); return b; }
 

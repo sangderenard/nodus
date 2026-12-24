@@ -47,7 +47,11 @@ inline std::string kit_words(const Reading::Kit& k, int n, const std::string& to
     std::string ways;
     for (const auto& [count, word] : {std::pair{both, " both ways"}, std::pair{into, " in"}, std::pair{away, " out"}}) if (count) ways += (ways.empty() ? "" : ", ") + std::to_string(count) + word;
     if (k.handed) return std::to_string(n) + (k.local ? " tables running as one here" : " tables running on " + to);
-    if (k.stage == 5) return kit + " refused" + (k.said.empty() ? "" : ": " + k.said.substr(0, 70));
+    // A kit carried whole takes its row libraries' sources with it: how many are packed here, and built there, so far.
+    if (k.parts && k.stage < 4 && !k.lifted)
+        return kit + (k.packed < k.parts ? ": " + std::to_string(k.packed) + " of " + std::to_string(k.parts) + " row sources packed" + (k.built ? ", " + std::to_string(k.built) + " built on " + to : std::string())
+                                         : ": " + std::to_string(k.built) + " of " + std::to_string(k.parts) + " rows built on " + to);
+    if (k.stage == 5) return kit + " refused" + (k.parts ? " with " + std::to_string(k.built) + " of " + std::to_string(k.parts) + " rows built" : std::string()) + (k.said.empty() ? "" : ": " + k.said.substr(0, 160));
     if (k.lifted || k.stage == 6) return kit + " taken back";
     if (k.stage == 4 && k.local) return kit + " laid here, beside them";
     if (k.stage == 4) return kit + " laid on " + to + (roots.empty() ? ", no roots needed" : ", " + std::to_string(up) + " of " + std::to_string(roots.size()) + (roots.size() > 1 ? " roots" : " root") + " linked (" + ways + ")");
@@ -172,7 +176,8 @@ inline Bud bud_of(const Reading&, const Shape& shape, const Reading::Unit& group
     }
     if (kit) {
         out.name = kit_words(*kit, n, to_name);
-        out.want = kit->stage == 4 ? 1.f : kit->stage == 3 ? .88f : kit->stage == 2 ? .79f : .7f;
+        out.want = kit->stage == 4 ? 1.f : kit->parts ? (kit->packed < kit->parts ? .04f + .58f * float(kit->packed) / float(kit->parts) : .7f + .26f * float(kit->built) / float(kit->parts))
+                 : kit->stage == 3 ? .88f : kit->stage == 2 ? .79f : .7f;
         for (const auto& e : kit->ends) out.moved[e.out ? 1 : 0] += e.moved;
     } else out.name = std::to_string(n) + (group.to.empty() ? " tables as one" : " handed to " + group.to);
     return out;

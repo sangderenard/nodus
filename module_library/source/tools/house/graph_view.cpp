@@ -821,7 +821,11 @@ private:
             auto kept = readings_[0];
             const auto now = std::time(nullptr);
             std::tm at{};
+#ifdef _WIN32   // region: Windows
             localtime_s(&at, &now);
+#else
+            localtime_r(&now, &at);
+#endif          // endregion
             char text[32];
             std::strftime(text, sizeof text, "Held %H:%M:%S", &at);
             kept.label = text;

@@ -293,7 +293,8 @@ struct GraphDump {
             add(kits, "{\"canvas\":" + std::to_string(k.canvas) + ",\"tables\":[" + members + "],\"ends\":[" + ends + "],\"stage\":" + std::to_string(k.stage) +
                           ",\"handed\":" + std::to_string(k.handed) + ",\"lifted\":" + std::to_string(k.lifted) + ",\"name\":" + json_text(k.name) +
                           ",\"peer\":" + json_text(k.peer) + ",\"said\":" + json_text(k.said) +
-                          (k.local ? ",\"local\":1,\"table\":" + std::to_string(k.table) : std::string()) + "}");
+                          (k.local ? ",\"local\":1,\"table\":" + std::to_string(k.table) : std::string()) +
+                          (k.parts ? ",\"parts\":[" + std::to_string(k.parts) + "," + std::to_string(k.packed) + "," + std::to_string(k.built) + "]" : std::string()) + "}");
         }
         // The copies of this whole instance (kit_records.h CopyStage), as far as each has really got.
         std::string copies;

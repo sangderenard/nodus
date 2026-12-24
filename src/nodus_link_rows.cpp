@@ -98,6 +98,13 @@
 #undef NODUS_PLUGIN_FACTORY_NAME
 #undef NODUS_PLUGIN_DESTROY_NAME
 #undef NODUS_PLUGIN_SOURCE_NAME
+#define NODUS_PLUGIN_FACTORY_NAME nodus_kit_pack_create
+#define NODUS_PLUGIN_DESTROY_NAME nodus_kit_pack_destroy
+#define NODUS_PLUGIN_SOURCE_NAME nodus_kit_pack_source
+#include "../module_library/source/tools/kit_pack.cpp"
+#undef NODUS_PLUGIN_FACTORY_NAME
+#undef NODUS_PLUGIN_DESTROY_NAME
+#undef NODUS_PLUGIN_SOURCE_NAME
 #define NODUS_PLUGIN_FACTORY_NAME nodus_bytes_as_tensor_create
 #define NODUS_PLUGIN_DESTROY_NAME nodus_bytes_as_tensor_destroy
 #define NODUS_PLUGIN_SOURCE_NAME nodus_bytes_as_tensor_source
@@ -173,6 +180,8 @@ void shared_rows(ToolRegistry& registry) {
               []() -> ITool* { return nodus_work_shift_create(); }, [](ITool* t) { nodus_work_shift_destroy(t); });
     graph_row("nodus.kit.plant", "Kit planter", nodus_kit_plant_source(),
               []() -> ITool* { return nodus_kit_plant_create(); }, [](ITool* t) { nodus_kit_plant_destroy(t); });
+    graph_row("nodus.kit.pack", "Kit packer", nodus_kit_pack_source(),
+              []() -> ITool* { return nodus_kit_pack_create(); }, [](ITool* t) { nodus_kit_pack_destroy(t); });
     graph_row("nodus.bytes.as_tensor", "Bytes as tensors", nodus_bytes_as_tensor_source(),
               []() -> ITool* { return nodus_bytes_as_tensor_create(); }, [](ITool* t) { nodus_bytes_as_tensor_destroy(t); });
 }

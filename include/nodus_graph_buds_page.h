@@ -32,16 +32,22 @@ function rootWords(ends){ const r=rootsOf(ends), both=r.filter(x=>x.into&&x.away
 function kitsOf(p){ if(p.kitted) return p.kitted; return p.kitted=(p.kits||[]).map(k=>{ const c=p.canvases[k.canvas], ts=c?k.tables.map(m=>c.tables[m]):[]; if(!ts.length||ts.some(t=>!t)) return null;
     const sum=out=>k.ends.reduce((a,e)=>a+(!!e[1]===out?e[3]:0),0), per=p.run>0?1/p.run:0;
     return {tables:ts,kit:k,unit:null,to:'',inst:null,moving:0,key:ts.map(t=>t.key).sort().join('|'),rate:[sum(false)*per,sum(true)*per],ends:k.ends.map(e=>({t:c.tables[e[0]],out:!!e[1],up:!!e[2],root:e[4]||0})).filter(e=>ts.includes(e.t))}; }).filter(Boolean); }
-const kitName=(k,n)=>{ const to=k.to||'the other instance', up=k.ends.filter(e=>e[2]).length; return k.handed?n+(k.local?' tables running as one here':' tables running on '+to):k.stage===5?'kit of '+n+' refused'+(k.said?': '+k.said.slice(0,70):''):k.lifted||k.stage===6?'kit of '+n+' taken back'
+// A kit carried whole takes its row libraries' sources with it: how many are packed here, and built there, so far.
+const kitParts=k=>{ const [all,packed,built]=k.parts||[0,0,0]; return !all?'':packed<all?': '+packed+' of '+all+' row sources packed'+(built?', '+built+' built on '+(k.to||'the other instance'):''):': '+built+' of '+all+' rows built on '+(k.to||'the other instance'); };
+const kitName=(k,n)=>{ const to=k.to||'the other instance', up=k.ends.filter(e=>e[2]).length; if(k.parts&&k.stage<4&&!k.handed&&!k.lifted) return 'kit of '+n+kitParts(k); return k.handed?n+(k.local?' tables running as one here':' tables running on '+to):k.stage===5?'kit of '+n+' refused'+(k.parts?' with '+k.parts[2]+' of '+k.parts[0]+' rows built':'')+(k.said?': '+k.said.slice(0,160):''):k.lifted||k.stage===6?'kit of '+n+' taken back'
   :k.stage===4&&k.local?'kit of '+n+' laid here, beside them':k.stage===4?'kit of '+n+' laid on '+to+rootWords(k.ends.map(e=>({out:!!e[1],up:!!e[2],root:e[4]||0}))):k.stage===3?'kit of '+n+' built on '+to:k.stage===2?'kit of '+n+': source on its way to '+to:'kit of '+n+' compiled here'; };
 // A kit of this instance (k.local) has its own table beside the group, in the same canvas: where it is, once it is laid.
 const localAt=(g,p,lay)=>{ const k=g.kit, c=k&&k.local&&k.table>=0?p.canvases[k.canvas]:null, t=c&&c.tables[k.table], f=t&&lay.leaf.get(t.key); return f?f.p:null; };
 // Tables one unit stands for, and the unit; and a kit's tables once another instance runs them: what gold bands mark.
 const goldOf=p=>{ const s=new Set(); groupsOf(p).forEach(g=>{ if(g.unit){ s.add(g.unit); g.tables.forEach(t=>s.add(t)); } }); kitsOf(p).forEach(g=>{ if(g.kit.handed) g.tables.forEach(t=>s.add(t)); }); return s; };
 // One bud's strips. `ball` is the sphere it grows on, `bed` the one it roots in or null.
-function budOf(g,p,lay,ball,bed){ const strips=[], n=g.tables.length, at=(d,h)=>plus(ball.c,d,ball.r*(1+h)), ink=g.unit||g.kit&&g.kit.handed?GOLD:g.kit&&g.kit.stage===5?[150,150,160]:MINT;
+function budOf(g,p,lay,ball,bed){ let n=g.tables.length, called=n; const strips=[], at=(d,h)=>plus(ball.c,d,ball.r*(1+h)), ink=g.unit||g.kit&&g.kit.handed?GOLD:g.kit&&g.kit.stage===5?[150,150,160]:MINT;
   const strip=(a,b,c,d,b0,b1,col,w0,w1=w0,m=BUDSTEPS)=>{ const pts=[]; for(let i=0;i<=m;i++) pts.push(bend(a,b,c,d,i/m)); strips.push({pts,b0,b1,col,w0,w1}); };
-  const high=.2+.26*Math.sqrt(Math.min(1,n/12)); let nodes=g.tables.map((t,i)=>({d:unitOf(plus(lay.leaf.get(t.key).p,ball.c,-1)),n:1,h:.05,when:.06+.8*i/n,leaf:true})); const leaves=nodes.slice(), dots=[];
+  let high=.2+.26*Math.sqrt(Math.min(1,n/12)), nodes=g.tables.map((t,i)=>({d:unitOf(plus(lay.leaf.get(t.key).p,ball.c,-1)),n:1,h:.05,when:.06+.8*i/n,leaf:true}));
+  // A table carried whole buds with the canvases it holds: a thread for each one, from the middle of its tables.
+  if(g.kit&&g.kit.parts&&n===1){ const held=[]; (function under(t){ (t.kids||[]).forEach(c=>{ const cv=p.canvases[c]; if(!cv) return; const at=cv.tables.map(x=>lay.leaf.get(x.key)).filter(Boolean); if(at.length) held.push({d:unitOf(at.reduce((a,x)=>plus(a,plus(x.p,ball.c,-1),1),[0,0,0])),n:at.length}); cv.tables.forEach(under); }); })(g.tables[0]);
+    if(held.length>1){ nodes=held.slice(0,160).map((x,i,all)=>({d:x.d,n:1,h:.05,when:.06+.8*i/all.length,leaf:true})); n=nodes.length; high=.2+.26*Math.sqrt(Math.min(1,n/12)); called=g.tables[0].name+' and its '+held.length+' canvases'; } }
+  const leaves=nodes.slice(), dots=[];
   // The table's own thread to its mirrored self, then branch by branch, the nearest two at a time, up to one stem.
   leaves.forEach((x,i)=>{ x.p=at(x.d,x.h); const f=at(x.d,0); strip(f,f,x.p,x.p,x.when-.05,x.when,ink,1.1); dots.push({p:x.p,born:x.when}); });
   while(nodes.length>1){ let best=[9,0,1]; for(let i=0;i<nodes.length;i++) for(let j=i+1;j<nodes.length;j++){ const q=len(plus(nodes[i].d,nodes[j].d,-1)); if(q<best[0]) best=[q,i,j]; }
@@ -51,7 +57,7 @@ function budOf(g,p,lay,ball,bed){ const strips=[], n=g.tables.length, at=(d,h)=>
   const top=nodes[0], A=top.d, T=top.p, side=unitOf(cross(A,Math.abs(A[2])<.9?[0,0,1]:[1,0,0])), up=cross(A,side), fit=.62/top.when; strips.forEach(s=>{ s.b0*=fit; s.b1*=fit; }); dots.forEach(d=>d.born*=fit);
   // Every cable the kit has with the rest, one for each of its ports: a strand from its table up to the stem's foot. One way in and out closes; more stand open.
   const mine=new Set(g.tables), who=g.kit?g.ends.map(e=>e.out?{a:e.t,b:null,up:e.up}:{a:null,b:e.t,up:e.up}):[], clean=who.length<=2, ring=clean?0:ball.r*(.035+.0022*who.length);
-  const foot=plus(T,A,ball.r*.03), mouth=[]; who.forEach((e,i)=>{ const x=leaves[g.tables.indexOf(mine.has(e.a)?e.a:e.b)], q=2*Math.PI*i/who.length, o=plus(plus(foot,side,ring*Math.cos(q)),up,ring*Math.sin(q)); mouth.push([o,mine.has(e.a)?AWAY:INTO,q]);
+  const foot=plus(T,A,ball.r*.03), mouth=[]; who.forEach((e,i)=>{ const x=leaves[Math.min(leaves.length-1,g.tables.indexOf(mine.has(e.a)?e.a:e.b))], q=2*Math.PI*i/who.length, o=plus(plus(foot,side,ring*Math.cos(q)),up,ring*Math.sin(q)); mouth.push([o,mine.has(e.a)?AWAY:INTO,q]);
     strip(x.p,at(x.d,top.h*.8),plus(o,A,-ball.r*top.h*.3),o,.56,.7,mine.has(e.a)?AWAY:INTO,1.2); });
   if(!clean){ for(let k=0;k<4;k++){ const c=k*Math.PI/2, f=.5523*ring, P=(q,l)=>plus(plus(foot,side,ring*Math.cos(q)-l*Math.sin(q)),up,ring*Math.sin(q)+l*Math.cos(q)); strip(P(c,0),P(c,f),P(c+Math.PI/2,-f),P(c+Math.PI/2,0),.66,.7,ink,1.6,1.6,6); } }
   const back=bed?null:localAt(g,p,lay);
@@ -70,7 +76,7 @@ function budOf(g,p,lay,ball,bed){ const strips=[], n=g.tables.length, at=(d,h)=>
   const mid=at(A,top.h*.55), seat=at(A,.17);
   if(g.unit) [[A,side],[side,up],[up,A]].forEach(([x,y])=>{ const R=ball.r*.3*.5, f=.5523*R, P=(q,l)=>plus(plus(seat,x,R*Math.cos(q)-l*Math.sin(q)),y,R*Math.sin(q)+l*Math.cos(q)); for(let k=0;k<4;k++){ const c=k*Math.PI/2; strip(P(c,0),P(c,f),P(c+Math.PI/2,-f),P(c+Math.PI/2,0),2,2,GOLD,2.2,2.2,8); } });
   if(g.unit){ const u=lay.leaf.get(g.unit.key).p, k=at(unitOf(plus(u,ball.c,-1)),.1); strip(u,k,plus(seat,plus(k,seat,-1),.5),seat,2,2,GOLD,1.2); }   // the table that stands for them, tied to it
-  return {g,strips,dots,mid,seat,ink,name:g.kit?kitName(g.kit,n):n+(g.to?' handed to '+g.to:' tables as one')}; }
+  return {g,strips,dots,mid,seat,ink,name:g.kit?kitName(g.kit,called):n+(g.to?' handed to '+g.to:' tables as one')}; }
 )JS"
 R"JS(// The spheres the instances sit on, this one first; each kit's bud, rooting in the sphere of the instance it is for, at its own
 // table there once that is laid; each unit's; and for a group that could become a kit, its label.
@@ -114,7 +120,7 @@ function budScene(gl,build){ const prog=gl.createProgram(); gl.attachShader(prog
       gl.bindBuffer(gl.ARRAY_BUFFER,vb); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ib); [[3,0],[3,3],[2,6],[4,8]].forEach(([n,o],i)=>{ gl.enableVertexAttribArray(at[i]); gl.vertexAttribPointer(at[i],n,gl.FLOAT,false,48,o*4); });
       runs.forEach(([from,n,b])=>{ if(!n) return; gl.uniform3fv(uni.stage,stage(b)); gl.uniform4fv(uni.flow,b.flow||[0,0,0,0]); gl.uniform3fv(uni.mid,b.mid); gl.uniform3fv(uni.seat,b.seat); gl.drawElements(gl.TRIANGLES,n,gl.UNSIGNED_INT,from*4); }); } }; }
 // How far a bud is drawn: as far as its kit has really got, and a step there shows here as growth. A unit is whole, then small.
-const settle=u=>{ u=Math.max(0,Math.min(1,u)); return u*u*(3-2*u); }, budWant=b=>b.g.copy?copyWant(b.g.copy):b.g.kit?(k=>k.stage===4?1:k.stage===3?.88:k.stage===2?.79:.7)(b.g.kit):b.g.unit?1:0;
+const settle=u=>{ u=Math.max(0,Math.min(1,u)); return u*u*(3-2*u); }, budWant=b=>b.g.copy?copyWant(b.g.copy):b.g.kit?(k=>k.stage===4?1:k.parts?(k.parts[1]<k.parts[0]?.04+.58*k.parts[1]/k.parts[0]:.7+.26*k.parts[2]/k.parts[0]):k.stage===3?.88:k.stage===2?.79:.7)(b.g.kit):b.g.unit?1:0;
 function budStage(b,now,calm){ const s=kept.buds.get(b.g.key), want=budWant(b); if(!s||calm) return [want,b.g.unit?1:0];
   const dt=Math.max(0,Math.min(.25,(now-s.at)/1000)); s.at=now; s.shown+=Math.max(-dt*.4,Math.min(dt*.11,want-s.shown)); if(b.g.unit&&s.shown>=1&&!s.unit) s.unit=now; return [s.shown,b.g.unit&&s.unit?settle((now-s.unit)/2500):0]; }
 const budMoving=(b,now,calm)=>{ const [g,u]=budStage(b,now,calm); return Math.abs(g-budWant(b))>1e-3||!!b.g.unit&&u<1; };
