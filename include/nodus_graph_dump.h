@@ -295,7 +295,12 @@ struct GraphDump {
                           ",\"peer\":" + json_text(k.peer) + ",\"said\":" + json_text(k.said) +
                           (k.local ? ",\"local\":1,\"table\":" + std::to_string(k.table) : std::string()) + "}");
         }
-        out = {std::move(list), std::move(wires), looking + std::string(",\"groups\":[") + groups + "],\"kits\":[" + kits + "],\"joinable\":" +
+        // The copies of this whole instance (kit_records.h CopyStage), as far as each has really got.
+        std::string copies;
+        for (const auto& c : snapshot.copies)
+            add(copies, "{\"name\":" + json_text(c.name) + ",\"stage\":" + std::to_string(c.stage) + ",\"rows\":" + std::to_string(c.libraries) + ",\"done\":" + std::to_string(c.done) +
+                            ",\"built\":" + std::to_string(c.built) + ",\"child\":" + std::to_string(c.child) + ",\"pid\":" + std::to_string(c.pid) + ",\"said\":" + json_text(c.said) + "}");
+        out = {std::move(list), std::move(wires), looking + std::string(",\"groups\":[") + groups + "],\"kits\":[" + kits + "],\"copies\":[" + copies + "],\"joinable\":" +
                std::to_string(std::count_if(snapshot.tables.begin(), snapshot.tables.end(), [](const auto& t) { return (t.head.flags & timing_table_joinable) != 0; }))};
         return true;
     }

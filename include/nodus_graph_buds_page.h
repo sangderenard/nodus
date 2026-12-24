@@ -6,6 +6,9 @@
 // Laid there: it goes in through that surface, and each root that is really linked runs on to the kit's own table there.
 // Handed over: it turns gold, and what crosses its roots runs along it. A group that could become a kit has a label and no
 // bud. A unit that stands for its tables in this instance (fused) is a whole bud made small, in a gold sphere.
+// A copy of the whole instance (kit_records.h CopyStage) is a bud of the whole sphere: the shell of another sphere, a
+// meridian for each row library built again from its source, closed when its canvas is written, tied to this one by the
+// link hosted for it; once its graph is seen, the shell is round that instance's own sphere.
 // Page source; the head's twin is module_library/source/tools/house/graph_view_buds.h.
 #pragma once
 namespace house_load {
@@ -79,7 +82,26 @@ function budsOf(p,lay){ const own=lay.root.own, balls=own&&own.length>1?own.map(
     if(g.unit){ const i=named(g.to), to=i>0&&balls[i]&&balls[i]!==ball?worker(i):null; out.push(budOf(g,p,lay,ball,to?{...balls[i],to}:null)); return; }
     const d=unitOf(g.tables.reduce((s,t)=>plus(s,unitOf(plus(lay.leaf.get(t.key).p,ball.c,-1))),[0,0,0])), mid=plus(ball.c,d,ball.r*1.07);
     out.push({g,strips:[],dots:[],mid,seat:mid,hint:true,ink:MINT,name:g.tables.length+(g.moving>0?' tables would do as one':' tables could be one, idle now')}); });
+  (p.copies||[]).forEach(c=>{ const i=c.stage===5?named(c.name):0; out.push(copyBud(c,balls[0],i>0&&balls[i]?balls[i]:null)); });
   return out; }
+// A whole-instance copy's bud. `bed` is its own sphere once it is seen as an instance, else null: its shell hangs off this one.
+const copyName=c=>{ const w='copy '+c.name, of=c.built+' of '+c.rows+' row libraries built from source';
+  return c.stage===6?w+' refused'+(c.said?': '+c.said.slice(0,70):''):c.stage===7?w+': its process ended':c.stage===5?w+' runs as an instance of its own ('+(c.child?'child process'+(c.pid?' '+c.pid:''):'independent process')+'; '+of+')'
+    :c.stage===4?w+' has dialled in':c.stage===3?w+' started as a child'+(c.pid?' (process '+c.pid+')':''):c.stage===2?w+' written, '+of+'; it waits to be started':w+': '+c.done+' of '+c.rows+' row libraries done'; };
+const copyWant=c=>c.stage===5?1:c.stage===4?.85:c.stage===3||c.stage===7?.7:c.stage===2?.62:.1+.45*(c.rows?Math.min(1,c.done/c.rows):0);
+function copyBud(c,ball,bed){ const strips=[], ink=c.stage>=6?[150,150,160]:MINT, strip=(a,b,cc,d,b0,b1,col,w0,w1=w0,m=BUDSTEPS)=>{ const pts=[]; for(let i=0;i<=m;i++) pts.push(bend(a,b,cc,d,i/m)); strips.push({pts,b0,b1,col,w0,w1}); };
+  const D=bed?unitOf(plus(bed.c,ball.c,-1)):unitOf([.62,.3,.72]), R=bed?bed.r*1.04:ball.r*.34, C=bed?bed.c:plus(ball.c,D,ball.r+R*1.3), side=unitOf(cross(D,Math.abs(D[2])<.9?[0,0,1]:[1,0,0])), up=cross(D,side);
+  const P=plus(ball.c,D,ball.r), near=plus(C,D,-R), k=.3*len(plus(near,P,-1)), f=.5523*R;
+  // A circle of the shell through x and y, begun at -x (where the tie lands when x is the way over), a quarter at a time.
+  const circle=(x,y,b0,b1,col,w)=>{ const Q=(q,l)=>plus(plus(C,x,R*Math.cos(q)-l*Math.sin(q)),y,R*Math.sin(q)+l*Math.cos(q)); for(let j=0;j<4;j++){ const q=Math.PI+j*Math.PI/2; strip(Q(q,0),Q(q,f),Q(q+Math.PI/2,-f),Q(q+Math.PI/2,0),b0+(b1-b0)*j/4,b0+(b1-b0)*(j+1)/4,col,w,w,10); } };
+  strip(P,plus(P,D,k),plus(near,D,-k),near,0,.1,ink,1.5,1.5,20);                                    // the link hosted for it: there from the start
+  const M=Math.max(3,Math.min(12,c.rows||3)); for(let i=0;i<M;i++){ const a=Math.PI*i/M; circle(D,plus(side.map(v=>v*Math.cos(a)),up,Math.sin(a)),.1+.45*i/M,.1+.45*(i+1)/M,ink,1.2); }   // a meridian a library
+  circle(side,up,.56,.62,ink,1.7);                                                                  // written: the shell closes
+  const by=side.map(v=>v*ball.r*.014), o=(x,s)=>plus(x,by,s);
+  strip(o(P,1),o(plus(P,D,k),1),o(plus(near,D,-k),1),o(near,1),.62,.7,ink,1.5,1.5,20);              // started: its process holds the other end
+  strip(o(P,-1),o(plus(P,D,k),-1),o(plus(near,D,-k),-1),o(near,-1),.7,.85,INTO,1.5,1.5,20);         // dialled in
+  circle(plus(D.map(v=>v*.7071),up,.7071),side,.85,1,INTO,1.5);                                     // seen: an instance of its own
+  const mid=plus(C,up,R*1.18); return {g:{copy:c,key:'copy:'+c.name,tables:[],kit:null,unit:null},strips,dots:[],mid,seat:mid,hint:true,ink,name:copyName(c)}; }
 function budScene(gl,build){ const prog=gl.createProgram(); gl.attachShader(prog,build(gl.VERTEX_SHADER,BUDS_VS)); gl.attachShader(prog,build(gl.FRAGMENT_SHADER,BUDS_FS)); gl.linkProgram(prog); if(!gl.getProgramParameter(prog,gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
   const uni={}; ['turn','view','size','stage','mid','seat','flow'].forEach(k=>uni[k]=gl.getUniformLocation(prog,k)); const at=['p','t','way','ink'].map(k=>gl.getAttribLocation(prog,k)), vb=gl.createBuffer(), ib=gl.createBuffer(); let runs=[];
   return { shape(buds){ const v=[], x=[]; runs=buds.map(b=>{ const from=x.length; b.strips.forEach(s=>{ const m=s.pts.length-1, base=v.length/12; s.pts.forEach((c,i)=>{ const d=unitOf(plus(s.pts[Math.min(m,i+1)],s.pts[Math.max(0,i-1)],-1)), f=i/m;
@@ -89,7 +111,7 @@ function budScene(gl,build){ const prog=gl.createProgram(); gl.attachShader(prog
       gl.bindBuffer(gl.ARRAY_BUFFER,vb); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ib); [[3,0],[3,3],[2,6],[4,8]].forEach(([n,o],i)=>{ gl.enableVertexAttribArray(at[i]); gl.vertexAttribPointer(at[i],n,gl.FLOAT,false,48,o*4); });
       runs.forEach(([from,n,b])=>{ if(!n) return; gl.uniform3fv(uni.stage,stage(b)); gl.uniform4fv(uni.flow,b.flow||[0,0,0,0]); gl.uniform3fv(uni.mid,b.mid); gl.uniform3fv(uni.seat,b.seat); gl.drawElements(gl.TRIANGLES,n,gl.UNSIGNED_INT,from*4); }); } }; }
 // How far a bud is drawn: as far as its kit has really got, and a step there shows here as growth. A unit is whole, then small.
-const settle=u=>{ u=Math.max(0,Math.min(1,u)); return u*u*(3-2*u); }, budWant=b=>b.g.kit?(k=>k.stage===4?1:k.stage===3?.88:k.stage===2?.79:.7)(b.g.kit):b.g.unit?1:0;
+const settle=u=>{ u=Math.max(0,Math.min(1,u)); return u*u*(3-2*u); }, budWant=b=>b.g.copy?copyWant(b.g.copy):b.g.kit?(k=>k.stage===4?1:k.stage===3?.88:k.stage===2?.79:.7)(b.g.kit):b.g.unit?1:0;
 function budStage(b,now,calm){ const s=kept.buds.get(b.g.key), want=budWant(b); if(!s||calm) return [want,b.g.unit?1:0];
   const dt=Math.max(0,Math.min(.25,(now-s.at)/1000)); s.at=now; s.shown+=Math.max(-dt*.4,Math.min(dt*.11,want-s.shown)); if(b.g.unit&&s.shown>=1&&!s.unit) s.unit=now; return [s.shown,b.g.unit&&s.unit?settle((now-s.unit)/2500):0]; }
 const budMoving=(b,now,calm)=>{ const [g,u]=budStage(b,now,calm); return Math.abs(g-budWant(b))>1e-3||!!b.g.unit&&u<1; };

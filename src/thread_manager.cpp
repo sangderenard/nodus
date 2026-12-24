@@ -1423,6 +1423,18 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                 return;
             }
         }
+        // A cable this table writes is pinched (gp_table_edge_pinch: its reader is being let empty it). The table stands
+        // still this tick, whatever it is, and what would have come in waits on its own cables: a table that ran would
+        // have nowhere to put what it made. One load when no cable of the process is pinched.
+        if (gp_table_pinched_total() > 0)
+            for (const auto& meta : io_rows) {
+                if (meta.kind != ModuleRowKind::Output) continue;
+                for (int ai = 0; ai < std::max(1, meta.attachment_count); ++ai) {
+                    GP_TableContext* queue = nullptr;
+                    int edge = -1;
+                    if (output_queue(req, mod_idx, meta.contact_idx + ai, &queue, &edge) && gp_table_edge_pinched(queue, edge)) return;
+                }
+            }
         if (mod.port_empty) mod.port_empty->refused.clear();   // this run finds out anew
         int row_count = static_cast<int>(io_rows.size());
         RawStackFrame* module_stack = (mod.module_idx >= 0) ? ensure_module_tool_stack(mod.module_idx) : nullptr;

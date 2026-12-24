@@ -17,6 +17,7 @@ class KitsTest(unittest.TestCase):
         self.folder = Path(tempfile.mkdtemp()).resolve()
         self.asked = []
         self.held = {"rowwork": "00aa00aa00aa00aa", "": "00dd00dd00dd00dd"}          # which link's planter holds which kit; "" is this instance's own
+        self.waiting = set()                                  # the kits whose cables are not empty yet
         test = self
 
         class Port:
@@ -35,7 +36,9 @@ class KitsTest(unittest.TestCase):
                 if b == 1:
                     return 9, 9, b"00bb00bb00bb00bb"
                 kit = "%016x" % struct.unpack("<Q", data)
-                return (1, 1, b"") if test.held.get(text) == kit else (-1, -1, b"no such kit")
+                if test.held.get(text) != kit:
+                    return -1, -1, b"no such kit"
+                return (1, 2, b"waiting: 3 tensors on its cables are to be used up first") if kit in test.waiting else (1, 1, b"")
 
         builder = self.folder / "builder.py"
         builder.write_text("import sys\nprint('row nodus.fused.x')\nprint('library ' + sys.argv[1] + '.dll')\nprint('version ' + 'a' * 40)\n" +
@@ -66,6 +69,20 @@ class KitsTest(unittest.TestCase):
         self.assertEqual(steps, [(0, 2, str(self.folder)), (1, 2, "\n".join((str(self.folder), "fused_1.cpp.dll", "")))])
         self.assertEqual(self.kits.make(2, [5, 6, 7], "")["link"], "")
         self.wait()
+
+    def test_a_group_in_a_nested_canvas_is_named_by_its_canvas(self):
+        self.kits.make(3, [5, 6, 7], "rowwork")
+        self.assertEqual(self.wait()["state"], "planted")
+        steps = [(b, a) for _, b, a, _, _ in self.asked if b in (0, 1)]
+        self.assertEqual(steps, [(0, 3), (1, 3)])
+
+    def test_a_hand_over_may_wait_for_its_cables(self):
+        self.waiting.add("00aa00aa00aa00aa")
+        done = self.kits.hand("hand", "rowwork", "00aa00aa00aa00aa")
+        self.assertEqual(done["done"], "hand")
+        self.assertIn("waiting", done["waiting"])
+        self.waiting.clear()
+        self.assertNotIn("waiting", self.kits.hand("hand", "rowwork", "00aa00aa00aa00aa"))
 
     def test_refusals(self):
         for canvas, tables, link in ((0, [5], "rowwork"), (-1, [5, 6], "rowwork"), (0, [5, "6"], "rowwork"), (0, [5, 6], "row work"), (0, [5, 6], 7)):

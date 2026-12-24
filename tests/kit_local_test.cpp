@@ -117,19 +117,30 @@ int main(int argc, char** argv) {
     CHECK(came == sent && !wrong && !paused(group[0]));                                                                              // the originals run as before
 
     // 2, 3
-    {   // with tensors inside the group it does not change hands, and none is lost by the asking
+    // Asks, and when the change has to wait for its cables to empty, runs until it is made (or refused).
+    const auto change = [&](int32_t how) {
+        int32_t done = nodus_headless_hand_kit(home, "", key, how, why, sizeof(why));
+        for (int k = 0; done == 2 && k < 2000; ++k) {
+            step();
+            int32_t now[6] = {};
+            if (!nodus_headless_kit_state(home, "", 0, nullptr, now, why, sizeof(why))) return false;
+            if (now[3] != 2 && now[3] != 3) done = (now[3] == 1) == (how == 1) ? 1 : 0;
+        }
+        return done == 1;
+    };
+    {   // with tensors inside the group it waits for them, the supply held back, and none is lost
         CHECK(nodus_headless_set_module_paused(home, group[1], 1));
         for (int k = 0; k < 6; ++k) { give(); step(); }
         for (int k = 0; k < 20; ++k) step();
-        const bool refused = !nodus_headless_hand_kit(home, "", key, 1, why, sizeof(why));
-        CHECK(refused && std::string(why).find("on their way") != std::string::npos && !paused(group[0]));
-        if (!refused) CHECK(nodus_headless_hand_kit(home, "", key, 0, why, sizeof(why)));
+        const int32_t asked = nodus_headless_hand_kit(home, "", key, 1, why, sizeof(why));
+        CHECK(asked == 2 && std::string(why).find("waiting") != std::string::npos && !paused(group[0]));
+        CHECK(nodus_headless_kit_state(home, "", 0, nullptr, state, nullptr, 0) && state[3] == 2);
         CHECK(nodus_headless_set_module_paused(home, group[1], 0));
-        drain(4000);
-        CHECK(came == sent && !wrong);
     }
-    const bool handed = nodus_headless_hand_kit(home, "", key, 1, why, sizeof(why)) != 0;
+    const bool handed = change(1);
     if (!handed) std::printf("not handed over: %s\n", why);
+    drain(4000);
+    CHECK(came == sent && !wrong);
     CHECK(handed && paused(group[0]) == 1 && paused(group[1]) == 1 && !paused(kit));
     CHECK(nodus_headless_kit_state(home, "", 0, nullptr, state, nullptr, 0) && state[3] == 1);
     const int was = came;
@@ -138,12 +149,12 @@ int main(int argc, char** argv) {
     std::printf("handed over: %d of 60 back through the kit's table, %d wrong\n", came - was, wrong);
 
     // 4
-    CHECK(nodus_headless_hand_kit(home, "", key, 0, why, sizeof(why)) && !paused(group[0]) && !paused(group[1]) && !paused(kit));
+    CHECK(change(0) && !paused(group[0]) && !paused(group[1]) && !paused(kit));
     run(20);
     CHECK(came == sent && !wrong);
-    CHECK(nodus_headless_hand_kit(home, "", key, 1, why, sizeof(why)) && paused(group[0]) == 1);                                     // and over again
+    CHECK(change(1) && paused(group[0]) == 1);                                     // and over again
     run(10);
-    CHECK(nodus_headless_hand_kit(home, "", key, 2, why, sizeof(why)) && !paused(group[0]) && !paused(group[1]) && paused(kit) == 1);
+    CHECK(change(2) && !paused(group[0]) && !paused(group[1]) && paused(kit) == 1);
     run(10);
     CHECK(came == sent && !wrong);
     CHECK(nodus_headless_kit_state(home, "", 0, nullptr, state, nullptr, 0) && state[0] == nodus::work::kKitLifted && !state[3] && state[4] == 1);

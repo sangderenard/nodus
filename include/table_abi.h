@@ -450,6 +450,9 @@ int32_t gp_table_edge_set_length(GP_TableContext* ctx, int32_t edge_idx, int32_t
 // on, so a pinched queue drains and stays empty. Not saved.
 int32_t gp_table_edge_pinch(GP_TableContext* ctx, int32_t edge_idx, int32_t pinched);
 int32_t gp_table_edge_waiting(GP_TableContext* ctx, int32_t edge_idx);
+// Whether that cable is pinched, and how many cables of the process are (0, nearly always: then no table need ask).
+int32_t gp_table_edge_pinched(GP_TableContext* ctx, int32_t edge_idx);
+int32_t gp_table_pinched_total();
 // Around one run of a table's rows on this thread, so the edge meter counts packets by the table's own runs. A table may
 // step another inside its run: begin answers the run it interrupts, for end.
 unsigned long long gp_table_run_begin(void);

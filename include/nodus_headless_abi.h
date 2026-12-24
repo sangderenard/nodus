@@ -322,16 +322,44 @@ NODUS_HEADLESS_API int32_t nodus_headless_plant_kit(NodusHeadlessGraph* g, const
                                                     char* error, int32_t error_capacity);
 // The kits planted for a link, and how kit `index` really stands: out6 = its stage (kit_records.h KitStage: 0 planned,
 // 1 asked, 2 source sent, 3 built there, 4 laid there, 5 refused, 6 lifted), its roots, how many of them are linked,
-// handed over (1), asked to be lifted (1), its tables. `said`: why it was refused. A kit of this instance has no roots (0, 0)
-// and is laid (4) as soon as it is planted, or lifted (6).
+// hand state (0 apart, 1 handed over, 2 waiting to be handed over, 3 waiting to be taken back: nodus_headless_hand_kit), asked
+// to be lifted (1), its tables. `said`: why it was refused, or what a waiting change waits for, or why the last one was refused.
+// A kit of this instance has no roots (0, 0) and is laid (4) as soon as it is planted, or lifted (6).
 NODUS_HEADLESS_API int32_t nodus_headless_kit_count(NodusHeadlessGraph* g, const char* link_id);
+// A copy of this whole instance, as a process of its own (kit_records.h CopyStage). Each library its rows come from is
+// built again under `folder` from its recorded source in `repo` with `row_builder` (nodus_row_build); one with no
+// version record is carried as the library it is here. When they are ready, at a boundary, its canvas is written as it
+// stands then, without this instance's links, hub offers and contract ports, and with it start.args: the arguments, one
+// a line, that start it with a host program. It meets this instance over a link "copy.<name>" hosted here on loopback,
+// whose key is in its folder, and its graph is looked at under `name`.
+// child = 1: `host_program` is started with those arguments as a child of this process, and ends with it.
+// child = 0: nothing is started; whoever runs a host program with start.args has an independent process that dials in.
+// `host_arguments`: more arguments for the host, one a line ("--rate\n200"). Returns at once: 1, or 0 with why.
+// nodus_headless_copy_state fills name and 8 numbers: stage, libraries, libraries done, libraries built from source,
+// child, its process id (a child's, once it has said it), the link's port here, graph seen. `said`: why it was refused.
+NODUS_HEADLESS_API int32_t nodus_headless_copy_instance(NodusHeadlessGraph* g, const char* name, const char* folder, const char* host_program,
+    const char* repo, const char* row_builder, int32_t child, const char* host_arguments, char* error, int32_t error_capacity);
+NODUS_HEADLESS_API int32_t nodus_headless_copy_count(NodusHeadlessGraph* g);
+NODUS_HEADLESS_API int32_t nodus_headless_copy_state(NodusHeadlessGraph* g, int32_t index, char* name, int32_t name_capacity, int32_t* out8,
+    char* said, int32_t said_capacity);
+// Loads a row library and registers its row; the id it is registered under. A host does this before it loads a canvas
+// whose rows are to come from that library and not from where the canvas says they came from.
+NODUS_HEADLESS_API int32_t nodus_headless_load_row_library(const char* path, char* out_id, int32_t out_id_capacity);
 NODUS_HEADLESS_API int32_t nodus_headless_kit_state(NodusHeadlessGraph* g, const char* link_id, int32_t index, uint64_t* out_key,
                                                     int32_t* out6, char* said, int32_t said_capacity);
 // hand = 1: the group's cables are plugged into the kit's roots and its tables stopped, so the far instance's table does
 // the group's work, under that instance's own scheduling. Only once the kit is laid there and every root is linked.
 // hand = 0: the cables go back and the group runs here again. hand = 2: as 0, and the kit's table is stopped over there.
-// What waited on the moved cables is lost. 1, or 0 with why.
-// It changes hands only when the cables that move are empty (a moved cable starts empty): refused otherwise, and asked again.
+// What waited on the moved cables is lost, so it changes hands only when the cables that move are empty (a moved cable
+// starts empty). Returns 1 when it has changed hands (at once, when they are empty already), 0 with why when it is refused,
+// 2 when tensors wait on them: the request is recorded and the supply to those cables pinched, and at the first boundary
+// after they are empty (the next ticks of the tree's top, which this never steps) the cables move, the tables stop or
+// start, and the pinch is let go; after 600 ticks it is refused instead, the pinch let go, and nodus_headless_kit_state
+// says why. `error` says what it waits for. Asking the same again keeps the wait; the other way withdraws it.
+// A kit taken back is waited for only as far as this instance sees: the home ends of its roots. What is still inside the
+// other instance, or on its way to or from it, is not seen, and is lost with the cables' move.
+// The group may be in any canvas of the tree (its Kit.place); its roots stand in that canvas. The planter and the link's
+// hub offers are the top canvas's.
 // A kit of this instance (link ""): hand = 1 plugs the group's cables into its table's ports and stops the group's tables; 0 puts
 // them back, and the table stays laid, ready; 2 is 0, and its table is stopped.
 NODUS_HEADLESS_API int32_t nodus_headless_hand_kit(NodusHeadlessGraph* g, const char* link_id, uint64_t key, int32_t hand,

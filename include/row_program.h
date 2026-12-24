@@ -120,6 +120,40 @@ inline RowParcel parcel_of_version(const std::filesystem::path& repo, const std:
     return p;
 }
 
+// ---- platform region: how this machine's shell takes a quoted command ----
+#if defined(_WIN32)
+inline std::string quoted_command(const std::string& c) { return "\"" + c + "\""; }   // cmd takes the outermost pair away
+#else
+inline std::string quoted_command(const std::string& c) { return c; }
+#endif
+// ---- end platform region ----
+
+// A parcel's files written under `folder`/<its key> and built there by the row builder (nodus_row_build), as a row
+// worker builds one: the library it made, or "" with what was said last.
+inline std::string build_parcel(const RowParcel& parcel, const std::filesystem::path& folder, const std::string& builder, std::string& said) {
+    namespace fs = std::filesystem;
+    char name[17];
+    std::snprintf(name, sizeof(name), "%016llx", static_cast<unsigned long long>(parcel.key()));
+    const fs::path root = fs::absolute(folder) / name;
+    std::error_code e;
+    for (const auto& [file, text] : parcel.files) {
+        if (!row_file_name_ok(file)) { said = "one of its files has no usable name"; return {}; }
+        const fs::path at = root / fs::path(file);
+        fs::create_directories(at.parent_path(), e);
+        std::ofstream out(at, std::ios::binary);
+        out << text;
+        if (!out) { said = "its source could not be written"; return {}; }
+    }
+    const bool good = plugin_versions::run(quoted_command("\"" + builder + "\" \"" + (root / parcel.main).generic_string() + "\" \"--repo=" + root.generic_string() + "\" 2>&1"), &said);
+    const size_t at = said.rfind("\nlibrary ");
+    if (!good || at == std::string::npos) {
+        if (said.size() > 6000) said = said.substr(said.size() - 6000);
+        return {};
+    }
+    const size_t from = at + 9;
+    return said.substr(from, said.find_first_of("\r\n", from) - from);
+}
+
 // Is the source in the checkout what this library was built from? Shared headers may have moved on: they are the host's too.
 inline bool built_from_here(const std::filesystem::path& repo, const std::string& library, std::string& why) {
     const auto was = parcel_of_version(repo, plugin_versions::version_of(library), why);

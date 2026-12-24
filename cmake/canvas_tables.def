@@ -273,6 +273,8 @@ EXPORTS
     gp_table_edge_set_length
     gp_table_edge_pinch
     gp_table_edge_waiting
+    gp_table_edge_pinched
+    gp_table_pinched_total
     gp_table_run_begin
     gp_table_run_end
     gp_table_edge_index_for_key

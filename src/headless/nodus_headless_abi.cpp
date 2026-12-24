@@ -38,6 +38,7 @@
 #include "nodus_names.h"
 #include "law_feed_tools.h"
 #include "row_program.h"
+#include "exec_pipe.h"
 #include "fuse_source.h"
 #include "kit_records.h"
 #include "plugin_versions.h"
@@ -92,6 +93,9 @@ struct EdgeBinding {
 };
 
 } // namespace
+
+struct InstanceCopy;                                                // nodus_headless_copy.inl
+static void copy_seen(struct NodusHeadlessGraph* top, const std::string& name);
 
 struct NodusHeadlessGraph {
     GP_CanvasContext* ctx = nullptr;
@@ -200,6 +204,21 @@ struct NodusHeadlessGraph {
         struct Started { std::vector<std::shared_ptr<nodus::RowProcess>> processes; std::string why; };
         std::future<Started> starting;
     } replacement;
+    // At the top of a tree: kits asked to change hands (nodus_headless_hand_kit) that wait for the cables that move to
+    // empty. One for each kit and link: which way (hand_kit's `hand`), the tick it began and the tick it is refused, how
+    // many packets waited on its pinched supply at the last look, and how it stands ("waiting", or "refused" with why;
+    // one that was done or withdrawn is not kept). Held under kit_mu.
+    struct KitWait {
+        std::string link, state = "waiting", why;
+        uint64_t key = 0, begun = 0, deadline = 0;
+        int32_t hand = 0, left = 0;
+    };
+    std::vector<KitWait> kit_waits;
+    // The copies of this whole instance that are being made or run (nodus_headless_copy.inl); while one's canvas is
+    // written, what is this process's own (links, hub offers, contract ports) is left out of the save.
+    std::vector<std::shared_ptr<InstanceCopy>> copies;
+    bool saving_copy = false;
+    std::mutex kit_mu;
     // At the top of a tree: the edge meter's lease (canvas_hook.h MeterEdges). 0: off.
     uint64_t meter_until = 0;
     std::string meter_name;
@@ -961,6 +980,10 @@ extern "C" int32_t nodus_headless_compose_link_tables(NodusHeadlessGraph* g, con
     };
     if (flags & NODUS_LINK_METRICS) tables.push_back({"link " + id + " metrics", {{kTool, 0, 0, kPlugin, metrics.c_str()}}, nullptr, nullptr});
     if (flags & NODUS_LINK_ROUTE) tables.push_back({"link " + id + " route", {{kTool, 0, 0, kPlugin, route.c_str()}}, nullptr, nullptr});
+    // A canvas inside another has no host to put tensors on these tables or take them off: its link's tables are reached
+    // by cables only. Declared there, their ports would become ports of the canvas row that holds it, 4 for each link of a
+    // canvas row's 63, with nothing cabled to them.
+    const bool host_ports = !g->parent;
     std::vector<int32_t> modules;
     for (size_t k = 0; k < tables.size(); ++k) {
         const Table& t = tables[k];
@@ -970,8 +993,8 @@ extern "C" int32_t nodus_headless_compose_link_tables(NodusHeadlessGraph* g, con
             return 0;
         }
         modules.push_back(m);
-        if (t.in_port && !g->input_ports.count(t.in_port) && !nodus_headless_declare_input_port_ex(g, t.in_port, m, 0, &port)) return 0;
-        if (t.out_port && !g->output_ports.count(t.out_port) && !nodus_headless_declare_output_port_ex(g, t.out_port, m, 0, &port, 1)) return 0;
+        if (host_ports && t.in_port && !g->input_ports.count(t.in_port) && !nodus_headless_declare_input_port_ex(g, t.in_port, m, 0, &port)) return 0;
+        if (host_ports && t.out_port && !g->output_ports.count(t.out_port) && !nodus_headless_declare_output_port_ex(g, t.out_port, m, 0, &port, 1)) return 0;
     }
     // Each send table's returns row (its port "returns") to its trash's port "returned" (row 0, port 0): a
     // lossless edge of tensor handles, made once (a load brings it back with its EDGE_FIFO record).
@@ -2396,25 +2419,31 @@ extern "C" int32_t nodus_headless_save_file(NodusHeadlessGraph* g, const char* p
         write_config_fields(trailer, c);
         trailer << " " << *p.name << "\n";
     }
-    g->contract_ports.write_trailer(trailer);
-    for (const auto& r : g->link_dials)
-        trailer << "LINK_DIAL " << r.id << " " << r.transport << " " << r.host << " " << r.port << " " << r.name << " " << r.key_file << "\n";
-    for (const auto& r : g->link_cables) trailer << "LINK_CABLE " << r.hub << " " << r.id << " " << r.offered << "\n";
-    for (const auto& r : g->link_offers)
-        trailer << "LINK_OFFER " << r.hub << " " << r.id << " " << r.transport << " " << r.host << " " << r.port << "\n";
-    const auto options = [&](const std::string& id) {        // only what is not as built
-        nodus::link::LinkOptions o;
-        nodus::link::EndpointReport r;
-        const nodus::link::EndpointReport built;
-        if (!nodus::link::link_options(id, &o) || !nodus::link::link_endpoint_report(id, &r)) return;
-        if (o.pack == -1 && o.repair == -1 && !o.seal && r.buffer_out == built.buffer_out && r.buffer_in == built.buffer_in) return;
-        trailer << "LINK_OPTIONS " << id << " " << o.pack << " " << o.repair << " " << o.seal << " " << r.buffer_out << " " << r.buffer_in << "\n";
-    };
-    for (const auto& r : g->link_dials) options(r.id);
-    for (const auto& r : g->link_cables) options(r.id);
-    for (const auto& r : g->link_hosts) options(r.id);
-    for (const auto& r : g->link_hosts)   // the key stays in its file; the record names the file
-        trailer << "LINK_HOST " << r.id << " " << r.name << " " << r.port << " " << r.flags << " " << r.key_file << "\n";
+    // A copy of the instance (nodus_headless_copy.inl) is another process: this one's contract ports, links and hub offers
+    // are not its.
+    bool for_copy = false;
+    for (const NodusHeadlessGraph* over = g; over; over = over->parent) for_copy = over->saving_copy;
+    if (!for_copy) {
+        g->contract_ports.write_trailer(trailer);
+        for (const auto& r : g->link_dials)
+            trailer << "LINK_DIAL " << r.id << " " << r.transport << " " << r.host << " " << r.port << " " << r.name << " " << r.key_file << "\n";
+        for (const auto& r : g->link_cables) trailer << "LINK_CABLE " << r.hub << " " << r.id << " " << r.offered << "\n";
+        for (const auto& r : g->link_offers)
+            trailer << "LINK_OFFER " << r.hub << " " << r.id << " " << r.transport << " " << r.host << " " << r.port << "\n";
+        const auto options = [&](const std::string& id) {        // only what is not as built
+            nodus::link::LinkOptions o;
+            nodus::link::EndpointReport r;
+            const nodus::link::EndpointReport built;
+            if (!nodus::link::link_options(id, &o) || !nodus::link::link_endpoint_report(id, &r)) return;
+            if (o.pack == -1 && o.repair == -1 && !o.seal && r.buffer_out == built.buffer_out && r.buffer_in == built.buffer_in) return;
+            trailer << "LINK_OPTIONS " << id << " " << o.pack << " " << o.repair << " " << o.seal << " " << r.buffer_out << " " << r.buffer_in << "\n";
+        };
+        for (const auto& r : g->link_dials) options(r.id);
+        for (const auto& r : g->link_cables) options(r.id);
+        for (const auto& r : g->link_hosts) options(r.id);
+        for (const auto& r : g->link_hosts)   // the key stays in its file; the record names the file
+            trailer << "LINK_HOST " << r.id << " " << r.name << " " << r.port << " " << r.flags << " " << r.key_file << "\n";
+    }
     // The contract pairs this canvas's rows are: a row "<prefix>.market" or "<prefix>.worker" is the process-owned
     // pair of that prefix (contract_negotiator_registry.h). CONTRACT_PAIR names its capacity and loan length, and a
     // load acquires it before the body, so those rows are made. (A compile host on the pair is the process's.)
@@ -4427,6 +4456,7 @@ struct Joinable {
 };
 
 void see_kits(NodusHeadlessGraph* top, const std::map<NodusHeadlessGraph*, int32_t>& ordinals, nodus::canvas_hook::TimingSnapshot& s);   // nodus_headless_kits.inl
+void see_copies(NodusHeadlessGraph* top, nodus::canvas_hook::TimingSnapshot& s);   // nodus_headless_copy.inl
 struct TimingObservation {
     nodus::canvas_hook::TimingSnapshot snapshot;
     Joinable joinable;
@@ -4629,6 +4659,7 @@ void report_graph_checkpoint(NodusHeadlessGraph* g, std::chrono::steady_clock::t
             now.time_since_epoch()).count());
         observed.canvas(g);
         see_kits(g, observed.ordinals, observed.snapshot);
+        see_copies(g, observed.snapshot);
         observed.wires(g);
         observe_costs(g, observed, began);
         if (!observed.snapshot.canvases.empty())
@@ -4754,6 +4785,7 @@ int32_t request_edge_meter(NodusHeadlessGraph* top, int32_t ticks, const std::st
 
 // A linked instance's snapshot, for the report only. The decoder checks every count and index of the peer's bytes.
 int32_t take_peer_graph(NodusHeadlessGraph* top, const nodus::canvas_hook::RequestHead& h, const std::string& name, const uint8_t* data) {
+    if (!top->parent) copy_seen(top, name);
     if (top->parent || !top->graph_report || name.empty() || name.size() > 200) return -1;
     if (h.a == -1 && !h.data_bytes) { top->graph_report->drop_peer(name); return 0; }
     nodus::canvas_hook::Result result;
@@ -5355,6 +5387,7 @@ extern "C" int32_t nodus_headless_set_shift_route(NodusHeadlessGraph* g, int32_t
 }
 
 #include "nodus_headless_kits.inl"
+#include "nodus_headless_copy.inl"
 namespace {
 
 int32_t run_hook_request(NodusHeadlessGraph* g, const nodus::canvas_hook::RequestHead& h, const std::string& text,
@@ -5480,6 +5513,7 @@ void answer_hook_request(NodusHeadlessGraph* g, const char* name, const std::vec
                     std::chrono::steady_clock::now().time_since_epoch()).count());
                 observed.canvas(g);
                 see_kits(g, observed.ordinals, observed.snapshot);
+                see_copies(g, observed.snapshot);
                 observed.wires(g);
                 if (observed.meter) {
                     observe_costs(g, observed, began);
@@ -5555,6 +5589,8 @@ void serve_hook_ports(NodusHeadlessGraph* g) {
     serve_edge_meter(g);
     serve_guards(g);
     serve_replacement(g);
+    serve_kits(g);
+    serve_copies(g);
     // The requests parked for tables that were Free: those tables ran this tick Sequential, so they are quiescent now.
     if (!g->hook_parked.empty()) {
         auto parked = std::move(g->hook_parked);

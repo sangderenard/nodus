@@ -57,6 +57,17 @@ enum KitStage : uint32_t {
     kKitLifted = 6,      // taken back: its table there is stopped
 };
 
+// How far a copy of a whole instance has really got (nodus_headless_copy_instance). Each step is a thing that exists.
+enum CopyStage : int32_t {
+    kCopyBuilding = 1,   // its rows are being built again from their source, one library after another
+    kCopyWritten = 2,    // its canvas and what starts it are written; an independent copy waits here to be started
+    kCopyStarted = 3,    // a child: its process is running
+    kCopyLinked = 4,     // it has dialled in here over its own link
+    kCopySeen = 5,       // its graph has been seen here: it runs as an instance of its own
+    kCopyRefused = 6,    // it could not be made; `said` holds why
+    kCopyEnded = 7,      // a child: its process has ended
+};
+
 // A cable end of the group that the kit's port stands for: table and contact in the group's canvas.
 struct KitEnd { int32_t module = -1, contact = -1; bool output = false; };
 // One kit as its planter keeps it.

@@ -976,6 +976,15 @@ target_compile_definitions(kit_local_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRE
 add_dependencies(kit_local_test nodus_row_build)
 add_test(NAME kit_local_test COMMAND kit_local_test ${CMAKE_CURRENT_BINARY_DIR}/kit-local-test)
 
+# A whole instance copied into a process of its own: as a child, and written for an independent start.
+add_executable(instance_copy_test tests/instance_copy_test.cpp)
+target_include_directories(instance_copy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(instance_copy_test PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
+target_compile_features(instance_copy_test PUBLIC cxx_std_20)
+target_compile_definitions(instance_copy_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
+add_dependencies(instance_copy_test nodus_row_build frontend_shell)
+add_test(NAME instance_copy_test COMMAND instance_copy_test ${CMAKE_CURRENT_BINARY_DIR}/instance-copy-test $<TARGET_FILE:nodus_row_build> $<TARGET_FILE:frontend_shell>)
+
 add_executable(nodus_kit_time tools/kit_time.cpp)
 target_include_directories(nodus_kit_time PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(nodus_kit_time PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})

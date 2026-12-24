@@ -695,13 +695,24 @@ int32_t gp_table_edge_set_length(GP_TableContext* ctx, int32_t edge_idx, int32_t
            ctx->edge_fifos[static_cast<size_t>(edge_idx)].set_length(static_cast<size_t>(length)) ? 1 : 0;
 }
 
+// How many cables are pinched in this process: nothing is, nearly always, and then no table has to look at its own.
+static std::atomic<int32_t> g_pinched_edges{0};
+int32_t gp_table_pinched_total() { return g_pinched_edges.load(std::memory_order_relaxed); }
+int32_t gp_table_edge_pinched(GP_TableContext* ctx, int32_t edge_idx) {
+    if (!ctx || edge_idx < 0 || static_cast<size_t>(edge_idx) >= ctx->edge_fifos.size()) return 0;
+    const EdgeTensorFifo& fifo = ctx->edge_fifos[static_cast<size_t>(edge_idx)];
+    return fifo.impl && fifo.impl->pinched.load(std::memory_order_acquire) ? 1 : 0;
+}
+
 int32_t gp_table_edge_pinch(GP_TableContext* ctx, int32_t edge_idx, int32_t pinched) {
     if (!ctx || edge_idx < 0) return -1;
     ensure_edge_fifos(ctx);
     if (static_cast<size_t>(edge_idx) >= ctx->edge_fifos.size()) return -1;
     EdgeTensorFifo& fifo = ctx->edge_fifos[static_cast<size_t>(edge_idx)];
     if (!fifo.impl || !fifo.impl->configured) return -1;
-    if (fifo.impl->pinched.exchange(pinched != 0, std::memory_order_acq_rel) && !pinched) fifo.impl->signal(false);
+    const bool was = fifo.impl->pinched.exchange(pinched != 0, std::memory_order_acq_rel);
+    if (was != (pinched != 0)) g_pinched_edges.fetch_add(pinched ? 1 : -1, std::memory_order_relaxed);
+    if (was && !pinched) fifo.impl->signal(false);
     const uint64_t head = fifo.impl->write_seq.load(std::memory_order_acquire), tail = fifo.min_reader_seq(head);
     return static_cast<int32_t>(std::min<uint64_t>(head > tail ? head - tail : 0, INT32_MAX));
 }

@@ -245,6 +245,7 @@ int main(int argc, char** argv) {
                         std::chrono::duration<double>(Clock::now() - began).count(), told);
             why[0] = 0;
             if (must(rooted && s[0] == nodus::work::kKitLaid, "the kit was not laid with its roots") && must(settle(), "the items on their way") && must(nodus_headless_hand_kit(home, link.c_str(), key, 1, why, sizeof(why)) != 0, why)) {
+                until([&] { nodus_headless_kit_state(home, link.c_str(), 0, nullptr, s, nullptr, 0); return s[3] != 2; }, 30);   // 2: it waits for its cables to empty
                 measure("kit there, on its own roots");
                 const std::string first = "k" + nodus::work::kit_name(key).substr(8) + ".0";
                 uint64_t t[10] = {};
@@ -252,6 +253,7 @@ int main(int argc, char** argv) {
                     std::printf("   its first root: %.1f kB out before packing, %.1f sent; %.1f kB in, %.1f came; round trip %.1f ms\n", t[0] / 1e3, t[1] / 1e3, t[3] / 1e3, t[4] / 1e3, t[9] / 1e3);
                 settle();
                 must(nodus_headless_hand_kit(home, link.c_str(), key, 0, why, sizeof(why)) != 0, why);
+                until([&] { nodus_headless_kit_state(home, link.c_str(), 0, nullptr, s, nullptr, 0); return s[3] != 3; }, 30);   // 3: it waits for its roots to empty
                 measure("apart again");
             }
             nodus_headless_hand_kit(home, link.c_str(), key, 2, why, sizeof(why));

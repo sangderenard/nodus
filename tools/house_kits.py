@@ -44,6 +44,8 @@ class Kits:
         return {"links": [dict(zip(("link", "hub"), line.split(" ", 1))) for line in said.splitlines() if line]}
 
     def make(self, canvas, tables, link):
+        # `canvas` is the group's place in the house's reading of its graph (0 the top one; a canvas held by a canvas row has
+        # its own number), as the page's tables carry it. Handing over, taking back and lifting need none: the kit knows it.
         if type(canvas) is not int or canvas < 0 or not isinstance(tables, list) or not 2 <= len(tables) <= 256 or any(type(t) is not int or t < 0 for t in tables):
             raise Refused(400, "Name a canvas and two or more of its tables")
         link = link or ""         # none: the kit's place is this instance
@@ -85,9 +87,12 @@ class Kits:
         # A kit's key is its own; without the link it was planted for, each link that could hold it is asked, then this instance's own.
         said = "No link holds that kit"
         for each in [link] if link else [found["link"] for found in self.links()["links"]] + [""]:
-            status, _, said = self.ask({"hand": 2, "back": 3, "lift": 4}[what], each, struct.pack("<Q", int(kit, 16)))
+            status, value, said = self.ask({"hand": 2, "back": 3, "lift": 4}[what], each, struct.pack("<Q", int(kit, 16)))
             if status == 1:
-                return {"done": what, "kit": kit, "link": each}
+                done = {"done": what, "kit": kit, "link": each}
+                if value == 2:      # its cables are not empty: the house waits for them and changes hands then, or refuses after a while
+                    done["waiting"] = said
+                return done
             if said != "no such kit":
                 break
         raise Refused(409, said or "The house refused")

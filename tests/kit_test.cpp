@@ -5,6 +5,10 @@
 //   3 handed over, the group's tables stand still here and the same tensors come back, in order, from the other instance
 //   4 taken back, the group runs here again; lifted, its table there is stopped
 //   5 no tensor is left over
+//   6 a group of tables in a canvas that a canvas row holds is a kit as well (its roots stand in that canvas), and one that
+//     is asked to change hands while tensors wait on its cables waits for them, with its supply pinched, and then does:
+//     handed over and taken back while an item is given every tick, every item comes out and none is wrong (what is still
+//     inside the other instance when a kit is taken back is the one thing the instance that takes it back cannot see)
 // With <page> the home graph also writes its graph report there, a reading for each step (laid, handed over, taken back), and each step lasts a few seconds: the kit as a reading gives it, and a page to look at.
 #include "row_program.h"   // first: winsock2.h before windows.h
 #include "nodus_headless_abi.h"
@@ -13,6 +17,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <thread>
 
@@ -34,21 +39,23 @@ int main(int argc, char** argv) {
     };
     const auto widen = build(repo + "/tests/fixtures/chain_widen.cpp"), narrow = build(repo + "/tests/fixtures/chain_narrow.cpp");
     const int32_t type = nodus_headless_abstract_tensor_type_id();
-    const auto table = [&](const char* label, const std::string& id) {
+    const auto put_table = [&](NodusHeadlessGraph* canvas, const char* label, const std::string& id) {
         GP_CanvasModuleDesc d{};
         d.w = 200; d.h = 100;
         std::snprintf(d.label, sizeof(d.label), "%s", label);
-        const int32_t m = nodus_headless_add_module(home, &d);
+        const int32_t m = nodus_headless_add_module(canvas, &d);
         const GP_CanvasModuleRowDesc rows[] = {{0, 0, 1, 0, nullptr}, {1, 0, 0, 1, id.c_str()}, {2, 0, 1, 0, nullptr}};
-        CHECK(m >= 0 && nodus_headless_set_module_rows(home, m, rows, 3) && nodus_headless_set_module_stack_contract(home, m, 1) && nodus_headless_set_port_empty(home, m, 0, 5));
+        CHECK(m >= 0 && nodus_headless_set_module_rows(canvas, m, rows, 3) && nodus_headless_set_module_stack_contract(canvas, m, 1) && nodus_headless_set_port_empty(canvas, m, 0, 5));
         return m;
     };
-    const auto lay = [&](int32_t a, int32_t ac, int32_t b, int32_t bc) {
+    const auto put_edge = [&](NodusHeadlessGraph* canvas, int32_t a, int32_t ac, int32_t b, int32_t bc) {
         const GP_CanvasEdgeDesc e{a, ac, b, bc};
         const NodusHeadlessFifoConfig fifo{8, 64, 0, type, 2, 0, 0};
-        const int32_t edge = nodus_headless_add_edge(home, &e, 0);
-        CHECK(edge >= 0 && nodus_headless_configure_edge_fifo(home, edge, &fifo));
+        const int32_t edge = nodus_headless_add_edge(canvas, &e, 0);
+        CHECK(edge >= 0 && nodus_headless_configure_edge_fifo(canvas, edge, &fifo));
     };
+    const auto table = [&](const char* label, const std::string& id) { return put_table(home, label, id); };
+    const auto lay = [&](int32_t a, int32_t ac, int32_t b, int32_t bc) { put_edge(home, a, ac, b, bc); };
     // given -> widen 0 -> narrow 0 -> [widen 1 -> narrow 1] -> widen 2 -> narrow 2 -> made; each pair adds .075
     const int32_t in = nodus_headless_declare_canvas_port(home, "given", GP_CANVAS_PORT_IN, 0), out = nodus_headless_declare_canvas_port(home, "made", GP_CANVAS_PORT_OUT, 0);
     const int32_t root = nodus_headless_canvas_root_module(home);
@@ -159,14 +166,25 @@ int main(int argc, char** argv) {
     reading("laid there", 5);
 
     // 3
-    {   // with tensors inside the group it does not change hands, and none is lost by the asking
+    {   // with tensors inside the group it waits to change hands, its supply pinched, and none is lost by the asking
         CHECK(nodus_headless_set_module_paused(home, group[1], 1));        // so they wait on the cable between its two tables
         for (int k = 0; k < 6; ++k) { give(); step(); }
         for (int k = 0; k < 20; ++k) step();
-        const bool refused = !nodus_headless_hand_kit(home, "rows", key, 1, why, sizeof(why));
-        CHECK(refused && std::string(why).find("on their way") != std::string::npos && !paused(group[0]));
-        if (!refused) CHECK(nodus_headless_hand_kit(home, "rows", key, 0, why, sizeof(why)));
+        CHECK(nodus_headless_hand_kit(home, "rows", key, 1, why, sizeof(why)) == 2 && std::string(why).find("waiting") != std::string::npos && !paused(group[0]));
+        nodus_headless_kit_state(home, "rows", 0, nullptr, state, nullptr, 0);
+        CHECK(state[3] == 2);                                              // waiting to be handed over
+        CHECK(nodus_headless_hand_kit(home, "rows", key, 1, why, sizeof(why)) == 2);   // asked again: the same wait
+        for (int k = 0; k < 20; ++k) { give(); step(); }
+        nodus_headless_kit_state(home, "rows", 0, nullptr, state, nullptr, 0);
+        CHECK(state[3] == 2 && !paused(group[0]));                         // a stopped table uses nothing up
         CHECK(nodus_headless_set_module_paused(home, group[1], 0));
+        for (int k = 0; k < 4000 && state[3] == 2; ++k) {                  // an item given every tick while it waits
+            give(); step();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            nodus_headless_kit_state(home, "rows", 0, nullptr, state, said, sizeof(said));
+        }
+        CHECK(state[3] == 1 && paused(group[0]) == 1 && paused(group[1]) == 1);
+        if (state[3] != 1) std::printf("not handed over: %s\n", said);
         drain(4000);
         CHECK(came == sent && !wrong);
     }
@@ -197,6 +215,138 @@ int main(int argc, char** argv) {
     CHECK(state[0] == nodus::work::kKitLifted && state[4] == 1);
     run(10);
     CHECK(came == sent && !wrong);
+
+    // 6
+    {   // the same kind of kit, of a group in a canvas that a canvas row of home holds
+        const std::string holder_row = build(repo + "/module_library/source/tools/canvas_row.cpp");
+        const std::string frame_text = "CANVAS V4\n1280 720 48\nOFFSET 0 0\n";
+        std::vector<uint8_t> frame(16 + frame_text.size());
+        const uint32_t head[2] = {0x3152434E, 1};      // "NCR1" v1: the canvas file
+        const uint64_t frame_size = frame_text.size();
+        std::memcpy(frame.data(), head, 8); std::memcpy(frame.data() + 8, &frame_size, 8); std::memcpy(frame.data() + 16, frame_text.data(), frame_text.size());
+        GP_CanvasModuleDesc d{};
+        d.w = 260; d.h = 120;
+        std::snprintf(d.label, sizeof(d.label), "nested chain");
+        const int32_t holder = nodus_headless_add_module(home, &d);
+        const GP_CanvasModuleRowDesc held_row[] = {{1, 0, 0, 1, holder_row.c_str()}};
+        CHECK(holder >= 0 && nodus_headless_set_module_rows(home, holder, held_row, 1) && nodus_headless_set_module_stack_contract(home, holder, 1) &&
+              nodus_headless_set_row_state(home, holder, 0, frame.data(), frame.size()));
+        NodusHeadlessGraph* inner = nodus_headless_row_canvas(home, holder, 0);
+        CHECK(inner && inner != home);
+        // given -> widen -> narrow -> widen -> narrow -> made; the group is the middle two
+        const int32_t inner_in = nodus_headless_declare_canvas_port(inner, "given", GP_CANVAS_PORT_IN, 0), inner_out = nodus_headless_declare_canvas_port(inner, "made", GP_CANVAS_PORT_OUT, 0);
+        const int32_t inner_root = nodus_headless_canvas_root_module(inner);
+        const int32_t w0 = put_table(inner, "widen 0", widen), n0 = put_table(inner, "narrow 0", narrow), w1 = put_table(inner, "widen 1", widen), n1 = put_table(inner, "narrow 1", narrow);
+        put_edge(inner, inner_root, inner_in, w0, 0); put_edge(inner, w0, 1, n0, 0); put_edge(inner, n0, 1, w1, 0); put_edge(inner, w1, 1, n1, 0); put_edge(inner, n1, 1, inner_root, inner_out);
+        const int32_t nested_group[] = {n0, w1};
+        // The canvas row takes up the canvas's ports as its own, once its cables carry tensors (asking for the canvas again).
+        CHECK(nodus_headless_row_canvas(home, holder, 0) == inner);
+        const int32_t given2 = nodus_headless_declare_canvas_port(home, "given2", GP_CANVAS_PORT_IN, 0), made2 = nodus_headless_declare_canvas_port(home, "made2", GP_CANVAS_PORT_OUT, 0);
+        const int32_t row_ports = GP_CANVAS_ROW_PORT_CONTACT_BASE;
+        put_edge(home, root, given2, holder, row_ports); put_edge(home, holder, row_ports + 1, root, made2);
+        // skip: the canvas row runs every tick, with or without something given, so what is inside its canvas keeps moving
+        CHECK(nodus_headless_set_port_empty(home, holder, row_ports, 4));
+
+        struct Stream { const char *in, *out; int pairs, sent = 0, came = 0, wrong = 0; };
+        Stream nest{"given2", "made2", 2};
+        const auto feed = [&](Stream& s) {
+            std::vector<double> v(16);
+            for (int i = 0; i < 16; ++i) v[size_t(i)] = s.sent + i * .01;
+            const uint64_t shape[1] = {v.size()};
+            const uint64_t h = nodus_tensor_create(NODUS_DTYPE_F64, 1, shape);
+            nodus_tensor_write(h, 0, v.data(), v.size() * 8);
+            if (nodus_headless_canvas_port_publish(home, s.in, &h, sizeof(h))) ++s.sent; else nodus_tensor_destroy(h);
+        };
+        const auto beat = [&](Stream& s, bool give_one) {
+            if (give_one) feed(s);
+            nodus_headless_step(home, 1. / 60.);
+            nodus_headless_step(away, 1. / 60.);
+            uint64_t h = 0;
+            for (size_t n = 0; nodus_headless_canvas_port_consume(home, s.out, &h, sizeof(h), &n) && h; h = 0) {
+                std::vector<double> v(16);
+                const bool read = nodus_tensor_read(h, 0, v.data(), v.size() * 8) == int64_t(v.size() * 8);
+                nodus_tensor_destroy(h);
+                bool good = read;
+                for (int i = 0; good && i < 16; ++i) good = std::abs(v[size_t(i)] - (s.came + i * .01 + s.pairs * .075)) < 1e-9;
+                s.wrong += !good; ++s.came;
+            }
+        };
+        const auto empty_out = [&](Stream& s, int most) { int ticks = 0; while (s.came < s.sent && ticks < most) { beat(s, false); std::this_thread::sleep_for(std::chrono::milliseconds(1)); ++ticks; } };
+        const auto paused_in = [&](NodusHeadlessGraph* canvas, int32_t m) { int32_t p = -1; nodus_headless_get_module_paused(canvas, m, &p); return p; };
+        for (int k = 0; k < 20; ++k) beat(nest, true);
+        empty_out(nest, 4000);
+        CHECK(nest.sent > 0 && nest.came == nest.sent && !nest.wrong);          // the chain works through the canvas row
+
+        uint64_t nested_key = 0, listed = 0;
+        int32_t nested_state[6] = {};
+        CHECK(nodus_headless_fuse_source(inner, nested_group, 2, repo.c_str(), source, sizeof(source), why, sizeof(why)));
+        const std::string nested_fused = build(source);
+        const int32_t nested_planter = nodus_headless_plant_kit(inner, nested_group, 2, repo.c_str(), nested_fused.c_str(), "rows", &nested_key, why, sizeof(why));
+        CHECK(nested_planter >= 0 && nested_key && nested_key != key);
+        if (nested_planter < 0) std::printf("not planted in the nested canvas: %s\n", why);
+        CHECK(nodus_headless_kit_count(home, "rows") == 2);
+        CHECK(!nodus_headless_hand_kit(home, "rows", nested_key, 1, why, sizeof(why)));            // not there yet
+        CHECK(!paused_in(inner, n0) && !paused_in(inner, w1));
+            const auto has_table = [&](NodusHeadlessGraph* canvas, const std::string& label) {
+            for (int32_t m = 0, n = nodus_headless_get_module_count(canvas); m < n; ++m) {
+                GP_CanvasModuleDesc found{};
+                if (nodus_headless_get_module_desc(canvas, m, &found) && label == found.label) return true;
+            }
+            return false;
+        };
+        const std::string root_send = "link k" + nodus::work::kit_name(nested_key).substr(8) + ".0 bulk send";
+        CHECK(has_table(inner, root_send) && !has_table(home, root_send));
+        for (const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(900); std::chrono::steady_clock::now() < until;) {
+            beat(nest, true);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            CHECK(nodus_headless_kit_state(home, "rows", 1, &listed, nested_state, said, sizeof(said)) && listed == nested_key);
+            if (nested_state[0] == nodus::work::kKitRefused || (nested_state[0] == nodus::work::kKitLaid && nested_state[1] == nested_state[2])) break;
+        }
+        empty_out(nest, 4000);
+        std::printf("the nested kit: stage %d, %d roots, %d linked %s\n", nested_state[0], nested_state[1], nested_state[2], said);
+        CHECK(nested_state[0] == nodus::work::kKitLaid && nested_state[1] == 1 && nested_state[2] == 1 && !nested_state[3] && nested_state[5] == 2);
+        CHECK(nest.came == nest.sent && !nest.wrong && !paused_in(inner, n0));
+
+        // Handed over with an item given every tick: its supply is pinched until its cables are empty, and then it changes hands
+        const int32_t asked = nodus_headless_hand_kit(home, "rows", nested_key, 1, why, sizeof(why));
+        CHECK(asked == 1 || asked == 2);
+        for (int k = 0; k < 4000; ++k) {
+            nodus_headless_kit_state(home, "rows", 1, nullptr, nested_state, said, sizeof(said));
+            if (nested_state[3] == 1) break;
+            beat(nest, true);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(nested_state[3] == 1 && paused_in(inner, n0) == 1 && paused_in(inner, w1) == 1);
+        if (nested_state[3] != 1) std::printf("the nested kit was not handed over: %s\n", said);
+        const int before_handed = nest.came;
+        for (int k = 0; k < 60; ++k) { beat(nest, true); std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+        empty_out(nest, 4000);
+        CHECK(nest.came == nest.sent && nest.came > before_handed && !nest.wrong);       // every item sent came out, through the other instance
+        std::printf("the nested kit handed over (asked: %d): %d sent, %d came, %d wrong\n", asked, nest.sent, nest.came, nest.wrong);
+
+        // Taken back with an item given every tick: what feeds its roots is pinched until their home ends are empty
+        const int32_t back = nodus_headless_hand_kit(home, "rows", nested_key, 0, why, sizeof(why));
+        CHECK(back == 1 || back == 2);
+        for (int k = 0; k < 4000; ++k) {
+            nodus_headless_kit_state(home, "rows", 1, nullptr, nested_state, said, sizeof(said));
+            if (nested_state[3] == 0) break;
+            beat(nest, true);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(nested_state[3] == 0 && !paused_in(inner, n0) && !paused_in(inner, w1));
+        if (nested_state[3] != 0) std::printf("the nested kit was not taken back: %s\n", said);
+        for (int k = 0; k < 60; ++k) { beat(nest, true); std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+        empty_out(nest, 4000);
+        // Items that were inside the other instance when the cables moved are not seen from here; the count is printed
+        std::printf("the nested kit taken back (asked: %d): %d sent, %d came, %d wrong, %d left inside the other instance\n", back, nest.sent, nest.came, nest.wrong, nest.sent - nest.came);
+        CHECK(!nest.wrong && nest.sent - nest.came <= 16);
+        CHECK(nodus_headless_hand_kit(home, "rows", nested_key, 2, why, sizeof(why)) != 0);
+        for (int k = 0; k < 4000 && nested_state[0] != nodus::work::kKitLifted; ++k) {
+            beat(nest, false); std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            nodus_headless_kit_state(home, "rows", 1, nullptr, nested_state, nullptr, 0);
+        }
+        CHECK(nested_state[0] == nodus::work::kKitLifted && nested_state[4] == 1);
+    }
 
     // 5
     for (int k = 0; k < 200; ++k) { step(); std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
