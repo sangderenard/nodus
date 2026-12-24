@@ -574,7 +574,7 @@ private:
         auto& powered = *columns<std::int64_t>(table,"powered");
         auto& coverage = *columns<std::int64_t>(table,"coverage");
         auto& aa = *columns<std::int64_t>(table,"aa");
-        auto& renderer = *columns<std::int64_t>(table,"renderer");
+        auto& bounce = *columns<double>(table,"bounce");
         auto& redraw = *columns<std::int64_t>(table,"redraw");
         auto& ev = *columns<double>(table,"ev");
         auto& softness = *columns<double>(table,"softness");
@@ -586,25 +586,45 @@ private:
         auto* lanes = columns<double>(table,"lanes",phong_lane_fields*phong_lanes);
         auto* knobs = columns<double>(table,"knobs",10);
         auto* profile = columns<double>(table,"profile",6);
+        // AUTO: the rule, the last frame times (a ring), {frames held, the next place, seconds of quick drawing}, and
+        // whether AUTO has turned to the Base shader.
+        auto* rule = columns<double>(table,"auto_rule",4);
+        auto* frames = columns<double>(table,"auto_frames",phong_auto_window);
+        auto* tally = columns<double>(table,"auto_state",3);
+        auto& fast = *columns<std::int64_t>(table,"auto_fast");
         auto* digits = columns<std::int64_t>(table,"digit_mask",30);
         if (!started_) {
             powered = 1;
-            renderer = 1;
+            bounce = phong_bounce_start;
             lane = 0;
             for (int k = 0; k < phong_lanes; ++k) {
                 const PhongLane d{};
+                // The player's lane starts on AUTO.
                 const double init[phong_lane_fields]{double(d.coverage),double(d.aa),double(d.redraw),d.ev,d.softness,
-                                                     double(d.shader),double(d.layers),double(d.marks)};
+                                                     double(k ? d.shader : std::int64_t(phong_shader_auto)),
+                                                     double(d.layers),double(d.marks)};
                 std::copy_n(init,phong_lane_fields,lanes+phong_lane_fields*k);
             }
             std::fill_n(profile,6,-1.);
+            if (!(rule[0] > 0.)) std::copy_n(phong_auto_rule,4,rule);   // a rule set in the table is kept
+            std::fill_n(tally,3,0.);
+            fast = 0;
             started_ = paint_ = true;
         }
         std::size_t bytes{};
+        double drawn_ms = 0.;   // this turn's new frames, their times together
+        int newest = -1;        // where the ring holds the newest of them
         for (PhongProfile samples{}; port.consume(port.host,0,samples.data(),sizeof(samples),&bytes);) {
             if (bytes != sizeof(samples)) continue;
             for (int i = 0; i < 6; ++i) if (samples[i] >= 0.) profile[i] = samples[i];
             paint_ = true;
+            // The first number is the player feed's frame time, ms: kept for AUTO.
+            if (!std::isfinite(samples[0]) || samples[0] < 0.) continue;
+            newest = std::clamp(int(tally[1]),0,phong_auto_window-1);
+            frames[newest] = samples[0];
+            tally[1] = double((newest+1)%phong_auto_window);
+            tally[0] = std::min(tally[0]+1.,double(phong_auto_window));
+            drawn_ms += samples[0];
         }
         // The servos' time: the room clock's game seconds since the last turn.
         double dt = 0.;
@@ -613,6 +633,25 @@ private:
             if (clock_seen_) dt += std::max(0.,sample.seconds-clock_);
             clock_ = sample.seconds;
             clock_seen_ = true;
+        }
+        // AUTO goes by the median of the player feed's last frames, and only on a turn that brought new ones: over
+        // the slow mark it turns to the Base shader; under the quick mark for long enough it turns back to Studio and
+        // waits for a whole new set of frames. The time is the room clock's, and never less than the frames' own.
+        if (const int window = int(std::clamp<std::int64_t>(std::llround(rule[0]),1,phong_auto_window));
+            newest >= 0 && int(tally[0]) >= window) {
+            double last[phong_auto_window];
+            for (int k = 0; k < window; ++k) last[k] = frames[(newest+phong_auto_window-k)%phong_auto_window];
+            std::nth_element(last,last+window/2,last+window);
+            const double median = last[window/2];
+            const auto was = fast;
+            if (!fast) {
+                if (median > rule[1]) fast = 1, tally[2] = 0.;
+            } else if (median < rule[2]) {
+                tally[2] += std::max(dt,drawn_ms*.001);
+                if (tally[2] >= rule[3]) fast = 0, tally[0] = 0., tally[2] = 0.;
+            } else tally[2] = 0.;
+            if (fast != was)
+                nodus::video_profile::mark("auto_shader",std::uint64_t(fast),std::uint64_t(std::llround(median*1000.)));
         }
         for (PhongControl control{}; port.consume(port.host,1,&control,sizeof(control),&bytes);) {
             if (bytes != sizeof(control) || !powered) continue;
@@ -623,10 +662,13 @@ private:
                 lane = steps ? std::clamp<std::int64_t>(lane+steps,0,phong_lanes-1) : (lane+1)%phong_lanes;
                 break;
             case phong_coverage: settings[0] = steps ? double(steps > 0) : double(settings[0] == 0.); break;
-            case phong_renderer:
-                renderer = std::clamp<std::int64_t>(renderer,0,1);
-                renderer = steps ? std::clamp<std::int64_t>(renderer+steps,0,1) : (renderer+1)%2;
+            case phong_bounce: {
+                // A click is the next mark, and from the top back to none.
+                const auto top = std::llround(phong_bounce_limit/phong_bounce_step);
+                const auto at = std::clamp<std::int64_t>(std::llround(bounce/phong_bounce_step),0,top);
+                bounce = phong_bounce_step*double(steps ? std::clamp<std::int64_t>(at+steps,0,top) : (at+1)%(top+1));
                 break;
+            }
             case phong_aa: case phong_redraw: {
                 auto& setting = settings[control.action == phong_aa ? 1 : 2];
                 const int detents = control.action == phong_aa ? 4 : 2;
@@ -652,6 +694,17 @@ private:
             default: break;
             }
         }
+        // What a lane draws with: its switch's shader, or on AUTO the one the frame times chose. With no lane on AUTO
+        // nothing is chosen. The display's last number is the player lane's (0 Studio, 1 Base, 2 Cartoon).
+        bool automatic = false;
+        for (int k = 0; k < phong_lanes; ++k)
+            automatic |= std::llround(lanes[phong_lane_fields*k+5]) == std::int64_t(phong_shader_auto);
+        if (!automatic) fast = 0, tally[2] = 0.;
+        const auto drawn = [&](int k) {
+            const auto set = std::clamp<std::int64_t>(std::llround(lanes[phong_lane_fields*k+5]),0,phong_shader_count-1);
+            return set == phong_shader_auto ? std::int64_t(fast ? phong_shader_base : phong_shader_studio) : set;
+        };
+        if (const double shown = double(drawn(0)); profile[5] != shown) profile[5] = shown, paint_ = true;
         // The selected lane is what the knobs read and the fields hold.
         lane = std::clamp<std::int64_t>(lane,0,phong_lanes-1);
         const auto* settings = lanes+phong_lane_fields*lane;
@@ -664,7 +717,7 @@ private:
         layers = std::clamp<std::int64_t>(std::llround(settings[6]),0,phong_layer_count-1);
         marks = std::clamp<std::int64_t>(std::llround(settings[7]),0,phong_mark_count-1);
         // Each knob's servo turns it toward its setting's travel, at the servo's rate; without a clock it is there.
-        const double target[10]{double(coverage != 0),double(aa)/3.,double(renderer != 0),double(redraw != 0),
+        const double target[10]{double(coverage != 0),double(aa)/3.,bounce/phong_bounce_limit,double(redraw != 0),
                                (1.+ev/phong_ev_limit)*.5,softness/phong_filter_limit,double(lane)/(phong_lanes-1),
                                double(shader)/(phong_shader_count-1),double(layers)/(phong_layer_count-1),
                                double(marks)/(phong_mark_count-1)};
@@ -687,7 +740,7 @@ private:
             }
             paint_ = false;
         }
-        PhongPanelState state{powered,coverage,aa,renderer,redraw,ev,softness};
+        PhongPanelState state{powered,coverage,aa,bounce,redraw,ev,softness};
         std::copy_n(digits,30,state.digits.begin());
         state.revision = panel_.revision;
         state.lane = lane;
@@ -697,7 +750,7 @@ private:
         for (int k = 0; k < phong_lanes; ++k) {
             const auto* l = lanes+phong_lane_fields*k;
             state.lanes[k] = {std::llround(l[0]),std::llround(l[1]),std::llround(l[2]),l[3],l[4],
-                              std::clamp<std::int64_t>(std::llround(l[5]),0,phong_shader_count-1),
+                              drawn(k),
                               std::clamp<std::int64_t>(std::llround(l[6]),0,phong_layer_count-1),
                               std::clamp<std::int64_t>(std::llround(l[7]),0,phong_mark_count-1)};
         }

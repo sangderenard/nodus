@@ -593,6 +593,7 @@ struct PanelSettings {
     int shader{};     // a PhongShader: which scene shader draws the feed
     int layers{};     // a position of phong_layer_names: the layer the LAYERS switch turns off (0: none)
     int marks{};      // a position of phong_mark_mixes: what the cartoon shader draws its shade with
+    double bounce{phong_bounce_start};   // the LAMP BOUNCE knob: the live shaders' share of lamp light off the room
 };
 PanelSettings lane_settings(const PhongPanelState& panel, int lane) {
     if (!panel.revision) return {0.,1.,false,phong_sample_counts[2],false};   // the board's own starting positions
@@ -600,7 +601,8 @@ PanelSettings lane_settings(const PhongPanelState& panel, int lane) {
     return {l.ev,l.softness,l.coverage != 0,phong_sample_counts[std::clamp<std::int64_t>(l.aa,0,3)],l.redraw != 0,
             int(std::clamp<std::int64_t>(l.shader,0,phong_shader_count-1)),
             int(std::clamp<std::int64_t>(l.layers,0,phong_layer_count-1)),
-            int(std::clamp<std::int64_t>(l.marks,0,phong_mark_count-1))};
+            int(std::clamp<std::int64_t>(l.marks,0,phong_mark_count-1)),
+            std::clamp(panel.bounce,0.,phong_bounce_limit)};
 }
 
 // What Light says (the old LightReading): its state and source mix, read against its sources.
@@ -1670,11 +1672,13 @@ void main() {
         // the whole of Marble Studio Phong.
         if (request.feed < 0 || request.panorama || request.linear) panel_.shader = panel_.layers = panel_.marks = 0;
         if (request.feed < 0 && !request.panorama && !request.linear) {
-            panel_.shader = std::clamp(request.shader,0,int(phong_shader_count)-1);
+            panel_.shader = std::clamp(request.shader,0,int(phong_shader_auto)-1);
             panel_.marks = std::clamp(request.marks,0,phong_mark_count-1);
         }
         // A direct view may ask for the SHADOWS switch's FULL itself; otherwise it has its lane's.
         if (request.feed < 0 && request.full_shadows) panel_.full_shadows = true;
+        // AUTO is settled by the panel chip; a record that still says it draws with Marble Studio Phong.
+        if (panel_.shader >= int(phong_shader_auto)) panel_.shader = int(phong_shader_studio);
         if (panel_.layers > 0) passes_.off(phong_layer_names[panel_.layers]);
         double ev = request.ev;
         if (plan.present) ev = plan.exposure; else if (in_.have_lanes) ev += panel_.exposure_trim;
@@ -3279,7 +3283,7 @@ void main(){
         scene.scalar("uExposure",float(std::exp2(camera.exposure)));
         scene.scalar("uSunShadowLayer",0.f);
         scene.scalar("uShadowBias",.0005f);
-        scene.scalar("uLampBounce",.2f);
+        scene.scalar("uLampBounce",float(panel_.bounce));
         scene.integer("uShadowEnabled",passes.shadows);
         scene.integer("uEnableSpecular",passes.specular);
         scene.integer("uSkyLight",sky_light);
@@ -4547,7 +4551,8 @@ public:
     // 18 console overlay, 19 console roster, 20 console view, 21 map player, 22 blueprint, 23 light profile, 24 linear
     // monitor, 25 HDR monitor, 26 key lamps, 27 transfer throws, 28 mesh updates, 29 curtain samples, ... 40 instance
     // materials (the material library's).
-    int32_t row_port_count() const override { return raster_bake_video_pin+1; }
+    static_assert(raster_profile_pin == raster_bake_video_pin+1);
+    int32_t row_port_count() const override { return raster_profile_pin+1; }
     ToolRowPort row_port(int32_t i) const override {
         static constexpr const char* names[]{"player video","studio video","map video","slime video"};
         static constexpr const char* tables[]{"pbr","phong","enamel","texstack","inventory materials"};
@@ -4576,6 +4581,7 @@ public:
         if (i == raster_recorded_pose_pin) return {ToolPortKind::Return,1.f,.95f,"recorded camera pose",
             std::uint32_t(s_.record_environment==2?sizeof(RecordedGeometryExposure):s_.record_environment?sizeof(RecordedExposure):sizeof(RecordedCameraPose))};
         if (i == raster_sent_pin) return {ToolPortKind::Return,1.f,.99f,"camera sent",sizeof(CameraFrames)};
+        if (i == raster_profile_pin) return {ToolPortKind::Return,1.f,.93f,"profile",sizeof(PhongProfile)};
         if (i == 40) return {ToolPortKind::Argument,0.f,.42f+.033f*float(i-13),"instance materials",8};
         return {};
     }
@@ -5414,7 +5420,7 @@ private:
             draw->changed = request[2] != 0.;
             draw->fallback_samples = int(s_.samples);
             using Clock = std::chrono::steady_clock;
-            const auto before = diagnostics().profile ? Clock::now() : Clock::time_point{};
+            const auto before = Clock::now();
             if (!feed) nodus::video_profile::mark("draw",generation_);
             if (!feed) draw->signs=&signs_;
             std::vector<std::uint8_t> captured;
@@ -5460,9 +5466,16 @@ private:
                 }
             } else studio->draw(*draw);
             if (!feed) nodus::video_profile::mark("rendered",generation_);
-            const auto rendered = diagnostics().profile ? Clock::now() : Clock::time_point{};
+            const auto rendered = Clock::now();
             ++sequence_;
             const bool sent = publish_frame(context,feed,*shown,paired,captured);
+            // The player feed's frame time, for the Phong board's panel chip (its display and the SHADER switch's AUTO).
+            if (!feed && sent && context.row_ports && context.row_ports->connected &&
+                context.row_ports->connected(context.row_ports->host,raster_profile_pin)) {
+                const auto ms = [](auto d) { return std::chrono::duration<double,std::milli>(d).count(); };
+                const PhongProfile sample{ms(Clock::now()-before),ms(rendered-before),-1.,-1.,-1.,-1.};
+                context.row_ports->publish(context.row_ports->host,raster_profile_pin,sample.data(),sizeof(sample));
+            }
             if (paired) {
                 if (!sent) return false;
                 paired_sent_|=bit;
