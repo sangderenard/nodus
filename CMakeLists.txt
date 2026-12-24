@@ -968,6 +968,14 @@ target_compile_definitions(kit_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOU
 add_dependencies(kit_test nodus_row_build)
 add_test(NAME kit_test COMMAND kit_test ${CMAKE_CURRENT_BINARY_DIR}/kit-test $<TARGET_FILE:nodus_row_build>)
 # The same two tables timed apart, as one row here, over the worker's shared link, and as a kit on roots of its own.
+add_executable(kit_local_test tests/kit_local_test.cpp)
+target_include_directories(kit_local_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(kit_local_test PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
+target_compile_features(kit_local_test PUBLIC cxx_std_20)
+target_compile_definitions(kit_local_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
+add_dependencies(kit_local_test nodus_row_build)
+add_test(NAME kit_local_test COMMAND kit_local_test ${CMAKE_CURRENT_BINARY_DIR}/kit-local-test)
+
 add_executable(nodus_kit_time tools/kit_time.cpp)
 target_include_directories(nodus_kit_time PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(nodus_kit_time PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})

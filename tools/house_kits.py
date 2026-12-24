@@ -3,7 +3,8 @@ back (include/kit_records.h). The house does each step itself through its hook; 
 builder in between, outside the house's ticks. From the house's own machine only, like every other change.
 
     POST /api/graph/kit  {"do": "links"}                                   the links a kit can be planted for
-                         {"do": "make", "canvas": n, "tables": [..], "link": id}
+                         {"do": "make", "canvas": n, "tables": [..][, "link": id]}   no link: a kit whose place is this instance,
+                                                                                    its table laid beside the group in its own canvas
                          {"do": "hand" | "back" | "lift", "kit": "<16 hex>"[, "link": id]}
                          {"do": "state"}                                   the build in hand
 """
@@ -45,8 +46,9 @@ class Kits:
     def make(self, canvas, tables, link):
         if type(canvas) is not int or canvas < 0 or not isinstance(tables, list) or not 2 <= len(tables) <= 256 or any(type(t) is not int or t < 0 for t in tables):
             raise Refused(400, "Name a canvas and two or more of its tables")
-        if not isinstance(link, str) or not LINK.fullmatch(link):
-            raise Refused(400, "Name the link to plant it for")
+        link = link or ""         # none: the kit's place is this instance
+        if not isinstance(link, str) or (link and not LINK.fullmatch(link)):
+            raise Refused(400, "Name the link to plant it for, or none for a kit of this instance")
         with self.lock:
             if self.job["state"] == "building":
                 raise Refused(409, "Another kit is being built")
@@ -60,7 +62,7 @@ class Kits:
                 if status != 1:
                     end["why"] = source or "The house would not write these tables as one row"
                     return
-                done = subprocess.run([str(self.builder), source, "--note=kit for " + link], capture_output=True, text=True, encoding="utf-8",
+                done = subprocess.run([str(self.builder), source, "--note=kit for " + (link or "this instance")], capture_output=True, text=True, encoding="utf-8",
                                       errors="replace", cwd=self.repo, timeout=1200, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 said = dict(line.split(" ", 1) for line in done.stdout.splitlines() if " " in line and line.split(" ", 1)[0] in ("row", "library", "version"))
                 if done.returncode or not said.get("library"):
@@ -80,9 +82,9 @@ class Kits:
     def hand(self, what, link, kit):
         if not isinstance(kit, str) or not NAME.fullmatch(kit) or (link and (not isinstance(link, str) or not LINK.fullmatch(link))):
             raise Refused(400, "Name the kit")
-        # A kit's key is its own; without the link it was planted for, each link that could hold it is asked.
+        # A kit's key is its own; without the link it was planted for, each link that could hold it is asked, then this instance's own.
         said = "No link holds that kit"
-        for each in [link] if link else [found["link"] for found in self.links()["links"]]:
+        for each in [link] if link else [found["link"] for found in self.links()["links"]] + [""]:
             status, _, said = self.ask({"hand": 2, "back": 3, "lift": 4}[what], each, struct.pack("<Q", int(kit, 16)))
             if status == 1:
                 return {"done": what, "kit": kit, "link": each}

@@ -5,7 +5,8 @@
 // settings say: it asks whether the row is built there, sends its source if not, then has its table laid, and goes on
 // asking now and then, so a worker that came back empty is given its kits again. A kit marked lifted is stopped there.
 // Where each kit really stands is written out with the settings (serialize); nothing here changes this canvas: moving
-// the group's cables onto the kit's roots is the canvas's own doing (nodus_headless_hand_kit).
+// the group's cables onto the kit's roots is the canvas's own doing (nodus_headless_hand_kit). A kit of this instance
+// (`local`) needs no asking: its table was laid in the group's canvas as it was kept, so it stands as laid, or lifted.
 #include "kit_records.h"
 
 #include <chrono>
@@ -36,6 +37,7 @@ public:
             k.stage = kKitPlanned; k.said.clear();
             for (const auto& had : settings_.kits)
                 if (had.key == k.key) { k.stage = had.stage; k.said = had.said; }
+            if (k.local) k.stage = k.lifted ? kKitLifted : kKitLaid;      // laid in the group's canvas before it was kept
             if (!k.lifted && (k.stage == kKitLifted || k.stage == kKitRefused)) { k.stage = kKitPlanned; k.said.clear(); }
         }
         settings_ = std::move(s);
@@ -62,6 +64,7 @@ public:
         }
         const auto now = Clock::now();
         for (auto& k : settings_.kits) {
+            if (k.local) continue;      // nothing is sent: its table is in the group's own canvas
             auto& w = waits_[k.key];
             // An order whose answer has not come is not asked again before its time: a build may take minutes.
             if (w.id && now < w.until) continue;

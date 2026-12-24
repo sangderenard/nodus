@@ -76,6 +76,8 @@ struct Reading {
         std::vector<End> ends;
         int stage{}, inst{};
         bool handed{}, lifted{};
+        bool local{};                // its place is this instance: `table` is its own, beside the group
+        int table{-1};
         std::string name, peer, said;
     };
     std::vector<Kit> kits;
@@ -169,7 +171,7 @@ inline Reading read(const nodus::canvas_hook::TimingSnapshot& s) {
         Reading::Kit kit;
         for (const std::int32_t m : k.tables) kit.tables.push_back(at(k.canvas, m));
         for (const auto& e : k.ends) kit.ends.push_back({at(k.canvas, e.table), e.output != 0, e.up != 0, double(e.moved), int(e.root)});
-        kit.stage = int(k.stage); kit.handed = k.handed != 0; kit.lifted = k.lifted != 0; kit.name = k.name; kit.peer = k.peer; kit.said = k.said;
+        kit.stage = int(k.stage); kit.handed = k.handed != 0; kit.lifted = k.lifted != 0; kit.local = k.local != 0; kit.table = k.table >= 0 ? at(k.canvas, k.table) : -1; kit.name = k.name; kit.peer = k.peer; kit.said = k.said;
         out.kits.push_back(std::move(kit));
     }
     double all = double(s.wires_meter_ns) + (s.canvas_meter_ns.empty() ? 0. : double(s.canvas_meter_ns[0]));
@@ -205,6 +207,7 @@ inline void join(Reading& to, const nodus::graph_peer::Peer& peer) {
     for (auto& k : from.kits) {
         for (int& t : k.tables) t += tables;
         for (auto& e : k.ends) e.table += tables;
+        if (k.table >= 0) k.table += tables;
         k.inst = inst;
         to.kits.push_back(std::move(k));
     }

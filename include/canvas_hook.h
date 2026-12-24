@@ -88,9 +88,9 @@ enum class Op : uint32_t {
     // Root hook: this instance's own kits. a = the group's canvas (its place in a TimingSnapshot), data = its tables (i32
     // each) for b = 0 and 1; text is lines.
     //   b = 0  text: the repo. Writes the group's one source (nodus_headless_fuse_source); after the result, its file.
-    //   b = 1  text: the repo, the library built from that source, the link to a row worker. Plants the kit
-    //          (nodus_headless_plant_kit); after the result, the kit's name. value = the planter's table.
-    //   b = 2, 3, 4  text: the link; data = the kit's key (u64). Hands it over, takes it back, takes it back and has its
+    //   b = 1  text: the repo, the library built from that source, the link to a row worker (none: a kit whose place is this
+    //          instance). Plants the kit (nodus_headless_plant_kit); after the result, the kit's name. value = the planter's table.
+    //   b = 2, 3, 4  text: the link (empty for a kit of this instance); data = the kit's key (u64). Hands it over, takes it back, takes it back and has its
     //          table stopped there (nodus_headless_hand_kit).
     // After a refusal, UTF-8 text: why.
     Kit = 21,

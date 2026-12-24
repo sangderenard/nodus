@@ -16,7 +16,7 @@ class KitsTest(unittest.TestCase):
     def setUp(self):
         self.folder = Path(tempfile.mkdtemp()).resolve()
         self.asked = []
-        self.held = {"rowwork": "00aa00aa00aa00aa"}          # which link's planter holds which kit
+        self.held = {"rowwork": "00aa00aa00aa00aa", "": "00dd00dd00dd00dd"}          # which link's planter holds which kit; "" is this instance's own
         test = self
 
         class Port:
@@ -59,8 +59,16 @@ class KitsTest(unittest.TestCase):
         steps = [(b, a, text) for _, b, a, text, _ in self.asked if b in (0, 1)]
         self.assertEqual(steps, [(0, 2, str(self.folder)), (1, 2, "\n".join((str(self.folder), "fused_1.cpp.dll", "rowwork")))])
 
+    def test_make_without_a_link_is_a_kit_of_this_instance(self):
+        self.assertEqual(self.kits.make(2, [5, 6, 7], None)["link"], "")
+        self.assertEqual(self.wait(), {"state": "planted", "kit": "00bb00bb00bb00bb", "link": ""})
+        steps = [(b, a, text) for _, b, a, text, _ in self.asked if b in (0, 1)]
+        self.assertEqual(steps, [(0, 2, str(self.folder)), (1, 2, "\n".join((str(self.folder), "fused_1.cpp.dll", "")))])
+        self.assertEqual(self.kits.make(2, [5, 6, 7], "")["link"], "")
+        self.wait()
+
     def test_refusals(self):
-        for canvas, tables, link in ((0, [5], "rowwork"), (-1, [5, 6], "rowwork"), (0, [5, "6"], "rowwork"), (0, [5, 6], "row work"), (0, [5, 6], None)):
+        for canvas, tables, link in ((0, [5], "rowwork"), (-1, [5, 6], "rowwork"), (0, [5, "6"], "rowwork"), (0, [5, 6], "row work"), (0, [5, 6], 7)):
             with self.assertRaises(house_kits.Refused):
                 self.kits.make(canvas, tables, link)
         self.kits.make(0, [1, 2], "rowwork")
@@ -73,6 +81,11 @@ class KitsTest(unittest.TestCase):
         self.assertEqual(self.kits.hand("back", "rowwork", "00aa00aa00aa00aa")["link"], "rowwork")
         with self.assertRaises(house_kits.Refused):
             self.kits.hand("lift", "", "00cc00cc00cc00cc")
+
+    def test_a_kit_of_this_instance_is_asked_last(self):
+        self.assertEqual(self.kits.hand("hand", "", "00dd00dd00dd00dd"), {"done": "hand", "kit": "00dd00dd00dd00dd", "link": ""})
+        self.assertEqual(self.kits.hand("lift", "", "00dd00dd00dd00dd")["link"], "")
+        self.assertEqual([text for _, b, _, text, _ in self.asked if b == 2], ["work", "rowwork", ""])
 
     def test_only_from_this_machine(self):
         sent = []

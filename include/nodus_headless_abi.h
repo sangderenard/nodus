@@ -314,12 +314,16 @@ NODUS_HEADLESS_API int32_t nodus_headless_unfuse_tables(NodusHeadlessGraph* g, i
 // has with the rest of its canvas, held and offered the way `link_id` is, standing in the group's canvas. Nothing of the
 // group changes: it runs here as before. `library`: built from the source nodus_headless_fuse_source wrote. The planter's
 // table and the kit's key, or -1 with why. Planting the same group again is harmless.
+// With no link (null or empty) the kit's place is this instance: its table, the group's one row, is laid at once in the
+// group's own canvas beside the group, cabled to nothing, and the kit is kept in a planter table "kits here". Nothing of the
+// group changes. No root is opened (so the cables need not be tensors), and kit_count, kit_state and hand_kit take "" for it.
 NODUS_HEADLESS_API int32_t nodus_headless_plant_kit(NodusHeadlessGraph* g, const int32_t* modules, int32_t count, const char* repo,
                                                     const char* library, const char* link_id, uint64_t* out_key,
                                                     char* error, int32_t error_capacity);
 // The kits planted for a link, and how kit `index` really stands: out6 = its stage (kit_records.h KitStage: 0 planned,
 // 1 asked, 2 source sent, 3 built there, 4 laid there, 5 refused, 6 lifted), its roots, how many of them are linked,
-// handed over (1), asked to be lifted (1), its tables. `said`: why it was refused.
+// handed over (1), asked to be lifted (1), its tables. `said`: why it was refused. A kit of this instance has no roots (0, 0)
+// and is laid (4) as soon as it is planted, or lifted (6).
 NODUS_HEADLESS_API int32_t nodus_headless_kit_count(NodusHeadlessGraph* g, const char* link_id);
 NODUS_HEADLESS_API int32_t nodus_headless_kit_state(NodusHeadlessGraph* g, const char* link_id, int32_t index, uint64_t* out_key,
                                                     int32_t* out6, char* said, int32_t said_capacity);
@@ -328,6 +332,8 @@ NODUS_HEADLESS_API int32_t nodus_headless_kit_state(NodusHeadlessGraph* g, const
 // hand = 0: the cables go back and the group runs here again. hand = 2: as 0, and the kit's table is stopped over there.
 // What waited on the moved cables is lost. 1, or 0 with why.
 // It changes hands only when the cables that move are empty (a moved cable starts empty): refused otherwise, and asked again.
+// A kit of this instance (link ""): hand = 1 plugs the group's cables into its table's ports and stops the group's tables; 0 puts
+// them back, and the table stays laid, ready; 2 is 0, and its table is stopped.
 NODUS_HEADLESS_API int32_t nodus_headless_hand_kit(NodusHeadlessGraph* g, const char* link_id, uint64_t key, int32_t hand,
                                                    char* error, int32_t error_capacity);
 // Linked instances looking at each other's graphs (include/graph_peer.h), on a link whose tables are composed. Sharing is

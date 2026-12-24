@@ -284,7 +284,7 @@ struct GraphDump {
             add(groups, "[" + std::to_string(g.canvas) + ",[" + members + "]," + numbers + "," + json_text(g.to) + moving + "]");
         }
         // This instance's kits (kit_records.h), as far as each has really got: the group, then a port each: [its table, out,
-        // root linked, tensors across].
+        // root linked, tensors across]. A kit of this instance also says "local" and its own table, in the group's canvas.
         std::string kits;
         for (const auto& k : snapshot.kits) {
             std::string members, ends;
@@ -292,7 +292,8 @@ struct GraphDump {
             for (const auto& e : k.ends) add(ends, "[" + std::to_string(e.table) + "," + std::to_string(e.output) + "," + std::to_string(e.up) + "," + std::to_string(e.moved) + "," + std::to_string(e.root) + "]");
             add(kits, "{\"canvas\":" + std::to_string(k.canvas) + ",\"tables\":[" + members + "],\"ends\":[" + ends + "],\"stage\":" + std::to_string(k.stage) +
                           ",\"handed\":" + std::to_string(k.handed) + ",\"lifted\":" + std::to_string(k.lifted) + ",\"name\":" + json_text(k.name) +
-                          ",\"peer\":" + json_text(k.peer) + ",\"said\":" + json_text(k.said) + "}");
+                          ",\"peer\":" + json_text(k.peer) + ",\"said\":" + json_text(k.said) +
+                          (k.local ? ",\"local\":1,\"table\":" + std::to_string(k.table) : std::string()) + "}");
         }
         out = {std::move(list), std::move(wires), looking + std::string(",\"groups\":[") + groups + "],\"kits\":[" + kits + "],\"joinable\":" +
                std::to_string(std::count_if(snapshot.tables.begin(), snapshot.tables.end(), [](const auto& t) { return (t.head.flags & timing_table_joinable) != 0; }))};

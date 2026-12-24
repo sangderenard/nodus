@@ -2,6 +2,7 @@
 // as one row for another instance, and it is drawn only as far as the kit has really got. Compiled here: the group's own
 // branches, mirrored in the sphere's surface, closing to one stem, with a strand for each cable it has with the rest, open
 // in a ring round the stem's foot. Its source on the way, then built there: the stem grows over to that instance's sphere.
+// A kit of this instance curls back into its own sphere and ends at its table beside the group, once laid.
 // Laid there: it goes in through that surface, and each root that is really linked runs on to the kit's own table there.
 // Handed over: it turns gold, and what crosses its roots runs along it. A group that could become a kit has a label and no
 // bud. A unit that stands for its tables in this instance (fused) is a whole bud made small, in a gold sphere.
@@ -28,8 +29,10 @@ function rootWords(ends){ const r=rootsOf(ends), both=r.filter(x=>x.into&&x.away
 function kitsOf(p){ if(p.kitted) return p.kitted; return p.kitted=(p.kits||[]).map(k=>{ const c=p.canvases[k.canvas], ts=c?k.tables.map(m=>c.tables[m]):[]; if(!ts.length||ts.some(t=>!t)) return null;
     const sum=out=>k.ends.reduce((a,e)=>a+(!!e[1]===out?e[3]:0),0), per=p.run>0?1/p.run:0;
     return {tables:ts,kit:k,unit:null,to:'',inst:null,moving:0,key:ts.map(t=>t.key).sort().join('|'),rate:[sum(false)*per,sum(true)*per],ends:k.ends.map(e=>({t:c.tables[e[0]],out:!!e[1],up:!!e[2],root:e[4]||0})).filter(e=>ts.includes(e.t))}; }).filter(Boolean); }
-const kitName=(k,n)=>{ const to=k.to||'the other instance', up=k.ends.filter(e=>e[2]).length; return k.handed?n+' tables running on '+to:k.stage===5?'kit of '+n+' refused'+(k.said?': '+k.said.slice(0,70):''):k.lifted||k.stage===6?'kit of '+n+' taken back'
-  :k.stage===4?'kit of '+n+' laid on '+to+rootWords(k.ends.map(e=>({out:!!e[1],up:!!e[2],root:e[4]||0}))):k.stage===3?'kit of '+n+' built on '+to:k.stage===2?'kit of '+n+': source on its way to '+to:'kit of '+n+' compiled here'; };
+const kitName=(k,n)=>{ const to=k.to||'the other instance', up=k.ends.filter(e=>e[2]).length; return k.handed?n+(k.local?' tables running as one here':' tables running on '+to):k.stage===5?'kit of '+n+' refused'+(k.said?': '+k.said.slice(0,70):''):k.lifted||k.stage===6?'kit of '+n+' taken back'
+  :k.stage===4&&k.local?'kit of '+n+' laid here, beside them':k.stage===4?'kit of '+n+' laid on '+to+rootWords(k.ends.map(e=>({out:!!e[1],up:!!e[2],root:e[4]||0}))):k.stage===3?'kit of '+n+' built on '+to:k.stage===2?'kit of '+n+': source on its way to '+to:'kit of '+n+' compiled here'; };
+// A kit of this instance (k.local) has its own table beside the group, in the same canvas: where it is, once it is laid.
+const localAt=(g,p,lay)=>{ const k=g.kit, c=k&&k.local&&k.table>=0?p.canvases[k.canvas]:null, t=c&&c.tables[k.table], f=t&&lay.leaf.get(t.key); return f?f.p:null; };
 // Tables one unit stands for, and the unit; and a kit's tables once another instance runs them: what gold bands mark.
 const goldOf=p=>{ const s=new Set(); groupsOf(p).forEach(g=>{ if(g.unit){ s.add(g.unit); g.tables.forEach(t=>s.add(t)); } }); kitsOf(p).forEach(g=>{ if(g.kit.handed) g.tables.forEach(t=>s.add(t)); }); return s; };
 // One bud's strips. `ball` is the sphere it grows on, `bed` the one it roots in or null.
@@ -48,6 +51,7 @@ function budOf(g,p,lay,ball,bed){ const strips=[], n=g.tables.length, at=(d,h)=>
   const foot=plus(T,A,ball.r*.03), mouth=[]; who.forEach((e,i)=>{ const x=leaves[g.tables.indexOf(mine.has(e.a)?e.a:e.b)], q=2*Math.PI*i/who.length, o=plus(plus(foot,side,ring*Math.cos(q)),up,ring*Math.sin(q)); mouth.push([o,mine.has(e.a)?AWAY:INTO,q]);
     strip(x.p,at(x.d,top.h*.8),plus(o,A,-ball.r*top.h*.3),o,.56,.7,mine.has(e.a)?AWAY:INTO,1.2); });
   if(!clean){ for(let k=0;k<4;k++){ const c=k*Math.PI/2, f=.5523*ring, P=(q,l)=>plus(plus(foot,side,ring*Math.cos(q)-l*Math.sin(q)),up,ring*Math.sin(q)+l*Math.cos(q)); strip(P(c,0),P(c,f),P(c+Math.PI/2,-f),P(c+Math.PI/2,0),.66,.7,ink,1.6,1.6,6); } }
+  const back=bed?null:localAt(g,p,lay);
   if(bed){ // Over to the other sphere, landing at its own angle, and in through its surface.
     const over=unitOf(plus(ball.c,bed.c,-1)), lean=unitOf(plus(plus(over,[0,0,1],.75),cross([0,0,1],over),.45)), L=plus(bed.c,lean,bed.r), far=len(plus(L,T,-1)), k=.3*far, w=2+.4*Math.sqrt(n);
     strip(T,plus(T,A,k),plus(L,lean,k),L,.7,.88,ink,w,w,28); const s2=unitOf(cross(lean,[.3,.9,.2])), u2=cross(lean,s2), end=plus(L,lean,-bed.r*.12); strip(L,L,end,end,.86,.9,ink,w,1.4);
@@ -57,6 +61,8 @@ function budOf(g,p,lay,ball,bed){ const strips=[], n=g.tables.length, at=(d,h)=>
     roots.forEach((r,i)=>{ if(!r.up) return; const q=2*Math.PI*i/roots.length+.4, away=plus(s2.map(v=>v*Math.cos(q)),u2,Math.sin(q)), fan=roots.length>1?1:0, by=cross(lean,away);
       const lay=(col,s)=>{ const o=x=>plus(x,by,bed.r*.016*s); strip(o(plus(L,lean,-bed.r*.04)),o(plus(plus(L,lean,-bed.r*.12),away,bed.r*.16*fan)),o(plus(plus(L,lean,-bed.r*.34),away,bed.r*.26*fan)),o(bed.to),.88,1,col,1.7,.8); };
       if(r.into&&r.away){ lay(INTO,1); lay(AWAY,-1); } else lay(r.into?INTO:r.away?AWAY:ink,0); });
+  } else if(back){ // A kit of this instance: the stem curls back in through its own sphere's surface, to the kit's table.
+    const d=unitOf(plus(back,ball.c,-1)), L=plus(ball.c,d,ball.r), k=.3*len(plus(L,T,-1)), w=2+.4*Math.sqrt(n); strip(T,plus(T,A,k),plus(L,d,k),L,.7,.88,ink,w,w,28); strip(L,plus(L,d,-ball.r*.05),plus(back,d,ball.r*.05),back,.86,1,ink,w,.8);
   } else strip(T,plus(T,A,ball.r*.03),plus(T,A,ball.r*.05),plus(T,A,ball.r*(clean?.09:.05)),.7,1,ink,1.6+.5*Math.sqrt(n),clean?.6:1.6);
   const mid=at(A,top.h*.55), seat=at(A,.17);
   if(g.unit) [[A,side],[side,up],[up,A]].forEach(([x,y])=>{ const R=ball.r*.3*.5, f=.5523*R, P=(q,l)=>plus(plus(seat,x,R*Math.cos(q)-l*Math.sin(q)),y,R*Math.sin(q)+l*Math.cos(q)); for(let k=0;k<4;k++){ const c=k*Math.PI/2; strip(P(c,0),P(c,f),P(c+Math.PI/2,-f),P(c+Math.PI/2,0),2,2,GOLD,2.2,2.2,8); } });

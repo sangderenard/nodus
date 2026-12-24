@@ -3,7 +3,7 @@
 // a bud is a kit (kit_records.h), a group of tables compiled as one row for another instance, drawn only as far as the kit
 // has really got: its mirrored branches and one stem once compiled here, the stem over to the other sphere as its source
 // travels and is built there, in through that surface once laid, a root for each link that is really open, gold once
-// handed over. A group that could become a kit has a label and no bud. A unit that stands for its tables here is a whole
+// handed over; a kit of this instance curls back into its own sphere and ends at its table beside the group. A group that could become a kit has a label and no bud. A unit that stands for its tables here is a whole
 // bud made small, in a gold sphere.
 #include "graph_view_model.h"
 
@@ -44,9 +44,10 @@ inline std::string kit_words(const Reading::Kit& k, int n, const std::string& to
     for (const auto& [_, r] : roots) { up += r[0]; (r[1] && r[2] ? both : r[1] ? into : away) += 1; }
     std::string ways;
     for (const auto& [count, word] : {std::pair{both, " both ways"}, std::pair{into, " in"}, std::pair{away, " out"}}) if (count) ways += (ways.empty() ? "" : ", ") + std::to_string(count) + word;
-    if (k.handed) return std::to_string(n) + " tables running on " + to;
+    if (k.handed) return std::to_string(n) + (k.local ? " tables running as one here" : " tables running on " + to);
     if (k.stage == 5) return kit + " refused" + (k.said.empty() ? "" : ": " + k.said.substr(0, 70));
     if (k.lifted || k.stage == 6) return kit + " taken back";
+    if (k.stage == 4 && k.local) return kit + " laid here, beside them";
     if (k.stage == 4) return kit + " laid on " + to + (roots.empty() ? ", no roots needed" : ", " + std::to_string(up) + " of " + std::to_string(roots.size()) + (roots.size() > 1 ? " roots" : " root") + " linked (" + ways + ")");
     if (k.stage == 3) return kit + " built on " + to;
     if (k.stage == 2) return kit + ": source on its way to " + to;
@@ -152,6 +153,11 @@ inline Bud bud_of(const Reading&, const Shape& shape, const Reading::Unit& group
             };
             if (roots[i].into && roots[i].away) { lay(into_ink, 1); lay(away_ink, -1); } else lay(roots[i].into ? into_ink : roots[i].away ? away_ink : ink, 0);
         }
+    } else if (kit && kit->local && kit->table >= 0) {   // a kit of this instance: the stem curls back in through its own sphere's surface, to the kit's table
+        const V tp = shape.nodes[std::size_t(shape.leaf[std::size_t(kit->table)])].p, d = unit_of(tp - ball.c), L = ball.c + d * ball.r;
+        const float k = .3f * length(L - T), w = 2 + .4f * std::sqrt(float(n));
+        strip(T, T + A * k, L + d * k, L, .7f, .88f, ink, w, w, 28);
+        strip(L, L - d * (ball.r * .05f), tp + d * (ball.r * .05f), tp, .86f, 1, ink, w, .8f);
     } else strip(T, T + A * (ball.r * .03f), T + A * (ball.r * .05f), T + A * (ball.r * (clean ? .09f : .05f)), .7f, 1, ink, 1.6f + .5f * std::sqrt(float(n)), clean ? .6f : 1.6f);
     out.mid = at(A, top.h * .55f); out.seat = at(A, .17f);
     if (out.unit) {

@@ -127,6 +127,47 @@ int32_t metrics_channel_of(const std::string& id) {
     return it == metrics_channels().end() ? 0 : it->second;
 }
 
+// The rows no link owns: the send tables' returns row and their trash (nodus_headless_compose_link_tables), the graph
+// records' rows, the workers, the work shift and the kit planter. Registering them again changes nothing.
+void shared_rows(ToolRegistry& registry) {
+    ToolRegistry::Entry returns;
+    returns.id = "nodus.link.returns"; returns.name = "Link returns"; returns.caps = ToolCaps::None;
+    returns.source_path = nodus_link_returns_source();
+    returns.factory = [] {
+        return std::unique_ptr<ITool, std::function<void(ITool*)>>(new TensorReturnsTool("nodus.link.returns"), [](ITool* t) { nodus_link_returns_destroy(t); });
+    };
+    registry.register_tool(std::move(returns));
+    ToolRegistry::Entry trash;
+    trash.id = "nodus.link.trash"; trash.name = "Link trash"; trash.caps = ToolCaps::None;
+    trash.source_path = nodus_link_trash_source();
+    trash.factory = [] {
+        return std::unique_ptr<ITool, std::function<void(ITool*)>>(new TensorMintTool("nodus.link.trash"), [](ITool* t) { nodus_link_trash_destroy(t); });
+    };
+    registry.register_tool(std::move(trash));
+    const auto graph_row = [&](const char* row, const char* name, const char* source, ITool* (*make)(), void (*destroy)(ITool*)) {
+        ToolRegistry::Entry e;
+        e.id = row; e.name = name; e.caps = ToolCaps::None; e.source_path = source;
+        e.factory = [make, destroy] { return std::unique_ptr<ITool, std::function<void(ITool*)>>(make(), destroy); };
+        registry.register_tool(std::move(e));
+    };
+    graph_row("nodus.graph.sort", "Graph records", nodus_graph_sort_source(),
+              []() -> ITool* { return new GraphSortTool("nodus.graph.sort"); }, [](ITool* t) { nodus_graph_sort_destroy(t); });
+    graph_row("nodus.graph.share", "Share this graph", nodus_graph_share_source(),
+              []() -> ITool* { return new GraphShareTool("nodus.graph.share"); }, [](ITool* t) { nodus_graph_share_destroy(t); });
+    graph_row("nodus.graph.view", "Look at a linked graph", nodus_graph_view_peer_source(),
+              []() -> ITool* { return new GraphViewPeerTool("nodus.graph.view"); }, [](ITool* t) { nodus_graph_view_peer_destroy(t); });
+    graph_row("nodus.link.hub.sort", "Hub packets", nodus_link_hub_sort_source(),
+              []() -> ITool* { return new LinkHubSortTool("nodus.link.hub.sort"); }, [](ITool* t) { nodus_link_hub_sort_destroy(t); });
+    graph_row("nodus.law.worker", "Law worker", nodus_law_worker_source(),
+              []() -> ITool* { return new LawWorkerTool(); }, [](ITool* t) { nodus_law_worker_destroy(t); });
+    graph_row("nodus.row.worker", "Row worker", nodus_row_worker_source(),
+              []() -> ITool* { return nodus_row_worker_create(); }, [](ITool* t) { nodus_row_worker_destroy(t); });
+    graph_row("nodus.work.shift", "Work shift", nodus_work_shift_source(),
+              []() -> ITool* { return nodus_work_shift_create(); }, [](ITool* t) { nodus_work_shift_destroy(t); });
+    graph_row("nodus.kit.plant", "Kit planter", nodus_kit_plant_source(),
+              []() -> ITool* { return nodus_kit_plant_create(); }, [](ITool* t) { nodus_kit_plant_destroy(t); });
+}
+
 bool register_rows(ToolRegistry& registry, const std::string& id, std::shared_ptr<LinkEndpoint> ep, std::string* error) {
     {
         std::lock_guard<std::mutex> g(endpoints_mutex());
@@ -178,50 +219,15 @@ bool register_rows(ToolRegistry& registry, const std::string& id, std::shared_pt
         };
         registry.register_tool(std::move(hub));
     }
-    {   // The send tables' returns row and their trash (nodus_headless_compose_link_tables); registered once.
-        ToolRegistry::Entry returns;
-        returns.id = "nodus.link.returns"; returns.name = "Link returns"; returns.caps = ToolCaps::None;
-        returns.source_path = nodus_link_returns_source();
-        returns.factory = [] {
-            return std::unique_ptr<ITool, std::function<void(ITool*)>>(new TensorReturnsTool("nodus.link.returns"), [](ITool* t) { nodus_link_returns_destroy(t); });
-        };
-        registry.register_tool(std::move(returns));
-        ToolRegistry::Entry trash;
-        trash.id = "nodus.link.trash"; trash.name = "Link trash"; trash.caps = ToolCaps::None;
-        trash.source_path = nodus_link_trash_source();
-        trash.factory = [] {
-            return std::unique_ptr<ITool, std::function<void(ITool*)>>(new TensorMintTool("nodus.link.trash"), [](ITool* t) { nodus_link_trash_destroy(t); });
-        };
-        registry.register_tool(std::move(trash));
-        const auto graph_row = [&](const char* row, const char* name, const char* source, ITool* (*make)(), void (*destroy)(ITool*)) {
-            ToolRegistry::Entry e;
-            e.id = row; e.name = name; e.caps = ToolCaps::None; e.source_path = source;
-            e.factory = [make, destroy] { return std::unique_ptr<ITool, std::function<void(ITool*)>>(make(), destroy); };
-            registry.register_tool(std::move(e));
-        };
-        graph_row("nodus.graph.sort", "Graph records", nodus_graph_sort_source(),
-                  []() -> ITool* { return new GraphSortTool("nodus.graph.sort"); }, [](ITool* t) { nodus_graph_sort_destroy(t); });
-        graph_row("nodus.graph.share", "Share this graph", nodus_graph_share_source(),
-                  []() -> ITool* { return new GraphShareTool("nodus.graph.share"); }, [](ITool* t) { nodus_graph_share_destroy(t); });
-        graph_row("nodus.graph.view", "Look at a linked graph", nodus_graph_view_peer_source(),
-                  []() -> ITool* { return new GraphViewPeerTool("nodus.graph.view"); }, [](ITool* t) { nodus_graph_view_peer_destroy(t); });
-        graph_row("nodus.link.hub.sort", "Hub packets", nodus_link_hub_sort_source(),
-                  []() -> ITool* { return new LinkHubSortTool("nodus.link.hub.sort"); }, [](ITool* t) { nodus_link_hub_sort_destroy(t); });
-        graph_row("nodus.law.worker", "Law worker", nodus_law_worker_source(),
-                  []() -> ITool* { return new LawWorkerTool(); }, [](ITool* t) { nodus_law_worker_destroy(t); });
-        graph_row("nodus.row.worker", "Row worker", nodus_row_worker_source(),
-                  []() -> ITool* { return nodus_row_worker_create(); }, [](ITool* t) { nodus_row_worker_destroy(t); });
-        graph_row("nodus.work.shift", "Work shift", nodus_work_shift_source(),
-                  []() -> ITool* { return nodus_work_shift_create(); }, [](ITool* t) { nodus_work_shift_destroy(t); });
-        graph_row("nodus.kit.plant", "Kit planter", nodus_kit_plant_source(),
-                  []() -> ITool* { return nodus_kit_plant_create(); }, [](ITool* t) { nodus_kit_plant_destroy(t); });
-    }
+    shared_rows(registry);
     std::lock_guard<std::mutex> g(endpoints_mutex());
     endpoints()[id] = std::move(ep);
     return true;
 }
 
 }  // namespace
+
+void register_shared_rows(ToolRegistry& registry) { shared_rows(registry); }
 
 bool register_link_host(ToolRegistry& registry, LinkHostConfig config, uint16_t* listen_port, std::string* error) {
     if (config.id.empty() || config.prefix.empty() || !config.maximum_bulk_bytes) { if (error) *error = "id, prefix and size are required"; return false; }

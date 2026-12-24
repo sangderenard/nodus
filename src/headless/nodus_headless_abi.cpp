@@ -1443,6 +1443,34 @@ std::string fuse_text(NodusHeadlessGraph* g, const int32_t* modules, int32_t cou
     const auto root = std::filesystem::absolute(repo).lexically_normal();
     return plan_fuse(g, {modules, modules + count}, root, look, plan, why) ? nodus::fused::source_of(plan.group, root, id, why) : std::string();
 }
+// A table of the group's one row (`id`, built and registered), laid in `g` beside the group: set as the plan says, run as the
+// group's tables ran. The group's own cables stay where they are; move_ports moves them. The table, or -1 with why.
+int32_t lay_group_table(NodusHeadlessGraph* g, const FusePlan& plan, const std::string& id, const std::string& label, std::string& why) {
+    GP_CanvasModuleDesc d{};
+    d.x = 40; d.y = 220 + 180 * (nodus_headless_get_module_count(g) / 6); d.w = 260; d.h = 60 + 20 * float(plan.outer.size());
+    std::snprintf(d.label, sizeof(d.label), "%s", label.c_str());
+    const int32_t table = nodus_headless_add_module(g, &d);
+    const std::string laid = tool_registry_global().resolve(id);
+    const GP_CanvasModuleRowDesc row{1, 0, 0, 1, laid.c_str()};
+    if (table < 0 || !nodus_headless_set_module_rows(g, table, &row, 1) || !nodus_headless_set_row_state(g, table, 0, plan.state.data(), plan.state.size())) {
+        why = "the new table could not be laid";
+        return -1;
+    }
+    // Its inside decides what an empty port means; the row itself always runs.
+    for (size_t p = 0; p < plan.outer.size(); ++p)
+        if (!plan.outer[p].output) nodus_headless_set_port_empty(g, table, kRowPorts + int32_t(p), nodus::kPortEmptySkip);
+    nodus_headless_set_module_exec_mode(g, table, plan.mode); nodus_headless_set_module_free_clock(g, table, plan.clock); nodus_headless_set_module_exec_skip_count(g, table, plan.skip);
+    return table;
+}
+// The group's outside cables, one for each port of its table: plugged into the table's ports (onto), or back on the ends the
+// ports stand for. What waits on a moved cable is lost.
+bool move_ports(NodusHeadlessGraph* g, const std::vector<FusePlan::Outer>& ends, int32_t table, bool onto) {
+    bool good = true;
+    for (size_t p = 0; p < ends.size(); ++p)
+        good = (onto ? move_cables(g, ends[p].module, ends[p].contact, table, kRowPorts + int32_t(p), ends[p].output)
+                     : move_cables(g, table, kRowPorts + int32_t(p), ends[p].module, ends[p].contact, ends[p].output)) && good;
+    return good;
+}
 }  // namespace
 
 extern "C" int32_t nodus_headless_fuse_source(NodusHeadlessGraph* g, const int32_t* modules, int32_t count, const char* repo,
@@ -1483,25 +1511,13 @@ extern "C" int32_t nodus_headless_fuse_tables(NodusHeadlessGraph* g, const int32
             return fail(std::string("the rows do not compile as one: ") + source);
         if (row_base(made) != id) return fail("that library is another group's: " + row_base(made));
     }
-    GP_CanvasModuleDesc d{};
-    d.x = 40; d.y = 220 + 180 * (nodus_headless_get_module_count(g) / 6); d.w = 260; d.h = 60 + 20 * float(plan.outer.size());
     std::string label = "fused";
     for (int32_t i = 0; i < count; ++i) label += (i ? "," : " ") + std::to_string(modules[i]);
-    std::snprintf(d.label, sizeof(d.label), "%s", label.c_str());
-    if (label.size() >= sizeof(d.label)) return fail("too many tables for one label");
+    if (label.size() >= sizeof(GP_CanvasModuleDesc::label)) return fail("too many tables for one label");
     if (module_by_label(g, label) >= 0) return fail("those tables are fused already");
-    const int32_t table = nodus_headless_add_module(g, &d);
-    const std::string laid = tool_registry_global().resolve(id);
-    const GP_CanvasModuleRowDesc row{1, 0, 0, 1, laid.c_str()};
-    if (table < 0 || !nodus_headless_set_module_rows(g, table, &row, 1) || !nodus_headless_set_row_state(g, table, 0, plan.state.data(), plan.state.size()))
-        return fail("the new table could not be laid");
-    for (size_t p = 0; p < plan.outer.size(); ++p) {
-        const auto& o = plan.outer[p];
-        // Its inside decides what an empty port means; the row itself always runs.
-        if (!o.output) nodus_headless_set_port_empty(g, table, kRowPorts + int32_t(p), nodus::kPortEmptySkip);
-        if (!move_cables(g, o.module, o.contact, table, kRowPorts + int32_t(p), o.output)) return fail("its cables could not all be moved");
-    }
-    nodus_headless_set_module_exec_mode(g, table, plan.mode); nodus_headless_set_module_free_clock(g, table, plan.clock); nodus_headless_set_module_exec_skip_count(g, table, plan.skip);
+    const int32_t table = lay_group_table(g, plan, id, label, why);
+    if (table < 0) return fail(why);
+    if (!move_ports(g, plan.outer, table, true)) return fail("its cables could not all be moved");
     for (int32_t i = 0; i < count; ++i) nodus_headless_set_module_paused(g, modules[i], 1);
     return table;
 }
@@ -1534,8 +1550,7 @@ extern "C" int32_t nodus_headless_unfuse_tables(NodusHeadlessGraph* g, int32_t f
         end(row);
     }
     platform_library_close(handle);
-    bool good = !ends.empty();
-    for (size_t p = 0; p < ends.size(); ++p) good = move_cables(g, fused, kRowPorts + int32_t(p), ends[p].module, ends[p].contact, ends[p].output) && good;
+    const bool good = !ends.empty() && move_ports(g, ends, fused, false);
     if (good) { for (const int32_t m : modules) nodus_headless_set_module_paused(g, m, 0); nodus_headless_set_module_paused(g, fused, 1); }
     return good ? 1 : 0;
 }

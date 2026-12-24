@@ -12,6 +12,8 @@
 //               table of that one row, set as the plan says, with one cable for each port. Asking again is harmless: the
 //               answer is how the kit stands there. status kRowMissing: the row is not built there yet.
 //   kLiftKit    inputs: the key. The kit's table is stopped there; a later kLayKit starts it again.
+// A kit whose place is this instance (`local`) is never sent: its table is laid in the group's own canvas when it is
+// planted, so the planter has nothing to ask and holds it as laid (or lifted). Its plan's ports only say which port is which.
 #include "row_program.h"
 
 namespace nodus::work {
@@ -66,6 +68,7 @@ struct Kit {
     std::vector<uint8_t> parcel;         // its source, as RowParcel::encode writes it: what the worker builds
     KitPlan plan;
     bool handed = false;                 // the group's cables are on the roots and its tables stopped: the other side runs it
+    bool local = false;                  // its place is this instance: the kit's table is laid in the group's own canvas, with no roots
     bool lifted = false;                 // asked to be taken back
     // not saved: where it stands
     uint32_t stage = kKitPlanned;
@@ -82,7 +85,7 @@ struct KitPlantSettings {
             for (const auto t : k.tables) w.u(uint32_t(t), 4);
             w.u(k.ends.size());
             for (const auto& e : k.ends) { w.u(uint32_t(e.module), 4); w.u(uint32_t(e.contact), 4); w.u(e.output, 1); }
-            w.blob(k.parcel); w.blob(k.plan.encode()); w.u(k.handed, 1); w.u(k.lifted, 1);
+            w.blob(k.parcel); w.blob(k.plan.encode()); w.u(uint32_t(k.handed) | uint32_t(k.local) << 1, 1); w.u(k.lifted, 1);
             if (stages) { w.u(k.stage, 4); w.str(k.said); }
         }
         return w.b;
@@ -98,7 +101,8 @@ struct KitPlantSettings {
             for (uint64_t e = 0, c = r.u(); e < c && r.ok && c <= 256; ++e) { KitEnd x; x.module = int32_t(r.u(4)); x.contact = int32_t(r.u(4)); x.output = r.u(1) != 0; k.ends.push_back(x); }
             k.parcel = r.blob();
             if (k.parcel.empty() || !k.plan.decode(r.blob())) return false;
-            k.handed = r.u(1) != 0; k.lifted = r.u(1) != 0;
+            { const uint64_t f = r.u(1); k.handed = (f & 1) != 0; k.local = (f & 2) != 0; }
+            k.lifted = r.u(1) != 0;
             if (stages) { k.stage = uint32_t(r.u(4)); k.said = r.str(); }
             if (k.key != k.plan.key || k.ends.size() != k.plan.ports.size()) return false;
             s.kits.push_back(std::move(k));
