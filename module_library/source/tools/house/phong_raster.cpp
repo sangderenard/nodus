@@ -563,11 +563,15 @@ struct PanelSettings {
     bool full_shadows{};
     int samples{4};
     bool narrow_redraw{};
+    int shader{};     // a PhongShader: which scene shader draws the feed
+    int layers{};     // a position of phong_layer_names: the layer the LAYERS switch turns off (0: none)
 };
 PanelSettings lane_settings(const PhongPanelState& panel, int lane) {
     if (!panel.revision) return {0.,1.,false,phong_sample_counts[2],false};   // the board's own starting positions
     const auto& l = panel.lanes[std::size_t(std::clamp(lane,0,phong_lanes-1))];
-    return {l.ev,l.softness,l.coverage != 0,phong_sample_counts[std::clamp<std::int64_t>(l.aa,0,3)],l.redraw != 0};
+    return {l.ev,l.softness,l.coverage != 0,phong_sample_counts[std::clamp<std::int64_t>(l.aa,0,3)],l.redraw != 0,
+            int(std::clamp<std::int64_t>(l.shader,0,phong_shader_count-1)),
+            int(std::clamp<std::int64_t>(l.layers,0,phong_layer_count-1))};
 }
 
 // What Light says (the old LightReading): its state and source mix, read against its sources.
@@ -880,23 +884,28 @@ struct PhongDiagnostics {
         if (!disabled || !*disabled) return;
         disable(disabled);
     }
+    // Turns one pass off by its name; false for a name that is not a pass. The panel's LAYERS switch uses the same
+    // names (phong_layer_names).
+    bool off(std::string_view name) {
+        if (name=="shadows") shadows=false;
+        else if (name=="lighting") lighting=shadows=false;
+        else if (name=="sky") sky=false;
+        else if (name=="optics") optics=false;
+        else if (name=="msaa") msaa=false;
+        else if (name=="glass") glass=false;
+        else if (name=="direct") direct=false;
+        else if (name=="skylight") skylight=false;
+        else if (name=="background") background=false;
+        else if (name=="blur") blur=false;
+        else if (name=="emission") emission=false;
+        else if (name=="specular") specular=false;
+        else return false;
+        return true;
+    }
     void disable(const char* disabled) {
         std::istringstream tokens(disabled);
-        for (std::string name; std::getline(tokens,name,',');) {
-            if (name=="shadows") shadows=false;
-            else if (name=="lighting") lighting=shadows=false;
-            else if (name=="sky") sky=false;
-            else if (name=="optics") optics=false;
-            else if (name=="msaa") msaa=false;
-            else if (name=="glass") glass=false;
-            else if (name=="direct") direct=false;
-            else if (name=="skylight") skylight=false;
-            else if (name=="background") background=false;
-            else if (name=="blur") blur=false;
-            else if (name=="emission") emission=false;
-            else if (name=="specular") specular=false;
-            else std::fprintf(stderr,"[phong_raster] unknown disabled pass '%s'\n",name.c_str());
-        }
+        for (std::string name; std::getline(tokens,name,',');)
+            if (!off(name)) std::fprintf(stderr,"[phong_raster] unknown disabled pass '%s'\n",name.c_str());
         if (!sweep) std::fprintf(stderr,"[phong_raster] disabled passes %s\n",disabled);
     }
 };
@@ -1523,6 +1532,10 @@ void main() {
         panel_ = in_.have_lanes ? in_.lanes[std::size_t(std::clamp(request.feed,0,phong_lanes-1))]
                                 : PanelSettings{0.,1.,false,request.fallback_samples,false};
         if (request.panorama) panel_.full_shadows=!request.panorama_preview;
+        // The SHADER and LAYERS switches are a live feed's: a still, a panorama and a scene-linear exposure are always
+        // the whole of Marble Studio Phong.
+        if (request.feed < 0 || request.panorama || request.linear) panel_.shader = panel_.layers = 0;
+        if (panel_.layers > 0) passes_.off(phong_layer_names[panel_.layers]);
         double ev = request.ev;
         if (plan.present) ev = plan.exposure; else if (in_.have_lanes) ev += panel_.exposure_trim;
         if (request.feed != last_feed_) { last_feed_ = request.feed; filter_revision_ = -1.; }
