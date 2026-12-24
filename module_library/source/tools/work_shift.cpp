@@ -1,6 +1,6 @@
 // work_shift: runs a chain of rows for its table and hands a stretch of it, bit by bit, to a row worker, here or on the far
 // end of a link (row_worker.cpp). Ports: "in" and "out" carry the chain's tensors, "orders" and "results" the worker's
-// records; "state" says how things stand (ten doubles, see State below).
+// records; "state" says how things stand (thirteen doubles, see State below).
 //
 // Which stretch: it measures what every row costs here and how many bytes stand between each two. It starts with the row
 // that costs most and grows the stretch a row at a time, back along the chain to the point where the least data has to
@@ -10,6 +10,12 @@
 // away at a time, and one more for every answer that comes in time; an answer that is late, missing or wrong halves that.
 // An item with no room away runs here, so nothing waits for the far side, and one whose answer does not come is run here
 // from the inputs that were kept. One item in 64 is still compared. Items leave in the order they came.
+//
+// Which items go (the route setting): route 0 sends one whenever there is room away. Route 1 sends it by expected wait: with
+// n items of this run already kept here ahead of it, it would be done here after (n + 1) times what the stretch costs here,
+// away after what an answer takes (which holds the trip), and it goes away when the first, times `lean`, is the longer. So
+// with 5 ms here and 50 ms away the first ten of a burst run here and the eleventh goes. Until an answer has been measured
+// a stretch proving itself behaves as in route 0. The row takes everything waiting on "in" each run, up to `pending`.
 #include "row_program.h"
 #include "row_chain.h"
 
@@ -24,7 +30,7 @@ namespace nodus::work {
 
 class WorkShiftTool final : public ITool {
     using Clock = std::chrono::steady_clock;
-    enum State { kFrom, kTo, kWindow, kAway, kSent, kAgreed, kLate, kWrong, kAwayMs, kHereMs, kStateSize };
+    enum State { kFrom, kTo, kWindow, kAway, kSent, kAgreed, kLate, kWrong, kAwayMs, kHereMs, kWaiting, kRanHere, kSentAway, kStateSize };   // the last three: the last run that took items
 public:
     ~WorkShiftTool() override { shutdown(); }
     const char* id_cstr() const noexcept override { return "nodus.work.shift"; }
@@ -46,6 +52,8 @@ public:
     bool deserialize(InputArchive& in) override {
         WorkShiftSettings s;
         if (!s.deserialize(in)) return false;
+        // The same stretch with another route or lean keeps what it has learned: only those two numbers change.
+        if (opened_ && s.same_stretch(settings_)) { settings_.route = s.route; settings_.lean = s.lean; return true; }
         shutdown();
         settings_ = std::move(s);
         return true;
@@ -71,7 +79,14 @@ public:
         const auto now = Clock::now();
         for (auto& i : items_) if (i.away && now > i.until) { ++state_[kLate]; slower(); here(i); }
         release();
-        for (uint64_t h = 0; items_.size() < settings_.pending && take(0, h); h = 0) { accept(h); release(); }
+        size_t waiting = 0, kept = 0, sent = 0;
+        for (uint64_t h = 0; items_.size() < settings_.pending && take(0, h); h = 0) {
+            ++waiting;
+            const Where where = accept(h, kept);
+            if (where == Where::Here) ++kept; else if (where == Where::Away) ++sent;
+            release();
+        }
+        if (waiting) { state_[kWaiting] = double(waiting); state_[kRanHere] = double(waiting - sent); state_[kSentAway] = double(sent); }
         report();
         ports_ = nullptr;
     }
@@ -134,7 +149,9 @@ private:
     static std::vector<uint64_t> made(const std::vector<TensorBytes>& v) { std::vector<uint64_t> s; for (const auto& t : v) s.push_back(link::handle_of(t)); return s; }
     static void drop(std::vector<uint64_t>& s) { for (const auto t : s) nodus_tensor_destroy(t); s.clear(); }
 
-    void accept(uint64_t h) {
+    enum class Where { Here, Away };
+    // `kept`: how many of this run's items were already kept here ahead of this one.
+    Where accept(uint64_t h, size_t kept) {
         size_t away = 0;
         for (const auto& x : items_) away += x.away;
         items_.emplace_back();
@@ -143,9 +160,9 @@ private:
         std::vector<uint64_t> stack{h};
         const bool ready = to_ > from_ && stretch_there(from_, to_);
         const bool proving = ready && proofs_ < settings_.proofs;
-        const bool goes = ready && (proving ? away == 0 : worth() && double(away) < window_);
-        if (!goes) { finish(i, stack, run(stack, 0, rows_.size())); return; }
-        if (!run(stack, 0, i.from)) { finish(i, stack, false); return; }
+        const bool goes = ready && (proving ? away == 0 : worth() && double(away) < window_ && sooner_away(kept));
+        if (!goes) { finish(i, stack, run(stack, 0, rows_.size())); return Where::Here; }
+        if (!run(stack, 0, i.from)) { finish(i, stack, false); return Where::Here; }
         const auto began = Clock::now();
         i.kept = read(stack);
         WorkItem w;
@@ -157,7 +174,7 @@ private:
         const bool sent = order(w);
         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - began).count();
         pack_ms_ += (ms - pack_ms_) * (pack_ms_ > 0 ? .1 : 1.);
-        if (!sent) { finish(i, stack, run(stack, i.from, rows_.size())); return; }
+        if (!sent) { finish(i, stack, run(stack, i.from, rows_.size())); return Where::Here; }
         ++state_[kSent];
         i.away = true; i.check = proving || ++since_check_ >= 64;
         i.sent = Clock::now();
@@ -168,6 +185,7 @@ private:
             else i.bad = true;
         }
         drop(stack);
+        return Where::Away;
     }
     void finish(Item& i, std::vector<uint64_t>& stack, bool good) {
         if (!good) drop(stack);                               // a row refused this item: it leaves nothing, as in a table
@@ -262,6 +280,11 @@ private:
         if (!described_) return false;
         for (size_t k = from; k < to; ++k) if (!known_[k].there) return false;
         return true;
+    }
+    // Route 1: whether staying here behind `kept` others would take longer than the answer from away. Without a measured answer
+    // there is nothing to weigh, and the item goes as route 0 has it.
+    bool sooner_away(size_t kept) const {
+        return settings_.route != 1 || away_ms_ <= 0 || double(kept + 1) * here_ms() * settings_.lean > away_ms_;
     }
     double here_ms() const { double ms = 0; for (size_t k = from_; k < to_; ++k) ms += cost_[k]; return ms; }
     // Handing an item over costs this machine its packing; a stretch that costs less than that is better kept.

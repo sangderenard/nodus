@@ -1,5 +1,5 @@
 // nodus_kit_time <work dir> <nodus_row_build> [--values=N] [--page=<file>] [--away=<host>:<port>:<name>:<key file>]
-//                [--pack=N --repair=N]
+//                [--pack=N --repair=N] [--route=N --lean=X]
 // The same two tables timed four ways, one after another, in one running graph:
 //   apart            as they were laid: two tables, a cable between them
 //   one row here     compiled as one row and laid beside them in this instance (nodus_headless_fuse_tables); the two stand
@@ -27,15 +27,18 @@ namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 
 int main(int argc, char** argv) {
-    if (argc < 3) { std::fprintf(stderr, "nodus_kit_time <work dir> <nodus_row_build> [--values=N] [--page=<file>] [--away=<host>:<port>:<name>:<key file>] [--pack=N --repair=N]\n"); return 2; }
+    if (argc < 3) { std::fprintf(stderr, "nodus_kit_time <work dir> <nodus_row_build> [--values=N] [--page=<file>] [--away=<host>:<port>:<name>:<key file>] [--pack=N --repair=N] [--route=N --lean=X]\n"); return 2; }
     std::string page, far_host, far_name, far_key;
-    int values = 16, far_port = 0, pack = -1, repair = -1;
+    int values = 16, far_port = 0, pack = -1, repair = -1, route = 0;
+    double lean = 1;
     for (int i = 3; i < argc; ++i) {
         const std::string a = argv[i];
         if (a.rfind("--values=", 0) == 0) values = std::clamp(std::atoi(a.c_str() + 9), 1, 1 << 16);
         else if (a.rfind("--page=", 0) == 0) page = a.substr(7);
         else if (a.rfind("--pack=", 0) == 0) pack = std::atoi(a.c_str() + 7);
         else if (a.rfind("--repair=", 0) == 0) repair = std::atoi(a.c_str() + 9);
+        else if (a.rfind("--route=", 0) == 0) route = std::atoi(a.c_str() + 8);
+        else if (a.rfind("--lean=", 0) == 0) lean = std::atof(a.c_str() + 7);
         else if (a.rfind("--away=", 0) == 0) {
             const auto one = a.find(':', 7), two = a.find(':', one + 1), three = a.find(':', two + 1);
             if (one == std::string::npos || two == std::string::npos || three == std::string::npos) return 2;
@@ -106,7 +109,7 @@ int main(int argc, char** argv) {
 
     // What goes in repeats every 32 items; what comes out of the tables apart is what every other way must give.
     int sent = 0, came = 0, wrong = 0;
-    double state[10] = {}, home_seconds = 0;
+    double state[13] = {}, home_seconds = 0;
     std::vector<std::vector<double>> wanted;
     const auto give = [&] {
         std::vector<double> v(static_cast<size_t>(values));
@@ -202,7 +205,8 @@ int main(int argc, char** argv) {
     why[0] = 0;
     const int32_t shift = nodus_headless_shift_table(home, costly, link.c_str(), repo.c_str(), why, sizeof(why));
     if (must(shift >= 0, why)) {
-        lay(shift, GP_CANVAS_ROW_PORT_CONTACT_BASE + 4, root, said, 80, 0);
+        lay(shift, GP_CANVAS_ROW_PORT_CONTACT_BASE + 4, root, said, 104, 0);
+        if (route != 0 || lean != 1) must(nodus_headless_set_shift_route(home, shift, route, lean, why, sizeof(why)) != 0, why);
         const auto began = Clock::now();
         // Until its stretch is over there and has proved itself: rows from..to, a window above one.
         const bool there = until([&] { if (sent - came < 24) give(); return state[1] > state[0] && state[2] >= 2 && state[5] >= 20; }, 600);
@@ -211,7 +215,7 @@ int main(int argc, char** argv) {
         if (must(there, "the work shift never moved its rows")) {
             const double sent_before = state[4];
             measure("costly rows over the shared link");
-            std::printf("   of those, %.0f went over; the rest ran here because no room was free there; %.1f ms there, %.1f ms here an item\n", state[4] - sent_before, state[8], state[9]);
+            std::printf("   of those, %.0f went over; the rest ran here because no room was free there or staying here was quicker (route %d, lean %g); %.1f ms there, %.1f ms here an item; the last run had %.0f waiting, %.0f kept here, %.0f sent\n", state[4] - sent_before, route, lean, state[8], state[9], state[10], state[11], state[12]);
         }
         must(nodus_headless_unshift_table(home, shift, costly) != 0, "taking the shift out again");
         settle();

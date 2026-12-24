@@ -288,6 +288,12 @@ NODUS_HEADLESS_API int32_t nodus_headless_offer_rows(NodusHeadlessGraph* g, cons
 NODUS_HEADLESS_API int32_t nodus_headless_shift_table(NodusHeadlessGraph* g, int32_t module, const char* link_id, const char* repo,
                                                       char* error, int32_t error_capacity);
 NODUS_HEADLESS_API int32_t nodus_headless_unshift_table(NodusHeadlessGraph* g, int32_t shift, int32_t module);
+// Which items of a shift go away, on a live shift table (the index nodus_headless_shift_table gave). route 0: one goes whenever
+// there is room away. route 1: by expected wait: with n items of the run already kept here ahead of it, an item goes away when
+// (n + 1) * what the stretch costs here * lean is more than what an answer takes; lean above 1 sends sooner, below 1 keeps work
+// here longer (0 excluded). Saved with the row. The shift keeps its stretch, window and measurements. 1, or 0 with why.
+NODUS_HEADLESS_API int32_t nodus_headless_set_shift_route(NodusHeadlessGraph* g, int32_t shift_module, int32_t route, double lean,
+                                                          char* error, int32_t error_capacity);
 // Several tables of one canvas as ONE row (include/fused_rows.h): their rows' own sources, written into one source under
 // <repo>/module_library/source/fused and built like any row, versions and all. The cables among them become queues inside;
 // the cables that leave the group move to the new table's ports, contracts and all. The old tables are paused and kept, so
