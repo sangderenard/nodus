@@ -53,6 +53,7 @@ int main() {
     const int32_t root = nodus_headless_canvas_root_module(g);   // there once a port is declared
     std::vector<int32_t> line;
     const int pairs = 4, row_port = GP_CANVAS_ROW_PORT_CONTACT_BASE;
+    double added = pairs * .075;      // what the line adds to each value
     int32_t from = root, contact = in;
     for (int k = 0; k < pairs; ++k) {
         const int32_t w = table(("widen " + std::to_string(k)).c_str(), widen, false), n = table(("narrow " + std::to_string(k)).c_str(), narrow, false);
@@ -85,7 +86,7 @@ int main() {
             const bool read = nodus_tensor_read(h, 0, v.data(), v.size() * 8) == int64_t(v.size() * 8);
             nodus_tensor_destroy(h);
             bool good = read;
-            for (int i = 0; good && i < 16; ++i) good = std::abs(v[size_t(i)] - (came + i * .01 + pairs * .075)) < 1e-9;
+            for (int i = 0; good && i < 16; ++i) good = std::abs(v[size_t(i)] - (came + i * .01 + added)) < 1e-9;
             wrong += !good; ++came;
         }
     };
@@ -194,6 +195,76 @@ int main() {
         CHECK(came == sent && !wrong);
         CHECK(tensors() == held_before);
         nodus_headless_destroy(top);
+    }
+    {   // Tables as boards are: flow rows steering the turn by fields of the table's own object (owner, 2026-12-23: the flow
+        // operators are no obstacle). given -> gate -> round -> made.
+        //   gate:  Input, If(powered), widen, narrow, End, count, Output     class: powered, seen
+        //   round: Input, Loop, count, Break(done), End, Output              class: seen, done   (three counts a turn)
+        // Fused, the one row keeps both objects and walks both tables' flow; taken apart, the tables go on from its values.
+        g = nodus_headless_create();
+        sent = came = wrong = 0;
+        const auto source = [&](const char* name) { return build(name); };
+        const auto tool = [&](const char* name) {
+            char id[1024] = {};
+            CHECK(nodus_headless_build_plugin_source((repo + "/module_library/source/tools/" + name + ".cpp").c_str(), repo.c_str(), (repo + "/module_library").c_str(), id, sizeof(id)));
+            return std::string(id);
+        };
+        const auto count = source("count_seen"), fif = tool("flow_if"), fend = tool("flow_end"), floop = tool("flow_loop"), fbreak = tool("flow_break");
+        const auto flow_set = [](const char* condition) {      // flow_row.h's settings: taken when the field is not zero
+            std::vector<uint8_t> b;
+            const auto u32 = [&](uint32_t v) { b.insert(b.end(), reinterpret_cast<uint8_t*>(&v), reinterpret_cast<uint8_t*>(&v) + 4); };
+            const double none = 0;
+            u32(0x574C464Eu); u32(1); u32(uint32_t(std::strlen(condition))); b.insert(b.end(), condition, condition + std::strlen(condition));
+            u32(1); b.insert(b.end(), reinterpret_cast<const uint8_t*>(&none), reinterpret_cast<const uint8_t*>(&none) + 8); u32(0); u32(0); u32(0);
+            return b;
+        };
+        const auto board = [&](const char* label, const std::vector<std::string>& ids, const char* cls) {
+            GP_CanvasModuleDesc d{};
+            d.w = 200; d.h = 160;
+            std::snprintf(d.label, sizeof(d.label), "%s", label);
+            const int32_t m = nodus_headless_add_module(g, &d);
+            std::vector<GP_CanvasModuleRowDesc> rows{{0, 0, 1, 0, nullptr}};
+            for (const auto& id : ids) rows.push_back({1, 0, 0, 1, id.c_str()});
+            rows.push_back({2, 0, 1, 0, nullptr});
+            CHECK(m >= 0 && nodus_headless_set_module_rows(g, m, rows.data(), int(rows.size())) && nodus_headless_set_module_class(g, m, cls));
+            CHECK(nodus_headless_set_module_stack_contract(g, m, 1) && nodus_headless_set_port_empty(g, m, 0, 5));
+            return m;
+        };
+        const int32_t given = nodus_headless_declare_canvas_port(g, "given", GP_CANVAS_PORT_IN, 0), made = nodus_headless_declare_canvas_port(g, "made", GP_CANVAS_PORT_OUT, 0);
+        const int32_t base = nodus_headless_canvas_root_module(g);
+        const int32_t gate = board("gate", {fif, widen, narrow, fend, count}, "nodus.table-class.v1\nclass gate\nfield powered float64 1\nfield seen float64 1\n");
+        const int32_t round = board("round", {floop, count, fbreak, fend}, "nodus.table-class.v1\nclass round\nfield seen float64 1\nfield done float64 1\n");
+        const auto powered = flow_set("powered"), done = flow_set("done");
+        CHECK(nodus_headless_set_row_state(g, gate, 1, powered.data(), powered.size()) && nodus_headless_set_row_state(g, round, 3, done.data(), done.size()));
+        lay(base, given, gate, 0); lay(gate, 1, round, 0); lay(round, 1, base, made);
+        const auto field = [&](int32_t m, const char* name) { uint64_t n = 0; const char* s = nullptr; return static_cast<double*>(nodus_headless_module_object_field(g, m, name, &n, &s)); };
+        CHECK(field(gate, "powered") && field(gate, "seen") && field(round, "seen") && field(round, "done"));
+        const int held_before = tensors();
+        added = 0;                                       // not powered: the If's arm is passed over
+        measure("boards apart, off");
+        CHECK(sent > 0 && came == sent && !wrong && *field(gate, "seen") == sent && *field(round, "seen") == 3.0 * sent);
+        *field(gate, "powered") = 1; added = .075;
+        const double boards_apart = measure("boards apart, on");
+        CHECK(came == sent && !wrong && *field(round, "seen") == 3.0 * sent);
+        const auto fuse_boards = [&](std::vector<int32_t> m) { why[0] = 0; return nodus_headless_fuse_tables(g, m.data(), int32_t(m.size()), repo.c_str(), nullptr, why, sizeof(why)); };
+        const int32_t one = fuse_boards({gate, round});
+        std::printf("two boards with flow rows and objects: fused as table %d %s\n", one, why);
+        CHECK(one >= 0);
+        if (one >= 0) {
+            const int at_fuse = sent;
+            const double boards_one = measure("boards as one row");
+            CHECK(came == sent && !wrong && sent > at_fuse);
+            CHECK(*field(gate, "seen") == at_fuse);      // the tables' own objects stand still: the one row has its own
+            std::printf("%.1f times the speed\n", boards_apart / boards_one);
+            CHECK(nodus_headless_unfuse_tables(g, one));
+            // Apart again they go on from what the one row counted, and from its power state.
+            CHECK(*field(gate, "seen") == sent && *field(round, "seen") == 3.0 * sent && *field(gate, "powered") == 1);
+            measure("boards apart again");
+            CHECK(came == sent && !wrong && *field(gate, "seen") == sent && *field(round, "seen") == 3.0 * sent);
+        }
+        CHECK(tensors() == held_before);
+        nodus_headless_destroy(g);
+        added = pairs * .075;
     }
     {   // The group finder, on readings made by hand: a busy chain 0>1>2 with a quiet cable on to 3, which costs no more cut cables
         // to take in, and 4 that cannot join.

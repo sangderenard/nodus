@@ -1342,8 +1342,8 @@ const std::string& row_cannot(const std::string& library) {
         const auto end = reinterpret_cast<void (*)(ITool*)>(platform_library_symbol(handle, "destroy_tool"));
         cannot = " makes no row";
         if (ITool* row = make && end ? make() : nullptr) {
-            cannot = row->nested_canvas() ? " holds a canvas" : row->flow_role() != ToolFlow::None ? " steers the table's flow"
-                   : row->tensor_role() == ToolTensorRole::Returns ? " takes the table's used-up tensors" : "";
+            // A flow row is no obstacle: the fused row pairs and walks a table's flow rows as the scheduler does.
+            cannot = row->nested_canvas() ? " holds a canvas" : row->tensor_role() == ToolTensorRole::Returns ? " takes the table's used-up tensors" : "";
             end(row);
         }
         platform_library_close(handle);
@@ -1374,7 +1374,7 @@ bool plan_fuse(NodusHeadlessGraph* g, std::vector<int32_t> modules, const std::f
     std::vector<RowPin> rows;
     std::map<std::string, int32_t> source_index;
     MemoryOutputArchive state;
-    std::vector<std::vector<uint8_t>> states;
+    std::vector<std::vector<uint8_t>> states, objects;                   // what each row, and each table's object, holds
     std::set<std::string> checked;                                       // libraries whose source was compared
     for (const int32_t m : modules) {
         const int32_t place = of[m];
@@ -1383,7 +1383,25 @@ bool plan_fuse(NodusHeadlessGraph* g, std::vector<int32_t> modules, const std::f
         nodus_headless_get_module_exec_mode(g, m, &mode); nodus_headless_get_module_free_clock(g, m, &clock); nodus_headless_get_module_exec_skip_count(g, m, &skip);
         nodus_headless_get_module_paused(g, m, &paused); nodus_headless_get_module_stack_loopback(g, m, &loops);
         if (paused || loops) return no(label + (paused ? " is paused" : " keeps its stack between runs"));
-        if (nodus_headless_get_module_class(g, m, nullptr, 0, &needed) && needed > 1) return no(label + " has an object its rows share");
+        // A table's object goes with it: the same class laid out the same way inside the one row, holding what it holds now.
+        if (plan.group.objects.size() <= size_t(place)) { plan.group.objects.resize(size_t(place) + 1); objects.resize(size_t(place) + 1); }
+        nodus_headless_get_module_class(g, m, nullptr, 0, &needed);      // refuses, having said how large it is
+        if (needed > 1) {
+            std::string text(size_t(needed), '\0'), said;
+            nodus::TableClass cls;
+            if (!nodus_headless_get_module_class(g, m, text.data(), needed, &needed) || !nodus::parse_table_class(text.c_str(), &cls, &said)) return no(label + ": its class cannot be read" + (said.empty() ? "" : " (" + said + ")"));
+            auto& object = plan.group.objects[size_t(place)];
+            object.identity = cls.identity; object.bytes = cls.bytes;
+            objects[size_t(place)].assign(size_t(cls.bytes), 0);
+            for (const auto& f : cls.fields) {
+                object.fields.push_back({f.name, f.storage, f.count, f.itemsize, f.offset});
+                unsigned long long count = 0;
+                const char* storage = nullptr;
+                const void* at = gp_canvas_module_object_field(g->ctx, m, f.name.c_str(), &count, &storage);
+                if (!at || count != f.count || f.offset + f.count * f.itemsize > cls.bytes) return no(label + ": field " + f.name + " of its object cannot be read");
+                if (look != Look::shape) std::memcpy(objects[size_t(place)].data() + f.offset, at, size_t(f.count * f.itemsize));
+            }
+        }
         if (place == 0) { plan.mode = mode; plan.clock = clock; plan.skip = skip; }
         else if (mode != plan.mode || clock != plan.clock || skip != plan.skip) return no(label + " runs by other settings than " + name_of(modules[0]));
         const int32_t n = nodus_headless_get_module_row_count(g, m);
@@ -1514,7 +1532,9 @@ bool plan_fuse(NodusHeadlessGraph* g, std::vector<int32_t> modules, const std::f
     }
     plan.group.tables = int32_t(modules.size());
     for (size_t i = 0; i < modules.size() && plan.group.label.size() < 90; ++i) plan.group.label += (i ? " + " : "") + name_of(modules[i]);
-    if (!nodus::fused::write_states(states, state)) return no("the settings could not be written");
+    plan.group.objects.resize(modules.size()); objects.resize(modules.size());
+    // The steps name tables by their place in the sorted list, and so do the objects.
+    if (!nodus::fused::write_states(states, objects, state)) return no("the settings could not be written");
     plan.state = std::move(state.bytes);
     return true;
 }
@@ -1646,7 +1666,41 @@ extern "C" int32_t nodus_headless_unfuse_tables(NodusHeadlessGraph* g, int32_t f
     }
     platform_library_close(handle);
     const bool good = !ends.empty() && move_ports(g, ends, fused, false) && move_wires(g, ends, fused, false);
-    if (good) { for (const int32_t m : modules) nodus_headless_set_module_paused(g, m, 0); nodus_headless_set_module_paused(g, fused, 1); }
+    if (good) {
+        // The tables go on from where the one row is now, not from where they were when it took over: each row's
+        // settings and each table's object as the one row holds them.
+        size_t bytes = 0;
+        nodus_headless_get_row_state(g, fused, 0, nullptr, 0, &bytes);
+        std::vector<uint8_t> state(bytes);
+        std::vector<std::vector<uint8_t>> rows, objects;
+        if (bytes && nodus_headless_get_row_state(g, fused, 0, state.data(), bytes, &bytes) && nodus::fused::read_states(state.data(), bytes, rows, objects)) {
+            size_t row = 0;
+            for (size_t place = 0; place < modules.size(); ++place) {
+                const int32_t m = modules[place];
+                for (int32_t r = 0, n = nodus_headless_get_module_row_count(g, m); r < n; ++r) {
+                    GP_CanvasModuleRowInfo each{};
+                    char name[512] = {};
+                    if (gp_canvas_get_declared_module_row(g->ctx, m, r, &each, name, sizeof(name)) < 0 || each.kind != 1) continue;
+                    if (row < rows.size() && !rows[row].empty()) nodus_headless_set_row_state(g, m, r, rows[row].data(), rows[row].size());
+                    ++row;
+                }
+                int32_t needed = 0;
+                if (place >= objects.size() || objects[place].empty()) continue;
+                nodus_headless_get_module_class(g, m, nullptr, 0, &needed);
+                if (needed <= 1) continue;
+                std::string text(size_t(needed), '\0');
+                nodus::TableClass cls;
+                if (!nodus_headless_get_module_class(g, m, text.data(), needed, &needed) || !nodus::parse_table_class(text.c_str(), &cls, nullptr) || cls.bytes != objects[place].size()) continue;
+                for (const auto& f : cls.fields) {
+                    unsigned long long count = 0;
+                    void* at = gp_canvas_module_object_field(g->ctx, m, f.name.c_str(), &count, nullptr);
+                    if (at && count == f.count && f.offset + f.count * f.itemsize <= cls.bytes) std::memcpy(at, objects[place].data() + f.offset, size_t(f.count * f.itemsize));
+                }
+            }
+        }
+        for (const int32_t m : modules) nodus_headless_set_module_paused(g, m, 0);
+        nodus_headless_set_module_paused(g, fused, 1);
+    }
     return good ? 1 : 0;
 }
 

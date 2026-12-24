@@ -73,13 +73,16 @@ class Kits:
                     if status >= 0 and NAME.fullmatch(name):
                         end = {"state": "planted", "kit": name, "link": link, "form": "whole", "adopted": adopted}
                         return
-                    row = name[:-len(NO_HISTORY)] if name.endswith(NO_HISTORY) else ""
-                    if not row or row in adopted:
+                    # The house names the rows that lack a history together, as many as one answer holds.
+                    named = name[:-len(NO_HISTORY)].split(", ") if name.endswith(NO_HISTORY) else []
+                    fresh = [row for row in named if row and row not in adopted]
+                    if not fresh:
                         end["why"] = name or "The house would not plant it"
                         return
-                    rows.adopt(row)
-                    adopted.append(row)
-                    self.job = dict(job, adopted=list(adopted))
+                    for row in fresh:
+                        rows.adopt(row)
+                        adopted.append(row)
+                        self.job = dict(job, adopted=list(adopted))
                 end["why"] = "Too many of its rows have no history"
             except house_rows.Refused as error:
                 end["why"] = str(error)

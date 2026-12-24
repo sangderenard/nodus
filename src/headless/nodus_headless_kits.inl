@@ -481,8 +481,20 @@ extern "C" int32_t nodus_headless_plant_canvas_kit(NodusHeadlessGraph* g, int32_
             kit.plan.rows.push_back(std::move(row));
         }
     };
-    rows_at(g, module, true);
+    // Which libraries first, and whether each has its history: a canvas tree may use hundreds, and the asker gives every
+    // one that lacks it a history before asking again. So they are named together (as many as a refusal holds), before
+    // anything is read that takes long.
+    rows_at(g, module, false);
     for (auto* c : under) for (int32_t m = 0, n = nodus_headless_get_module_count(c); m < n; ++m) rows_at(c, m, false);
+    std::string lacking;
+    for (const auto& [library, row] : libraries) {
+        const std::string version = nodus::plugin_versions::version_of(library);
+        if (version.size() == 40 && version.find_first_not_of("0123456789abcdef") == std::string::npos) continue;
+        if (lacking.size() + row.size() > 380) break;
+        lacking += (lacking.empty() ? "" : ", ") + row;
+    }
+    if (!lacking.empty()) return fail(lacking + ": the row has no version record");
+    rows_at(g, module, true);
     std::vector<std::vector<uint8_t>> parcels;
     std::string needs;
     for (const auto& [library, row] : libraries) {

@@ -12,6 +12,8 @@ namespace nodus::fused {
 namespace fs = std::filesystem;
 
 struct PortText { bool output; std::string name; uint32_t bytes; };
+struct FieldText { std::string name, storage; uint64_t count, itemsize, offset; };
+struct ObjectText { std::string identity; std::vector<FieldText> fields; uint64_t bytes = 0; };   // no identity: no class
 struct Group {                                // what is to be fused; indices as in Plan
     std::vector<fs::path> sources;            // the different rows
     std::vector<int32_t> rows;                // each row's source
@@ -19,6 +21,7 @@ struct Group {                                // what is to be fused; indices as
     std::vector<Step> steps;
     std::vector<Pin> pins;
     std::vector<PortText> ports;
+    std::vector<ObjectText> objects;          // one per table, in the order the steps name them
     int32_t tables = 0;
     std::string label;
 };
@@ -146,6 +149,18 @@ inline std::string source_of(const Group& g, const fs::path& repo, std::string& 
         p << "{ToolPortKind::" << (x.output ? "Return, 1.f, " : "Argument, 0.f, ") << (k + 1) << ".f / " << (of + 1) << ".f, " << quoted(x.name) << ", " << x.bytes << "u}, ";
     }
     if (g.ports.empty()) p << "{}";
+    p << "};\nconst Field kFields[] = {";
+    size_t fields = 0;
+    for (const auto& x : g.objects) for (const auto& f : x.fields) { p << "{" << quoted(f.name) << ", " << quoted(f.storage) << ", " << f.count << "u, " << f.itemsize << "u, " << f.offset << "u}, "; ++fields; }
+    if (!fields) p << "{}";
+    p << "};\nconst Object kObjects[] = {";
+    size_t first = 0;
+    for (int32_t t = 0; t < g.tables; ++t) {
+        const ObjectText none, &x = size_t(t) < g.objects.size() ? g.objects[size_t(t)] : none;
+        if (x.identity.empty()) p << "{nullptr, nullptr, 0, 0u}, ";
+        else p << "{" << quoted(x.identity) << ", kFields + " << first << ", " << x.fields.size() << ", " << x.bytes << "u}, ";
+        first += x.fields.size();
+    }
     p << "};\n";
     const std::string body = o.str() + p.str();
     // The name follows from what is inside: FNV-1a over the text.
@@ -155,18 +170,36 @@ inline std::string source_of(const Group& g, const fs::path& repo, std::string& 
     id = std::string("nodus.fused.") + hex;
     std::ostringstream e;
     e << "const Plan kPlan{" << quoted(id) << ", " << quoted(g.label) << ", kRows, " << g.rows.size() << ", kCables, " << g.cables.size() << ", kSteps, " << g.steps.size()
-      << ", kPins, " << g.pins.size() << ", kPorts, " << g.ports.size() << ", " << g.tables << "};\n}  // namespace\n"
+      << ", kPins, " << g.pins.size() << ", kPorts, " << g.ports.size() << ", " << g.tables << ", kObjects};\n}  // namespace\n"
       << "extern \"C\" NODUS_PLUGIN_EXPORT ITool* create_tool() { return new nodus::fused::FusedRow(kPlan); }\n"
       << "extern \"C\" NODUS_PLUGIN_EXPORT void destroy_tool(ITool* t) { delete t; }\n"
       << "extern \"C\" NODUS_PLUGIN_EXPORT const char* plugin_source_path() { return __FILE__; }\n";
     return body + e.str();
 }
 
-// The rows' settings as FusedRow reads them.
-inline bool write_states(const std::vector<std::vector<uint8_t>>& all, OutputArchive& out) {
+// The rows' settings and the tables' objects as FusedRow reads them.
+inline bool write_states(const std::vector<std::vector<uint8_t>>& all, const std::vector<std::vector<uint8_t>>& objects, OutputArchive& out) {
     const uint64_t head[2] = {kStateMagic, all.size()};
     bool good = out.write(head, sizeof(head));
     for (const auto& one : all) { const uint64_t n = one.size(); good = good && out.write(&n, sizeof(n)) && (!n || out.write(one.data(), one.size())); }
+    const uint64_t tail[2] = {kObjectsMagic, objects.size()};
+    good = good && out.write(tail, sizeof(tail));
+    for (const auto& one : objects) { const uint64_t n = one.size(); good = good && out.write(&n, sizeof(n)) && (!n || out.write(one.data(), one.size())); }
     return good;
+}
+// The same read back: what each row and each table's object is set to now. False when the bytes are not that.
+inline bool read_states(const uint8_t* at, size_t size, std::vector<std::vector<uint8_t>>& all, std::vector<std::vector<uint8_t>>& objects) {
+    size_t i = 0;
+    const auto u64 = [&](uint64_t& v) { if (size - i < 8) return false; std::memcpy(&v, at + i, 8); i += 8; return true; };
+    const auto list = [&](uint64_t magic, std::vector<std::vector<uint8_t>>& out) {
+        uint64_t m = 0, n = 0;
+        if (!u64(m) || m != magic || !u64(n) || n > 4096) return false;
+        out.resize(size_t(n));
+        for (auto& one : out) { uint64_t b = 0; if (!u64(b) || b > size - i) return false; one.assign(at + i, at + i + b); i += size_t(b); }
+        return true;
+    };
+    all.clear(); objects.clear();
+    if (!at || !list(kStateMagic, all)) return false;
+    return i == size || list(kObjectsMagic, objects);
 }
 }  // namespace nodus::fused
