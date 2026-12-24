@@ -141,6 +141,7 @@ Scene read_scene(const HouseBuild& h) {
     std::size_t last_instance_count{}, last_instance_first{};
     bool camera = false;
     std::vector<int> avatar_poses;
+    std::vector<std::pair<int, Mat>> soil_poses;   // a dig bank's cells and spoil tiles, placed once the pose table exists
     const auto vec = [](std::istream& row, Vec& v) { row >> v[0] >> v[1] >> v[2]; };
     const auto more = [](std::istream& row) { return bool(row >> std::ws) && !row.eof(); };
     for (const auto& [key, rest] : h.ordered) {
@@ -224,6 +225,28 @@ Scene read_scene(const HouseBuild& h) {
             row >> count;
             if (count < 1) throw std::runtime_error("Missing Studio pose table");
             state.poses.assign(std::size_t(count), identity);
+        } else if (key == "excavation_cell") {
+            // A dig bank's cell (engine_toy house_excavation): a unit box that its pose sizes and places. Every cell
+            // starts full, in its place in the bank behind its wall.
+            int pose{};
+            Vec center{}, size{};
+            row >> pose;
+            vec(row, center);
+            vec(row, size);
+            if (!row || pose <= 0 || !(size[0] > 0 && size[1] > 0 && size[2] > 0))
+                throw std::runtime_error("Invalid excavation cell");
+            Mat soil{};
+            for (std::size_t k = 0; k < 3; ++k) {
+                soil[k * 5] = float(size[k]);
+                soil[12 + k] = float(center[k]);
+            }
+            soil[15] = 1.f;
+            soil_poses.emplace_back(pose, soil);
+        } else if (key == "excavation_spoil") {
+            // A spoil tile on the lawn above a bank: nothing has been dug, so there is no mound to show.
+            int pose{};
+            if (!(row >> pose) || pose <= 0) throw std::runtime_error("Invalid excavation spoil tile");
+            soil_poses.emplace_back(pose, studio::machines::pose_hidden());
         } else if (key == "map_avatar_pose") {
             int slot{},pose{};
             if(!(row>>slot>>pose) || slot<0 || pose<=0)throw std::runtime_error("Invalid avatar body pose");
@@ -293,6 +316,10 @@ Scene read_scene(const HouseBuild& h) {
     for (int pose:avatar_poses) {
         if(!valid_pose(pose))throw std::runtime_error("Avatar body has no pose");
         state.poses[std::size_t(pose)]=studio::machines::pose_hidden();
+    }
+    for (const auto& [pose, soil] : soil_poses) {
+        if (!valid_pose(pose)) throw std::runtime_error("Excavation soil has no pose");
+        state.poses[std::size_t(pose)] = soil;
     }
     for (const auto& surface : state.surfaces)
         if (!valid_pose(surface.pose)) throw std::runtime_error("Invalid garden support pose");
