@@ -252,9 +252,10 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    // One picture for a look: <package> <out file> --view ex ey ez dx dy dz fov shader marks width height. The linear
-    // RGBA floats, bottom row first, go to the file; shader and marks are the Phong panel's positions.
-    if (argc == 15 && std::string_view(argv[3]) == "--view") {
+    // One picture for a look: <package> <out file> --view ex ey ez dx dy dz fov shader marks width height [shadows].
+    // The linear RGBA floats, bottom row first, go to the file; shader and marks are the Phong panel's positions and
+    // shadows its SHADOWS switch (0 fast, 1 full).
+    if ((argc == 15 || argc == 16) && std::string_view(argv[3]) == "--view") {
         studio::machines::PhongRasterSettings one;
         one.shaders = package.string();
         studio::machines::PhongRasterView at;
@@ -262,6 +263,7 @@ int main(int argc, char** argv) {
         at.fov = std::atof(argv[10]);
         at.shader = std::atoi(argv[11]);
         at.marks = std::atoi(argv[12]);
+        at.full_shadows = argc == 16 && std::atoi(argv[15]) != 0;
         const int w = std::atoi(argv[13]), h = std::atoi(argv[14]);
         std::string failure;
         const auto begun = std::chrono::steady_clock::now();
@@ -270,7 +272,8 @@ int main(int argc, char** argv) {
         if (picture.empty()) { std::printf("FAIL view: %s\n",failure.c_str()); return 1; }
         std::ofstream out(argv[2],std::ios::binary);
         out.write(reinterpret_cast<const char*>(picture.data()),std::streamsize(picture.size()*sizeof(float)));
-        std::printf("ok   view %dx%d shader %d marks %d: %.0f ms with its load\n",w,h,at.shader,at.marks,ms);
+        std::printf("ok   view %dx%d shader %d marks %d shadows %d: %.0f ms with its load\n",w,h,at.shader,at.marks,
+                    int(at.full_shadows),ms);
         return 0;
     }
     if (argc > 3 && std::string_view(argv[3]) == "--panorama") {

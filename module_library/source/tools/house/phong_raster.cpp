@@ -344,7 +344,14 @@ constexpr int fixed_shadow_size = 2048, mesh_shadow_size = 128, studio_light_slo
 // The live shaders' texture units, and the lamp block's cells (x, y, z over the walking bounds).
 constexpr int live_surfaces_unit = 30, live_lamp_light_unit = 31, live_lamp_aim_unit = 32, live_lamp_table_unit = 33,
               live_sun_compare_unit = 34, live_sky_compare_unit = 35, live_paint_unit = 36, live_cells_unit = 37,
-              live_depth_unit = 38, live_picture_unit = 39, live_overlay_unit = 40, live_wall_unit = 41;
+              live_depth_unit = 38, live_picture_unit = 39, live_overlay_unit = 40, live_wall_unit = 41,
+              live_lamp_shadow_unit = 42;
+// The lamp block's shadows (the SHADOWS switch on FULL): the strongest lamps have shadow pictures, strongest first,
+// until the lamps left without carry under this share of the house's lamp power, and never more than the limit.
+// A few of the pictures are drawn a frame once the casters have stood still.
+constexpr double live_lamp_shadow_rest = .02;
+constexpr std::size_t live_lamp_shadow_limit = 64;
+constexpr int live_lamp_shadow_faces_a_frame = 3;
 constexpr int live_box_cells[3]{128,40,128};
 constexpr double point_near = .02;
 // The Camera board's orders this row makes (camera_rack.h's camera_order::shadow and ::light).
@@ -840,6 +847,16 @@ struct LiveShaders {
     std::uint64_t sky_draws{};             // the sky depth picture it was filled from
     bool filled{};
     V3 low{}, size{1.,1.,1.};              // the lamp block's low corner and size, metres
+    // The lamp block's shadows: six square depth pictures a shadowed lamp, as Marble Studio Phong's point lights have.
+    GLuint lamp_shadows{};
+    std::vector<std::size_t> lamp_order;   // the house's lamps (places in the scene's lights), strongest first
+    std::size_t lamp_first{}, lamp_count{}; // the lights the order was made from
+    std::size_t shadowed{};                // how many of the order have shadow pictures
+    std::size_t shadow_face{};             // the next picture to draw, of 6 a lamp
+    bool shadows_drawing{};                // a set of pictures is being drawn
+    std::uint64_t shadow_casters{~std::uint64_t{}};   // the casters' revision the pictures being drawn are of
+    std::uint64_t shadow_sets{};           // how many whole sets have been drawn
+    std::uint64_t filled_shadows{};        // the set the lamp block was filled from, 0 none
 
     static std::string text(const std::filesystem::path& folder, const char* name) {
         std::ifstream in(folder/name,std::ios::binary);
@@ -890,6 +907,7 @@ struct LiveShaders {
         gl.DeleteRenderbuffers(3,cel_samples.data());
         gl.DeleteTextures(3,cel_textures.data());
         gl.DeleteTextures(2,box.data());
+        if (lamp_shadows) gl.DeleteTextures(1,&lamp_shadows);
         gl.DeleteTextures(1,&lamp_table);
         gl.DeleteTextures(1,&surfaces);
         gl.DeleteBuffers(1,&lamp_buffer);
@@ -965,6 +983,7 @@ struct DrawRequest {
     bool linear{};
     int fallback_samples{4};      // the multisample count when no panel record has come
     int feed{-1};                 // 0 player, 1 studio head, -1 the direct view (the still)
+    bool full_shadows{};          // a direct view asking for the SHADOWS switch's FULL (a feed has its lane's)
     bool changed{};
     bool blur{true};
     std::uint64_t frame_order{};
@@ -1654,6 +1673,8 @@ void main() {
             panel_.shader = std::clamp(request.shader,0,int(phong_shader_count)-1);
             panel_.marks = std::clamp(request.marks,0,phong_mark_count-1);
         }
+        // A direct view may ask for the SHADOWS switch's FULL itself; otherwise it has its lane's.
+        if (request.feed < 0 && request.full_shadows) panel_.full_shadows = true;
         if (panel_.layers > 0) passes_.off(phong_layer_names[panel_.layers]);
         double ev = request.ev;
         if (plan.present) ev = plan.exposure; else if (in_.have_lanes) ev += panel_.exposure_trim;
@@ -2287,6 +2308,9 @@ private:
         const bool density_changed = std::exchange(mesh_changed_,false);
         const bool direction_changed = sync_sun();
         frame.sun = changed || hull_changed || density_changed || direction_changed;
+        // What casts changed (the sun turning is not that): the lamp block's shadow pictures are of the casters.
+        if (changed || hull_changed || density_changed) ++caster_revision_, caster_changed_ = std::chrono::steady_clock::now();
+        whole_at_once_ = feed < 0;
         frame.wall = frame.projector && (frame.sun || !wall_shadow_ready_);
         const auto& lit = in_.lighting;
         const auto limit = std::min<std::size_t>(studio_light_slots,lit && !view.panorama ? std::size_t(lit->lights_limit()) : std::size_t(studio_light_slots));
@@ -2918,19 +2942,89 @@ void main(){
     }
     // Fills the lamp block when the lamps, their mix or the sky's depth picture changed: every emissive lamp of the house
     // (after the sun and the wall projector's lamp), one draw a layer.
+    // The house's lamps strongest first, and how many of them have shadow pictures. A lamp's strength here is its own,
+    // before the Lighting board's mix, so the choice stands still while lamps are dimmed.
+    void live_order_lamps() {
+        auto& live = *live_;
+        const std::size_t first = wall_ ? 2 : 1;
+        if (live.lamp_first == first && live.lamp_count == scene_.lights.size()) return;
+        live.lamp_first = first;
+        live.lamp_count = scene_.lights.size();
+        auto power = [&](std::size_t i) {
+            const auto& light = scene_.lights[i];
+            return std::max(0.,light.intensity*light.intensity_gain)*
+                   std::max(0.,.2126*light.color[0]+.7152*light.color[1]+.0722*light.color[2]);
+        };
+        live.lamp_order.clear();
+        double all = 0.;
+        for (std::size_t i = first; i < scene_.lights.size(); ++i) live.lamp_order.push_back(i), all += power(i);
+        std::stable_sort(live.lamp_order.begin(),live.lamp_order.end(),
+                         [&](std::size_t a, std::size_t b) { return power(a) > power(b); });
+        GLint layers = 0;
+        gl_.GetIntegerv(0x88FF,&layers); // GL_MAX_ARRAY_TEXTURE_LAYERS
+        const auto most = std::min({live_lamp_shadow_limit,live.lamp_order.size(),std::size_t(std::max<GLint>(layers,0))/6});
+        double left = all;
+        live.shadowed = 0;
+        while (live.shadowed < most && left > all*live_lamp_shadow_rest) left -= power(live.lamp_order[live.shadowed++]);
+        live.shadow_casters = ~std::uint64_t{};
+        live.shadows_drawing = false;
+        live.shadow_sets = live.filled_shadows = 0;
+        live.filled = false;
+    }
+    // The lamp block's shadow pictures, when the SHADOWS switch is on FULL: six square views from each shadowed lamp, made
+    // and drawn as Marble Studio Phong makes its point lights' (append_point_shadow_views, shadow_pass). A new set is begun
+    // at first and then once the casters have stood still for 150 ms, a few pictures a frame; the lamp block keeps what it
+    // was filled from until the set is whole. A direct view draws the set at once.
+    void live_lamp_shadows() {
+        auto& live = *live_;
+        if (!panel_.full_shadows || !passes_.shadows || !live.shadowed) return;
+        const std::size_t faces = 6*live.shadowed;
+        if (!live.lamp_shadows) {
+            gl_.GenTextures(1,&live.lamp_shadows);
+            shadow_atlas(live.lamp_shadows,live_lamp_shadow_unit,mesh_shadow_size,int(faces));
+            if (gl_.GetError() != GL_NO_ERROR) throw std::runtime_error("Cannot allocate the lamp block's shadow pictures");
+        }
+        if (live.shadow_casters != caster_revision_ &&
+            (whole_at_once_ || !live.shadow_sets ||
+             std::chrono::steady_clock::now()-caster_changed_ >= std::chrono::milliseconds(150))) {
+            live.shadow_casters = caster_revision_;
+            live.shadow_face = 0;
+            live.shadows_drawing = true;
+        }
+        if (!live.shadows_drawing) return;
+        const std::size_t end = whole_at_once_ ? faces : std::min(faces,live.shadow_face+std::size_t(live_lamp_shadow_faces_a_frame));
+        std::vector<M4> views;
+        for (; live.shadow_face < end; ++live.shadow_face) {
+            if (live.shadow_face%6 == 0 || views.empty()) {
+                views.clear();
+                append_point_shadow_views(views,std::span<const StudioLight>(&scene_.lights[live.lamp_order[live.shadow_face/6]],1));
+            }
+            shadow_pass(views[live.shadow_face%6],int(live.shadow_face),{},live.lamp_shadows,mesh_shadow_size);
+        }
+        if (live.shadow_face == faces) {
+            live.shadows_drawing = false;
+            ++live.shadow_sets;
+        }
+    }
     void live_fill_lamps() {
         auto& live = *live_;
+        live_order_lamps();
+        live_lamp_shadows();
+        // The shadows the block is filled with: the newest whole set while the switch is on FULL, none on FAST.
+        const std::uint64_t shadows = panel_.full_shadows && passes_.shadows && live.shadowed ? live.shadow_sets : 0;
         std::vector<float> rows;
-        for (std::size_t i = wall_ ? 2 : 1; i < scene_.lights.size(); ++i) {
-            const auto& light = scene_.lights[i];
+        for (std::size_t rank = 0; rank < live.lamp_order.size(); ++rank) {
+            const auto& light = scene_.lights[live.lamp_order[rank]];
             const auto rgb = live_light(light);
             if (!(rgb[0] > 0. || rgb[1] > 0. || rgb[2] > 0.)) continue;
             // Marble Studio Phong divides a lamp's light by its squared distance plus its emitter's area over 4 pi.
+            // The last number is the lamp's first shadow picture, or -1 when it has none.
             rows.insert(rows.end(),{float(light.position[0]),float(light.position[1]),float(light.position[2]),
                                     float(std::max(light.intensity,0.)*.0795774715),
-                                    float(rgb[0]),float(rgb[1]),float(rgb[2]),0.f});
+                                    float(rgb[0]),float(rgb[1]),float(rgb[2]),
+                                    shadows && rank < live.shadowed ? float(6*rank) : -1.f});
         }
-        if (live.filled && rows == live.lamp_rows && live.sky_draws == sky_shadow_draws_) return;
+        if (live.filled && rows == live.lamp_rows && live.sky_draws == sky_shadow_draws_ && live.filled_shadows == shadows) return;
         for (std::size_t i = 0; i < 3; ++i) {
             live.low[i] = scene_.minimum[i]-.5;
             live.size[i] = std::max(1.,scene_.maximum[i]-scene_.minimum[i]+1.);
@@ -2955,6 +3049,13 @@ void main(){
         live.lamps.integer("uLamps",live_lamp_table_unit);
         live.lamps.integer("uSkyDepth",live_sky_compare_unit);
         live.lamps.integer("uLampCount",int(rows.size()/8));
+        live.lamps.integer("uLampShadows",live_lamp_shadow_unit);
+        live.lamps.integer("uShadowedLamps",shadows ? 1 : 0);
+        gl_.Uniform2f(live.lamps.location("uShadowPlanes"),float(point_near),float(point_shadow_far()));
+        if (shadows) {
+            gl_.ActiveTexture(GL_TEXTURE0+unsigned(live_lamp_shadow_unit));
+            gl_.BindTexture(GL_TEXTURE_2D_ARRAY,live.lamp_shadows);
+        }
         gl_.Uniform3f(live.lamps.location("uLampBoxLow"),float(live.low[0]),float(live.low[1]),float(live.low[2]));
         gl_.Uniform3f(live.lamps.location("uLampBoxSize"),float(live.size[0]),float(live.size[1]),float(live.size[2]));
         gl_.UniformMatrix4fv(live.lamps.location("uSkyView"),1,GL_FALSE,sky_matrix_.data());
@@ -2970,6 +3071,7 @@ void main(){
         gl_.Enable(GL_DEPTH_TEST);
         live.lamp_rows = std::move(rows);
         live.sky_draws = sky_shadow_draws_;
+        live.filled_shadows = shadows;
         live.filled = true;
     }
     // The cartoon's target at this size and sample count: the framebuffer to draw the scene into.
@@ -3152,6 +3254,10 @@ void main(){
         xyz(scene,"uEye",camera.eye);
         xyz(scene,"uLampBoxLow",live.low);
         xyz(scene,"uLampBoxPerMetre",V3{1./live.size[0],1./live.size[1],1./live.size[2]});
+        // A surface reads the block a little off itself: 0.2 m, or a whole cell when the block holds shadows, so the
+        // cells it reads all lie on its own side of a thin wall.
+        xyz(scene,"uLampReadOff",live.filled_shadows ? V3{1./live_box_cells[0],1./live_box_cells[1],1./live_box_cells[2]}
+                                                     : V3{.2/live.size[0],.2/live.size[1],.2/live.size[2]});
         scene.scalar("uHazeDensity",in_.sky_texture && in_.sky ? .004f : 0.f);
         scene.scalar("uShadowNormalOffset",.03f);
         const auto travel = sun_direction();
@@ -3602,6 +3708,9 @@ void main() {
     std::unique_ptr<CameraLensPass> lens_;
     std::unique_ptr<LiveShaders> live_;       // the base and cartoon shaders, when the package carries them
     std::uint64_t sky_shadow_draws_{};        // how many times the sky's depth picture has been drawn
+    std::uint64_t caster_revision_{};         // counts the changes to what casts a shadow
+    std::chrono::steady_clock::time_point caster_changed_{};
+    bool whole_at_once_{};                    // a direct view: there is no next frame to finish work in
     std::unique_ptr<Prog> sky_program_, sign_program_;
     navigation::Signs atlas_page_{};
     GLuint sign_texture_{};
@@ -5625,6 +5734,7 @@ std::vector<float> phong_raster_draw_one(const PhongRasterSettings& settings, in
             r.ev = std::log2(std::max(view.exposure,1e-6));
             r.shader = view.shader;
             r.marks = view.marks;
+            r.full_shadows = view.full_shadows;
             r.linear = view.shader == int(phong_shader_studio);
             r.changed = true;
             r.fallback_samples = 0;
