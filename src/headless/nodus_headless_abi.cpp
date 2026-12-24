@@ -1128,9 +1128,32 @@ extern "C" int32_t nodus_headless_link_traffic(const char* link_id, uint64_t* ou
     return 1;
 }
 
+// A canvas whose Free tables are running is changed only while its workers stand. A Free table's worker runs all the
+// time, reading the canvas's tables and cables; a table or a cable laid beside it meanwhile moved those under it, and
+// the process died (found 2026-12-24, when the kit packer became the first Free table of a top canvas; owner: a table
+// beside running ones "should probably not die because of that but just be ineffective"). So the calls that change a
+// canvas's structure stop its workers themselves, and those of the canvases above it, which may be running it, for the
+// length of the change. With no Free table running this costs one look; under a suspension already taken it does nothing.
+// From inside a table's own run the workers cannot be stopped (gp_canvas_suspend_workers refuses), as before.
+namespace {
+struct WorkersStand {
+    std::vector<GP_CanvasContext*> stopped;
+    explicit WorkersStand(NodusHeadlessGraph* g) {
+        std::vector<NodusHeadlessGraph*> up;
+        for (; g; g = g->parent) up.push_back(g);
+        for (auto it = up.rbegin(); it != up.rend(); ++it)
+            if ((*it)->ctx && gp_canvas_free_workers_running((*it)->ctx) && gp_canvas_suspend_workers((*it)->ctx)) stopped.push_back((*it)->ctx);
+    }
+    ~WorkersStand() { for (auto it = stopped.rbegin(); it != stopped.rend(); ++it) gp_canvas_resume_workers(*it); }
+    WorkersStand(const WorkersStand&) = delete;
+    WorkersStand& operator=(const WorkersStand&) = delete;
+};
+} // namespace
+
 extern "C" int32_t nodus_headless_cross_cable(NodusHeadlessGraph* g, const char* link_id, int32_t module, int32_t contact,
                                               int32_t outward, int32_t slots) {
     if (!g || !g->ctx || g->parent || !link_id || !link_name_ok(link_id, 60) || slots < 1 || slots > 65536) return 0;
+    const WorkersStand still(g);
     const int32_t end = module_by_label(g, std::string("link ") + link_id + (outward ? " bulk send" : " bulk receive"));
     if (end < 0 || module == end) return 0;
     // The link's own Input or Output row is its contact 0: the cable is an ordinary one, and the link its far half.
@@ -2594,21 +2617,31 @@ extern "C" int32_t nodus_headless_save_file(NodusHeadlessGraph* g, const char* p
             if (const auto* n = nodus::contracts::find(prefix))
                 trailer << "CONTRACT_PAIR " << prefix << " " << n->capacity() << " " << n->loan_ticks() << "\n";
     }
+    // Written beside the file and put in its place only when it is whole: a save that is refused or fails part way
+    // leaves the file that was there, and it still loads.
+    const std::string writing = std::string(path) + ".saving";
+    const auto give_up = [&](const char* why) {
+        std::error_code e;
+        std::filesystem::remove(writing, e);
+        std::fprintf(stderr, "nodus_headless_save_file: %s; %s is left as it was\n", why, path);
+        return 0;
+    };
     {
         ScopedModuleRoot root(g->ctx, std::string(path) + ".modules", true);
-        if (!gp_canvas_save_to_file(g->ctx, path)) return 0;
+        if (!gp_canvas_save_to_file(g->ctx, writing.c_str())) return give_up("the canvas could not be written");
     }
-    const std::string text = trailer.str();
-    if (text.empty()) return 1;
-    std::ofstream ofs(path, std::ios::binary | std::ios::app);
-    if (!ofs) {
-        std::fprintf(stderr, "nodus_headless_save_file: cannot append trailer to %s\n", path);
-        return 0;
+    if (const std::string text = trailer.str(); !text.empty()) {
+        std::ofstream ofs(writing, std::ios::binary | std::ios::app);
+        // Leading blank line guarantees the trailer starts on its own line; the
+        // canvas loader skips empty lines.
+        if (ofs) ofs << "\n" << text;
+        ofs.flush();
+        if (!ofs) return give_up("its trailer could not be written");
     }
-    // Leading blank line guarantees the trailer starts on its own line; the
-    // canvas loader skips empty lines.
-    ofs << "\n" << text;
-    return ofs ? 1 : 0;
+    std::error_code moved;
+    std::filesystem::rename(writing, path, moved);
+    if (moved) return give_up(("the new file could not take its place (" + moved.message() + ")").c_str());
+    return 1;
 }
 
 extern "C" int32_t nodus_headless_export_module_to_root(
@@ -2619,6 +2652,7 @@ extern "C" int32_t nodus_headless_export_module_to_root(
 
 extern "C" int32_t nodus_headless_add_module(NodusHeadlessGraph* g, const GP_CanvasModuleDesc* desc) {
     if (!g || !g->ctx || !desc) return -1;
+    const WorkersStand still(g);
     return gp_canvas_add_module(g->ctx, desc);
 }
 
@@ -2655,6 +2689,7 @@ extern "C" int32_t nodus_headless_set_module_rows(
     NodusHeadlessGraph* g, int32_t module_idx,
     const GP_CanvasModuleRowDesc* rows, int32_t row_count) {
     if (!g || !g->ctx) return 0;
+    const WorkersStand still(g);
     if (!gp_canvas_set_module_rows(g->ctx, module_idx, rows, row_count)) return 0;
     return refresh_row_addresses(g, module_idx);
 }
@@ -3095,6 +3130,7 @@ extern "C" void* nodus_headless_module_object_field(
 
 extern "C" int32_t nodus_headless_set_module_exec_mode(
     NodusHeadlessGraph* g, int32_t module_idx, int32_t mode) {
+    const WorkersStand still(g);
     return g && g->ctx ? gp_canvas_set_module_exec_mode(g->ctx, module_idx, mode) : 0;
 }
 
@@ -3181,6 +3217,7 @@ extern "C" int32_t nodus_headless_get_debug_flags(NodusHeadlessGraph* g, uint32_
 
 extern "C" int32_t nodus_headless_add_edge(NodusHeadlessGraph* g, const GP_CanvasEdgeDesc* desc, int32_t type_id) {
     if (!g || !g->ctx || !desc) return -1;
+    const WorkersStand still(g);
     int32_t canvas_edge_idx = gp_canvas_add_edge_with_type(g->ctx, desc, type_id);
     if (canvas_edge_idx < 0) return -1;
     return attach_edge_binding(g, *desc, canvas_edge_idx);
@@ -3245,6 +3282,7 @@ static int32_t sync_ui_edges(NodusHeadlessGraph* g) {
 
 extern "C" int32_t nodus_headless_remove_edge(NodusHeadlessGraph* g, int32_t canvas_edge_idx) {
     if (!g || canvas_edge_idx < 0 || static_cast<size_t>(canvas_edge_idx) >= g->edges.size()) return 0;
+    const WorkersStand still(g);
     const auto removed = g->edges[static_cast<size_t>(canvas_edge_idx)].table_edge_idx;
     if (removed < 0 || !gp_canvas_remove_edge(g->ctx,canvas_edge_idx)) return 0;
     for (auto* ports : {&g->input_ports,&g->output_ports}) {
@@ -3312,6 +3350,7 @@ extern "C" int32_t nodus_headless_configure_edge_fifo(
     const NodusHeadlessFifoConfig* config) {
     if (!g || !g->table || !config || canvas_edge_idx < 0 ||
         static_cast<size_t>(canvas_edge_idx) >= g->edges.size()) return 0;
+    const WorkersStand still(g);
     auto& edge = g->edges[static_cast<size_t>(canvas_edge_idx)];
     if (!configure_table_edge(g, edge.table_edge_idx, *config)) return 0;
     // Tensor-spec configuration rebuilds FIFO storage, so subscribe only
@@ -3650,6 +3689,7 @@ extern "C" int32_t nodus_headless_pull_token(NodusHeadlessGraph* g, const char* 
 extern "C" int32_t nodus_headless_declare_canvas_port(NodusHeadlessGraph* g, const char* name, int32_t direction,
                                                       int32_t up) {
     if (!g || !g->ctx) return -1;
+    const WorkersStand still(g);
     return gp_canvas_declare_port(g->ctx, name, direction, up);
 }
 
@@ -3697,6 +3737,7 @@ extern "C" int32_t nodus_headless_connect_across(NodusHeadlessGraph* from, int32
                                                  NodusHeadlessGraph* to, int32_t to_module, int32_t to_contact,
                                                  const char* name, const NodusHeadlessFifoConfig* fifo, char* error,
                                                  int32_t error_capacity) {
+    const WorkersStand still_from(from), still_to(to);
     const auto fail = [&](const std::string& why) {
         if (error && error_capacity > 0) std::snprintf(error, static_cast<size_t>(error_capacity), "%s", why.c_str());
         return int32_t{-1};
@@ -6369,6 +6410,7 @@ extern "C" int32_t nodus_headless_join_wire(NodusHeadlessGraph* from, int32_t fr
                                             const NodusHeadlessFifoConfig* config) {
     auto* top = tree_top(from);
     if (!top || top != tree_top(to)) return -1;
+    const WorkersStand still_from(from), still_to(to);
     const auto before = top->tree_wire_ends.size();
     if (!nodus_headless_join(from, from_module, from_contact, to, to_module, to_contact, config) ||
         top->tree_wire_ends.size() != before + 1) return -1;

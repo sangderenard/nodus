@@ -242,6 +242,8 @@ int32_t lay_carried(NodusHeadlessGraph* g, const std::string& hub, const std::st
         if (!link_name_ok(mine, 60)) { why = "a root's link has no usable name"; return -1; }
         if (std::find(g->registered_links.begin(), g->registered_links.end(), mine) == g->registered_links.end() && !nodus_headless_hub_cable(g, hub.c_str(), mine.c_str(), p.link.c_str())) { why = "no cable " + p.link + " over " + hub; return -1; }
     }
+    std::set<std::string> absent;      // rows this side could not build (kit_records.h, capacity)
+    for (const auto& a : plan.absent) absent.insert(a.second);
     std::vector<std::string> ids;
     for (const auto& r : plan.rows) {
         ids.push_back(r.id.empty() ? std::string() : tool_registry_global().resolve(r.id));
@@ -291,6 +293,27 @@ int32_t lay_carried(NodusHeadlessGraph* g, const std::string& hub, const std::st
         if (wire < 0 || !nodus_headless_set_wire_contract(g, wire, &c)) { why = "a wire inside it could not be laid: " + x.from + " > " + x.to; return -1; }
     }
     nodus_headless_set_module_exec_mode(g, table, plan.mode); nodus_headless_set_module_free_clock(g, table, plan.clock); nodus_headless_set_module_exec_skip_count(g, table, plan.skip);
+    // Dead portions: a table that holds a row this side could not build would run with a hole in it, so it stands stopped.
+    size_t dead = 0, in_all = 0;
+    if (!absent.empty()) {
+        const PolicyTopology tree(top_of(g), held);
+        for (auto* c : tree.canvases) {
+            if (!held_under(c, g, table)) continue;
+            for (int32_t m = 0, n = nodus_headless_get_module_count(c); m < n; ++m) {
+                ++in_all;
+                bool lacks = false;
+                for (int32_t r = 0, rows_here = nodus_headless_get_module_row_count(c, m); r < rows_here && !lacks; ++r) {
+                    GP_CanvasModuleRowInfo info{};
+                    char id[512] = {};
+                    lacks = nodus_headless_get_module_row(c, m, r, &info, id, sizeof(id)) && id[0] && absent.count(row_base(id)) != 0;
+                }
+                if (lacks) { nodus_headless_set_module_paused(c, m, 1); ++dead; }
+            }
+        }
+        std::string names;
+        for (const auto& a : absent) if (names.size() < 200) names += (names.empty() ? "" : ", ") + a;
+        why = std::to_string(dead) + " of " + std::to_string(in_all) + " tables stand stopped here: they hold rows that could not be built here (" + names + ")";
+    }
     std::fprintf(stderr, "[kit] %s laid here whole: %zu rows, %zu row libraries, %zu roots over %s\n", label.c_str(), plan.rows.size(), plan.needs.size(), plan.ports.size(), hub.c_str());
     return table;
 }
@@ -389,7 +412,8 @@ bool lay_packer(NodusHeadlessGraph* top, int32_t planter, const std::string& lin
     int32_t packer = module_by_label(top, label);
     NodusHeadlessFifoConfig fifo{};
     fifo.token_bytes = 8; fifo.slots = 4; fifo.type_id = nodus_headless_abstract_tensor_type_id(); fifo.layout = 2; fifo.dtype = 16;
-    if (packer < 0) {
+    const bool fresh = packer < 0;
+    if (fresh) {
         nodus::link::register_shared_rows(tool_registry_global());
         GP_CanvasModuleDesc d{};
         d.x = 300; d.y = 220 + 180 * (nodus_headless_get_module_count(top) / 6); d.w = 220; d.h = 80;
@@ -398,13 +422,14 @@ bool lay_packer(NodusHeadlessGraph* top, int32_t planter, const std::string& lin
         const GP_CanvasModuleRowDesc row{1, 0, 0, 1, "nodus.kit.pack"};
         if (packer < 0 || !nodus_headless_set_module_rows(top, packer, &row, 1)) return false;
         nodus_headless_set_port_empty(top, packer, kRowPorts, nodus::kPortEmptySkip);
-        nodus_headless_set_module_exec_mode(top, packer, 3);
     }
     for (const GP_CanvasEdgeDesc cable : {GP_CanvasEdgeDesc{planter, kRowPorts + 2, packer, kRowPorts}, GP_CanvasEdgeDesc{packer, kRowPorts + 1, planter, kRowPorts + 3}}) {
         if (has_cable(top, cable)) continue;
         const int32_t edge = nodus_headless_add_edge(top, &cable, 0);
         if (edge < 0 || !nodus_headless_configure_edge_fifo(top, edge, &fifo)) return false;
     }
+    // Free last: a Free table's worker runs from the moment it is one, and its cables must be laid by then.
+    if (fresh) nodus_headless_set_module_exec_mode(top, packer, 3);
     return true;
 }
 int32_t lay_planter(NodusHeadlessGraph* top, const std::string& link, bool local, std::string& why) {

@@ -15,8 +15,11 @@ static std::string gp_canvas_module_root(GP_CanvasContextImpl* cc, bool warn_on_
 
 // Each plugin row's own saved state (ITool::serialize), the bytes a ROW_STATE record carries. Taken once per save: the
 // signature hashes them and the save writes them, so a change inside a row (a canvas row's nested canvas) is a change.
+// A row that gives no state is saved with none: most have none to give. A row that holds a canvas is another matter: the
+// canvas is nowhere but in its state, so a file written without it has lost every table inside and every wire to them,
+// and will not load (the house's save of 2026-12-24). `lost` names the first such row, and the save is refused whole.
 struct CanvasRowStateBytes { size_t module = 0; size_t row = 0; std::vector<uint8_t> bytes; };
-static std::vector<CanvasRowStateBytes> canvas_row_states(GP_CanvasContextImpl* c) {
+static std::vector<CanvasRowStateBytes> canvas_row_states(GP_CanvasContextImpl* c, std::string* lost = nullptr) {
     std::vector<CanvasRowStateBytes> out;
     for (size_t mi = 0; mi < c->module_plugin_instances.size(); ++mi) {
         const auto& insts = c->module_plugin_instances[mi];
@@ -27,6 +30,10 @@ static std::vector<CanvasRowStateBytes> canvas_row_states(GP_CanvasContextImpl* 
             std::string why;
             try { if (!nodus::guarded([&] { saved = insts[ri]->serialize(state); }, why)) saved = false; } catch (...) { saved = false; }
             if (saved) out.push_back(CanvasRowStateBytes{mi, ri, std::move(state.bytes)});
+            else if (lost && lost->empty() && insts[ri]->nested_canvas()) {
+                std::string label = mi < c->modules.size() ? std::string(c->modules[mi].label, strnlen(c->modules[mi].label, sizeof(c->modules[mi].label))) : std::string();
+                *lost = "table " + std::to_string(mi) + " (" + label + ") row " + std::to_string(ri);
+            }
         }
     }
     return out;
@@ -76,7 +83,12 @@ extern "C" int gp_canvas_save_to_file(GP_CanvasContext* ctx_, const char* path) 
     auto *c = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
     // quick-change signature to avoid serializing -> disk when nothing changed; it includes every row's saved state,
     // taken once here and written below as ROW_STATE records
-    const std::vector<CanvasRowStateBytes> row_states = canvas_row_states(c);
+    std::string lost;
+    const std::vector<CanvasRowStateBytes> row_states = canvas_row_states(c, &lost);
+    if (!lost.empty()) {
+        fprintf(stderr, "gp_canvas_save_to_file: %s holds a canvas and could not save it; nothing is written to %s\n", lost.c_str(), path);
+        return 0;
+    }
     std::string sig = gp_canvas_compute_signature(c, &row_states);
     // compare against active buffer slot
     int cur_idx = c->last_save_idx.load(std::memory_order_acquire);

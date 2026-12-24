@@ -106,6 +106,9 @@ public:
                 TensorBytes named; named.dtype = NODUS_DTYPE_U64; named.shape = {1}; named.bytes.assign(key, key + 8);
                 return named;
             };
+            // One the other side has said it cannot build is not asked of it again; the kit goes on without it.
+            while (!k.lifted && k.stage < kKitBuilt && w.part < parts && k.plan.is_absent(k.part_key(w.part))) ++w.part;
+            if (w.part >= parts) { if (k.wants.empty() && !k.lifted && k.stage < kKitBuilt) { w.part = 0; k.stage = kKitBuilt; } continue; }
             const TensorBytes named = name(k.key), part = name(k.part_key(w.part));
             if (k.lifted) {
                 if (k.stage == kKitLifted || k.stage == kKitPlanned) continue;
@@ -113,8 +116,9 @@ public:
             } else if (k.stage == kKitRefused) continue;
             else if (k.stage >= kKitBuilt && !k.wants.empty()) { k.stage = kKitAsked; continue; }      // it has grown since
             else if (k.stage >= kKitBuilt) {
-                // Laid already, it is only asked whether it still stands: the whole plan goes once, to be laid from.
-                const bool standing = k.stage == kKitLaid;
+                // It is asked first only whether it stands there (it may, from before this planter was loaded), and again
+                // now and then once it is laid: the whole plan goes only when it does not, to be laid from.
+                const bool standing = k.stage == kKitLaid || !w.checked;
                 kind = kLay; item.definition = kLayKit; item.inputs = {named, bytes_tensor(standing ? k.plan.head().encode() : k.plan.encode())};
                 if (standing) item.inputs.push_back(name(1));
                 whole = !standing;
@@ -124,7 +128,7 @@ public:
             item.id = next_ += 2;
             const uint64_t h = link::handle_of(bytes_tensor(link::encode_work(item)));
             if (!h || !ports->publish(ports->host, 0, &h, sizeof(h))) { if (h) nodus_tensor_destroy(h); continue; }
-            w.id = item.id; w.kind = kind;
+            w.id = item.id; w.kind = kind; w.standing = kind == kLay && !whole;
             w.until = now + (kind == kSendSource || whole ? std::chrono::minutes(20) : std::chrono::seconds(30));
             w.next = now + std::chrono::seconds(k.stage == kKitLaid ? 15 : 2);
             if (k.stage == kKitPlanned) k.stage = kKitAsked;
@@ -132,7 +136,7 @@ public:
     }
 
 private:
-    struct Wait { uint64_t id = 0; Kind kind = kAskBuilt; Clock::time_point until{}, next{}, pack_until{}; size_t part = 0; bool packing = false; };
+    struct Wait { uint64_t id = 0; Kind kind = kAskBuilt; Clock::time_point until{}, next{}, pack_until{}; size_t part = 0; bool packing = false, standing = false, checked = false; };
     // A part from the packer: the next source of the kit it names, or why there is none.
     void packed(const TensorBytes& t) {
         PackPart part;
@@ -149,6 +153,8 @@ private:
             }
             k.plan.needs.push_back(parcel.key());
             if (k.parcel.empty()) k.parcel = std::move(part.parcel); else k.more.push_back(std::move(part.parcel));
+            k.made.resize(k.plan.needs.size() - 1);
+            k.made.push_back(k.wants.front().row);
             k.wants.erase(k.wants.begin());
             return;
         }
@@ -169,14 +175,24 @@ private:
             else if (k.lifted) {}
             else if (w.kind == kAskBuilt || w.kind == kSendSource) {
                 // Built there: the next source is asked after, and with the last one the kit is built.
-                if (out.status == kRowDone) {
-                    w.next = {}; k.built = uint32_t(++w.part);
+                const auto next_part = [&] {
+                    ++w.part; w.next = {};
+                    k.built = 0;
+                    for (size_t i = 0; i < w.part && i < k.packed(); ++i) if (!k.plan.is_absent(k.part_key(i))) ++k.built;
                     if (w.part >= k.packed() && k.wants.empty()) { w.part = 0; k.stage = kKitBuilt; } else k.stage = kKitAsked;
+                };
+                if (out.status == kRowDone) next_part();
+                else if (w.kind == kSendSource && out.status == kRowNotBuilt && k.carried && w.part < k.made.size() && !k.made[w.part].empty()) {
+                    // Capacity: the other side cannot build this row. The kit is laid without it, and its tables there stand stopped.
+                    k.plan.absent.push_back({k.part_key(w.part), k.made[w.part]});
+                    std::fprintf(stderr, "[kit planter] kit %s goes without row %s: %s\n", kit_name(k.key).c_str(), k.made[w.part].c_str(), says.substr(0, 400).c_str());
+                    next_part();
                 }
                 else if (w.kind == kAskBuilt && out.status == kRowMissing) { k.stage = kKitSent; w.next = {}; }
                 else refuse(w.kind == kAskBuilt ? "the worker takes no rows" : "it was not built there");
-            } else if (out.status == kRowDone) { k.stage = kKitLaid; k.said = says; }
-            else if (out.status == kRowMissing) { k.stage = kKitAsked; w.part = 0; w.next = {}; }
+            } else if (out.status == kRowDone) { k.stage = kKitLaid; k.said = says; w.checked = false; }
+            else if (out.status == kRowMissing && w.standing && k.stage != kKitLaid) { w.checked = true; w.next = {}; }      // it does not stand there: the whole plan goes next
+            else if (out.status == kRowMissing) { k.stage = kKitAsked; w.part = 0; w.next = {}; k.plan.absent.clear(); w.checked = false; }      // a worker that came back empty is asked for every row again
             else refuse("its table was not laid there");
             return;
         }

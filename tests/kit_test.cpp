@@ -589,6 +589,36 @@ int main(int argc, char** argv) {
             empty_out(by, 4000);
             CHECK(by.came == by.sent && !by.wrong);
             std::printf("the kit with a wire of bytes taken back: %d sent, %d came, %d wrong\n", by.sent, by.came, by.wrong);
+            // 8b: capacity. A canvas with two tables, one of whose rows the other instance cannot build (chain_local.cpp).
+            // The kit is not refused: it is laid without that row, its table there stands stopped, and the other runs.
+            {
+                const std::string local = build(repo + "/tests/fixtures/chain_local.cpp");
+                std::snprintf(cd.label, sizeof(cd.label), "carried lacking");
+                const int32_t lacker = nodus_headless_add_module(home, &cd);
+                CHECK(lacker >= 0 && nodus_headless_set_module_rows(home, lacker, held_row, 1) && nodus_headless_set_module_stack_contract(home, lacker, 1) &&
+                      nodus_headless_set_row_state(home, lacker, 0, frame.data(), frame.size()));
+                NodusHeadlessGraph* lacking = nodus_headless_row_canvas(home, lacker, 0);
+                CHECK(lacking && lacking != bytes_in);
+                CHECK(put_table(lacking, "narrow kept", narrow) >= 0 && put_table(lacking, "local only", local) >= 0);
+                CHECK(nodus_headless_row_canvas(home, lacker, 0) == lacking);
+                uint64_t lack_key = 0;
+                const int32_t lack_at = nodus_headless_kit_count(home, "rows");
+                const int32_t lack_planter = nodus_headless_plant_canvas_kit(home, lacker, repo.c_str(), "rows", &lack_key, why, sizeof(why));
+                CHECK(lack_planter >= 0 && lack_key);
+                if (lack_planter < 0) std::printf("the canvas with a row that cannot be built there was not planted: %s\n", why);
+                for (int k = 0; lack_planter >= 0 && k < 240000; ++k) {
+                    beat(by, false);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    CHECK(nodus_headless_kit_state(home, "rows", lack_at, &listed, ws, said, sizeof(said)) && listed == lack_key);
+                    if (ws[0] == nodus::work::kKitRefused || ws[0] == nodus::work::kKitLaid) break;
+                }
+                CHECK(ws[0] == nodus::work::kKitLaid && std::strstr(said, "stand stopped") && std::strstr(said, "chain_local"));
+                NodusHeadlessGraph *there_a = nullptr, *there_b = nullptr;
+                const std::string under = "kit " + nodus::work::kit_name(lack_key) + "|";
+                const int32_t kept = nodus_headless_find_place(away, (under + "narrow kept").c_str(), &there_a), dead = nodus_headless_find_place(away, (under + "local only").c_str(), &there_b);
+                CHECK(kept >= 0 && dead >= 0 && there_a && there_b && paused_in(there_a, kept) == 0 && paused_in(there_b, dead) == 1);
+                std::printf("capacity: stage %d; there, \"narrow kept\" paused %d and \"local only\" paused %d; %s\n", ws[0], kept >= 0 ? paused_in(there_a, kept) : -1, dead >= 0 ? paused_in(there_b, dead) : -1, said);
+            }
             // 9: handed over again, and the other instance is gone (its links with it). The kit comes home by itself and
             // goes on here. Not when a page is written: that page shows the other instance.
             if (argc != 4) {

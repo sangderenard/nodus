@@ -20,6 +20,11 @@
 // uses (`needs`), which the worker builds one after another before it lays the table. A wire that came straight to a
 // table inside the canvas from the tree's top (nodus_headless_join, _connect_across) is a root already: at home its own
 // FIFO is the root's from the hand-over on, and there the root is joined to the same table and contact.
+// Capacity (owner, 2026-12-24: "capacity based contracts that become compensated parts or dead portions of the graph"):
+// the other side answers for each row library whether it can build it. One it cannot is not the kit's end: the plan
+// names it (`absent`, with the row it would have made), the kit is laid without it, and every table there that holds
+// such a row is laid stopped, a dead portion that the laying's answer counts. What runs it instead is this side's to
+// arrange: the tables here are untouched until the kit is handed over.
 // A kit whose place is this instance (`local`) is never sent: its table is laid in the group's own canvas when it is
 // planted, so the planter has nothing to ask and holds it as laid (or lifted). Its plan's ports only say which port is which.
 #include "row_program.h"
@@ -47,16 +52,19 @@ struct KitPlan {
     std::vector<KitRow> rows;
     std::vector<uint64_t> needs;
     std::vector<KitWire> wires;
+    // Row libraries the other side said it cannot build, each with the row it makes: laid without, their tables stopped.
+    std::vector<std::pair<uint64_t, std::string>> absent;
+    bool is_absent(uint64_t need) const { for (const auto& a : absent) if (a.first == need) return true; return false; }
     bool carried() const { return !rows.empty(); }
     // The plan without what only a first laying needs (a canvas's whole state may be a hundred megabytes): enough to
     // find the kit's table there and open its roots again. Asked with "only if it stands", it is never laid from.
     KitPlan head() const {
-        KitPlan h; h.key = key; h.ports = ports; h.mode = mode; h.clock = clock; h.skip = skip; h.needs = needs;
+        KitPlan h; h.key = key; h.ports = ports; h.mode = mode; h.clock = clock; h.skip = skip; h.needs = needs; h.absent = absent;
         for (const auto& r : rows) { KitRow x = r; x.state.clear(); h.rows.push_back(std::move(x)); }
         return h;
     }
     std::vector<uint8_t> encode() const {
-        Writer w; w.u(carried() ? 0x3254494B : 0x3154494B, 4); w.u(key); w.blob(state); w.u(ports.size());
+        Writer w; w.u(!carried() ? 0x3154494B : absent.empty() ? 0x3254494B : 0x3354494B, 4); w.u(key); w.blob(state); w.u(ports.size());
         for (const auto& p : ports) {
             w.u(p.output, 1); w.str(p.link); w.u(p.slots, 4);
             if (carried()) { w.u(uint32_t(p.contact), 4); w.str(p.inner); w.u(p.bytes, 4); }
@@ -69,12 +77,13 @@ struct KitPlan {
         for (const auto n : needs) w.u(n);
         w.u(wires.size());
         for (const auto& x : wires) { w.str(x.from); w.u(uint32_t(x.from_contact), 4); w.str(x.to); w.u(uint32_t(x.to_contact), 4); w.u(x.joined, 1); w.str(x.contract); }
+        if (!absent.empty()) { w.u(absent.size()); for (const auto& a : absent) { w.u(a.first); w.str(a.second); } }
         return w.b;
     }
     bool decode(const std::vector<uint8_t>& b) {
         Reader r(b); KitPlan k;
         const uint64_t magic = r.u(4);
-        const bool whole = magic == 0x3254494B;
+        const bool lacking = magic == 0x3354494B, whole = magic == 0x3254494B || lacking;
         if (magic != 0x3154494B && !whole) return false;
         k.key = r.u(); k.state = r.blob();
         for (uint64_t i = 0, n = r.u(); i < n && r.ok && n <= 256; ++i) {
@@ -93,6 +102,7 @@ struct KitPlan {
                 KitWire x; x.from = r.str(); x.from_contact = int32_t(r.u(4)); x.to = r.str(); x.to_contact = int32_t(r.u(4)); x.joined = r.u(1) != 0; x.contract = r.str();
                 k.wires.push_back(std::move(x));
             }
+            if (lacking) for (uint64_t i = 0, n = r.u(); i < n && r.ok && n <= 4096; ++i) { const uint64_t need = r.u(); k.absent.push_back({need, r.str()}); }
             if (k.rows.empty()) return false;
         }
         if (!r.ok || r.at != b.size() || !k.key) return false;
@@ -148,6 +158,7 @@ struct Kit {
     // and `more`, and its key joins the plan's `needs`, in the same order.
     std::string repo;
     std::vector<KitWant> wants;
+    std::vector<std::string> made;       // the row each packed source makes, in their order (none for a kit from before)
     // not saved: where it stands. `built`: how many of its sources the other side has built.
     uint32_t stage = kKitPlanned, built = 0;
     std::string said;
@@ -167,7 +178,7 @@ struct KitPlantSettings {
             w.u(k.ends.size());
             for (const auto& e : k.ends) { w.u(uint32_t(e.module), 4); w.u(uint32_t(e.contact), 4); w.u(e.output, 1); }
             const bool wired = std::any_of(k.ends.begin(), k.ends.end(), [](const KitEnd& e) { return !e.inner.empty(); });
-            w.blob(k.parcel); w.blob(k.plan.encode()); w.u(uint32_t(k.handed) | uint32_t(k.local) << 1 | uint32_t(k.carried) << 2 | uint32_t(wired) << 3 | uint32_t(k.stays) << 4 | uint32_t(!k.wants.empty()) << 5, 1); w.u(k.lifted, 1);
+            w.blob(k.parcel); w.blob(k.plan.encode()); w.u(uint32_t(k.handed) | uint32_t(k.local) << 1 | uint32_t(k.carried) << 2 | uint32_t(wired) << 3 | uint32_t(k.stays) << 4 | uint32_t(!k.wants.empty()) << 5 | uint32_t(!k.made.empty()) << 6, 1); w.u(k.lifted, 1);
             if (k.carried) {
                 w.u(k.more.size());
                 for (const auto& p : k.more) w.blob(p);
@@ -177,6 +188,7 @@ struct KitPlantSettings {
                 w.str(k.repo); w.u(k.wants.size());
                 for (const auto& x : k.wants) { w.str(x.version); w.str(x.row); }
             }
+            if (!k.made.empty()) { w.u(k.made.size()); for (const auto& x : k.made) w.str(x); }
             if (stages) { w.u(k.stage, 4); w.str(k.said); w.u(k.built, 4); }
         }
         return w.b;
@@ -192,8 +204,8 @@ struct KitPlantSettings {
             for (uint64_t e = 0, c = r.u(); e < c && r.ok && c <= 256; ++e) { KitEnd x; x.module = int32_t(r.u(4)); x.contact = int32_t(r.u(4)); x.output = r.u(1) != 0; k.ends.push_back(x); }
             k.parcel = r.blob();
             if (!k.plan.decode(r.blob())) return false;
-            bool wired = false, packing = false;
-            { const uint64_t f = r.u(1); k.handed = (f & 1) != 0; k.local = (f & 2) != 0; k.carried = (f & 4) != 0; wired = (f & 8) != 0; k.stays = (f & 16) != 0; packing = (f & 32) != 0; }
+            bool wired = false, packing = false, named = false;
+            { const uint64_t f = r.u(1); k.handed = (f & 1) != 0; k.local = (f & 2) != 0; k.carried = (f & 4) != 0; wired = (f & 8) != 0; k.stays = (f & 16) != 0; packing = (f & 32) != 0; named = (f & 64) != 0; }
             if (k.parcel.empty() && !packing) return false;
             k.lifted = r.u(1) != 0;
             if (k.carried) for (uint64_t p = 0, c = r.u(); p < c && r.ok && c <= 4096; ++p) k.more.push_back(r.blob());
@@ -203,6 +215,7 @@ struct KitPlantSettings {
                 for (uint64_t x = 0, c = r.u(); x < c && r.ok && c <= 4096; ++x) { KitWant want; want.version = r.str(); want.row = r.str(); k.wants.push_back(std::move(want)); }
                 if (!k.carried || k.wants.empty()) return false;
             }
+            if (named) for (uint64_t x = 0, c = r.u(); x < c && r.ok && c <= 4096; ++x) k.made.push_back(r.str());
             if (stages) { k.stage = uint32_t(r.u(4)); k.said = r.str(); if (stages >= 2) k.built = uint32_t(r.u(4)); }
             if (k.carried && k.plan.needs.size() != (k.parcel.empty() ? 0 : 1 + k.more.size())) return false;
             if (k.key != k.plan.key || k.ends.size() != k.plan.ports.size()) return false;

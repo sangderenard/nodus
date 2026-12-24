@@ -182,6 +182,7 @@ private:
             std::string at;
             if (plan.decode(item.inputs[1].bytes) && plan.carried()) {
                 for (const auto need : plan.needs) {
+                    if (plan.is_absent(need)) continue;      // one this side could not build: the kit is laid without it
                     const auto one = library(need);
                     if (one.empty()) return kRowMissing;
                     at += one + "\n";
