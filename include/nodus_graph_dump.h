@@ -511,7 +511,8 @@ function live(){ const legend=document.getElementById('legend'), hold=document.c
   async function look(){ const mine=++turn; try{ if(!document.hidden){ const r=await fetch(LIVE+'?every='+every.value+'&have='+version,{cache:'no-store'});
         if(mine!==turn) return;
         if(r.status===202){ const told=await r.json(); away(told.down===null||told.down===undefined?false:String(told.down),'The house has been down'); } else away(r.headers.get('X-Graph-Down')||(r.status>=500),'The house has been down');
-        if(r.status===200){ version=r.headers.get('X-Graph-Version'); kept.mayEdit=r.headers.get('X-Graph-Edit')==='1'; const p=await r.json();
+        if(r.status===200){ const shell=r.headers.get('X-Graph-Shell'); if(shell&&typeof SHELL!=='undefined'&&shell!==SHELL){ location.reload(); return; }
+          version=r.headers.get('X-Graph-Version'); kept.mayEdit=r.headers.get('X-Graph-Edit')==='1'; const p=await r.json();
           const next=step(p); if(next.ticks){ prepare(next); next.label='Live'; const first=!PAGES.length; PAGES[0]=next; if(first){ list(0,0); hold.disabled=false; } if(shown().includes(next)) show(); } }
         else if(r.status!==204&&!PAGES.length) legend.textContent=r.status===202?'The house is starting to listen to its edges...':'The house is not giving readings just now.'; } }
     catch(e){ away(true,'The server has not answered'); }

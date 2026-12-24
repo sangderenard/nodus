@@ -13,6 +13,7 @@ anywhere when the gateway was started with --graph-edit; a change is on trial un
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 from pathlib import Path
 import secrets
@@ -308,6 +309,7 @@ class GraphInspector:
         self.failure = self.down_since = None   # why the house did not answer, and since when
         self.renewing = False
         self.seen = self.body = self.shell = self.own = None   # `own`: the body without linked instances' graphs
+        self.shell_name = ""
         self.wanted, self.every = {}, None   # each spacing asked for and when last; the one the house was told
 
     def _renew(self, every):
@@ -345,7 +347,10 @@ class GraphInspector:
             return
         data = self.report.read_bytes()
         begin, end = data.index(BEGIN), data.rindex(END)
-        self.shell = data[:begin] + b"const LIVE='api/graph';\n" + BEGIN + data[end:]
+        # The page's own script, named by what it is: an open page that finds another name here was loaded from an older
+        # house, and loads itself again (the answers' X-Graph-Shell).
+        self.shell_name = hashlib.sha256(data[:begin] + data[end:]).hexdigest()[:16]
+        self.shell = data[:begin] + b"const LIVE='api/graph', SHELL='" + self.shell_name.encode() + b"';\n" + BEGIN + data[end:]
         self.body, self.own, self.seen = None, None, stamp
         # The report's newest run is its last; its window for viewers has an id ending in the window's name.
         suffix = ("/" + WINDOW + '",').encode()
@@ -436,7 +441,8 @@ def serve(handler, inspector):
             if body is None:
                 return handler.json(202, {"state": version, "down": down})
             kind, headers = "application/json", {"Content-Encoding": "gzip", "X-Graph-Version": version,
-                                                 "X-Graph-Edit": "1" if may_edit(handler, inspector) else "0", **away}
+                                                 "X-Graph-Edit": "1" if may_edit(handler, inspector) else "0",
+                                                 "X-Graph-Shell": inspector.shell_name, **away}
     except (OSError, ValueError):
         return handler.json(503, {"error": "No graph report is being written"})
     handler.send_response(200)
