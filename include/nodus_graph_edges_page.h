@@ -157,6 +157,12 @@ function edgeScene(gl){ const build=(type,text)=>{ const s=gl.createShader(type)
       gl.uniform4f(uni.view,cam.x,cam.y,cam.r,cam.k); gl.uniform2f(uni.size,w,h); gl.uniform3fv(uni.tween,tween); gl.drawElements(gl.TRIANGLES,count,gl.UNSIGNED_INT,0); } }; }
 )JS"
 R"JS(let edgeFrame=0;
+// Full screen: the browser's own where it has one, and the picture alone filling the window either way (a phone's
+// browser may have none).
+{ const b=document.getElementById('full'), set=on=>{ document.body.classList.toggle('full',on); b.textContent=on?'Exit full screen':'Full screen'; show(); };
+  if(b){ b.onclick=()=>{ const on=!document.body.classList.contains('full'), d=document.documentElement;
+      if(on&&d.requestFullscreen) d.requestFullscreen().catch(()=>{}); if(!on&&document.fullscreenElement) document.exitFullscreen(); set(on); };
+    document.addEventListener('fullscreenchange',()=>{ if(!document.fullscreenElement&&document.body.classList.contains('full')) set(false); }); } }
 // What stays while the readings change under it: the elements, the curves, and what the viewer chose.
 const kept={view:{k:1,x:0,y:0,yaw:0,pitch:.62},ui:null,shape:null,focus:null,held:false,drag:null,over:false,mayEdit:false,canEdit:false,trial:null,inside:false,side:'both',flow:new Map(),dots:new Map(),buds:new Map(),changed:performance.now()};
 function stopEdges(){ cancelAnimationFrame(edgeFrame); edgeFrame=0; }
@@ -251,10 +257,18 @@ R"JS(  function overlay(){ stale=false; [o2,n2].forEach(g=>{ g.setTransform(dpr,
       q=Math.max(0,Math.min(1,((mx-ax)*vx+(my-ay)*vy)/(vx*vx+vy*vy||1))),d=Math.hypot(ax+vx*q-mx,ay+vy*q-my); if(d<best){ best=d; hit={path:e}; } } }); return hit; }
   const spot=v=>{ const b=stage.getBoundingClientRect(); return [v.clientX-b.left,v.clientY-b.top]; };
   stage.oncontextmenu=v=>v.preventDefault();
-  stage.onpointerdown=v=>{ kept.drag={x:v.clientX,y:v.clientY,from:{...view},slide:v.button===2||v.shiftKey,moved:false}; stage.setPointerCapture(v.pointerId); };
-  stage.onpointerup=v=>{ if(kept.drag&&!kept.drag.moved){ const hit=pick(...spot(v)); look(hit,true); editor(); } kept.drag=null; };
-  stage.onpointercancel=()=>{ kept.drag=null; };
-  stage.onpointermove=v=>{ kept.over=true; const g=kept.drag; if(g){ const dx=v.clientX-g.x,dy=v.clientY-g.y; if(Math.hypot(dx,dy)>4) g.moved=true; if(!g.moved) return;
+  // Two fingers: their spread zooms about the point between them, and moving them together slides the picture.
+  const down=kept.down||(kept.down=new Map()), two=()=>{ const [a,b]=[...down.values()]; return {d:Math.hypot(a.x-b.x,a.y-b.y)||1,x:(a.x+b.x)/2,y:(a.y+b.y)/2}; };
+  stage.onpointerdown=v=>{ down.set(v.pointerId,{x:v.clientX,y:v.clientY}); stage.setPointerCapture(v.pointerId);
+    if(down.size===2){ kept.pinch={...two(),from:{...view}}; kept.drag=null; return; }
+    kept.drag={x:v.clientX,y:v.clientY,from:{...view},slide:v.button===2||v.shiftKey,moved:false}; };
+  stage.onpointerup=v=>{ down.delete(v.pointerId); if(kept.pinch){ if(down.size<2) kept.pinch=null; kept.drag=null; return; }
+    if(kept.drag&&!kept.drag.moved){ const hit=pick(...spot(v)); look(hit,true); editor(); } kept.drag=null; };
+  stage.onpointercancel=v=>{ down.delete(v.pointerId); kept.drag=null; kept.pinch=null; };
+  stage.onpointermove=v=>{ kept.over=true; if(down.has(v.pointerId)) down.set(v.pointerId,{x:v.clientX,y:v.clientY});
+    const z=kept.pinch; if(z&&down.size>=2){ const n=two(), b=stage.getBoundingClientRect(), k=Math.max(.6,Math.min(30,z.from.k*n.d/z.d)), X=z.x-b.left-w/2, Y=z.y-b.top-H/2;
+      view.k=k; view.x=X-(X-z.from.x)*k/z.from.k+n.x-z.x; view.y=Y-(Y-z.from.y)*k/z.from.k+n.y-z.y; look3(); return; }
+    const g=kept.drag; if(g){ const dx=v.clientX-g.x,dy=v.clientY-g.y; if(Math.hypot(dx,dy)>4) g.moved=true; if(!g.moved) return;
       if(g.slide){ view.x=g.from.x+dx; view.y=g.from.y+dy; } else { view.yaw=g.from.yaw-dx/(170*Math.sqrt(view.k)); view.pitch=Math.max(-1.57,Math.min(1.57,g.from.pitch-dy/(220*Math.sqrt(view.k)))); } look3(); return; }
     if(!kept.held) look(pick(...spot(v)),false); };
   stage.onpointerleave=()=>{ kept.over=false; if(!kept.held&&!kept.drag) look(null); };

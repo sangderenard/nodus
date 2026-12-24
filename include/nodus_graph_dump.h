@@ -366,7 +366,7 @@ struct GraphDump {
     static constexpr const char* pages_end = "// pages end\n";
 
     static constexpr const char* page_head = R"HTML(<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>Nodus graph, time shaded</title>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Nodus graph, time shaded</title>
 <style>
 body{margin:0;font:12px system-ui,sans-serif;background:#111;color:#ddd}
 #bar{padding:6px 10px;background:#1b1b1b;border-bottom:1px solid #333;display:flex;gap:14px;align-items:center;flex-wrap:wrap}
@@ -374,6 +374,8 @@ body{margin:0;font:12px system-ui,sans-serif;background:#111;color:#ddd}
 #legend{color:#aaa}
 #info{white-space:pre-wrap;font:12px ui-monospace,monospace;padding:6px 10px;background:#181818;border-bottom:1px solid #333;min-height:4.5em}
 #maps{display:flex}
+#full{position:fixed;right:8px;top:6px;z-index:9;background:#222;color:#ddd;border:1px solid #555;border-radius:4px;padding:5px 9px;font:12px system-ui}
+body.full #bar,body.full #info{display:none}
 svg{display:block}
 .t{stroke:#000;stroke-width:.6}.free{stroke:#fff;stroke-dasharray:4 2;stroke-width:1.4}
 text{pointer-events:none;fill:#000;font-size:10px}
@@ -386,7 +388,7 @@ text{pointer-events:none;fill:#000;font-size:10px}
  <label>View <select id="view"><option value="a">A</option><option value="b">B</option><option value="ab">A beside B</option><option value="diff">B against A</option><option value="edgesa">Edges of A</option><option value="edges">Edges of B</option><option value="edgediff">Edges, B against A</option></select></label>
  <span id="legend"></span>
 </div>
-<div id="info">Hover a table.</div><div id="maps"></div>
+<button id="full">Full screen</button><div id="info">Hover a table.</div><div id="maps"></div>
 <script>
 )HTML";
 
@@ -518,7 +520,7 @@ function live(){ const legend=document.getElementById('legend'), hold=document.c
 function shown(){ const A=PAGES[+selA.value], B=PAGES[+selB.value]; return {a:[A],edgesa:[A],b:[B],edges:[B]}[selV.value]||(selV.value==='ab'?[A,B]:[B,A]); }
 const tagged=(name,p)=>typeof LIVE==='undefined'?'':'<b style="color:'+(p===PAGES[0]?(live.away&&live.away.on?'#ff7a7a':'#5fe08a'):'#ffc46b')+'">'+name+': '+(p===PAGES[0]?(live.away&&live.away.on?'LAST READING, house down':'\u25cf LIVE'):p.label)+'</b> over '+(p.run<10?p.run.toFixed(1):p.run.toFixed(0))+' s  ';
 function show(){ stopEdges(); const maps=document.getElementById('maps');
-  const A=PAGES[+selA.value], B=PAGES[+selB.value], v=selV.value, W=window.innerWidth, H=window.innerHeight-100;
+  const A=PAGES[+selA.value], B=PAGES[+selB.value], v=selV.value, W=window.innerWidth, H=window.innerHeight-(document.body.classList.contains('full')?0:100);
   const legend=document.getElementById('legend');
   if(!A || !B) { legend.textContent='No graph runs recorded.'; return; }
   kept.canEdit=kept.mayEdit&&shown()[0]===PAGES[0]; const both=tagged('A',A)+tagged('B',B);
