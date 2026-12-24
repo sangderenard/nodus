@@ -239,7 +239,7 @@ int32_t lay_carried(NodusHeadlessGraph* g, const std::string& hub, const std::st
     for (const auto& p : plan.ports) {
         const std::string mine = root_there(p.link);
         if (!link_name_ok(mine, 60)) { why = "a root's link has no usable name"; return -1; }
-        if (module_by_label(g, "link " + mine + " bulk send") < 0 && !nodus_headless_hub_cable(g, hub.c_str(), mine.c_str(), p.link.c_str())) { why = "no cable " + p.link + " over " + hub; return -1; }
+        if (std::find(g->registered_links.begin(), g->registered_links.end(), mine) == g->registered_links.end() && !nodus_headless_hub_cable(g, hub.c_str(), mine.c_str(), p.link.c_str())) { why = "no cable " + p.link + " over " + hub; return -1; }
     }
     std::vector<std::string> ids;
     for (const auto& r : plan.rows) {
@@ -300,10 +300,21 @@ int32_t lay_kit(NodusHeadlessGraph* g, const std::string& port_name, const std::
     if (g->parent || tail == std::string::npos || tail + 5 != port_name.size()) { why = "only a row worker's own canvas lays a kit"; return -1; }
     if (!data || !plan.decode({data, data + bytes})) { why = "that is no kit's plan"; return -1; }
     const std::string link = port_name.substr(0, tail), label = "kit " + nodus::work::kit_name(plan.key);
-    if (const int32_t there = module_by_label(g, label); there >= 0) { nodus_headless_set_module_paused(g, there, 0); return there; }
     // Its roots come over the hub the worker's own link came over; a link that came by itself is its own hub.
     std::string hub = link;
     for (const auto& c : g->link_cables) if (c.id == link) hub = c.hub;
+    if (const int32_t there = module_by_label(g, label); there >= 0) {
+        // Laid before, and lifted since: its roots' ends here were closed with it (lift_kit), and are opened again.
+        for (const auto& p : plan.ports) {
+            const std::string mine = root_there(p.link);
+            if (std::find(g->registered_links.begin(), g->registered_links.end(), mine) != g->registered_links.end()) continue;
+            if (!nodus_headless_hub_cable(g, hub.c_str(), mine.c_str(), p.link.c_str())) { why = "no cable " + p.link + " over " + hub; return -1; }
+            for (int32_t m = 0, n = nodus_headless_get_module_count(g); m < n; ++m)
+                if (label_of(g, m).rfind("link " + mine + " ", 0) == 0) nodus_headless_set_module_paused(g, m, 0);
+        }
+        nodus_headless_set_module_paused(g, there, 0);
+        return there;
+    }
     if (plan.carried()) return lay_carried(g, hub, label, plan, library, why);
     char made[1024] = {};
     if (!gp_plugin_load_from_path(library.c_str(), made, sizeof(made))) { why = "its row cannot be loaded here"; return -1; }
@@ -326,7 +337,7 @@ int32_t lay_kit(NodusHeadlessGraph* g, const std::string& port_name, const std::
     for (const auto& p : plan.ports) {
         const std::string mine = root_there(p.link);
         if (!link_name_ok(mine, 60)) { why = "a root's link has no usable name"; return -1; }
-        if (module_by_label(g, "link " + mine + " bulk send") < 0 && !nodus_headless_hub_cable(g, hub.c_str(), mine.c_str(), p.link.c_str())) { why = "no cable " + p.link + " over " + hub; return -1; }
+        if (std::find(g->registered_links.begin(), g->registered_links.end(), mine) == g->registered_links.end() && !nodus_headless_hub_cable(g, hub.c_str(), mine.c_str(), p.link.c_str())) { why = "no cable " + p.link + " over " + hub; return -1; }
     }
     GP_CanvasModuleDesc d{};
     d.x = 40; d.y = 220 + 180 * (nodus_headless_get_module_count(g) / 6); d.w = 260; d.h = 60 + 20 * float(plan.ports.size());
@@ -345,7 +356,12 @@ int32_t lay_kit(NodusHeadlessGraph* g, const std::string& port_name, const std::
 }
 int32_t lift_kit(NodusHeadlessGraph* g, const std::string& name) {
     const int32_t table = g->parent ? -1 : module_by_label(g, "kit " + name);
-    return table >= 0 && nodus_headless_set_module_paused(g, table, 1) ? table : -1;
+    if (table < 0 || !nodus_headless_set_module_paused(g, table, 1)) return -1;
+    // Its roots' ends here ("k<name's last 8>.<i>.r") are links of this canvas: ended with the kit.
+    const std::string roots = "k" + name.substr(name.size() > 8 ? 8 : 0) + ".";
+    for (const auto id : std::vector<std::string>(g->registered_links))
+        if (id.rfind(roots, 0) == 0 && id.size() > 2 && id.compare(id.size() - 2, 2, ".r") == 0) nodus_headless_close_link(g, id.c_str());
+    return table;
 }
 
 // How the link a kit's orders go over is held, which says how each of its roots is made: offered over the same hub, held the same way.
@@ -384,7 +400,7 @@ int32_t lay_planter(NodusHeadlessGraph* top, const std::string& link, bool local
 bool open_roots(NodusHeadlessGraph* g, NodusHeadlessGraph* top, uint64_t key, size_t count, const KitLink& how, std::string& why) {
     for (size_t i = 0; i < count; ++i) {
         const std::string root = root_link(key, i);
-        if (module_by_label(g, "link " + root + " bulk send") >= 0) continue;
+        if (std::find(g->registered_links.begin(), g->registered_links.end(), root) != g->registered_links.end()) continue;
         if (how.dial) {
             const std::string name = how.dial->name + "." + root;
             if (!link_name_ok(name, 60) || !nodus_headless_open_link_dial(g, root.c_str(), "udp-host", how.dial->host.c_str(), how.dial->port, name.c_str(), how.dial->key_file.c_str()) ||
@@ -393,8 +409,21 @@ bool open_roots(NodusHeadlessGraph* g, NodusHeadlessGraph* top, uint64_t key, si
             const int32_t port = nodus_headless_open_link_host(g, root.c_str(), root.c_str(), 0, 0, how.host->key_file.c_str());
             if (port <= 0 || !nodus_headless_hub_offer(top, how.offer->hub.c_str(), root.c_str(), how.offer->transport.c_str(), how.offer->host.c_str(), uint16_t(port))) { why = "root " + root + " could not be opened"; return false; }
         }
+        // A root closed before (close_roots) left its tables stopped: they are this one's again.
+        for (int32_t m = 0, n = nodus_headless_get_module_count(g); m < n; ++m)
+            if (label_of(g, m).rfind("link " + root + " ", 0) == 0) nodus_headless_set_module_paused(g, m, 0);
     }
     return true;
+}
+// A kit's roots, closed: a plant that failed part way, or a kit lifted. Each is a link of its own, ended for good
+// (nodus_headless_close_link); opened again when the kit is planted or handed over again.
+void close_roots(NodusHeadlessGraph* g, uint64_t key, size_t count) {
+    for (size_t i = 0; i < count; ++i) nodus_headless_close_link(g, root_link(key, i).c_str());
+}
+size_t root_count(const nodus::work::Kit& k) {
+    std::set<std::string> roots;
+    for (const auto& p : k.plan.ports) roots.insert(p.link);
+    return roots.size();
 }
 
 } // namespace
@@ -517,14 +546,17 @@ extern "C" int32_t nodus_headless_plant_canvas_kit(NodusHeadlessGraph* g, int32_
     for (const auto& k : held_kits.kits) if (k.key == kit.key) { if (out_key) *out_key = kit.key; return planter; }   // asked again
     held.hold(top);
     if (!held.ok) return fail("the canvas's workers did not stop");
-    if ((planter = lay_planter(top, link, false, why)) < 0 || !open_roots(g, top, kit.key, std::max(ins, outs), how, why)) return fail(why);
+    if ((planter = lay_planter(top, link, false, why)) < 0) return fail(why);
+    // Nothing half planted: roots opened for a kit that is then refused are closed again.
+    const auto undone = [&](const std::string& text) { close_roots(g, kit.key, std::max(ins, outs)); return fail(text); };
+    if (!open_roots(g, top, kit.key, std::max(ins, outs), how, why)) return undone(why);
     for (const auto& port : kit.plan.ports)      // a wire of bytes: what goes into the kit is sent, what comes out of it received
-        if (port.bytes && byte_end(g, port.link, !port.output, port.bytes, port.slots) < 0) return fail("root " + port.link + " could not be given a table for its bytes");
+        if (port.bytes && byte_end(g, port.link, !port.output, port.bytes, port.slots) < 0) return undone("root " + port.link + " could not be given a table for its bytes");
     kit.tables = {module};
     kit.parcel = parcels[0];
     kit.more.assign(parcels.begin() + 1, parcels.end());
     held_kits.kits.push_back(kit);
-    if (!write_kits(top, planter, held_kits)) return fail("the planter would not take the kit");
+    if (!write_kits(top, planter, held_kits)) return undone("the planter would not take the kit");
     if (out_key) *out_key = kit.key;
     std::fprintf(stderr, "[kit] %s planted whole for %s: %s with %zu canvases, %zu row libraries, %zu in and %zu out (%zu of them wires), %zu wires inside\n",
                  nodus::work::kit_name(kit.key).c_str(), link.c_str(), label.c_str(), under.size(), parcels.size(), ins, outs,
@@ -600,9 +632,10 @@ extern "C" int32_t nodus_headless_plant_kit(NodusHeadlessGraph* g, const int32_t
         kit.plan.ports.push_back({o.output, root_link(kit.key, o.output ? outs++ : ins++), 64});
     }
     kit.plan.state = plan.state; kit.plan.mode = plan.mode; kit.plan.clock = plan.clock; kit.plan.skip = plan.skip;
-    if (!local && !open_roots(g, top, kit.key, std::max(ins, outs), how, why)) return fail(why);
+    const auto undone = [&](const std::string& text) { if (!local) close_roots(g, kit.key, std::max(ins, outs)); return fail(text); };
+    if (!local && !open_roots(g, top, kit.key, std::max(ins, outs), how, why)) return undone(why);
     held_kits.kits.push_back(kit);
-    if (!write_kits(top, planter, held_kits)) return fail("the planter would not take the kit");
+    if (!write_kits(top, planter, held_kits)) return undone("the planter would not take the kit");
     if (out_key) *out_key = kit.key;
     std::fprintf(stderr, "[kit] %s planted for %s: %d tables, %zu in and %zu out\n", nodus::work::kit_name(kit.key).c_str(), local ? "this instance" : link.c_str(), count, ins, outs);
     return planter;
@@ -726,6 +759,7 @@ bool change_hands(NodusHeadlessGraph* top, NodusHeadlessGraph* canvas, nodus::wo
     if (k.local && (lift || hand)) nodus_headless_set_module_paused(canvas, here, lift ? 1 : 0);   // lifted, its table stands still
     if (lift) k.lifted = true;
     else if (hand) k.lifted = false;
+    if (lift && !k.local) close_roots(canvas, k.key, root_count(k));      // a lifted kit holds no links; handed over again, they are opened again
     if (!write_kits(top, at.table, s)) { why = "the planter would not take the change"; return false; }
     std::erase_if(top->kits_away, [&](const auto& a) { return a.key == k.key; });
     if (k.handed && !k.local) {
@@ -870,6 +904,16 @@ extern "C" int32_t nodus_headless_hand_kit(NodusHeadlessGraph* g, const char* li
         if (same(w) && w.state == "waiting") { pinch_supply(top, topology, kit_cables(canvas, k, w.hand == 1).fed, false); wires_waiting(top, k, true, false); }
     std::erase_if(top->kit_waits, same);
     if (over != k.handed) {
+        if (over && !k.local && k.lifted) {
+            // Its roots were closed when it was lifted, and its table stopped there. The roots are opened again and the
+            // planter told it is wanted, which has it laid there again; handed over when asked again after that.
+            KitLink how;
+            std::string why;
+            if (!kit_link(top, link_id, how, why) || !open_roots(canvas, top, k.key, root_count(k), how, why)) return fail(why);
+            k.lifted = false;
+            if (!write_kits(top, at.table, s)) return fail("the planter would not take the change");
+            return fail("it was lifted: its roots are opened again and it is being laid there again; ask again when it is");
+        }
         if (over && !k.local) {
             if (k.stage != nodus::work::kKitLaid) return fail("its table is not laid there yet");
             for (const auto& p : k.plan.ports) if (!linked(p.link)) return fail("root " + p.link + " is not linked yet");

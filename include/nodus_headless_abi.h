@@ -230,6 +230,12 @@ NODUS_HEADLESS_API int32_t nodus_headless_link_hub(NodusHeadlessGraph* g, const 
 NODUS_HEADLESS_API int32_t nodus_headless_hub_offer(NodusHeadlessGraph* g, const char* hub, const char* link_id,
     const char* transport, const char* host, uint16_t port);
 NODUS_HEADLESS_API int32_t nodus_headless_hub_cable(NodusHeadlessGraph* g, const char* hub, const char* link_id, const char* offered);
+// Ends a link this canvas opened (open_link_host, open_link_dial, hub_cable), for good: its connection is closed, nothing
+// listens or dials for it, its offer is withdrawn from its hub, and it is forgotten, so a save does not bring it back.
+// Its tables are stopped and kept, with their cables: a canvas has no way to take a table out, and a link opened again
+// by the same name finds them by their labels and starts them. What waits on their cables stays there. 0 if this canvas
+// holds no such link.
+NODUS_HEADLESS_API int32_t nodus_headless_close_link(NodusHeadlessGraph* g, const char* link_id);
 // How the other end of a hub's cable stands, as it last said over the hub: state (0 waiting, 1 linked, 2 closed, 3 failed),
 // bytes held out and in, pauses sent and received, tensors sent, received, refused, dropped. 0 if it has said nothing yet.
 NODUS_HEADLESS_API int32_t nodus_headless_hub_peer(const char* link_id, uint64_t* out9);

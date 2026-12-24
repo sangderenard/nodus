@@ -377,6 +377,14 @@ void set_link_metrics_channel(const std::string& id, int32_t channel) {
     if (channel > 0) metrics_channels()[id] = channel; else metrics_channels().erase(id);
 }
 
+bool close_link(ToolRegistry& registry, const std::string& id) {
+    auto ep = find_endpoint(id);
+    if (!ep) return false;
+    { std::lock_guard<std::mutex> g(ep->mutex()); ep->shut(); }
+    unregister_link(registry, id);
+    return true;
+}
+
 void unregister_link(ToolRegistry& registry, const std::string& id) {
     for (LinkRowRole role : {LinkRowRole::ControlSend, LinkRowRole::ControlReceive, LinkRowRole::BulkSend, LinkRowRole::BulkReceive})
         registry.unregister_tool(id + link_row_suffix(role));

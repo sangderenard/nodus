@@ -196,6 +196,10 @@ bool link_peer_state(const std::string& id, LinkPeerState* out);   // what the o
 void set_link_metrics_channel(const std::string& id, int32_t channel);
 // Forget the endpoint and unregister both rows; live rows keep their endpoint until they are destroyed.
 void unregister_link(ToolRegistry& registry, const std::string& id);
+// Ends link `id` for good and forgets it: its connection closed, its listener or dialler gone, its offer withdrawn from
+// its hub, its rows' tools unregistered. Rows already in tables go on holding the ended endpoint, and do nothing. False
+// if there is no such link.
+bool close_link(ToolRegistry& registry, const std::string& id);
 // The rows that belong to no one link (returns, trash, graph records, workers, work shift, kit planter, bytes as tensors): registered with the
 // first link, and by whoever lays one of them where no link has been opened.
 void register_shared_rows(ToolRegistry& registry);

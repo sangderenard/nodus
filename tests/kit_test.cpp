@@ -213,6 +213,34 @@ int main(int argc, char** argv) {
         nodus_headless_kit_state(home, "rows", 0, nullptr, state, nullptr, 0);
     }
     CHECK(state[0] == nodus::work::kKitLifted && state[4] == 1);
+    {   // A lifted kit holds no links: its roots are closed at home, their offers withdrawn, and their ends there closed too.
+        const std::string root = "k" + nodus::work::kit_name(key).substr(8) + ".0";
+        uint64_t report[16] = {};
+        int32_t link_state = 0;
+        CHECK(!nodus_headless_link_report(root.c_str(), &link_state, report) && !nodus_headless_link_report((root + ".r").c_str(), &link_state, report));
+        CHECK(!nodus_headless_close_link(home, root.c_str()));      // closed already
+        // Handed over again: its roots are opened again, both ends, and it runs there as before.
+        int32_t again[6] = {};
+        for (int k = 0; k < 6000; ++k) {
+            nodus_headless_hand_kit(home, "rows", key, 1, why, sizeof(why));
+            step(); std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            nodus_headless_kit_state(home, "rows", 0, nullptr, again, nullptr, 0);
+            if (again[3] == 1) break;
+        }
+        CHECK(again[3] == 1 && again[0] == nodus::work::kKitLaid && again[2] == again[1]);
+        CHECK(nodus_headless_link_report(root.c_str(), &link_state, report) != 0);
+        const int had = came;
+        run(30);
+        CHECK(came == sent && !wrong && came >= had + 30);
+        std::printf("lifted, its roots closed; handed over again: stage %d, %d of %d roots linked, %d more through it (%s)\n", again[0], again[2], again[1], came - had, why);
+        CHECK(nodus_headless_hand_kit(home, "rows", key, 2, why, sizeof(why)));
+        for (int k = 0; k < 4000; ++k) {
+            step(); std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            nodus_headless_kit_state(home, "rows", 0, nullptr, state, nullptr, 0);
+            if (state[0] == nodus::work::kKitLifted && state[3] == 0) break;
+        }
+        CHECK(state[0] == nodus::work::kKitLifted && state[4] == 1);
+    }
     run(10);
     CHECK(came == sent && !wrong);
 

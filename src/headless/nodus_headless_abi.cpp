@@ -930,6 +930,29 @@ extern "C" int32_t nodus_headless_hub_cable(NodusHeadlessGraph* g, const char* h
     return 1;
 }
 
+extern "C" int32_t nodus_headless_close_link(NodusHeadlessGraph* g, const char* link_id) {
+    if (!g || !g->ctx || !link_id || !link_name_ok(link_id, 60)) return 0;
+    const std::string id = link_id;
+    if (std::find(g->registered_links.begin(), g->registered_links.end(), id) == g->registered_links.end()) return 0;
+    const std::string labelled = "link " + id + " ";
+    for (int32_t m = 0, n = nodus_headless_get_module_count(g); m < n; ++m) {
+        GP_CanvasModuleDesc d{};
+        if (gp_canvas_get_module_desc(g->ctx, m, &d) && std::string(d.label).rfind(labelled, 0) == 0) nodus_headless_set_module_paused(g, m, 1);
+    }
+    nodus::link::close_link(tool_registry_global(), id);
+    std::erase(g->registered_links, id);
+    NodusHeadlessGraph* top = g;
+    while (top->parent) top = top->parent;
+    for (NodusHeadlessGraph* at : {g, top}) {      // a root's offer is kept by the tree's top
+        std::erase_if(at->link_hosts, [&](const auto& r) { return r.id == id; });
+        std::erase_if(at->link_dials, [&](const auto& r) { return r.id == id; });
+        std::erase_if(at->link_cables, [&](const auto& r) { return r.id == id; });
+        std::erase_if(at->link_offers, [&](const auto& r) { return r.id == id; });
+    }
+    std::fprintf(stderr, "[link] %s closed; its tables are stopped\n", id.c_str());
+    return 1;
+}
+
 extern "C" int32_t nodus_headless_hub_peer(const char* link_id, uint64_t* out9) {
     nodus::link::LinkPeerState s;
     if (!link_id || !out9 || !nodus::link::link_peer_state(link_id, &s)) return 0;

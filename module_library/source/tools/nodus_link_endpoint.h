@@ -131,6 +131,17 @@ public:
         report_.traffic = link_->traffic();
         if (link_->closed()) { report_.state = EndpointState::Closed; drop_partials(); }
     }
+    // The link is over for good: its connection closed, nothing listening or dialling, no offer on a hub, nothing kept to
+    // send. Rows that still hold this endpoint find it not linked. The caller holds mutex().
+    void shut() {
+        if (link_) link_->close(1000);
+        link_.reset(); listener_.reset(); dialer_.reset(); wss_.reset(); udp_.reset();
+        keyed_ = false; waiting_ = false; offers_ = false; asking_ = false;
+        hub_.clear(); offered_.clear();
+        out_.clear(); report_.held_out = 0;
+        drop_partials();
+        report_.state = EndpointState::Closed; report_.reason = "closed here";
+    }
     bool linked() const { return link_ && !link_->closed(); }
 
     bool send_control(const ControlPacket& p) { return linked() && link_->send_control(p); }
