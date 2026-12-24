@@ -106,7 +106,7 @@ public:
             if (t.dtype != NODUS_DTYPE_U8 || t.bytes.size() < sizeof(r)) continue;
             std::memcpy(&r, t.bytes.data(), sizeof(r));
             WorkOutputs out;
-            out.id = r.tag; out.status = r.status == 1 ? kRowDone : kRowRefused;
+            out.id = r.tag; out.status = r.status == 1 ? kRowDone : r.value == -2 ? kRowMissing : kRowRefused;
             out.row_output = bytes_tensor({t.bytes.begin() + std::ptrdiff_t(sizeof(r)), t.bytes.end()});
             const uint64_t result = link::handle_of(bytes_tensor(link::encode_outputs(out)));
             std::lock_guard lock(mutex_);
@@ -188,7 +188,8 @@ private:
                 }
             } else at = library(key);
             if (at.empty()) return kRowMissing;
-            ask = canvas_hook::request(canvas_hook::Op::LayKit, item.id, -1, -1, 0, 0, at, item.inputs[1].bytes.data(), item.inputs[1].bytes.size());
+            // A third input: only whether it stands (kit_records.h). The canvas answers -2 when its table is not there.
+            ask = canvas_hook::request(canvas_hook::Op::LayKit, item.id, -1, -1, item.inputs.size() > 2 ? 1 : 0, 0, at, item.inputs[1].bytes.data(), item.inputs[1].bytes.size());
         }
         std::lock_guard lock(mutex_);
         asks_.push_back(std::move(ask));

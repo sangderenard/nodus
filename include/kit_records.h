@@ -11,6 +11,8 @@
 //   kLayKit     inputs: the kit's key (U64[1]), then its KitPlan (U8). The worker asks its own canvas (hook LayKit) for a
 //               table of that one row, set as the plan says, with one cable for each port. Asking again is harmless: the
 //               answer is how the kit stands there. status kRowMissing: the row is not built there yet.
+//               A third input (U64[1]) asks only whether it stands: the plan is then its head (KitPlan::head), nothing
+//               is laid from it, and kRowMissing says the kit's table is not there.
 //   kLiftKit    inputs: the key. The kit's table is stopped there; a later kLayKit starts it again.
 // A kit carried whole (owner, 2026-12-23: "nodus can fuse canvases, all the problems we have can be shifted to the right
 // ports ... not all ports are the same") is a table as it stands, with the canvas its canvas row holds: nothing is compiled
@@ -46,6 +48,13 @@ struct KitPlan {
     std::vector<uint64_t> needs;
     std::vector<KitWire> wires;
     bool carried() const { return !rows.empty(); }
+    // The plan without what only a first laying needs (a canvas's whole state may be a hundred megabytes): enough to
+    // find the kit's table there and open its roots again. Asked with "only if it stands", it is never laid from.
+    KitPlan head() const {
+        KitPlan h; h.key = key; h.ports = ports; h.mode = mode; h.clock = clock; h.skip = skip; h.needs = needs;
+        for (const auto& r : rows) { KitRow x = r; x.state.clear(); h.rows.push_back(std::move(x)); }
+        return h;
+    }
     std::vector<uint8_t> encode() const {
         Writer w; w.u(carried() ? 0x3254494B : 0x3154494B, 4); w.u(key); w.blob(state); w.u(ports.size());
         for (const auto& p : ports) {

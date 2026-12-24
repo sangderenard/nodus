@@ -99,6 +99,7 @@ public:
             if (now < w.next) continue;
             WorkItem item;
             Kind kind = kAskBuilt;
+            bool whole = false;
             const auto name = [](uint64_t of) {
                 uint8_t key[8];
                 link::put_le(key, of, 8);
@@ -111,14 +112,20 @@ public:
                 kind = kLift; item.definition = kLiftKit; item.inputs = {named};
             } else if (k.stage == kKitRefused) continue;
             else if (k.stage >= kKitBuilt && !k.wants.empty()) { k.stage = kKitAsked; continue; }      // it has grown since
-            else if (k.stage >= kKitBuilt) { kind = kLay; item.definition = kLayKit; item.inputs = {named, bytes_tensor(k.plan.encode())}; }
+            else if (k.stage >= kKitBuilt) {
+                // Laid already, it is only asked whether it still stands: the whole plan goes once, to be laid from.
+                const bool standing = k.stage == kKitLaid;
+                kind = kLay; item.definition = kLayKit; item.inputs = {named, bytes_tensor(standing ? k.plan.head().encode() : k.plan.encode())};
+                if (standing) item.inputs.push_back(name(1));
+                whole = !standing;
+            }
             else if (k.stage == kKitSent && !w.id) { kind = kSendSource; item.definition = kBuildRow; item.inputs = {part, bytes_tensor(k.part(w.part))}; }
             else { kind = kAskBuilt; item.definition = kBuildRow; item.inputs = {part}; }
             item.id = next_ += 2;
             const uint64_t h = link::handle_of(bytes_tensor(link::encode_work(item)));
             if (!h || !ports->publish(ports->host, 0, &h, sizeof(h))) { if (h) nodus_tensor_destroy(h); continue; }
             w.id = item.id; w.kind = kind;
-            w.until = now + (kind == kSendSource ? std::chrono::minutes(20) : std::chrono::seconds(30));
+            w.until = now + (kind == kSendSource || whole ? std::chrono::minutes(20) : std::chrono::seconds(30));
             w.next = now + std::chrono::seconds(k.stage == kKitLaid ? 15 : 2);
             if (k.stage == kKitPlanned) k.stage = kKitAsked;
         }

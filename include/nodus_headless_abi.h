@@ -384,6 +384,7 @@ NODUS_HEADLESS_API int32_t nodus_headless_kit_state(NodusHeadlessGraph* g, const
 // it is left as it is when a root is lost. A kit saved while handed over comes home when its canvas is loaded.
 // A kit of this instance (link ""): hand = 1 plugs the group's cables into its table's ports and stops the group's tables; 0 puts
 // them back, and the table stays laid, ready; 2 is 0, and its table is stopped.
+// hand = 4 forgets a lifted kit: its record leaves the planter, with the sources and the state it held.
 NODUS_HEADLESS_API int32_t nodus_headless_hand_kit(NodusHeadlessGraph* g, const char* link_id, uint64_t key, int32_t hand,
                                                    char* error, int32_t error_capacity);
 // Linked instances looking at each other's graphs (include/graph_peer.h), on a link whose tables are composed. Sharing is

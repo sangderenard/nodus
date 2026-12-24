@@ -295,7 +295,7 @@ int32_t lay_carried(NodusHeadlessGraph* g, const std::string& hub, const std::st
     return table;
 }
 
-int32_t lay_kit(NodusHeadlessGraph* g, const std::string& port_name, const std::string& library, const uint8_t* data, size_t bytes, std::string& why) {
+int32_t lay_kit(NodusHeadlessGraph* g, const std::string& port_name, const std::string& library, const uint8_t* data, size_t bytes, bool standing, std::string& why) {
     nodus::work::KitPlan plan;
     const size_t tail = port_name.rfind(".kits");
     if (g->parent || tail == std::string::npos || tail + 5 != port_name.size()) { why = "only a row worker's own canvas lays a kit"; return -1; }
@@ -316,6 +316,7 @@ int32_t lay_kit(NodusHeadlessGraph* g, const std::string& port_name, const std::
         nodus_headless_set_module_paused(g, there, 0);
         return there;
     }
+    if (standing) { why = "it does not stand here"; return -2; }      // asked only whether it stands: the plan is its head
     if (plan.carried()) return lay_carried(g, hub, label, plan, library, why);
     char made[1024] = {};
     if (!gp_plugin_load_from_path(library.c_str(), made, sizeof(made))) { why = "its row cannot be loaded here"; return -1; }
@@ -931,6 +932,16 @@ extern "C" int32_t nodus_headless_hand_kit(NodusHeadlessGraph* g, const char* li
     std::lock_guard<std::mutex> lock(top->kit_mu);
     auto& k = s.kits[at.index];
     NodusHeadlessGraph* canvas = nullptr;
+    if (hand == 4) {      // forgotten: its record, with its sources and its state, leaves the planter
+        if (k.handed || !k.lifted) return fail("only a lifted kit is forgotten: lift it first");
+        const auto same_kit = [&](const NodusHeadlessGraph::KitWait& w) { return w.key == key && w.link == link_id; };
+        std::erase_if(top->kit_waits, same_kit);
+        top->kit_notes.erase(key);
+        s.kits.erase(s.kits.begin() + std::ptrdiff_t(at.index));
+        if (!write_kits(top, at.table, s)) return fail("the planter would not take the change");
+        std::fprintf(stderr, "[kit] %s forgotten\n", nodus::work::kit_name(key).c_str());
+        return 1;
+    }
     if (nodus_headless_find_place(top, k.place.c_str(), &canvas) < 0 || !canvas) return fail("the group's canvas is gone");
     const int32_t how = hand == 1 || hand == 3 ? 1 : hand == 2 ? 2 : 0;
     const bool over = how == 1;
@@ -997,7 +1008,7 @@ namespace {
 int32_t run_kit_request(NodusHeadlessGraph* g, const char* port, const nodus::canvas_hook::RequestHead& h, const std::string& text,
                         const uint8_t* data, std::string& said) {
     using nodus::canvas_hook::Op;
-    if (static_cast<Op>(h.op) == Op::LayKit) return lay_kit(g, port, text, data, h.data_bytes, said);
+    if (static_cast<Op>(h.op) == Op::LayKit) return lay_kit(g, port, text, data, h.data_bytes, h.a == 1, said);
     if (static_cast<Op>(h.op) == Op::LiftKit) return lift_kit(g, text);
     if (g->parent) { said = "kits are the top canvas's to make"; return -1; }
     std::vector<std::string> lines;
@@ -1034,9 +1045,9 @@ int32_t run_kit_request(NodusHeadlessGraph* g, const char* port, const nodus::ca
         return planter;
     }
     uint64_t key = 0;
-    if (((h.b < 2 || h.b > 4) && h.b != 7) || lines.empty() || h.data_bytes != 8) { said = "a link and a kit's key"; return -1; }
+    if (((h.b < 2 || h.b > 4) && h.b != 7 && h.b != 8) || lines.empty() || h.data_bytes != 8) { said = "a link and a kit's key"; return -1; }
     std::memcpy(&key, data, 8);
-    const int32_t ok = nodus_headless_hand_kit(g, lines[0].c_str(), key, h.b == 2 ? 1 : h.b == 3 ? 0 : h.b == 7 ? 3 : 2, why, sizeof(why));
+    const int32_t ok = nodus_headless_hand_kit(g, lines[0].c_str(), key, h.b == 2 ? 1 : h.b == 3 ? 0 : h.b == 7 ? 3 : h.b == 8 ? 4 : 2, why, sizeof(why));
     said = why;
     return ok == 2 ? 2 : ok ? 1 : -1;      // 2: it waits for its cables to empty
 }
