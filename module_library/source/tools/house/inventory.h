@@ -5,7 +5,9 @@
 //  pin 0 orders in (InventoryOrder), 1 receipts out (InventoryReceipt), 2 edits in (InventoryEdit),
 //  3 load in (int64 tensor, the state layout below), 4 state out (int64 tensor), 5 the same state out for the part poses
 //  (a second copy with pickup visibility appended; the inventory_poses row's pin 0), 6 aimed pickup in,
-//  7 unclaimed use out (the same ray returned for doors and curtains), 8 lift key held by pickup actor (uint8).
+//  7 unclaimed use out (the same ray returned for doors and curtains), 8 lift key held by pickup actor (uint8),
+//  15 selected item out (int64: the item in the pickup actor's hand, from 1; 0 none), 16 unclaimed fire out
+//  (AdmittedFire: a pull of the pickup actor's that fired nothing, for the tool in the hand).
 // State layout: items, actors, width, then held_by, installed, output_released, tool, requires_tool, tool_wear
 // (one per item each), selected (one per actor), slots (actors × width), workbench (one).
 #include "row_settings.h"

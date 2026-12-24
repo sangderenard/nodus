@@ -147,7 +147,7 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 15; }
+    int32_t row_port_count() const override { return 17; }
     ToolRowPort row_port(int32_t pin) const override {
         switch (pin) {
         case 0: return {ToolPortKind::Argument,0.f,.2f,"inventory_order",sizeof(InventoryOrder)};
@@ -165,6 +165,8 @@ public:
         case 12: return {ToolPortKind::Return,1.f,.95f,"shot request",
                          static_cast<std::uint32_t>(c_.attributed_shots?sizeof(ActorShotRequest):sizeof(ShotRequest))};
         case 13: return {ToolPortKind::Argument,0.f,.95f,"reload",sizeof(std::uint64_t)};
+        case 15: return {ToolPortKind::Return,1.f,.3f,"selected item",sizeof(std::int64_t)};
+        case 16: return {ToolPortKind::Return,1.f,.97f,"unclaimed fire",sizeof(AdmittedFire)};
         default: return {ToolPortKind::Return,1.f,.35f,"lift key",sizeof(std::uint8_t)};
         }
     }
@@ -219,8 +221,23 @@ public:
             field(Field::held_by)[*c_.lift_key] == std::int64_t(c_.pickup_actor+1);
         if ((!key_sent_ || *key_sent_ != key_held) && ports.can_publish(ports.host,8,1) &&
             ports.publish(ports.host,8,&key_held,sizeof(key_held))) key_sent_ = key_held;
+        // The item in the pickup actor's hand, for a machine that works by the tool held (the ground, by the shovel).
+        if (ports.connected && ports.connected(ports.host,15)) {
+            const std::int64_t held = selected_item(c_.pickup_actor);
+            if ((!item_sent_ || *item_sent_ != held) && ports.can_publish(ports.host,15,1) &&
+                ports.publish(ports.host,15,&held,sizeof(held))) item_sent_ = held;
+        }
     }
 private:
+    // The item (from 1) in the actor's selected slot while the actor holds it; 0 with an empty hand.
+    std::int64_t selected_item(std::uint64_t actor) {
+        if (actor>=c_.actors || !c_.width) return 0;
+        const auto selected=field(Field::selected)[actor];
+        if (selected<=0 || std::size_t(selected)>c_.width) return 0;
+        const auto equipped=field(Field::slots)[actor*c_.width+std::size_t(selected-1)];
+        if (equipped<=0 || std::size_t(equipped)>items()) return 0;
+        return field(Field::held_by)[std::size_t(equipped-1)]==std::int64_t(actor+1) ? equipped : 0;
+    }
     auto equipped_pistol(std::uint64_t actor) {
         if (actor>=c_.actors || !c_.width) return c_.game_items.end();
         const auto selected=field(Field::selected)[actor];
@@ -235,6 +252,10 @@ private:
     }
     bool fire_game_item(const AdmittedFire& fire,const ToolRowPortAccess& ports) {
         const auto item=equipped_pistol(fire.actor);
+        // A pull of the pickup actor's with no pistol in the hand fires nothing here: it goes on to whatever works by
+        // the trigger of the tool held (the ground fills by the shovel's). A pull its wire cannot take is dropped.
+        if (item==c_.game_items.end() && fire.actor==c_.pickup_actor && ports.connected && ports.connected(ports.host,16) &&
+            ports.can_publish(ports.host,16,1)) ports.publish(ports.host,16,&fire,sizeof(fire));
         if (item==c_.game_items.end() || !item->second.loaded || !c_.next_game_shot ||
             c_.next_game_shot==std::numeric_limits<std::uint64_t>::max()) return true;
         const auto finite=[](const auto& v) { return std::ranges::all_of(v,[](double x){return std::isfinite(x);}); };
@@ -291,6 +312,7 @@ private:
         unclaimed_.clear();
         actor_unclaimed_.clear();
         key_sent_.reset();
+        item_sent_.reset();
         mark_changed();
     }
     void mark_changed() { state_dirty_ = poses_dirty_ = sockets_dirty_ = true; }
@@ -734,6 +756,7 @@ private:
     std::deque<InventoryPickupRay> unclaimed_;
     std::deque<ActorUseRay> actor_unclaimed_;
     std::optional<std::uint8_t> key_sent_;
+    std::optional<std::int64_t> item_sent_;
     bool state_dirty_{true}, poses_dirty_{true}, sockets_dirty_{true};
 };
 } // namespace

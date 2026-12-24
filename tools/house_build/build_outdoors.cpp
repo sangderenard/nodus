@@ -204,6 +204,7 @@ std::vector<std::string> soil_boards;                      // per irrigation soi
 std::array<std::string, 4> pond_cards;                     // per pond stage the card's board identity, or empty
 std::array<int, 4> pond_columns{};
 std::array<std::string, 2> ground_cards;                   // integrity, breakage
+double pond_area = 1.;                                     // the pond's surface, for the ground's head of water
 
 void lay_heavens(HouseBuild& h) {
     if (!h.has("map_heavens")) return;
@@ -552,6 +553,7 @@ void lay_pond(HouseBuild& h) {
     h.power_board(house, t, always_on(), {});
     pond_table = t;
     h.flow(house, t, "flow_loop");
+    pond_area = setup.area > 0. ? setup.area : 1.;
     pond_row = h.row(house, t, "pond_fountain", saved(setup));
     h.flow(house, t, "flow_break", "pond_step_done", 1);
     for (const std::size_t k : {std::size_t(0), std::size_t(1), std::size_t(3), std::size_t(2)})
@@ -572,10 +574,167 @@ MachineTable card_design(const HouseBuild& h, const std::string& board) {
     throw std::runtime_error("The card is not a socketed board: " + board);
 }
 
+// How far below its surveyed region the lot's ground goes, in regions' depths (the survey's is 7.2 m): the ground the
+// walker can dig down through before the lot's floor.
+constexpr int kGroundDepthBands = 8;
+
+// The ground as it is first and the boxes it shows through, from the package: the surveyed region (pond_terrain), its
+// leaves' size (pond_quadrant), its clocks (pond_timing), the pool of cell boxes (pond_terrain_cell), the lot's turf
+// and subsoil slabs and the pieces they are cut into (grade_slab, grade_piece), the timbers' count (tunnel_lumber),
+// the aquarium (pond_aquarium, aquarium_stack), the shovel (garden_soil names its part among the inventory's), the
+// lot's bounds (minimum, maximum), the strata (ground_stratum), and the house's volumes below the ground's top
+// (surface: a floor laid in the world, not on a pose, keeps the air over it up to the ground's top out of the soil).
+void read_ground(const HouseBuild& h, GroundSetup& setup) {
+    auto& s = setup.survey;
+    auto& f = setup.face;
+    {
+        auto lines = h.lines_of("pond_terrain");
+        auto& row = lines.front();
+        row >> s.site >> f.floor_pose;
+        for (auto& v : s.origin) row >> v;
+        for (auto& v : s.dimensions) row >> v;
+        row >> s.spacing;
+        for (auto& v : s.center) row >> v;
+        row >> s.intake_radius >> s.porosity >> s.spill_steps >> s.strength;
+        if (!row || !s.site || f.floor_pose <= 0 || !(s.spacing >= .1 && s.spacing <= 2.) || !(s.intake_radius > 0.) ||
+            !(s.porosity > 0. && s.porosity < 1.) || s.spill_steps < 1 || !(s.strength > 0.) ||
+            std::size_t(s.dimensions[0]) * s.dimensions[1] * s.dimensions[2] > studio::TerrainGeometry::max_cells ||
+            !s.dimensions[0] || !s.dimensions[1] || !s.dimensions[2])
+            throw std::runtime_error("Invalid pond terrain region");
+        s.present = true;
+    }
+    s.pond_area = pond_area;
+    for (auto& row : h.lines_of("pond_quadrant")) {
+        std::string key;
+        int x{}, z{}, size{};
+        if (!(row >> key >> x >> z >> size) || size < 1) throw std::runtime_error("Bad terrain quadrant");
+        if (!s.leaf_side) s.leaf_side = size;
+    }
+    for (auto& row : h.lines_of("pond_timing")) {
+        std::string kind;
+        double interval{}, step{};
+        if (!(row >> kind >> interval >> step) || (kind != "water" && kind != "soil") ||
+            !(interval >= .125 && interval <= 10.) || !(step >= 0. && step <= .5))
+            throw std::runtime_error("Invalid terrain DT policy");
+        s.clocks[kind == "soil"] = {interval, step, 0.};
+    }
+    for (auto& row : h.lines_of("pond_terrain_cell")) {
+        std::array<int, 2> pair{};
+        if (!(row >> pair[0] >> pair[1]) || pair[0] <= 0 || pair[1] <= 0)
+            throw std::runtime_error("Invalid pond terrain cell");
+        f.cells.push_back(pair);
+    }
+    for (auto& row : h.lines_of("grade_slab")) {
+        GroundFace::Slab slab;
+        row >> slab.pose >> slab.grass;
+        for (auto& v : slab.center) row >> v;
+        for (auto& v : slab.half) row >> v;
+        if (!row || slab.pose < 1) throw std::runtime_error("Invalid grade surface");
+        f.slabs.push_back(slab);
+    }
+    for (auto& row : h.lines_of("grade_piece")) {
+        std::array<int, 2> pair{};
+        if (!(row >> pair[0] >> pair[1]) || pair[0] < 1 || pair[1] < 1) throw std::runtime_error("Invalid grade poses");
+        f.pieces.push_back(pair);
+    }
+    s.shores = int(h.lines.count("tunnel_lumber"));
+    if (h.has("pond_aquarium")) {
+        auto lines = h.lines_of("pond_aquarium");
+        auto& row = lines.front();
+        auto& a = s.aquarium.emplace();
+        int installed{};
+        std::array<double, 12> clearance{};
+        std::array<double, 3> approach{};
+        int hatch_pose{};
+        row >> installed >> a.allowable;
+        for (auto& v : clearance) row >> v;
+        for (auto& v : a.anchor) row >> v;
+        for (auto& v : approach) row >> v;
+        row >> hatch_pose;
+        if (!row || !(a.allowable > 0.)) throw std::runtime_error("Invalid aquarium placement envelope");
+        // An aquarium already installed needs its doors' numbers in the walker's world, which this builder does not
+        // have: the ground is laid for the aquarium as the package has it, not yet built.
+        if (installed) throw std::runtime_error("The ground cannot be laid with the aquarium already installed");
+        a.clearance_y = clearance[1];
+        if (h.has("aquarium_stack")) {
+            auto stacks = h.lines_of("aquarium_stack");
+            auto& stack_row = stacks.front();
+            auto& k = a.stack.emplace();
+            stack_row >> k.radius >> k.height >> k.tank >> k.depth >> k.collar >> k.piston >> k.stroke >> k.aperture >>
+                k.seal >> k.grate;
+            if (!stack_row || !(k.tank > k.radius && k.radius > k.aperture && k.aperture > 0. && k.piston > 0. &&
+                                k.piston < k.tank && k.stroke > 0. && k.depth > k.stroke && k.height > 0. && k.collar > 0. &&
+                                k.seal >= 0. && k.seal <= 1. && k.grate > 0. && k.grate <= 1.))
+                throw std::runtime_error("Invalid aquarium stack");
+            k.tank_l = k.capacity() - 1000. * k.area() * .55;
+        }
+    }
+    if (h.has("garden_soil")) {
+        auto lines = h.lines_of("garden_soil");
+        std::string shovel;
+        if (!(lines.front() >> std::quoted(shovel)) || shovel.empty()) throw std::runtime_error("Invalid garden shovel");
+        std::int64_t item = 0;
+        for (auto& row : h.lines_of("inventory_part")) {
+            std::string identity;
+            if (row >> std::quoted(identity) && identity == shovel) f.dig_item = item;
+            ++item;
+        }
+        if (f.dig_item < 0) throw std::runtime_error("The garden shovel is not among the inventory's parts");
+    }
+    const double top = s.origin[1] + double(s.dimensions[1]) * s.spacing;
+    if (h.has("minimum") && h.has("maximum")) {
+        std::array<double, 3> low{}, high{};
+        auto lows = h.lines_of("minimum");
+        auto highs = h.lines_of("maximum");
+        for (auto& v : low) lows.front() >> v;
+        for (auto& v : high) highs.front() >> v;
+        if (!lows.front() || !highs.front() || !(low[0] < high[0] && low[2] < high[2]))
+            throw std::runtime_error("Invalid world bounds");
+        s.lot = {low[0], low[2], high[0], high[2]};
+    }
+    s.lowest = s.origin[1] - double(kGroundDepthBands) * double(s.dimensions[1]) * s.spacing;
+    // What the ground is made of by depth (engine_toy house_terrain GROUND_STRATA): depth below the ground's top,
+    // material, vein and the vein's share, the materials by their numbers. With none declared every cell is one soil.
+    for (auto& row : h.lines_of("ground_stratum")) {
+        GroundModel::Stratum stratum;
+        int material{}, vein{};
+        if (!(row >> stratum.depth >> material >> vein >> stratum.vein_fraction) || material < 0 || material > 255 ||
+            vein < 0 || vein > 255 || !(stratum.vein_fraction >= 0. && stratum.vein_fraction < 1.) ||
+            (s.strata.empty() ? stratum.depth != 0. : !(stratum.depth > s.strata.back().depth)))
+            throw std::runtime_error("Invalid ground stratum");
+        stratum.material = std::uint8_t(material);
+        stratum.vein = std::uint8_t(vein);
+        s.strata.push_back(stratum);
+    }
+    for (auto& row : h.lines_of("surface")) {
+        std::array<std::array<double, 3>, 3> corner{};
+        for (auto& point : corner) for (auto& v : point) row >> v;
+        if (!row) throw std::runtime_error("Invalid walk surface");
+        int pose{};
+        if (row >> pose && pose != 0) continue;   // a floor on a pose moves with its part: not a room's floor
+        const double y = corner[0][1];
+        if (std::abs(corner[1][1] - y) > 1e-6 || std::abs(corner[2][1] - y) > 1e-6 || y >= top - 1e-6) continue;
+        GroundModel::Keep keep;
+        // The rectangle's fourth corner is the second plus the third less the first.
+        const std::array<double, 3> fourth{corner[1][0] + corner[2][0] - corner[0][0], y,
+                                           corner[1][2] + corner[2][2] - corner[0][2]};
+        keep.low = keep.high = corner[0];
+        for (const auto& point : {corner[1], corner[2], fourth})
+            for (int axis : {0, 2}) {
+                keep.low[axis] = std::min(keep.low[axis], point[axis]);
+                keep.high[axis] = std::max(keep.high[axis], point[axis]);
+            }
+        keep.low[1] = y;
+        keep.high[1] = top;
+        s.kept.push_back(keep);
+    }
+}
+
 void lay_ground(HouseBuild& h) {
     if (!h.has("pond_terrain") || pond_table < 0) return;
     GroundSetup setup;
     setup.walker_radius = studio::WalkState::radius;
+    read_ground(h, setup);
     {
         auto lines = h.lines_of("pond_structure_cards");
         if (!lines.empty())
