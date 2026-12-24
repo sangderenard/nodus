@@ -26,10 +26,6 @@ namespace studio::machines {
 using Address = GroundModel::Address;
 using Point = GroundModel::Point;
 
-double GroundModel::Stack::area() const { return std::numbers::pi * tank * tank; }
-double GroundModel::Stack::displacement() const { return std::numbers::pi * piston * piston * extension; }
-double GroundModel::Stack::capacity() const { return 1000. * area() * depth; }
-
 bool GroundModel::Aquarium::intersects(const Point& center, double half) const {
     if (stack && center[1] - half < anchor[1] - stack->collar && center[1] + half > anchor[1] - stack->collar - stack->depth) {
         const double x = std::max(0., std::abs(center[0] - anchor[0]) - half);

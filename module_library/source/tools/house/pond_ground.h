@@ -76,9 +76,10 @@ struct GroundModel {
         double radius{}, height{}, tank{}, depth{}, collar{}, piston{}, stroke{}, aperture{}, seal{}, grate{};
         std::array<int,2> doors{-1,-1};   // the walker's door indices of the top and bottom gates
         double lock_l{}, tank_l{}, extension{}, target{};
-        double area() const;
-        double displacement() const;
-        double capacity() const;
+        // Defined here, not in the row: the house builder sizes the tank from them and does not link the row.
+        double area() const { return 3.14159265358979323846 * tank * tank; }
+        double displacement() const { return 3.14159265358979323846 * piston * piston * extension; }
+        double capacity() const { return 1000. * area() * depth; }
     };
     struct Aquarium {
         bool installed{};
