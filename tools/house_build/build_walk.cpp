@@ -141,6 +141,13 @@ Scene read_scene(const HouseBuild& h) {
     std::size_t last_instance_count{}, last_instance_first{};
     bool camera = false;
     std::vector<int> avatar_poses;
+    std::vector<std::pair<int, Mat>> soil_poses;   // a dig bank's cells and spoil tiles, placed once the pose table exists
+    std::set<int> ground_soil;                     // the poses of the ground's soil boxes
+    // A box of the ground's pool that shows nothing: where it stands, high above the lot, nothing meets it. The ground
+    // (pond_ground) places each one by an edit when a cell or a piece of turf is to show through it.
+    Mat ground_buried{};
+    for (std::size_t k = 0; k < 4; ++k) ground_buried[k * 5] = 1.f;
+    ground_buried[13] = 1024.f;
     const auto vec = [](std::istream& row, Vec& v) { row >> v[0] >> v[1] >> v[2]; };
     const auto more = [](std::istream& row) { return bool(row >> std::ws) && !row.eof(); };
     for (const auto& [key, rest] : h.ordered) {
@@ -224,6 +231,45 @@ Scene read_scene(const HouseBuild& h) {
             row >> count;
             if (count < 1) throw std::runtime_error("Missing Studio pose table");
             state.poses.assign(std::size_t(count), identity);
+        } else if (key == "excavation_cell") {
+            // A dig bank's cell (engine_toy house_excavation): a unit box that its pose sizes and places. Every cell
+            // starts full, in its place in the bank behind its wall.
+            int pose{};
+            Vec center{}, size{};
+            row >> pose;
+            vec(row, center);
+            vec(row, size);
+            if (!row || pose <= 0 || !(size[0] > 0 && size[1] > 0 && size[2] > 0))
+                throw std::runtime_error("Invalid excavation cell");
+            Mat soil{};
+            for (std::size_t k = 0; k < 3; ++k) {
+                soil[k * 5] = float(size[k]);
+                soil[12 + k] = float(center[k]);
+            }
+            soil[15] = 1.f;
+            soil_poses.emplace_back(pose, soil);
+        } else if (key == "pond_terrain_cell" || key == "grade_piece") {
+            // The ground's pools: a cell's soil box and its water box; a piece of turf and the piece of subsoil under
+            // it. None shows anything until the ground says so.
+            int first{}, second{};
+            if (!(row >> first >> second) || first <= 0 || second <= 0) throw std::runtime_error("Invalid ground pool poses");
+            soil_poses.emplace_back(first, ground_buried);
+            soil_poses.emplace_back(second, ground_buried);
+            if (key == "pond_terrain_cell") ground_soil.insert(first);
+        } else if (key == "tunnel_lumber") {
+            // A shoring frame's three timbers: no tunnel is shored yet.
+            std::size_t item{};
+            std::array<int, 3> timbers{};
+            if (!(row >> item >> timbers[0] >> timbers[1] >> timbers[2])) throw std::runtime_error("Invalid tunnel lumber");
+            for (int pose : timbers) {
+                if (pose <= 0) throw std::runtime_error("Invalid tunnel lumber");
+                soil_poses.emplace_back(pose, ground_buried);
+            }
+        } else if (key == "excavation_spoil") {
+            // A spoil tile on the lawn above a bank: nothing has been dug, so there is no mound to show.
+            int pose{};
+            if (!(row >> pose) || pose <= 0) throw std::runtime_error("Invalid excavation spoil tile");
+            soil_poses.emplace_back(pose, studio::machines::pose_hidden());
         } else if (key == "map_avatar_pose") {
             int slot{},pose{};
             if(!(row>>slot>>pose) || slot<0 || pose<=0)throw std::runtime_error("Invalid avatar body pose");
@@ -294,6 +340,14 @@ Scene read_scene(const HouseBuild& h) {
         if(!valid_pose(pose))throw std::runtime_error("Avatar body has no pose");
         state.poses[std::size_t(pose)]=studio::machines::pose_hidden();
     }
+    for (const auto& [pose, soil] : soil_poses) {
+        if (!valid_pose(pose)) throw std::runtime_error("Excavation soil has no pose");
+        state.poses[std::size_t(pose)] = soil;
+    }
+    // A soil box holds the feet up by its top and stops them at its sides, at whatever height its cell's soil stands:
+    // it is a box in the way, not a floor laid at one level.
+    for (auto& box : state.colliders)
+        if (ground_soil.contains(box.pose)) box.surface = false;
     for (const auto& surface : state.surfaces)
         if (!valid_pose(surface.pose)) throw std::runtime_error("Invalid garden support pose");
     for (const auto& box : state.colliders)
@@ -687,6 +741,10 @@ void lay_walker(HouseBuild& h) {
             ? "@"+walk_board.substr(0,walk_board.rfind('.'))+".pather.pather:pond door openings" : at+"13";
         h.cable(opening_source+" > @Pond ground.pond_ground:6", "bytes 8 slots 4 type abstract-tensor dtype 16");
         h.cable("@Pond ground.pond_ground:12 > " + at + "11", "bytes 4 slots 4");
+        // The ground's boxes are the walker's: each shown cell's soil and water, the turf round the cuts, and how deep
+        // the walker's world goes.
+        h.cable("@Pond ground.pond_ground:walker edits > " + at + "edits",
+                "bytes " + std::to_string(sizeof(studio::machines::WalkEdit)) + " slots 512 empty skip");
     }
     if (placed(h, "Heavens") >= 0) {
         if (placed(h, "House power work") >= 0)

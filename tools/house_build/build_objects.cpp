@@ -1068,7 +1068,19 @@ void lay_control_desk(HouseBuild& h) {
     const auto actor_from="@"+walker+".walk_collide:actor use ray";
     const auto actor_inventory="@"+inventory+".inventory:actor pickup";
     const auto actor_return="@"+walker+".walk_collide:actor unclaimed use";
-    if (!walker.empty() && !inventory.empty())
+    // The ground is the hand's last taker before the walker's doors: with the shovel held, a use aimed at soil, at
+    // turf or at the pond's liner is the ground's, and any other goes on. The inventory tells it what is held, and
+    // passes it a pull of the trigger that fired nothing (the shovel's trigger fills).
+    NodusHeadlessGraph* ground_canvas = nullptr;
+    const bool ground = !walker.empty() && !inventory.empty() &&
+                        nodus_headless_find_place(h.top, "@Pond ground", &ground_canvas) >= 0;
+    if (ground) {
+        h.cable("@"+inventory+".inventory:unclaimed use > @Pond ground.pond_ground:use ray",ray_contract+" empty skip");
+        h.cable("@Pond ground.pond_ground:unclaimed use > "+to_walker,ray_contract);
+        h.cable("@"+inventory+".inventory:selected item > @Pond ground.pond_ground:hand item","bytes 8 slots 1 keep 1 empty skip");
+        h.cable("@"+inventory+".inventory:unclaimed fire > @Pond ground.pond_ground:trigger",
+                "bytes "+std::to_string(sizeof(studio::machines::AdmittedFire))+" slots 8 empty skip");
+    } else if (!walker.empty() && !inventory.empty())
         h.cable("@"+inventory+".inventory:unclaimed use > "+to_walker,ray_contract);
     if(actor_uses&&!inventory.empty())
         h.cable("@"+inventory+".inventory:actor unclaimed use > "+actor_return,actor_contract);
@@ -1190,6 +1202,11 @@ void lay_control_desk(HouseBuild& h) {
             const int code=action_index(light_source_actions,action);
             if(code<0)continue;
             route(face,"@"+compute.at("nodus.studio.light.panel")+".light_panel_out:"+std::to_string(2+code),std::int64_t(1));
+        } else if (machine=="power") {
+            // A rear rocker: a press is a packet to its machine's power board, the latch's switch pin.
+            const auto board=rocker_board(h,owner);
+            if(board.empty() || drag)continue;
+            route(face,"@"+board+".power_latch:switch",std::int32_t(1));
         } else if (machine=="blueprint" && !blueprint.empty()) {
             const int code=action_index(blueprint_actions,action);
             if(code<0)continue;
