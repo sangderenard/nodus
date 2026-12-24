@@ -92,16 +92,17 @@ void TensorStateLibraryTool::configure(std::uint64_t ram_budget_bytes,
 }
 // Saved state: the row's settings (magic "TSL1", version 3, RAM budget, include_gpu, device budget count, device budgets,
 // then its worker targets and its order port names: the ports a canvas cables, so a loaded library has them again).
-// Version 1 (budgets only) still loads. Version 6 adds each law's levels and the level and routing numbers; a library
-// that has none of them is written as the version it was before.
+// Version 1 (budgets only) still loads. Version 6 adds each law's levels and the level, routing and time budget numbers;
+// a library that has none of them is written as the version it was before.
 namespace {
 constexpr std::uint32_t kTensorLibrarySettingsMagic=0x314c5354,kTensorLibrarySettingsVersion=6;
+constexpr std::uint64_t kLongestBudgetNs=3600ull*1000000000ull;   // an hour
 }
 bool TensorStateLibraryTool::serialize(OutputArchive& out) const {
     std::lock_guard<std::mutex> lock(mutex_);
     auto u32=[&](std::uint32_t v){return out.write(&v,sizeof(v));};
     auto u64=[&](std::uint64_t v){return out.write(&v,sizeof(v));};
-    const bool levelled=!level_now_.empty() || law_trial_!=1 || !lean_.empty() ||
+    const bool levelled=!level_now_.empty() || law_trial_!=1 || !lean_.empty() || !budget_ns_.empty() ||
         std::ranges::any_of(laws_,[](const auto& law){return !law.second.levels.empty();});
     const auto version=levelled?kTensorLibrarySettingsVersion:!laws_.empty()?5u:order_replies_.empty()?3u:4u;
     if(!u32(kTensorLibrarySettingsMagic)||!u32(version)||
@@ -149,6 +150,8 @@ bool TensorStateLibraryTool::serialize(OutputArchive& out) const {
         for(const auto& [program,level]:level_now_)if(!u64(program) || !u64(level))return false;
         if(!u64(lean_.size()))return false;
         for(const auto& [target,lean]:lean_)if(!u64(target) || !u32(lean))return false;
+        if(!u64(budget_ns_.size()))return false;
+        for(const auto& [program,ns]:budget_ns_)if(!u64(program) || !u64(ns))return false;
     }
     return true;
 }
@@ -227,6 +230,7 @@ bool TensorStateLibraryTool::deserialize(InputArchive& in) {
     std::uint32_t trial=1;
     std::map<std::uint64_t,std::uint64_t> stripped;
     std::map<std::uint64_t,std::uint32_t> leans;
+    std::map<std::uint64_t,std::uint64_t> back_in;
     if(version>=6) {
         const auto places=[&](std::vector<std::uint32_t>& all){
             std::uint32_t held=0;
@@ -255,6 +259,12 @@ bool TensorStateLibraryTool::deserialize(InputArchive& in) {
             if(!u64(target) || !u32(lean) || !lean)return false;
             leans[target]=lean;
         }
+        if(!u64(held) || held>1024)return false;
+        for(std::uint64_t i=0;i<held;++i) {
+            std::uint64_t program=0,ns=0;
+            if(!u64(program) || !u64(ns) || !ns || ns>kLongestBudgetNs)return false;
+            back_in[program]=ns;
+        }
     }
     configure(ram,std::move(budgets),gpu!=0);
     if(version>=2){
@@ -265,7 +275,7 @@ bool TensorStateLibraryTool::deserialize(InputArchive& in) {
     if(!configure_laws(std::move(laws),at_once,patience) || !configure_order_replies(std::move(replies)))return false;
     std::lock_guard lock(cycle_mutex_);
     if(!trial || trial>65536)return false;
-    law_trial_=trial;level_now_=std::move(stripped);lean_=std::move(leans);
+    law_trial_=trial;level_now_=std::move(stripped);lean_=std::move(leans);budget_ns_=std::move(back_in);
     return true;
 }
 
@@ -687,6 +697,7 @@ bool TensorStateLibraryTool::configure_laws(std::vector<Law> laws,std::uint32_t 
     laws_=std::move(named);law_at_once_=at_once;law_patience_ms_=patience_ms;
     law_timings_.clear();whole_only_.clear();
     std::erase_if(level_now_,[&](const auto& entry){return entry.first && !laws_.contains(entry.first);});
+    std::erase_if(budget_ns_,[&](const auto& entry){return entry.first && !laws_.contains(entry.first);});
     return true;
 }
 bool TensorStateLibraryTool::law_only(std::uint64_t program) const {
@@ -745,6 +756,49 @@ std::uint64_t TensorStateLibraryTool::order_level_locked(const WorkPacket& packe
     if(now==level_now_.end())return 0;
     return std::min({now->second,packet[7],std::uint64_t(law->second.levels.size())});
 }
+bool TensorStateLibraryTool::set_budget_locked(std::uint64_t program,std::uint64_t ns) {
+    if((program && !laws_.contains(program)) || ns>kLongestBudgetNs)return false;
+    if(ns)budget_ns_[program]=ns;
+    else budget_ns_.erase(program);
+    return true;
+}
+bool TensorStateLibraryTool::set_budget(std::uint64_t program,std::uint64_t ns) {
+    std::lock_guard lock(cycle_mutex_);
+    return set_budget_locked(program,ns);
+}
+std::uint64_t TensorStateLibraryTool::budget_now(std::uint64_t program) const {
+    std::lock_guard lock(cycle_mutex_);
+    auto budget=budget_ns_.find(program);
+    if(budget==budget_ns_.end())budget=budget_ns_.find(0);
+    return budget==budget_ns_.end()?0:budget->second;
+}
+// Under a budget an order leaves at the least stripped level its worker is expected to give it back in time. `level`
+// and `target` come in as the Level number and the choice of worker at that level leave them. While that worker's own
+// answers at the level say one more order would be back later than the budget, the order is cut one level further, as
+// far as its work packet allows and its law lists, and the worker is chosen again for that level. A level the worker
+// has not yet answered is where this stops: it is tried before anything is cut further, so nothing is cut on no
+// knowledge. A worker that runs this program whole only is left as it is. Nothing is remembered: the next order is
+// weighed afresh, so orders leave whole again as soon as the worker is expected back in time.
+void TensorStateLibraryTool::budget_level_locked(const WorkPacket& packet,std::uint64_t& level,std::uint64_t& target) {
+    const auto law=laws_.find(packet[6]);
+    auto budget=budget_ns_.find(packet[6]);
+    if(budget==budget_ns_.end())budget=budget_ns_.find(0);
+    if(law==laws_.end() || budget==budget_ns_.end())return;
+    const auto deepest=std::min(packet[7],std::uint64_t(law->second.levels.size()));
+    while(level<deepest && law_target(target)) {
+        const std::pair<std::uint64_t,std::uint64_t> whole_key{target,packet[6]};
+        if(whole_only_.contains(whole_key))return;
+        const LawKey key{target,packet[6],level};
+        const auto own=law_timings_.find(key);
+        if(own==law_timings_.end() || !own->second.count)return;
+        const auto at=target;
+        const auto out=static_cast<std::uint64_t>(std::count_if(sent_at_.begin(),sent_at_.end(),
+            [at](const auto& work){return work.second.target==at;}));
+        if(law_wait_locked(target,packet[6],level,out).ns<=budget->second)return;
+        ++level;
+        if(!packet[5])target=choose_target_locked(packet[6],packet[2],level);
+    }
+}
 // What the answers of one law worker say of one more order sent to it now. Each answer kept is how many orders were out
 // at that worker ahead of it when it left, and how long it was away. The line through them gives `alone`, the time with
 // none ahead (the trip and the work), and `each`, what every order ahead adds: a worker with many threads adds little,
@@ -796,6 +850,9 @@ void TensorStateLibraryTool::tell_locked(std::uint64_t target,std::uint64_t prog
     auto now=level_now_.find(program);
     if(now==level_now_.end())now=level_now_.find(0);
     state.level_now=now==level_now_.end()?0:now->second;
+    auto budget=budget_ns_.find(program);
+    if(budget==budget_ns_.end())budget=budget_ns_.find(0);
+    state.budget_ns=budget==budget_ns_.end()?0:budget->second;
     if(const auto lean=lean_.find(target);lean!=lean_.end())state.lean=lean->second;
     if(const auto silent=law_silent_.find(target);silent!=law_silent_.end() && std::chrono::steady_clock::now()<silent->second)
         state.silent=1;
@@ -823,8 +880,9 @@ void TensorStateLibraryTool::send_laws_locked(ToolStackContext& context) {
     for(auto at=work_queue_.begin();at!=work_queue_.end();) {
         const WorkPacket packet=*at;
         const auto law=laws_.find(packet[6]);
-        const auto stripped=order_level_locked(packet);
-        const auto target=law==laws_.end()?0:packet[5]?packet[5]:choose_target_locked(packet[6],packet[2],stripped);
+        std::uint64_t stripped=order_level_locked(packet);
+        std::uint64_t target=law==laws_.end()?0:packet[5]?packet[5]:choose_target_locked(packet[6],packet[2],stripped);
+        budget_level_locked(packet,stripped,target);   // further, where a time budget asks it
         const auto port=std::find(worker_targets_.begin(),worker_targets_.end(),target);
         if(!law_target(target) || port==worker_targets_.end() || law_full_.contains(target)){++at;continue;}
         // The level it leaves at, and with it which of the law's inputs go and which of its outputs come back.
@@ -1197,6 +1255,8 @@ bool TensorStateLibraryTool::cycle_step(ToolStackContext& context) {
                     result=set_level_locked(request[3],request[4])?Result::Ok:Result::Invalid;
                 else if(asked==Operation::Route)
                     result=set_route_locked(request[3],request[4],request[5])?Result::Ok:Result::Invalid;
+                else if(asked==Operation::Budget)
+                    result=set_budget_locked(request[3],request[4])?Result::Ok:Result::Invalid;
                 else {
                     const std::uint64_t n=bytes.size()-sizeof(request);
                     const std::uint64_t shape[1]={n?n:1};

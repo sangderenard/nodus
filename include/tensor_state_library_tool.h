@@ -47,7 +47,7 @@ public:
     enum class Operation : std::uint64_t {
         Card=1, Put=2, Remove=3, Status=4, ChooseResident=5,
         Pin=6, Unpin=7, Write=8, WriteRegion=9, Scatter=10, Allocate=11,
-        Level=12, Route=13
+        Level=12, Route=13, Budget=14
     };
     enum class Result : std::uint64_t {
         Ok=0, Invalid=1, CardUnknown=2, Quota=3, StateConflict=4,
@@ -91,12 +91,16 @@ public:
     // sending its states on the same wire as its work has them applied in the order it sent them, before the work
     // that reads them. A packet's result leaves on the "settled" pin as {card, address, 0, result}.
     //
-    // Level and Route are taken as request packets only, and need no card. They set the numbers that law orders are
-    // cut and routed by, on the running row, and are saved with it:
+    // Level, Route and Budget are taken as request packets only, and need no card. They set the numbers that law orders
+    // are cut and routed by, on the running row, and are saved with it:
     //   Level  request[3] a law's program (0: every law), request[4] the level its orders are stripped to now (0: whole).
     //          An order is stripped no further than its own work packet allows or its law's record lists.
     //   Route  request[4] names the number and request[5] is its value (RouteNumber): 1 trial, 2 at once, 3 patience in
     //          ms, all with request[3] 0; 4 lean, with request[3] the law worker's target.
+    //   Budget request[3] a law's program (0: every law), request[4] the time in ns an order of it should be back in
+    //          (0: none). Under a budget the library strips by itself: an order whose worker's answers say it would be
+    //          back later is cut one level further, and so on, within what Level, its work packet and its law allow.
+    //          When the worker is quick enough again its orders leave whole again.
     // Each settles as {card, request[3], 0, Ok or Invalid}.
     const char* id_cstr() const noexcept override {return "nodus.tensor.state.library";}
     const char* name_cstr() const noexcept override {return "Tensor state library";}
@@ -164,6 +168,8 @@ public:
     bool set_level(std::uint64_t program,std::uint64_t level);
     std::uint64_t level_now(std::uint64_t program) const;
     bool set_route(std::uint64_t target,RouteNumber which,std::uint64_t value);
+    bool set_budget(std::uint64_t program,std::uint64_t ns);
+    std::uint64_t budget_now(std::uint64_t program) const;
     // What the library knows of one law worker for one program at one level: the numbers the choice of worker is made
     // from. Said on the "workers" port (a library with laws has it, after its other ports) each time an answer changes
     // them; what nobody takes is dropped.
@@ -178,8 +184,9 @@ public:
         std::uint64_t level_now=0;  // the level this program's orders are stripped to now
         std::uint64_t lean=1000;    // the weight on wait_ns when workers are compared, per mille
         std::uint64_t silent=0;     // 1 while the worker is passed over for leaving work unanswered
+        std::uint64_t budget_ns=0;  // the time an order of this program should be back in; 0: none
     };
-    static_assert(sizeof(WorkerState)==12*sizeof(std::uint64_t));
+    static_assert(sizeof(WorkerState)==13*sizeof(std::uint64_t));
     // Settled: each finished work packet {card, base, work id, status} (status 0 done, otherwise the terminal
     // failure), and each request packet's {card, address, 0, result}, for whoever ordered it.
     using Settled = std::array<std::uint64_t,4>;
@@ -424,10 +431,13 @@ private:
     bool set_level_locked(std::uint64_t program,std::uint64_t level);
     bool set_route_locked(std::uint64_t target,std::uint64_t which,std::uint64_t value);
     std::uint64_t order_level_locked(const WorkPacket& packet) const;
+    bool set_budget_locked(std::uint64_t program,std::uint64_t ns);
+    void budget_level_locked(const WorkPacket& packet,std::uint64_t& level,std::uint64_t& target);
     struct LawWait {std::uint64_t samples=0,alone_ns=0,each_ns=0,work_ns=0,ns=0;};
     LawWait law_wait_locked(std::uint64_t target,std::uint64_t program,std::uint64_t level,std::uint64_t out) const;
     void tell_locked(std::uint64_t target,std::uint64_t program,std::uint64_t level);
     std::map<std::uint64_t,std::uint64_t> level_now_;   // program (0: every law) -> the level its orders are stripped to now
+    std::map<std::uint64_t,std::uint64_t> budget_ns_;   // program (0: every law) -> the time its orders should be back in
     std::uint32_t law_trial_=1;
     std::map<std::uint64_t,std::uint32_t> lean_;         // law target -> per mille, where it is not 1000
     // (target, program): that worker answered that it has not the level an order was cut to, so it is sent this program whole.

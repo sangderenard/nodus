@@ -10,6 +10,8 @@
 //     are measured a burst stays with the near one; `lean` and `at once` change the route on the running row
 //   5 levels and the routing numbers are saved with the row and come back the same; settings without them are the
 //     version they were; no tensor is left
+//   6 a time budget is a number set by a request packet: an order its worker's answers say would be back later leaves
+//     one level further stripped, never further than its work packet allows; with time enough it leaves whole again
 #include "nodus_work_records.h"   // first: winsock2.h before windows.h
 #include "law_worker.h"
 #include "tensor_state_library_tool.h"
@@ -337,6 +339,42 @@ int main(int argc, char** argv) {
         CHECK(rig.way[0].whole == 14 && rig.way[1].whole == 4 && rig.library.cycle_counts().queued == 1);
         CHECK(until(rig, 5) && !rig.library.cycle_counts().queued && !rig.library.cycle_counts().outstanding && !rig.library.cycle_counts().failed);
         CHECK(held(rig, kBase + 3, each(a, b, 3, 0)) && held(rig, kBase + 4, each(a, b, 3, 1)));
+        close_rig(rig);
+    }
+    {
+        // 6: the budget. Orders go to the near worker, which lists the level.
+        Rig rig;
+        constexpr uint64_t kHour = 3600ull * 1000000000ull;
+        CHECK(make(rig, law, true, Clock::duration::zero()));
+        CHECK(ask(rig, request(8, kBase, bytes_of(a))) == 0 && ask(rig, request(8, kBase + 1, bytes_of(b))) == 0 &&
+              ask(rig, request(8, kBase + 2, bytes_of(three))) == 0);
+        CHECK(ask(rig, request(14, kProgram + 1, {}, 1000)) == uint64_t(Library::Result::Invalid));   // no law here
+        CHECK(ask(rig, request(14, kProgram, {}, kHour + 1)) == uint64_t(Library::Result::Invalid) && !rig.library.budget_now(kProgram));
+        CHECK(ask(rig, request(14, kProgram, {}, 1)) == 0 && rig.library.budget_now(kProgram) == 1);
+        turn(rig, {order(50, kNear, 1)});   // nothing is known of the worker yet: nothing is cut
+        CHECK(until(rig, 1) && rig.way[0].whole == 1 && !rig.way[0].cut);
+        CHECK(held(rig, kBase + 3, each(a, b, 3, 0)) && held(rig, kBase + 4, each(a, b, 3, 1)));
+        rig.settled.clear();
+        turn(rig, {order(51, kNear, 1)});   // its answer took longer than 1 ns: the next order is cut
+        CHECK(until(rig, 1) && rig.way[0].whole == 1 && rig.way[0].cut == 1);
+        CHECK(held(rig, kBase + 3, each(a, b, 3, 2)) && held(rig, kBase + 4, each(a, b, 3, 1)));
+        CHECK(rig.said.back().level == 1 && rig.said.back().budget_ns == 1 && !rig.said.back().level_now);
+        rig.settled.clear();
+        turn(rig, {order(52, kNear, 0)});   // work that allows no stripping is whole under any budget
+        CHECK(until(rig, 1) && rig.way[0].whole == 2 && rig.way[0].cut == 1 && held(rig, kBase + 3, each(a, b, 3, 0)));
+        rig.settled.clear();
+        CHECK(ask(rig, request(14, kProgram, {}, kHour)) == 0);
+        turn(rig, {order(53, kNear, 1)});   // time enough: whole again
+        CHECK(until(rig, 1) && rig.way[0].whole == 3 && rig.way[0].cut == 1 && rig.said.back().budget_ns == kHour);
+        MemoryOutputArchive saved, again;
+        uint32_t version = 0;
+        CHECK(rig.library.serialize(saved) && saved.bytes.size() >= 8);
+        if (saved.bytes.size() >= 8) std::memcpy(&version, saved.bytes.data() + 4, sizeof(version));
+        Library reopened;
+        MemoryInputArchive in(saved.bytes);
+        CHECK(version == 6 && reopened.deserialize(in) && reopened.serialize(again) && again.bytes == saved.bytes &&
+              reopened.budget_now(kProgram) == kHour);
+        CHECK(ask(rig, request(14, kProgram, {}, 0)) == 0 && !rig.library.budget_now(kProgram));
         close_rig(rig);
     }
     {
