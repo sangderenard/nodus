@@ -2399,8 +2399,12 @@ private:
         if (frame.sun) live_shadow_dirty_ = now, live_dirty_ = true;
         const auto first = std::size_t(wall_ ? 2 : 1);
         const auto points = preview_lights_.size() > first ? std::span(preview_lights_).subspan(first) : std::span<const StudioLight>{};
+        // Marble Studio Phong reads these pictures and a live shader does not: while one draws the feed they are not
+        // drawn, and what would have redrawn them is kept for the next Studio frame.
+        const bool studio_draws = !live_ || panel_.shader == phong_shader_studio;
+        if (!studio_draws && density_changed) live_sources_valid_ = false;
         // Keep the complete map during motion and refresh it when casters settle.
-        if (panel_.full_shadows && !points.empty() && loc(phong_,"uLiveFirstPoint") >= 0 &&
+        if (studio_draws && panel_.full_shadows && !points.empty() && loc(phong_,"uLiveFirstPoint") >= 0 &&
             (!live_sources_valid_ || density_changed ||
              (live_dirty_ && now-live_shadow_dirty_ >= std::chrono::milliseconds(150))))
             append_point_shadow_views(frame.views,points);
@@ -2838,9 +2842,10 @@ void main(){
         }
         const auto& live_lights = *shadows.lights;
         const auto fixed = std::min<std::size_t>(wall_ ? 2 : 1,live_lights.size());
-        if (passes.shadows) update_live_shadows(shadows,first_view);
+        const bool live_draws = live_ && panel_.shader != phong_shader_studio;
+        if (passes.shadows && !live_draws) update_live_shadows(shadows,first_view);
         stamp(2);
-        if (live_ && panel_.shader != phong_shader_studio) {
+        if (live_draws) {
             draw_live(target,width,height,plan,camera,blur,signs,project_wall);
             return;
         }
