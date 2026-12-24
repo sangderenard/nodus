@@ -122,7 +122,37 @@ static void over(const char* name, const Path& path, double least_part, int repa
     CHECK(full / took >= least_part);
 }
 
+// A side with no peer yet goes on saying hello to the broker for as long as its rendezvous lives, whatever its punch
+// timeout is; past that it closes. (Two sides that each gave up after their timeout and came back later in turns never
+// met: each found only the other's abandoned attempt.)
+static void waits() {
+    UdpSocket broker;
+    const auto side = [&](uint64_t life) {
+        UdpTarget t;
+        t.broker_host = "127.0.0.1"; t.broker_port = broker.local_port(); t.prefix = "wait";
+        t.role = Role::Host; t.timeout_ms = 300; t.expires_at = uint64_t(std::time(nullptr)) + life;
+        for (auto& b : t.link_id) b = uint8_t(life);
+        return std::make_unique<UdpCore>(t, 1 << 20, 64 << 20);
+    };
+    auto patient = side(60), brief = side(2);
+    int hellos = 0;
+    const auto began = Clock::now();
+    const auto since = [&] { return std::chrono::duration<double>(Clock::now() - began).count(); };
+    bool patient_at_one = false, brief_at_one = false;
+    while (since() < 4.5) {
+        uint8_t d[2048]; uint32_t ip; uint16_t port;
+        for (int n; (n = broker.receive(d, sizeof(d), ip, port)) > 0;) if (n >= 38 && d[8] == 60) ++hellos;
+        patient->pump(); brief->pump();
+        if (since() > 1.0 && since() < 1.2) { patient_at_one = !patient->closed(); brief_at_one = !brief->closed(); }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    std::printf("waiting at the broker: after 1 s (punch timeout 0.3 s) both sides still say hello: %d %d; %d hellos in 4.5 s; "
+                "the 2 s rendezvous closed: %d, the 60 s one: %d\n", patient_at_one, brief_at_one, hellos, brief->closed(), patient->closed());
+    CHECK(patient_at_one && brief_at_one && hellos >= 6 && brief->closed() && !patient->closed());
+}
+
 int main() {
+    waits();
     over("clean, 30 ms each way", {4, 30, 0, 200}, 0.5);
     over("short queue", {4, 30, 0, 40}, 0.4);
     over("one in 200 lost", {4, 30, 0.005, 200}, 0.25);

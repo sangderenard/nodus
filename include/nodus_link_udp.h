@@ -36,6 +36,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <ctime>
 #include <future>
 #include <map>
 
@@ -266,7 +267,9 @@ struct UdpTarget {
     uint64_t expires_at = 0;
     Key key{};                      // this side's rendezvous key K
     uint64_t account = 0;
-    int timeout_ms = 15000;         // from start to an open path (hello, intro and punch together)
+    int timeout_ms = 15000;         // from the introduction to an open path (the punch). Before the introduction this
+                                    // side says hello for as long as its rendezvous lives (expires_at): the other side
+                                    // may come at any time in it, and a side that gave up early would not be there.
 };
 
 // The rendezvous key of one hello, from the broker's key (link_broker.py rendezvous_key): for a side that holds it.
@@ -308,7 +311,7 @@ public:
         receive_all(now);
         if (closed()) return;
         if (state_ == State::Hello) {
-            if (late(now)) { fail("no introduction from the broker"); return; }
+            if (unmet(now)) { fail("no introduction from the broker"); return; }
             if (now - last_hello_ >= std::chrono::milliseconds(kUdpHelloMs)) { send_hello(); last_hello_ = now; }
         } else if (state_ == State::Punching) {
             if (late(now)) { fail("hole punching timed out"); return; }
@@ -379,6 +382,8 @@ private:
     };
 
     bool late(Clock::time_point now) const { return now - start_ > std::chrono::milliseconds(t_.timeout_ms); }
+    // Waiting at the broker ends with the rendezvous: past expires_at the broker refuses this side's hello anyway.
+    bool unmet(Clock::time_point now) const { return t_.expires_at ? uint64_t(std::time(nullptr)) >= t_.expires_at : late(now); }
     void fail(const char* why) { if (!why_ || state_ != State::Closed) why_ = why; state_ = State::Closed; }
     uint8_t peer_role() const { return t_.role == Role::Host ? uint8_t(Role::Dialer) : uint8_t(Role::Host); }
 
