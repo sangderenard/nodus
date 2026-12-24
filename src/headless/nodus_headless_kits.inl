@@ -268,59 +268,78 @@ extern "C" int32_t nodus_headless_kit_state(NodusHeadlessGraph* g, const char* l
     for (const auto& p : k.plan.ports) roots.insert(p.link);
     int32_t up = 0;
     for (const auto& r : roots) up += linked(r);
+    // A request that waits for the cables to empty, or was refused, is the kit's too (hand_kit).
+    int32_t hands = k.handed;
+    std::string told = k.said;
+    {
+        std::lock_guard<std::mutex> lock(top->kit_mu);
+        for (const auto& w : top->kit_waits) {
+            if (w.key != k.key || w.link != link_id) continue;
+            if (w.state == "waiting") hands = w.hand == 1 ? 2 : 3;
+            told = w.why;
+        }
+    }
     if (out_key) *out_key = k.key;
-    if (out6) { const int32_t v[6] = {int32_t(k.stage), int32_t(roots.size()), up, k.handed, k.lifted, int32_t(k.tables.size())}; std::copy(v, v + 6, out6); }
-    if (said && said_capacity > 0) std::snprintf(said, size_t(said_capacity), "%s", k.said.c_str());
+    if (out6) { const int32_t v[6] = {int32_t(k.stage), int32_t(roots.size()), up, hands, k.lifted, int32_t(k.tables.size())}; std::copy(v, v + 6, out6); }
+    if (said && said_capacity > 0) std::snprintf(said, size_t(said_capacity), "%s", told.c_str());
     return 1;
 }
 
-extern "C" int32_t nodus_headless_hand_kit(NodusHeadlessGraph* g, const char* link_id, uint64_t key, int32_t hand, char* error, int32_t error_capacity) {
-    const auto fail = [&](const std::string& why) {
-        if (error && error_capacity > 0) std::snprintf(error, size_t(error_capacity), "%s", why.c_str());
-        return 0;
-    };
-    NodusHeadlessGraph* top = top_of(g);
-    nodus::work::KitPlantSettings s;
-    KitAt at;
-    if (!top || !link_id || !find_kit(top, link_id, key, s, at)) return fail("no such kit");
+namespace {
+
+// A kit that waits to change hands is refused after this many ticks (hand_kit).
+constexpr uint64_t kKitWaitTicks = 600;
+
+// The cables that move when a kit changes hands: the group's own onto the roots (handing over), or the roots' back onto the
+// group. `moving` is the tables those cables are at; `fed` the tables that supply them (the group's, or the roots' sending
+// tables), whose supply is pinched while the change waits.
+struct KitCables { std::set<int32_t> moving; std::vector<RowPlace> fed; };
+KitCables kit_cables(NodusHeadlessGraph* canvas, const nodus::work::Kit& k, bool hand) {
+    KitCables c;
+    if (hand) {
+        for (const int32_t t : k.tables) { c.moving.insert(t); c.fed.push_back({canvas, t, 0, std::string()}); }
+        return c;
+    }
+    for (const auto& p : k.plan.ports)
+        for (const bool sending : {true, false}) {
+            const int32_t t = module_by_label(canvas, "link " + p.link + (sending ? " bulk send" : " bulk receive"));
+            if (t < 0) continue;
+            c.moving.insert(t);
+            if (sending) c.fed.push_back({canvas, t, 0, std::string()});
+        }
+    return c;
+}
+
+// The packets waiting on the cables at those tables, in every cable of the canvas; -1 when the canvas is not in the
+// topology. A moved cable starts empty, so these would be lost. (What is still inside the other instance, or on its way
+// to or from it, cannot be seen from here: for a kit taken back, the home ends of its roots are all that is looked at.)
+int64_t kit_waiting(NodusHeadlessGraph* top, const PolicyTopology& topology, NodusHeadlessGraph* canvas, const std::set<int32_t>& moving) {
+    const auto at = std::find(topology.canvases.begin(), topology.canvases.end(), canvas);
+    if (at == topology.canvases.end()) return -1;
+    int64_t waiting = 0;
+    for (int32_t e = 0, n = nodus_headless_get_edge_count(canvas); e < n; ++e) {
+        GP_CanvasEdgeDesc d{};
+        int32_t type_id = 0;
+        PolicyPath path;
+        if (!nodus_headless_get_edge(canvas, e, &d, &type_id) || (!moving.count(d.a_module) && !moving.count(d.b_module))) continue;
+        if (policy_path(top, topology, int32_t(at - topology.canvases.begin()), e, path) && path.fifo && path.slot >= 0) waiting += std::max(0, gp_table_edge_waiting(path.fifo, path.slot));
+    }
+    return waiting;
+}
+
+// The change of hands itself, with the canvas held and the cables that move empty (`how` as hand_kit's `hand`): the cables
+// are plugged into the roots, or back, the group's tables stopped, or started, and the planter told.
+bool change_hands(NodusHeadlessGraph* top, NodusHeadlessGraph* canvas, nodus::work::KitPlantSettings& s, const KitAt& at, int32_t how, std::string& why) {
     auto& k = s.kits[at.index];
-    NodusHeadlessGraph* canvas = nullptr;
-    if (nodus_headless_find_place(top, k.place.c_str(), &canvas) < 0 || !canvas) return fail("the group's canvas is gone");
-    const bool lift = hand == 2;
-    hand = hand == 1;
-    if (bool(hand) != k.handed) {
-        if (hand) {
-            if (k.stage != nodus::work::kKitLaid) return fail("its table is not laid there yet");
-            for (const auto& p : k.plan.ports) if (!linked(p.link)) return fail("root " + p.link + " is not linked yet");
-        }
-        PolicySuspension held;
-        const PolicyTopology topology(top, held);
-        held.hold(canvas);
-        if (!held.ok) return fail("the canvas's workers did not stop");
-        // A moved cable starts empty, so what waits on one would be lost: the group's own cables when it is handed over,
-        // its roots' when it is taken back. (What is still on its way through the other instance cannot be seen from here.)
-        {
-            std::set<int32_t> mine;
-            if (hand) mine.insert(k.tables.begin(), k.tables.end());
-            else for (const auto& p : k.plan.ports) for (const char* side : {" bulk send", " bulk receive"}) mine.insert(module_by_label(canvas, "link " + p.link + side));
-            const auto at = std::find(topology.canvases.begin(), topology.canvases.end(), canvas);
-            int64_t waiting = 0;
-            for (int32_t e = 0, n = at == topology.canvases.end() ? 0 : nodus_headless_get_edge_count(canvas); e < n; ++e) {
-                GP_CanvasEdgeDesc d{};
-                int32_t type_id = 0;
-                PolicyPath path;
-                if (!nodus_headless_get_edge(canvas, e, &d, &type_id) || (!mine.count(d.a_module) && !mine.count(d.b_module))) continue;
-                if (policy_path(top, topology, int32_t(at - topology.canvases.begin()), e, path) && path.fifo && path.slot >= 0) waiting += std::max(0, gp_table_edge_waiting(path.fifo, path.slot));
-            }
-            if (waiting) return fail(std::to_string(waiting) + (hand ? " tensors are still on their way through the group" : " tensors are still on their way to or from its roots") + "; it can change hands when its cables are empty");
-        }
+    const bool hand = how == 1, lift = how == 2;
+    if (hand != k.handed) {
         for (size_t p = 0; p < k.ends.size(); ++p) {
             const auto& e = k.ends[p];
             // An input's cable goes to the root's sending table, an output's comes from its receiving one; contact 0 either way.
             const int32_t root = module_by_label(canvas, "link " + k.plan.ports[p].link + (e.output ? " bulk receive" : " bulk send"));
-            if (root < 0) return fail("root " + k.plan.ports[p].link + " is not in the group's canvas");
+            if (root < 0) { why = "root " + k.plan.ports[p].link + " is not in the group's canvas"; return false; }
             const bool moved = hand ? move_cables(canvas, e.module, e.contact, root, 0, e.output) : move_cables(canvas, root, 0, e.module, e.contact, e.output);
-            if (!moved) return fail("its cables could not all be moved");
+            if (!moved) { why = "its cables could not all be moved"; return false; }
             if (hand) gp_canvas_set_module_batch(canvas->ctx, root, int32_t(k.plan.ports[p].slots));
         }
         for (const int32_t t : k.tables) nodus_headless_set_module_paused(canvas, t, hand);
@@ -328,8 +347,105 @@ extern "C" int32_t nodus_headless_hand_kit(NodusHeadlessGraph* g, const char* li
     }
     if (lift) k.lifted = true;
     else if (hand) k.lifted = false;
-    if (!write_kits(top, at.table, s)) return fail("the planter would not take the change");
-    std::fprintf(stderr, "[kit] %s %s\n", nodus::work::kit_name(key).c_str(), hand ? "handed over: its cables are on the roots" : lift ? "taken back and lifted" : "taken back");
+    if (!write_kits(top, at.table, s)) { why = "the planter would not take the change"; return false; }
+    std::fprintf(stderr, "[kit] %s %s\n", nodus::work::kit_name(k.key).c_str(), hand ? "handed over: its cables are on the roots" : lift ? "taken back and lifted" : "taken back");
+    return true;
+}
+
+// Each boundary while kits wait to change hands: when the cables that move are empty, the change; when the time is up, the
+// refusal. Either way the supply is let through again. Asked every 4 ticks, as the replacement of rows is.
+void serve_kits(NodusHeadlessGraph* top) {
+    if (top->parent) return;
+    std::lock_guard<std::mutex> lock(top->kit_mu);
+    bool due = false;
+    for (const auto& w : top->kit_waits) due = due || (w.state == "waiting" && (top->tick_id >= w.deadline || (top->tick_id - w.begun) % 4 == 0));
+    if (!due) return;
+    PolicySuspension held;
+    const PolicyTopology topology(top, held);
+    if (!held.ok) return;   // asked again at the next boundary: the supply stays pinched until then
+    for (auto& w : top->kit_waits) {
+        if (w.state != "waiting" || (top->tick_id < w.deadline && (top->tick_id - w.begun) % 4)) continue;
+        nodus::work::KitPlantSettings s;
+        KitAt at;
+        NodusHeadlessGraph* canvas = nullptr;
+        if (!find_kit(top, w.link, w.key, s, at)) { w.state = "refused"; w.why = "the kit is gone"; continue; }
+        auto& k = s.kits[at.index];
+        if (nodus_headless_find_place(top, k.place.c_str(), &canvas) < 0 || !canvas) { w.state = "refused"; w.why = "the group's canvas is gone"; continue; }
+        held.hold(canvas);
+        if (!held.ok) return;
+        const bool over = w.hand == 1;
+        const auto cables = kit_cables(canvas, k, over);
+        w.left = pinch_supply(top, topology, cables.fed, true);
+        const int64_t waiting = kit_waiting(top, topology, canvas, cables.moving);
+        if (waiting > 0 && top->tick_id < w.deadline) {
+            w.why = "waiting: " + std::to_string(waiting) + " tensors on its cables are to be used up first; refused at tick " + std::to_string(w.deadline);
+            continue;
+        }
+        // The supply is let through before any cable moves: a moved cable is a new one, which the pinch never reached.
+        pinch_supply(top, topology, cables.fed, false);
+        std::string why;
+        if (waiting != 0) why = std::to_string(waiting) + " tensors were still on its cables when " + std::to_string(w.deadline - w.begun) + " ticks were up";
+        else if (over && k.stage != nodus::work::kKitLaid) why = "its table is not laid there";
+        else if (over && std::any_of(k.plan.ports.begin(), k.plan.ports.end(), [](const auto& p) { return !linked(p.link); })) why = "a root is not linked";
+        else change_hands(top, canvas, s, at, w.hand, why);
+        w.state = why.empty() ? "done" : "refused";
+        w.why = why;
+    }
+    std::erase_if(top->kit_waits, [](const auto& w) { return w.state == "done"; });
+}
+
+} // namespace
+
+extern "C" int32_t nodus_headless_hand_kit(NodusHeadlessGraph* g, const char* link_id, uint64_t key, int32_t hand, char* error, int32_t error_capacity) {
+    const auto say = [&](const std::string& text) {
+        if (error && error_capacity > 0) std::snprintf(error, size_t(error_capacity), "%s", text.c_str());
+    };
+    const auto fail = [&](const std::string& why) { say(why); return 0; };
+    NodusHeadlessGraph* top = top_of(g);
+    nodus::work::KitPlantSettings s;
+    KitAt at;
+    if (!top || !link_id || !find_kit(top, link_id, key, s, at)) return fail("no such kit");
+    std::lock_guard<std::mutex> lock(top->kit_mu);
+    auto& k = s.kits[at.index];
+    NodusHeadlessGraph* canvas = nullptr;
+    if (nodus_headless_find_place(top, k.place.c_str(), &canvas) < 0 || !canvas) return fail("the group's canvas is gone");
+    const int32_t how = hand == 1 ? 1 : hand == 2 ? 2 : 0;
+    const bool over = how == 1;
+    const auto same = [&](const NodusHeadlessGraph::KitWait& w) { return w.key == key && w.link == link_id; };
+    // Asked the same again while it waits: the wait goes on.
+    for (const auto& w : top->kit_waits)
+        if (same(w) && w.state == "waiting" && w.hand == how) { say(w.why); return 2; }
+    PolicySuspension held;
+    const PolicyTopology topology(top, held);
+    held.hold(canvas);
+    if (!held.ok) return fail("the canvas's workers did not stop");
+    // Asked the other way while it waits: that wait is withdrawn, and its supply let through.
+    for (const auto& w : top->kit_waits)
+        if (same(w) && w.state == "waiting") pinch_supply(top, topology, kit_cables(canvas, k, w.hand == 1).fed, false);
+    std::erase_if(top->kit_waits, same);
+    if (over != k.handed) {
+        if (over) {
+            if (k.stage != nodus::work::kKitLaid) return fail("its table is not laid there yet");
+            for (const auto& p : k.plan.ports) if (!linked(p.link)) return fail("root " + p.link + " is not linked yet");
+        }
+        // A moved cable starts empty, so what waits on one would be lost: the group's own cables when it is handed over,
+        // its roots' when it is taken back. They are let empty first: the supply to them is pinched, and the change is made
+        // at the first boundary after they are (serve_kits), or refused after kKitWaitTicks.
+        const auto cables = kit_cables(canvas, k, over);
+        const int64_t waiting = kit_waiting(top, topology, canvas, cables.moving);
+        if (waiting < 0) return fail("the group's canvas is not in the graph");
+        if (waiting) {
+            NodusHeadlessGraph::KitWait w;
+            w.link = link_id; w.key = key; w.hand = how; w.begun = top->tick_id; w.deadline = top->tick_id + kKitWaitTicks;
+            w.left = pinch_supply(top, topology, cables.fed, true);
+            w.why = "waiting: " + std::to_string(waiting) + " tensors on its cables are to be used up first; refused at tick " + std::to_string(w.deadline);
+            say(w.why);
+            top->kit_waits.push_back(std::move(w));
+            return 2;
+        }
+    }
+    std::string why;
+    if (!change_hands(top, canvas, s, at, how, why)) return fail(why);
     return 1;
 }
 
@@ -353,7 +469,7 @@ int32_t run_kit_request(NodusHeadlessGraph* g, const char* port, const nodus::ca
         PolicySuspension held;
         const PolicyTopology tree(g, held);
         NodusHeadlessGraph* canvas = held.ok && h.a >= 0 && size_t(h.a) < tree.canvases.size() ? tree.canvases[size_t(h.a)] : nullptr;
-        if (!canvas || h.data_bytes < 4 || h.data_bytes % 4 || lines.size() < (h.b ? 3u : 1u)) { said = "a canvas, its tables, and the lines of text"; return -1; }
+        if (!canvas || h.data_bytes < 4 || h.data_bytes % 4 || lines.size() < (h.b ? 3u : 1u)) { said = "a canvas (its place in a TimingSnapshot, 0 the top one), its tables, and the lines of text"; return -1; }
         std::vector<int32_t> modules(h.data_bytes / 4);
         std::memcpy(modules.data(), data, h.data_bytes);
         if (h.b == 0) {
@@ -372,6 +488,6 @@ int32_t run_kit_request(NodusHeadlessGraph* g, const char* port, const nodus::ca
     std::memcpy(&key, data, 8);
     const int32_t ok = nodus_headless_hand_kit(g, lines[0].c_str(), key, h.b == 2 ? 1 : h.b == 3 ? 0 : 2, why, sizeof(why));
     said = why;
-    return ok ? 1 : -1;
+    return ok == 2 ? 2 : ok ? 1 : -1;      // 2: it waits for its cables to empty
 }
 } // namespace

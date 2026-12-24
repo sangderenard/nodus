@@ -315,7 +315,7 @@ R"JS(  // What is held can be changed: a table's running, or a path's contract w
     // A kit (kit_records.h): the group this table is in, made one row for a linked instance, planted, handed over, taken back.
     const kitPost=async body=>{ try{ const r=await fetch(LIVE+'/kit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}), d=await r.json(); return r.ok?d:{error:d.error||'refused'}; } catch(_){ return {error:'The house did not answer'}; } };
     const kitTools=t=>{ const mine=kitsOf(p).find(k=>k.tables.includes(t)), could=!mine&&groupsOf(p).find(g=>!g.inst&&!g.unit&&g.tables.includes(t)); if(!mine&&!could) return;
-      const l=add('span',mine?'Kit '+mine.kit.name.slice(0,8)+': ':'Its group of '+could.tables.length+': '), say=x=>again(x.error||''); l.style.color=mine&&mine.kit.handed?'#ffc43e':'#b0f0cc';
+      const l=add('span',mine?'Kit '+mine.kit.name.slice(0,8)+': ':'Its group of '+could.tables.length+': '), say=x=>again(x.error||(x.waiting?x.waiting:'')); l.style.color=mine&&mine.kit.handed?'#ffc43e':'#b0f0cc';
       if(mine){ const k=mine.kit, act=(text,what)=>{ add('button',text).onclick=async()=>say(await kitPost({do:what,link:k.worker||kept.kitLink||'',kit:k.name})); };
         if(k.stage===4&&!k.handed) act('Hand it over','hand'); if(k.handed) act('Take it back','back'); if(!k.lifted) act('Take back and lift','lift'); return; }
       const pickLink=add('select'); kitPost({do:'links'}).then(d=>{ (d.links||[]).forEach(o=>pickLink.add(new Option(o.link+' (over '+o.hub+')',o.link))); if(!pickLink.length) pickLink.add(new Option('no link offered over a hub','')); });

@@ -313,15 +313,24 @@ NODUS_HEADLESS_API int32_t nodus_headless_plant_kit(NodusHeadlessGraph* g, const
                                                     char* error, int32_t error_capacity);
 // The kits planted for a link, and how kit `index` really stands: out6 = its stage (kit_records.h KitStage: 0 planned,
 // 1 asked, 2 source sent, 3 built there, 4 laid there, 5 refused, 6 lifted), its roots, how many of them are linked,
-// handed over (1), asked to be lifted (1), its tables. `said`: why it was refused.
+// hand state (0 apart, 1 handed over, 2 waiting to be handed over, 3 waiting to be taken back: nodus_headless_hand_kit), asked
+// to be lifted (1), its tables. `said`: why it was refused, or what a waiting change waits for, or why the last one was refused.
 NODUS_HEADLESS_API int32_t nodus_headless_kit_count(NodusHeadlessGraph* g, const char* link_id);
 NODUS_HEADLESS_API int32_t nodus_headless_kit_state(NodusHeadlessGraph* g, const char* link_id, int32_t index, uint64_t* out_key,
                                                     int32_t* out6, char* said, int32_t said_capacity);
 // hand = 1: the group's cables are plugged into the kit's roots and its tables stopped, so the far instance's table does
 // the group's work, under that instance's own scheduling. Only once the kit is laid there and every root is linked.
 // hand = 0: the cables go back and the group runs here again. hand = 2: as 0, and the kit's table is stopped over there.
-// What waited on the moved cables is lost. 1, or 0 with why.
-// It changes hands only when the cables that move are empty (a moved cable starts empty): refused otherwise, and asked again.
+// What waited on the moved cables is lost, so it changes hands only when the cables that move are empty (a moved cable
+// starts empty). Returns 1 when it has changed hands (at once, when they are empty already), 0 with why when it is refused,
+// 2 when tensors wait on them: the request is recorded and the supply to those cables pinched, and at the first boundary
+// after they are empty (the next ticks of the tree's top, which this never steps) the cables move, the tables stop or
+// start, and the pinch is let go; after 600 ticks it is refused instead, the pinch let go, and nodus_headless_kit_state
+// says why. `error` says what it waits for. Asking the same again keeps the wait; the other way withdraws it.
+// A kit taken back is waited for only as far as this instance sees: the home ends of its roots. What is still inside the
+// other instance, or on its way to or from it, is not seen, and is lost with the cables' move.
+// The group may be in any canvas of the tree (its Kit.place); its roots stand in that canvas. The planter and the link's
+// hub offers are the top canvas's.
 NODUS_HEADLESS_API int32_t nodus_headless_hand_kit(NodusHeadlessGraph* g, const char* link_id, uint64_t key, int32_t hand,
                                                    char* error, int32_t error_capacity);
 // Linked instances looking at each other's graphs (include/graph_peer.h), on a link whose tables are composed. Sharing is

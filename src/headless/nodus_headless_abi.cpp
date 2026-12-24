@@ -200,6 +200,17 @@ struct NodusHeadlessGraph {
         struct Started { std::vector<std::shared_ptr<nodus::RowProcess>> processes; std::string why; };
         std::future<Started> starting;
     } replacement;
+    // At the top of a tree: kits asked to change hands (nodus_headless_hand_kit) that wait for the cables that move to
+    // empty. One for each kit and link: which way (hand_kit's `hand`), the tick it began and the tick it is refused, how
+    // many packets waited on its pinched supply at the last look, and how it stands ("waiting", or "refused" with why;
+    // one that was done or withdrawn is not kept). Held under kit_mu.
+    struct KitWait {
+        std::string link, state = "waiting", why;
+        uint64_t key = 0, begun = 0, deadline = 0;
+        int32_t hand = 0, left = 0;
+    };
+    std::vector<KitWait> kit_waits;
+    std::mutex kit_mu;
     // At the top of a tree: the edge meter's lease (canvas_hook.h MeterEdges). 0: off.
     uint64_t meter_until = 0;
     std::string meter_name;
@@ -961,6 +972,10 @@ extern "C" int32_t nodus_headless_compose_link_tables(NodusHeadlessGraph* g, con
     };
     if (flags & NODUS_LINK_METRICS) tables.push_back({"link " + id + " metrics", {{kTool, 0, 0, kPlugin, metrics.c_str()}}, nullptr, nullptr});
     if (flags & NODUS_LINK_ROUTE) tables.push_back({"link " + id + " route", {{kTool, 0, 0, kPlugin, route.c_str()}}, nullptr, nullptr});
+    // A canvas inside another has no host to put tensors on these tables or take them off: its link's tables are reached
+    // by cables only. Declared there, their ports would become ports of the canvas row that holds it, 4 for each link of a
+    // canvas row's 63, with nothing cabled to them.
+    const bool host_ports = !g->parent;
     std::vector<int32_t> modules;
     for (size_t k = 0; k < tables.size(); ++k) {
         const Table& t = tables[k];
@@ -970,8 +985,8 @@ extern "C" int32_t nodus_headless_compose_link_tables(NodusHeadlessGraph* g, con
             return 0;
         }
         modules.push_back(m);
-        if (t.in_port && !g->input_ports.count(t.in_port) && !nodus_headless_declare_input_port_ex(g, t.in_port, m, 0, &port)) return 0;
-        if (t.out_port && !g->output_ports.count(t.out_port) && !nodus_headless_declare_output_port_ex(g, t.out_port, m, 0, &port, 1)) return 0;
+        if (host_ports && t.in_port && !g->input_ports.count(t.in_port) && !nodus_headless_declare_input_port_ex(g, t.in_port, m, 0, &port)) return 0;
+        if (host_ports && t.out_port && !g->output_ports.count(t.out_port) && !nodus_headless_declare_output_port_ex(g, t.out_port, m, 0, &port, 1)) return 0;
     }
     // Each send table's returns row (its port "returns") to its trash's port "returned" (row 0, port 0): a
     // lossless edge of tensor handles, made once (a load brings it back with its EDGE_FIFO record).
@@ -5512,6 +5527,7 @@ void serve_hook_ports(NodusHeadlessGraph* g) {
     serve_edge_meter(g);
     serve_guards(g);
     serve_replacement(g);
+    serve_kits(g);
     // The requests parked for tables that were Free: those tables ran this tick Sequential, so they are quiescent now.
     if (!g->hook_parked.empty()) {
         auto parked = std::move(g->hook_parked);

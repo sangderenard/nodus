@@ -85,13 +85,15 @@ enum class Op : uint32_t {
     // After either result, UTF-8 text: why it was refused.
     LayKit = 19,
     LiftKit = 20,
-    // Root hook: this instance's own kits. a = the group's canvas (its place in a TimingSnapshot), data = its tables (i32
-    // each) for b = 0 and 1; text is lines.
+    // Root hook: this instance's own kits. a = the group's canvas (its place in a TimingSnapshot: 0 is the top canvas, a
+    // canvas held by a canvas row has the number the snapshot gives it), data = its tables (i32 each, of that canvas) for b = 0
+    // and 1; text is lines.
     //   b = 0  text: the repo. Writes the group's one source (nodus_headless_fuse_source); after the result, its file.
     //   b = 1  text: the repo, the library built from that source, the link to a row worker. Plants the kit
     //          (nodus_headless_plant_kit); after the result, the kit's name. value = the planter's table.
     //   b = 2, 3, 4  text: the link; data = the kit's key (u64). Hands it over, takes it back, takes it back and has its
-    //          table stopped there (nodus_headless_hand_kit).
+    //          table stopped there (nodus_headless_hand_kit). value 1 = done, 2 = it waits for its cables to empty (text:
+    //          for what); where the group is, is the kit's own (the canvas it was planted from).
     // After a refusal, UTF-8 text: why.
     Kit = 21,
 };
