@@ -512,6 +512,48 @@ int main(int argc, char** argv) {
             empty_out(car, 4000);
             CHECK(car.came == car.sent && !car.wrong);
             std::printf("the kit carried whole taken back (asked: %d): %d sent, %d came, %d wrong\n", back, car.sent, car.came, car.wrong);
+            // Duty (docs/TWIN_DUTY.md): laid and not handed over, the other instance runs only the tables it is given, and
+            // those stand stopped here once it has answered. The link lost, they run here again.
+            {
+                const std::string kit_label = "kit " + nodus::work::kit_name(whole_key);
+                const auto there = [&](const char* name) {
+                    NodusHeadlessGraph* c = nullptr;
+                    const int32_t m = nodus_headless_find_place(away, (kit_label + "|" + name).c_str(), &c);
+                    return m >= 0 && c ? paused_in(c, m) : -1;
+                };
+                const auto settle = [&] {
+                    int32_t ok = 0;
+                    for (int k = 0; k < 6000 && !ok; ++k) { beat(car, false); std::this_thread::sleep_for(std::chrono::milliseconds(1)); ok = nodus_headless_settle_kit_duty(home, "rows", whole_key, why, sizeof(why)); }
+                    return ok;
+                };
+                CHECK(there("narrow inside") == 0 && there("widen inside") == 0 && there("narrow last") == 0);      // as laid, it runs whole there
+                CHECK(nodus_headless_kit_duty(home, "rows", whole_key, nullptr, nullptr, 0, why, sizeof(why)) == 1);   // none: it stands stopped there
+                CHECK(nodus_headless_settle_kit_duty(home, "rows", whole_key, why, sizeof(why)) == 0);                 // not answered yet
+                CHECK(settle() == 1);
+                CHECK(there("narrow inside") == 1 && there("widen inside") == 1 && there("narrow last") == 1);
+                CHECK(!paused_in(whole, cn) && !paused_in(whole, cw) && !paused_in(whole, cl));
+                std::printf("duty none: there %d %d %d stopped, here %d %d %d (%s)\n", there("narrow inside"), there("widen inside"), there("narrow last"), paused_in(whole, cn), paused_in(whole, cw), paused_in(whole, cl), why);
+                NodusHeadlessGraph* of[1] = {whole};
+                const int32_t one[1] = {cw};
+                CHECK(nodus_headless_kit_duty(home, "rows", whole_key, of, one, 1, why, sizeof(why)) == 2);
+                CHECK(!paused_in(whole, cw));                                                                           // nothing changes here until it has answered
+                CHECK(settle() == 1);
+                CHECK(there("narrow inside") == 1 && there("widen inside") == 0 && there("narrow last") == 1);
+                CHECK(!paused_in(whole, cn) && paused_in(whole, cw) == 1 && !paused_in(whole, cl));
+                std::printf("duty one table: there %d %d %d stopped, here %d %d %d (%s)\n", there("narrow inside"), there("widen inside"), there("narrow last"), paused_in(whole, cn), paused_in(whole, cw), paused_in(whole, cl), why);
+                NodusHeadlessGraph* top_of_it[1] = {home};
+                const int32_t all[1] = {carrier};
+                CHECK(nodus_headless_kit_duty(home, "rows", whole_key, top_of_it, all, 1, why, sizeof(why)) < 0);      // the whole kit is handed over, not given as duty
+                const int32_t feed_only[1] = {feeder};
+                CHECK(nodus_headless_kit_duty(home, "rows", whole_key, top_of_it, feed_only, 1, why, sizeof(why)) < 0);  // not under the kit's table
+                CHECK(nodus_headless_kit_duty(home, "rows", whole_key, nullptr, nullptr, 0, why, sizeof(why)) == 3);   // back to none
+                CHECK(settle() == 1);
+                CHECK(there("widen inside") == 1 && !paused_in(whole, cw));
+                for (int k = 0; k < 100; ++k) beat(car, true);
+                empty_out(car, 4000);
+                CHECK(car.came == car.sent && !car.wrong);                                                              // the chain runs here as before
+                std::printf("duty none again: there %d stopped, here %d; %d sent, %d came, %d wrong\n", there("widen inside"), paused_in(whole, cw), car.sent, car.came, car.wrong);
+            }
             CHECK(nodus_headless_hand_kit(home, "rows", whole_key, 2, why, sizeof(why)) != 0);
             for (int k = 0; k < 30000 && ws[0] != nodus::work::kKitLifted; ++k) {
                 beat(car, false); std::this_thread::sleep_for(std::chrono::milliseconds(2));

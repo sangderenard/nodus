@@ -388,6 +388,16 @@ NODUS_HEADLESS_API int32_t nodus_headless_kit_state(NodusHeadlessGraph* g, const
 // hand = 5 clears a lifted kit from the other instance: its table there is taken out of that canvas with everything under
 // it and the tables of its roots (nodus_headless_remove_last_module there; a table laid after it keeps it standing,
 // stopped). The kit stays planted here, lifted: handed over again, it is laid there again from nothing.
+// Duty (docs/TWIN_DUTY.md), for a kit carried whole that is laid on the other instance and not handed over. The tables
+// named (each of a canvas under the kit's table; one that holds a canvas stands for every table under it) are what the
+// other instance is to run; every other table of the kit stands stopped there. None: the whole kit stands stopped there.
+// Nothing changes here yet. Returns which change of the kit's duty this is (1, 2, ...), or -1 with why.
+// The other side answers over the link, some ticks later. nodus_headless_settle_kit_duty then stops here the tables it
+// runs and starts the ones it no longer does: 1, or 0 while it has not answered (error: what it said), or -1.
+// When the link is lost, or after a load, every table stopped here for duty runs here again and the duty is none.
+NODUS_HEADLESS_API int32_t nodus_headless_kit_duty(NodusHeadlessGraph* g, const char* link_id, uint64_t key, NodusHeadlessGraph* const* canvases,
+                                                   const int32_t* modules, int32_t count, char* error, int32_t error_capacity);
+NODUS_HEADLESS_API int32_t nodus_headless_settle_kit_duty(NodusHeadlessGraph* g, const char* link_id, uint64_t key, char* error, int32_t error_capacity);
 NODUS_HEADLESS_API int32_t nodus_headless_hand_kit(NodusHeadlessGraph* g, const char* link_id, uint64_t key, int32_t hand,
                                                    char* error, int32_t error_capacity);
 // Linked instances looking at each other's graphs (include/graph_peer.h), on a link whose tables are composed. Sharing is

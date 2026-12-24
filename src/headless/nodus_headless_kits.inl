@@ -297,6 +297,7 @@ int32_t lay_carried(NodusHeadlessGraph* g, const std::string& hub, const std::st
     // at its end is not here) does not refuse the kit. It stays unlaid, and the tables at its ends stand stopped.
     size_t unlaid = 0;
     std::string first_unlaid;
+    g->kit_dead.erase(label);
     std::set<std::pair<NodusHeadlessGraph*, int32_t>> starved;
     for (const auto& x : plan.wires) {
         NodusHeadlessGraph *from = nullptr, *to = nullptr;
@@ -324,7 +325,7 @@ int32_t lay_carried(NodusHeadlessGraph* g, const std::string& hub, const std::st
     nodus_headless_set_module_exec_mode(g, table, plan.mode); nodus_headless_set_module_free_clock(g, table, plan.clock); nodus_headless_set_module_exec_skip_count(g, table, plan.skip);
     // Dead portions: a table that holds a row this side could not build would run with a hole in it, so it stands stopped.
     size_t dead = 0, in_all = 0;
-    for (const auto& [c, m] : starved) nodus_headless_set_module_paused(c, m, 1);
+    for (const auto& [c, m] : starved) { nodus_headless_set_module_paused(c, m, 1); g->kit_dead[label].insert({c, m}); }
     if (unlaid) {
         why = std::to_string(unlaid) + " of " + std::to_string(plan.wires.size()) + " wires inside are not laid here, and the " + std::to_string(starved.size()) + " tables at their ends stand stopped (first: " + first_unlaid + ")";
         if (why.size() > 420) why = why.substr(0, 420);
@@ -341,7 +342,7 @@ int32_t lay_carried(NodusHeadlessGraph* g, const std::string& hub, const std::st
                     char id[512] = {};
                     lacks = nodus_headless_get_module_row(c, m, r, &info, id, sizeof(id)) && id[0] && absent.count(row_base(id)) != 0;
                 }
-                if (lacks) { nodus_headless_set_module_paused(c, m, 1); ++dead; }
+                if (lacks) { nodus_headless_set_module_paused(c, m, 1); g->kit_dead[label].insert({c, m}); ++dead; }
             }
         }
         std::string names;
@@ -421,6 +422,53 @@ int32_t lift_kit(NodusHeadlessGraph* g, const std::string& name) {
     for (const auto id : std::vector<std::string>(g->registered_links))
         if (id.rfind(roots, 0) == 0 && id.size() > 2 && id.compare(id.size() - 2, 2, ".r") == 0) nodus_headless_close_link(g, id.c_str());
     return table;
+}
+
+// Hook StandKit (kit_records.h kDutyKit; docs/TWIN_DUTY.md): which tables of a kit carried whole run here. Every table
+// under the kit's own that holds no canvas is stopped, but those the duty names; one that holds a canvas goes on handing
+// its tick down. Nothing is changed when a table it names is not here, or was laid stopped for what this machine lacks
+// (lay_carried). The tables that run, or -1 with why; -2: the kit does not stand here.
+int32_t stand_kit(NodusHeadlessGraph* g, const std::string& name, const uint8_t* data, size_t bytes, std::string& said) {
+    const std::string label = "kit " + name;
+    const int32_t table = g->parent ? -1 : module_by_label(g, label);
+    if (table < 0) { said = "it does not stand here"; return -2; }
+    nodus::work::KitDuty duty;
+    if (!data || !duty.decode({data, data + bytes})) { said = "that is no duty"; return -1; }
+    PolicySuspension held;
+    held.hold(g);
+    if (!held.ok) { said = "the canvas's workers did not stop"; return -1; }
+    const auto dead = g->kit_dead.find(label);
+    std::set<std::pair<NodusHeadlessGraph*, int32_t>> run;
+    size_t unknown = 0, lacking = 0;
+    for (const auto& place : duty.run) {
+        NodusHeadlessGraph* c = nullptr;
+        const int32_t m = nodus_headless_find_place(g, (label + "|" + place).c_str(), &c);
+        if (m < 0 || !c) ++unknown;
+        else if (dead != g->kit_dead.end() && dead->second.count({c, m})) ++lacking;
+        else run.insert({c, m});
+    }
+    if (unknown || lacking) {
+        said = std::to_string(unknown + lacking) + " of the " + std::to_string(duty.run.size()) + " tables named cannot run here: " + std::to_string(unknown) + " are not here, " +
+               std::to_string(lacking) + " stand stopped for rows or wires this machine lacks";
+        return -1;
+    }
+    const PolicyTopology tree(g, held);
+    size_t standing = 0;
+    for (auto* c : tree.canvases) {
+        if (!held_under(c, g, table)) continue;
+        for (int32_t m = 0, n = nodus_headless_get_module_count(c); m < n; ++m) {
+            bool holds = false;
+            for (int32_t r = 0, rows = nodus_headless_get_module_row_count(c, m); r < rows && !holds; ++r) holds = nodus_headless_row_canvas(c, m, r) != nullptr;
+            if (holds) continue;
+            const bool on = run.count({c, m}) != 0;
+            nodus_headless_set_module_paused(c, m, on ? 0 : 1);
+            standing += !on;
+        }
+    }
+    nodus_headless_set_module_paused(g, table, 0);
+    said = std::to_string(run.size()) + " tables run here, " + std::to_string(standing) + " stand stopped";
+    std::fprintf(stderr, "[kit] %s duty: %s\n", label.c_str(), said.c_str());
+    return int32_t(run.size());
 }
 
 // Hook LiftKit with a = 1 (kit_records.h kLiftKit, cleared): the kit leaves this canvas. Its roots are closed, and its
@@ -902,6 +950,34 @@ bool change_hands(NodusHeadlessGraph* top, NodusHeadlessGraph* canvas, nodus::wo
     return true;
 }
 
+// The tables under `holder` (of `kc`) at those places, as a kit's plan names them, set stopped or running. How many were found.
+size_t pause_under(NodusHeadlessGraph* top, NodusHeadlessGraph* kc, int32_t holder, const std::vector<std::string>& places, bool paused) {
+    const std::string under = place_text(kc, holder);
+    size_t found = 0;
+    for (const auto& rel : places) {
+        NodusHeadlessGraph* c = nullptr;
+        const int32_t m = nodus_headless_find_place(top, (under + "|" + rel).c_str(), &c);
+        if (m >= 0 && c && nodus_headless_set_module_paused(c, m, paused ? 1 : 0)) ++found;
+    }
+    return found;
+}
+// A kit's duty comes home (its link is lost, or the canvas was loaded): the tables stopped here run again, and the duty
+// is none, which the other side is told when it can be.
+void duty_home(NodusHeadlessGraph* top, const std::string& link, uint64_t key) {
+    nodus::work::KitPlantSettings s;
+    KitAt at;
+    if (!find_kit(top, link, key, s, at)) return;
+    auto& k = s.kits[at.index];
+    NodusHeadlessGraph* kc = nullptr;
+    if (k.away.empty() || k.tables.empty() || nodus_headless_find_place(top, k.place.c_str(), &kc) < 0 || !kc) return;
+    PolicySuspension held;
+    held.hold(top);
+    const size_t back = pause_under(top, kc, k.tables[0], k.away, false);
+    k.away.clear(); k.duty.run.clear(); ++k.duty_asked;
+    write_kits(top, at.table, s);
+    std::fprintf(stderr, "[kit] %s: link %s is not up, so the %zu tables the other side ran run here again\n", nodus::work::kit_name(key).c_str(), link.c_str(), back);
+}
+
 // Each boundary while kits wait to change hands: when the cables that move are empty, the change; when the time is up, the
 // refusal. Either way the supply is let through again. Asked every 4 ticks, as the replacement of rows is.
 // A kit handed over is run by the other instance only while every root is linked. One lost, the kit comes home at the
@@ -916,12 +992,19 @@ void bring_lost_kits_home(NodusHeadlessGraph* top) {
             nodus::work::KitPlantSettings s;
             if (label.rfind("kits to ", 0) != 0 || row_of(top, m, "nodus.kit.plant") != 0 || !read_kits(top, m, s)) continue;
             for (const auto& k : s.kits) {
+                if (!k.away.empty()) top->duty_away.push_back({label.substr(8), k.key});
                 if (!k.handed || k.local) continue;
                 NodusHeadlessGraph::KitAway away{label.substr(8), k.key, {}, k.stays};
                 for (const auto& p : k.plan.ports) if (std::find(away.roots.begin(), away.roots.end(), p.link) == away.roots.end()) away.roots.push_back(p.link);
                 top->kits_away.push_back(std::move(away));
             }
         }
+    }
+    // Duty comes home the same way: what stood stopped here because the other side ran it runs here again.
+    for (size_t i = 0; i < top->duty_away.size();) {
+        if (top->kits_away_seen && linked(top->duty_away[i].link)) { ++i; continue; }
+        duty_home(top, top->duty_away[i].link, top->duty_away[i].key);
+        top->duty_away.erase(top->duty_away.begin() + ptrdiff_t(i));
     }
     std::vector<std::pair<NodusHeadlessGraph::KitAway, std::string>> lost;
     const bool loaded = !top->kits_away_seen;      // until the first look is done: any kit away now was saved so
@@ -1095,6 +1178,84 @@ extern "C" int32_t nodus_headless_hand_kit(NodusHeadlessGraph* g, const char* li
     return 1;
 }
 
+extern "C" int32_t nodus_headless_kit_duty(NodusHeadlessGraph* g, const char* link_id, uint64_t key, NodusHeadlessGraph* const* canvases, const int32_t* modules,
+                                           int32_t count, char* error, int32_t error_capacity) {
+    const auto fail = [&](const std::string& why) {
+        if (error && error_capacity > 0) std::snprintf(error, size_t(error_capacity), "%s", why.c_str());
+        return -1;
+    };
+    NodusHeadlessGraph* top = top_of(g);
+    if (!top || !link_id || !*link_id || count < 0 || (count && (!canvases || !modules))) return fail("a link, a kit, and the tables the other instance is to run");
+    nodus::work::KitPlantSettings s;
+    KitAt at;
+    if (!find_kit(top, link_id, key, s, at)) return fail("no such kit");
+    auto& k = s.kits[at.index];
+    if (!k.carried || k.local || k.lifted || k.handed || k.tables.size() != 1) return fail("duty is for a kit carried whole that is laid on the other instance and not handed over");
+    if (k.stage != nodus::work::kKitLaid) return fail("it is not laid there yet");
+    NodusHeadlessGraph* kc = nullptr;
+    if (nodus_headless_find_place(top, k.place.c_str(), &kc) < 0 || !kc) return fail("the kit's canvas is gone");
+    const int32_t holder = k.tables[0];
+    std::set<std::string> run;
+    std::string why;
+    // A table that holds a canvas stands for every table under it.
+    const std::function<bool(NodusHeadlessGraph*, int32_t)> take = [&](NodusHeadlessGraph* c, int32_t m) {
+        if (!c || m < 0 || m >= nodus_headless_get_module_count(c)) { why = "a table named is not there"; return false; }
+        if (c == kc && m == holder) { why = "that is the whole kit: hand it over instead"; return false; }
+        bool holds = false;
+        for (int32_t r = 0, rows = nodus_headless_get_module_row_count(c, m); r < rows; ++r)
+            if (NodusHeadlessGraph* in = nodus_headless_row_canvas(c, m, r)) {
+                holds = true;
+                for (int32_t i = 0, n = nodus_headless_get_module_count(in); i < n; ++i) if (!take(in, i)) return false;
+            }
+        if (holds) return true;
+        const std::string rel = place_under(c, m, kc, holder);
+        if (rel.empty()) { why = "table " + label_of(c, m) + " is not under the kit's"; return false; }
+        run.insert(rel);
+        return true;
+    };
+    for (int32_t i = 0; i < count; ++i) if (!take(canvases[i], modules[i])) return fail(why);
+    PolicySuspension held;
+    held.hold(top);
+    if (!held.ok) return fail("the canvas's workers did not stop");
+    k.duty.run.assign(run.begin(), run.end());
+    k.dutied = true;
+    ++k.duty_asked;
+    if (!write_kits(top, at.table, s)) return fail("the planter would not take the duty");
+    std::fprintf(stderr, "[kit] %s duty asked (%u): %zu tables are to run over %s\n", nodus::work::kit_name(key).c_str(), k.duty_asked, run.size(), link_id);
+    return int32_t(k.duty_asked);
+}
+
+extern "C" int32_t nodus_headless_settle_kit_duty(NodusHeadlessGraph* g, const char* link_id, uint64_t key, char* error, int32_t error_capacity) {
+    const auto say = [&](const std::string& why, int32_t value) {
+        if (error && error_capacity > 0) std::snprintf(error, size_t(error_capacity), "%s", why.c_str());
+        return value;
+    };
+    NodusHeadlessGraph* top = top_of(g);
+    nodus::work::KitPlantSettings s;
+    KitAt at;
+    if (!top || !link_id || !find_kit(top, link_id, key, s, at)) return say("no such kit", -1);
+    auto& k = s.kits[at.index];
+    if (!k.dutied) return say("no duty was asked of it", -1);
+    if (k.handed || k.lifted) return say("it is handed over or lifted: its duty is not in force", -1);
+    if (k.duty_held != k.duty_asked) return say(k.duty_said.empty() ? std::string("the other instance has not answered") : "the other instance has not taken it: " + k.duty_said, 0);
+    NodusHeadlessGraph* kc = nullptr;
+    if (k.tables.empty() || nodus_headless_find_place(top, k.place.c_str(), &kc) < 0 || !kc) return say("the kit's canvas is gone", -1);
+    PolicySuspension held;
+    held.hold(top);
+    if (!held.ok) return say("the canvas's workers did not stop", -1);
+    const std::set<std::string> now(k.duty.run.begin(), k.duty.run.end()), was(k.away.begin(), k.away.end());
+    std::vector<std::string> start, stop;
+    for (const auto& p : was) if (!now.count(p)) start.push_back(p);
+    for (const auto& p : now) if (!was.count(p)) stop.push_back(p);
+    const size_t started = pause_under(top, kc, k.tables[0], start, false), stopped = pause_under(top, kc, k.tables[0], stop, true);
+    k.away = k.duty.run;
+    if (!write_kits(top, at.table, s)) return say("the planter would not take the change", -1);
+    std::erase_if(top->duty_away, [&](const auto& a) { return a.key == key; });
+    if (!k.away.empty()) top->duty_away.push_back({link_id, key});
+    std::fprintf(stderr, "[kit] %s duty settled: %zu tables stopped here, %zu started; %zu stand stopped here for the other side\n", nodus::work::kit_name(key).c_str(), stopped, started, k.away.size());
+    return say(std::to_string(k.away.size()) + " tables stand stopped here and run there (" + k.duty_said + ")", 1);
+}
+
 namespace {
 // Hook LayKit and LiftKit (a row worker's) and Kit (the top canvas's own): the answer's value, and what there is to say.
 int32_t run_kit_request(NodusHeadlessGraph* g, const char* port, const nodus::canvas_hook::RequestHead& h, const std::string& text,
@@ -1102,6 +1263,7 @@ int32_t run_kit_request(NodusHeadlessGraph* g, const char* port, const nodus::ca
     using nodus::canvas_hook::Op;
     if (static_cast<Op>(h.op) == Op::LayKit) return lay_kit(g, port, text, data, h.data_bytes, h.a == 1, said);
     if (static_cast<Op>(h.op) == Op::LiftKit) return h.a == 1 ? clear_kit(g, text, said) : lift_kit(g, text);
+    if (static_cast<Op>(h.op) == Op::StandKit) return stand_kit(g, text, data, h.data_bytes, said);
     if (g->parent) { said = "kits are the top canvas's to make"; return -1; }
     std::vector<std::string> lines;
     std::istringstream in(text);
@@ -1137,6 +1299,24 @@ int32_t run_kit_request(NodusHeadlessGraph* g, const char* port, const nodus::ca
         return planter;
     }
     uint64_t key = 0;
+    if (h.b == 10 || h.b == 11) {      // duty (docs/TWIN_DUTY.md)
+        if (h.data_bytes < 8 || (h.data_bytes - 8) % 8 || (h.b == 11 && h.data_bytes != 8)) { said = "a link, a kit's key, and for its duty the tables as (canvas, table) pairs"; return -1; }
+        std::memcpy(&key, data, 8);
+        if (h.b == 11) { const int32_t ok = nodus_headless_settle_kit_duty(g, lines[0].c_str(), key, why, sizeof(why)); said = why; return ok; }
+        PolicySuspension held;
+        const PolicyTopology tree(g, held);
+        std::vector<NodusHeadlessGraph*> canvases;
+        std::vector<int32_t> modules;
+        for (size_t i = 8; i + 8 <= h.data_bytes; i += 8) {
+            int32_t pair[2] = {};
+            std::memcpy(pair, data + i, 8);
+            if (!held.ok || pair[0] < 0 || size_t(pair[0]) >= tree.canvases.size()) { said = "a canvas named is not in the tree"; return -1; }
+            canvases.push_back(tree.canvases[size_t(pair[0])]); modules.push_back(pair[1]);
+        }
+        const int32_t asked = nodus_headless_kit_duty(g, lines[0].c_str(), key, canvases.data(), modules.data(), int32_t(modules.size()), why, sizeof(why));
+        said = asked < 0 ? std::string(why) : std::to_string(modules.size()) + " tables named";
+        return asked;
+    }
     if (((h.b < 2 || h.b > 4) && (h.b < 7 || h.b > 9)) || lines.empty() || h.data_bytes != 8) { said = "a link and a kit's key"; return -1; }
     std::memcpy(&key, data, 8);
     const int32_t ok = nodus_headless_hand_kit(g, lines[0].c_str(), key, h.b == 2 ? 1 : h.b == 3 ? 0 : h.b == 7 ? 3 : h.b == 8 ? 4 : h.b == 9 ? 5 : 2, why, sizeof(why));

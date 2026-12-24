@@ -11,6 +11,14 @@ builder in between, outside the house's ticks. From the house's own machine only
                          {"do": "hand" | "back" | "lift" | "clear" | "forget", "kit": "<16 hex>"[, "link": id]}
                                                                           a kit handed over comes home by itself when one of its
                                                                           roots loses its link; "stay": true with "hand" leaves it
+                         {"do": "duty", "kit": "<16 hex>", "link": id, "tables": [[canvas, table], ..]}
+                                                                          for a kit carried whole that is laid and not handed
+                                                                          over (docs/TWIN_DUTY.md): the tables the other
+                                                                          instance is to run, a table that holds a canvas
+                                                                          standing for all under it; the rest of the kit
+                                                                          stands stopped there. None: all of it does.
+                         {"do": "settle", "kit": "<16 hex>", "link": id}   once the other instance has answered, the tables it
+                                                                          runs are stopped here; "settled": false until then
                          {"do": "state"}                                   the build in hand
 """
 from __future__ import annotations
@@ -147,6 +155,26 @@ class Kits:
                 break
         raise Refused(409, said or "The house refused")
 
+    def duty(self, link, kit, tables):
+        if not isinstance(kit, str) or not NAME.fullmatch(kit) or not isinstance(link, str) or not LINK.fullmatch(link):
+            raise Refused(400, "Name the kit and its link")
+        if not isinstance(tables, list) or len(tables) > 8000 or any(
+                not isinstance(t, list) or len(t) != 2 or any(type(v) is not int or v < 0 for v in t) for t in tables):
+            raise Refused(400, "Name the tables as [canvas, table] pairs")
+        data = struct.pack("<Q", int(kit, 16)) + b"".join(struct.pack("<ii", *t) for t in tables)
+        status, value, said = self.ask(10, link, data)
+        if status != 1:
+            raise Refused(409, said or "The house refused")
+        return {"done": "duty", "kit": kit, "link": link, "change": value, "said": said}
+
+    def settle(self, link, kit):
+        if not isinstance(kit, str) or not NAME.fullmatch(kit) or not isinstance(link, str) or not LINK.fullmatch(link):
+            raise Refused(400, "Name the kit and its link")
+        status, value, said = self.ask(11, link, struct.pack("<Q", int(kit, 16)))
+        if status != 1:
+            raise Refused(409, said or "The house refused")
+        return {"done": "settle", "kit": kit, "link": link, "settled": value == 1, "said": said}
+
     def do(self, body):
         what = body.get("do")
         if what == "links":
@@ -157,9 +185,13 @@ class Kits:
             return self.make(body.get("canvas"), body.get("tables"), body.get("link"))
         if what in ("hand", "back", "lift", "forget", "clear"):
             return self.hand(what, body.get("link"), body.get("kit"), body.get("stay") is True)
+        if what == "duty":
+            return self.duty(body.get("link"), body.get("kit"), body.get("tables"))
+        if what == "settle":
+            return self.settle(body.get("link"), body.get("kit"))
         if what == "state":
             return {"job": self.job}
-        raise Refused(400, "Ask for links, to make, hand, back, lift, or for the state")
+        raise Refused(400, "Ask for links, to make, hand, back, lift, duty, settle, or for the state")
 
 
 KITS = Kits()

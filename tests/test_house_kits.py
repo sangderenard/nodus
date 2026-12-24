@@ -39,6 +39,11 @@ class KitsTest(unittest.TestCase):
                     return (1, 1, b"fused_1.cpp") if struct.unpack(f"<{len(data) // 4}i", data) == (5, 6, 7) else (-1, -1, b"these tables cannot be one row")
                 if b == 1:
                     return 9, 9, b"00bb00bb00bb00bb"
+                if b == 10:     # duty: the key, then (canvas, table) pairs
+                    return 1, 3, ("%d tables named" % ((len(data) - 8) // 8)).encode()
+                if b == 11:     # settled once the other instance has answered
+                    test.settles += 1
+                    return (1, 0, b"the other instance has not answered") if test.settles < 2 else (1, 1, b"2 tables stand stopped here and run there")
                 kit = "%016x" % struct.unpack("<Q", data)
                 if test.held.get(text) != kit:
                     return -1, -1, b"no such kit"
@@ -98,6 +103,17 @@ class KitsTest(unittest.TestCase):
         self.assertEqual(self.wait()["state"], "planted")
         steps = [(b, a) for _, b, a, _, _ in self.asked if b in (0, 1)]
         self.assertEqual(steps, [(0, 3), (1, 3)])
+
+    def test_duty_is_asked_then_settled(self):
+        self.settles = 0
+        asked = self.kits.do({"do": "duty", "kit": "00aa00aa00aa00aa", "link": "rowwork", "tables": [[4, 2], [7, 0]]})
+        self.assertEqual((asked["change"], asked["said"]), (3, "2 tables named"))
+        self.assertEqual(self.asked[-1][4], struct.pack("<Qiiii", 0x00aa00aa00aa00aa, 4, 2, 7, 0))
+        self.assertFalse(self.kits.do({"do": "settle", "kit": "00aa00aa00aa00aa", "link": "rowwork"})["settled"])
+        self.assertTrue(self.kits.do({"do": "settle", "kit": "00aa00aa00aa00aa", "link": "rowwork"})["settled"])
+        for bad in ([[1]], [[1, -2]], "all", [[1, 2, 3]]):
+            with self.assertRaises(house_kits.Refused):
+                self.kits.do({"do": "duty", "kit": "00aa00aa00aa00aa", "link": "rowwork", "tables": bad})
 
     def test_a_hand_over_may_wait_for_its_cables(self):
         self.waiting.add("00aa00aa00aa00aa")

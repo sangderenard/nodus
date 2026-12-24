@@ -21,7 +21,7 @@ namespace nodus::work {
 
 class KitPlantTool final : public ITool {
     using Clock = std::chrono::steady_clock;
-    enum Kind : uint8_t { kAskBuilt, kSendSource, kLay, kLift };
+    enum Kind : uint8_t { kAskBuilt, kSendSource, kLay, kLift, kDuty };
 public:
     const char* id_cstr() const noexcept override { return "nodus.kit.plant"; }
     const char* name_cstr() const noexcept override { return "Kit planter"; }
@@ -42,6 +42,8 @@ public:
             for (const auto& had : settings_.kits)
                 if (had.key == k.key) { k.stage = had.stage; k.said = had.said; }
             for (const auto& had : settings_.kits) if (had.key == k.key) k.built = had.built;
+            k.duty_held = 0; k.duty_said.clear();      // what the other side has answered about its duty is heard here only
+            for (const auto& had : settings_.kits) if (had.key == k.key) { k.duty_held = had.duty_held; k.duty_said = had.duty_said; }
             if (k.local) k.stage = k.lifted ? kKitLifted : kKitLaid;      // laid in the group's canvas before it was kept
             if (!k.lifted && (k.stage == kKitLifted || k.stage == kKitRefused)) { k.stage = kKitPlanned; k.said.clear(); }
         }
@@ -96,7 +98,9 @@ public:
             if (w.part >= parts) { if (!k.wants.empty() && !k.lifted) continue; w.part = 0; }      // the next one is being packed
             // An order whose answer has not come is not asked again before its time: a build may take minutes.
             if (w.id && now < w.until) continue;
-            if (now < w.next) continue;
+            // A change of duty (docs/TWIN_DUTY.md) does not wait for the next look at how the kit stands.
+            const bool duty = k.stage == kKitLaid && k.carried && k.dutied && !k.lifted && k.duty_held != k.duty_asked && now >= w.duty_next;
+            if (now < w.next && !duty) continue;
             WorkItem item;
             Kind kind = kAskBuilt;
             bool whole = false;
@@ -116,6 +120,7 @@ public:
                 if (k.wipe) item.inputs.push_back(name(1));      // cleared: taken out of the other canvas
             } else if (k.stage == kKitRefused) continue;
             else if (k.stage >= kKitBuilt && !k.wants.empty()) { k.stage = kKitAsked; continue; }      // it has grown since
+            else if (duty) { kind = kDuty; item.definition = kDutyKit; item.inputs = {named, bytes_tensor(k.duty.encode())}; w.asked = k.duty_asked; w.duty_next = now + std::chrono::seconds(15); }
             else if (k.stage >= kKitBuilt) {
                 // It is asked first only whether it stands there (it may, from before this planter was loaded), and again
                 // now and then once it is laid: the whole plan goes only when it does not, to be laid from.
@@ -137,7 +142,7 @@ public:
     }
 
 private:
-    struct Wait { uint64_t id = 0; Kind kind = kAskBuilt; Clock::time_point until{}, next{}, pack_until{}; size_t part = 0; bool packing = false, standing = false, checked = false; };
+    struct Wait { uint64_t id = 0; Kind kind = kAskBuilt; Clock::time_point until{}, next{}, pack_until{}, duty_next{}; size_t part = 0; uint32_t asked = 0; bool packing = false, standing = false, checked = false; };
     // A part from the packer: the next source of the kit it names, or why there is none.
     void packed(const TensorBytes& t) {
         PackPart part;
@@ -178,6 +183,11 @@ private:
                     if (k.wipe) { k.wipe = false; k.said = says.empty() ? "cleared there" : says.substr(0, 400); std::fprintf(stderr, "[kit planter] kit %s: %s\n", kit_name(k.key).c_str(), k.said.c_str()); }
                 }
             }
+            else if (w.kind == kDuty) {      // the other side's word on its duty; refused, it is asked again in a while
+                k.duty_said = says.substr(0, 400);
+                if (out.status == kRowDone) k.duty_held = w.asked;
+                else std::fprintf(stderr, "[kit planter] kit %s: its duty was not taken there: %s\n", kit_name(k.key).c_str(), k.duty_said.c_str());
+            }
             else if (k.lifted) {}
             else if (w.kind == kAskBuilt || w.kind == kSendSource) {
                 // Built there: the next source is asked after, and with the last one the kit is built.
@@ -196,7 +206,10 @@ private:
                 }
                 else if (w.kind == kAskBuilt && out.status == kRowMissing) { k.stage = kKitSent; w.next = {}; }
                 else refuse(w.kind == kAskBuilt ? "the worker takes no rows" : "it was not built there");
-            } else if (out.status == kRowDone) { k.stage = kKitLaid; k.said = says; w.checked = false; }
+            } else if (out.status == kRowDone) {
+                k.stage = kKitLaid; k.said = says; w.checked = false;
+                if (!w.standing) k.duty_held = 0;      // laid from nothing, it runs whole there: its duty is said again
+            }
             else if (out.status == kRowMissing && w.standing && k.stage != kKitLaid) { w.checked = true; w.next = {}; }      // it does not stand there: the whole plan goes next
             else if (out.status == kRowMissing) { k.stage = kKitAsked; w.part = 0; w.next = {}; k.plan.absent.clear(); w.checked = false; }      // a worker that came back empty is asked for every row again
             else refuse("its table was not laid there");

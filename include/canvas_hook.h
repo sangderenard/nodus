@@ -96,8 +96,17 @@ enum class Op : uint32_t {
     //          table stopped there (nodus_headless_hand_kit). value 1 = done, 2 = it waits for its cables to empty (text:
     //          for what); where the group is, is the kit's own (the canvas it was planted from).
     //   b = 7  as b = 2, and the kit stays handed over when a root loses its link; after b = 2 it comes home by itself.
+    //   b = 10 duty (docs/TWIN_DUTY.md): text: the link; data = the key (u64), then (canvas, table) i32 pairs, a canvas as
+    //          in a TimingSnapshot: the tables of a kit carried whole that the other instance is to run
+    //          (nodus_headless_kit_duty). value = which change of its duty this is. The text after says how many tables.
+    //   b = 11 text: the link; data = the key. Once the other instance has answered that change, those tables are stopped
+    //          here (nodus_headless_settle_kit_duty). value 1 = done, 0 = not answered yet (text: what it said).
     // After a refusal, UTF-8 text: why.
     Kit = 21,
+    // A row worker's, on its hook port "<link>.kits" (kit_records.h kDutyKit): text = the kit's name; data = a KitDuty.
+    // The tables of that kit that run in this canvas; the rest of it stands stopped. value = how many run; -2: the kit
+    // does not stand here. After the result, UTF-8 text: how it stands, or why it was refused.
+    StandKit = 22,
 };
 // In table requests, module -1 is the table whose edge carried the request to the hook port: a row asks about its own
 // table without knowing its index. A TimingSnapshot request is independent of this field.

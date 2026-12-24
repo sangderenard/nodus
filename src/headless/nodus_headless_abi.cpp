@@ -225,6 +225,12 @@ struct NodusHeadlessGraph {
     std::vector<KitAway> kits_away;
     bool kits_away_known = false, kits_away_seen = false;
     std::map<uint64_t, std::string> kit_notes;
+    // Duty (docs/TWIN_DUTY.md). On the instance a kit carried whole is laid on: the tables laid stopped for what this
+    // machine lacks, by the kit's table's label; they stay stopped whatever duty names them. On the one that planted it:
+    // the kits with tables stopped here because the other side runs them, which come home when that link is lost.
+    std::map<std::string, std::set<std::pair<NodusHeadlessGraph*, int32_t>>> kit_dead;
+    struct DutyAway { std::string link; uint64_t key = 0; };
+    std::vector<DutyAway> duty_away;
     // The copies of this whole instance that are being made or run (nodus_headless_copy.inl); while one's canvas is
     // written, what is this process's own (links, hub offers, contract ports) is left out of the save.
     std::vector<std::shared_ptr<InstanceCopy>> copies;
@@ -5769,6 +5775,7 @@ int32_t run_hook_request(NodusHeadlessGraph* g, const nodus::canvas_hook::Reques
         return take_peer_graph(g, h, text, data);
     case Op::LayKit:
     case Op::LiftKit:
+    case Op::StandKit:
     case Op::Kit:
         return -1;   // answered with what there is to say by answer_hook_request
     case Op::MeterEdges:
@@ -5847,7 +5854,7 @@ void answer_hook_request(NodusHeadlessGraph* g, const char* name, const std::vec
             std::memcpy(payload.data(), &result, sizeof(result));
             if (!said.empty()) std::memcpy(payload.data() + sizeof(result), said.data(), said.size());
         } else if (h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::LayKit) || h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::LiftKit) ||
-                   h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::Kit)) {
+                   h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::StandKit) || h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::Kit)) {
             std::string said;
             result.value = run_kit_request(g, name, h, text, data, said);
             result.status = result.value >= 0 ? 1 : 0;
@@ -5932,6 +5939,7 @@ void serve_hook_ports(NodusHeadlessGraph* g) {
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::ReplaceRows) &&
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::RowVersion) &&
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::LayKit) && h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::LiftKit) &&
+                h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::StandKit) &&
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::Kit) && h.module >= 0 &&
                 h.module < nodus_headless_get_module_count(g) && nodus_headless_get_module_exec_mode(g, h.module, &mode) &&
                 mode == 3) {

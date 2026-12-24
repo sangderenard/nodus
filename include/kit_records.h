@@ -17,6 +17,10 @@
 //               With a second input it is cleared (owner, 2026-12-24: "the common connection gets the signal from the
 //               home canvas to clear its canvas"): its table and its roots' tables are taken out of that canvas, and a
 //               later kLayKit lays it from nothing.
+//   kDutyKit    inputs: the key, then a KitDuty (U8). For a kit carried whole that is laid and not handed over
+//               (docs/TWIN_DUTY.md): which of its tables run there. The worker asks its own canvas (hook StandKit), and
+//               every other table under the kit's that holds no canvas is stopped. Nothing is changed when a table it
+//               names is not there or cannot run there; the answer says why. kRowMissing: the kit does not stand there.
 // A kit carried whole (owner, 2026-12-23: "nodus can fuse canvases, all the problems we have can be shifted to the right
 // ports ... not all ports are the same") is a table as it stands, with the canvas its canvas row holds: nothing is compiled
 // together, and nothing inside it changes when it runs. Its plan names the table's rows and each row library the canvas
@@ -34,7 +38,7 @@
 
 namespace nodus::work {
 
-constexpr uint64_t kLayKit = 0x5F54494B5F59414Cull, kLiftKit = 0x54494B5F5446494Cull;
+constexpr uint64_t kLayKit = 0x5F54494B5F59414Cull, kLiftKit = 0x54494B5F5446494Cull, kDutyKit = 0x54494B5F59545544ull;
 
 // One port of the kit's row, in the row's order. `link` is the name its cable's link is offered under over the hub; two
 // ports may share one link, one each way.
@@ -142,6 +146,20 @@ enum CopyStage : int32_t {
 // A row library a carried kit still needs packed: the version its history names (40 hex), and a row it makes.
 struct KitWant { std::string version, row; };
 struct KitEnd { int32_t module = -1, contact = -1; bool output = false; std::string outer, inner; int32_t outer_contact = 0, inner_contact = 0; };
+// Which tables of a kit carried whole run on the other instance (docs/TWIN_DUTY.md): each a place under the kit's own
+// table, as its plan names the tables inside it. None: the whole kit stands stopped there.
+struct KitDuty {
+    static constexpr uint32_t kMagic = 0x59545544u;
+    std::vector<std::string> run;
+    std::vector<uint8_t> encode() const { Writer w; w.u(kMagic, 4); w.u(run.size()); for (const auto& p : run) w.str(p); return w.b; }
+    bool decode(const std::vector<uint8_t>& b) {
+        Reader r(b); KitDuty d;
+        if (r.u(4) != kMagic) return false;
+        for (uint64_t i = 0, n = r.u(); i < n && r.ok && n <= 65536; ++i) d.run.push_back(r.str());
+        if (!r.ok || r.at != b.size()) return false;
+        *this = std::move(d); return true;
+    }
+};
 // One kit as its planter keeps it.
 struct Kit {
     uint64_t key = 0;
@@ -163,6 +181,14 @@ struct Kit {
     std::string repo;
     std::vector<KitWant> wants;
     std::vector<std::string> made;       // the row each packed source makes, in their order (none for a kit from before)
+    // Duty (docs/TWIN_DUTY.md), for a kit carried whole that is laid and not handed over. `duty`: what the other side is
+    // to run, each change of it counted in `duty_asked`. `away`: what stands stopped here because the other side runs it.
+    // `duty_held` is the change the other side has answered and `duty_said` what it said: the planter's own, like `stage`.
+    bool dutied = false;
+    KitDuty duty;
+    uint32_t duty_asked = 0, duty_held = 0;
+    std::vector<std::string> away;
+    std::string duty_said;
     // not saved: where it stands. `built`: how many of its sources the other side has built.
     uint32_t stage = kKitPlanned, built = 0;
     std::string said;
@@ -182,7 +208,7 @@ struct KitPlantSettings {
             w.u(k.ends.size());
             for (const auto& e : k.ends) { w.u(uint32_t(e.module), 4); w.u(uint32_t(e.contact), 4); w.u(e.output, 1); }
             const bool wired = std::any_of(k.ends.begin(), k.ends.end(), [](const KitEnd& e) { return !e.inner.empty(); });
-            w.blob(k.parcel); w.blob(k.plan.encode()); w.u(uint32_t(k.handed) | uint32_t(k.local) << 1 | uint32_t(k.carried) << 2 | uint32_t(wired) << 3 | uint32_t(k.stays) << 4 | uint32_t(!k.wants.empty()) << 5 | uint32_t(!k.made.empty()) << 6 | uint32_t(k.wipe) << 7, 1); w.u(k.lifted, 1);
+            w.blob(k.parcel); w.blob(k.plan.encode()); w.u(uint32_t(k.handed) | uint32_t(k.local) << 1 | uint32_t(k.carried) << 2 | uint32_t(wired) << 3 | uint32_t(k.stays) << 4 | uint32_t(!k.wants.empty()) << 5 | uint32_t(!k.made.empty()) << 6 | uint32_t(k.wipe) << 7, 1); w.u(uint32_t(k.lifted) | uint32_t(k.dutied) << 1, 1);
             if (k.carried) {
                 w.u(k.more.size());
                 for (const auto& p : k.more) w.blob(p);
@@ -193,6 +219,7 @@ struct KitPlantSettings {
                 for (const auto& x : k.wants) { w.str(x.version); w.str(x.row); }
             }
             if (!k.made.empty()) { w.u(k.made.size()); for (const auto& x : k.made) w.str(x); }
+            if (k.dutied) { w.blob(k.duty.encode()); w.u(k.duty_asked, 4); w.u(k.duty_held, 4); w.str(k.duty_said); w.u(k.away.size()); for (const auto& x : k.away) w.str(x); }
             if (stages) { w.u(k.stage, 4); w.str(k.said); w.u(k.built, 4); }
         }
         return w.b;
@@ -211,7 +238,7 @@ struct KitPlantSettings {
             bool wired = false, packing = false, named = false;
             { const uint64_t f = r.u(1); k.handed = (f & 1) != 0; k.local = (f & 2) != 0; k.carried = (f & 4) != 0; wired = (f & 8) != 0; k.stays = (f & 16) != 0; packing = (f & 32) != 0; named = (f & 64) != 0; k.wipe = (f & 128) != 0; }
             if (k.parcel.empty() && !packing) return false;
-            k.lifted = r.u(1) != 0;
+            { const uint64_t f = r.u(1); k.lifted = (f & 1) != 0; k.dutied = (f & 2) != 0; }
             if (k.carried) for (uint64_t p = 0, c = r.u(); p < c && r.ok && c <= 4096; ++p) k.more.push_back(r.blob());
             if (wired) for (auto& e : k.ends) { e.outer = r.str(); e.outer_contact = int32_t(r.u(4)); e.inner = r.str(); e.inner_contact = int32_t(r.u(4)); }
             if (packing) {
@@ -220,6 +247,11 @@ struct KitPlantSettings {
                 if (!k.carried || k.wants.empty()) return false;
             }
             if (named) for (uint64_t x = 0, c = r.u(); x < c && r.ok && c <= 4096; ++x) k.made.push_back(r.str());
+            if (k.dutied) {
+                if (!k.duty.decode(r.blob())) return false;
+                k.duty_asked = uint32_t(r.u(4)); k.duty_held = uint32_t(r.u(4)); k.duty_said = r.str();
+                for (uint64_t x = 0, c = r.u(); x < c && r.ok && c <= 65536; ++x) k.away.push_back(r.str());
+            }
             if (stages) { k.stage = uint32_t(r.u(4)); k.said = r.str(); if (stages >= 2) k.built = uint32_t(r.u(4)); }
             if (k.carried && k.plan.needs.size() != (k.parcel.empty() ? 0 : 1 + k.more.size())) return false;
             if (k.key != k.plan.key || k.ends.size() != k.plan.ports.size()) return false;

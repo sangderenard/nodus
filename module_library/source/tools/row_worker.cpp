@@ -163,7 +163,7 @@ private:
             out.status = kRowDone;
         } else if (item.definition == kBuildRow) out.status = build(item, out);
         else if (item.definition == kRunRows) out.status = run(item, out, chains);
-        else if (item.definition == kLayKit || item.definition == kLiftKit) {
+        else if (item.definition == kLayKit || item.definition == kLiftKit || item.definition == kDutyKit) {
             if ((out.status = ask_canvas(item)) == kRowDone) return 0;        // asked: the canvas's answer is this order's
         } else out.status = kRowMissing;
         out.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
@@ -175,6 +175,10 @@ private:
         const uint64_t key = link::get_le(item.inputs[0].bytes.data(), 8);
         std::vector<uint8_t> ask;
         if (item.definition == kLiftKit) ask = canvas_hook::request(canvas_hook::Op::LiftKit, item.id, -1, -1, item.inputs.size() > 1 ? 1 : 0, 0, kit_name(key), nullptr, 0);
+        else if (item.definition == kDutyKit) {
+            if (item.inputs.size() < 2) return kRowWrongOrder;
+            ask = canvas_hook::request(canvas_hook::Op::StandKit, item.id, -1, -1, 0, 0, kit_name(key), item.inputs[1].bytes.data(), item.inputs[1].bytes.size());
+        }
         else {
             if (item.inputs.size() < 2) return kRowWrongOrder;
             // A kit compiled as one row has that row's library; one carried whole has a library for each row it needs.
