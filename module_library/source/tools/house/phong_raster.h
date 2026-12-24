@@ -112,7 +112,9 @@ struct PhongRasterSettings {
 };
 
 // The picture of one draw: the camera and the exposure.
-struct PhongRasterView { double eye[3]{0.,1.5,5.}, direction[3]{0.,0.,-1.}, fov{50.}, exposure{1.}; };
+// shader: a PhongShader (phong_board.h). Marble Studio Phong gives the scene-linear picture; another gives the picture
+// a live feed set to it shows, where the shader folder carries the live shaders, and Marble Studio Phong's where not.
+struct PhongRasterView { double eye[3]{0.,1.5,5.}, direction[3]{0.,0.,-1.}, fov{50.}, exposure{1.}; int shader{}; };
 
 // What the row's scene ports bring, for a host or a test that draws one frame itself.
 struct PhongRasterScene {

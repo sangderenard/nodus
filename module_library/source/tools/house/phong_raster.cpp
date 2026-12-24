@@ -970,6 +970,7 @@ struct DrawRequest {
     bool panorama{};
     bool panorama_preview{};
     bool static_background{};     // an archive exposure excludes current occupants
+    int shader{};                 // a PhongShader a direct view asks for (phong_raster_draw_one); a feed's is its lane's
 };
 
 // Process-wide diagnostic settings, read once on the raster lane. They never
@@ -1646,6 +1647,8 @@ void main() {
         // The SHADER and LAYERS switches are a live feed's: a still, a panorama and a scene-linear exposure are always
         // the whole of Marble Studio Phong.
         if (request.feed < 0 || request.panorama || request.linear) panel_.shader = panel_.layers = 0;
+        if (request.feed < 0 && !request.panorama && !request.linear)
+            panel_.shader = std::clamp(request.shader,0,int(phong_shader_count)-1);
         if (panel_.layers > 0) passes_.off(phong_layer_names[panel_.layers]);
         double ev = request.ev;
         if (plan.present) ev = plan.exposure; else if (in_.have_lanes) ev += panel_.exposure_trim;
@@ -5524,7 +5527,8 @@ std::vector<float> phong_raster_draw_one(const PhongRasterSettings& settings, in
             std::copy(view.direction,view.direction+3,r.direction.begin());
             r.fov = view.fov;
             r.ev = std::log2(std::max(view.exposure,1e-6));
-            r.linear = true;
+            r.shader = view.shader;
+            r.linear = view.shader == int(phong_shader_studio);
             r.changed = true;
             r.fallback_samples = 0;
             studio->draw(r);

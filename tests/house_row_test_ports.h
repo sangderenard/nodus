@@ -2,8 +2,12 @@
 #include "tool_api.h"
 #include <array>
 #include <cassert>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <source_location>
+#include <string>
 #include <vector>
 
 namespace house_test {
@@ -34,9 +38,14 @@ struct Ports {
         const auto* start=reinterpret_cast<const std::uint8_t*>(&value);
         inputs[pin].emplace_back(start,start+sizeof(T));
     }
-    template<class T> T take(int pin) {
+    // Says where it was called from when the pin holds nothing, or a record of another size.
+    template<class T> T take(int pin, std::source_location at=std::source_location::current()) {
         auto& q=outputs[pin];
-        assert(!q.empty() && q.front().size()==sizeof(T));
+        if(q.empty() || q.front().size()!=sizeof(T)) {
+            std::fprintf(stderr,"take of %zu bytes from pin %d at %s:%u: %s\n",sizeof(T),pin,at.file_name(),unsigned(at.line()),
+                         q.empty()?"nothing is there":("a record of "+std::to_string(q.front().size())+" bytes is there").c_str());
+            std::abort();
+        }
         T value{};
         std::memcpy(&value,q.front().data(),sizeof(T));
         q.pop_front();

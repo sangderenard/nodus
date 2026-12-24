@@ -197,7 +197,7 @@ static void deferred_refinement_priority() {
     const auto packet=geometry_tensor(header,poses,{},identity);
     assert(packet && geometry.append(packet,header));
     nodus_tensor_destroy(packet);
-    geometry.configure({});
+    geometry.configure(GeometryArchiveSettings{});
 
     // The native producer consumes actual accepted observations and VCR
     // completion receipts, retaining one slice cursor rather than a queue.

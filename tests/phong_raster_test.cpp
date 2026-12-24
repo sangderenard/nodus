@@ -9,6 +9,7 @@
 #include "house/camera_rack.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -297,6 +298,34 @@ int main(int argc, char** argv) {
     std::printf("%s phong_raster studio: %zu of %d pixels are scene, %zu vary, peak %.3f\n",lit_scene ? "ok  " : "FAIL",
                 scene_pixels,width*height,varying,peak);
     if (!lit_scene) return 1;
+    // The live shaders, where the package carries them: the same view by the base and by the cartoon shader. Each
+    // must light the scene, and neither may be Marble Studio Phong's picture again (what a shader left out draws).
+    if (fs::exists(package/"live_base.frag.glsl")) {
+        for (const auto& [shader,name] : {std::pair{1,"base"},{2,"cartoon"}}) {
+            auto live_eye = eye;
+            live_eye.shader = shader;
+            const auto begun = std::chrono::steady_clock::now();
+            const auto live = studio::machines::phong_raster_draw_one(studio_settings,width,height,live_eye,&failure,&scene);
+            const double ms = std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begun).count();
+            if (live.empty()) { std::printf("FAIL live %s draw: %s\n",name,failure.c_str()); return 1; }
+            if (argc > 2) {
+                std::ofstream dump(std::string(argv[2])+"."+name,std::ios::binary);
+                dump.write(reinterpret_cast<const char*>(live.data()),std::streamsize(live.size()*sizeof(float)));
+            }
+            std::size_t painted = 0, other = 0;
+            double top = 0.;
+            for (std::size_t i = 0; i < std::size_t(width)*height; ++i) {
+                const float *p = &live[i*4], *s = &picture[i*4];
+                if (std::abs(p[0]-clear[0]) > 1e-4f || std::abs(p[1]-clear[1]) > 1e-4f || std::abs(p[2]-clear[2]) > 1e-4f) ++painted;
+                if (std::abs(p[0]-s[0]) > 2e-2f || std::abs(p[1]-s[1]) > 2e-2f || std::abs(p[2]-s[2]) > 2e-2f) ++other;
+                top = std::max(top,double(std::max({p[0],p[1],p[2]})));
+            }
+            const bool good = painted > std::size_t(width)*height/4 && other > std::size_t(width)*height/10 && top > .05;
+            std::printf("%s phong_raster live %s: %zu of %d pixels are scene, %zu are not Studio Phong's, peak %.3f, "
+                        "%.0f ms with its load\n",good ? "ok  " : "FAIL",name,painted,width*height,other,top,ms);
+            if (!good) return 1;
+        }
+    } else std::puts("SKIP live shaders: the package does not carry them");
 
     // Everything the row's ports bring, on the same package: the sky and clouds, the lens, live point shadows, the wall
     // projector, the screens, the key lamps and the mesh updates. Each must draw without an OpenGL error, and the sky
