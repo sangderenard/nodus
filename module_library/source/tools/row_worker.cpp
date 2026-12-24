@@ -3,10 +3,16 @@
 // it, run these rows on these tensors. A row arrives as source and is compiled here, by the row builder in a process of its
 // own, so it fits this processor whatever it came from. A built row is kept in the settings' folder and found again.
 //
+// It also lays kits (kit_records.h): a row it has built, as a table of this canvas with cables of its own. That is the
+// canvas's doing, so the order goes on through ports "asks" and "answers", cabled to a hook port of the canvas, and the
+// canvas's answer is the order's.
+//
 // Offering this is offering to run the peer's code: it is laid only when this instance asks for it (offer_rows), on a link
 // both sides hold the key of. The table can be guarded or put in a process of its own like any other.
 #include "row_program.h"
 #include "row_chain.h"
+#include "kit_records.h"
+#include "canvas_hook.h"
 
 #include <chrono>
 #include <condition_variable>
@@ -68,10 +74,12 @@ public:
     }
     int32_t port_count() const override { return 0; }
     ToolPortSpec port_spec(int32_t) const override { return {}; }
-    int32_t row_port_count() const override { return 2; }
+    int32_t row_port_count() const override { return 4; }
     ToolRowPort row_port(int32_t i) const override {
-        if (i == 0) return {ToolPortKind::Argument, 0.f, .5f, "orders", 8};
-        if (i == 1) return {ToolPortKind::Return, 1.f, .5f, "results", 8};
+        if (i == 0) return {ToolPortKind::Argument, 0.f, .35f, "orders", 8};
+        if (i == 1) return {ToolPortKind::Return, 1.f, .35f, "results", 8};
+        if (i == 2) return {ToolPortKind::Return, 1.f, .7f, "asks", 8};
+        if (i == 3) return {ToolPortKind::Argument, 0.f, .7f, "answers", 8};
         return {};
     }
     void execute_stack(ToolStackContext& ctx) override {
@@ -80,6 +88,30 @@ public:
         if (!ports || !ports->consume || !ports->publish || settings_.folder.empty()) return;
         if (threads_.empty())
             for (uint32_t i = 0; i < threads(); ++i) threads_.emplace_back([this] { serve(); });
+        {   // what only the canvas can do is asked of it, and answered a tick or more later
+            std::lock_guard lock(mutex_);
+            while (!asks_.empty()) {
+                const uint64_t h = link::handle_of(bytes_tensor(asks_.front()));
+                if (!h || !ports->publish(ports->host, 2, &h, sizeof(h))) { if (h) nodus_tensor_destroy(h); break; }
+                asks_.pop_front();
+            }
+        }
+        for (uint64_t h = 0;;) {
+            size_t got = 0;
+            if (!ports->consume(ports->host, 3, &h, sizeof(h), &got) || got != sizeof(h)) break;
+            if (!h) continue;
+            const auto t = link::tensor_of(h);
+            nodus_tensor_destroy(h);
+            canvas_hook::Result r;
+            if (t.dtype != NODUS_DTYPE_U8 || t.bytes.size() < sizeof(r)) continue;
+            std::memcpy(&r, t.bytes.data(), sizeof(r));
+            WorkOutputs out;
+            out.id = r.tag; out.status = r.status == 1 ? kRowDone : kRowRefused;
+            out.row_output = bytes_tensor({t.bytes.begin() + std::ptrdiff_t(sizeof(r)), t.bytes.end()});
+            const uint64_t result = link::handle_of(bytes_tensor(link::encode_outputs(out)));
+            std::lock_guard lock(mutex_);
+            if (result) finished_.push_back(result);
+        }
         std::vector<uint64_t> taken;
         size_t room = 0;
         {
@@ -131,9 +163,27 @@ private:
             out.status = kRowDone;
         } else if (item.definition == kBuildRow) out.status = build(item, out);
         else if (item.definition == kRunRows) out.status = run(item, out, chains);
-        else out.status = kRowMissing;
+        else if (item.definition == kLayKit || item.definition == kLiftKit) {
+            if ((out.status = ask_canvas(item)) == kRowDone) return 0;        // asked: the canvas's answer is this order's
+        } else out.status = kRowMissing;
         out.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
         return link::handle_of(bytes_tensor(link::encode_outputs(out)));
+    }
+    // A kit's order, passed on to the canvas. kRowDone: it has been asked.
+    uint64_t ask_canvas(const WorkItem& item) {
+        if (item.inputs.empty() || item.inputs[0].bytes.size() != 8) return kRowWrongOrder;
+        const uint64_t key = link::get_le(item.inputs[0].bytes.data(), 8);
+        std::vector<uint8_t> ask;
+        if (item.definition == kLiftKit) ask = canvas_hook::request(canvas_hook::Op::LiftKit, item.id, -1, -1, 0, 0, kit_name(key), nullptr, 0);
+        else {
+            const auto at = library(key);
+            if (at.empty()) return kRowMissing;
+            if (item.inputs.size() < 2) return kRowWrongOrder;
+            ask = canvas_hook::request(canvas_hook::Op::LayKit, item.id, -1, -1, 0, 0, at, item.inputs[1].bytes.data(), item.inputs[1].bytes.size());
+        }
+        std::lock_guard lock(mutex_);
+        asks_.push_back(std::move(ask));
+        return kRowDone;
     }
     static std::string hex(uint64_t v) { char b[17]; std::snprintf(b, sizeof(b), "%016llx", static_cast<unsigned long long>(v)); return b; }
     // The built library of a row, or "".
@@ -218,6 +268,7 @@ private:
     std::condition_variable wake_, built_;
     std::set<uint64_t> building_;
     std::deque<uint64_t> pending_, finished_;
+    std::deque<std::vector<uint8_t>> asks_;
     size_t running_ = 0;
     bool stop_ = false;
 };

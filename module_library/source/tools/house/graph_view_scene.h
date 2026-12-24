@@ -87,6 +87,7 @@ public:
     // The curves, which change only when the graph does; what each vertex carries; and how lit it is.
     // The buds' strips (graph_view_buds.h); `stages` is how far each has grown, shrunk to a unit, and how lit it is.
     std::vector<std::array<float, 3>> stages;
+    std::vector<std::array<float, 4>> flows;       // where what crosses a handed-over bud's roots stands on it, out and back, and whether any goes
     void buds(const std::vector<Bud>& all) {
         std::vector<float> v;
         std::vector<std::uint32_t> index;
@@ -218,6 +219,7 @@ public:
             for (std::size_t i = 0; i < runs_.size(); ++i) {
                 const auto& r = runs_[i];
                 Uniform3f(GetUniformLocation(buds_, "stage"), stages[i][0], stages[i][1], stages[i][2]);
+                { const std::array<float, 4> f = i < flows.size() ? flows[i] : std::array<float, 4>{}; Uniform4f(GetUniformLocation(buds_, "flow"), f[0], f[1], f[2], f[3]); }
                 Uniform3f(GetUniformLocation(buds_, "mid"), r.mid[0], r.mid[1], r.mid[2]);
                 Uniform3f(GetUniformLocation(buds_, "seat"), r.seat[0], r.seat[1], r.seat[2]);
                 DrawElements(GL_TRIANGLES, GLsizei(r.count), GL_UNSIGNED_INT, reinterpret_cast<const void*>(std::uintptr_t(r.from * 4)));

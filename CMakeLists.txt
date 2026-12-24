@@ -960,6 +960,21 @@ target_compile_features(fuse_test PUBLIC cxx_std_20)
 target_compile_definitions(fuse_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
 add_test(NAME fuse_test COMMAND fuse_test)
 
+add_executable(kit_test tests/kit_test.cpp)
+target_include_directories(kit_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(kit_test PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
+target_compile_features(kit_test PUBLIC cxx_std_20)
+target_compile_definitions(kit_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
+add_dependencies(kit_test nodus_row_build)
+add_test(NAME kit_test COMMAND kit_test ${CMAKE_CURRENT_BINARY_DIR}/kit-test $<TARGET_FILE:nodus_row_build>)
+# The same two tables timed apart, as one row here, over the worker's shared link, and as a kit on roots of its own.
+add_executable(nodus_kit_time tools/kit_time.cpp)
+target_include_directories(nodus_kit_time PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(nodus_kit_time PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
+target_compile_features(nodus_kit_time PUBLIC cxx_std_20)
+target_compile_definitions(nodus_kit_time PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
+add_dependencies(nodus_kit_time nodus_row_build)
+
 add_test(NAME row_travel_test COMMAND row_travel_test ${CMAKE_CURRENT_BINARY_DIR}/row-travel $<TARGET_FILE:nodus_row_build>)
 
 # The edge meter: every edge and wire of a tree listened to, on the graph page, for its cost. Run it with a work folder.

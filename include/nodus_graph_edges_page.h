@@ -48,7 +48,7 @@ const metered=p=>!!p&&pathsOf(p).some(e=>e.on);
 // Linked instances (nodus_graph_report.h) join the page after this one's canvases, so this one's numbers stay as they are.
 // The ends of the link between them are the tables its rows stand in: here `here`, there the one that answered.
 function join(p){ if(p.instances||!p.peers||!p.peers.length) return; p.instances=[]; p.crossing=[];
-  p.peers.forEach(q=>{ const at=p.canvases.length, inst={name:q.name,run:q.run,ticks:q.ticks};
+  p.peers.forEach(q=>{ const at=p.canvases.length, hub=((p.canvases[0].tables[q.here]||{rows:[]}).rows.find(r=>r.endsWith('.bulk.send'))||'').slice(0,-10), inst={name:q.name,run:q.run,ticks:q.ticks,link:hub};
     q.canvases.forEach(c=>{ c.id+=at; c.tables.forEach(t=>{ t.inst=inst; t.name=q.name+'/'+t.name; t.kids=t.kids.map(k=>k+at); }); p.canvases.push(c); });
     q.wires.forEach(w=>{ w[0]+=at; w[2]+=at; p.wires.push(w); }); p.instances.push({at,inst});
     const ends=(c,m)=>{ const t=c&&c.tables[m], row=t&&t.rows.find(r=>r.endsWith('.bulk.send')); if(!row) return ()=>null; const id=row.slice(0,-10);
@@ -179,7 +179,7 @@ function shapeOf(p,paths,scene){ const gold=goldOf(p), key=p.all.length+'\n'+pat
       if(s<STEPS){ const b=(i*N+s)*2; index.set([b,b+1,b+2,b+2,b+1,b+3],q); q+=6; } }); });
   scene.shape(v,index); return kept.shape={key,lay,curves,budKey:null,buds:[]}; }
 // The buds, made again when the groups change; one that was there goes on from where it was.
-function budding(p,scene,now){ const s=kept.shape, key=groupsOf(p).map(g=>g.key+(g.unit?'!':'')).join('\n'); if(s.budKey!==key){ s.budKey=key; s.buds=budsOf(p,s.lay); budsSeen(s.buds,now); scene.buds.shape(s.buds); } return s.buds; }
+function budding(p,scene,now){ const s=kept.shape, key=groupsOf(p).map(g=>g.key+(g.unit?'!':'')).join('\n')+'#'+kitsOf(p).map(g=>g.key+':'+g.kit.stage+g.kit.handed+g.kit.lifted+g.kit.ends.map(e=>e[2]).join('')).join('\n'); if(s.budKey!==key){ s.budKey=key; s.buds=budsOf(p,s.lay); budsSeen(s.buds,now); scene.buds.shape(s.buds); } return s.buds; }
 // `peer`: the run this one is compared with, or null.
 function renderEdges(p,peer,W,H){ stopEdges(); const info=document.getElementById('info'), paths=pathsOf(p);
   const say=text=>{ const d=document.createElement('div'); d.textContent=text; d.style.padding='12px'; return d; };
@@ -226,7 +226,7 @@ R"JS(  function overlay(){ stale=false; [o2,n2].forEach(g=>{ g.setTransform(dpr,
       n2.fillStyle='rgba('+mix(v[0]+(v[2]-v[0])*share,COST).map(Math.round).join(',')+','+(focus&&!near.has(t)?.14:Math.max(.22,Math.min(1,.62+.5*q[2]))).toFixed(2)+')'; n2.beginPath(); n2.arc(q[0],q[1],r,0,7); n2.fill(); });
     // Mirrored tables, and each bud's own words.
     buds.forEach(b=>{ const [g,s]=budStage(b,overlay.now||performance.now(),calm), at=q=>q.map((v,i)=>v+(b.seat[i]+(v-b.mid[i])*.26-v)*s), hot=!focus||focus.table&&(b.g.unit===focus.table||b.g.tables.includes(focus.table)); if(!hot) return;
-      n2.fillStyle=css(b.g.unit?GOLD:MINT); b.dots.forEach(d=>{ if(d.born>g) return; const q=seen(at(d.p)); n2.beginPath(); n2.arc(q[0],q[1],2.4-1.2*s,0,7); n2.fill(); }); if(g>=.62&&(b.g.unit||focus||buds.length<=4)){ const q=seen(b.g.unit?b.seat:b.dots.length?b.mid:b.seat); label(b.name,q[0],q[1]-14,true,false); } });
+      n2.fillStyle=css(b.ink||MINT); b.dots.forEach(d=>{ if(d.born>g) return; const q=seen(at(d.p)); n2.beginPath(); n2.arc(q[0],q[1],2.4-1.2*s,0,7); n2.fill(); }); if((b.hint||g>=.62)&&(b.g.unit||b.g.kit||focus||buds.length<=4)){ const q=seen(b.g.unit?b.seat:b.dots.length?b.mid:b.seat); label(b.name,q[0],q[1]-14,true,false); } });
     // The canvases' own names where their branches begin, the larger first; then the tables' where there is room.
     if(!focus){ const heads=[]; (function find(x){ if(x.kids){ if(x.holder) heads.push(x); x.kids.forEach(find); } })(root);
       heads.sort((a,b)=>!!b.slice-!!a.slice||b.size-a.size).forEach(x=>{ const q=seen(x.p); if(x.slice||Math.sqrt(x.size)*room>=70) label(x.holder.name.split('/').pop().slice(0,28),q[0],q[1],true,x.slice); }); }
@@ -312,6 +312,15 @@ R"JS(  // What is held can be changed: a table's running, or a path's contract w
     // The source of what a table runs, to edit and put back into the running graph (tools/house_rows.py).
     const sources=ts=>{ if(!kept.mayEdit) return; const ids=[...new Set(ts.flatMap(t=>t.rows).filter(r=>!['IN','OUT','row'].includes(r)).map(r=>r.replace(/_ver_[^]*$/,'')))]; if(!ids.length) return; const l=add('span','Source '); ids.forEach(r=>{ const a=document.createElement('a'); a.textContent=r; a.href='/graph/row?id='+encodeURIComponent(r); a.target='_blank'; a.style.cssText='color:#8cf;margin-right:8px'; l.append(a); }); };
     const place=t=>({canvas:t.canvas,module:t.index,name:t.name}), group=t=>({...place(t),inside:kept.inside,ends:kept.side});
+    // A kit (kit_records.h): the group this table is in, made one row for a linked instance, planted, handed over, taken back.
+    const kitPost=async body=>{ try{ const r=await fetch(LIVE+'/kit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}), d=await r.json(); return r.ok?d:{error:d.error||'refused'}; } catch(_){ return {error:'The house did not answer'}; } };
+    const kitTools=t=>{ const mine=kitsOf(p).find(k=>k.tables.includes(t)), could=!mine&&groupsOf(p).find(g=>!g.inst&&!g.unit&&g.tables.includes(t)); if(!mine&&!could) return;
+      const l=add('span',mine?'Kit '+mine.kit.name.slice(0,8)+': ':'Its group of '+could.tables.length+': '), say=x=>again(x.error||''); l.style.color=mine&&mine.kit.handed?'#ffc43e':'#b0f0cc';
+      if(mine){ const k=mine.kit, act=(text,what)=>{ add('button',text).onclick=async()=>say(await kitPost({do:what,link:k.worker||kept.kitLink||'',kit:k.name})); };
+        if(k.stage===4&&!k.handed) act('Hand it over','hand'); if(k.handed) act('Take it back','back'); if(!k.lifted) act('Take back and lift','lift'); return; }
+      const pickLink=add('select'); kitPost({do:'links'}).then(d=>{ (d.links||[]).forEach(o=>pickLink.add(new Option(o.link+' (over '+o.hub+')',o.link))); if(!pickLink.length) pickLink.add(new Option('no link offered over a hub','')); });
+      add('button','Make a kit for').onclick=async()=>{ if(!pickLink.value) return; kept.kitLink=pickLink.value; const d=await kitPost({do:'make',canvas:could.tables[0].canvas,tables:could.tables.map(x=>x.index),link:pickLink.value}); if(d.error) return say(d);
+        const wait=setInterval(async()=>{ const s=await kitPost({do:'state'}), j=s.job||{}; if(j.state==='building') return; clearInterval(wait); again(j.state==='planted'?'Kit '+j.kit.slice(0,8)+' planted for '+j.link+'.':(j.why||s.error||'It was not built.')); },1500); again('Building the kit...'); }; };
     if(held.table){ const t=held.table; add('span','Reading its settings...'); post({do:'read',...place(t)}).then(d=>{ if(box.dataset.of!==of) return; box.replaceChildren(); if(d.error){ add('span',d.error); return; } const now=d.set, set={}, ways={}, leave=[['leave as is',-2]];
         // Across several tables there is no one present setting, so each starts as "leave as is".
         const each=(k,name,options,odd)=>kept.inside?choose(set,k,name,leave.concat(options),-2):choose(set,k,name,options,now[k],odd);
@@ -324,7 +333,7 @@ R"JS(  // What is held can be changed: a table's running, or a path's contract w
         pick('Paths',[['inputs','in'],['outputs','out'],['inputs and outputs','both']],kept.side,v=>{ kept.side=v; });
         choose(ways,'length','Queue length',leave.concat([[1,1],[2,2],[4,4],[8,8],[16,16],[32,32],[64,64],[128,128],[256,256],[1024,1024]]),-2); choose(ways,'keep','Keep',leave.concat([['all',0],['latest 1',1],['latest 2',2],['latest 4',4]]),-2); choose(ways,'on_change','Send',leave.concat([['every packet',0],['only changes',1]]),-2);
         choose(ways,'empty','When empty',leave.concat(EMPTY.map((t,i)=>[t,i]).filter(o=>o[1]!==3)),-2);
-        send(()=>({do:'group',group:group(t),set,ways})); sources([t]); }); return; }
+        send(()=>({do:'group',group:group(t),set,ways})); sources([t]); kitTools(t); }); return; }
     const e=held.path, set={}, ends=[{},{}];
     if(e.slots>0){ choose(set,'length','Queue length',[[1,1],[2,2],[4,4],[8,8],[16,16],[32,32],[64,64],[128,128],[256,256],[1024,1024]],e.slots); choose(set,'keep','Keeps',[['all',0]].concat([1,2,4,8].map(n=>['latest '+n,n])),e.keep,v=>'latest '+v); choose(set,'on_change','Sends',[['every packet',0],['only changes',1]],e.change?1:0);
       choose(set,'empty','When empty',EMPTY.map((t,i)=>[t,i]),e.empty); if(e.wire) choose(set,'plugged','Wire',[['plugged in',1],['pulled out',0]],e.plugged); } else add('span','This path has no queue to change.');
@@ -335,12 +344,12 @@ R"JS(  // What is held can be changed: a table's running, or a path's contract w
   find.oninput=()=>{ fill(); search(); }; sort.onchange=fill; fill();
   const f=kept.focus, e=f&&f.path&&p.pathBy[f.path], t=f&&f.table&&p.byKey[f.table]; look3(); focus=e?{path:e}:t?{table:t}:null; light(); tell(); editor(); if(!focus&&find.value) search();
   let last=0; (function frame(now){ if(ui.gl.isContextLost()) return; if(!calm&&!kept.over&&!kept.held&&last){ view.yaw+=Math.min(.1,(now-last)/1000)*.05; look3(); } last=now;
-    const tween=tweenNow(now); if(tween[0]!==share){ share=tween[0]; stale=true; } if(!calm&&buds.some(b=>{ const s=budStage(b,now,calm); return s[0]<1||b.g.unit&&s[1]<1; })) stale=true; overlay.now=now; if(stale) overlay(); scene.draw(w,H,dpr,cam,tween);
+    const tween=tweenNow(now); if(tween[0]!==share){ share=tween[0]; stale=true; } if(!calm&&buds.some(b=>budMoving(b,now,calm))) stale=true; buds.forEach(b=>b.flow=calm?[0,0,0,0]:budFlow(b,now)); overlay.now=now; if(stale) overlay(); scene.draw(w,H,dpr,cam,tween);
     scene.buds.draw(w,H,cam,b=>[...budStage(b,now,calm),!focus||focus.table&&(b.g.unit===focus.table||b.g.tables.includes(focus.table))?1:.1]); edgeFrame=requestAnimationFrame(frame); })(performance.now());
   return ui.holder; }
 function edgeLegend(p,peer){ const e=pathsOf(p).filter(x=>x.on), live=e.filter(x=>x.pps>0), swatch=(stops)=>'<span style="display:inline-block;width:90px;height:9px;vertical-align:middle;background:linear-gradient(90deg,'+stops.map(s=>css(s[1])+' '+100*s[0]+'%').join(',')+')"></span>';
   const total=live.reduce((a,x)=>a+x.bps,0);
   return live.length+' of '+e.length+' metered paths moving, '+metric(total)+' B/s. '+(peer?'Bytes/s, less '+swatch(CHANGE)+' more (10x at the ends), violet only in B':'Packets/s, few '+swatch(TRAFFIC)+' many')+
-    '. Width: bytes/s. Comets run from writer to reader. <span style="color:'+css(ALERT)+'">\u26a0 Red stripes</span>: full or refusing. Dots: tables, by their time a game tick, little '+swatch(COST)+' 10 ms.'+(groupsOf(p).length?' <span style="color:'+css(MINT)+'">Buds</span>: tables that could run as one compiled row, mirrored on the surface'+(p.joinable?' ('+p.joinable+' of '+p.all.length+' tables could join one)':'')+'. <span style="color:'+css(GOLD)+'">Gold bands</span>: one unit stands for them.':'')+lookingText(p); }
+    '. Width: bytes/s. Comets run from writer to reader. <span style="color:'+css(ALERT)+'">\u26a0 Red stripes</span>: full or refusing. Dots: tables, by their time a game tick, little '+swatch(COST)+' 10 ms.'+(groupsOf(p).length?' <span style="color:'+css(MINT)+'">Buds</span>: kits, groups of tables compiled as one row for another instance, drawn as far as each has really got; a label alone is a group that could become one'+(p.joinable?' ('+p.joinable+' of '+p.all.length+' tables could join one)':'')+'. <span style="color:'+css(GOLD)+'">Gold bands</span>: one unit stands for them.':'')+lookingText(p); }
 )JS";
 }  // namespace house_load

@@ -16,6 +16,7 @@ enum TimingSnapshotFlag : uint32_t {
     timing_topology_partial = 1, // a nested Free holder was inaccessible or a declared topology record failed to copy
     timing_measurement_enabled = 2, // measurement enablement was requested for the observed subtree
     timing_clock = 8, // the graph's own tick count and the table that asked follow everything else (a request with row = 1)
+    timing_kits = 16, // this instance's kits follow everything else (TimingKit)
     timing_readings = 4, // the edge meter's readings follow the wires (a request with b = 1, while the meter runs)
 };
 enum TimingTableFlag : uint32_t {
@@ -106,6 +107,19 @@ struct PathRecord {
 };
 static_assert(sizeof(PathRecord) == 136);
 
+// A kit this instance has planted for another one (kit_records.h): the group it clones, and how far it has really got.
+struct TimingKit {
+    // A port: its table here; which of the kit's roots carries it; whether that root's link is open; the tensors that have
+    // crossed. A root is one link between the two instances: it carries one input to the kit, one output back, or both.
+    struct End { int32_t table = -1; uint8_t output = 0, up = 0; uint16_t root = 0; uint64_t moved = 0; };
+    int32_t canvas = 0;                  // the group's canvas, and its tables
+    std::vector<int32_t> tables;
+    std::vector<End> ends;
+    uint32_t stage = 0;                  // kit_records.h KitStage
+    uint8_t handed = 0, lifted = 0;
+    std::string name, peer, said;        // its table over there is "kit <name>"; the hub's link it went over; why it was refused
+};
+
 struct TimingSnapshot {
     TimingHeader header;
     std::vector<TimingCanvas> canvases;
@@ -119,6 +133,7 @@ struct TimingSnapshot {
     std::vector<uint64_t> canvas_meter_ns;
     uint64_t wires_meter_ns = 0, observe_ns = 0;
     double tensor_ns = 0., clock_ns = 0.;
+    std::vector<TimingKit> kits;   // with timing_kits, after everything else; the flag follows whether there are any
     uint64_t ticks = 0;        // with timing_clock: this graph's ticks, and the root table whose request this answers
     int32_t asked_by = -1;
 };
@@ -241,6 +256,7 @@ inline bool encode_timing_snapshot(const Result& result, const TimingSnapshot& s
     std::vector<uint8_t> encoded;
     TimingHeader h = snapshot.header;
     h.magic = kTimingMagic; h.version = kTimingVersion;
+    h.flags = snapshot.kits.empty() ? h.flags & ~uint32_t(timing_kits) : h.flags | timing_kits;
     h.canvases = uint32_t(snapshot.canvases.size()); h.tables = uint32_t(snapshot.tables.size());
     h.rows = uint32_t(snapshot.rows.size()); h.edges = uint32_t(snapshot.edges.size());
     h.wires = uint32_t(snapshot.wires.size());
@@ -267,6 +283,17 @@ inline bool encode_timing_snapshot(const Result& result, const TimingSnapshot& s
         append(encoded, snapshot.tensor_ns); append(encoded, snapshot.clock_ns);
     }
     if (h.flags & timing_clock) { append(encoded, snapshot.ticks); append(encoded, int64_t(snapshot.asked_by)); }
+    if (h.flags & timing_kits) {
+        append(encoded, uint32_t(snapshot.kits.size()));
+        for (const auto& k : snapshot.kits) {
+            const uint32_t head[8] = {uint32_t(k.canvas), uint32_t(k.tables.size()), uint32_t(k.ends.size()), k.stage, uint32_t(k.handed | k.lifted << 1),
+                                      uint32_t(k.name.size()), uint32_t(k.peer.size()), uint32_t(k.said.size())};
+            append(encoded, head);
+            for (const int32_t t : k.tables) append(encoded, t);
+            for (const auto& e : k.ends) { append(encoded, e.table); append(encoded, uint32_t(e.output | e.up << 1 | uint32_t(e.root) << 8)); append(encoded, e.moved); }
+            append(encoded, k.name); append(encoded, k.peer); append(encoded, k.said);
+        }
+    }
     bytes = std::move(encoded);
     return true;
 }
@@ -295,7 +322,8 @@ inline bool decode_timing_snapshot(const uint8_t* bytes, size_t length, Result& 
     for (auto& wire : next.wires) if (!r.read(wire)) return false;
     const size_t clock = h.flags & timing_clock ? 16 : 0;
     if (h.flags & timing_readings) {
-        if (r.remaining() != (next.edges.size() + next.wires.size()) * sizeof(PathRecord) + next.canvases.size() * 8 + 32 + clock) return false;
+        const size_t needed = (next.edges.size() + next.wires.size()) * sizeof(PathRecord) + next.canvases.size() * 8 + 32 + clock;
+        if (h.flags & timing_kits ? r.remaining() < needed : r.remaining() != needed) return false;
         for (size_t i = 0; i < next.edges.size() + next.wires.size(); ++i) {
             PathRecord record;
             if (!r.read(record)) return false;
@@ -310,6 +338,26 @@ inline bool decode_timing_snapshot(const uint8_t* bytes, size_t length, Result& 
         int64_t by = -1;
         if (!r.read(next.ticks) || !r.read(by) || by < -1 || by >= int64_t(next.canvases[0].module_count)) return false;
         next.asked_by = int32_t(by);
+    }
+    if (h.flags & timing_kits) {
+        uint32_t count = 0;
+        if (!r.read(count) || count > 4096) return false;
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t head[8] = {};
+            TimingKit k;
+            if (!r.read(head) || head[0] >= h.canvases || head[1] > 4096 || head[2] > 256) return false;
+            k.canvas = int32_t(head[0]); k.stage = head[3]; k.handed = head[4] & 1; k.lifted = head[4] >> 1 & 1;
+            k.tables.resize(head[1]); k.ends.resize(head[2]);
+            const int32_t modules = int32_t(next.canvases[head[0]].module_count);
+            for (auto& t : k.tables) if (!r.read(t) || t < 0 || t >= modules) return false;
+            for (auto& e : k.ends) {
+                uint32_t f = 0;
+                if (!r.read(e.table) || !r.read(f) || !r.read(e.moved) || e.table < 0 || e.table >= modules) return false;
+                e.output = f & 1; e.up = f >> 1 & 1; e.root = uint16_t(f >> 8);
+            }
+            if (!r.text(k.name, head[5]) || !r.text(k.peer, head[6]) || !r.text(k.said, head[7])) return false;
+            next.kits.push_back(std::move(k));
+        }
     }
     if (r.remaining() || !valid_timing_topology(next)) return false;
     result = reply;

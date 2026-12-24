@@ -253,20 +253,48 @@ private:
     std::unique_ptr<Shape> shape_;
     std::vector<Bud> buds_;                          // made again when the groups change; one that was there goes on
     std::string bud_key_;
-    std::map<std::string, std::pair<Clock::time_point, Clock::time_point>> bud_seen_;   // first seen; first seen as a unit
-    // How far a bud has come: six seconds to grow out, then, once it is a unit, two and a half to become small.
-    std::array<float, 2> bud_stage(const Bud& b) const {
+    struct Shown {                                   // a bud as it is drawn now
+        float shown{};
+        Clock::time_point at{}, unit{}, flowed{}, changed[2]{};
+        double moved[2]{};
+        float rate[2]{}, phase[2]{};
+    };
+    std::map<std::string, Shown> bud_seen_;
+    // How far a bud is drawn: as far as its kit has really got, a step there showing here as growth. A unit is whole, then
+    // in two and a half seconds small.
+    std::array<float, 2> bud_stage(const Bud& b) {
         const auto at = bud_seen_.find(b.key);
-        if (at == bud_seen_.end()) return {1.f, b.unit ? 1.f : 0.f};
+        if (at == bud_seen_.end()) return {b.want, b.unit ? 1.f : 0.f};
+        auto& s = at->second;
         const auto now = Clock::now();
-        const float grown = std::min(1.f, std::chrono::duration<float>(now - at->second.first).count() / 6);
-        if (!b.unit) return {grown, 0.f};
-        const float u = std::clamp(std::chrono::duration<float>(now - std::max(at->second.second, at->second.first + std::chrono::seconds(6))).count() / 2.5f, 0.f, 1.f);
-        return {grown, u * u * (3 - 2 * u)};
+        const float dt = std::clamp(std::chrono::duration<float>(now - s.at).count(), 0.f, .25f);
+        s.at = now;
+        s.shown += std::clamp(b.want - s.shown, -dt * .4f, dt * .11f);
+        if (b.unit && s.shown >= 1 && s.unit == Clock::time_point{}) s.unit = now;
+        if (!b.unit || s.unit == Clock::time_point{}) return {s.shown, 0.f};
+        const float u = std::clamp(std::chrono::duration<float>(now - s.unit).count() / 2.5f, 0.f, 1.f);
+        return {s.shown, u * u * (3 - 2 * u)};
     }
-    bool bud_lit(const Bud& b, const Reading& g) const {
-        const auto& u = g.groups[std::size_t(b.group)];
-        if (table_ >= 0) return u.unit == table_ || std::find(u.tables.begin(), u.tables.end(), table_) != u.tables.end();
+    // What crosses a handed-over kit's roots runs along its bud, each way as fast as it really goes.
+    std::array<float, 4> bud_flow(const Bud& b) {
+        const auto at = bud_seen_.find(b.key);
+        if (!b.handed || at == bud_seen_.end()) return {};
+        auto& s = at->second;
+        const auto now = Clock::now();
+        const float dt = std::clamp(std::chrono::duration<float>(now - s.flowed).count(), 0.f, .1f);
+        s.flowed = now;
+        for (int i = 0; i < 2; ++i) {
+            if (b.moved[i] != s.moved[i]) {
+                const float since = std::chrono::duration<float>(now - s.changed[i]).count();
+                if (s.changed[i] != Clock::time_point{} && since > 0 && b.moved[i] > s.moved[i]) s.rate[i] = float(b.moved[i] - s.moved[i]) / since;
+                s.moved[i] = b.moved[i]; s.changed[i] = now;
+            } else if (std::chrono::duration<float>(now - s.changed[i]).count() > 6) s.rate[i] = 0;
+            if (s.rate[i] > 0) s.phase[i] = std::fmod(s.phase[i] + dt * std::min(2.4f, .3f + s.rate[i] * .03f), 1.f);
+        }
+        return {s.phase[0], s.phase[1], s.rate[0] > 0 ? 1.f : 0.f, s.rate[1] > 0 ? 1.f : 0.f};
+    }
+    bool bud_lit(const Bud& b) const {
+        if (table_ >= 0) return b.unit_table == table_ || std::find(b.tables.begin(), b.tables.end(), table_) != b.tables.end();
         return path_ < 0 && find_.empty();
     }
     std::unique_ptr<Scene> scene_;
@@ -674,6 +702,11 @@ private:
         }
         std::string buds_now;
         for (const auto& u : g->groups) buds_now += u.key() + (u.unit >= 0 ? "!" : "") + "\n";
+        for (const auto& k : g->kits) {
+            buds_now += "#" + k.name + char('0' + k.stage) + (k.handed ? "h" : "") + (k.lifted ? "l" : "");
+            for (const auto& e : k.ends) buds_now += e.up ? '1' : '0';
+            buds_now += "\n";
+        }
         if (buds_now != bud_key_) {
             bud_key_ = buds_now;
             buds_ = buds_of(*g, *shape_);
@@ -686,12 +719,15 @@ private:
             decltype(bud_seen_) next;
             for (const auto& b : buds_) {
                 const auto was = bud_seen_.find(b.key);
-                next[b.key] = {was != bud_seen_.end() ? was->second.first : now, !b.unit ? Clock::time_point{} : was != bud_seen_.end() && was->second.second != Clock::time_point{} ? was->second.second : now};
+                Shown fresh;
+                fresh.at = fresh.flowed = now;
+                next[b.key] = was != bud_seen_.end() ? was->second : fresh;
             }
             bud_seen_ = std::move(next);
         }
         s.stages.clear();
-        for (const auto& b : buds_) { const auto at = bud_stage(b); s.stages.push_back({at[0], at[1], bud_lit(b, *g) ? 1.f : .1f}); }
+        s.flows.clear();
+        for (const auto& b : buds_) { const auto at = bud_stage(b); s.stages.push_back({at[0], at[1], bud_lit(b) ? 1.f : .1f}); s.flows.push_back(bud_flow(b)); }
         const auto* old = peer();
         if (!hold_) { const auto at = my_ > 84 && before_.devices.mouse_captured != 0. ? pick() : std::pair{-1, -1}; look(at.first, at.second, false); }
         if (stale_) { dress(*g, old); stale_ = false; }
@@ -732,9 +768,9 @@ private:
             const auto& b = buds_[i];
             const float grown = s.stages[i][0], shrunk = s.stages[i][1];
             if (s.stages[i][2] < 1) continue;
-            const Color ink = b.unit ? Color{gold_ink[0], gold_ink[1], gold_ink[2], 1} : Color{mint_ink[0], mint_ink[1], mint_ink[2], 1};
+            const Color ink{b.ink[0], b.ink[1], b.ink[2], 1};
             for (const auto& [p, born] : b.dots) if (born <= grown) { const V q = seen(p + (b.seat + (p - b.mid) * .26f - p) * shrunk); s.disc(q[0], q[1], 2.4f - 1.2f * shrunk, ink); }
-            if (grown >= .62f && (b.unit || focused || buds_.size() <= 4)) { const V q = seen(b.unit ? b.seat : b.mid); label(b.name, q[0] - s.width(b.name) / 2, q[1] - 14, white); }
+            if ((b.hint || grown >= .62f) && (b.unit || b.kit || focused || buds_.size() <= 4)) { const V q = seen(b.unit ? b.seat : b.mid); label(b.name, q[0] - s.width(b.name) / 2, q[1] - 14, white); }
         }
         if (!focused) {
             std::vector<const Node*> heads;

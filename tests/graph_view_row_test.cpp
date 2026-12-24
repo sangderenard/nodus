@@ -33,6 +33,7 @@ std::vector<std::uint8_t> snapshot(std::uint64_t tag) {
         if (c && m >= 5 && m <= 12) t.head.flags |= hook::timing_table_joinable;
         if (c && m >= 14 && m <= 16) t.head.flags |= hook::timing_table_paused;
         if (c && m == 19) t.name = "fused 14,15,16";
+        if (!c && m == 7) t.name = "kit 00aa";      // a kit's own table, as the instance that was given it shows it
         s.tables.push_back(t);
         s.rows.push_back({{c, m, 0, 1, 0, 1, 0}, c ? (m == 19 ? "nodus.fused.lamps_ver_1" : "lamp_ver_1") : m == 1 ? "up.bulk.send" : m == 2 ? "up.bulk.receive" : m == 6 ? "nodus.row.worker_ver_1" : "lamp_ver_1"});
     }
@@ -42,6 +43,10 @@ std::vector<std::uint8_t> snapshot(std::uint64_t tag) {
         r.feeds = ticks; r.writes = m % 3 ? ticks * std::uint64_t(m) : 0; r.bytes = r.writes * 64; r.slots = 8; r.refused = m == 5 ? ticks : 0; r.metered = true;
         s.edge_readings.push_back(r);
     }
+    // Lamps 5 to 8 are a kit handed to the instance at the far end of link "up": laid there, both roots linked.
+    hook::TimingKit kit;
+    kit.canvas = 1; kit.tables = {5, 6, 7, 8}; kit.ends = {{5, 0, 1, 0, ticks * 3}, {8, 1, 1, 0, ticks * 3}, {6, 0, 1, 1, ticks}};   // root 0 carries an input and the output; root 1 an input only kit.stage = 4; kit.handed = 1; kit.name = "00aa"; kit.peer = "up";
+    s.kits.push_back(kit);
     s.wires.push_back({0, 2, 7, 1, 4, 2, 1});
     s.wire_readings.push_back({ticks, ticks, ticks, ticks * 8, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, true, false, false});
     s.canvas_meter_ns = {1000, 1000};

@@ -88,6 +88,13 @@
 #define NODUS_PLUGIN_DESTROY_NAME nodus_work_shift_destroy
 #define NODUS_PLUGIN_SOURCE_NAME nodus_work_shift_source
 #include "../module_library/source/tools/work_shift.cpp"
+#undef NODUS_PLUGIN_FACTORY_NAME
+#undef NODUS_PLUGIN_DESTROY_NAME
+#undef NODUS_PLUGIN_SOURCE_NAME
+#define NODUS_PLUGIN_FACTORY_NAME nodus_kit_plant_create
+#define NODUS_PLUGIN_DESTROY_NAME nodus_kit_plant_destroy
+#define NODUS_PLUGIN_SOURCE_NAME nodus_kit_plant_source
+#include "../module_library/source/tools/kit_plant.cpp"
 // The hub's two rows (module_library/source/tools/link_hub.cpp, registered per link as <id>.hub, and link_hub_sort.cpp), likewise.
 #undef NODUS_PLUGIN_FACTORY_NAME
 #undef NODUS_PLUGIN_DESTROY_NAME
@@ -206,6 +213,8 @@ bool register_rows(ToolRegistry& registry, const std::string& id, std::shared_pt
                   []() -> ITool* { return nodus_row_worker_create(); }, [](ITool* t) { nodus_row_worker_destroy(t); });
         graph_row("nodus.work.shift", "Work shift", nodus_work_shift_source(),
                   []() -> ITool* { return nodus_work_shift_create(); }, [](ITool* t) { nodus_work_shift_destroy(t); });
+        graph_row("nodus.kit.plant", "Kit planter", nodus_kit_plant_source(),
+                  []() -> ITool* { return nodus_kit_plant_create(); }, [](ITool* t) { nodus_kit_plant_destroy(t); });
     }
     std::lock_guard<std::mutex> g(endpoints_mutex());
     endpoints()[id] = std::move(ep);

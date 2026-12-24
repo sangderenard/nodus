@@ -39,6 +39,7 @@
 #include "law_feed_tools.h"
 #include "row_program.h"
 #include "fuse_source.h"
+#include "kit_records.h"
 #include "plugin_versions.h"
 #include "row_chain.h"
 #include "cpu_fabric_dispatch_tool.h"
@@ -1095,6 +1096,7 @@ extern "C" int32_t nodus_headless_cross_cable(NodusHeadlessGraph* g, const char*
 }
 
 // A worker's table on that link, laid once: its orders come from the link and its results go to it.
+namespace { bool cable_worker_hook(NodusHeadlessGraph* g, const std::string& link, int32_t table, int32_t row); }
 static int32_t lay_link_worker(NodusHeadlessGraph* g, const char* link_id, const char* what, const char* tool, const uint8_t* settings, size_t bytes) {
     if (!g || !g->ctx || g->parent || !link_id || !link_name_ok(link_id, 60) || !settings || !bytes) return 0;
     const std::string label = std::string("link ") + link_id + what;
@@ -1110,7 +1112,9 @@ static int32_t lay_link_worker(NodusHeadlessGraph* g, const char* link_id, const
     const int32_t row = row_of(g, table, tool);
     const int32_t at = GP_CANVAS_ROW_PORT_CONTACT_BASE + row * GP_CANVAS_ROW_PORT_STRIDE;
     return row >= 0 && nodus_headless_set_row_state(g, table, row, settings, bytes) &&
-           nodus_headless_cross_cable(g, link_id, table, at, 0, 64) && nodus_headless_cross_cable(g, link_id, table, at + 1, 1, 64) ? 1 : 0;
+           nodus_headless_cross_cable(g, link_id, table, at, 0, 64) && nodus_headless_cross_cable(g, link_id, table, at + 1, 1, 64) &&
+           // A row worker lays kits too, which only its canvas can do: it asks through a hook port (kit_records.h).
+           (std::string(tool) != "nodus.row.worker" || cable_worker_hook(g, link_id, table, row)) ? 1 : 0;
 }
 
 extern "C" int32_t nodus_headless_offer_worker(NodusHeadlessGraph* g, const char* link_id, const uint8_t* settings, size_t bytes) {
@@ -4375,6 +4379,7 @@ struct Joinable {
     }
 };
 
+void see_kits(NodusHeadlessGraph* top, const std::map<NodusHeadlessGraph*, int32_t>& ordinals, nodus::canvas_hook::TimingSnapshot& s);   // nodus_headless_kits.inl
 struct TimingObservation {
     nodus::canvas_hook::TimingSnapshot snapshot;
     Joinable joinable;
@@ -4576,6 +4581,7 @@ void report_graph_checkpoint(NodusHeadlessGraph* g, std::chrono::steady_clock::t
         observed.snapshot.header.monotonic_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
             now.time_since_epoch()).count());
         observed.canvas(g);
+        see_kits(g, observed.ordinals, observed.snapshot);
         observed.wires(g);
         observe_costs(g, observed, began);
         if (!observed.snapshot.canvases.empty())
@@ -5272,6 +5278,10 @@ int32_t row_version(NodusHeadlessGraph* top, const std::string& base, int32_t gu
     return int32_t(rows.size());
 }
 
+} // namespace
+#include "nodus_headless_kits.inl"
+namespace {
+
 int32_t run_hook_request(NodusHeadlessGraph* g, const nodus::canvas_hook::RequestHead& h, const std::string& text,
                          const uint8_t* data) {
     using nodus::canvas_hook::Op;
@@ -5364,6 +5374,10 @@ int32_t run_hook_request(NodusHeadlessGraph* g, const nodus::canvas_hook::Reques
         return -1;   // the tree's own, answered by answer_hook_request
     case Op::PeerGraph:
         return take_peer_graph(g, h, text, data);
+    case Op::LayKit:
+    case Op::LiftKit:
+    case Op::Kit:
+        return -1;   // answered with what there is to say by answer_hook_request
     case Op::MeterEdges:
         return h.data_bytes ? -1 : request_edge_meter(g, h.a, text, h.b);
     }
@@ -5390,6 +5404,7 @@ void answer_hook_request(NodusHeadlessGraph* g, const char* name, const std::vec
                 observed.snapshot.header.monotonic_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now().time_since_epoch()).count());
                 observed.canvas(g);
+                see_kits(g, observed.ordinals, observed.snapshot);
                 observed.wires(g);
                 if (observed.meter) {
                     observe_costs(g, observed, began);
@@ -5433,6 +5448,14 @@ void answer_hook_request(NodusHeadlessGraph* g, const char* name, const std::vec
         } else if (h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::RowVersion)) {
             std::string said;
             result.value = row_version(g, text, std::max(h.a, 0), said);
+            result.status = result.value >= 0 ? 1 : 0;
+            payload.resize(sizeof(result) + said.size());
+            std::memcpy(payload.data(), &result, sizeof(result));
+            if (!said.empty()) std::memcpy(payload.data() + sizeof(result), said.data(), said.size());
+        } else if (h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::LayKit) || h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::LiftKit) ||
+                   h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::Kit)) {
+            std::string said;
+            result.value = run_kit_request(g, name, h, text, data, said);
             result.status = result.value >= 0 ? 1 : 0;
             payload.resize(sizeof(result) + said.size());
             std::memcpy(payload.data(), &result, sizeof(result));
@@ -5503,7 +5526,9 @@ void serve_hook_ports(NodusHeadlessGraph* g) {
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::SetGraphPolicy) &&
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::MeterEdges) &&
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::ReplaceRows) &&
-                h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::RowVersion) && h.module >= 0 &&
+                h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::RowVersion) &&
+                h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::LayKit) && h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::LiftKit) &&
+                h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::Kit) && h.module >= 0 &&
                 h.module < nodus_headless_get_module_count(g) && nodus_headless_get_module_exec_mode(g, h.module, &mode) &&
                 mode == 3) {
                 nodus_headless_set_module_exec_mode(g, h.module, 0);

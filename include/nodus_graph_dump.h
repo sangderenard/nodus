@@ -283,7 +283,18 @@ struct GraphDump {
             std::snprintf(moving, sizeof moving, ",%.3f", g.moving);
             add(groups, "[" + std::to_string(g.canvas) + ",[" + members + "]," + numbers + "," + json_text(g.to) + moving + "]");
         }
-        out = {std::move(list), std::move(wires), looking + std::string(",\"groups\":[") + groups + "],\"joinable\":" +
+        // This instance's kits (kit_records.h), as far as each has really got: the group, then a port each: [its table, out,
+        // root linked, tensors across].
+        std::string kits;
+        for (const auto& k : snapshot.kits) {
+            std::string members, ends;
+            for (const int32_t t : k.tables) add(members, std::to_string(t));
+            for (const auto& e : k.ends) add(ends, "[" + std::to_string(e.table) + "," + std::to_string(e.output) + "," + std::to_string(e.up) + "," + std::to_string(e.moved) + "," + std::to_string(e.root) + "]");
+            add(kits, "{\"canvas\":" + std::to_string(k.canvas) + ",\"tables\":[" + members + "],\"ends\":[" + ends + "],\"stage\":" + std::to_string(k.stage) +
+                          ",\"handed\":" + std::to_string(k.handed) + ",\"lifted\":" + std::to_string(k.lifted) + ",\"name\":" + json_text(k.name) +
+                          ",\"peer\":" + json_text(k.peer) + ",\"said\":" + json_text(k.said) + "}");
+        }
+        out = {std::move(list), std::move(wires), looking + std::string(",\"groups\":[") + groups + "],\"kits\":[" + kits + "],\"joinable\":" +
                std::to_string(std::count_if(snapshot.tables.begin(), snapshot.tables.end(), [](const auto& t) { return (t.head.flags & timing_table_joinable) != 0; }))};
         return true;
     }
@@ -463,6 +474,7 @@ function lookingText(p){ const l=p.looking; if(!l||!p.ticks) return '';
 // began, so each picture is one sample less an earlier one: the last, or the one an average's length ago.
 function between(a,b){ const p=structuredClone(b); deduct(p,a);
   // A linked instance counts from its own beginning; one that began again since is left as it is.
+  (p.kits||[]).forEach(k=>{ const o=(a.kits||[]).find(x=>x.name===k.name); if(o) k.ends.forEach((e,i)=>{ if(o.ends[i]) e[3]=Math.max(0,e[3]-o.ends[i][3]); }); });
   (p.peers||[]).forEach(q=>{ const o=(a.peers||[]).find(x=>x.name===q.name); if(!o||q.run<=o.run||q.ticks<o.ticks||q.canvases.length!==o.canvases.length) return; deduct(q,o); q.link=q.link.map((v,i)=>Math.max(0,v-o.link[i])); }); return p; }
 function deduct(p,a){ const b=p, less=(v,w)=>Math.max(0,v-w);
   p.run=less(b.run,a.run); p.ticks=less(b.ticks,a.ticks); if(p.looking&&a.looking) p.looking.s=less(b.looking.s,a.looking.s);

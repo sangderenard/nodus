@@ -1,0 +1,206 @@
+// kit_test <work dir> <nodus_row_build> [<page>]: a group of tables handed to another instance as a kit (kit_records.h). Two plain
+// Nodus graphs in one process, joined by a hub link; one offers a row worker, the other makes the kit.
+//   1 what cannot be a kit is refused, and a kit is not handed over before it is really there
+//   2 planting changes nothing here: the group runs as before while its source travels and is built and laid there
+//   3 handed over, the group's tables stand still here and the same tensors come back, in order, from the other instance
+//   4 taken back, the group runs here again; lifted, its table there is stopped
+//   5 no tensor is left over
+// With <page> the home graph also writes its graph report there, a reading for each step (laid, handed over, taken back), and each step lasts a few seconds: the kit as a reading gives it, and a page to look at.
+#include "row_program.h"   // first: winsock2.h before windows.h
+#include "nodus_headless_abi.h"
+#include "kit_records.h"
+
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <ctime>
+#include <thread>
+
+namespace fs = std::filesystem;
+static int failures = 0;
+#define CHECK(c) do { if (!(c)) { std::printf("FAIL %d %s\n", __LINE__, #c); ++failures; } } while (0)
+
+int main(int argc, char** argv) {
+    if (argc != 3 && argc != 4) return 2;
+    const std::string repo = NODUS_REPO_ROOT;
+    const fs::path at = fs::absolute(fs::path(argv[1]) / ("kit_test_" + std::to_string(std::time(nullptr))));
+    fs::create_directories(at);
+    NodusHeadlessGraph *home = nodus_headless_create(), *away = nodus_headless_create();
+    if (argc == 4) CHECK(nodus_headless_graph_report_begin(home, argv[3], "kit", "Kit test"));
+    const auto build = [&](const std::string& source) {
+        char id[1024] = {};
+        CHECK(nodus_headless_build_plugin_source(source.c_str(), repo.c_str(), (repo + "/module_library").c_str(), id, sizeof(id)));
+        return std::string(id);
+    };
+    const auto widen = build(repo + "/tests/fixtures/chain_widen.cpp"), narrow = build(repo + "/tests/fixtures/chain_narrow.cpp");
+    const int32_t type = nodus_headless_abstract_tensor_type_id();
+    const auto table = [&](const char* label, const std::string& id) {
+        GP_CanvasModuleDesc d{};
+        d.w = 200; d.h = 100;
+        std::snprintf(d.label, sizeof(d.label), "%s", label);
+        const int32_t m = nodus_headless_add_module(home, &d);
+        const GP_CanvasModuleRowDesc rows[] = {{0, 0, 1, 0, nullptr}, {1, 0, 0, 1, id.c_str()}, {2, 0, 1, 0, nullptr}};
+        CHECK(m >= 0 && nodus_headless_set_module_rows(home, m, rows, 3) && nodus_headless_set_module_stack_contract(home, m, 1) && nodus_headless_set_port_empty(home, m, 0, 5));
+        return m;
+    };
+    const auto lay = [&](int32_t a, int32_t ac, int32_t b, int32_t bc) {
+        const GP_CanvasEdgeDesc e{a, ac, b, bc};
+        const NodusHeadlessFifoConfig fifo{8, 64, 0, type, 2, 0, 0};
+        const int32_t edge = nodus_headless_add_edge(home, &e, 0);
+        CHECK(edge >= 0 && nodus_headless_configure_edge_fifo(home, edge, &fifo));
+    };
+    // given -> widen 0 -> narrow 0 -> [widen 1 -> narrow 1] -> widen 2 -> narrow 2 -> made; each pair adds .075
+    const int32_t in = nodus_headless_declare_canvas_port(home, "given", GP_CANVAS_PORT_IN, 0), out = nodus_headless_declare_canvas_port(home, "made", GP_CANVAS_PORT_OUT, 0);
+    const int32_t root = nodus_headless_canvas_root_module(home);
+    std::vector<int32_t> line;
+    const int pairs = 3;
+    int32_t from = root, contact = in;
+    for (int k = 0; k < pairs; ++k) {
+        const int32_t w = table(("widen " + std::to_string(k)).c_str(), widen), n = table(("narrow " + std::to_string(k)).c_str(), narrow);
+        lay(from, contact, w, 0); lay(w, 1, n, 0);
+        line.push_back(w); line.push_back(n);
+        from = n; contact = 1;
+    }
+    lay(from, contact, root, out);
+    const int32_t group[] = {line[2], line[3]};
+
+    // The hub, and the link to the other side's row worker, offered over it: as a house and its worker are joined.
+    {
+        uint8_t key[32];
+        nodus::link::random_bytes(key, sizeof(key));
+        std::ofstream(at / "link.key", std::ios::binary).write(reinterpret_cast<const char*>(key), sizeof(key));
+    }
+    const std::string key_file = (at / "link.key").string();
+    const int32_t hub = nodus_headless_open_link_host(home, "hub", "hub", 0, 0, key_file.c_str());
+    const int32_t rows = nodus_headless_open_link_host(home, "rows", "rows", 0, 0, key_file.c_str());
+    CHECK(hub > 0 && rows > 0 && nodus_headless_hub_offer(home, "hub", "rows", "ws", "127.0.0.1", uint16_t(rows)));
+    CHECK(nodus_headless_open_link_dial(away, "home", "ws", "127.0.0.1", uint16_t(hub), "hub", key_file.c_str()));
+    CHECK(nodus_headless_hub_cable(away, "home", "rowwork", "rows") && nodus_headless_offer_rows(away, "rowwork", (at / "there").string().c_str(), argv[2], 2));
+
+    CHECK(nodus_headless_share_graph(away, "home") && nodus_headless_view_graph(home, "hub", "Away", 500));
+
+    int sent = 0, came = 0, wrong = 0;
+    const auto give = [&] {
+        std::vector<double> v(16);
+        for (int i = 0; i < 16; ++i) v[size_t(i)] = sent + i * .01;
+        const uint64_t shape[1] = {v.size()};
+        const uint64_t h = nodus_tensor_create(NODUS_DTYPE_F64, 1, shape);
+        nodus_tensor_write(h, 0, v.data(), v.size() * 8);
+        if (nodus_headless_canvas_port_publish(home, "given", &h, sizeof(h))) ++sent; else nodus_tensor_destroy(h);
+    };
+    const auto step = [&] {
+        nodus_headless_step(home, 1. / 60.);
+        nodus_headless_step(away, 1. / 60.);
+        uint64_t h = 0;
+        for (size_t n = 0; nodus_headless_canvas_port_consume(home, "made", &h, sizeof(h), &n) && h; h = 0) {
+            std::vector<double> v(16);
+            const bool read = nodus_tensor_read(h, 0, v.data(), v.size() * 8) == int64_t(v.size() * 8);
+            nodus_tensor_destroy(h);
+            bool good = read;
+            for (int i = 0; good && i < 16; ++i) good = std::abs(v[size_t(i)] - (came + i * .01 + pairs * .075)) < 1e-9;
+            wrong += !good; ++came;
+        }
+    };
+    const auto drain = [&](int most) { int ticks = 0; while (came < sent && ticks < most) { step(); std::this_thread::sleep_for(std::chrono::milliseconds(1)); ++ticks; } return ticks; };
+    const auto tensors = [] { int n = 0; for (uint64_t id = 1; id <= 65536; ++id) { NodusTensorDesc d{}; n += nodus_tensor_describe(id, &d) == NODUS_OK; } return n; };
+    const auto run = [&](int items) { for (int k = 0; k < items; ++k) { give(); step(); } return drain(4000); };
+    const auto paused = [&](int32_t m) { int32_t p = -1; nodus_headless_get_module_paused(home, m, &p); return p; };
+    // A reading of its own for each step, when a page is written.
+    const auto reading = [&](const char* name, double seconds) {
+        if (argc != 4) return;
+        drain(4000);
+        CHECK(nodus_headless_meter_edges(home, 1000000, name) > 0);
+        for (const auto until = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds); std::chrono::steady_clock::now() < until;) { give(); step(); std::this_thread::sleep_for(std::chrono::milliseconds(4)); }
+        drain(4000);
+        CHECK(nodus_headless_meter_edges(home, 1000000, "moving on") > 0);      // what comes next is not this step's reading
+    };
+    run(20);
+    CHECK(came == sent && !wrong);
+    const int before = tensors();
+
+    // 1
+    char why[1024] = {}, source[4096] = {};
+    uint64_t key = 0;
+    CHECK(nodus_headless_fuse_source(home, group, 2, repo.c_str(), source, sizeof(source), why, sizeof(why)));
+    const std::string fused = build(source);
+    CHECK(nodus_headless_plant_kit(home, group, 2, repo.c_str(), fused.c_str(), "hub", &key, why, sizeof(why)) < 0);       // no worker's link
+    CHECK(nodus_headless_plant_kit(home, group, 2, repo.c_str(), fused.c_str(), "nowhere", &key, why, sizeof(why)) < 0);
+    const int32_t planter = nodus_headless_plant_kit(home, group, 2, repo.c_str(), fused.c_str(), "rows", &key, why, sizeof(why));
+    CHECK(planter >= 0 && key);
+    if (planter < 0) std::printf("not planted: %s\n", why);
+    CHECK(nodus_headless_plant_kit(home, group, 2, repo.c_str(), fused.c_str(), "rows", &key, why, sizeof(why)) == planter);   // again: the same one
+    CHECK(nodus_headless_kit_count(home, "rows") == 1);
+    CHECK(!nodus_headless_hand_kit(home, "rows", key, 1, why, sizeof(why)));                                                // not there yet
+    CHECK(!paused(group[0]) && !paused(group[1]));
+    if (argc == 4) CHECK(nodus_headless_meter_edges(home, 1000000, "planted") > 0);
+
+    // 2
+    int32_t state[6] = {};
+    char said[1024] = {};
+    const auto began = std::chrono::steady_clock::now();
+    const auto seconds = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count(); };
+    double built = 0, laid = 0, rooted = 0;
+    while (seconds() < 900) {
+        give(); step();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        uint64_t k = 0;
+        CHECK(nodus_headless_kit_state(home, "rows", 0, &k, state, said, sizeof(said)) && k == key);
+        if (state[0] == nodus::work::kKitRefused) break;
+        if (!built && state[0] >= nodus::work::kKitBuilt) built = seconds();
+        if (!laid && state[0] == nodus::work::kKitLaid) laid = seconds();
+        if (laid && state[1] == state[2]) { rooted = seconds(); break; }
+    }
+    drain(4000);
+    std::printf("the kit: %d roots; built there after %.1f s, laid after %.1f s, every root linked after %.1f s %s\n", state[1], built, laid, rooted, said);
+    CHECK(state[0] == nodus::work::kKitLaid && state[1] == 1 && state[2] == 1 && !state[3] && state[5] == 2);
+    CHECK(came == sent && !wrong && !paused(group[0]));
+    reading("laid there", 5);
+
+    // 3
+    const bool handed = nodus_headless_hand_kit(home, "rows", key, 1, why, sizeof(why)) != 0;
+    CHECK(handed);
+    if (!handed) std::printf("not handed over: %s\n", why);
+    CHECK(paused(group[0]) == 1 && paused(group[1]) == 1);
+    const int was = came;
+    const auto t0 = std::chrono::steady_clock::now();
+    const int ticks = run(60);
+    const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(came == sent && came == was + 60 && !wrong);
+    std::printf("handed over: %d of 60 back through the other instance, %d wrong, %.0f a second (%d ticks to drain)\n", came - was, wrong, 60 / std::max(took, 1e-9), ticks);
+    give(); const int one = drain(4000);
+    std::printf("one tensor in to out through the kit: %d ticks\n", one);
+    reading("handed over", 6);
+
+    // 4
+    CHECK(nodus_headless_hand_kit(home, "rows", key, 0, why, sizeof(why)) && !paused(group[0]) && !paused(group[1]));
+    run(20);
+    CHECK(came == sent && !wrong);
+    reading("taken back", 4);
+    CHECK(nodus_headless_hand_kit(home, "rows", key, 2, why, sizeof(why)));
+    for (int k = 0; k < 4000 && state[0] != nodus::work::kKitLifted; ++k) {
+        step(); std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        nodus_headless_kit_state(home, "rows", 0, nullptr, state, nullptr, 0);
+    }
+    CHECK(state[0] == nodus::work::kKitLifted && state[4] == 1);
+    run(10);
+    CHECK(came == sent && !wrong);
+
+    // 5
+    for (int k = 0; k < 200; ++k) { step(); std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+    if (argc == 4) {
+        CHECK(nodus_headless_meter_edges(home, 0, "") == 0 && nodus_headless_graph_report_finish(home, 1));
+        std::ifstream in(argv[3], std::ios::binary);
+        const std::string page((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        const auto has = [&](const std::string& what) { return page.find(what) != std::string::npos; };
+        CHECK(has("\"kits\":[{\"canvas\":0,\"tables\":[" + std::to_string(group[0]) + "," + std::to_string(group[1]) + "]"));
+        CHECK(has("\"stage\":4,\"handed\":0") && has("\"stage\":4,\"handed\":1") && has("\"name\":\"" + nodus::work::kit_name(key) + "\",\"peer\":\"hub\""));
+        CHECK(has("kit " + nodus::work::kit_name(key)));      // its table, in the other instance's graph
+    }
+    const int after = tensors();
+    CHECK(after <= before + 2);
+    std::printf("tensors before %d, after %d; %d sent, %d came, %d wrong\n", before, after, sent, came, wrong);
+    std::printf("kit_test: %d failures\n", failures);
+    nodus_headless_destroy(away);
+    nodus_headless_destroy(home);
+    return failures ? 1 : 0;
+}

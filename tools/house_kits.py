@@ -1,0 +1,124 @@
+"""Kits made from the graph view: a group of tables compiled as one row for another instance, planted, handed over, taken
+back (include/kit_records.h). The house does each step itself through its hook; this only asks it, and runs the row
+builder in between, outside the house's ticks. From the house's own machine only, like every other change.
+
+    POST /api/graph/kit  {"do": "links"}                                   the links a kit can be planted for
+                         {"do": "make", "canvas": n, "tables": [..], "link": id}
+                         {"do": "hand" | "back" | "lift", "kit": "<16 hex>"[, "link": id]}
+                         {"do": "state"}                                   the build in hand
+"""
+from __future__ import annotations
+
+import json
+import re
+import struct
+import subprocess
+import threading
+
+import house_graph
+import house_rows
+
+KIT = 21                      # canvas_hook.h Op::Kit
+LINK = re.compile(r"[A-Za-z0-9_.\-]{1,64}")
+NAME = re.compile(r"[0-9a-f]{16}")
+Refused = house_rows.Refused
+
+
+class Kits:
+    """One kit is built at a time."""
+    def __init__(self, port=house_graph.PolicyPort, builder=house_rows.BUILDER, repo=house_rows.REPO):
+        self.port, self.builder, self.repo = port, builder, repo
+        self.lock = threading.Lock()
+        self.job = {"state": "none"}
+
+    def ask(self, step, text, data=b"", canvas=0):
+        with self.port() as house:
+            status, value, said = house.ask(KIT, text.encode(), data, a=canvas, b=step)
+        return status, value, said.decode("utf-8", "replace")
+
+    def links(self):
+        status, _, said = self.ask(5, "")
+        if status < 0:
+            raise Refused(502, "The house could not say")
+        return {"links": [dict(zip(("link", "hub"), line.split(" ", 1))) for line in said.splitlines() if line]}
+
+    def make(self, canvas, tables, link):
+        if type(canvas) is not int or canvas < 0 or not isinstance(tables, list) or not 2 <= len(tables) <= 256 or any(type(t) is not int or t < 0 for t in tables):
+            raise Refused(400, "Name a canvas and two or more of its tables")
+        if not isinstance(link, str) or not LINK.fullmatch(link):
+            raise Refused(400, "Name the link to plant it for")
+        with self.lock:
+            if self.job["state"] == "building":
+                raise Refused(409, "Another kit is being built")
+            self.job = job = {"state": "building", "tables": len(tables), "link": link}
+        data = struct.pack(f"<{len(tables)}i", *tables)
+
+        def work():
+            end = {"state": "failed", "why": "The builder stopped"}
+            try:
+                status, _, source = self.ask(0, str(self.repo), data, canvas)
+                if status != 1:
+                    end["why"] = source or "The house would not write these tables as one row"
+                    return
+                done = subprocess.run([str(self.builder), source, "--note=kit for " + link], capture_output=True, text=True, encoding="utf-8",
+                                      errors="replace", cwd=self.repo, timeout=1200, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                said = dict(line.split(" ", 1) for line in done.stdout.splitlines() if " " in line and line.split(" ", 1)[0] in ("row", "library", "version"))
+                if done.returncode or not said.get("library"):
+                    lines = (done.stdout + "\n" + done.stderr).splitlines()
+                    errors = list(dict.fromkeys(line.strip() for line in lines if re.search(r"\berror\b", line, re.I)))
+                    end["why"] = "\n".join((errors or lines[-20:])[:40])[:8000] or "The build gave no reason"
+                    return
+                status, _, name = self.ask(1, "\n".join((str(self.repo), said["library"], link)), data, canvas)
+                end = {"state": "planted", "kit": name, "link": link} if status >= 0 and NAME.fullmatch(name) else {"state": "failed", "why": name or "The house would not plant it"}
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                end["why"] = str(error)
+            finally:
+                self.job = end
+        threading.Thread(target=work, daemon=True).start()
+        return job
+
+    def hand(self, what, link, kit):
+        if not isinstance(kit, str) or not NAME.fullmatch(kit) or (link and (not isinstance(link, str) or not LINK.fullmatch(link))):
+            raise Refused(400, "Name the kit")
+        # A kit's key is its own; without the link it was planted for, each link that could hold it is asked.
+        said = "No link holds that kit"
+        for each in [link] if link else [found["link"] for found in self.links()["links"]]:
+            status, _, said = self.ask({"hand": 2, "back": 3, "lift": 4}[what], each, struct.pack("<Q", int(kit, 16)))
+            if status == 1:
+                return {"done": what, "kit": kit, "link": each}
+            if said != "no such kit":
+                break
+        raise Refused(409, said or "The house refused")
+
+    def do(self, body):
+        what = body.get("do")
+        if what == "links":
+            return self.links()
+        if what == "make":
+            return self.make(body.get("canvas"), body.get("tables"), body.get("link"))
+        if what in ("hand", "back", "lift"):
+            return self.hand(what, body.get("link"), body.get("kit"))
+        if what == "state":
+            return {"job": self.job}
+        raise Refused(400, "Ask for links, to make, hand, back, lift, or for the state")
+
+
+KITS = Kits()
+
+
+def change(handler, inspector, kits=None):
+    kits = kits or KITS
+    if not house_graph.may_edit(handler, inspector):
+        return handler.json(403, {"error": "Kits are made from the house's own machine"})
+    if (handler.headers.get("Content-Type") or "").split(";")[0] != "application/json":
+        return handler.json(415, {"error": "Use application/json"})
+    try:
+        size = int(handler.headers.get("Content-Length", ""))
+        if not 0 < size <= 65536:
+            raise ValueError
+        body = json.loads(handler.rfile.read(size))
+        if not isinstance(body, dict):
+            raise ValueError
+    except ValueError:
+        return handler.json(400, {"error": "Use a JSON object"})
+    return house_rows.answer(handler, lambda: kits.do(body))

@@ -29,6 +29,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import house_graph
+import house_kits
 import house_rows
 import house_live_socket
 from portal_catalog import load_portal_catalog
@@ -932,6 +933,8 @@ def handler_for(transport, recordings, public_game=False, inspector=None):
                 return
             if self.path=="/api/graph/row":
                 return house_rows.change(self, inspector) if inspector else self.json(404, {"error": "No graph report here"})
+            if self.path=="/api/graph/kit":
+                return house_kits.change(self, inspector) if inspector else self.json(404, {"error": "No graph report here"})
             if self.path=="/api/graph/contract":
                 return house_graph.change(self, inspector) if inspector else self.json(404, {"error": "No graph report here"})
             if self.path=="/api/live/join":

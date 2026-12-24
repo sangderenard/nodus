@@ -43,7 +43,7 @@ struct Path {
     bool link{};
 };
 // A linked instance (graph_peer.h): its tables count over its own seconds and ticks.
-struct Instance { std::string name; double run{}, ticks{}; int canvas{}; };
+struct Instance { std::string name; double run{}, ticks{}; int canvas{}; std::string link; };   // `link`: the link it is seen over, as this instance names it
 // The counts so far, or, after `between`, of one interval.
 struct Reading {
     std::string label;
@@ -68,10 +68,22 @@ struct Reading {
         }
     };
     std::vector<Unit> groups;
+    // A kit this instance has planted for another (kit_records.h), as far as it has really got; its tables, and each
+    // port's table, as this reading numbers them.
+    struct Kit {
+        struct End { int table{}; bool out{}, up{}; double moved{}; int root{}; };   // a root: one link, an input, an output or both
+        std::vector<int> tables;
+        std::vector<End> ends;
+        int stage{}, inst{};
+        bool handed{}, lifted{};
+        std::string name, peer, said;
+    };
+    std::vector<Kit> kits;
     // The tables a unit stands for, and the unit: what gold bands mark.
     std::vector<char> gold() const {
         std::vector<char> on(tables.size(), 0);
         for (const auto& g : groups) if (g.unit >= 0) { on[std::size_t(g.unit)] = 1; for (int t : g.tables) on[std::size_t(t)] = 1; }
+        for (const auto& k : kits) if (k.handed) for (int t : k.tables) on[std::size_t(t)] = 1;   // another instance runs them
         return on;
     }
     double run_of(int inst) const { return inst ? joined[std::size_t(inst - 1)].run : run; }
@@ -153,6 +165,13 @@ inline Reading read(const nodus::canvas_hook::TimingSnapshot& s) {
         u.inside = f.inside; u.across = f.across; u.moving = f.moving; u.cables = f.cables; u.unit = f.unit >= 0 ? at(f.canvas, f.unit) : -1; u.to = f.to;
         out.groups.push_back(std::move(u));
     }
+    for (const auto& k : s.kits) {
+        Reading::Kit kit;
+        for (const std::int32_t m : k.tables) kit.tables.push_back(at(k.canvas, m));
+        for (const auto& e : k.ends) kit.ends.push_back({at(k.canvas, e.table), e.output != 0, e.up != 0, double(e.moved), int(e.root)});
+        kit.stage = int(k.stage); kit.handed = k.handed != 0; kit.lifted = k.lifted != 0; kit.name = k.name; kit.peer = k.peer; kit.said = k.said;
+        out.kits.push_back(std::move(kit));
+    }
     double all = double(s.wires_meter_ns) + (s.canvas_meter_ns.empty() ? 0. : double(s.canvas_meter_ns[0]));
     for (std::size_t t = 0; t < s.tables.size() && s.tables[t].head.canvas == 0; ++t) {
         all += measuring[t] + double(s.tables[t].head.runs) * s.clock_ns;
@@ -183,6 +202,12 @@ inline void join(Reading& to, const nodus::graph_peer::Peer& peer) {
         u.inst = inst;
         to.groups.push_back(std::move(u));
     }
+    for (auto& k : from.kits) {
+        for (int& t : k.tables) t += tables;
+        for (auto& e : k.ends) e.table += tables;
+        k.inst = inst;
+        to.kits.push_back(std::move(k));
+    }
     // The link's two ends, by the rows of the table that sends on it on either side.
     const auto ends = [&](int first, int last, int sender, const char* kind) -> std::pair<int, int> {
         const auto rows = [&](int t) { std::vector<std::string> of; const auto& all = to.tables[std::size_t(t)].rows; for (std::size_t at = 0; at <= all.size();) { const auto end = std::min(all.find(" | ", at), all.size()); of.push_back(all.substr(at, end - at)); at = end + 3; } return of; };
@@ -193,6 +218,11 @@ inline void join(Reading& to, const nodus::graph_peer::Peer& peer) {
         return {-1, 0};
     };
     const int own = to.canvases.size() > 1 && canvases > 1 ? to.canvases[1] : tables;
+    // The link it is seen over, as this instance names it: what a kit planted for it says.
+    if (peer.link.here >= 0 && peer.link.here < own) {
+        const auto& all = to.tables[std::size_t(peer.link.here)].rows;
+        if (const auto end = all.find(".bulk.send"); end != std::string::npos) { const auto from_at = all.rfind(" | ", end); to.joined.back().link = all.substr(from_at == std::string::npos ? 0 : from_at + 3, end - (from_at == std::string::npos ? 0 : from_at + 3)); }
+    }
     const int theirs = from.canvases.size() > 1 ? from.canvases[1] + tables : int(to.tables.size());
     const auto& n = peer.link.counts;
     const auto lay = [&](bool out, const char* kind, std::uint64_t packets, std::uint64_t bytes, std::uint64_t refused, std::uint64_t dropped) {

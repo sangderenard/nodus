@@ -78,6 +78,22 @@ enum class Op : uint32_t {
     // a = -2 reads back peer `row` as the report holds it (graph_peer::encode_peer), value = how many there are.
     // It changes nothing in either graph. value = its tables.
     PeerGraph = 18,
+    // Kits (kit_records.h). LayKit and LiftKit are a row worker's, asked on its own hook port "<link>.kits":
+    // LayKit: text = the kit's row as built here (a library file); data = its KitPlan. A table "kit <key>" of that one row,
+    //   with a cable of its own, over the worker's hub, for each port. Asking again is harmless. value = the table.
+    // LiftKit: text = the kit's name. Its table is stopped. value = the table.
+    // After either result, UTF-8 text: why it was refused.
+    LayKit = 19,
+    LiftKit = 20,
+    // Root hook: this instance's own kits. a = the group's canvas (its place in a TimingSnapshot), data = its tables (i32
+    // each) for b = 0 and 1; text is lines.
+    //   b = 0  text: the repo. Writes the group's one source (nodus_headless_fuse_source); after the result, its file.
+    //   b = 1  text: the repo, the library built from that source, the link to a row worker. Plants the kit
+    //          (nodus_headless_plant_kit); after the result, the kit's name. value = the planter's table.
+    //   b = 2, 3, 4  text: the link; data = the kit's key (u64). Hands it over, takes it back, takes it back and has its
+    //          table stopped there (nodus_headless_hand_kit).
+    // After a refusal, UTF-8 text: why.
+    Kit = 21,
 };
 // In table requests, module -1 is the table whose edge carried the request to the hook port: a row asks about its own
 // table without knowing its index. A TimingSnapshot request is independent of this field.
