@@ -400,7 +400,15 @@ int32_t lay_planter(NodusHeadlessGraph* top, const std::string& link, bool local
 bool open_roots(NodusHeadlessGraph* g, NodusHeadlessGraph* top, uint64_t key, size_t count, const KitLink& how, std::string& why) {
     for (size_t i = 0; i < count; ++i) {
         const std::string root = root_link(key, i);
-        if (std::find(g->registered_links.begin(), g->registered_links.end(), root) != g->registered_links.end()) continue;
+        if (std::find(g->registered_links.begin(), g->registered_links.end(), root) != g->registered_links.end()) {
+            // Open already. Its offer may still be missing (a save that lost it): offered again, as it was opened.
+            const auto offered = [&](const auto& list) { return std::any_of(list.begin(), list.end(), [&](const auto& o) { return o.id == root; }); };
+            if (offered(top->link_offers) || offered(top->link_offers_waiting)) continue;
+            uint16_t port = how.dial ? how.offer->port : 0;
+            for (const auto& r : g->link_hosts) if (r.id == root) port = r.port;
+            if (!port || !nodus_headless_hub_offer(top, how.offer->hub.c_str(), root.c_str(), how.dial ? "udp" : how.offer->transport.c_str(), how.offer->host.c_str(), port)) { why = "root " + root + " is open but could not be offered"; return false; }
+            continue;
+        }
         if (how.dial) {
             const std::string name = how.dial->name + "." + root;
             if (!link_name_ok(name, 60) || !nodus_headless_open_link_dial(g, root.c_str(), "udp-host", how.dial->host.c_str(), how.dial->port, name.c_str(), how.dial->key_file.c_str()) ||
@@ -725,7 +733,9 @@ int64_t kit_waiting(NodusHeadlessGraph* top, const PolicyTopology& topology, Nod
 
 // The change of hands itself, with the canvas held and the cables that move empty (`how` as hand_kit's `hand`): the cables
 // are plugged into the roots, or back, the group's tables stopped, or started, and the planter told.
-bool change_hands(NodusHeadlessGraph* top, NodusHeadlessGraph* canvas, nodus::work::KitPlantSettings& s, const KitAt& at, int32_t how, std::string& why) {
+// `loaded`: taken back straight after a load, where it was saved handed over. Its cables were saved on the roots and are
+// moved back; its wires were laid again by the load at their own ends, so there is nothing of theirs to give back.
+bool change_hands(NodusHeadlessGraph* top, NodusHeadlessGraph* canvas, nodus::work::KitPlantSettings& s, const KitAt& at, int32_t how, std::string& why, bool loaded = false) {
     auto& k = s.kits[at.index];
     const bool hand = how == 1, lift = how == 2;
     // A kit of this instance: its table is in the group's canvas, and its ports take the cables the roots would.
@@ -743,6 +753,7 @@ bool change_hands(NodusHeadlessGraph* top, NodusHeadlessGraph* canvas, nodus::wo
             const int32_t root = module_by_label(canvas, "link " + k.plan.ports[p].link + (e.output ? " bulk receive" : " bulk send"));
             if (root < 0) { why = "root " + k.plan.ports[p].link + " is not in the group's canvas"; return false; }
             if (!e.inner.empty()) {      // a wire: its own FIFO is the root's, and neither table at its ends is touched
+                if (loaded) continue;
                 const auto& port = k.plan.ports[p];
                 const int32_t bytes_at = port.bytes ? module_by_label(canvas, "link " + port.link + (e.output ? " bytes receive" : " bytes send")) : root;
                 if (bytes_at < 0) { why = "root " + port.link + " has no table for its bytes"; return false; }
@@ -794,12 +805,13 @@ void bring_lost_kits_home(NodusHeadlessGraph* top) {
         }
     }
     std::vector<std::pair<NodusHeadlessGraph::KitAway, std::string>> lost;
+    const bool loaded = !top->kits_away_seen;      // until the first look is done: any kit away now was saved so
     for (const auto& a : top->kits_away) {
-        if (a.stays) continue;
+        if (a.stays && !loaded) continue;      // even one handed over to stay comes home after a load: no link is up
         const auto gone = std::find_if(a.roots.begin(), a.roots.end(), [](const std::string& r) { return !linked(r); });
         if (gone != a.roots.end()) lost.emplace_back(a, *gone);
     }
-    if (lost.empty()) return;
+    if (lost.empty()) { top->kits_away_seen = true; return; }
     PolicySuspension held;
     const PolicyTopology topology(top, held);
     if (!held.ok) return;      // tried again at the next boundary
@@ -817,13 +829,15 @@ void bring_lost_kits_home(NodusHeadlessGraph* top) {
             for (const auto& w : top->kit_waits)      // a change it waited for is withdrawn, and its supply let through
                 if (same(w) && w.state == "waiting") { pinch_supply(top, topology, kit_cables(canvas, k, w.hand == 1).fed, false); wires_waiting(top, k, true, false); }
             std::erase_if(top->kit_waits, same);
-            change_hands(top, canvas, s, at, 0, why);
+            change_hands(top, canvas, s, at, 0, why, loaded);
         }
         std::erase_if(top->kits_away, [&](const auto& x) { return x.key == a.key; });      // home, or not to be tried every boundary
-        top->kit_notes[a.key] = why.empty() ? "came home by itself at tick " + std::to_string(top->tick_id) + ": root " + root + " lost its link; what was on its way there or back is lost"
-                                            : "root " + root + " lost its link and the kit could not come home: " + why;
+        top->kit_notes[a.key] = !why.empty() ? "root " + root + " lost its link and the kit could not come home: " + why
+                              : loaded ? "came home by itself when its canvas was loaded: it was saved while handed over"
+                              : "came home by itself at tick " + std::to_string(top->tick_id) + ": root " + root + " lost its link; what was on its way there or back is lost";
         std::fprintf(stderr, "[kit] %s %s\n", nodus::work::kit_name(a.key).c_str(), top->kit_notes[a.key].c_str());
     }
+    top->kits_away_seen = true;
 }
 
 void serve_kits(NodusHeadlessGraph* top) {
@@ -915,6 +929,9 @@ extern "C" int32_t nodus_headless_hand_kit(NodusHeadlessGraph* g, const char* li
             return fail("it was lifted: its roots are opened again and it is being laid there again; ask again when it is");
         }
         if (over && !k.local) {
+            KitLink how;
+            std::string why;
+            if (!kit_link(top, link_id, how, why) || !open_roots(canvas, top, k.key, root_count(k), how, why)) return fail(why);
             if (k.stage != nodus::work::kKitLaid) return fail("its table is not laid there yet");
             for (const auto& p : k.plan.ports) if (!linked(p.link)) return fail("root " + p.link + " is not linked yet");
         }

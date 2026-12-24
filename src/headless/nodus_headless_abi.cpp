@@ -129,6 +129,9 @@ struct NodusHeadlessGraph {
     struct LinkOfferRecord { std::string hub, id, transport, host; uint16_t port = 0; };
     std::vector<LinkCableRecord> link_cables;
     std::vector<LinkOfferRecord> link_offers;
+    // Offers a load could not make yet: the link is one of a canvas inside (a kit's root), which is not there until its
+    // holder's row has taken its canvas. Tried again at each boundary (serve_link_offers), and saved with the others.
+    std::vector<LinkOfferRecord> link_offers_waiting;
 
     // The graph's own clock (nodus_headless_clock_start): a runtime thread ticking the top canvas in real time.
     std::thread clock;
@@ -220,7 +223,7 @@ struct NodusHeadlessGraph {
     // until it is handed over again. Held under kit_mu.
     struct KitAway { std::string link; uint64_t key = 0; std::vector<std::string> roots; bool stays = false; };
     std::vector<KitAway> kits_away;
-    bool kits_away_known = false;
+    bool kits_away_known = false, kits_away_seen = false;
     std::map<uint64_t, std::string> kit_notes;
     // The copies of this whole instance that are being made or run (nodus_headless_copy.inl); while one's canvas is
     // written, what is this process's own (links, hub offers, contract ports) is left out of the save.
@@ -948,6 +951,7 @@ extern "C" int32_t nodus_headless_close_link(NodusHeadlessGraph* g, const char* 
         std::erase_if(at->link_dials, [&](const auto& r) { return r.id == id; });
         std::erase_if(at->link_cables, [&](const auto& r) { return r.id == id; });
         std::erase_if(at->link_offers, [&](const auto& r) { return r.id == id; });
+        std::erase_if(at->link_offers_waiting, [&](const auto& r) { return r.id == id; });
     }
     std::fprintf(stderr, "[link] %s closed; its tables are stopped\n", id.c_str());
     return 1;
@@ -1874,7 +1878,8 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
     for (auto& r : trailer_cables) g->link_cables.push_back(std::move(r));
     for (auto& r : trailer_offers) {
         if (!offer_recorded_link(r)) {
-            std::fprintf(stderr, "nodus_headless_load_file: cannot offer %s on hub %s\n", r.id.c_str(), r.hub.c_str());
+            std::fprintf(stderr, "nodus_headless_load_file: %s is not there to offer on hub %s yet; offered when it is\n", r.id.c_str(), r.hub.c_str());
+            g->link_offers_waiting.push_back(std::move(r));
             continue;
         }
         std::erase_if(g->link_offers, [&](const auto& o) { return o.id == r.id; });
@@ -2497,6 +2502,8 @@ extern "C" int32_t nodus_headless_save_file(NodusHeadlessGraph* g, const char* p
             trailer << "LINK_DIAL " << r.id << " " << r.transport << " " << r.host << " " << r.port << " " << r.name << " " << r.key_file << "\n";
         for (const auto& r : g->link_cables) trailer << "LINK_CABLE " << r.hub << " " << r.id << " " << r.offered << "\n";
         for (const auto& r : g->link_offers)
+            trailer << "LINK_OFFER " << r.hub << " " << r.id << " " << r.transport << " " << r.host << " " << r.port << "\n";
+        for (const auto& r : g->link_offers_waiting)
             trailer << "LINK_OFFER " << r.hub << " " << r.id << " " << r.transport << " " << r.host << " " << r.port << "\n";
         const auto options = [&](const std::string& id) {        // only what is not as built
             nodus::link::LinkOptions o;
@@ -5756,6 +5763,14 @@ void serve_hook_ports(NodusHeadlessGraph* g) {
     serve_edge_meter(g);
     serve_guards(g);
     serve_replacement(g);
+    if (!g->link_offers_waiting.empty())      // offers a load left for when their link is there
+        std::erase_if(g->link_offers_waiting, [&](const auto& r) {
+            if (!offer_recorded_link(r)) return false;
+            std::erase_if(g->link_offers, [&](const auto& o) { return o.id == r.id; });
+            g->link_offers.push_back(r);
+            std::fprintf(stderr, "[link] %s offered on hub %s\n", r.id.c_str(), r.hub.c_str());
+            return true;
+        });
     serve_kits(g);
     serve_copies(g);
     // The requests parked for tables that were Free: those tables ran this tick Sequential, so they are quiescent now.
