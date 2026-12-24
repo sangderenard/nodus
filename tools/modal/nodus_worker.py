@@ -2,7 +2,8 @@
 
 The image is a Linux Nodus host made the way every other one is: tools/build_service/provision_linux.sh (packages, vcpkg,
 the triplet), then the source built as a worker host builds it (vcpkg toolchain, the machine's triplet, no Torch). The
-source is this checkout's HEAD as git stores it (git archive), never the working files: what runs there is a commit.
+source is this checkout's HEAD as git stores it, never the working files: what runs there is a commit, cloned from a Git
+copy that holds that one commit and no history (a row build records each row's version in the checkout's Git).
 
 Nothing is deployed. `modal run` builds the image when it is new, runs one function and stops the app and its container:
 
@@ -47,9 +48,9 @@ BUILD_CPUS = 8
 GPU = "T4"
 
 
-def _git(repo: pathlib.Path, *args: str) -> bytes:
+def _git(repo: pathlib.Path, *args: str, at: pathlib.Path | None = None) -> bytes:
     # A checkout another account made is refused by git unless it is named safe; this names it for this one call.
-    return subprocess.check_output(["git", "-c", f"safe.directory={repo.as_posix()}", "-C", str(repo), *args])
+    return subprocess.check_output(["git", "-c", f"safe.directory={repo.as_posix()}", "-C", str(at or repo), *args])
 
 
 def _build() -> None:
@@ -78,11 +79,26 @@ def _image() -> modal.Image:
             out.write_bytes(data)
         return str(out)
 
-    source = held / f"nodus-{commit}.tar"
+    source = held / f"nodus-{commit}.git.tar"
     if not source.exists():
+        import shutil
+        import stat
+        import tarfile
+        one = held / f"nodus-{commit}.{os.getpid()}.git"
+        subprocess.check_call(["git", "init", "-q", "--bare", str(one)])
+        _git(repo, "fetch", "-q", "--depth", "1", repo.as_uri(), "HEAD", at=one)
+        if _git(repo, "rev-parse", "FETCH_HEAD", at=one).decode().strip() != commit:
+            raise SystemExit("the checkout's HEAD moved while it was read")
+        _git(repo, "update-ref", "--no-deref", "HEAD", commit, at=one)
         partial = source.with_suffix(f".{os.getpid()}.partial")
-        _git(repo, "archive", "--format=tar", "-o", str(partial), commit)
+        with tarfile.open(partial, "w") as tar:
+            tar.add(one, arcname="nodus.git")
         os.replace(partial, source)
+
+        def writable(remove, path, _):   # git's object files are read-only, which Windows will not delete
+            os.chmod(path, stat.S_IWRITE)
+            remove(path)
+        shutil.rmtree(one, onerror=writable)
     # Each step is a layer Modal keeps: a new commit repeats only the last two, and finds the vcpkg packages (SDL3,
     # FreeType, HarfBuzz, libpng) already built in the binary cache the third one filled.
     return (
@@ -93,8 +109,9 @@ def _image() -> modal.Image:
         .run_commands(f"/opt/vcpkg/vcpkg install --x-manifest-root={SETUP}/manifest --x-install-root=/tmp/nodus-vcpkg-warm"
                       f" --triplet \"$(cat /etc/nodus/triplet)\" && rm -rf /tmp/nodus-vcpkg-warm /opt/vcpkg/buildtrees")
         .apt_install("vulkan-tools", "mesa-utils")        # vulkaninfo and eglinfo, for the gpu report only
-        .add_local_file(str(source), f"{SETUP}/nodus-source.tar", copy=True)
-        .run_commands(f"mkdir -p {SOURCE} && tar -xf {SETUP}/nodus-source.tar -C {SOURCE} && echo {commit} > {ROOT}/COMMIT")
+        .add_local_file(str(source), f"{SETUP}/nodus.git.tar", copy=True)
+        .run_commands(f"tar -xf {SETUP}/nodus.git.tar -C {SETUP} && mkdir -p {ROOT}"
+                      f" && git clone -q file://{SETUP}/nodus.git {SOURCE} && echo {commit} > {ROOT}/COMMIT")
         .run_function(_build, cpu=BUILD_CPUS, memory=16384, timeout=3600)
     )
 
@@ -104,15 +121,24 @@ app = modal.App("nodus-worker", image=_image())
 
 def _said(command: list[str], seconds: int, cwd: str | None = None) -> dict:
     """One program run to its end: its exit code, how long it took and the end of what it wrote."""
+    import collections
+    import threading
     began = time.monotonic()
+    kept: collections.deque = collections.deque(maxlen=200)
     try:
-        done = subprocess.run(command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=seconds)
-        code, text = done.returncode, done.stdout
+        run = subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     except FileNotFoundError:
-        code, text = None, "not installed"
-    except subprocess.TimeoutExpired as late:
-        code, text = None, (late.stdout or "") + f"\n(stopped after {seconds} s)"
-    return {"command": " ".join(command), "exit": code, "seconds": round(time.monotonic() - began, 1), "output": text[-6000:]}
+        return {"command": " ".join(command), "exit": None, "seconds": 0.0, "output": "not installed"}
+    late = threading.Timer(seconds, run.kill)
+    late.start()
+    for line in run.stdout:              # shown as it comes (modal run prints it), and its end is kept for the result
+        kept.append(line)
+        print(line, end="", flush=True)
+    code = run.wait()
+    late.cancel()
+    took = time.monotonic() - began
+    text = "".join(kept) + (f"\n(stopped after {seconds} s)" if took >= seconds else "")
+    return {"command": " ".join(command), "exit": code, "seconds": round(took, 1), "output": text[-6000:]}
 
 
 def _machine() -> dict:
@@ -123,12 +149,12 @@ def _machine() -> dict:
 
 
 @app.function(cpu=4, memory=8192, timeout=1800)
-def run_tests() -> dict:
+def run_tests(kit_seconds: int) -> dict:
     work = pathlib.Path(ROOT, "test")
     work.mkdir(parents=True, exist_ok=True)
     return {**_machine(),
             "link_udp_test": _said([f"{BUILD}/link_udp_test"], 600),
-            "kit_test": _said([f"{BUILD}/kit_test", str(work), f"{BUILD}/nodus_row_build"], 1200)}
+            "kit_test": _said([f"{BUILD}/kit_test", str(work), f"{BUILD}/nodus_row_build"], min(kit_seconds, 1100))}
 
 
 def _gpu_report() -> dict:
@@ -262,8 +288,8 @@ def _show(result: dict) -> None:
 
 
 @app.local_entrypoint()
-def tests() -> None:
-    result = run_tests.remote()
+def tests(kit_seconds: int = 1100) -> None:
+    result = run_tests.remote(kit_seconds)
     _show(result)
     if result["link_udp_test"]["exit"] != 0 or result["kit_test"]["exit"] != 0:
         raise SystemExit(1)
