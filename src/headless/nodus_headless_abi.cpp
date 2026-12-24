@@ -3149,8 +3149,24 @@ extern "C" int32_t nodus_headless_get_module_exec_skip_count(NodusHeadlessGraph*
     *out_count = count;
     return 1;
 }
+static void canvases_of(NodusHeadlessGraph* g, std::vector<NodusHeadlessGraph*>& out);
+// A paused table runs none of its rows, so a canvas one of them holds gets no tick, and neither does anything under
+// that canvas. Free tables run between their canvas's ticks and would go on alone: on a pause their workers are stopped
+// in every canvas under the table. Nothing remembers that: a canvas starts the Free tables it finds not running on
+// its next tick (thread_manager.cpp), and that tick comes when the table runs again. From a thread that runs tables
+// the workers cannot be stopped (gp_canvas_suspend_workers), and the pause alone is set.
 extern "C" int32_t nodus_headless_set_module_paused(NodusHeadlessGraph* g, int32_t module_idx, int32_t paused) {
-    return g && g->ctx ? gp_canvas_set_module_paused(g->ctx, module_idx, paused) : 0;
+    if (!g || !g->ctx || !gp_canvas_set_module_paused(g->ctx, module_idx, paused)) return 0;
+    if (!paused) return 1;
+    std::vector<NodusHeadlessGraph*> below;
+    for (int32_t r = 0, rows = nodus_headless_get_module_row_count(g, module_idx); r < rows; ++r)
+        if (auto* held = nodus_headless_row_canvas(g, module_idx, r); held && held != g) canvases_of(held, below);
+    for (auto* c : below)
+        if (c->ctx && gp_canvas_free_workers_running(c->ctx) && gp_canvas_suspend_workers(c->ctx)) gp_canvas_resume_workers(c->ctx);
+    return 1;
+}
+extern "C" int32_t nodus_headless_free_workers_running(NodusHeadlessGraph* g) {
+    return g && g->ctx && gp_canvas_free_workers_running(g->ctx) ? 1 : 0;
 }
 extern "C" int32_t nodus_headless_get_module_paused(NodusHeadlessGraph* g, int32_t module_idx, int32_t* out_paused) {
     int paused = 0;
@@ -6433,6 +6449,18 @@ static int32_t module_labelled(NodusHeadlessGraph* g, const std::string& label) 
     return found;
 }
 
+// One segment of a place below its first: "@<identity>" is the table of this canvas with that identity, anything else
+// a label. A label is held in 63 characters (GP_CanvasModuleDesc), and two tables of one canvas can share those; an
+// identity is whole, and one canvas holds it once. -1 none, -2 two tables of that label.
+static int32_t module_named(NodusHeadlessGraph* g, const std::string& segment) {
+    if (segment.size() < 2 || segment[0] != '@') return module_labelled(g, segment);
+    const std::string id = segment.substr(1);
+    const auto found = g->identity_module.find(nodus::name_hash(id));
+    if (found == g->identity_module.end()) return -1;
+    const auto name = g->module_identity.find(found->second);
+    return name != g->module_identity.end() && name->second == id ? found->second : -1;
+}
+
 static NodusHeadlessGraph* held_canvas(NodusHeadlessGraph* g, int32_t module) {
     const int32_t rows = nodus_headless_get_module_row_count(g, module);
     for (int32_t r = 0; r < rows; ++r)
@@ -6568,12 +6596,16 @@ static int32_t identified(NodusHeadlessGraph* tree, const std::string& id, Nodus
 extern "C" int32_t nodus_headless_find_place(NodusHeadlessGraph* tree, const char* place, NodusHeadlessGraph** out_canvas) {
     if (out_canvas) *out_canvas = nullptr;
     if (!tree || !tree->ctx || !place || !*place) return -1;
-    if (place[0] == '@') return identified(tree, place + 1, out_canvas);
     std::string path = place;
     auto bar = path.find('|');
+    if (place[0] == '@') {   // the one table of the tree with that identity; with bars after it, the path goes on below
+        const int32_t whole = identified(tree, place + 1, out_canvas);
+        if (whole >= 0 || bar == std::string::npos) return whole;
+    }
     std::string segment = path.substr(0, bar);
     NodusHeadlessGraph* g = tree;
-    int32_t module = module_labelled(g, segment);
+    int32_t module = segment[0] == '@' ? identified(tree, segment.substr(1), &g) : module_labelled(g, segment);
+    if (segment[0] == '@' && module < 0) return -1;
     if (module == -1) {   // not on the tree's own canvas: the one table of that name anywhere below
         std::vector<NodusHeadlessGraph*> all;
         canvases_of(tree, all);
@@ -6591,7 +6623,7 @@ extern "C" int32_t nodus_headless_find_place(NodusHeadlessGraph* tree, const cha
         if (!g) return -1;
         path = path.substr(bar + 1);
         bar = path.find('|');
-        module = module_labelled(g, path.substr(0, bar));
+        module = module_named(g, path.substr(0, bar));
         if (module < 0) return -1;
     }
     if (out_canvas) *out_canvas = g;

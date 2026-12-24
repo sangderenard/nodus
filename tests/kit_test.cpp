@@ -600,6 +600,13 @@ int main(int argc, char** argv) {
                 NodusHeadlessGraph* lacking = nodus_headless_row_canvas(home, lacker, 0);
                 CHECK(lacking && lacking != bytes_in);
                 CHECK(put_table(lacking, "narrow kept", narrow) >= 0 && put_table(lacking, "local only", local) >= 0);
+                // Two tables whose names run past the 63 characters a label holds and share those: by label neither has a
+                // place; by identity ("@<identity>" as a place's segment) each has its own, there as here.
+                const std::string long_name = "a table of this canvas whose name is longer than a label holds, the ";
+                const std::string first_name = long_name + "first", second_name = long_name + "second";
+                const int32_t long_a = put_table(lacking, first_name.c_str(), narrow), long_b = put_table(lacking, second_name.c_str(), narrow);
+                CHECK(long_a >= 0 && long_b >= 0 && long_name.size() > 63);
+                CHECK(nodus_headless_set_module_identity(lacking, long_a, first_name.c_str()) && nodus_headless_set_module_identity(lacking, long_b, second_name.c_str()));
                 CHECK(nodus_headless_row_canvas(home, lacker, 0) == lacking);
                 uint64_t lack_key = 0;
                 const int32_t lack_at = nodus_headless_kit_count(home, "rows");
@@ -618,6 +625,12 @@ int main(int argc, char** argv) {
                 const int32_t kept = nodus_headless_find_place(away, (under + "narrow kept").c_str(), &there_a), dead = nodus_headless_find_place(away, (under + "local only").c_str(), &there_b);
                 CHECK(kept >= 0 && dead >= 0 && there_a && there_b && paused_in(there_a, kept) == 0 && paused_in(there_b, dead) == 1);
                 std::printf("capacity: stage %d; there, \"narrow kept\" paused %d and \"local only\" paused %d; %s\n", ws[0], kept >= 0 ? paused_in(there_a, kept) : -1, dead >= 0 ? paused_in(there_b, dead) : -1, said);
+                NodusHeadlessGraph *long_at = nullptr, *long_at_b = nullptr;
+                const int32_t by_label = nodus_headless_find_place(away, (under + first_name.substr(0, 63)).c_str(), &long_at);
+                const int32_t by_first = nodus_headless_find_place(away, (under + "@" + first_name).c_str(), &long_at);
+                const int32_t by_second = nodus_headless_find_place(away, (under + "@" + second_name).c_str(), &long_at_b);
+                CHECK(by_label < 0 && by_first >= 0 && by_second >= 0 && by_first != by_second && long_at == long_at_b && long_at == there_a);
+                std::printf("long names: by the 63 characters they share %d; by identity tables %d and %d of one canvas there\n", by_label, by_first, by_second);
 
                 // 8c: cleared. This instance has the other one take the kit out of its canvas: the table and the canvas
                 // under it are gone there, what stood before it still stands, and handed over again it is laid from nothing.

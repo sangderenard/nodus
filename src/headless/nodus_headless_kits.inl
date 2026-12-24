@@ -139,15 +139,21 @@ bool held_under(NodusHeadlessGraph* c, NodusHeadlessGraph* g, int32_t holder) {
     }
     return false;
 }
-// A table's place under the kit's table: the labels of the tables holding each canvas down to it, then its own.
+// A table's place under the kit's table: the tables holding each canvas down to it, then its own. Each is named by
+// its identity where it has one ("@<identity>", nodus_headless_find_place), and by its label where not: a label is
+// held in 63 characters, and tables of one canvas whose names run longer can share them.
 std::string place_under(NodusHeadlessGraph* c, int32_t m, NodusHeadlessGraph* g, int32_t holder) {
-    std::string out = label_of(c, m);
+    const auto named = [](NodusHeadlessGraph* canvas, int32_t module) {
+        const auto id = canvas->module_identity.find(module);
+        return id != canvas->module_identity.end() ? "@" + id->second : label_of(canvas, module);
+    };
+    std::string out = named(c, m);
     for (;;) {
         int32_t pm = -1;
         NodusHeadlessGraph* p = nodus_headless_canvas_parent(c, &pm, nullptr);
         if (!p) return {};
         if (p == g && pm == holder) return out;
-        out = label_of(p, pm) + "|" + out;
+        out = named(p, pm) + "|" + out;
         c = p;
     }
 }
@@ -452,8 +458,10 @@ bool kit_link(NodusHeadlessGraph* top, const std::string& link, KitLink& how, st
     return true;
 }
 // The planter table of a link's kits, laid if it is not there yet; -1 with why.
-// The packer beside a planter (kit_pack.cpp): a Free table of its own, which runs while an order waits and at no other
-// time, cabled to the planter's "pack" and "parts" ports. Laid once; a planter from before packers gets one here.
+// The packer beside a planter (kit_pack.cpp): a Free table of its own, cabled to the planter's "pack" and "parts"
+// ports. Its orders port is an "any" port (port_empty.h): its worker runs when an order waits or a part it could not
+// write has room again, and sleeps at every other time. Laid once; a planter from before packers gets one here, and
+// a packer from before this rule (its port ran it without input, a whole core's worth) is set to it.
 bool lay_packer(NodusHeadlessGraph* top, int32_t planter, const std::string& link) {
     const std::string label = "kits packed for " + link;
     int32_t packer = module_by_label(top, label);
@@ -468,8 +476,9 @@ bool lay_packer(NodusHeadlessGraph* top, int32_t planter, const std::string& lin
         packer = nodus_headless_add_module(top, &d);
         const GP_CanvasModuleRowDesc row{1, 0, 0, 1, "nodus.kit.pack"};
         if (packer < 0 || !nodus_headless_set_module_rows(top, packer, &row, 1)) return false;
-        nodus_headless_set_port_empty(top, packer, kRowPorts, nodus::kPortEmptySkip);
     }
+    if (int32_t rule = 0; !nodus_headless_get_port_empty(top, packer, kRowPorts, &rule, nullptr) || rule != nodus::kPortEmptyAny)
+        nodus_headless_set_port_empty(top, packer, kRowPorts, nodus::kPortEmptyAny);
     for (const GP_CanvasEdgeDesc cable : {GP_CanvasEdgeDesc{planter, kRowPorts + 2, packer, kRowPorts}, GP_CanvasEdgeDesc{packer, kRowPorts + 1, planter, kRowPorts + 3}}) {
         if (has_cable(top, cable)) continue;
         const int32_t edge = nodus_headless_add_edge(top, &cable, 0);

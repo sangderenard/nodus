@@ -276,6 +276,47 @@ void clock_case(const char* tool_id, const std::filesystem::path& dir) {
     nodus_headless_destroy(parent);
 }
 
+// A paused table and the Free tables under it. The holder's canvas row holds the pass child, free-running. While the
+// holder is paused its canvas gets no tick, and the child's Free table must not go on alone; unpaused, it runs again
+// with the canvas's next tick and carries values as before.
+void pause_case(const char* tool_id, const std::filesystem::path& dir) {
+    const std::vector<uint8_t> state = child_canvas_state(dir, 3);
+    NodusHeadlessGraph* parent = nodus_headless_create();
+    CHECK(parent != nullptr);
+    if (!parent) return;
+    const int32_t feed = pass_table(parent, "feed");
+    const NodusHeadlessFifoConfig fifo = float_fifo();
+    CHECK(nodus_headless_declare_input_port_ex(parent, "feed", feed, 0, &fifo));
+    const int32_t holder = add_module(parent, "holder");
+    const int32_t row = nodus_headless_bind_plugin_tool(parent, holder, tool_id);
+    CHECK(row >= 0);
+    CHECK(nodus_headless_set_row_state(parent, holder, row, state.data(), state.size()));
+    const int32_t result = nodus_headless_declare_canvas_port(parent, "result", kCanvasPortOut, 1);
+    const int32_t root = nodus_headless_canvas_root_module(parent);
+    CHECK(edge(parent, feed, 1, holder, kRowPortBase + row * kRowPortStride + 0));
+    CHECK(edge(parent, holder, kRowPortBase + row * kRowPortStride + 1, root, result));
+    const std::vector<float> first = carry(parent, 6);
+    NodusHeadlessGraph* nested = nodus_headless_row_canvas(parent, holder, row);
+    CHECK(nested != nullptr);
+    const int32_t before = nested ? nodus_headless_free_workers_running(nested) : -1;
+    CHECK(nodus_headless_set_module_paused(parent, holder, 1));
+    const int32_t paused = nested ? nodus_headless_free_workers_running(nested) : -1;
+    // Four ticks: "feed" goes on writing its empty input's zero each tick into the paused holder's cable of 8 slots.
+    // Past 8 that cable is full, and feed, a table with no loopback, would run on and lose what it could not write.
+    for (int i = 0; i < 4; ++i) CHECK(nodus_headless_step(parent, 1.0 / 60.0));
+    const int32_t still = nested ? nodus_headless_free_workers_running(nested) : -1;
+    CHECK(nodus_headless_set_module_paused(parent, holder, 0));
+    const std::vector<float> again = carry(parent, 6);
+    const int32_t after = nested ? nodus_headless_free_workers_running(nested) : -1;
+    CHECK(first.size() == 6 && again.size() == 6);
+    CHECK(before == 1 && paused == 0 && still == 0 && after == 1);
+    std::printf("paused holder: the nested Free table ran %d, paused %d, after 4 ticks paused %d, unpaused %d; %zu and %zu "
+                "values carried\n", before, paused, still, after, first.size(), again.size());
+    for (const float v : again) std::printf(" %g", v);
+    std::printf(" came after the pause\n");
+    nodus_headless_destroy(parent);
+}
+
 // A row whose ports declare their bytes: out "out" 12, in "in" 12, in "wide" 16.
 class SizedPorts final : public ITool {
 public:
@@ -1112,6 +1153,7 @@ int main(int argc, char** argv) {
     across_case(tool_id, dir);
     declared_case(tool_id, dir);
     clock_case(tool_id, dir);
+    pause_case(tool_id, dir);
     stack_tree_wire_case(tool_id, dir);
 
     if (failures) { std::fprintf(stderr, "%d check(s) failed\n", failures); return 1; }

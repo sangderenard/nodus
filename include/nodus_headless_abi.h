@@ -544,7 +544,11 @@ NODUS_HEADLESS_API int32_t nodus_headless_set_module_exec_skip_count(NodusHeadle
                                                                      int32_t count);
 NODUS_HEADLESS_API int32_t nodus_headless_get_module_exec_skip_count(NodusHeadlessGraph* g, int32_t module_idx,
                                                                      int32_t* out_count);
+// Pausing a table also stops the Free tables of every canvas under it (they get no tick while it is paused); they
+// start again with their canvas's next tick once it runs.
 NODUS_HEADLESS_API int32_t nodus_headless_set_module_paused(NodusHeadlessGraph* g, int32_t module_idx, int32_t paused);
+// 1 while this canvas's own Free tables are running on their workers.
+NODUS_HEADLESS_API int32_t nodus_headless_free_workers_running(NodusHeadlessGraph* g);
 NODUS_HEADLESS_API int32_t nodus_headless_get_module_paused(NodusHeadlessGraph* g, int32_t module_idx,
                                                             int32_t* out_paused);
 NODUS_HEADLESS_API int32_t nodus_headless_set_thread_manager_paused(NodusHeadlessGraph* g, int32_t paused);
