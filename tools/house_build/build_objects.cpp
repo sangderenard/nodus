@@ -1190,6 +1190,11 @@ void lay_control_desk(HouseBuild& h) {
             const int code=action_index(light_source_actions,action);
             if(code<0)continue;
             route(face,"@"+compute.at("nodus.studio.light.panel")+".light_panel_out:"+std::to_string(2+code),std::int64_t(1));
+        } else if (machine=="power") {
+            // A rear rocker: a press is a packet to its machine's power board, the latch's switch pin.
+            const auto board=rocker_board(h,owner);
+            if(board.empty() || drag)continue;
+            route(face,"@"+board+".power_latch:switch",std::int32_t(1));
         } else if (machine=="blueprint" && !blueprint.empty()) {
             const int code=action_index(blueprint_actions,action);
             if(code<0)continue;

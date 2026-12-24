@@ -118,6 +118,14 @@ std::string classed(const std::string& name, const std::string& fields = {}) {
 // supply the house wires to its latch: on at 85 V, off below 60 V, after two turns of good supply.
 Bytes always_on() { return latch_settings(3, 85., 60., 1); }
 Bytes on_mains() { return latch_settings(0, 85., 60., 2); }
+// The same supply behind the machine's rear rocker, which is on its power board: the latch is switched (mode 2,
+// restore). A rocker that starts ON brings the board on with its first good supply; one that starts OFF keeps it off
+// until the rocker is pressed (the control desk sends the press to this latch's switch pin). A machine with no rocker
+// is on its mains alone.
+Bytes mains_latch(const HouseBuild& h, const std::string& board) {
+    const auto rocker = rear_rocker(h, owner_of(board));
+    return rocker ? latch_settings(2, 85., 60., 2, *rocker) : on_mains();
+}
 
 // A machine in a parent canvas, found by its identity when another subsystem laid it, else made.
 struct Machine {
@@ -605,7 +613,7 @@ void lay_panel_order(HouseBuild& h) {
     h.table_class(canvas, table, class_text);
     FieldInitSettings start;
     start.set_bytes("manifest", read_bytes(h.packaged(manifest)), 0, true);
-    h.power_board(canvas, table, on_mains(), {{"field_init", saved(start)}});
+    h.power_board(canvas, table, mains_latch(h, board), {{"field_init", saved(start)}});
     wire_mains(h,board);
     chip_row(canvas, table, python_chip(h, descriptor));
     // Its mail slot, a row after the server: posts and pickup marks in, the reply mailboxes out.
@@ -748,7 +756,7 @@ void lay_sheet_motion(HouseBuild& h) {
         } else {
             start.set("available", stock);
         }
-        h.power_board(canvas, table, on_mains(), {{"field_init", saved(start)}});
+        h.power_board(canvas, table, mains_latch(h, board), {{"field_init", saved(start)}});
         wire_mains(h,board);
         lay_timing_card(h,canvas,table,timing,"period_s",crystal->second);
         h.row(canvas,table,"board_controls");
@@ -926,7 +934,7 @@ void lay_hal(HouseBuild& h) {
     auto* resident_canvas=resident_machine.canvas;
     const int sender = h.table(panel_canvas, board);
     h.table_class(panel_canvas, sender, classed("HalPanel"));
-    h.power_board(panel_canvas, sender, on_mains(), {});
+    h.power_board(panel_canvas, sender, mains_latch(h, board), {});   // HAL's rocker starts OFF: no supply, no model
     wire_mains(h,board);
     const int frame_mux = h.row(panel_canvas, sender, "hal_mux", saved(mux));
     nodus_headless_set_module_empty_input(panel_canvas, sender, 1);
@@ -1063,7 +1071,7 @@ void lay_freight(HouseBuild& h) {
     auto cls=with_power(read_bytes(h.packaged("freight-lift/controller.class.txt")));
     cls+="\nfield cycle float64 1\nfield initialized float64 1\nfield order float64 1\nfield gate float64 1\n";
     h.table_class(canvas,table,cls);
-    h.power_board(canvas,table,on_mains(),{});
+    h.power_board(canvas,table,mains_latch(h,board),{});
     wire_mains(h,board);
     h.row(canvas,table,"freight_control_in");
     h.flow(canvas,table,"flow_if","cycle",1);
