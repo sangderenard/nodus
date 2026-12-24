@@ -183,6 +183,7 @@ int main(int argc, char** argv) {
             const auto until_then = Clock::now() + std::chrono::seconds(4);
             while (Clock::now() < until_then) { if (sent - came < 8) give(); step(); std::this_thread::sleep_for(std::chrono::milliseconds(2)); }
             settle();
+            nodus_headless_meter_edges(home, 1000000, "changing over");      // what is set up next is not this way's reading
         }
         return rate;
     };
@@ -239,13 +240,14 @@ int main(int argc, char** argv) {
             std::printf("   kit %s: built there after %.1f s, laid after %.1f s, %d of %d roots linked after %.1f s %s\n", nodus::work::kit_name(key).c_str(), built, laid, s[2], s[1],
                         std::chrono::duration<double>(Clock::now() - began).count(), told);
             why[0] = 0;
-            if (must(rooted && s[0] == nodus::work::kKitLaid, "the kit was not laid with its roots") && must(nodus_headless_hand_kit(home, link.c_str(), key, 1, why, sizeof(why)) != 0, why)) {
+            if (must(rooted && s[0] == nodus::work::kKitLaid, "the kit was not laid with its roots") && must(settle(), "the items on their way") && must(nodus_headless_hand_kit(home, link.c_str(), key, 1, why, sizeof(why)) != 0, why)) {
                 measure("kit there, on its own roots");
                 const std::string first = "k" + nodus::work::kit_name(key).substr(8) + ".0";
                 uint64_t t[10] = {};
                 if (nodus_headless_link_traffic(first.c_str(), t))
                     std::printf("   its first root: %.1f kB out before packing, %.1f sent; %.1f kB in, %.1f came; round trip %.1f ms\n", t[0] / 1e3, t[1] / 1e3, t[3] / 1e3, t[4] / 1e3, t[9] / 1e3);
-                must(nodus_headless_hand_kit(home, link.c_str(), key, 0, why, sizeof(why)) != 0, "taking the kit back");
+                settle();
+                must(nodus_headless_hand_kit(home, link.c_str(), key, 0, why, sizeof(why)) != 0, why);
                 measure("apart again");
             }
             nodus_headless_hand_kit(home, link.c_str(), key, 2, why, sizeof(why));

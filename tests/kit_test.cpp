@@ -130,6 +130,8 @@ int main(int argc, char** argv) {
     if (planter < 0) std::printf("not planted: %s\n", why);
     CHECK(nodus_headless_plant_kit(home, group, 2, repo.c_str(), fused.c_str(), "rows", &key, why, sizeof(why)) == planter);   // again: the same one
     CHECK(nodus_headless_kit_count(home, "rows") == 1);
+    // The worker's link answers to the planter now: no work shift can take it as well.
+    CHECK(nodus_headless_shift_table(home, line[0], "rows", repo.c_str(), why, sizeof(why)) < 0 && std::string(why).find("answers to") != std::string::npos);
     CHECK(!nodus_headless_hand_kit(home, "rows", key, 1, why, sizeof(why)));                                                // not there yet
     CHECK(!paused(group[0]) && !paused(group[1]));
     if (argc == 4) CHECK(nodus_headless_meter_edges(home, 1000000, "planted") > 0);
@@ -157,6 +159,17 @@ int main(int argc, char** argv) {
     reading("laid there", 5);
 
     // 3
+    {   // with tensors inside the group it does not change hands, and none is lost by the asking
+        CHECK(nodus_headless_set_module_paused(home, group[1], 1));        // so they wait on the cable between its two tables
+        for (int k = 0; k < 6; ++k) { give(); step(); }
+        for (int k = 0; k < 20; ++k) step();
+        const bool refused = !nodus_headless_hand_kit(home, "rows", key, 1, why, sizeof(why));
+        CHECK(refused && std::string(why).find("on their way") != std::string::npos && !paused(group[0]));
+        if (!refused) CHECK(nodus_headless_hand_kit(home, "rows", key, 0, why, sizeof(why)));
+        CHECK(nodus_headless_set_module_paused(home, group[1], 0));
+        drain(4000);
+        CHECK(came == sent && !wrong);
+    }
     const bool handed = nodus_headless_hand_kit(home, "rows", key, 1, why, sizeof(why)) != 0;
     CHECK(handed);
     if (!handed) std::printf("not handed over: %s\n", why);

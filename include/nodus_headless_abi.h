@@ -282,7 +282,9 @@ NODUS_HEADLESS_API int32_t nodus_headless_offer_rows(NodusHeadlessGraph* g, cons
 // one Input, plugin rows that work on the stack alone, one Output; a new table runs those rows, same settings and versions,
 // and moves the costly ones out bit by bit. Its two cables are plugged into the new table and the old one is paused, kept as
 // it was. `repo`: the checkout whose Git holds the rows' versions. The new table's index, or -1 with why.
-// nodus_headless_unshift_table takes that index: the cables go back, the old table runs, the new one is left unplugged.
+// nodus_headless_unshift_table takes that index: the cables go back, the old table runs, the new one is left unplugged,
+// from the link too. A link's answers go to one asker at a time: a shift or a kit planter (below) is refused while another
+// table takes what comes in on that link.
 NODUS_HEADLESS_API int32_t nodus_headless_shift_table(NodusHeadlessGraph* g, int32_t module, const char* link_id, const char* repo,
                                                       char* error, int32_t error_capacity);
 NODUS_HEADLESS_API int32_t nodus_headless_unshift_table(NodusHeadlessGraph* g, int32_t shift, int32_t module);
@@ -319,6 +321,7 @@ NODUS_HEADLESS_API int32_t nodus_headless_kit_state(NodusHeadlessGraph* g, const
 // the group's work, under that instance's own scheduling. Only once the kit is laid there and every root is linked.
 // hand = 0: the cables go back and the group runs here again. hand = 2: as 0, and the kit's table is stopped over there.
 // What waited on the moved cables is lost. 1, or 0 with why.
+// It changes hands only when the cables that move are empty (a moved cable starts empty): refused otherwise, and asked again.
 NODUS_HEADLESS_API int32_t nodus_headless_hand_kit(NodusHeadlessGraph* g, const char* link_id, uint64_t key, int32_t hand,
                                                    char* error, int32_t error_capacity);
 // Linked instances looking at each other's graphs (include/graph_peer.h), on a link whose tables are composed. Sharing is

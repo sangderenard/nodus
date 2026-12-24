@@ -1095,6 +1095,32 @@ extern "C" int32_t nodus_headless_cross_cable(NodusHeadlessGraph* g, const char*
     return 0;
 }
 
+// A link's answers go to one asker: two would each be handed the other's. The table that already takes what comes in on
+// that link, other than `mine`, by its label; "" when none does.
+static std::string link_taker(NodusHeadlessGraph* g, const std::string& link, int32_t mine) {
+    const int32_t end = module_by_label(g, "link " + link + " bulk receive");
+    for (int32_t k = 0, n = end < 0 ? 0 : nodus_headless_get_edge_count(g); k < n; ++k) {
+        GP_CanvasEdgeDesc d{};
+        int32_t type_id = 0;
+        if (!nodus_headless_get_edge(g, k, &d, &type_id) || d.a_module != end || d.b_module == mine) continue;
+        GP_CanvasModuleDesc m{};
+        return nodus_headless_get_module_desc(g, d.b_module, &m) ? std::string(m.label, strnlen(m.label, sizeof(m.label))) : std::string("another table");
+    }
+    return {};
+}
+// Takes a table's cables to and from every link away, so the link is free for another asker.
+static void unplug_from_links(NodusHeadlessGraph* g, int32_t table) {
+    for (int32_t k = nodus_headless_get_edge_count(g); k-- > 0;) {
+        GP_CanvasEdgeDesc d{};
+        int32_t type_id = 0;
+        if (!nodus_headless_get_edge(g, k, &d, &type_id) || (d.a_module != table && d.b_module != table)) continue;
+        GP_CanvasModuleDesc m{};
+        if (!nodus_headless_get_module_desc(g, d.a_module == table ? d.b_module : d.a_module, &m)) continue;
+        const std::string label(m.label, strnlen(m.label, sizeof(m.label)));
+        if (label.rfind("link ", 0) == 0 && (label.ends_with(" bulk send") || label.ends_with(" bulk receive"))) nodus_headless_remove_edge(g, k);
+    }
+}
+
 // A worker's table on that link, laid once: its orders come from the link and its results go to it.
 namespace { bool cable_worker_hook(NodusHeadlessGraph* g, const std::string& link, int32_t table, int32_t row); }
 static int32_t lay_link_worker(NodusHeadlessGraph* g, const char* link_id, const char* what, const char* tool, const uint8_t* settings, size_t bytes) {
@@ -1194,7 +1220,11 @@ extern "C" int32_t nodus_headless_shift_table(NodusHeadlessGraph* g, int32_t mod
     GP_CanvasModuleDesc d{};
     d.x = 40; d.y = 220 + 180 * (nodus_headless_get_module_count(g) / 6); d.w = 260; d.h = 160;
     std::snprintf(d.label, sizeof(d.label), "shift %d to %s", module, link_id);
-    if (module_by_label(g, d.label) >= 0) return fail("that table is handed over already");
+    if (const int32_t was = module_by_label(g, d.label); was >= 0) {
+        if (link_taker(g, link_id, -1) == d.label) return fail("that table is handed over already");
+        return fail("that table was handed over before; its old shift table is still here");
+    }
+    if (const std::string taker = link_taker(g, link_id, -1); !taker.empty()) return fail(std::string("link ") + link_id + " already answers to \"" + taker + "\"");
     const int32_t table = nodus_headless_add_module(g, &d);
     const GP_CanvasModuleRowDesc shift{1, 0, 0, 1, "nodus.work.shift"};
     if (table < 0 || !nodus_headless_set_module_rows(g, table, &shift, 1) ||
@@ -1216,8 +1246,10 @@ extern "C" int32_t nodus_headless_unshift_table(NodusHeadlessGraph* g, int32_t s
     if (rows < 3 || gp_canvas_get_declared_module_row(g->ctx, module, 0, &in, name, sizeof(name)) < 0 || in.kind != 0 ||
         gp_canvas_get_declared_module_row(g->ctx, module, rows - 1, &out, name, sizeof(name)) < 0 || out.kind != 2) return 0;
     const int32_t at = GP_CANVAS_ROW_PORT_CONTACT_BASE;
-    return move_cables(g, shift, at, module, in.contact_idx, false) && move_cables(g, shift, at + 1, module, out.contact_idx, true) &&
-           nodus_headless_set_module_paused(g, module, 0) && nodus_headless_set_module_paused(g, shift, 1) ? 1 : 0;
+    if (!move_cables(g, shift, at, module, in.contact_idx, false) || !move_cables(g, shift, at + 1, module, out.contact_idx, true) ||
+        !nodus_headless_set_module_paused(g, module, 0) || !nodus_headless_set_module_paused(g, shift, 1)) return 0;
+    unplug_from_links(g, shift);      // the link is free again for another asker
+    return 1;
 }
 
 // ---- several tables as one row (fused_rows.h, fuse_source.h) ------------------------------------------------------------

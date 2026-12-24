@@ -203,6 +203,7 @@ extern "C" int32_t nodus_headless_plant_kit(NodusHeadlessGraph* g, const int32_t
         if (!end_carries_tensors(g, o.module, o.contact, o.output)) return fail("the cable at table " + std::to_string(o.module) + " carries no tensors, so it cannot cross");
 
     int32_t planter = planter_of(top, link);
+    if (const std::string taker = link_taker(top, link, planter); !taker.empty()) return fail("link " + link + " already answers to \"" + taker + "\"");
     nodus::work::KitPlantSettings held_kits;
     if (planter >= 0 && !read_kits(top, planter, held_kits)) return fail("the planter's kits cannot be read");
     for (const auto& k : held_kits.kits) if (k.key == kit.key) { if (out_key) *out_key = kit.key; return planter; }   // asked again
@@ -293,8 +294,26 @@ extern "C" int32_t nodus_headless_hand_kit(NodusHeadlessGraph* g, const char* li
             for (const auto& p : k.plan.ports) if (!linked(p.link)) return fail("root " + p.link + " is not linked yet");
         }
         PolicySuspension held;
+        const PolicyTopology topology(top, held);
         held.hold(canvas);
         if (!held.ok) return fail("the canvas's workers did not stop");
+        // A moved cable starts empty, so what waits on one would be lost: the group's own cables when it is handed over,
+        // its roots' when it is taken back. (What is still on its way through the other instance cannot be seen from here.)
+        {
+            std::set<int32_t> mine;
+            if (hand) mine.insert(k.tables.begin(), k.tables.end());
+            else for (const auto& p : k.plan.ports) for (const char* side : {" bulk send", " bulk receive"}) mine.insert(module_by_label(canvas, "link " + p.link + side));
+            const auto at = std::find(topology.canvases.begin(), topology.canvases.end(), canvas);
+            int64_t waiting = 0;
+            for (int32_t e = 0, n = at == topology.canvases.end() ? 0 : nodus_headless_get_edge_count(canvas); e < n; ++e) {
+                GP_CanvasEdgeDesc d{};
+                int32_t type_id = 0;
+                PolicyPath path;
+                if (!nodus_headless_get_edge(canvas, e, &d, &type_id) || (!mine.count(d.a_module) && !mine.count(d.b_module))) continue;
+                if (policy_path(top, topology, int32_t(at - topology.canvases.begin()), e, path) && path.fifo && path.slot >= 0) waiting += std::max(0, gp_table_edge_waiting(path.fifo, path.slot));
+            }
+            if (waiting) return fail(std::to_string(waiting) + (hand ? " tensors are still on their way through the group" : " tensors are still on their way to or from its roots") + "; it can change hands when its cables are empty");
+        }
         for (size_t p = 0; p < k.ends.size(); ++p) {
             const auto& e = k.ends[p];
             // An input's cable goes to the root's sending table, an output's comes from its receiving one; contact 0 either way.

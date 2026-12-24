@@ -449,6 +449,7 @@ int32_t gp_table_edge_set_length(GP_TableContext* ctx, int32_t edge_idx, int32_t
 // Refuse every write (1) or take them again (0); returns the packets still unread, or -1 for no such queue. Its reader goes
 // on, so a pinched queue drains and stays empty. Not saved.
 int32_t gp_table_edge_pinch(GP_TableContext* ctx, int32_t edge_idx, int32_t pinched);
+int32_t gp_table_edge_waiting(GP_TableContext* ctx, int32_t edge_idx);
 // Around one run of a table's rows on this thread, so the edge meter counts packets by the table's own runs. A table may
 // step another inside its run: begin answers the run it interrupts, for end.
 unsigned long long gp_table_run_begin(void);
