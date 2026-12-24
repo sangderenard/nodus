@@ -411,10 +411,12 @@ inline const char* contract_name(int32_t v) {   // native.py _contract_from_nati
 }
 
 // Offers this instance's processors on link `id` for the laws `request` names, and no others: programs [{id, library,
-// entry, inputs, outputs[, concurrent]}][, threads, pending]. A relative library is looked for in `folder`.
+// entry, inputs, outputs[, concurrent][, levels]}][, threads, pending]. A relative library is looked for in `folder`.
+// levels [{entry, inputs, outputs}]: the law stripped for speed, least first (law_worker.h LawLevel); a level's inputs and
+// outputs are places in the program's own lists, from 0.
 inline void offer_worker(NodusHeadlessGraph* g, const std::string& id, const Json& request, const std::string& folder = {}) {
     const auto number = [&](const char* k, long long d) { const Json* v = request.get(k); return v ? *v : Json::integer(d); };
-    const char* takes = "worker_offer takes op, expected_revision, id, programs [{id, library, entry, inputs, outputs[, concurrent]}][, threads, pending]; a buffer is [dtype, [shape]]";
+    const char* takes = "worker_offer takes op, expected_revision, id, programs [{id, library, entry, inputs, outputs[, concurrent][, levels]}][, threads, pending]; a buffer is [dtype, [shape]]; a level is {entry, inputs [place], outputs [place]}";
     const Json* programs = request.get("programs");
     const Json threads = number("threads", 0), pending = number("pending", 64);
     if (!programs || programs->t != Json::T::Arr || threads.t != Json::T::Int || threads.i < 0 || threads.i > nodus::work::LawWorkerSettings::kMostThreads ||
@@ -432,6 +434,12 @@ inline void offer_worker(NodusHeadlessGraph* g, const std::string& id, const Jso
         }
         return all;
     };
+    const auto places = [&](const Json* given) {
+        if (!given || given->t != Json::T::Arr) throw ValueError(takes);
+        std::vector<uint32_t> all;
+        for (const auto& n : given->a) { if (n.t != Json::T::Int || n.i < 0) throw ValueError(takes); all.push_back(uint32_t(n.i)); }
+        return all;
+    };
     nodus::work::LawWorkerSettings settings;
     settings.threads = uint32_t(threads.i);
     settings.pending = uint32_t(pending.i);
@@ -441,6 +449,16 @@ inline void offer_worker(NodusHeadlessGraph* g, const std::string& id, const Jso
         const Json* together = p.get("concurrent");
         settings.programs.push_back({pid->t == Json::T::UInt ? pid->u : uint64_t(pid->i), std::filesystem::path(library->s).is_relative() && !folder.empty() ? (std::filesystem::path(folder) / library->s).string() : library->s, entry->s, buffers(p.get("inputs")),
                                      buffers(p.get("outputs")), together && together->t == Json::T::Bool && together->b});
+        if (const Json* levels = p.get("levels")) {
+            if (levels->t != Json::T::Arr) throw ValueError(takes);
+            for (const auto& l : levels->a) {
+                const Json* name = l.t == Json::T::Obj ? l.get("entry") : nullptr;
+                if (!name || name->t != Json::T::Str || name->s.empty()) throw ValueError(takes);
+                nodus::work::LawLevel level{name->s, places(l.get("inputs")), places(l.get("outputs"))};
+                if (!level.fits(settings.programs.back().inputs.size(), settings.programs.back().outputs.size())) throw ValueError(takes);
+                settings.programs.back().levels.push_back(std::move(level));
+            }
+        }
     }
     MemoryOutputArchive bytes;
     if (!settings.serialize(bytes) || !nodus_headless_offer_worker(g, id.c_str(), bytes.bytes.data(), bytes.bytes.size()))
