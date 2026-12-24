@@ -15,6 +15,7 @@
 #include "tool_api.h"
 
 #include <algorithm>
+#include <cmath>
 #include <map>
 
 namespace nodus::work {
@@ -163,11 +164,20 @@ struct WorkShiftSettings {
     uint32_t proofs = 3;          // items run on both sides, and compared, before a stretch is trusted
     double tolerance = 1e-6;      // how far a floating value may differ from this machine's, relative to its size
     double patience_ms = 0;       // longest an item may be away before staying here is preferred; 0: as long as it takes
+    uint32_t route = 0;           // 0: away whenever there is room away; 1: by expected wait, away once staying here would take longer
+    double lean = 1;              // route 1: above 1 sends away sooner, below 1 keeps work here longer
+    // Whether these are the same stretch, rows and limits, whatever the route and lean (those may change under a running shift).
+    bool same_stretch(const WorkShiftSettings& o) const {
+        if (repo != o.repo || rows.size() != o.rows.size() || pending != o.pending || proofs != o.proofs || tolerance != o.tolerance || patience_ms != o.patience_ms) return false;
+        for (size_t i = 0; i < rows.size(); ++i)
+            if (rows[i].name != o.rows[i].name || rows[i].library != o.rows[i].library || rows[i].version != o.rows[i].version || rows[i].settings != o.rows[i].settings) return false;
+        return true;
+    }
     bool serialize(OutputArchive& out) const {
         Writer w; w.u(kMagic, 4); w.u(1, 4); w.str(repo); w.u(rows.size());
         for (const auto& r : rows) { w.str(r.name); w.str(r.library); w.str(r.version); w.blob(r.settings); }
         w.u(pending); w.u(proofs);
-        const double v[] = {tolerance, patience_ms};
+        const double v[] = {tolerance, patience_ms, double(route), lean};
         w.blob(v, sizeof(v));
         const uint64_t n = w.b.size();
         return out.write(&n, sizeof(n)) && out.write(w.b.data(), w.b.size());
@@ -183,8 +193,14 @@ struct WorkShiftSettings {
         for (uint64_t i = 0, c = r.u(); i < c && r.ok; ++i) { ShiftRow x; x.name = r.str(); x.library = r.str(); x.version = r.str(); x.settings = r.blob(); s.rows.push_back(std::move(x)); }
         s.pending = uint32_t(r.u()); s.proofs = uint32_t(r.u());
         const auto v = r.blob();
-        if (!r.ok || v.size() != 16 || !s.pending || s.pending > 65536 || s.rows.empty() || s.rows.size() > 1024 || s.repo.find('"') != std::string::npos) return false;
+        if (!r.ok || (v.size() != 16 && v.size() != 32) || !s.pending || s.pending > 65536 || s.rows.empty() || s.rows.size() > 1024 || s.repo.find('"') != std::string::npos) return false;
         std::memcpy(&s.tolerance, v.data(), 8); std::memcpy(&s.patience_ms, v.data() + 8, 8);
+        if (v.size() == 32) {         // saved before route and lean were added: 16 bytes, route 0, lean 1
+            double route = 0, lean = 1;
+            std::memcpy(&route, v.data() + 16, 8); std::memcpy(&lean, v.data() + 24, 8);
+            if (!(route == 0 || route == 1) || !std::isfinite(lean) || lean <= 0) return false;
+            s.route = uint32_t(route); s.lean = lean;
+        }
         *this = std::move(s); return true;
     }
 };

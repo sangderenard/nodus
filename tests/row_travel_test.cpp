@@ -5,6 +5,8 @@
 //   3 the stretch grows to where the least data crosses, and a row whose results differ over there stays here
 //   4 the worker goes away in the middle: nothing is lost
 //   5 the table is given back; no tensor is left
+//   route 1 (by expected wait): a burst is split where staying here would take longer than the answer, and the route is
+//     changed on the live shift without it forgetting its stretch
 // row_travel_test <work dir> <nodus_row_build> <broker host> <port> <prefix> <key file> [<pack> <repair>]: the same rows sent
 // to a real worker elsewhere, met over a hub at the UDP broker (tools/linux/worker_host.sh, rows offered as "rowwork");
 // stages 1 to 3 and 5, timed.
@@ -106,7 +108,7 @@ int main(int argc, char** argv) {
 
     const int before = live_tensors();
     int sent = 0, came = 0, wrong = 0;
-    double state[10] = {};
+    double state[13] = {};      // work_shift.cpp State: ..., away ms, here ms, then the last run's waiting, kept here, sent away
     const auto step = [&] {
         nodus_headless_step(asks, 1. / 60.);
         if (works) nodus_headless_step(works, 1. / 60.);
@@ -142,7 +144,7 @@ int main(int argc, char** argv) {
     const int shift = nodus_headless_shift_table(asks, m, cable, repo.string().c_str(), why, sizeof(why));
     std::printf("handed over as table %d %s\n", shift, shift < 0 ? why : "");
     CHECK(shift >= 0);
-    lay(shift, GP_CANVAS_ROW_PORT_CONTACT_BASE + 4, root, said, 80, 0);
+    lay(shift, GP_CANVAS_ROW_PORT_CONTACT_BASE + 4, root, said, 104, 0);
     // The whole way: rows built over there, the stretch grown, the odd row back here.
     const auto began = std::chrono::steady_clock::now();
     CHECK(until([&] { if (sent - came < 24) give(); return state[0] == 0 && state[1] == 3 && state[7] >= 2 && state[4] > 150; }, 400));
@@ -151,6 +153,45 @@ int main(int argc, char** argv) {
     CHECK(until([&] { return came == sent; }, 30));
     std::printf("%d of %d back, %d wrong\n", came, sent, wrong);
     CHECK(!wrong);
+    {   // Route 1: an item stays here while it would be done here sooner than away. A burst of 16 arrives at once.
+        char bad[200] = {};
+        CHECK(!nodus_headless_set_shift_route(asks, shift, 2, 1, bad, sizeof(bad)) && bad[0]);
+        CHECK(!nodus_headless_set_shift_route(asks, shift, 1, 0, bad, sizeof(bad)) && bad[0]);
+        CHECK(!nodus_headless_set_shift_route(asks, m, 1, 1, bad, sizeof(bad)) && bad[0]);      // the plain table is no shift
+        const auto burst = [&](int count) {
+            CHECK(until([&] { return came == sent; }, 30));
+            for (int i = 0; i < count; ++i) give();
+            CHECK(until([&] { return came == sent; }, 60));
+            for (int i = 0; i < 4; ++i) step();
+        };
+        const double from = state[0], to = state[1], here_ms = state[9], away_ms = state[8];
+        CHECK(to > from && here_ms > 0 && away_ms > 0);
+        // The break-even at ten: the eleventh of a burst is the first one that would be done sooner away.
+        const int ten = 10;
+        const double lean = away_ms / (here_ms * (ten + .5));
+        CHECK(nodus_headless_set_shift_route(asks, shift, 1, lean, bad, sizeof(bad)));
+        for (int i = 0; i < 4; ++i) step();
+        CHECK(state[0] == from && state[1] == to && state[8] > 0);      // the stretch and what was measured are still there
+        burst(16);
+        const double waiting = state[10], kept = state[11], went = state[12], window = state[2];
+        std::printf("route 1, lean %.3f, %.2f ms here, %.2f ms away: %.0f waiting, %.0f ran here, %.0f went away, window %.1f\n", lean, here_ms, away_ms, waiting, kept, went, window);
+        CHECK(waiting == 16 && kept + went == waiting);
+        // The measurements move a little as the burst runs, so the break-even may too. Past it only the window limits.
+        CHECK(kept >= ten - 2);
+        CHECK(kept <= ten + 2 + std::max(0., waiting - ten - std::floor(window)));
+        CHECK(went <= std::floor(window) && state[1] == to);
+        CHECK(!wrong);
+        // Leaning to keep everything here: nothing goes, and the same stretch is still there.
+        CHECK(nodus_headless_set_shift_route(asks, shift, 1, 1e-9, bad, sizeof(bad)));
+        burst(16);
+        CHECK(state[10] == 16 && state[11] == 16 && state[12] == 0 && state[0] == from && state[1] == to);
+        // Leaning to send everything: the window alone limits what goes, as with route 0.
+        CHECK(nodus_headless_set_shift_route(asks, shift, 1, 1e9, bad, sizeof(bad)));
+        burst(16);
+        CHECK(state[10] == 16 && state[12] >= 1 && state[12] <= std::floor(state[2]));
+        CHECK(nodus_headless_set_shift_route(asks, shift, 0, 1, bad, sizeof(bad)));
+        CHECK(until([&] { return came == sent; }, 30) && !wrong);
+    }
     if (away) {   // how fast it goes once the stretch is there
         const auto t0 = std::chrono::steady_clock::now();
         const int first = came;

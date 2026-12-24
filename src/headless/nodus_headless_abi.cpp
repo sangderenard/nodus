@@ -5311,6 +5311,34 @@ int32_t row_version(NodusHeadlessGraph* top, const std::string& base, int32_t gu
 }
 
 } // namespace
+
+// The work shift's route and lean (row_program.h WorkShiftSettings), written into the row's saved settings in place. The row
+// sees the same stretch with two numbers changed and keeps what it has learned. Done with the canvas's workers held.
+extern "C" int32_t nodus_headless_set_shift_route(NodusHeadlessGraph* g, int32_t shift_module, int32_t route, double lean,
+                                                  char* error, int32_t error_capacity) {
+    const auto fail = [&](const std::string& why) {
+        if (error && error_capacity > 0) std::snprintf(error, static_cast<size_t>(error_capacity), "%s", why.c_str());
+        return 0;
+    };
+    if (!g || !g->ctx || row_of(g, shift_module, "nodus.work.shift") != 0) return fail("that table is not a work shift");
+    if (route != 0 && route != 1) return fail("route is 0 or 1");
+    if (!std::isfinite(lean) || lean <= 0) return fail("lean is a number above 0");
+    size_t n = 0;
+    nodus_headless_get_row_state(g, shift_module, 0, nullptr, 0, &n);
+    std::vector<uint8_t> b(n);
+    if (!n || !nodus_headless_get_row_state(g, shift_module, 0, b.data(), n, &n)) return fail("the shift's settings cannot be read");
+    nodus::work::WorkShiftSettings s;
+    MemoryInputArchive in(b);
+    if (!s.deserialize(in)) return fail("the shift's settings cannot be read");
+    s.route = uint32_t(route); s.lean = lean;
+    MemoryOutputArchive out;
+    if (!s.serialize(out)) return fail("its settings could not be written");
+    PolicySuspension held;
+    held.hold(g);
+    if (!held.ok) return fail("the canvas's workers did not stop");
+    return nodus_headless_set_row_state(g, shift_module, 0, out.bytes.data(), out.bytes.size()) ? 1 : fail("the shift would not take the change");
+}
+
 #include "nodus_headless_kits.inl"
 namespace {
 
