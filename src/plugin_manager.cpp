@@ -272,7 +272,10 @@ int gp_plugin_build_module_and_load(const char* module_src,
         {
             std::filesystem::path abs_rr = resolve_repo_root(abs_src);
             std::filesystem::path abs_inc = abs_rr / "include";
-            cm << "target_include_directories(" << module_name << " PRIVATE \"" << abs_rr.generic_string() << "\" \"" << abs_inc.generic_string() << "\")\n";
+            // The source's own folder too: a header in a folder below it that names another by the path from here
+            // ("house/pose_change.h" inside house/data_dish.h) is found by MSVC through the including source's folder,
+            // and by no other compiler unless it is said.
+            cm << "target_include_directories(" << module_name << " PRIVATE \"" << abs_src.parent_path().generic_string() << "\" \"" << abs_rr.generic_string() << "\" \"" << abs_inc.generic_string() << "\")\n";
             // The row links the tensor core (and canvas tables) THIS process runs with: the directory of the loaded
             // nodus_tensor_core module. A row linked against any other copy would hold tensor handles the host
             // cannot resolve (cmake/auto_sources.cmake). <repo>/build/Release is the fallback when it is unknown.
