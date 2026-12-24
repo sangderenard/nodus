@@ -75,7 +75,10 @@ enum : unsigned {
     GL_CLAMP_TO_EDGE = 0x812F, GL_TEXTURE_WRAP_S = 0x2802, GL_TEXTURE_WRAP_T = 0x2803, GL_UNSIGNED_BYTE = 0x1401, GL_NONE = 0,
     GL_POLYGON_OFFSET_FILL = 0x8037, GL_ONE_MINUS_SRC_ALPHA = 0x0303, GL_READ_FRAMEBUFFER = 0x8CA8, GL_DRAW_FRAMEBUFFER = 0x8CA9,
     GL_RENDERBUFFER = 0x8D41, GL_NUM_SAMPLE_COUNTS = 0x9380, GL_SAMPLES = 0x80A9, GL_CULL_FACE = 0x0B44, GL_FALSE = 0,
-    GL_VIEWPORT = 0x0BA2, GL_SRGB8_ALPHA8 = 0x8C43, GL_RGB32F = 0x8815, GL_RGB = 0x1907, GL_REPEAT = 0x2901
+    GL_VIEWPORT = 0x0BA2, GL_SRGB8_ALPHA8 = 0x8C43, GL_RGB32F = 0x8815, GL_RGB = 0x1907, GL_REPEAT = 0x2901,
+    GL_COLOR_ATTACHMENT1 = 0x8CE1, GL_TRIANGLE_STRIP = 5, GL_TEXTURE_WRAP_R = 0x8072, GL_LEQUAL = 0x0203,
+    GL_TEXTURE_COMPARE_MODE = 0x884C, GL_TEXTURE_COMPARE_FUNC = 0x884D, GL_COMPARE_REF_TO_TEXTURE = 0x884E,
+    GL_MAX_SAMPLES = 0x8D57
 };
 #define PR_GL_FUNCTIONS(X) \
     X(void,GenVertexArrays,(GLsizei,GLuint*)) X(void,BindVertexArray,(GLuint)) X(void,DeleteVertexArrays,(GLsizei,const GLuint*)) \
@@ -124,12 +127,24 @@ struct Gl {
     PR_GL_FUNCTIONS(PR_DECLARE)
 #undef PR_DECLARE
     void (*TexBufferRange)(GLenum,GLenum,GLuint,GLintptr,GLsizeiptr)=nullptr;
+    // What only the live shaders call. A context without them draws Marble Studio Phong alone.
+    void (*DrawBuffers)(GLsizei,const GLenum*)=nullptr;
+    void (*GenSamplers)(GLsizei,GLuint*)=nullptr;
+    void (*DeleteSamplers)(GLsizei,const GLuint*)=nullptr;
+    void (*SamplerParameteri)(GLuint,GLenum,GLint)=nullptr;
+    void (*BindSampler)(GLuint,GLuint)=nullptr;
+    bool live() const { return DrawBuffers && GenSamplers && DeleteSamplers && SamplerParameteri && BindSampler; }
     bool load() {
         bool ok = true;
 #define PR_LOAD(R,N,A) N = reinterpret_cast<R(*)A>(proc("gl" #N)); ok = ok && N;
         PR_GL_FUNCTIONS(PR_LOAD)
 #undef PR_LOAD
         TexBufferRange=reinterpret_cast<decltype(TexBufferRange)>(proc("glTexBufferRange"));
+        DrawBuffers=reinterpret_cast<decltype(DrawBuffers)>(proc("glDrawBuffers"));
+        GenSamplers=reinterpret_cast<decltype(GenSamplers)>(proc("glGenSamplers"));
+        DeleteSamplers=reinterpret_cast<decltype(DeleteSamplers)>(proc("glDeleteSamplers"));
+        SamplerParameteri=reinterpret_cast<decltype(SamplerParameteri)>(proc("glSamplerParameteri"));
+        BindSampler=reinterpret_cast<decltype(BindSampler)>(proc("glBindSampler"));
         return ok;
     }
 };
@@ -326,6 +341,11 @@ static_assert(sizeof(Draw) == 4*sizeof(GLuint));
 constexpr int fixed_shadow_size = 2048, mesh_shadow_size = 128, studio_light_slots = 100, live_shadow_unit = 18,
               light_profile_unit = 25, lab_tv_unit = 26, sky_unit = 27, sky_shadow_unit = 28, sky_shadow_size = 1024,
               cloud_unit = 29;
+// The live shaders' texture units, and the lamp block's cells (x, y, z over the walking bounds).
+constexpr int live_surfaces_unit = 30, live_lamp_light_unit = 31, live_lamp_aim_unit = 32, live_lamp_table_unit = 33,
+              live_sun_compare_unit = 34, live_sky_compare_unit = 35, live_paint_unit = 36, live_cells_unit = 37,
+              live_depth_unit = 38, live_picture_unit = 39;
+constexpr int live_box_cells[3]{128,40,128};
 constexpr double point_near = .02;
 // The Camera board's orders this row makes (camera_rack.h's camera_order::shadow and ::light).
 constexpr double camera_order_shadow = 13., camera_order_light = 14.;
@@ -797,6 +817,86 @@ private:
 };
 
 // A 24- or 32-bit uncompressed BMP as 8-bit RGBA, top row first (the package's map-screen and slide images).
+// The live shaders (spectral-analyzer live_*.glsl, carried in the package beside studio.*.glsl): the base and the
+// cartoon scene programs, the lamp block's fill, the cartoon's ink pass and the screens, with the tables and targets
+// they draw with. The Phong panel's SHADER switch picks between Marble Studio Phong and these. They are written fresh
+// and share no text with Studio Phong.
+//   surfaces    two texels a material: (base colour, coverage), (glow colour, gloss)
+//   lamp table  two texels a lamp: its place, its colour times its strength
+//   lamp block  two volumes over the walking bounds: every lamp's light summed a cell (and the sky's share), and the
+//               way that light mostly comes from
+//   compare     a sampler that has the card compare and filter a depth picture
+//   cartoon     paint, cells and depth as textures the ink pass reads, drawn multisampled when asked
+struct LiveShaders {
+    Gl& gl;
+    Prog base, cel, ink, lamps, screen_copy, screen_linear;
+    GLuint surfaces_buffer{}, surfaces{}, lamp_buffer{}, lamp_table{}, compare{}, box_target{}, cel_target{}, cel_samples_target{};
+    std::array<GLuint,2> box{};
+    std::array<GLuint,3> cel_textures{}, cel_samples{};
+    int cel_width{}, cel_height{}, cel_requested{-1}, cel_used{};
+    std::vector<float> lamp_rows;          // what the lamp block was last filled from
+    std::uint64_t sky_draws{};             // the sky depth picture it was filled from
+    bool filled{};
+    V3 low{}, size{1.,1.,1.};              // the lamp block's low corner and size, metres
+
+    static std::string text(const std::filesystem::path& folder, const char* name) {
+        std::ifstream in(folder/name,std::ios::binary);
+        if (!in) throw std::runtime_error(std::string("Missing live shader ")+name);
+        return std::string(std::istreambuf_iterator<char>(in),{});
+    }
+    LiveShaders(Gl& g, const std::filesystem::path& folder)
+        : gl(g), base(g,text(folder,"live_base.vert.glsl"),text(folder,"live_base.frag.glsl")),
+          cel(g,text(folder,"live_base.vert.glsl"),text(folder,"live_cel.frag.glsl")),
+          ink(g,text(folder,"live_fullscreen.vert.glsl"),text(folder,"live_cel_ink.frag.glsl")),
+          lamps(g,text(folder,"live_fullscreen.vert.glsl"),text(folder,"live_lamps.frag.glsl")),
+          screen_copy(g,text(folder,"live_screen.vert.glsl"),text(folder,"live_screen_copy.frag.glsl")),
+          screen_linear(g,text(folder,"live_screen.vert.glsl"),text(folder,"live_screen_linear.frag.glsl")) {
+        gl.GenBuffers(1,&surfaces_buffer);
+        gl.GenBuffers(1,&lamp_buffer);
+        gl.GenTextures(1,&surfaces);
+        gl.GenTextures(1,&lamp_table);
+        gl.GenTextures(2,box.data());
+        gl.GenTextures(3,cel_textures.data());
+        gl.GenRenderbuffers(3,cel_samples.data());
+        gl.GenFramebuffers(1,&box_target);
+        gl.GenFramebuffers(1,&cel_target);
+        gl.GenFramebuffers(1,&cel_samples_target);
+        gl.GenSamplers(1,&compare);
+        gl.SamplerParameteri(compare,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+        gl.SamplerParameteri(compare,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+        gl.SamplerParameteri(compare,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+        gl.SamplerParameteri(compare,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+        gl.SamplerParameteri(compare,GL_TEXTURE_COMPARE_MODE,GL_COMPARE_REF_TO_TEXTURE);
+        gl.SamplerParameteri(compare,GL_TEXTURE_COMPARE_FUNC,GL_LEQUAL);
+        for (int i = 0; i < 2; ++i) {
+            gl.ActiveTexture(GL_TEXTURE0+unsigned(live_lamp_light_unit+i));
+            gl.BindTexture(GL_TEXTURE_3D,box[std::size_t(i)]);
+            gl.TexImage3D(GL_TEXTURE_3D,0,GLint(GL_RGBA16F),live_box_cells[0],live_box_cells[1],live_box_cells[2],0,GL_RGBA,
+                          GL_FLOAT,nullptr);
+            gl.TexParameteri(GL_TEXTURE_3D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+            gl.TexParameteri(GL_TEXTURE_3D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+            gl.TexParameteri(GL_TEXTURE_3D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+            gl.TexParameteri(GL_TEXTURE_3D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+            gl.TexParameteri(GL_TEXTURE_3D,GL_TEXTURE_WRAP_R,GL_CLAMP_TO_EDGE);
+        }
+    }
+    ~LiveShaders() {
+        gl.DeleteSamplers(1,&compare);
+        gl.DeleteFramebuffers(1,&box_target);
+        gl.DeleteFramebuffers(1,&cel_target);
+        gl.DeleteFramebuffers(1,&cel_samples_target);
+        gl.DeleteRenderbuffers(3,cel_samples.data());
+        gl.DeleteTextures(3,cel_textures.data());
+        gl.DeleteTextures(2,box.data());
+        gl.DeleteTextures(1,&lamp_table);
+        gl.DeleteTextures(1,&surfaces);
+        gl.DeleteBuffers(1,&lamp_buffer);
+        gl.DeleteBuffers(1,&surfaces_buffer);
+    }
+    LiveShaders(const LiveShaders&) = delete;
+    LiveShaders& operator=(const LiveShaders&) = delete;
+};
+
 bool read_bmp(const std::filesystem::path& path, std::vector<std::uint8_t>& rgba, int& width, int& height) {
     std::ifstream in(path,std::ios::binary);
     std::vector<std::uint8_t> file((std::istreambuf_iterator<char>(in)),{});
@@ -1076,6 +1176,15 @@ public:
                                                      read_text("studio-camera-dof.frag.glsl"));
             gl_.UseProgram(phong_);
         }
+        // The live shaders, when the package carries them and the context has what they call. One that does not build
+        // is reported and left out: the SHADER switch then draws Marble Studio Phong whatever it says.
+        if (gl_.live() && std::filesystem::exists(folder_/"live_base.frag.glsl")) {
+            try { live_ = std::make_unique<LiveShaders>(gl_,folder_); }
+            catch (const std::exception& error) {
+                std::fprintf(stderr,"[phong_raster] the live shaders are left out: %s\n",error.what());
+            }
+            gl_.UseProgram(phong_);
+        }
         // The material tables: one float a texel, rows of 256 (turing_ssbo_*), and the thermal table (zero rows).
         constexpr int width = 256;
         for (const auto& [name,unit] : {std::pair{"pbr",0},{"phong",1},{"enamel",2},{"texstack",3},{"thermal_k",10}}) {
@@ -1090,6 +1199,7 @@ public:
             }
             texture(unit,GL_TEXTURE_2D);
             gl_.TexImage2D(GL_TEXTURE_2D,0,GLint(GL_R32F),width,GLsizei(padded/width),0,GL_RED,GL_FLOAT,values.data());
+            if (unit == 0 && live_) live_surfaces(values.data(),count);
             if (unit == 0 && !key_lamps_.empty()) {
                 lamp_pbr_ = bound_;
                 for (const auto& [source,led] : scene_.hal_indicators) {
@@ -1328,6 +1438,7 @@ public:
             gl_.ActiveTexture(GL_TEXTURE0+GLenum(k));
             gl_.BindTexture(GL_TEXTURE_2D,material_textures_[k]);
             gl_.TexSubImage2D(GL_TEXTURE_2D,0,0,0,GLsizei(width),GLsizei(padded/width),GL_RED,GL_FLOAT,values.data());
+            if (k == 0 && live_) live_surfaces(values.data(),material_floats_[0]);
             if (k == 0) for (auto& lamp : key_lamps_) lamp.rgb = {-1.,-1.,-1.};   // the lamps' radiance goes back on
         }
         return true;
@@ -2673,13 +2784,7 @@ void main(){
         const bool sky_light = passes.sky && passes.skylight && passes.lighting && in_.sky_texture && in_.sky;
         if (passes.shadows && sky_light && (shadows.sun || !sky_shadow_ready_)) {
             // The sky's top-down map: what has open sky above it, redrawn with the sun's map.
-            if (!sky_shadow_) {
-                gl_.GenTextures(1,&sky_shadow_);
-                shadow_atlas(sky_shadow_,sky_shadow_unit,sky_shadow_size,1);
-            }
-            sky_matrix_ = orthographic_light(scene_.minimum,scene_.maximum,{0.,-1.,0.});
-            shadow_pass(sky_matrix_,0,{},sky_shadow_,sky_shadow_size);
-            sky_shadow_ready_ = true;
+            draw_sky_shadow();
         }
         std::size_t first_view{};
         if (shadows.sun) {
@@ -2697,6 +2802,10 @@ void main(){
         const auto fixed = std::min<std::size_t>(wall_ ? 2 : 1,live_lights.size());
         if (passes.shadows) update_live_shadows(shadows,first_view);
         stamp(2);
+        if (live_ && panel_.shader != phong_shader_studio) {
+            draw_live(target,width,height,plan,camera,blur,signs);
+            return;
+        }
         const bool optical = passes.optics && lens_ && plan.has_optics;
         const auto color_target = optical ? lens_->target(width,height) : target.fbo;
         gl_.BindFramebuffer(GL_FRAMEBUFFER,msaa_.target(color_target,width,height,!passes.msaa || (linear && !optical) ? 0 : panel_.samples,
@@ -2742,6 +2851,343 @@ void main(){
             integer(phong_,"uLinearOutput",0);
             gl_.Enable(GL_DEPTH_TEST);
         }
+    }
+
+    // The sky's top-down depth picture: what has open sky above it.
+    void draw_sky_shadow() {
+        if (!sky_shadow_) {
+            gl_.GenTextures(1,&sky_shadow_);
+            shadow_atlas(sky_shadow_,sky_shadow_unit,sky_shadow_size,1);
+        }
+        sky_matrix_ = orthographic_light(scene_.minimum,scene_.maximum,{0.,-1.,0.});
+        shadow_pass(sky_matrix_,0,{},sky_shadow_,sky_shadow_size);
+        sky_shadow_ready_ = true;
+        ++sky_shadow_draws_;
+    }
+
+    // ---- the live shaders (LiveShaders): what the SHADER switch draws when it is not on Studio ------------------------
+    // The surfaces table from the material table (sixteen floats a material: albedo 0..2, roughness 3, transmission 5,
+    // opacity 7, emission 8..10). A lamp whose key changes its material's radiance (apply_effects) is not followed.
+    void live_surfaces(const float* pbr, std::size_t floats) {
+        const std::size_t materials = floats/16;
+        std::vector<float> rows(std::max<std::size_t>(materials,1)*8);
+        for (std::size_t m = 0; m < materials; ++m) {
+            const float* v = pbr+m*16;
+            float* o = rows.data()+m*8;
+            const bool solid = v[5] <= 0.f && v[7] >= 1.f;
+            const float brightest = std::max({v[8],v[9],v[10],1.f});
+            for (int c = 0; c < 3; ++c) { o[c] = v[c]; o[4+c] = std::max(v[8+c],0.f)/brightest; }
+            o[3] = solid ? 1.f : std::clamp(std::max(v[7],1.f-v[5]),.08f,.9f);
+            o[7] = std::pow(std::clamp(1.f-v[3],0.f,1.f),1.5f);
+        }
+        gl_.BindBuffer(GL_TEXTURE_BUFFER,live_->surfaces_buffer);
+        gl_.BufferData(GL_TEXTURE_BUFFER,GLsizeiptr(rows.size()*sizeof(float)),rows.data(),GL_DYNAMIC_DRAW);
+        gl_.ActiveTexture(GL_TEXTURE0+unsigned(live_surfaces_unit));
+        gl_.BindTexture(GL_TEXTURE_BUFFER,live_->surfaces);
+        gl_.TexBuffer(GL_TEXTURE_BUFFER,GL_RGBA32F,live_->surfaces_buffer);
+    }
+    // A light's colour times its strength with the Lighting board's mix on it, as upload_lights weighs one.
+    V3 live_light(const StudioLight& light) {
+        auto mix = in_.lighting ? in_.lighting->value(light.profile,light.group) : LightReading::Value{};
+        mix.intensity *= light.intensity_gain;
+        if (const auto level = in_.light_levels.find(light.group); level != in_.light_levels.end()) mix.intensity *= level->second;
+        const double power = light.intensity*mix.intensity;
+        return V3{light.color[0]*power,light.color[1]*power,light.color[2]*power};
+    }
+    // Fills the lamp block when the lamps, their mix or the sky's depth picture changed: every emissive lamp of the house
+    // (after the sun and the wall projector's lamp), one draw a layer.
+    void live_fill_lamps() {
+        auto& live = *live_;
+        std::vector<float> rows;
+        for (std::size_t i = wall_ ? 2 : 1; i < scene_.lights.size(); ++i) {
+            const auto& light = scene_.lights[i];
+            const auto rgb = live_light(light);
+            if (!(rgb[0] > 0. || rgb[1] > 0. || rgb[2] > 0.)) continue;
+            rows.insert(rows.end(),{float(light.position[0]),float(light.position[1]),float(light.position[2]),0.f,
+                                    float(rgb[0]),float(rgb[1]),float(rgb[2]),0.f});
+        }
+        if (live.filled && rows == live.lamp_rows && live.sky_draws == sky_shadow_draws_) return;
+        for (std::size_t i = 0; i < 3; ++i) {
+            live.low[i] = scene_.minimum[i]-.5;
+            live.size[i] = std::max(1.,scene_.maximum[i]-scene_.minimum[i]+1.);
+        }
+        const float none[8]{};
+        gl_.BindBuffer(GL_TEXTURE_BUFFER,live.lamp_buffer);
+        gl_.BufferData(GL_TEXTURE_BUFFER,GLsizeiptr(std::max<std::size_t>(rows.size(),8)*sizeof(float)),
+                       rows.empty() ? none : rows.data(),GL_DYNAMIC_DRAW);
+        gl_.ActiveTexture(GL_TEXTURE0+unsigned(live_lamp_table_unit));
+        gl_.BindTexture(GL_TEXTURE_BUFFER,live.lamp_table);
+        gl_.TexBuffer(GL_TEXTURE_BUFFER,GL_RGBA32F,live.lamp_buffer);
+        gl_.ActiveTexture(GL_TEXTURE0+unsigned(live_sky_compare_unit));
+        gl_.BindTexture(GL_TEXTURE_2D_ARRAY,sky_shadow_);
+        gl_.BindSampler(GLuint(live_sky_compare_unit),live.compare);
+        const GLenum both[2]{GL_COLOR_ATTACHMENT0,GL_COLOR_ATTACHMENT1};
+        gl_.BindFramebuffer(GL_FRAMEBUFFER,live.box_target);
+        gl_.Viewport(0,0,live_box_cells[0],live_box_cells[1]);
+        gl_.Disable(GL_DEPTH_TEST);
+        gl_.Disable(GL_BLEND);
+        gl_.DepthMask(0);
+        gl_.UseProgram(live.lamps.id);
+        live.lamps.integer("uLamps",live_lamp_table_unit);
+        live.lamps.integer("uSkyDepth",live_sky_compare_unit);
+        live.lamps.integer("uLampCount",int(rows.size()/8));
+        gl_.Uniform3f(live.lamps.location("uLampBoxLow"),float(live.low[0]),float(live.low[1]),float(live.low[2]));
+        gl_.Uniform3f(live.lamps.location("uLampBoxSize"),float(live.size[0]),float(live.size[1]),float(live.size[2]));
+        gl_.UniformMatrix4fv(live.lamps.location("uSkyView"),1,GL_FALSE,sky_matrix_.data());
+        live.lamps.scalar("uSkyStep",.5f);
+        for (int layer = 0; layer < live_box_cells[2]; ++layer) {
+            gl_.FramebufferTextureLayer(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,live.box[0],0,layer);
+            gl_.FramebufferTextureLayer(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT1,live.box[1],0,layer);
+            if (!layer) gl_.DrawBuffers(2,both);
+            live.lamps.scalar("uLayer",(float(layer)+.5f)/float(live_box_cells[2]));
+            gl_.DrawArrays(GL_TRIANGLES,0,3);
+        }
+        gl_.DepthMask(GL_TRUE);
+        gl_.Enable(GL_DEPTH_TEST);
+        live.lamp_rows = std::move(rows);
+        live.sky_draws = sky_shadow_draws_;
+        live.filled = true;
+    }
+    // The cartoon's target at this size and sample count: the framebuffer to draw the scene into.
+    GLuint live_cel_target(int width, int height, int requested) {
+        auto& live = *live_;
+        const GLenum both[2]{GL_COLOR_ATTACHMENT0,GL_COLOR_ATTACHMENT1};
+        const bool resized = live.cel_width != width || live.cel_height != height;
+        if (resized) {
+            gl_.BindFramebuffer(GL_FRAMEBUFFER,live.cel_target);
+            for (int i = 0; i < 3; ++i) {
+                gl_.ActiveTexture(GL_TEXTURE0+unsigned(live_paint_unit+i));
+                gl_.BindTexture(GL_TEXTURE_2D,live.cel_textures[std::size_t(i)]);
+                gl_.TexImage2D(GL_TEXTURE_2D,0,GLint(i == 2 ? GL_DEPTH_COMPONENT24 : GL_RGBA8),width,height,0,
+                               i == 2 ? GL_DEPTH_COMPONENT : GL_RGBA,i == 2 ? GL_UNSIGNED_INT : GL_UNSIGNED_BYTE,nullptr);
+                gl_.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+                gl_.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+                gl_.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+                gl_.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+                gl_.FramebufferTexture2D(GL_FRAMEBUFFER,i == 2 ? GL_DEPTH_ATTACHMENT : GL_COLOR_ATTACHMENT0+unsigned(i),GL_TEXTURE_2D,
+                                         live.cel_textures[std::size_t(i)],0);
+            }
+            gl_.DrawBuffers(2,both);
+            if (gl_.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+                throw std::runtime_error("Cannot create the cartoon shader's target");
+            live.cel_width = width;
+            live.cel_height = height;
+        }
+        if (resized || live.cel_requested != requested) {
+            GLint most{};
+            gl_.GetIntegerv(GL_MAX_SAMPLES,&most);
+            live.cel_requested = requested;
+            live.cel_used = std::min(requested,int(most)) >= 2 ? std::min(requested,int(most)) : 0;
+            if (live.cel_used) {
+                gl_.BindFramebuffer(GL_FRAMEBUFFER,live.cel_samples_target);
+                for (int i = 0; i < 3; ++i) {
+                    gl_.BindRenderbuffer(GL_RENDERBUFFER,live.cel_samples[std::size_t(i)]);
+                    gl_.RenderbufferStorageMultisample(GL_RENDERBUFFER,live.cel_used,i == 2 ? GL_DEPTH_COMPONENT24 : GL_RGBA8,width,height);
+                    gl_.FramebufferRenderbuffer(GL_FRAMEBUFFER,i == 2 ? GL_DEPTH_ATTACHMENT : GL_COLOR_ATTACHMENT0+unsigned(i),GL_RENDERBUFFER,
+                                                live.cel_samples[std::size_t(i)]);
+                }
+                gl_.DrawBuffers(2,both);
+                if (gl_.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+                    throw std::runtime_error("Cannot create the cartoon shader's multisample target");
+            }
+        }
+        return live.cel_used ? live.cel_samples_target : live.cel_target;
+    }
+    // One screen as its own quad, over the face its mesh already drew: its picture as the screen's texture holds it (top
+    // row first). A picture kept decoded (sRGB) is shown through the display curve, a video frame as it is.
+    void live_screen(const M4& mvp, const ScreenSurface& surface, Screen which) {
+        const auto& picture = screens_[std::size_t(which)];
+        const double rr = surface.right[0]*surface.right[0]+surface.right[1]*surface.right[1]+surface.right[2]*surface.right[2];
+        const double uu = surface.up[0]*surface.up[0]+surface.up[1]*surface.up[1]+surface.up[2]*surface.up[2];
+        if (!picture.id || !picture.uploaded || !(rr > 0.) || !(uu > 0.)) return;
+        const Prog& program = picture.internal == GL_SRGB8_ALPHA8 ? live_->screen_linear : live_->screen_copy;
+        V3 across{}, down{}, corner{};
+        for (std::size_t i = 0; i < 3; ++i) {
+            across[i] = surface.right[i]/rr;
+            down[i] = -surface.up[i]/uu;
+            corner[i] = surface.center[i]-.5*across[i]-.5*down[i];
+        }
+        gl_.UseProgram(program.id);
+        gl_.ActiveTexture(GL_TEXTURE0+unsigned(live_picture_unit));
+        gl_.BindTexture(GL_TEXTURE_2D,picture.id);
+        program.integer("uPicture",live_picture_unit);
+        program.scalar("uPictureGain",1.f);
+        gl_.UniformMatrix4fv(program.location("uViewProj"),1,GL_FALSE,mvp.data());
+        gl_.Uniform3f(program.location("uScreenCorner"),float(corner[0]),float(corner[1]),float(corner[2]));
+        gl_.Uniform3f(program.location("uScreenAcross"),float(across[0]),float(across[1]),float(across[2]));
+        gl_.Uniform3f(program.location("uScreenDown"),float(down[0]),float(down[1]),float(down[2]));
+        gl_.Uniform4f(program.location("uPictureRect"),0.f,0.f,1.f,1.f);
+        gl_.DrawArrays(GL_TRIANGLE_STRIP,0,4);
+    }
+    // A frame by the base or the cartoon shader, into the feed's target. It reads the sun's depth picture and the sky's as
+    // draw_frame left them, and takes the same passes (the LAYERS switch and the process's own).
+    void draw_live(Target& target, int width, int height, const PhongRasterPlan& plan, const PhongView& camera, bool blur,
+                   const navigation::Signs* signs) {
+        auto& live = *live_;
+        const auto& passes = passes_;
+        const bool cel = panel_.shader == phong_shader_cartoon;
+        const GLenum both[2]{GL_COLOR_ATTACHMENT0,GL_COLOR_ATTACHMENT1}, paint_only[2]{GL_COLOR_ATTACHMENT0,GL_NONE};
+        if (!sky_shadow_ready_) draw_sky_shadow();
+        live_fill_lamps();
+        // The lens pass takes the base shader's light as it takes Studio Phong's; the cartoon has no lens.
+        const bool optical = !cel && passes.optics && lens_ && plan.has_optics;
+        const int samples = passes.msaa ? panel_.samples : 0;
+        const auto view = eye_view(camera.eye,camera.direction,camera.up);
+        const auto mvp = multiply(camera_projection(camera.aspect,camera.fov),view);
+        const GLuint color_target = optical ? lens_->target(width,height) : target.fbo;
+        gl_.BindFramebuffer(GL_FRAMEBUFFER,cel ? live_cel_target(width,height,samples)
+                                               : msaa_.target(color_target,width,height,samples,optical ? GL_RGBA32F : target.format));
+        gl_.Viewport(0,0,width,height);
+        gl_.Enable(GL_DEPTH_TEST);
+        gl_.DepthFunc(GL_LESS);
+        gl_.DepthMask(GL_TRUE);
+        gl_.Disable(GL_BLEND);
+        gl_.ClearColor(.035f,.075f,.12f,1.f);
+        gl_.Clear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
+        if (!cel && passes.sky && passes.background) draw_sky(camera,optical);   // the cartoon's ink pass paints its own sky
+        stamp(3);
+        const Prog& scene = cel ? live.cel : live.base;
+        const auto xyz = [&](const Prog& program, const char* name, const V3& v) {
+            gl_.Uniform3f(program.location(name),float(v[0]),float(v[1]),float(v[2]));
+        };
+        gl_.UseProgram(scene.id);
+        gl_.BindVertexArray(vao_);
+        gl_.ActiveTexture(GL_TEXTURE0+11);
+        gl_.BindTexture(GL_TEXTURE_BUFFER,pose_texture_);
+        bind_pose_buffer();
+        gl_.ActiveTexture(GL_TEXTURE0+unsigned(live_sun_compare_unit));
+        gl_.BindTexture(GL_TEXTURE_2D_ARRAY,shadow_texture_);
+        gl_.BindSampler(GLuint(live_sun_compare_unit),live.compare);
+        scene.integer("uPoseRows",11);
+        scene.integer("uSurfaces",live_surfaces_unit);
+        scene.integer("uSunShadowMap",live_sun_compare_unit);
+        scene.integer("uLampLight",live_lamp_light_unit);
+        scene.integer("uLampAim",live_lamp_aim_unit);
+        if (scene_.phong_led >= 0) {
+            scene.integer("uPhongLedOn",scene_.phong_led);
+            for (std::size_t i = 0; i < in_.digits.size(); ++i)
+                scene.integer(("uPhongDigits["+std::to_string(i)+"]").c_str(),int(in_.digits[i]));
+        }
+        gl_.UniformMatrix4fv(scene.location("uViewProj"),1,GL_FALSE,mvp.data());
+        gl_.UniformMatrix4fv(scene.location("uSunShadow"),1,GL_FALSE,sun_.data());
+        xyz(scene,"uEye",camera.eye);
+        xyz(scene,"uLampBoxLow",live.low);
+        xyz(scene,"uLampBoxPerMetre",V3{1./live.size[0],1./live.size[1],1./live.size[2]});
+        scene.scalar("uHazeDensity",.004f);
+        scene.scalar("uShadowNormalOffset",.03f);
+        const auto travel = sun_direction();
+        xyz(scene,"uSunDir",V3{-travel[0],-travel[1],-travel[2]});
+        xyz(scene,"uSunColor",scene_.lights.empty() ? V3{} : live_light(scene_.lights.front()));
+        xyz(scene,"uSkyUp",V3{.30,.38,.52});
+        xyz(scene,"uSkyDown",V3{.10,.09,.08});
+        xyz(scene,"uHazeColor",cel ? V3{.74,.86,.97} : V3{.55,.66,.80});
+        scene.scalar("uExposure",float(std::exp2(camera.exposure)));
+        scene.scalar("uSunShadowLayer",0.f);
+        scene.scalar("uShadowBias",.0005f);
+        scene.scalar("uLampBounce",.2f);
+        scene.integer("uShadowEnabled",passes.shadows);
+        scene.integer("uEnableSpecular",passes.specular);
+        scene.integer("uSkyLight",passes.sky && passes.skylight);
+        scene.integer("uLampsEnabled",passes.direct);
+        scene.integer("uGlow",passes.emission);
+        scene.integer("uStudioAlbedoOnly",!passes.lighting);
+        if (cel) {
+            gl_.Uniform2f(scene.location("uBands"),.2f,.62f);
+            xyz(scene,"uShadeTint",V3{.42,.40,.66});
+            xyz(scene,"uMidTint",V3{.80,.80,.86});
+            xyz(scene,"uLitTint",V3{1.08,1.04,.94});
+            scene.scalar("uPunch",1.35f);
+            scene.scalar("uHatch",.07f);
+        } else scene.integer("uLinearOutput",optical);
+        scene.scalar("uSolid",1.f);
+        const auto& solids = filtered_draws(plan) ? visible_ : opaque_;
+        gl_.BindBuffer(GL_DRAW_INDIRECT_BUFFER,filtered_draws(plan) ? visible_draws_ : draws_);
+        if (!solids.empty()) gl_.MultiDrawArraysIndirect(GL_TRIANGLES,nullptr,GLsizei(solids.size()),0);
+        if (cel) gl_.DrawBuffers(2,paint_only);    // what follows paints over the picture and leaves the cells alone
+        if (!optical) {
+            // The screens, each its own quad on the cheapest program for it. Under a lens they are left as their
+            // surface's glow: a display picture has no place in the lens pass's scene light.
+            gl_.Enable(GL_POLYGON_OFFSET_FILL);
+            gl_.PolygonOffset(-2.f,-4.f);
+            gl_.DepthFunc(GL_LEQUAL);
+            gl_.DepthMask(0);
+            if (scene_.lab_tv) live_screen(mvp,*scene_.lab_tv,Screen::lab_tv);
+            if (scene_.projection) live_screen(mvp,*scene_.projection,Screen::blueprint);
+            if (scene_.light_profile) live_screen(mvp,*scene_.light_profile,Screen::light_profile);
+            if (scene_.hdr_monitors[0]) live_screen(mvp,*scene_.hdr_monitors[0],Screen::hdr_linear);
+            if (scene_.hdr_monitors[1]) live_screen(mvp,*scene_.hdr_monitors[1],Screen::hdr_display);
+            gl_.DepthMask(GL_TRUE);
+            gl_.DepthFunc(GL_LESS);
+            gl_.Disable(GL_POLYGON_OFFSET_FILL);
+        }
+        if (const GLsizei glass = passes.glass ? prepare_glass(plan,camera.eye,camera.direction) : 0) {
+            gl_.UseProgram(scene.id);
+            scene.scalar("uSolid",0.f);
+            gl_.BindBuffer(GL_DRAW_INDIRECT_BUFFER,glass_draws_);
+            gl_.Enable(GL_BLEND);
+            gl_.BlendFunc(GL_ONE,GL_ONE_MINUS_SRC_ALPHA);
+            gl_.DepthMask(0);
+            gl_.MultiDrawArraysIndirect(GL_TRIANGLES,nullptr,glass,0);
+            gl_.DepthMask(GL_TRUE);
+            gl_.Disable(GL_BLEND);
+        }
+        if (signs && signs->count) draw_signs(*signs,mvp,width,height);
+        if (cel) gl_.DrawBuffers(2,both);
+        stamp(4);
+        if (cel) {
+            if (live.cel_used) {
+                // Paint and cells are resolved one at a time; the depth goes with the first.
+                gl_.BindFramebuffer(GL_READ_FRAMEBUFFER,live.cel_samples_target);
+                gl_.BindFramebuffer(GL_DRAW_FRAMEBUFFER,live.cel_target);
+                for (unsigned i = 0; i < 2; ++i) {
+                    const GLenum one = GL_COLOR_ATTACHMENT0+i;
+                    gl_.ReadBuffer(one);
+                    gl_.DrawBuffers(1,&one);
+                    gl_.BlitFramebuffer(0,0,width,height,0,0,width,height,GL_COLOR_BUFFER_BIT|(i ? 0u : unsigned(GL_DEPTH_BUFFER_BIT)),
+                                        GL_NEAREST);
+                }
+                gl_.ReadBuffer(GL_COLOR_ATTACHMENT0);
+                gl_.DrawBuffers(2,both);
+            }
+            stamp(5);
+            // The ink pass: the paint with lines on outlines, creases and part boundaries, into the feed's target.
+            gl_.BindFramebuffer(GL_FRAMEBUFFER,target.fbo);
+            gl_.Viewport(0,0,width,height);
+            gl_.Disable(GL_DEPTH_TEST);
+            gl_.DepthMask(0);
+            gl_.UseProgram(live.ink.id);
+            for (int i = 0; i < 3; ++i) {
+                gl_.ActiveTexture(GL_TEXTURE0+unsigned(live_paint_unit+i));
+                gl_.BindTexture(GL_TEXTURE_2D,live.cel_textures[std::size_t(i)]);
+            }
+            live.ink.integer("uPaint",live_paint_unit);
+            live.ink.integer("uCells",live_cells_unit);
+            live.ink.integer("uDepth",live_depth_unit);
+            gl_.Uniform2f(live.ink.location("uPixel"),1.f/float(width),1.f/float(height));
+            gl_.Uniform2f(live.ink.location("uPlanes"),.055f,175.f);     // camera_projection's near and far
+            live.ink.scalar("uLine",1.f);
+            live.ink.scalar("uWobble",.8f);
+            live.ink.scalar("uBoil",0.f);
+            live.ink.scalar("uInkReach",16.f);
+            live.ink.scalar("uCellInk",.5f);
+            xyz(live.ink,"uInk",V3{.06,.05,.10});
+            xyz(live.ink,"uSkyLow",V3{.74,.88,.98});
+            xyz(live.ink,"uSkyHigh",V3{.22,.52,.95});
+            gl_.DrawArrays(GL_TRIANGLES,0,3);
+            gl_.DepthMask(GL_TRUE);
+            gl_.Enable(GL_DEPTH_TEST);
+        } else {
+            msaa_.resolve(color_target,width,height,optical);
+            stamp(5);
+            if (optical) {
+                const CameraOptics optics{plan.optics[0],plan.optics[1],plan.optics[2],plan.optics[3],plan.optics[4],plan.optics[5],
+                                          plan.optics[6],plan.optics[7]};
+                lens_->expose(target.fbo,optics,camera.fov,camera.exposure,blur && passes.blur,false);
+                gl_.Enable(GL_DEPTH_TEST);
+            }
+        }
+        gl_.BindFramebuffer(GL_FRAMEBUFFER,target.fbo);
+        gl_.UseProgram(phong_);
     }
 
     // The heavens' sky behind the scene: the atmosphere board's texture. Without one the frame keeps its clear colour.
@@ -3055,6 +3501,8 @@ void main() {
     V3 shadow_sun_direction_{};
     std::optional<V3> sun_base_color_;
     std::unique_ptr<CameraLensPass> lens_;
+    std::unique_ptr<LiveShaders> live_;       // the base and cartoon shaders, when the package carries them
+    std::uint64_t sky_shadow_draws_{};        // how many times the sky's depth picture has been drawn
     std::unique_ptr<Prog> sky_program_, sign_program_;
     navigation::Signs atlas_page_{};
     GLuint sign_texture_{};
