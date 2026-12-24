@@ -345,16 +345,17 @@ int32_t lift_kit(NodusHeadlessGraph* g, const std::string& name) {
 }
 
 // How the link a kit's orders go over is held, which says how each of its roots is made: offered over the same hub, held the same way.
+// How the link a kit goes over is held. Copies: opening a root adds to the very lists these were found in.
 struct KitLink {
-    const NodusHeadlessGraph::LinkOfferRecord* offer = nullptr;
-    const NodusHeadlessGraph::LinkDialRecord* dial = nullptr;
-    const NodusHeadlessGraph::LinkHostRecord* host = nullptr;
+    std::optional<NodusHeadlessGraph::LinkOfferRecord> offer;
+    std::optional<NodusHeadlessGraph::LinkDialRecord> dial;
+    std::optional<NodusHeadlessGraph::LinkHostRecord> host;
 };
 bool kit_link(NodusHeadlessGraph* top, const std::string& link, KitLink& how, std::string& why) {
-    for (const auto& o : top->link_offers) if (o.id == link) how.offer = &o;
+    for (const auto& o : top->link_offers) if (o.id == link) how.offer = o;
     if (!how.offer) { why = "link " + link + " is not one this instance offers over a hub"; return false; }
-    for (const auto& r : top->link_dials) if (r.id == link) how.dial = &r;
-    for (const auto& r : top->link_hosts) if (r.id == link) how.host = &r;
+    for (const auto& r : top->link_dials) if (r.id == link) how.dial = r;
+    for (const auto& r : top->link_hosts) if (r.id == link) how.host = r;
     if (!how.host && !(how.dial && how.dial->transport == "udp-host")) { why = "link " + link + " is not held in a way a root can copy"; return false; }
     return true;
 }

@@ -362,6 +362,10 @@ int main(int argc, char** argv) {
             const int32_t whole_root = nodus_headless_canvas_root_module(whole);
             const int32_t cn = put_table(whole, "narrow inside", narrow), cw = put_table(whole, "widen inside", widen), cl = put_table(whole, "narrow last", narrow);
             put_edge(whole, cn, 1, cw, 0); put_edge(whole, cw, 1, cl, 0); put_edge(whole, cl, 1, whole_root, whole_out);
+            // A second way through, so that the kit has two roots: given5 -> widen beside -> (wire) -> narrow beside -> also -> made5
+            const int32_t whole_also = nodus_headless_declare_canvas_port(whole, "also", GP_CANVAS_PORT_OUT, 0);
+            const int32_t cb = put_table(whole, "narrow beside", narrow);
+            put_edge(whole, cb, 1, whole_root, whole_also);
             CHECK(nodus_headless_row_canvas(home, carrier, 0) == whole);
             // given3 -> widen outside -> (wire) -> narrow inside -> widen inside -> narrow last -> made -> made3
             const int32_t given3 = nodus_headless_declare_canvas_port(home, "given3", GP_CANVAS_PORT_IN, 0), made3 = nodus_headless_declare_canvas_port(home, "made3", GP_CANVAS_PORT_OUT, 0);
@@ -372,6 +376,15 @@ int main(int argc, char** argv) {
             const int32_t wired = nodus_headless_connect_across(home, feeder, 1, whole, cn, 0, "", &wire, why, sizeof(why));
             CHECK(wired >= 0);
             put_edge(home, carrier, row_ports, root, made3);
+            const int32_t given5 = nodus_headless_declare_canvas_port(home, "given5", GP_CANVAS_PORT_IN, 0), made5 = nodus_headless_declare_canvas_port(home, "made5", GP_CANVAS_PORT_OUT, 0);
+            const int32_t beside = table("widen beside", widen);
+            lay(root, given5, beside, 0);
+            CHECK(nodus_headless_connect_across(home, beside, 1, whole, cb, 0, "", &wire, why, sizeof(why)) >= 0);
+            put_edge(home, carrier, row_ports + 1, root, made5);
+            Stream side{"given5", "made5", 1};
+            for (int k = 0; k < 20; ++k) beat(side, true);
+            empty_out(side, 4000);
+            CHECK(side.sent > 0 && side.came == side.sent && !side.wrong);
 
             Stream car{"given3", "made3", 2};
             for (int k = 0; k < 20; ++k) beat(car, true);
@@ -394,7 +407,7 @@ int main(int argc, char** argv) {
                 if (ws[0] == nodus::work::kKitRefused || (ws[0] == nodus::work::kKitLaid && ws[1] == ws[2])) break;
             }
             std::printf("the kit carried whole: stage %d, %d roots, %d linked %s\n", ws[0], ws[1], ws[2], said);
-            CHECK(ws[0] == nodus::work::kKitLaid && ws[1] == 1 && ws[2] == 1 && !ws[3]);      // one root: the wire in and the cable out share it, one each way
+            CHECK(ws[0] == nodus::work::kKitLaid && ws[1] == 2 && ws[2] == 2 && !ws[3]);      // two roots: each wire in shares one with a cable out, one each way
             const auto through = [&](Stream& s) {      // one tensor, in to out: the ticks it takes
                 empty_out(s, 4000);
                 feed(s);
@@ -422,6 +435,11 @@ int main(int argc, char** argv) {
             CHECK(car.came == car.sent && !car.wrong && car.came > here + 250);  // every one came back, through the other instance
             std::printf("the kit carried whole handed over (asked: %d): %d sent, %d came, %d wrong\n", over, car.sent, car.came, car.wrong);
             const int ticks_away = through(car);
+            const int side_here = side.came;
+            for (int k = 0; k < 200; ++k) { beat(side, true); std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+            empty_out(side, 8000);
+            CHECK(side.came == side.sent && !side.wrong && side.came > side_here + 150);      // the second root carries its own way through
+            std::printf("the second root, handed over: %d sent, %d came, %d wrong\n", side.sent, side.came, side.wrong);
             std::printf("one tensor in to out through the carried canvas: %d ticks at home, %d ticks through the other instance\n", ticks_home, ticks_away);
 
             const int32_t back = nodus_headless_hand_kit(home, "rows", whole_key, 0, why, sizeof(why));
