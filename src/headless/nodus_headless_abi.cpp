@@ -215,6 +215,13 @@ struct NodusHeadlessGraph {
         int32_t hand = 0, left = 0;
     };
     std::vector<KitWait> kit_waits;
+    // Kits handed over to another instance, each with its roots' links, so that a boundary sees a root lost without
+    // reading every planter: kept by change_hands, found once after a load. What a kit that came home by itself says
+    // until it is handed over again. Held under kit_mu.
+    struct KitAway { std::string link; uint64_t key = 0; std::vector<std::string> roots; bool stays = false; };
+    std::vector<KitAway> kits_away;
+    bool kits_away_known = false;
+    std::map<uint64_t, std::string> kit_notes;
     // The copies of this whole instance that are being made or run (nodus_headless_copy.inl); while one's canvas is
     // written, what is this process's own (links, hub offers, contract ports) is left out of the save.
     std::vector<std::shared_ptr<InstanceCopy>> copies;

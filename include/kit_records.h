@@ -129,6 +129,7 @@ struct Kit {
     bool handed = false;                 // the group's cables are on the roots and its tables stopped: the other side runs it
     bool local = false;                  // its place is this instance: the kit's table is laid in the group's own canvas, with no roots
     bool lifted = false;                 // asked to be taken back
+    bool stays = false;                  // handed over, it stays so when a root loses its link; otherwise it comes home at once
     bool carried = false;                // a table carried whole with its canvas; `parcel` and `more` are its row libraries' sources
     std::vector<std::vector<uint8_t>> more;
     // not saved: where it stands
@@ -147,7 +148,7 @@ struct KitPlantSettings {
             w.u(k.ends.size());
             for (const auto& e : k.ends) { w.u(uint32_t(e.module), 4); w.u(uint32_t(e.contact), 4); w.u(e.output, 1); }
             const bool wired = std::any_of(k.ends.begin(), k.ends.end(), [](const KitEnd& e) { return !e.inner.empty(); });
-            w.blob(k.parcel); w.blob(k.plan.encode()); w.u(uint32_t(k.handed) | uint32_t(k.local) << 1 | uint32_t(k.carried) << 2 | uint32_t(wired) << 3, 1); w.u(k.lifted, 1);
+            w.blob(k.parcel); w.blob(k.plan.encode()); w.u(uint32_t(k.handed) | uint32_t(k.local) << 1 | uint32_t(k.carried) << 2 | uint32_t(wired) << 3 | uint32_t(k.stays) << 4, 1); w.u(k.lifted, 1);
             if (k.carried) {
                 w.u(k.more.size());
                 for (const auto& p : k.more) w.blob(p);
@@ -169,7 +170,7 @@ struct KitPlantSettings {
             k.parcel = r.blob();
             if (k.parcel.empty() || !k.plan.decode(r.blob())) return false;
             bool wired = false;
-            { const uint64_t f = r.u(1); k.handed = (f & 1) != 0; k.local = (f & 2) != 0; k.carried = (f & 4) != 0; wired = (f & 8) != 0; }
+            { const uint64_t f = r.u(1); k.handed = (f & 1) != 0; k.local = (f & 2) != 0; k.carried = (f & 4) != 0; wired = (f & 8) != 0; k.stays = (f & 16) != 0; }
             k.lifted = r.u(1) != 0;
             if (k.carried) for (uint64_t p = 0, c = r.u(); p < c && r.ok && c <= 4096; ++p) k.more.push_back(r.blob());
             if (wired) for (auto& e : k.ends) { e.outer = r.str(); e.outer_contact = int32_t(r.u(4)); e.inner = r.str(); e.inner_contact = int32_t(r.u(4)); }

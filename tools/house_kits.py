@@ -9,6 +9,8 @@ builder in between, outside the house's ticks. From the house's own machine only
                          {"do": "make", "canvas": n, "tables": [..][, "link": id]}   no link: a kit whose place is this instance,
                                                                                     its table laid beside the group in its own canvas
                          {"do": "hand" | "back" | "lift", "kit": "<16 hex>"[, "link": id]}
+                                                                          a kit handed over comes home by itself when one of its
+                                                                          roots loses its link; "stay": true with "hand" leaves it
                          {"do": "state"}                                   the build in hand
 """
 from __future__ import annotations
@@ -126,13 +128,13 @@ class Kits:
         threading.Thread(target=work, daemon=True).start()
         return job
 
-    def hand(self, what, link, kit):
+    def hand(self, what, link, kit, stay=False):
         if not isinstance(kit, str) or not NAME.fullmatch(kit) or (link and (not isinstance(link, str) or not LINK.fullmatch(link))):
             raise Refused(400, "Name the kit")
         # A kit's key is its own; without the link it was planted for, each link that could hold it is asked, then this instance's own.
         said = "No link holds that kit"
         for each in [link] if link else [found["link"] for found in self.links()["links"]] + [""]:
-            status, value, said = self.ask({"hand": 2, "back": 3, "lift": 4}[what], each, struct.pack("<Q", int(kit, 16)))
+            status, value, said = self.ask({"hand": 7 if stay else 2, "back": 3, "lift": 4}[what], each, struct.pack("<Q", int(kit, 16)))
             if status == 1:
                 done = {"done": what, "kit": kit, "link": each}
                 if value == 2:      # its cables are not empty: the house waits for them and changes hands then, or refuses after a while
@@ -151,7 +153,7 @@ class Kits:
                 return self.make_whole(body.get("canvas"), body.get("tables"), body.get("link"))
             return self.make(body.get("canvas"), body.get("tables"), body.get("link"))
         if what in ("hand", "back", "lift"):
-            return self.hand(what, body.get("link"), body.get("kit"))
+            return self.hand(what, body.get("link"), body.get("kit"), body.get("stay") is True)
         if what == "state":
             return {"job": self.job}
         raise Refused(400, "Ask for links, to make, hand, back, lift, or for the state")

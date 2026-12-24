@@ -97,7 +97,7 @@ int main(int argc, char** argv) {
     };
     const auto step = [&] {
         nodus_headless_step(home, 1. / 60.);
-        nodus_headless_step(away, 1. / 60.);
+        if (away) nodus_headless_step(away, 1. / 60.);
         uint64_t h = 0;
         for (size_t n = 0; nodus_headless_canvas_port_consume(home, "made", &h, sizeof(h), &n) && h; h = 0) {
             std::vector<double> v(16);
@@ -260,7 +260,7 @@ int main(int argc, char** argv) {
         const auto beat = [&](Stream& s, bool give_one) {
             if (give_one) feed(s);
             nodus_headless_step(home, 1. / 60.);
-            nodus_headless_step(away, 1. / 60.);
+            if (away) nodus_headless_step(away, 1. / 60.);
             uint64_t h = 0;
             for (size_t n = 0; nodus_headless_canvas_port_consume(home, s.out, &h, sizeof(h), &n) && h; h = 0) {
                 std::vector<double> v(16);
@@ -561,6 +561,35 @@ int main(int argc, char** argv) {
             empty_out(by, 4000);
             CHECK(by.came == by.sent && !by.wrong);
             std::printf("the kit with a wire of bytes taken back: %d sent, %d came, %d wrong\n", by.sent, by.came, by.wrong);
+            // 9: handed over again, and the other instance is gone (its links with it). The kit comes home by itself and
+            // goes on here. Not when a page is written: that page shows the other instance.
+            if (argc != 4) {
+                CHECK(nodus_headless_hand_kit(home, "rows", bytes_key, 1, why, sizeof(why)) != 0);
+                for (int k = 0; k < 4000; ++k) {
+                    beat(by, true);
+                    nodus_headless_kit_state(home, "rows", which, nullptr, ws, said, sizeof(said));
+                    if (ws[3] == 1) break;
+                }
+                for (int k = 0; k < 100; ++k) { beat(by, true); std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+                empty_out(by, 8000);
+                CHECK(ws[3] == 1 && by.came == by.sent && !by.wrong);
+                nodus_headless_destroy(away);
+                away = nullptr;
+                int ticks = 0;
+                for (; ticks < 20000; ++ticks) {
+                    beat(by, false); std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    nodus_headless_kit_state(home, "rows", which, nullptr, ws, said, sizeof(said));
+                    if (ws[3] == 0) break;
+                }
+                CHECK(ws[3] == 0 && !paused_in(home, bearer) && std::strstr(said, "came home by itself"));
+                const int lost_before = by.came;
+                for (int k = 0; k < 100; ++k) beat(by, true);
+                empty_out(by, 4000);
+                CHECK(by.came == by.sent && !by.wrong && by.came >= lost_before + 100);
+                CHECK(tensors() <= before + 2);      // nothing of the kit's is left over; counted here, since what this instance
+                                                     // goes on asking the other one (its graph, its hub) now waits on dead links
+                std::printf("the other instance gone: the kit came home after %d ticks (%s); then %d sent, %d came, %d wrong\n", ticks, said, by.sent, by.came, by.wrong);
+            }
         }
     }
 
@@ -576,10 +605,10 @@ int main(int argc, char** argv) {
         CHECK(has("kit " + nodus::work::kit_name(key)));      // its table, in the other instance's graph
     }
     const int after = tensors();
-    CHECK(after <= before + 2);
+    CHECK(after <= before + 2 || !away);
     std::printf("tensors before %d, after %d; %d sent, %d came, %d wrong\n", before, after, sent, came, wrong);
     std::printf("kit_test: %d failures\n", failures);
-    nodus_headless_destroy(away);
+    if (away) nodus_headless_destroy(away);
     nodus_headless_destroy(home);
     return failures ? 1 : 0;
 }

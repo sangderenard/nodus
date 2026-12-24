@@ -94,6 +94,7 @@ enum class Op : uint32_t {
     //   b = 2, 3, 4  text: the link (empty for a kit of this instance); data = the kit's key (u64). Hands it over, takes it back, takes it back and has its
     //          table stopped there (nodus_headless_hand_kit). value 1 = done, 2 = it waits for its cables to empty (text:
     //          for what); where the group is, is the kit's own (the canvas it was planted from).
+    //   b = 7  as b = 2, and the kit stays handed over when a root loses its link; after b = 2 it comes home by itself.
     // After a refusal, UTF-8 text: why.
     Kit = 21,
 };

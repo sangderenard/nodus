@@ -372,6 +372,10 @@ NODUS_HEADLESS_API int32_t nodus_headless_kit_state(NodusHeadlessGraph* g, const
 // other instance, or on its way to or from it, is not seen, and is lost with the cables' move.
 // The group may be in any canvas of the tree (its Kit.place); its roots stand in that canvas. The planter and the link's
 // hub offers are the top canvas's.
+// A kit handed over is run by the other instance only while every one of its roots is linked: when one loses its link the
+// kit comes home by itself at the next boundary (its cables back on the group, its tables running), and
+// nodus_headless_kit_state says so; what was on its way there or back is lost. hand = 3 hands it over to stay instead:
+// it is left as it is when a root is lost. A kit saved while handed over comes home when its canvas is loaded.
 // A kit of this instance (link ""): hand = 1 plugs the group's cables into its table's ports and stops the group's tables; 0 puts
 // them back, and the table stays laid, ready; 2 is 0, and its table is stopped.
 NODUS_HEADLESS_API int32_t nodus_headless_hand_kit(NodusHeadlessGraph* g, const char* link_id, uint64_t key, int32_t hand,

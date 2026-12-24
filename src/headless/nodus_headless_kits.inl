@@ -103,6 +103,7 @@ void see_kits(NodusHeadlessGraph* top, const std::map<NodusHeadlessGraph*, int32
             nodus::canvas_hook::TimingKit seen;
             seen.canvas = ordinals.at(canvas); seen.tables = k.tables; seen.stage = k.stage; seen.handed = k.handed; seen.lifted = k.lifted;
             seen.name = nodus::work::kit_name(k.key); seen.peer = hub; seen.said = k.said.substr(0, 400);
+            if (seen.said.empty()) { std::lock_guard<std::mutex> lock(top->kit_mu); if (const auto note = top->kit_notes.find(k.key); note != top->kit_notes.end()) seen.said = note->second; }
             if (k.local) {   // its table is in the group's own canvas, and it has got as far as that table is there
                 seen.local = 1; seen.table = module_by_label(canvas, "kit " + seen.name);
                 if (seen.table < 0) seen.stage = nodus::work::kKitPlanned;
@@ -634,6 +635,7 @@ extern "C" int32_t nodus_headless_kit_state(NodusHeadlessGraph* g, const char* l
             if (w.state == "waiting") hands = w.hand == 1 ? 2 : 3;
             told = w.why;
         }
+        if (told.empty()) if (const auto note = top->kit_notes.find(k.key); note != top->kit_notes.end()) told = note->second;
     }
     if (out_key) *out_key = k.key;
     if (out6) { const int32_t v[6] = {int32_t(k.stage), int32_t(roots.size()), up, hands, k.lifted, int32_t(k.tables.size())}; std::copy(v, v + 6, out6); }
@@ -725,15 +727,75 @@ bool change_hands(NodusHeadlessGraph* top, NodusHeadlessGraph* canvas, nodus::wo
     if (lift) k.lifted = true;
     else if (hand) k.lifted = false;
     if (!write_kits(top, at.table, s)) { why = "the planter would not take the change"; return false; }
+    std::erase_if(top->kits_away, [&](const auto& a) { return a.key == k.key; });
+    if (k.handed && !k.local) {
+        NodusHeadlessGraph::KitAway away{at.link, k.key, {}, k.stays};
+        for (const auto& p : k.plan.ports) if (std::find(away.roots.begin(), away.roots.end(), p.link) == away.roots.end()) away.roots.push_back(p.link);
+        top->kits_away.push_back(std::move(away));
+        top->kit_notes.erase(k.key);
+    }
     std::fprintf(stderr, "[kit] %s %s\n", nodus::work::kit_name(k.key).c_str(), hand ? "handed over: its cables are on the roots" : lift ? "taken back and lifted" : "taken back");
     return true;
 }
 
 // Each boundary while kits wait to change hands: when the cables that move are empty, the change; when the time is up, the
 // refusal. Either way the supply is let through again. Asked every 4 ticks, as the replacement of rows is.
+// A kit handed over is run by the other instance only while every root is linked. One lost, the kit comes home at the
+// next boundary: its cables go back to the group and its tables run again, with no wait, since nothing can be used up
+// over a lost link. What was on its way there or back is lost. A kit handed over to stay (hand_kit, 3) is left as it is.
+// After a load the links are not up yet, so a kit saved while handed over comes home too.
+void bring_lost_kits_home(NodusHeadlessGraph* top) {
+    if (!top->kits_away_known) {
+        top->kits_away_known = true;
+        for (int32_t m = 0, n = nodus_headless_get_module_count(top); m < n; ++m) {
+            const std::string label = label_of(top, m);
+            nodus::work::KitPlantSettings s;
+            if (label.rfind("kits to ", 0) != 0 || row_of(top, m, "nodus.kit.plant") != 0 || !read_kits(top, m, s)) continue;
+            for (const auto& k : s.kits) {
+                if (!k.handed || k.local) continue;
+                NodusHeadlessGraph::KitAway away{label.substr(8), k.key, {}, k.stays};
+                for (const auto& p : k.plan.ports) if (std::find(away.roots.begin(), away.roots.end(), p.link) == away.roots.end()) away.roots.push_back(p.link);
+                top->kits_away.push_back(std::move(away));
+            }
+        }
+    }
+    std::vector<std::pair<NodusHeadlessGraph::KitAway, std::string>> lost;
+    for (const auto& a : top->kits_away) {
+        if (a.stays) continue;
+        const auto gone = std::find_if(a.roots.begin(), a.roots.end(), [](const std::string& r) { return !linked(r); });
+        if (gone != a.roots.end()) lost.emplace_back(a, *gone);
+    }
+    if (lost.empty()) return;
+    PolicySuspension held;
+    const PolicyTopology topology(top, held);
+    if (!held.ok) return;      // tried again at the next boundary
+    for (const auto& [a, root] : lost) {
+        const auto same = [&](const auto& w) { return w.key == a.key && w.link == a.link; };
+        nodus::work::KitPlantSettings s;
+        KitAt at;
+        NodusHeadlessGraph* canvas = nullptr;
+        std::string why;
+        if (!find_kit(top, a.link, a.key, s, at) || nodus_headless_find_place(top, s.kits[at.index].place.c_str(), &canvas) < 0 || !canvas) why = "the kit or its canvas is gone";
+        else {
+            auto& k = s.kits[at.index];
+            held.hold(canvas);
+            if (!held.ok) return;
+            for (const auto& w : top->kit_waits)      // a change it waited for is withdrawn, and its supply let through
+                if (same(w) && w.state == "waiting") { pinch_supply(top, topology, kit_cables(canvas, k, w.hand == 1).fed, false); wires_waiting(top, k, true, false); }
+            std::erase_if(top->kit_waits, same);
+            change_hands(top, canvas, s, at, 0, why);
+        }
+        std::erase_if(top->kits_away, [&](const auto& x) { return x.key == a.key; });      // home, or not to be tried every boundary
+        top->kit_notes[a.key] = why.empty() ? "came home by itself at tick " + std::to_string(top->tick_id) + ": root " + root + " lost its link; what was on its way there or back is lost"
+                                            : "root " + root + " lost its link and the kit could not come home: " + why;
+        std::fprintf(stderr, "[kit] %s %s\n", nodus::work::kit_name(a.key).c_str(), top->kit_notes[a.key].c_str());
+    }
+}
+
 void serve_kits(NodusHeadlessGraph* top) {
     if (top->parent) return;
     std::lock_guard<std::mutex> lock(top->kit_mu);
+    bring_lost_kits_home(top);
     bool due = false;
     for (const auto& w : top->kit_waits) due = due || (w.state == "waiting" && (top->tick_id >= w.deadline || (top->tick_id - w.begun) % 4 == 0));
     if (!due) return;
@@ -788,8 +850,13 @@ extern "C" int32_t nodus_headless_hand_kit(NodusHeadlessGraph* g, const char* li
     auto& k = s.kits[at.index];
     NodusHeadlessGraph* canvas = nullptr;
     if (nodus_headless_find_place(top, k.place.c_str(), &canvas) < 0 || !canvas) return fail("the group's canvas is gone");
-    const int32_t how = hand == 1 ? 1 : hand == 2 ? 2 : 0;
+    const int32_t how = hand == 1 || hand == 3 ? 1 : hand == 2 ? 2 : 0;
     const bool over = how == 1;
+    if (over && k.stays != (hand == 3)) {
+        k.stays = hand == 3;
+        if (!write_kits(top, at.table, s)) return fail("the planter would not take the change");
+        for (auto& a : top->kits_away) if (a.key == key) a.stays = k.stays;
+    }
     const auto same = [&](const NodusHeadlessGraph::KitWait& w) { return w.key == key && w.link == link_id; };
     // Asked the same again while it waits: the wait goes on.
     for (const auto& w : top->kit_waits)
@@ -872,9 +939,9 @@ int32_t run_kit_request(NodusHeadlessGraph* g, const char* port, const nodus::ca
         return planter;
     }
     uint64_t key = 0;
-    if (h.b < 2 || h.b > 4 || lines.empty() || h.data_bytes != 8) { said = "a link and a kit's key"; return -1; }
+    if (((h.b < 2 || h.b > 4) && h.b != 7) || lines.empty() || h.data_bytes != 8) { said = "a link and a kit's key"; return -1; }
     std::memcpy(&key, data, 8);
-    const int32_t ok = nodus_headless_hand_kit(g, lines[0].c_str(), key, h.b == 2 ? 1 : h.b == 3 ? 0 : 2, why, sizeof(why));
+    const int32_t ok = nodus_headless_hand_kit(g, lines[0].c_str(), key, h.b == 2 ? 1 : h.b == 3 ? 0 : h.b == 7 ? 3 : 2, why, sizeof(why));
     said = why;
     return ok == 2 ? 2 : ok ? 1 : -1;      // 2: it waits for its cables to empty
 }
