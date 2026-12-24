@@ -281,20 +281,42 @@ int32_t lay_carried(NodusHeadlessGraph* g, const std::string& hub, const std::st
         if (!laid) { why = "root " + port.link + " could not be joined to " + port.inner; return -1; }
         if (port.output && !port.bytes) gp_canvas_set_module_batch(g->ctx, end, int32_t(port.slots));
     }
+    // Capacity (kit_records.h): a wire this machine cannot lay (it carries GPU memory and there is none here, or a table
+    // at its end is not here) does not refuse the kit. It stays unlaid, and the tables at its ends stand stopped.
+    size_t unlaid = 0;
+    std::string first_unlaid;
+    std::set<std::pair<NodusHeadlessGraph*, int32_t>> starved;
     for (const auto& x : plan.wires) {
         NodusHeadlessGraph *from = nullptr, *to = nullptr;
         const int32_t fm = inside(x.from, &from), tm = inside(x.to, &to);
         NodusCableContract c{};
         char said[256] = {};
-        if (fm < 0 || tm < 0 || !nodus_cable_contract_parse(x.contract.c_str(), &c, said, sizeof(said))) { why = "a wire inside it could not be laid: " + x.from + " > " + x.to; return -1; }
-        const int32_t wire = x.joined ? nodus_headless_join_wire(from, fm, x.from_contact, to, tm, x.to_contact, &c.fifo)
-                                      : nodus_headless_connect_across(from, fm, x.from_contact, to, tm, x.to_contact, "", &c.fifo, said, sizeof(said));
-        c.plugged = 1;
-        if (wire < 0 || !nodus_headless_set_wire_contract(g, wire, &c)) { why = "a wire inside it could not be laid: " + x.from + " > " + x.to; return -1; }
+        std::string reason;
+        if (fm < 0 || tm < 0) reason = "a table at its end is not here";
+        else if (!nodus_cable_contract_parse(x.contract.c_str(), &c, said, sizeof(said))) reason = std::string("its contract cannot be read: ") + said;
+        else {
+            const int32_t wire = x.joined ? nodus_headless_join_wire(from, fm, x.from_contact, to, tm, x.to_contact, &c.fifo)
+                                          : nodus_headless_connect_across(from, fm, x.from_contact, to, tm, x.to_contact, "", &c.fifo, said, sizeof(said));
+            c.plugged = 1;
+            if (wire < 0) reason = c.fifo.backend_type == GP_MEM_BACKEND_VULKAN && (!from->vulkan_backend || !to->vulkan_backend) ? "it carries GPU memory, and this machine has none"
+                                 : said[0] ? std::string(said) : std::string("its ends would not join");
+            else if (!nodus_headless_set_wire_contract(g, wire, &c)) reason = "its contract would not be set";
+        }
+        if (reason.empty()) continue;
+        ++unlaid;
+        if (fm >= 0) starved.insert({from, fm});
+        if (tm >= 0) starved.insert({to, tm});
+        if (first_unlaid.empty()) first_unlaid = x.from + " > " + x.to + ": " + reason;
+        std::fprintf(stderr, "[kit] %s: the wire %s (contact %d) > %s (contact %d) is not laid here: %s\n", label.c_str(), x.from.c_str(), x.from_contact, x.to.c_str(), x.to_contact, reason.c_str());
     }
     nodus_headless_set_module_exec_mode(g, table, plan.mode); nodus_headless_set_module_free_clock(g, table, plan.clock); nodus_headless_set_module_exec_skip_count(g, table, plan.skip);
     // Dead portions: a table that holds a row this side could not build would run with a hole in it, so it stands stopped.
     size_t dead = 0, in_all = 0;
+    for (const auto& [c, m] : starved) nodus_headless_set_module_paused(c, m, 1);
+    if (unlaid) {
+        why = std::to_string(unlaid) + " of " + std::to_string(plan.wires.size()) + " wires inside are not laid here, and the " + std::to_string(starved.size()) + " tables at their ends stand stopped (first: " + first_unlaid + ")";
+        if (why.size() > 420) why = why.substr(0, 420);
+    }
     if (!absent.empty()) {
         const PolicyTopology tree(top_of(g), held);
         for (auto* c : tree.canvases) {
@@ -312,7 +334,7 @@ int32_t lay_carried(NodusHeadlessGraph* g, const std::string& hub, const std::st
         }
         std::string names;
         for (const auto& a : absent) if (names.size() < 200) names += (names.empty() ? "" : ", ") + a;
-        why = std::to_string(dead) + " of " + std::to_string(in_all) + " tables stand stopped here: they hold rows that could not be built here (" + names + ")";
+        why = std::to_string(dead) + " of " + std::to_string(in_all) + " tables stand stopped here: they hold rows that could not be built here (" + names + ")" + (why.empty() ? "" : "; " + why);
     }
     std::fprintf(stderr, "[kit] %s laid here whole: %zu rows, %zu row libraries, %zu roots over %s\n", label.c_str(), plan.rows.size(), plan.needs.size(), plan.ports.size(), hub.c_str());
     return table;
