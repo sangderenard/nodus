@@ -111,8 +111,9 @@ public:
             if (w.part >= parts) { if (k.wants.empty() && !k.lifted && k.stage < kKitBuilt) { w.part = 0; k.stage = kKitBuilt; } continue; }
             const TensorBytes named = name(k.key), part = name(k.part_key(w.part));
             if (k.lifted) {
-                if (k.stage == kKitLifted || k.stage == kKitPlanned) continue;
+                if (!k.wipe && (k.stage == kKitLifted || k.stage == kKitPlanned)) continue;
                 kind = kLift; item.definition = kLiftKit; item.inputs = {named};
+                if (k.wipe) item.inputs.push_back(name(1));      // cleared: taken out of the other canvas
             } else if (k.stage == kKitRefused) continue;
             else if (k.stage >= kKitBuilt && !k.wants.empty()) { k.stage = kKitAsked; continue; }      // it has grown since
             else if (k.stage >= kKitBuilt) {
@@ -171,7 +172,12 @@ private:
                 k.stage = kKitRefused; k.said = says.empty() ? what : says.substr(0, 2000);
                 std::fprintf(stderr, "[kit planter] kit %s: %s\n", kit_name(k.key).c_str(), k.said.c_str());
             };
-            if (w.kind == kLift) { if (out.status == kRowDone) k.stage = kKitLifted; }
+            if (w.kind == kLift) {
+                if (out.status == kRowDone) {
+                    k.stage = kKitLifted;
+                    if (k.wipe) { k.wipe = false; k.said = says.empty() ? "cleared there" : says.substr(0, 400); std::fprintf(stderr, "[kit planter] kit %s: %s\n", kit_name(k.key).c_str(), k.said.c_str()); }
+                }
+            }
             else if (k.lifted) {}
             else if (w.kind == kAskBuilt || w.kind == kSendSource) {
                 // Built there: the next source is asked after, and with the last one the kit is built.

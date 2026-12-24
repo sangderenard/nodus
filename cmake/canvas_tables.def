@@ -118,6 +118,7 @@ EXPORTS
     gp_canvas_set_templates_dir
     gp_canvas_set_thread_manager_mode
     gp_canvas_suspend_workers
+    gp_canvas_remove_last_module
     gp_canvas_resume_workers
     gp_canvas_set_persistent_workers
     gp_canvas_set_thread_manager_paused

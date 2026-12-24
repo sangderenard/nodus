@@ -14,6 +14,9 @@
 //               A third input (U64[1]) asks only whether it stands: the plan is then its head (KitPlan::head), nothing
 //               is laid from it, and kRowMissing says the kit's table is not there.
 //   kLiftKit    inputs: the key. The kit's table is stopped there; a later kLayKit starts it again.
+//               With a second input it is cleared (owner, 2026-12-24: "the common connection gets the signal from the
+//               home canvas to clear its canvas"): its table and its roots' tables are taken out of that canvas, and a
+//               later kLayKit lays it from nothing.
 // A kit carried whole (owner, 2026-12-23: "nodus can fuse canvases, all the problems we have can be shifted to the right
 // ports ... not all ports are the same") is a table as it stands, with the canvas its canvas row holds: nothing is compiled
 // together, and nothing inside it changes when it runs. Its plan names the table's rows and each row library the canvas
@@ -150,6 +153,7 @@ struct Kit {
     bool handed = false;                 // the group's cables are on the roots and its tables stopped: the other side runs it
     bool local = false;                  // its place is this instance: the kit's table is laid in the group's own canvas, with no roots
     bool lifted = false;                 // asked to be taken back
+    bool wipe = false;                   // lifted, and to be cleared from the other instance's canvas; false again once it is
     bool stays = false;                  // handed over, it stays so when a root loses its link; otherwise it comes home at once
     bool carried = false;                // a table carried whole with its canvas; `parcel` and `more` are its row libraries' sources
     std::vector<std::vector<uint8_t>> more;
@@ -178,7 +182,7 @@ struct KitPlantSettings {
             w.u(k.ends.size());
             for (const auto& e : k.ends) { w.u(uint32_t(e.module), 4); w.u(uint32_t(e.contact), 4); w.u(e.output, 1); }
             const bool wired = std::any_of(k.ends.begin(), k.ends.end(), [](const KitEnd& e) { return !e.inner.empty(); });
-            w.blob(k.parcel); w.blob(k.plan.encode()); w.u(uint32_t(k.handed) | uint32_t(k.local) << 1 | uint32_t(k.carried) << 2 | uint32_t(wired) << 3 | uint32_t(k.stays) << 4 | uint32_t(!k.wants.empty()) << 5 | uint32_t(!k.made.empty()) << 6, 1); w.u(k.lifted, 1);
+            w.blob(k.parcel); w.blob(k.plan.encode()); w.u(uint32_t(k.handed) | uint32_t(k.local) << 1 | uint32_t(k.carried) << 2 | uint32_t(wired) << 3 | uint32_t(k.stays) << 4 | uint32_t(!k.wants.empty()) << 5 | uint32_t(!k.made.empty()) << 6 | uint32_t(k.wipe) << 7, 1); w.u(k.lifted, 1);
             if (k.carried) {
                 w.u(k.more.size());
                 for (const auto& p : k.more) w.blob(p);
@@ -205,7 +209,7 @@ struct KitPlantSettings {
             k.parcel = r.blob();
             if (!k.plan.decode(r.blob())) return false;
             bool wired = false, packing = false, named = false;
-            { const uint64_t f = r.u(1); k.handed = (f & 1) != 0; k.local = (f & 2) != 0; k.carried = (f & 4) != 0; wired = (f & 8) != 0; k.stays = (f & 16) != 0; packing = (f & 32) != 0; named = (f & 64) != 0; }
+            { const uint64_t f = r.u(1); k.handed = (f & 1) != 0; k.local = (f & 2) != 0; k.carried = (f & 4) != 0; wired = (f & 8) != 0; k.stays = (f & 16) != 0; packing = (f & 32) != 0; named = (f & 64) != 0; k.wipe = (f & 128) != 0; }
             if (k.parcel.empty() && !packing) return false;
             k.lifted = r.u(1) != 0;
             if (k.carried) for (uint64_t p = 0, c = r.u(); p < c && r.ok && c <= 4096; ++p) k.more.push_back(r.blob());

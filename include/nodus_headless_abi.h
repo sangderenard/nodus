@@ -385,6 +385,9 @@ NODUS_HEADLESS_API int32_t nodus_headless_kit_state(NodusHeadlessGraph* g, const
 // A kit of this instance (link ""): hand = 1 plugs the group's cables into its table's ports and stops the group's tables; 0 puts
 // them back, and the table stays laid, ready; 2 is 0, and its table is stopped.
 // hand = 4 forgets a lifted kit: its record leaves the planter, with the sources and the state it held.
+// hand = 5 clears a lifted kit from the other instance: its table there is taken out of that canvas with everything under
+// it and the tables of its roots (nodus_headless_remove_last_module there; a table laid after it keeps it standing,
+// stopped). The kit stays planted here, lifted: handed over again, it is laid there again from nothing.
 NODUS_HEADLESS_API int32_t nodus_headless_hand_kit(NodusHeadlessGraph* g, const char* link_id, uint64_t key, int32_t hand,
                                                    char* error, int32_t error_capacity);
 // Linked instances looking at each other's graphs (include/graph_peer.h), on a link whose tables are composed. Sharing is
@@ -453,6 +456,10 @@ NODUS_HEADLESS_API int32_t nodus_headless_insert_row(NodusHeadlessGraph* g, int3
 // A part taken out of a machine: Tool row `row` of the table is removed with its instance. Every cable and direct wire
 // plugged into its own ports is unplugged (what was waiting on it is lost); every one plugged into a later row's ports
 // is re-laid to the same port one row up with the same contract. Row addresses are taken again. 1, or 0 with a reason.
+// A table taken out of its canvas: the canvas's last table leaves with its rows, every canvas its rows hold, every
+// cable plugged into it and every wire that reaches it or anything under it (a wire's number is its place in the tree's
+// list, so later wires move up). Only the last table: see gp_canvas_remove_last_module. At a boundary. 1, or 0 with why.
+NODUS_HEADLESS_API int32_t nodus_headless_remove_last_module(NodusHeadlessGraph* g, char* error, int32_t error_capacity);
 NODUS_HEADLESS_API int32_t nodus_headless_remove_row(NodusHeadlessGraph* g, int32_t module, int32_t row,
                                                      char* error, int32_t error_capacity);
 // When the row ring_controller is registered, the rack also has its ring controller (module_library ring_controller.cpp)

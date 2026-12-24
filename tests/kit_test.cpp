@@ -618,6 +618,50 @@ int main(int argc, char** argv) {
                 const int32_t kept = nodus_headless_find_place(away, (under + "narrow kept").c_str(), &there_a), dead = nodus_headless_find_place(away, (under + "local only").c_str(), &there_b);
                 CHECK(kept >= 0 && dead >= 0 && there_a && there_b && paused_in(there_a, kept) == 0 && paused_in(there_b, dead) == 1);
                 std::printf("capacity: stage %d; there, \"narrow kept\" paused %d and \"local only\" paused %d; %s\n", ws[0], kept >= 0 ? paused_in(there_a, kept) : -1, dead >= 0 ? paused_in(there_b, dead) : -1, said);
+
+                // 8c: cleared. This instance has the other one take the kit out of its canvas: the table and the canvas
+                // under it are gone there, what stood before it still stands, and handed over again it is laid from nothing.
+                const auto table_there = [&](const std::string& label) {
+                    for (int32_t m = 0, n = nodus_headless_get_module_count(away); m < n; ++m) {
+                        GP_CanvasModuleDesc d{};
+                        if (nodus_headless_get_module_desc(away, m, &d) && label == d.label) return m;
+                    }
+                    return -1;
+                };
+                const std::string kit_label = "kit " + nodus::work::kit_name(lack_key);
+                const int32_t tables_there = nodus_headless_get_module_count(away), wires_there = nodus_headless_wire_count(away);
+                CHECK(table_there(kit_label) == tables_there - 1);
+                CHECK(nodus_headless_hand_kit(home, "rows", lack_key, 5, why, sizeof(why)) == 0);      // not while it stands laid
+                CHECK(nodus_headless_hand_kit(home, "rows", lack_key, 2, why, sizeof(why)) != 0);
+                for (int k = 0; k < 20000; ++k) {
+                    beat(by, false);
+                    nodus_headless_kit_state(home, "rows", lack_at, &listed, ws, said, sizeof(said));
+                    if (ws[0] == nodus::work::kKitLifted) break;
+                }
+                CHECK(ws[0] == nodus::work::kKitLifted && table_there(kit_label) >= 0);      // lifted: stopped there, still standing
+                CHECK(nodus_headless_hand_kit(home, "rows", lack_key, 5, why, sizeof(why)) == 1);
+                for (int k = 0; k < 20000; ++k) {
+                    beat(by, false);
+                    nodus_headless_kit_state(home, "rows", lack_at, &listed, ws, said, sizeof(said));
+                    if (std::strstr(said, "cleared")) break;
+                }
+                CHECK(std::strstr(said, "cleared") && table_there(kit_label) < 0 && nodus_headless_get_module_count(away) == tables_there - 1);
+                CHECK(nodus_headless_find_place(away, (under + "narrow kept").c_str(), &there_a) < 0 && nodus_headless_wire_count(away) <= wires_there);
+                std::printf("cleared: %s; the other canvas has %d tables (it had %d)\n", said, nodus_headless_get_module_count(away), tables_there);
+                for (int k = 0; k < 200; ++k) beat(by, true);      // both instances go on running
+                empty_out(by, 8000);
+                CHECK(by.came == by.sent && !by.wrong);
+                // Asked for again: it is no longer lifted, and is being laid there (handing over is asked once it is).
+                CHECK(nodus_headless_hand_kit(home, "rows", lack_key, 1, why, sizeof(why)) == 0 && std::strstr(why, "being laid there again"));
+                for (int k = 0; k < 240000; ++k) {
+                    beat(by, false);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    nodus_headless_kit_state(home, "rows", lack_at, &listed, ws, said, sizeof(said));
+                    if (ws[0] == nodus::work::kKitRefused || ws[0] == nodus::work::kKitLaid) break;
+                }
+                const int32_t again = nodus_headless_find_place(away, (under + "narrow kept").c_str(), &there_a);
+                CHECK(ws[0] == nodus::work::kKitLaid && table_there(kit_label) == tables_there - 1 && again >= 0 && there_a && paused_in(there_a, again) == 0);
+                std::printf("laid again after the clear: stage %d, %d tables there; %s\n", ws[0], nodus_headless_get_module_count(away), said);
             }
             // 9: handed over again, and the other instance is gone (its links with it). The kit comes home by itself and
             // goes on here. Not when a page is written: that page shows the other instance.

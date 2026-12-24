@@ -8,7 +8,7 @@ builder in between, outside the house's ticks. From the house's own machine only
                                                                           and rows with no history are given one first
                          {"do": "make", "canvas": n, "tables": [..][, "link": id]}   no link: a kit whose place is this instance,
                                                                                     its table laid beside the group in its own canvas
-                         {"do": "hand" | "back" | "lift" | "forget", "kit": "<16 hex>"[, "link": id]}
+                         {"do": "hand" | "back" | "lift" | "clear" | "forget", "kit": "<16 hex>"[, "link": id]}
                                                                           a kit handed over comes home by itself when one of its
                                                                           roots loses its link; "stay": true with "hand" leaves it
                          {"do": "state"}                                   the build in hand
@@ -137,7 +137,7 @@ class Kits:
         # A kit's key is its own; without the link it was planted for, each link that could hold it is asked, then this instance's own.
         said = "No link holds that kit"
         for each in [link] if link else [found["link"] for found in self.links()["links"]] + [""]:
-            status, value, said = self.ask({"hand": 7 if stay else 2, "back": 3, "lift": 4, "forget": 8}[what], each, struct.pack("<Q", int(kit, 16)))
+            status, value, said = self.ask({"hand": 7 if stay else 2, "back": 3, "lift": 4, "forget": 8, "clear": 9}[what], each, struct.pack("<Q", int(kit, 16)))
             if status == 1:
                 done = {"done": what, "kit": kit, "link": each}
                 if value == 2:      # its cables are not empty: the house waits for them and changes hands then, or refuses after a while
@@ -155,7 +155,7 @@ class Kits:
             if body.get("form") == "whole":
                 return self.make_whole(body.get("canvas"), body.get("tables"), body.get("link"))
             return self.make(body.get("canvas"), body.get("tables"), body.get("link"))
-        if what in ("hand", "back", "lift", "forget"):
+        if what in ("hand", "back", "lift", "forget", "clear"):
             return self.hand(what, body.get("link"), body.get("kit"), body.get("stay") is True)
         if what == "state":
             return {"job": self.job}

@@ -411,6 +411,31 @@ int32_t lift_kit(NodusHeadlessGraph* g, const std::string& name) {
     return table;
 }
 
+// Hook LiftKit with a = 1 (kit_records.h kLiftKit, cleared): the kit leaves this canvas. Its roots are closed, and its
+// table, the tables of its roots and everything under them are taken out (nodus_headless_remove_last_module), as far as
+// they are the canvas's last tables. One with another's table laid after it stays, stopped. 0, or -1 with why.
+int32_t clear_kit(NodusHeadlessGraph* g, const std::string& name, std::string& why) {
+    if (g->parent) { why = "only a row worker's own canvas holds kits"; return -1; }
+    const std::string label = "kit " + name, roots = "link k" + name.substr(name.size() > 8 ? 8 : 0) + ".";
+    if (module_by_label(g, label) < 0) { why = "it was not here"; return 0; }
+    lift_kit(g, name);
+    PolicySuspension held;
+    held.hold(g);
+    if (!held.ok) { why = "the canvas's workers did not stop"; return -1; }
+    size_t out = 0;
+    for (int32_t last = nodus_headless_get_module_count(g) - 1; last >= 0; last = nodus_headless_get_module_count(g) - 1) {
+        const std::string here = label_of(g, last);
+        if (here != label && here.rfind(roots, 0) != 0) break;
+        char said[256] = {};
+        if (!nodus_headless_remove_last_module(g, said, sizeof(said))) { why = here + " would not leave: " + said; return -1; }
+        ++out;
+    }
+    if (module_by_label(g, label) >= 0) { why = "it stands stopped, and stays: a table laid after it keeps its place"; return 0; }
+    why = "cleared there: " + std::to_string(out) + (out == 1 ? " table" : " tables") + " taken out";
+    std::fprintf(stderr, "[kit] %s cleared from this canvas: %zu tables taken out, %d left\n", label.c_str(), out, nodus_headless_get_module_count(g));
+    return 0;
+}
+
 // How the link a kit's orders go over is held, which says how each of its roots is made: offered over the same hub, held the same way.
 // How the link a kit goes over is held. Copies: opening a root adds to the very lists these were found in.
 struct KitLink {
@@ -979,6 +1004,14 @@ extern "C" int32_t nodus_headless_hand_kit(NodusHeadlessGraph* g, const char* li
     std::lock_guard<std::mutex> lock(top->kit_mu);
     auto& k = s.kits[at.index];
     NodusHeadlessGraph* canvas = nullptr;
+    if (hand == 5) {      // cleared: the planter asks the other instance to take its table out of that canvas
+        if (k.local) return fail("a kit of this instance has no other side to clear");
+        if (k.handed || !k.lifted) return fail("only a lifted kit is cleared from the other side: lift it first");
+        k.wipe = true;
+        if (!write_kits(top, at.table, s)) return fail("the planter would not take the change");
+        std::fprintf(stderr, "[kit] %s to be cleared from %s\n", nodus::work::kit_name(key).c_str(), link_id);
+        return 1;
+    }
     if (hand == 4) {      // forgotten: its record, with its sources and its state, leaves the planter
         if (k.handed || !k.lifted) return fail("only a lifted kit is forgotten: lift it first");
         const auto same_kit = [&](const NodusHeadlessGraph::KitWait& w) { return w.key == key && w.link == link_id; };
@@ -1056,7 +1089,7 @@ int32_t run_kit_request(NodusHeadlessGraph* g, const char* port, const nodus::ca
                         const uint8_t* data, std::string& said) {
     using nodus::canvas_hook::Op;
     if (static_cast<Op>(h.op) == Op::LayKit) return lay_kit(g, port, text, data, h.data_bytes, h.a == 1, said);
-    if (static_cast<Op>(h.op) == Op::LiftKit) return lift_kit(g, text);
+    if (static_cast<Op>(h.op) == Op::LiftKit) return h.a == 1 ? clear_kit(g, text, said) : lift_kit(g, text);
     if (g->parent) { said = "kits are the top canvas's to make"; return -1; }
     std::vector<std::string> lines;
     std::istringstream in(text);
@@ -1094,7 +1127,7 @@ int32_t run_kit_request(NodusHeadlessGraph* g, const char* port, const nodus::ca
     uint64_t key = 0;
     if (((h.b < 2 || h.b > 4) && h.b != 7 && h.b != 8) || lines.empty() || h.data_bytes != 8) { said = "a link and a kit's key"; return -1; }
     std::memcpy(&key, data, 8);
-    const int32_t ok = nodus_headless_hand_kit(g, lines[0].c_str(), key, h.b == 2 ? 1 : h.b == 3 ? 0 : h.b == 7 ? 3 : h.b == 8 ? 4 : 2, why, sizeof(why));
+    const int32_t ok = nodus_headless_hand_kit(g, lines[0].c_str(), key, h.b == 2 ? 1 : h.b == 3 ? 0 : h.b == 7 ? 3 : h.b == 8 ? 4 : h.b == 9 ? 5 : 2, why, sizeof(why));
     said = why;
     return ok == 2 ? 2 : ok ? 1 : -1;      // 2: it waits for its cables to empty
 }

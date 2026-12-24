@@ -81,7 +81,8 @@ enum class Op : uint32_t {
     // Kits (kit_records.h). LayKit and LiftKit are a row worker's, asked on its own hook port "<link>.kits":
     // LayKit: text = the kit's row as built here (a library file); data = its KitPlan. A table "kit <key>" of that one row,
     //   with a cable of its own, over the worker's hub, for each port. Asking again is harmless. value = the table.
-    // LiftKit: text = the kit's name. Its table is stopped. value = the table.
+    // LiftKit: text = the kit's name. Its table is stopped. value = the table. With a = 1 it is cleared instead: taken
+    // out of the canvas with its roots' tables (value 0; the text after says how many).
     // After either result, UTF-8 text: why it was refused.
     LayKit = 19,
     LiftKit = 20,

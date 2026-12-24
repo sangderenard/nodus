@@ -1217,6 +1217,12 @@ static void canvas_destroy_module(GP_CanvasContextImpl* ctx, int module_idx) {
     erase_at(ctx->module_chat_ttl);
     erase_at(ctx->module_uuids);
     erase_at(ctx->module_node_id);
+    // The table's rows themselves (a canvas row's canvas goes with it), and how it ran.
+    erase_at(ctx->module_plugin_instances);
+    erase_at(ctx->module_exec_mode);
+    erase_at(ctx->module_sim_enabled);
+    erase_at(ctx->module_skip);
+    erase_at(ctx->module_stack_snapshot_meta);
     if (ctx->focused_module == module_idx) ctx->focused_module = -1;
     else if (ctx->focused_module > module_idx) --ctx->focused_module;
     if (ctx->selected.module == module_idx) {
@@ -6035,6 +6041,16 @@ extern "C" int gp_canvas_remove_module_row(GP_CanvasContext* ctx_, int module_id
             if (r.kind == ModuleRowKind::Tool) tools.push_back(r.tool);
     }
     sync_module_table_io_layout(ctx, module_idx);
+    return 1;
+}
+
+extern "C" int gp_canvas_remove_last_module(GP_CanvasContext* ctx_) {
+    GP_CanvasContextImpl* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!ctx || ctx->modules.empty()) return 0;
+    const int last = static_cast<int>(ctx->modules.size()) - 1;
+    for (const auto& edge : ctx->edges)
+        if (edge.desc.a_module == last || edge.desc.b_module == last) return 0;
+    canvas_destroy_module(ctx, last);
     return 1;
 }
 

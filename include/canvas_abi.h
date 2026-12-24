@@ -584,6 +584,11 @@ int gp_canvas_move_module_row_ex(GP_CanvasContext* ctx, int module_idx, int from
 // instance (a canvas row keeps its canvas), and the stack runs without it. Moves no cable: the caller unplugs the
 // row's own and re-lays the shifted rows' (nodus_headless_remove_row does). Input and Output rows are not removed.
 int gp_canvas_remove_module_row(GP_CanvasContext* ctx, int module_idx, int row);
+// The canvas's last table taken out, with its rows (a canvas row's canvas with it), its own table and every record kept
+// for it. Only the last: a table's place is part of its rows' keys and of its readers' keys, so taking one out of the
+// middle would move every table after it out from under its cables. Its cables are the caller's to remove first (0 while
+// one is plugged into it); nodus_headless_remove_last_module does that. 1, or 0.
+int gp_canvas_remove_last_module(GP_CanvasContext* ctx);
 // A plugin row made again as `plugin_id` (another version of it) where it stands, at a quiescent boundary: its cables and
 // what waits on them stay, and the new row takes the old one's saved state (serialize / deserialize); what a row does not
 // save starts afresh (out_fresh = 1 when it saves nothing). Refused with the old row left as it was when the row holds a

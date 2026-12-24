@@ -174,7 +174,7 @@ private:
         if (item.inputs.empty() || item.inputs[0].bytes.size() != 8) return kRowWrongOrder;
         const uint64_t key = link::get_le(item.inputs[0].bytes.data(), 8);
         std::vector<uint8_t> ask;
-        if (item.definition == kLiftKit) ask = canvas_hook::request(canvas_hook::Op::LiftKit, item.id, -1, -1, 0, 0, kit_name(key), nullptr, 0);
+        if (item.definition == kLiftKit) ask = canvas_hook::request(canvas_hook::Op::LiftKit, item.id, -1, -1, item.inputs.size() > 1 ? 1 : 0, 0, kit_name(key), nullptr, 0);
         else {
             if (item.inputs.size() < 2) return kRowWrongOrder;
             // A kit compiled as one row has that row's library; one carried whole has a library for each row it needs.

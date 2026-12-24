@@ -6451,6 +6451,49 @@ static void canvases_of(NodusHeadlessGraph* g, std::vector<NodusHeadlessGraph*>&
     }
 }
 
+extern "C" int32_t nodus_headless_remove_last_module(NodusHeadlessGraph* g, char* error, int32_t error_capacity) {
+    const auto fail = [&](const std::string& why) {
+        if (error && error_capacity > 0) std::snprintf(error, static_cast<size_t>(error_capacity), "%s", why.c_str());
+        return 0;
+    };
+    if (!g || !g->ctx) return fail("no canvas");
+    const int32_t module = nodus_headless_get_module_count(g) - 1;
+    if (module < 0) return fail("the canvas has no table");
+    auto* top = tree_top(g);
+    // Every canvas under the table goes with it. Their workers stop here and are not started again.
+    std::vector<NodusHeadlessGraph*> below;
+    for (int32_t r = 0, rows = nodus_headless_get_module_row_count(g, module); r < rows; ++r)
+        if (auto* held = nodus_headless_row_canvas(g, module, r); held && held != g) canvases_of(held, below);
+    const WorkersStand still(g);
+    for (auto* c : below) if (c->ctx && gp_canvas_free_workers_running(c->ctx)) gp_canvas_suspend_workers(c->ctx);
+    const std::set<const NodusHeadlessGraph*> under(below.begin(), below.end());
+    // Wires of the tree that reach the table or anything under it: taken off both ends while both still stand.
+    const auto gone = [&](const NodusHeadlessGraph::TreeWireEnds& w) {
+        return under.count(w.from) || under.count(w.to) || (w.from == g && w.from_module == module) || (w.to == g && w.to_module == module);
+    };
+    for (const auto& w : top->tree_wire_ends) {
+        if (!w.from || !w.to || !gone(w)) continue;
+        if (w.joined) { if (w.to->table && w.to_edge >= 0) gp_table_edge_unshare(w.to->table, w.to_edge); }
+        else if (top->tree_wires && w.edge >= 0)
+            for (auto* end : {w.from, w.to}) if (end->ctx) gp_canvas_remove_tree_wire(end->ctx, top->tree_wires, w.edge);
+    }
+    std::erase_if(top->tree_wire_ends, gone);
+    // Cables plugged into it, last first.
+    for (int32_t e = static_cast<int32_t>(g->edges.size()) - 1; e >= 0; --e) {
+        const auto& d = g->edges[static_cast<size_t>(e)].desc;
+        if ((d.a_module == module || d.b_module == module) && !nodus_headless_remove_edge(g, e)) return fail("a cable at the table would not come out");
+    }
+    for (auto* ports : {&g->input_ports, &g->output_ports})
+        std::erase_if(*ports, [&](const auto& p) { return p.second.module_idx == module; });
+    g->module_identity.erase(module);
+    std::erase_if(g->identity_module, [&](const auto& i) { return i.second == module; });
+    g->row_address_set.erase(module);
+    std::erase(g->hook_refree, module);
+    if (!gp_canvas_remove_last_module(g->ctx)) return fail("the canvas would not let its last table go");
+    sync_ui_edges(g);
+    return 1;
+}
+
 extern "C" int32_t nodus_headless_set_module_identity(NodusHeadlessGraph* g, int32_t module, const char* identity) {
     if (!g || !g->ctx || !identity || !*identity || module < 0 || module >= gp_canvas_get_module_count(g->ctx)) return 0;
     const std::string id = identity;
