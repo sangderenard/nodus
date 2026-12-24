@@ -146,13 +146,25 @@ struct PhongWorkState {
 };
 
 enum PhongAction : std::int32_t { phong_coverage, phong_aa, phong_renderer, phong_redraw, phong_ev, phong_softness,
-                                  phong_lane };
+                                  phong_lane, phong_shader, phong_layers };
+// The SHADER switch: which scene shader draws a feed, and so which buffers its frame needs. Studio is Marble Studio
+// Phong; Base and Cartoon are the live shaders (spectral-analyzer live_*.glsl), drawn only when the package carries
+// them (engine_toy house_compute PHONG_SHADERS is the same list).
+enum PhongShader : std::int64_t { phong_shader_studio, phong_shader_base, phong_shader_cartoon, phong_shader_count };
+// The LAYERS switch's positions: the layer each turns off, by the name the raster row's own switches have; the first
+// turns none off and the last leaves the surfaces' colour alone (engine_toy house_compute PHONG_LAYERS is the same
+// list).
+inline constexpr const char* phong_layer_names[]{"","direct","shadows","specular","skylight","background","sky","blur",
+                                                 "optics","glass","emission","lighting"};
+inline constexpr int phong_layer_count = int(sizeof(phong_layer_names)/sizeof(*phong_layer_names));
 // The feed lanes: one per video feed the board draws (player, studio, map, slime), each with its own settings. The
 // FEED LANE switch picks which lane the knobs show and set; on a switch their servos turn them to that lane's.
 inline constexpr int phong_lanes = 4;
+inline constexpr int phong_lane_fields = 7;    // a lane in the panel's table: the PhongLane members, in order
 struct PhongLane {
     std::int64_t coverage{}, aa{2}, redraw{};
     double ev{}, softness{1.};
+    std::int64_t shader{}, layers{};            // a PhongShader; a position of phong_layer_names
     bool operator==(const PhongLane&) const = default;
 };
 // A servo'd control's speed, travels a second (servo_chip.SERVO_RATE).
@@ -167,8 +179,9 @@ struct PhongPanelState {
     std::uint64_t revision{};
     std::int64_t lane{};                               // the FEED LANE switch
     std::array<PhongLane,phong_lanes> lanes{};          // each feed's settings
-    // Where each knob's servo has got to, 0..1 of its travel, in PhongAction order (lane last).
-    std::array<double,7> knobs{};
+    // Where each knob's servo has got to, 0..1 of its travel, in PhongAction order.
+    std::array<double,9> knobs{};
+    std::int64_t shader{}, layers{};                    // the selected lane's
 };
 inline constexpr double phong_ev_limit = 6., phong_filter_limit = 3.;
 

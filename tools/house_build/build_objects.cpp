@@ -1150,7 +1150,8 @@ void lay_control_desk(HouseBuild& h) {
         const auto found=std::ranges::find(names,action);
         return found==names.end()?-1:int(found-names.begin());
     };
-    const std::array<std::string,7> phong_actions{"coverage","aa","renderer","redraw","ev","softness","lane"};
+    // In PhongAction order (phong_board.h).
+    const std::array<std::string,9> phong_actions{"coverage","aa","renderer","redraw","ev","softness","lane","shader","layers"};
     const std::array<std::string,5> camera_actions{"lens","focus","iris","back","finder"};
     const std::array<std::string,6> light_source_actions{"source_select","source_adjust","source_falloff","source_priority","source_group","source_all"};
     const std::array<std::string,6> blueprint_actions{"map","reference","previous","next","publish","wall"};

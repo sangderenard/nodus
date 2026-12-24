@@ -29,6 +29,10 @@ inline constexpr RenderAsset assets[]{
     {"inventory-materials.txt",true},{"material-library.txt",false},{"material-assignments.bin",false},
     {"studio.vert.glsl",true},{"studio.frag.glsl",true},
     {"camera-optics.txt",false},{"studio-camera-dof.vert.glsl",false},{"studio-camera-dof.frag.glsl",false},
+    // The live shaders the Phong panel's SHADER switch draws with (spectral-analyzer live_*.glsl); a package may have none.
+    {"live_base.vert.glsl",false},{"live_base.frag.glsl",false},{"live_cel.frag.glsl",false},{"live_cel_ink.frag.glsl",false},
+    {"live_fullscreen.vert.glsl",false},{"live_lamps.frag.glsl",false},{"live_screen.vert.glsl",false},
+    {"live_screen_copy.frag.glsl",false},{"live_screen_linear.frag.glsl",false},{"live_screen_layers.frag.glsl",false},
     {"map-screen.bmp",false},{"map-player.bmp",false},{"blueprint-projection.bmp",false},
     // Exact native geometry filter inputs for later arbitrary archived views.
     {"blueprint-geometry-bounds.f64",false},{"blueprint-geometry-layout.f64",false},
