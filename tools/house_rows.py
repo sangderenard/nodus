@@ -228,13 +228,14 @@ class Rows:
         return {"state": "waiting", "rows": value}
 
     def adopt(self, row):
-        """Begin the history of a row that has none, from its source as it is, before anything is edited."""
+        """Give the library the house runs its place in the row's history, from its source as it is, before anything is
+        edited or sent elsewhere. The builder does nothing to a library that has its place already. A source can have a
+        history while the running library, built before histories were kept, has none: so the library is what is asked."""
         found = self.running(row)
         main = self.main(found)
-        if not self.history(main):
-            done = self.build_tool(main, "--adopt=" + found["library"])
-            if done.returncode:
-                raise Refused(503, "Its history could not be started: " + done.stderr.strip()[:300])
+        done = self.build_tool(main, "--adopt=" + found["library"])
+        if done.returncode:
+            raise Refused(503, "Its history could not be started: " + done.stderr.strip()[:300])
         return {"state": "adopted"}
 
     def state(self, row):

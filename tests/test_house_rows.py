@@ -63,7 +63,9 @@ class RowsTest(unittest.TestCase):
         if words[1] == "--sources":
             said = f"{self.source.as_posix()}\n{self.shared.as_posix()}\n"
         elif words[1].startswith("--adopt="):
-            self.record("lamp-1.dll", "found running")
+            # As the real builder: a library that has its place in the history already is left alone.
+            if not any(v["library"] == "lamp-1.dll" for v in self.rows.history(self.source)):
+                self.record("lamp-1.dll", "found running")
         elif b"broken" in self.source.read_bytes():
             return SimpleNamespace(returncode=1, stdout="lamp.cpp(1): error C1: broken [x]\nlamp.cpp(1): error C1: broken [x]\n", stderr="")
         else:
