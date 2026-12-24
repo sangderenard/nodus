@@ -146,7 +146,7 @@ struct PhongWorkState {
 };
 
 enum PhongAction : std::int32_t { phong_coverage, phong_aa, phong_renderer, phong_redraw, phong_ev, phong_softness,
-                                  phong_lane, phong_shader, phong_layers };
+                                  phong_lane, phong_shader, phong_layers, phong_marks };
 // The SHADER switch: which scene shader draws a feed, and so which buffers its frame needs. Studio is Marble Studio
 // Phong; Base and Cartoon are the live shaders (spectral-analyzer live_*.glsl), drawn only when the package carries
 // them (engine_toy house_compute PHONG_SHADERS is the same list).
@@ -157,14 +157,34 @@ enum PhongShader : std::int64_t { phong_shader_studio, phong_shader_base, phong_
 inline constexpr const char* phong_layer_names[]{"","direct","shadows","specular","skylight","background","sky","blur",
                                                  "optics","glass","emission","lighting"};
 inline constexpr int phong_layer_count = int(sizeof(phong_layer_names)/sizeof(*phong_layer_names));
+// The MARKS switch's positions: what the cartoon shader draws its shade with. `mix` is how much of each of its eight
+// marks (pen strokes, dots, big dots, leopard, cheetah, zebra, tiger, giraffe: spectral-analyzer live_cel.frag.glsl);
+// `by_part` gives each part one mark drawn from the mix, otherwise they lie together; `strength` is how dark they are.
+// engine_toy house_compute PHONG_MARKS is the same list.
+struct PhongMarkMix { float mix[8]; bool by_part; float strength; };
+inline constexpr PhongMarkMix phong_mark_mixes[]{
+    {{0.f,1.f,.6f,0.f,0.f,0.f,0.f,0.f},false,.3f},     // Dots: dots with big dots over them
+    {{0.f,1.f,0.f,0.f,0.f,0.f,0.f,0.f},false,.3f},     // Fine dots
+    {{0.f,0.f,1.f,0.f,0.f,0.f,0.f,0.f},false,.3f},     // Big dots
+    {{1.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f},false,.2f},     // Strokes
+    {{0.f,0.f,0.f,1.f,0.f,0.f,0.f,0.f},false,.35f},    // Leopard
+    {{0.f,0.f,0.f,0.f,1.f,0.f,0.f,0.f},false,.35f},    // Cheetah
+    {{0.f,0.f,0.f,0.f,0.f,1.f,0.f,0.f},false,.35f},    // Zebra
+    {{0.f,0.f,0.f,0.f,0.f,0.f,1.f,0.f},false,.35f},    // Tiger
+    {{0.f,0.f,0.f,0.f,0.f,0.f,0.f,1.f},false,.35f},    // Giraffe
+    {{1.f,4.f,1.5f,1.f,1.f,1.f,1.f,1.f},true,.3f},     // Menagerie: every part its own, mostly dots
+    {{0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f},false,0.f},     // Plain: no marks
+};
+inline constexpr int phong_mark_count = int(sizeof(phong_mark_mixes)/sizeof(*phong_mark_mixes));
 // The feed lanes: one per video feed the board draws (player, studio, map, slime), each with its own settings. The
 // FEED LANE switch picks which lane the knobs show and set; on a switch their servos turn them to that lane's.
 inline constexpr int phong_lanes = 4;
-inline constexpr int phong_lane_fields = 7;    // a lane in the panel's table: the PhongLane members, in order
+inline constexpr int phong_lane_fields = 8;    // a lane in the panel's table: the PhongLane members, in order
 struct PhongLane {
     std::int64_t coverage{}, aa{2}, redraw{};
     double ev{}, softness{1.};
     std::int64_t shader{}, layers{};            // a PhongShader; a position of phong_layer_names
+    std::int64_t marks{};                       // a position of phong_mark_mixes
     bool operator==(const PhongLane&) const = default;
 };
 // A servo'd control's speed, travels a second (servo_chip.SERVO_RATE).
@@ -180,8 +200,8 @@ struct PhongPanelState {
     std::int64_t lane{};                               // the FEED LANE switch
     std::array<PhongLane,phong_lanes> lanes{};          // each feed's settings
     // Where each knob's servo has got to, 0..1 of its travel, in PhongAction order.
-    std::array<double,9> knobs{};
-    std::int64_t shader{}, layers{};                    // the selected lane's
+    std::array<double,10> knobs{};
+    std::int64_t shader{}, layers{}, marks{};           // the selected lane's
 };
 inline constexpr double phong_ev_limit = 6., phong_filter_limit = 3.;
 

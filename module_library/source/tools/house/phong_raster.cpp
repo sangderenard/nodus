@@ -585,13 +585,15 @@ struct PanelSettings {
     bool narrow_redraw{};
     int shader{};     // a PhongShader: which scene shader draws the feed
     int layers{};     // a position of phong_layer_names: the layer the LAYERS switch turns off (0: none)
+    int marks{};      // a position of phong_mark_mixes: what the cartoon shader draws its shade with
 };
 PanelSettings lane_settings(const PhongPanelState& panel, int lane) {
     if (!panel.revision) return {0.,1.,false,phong_sample_counts[2],false};   // the board's own starting positions
     const auto& l = panel.lanes[std::size_t(std::clamp(lane,0,phong_lanes-1))];
     return {l.ev,l.softness,l.coverage != 0,phong_sample_counts[std::clamp<std::int64_t>(l.aa,0,3)],l.redraw != 0,
             int(std::clamp<std::int64_t>(l.shader,0,phong_shader_count-1)),
-            int(std::clamp<std::int64_t>(l.layers,0,phong_layer_count-1))};
+            int(std::clamp<std::int64_t>(l.layers,0,phong_layer_count-1)),
+            int(std::clamp<std::int64_t>(l.marks,0,phong_mark_count-1))};
 }
 
 // What Light says (the old LightReading): its state and source mix, read against its sources.
@@ -971,6 +973,7 @@ struct DrawRequest {
     bool panorama_preview{};
     bool static_background{};     // an archive exposure excludes current occupants
     int shader{};                 // a PhongShader a direct view asks for (phong_raster_draw_one); a feed's is its lane's
+    int marks{};                  // and a position of phong_mark_mixes, likewise
 };
 
 // Process-wide diagnostic settings, read once on the raster lane. They never
@@ -1646,9 +1649,11 @@ void main() {
         if (request.panorama) panel_.full_shadows=!request.panorama_preview;
         // The SHADER and LAYERS switches are a live feed's: a still, a panorama and a scene-linear exposure are always
         // the whole of Marble Studio Phong.
-        if (request.feed < 0 || request.panorama || request.linear) panel_.shader = panel_.layers = 0;
-        if (request.feed < 0 && !request.panorama && !request.linear)
+        if (request.feed < 0 || request.panorama || request.linear) panel_.shader = panel_.layers = panel_.marks = 0;
+        if (request.feed < 0 && !request.panorama && !request.linear) {
             panel_.shader = std::clamp(request.shader,0,int(phong_shader_count)-1);
+            panel_.marks = std::clamp(request.marks,0,phong_mark_count-1);
+        }
         if (panel_.layers > 0) passes_.off(phong_layer_names[panel_.layers]);
         double ev = request.ev;
         if (plan.present) ev = plan.exposure; else if (in_.have_lanes) ev += panel_.exposure_trim;
@@ -3191,12 +3196,11 @@ void main(){
             xyz(scene,"uMidTint",V3{.80,.80,.86});
             xyz(scene,"uLitTint",V3{1.08,1.04,.94});
             scene.scalar("uPunch",1.35f);
-            // The shade is drawn with marks (live_cel.frag.glsl): pen strokes, dots, big dots, leopard, cheetah, zebra,
-            // tiger, giraffe. Each part takes one from this mix, mostly dots.
-            static constexpr float marks[8]{1.f,4.f,1.5f,1.f,1.f,1.f,1.f,1.f};
-            for (int i = 0; i < 8; ++i) scene.scalar(("uShadeMarks["+std::to_string(i)+"]").c_str(),marks[i]);
-            scene.integer("uMarkByCell",1);
-            scene.scalar("uHatch",.3f);
+            // The shade is drawn with marks: the MARKS switch's mix (phong_mark_mixes) of live_cel.frag.glsl's eight.
+            const auto& marks = phong_mark_mixes[std::clamp(panel_.marks,0,phong_mark_count-1)];
+            for (int i = 0; i < 8; ++i) scene.scalar(("uShadeMarks["+std::to_string(i)+"]").c_str(),marks.mix[i]);
+            scene.integer("uMarkByCell",marks.by_part);
+            scene.scalar("uHatch",marks.strength);
             scene.scalar("uHatchPitch",std::max(3.f,7.f*detail));     // seven pixels at 720 lines
             scene.scalar("uBigDots",5.f);                             // the big dots: five times that
             scene.scalar("uMarkSize",.3f);                            // an animal mark, metres
@@ -5620,6 +5624,7 @@ std::vector<float> phong_raster_draw_one(const PhongRasterSettings& settings, in
             r.fov = view.fov;
             r.ev = std::log2(std::max(view.exposure,1e-6));
             r.shader = view.shader;
+            r.marks = view.marks;
             r.linear = view.shader == int(phong_shader_studio);
             r.changed = true;
             r.fallback_samples = 0;

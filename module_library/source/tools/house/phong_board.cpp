@@ -581,9 +581,10 @@ private:
         auto& lane = *columns<std::int64_t>(table,"lane");
         auto& shader = *columns<std::int64_t>(table,"shader");
         auto& layers = *columns<std::int64_t>(table,"layers");
-        // per lane: coverage, aa, redraw, ev, softness, shader, layers
+        auto& marks = *columns<std::int64_t>(table,"marks");
+        // per lane: coverage, aa, redraw, ev, softness, shader, layers, marks
         auto* lanes = columns<double>(table,"lanes",phong_lane_fields*phong_lanes);
-        auto* knobs = columns<double>(table,"knobs",9);
+        auto* knobs = columns<double>(table,"knobs",10);
         auto* profile = columns<double>(table,"profile",6);
         auto* digits = columns<std::int64_t>(table,"digit_mask",30);
         if (!started_) {
@@ -593,7 +594,7 @@ private:
             for (int k = 0; k < phong_lanes; ++k) {
                 const PhongLane d{};
                 const double init[phong_lane_fields]{double(d.coverage),double(d.aa),double(d.redraw),d.ev,d.softness,
-                                                     double(d.shader),double(d.layers)};
+                                                     double(d.shader),double(d.layers),double(d.marks)};
                 std::copy_n(init,phong_lane_fields,lanes+phong_lane_fields*k);
             }
             std::fill_n(profile,6,-1.);
@@ -633,9 +634,10 @@ private:
                 setting = double(steps ? std::clamp<std::int64_t>(at+steps,0,detents-1) : (at+1)%detents);
                 break;
             }
-            case phong_shader: case phong_layers: {
-                auto& setting = settings[control.action == phong_shader ? 5 : 6];
-                const int detents = control.action == phong_shader ? int(phong_shader_count) : phong_layer_count;
+            case phong_shader: case phong_layers: case phong_marks: {
+                auto& setting = settings[control.action == phong_shader ? 5 : control.action == phong_layers ? 6 : 7];
+                const int detents = control.action == phong_shader ? int(phong_shader_count)
+                                  : control.action == phong_layers ? phong_layer_count : phong_mark_count;
                 const auto at = std::clamp<std::int64_t>(std::llround(setting),0,detents-1);
                 setting = double(steps ? std::clamp<std::int64_t>(at+steps,0,detents-1) : (at+1)%detents);
                 break;
@@ -660,11 +662,13 @@ private:
         softness = settings[4];
         shader = std::clamp<std::int64_t>(std::llround(settings[5]),0,phong_shader_count-1);
         layers = std::clamp<std::int64_t>(std::llround(settings[6]),0,phong_layer_count-1);
+        marks = std::clamp<std::int64_t>(std::llround(settings[7]),0,phong_mark_count-1);
         // Each knob's servo turns it toward its setting's travel, at the servo's rate; without a clock it is there.
-        const double target[9]{double(coverage != 0),double(aa)/3.,double(renderer != 0),double(redraw != 0),
+        const double target[10]{double(coverage != 0),double(aa)/3.,double(renderer != 0),double(redraw != 0),
                                (1.+ev/phong_ev_limit)*.5,softness/phong_filter_limit,double(lane)/(phong_lanes-1),
-                               double(shader)/(phong_shader_count-1),double(layers)/(phong_layer_count-1)};
-        for (int i = 0; i < 9; ++i) {
+                               double(shader)/(phong_shader_count-1),double(layers)/(phong_layer_count-1),
+                               double(marks)/(phong_mark_count-1)};
+        for (int i = 0; i < 10; ++i) {
             if (!clock_seen_ || !std::isfinite(knobs[i])) { knobs[i] = target[i]; continue; }
             const double reach = phong_servo_rate*dt;
             knobs[i] += std::clamp(target[i]-knobs[i],-reach,reach);
@@ -689,13 +693,15 @@ private:
         state.lane = lane;
         state.shader = shader;
         state.layers = layers;
+        state.marks = marks;
         for (int k = 0; k < phong_lanes; ++k) {
             const auto* l = lanes+phong_lane_fields*k;
             state.lanes[k] = {std::llround(l[0]),std::llround(l[1]),std::llround(l[2]),l[3],l[4],
                               std::clamp<std::int64_t>(std::llround(l[5]),0,phong_shader_count-1),
-                              std::clamp<std::int64_t>(std::llround(l[6]),0,phong_layer_count-1)};
+                              std::clamp<std::int64_t>(std::llround(l[6]),0,phong_layer_count-1),
+                              std::clamp<std::int64_t>(std::llround(l[7]),0,phong_mark_count-1)};
         }
-        std::copy_n(knobs,9,state.knobs.begin());
+        std::copy_n(knobs,10,state.knobs.begin());
         if (std::memcmp(&state,&panel_,sizeof(state))) {
             state.revision = panel_.revision+1;
             if (port.publish(port.host,2,&state,sizeof(state))) panel_ = state;
