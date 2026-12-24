@@ -81,6 +81,9 @@ struct Reading {
         std::string name, peer, said;
     };
     std::vector<Kit> kits;
+    // A copy of this whole instance as a process of its own (kit_records.h CopyStage), as far as it has really got.
+    struct Copy { int stage{}, rows{}, done{}, built{}, pid{}; bool child{}; std::string name, said; };
+    std::vector<Copy> copies;
     // The tables a unit stands for, and the unit: what gold bands mark.
     std::vector<char> gold() const {
         std::vector<char> on(tables.size(), 0);
@@ -174,6 +177,7 @@ inline Reading read(const nodus::canvas_hook::TimingSnapshot& s) {
         kit.stage = int(k.stage); kit.handed = k.handed != 0; kit.lifted = k.lifted != 0; kit.local = k.local != 0; kit.table = k.table >= 0 ? at(k.canvas, k.table) : -1; kit.name = k.name; kit.peer = k.peer; kit.said = k.said;
         out.kits.push_back(std::move(kit));
     }
+    for (const auto& c : s.copies) out.copies.push_back({int(c.stage), int(c.libraries), int(c.done), int(c.built), int(c.pid), c.child != 0, c.name, c.said});
     double all = double(s.wires_meter_ns) + (s.canvas_meter_ns.empty() ? 0. : double(s.canvas_meter_ns[0]));
     for (std::size_t t = 0; t < s.tables.size() && s.tables[t].head.canvas == 0; ++t) {
         all += measuring[t] + double(s.tables[t].head.runs) * s.clock_ns;

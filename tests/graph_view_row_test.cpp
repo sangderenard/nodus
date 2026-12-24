@@ -47,6 +47,10 @@ std::vector<std::uint8_t> snapshot(std::uint64_t tag) {
     hook::TimingKit kit;
     kit.canvas = 1; kit.tables = {5, 6, 7, 8}; kit.ends = {{5, 0, 1, 0, ticks * 3}, {8, 1, 1, 0, ticks * 3}, {6, 0, 1, 1, ticks}};   // root 0 carries an input and the output; root 1 an input only kit.stage = 4; kit.handed = 1; kit.name = "00aa"; kit.peer = "up";
     s.kits.push_back(kit);
+    // A copy of the whole instance: its rows built again, its canvas written, not yet started.
+    hook::TimingCopy copy;
+    copy.stage = 2; copy.libraries = 6; copy.done = 6; copy.built = 5; copy.name = "twin";
+    s.copies.push_back(copy);
     s.wires.push_back({0, 2, 7, 1, 4, 2, 1});
     s.wire_readings.push_back({ticks, ticks, ticks, ticks * 8, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, true, false, false});
     s.canvas_meter_ns = {1000, 1000};

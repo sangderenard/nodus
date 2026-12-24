@@ -707,6 +707,7 @@ private:
             for (const auto& e : k.ends) buds_now += e.up ? '1' : '0';
             buds_now += "\n";
         }
+        for (const auto& c : g->copies) buds_now += "@" + c.name + char('0' + c.stage) + std::to_string(c.done) + "\n";
         if (buds_now != bud_key_) {
             bud_key_ = buds_now;
             buds_ = buds_of(*g, *shape_);
@@ -770,7 +771,7 @@ private:
             if (s.stages[i][2] < 1) continue;
             const Color ink{b.ink[0], b.ink[1], b.ink[2], 1};
             for (const auto& [p, born] : b.dots) if (born <= grown) { const V q = seen(p + (b.seat + (p - b.mid) * .26f - p) * shrunk); s.disc(q[0], q[1], 2.4f - 1.2f * shrunk, ink); }
-            if ((b.hint || grown >= .62f) && (b.unit || b.kit || focused || buds_.size() <= 4)) { const V q = seen(b.unit ? b.seat : b.mid); label(b.name, q[0] - s.width(b.name) / 2, q[1] - 14, white); }
+            if ((b.hint || grown >= .62f) && (b.unit || b.kit || b.copy || focused || buds_.size() <= 4)) { const V q = seen(b.unit ? b.seat : b.mid); label(b.name, q[0] - s.width(b.name) / 2, q[1] - 14, white); }
         }
         if (!focused) {
             std::vector<const Node*> heads;

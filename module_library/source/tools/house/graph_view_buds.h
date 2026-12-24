@@ -4,7 +4,9 @@
 // has really got: its mirrored branches and one stem once compiled here, the stem over to the other sphere as its source
 // travels and is built there, in through that surface once laid, a root for each link that is really open, gold once
 // handed over; a kit of this instance curls back into its own sphere and ends at its table beside the group. A group that could become a kit has a label and no bud. A unit that stands for its tables here is a whole
-// bud made small, in a gold sphere.
+// bud made small, in a gold sphere. A copy of the whole instance is a bud of the whole sphere: the shell of another, a
+// meridian for each row library done, closed when its canvas is written, tied by the link hosted for it, and round that
+// instance's own sphere once its graph is seen.
 #include "graph_view_model.h"
 
 #include <cctype>
@@ -20,7 +22,7 @@ struct Strip { std::vector<V> pts; float b0{}, b1{}; Ink3 ink{}; float w0{}, w1{
 struct Bud {
     std::vector<int> tables;                // the tables it clones or stands for
     int unit_table{-1};                     // the table that stands for them, when it is a unit
-    bool kit{}, hint{}, handed{};
+    bool kit{}, hint{}, handed{}, copy{};
     float want{1};                          // how far it is drawn
     double moved[2]{};                      // tensors that have crossed its roots: out to it, and back
     Ink3 ink{};
@@ -176,6 +178,52 @@ inline Bud bud_of(const Reading&, const Shape& shape, const Reading::Unit& group
     return out;
 }
 
+inline std::string copy_words(const Reading::Copy& c) {
+    const std::string w = "copy " + c.name, of = std::to_string(c.built) + " of " + std::to_string(c.rows) + " row libraries built from source";
+    if (c.stage == 6) return w + " refused" + (c.said.empty() ? "" : ": " + c.said.substr(0, 70));
+    if (c.stage == 7) return w + ": its process ended";
+    if (c.stage == 5) return w + " runs as an instance of its own (" + (c.child ? "child process" + (c.pid ? " " + std::to_string(c.pid) : "") : std::string("independent process")) + "; " + of + ")";
+    if (c.stage == 4) return w + " has dialled in";
+    if (c.stage == 3) return w + " started as a child" + (c.pid ? " (process " + std::to_string(c.pid) + ")" : "");
+    if (c.stage == 2) return w + " written, " + of + "; it waits to be started";
+    return w + ": " + std::to_string(c.done) + " of " + std::to_string(c.rows) + " row libraries done";
+}
+
+// A whole-instance copy's bud. `bed` is its own sphere once it is seen as an instance; until then its shell hangs off this
+// one towards `away`, in the plane the spheres lie in.
+inline Bud copy_bud(const Reading::Copy& c, const Ball& ball, const Ball* bed, V away) {
+    Bud out;
+    out.copy = out.hint = true; out.key = "copy:" + c.name; out.name = copy_words(c);
+    out.ink = c.stage >= 6 ? Ink3{.59f, .59f, .63f} : mint_ink;
+    out.want = c.stage == 5 ? 1.f : c.stage == 4 ? .85f : c.stage == 3 || c.stage == 7 ? .7f : c.stage == 2 ? .62f : .1f + .45f * (c.rows ? std::min(1.f, float(c.done) / float(c.rows)) : 0.f);
+    const float pi = 3.1415927f;
+    const auto strip = [&](V a, V b, V cc, V d, float b0, float b1, Ink3 col, float w, int m) {
+        Strip s{{}, b0, b1, col, w, w};
+        for (int i = 0; i <= m; ++i) s.pts.push_back(bend(a, b, cc, d, float(i) / float(m)));
+        out.strips.push_back(std::move(s));
+    };
+    const V D = bed ? unit_of(bed->c - ball.c) : away;
+    const float R = bed ? bed->r * 1.04f : ball.r * .34f, f = .5523f * R;
+    const V C = bed ? bed->c : ball.c + D * (ball.r + R * 1.3f), side = unit_of(cross(D, std::fabs(D[2]) < .9f ? V{0, 0, 1} : V{1, 0, 0})), up = cross(D, side);
+    const V P = ball.c + D * ball.r, landing = C - D * R;
+    const float k = .3f * length(landing - P);
+    // A circle of the shell through x and y, begun at -x (where the tie lands when x is the way over), a quarter at a time.
+    const auto circle = [&](V x, V y, float b0, float b1, Ink3 col, float w) {
+        const auto Q = [&](float q, float l) { return C + x * (R * std::cos(q) - l * std::sin(q)) + y * (R * std::sin(q) + l * std::cos(q)); };
+        for (int j = 0; j < 4; ++j) { const float q = pi + float(j) * pi / 2; strip(Q(q, 0), Q(q, f), Q(q + pi / 2, -f), Q(q + pi / 2, 0), b0 + (b1 - b0) * float(j) / 4, b0 + (b1 - b0) * float(j + 1) / 4, col, w, 10); }
+    };
+    strip(P, P + D * k, landing - D * k, landing, 0, .1f, out.ink, 1.5f, 20);                           // the link hosted for it: there from the start
+    const int M = std::clamp(c.rows ? c.rows : 3, 3, 12);
+    for (int i = 0; i < M; ++i) { const float a = pi * float(i) / float(M); circle(D, side * std::cos(a) + up * std::sin(a), .1f + .45f * float(i) / float(M), .1f + .45f * float(i + 1) / float(M), out.ink, 1.2f); }   // a meridian a library
+    circle(side, up, .56f, .62f, out.ink, 1.7f);                                                        // written: the shell closes
+    const V by = side * (ball.r * .014f);
+    strip(P + by, P + D * k + by, landing - D * k + by, landing + by, .62f, .7f, out.ink, 1.5f, 20);    // started: its process holds the other end
+    strip(P - by, P + D * k - by, landing - D * k - by, landing - by, .7f, .85f, into_ink, 1.5f, 20);   // dialled in
+    circle(unit_of(D + up), side, .85f, 1, into_ink, 1.5f);                                             // seen: an instance of its own
+    out.mid = out.seat = C + up * (R * 1.18f);
+    return out;
+}
+
 // Each kit's bud, rooting in the sphere of the instance it is for, at its own table there once that is laid; each unit's;
 // and for a group that could become a kit, its label.
 inline std::vector<Bud> buds_of(const Reading& g, const Shape& shape) {
@@ -224,6 +272,17 @@ inline std::vector<Bud> buds_of(const Reading& g, const Shape& shape) {
         hint.mid = hint.seat = balls[at].c + unit_of(d) * (balls[at].r * 1.07f);
         hint.name = std::to_string(group.tables.size()) + (group.moving > 0 ? " tables would do as one" : " tables could be one, idle now");
         out.push_back(std::move(hint));
+    }
+    // An unseen copy hangs away from the other spheres, each a turn further round.
+    V clear{};
+    for (std::size_t i = 1; i < balls.size(); ++i) clear = clear + unit_of(balls[0].c - balls[i].c);
+    const float lean = length(clear) > .2f ? std::atan2(clear[1], clear[0]) : .67f;
+    int unseen = 0;
+    for (const auto& c : g.copies) {
+        const std::size_t i = c.stage == 5 ? named(c.name) : 0;
+        const bool seen = i && i < balls.size();
+        const float q = lean + .9f * float(seen ? 0 : unseen++);
+        out.push_back(copy_bud(c, balls[0], seen ? &balls[i] : nullptr, V{std::cos(q), std::sin(q), 0}));
     }
     return out;
 }

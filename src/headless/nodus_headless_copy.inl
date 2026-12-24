@@ -184,9 +184,11 @@ extern "C" int32_t nodus_headless_copy_instance(NodusHeadlessGraph* g, const cha
     auto c = std::make_shared<InstanceCopy>();
     c->name = name;
     c->folder = fs::absolute(fs::path(folder)).generic_string();
-    c->host = host_program ? host_program : "";
-    c->repo = repo;
-    c->builder = row_builder;
+    // The copy starts in its own folder, so nothing it is given may be relative to this process's.
+    const auto whole = [](const char* path) { return path && *path ? fs::absolute(fs::path(path)).generic_string() : std::string(); };
+    c->host = whole(host_program);
+    c->repo = whole(repo);
+    c->builder = whole(row_builder);
     c->child = child != 0;
     c->extra = host_arguments ? host_arguments : "";
     c->link = std::string("copy.") + name;

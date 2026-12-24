@@ -150,7 +150,7 @@ int main(int argc, char** argv) {
     nodus::exec::Child someone_elses;
     {
         nodus::exec::Program program;
-        program.path = host;
+        program.path = std::filesystem::absolute(host).string();   // it starts in the copy's folder
         std::ifstream start(at / "free" / "start.args", std::ios::binary);
         for (std::string line; std::getline(start, line);) if (!line.empty()) program.arguments.push_back(line);
         program.working_dir = (at / "free").string();

@@ -82,15 +82,18 @@ function budsOf(p,lay){ const own=lay.root.own, balls=own&&own.length>1?own.map(
     if(g.unit){ const i=named(g.to), to=i>0&&balls[i]&&balls[i]!==ball?worker(i):null; out.push(budOf(g,p,lay,ball,to?{...balls[i],to}:null)); return; }
     const d=unitOf(g.tables.reduce((s,t)=>plus(s,unitOf(plus(lay.leaf.get(t.key).p,ball.c,-1))),[0,0,0])), mid=plus(ball.c,d,ball.r*1.07);
     out.push({g,strips:[],dots:[],mid,seat:mid,hint:true,ink:MINT,name:g.tables.length+(g.moving>0?' tables would do as one':' tables could be one, idle now')}); });
-  (p.copies||[]).forEach(c=>{ const i=c.stage===5?named(c.name):0; out.push(copyBud(c,balls[0],i>0&&balls[i]?balls[i]:null)); });
+  // An unseen copy hangs away from the other spheres, each a turn further round.
+  let clear=[0,0,0], unseen=0; balls.slice(1).forEach(b=>{ clear=plus(clear,unitOf(plus(balls[0].c,b.c,-1)),1); }); const lean=len(clear)>.2?Math.atan2(clear[1],clear[0]):.67;
+  (p.copies||[]).forEach(c=>{ const i=c.stage===5?named(c.name):0, bed=i>0&&balls[i]?balls[i]:null, q=lean+.9*(bed?0:unseen++); out.push(copyBud(c,balls[0],bed,[Math.cos(q),Math.sin(q),0])); });
   return out; }
-// A whole-instance copy's bud. `bed` is its own sphere once it is seen as an instance, else null: its shell hangs off this one.
+// A whole-instance copy's bud. `bed` is its own sphere once it is seen as an instance; until then its shell hangs off this
+// one towards `away`, in the plane the spheres lie in.
 const copyName=c=>{ const w='copy '+c.name, of=c.built+' of '+c.rows+' row libraries built from source';
   return c.stage===6?w+' refused'+(c.said?': '+c.said.slice(0,70):''):c.stage===7?w+': its process ended':c.stage===5?w+' runs as an instance of its own ('+(c.child?'child process'+(c.pid?' '+c.pid:''):'independent process')+'; '+of+')'
     :c.stage===4?w+' has dialled in':c.stage===3?w+' started as a child'+(c.pid?' (process '+c.pid+')':''):c.stage===2?w+' written, '+of+'; it waits to be started':w+': '+c.done+' of '+c.rows+' row libraries done'; };
 const copyWant=c=>c.stage===5?1:c.stage===4?.85:c.stage===3||c.stage===7?.7:c.stage===2?.62:.1+.45*(c.rows?Math.min(1,c.done/c.rows):0);
-function copyBud(c,ball,bed){ const strips=[], ink=c.stage>=6?[150,150,160]:MINT, strip=(a,b,cc,d,b0,b1,col,w0,w1=w0,m=BUDSTEPS)=>{ const pts=[]; for(let i=0;i<=m;i++) pts.push(bend(a,b,cc,d,i/m)); strips.push({pts,b0,b1,col,w0,w1}); };
-  const D=bed?unitOf(plus(bed.c,ball.c,-1)):unitOf([.62,.3,.72]), R=bed?bed.r*1.04:ball.r*.34, C=bed?bed.c:plus(ball.c,D,ball.r+R*1.3), side=unitOf(cross(D,Math.abs(D[2])<.9?[0,0,1]:[1,0,0])), up=cross(D,side);
+function copyBud(c,ball,bed,away){ const strips=[], ink=c.stage>=6?[150,150,160]:MINT, strip=(a,b,cc,d,b0,b1,col,w0,w1=w0,m=BUDSTEPS)=>{ const pts=[]; for(let i=0;i<=m;i++) pts.push(bend(a,b,cc,d,i/m)); strips.push({pts,b0,b1,col,w0,w1}); };
+  const D=bed?unitOf(plus(bed.c,ball.c,-1)):away, R=bed?bed.r*1.04:ball.r*.34, C=bed?bed.c:plus(ball.c,D,ball.r+R*1.3), side=unitOf(cross(D,Math.abs(D[2])<.9?[0,0,1]:[1,0,0])), up=cross(D,side);
   const P=plus(ball.c,D,ball.r), near=plus(C,D,-R), k=.3*len(plus(near,P,-1)), f=.5523*R;
   // A circle of the shell through x and y, begun at -x (where the tie lands when x is the way over), a quarter at a time.
   const circle=(x,y,b0,b1,col,w)=>{ const Q=(q,l)=>plus(plus(C,x,R*Math.cos(q)-l*Math.sin(q)),y,R*Math.sin(q)+l*Math.cos(q)); for(let j=0;j<4;j++){ const q=Math.PI+j*Math.PI/2; strip(Q(q,0),Q(q,f),Q(q+Math.PI/2,-f),Q(q+Math.PI/2,0),b0+(b1-b0)*j/4,b0+(b1-b0)*(j+1)/4,col,w,w,10); } };
