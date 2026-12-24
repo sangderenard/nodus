@@ -3,6 +3,7 @@
 // Minimal canvas API for placing modules and drawing droopy rope edges between contacts
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 // Expose module/frame constants used across compilation units.
