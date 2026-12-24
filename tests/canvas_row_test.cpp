@@ -871,7 +871,9 @@ void path_case(const std::filesystem::path& dir) {
 
 // Held tensors are saved as their contents, or the save fails (review eba4505a): never a stale handle or zeros. The
 // child's edges carry tensors; the feed offers tensor handles and the output refuses, so the row takes some into its
-// custody. Saved while they live, they are saved by value; once they are freed, the save is refused.
+// custody. Saved while they live, they are saved by value; once they are freed, the row and its canvas are still saved,
+// with those ports holding nothing (2026-12-24: a refused row was left out of the canvas file, its canvas with it, and
+// the file then would not load).
 struct TensorPorts {
     std::deque<uint64_t> feed;
     static int32_t consume(void* h, int32_t port, void* out, size_t cap, size_t* written) {
@@ -952,7 +954,15 @@ void tensor_custody_case(const std::filesystem::path& dir) {
     std::printf("tensor custody: saved live: %s, %d tensor(s) by value; saved after they were freed: %s%s",
                 saved_live ? "yes" : "no", tensors_saved, saved_stale ? "yes" : "no", "\n");
     CHECK(saved_live && tensors_saved >= 1);
-    CHECK(!saved_stale);
+    // Freed: the row is saved all the same, its canvas whole, and no port holds anything: never a stale handle, never zeros.
+    SavedParts after;
+    CHECK(saved_stale && split_saved(stale.bytes, after) && after.snapshot.size() == parts.snapshot.size() && after.held.size() >= 4);
+    uint32_t ports_after = 0;
+    if (after.held.size() >= 4) std::memcpy(&ports_after, after.held.data(), 4);
+    CHECK(after.held.size() == 4 + ports_after && std::all_of(after.held.begin() + 4, after.held.end(), [](uint8_t kind) { return kind == 0; }));
+    nodus::canvas_row::CanvasRow restored;
+    MemoryInputArchive again(stale.bytes);
+    CHECK(restored.deserialize(again));
 }
 
 // Unlike across_case's direct tool ports, these are the stack Input/Output

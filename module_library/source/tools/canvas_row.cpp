@@ -271,7 +271,10 @@ bool CanvasRow::serialize(OutputArchive& out) const {
     // Rebuilt from the canvas held, a replica's too: its meta groups hold the records the snapshot carried. A replica
     // that has received nothing yet saves its role alone.
     const std::vector<uint8_t> snap = snapshot();
-    if (snap.empty() && role_ == CanvasRowRole::Host) return false;   // a host that holds no canvas has nothing to save
+    if (snap.empty() && role_ == CanvasRowRole::Host) {               // a host that holds no canvas has nothing to save
+        if (canvas_) std::fprintf(stderr, "[canvas row] THE CANVAS THIS ROW HOLDS COULD NOT BE SAVED: the file being written will not have it\n");
+        return false;
+    }
     const uint32_t head[4] = {kCanvasRowMagic, kCanvasRowVersion, static_cast<uint32_t>(role_), publish_every_};
     const uint32_t mesh[2] = {mesh_ ? 1u : 0u, static_cast<uint32_t>(readers_.size() / kKidBytes)};
     const uint32_t writer_size = static_cast<uint32_t>(writer_.size());
@@ -394,9 +397,15 @@ bool CanvasRow::write_held(std::vector<uint8_t>& out) const {
         NodusTensorDesc d{};
         if (p.held.empty()) { out.push_back(0); continue; }
         if (p.tensor) {
-            if (p.held.size() != sizeof(h)) return false;
-            std::memcpy(&h, p.held.data(), sizeof(h));
-            if (!h || nodus_tensor_describe(h, &d) != NODUS_OK || d.rank > 8 || d.total_bytes > kCanvasRowMaxBytes) return false;
+            // A tensor in custody that can no longer be read (its maker took it back), or is too large to keep, is not
+            // saved: the port is saved as holding nothing. It was once the whole row that was not saved, and with it
+            // the canvas it holds, after which the file would not load (2026-12-24).
+            if (p.held.size() == sizeof(h)) std::memcpy(&h, p.held.data(), sizeof(h));
+            if (!h || nodus_tensor_describe(h, &d) != NODUS_OK || d.rank > 8 || d.total_bytes > kCanvasRowMaxBytes) {
+                std::fprintf(stderr, "[canvas row] port %s: the tensor it held could not be saved, so the port is saved empty\n", p.name.c_str());
+                out.push_back(0);
+                continue;
+            }
             out.push_back(2);
             put(out, static_cast<int32_t>(d.dtype));
             put(out, static_cast<uint32_t>(d.rank));
@@ -406,7 +415,7 @@ bool CanvasRow::write_held(std::vector<uint8_t>& out) const {
             out.resize(at + static_cast<size_t>(d.total_bytes));
             if (d.total_bytes && nodus_tensor_read(h, 0, out.data() + at, static_cast<size_t>(d.total_bytes)) !=
                                      static_cast<int64_t>(d.total_bytes))
-                return false;
+                return false;      // read part way: what is written so far cannot be taken back
             continue;
         }
         out.push_back(1);
