@@ -417,6 +417,9 @@ int gp_canvas_root_module_of(GP_CanvasContext* ctx);
 // A row's saved state (ITool::serialize / deserialize), the bytes a ROW_STATE record carries; set it at a quiescent
 // boundary. get reports the size in *out_size and returns 0 when `capacity` is too small. 1 on success.
 int gp_canvas_row_state_get(GP_CanvasContext* ctx, int module_idx, int row, uint8_t* out, int capacity, int* out_size);
+// The same state, saved once and handed to `take`: for a state that is costly to make (a canvas row's is a save of the
+// whole canvas it holds), where asking for the size first would make it twice.
+int gp_canvas_row_state_take(GP_CanvasContext* ctx, int module_idx, int row, void (*take)(void* user, const uint8_t* bytes, size_t size), void* user);
 int gp_canvas_row_state_set(GP_CanvasContext* ctx, int module_idx, int row, const uint8_t* bytes, int size);
 // The canvas a row holds (ITool::nested_canvas, a NodusHeadlessGraph*), or null; at a quiescent boundary. Call again
 // after changing it: the row takes up the canvas ports declared since.

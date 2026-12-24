@@ -17,11 +17,17 @@ NodusHeadlessGraph* top_of(NodusHeadlessGraph* g) { while (g && g->parent) g = g
 // The planter of the kits for a link; with no link, the planter of the kits whose place is this instance.
 int32_t planter_of(NodusHeadlessGraph* top, const std::string& link) { return module_by_label(top, link.empty() ? std::string("kits here") : "kits to " + link); }
 
+// A row's saved state, made once (gp_canvas_row_state_take): a planter's holds every kit it keeps, and a canvas row's
+// is a save of the canvas under it. False when the row has none to give.
+bool row_state_once(NodusHeadlessGraph* g, int32_t table, int32_t row, std::vector<uint8_t>& out) {
+    out.clear();
+    const auto take = [](void* user, const uint8_t* bytes, size_t size) { static_cast<std::vector<uint8_t>*>(user)->assign(bytes, bytes + size); };
+    return g && g->ctx && gp_canvas_row_state_take(g->ctx, table, row, take, &out) != 0;
+}
+
 bool read_kits(NodusHeadlessGraph* top, int32_t table, nodus::work::KitPlantSettings& s) {
-    size_t n = 0;
-    nodus_headless_get_row_state(top, table, 0, nullptr, 0, &n);
-    std::vector<uint8_t> b(n);
-    if (!n || !nodus_headless_get_row_state(top, table, 0, b.data(), n, &n)) return n == 0;   // a new planter holds none
+    std::vector<uint8_t> b;
+    if (!row_state_once(top, table, 0, b) || b.empty()) return b.empty();   // a new planter holds none
     MemoryInputArchive in(b);
     return s.deserialize(in);
 }
@@ -578,10 +584,7 @@ extern "C" int32_t nodus_headless_plant_canvas_kit(NodusHeadlessGraph* g, int32_
             if (!kept) continue;
             nodus::work::KitRow row;
             row.kind = info.kind; row.tool = info.tool; row.attachments = info.attachment_count; row.origin = info.tool_origin; row.id = base;
-            size_t size = 0;
-            if (id[0]) nodus_headless_get_row_state(c, m, r, nullptr, 0, &size);
-            row.state.resize(size);
-            if (size && !nodus_headless_get_row_state(c, m, r, row.state.data(), size, &size)) row.state.clear();
+            if (id[0] && !row_state_once(c, m, r, row.state)) row.state.clear();
             kit.plan.rows.push_back(std::move(row));
         }
     };
