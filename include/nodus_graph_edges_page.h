@@ -185,7 +185,9 @@ function shapeOf(p,paths,scene){ const gold=goldOf(p), key=p.all.length+'\n'+pat
       if(s<STEPS){ const b=(i*N+s)*2; index.set([b,b+1,b+2,b+2,b+1,b+3],q); q+=6; } }); });
   scene.shape(v,index); return kept.shape={key,lay,curves,budKey:null,buds:[]}; }
 // The buds, made again when the groups change; one that was there goes on from where it was.
-function budding(p,scene,now){ const s=kept.shape, key=groupsOf(p).map(g=>g.key+(g.unit?'!':'')).join('\n')+'#'+kitsOf(p).map(g=>g.key+':'+g.kit.stage+g.kit.handed+g.kit.lifted+g.kit.ends.map(e=>e[2]).join('')).join('\n')+'#'+(p.copies||[]).map(c=>c.name+':'+c.stage+':'+c.done+':'+c.pid).join(','); if(s.budKey!==key){ s.budKey=key; s.buds=budsOf(p,s.lay); budsSeen(s.buds,now); scene.buds.shape(s.buds); } return s.buds; }
+function budding(p,scene,now){ const s=kept.shape, key=groupsOf(p).map(g=>g.key+(g.unit?'!':'')).join('\n')+'#'+kitsOf(p).map(g=>g.key+':'+g.kit.stage+g.kit.handed+g.kit.lifted+g.kit.ends.map(e=>e[2]).join('')).join('\n')+'#'+(p.copies||[]).map(c=>c.name+':'+c.stage+':'+c.done+':'+c.pid).join(','); // A kit's counts change with every reading, its shape does not: the bud keeps its strips and takes the new counts and words.
+  if(s.budKey===key) kitsOf(p).forEach(g=>{ const b=s.buds.find(x=>x.g.kit&&x.g.key===g.key); if(b){ b.g.kit=g.kit; b.name=kitName(g.kit,b.called); } });
+  if(s.budKey!==key){ s.budKey=key; s.buds=budsOf(p,s.lay); budsSeen(s.buds,now); scene.buds.shape(s.buds); } return s.buds; }
 // `peer`: the run this one is compared with, or null.
 function renderEdges(p,peer,W,H){ stopEdges(); const info=document.getElementById('info'), paths=pathsOf(p);
   const say=text=>{ const d=document.createElement('div'); d.textContent=text; d.style.padding='12px'; return d; };

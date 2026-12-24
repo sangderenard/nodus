@@ -76,7 +76,7 @@ function budOf(g,p,lay,ball,bed){ let n=g.tables.length, called=n; const strips=
   const mid=at(A,top.h*.55), seat=at(A,.17);
   if(g.unit) [[A,side],[side,up],[up,A]].forEach(([x,y])=>{ const R=ball.r*.3*.5, f=.5523*R, P=(q,l)=>plus(plus(seat,x,R*Math.cos(q)-l*Math.sin(q)),y,R*Math.sin(q)+l*Math.cos(q)); for(let k=0;k<4;k++){ const c=k*Math.PI/2; strip(P(c,0),P(c,f),P(c+Math.PI/2,-f),P(c+Math.PI/2,0),2,2,GOLD,2.2,2.2,8); } });
   if(g.unit){ const u=lay.leaf.get(g.unit.key).p, k=at(unitOf(plus(u,ball.c,-1)),.1); strip(u,k,plus(seat,plus(k,seat,-1),.5),seat,2,2,GOLD,1.2); }   // the table that stands for them, tied to it
-  return {g,strips,dots,mid,seat,ink,name:g.kit?kitName(g.kit,called):n+(g.to?' handed to '+g.to:' tables as one')}; }
+  return {g,strips,dots,mid,seat,ink,called,name:g.kit?kitName(g.kit,called):n+(g.to?' handed to '+g.to:' tables as one')}; }
 )JS"
 R"JS(// The spheres the instances sit on, this one first; each kit's bud, rooting in the sphere of the instance it is for, at its own
 // table there once that is laid; each unit's; and for a group that could become a kit, its label.
