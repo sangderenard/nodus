@@ -344,7 +344,7 @@ constexpr int fixed_shadow_size = 2048, mesh_shadow_size = 128, studio_light_slo
 // The live shaders' texture units, and the lamp block's cells (x, y, z over the walking bounds).
 constexpr int live_surfaces_unit = 30, live_lamp_light_unit = 31, live_lamp_aim_unit = 32, live_lamp_table_unit = 33,
               live_sun_compare_unit = 34, live_sky_compare_unit = 35, live_paint_unit = 36, live_cells_unit = 37,
-              live_depth_unit = 38, live_picture_unit = 39;
+              live_depth_unit = 38, live_picture_unit = 39, live_overlay_unit = 40, live_wall_unit = 41;
 constexpr int live_box_cells[3]{128,40,128};
 constexpr double point_near = .02;
 // The Camera board's orders this row makes (camera_rack.h's camera_order::shadow and ::light).
@@ -822,14 +822,14 @@ private:
 // they draw with. The Phong panel's SHADER switch picks between Marble Studio Phong and these. They are written fresh
 // and share no text with Studio Phong.
 //   surfaces    two texels a material: (base colour, coverage), (glow colour, gloss)
-//   lamp table  two texels a lamp: its place, its colour times its strength
+//   lamp table  two texels a lamp: its place and its emitter's size term, its colour times its strength
 //   lamp block  two volumes over the walking bounds: every lamp's light summed a cell (and the sky's share), and the
 //               way that light mostly comes from
 //   compare     a sampler that has the card compare and filter a depth picture
 //   cartoon     paint, cells and depth as textures the ink pass reads, drawn multisampled when asked
 struct LiveShaders {
     Gl& gl;
-    Prog base, cel, ink, lamps, screen_copy, screen_linear;
+    Prog base, cel, ink, lamps, screen_linear, screen_layers;
     GLuint surfaces_buffer{}, surfaces{}, lamp_buffer{}, lamp_table{}, compare{}, box_target{}, cel_target{}, cel_samples_target{};
     std::array<GLuint,2> box{};
     std::array<GLuint,3> cel_textures{}, cel_samples{};
@@ -849,8 +849,8 @@ struct LiveShaders {
           cel(g,text(folder,"live_base.vert.glsl"),text(folder,"live_cel.frag.glsl")),
           ink(g,text(folder,"live_fullscreen.vert.glsl"),text(folder,"live_cel_ink.frag.glsl")),
           lamps(g,text(folder,"live_fullscreen.vert.glsl"),text(folder,"live_lamps.frag.glsl")),
-          screen_copy(g,text(folder,"live_screen.vert.glsl"),text(folder,"live_screen_copy.frag.glsl")),
-          screen_linear(g,text(folder,"live_screen.vert.glsl"),text(folder,"live_screen_linear.frag.glsl")) {
+          screen_linear(g,text(folder,"live_screen.vert.glsl"),text(folder,"live_screen_linear.frag.glsl")),
+          screen_layers(g,text(folder,"live_screen.vert.glsl"),text(folder,"live_screen_layers.frag.glsl")) {
         gl.GenBuffers(1,&surfaces_buffer);
         gl.GenBuffers(1,&lamp_buffer);
         gl.GenTextures(1,&surfaces);
@@ -1685,6 +1685,26 @@ void main() {
     // by windows of lights (uCapturePass/uCaptureCount). Keep the same linear
     // accumulation and shadow atlas convention on the raster's own GPU lane.
     // Multiple perspectives share each window's shadows before moving on.
+    // The sky's light on a face that looks up and on one that looks down, from the heavens (which must be present).
+    // Under clouds: the sky's light that gets through, plus the sun's light the clouds scatter down; the ground's
+    // light from below follows the ground's own light.
+    std::pair<V3,V3> sky_irradiance() const {
+        V3 up{}, down{};
+        const auto* clouds = in_.clouds.get();
+        const auto& sky_now = *in_.sky;
+        for (std::size_t c = 0; c < 3; ++c) {
+            up[c] = in_.sky_texture->irradiance_up[c];
+            down[c] = in_.sky_texture->irradiance_down[c];
+            if (!clouds) continue;
+            const double sun_color = sky_now.sun[1] > 0. ? sky_now.light_color[c] : 0.;
+            const double cloudy = up[c]*clouds->sky_through+sun_color*clouds->sun_scattered;
+            const double direct = sun_color*std::max(0.,sky_now.sun[1]);
+            const double clear_ground = direct+up[c];
+            if (clear_ground > 0.) down[c] *= (direct*(1.-sky_now.cloud_cover)+cloudy)/clear_ground;
+            up[c] = cloudy;
+        }
+        return {up,down};
+    }
     void set_sky_irradiance(const M4& view) {
             gl_.ActiveTexture(GL_TEXTURE0+sky_shadow_unit);
             gl_.BindTexture(GL_TEXTURE_2D_ARRAY,sky_shadow_);
@@ -1693,22 +1713,7 @@ void main() {
             gl_.UniformMatrix4fv(loc(phong_,"uSkyShadowMatrix"),1,GL_FALSE,sky_matrix_.data());
             // World up in the view frame: the view matrix's second column.
             gl_.Uniform3f(loc(phong_,"uSkyUpView"),view[4],view[5],view[6]);
-            // Under clouds: the sky's light that gets through, plus the sun's light the clouds scatter down; the ground's
-            // light from below follows the ground's own light.
-            std::array<double,3> up{}, down{};
-            const auto* clouds = in_.clouds.get();
-            const auto& sky_now = *in_.sky;
-            for (std::size_t c = 0; c < 3; ++c) {
-                up[c] = in_.sky_texture->irradiance_up[c];
-                down[c] = in_.sky_texture->irradiance_down[c];
-                if (!clouds) continue;
-                const double sun_color = sky_now.sun[1] > 0. ? sky_now.light_color[c] : 0.;
-                const double cloudy = up[c]*clouds->sky_through+sun_color*clouds->sun_scattered;
-                const double direct = sun_color*std::max(0.,sky_now.sun[1]);
-                const double clear_ground = direct+up[c];
-                if (clear_ground > 0.) down[c] *= (direct*(1.-sky_now.cloud_cover)+cloudy)/clear_ground;
-                up[c] = cloudy;
-            }
+            const auto [up,down] = sky_irradiance();
             gl_.Uniform3f(loc(phong_,"uSkyIrradianceUp"),float(up[0]),float(up[1]),float(up[2]));
             gl_.Uniform3f(loc(phong_,"uSkyIrradianceDown"),float(down[0]),float(down[1]),float(down[2]));
             gl_.Uniform2f(loc(phong_,"uSkyShadowTexel"),1.f/sky_shadow_size,1.f/sky_shadow_size);
@@ -2560,6 +2565,7 @@ private:
                     gl_.BindTexture(GL_TEXTURE_2D,lamp_pbr_);
                     const auto start = led.second*16+8;
                     gl_.TexSubImage2D(GL_TEXTURE_2D,0,start%256,start/256,3,1,GL_RED,GL_FLOAT,radiance.data());
+                    if (live_) live_glow(std::size_t(led.second),radiance);
                     lamp.rgb = rgb;
                 }
             }
@@ -2806,7 +2812,7 @@ void main(){
         if (passes.shadows) update_live_shadows(shadows,first_view);
         stamp(2);
         if (live_ && panel_.shader != phong_shader_studio) {
-            draw_live(target,width,height,plan,camera,blur,signs);
+            draw_live(target,width,height,plan,camera,blur,signs,project_wall);
             return;
         }
         const bool optical = passes.optics && lens_ && plan.has_optics;
@@ -2870,7 +2876,7 @@ void main(){
 
     // ---- the live shaders (LiveShaders): what the SHADER switch draws when it is not on Studio ------------------------
     // The surfaces table from the material table (sixteen floats a material: albedo 0..2, roughness 3, transmission 5,
-    // opacity 7, emission 8..10). A lamp whose key changes its material's radiance (apply_effects) is not followed.
+    // opacity 7, emission 8..10). A key lamp's colour comes after, through live_glow.
     void live_surfaces(const float* pbr, std::size_t floats) {
         const std::size_t materials = floats/16;
         std::vector<float> rows(std::max<std::size_t>(materials,1)*8);
@@ -2889,6 +2895,14 @@ void main(){
         gl_.BindTexture(GL_TEXTURE_BUFFER,live_->surfaces);
         gl_.TexBuffer(GL_TEXTURE_BUFFER,GL_RGBA32F,live_->surfaces_buffer);
     }
+    // One material's glow in the surfaces table, when a key lamp takes its key's colour (apply_effects).
+    void live_glow(std::size_t material, const std::array<float,3>& radiance) {
+        const float brightest = std::max({radiance[0],radiance[1],radiance[2],1.f});
+        const float glow[3]{std::max(radiance[0],0.f)/brightest,std::max(radiance[1],0.f)/brightest,
+                            std::max(radiance[2],0.f)/brightest};
+        gl_.BindBuffer(GL_TEXTURE_BUFFER,live_->surfaces_buffer);
+        gl_.BufferSubData(GL_TEXTURE_BUFFER,GLintptr((material*8+4)*sizeof(float)),GLsizeiptr(sizeof(glow)),glow);
+    }
     // A light's colour times its strength with the Lighting board's mix on it, as upload_lights weighs one.
     V3 live_light(const StudioLight& light) {
         auto mix = in_.lighting ? in_.lighting->value(light.profile,light.group) : LightReading::Value{};
@@ -2906,7 +2920,9 @@ void main(){
             const auto& light = scene_.lights[i];
             const auto rgb = live_light(light);
             if (!(rgb[0] > 0. || rgb[1] > 0. || rgb[2] > 0.)) continue;
-            rows.insert(rows.end(),{float(light.position[0]),float(light.position[1]),float(light.position[2]),0.f,
+            // Marble Studio Phong divides a lamp's light by its squared distance plus its emitter's area over 4 pi.
+            rows.insert(rows.end(),{float(light.position[0]),float(light.position[1]),float(light.position[2]),
+                                    float(std::max(light.intensity,0.)*.0795774715),
                                     float(rgb[0]),float(rgb[1]),float(rgb[2]),0.f});
         }
         if (live.filled && rows == live.lamp_rows && live.sky_draws == sky_shadow_draws_) return;
@@ -2996,36 +3012,90 @@ void main(){
         }
         return live.cel_used ? live.cel_samples_target : live.cel_target;
     }
-    // One screen as its own quad, over the face its mesh already drew: its picture as the screen's texture holds it (top
-    // row first). A picture kept decoded (sRGB) is shown through the display curve, a video frame as it is.
-    void live_screen(const M4& mvp, const ScreenSurface& surface, Screen which) {
-        const auto& picture = screens_[std::size_t(which)];
-        const double rr = surface.right[0]*surface.right[0]+surface.right[1]*surface.right[1]+surface.right[2]*surface.right[2];
-        const double uu = surface.up[0]*surface.up[0]+surface.up[1]*surface.up[1]+surface.up[2]*surface.up[2];
-        if (!picture.id || !picture.uploaded || !(rr > 0.) || !(uu > 0.)) return;
-        const Prog& program = picture.internal == GL_SRGB8_ALPHA8 ? live_->screen_linear : live_->screen_copy;
+    // One screen as its own quad, over the face its mesh already drew, with the program in use. The picture's first row
+    // is at the screen's top, as Marble Studio Phong reads the drawn surfaces; `rows_up` is one held bottom row first
+    // (the Lab TV's video). A screen seen from behind is not drawn: Studio Phong shows a picture on the front face only.
+    void live_quad(const Prog& program, const M4& mvp, const V3& eye, const ScreenSurface& surface, bool rows_up) {
+        const auto& r = surface.right;
+        const auto& u = surface.up;
+        const double rr = r[0]*r[0]+r[1]*r[1]+r[2]*r[2];
+        const double uu = u[0]*u[0]+u[1]*u[1]+u[2]*u[2];
+        if (!(rr > 0.) || !(uu > 0.)) return;
+        // The side the picture reads from: right x up.
+        const V3 facing{r[1]*u[2]-r[2]*u[1],r[2]*u[0]-r[0]*u[2],r[0]*u[1]-r[1]*u[0]};
+        double side{};
+        for (std::size_t i = 0; i < 3; ++i) side += (eye[i]-surface.center[i])*facing[i];
+        if (!(side > 0.)) return;
         V3 across{}, down{}, corner{};
         for (std::size_t i = 0; i < 3; ++i) {
-            across[i] = surface.right[i]/rr;
-            down[i] = -surface.up[i]/uu;
+            across[i] = r[i]/rr;
+            down[i] = -u[i]/uu;
             corner[i] = surface.center[i]-.5*across[i]-.5*down[i];
         }
-        gl_.UseProgram(program.id);
-        gl_.ActiveTexture(GL_TEXTURE0+unsigned(live_picture_unit));
-        gl_.BindTexture(GL_TEXTURE_2D,picture.id);
-        program.integer("uPicture",live_picture_unit);
-        program.scalar("uPictureGain",1.f);
         gl_.UniformMatrix4fv(program.location("uViewProj"),1,GL_FALSE,mvp.data());
         gl_.Uniform3f(program.location("uScreenCorner"),float(corner[0]),float(corner[1]),float(corner[2]));
         gl_.Uniform3f(program.location("uScreenAcross"),float(across[0]),float(across[1]),float(across[2]));
         gl_.Uniform3f(program.location("uScreenDown"),float(down[0]),float(down[1]),float(down[2]));
-        gl_.Uniform4f(program.location("uPictureRect"),0.f,0.f,1.f,1.f);
+        gl_.Uniform4f(program.location("uPictureRect"),0.f,rows_up ? 1.f : 0.f,1.f,rows_up ? -1.f : 1.f);
         gl_.DrawArrays(GL_TRIANGLE_STRIP,0,4);
+    }
+    // The house's screens, after the solid surfaces. Each picture is the light its face gives off, as Marble Studio
+    // Phong's emission terms read it: the Lab TV's video decoded (value ^ 2.2) and held bottom row first, the others as
+    // their textures give them. The exposure is the scene's; under a lens (`linear`) the light goes out unexposed and
+    // the lens pass exposes it with the rest. A screen whose picture has not arrived keeps its surface.
+    void live_screens(const M4& mvp, const V3& eye, float exposure, bool linear) {
+        auto& live = *live_;
+        gl_.Enable(GL_POLYGON_OFFSET_FILL);
+        gl_.PolygonOffset(-2.f,-4.f);
+        gl_.DepthFunc(GL_LEQUAL);
+        gl_.DepthMask(0);
+        const auto picture = [&](const ScreenSurface& surface, Screen which, bool always = false) {
+            const auto& s = screens_[std::size_t(which)];
+            if (!s.id || !(s.uploaded || always)) return;
+            const Prog& program = live.screen_linear;
+            gl_.UseProgram(program.id);
+            gl_.ActiveTexture(GL_TEXTURE0+unsigned(live_picture_unit));
+            gl_.BindTexture(GL_TEXTURE_2D,s.id);
+            program.integer("uPicture",live_picture_unit);
+            program.scalar("uPictureGain",exposure);
+            program.integer("uLinearOutput",linear);
+            program.integer("uDecode",which == Screen::lab_tv);
+            live_quad(program,mvp,eye,surface,which == Screen::lab_tv);
+        };
+        if (scene_.lab_tv) picture(*scene_.lab_tv,Screen::lab_tv);
+        // The Blueprint's slide comes with the package, before any picture arrives.
+        if (scene_.projection) picture(*scene_.projection,Screen::blueprint,true);
+        if (scene_.light_profile) picture(*scene_.light_profile,Screen::light_profile);
+        if (scene_.hdr_monitors[0]) picture(*scene_.hdr_monitors[0],Screen::hdr_linear);
+        if (scene_.hdr_monitors[1]) picture(*scene_.hdr_monitors[1],Screen::hdr_display);
+        if (scene_.monitor && scene_.monitor->roster) {
+            // The map console: the package's map with the people over it, cropped and inset as monitorEmission does,
+            // then its roster.
+            const auto& monitor = *scene_.monitor;
+            const Prog& program = live.screen_layers;
+            gl_.UseProgram(program.id);
+            gl_.ActiveTexture(GL_TEXTURE0+unsigned(live_overlay_unit));
+            gl_.BindTexture(GL_TEXTURE_2D,screens_[std::size_t(Screen::console_overlay)].id);
+            gl_.ActiveTexture(GL_TEXTURE0+unsigned(live_picture_unit));
+            gl_.BindTexture(GL_TEXTURE_2D,map_texture_);
+            program.integer("uPicture",live_picture_unit);
+            program.integer("uOverlay",live_overlay_unit);
+            program.scalar("uPictureGain",exposure);
+            program.integer("uLinearOutput",linear);
+            gl_.Uniform4f(program.location("uCrop"),float(in_.console_view[0]),float(in_.console_view[1]),
+                          float(in_.console_view[2]),float(in_.console_view[3]));
+            gl_.Uniform2f(program.location("uInset"),float(in_.console_inset[0]),float(in_.console_inset[1]));
+            live_quad(program,mvp,eye,monitor,false);
+            picture(*monitor.roster,Screen::console_roster);
+        }
+        gl_.DepthMask(GL_TRUE);
+        gl_.DepthFunc(GL_LESS);
+        gl_.Disable(GL_POLYGON_OFFSET_FILL);
     }
     // A frame by the base or the cartoon shader, into the feed's target. It reads the sun's depth picture and the sky's as
     // draw_frame left them, and takes the same passes (the LAYERS switch and the process's own).
     void draw_live(Target& target, int width, int height, const PhongRasterPlan& plan, const PhongView& camera, bool blur,
-                   const navigation::Signs* signs) {
+                   const navigation::Signs* signs, bool project_wall) {
         auto& live = *live_;
         const auto& passes = passes_;
         const bool cel = panel_.shader == phong_shader_cartoon;
@@ -3050,6 +3120,7 @@ void main(){
         if (!cel && passes.sky && passes.background) draw_sky(camera,optical);   // the cartoon's ink pass paints its own sky
         stamp(3);
         const Prog& scene = cel ? live.cel : live.base;
+        const float detail = float(height)/720.f;     // pen sizes are a share of the picture's height
         const auto xyz = [&](const Prog& program, const char* name, const V3& v) {
             gl_.Uniform3f(program.location(name),float(v[0]),float(v[1]),float(v[2]));
         };
@@ -3076,21 +3147,41 @@ void main(){
         xyz(scene,"uEye",camera.eye);
         xyz(scene,"uLampBoxLow",live.low);
         xyz(scene,"uLampBoxPerMetre",V3{1./live.size[0],1./live.size[1],1./live.size[2]});
-        scene.scalar("uHazeDensity",.004f);
+        scene.scalar("uHazeDensity",in_.sky_texture && in_.sky ? .004f : 0.f);
         scene.scalar("uShadowNormalOffset",.03f);
         const auto travel = sun_direction();
         xyz(scene,"uSunDir",V3{-travel[0],-travel[1],-travel[2]});
         xyz(scene,"uSunColor",scene_.lights.empty() ? V3{} : live_light(scene_.lights.front()));
-        xyz(scene,"uSkyUp",V3{.30,.38,.52});
-        xyz(scene,"uSkyDown",V3{.10,.09,.08});
-        xyz(scene,"uHazeColor",cel ? V3{.74,.86,.97} : V3{.55,.66,.80});
+        // The sky's light is the heavens', as Studio Phong takes it; a house with no heavens has none. The base shader's
+        // haze is that sky seen through air (its light over pi); the cartoon's is its own flat colour.
+        const bool sky_light = passes.sky && passes.skylight && in_.sky_texture && in_.sky;
+        const auto [sky_up,sky_down] = in_.sky_texture && in_.sky ? sky_irradiance() : std::pair<V3,V3>{};
+        xyz(scene,"uSkyUp",sky_up);
+        xyz(scene,"uSkyDown",sky_down);
+        xyz(scene,"uHazeColor",cel ? V3{.74,.86,.97} : V3{sky_up[0]/std::numbers::pi,sky_up[1]/std::numbers::pi,
+                                                          sky_up[2]/std::numbers::pi});
         scene.scalar("uExposure",float(std::exp2(camera.exposure)));
         scene.scalar("uSunShadowLayer",0.f);
         scene.scalar("uShadowBias",.0005f);
         scene.scalar("uLampBounce",.2f);
         scene.integer("uShadowEnabled",passes.shadows);
         scene.integer("uEnableSpecular",passes.specular);
-        scene.integer("uSkyLight",passes.sky && passes.skylight);
+        scene.integer("uSkyLight",sky_light);
+        // The wall projector's lamp with its picture in it (the lights' second, when the house has one).
+        const bool wall_on = project_wall && wall_ && scene_.lights.size() > 1 && passes.direct;
+        scene.integer("uWallOn",wall_on);
+        if (wall_on) {
+            const auto& lamp = scene_.lights[1];
+            const auto& picture = screens_[std::size_t(Screen::projector)];
+            gl_.ActiveTexture(GL_TEXTURE0+unsigned(live_wall_unit));
+            gl_.BindTexture(GL_TEXTURE_2D,picture.id);
+            scene.integer("uWallPicture",live_wall_unit);
+            scene.integer("uWallFlip",picture.live);
+            gl_.UniformMatrix4fv(scene.location("uWallProj"),1,GL_FALSE,wall_->data());
+            xyz(scene,"uWallLamp",lamp.position);
+            xyz(scene,"uWallColor",live_light(lamp));
+            scene.scalar("uWallSoft",float(std::max(lamp.intensity,0.)*.0795774715));
+        }
         scene.integer("uLampsEnabled",passes.direct);
         scene.integer("uGlow",passes.emission);
         scene.integer("uStudioAlbedoOnly",!passes.lighting);
@@ -3100,29 +3191,28 @@ void main(){
             xyz(scene,"uMidTint",V3{.80,.80,.86});
             xyz(scene,"uLitTint",V3{1.08,1.04,.94});
             scene.scalar("uPunch",1.35f);
-            scene.scalar("uHatch",.07f);
+            // The shade is drawn with marks (live_cel.frag.glsl): pen strokes, dots, big dots, leopard, cheetah, zebra,
+            // tiger, giraffe. Each part takes one from this mix, mostly dots.
+            static constexpr float marks[8]{1.f,4.f,1.5f,1.f,1.f,1.f,1.f,1.f};
+            for (int i = 0; i < 8; ++i) scene.scalar(("uShadeMarks["+std::to_string(i)+"]").c_str(),marks[i]);
+            scene.integer("uMarkByCell",1);
+            scene.scalar("uHatch",.3f);
+            scene.scalar("uHatchPitch",std::max(3.f,7.f*detail));     // seven pixels at 720 lines
+            scene.scalar("uBigDots",5.f);                             // the big dots: five times that
+            scene.scalar("uMarkSize",.3f);                            // an animal mark, metres
         } else scene.integer("uLinearOutput",optical);
         scene.scalar("uSolid",1.f);
+        // Faces turned away are not drawn, as Marble Studio Phong discards them: a wall seen from behind shows what is
+        // beyond it. Here the card culls them before any pixel is shaded.
         const auto& solids = filtered_draws(plan) ? visible_ : opaque_;
         gl_.BindBuffer(GL_DRAW_INDIRECT_BUFFER,filtered_draws(plan) ? visible_draws_ : draws_);
+        gl_.Enable(GL_CULL_FACE);
         if (!solids.empty()) gl_.MultiDrawArraysIndirect(GL_TRIANGLES,nullptr,GLsizei(solids.size()),0);
+        gl_.Disable(GL_CULL_FACE);
         if (cel) gl_.DrawBuffers(2,paint_only);    // what follows paints over the picture and leaves the cells alone
-        if (!optical) {
-            // The screens, each its own quad on the cheapest program for it. Under a lens they are left as their
-            // surface's glow: a display picture has no place in the lens pass's scene light.
-            gl_.Enable(GL_POLYGON_OFFSET_FILL);
-            gl_.PolygonOffset(-2.f,-4.f);
-            gl_.DepthFunc(GL_LEQUAL);
-            gl_.DepthMask(0);
-            if (scene_.lab_tv) live_screen(mvp,*scene_.lab_tv,Screen::lab_tv);
-            if (scene_.projection) live_screen(mvp,*scene_.projection,Screen::blueprint);
-            if (scene_.light_profile) live_screen(mvp,*scene_.light_profile,Screen::light_profile);
-            if (scene_.hdr_monitors[0]) live_screen(mvp,*scene_.hdr_monitors[0],Screen::hdr_linear);
-            if (scene_.hdr_monitors[1]) live_screen(mvp,*scene_.hdr_monitors[1],Screen::hdr_display);
-            gl_.DepthMask(GL_TRUE);
-            gl_.DepthFunc(GL_LESS);
-            gl_.Disable(GL_POLYGON_OFFSET_FILL);
-        }
+        // The screens, each its own quad: its picture is the light its face gives off, exposed with the scene, or
+        // handed to the lens pass as light when one follows.
+        live_screens(mvp,camera.eye,float(std::exp2(camera.exposure)),optical);
         if (const GLsizei glass = passes.glass ? prepare_glass(plan,camera.eye,camera.direction) : 0) {
             gl_.UseProgram(scene.id);
             scene.scalar("uSolid",0.f);
@@ -3130,7 +3220,9 @@ void main(){
             gl_.Enable(GL_BLEND);
             gl_.BlendFunc(GL_ONE,GL_ONE_MINUS_SRC_ALPHA);
             gl_.DepthMask(0);
+            gl_.Enable(GL_CULL_FACE);
             gl_.MultiDrawArraysIndirect(GL_TRIANGLES,nullptr,glass,0);
+            gl_.Disable(GL_CULL_FACE);
             gl_.DepthMask(GL_TRUE);
             gl_.Disable(GL_BLEND);
         }
@@ -3168,8 +3260,8 @@ void main(){
             live.ink.integer("uDepth",live_depth_unit);
             gl_.Uniform2f(live.ink.location("uPixel"),1.f/float(width),1.f/float(height));
             gl_.Uniform2f(live.ink.location("uPlanes"),.055f,175.f);     // camera_projection's near and far
-            live.ink.scalar("uLine",1.f);
-            live.ink.scalar("uWobble",.8f);
+            live.ink.scalar("uLine",std::clamp(detail,.5f,4.f));
+            live.ink.scalar("uWobble",.8f*detail);
             live.ink.scalar("uBoil",0.f);
             live.ink.scalar("uInkReach",16.f);
             live.ink.scalar("uCellInk",.5f);
