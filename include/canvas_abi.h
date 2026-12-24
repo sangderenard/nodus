@@ -3,6 +3,7 @@
 // Minimal canvas API for placing modules and drawing droopy rope edges between contacts
 #pragma once
 
+#include <stddef.h>   // size_t (gp_canvas_row_state_take): GCC does not bring it in with stdint.h
 #include <stdint.h>
 
 // Expose module/frame constants used across compilation units.
