@@ -14,6 +14,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <tuple>
 #include <utility>
@@ -45,7 +46,8 @@ public:
     bool deserialize(InputArchive& in) override;
     enum class Operation : std::uint64_t {
         Card=1, Put=2, Remove=3, Status=4, ChooseResident=5,
-        Pin=6, Unpin=7, Write=8, WriteRegion=9, Scatter=10, Allocate=11
+        Pin=6, Unpin=7, Write=8, WriteRegion=9, Scatter=10, Allocate=11,
+        Level=12, Route=13
     };
     enum class Result : std::uint64_t {
         Ok=0, Invalid=1, CardUnknown=2, Quota=3, StateConflict=4,
@@ -88,6 +90,14 @@ public:
     // first 96 bytes are the U64[12] request and whose n remaining bytes are its payload (a U8[n] tensor). A machine
     // sending its states on the same wire as its work has them applied in the order it sent them, before the work
     // that reads them. A packet's result leaves on the "settled" pin as {card, address, 0, result}.
+    //
+    // Level and Route are taken as request packets only, and need no card. They set the numbers that law orders are
+    // cut and routed by, on the running row, and are saved with it:
+    //   Level  request[3] a law's program (0: every law), request[4] the level its orders are stripped to now (0: whole).
+    //          An order is stripped no further than its own work packet allows or its law's record lists.
+    //   Route  request[4] names the number and request[5] is its value (RouteNumber): 1 trial, 2 at once, 3 patience in
+    //          ms, all with request[3] 0; 4 lean, with request[3] the law worker's target.
+    // Each settles as {card, request[3], 0, Ok or Invalid}.
     const char* id_cstr() const noexcept override {return "nodus.tensor.state.library";}
     const char* name_cstr() const noexcept override {return "Tensor state library";}
     ToolCaps caps() const override {return ToolCaps::None;}
@@ -105,7 +115,9 @@ public:
 
     // The volunteer cycle (case a11b5c9b1be74c9b9fb684790f7fd5a3): "the state library on a table that outputs work
     // and inputs state returns from the work". Besides its U64[12] requests the row takes, on its table's Input row:
-    //   U64[7] work packet {card, base, invocations, work id, Y invocations, target, program}: queued (rule 3);
+    //   U64[8] work packet {card, base, invocations, work id, Y invocations, target, program, level}: queued (rule 3);
+    //   U64[7] (no level word) is level 0: the work is never stripped. The level word is the deepest level the work may
+    //   be stripped to for speed; how far it is stripped is the Level number above. Law orders honour it;
     //   U64[6] (no program word) is program 0, any job on the target device;
     //   U64[N,10] batch (gpu_work_row_tool.h VolunteerSlots): each receipt slot finishes its work, or re-queues it
     //   when it failed (rule 2: retry, no re-checking); each null slot is filled with queued work, its target kept
@@ -136,14 +148,47 @@ public:
     struct Law {
         std::uint64_t program=0;
         std::vector<work::LawBuffer> inputs,outputs;
+        // Its levels, as the workers' own records list them (law_worker.h LawLevel): which inputs each reads and which
+        // outputs it writes. The entry's name is the worker's to know and is not kept here.
+        std::vector<work::LawLevel> levels;
     };
     bool configure_laws(std::vector<Law> laws,std::uint32_t at_once=64,std::uint32_t patience_ms=10000);
+    // The numbers a Level or Route request sets, for a builder to set and anyone to read back.
+    //   Trial       orders out at once at a law worker that has not yet answered this work (1): it is measured before it
+    //               is trusted. Beyond them it gets an order only when no measured worker can take it
+    //   AtOnce      orders out at once at any one law worker (configure_laws' at_once)
+    //   PatienceMs  an order not answered in this long is sent again (configure_laws' patience_ms)
+    //   Lean        per law worker, the weight on its expected wait when workers are compared, per mille (1000): below
+    //               1000 it is preferred, above it avoided
+    enum class RouteNumber : std::uint64_t { Trial=1, AtOnce=2, PatienceMs=3, Lean=4 };
+    bool set_level(std::uint64_t program,std::uint64_t level);
+    std::uint64_t level_now(std::uint64_t program) const;
+    bool set_route(std::uint64_t target,RouteNumber which,std::uint64_t value);
+    // What the library knows of one law worker for one program at one level: the numbers the choice of worker is made
+    // from. Said on the "workers" port (a library with laws has it, after its other ports) each time an answer changes
+    // them; what nobody takes is dropped.
+    struct WorkerState {
+        std::uint64_t target=0,program=0,level=0;
+        std::uint64_t out=0;        // orders out at that worker now
+        std::uint64_t samples=0;    // answers the next three are worked out from, the newest eight at most
+        std::uint64_t alone_ns=0;   // an order's time out and back with none ahead of it there: the trip and the work
+        std::uint64_t each_ns=0;    // what every order already out there adds to that
+        std::uint64_t work_ns=0;    // of an answer's time, the worker's own
+        std::uint64_t wait_ns=0;    // so one more order sent now is expected back in this long
+        std::uint64_t level_now=0;  // the level this program's orders are stripped to now
+        std::uint64_t lean=1000;    // the weight on wait_ns when workers are compared, per mille
+        std::uint64_t silent=0;     // 1 while the worker is passed over for leaving work unanswered
+    };
+    static_assert(sizeof(WorkerState)==12*sizeof(std::uint64_t));
     // Settled: each finished work packet {card, base, work id, status} (status 0 done, otherwise the terminal
     // failure), and each request packet's {card, address, 0, result}, for whoever ordered it.
     using Settled = std::array<std::uint64_t,4>;
     int32_t settled_pin() const {return 2+static_cast<int32_t>(worker_ports_.size());}
+    int32_t workers_pin() const {
+        return laws_.empty()?-1:3+static_cast<int32_t>(worker_ports_.size()+order_ports_.size()+order_replies_.size());
+    }
     int32_t row_port_count() const override {
-        return 3+static_cast<int32_t>(worker_ports_.size()+order_ports_.size()+order_replies_.size());
+        return 3+static_cast<int32_t>(worker_ports_.size()+order_ports_.size()+order_replies_.size())+(laws_.empty()?0:1);
     }
     ToolRowPort row_port(int32_t index) const override {
         if(index==0)return ToolRowPort{ToolPortKind::Argument,0.0f,0.5f,"blank",8};
@@ -161,6 +206,7 @@ public:
             std::advance(reply,index-first_reply);
             return ToolRowPort{ToolPortKind::Return,1.0f,.9f,reply->second.c_str(),sizeof(Settled)};
         }
+        if(index==workers_pin())return ToolRowPort{ToolPortKind::Return,1.0f,.99f,"workers",sizeof(WorkerState)};
         return ToolRowPort{};
     }
     struct CycleCounts {
@@ -336,10 +382,10 @@ private:
     std::map<WorkKey,CompletionWindow> work_windows_;
 
     // The volunteer cycle's state, under its own lock (device_performance takes mutex_).
-    using WorkPacket=std::array<std::uint64_t,7>;
+    using WorkPacket=std::array<std::uint64_t,8>;
     bool cycle_step(ToolStackContext& context);
     bool eligible_target(std::uint64_t program,std::uint64_t target) const;
-    std::uint64_t choose_target_locked(std::uint64_t program,std::uint64_t lanes);
+    std::uint64_t choose_target_locked(std::uint64_t program,std::uint64_t lanes,std::uint64_t level=0);
     void fill_and_settle_locked(std::vector<std::uint64_t>& words);
     void settle_locked(Settled result,int32_t order);
     mutable std::mutex cycle_mutex_;
@@ -348,7 +394,8 @@ private:
     std::unordered_map<std::uint64_t,int32_t> work_reply_order_;
     std::deque<WorkPacket> work_queue_;
     std::unordered_map<std::uint64_t,WorkPacket> outstanding_;  // work id -> the packet as queued
-    struct SentWork {std::chrono::steady_clock::time_point when;std::uint64_t target;};
+    // `level` and `ahead` are a law order's: the level it left at, and how many orders were out at its worker before it.
+    struct SentWork {std::chrono::steady_clock::time_point when;std::uint64_t target;std::uint64_t level=0,ahead=0;};
     std::unordered_map<std::uint64_t,SentWork> sent_at_;  // work id -> library's assigned device and send time
     std::unordered_set<std::uint64_t> said_late_;               // work ids already said to be late
     std::vector<std::uint64_t> inflight_by_device_;
@@ -372,6 +419,28 @@ private:
     std::unordered_set<std::uint64_t> law_full_;       // targets whose cable had no room in this turn
     std::unordered_set<std::uint64_t> law_again_;      // work ids sent more than once: whose answer it is is not known
     std::map<std::uint64_t,std::chrono::steady_clock::time_point> law_silent_;  // targets that let work go unanswered, until when
+
+    // Levels, and the choice among law workers.
+    bool set_level_locked(std::uint64_t program,std::uint64_t level);
+    bool set_route_locked(std::uint64_t target,std::uint64_t which,std::uint64_t value);
+    std::uint64_t order_level_locked(const WorkPacket& packet) const;
+    struct LawWait {std::uint64_t samples=0,alone_ns=0,each_ns=0,work_ns=0,ns=0;};
+    LawWait law_wait_locked(std::uint64_t target,std::uint64_t program,std::uint64_t level,std::uint64_t out) const;
+    void tell_locked(std::uint64_t target,std::uint64_t program,std::uint64_t level);
+    std::map<std::uint64_t,std::uint64_t> level_now_;   // program (0: every law) -> the level its orders are stripped to now
+    std::uint32_t law_trial_=1;
+    std::map<std::uint64_t,std::uint32_t> lean_;         // law target -> per mille, where it is not 1000
+    // (target, program): that worker answered that it has not the level an order was cut to, so it is sent this program whole.
+    std::set<std::pair<std::uint64_t,std::uint64_t>> whole_only_;
+    // A law worker's newest eight answers for one program at one level: how many orders were out there ahead of each
+    // when it left, how long it was away, and how much of that was the worker's own time.
+    struct LawTiming {
+        std::array<std::uint64_t,8> ahead{},total{},work{};
+        std::size_t count=0,next=0;
+    };
+    using LawKey=std::tuple<std::uint64_t,std::uint64_t,std::uint64_t>;   // target, program, level
+    std::map<LawKey,LawTiming> law_timings_;
+    std::deque<WorkerState> told_;                       // waiting for room on the "workers" port
 };
 
 } // namespace nodus::gpu

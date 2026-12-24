@@ -2,6 +2,11 @@
 // Work that carries its own tensors: the records a worker takes and gives back, the same on a FIFO inside one canvas and
 // on a link's bulk FIFO between two instances. WorkItem: the program to run (`definition`) and its inputs, in the
 // program's order. WorkOutputs: the same id, a status (0 = done) and each output's bytes under the address the item named.
+//
+// A level (law_worker.h LawLevel) is how far a program is stripped for speed: 0 is the whole program. An item cut to a
+// level carries that level's inputs and names that level's outputs, and its answer says the level that was run. The
+// level is written after everything else and only when it is not 0, so a record of a whole program is the bytes it
+// always was, and a side built before levels reads one as before.
 #include "nodus_link.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 
@@ -57,14 +62,16 @@ struct WorkItem {
     std::vector<std::pair<uint64_t, TensorBytes>> puts;   // library state written before the row runs
     std::vector<TensorBytes> inputs;                      // pushed in order (work token, then control, ...)
     std::vector<uint64_t> outputs;                        // addresses read back after the row
+    uint64_t level = 0;                                   // the level the item is cut to; 0 = the whole program
 };
 struct WorkOutputs {
     uint64_t id = 0, status = 1;                          // 0 = the row succeeded and its receipt said 0
     TensorBytes row_output;
     std::vector<std::pair<uint64_t, std::vector<uint8_t>>> state;
     double ms = 0;
+    uint64_t level = 0;                                   // the level that was run
     bool operator==(const WorkOutputs& o) const {
-        if (status != o.status || row_output.dtype != o.row_output.dtype || row_output.shape != o.row_output.shape || state.size() != o.state.size()) return false;
+        if (status != o.status || level != o.level || row_output.dtype != o.row_output.dtype || row_output.shape != o.row_output.shape || state.size() != o.state.size()) return false;
         // a receipt carries timings: compare a U64 receipt's status word only, every other output byte for byte
         const bool receipt = row_output.dtype == NODUS_DTYPE_U64 && row_output.bytes.size() <= 32 * 8 * 16;
         if (receipt ? (row_output.bytes.size() < 8 || o.row_output.bytes.size() < 8 || std::memcmp(row_output.bytes.data(), o.row_output.bytes.data(), 8) != 0)
@@ -78,6 +85,7 @@ inline std::vector<uint8_t> encode_work(const WorkItem& w) {
     o.u(w.puts.size()); for (const auto& [a, t] : w.puts) { o.u(a); write_tensor(o, t); }
     o.u(w.inputs.size()); for (const auto& t : w.inputs) write_tensor(o, t);
     o.u(w.outputs.size()); for (auto a : w.outputs) o.u(a);
+    if (w.level) o.u(w.level);
     return o.b;
 }
 inline bool decode_work(const std::vector<uint8_t>& b, WorkItem& w) {
@@ -86,6 +94,7 @@ inline bool decode_work(const std::vector<uint8_t>& b, WorkItem& w) {
     for (uint64_t i = 0, n = r.u(); i < n && r.ok; ++i) { const auto a = r.u(); w.puts.push_back({a, read_tensor(r)}); }
     for (uint64_t i = 0, n = r.u(); i < n && r.ok; ++i) w.inputs.push_back(read_tensor(r));
     for (uint64_t i = 0, n = r.u(); i < n && r.ok; ++i) w.outputs.push_back(r.u());
+    if (r.ok && r.at < b.size()) w.level = r.u();
     return r.ok;
 }
 constexpr uint32_t kWorkOutputsMagic = 0x3154554F;   // "OUT1"
@@ -93,6 +102,7 @@ inline std::vector<uint8_t> encode_outputs(const WorkOutputs& x) {
     Writer o; o.u(kWorkOutputsMagic, 4); o.u(x.id); o.u(x.status); write_tensor(o, x.row_output);
     o.u(x.state.size()); for (const auto& [a, v] : x.state) { o.u(a); o.blob(v); }
     o.u(uint64_t(x.ms * 1e6));
+    if (x.level) o.u(x.level);
     return o.b;
 }
 inline bool decode_outputs(const std::vector<uint8_t>& b, WorkOutputs& x) {
@@ -100,6 +110,7 @@ inline bool decode_outputs(const std::vector<uint8_t>& b, WorkOutputs& x) {
     x = {}; x.id = r.u(); x.status = r.u(); x.row_output = read_tensor(r);
     for (uint64_t i = 0, n = r.u(); i < n && r.ok; ++i) { const auto a = r.u(); x.state.push_back({a, r.blob()}); }
     x.ms = double(r.u()) / 1e6;
+    if (r.ok && r.at < b.size()) x.level = r.u();
     return r.ok && r.at==b.size();
 }
 

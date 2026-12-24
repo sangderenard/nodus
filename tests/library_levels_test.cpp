@@ -1,0 +1,366 @@
+// library_levels_test <level_law library>: the tensor state library's levels and its choice among law workers. The library
+// row and two law worker rows in one process, their ports joined by this test as a canvas's cables would join them; the
+// second worker can be put a trip away (its orders arrive late).
+//   1 a level is declared in the program's record, carried on the order, run by the worker and said in the answer: a cut
+//     order carries fewer inputs, writes only its level's outputs, and an output it does not write keeps what it held
+//   2 how far orders are stripped is a number set by a request packet; an order is stripped no further than its own work
+//     packet allows or its law lists, and work that allows nothing is never stripped
+//   3 a worker whose record has not the level says so: the order goes again whole, and stays whole for that worker
+//   4 the choice of worker: one not yet measured is tried with one order while a measured one takes the rest; once both
+//     are measured a burst stays with the near one; `lean` and `at once` change the route on the running row
+//   5 levels and the routing numbers are saved with the row and come back the same; settings without them are the
+//     version they were; no tensor is left
+#include "nodus_work_records.h"   // first: winsock2.h before windows.h
+#include "law_worker.h"
+#include "tensor_state_library_tool.h"
+#include "tool_registry.h"
+
+#include <array>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+// The rows no one link owns, the law worker among them (include/nodus_link_rows.h, which is not included here for the
+// transports it brings with it).
+namespace nodus::link { void register_shared_rows(ToolRegistry& registry); }
+
+namespace {
+namespace fs = std::filesystem;
+namespace work = nodus::work;
+using nodus::link::WorkItem;
+using Library = nodus::gpu::TensorStateLibraryTool;
+using Clock = std::chrono::steady_clock;
+int failures = 0;
+#define CHECK(c) do { if (!(c)) { std::printf("FAIL %d %s\n", __LINE__, #c); ++failures; } } while (0)
+
+constexpr uint64_t kCard = 31, kProgram = 0x71, kNear = Library::kLawTargetBase, kFar = Library::kLawTargetBase + 1, kBase = 9000;
+
+static int live_tensors() {
+    int n = 0;
+    for (uint64_t id = 1; id <= (1u << 16); ++id) { NodusTensorDesc d{}; if (nodus_tensor_describe(id, &d) == NODUS_OK) ++n; }
+    return n;
+}
+
+// One law worker's cable from the library and the way back.
+struct Way {
+    std::deque<std::pair<Clock::time_point, uint64_t>> orders;   // each with the time it arrives at the worker
+    std::deque<uint64_t> answers;
+    Clock::duration trip{};                                      // how long an order is on its way
+    int whole = 0, cut = 0;                                      // orders carried: whole, and cut to a level
+    size_t bytes = 0;                                            // the size of the last order carried
+};
+struct Rig {
+    Library library;
+    std::unique_ptr<ITool, std::function<void(ITool*)>> worker[2];
+    Way way[2];
+    std::deque<Library::Settled> settled;
+    std::deque<Library::WorkerState> said;
+    int32_t settled_pin = 0, workers_pin = 0;
+};
+
+static int32_t library_publish(void* host, int32_t pin, const void* data, size_t bytes) {
+    auto& rig = *static_cast<Rig*>(host);
+    if ((pin == 2 || pin == 3) && bytes == sizeof(uint64_t)) {
+        uint64_t token = 0;
+        std::memcpy(&token, data, bytes);
+        Way& way = rig.way[pin - 2];
+        const auto carried = nodus::link::tensor_of(token);
+        WorkItem item;
+        if (nodus::link::decode_work(carried.bytes, item)) { if (item.level) ++way.cut; else ++way.whole; }
+        way.bytes = carried.bytes.size();
+        way.orders.push_back({Clock::now() + way.trip, token});
+        return 1;
+    }
+    if (pin == rig.settled_pin && bytes == sizeof(Library::Settled)) {
+        Library::Settled value{};
+        std::memcpy(value.data(), data, bytes);
+        rig.settled.push_back(value);
+        return 1;
+    }
+    if (pin == rig.workers_pin && bytes == sizeof(Library::WorkerState)) {
+        Library::WorkerState value;
+        std::memcpy(&value, data, bytes);
+        rig.said.push_back(value);
+        return 1;
+    }
+    return 0;
+}
+static int32_t nothing_waits(void*, int32_t, void*, size_t, size_t*) { return 0; }
+static int32_t has_room(void*, int32_t, int32_t) { return 1; }
+static int32_t worker_consume(void* host, int32_t pin, void* out, size_t capacity, size_t* written) {
+    Way& way = *static_cast<Way*>(host);
+    if (pin != 0 || capacity < sizeof(uint64_t) || way.orders.empty() || way.orders.front().first > Clock::now()) return 0;
+    std::memcpy(out, &way.orders.front().second, sizeof(uint64_t));
+    way.orders.pop_front();
+    *written = sizeof(uint64_t);
+    return 1;
+}
+static int32_t worker_publish(void* host, int32_t pin, const void* data, size_t bytes) {
+    Way& way = *static_cast<Way*>(host);
+    if (pin != 1 || bytes != sizeof(uint64_t)) return 0;
+    uint64_t token = 0;
+    std::memcpy(&token, data, bytes);
+    way.answers.push_back(token);
+    return 1;
+}
+
+// One run of the library, given `tokens` and the answers that have come back, then one of each worker.
+static void turn(Rig& rig, std::vector<uint64_t> tokens = {}) {
+    for (Way& way : rig.way) {
+        tokens.insert(tokens.end(), way.answers.begin(), way.answers.end());
+        way.answers.clear();
+    }
+    RawStackFrame frame{};
+    raw_stack_init_frame(frame, 1 << 16);
+    for (const auto token : tokens) raw_stack_push_abstract_tensor(frame, {token});
+    ToolRowPortAccess ports{&rig, library_publish, nothing_waits, has_room, nullptr};
+    ToolStackContext context{};
+    context.stack.raw = &frame;
+    context.row_ports = &ports;
+    rig.library.execute_stack(context);
+    raw_stack_free_mask(frame);
+    if (frame.backend) gp_mem_backend_release(frame.backend);
+    for (int k = 0; k < 2; ++k) {
+        ToolRowPortAccess cable{&rig.way[k], worker_publish, worker_consume, has_room, nullptr};
+        ToolStackContext at_worker{};
+        at_worker.row_ports = &cable;
+        rig.worker[k]->execute_stack(at_worker);
+    }
+}
+// Turns until `count` results are on the settled pin.
+static bool until(Rig& rig, size_t count, int ms = 5000) {
+    const auto from = Clock::now();
+    while (rig.settled.size() < count && Clock::now() - from < std::chrono::milliseconds(ms)) {
+        turn(rig);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return rig.settled.size() >= count;
+}
+
+// A request packet (tensor_state_library_tool.h): the U64[12] request, then its payload.
+static uint64_t request(uint64_t op, uint64_t address, const std::vector<uint8_t>& payload = {}, uint64_t fourth = 0, uint64_t fifth = 0) {
+    std::array<uint64_t, Library::kRequestWords> q{};
+    q[0] = op; q[1] = kCard; q[2] = 1; q[3] = address; q[4] = op == 1 ? uint64_t(1) << 20 : fourth; q[5] = fifth;
+    const uint64_t shape[1] = {sizeof(q) + payload.size()};
+    const uint64_t h = nodus_tensor_create(NODUS_DTYPE_U8, 1, shape);
+    nodus_tensor_write(h, 0, q.data(), sizeof(q));
+    if (!payload.empty()) nodus_tensor_write(h, sizeof(q), payload.data(), payload.size());
+    return h;
+}
+// The result of one request packet.
+static uint64_t ask(Rig& rig, uint64_t packet) {
+    rig.settled.clear();
+    turn(rig, {packet});
+    const uint64_t result = rig.settled.size() == 1 ? rig.settled.front()[3] : ~uint64_t(0);
+    rig.settled.clear();
+    return result;
+}
+// A work packet: `target` 0 leaves the choice to the library, `may` is the deepest level the work may be stripped to.
+static uint64_t order(uint64_t id, uint64_t target, uint64_t may) {
+    const uint64_t shape[1] = {8}, words[8] = {kCard, kBase, 1, id, 0, target, kProgram, may};
+    const uint64_t h = nodus_tensor_create(NODUS_DTYPE_U64, 1, shape);
+    nodus_tensor_write(h, 0, words, sizeof(words));
+    return h;
+}
+static std::vector<uint8_t> bytes_of(const std::vector<double>& v) {
+    std::vector<uint8_t> b(v.size() * sizeof(double));
+    std::memcpy(b.data(), v.data(), b.size());
+    return b;
+}
+static bool held(Rig& rig, uint64_t at, const std::vector<double>& wanted) {
+    const auto loan = rig.library.borrow_cpu(kCard, at, false);
+    return loan && loan.bytes() == wanted.size() * sizeof(double) && std::memcmp(loan.data(), wanted.data(), loan.bytes()) == 0;
+}
+static std::vector<double> each(const std::vector<double>& a, const std::vector<double>& b, double gain, int form) {
+    std::vector<double> out(a.size());
+    for (size_t i = 0; i < a.size(); ++i) out[i] = form == 0 ? a[i] * gain + b[i] : form == 1 ? a[i] * b[i] : a[i] * gain;
+    return out;
+}
+
+// The law as both sides declare it: inputs a, b, gain at kBase, kBase + 1, kBase + 2; outputs sum, detail after them.
+// Level 1 reads a and gain and writes sum.
+static bool make(Rig& rig, const std::string& law, bool second_has_level, Clock::duration second_trip) {
+    const work::LawBuffer many{NODUS_DTYPE_F64, {64}}, one{NODUS_DTYPE_F64, {1}};
+    bool ok = true;
+    for (int k = 0; k < 2; ++k) {
+        work::LawWorkerSettings settings;
+        settings.threads = 2;
+        work::LawProgram program{kProgram, law, "level_law", {many, many, one}, {many, many}, true};
+        if (k == 0 || second_has_level) program.levels.push_back({"level_law_plain", {0, 2}, {0}});
+        settings.programs.push_back(program);
+        MemoryOutputArchive saved;
+        ok = settings.serialize(saved) && ok;
+        uint32_t version = 0;
+        if (saved.bytes.size() >= 8) std::memcpy(&version, saved.bytes.data() + 4, sizeof(version));
+        ok = version == (program.levels.empty() ? 1u : 2u) && ok;   // a record with no level is the bytes it always was
+        rig.worker[k] = tool_registry_global().create("nodus.law.worker");
+        if (!rig.worker[k]) return false;
+        rig.worker[k]->initialize({});
+        MemoryInputArchive in(saved.bytes);
+        ok = rig.worker[k]->deserialize(in) && ok;
+    }
+    rig.way[1].trip = second_trip;
+    Library::Law declared;
+    declared.program = kProgram;
+    declared.inputs = {many, many, one};
+    declared.outputs = {many, many};
+    declared.levels.push_back({"", {0, 2}, {0}});
+    rig.library.configure(64ull << 20, {}, false);
+    rig.library.configure_worker_ports({kNear, kFar});
+    rig.library.configure_program_targets({{kProgram, {kNear, kFar}}});
+    ok = rig.library.configure_laws({declared}) && ok;
+    rig.library.initialize({});
+    rig.settled_pin = rig.library.settled_pin();
+    rig.workers_pin = rig.library.workers_pin();
+    ok = rig.workers_pin == rig.settled_pin + 1 && rig.library.row_port_count() == rig.workers_pin + 1 &&
+         std::strcmp(rig.library.row_port(rig.workers_pin).name, "workers") == 0 && ok;
+    return ask(rig, request(1, 0)) == 0 && ok;
+}
+static void close_rig(Rig& rig) {
+    for (auto& worker : rig.worker) if (worker) worker->shutdown();
+    for (Way& way : rig.way) {
+        CHECK(way.orders.empty() && way.answers.empty());
+        for (const auto& [when, token] : way.orders) { (void)when; nodus_tensor_destroy(token); }
+        for (const auto token : way.answers) nodus_tensor_destroy(token);
+    }
+    rig.library.shutdown();
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc != 2) return 2;
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    const std::string law = fs::absolute(argv[1]).string();
+    nodus::link::register_shared_rows(tool_registry_global());
+    const int before = live_tensors();
+
+    std::vector<double> a(64), b(64), moved(64);
+    for (int i = 0; i < 64; ++i) { a[size_t(i)] = 1 + i * .5; b[size_t(i)] = 100 - i; moved[size_t(i)] = 11 + i * .5; }
+    const std::vector<double> three{3}, two{2};
+    {
+        // 1, 2: levels on the near worker, which lists the level.
+        Rig rig;
+        CHECK(make(rig, law, false, Clock::duration::zero()));
+        CHECK(ask(rig, request(8, kBase, bytes_of(a))) == 0 && ask(rig, request(8, kBase + 1, bytes_of(b))) == 0 &&
+              ask(rig, request(8, kBase + 2, bytes_of(three))) == 0);
+        turn(rig, {order(1, kNear, 0)});
+        CHECK(until(rig, 1) && rig.settled.front() == (Library::Settled{kCard, kBase, 1, 0}));
+        CHECK(held(rig, kBase + 3, each(a, b, 3, 0)) && held(rig, kBase + 4, each(a, b, 3, 1)));
+        const size_t whole_bytes = rig.way[0].bytes;
+        CHECK(rig.way[0].whole == 1 && !rig.way[0].cut && !rig.said.empty() && rig.said.back().target == kNear &&
+              rig.said.back().program == kProgram && !rig.said.back().level && rig.said.back().samples == 1 && rig.said.back().alone_ns > 0);
+
+        // The level is a number on a port. It is refused for a program that is no law here.
+        CHECK(ask(rig, request(8, kBase, bytes_of(moved))) == 0);
+        CHECK(ask(rig, request(12, kProgram + 1, {}, 1)) == uint64_t(Library::Result::Invalid) && !rig.library.level_now(kProgram));
+        CHECK(ask(rig, request(12, kProgram, {}, 1)) == 0 && rig.library.level_now(kProgram) == 1);
+        turn(rig, {order(2, kNear, 3)});   // it may be stripped further than the law lists: it leaves at the law's deepest
+        CHECK(until(rig, 1) && rig.settled.front() == (Library::Settled{kCard, kBase, 2, 0}));
+        CHECK(held(rig, kBase + 3, each(moved, b, 3, 2)));    // the level's sum: b was not read
+        CHECK(held(rig, kBase + 4, each(a, b, 3, 1)));        // detail is not written at this level: it keeps what it held
+        CHECK(rig.way[0].cut == 1 && rig.way[0].bytes + 64 * sizeof(double) <= whole_bytes);
+        CHECK(rig.said.back().level == 1 && rig.said.back().level_now == 1 && rig.said.back().samples == 1);
+        std::printf("an order whole %zu bytes, cut to level 1 %zu bytes\n", whole_bytes, rig.way[0].bytes);
+        rig.settled.clear();
+        turn(rig, {order(3, kNear, 0)});   // work that allows no stripping is whole, whatever the number says
+        CHECK(until(rig, 1) && held(rig, kBase + 3, each(moved, b, 3, 0)) && held(rig, kBase + 4, each(moved, b, 3, 1)));
+        CHECK(rig.way[0].whole == 2 && rig.way[0].cut == 1);
+
+        // 3: the far worker's record has no level.
+        CHECK(ask(rig, request(8, kBase + 2, bytes_of(two))) == 0);
+        turn(rig, {order(4, kFar, 1)});
+        CHECK(until(rig, 1) && rig.settled.front() == (Library::Settled{kCard, kBase, 4, 0}));
+        CHECK(rig.way[1].cut == 1 && rig.way[1].whole == 1 && rig.library.cycle_counts().retried == 1 && !rig.library.cycle_counts().failed);
+        CHECK(held(rig, kBase + 3, each(moved, b, 2, 0)) && held(rig, kBase + 4, each(moved, b, 2, 1)));
+        rig.settled.clear();
+        turn(rig, {order(5, kFar, 1)});
+        CHECK(until(rig, 1) && rig.way[1].cut == 1 && rig.way[1].whole == 2 && rig.library.cycle_counts().retried == 1);
+
+        // 5: saved and read back.
+        CHECK(ask(rig, request(13, kFar, {}, 4, 250)) == 0 && ask(rig, request(13, 0, {}, 1, 2)) == 0);
+        MemoryOutputArchive saved, again;
+        uint32_t version = 0;
+        CHECK(rig.library.serialize(saved) && saved.bytes.size() >= 8);
+        if (saved.bytes.size() >= 8) std::memcpy(&version, saved.bytes.data() + 4, sizeof(version));
+        Library reopened;
+        MemoryInputArchive in(saved.bytes);
+        CHECK(version == 6 && reopened.deserialize(in) && reopened.serialize(again) && again.bytes == saved.bytes &&
+              reopened.level_now(kProgram) == 1 && reopened.workers_pin() == rig.workers_pin);
+        close_rig(rig);
+    }
+    {
+        // 4: the choice. The far worker's orders are 200 ms on their way.
+        Rig rig;
+        CHECK(make(rig, law, true, std::chrono::milliseconds(200)));
+        CHECK(ask(rig, request(8, kBase, bytes_of(a))) == 0 && ask(rig, request(8, kBase + 1, bytes_of(b))) == 0 &&
+              ask(rig, request(8, kBase + 2, bytes_of(three))) == 0);
+        turn(rig, {order(10, kNear, 0)});
+        CHECK(until(rig, 1));
+        rig.settled.clear();
+        const auto burst = [&](uint64_t first, int count) {
+            std::vector<uint64_t> orders;
+            for (int k = 0; k < count; ++k) orders.push_back(order(first + uint64_t(k), 0, 0));
+            turn(rig, orders);
+        };
+        burst(11, 6);   // the near worker is measured, the far one is not: it is tried with one
+        CHECK(rig.way[1].whole == 1 && rig.way[0].whole == 6);
+        CHECK(until(rig, 6));
+        rig.settled.clear();
+        Library::WorkerState near_state, far_state;
+        for (const auto& state : rig.said) (state.target == kNear ? near_state : far_state) = state;
+        std::printf("near: alone %.2f ms, each %.2f ms; far: alone %.2f ms, each %.2f ms\n", near_state.alone_ns / 1e6,
+                    near_state.each_ns / 1e6, far_state.alone_ns / 1e6, far_state.each_ns / 1e6);
+        CHECK(far_state.samples == 1 && far_state.alone_ns >= 200000000ull && near_state.samples == 6 && near_state.alone_ns < far_state.alone_ns);
+        burst(21, 6);   // both measured: six more are done sooner near than one is far
+        CHECK(rig.way[1].whole == 1 && rig.way[0].whole == 12);
+        CHECK(until(rig, 6));
+        rig.settled.clear();
+
+        // The route is numbers on the running row. A lean of 1 per mille makes the far worker's wait count for nothing.
+        CHECK(ask(rig, request(13, 7, {}, 4, 500)) == uint64_t(Library::Result::Invalid));   // 7 is no law worker
+        CHECK(ask(rig, request(13, kFar, {}, 4, 1)) == 0 && ask(rig, request(13, kNear, {}, 4, 1000000)) == 0);
+        burst(31, 1);
+        CHECK(rig.way[1].whole == 2 && rig.way[0].whole == 12);
+        CHECK(until(rig, 1) && rig.said.back().target == kFar && rig.said.back().lean == 1);
+        rig.settled.clear();
+        CHECK(ask(rig, request(13, kFar, {}, 4, 1000)) == 0 && ask(rig, request(13, kNear, {}, 4, 1000)) == 0);
+        // Two at once at a worker: the near one takes two, the next two go the long way, the fifth waits for room.
+        CHECK(ask(rig, request(13, 0, {}, 2, 2)) == 0);
+        burst(41, 5);
+        CHECK(rig.way[0].whole == 14 && rig.way[1].whole == 4 && rig.library.cycle_counts().queued == 1);
+        CHECK(until(rig, 5) && !rig.library.cycle_counts().queued && !rig.library.cycle_counts().outstanding && !rig.library.cycle_counts().failed);
+        CHECK(held(rig, kBase + 3, each(a, b, 3, 0)) && held(rig, kBase + 4, each(a, b, 3, 1)));
+        close_rig(rig);
+    }
+    {
+        // 5: a library whose laws list no level and whose numbers are as built is saved as the version it was.
+        Library plain;
+        Library::Law declared;
+        const work::LawBuffer many{NODUS_DTYPE_F64, {64}};
+        declared.program = kProgram;
+        declared.inputs = {many};
+        declared.outputs = {many};
+        plain.configure(64ull << 20, {}, false);
+        plain.configure_worker_ports({kNear});
+        plain.configure_program_targets({{kProgram, {kNear}}});
+        MemoryOutputArchive saved;
+        uint32_t version = 0;
+        CHECK(plain.configure_laws({declared}) && plain.serialize(saved) && saved.bytes.size() >= 8);
+        if (saved.bytes.size() >= 8) std::memcpy(&version, saved.bytes.data() + 4, sizeof(version));
+        CHECK(version == 5);
+        declared.levels.push_back({"", {0}, {3}});   // an output the law has not
+        CHECK(!plain.configure_laws({declared}));
+    }
+    const int after = live_tensors();
+    std::printf("tensors alive %d before, %d after\n", before, after);
+    CHECK(after <= before);
+    std::printf("library_levels_test: %d failures\n", failures);
+    return failures ? 1 : 0;
+}

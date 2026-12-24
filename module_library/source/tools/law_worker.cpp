@@ -5,6 +5,10 @@
 //
 // It runs only the laws its own settings name (law_worker.h). An order for any other, or with inputs of another shape, is
 // answered with a status and runs nothing: 2 no such program here, 3 the inputs are not the program's, 4 the law failed.
+//
+// An order cut to a level (law_worker.h LawLevel) runs that level's entry on that level's inputs and gives back that
+// level's outputs; the answer says the level. A level this worker's record does not list, or whose entry its library
+// does not give, is answered 5 and runs nothing: whoever sent it may send the order whole.
 #include "law_worker.h"
 #include "nodus_work_records.h"
 #include "platform_library.h"
@@ -25,7 +29,7 @@ namespace {
 namespace work = nodus::work;
 using nodus::link::WorkItem;
 using nodus::link::WorkOutputs;
-enum Status : uint64_t { kDone = 0, kNoProgram = 2, kWrongInputs = 3, kLawFailed = 4 };
+enum Status : uint64_t { kDone = 0, kNoProgram = 2, kWrongInputs = 3, kLawFailed = 4, kNoLevel = 5 };
 
 uint64_t bytes_of(const work::LawBuffer& b) {
     uint64_t n = nodus_tensor_dtype_size(b.dtype);
@@ -38,6 +42,7 @@ struct Law {
     work::LawProgram spec;
     void* module = nullptr;
     Entry entry = nullptr;
+    std::vector<Entry> level_entry;   // one for each of spec.levels; null where the library does not give it
     void (*reset)() = nullptr;
     uint32_t (*take)() = nullptr;
     std::mutex one;               // held through a call of a law that is not concurrent
@@ -47,6 +52,12 @@ struct Law {
         module = platform_library_open(spec.library.c_str());
         if (!module) return false;
         entry = reinterpret_cast<Entry>(platform_library_symbol(module, spec.entry.c_str()));
+        for (const auto& l : spec.levels) {
+            level_entry.push_back(reinterpret_cast<Entry>(platform_library_symbol(module, l.entry.c_str())));
+            if (!level_entry.back())
+                std::fprintf(stderr, "[law worker] program %llu: %s does not give its level %zu, %s\n", static_cast<unsigned long long>(spec.id),
+                             spec.library.c_str(), level_entry.size(), l.entry.c_str());
+        }
         reset = reinterpret_cast<void (*)()>(platform_library_symbol(module, "turing_validation_error_reset"));
         take = reinterpret_cast<uint32_t (*)()>(platform_library_symbol(module, "turing_validation_error_take"));
         for (const auto& o : spec.outputs) {
@@ -181,20 +192,26 @@ private:
         const auto found = laws_.find(item.definition);   // laws_ does not change while threads run
         if (found == laws_.end()) return kNoProgram;
         Law& law = *found->second;
-        if (item.inputs.size() != law.spec.inputs.size() || item.outputs.size() != law.spec.outputs.size()) return kWrongInputs;
+        // The order's level: its inputs and outputs are that level's, in the level's order.
+        if (item.level > law.level_entry.size() || (item.level && !law.level_entry[size_t(item.level) - 1])) return kNoLevel;
+        const work::LawLevel* level = item.level ? &law.spec.levels[size_t(item.level) - 1] : nullptr;
+        const size_t ins = level ? level->inputs.size() : law.spec.inputs.size(), outs = level ? level->outputs.size() : law.spec.outputs.size();
+        if (item.inputs.size() != ins || item.outputs.size() != outs) return kWrongInputs;
         std::vector<void*> buffers;
-        for (size_t i = 0; i < item.inputs.size(); ++i) {
-            const auto& want = law.spec.inputs[i];
+        for (size_t i = 0; i < ins; ++i) {
+            const auto& want = law.spec.inputs[level ? level->inputs[i] : i];
             auto& given = item.inputs[i];
             if (given.dtype != want.dtype || given.shape != want.shape || given.bytes.size() != bytes_of(want)) return kWrongInputs;
             buffers.push_back(given.bytes.data());
         }
-        for (size_t i = 0; i < item.outputs.size(); ++i) out.state.push_back({item.outputs[i], std::vector<uint8_t>(size_t(law.output_bytes[i]))});
+        for (size_t i = 0; i < outs; ++i)
+            out.state.push_back({item.outputs[i], std::vector<uint8_t>(size_t(law.output_bytes[level ? level->outputs[i] : i]))});
         for (auto& [address, bytes] : out.state) { (void)address; buffers.push_back(bytes.data()); }
         std::unique_lock alone(law.one, std::defer_lock);
         if (!law.spec.concurrent) alone.lock();
         if (law.reset) law.reset();
-        law.entry(buffers.data(), nullptr);
+        (level ? law.level_entry[size_t(item.level) - 1] : law.entry)(buffers.data(), nullptr);
+        out.level = item.level;
         return law.take && law.take() ? kLawFailed : kDone;
     }
 
