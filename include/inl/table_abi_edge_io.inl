@@ -746,6 +746,14 @@ int32_t gp_table_edge_share(GP_TableContext* ctx, int32_t edge_idx, GP_TableCont
     return 1;
 }
 
+int32_t gp_table_edge_unshare(GP_TableContext* ctx, int32_t edge_idx) {
+    if (!ctx) return 0;
+    ensure_edge_fifos(ctx);
+    if (edge_idx < 0 || edge_idx >= static_cast<int32_t>(ctx->edge_fifos.size())) return 0;
+    ctx->edge_fifos.share(static_cast<size_t>(edge_idx), std::make_shared<EdgeTensorFifo>());
+    return 1;
+}
+
 int32_t gp_table_edge_subscribe(GP_TableContext* ctx, int32_t edge_idx, unsigned long long subscriber_key) {
     if (!ctx) return 0;
     return gp_table_edge_subscribe_ex(ctx, edge_idx, subscriber_key, /*start_at_head=*/1);
@@ -774,6 +782,37 @@ int32_t gp_table_edge_subscribe_ex(GP_TableContext* ctx, int32_t edge_idx, unsig
             }
         }
     }
+    return 1;
+}
+
+int32_t gp_table_edge_pass_reader(GP_TableContext* from, int32_t from_edge, unsigned long long from_key,
+                                  GP_TableContext* to, int32_t to_edge, unsigned long long to_key) {
+    if (!from || !to || !from_key || !to_key) return 0;
+    ensure_edge_fifos(from);
+    ensure_edge_fifos(to);
+    if (from_edge < 0 || from_edge >= static_cast<int32_t>(from->edge_fifos.size()) || to_edge < 0 || to_edge >= static_cast<int32_t>(to->edge_fifos.size())) return 0;
+    auto* was = from->edge_fifos[static_cast<size_t>(from_edge)].find_reader(from_key);
+    if (!was) return 0;
+    const uint64_t seq = was->seq.load(std::memory_order_acquire);
+    if (from == to && from_edge == to_edge && from_key == to_key) return 1;
+    // The new reader first, so that the place is held all the while.
+    if (!gp_table_edge_subscribe_ex(to, to_edge, to_key, 1)) return 0;
+    auto* now = to->edge_fifos[static_cast<size_t>(to_edge)].find_reader(to_key);
+    if (!now) return 0;
+    now->seq.store(seq, std::memory_order_release);
+    if (ThreadManager* tm = table_thread_manager(to)) {
+        const auto& map = to->edge_subscriber_slots[static_cast<size_t>(to_edge)];
+        if (const auto slot = map.find(to_key); slot != map.end()) tm->update_reader_seq(slot->second, seq);
+    }
+    gp_table_edge_unsubscribe(from, from_edge, from_key);
+    return 1;
+}
+
+int32_t gp_table_edge_release_writer(GP_TableContext* ctx, int32_t edge_idx) {
+    if (!ctx) return 0;
+    ensure_edge_fifos(ctx);
+    if (edge_idx < 0 || edge_idx >= static_cast<int32_t>(ctx->edge_fifos.size())) return 0;
+    ctx->edge_fifos[static_cast<size_t>(edge_idx)].release_writer();
     return 1;
 }
 

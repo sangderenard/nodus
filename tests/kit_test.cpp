@@ -346,6 +346,175 @@ int main(int argc, char** argv) {
             nodus_headless_kit_state(home, "rows", 1, nullptr, nested_state, nullptr, 0);
         }
         CHECK(nested_state[0] == nodus::work::kKitLifted && nested_state[4] == 1);
+
+        // 7: a table carried whole with its canvas. A table of home writes straight into a table inside the canvas (a wire
+        // from the tree's top, which is a root already), and the canvas's own port gives what it makes (a cable at the table).
+        {
+            GP_CanvasModuleDesc cd{};
+            cd.w = 260; cd.h = 120;
+            std::snprintf(cd.label, sizeof(cd.label), "carried chain");
+            const int32_t carrier = nodus_headless_add_module(home, &cd);
+            CHECK(carrier >= 0 && nodus_headless_set_module_rows(home, carrier, held_row, 1) && nodus_headless_set_module_stack_contract(home, carrier, 1) &&
+                  nodus_headless_set_row_state(home, carrier, 0, frame.data(), frame.size()));
+            NodusHeadlessGraph* whole = nodus_headless_row_canvas(home, carrier, 0);
+            CHECK(whole && whole != home && whole != inner);
+            const int32_t whole_out = nodus_headless_declare_canvas_port(whole, "made", GP_CANVAS_PORT_OUT, 0);
+            const int32_t whole_root = nodus_headless_canvas_root_module(whole);
+            const int32_t cn = put_table(whole, "narrow inside", narrow), cw = put_table(whole, "widen inside", widen), cl = put_table(whole, "narrow last", narrow);
+            put_edge(whole, cn, 1, cw, 0); put_edge(whole, cw, 1, cl, 0); put_edge(whole, cl, 1, whole_root, whole_out);
+            CHECK(nodus_headless_row_canvas(home, carrier, 0) == whole);
+            // given3 -> widen outside -> (wire) -> narrow inside -> widen inside -> narrow last -> made -> made3
+            const int32_t given3 = nodus_headless_declare_canvas_port(home, "given3", GP_CANVAS_PORT_IN, 0), made3 = nodus_headless_declare_canvas_port(home, "made3", GP_CANVAS_PORT_OUT, 0);
+            const int32_t feeder = table("widen outside", widen);
+            lay(root, given3, feeder, 0);
+            const NodusHeadlessFifoConfig wire{8, 64, 0, type, 2, 0, 0};
+            // A direct wire, as the wires of a laid house are; fuse_test has a joined one taken over.
+            const int32_t wired = nodus_headless_connect_across(home, feeder, 1, whole, cn, 0, "", &wire, why, sizeof(why));
+            CHECK(wired >= 0);
+            put_edge(home, carrier, row_ports, root, made3);
+
+            Stream car{"given3", "made3", 2};
+            for (int k = 0; k < 20; ++k) beat(car, true);
+            empty_out(car, 4000);
+            CHECK(car.sent > 0 && car.came == car.sent && !car.wrong);          // the chain works through the wire and the canvas
+            std::printf("carried whole, at home: %d sent, %d came, %d wrong\n", car.sent, car.came, car.wrong);
+
+            uint64_t whole_key = 0;
+            int32_t ws[6] = {};
+            int32_t which = nodus_headless_kit_count(home, "rows");      // the place of the next kit among the link's
+            const int32_t whole_planter = nodus_headless_plant_canvas_kit(home, carrier, repo.c_str(), "rows", &whole_key, why, sizeof(why));
+            CHECK(whole_planter >= 0 && whole_key && nodus_headless_kit_count(home, "rows") == which + 1);
+            if (whole_planter < 0) std::printf("not planted whole: %s\n", why);
+            CHECK(nodus_headless_plant_canvas_kit(home, carrier, repo.c_str(), "rows", &listed, why, sizeof(why)) == whole_planter && listed == whole_key);   // asked again
+            CHECK(nodus_headless_plant_canvas_kit(home, feeder, repo.c_str(), "rows", &listed, why, sizeof(why)) < 0);      // holds no canvas
+            for (int k = 0; whole_planter >= 0 && k < 240000; ++k) {
+                beat(car, false);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                CHECK(nodus_headless_kit_state(home, "rows", which, &listed, ws, said, sizeof(said)) && listed == whole_key);
+                if (ws[0] == nodus::work::kKitRefused || (ws[0] == nodus::work::kKitLaid && ws[1] == ws[2])) break;
+            }
+            std::printf("the kit carried whole: stage %d, %d roots, %d linked %s\n", ws[0], ws[1], ws[2], said);
+            CHECK(ws[0] == nodus::work::kKitLaid && ws[1] == 1 && ws[2] == 1 && !ws[3]);      // one root: the wire in and the cable out share it, one each way
+            const auto through = [&](Stream& s) {      // one tensor, in to out: the ticks it takes
+                empty_out(s, 4000);
+                feed(s);
+                int ticks = 0;
+                while (s.came < s.sent && ticks < 2000) { beat(s, false); std::this_thread::sleep_for(std::chrono::milliseconds(1)); ++ticks; }
+                return ticks;
+            };
+            const int ticks_home = through(car);
+            for (int k = 0; k < 20; ++k) beat(car, true);
+            empty_out(car, 4000);
+            CHECK(car.came == car.sent && !car.wrong);                           // planted, laid there, and still run here
+
+            const int32_t over = nodus_headless_hand_kit(home, "rows", whole_key, 1, why, sizeof(why));
+            CHECK(over != 0);
+            for (int k = 0; k < 4000; ++k) {
+                beat(car, true);
+                nodus_headless_kit_state(home, "rows", which, nullptr, ws, said, sizeof(said));
+                if (ws[3] == 1) break;
+            }
+            CHECK(ws[3] == 1 && paused_in(home, carrier) == 1);
+            if (ws[3] != 1) std::printf("the kit carried whole was not handed over: %s %s\n", why, said);
+            const int here = car.came;
+            for (int k = 0; k < 300; ++k) { beat(car, true); std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+            empty_out(car, 8000);
+            CHECK(car.came == car.sent && !car.wrong && car.came > here + 250);  // every one came back, through the other instance
+            std::printf("the kit carried whole handed over (asked: %d): %d sent, %d came, %d wrong\n", over, car.sent, car.came, car.wrong);
+            const int ticks_away = through(car);
+            std::printf("one tensor in to out through the carried canvas: %d ticks at home, %d ticks through the other instance\n", ticks_home, ticks_away);
+
+            const int32_t back = nodus_headless_hand_kit(home, "rows", whole_key, 0, why, sizeof(why));
+            CHECK(back != 0);
+            for (int k = 0; k < 4000; ++k) {
+                beat(car, false);
+                nodus_headless_kit_state(home, "rows", which, nullptr, ws, said, sizeof(said));
+                if (ws[3] == 0) break;
+            }
+            CHECK(ws[3] == 0 && !paused_in(home, carrier));
+            if (ws[3] != 0) std::printf("the kit carried whole was not taken back: %s %s\n", why, said);
+            for (int k = 0; k < 100; ++k) beat(car, true);
+            empty_out(car, 4000);
+            CHECK(car.came == car.sent && !car.wrong);
+            std::printf("the kit carried whole taken back (asked: %d): %d sent, %d came, %d wrong\n", back, car.sent, car.came, car.wrong);
+            CHECK(nodus_headless_hand_kit(home, "rows", whole_key, 2, why, sizeof(why)) != 0);
+            for (int k = 0; k < 30000 && ws[0] != nodus::work::kKitLifted; ++k) {
+                beat(car, false); std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                nodus_headless_kit_state(home, "rows", which, nullptr, ws, nullptr, 0);
+            }
+            CHECK(ws[0] == nodus::work::kKitLifted);
+
+            // 8: the same, where the wire into the canvas carries bytes: each token crosses as a tensor of those bytes.
+            // given4 -> tensors to bytes (home) -> (wire of 128-byte tokens) -> bytes to tensors (inside) -> made -> made4
+            const auto byte_table = [&](NodusHeadlessGraph* canvas, const char* name, bool back) {
+                GP_CanvasModuleDesc bd{};
+                bd.w = 220; bd.h = 80;
+                std::snprintf(bd.label, sizeof(bd.label), "%s", name);
+                const int32_t m = nodus_headless_add_module(canvas, &bd);
+                const GP_CanvasModuleRowDesc one{1, 0, 0, 1, "nodus.bytes.as_tensor"};
+                const uint32_t set[3] = {0x31544142u, 128, back ? 1u : 0u};
+                CHECK(m >= 0 && nodus_headless_set_module_rows(canvas, m, &one, 1) && nodus_headless_set_row_state(canvas, m, 0, reinterpret_cast<const uint8_t*>(set), sizeof(set)) &&
+                      nodus_headless_set_port_empty(canvas, m, row_ports, 4));
+                return m;
+            };
+            std::snprintf(cd.label, sizeof(cd.label), "carried bytes");
+            const int32_t bearer = nodus_headless_add_module(home, &cd);
+            CHECK(bearer >= 0 && nodus_headless_set_module_rows(home, bearer, held_row, 1) && nodus_headless_set_module_stack_contract(home, bearer, 1) &&
+                  nodus_headless_set_row_state(home, bearer, 0, frame.data(), frame.size()));
+            NodusHeadlessGraph* bytes_in = nodus_headless_row_canvas(home, bearer, 0);
+            CHECK(bytes_in && bytes_in != whole);
+            const int32_t bytes_out = nodus_headless_declare_canvas_port(bytes_in, "made", GP_CANVAS_PORT_OUT, 0);
+            const int32_t wrap = byte_table(bytes_in, "bytes to tensors", false);
+            put_edge(bytes_in, wrap, row_ports + 1, nodus_headless_canvas_root_module(bytes_in), bytes_out);
+            CHECK(nodus_headless_row_canvas(home, bearer, 0) == bytes_in);
+            const int32_t given4 = nodus_headless_declare_canvas_port(home, "given4", GP_CANVAS_PORT_IN, 0), made4 = nodus_headless_declare_canvas_port(home, "made4", GP_CANVAS_PORT_OUT, 0);
+            const int32_t unwrap = byte_table(home, "tensors to bytes", true);
+            lay(root, given4, unwrap, row_ports);
+            const NodusHeadlessFifoConfig byte_wire{128, 64, 0, 0, 0, 0, 0};
+            CHECK(nodus_headless_connect_across(home, unwrap, row_ports + 1, bytes_in, wrap, row_ports, "", &byte_wire, why, sizeof(why)) >= 0);
+            put_edge(home, bearer, row_ports, root, made4);
+            Stream by{"given4", "made4", 0};
+            for (int k = 0; k < 20; ++k) beat(by, true);
+            empty_out(by, 4000);
+            CHECK(by.sent > 0 && by.came == by.sent && !by.wrong);
+            std::printf("carried bytes, at home: %d sent, %d came, %d wrong\n", by.sent, by.came, by.wrong);
+            uint64_t bytes_key = 0;
+            which = nodus_headless_kit_count(home, "rows");
+            const int32_t bytes_planter = nodus_headless_plant_canvas_kit(home, bearer, repo.c_str(), "rows", &bytes_key, why, sizeof(why));
+            CHECK(bytes_planter >= 0 && bytes_key && bytes_key != whole_key);
+            if (bytes_planter < 0) std::printf("the canvas with a wire of bytes was not planted: %s\n", why);
+            for (int k = 0; bytes_planter >= 0 && k < 240000; ++k) {
+                beat(by, false);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                CHECK(nodus_headless_kit_state(home, "rows", which, &listed, ws, said, sizeof(said)) && listed == bytes_key);
+                if (ws[0] == nodus::work::kKitRefused || (ws[0] == nodus::work::kKitLaid && ws[1] == ws[2])) break;
+            }
+            CHECK(ws[0] == nodus::work::kKitLaid && ws[1] == 1 && ws[2] == 1);
+            if (ws[0] != nodus::work::kKitLaid) std::printf("the kit with a wire of bytes: stage %d %s\n", ws[0], said);
+            CHECK(nodus_headless_hand_kit(home, "rows", bytes_key, 1, why, sizeof(why)) != 0);
+            for (int k = 0; k < 4000; ++k) {
+                beat(by, true);
+                nodus_headless_kit_state(home, "rows", which, nullptr, ws, said, sizeof(said));
+                if (ws[3] == 1) break;
+            }
+            CHECK(ws[3] == 1 && paused_in(home, bearer) == 1);
+            const int had = by.came;
+            for (int k = 0; k < 300; ++k) { beat(by, true); std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+            empty_out(by, 8000);
+            CHECK(by.came == by.sent && !by.wrong && by.came > had + 250);
+            std::printf("the kit with a wire of bytes handed over: %d sent, %d came, %d wrong\n", by.sent, by.came, by.wrong);
+            CHECK(nodus_headless_hand_kit(home, "rows", bytes_key, 0, why, sizeof(why)) != 0);
+            for (int k = 0; k < 4000; ++k) {
+                beat(by, false);
+                nodus_headless_kit_state(home, "rows", which, nullptr, ws, said, sizeof(said));
+                if (ws[3] == 0) break;
+            }
+            CHECK(ws[3] == 0 && !paused_in(home, bearer));
+            for (int k = 0; k < 100; ++k) beat(by, true);
+            empty_out(by, 4000);
+            CHECK(by.came == by.sent && !by.wrong);
+            std::printf("the kit with a wire of bytes taken back: %d sent, %d came, %d wrong\n", by.sent, by.came, by.wrong);
+        }
     }
 
     // 5

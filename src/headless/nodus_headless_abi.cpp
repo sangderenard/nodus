@@ -172,6 +172,7 @@ struct NodusHeadlessGraph {
         int32_t from_edge = -1, to_edge = -1;
     };
     std::vector<TreeWireEnds> tree_wire_ends;
+    std::vector<int32_t> tree_wire_spares;   // cables of the wire table that a taken-over end used and gave back (wire_end_to)
 
     // The last graph policy change (graph_policy.h), at the top of a tree: what each changed setting was, while the
     // change is on trial, and the tick the trial ends.
@@ -1384,6 +1385,7 @@ bool plan_fuse(NodusHeadlessGraph* g, std::vector<int32_t> modules, const std::f
                 set.resize(bytes);
                 if (bytes && !nodus_headless_get_row_state(g, m, r, set.data(), bytes, &bytes)) return no(std::string(id) + " does not give its settings");
             }
+            if (row_base(id) == nodus::canvas_row::kCanvasRowToolId) return no(std::string(id) + " holds a canvas: a table that holds one is carried whole, not compiled into a row");
             if (const auto& cannot = row_cannot(entry->library_path); !cannot.empty()) return no(id + cannot);
             plan.libraries.insert(entry->library_path);
             const auto found = source_index.emplace(source.generic_string(), int32_t(plan.group.sources.size()));
@@ -1403,7 +1405,9 @@ bool plan_fuse(NodusHeadlessGraph* g, std::vector<int32_t> modules, const std::f
     const int32_t tensor = nodus_headless_abstract_tensor_type_id();
     int32_t in_ports = 0, ports = 0;
     std::vector<std::vector<int32_t>> after(modules.size());
-    for (int pass = 0; pass < 3; ++pass)                                // inside, then in, then out: ports in a steady order
+    NodusHeadlessGraph* above = g;
+    while (above->parent) above = above->parent;
+    for (int pass = 0; pass < 3; ++pass) {                              // inside, then in, then out: ports in a steady order
         for (int32_t e = 0, n = nodus_headless_get_edge_count(g); e < n; ++e) {
             GP_CanvasEdgeDesc d{};
             int32_t type = 0;
@@ -1429,10 +1433,29 @@ bool plan_fuse(NodusHeadlessGraph* g, std::vector<int32_t> modules, const std::f
             if (++ports > kRowStride) return no("more than " + std::to_string(kRowStride) + " cables leave the group");
             in_ports += arrives;
         }
-    const NodusHeadlessGraph* top = g;
-    while (top->parent) top = top->parent;
-    for (const auto& w : top->tree_wire_ends)
-        for (const int32_t m : {w.from == g ? w.from_module : -1, w.to == g ? w.to_module : -1}) if (of.count(m)) return no(name_of(m) + " is wired to another canvas");
+        // A wire that reaches a table of the group straight from another canvas is a cable of the group like any other: the
+        // one row gets a port for it, which takes the wire's own FIFO over (wire_end_to), so the wire itself is not moved.
+        for (size_t i = 0; pass && i < above->tree_wire_ends.size(); ++i) {
+            const auto& w = above->tree_wire_ends[i];
+            if (!w.from || !w.plugged) continue;
+            const bool leaves = w.from == g && of.count(w.from_module), arrives = w.to == g && of.count(w.to_module);
+            if (leaves && arrives) return no("a wire joins two tables of the group");
+            if (pass != (arrives ? 1 : leaves ? 2 : -1)) continue;
+            NodusCableContract c{};
+            if (!nodus_headless_get_wire_contract(above, int32_t(i), &c)) return no("a wire's contract cannot be read");
+            const int32_t type = c.fifo.type_id;
+            if (c.fifo.token_bytes <= 0 || c.fifo.slots <= 0) return no("a wire has no size");
+            if (type != 0 && type != tensor && type != ValueTypeRegistry::global().builtin(VT_VOID_PTR)) return no("a wire carries values that are neither bytes nor tensors");
+            const int32_t cable = int32_t(plan.group.cables.size()), m = leaves ? w.from_module : w.to_module, at = leaves ? w.from_contact : w.to_contact;
+            plan.group.cables.push_back({ports, uint32_t(c.fifo.token_bytes), uint32_t(c.fifo.slots), type == tensor ? 1 : type ? 2 : 0});
+            if (leaves && !out_at.emplace(std::pair{m, at}, cable).second) return no(name_of(m) + " sends one output down several cables");
+            if (arrives && !in_at.emplace(std::pair{m, at}, cable).second) return no(name_of(m) + " has several cables on one input");
+            plan.outer.push_back({m, at, leaves});
+            plan.group.ports.push_back({leaves, std::to_string(of[m]) + ":" + std::to_string(at) + " " + name_of(m), uint32_t(c.fifo.token_bytes)});
+            if (++ports > kRowStride) return no("more than " + std::to_string(kRowStride) + " cables leave the group");
+            in_ports += arrives;
+        }
+    }
     for (const auto& need : needs) {
         const auto& at = need.output ? out_at : in_at;
         const auto c = at.find({modules[size_t(need.place)], need.contact});
@@ -1487,14 +1510,29 @@ int32_t lay_group_table(NodusHeadlessGraph* g, const FusePlan& plan, const std::
 }
 // The group's outside cables, one for each port of its table: plugged into the table's ports (onto), or back on the ends the
 // ports stand for. What waits on a moved cable is lost.
+// The wire that reaches a table's contact straight from another canvas (into it, or `output`: out of it), or -1.
+int32_t wire_at(NodusHeadlessGraph* g, int32_t module, int32_t contact, bool output) {
+    NodusHeadlessGraph* top = g;
+    while (top->parent) top = top->parent;
+    for (size_t i = 0; i < top->tree_wire_ends.size(); ++i) {
+        const auto& w = top->tree_wire_ends[i];
+        if (!w.from || !w.plugged) continue;
+        if (output ? w.from == g && w.from_module == module && w.from_contact == contact : w.to == g && w.to_module == module && w.to_contact == contact) return int32_t(i);
+    }
+    return -1;
+}
+// The group's cables moved onto its one table's ports, or back. An end that is a wire is not a cable of this canvas: move_wires.
 bool move_ports(NodusHeadlessGraph* g, const std::vector<FusePlan::Outer>& ends, int32_t table, bool onto) {
     bool good = true;
     for (size_t p = 0; p < ends.size(); ++p)
-        good = (onto ? move_cables(g, ends[p].module, ends[p].contact, table, kRowPorts + int32_t(p), ends[p].output)
+        if (wire_at(g, ends[p].module, ends[p].contact, ends[p].output) >= 0) continue;
+        else good = (onto ? move_cables(g, ends[p].module, ends[p].contact, table, kRowPorts + int32_t(p), ends[p].output)
                      : move_cables(g, table, kRowPorts + int32_t(p), ends[p].module, ends[p].contact, ends[p].output)) && good;
     return good;
 }
 }  // namespace
+
+static bool move_wires(NodusHeadlessGraph* g, const std::vector<FusePlan::Outer>& ends, int32_t table, bool onto);      // with the wires' own code, below
 
 extern "C" int32_t nodus_headless_fuse_source(NodusHeadlessGraph* g, const int32_t* modules, int32_t count, const char* repo,
                                               char* out_source, int32_t capacity, char* error, int32_t error_capacity) {
@@ -1540,7 +1578,7 @@ extern "C" int32_t nodus_headless_fuse_tables(NodusHeadlessGraph* g, const int32
     if (module_by_label(g, label) >= 0) return fail("those tables are fused already");
     const int32_t table = lay_group_table(g, plan, id, label, why);
     if (table < 0) return fail(why);
-    if (!move_ports(g, plan.outer, table, true)) return fail("its cables could not all be moved");
+    if (!move_ports(g, plan.outer, table, true) || !move_wires(g, plan.outer, table, true)) return fail("its cables could not all be moved");
     for (int32_t i = 0; i < count; ++i) nodus_headless_set_module_paused(g, modules[i], 1);
     return table;
 }
@@ -1573,7 +1611,7 @@ extern "C" int32_t nodus_headless_unfuse_tables(NodusHeadlessGraph* g, int32_t f
         end(row);
     }
     platform_library_close(handle);
-    const bool good = !ends.empty() && move_ports(g, ends, fused, false);
+    const bool good = !ends.empty() && move_ports(g, ends, fused, false) && move_wires(g, ends, fused, false);
     if (good) { for (const int32_t m : modules) nodus_headless_set_module_paused(g, m, 0); nodus_headless_set_module_paused(g, fused, 1); }
     return good ? 1 : 0;
 }
@@ -3628,9 +3666,95 @@ extern "C" int32_t nodus_headless_wire_plugged(NodusHeadlessGraph* tree, int32_t
 }
 
 // The table and edge holding a wire's FIFO: the tree's wire table, or a joined wire's `from` table.
+// A joined wire's cable in the table of its writing end (`from`) or of its reading end, as it stands now. A table numbers
+// its cables by position, and the positions after a cable move down when that cable is taken out (a cable moved to a
+// fused table, say). So the position kept when the wire was joined is not relied on: the cable is found by its key.
+static int32_t joined_edge(const NodusHeadlessGraph::TreeWireEnds& w, bool from) {
+    NodusHeadlessGraph* g = from ? w.from : w.to;
+    int32_t edge = -1;
+    if (g && g->table && gp_table_edge_index_for_key(g->table, resolve_row_key(g, from ? w.from_module : w.to_module, from ? w.from_contact : w.to_contact), &edge) && edge >= 0) return edge;
+    return from ? w.from_edge : w.to_edge;
+}
 static GP_TableContext* wire_fifo(NodusHeadlessGraph* top, const NodusHeadlessGraph::TreeWireEnds& ends, int32_t* edge) {
-    *edge = ends.joined ? ends.from_edge : ends.edge;
+    *edge = ends.joined ? joined_edge(ends, true) : ends.edge;
     return ends.joined ? ends.from->table : top->tree_wires;
+}
+
+// One end of a wire taken over by another port, or given back: a kit's root (kits.inl), or the port of the one table a
+// group is fused into (move_wires). Owner, 2026-12-23: a wire from the common ancestor "already [is a root] relatively".
+// So the wire is not moved and its FIFO is not replaced: (`table`, `contact`) of `canvas` holds that very FIFO from then
+// on, and the table at the wire's other end is not touched.
+// `output`: the end taken over is the wire's writer. The FIFO forgets its writer and takes the next to publish, so the
+// far table goes on reading: what waited is still read. Otherwise the end is the wire's reader, and its place in the FIFO
+// passes to the taker (gp_table_edge_pass_reader), so nothing waiting is lost and nothing is read twice; given back, the
+// place passes to the wire's own reader again.
+// A table's own Input or Output (contact 0 of a link's table) shares the FIFO as a joined wire's end does. A row's port
+// is bound to a FIFO by table and position, as a direct wire's end is: to the wire's own cable in the tree's wire table,
+// or for a joined wire, whose FIFO sits in a canvas's table where positions move, to a cable of the wire table that
+// shares it. The wire table's cables are never taken out, so that binding stays good.
+static bool wire_end_to(NodusHeadlessGraph* top, NodusHeadlessGraph* canvas, int32_t table, int32_t contact, int32_t wire, bool output, bool hand, uint32_t slots) {
+    NodusCableContract contract{};
+    if (!top || !canvas || wire < 0 || size_t(wire) >= top->tree_wire_ends.size() || !nodus_headless_get_wire_contract(top, wire, &contract)) return false;
+    const auto& w = top->tree_wire_ends[size_t(wire)];
+    int32_t fifo_edge = -1;
+    GP_TableContext* fifo = wire_fifo(top, w, &fifo_edge);
+    const auto taker = scalar_reader_key(table, contact), reader = scalar_reader_key(w.to_module, w.to_contact);
+    const bool port = contact >= GP_CANVAS_ROW_PORT_CONTACT_BASE;
+    GP_TableContext* own = w.joined ? w.to->table : fifo;              // where the wire's own reader reads
+    const int32_t own_edge = w.joined ? joined_edge(w, false) : fifo_edge;
+    GP_TableContext* at = canvas->table;                               // where the taker reads or writes
+    int32_t edge = -1;
+    if (!port) {
+        const auto key = resolve_row_key(canvas, table, contact);
+        if (!gp_table_edge_index_for_key(canvas->table, key, &edge) || edge < 0) {
+            gp_table_add_edge(canvas->table, key, key);
+            if (!gp_table_edge_index_for_key(canvas->table, key, &edge) || edge < 0) return false;
+        }
+    } else if (!hand) {
+        int bound = -1;
+        if (!gp_canvas_find_tree_wire(canvas->ctx, table, contact, output ? 1 : 0, &at, &bound) || !at) return false;
+        edge = bound;
+    } else if (!w.joined) {
+        at = fifo; edge = fifo_edge;
+    } else {
+        if (!top->tree_wires) top->tree_wires = gp_table_create(nullptr);
+        at = top->tree_wires;
+        if (!at) return false;
+        if (!top->tree_wire_spares.empty()) { edge = top->tree_wire_spares.back(); top->tree_wire_spares.pop_back(); }
+        else {
+            edge = gp_table_get_edge_count(at);
+            const uint64_t key = (1ull << 63) | (uint64_t(edge) << 1);
+            if (!gp_table_add_edge(at, key, key | 1) || gp_table_get_edge_count(at) != edge + 1) return false;
+        }
+    }
+    if (hand) {
+        if (port ? (w.joined && !gp_table_edge_share(at, edge, fifo, fifo_edge)) || !gp_canvas_add_tree_wire(canvas->ctx, table, contact, output ? 1 : 0, at, edge)
+                 : !gp_table_edge_share(at, edge, fifo, fifo_edge)) return false;
+        if (output) return gp_table_edge_release_writer(fifo, fifo_edge) != 0;
+        if (!w.joined) gp_canvas_remove_tree_wire_end(w.to->ctx, w.to_module, w.to_contact, 0, fifo, fifo_edge);
+        if (!port && slots) gp_canvas_set_module_batch(canvas->ctx, table, int32_t(slots));
+        return gp_table_edge_pass_reader(own, own_edge, reader, at, edge, taker) || gp_table_edge_subscribe_ex(at, edge, taker, 1);
+    }
+    bool good = true;
+    if (output) gp_table_edge_release_writer(fifo, fifo_edge);
+    else {
+        if (!w.joined) good = gp_canvas_add_tree_wire(w.to->ctx, w.to_module, w.to_contact, 0, fifo, fifo_edge) != 0;
+        good = (gp_table_edge_pass_reader(at, edge, taker, own, own_edge, reader) || gp_table_edge_subscribe_ex(own, own_edge, reader, 1)) && good;
+    }
+    if (!port) return gp_table_edge_unshare(at, edge) && configure_table_edge(canvas, edge, contract.fifo) && good;
+    gp_canvas_remove_tree_wire_end(canvas->ctx, table, contact, output ? 1 : 0, at, edge);
+    if (w.joined) { good = gp_table_edge_unshare(at, edge) && good; top->tree_wire_spares.push_back(edge); }
+    return good;
+}
+// A fused group's wires: each one's end at a table of the group goes to the port of the one table that stands for it, or back.
+static bool move_wires(NodusHeadlessGraph* g, const std::vector<FusePlan::Outer>& ends, int32_t table, bool onto) {
+    NodusHeadlessGraph* top = g;
+    while (top && top->parent) top = top->parent;
+    bool good = true;
+    for (size_t p = 0; p < ends.size(); ++p)
+        if (const int32_t wire = wire_at(g, ends[p].module, ends[p].contact, ends[p].output); wire >= 0)
+            good = wire_end_to(top, g, table, kRowPorts + int32_t(p), wire, ends[p].output, onto, 0) && good;
+    return good;
 }
 
 extern "C" int32_t nodus_headless_set_wire_on_change(NodusHeadlessGraph* tree, int32_t wire, int32_t on) {
@@ -3831,8 +3955,8 @@ static int32_t apply_path_policy(
             // cannot reach the same underlying FIFO independently.
             for (const auto& ends : top->tree_wire_ends) {
                 if (!ends.joined) continue;
-                if ((ends.from == a && ends.from_edge == fifo) ||
-                    (ends.to == a && ends.to_edge == fifo)) {
+                if ((ends.from == a && joined_edge(ends, true) == fifo) ||
+                    (ends.to == a && joined_edge(ends, false) == fifo)) {
                     table = wire_fifo(top, ends, &fifo);
                     break;
                 }
@@ -3895,10 +4019,11 @@ extern "C" int32_t nodus_headless_set_wire_contract(NodusHeadlessGraph* tree, in
     auto& ends = top->tree_wire_ends[static_cast<size_t>(wire)];
     if (ends.joined && !same_fifo(now.fifo, c->fifo)) {
         // A joined wire's FIFO remade: both ends configured afresh and shared again.
-        if (c->plugged != 1 || !configure_table_edge(ends.from, ends.from_edge, c->fifo) ||
-            !configure_table_edge(ends.to, ends.to_edge, c->fifo) ||
-            !gp_table_edge_share(ends.to->table, ends.to_edge, ends.from->table, ends.from_edge) ||
-            !gp_table_edge_subscribe_ex(ends.to->table, ends.to_edge, scalar_reader_key(ends.to_module, ends.to_contact), 1))
+        const int32_t from_edge = joined_edge(ends, true), to_edge = joined_edge(ends, false);
+        if (c->plugged != 1 || !configure_table_edge(ends.from, from_edge, c->fifo) ||
+            !configure_table_edge(ends.to, to_edge, c->fifo) ||
+            !gp_table_edge_share(ends.to->table, to_edge, ends.from->table, from_edge) ||
+            !gp_table_edge_subscribe_ex(ends.to->table, to_edge, scalar_reader_key(ends.to_module, ends.to_contact), 1))
             return 0;
     } else if (!same_fifo(now.fifo, c->fifo)) {
         const auto& f = c->fifo;
@@ -4472,7 +4597,9 @@ struct TimingObservation {
             id[0] = 0;
             if (gp_canvas_get_declared_module_row(g->ctx, m, r, &info, id, sizeof(id)) < 0) return false;
             if (info.kind == 0 || info.kind == 2) { if (info.attachment_count > 1) return false; continue; }
-            if (info.kind != 1 || !id[0] || std::strncmp(id, "nodus.fused.", 12) == 0 || std::strncmp(id, "nodus.work.shift", 16) == 0 || !joinable.row(id)) return false;
+            // A row that holds a canvas cannot be inside another row. A new one holds none yet, so asking its library
+            // (Joinable) does not show it: the row is known by what it is.
+            if (info.kind != 1 || !id[0] || canvas_holder(id) || std::strncmp(id, "nodus.fused.", 12) == 0 || std::strncmp(id, "nodus.work.shift", 16) == 0 || !joinable.row(id)) return false;
             ++tools;
         }
         return tools > 0;
@@ -4731,8 +4858,8 @@ struct PolicyTopology {
         for (size_t i = 0; i < top->tree_wire_ends.size(); ++i) {
             const auto& w = top->tree_wire_ends[i];
             if (w.joined) {
-                joined.emplace(std::make_pair(w.from, w.from_edge), int32_t(i));
-                joined.emplace(std::make_pair(w.to, w.to_edge), int32_t(i));
+                joined.emplace(std::make_pair(w.from, joined_edge(w, true)), int32_t(i));
+                joined.emplace(std::make_pair(w.to, joined_edge(w, false)), int32_t(i));
             }
             const int32_t ends[] = {of(w.from), w.from_module, w.from_contact, of(w.to), w.to_module, w.to_contact, w.joined};
             mix_words(ends, 7);

@@ -97,6 +97,18 @@ extern "C" int gp_canvas_remove_tree_wire(GP_CanvasContext* ctx_, GP_TableContex
     return 1;
 }
 
+extern "C" int gp_canvas_remove_tree_wire_end(GP_CanvasContext* ctx_, int module, int contact, int writer, GP_TableContext* table, int edge) {
+    auto* c = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!c) return 0;
+    const auto before = c->tree_wires.size();
+    c->tree_wires.erase(std::remove_if(c->tree_wires.begin(), c->tree_wires.end(),
+                                       [&](const auto& w) { return w.module == module && w.contact == contact && w.writer == (writer ? 1 : 0) && w.table == table && w.edge == edge; }),
+                        c->tree_wires.end());
+    if (c->tree_wires.size() == before) return 0;
+    ++c->tree_wire_revision;
+    return 1;
+}
+
 extern "C" int gp_canvas_port_count(GP_CanvasContext* ctx_) {
     auto* c = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
     return c ? static_cast<int>(c->canvas_ports.size()) : -1;

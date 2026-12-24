@@ -3,6 +3,9 @@ back (include/kit_records.h). The house does each step itself through its hook; 
 builder in between, outside the house's ticks. From the house's own machine only, like every other change.
 
     POST /api/graph/kit  {"do": "links"}                                   the links a kit can be planted for
+                         {"do": "make", "canvas": n, "tables": [t], "link": id, "form": "whole"}   one table carried whole with
+                                                                          the canvas it holds: nothing is compiled together,
+                                                                          and rows with no history are given one first
                          {"do": "make", "canvas": n, "tables": [..][, "link": id]}   no link: a kit whose place is this instance,
                                                                                     its table laid beside the group in its own canvas
                          {"do": "hand" | "back" | "lift", "kit": "<16 hex>"[, "link": id]}
@@ -25,6 +28,9 @@ NAME = re.compile(r"[0-9a-f]{16}")
 Refused = house_rows.Refused
 
 
+NO_HISTORY = ": the row has no version record"
+
+
 class Kits:
     """One kit is built at a time."""
     def __init__(self, port=house_graph.PolicyPort, builder=house_rows.BUILDER, repo=house_rows.REPO):
@@ -42,6 +48,45 @@ class Kits:
         if status < 0:
             raise Refused(502, "The house could not say")
         return {"links": [dict(zip(("link", "hub"), line.split(" ", 1))) for line in said.splitlines() if line]}
+
+    def make_whole(self, canvas, tables, link):
+        """One table carried whole with its canvas. The house packs each row's source from its history; a row that has none
+        (built before histories were kept) is given one from its source as it is, as the row editor does, and it is asked again."""
+        if type(canvas) is not int or canvas < 0 or not isinstance(tables, list) or len(tables) != 1 or type(tables[0]) is not int or tables[0] < 0:
+            raise Refused(400, "Name a canvas and the one table that holds the canvas to carry")
+        if not isinstance(link, str) or not LINK.fullmatch(link):
+            raise Refused(400, "Name the link to plant it for")
+        with self.lock:
+            if self.job["state"] == "building":
+                raise Refused(409, "Another kit is being built")
+            self.job = job = {"state": "building", "tables": 1, "link": link, "form": "whole"}
+        data = struct.pack("<i", tables[0])
+
+        def work():
+            end = {"state": "failed", "why": "It stopped"}
+            try:
+                rows, adopted = house_rows.Rows(self.port, self.builder), []
+                for _ in range(200):
+                    status, _, name = self.ask(6, "\n".join((str(self.repo), link)), data, canvas)
+                    if status >= 0 and NAME.fullmatch(name):
+                        end = {"state": "planted", "kit": name, "link": link, "form": "whole", "adopted": adopted}
+                        return
+                    row = name[:-len(NO_HISTORY)] if name.endswith(NO_HISTORY) else ""
+                    if not row or row in adopted:
+                        end["why"] = name or "The house would not plant it"
+                        return
+                    rows.adopt(row)
+                    adopted.append(row)
+                    self.job = dict(job, adopted=list(adopted))
+                end["why"] = "Too many of its rows have no history"
+            except house_rows.Refused as error:
+                end["why"] = str(error)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                end["why"] = str(error)
+            finally:
+                self.job = end
+        threading.Thread(target=work, daemon=True).start()
+        return job
 
     def make(self, canvas, tables, link):
         # `canvas` is the group's place in the house's reading of its graph (0 the top one; a canvas held by a canvas row has
@@ -102,6 +147,8 @@ class Kits:
         if what == "links":
             return self.links()
         if what == "make":
+            if body.get("form") == "whole":
+                return self.make_whole(body.get("canvas"), body.get("tables"), body.get("link"))
             return self.make(body.get("canvas"), body.get("tables"), body.get("link"))
         if what in ("hand", "back", "lift"):
             return self.hand(what, body.get("link"), body.get("kit"))

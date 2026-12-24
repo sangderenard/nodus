@@ -12,6 +12,12 @@
 //               table of that one row, set as the plan says, with one cable for each port. Asking again is harmless: the
 //               answer is how the kit stands there. status kRowMissing: the row is not built there yet.
 //   kLiftKit    inputs: the key. The kit's table is stopped there; a later kLayKit starts it again.
+// A kit carried whole (owner, 2026-12-23: "nodus can fuse canvases, all the problems we have can be shifted to the right
+// ports ... not all ports are the same") is a table as it stands, with the canvas its canvas row holds: nothing is compiled
+// together, and nothing inside it changes when it runs. Its plan names the table's rows and each row library the canvas
+// uses (`needs`), which the worker builds one after another before it lays the table. A wire that came straight to a
+// table inside the canvas from the tree's top (nodus_headless_join, _connect_across) is a root already: at home its own
+// FIFO is the root's from the hand-over on, and there the root is joined to the same table and contact.
 // A kit whose place is this instance (`local`) is never sent: its table is laid in the group's own canvas when it is
 // planted, so the planter has nothing to ask and holds it as laid (or lifted). Its plan's ports only say which port is which.
 #include "row_program.h"
@@ -22,24 +28,64 @@ constexpr uint64_t kLayKit = 0x5F54494B5F59414Cull, kLiftKit = 0x54494B5F5446494
 
 // One port of the kit's row, in the row's order. `link` is the name its cable's link is offered under over the hub; two
 // ports may share one link, one each way.
-struct KitPort { bool output = false; std::string link; uint32_t slots = 64; };
+// A carried kit's port also says where its cable goes there: `contact` of the kit's own table, or, with `inner`, of the
+// table at that place under the kit's table (the labels down to it, '|' between), which a wire reached directly.
+// `bytes`: the cable's tokens are that many bytes each, not tensors (0: tensors).
+struct KitPort { bool output = false; std::string link; uint32_t slots = 64; int32_t contact = -1; std::string inner; uint32_t bytes = 0; };
+// One row of a carried kit's table, as gp_canvas_get_module_row gives it; `id` without its version, `state` a Tool row's.
+struct KitRow { int32_t kind = 1, tool = 0, attachments = 0, origin = 1; std::string id; std::vector<uint8_t> state; };
+// A wire between two tables inside a carried kit's canvases, by their places under the kit's table; laid again there.
+struct KitWire { std::string from, to; int32_t from_contact = 0, to_contact = 0; bool joined = true; std::string contract; };
 struct KitPlan {
-    uint64_t key = 0;                    // the kit's parcel's
+    uint64_t key = 0;                    // the kit's parcel's; a carried kit's is of its place and what it needs
     std::vector<uint8_t> state;          // what the row is set to
     std::vector<KitPort> ports;
     int32_t mode = -1, clock = 0, skip = 0;   // how the group's tables ran: the kit's table runs so there
+    // A carried kit only: its table's rows, the key of each row library its canvases use, the wires inside it.
+    std::vector<KitRow> rows;
+    std::vector<uint64_t> needs;
+    std::vector<KitWire> wires;
+    bool carried() const { return !rows.empty(); }
     std::vector<uint8_t> encode() const {
-        Writer w; w.u(0x3154494B, 4); w.u(key); w.blob(state); w.u(ports.size());
-        for (const auto& p : ports) { w.u(p.output, 1); w.str(p.link); w.u(p.slots, 4); }
+        Writer w; w.u(carried() ? 0x3254494B : 0x3154494B, 4); w.u(key); w.blob(state); w.u(ports.size());
+        for (const auto& p : ports) {
+            w.u(p.output, 1); w.str(p.link); w.u(p.slots, 4);
+            if (carried()) { w.u(uint32_t(p.contact), 4); w.str(p.inner); w.u(p.bytes, 4); }
+        }
         w.u(uint32_t(mode), 4); w.u(uint32_t(clock), 4); w.u(uint32_t(skip), 4);
+        if (!carried()) return w.b;
+        w.u(rows.size());
+        for (const auto& r : rows) { w.u(uint32_t(r.kind), 4); w.u(uint32_t(r.tool), 4); w.u(uint32_t(r.attachments), 4); w.u(uint32_t(r.origin), 4); w.str(r.id); w.blob(r.state); }
+        w.u(needs.size());
+        for (const auto n : needs) w.u(n);
+        w.u(wires.size());
+        for (const auto& x : wires) { w.str(x.from); w.u(uint32_t(x.from_contact), 4); w.str(x.to); w.u(uint32_t(x.to_contact), 4); w.u(x.joined, 1); w.str(x.contract); }
         return w.b;
     }
     bool decode(const std::vector<uint8_t>& b) {
         Reader r(b); KitPlan k;
-        if (r.u(4) != 0x3154494B) return false;
+        const uint64_t magic = r.u(4);
+        const bool whole = magic == 0x3254494B;
+        if (magic != 0x3154494B && !whole) return false;
         k.key = r.u(); k.state = r.blob();
-        for (uint64_t i = 0, n = r.u(); i < n && r.ok && n <= 256; ++i) { KitPort p; p.output = r.u(1) != 0; p.link = r.str(); p.slots = uint32_t(r.u(4)); k.ports.push_back(std::move(p)); }
+        for (uint64_t i = 0, n = r.u(); i < n && r.ok && n <= 256; ++i) {
+            KitPort p; p.output = r.u(1) != 0; p.link = r.str(); p.slots = uint32_t(r.u(4));
+            if (whole) { p.contact = int32_t(r.u(4)); p.inner = r.str(); p.bytes = uint32_t(r.u(4)); }
+            k.ports.push_back(std::move(p));
+        }
         k.mode = int32_t(r.u(4)); k.clock = int32_t(r.u(4)); k.skip = int32_t(r.u(4));
+        if (whole) {
+            for (uint64_t i = 0, n = r.u(); i < n && r.ok && n <= 4096; ++i) {
+                KitRow x; x.kind = int32_t(r.u(4)); x.tool = int32_t(r.u(4)); x.attachments = int32_t(r.u(4)); x.origin = int32_t(r.u(4)); x.id = r.str(); x.state = r.blob();
+                k.rows.push_back(std::move(x));
+            }
+            for (uint64_t i = 0, n = r.u(); i < n && r.ok && n <= 4096; ++i) k.needs.push_back(r.u());
+            for (uint64_t i = 0, n = r.u(); i < n && r.ok && n <= 65536; ++i) {
+                KitWire x; x.from = r.str(); x.from_contact = int32_t(r.u(4)); x.to = r.str(); x.to_contact = int32_t(r.u(4)); x.joined = r.u(1) != 0; x.contract = r.str();
+                k.wires.push_back(std::move(x));
+            }
+            if (k.rows.empty()) return false;
+        }
         if (!r.ok || r.at != b.size() || !k.key) return false;
         for (const auto& p : k.ports) if (p.link.empty() || p.link.size() > 56 || !p.slots || p.slots > 65536) return false;
         *this = std::move(k); return true;
@@ -69,7 +115,9 @@ enum CopyStage : int32_t {
 };
 
 // A cable end of the group that the kit's port stands for: table and contact in the group's canvas.
-struct KitEnd { int32_t module = -1, contact = -1; bool output = false; };
+// A carried kit's end may be a wire instead: the one between `outer` (a table's place in this tree, and its contact)
+// and `inner` (the same for the table inside the kit), whose FIFO the root takes.
+struct KitEnd { int32_t module = -1, contact = -1; bool output = false; std::string outer, inner; int32_t outer_contact = 0, inner_contact = 0; };
 // One kit as its planter keeps it.
 struct Kit {
     uint64_t key = 0;
@@ -81,6 +129,8 @@ struct Kit {
     bool handed = false;                 // the group's cables are on the roots and its tables stopped: the other side runs it
     bool local = false;                  // its place is this instance: the kit's table is laid in the group's own canvas, with no roots
     bool lifted = false;                 // asked to be taken back
+    bool carried = false;                // a table carried whole with its canvas; `parcel` and `more` are its row libraries' sources
+    std::vector<std::vector<uint8_t>> more;
     // not saved: where it stands
     uint32_t stage = kKitPlanned;
     std::string said;
@@ -96,7 +146,13 @@ struct KitPlantSettings {
             for (const auto t : k.tables) w.u(uint32_t(t), 4);
             w.u(k.ends.size());
             for (const auto& e : k.ends) { w.u(uint32_t(e.module), 4); w.u(uint32_t(e.contact), 4); w.u(e.output, 1); }
-            w.blob(k.parcel); w.blob(k.plan.encode()); w.u(uint32_t(k.handed) | uint32_t(k.local) << 1, 1); w.u(k.lifted, 1);
+            const bool wired = std::any_of(k.ends.begin(), k.ends.end(), [](const KitEnd& e) { return !e.inner.empty(); });
+            w.blob(k.parcel); w.blob(k.plan.encode()); w.u(uint32_t(k.handed) | uint32_t(k.local) << 1 | uint32_t(k.carried) << 2 | uint32_t(wired) << 3, 1); w.u(k.lifted, 1);
+            if (k.carried) {
+                w.u(k.more.size());
+                for (const auto& p : k.more) w.blob(p);
+            }
+            if (wired) for (const auto& e : k.ends) { w.str(e.outer); w.u(uint32_t(e.outer_contact), 4); w.str(e.inner); w.u(uint32_t(e.inner_contact), 4); }
             if (stages) { w.u(k.stage, 4); w.str(k.said); }
         }
         return w.b;
@@ -112,8 +168,11 @@ struct KitPlantSettings {
             for (uint64_t e = 0, c = r.u(); e < c && r.ok && c <= 256; ++e) { KitEnd x; x.module = int32_t(r.u(4)); x.contact = int32_t(r.u(4)); x.output = r.u(1) != 0; k.ends.push_back(x); }
             k.parcel = r.blob();
             if (k.parcel.empty() || !k.plan.decode(r.blob())) return false;
-            { const uint64_t f = r.u(1); k.handed = (f & 1) != 0; k.local = (f & 2) != 0; }
+            bool wired = false;
+            { const uint64_t f = r.u(1); k.handed = (f & 1) != 0; k.local = (f & 2) != 0; k.carried = (f & 4) != 0; wired = (f & 8) != 0; }
             k.lifted = r.u(1) != 0;
+            if (k.carried) for (uint64_t p = 0, c = r.u(); p < c && r.ok && c <= 4096; ++p) k.more.push_back(r.blob());
+            if (wired) for (auto& e : k.ends) { e.outer = r.str(); e.outer_contact = int32_t(r.u(4)); e.inner = r.str(); e.inner_contact = int32_t(r.u(4)); }
             if (stages) { k.stage = uint32_t(r.u(4)); k.said = r.str(); }
             if (k.key != k.plan.key || k.ends.size() != k.plan.ports.size()) return false;
             s.kits.push_back(std::move(k));
@@ -133,6 +192,17 @@ struct KitPlantSettings {
         return in.read(b.data(), b.size()) && decode(b);
     }
 };
+
+// The sources a kit's other side builds, in order, each with its own key: one for a kit compiled as one row, one for
+// each row library of a kit carried whole.
+inline std::vector<std::pair<uint64_t, const std::vector<uint8_t>*>> kit_parts(const Kit& k) {
+    std::vector<std::pair<uint64_t, const std::vector<uint8_t>*>> out;
+    if (!k.carried) { out.push_back({k.key, &k.parcel}); return out; }
+    const auto add = [&](const std::vector<uint8_t>& bytes) { RowParcel p; if (p.decode(bytes)) out.push_back({p.key(), &bytes}); };
+    add(k.parcel);
+    for (const auto& m : k.more) add(m);
+    return out;
+}
 
 inline std::string kit_name(uint64_t key) { char b[20]; std::snprintf(b, sizeof(b), "%016llx", static_cast<unsigned long long>(key)); return b; }
 

@@ -66,21 +66,28 @@ public:
         for (auto& k : settings_.kits) {
             if (k.local) continue;      // nothing is sent: its table is in the group's own canvas
             auto& w = waits_[k.key];
+            const auto parts = kit_parts(k);      // a kit carried whole has a source for each row library it needs
+            if (parts.empty()) continue;
+            if (w.part >= parts.size()) w.part = 0;
             // An order whose answer has not come is not asked again before its time: a build may take minutes.
             if (w.id && now < w.until) continue;
             if (now < w.next) continue;
             WorkItem item;
             Kind kind = kAskBuilt;
-            uint8_t key[8];
-            link::put_le(key, k.key, 8);
-            TensorBytes named; named.dtype = NODUS_DTYPE_U64; named.shape = {1}; named.bytes.assign(key, key + 8);
+            const auto name = [](uint64_t of) {
+                uint8_t key[8];
+                link::put_le(key, of, 8);
+                TensorBytes named; named.dtype = NODUS_DTYPE_U64; named.shape = {1}; named.bytes.assign(key, key + 8);
+                return named;
+            };
+            const TensorBytes named = name(k.key), part = name(parts[w.part].first);
             if (k.lifted) {
                 if (k.stage == kKitLifted || k.stage == kKitPlanned) continue;
                 kind = kLift; item.definition = kLiftKit; item.inputs = {named};
             } else if (k.stage == kKitRefused) continue;
             else if (k.stage >= kKitBuilt) { kind = kLay; item.definition = kLayKit; item.inputs = {named, bytes_tensor(k.plan.encode())}; }
-            else if (k.stage == kKitSent && !w.id) { kind = kSendSource; item.definition = kBuildRow; item.inputs = {named, bytes_tensor(k.parcel)}; }
-            else { kind = kAskBuilt; item.definition = kBuildRow; item.inputs = {named}; }
+            else if (k.stage == kKitSent && !w.id) { kind = kSendSource; item.definition = kBuildRow; item.inputs = {part, bytes_tensor(*parts[w.part].second)}; }
+            else { kind = kAskBuilt; item.definition = kBuildRow; item.inputs = {part}; }
             item.id = next_ += 2;
             const uint64_t h = link::handle_of(bytes_tensor(link::encode_work(item)));
             if (!h || !ports->publish(ports->host, 0, &h, sizeof(h))) { if (h) nodus_tensor_destroy(h); continue; }
@@ -92,7 +99,7 @@ public:
     }
 
 private:
-    struct Wait { uint64_t id = 0; Kind kind = kAskBuilt; Clock::time_point until{}, next{}; };
+    struct Wait { uint64_t id = 0; Kind kind = kAskBuilt; Clock::time_point until{}, next{}; size_t part = 0; };
     void answered(const TensorBytes& t) {
         WorkOutputs out;
         if (t.dtype != NODUS_DTYPE_U8 || !link::decode_outputs(t.bytes, out) || !out.id) return;
@@ -107,15 +114,13 @@ private:
             };
             if (w.kind == kLift) { if (out.status == kRowDone) k.stage = kKitLifted; }
             else if (k.lifted) {}
-            else if (w.kind == kAskBuilt) {
-                if (out.status == kRowDone) k.stage = kKitBuilt;
-                else if (out.status == kRowMissing) { k.stage = kKitSent; w.next = {}; }
-                else refuse("the worker takes no rows");
-            } else if (w.kind == kSendSource) {
-                if (out.status == kRowDone) { k.stage = kKitBuilt; w.next = {}; }
-                else refuse("it was not built there");
+            else if (w.kind == kAskBuilt || w.kind == kSendSource) {
+                // Built there: the next source is asked after, and with the last one the kit is built.
+                if (out.status == kRowDone) { w.next = {}; if (++w.part >= kit_parts(k).size()) { w.part = 0; k.stage = kKitBuilt; } else k.stage = kKitAsked; }
+                else if (w.kind == kAskBuilt && out.status == kRowMissing) { k.stage = kKitSent; w.next = {}; }
+                else refuse(w.kind == kAskBuilt ? "the worker takes no rows" : "it was not built there");
             } else if (out.status == kRowDone) { k.stage = kKitLaid; k.said = says; }
-            else if (out.status == kRowMissing) { k.stage = kKitAsked; w.next = {}; }
+            else if (out.status == kRowMissing) { k.stage = kKitAsked; w.part = 0; w.next = {}; }
             else refuse("its table was not laid there");
             return;
         }

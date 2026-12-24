@@ -18,6 +18,7 @@ class KitsTest(unittest.TestCase):
         self.asked = []
         self.held = {"rowwork": "00aa00aa00aa00aa", "": "00dd00dd00dd00dd"}          # which link's planter holds which kit; "" is this instance's own
         self.waiting = set()                                  # the kits whose cables are not empty yet
+        self.rows_without_history, self.adopted = [], []
         test = self
 
         class Port:
@@ -31,6 +32,9 @@ class KitsTest(unittest.TestCase):
                 assert op == house_kits.KIT
                 if b == 5:
                     return 2, 2, b"work oracle\nrowwork oracle\n"
+                if b == 6:      # a table carried whole: refused until each of its rows has a history
+                    missing = [r for r in test.rows_without_history if r not in test.adopted]
+                    return (-1, -1, (missing[0] + ": the row has no version record").encode()) if missing else (9, 9, b"00cc00cc00cc00cc")
                 if b == 0:
                     return (1, 1, b"fused_1.cpp") if struct.unpack(f"<{len(data) // 4}i", data) == (5, 6, 7) else (-1, -1, b"these tables cannot be one row")
                 if b == 1:
@@ -61,6 +65,25 @@ class KitsTest(unittest.TestCase):
         self.assertEqual(self.wait(), {"state": "planted", "kit": "00bb00bb00bb00bb", "link": "rowwork"})
         steps = [(b, a, text) for _, b, a, text, _ in self.asked if b in (0, 1)]
         self.assertEqual(steps, [(0, 2, str(self.folder)), (1, 2, "\n".join((str(self.folder), "fused_1.cpp.dll", "rowwork")))])
+
+    def test_a_table_carried_whole_has_its_rows_given_histories(self):
+        test = self
+
+        class Rows:
+            def __init__(self, port, builder):
+                pass
+            def adopt(self, row):
+                test.adopted.append(row)
+        self.addCleanup(setattr, house_kits.house_rows, "Rows", house_kits.house_rows.Rows)
+        house_kits.house_rows.Rows = Rows
+        self.rows_without_history = ["power_latch", "flow_if"]
+        self.assertEqual(self.kits.do({"do": "make", "form": "whole", "canvas": 1, "tables": [15], "link": "rowwork"})["state"], "building")
+        self.assertEqual(self.wait(), {"state": "planted", "kit": "00cc00cc00cc00cc", "link": "rowwork", "form": "whole", "adopted": ["power_latch", "flow_if"]})
+        asked = [a for a in self.asked if a[1] == 6]
+        self.assertEqual(len(asked), 3)      # refused twice, then planted
+        self.assertEqual(asked[0][2:], (1, f"{self.folder}\nrowwork", struct.pack("<i", 15)))
+        with self.assertRaises(house_kits.Refused):
+            self.kits.do({"do": "make", "form": "whole", "canvas": 1, "tables": [15, 16], "link": "rowwork"})
 
     def test_make_without_a_link_is_a_kit_of_this_instance(self):
         self.assertEqual(self.kits.make(2, [5, 6, 7], None)["link"], "")

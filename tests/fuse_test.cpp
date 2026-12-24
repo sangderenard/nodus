@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -129,6 +130,71 @@ int main() {
     }
     CHECK(tensors() == before);
     nodus_headless_destroy(g);
+    {   // Cables that cross nested canvases (owner, 2026-12-23: "make sure fusing handles cross nested fifo").
+        // given -> widen 0 -> narrow 0 -> widen 1 -> (wire) -> [narrow 1 -> widen 2] -> (wire) -> narrow 2 -> widen 3 -> narrow 3 -> made,
+        // the bracketed pair in a canvas that a canvas row holds. Three groups are fused one after another: one whose cables
+        // in and out are both wires, one with a wire out, one with a wire in. Then they are taken apart again.
+        g = nodus_headless_create();
+        NodusHeadlessGraph* top = g;
+        sent = came = wrong = 0;
+        char holder_row[1024] = {};
+        CHECK(nodus_headless_build_plugin_source((repo + "/module_library/source/tools/canvas_row.cpp").c_str(), repo.c_str(), (repo + "/module_library").c_str(), holder_row, sizeof(holder_row)));
+        const std::string frame_text = "CANVAS V4\n1280 720 48\nOFFSET 0 0\n";
+        std::vector<uint8_t> frame(16 + frame_text.size());
+        const uint32_t head[2] = {0x3152434E, 1};      // "NCR1" v1: the canvas file
+        const uint64_t frame_size = frame_text.size();
+        std::memcpy(frame.data(), head, 8); std::memcpy(frame.data() + 8, &frame_size, 8); std::memcpy(frame.data() + 16, frame_text.data(), frame_text.size());
+        const int32_t given = nodus_headless_declare_canvas_port(top, "given", GP_CANVAS_PORT_IN, 0), made = nodus_headless_declare_canvas_port(top, "made", GP_CANVAS_PORT_OUT, 0);
+        const int32_t base = nodus_headless_canvas_root_module(top);
+        const int32_t w0 = table("widen 0", widen, false), n0 = table("narrow 0", narrow, false), w1 = table("widen 1", widen, false);
+        GP_CanvasModuleDesc hd{};
+        hd.w = 260; hd.h = 120;
+        std::snprintf(hd.label, sizeof(hd.label), "nested pair");
+        const int32_t holder = nodus_headless_add_module(top, &hd);
+        const GP_CanvasModuleRowDesc held[] = {{1, 0, 0, 1, holder_row}};
+        CHECK(holder >= 0 && nodus_headless_set_module_rows(top, holder, held, 1) && nodus_headless_set_module_stack_contract(top, holder, 1) &&
+              nodus_headless_set_row_state(top, holder, 0, frame.data(), frame.size()));
+        NodusHeadlessGraph* inner = nodus_headless_row_canvas(top, holder, 0);
+        CHECK(inner && inner != top);
+        g = inner;      // `table` and `lay` work on g
+        const int32_t n1 = table("narrow 1", narrow, false), w2 = table("widen 2", widen, false);
+        lay(n1, 1, w2, 0);
+        g = top;
+        const int32_t n2 = table("narrow 2", narrow, false), w3 = table("widen 3", widen, false), n3 = table("narrow 3", narrow, false);
+        lay(base, given, w0, 0); lay(w0, 1, n0, 0); lay(n0, 1, w1, 0);
+        const NodusHeadlessFifoConfig wire{8, 64, 0, type, 2, 0, 0};
+        // One wire of each kind: joined into the canvas, direct out of it (as the wires of a laid house are).
+        CHECK(inner && nodus_headless_join_wire(top, w1, 1, inner, n1, 0, &wire) >= 0 && nodus_headless_connect_across(inner, w2, 1, top, n2, 0, "", &wire, why, sizeof(why)) >= 0);
+        lay(n2, 1, w3, 0); lay(w3, 1, n3, 0); lay(n3, 1, base, made);
+        const int held_before = tensors();
+        measure("nested, apart");
+        CHECK(sent > 0 && came == sent && !wrong);
+        const auto fuse_in = [&](NodusHeadlessGraph* c, std::vector<int32_t> m) { why[0] = 0; return nodus_headless_fuse_tables(c, m.data(), int32_t(m.size()), repo.c_str(), nullptr, why, sizeof(why)); };
+        CHECK(fuse_in(top, {w1, holder}) < 0 && std::string(why).find("holds a canvas") != std::string::npos);
+        const int32_t inside = fuse_in(inner, {n1, w2});
+        std::printf("the pair inside the canvas, a wire in and a wire out: fused as table %d %s\n", inside, why);
+        CHECK(inside >= 0);
+        measure("wires in and out");
+        CHECK(came == sent && !wrong);
+        const int32_t sends = fuse_in(top, {n0, w1});
+        std::printf("a pair whose output is a wire into the canvas: fused as table %d %s\n", sends, why);
+        CHECK(sends >= 0);
+        measure("and a wire out");
+        CHECK(came == sent && !wrong);
+        const int32_t takes = fuse_in(top, {n2, w3});
+        std::printf("a pair whose input is a wire out of the canvas: fused as table %d %s\n", takes, why);
+        CHECK(takes >= 0);
+        measure("and a wire in");
+        CHECK(came == sent && !wrong);
+        CHECK(inside >= 0 && nodus_headless_unfuse_tables(inner, inside));
+        measure("the inside pair apart");
+        CHECK(came == sent && !wrong);
+        CHECK(sends >= 0 && takes >= 0 && nodus_headless_unfuse_tables(top, takes) && nodus_headless_unfuse_tables(top, sends));
+        measure("nested, apart again");
+        CHECK(came == sent && !wrong);
+        CHECK(tensors() == held_before);
+        nodus_headless_destroy(top);
+    }
     {   // The group finder, on readings made by hand: a busy chain 0>1>2 with a quiet cable on to 3, which costs no more cut cables
         // to take in, and 4 that cannot join.
         using namespace nodus::canvas_hook;

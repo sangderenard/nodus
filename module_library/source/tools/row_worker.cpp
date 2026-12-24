@@ -176,9 +176,18 @@ private:
         std::vector<uint8_t> ask;
         if (item.definition == kLiftKit) ask = canvas_hook::request(canvas_hook::Op::LiftKit, item.id, -1, -1, 0, 0, kit_name(key), nullptr, 0);
         else {
-            const auto at = library(key);
-            if (at.empty()) return kRowMissing;
             if (item.inputs.size() < 2) return kRowWrongOrder;
+            // A kit compiled as one row has that row's library; one carried whole has a library for each row it needs.
+            KitPlan plan;
+            std::string at;
+            if (plan.decode(item.inputs[1].bytes) && plan.carried()) {
+                for (const auto need : plan.needs) {
+                    const auto one = library(need);
+                    if (one.empty()) return kRowMissing;
+                    at += one + "\n";
+                }
+            } else at = library(key);
+            if (at.empty()) return kRowMissing;
             ask = canvas_hook::request(canvas_hook::Op::LayKit, item.id, -1, -1, 0, 0, at, item.inputs[1].bytes.data(), item.inputs[1].bytes.size());
         }
         std::lock_guard lock(mutex_);

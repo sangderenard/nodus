@@ -320,6 +320,18 @@ NODUS_HEADLESS_API int32_t nodus_headless_unfuse_tables(NodusHeadlessGraph* g, i
 NODUS_HEADLESS_API int32_t nodus_headless_plant_kit(NodusHeadlessGraph* g, const int32_t* modules, int32_t count, const char* repo,
                                                     const char* library, const char* link_id, uint64_t* out_key,
                                                     char* error, int32_t error_capacity);
+// A kit carried whole: table `module` of `g` as it stands, with the canvas its canvas row holds (and the canvases under
+// that one). Nothing is compiled together, so nothing inside it runs any differently there: its rows, its cables and its
+// tables' settings are the canvas's own. The other side builds each row library the canvases use from its version
+// record (a row with none is refused, and named), lays the same table, and sets its rows as they are here now.
+// Each cable at the table gets a root, as a kit compiled as one row has. A wire that reaches a table inside the canvas
+// straight from another canvas of the tree (nodus_headless_join, nodus_headless_connect_across) is a root already: at
+// the hand-over the root's link takes the wire's own FIFO at this end, so the table at the wire's other end is not
+// touched and nothing waiting on an outgoing wire is lost, and there the root is joined to the same table and contact.
+// A cable at the table must carry tensors. A wire of bytes crosses as tensors of those bytes (row bytes_as_tensor, one
+// table at each end of its root), token for token. Kept, counted, handed over, taken back and lifted as any kit of the link.
+NODUS_HEADLESS_API int32_t nodus_headless_plant_canvas_kit(NodusHeadlessGraph* g, int32_t module, const char* repo, const char* link_id,
+                                                           uint64_t* out_key, char* error, int32_t error_capacity);
 // The kits planted for a link, and how kit `index` really stands: out6 = its stage (kit_records.h KitStage: 0 planned,
 // 1 asked, 2 source sent, 3 built there, 4 laid there, 5 refused, 6 lifted), its roots, how many of them are linked,
 // hand state (0 apart, 1 handed over, 2 waiting to be handed over, 3 waiting to be taken back: nodus_headless_hand_kit), asked

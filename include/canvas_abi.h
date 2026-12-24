@@ -410,6 +410,8 @@ int gp_canvas_tree_wire_at(GP_CanvasContext* ctx, int module, int contact, int w
 uint64_t gp_canvas_tree_wire_revision(GP_CanvasContext* ctx);
 // Unbind this canvas's end of the tree wire on (table, edge); 1 if it had one.
 int gp_canvas_remove_tree_wire(GP_CanvasContext* ctx, GP_TableContext* table, int edge);
+// Unbind one port's end only (another port of this canvas may be bound to the same FIFO); 1 if it was bound.
+int gp_canvas_remove_tree_wire_end(GP_CanvasContext* ctx, int module, int contact, int writer, GP_TableContext* table, int edge);
 // This canvas's ROOT module index (the context-taking form of gp_canvas_get_root_module_idx), or -1.
 int gp_canvas_root_module_of(GP_CanvasContext* ctx);
 // A row's saved state (ITool::serialize / deserialize), the bytes a ROW_STATE record carries; set it at a quiescent

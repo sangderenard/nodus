@@ -838,6 +838,8 @@ public:
         return false;
     }
 
+    void release_writer() { if (impl) impl->writer.store(0, std::memory_order_relaxed); }
+
     void unsubscribe(uint64_t key) {
         if (!impl || key == 0) return;
         for (size_t i = 0; i < kMaxReaders; ++i) {

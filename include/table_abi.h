@@ -493,6 +493,15 @@ int32_t gp_table_edge_subscribe_ex(GP_TableContext* ctx, int32_t edge_idx, unsig
 // Edge `edge_idx` of `ctx` holds the very FIFO of edge `from_edge` of `from` (another table, in any canvas): one ring,
 // written at one end and read at the other. Returns 1, or 0 on a bad index.
 int32_t gp_table_edge_share(GP_TableContext* ctx, int32_t edge_idx, GP_TableContext* from, int32_t from_edge);
+// Edge `edge_idx` lets go of a FIFO it shared and holds a new one of its own, empty and not yet configured. 1, or 0.
+int32_t gp_table_edge_unshare(GP_TableContext* ctx, int32_t edge_idx);
+// One reader's place handed to another, which goes on exactly where the first was: nothing waiting is lost and nothing is
+// read twice. The two edges may be one, or two that hold one FIFO (a shared edge) in two tables. 1 if `from_key` read there.
+int32_t gp_table_edge_pass_reader(GP_TableContext* from, int32_t from_edge, unsigned long long from_key,
+                                  GP_TableContext* to, int32_t to_edge, unsigned long long to_key);
+// A FIFO takes its first writer as its only one. This forgets it, so that the next to publish is its writer: for
+// handing a cable's writing end to another table. What waits in the FIFO is kept.
+int32_t gp_table_edge_release_writer(GP_TableContext* ctx, int32_t edge_idx);
 int32_t gp_table_edge_unsubscribe(GP_TableContext* ctx, int32_t edge_idx, unsigned long long subscriber_key);
 // Typed byte-oriented FIFO APIs. Samples are passed as raw bytes and lengths
 // are in bytes. Callers must ensure the provided byte length matches the
