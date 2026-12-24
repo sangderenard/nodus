@@ -366,6 +366,17 @@ int main(int argc, char** argv) {
             const int32_t whole_also = nodus_headless_declare_canvas_port(whole, "also", GP_CANVAS_PORT_OUT, 0);
             const int32_t cb = put_table(whole, "narrow beside", narrow);
             put_edge(whole, cb, 1, whole_root, whole_also);
+            // A third way, where the wire ends on a row's own port inside (as the wires of a laid house mostly do):
+            // given6 -> widen -> narrow -> (wire) -> keep's port in; keep's port out -> third -> made6
+            const std::string keep = build(repo + "/tests/fixtures/keep_row.cpp");
+            const int32_t whole_third = nodus_headless_declare_canvas_port(whole, "third", GP_CANVAS_PORT_OUT, 0);
+            GP_CanvasModuleDesc kd{};
+            kd.w = 200; kd.h = 100;
+            std::snprintf(kd.label, sizeof(kd.label), "keep inside");
+            const int32_t ck = nodus_headless_add_module(whole, &kd);
+            const GP_CanvasModuleRowDesc keep_row{1, 0, 0, 1, keep.c_str()};
+            CHECK(ck >= 0 && nodus_headless_set_module_rows(whole, ck, &keep_row, 1) && nodus_headless_set_port_empty(whole, ck, row_ports, 4));
+            put_edge(whole, ck, row_ports + 1, whole_root, whole_third);
             CHECK(nodus_headless_row_canvas(home, carrier, 0) == whole);
             // given3 -> widen outside -> (wire) -> narrow inside -> widen inside -> narrow last -> made -> made3
             const int32_t given3 = nodus_headless_declare_canvas_port(home, "given3", GP_CANVAS_PORT_IN, 0), made3 = nodus_headless_declare_canvas_port(home, "made3", GP_CANVAS_PORT_OUT, 0);
@@ -381,6 +392,21 @@ int main(int argc, char** argv) {
             lay(root, given5, beside, 0);
             CHECK(nodus_headless_connect_across(home, beside, 1, whole, cb, 0, "", &wire, why, sizeof(why)) >= 0);
             put_edge(home, carrier, row_ports + 1, root, made5);
+            const int32_t given6 = nodus_headless_declare_canvas_port(home, "given6", GP_CANVAS_PORT_IN, 0), made6 = nodus_headless_declare_canvas_port(home, "made6", GP_CANVAS_PORT_OUT, 0);
+            const int32_t w6 = table("widen third", widen), n6 = table("narrow third", narrow);
+            lay(root, given6, w6, 0); lay(w6, 1, n6, 0);
+            CHECK(nodus_headless_connect_across(home, n6, 1, whole, ck, row_ports, "", &wire, why, sizeof(why)) >= 0);
+            put_edge(home, carrier, row_ports + 2, root, made6);
+            Stream third{"given6", "made6", 1};
+            // The row keeps only the newest it was given, so this way is fed one at a time.
+            const auto one_by_one = [&](int count) {
+                for (int k = 0; k < count; ++k) {
+                    beat(third, true);
+                    for (int w = 0; w < 400 && third.came < third.sent; ++w) { beat(third, false); std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+                }
+            };
+            one_by_one(10);
+            CHECK(third.sent == 10 && third.came == 10 && !third.wrong);
             Stream side{"given5", "made5", 1};
             for (int k = 0; k < 20; ++k) beat(side, true);
             empty_out(side, 4000);
@@ -407,7 +433,7 @@ int main(int argc, char** argv) {
                 if (ws[0] == nodus::work::kKitRefused || (ws[0] == nodus::work::kKitLaid && ws[1] == ws[2])) break;
             }
             std::printf("the kit carried whole: stage %d, %d roots, %d linked %s\n", ws[0], ws[1], ws[2], said);
-            CHECK(ws[0] == nodus::work::kKitLaid && ws[1] == 2 && ws[2] == 2 && !ws[3]);      // two roots: each wire in shares one with a cable out, one each way
+            CHECK(ws[0] == nodus::work::kKitLaid && ws[1] == 3 && ws[2] == 3 && !ws[3]);      // three roots: each wire in shares one with a cable out, one each way
             const auto through = [&](Stream& s) {      // one tensor, in to out: the ticks it takes
                 empty_out(s, 4000);
                 feed(s);
@@ -440,6 +466,9 @@ int main(int argc, char** argv) {
             empty_out(side, 8000);
             CHECK(side.came == side.sent && !side.wrong && side.came > side_here + 150);      // the second root carries its own way through
             std::printf("the second root, handed over: %d sent, %d came, %d wrong\n", side.sent, side.came, side.wrong);
+            one_by_one(30);
+            CHECK(third.sent == 40 && third.came == 40 && !third.wrong);                      // a wire that ends on a row's port there
+            std::printf("the third root, to a row's own port, handed over: %d sent, %d came, %d wrong\n", third.sent, third.came, third.wrong);
             std::printf("one tensor in to out through the carried canvas: %d ticks at home, %d ticks through the other instance\n", ticks_home, ticks_away);
 
             const int32_t back = nodus_headless_hand_kit(home, "rows", whole_key, 0, why, sizeof(why));

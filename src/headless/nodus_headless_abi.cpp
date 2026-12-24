@@ -3746,6 +3746,16 @@ static bool wire_end_to(NodusHeadlessGraph* top, NodusHeadlessGraph* canvas, int
     if (w.joined) { good = gp_table_edge_unshare(at, edge) && good; top->tree_wire_spares.push_back(edge); }
     return good;
 }
+// A table's own Input or Output row reads or writes the cable it has at its contact before it looks for a wire bound
+// there (thread_manager.cpp), and a link's table always has one: its declared port. So a direct wire seated on such a
+// contact would never be used. Where the table has a cable of its own there, that cable holds the wire's FIFO too.
+static bool wire_shares_own_cable(NodusHeadlessGraph* top, NodusHeadlessGraph* canvas, int32_t table, int32_t contact, int32_t wire) {
+    if (!top || !canvas || wire < 0 || size_t(wire) >= top->tree_wire_ends.size() || contact >= GP_CANVAS_ROW_PORT_CONTACT_BASE) return false;
+    int32_t fifo_edge = -1, own = -1;
+    GP_TableContext* fifo = wire_fifo(top, top->tree_wire_ends[size_t(wire)], &fifo_edge);
+    if (!fifo || !gp_table_edge_index_for_key(canvas->table, resolve_row_key(canvas, table, contact), &own) || own < 0) return fifo != nullptr;
+    return gp_table_edge_share(canvas->table, own, fifo, fifo_edge) != 0;
+}
 // A fused group's wires: each one's end at a table of the group goes to the port of the one table that stands for it, or back.
 static bool move_wires(NodusHeadlessGraph* g, const std::vector<FusePlan::Outer>& ends, int32_t table, bool onto) {
     NodusHeadlessGraph* top = g;

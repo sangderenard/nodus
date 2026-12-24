@@ -218,7 +218,10 @@ int64_t wires_waiting(NodusHeadlessGraph* top, const nodus::work::Kit& k, bool p
 bool lay_between(NodusHeadlessGraph* ac, int32_t am, int32_t aa, NodusHeadlessGraph* bc, int32_t bm, int32_t ba, const NodusHeadlessFifoConfig& fifo) {
     char said[256] = {};
     if (aa < kRowPorts && ba < kRowPorts) return nodus_headless_join_wire(ac, am, aa, bc, bm, ba, &fifo) >= 0;
-    return nodus_headless_connect_across(ac, am, aa, bc, bm, ba, "", &fifo, said, sizeof(said)) >= 0;
+    // One end is a row's own port: a direct wire. Its other end may be a link's table, whose declared port would hide it.
+    const int32_t wire = nodus_headless_connect_across(ac, am, aa, bc, bm, ba, "", &fifo, said, sizeof(said));
+    NodusHeadlessGraph* top = top_of(ac);
+    return wire >= 0 && (aa >= kRowPorts || wire_shares_own_cable(top, ac, am, aa, wire)) && (ba >= kRowPorts || wire_shares_own_cable(top, bc, bm, ba, wire));
 }
 
 // A carried kit's table laid here: each row library it needs loaded, the table's rows as they were, its canvas set from
