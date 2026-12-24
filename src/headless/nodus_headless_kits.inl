@@ -1125,7 +1125,7 @@ int32_t run_kit_request(NodusHeadlessGraph* g, const char* port, const nodus::ca
         return planter;
     }
     uint64_t key = 0;
-    if (((h.b < 2 || h.b > 4) && h.b != 7 && h.b != 8) || lines.empty() || h.data_bytes != 8) { said = "a link and a kit's key"; return -1; }
+    if (((h.b < 2 || h.b > 4) && (h.b < 7 || h.b > 9)) || lines.empty() || h.data_bytes != 8) { said = "a link and a kit's key"; return -1; }
     std::memcpy(&key, data, 8);
     const int32_t ok = nodus_headless_hand_kit(g, lines[0].c_str(), key, h.b == 2 ? 1 : h.b == 3 ? 0 : h.b == 7 ? 3 : h.b == 8 ? 4 : h.b == 9 ? 5 : 2, why, sizeof(why));
     said = why;
