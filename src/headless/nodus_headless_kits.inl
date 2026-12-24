@@ -425,8 +425,8 @@ int32_t lift_kit(NodusHeadlessGraph* g, const std::string& name) {
 }
 
 // Hook StandKit (kit_records.h kDutyKit; docs/TWIN_DUTY.md): which tables of a kit carried whole run here. Every table
-// under the kit's own that holds no canvas is stopped, but those the duty names; one that holds a canvas goes on handing
-// its tick down. Nothing is changed when a table it names is not here, or was laid stopped for what this machine lacks
+// under the kit's own that holds no canvas is stopped, but those the duty names; one that holds a canvas hands its tick
+// down only while a table under it runs, the kit's own table too. Nothing is changed when a table it names is not here, or was laid stopped for what this machine lacks
 // (lay_carried). The tables that run, or -1 with why; -2: the kit does not stand here.
 int32_t stand_kit(NodusHeadlessGraph* g, const std::string& name, const uint8_t* data, size_t bytes, std::string& said) {
     const std::string label = "kit " + name;
@@ -452,23 +452,27 @@ int32_t stand_kit(NodusHeadlessGraph* g, const std::string& name, const uint8_t*
                std::to_string(lacking) + " stand stopped for rows or wires this machine lacks";
         return -1;
     }
-    const PolicyTopology tree(g, held);
-    size_t standing = 0;
-    for (auto* c : tree.canvases) {
-        if (!held_under(c, g, table)) continue;
-        for (int32_t m = 0, n = nodus_headless_get_module_count(c); m < n; ++m) {
-            bool holds = false;
-            for (int32_t r = 0, rows = nodus_headless_get_module_row_count(c, m); r < rows && !holds; ++r) holds = nodus_headless_row_canvas(c, m, r) != nullptr;
-            if (holds) continue;
-            const bool on = run.count({c, m}) != 0;
-            nodus_headless_set_module_paused(c, m, on ? 0 : 1);
-            standing += !on;
-        }
-    }
-    nodus_headless_set_module_paused(g, table, 0);
-    said = std::to_string(run.size()) + " tables run here, " + std::to_string(standing) + " stand stopped";
+    // A table that holds a canvas hands its tick down only while something under it runs: a canvas that is ticked wakes
+    // its own scheduler every tick, stopped tables or not (measured 2026-12-24: 100 canvases of stopped tables at 200
+    // ticks a second took two processors).
+    size_t running = 0, standing = 0, quiet = 0;
+    const std::function<bool(NodusHeadlessGraph*, int32_t)> stand = [&](NodusHeadlessGraph* c, int32_t m) {
+        bool holds = false, under = false;
+        for (int32_t r = 0, rows = nodus_headless_get_module_row_count(c, m); r < rows; ++r)
+            if (NodusHeadlessGraph* in = nodus_headless_row_canvas(c, m, r)) {
+                holds = true;
+                for (int32_t i = 0, n = nodus_headless_get_module_count(in); i < n; ++i) under = stand(in, i) || under;
+            }
+        const bool lacks = dead != g->kit_dead.end() && dead->second.count({c, m});
+        const bool on = !lacks && (holds ? under : run.count({c, m}) != 0);
+        nodus_headless_set_module_paused(c, m, on ? 0 : 1);
+        if (holds) quiet += !on; else if (on) ++running; else ++standing;
+        return on;
+    };
+    stand(g, table);
+    said = std::to_string(running) + " tables run here, " + std::to_string(standing) + " stand stopped, and " + std::to_string(quiet) + " canvases are not ticked";
     std::fprintf(stderr, "[kit] %s duty: %s\n", label.c_str(), said.c_str());
-    return int32_t(run.size());
+    return int32_t(running);
 }
 
 // Hook LiftKit with a = 1 (kit_records.h kLiftKit, cleared): the kit leaves this canvas. Its roots are closed, and its
@@ -1207,7 +1211,7 @@ extern "C" int32_t nodus_headless_kit_duty(NodusHeadlessGraph* g, const char* li
                 holds = true;
                 for (int32_t i = 0, n = nodus_headless_get_module_count(in); i < n; ++i) if (!take(in, i)) return false;
             }
-        if (holds) return true;
+        // One that holds a canvas is named too: stopped here with all under it, its canvas is not ticked here either.
         const std::string rel = place_under(c, m, kc, holder);
         if (rel.empty()) { why = "table " + label_of(c, m) + " is not under the kit's"; return false; }
         run.insert(rel);
