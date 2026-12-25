@@ -1,6 +1,7 @@
 #include "python_row_workflow.h"
 
 #include "plugin_manager.h"
+#include "python_row_results.h"
 #include "python_row_tool.h"
 #include "turing_product_adopter.h"
 
@@ -164,7 +165,7 @@ extern "C" int gp_python_row_deploy_and_load(
         !module_library_root || !module_library_root[0]) return 0;
 
     const std::string selected = lowercase(target);
-    if (selected != "cpython" && selected != "c" &&
+    if (selected != "best" && selected != "cpython" && selected != "c" &&
         selected != "llvm" && selected != "fortran") {
         std::cerr << "python_row_workflow: unsupported deployment target\n";
         return 0;
@@ -200,19 +201,26 @@ extern "C" int gp_python_row_deploy_and_load(
     copy_out(retained_python.generic_string(), out_retained_python,
              out_retained_python_cap);
 
-    if (selected == "cpython") {
+    if (selected == "best") {
+        const auto built = nodus::python_row::current_result(descriptor, nodus_root);
+        char loaded_id[1024] = {};
+        if (built && built->verdict != "python" &&
+            gp_plugin_build_module_and_load(built->wrapper.c_str(), nodus_root,
+                                            (nodus::python_row::results_library(nodus_root) / "bin").string().c_str(), nullptr,
+                                            loaded_id, static_cast<int>(sizeof(loaded_id)))) {
+            local.wrapper_staged = local.plugin_loaded = local.built_ahead = 1;
+            copy_out(loaded_id, out_tool_id, out_tool_id_cap);
+            copy_out(built->wrapper, out_staged_wrapper, out_staged_wrapper_cap);
+            if (report) *report = local;
+            return 1;
+        }
+    }
+
+    if (selected == "cpython" || selected == "best") {
         // The wrapper is the row: one per tool id. Two chips made from the same Python source (two engine cards) are two
         // rows with their own libraries; a library named by the source alone would be rebuilt over the one already loaded.
         // Named by a short hash of the tool id: the full id would push the build's object paths past the path limit.
-        std::string row_name = descriptor.module_name;
-        if (!descriptor.tool_id.empty()) {
-            std::uint32_t h = 2166136261u;                                   // FNV-1a
-            for (const char c : descriptor.tool_id) { h ^= static_cast<unsigned char>(c); h *= 16777619u; }
-            char hex[16];
-            std::snprintf(hex, sizeof(hex), "%08x", h);
-            row_name += std::string("__") + hex;
-        }
-        const fs::path wrapper = tool_source_root / (row_name + "_cpython.cpp");
+        const fs::path wrapper = tool_source_root / (nodus::python_row::row_name(descriptor) + "_cpython.cpp");
         if (!nodus::python_row::write_plugin_source(
                 descriptor, wrapper.generic_string(), &error)) {
             std::cerr << "python_row_workflow: " << error << '\n';

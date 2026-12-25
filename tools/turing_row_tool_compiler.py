@@ -32,14 +32,28 @@ SSA composer::
     {"directory": "...", "options": {"jobs": 2}}
 
 The adapter always sets ``ssa_composition`` true.  It never links SSA itself.
+
+A row that already runs as Python (a NODUSPYROW descriptor) is requested with
+``python_row: {"module": "...", "call_outs": "none" | "leaving" | "direct"}``
+beside ``source_path`` and ``row_entry``.  The submitted source is one function
+that imports the callable and calls it, so the module itself is admitted by path
+and unchanged, with every module of ours it imports (found beside it or on
+PYTHONPATH; the interpreter's own and installed ones are not ours).  Its columns
+are the row's ports: a name may stand once as input and once as output, an output
+may be given back by the program in another dtype than its port (a PORT record)
+and may be one of the inputs (a PASS record).  With call-outs the contract is
+Turing's own tools/python_rows/row_order.py ``call_out_sheet``.
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 import dataclasses
 import hashlib
+import importlib
+import importlib.machinery
 import json
 import os
 import pickle
@@ -162,6 +176,9 @@ class RowToolRequest:
     site_artifact_context: Mapping[str, Any] | None = None
     unstable_source_only: bool = False
     source_names: tuple[str, ...] = ()
+    python_row: Mapping[str, str] | None = None
+    tool_id: str | None = None
+    tool_name: str | None = None
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> "RowToolRequest":
@@ -184,9 +201,19 @@ class RowToolRequest:
         columns = tuple(Column.from_mapping(item) for item in value.get("columns") or ())
         if not columns:
             raise ValueError("request requires an ordered, non-empty column ABI")
-        names = [column.name for column in columns]
-        if len(names) != len(set(names)):
-            raise ValueError("column names must be unique")
+        python_row = value.get("python_row")
+        if python_row is not None:
+            python_row = {"module": str(python_row.get("module") or ""), "call_outs": str(python_row.get("call_outs") or "none")}
+            if not _IDENTIFIER.fullmatch(python_row["module"]) or source_path is None:
+                raise ValueError("python_row requires a module name and its source_path")
+            if python_row["call_outs"] not in {"none", "leaving", "direct"}:
+                raise ValueError(f"unsupported call_outs {python_row['call_outs']!r}")
+            if any(column.role == "inout" or column.shape != () for column in columns):
+                raise ValueError("python_row columns are the row's scalar input and output ports")
+        for names in ([column.name for column in columns if column.role in roles] for roles in (
+                ({"input"}, {"output"}) if python_row else (_COLUMN_ROLES,))):
+            if len(names) != len(set(names)):
+                raise ValueError("column names must be unique")
         columns_by_name = {column.name: column for column in columns}
         for column in columns:
             if column.shape is None and column.role in {"output", "inout"}:
@@ -244,7 +271,70 @@ class RowToolRequest:
             ssa_composition_options=composition_options,
             allow_uncompiled=bool(value.get("allow_uncompiled", True)),
             site_artifact_context=value.get("site_artifact_context"),
+            python_row=python_row,
+            tool_id=None if value.get("tool_id") is None else str(value["tool_id"]),
+            tool_name=None if value.get("tool_name") is None else str(value["tool_name"]),
         )
+
+
+def _python_row_sources(module: str, source: Path) -> list[tuple[str, Path]]:
+    """The row's module and the modules of ours it imports itself. Nothing is imported to find them."""
+    search = [str(source.parent), *filter(None, os.environ.get("PYTHONPATH", "").split(os.pathsep))]
+    interpreter = [Path(root).resolve() for root in {sys.prefix, sys.base_prefix}]
+    found, wanted = {module: source}, []
+    for node in ast.walk(ast.parse(source.read_bytes())):
+        if isinstance(node, ast.Import):
+            wanted += [item.name for item in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:      # a row's module is in no package
+            wanted += [node.module, *(f"{node.module}.{item.name}" for item in node.names)]
+    for full in wanted:
+        parts, places = full.split("."), search
+        for depth in range(1, len(parts) + 1):
+            part = ".".join(parts[:depth])
+            spec = None if parts[0] in sys.stdlib_module_names else importlib.machinery.PathFinder.find_spec(part, places)
+            if spec is None:
+                break
+            origin = Path(spec.origin).resolve() if spec.origin and spec.origin.endswith(".py") else None
+            if origin is not None and any(origin.is_relative_to(root) for root in interpreter):
+                break
+            if origin is not None and origin.stat().st_size:
+                found.setdefault(part, origin)
+            if spec.submodule_search_locations is None:
+                break
+            places = list(spec.submodule_search_locations)
+    return list(found.items())
+
+
+def _python_row_text(request: RowToolRequest) -> str:
+    ports = ", ".join(column.name for column in request.columns if column.role == "input")
+    return (f"from {request.python_row['module']} import {request.row_entry}\n\n"
+            f"def {_PYTHON_ROW_ENTRY}({ports}):\n    return {request.row_entry}({ports})\n")
+
+
+_PYTHON_ROW_ENTRY = "row"
+
+
+def _python_row_contract(request: RowToolRequest, sheet: Path, sources: list[tuple[str, Path]], output: Path) -> Any:
+    """Turing's contract for the submitted function: the sheet, the admitted sources and what each port is."""
+    from src.compiler.extraction_contract import ExtractionContract
+    module, call_outs = request.python_row["module"], request.python_row["call_outs"]
+    if call_outs != "none":
+        saved = list(sys.path)
+        sys.path[:0] = [str(sources[0][1].parent), str(sheet.parents[1] / "tools" / "python_rows")]
+        try:
+            finder = importlib.import_module("row_order")
+            found, on_values = finder.call_outs(importlib.import_module(module), request.row_entry, call_outs)
+            if not found:
+                raise ProductError("no call a call-out rule can name")
+            _write_json(output / "call-outs.json", {".".join(key): dtype for key, dtype in sorted(found.items())}
+                        | {"calls_on_values": on_values})
+            sheet = finder.call_out_sheet(found, output, "call-outs")
+        finally:
+            sys.path[:] = saved
+    values = [{"function": _PYTHON_ROW_ENTRY, "parameter": column.name, "storage": "scalar", "dtype": column.dtype, "rank": 0,
+               "python_type": "builtins.float" if column.dtype.startswith("float") else "builtins.int"}
+              for column in request.columns if column.role == "input"]
+    return ExtractionContract(sheet).with_sources(sources).with_program_abi({"records": {}, "bindings": [], "values": values})
 
 
 def _valid_authored_name(name: Any) -> bool:
@@ -444,6 +534,8 @@ def _read_authored_source(request: RowToolRequest) -> tuple[str, str | None]:
 
 
 def _submitted_source(request: RowToolRequest, authored: str) -> str:
+    if request.python_row:
+        return _python_row_text(request)
     if not request.global_scope:
         return authored
     if re.search(r"^\s*from\s+__future__\s+import\s+", authored, re.MULTILINE):
@@ -559,6 +651,10 @@ def _buffer_abi(
         if _TURING_IS_FRAME_WORKSPACE is None or not _TURING_IS_FRAME_WORKSPACE(value)
     ]
     output_ids = [_value_id(value) for value in _published_outputs(outputs, root)]
+    published = list(output_ids)
+    if request.python_row:                      # an output the program already holds has no buffer of its own
+        output_ids = [value_id for at, value_id in enumerate(published)
+                      if value_id not in argument_ids and value_id not in published[:at]]
     overlap = set(argument_ids) & set(output_ids)
     if overlap:
         raise ProductError(
@@ -572,10 +668,10 @@ def _buffer_abi(
             "declared input/inout column count does not match root argument count: "
             f"{len(input_columns)} != {len(argument_ids)}"
         )
-    if len(output_columns) != len(output_ids):
+    if len(output_columns) != len(published):
         raise ProductError(
             "declared output/inout column count does not match published output count: "
-            f"{len(output_columns)} != {len(output_ids)}"
+            f"{len(output_columns)} != {len(published)}"
         )
     input_names = {
         value_id: input_columns[index].name
@@ -583,11 +679,11 @@ def _buffer_abi(
         if index < len(input_columns)
     }
     output_names = {
-        value_id: output_columns[index].name
-        for index, value_id in enumerate(output_ids)
-        if index < len(output_columns)
+        value_id: output_columns[published.index(value_id)].name
+        for value_id in output_ids
     }
     columns_by_name = {column.name: column for column in request.columns}
+    output_columns_by_name = {column.name: column for column in output_columns}
     input_ids_by_name = {
         input_columns[index].name: value_id
         for index, value_id in enumerate(argument_ids)
@@ -617,9 +713,9 @@ def _buffer_abi(
         )
         artifact_shape = _normalize_shape(shapes[index]) if shapes else []
         column_name = output_names.get(value_id, input_names.get(value_id))
-        column = columns_by_name.get(column_name) if column_name else None
+        column = (output_columns_by_name if value_id in output_names else columns_by_name).get(column_name) if column_name else None
         dtype = _nodus_dtype(dtypes[index] if dtypes else "float64")
-        if column is not None and dtype != _nodus_dtype(column.dtype):
+        if column is not None and dtype != _nodus_dtype(column.dtype) and not (request.python_row and role == "output"):
             raise ProductError(
                 f"backend dtype {dtype!r} disagrees with column "
                 f"{column.name!r} dtype {column.dtype!r}"
@@ -724,7 +820,7 @@ def _buffer_abi(
             int(axis) < 0 or int(axis) >= int(extent_buffer["rank"])
         ):
             raise ProductError(f"extent has invalid axis {axis!r}")
-    tool_id = f"imported.{_safe_name(request.product_name or request.row_entry)}.{request.backend}"
+    tool_id = request.tool_id or f"imported.{_safe_name(request.product_name or request.row_entry)}.{request.backend}"
     descriptor = {
         "schema": BUFFER_ABI_SCHEMA,
         "backend": request.backend,
@@ -737,7 +833,7 @@ def _buffer_abi(
         "buffers": buffers,
         "extent_order": extent_order,
         "tool_id": tool_id,
-        "tool_name": f"compiled {request.row_entry} ({request.backend})",
+        "tool_name": request.tool_name or f"compiled {request.row_entry} ({request.backend})",
         "call": (
             "void symbol(void **buffers, int64_t *extents)"
             if request.backend == "c"
@@ -753,11 +849,29 @@ def _buffer_abi(
         f"ENTRY {_quoted(descriptor['symbol'])}",
         f"EXTENT_DTYPE {_quoted(extent_dtype)}",
     ]
-    for buffer in buffers:
+    # The row's outputs are the OUTPUT values in the order they stand here, and a Python row's order is its ports', not
+    # the backend's: every value of one is written in the order of the columns.
+    carried: list[str] = []
+    listed = buffers
+    if request.python_row:
+        by_id = {buffer["ssa_value_id"]: buffer for buffer in buffers}
+        listed = [by_id[value_id] for value_id in argument_ids] + [b for b in buffers if b["role"] == "workspace"]
+        for at, (value_id, column) in enumerate(zip(published, output_columns)):
+            buffer, port = by_id[value_id], _nodus_dtype(column.dtype)
+            spelling = _ssa_spelling(value_id)
+            if value_id in argument_ids or value_id in published[:at]:
+                spelling += f".{at}"
+                listed.append(buffer | {"role": "output", "spelling": spelling, "column": column.name})
+                carried.append(f"PASS {_quoted(spelling)} FROM {_quoted(_ssa_spelling(value_id))}")
+            else:
+                listed.append(buffer)
+            if buffer["dtype"] != port:
+                carried.append(f"PORT {_quoted(spelling)} {_quoted(port)}")
+    for buffer in listed:
         shape = buffer["shape"]
         lines.append(
             "VALUE "
-            f"{str(buffer['role']).upper()} {_quoted(_ssa_spelling(buffer['ssa_value_id']))} "
+            f"{str(buffer['role']).upper()} {_quoted(buffer.get('spelling') or _ssa_spelling(buffer['ssa_value_id']))} "
             f"{_quoted(buffer['dtype'])} {buffer['rank']}"
             + (
                 " " + " ".join("?" if extent is None else str(extent) for extent in shape)
@@ -766,9 +880,10 @@ def _buffer_abi(
         )
     # The column each value is: a table with a representative class gives the row the object's field of that name
     # (artifact_importer's object mode), so the row reads and writes the table's state in place.
-    for buffer in buffers:
+    for buffer in listed:
         if buffer["column"]:
-            lines.append(f"COLUMN {_quoted(_ssa_spelling(buffer['ssa_value_id']))} {_quoted(buffer['column'])}")
+            lines.append(f"COLUMN {_quoted(buffer.get('spelling') or _ssa_spelling(buffer['ssa_value_id']))} {_quoted(buffer['column'])}")
+    lines += carried
     for value_id in order:
         lines.append(f"BUFFER {_quoted(_ssa_spelling(value_id))}")
     for value_id, kind, axis in descriptor["extent_order"]:
@@ -1192,6 +1307,12 @@ def _compile_row_tool(
     _write_text(submitted_path, submitted)
     _write_bytes(retained_contract_path, extraction_source.read_bytes())
 
+    row_sources: list[tuple[str, Path]] = []
+    if request.python_row:
+        # Written before the compiler starts: what a result was made from is known of a row that does not compile too.
+        row_sources = _python_row_sources(request.python_row["module"], request.source_path.resolve())
+        _write_text(output / "python-row-sources.txt", "".join(f"{path.as_posix()}\n" for _name, path in row_sources))
+
     if compiler is None:
         turing_root = (
             request.turing_root.resolve()
@@ -1211,6 +1332,15 @@ def _compile_row_tool(
         "runtime_closure_only": True,
     }
     lower_options["extraction_contract"] = retained_contract_path
+    if request.python_row:
+        lower_options["name"] = lower_options["source_module"] = product_name + "_row"
+        # Python of ours, not tensor source: lowered against what it imports, with the compiler's own closure of it, and
+        # without the authored tensor kernels a tensor row is lowered against.
+        del lower_options["runtime_closure_only"]
+        lower_options["tensor_ssa_reference"] = None
+        # Until the end: the compiler imports the row's module by name to see what the submitted function calls.
+        sys.path[:0] = [str(compiler.root), str(row_sources[0][1].parent)]
+        lower_options["extraction_contract"] = _python_row_contract(request, extraction_source, row_sources, output)
     if request.ssa_composition_directory is not None:
         composition_directory = request.ssa_composition_directory.resolve()
         composition_directory.mkdir(parents=True, exist_ok=True)
@@ -1218,7 +1348,7 @@ def _compile_row_tool(
         lower_options["partitioned_options"] = dict(request.ssa_composition_options)
     with _compiler_working_directory(compiler_work):
         module, outputs, exports_value = compiler.lower(
-            submitted, request.row_entry, **lower_options
+            submitted, _PYTHON_ROW_ENTRY if request.python_row else request.row_entry, **lower_options
         )
     exports = tuple(map(str, exports_value or ()))
     if not exports:
@@ -1427,6 +1557,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         manifest = compile_row_tool(request_data)
     except Exception as error:
         print(f"turing-row-tool: {type(error).__name__}: {error}", file=sys.stderr)
+        if request_data.get("python_row"):
+            _write_text(Path(request_data["output_dir"]) / "failure.txt", f"{type(error).__name__}: {error}\n")
         return 1
     print((Path(request_data["output_dir"]).resolve() / "nodus-row-tool-product.json"))
     if manifest.get("unstable_source_only"):

@@ -649,3 +649,48 @@ def test_site_diagnostic_failure_restores_streams_and_retains_traceback(tmp_path
     with _site_compiler_diagnostics(tmp_path / "second"):
         os.write(1, b"second fd output\n")
     assert "second fd output" in (tmp_path / "second" / "compiler-work" / "stdout.log").read_text()
+
+
+def python_row_request(tmp_path: Path, columns) -> dict:
+    (tmp_path / "beside.py").write_text("LIMIT = 3\n", encoding="utf-8")
+    source = tmp_path / "counter.py"
+    source.write_text("import json\nimport beside\nfrom pathlib import Path\n\ndef count(left, right):\n    return 1, left, 1\n", encoding="utf-8")
+    return {"source_path": str(source), "row_entry": "count", "backend": "llvm", "output_dir": str(tmp_path / "product"),
+            "extraction_contract": str(tmp_path / "sheet.yaml"), "tool_id": "chip.counter", "tool_name": "the counter",
+            "python_row": {"module": "counter", "call_outs": "none"},
+            "columns": [{"name": n, "role": r, "dtype": d, "shape": []} for n, r, d in columns]}
+
+
+def test_a_python_row_submits_one_function_that_calls_its_callable_and_admits_what_its_module_imports(tmp_path):
+    from tools import turing_row_tool_compiler as driver
+
+    ports = [("left", "input", "float64"), ("right", "input", "float64"), ("total", "output", "float64"),
+             ("left", "output", "float64"), ("full", "output", "uint8")]
+    request = driver.RowToolRequest.from_mapping(python_row_request(tmp_path, ports))
+    assert driver._submitted_source(request, "") == (
+        "from counter import count\n\ndef row(left, right):\n    return count(left, right)\n")
+    assert [name for name, _path in driver._python_row_sources("counter", request.source_path)] == ["counter", "beside"]
+    # one name twice in one direction is still two columns that cannot be told apart
+    with pytest.raises(ValueError, match="unique"):
+        driver.RowToolRequest.from_mapping(python_row_request(tmp_path, [*ports, ("total", "output", "float64")]))
+
+
+def test_a_python_row_keeps_its_ports_where_the_program_has_other_dtypes_or_no_buffer(tmp_path):
+    from tools import turing_row_tool_compiler as driver
+
+    ports = [("left", "input", "f64"), ("right", "input", "f64"), ("total", "output", "f64"),
+             ("left", "output", "f64"), ("full", "output", "uint8")]
+    request = driver.RowToolRequest.from_mapping(python_row_request(tmp_path, ports))
+    left, right, one = FakeValue(1), FakeValue(2), FakeValue(3, "int64")
+    module = FakeModule({"row": FakeFunction("row", [left, right], {})})
+    artifact = SimpleNamespace(name="counter", buffer_order=(1, 2, 3), buffer_dtypes=("double", "double", "i64"),
+                               buffer_shapes=((), (), ()), extent_order=())
+    _manifest, text = driver._buffer_abi(request, artifact, module, {"row": (one, left, one)}, "row")
+    assert text.splitlines()[2:] == [
+        'TOOL "chip.counter" "the counter"', 'ENTRY "counter"', 'EXTENT_DTYPE "i32"',
+        'VALUE INPUT "%t1" "f64" 0', 'VALUE INPUT "%t2" "f64" 0', 'VALUE OUTPUT "%t3" "i64" 0',
+        'VALUE OUTPUT "%t1.1" "f64" 0', 'VALUE OUTPUT "%t3.2" "i64" 0',
+        'COLUMN "%t1" "left"', 'COLUMN "%t2" "right"', 'COLUMN "%t3" "total"', 'COLUMN "%t1.1" "left"', 'COLUMN "%t3.2" "full"',
+        'PORT "%t3" "f64"', 'PASS "%t1.1" FROM "%t1"', 'PASS "%t3.2" FROM "%t3"', 'PORT "%t3.2" "u8"',
+        'BUFFER "%t1"', 'BUFFER "%t2"', 'BUFFER "%t3"',
+    ]

@@ -241,7 +241,7 @@ std::string python_chip(HouseBuild& h, const std::string& relative, bool isolate
     if (isolate) library /= descriptor.filename();
     GP_PythonRowDeploymentReport report{};
     char tool[1024]{};
-    if (!nodus_headless_deploy_python_row(descriptor.string().c_str(), "cpython", nullptr, nullptr, nullptr, nullptr, NODUS_REPO_ROOT,
+    if (!nodus_headless_deploy_python_row(descriptor.string().c_str(), "best", nullptr, nullptr, nullptr, nullptr, NODUS_REPO_ROOT,
                                           library.string().c_str(), &report, tool, sizeof(tool), nullptr, 0, nullptr, 0))
         throw std::runtime_error("Cannot deploy the Python chip " + relative);
     return id = tool;
