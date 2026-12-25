@@ -14,8 +14,11 @@
 //     one level further stripped, never further than its work packet allows; with time enough it leaves whole again
 //   7 a worker that was slow and is quick again is found by looking again: under the same budget its orders leave whole
 //     again, and one passed over for another gets orders again; without looking neither happens
+//   8 the workers a batch goes to are chosen the same way: one not yet measured is tried with one order while a measured
+//     one has room, waiting behind others is not counted twice, and one passed over is looked at again
 #include "nodus_work_records.h"   // first: winsock2.h before windows.h
 #include "law_worker.h"
+#include "gpu_work_row_tool.h"
 #include "tensor_state_library_tool.h"
 #include "tool_registry.h"
 
@@ -187,6 +190,70 @@ static std::vector<double> each(const std::vector<double>& a, const std::vector<
     for (size_t i = 0; i < a.size(); ++i) out[i] = form == 0 ? a[i] * gain + b[i] : form == 1 ? a[i] * b[i] : a[i] * gain;
     return out;
 }
+
+// The library with two workers that take batches, the CPU and a remote lane, both played by this test.
+constexpr uint64_t kCpu = Library::kCpuTarget, kLane = Library::kRemoteTargetBase + 1;
+struct Batches {
+    using Slots = nodus::gpu::VolunteerSlots;
+    Library library;
+    std::deque<uint64_t> out;     // batches that left for a worker
+    int settled = 0;
+    static int32_t publish(void* host, int32_t pin, const void* data, size_t bytes) {
+        auto& me = *static_cast<Batches*>(host);
+        if (pin == me.library.settled_pin()) { ++me.settled; return 1; }
+        if (bytes != sizeof(uint64_t) || pin < 1 || pin > 3) return 0;
+        uint64_t token = 0;
+        std::memcpy(&token, data, bytes);
+        if (pin == 1) nodus_tensor_destroy(token);   // an empty batch goes back to its mint
+        else me.out.push_back(token);
+        return 1;
+    }
+    static int32_t consume(void*, int32_t pin, void* out, size_t capacity, size_t* written) {
+        if (pin != 0 || capacity < sizeof(uint64_t)) return 0;
+        const uint64_t shape[2] = {8, Slots::kWords}, blank = nodus_tensor_create(NODUS_DTYPE_U64, 2, shape);
+        std::memcpy(out, &blank, sizeof(blank));
+        *written = sizeof(blank);
+        return 1;
+    }
+    void run(const std::vector<uint64_t>& tokens) {
+        RawStackFrame frame{};
+        raw_stack_init_frame(frame, 1 << 16);
+        for (const auto token : tokens) raw_stack_push_abstract_tensor(frame, {token});
+        ToolRowPortAccess ports{this, publish, consume, has_room, nullptr};
+        ToolStackContext context{};
+        context.stack.raw = &frame;
+        context.row_ports = &ports;
+        library.execute_stack(context);
+        raw_stack_free_mask(frame);
+        if (frame.backend) gp_mem_backend_release(frame.backend);
+    }
+    // `count` orders of `program` given at once and all answered at once: the worker each went to.
+    std::vector<uint64_t> give(uint64_t first, int count, uint64_t target, uint64_t program) {
+        std::vector<uint64_t> orders, went;
+        for (int k = 0; k < count; ++k) {
+            const uint64_t shape[1] = {8}, words[8] = {kCard, kBase, 1, first + uint64_t(k), 0, target, program, 0};
+            orders.push_back(nodus_tensor_create(NODUS_DTYPE_U64, 1, shape));
+            nodus_tensor_write(orders.back(), 0, words, sizeof(words));
+        }
+        run(orders);
+        for (int passes = 0; !out.empty() && passes < 8; ++passes) {
+            const uint64_t batch = out.front();
+            out.pop_front();
+            std::array<uint64_t, 8 * Slots::kWords> words{};
+            nodus_tensor_read(batch, 0, words.data(), sizeof(words));
+            for (size_t s = 0; s < words.size(); s += Slots::kWords) {
+                if (words[s] != Slots::kWork) continue;
+                const uint64_t to = words[s + 6], id = words[s + 4];
+                went.push_back(to);
+                const std::array<uint64_t, Slots::kWords> receipt{Slots::kReceipt, 0, to == kCpu ? kCpu : to - 1, 1, 1, id, kBase, 0, 0, 1};
+                std::copy(receipt.begin(), receipt.end(), words.begin() + std::ptrdiff_t(s));
+            }
+            nodus_tensor_write(batch, 0, words.data(), sizeof(words));
+            run({batch});
+        }
+        return went;
+    }
+};
 
 // The law as both sides declare it: inputs a, b, gain at kBase, kBase + 1, kBase + 2; outputs sum, detail after them.
 // Level 1 reads a and gain and writes sum.
@@ -431,6 +498,48 @@ int main(int argc, char** argv) {
         one_by_one(3, 0, 0);   // the first looks there, and the rest follow it
         CHECK(rig.way[1].whole == 4 && rig.way[0].whole == near_before + 4);
         close_rig(rig);
+    }
+    {
+        // 8: the workers a batch goes to.
+        constexpr uint64_t kFlood = 0x81, kLine = 0x82, kOld = 0x83;
+        using Api = Library::ExecutionApi;
+        using Went = std::vector<uint64_t>;
+        Batches rig;
+        rig.library.configure(64ull << 20, {}, false);
+        rig.library.configure_worker_ports({kCpu, kLane});
+        rig.library.configure_program_targets({{kFlood, {kCpu, kLane}}, {kLine, {kCpu, kLane}}, {kOld, {kCpu, kLane}}});
+        rig.library.initialize({});
+        CHECK(rig.library.set_remote_worker_ready(kLane, true));
+        CHECK(rig.give(1, 1, kLane, kFlood) == Went{kLane} && rig.settled == 1);
+        // The lane is measured, the CPU is not: the CPU is tried with one, the lane takes the next. A lane takes one at a
+        // time, so the rest can only go to the CPU.
+        CHECK(rig.give(2, 6, 0, kFlood) == (Went{kCpu, kLane, kCpu, kCpu, kCpu, kCpu}) && rig.settled == 7);
+        const auto cpu = rig.library.work_performance(Api::Volunteer, kCpu, kFlood, 1);
+        CHECK(cpu && cpu->samples == 5);
+
+        // Four that waited behind each other for 10 ms apiece: one more alone takes 10, not their mean of 25.
+        for (uint64_t ahead = 0; ahead < 4; ++ahead)
+            rig.library.record_work_completion(Api::Volunteer, kCpu, kLine, 1, 0, 0, (ahead + 1) * 10000000, ahead);
+        const auto waited = rig.library.work_performance(Api::Volunteer, kCpu, kLine, 1);
+        CHECK(waited && waited->average_total_ns == 25000000 && waited->alone_ns == 10000000 && waited->each_ns == 10000000);
+        rig.library.record_work_completion(Api::Volunteer, kLane - 1, kLine, 1, 0, 0, 20000000);
+        CHECK(rig.give(20, 1, 0, kLine) == Went{kCpu});
+
+        // The CPU was slow once. Passed over four times, it is looked at, and one answer is enough.
+        rig.library.record_work_completion(Api::Volunteer, kCpu, kOld, 1, 0, 0, 1000000000);
+        for (int k = 0; k < 8; ++k) rig.library.record_work_completion(Api::Volunteer, kLane - 1, kOld, 1, 0, 0, 50000000);
+        CHECK(rig.library.set_route(0, Library::RouteNumber::LookAgain, 0));
+        for (uint64_t k = 0; k < 4; ++k) CHECK(rig.give(30 + k, 1, 0, kOld) == Went{kLane});
+        CHECK(rig.library.set_route(0, Library::RouteNumber::LookAgain, 4));
+        CHECK(rig.give(40, 1, 0, kOld) == Went{kCpu} && rig.give(41, 1, 0, kOld) == Went{kCpu});
+        const auto fresh = rig.library.work_performance(Api::Volunteer, kCpu, kOld, 1);
+        CHECK(fresh && fresh->samples == 2 && fresh->alone_ns < 50000000);
+        // A lean holds for these workers too; a worker that is not there has none.
+        CHECK(!rig.library.set_route(9, Library::RouteNumber::Lean, 500) && rig.library.set_route(kCpu, Library::RouteNumber::Lean, 1000000) &&
+              rig.library.set_route(kLane, Library::RouteNumber::Lean, 1));
+        CHECK(rig.give(50, 1, 0, kOld) == Went{kLane});
+        CHECK(!rig.library.cycle_counts().queued && !rig.library.cycle_counts().outstanding && !rig.library.cycle_counts().failed && rig.out.empty());
+        rig.library.shutdown();
     }
     {
         // 5: a library whose laws list no level and whose numbers are as built is saved as the version it was.

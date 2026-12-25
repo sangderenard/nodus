@@ -359,6 +359,30 @@ void TensorStateLibraryTool::record_completion(
     window.count=std::min(window.count+1,window.total.size());
 }
 
+namespace {
+// The line through answers that each left with `ahead` orders before it and were away `total`: `alone` is the time with
+// none ahead (the trip and the work), `each` what every order ahead adds. A worker with many threads adds little, one that
+// takes them one by one adds its whole time. Where the answers cannot tell the two apart (all left with the same number
+// ahead), every order ahead is read as costing a whole one.
+struct WaitLine {long double alone=0,each=0;};
+WaitLine wait_line(const std::array<std::uint64_t,8>& aheads,const std::array<std::uint64_t,8>& totals,std::size_t count) {
+    if(!count)return {};
+    long double ahead=0,total=0,spread=0,together=0;
+    for(std::size_t i=0;i<count;++i) {
+        ahead+=static_cast<long double>(aheads[i]);
+        total+=static_cast<long double>(totals[i]);
+    }
+    ahead/=static_cast<long double>(count);total/=static_cast<long double>(count);
+    for(std::size_t i=0;i<count;++i) {
+        const long double from=static_cast<long double>(aheads[i])-ahead;
+        spread+=from*from;
+        together+=from*(static_cast<long double>(totals[i])-total);
+    }
+    long double each=spread>0?together/spread:total/(ahead+1);
+    each=std::min(std::max(each,static_cast<long double>(0)),total);
+    return {std::max(total-each*ahead,static_cast<long double>(0)),each};
+}
+}
 std::optional<TensorStateLibraryTool::DevicePerformance>
 TensorStateLibraryTool::device_performance(std::size_t device) const {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -382,7 +406,7 @@ TensorStateLibraryTool::device_performance(std::size_t device) const {
 void TensorStateLibraryTool::record_work_completion(
     ExecutionApi api,std::size_t device,std::uint64_t program,
     std::uint64_t lanes,std::uint64_t lease_ns,
-    std::uint64_t dispatch_ns,std::uint64_t total_ns){
+    std::uint64_t dispatch_ns,std::uint64_t total_ns,std::uint64_t ahead,bool fresh){
     if(!program||!lanes)return;
     std::lock_guard<std::mutex> lock(mutex_);
     if(!library_||
@@ -396,6 +420,8 @@ void TensorStateLibraryTool::record_work_completion(
         work_windows_.erase(oldest);
     }
     auto& window=work_windows_[key];
+    if(fresh)window={};   // what was known here is old
+    window.ahead[window.next]=ahead;
     window.lease[window.next]=lease_ns;
     window.dispatch[window.next]=dispatch_ns;
     window.total[window.next]=total_ns;
@@ -414,6 +440,9 @@ TensorStateLibraryTool::work_performance(ExecutionApi api,std::size_t device,
     if(found==work_windows_.end())return {};
     const auto& window=found->second;
     WorkPerformance result{};result.samples=window.count;
+    const auto line=wait_line(window.ahead,window.total,window.count);
+    result.alone_ns=static_cast<std::uint64_t>(line.alone);
+    result.each_ns=static_cast<std::uint64_t>(line.each);
     for(std::size_t i=0;i<window.count;i++){
         result.average_lease_ns+=window.lease[i]/window.count;
         result.average_dispatch_ns+=window.dispatch[i]/window.count;
@@ -740,7 +769,7 @@ bool TensorStateLibraryTool::set_route_locked(std::uint64_t target,std::uint64_t
         if(target || !value || value>3600000)return false;
         law_patience_ms_=std::uint32_t(value);return true;
     case RouteNumber::Lean:
-        if(!law_target(target) || !value || value>1000000 ||
+        if(!value || value>1000000 ||
            std::find(worker_targets_.begin(),worker_targets_.end(),target)==worker_targets_.end())return false;
         if(value==1000)lean_.erase(target);
         else lean_[target]=std::uint32_t(value);
@@ -816,30 +845,43 @@ void TensorStateLibraryTool::budget_level_locked(const WorkPacket& packet,std::u
 // alone gives: a look never undoes that. 0 never looks.
 bool TensorStateLibraryTool::look_again_locked(const WorkPacket& packet,std::uint64_t least,std::uint64_t& level,std::uint64_t& target) const {
     if(!look_again_ || !law_target(target))return false;
-    const auto due=[&](const auto& counts,std::uint64_t worker) {
-        const std::pair<std::uint64_t,std::uint64_t> key{worker,packet[6]};
-        const auto count=counts.find(key);
-        return count!=counts.end() && count->second>=look_again_;
-    };
-    if(const auto allowed=program_targets_.find(packet[6]);!packet[5] && allowed!=program_targets_.end())
-        for(const auto other:allowed->second) {
-            if(!law_target(other) || other==target || !due(passed_,other) || law_full_.contains(other) ||
-               std::find(worker_targets_.begin(),worker_targets_.end(),other)==worker_targets_.end() ||
-               std::ranges::any_of(sent_at_,[other](const auto& work){return work.second.target==other;}))continue;
-            if(const auto silent=law_silent_.find(other);silent!=law_silent_.end() && std::chrono::steady_clock::now()<silent->second)continue;
-            target=other;
-            return true;
-        }
-    if(level<=least || !due(cut_since_,target))return false;
+    if(const auto other=passed_over_locked(packet,target)) {
+        target=other;
+        return true;
+    }
+    const std::pair<std::uint64_t,std::uint64_t> key{target,packet[6]};
+    const auto cut=cut_since_.find(key);
+    if(level<=least || cut==cut_since_.end() || cut->second<look_again_)return false;
     --level;
     return true;
 }
-// What the answers of one law worker say of one more order sent to it now. Each answer kept is how many orders were out
-// at that worker ahead of it when it left, and how long it was away. The line through them gives `alone`, the time with
-// none ahead (the trip and the work), and `each`, what every order ahead adds: a worker with many threads adds little,
-// one that takes them one by one adds its whole time. Where the answers cannot tell the two apart (all left with the
-// same number ahead), every order ahead is read as costing a whole one, as the rule read before. A level not yet
-// answered is read as the nearest level stripped less that has been: stripping does not make work slower.
+// The worker an order is to go to in place of `target` because so many orders in a row passed it over, or 0. Law workers
+// are weighed against law workers, and the workers a batch goes to against each other.
+std::uint64_t TensorStateLibraryTool::passed_over_locked(const WorkPacket& packet,std::uint64_t target) const {
+    const auto allowed=program_targets_.find(packet[6]);
+    if(!look_again_ || !target || packet[5] || allowed==program_targets_.end())return 0;
+    for(const auto other:allowed->second) {
+        const std::pair<std::uint64_t,std::uint64_t> key{other,packet[6]};
+        const auto passed=passed_.find(key);
+        if(other==target || law_target(other)!=law_target(target) || passed==passed_.end() || passed->second<look_again_ ||
+           law_full_.contains(other) || (remote_target(other) && !ready_remote_workers_.contains(other)) ||
+           (other!=kCpuTarget && !remote_target(other) && !law_target(other) && other>device_count()) ||
+           std::find(worker_targets_.begin(),worker_targets_.end(),other)==worker_targets_.end() ||
+           std::ranges::any_of(sent_at_,[other](const auto& work){return work.second.target==other;}))continue;
+        if(const auto silent=law_silent_.find(other);silent!=law_silent_.end() && std::chrono::steady_clock::now()<silent->second)continue;
+        return other;
+    }
+    return 0;
+}
+// An order the library chose a worker for has gone to `target`: the others it could have gone to were passed over.
+void TensorStateLibraryTool::pass_over_locked(const WorkPacket& packet,std::uint64_t target) {
+    if(const auto allowed=program_targets_.find(packet[6]);!packet[5] && allowed!=program_targets_.end())
+        for(const auto other:allowed->second)
+            if(other!=target && law_target(other)==law_target(target))++passed_[{other,packet[6]}];
+    passed_.erase({target,packet[6]});
+}
+// What the answers of one law worker say of one more order sent to it now (wait_line). A level not yet answered is read
+// as the nearest level stripped less that has been: stripping does not make work slower.
 TensorStateLibraryTool::LawWait TensorStateLibraryTool::law_wait_locked(
         std::uint64_t target,std::uint64_t program,std::uint64_t level,std::uint64_t out) const {
     LawWait wait;
@@ -850,23 +892,10 @@ TensorStateLibraryTool::LawWait TensorStateLibraryTool::law_wait_locked(
     }
     if(found==law_timings_.end())return wait;
     const auto& timing=found->second;
-    const auto count=static_cast<long double>(timing.count);
-    long double ahead=0,total=0,work=0;
-    for(std::size_t i=0;i<timing.count;++i) {
-        ahead+=static_cast<long double>(timing.ahead[i]);
-        total+=static_cast<long double>(timing.total[i]);
-        work+=static_cast<long double>(timing.work[i]);
-    }
-    ahead/=count;total/=count;work/=count;
-    long double spread=0,together=0;
-    for(std::size_t i=0;i<timing.count;++i) {
-        const long double from=static_cast<long double>(timing.ahead[i])-ahead;
-        spread+=from*from;
-        together+=from*(static_cast<long double>(timing.total[i])-total);
-    }
-    long double each=spread>0?together/spread:total/(ahead+1);
-    each=std::min(std::max(each,static_cast<long double>(0)),total);
-    const long double alone=std::max(total-each*ahead,static_cast<long double>(0));
+    long double work=0;
+    for(std::size_t i=0;i<timing.count;++i)work+=static_cast<long double>(timing.work[i]);
+    work/=static_cast<long double>(timing.count);
+    const auto [alone,each]=wait_line(timing.ahead,timing.total,timing.count);
     wait.samples=timing.count;
     wait.alone_ns=static_cast<std::uint64_t>(alone);
     wait.each_ns=static_cast<std::uint64_t>(each);
@@ -965,9 +994,7 @@ void TensorStateLibraryTool::send_laws_locked(ToolStackContext& context) {
         if(look)cut_since_[whole_key]=0;
         else if(stripped>least)++cut_since_[whole_key];
         else cut_since_.erase(whole_key);
-        if(const auto allowed=program_targets_.find(packet[6]);!packet[5] && allowed!=program_targets_.end())
-            for(const auto other:allowed->second)if(law_target(other) && other!=target)++passed_[{other,packet[6]}];
-        passed_.erase(whole_key);
+        pass_over_locked(packet,target);
         at=work_queue_.erase(at);
     }
 }
@@ -1050,15 +1077,13 @@ std::string TensorStateLibraryTool::device_name(std::size_t device) const {
     return status.device.name;
 }
 
-// Rule 1, by the library's metrics: the device whose measured completions of this program at this lane count are
-// fastest (work_performance, which the job rows record), else its device-level measure, weighted by the work already
-// sent to it; an unmeasured device counts as fast, so it is measured. Returns device + 1, or 0 with no device.
-//
-// A law worker is weighed by when one more order sent to it now is expected back (law_wait_locked), in the same ns:
-// the order goes where it is done soonest, so a worker a long trip away gets work only once those nearer are deep
-// enough in their own. One that has not yet answered this work is tried first, with `law_trial_` orders: until it
-// answers, nothing says it is not the slowest, so beyond those it is taken only when no measured worker can take the
-// order. `level` is the level the order would leave at.
+// Rule 1, by the library's metrics: every worker is weighed by when one more order sent to it now is expected back, in ns,
+// and the order goes where it is done soonest, so a worker a long trip away gets work only once those nearer are deep
+// enough in their own. For a law worker that is law_wait_locked; for a device, the CPU or a remote lane its completions of
+// this program at this lane count (work_performance: its receipts, else what the job rows record, else the device's own).
+// One that has not yet answered this work is tried first, with `law_trial_` orders: until it answers, nothing says it is
+// not the slowest, so beyond those it is taken only when no measured worker can take the order. `lean_` scales what is
+// expected of a worker. `level` is the level a law order would leave at. Returns the target, or 0 with none.
 std::uint64_t TensorStateLibraryTool::choose_target_locked(std::uint64_t program,std::uint64_t lanes,std::uint64_t level) {
     const std::size_t devices=device_count();
     if(inflight_by_device_.size()<devices)inflight_by_device_.resize(devices,0);
@@ -1081,30 +1106,29 @@ std::uint64_t TensorStateLibraryTool::choose_target_locked(std::uint64_t program
         // A transport lane offers one native loan at a time.
         if(remote && queued)continue;
         if(law && queued>=law_at_once_)continue;
-        long double score=0;
+        std::optional<long double> expected;   // ns until one more order is back, where anything is known of it
+        const auto line=[&](std::uint64_t alone,std::uint64_t each) {
+            expected=static_cast<long double>(alone)+static_cast<long double>(each)*static_cast<long double>(queued);
+        };
         if(law) {
             const std::pair<std::uint64_t,std::uint64_t> whole_key{target,program};
             const auto wait=law_wait_locked(target,program,whole_only_.contains(whole_key)?0:level,queued);
-            if(wait.samples) {
-                const auto lean=lean_.find(target);
-                score=static_cast<long double>(wait.ns)*(lean==lean_.end()?1000:lean->second)/1000+1;
-            } else if(queued<law_trial_)score=static_cast<long double>(queued)+1;
-            else score=1e15L+static_cast<long double>(queued);   // its trial is out: after every measured worker
+            if(wait.samples)expected=static_cast<long double>(wait.ns);
         } else {
-            // An exact completion measures end-to-end turnaround (including device
-            // queue wait); the number already assigned estimates the extra wait.
-            // Explore an unmeasured idle eligible target before preferring a measured one.
-            std::uint64_t average=0;
             if(const auto work=program?work_performance(ExecutionApi::Volunteer,device,program,lanes):std::nullopt;
-               work&&work->samples)average=work->average_total_ns;
+               work&&work->samples)line(work->alone_ns,work->each_ns);
             else if(!cpu && !remote){
                 if(const auto work=program?work_performance(ExecutionApi::Vulkan,device,program,lanes):std::nullopt;
-                   work&&work->samples)average=work->average_total_ns;
-                else if(const auto perf=device_performance(device);perf&&perf->samples)average=perf->average_total_ns;
+                   work&&work->samples)line(work->alone_ns,work->each_ns);
+                else if(const auto perf=device_performance(device);perf&&perf->samples)line(perf->average_total_ns,perf->average_total_ns);
             }
-            // An unmeasured busy lane must yield to an unmeasured idle lane.
-            score=(static_cast<long double>(queued)+1)*(static_cast<long double>(average)+1);
         }
+        long double score=0;
+        if(expected) {
+            const auto lean=lean_.find(target);
+            score=*expected*(lean==lean_.end()?1000:lean->second)/1000+1;
+        } else if(queued<law_trial_)score=static_cast<long double>(queued)+1;
+        else score=1e15L+static_cast<long double>(queued);   // its trial is out: after every measured worker
         // A worker that let work go unanswered is the last choice until its silence is over or it answers.
         if(const auto silent=law_silent_.find(target);silent!=law_silent_.end() && std::chrono::steady_clock::now()<silent->second)
             score=(score+1)*1e12L;
@@ -1145,7 +1169,8 @@ void TensorStateLibraryTool::fill_and_settle_locked(std::vector<std::uint64_t>& 
                     static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                         std::chrono::steady_clock::now()-sent->second.when).count());
                 record_work_completion(ExecutionApi::Volunteer,device,found->second[6],found->second[2],
-                                       receipt[6],receipt[7],remote_target(target)?observed:std::max(receipt[3],observed));
+                                       receipt[6],receipt[7],remote_target(target)?observed:std::max(receipt[3],observed),
+                                       sent==sent_at_.end()?0:sent->second.ahead,sent!=sent_at_.end() && sent->second.look);
             }
             else if (receipt[0] == kTerminalWorkFailure) ++failed_;
             else{++retried_;work_queue_.push_front(found->second);}
@@ -1169,6 +1194,7 @@ void TensorStateLibraryTool::fill_and_settle_locked(std::vector<std::uint64_t>& 
         if(slot[0]!=kSlotNull)continue;
         auto selected=work_queue_.begin();
         std::uint64_t target{};
+        bool look=false;
         for(;selected!=work_queue_.end();++selected) {
             const auto& candidate=*selected;
             if(law_only(candidate[6]) || law_target(candidate[5]))continue;   // these leave with their tensors, not in a batch
@@ -1178,6 +1204,9 @@ void TensorStateLibraryTool::fill_and_settle_locked(std::vector<std::uint64_t>& 
             if(std::find_if(work_queue_.begin(),selected,[&](const auto& earlier){return earlier[6]==candidate[6];})!=selected)continue;
             target=candidate[5]?candidate[5]:choose_target_locked(candidate[6],candidate[2]);
             if(law_target(target)){target=0;continue;}
+            const auto other=passed_over_locked(candidate,target);
+            look=other!=0;
+            if(look)target=other;
             if(target && (!remote_target(target) || (ready_remote_workers_.contains(target) &&
                std::none_of(sent_at_.begin(),sent_at_.end(),[target](const auto& work){return work.second.target==target;}))))break;
             target=0;
@@ -1199,7 +1228,10 @@ void TensorStateLibraryTool::fill_and_settle_locked(std::vector<std::uint64_t>& 
             slot[VolunteerSlots::kAdapter+1]=identity.node_mask;
         }
         outstanding_[packet[3]]=packet;
-        sent_at_[packet[3]]={std::chrono::steady_clock::now(),target};
+        const auto ahead=static_cast<std::uint64_t>(std::count_if(sent_at_.begin(),sent_at_.end(),
+            [target](const auto& work){return work.second.target==target;}));
+        sent_at_[packet[3]]={std::chrono::steady_clock::now(),target,0,ahead,look};
+        pass_over_locked(packet,target);
         if(target!=kCpuTarget && !remote_target(target)){
             if(inflight_by_device_.size()<target)inflight_by_device_.resize(target,0);
             ++inflight_by_device_[target-1];
