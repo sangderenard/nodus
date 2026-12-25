@@ -37,14 +37,15 @@ public:
         if (!s_.deserialize(in)) return false;
         stops_.clear();
         for (const auto& l : s_.lamps) stops_.push_back(stop_of(l.level));
-        circuit_.clear();
+        for (auto& levels : circuit_) levels.clear();
         due_ = !s_.lamps.empty();
         return true;
     }
-    int32_t row_port_count() const override { return 3; }
+    int32_t row_port_count() const override { return 4; }
     ToolRowPort row_port(int32_t pin) const override {
         if (pin == 0) return {ToolPortKind::Argument, 0.f, .2f, "dials", sizeof(StudioLampOrder)};
         if (pin == 1) return {ToolPortKind::Argument, 0.f, .7f, "circuit levels", 8};
+        if (pin == 3) return {ToolPortKind::Argument, 0.f, .9f, "rack levels", 8};
         return {ToolPortKind::Return, 1.f, .5f, "lamp levels", 8};
     }
     void execute_stack(ToolStackContext& context) override {
@@ -59,13 +60,14 @@ public:
             due_ |= next != stop;
             stop = next;
         }
-        for (std::uint64_t tensor{}; ports.consume(ports.host, 1, &tensor, sizeof(tensor), &used);)
-            if (used == sizeof(tensor) && tensor) circuits(tensor);
+        for (const int pin : {1, 3})
+            for (std::uint64_t tensor{}; ports.consume(ports.host, pin, &tensor, sizeof(tensor), &used);)
+                if (used == sizeof(tensor) && tensor) take(tensor, circuit_[pin == 3]);
         if (due_ && ports.can_publish(ports.host, 2, 1)) send(ports);
     }
 
 private:
-    void circuits(std::uint64_t tensor) {
+    void take(std::uint64_t tensor, std::map<std::string, double>& levels) {
         NodusTensorDesc d{};
         std::string text;
         if (nodus_tensor_describe(tensor, &d) == NODUS_OK && d.dtype == NODUS_DTYPE_U8 && d.rank == 1 && d.total_bytes <= 1024 * 1024) {
@@ -77,7 +79,7 @@ private:
         std::string group;
         for (double level{}; lines >> std::quoted(group) >> level;) {
             if (!std::isfinite(level) || level < 0. || std::ranges::none_of(s_.lamps, [&](const auto& l) { return l.group == group; })) continue;
-            auto& was = circuit_.try_emplace(group, 1.).first->second;
+            auto& was = levels.try_emplace(group, 1.).first->second;
             due_ |= was != level;
             was = level;
         }
@@ -87,9 +89,11 @@ private:
         lines << std::setprecision(9);
         for (std::size_t i = 0; i < s_.lamps.size(); ++i) {
             const auto& l = s_.lamps[i];
-            const auto at = circuit_.find(l.group);
+            double fed = 1.;
+            for (const auto& levels : circuit_)
+                if (const auto at = levels.find(l.group); at != levels.end()) fed *= at->second;
             lines << std::quoted(l.group) << ' ' << std::quoted(l.profile) << ' '
-                  << l.full * kStops[std::size_t(stops_[i])] * (at == circuit_.end() ? 1. : at->second) << '\n';
+                  << l.full * kStops[std::size_t(stops_[i])] * fed << '\n';
         }
         const auto text = lines.str();
         const std::uint64_t shape = text.size();
@@ -102,7 +106,7 @@ private:
 
     StudioLightsSettings s_;
     std::vector<int> stops_;                    // each lamp's dial
-    std::map<std::string, double> circuit_;     // what each lamp's circuit last delivered
+    std::array<std::map<std::string, double>, 2> circuit_;   // what each lamp's circuit, and the photo rack, last delivered
     bool due_{};
 };
 

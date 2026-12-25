@@ -3,7 +3,7 @@
 // delivers, as the light each gives. A press of a dial goes to the next stop, and from full round to off.
 // Pins: 0 dial orders in (StudioLampOrder), 1 circuit levels in (house power's "light levels": U8 text, a line each,
 // "<group>" <level>), 2 lamp levels out (the light board's "emitter light levels": U8 text, a line each,
-// "<group>" "<profile>" <gain>). Nothing arrives, nothing is sent: each lamp's level leaves once at the start, then only
+// "<group>" "<profile>" <gain>), 3 rack levels in (the photo rack's switches and sync, as pin 1). Nothing arrives, nothing is sent: each lamp's level leaves once at the start, then only
 // when one changes.
 #include "row_settings.h"
 

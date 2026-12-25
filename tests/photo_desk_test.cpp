@@ -1,6 +1,7 @@
 // The photo desk's row: words in, the studio's stands and the camera sent to their places, the picture ordered and shown.
 #include "house/photo_desk.cpp"
 #include "house/studio_lights.cpp"
+#include "house/photo_sync.cpp"
 #include "house/photo_album.cpp"
 #include "house_row_test_ports.h"
 
@@ -320,11 +321,75 @@ void cords() {
     const auto [a, b] = cord_poses(c, c.foot, {-9., -9.}, {9., 1.7});
     assert(moved(a, c.elbow)[2] < 1.7 && same(moved(a, c.elbow), moved(b, c.elbow)) && same(moved(b, c.foot), c.foot));
 }
+// The photo rack: an order waits for the flash, the heads rest again when the picture is back, the switches cut a lamp.
+void sync_rack() {
+    PhotoSyncSettings s;
+    s.lamps = {{"key", 0}, {"fill", 1}, {"kicker", 2}};
+    s.outputs = {1, 0};
+    s.settle = 3;
+    auto row = std::unique_ptr<ITool>(make_photo_sync());
+    MemoryOutputArchive saved;
+    assert(s.serialize(saved));
+    MemoryInputArchive in(saved.bytes);
+    assert(row->deserialize(in));
+    Ports p;
+    for (const int pin : {1, 3, 5}) p.available[pin] = true;
+    const auto levels = [&] {
+        assert(!p.outputs[5].empty());
+        std::uint64_t tensor{};
+        std::memcpy(&tensor, p.outputs[5].back().data(), sizeof(tensor));
+        p.outputs[5].clear();
+        NodusTensorDesc d{};
+        assert(nodus_tensor_describe(tensor, &d) == NODUS_OK);
+        std::string text(std::size_t(d.total_bytes), ' ');
+        nodus_tensor_read(tensor, 0, text.data(), text.size());
+        nodus_tensor_destroy(tensor);
+        std::istringstream lines(text);
+        std::map<std::string, double> out;
+        std::string group;
+        for (double level{}; lines >> std::quoted(group) >> level;) out[group] = level;
+        return out;
+    };
+    using Levels = std::map<std::string, double>;
+    const Levels rest{{"key", 1.}, {"fill", .5}, {"kicker", .5}}, fired{{"key", 1.}, {"fill", 1.}, {"kicker", .5}};
+    p.run(*row);
+    assert(levels() == rest);
+    p.run(*row);
+    assert(p.outputs[5].empty());
+    const std::uint64_t one = 1, order = nodus_tensor_create(NODUS_DTYPE_F64, 1, &one);
+    p.send(0, order);
+    p.run(*row);
+    assert(levels() == fired && p.outputs[1].empty());
+    p.run(*row);
+    p.run(*row);
+    assert(p.outputs[1].empty());                       // the light is on its way
+    p.run(*row);
+    std::uint64_t passed{};
+    assert(p.outputs[1].size() == 1);
+    std::memcpy(&passed, p.outputs[1].back().data(), sizeof(passed));
+    assert(passed == order && p.outputs[5].empty());
+    for (int k = 0; k < 9; ++k) p.run(*row);
+    assert(p.outputs[5].empty());                       // held until the picture is back
+    p.send(2, PhotoTaken{7, 0});
+    p.run(*row);
+    assert(p.outputs[3].size() == 1 && levels() == rest);
+    nodus_tensor_destroy(order);
+    p.send(4, PhotoRackPress{PhotoRackPress::lamp, 0});
+    p.send(4, PhotoRackPress{PhotoRackPress::output, 1});
+    p.run(*row);
+    assert((levels() == Levels{{"key", 0.}, {"fill", .5}, {"kicker", .5}}));
+    p.send(4, PhotoRackPress{PhotoRackPress::test, 0});
+    p.run(*row);
+    assert((levels() == Levels{{"key", 0.}, {"fill", 1.}, {"kicker", 1.}}));
+    for (int k = 0; k < 5; ++k) p.run(*row);
+    assert(levels()["fill"] == .5 && p.outputs[1].size() == 1);
+}
 }  // namespace
 
 int main() {
     cords();
     lamps();
+    sync_rack();
     pictures();
     one_picture();
     every_machine();

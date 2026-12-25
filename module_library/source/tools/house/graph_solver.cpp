@@ -330,6 +330,9 @@ private:
             if (!hook::decode_timing_snapshot(b.data(), b.size(), result, s) || s.edge_readings.size() != s.edges.size()) { not_before_ = in(.5); return; }
             fusing_ = !s.fusing.now.empty();   // the graph is busy compiling itself, and times what it made
             auto now = graph_view::read(s);
+            // The graph may have changed between two windows as well: the search is of the tables it began with.
+            if (!tables_.empty() && !std::equal(tables_.begin(), tables_.end(), now.tables.begin(), now.tables.end(),
+                                                [](const auto& a, const auto& b) { return a.name == b.name; })) { end("the graph changed"); return; }
             if (kind == Kind::first) { first_ = std::move(now); waits_.clear(); paces_.clear(); not_before_ = in(window_); return; }
             if (!first_) return;
             if (!first_->same_graph(now)) { end("the graph changed"); return; }
