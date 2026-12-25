@@ -312,12 +312,12 @@ void finder_way_out() {
     press();
     assert(look(0.,0.).eye[0]==5.);
     const auto turned=look(.1,1.);
-    assert(turned.eye[0]==5. && turned.optics && turned.optics->focal_mm==50. && turned.optics->focus_m==3. && turned.optics->f_number==8.);
-    c.input(27,studio::signals::LensAdjustment{.4,0.,-1.,0.});     // the wheel up a little, the aperture opened
-    const auto open=look(.1,1.);
-    assert(std::abs(turned.exposure-6.)<1e-9 && std::abs(open.exposure-2.*std::log2(1.4))<1e-9);   // metered: 1/64 and 1/1.96
-    assert(open.optics->focal_mm==135. && open.optics->f_number==1.4 && open.fov<turned.fov);
-    c.input(27,studio::signals::LensAdjustment{5.,0.,0.,-3.});     // each stops at its end
+    assert(turned.eye[0]==5. && turned.optics && turned.optics->focal_mm==35. && turned.optics->focus_m==3. && turned.optics->f_number==1.4);
+    c.input(27,studio::signals::LensAdjustment{2.,0.,0.,1.});     // the wheel up two clicks, the aperture closed one
+    const auto set=look(.1,1.);
+    assert(turned.optics->film_irradiance==1. && set.optics->film_irradiance==1.);   // metered: an opening is chosen for its depth
+    assert(set.optics->focal_mm==135. && set.optics->f_number==8. && set.fov<turned.fov);
+    c.input(27,studio::signals::LensAdjustment{5.,0.,-3.,0.});     // each stops at its end
     assert(look(.1,1.).optics->focal_mm==135. && look(.1,1.).optics->focus_m==1.);
     c.tensor(13,{double(camera_order::detent),0.,0.});             // a press on the lens knob goes round
     assert(look(.1,1.).optics->focal_mm==35.);
@@ -327,6 +327,51 @@ void finder_way_out() {
     assert(look(.6,1.).eye[0]==5.);
     press();
     assert(look(.6,1.).eye[0]==.6);
+}
+
+// The finder: opened and closed by the player, seen through the camera's own lens, and the walking lens back after it.
+void finder() {
+    auto camera=std::unique_ptr<ITool>(make_rack_camera());
+    CameraRackSetup settings;
+    settings.instances=1;settings.group_members={0};settings.group_defaults={true};
+    settings.lens_fov=55.;settings.has_phong=settings.video_feeds=true;
+    settings.heads={{5.,0.,0.,0.,0.,-1.}};
+    settings.optics_shape={3,3,2,2};
+    for(double focal:{24.,50.,135.})for(double focus:{1.,2.,8.})for(double stop:{1.4,2.8})for(double back:{.024,.013})
+        settings.optics_profiles.push_back({focal,focus,stop,back*1.5,back,focal/1000.,focal/2000./stop,.25});
+    load(*camera,settings);
+    Ports c;
+    for(int pin:{3,18,23})c.available[pin]=true;
+    c.tensor(13,{double(camera_order::guidance),0.});
+    c.input(10,NodusShellDisplayInfo{1280,720,1,1,60.});
+    using Lens=studio::signals::LensAdjustment;
+    const auto turn=[&](const Lens& lens) {
+        c.input(27,lens);
+        c.tensor(11,{0.,0.,0.,0.,0.,1.});
+        c.run(*camera);
+        while(!c.outputs[18].empty())c.take<FrameOrder>(18);
+        c.drain(23);
+        return latest(c,3).plan;
+    };
+    const auto walking=turn({});
+    assert(!walking.optics && walking.player_focal_mm==20.);
+    auto plan=turn({0.,0.,0.,0.,1.});                       // V
+    assert(plan.optics && plan.player_focal_mm==0. && plan.optics->focal_mm==24. && plan.optics->focus_m==2. && plan.optics->f_number==1.4);
+    assert(plan.fov==plan.optics->field(1280./720.) && plan.optics->film_irradiance==1.);
+    plan=turn({.5});assert(plan.optics->focal_mm==24.);      // half a click of the wheel is no stop yet
+    plan=turn({.5});assert(plan.optics->focal_mm==50.);
+    plan=turn({9.,0.,1.,1.});                               // past the ends the dials stand still
+    assert(plan.optics->focal_mm==135. && plan.optics->focus_m==8. && plan.optics->f_number==2.8);
+    c.tensor(13,{double(camera_order::detent),0.,0.});      // a press on the faceplate goes round
+    assert(turn({}).optics->focal_mm==24.);
+    plan=turn({0.,0.,0.,0.,1.});                            // V again
+    assert(!plan.optics && plan.player_focal_mm==walking.player_focal_mm && plan.player_projection==walking.player_projection && plan.fov==walking.fov);
+    assert(turn({1.}).player_focal_mm==21.);
+    // A placed head has its finder on the studio feed; the player's own picture stays, and V then opens the player's.
+    c.tensor(13,{double(camera_order::head),0.});
+    plan=turn({});assert(!plan.optics && plan.player_focal_mm==21.);
+    plan=turn({0.,0.,0.,0.,1.});assert(plan.optics && plan.eye[0]==0.);
+    assert(!turn({0.,0.,0.,0.,1.}).optics);
 }
 
 void navigation_geometry_backup() {
@@ -360,6 +405,7 @@ int main() {
     inventory_camera();
     native_player_lens();
     finder_way_out();
+    finder();
     navigation_geometry_backup();
     cable_visibility();
     joined_faces();

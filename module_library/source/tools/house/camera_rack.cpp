@@ -533,7 +533,7 @@ private:
         head_poses_.assign(s_.heads.size(),{});
         head_detents_.assign(s_.heads.size(),{});
         if (!s_.optics_profiles.empty()) {
-            detents_ = {s_.optics_shape[0]/2,s_.optics_shape[1]/2,s_.optics_shape[2]/2,s_.optics_shape[3]/2,0};
+            detents_ = {0,s_.optics_shape[1]/2,0,s_.optics_shape[3]/2,0};
             for (auto& d : head_detents_) std::copy_n(detents_.begin(),4,d.begin());
         }
         refresh_groups();
@@ -595,6 +595,8 @@ private:
         if (selected_ && control < 4) return head_detents_.at(*selected_)[control];
         return detents_[control];
     }
+    // Whether the player looks through the finder. In the house a placed head's finder shows on the studio feed instead.
+    bool looking() const { return detents_[4]!=0 && !s_.optics_profiles.empty() && !(buffered_&&selected_); }
     std::optional<CameraOptics> optics() {
         if (s_.optics_profiles.empty() || detent(4) == 0) return std::nullopt;
         std::size_t row = 0;
@@ -729,17 +731,19 @@ private:
         auto& value = detent(index);
         const int stops = index < s_.optics_shape.size() ? s_.optics_shape[index] : 2;
         if (index == 4 && !steps) value = !value;
-        // A press goes to the next stop, and from the last one round to the first; turning stops at the ends.
-        else value = steps ? std::clamp<std::int64_t>(value+steps,0,stops-1) : (value+1)%stops;
+        else if (!steps) value = (value+1)%stops;   // a press on the faceplate knows no direction: past the last stop, the first
+        else value = std::clamp<std::int64_t>(value+steps,0,stops-1);
         if (index == 4 && !value) {
             selected_.reset();
             head_pose_.clear();
         }
         invalidate_plans();
+        live_view_pending_=true;
     }
 
     std::optional<CameraStill> video_camera(const Vec& eye, const Vec& heading, double fov, double aspect, int feed) {
-        const auto o = optics();
+        // With a placed head selected, the finder is that head's and shows on the studio feed. The player keeps their own eye.
+        const auto o = !feed && selected_ ? std::nullopt : optics();
         if (o) fov = o->field(aspect);
         if (!feed) return CameraStill{eye,heading,fov,o};
         if (s_.heads.empty()) return {};
@@ -760,15 +764,13 @@ private:
         auto o = still ? still->optics : optics();
         if (still) fov = still->fov;
         if (o) fov = o->field(aspect);
-        // At a finder the camera meters: its shutter makes up for its aperture, which then chooses only what is sharp.
-        if (selected_ && o) exposure -= std::log2(o->film_irradiance);
-        const bool player_lens=player_lens_enabled_ && (feed==0||feed==-1);
+        // The player looks through the lens they walk with, or, with the finder open, through the Player Camera's own.
+        const bool player=feed==0||feed==-1, player_lens=player_lens_enabled_ && player && !o;
+        // The finder's meter gives back the light the iris takes, so an opening is chosen for its depth, not its darkness.
+        if(player && o)o->film_irradiance=1.;
         const auto projection=static_cast<panorama::Projection>(player_projection_);
         const auto field=player_lens?panorama::perspective_field(projection,player_focal_mm_,aspect):std::optional<double>{};
-        if(player_lens) {
-            fov=field.value_or(175.);
-            o.reset();
-        }
+        if(player_lens)fov=field.value_or(175.);
         // Until the selected head's pose arrives, the view stays on the walker's eye.
         const bool mounted = !still && selected_.has_value() && head_pose_.size() == 7;
         // Always put the actual player's pose on the geometry/importance wire. A studio feed uses the existing
@@ -859,19 +861,28 @@ private:
         std::size_t lens_bytes{};
         for(signals::LensAdjustment lens{};p.consume(p.host,27,&lens,sizeof(lens),&lens_bytes);) {
             if(lens_bytes!=sizeof(lens)||!std::isfinite(lens.focal_steps)||!std::isfinite(lens.projection_steps)||
-               !std::isfinite(lens.iris_steps)||!std::isfinite(lens.focus_steps))continue;
-            if(selected_) {
-                // At a finder it is the camera's lens that is set, one stop at a time.
-                for(const auto& [control,steps]:{std::pair{0,lens.focal_steps},std::pair{1,lens.focus_steps},std::pair{2,lens.iris_steps}})
-                    if(const int by=int(std::clamp(steps>0.?std::ceil(steps):std::floor(steps),-32.,32.))) adjust(std::size_t(control),by);
-                live_view_pending_=true;
+               !std::isfinite(lens.focus_steps)||!std::isfinite(lens.iris_steps)||!std::isfinite(lens.finder_presses))continue;
+            live_view_pending_=true;
+            if(std::fmod(lens.finder_presses,2.)!=0.) {
+                dial_turn_={};
+                if(detents_[4]&&!looking()) {selected_.reset();head_pose_.clear();invalidate_plans();}   // from a placed head to the player
+                else adjust(4,0);
+            }
+            if(looking()||selected_) {
+                // The finder is open, or a placed camera's is: the hand turns that camera's lens, focus and iris dials, a stop for each whole step.
+                const std::array<double,3> turn{lens.focal_steps,lens.focus_steps,lens.iris_steps};
+                for(std::size_t dial=0;dial<turn.size();++dial) {
+                    dial_turn_[dial]+=std::clamp(turn[dial],-32.,32.);
+                    const auto whole=std::trunc(dial_turn_[dial]);
+                    dial_turn_[dial]-=whole;
+                    if(whole!=0.)adjust(dial,int(whole));
+                }
                 continue;
             }
-            if(lens.focal_steps==0.&&lens.projection_steps==0.)continue;
             player_lens_enabled_=true;
             player_focal_mm_=std::clamp(player_focal_mm_+lens.focal_steps,panorama::player_focal_min_mm,panorama::player_focal_max_mm);
             player_projection_=((player_projection_+int(std::fmod(lens.projection_steps,5.)))%5+5)%5;
-            invalidate_plans();live_view_pending_=true;
+            invalidate_plans();
         }
         // The window the camera serves: the shell's display info (nodus_shell_contract.h).
         NodusShellDisplayInfo shown{};
@@ -1237,7 +1248,8 @@ private:
         // Native current optics are emitted even with no active display or
         // requested view. Only the internal Phong status gets this tail.
         const auto current=optics();const auto o=current.value_or(CameraOptics{});
-        status.insert(status.end(),{lens_fov_,player_focal_mm_,double(player_projection_),double(player_lens_enabled_),double(bool(current)),
+        status.insert(status.end(),{lens_fov_,player_focal_mm_,double(player_projection_),
+            double(player_lens_enabled_&&!looking()),double(bool(current)),
             o.focal_mm,o.focus_m,o.f_number,o.gate_width,o.gate_height,o.image_distance,o.pupil_radius,o.film_irradiance,camera_status::player_optics_tag});
         if(status!=render_status_sent_&&publish(p,17,status))render_status_sent_=std::move(status);
     }
@@ -1258,6 +1270,7 @@ private:
     double player_focal_mm_=panorama::player_focal_mm;
     int player_projection_=int(panorama::Projection::equisolid);
     bool player_lens_enabled_=false;
+    std::array<double,3> dial_turn_{};   // the part of a stop the wheel has turned the lens, focus and iris dials
     std::size_t lamps_{};
     bool buffered_{}, guidance_ = true, occlusion_ = true, sampled_on_{}, walk_seated_ = true, clear_override_{};
     std::int64_t detail_ = 1;

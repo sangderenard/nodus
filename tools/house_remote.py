@@ -137,7 +137,7 @@ BROWSER_RENDER_MODULES = (
     "marble_materials.js", "marble_light_strengths.js", "marble_field_categories.js",
     "marble_response_lineage.js", "marble_glass_preview.js", "marble_studio_table.js",
     "marble_relief.js", "marble_material_labels.js", "studio_phong_lights.js", "marble_studio_shadow.js",
-    "studio_live_shaders.js",
+    "studio_live_shaders.js", "marble_studio_dof.js",
 )
 PAGE_PHONG = "shaders/base_material.webgl.shadow.frag.glsl"
 
@@ -1396,7 +1396,7 @@ def handler_for(transport, recordings, public_game=False, inspector=None, map_pa
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 return self.wfile.write(body)
-            if match := re.fullmatch(r"/api/render/assets/(geometry\.f32|material-assignments\.bin|pbr\.f32|phong\.f32|enamel\.f32|texstack\.f32|render-scene\.sdl\.txt)",self.path):
+            if match := re.fullmatch(r"/api/render/assets/(geometry\.f32|material-assignments\.bin|pbr\.f32|phong\.f32|enamel\.f32|texstack\.f32|render-scene\.sdl\.txt|camera-optics\.txt)",self.path):
                 directory = getattr(transport, "render_assets", None)
                 if directory is None:
                     return self.json(404, {"error": "Render asset unavailable"})

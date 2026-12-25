@@ -104,7 +104,7 @@ enum : int {
     sampled,         // steps (0 toggles)
     group,           // index: toggle that geometry group
     head,            // index: select that head (the selected one again turns the finder off)
-    detent,          // control, steps
+    detent,          // control, steps (0: one press on the faceplate, which goes round)
     invalidate,      // a discontinuous placement: never reuse the old room's mask
     translate,       // pose, x, y, z
     seat,            // link, seated

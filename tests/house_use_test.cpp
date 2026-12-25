@@ -86,6 +86,48 @@ void signs_toggle() {
     p.run(*controller);
     assert(p.take<std::uint8_t>(4)==0);
 }
+// The camera's keys and the pad's right stick reach the Player Camera as one packet, a press counted once.
+void finder_input() {
+    auto controller=std::unique_ptr<ITool>(make_game_controller());
+    auto joystick=std::unique_ptr<ITool>(make_joystick_reader());
+    Ports p;
+    p.available[3]=p.available[6]=true;
+    const auto hold=[](std::initializer_list<int> codes) {
+        signals::KeySet keys{};
+        for(int code:codes)keys[std::size_t(code>>6)]|=std::uint64_t(1)<<(code&63);
+        return keys;
+    };
+    p.run(*controller);
+    p.take<signals::LensAdjustment>(6);          // the lens the player walks with, at the start
+    p.send(0,hold({signals::key_v,signals::key_rightbracket,signals::key_comma}));
+    p.send(0,hold({signals::key_v,signals::key_rightbracket,signals::key_comma}));
+    p.send(5,2.);
+    p.run(*controller);
+    auto lens=p.take<signals::LensAdjustment>(6);
+    assert(lens.finder_presses==1. && lens.focus_steps==1. && lens.iris_steps==-1. && lens.focal_steps==2. && lens.projection_steps==0.);
+    p.run(*controller);
+    assert(p.outputs[6].empty());
+    p.outputs[3].clear();
+    // A right-stick click on the pad, held: one press, and the walk never sees its flag.
+    Ports pad;
+    pad.available[2]=true;
+    std::int64_t selection=1;
+    ToolTableObject object{&selection,[](void*)->const char* { return "Joystick Reader"; },
+        [](void* host,const char*,std::uint64_t* count,const char** storage)->void* {
+            *count=1; *storage="int64"; return host;
+        }};
+    signals::PadState click{};
+    click[0]=1.;click[7]=double(std::uint64_t(1)<<signals::pad_button_right_stick);
+    for(int turn=0;turn<2;++turn) {
+        pad.send(0,click);
+        pad.run(*joystick,&object);
+        p.send(2,pad.take<signals::PlayerControl>(2));
+    }
+    p.send(1,signals::MouseHand{0.,0.,1.});
+    p.run(*controller);
+    assert(p.take<signals::LensAdjustment>(6).finder_presses==1.);
+    assert(!(int(p.take<signals::PlayerControl>(3)[6])&signals::player_finder));
+}
 void fire_input() {
     auto receiver=std::unique_ptr<ITool>(make_sdl_input());
     auto controller=std::unique_ptr<ITool>(make_game_controller());
@@ -819,6 +861,7 @@ int main(int argc,char** argv) {
     input_press();
     signs_toggle();
     fire_input();
+    finder_input();
     climb();
     weather_ladder();
     lift_contacts();
