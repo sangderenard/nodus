@@ -162,8 +162,8 @@ struct Card {
         }
         return true;
     }
-    // Where a walker stands to look at a face: out along it, nearest first, on a floor below it, the body clear and
-    // the face in view. `hidden` says whether something stands between: from, unit ray, reach, the face's own pose.
+    // Where a walker stands to look at a face: out along it, nearest first, straight before it or a little to one side
+    // where something is in the way (a chair), on a floor below it, the body clear and the face in view. `hidden` says whether something stands between: from, unit ray, reach, the face's own pose.
     using Hidden=std::function<bool(const Vec&,const Vec&,double,int)>;
     std::vector<Vec> standing_places(int room,const ObjectFace& face,double eye_height,const Hidden& hidden,
                                      std::span<const Collider> dynamic={},const std::set<int>& replaced={}) const {
@@ -171,9 +171,14 @@ struct Card {
         Vec horizontal{face.normal[0],0.,face.normal[2]};
         const double normal_length=std::hypot(horizontal[0],horizontal[2]);
         if(normal_length<.2)return targets;
+        std::size_t before=0;
         horizontal=horizontal*(1./normal_length);
-        for(double distance:{.65,.8,1.,1.25,1.5}) {
-            auto candidate=face.center+horizontal*distance;
+        const Vec along{-horizontal[2],0.,horizontal[0]};
+        for(double distance:{.65,.8,1.,1.25,1.5}) for(double aside:{0.,.3,-.3,.6,-.6}) {
+            if(aside!=0. && std::abs(aside)>distance*.8)continue;
+            if(aside==0.)before=targets.size();
+            else if(targets.size()>before)break;     // the straight place, or the one nearer to it, is free
+            auto candidate=face.center+horizontal*distance+along*aside;
             for(const auto& floor:rooms[room].floor) {
                 if(floor.origin[1]>face.center[1]+.05 || face.center[1]-floor.origin[1]>2.5 ||
                    !floor.contains(candidate[0],candidate[2]) || on_stair(room,candidate[0],candidate[2],WalkState::radius*.5))
@@ -455,10 +460,10 @@ public:
     }
     int source() const { return source_; }
     double metres(int i) const { return ends_[i]<0 ? inf : cost_[ends_[i]]+offsets_[i]; }
-    int closest_destination() const {
-        int best=1;
-        for(int i=2;i<int(ends_.size());++i)if(metres(i)<metres(best))best=i;
-        return best;
+    // The first of them that can be walked to: they are given in the order they are wanted.
+    int first_destination() const {
+        for(int i=1;i<int(ends_.size());++i)if(std::isfinite(metres(i)))return i;
+        return 1;
     }
     std::span<const Collider> dynamic_obstacles() const {return dynamic_;}
     const std::set<int>& replaced_poses() const {return replaced_poses_;}
@@ -901,7 +906,7 @@ public:
     }
     std::vector<Vec> complete_actor_journey(const JourneyHeader& plan,const RoomSearch& search,int room) const {
         if (plan.action==JourneyAction::blocked || room!=plan.room) return {};
-        auto points=search.path(plan.action==JourneyAction::approach_object?search.closest_destination():1);
+        auto points=search.path(plan.action==JourneyAction::approach_object?search.first_destination():1);
         if (points.empty() || plan.action==JourneyAction::approach_button || plan.action==JourneyAction::approach_object) return points;
         const auto& portal=card.doors[plan.portal];
         const auto exit=portal.at(plan.destination_room);

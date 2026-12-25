@@ -417,6 +417,19 @@ int main(int argc,char** argv) {
         const auto poses=[](int pose)->std::optional<Mat>{return pose==3?studio::machines::pose_hidden():identity;};
         RoomSearch search;
         {
+            // A chair straight before a face: beside the chair and near, not behind it and out of reach.
+            auto seated=object_card;
+            const auto open=[](const Vec&,const Vec&,double,int){return false;};
+            const ObjectFace desk{"lab/desk.front","",0,0,{3,.8,3.5},{0,0,1},0.};
+            const auto free_places=seated.standing_places(0,desk,WalkActor::eye_height,open);
+            CHECK(!free_places.empty());
+            const auto& first=free_places.front();
+            Collider chair{};
+            chair.minimum={first[0]-.1,first[1],first[2]-.1};chair.maximum={first[0]+.1,first[1]+1.,first[2]+.1};
+            const auto beside=seated.standing_places(0,desk,WalkActor::eye_height,open,std::span<const Collider>(&chair,1));
+            CHECK(!beside.empty() && std::abs(beside.front()[0]-3.)>.1 && std::hypot(beside.front()[0]-3.,beside.front()[2]-3.5)<1.2);
+        }
+        {
             // By its number in the house's list instead of by a click: from behind the rack, to its front.
             auto listed=object_card;listed.live_pose_backup=true;listed.object_archive="archive";
             listed.named_objects={{"lab/rack.nowhere","",-1,0,{3,1.,3.5},{0,0,1},0.},{"lab/rack.front","",0,0,{3,1.,3.5},{0,0,1},0.}};

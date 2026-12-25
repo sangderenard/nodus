@@ -1,3 +1,4 @@
+#include <array>
 #include "python_row_tool.h"
 #include "tool_api.h"
 
@@ -64,7 +65,10 @@ void write_python_source(const fs::path& path) {
         "    return 'not-a-number', int(left + right)\n\n"
         "def on_board(left, right):\n"
         "    combined, = native_row(left, right)\n"
-        "    return combined, int(combined)\n";
+        "    return combined, int(combined)\n\n"
+        "def halve(numbers):\n"
+        "    import struct\n"
+        "    return struct.pack('<3d', *(n / 2 for n in struct.unpack('<3d', numbers)))\n";
     assert(stream.good());
 }
 
@@ -106,6 +110,25 @@ void test_synchronous_table_call(const fs::path& source) {
     fields.left = 7.5;
     assert(interpreter.execute_table(object, &error) == Interpreter::TableResult::Executed);
     assert(fields.difference == 10.5 && fields.sum == 10);
+}
+
+// A bytes port carries a field's memory, whatever numbers another row reads there.
+void test_bytes_of_a_number_field(const fs::path& source) {
+    std::array<double, 3> numbers{2., 4., 9.};
+    ToolTableObject object{};
+    object.host = &numbers;
+    object.field = [](void* host, const char*, uint64_t* count, const char** storage) -> void* {
+        *count = 3;
+        *storage = "float64";
+        return host;
+    };
+    auto descriptor = descriptor_for(source, "halve");
+    descriptor.inputs = {Port{"numbers", PrimitiveType::Bytes}};
+    descriptor.outputs = {Port{"numbers", PrimitiveType::Bytes}};
+    Interpreter interpreter(descriptor);
+    std::string error;
+    assert(interpreter.execute_table(object, &error) == Interpreter::TableResult::Executed);
+    assert((numbers == std::array<double, 3>{1., 2., 4.5}));
 }
 
 void release_stack(RawStackFrame& stack) {
@@ -229,6 +252,7 @@ int main() {
     test_descriptor_and_generation(source);
     test_order_and_multiple_returns(source);
     test_synchronous_table_call(source);
+    test_bytes_of_a_number_field(source);
     test_stack_type_refusal_is_non_mutating(source);
     test_python_failure_restores_inputs(source, "raises", "deliberate python row failure");
     test_python_failure_restores_inputs(source, "wrong_arity", "tuple arity");

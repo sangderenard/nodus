@@ -1959,7 +1959,7 @@ void main() {
         const std::size_t fixed=std::min(lights.size(),std::size_t(wall_?2:1));
         std::vector<StudioLight> fixed_lights(lights.begin(),lights.begin()+std::ptrdiff_t(fixed));
         if (lamp_room) for (auto& light : fixed_lights) light.intensity=0.;
-        std::vector<StudioLight> points;
+        std::vector<std::pair<double,StudioLight>> burning;
         for (std::size_t i=fixed;i<lights.size();++i) {
             const auto& light=lights[i];
             const auto mix=in_.lighting ? in_.lighting->value(light.profile,light.group) : LightReading::Value{};
@@ -1970,10 +1970,19 @@ void main() {
             if (lamp_room && !std::ranges::all_of(std::array{0,1,2},[&](int k) {
                     return light.position[k]>=(*lamp_room)[0][k] && light.position[k]<=(*lamp_room)[1][k];
                 })) continue;
+            burning.emplace_back(light.intensity*light.intensity_gain*mix.intensity*
+                                 (light.color[0]+light.color[1]+light.color[2])*(level!=in_.light_levels.end() ? level->second : 1.),light);
+        }
+        // The lamps that light the scene come first and share the memory for sharp shadows: few of them can each have a
+        // sharper one. An indicator lamp's own light is too weak for its shadow's edge to be seen.
+        std::ranges::stable_sort(burning,std::greater{},[](const auto& lamp){return lamp.first;});
+        std::vector<StudioLight> points;
+        std::size_t strong=0;
+        for (const auto& [power,light] : burning) {
+            strong+=power>=burning.front().first*.001;
             points.push_back(light);
         }
-        // Few lamps can each have a sharper shadow in the memory many of them take.
-        const int point_shadow_size=points.size()<=16 ? 1024 : points.size()<=48 ? 512 : mesh_shadow_size;
+        const int strong_shadow_size=strong<=24 ? 1024 : strong<=48 ? 512 : mesh_shadow_size;
         const auto point_lights=std::span(points);
         const bool projector=wall_ && screens_[std::size_t(Screen::projector)].uploaded;
         struct Atlases {
@@ -2012,7 +2021,6 @@ void main() {
         gl_.UniformMatrix4fv(loc(phong_,"uCaptureShadowMatrices[0]"),1,GL_FALSE,sun_.data());
         if (wall_) gl_.UniformMatrix4fv(loc(phong_,"uCaptureShadowMatrices[1]"),1,GL_FALSE,wall_->data());
         gl_.Uniform2f(loc(phong_,"uCaptureShadowPlanes"),float(point_near),float(capture_far));
-        gl_.Uniform2f(loc(phong_,"uCaptureShadowTexel"),1.f/fixed_shadow_size,1.f/point_shadow_size);
         gl_.ActiveTexture(GL_TEXTURE0+23);
         gl_.BindTexture(GL_TEXTURE_2D_ARRAY,atlas.fixed);
 
@@ -2063,9 +2071,15 @@ void main() {
         expose({},-1,0);
         const std::size_t capacity=studio_light_slots-fixed;
         std::size_t kept=0;
-        for (std::size_t begin=0;begin<point_lights.size() || begin==0;begin+=capacity) {
-            const auto batch=point_lights.subspan(begin,std::min(capacity,point_lights.size()-begin));
-            const auto point=batch.empty() ? atlas.fixed : capture_shadows(begin/capacity,batch,point_shadow_size,kept);
+        std::size_t group=0;
+        for (std::size_t begin=0,end=0;begin<point_lights.size() || begin==0;begin=end) {
+            const std::size_t last=begin<strong ? strong : point_lights.size();
+            end=std::max(begin+std::min(capacity,last-begin),begin+1);
+            const auto batch=point_lights.subspan(begin,std::min(end,point_lights.size())-begin);
+            const int size=begin<strong ? strong_shadow_size : mesh_shadow_size;
+            const auto point=batch.empty() ? atlas.fixed : capture_shadows(group++,batch,size,kept);
+            gl_.UseProgram(phong_);
+            gl_.Uniform2f(loc(phong_,"uCaptureShadowTexel"),1.f/fixed_shadow_size,1.f/size);
             gl_.ActiveTexture(GL_TEXTURE0+24);
             gl_.BindTexture(GL_TEXTURE_2D_ARRAY,point);
             expose(batch,begin ? int(fixed)+1 : 1,int(batch.size()+(begin?0:fixed)));
