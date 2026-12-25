@@ -33,12 +33,20 @@
   button:disabled { opacity: .4; cursor: default }
   button:focus-visible { outline: 2px solid #e6ba73; outline-offset: 2px }
   input { font: inherit; padding: 8px; width: min(280px,60vw); background: #131e23; color: inherit; border: 1px solid #405154 }
+  #work-view { position:fixed; inset:0; z-index:40; overflow-y:auto; background:#0b1013f2; padding:0 8px 60vh }
+  #work-view header { position:sticky; top:0; z-index:2; background:#0b1013; padding:8px 4px; align-items:center }
+  #work-view figure { position:relative; margin:0 auto 4px; max-width:1100px }
+  #work-view img { display:block; width:100% }
+  #work-view figure button { position:absolute; transform:translate(-50%,-50%); min-width:18px; min-height:18px; padding:0; background:transparent; border:1px solid transparent; border-radius:3px }
+  #work-view figure button:hover, #work-view figure button:focus-visible { background:#e6ba7333; border-color:#e6ba73 }
+  #work-view figure button:hover::after, #work-view figure button:focus-visible::after { content:attr(aria-label); position:absolute; left:50%; bottom:calc(100% + 4px); transform:translateX(-50%); white-space:nowrap; background:#10161b; padding:2px 8px; border-radius:3px; font-size:14px }
+  #work-view figcaption { max-width:1100px; margin:auto; padding:4px 0; color:#92b9b4 }
   [hidden] { display:none!important }
 </style>
 </head>
 <body data-public-game="false">
 <header><h1>Marble Studio</h1><span id="room">Connecting</span></header>
-<div id="browser-live-controls" hidden><button id="browser-live-toggle">Play live (browser shader)</button><label>Shader <select id="browser-live-shader"><option value="">The house’s</option><option value="studio">Studio Phong</option><option value="base">Base (fast)</option><option value="cartoon">Cartoon</option></select></label><button id="browser-live-return" hidden>Return to recorded</button><span id="browser-live-status" role="status"></span><p id="browser-live-hint" hidden>WASD to move, click the live image to look, E to interact.</p></div>
+<div id="browser-live-controls" hidden><button id="browser-live-toggle">Play live (browser shader)</button><label>Shader <select id="browser-live-shader"><option value="">The house’s</option><option value="studio">Studio Phong</option><option value="base">Base (fast)</option><option value="cartoon">Cartoon</option></select></label><button id="browser-live-return" hidden>Return to recorded</button><button id="browser-live-work" hidden>Work view (V)</button><span id="browser-live-status" role="status"></span><p id="browser-live-hint" hidden>WASD to move, click the live image to look, E to interact.</p></div>
 <canvas width="1280" height="720" id="view" aria-label="Recorded game transition"></canvas>
 <video id="transition" playsinline muted hidden aria-label="Recorded game transition"></video>
 <div id="panorama-stage"><canvas id="panorama-view" hidden aria-label="Look around the recorded location"></canvas><div id="portal-actions" aria-label="Travel portals" hidden></div></div>
@@ -52,6 +60,7 @@
   <button data-live-key="w">Forward</button><button data-live-key="s">Back</button><button data-live-key="a">Left</button><button data-live-key="d">Right</button>
   <button data-live-key=" ">Jump</button><button data-live-key="c">Crouch</button><button data-live-action="16">Use</button><button data-live-action="32">Fire</button>
 </div>
+<div id="work-view" role="dialog" aria-label="Work view" hidden><header><strong id="work-title"></strong><span id="work-status" role="status"></span><button id="work-close">Close (V)</button></header><div id="work-photos"></div></div>
 <div id="house-down" role="alert" hidden style="position:fixed;top:10px;left:50%;transform:translateX(-50%);z-index:50;padding:8px 18px;border-radius:6px;background:#a3182a;color:#fff;font-weight:600;box-shadow:0 2px 12px #000a"></div>
 <div id="status" role="status">Waiting for the house</div>
 <div id="exits" aria-label="Available destinations"></div>
@@ -203,6 +212,69 @@
   document.addEventListener("keydown",event=>{if(!liveSession||!liveMode)return;const key=event.key.toLowerCase();if(["w","a","s","d","arrowup","arrowdown","arrowleft","arrowright","shift"," ","c","e"].includes(key)){event.preventDefault();liveKeys.add(key);if(key==="e"&&!event.repeat)liveActions|=16;if(!event.repeat)sendLiveSoon();}});
   document.addEventListener("keyup",event=>{if(liveKeys.delete(event.key.toLowerCase()))sendLiveSoon();});
   window.addEventListener("blur",clearLiveInput);
+  // The work view: the photographs of the machines in front of the player, one above the other as they stand, to scroll
+  // through. A control in a picture is pressed by the player's own hand: look at its place in the house and use it, in
+  // one input, so the house decides about reach and what is in the way exactly as it does for a walk-up press.
+  const work={view:document.querySelector("#work-view"),photos:document.querySelector("#work-photos"),title:document.querySelector("#work-title"),status:document.querySelector("#work-status"),open:document.querySelector("#browser-live-work")};
+  const workReach=2.5;
+  function pressAt(center) {
+    if(!liveSession||!livePose)return false;
+    const to=center.map((x,i)=>x-livePose.eye[i]),length=Math.hypot(...to),d=livePose.direction;
+    if(!(length>1e-6))return false;
+    const bearing=v=>Math.atan2(v[0],-v[2]),turn=bearing(to)-bearing(d);
+    const aim=[Math.atan2(Math.sin(turn),Math.cos(turn)),Math.asin(Math.max(-1,Math.min(1,d[1])))-Math.asin(to[1]/length)];
+    const control=[0,0,0,0,...aim,16,1];
+    if(liveSocket&&livePlayer) {
+      if(liveSocket.readyState!==WebSocket.OPEN)return false;
+      liveSocket.send(new Float64Array(control));return true;
+    }
+    void request("/api/live/control",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({identity:avatarIdentity,credential:avatarCredential,session:liveSession,control}),background:true}).catch(error=>{work.status.textContent=error.message;});
+    return true;
+  }
+  function workPhotos(photos) {
+    const eye=livePose.eye,facing=[];
+    for(const photo of photos) {
+      const yaw=photo.yaw*Math.PI/180,out=[Math.sin(yaw),0,Math.cos(yaw)],right=[Math.cos(yaw),0,-Math.sin(yaw)];
+      const away=eye.map((x,i)=>x-photo.middle[i]),front=away[0]*out[0]+away[2]*out[2],aside=Math.abs(away[0]*right[0]+away[2]*right[2]);
+      if(front>0&&front<workReach&&aside<photo.width*photo.scale/2+.4)facing.push({photo,front});
+    }
+    if(!facing.length)return [];
+    // The side the player looks at most squarely; a rack's one elevation only when none of its machines has its own picture.
+    const d=livePose.direction,square=p=>-(d[0]*Math.sin(p.yaw*Math.PI/180)+d[2]*Math.cos(p.yaw*Math.PI/180));
+    const yaw=facing.reduce((best,p)=>square(p.photo)>square(best.photo)?p:best).photo.yaw;
+    const chosen=facing.map(p=>p.photo).filter(p=>p.yaw===yaw);
+    const single=chosen.filter(p=>!chosen.some(q=>q.name.startsWith(p.name+"/")));
+    return single.sort((a,b)=>b.middle[1]-a.middle[1]);
+  }
+  function closeWork() { work.view.hidden=true;work.photos.replaceChildren(); }
+  async function openWork() {
+    if(!liveSession||!livePose)return;
+    clearLiveInput();document.exitPointerLock?.();
+    work.view.hidden=false;work.title.textContent="Work view";work.status.textContent="Looking for pictures of what is in front of you…";
+    let photos;
+    try{photos=workPhotos((await request("/api/photos",{background:true}).then(r=>r.json())).photos);}
+    catch(error){work.status.textContent=error.message;return;}
+    if(!photos.length){work.status.textContent="Nothing in front of you has been photographed. Stand before a rack, closer than 2.5 m.";return;}
+    work.status.textContent="Scroll through the rack; click a control to use it.";
+    work.photos.replaceChildren(...photos.map(photo=>{
+      const block=document.createElement("div"),caption=document.createElement("figcaption"),figure=document.createElement("figure"),image=new Image();
+      caption.textContent=photo.title;image.src=`api/photos/${photo.file}?${photo.version}`;image.width=photo.width;image.height=photo.height;image.style.height="auto";image.alt=`${photo.title}, ${photo.side}`;image.loading="lazy";
+      figure.append(image,...photo.controls.map(control=>{
+        const button=document.createElement("button"),[x,y,w,h]=control.at;
+        button.style.cssText=`left:${x*100}%;top:${y*100}%;width:${w*200}%;height:${h*200}%`;button.setAttribute("aria-label",control.label||control.id);
+        button.addEventListener("click",()=>{work.status.textContent=pressAt(control.center)?`Pressed ${control.label||control.id}`:"The live connection is not open";});
+        return button;
+      }));
+      block.append(caption,figure);return block;
+    }));
+  }
+  work.open.addEventListener("click",()=>void openWork());
+  document.querySelector("#work-close").addEventListener("click",closeWork);
+  document.addEventListener("keydown",event=>{
+    if(!liveSession||!liveMode||event.repeat||event.ctrlKey||event.altKey||event.metaKey)return;
+    if(event.key.toLowerCase()==="v"){event.preventDefault();if(work.view.hidden)void openWork();else closeWork();}
+    else if(event.key==="Escape"&&!work.view.hidden)closeWork();
+  });
   for(const button of liveTouch.querySelectorAll("button")) {
     const release=event=>{
       const key=touchPointers.get(event.pointerId);touchPointers.delete(event.pointerId);
@@ -288,9 +360,9 @@
       if(livePanel)liveRenderer.setPanel(livePanel);
       const admission=await request("/api/live/join",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(join)}).then(r=>r.json());
       liveSession=admission.session;
-      liveStop=()=>{clearInterval(liveTimer);clearTimeout(liveStateTimer);closeLiveSocket();liveRenderer?.close();liveRenderer=null;livePose=null;liveSession=null;clearLiveInput();liveReturn.hidden=liveTouch.hidden=liveHint.hidden=true;liveMode=false;liveButton.disabled=false;};
+      liveStop=()=>{clearInterval(liveTimer);clearTimeout(liveStateTimer);closeLiveSocket();liveRenderer?.close();liveRenderer=null;livePose=null;liveSession=null;clearLiveInput();liveReturn.hidden=liveTouch.hidden=liveHint.hidden=work.open.hidden=true;closeWork();liveMode=false;liveButton.disabled=false;};
       sessionStorage.setItem("marbleLiveActive","1");closePanorama();canvas.hidden=video.hidden=true;liveView.hidden=false;liveReturn.hidden=false;liveTouch.hidden=false;exits.hidden=respawnButton.hidden=interactionControls.hidden=true;
-      liveHint.hidden=false;liveTimer=setInterval(liveControl,1000/60);
+      liveHint.hidden=work.open.hidden=false;liveTimer=setInterval(liveControl,1000/60);
       if(liveSocket){livePlayer={identity:avatarIdentity,credential:avatarCredential,session:liveSession};liveSocket.send(JSON.stringify(livePlayer));}
       else void pollLiveState(liveSession);
     }catch(error){closeLiveSocket();liveRenderer?.close();liveRenderer=null;liveMode=false;liveButton.disabled=false;liveStatus.textContent=error.message;}
