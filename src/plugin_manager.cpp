@@ -15,6 +15,8 @@
 #include <chrono>
 #include <ctime>
 #include <cstdlib>
+#include <cctype>
+#include <thread>
 #include <atomic>
 #include <set>
 #include <unordered_map>
@@ -222,6 +224,330 @@ int gp_plugin_build_and_load_with_host(const char* build_dir,
     }
 }
 
+// The objects of a static library, by name: what a row that took one of them in was made from. A member's hash leaves out the
+// time it was compiled at, so an object made again from the same text is the same object.
+static std::string member_hash(const std::string& archive_path, const std::string& member) {
+    struct Archive { std::int64_t stamp = 0; std::unordered_map<std::string, std::string> members; };
+    static std::mutex lock;
+    static std::unordered_map<std::string, Archive> known;
+    std::lock_guard<std::mutex> held(lock);
+    std::error_code e;
+    const auto t = std::filesystem::last_write_time(archive_path, e);
+    if (e) return "-";
+    auto& a = known[archive_path];
+    if (const auto stamp = static_cast<std::int64_t>(t.time_since_epoch().count()); a.stamp != stamp || a.members.empty()) {
+        a = {stamp, {}};
+        std::ifstream in(archive_path, std::ios::binary);
+        const std::string all{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+        std::string longer;                                                  // the member that holds the long names
+        for (std::size_t at = 8; at + 60 <= all.size();) {
+            const std::size_t size = std::strtoull(all.substr(at + 48, 10).c_str(), nullptr, 10), from = at + 60;
+            std::string name = all.substr(at, 16);
+            if (from + size > all.size()) break;
+            if (name.rfind("//", 0) == 0) longer = all.substr(from, size);
+            else {
+                if (name[0] == '/' && std::isdigit(static_cast<unsigned char>(name[1]))) {
+                    const std::size_t where = std::strtoull(name.c_str() + 1, nullptr, 10);
+                    name = where < longer.size() ? longer.substr(where, longer.find_first_of(std::string("\0\n", 2), where) - where) : std::string();
+                } else name = name.substr(0, name.find('/'));
+                if (const auto slash = name.find_last_of("/\\"); slash != std::string::npos) name = name.substr(slash + 1);
+                // COFF: the time stands at 4, and at 8 in the form with many sections.
+                const bool big = size > 12 && all.compare(from, 4, std::string("\0\0\xff\xff", 4)) == 0;
+                std::uint64_t h = 1469598103934665603ull;
+                for (std::size_t k = 0; k < size; ++k) {
+                    if (const std::size_t time = big ? 8 : 4; k >= time && k < time + 4) continue;
+                    h ^= static_cast<unsigned char>(all[from + k]); h *= 1099511628211ull;
+                }
+                if (!name.empty()) a.members[name] += std::to_string(h) + ' ';
+            }
+            at = from + size + (size & 1);
+        }
+    }
+    const auto found = a.members.find(member);
+    return found == a.members.end() ? "-" : found->second;
+}
+
+// A row before it is built: what it is made of, and the file its build is kept under.
+struct RowPlan {
+    std::string name, target;                        // its target's text in a CMakeLists
+    std::vector<std::string> libs;
+    std::filesystem::path source, repo, cached, uses;
+    std::vector<std::filesystem::path> sources;
+    bool built() const { std::error_code e; return !cached.empty() && std::filesystem::is_regular_file(cached, e); }
+    std::filesystem::path keyed(const std::filesystem::path& folder) const { return folder / cached.filename(); }
+    std::filesystem::path read_files() const { return std::filesystem::path(cached.string() + ".read.json"); }
+    // Its key with what it took from the static library, once that is known (`uses`, written by its build).
+    void settle();
+    std::string base;
+};
+static std::string row_key(const std::string& all) {
+    std::uint64_t key = 1469598103934665603ull;
+    for (const char c : all) { key ^= static_cast<unsigned char>(c); key *= 1099511628211ull; }
+    char hex[32];
+    std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(key));
+    return hex;
+}
+void RowPlan::settle() {
+    std::string all = base;
+#if defined(_WIN32)
+    std::ifstream in(uses);
+    if (!in) return;
+    for (std::string archive, member; std::getline(in, archive, '|') && std::getline(in, member);) {
+        for (const auto& l : libs)
+            if (std::filesystem::path(l).stem().string() == archive) all += member + ' ' + member_hash(l, member) + '\n';
+    }
+#endif
+    cached = uses.parent_path() / (name + "-" + row_key(all) + plugin_mgr_platform::shared_library_extension());
+}
+
+static RowPlan plan_row(const std::filesystem::path& src, const char* repo_root) {
+    namespace fs = std::filesystem;
+    // By its one real name, as every folder below: a checkout reached through a link as well would give a compiler each
+    // header twice, once by either name.
+    const auto real = [](const fs::path& p) { std::error_code none; auto r = fs::canonical(p, none); return none ? fs::absolute(p) : r; };
+    RowPlan row;
+    row.source = real(src);
+    row.name = src.stem().string();
+    row.repo = fs::current_path();
+    // Prefer an explicit repo_root when it contains include/tool_api.h; otherwise walk up from the source.
+    if (repo_root && repo_root[0] != '\0' && fs::exists(fs::absolute(repo_root) / "include" / "tool_api.h")) row.repo = fs::absolute(repo_root);
+    else for (fs::path cur = row.source.parent_path(); !cur.empty(); cur = cur.parent_path()) {
+        if (fs::exists(cur / "include" / "tool_api.h")) { row.repo = cur; break; }
+        if (cur.parent_path() == cur) break;
+    }
+    const fs::path& abs_src = row.source;
+    const fs::path abs_rr = row.repo = real(row.repo);
+    // The row links the tensor core (and canvas tables) THIS process runs with: the directory of the loaded
+    // nodus_tensor_core module. A row linked against any other copy would hold tensor handles the host
+    // cannot resolve (cmake/auto_sources.cmake). <repo>/build/Release is the fallback when it is unknown.
+    std::filesystem::path release_dir = abs_rr / "build" / "Release";
+    plugin_mgr_platform::adopt_loaded_core_dir(release_dir);
+    // Generated row tools use the shared tensor transport directly.
+    // Linking only canvas_tables is insufficient on Windows because
+    // that DLL does not re-export nodus_tensor_core's C ABI.
+    const std::vector<std::string> tensor_core_libs = {
+        (release_dir / "nodus_tensor_core.lib").generic_string(),
+        (release_dir / "libnodus_tensor_core.a").generic_string(),
+        (release_dir / "libnodus_tensor_core.so").generic_string(),
+        (release_dir / "libnodus_tensor_core.dylib").generic_string()
+    };
+    for (const auto& lib_path : tensor_core_libs) {
+        if (std::filesystem::exists(lib_path)) {
+            row.libs.push_back(lib_path);
+            break;
+        }
+    }
+    const std::vector<std::string> candidate_libs = {
+        (release_dir / "canvas_tables.lib").generic_string(),
+        (release_dir / "libcanvas_tables.a").generic_string(),
+        (release_dir / "canvas_tables.so").generic_string(),
+        (release_dir / "libcanvas_tables.so").generic_string(),
+        (release_dir / "canvas_tables.dylib").generic_string(),
+        (release_dir / "libcanvas_tables.dylib").generic_string()
+    };
+    for (const auto& lib_path : candidate_libs) {
+        // A Windows import library names a DLL. A link of canvas_tables that failed leaves the .lib without
+        // it, and a row linked to that compiles and then cannot load: the static library below serves instead.
+        const std::filesystem::path lib(lib_path);
+        if (lib.extension() == ".lib" && !std::filesystem::exists(std::filesystem::path(lib).replace_extension(".dll")))
+            continue;
+        if (std::filesystem::exists(lib_path)) {
+            row.libs.push_back(lib_path);
+            break;
+        }
+    }
+    // canvas_tables exports only its C ABI, but a row uses Nodus's C++ classes (TensorStateLibraryTool's
+    // borrow_cpu, record_work_completion): the build-time row loop in CMakeLists.txt links canvas_tables_static
+    // for them, and so does this one. Only the members a row references are pulled from it.
+    const std::vector<std::string> static_canvas_libs = {
+        (release_dir / "canvas_tables_static.lib").generic_string(),
+        (release_dir / "libcanvas_tables_static.a").generic_string()
+    };
+    for (const auto& lib_path : static_canvas_libs) {
+        if (std::filesystem::exists(lib_path)) {
+            row.libs.push_back(lib_path);
+            break;
+        }
+    }
+    const std::vector<std::string> python_row_libs = {
+        (release_dir / "nodus_python_row.lib").generic_string(),
+        (release_dir / "libnodus_python_row.a").generic_string(),
+        (release_dir / "libnodus_python_row.so").generic_string(),
+        (release_dir / "libnodus_python_row.dylib").generic_string()
+    };
+    for (const auto& lib_path : python_row_libs) {
+        if (std::filesystem::exists(lib_path)) {
+            row.libs.push_back(lib_path);
+            break;
+        }
+    }
+    // Rows that call the headless ABI (a canvas row holds a nested graph; rows that publish onto declared
+    // ports) link the headless image this process runs, as the build-time row loop in CMakeLists.txt does.
+    // On Windows an unresolved import is a link error; on Linux it resolved at load only by accident.
+    const std::vector<std::string> headless_libs = {
+        (release_dir / "nodus_headless.lib").generic_string(),
+        (release_dir / "libnodus_headless.so").generic_string(),
+        (release_dir / "libnodus_headless.dylib").generic_string()
+    };
+    for (const auto& lib_path : headless_libs) {
+        if (std::filesystem::exists(lib_path)) {
+            row.libs.push_back(lib_path);
+            break;
+        }
+    }
+    std::ostringstream cm;
+    cm << "add_library(" << row.name << " SHARED \"" << abs_src.generic_string() << "\")\n";
+    // The source's own folder too: a header in a folder below it that names another by the path from here
+    // ("house/pose_change.h" inside house/data_dish.h) is found by MSVC through the including source's folder,
+    // and by no other compiler unless it is said.
+    // Several tables made one row (fuse_source.h) stand in a folder of their own, beside the rows' folder they are made from.
+    std::string made_from;
+    if (const auto rows = abs_src.parent_path().parent_path() / "tools"; abs_src.parent_path().filename() == "fused" && fs::is_directory(rows)) made_from = " \"" + rows.generic_string() + "\"";
+    cm << "target_include_directories(" << row.name << " PRIVATE \"" << abs_src.parent_path().generic_string() << "\"" << made_from << " \"" << abs_rr.generic_string() << "\" \"" << (abs_rr / "include").generic_string() << "\")\n";
+    for (const auto& l : row.libs) cm << "target_link_libraries(" << row.name << " PRIVATE \"" << l << "\")\n";
+    cm << "set_target_properties(" << row.name << " PROPERTIES CXX_STANDARD 20)\n";
+    row.target = cm.str();
+
+    // A row is made once: its build is cached under the key of everything it is made from: the content of its source
+    // and of every file it includes by quoted name (followed through), the build description and what it links.
+    // Each build is its own library file, <module>-<key>, so a library a loaded canvas holds is never written
+    // over: the same key is the same file, already loaded or loaded as is.
+    row.sources = nodus::plugin_versions::sources_of(row.source, row.repo);
+    static std::mutex memo_lock;
+    static std::unordered_map<std::string, std::pair<std::int64_t, std::string>> memo;   // path -> (mtime, text)
+    const auto text_of = [&](const fs::path& p) -> const std::string* {
+        std::error_code e;
+        const auto t = fs::last_write_time(p, e);
+        if (e) return nullptr;
+        const auto stamp = static_cast<std::int64_t>(t.time_since_epoch().count());
+        std::lock_guard<std::mutex> lock(memo_lock);
+        auto& entry = memo[p.lexically_normal().string()];
+        if (entry.second.empty() || entry.first != stamp) {
+            std::ifstream in(p, std::ios::binary);
+            entry = {stamp, std::string{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()}};
+        }
+        return &entry.second;
+    };
+    static const std::regex include_line("#\\s*include\\s*\"([^\"]+)\"");
+    const fs::path search[] = {row.repo / "include", row.repo, row.repo / "module_library" / "source" / "tools",
+                               row.repo / "module_library" / "source"};
+    std::string all = row.target + '\n';
+    std::set<std::string> seen;
+    std::vector<fs::path> pending{abs_src};
+    while (!pending.empty()) {
+        const fs::path p = pending.back();
+        pending.pop_back();
+        if (!seen.insert(p.lexically_normal().string()).second) continue;
+        const std::string* text = text_of(p);
+        if (!text) continue;
+        all += p.filename().string() + '\n' + *text + '\n';
+        for (std::sregex_iterator m(text->begin(), text->end(), include_line), end; m != end; ++m) {
+            const fs::path name = (*m)[1].str();
+            std::error_code e;
+            if (fs::is_regular_file(p.parent_path() / name, e)) { pending.push_back(p.parent_path() / name); continue; }
+            for (const auto& dir : search)
+                if (fs::is_regular_file(dir / name, e)) { pending.push_back(dir / name); break; }
+        }
+    }
+    // What it links. A library that only names another image's functions is no part of the row, so its name is enough. Of
+    // a static one the row holds the objects it uses: which those are, its own build tells (settle).
+    for (const auto& l : row.libs) {
+        std::error_code e;
+#if defined(_WIN32)
+        if (fs::path(l).extension() == ".lib") continue;
+#endif
+        const auto t = fs::last_write_time(fs::path(l), e);
+        if (!e) all += std::to_string(t.time_since_epoch().count()) + '\n';
+    }
+    row.base = std::move(all);
+    row.uses = fs::temp_directory_path() / "nodus_row_cache" / (row.name + "-" + row_key(row.base) + ".uses");
+#if !defined(_WIN32)
+    row.settle();
+#else
+    if (std::error_code e; fs::is_regular_file(row.uses, e)) row.settle();
+#endif
+    return row;
+}
+
+// Builds rows that are not kept yet, all in one project: configured once, compiled beside each other. Each one that builds
+// is kept under its key; one that does not is left out. How many are kept now.
+static int build_rows(std::vector<RowPlan*> rows) {
+    namespace fs = std::filesystem;
+    std::erase_if(rows, [](const RowPlan* r) { return r->built(); });
+    if (rows.empty()) return 0;
+    // A scratch folder of its own: two builds in one second (two processes, or two rows) never share one.
+    static std::atomic<unsigned> scratch_serial{0};
+    const std::string ts = timestamp_string() + "_" + std::to_string(plugin_mgr_platform::process_id()) + "_" + std::to_string(scratch_serial.fetch_add(1));
+    const fs::path scratch = fs::temp_directory_path() / ("nodus_mod_" + ts), builddir = scratch / "build", made = scratch / "made";
+    struct Gone { fs::path at; ~Gone() { std::error_code e; fs::remove_all(at, e); } } gone{scratch};   // only scratch
+    fs::create_directories(builddir);
+    std::ostringstream cm;
+    cm << "cmake_minimum_required(VERSION 3.15)\nproject(" << (rows.size() == 1 ? rows[0]->name : "rows") << " LANGUAGES CXX)\n";
+    for (const auto* r : rows) {
+        const std::string read = (scratch / (r->name + ".read.json")).generic_string(), map = (scratch / (r->name + ".map")).generic_string();
+        cm << r->target << "set_target_properties(" << r->name << " PROPERTIES PREFIX \"\"";
+        for (const char* kind : {"RUNTIME", "LIBRARY"}) for (const char* config : {"", "_RELEASE"}) cm << " " << kind << "_OUTPUT_DIRECTORY" << config << " \"" << made.generic_string() << "\"";
+        // The compiler reports every file it read, so the record lacks none, and the linker every object it took in.
+        cm << ")\nif(MSVC)\n  target_compile_options(" << r->name << " PRIVATE /bigobj \"SHELL:/sourceDependencies \\\"" << read << "\\\"\")\n"
+           << "  target_link_options(" << r->name << " PRIVATE \"/MAP:" << map << "\")\nendif()\n";
+    }
+    {
+        std::ofstream ofs(scratch / "CMakeLists.txt");
+        ofs << cm.str();
+        if (!ofs.good()) return 0;
+    }
+    // On a new link line cmd sees a quoted first word: both commands begin with a plain one.
+    if (std::system(("cmake -S \"" + scratch.string() + "\" -B \"" + builddir.string() + "\" -DCMAKE_BUILD_TYPE=Release").c_str()) != 0) return 0;
+    const unsigned beside = std::max(1u, std::thread::hardware_concurrency() / 2);
+    (void)std::system(("cmake --build \"" + builddir.string() + "\" --config Release --parallel " + std::to_string(beside)).c_str());   // each by its file
+
+    int kept = 0;
+    for (auto* r : rows) {
+        std::error_code ec;
+        const fs::path built = made / (r->name + plugin_mgr_platform::shared_library_extension());
+        if (!fs::is_regular_file(built, ec)) continue;
+        fs::create_directories(r->uses.parent_path(), ec);
+#if defined(_WIN32)
+        {
+            // "0001:00000000  symbol  0000000180001000 f  library:object.obj" for what came from a library
+            std::set<std::string> took;
+            std::ifstream map(scratch / (r->name + ".map"));
+            static const std::regex from("\\s([^\\s:]+):([^\\s:]+\\.obj)\\s*$");
+            for (std::string line; std::getline(map, line);) {
+                std::smatch m;
+                if (line.find(".obj") == std::string::npos || !std::regex_search(line, m, from)) continue;
+                for (const auto& l : r->libs) if (fs::path(l).stem().string() == m[1].str()) took.insert(m[1].str() + "|" + m[2].str());
+            }
+            std::ofstream uses(r->uses, std::ios::binary);
+            for (const auto& t : took) uses << t << "\n";
+        }
+#endif
+        r->settle();
+        const fs::path partial = r->cached.string() + "." + ts;
+        if (fs::copy_file(built, partial, fs::copy_options::overwrite_existing, ec)) fs::rename(partial, r->cached, ec);
+        if (ec) { fs::remove(partial, ec); continue; }
+        fs::copy_file(scratch / (r->name + ".read.json"), r->read_files(), fs::copy_options::overwrite_existing, ec);
+        ++kept;
+    }
+    return kept;
+}
+
+int gp_plugin_prepare_modules(const char* const* module_srcs, int count, const char* repo_root) {
+    if (!module_srcs || count <= 0) return 0;
+    try {
+        std::vector<RowPlan> rows;
+        std::set<std::string> names;
+        for (int i = 0; i < count; ++i)
+            if (std::error_code e; module_srcs[i] && std::filesystem::is_regular_file(module_srcs[i], e))
+                if (auto row = plan_row(module_srcs[i], repo_root); names.insert(row.name).second) rows.push_back(std::move(row));
+        std::vector<RowPlan*> all;
+        for (auto& r : rows) all.push_back(&r);
+        return build_rows(all);
+    } catch (...) {
+        return 0;
+    }
+}
+
 int gp_plugin_build_module_and_load(const char* module_src,
                                     const char* repo_root,
                                     const char* dest_dir,
@@ -230,297 +556,40 @@ int gp_plugin_build_module_and_load(const char* module_src,
                                     int out_id_capacity) {
     if (!module_src || !out_id || out_id_capacity <= 0) return 0;
     namespace fs = std::filesystem;
-    auto resolve_repo_root = [&](const fs::path& abs_src) -> fs::path {
-        // Prefer an explicit repo_root when it contains include/tool_api.h.
-        if (repo_root && repo_root[0] != '\0') {
-            fs::path rr(repo_root);
-            rr = fs::absolute(rr);
-            if (fs::exists(rr / "include" / "tool_api.h")) return rr;
-        }
-        // Otherwise, walk up from module source to find include/tool_api.h.
-        fs::path cur = abs_src.parent_path();
-        while (!cur.empty()) {
-            if (fs::exists(cur / "include" / "tool_api.h")) return cur;
-            fs::path parent = cur.parent_path();
-            if (parent == cur) break;
-            cur = parent;
-        }
-        // Fallback to current working directory.
-        return fs::current_path();
-    };
     try {
-        fs::path src = fs::path(module_src);
+        const fs::path src = module_src;
         if (!fs::exists(src)) return 0;
-
-        // A scratch folder of its own: two builds in one second (two processes, or two rows) never share one.
-        static std::atomic<unsigned> scratch_serial{0};
-        std::string ts = timestamp_string() + "_" + std::to_string(plugin_mgr_platform::process_id()) + "_" +
-                         std::to_string(scratch_serial.fetch_add(1));
-        fs::path scratch = fs::temp_directory_path() / (std::string("nodus_mod_") + ts);
-        fs::create_directories(scratch);
-        fs::path builddir = scratch / "build";
-        fs::create_directories(builddir);
-
-        // write simple CMakeLists.txt that builds the single source as a shared lib
-        std::string module_name = src.stem().string();
-        std::ostringstream cm; 
-        cm << "cmake_minimum_required(VERSION 3.15)\n";
-        cm << "project(" << module_name << " LANGUAGES CXX)\n";
-        // By its one real name, as every folder below: a checkout reached through a link as well would give a compiler each
-        // header twice, once by either name.
-        const auto real = [](const std::filesystem::path& p) { std::error_code none; auto r = std::filesystem::canonical(p, none); return none ? std::filesystem::absolute(p) : r; };
-        std::filesystem::path abs_src = real(src);
-        std::string abs_src_str = abs_src.generic_string();
-        cm << "add_library(" << module_name << " SHARED \"" << abs_src_str << "\")\n";
-        {
-            std::filesystem::path abs_rr = real(resolve_repo_root(abs_src));
-            std::filesystem::path abs_inc = abs_rr / "include";
-            // The source's own folder too: a header in a folder below it that names another by the path from here
-            // ("house/pose_change.h" inside house/data_dish.h) is found by MSVC through the including source's folder,
-            // and by no other compiler unless it is said.
-            // Several tables made one row (fuse_source.h) stand in a folder of their own, beside the rows' folder they are made from.
-            std::string made_from;
-            if (const auto rows = abs_src.parent_path().parent_path() / "tools"; abs_src.parent_path().filename() == "fused" && std::filesystem::is_directory(rows)) made_from = " \"" + rows.generic_string() + "\"";
-            cm << "target_include_directories(" << module_name << " PRIVATE \"" << abs_src.parent_path().generic_string() << "\"" << made_from << " \"" << abs_rr.generic_string() << "\" \"" << abs_inc.generic_string() << "\")\n";
-            // The row links the tensor core (and canvas tables) THIS process runs with: the directory of the loaded
-            // nodus_tensor_core module. A row linked against any other copy would hold tensor handles the host
-            // cannot resolve (cmake/auto_sources.cmake). <repo>/build/Release is the fallback when it is unknown.
-            std::filesystem::path release_dir = abs_rr / "build" / "Release";
-            plugin_mgr_platform::adopt_loaded_core_dir(release_dir);
-            // Generated row tools use the shared tensor transport directly.
-            // Linking only canvas_tables is insufficient on Windows because
-            // that DLL does not re-export nodus_tensor_core's C ABI.
-            const std::vector<std::string> tensor_core_libs = {
-                (release_dir / "nodus_tensor_core.lib").generic_string(),
-                (release_dir / "libnodus_tensor_core.a").generic_string(),
-                (release_dir / "libnodus_tensor_core.so").generic_string(),
-                (release_dir / "libnodus_tensor_core.dylib").generic_string()
-            };
-            for (const auto& lib_path : tensor_core_libs) {
-                if (std::filesystem::exists(lib_path)) {
-                    cm << "target_link_libraries(" << module_name << " PRIVATE \"" << lib_path << "\")\n";
-                    break;
-                }
-            }
-            const std::vector<std::string> candidate_libs = {
-                (release_dir / "canvas_tables.lib").generic_string(),
-                (release_dir / "libcanvas_tables.a").generic_string(),
-                (release_dir / "canvas_tables.so").generic_string(),
-                (release_dir / "libcanvas_tables.so").generic_string(),
-                (release_dir / "canvas_tables.dylib").generic_string(),
-                (release_dir / "libcanvas_tables.dylib").generic_string()
-            };
-            for (const auto& lib_path : candidate_libs) {
-                // A Windows import library names a DLL. A link of canvas_tables that failed leaves the .lib without
-                // it, and a row linked to that compiles and then cannot load: the static library below serves instead.
-                const std::filesystem::path lib(lib_path);
-                if (lib.extension() == ".lib" && !std::filesystem::exists(std::filesystem::path(lib).replace_extension(".dll")))
-                    continue;
-                if (std::filesystem::exists(lib_path)) {
-                    cm << "target_link_libraries(" << module_name << " PRIVATE \"" << lib_path << "\")\n";
-                    break;
-                }
-            }
-            // canvas_tables exports only its C ABI, but a row uses Nodus's C++ classes (TensorStateLibraryTool's
-            // borrow_cpu, record_work_completion): the build-time row loop in CMakeLists.txt links canvas_tables_static
-            // for them, and so does this one. Only the members a row references are pulled from it.
-            const std::vector<std::string> static_canvas_libs = {
-                (release_dir / "canvas_tables_static.lib").generic_string(),
-                (release_dir / "libcanvas_tables_static.a").generic_string()
-            };
-            for (const auto& lib_path : static_canvas_libs) {
-                if (std::filesystem::exists(lib_path)) {
-                    cm << "target_link_libraries(" << module_name << " PRIVATE \"" << lib_path << "\")\n";
-                    break;
-                }
-            }
-            const std::vector<std::string> python_row_libs = {
-                (release_dir / "nodus_python_row.lib").generic_string(),
-                (release_dir / "libnodus_python_row.a").generic_string(),
-                (release_dir / "libnodus_python_row.so").generic_string(),
-                (release_dir / "libnodus_python_row.dylib").generic_string()
-            };
-            for (const auto& lib_path : python_row_libs) {
-                if (std::filesystem::exists(lib_path)) {
-                    cm << "target_link_libraries(" << module_name << " PRIVATE \"" << lib_path << "\")\n";
-                    break;
-                }
-            }
-            // Rows that call the headless ABI (a canvas row holds a nested graph; rows that publish onto declared
-            // ports) link the headless image this process runs, as the build-time row loop in CMakeLists.txt does.
-            // On Windows an unresolved import is a link error; on Linux it resolved at load only by accident.
-            const std::vector<std::string> headless_libs = {
-                (release_dir / "nodus_headless.lib").generic_string(),
-                (release_dir / "libnodus_headless.so").generic_string(),
-                (release_dir / "libnodus_headless.dylib").generic_string()
-            };
-            for (const auto& lib_path : headless_libs) {
-                if (std::filesystem::exists(lib_path)) {
-                    cm << "target_link_libraries(" << module_name << " PRIVATE \"" << lib_path << "\")\n";
-                    break;
-                }
-            }
-        }
-        cm << "set_target_properties(" << module_name << " PROPERTIES CXX_STANDARD 20)\n";
-
-        // A row is made once: its build is cached under the key of everything it is made from: the content of its source
-        // and of every file it includes by quoted name (followed through), the build description and the libraries it
-        // names. Each build is its own library file, <module>-<key>, so a library a loaded canvas holds is never written
-        // over: the same key is the same file, already loaded or loaded as is.
-        const std::string description = cm.str();
-        const fs::path cache_dir = fs::temp_directory_path() / "nodus_row_cache";
-        const fs::path repo = real(resolve_repo_root(abs_src));
-        fs::path cached, keyed;
-        char hex[32] = {};
-        // Every version of a row is recorded with all of its source (plugin_versions.h). A row that cannot be recorded
-        // (no Git here) is still built, and says so.
-        std::vector<fs::path> sources = nodus::plugin_versions::sources_of(abs_src, repo);
-        const auto record = [&](const char* note) {
-            if (!nodus::plugin_versions::version_of(keyed).empty()) return;
-            std::string why;
-            const char* said = std::getenv("NODUS_ROW_NOTE");
-            if (nodus::plugin_versions::record_library(repo, sources, keyed, said && *said ? said : note, why).empty())
-                std::cerr << "row build: " << module_name << " has no version record: " << why << "\n";
-        };
-        {
-            static std::mutex memo_lock;
-            static std::unordered_map<std::string, std::pair<std::int64_t, std::string>> memo;   // path -> (mtime, text)
-            const auto text_of = [&](const fs::path& p) -> const std::string* {
-                std::error_code e;
-                const auto t = fs::last_write_time(p, e);
-                if (e) return nullptr;
-                const auto stamp = static_cast<std::int64_t>(t.time_since_epoch().count());
-                std::lock_guard<std::mutex> lock(memo_lock);
-                auto& entry = memo[p.lexically_normal().string()];
-                if (entry.second.empty() || entry.first != stamp) {
-                    std::ifstream in(p, std::ios::binary);
-                    entry = {stamp, std::string{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()}};
-                }
-                return &entry.second;
-            };
-            static const std::regex include_line("#\\s*include\\s*\"([^\"]+)\"");
-            const fs::path search[] = {repo / "include", repo, repo / "module_library" / "source" / "tools",
-                                       repo / "module_library" / "source"};
-            std::string all = description + '\n';
-            std::set<std::string> seen;
-            std::vector<fs::path> pending{abs_src};
-            while (!pending.empty()) {
-                const fs::path p = pending.back();
-                pending.pop_back();
-                if (!seen.insert(p.lexically_normal().string()).second) continue;
-                const std::string* text = text_of(p);
-                if (!text) continue;
-                all += p.filename().string() + '\n' + *text + '\n';
-                for (std::sregex_iterator m(text->begin(), text->end(), include_line), end; m != end; ++m) {
-                    const fs::path name = (*m)[1].str();
-                    std::error_code e;
-                    if (fs::is_regular_file(p.parent_path() / name, e)) { pending.push_back(p.parent_path() / name); continue; }
-                    for (const auto& dir : search)
-                        if (fs::is_regular_file(dir / name, e)) { pending.push_back(dir / name); break; }
-                }
-            }
-            static const std::regex quoted_lib("\"([^\"]+\\.(lib|a|so|dylib))\"");
-            for (std::sregex_iterator m(description.begin(), description.end(), quoted_lib), end; m != end; ++m) {
-                std::error_code e;
-                const auto t = fs::last_write_time(fs::path((*m)[1].str()), e);
-                if (!e) all += std::to_string(t.time_since_epoch().count()) + '\n';
-            }
-            std::uint64_t key = 1469598103934665603ull;
-            for (const char c : all) { key ^= static_cast<unsigned char>(c); key *= 1099511628211ull; }
-            std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(key));
-            const auto ext = plugin_mgr_platform::shared_library_extension();
-            cached = cache_dir / (module_name + "-" + hex + ext);
-            const fs::path dest = dest_dir ? fs::path(dest_dir) : fs::path(".");
-            keyed = dest / (module_name + "-" + hex + ext);
-            std::error_code ec;
-            // The build of this key is either in the cache or already in the destination library: the library's own
-            // keyed file outlasts the cache, which lives in the temporary folder (a host may give each run its own).
-            const bool in_library = fs::is_regular_file(keyed, ec);
-            if (in_library || fs::is_regular_file(cached, ec)) {
-                fs::remove_all(scratch, ec);
-                fs::create_directories(dest, ec);
-                std::string id = g_plugin_loader.loaded_id_for_path(keyed.string());
-                if (id.empty()) {
-                    if (!in_library) fs::copy_file(cached, keyed, fs::copy_options::overwrite_existing, ec);
-                    // The plain <module> file too, for whoever looks for the row by its module name; in use, it stays.
-                    fs::copy_file(keyed, dest / (module_name + ext), fs::copy_options::overwrite_existing, ec);
-                    id = g_plugin_loader.load_module(keyed.string(), host);
-                }
-                if (id.empty()) return 0;
-                record("built");   // the same key is the same source
-                (void)tool_registry_global().set_source_path(id, normalize_source_path_for_registry(abs_src_str));
-                int copy_len = static_cast<int>(std::min<size_t>(id.size(), static_cast<size_t>(out_id_capacity - 1)));
-                std::memcpy(out_id, id.c_str(), static_cast<size_t>(copy_len));
-                out_id[copy_len] = '\0';
-                return 1;
-            }
-        }
-        // The compiler reports every file it read, so the record lacks none (it is no part of the key).
-        const fs::path read_files = scratch / "read.json";
-        cm << "if(MSVC)\n  target_compile_options(" << module_name << " PRIVATE /bigobj \"SHELL:/sourceDependencies \\\"" << read_files.generic_string() << "\\\"\")\nendif()\n";
-
-        fs::path cmake_file = scratch / "CMakeLists.txt";
-        {
-            std::ofstream ofs(cmake_file);
-            if (!ofs.good()) { fs::remove_all(scratch); return 0; }
-            ofs << cm.str();
-            ofs.close();
-        }
-
-        // configure
-        std::string cfg_cmd = std::string("cmake -S \"") + scratch.string() + "\" -B \"" + builddir.string() + "\" -DCMAKE_BUILD_TYPE=Release";
-        int rc = std::system(cfg_cmd.c_str());
-        if (rc != 0) { fs::remove_all(scratch); return 0; }
-
-        // build
-        std::string build_cmd = std::string("cmake --build \"") + builddir.string() + "\" --config Release --target \"" + module_name + "\"";
-        rc = std::system(build_cmd.c_str());
-        if (rc != 0) { fs::remove_all(scratch); return 0; }
-
-        // locate built library
-        std::string ext = plugin_mgr_platform::shared_library_extension();
-        std::vector<fs::path> candidates = {
-            builddir / "Release" / (module_name + ext),
-            builddir / (module_name + ext),
-            builddir / "Release" / ("lib" + module_name + ext),
-            builddir / ("lib" + module_name + ext)
-        };
-        fs::path built;
-        for (auto &p : candidates) if (fs::exists(p)) { built = p; break; }
-        if (built.empty()) { fs::remove_all(scratch); return 0; }
-
-        fs::create_directories(dest_dir ? fs::path(dest_dir) : fs::path("."));
-        // Preserve the built library filename (module_name includes the version tag from the generated source)
-        // The build is its own keyed file (never one a loaded canvas holds); the plain name is refreshed when it is free.
-        fs::path destpath = keyed;
-        {
-            std::error_code ec;
-            fs::copy_file(built, destpath, fs::copy_options::overwrite_existing, ec);
-            if (ec) { fs::remove_all(scratch, ec); return 0; }
-            fs::copy_file(built, fs::path(dest_dir ? dest_dir : ".") / built.filename(), fs::copy_options::overwrite_existing, ec);
-        }
-        {   // keep the build: the row is made once
-            std::error_code ec;
-            fs::create_directories(cache_dir, ec);
-            const fs::path partial = cached.string() + "." + ts;
-            if (fs::copy_file(built, partial, fs::copy_options::overwrite_existing, ec)) fs::rename(partial, cached, ec);
-            if (ec) fs::remove(partial, ec);
-        }
-
-        std::string id = g_plugin_loader.load_module(destpath.string(), host);
-        if (!id.empty()) {
-            for (auto& f : nodus::plugin_versions::unlisted(read_files, repo, sources)) {
-                std::cerr << "row build: " << module_name << " also reads " << f.generic_string() << "\n";
-                sources.push_back(std::move(f));
-            }
-            record("built");
-        }
-        {   // the scratch folder is only scratch: a file still held in it never undoes a row that built and loaded
-            std::error_code ec;
-            fs::remove_all(scratch, ec);
+        RowPlan row = plan_row(src, repo_root);
+        const fs::path dest = dest_dir ? fs::path(dest_dir) : fs::path(".");
+        std::error_code ec;
+        // The build of this key is either in the cache or already in the destination library: the library's own
+        // keyed file outlasts the cache, which lives in the temporary folder (a host may give each run its own).
+        const bool in_library = !row.cached.empty() && fs::is_regular_file(row.keyed(dest), ec);
+        if (!in_library && !row.built() && !build_rows({&row})) return 0;
+        const fs::path keyed = row.keyed(dest);
+        fs::create_directories(dest, ec);
+        std::string id = g_plugin_loader.loaded_id_for_path(keyed.string());
+        if (id.empty()) {
+            if (!in_library && !fs::copy_file(row.cached, keyed, fs::copy_options::overwrite_existing, ec)) return 0;
+            // The plain <module> file too, for whoever looks for the row by its module name; in use, it stays.
+            fs::copy_file(keyed, dest / (row.name + keyed.extension().string()), fs::copy_options::overwrite_existing, ec);
+            id = g_plugin_loader.load_module(keyed.string(), host);
         }
         if (id.empty()) return 0;
-        (void)tool_registry_global().set_source_path(id, normalize_source_path_for_registry(abs_src_str));
+        // Every version of a row is recorded with all of its source (plugin_versions.h). A row that cannot be recorded
+        // (no Git here) is still built, and says so.
+        if (nodus::plugin_versions::version_of(keyed).empty()) {
+            if (fs::is_regular_file(row.read_files(), ec))
+                for (auto& f : nodus::plugin_versions::unlisted(row.read_files(), row.repo, row.sources)) {
+                    std::cerr << "row build: " << row.name << " also reads " << f.generic_string() << "\n";
+                    row.sources.push_back(std::move(f));
+                }
+            std::string why;
+            const char* said = std::getenv("NODUS_ROW_NOTE");
+            if (nodus::plugin_versions::record_library(row.repo, row.sources, keyed, said && *said ? said : "built", why).empty())
+                std::cerr << "row build: " << row.name << " has no version record: " << why << "\n";
+        }
+        (void)tool_registry_global().set_source_path(id, normalize_source_path_for_registry(row.source.generic_string()));
         int copy_len = static_cast<int>(std::min<size_t>(id.size(), static_cast<size_t>(out_id_capacity - 1)));
         std::memcpy(out_id, id.c_str(), static_cast<size_t>(copy_len));
         out_id[copy_len] = '\0';

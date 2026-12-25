@@ -1051,7 +1051,7 @@ int32_t run_fuse_request(NodusHeadlessGraph* g, const std::vector<NodusHeadlessG
     if (g->parent) { said = "ask the top canvas"; return -1; }
     using Fusing = nodus::canvas_hook::TimingFusing;
     if (h.b == 4) {
-        if (!text.empty() || !g->fusing.now.empty()) say_fusing(g, h.a > 0 ? Fusing::built : Fusing::none, h.a > 0 ? text : std::string());   // a rest is nothing being done
+        if (!text.empty() || !g->fusing.now.empty()) say_fusing(g, h.a > 0 ? Fusing::built : Fusing::none, text);   // a rest says nothing, or what went wrong
         said = std::to_string(g->tick_id) + " " + std::to_string(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()) + " " +
                std::to_string(nodus::process_cpu_ns()) + " " + std::to_string((g->fuse_epoch << 32) + g->policy_generation);
         return 1;

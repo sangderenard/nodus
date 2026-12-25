@@ -527,6 +527,10 @@ extern "C" int32_t nodus_headless_unload_plugin(const char* tool_id) {
     return gp_plugin_unload(tool_id);
 }
 
+extern "C" int32_t nodus_headless_prepare_plugin_sources(const char* const* source_paths, int32_t count, const char* nodus_root) {
+    return gp_plugin_prepare_modules(source_paths, count, nodus_root);
+}
+
 extern "C" int32_t nodus_headless_build_plugin_source(
     const char* source_path, const char* nodus_root,
     const char* module_library_root,
@@ -696,6 +700,22 @@ extern "C" int32_t nodus_headless_renew_link_dialer(
         return nodus::link::renew_link_dialer(tool_id, control, bulk) ? 1 : 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "nodus_headless_renew_link_dialer: %s: %s\n", tool_id, error.what());
+        return 0;
+    }
+}
+
+extern "C" int32_t nodus_headless_renew_link_udp_dialer(
+    NodusHeadlessGraph* g, const char* tool_id, const uint8_t* link_id16, uint64_t expires_at, const uint8_t* key32) {
+    if (!g || !g->ctx || !tool_id || !link_id16 || !key32 ||
+        std::find(g->registered_links.begin(), g->registered_links.end(), tool_id) == g->registered_links.end()) return 0;
+    nodus::link::LinkId id{};
+    nodus::link::Key key{};
+    std::memcpy(id.data(), link_id16, id.size());
+    std::memcpy(key.data(), key32, key.size());
+    try {
+        return nodus::link::renew_link_udp_dialer(tool_id, id, expires_at, key) ? 1 : 0;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "nodus_headless_renew_link_udp_dialer: %s: %s\n", tool_id, error.what());
         return 0;
     }
 }

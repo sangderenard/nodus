@@ -59,7 +59,9 @@ inline std::string code_of(const std::string& t, bool strings_too) {
 
 // units: the implementation files the row takes in, as `house/camera_rack.cpp` behind its several rows. They define what a
 // header declares, so they stand outside every namespace, and once for all the rows that take them in.
-struct Outside { std::string includes; std::set<std::string> macros, spaces; std::vector<std::string> units; };
+// exports: every name the row gives its library. Each row in one library has its own (create_tool_7), so no two are the same:
+// the three a row must have (tool_api.h, by whatever macro they are written), and any other its own text exports.
+struct Outside { std::string includes; std::set<std::string> macros, spaces, exports{"create_tool", "destroy_tool", "plugin_source_path"}; std::vector<std::string> units; };
 // What of a row's source belongs outside its namespace: its includes, with the conditions and macros they stand under. A
 // quoted file that has no include guard is part of the row's own text, and is looked through as such.
 inline bool look_outside(const fs::path& file, const fs::path& repo, Outside& out, std::string& why, int depth = 0) {
@@ -93,8 +95,11 @@ inline bool look_outside(const fs::path& file, const fs::path& repo, Outside& ou
             while (!line.empty() && line.back() == '\\' && std::getline(lines, line)) { if (!line.empty() && line.back() == '\r') line.pop_back(); out.includes += line + "\n"; }
         }
     }
-    // Namespaces the row opens: inside its own namespace they are new ones, and are told to look in the real ones too.
     const std::string bare = code_of(text, true);
+    static const std::regex exported("\\b(?:NODUS_PLUGIN_EXPORT|__declspec\\s*\\(\\s*dllexport\\s*\\))[^;{}()=]*?\\b([A-Za-z_]\\w*)\\s*[(=;]");
+    for (std::sregex_iterator at(bare.begin(), bare.end(), exported), end; at != end; ++at)
+        if (const std::string name = (*at)[1]; name.rfind("NODUS_PLUGIN_", 0) != 0) out.exports.insert(name);
+    // Namespaces the row opens: inside its own namespace they are new ones, and are told to look in the real ones too.
     static const std::regex opening("\\bnamespace\\s+([A-Za-z_][\\w:]*)\\s*$");
     std::vector<std::string> open;
     std::string since;
@@ -155,7 +160,6 @@ inline std::string source_of(const Group& g, const fs::path& repo, std::string& 
     std::ostringstream o;
     o << "// Several tables as one row (include/fused_rows.h). Written by nodus_headless_fuse_tables; made again, not edited.\n#include \"fused_rows.h\"\n\n";
     std::set<std::string> units;
-    static const char* const renamed[] = {"create_tool", "destroy_tool", "plugin_source_path", "register_types", "plugin_init", "plugin_shutdown", "nodus_autobind_mouse_ports", "nodus_autobind_keyboard_ports"};
     for (size_t i = 0; i < g.sources.size(); ++i) {
         Outside out;
         const fs::path file = fs::absolute(g.sources[i]).lexically_normal();
@@ -169,10 +173,10 @@ inline std::string source_of(const Group& g, const fs::path& repo, std::string& 
         for (const auto& s : out.spaces) o << "namespace " << s << " {}\n";
         o << "namespace row_" << n << " {\n";
         for (const auto& s : out.spaces) o << "namespace " << s << " { using namespace ::" << s << "; }\n";
-        for (const char* r : renamed) o << "#undef " << r << "\n#define " << r << " " << r << "_" << n << "\n";
+        for (const auto& r : out.exports) o << "#undef " << r << "\n#define " << r << " " << r << "_" << n << "\n";
         if (out.units.empty()) o << "#include \"" << at << "\"\n";
         else o << "#line 1 \"" << at << "\"\n" << without_includes(plugin_versions::text_of(file)) << "\n#line 1 \"the stitching\"\n";
-        for (const char* r : renamed) o << "#undef " << r << "\n";
+        for (const auto& r : out.exports) o << "#undef " << r << "\n";
         o << "}\n";
         forget();
         o << "\n";

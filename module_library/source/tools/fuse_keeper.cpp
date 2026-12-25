@@ -134,7 +134,7 @@ public:
 private:
     double seconds() const { return std::chrono::duration<double>(Clock::now() - since_).count(); }
     void go(Step s, const std::string& now) {
-        if (now != now_ && s != Step::rest) std::fprintf(stderr, "[fuses itself] %s\n", now.c_str());
+        if (now != now_) std::fprintf(stderr, "[fuses itself] %s\n", now.c_str());
         step_ = s; now_ = now.substr(0, now.find('\n')); since_ = Clock::now(); first_.reset();
     }
     void ask(int32_t b, const std::string& text = {}, int32_t a = 0, const std::vector<int32_t>& tables = {}) {
@@ -155,7 +155,7 @@ private:
             if (step_ == Step::rest && first_ && Clock::now() - looked_ < std::chrono::seconds(10)) return;
             looked_ = Clock::now();
             // What it is at goes with the question, for whoever looks at the graph.
-            if (step_ == Step::rest) ask(4); else ask(4, now_, 1);
+            if (step_ == Step::rest) ask(4, failed_ ? now_ : std::string()); else ask(4, now_, 1);
             return;
         case Step::sources: ask(6, settings_.repo); return;
         case Step::plan: ask(0, settings_.repo, kFit | past_ << 8); return;
@@ -168,7 +168,7 @@ private:
             if (!side_ || !side_->done) return;
             if (side_->again) go(Step::plan, "plans again: " + side_->said);
             else if (side_->good) { library_ = side_->said; go(Step::before, "times the graph before " + what_); }
-            else { finished_ = epoch_; go(Step::rest, what_ + " do not compile: " + side_->said); }      // a change to the graph, or a start, tries again
+            else { finished_ = epoch_; failed_ = true; go(Step::rest, what_ + " do not compile: " + side_->said); }      // a change to the graph, or a start, tries again
             return;
         }
     }
@@ -180,7 +180,7 @@ private:
             // Quiet: the same graph for a while, and not the one that was found finished.
             const auto r = reading(said);
             if (!first_ || first_->epoch != r.epoch) { const auto was = now_; go(Step::rest, first_ ? "waits for the graph to be quiet" : was); first_ = std::make_unique<Reading>(r); return; }
-            if (r.epoch != finished_ && seconds() >= (begun_ ? settings_.quiet : 3)) { epoch_ = r.epoch; changed_ = false; begun_ = true; past_ = 0; go(Step::sources, "looks which tables can be one row"); }
+            if (r.epoch != finished_ && seconds() >= (begun_ ? settings_.quiet : 3)) { epoch_ = r.epoch; changed_ = false; begun_ = true; failed_ = false; past_ = 0; go(Step::sources, "looks which tables can be one row"); }
             return;
         }
         case Step::sources: {
@@ -256,6 +256,7 @@ private:
     double pace_ = 0, cost_ = 0;
     uint64_t held_ = 0, tag_ = 0, epoch_ = 0, finished_ = ~0ull;
     bool asked_ = false, changed_ = false;
+    bool failed_ = false;                            // it rests because a group did not compile, and says so
     bool begun_ = false;                             // since the start: the first look waits for nobody
 };
 

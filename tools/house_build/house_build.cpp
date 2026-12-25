@@ -8,6 +8,7 @@
 #include "house/hdr_board.h"
 #include "cpu_fabric_dispatch_tool.h"
 #include <functional>
+#include <regex>
 #include <set>
 #include <map>
 #include <filesystem>
@@ -533,6 +534,21 @@ int main(int argc, char** argv) {
             }
         }
         h.read_places();
+        // The rows the stages name (each by a string that is a row's file) are built first, all beside each other.
+        {
+            const fs::path rows = fs::path(NODUS_REPO_ROOT) / "module_library" / "source" / "tools";
+            static const std::regex word("\"([A-Za-z0-9_]+)\"");
+            std::set<std::string> found;
+            for (const auto& file : fs::directory_iterator(sources)) {
+                const auto text = read_all(file.path());
+                for (std::sregex_iterator m(text.begin(), text.end(), word), end; m != end; ++m)
+                    if (const auto row = rows / ((*m)[1].str() + ".cpp"); fs::is_regular_file(row)) found.insert(row.string());
+            }
+            std::vector<const char*> names;
+            for (const auto& f : found) names.push_back(f.c_str());
+            std::printf("house build: %d of %zu rows built\n", nodus_headless_prepare_plugin_sources(names.data(), int32_t(names.size()), NODUS_REPO_ROOT), names.size());
+            std::fflush(stdout);
+        }
         const fs::path checkpoints = fs::path(std::string(argv[4]) + ".checkpoints");
         fs::create_directories(checkpoints);
         const auto checkpoint = [&](std::size_t k, const char* ext) {

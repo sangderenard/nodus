@@ -180,6 +180,8 @@ bool set_link_options(const std::string& id, const LinkOptions& options);
 bool link_options(const std::string& id, LinkOptions* out);
 // Renew a closed or failed ticket dialer on its original transport, peer and prefix.
 bool renew_link_dialer(const std::string& id, const TicketBytes& control, const TicketBytes& bulk);
+// The same for a link opened with a bare UDP rendezvous: its next one, at the same broker, prefix and role.
+bool renew_link_udp_dialer(const std::string& id, const LinkId& link_id, uint64_t expires_at, const Key& key);
 // Hubs. A hosted link, or one kept at a UDP broker as the host, may be offered over the hub of link `hub`, dialed at kind
 // host:port; no other link is ever introduced there.
 bool offer_link(const std::string& id, const std::string& hub, uint8_t kind, const std::string& host, uint16_t port);

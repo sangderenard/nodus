@@ -1500,9 +1500,21 @@ private:
             };
             if (!idv || idv->t != Json::T::Str || !valid(idv->s)) throw ValueError("link id: 1-60 of A-Z a-z 0-9 . _ -");
             const std::string id = idv->s;
+            if (op == "link_renew" && exactly({"op", "expected_revision", "id", "link_id", "key", "expires_at"})) {   // a UDP rendezvous
+                const Json &lid = *request.get("link_id"), &k = *request.get("key"), &expires = *request.get("expires_at");
+                std::string link_id, key;
+                if (lid.t != Json::T::Str || k.t != Json::T::Str || expires.t != Json::T::Int || expires.i < 0 || !decode_hex(lid.s, link_id) ||
+                    !decode_hex(k.s, key) || link_id.size() != 16 || key.size() != 32)
+                    throw ValueError("a rendezvous is a link id of 16 bytes and a key of 32, both hex, and an integer expiry");
+                if (!nodus_headless_renew_link_udp_dialer(c_.g, id.c_str(), reinterpret_cast<const uint8_t*>(link_id.data()),
+                                                          uint64_t(expires.i), reinterpret_cast<const uint8_t*>(key.data())))
+                    throw ValueError("renewal requires a closed or failed link on this canvas that was opened with a UDP rendezvous");
+                return Json::object().set("handled", Json::boolean(true)).set("revision", Json::integer(revision_))
+                    .set("canvas", Json::string(c_.canvas_name)).set("link", link_report(id));
+            }
             if (op == "link_renew") {
                 if (!exactly({"op", "expected_revision", "id", "control_ticket", "bulk_ticket"}))
-                    throw ValueError("link_renew takes op, expected_revision, id, control_ticket, bulk_ticket");
+                    throw ValueError("link_renew takes op, expected_revision, id, and control_ticket, bulk_ticket or link_id, key, expires_at");
                 const Json& ct = *request.get("control_ticket");
                 const Json& bt = *request.get("bulk_ticket");
                 std::string control, bulk;

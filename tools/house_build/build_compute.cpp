@@ -20,6 +20,7 @@
 #include "house/archive_job_binding.h"
 #include "house/archive_gl_replay_dispatch.h"
 #include "house/archive_refinement_candidates.h"
+#include "house/panorama_places.h"
 
 #include "house/avatar_projector.h"
 #include "house/avatar_circulation.h"
@@ -1465,6 +1466,20 @@ void lay_video(HouseBuild& h, const Rack* rack) {
             session_layout.work.push_back(row_of("remote_session",studio::machines::VcrSettings{(h.home/"vcr").generic_string()}));
             int session_pin=-1;
             const auto session=board(h,recorder,name+"/Remote decision",cls("RemoteDecision"),session_layout,&session_pin);
+            // The map's places, pictured whenever no journey is on: the list beside the takes says which, and without
+            // one the row has nothing to ask for.
+            Layout places_layout;
+            places_layout.work.push_back(row_of("panorama_places",studio::machines::PanoramaPlacesSettings{
+                (h.home/"vcr"/"places"/"places.txt").generic_string(),(h.home/"vcr").generic_string()}));
+            int places_pin=-1;
+            const auto places=board(h,recorder,name+"/Places",cls("PanoramaPlaces"),places_layout,&places_pin);
+            edge(recorder,places,pin(places_pin,0),session,pin(session_pin,19),bytes_fifo(sizeof(PanoramaRequest),1));
+            edge(recorder,session,pin(session_pin,20),places,pin(places_pin,1),bytes_fifo(sizeof(PanoramaReceipt),1));
+            if(!nodus_headless_set_module_exec_mode(recorder,places,0) ||
+               !nodus_headless_set_module_empty_input(recorder,places,1) ||
+               !nodus_headless_set_port_empty(recorder,places,pin(places_pin,1),nodus::kPortEmptySkip) ||
+               !nodus_headless_set_port_empty(recorder,session,pin(session_pin,19),nodus::kPortEmptySkip))
+                throw std::runtime_error("Cannot schedule the map's places");
             Layout clock_layout;
             clock_layout.work.push_back({"timing_system_clock",{}});
             int clock_pin=-1;
