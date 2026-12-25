@@ -83,8 +83,9 @@ class Photos(unittest.TestCase):
             view = GraphView(house, layer)
             links = {(e["source"], e["target"], e["relationship"]) for e in view.edges}
             self.assertEqual(links, {("house:room:lab", "house:room:hall", "door"), ("house:room:hall", "house:room:lab", "door"),
-                                     ("house:machine:lab/rack", "house:room:lab", "stands in"),
-                                     ("house:machine:lab/rack/amp", "house:machine:lab/rack", "stands in")})
+                                     ("house:room:lab", "house", "contained-by"), ("house:room:hall", "house", "contained-by"),
+                                     ("house:machine:lab/rack", "house:room:lab", "contained-by"),
+                                     ("house:machine:lab/rack/amp", "house:machine:lab/rack", "contained-by")})
             self.assertTrue(all(view.node(i)["known"] for i in view.nodes))
         self.assertEqual(view.nodes["house:machine:lab/rack/amp"]["sides"], [{"object": 2, "side": "front", "middle": [0., 0., 0.], "yaw": 0.}])
 

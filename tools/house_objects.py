@@ -36,11 +36,15 @@ def read(path):
             "objects": [{**o, "room": number[o["room"]]} for o in objects if o["room"] in number]}
 
 
+#: every room is in the house
+HERE = {"target": "house", "relationship": "contained-by"}
+
+
 def living_map(document):
     """The house as a map: its rooms are the regions, a door is a passage each way, a rack stands in a room and holds its
     machines. The layout layer has the plan; the world layer has every room and machine side with where it stands."""
     names = document["rooms"]
-    places = [{"identity": f"house:room:{name}", "kind": "room", "name": name.replace("_", " "), "buildings": []} for name in names]
+    places = [{"identity": f"house:room:{name}", "kind": "room", "name": name.replace("_", " "), "dependencies": [dict(HERE)], "buildings": []} for name in names]
     machines = {}
     for o in document["objects"]:
         known = machines.setdefault(o["name"], {"identity": f"house:machine:{o['name']}", "kind": "machine", "name": o["title"],
@@ -52,13 +56,13 @@ def living_map(document):
         room = machine.pop("place")
         sides = machine.pop("sides")
         inside = machines[rack]["identity"] if rack else places[room]["identity"]
-        machine["dependencies"] = [{"target": inside, "relationship": "stands in"}]
+        machine["dependencies"] = [{"target": inside, "relationship": "contained-by"}]
         world.append({**machine, "sides": sides})
         places[room]["buildings"].append(machine)
     doors = [(places[a]["identity"], places[b]["identity"]) for a, b in document["doors"]]
     tracks = [{"source": a, "target": b, "relationship": "door"} for pair in doors for a, b in (pair, pair[::-1])]
     rooms = [{"identity": p["identity"], "kind": "room", "name": p["name"],
-              "dependencies": [{"target": t["target"], "relationship": "door"} for t in tracks if t["source"] == p["identity"]]}
+              "dependencies": [dict(HERE)] + [{"target": t["target"], "relationship": "door"} for t in tracks if t["source"] == p["identity"]]}
              for p in places]
     return {"schema": "abstract-ui-div-map-v0", "identity": "house", "kind": "world", "name": "the house", "regions": places,
             "tracks": tracks, "world": {"objects": rooms + world}}
