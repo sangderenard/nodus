@@ -28,12 +28,12 @@ namespace studio::machines {
 struct PhotoCommand { std::array<char, 128> text{}; };
 
 // A finished picture and what it is of. Its middle is the middle of the machine's side, and every pixel is `scale` metres
-// of that side, so any control of the machine is at a known place in it. The image is the receiver's to destroy.
+// of that side, seen from `distance` in front of it, so any control of the machine is at a known place in it. The image is the receiver's to destroy.
 struct PhotoPrint {
     std::array<char, 192> name{}, title{};
     std::array<char, 16> side{};
     std::array<double, 3> middle{};
-    double yaw{}, scale{};
+    double yaw{}, scale{}, distance{};
     std::uint64_t image{};                            // U8 [h, w, 3], top row first
 };
 

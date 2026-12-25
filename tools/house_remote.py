@@ -29,6 +29,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import house_graph
+import house_photos
 import house_kits
 import house_rows
 import house_live_socket
@@ -776,9 +777,11 @@ class GraphTransport:
         self.wake.close()
 
 
-def handler_for(transport, recordings, public_game=False, inspector=None):
+def handler_for(transport, recordings, public_game=False, inspector=None, map_path=None):
     ffmpeg = os.environ.get("NODUS_VCR_FFMPEG") or shutil.which("ffmpeg")
     decode_lock = threading.Lock()
+
+    photos = house_photos.Album(recordings.parent / "photos", map_path)
 
     def recording_route(ticket):
         lookup = getattr(transport, "recording_route", None)
@@ -1258,6 +1261,8 @@ def handler_for(transport, recordings, public_game=False, inspector=None):
                 return house_rows.serve(self, inspector) if inspector else self.json(404, {"error": "No graph report here"})
             if self.path.split("?", 1)[0] in ("/graph", "/api/graph"):
                 return house_graph.serve(self, inspector) if inspector else self.json(404, {"error": "No graph report here"})
+            if self.path.split("?", 1)[0] == "/api/photos" or self.path.startswith("/api/photos/"):
+                return photos.serve(self)
             if self.path == "/":
                 body = Path(__file__).with_name("house_remote.html").read_bytes()
                 if public_game:
@@ -1582,7 +1587,7 @@ def main():
     transport = GraphTransport(args.canvas.resolve(), args.ports or args.canvas.resolve().parent / "data-ports.json", args.map)
     server = ThreadingHTTPServer((args.bind, args.port),
                                  handler_for(transport, args.canvas.resolve().parent / "vcr", args.public_game,
-                                             house_graph.GraphInspector(args.graph, edit_anywhere=args.graph_edit, public_peers=args.public_peer) if args.graph else None))
+                                             house_graph.GraphInspector(args.graph, edit_anywhere=args.graph_edit, public_peers=args.public_peer) if args.graph else None, args.map))
     transport.start()
     print(f"Remote decision interface: http://{args.bind}:{args.port}/", flush=True)
     try:

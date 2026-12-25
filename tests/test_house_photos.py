@@ -1,0 +1,59 @@
+import struct
+import sys
+import tempfile
+import unittest
+import zlib
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import house_photos
+
+
+def png(width, height, text):
+    def chunk(kind, body):
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+    return (house_photos.MARK + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)) +
+            b"".join(chunk(b"tEXt", key.encode() + b"\0" + value.encode()) for key, value in text.items()) +
+            chunk(b"IDAT", zlib.compress(b"\0" * (height * (1 + 3 * width)))) + chunk(b"IEND", b""))
+
+
+def control(machine, name, center, normal):
+    axes = "1 0 0 0 1 0"
+    return (f'face_control "{machine}" "{name}" "GAIN" "" "" 0 {" ".join(map(str, center))} {axes} '
+            f'{" ".join(map(str, normal))} 0.01 0.02 0 0 0 0 1 1 0 0 -1\n')
+
+
+class Photos(unittest.TestCase):
+    def test_controls_are_where_the_picture_shows_them(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            (folder / "map.txt").write_text(
+                control("lab/rack/amp", "amp.gain", (4., 1.1, 2.), (0, 0, 1)) +      # on the photographed plane
+                control("lab/rack/amp", "amp.deep", (4.2, 1., 1.), (0, 0, 1)) +      # a metre behind it
+                control("lab/rack/amp", "amp.back", (4., 1., 1.9), (0, 0, -1)) +     # on the other side
+                control("lab/rack/amplifier", "other", (4., 1., 2.), (0, 0, 1)) +    # another machine
+                control("lab/rack/amp", "amp.far", (9., 1., 2.), (0, 0, 1)), encoding="utf-8")   # outside
+            (folder / "lab.rack.amp.front.png").write_bytes(png(1000, 500, {
+                "name": "lab/rack/amp", "title": "amp", "side": "front", "place": "4 1 2 0",
+                "metres-per-pixel": "0.001", "distance": "3"}))
+            (folder / "broken.png").write_bytes(b"not a picture")
+            (folder / "stranger.png").write_bytes(png(10, 10, {"title": "no place"}))
+            album = house_photos.Album(folder, folder / "map.txt")
+            photo, = album.photos()
+            self.assertEqual((photo["file"], photo["title"], photo["width"], photo["height"]), ("lab.rack.amp.front.png", "amp", 1000, 500))
+            self.assertEqual({c["id"]: c["at"] for c in photo["controls"]},
+                             {"amp.gain": [.5, .3, .01, .04], "amp.deep": [.65, .5, .0075, .03]})
+            self.assertEqual(album.photos(), [photo])
+
+    def test_a_turned_side(self):
+        # A side facing +x: its right hand is toward -z.
+        photo = {"name": "m", "yaw": 90., "middle": [0., 1., 0.], "width": 100, "height": 100, "scale": .01, "distance": 5.}
+        c = {"machine": "m", "center": [0., 1.25, -.25], "normal": [1., 0., 0.], "half": [.05, .05]}
+        self.assertEqual(house_photos.place(photo, c), [.75, .25, .05, .05])
+
+    def test_no_album_yet(self):
+        self.assertEqual(house_photos.Album(Path("nowhere-at-all")).photos(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

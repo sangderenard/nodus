@@ -257,6 +257,7 @@ private:
         what_.middle = who.middle;
         what_.yaw = who.yaw;
         what_.scale = order.height ? tall / order.height : 0.;
+        what_.distance = set.distance;
         set_ = std::string(set.on_table ? "on the table" : "on the floor") + ", " + number(set.focal_mm, 0) + " mm at " + number(set.distance, 2) + " m";
         say(shoot ? "Setting up, then taking the picture" : "Setting up");
         return true;

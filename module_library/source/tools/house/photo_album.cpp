@@ -48,10 +48,11 @@ private:
         if (nodus_tensor_read(print.image, 0, image.rgb.data(), image.rgb.size()) != std::int64_t(image.rgb.size())) return;
         std::ostringstream place;
         place << std::setprecision(17) << print.middle[0] << ' ' << print.middle[1] << ' ' << print.middle[2] << ' ' << print.yaw;
-        std::ostringstream scale;
+        std::ostringstream scale, distance;
         scale << std::setprecision(17) << print.scale;
+        distance << std::setprecision(17) << print.distance;
         const std::string name(print.name.data()), side(print.side.data());
-        image.text = {{"name", name}, {"title", print.title.data()}, {"side", side}, {"place", place.str()}, {"metres-per-pixel", scale.str()}};
+        image.text = {{"name", name}, {"title", print.title.data()}, {"side", side}, {"place", place.str()}, {"metres-per-pixel", scale.str()}, {"distance", distance.str()}};
         const auto bytes = png::write(image);
         std::string file = name + "." + side;
         for (char& c : file) if (!(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && c != '-' && c != '_') c = '.';

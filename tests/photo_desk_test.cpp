@@ -169,7 +169,7 @@ void one_picture() {
     p.run(*row);
     const auto print = p.take<PhotoPrint>(6);
     assert(std::string(print.name.data()) == "lab/rack_a/amp" && std::string(print.side.data()) == "front");
-    assert(near(print.scale * 2150., .48 * 1.0 + .48 * .12, 2e-4) && print.middle == studio().subjects[0].middle);
+    assert(near(print.scale * 2150., .48 * 1.0 + .48 * .12, 2e-4) && print.middle == studio().subjects[0].middle && print.distance > .5);
     album(print);
 
     // The back of the same machine is turned to the camera.
