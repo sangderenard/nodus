@@ -144,7 +144,7 @@
     if(magic===0x314d4143) {
       if(!liveSession)return;
       livePose={actor_slot:view.getUint32(4,true),eye:[8,16,24].map(at=>view.getFloat64(at,true)),direction:[32,40,48].map(at=>view.getFloat64(at,true))};
-      liveRenderer?.setView({...livePose,fov:liveFov});
+      showLive();
     } else if(magic===0x31444753) {
       // A resubscription from zero starts at the next keyframe.
       if(liveGeometryAfter===0n&&!livePackets.length&&view.getUint32(8,true)!==1)return;
@@ -217,7 +217,7 @@
     catch(error){liveStatus.textContent=error.message;liveMouse[0]+=control[2];liveMouse[1]+=control[3];liveActions|=flags&48;}
     finally{liveSending=false;}
   }
-  document.addEventListener("keydown",event=>{if(!liveSession||!liveMode||event.target.matches?.("input,select"))return;const key=event.key.toLowerCase();if(["w","a","s","d","arrowup","arrowdown","arrowleft","arrowright","shift"," ","c","e"].includes(key)){event.preventDefault();liveKeys.add(key);if(key==="e"&&!event.repeat)liveActions|=16;if(!event.repeat)sendLiveSoon();}});
+  document.addEventListener("keydown",event=>{if(!liveSession||!liveMode||event.target.matches?.("input"))return;const key=event.key.toLowerCase(),menu=event.target.matches?.("select");if(menu&&!["w","a","s","d","e"].includes(key))return;if(menu)event.target.blur();if(["w","a","s","d","arrowup","arrowdown","arrowleft","arrowright","shift"," ","c","e"].includes(key)){event.preventDefault();liveKeys.add(key);if(key==="e"&&!event.repeat){liveActions|=16;pressCamera();}if(!event.repeat)sendLiveSoon();}});
   document.addEventListener("keyup",event=>{if(liveKeys.delete(event.key.toLowerCase()))sendLiveSoon();});
   window.addEventListener("blur",clearLiveInput);
   // The work view: the photographs of the machines in front of the player, one above the other as they stand, to scroll
@@ -292,7 +292,7 @@
       if(!liveSession)return;
       event.preventDefault();button.setPointerCapture(event.pointerId);
       if(button.dataset.liveKey!==undefined){touchPointers.set(event.pointerId,button.dataset.liveKey);liveKeys.add(button.dataset.liveKey);}
-      else liveActions|=Number(button.dataset.liveAction);
+      else{liveActions|=Number(button.dataset.liveAction);if(Number(button.dataset.liveAction)&16)pressCamera();}
       sendLiveSoon();
     });
     for(const event of ["pointerup","pointercancel","lostpointercapture"])button.addEventListener(event,release);
@@ -317,7 +317,7 @@
     if(!liveSession||!livePose)return;
     event.preventDefault();if(liveFinder){turnDial(0,-Math.sign(event.deltaY));return;}
     liveFov=Math.max(20,Math.min(100,liveFov+Math.sign(event.deltaY)*3));
-    liveRenderer?.setView({...livePose,fov:liveFov});
+    showLive();
   },{passive:false});
   // Whether the house itself is there: its server can answer for it, or not answer either.
   {
@@ -343,11 +343,37 @@
       const response=await request(`/api/live/state/${session}`,{background:true});
       if(response.status===200) {
         const pose=await response.json();
-        if(liveSession===session){livePose=pose;liveRenderer?.setView({...pose,fov:liveFov});}
+        if(liveSession===session){livePose=pose;showLive();}
       }
     }catch(error){liveStatus.textContent=error.message;}
     finally{if(liveSession===session)liveStateTimer=setTimeout(()=>pollLiveState(session),50);}
   }
+  // A camera that stands in the house, and where the visitor stood when they put their eye to it. As in the house's own
+  // window: pressed again it is left, and so it is by a step away from it.
+  let liveCameras=[], liveHead=null;
+  const leaveStep=.35, pressReach=1.65;
+  function showLive() {
+    if(!livePose)return;
+    if(liveHead&&Math.hypot(livePose.eye[0]-liveHead.from[0],livePose.eye[2]-liveHead.from[2])>leaveStep)leaveHead();
+    liveRenderer?.setView({...livePose,fov:liveFov,...liveHead&&{eye:liveHead.eye,direction:liveHead.direction,through_camera:true}});
+  }
+  function leaveHead() { liveHead=null;liveFinder=false;showFinder(); }
+  function pressCamera() {
+    if(!livePose||!liveLenses)return;
+    // The house's own test of what a press is on (board_controls.cpp, aimed), on the cameras' buttons alone.
+    const dot=(a,b)=>a.reduce((sum,x,i)=>sum+x*b[i],0),d=livePose.direction;
+    const aimed=liveCameras.find(({press})=>{
+      const toward=dot(d,press.normal),from=press.center.map((x,i)=>x-livePose.eye[i]);if(toward>=-.07)return false;
+      const hit=dot(from,press.normal)/toward,off=d.map((x,i)=>x*hit-from[i]);
+      return hit>=.02&&hit<pressReach&&Math.abs(dot(off,press.right))<=press.half[0]&&Math.abs(dot(off,press.up))<=press.half[1];
+    });
+    if(!aimed)return;
+    if(liveHead?.name===aimed.name)leaveHead();
+    else{liveHead={...aimed,from:[...livePose.eye]};liveFinder=true;showFinder();}
+    showLive();
+  }
+  // A menu that was used gives the keyboard back to the player, or their walking keys would go on choosing in it.
+  liveControls.addEventListener("change",event=>{if(liveSession&&event.target.matches("select"))event.target.blur();});
   document.querySelector("#browser-live-shader").addEventListener("change",event=>liveRenderer?.setShader(event.target.value));
   // The visitor's own finder, on the Player Camera's lens table: lens, focus, iris and back, a dial each.
   const cameraButton=document.querySelector("#browser-live-camera"),lensPanel=document.querySelector("#browser-live-lens");
@@ -370,7 +396,7 @@
     for(let next=liveDials[dial]+steps;next>=0&&next<liveLenses.counts[dial]&&mark()===was;next+=steps)liveDials[dial]=next;
     showFinder();
   }
-  const toggleFinder=()=>{if(liveSession&&liveLenses){liveFinder=!liveFinder;showFinder();}};
+  const toggleFinder=()=>{if(liveSession&&liveLenses){if(liveHead)leaveHead();else{liveFinder=!liveFinder;showFinder();}showLive();}};
   cameraButton.addEventListener("click",toggleFinder);
   lensPanel.addEventListener("change",event=>{liveDials[Number(event.target.dataset.dial)]=Number(event.target.value);showFinder();});
   document.addEventListener("keydown",event=>{
@@ -400,9 +426,10 @@
       // A house with no lens table has no camera to look through.
       liveLenses??=await request("/api/render/assets/camera-optics.txt",{background:true}).then(r=>r.text()).then(studioLensTable).catch(()=>null);
       if(liveLenses)liveDials=liveLenses.counts.map((stops,dial)=>dial%2?Math.floor(stops/2):0);   // as the house's camera starts
+      liveCameras=await request("/api/cameras",{background:true}).then(r=>r.json()).then(told=>told.cameras,()=>[]);
       const admission=await request("/api/live/join",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(join)}).then(r=>r.json());
       liveSession=admission.session;
-      liveStop=()=>{clearInterval(liveTimer);clearTimeout(liveStateTimer);closeLiveSocket();liveRenderer?.close();liveRenderer=null;livePose=null;liveSession=null;clearLiveInput();liveReturn.hidden=liveTouch.hidden=liveHint.hidden=cameraButton.hidden=lensPanel.hidden=work.open.hidden=true;closeWork();liveFinder=false;liveMode=false;liveButton.disabled=false;};
+      liveStop=()=>{clearInterval(liveTimer);clearTimeout(liveStateTimer);closeLiveSocket();liveRenderer?.close();liveRenderer=null;livePose=null;liveHead=null;liveSession=null;clearLiveInput();liveReturn.hidden=liveTouch.hidden=liveHint.hidden=cameraButton.hidden=lensPanel.hidden=work.open.hidden=true;closeWork();liveFinder=false;liveMode=false;liveButton.disabled=false;};
       sessionStorage.setItem("marbleLiveActive","1");closePanorama();canvas.hidden=video.hidden=true;liveView.hidden=false;liveReturn.hidden=false;liveTouch.hidden=false;exits.hidden=respawnButton.hidden=interactionControls.hidden=true;
       liveHint.hidden=work.open.hidden=false;cameraButton.hidden=!liveLenses;showFinder();liveTimer=setInterval(liveControl,1000/60);
       if(liveSocket){livePlayer={identity:avatarIdentity,credential:avatarCredential,session:liveSession};liveSocket.send(JSON.stringify(livePlayer));}
