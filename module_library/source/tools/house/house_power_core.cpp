@@ -5,11 +5,13 @@
 #include "row_settings.h"
 
 #include "tool_api.h"
+#include "canvas_abi.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
@@ -579,15 +581,36 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    // Settings: the machine's structure (magic 'HPWR', version 1): its kernels' column schemas, its columns' starting
+    // Settings: the machine's structure (magic 'HPWR', v1; v2 adds the published supply deliveries): its kernels' column schemas, its columns' starting
     // values, panels, feeders, breakers, light branches, isolation transformers and rack strips.
     bool serialize(OutputArchive& out) const override {
-        return HousePowerSettings{base_}.serialize(out);
+        return HousePowerSettings{base_,deliveries_}.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};
         Model fresh;
-        if (!house::open_settings(r, house::magic("HPWR"), 1) || !get(r, fresh) || !consistent(fresh)) return false;
+        std::uint32_t magic{}, version{};
+        if (!r(magic)(version).ok || magic!=house::magic("HPWR") || (version!=1 && version!=2) ||
+            !get(r,fresh) || !consistent(fresh)) return false;
+        std::vector<HousePowerDelivery> deliveries;
+        if (version==2) {
+            std::uint64_t count{};
+            if (stage_!=PowerStage::publish || !r(count).ok || count>GP_CANVAS_ROW_PORT_STRIDE-4) return false;
+            std::set<std::string> boards;
+            for (std::uint64_t i=0; i<count; ++i) {
+                HousePowerDelivery d;
+                if (!r(d.board)(d.branch)(d.rack_owner).ok || d.board.empty() || !boards.insert(d.board).second ||
+                    branch_index(fresh,d.branch)==no_index) return false;
+                if (!d.rack_owner.empty() && !std::ranges::any_of(fresh.racks,[&](const auto& rack) {
+                    return rack.branch==d.branch && std::ranges::any_of(rack.outlets,[&](const auto& o){return o.owner==d.rack_owner;});
+                })) return false;
+                deliveries.push_back(std::move(d));
+            }
+        }
+        deliveries_=std::move(deliveries);
+        delivery_ports_.clear();
+        for (const auto& d : deliveries_) delivery_ports_.push_back(d.port());
+        delivered_.assign(deliveries_.size(),std::numeric_limits<double>::quiet_NaN());
         for (const auto& [id, kernel] : fresh.kernels) {
             (void)id;
             for (const auto& name : kernel.inputs) fresh.state.try_emplace(name, 0.);
@@ -606,7 +629,7 @@ public:
         return true;
     }
     int32_t row_port_count() const override {
-        return stage_ == PowerStage::in ? 5 : stage_ == PowerStage::publish ? 4 : 0;
+        return stage_ == PowerStage::in ? 5 : stage_ == PowerStage::publish ? 4+int(deliveries_.size()) : 0;
     }
     ToolRowPort row_port(int32_t pin) const override {
         if (stage_ == PowerStage::in) switch (pin) {
@@ -618,6 +641,8 @@ public:
         }
         if (pin == 2) return {ToolPortKind::Return, 1.f, .8f, "transfer throws", 8};
         if (pin == 3) return {ToolPortKind::Return, 1.f, .9f, "light levels", 8};
+        if (pin>=4 && std::size_t(pin-4)<delivery_ports_.size())
+            return {ToolPortKind::Return,1.f,.9f,delivery_ports_[std::size_t(pin-4)].c_str(),sizeof(double)};
         return pin == 0 ? ToolRowPort{ToolPortKind::Return, 1.f, .33f, "service norton", std::uint32_t(sizeof(BoundaryNorton))}
                         : ToolRowPort{ToolPortKind::Return, 1.f, .67f, "generator request", std::uint32_t(sizeof(GeneratorLinkRequest))};
     }
@@ -826,7 +851,13 @@ private:
             if (used != sizeof(volts)) continue;
             double magnitude = 0.;
             for (int k = 0; k < 3; ++k) magnitude = std::max(magnitude, std::hypot(volts.re[k], volts.im[k]));
-            m.grid_voltage = magnitude / 2.;
+            const double supply = magnitude / 2.;
+            if (std::isfinite(supply) && supply!=m.grid_voltage) {
+                m.grid_voltage=supply;
+                // A changed secondary voltage is a new electrical boundary condition even between timed steps.
+                request_step(f,0.);
+                changed=true;
+            }
         }
         for (HousePowerOrder order{}; ports.consume(ports.host, 2, &order, sizeof(order), &used);) {
             if (used != sizeof(order)) continue;
@@ -1194,6 +1225,11 @@ private:
         };
         send_text(2, throws.str(), throws_sent_);
         send_text(3, levels.str(), levels_sent_);
+        for (std::size_t i=0;i<deliveries_.size();++i) {
+            const double volts=deliveries_[i].volts(m);
+            if (volts!=delivered_[i] && ports.can_publish(ports.host,4+int(i),1) &&
+                ports.publish(ports.host,4+int(i),&volts,sizeof(volts))) delivered_[i]=volts;
+        }
         f.store();
     }
 
@@ -1201,6 +1237,9 @@ private:
     Model base_, m_;
     GeneratorLinkRequest request_{-1., -1.};
     std::string throws_sent_, levels_sent_;
+    std::vector<HousePowerDelivery> deliveries_;
+    std::vector<std::string> delivery_ports_;
+    std::vector<double> delivered_;
 };
 }  // namespace
 

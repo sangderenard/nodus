@@ -38,7 +38,7 @@ using HalLampModes = std::array<std::int8_t,7>;
 // 8 supply in (HalSupply), 9 status out (HalStatus), 10 key lamps out (a U8 tensor of "key" active r g b lines, for the Phong
 // raster row: each key's lamp, active only when the panel is powered and the key is selected), 11 still order out
 // (StillOrder, over HAL's RJ45 to the Phong renderer's still spool), 12 still result in (StillResult), 13 still in (the
-// still's BMP bytes).
+// still's BMP bytes), 14 the same ordered supply stream to the HAL model service (HalSupply; enabled by settings).
 // NN input pins: 0 DB-25 in (HalPacket), 1 supply in (HalSupply), 2 the packet out to the Resident's learning card.
 // The row "hal_mux"; settings: each lamp's encoding (HalLampModes) and the seven lamps' initial pins.
 ITool* make_hal_mux();
@@ -46,9 +46,11 @@ ITool* make_hal_mux();
 struct HalMuxSettings {
     HalLampModes lamps{-1,-1,-1,-1,-1,-1,-1};
     std::array<std::array<double,3>,7> pins{};
+    bool model_supply{};
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        return house::open_settings(w,house::magic("HHMX"),1) && w(lamps)(pins).ok;
+        return house::open_settings(w,house::magic("HHMX"),model_supply?2:1) && w(lamps)(pins).ok &&
+               (!model_supply || w(std::uint8_t(1)).ok);
     }
 };
 // The row "hal_receiver", no settings.

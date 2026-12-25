@@ -117,6 +117,9 @@ EXPORTS
     gp_canvas_set_table_tool_number
     gp_canvas_set_templates_dir
     gp_canvas_set_thread_manager_mode
+    gp_canvas_suspend_workers
+    gp_canvas_remove_last_module
+    gp_canvas_resume_workers
     gp_canvas_set_persistent_workers
     gp_canvas_set_thread_manager_paused
     gp_canvas_stash_managed_event_payload
@@ -180,6 +183,7 @@ EXPORTS
     gp_module_tool_kind_name
     gp_plugin_build_and_load
     gp_plugin_build_and_load_with_host
+    gp_plugin_prepare_modules
     gp_plugin_build_module_and_load
     gp_plugin_list_ids
     gp_plugin_load_from_path
@@ -267,6 +271,14 @@ EXPORTS
     gp_table_edge_get_batch_metadata
     gp_table_edge_get_subgroup_flags
     gp_table_edge_get_tensor_spec
+    gp_table_edge_set_keep
+    gp_table_edge_set_length
+    gp_table_edge_pinch
+    gp_table_edge_waiting
+    gp_table_edge_pinched
+    gp_table_pinched_total
+    gp_table_run_begin
+    gp_table_run_end
     gp_table_edge_index_for_key
     gp_table_edge_index_for_pair
     gp_table_edge_peek

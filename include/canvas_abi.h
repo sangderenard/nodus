@@ -3,6 +3,7 @@
 // Minimal canvas API for placing modules and drawing droopy rope edges between contacts
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 // Expose module/frame constants used across compilation units.
@@ -375,6 +376,21 @@ int gp_canvas_add_edge_with_type(GP_CanvasContext* ctx, const GP_CanvasEdgeDesc*
 // is the row's index in its module and port the row's declared port index.
 #define GP_CANVAS_ROW_PORT_CONTACT_BASE 20000
 #define GP_CANVAS_ROW_PORT_STRIDE 64
+// The last row of a table may have more ports than that: they run on past its block, where no row follows to be numbered
+// there (a whole graph as one row has many hundreds). A row before the last has at most GP_CANVAS_ROW_PORT_STRIDE.
+// How many of its `declared` ports row `row` of `rows` has contacts for, up to the last contact there can be:
+static inline int gp_canvas_row_port_span(int row, int rows, int declared) {
+    const int most = row + 1 == rows ? 65536 - GP_CANVAS_ROW_PORT_CONTACT_BASE - row * GP_CANVAS_ROW_PORT_STRIDE : GP_CANVAS_ROW_PORT_STRIDE;
+    return declared < most ? declared : most;
+}
+// A row port contact of a table of `rows` rows: its row and port. 0 when it is no row port's.
+static inline int gp_canvas_row_port_of(int contact, int rows, int* row, int* port) {
+    if (contact < GP_CANVAS_ROW_PORT_CONTACT_BASE || rows < 1) return 0;
+    const int at = contact - GP_CANVAS_ROW_PORT_CONTACT_BASE;
+    *row = at / GP_CANVAS_ROW_PORT_STRIDE < rows ? at / GP_CANVAS_ROW_PORT_STRIDE : rows - 1;
+    *port = at - *row * GP_CANVAS_ROW_PORT_STRIDE;
+    return 1;
+}
 
 // Canvas ports (docs/MESH_CANVAS_UP_PORTS_2026-11-21.md, stage 1): named contacts on the canvas's ROOT module, the
 // canvas's own boundary in the top tools area. Port i is the ROOT contact GP_CANVAS_PORT_CONTACT_BASE + i (clear of the
@@ -404,13 +420,22 @@ int gp_canvas_port_at(GP_CanvasContext* ctx, int ordinal, char* out_name, int ou
 int gp_canvas_add_tree_wire(GP_CanvasContext* ctx, int module, int contact, int writer, GP_TableContext* table, int edge);
 int gp_canvas_find_tree_wire(GP_CanvasContext* ctx, int module, int contact, int writer, GP_TableContext** out_table,
                              int* out_edge);
+// Multiple direct writers may feed one tool input. Each has its own FIFO.
+int gp_canvas_tree_wire_at(GP_CanvasContext* ctx, int module, int contact, int writer, int ordinal,
+                           GP_TableContext** out_table, int* out_edge);
+uint64_t gp_canvas_tree_wire_revision(GP_CanvasContext* ctx);
 // Unbind this canvas's end of the tree wire on (table, edge); 1 if it had one.
 int gp_canvas_remove_tree_wire(GP_CanvasContext* ctx, GP_TableContext* table, int edge);
+// Unbind one port's end only (another port of this canvas may be bound to the same FIFO); 1 if it was bound.
+int gp_canvas_remove_tree_wire_end(GP_CanvasContext* ctx, int module, int contact, int writer, GP_TableContext* table, int edge);
 // This canvas's ROOT module index (the context-taking form of gp_canvas_get_root_module_idx), or -1.
 int gp_canvas_root_module_of(GP_CanvasContext* ctx);
 // A row's saved state (ITool::serialize / deserialize), the bytes a ROW_STATE record carries; set it at a quiescent
 // boundary. get reports the size in *out_size and returns 0 when `capacity` is too small. 1 on success.
 int gp_canvas_row_state_get(GP_CanvasContext* ctx, int module_idx, int row, uint8_t* out, int capacity, int* out_size);
+// The same state, saved once and handed to `take`: for a state that is costly to make (a canvas row's is a save of the
+// whole canvas it holds), where asking for the size first would make it twice.
+int gp_canvas_row_state_take(GP_CanvasContext* ctx, int module_idx, int row, void (*take)(void* user, const uint8_t* bytes, size_t size), void* user);
 int gp_canvas_row_state_set(GP_CanvasContext* ctx, int module_idx, int row, const uint8_t* bytes, int size);
 // The canvas a row holds (ITool::nested_canvas, a NodusHeadlessGraph*), or null; at a quiescent boundary. Call again
 // after changing it: the row takes up the canvas ports declared since.
@@ -578,6 +603,34 @@ int gp_canvas_move_module_row_ex(GP_CanvasContext* ctx, int module_idx, int from
 // instance (a canvas row keeps its canvas), and the stack runs without it. Moves no cable: the caller unplugs the
 // row's own and re-lays the shifted rows' (nodus_headless_remove_row does). Input and Output rows are not removed.
 int gp_canvas_remove_module_row(GP_CanvasContext* ctx, int module_idx, int row);
+// The canvas's last table taken out, with its rows (a canvas row's canvas with it), its own table and every record kept
+// for it. Only the last: a table's place is part of its rows' keys and of its readers' keys, so taking one out of the
+// middle would move every table after it out from under its cables. Its cables are the caller's to remove first (0 while
+// one is plugged into it); nodus_headless_remove_last_module does that. 1, or 0.
+int gp_canvas_remove_last_module(GP_CanvasContext* ctx);
+// A plugin row made again as `plugin_id` (another version of it) where it stands, at a quiescent boundary: its cables and
+// what waits on them stay, and the new row takes the old one's saved state (serialize / deserialize); what a row does not
+// save starts afresh (out_fresh = 1 when it saves nothing). Refused with the old row left as it was when the row holds a
+// canvas, the new one's ports differ, or it does not take the state. 1, or 0 with a reason.
+// `process` null: it runs here. Else a const std::shared_ptr<nodus::RowProcess>* started from plugin_id's library: it runs
+// there (row_process.h), refused when it is a row that cannot.
+int gp_canvas_replace_module_row(GP_CanvasContext* ctx, int module_idx, int row, const char* plugin_id, const void* process,
+                                 int* out_fresh, char* error, int error_capacity);
+// A plugin row's live self changes hands (fused_rows.h): `other` is a std::unique_ptr<ITool, std::function<void(ITool*)>>*.
+// take: the row goes to `other`; in its place stands another of the kind, set as it is and shut down, so that the table is
+// still what it was to whoever reads or saves it. give: `other` is put back in its place. At a quiescent boundary. 1, or 0
+// with nothing changed (a row that holds a canvas, runs in a process of its own, or is not a plugin's).
+int gp_canvas_take_module_row(GP_CanvasContext* ctx, int module_idx, int row, void* other);
+int gp_canvas_give_module_row(GP_CanvasContext* ctx, int module_idx, int row, void* other);
+// The row itself (an ITool*), or null.
+void* gp_canvas_module_row_tool(GP_CanvasContext* ctx, int module_idx, int row);
+// A stopped table's plugin rows let go of what there can be only one of, a listening port or a graphics context: each is
+// shut down where it stands. At a quiescent boundary.
+void gp_canvas_rest_module_rows(GP_CanvasContext* ctx, int module_idx);
+// How many ports of its own the row declares (0: none, or no such row).
+int gp_canvas_module_row_port_count(GP_CanvasContext* ctx, int module_idx, int row);
+// 1 when the row runs in a process of its own.
+int gp_canvas_module_row_apart(GP_CanvasContext* ctx, int module_idx, int row);
 int gp_canvas_set_module_rows(GP_CanvasContext* ctx, int module_idx,
                               const GP_CanvasModuleRowDesc* rows, int row_count);
 // Read one materialized semantic row.  Plugin stack effects are obtained from
@@ -597,6 +650,11 @@ int gp_canvas_get_module_row_count(GP_CanvasContext* ctx, int module_idx);
 int gp_canvas_get_module_row(GP_CanvasContext* ctx, int module_idx, int row_idx,
                              GP_CanvasModuleRowInfo* out_info,
                              char* plugin_id, int plugin_id_capacity);
+// Copy the declared row, without consulting its live tool instance (including a Free table's).
+// Consumes/produces are not computed. Returns the required plugin-id length, or -1 for an invalid row.
+int gp_canvas_get_declared_module_row(GP_CanvasContext* ctx, int module_idx, int row_idx,
+                                      GP_CanvasModuleRowInfo* out_info,
+                                      char* plugin_id, int plugin_id_capacity);
 // Select the module row-stack currency independently of edge FIFO type ids.
 // `contract` is ModuleStackContract (thread_manager.h).
 int gp_canvas_set_module_stack_contract(GP_CanvasContext* ctx, int module_idx, int contract);
@@ -646,8 +704,27 @@ void* gp_canvas_module_object_field(GP_CanvasContext* ctx, int module_idx, const
 int gp_canvas_set_module_exec_mode(GP_CanvasContext* ctx, int module_idx, int mode);
 int gp_canvas_get_module_exec_mode(GP_CanvasContext* ctx, int module_idx, int* out_mode);
 // Number of execution opportunities skipped between runs of this table. Zero runs every time.
+// A Free table's clock. 0 (the default): it runs as its ports allow, with the last tick's dt. 1: once per frame (tick)
+// of the canvas once its ports allow, with the time of every frame since its last run, so no frame's dt is lost or
+// counted twice. 100..10000000: its own period in microseconds, with the time passed since its last run. Negative: it is
+// linked, and follows what gp_canvas_set_clock_source last gave it (clock_source.h): another canvas's ticks, or the
+// packets of a FIFO. Its skip count makes it every few of them. A clocked
+// table sleeps between runs. No effect in the other modes.
+int gp_canvas_set_module_free_clock(GP_CanvasContext* ctx, int module_idx, int clock);
+int gp_canvas_get_module_free_clock(GP_CanvasContext* ctx, int module_idx, int* out_clock);
 int gp_canvas_set_module_exec_skip_count(GP_CanvasContext* ctx, int module_idx, int count);
 int gp_canvas_get_module_exec_skip_count(GP_CanvasContext* ctx, int module_idx, int* out_count);
+// An optional guard round a table's rows (row_guard.h): 0 none, 1 every row, 2 + r row r alone. A guarded row that fails
+// pauses its table instead of stopping the process. Saved. The row that failed, or -1.
+int gp_canvas_set_module_guard(GP_CanvasContext* ctx, int module_idx, int guard);
+int gp_canvas_get_module_guard(GP_CanvasContext* ctx, int module_idx, int* out_guard, int* out_failed_row);
+// How much of what waits the table may take in one run (row_batch.h): 0 as its rows are built, else up to that. Saved.
+int gp_canvas_set_module_batch(GP_CanvasContext* ctx, int module_idx, int batch);
+int gp_canvas_get_module_batch(GP_CanvasContext* ctx, int module_idx, int* out_batch);
+// How the jobs a table hands out may be cut under stress: the level they are stripped to (0 whole, up to 64) and the time in
+// us one should be back in (0 none, up to 2000000000). Its rows ask for both (ToolRowPortAccess::stress). Saved.
+int gp_canvas_set_module_stress(GP_CanvasContext* ctx, int module_idx, int level, int budget);
+int gp_canvas_get_module_stress(GP_CanvasContext* ctx, int module_idx, int* out_level, int* out_budget);
 // A paused table does no work at all on any tick (the table's pause button: its module skip flag). Saved.
 int gp_canvas_set_module_paused(GP_CanvasContext* ctx, int module_idx, int paused);
 int gp_canvas_get_module_paused(GP_CanvasContext* ctx, int module_idx, int* out_paused);
@@ -667,6 +744,11 @@ int gp_canvas_get_persistent_workers(GP_CanvasContext* ctx, int* out_enabled);
 int gp_canvas_set_parallel_worker_limit(GP_CanvasContext* ctx, int limit);
 int gp_canvas_get_parallel_worker_limit(GP_CanvasContext* ctx, int* out_limit);
 int gp_canvas_wait_for_thread_manager(GP_CanvasContext* ctx);
+// Host-only scheduler boundary operations. They do not advance simulation time.
+// 1 while this canvas's Free tables have workers running between ticks.
+int gp_canvas_free_workers_running(GP_CanvasContext* ctx);
+int gp_canvas_suspend_workers(GP_CanvasContext* ctx);
+int gp_canvas_resume_workers(GP_CanvasContext* ctx);
 // Ticks submitted to the canvas's runtime and not yet completed (0: the runtime is between ticks). Never waits.
 int64_t gp_canvas_ticks_in_flight(GP_CanvasContext* ctx);
 // Optional per-canvas timing. Reading a sample does not step the graph.

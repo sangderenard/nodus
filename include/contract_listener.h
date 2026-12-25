@@ -7,6 +7,7 @@
 // consumed here, the rest of the stream belongs to the adapter the callee builds.
 // Nonblocking, bounded work per poll(), never blocks a graph tick.
 #include "contract_socket.h"
+#include <cstdlib>
 #include <functional>
 #include <vector>
 #ifdef _WIN32
@@ -20,6 +21,15 @@ inline void ensure_sockets(){
     std::call_once(once,[]{WSADATA d{};if(WSAStartup(MAKEWORD(2,2),&d)!=0)throw std::runtime_error("WSAStartup failed");});
 #endif
 }
+// Two instances of one canvas on one computer name the same fixed ports, and only one can have them. NODUS_PORT_SHIFT
+// (the host's --port-shift) moves every fixed port this process listens on by that many. The number a canvas saves
+// stays the one it was given. Port 0 (any free one) is not moved, nor is a port that is dialled.
+inline uint16_t listen_here(uint16_t port){
+    const char* shift=port?std::getenv("NODUS_PORT_SHIFT"):nullptr;
+    const long moved=shift?long(port)+std::strtol(shift,nullptr,10):long(port);
+    if(moved<0 || moved>65535 || (port && !moved))throw std::runtime_error("NODUS_PORT_SHIFT moves a port out of range");
+    return uint16_t(moved);
+}
 class ContractListener {
 public:
     static constexpr size_t kAcceptPerPoll=8, kMaxPending=32;
@@ -28,7 +38,7 @@ public:
         ensure_sockets();
         listener_=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);
         if(listener_==INVALID_SOCKET)throw std::runtime_error("listener socket refused");
-        sockaddr_in a{};a.sin_family=AF_INET;a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);a.sin_port=htons(port);
+        sockaddr_in a{};a.sin_family=AF_INET;a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);a.sin_port=htons(listen_here(port));
         if(!WireSocket::reuse_listen_port(listener_) || bind(listener_,reinterpret_cast<sockaddr*>(&a),sizeof(a))!=0 || listen(listener_,16)!=0 || !WireSocket::set_nonblocking(listener_)){
             WireSocket::close_socket(listener_);throw std::runtime_error("listener bind/listen refused");
         }

@@ -1,5 +1,8 @@
 #pragma once
 
+#include "clock_source.h"
+#include "row_guard.h"
+#include "row_batch.h"
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -26,6 +29,8 @@ class ThreadManager;
 
 // True on a thread that runs table rows (manager, pool and Free lanes).
 bool nodus_current_thread_runs_tables();
+// True once for the active canvas row's own child and the exact time slice it received.
+bool nodus_current_thread_forwards_tick(void* child, double dt);
 // A canvas's own scheduler, and its sim frame skip setting and frame count (canvas_abi_nesting.inl).
 ThreadManager* canvas_thread_manager(GP_CanvasContext* canvas);
 void canvas_sim_frame_state(GP_CanvasContext* canvas, int* out_skip_count, uint64_t* out_tick);
@@ -132,6 +137,7 @@ inline ToolStackSpec module_tool_stack_spec(ModuleToolKind tool) {
 
 class ThreadManager {
 public:
+    const std::shared_ptr<nodus::TickPulse>& frames() const { return frames_; }
     enum class Mode : int32_t {
         FreeSpinning = 0,
         Scheduled = 1,
@@ -158,12 +164,17 @@ public:
             int32_t module_skip = 0; // 1 = skip entire module (no tool/table work)
             int32_t exec_skip_count = 0; // number of frames to skip between executions (0 = every frame)
             ExecMode exec_mode = ExecMode::Pooled;
+            int32_t free_clock = 0;      // a Free table's clock (canvas_abi.h gp_canvas_set_module_free_clock)
+            std::shared_ptr<const nodus::ClockSource> clock_source;   // what a linked clock follows
             ModuleStackContract stack_contract = ModuleStackContract::Opaque;
             uint8_t stack_loopback = 0;  // 1 = the table keeps its stack from tick to tick (GraphRuntime)
             uint8_t empty_input = 0;     // scheduled tick, an empty input edge: 0 = reads zero, 1 = the table waits
             std::shared_ptr<nodus::TableObject> object;  // the table's object when it has a class (GraphRuntime)
             std::shared_ptr<nodus::StackAddressing> addressing;  // row addressing, null = off (stack_address.h)
             std::shared_ptr<nodus::StackLoopbackState> loopback;  // loopback options, null = plain (stack_loopback.h)
+            std::shared_ptr<nodus::RowGuard> guard;               // null = none (row_guard.h)
+            std::pair<int32_t, int32_t> stress;                   // level and budget of the jobs it hands out (graph_policy.h Table)
+            std::shared_ptr<nodus::RowBatch> batch;               // null = as its rows are built (row_batch.h)
             std::shared_ptr<nodus::PortEmptyState> port_empty;    // per port empty settings, null = the table's (port_empty.h)
         };
 
@@ -366,9 +377,14 @@ private:
 
     void run_loop();
     void run_scheduled_tick(const TickRequest& req, bool preserve_free_tables = false);
-    void execute_module_iteration(const TickRequest& req, int mod_idx);
+    void execute_module_iteration(const TickRequest& req, int mod_idx, bool channels_checked = false, bool again = false);
+    // The rest of a table's batch after its run of this tick (row_batch.h).
+    void run_again(const TickRequest& req, int mod_idx);
     void start_free_workers(const TickRequest& req);
     void stop_free_workers();
+public:
+    bool free_workers_running() const { return free_running_.load(std::memory_order_acquire); }
+private:
     bool free_request_matches(const TickRequest& req) const;
     bool free_tables_have_pending_ops(const TickRequest& req) const;
     void ensure_pool_workers(size_t count);
@@ -381,8 +397,27 @@ private:
     std::atomic<size_t> parallel_worker_limit_{0}; // 0 selects the existing automatic limit.
     std::atomic<bool> running_{false};
     std::thread worker_;
+    uint64_t free_wire_revision_{};
     std::vector<std::thread> free_workers_;
+    std::vector<std::shared_ptr<std::atomic<uint64_t>>> free_wakes_;
     std::shared_ptr<TickRequest> free_request_;
+    // A new time slice does not change a Free lane's wiring or thread ownership.
+    std::atomic<double> free_dt_{0.0};
+    // This canvas's ticks, for the Free tables that follow them, here or in another canvas.
+    std::shared_ptr<nodus::TickPulse> frames_ = std::make_shared<nodus::TickPulse>();
+    // Per module, what a table that follows a clock has been given of it. A worker writes its own slot, the manager
+    // reads them with the workers joined.
+    struct FreeServed {
+        nodus::ClockSource source;
+        uint64_t count = 0;
+        double time = 0.0;
+        std::chrono::steady_clock::time_point at{};
+    };
+    std::vector<FreeServed> free_served_;
+    struct FreePeriod { std::chrono::steady_clock::time_point last{}, next{}; };
+    std::vector<FreePeriod> free_periods_;           // each table with a period of its own: when it last ran and is next due, kept across a restart of the workers
+    // Ends the sleep of the tables on a period of their own.
+    std::shared_ptr<class FreePeriodStop> free_period_stop_;
     std::atomic<bool> free_running_{false};
 
     // Parallel module lanes persist across ticks. The manager publishes one

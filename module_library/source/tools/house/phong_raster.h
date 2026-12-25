@@ -19,6 +19,8 @@
 //   a still order on the stack, a U8 tensor of "key value" lines (width, height, exposure), is an HDR still: the row draws
 //     it at that resolution and pushes the image as BMP file bytes (a U8 tensor) for the save row, and sends the 640x360
 //     scene-linear preview on row port 4 (HdrStillPreview).
+//   a still order with "projection panorama", "eye x y z", and a 2:1 width/height captures six square perspectives
+//     in the Studio scene, stitches their linear pixels, and applies one HDR normalization to the surround image.
 // Frames leave on row ports 0..3, one per video feed (player, studio, map, slime), as pixels: one token each, the handle of
 // a U8 tensor [height, width, 4] (RGBA, top row first), so the video matrix, the VCR and the antenna transmitter carry the
 // picture itself.
@@ -34,9 +36,10 @@
 // 120, scaling that group's Light gain), 34 light sources (text lines: "profile" "group", Light's own list; the scene's derived list is
 // used only until it arrives). The camera feeds read view slot feed+1 and draw at the request's size; video_width and
 // video_height are not used by them.
-// Settings (magic 'HPRR', version 2): the Phong addresses and glyphs (PhongSettings), the built-in room's geometry file
+// Settings (magic 'HPRR', version 4): the Phong addresses and glyphs (PhongSettings), the built-in room's geometry file
 // (float32 position + normal, six floats a vertex; empty: the row's built-in test room, drawn only when no scene is in), the
-// shaders' folder, the still's default size, the video feeds' size, the multisample count, and the slime's material.
+// shaders' folder, the still's default size, the video feeds' size, the multisample count, the slime's material, the
+// preview panorama and whether its paired VCR records carry the environment used for the draw.
 #include "house/phong_board.h"
 #include "house/slime_frame.h"
 #include "row_settings.h"
@@ -56,9 +59,13 @@ struct PhongRasterSettings {
     std::uint32_t video_width{1280}, video_height{720};    // the feeds' size
     std::uint32_t samples{4};                              // multisampling of the live feeds (0: none)
     std::int32_t slime_material{-1};                       // the slime's Phong material (earth_wire_green's)
+    bool preview_panorama{};                              // coarse spherical first pass, preserving the full HDR still lane
+    std::uint8_t record_environment{};                     // paired VCR exposure records carry the draw's heavens
+    std::string render_package_identity;                  // retained authored assets used by the file rows
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        if (!house::open_settings(w,house::magic("HPRR"),2)) return false;
+        const auto version=render_package_identity.empty()?4u:5u;
+        if (!house::open_settings(w,house::magic("HPRR"),version)) return false;
         std::vector<std::uint8_t> base;
         // The Phong settings are their own record; its bytes lead, sized.
         struct Sink final : OutputArchive {
@@ -70,17 +77,23 @@ struct PhongRasterSettings {
             }
         } sink{base};
         if (!phong.serialize(sink)) return false;
-        w(base)(geometry)(shaders)(still_width)(still_height)(video_width)(video_height)(samples)(slime_material);
+        w(base)(geometry)(shaders)(still_width)(still_height)(video_width)(video_height)(samples)(slime_material)(preview_panorama)(record_environment);
+        if(version>=5)w(render_package_identity);
         return w.ok;
     }
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
-        if (!house::open_settings(r,house::magic("HPRR"),2)) return false;
+        std::uint32_t magic{},version{};
+        if (!r(magic)(version).ok || magic!=house::magic("HPRR") || version<2 || version>5) return false;
         std::vector<std::uint8_t> base;
         PhongRasterSettings s;
         r(base)(s.geometry)(s.shaders)(s.still_width)(s.still_height)(s.video_width)(s.video_height)(s.samples)(s.slime_material);
+        if(version>=3)r(s.preview_panorama);
+        if(version>=4)r(s.record_environment);
+        if(version>=5)r(s.render_package_identity);
         if (!r.ok || s.still_width < 1 || s.still_height < 1 || s.still_width > 8192 || s.still_height > 8192 ||
-            s.video_width < 1 || s.video_height < 1 || s.video_width > 8192 || s.video_height > 8192 || s.samples > 16) return false;
+            s.video_width < 1 || s.video_height < 1 || s.video_width > 8192 || s.video_height > 8192 || s.samples > 16 ||
+            s.record_environment>2 || (version>=5 && s.render_package_identity.size()!=64)) return false;
         struct Source final : InputArchive {
             const std::vector<std::uint8_t>& bytes;
             std::size_t at{};
@@ -99,7 +112,9 @@ struct PhongRasterSettings {
 };
 
 // The picture of one draw: the camera and the exposure.
-struct PhongRasterView { double eye[3]{0.,1.5,5.}, direction[3]{0.,0.,-1.}, fov{50.}, exposure{1.}; };
+// shader: a PhongShader (phong_board.h). Marble Studio Phong gives the scene-linear picture; another gives the picture
+// a live feed set to it shows, where the shader folder carries the live shaders, and Marble Studio Phong's where not.
+struct PhongRasterView { double eye[3]{0.,1.5,5.}, direction[3]{0.,0.,-1.}, fov{50.}, exposure{1.}; int shader{}, marks{}; bool full_shadows{}; };
 
 // What the row's scene ports bring, for a host or a test that draws one frame itself.
 struct PhongRasterScene {

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 
@@ -103,7 +104,12 @@ bool CanvasContractPorts::declare(GP_CanvasContext* ctx, const std::string& pref
             return fail(error, "contract port: prefix or edge already declared");
     try {
         auto b = std::make_unique<Binding>();
-        b->listener = std::make_unique<ContractListener>(requested_port);
+        // A packaging or verification process may run beside the live house.
+        // Give only that process an ephemeral loopback listener. Serialization
+        // below still records requested_port, so a normal load binds the design.
+        const char* transient=std::getenv("NODUS_TRANSIENT_CONTRACT_PORTS");
+        const bool temporary=transient && transient[0]=='1' && !transient[1];
+        b->listener = std::make_unique<ContractListener>(temporary ? 0 : requested_port);
         ContractNegotiator& negotiator = acquire(prefix, capacity, loan_ticks);
         const std::shared_ptr<bool> alive = b->alive;
         const unsigned long long wkey = scalar_reader_key(desc.a_module, desc.a_contact_idx);

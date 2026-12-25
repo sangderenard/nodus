@@ -1,0 +1,670 @@
+#pragma once
+// The search the graph solver row (graph_solver.cpp) makes for the run settings that make a running graph fastest:
+// each table's run mode, the ticks it skips and the clock it keeps when Free. A cable's declared delay is not tuned:
+// it is the number of packets seeding a loop, and another number is another result (docs/INDEPENDENT_TABLE_MODE.md).
+//
+// Nothing here talks to a graph. `next` names a state to measure, `measured` takes what it gave; the caller applies it.
+#include "graph_policy.h"
+#include "graph_view_model.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <deque>
+#include <map>
+#include <random>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace studio::graph_solver {
+using graph_view::Reading;
+constexpr int leave = nodus::graph_policy::kLeave;
+
+// One table's settings; `leave` keeps what the graph had.
+struct Setting {
+    std::int32_t mode = leave, skip = leave, clock = leave;
+    auto operator<=>(const Setting&) const = default;
+    // It may run less often than the frame. A Free clock is microseconds, but 0 is as its ports allow and 1 once a frame.
+    bool slower() const { return skip > 0 || clock > frame; }
+    static constexpr int feed = 7;   // in `options`: the table's own `Candidate::feed`
+    static constexpr int frame = 16667;
+};
+using State = std::map<int, Setting>;   // by table; a table not named is as the graph had it
+
+struct Candidate {
+    double weight = 0;      // its share of the work, how often it is tried
+    bool may_slow = false;
+    std::vector<int> group; // what it holds, when it holds canvases
+    int feed = 0;           // the clock that follows its busiest path in: a run for each packet, and none without; 0 none
+    std::vector<int> near;  // the tables a path joins it to: where settings are likeliest to act on one another
+};
+
+struct Measure {
+    double cost = 0;        // milliseconds a tick, with the charge for work off the tick
+    double tick = 0;        // milliseconds a tick
+    double response = 0;    // milliseconds from a player's input to the camera that shows it, when players are on
+    double frame = 0;       // milliseconds between the frames they are given
+    double pace = 0;        // metres a second they got, walking
+    bool sound = true;      // everything that was delivered still is
+    std::string why;        // what was not
+};
+
+// ---- the score ---------------------------------------------------------------------------------------------------------
+constexpr double cpu_charge = .1;       // of a millisecond of table work anywhere: work moved off the tick is not free
+constexpr double wait_charge = .5;      // milliseconds for each tick longer a path's packets lie in it: later is slower too
+constexpr double least_share = .85;     // of the least a path carried, or a table ran, a tick before
+constexpr double enough = 20;           // packets or runs in a window, for one path or table to be judged by itself
+
+inline double tick_ms(const Reading& r) {
+    double all = 0;
+    for (const auto& t : r.tables) if (t.canvas == 0) all += t.seconds;
+    return r.ticks > 0 ? 1e3 * all / r.ticks : 0;
+}
+// What the untouched graph does, over several windows: traffic comes in bursts, so each path and table has a range.
+struct Usual {
+    Reading all;                                            // the windows taken together
+    std::vector<double> reads, refused, dropped, waits, runs;   // a tick: the least reads and runs, the most of the rest
+};
+inline double waited(const nodus::canvas_hook::PathReading& r) { return r.reads ? double(r.occupancy_sum) / double(r.reads) : 0; }   // ticks a packet lay there
+template<class Windows> Usual usual(const Windows& windows) {
+    Usual u;
+    for (const Reading& w : windows) {
+        if (w.ticks <= 0) continue;
+        const auto range = [&](std::vector<double>& v, std::size_t n, bool least, auto&& of) {
+            const bool first = v.empty();
+            v.resize(n);
+            for (std::size_t i = 0; i < n; ++i) { const double x = of(i); v[i] = first ? x : least ? std::min(v[i], x) : std::max(v[i], x); }
+        };
+        range(u.reads, w.paths.size(), true, [&](std::size_t i) { return double(w.paths[i].r.reads) / w.ticks; });
+        range(u.refused, w.paths.size(), false, [&](std::size_t i) { return double(w.paths[i].r.refused) / w.ticks; });
+        range(u.dropped, w.paths.size(), false, [&](std::size_t i) { return double(w.paths[i].r.dropped) / w.ticks; });
+        range(u.waits, w.paths.size(), false, [&](std::size_t i) { return waited(w.paths[i].r); });
+        range(u.runs, w.tables.size(), true, [&](std::size_t t) { return double(w.tables[t].runs) / w.ticks; });
+        if (u.all.tables.empty()) { u.all = w; continue; }
+        u.all.run += w.run; u.all.ticks += w.ticks;
+        for (std::size_t t = 0; t < w.tables.size(); ++t) { u.all.tables[t].runs += w.tables[t].runs; u.all.tables[t].seconds += w.tables[t].seconds; }
+        for (std::size_t i = 0; i < w.paths.size(); ++i) {
+            auto& a = u.all.paths[i].r;
+            const auto& b = w.paths[i].r;
+            a.feeds += b.feeds; a.writes += b.writes; a.reads += b.reads; a.bytes += b.bytes; a.refused += b.refused; a.dropped += b.dropped;
+            a.occupancy_sum += b.occupancy_sum;
+        }
+    }
+    return u;
+}
+inline Measure judge(const Reading& now, const Usual& before, const State& state) {
+    Measure m;
+    if (now.ticks <= 0 || before.all.ticks <= 0 || !now.same_graph(before.all)) { m.sound = false; m.why = "no ticks"; return m; }
+    double work = 0;
+    for (const auto& t : now.tables) if (t.kids.empty()) work += t.seconds;
+    m.tick = tick_ms(now);
+    m.cost = m.tick + cpu_charge * 1e3 * work / now.ticks;
+    // Some of what a graph does goes by its ticks and some by the time: a state that ticks faster owes no more a second.
+    const double owed = std::min(now.ticks, now.run * before.all.ticks / before.all.run);
+    double few = 0, few_due = 0;
+    const auto miss = [&](const std::string& what) { if (m.sound) m.why = what; m.sound = false; };
+    for (std::size_t i = 0; i < now.paths.size(); ++i) {
+        const auto& p = now.paths[i].r;
+        const double due = before.reads[i] * owed;
+        const auto name = [&] { return now.tables[std::size_t(now.paths[i].a)].name + " -> " + now.tables[std::size_t(now.paths[i].b)].name; };
+        if (due >= enough) {
+            if (double(p.reads) < least_share * due) miss("fewer packets on " + name());
+            m.cost += wait_charge * std::clamp(waited(p) - before.waits[i], 0., 20.);
+        } else {
+            const double mean = double(before.all.paths[i].r.reads) / before.all.ticks * owed;
+            few += std::min(double(p.reads), mean); few_due += mean;
+        }
+        // Refusals and losses a path had already are its own; new ones are the change's. One whose writer met a full queue
+        // most ticks before meets it as often as it tries, which is more often in a faster state.
+        const auto worse = [&](double a, double most) { return most < .5 && a > enough / 4 && a > 1.5 * most * now.ticks + 4; };
+        if (worse(double(p.refused), before.refused[i]) || (!p.keep && worse(double(p.dropped), before.dropped[i]))) miss("packets refused on " + name());
+    }
+    if (few_due >= enough && few < .3 * few_due) miss("fewer of the rare packets");
+    // A table whose paths were judged may run less often and still deliver. (Owner, 2026-12-23: "it doesn't necessarily matter
+    // if some nodes are visited less often".)
+    std::vector<char> delivers(now.tables.size());
+    for (std::size_t i = 0; i < now.paths.size(); ++i) if (before.reads[i] * owed >= enough) delivers[std::size_t(now.paths[i].a)] = 1;
+    for (std::size_t t = 0; t < now.tables.size(); ++t) {
+        if (delivers[t]) continue;
+        const auto set = state.find(int(t));
+        if (set != state.end() && set->second.slower()) continue;   // judged by what its paths carry
+        const double due = std::min(before.runs[t], 1.) * owed;
+        if (due >= enough && double(now.tables[t].runs) < least_share * due) miss(now.tables[t].name + " runs less");
+    }
+    return m;
+}
+// With players on, the score is what they feel: the wait from an input to the camera that shows it, halfway from the
+// middle one to the slowest tenth, and the time between frames, which are as many as the table on their route that ran
+// least: a table moved off the tick may miss frames the tick does not. The graph's own cost counts for less, so of two states
+// that feel the same the lighter is better. `waits` are every player's in the window, in milliseconds.
+constexpr double work_share = .25;
+inline double response_of(std::vector<double> waits) {
+    if (waits.empty()) return 0;
+    std::sort(waits.begin(), waits.end());
+    const auto at = [&](double share) { return waits[std::min(waits.size() - 1, std::size_t(share * double(waits.size())))]; };
+    return (at(.5) + at(.9)) / 2;
+}
+inline void feel(Measure& m, const Reading& now, const Usual& before, const std::vector<int>& on_route, const std::vector<double>& waits) {
+    m.response = response_of(waits);
+    double frames = now.ticks;
+    for (const int t : on_route) if (before.runs[std::size_t(t)] > .9) frames = std::min(frames, double(now.tables[std::size_t(t)].runs));
+    m.frame = 1e3 * now.run / std::max(frames, 1.);
+    m.cost = m.response + m.frame + work_share * m.cost;
+}
+// A world that runs fast or slow for its players is not the same world, however smooth. `usual` is their pace in it
+// untouched, and `quicker` how many times the ticks a second it has now: a world short of ticks was slow to begin with.
+inline double middle(std::vector<double> v) {
+    if (v.empty()) return 0;
+    std::nth_element(v.begin(), v.begin() + std::ptrdiff_t(v.size() / 2), v.end());
+    return v[v.size() / 2];
+}
+inline double mean(const std::vector<double>& v) {   // of players some of whom may be against a wall
+    double all = 0;
+    for (const double x : v) all += x;
+    return v.empty() ? 0 : all / double(v.size());
+}
+inline void walked(Measure& m, const std::vector<double>& paces, double usual, double quicker = 1) {
+    m.pace = mean(paces);
+    const double share = usual > 0 ? m.pace / usual : 1;
+    if ((share < least_share || share > (2 - least_share) * std::max(quicker, 1.)) && m.sound) { m.sound = false; m.why = "the players do not walk at their usual pace"; }
+}
+// The tables between two, on the shortest ways along the paths and those up to two longer (what a table hands to another
+// and has back), and the tables that hold them. Named by the ends of their names.
+inline std::vector<int> route(const Reading& r, const std::string& from, const std::string& to) {
+    const int n = int(r.tables.size()), far = 1 << 20;
+    const auto named = [&](const std::string& end) {
+        for (int t = 0; t < n; ++t) if (!end.empty() && r.tables[std::size_t(t)].name.ends_with(end)) return t;
+        return -1;
+    };
+    const auto steps = [&](int start, bool along) {
+        std::vector<int> d(std::size_t(n), far);
+        std::deque<int> next;
+        if (start >= 0) { d[std::size_t(start)] = 0; next.push_back(start); }
+        for (; !next.empty(); next.pop_front())
+            for (const auto& p : r.paths) {
+                const int a = along ? p.a : p.b, b = along ? p.b : p.a;
+                if (a == next.front() && d[std::size_t(b)] == far) { d[std::size_t(b)] = d[std::size_t(a)] + 1; next.push_back(b); }
+            }
+        return d;
+    };
+    const int first = named(from), last = named(to);
+    const auto after = steps(first, true), before = steps(last, false);
+    std::vector<int> out;
+    if (first < 0 || last < 0 || after[std::size_t(last)] >= far) return out;
+    std::vector<bool> on(std::size_t(n), false);
+    for (int t = 0; t < n; ++t) on[std::size_t(t)] = after[std::size_t(t)] + before[std::size_t(t)] <= after[std::size_t(last)] + 2;
+    for (bool more = true; more;) {
+        more = false;
+        for (int t = 0; t < n; ++t)
+            for (const int kid : r.tables[std::size_t(t)].kids)
+                for (std::size_t k = std::size_t(r.canvases[std::size_t(kid)]); !on[std::size_t(t)] && k < r.tables.size() && r.tables[k].canvas == kid; ++k)
+                    if (on[k]) on[std::size_t(t)] = more = true;
+    }
+    for (int t = 0; t < n; ++t) if (on[std::size_t(t)]) out.push_back(t);
+    return out;
+}
+// What may be tried, from what the graph did untouched. The root canvas's own tables stay as they are: its tick is the
+// yardstick, and its ports are how the solver is heard. A table is slowed only if every input of it carried something:
+// one that is idle now may be a control nobody is touching, and slowing it would be felt only when somebody does.
+// Those on the players' route matter for the wait they add, whatever they cost, and are never slowed.
+inline std::vector<Candidate> candidates(const Reading& r, const std::vector<int>& on_route = {}) {
+    std::vector<Candidate> out(r.tables.size());
+    std::vector<int> ins(r.tables.size()), idle(r.tables.size()), outs(r.tables.size());
+    std::vector<std::uint64_t> busiest(r.tables.size());
+    for (const auto& p : r.paths) {
+        ++ins[std::size_t(p.b)];
+        if (!p.r.metered || !p.r.reads) ++idle[std::size_t(p.b)];
+        if (p.r.reads) ++outs[std::size_t(p.a)];
+        if (p.a != p.b && !p.inst && p.canvas >= -1 && p.r.writes > busiest[std::size_t(p.b)]) {
+            busiest[std::size_t(p.b)] = p.r.writes;
+            out[std::size_t(p.b)].feed = nodus::graph_policy::follow_path(p.canvas, p.index);
+        }
+        if (p.a != p.b) { out[std::size_t(p.a)].near.push_back(p.b); out[std::size_t(p.b)].near.push_back(p.a); }
+    }
+    double all = 1e-12;
+    for (const auto& t : r.tables) if (t.kids.empty()) all += t.seconds;
+    for (std::size_t t = r.tables.size(); t-- > 0;) {
+        const auto& of = r.tables[t];
+        if (of.canvas == 0) continue;
+        auto& c = out[t];
+        if (!of.runs) continue;   // asleep: a fused unit does its work, or it is paused
+        c.weight = std::sqrt(of.seconds / all) + 1e-3;
+        c.may_slow = of.kids.empty() && ins[t] > 0 && !idle[t] && outs[t] > 0;
+        for (const int kid : of.kids)
+            for (std::size_t k = std::size_t(r.canvases[std::size_t(kid)]); k < r.tables.size() && r.tables[k].canvas == kid; ++k) {
+                c.group.push_back(int(k));
+                c.group.insert(c.group.end(), out[k].group.begin(), out[k].group.end());
+            }
+    }
+    for (const int t : on_route) if (out[std::size_t(t)].weight > 0) { out[std::size_t(t)].weight += .25; out[std::size_t(t)].may_slow = false; }
+    return out;
+}
+
+// The path the untouched graph now has packets refused on, more than it ever had before the trials, or none: a trial's
+// undoing puts the settings back, not always what they stopped.
+inline std::string broken(const Usual& before, const Usual& now) {
+    if (now.all.ticks <= 0 || !now.all.same_graph(before.all)) return {};
+    for (std::size_t i = 0; i < now.all.paths.size(); ++i) {
+        const auto& p = now.all.paths[i];
+        if (double(p.r.refused) / now.all.ticks > 1.5 * before.refused[i] + .2)
+            return now.all.tables[std::size_t(p.a)].name + " -> " + now.all.tables[std::size_t(p.b)].name;
+    }
+    return {};
+}
+
+// ---- the search --------------------------------------------------------------------------------------------------------
+// Settings in different places act on one another, so the best state is not reached by keeping whatever helped by itself.
+// Populations of states evolve side by side on their own islands. A child is a parent with settings of tables joined by
+// paths changed together, given back or their delays moved by any amount, or regions of two parents joined; it lives if it
+// is no worse than the worst of its island. An island that gets nowhere is settled again. The best is replaced only by a
+// state that beat it over several readings, so the wandering costs it nothing.
+//
+// Every state is measured between two readings of the best, so a graph that drifts drifts for both.
+class Search {
+public:
+    static constexpr Setting options[]{{1, 0, leave}, {3, 0, 1}, {0, 0, leave}, {2, 0, leave}, {3, 0, 0}, {leave, 1, leave},
+                                       {leave, 3, leave}, {leave, 7, leave}, {3, 0, Setting::feed}, {3, 0, 33333}, {3, 0, 100000}, {3, 0, 4000}};
+    static constexpr int kinds = int(std::size(options)), islands = 4, crowd = 8;
+    static constexpr int greedy = 4, greedy_most = 6;   // Free as its ports allow keeps a core busy: never many at once
+    static constexpr double least_delay = 200, most_delay = 1e6;   // microseconds
+
+    Search(std::vector<Candidate> tables, std::uint64_t seed, std::vector<State> start = {}) : tables_(std::move(tables)), random_(seed) {
+        for (std::size_t t = 0; t < tables_.size(); ++t) if (tables_[t].weight > 0) order_.push_back(int(t));
+        heaviest(order_);
+        for (const int t : order_) fed_ |= tables_[std::size_t(t)].feed != 0;
+        for (auto& i : island_) { i.members = {{{}, 0, 4}}; broad(i); }
+        // Earlier searches' states have to prove themselves again.
+        for (std::size_t n = 0; n < start.size(); ++n) island_[n % islands].arrivals.push_back(std::move(start[n]));
+        choose();
+        now_ = Now::reference;
+    }
+    // A state somebody else thinks worth a trial: it takes its turn, and has to prove itself as any other.
+    void suggest(State s) {
+        for (auto it = s.begin(); it != s.end();) it = it->first < 0 || std::size_t(it->first) >= tables_.size() || tables_[std::size_t(it->first)].weight <= 0 ? s.erase(it) : std::next(it);
+        auto& to = island_[suggested_++ % islands].arrivals;
+        if (!s.empty() && to.size() < 4) to.push_back(std::move(s));
+    }
+    // The state to measure now.
+    const State& next() const { return now_ == Now::reference ? against() : trying_.state; }
+    bool on_reference() const { return now_ == Now::reference; }
+    void measured(const Measure& m) {
+        ++windows_;
+        if (done_) return;
+        if (now_ == Now::reference) {
+            const double before = last_;
+            last_ = m.cost;
+            if (before > 0) { drift_.push_back(std::fabs(m.cost - before) / m.cost); if (drift_.size() > 40) drift_.pop_front(); }
+            if (open_) pair((trial_cost_ - (before > 0 ? (before + m.cost) / 2 : m.cost)) / m.cost);
+            if (!done_) now_ = Now::candidate;
+            return;
+        }
+        // Traffic has its lulls: a state that looks much faster is not turned down for one of them.
+        if (!m.sound && m.cost > 0 && m.cost < .9 * last_ && lulls_++ < (job_ == Job::finish ? 2 : 1)) return;
+        if (!m.sound) { why_ = m.why; settle(false); return; }
+        // Plainly worse than its parent: no second look.
+        if (job_ == Job::breed && differences_.empty() && !arrived_ && m.cost / last_ - 1 > std::expm1(parent_) + 2.5 * noise()) { why_ = "slower"; settle(false); return; }
+        trial_cost_ = m.cost;
+        open_ = true;
+        now_ = Now::reference;
+    }
+    // The time is up. The best first sheds what it does not need: groups of its settings are taken back, and stay so when
+    // it is no slower without them. Then it is measured against the untouched graph, `pairs` times.
+    void finish() {
+        if (ending_) return;
+        ending_ = true;
+        drop();
+        std::map<Setting, std::vector<int>> alike;
+        for (const auto& [t, s] : best_) alike[s].push_back(t);
+        // The many light ones first, nine tenths at a time.
+        for (auto& [s, on] : alike)
+            for (heaviest(on); !on.empty();) {
+                const auto from = std::ptrdiff_t(on.size() / 10);
+                shed_.emplace_back(on.begin() + from, on.end());
+                on.resize(std::size_t(from));
+            }
+        shed();
+    }
+    bool finishing() const { return ending_; }
+    bool done() const { return done_; }
+    const State& best() const { return best_; }
+    double gain() const { return gain_; }           // the share of the untouched graph's cost saved, once done
+    double doubt() const { return doubt_; }         // its standard error
+    int tried() const { return tried_; }
+    int kept() const { return kept_; }              // times the best was replaced
+    int restarts() const { return restarts_; }      // times an island was settled again
+    int windows() const { return windows_; }
+    const std::string& why() const { return why_; }
+    double noise() const {                          // of one reading, as a share of it
+        if (drift_.size() < 4) return .04;
+        std::vector<double> d(drift_.begin(), drift_.end());
+        std::nth_element(d.begin(), d.begin() + std::ptrdiff_t(d.size() / 2), d.end());
+        return std::max(.003, d[d.size() / 2] / .954);   // the median of |a - b| for two normal readings
+    }
+
+private:
+    enum class Now { reference, candidate };
+    enum class Job { breed, shed, finish };
+    struct Move { State state; int kind; std::vector<int> on; };
+    struct One { State state; double fit; int looks; };     // fit: the logarithm of its cost over the best's
+    struct Island { std::vector<One> members; std::deque<Move> queue; std::deque<State> arrivals; int idle = 0; };
+    static constexpr int pairs = 8, looks = 7, patience = 60, sheds = 160;
+    std::vector<Candidate> tables_;
+    std::vector<int> order_;
+    std::mt19937_64 random_;
+    State base_, best_;
+    Island island_[islands];
+    int at_{};
+    std::size_t suggested_{};
+    bool fed_{};             // some table has a path in to follow
+    bool arrived_{};
+    double parent_{};        // the fit of what is tried's parent
+    Move trying_;
+    Job job_ = Job::breed;
+    Now now_ = Now::reference;
+    bool open_{}, done_{}, ending_{};
+    std::deque<std::vector<int>> shed_;
+    int shed_until_{};
+    double last_{}, trial_cost_{}, gain_{}, doubt_{};
+    std::vector<double> differences_;
+    std::deque<double> drift_;
+    double wins_[kinds]{}, tries_[kinds]{};
+    int tried_{}, kept_{}, windows_{}, restarts_{}, lulls_{};
+    std::string why_;
+
+    double chance() { return std::uniform_real_distribution<double>(0, 1)(random_); }
+    const State& against() const { return job_ == Job::finish ? base_ : best_; }
+    void heaviest(std::vector<int>& of) const {
+        std::stable_sort(of.begin(), of.end(), [&](int a, int b) { return tables_[std::size_t(a)].weight > tables_[std::size_t(b)].weight; });
+    }
+    std::vector<int> allowed(const std::vector<int>& of, int kind) const {
+        std::vector<int> out;
+        if (kind == greedy && of.size() > greedy_most) return out;
+        for (const int t : of) if (tables_[std::size_t(t)].weight > 0 && (options[kind].clock != Setting::feed || tables_[std::size_t(t)].feed) && (!options[kind].slower() || tables_[std::size_t(t)].may_slow)) out.push_back(t);
+        return out;
+    }
+    void put(State& s, int table, int kind) const {
+        auto& at = s[table];
+        const auto& o = options[kind];
+        const bool follows = o.clock == Setting::feed;
+        if (follows && !tables_[std::size_t(table)].feed) return;
+        if (o.mode != leave) { at.mode = o.mode; at.clock = follows ? tables_[std::size_t(table)].feed : o.clock; }
+        if (o.skip != leave) at.skip = o.skip;
+    }
+    State with(State s, const std::vector<int>& on, int kind) const { for (const int t : on) put(s, t, kind); return s; }
+    // Every table at once for each kind, in an order of the island's own; one that fails goes on by halves.
+    void broad(Island& i) {
+        for (int k = 0; k < kinds; ++k) if (auto all = allowed(order_, k); !all.empty()) i.queue.push_back({{}, k, std::move(all)});
+        if (&i != &island_[0]) std::shuffle(i.queue.begin(), i.queue.end(), random_);
+    }
+    double share(const Move& m) const {
+        double all = 0;
+        for (const int t : m.on) all += tables_[std::size_t(t)].weight * tables_[std::size_t(t)].weight;
+        return all;
+    }
+    // Half of a group's work, spread along the paths from its heaviest table, and the rest: what is joined stays together.
+    std::pair<std::vector<int>, std::vector<int>> halves(const std::vector<int>& on) const {
+        std::set<int> left(on.begin(), on.end());
+        std::vector<int> one, other;
+        const auto work = [&](int t) { return tables_[std::size_t(t)].weight * tables_[std::size_t(t)].weight; };
+        double all = 0, got = 0;
+        for (const int t : on) all += work(t);
+        for (std::size_t next = 0; left.size() > 1 && (one.empty() || got < all / 2); ++next) {
+            int t = -1;
+            if (next < one.size()) {
+                for (const int n : tables_[std::size_t(one[next])].near)
+                    if (left.size() > 1 && left.erase(n)) { one.push_back(n); got += work(n); }
+                continue;
+            }
+            for (const int n : on) if (left.count(n)) { t = n; break; }
+            left.erase(t); one.push_back(t); got += work(t);
+            --next;
+        }
+        for (const int t : on) if (left.count(t)) other.push_back(t);
+        heaviest(one);
+        return {one, other};
+    }
+    static void mean(const std::vector<double>& d, double& m, double& error) {
+        m = 0;
+        for (const double x : d) m += x / double(d.size());
+        double s = 0;
+        for (const double x : d) s += (x - m) * (x - m);
+        error = d.size() > 1 ? std::sqrt(s / double(d.size() - 1) / double(d.size())) : 1e9;
+    }
+    void pair(double difference) {
+        open_ = false;
+        differences_.push_back(difference);
+        double m, e;
+        mean(differences_, m, e);
+        const int n = int(differences_.size());
+        if (job_ == Job::finish) {
+            gain_ = -m; doubt_ = e;
+            done_ = n >= pairs;
+            return;
+        }
+        if (job_ == Job::shed) {
+            // A hundredth slower is no slower, for one setting less to trust.
+            const double spread = std::max(n > 1 ? e : 0, noise() * 1.22 / std::sqrt(double(n)));
+            if (m > .01 + 2 * spread || n >= 6) settle(m < .01);
+            else if (n >= 3 && m < .01 - spread) settle(true);
+            return;
+        }
+        // Few differences understate their own spread: it is never taken as less than the readings' noise.
+        e = std::max(e > 1e8 ? 0 : e, noise() * 1.22 / std::sqrt(double(n)));
+        // It may be the new best: that takes three differences at the least, and to be well clear of chance.
+        if (n >= 3 && m < -2.6 * e) { settle(true); return; }
+        if (m < -(n >= 3 ? .8 : 0.) * e && n < looks) return;
+        // Otherwise only its place among the island's is wanted, and whether what was changed helped its parent.
+        const double over = std::log1p(std::max(m, -.95)) - parent_;
+        if (n == 1 && over < 0 && over > -1.5 * e) return;
+        settle(false);
+    }
+    void drop() { open_ = false; lulls_ = 0; differences_.clear(); last_ = 0; }
+    void settle(bool yes) {
+        double m = 0, e = 0;
+        if (!differences_.empty()) mean(differences_, m, e);
+        const int seen = int(differences_.size());
+        const auto job = job_;
+        if (job == Job::finish) { why_ = why_.empty() ? "not sound" : why_; done_ = true; gain_ = 0; best_.clear(); return; }
+        ++tried_;
+        lulls_ = 0;
+        open_ = false;
+        differences_.clear();
+        if (job == Job::shed) {
+            if (yes) best_ = trying_.state;
+            else if (trying_.on.size() > 1) {
+                auto [one, other] = halves(trying_.on);
+                shed_.push_back(std::move(one));
+                shed_.push_back(std::move(other));
+            }
+            const double stands = yes ? 0 : last_;   // the best's own reading, when it is still the best
+            shed();
+            if (job_ == Job::shed && stands > 0) { last_ = stands; now_ = Now::candidate; }
+            return;
+        }
+        auto& i = island_[at_];
+        const double fit = std::log1p(std::max(m, -.95));
+        if (seen || yes) {
+            if (!arrived_) { tries_[trying_.kind] += 1; wins_[trying_.kind] += fit < parent_ - .5 * noise(); }
+            const auto same = std::find_if(i.members.begin(), i.members.end(), [&](const One& x) { return x.state == trying_.state; });
+            const auto worst = std::max_element(i.members.begin(), i.members.end(), [](const One& a, const One& b) { return a.fit < b.fit; });
+            const bool ahead = std::all_of(i.members.begin(), i.members.end(), [&](const One& x) { return fit < x.fit; });
+            if (same != i.members.end()) { same->fit = (same->fit * same->looks + fit * seen) / (same->looks + seen); same->looks += seen; }
+            else if (int(i.members.size()) < crowd) i.members.push_back({trying_.state, fit, seen});
+            else if (fit < worst->fit) *worst = {trying_.state, fit, seen};
+            i.idle = ahead ? 0 : i.idle + 1;
+        } else if (!arrived_) { tries_[trying_.kind] += 1; ++i.idle; }
+        // A group that did not help as a whole may hold some that do.
+        if (!arrived_ && !(seen && fit < parent_ - .5 * noise()) && trying_.on.size() > 1 && i.queue.size() < 64) {
+            auto [one, other] = halves(trying_.on);
+            i.queue.push_back({{}, trying_.kind, std::move(one)});
+            i.queue.push_back({{}, trying_.kind, std::move(other)});
+            std::stable_sort(i.queue.begin(), i.queue.end(), [&](const Move& a, const Move& b) { return share(a) > share(b); });
+        }
+        if (yes) {   // the new best is what all are measured against
+            best_ = trying_.state;
+            ++kept_;
+            why_.clear();
+            for (auto& any : island_) for (auto& x : any.members) x.fit -= fit;
+        }
+        at_ = (at_ + 1) % islands;
+        const double stands = yes ? 0 : last_;
+        choose();
+        // The best's own reading still stands when the best has not changed.
+        last_ = stands;
+        now_ = stands > 0 ? Now::candidate : Now::reference;
+    }
+    void shed() {
+        if (!shed_until_) shed_until_ = windows_ + sheds;
+        while (!shed_.empty() && windows_ < shed_until_) {
+            Move m{best_, 0, std::move(shed_.front())};
+            shed_.pop_front();
+            for (const int t : m.on) m.state.erase(t);
+            if (m.state.empty() || m.state == best_) { if (m.on.size() > 1) { auto [one, other] = halves(m.on); shed_.push_back(std::move(one)); shed_.push_back(std::move(other)); } continue; }
+            job_ = Job::shed;
+            trying_ = std::move(m);
+            last_ = 0;
+            now_ = Now::reference;
+            return;
+        }
+        job_ = Job::finish;
+        drop();
+        trying_ = {best_, 0, {}};
+        now_ = Now::reference;
+        done_ = best_.empty();
+    }
+    int some(const std::vector<int>& of) {
+        double all = 0;
+        for (const int t : of) all += tables_[std::size_t(t)].weight;
+        double at = chance() * all;
+        for (const int t : of) if ((at -= tables_[std::size_t(t)].weight) <= 0) return t;
+        return of.back();
+    }
+    int some_kind() {   // what has worked is tried more, nothing is given up
+        double all = 0, p[kinds];
+        for (int k = 0; k < kinds; ++k) all += p[k] = options[k].clock == Setting::feed && !fed_ ? 0 : (wins_[k] + .5) / (tries_[k] + 2);
+        double at = chance() * all;
+        for (int k = 0; k < kinds; ++k) if ((at -= p[k]) <= 0) return k;
+        return 0;
+    }
+    // Tables joined by paths, spreading from one.
+    std::vector<int> patch(int from, std::size_t most) {
+        std::vector<int> on{from};
+        for (std::size_t tries = 0; on.size() < most && tries < 4 * most; ++tries) {
+            const auto& near = tables_[std::size_t(on[std::size_t(chance() * double(on.size()))])].near;
+            if (near.empty()) continue;
+            const int t = near[std::size_t(chance() * double(near.size()))];
+            if (tables_[std::size_t(t)].weight > 0 && std::find(on.begin(), on.end(), t) == on.end()) on.push_back(t);
+        }
+        return on;
+    }
+    static void copy(State& to, const State& from, int table) {
+        const auto at = from.find(table);
+        if (at == from.end()) to.erase(table); else to[table] = at->second;
+    }
+    // Regions of another state in place of its own.
+    void cross(State& to, const State& other, int regions) {
+        for (int n = 0; n < regions; ++n) for (const int t : patch(some(order_), 12)) copy(to, other, t);
+    }
+    // One of an island's, the fitter the likelier; one seen once has to look better for it.
+    const One& parent(const Island& i) {
+        const One* chosen = nullptr;
+        const auto worth = [&](const One& x) { return x.fit + .7 * noise() / std::sqrt(double(std::max(x.looks, 1))); };
+        for (int n = 0; n < 3; ++n) {
+            const auto& x = i.members[std::size_t(chance() * double(i.members.size()))];
+            if (!chosen || worth(x) < worth(*chosen)) chosen = &x;
+        }
+        return *chosen;
+    }
+    // Settled again: from nothing, from the best with part of it undone, or from the best with regions of the others'.
+    void restart(Island& i) {
+        ++restarts_;
+        i = {};
+        broad(i);
+        i.members = {{{}, best_.empty() ? 0 : 1., 1}};
+        if (best_.empty() || chance() < .3) return;
+        for (int n = 0; n < 3; ++n) {
+            State to = best_;
+            if (n) cross(to, parent(island_[std::size_t(chance() * islands)]).state, 12);
+            else for (auto it = to.begin(); it != to.end();) it = chance() < .6 ? std::next(it) : to.erase(it);
+            i.arrivals.push_back(std::move(to));
+        }
+    }
+    // A delay is a number: it moves by a share of itself, either way, and is no longer than the table may wait.
+    void move_delay(State& s, int table, double by) {
+        const bool slow = tables_[std::size_t(table)].may_slow;
+        auto& at = s[table];
+        if (at.skip > 0) { at.skip = std::clamp(int(std::lround((at.skip + 1) * std::exp(by))) - 1, 0, 60); return; }
+        const double now = at.mode == 3 && at.clock > 1 ? at.clock : Setting::frame;
+        at = {3, 0, std::int32_t(std::clamp(now * std::exp(by), least_delay, slow ? most_delay : double(Setting::frame)))};
+    }
+    void choose() {
+        now_ = Now::candidate;
+        job_ = Job::breed;
+        arrived_ = false;
+        if (order_.empty()) { trying_ = {}; return; }
+        auto& i = island_[at_];
+        if (i.idle >= patience) restart(i);
+        if (!i.arrivals.empty()) {
+            trying_ = {std::move(i.arrivals.front()), 0, {}};
+            i.arrivals.pop_front();
+            arrived_ = true;
+            parent_ = 1;
+            return;
+        }
+        const auto normal = [&] { return std::normal_distribution<double>()(random_); };
+        for (int n = 0; n < 50; ++n) {
+            const auto& from = parent(i);
+            parent_ = from.fit;
+            Move m{from.state, 0, {}};
+            const double how = chance();
+            if (!i.queue.empty() && how < .5) {
+                auto group = std::move(i.queue.front());
+                i.queue.pop_front();
+                m.kind = group.kind; m.on = std::move(group.on);
+                m.state = with(m.state, m.on, m.kind);
+            } else if (how < .6 && !m.state.empty()) {
+                // Some joined tables back as the graph had them: an earlier choice that is in the way is let go.
+                auto it = m.state.begin();
+                std::advance(it, std::ptrdiff_t(chance() * double(m.state.size())));
+                for (const int t : patch(it->first, 1 + std::size_t(chance() * 4))) m.state.erase(t);
+            } else if (how < .7) {
+                // Two parents, the other often of another island.
+                cross(m.state, parent(island_[chance() < .5 ? std::size_t(at_) : std::size_t(chance() * islands)]).state, 1 + int(chance() * 12));
+            } else if (how < .8) {
+                // Delays moved together: every one the state has, those of joined tables, or new ones.
+                const double by = 1.2 * normal(), which = chance();
+                std::vector<int> has;
+                for (const auto& [t, x] : m.state) if (x.skip > 0 || x.clock > 1) has.push_back(t);
+                if (has.empty() || which < .3) for (const int t : patch(some(order_), 1 + std::size_t(chance() * chance() * 8))) move_delay(m.state, t, by + .2 * normal());
+                else if (which < .6) for (const int t : has) move_delay(m.state, t, by);
+                else for (const int t : patch(has[std::size_t(chance() * double(has.size()))], 1 + std::size_t(chance() * 6))) move_delay(m.state, t, by + .2 * normal());
+                m.kind = kinds - 1;
+            } else if (how < .92) {
+                // Joined tables together, alike or each its own way.
+                const bool alike = chance() < .6;
+                m.kind = some_kind();
+                for (const int t : patch(some(order_), 2 + std::size_t(chance() * chance() * 6))) {
+                    const int k = alike ? m.kind : some_kind();
+                    if (!options[k].slower() || tables_[std::size_t(t)].may_slow) put(m.state, t, k);
+                }
+            } else {
+                const int first = some(order_);
+                m.kind = some_kind();
+                std::vector<int> on{first};
+                if (chance() < .4) on.insert(on.end(), tables_[std::size_t(first)].group.begin(), tables_[std::size_t(first)].group.end());
+                for (int more = int(chance() * 6) - 2; more > 0; --more) on.push_back(some(order_));   // and any others, joined or not
+                std::sort(on.begin(), on.end());
+                on.erase(std::unique(on.begin(), on.end()), on.end());
+                m.on = allowed(on, m.kind);
+                heaviest(m.on);
+                m.state = with(std::move(m.state), m.on, m.kind);
+            }
+            if (m.state == from.state) continue;
+            trying_ = std::move(m);
+            return;
+        }
+        trying_ = {parent(i).state, 0, {}};
+    }
+};
+}  // namespace studio::graph_solver

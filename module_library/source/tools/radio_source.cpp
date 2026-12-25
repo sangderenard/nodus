@@ -103,10 +103,10 @@ public:
         left_.assign(n, 0.0f); right_.assign(n, 0.0f);
         config_token_ = radio_words_tensor(config);
         work_token_ = radio_words_tensor(work);
-        if (config_token_ && work_token_) shared_->current_frame = &frame_;
+        frame_token_ = radio_frame_tensor();
     }
     void shutdown() override {
-        if (shared_ && shared_->current_frame == &frame_) shared_->current_frame = nullptr;
+        if (frame_token_) { nodus_tensor_destroy(frame_token_); frame_token_ = 0; }
         if (config_token_) { nodus_tensor_destroy(config_token_); config_token_ = 0; }
         if (work_token_) { nodus_tensor_destroy(work_token_); work_token_ = 0; }
         decoder_.stop();
@@ -124,7 +124,7 @@ public:
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             ctx.succeeded = false; return;
         }
-        if (!scope_ || !config_token_ || !work_token_ || !ctx.stack.raw) {
+        if (!scope_ || !config_token_ || !work_token_ || !frame_token_ || !ctx.stack.raw) {
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
             ctx.succeeded = false;
             return;
@@ -258,6 +258,8 @@ public:
         frame_.rms = static_cast<float>(std::sqrt(power / n));
         if (nodus_tensor_write(work_token_, 9 * sizeof(uint64_t),
                 &frame_.captured_frames, sizeof(uint64_t)) != sizeof(uint64_t) ||
+            !radio_frame_write(frame_token_, frame_) ||
+            !raw_stack_push_abstract_tensor(*ctx.stack.raw, {frame_token_}) ||
             !raw_stack_push_abstract_tensor(*ctx.stack.raw, {work_token_}) ||
             !raw_stack_push_abstract_tensor(*ctx.stack.raw, {config_token_})) {
             ctx.succeeded = false; return;
@@ -297,7 +299,7 @@ private:
     uint64_t captured_since_fft_ = 0;
     size_t ring_write_ = 0;
     std::vector<float> left_, right_;
-    uint64_t config_token_ = 0, work_token_ = 0;
+    uint64_t config_token_ = 0, work_token_ = 0, frame_token_ = 0;
     RadioFrame frame_{};
 };
 

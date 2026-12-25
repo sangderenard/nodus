@@ -59,7 +59,7 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return stage_ == LightStage::in ? 10 : 5; }
+    int32_t row_port_count() const override { return stage_ == LightStage::in ? 12 : 5; }
     ToolRowPort row_port(int32_t i) const override {
         if (stage_ == LightStage::out) {
             switch (i) {
@@ -80,7 +80,9 @@ public:
         case 6: return {ToolPortKind::Argument,0.f,.25f,"hold",sizeof(std::uint8_t)};
         case 7: return {ToolPortKind::Argument,0.f,.25f,"link",sizeof(std::uint8_t)};
         case 8: return {ToolPortKind::Argument,0.f,.3f,"seed",sizeof(std::uint32_t)};
-        default: return {ToolPortKind::Argument,0.f,.35f,"limits",sizeof(LightLimitControl)};
+        case 9: return {ToolPortKind::Argument,0.f,.35f,"limits",sizeof(LightLimitControl)};
+        case 10: return {ToolPortKind::Argument,0.f,.4f,"branch light levels",8};
+        default: return {ToolPortKind::Argument,0.f,.45f,"emitter readings",8};
         }
     }
     void execute_stack(ToolStackContext& context) override {
@@ -142,6 +144,38 @@ public:
                 value = control.steps ? std::clamp<std::int64_t>(value+control.steps,0,stops-1) : (value+1)%stops;
                 changed = true;
             }
+            if (!c_.sources.empty()) {
+                for (int pin : {10,11}) {
+                    std::uint64_t handle{};
+                    while (port.consume(port.host,pin,&handle,sizeof(handle),&size)) {
+                        if (size != sizeof(handle) || !handle) continue;
+                        NodusTensorDesc desc{};
+                        std::string text;
+                        if (nodus_tensor_describe(handle,&desc)==NODUS_OK && desc.dtype==NODUS_DTYPE_U8 &&
+                            desc.rank==1 && desc.total_bytes<=1024*1024) {
+                            text.resize(std::size_t(desc.total_bytes));
+                            if (nodus_tensor_read(handle,0,text.data(),text.size())!=std::int64_t(text.size())) text.clear();
+                        }
+                        nodus_tensor_destroy(handle);
+                        std::istringstream lines(text);
+                        std::string group,profile;
+                        double gain{};
+                        auto* gains=columns<double>(table,pin==10 ? "branch_light_gain" : "emitter_light_gain",c_.sources.size());
+                        while (lines >> std::quoted(group)) {
+                            if (pin==11 && !(lines >> std::quoted(profile))) break;
+                            if (!(lines >> gain)) break;
+                            if (!std::isfinite(gain) || gain<0.) continue;
+                            for (std::size_t i=0;i<c_.sources.size();++i)
+                                if (c_.sources[i].second==group && (pin==10 || c_.sources[i].first==profile) && gains[i]!=gain) {
+                                    gains[i]=gain;
+                                    *columns<double>(table,"light_mix_due")=1.;
+                                    ++columns<std::int64_t>(table,"source_selection",5)[4];
+                                    changed=true;
+                                }
+                        }
+                    }
+                }
+            }
             changed |= step(table,table_dt(table),sent);
             *columns<double>(table,"light_changed") = changed ? 1. : 0.;
             auto* reply_field = columns<std::int64_t>(table,"light_reply",4);
@@ -159,7 +193,7 @@ private:
             std::copy_n(columns<double>(table,"thermal_next",48),48,columns<double>(table,"temperature",48));
             ready = 0.;
         }
-            if (*columns<double>(table,"light_changed") != 0. && port.can_publish(port.host,0,1)) {
+            if (*columns<double>(table,"light_changed") != 0.) {
                 LightState state{};
                 std::copy_n(columns<double>(table,"adjustments",light_adjustment_count),light_adjustment_count,state.settings.begin());
                 state.phase = *columns<double>(table,"phase");
@@ -175,20 +209,30 @@ private:
                 state.has_reply = reply_field[0] != 0;
                 for (int i = 0; i < 3; ++i) state.reply[std::size_t(i)] = reply_field[1+i];
                 state.revision = ++revision_;
-                port.publish(port.host,0,&state,sizeof(state));
                 lit_state_ = state;
+                state_due_ = true;
                 lighting_due_ = true;
             }
-            if (!c_.sources.empty() && *columns<double>(table,"light_mix_due") != 0. && port.can_publish(port.host,1,1)) {
+            if (state_due_ && port.can_publish(port.host,0,1) && port.publish(port.host,0,&lit_state_,sizeof(lit_state_)))
+                state_due_=false;
+            if (!c_.sources.empty() && *columns<double>(table,"light_mix_due") != 0.) {
                 const auto n = 3*c_.sources.size();
-                const std::uint64_t shape[]{n};
+                const auto* controls = columns<double>(table,"source_mix",n);
+                const auto* branch = columns<double>(table,"branch_light_gain",c_.sources.size());
+                const auto* emitters = columns<double>(table,"emitter_light_gain",c_.sources.size());
+                lit_mix_.assign(controls,controls+n);
+                for (std::size_t i=0;i<c_.sources.size();++i)
+                    lit_mix_[3*i]*=emitters[i]>=0. ? emitters[i] : branch[i];
+                *columns<double>(table,"light_mix_due")=0.;
+                mix_due_=lighting_due_=true;
+            }
+            if (mix_due_ && port.can_publish(port.host,1,1)) {
+                const std::uint64_t shape[]{lit_mix_.size()};
                 auto handle = nodus_tensor_create(NODUS_DTYPE_F64,1,shape);
-                const auto* values = columns<double>(table,"source_mix",n);
-                if (handle && nodus_tensor_write(handle,0,values,n*sizeof(double)) == std::int64_t(n*sizeof(double)) &&
+                const auto bytes=lit_mix_.size()*sizeof(double);
+                if (handle && nodus_tensor_write(handle,0,lit_mix_.data(),bytes) == std::int64_t(bytes) &&
                     port.publish(port.host,1,&handle,sizeof(handle))) {
-                    *columns<double>(table,"light_mix_due") = 0.;
-                    lit_mix_.assign(values,values+n);
-                    lighting_due_ = true;
+                    mix_due_=false;
                 }
                 else if (handle) nodus_tensor_destroy(handle);
             }
@@ -286,6 +330,8 @@ private:
         std::fill_n(columns<double>(table,"temperature",48),48,920.);
         if (!c_.sources.empty()) {
             auto* values = columns<double>(table,"source_mix",3*c_.sources.size());
+            std::fill_n(columns<double>(table,"branch_light_gain",c_.sources.size()),c_.sources.size(),1.);
+            std::fill_n(columns<double>(table,"emitter_light_gain",c_.sources.size()),c_.sources.size(),-1.);
             for (std::size_t i=0; i<c_.sources.size(); ++i) {
                 values[3*i] = 1.;
                 values[3*i+1] = 0.;
@@ -380,7 +426,7 @@ private:
     std::optional<LightKnobs> panel_;
     std::int64_t sequence_{};
     std::uint64_t revision_{};
-    bool started_{}, lighting_due_{};
+    bool started_{}, lighting_due_{}, state_due_{}, mix_due_{};
     LightState lit_state_{};
     std::vector<double> lit_mix_, profile_drawn_;
     std::uint64_t profile_pending_{};

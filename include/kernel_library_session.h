@@ -50,18 +50,33 @@ private:
 class KernelLibrarySession final {
 public:
     explicit KernelLibrarySession(ToolRegistry& registry)
-        :registry_(registry),row_(registry.create("nodus.tensor.state.library")){
-        library_=row_?dynamic_cast<TensorStateLibraryTool*>(row_.get()):nullptr;
-        if(library_)row_->initialize({});
+        :KernelLibrarySession(registry,registry.create("nodus.tensor.state.library"),{}){}
+    // A graph-owned native session may supply its actual library row and
+    // saved configuration. Initialization occurs once, after deserialization.
+    KernelLibrarySession(ToolRegistry& registry,ToolRegistry::Factory::result_type row,
+                         const std::vector<std::uint8_t>& settings):registry_(registry) {
+        auto* library=row?dynamic_cast<TensorStateLibraryTool*>(row.get()):nullptr;
+        if(!library)return;
+        if(!settings.empty()) {
+            MemoryInputArchive input(settings);
+            if(!row->deserialize(input))return;
+        }
+        auto destroy=row.get_deleter();
+        row_=std::shared_ptr<ITool>(row.release(),[destroy](ITool* value) {
+            value->shutdown();
+            destroy(value);
+        });
+        library_=library;
+        row_->initialize({});
     }
     KernelLibrarySession(const KernelLibrarySession&)=delete;
     KernelLibrarySession& operator=(const KernelLibrarySession&)=delete;
     ~KernelLibrarySession(){
-        // Graph/table instances must be destroyed before this owner. Drop
-        // factories before destroying the library referenced by those factories.
+        // Drop factories first. A bound native row retains the actual
+        // library until its own runner/row is destroyed.
         for(auto it=registered_.rbegin();it!=registered_.rend();++it)
             registry_.unregister_tool(*it);
-        if(library_)row_->shutdown();
+
     }
 
     explicit operator bool() const noexcept{return library_!=nullptr;}
@@ -125,6 +140,37 @@ public:
                                             capacity,&registered_);
     }
 
+    // The same session ownership as register_shader, for a native job that
+    // opens its assigned context on the existing volunteer runner lane.
+    using BoundJobFactory=std::function<ToolRegistry::Factory::result_type(TensorStateLibraryTool&)>;
+    bool register_bound_row(const std::string& id,const std::string& name,BoundJobFactory factory) {
+        if(!library_ || id.empty() || !factory || registry_.find(id))return false;
+        ToolRegistry::Entry item;
+        item.id=id;item.name=name;
+        auto* library=library_;
+        auto owner=row_;
+        item.factory=[library,owner,factory=std::move(factory)] {
+            auto instance=factory(*library);
+            if(!instance)return instance;
+            auto destroy=instance.get_deleter();
+            return ToolRegistry::Factory::result_type(instance.release(),[owner,destroy](ITool* value) {
+                destroy(value);
+            });
+        };
+        if(!registry_.register_tool(std::move(item)))return false;
+        registered_.push_back(id);
+        return true;
+    }
+    bool register_bound_gpu_job(const std::string& id,const std::string& name,std::uint64_t program,
+                                std::uint64_t target,BoundJobFactory factory,std::size_t capacity=4) {
+        if(!library_ || id.empty() || !program || !target || target>library_->device_count() ||
+           !factory || !capacity || registry_.find(id) || !register_volunteer_library())return false;
+        if(!register_bound_row(id,name,std::move(factory)))return false;
+        if(!register_volunteer_gpu_row(registry_,id,program,std::size_t(target-1),capacity,&registered_)) {
+            registry_.unregister_tool(id);registered_.pop_back();return false;
+        }
+        return true;
+    }
     bool register_volunteer_cpu(const CpuLawSettings& law, std::size_t capacity=4) {
         return register_volunteer_library() && register_law_program(law, {}, {}) &&
                register_volunteer_cpu_row(registry_, law.id, law.program_id, capacity, &registered_);
@@ -139,10 +185,10 @@ public:
         item.id="nodus.volunteer.library";
         item.name="Volunteer state library";
         item.caps=ToolCaps::None;
-        auto* row=row_.get();
+        auto row=row_;
         item.factory=[row]{
-            return std::unique_ptr<ITool,std::function<void(ITool*)>>(new LibraryRowView(*row),
-                [](ITool* value){delete value;});
+            return ToolRegistry::Factory::result_type(new LibraryRowView(*row),
+                [row](ITool* value){delete value;});
         };
         if(!registry_.register_tool(std::move(item)))return false;
         registered_.push_back("nodus.volunteer.library");
@@ -224,7 +270,7 @@ public:
 
 private:
     ToolRegistry& registry_;
-    ToolRegistry::Factory::result_type row_;
+    std::shared_ptr<ITool> row_;
     TensorStateLibraryTool* library_=nullptr;
     std::vector<std::string> registered_;
 };

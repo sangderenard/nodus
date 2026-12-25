@@ -1,6 +1,4 @@
-// A file as a source: the row whose one duty is to put a file's bytes on its pin as one u8 tensor, each time it runs.
-// Placed in a machine's BIOS (power_latch's flow_if(boot) .. flow_end) it sends the file once each time the machine comes
-// on; the row reads the file when it runs, as a file source's purpose is. Machine code: compiled with STUDIO_MACHINE_ROW.
+// Deliver a file once per renderer session or power-up, retrying on backpressure.
 #pragma once
 
 #include "row_settings.h"
@@ -20,8 +18,7 @@ struct FileSourceSettings {
     }
 };
 
-// The row "file_source", made with no arguments; its settings are a FileSourceSettings. Pin 0: the file out (a u8 tensor
-// handle; one is sent each run it can, and a file that cannot be read sends nothing and the run fails).
+// Pin 0 transfers one U8 tensor handle. Optional pin 1 reports the accepted write.
 ITool* make_file_source();
 
 } // namespace studio::machines

@@ -50,6 +50,20 @@ extern "C" int gp_canvas_row_state_get(GP_CanvasContext* ctx_, int module_idx, i
     return 1;
 }
 
+extern "C" int gp_canvas_row_state_take(GP_CanvasContext* ctx_, int module_idx, int row,
+                                        void (*take)(void* user, const uint8_t* bytes, size_t size), void* user) {
+    auto* c = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!c || !take || module_idx < 0 || row < 0 || module_idx >= static_cast<int>(c->module_plugin_instances.size())) return 0;
+    auto& insts = c->module_plugin_instances[static_cast<size_t>(module_idx)];
+    if (row >= static_cast<int>(insts.size()) || !insts[static_cast<size_t>(row)]) return 0;
+    MemoryOutputArchive state;
+    bool saved = false;
+    try { saved = insts[static_cast<size_t>(row)]->serialize(state); } catch (...) { saved = false; }
+    if (!saved) return 0;
+    take(user, state.bytes.data(), state.bytes.size());
+    return 1;
+}
+
 extern "C" int gp_canvas_row_state_set(GP_CanvasContext* ctx_, int module_idx, int row, const uint8_t* bytes, int size) {
     auto* c = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
     if (!c || module_idx < 0 || row < 0 || size < 0 || (size > 0 && !bytes) ||

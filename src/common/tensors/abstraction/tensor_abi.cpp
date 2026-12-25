@@ -12,6 +12,19 @@
 
 #include <algorithm>
 #include <cstring>
+#include <chrono>
+#include <cstdlib>
+#include <cstdio>
+#include <map>
+#include <mutex>
+#include <unordered_map>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <intrin.h>
+#include <windows.h>
+#endif
 
 #include "canonical_ops.h"
 #include "common/tensors/abstraction/abstract_tensor.h"
@@ -93,6 +106,48 @@ bool wrap_handle(uint64_t handle, Wrapped* out) {
     out->tensor = nodus::tensors::AbstractTensor::wrap(
         to_handle(handle), desc, &backend(), /*owns_handle=*/false);
     return true;
+}
+
+// Optional ownership diagnostics for the C ABI. The arena totals also include
+// native allocations and views. Track live handles by their creation site.
+bool trace_leases() {
+    static const bool on = std::getenv("NODUS_TENSOR_TRACE") != nullptr;
+    return on;
+}
+void trace_lease(uint64_t id, uint64_t bytes, const void* caller) {
+    using Clock = std::chrono::steady_clock;
+    using Site = std::pair<uint64_t, const void*>;
+    static std::mutex mutex;
+    static std::unordered_map<uint64_t, Site> live;
+    static auto next = Clock::now();
+    std::lock_guard lock(mutex);
+    if (!bytes) { live.erase(id); return; }
+    live[id] = {bytes, caller};
+    if (Clock::now() < next) return;
+    next = Clock::now() + std::chrono::seconds(5);
+    NodusArenaStats stats{};
+    nodus_tensor_arena_stats(&stats);
+    std::map<Site,uint64_t> counts;
+    for (const auto& [handle, site] : live) ++counts[site];
+    std::fprintf(stderr, "[tensor trace] arena=%llu leases=%llu allocated=%llu freed=%llu\n",
+                 (unsigned long long)stats.active_leased_bytes,(unsigned long long)stats.active_leases,
+                 (unsigned long long)stats.alloc_calls,(unsigned long long)stats.free_calls);
+    for (auto [site, n] : counts) {
+        if (site.first*n < (8u << 20) && n < 128) continue;
+        char file[1024] = "?";
+        auto offset = reinterpret_cast<uintptr_t>(site.second);
+#if defined(_WIN32)
+        HMODULE module{};
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCSTR>(site.second), &module)) {
+            GetModuleFileNameA(module, file, sizeof(file));
+            offset -= reinterpret_cast<uintptr_t>(module);
+        }
+#endif
+        const char* base = std::strrchr(file, '\\');
+        std::fprintf(stderr, "[tensor trace] %llu x %llu from %s+%llx\n",
+                     (unsigned long long)n,(unsigned long long)site.first,base ? base+1 : file,(unsigned long long)offset);
+    }
 }
 
 }  // namespace
@@ -179,11 +234,20 @@ uint64_t nodus_tensor_create(int32_t dtype, uint32_t rank, const uint64_t* shape
         }
         desc.shape.dims.push_back(static_cast<uint32_t>(extent));
     }
-    return backend().create(desc).id;
+    auto id = backend().create(desc).id;
+    if (id && trace_leases()) {
+#ifdef _MSC_VER
+        trace_lease(id, payload_bytes(desc), _ReturnAddress());
+#else
+        trace_lease(id, payload_bytes(desc), nullptr);
+#endif
+    }
+    return id;
 }
 
 void nodus_tensor_destroy(uint64_t handle) {
     if (handle) {
+        if (trace_leases()) trace_lease(handle, 0, nullptr);
         backend().destroy(to_handle(handle));
     }
 }

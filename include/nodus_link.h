@@ -143,6 +143,7 @@ using contracts::WireSocket;
 // ---- wire constants -------------------------------------------------------------------------------------------------
 constexpr size_t kControlPacketBytes = 256, kControlHeaderBytes = 16, kControlPayloadBytes = 240;
 constexpr size_t kTicketBytes = 128;
+constexpr size_t kSealBytes = 16;                              // what a sealed stream adds to a message (nodus_link_seal.h)
 constexpr size_t kBulkHeaderBytes = 40, kBulkChunkBytes = size_t(1) << 20, kBulkDescriptorBytes = 4096;
 constexpr size_t kBulkMaxStreams = 16;                         // concurrent streams per direction
 constexpr size_t kControlQueuePackets = 1024;                  // each direction
@@ -156,8 +157,11 @@ enum class Channel : uint8_t { Control = 1, Bulk = 2 };
 enum class Role : uint8_t { Host = 1, Dialer = 2 };
 // Contract = one 72-byte contract-negotiator frame (contract_socket.h WireSocket encoding) in the payload: the work
 // market carried over the link (volunteer case a11b5c9b1be74c9b9fb684790f7fd5a3, stage 1).
-enum class ControlKind : uint16_t { Instruction = 1, Api = 2, Metric = 3, Receipt = 4, Contract = 5 };
-enum class BulkKind : uint16_t { Begin = 1, Chunk = 2, End = 3, Abort = 4 };
+// Hub = the two top canvases introducing and watching the cables between them (module_library/source/tools/link_hub.cpp).
+enum class ControlKind : uint16_t { Instruction = 1, Api = 2, Metric = 3, Receipt = 4, Contract = 5, Hub = 6 };
+// Pause and Resume (header only, stream 0) are the receiver's: its buffer is filling, or has room again. A paused sender
+// finishes the tensor it began and begins no other. Sent only to a peer that said it knows them (nodus_link_endpoint.h).
+enum class BulkKind : uint16_t { Begin = 1, Chunk = 2, End = 3, Abort = 4, Pause = 5, Resume = 6 };
 
 using Key = std::array<uint8_t, 32>;
 using LinkId = std::array<uint8_t, 16>;
@@ -277,6 +281,11 @@ public:
     // True when one complete binary message is in `out`.
     virtual bool next(std::vector<uint8_t>& out, size_t budget) = 0;
     virtual void close(uint16_t code) = 0;
+    // For a stream that carries its own datagrams (UDP): one repair datagram for every n sent, 0 none, -1 as the peer does.
+    virtual void repair(int) {}
+    // Datagrams sent, sent again, repaired here without asking, and the round trip in microseconds. Zeros where the
+    // system's TCP does all that unseen.
+    virtual std::array<uint64_t, 4> traffic() const { return {}; }
 };
 
 // ---- one WebSocket over one nonblocking socket ----------------------------------------------------------------------
@@ -448,6 +457,14 @@ public:
     bool closed() const { return control_->closed() || bulk_->closed(); }
     void close(uint16_t code = 1000) { control_->close(code); bulk_->close(code); }
 
+    void repair(int n) { control_->repair(n); bulk_->repair(n); }
+    std::array<uint64_t, 4> traffic() const { return bulk_->traffic(); }
+    // Replaces both streams by what `wrap` makes of them; before anything is sent or read.
+    template <class F> void wrap(F&& wrap) {
+        control_ = wrap(std::move(control_), Channel::Control);
+        bulk_ = wrap(std::move(bulk_), Channel::Bulk);
+    }
+
     // control.out / control.in
     bool send_control(const ControlPacket& p) {
         uint8_t b[kControlPacketBytes]; encode_control(p, b);
@@ -482,6 +499,13 @@ public:
     }
     bool end_bulk(uint64_t stream) { return finish(stream, BulkKind::End); }
     bool abort_bulk(uint64_t stream) { return finish(stream, BulkKind::Abort); }
+
+    // Ask the peer to begin nothing more, or to go on. False when the out queue has no room for it yet.
+    bool ask_pause(bool pause) {
+        uint8_t h[kBulkHeaderBytes]; encode_bulk_header(h, pause ? BulkKind::Pause : BulkKind::Resume, 0, 0, 0, 0);
+        return bulk_->queue(h, sizeof(h));
+    }
+    bool paused_by_peer() const { return paused_; }
 
     // bulk.in: Begin (data = descriptor), Chunk (data at offset, in order), End, Abort.
     bool receive_bulk(BulkEvent& e) {
@@ -525,6 +549,10 @@ private:
         e.stream = get_le(m.data() + 8, 8); e.offset = get_le(m.data() + 16, 8); e.total = get_le(m.data() + 24, 8);
         uint64_t length = get_le(m.data() + 32, 4);
         if (length != m.size() - kBulkHeaderBytes) return false;
+        if (kind == uint64_t(BulkKind::Pause) || kind == uint64_t(BulkKind::Resume)) {
+            if (e.stream || length) return false;
+            paused_ = kind == uint64_t(BulkKind::Pause); return true;
+        }
         auto it = in_streams_.find(e.stream);
         switch (kind) {
         case uint64_t(BulkKind::Begin):
@@ -552,6 +580,7 @@ private:
     LinkStats stats_;
     std::deque<ControlPacket> control_in_;
     std::deque<BulkEvent> bulk_in_; size_t bulk_in_bytes_ = 0;
+    bool paused_ = false;
     std::map<uint64_t, OutStream> out_streams_; uint64_t next_stream_ = 0;
     std::map<uint64_t, InStream> in_streams_; uint64_t last_in_stream_ = 0;
 };
@@ -596,7 +625,7 @@ public:
         contracts::ensure_sockets();
         listener_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (listener_ == INVALID_SOCKET) throw std::runtime_error("link listener socket refused");
-        sockaddr_in a{}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = htons(config_.port);
+        sockaddr_in a{}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = htons(contracts::listen_here(config_.port));
         if (!WireSocket::reuse_listen_port(listener_) || bind(listener_, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0 || listen(listener_, 16) != 0 || !WireSocket::set_nonblocking(listener_)) {
             WireSocket::close_socket(listener_); throw std::runtime_error("link listener bind/listen refused");
         }
@@ -681,8 +710,8 @@ private:
             if (n < 0 && !WireSocket::would_block()) { WireSocket::close_socket(p.s); ++counters_.refused_handshake; return true; }
             if (n > 0) p.sent += size_t(n);
             if (p.sent < p.response.size()) return false;
-            size_t max_message = p.channel == Channel::Control ? kControlPacketBytes : kBulkHeaderBytes + kBulkChunkBytes;
-            size_t out_limit = p.channel == Channel::Control ? kControlQueuePackets * (kControlPacketBytes + 4) : kBulkWindowBytes + kBulkHeaderBytes + 16;
+            size_t max_message = p.channel == Channel::Control ? kControlPacketBytes + kSealBytes : kBulkHeaderBytes + kBulkChunkBytes + kSealBytes;
+            size_t out_limit = p.channel == Channel::Control ? kControlQueuePackets * (kControlPacketBytes + kSealBytes + 4) : kBulkWindowBytes + kBulkHeaderBytes + 16 + 16 * kSealBytes;
             SOCKET s = p.s; p.s = INVALID_SOCKET;
             p.ws = std::make_unique<WsStream>(s, false, max_message, out_limit, std::vector<uint8_t>(p.head.begin(), p.head.end()));
             p.stage = Stage::Ticket;
@@ -813,8 +842,8 @@ private:
         if (!detail::parse_http(h.head, first, hd) || first.rfind("HTTP/1.1 101", 0) != 0 || hd["sec-websocket-accept"] != websocket_accept(h.key)) {
             reason_ = "upgrade refused"; return false;
         }
-        size_t max_message = h.channel == Channel::Control ? kControlPacketBytes : kBulkHeaderBytes + kBulkChunkBytes;
-        size_t out_limit = h.channel == Channel::Control ? kControlQueuePackets * (kControlPacketBytes + 8) : kBulkWindowBytes + kBulkHeaderBytes + 16;
+        size_t max_message = h.channel == Channel::Control ? kControlPacketBytes + kSealBytes : kBulkHeaderBytes + kBulkChunkBytes + kSealBytes;
+        size_t out_limit = h.channel == Channel::Control ? kControlQueuePackets * (kControlPacketBytes + kSealBytes + 8) : kBulkWindowBytes + kBulkHeaderBytes + 16 + 16 * kSealBytes;
         SOCKET s = h.s; h.s = INVALID_SOCKET;
         h.ws = std::make_unique<WsStream>(s, true, max_message, out_limit, std::move(leftover));
         if (!h.ws->queue(h.ticket.data(), h.ticket.size())) { reason_ = "ticket refused by own queue"; return false; }

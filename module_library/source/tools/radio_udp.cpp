@@ -101,15 +101,15 @@ public:
     void render(RenderContext&) override {}
     void execute_stack(ToolStackContext& ctx) override {
         if (!shared_) { ctx.succeeded = false; return; }
-        void* frame_ptr = nullptr;
-        const ValueTypeId pointer_type = ValueTypeRegistry::global().builtin(VT_VOID_PTR);
-        if (!ctx.stack.raw || !raw_stack_pop_typed(*ctx.stack.raw, &frame_ptr, pointer_type)) {
+        nodus::tensors::AbstractTensorHandle token{};
+        if (!ctx.stack.raw || !raw_stack_pop_abstract_tensor(*ctx.stack.raw, token)) {
             ctx.succeeded = false;
             return;
         }
-        const auto* frame = static_cast<const RadioFrame*>(frame_ptr);
-        if (frame && frame->magic == kFrameMagic && frame->terminal) return;
-        if (!frame || frame->magic != kFrameMagic || frame->band_count != shared_->config.bands ||
+        RadioFrame now;
+        const auto* frame = radio_frame_read(token.id, now) ? &now : nullptr;
+        if (frame && frame->terminal) return;
+        if (!frame || frame->band_count != shared_->config.bands ||
             (shared_->config.analysis_only ? file_ == platform::kNoFile :
              socket_ == platform::kInvalidSocket || !destination_bytes_)) {
             shared_->dropped.fetch_add(1, std::memory_order_relaxed);

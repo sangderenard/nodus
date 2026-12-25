@@ -244,11 +244,28 @@ inline std::vector<std::pair<std::string, std::uint64_t>> fields(const HousePowe
 // The machine's structure as every one of its rows saves it (magic 'HPWR', version 1): its kernels' column schemas, its
 // columns' starting values, panels, feeders, breakers, light branches, isolation transformers and rack strips. The one
 // definition of the format, read back in house_power_core.cpp.
+// A machine board's actual supply, identified by its branch or its rack-strip outlet owner.
+struct HousePowerDelivery {
+    std::string board, branch, rack_owner;
+    // Canvas ports must be single words, including on the far side of the power machine.
+    static std::string port_for(const std::string& identity) { return "mains/" + identity; }
+    std::string port() const { return port_for(board); }
+    double volts(const HousePowerModel& m) const {
+        const auto feed=std::ranges::find(m.branches,branch,&HousePowerModel::Breaker::id);
+        if (feed==m.branches.end()) return 0.;
+        if (rack_owner.empty()) return feed->outlet_v();
+        for (const auto& rack : m.racks) if (rack.branch==branch)
+            for (const auto& outlet : rack.outlets) if (outlet.owner==rack_owner)
+                return outlet.connected ? outlet.volts : 0.;
+        return 0.;
+    }
+};
 struct HousePowerSettings {
     HousePowerModel model;
+    std::vector<HousePowerDelivery> deliveries;
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        if (!house::open_settings(w, house::magic("HPWR"), 1)) return false;
+        if (!house::open_settings(w, house::magic("HPWR"), deliveries.empty()?1:2)) return false;
         const auto& m = model;
         w(m.service_rating)(m.building);
         w(std::uint64_t(m.kernels.size()));
@@ -274,6 +291,10 @@ struct HousePowerSettings {
             w(std::uint64_t(rack.outlets.size()));
             for (const auto& o : rack.outlets) w(std::int32_t(o.index))(o.owner)(o.admittance);
         }
+        if (!deliveries.empty()) {
+            w(std::uint64_t(deliveries.size()));
+            for (const auto& delivery : deliveries) w(delivery.board)(delivery.branch)(delivery.rack_owner);
+        }
         return w.ok;
     }
 };
@@ -294,6 +315,7 @@ enum class PowerStage {
 // The publish row's pins (all returns): 0 the service Norton (BoundaryNorton), 1 the generator card's request
 // (GeneratorLinkRequest), 2 the transfer switches' blades (text lines: "feeder" source, -1 utility, 0 off, 1 backed), 3 each lamp
 // group's light level (text lines: "group" level, its branch volts over 120, clamped 0..1). Pins 2 and 3 are U8 text tensors,
-// sent when their text changes: the Phong raster row's ports 27 and 33.
+// sent when their text changes: the Phong raster row's ports 27 and 33. Pins 4 onwards are the actual board supply
+// deliveries (float64 volts), each named by its board.
 ITool* make_house_power(PowerStage stage);
 }

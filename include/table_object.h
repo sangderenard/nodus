@@ -24,6 +24,8 @@
 #include <string>
 #include <vector>
 
+struct ToolTableObject;
+
 namespace nodus {
 
 struct TableClassField {
@@ -65,5 +67,8 @@ private:
     TableClass class_;
     std::unique_ptr<std::byte, Free> memory_;
 };
+
+// The object as its table's rows see it (tool_api.h): its fields, by name.
+ToolTableObject table_object_access(TableObject* object);
 
 } // namespace nodus

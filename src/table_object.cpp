@@ -1,5 +1,6 @@
 // A stateful table's object (include/table_object.h).
 #include "table_object.h"
+#include "tool_api.h"
 
 #include <cstring>
 #include <iomanip>
@@ -115,6 +116,22 @@ void* TableObject::field(const std::string& name, const TableClassField** out_fi
         return memory_.get() + f.offset;
     }
     return nullptr;
+}
+
+ToolTableObject table_object_access(TableObject* object) {
+    ToolTableObject out{};
+    out.host = object;
+    out.identity = [](void* host) -> const char* { return static_cast<TableObject*>(host)->table_class().identity.c_str(); };
+    out.field = [](void* host, const char* name, uint64_t* out_count, const char** out_storage) -> void* {
+        if (!host || !name) return nullptr;
+        const TableClassField* f = nullptr;
+        void* data = static_cast<TableObject*>(host)->field(name, &f);
+        if (!data) return nullptr;
+        if (out_count) *out_count = f->count;
+        if (out_storage) *out_storage = f->storage.c_str();
+        return data;
+    };
+    return out;
 }
 
 } // namespace nodus

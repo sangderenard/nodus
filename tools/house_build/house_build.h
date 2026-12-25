@@ -19,6 +19,8 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <set>
+#include <optional>
 #include <tuple>
 #include <sstream>
 #include <stdexcept>
@@ -40,6 +42,8 @@ struct HouseBuild {
     std::filesystem::path package;          // the exported house's folder (its packaged files)
     std::filesystem::path library;          // where catalogue rows are built (module library root)
     std::filesystem::path home;             // the house's home: the laid canvas's folder (its stills)
+    std::filesystem::path render_package;   // retained authored raster assets for this lay
+    std::string render_package_identity;
     std::multimap<std::string, std::string> lines;   // the scene file: key -> the rest of its line, in file order
     std::vector<std::pair<std::string, std::string>> ordered;   // every scene line (key, rest) in file order
     NodusHeadlessGraph* top = nullptr;      // the map: the top of the tree
@@ -59,6 +63,16 @@ struct HouseBuild {
     // among its compute boards, else "". The row on it is "phong_raster": every picture and record the machines own for the
     // draw is a cable to its ports.
     std::string raster_board() const;
+    bool pather_installed() const;
+    // The compiled traversal nodes own the contents. Resolve against the actual
+    // tree each time, including when the builder resumed from a checkpoint.
+    void bind_place(NodusHeadlessGraph*, int module, const std::string& identity);
+    std::string room_of(const std::string& placement) const;
+    NodusHeadlessGraph* place_parent(const std::string& placement) const;
+    void check_places() const;
+    std::string map_identity;
+    std::map<std::string, std::string> placement_rooms;
+    void read_places();
     std::filesystem::path packaged(const std::string& relative) const { return package / relative; }
     // Where a library built from a packaged folder lives: under the module library, never in the package. The package
     // is an install's, replaced by the next one; a saved house names its libraries' files, so they must outlast it.
@@ -92,6 +106,18 @@ struct HouseBuild {
              std::uint32_t expect = 1);
     // A cable: "<place>.<row>:<port> > <place>.<row>:<port>" with its contract text (nodus_headless_lay_cable).
     void cable(const std::string& pair, const std::string& contract);
+    // A row port has one cable. A port several rows read is split first: a table of its own beside the source's holds a
+    // port_split row, and every cable laid from that port afterwards leaves from the split's next output. `names` are the
+    // port's number and name, as cables give it. newest: a reader that is behind gets only the newest packet.
+    // Asking again for a port that is split already is harmless.
+    void split(const std::string& place, const std::string& row, const std::vector<std::string>& names, std::uint32_t bytes,
+               bool tensors, bool newest);
+    // The table alone: in at port 0, out at 1 and on.
+    void split_table(NodusHeadlessGraph* canvas, const std::string& name, std::uint32_t bytes, bool tensors, bool newest);
+    struct Split { std::string row, table; std::set<std::string> names; std::uint32_t used{}; };
+    std::multimap<std::string, Split> splits;                 // by the source table's identity
+    // Says which row ports have more than one cable: only the first of them carries anything.
+    void report_doubled_cables() const;
 };
 
 // A row found in the tree: its canvas, table and row.
@@ -109,7 +135,17 @@ inline bool same_tool(const std::string& a, const std::string& b) {
 // The fields every machine's table class carries for its power board (append the machine's own fields after).
 inline constexpr char kPowerBoardFields[] = "field powered int64 1\nfield boot int64 1\n";
 // A power latch's settings: mode 0 auto, 1 push-on, 2 restore, 3 always-on; on and off volts; turns of good supply.
-Bytes latch_settings(std::uint32_t mode, double on_volts, double off_volts, std::uint32_t good_turns);
+// was_on: the latch starts as one that was on when its supply was lost, so in mode 2 it comes on by itself once the
+// supply is good; without it a mode 1 or 2 latch stays off until its switch is pressed.
+Bytes latch_settings(std::uint32_t mode, double on_volts, double off_volts, std::uint32_t good_turns, bool was_on = false);
+Bytes on_mains();                      // a latch with a supply: on at 85 V, off below 60 V, after two turns of good supply
+Bytes switch_settings(bool closed);    // a rear rocker's contact on the power board, above the latch (power_switch.cpp)
+// A machine's rear rocker: the face_control records of machine "power" on the placement `owner`, whose action is the
+// position the rocker starts in ("on" or "off"). Nothing when the machine has no rocker; else whether it starts ON.
+std::optional<bool> rear_rocker(const HouseBuild&, const std::string& owner);
+// The board of `owner`'s machine whose power board the rocker is on: a mains-fed board laid under its own identity
+// (build_offices), "" when the machine has none. A press of the rocker is a packet to that board's power_latch:switch.
+std::string rocker_board(const HouseBuild&, const std::string& owner);
 // A flow row's settings (flow_row.h 'NFLW' v1) on a table-object field, as HouseBuild::flow lays them.
 Bytes flow_state(const std::string& condition, std::uint32_t expect);
 
@@ -119,6 +155,10 @@ Bytes flow_state(const std::string& condition, std::uint32_t expect);
 // The table then carries clock_seconds and the clock pin is the House Clock's to cable (never wired here). `timing_product`
 // is the packaged timing card of the house's map_room_timing line, "" when the house has none (a table is then not timed).
 std::string timing_product(const HouseBuild& h);
+// The standard timing card for a board with a crystal of its own: the house's, or else the render card's (the same law).
+std::string crystal_timing_product(const HouseBuild& h);
+// The frequency (Hz) of the crystal fitted on a board (timing_crystal), 0 when it has none.
+double board_crystal(const HouseBuild& h, const std::string& board);
 // The law id every timing card's law row carries ("nodus.machine.<the card's machine>."), "" when the house has none.
 std::string timing_law_prefix(const HouseBuild& h);
 // Programming exists only on a chip, and a chip runs only on a powered board (owner, 2026-12-19): after the house is
@@ -126,7 +166,8 @@ std::string timing_law_prefix(const HouseBuild& h);
 // row, and the chips of a table with no power board. Reports only; each is fixed where it is laid.
 void report_non_chips(HouseBuild& h);
 std::string timed_class(const HouseBuild& h, const std::string& product, const std::string& class_text);
-void lay_timing_card(HouseBuild& h, NodusHeadlessGraph* canvas, int table, const std::string& product);
+void lay_timing_card(HouseBuild& h, NodusHeadlessGraph* canvas, int table, const std::string& product,
+                     const std::string& step_field = "dt", double crystal_hz = 0.);
 
 // The subsystems, each laying what its declarations name (build_<subsystem>.cpp). Called in this order by main.
 // What a stage leaves in memory for later stages (the canvas holds everything else), written with each checkpoint so a
@@ -156,6 +197,7 @@ void build_outdoors(HouseBuild&);       // heavens, pond, ground, irrigation, te
 void build_timing(HouseBuild&);         // room, desk and render timing cards, socketed boards' cards
 void build_walk(HouseBuild&);            // Walk / Collide, its vertical law, the curtain cards
 void build_offices(HouseBuild&);        // blueprint, programmer, panel order, sheet motion, printers, REST, HAL, game I/O
+void build_device_peer(HouseBuild&,const std::filesystem::path&); // independent local input/display/audio endpoint
 void build_objects(HouseBuild&);        // object classes and store, house map, inventory, occupants
 void build_fabricators(HouseBuild&);    // each fabricator's output row: finished jobs become units, cabled to the register and inventory
 void build_records(HouseBuild&);        // the records cabinet: units and stock filed in a database of catalogue rows; the register cabled to it

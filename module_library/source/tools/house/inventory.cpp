@@ -1,23 +1,29 @@
 // The Living Map inventory. Machine code: compiled with STUDIO_MACHINE_ROW, so no shell header opens here.
 #include "inventory.h"
+#include "house_map.h"
+#include "projectile_signals.h"
 
 #include "row_settings.h"
 #include "tool_api.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <deque>
+#include <limits>
 #include <span>
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace studio::machines {
 namespace {
 using Field = InventoryField;
 
-// The config's saved form: counts, then plain values (magic 'INVT', version 2). Every count is bounded on reading.
+// The config's saved form: counts, then plain values (magic 'INVT', versions 2 through 6). Every count is bounded on reading.
 constexpr std::uint64_t max_entries = 1u << 20;
 using inventory_format::U64;
 bool get(house::Reader& r, std::size_t& v) { U64 x{}; if (!r(x).ok) return false; v = std::size_t(x); return true; }
@@ -61,6 +67,12 @@ bool get(house::Reader& r, InventoryMount& m) {
     m.plate = plate;
     return true;
 }
+bool get(house::Reader& r, InventoryPickupTarget& t) {
+    return r(t.pose)(t.center)(t.normal)(t.radius).ok;
+}
+bool get(house::Reader& r, InventoryGameItem& item) {
+    return r(item.kind)(item.mode)(item.loaded).ok && valid_game_item(item);
+}
 template <class V> bool get(house::Reader& r, std::map<std::size_t,V>& m) {
     U64 n{};
     if (!r(n).ok || n > max_entries) return false;
@@ -77,14 +89,18 @@ class Inventory final : public ITool {
 public:
     Inventory() { reset(); }
     const char* id_cstr() const noexcept override { return "inventory"; }
-    // Settings: the table's shape and every config map (magic 'INVT', version 2).
+    // Save the inventory's current fields, including registered units and their custody.
     bool serialize(OutputArchive& out) const override {
-        return inventory_format::save(c_,out);
+        auto save = c_;
+        save.initial.assign(fields_.begin(),fields_.end());
+        return inventory_format::save(save,out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};
         InventoryConfig c;
-        if (!house::open_settings(r,house::magic("INVT"),2) || !get(r,c.width) || !get(r,c.actors) ||
+        std::uint32_t magic{}, version{};
+        if (!r(magic)(version).ok || magic != house::magic("INVT") || (version < 2 || version > 6) ||
+            !get(r,c.width) || !get(r,c.actors) ||
             !get(r,c.release) || !get(r,c.rack_mounts) || !get(r,c.harness_plates) ||
             !get(r,c.bench_parent) || !get(r,c.cover_of_fastener) || !get(r,c.panel_cover) ||
             !get(r,c.revisions) || !get(r,c.output_items) || !get(r,c.workpieces) || !get(r,c.fixed_bins) ||
@@ -95,6 +111,30 @@ public:
         if (!r(starting).ok || (starting != 0 && starting != U64(Field::count))) return false;
         c.initial.resize(std::size_t(starting));
         for (auto& field : c.initial) if (!r(field).ok) return false;
+        if (version >= 3 && (!get(r,c.pickup_targets) || !get(r,c.pickup_actor) ||
+                             !get(r,c.unit_codes) || !get(r,c.pickup_profiles)))
+            return false;
+        if (version >= 4 && !get(r,c.lift_key)) return false;
+        if (version >= 5 && (!get(r,c.game_items) || !r(c.next_game_shot).ok || !c.next_game_shot)) return false;
+        std::uint8_t attributed{};
+        if (version>=6 && (!r(attributed).ok || attributed>1)) return false;
+        c.attributed_shots=attributed!=0;
+        for (const auto& [item,game] : c.game_items)
+            if (item >= c.revisions.size() || item >= c.portable.size() || !c.portable[item]) return false;
+        if (c.lift_key && (*c.lift_key >= c.revisions.size() || c.pickup_actor >= c.actors ||
+                           *c.lift_key >= c.portable.size() || !c.portable[*c.lift_key])) return false;
+        if ((!c.unit_codes.empty() && c.unit_codes.size() != c.revisions.size()) ||
+            (!c.pickup_profiles.empty() && c.pickup_profiles.size() != c.revisions.size())) return false;
+        if (!c.pickup_targets.empty() && c.pickup_actor >= c.actors) return false;
+        const auto finite=[](const auto& values) {
+            return std::ranges::all_of(values,[](double value) { return std::isfinite(value); });
+        };
+        for (const auto& [item,target] : c.pickup_targets)
+            if (item >= c.revisions.size() || item >= c.output_items.size() ||
+                !finite(target.center) || !finite(target.normal) || !std::isfinite(target.radius) || target.radius <= 0)
+                return false;
+        for (const auto profile : c.pickup_profiles)
+            if (profile && (profile > c.output_items.size() || !c.output_items[profile-1])) return false;
         if (c.width > max_entries || c.actors > max_entries || c.actors*c.width > max_entries) return false;
         for (std::size_t f = 0; f < c.initial.size(); ++f)
             if (c.initial[f].size() != size_of(c, Field(f), c.revisions.size())) return false;
@@ -107,7 +147,7 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 6; }
+    int32_t row_port_count() const override { return 17; }
     ToolRowPort row_port(int32_t pin) const override {
         switch (pin) {
         case 0: return {ToolPortKind::Argument,0.f,.2f,"inventory_order",sizeof(InventoryOrder)};
@@ -115,7 +155,19 @@ public:
         case 2: return {ToolPortKind::Argument,0.f,.5f,"edits",sizeof(InventoryEdit)};
         case 3: return {ToolPortKind::Argument,0.f,.8f,"load",sizeof(std::uint64_t)};
         case 4: return {ToolPortKind::Return,1.f,.8f,"state",sizeof(std::uint64_t)};
-        default: return {ToolPortKind::Return,1.f,.5f,"state for the poses",sizeof(std::uint64_t)};
+        case 5: return {ToolPortKind::Return,1.f,.5f,"state for the poses",sizeof(std::uint64_t)};
+        case 14:return {ToolPortKind::Return,1.f,.9f,"state for installed sockets",sizeof(std::uint64_t)};
+        case 6: return {ToolPortKind::Argument,0.f,.65f,"aimed pickup",sizeof(InventoryPickupRay)};
+        case 7: return {ToolPortKind::Return,1.f,.65f,"unclaimed use",sizeof(InventoryPickupRay)};
+        case 9: return {ToolPortKind::Argument,0.f,.9f,"actor pickup",sizeof(ActorUseRay)};
+        case 10: return {ToolPortKind::Return,1.f,.9f,"actor unclaimed use",sizeof(ActorUseRay)};
+        case 11: return {ToolPortKind::Argument,0.f,.95f,"admitted fire",sizeof(AdmittedFire)};
+        case 12: return {ToolPortKind::Return,1.f,.95f,"shot request",
+                         static_cast<std::uint32_t>(c_.attributed_shots?sizeof(ActorShotRequest):sizeof(ShotRequest))};
+        case 13: return {ToolPortKind::Argument,0.f,.95f,"reload",sizeof(std::uint64_t)};
+        case 15: return {ToolPortKind::Return,1.f,.3f,"selected item",sizeof(std::int64_t)};
+        case 16: return {ToolPortKind::Return,1.f,.97f,"unclaimed fire",sizeof(AdmittedFire)};
+        default: return {ToolPortKind::Return,1.f,.35f,"lift key",sizeof(std::uint8_t)};
         }
     }
     void execute_stack(ToolStackContext& context) override {
@@ -136,19 +188,134 @@ public:
             resolve(result,order.actor,order.action,order.target);
             const InventoryReceipt receipt{order.ticket,result};
             ports.publish(ports.host,1,&receipt,sizeof(receipt));
-            dirty_ = true;
+            mark_changed();
         }
-        if (dirty_ && ports.can_publish(ports.host,4,1)) send(ports);
+        for (InventoryPickupRay ray{}; ports.consume(ports.host,6,&ray,sizeof(ray),&size);)
+            if (size == sizeof(ray) && !pickup(ray,c_.pickup_actor) && (!ports.connected || ports.connected(ports.host,7)))
+                unclaimed_.push_back(ray);
+        while (!unclaimed_.empty() && ports.can_publish(ports.host,7,1) &&
+               ports.publish(ports.host,7,&unclaimed_.front(),sizeof(InventoryPickupRay)))
+            unclaimed_.pop_front();
+        while(!actor_unclaimed_.empty()&&ports.can_publish(ports.host,10,1)&&
+              ports.publish(ports.host,10,&actor_unclaimed_.front(),sizeof(ActorUseRay)))actor_unclaimed_.pop_front();
+        for(ActorUseRay request{};actor_unclaimed_.empty()&&ports.consume(ports.host,9,&request,sizeof(request),&size);) {
+            if(size!=sizeof(request)||request.actor>=c_.actors||pickup(request.ray,std::size_t(request.actor)))continue;
+            if(!ports.can_publish(ports.host,10,1)||!ports.publish(ports.host,10,&request,sizeof(request)))
+                actor_unclaimed_.push_back(request);
+        }
+        // Authoritative single-shot custody: wait for the ordinary projectile
+        // FIFO to accept the shot before consuming the equipped unit's state.
+        for (AdmittedFire fire{}; ports.can_publish(ports.host,12,1) &&
+             ports.consume(ports.host,11,&fire,sizeof(fire),&size);) {
+            if (size != sizeof(fire)) { context.succeeded=false; return; }
+            if (!fire_game_item(fire,ports)) { context.succeeded=false; return; }
+        }
+        for (std::uint64_t actor{}; ports.consume(ports.host,13,&actor,sizeof(actor),&size);)
+            if (size==sizeof(actor)) reload_game_item(actor);
+        if (state_dirty_ && ports.can_publish(ports.host,4,1)) state_dirty_ = !send(ports,4);
+        if (poses_dirty_ && ports.can_publish(ports.host,5,1)) poses_dirty_ = !send(ports,5);
+        if (sockets_dirty_ && ports.connected && ports.connected(ports.host,14) && ports.can_publish(ports.host,14,1))
+            sockets_dirty_=!send(ports,14);
+        // Derive authorization from final custody. Retain the latest value until the wire accepts it.
+        const std::uint8_t key_held = c_.lift_key &&
+            field(Field::held_by)[*c_.lift_key] == std::int64_t(c_.pickup_actor+1);
+        if ((!key_sent_ || *key_sent_ != key_held) && ports.can_publish(ports.host,8,1) &&
+            ports.publish(ports.host,8,&key_held,sizeof(key_held))) key_sent_ = key_held;
+        // The item in the pickup actor's hand, for a machine that works by the tool held (the ground, by the shovel).
+        if (ports.connected && ports.connected(ports.host,15)) {
+            const std::int64_t held = selected_item(c_.pickup_actor);
+            if ((!item_sent_ || *item_sent_ != held) && ports.can_publish(ports.host,15,1) &&
+                ports.publish(ports.host,15,&held,sizeof(held))) item_sent_ = held;
+        }
     }
 private:
+    // The item (from 1) in the actor's selected slot while the actor holds it; 0 with an empty hand.
+    std::int64_t selected_item(std::uint64_t actor) {
+        if (actor>=c_.actors || !c_.width) return 0;
+        const auto selected=field(Field::selected)[actor];
+        if (selected<=0 || std::size_t(selected)>c_.width) return 0;
+        const auto equipped=field(Field::slots)[actor*c_.width+std::size_t(selected-1)];
+        if (equipped<=0 || std::size_t(equipped)>items()) return 0;
+        return field(Field::held_by)[std::size_t(equipped-1)]==std::int64_t(actor+1) ? equipped : 0;
+    }
+    auto equipped_pistol(std::uint64_t actor) {
+        if (actor>=c_.actors || !c_.width) return c_.game_items.end();
+        const auto selected=field(Field::selected)[actor];
+        if (selected<=0 || std::size_t(selected)>c_.width) return c_.game_items.end();
+        const auto equipped=field(Field::slots)[actor*c_.width+std::size_t(selected-1)];
+        if (equipped<=0 || std::size_t(equipped)>items()) return c_.game_items.end();
+        const auto index=std::size_t(equipped-1);
+        const auto item=c_.game_items.find(index);
+        if (item==c_.game_items.end() || item->second.kind!="pistol" ||
+            field(Field::held_by)[index]!=std::int64_t(actor+1)) return c_.game_items.end();
+        return item;
+    }
+    bool fire_game_item(const AdmittedFire& fire,const ToolRowPortAccess& ports) {
+        const auto item=equipped_pistol(fire.actor);
+        // A pull of the pickup actor's with no pistol in the hand fires nothing here: it goes on to whatever works by
+        // the trigger of the tool held (the ground fills by the shovel's). A pull its wire cannot take is dropped.
+        if (item==c_.game_items.end() && fire.actor==c_.pickup_actor && ports.connected && ports.connected(ports.host,16) &&
+            ports.can_publish(ports.host,16,1)) ports.publish(ports.host,16,&fire,sizeof(fire));
+        if (item==c_.game_items.end() || !item->second.loaded || !c_.next_game_shot ||
+            c_.next_game_shot==std::numeric_limits<std::uint64_t>::max()) return true;
+        const auto finite=[](const auto& v) { return std::ranges::all_of(v,[](double x){return std::isfinite(x);}); };
+        const auto norm=std::hypot(fire.direction[0],fire.direction[1],fire.direction[2]);
+        if (!finite(fire.eye) || !finite(fire.direction) || std::abs(norm*norm-1.)>1e-5) return true;
+        ShotRequest request{c_.next_game_shot,fire.eye,fire.direction,{}};
+        std::copy(item->second.mode.begin(),item->second.mode.end(),request.calibre.begin());
+        if (c_.attributed_shots) {
+            const ActorShotRequest shot{request,fire.actor,item->first};
+            if (!ports.publish(ports.host,12,&shot,sizeof(shot))) return false;
+        } else if (!ports.publish(ports.host,12,&request,sizeof(request))) return false;
+        item->second.loaded=0;
+        ++c_.next_game_shot;
+        mark_changed();
+        return true;
+    }
+
+    void reload_game_item(std::uint64_t actor) {
+        const auto pistol=equipped_pistol(actor);
+        if (pistol==c_.game_items.end() || pistol->second.loaded) return;
+        // These are the finite, authored fictional game tokens physically
+        // held by the actor, not an amount supplied by a client or a recipe.
+        auto owners=field(Field::held_by);
+        const std::array<std::string_view,4> kinds{"case","slug","primer","filler"};
+        std::array<std::size_t,4> stock{};
+        for (std::size_t k=0;k<kinds.size();++k) {
+            const auto token=std::ranges::find_if(c_.game_items,[&](const auto& candidate) {
+                return candidate.second.kind==kinds[k] && owners[candidate.first]==std::int64_t(actor+1) &&
+                    (candidate.second.mode.empty() || candidate.second.mode==pistol->second.mode);
+            });
+            if (token==c_.game_items.end()) return;
+            stock[k]=token->first;
+        }
+        auto slots=field(Field::slots).subspan(actor*c_.width,c_.width);
+        for (const auto token:stock) {
+            // -2 is consumed stock. The existing hidden-owner pose rule
+            // hides it, and the ordinary pickup/drop/storage rules cannot
+            // return consumed material to any player's custody.
+            owners[token]=-2;
+            for (auto& slot:slots) if (slot==std::int64_t(token+1)) slot=0;
+        }
+        pistol->second.loaded=1;
+        mark_changed();
+    }
+
     void reset() {
         const auto items = c_.revisions.size();
         for (int f = 0; f < int(Field::count); ++f) fields_[f].assign(size_of(c_,Field(f),items),0);
         if (c_.initial.size() == std::size_t(Field::count))
             for (int f = 0; f < int(Field::count); ++f)
                 if (c_.initial[f].size() == fields_[f].size()) fields_[f] = c_.initial[f];
-        dirty_ = true;
+        c_.unit_codes.resize(items);
+        c_.pickup_profiles.resize(items);
+        unclaimed_.clear();
+        actor_unclaimed_.clear();
+        key_sent_.reset();
+        item_sent_.reset();
+        mark_changed();
     }
+    void mark_changed() { state_dirty_ = poses_dirty_ = sockets_dirty_ = true; }
     static std::size_t size_of(const InventoryConfig& c, Field f, std::size_t items) {
         switch (f) {
         case Field::selected: return c.actors;
@@ -174,7 +341,7 @@ private:
             std::copy_n(v.begin()+std::ptrdiff_t(at),values.size(),values.begin());
             at += values.size();
         }
-        dirty_ = true;
+        mark_changed();
     }
     void apply(const InventoryEdit& edit) {
         const std::string text(edit.text.data(),strnlen(edit.text.data(),edit.text.size()));
@@ -185,11 +352,35 @@ private:
             if (edit.index >= 0 && std::size_t(edit.index) < values.size()) values[std::size_t(edit.index)] = edit.value;
             break;
         }
-        case InventoryEdit::append: {
+        case InventoryEdit::append:
+        case InventoryEdit::release: {
             const auto tab = text.find('\t');
-            c_.revisions.push_back(text.substr(0,tab));
-            units_.resize(c_.revisions.size()-1);
-            units_.push_back(tab == std::string::npos ? std::string() : text.substr(tab+1));
+            auto revision = text.substr(0,tab);
+            auto unit = tab == std::string::npos ? std::string() : text.substr(tab+1);
+            // A register's repeated receipt is still the same physical part.
+            if (!unit.empty() && std::ranges::find(c_.unit_codes,unit) != c_.unit_codes.end()) return;
+            std::size_t profile = 0;
+            if (edit.kind == InventoryEdit::release) {
+                if (edit.index < 0 || std::size_t(edit.index) >= c_.output_items.size() ||
+                    !c_.output_items[edit.index] || unit.empty()) return;
+                const auto item = std::size_t(edit.index);
+                const bool matches = c_.revisions[item].empty() || c_.revisions[item] == revision;
+                // The first new unit can occupy the authored workpiece itself. It keeps the original mount/bench
+                // rules. Later units have their own index and queue at the same pickup geometry.
+                if (matches && c_.unit_codes[item].empty() && !field(Field::output_released)[item] &&
+                    !field(Field::held_by)[item] && !is_installed(item) &&
+                    field(Field::workbench)[0] != std::int64_t(item+1)) {
+                    c_.revisions[item] = std::move(revision);
+                    c_.unit_codes[item] = std::move(unit);
+                    field(Field::output_released)[item] = 1;
+                    break;
+                }
+                // An incompatible result remains a registered loose unit, without this template's geometry.
+                if (matches) profile = item+1;
+            }
+            c_.revisions.push_back(std::move(revision));
+            c_.unit_codes.push_back(std::move(unit));
+            c_.pickup_profiles.push_back(profile);
             for (int f = 0; f < int(Field::count); ++f)
                 if (Field(f) != Field::selected && Field(f) != Field::slots && Field(f) != Field::workbench)
                     fields_[f].push_back(0);
@@ -204,31 +395,107 @@ private:
                 found->second = text;
             break;
         }
-        dirty_ = true;
+        mark_changed();
     }
-    void send(const ToolRowPortAccess& ports) {
+    bool is_installed(std::size_t item) {
+        const auto installed = field(Field::installed);
+        return std::ranges::find(installed,std::int64_t(item+1)) != installed.end();
+    }
+    bool ready(std::size_t item) {
+        return field(Field::output_released)[item] && !field(Field::held_by)[item] &&
+               field(Field::workbench)[0] != std::int64_t(item+1) && !is_installed(item);
+    }
+    std::size_t profile_of(std::size_t item) const {
+        return c_.pickup_profiles[item] ? c_.pickup_profiles[item]-1 : item;
+    }
+    bool send(const ToolRowPortAccess& ports, int pin) {
         std::vector<std::int64_t> v{std::int64_t(items()),std::int64_t(c_.actors),std::int64_t(c_.width)};
         for (const auto& values : fields_) v.insert(v.end(),values.begin(),values.end());
+        // The pose row also receives the availability of each authored profile. Several units can wait at a tray;
+        // its geometry remains visible until the last available unit is picked up.
+        if (pin == 5) {
+            const auto at = v.size();
+            const auto authored=std::min(c_.output_items.size(),items());
+            v.resize(at+2*authored+1,0);
+            for (std::size_t i = 0; i < items(); ++i) {
+                const auto profile = profile_of(i);
+                if (profile < c_.output_items.size() && c_.output_items[profile] && ready(i)) v[at+profile] = 1;
+            }
+            // The mounted unit may have an appended index. Give the pose row the corresponding authored geometry
+            // profile, only after checking the actual unit revision against the seat's declared fit.
+            for (std::size_t seat=0; seat<authored; ++seat) {
+                const auto item=field(Field::installed)[seat];
+                if (item<=0 || std::size_t(item)>items()) continue;
+                const auto actual=std::size_t(item-1), profile=profile_of(actual);
+                if (profile>=authored || c_.revisions[actual]!=c_.revisions[profile]) continue;
+                if (const auto cover=c_.covers.find(seat); cover!=c_.covers.end() && profile!=seat) {
+                    if (!cover->second || profile!=*cover->second) continue;
+                    if (const auto rev=c_.mount_revisions.find(seat); rev!=c_.mount_revisions.end() &&
+                        c_.revisions[actual]!=rev->second) continue;
+                }
+                v[at+authored+seat]=std::int64_t(profile+1);
+            }
+            const auto bench=field(Field::workbench)[0];
+            if (bench>0 && std::size_t(bench)<=items()) {
+                const auto actual=std::size_t(bench-1), profile=profile_of(actual);
+                if (profile<authored && c_.revisions[actual]==c_.revisions[profile] &&
+                    !field(Field::held_by)[actual] && !is_installed(actual))
+                    v[at+2*authored]=std::int64_t(profile+1);
+            }
+        }
         const std::uint64_t shape = v.size();
         const auto signal = nodus_tensor_create(NODUS_DTYPE_I64,1,&shape);
         const auto bytes = std::int64_t(v.size()*sizeof(std::int64_t));
         if (!signal || nodus_tensor_write(signal,0,v.data(),bytes) != bytes ||
-            !ports.publish(ports.host,4,&signal,sizeof(signal))) {
+            !ports.publish(ports.host,pin,&signal,sizeof(signal))) {
             if (signal) nodus_tensor_destroy(signal);
-            return;
+            return false;
         }
-        // The same table for the part poses (pin 5), when something is cabled to it: its own copy, the receiver's to free.
-        if (ports.can_publish(ports.host,5,1)) {
-            const auto copy = nodus_tensor_create(NODUS_DTYPE_I64,1,&shape);
-            if (copy && nodus_tensor_write(copy,0,v.data(),bytes) == bytes && ports.publish(ports.host,5,&copy,sizeof(copy))) {}
-            else if (copy) nodus_tensor_destroy(copy);
+        return true;
+    }
+    bool pickup(const InventoryPickupRay& ray,std::size_t actor) {
+        const auto finite=[](const auto& p) {
+            return std::ranges::all_of(p,[](double x) { return std::isfinite(x); });
+        };
+        const auto dot=[](const auto& a,const auto& b) { return a[0]*b[0]+a[1]*b[1]+a[2]*b[2]; };
+        if (!finite(ray.eye) || !finite(ray.direction) || !std::isfinite(ray.reach) ||
+            ray.reach < 0. || std::abs(dot(ray.direction,ray.direction)-1.) > 1e-5) return true;
+        std::optional<std::size_t> closest;
+        double nearest=1.65, nearest_error=1.;
+        for (std::size_t i = 0; i < items(); ++i) {
+            const auto target = c_.pickup_targets.find(profile_of(i));
+            if (target == c_.pickup_targets.end()) continue;
+            const bool output=i>=c_.output_items.size() || c_.output_items[i];
+            if (output ? !ready(i) : field(Field::held_by)[i] || is_installed(i) ||
+                                     field(Field::workbench)[0]==std::int64_t(i+1)) continue;
+            const auto& t = target->second;
+            const bool oriented=dot(t.normal,t.normal)>0.;
+            const auto facing=dot(ray.direction,t.normal);
+            if (oriented && facing>=-.12) continue;
+            const std::array<double,3> offset{t.center[0]-ray.eye[0], t.center[1]-ray.eye[1], t.center[2]-ray.eye[2]};
+            // A sheet grip is a marked point on an authored plane. Intersect that plane first so two adjacent
+            // fragments on the same tray cannot hide each other's grip merely by projecting nearer to the eye.
+            const auto along=oriented ? dot(offset,t.normal)/facing : dot(offset,ray.direction);
+            if (along < .02 || along > 1.65 || along > nearest+.025 ||
+                (along > ray.reach + .006 && t.pose != ray.blocked_pose)) continue;
+            const std::array<double,3> miss{offset[0]-along*ray.direction[0],offset[1]-along*ray.direction[1],
+                                             offset[2]-along*ray.direction[2]};
+            const auto error=dot(miss,miss)/(t.radius*t.radius);
+            if (error > 1. || (along >= nearest-.025 && error >= nearest_error)) continue;
+            closest=i; nearest=along; nearest_error=error;
         }
-        dirty_ = false;
+        if (!closest) return false;
+        std::int64_t result{};
+        const auto index=*closest;
+        const bool output=index>=c_.output_items.size() || c_.output_items[index];
+        resolve(result,std::int64_t(actor),output?4:1,std::int64_t(index));
+        if (result) mark_changed();
+        return true;
     }
     const std::string& mount_revision(std::size_t seat) const { return c_.mount_revisions.at(seat); }
     // The inventory's rules, as the house has always kept them.
     void resolve(std::int64_t& result, std::int64_t actor, std::int64_t action, std::int64_t target) {
-        if (actor < 0 || static_cast<std::size_t>(actor) >= c_.actors || target < 0) return;
+        if (actor < 0 || static_cast<std::size_t>(actor) >= c_.actors || !c_.width || target < 0) return;
         auto& selected = field(Field::selected)[std::size_t(actor)];
         auto slots = field(Field::slots).subspan(std::size_t(actor)*c_.width,c_.width);
         if (action == 2) {
@@ -238,7 +505,10 @@ private:
             return;
         }
         const auto items = this->items();
-        const auto is_workpiece = [&](std::size_t index) { return index < c_.workpieces.size() && c_.workpieces[index]; };
+        const auto is_workpiece = [&](std::size_t index) {
+            const auto profile = profile_of(index);
+            return profile < c_.workpieces.size() && c_.workpieces[profile];
+        };
         auto owners = field(Field::held_by);
         auto installed = field(Field::installed);
         const auto equipped = selected ? slots[std::size_t(selected-1)] : 0;
@@ -313,9 +583,7 @@ private:
             return;
         }
         if (action == 4) {
-            if (!output || !field(Field::output_released)[target] ||
-                owners[target] || workbench == target+1 ||
-                std::find(installed.begin(),installed.end(),target+1) != installed.end()) return;
+            if (!output || !ready(std::size_t(target))) return;
             owners[target] = actor+1;
             *hotbar_slot(true) = target+1;
             result = 1;
@@ -361,7 +629,12 @@ private:
                 result = -2;
                 return;
             }
-            service_mount([&](std::size_t item) { return item == cover->first || item == cover->second; });
+            service_mount([&](std::size_t item) {
+                if (item==cover->first) return true;
+                if (!cover->second || profile_of(item)!=*cover->second) return false;
+                const auto expected=c_.mount_revisions.find(cover->first);
+                return keys.at(item)==(expected==c_.mount_revisions.end()?keys.at(*cover->second):expected->second);
+            });
             return;
         }
         if (const auto knob = c_.knobs.find(target); knob != c_.knobs.end()) {
@@ -479,10 +752,12 @@ private:
     }
 
     InventoryConfig c_;
-    std::vector<std::string> units_;   // the unit code of each item that is a manufactured part ("" where none); not saved:
-                                       // the unit register keeps the record, this is the item's own copy while it runs
     std::array<std::vector<std::int64_t>,std::size_t(Field::count)> fields_;
-    bool dirty_{true};
+    std::deque<InventoryPickupRay> unclaimed_;
+    std::deque<ActorUseRay> actor_unclaimed_;
+    std::optional<std::uint8_t> key_sent_;
+    std::optional<std::int64_t> item_sent_;
+    bool state_dirty_{true}, poses_dirty_{true}, sockets_dirty_{true};
 };
 } // namespace
 

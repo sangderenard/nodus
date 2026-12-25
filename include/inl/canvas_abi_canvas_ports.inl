@@ -59,15 +59,25 @@ extern "C" int gp_canvas_add_tree_wire(GP_CanvasContext* ctx_, int module, int c
     auto* c = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
     if (!c || !table || module < 0 || contact < 0 || edge < 0) return 0;
     c->tree_wires.push_back({module, contact, writer ? 1 : 0, table, edge});
+    ++c->tree_wire_revision;
     return 1;
 }
 
 extern "C" int gp_canvas_find_tree_wire(GP_CanvasContext* ctx_, int module, int contact, int writer,
                                         GP_TableContext** out_table, int* out_edge) {
-    auto* c = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
-    if (!c) return 0;
+    return gp_canvas_tree_wire_at(ctx_,module,contact,writer,0,out_table,out_edge);
+}
+extern "C" uint64_t gp_canvas_tree_wire_revision(GP_CanvasContext* ctx_) {
+    const auto* c=reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    return c ? c->tree_wire_revision : 0;
+}
+extern "C" int gp_canvas_tree_wire_at(GP_CanvasContext* ctx_, int module, int contact, int writer,
+                                       int ordinal, GP_TableContext** out_table, int* out_edge) {
+    auto* c=reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!c || ordinal<0) return 0;
     for (const auto& w : c->tree_wires)
         if (w.module == module && w.contact == contact && w.writer == (writer ? 1 : 0)) {
+            if (ordinal-- != 0) continue;
             if (out_table) *out_table = w.table;
             if (out_edge) *out_edge = w.edge;
             return 1;
@@ -82,7 +92,21 @@ extern "C" int gp_canvas_remove_tree_wire(GP_CanvasContext* ctx_, GP_TableContex
     c->tree_wires.erase(std::remove_if(c->tree_wires.begin(), c->tree_wires.end(),
                                        [&](const auto& w) { return w.table == table && w.edge == edge; }),
                         c->tree_wires.end());
-    return c->tree_wires.size() != before ? 1 : 0;
+    if (c->tree_wires.size()==before) return 0;
+    ++c->tree_wire_revision;
+    return 1;
+}
+
+extern "C" int gp_canvas_remove_tree_wire_end(GP_CanvasContext* ctx_, int module, int contact, int writer, GP_TableContext* table, int edge) {
+    auto* c = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!c) return 0;
+    const auto before = c->tree_wires.size();
+    c->tree_wires.erase(std::remove_if(c->tree_wires.begin(), c->tree_wires.end(),
+                                       [&](const auto& w) { return w.module == module && w.contact == contact && w.writer == (writer ? 1 : 0) && w.table == table && w.edge == edge; }),
+                        c->tree_wires.end());
+    if (c->tree_wires.size() == before) return 0;
+    ++c->tree_wire_revision;
+    return 1;
 }
 
 extern "C" int gp_canvas_port_count(GP_CanvasContext* ctx_) {

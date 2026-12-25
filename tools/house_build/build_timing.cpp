@@ -16,7 +16,7 @@
 //
 // A socketed board is a table whose chip is fitted in play, so it is laid with its class and its gate rows and no chip:
 //   bare socket   [field_values] | [timing card rows] | [field_mail report] | [work_gate] | [board_controls]
-//   cabled socket Input x inputs | [field_values] | law_feed_write | law_feed_read | Output x outputs  (empty input: wait)
+//   cabled socket Input x inputs | [field_values] | law_feed_write | law_feed_read | Output x outputs | tensor_returns
 //                 (the chip row is fitted between the two feed rows, in play)
 // A table of the board's identity already laid by another subsystem is left as it is.
 //
@@ -334,16 +334,17 @@ int tool_id_row(HouseBuild& h, const std::string& name, std::string& id) {
 // A cabled socket: an Input row per input socket, the feed write, [the chip, fitted in play], the feed read, an Output
 // row per output. It waits until every input holds a packet.
 void lay_cabled_socket(HouseBuild& h, NodusHeadlessGraph* canvas, const std::string& identity, const MachineTable& design,
-                       const studio::machines::FieldValuesSettings& values) {
+                       const studio::machines::FieldValuesSettings& values, int trash_table) {
     const int t = h.table(canvas, identity);
     h.table_class(canvas, t, with_fields(design.class_text, kPowerBoardFields));
-    std::string write_id, read_id, values_id, latch_id, break_id, if_id, end_id;
+    std::string write_id, read_id, values_id, latch_id, break_id, if_id, end_id, returns_id;
     tool_id_row(h, "law_feed_write", write_id);
     tool_id_row(h, "law_feed_read", read_id);
     tool_id_row(h, "power_latch", latch_id);
     tool_id_row(h, "flow_break", break_id);
     tool_id_row(h, "flow_if", if_id);
     tool_id_row(h, "flow_end", end_id);
+    tool_id_row(h, "tensor_returns", returns_id);
     if (!values.fields.empty()) tool_id_row(h, "field_values", values_id);
     std::vector<GP_CanvasModuleRowDesc> rows;
     for (std::size_t k = 0; k < design.inputs.size(); ++k) rows.push_back({0, 0, 1, 0, nullptr});
@@ -361,6 +362,8 @@ void lay_cabled_socket(HouseBuild& h, NodusHeadlessGraph* canvas, const std::str
     const int read_row = int(rows.size());
     rows.push_back({1, 0, 0, 1, read_id.c_str()});
     for (std::size_t k = 0; k < design.outputs.size(); ++k) rows.push_back({2, 0, 1, 0, nullptr});
+    const int returns_row = int(rows.size());
+    rows.push_back({1, 0, 0, 1, returns_id.c_str()});
     if (!nodus_headless_set_module_rows(canvas, t, rows.data(), int(rows.size())) ||
         !nodus_headless_set_module_stack_contract(canvas, t, 1) || !nodus_headless_set_module_empty_input(canvas, t, 1))
         throw std::runtime_error(identity + ": cannot lay the cabled socket's rows");
@@ -386,6 +389,15 @@ void lay_cabled_socket(HouseBuild& h, NodusHeadlessGraph* canvas, const std::str
         if (!nodus_headless_set_row_state(canvas, t, values_row, b.data(), b.size()))
             throw std::runtime_error(identity + ": the starting values refused their settings");
     }
+    // A single rack trash table owns one unsized mint per return edge. Each
+    // mint has its own returned port, so no competing inputs share a reader.
+    const int trash_row = h.row(canvas, trash_table, "tensor_mint");
+    const GP_CanvasEdgeDesc ends{t, rp(returns_row, 0), trash_table, rp(trash_row, 0)};
+    const int returned = nodus_headless_add_edge(canvas, &ends, 0);
+    const int slots = std::max(16, int(2 * (design.inputs.size() + design.outputs.size())));
+    const NodusHeadlessFifoConfig fifo{8, slots, 0, nodus_headless_abstract_tensor_type_id(), 2, 16, 0};
+    if (returned < 0 || !nodus_headless_configure_edge_fifo(canvas, returned, &fifo))
+        throw std::runtime_error(identity + ": cannot cable the socket's tensor returns");
 }
 
 void lay_socketed_boards(HouseBuild& h) {
@@ -408,6 +420,7 @@ void lay_socketed_boards(HouseBuild& h) {
     };
 
     std::set<std::string> seen;
+    std::map<NodusHeadlessGraph*, int> packet_trash;
     for (auto& s : lines) {
         const auto identity = quoted(s), product = quoted(s);
         if (identity.empty() || product.empty()) throw std::runtime_error("Invalid socketed board package");
@@ -429,7 +442,14 @@ void lay_socketed_boards(HouseBuild& h) {
         studio::machines::FieldValuesSettings values;
         add_values(values, design);
         if (cabled) {
-            lay_cabled_socket(h, canvas, identity, design, values);
+            auto it = packet_trash.find(canvas);
+            if (it == packet_trash.end()) {
+                const int trash = h.table(canvas, identity + "/packet_returns");
+                h.table_class(canvas, trash, std::string("nodus.table-class.v1\nclass SocketPacketReturns\n") + kPowerBoardFields);
+                h.power_board(canvas, trash, latch_settings(3, 1.0, 0.0, 1), {});
+                it = packet_trash.emplace(canvas, trash).first;
+            }
+            lay_cabled_socket(h, canvas, identity, design, values, it->second);
             continue;
         }
 
@@ -480,6 +500,28 @@ std::string timing_product(const HouseBuild& h) {
     quoted(s); quoted(s); quoted(s);
     return quoted(s);
 }
+std::string crystal_timing_product(const HouseBuild& h) {
+    if (auto product = timing_product(h); !product.empty()) return product;
+    auto lines = h.lines_of("map_render_timing");
+    if (lines.empty()) return {};
+    quoted(lines.front());
+    return quoted(lines.front());
+}
+double board_crystal(const HouseBuild& h, const std::string& board) {
+    for (auto& line : h.lines_of("timing_crystal")) {
+        const auto fitted = quoted(line);
+        quoted(line);   // its reference on the board
+        std::istringstream frequency(quoted(line));
+        double hz{};
+        std::string unit;
+        if (fitted != board || !(frequency >> hz >> unit)) continue;
+        if (unit == "MHz") hz *= 1e6;
+        else if (unit == "kHz") hz *= 1e3;
+        else if (unit != "Hz") continue;
+        if (std::isfinite(hz) && hz > 0.) return hz;
+    }
+    return 0.;
+}
 std::string timing_law_prefix(const HouseBuild& h) {
     const auto product = timing_product(h);
     return product.empty() ? std::string() : "nodus.machine." + read_design(h, product, "timing card").machine + ".";
@@ -487,16 +529,17 @@ std::string timing_law_prefix(const HouseBuild& h) {
 std::string timed_class(const HouseBuild& h, const std::string& product, const std::string& class_text) {
     return with_fields(class_text, read_design(h, product, "timing card").class_text, {"sample_present", "dt"});
 }
-void lay_timing_card(HouseBuild& h, NodusHeadlessGraph* canvas, int table, const std::string& product) {
+void lay_timing_card(HouseBuild& h, NodusHeadlessGraph* canvas, int table, const std::string& product,
+                     const std::string& step_field, double crystal_hz) {
     const auto d = read_design(h, product, "timing card");
     studio::machines::FieldValuesSettings values;
     add_values(values, d);
     if (!values.fields.empty()) h.row(canvas, table, "field_values", saved(values));
-    h.row(canvas, table, "board_timing_clock");
+    h.row(canvas, table, "board_timing_clock", saved(studio::machines::BoardTimingClockSettings{crystal_hz}));
     h.flow(canvas, table, "flow_if", "sample_present", 1);
     h.row(canvas, table, "cpu_fabric_dispatch", law_bytes(d, d.stages.front()));
     h.flow(canvas, table, "flow_end");
-    h.row(canvas, table, "board_timing_card", saved(studio::machines::BoardTimingCardSettings{"dt"}));
+    h.row(canvas, table, "board_timing_card", saved(studio::machines::BoardTimingCardSettings{step_field}));
 }
 
 void build_timing(HouseBuild& h) {

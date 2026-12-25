@@ -1,0 +1,1284 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Marble Studio · Remote</title>
+<style>
+  :root { color-scheme: dark; font: 16px system-ui, sans-serif; background: #10161b; color: #e5eced }
+  body { max-width: 1080px; margin: auto; padding: 24px }
+  header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap }
+  h1 { margin: 0; font-weight: 600; letter-spacing: -.04em; font-size: 2rem }
+  #room { color: #92b9b4; font-size: 1rem }
+  canvas, video { display: block; width: 100%; aspect-ratio: 16/9; margin: 20px 0 12px; background: #070b0e; border: 1px solid #2b3c43 }
+  #status { min-height: 1.5em; color: #b5c7c8 }
+  #exits { display: grid; grid-template-columns: repeat(auto-fit,minmax(180px,1fr)); gap: 8px; margin-top: 16px }
+  #recordings { display: grid; grid-template-columns: repeat(auto-fit,minmax(180px,1fr)); gap: 8px; margin: 12px 0 }
+  #panorama-view { touch-action: none; cursor: grab }
+  #panorama-view:active { cursor: grabbing }
+  #browser-live-view { touch-action: none }
+  #live-touch-panel { display: none; touch-action: none; user-select: none }
+  @media (any-pointer: coarse) {
+    #live-touch-panel { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 6px; margin: 8px 0 }
+    #live-touch-panel button { min-height: 48px; text-align: center; padding: 8px 4px; touch-action: none }
+    #live-touch-panel p { grid-column: 1/-1; margin: 0; color: #b5c7c8 }
+  }
+  #panorama-stage { position: relative }
+  #portal-actions { position: absolute; inset: 0; pointer-events: none }
+  #portal-actions button { position:absolute; transform:translate(-50%,-50%); pointer-events:auto; text-align:center; min-width:44px; min-height:44px; padding:4px 10px; background:#17373acc; border:1px solid #c2dbd8; border-radius:24px }
+  #lens-controls { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin: 10px 0 }
+  details { margin-top: 24px; color: #b5c7c8 }
+  button { background: #17373a; border: 1px solid #365d5d; color: #e2eeed; padding: 13px; text-align: left; font: inherit; border-radius: 4px; cursor: pointer }
+  button:not(:disabled):hover { background: #245054 }
+  button:disabled { opacity: .4; cursor: default }
+  #text-line { width:min(640px,70vw) }
+  #text-said { white-space:pre-wrap; margin:10px 0; max-height:50vh; overflow-y:auto }
+  #text-said button { padding:4px 10px; margin:2px 4px 2px 0 }
+  button:focus-visible { outline: 2px solid #e6ba73; outline-offset: 2px }
+  input { font: inherit; padding: 8px; width: min(280px,60vw); background: #131e23; color: inherit; border: 1px solid #405154 }
+  #work-view { position:fixed; inset:0; z-index:40; overflow-y:auto; background:#0b1013f2; padding:0 8px 60vh }
+  #work-view header { position:sticky; top:0; z-index:2; background:#0b1013; padding:8px 4px; align-items:center }
+  #work-view figure { position:relative; margin:0 auto 4px; max-width:1100px }
+  #work-view img { display:block; width:100% }
+  #work-view figure button { position:absolute; transform:translate(-50%,-50%); min-width:18px; min-height:18px; padding:0; background:transparent; border:1px solid transparent; border-radius:3px }
+  #work-view figure button:hover, #work-view figure button:focus-visible { background:#e6ba7333; border-color:#e6ba73 }
+  #work-view figure button:hover::after, #work-view figure button:focus-visible::after { content:attr(aria-label); position:absolute; left:50%; bottom:calc(100% + 4px); transform:translateX(-50%); white-space:nowrap; background:#10161b; padding:2px 8px; border-radius:3px; font-size:14px }
+  #work-view figcaption { max-width:1100px; margin:auto; padding:4px 0; color:#92b9b4 }
+  [hidden] { display:none!important }
+</style>
+</head>
+<body data-public-game="false">
+<header><h1>Marble Studio</h1><span id="room">Connecting</span></header>
+<div id="browser-live-controls" hidden><button id="browser-live-toggle">Play live (browser shader)</button><label>Shader <select id="browser-live-shader"><option value="">The house’s</option><option value="studio">Studio Phong</option><option value="base">Base (fast)</option><option value="cartoon">Cartoon</option></select></label><button id="browser-live-camera" hidden aria-pressed="false">Camera (V)</button><span id="browser-live-lens" hidden><label>Lens <select data-dial="0"></select></label> <label>Aperture <select data-dial="2"></select></label> <label>Focus <select data-dial="1"></select></label></span><button id="browser-live-return" hidden>Return to recorded</button><button id="browser-live-work" hidden>Work view (R)</button><span id="browser-live-status" role="status"></span><p id="browser-live-hint" hidden>WASD to move, click the live image to look, E to interact. V looks through the camera and V leaves it; there the wheel changes the lens, [ and ] the focus, comma and period the aperture.</p></div>
+<canvas width="1280" height="720" id="view" aria-label="Recorded game transition"></canvas>
+<video id="transition" playsinline muted hidden aria-label="Recorded game transition"></video>
+<div id="panorama-stage"><canvas id="panorama-view" hidden aria-label="Look around the recorded location"></canvas><div id="portal-actions" aria-label="Travel portals" hidden></div></div>
+<div id="lens-controls" hidden><label>Projection <select aria-label="Lens projection"></select></label><label>Focal length (mm) <input type="range" min="8" max="50" value="20" aria-label="Focal length"></label><label><input type="checkbox" checked aria-label="Automatic eye exposure"> Automatic eye</label></div>
+<button id="show-directions" hidden aria-pressed="false">Directions (N)</button>
+<label id="interaction-controls" hidden>Click action <select id="interaction-mode"><option value="approach">Approach</option><option value="back">Other side</option><option value="use">Use</option><option value="fire">Fire</option></select></label>
+<button id="traversal-pause" hidden>Pause traversal</button>
+<canvas id="browser-live-view" width="640" height="360" hidden aria-label="Live browser shader view"></canvas>
+<div id="live-touch-panel" hidden aria-label="Live touch controls">
+  <p>Drag the image to look.</p>
+  <button data-live-key="w">Forward</button><button data-live-key="s">Back</button><button data-live-key="a">Left</button><button data-live-key="d">Right</button>
+  <button data-live-key=" ">Jump</button><button data-live-key="c">Crouch</button><button data-live-action="16">Use</button><button data-live-action="32">Fire</button>
+</div>
+<div id="work-view" role="dialog" aria-label="Work view" hidden><header><strong id="work-title"></strong><span id="work-status" role="status"></span><button id="work-close">Close (R)</button></header><div id="work-photos"></div></div>
+<div id="house-down" role="alert" hidden style="position:fixed;top:10px;left:50%;transform:translateX(-50%);z-index:50;padding:8px 18px;border-radius:6px;background:#a3182a;color:#fff;font-weight:600;box-shadow:0 2px 12px #000a"></div>
+<div id="status" role="status">Waiting for the house</div>
+<div id="exits" aria-label="Available destinations"></div>
+<details id="text-play" hidden><summary>Play by text, or go to a machine</summary>
+<form id="text-form"><label>Say <input id="text-line" autocomplete="off" maxlength="120" list="text-names" placeholder="look · go &lt;room or machine&gt; · examine &lt;machine&gt; · list &lt;words&gt;"></label> <button>Do it</button><datalist id="text-names"></datalist></form>
+<div id="text-said" role="log"></div>
+</details>
+<button id="respawn" hidden>Respawn at the starting point</button>
+<details id="shared-map" hidden><summary>Shared house map</summary><p id="map-status" role="status"></p><canvas id="map-view" hidden aria-label="Native house map"></canvas><ul id="map-occupants" aria-label="Current map occupants"></ul></details>
+<details id="inspect-system" hidden><summary>Inspect the running system</summary>
+  <p>The house's own graph, live: every table and cable, what they carry and how full they are. Looking changes nothing. <a href="graph" target="_blank" rel="noopener">Open in its own tab</a></p>
+</details>
+<details id="archive" hidden><summary>Recorded traversals</summary><div id="recordings"></div></details>
+<details id="browser-preview" hidden><summary>Recorded-view GPU preview</summary>
+  <button id="browser-preview-toggle">Render recorded preview</button><p id="browser-preview-status" role="status">To move around in live mode, use Play live above.</p>
+  <div style="display:flex;gap:16px;flex-wrap:wrap"><div><span>Own qualified preview</span><canvas id="browser-preview-own" width="160" height="160" hidden style="width:160px;aspect-ratio:1"></canvas></div>
+  <div><span>Last native server preview</span><canvas id="browser-preview-server" width="160" height="160" hidden style="width:160px;aspect-ratio:1"></canvas></div></div>
+</details>
+<script>
+  const room = document.querySelector("#room"), status = document.querySelector("#status");
+  const exits = document.querySelector("#exits"), canvas = document.querySelector("#view");
+  const respawnButton = document.querySelector("#respawn");
+  const ctx = canvas.getContext("2d");
+  const video = document.querySelector("#transition");
+  const panorama = document.querySelector("#panorama-view"), lensControls = document.querySelector("#lens-controls");
+  const portalActions=document.querySelector("#portal-actions"), directionButton=document.querySelector("#show-directions");
+  const portalButtons=new Map();
+  let showDirections=false;
+  function toggleDirections() {
+    showDirections=!showDirections;
+    directionButton.setAttribute("aria-pressed",String(showDirections));
+    drawPortalActions();
+  }
+  directionButton.addEventListener("click",toggleDirections);
+  document.addEventListener("keydown",event=>{
+    if(event.key.toLowerCase()==="n"&&!event.repeat&&!/^(INPUT|SELECT|TEXTAREA)$/.test(event.target.tagName))toggleDirections();
+  });
+  const pauseTraversal=document.querySelector("#traversal-pause");
+  let traversalPaused=false, videoTraversal=false;
+  pauseTraversal.addEventListener("click",async()=>{
+    traversalPaused=!traversalPaused;
+    pauseTraversal.textContent=traversalPaused?"Resume traversal":"Pause traversal";
+    if(videoTraversal) {
+      if(traversalPaused)video.pause();else await video.play();
+    }
+    status.textContent=traversalPaused?"Traversal paused":"Playing recorded transition";
+  });
+  let panoramaViewer = null;
+  let cameraPose = null;
+  let panoramaRefreshTimer=null, panoramaRevision=0;
+  let avatarIdentity=sessionStorage.getItem("marbleAvatar");
+  if(!avatarIdentity) {
+    avatarIdentity="web-"+crypto.randomUUID();
+    sessionStorage.setItem("marbleAvatar",avatarIdentity);
+  }
+  let avatarCredential=sessionStorage.getItem("marbleAvatarCredential");
+  if(!avatarCredential){avatarCredential=Array.from(crypto.getRandomValues(new Uint8Array(32)),x=>x.toString(16).padStart(2,"0")).join("");sessionStorage.setItem("marbleAvatarCredential",avatarCredential);}
+  let pendingPresentation=null, presenting=false, lastPresentation="";
+  const pendingActions=[];
+  let recordingsList=[];
+  const publicGame=document.body.dataset.publicGame==="true";
+  let busy = false, page = null;
+  const sharedMap=document.querySelector("#shared-map"), mapView=document.querySelector("#map-view");
+  const browserPreview=document.querySelector("#browser-preview"), browserPreviewButton=document.querySelector("#browser-preview-toggle");
+  let browserPreviewMounted=false,previewStop=null,liveMode=false, liveSession=null, liveStop=null, liveSending=false, liveTimer=null, liveMouse=[0,0], liveActions=0;
+  let liveStateTimer=null, liveRenderer=null, livePose=null, liveFov=62, livePanel=null;
+  let liveLenses=null, liveFinder=false, liveDials=[0,0,0,0];
+  // One socket carries the live player: controls up, the admitted camera and geometry deltas pushed down.
+  // Without it the page keeps the request-per-control path.
+  let liveSocket=null, livePlayer=null, livePackets=[], livePacketWaiter=null, liveGeometryAfter=null, liveInputFrame=0;
+  function receiveLive(event) {
+    if(typeof event.data==="string") {
+      const message=JSON.parse(event.data);
+      if(message.panel){livePanel=message.panel;liveRenderer?.setPanel(livePanel);}
+      return;
+    }
+    const view=new DataView(event.data),magic=view.getUint32(0,true);
+    if(magic===0x314d4143) {
+      if(!liveSession)return;
+      livePose={actor_slot:view.getUint32(4,true),eye:[8,16,24].map(at=>view.getFloat64(at,true)),direction:[32,40,48].map(at=>view.getFloat64(at,true))};
+      liveRenderer?.setView({...livePose,fov:liveFov});
+    } else if(magic===0x31444753) {
+      // A resubscription from zero starts at the next keyframe.
+      if(liveGeometryAfter===0n&&!livePackets.length&&view.getUint32(8,true)!==1)return;
+      livePackets.push(event.data);livePacketWaiter?.();
+    }
+  }
+  function openLiveSocket() {
+    const url=new URL("api/live/ws",location.href);url.protocol=url.protocol==="https:"?"wss:":"ws:";
+    return new Promise(resolve=>{
+      const socket=new WebSocket(url);socket.binaryType="arraybuffer";socket.onmessage=receiveLive;
+      socket.onopen=()=>resolve(socket);
+      socket.onclose=()=>{
+        resolve(null);
+        if(liveSocket!==socket)return;
+        liveSocket=null;livePacketWaiter?.();
+        if(liveSession&&livePlayer)void pollLiveState(liveSession);
+      };
+    });
+  }
+  function closeLiveSocket() {
+    const socket=liveSocket;liveSocket=null;livePlayer=null;livePackets=[];liveGeometryAfter=null;
+    livePacketWaiter?.();socket?.close();
+  }
+  // The renderer asks for the packet after a sequence; the socket has usually pushed it already.
+  async function liveRequest(url,options={}) {
+    const match=liveSocket&&/^\/api\/render\/geometry\/(\d+)$/.exec(url);
+    if(!match)return request(url,options);
+    const after=BigInt(match[1]);
+    if(after!==liveGeometryAfter){liveGeometryAfter=after;livePackets=[];liveSocket.send(`{"geometry_after":${after}}`);}
+    while(!livePackets.length&&liveSocket&&!options.signal?.aborted) {
+      await new Promise(resolve=>{
+        const done=()=>{options.signal?.removeEventListener("abort",done);resolve();};
+        livePacketWaiter=done;options.signal?.addEventListener("abort",done);
+      });
+      livePacketWaiter=null;
+    }
+    if(options.signal?.aborted)throw new DOMException("Aborted","AbortError");
+    const packet=livePackets.shift();
+    if(!packet){liveGeometryAfter=null;return request(url,options);}
+    liveGeometryAfter=new DataView(packet).getBigUint64(16,true);
+    return {status:200,arrayBuffer:async()=>packet};
+  }
+  // Input is sent as it happens, at most once per frame; the interval keeps held keys flowing.
+  const sendLiveSoon=()=>{if(liveSocket)liveInputFrame||=requestAnimationFrame(()=>{liveInputFrame=0;void liveControl();});};
+  function disconnectLive() {
+    if(!liveSession)return;
+    const body=JSON.stringify({identity:avatarIdentity,credential:avatarCredential,session:liveSession,ticket:0});
+    void request("/api/live/leave",{method:"POST",headers:{"Content-Type":"application/json"},body,keepalive:true,background:true}).catch(()=>{});
+  }
+  window.addEventListener("pagehide",disconnectLive);
+  const liveKeys=new Set(),liveControls=document.querySelector("#browser-live-controls"),liveButton=document.querySelector("#browser-live-toggle"),liveReturn=document.querySelector("#browser-live-return"),liveStatus=document.querySelector("#browser-live-status"),liveView=document.querySelector("#browser-live-view");
+  const liveTouch=document.querySelector("#live-touch-panel"),touchPointers=new Map();
+  const liveHint=document.querySelector("#browser-live-hint");
+  let lookPointer=null;
+  const clearLiveInput=()=>{liveKeys.clear();liveMouse=[0,0];liveActions=0;touchPointers.clear();lookPointer=null;};
+  async function liveControl() {
+    if(!liveSession||liveSending)return;
+    const axis=(positive,negative)=>Number(positive.some(key=>liveKeys.has(key)))-Number(negative.some(key=>liveKeys.has(key)));
+    const flags=(liveKeys.has("shift")?1:0)|(liveKeys.has(" ")?2:0)|(liveKeys.has("c")?4:0)|liveActions;
+    const forward=axis(["w","arrowup"],["s","arrowdown"]),side=axis(["d","arrowright"],["a","arrowleft"]);
+    const magnitude=Math.max(1,Math.hypot(forward,side));
+    const control=[forward/magnitude,side/magnitude,...liveMouse,0,0,flags,1];
+    if(liveSocket&&livePlayer) {
+      // A backed-up socket keeps accumulating here instead of queueing stale frames.
+      if(liveSocket.readyState!==WebSocket.OPEN||liveSocket.bufferedAmount>256)return;
+      liveMouse=[0,0];liveActions=0;liveSocket.send(new Float64Array(control));return;
+    }
+    liveSending=true;liveMouse=[0,0];liveActions=0;
+    try{await request("/api/live/control",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({identity:avatarIdentity,credential:avatarCredential,session:liveSession,control}),background:true});}
+    catch(error){liveStatus.textContent=error.message;liveMouse[0]+=control[2];liveMouse[1]+=control[3];liveActions|=flags&48;}
+    finally{liveSending=false;}
+  }
+  document.addEventListener("keydown",event=>{if(!liveSession||!liveMode||event.target.matches?.("input,select"))return;const key=event.key.toLowerCase();if(["w","a","s","d","arrowup","arrowdown","arrowleft","arrowright","shift"," ","c","e"].includes(key)){event.preventDefault();liveKeys.add(key);if(key==="e"&&!event.repeat)liveActions|=16;if(!event.repeat)sendLiveSoon();}});
+  document.addEventListener("keyup",event=>{if(liveKeys.delete(event.key.toLowerCase()))sendLiveSoon();});
+  window.addEventListener("blur",clearLiveInput);
+  // The work view: the photographs of the machines in front of the player, one above the other as they stand, to scroll
+  // through. A control in a picture is pressed by the player's own hand: look at its place in the house and use it, in
+  // one input, so the house decides about reach and what is in the way exactly as it does for a walk-up press.
+  const work={view:document.querySelector("#work-view"),photos:document.querySelector("#work-photos"),title:document.querySelector("#work-title"),status:document.querySelector("#work-status"),open:document.querySelector("#browser-live-work")};
+  const workReach=2.5;
+  function pressAt(center) {
+    if(!liveSession||!livePose)return false;
+    const to=center.map((x,i)=>x-livePose.eye[i]),length=Math.hypot(...to),d=livePose.direction;
+    if(!(length>1e-6))return false;
+    const bearing=v=>Math.atan2(v[0],-v[2]),turn=bearing(to)-bearing(d);
+    const aim=[Math.atan2(Math.sin(turn),Math.cos(turn)),Math.asin(Math.max(-1,Math.min(1,d[1])))-Math.asin(to[1]/length)];
+    const control=[0,0,0,0,...aim,16,1];
+    if(liveSocket&&livePlayer) {
+      if(liveSocket.readyState!==WebSocket.OPEN)return false;
+      liveSocket.send(new Float64Array(control));return true;
+    }
+    void request("/api/live/control",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({identity:avatarIdentity,credential:avatarCredential,session:liveSession,control}),background:true}).catch(error=>{work.status.textContent=error.message;});
+    return true;
+  }
+  function workPhotos(photos) {
+    const eye=livePose.eye,facing=[];
+    for(const photo of photos) {
+      const yaw=photo.yaw*Math.PI/180,out=[Math.sin(yaw),0,Math.cos(yaw)],right=[Math.cos(yaw),0,-Math.sin(yaw)];
+      const away=eye.map((x,i)=>x-photo.middle[i]),front=away[0]*out[0]+away[2]*out[2],aside=Math.abs(away[0]*right[0]+away[2]*right[2]);
+      if(front>0&&front<workReach&&aside<photo.width*photo.scale/2+.4)facing.push({photo,front});
+    }
+    if(!facing.length)return [];
+    // The side the player looks at most squarely; a rack's one elevation only when none of its machines has its own picture.
+    const d=livePose.direction,square=p=>-(d[0]*Math.sin(p.yaw*Math.PI/180)+d[2]*Math.cos(p.yaw*Math.PI/180));
+    const yaw=facing.reduce((best,p)=>square(p.photo)>square(best.photo)?p:best).photo.yaw;
+    const chosen=facing.map(p=>p.photo).filter(p=>p.yaw===yaw);
+    const single=chosen.filter(p=>!chosen.some(q=>q.name.startsWith(p.name+"/")));
+    return single.sort((a,b)=>b.middle[1]-a.middle[1]);
+  }
+  function closeWork() { work.view.hidden=true;work.photos.replaceChildren(); }
+  async function openWork() {
+    if(!liveSession||!livePose)return;
+    clearLiveInput();document.exitPointerLock?.();
+    work.view.hidden=false;work.title.textContent="Work view";work.status.textContent="Looking for pictures of what is in front of you…";
+    let photos;
+    try{photos=workPhotos((await request("/api/photos",{background:true}).then(r=>r.json())).photos);}
+    catch(error){work.status.textContent=error.message;return;}
+    if(!photos.length){work.status.textContent="Nothing in front of you has been photographed. Stand before a rack, closer than 2.5 m.";return;}
+    work.status.textContent="Scroll through the rack; click a control to use it.";
+    work.photos.replaceChildren(...photos.map(photo=>{
+      const block=document.createElement("div"),caption=document.createElement("figcaption"),figure=document.createElement("figure"),image=new Image();
+      caption.textContent=photo.title;image.src=`api/photos/${photo.file}?${photo.version}`;image.width=photo.width;image.height=photo.height;image.style.height="auto";image.alt=`${photo.title}, ${photo.side}`;image.loading="lazy";
+      figure.append(image,...photo.controls.map(control=>{
+        const button=document.createElement("button"),[x,y,w,h]=control.at;
+        button.style.cssText=`left:${x*100}%;top:${y*100}%;width:${w*200}%;height:${h*200}%`;button.setAttribute("aria-label",control.label||control.id);
+        button.addEventListener("click",()=>{work.status.textContent=pressAt(control.center)?`Pressed ${control.label||control.id}`:"The live connection is not open";});
+        return button;
+      }));
+      block.append(caption,figure);return block;
+    }));
+  }
+  work.open.addEventListener("click",()=>void openWork());
+  document.querySelector("#work-close").addEventListener("click",closeWork);
+  document.addEventListener("keydown",event=>{
+    if(!liveSession||!liveMode||event.target.matches?.("input,select")||event.repeat||event.ctrlKey||event.altKey||event.metaKey)return;
+    if(event.key.toLowerCase()==="r"){event.preventDefault();if(work.view.hidden)void openWork();else closeWork();}
+    else if(event.key==="Escape"&&!work.view.hidden)closeWork();
+  });
+  for(const button of liveTouch.querySelectorAll("button")) {
+    const release=event=>{
+      const key=touchPointers.get(event.pointerId);touchPointers.delete(event.pointerId);
+      if(key!==undefined&&!Array.from(touchPointers.values()).includes(key))liveKeys.delete(key);
+    };
+    button.addEventListener("pointerdown",event=>{
+      if(!liveSession)return;
+      event.preventDefault();button.setPointerCapture(event.pointerId);
+      if(button.dataset.liveKey!==undefined){touchPointers.set(event.pointerId,button.dataset.liveKey);liveKeys.add(button.dataset.liveKey);}
+      else liveActions|=Number(button.dataset.liveAction);
+      sendLiveSoon();
+    });
+    for(const event of ["pointerup","pointercancel","lostpointercapture"])button.addEventListener(event,release);
+  }
+  liveView.addEventListener("pointerdown",event=>{
+    if(!liveSession)return;
+    if(event.pointerType!=="mouse") {
+      if(lookPointer)return;
+      event.preventDefault();liveView.setPointerCapture(event.pointerId);
+      lookPointer={id:event.pointerId,x:event.clientX,y:event.clientY};return;
+    }
+    if(document.pointerLockElement===liveView){liveActions|=32;sendLiveSoon();}else liveView.requestPointerLock?.();
+  });
+  liveView.addEventListener("pointermove",event=>{
+    if(!liveSession||lookPointer?.id!==event.pointerId)return;
+    liveMouse[0]+=event.clientX-lookPointer.x;liveMouse[1]+=event.clientY-lookPointer.y;
+    lookPointer.x=event.clientX;lookPointer.y=event.clientY;sendLiveSoon();
+  });
+  for(const event of ["pointerup","pointercancel","lostpointercapture"])liveView.addEventListener(event,e=>{if(lookPointer?.id===e.pointerId)lookPointer=null;});
+  document.addEventListener("mousemove",event=>{if(liveSession&&document.pointerLockElement===liveView){liveMouse[0]+=event.movementX;liveMouse[1]+=event.movementY;sendLiveSoon();}});
+  liveView.addEventListener("wheel",event=>{
+    if(!liveSession||!livePose)return;
+    event.preventDefault();if(liveFinder){turnDial(0,-Math.sign(event.deltaY));return;}
+    liveFov=Math.max(20,Math.min(100,liveFov+Math.sign(event.deltaY)*3));
+    liveRenderer?.setView({...livePose,fov:liveFov});
+  },{passive:false});
+  // Whether the house itself is there: its server can answer for it, or not answer either.
+  {
+    const note=document.querySelector("#house-down");let since=0,wasLive=false;
+    const check=async()=>{
+      let up=false,server=true;
+      try{const r=await fetch("api/house",{cache:"no-store",signal:AbortSignal.timeout(5000)});up=r.ok&&(await r.json()).up;}catch(_){server=false;}
+      if(!up){
+        since||=Date.now();wasLive||=!!liveSession;const s=Math.round((Date.now()-since)/1000);
+        note.textContent=`${server?"The house is down":"The server is not answering"}${s>2?` (${s<90?s+" s":Math.round(s/60)+" min"})`:""}. This page will carry on when it is back.`;
+        note.hidden=false;
+      } else if(since) {
+        since=0;note.hidden=!wasLive;
+        if(wasLive){note.textContent="The house is back. Leave live and go live again to rejoin it.";wasLive=false;setTimeout(()=>{if(!since)note.hidden=true;},15000);}
+      }
+      setTimeout(check,document.hidden?10000:3000);
+    };
+    void check();
+  }
+  async function pollLiveState(session) {
+    if(liveSession!==session)return;
+    try {
+      const response=await request(`/api/live/state/${session}`,{background:true});
+      if(response.status===200) {
+        const pose=await response.json();
+        if(liveSession===session){livePose=pose;liveRenderer?.setView({...pose,fov:liveFov});}
+      }
+    }catch(error){liveStatus.textContent=error.message;}
+    finally{if(liveSession===session)liveStateTimer=setTimeout(()=>pollLiveState(session),50);}
+  }
+  document.querySelector("#browser-live-shader").addEventListener("change",event=>liveRenderer?.setShader(event.target.value));
+  // The visitor's own finder, on the Player Camera's lens table: lens, focus, iris and back, a dial each.
+  const cameraButton=document.querySelector("#browser-live-camera"),lensPanel=document.querySelector("#browser-live-lens");
+  const dialMarks=[row=>`${row.focal_mm} mm`,row=>`${row.focus_m} m`,row=>`f/${row.f_number}`];
+  function showFinder() {
+    if(!liveLenses)return;
+    cameraButton.textContent=liveFinder?"Leave the camera (V)":"Camera (V)";cameraButton.setAttribute("aria-pressed",String(liveFinder));
+    lensPanel.hidden=!liveFinder;
+    for(const select of lensPanel.querySelectorAll("select")) {
+      // A lens that opens no wider, or focuses no nearer, says the same for several stops: they are one choice.
+      const dial=Number(select.dataset.dial),marks=new Map();
+      for(let stop=0;stop<liveLenses.counts[dial];stop++){const at=[...liveDials];at[dial]=stop;marks.set(dialMarks[dial](liveLenses.at(at)),stop);}
+      select.replaceChildren(...[...marks].map(([mark,stop])=>new Option(mark,stop)));
+      select.value=String(marks.get(dialMarks[dial](liveLenses.at(liveDials))));
+    }
+    void liveRenderer?.setFinder(liveFinder?liveLenses.at(liveDials):null).catch(error=>{liveStatus.textContent=error.message;});
+  }
+  function turnDial(dial,steps) {
+    const mark=()=>dialMarks[dial](liveLenses.at(liveDials)),was=mark();
+    for(let next=liveDials[dial]+steps;next>=0&&next<liveLenses.counts[dial]&&mark()===was;next+=steps)liveDials[dial]=next;
+    showFinder();
+  }
+  const toggleFinder=()=>{if(liveSession&&liveLenses){liveFinder=!liveFinder;showFinder();}};
+  cameraButton.addEventListener("click",toggleFinder);
+  lensPanel.addEventListener("change",event=>{liveDials[Number(event.target.dataset.dial)]=Number(event.target.value);showFinder();});
+  document.addEventListener("keydown",event=>{
+    if(!liveSession||!liveMode||event.ctrlKey||event.metaKey||event.altKey||event.target.closest?.("input,textarea"))return;
+    const turn={BracketLeft:[1,-1],BracketRight:[1,1],Comma:[2,-1],Period:[2,1]}[event.code];
+    if(event.code==="KeyV"){event.preventDefault();if(!event.repeat)toggleFinder();}
+    else if(turn&&liveFinder){event.preventDefault();turnDial(...turn);}
+  });
+  liveButton.addEventListener("click",async event=>{
+    previewStop?.();browserPreview.open=false;
+    event.stopImmediatePropagation();if(busy||liveMode){liveStatus.textContent="Wait for the current recorded transition to finish before entering live mode.";return;}
+    liveMode=true;liveButton.disabled=true;liveStatus.textContent="Loading the browser shader…";
+    try {
+      const {createStudioPhongLiveRenderer,studioLensTable}=await import("./assets/render-client/studio_phong_preview_worker.js");
+      const join={identity:avatarIdentity,credential:avatarCredential};
+      if(cameraPose?.recording && panoramaViewer && !panorama.hidden && !sessionStorage.getItem("marbleLiveActive")) {
+        const direction=panoramaViewer.viewDirection();
+        while(presenting)await delay(25);
+        await request("/api/presented",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({...join,recording:cameraPose.recording,frame:cameraPose.frame??null,direction})});
+        Object.assign(join,{ticket:cameraPose.recording,ordinal:cameraPose.frame??null,direction});
+      }
+      liveSocket=await openLiveSocket();
+      liveRenderer=await createStudioPhongLiveRenderer({canvas:liveView,request:liveRequest,shader:document.querySelector("#browser-live-shader").value,status:message=>{liveStatus.textContent=message;},onError:error=>{
+        disconnectLive();liveStop?.();liveStatus.textContent=error.message;
+      }});
+      if(livePanel)liveRenderer.setPanel(livePanel);
+      // A house with no lens table has no camera to look through.
+      liveLenses??=await request("/api/render/assets/camera-optics.txt",{background:true}).then(r=>r.text()).then(studioLensTable).catch(()=>null);
+      if(liveLenses)liveDials=liveLenses.counts.map((stops,dial)=>dial%2?Math.floor(stops/2):0);   // as the house's camera starts
+      const admission=await request("/api/live/join",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(join)}).then(r=>r.json());
+      liveSession=admission.session;
+      liveStop=()=>{clearInterval(liveTimer);clearTimeout(liveStateTimer);closeLiveSocket();liveRenderer?.close();liveRenderer=null;livePose=null;liveSession=null;clearLiveInput();liveReturn.hidden=liveTouch.hidden=liveHint.hidden=cameraButton.hidden=lensPanel.hidden=work.open.hidden=true;closeWork();liveFinder=false;liveMode=false;liveButton.disabled=false;};
+      sessionStorage.setItem("marbleLiveActive","1");closePanorama();canvas.hidden=video.hidden=true;liveView.hidden=false;liveReturn.hidden=false;liveTouch.hidden=false;exits.hidden=respawnButton.hidden=interactionControls.hidden=true;
+      liveHint.hidden=work.open.hidden=false;cameraButton.hidden=!liveLenses;showFinder();liveTimer=setInterval(liveControl,1000/60);
+      if(liveSocket){livePlayer={identity:avatarIdentity,credential:avatarCredential,session:liveSession};liveSocket.send(JSON.stringify(livePlayer));}
+      else void pollLiveState(liveSession);
+    }catch(error){closeLiveSocket();liveRenderer?.close();liveRenderer=null;liveMode=false;liveButton.disabled=false;liveStatus.textContent=error.message;}
+  });
+  liveReturn.addEventListener("click",async()=>{
+    if(!liveSession||busy)return;
+    clearInterval(liveTimer);clearTimeout(liveStateTimer);clearLiveInput();liveTouch.hidden=true;document.exitPointerLock?.();
+    busy=true;liveReturn.disabled=true;const session=liveSession;liveSession=null;let admittedLeave=false;
+    try {
+      while(liveSending)await delay(25);
+      const ticket=Date.now()*1000+crypto.getRandomValues(new Uint32Array(1))[0]%1000;
+      const admitted=await request("/api/live/leave",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({identity:avatarIdentity,credential:avatarCredential,session,ticket})}).then(r=>r.json());
+      admittedLeave=true;liveStatus.textContent="Recording your settled location…";
+      for(;;){const response=await request(admitted.result);if(response.status===202){await delay(500);continue;}const result=await response.json();if(!result.panorama)throw Error("The settled location could not be recorded");
+        liveStop?.();sessionStorage.removeItem("marbleLiveActive");liveView.hidden=liveReturn.hidden=true;liveMode=false;exits.hidden=false;await showPanorama(result);await readDecisions();await readRecordings();break;}
+    }catch(error){liveStatus.textContent=error.message;if(!admittedLeave){liveSession=session;liveTouch.hidden=false;liveTimer=setInterval(liveControl,1000/60);if(!liveSocket)void pollLiveState(session);}else liveStop?.();}
+    finally{busy=false;liveReturn.disabled=false;}
+  });
+  browserPreviewButton.addEventListener("click",async event=>{
+    if(browserPreviewMounted)return;if(liveMode)return;
+    event.stopImmediatePropagation();
+    const previewStatus=document.querySelector("#browser-preview-status");
+    try {
+      const {mountBrowserPreview}=await import("./assets/house_browser_preview.js");
+      previewStop=mountBrowserPreview({button:browserPreviewButton,canvas:document.querySelector("#browser-preview-own"),
+        serverCanvas:document.querySelector("#browser-preview-server"),status:previewStatus,request,nativeFrame,
+        identity:avatarIdentity,requestView:()=>{lastPresentation="";presented();}});
+      browserPreviewMounted=true;browserPreviewButton.click();
+    }catch(error){previewStatus.textContent=error.message;}
+  });
+  const mapStatus=document.querySelector("#map-status"), mapOccupants=document.querySelector("#map-occupants");
+  const interactionControls=document.querySelector("#interaction-controls"), interactionMode=document.querySelector("#interaction-mode");
+  let mapTimer=null, mapRefreshing=false;
+  const title = s => s.replaceAll("_", " ");
+  const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+  async function request(url, options = {}) {
+    const {background=false,...fetchOptions}=options;
+    const headers = new Headers(options.headers);
+    const target=new URL(url.replace(/^\//, ""), location.href);
+    let response;
+    for(let attempt=0;;attempt++) {
+      response=await fetch(target,{cache:"no-store",...fetchOptions,headers});
+      if(!background && (options.method??"GET")==="GET" && [502,503,504].includes(response.status) && attempt<30) {
+        status.textContent="Waiting for the house service";
+        await delay(2000);
+        continue;
+      }
+      break;
+    }
+    const contentType=response.headers.get("Content-Type")??"";
+    if(response.status===304 && headers.has("If-None-Match"))return response;
+    if(!response.ok) {
+      const message=contentType.includes("application/json")?(await response.json()).error:null;
+      throw Error(message||response.statusText||`House service returned HTTP ${response.status}`);
+    }
+    if(url.startsWith("/api/") && contentType.includes("text/html"))
+      throw Error("The house API returned a web page. Refresh when the house service is ready.");
+    return response;
+  }
+  function nativeFrame(buffer) {
+    const header=new DataView(buffer);
+    if(header.byteLength<40 || new TextDecoder().decode(new Uint8Array(buffer,0,8))!=="NFRM001\0")
+      throw Error("Invalid native map packet");
+    const dtype=header.getUint32(8,true), rank=header.getUint32(12,true);
+    const color=header.getUint32(16,true), origin=header.getUint32(20,true);
+    const size=Number(header.getBigUint64(24,true)), offset=32+rank*8;
+    if(rank<1 || rank>3 || offset+size!==header.byteLength)throw Error("Invalid native map dimensions");
+    const dimensions=Array.from({length:rank},(_,i)=>Number(header.getBigUint64(32+i*8,true)));
+    return {dtype,rank,color,origin,dimensions,body:buffer.slice(offset)};
+  }
+  function showMapOccupants(packet,health=[]) {
+    if(packet.dtype!==2 || packet.rank!==1 || packet.body.byteLength!==packet.dimensions[0]*8)
+      throw Error("Invalid native occupant state");
+    const state=new DataView(packet.body), value=i=>state.getFloat64(i*8,true);
+    const count=value(3), capacity=value(12), identityBytes=value(13), stride=5+identityBytes;
+    if(!Number.isInteger(count) || count<0 || !Number.isInteger(capacity) || count>capacity ||
+      !Number.isInteger(identityBytes) || identityBytes<1 || 14+capacity*stride>packet.dimensions[0])
+      throw Error("Invalid native occupant slots");
+    mapOccupants.replaceChildren();
+    for(let i=0;i<count;i++) {
+      const at=14+i*stride, flags=value(at), roomId=value(at+1);
+      if(flags&4)continue;
+      const identity=new TextDecoder().decode(Uint8Array.from({length:identityBytes},(_,j)=>value(at+5+j))).split("\0")[0];
+      if(!identity)continue;
+      const item=document.createElement("li");
+      const name=identity===avatarIdentity?"You":identity.startsWith("web-")?`Web player ${identity.slice(4,12)}`:identity;
+      const roomName=roomId===page?.room?page.name:page?.exits?.find(exit=>exit.destination===roomId)?.name;
+      const reading=health.find(entry=>entry.actor===i);
+      item.textContent=`${name} · ${roomName??`Room ${roomId}`}${flags&8?" · Unconscious":flags&1?" · Frozen":""}${reading?` · Volume ${Math.round(100*reading.volume_fraction)}% · Pressure ${Math.round(100*reading.pressure)}%`:""}`;
+      mapOccupants.append(item);
+    }
+  }
+  async function refreshSharedMap() {
+    if(!sharedMap.open || !page?.map_state || mapRefreshing)return;
+    mapRefreshing=true;
+    try {
+      const state=await request("/api/map/state");
+      if(state.status===200) {
+        const health=page.avatar_health?await request("/api/map/health",{background:true}):null;
+        const observations=health?.ok?(await health.json()).actors:[];
+        showMapOccupants(nativeFrame(await state.arrayBuffer()),observations);
+      }
+      if(page.map_frame) {
+        const response=await request("/api/map/frame");
+        if(response.status===200) {
+          const image=nativeFrame(await response.arrayBuffer()), [height,width,channels]=image.dimensions;
+          if(image.dtype!==16 || image.rank!==3 || image.color!==2 || image.origin!==0 || channels!==4 ||
+            image.body.byteLength!==height*width*4)throw Error("Invalid native map image");
+          mapView.width=width;mapView.height=height;
+          mapView.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(image.body),width,height),0,0);
+          mapView.hidden=false;mapStatus.textContent="Latest image from the house video matrix";
+        } else mapStatus.textContent="Waiting for the house map video feed";
+      }
+    } catch(error) { mapStatus.textContent=error.message; }
+    finally {
+      mapRefreshing=false;
+      if(sharedMap.open)mapTimer=setTimeout(refreshSharedMap,1000);
+    }
+  }
+  sharedMap.addEventListener("toggle",()=>{
+    clearTimeout(mapTimer);
+    if(sharedMap.open)void refreshSharedMap();
+  });
+  function presented(force=false) {
+    if((liveMode&&!force)||!page?.playback_presented || !cameraPose?.recording || !panoramaViewer || panorama.hidden)return;
+    const direction=panoramaViewer.viewDirection();
+    const payload=JSON.stringify({identity:avatarIdentity,credential:avatarCredential,recording:cameraPose.recording,
+      frame:cameraPose.frame??null,direction});
+    if(payload===lastPresentation)return;
+    lastPresentation=payload;
+    pendingPresentation=payload;
+    void sendPresentation();
+  }
+  async function sendPresentation() {
+    if(presenting)return;
+    presenting=true;
+    try {
+      while(pendingPresentation || pendingActions.length) {
+        if(pendingActions.length) {
+          const action=pendingActions[0];
+          try {
+            if(!action.presented) {
+              await request("/api/presented",{method:"POST",headers:{"Content-Type":"application/json"},body:action.presentation});
+              action.presented=true;
+            }
+            await request(action.endpoint,{method:"POST",headers:{"Content-Type":"application/json"},body:action.payload});
+            pendingActions.shift();
+          } catch(error) {
+            if(error.message==="Service Unavailable")await delay(100);
+            else {pendingActions.shift();status.textContent=error.message;}
+          }
+          continue;
+        }
+        const body=pendingPresentation;
+        pendingPresentation=null;
+        try { await request("/api/presented",{method:"POST",headers:{"Content-Type":"application/json"},body}); }
+        catch(error) {
+          if(error.message==="Service Unavailable") {
+            pendingPresentation??=body;
+            await delay(100);
+          } else {lastPresentation=""; break;}
+        }
+      }
+    } finally {presenting=false;}
+  }
+  async function readDecisions() {
+    const response = await request("/api/decisions");
+    if (response.status === 202) return false;
+    const capabilities=await response.json();
+    page=capabilities;
+    sharedMap.hidden=!capabilities.map_state;
+    browserPreview.hidden=!capabilities.browser_preview;
+    liveControls.hidden=!capabilities.browser_live||!window.WebGL2RenderingContext;if(liveMode)return true;
+    const actions={approach:capabilities.object_decisions,back:capabilities.object_decisions,
+      use:capabilities.playback_use,fire:capabilities.playback_trigger};
+    interactionControls.hidden=!Object.values(actions).some(Boolean);
+    for(const option of interactionMode.options)option.disabled=!actions[option.value];
+    if(interactionMode.selectedOptions[0]?.disabled)
+      interactionMode.value=Object.keys(actions).find(action=>actions[action])??"approach";
+    if(capabilities.room_decisions) {
+      const saved=JSON.parse(sessionStorage.getItem("marbleNode")||"null");
+      const displayed=cameraPose?.room!==undefined?{room:cameraPose.room,node:cameraPose.root?0:cameraPose.recording}:saved;
+      const ticket=Date.now()*1000+crypto.getRandomValues(new Uint32Array(1))[0]%1000;
+      let accepted;
+      try {
+        accepted=await (await request("/api/room_decisions",{method:"POST",headers:{"Content-Type":"application/json"},
+          body:JSON.stringify({ticket,room:displayed?.room??-1,source_node:displayed?.node??0})})).json();
+      } catch(error) {
+        if(error.message==="Recorded route belongs to a different map layout") {
+          // The previous view remains available as an archive, but its
+          // obsolete room ID cannot drive travel in this map.
+          exits.replaceChildren();
+          portalActions.hidden=true;
+          respawnButton.hidden=false;
+          respawnButton.disabled=false;
+          throw Error("This arrival belongs to an earlier map. Respawn to continue.");
+        }
+        throw error;
+      }
+      for(;;){
+        const answer=await request(accepted.result);
+        if(answer.status===200){page={...capabilities,...await answer.json(),current_node:displayed?.node??0};break;}
+        await delay(35);
+      }
+    }
+    respawnButton.hidden = false;
+    respawnButton.disabled = busy;
+    room.textContent = title(page.name);
+    exits.replaceChildren();
+    for (const exit of page.exits) {
+      const button = document.createElement("button");
+      button.textContent = exit.direction ? `${title(exit.name)} · ${exit.direction} ${exit.doorway}` : title(exit.name);
+      button.disabled = busy || !exit.available;
+      button.addEventListener("click", () => choose(exit.portal));
+      exits.append(button);
+    }
+    drawPortalActions();
+    return true;
+  }
+  function drawPortalActions() {
+    const visible=!panorama.hidden && !!panoramaViewer && !!cameraPose?.eye && cameraPose.room===page?.room && !busy;
+    directionButton.hidden=panorama.hidden;
+    portalActions.hidden=!visible;
+    if(!visible)return;
+    const bounds=panorama.getBoundingClientRect(),stage=portalActions.getBoundingClientRect();
+    const active=new Set();
+    for(const exit of page.exits) {
+      if(!exit.available||!exit.portal_threshold)continue;
+      // PATHER's thresholds are on the floor. Put the travel target within
+      // the opening at standing eye height, rather than below the lens.
+      const direction=exit.portal_threshold.map((v,i)=>v+(i===1?1.65:0)-cameraPose.eye[i]);
+      const point=panoramaViewer.project(direction);
+      if(!point)continue;
+      active.add(exit.portal);
+      let button=portalButtons.get(exit.portal);
+      if(!button) {
+        button=document.createElement("button");
+        button.addEventListener("click",()=>choose(exit.portal));
+        portalButtons.set(exit.portal,button);
+        portalActions.append(button);
+      }
+      button.textContent=showDirections?title(exit.name):"↗";
+      button.title=`Travel to ${title(exit.name)}`;
+      button.setAttribute("aria-label",button.title);
+      button.style.left=`${bounds.left-stage.left+point.x*bounds.width}px`;
+      button.style.top=`${bounds.top-stage.top+point.y*bounds.height}px`;
+    }
+    for(const [portal,button] of portalButtons) if(!active.has(portal)) {button.remove();portalButtons.delete(portal);}
+  }
+  panorama.addEventListener("marble-view",drawPortalActions);
+  async function readDisplay(after = null) {
+    if(liveMode)return true;
+    const response = await request("/api/display");
+    if (response.status === 202) return false;
+    if (after !== null && Number(response.headers.get("X-Frame-Sequence")) <= after) return false;
+    const width = Number(response.headers.get("X-Frame-Width"));
+    const height = Number(response.headers.get("X-Frame-Height"));
+    const pixels = new Uint8ClampedArray(await response.arrayBuffer());
+    if(liveMode)return true;
+    if (!width || !height || pixels.length !== width * height * 4) throw Error("Incomplete display frame");
+    stopPanoramaRefresh();
+    cameraPose=null;
+    if(width===2*height) {
+      if(!panoramaViewer) {
+        const {PanoramaViewer}=await import("./assets/house_panorama.js");
+        panoramaViewer=new PanoramaViewer(panorama,lensControls);
+      }
+      panorama.hidden=lensControls.hidden=false;
+      canvas.hidden=true;
+      panoramaViewer.upload(new ImageData(pixels,width,height));
+      panoramaViewer.updateLens();
+      return true;
+    }
+    canvas.width = width;
+    canvas.height = height;
+    ctx.putImageData(new ImageData(pixels, width, height), 0, 0);
+    return true;
+  }
+  function closePanorama() {
+    stopPanoramaRefresh();
+    panorama.hidden = lensControls.hidden = true;
+    portalActions.hidden=directionButton.hidden=true;
+    canvas.hidden = false;
+  }
+  function stopPanoramaRefresh() {
+    clearTimeout(panoramaRefreshTimer);
+    panoramaRevision++;
+  }
+  function watchPanorama(result,etag,revision) {
+    if(!etag)return;
+    const current=()=>revision===panoramaRevision &&
+      cameraPose?.recording===result.ticket && cameraPose.frame===null && !panorama.hidden;
+    const refresh=async()=>{
+      if(!current())return;
+      if(!busy)try {
+        const response=await request(result.panorama,{background:true,headers:{"If-None-Match":etag}});
+        if(response.status!==304) {
+          const next=response.headers.get("ETag");
+          if(next && next!==etag &&
+              await panoramaViewer.load(await response.blob(),()=>current()&&!busy)) {
+            etag=next;
+            drawPortalActions();
+          }
+        }
+      } catch(_) { /* Keep presenting the current complete exposure. */ }
+      if(current())panoramaRefreshTimer=setTimeout(refresh,5000);
+    };
+    panoramaRefreshTimer=setTimeout(refresh,5000);
+  }
+  async function showPanorama(result) {
+    if (!result.panorama) return;
+    stopPanoramaRefresh();
+    const revision=panoramaRevision;
+    try {
+      if (!panoramaViewer) {
+        const {PanoramaViewer} = await import("./assets/house_panorama.js");
+        panoramaViewer = new PanoramaViewer(panorama,lensControls);
+      }
+      const response = await request(result.panorama);
+      panorama.hidden = lensControls.hidden = false;
+      canvas.hidden = true;
+      await panoramaViewer.load(await response.blob());
+      if(result.arrival_direction)await panoramaViewer.orient(result.arrival_direction,100);
+      cameraPose=result.arrival_eye?{recording:result.ticket,eye:result.arrival_eye,room:result.arrival_room,frame:null,object_pick:result.object_pick}:null;
+      if(page?.room_decisions&&result.reached&&cameraPose)sessionStorage.setItem("marbleNode",JSON.stringify({room:cameraPose.room,node:result.ticket}));
+      presented();
+      drawPortalActions();
+      watchPanorama(result,response.headers.get("ETag"),revision);
+      return true;
+    } catch (error) {
+      closePanorama();
+      status.textContent = error.message;
+      return false;
+    }
+  }
+  async function showCurrentNode() {
+    const node=recordingsList.find(item=>item.archive_compatible!==false && item.ticket===page?.current_node && item.arrival_room===page.room && item.panorama);
+    if(node) return await showPanorama(node);
+    if(page?.current_node!==0)return false;
+    stopPanoramaRefresh();
+    // The root has no arrival take. Its first recorded departure is a
+    // genuine panoramic frame with an exact camera sidecar.
+    const root=recordingsList.filter(item=>item.archive_compatible!==false && item.source_node===0 &&
+      (item.request_room??item.room)===page.room && item.projection==="equirectangular" &&
+      item.departure_eye && item.frame_url).sort((a,b)=>a.ticket-b.ticket)[0];
+    if(!root)return false;
+    if(!panoramaViewer) {
+      const {PanoramaViewer}=await import("./assets/house_panorama.js");
+      panoramaViewer=new PanoramaViewer(panorama,lensControls);
+    }
+    const response=await request(root.frame_url+"0");
+    const pixels=new Uint8ClampedArray(await response.arrayBuffer());
+    if(pixels.length!==root.width*root.height*4)return false;
+    cameraPose={recording:root.ticket,frame:0,eye:root.departure_eye,room:page.room,root:true};
+    if(page?.room_decisions)sessionStorage.setItem("marbleNode",JSON.stringify({room:page.room,node:0}));
+    panorama.hidden=lensControls.hidden=false;
+    canvas.hidden=true;
+    panoramaViewer.upload(new ImageData(pixels,root.width,root.height),false);
+    panoramaViewer.updateLens();
+    await panoramaViewer.orient(root.departure_direction);
+    presented();
+    drawPortalActions();
+    return true;
+  }
+  async function play(result) {
+    stopPanoramaRefresh();
+    traversalPaused=false;
+    pauseTraversal.textContent="Pause traversal";
+    try { await playFrames(result); }
+    finally {pauseTraversal.hidden=true; traversalPaused=videoTraversal=false;}
+  }
+  async function playFrames(result) {
+    const spherical=result.projection==="equirectangular";
+    let poses=[];
+    let lastTravelFrame=-1;
+    function followFrame(pose,index){
+      if(pose&&index>lastTravelFrame)panoramaViewer.followTravel(pose.direction,(index-lastTravelFrame)/25);
+      lastTravelFrame=index;
+    }
+    if(spherical) {
+      if(!panoramaViewer) {
+        const {PanoramaViewer}=await import("./assets/house_panorama.js");
+        panoramaViewer=new PanoramaViewer(panorama,lensControls);
+      }
+      if(result.camera_url) poses=await (await request(result.camera_url)).json();
+      if(!panorama.hidden) await panoramaViewer.orient(result.departure_direction);
+      panorama.hidden=lensControls.hidden=false;
+      canvas.hidden=true;
+    } else closePanorama();
+    if (result.playback && video.canPlayType("video/mp4")) {
+      status.textContent = "Loading recorded transition";
+      const response = await request(result.playback);
+      const total = Number(response.headers.get("Content-Length"));
+      const reader = response.body.getReader(), chunks = [];
+      let received = 0;
+      for (;;) {
+        const {value, done} = await reader.read();
+        if (done) break;
+        received += value.byteLength;
+        chunks.push(value);
+        if (total) status.textContent = `Loading recorded transition (${Math.round(100*received/total)}%)`;
+      }
+      const url = URL.createObjectURL(new Blob(chunks, {type:"video/mp4"}));
+      let drawVideo=true;
+      try {
+        video.src = url;
+        video.hidden = spherical;
+        canvas.hidden = true;
+        status.textContent = "Playing recorded transition";
+        videoTraversal=true;
+        pauseTraversal.hidden=false;
+        const updateVideo=(now,metadata)=>{
+          if(!drawVideo || !spherical) return;
+          if(video.readyState>=2) {
+            const index=Math.min(poses.length-1,Math.max(0,Math.round((metadata?.mediaTime??video.currentTime)*25)));
+            const pose=poses[index];
+            cameraPose=pose?{...pose,recording:result.ticket}:null;
+            followFrame(pose,index);
+            const first=!panoramaViewer.imageReady;
+            panoramaViewer.upload(video);
+            if(first) panoramaViewer.updateLens();else panoramaViewer.draw();
+            presented();
+          }
+          if(video.requestVideoFrameCallback) video.requestVideoFrameCallback(updateVideo);
+          else requestAnimationFrame(updateVideo);
+        };
+        if(spherical) {
+          if(video.requestVideoFrameCallback) video.requestVideoFrameCallback(updateVideo);
+          else requestAnimationFrame(updateVideo);
+        }
+        await new Promise((resolve, reject) => {
+          video.onended = resolve;
+          video.onerror = () => reject(Error("The recorded video could not be played"));
+          video.play().catch(() => { video.controls = true; });
+        });
+        drawVideo=false;
+        if(!spherical) {
+          canvas.width = video.videoWidth;
+          canvas.height = video.videoHeight;
+          ctx.drawImage(video, 0, 0);
+        }
+      } finally {
+        drawVideo=false;
+        video.pause();
+        video.removeAttribute("src");
+        video.load();
+        video.hidden = true;
+        video.controls = false;
+        canvas.hidden = spherical;
+        URL.revokeObjectURL(url);
+      }
+      return;
+    }
+    const bytes = result.width * result.height * 4;
+    const period = 1000 / 25;
+    async function readFrame(frame) {
+      const response = result.frame_url
+        ? await request(result.frame_url + frame)
+        : await request(result.video, {headers: {"Range": "bytes=" + frame * bytes + "-" + ((frame + 1) * bytes - 1)}});
+      const pixels = new Uint8ClampedArray(await response.arrayBuffer());
+      if (pixels.length !== bytes) throw Error("Incomplete recorded frame");
+      return pixels;
+    }
+    const ahead = 50, parallel = 6;
+    const ready = new Map();
+    let requested = 0, displayed = 0, inFlight = 0, failure = null;
+    function prefetch() {
+      while (!failure && inFlight < parallel && requested < result.frames && requested < displayed + ahead) {
+        const index = requested++;
+        inFlight++;
+        readFrame(index).then(pixels => ready.set(index,pixels), error => { failure = error; })
+          .finally(() => { inFlight--; prefetch(); });
+      }
+    }
+    function buffered(count) {
+      for (let i=displayed; i<Math.min(result.frames,displayed+count); i++)
+        if (!ready.has(i)) return false;
+      return true;
+    }
+    async function refill() {
+      status.textContent = "Buffering recorded transition";
+      prefetch();
+      while (!buffered(ahead)) {
+        if (failure) throw failure;
+        await delay(20);
+      }
+      status.textContent = "Playing recorded transition";
+    }
+    await refill();
+    pauseTraversal.hidden=false;
+    canvas.width = result.width;
+    canvas.height = result.height;
+    while (displayed < result.frames) {
+      while(traversalPaused) await delay(50);
+      if (failure) throw failure;
+      if (!ready.has(displayed)) await refill();
+      const start = performance.now();
+      const pixels = ready.get(displayed);
+      ready.delete(displayed++);
+      prefetch();
+      const frame=new ImageData(pixels,result.width,result.height);
+      if(spherical) {
+        const pose=poses[displayed-1];
+        cameraPose=pose?{...pose,recording:result.ticket}:null;
+        followFrame(pose,displayed-1);
+        const first=!panoramaViewer.imageReady;
+        panoramaViewer.upload(frame);
+        if(first) panoramaViewer.updateLens();else panoramaViewer.draw();
+        presented();
+      } else ctx.putImageData(frame, 0, 0);
+      await delay(Math.max(0, period - (performance.now() - start)));
+    }
+  }
+  async function readRecordings() {
+    const archive = document.querySelector("#archive");
+    let list;
+    try { list = await (await request("/api/traversals")).json(); }
+    catch (_) { archive.hidden = true; return; }
+    const recordings = document.querySelector("#recordings");
+    recordingsList=list;
+    archive.hidden = !list.length;
+    recordings.replaceChildren();
+    for (const result of list.filter(record => record.video).reverse()) {
+      const button = document.createElement("button");
+      const route = result.object
+        ? `${title(result.object.split("/").slice(-2).join(" / "))} · ${result.object_side===1?"Other side":"Approach"}`
+        : result.source_name && result.direction
+        ? `${result.source_name} · ${result.direction} ${result.doorway} → ${result.destination_name}`
+        : result.source_name && result.destination_name
+        ? `${result.source_name} → ${result.destination_name}`
+        : `Room ${result.room} · Portal ${result.portal}`;
+      button.textContent = `${route} · ${(result.frames / 25).toFixed(1)} s${result.reached ? "" : " · Blocked"}`;
+      if (result.portal_name) button.title = result.portal_name;
+      if(result.archive_compatible===false) {
+        button.disabled=true;
+        button.textContent+=" · Archived map";
+        button.title="This recording remains in the archive. Its room or portal identities differ from the active map.";
+        recordings.append(button);
+        continue;
+      }
+      button.addEventListener("click", async () => {
+        if (busy) return;
+        busy = true;
+        for (const option of exits.children) option.disabled = true;
+        try {
+          status.textContent = "Replaying saved traversal";
+          await replayArrival(result);
+          status.textContent = "Choose your next destination";
+        } catch (error) { status.textContent = error.message; }
+        finally { busy = false; await readDecisions(); }
+      });
+      recordings.append(button);
+    }
+  }
+  async function replayArrival(result) {
+    await play(result);
+    if(result.reached && result.arrival_eye && result.panorama) {
+      if(page?.room_decisions){await showPanorama(result);return;}
+      const ticket=Date.now()*1000+crypto.getRandomValues(new Uint32Array(1))[0]%1000;
+      const accepted=await (await request("/api/relocate",{method:"POST",headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({ticket,recording:result.ticket})})).json();
+      for(;;) {
+        const reply=await request(accepted.result);
+        if(reply.status===200)break;
+        await delay(100);
+      }
+      await showPanorama(result);
+      // The native pather's new room page must belong to the restored position.
+      for(let i=0;i<100;i++) {
+        await readDecisions();
+        if(page?.room===result.arrival_room && page?.current_node===result.ticket)break;
+        await delay(100);
+      }
+    } else if(result.panorama) await showPanorama(result);
+  }
+  async function finishDecision(ticket) {
+    let result;
+    for (;;) {
+      let reply;
+      try{reply=await request(`/api/results/${ticket}`);}
+      catch(error){
+        if(error.message==="Unknown ticket" || error.message==="House connection interrupted before recording completed")
+          sessionStorage.removeItem("nodusPendingDecision");
+        throw error;
+      }
+      if (reply.status === 200) { result = await reply.json(); break; }
+      const progress=await reply.json();
+      status.textContent=progress.frames?`Baking panoramic traversal · ${progress.frames} frames`:"Preparing the route";
+      await delay(1000);
+    }
+    sessionStorage.removeItem("nodusPendingDecision");
+    await readRecordings();
+    if (!result.video) {
+      if(!page?.room_decisions)await readDisplay();
+      throw Error(result.reached?"The journey ended without a recording":"The route was blocked");
+    }
+    await play(result);
+    await showPanorama(result);
+    status.textContent = result.reached ? "Choose your next destination" : "The route was blocked";
+  }
+  async function choose(portal) {
+    if (liveMode || busy || !page) return;
+    busy = true;
+    respawnButton.disabled = true;
+    for (const button of exits.children) button.disabled = true;
+    const ticket = Date.now() * 1000 + crypto.getRandomValues(new Uint32Array(1))[0] % 1000;
+    status.textContent = "Walking and recording";
+    try {
+      const node=recordingsList.find(item=>item.archive_compatible!==false && item.ticket===page.current_node);
+      const cached=recordingsList.filter(item=>item.archive_compatible!==false && item.reached && item.panorama && item.departure_eye &&
+        (item.request_room??item.room)===page.room && (item.request_portal??item.portal)===portal &&
+        (item.source_node===page.current_node || (item.source_node===undefined && node?.arrival_eye &&
+          Math.hypot(...item.departure_eye.map((v,i)=>v-node.arrival_eye[i]))<1e-6))).sort((a,b)=>b.ticket-a.ticket)[0];
+      if(cached) {
+        status.textContent="Playing pre-baked traversal";
+        await replayArrival(cached);
+        status.textContent="Choose your next destination";
+        return;
+      }
+      await request("/api/decisions", {
+        method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({ticket, room: page.room, portal,...(page.room_decisions?{source_node:page.current_node??0}:{})})
+      });
+      sessionStorage.setItem("nodusPendingDecision", String(ticket));
+      await finishDecision(ticket);
+    } catch (error) { status.textContent = error.message; }
+    finally {
+      busy = false;
+      try { await readDecisions(); await readRecordings(); } catch (error) { status.textContent = error.message; }
+    }
+  }
+  async function chooseObject(direction,side) {
+    if(busy || !page?.object_decisions || !cameraPose?.recording)return;
+    if(cameraPose.root || cameraPose.frame!==null) {
+      status.textContent="Stop at an arrival panorama to approach an object.";
+      return;
+    }
+    if(!cameraPose.object_pick) {
+      status.textContent="This older panorama needs a fresh native recording for object travel.";
+      return;
+    }
+    busy=true;
+    respawnButton.disabled=true;
+    for(const button of exits.children)button.disabled=true;
+    const ticket=Date.now()*1000+crypto.getRandomValues(new Uint32Array(1))[0]%1000;
+    const source_node=cameraPose.recording, room=cameraPose.room;
+    status.textContent=side?"Preparing a route to the other side":"Preparing a route to face the object";
+    try {
+      const cached=recordingsList.filter(item=>item.archive_compatible!==false && item.reached && item.panorama && item.object &&
+        item.source_node===source_node && item.object_side===side &&
+        Array.isArray(item.object_ray) && item.object_ray.every((value,i)=>value===direction[i])).sort((a,b)=>b.ticket-a.ticket)[0];
+      if(cached) {await replayArrival(cached);status.textContent="Choose your next destination";return;}
+      await request("/api/object_decisions",{method:"POST",headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({ticket,source_node,room,side,direction})});
+      sessionStorage.setItem("nodusPendingDecision",String(ticket));
+      await finishDecision(ticket);
+    } catch(error) {status.textContent=error.message;}
+    finally {
+      busy=false;
+      try{await readDecisions();await readRecordings();}catch(error){status.textContent=error.message;}
+    }
+  }
+  // The house's object list, and a text line that uses it. Its verbs are the Dungeon Master's: look, go, examine.
+  const textPlay=document.querySelector("#text-play"),textLine=document.querySelector("#text-line"),textSaid=document.querySelector("#text-said");
+  let house={rooms:[],doors:[],objects:[]},travel=0;
+  const plain=text=>text.toLowerCase().replace(/[^a-z0-9]+/g," ").trim();
+  const objectName=o=>`${o.title}${o.of&&o.of!==o.title?` (${o.of})`:""}${o.side==="front"?"":`, ${o.side}`}`;
+  function say(text,choices=[]) {
+    const entry=document.createElement("div");entry.textContent=text+(choices.length?"\n":"");
+    for(const o of choices){const button=document.createElement("button");button.textContent=objectName(o);button.addEventListener("click",()=>void goToObject(o));entry.append(button);}
+    textSaid.append(entry);while(textSaid.children.length>40)textSaid.firstChild.remove();
+    textSaid.scrollTop=textSaid.scrollHeight;
+  }
+  // The objects these words mean: every word is in its name, its rack's or its room's. An exact title wins, then this room.
+  function objectsNamed(text,objects,here,rooms) {
+    const words=plain(text).split(" ").filter(Boolean);
+    if(!words.length)return [];
+    let found=objects.filter(o=>{const all=plain(`${o.title} ${o.of} ${o.side} ${rooms[o.room]} ${o.name}`).split(" ");return words.every(w=>all.some(a=>a.startsWith(w)));});
+    for(const better of [o=>plain(o.title)===words.join(" "),o=>o.room===here,o=>o.side==="front"]) {
+      const kept=found.filter(better);if(kept.length)found=kept;
+    }
+    return found;
+  }
+  // The room to walk into next on the shortest way through doors from one room to another; `shut` has pairs found closed.
+  function nextRoom(from,to,doors,shut) {
+    const before=new Map([[to,to]]);
+    for(const room of before.keys()) {
+      if(room===from)return before.get(from);
+      for(const [a,b] of doors) {
+        const other=a===room?b:b===room?a:-1;
+        if(other>=0&&!before.has(other)&&!shut.has(`${other} ${room}`))before.set(other,room);
+      }
+    }
+    return -1;
+  }
+  async function goToRoom(to,trip) {
+    const shut=new Set();
+    while(page.room!==to) {
+      const here=page.room,next=nextRoom(here,to,house.doors,shut);
+      if(next<0){say(`There is no open way to the ${title(house.rooms[to])} from the ${title(page.name)}.`);return false;}
+      const exit=page.exits.find(e=>e.available&&e.destination===next);
+      if(!exit){shut.add(`${here} ${next}`);continue;}
+      await choose(exit.portal);
+      if(trip!==travel)return false;
+      if(page.room===here){say(status.textContent);return false;}
+      say(`You are in the ${title(page.name)}.`);
+    }
+    return true;
+  }
+  async function goToObject(o) {
+    if(busy||liveMode){say(liveMode?"Return to recorded play first.":"Still walking.");return;}
+    const trip=++travel;
+    if(!await goToRoom(o.room,trip))return;
+    busy=true;respawnButton.disabled=true;
+    for(const button of exits.children)button.disabled=true;
+    const ticket=Date.now()*1000+crypto.getRandomValues(new Uint32Array(1))[0]%1000,source_node=page.current_node??0,name=`${o.name}.${o.side}`.slice(0,127);
+    status.textContent=`Walking to the ${objectName(o)}`;
+    try {
+      const cached=recordingsList.filter(item=>item.archive_compatible!==false&&item.reached&&item.panorama&&item.object_index!==undefined&&
+        item.object===name&&(item.source_node??0)===source_node).sort((a,b)=>b.ticket-a.ticket)[0];
+      if(cached){await replayArrival(cached);status.textContent="Choose your next destination";}
+      else {
+        await request("/api/object_decisions",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({ticket,source_node,room:page.room,object:o.object})});
+        sessionStorage.setItem("nodusPendingDecision",String(ticket));
+        await finishDecision(ticket);
+      }
+      say(`You stand before the ${objectName(o)}.`);
+    } catch(error) {status.textContent=error.message;say(error.message);}
+    finally {
+      busy=false;
+      try{await readDecisions();await readRecordings();}catch(error){status.textContent=error.message;}
+    }
+  }
+  async function examine(o) {
+    const {photos}=await request("/api/photos",{background:true}).then(r=>r.json());
+    const photo=photos.find(p=>p.name===o.name&&p.side===o.side);
+    if(!photo){say(`The ${objectName(o)} is in the ${title(house.rooms[o.room])}. It has not been photographed yet.`);return;}
+    say(`The ${objectName(o)}, in the ${title(house.rooms[o.room])}. ${photo.controls.length?`Its controls: ${photo.controls.map(c=>c.label||c.id).join(", ")}.`:"It has no controls on this side."}`);
+    const image=new Image();image.src=`api/photos/${photo.file}?${photo.version}`;image.alt=objectName(o);image.style.cssText="display:block;max-width:100%";
+    textSaid.lastChild.append(image);
+  }
+  async function hear(line) {
+    const [verb,...rest]=line.trim().split(/\s+/),what=rest.join(" ").replace(/^(to|at|the)\s+/i,"").replace(/^the\s+/i,"");
+    say(`> ${line}`);
+    const kept=o=>o.side==="front"||!house.objects.some(p=>p.name===o.name&&p.side==="front");
+    if(/^l(ook)?$/i.test(verb)&&!what) {
+      const here=house.objects.filter(o=>o.room===page.room&&kept(o));
+      say(`You are in the ${title(page.name)}. You can go to: ${page.exits.map(e=>title(e.name)+(e.available?"":" (closed)")).join(", ")||"nowhere"}.${here.length?" Here are:":""}`,here);
+      return;
+    }
+    if(/^(list|objects)$/i.test(verb)) {
+      const found=what?objectsNamed(what,house.objects,-1,house.rooms):house.objects.filter(kept);
+      if(!found.length)say("There is nothing of that name.");
+      for(const room of new Set(found.map(o=>o.room)))say(`${title(house.rooms[room])}:`,found.filter(o=>o.room===room));
+      return;
+    }
+    if(!/^(go|examine|x|look)$/i.test(verb)||!what){say("Say look, go and a room or machine, examine and a machine, or list and any words.");return;}
+    if(/^go$/i.test(verb)) {
+      const room=house.rooms.findIndex(name=>plain(name)===plain(what));
+      if(room>=0){if(busy||liveMode){say("Not while you are walking or live.");return;}if(await goToRoom(room,++travel))say(`You are in the ${title(page.name)}.`);return;}
+    }
+    const found=objectsNamed(what,house.objects,page.room,house.rooms);
+    if(!found.length)say("There is nothing of that name.");
+    else if(found.length>1)say(`Which one? There are ${found.length}.`,found.slice(0,24));
+    else if(/^go$/i.test(verb))await goToObject(found[0]);
+    else await examine(found[0]);
+  }
+  document.querySelector("#text-form").addEventListener("submit",event=>{
+    event.preventDefault();const line=textLine.value;if(!line.trim()||!page)return;
+    textLine.value="";void hear(line).catch(error=>say(error.message));
+  });
+  void request("/api/objects",{background:true}).then(r=>r.json()).then(list=>{
+    house=list;textPlay.hidden=!house.objects.length;
+    document.querySelector("#text-names").replaceChildren(...[...new Set([...house.rooms.map(title),...house.objects.map(o=>o.title)])].map(name=>{const option=document.createElement("option");option.value=`go ${name}`;return option;}));
+  }).catch(()=>{});
+  async function respawn() {
+    if (liveMode || busy || !page) return;
+    busy = true;
+    respawnButton.disabled = true;
+    for (const button of exits.children) button.disabled = true;
+    const ticket = Date.now()*1000 + crypto.getRandomValues(new Uint32Array(1))[0]%1000;
+    status.textContent = "Returning to the starting point";
+    try {
+      if(page.room_decisions){
+        cameraPose=null;sessionStorage.removeItem("marbleNode");
+        await readDecisions();await readRecordings();
+        if(!await showCurrentNode())throw Error("The starting panorama has not been baked");
+        status.textContent="Respawned. Choose a destination.";return;
+      }
+      const accepted = await (await request("/api/respawn", {
+        method: "POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({ticket})
+      })).json();
+      let result;
+      for (;;) {
+        const reply = await request(accepted.result);
+        if (reply.status === 200) { result=await reply.json(); break; }
+        await delay(500);
+      }
+      closePanorama();
+      await readDecisions();
+      await readRecordings();
+      if(!await showCurrentNode()) {
+        while (!await readDisplay(result.display_sequence)) await delay(250);
+      }
+      status.textContent = "Respawned. Choose a destination.";
+    } catch (error) { status.textContent = error.message; }
+    finally { busy=false; await readDecisions(); }
+  }
+  async function connect() {
+    try {
+      while (!await readDecisions()) await delay(500);
+      if(sessionStorage.getItem("marbleLiveActive")){canvas.hidden=video.hidden=panorama.hidden=true;exits.hidden=respawnButton.hidden=interactionControls.hidden=true;status.textContent=page?.browser_live?"Reconnect the live browser renderer":"Live browser rendering is currently unavailable";return;}
+      const pending = sessionStorage.getItem("nodusPendingDecision");
+      if (pending) {
+        busy = true;
+        for (const option of exits.children) option.disabled = true;
+        status.textContent = "Waiting for your recording";
+        try {
+          await readDisplay();
+          await finishDecision(pending);
+        } catch (error) {
+          if (error.message === "Unknown ticket" || error.message === "House connection interrupted before recording completed") {
+            sessionStorage.removeItem("nodusPendingDecision");
+            await readDecisions();
+            await readRecordings();
+            await showCurrentNode();
+          }
+          status.textContent = error.message;
+        } finally {
+          busy = false;
+          await readDecisions();
+          await readRecordings();
+        }
+        return;
+      }
+      status.textContent = "Choose a destination";
+      await readRecordings();
+      try { if(await showCurrentNode())return; }
+      catch (_) { /* A missing archived image falls back to the live display. */ }
+      while (!busy && !await readDisplay()) await delay(500);
+    } catch (error) { status.textContent = error.message; }
+  }
+  respawnButton.addEventListener("click", respawn);
+  let pressedAt=null;
+  panorama.addEventListener("pointerdown", event=>{pressedAt=[event.clientX,event.clientY];});
+  panorama.addEventListener("pointermove",()=>{if(pressedAt)presented();});
+  panorama.addEventListener("pointercancel",()=>{pressedAt=null;});
+  panorama.addEventListener("pointerup", event=>{
+    if(liveMode||!pressedAt || !panoramaViewer || !cameraPose?.eye) return;
+    const click=Math.hypot(event.clientX-pressedAt[0],event.clientY-pressedAt[1])<4;
+    pressedAt=null;
+    if(!click)return;
+    const direction=panoramaViewer.ray(event.clientX,event.clientY);
+    if(direction && cameraPose.recording) {
+      const reference={identity:avatarIdentity,credential:avatarCredential,recording:cameraPose.recording,frame:cameraPose.frame??null};
+      const presentation=JSON.stringify({...reference,direction:panoramaViewer.viewDirection()});
+      if((interactionMode.value==="approach" || interactionMode.value==="back") && page?.object_decisions) {
+        void chooseObject(direction,interactionMode.value==="back"?1:0);
+      } else if(interactionMode.value==="use" && page?.playback_use) {
+        pendingActions.push({presentation,endpoint:"/api/use",payload:JSON.stringify({...reference,direction}),presented:false});
+        void sendPresentation();
+      } else if(interactionMode.value==="fire" && page?.playback_trigger) {
+        pendingActions.push({presentation,endpoint:"/api/trigger",payload:JSON.stringify({...reference,direction,calibre:page.current_calibre??"9mm"}),presented:false});
+        void sendPresentation();
+      }
+    }
+    if(direction) panorama.dispatchEvent(new CustomEvent("marble-ray",{detail:{
+      origin:cameraPose.eye,direction,recording:cameraPose.recording,identity:avatarIdentity,
+      frame:cameraPose.frame??null,room:cameraPose.room??page?.room
+    }}));
+  });
+  (async()=>{const key=Uint8Array.from(avatarCredential.match(/../g),x=>parseInt(x,16));const digest=await crypto.subtle.digest("SHA-256",key);avatarIdentity="web-live-"+Array.from(new Uint8Array(digest).slice(0,16),x=>x.toString(16).padStart(2,"0")).join("");sessionStorage.setItem("marbleAvatar",avatarIdentity);connect();})().catch(error=>status.textContent=error.message);
+  // Offered only by a gateway which has the house's graph report.
+  fetch("graph",{method:"GET",cache:"no-store"}).then(r=>{document.querySelector("#inspect-system").hidden=!r.ok;r.body?.cancel();}).catch(()=>{});
+</script>
+</body>
+</html>

@@ -260,6 +260,7 @@ VulkanDeviceInfo device_info(VkPhysicalDevice physical, std::uint32_t index) {
         std::copy_n(ids.deviceLUID, info.luid.size(), info.luid.begin());
         info.uuid_valid = true;
         info.luid_valid = ids.deviceLUIDValid == VK_TRUE;
+        if(info.luid_valid)info.node_mask=ids.deviceNodeMask;
     }
     std::uint32_t count = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, nullptr);

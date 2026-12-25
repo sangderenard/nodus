@@ -5,6 +5,9 @@
 #include "row_settings.h"
 
 #include <array>
+#include <algorithm>
+#include <cmath>
+#include <numbers>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -21,10 +24,18 @@ namespace studio::machines {
 using RackVec = std::array<double,3>;
 using RackMat = std::array<float,16>;
 
+// The Blueprint appends one flag word per placement to its layout on the bounds fiber.
+// Rigid bounds use the walker matrices with the inventory overlay applied by the camera.
+inline constexpr double indexed_layout_packet = -10.;
+// After the indexed layout, each registered triangle light has xyz, member count,
+// and emissive placement indices. The final words are light count and this tag.
+inline constexpr double emissive_layout_packet = -11.;
+inline constexpr int rack_rigid_pose = 1, rack_solid_candidate = 2, rack_live_mesh = 4;
+
 struct CameraOptics {
     double focal_mm{}, focus_m{}, f_number{}, gate_width{}, gate_height{};
     double image_distance{}, pupil_radius{}, film_irradiance{};
-    double field(double aspect) const;
+    double field(double aspect) const {return 2.*std::atan(std::min(gate_height,gate_width/aspect)/(2.*image_distance))*180./std::numbers::pi;}
 };
 struct CameraPlan {
     RackVec eye{}, direction{};
@@ -36,6 +47,8 @@ struct CameraPlan {
     bool from_filter{};
     bool sampled{};
     std::optional<CameraOptics> optics;
+    double player_focal_mm{};
+    int player_projection{};
 };
 struct CameraStill {
     RackVec eye{}, direction{};
@@ -91,7 +104,7 @@ enum : int {
     sampled,         // steps (0 toggles)
     group,           // index: toggle that geometry group
     head,            // index: select that head (the selected one again turns the finder off)
-    detent,          // control, steps
+    detent,          // control, steps (0: one press on the faceplate, which goes round)
     invalidate,      // a discontinuous placement: never reuse the old room's mask
     translate,       // pose, x, y, z
     seat,            // link, seated
@@ -105,6 +118,9 @@ namespace camera_status {
 enum : std::size_t { request, filter_revision, rendered_revision, from_filter, group_revision, detail, sampled,
                      selected_head, mounted, detents /*5*/, instances = detents+5, header };
 // header, then instances group mask values, then the group count and each group's override (-1 default, 0, 1).
+// Internal Phong status additionally carries current player optics after the group data.
+inline constexpr double player_optics_tag=-14.;
+inline constexpr std::size_t player_optics_words=14; // fov, focal, projection, enabled, optics present, eight optics values, then tag
 }
 // Tags closing the Player Camera's replies (replies pin).
 inline constexpr double shadow_reply_packet = -11., light_reply_packet = -12., shot_reply_packet = -13.;
@@ -122,13 +138,19 @@ struct CameraRackSetup {
     double lens_fov{};                         // the lens: its field of view in degrees (0: none fitted, no view is planned)
     std::uint64_t lamps{};                     // the light sources its exposures are planned over
     bool video_feeds{};                        // cabled to a video matrix: it plans each of the matrix's feeds
+    bool independent_bake{};                   // separate lossless bake camera input
+    bool ordered_video{};                      // frame orders reserve their exact, lossless feed views
+    std::vector<std::uint32_t> navigation_pose_ids;  // actual geometry pose IDs needed by PATHER
     // The settings of the row "rack_camera" (magic 'HRCM', version 1): this setup. One definition: the row saves and
     // reads through `write`, and the house build lays the row with `serialize`.
     house::Writer& write(house::Writer& w) const {
         std::vector<std::uint8_t> defaults(group_defaults.begin(),group_defaults.end());
         std::vector<std::uint64_t> members(group_members.begin(),group_members.end());
-        return w(std::uint64_t(instances))(members)(defaults)(optics_shape)(optics_profiles)(heads)
-            (std::uint8_t(sampled_visibility))(std::uint8_t(has_phong))(group_names)(lens_fov)(lamps)(std::uint8_t(video_feeds));
+        w(std::uint64_t(instances))(members)(defaults)(optics_shape)(optics_profiles)(heads)
+            (std::uint8_t(sampled_visibility))(std::uint8_t(has_phong))(group_names)(lens_fov)(lamps)
+            (std::uint8_t((video_feeds?1:0)|(ordered_video?2:0)|(independent_bake?4:0)|(!navigation_pose_ids.empty()?8:0)));
+        if(!navigation_pose_ids.empty())w(navigation_pose_ids);
+        return w;
     }
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
@@ -136,7 +158,7 @@ struct CameraRackSetup {
     }
 };
 // The settings of the row "rack_desk" (magic 'HRDK', version 1): the geometry index (instances x 5 values, then the
-// solid-face boxes), the mesh layout (empty, or instances x 18 values and the layout tag) and the instance count.
+// solid-face boxes), the mesh layout (18 values per instance, optional flags and a tag) and the instance count.
 struct RackDeskSettings {
     std::uint64_t instances{};
     std::vector<double> bounds, layout;
@@ -167,7 +189,8 @@ struct RackFilterSettings {
     }
 };
 // The row "rack_desk", made with no arguments. Settings: the geometry index, the mesh layout and the instance count.
-// Desk pins: 0 bounds out, 1 backup out, 2 fault out (u8 text).
+// Desk pins: 0 bounds out, 1 backup out, 2 fault out (u8 text),
+// 3 projectile backup out (the same authored bounds, with independent tensor custody).
 ITool* make_rack_desk();
 // The row "rack_pose", made with no arguments. Settings: the instance count.
 // Pose output pins: 0 pose out, 1 override in, 2 camera pose in, 3 walker override out, 4 walk revision out
@@ -179,7 +202,8 @@ ITool* make_rack_pose();
 // 11 walker in, 12 geometry pose out, 13 orders in, 14 status out, 15 planned view out, 16 replies out, 17 status out to the Phong board, 18 frame order out (FrameOrder), 19 fault out,
 // 20 shadow caster masks out (F64: each ordered view's words, stride (instances+31)/32, then the order's serial),
 // 21 light influence mask out (F64: a mask value per ordered light, then the order's serial), 22 geometry group names out (a U8
-// text tensor, one quoted identity a line, sent once). Pins 20 and 21 carry the answers pin 16's replies carry, without their tag,
+// text tensor, one quoted identity a line, sent once), 23 studio Phong view out, 24 inventory pose changes in (U8).
+// Pins 20 and 21 carry the answers pin 16's replies carry, without their tag,
 // for the Phong raster row; the orders they answer (camera_order::shadow, ::light) come in on pin 13.
 ITool* make_rack_camera();
 // The row "rack_filter", made with no arguments. Settings: the instance count and the Blueprint folder for the sampled

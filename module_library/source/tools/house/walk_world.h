@@ -84,13 +84,23 @@ struct Collider {
     Vec center, radius, minimum, maximum;
     std::array<Vec, 3> axes;
     void update(const Mat& matrix);
+    std::optional<double> ray_hit(const Mat& matrix,const Vec& eye,const Vec& heading,double reach) const;
 };
 
-enum class WalkOperation : std::int64_t { reset = 1, look, use, doors, walk, stop, place, open_door, spawn, dial };
+enum class WalkOperation : std::int64_t { reset = 1, look, use, doors, walk, stop, place, open_door, spawn, dial, fire };
 enum class WalkStance { standing, bend, crouch };
 struct WalkCommand {
     WalkOperation operation;
     std::array<double, 4> parameters{};
+};
+struct WalkOrder { std::int64_t ticket{}; WalkCommand command{}; };
+struct WalkReceipt { std::int64_t ticket{}, result{}; };
+// Exact actuator observation for an independently controlled actor, sampled after its accepted command.
+struct ActorWalkObservation {
+    WalkReceipt receipt{};
+    std::int64_t room{-1};
+    std::array<double,3> eye{};
+    double yaw{},pitch{},eye_level{},sensitivity{},move_speed{};
 };
 
 struct WalkActor {
@@ -111,6 +121,15 @@ struct WalkState : WalkActor {
     Vec minimum, maximum, spawn, start_direction;
     double move_speed{}, run_multiplier{}, jump_speed{}, sensitivity{};
     static constexpr double radius = .25;
+    // The same rise accepted by the vertical law's stair contact adapter.
+    static constexpr double step_height = .202;
+    static bool step_support(const Collider& b,double foot) {
+        return b.walk_support && b.maximum[1]>foot+1e-5 && b.maximum[1]<=foot+step_height;
+    }
+    static bool overlaps(const Collider& b,double x,double z) {
+        const double pad=radius*b.radius_scale;
+        return x>b.minimum[0]-pad && x<b.maximum[0]+pad && z>b.minimum[2]-pad && z<b.maximum[2]+pad;
+    }
     static constexpr double bend_eye_height = 1.36, crouch_eye_height = 1.03;
     std::vector<Mat> poses;
     std::vector<Door> doors;
@@ -159,8 +178,12 @@ struct WalkWorld : WalkState {
     void input(const char* name, double value);
     Vec heading() const;
     Vec eye() const;
+    Vec heading(const WalkActor& actor) const;
+    Vec eye(const WalkActor& actor) const;
     int apply(const WalkCommand& command);
     int apply(WalkActor& actor, const WalkCommand& command);
+    // A control ray the other house machines did not handle, captured at the original press.
+    const Door* use(const Vec& camera, const Vec& forward, double reach, int blocked_pose, const Door* expected=nullptr);
     // The doors and curtains move by the time the walker's tick is given.
     bool move_doors(double dt);
     bool turn_vane(double heading_deg);
@@ -181,6 +204,42 @@ private:
               WalkStance stance = WalkStance::standing);
     WalkActor* current_owner_{};   // the actor swapped in by apply(actor, ...), null for the world's own walker
     WalkActor* pending_owner_{};   // the actor whose vertical step awaits the law
+};
+
+// The house's roof_weather record carries both use targets and landing eyes.
+// Use the same E interaction on each side as the authored weather station.
+struct WeatherLadder {
+    Vec bottom{},top{},ground_eye{},roof_eye{};
+    bool enabled() const { return roof_eye[1]>ground_eye[1]; }
+    int nearby(const Vec& eye) const {
+        if (!enabled()) return 0;
+        for (int side:{1,-1}) {
+            const auto& target=side>0?bottom:top;
+            const auto& landing=side>0?ground_eye:roof_eye;
+            if (std::abs(eye[1]-landing[1])<.9 &&
+                std::hypot(eye[0]-target[0],eye[2]-target[2])<1.8) return side;
+        }
+        return 0;
+    }
+    int aimed(const Vec& eye,const Vec& ray,double reach) const {
+        const int side=nearby(eye);
+        if(!side)return 0;
+        const auto delta=(side>0?bottom:top)-eye;
+        const double distance=dot(delta,ray);
+        const auto miss=delta-ray*distance;
+        return distance>0. && distance<1.8 && distance<=reach+.08 && dot(miss,miss)<.34*.34?side:0;
+    }
+    bool use(WalkWorld& world,const Vec& eye,const Vec& ray,double reach) const {
+        const int side=aimed(eye,ray,reach);
+        if(!side||nearby(world.eye())!=side)return false;
+        auto dest=side>0?roof_eye:ground_eye;
+        dest[1]+=world.height()-WalkActor::eye_height;
+        world.apply({WalkOperation::stop});
+        world.apply({WalkOperation::place,{dest[0],dest[1],dest[2]}});
+        world.vertical_velocity=0.;
+        world.grounded=true;
+        return true;
+    }
 };
 
 } // namespace studio

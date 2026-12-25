@@ -80,6 +80,7 @@ private:
         std::string name;
         bool into_canvas = false;           // canvas IN port: the row's Argument port
         bool tensor = false;                // its edge carries AbstractTensor handles (the token is a handle)
+        int32_t contact = -1, edge = -1;     // the declared root contact and its current edge index (runtime only)
         std::vector<uint8_t> held;          // a token in the row's custody: taken from one side, not yet given to the
                                             // other (offered again next execution); saved with the row
     };
@@ -95,6 +96,7 @@ private:
     bool adopt(const std::vector<uint8_t>& snapshot);
     void release();
     void host(ToolStackContext& context);
+    size_t token_bytes(Port& port) const;
     void replicate(ToolStackContext& context);
     bool take(const std::vector<uint8_t>& arrived);
 

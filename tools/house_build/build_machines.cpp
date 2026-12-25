@@ -78,7 +78,10 @@ void build_machines(HouseBuild& h) {
     if (nodus_headless_get_module_count(canvas) != static_cast<int>(places.size()) ||
         nodus_headless_get_edge_count(canvas) != static_cast<int>(crossings))
         throw std::runtime_error("Compiled canvas does not match the map machine's traversal graph");
-    for (std::size_t i = 0; i < places.size(); ++i) nodus_headless_set_module_empty_input(canvas, static_cast<int>(i), 1);
+    for (std::size_t i = 0; i < places.size(); ++i) {
+        nodus_headless_set_module_empty_input(canvas, static_cast<int>(i), 1);
+        h.bind_place(canvas,static_cast<int>(i),places[i]);
+    }
 
     // The MapState table: the compiler's class, after the power board's fields.
     const auto table = h.table(canvas, circuit + "/" + chip);   // the chip's table on its machine: "<machine>/<chip>"

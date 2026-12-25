@@ -8,14 +8,24 @@
 //   map_view_*               the view rack: geometry index, pose output, Player Camera, Geometry Filter
 //   map_learning, map_tone*  the learning rack and the tone generators (machine tables)
 //   map_resident_*           the Resident rack, the avatar projector and the SpeakToMe bridge
+//   map_projectile_*         the garage's placed projectile controller and compiled batch law boards
 //
 // Every table carries its power board first (house_build.h). A machine's start prep is its BIOS: nothing here has any
 // that a row settings cannot hold (the rack's mint is sized by its saved size, a row's initial pins are settings).
 //
 // What could not be laid, and why, is printed on stderr as "house build note:" and reported to the lead.
 #include "house_build.h"
+#include "house/render_package_archive.h"
+#include "house/archive_library_session.h"
+#include "house/archive_job_binding.h"
+#include "house/archive_gl_replay_dispatch.h"
+#include "house/archive_refinement_candidates.h"
+#include "house/panorama_places.h"
 
 #include "house/avatar_projector.h"
+#include "house/avatar_circulation.h"
+#include "house/avatar_policy.h"
+#include "house/walk_world.h"
 #include "house/camera_rack.h"
 #include "house/field_init.h"
 #include "house/file_source.h"
@@ -24,6 +34,8 @@
 #include "house/phong_board.h"
 #include "house/phong_raster.h"
 #include "house/rest_rows.h"
+#include "house/vcr_capture.h"
+#include "exec_row.h"
 #include "house/slime_core.h"
 #include "house/slime_law_port.h"
 #include "house/slime_rows.h"
@@ -32,6 +44,8 @@
 #include "house/video_switch.h"
 #include "house/still_spool.h"
 #include "house/material_library.h"
+#include "house/projectile_geometry.h"
+#include "house/projectile_terminal.h"
 #include "stack_fan_settings.h"
 #include "tensor_mint_settings.h"
 
@@ -69,7 +83,7 @@ constexpr std::uint64_t ray_bvh_program = 0xc4c823b095706d0cull;
 constexpr std::uint64_t phong_program = 0x50484f4e475f474cull;
 constexpr std::array<std::size_t, 9> ray_bvh_words{86, 93, 24, 10, 1, 16, 32 * 12, 2, 8};
 constexpr std::uint64_t phong_card = 8, phong_frame = 1000, phong_image = 1020, phong_slime = 1040, phong_view = 1060,
-                        phong_screens = 1080, phong_state_base = 1100, phong_objects_base = 2000;
+                        phong_screens = 1080, phong_state_base = 1100, phong_panorama = 1120, phong_objects_base = 2000;
 constexpr char empty_canvas_text[] = "CANVAS V4\n1280 720 48\nOFFSET 0 0\n";
 
 // ---- small helpers -----------------------------------------------------------------------------------------------
@@ -106,14 +120,33 @@ int declare(NodusHeadlessGraph* g, const std::string& name, bool input) {
 }
 int root_of(NodusHeadlessGraph* g) { return nodus_headless_canvas_root_module(g); }
 
+// Parent canvas rows expose named boundary ports in declaration order,
+// excluding native hooks and the ring's stack contacts.
+int parent_port_index(NodusHeadlessGraph* g,const std::string& wanted) {
+    int index=0;
+    for (int ordinal=0;ordinal<nodus_headless_canvas_port_count(g);++ordinal) {
+        char name[128]{};
+        int direction{};
+        if (!nodus_headless_canvas_port_at(g,ordinal,name,sizeof(name),&direction,nullptr,nullptr)) continue;
+        if (direction==2 || std::string_view(name)=="ring_in" || std::string_view(name)=="ring_out") continue;
+        if (wanted==name) return index;
+        ++index;
+    }
+    throw std::runtime_error("Cannot find parent port "+wanted);
+}
+
 // A canvas port in, wired to a contact of a table.
-void port_in(NodusHeadlessGraph* g, const std::string& name, int table, int contact, const NodusHeadlessFifoConfig& f,
+int port_in(NodusHeadlessGraph* g, const std::string& name, int table, int contact, const NodusHeadlessFifoConfig& f,
              bool on_change = false) {
-    edge(g, root_of(g), declare(g, name, true), table, contact, f, on_change);
+    const auto boundary=declare(g,name,true);
+    edge(g,root_of(g),boundary,table,contact,f,on_change);
+    return parent_port_index(g,name);
 }
 // A contact of a table, wired out to a canvas port.
-void port_out(NodusHeadlessGraph* g, int table, int contact, const std::string& name, const NodusHeadlessFifoConfig& f) {
-    edge(g, table, contact, root_of(g), declare(g, name, false), f);
+int port_out(NodusHeadlessGraph* g, int table, int contact, const std::string& name, const NodusHeadlessFifoConfig& f) {
+    const auto boundary=declare(g,name,false);
+    edge(g,table,contact,root_of(g),boundary,f);
+    return parent_port_index(g,name);
 }
 
 std::string with_power(std::string text) {
@@ -162,6 +195,7 @@ struct Row {
 struct Layout {
     int inputs = 0, outputs = 0;      // an Input row of `inputs` contacts first, an Output row of `outputs` last
     std::vector<Row> bios, work;
+    std::optional<bool> rocker;       // on the mains behind a rear rocker, which starts closed or open; none: always on
 };
 // The power latch of a compute board: always on (the rack's boards are fed from the rack itself).
 Bytes board_latch() { return latch_settings(3, 1., 0., 1); }
@@ -195,7 +229,8 @@ template <class T> Row row_of(const std::string& tool, const T& settings) { retu
 // index of the first work row (where the machine's own rows begin: row ports are pin(row, p) from it).
 int lay(HouseBuild& h, NodusHeadlessGraph* g, int table, const Layout& spec) {
     std::vector<Row> rows;
-    rows.push_back({"power_latch", board_latch()});
+    if (spec.rocker) rows.push_back({"power_switch", switch_settings(*spec.rocker)});
+    rows.push_back({"power_latch", spec.rocker ? on_mains() : board_latch()});
     rows.push_back(flow(h, "flow_break", "powered", 0));
     rows.push_back(flow(h, "flow_if", "boot", 1));
     for (const auto& r : spec.bios) rows.push_back(r);
@@ -219,7 +254,7 @@ int lay(HouseBuild& h, NodusHeadlessGraph* g, int table, const Layout& spec) {
         if (!rows[i].settings.empty() &&
             !nodus_headless_set_row_state(g, table, base + static_cast<int>(i), rows[i].settings.data(), rows[i].settings.size()))
             throw std::runtime_error("The row " + rows[i].tool + " refused its settings");
-    return base + 4 + static_cast<int>(spec.bios.size());
+    return base + (spec.rocker ? 5 : 4) + static_cast<int>(spec.bios.size());
 }
 
 // A table (class, rows) on a canvas.
@@ -386,7 +421,9 @@ std::string light_class(std::size_t sources) {
         "field thermal_next float64 48\nfield thermal_dt float64 1\nfield thermal_diffusion float64 1\n"
         "field thermal_cooling float64 1\nfield thermal_ready float64 1\nfield light_changed float64 1\n"
         "field light_mix_due float64 1\nfield light_reply int64 4\n";
-    if (sources) fields += "field source_selection int64 5\nfield source_mix float64 " + std::to_string(3 * sources) + "\n";
+    if (sources) fields += "field source_selection int64 5\nfield source_mix float64 " + std::to_string(3 * sources) +
+        "\nfield branch_light_gain float64 " + std::to_string(sources) +
+        "\nfield emitter_light_gain float64 " + std::to_string(sources) + "\n";
     return cls("Light", fields);
 }
 std::string panel_class() {
@@ -404,7 +441,9 @@ const std::string phong_class = cls("PhongStack",
     "field camera_revision int64 1\nfield frames int64 1\nfield view float64 9\n"
     "field profile float64 6\nfield digit_mask int64 30\n"
     "field ev float64 1\nfield coverage int64 1\nfield softness float64 1\nfield aa int64 1\n"
-    "field renderer int64 1\nfield redraw int64 1\nfield lane int64 1\nfield lanes float64 20\nfield knobs float64 7\n");
+    "field bounce float64 1\nfield redraw int64 1\nfield lane int64 1\nfield lanes float64 32\nfield knobs float64 10\n"
+    "field shader int64 1\nfield layers int64 1\nfield marks int64 1\n"
+    "field auto_rule float64 5\nfield auto_frames float64 256\nfield auto_state float64 20\nfield auto_fast int64 4\n");
 
 // The law's field for a Light thermal input name.
 std::string thermal_field(const std::string& name) {
@@ -435,6 +474,8 @@ struct Rack {
     int light = -1, light_in = -1, light_out = -1;
     int matrix_holder = -1, matrix_row = -1;
     int raster = -1, raster_row = -1;       // the Phong raster row on the first GPU worker board
+    std::optional<ArchiveLibrarySessionSettings> archive;
+    std::string archive_workspace,archive_dispatch;
 };
 
 bool is_phong(const std::string& tool) { return tool.find("phong") != std::string::npos; }
@@ -469,22 +510,36 @@ PhongSettings phong_settings(const Compute& c) {
     PhongSettings settings;
     settings.addresses = PhongAddresses{phong_card, phong_frame, phong_image, phong_slime, phong_view, phong_screens,
                                         512ull << 20, phong_state_base, phong_objects_base};
-    for (const auto& [worker, device] : c.workers) {
-        (void)worker;
-        settings.addresses.devices.emplace_back(std::uint64_t(device) + 1, std::string{});
+    // This house installs the live raster on its first graphics worker.
+    // A target is compatible only if the corresponding work row is actually placed.
+    for (const auto& [name, tool] : c.boards) {
+        if (tool != "nodus.volunteer.work") continue;
+        settings.addresses.devices.emplace_back(std::uint64_t(c.workers.at(name))+1,std::string{});
+        break;
     }
+    settings.addresses.library_select=true;
     settings.addresses.program = phong_program;
+    settings.addresses.panorama = phong_panorama;
     settings.glyphs = c.glyphs;
     return settings;
 }
 PhongRasterSettings raster_settings(HouseBuild& h, const Compute& c) {
     PhongRasterSettings settings;
+    settings.preview_panorama=h.has("map_video_lab_vcr");
+    settings.record_environment=settings.preview_panorama?(h.has("map_data_dish")?2:1):0;
     settings.phong = phong_settings(c);
     // The Studio shaders are files of the package, read when the row loads; the scene itself arrives on the row's ports
     // (phong_scene_files, below), the draw's inputs on its mirror port. The slime's material is the catalogue's
     // earth_wire_green.
-    settings.shaders = h.packaged("").lexically_normal().string();
-    std::ifstream catalogue(h.packaged("inventory-materials.txt"));
+    if(settings.record_environment==2 && h.render_package.empty()) {
+        const auto retained=retain_render_package(h.package,h.home/"geometry-log");
+        h.render_package=retained.directory;
+        h.render_package_identity=retained.identity;
+    }
+    settings.render_package_identity=h.render_package_identity;
+    const auto package=h.render_package.empty()?h.package:h.render_package;
+    settings.shaders = package.lexically_normal().string();
+    std::ifstream catalogue(package/"inventory-materials.txt");
     std::string name;
     int material{};
     while (catalogue >> std::quoted(name) >> material)
@@ -516,26 +571,88 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
     bool has_phong = false;
     for (const auto& [name, tool] : c.boards) { (void)name; has_phong = has_phong || is_phong(tool); }
 
+    if(c.order_ports && has_phong && h.has("map_video_lab_vcr") && h.has("map_data_dish")) {
+        const auto graphics=phong_settings(c).addresses.devices;
+        if(!graphics.empty() && graphics.front().first<=3) {
+            ArchiveLibrarySessionSettings settings;
+            settings.workspace.archive=(h.home/"vcr").generic_string();
+            settings.workspace.card=9;settings.workspace.process=1;settings.workspace.base=5000;
+            settings.workspace.ram_quota=384ull<<20;
+            for(const auto target:active)if(target && target<=3)settings.candidate_targets.push_back(target);
+            settings.limits={384ull<<20,384ull<<20,4};
+            settings.program=0x415243485f474cull;
+            settings.workspace.program=settings.program;
+            settings.workspace.program_gpu_quota=384ull<<20;
+            settings.policy=gpu::ProtectedContextPolicy::VerifiedDefaultDc;
+            settings.job=c.rack+".archive.job";
+            settings.dispatch=c.rack+".archive.dispatch";
+            settings.browser=BrowserPreviewHostSettings{"",studio_browser_preview_prefix,
+                h.package.generic_string(),studio_browser_preview_port,
+                studio_browser_preview_target,studio_browser_preview_card,studio_browser_preview_program};
+            settings.browser->archive=settings.workspace.archive;
+            settings.browser->live_controls=h.has("map_occupancy")&&h.has("map_avatar_pose")&&h.has("map_walk_board")&&h.has("map_joystick_reader")&&h.pather_installed();
+            active.push_back(settings.browser->target);
+            rack.archive=std::move(settings);
+        }
+    }
     // Each board is a table on the rack's canvas.
     std::map<std::string, int> output_contact;   // placement -> the contact a link leaves from
     std::map<std::string, int> input_count;
     int first_light = -1;
     struct MonitorBoard { int table, row, layer; };
-    std::vector<MonitorBoard> monitors, still_rasters;   // still_rasters: the HDR still tables' own raster rows (layer unused)
+    std::vector<MonitorBoard> monitors;
+    struct StillRaster { int table, row, hdr, order; };
+    std::vector<StillRaster> still_rasters;
     for (const auto& [name, tool] : c.boards) {
         Layout spec;
         std::vector<std::string> jobs;   // per work row of spec.work: the job it holds, if it is a work row
         int first = 0, t = -1;
         if (tool == "nodus.volunteer.library") {
-            spec.inputs = c.order_ports ? c.order_ports + static_cast<int>(worker_target.size()) : c.phong_work ? 3 : 2;
+            spec.inputs = c.order_ports ? c.order_ports + static_cast<int>(active.size()) : c.phong_work ? 3 : 2;
             spec.outputs = c.order_ports ? 0 : 1;
-            gpu::TensorStateLibraryTool library;
+            gpu::TensorStateLibraryTool library(rack.archive&&rack.archive->browser&&rack.archive->browser->live_controls?1152ull<<20:1024ull<<20);
             library.configure_worker_ports(active);
+            std::map<std::uint64_t,std::vector<std::uint64_t>> targets;
+            for (const auto& [worker,worker_tool] : c.boards) {
+                if (worker_tool=="nodus.volunteer.work") {
+                    const auto target=std::uint64_t(c.workers.at(worker))+1;
+                    if (spring) targets[spring_program].push_back(target);
+                    if (ray) targets[ray_bvh_program].push_back(target);
+                } else if (worker_tool=="nodus.volunteer.work.cpu" && spring) {
+                    targets[spring_program].push_back(gpu::TensorStateLibraryTool::kCpuTarget);
+                }
+            }
+            if (has_phong) {
+                const auto graphics=phong_settings(c).addresses.devices;
+                if (graphics.empty()) throw std::runtime_error("The Phong board has no installed graphics worker");
+                for (std::uint64_t job=0;job<phong_job_still;++job)
+                    targets.emplace(phong_program+job,std::vector<std::uint64_t>{graphics.front().first});
+            }
+            if(rack.archive)targets.emplace(rack.archive->program,rack.archive->candidate_targets);
+            if(rack.archive && rack.archive->browser)
+                targets.emplace(rack.archive->browser->program,std::vector<std::uint64_t>{rack.archive->browser->target});
+            library.configure_program_targets(std::move(targets));
+            // The Phong frame can be drawn stripped (phong_level_drops); its slime, images and panoramas cannot.
+            if (has_phong && !library.configure_program_levels({{phong_program+phong_job_frame,phong_levels}}))
+                throw std::runtime_error("The library refused the Phong frame's levels");
             // Its order ports (order_0 ..): every order waiting on one is taken each pass, before the stack.
             std::vector<std::string> orders;
             for (int i = 0; i < c.order_ports; ++i) orders.push_back("order_" + std::to_string(i));
-            library.configure_order_ports(orders);
-            spec.work.push_back(row_of("tensor_state_library", library));
+            if(rack.archive) {
+                orders.insert(orders.end(),{"archive_allocate","archive_replay","archive_render"});
+                if(rack.archive->browser)orders.push_back("browser_preview");
+                library.configure_order_ports(orders);
+                std::map<std::size_t,std::string> replies{{std::size_t(c.order_ports),"archive_allocated"},
+                    {std::size_t(c.order_ports+1),"archive_replayed"},{std::size_t(c.order_ports+2),"archive_rendered"}};
+                if(rack.archive->browser)replies.emplace(std::size_t(c.order_ports+3),"browser_preview_settled");
+                if(!library.configure_order_replies(std::move(replies)))
+                    throw std::runtime_error("Cannot place independent archive settlement ports");
+                rack.archive->library_settings=house_build::saved(library);
+                spec.work.push_back(row_of("archive_library_session",*rack.archive));
+            } else {
+                library.configure_order_ports(orders);
+                spec.work.push_back(row_of("tensor_state_library",library));
+            }
             t = board(h, R, name, cls("VolunteerLibrary"), spec, &first);
             rack.library = t;
             rack.library_row = first;
@@ -561,11 +678,11 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
                 // board: the work row takes its slots from the library's batch and writes the receipts back into it.
                 const auto device = static_cast<std::size_t>(c.workers.at(name));
                 const auto work = [&](const std::string& tool, const Bytes& settings, std::uint64_t program,
-                                      std::uint64_t programs) {
+                                      std::uint64_t programs,bool assigned=false) {
                     load_tool(h, tool);
                     load_tool(h, "gpu_work_row");
                     gpu::GpuWorkRowTool row;
-                    if (!row.configure(h.tool_ids.at(tool), settings, device + 1, program, programs, 4))
+                    if (!row.configure(h.tool_ids.at(tool), settings, device + 1, program, programs, 4,assigned))
                         throw std::runtime_error("The work row refused its job " + tool);
                     spec.work.push_back({"gpu_work_row", house_build::saved(row)});
                     jobs.resize(spec.work.size());
@@ -582,13 +699,16 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
                 // (its frame, slime and image programs); in its work row it runs in the board's pass, with its ports.
                 if (has_phong && rack.raster < 0)
                     work("phong_raster", house_build::saved(raster_settings(h,c)), phong_program, phong_job_still);
+                if(rack.archive && std::find(rack.archive->candidate_targets.begin(),rack.archive->candidate_targets.end(),device+1)!=rack.archive->candidate_targets.end())
+                    work("archive_gl_replay_job",house_build::saved(ArchiveJobBinding{rack.archive->job}),
+                         rack.archive->program,1,true);
             }
             t = board(h, R, name, cls("VolunteerWorker"), spec, &first);
             for (std::size_t i = 0; i < jobs.size(); ++i)
                 if (!jobs[i].empty()) h.job_rows[{R, t, jobs[i]}] = first + static_cast<int>(i);
             if (tool == "nodus.volunteer.work" && has_phong && rack.raster < 0) {
                 rack.raster = t;
-                rack.raster_row = first + static_cast<int>(spec.work.size()) - 1;
+                rack.raster_row = h.job_rows.at({R,t,"phong_raster"});
             }
             output_contact[name] = 1;
             input_count[name] = 1;
@@ -618,12 +738,13 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             const int receipt_at = int(still.work.size()) - 1;
             int still_first = 0;
             const int process = board(h, R, name + " Still capture", cls("StillCapture"), still, &still_first);
-            edge(R, t, pin(first, 3), process, pin(still_first, 0), tensor_fifo(2));
+            // When a renderer is installed, the order passes through its scene board below.
+            if (!render) edge(R, t, pin(first, 3), process, pin(still_first, 0), tensor_fifo(2));
             edge(R, process, pin(still_first + receipt_at, 0), t, pin(first, 4), tensor_fifo(2));
             // The still render's preview (the raster row's port 4, the row after the order contact) to the board's pin 10.
             if (render) {
                 edge(R, process, pin(still_first + 1, 4), t, pin(first, 10), bytes_fifo(sizeof(HdrStillPreview), 2));
-                still_rasters.push_back({process, still_first + 1, 0});
+                still_rasters.push_back({process, still_first + 1, t, pin(first,3)});
             }
             if (!render)
                 note(name + ": the still render (" + still_render_row + ", the Phong raster row's still job) is not in this build; "
@@ -658,8 +779,26 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
                 display >> material >> config.profile_width >> config.profile_height;
                 if (!display) throw std::runtime_error("Invalid Light profile display");
             }
-            // Sources (profile, group) and their lists come from the Light profiles and groups the package names; none
-            // are declared in the scene file.
+            // Keep one directory entry for each authored profile and fixture
+            // scope. The raster still receives each individual emissive piece.
+            for (auto& source : h.lines_of("emissive_light")) {
+                double value{};
+                for (int i=0;i<7;++i) source >> value;
+                std::string profile,group;
+                source >> std::quoted(profile) >> std::quoted(group);
+                if (!source) throw std::runtime_error("Invalid emissive source directory entry");
+                if (!profile.empty() && !group.empty()) config.sources.emplace_back(profile,group);
+            }
+            std::ranges::sort(config.sources);
+            config.sources.erase(std::unique(config.sources.begin(),config.sources.end()),config.sources.end());
+            for (const auto& [profile,group] : config.sources) {
+                config.source_lists[0].push_back(profile);
+                config.source_lists[1].push_back(group);
+            }
+            for (auto& list : config.source_lists) {
+                std::ranges::sort(list);
+                list.erase(std::unique(list.begin(),list.end()),list.end());
+            }
             std::vector<std::string> inputs = c.thermal_inputs;
             std::vector<std::string> fields;
             std::vector<bool> sampled;
@@ -718,7 +857,9 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
                 port_in(R, commands[i], t, pin(first + 4, 2 + i), bytes_fifo(sizeof(std::int64_t), 2));
             port_out(R, t, pin(first + 4, 1), "light_panel_positions", bytes_fifo(sizeof(LightKnobs), 1, true));
         } else if (is_phong(tool)) {
-            const PhongSettings settings = phong_settings(c);
+            PhongSettings settings = phong_settings(c);
+            settings.scene_inputs=h.has("map_material_library") ? 3u : 6u;
+            if(rack.archive)settings.refinement_archive=rack.archive->workspace.archive;
             for (const auto* row_name : phong_row_names) spec.work.push_back(row_of(row_name, settings));
             if (!h.lines_of("map_slime_core").empty()) spec.work.push_back({"slime_dvi", {}});
             t = board(h, R, name, phong_class, spec, &first);
@@ -733,17 +874,12 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             // The shell's adapter report picks the board's worker; the panel's and the resolve chip's ports.
             port_in(R, nodus_shell_gpu, t, pin(resolve, 8), bytes_fifo(sizeof(NodusShellGpu), 2));
             port_out(R, t, pin(resolve, 10), "phong_work_state", bytes_fifo(sizeof(PhongWorkState), 1, true));
-            port_in(R, "phong_profile", t, pin(panel, 0), bytes_fifo(sizeof(PhongProfile), 8));
             port_in(R, "phong_controls", t, pin(panel, 1), bytes_fifo(sizeof(PhongControl), 16));
-            port_out(R, t, pin(panel, 2), "phong_panel", bytes_fifo(sizeof(PhongPanelState), 1, true));
+            if (!h.has("map_data_dish")) port_out(R, t, pin(panel, 2), "phong_panel", bytes_fifo(sizeof(PhongPanelState), 1, true));
             port_out(R, t, pin(scene, 3), "phong_importance", bytes_fifo(8, 4));
-            {
-                const NodusHeadlessFifoConfig latest{8, 2, 2, nodus_headless_abstract_tensor_type_id(), 2, 16, 0};
-                edge(R, root_of(R), declare(R, "phong_routing", true), t, pin(resolve, phong_state_pin + phong_state_routing), latest);
-            }
             const NodusHeadlessFifoConfig trace{8, 4, 0, nodus_headless_abstract_tensor_type_id(), 2, 16, 0};
-            edge(R, t, pin(scene, 2), t, pin(shade, 0), trace, true);
-            edge(R, t, pin(shade, 1), t, pin(resolve, 5), trace, true);
+            edge(R, t, pin(scene, 2), t, pin(shade, 0), trace);
+            edge(R, t, pin(shade, 1), t, pin(resolve, 5), trace);
             edge(R, t, pin(panel, 3), t, pin(resolve, phong_state_pin + phong_state_panel), trace, true);
             edge(R, t, pin(scene, 4), t, pin(resolve, phong_state_pin + phong_state_importance), trace, true);
             port_in(R, "phong_image_2", t, pin(resolve, 1), bytes_fifo(8, 8));
@@ -780,35 +916,58 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
              pin(rack.phong_resolve, phong_state_pin + phong_state_lighting),
              NodusHeadlessFifoConfig{8, 2, 2, nodus_headless_abstract_tensor_type_id(), 2, 16, 0});
 
+    // Profiling follows the existing order, work and receipt generations without adding a control wire.
     // The Phong raster row's inputs are on its own ports, never the library's: the resolve chip's mirror of the render job's
     // inputs, and the scene's files, read once as the rack comes on (a board of file rows, one wire to each scene port).
     // Every raster row has its own scene (a handle goes to one consumer), so the HDR stills' raster rows get a board of
     // file rows of their own. With a material library on the rack the five tables come from the library instead.
     const bool material_library = h.has("map_material_library");
-    const auto lay_scene_files = [&](const std::string& label, int raster_table, int raster_row) {
+    const auto lay_scene_files = [&](const std::string& label, int raster_table, int raster_row, const StillRaster* still=nullptr) {
         const char* const files[]{"studio-property.sdl.txt","geometry.f32","pbr.f32","phong.f32","enamel.f32","texstack.f32",
                                   "inventory-materials.txt"};
         const int file_count = material_library ? 2 : 7;
         Layout scene_files;
         for (int k = 0; k < file_count; ++k) {
             const char* file = files[k];
-            const auto path = h.packaged(file).u8string();
-            scene_files.bios.push_back(row_of("file_source",FileSourceSettings{std::string(path.begin(),path.end())}));
+            const auto path = ((h.render_package.empty()?h.package:h.render_package)/file).u8string();
+            scene_files.work.push_back(row_of("file_source",FileSourceSettings{std::string(path.begin(),path.end())}));
+        }
+        // The first HDR order wakes this board, including its power-on BIOS. Later
+        // orders simply pass through the two contacts. The renderer can still take
+        // changes from the material library independently of the file board.
+        if (still) {
+            scene_files.work.push_back(row_of("still_contact", StillContactSettings{0}));
+            scene_files.work.push_back(row_of("still_contact", StillContactSettings{1}));
         }
         int scene_first = 0;
         const int scene_table = board(h, R, label, cls("PhongSceneFiles"), scene_files, &scene_first);
-        (void)scene_first;
-        // The file rows follow the board's latch, break and if: row 3 on. Property text, mesh, then the five tables.
-        for (int k = 0; k < file_count; ++k) edge(R, scene_table, pin(3 + k, 0), raster_table, pin(raster_row, 6 + k), tensor_fifo(2));
+        if (still) {
+            const int order=pin(scene_first+file_count,0);
+            edge(R,still->hdr,still->order,scene_table,order,tensor_fifo(2));
+            edge(R,scene_table,pin(scene_first+file_count+1,0),raster_table,pin(raster_row-1,0),tensor_fifo(2));
+            if (!nodus_headless_set_port_empty(R,scene_table,order,nodus::kPortEmptyWait))
+                throw std::runtime_error("Cannot defer the HDR files until an order");
+        }
+        // The saved power latch may already be on when a new renderer starts.
+        // Each file row delivers once to this session, retrying a busy port.
+        for (int k = 0; k < file_count; ++k) {
+            edge(R, scene_table, pin(scene_first + k, 0), raster_table, pin(raster_row, 6 + k), tensor_fifo(2));
+            if (!still && k<6) edge(R,scene_table,pin(scene_first+k,1),rack.phong,
+                                    pin(rack.phong_resolve,phong_delivery_pin+k),bytes_fifo(1,1));
+        }
     };
     if (rack.raster >= 0 && rack.phong >= 0) {
         edge(R, rack.phong, pin(rack.phong_resolve, phong_mirror_pin), rack.raster, pin(rack.raster_row, 5), tensor_fifo(512));
+        // The feeds' frame times, raster row to the panel chip (the row after the resolve chip): its display and
+        // the SHADER switch's AUTO.
+        edge(R, rack.raster, pin(rack.raster_row, raster_profile_pin), rack.phong, pin(rack.phong_resolve + 1, 0),
+             bytes_fifo(sizeof(PhongProfile), 16, true));   // the newest: a board that is not turning holds no frame back
         lay_scene_files("Phong scene files", rack.raster, rack.raster_row);
     }
     for (std::size_t k = 0; k < still_rasters.size(); ++k)
-        lay_scene_files("Still scene files " + std::to_string(k), still_rasters[k].table, still_rasters[k].row);
+        lay_scene_files("Still scene files " + std::to_string(k), still_rasters[k].table, still_rasters[k].row, &still_rasters[k]);
     // The material library (house/material_library.h): its board's rows behind its power board. The library's file and
-    // the package's seven files are BIOS rows; load, define, assign, wear, query and publish are its work. It publishes
+    // the package's seven file sources precede load, define, assign, wear, query and publish. It publishes
     // the material tables and the instance materials to every raster (its ports 8..12 and 40).
     for (auto& line : h.lines_of("map_material_library")) {
         const auto placement = q(line);
@@ -825,8 +984,9 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
         const char* const files[]{"pbr.f32","phong.f32","enamel.f32","texstack.f32","inventory-materials.txt",
                                   "material-library.txt","material-assignments.bin"};
         std::uintmax_t sizes[7]{};
-        for (int k = 0; k < 7; ++k) sizes[k] = std::filesystem::file_size(h.packaged(files[k]));
-        const auto listed = read_text(h.packaged("material-library.txt"));
+        const auto material_package=h.render_package.empty()?h.package:h.render_package;
+        for (int k = 0; k < 7; ++k) sizes[k] = std::filesystem::file_size(material_package/files[k]);
+        const auto listed = read_text(material_package/"material-library.txt");
         studio::machines::MatlibShape shape;
         shape.materials = std::size_t(std::count(listed.begin(), listed.end(), '\n')) + 256;   // room for new materials
         shape.assignments = std::size_t(sizes[6] / studio::machines::matlib_assignment_file_bytes);
@@ -837,8 +997,8 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
         Layout spec;
         spec.bios.push_back(row_of("matlib_file", studio::machines::MatlibFileSettings{}));
         for (const char* file : files) {
-            const auto path = h.packaged(file).u8string();
-            spec.bios.push_back(row_of("file_source", FileSourceSettings{std::string(path.begin(), path.end())}));
+            const auto path = (material_package/file).u8string();
+            spec.work.push_back(row_of("file_source", FileSourceSettings{std::string(path.begin(), path.end())}));
         }
         spec.work.push_back(row_of("matlib_load", studio::machines::MatlibNoSettings{house::magic("MLOD")}));
         spec.work.push_back(row_of("matlib_define", studio::machines::MatlibNoSettings{house::magic("MDEF")}));
@@ -851,9 +1011,11 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
         int first = 0;
         const int t = board(h, R, placement, timing.empty() ? class_text : timed_class(h, timing, class_text), spec, &first);
         if (!timing.empty()) lay_timing_card(h, R, t, timing);
-        // the seven files (BIOS rows 4..10, after the latch, break, if and the library's file) to the load's pins
-        for (int k = 0; k < 7; ++k) edge(R, t, pin(4 + k, 0), t, pin(first, k), tensor_fifo(2));
-        const int publish = first + 5;
+        const int load=first+7;
+        for (int k=0;k<7;++k) edge(R,t,pin(first+k,0),t,pin(load,k),tensor_fifo(2));
+        const int publish = load + 5;
+        if (rack.phong>=0 && rack.raster>=0)
+            edge(R,t,pin(publish,int(6*rasters.size())),rack.phong,pin(rack.phong_resolve,phong_delivery_pin+2),bytes_fifo(1,1));
         for (std::size_t c = 0; c < rasters.size(); ++c) {
             const int base = int(6 * c);
             for (int k = 0; k < 5; ++k)
@@ -871,6 +1033,68 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
         for (const auto& monitor : monitors)
             edge(R, monitor.table, pin(monitor.row, 1), rack.raster, pin(rack.raster_row, 24 + monitor.layer), tensor_fifo(2));
 
+    if(rack.archive && rack.library>=0 && rack.phong>=0) {
+        const auto& settings=*rack.archive;
+        rack.archive_workspace=c.rack+"/Archive workspace";
+        const auto replay_name=c.rack+"/Archive replay";
+        rack.archive_dispatch=c.rack+"/Archive render";
+        Layout workspace_layout,replay_layout,dispatch_layout;
+        workspace_layout.work.push_back(row_of("archive_workspace",settings.workspace));
+        replay_layout.work.push_back(row_of("archive_replay",ArchiveReplaySettings{settings.workspace.archive,true,true}));
+        ArchiveGlReplayDispatchSettings dispatch{settings.workspace.card,settings.workspace.process,settings.workspace.event_address(),
+            sizeof(ArchiveReplayEventHeader)+sizeof(ArchiveReplayTerminal),settings.program,1ull<<56,(1ull<<57)-1,settings.dispatch};
+        dispatch_layout.work.push_back(row_of("archive_gl_replay_dispatch",dispatch));
+        int workspace_row=-1,replay_row=-1,dispatch_row=-1;
+        const auto workspace=board(h,R,rack.archive_workspace,cls("ArchiveWorkspace"),workspace_layout,&workspace_row);
+        const auto replay=board(h,R,replay_name,cls("ArchiveReplay"),replay_layout,&replay_row);
+        const auto render=board(h,R,rack.archive_dispatch,cls("ArchiveRender"),dispatch_layout,&dispatch_row);
+        const auto order_pin=[&](int lane){return pin(rack.library_row,3+int(active.size())+c.order_ports+lane);};
+        const auto receipt_pin=[&](int lane){return pin(rack.library_row,3+int(active.size())+c.order_ports+3+int(bool(settings.browser))+lane);};
+        edge(R,rack.phong,pin(rack.phong_resolve,phong_refinement_source_pin),workspace,pin(workspace_row,0),bytes_fifo(sizeof(ArchiveRefinementSource),1));
+        edge(R,workspace,pin(workspace_row,3),replay,pin(replay_row,0),bytes_fifo(sizeof(ArchiveReplayOrder),1));
+        edge(R,replay,pin(replay_row,3),render,pin(dispatch_row,0),tensor_fifo(2));
+        edge(R,render,pin(dispatch_row,3),workspace,pin(workspace_row,4),bytes_fifo(sizeof(ArchiveReplayTerminal),1));
+        const std::array<std::pair<int,int>,3> lanes{{{workspace,workspace_row},{replay,replay_row},{render,dispatch_row}}};
+        for(std::size_t lane=0;lane<lanes.size();++lane) {
+            const auto [table,row]=lanes[lane];
+            edge(R,table,pin(row,1),rack.library,order_pin(int(lane)),tensor_fifo(1));
+            edge(R,rack.library,receipt_pin(int(lane)),table,pin(row,2),bytes_fifo(sizeof(gpu::TensorStateLibraryTool::Settled),1));
+            if(!nodus_headless_set_module_exec_mode(R,table,0) ||
+               !nodus_headless_set_module_empty_input(R,table,1) ||
+               !nodus_headless_set_port_empty(R,table,pin(row,0),nodus::kPortEmptySkip) ||
+               !nodus_headless_set_port_empty(R,table,pin(row,2),nodus::kPortEmptySkip))
+                throw std::runtime_error("Cannot schedule the deferred archive row");
+        }
+        if(!nodus_headless_set_port_empty(R,workspace,pin(workspace_row,4),nodus::kPortEmptySkip) ||
+           !nodus_headless_set_port_empty(R,workspace,pin(workspace_row,6),nodus::kPortEmptySkip))
+            throw std::runtime_error("Cannot schedule archive source completion");
+        if(settings.browser) {
+            Layout worker_layout,source_layout;worker_layout.inputs=worker_layout.outputs=1;
+            worker_layout.work.push_back(row_of("browser_phong_preview_host",ArchiveJobBinding{settings.job+".browser",settings.browser->live_controls}));
+            source_layout.work.push_back(row_of("browser_phong_preview_source",ArchiveJobBinding{settings.job+".browser.source",settings.browser->live_controls}));
+            int worker_row=-1,source_row=-1;
+            const auto worker=board(h,R,c.rack+"/Browser preview worker",cls("BrowserPreviewWorker"),worker_layout,&worker_row);
+            const auto source=board(h,R,c.rack+"/Browser preview source",cls("BrowserPreviewSource"),source_layout,&source_row);
+            // The new target is appended to the existing worker ports. It is
+            // never eligible until the native host accepts a qualified peer.
+            edge(R,rack.library,pin(rack.library_row,2+int(active.size())-1),worker,0,tensor_fifo(2));
+            edge(R,worker,1,rack.library,c.order_ports+int(worker_target.size()),tensor_fifo(2));
+            edge(R,worker,pin(worker_row,2),source,pin(source_row,0),bytes_fifo(settings.browser->live_controls?sizeof(BrowserLiveJoin):sizeof(BrowserPreviewJoin),1));
+            if(settings.browser->live_controls)edge(R,worker,pin(worker_row,3),source,pin(source_row,8),bytes_fifo(sizeof(BrowserPreviewJoin),2));
+            edge(R,source,pin(source_row,1),rack.library,order_pin(3),tensor_fifo(1));
+            edge(R,rack.library,receipt_pin(3),source,pin(source_row,2),bytes_fifo(sizeof(gpu::TensorStateLibraryTool::Settled),1));
+            for(const auto [table,row]:std::array<std::pair<int,int>,2>{{{worker,worker_row},{source,source_row}}}) {
+                if(!nodus_headless_set_module_exec_mode(R,table,0) || !nodus_headless_set_module_empty_input(R,table,1) ||
+                   !nodus_headless_set_port_empty(R,table,pin(row,0),nodus::kPortEmptySkip))throw std::runtime_error("Cannot schedule browser preview lane");
+            }
+            if(!nodus_headless_set_port_empty(R,worker,0,nodus::kPortEmptySkip) ||
+               !nodus_headless_set_port_empty(R,source,pin(source_row,2),nodus::kPortEmptySkip) ||
+               !nodus_headless_set_port_empty(R,source,pin(source_row,4),nodus::kPortEmptySkip))
+                throw std::runtime_error("Cannot schedule browser preview inputs");
+            if(settings.browser->live_controls)for(int p:{6,7,8})
+                if(!nodus_headless_set_port_empty(R,source,pin(source_row,p),nodus::kPortEmptySkip))throw std::runtime_error("Cannot schedule browser live camera inputs");
+        }
+    }
     // The optical fibers: dispatch and return between the library and each worker, the orders into the library, and the
     // HDR monitors' fibers.
     std::set<std::string> dispatched, returned;
@@ -940,10 +1164,10 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             if (!(light_connected && i == 2)) expose("order_" + std::to_string(i), i);
     }
 
-    // The stock tensor mint lends the U64[8,10] containers of the volunteer cycle, sized by its own saved size.
+    // The stock tensor mint lends the U64[8,12] containers of the volunteer cycle, sized by its own saved size.
     if (rack.library >= 0 && (spring || ray)) {
         Layout mint_rows;
-        MintSettings mint{14, 2, {8, 10, 0, 0}, 4};
+        MintSettings mint{14, 2, {8, 12, 0, 0}, 4};
         mint_rows.inputs = 6;
         mint_rows.work.push_back(row_of("tensor_mint", mint));
         int mint_first = 0;
@@ -952,12 +1176,13 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
         join(mint_table, pin(mint_first, 2), rack.library, pin(rack.library_row, 0));        // blank0 > blank
         join(rack.library, pin(rack.library_row, 1), mint_table, pin(mint_first, 0));        // spent > returned
         note("Tensor mint: the old boot pushed its six size numbers on the rack's ports; here the mint row's saved size "
-             "(U64[8,10], depth 4) is that size");
+             "(U64[8,12], depth 4) is that size");
         rack.table["Tensor mint"] = mint_table;
     }
     // The library and its workers run Free. What makes each ready is its ports' empty settings (port_empty.h), the
-    // reading port's end of each cable: the library's inputs (orders, completions, the Phong job, blanks) are
-    // independent, and it runs when any one of them holds something (any); a worker needs its work to run (wait), and
+    // reading port's end of each cable. Orders and completions wake the library. The mint keeps its blank FIFO
+    // full whether there is work or not. Require that supply for dispatch, but never wake on supply alone.
+    // A worker needs its work to run (wait), and
     // the rest of its ports are independent (skip).
     if (rack.library >= 0 && c.order_ports) {
         std::set<int> workers;
@@ -969,7 +1194,8 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             if (!nodus_headless_get_edge(R, i, &e, &type_id)) continue;
             // A worker needs its work (its Input row, contact 0); the rows it holds read their own ports, each
             // independent of the others (the raster's views, frame orders, sky).
-            const int setting = e.b_module == rack.library ? nodus::kPortEmptyAny
+            const int setting = e.b_module == rack.library
+                                    ? (e.b_contact_idx == pin(rack.library_row, 0) ? nodus::kPortEmptyWait : nodus::kPortEmptyAny)
                                 : workers.count(e.b_module) ? (e.b_contact_idx == 0 ? nodus::kPortEmptyWait : nodus::kPortEmptySkip)
                                                             : -1;
             if (setting >= 0 && !nodus_headless_set_port_empty(R, e.b_module, e.b_contact_idx, setting))
@@ -1016,27 +1242,6 @@ std::string deploy_chip(HouseBuild& h, const std::filesystem::path& descriptor, 
     return id;
 }
 
-// A table with no class and no power board: rows only (a stack-mode Python chip's table, whose chip would run in object
-// mode on the table's own object if it had one).
-int plain_table(HouseBuild& h, NodusHeadlessGraph* g, const std::string& name, const std::vector<Row>& rows) {
-    const int t = h.table(g, name);
-    std::vector<GP_CanvasModuleRowDesc> descs;
-    std::vector<std::string> ids;
-    for (const auto& r : rows) {
-        load_tool(h, r.tool);
-        ids.push_back(h.tool_ids[r.tool]);
-    }
-    for (const auto& id : ids) descs.push_back({1, 0, 0, 1, id.c_str()});
-    if (!nodus_headless_set_module_rows(g, t, descs.data(), static_cast<int>(descs.size())) ||
-        !nodus_headless_set_module_stack_contract(g, t, 1))
-        throw std::runtime_error("Cannot lay the rows of " + name);
-    for (std::size_t i = 0; i < rows.size(); ++i)
-        if (!rows[i].settings.empty() &&
-            !nodus_headless_set_row_state(g, t, static_cast<int>(i), rows[i].settings.data(), rows[i].settings.size()))
-            throw std::runtime_error("The row " + rows[i].tool + " refused its settings");
-    return t;
-}
-
 // ---- the video matrix and its feeds ---------------------------------------------------------------------------------
 // The matrix's canvas ports are the names the house's cables name (window_video, slime_video, ...).
 constexpr const char* video_inputs[]{"player_video", "studio_video", "map_video", "slime_video"};
@@ -1070,6 +1275,7 @@ Matrix lay_matrix(HouseBuild& h, NodusHeadlessGraph* parent, const std::string& 
     config.sources = m.sources;
     config.sinks = sinks;
     config.dt_relay = relay;
+    config.tv_wireless=!relay && sinks>2 && h.has("map_av_dish") && h.has("map_antenna_driver");
     for (int sink = 1; sink < sinks; ++sink) config.selection[sink] = m.sources;   // the projector and the TV start off
     Layout spec;
     spec.work.push_back(row_of("video_switch", config));
@@ -1175,20 +1381,146 @@ void lay_video(HouseBuild& h, const Rack* rack) {
             feeds.push_back(slime_buffer);
         }
         const auto matrix = lay_matrix(h, parent, board_name, false, tv ? 3 : 2, feeds, slots);
+        if (rack && rack->phong >= 0) {
+            const int controls = matrix.sources + 2 * matrix.sinks;
+            if (rack->raster>=0) {
+                using namespace studio::machines;
+                const auto counts=bytes_fifo(sizeof(CameraFrames),1,true);
+                edge(parent,rack->raster,pin(rack->raster_row,raster_sent_pin),rack->phong,
+                     pin(rack->phong_resolve,phong_sent_pin),counts);
+                h.cable("@"+board_name+"/Video matrix board.video_switch:camera ready > @"+
+                        rack->phong_name+".phong_resolve:camera ready",
+                        "bytes "+std::to_string(sizeof(CameraFrames))+" slots 1 keep 1");
+                if (!nodus_headless_set_port_empty(matrix.canvas,matrix.table,pin(matrix.chip,matrix.sources),nodus::kPortEmptyWait))
+                    throw std::runtime_error("Cannot require space on the window output");
+            }
+            port_out(matrix.canvas, matrix.table, pin(matrix.chip, controls + 6), "phong_routing", tensor_fifo(2));
+            edge(parent, matrix.holder, pin(matrix.row, controls + 3), rack->phong,
+                 pin(rack->phong_resolve, studio::machines::phong_state_pin + studio::machines::phong_state_routing),
+                 tensor_fifo(2));
+        }
         // The Lab TV and the Lab VCR, and what reaches them: the matrix's TV output, the Phong board's DVI jacks.
         for (auto& t : h.lines_of("map_video_lab_tv")) {
-            const auto receiver = lay_receiver(h, parent, q(t), true);
-            edge(parent, matrix.holder, pin(matrix.row, matrix.output(2)), receiver.holder, pin(receiver.row, 0),
-                 tensor_fifo(2));
+            const auto name=q(t);
+            const auto receiver = lay_receiver(h, parent, name, true);
+            // The radio transmitter is laid by the offices stage; its two
+            // cables are connected there after both endpoint tables exist.
+            if(!h.has("map_av_dish") || !h.has("map_antenna_driver"))
+                edge(parent, matrix.holder, pin(matrix.row, matrix.output(2)), receiver.holder, pin(receiver.row, 0),
+                        tensor_fifo(2));
             // The Lab TV's picture (its screen input's out) is the raster's port 17.
-            if (rack && rack->raster >= 0)
+            if (rack && rack->raster >= 0) {
                 edge(parent, receiver.holder, pin(receiver.row, 1), rack->raster, pin(rack->raster_row, 17), tensor_fifo(2));
+                if (!nodus_headless_set_port_empty(parent,rack->raster,pin(rack->raster_row,17),nodus::kPortEmptySkip))
+                    throw std::runtime_error("Cannot set the Lab TV feedback port on the GPU worker");
+            }
         }
+        bool player_recording_path=false;
         for (auto& t : h.lines_of("map_video_lab_vcr")) {
-            const auto receiver = lay_receiver(h, parent, q(t));
-            if (rack && rack->phong_dvi >= 0)
-                edge(parent, rack->phong, pin(rack->phong_dvi, 2), receiver.holder, pin(receiver.row, 0),
-                     tensor_fifo(2));
+            const auto name=q(t);
+            if (!rack || rack->raster<0) { lay_receiver(h,parent,name); continue; }
+            if (player_recording_path) throw std::runtime_error("The player DVI has two VCRs");
+            int holder=-1, row=-1;
+            auto* recorder=h.machine(parent,name,&holder,&row);
+            Layout tap_layout;
+            const bool archive_geometry=h.has("map_data_dish");
+            tap_layout.work.push_back(row_of("vcr_tap",studio::machines::VcrTapSettings{std::uint8_t(archive_geometry?3:2)}));
+            int tap_pin=-1;
+            const auto tap=board(h,recorder,name+"/DVI",cls("VcrDvi"),tap_layout,&tap_pin);
+            Layout capture_layout;
+            auto ffmpeg=std::filesystem::u8path(nodus::exec::process_environment("NODUS_VCR_FFMPEG"));
+            if (ffmpeg.empty()) {
+#ifdef _WIN32
+                ffmpeg=std::filesystem::u8path(nodus::exec::process_environment("SystemRoot"))/"System32"/"ffmpeg.exe";
+#else
+                ffmpeg="/usr/bin/ffmpeg";
+#endif
+            }
+            if (!std::filesystem::is_regular_file(ffmpeg))
+                throw std::runtime_error("The VCR needs a declared FFmpeg executable (NODUS_VCR_FFMPEG)");
+            capture_layout.work.push_back(row_of("vcr_capture",studio::machines::VcrSettings{
+                (h.home/"vcr").generic_string(),ffmpeg.generic_string(),std::uint8_t(archive_geometry?2:1),bool(rack->archive)}));
+            int capture_pin=-1;
+            const auto capture=board(h,recorder,name+"/Capture",cls("VcrCapture"),capture_layout,&capture_pin);
+            if(rack->archive) {
+                Layout candidates;
+                ArchiveRefinementCandidateSettings settings{rack->archive->workspace.archive,1,0,2048,1024,true};
+                candidates.work.push_back(row_of("archive_refinement_candidates",settings));
+                int candidate_row=-1;
+                const auto candidate_name=name+"/Refinement";
+                const auto candidate=board(h,recorder,candidate_name,cls("ArchiveRefinement"),candidates,&candidate_row);
+                if(!nodus_headless_set_module_exec_mode(recorder,candidate,0) ||
+                   !nodus_headless_set_module_empty_input(recorder,candidate,1) ||
+                   !nodus_headless_set_port_empty(recorder,candidate,pin(candidate_row,0),nodus::kPortEmptySkip))
+                    throw std::runtime_error("Cannot schedule idle archive candidates");
+                constexpr const char* lanes[]{"user-near refinement","backbone refinement","slice refinement"};
+                for(const auto* lane:lanes)
+                    h.cable("@"+candidate_name+".archive_refinement_candidates:"+lane+" > @"+rack->phong_name+
+                            ".phong_resolve:"+lane,"bytes "+std::to_string(sizeof(ArchiveRefinementRequest))+" slots 2 keep 0 empty skip");
+                h.cable("@"+rack->archive_dispatch+".archive_gl_replay_dispatch:archive panorama variant > @"+name+
+                        "/Capture.vcr_capture:retained panorama variant","bytes "+std::to_string(sizeof(PanoramaVariantFrame))+" slots 1 keep 0 empty skip");
+                h.cable("@"+name+"/Capture.vcr_capture:variant receipt > @"+rack->archive_workspace+
+                        ".archive_workspace:variant receipt","bytes "+std::to_string(sizeof(PanoramaVariantReceipt))+" slots 1 keep 0 empty skip");
+            }
+            Layout session_layout;
+            session_layout.work.push_back(row_of("remote_session",studio::machines::VcrSettings{(h.home/"vcr").generic_string()}));
+            int session_pin=-1;
+            const auto session=board(h,recorder,name+"/Remote decision",cls("RemoteDecision"),session_layout,&session_pin);
+            // The map's places, pictured whenever no journey is on: the list beside the takes says which, and without
+            // one the row has nothing to ask for.
+            Layout places_layout;
+            places_layout.work.push_back(row_of("panorama_places",studio::machines::PanoramaPlacesSettings{
+                (h.home/"vcr"/"places"/"places.txt").generic_string(),(h.home/"vcr").generic_string()}));
+            int places_pin=-1;
+            const auto places=board(h,recorder,name+"/Places",cls("PanoramaPlaces"),places_layout,&places_pin);
+            edge(recorder,places,pin(places_pin,0),session,pin(session_pin,19),bytes_fifo(sizeof(PanoramaRequest),1));
+            edge(recorder,session,pin(session_pin,20),places,pin(places_pin,1),bytes_fifo(sizeof(PanoramaReceipt),1));
+            if(!nodus_headless_set_module_exec_mode(recorder,places,0) ||
+               !nodus_headless_set_module_empty_input(recorder,places,1) ||
+               !nodus_headless_set_port_empty(recorder,places,pin(places_pin,1),nodus::kPortEmptySkip) ||
+               !nodus_headless_set_port_empty(recorder,session,pin(session_pin,19),nodus::kPortEmptySkip))
+                throw std::runtime_error("Cannot schedule the map's places");
+            Layout clock_layout;
+            clock_layout.work.push_back({"timing_system_clock",{}});
+            int clock_pin=-1;
+            const auto clock=board(h,recorder,name+"/Decision clock",cls("DecisionClock"),clock_layout,&clock_pin);
+            const auto dvi_in=port_in(recorder,"dvi_in",tap,pin(tap_pin,0),tensor_fifo(2));
+
+            if(!h.has("map_data_dish")) {
+                port_in(recorder,"remote_decision",session,pin(session_pin,0),bytes_fifo(sizeof(studio::navigation::JourneyRequest),4));
+                port_out(recorder,session,pin(session_pin,5),"remote_result",bytes_fifo(sizeof(studio::machines::RemoteDecisionResult),4));
+            }
+            edge(recorder,tap,pin(tap_pin,3),capture,pin(capture_pin,0),bytes_fifo(archive_geometry?sizeof(VcrGeometryOrder):sizeof(VcrExposureOrder),4));
+            edge(recorder,session,pin(session_pin,3),tap,pin(tap_pin,1),bytes_fifo(sizeof(studio::machines::VcrOrder),4));
+            edge(recorder,capture,pin(capture_pin,1),session,pin(session_pin,1),bytes_fifo(sizeof(studio::machines::VcrReceipt),4));
+            edge(recorder,capture,pin(capture_pin,3),session,pin(session_pin,9),bytes_fifo(sizeof(PanoramaReceipt),1));
+            const auto panorama_request=bytes_fifo(sizeof(PanoramaRequest),1);
+            const auto panorama_image=bytes_fifo(archive_geometry?sizeof(PanoramaGeometryFrame):sizeof(PanoramaExposureFrame),1);
+            const auto panorama_request_port=port_out(recorder,session,pin(session_pin,8),"panorama_request",panorama_request);
+            const auto panorama_image_port=port_in(recorder,"panorama_image",capture,pin(capture_pin,2),panorama_image);
+            edge(parent,holder,pin(row,panorama_request_port),rack->phong,pin(rack->phong_resolve,phong_panorama_pin),panorama_request);
+            edge(parent,rack->raster,pin(rack->raster_row,studio::navigation::raster_signs+1),holder,pin(row,panorama_image_port),panorama_image);
+            const auto recorded_pose=bytes_fifo(archive_geometry?sizeof(RecordedGeometryExposure):sizeof(RecordedExposure),2);
+            const auto pose_port=port_in(recorder,"recorded_camera_pose",tap,pin(tap_pin,4),recorded_pose);
+            edge(parent,rack->raster,pin(rack->raster_row,raster_recorded_pose_pin),holder,pin(row,pose_port),recorded_pose);
+            if(!h.has("map_data_dish"))port_out(recorder,session,pin(session_pin,10),"recording_progress",bytes_fifo(sizeof(VcrReceipt),1,true));
+            if(!h.has("map_data_dish"))port_in(recorder,"backbone_decision",session,pin(session_pin,11),bytes_fifo(sizeof(studio::navigation::JourneyRequest),4));
+            edge(recorder,clock,pin(clock_pin,0),session,pin(session_pin,6),bytes_fifo(sizeof(double),1, true));
+            for (const auto contact:{pin(tap_pin,0),pin(tap_pin,1),pin(tap_pin,4)})
+                if (!nodus_headless_set_port_empty(recorder,tap,contact,nodus::kPortEmptyAny))
+                    throw std::runtime_error("Cannot set VCR DVI readiness");
+            for (int pin_index:{1,2,6,9,12,15})
+                if (!nodus_headless_set_port_empty(recorder,session,pin(session_pin,pin_index),nodus::kPortEmptyAny))
+                    throw std::runtime_error("Cannot set remote decision readiness");
+            if (!nodus_headless_set_port_empty(recorder,session,pin(session_pin,0),nodus::kPortEmptySkip) ||
+                !nodus_headless_set_port_empty(recorder,session,pin(session_pin,11),nodus::kPortEmptySkip))
+                throw std::runtime_error("Cannot defer waiting remote decisions");
+            if (!nodus_headless_set_module_exec_mode(recorder,tap,3) ||
+                !nodus_headless_set_module_exec_mode(recorder,capture,3) ||
+                !nodus_headless_set_module_exec_mode(recorder,session,3))
+                throw std::runtime_error("Cannot schedule VCR Free");
+            edge(parent,rack->raster,pin(rack->raster_row,raster_bake_video_pin),holder,pin(row,dvi_in),tensor_fifo(2));
+            player_recording_path=true;
         }
         // The Phong raster row's camera, studio and map feeds to the matrix's first three sources. The slime feed (3) keeps
         // its DVI row (below): the raster row's slime frames reach it through the Phong board.
@@ -1197,8 +1529,12 @@ void lay_video(HouseBuild& h, const Rack* rack) {
                 edge(parent, rack->raster, pin(rack->raster_row, feed), matrix.holder, pin(matrix.row, matrix.input(feed)),
                      tensor_fifo(2));
         // The ceiling projector's picture (the matrix's projector output) is the raster's port 16.
-        if (rack && rack->raster >= 0 && matrix.sinks > 1)
+        if (rack && rack->raster >= 0 && matrix.sinks > 1) {
             edge(parent, matrix.holder, pin(matrix.row, matrix.output(1)), rack->raster, pin(rack->raster_row, 16), tensor_fifo(2));
+            // A display feedback signal cannot be a prerequisite of the first frame that supplies it.
+            if (!nodus_headless_set_port_empty(parent,rack->raster,pin(rack->raster_row,16),nodus::kPortEmptySkip))
+                throw std::runtime_error("Cannot set the projector feedback port on the GPU worker");
+        }
         // The Phong renderer's still spool board, its data cables to this switch.
         lay_still_spool(h, parent, h.identity(matrix.canvas, matrix.table));
         // The slime's DVI from the Phong board's DVI row to the matrix's slime feed.
@@ -1557,6 +1893,23 @@ ViewSetup read_view_setup(HouseBuild& h, bool has_phong) {
     if (bounds.empty() || bounds.size() % 5) throw std::runtime_error("Blueprint geometry index is missing or invalid");
     const auto instances = bounds.size() / 5;
     v.camera.instances = instances;
+    if(h.pather_installed()) {
+        // The geometry backup carries only the physical box and possible
+        // authored face transforms. It is independent of the visible view.
+        std::set<std::uint32_t> poses;
+        for(auto& row:h.lines_of("box")) {
+            int pose{},surface{};
+            if(row>>pose>>surface && pose>0&&!surface)poses.insert(std::uint32_t(pose));
+        }
+        // A cell of the pond's ground is written as a floor and stands in the way as a box (build_walk's ground_soil).
+        for(auto& row:h.lines_of("pond_terrain_cell"))
+            if(int pose{};row>>pose && pose>0)poses.insert(std::uint32_t(pose));
+        for(auto& row:h.lines_of("inventory_part")) {
+            (void)q(row);(void)q(row);int pose{},tool{};
+            if(row>>pose>>tool && pose>0&&!tool)poses.insert(std::uint32_t(pose));
+        }
+        v.camera.navigation_pose_ids.assign(poses.begin(),poses.end());
+    }
     // The geometry groups: each one's identity and labels, which are on by default, and each instance's group.
     if (std::ifstream index(folder / "blueprint-geometry-groups.txt"); index) {
         std::ifstream settings(folder / "blueprint-geometry-excluded-labels.txt");
@@ -1590,7 +1943,61 @@ ViewSetup read_view_setup(HouseBuild& h, bool has_phong) {
         layout.resize(instances * 18);
         if (!source.read(reinterpret_cast<char*>(layout.data()), std::streamsize(layout.size() * sizeof(double))) || source.peek() != EOF)
             throw std::runtime_error("Blueprint mesh layout differs from the geometry index");
-        layout.push_back(-2.);   // the layout packet's tag
+        // A mesh bound alone cannot establish opacity or solidity. Match the raster's placements
+        // in file order. Only fixed and hinged opaque meshes may be tested for full solid faces.
+        std::set<int> hinges, independent;
+        for (auto& row : h.lines_of("hinge")) { int id{}; if (row >> id) hinges.insert(id); }
+        // The inventory's pose set is also fed to the camera. Knobs and live cloth
+        // have independent raster inputs, so their rest bounds cannot reject them.
+        for (const char* key : {"monitor_knob_pose","light_panel_pose"})
+            for (auto& row : h.lines_of(key)) { int id{}; if (row >> id) independent.insert(id); }
+        std::set<std::size_t> cloth;
+        std::size_t placed=0;
+        for (const auto& [key,record] : h.ordered) {
+            if (key=="instance") ++placed;
+            else if (key=="curtain" && placed) cloth.insert(placed-1);
+        }
+        std::size_t i = 0;
+        auto [it,end] = h.lines.equal_range("instance");
+        for (; it != end && i < instances; ++it,++i) {
+            std::istringstream row(it->second);
+            int first{},count{},material{},pose{},opaque{};
+            if (!(row >> first >> count >> material >> pose >> opaque) ||
+                first!=layout[18*i] || count!=layout[18*i+1] || pose!=layout[18*i+4] || material!=layout[18*i+5])
+                throw std::runtime_error("Blueprint layout differs from the raster placements");
+            int flags = pose>0 && !independent.contains(pose) && !cloth.contains(i) ? rack_rigid_pose : 0;
+            if (cloth.contains(i)) flags |= rack_live_mesh;
+            if (opaque && count==36 && !layout[18*i+3] && !cloth.contains(i) && (!pose || hinges.contains(pose))) flags |= rack_solid_candidate;
+            layout.push_back(double(flags));
+        }
+        if (i && i!=instances) throw std::runtime_error("Incomplete Blueprint placement list");
+        // Keep the package's full registered light order. The live raster can
+        // fold its surviving pieces back into the package's grouped lights.
+        const auto registered=h.lines_of("emissive_light");
+        if (i && !registered.empty() && !v.camera.group_members.empty()) {
+            std::ifstream materials(folder/"pbr.f32",std::ios::binary);
+            std::vector<bool> emitting;
+            std::array<float,16> pbr{};
+            while (materials.read(reinterpret_cast<char*>(pbr.data()),sizeof(pbr)))
+                emitting.push_back(pbr[8]>0 || pbr[9]>0 || pbr[10]>0);
+            if (emitting.empty() || materials.gcount()) throw std::runtime_error("Invalid PBR emission table");
+            std::map<std::string,std::vector<std::size_t>> members;
+            for (std::size_t j=0;j<instances;++j) {
+                const auto material=std::size_t(layout[18*j+5]);
+                if (material>=emitting.size()) throw std::runtime_error("Missing placement material");
+                if (emitting[material]) members[v.camera.group_names[v.camera.group_members[j]]].push_back(j);
+            }
+            for (auto& row : h.lines_of("emissive_light")) {
+                double x,y,z,r,g,b,power;
+                std::string profile,group;
+                if (!(row>>x>>y>>z>>r>>g>>b>>power)) throw std::runtime_error("Invalid registered mesh light");
+                row>>std::quoted(profile)>>std::quoted(group);
+                const auto& sources=members[group];
+                layout.insert(layout.end(),{x,y,z,double(sources.size())});
+                layout.insert(layout.end(),sources.begin(),sources.end());
+            }
+            layout.insert(layout.end(),{double(registered.size()),emissive_layout_packet});
+        } else layout.push_back(i ? indexed_layout_packet : -2.);
         v.has_layout = true;
     }
     // The solid faces follow the index.
@@ -1642,6 +2049,8 @@ ViewSetup read_view_setup(HouseBuild& h, bool has_phong) {
         v.camera.lens_fov = fov;
         v.camera.lamps = h.lines_of("sun").size() + h.lines_of("wall_projector").size() + h.lines_of("emissive_light").size();
         v.camera.video_feeds = h.has("map_video_matrix");
+        v.camera.ordered_video = v.camera.video_feeds && h.has("map_video_lab_vcr");
+        v.camera.independent_bake = v.camera.ordered_video;
     }
     v.desk.instances = instances;
     v.desk.bounds = std::move(bounds);
@@ -1662,12 +2071,11 @@ void lay_view(HouseBuild& h, const Rack& rack) {
         throw std::runtime_error("The view rack needs the house's Blueprint, Walk / Collide board and map machine");
     const auto desk_owner = owner_of(q(blueprint[0]));
     const auto walk_owner = owner_of(q(walk[0]));
-    const auto circuit = q(machine_line[0]);
     const auto setup = read_view_setup(h, rack.phong >= 0 && rack.phong_scene >= 0);
     const auto instances = setup.desk.instances;
 
     auto* desk = h.machine(h.house, desk_owner);
-    auto* walker = h.machine(h.house, circuit);
+    auto* walker = h.machine(h.house, walk_owner);
     auto* camera = h.machine(h.house, owner_of(camera_board));
     auto* filter = h.machine(h.house, owner_of(filter_board));
     const auto fault = [](NodusHeadlessGraph* g, int table, int contact, const char* name) {
@@ -1709,14 +2117,21 @@ void lay_view(HouseBuild& h, const Rack& rack) {
         port_out(camera, camera_table, pin(first, 16), "rack_camera_replies", tensor_fifo(16));
         fault(camera, camera_table, pin(first, 19), "rack_fault_camera");
         // The window the camera serves: the shell's display info.
-        const int link = declare(camera, nodus_shell_display_info, true);
-        edge(camera, root_of(camera), link, camera_table, pin(first, 10),
-             bytes_fifo(sizeof(NodusShellDisplayInfo), 1, true), true);
+        if(!h.has("map_native_head_peer")) {
+            const int link = declare(camera, nodus_shell_display_info, true);
+            edge(camera, root_of(camera), link, camera_table, pin(first, 10),
+                 bytes_fifo(sizeof(NodusShellDisplayInfo), 1, true));
+        }
+    }
+    if (setup.camera.independent_bake) {
+        const auto from="@"+camera_board+".rack_camera:phong_bake";
+        h.cable(from+" > @"+rack.phong_name+".phong_scene:bake_view",
+                "bytes 8 slots 2 keep 0 type abstract-tensor dtype 16 empty any");
     }
     if (const auto raster = h.raster_board(); !raster.empty()) {
         // The camera's filtered answers to the Phong raster row, and the raster's orders to the camera.
         const std::string from = "@" + camera_board + ".rack_camera:", to = "@" + raster + ".phong_raster:";
-        const char* const frames = "bytes 8 slots 2 type abstract-tensor dtype 16";
+        const char* const frames = "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip";
         h.cable(from + "20 > " + to + "30", frames);
         h.cable(from + "21 > " + to + "31", frames);
         h.cable(from + "22 > " + to + "32", frames);
@@ -1732,8 +2147,13 @@ void lay_view(HouseBuild& h, const Rack& rack) {
         spec.bios.push_back(row_of("field_init", init));
         spec.work.push_back({"camera_head", {}});
         int first = 0;
-        const int t = board(h, camera, setup.head_boards[i], cls("StudioCameraHead", "field pose float64 7\n"), spec, &first);
-        edge(camera, t, pin(first, 0), camera_table, pin(camera_row, 4), tensor_fifo(4));
+        auto* head = h.place_parent(setup.head_boards[i]);
+        const int t = board(h, head, setup.head_boards[i], cls("StudioCameraHead", "field pose float64 7\n"), spec, &first);
+        const auto fifo = tensor_fifo(4);
+        char why[512]{};
+        if (nodus_headless_connect_across(head,t,pin(first,0),camera,camera_table,pin(camera_row,4),
+                                           setup.head_boards[i].c_str(),&fifo,why,sizeof(why))<0)
+            throw std::runtime_error("Cannot connect the studio camera head: "+std::string(why));
     }
     // The Geometry Filter: the filter row, and (when the mesh layout is packaged) the sampled visibility chip on its own
     // board: Input (the chip's six arguments) | power board | the chip | Output (its mask). The chip's board waits until
@@ -1742,8 +2162,17 @@ void lay_view(HouseBuild& h, const Rack& rack) {
     // Python sample takes longer than a tick, and nothing waits on it (the frustum plan stands until the mask comes).
     int filter_table = -1, filter_row = 0;
     {
-        filter_table = plain_table(h, filter, filter_board,
-            {row_of("rack_filter", RackFilterSettings{instances, setup.has_layout ? h.package.string() : std::string{}})});
+        Layout filter_spec;
+        filter_spec.work.push_back(row_of("rack_filter", RackFilterSettings{instances, setup.has_layout ? h.package.string() : std::string{}}));
+        filter_table = board(h, filter, filter_board, cls("GeometryFilter"), filter_spec, &filter_row);
+        for (auto& mode : h.lines_of("map_table_mode")) {
+            if (q(mode)!=filter_board || !q(mode).empty() || q(mode)!="free") continue;
+            for (int input : {0,1,2,5,7,8,11,12,13,16})
+                if (!nodus_headless_set_port_empty(filter,filter_table,pin(filter_row,input),nodus::kPortEmptyAny))
+                    throw std::runtime_error("Cannot set Geometry Filter input readiness");
+            if (!nodus_headless_set_module_exec_mode(filter,filter_table,3))
+                throw std::runtime_error("Cannot run the Geometry Filter Free");
+        }
         port_in(filter, "rack_filter_order", filter_table, pin(filter_row, 12), tensor_fifo(16));
         // Its mesh (pin 13, "mesh") is a cable from the Blueprint's mesh fan, laid with the Blueprint (build_offices).
         port_out(filter, filter_table, pin(filter_row, 15), "rack_filter_status", tensor_fifo(4));
@@ -1757,7 +2186,11 @@ void lay_view(HouseBuild& h, const Rack& rack) {
             if (!nodus_headless_set_module_empty_input(filter, chip_table, 1) ||
                 !nodus_headless_set_module_exec_mode(filter, chip_table, 3))
                 throw std::runtime_error("Cannot set the Geometry Filter chip's board to wait for its sample and run Free");
-            for (int k = 0; k < 6; ++k) edge(filter, filter_table, pin(filter_row, 17 + k), chip_table, k, tensor_fifo(2));
+            for (int k = 0; k < 6; ++k) {
+                edge(filter, filter_table, pin(filter_row, 17 + k), chip_table, k, tensor_fifo(2));
+                if (!nodus_headless_set_port_empty(filter,chip_table,k,nodus::kPortEmptyWait))
+                    throw std::runtime_error("Cannot set a Geometry Filter sample input to wait");
+            }
             edge(filter, chip_table, chip_spec.inputs, filter_table, pin(filter_row, 16), tensor_fifo(2));
         }
     }
@@ -1830,6 +2263,446 @@ int add_table_machine(NodusHeadlessGraph* top, NodusHeadlessGraph* canvas, const
     NodusHeadlessGraph* held = nullptr;
     if (nodus_headless_find_place(top, ("@" + identity).c_str(), &held) < 0) nodus_headless_set_module_identity(canvas, module, identity.c_str());
     return module;
+}
+
+AvatarCirculationSettings avatar_circulation_settings(HouseBuild& h);
+
+void lay_projectile_boards(HouseBuild& h) {
+    const auto bytes=[&](const std::string& file) {
+        const auto text=read_text(h.packaged(file));
+        if (text.empty()) throw std::runtime_error("Missing projectile board settings "+file);
+        return Bytes(text.begin(),text.end());
+    };
+    for (auto& row:h.lines_of("map_projectile_trigger_board")) {
+        const auto placement=q(row), settings=q(row);
+        if (!row || placement.empty() || settings.empty()) throw std::runtime_error("Invalid projectile trigger board");
+        Layout spec;
+        spec.work.push_back(Row{"projectile_trigger",bytes(settings)});
+        board(h,h.place_parent(placement),placement,cls("ProjectileTrigger"),spec);
+    }
+    std::map<std::pair<std::string,std::uint64_t>,Row> kernels;
+    for (auto& row:h.lines_of("map_projectile_kernel")) {
+        const auto name=q(row);
+        gpu::CpuLawSettings law;
+        row>>law.batch;
+        law.dll=h.packaged(q(row)).string(); law.entry=q(row);
+        law.id="nodus.machine."+name+".b"+std::to_string(law.batch);
+        law.steps=1; law.layout={}; law.layout.kind=gpu::CpuLawLayout::Kind::Law;
+        const auto columns=[&](std::vector<std::uint32_t>& target) {
+            std::uint32_t count{}; row>>count;
+            if (!row || count>256) throw std::runtime_error("Invalid projectile law column list");
+            while (count--) {
+                const auto id=std::uint32_t(law.columns.size());
+                law.columns.push_back(q(row)); target.push_back(id); law.layout.per_sample.push_back(id);
+            }
+        };
+        columns(law.layout.inputs); columns(law.layout.outputs);
+        std::uint32_t aliases{}; row>>aliases;
+        if (!row || aliases>256) throw std::runtime_error("Invalid projectile law passthrough");
+        while (aliases--) {const auto dest=q(row),src=q(row);law.passthrough.emplace_back(dest,src);}
+        if (!row || !law.layout.valid() || !law.batch) throw std::runtime_error("Invalid projectile compiled law "+name);
+        gpu::CpuFabricDispatchTool tool;
+        if (!tool.configure(law) || !kernels.emplace(std::make_pair(name,law.batch),row_of("cpu_fabric_dispatch",tool)).second)
+            throw std::runtime_error("Projectile compiled law refused "+name);
+    }
+    for (auto& row:h.lines_of("map_projectile_law_board")) {
+        const auto placement=q(row), kind=q(row), law=q(row);
+        std::uint64_t batch{}; row>>batch;
+        const auto class_file=q(row), settings=q(row);
+        if (!row || batch<2 || !kernels.contains({law,1}) || !kernels.contains({law,batch}))
+            throw std::runtime_error("Missing scalar or batch projectile law "+law);
+        Layout spec;
+        const auto adapter=bytes(settings);
+        studio::machines::FieldInitSettings computed;
+        computed.set_one("batch_computed",std::int64_t(1));
+        spec.work.push_back(Row{"projectile_"+kind+"_in",adapter});
+        spec.work.push_back(flow(h,"flow_if","batch_ready",1));
+        spec.work.push_back(flow(h,"flow_if","batch_many",0));
+        spec.work.push_back(kernels.at({law,1}));
+        spec.work.push_back(flow(h,"flow_end"));
+        spec.work.push_back(flow(h,"flow_if","batch_many",1));
+        spec.work.push_back(kernels.at({law,batch}));
+        spec.work.push_back(flow(h,"flow_end"));
+        spec.work.push_back(row_of("field_init",computed));
+        spec.work.push_back(flow(h,"flow_end"));
+        spec.work.push_back(Row{"projectile_"+kind+"_out",adapter});
+        board(h,h.place_parent(placement),placement,with_power(read_text(h.packaged(class_file))),spec);
+    }
+    auto rays=h.lines_of("map_projectile_ray_product");
+    if(!rays.empty()) {
+        using namespace studio::machines;
+        auto triggers=h.lines_of("map_projectile_trigger_board");
+        auto flights=h.lines_of("map_projectile_flight_settings");
+        if(rays.size()!=1||triggers.size()!=1||flights.size()!=1||
+           h.render_package_identity.size()!=64)
+            throw std::runtime_error("Projectile posed geometry needs one actual archived package and flight board");
+        auto& ray=rays.front();
+        const auto receipt=h.packaged(q(ray));
+        ProjectileGeometrySettings settings;
+        ray>>settings.tile_width>>settings.t_min;
+        if(!ray||!settings.tile_width)
+            throw std::runtime_error("Invalid projectile ray-row receipt");
+        settings.geometry_log=(h.home/"geometry-log").generic_string();
+        std::copy(h.render_package_identity.begin(),h.render_package_identity.end(),settings.package.begin());
+        std::map<std::string,std::uint64_t> parts;
+        std::map<std::uint32_t,std::uint64_t> part_by_instance;
+        for(auto& row:h.lines_of("map_projectile_part")) {
+            std::uint32_t instance{};
+            row>>instance;
+            const auto identity=q(row),material=q(row);
+            (void)material; // The existing Material Library supplies the instance's certificate.
+            if(!row||identity.empty())throw std::runtime_error("Projectile placement has no authored part");
+            const auto id=parts.try_emplace(identity,parts.size()+1).first->second;
+            if(!part_by_instance.emplace(instance,id).second)
+                throw std::runtime_error("Duplicate projectile placement identity");
+        }
+        for(const auto& [key,text]:h.ordered) {
+            if(key=="instance") {
+                std::istringstream row(text);
+                ProjectilePlacement placement;
+                placement.instance=static_cast<std::uint32_t>(settings.placements.size());
+                if(const auto part=part_by_instance.find(placement.instance);part!=part_by_instance.end())
+                    placement.part=part->second;
+                int material{},opaque{};
+                std::array<float,3> center{};
+                row>>placement.first>>placement.vertices>>material>>placement.pose>>opaque;
+                for(auto& value:center)row>>value;
+                for(std::size_t axis=0;axis<3;++axis)row>>placement.transform[12+axis];
+                for(std::size_t column=0;column<3;++column)
+                    for(std::size_t axis=0;axis<3;++axis)row>>placement.transform[4*column+axis];
+                placement.transform[15]=1.f;
+                if(!row)throw std::runtime_error("Cannot read actual projectile placement frame");
+                settings.placements.push_back(placement);
+            } else if(key=="mesh_detail"&&!settings.placements.empty()) {
+                auto& placement=settings.placements.back();
+                std::istringstream row(text);
+                if(!(row>>placement.detail_first>>placement.detail_vertices))
+                    throw std::runtime_error("Cannot read actual projectile detail geometry");
+            }
+        }
+        if(settings.placements.empty()||(!part_by_instance.empty()&&
+           part_by_instance.rbegin()->first>=settings.placements.size()))
+            throw std::runtime_error("Projectile part identity does not name an actual placement");
+        char tool[512]{},source[4096]{};
+        GP_TuringProductAdoptionReport adoption{};
+        if(!gp_turing_product_loaded_tool(receipt.string().c_str(),tool,sizeof(tool))&&
+           !gp_turing_product_adopt_and_load(receipt.string().c_str(),NODUS_REPO_ROOT,
+               h.built(receipt.parent_path()).string().c_str(),&adoption,tool,sizeof(tool),source,sizeof(source)))
+            throw std::runtime_error("Cannot adopt actual Turing projectile ray row");
+        h.tool_ids[tool]=tool;
+        auto& trigger=triggers.front();
+        const auto placement=q(trigger);
+        auto* parent=h.place_parent(placement);
+        const auto poll_receipts=[&](int table,int row,std::initializer_list<int> inputs) {
+            if(!nodus_headless_set_module_empty_input(parent,table,1))
+                throw std::runtime_error("Cannot poll independent projectile receipts");
+            for(const int input:inputs)
+                if(!nodus_headless_set_port_empty(parent,table,pin(row,input),nodus::kPortEmptySkip))
+                    throw std::runtime_error("Cannot configure independent projectile input");
+        };
+        const auto geometry_name=placement+" posed geometry";
+        Layout geometry;
+        geometry.work.push_back(row_of("projectile_geometry",settings));
+        int geometry_row{};
+        const int geometry_table=board(h,parent,geometry_name,cls("ProjectileGeometry"),geometry,&geometry_row);
+        poll_receipts(geometry_table,geometry_row,{0,1,2,9,10});
+        Layout chip;
+        chip.inputs=6;
+        chip.outputs=2;
+        chip.work.push_back({tool,{}});
+        const int chip_table=board(h,parent,placement+" ray chip",cls("ProjectileRayColumns"),chip);
+        if(!nodus_headless_set_module_empty_input(parent,chip_table,1))
+            throw std::runtime_error("Cannot set the projectile ray chip to wait for a whole tile");
+        for(int k=0;k<6;++k) {
+            edge(parent,geometry_table,pin(geometry_row,3+k),chip_table,k,tensor_fifo(2));
+            if(!nodus_headless_set_port_empty(parent,chip_table,k,nodus::kPortEmptyWait))
+                throw std::runtime_error("Cannot set a projectile ray input to wait");
+        }
+        for(int k=0;k<2;++k)
+            edge(parent,chip_table,chip.inputs+k,geometry_table,pin(geometry_row,9+k),tensor_fifo(2));
+        std::vector<FoundRow> desks;
+        find_tool_rows(h.top,h.tool_id("rack_desk"),desks);
+        if(desks.size()!=1)throw std::runtime_error("Projectile geometry needs the actual Blueprint backup");
+        h.cable("@"+h.identity(desks[0].graph,desks[0].table)+".*:projectile backup > @"+
+                geometry_name+".*:geometry backup","bytes 8 slots 2 type abstract-tensor dtype 16");
+        // The static mesh fan is laid later by the Blueprint office.
+        Layout flight;
+        auto& flight_file=flights.front();
+        flight.work.push_back(Row{"projectile_flight",bytes(q(flight_file))});
+        int flight_row{};
+        const int flight_table=board(h,parent,placement+" flight",cls("ProjectileFlight"),flight,&flight_row);
+        poll_receipts(flight_table,flight_row,{0,1,3,5,7,9});
+        auto clocks=h.lines_of("map_projectile_clock_settings");
+        if(clocks.size()!=1)throw std::runtime_error("Projectile flight needs one native ballistic clock");
+        Layout clock;
+        clock.work.push_back(Row{"projectile_clock",bytes(q(clocks.front()))});
+        int clock_row{};
+        const int clock_table=board(h,parent,placement+" clock",cls("ProjectileClock"),clock,&clock_row);
+        poll_receipts(clock_table,clock_row,{0,1});
+        edge(parent,flight_table,pin(flight_row,10),clock_table,pin(clock_row,0),
+             bytes_fifo(sizeof(ProjectileFlightProgress),8));
+        edge(parent,clock_table,pin(clock_row,2),flight_table,pin(flight_row,1),
+             bytes_fifo(sizeof(ProjectileFlightTick),8));
+        edge(parent,flight_table,pin(flight_row,4),geometry_table,pin(geometry_row,0),
+             bytes_fifo(sizeof(ProjectileGeometryQuery),8));
+        edge(parent,geometry_table,pin(geometry_row,11),flight_table,pin(flight_row,5),
+             bytes_fifo(sizeof(ProjectileGeometryResult),8));
+        std::vector<FoundRow> material_queries;
+        find_tool_rows(h.top,h.tool_id("matlib_query"),material_queries);
+        if(material_queries.size()!=1)
+            throw std::runtime_error("Projectile flight needs the actual Material Library query row");
+        const auto material_place=h.identity(material_queries[0].graph,material_queries[0].table);
+        h.cable("@"+placement+" flight.*:material query > @"+material_place+".*:query order",
+                "bytes "+std::to_string(sizeof(MaterialQuery))+" slots 8");
+        h.cable("@"+material_place+".*:query answer > @"+placement+" flight.*:material answer",
+                "bytes "+std::to_string(sizeof(MaterialAnswer))+" slots 8");
+        for(auto& law:h.lines_of("map_projectile_law_board")) {
+            const auto law_placement=q(law),kind=q(law);
+            if(kind=="trajectory") {
+                h.cable("@"+placement+" flight.*:trajectory advance > @"+law_placement+".*:advance",
+                        "bytes "+std::to_string(sizeof(FlightAdvance))+" slots 8");
+                h.cable("@"+law_placement+".*:segment > @"+placement+" flight.*:trajectory segment",
+                        "bytes "+std::to_string(sizeof(FlightSegment))+" slots 8");
+            }
+        }
+        if(h.has("map_projectile_preparation_product")&&h.has("map_projectile_classification_product")) {
+            ProjectileTerminalSettings terminal_settings;
+            terminal_settings.geometry_log=settings.geometry_log;
+            if(h.has("map_avatar_circulation_law"))terminal_settings.anatomy=avatar_circulation_settings(h);
+            for(auto& binding:h.lines_of("map_projectile_fluid")) {
+                ProjectileFluidBinding fluid;
+                if(!(binding>>fluid.instance>>fluid.present>>fluid.density_kg_m3>>fluid.drag>>fluid.pressure_pa)||
+                   fluid.instance!=terminal_settings.fluids.size())throw std::runtime_error("Invalid projectile fluid binding");
+                terminal_settings.fluids.push_back(fluid);
+            }
+            if(terminal_settings.fluids.size()!=part_by_instance.size())throw std::runtime_error("Projectile terminal fluid identity is incomplete");
+            const auto compiled_chip=[&](const std::string& key,const std::string& name,int inputs,int outputs) {
+                auto products=h.lines_of(key);
+                if(products.size()!=1)throw std::runtime_error("Expected one certified "+name);
+                const auto receipt=h.packaged(q(products.front()));
+                char tool_id[512]{},native_source[4096]{};
+                GP_TuringProductAdoptionReport report{};
+                if(!gp_turing_product_loaded_tool(receipt.string().c_str(),tool_id,sizeof(tool_id))&&
+                   !gp_turing_product_adopt_and_load(receipt.string().c_str(),NODUS_REPO_ROOT,
+                        h.built(receipt.parent_path()).string().c_str(),&report,tool_id,sizeof(tool_id),native_source,sizeof(native_source)))
+                    throw std::runtime_error("Cannot adopt "+name);
+                h.tool_ids[tool_id]=tool_id;
+                Layout spec;spec.inputs=inputs;spec.outputs=outputs;spec.work.push_back({tool_id,{}});
+                const int table=board(h,parent,placement+" "+name,cls("ProjectileTerminalColumns"),spec);
+                if(!nodus_headless_set_module_empty_input(parent,table,1))throw std::runtime_error("Cannot configure "+name);
+                for(int k=0;k<inputs;++k)
+                    if(!nodus_headless_set_port_empty(parent,table,k,nodus::kPortEmptyWait))throw std::runtime_error("Cannot wait for "+name+" input");
+                return table;
+            };
+            Layout terminal;terminal.work.push_back(row_of("projectile_terminal",terminal_settings));
+            int terminal_row{};
+            const auto terminal_name=placement+" terminal";
+            const int terminal_table=board(h,parent,terminal_name,cls("ProjectileTerminal"),terminal,&terminal_row);
+            poll_receipts(terminal_table,terminal_row,{0,2,12,13,14,15,16,17,18,19,20,21});
+            Layout classifier;classifier.work.push_back(Row{"projectile_classification",{}});
+            int classifier_row{};
+            const auto classifier_name=placement+" classifier";
+            const int classifier_table=board(h,parent,classifier_name,cls("ProjectileClassification"),classifier,&classifier_row);
+            poll_receipts(classifier_table,classifier_row,{0,21,22,23,24,25,26,27,28,29,30,31});
+            const int prep_table=compiled_chip("map_projectile_preparation_product","preparation chip",6,10);
+            const int classify_table=compiled_chip("map_projectile_classification_product","classification chip",19,11);
+            for(int k=0;k<6;++k)edge(parent,terminal_table,pin(terminal_row,6+k),prep_table,k,tensor_fifo(2));
+            for(int k=0;k<10;++k)edge(parent,prep_table,6+k,terminal_table,pin(terminal_row,12+k),tensor_fifo(2));
+            for(int k=0;k<19;++k)edge(parent,classifier_table,pin(classifier_row,2+k),classify_table,k,tensor_fifo(2));
+            for(int k=0;k<11;++k)edge(parent,classify_table,19+k,classifier_table,pin(classifier_row,21+k),tensor_fifo(2));
+            edge(parent,flight_table,pin(flight_row,8),terminal_table,pin(terminal_row,0),bytes_fifo(sizeof(BoundProjectileImpact),8));
+            edge(parent,terminal_table,pin(terminal_row,3),flight_table,pin(flight_row,9),bytes_fifo(sizeof(ProjectileFlightResolution),8));
+            edge(parent,classifier_table,pin(classifier_row,1),terminal_table,pin(terminal_row,2),bytes_fifo(sizeof(ClassifiedProjectileImpact),8));
+            for(auto& law:h.lines_of("map_projectile_law_board")) {
+                const auto law_placement=q(law),kind=q(law);
+                if(kind=="impact") {
+                    h.cable("@"+terminal_name+".*:impact order > @"+law_placement+".*:impact",
+                        "bytes "+std::to_string(sizeof(ImpactRequest))+" slots 8");
+                    h.cable("@"+law_placement+".*:candidates > @"+classifier_name+".*:impact candidates",
+                        "bytes "+std::to_string(sizeof(ImpactResponse))+" slots 8");
+                }
+            }
+            if(h.has("map_avatar_circulation_law"))
+                h.cable("@"+terminal_name+".*:wounds > @clinical_lab/avatar_rack/Circulation.avatar_circulation:wounds",
+                    "bytes "+std::to_string(sizeof(AvatarVesselWound))+" slots 32");
+            if(h.has("map_projectile_trigger"))
+                h.cable("@"+placement+".projectile_trigger:actor shot launch > @"+placement+" flight.*:actor launch",
+                    "bytes "+std::to_string(sizeof(ActorShotLaunch))+" slots 64");
+        }
+    }
+    // These are physical computation cards, not a flight integrator. Keep
+    // the trigger's game admission cable absent until its native flight and
+    // posed geometry owner is declared, so firing cannot consume an item
+    // into a disconnected launch.
+}
+
+AvatarCirculationSettings avatar_circulation_settings(HouseBuild& h) {
+    AvatarCirculationSettings settings;
+    auto occupancy=h.lines_of("map_occupancy");
+    if(occupancy.size()!=1||!(occupancy.front()>>settings.actors))throw std::runtime_error("Circulation requires actual map actors");
+    std::map<std::string,std::uint32_t> regions,nodes;
+    const auto region_id=[&](const std::string& name){return regions.try_emplace(name,std::uint32_t(regions.size())).first->second;};
+    const auto endpoint=[&](const std::string& name,const std::array<double,3>& point){
+        auto [it,inserted]=nodes.try_emplace(name,std::uint32_t(nodes.size()));
+        if(inserted)settings.junctions.push_back(point);
+        else if(settings.junctions.at(it->second)!=point)throw std::runtime_error("Conflicting circulation junction "+name);
+        return it->second;
+    };
+    for(auto& row:h.lines_of("map_avatar_vessel")) {
+        const auto region=q(row),identity=q(row),kind=q(row),from=q(row),to=q(row);
+        AvatarVesselLine line;
+        std::array<double,3> a{},b{};
+        row>>line.diameter_m>>a[0]>>a[1]>>a[2]>>b[0]>>b[1]>>b[2];
+        if(!row||region.empty()||identity.empty()||from.empty()||to.empty())throw std::runtime_error("Invalid avatar vessel");
+        if(kind=="arterial")line.kind=AvatarVesselLine::arterial;
+        else if(kind=="venous")line.kind=AvatarVesselLine::venous;
+        else if(kind=="exchange")line.kind=AvatarVesselLine::exchange;
+        else if(kind=="pump")line.kind=AvatarVesselLine::pump;
+        else throw std::runtime_error("Invalid circulation line kind");
+        line.region=region_id(region);line.from=endpoint(from,a);line.to=endpoint(to,b);settings.lines.push_back(line);
+    }
+    for(auto& row:h.lines_of("map_avatar_vessel_part")) {
+        AvatarVesselPart part;
+        row>>part.instance>>part.actor>>part.pose;
+        const auto region=q(row);
+        if(!row||!regions.contains(region))throw std::runtime_error("Invalid circulation body binding");
+        part.region=regions.at(region);settings.parts.push_back(part);
+    }
+    return settings;
+}
+
+void lay_avatar_circulation(HouseBuild& h) {
+    auto laws=h.lines_of("map_avatar_circulation_law");
+    if(laws.empty())return;
+    if(laws.size()!=1)throw std::runtime_error("Expected a single circulation law product");
+    auto settings=avatar_circulation_settings(h);
+    auto& row=laws.front();
+    gpu::CpuLawSettings law;
+    law.id="nodus.machine.avatar_circulation";law.dll=h.packaged(q(row)).string();law.entry=q(row);
+    law.batch=64;law.steps=1;law.layout={};law.layout.kind=gpu::CpuLawLayout::Kind::Law;
+    std::string fields="field circulation_ready float64 1\nfield circulation_computed int64 1\n";
+    const auto columns=[&](auto expected,std::vector<std::uint32_t>& buffer_ids){
+        std::size_t count{};row>>count;
+        if(!row||count!=expected.size())throw std::runtime_error("Invalid circulation law columns");
+        std::set<std::string> seen;
+        for(std::size_t i=0;i<count;++i){
+            const auto name=q(row);
+            if(std::ranges::find(expected,name)==expected.end()||!seen.insert(name).second)throw std::runtime_error("Invalid circulation law column "+name);
+            const auto id=std::uint32_t(law.columns.size());law.columns.push_back(name);buffer_ids.push_back(id);law.layout.per_sample.push_back(id);
+            fields+="field "+name+" float64 64\n";
+        }
+    };
+    columns(AvatarCirculationLaw::inputs,law.layout.inputs);columns(AvatarCirculationLaw::outputs,law.layout.outputs);
+    gpu::CpuFabricDispatchTool tool;
+    if(!law.layout.valid()||!tool.configure(law))throw std::runtime_error("Circulation compiled law refused");
+    FieldInitSettings computed;computed.set_one("circulation_computed",std::int64_t(1));
+    Layout spec;
+    spec.work.push_back(row_of("avatar_circulation",settings));
+    spec.work.push_back(flow(h,"flow_if","circulation_ready",1));
+    spec.work.push_back(row_of("cpu_fabric_dispatch",tool));
+    spec.work.push_back(row_of("field_init",computed));
+    spec.work.push_back(flow(h,"flow_end"));
+    const std::string name="clinical_lab/avatar_rack/Circulation";
+    auto* canvas=h.machine(h.place_parent(name),owner_of(name));
+    const int table=board(h,canvas,name,cls("AvatarCirculation",fields),spec);
+    if(!nodus_headless_set_module_empty_input(canvas,table,1))throw std::runtime_error("Cannot clock circulation with no new wounds");
+}
+void lay_avatar_learning(HouseBuild& h,Kinds& kinds) {
+    auto declarations=h.lines_of("map_avatar_learning");
+    if(declarations.empty())return;
+    std::optional<Row> reward_kernel;
+    std::string reward_fields;
+    auto reward_laws=h.lines_of("map_avatar_reward_law");
+    if(!reward_laws.empty()) {
+        if(reward_laws.size()!=1)throw std::runtime_error("Avatar learning needs one certified reward law");
+        auto& row=reward_laws.front();
+        const auto dll=q(row),entry=q(row);
+        const auto columns=[&](const auto& expected) {
+            std::size_t count{};row>>count;
+            if(!row||count!=expected.size())throw std::runtime_error("Invalid avatar reward law column count");
+            std::vector<std::string> names;
+            for(const auto* name:expected) {
+                auto actual=q(row);
+                if(actual!=name)throw std::runtime_error("Invalid avatar reward law column "+actual);
+                names.push_back(std::move(actual));
+            }
+            return names;
+        };
+        const auto inputs=columns(AvatarGameReward::inputs),outputs=columns(AvatarGameReward::outputs);
+        if(!row||dll.empty()||entry.empty())throw std::runtime_error("Invalid avatar reward law product");
+        reward_kernel=law_row("nodus.machine.avatar_game_reward",h.packaged(dll).string(),entry,1,
+                              inputs,std::vector<bool>(inputs.size(),true),outputs);
+        reward_fields="field batch_count int64 1\nfield batch_sent int64 1\nfield batch_computed int64 1\n"
+                      "field batch_ready float64 1\nfield batch_many float64 1\nfield batch_records uint8 "+
+                      std::to_string(sizeof(AvatarRewardRequest))+"\n";
+        for(const auto& name:inputs)reward_fields+="field "+name+" float64 1\n";
+        for(const auto& name:outputs)reward_fields+="field "+name+" float64 1\n";
+    }
+    auto walkers=h.lines_of("map_walk_board"),maps=h.lines_of("map_machine");
+    if(walkers.size()!=1||maps.size()!=1)throw std::runtime_error("Avatar learning needs the native walker and map");
+    for(auto& declaration:declarations) {
+        const auto identity=q(declaration),owner=q(declaration),product=q(declaration);
+        if(!declaration||identity.empty()||owner.empty()||product.empty())throw std::runtime_error("Invalid avatar learning carrier");
+        // The certified chip retains every learned-weight/moment field. Earlier
+        // packages without the native reward product keep their inference-only sockets.
+        auto design=design_of(h,kinds,product,owner);
+        if(nodus::machine::machine_contact(design,"inference_observation")<0||nodus::machine::machine_contact(design,"prediction")<0||
+            design.vectors.at("input_weight").size()!=384||design.vectors.at("hidden_bias").size()!=24||
+            design.vectors.at("output_weight").size()!=24||design.vectors.at("output_bias").size()!=1)
+            throw std::runtime_error(owner+": expected certified 8 x 16 avatar carrier");
+        if(!reward_kernel) {
+            std::erase_if(design.inputs,[](const auto& socket){return socket.first!="inference_observation";});
+            std::erase_if(design.outputs,[](const auto& socket){return socket.first!="prediction";});
+        }
+        design.values["learning"]=0.;
+        register_kind(kinds,product,design,owner);
+        auto* canvas=h.machine(h.place_parent(owner),owner_of(owner));
+        const auto carrier=add_table_machine(h.top,canvas,design,owner);
+        const std::string policy=owner+"/game controls";
+        AvatarPolicySettings policy_settings{identity};policy_settings.training=reward_kernel.has_value();
+        Layout spec;spec.work.push_back(row_of("avatar_policy",policy_settings));
+        spec.rocker=rear_rocker(h,owner_of(owner));
+        int first{};
+        const int adapter=board(h,canvas,policy,cls("AvatarPolicy"),spec,&first);
+        const int inference=nodus::machine::machine_contact(design,"inference_observation");
+        const int prediction=nodus::machine::machine_contact(design,"prediction");
+        edge(canvas,adapter,pin(first,3),carrier,inference,tensor_fifo(1));
+        edge(canvas,carrier,prediction,adapter,pin(first,2),tensor_fifo(1));
+        if(!nodus_headless_set_port_empty(canvas,carrier,inference,nodus::kPortEmptyWait))
+            throw std::runtime_error("Cannot make avatar inference wait for its observations");
+        if(reward_kernel) {
+            const auto input=[&](const char* name,int port) {
+                const int socket=nodus::machine::machine_contact(design,name);
+                if(socket<0)throw std::runtime_error(owner+": missing learning input "+name);
+                edge(canvas,adapter,pin(first,port),carrier,socket,tensor_fifo(1));
+                if(!nodus_headless_set_port_empty(canvas,carrier,socket,nodus::kPortEmptyWait))
+                    throw std::runtime_error("Cannot require avatar training input "+std::string(name));
+            };
+            input("learning",9);input("training_observation",10);input("training_target",11);
+            const std::array<const char*,4> weights{"weight_updates.input_weight","weight_updates.hidden_bias",
+                "weight_updates.output_weight","weight_updates.output_bias"};
+            for(std::size_t i=0;i<weights.size();++i) {
+                const int socket=nodus::machine::machine_contact(design,weights[i]);
+                if(socket<0)throw std::runtime_error(owner+": missing learning output "+weights[i]);
+                edge(canvas,carrier,socket,adapter,pin(first,12+int(i)),tensor_fifo(1));
+            }
+            MemoryOutputArchive settings;house::Writer writer{settings};
+            if(!house::open_settings(writer,house::magic("HPBA"),1)||!writer(std::uint64_t(1)).ok)
+                throw std::runtime_error("Cannot save avatar reward adapter settings");
+            FieldInitSettings computed;computed.set_one("batch_computed",std::int64_t(1));
+            Layout reward;
+            reward.work.push_back({"avatar_reward_in",settings.bytes});
+            reward.work.push_back(flow(h,"flow_if","batch_ready",1));
+            reward.work.push_back(*reward_kernel);
+            reward.work.push_back(row_of("field_init",computed));
+            reward.work.push_back(flow(h,"flow_end"));
+            reward.work.push_back({"avatar_reward_out",settings.bytes});
+            int reward_first{};
+            const int reward_table=board(h,canvas,owner+"/reward law",cls("AvatarReward",reward_fields),reward,&reward_first);
+            edge(canvas,adapter,pin(first,7),reward_table,pin(reward_first,0),bytes_fifo(sizeof(AvatarRewardRequest),1));
+            edge(canvas,reward_table,pin(reward_first+int(reward.work.size())-1,0),adapter,pin(first,8),bytes_fifo(sizeof(AvatarRewardResponse),1));
+        }
+    }
 }
 
 void lay_learning(HouseBuild& h, Kinds& kinds) {
@@ -1938,7 +2811,8 @@ void lay_tones(HouseBuild& h, Kinds& kinds) {
     out_rows.work.push_back(row_of("game_audio_out", studio::machines::GameAudioOutSettings{static_cast<std::int32_t>(speakers.size())}));
     int out_first = 0;
     const int out_table = board(h, out, "Game audio out board", cls("GameAudioOut"), out_rows, &out_first);
-    port_out(out, out_table, pin(out_first, static_cast<int>(speakers.size())), nodus_shell_audio, tensor_fifo(4));
+    if(!h.has("map_native_head_peer"))
+        port_out(out, out_table, pin(out_first, static_cast<int>(speakers.size())), nodus_shell_audio, tensor_fifo(4));
     for (std::size_t i = 0; i < speakers.size(); ++i)
         h.cable("@" + speakers[i] + ".*:sound > @Game audio out board.*:speaker " + std::to_string(i),
                 "bytes 8 slots 4 type abstract-tensor");
@@ -1965,7 +2839,22 @@ void lay_resident(HouseBuild& h) {
     // The Avatar Projector: each Resident receipt in, the Resident's body pose out to Walk / Collide.
     {
         Layout spec;
-        spec.work.push_back({"avatar_projector", {}});
+        studio::machines::AvatarProjectorSettings projector;
+        auto bodies=h.lines_of("map_avatar_pose");
+        if(!bodies.empty()) {
+            auto occupancy=h.lines_of("map_occupancy");
+            std::size_t capacity{};
+            if(occupancy.size()!=1 || !(occupancy.front()>>capacity) || capacity==0 || capacity>4096)
+                throw std::runtime_error("Invalid avatar occupant capacity");
+            projector.poses.resize(capacity);
+            for(auto& body:bodies) {
+                std::size_t slot{}; std::int32_t pose{};
+                if(!(body>>slot>>pose) || slot>=capacity || pose<=0 || projector.poses[slot])
+                    throw std::runtime_error("Invalid authored avatar pose");
+                projector.poses[slot]=pose;
+            }
+        }
+        spec.work.push_back(row_of("avatar_projector",projector));
         int first = 0;
         const int t = board(h, avatar, "Avatar Projector board", cls("AvatarProjector"), spec, &first);
         port_in(avatar, "pose", t, pin(first, 0), bytes_fifo(sizeof(Receipt), 4));
@@ -2022,8 +2911,11 @@ void build_compute(HouseBuild& h) {
     lay_video(h, laid ? &rack : nullptr);
     lay_slime(h, laid ? &rack : nullptr);
     lay_view(h, rack);
+    lay_avatar_circulation(h);
+    lay_projectile_boards(h);
     Kinds kinds;
     lay_learning(h, kinds);
+    lay_avatar_learning(h,kinds);
     lay_tones(h, kinds);
     lay_resident(h);
 }

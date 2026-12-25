@@ -10,6 +10,7 @@ namespace studio::signals {
 using PlayerControl = std::array<double,8>;
 // Mouse motion x/y since the last dump, and whether the game holds the cursor.
 using MouseHand = std::array<double,3>;
+struct MouseSample {MouseHand motion{};std::array<std::uint64_t,5> presses{};};
 // Keys held: one bit per SDL scancode, 0..511.
 using KeySet = std::array<uint64_t,8>;
 // One gamepad: present, left x, left y, right x, right y, left trigger, right trigger, buttons held (one bit each).
@@ -20,12 +21,18 @@ inline bool key_held(const KeySet& keys, int code) {
     return code>=0 && code<512 && ((keys[std::size_t(code>>6)]>>(code&63))&1u);
 }
 // The scancode and gamepad numbering the shell's input record carries (USB HID scancodes, SDL's pad order).
-inline constexpr int key_a=4, key_c=6, key_d=7, key_s=22, key_w=26, key_space=44,
+inline constexpr int key_a=4, key_c=6, key_d=7, key_e=8, key_n=17, key_s=22, key_w=26, key_space=44,
                      key_lctrl=224, key_lshift=225, key_rctrl=228, key_rshift=229;
+// The camera's keys, as the old desktop window had them: V the finder, [ ] its focus, comma and period its iris.
+inline constexpr int key_p=19, key_v=25, key_leftbracket=47, key_rightbracket=48, key_comma=54, key_period=55;
+// What the player's hand did to the camera since the last packet: the wheel, P, the focus and iris keys, and how often
+// the finder was pressed. With the finder open the steps turn the Player Camera's own dials.
+struct LensAdjustment {double focal_steps{},projection_steps{},focus_steps{},iris_steps{},finder_presses{};};
 inline constexpr int pad_left_x=1, pad_left_y=2, pad_right_x=3, pad_right_y=4;   // index in PadState
-inline constexpr int pad_button_south=0, pad_button_left_stick=7;
+inline constexpr int pad_button_south=0, pad_button_west=2, pad_button_left_stick=7, pad_button_right_stick=8;
 // Action flags; sprint and jump as Walk / Collide's walk reads them, crouch and bend as its posture codes.
-inline constexpr int64_t player_sprint=1, player_jump=2, player_crouch=4, player_bend=8;
+inline constexpr int64_t player_sprint=1, player_jump=2, player_crouch=4, player_bend=8, player_pickup=16, player_fire=32,
+                         player_finder=64;   // goes no further than the Game I/O chip
 
 // Two control frames on one input become one: the newest stick position, look summed, flags combined.
 inline PlayerControl merge_control(PlayerControl into, const PlayerControl& next) {

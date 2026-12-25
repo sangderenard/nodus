@@ -655,6 +655,8 @@ def main(argv=None) -> int:
                         help="module library root (default: <canvas>.modules)")
     parser.add_argument("--compile-adopt", action="store_true",
                         help="adopt and load compiled products on the canvas lane (default off)")
+    parser.add_argument("--graph-report", default=None, metavar="PAGE",
+                        help="keep a graph report of this run in PAGE, for tools/house_graph.py to show")
     parser.add_argument("--console-port", type=int, default=None,
                         help="read-only admin console on 127.0.0.1 (0 = ephemeral)")
     parser.add_argument("--console-token-file", default=None,
@@ -717,6 +719,12 @@ def main(argv=None) -> int:
                     key = handle.read()
                 bound = graph.register_link_host(link_id, link_prefix, key, link_port)
                 links.append({"id": link_id, "prefix": link_prefix, "listen_port": bound})
+            if args.graph_report:      # before the load, as the report asks
+                name = os.path.basename(args.canvas)
+                begin = graph.lib.nodus_headless_graph_report_begin
+                begin.argtypes, begin.restype = [ctypes.c_void_p] + [ctypes.c_char_p] * 3, ctypes.c_int32
+                if not begin(graph._handle, os.fsencode(args.graph_report), f"{name}-{os.getpid()}-{int(time.time())}".encode(), name.encode()):
+                    raise RuntimeError("the graph report cannot be written")
             graph.load(args.canvas)
             attached = []
             try:
@@ -767,6 +775,10 @@ def main(argv=None) -> int:
                     else:
                         next_t = time.perf_counter()
             finally:
+                if args.graph_report:
+                    finish = graph.lib.nodus_headless_graph_report_finish
+                    finish.argtypes, finish.restype = [ctypes.c_void_p, ctypes.c_int32], ctypes.c_int32
+                    finish(graph._handle, 1)
                 for prefix, engine_id in scheduled:
                     try:
                         graph.detach_cron(prefix, engine_id)

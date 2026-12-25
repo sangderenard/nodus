@@ -4,6 +4,7 @@
 #include "row_settings.h"
 
 #include <algorithm>
+#include <cmath>
 #include <string_view>
 
 namespace studio::machines {
@@ -16,14 +17,19 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    // Settings: none (magic 'BTCK', version 1).
+    // Legacy external reference (BTCK v1), or a local fitted crystal (BTCK v2).
     bool serialize(OutputArchive& out) const override {
-        house::Writer w{out};
-        return house::open_settings(w, house::magic("BTCK"), 1);
+        return BoardTimingClockSettings{crystal_hz_}.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};
-        return house::open_settings(r, house::magic("BTCK"), 1);
+        std::uint32_t magic{}, version{};
+        double hz{};
+        if (!r(magic)(version).ok || magic != house::magic("BTCK") || (version != 1 && version != 2) ||
+            (version == 2 && (!r(hz).ok || !std::isfinite(hz) || hz <= 0.))) return false;
+        crystal_hz_=hz;
+        fraction_=0.;
+        return true;
     }
     int32_t row_port_count() const override { return 1; }
     ToolRowPort row_port(int32_t) const override {
@@ -36,7 +42,20 @@ public:
         auto* opportunity = table_doubles(context, "opportunity_index");
         if (!present) return;
         *present = 0.;
-        if (!clock || !opportunity || !context.row_ports) return;
+        if (!clock || !opportunity) return;
+        if (crystal_hz_ > 0.) {
+            if (!(context.dt > 0.) || !std::isfinite(context.dt)) return;
+            // Preserve the fractional cycle across turns, so quantizing the reference cannot lose time at every tick.
+            const double cycles = context.dt*crystal_hz_ + fraction_;
+            if (!std::isfinite(cycles)) return;
+            const double whole = std::floor(cycles);
+            fraction_=cycles-whole;
+            *clock += whole/crystal_hz_;
+            *opportunity=double(context.tick_id);
+            *present=1.;
+            return;
+        }
+        if (!context.row_ports) return;
         const auto& ports = *context.row_ports;
         std::size_t used{};
         for (ClockSample sample{}; ports.consume(ports.host, 0, &sample, sizeof(sample), &used);) {
@@ -47,6 +66,8 @@ public:
             break;
         }
     }
+private:
+    double crystal_hz_{}, fraction_{};
 };
 
 class BoardTimingCard final : public ITool {

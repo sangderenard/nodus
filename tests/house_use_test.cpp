@@ -1,0 +1,875 @@
+// Captured device presses and the walker's actual door/curtain actuation on its own tick.
+#include "module_library/source/tools/house/game_io_rows.h"
+#include "module_library/source/tools/house/machine_signals.h"
+#include "module_library/source/tools/house/walk_world.h"
+#include "nodus_shell_contract.h"
+#include "house/freight_lift.h"
+#include "house/journey_follow.h"
+#include "house/walk_collide.h"
+#include "house/avatar_projector.h"
+#include "house/avatar_circulation.h"
+#include "house/vcr_capture.h"
+
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include "house_row_test_ports.h"
+#include <cassert>
+#include <map>
+#include <memory>
+#include <fstream>
+
+using namespace studio;
+using namespace studio::machines;
+using house_test::Ports;
+
+namespace {
+void input_press() {
+    auto antenna=std::unique_ptr<ITool>(make_sdl_input());
+    auto controller=std::unique_ptr<ITool>(make_game_controller());
+    auto joystick=std::unique_ptr<ITool>(make_joystick_reader());
+    Ports receiver, keys, pad;
+    receiver.available[2]=true;
+    keys.available[3]=pad.available[2]=true;
+    NodusShellInput pressed{}, released{};
+    pressed.mouse_captured=released.mouse_captured=1.;
+    pressed.keys[0]=std::uint64_t(1)<<signals::key_e;
+    pressed.pads[0].present=released.pads[0].present=1.;
+    pressed.pads[0].buttons=std::uint64_t(1)<<signals::pad_button_west;
+    receiver.send(0,pressed);
+    receiver.send(0,released);
+    receiver.run(*antenna);
+    assert(receiver.outputs[1].empty() && receiver.outputs[3].empty());
+    receiver.available[1]=receiver.available[3]=true;
+    receiver.run(*antenna);
+    assert(receiver.outputs[1].size()==2 && receiver.outputs[3].size()==2);
+    keys.send(1,receiver.take<signals::MouseHand>(2));
+    while (!receiver.outputs[1].empty()) keys.send(0,receiver.take<signals::KeySet>(1));
+    keys.run(*controller);
+    assert(int(keys.take<signals::PlayerControl>(3)[6]) & signals::player_pickup);
+    keys.run(*controller);
+    assert(!(int(keys.take<signals::PlayerControl>(3)[6]) & signals::player_pickup));
+    while (!receiver.outputs[3].empty()) pad.send(0,receiver.take<signals::PadState>(3));
+    std::int64_t selection=1;
+    ToolTableObject object{&selection,[](void*)->const char* { return "Joystick Reader"; },
+        [](void* host,const char*,std::uint64_t* count,const char** storage)->void* {
+            *count=1; *storage="int64"; return host;
+        }};
+    pad.run(*joystick,&object);
+    const auto use=pad.take<signals::PlayerControl>(2);
+    assert(int(use[6]) & signals::player_pickup);
+    keys.send(2,use);
+    keys.run(*controller);
+    assert(int(keys.take<signals::PlayerControl>(3)[6]) & signals::player_pickup);
+    pad.run(*joystick,&object);
+    assert(!(int(pad.take<signals::PlayerControl>(2)[6]) & signals::player_pickup));
+}
+
+void signs_toggle() {
+    auto controller=std::unique_ptr<ITool>(make_game_controller());
+    Ports p;
+    p.available[3]=p.available[4]=true;
+    signals::KeySet down{};
+    down[0]=std::uint64_t(1)<<signals::key_n;
+    p.send(0,down);
+    p.run(*controller);
+    assert(p.take<std::uint8_t>(4)==1);
+    p.send(0,down);
+    p.run(*controller);
+    assert(p.outputs[4].empty());
+    p.send(0,signals::KeySet{});
+    p.send(0,down);
+    p.available[4]=false;
+    p.run(*controller);
+    assert(p.outputs[4].empty());
+    p.available[4]=true;
+    p.run(*controller);
+    assert(p.take<std::uint8_t>(4)==0);
+}
+// The camera's keys and the pad's right stick reach the Player Camera as one packet, a press counted once.
+void finder_input() {
+    auto controller=std::unique_ptr<ITool>(make_game_controller());
+    auto joystick=std::unique_ptr<ITool>(make_joystick_reader());
+    Ports p;
+    p.available[3]=p.available[6]=true;
+    const auto hold=[](std::initializer_list<int> codes) {
+        signals::KeySet keys{};
+        for(int code:codes)keys[std::size_t(code>>6)]|=std::uint64_t(1)<<(code&63);
+        return keys;
+    };
+    p.run(*controller);
+    p.take<signals::LensAdjustment>(6);          // the lens the player walks with, at the start
+    p.send(0,hold({signals::key_v,signals::key_rightbracket,signals::key_comma}));
+    p.send(0,hold({signals::key_v,signals::key_rightbracket,signals::key_comma}));
+    p.send(5,2.);
+    p.run(*controller);
+    auto lens=p.take<signals::LensAdjustment>(6);
+    assert(lens.finder_presses==1. && lens.focus_steps==1. && lens.iris_steps==-1. && lens.focal_steps==2. && lens.projection_steps==0.);
+    p.run(*controller);
+    assert(p.outputs[6].empty());
+    p.outputs[3].clear();
+    // A right-stick click on the pad, held: one press, and the walk never sees its flag.
+    Ports pad;
+    pad.available[2]=true;
+    std::int64_t selection=1;
+    ToolTableObject object{&selection,[](void*)->const char* { return "Joystick Reader"; },
+        [](void* host,const char*,std::uint64_t* count,const char** storage)->void* {
+            *count=1; *storage="int64"; return host;
+        }};
+    signals::PadState click{};
+    click[0]=1.;click[7]=double(std::uint64_t(1)<<signals::pad_button_right_stick);
+    for(int turn=0;turn<2;++turn) {
+        pad.send(0,click);
+        pad.run(*joystick,&object);
+        p.send(2,pad.take<signals::PlayerControl>(2));
+    }
+    p.send(1,signals::MouseHand{0.,0.,1.});
+    p.run(*controller);
+    assert(p.take<signals::LensAdjustment>(6).finder_presses==1.);
+    assert(!(int(p.take<signals::PlayerControl>(3)[6])&signals::player_finder));
+}
+void fire_input() {
+    auto receiver=std::unique_ptr<ITool>(make_sdl_input());
+    auto controller=std::unique_ptr<ITool>(make_game_controller());
+    Ports radio,game;
+    radio.available[6]=true;
+    NodusShellInputV2 sample{};
+    sample.devices.mouse_captured=1.;sample.devices.mouse_dx=12.;sample.mouse_presses[0]=2;
+    radio.send(5,sample);radio.run(*receiver);
+    const auto mouse=radio.take<signals::MouseSample>(6);
+    assert(mouse.motion[0]==12.&&mouse.presses[0]==2);
+    game.send(7,mouse);game.run(*controller);
+    assert(game.inputs[7].size()==1&&game.outputs[3].empty());
+    game.available[3]=true;game.run(*controller);
+    auto control=game.take<signals::PlayerControl>(3);
+    assert((int(control[6])&signals::player_fire)&&control[2]==12.);
+    game.run(*controller);control=game.take<signals::PlayerControl>(3);
+    assert((int(control[6])&signals::player_fire)&&control[2]==0.);
+    game.run(*controller);assert(!(int(game.take<signals::PlayerControl>(3)[6])&signals::player_fire));
+}
+
+void climb() {
+    using Columns=std::map<std::string,double>;
+    Columns fields;
+    ToolTableObject table{};
+    table.host=&fields;
+    table.field=[](void* host,const char* name,uint64_t* n,const char** storage)->void* {
+        *n=1; *storage="float64";
+        return &(*static_cast<Columns*>(host))[name];
+    };
+    auto trial=[&](double rise,bool support,bool roof,bool airborne) {
+        WalkWorld w;
+        w.minimum={-5,-1,-5}; w.maximum={5,5,5};
+        w.position={0,WalkActor::eye_height,0};
+        w.grounded=!airborne;
+        w.move_speed=2.;
+        w.poses={identity};
+        w.surfaces.push_back({{-3,0,-3},{6,0,0},{0,0,6}});
+        w.physics_object=&table;
+        for (auto name:{"dt","position_x","position_y","position_z","velocity_y","minimum_y"})
+            w.physics_in[name]=w.inputs.size(),w.inputs.push_back(0.);
+        w.physics_out={{"position_y_next",0},{"velocity_y_next",1}};
+        w.outputs.resize(2);
+        Collider lip{};
+        lip.minimum={.30,0,-.5}; lip.maximum={1,rise,.5}; lip.walk_support=support;
+        w.colliders.push_back(lip);
+        if (roof) {
+            Collider beam{};
+            beam.minimum={.30,1.94,-.5}; beam.maximum={1,2.1,.5};
+            w.colliders.push_back(beam);
+        }
+        w.apply({WalkOperation::walk,{.08,1,0,0}});
+        assert(w.vertical_pending());
+        // Return the law's descending contact sample on the next pass.
+        fields["position_y_next"]=fields["position_y"]-.002;
+        fields["velocity_y_next"]=-.1;
+        w.finish_vertical();
+        assert(!w.vertical_pending());
+        return w.position;
+    };
+    for (double rise:{.011,.19,WalkState::step_height}) {
+        const auto p=trial(rise,true,false,false);
+        assert(p[0]>.05 && std::abs(p[1]-WalkActor::eye_height-rise)<1e-9);
+    }
+    for (auto p:{trial(.203,true,false,false),trial(2.,true,false,false),
+                 trial(.12,false,false,false),trial(.12,true,true,false),trial(.12,true,false,true)})
+        assert(p[0]<=.05 && std::abs(p[1]-WalkActor::eye_height)<1e-9);
+}
+
+void weather_ladder() {
+    WalkWorld w;
+    WeatherLadder ladder{{0,1.30,0},{0,7,0},{0,1.65,-.5},{0,7.78,.5}};
+    w.position=ladder.ground_eye;
+    auto unit=[](Vec v) { return v*(1./std::sqrt(dot(v,v))); };
+    auto up=unit(ladder.bottom-w.position);
+    assert(!ladder.use(w,w.position,up,.10));
+    assert(!ladder.use(w,w.position,{1.,0.,0.},2.));
+    assert(ladder.use(w,w.position,up,2.) && w.position==ladder.roof_eye);
+    assert(ladder.use(w,w.position,unit(ladder.top-w.position),2.));
+    assert(w.position==ladder.ground_eye);
+}
+void lift_contacts() {
+    WalkWorld w;
+    w.poses.assign(5,identity);
+    w.colliders.resize(freight::guard_count);
+    for (auto name:{"dt","position_x","position_y","position_z","velocity_y","minimum_y"})
+        w.physics_in[name]=w.inputs.size(),w.inputs.push_back(0.);
+    w.minimum={-6,-1,-6}; w.maximum={6,12,6};
+    w.position={0,WalkActor::eye_height,0};
+    w.move_speed=2.;
+    freight::Layout l{1,2,3,4}; l.travel=7.4;
+    freight::State bottom{}, moving{}, top{};
+    bottom.gate=1.; bottom.bottom=true;
+    moving.height=3.5; moving.direction=1; moving.leaves=.4;
+    top.height=l.travel; top.top=true; top.gate=1.;
+    freight::apply(w,l,bottom,moving);
+    assert(l.aboard(w,moving) && std::abs(w.position[1]-WalkActor::eye_height-3.5)<1e-9);
+    assert(!w.colliders[0].surface && !w.colliders[1].surface);
+    w.yaw=std::numbers::pi/2;
+    for (int i=0;i<20;++i) w.apply({WalkOperation::walk,{.08,1,0,0}});
+    assert(w.position[2]>1. && w.position[2]<=1.56);
+    freight::apply(w,l,moving,top);
+    assert(!w.colliders[0].surface && w.colliders[1].surface && l.aboard(w,top));
+    for (int i=0;i<8;++i) w.apply({WalkOperation::walk,{.08,1,0,0}});
+    assert(w.position[2]>2. && !l.aboard(w,top));
+    const double y=w.position[1];
+    freight::apply(w,l,top,moving);
+    assert(w.position[1]==y && !w.colliders[1].surface);
+}
+// In the garden: the shut doors hold whoever crosses them; from when the bow iron parts them until the car has arrived
+// nobody gets into the opening from any side, and what stands over the shaft then comes down on the car.
+void lift_doors() {
+    const auto world=[](WalkWorld& w,const freight::Layout& l,const freight::State& s) {
+        w.poses.assign(5,identity);
+        w.colliders.clear();
+        for (int side:{-1,1}) {
+            Collider leaf{};
+            leaf.pose=side<0?l.west:l.east;
+            leaf.center=Vec{side*.65,l.travel+.01,-.05};
+            leaf.radius={.65,.01,2.};
+            leaf.axes={Vec{1,0,0},Vec{0,1,0},Vec{0,0,1}};
+            w.colliders.push_back(leaf);
+        }
+        w.colliders.resize(w.colliders.size()+freight::guard_count);
+        w.minimum={-9,-1,-9}; w.maximum={9,12,9};
+        w.move_speed=2.;
+        w.grounded=true;
+        freight::apply(w,l,{},s);
+    };
+    freight::Layout l{1,2,3,4}; l.travel=7.4;
+    freight::State below{}, parting{}, rising{}, up{};
+    below.bottom=true; below.gate=1.;
+    parting.height=3.2; parting.leaves=.05; parting.direction=1;
+    rising.height=6.; rising.leaves=1.; rising.direction=1;
+    up.height=l.travel; up.leaves=1.; up.top=true; up.gate=1.;
+    struct Side { Vec from; double yaw; };
+    const double half=std::numbers::pi/2;
+    const std::array<Side,4> sides{{{{0,0,3.},-half},{{0,0,-3.4},half},{{-2.6,0,0},0.},{{2.6,0,0},2*half}}};
+    const auto over=[](const WalkWorld& w) {
+        return std::abs(w.position[0])<1.3 && w.position[2]>-2.05 && w.position[2]<1.8;
+    };
+    for (const auto& side:sides)
+        for (const auto& [state,enters]:{std::pair{&below,true},{&parting,false},{&rising,false},{&up,side.yaw==-half}}) {
+            WalkWorld w;
+            for (auto name:{"dt","position_x","position_y","position_z","velocity_y","minimum_y"})
+                w.physics_in[name]=w.inputs.size(),w.inputs.push_back(0.);
+            world(w,l,*state);
+            w.position=side.from+Vec{0,l.travel+WalkActor::eye_height,0};
+            w.yaw=side.yaw;
+            bool entered=false;
+            for (int i=0;i<30;++i) {
+                w.apply({WalkOperation::walk,{.08,1,0,0}});
+                w.grounded=true;
+                entered=entered || over(w);
+            }
+            assert(entered==enters);
+            // on the shut doors the walker's feet are on the plate, not in it
+            if (state==&below) assert(w.position[1]-WalkActor::eye_height>=l.travel+.02-1e-9);
+        }
+}
+void doors() {
+    WalkWorld world;
+    world.poses.assign(3,identity);
+    Door regular{};
+    regular.threshold={2.2,0.,0.};
+    regular.hinge={2.2,0.,-.5};
+    regular.axis={0.,1.,0.};
+    regular.pose=1; regular.width=1.; regular.open=90.;
+    world.doors.push_back(regular);
+    Collider leaf{};
+    leaf.pose=1; leaf.center={2.2,1.,0.}; leaf.radius={.04,1.,.5};
+    leaf.axes={Vec{1.,0.,0.},Vec{0.,1.,0.},Vec{0.,0.,1.}};
+    leaf.update(world.poses[1]);
+    world.colliders.push_back(leaf);
+    const Vec eye{0.,WalkActor::eye_height*.67,0.}, forward{1.,0.,0.};
+    assert(!world.use(eye,forward,.7,0)); // a different physical obstruction is in front
+    assert(world.doors[0].target==0.);
+    assert(world.use(eye,forward,2.16,1)==&world.doors[0]); // the closed door's own collider
+    assert(world.doors[0].target==90.);
+    assert(world.move_doors(.4));
+    assert(world.poses[1]!=identity && world.motion_revision==1 && world.colliders[0].minimum!=leaf.minimum);
+    assert(world.use(eye,forward,2.8,-1)==&world.doors[0]);
+    assert(world.doors[0].target==0.);
+    assert(world.move_doors(.4) && world.poses[1]==identity);
+    world.doors[0].locked=true;
+    assert(!world.use(eye,forward,2.8,-1));
+    assert(world.doors[0].target==0.);
+
+    Door cabinet{};
+    cabinet.threshold={1.,eye[1],0.}; cabinet.normal={-1.,0.,0.};
+    cabinet.right={0.,0.,1.}; cabinet.up={0.,1.,0.};
+    cabinet.pose=2; cabinet.width=.6; cabinet.cabinet_height=.6; cabinet.open=90.;
+    cabinet.axis={0.,1.,0.}; cabinet.hinge={1.,0.,-.3};
+    world.doors.push_back(cabinet);
+    assert(!world.use(eye,forward,.5,0));
+    assert(world.use(eye,forward,1.,2)==&world.doors[1]);
+    assert(world.move_doors(.2) && world.poses[2]!=identity);
+
+    Curtain curtain{}; curtain.pull={.7,eye[1],0.};
+    curtain.open_frame=20; curtain.close_frame=0; curtain.fps=10.;
+    world.curtains.push_back(curtain);
+    world.use(eye,forward,.5,0);
+    assert(!world.curtains[0].target_open);
+    world.use(eye,forward,.8,-1);
+    assert(world.curtains[0].target_open);
+    assert(world.move_doors(.2) && world.curtains[0].frame>0.);
+}
+void journey() {
+    WalkWorld world;
+    world.minimum={-4.,-2.,-4.};
+    world.maximum={4.,4.,4.};
+    world.position={0.,WalkActor::eye_height,0.};
+    world.move_speed=2.;
+    world.sensitivity=.0025;
+    for (auto name:{"dt","position_x","position_y","position_z","velocity_y","minimum_y"})
+        world.physics_in[name]=world.inputs.size(),world.inputs.push_back(0.);
+    world.grounded=true;
+    navigation::JourneyFollower follower;
+    navigation::JourneyHeader plan{};
+    plan.ticket=42;
+    plan.action=navigation::JourneyAction::approach_portal;
+    plan.threshold={1.,0.,1.};
+    follower.start(plan,{{.5,0.,0.},{1.,0.,0.},{1.,0.,1.}});
+    std::optional<navigation::JourneyResult> result;
+    for (int i=0;i<1000 && !result;++i) {
+        const auto old_yaw=world.yaw;
+        result=follower.tick(world,.02);
+        assert(std::abs(std::remainder(world.yaw-old_yaw,2.*std::acos(-1.)))<=.050001);
+    }
+    assert(result && result->ticket==42 && result->status==1);
+    assert(std::hypot(world.position[0]-1.,world.position[2]-1.)<.08);
+    world.position={0.,WalkActor::eye_height,0.};
+    world.poses.assign(2,identity);
+    Door door{};
+    door.threshold={1.5,0.,0.}; door.hinge={1.5,0.,-.5};
+    door.axis={0.,1.,0.}; door.pose=1; door.width=1.; door.open=90.;
+    world.doors.push_back(door);
+    plan.threshold=door.threshold;
+    follower.start(plan,{{1.,0.,0.},{1.5,0.,0.},{2.,0.,0.}});
+    const auto before=world.position;
+    assert(!follower.tick(world,.02));
+    assert(world.doors[0].target==90. && world.position==before);
+    assert(world.move_doors(.2));
+    assert(!follower.tick(world,.02));
+    assert(world.doors[0].target==90. && world.position==before);
+}
+
+void independent_gate_walkers() {
+    // The west/east rear gates have the same nominal leaf width and
+    // hinge travel. Both sides use the ordinary physical door interaction.
+    WalkWorld world;
+    world.position={12.,WalkActor::eye_height,8.};
+    const auto player=world.position;
+    world.poses.assign(3,identity);
+    for (int side:{-1,1}) {
+        Door gate{};
+        gate.name=side<0?"west_garden_gate":"east_garden_gate";
+        gate.threshold={double(side)*3.57,0.,-5.32};
+        gate.hinge=gate.threshold-Vec{.705,0.,0.};
+        gate.axis={0.,1.,0.};gate.pose=side<0?1:2;gate.width=1.41;gate.open=100.;
+        world.doors.push_back(gate);
+    }
+    for (int index=0;index<2;++index) {
+        auto& gate=world.doors[index];
+        WalkActor actor{};
+        actor.position=gate.threshold+Vec{0.,WalkActor::eye_height,index==0?1.6:-1.6};
+        navigation::JourneyHeader plan{};
+        plan.ticket=100+index;plan.action=navigation::JourneyAction::approach_portal;
+        plan.threshold=gate.threshold;
+        navigation::JourneyFollower follower;
+        follower.start(plan,{gate.threshold,gate.threshold+Vec{0.,0.,index==0?-1.:1.}});
+        const auto before=actor.position;
+        assert(!follower.tick(world,actor,.04));
+        assert(gate.target==gate.open && actor.position==before);
+        assert(world.position==player);
+        assert(world.move_doors(.04));
+        assert(gate.value>0. && world.poses[gate.pose]!=identity);
+        assert(world.position==player);
+    }
+}
+
+void independent_walker_channels() {
+    WalkCollideSettings config;
+    config.player=true;config.separate_bake=true;
+    config.world.sensitivity=.01;config.world.move_speed=3.;
+    config.eye={1.,WalkActor::eye_height,1.};config.target={2.,WalkActor::eye_height,1.};
+    config.world.poses={identity,identity};config.world.minimum={-10.,-2.,-10.};config.world.maximum={10.,5.,10.};
+    Collider obstruction{};obstruction.pose=1;obstruction.center={6.,1.65,2.};obstruction.radius={.1,.5,.5};
+    obstruction.axes={Vec{1.,0.,0.},Vec{0.,1.,0.},Vec{0.,0.,1.}};
+    config.world.colliders.push_back(obstruction);
+    config.places.push_back({"yard",{{{-10.,0.,-10.},{20.,0.,0.},{0.,0.,20.}}}});
+    config.local_room=0;
+    config.actors={{"NN-1",{3.,WalkActor::eye_height,1.},0},{"NN-2",{4.,WalkActor::eye_height,1.},0}};
+    MemoryOutputArchive saved;assert(config.serialize(saved));
+    MemoryInputArchive source(saved.bytes);
+    WalkCollideTool tool;assert(tool.deserialize(source));
+    Ports pins;
+    const auto bake=tool.bake_pin(),actor=tool.actor_pin();
+    for(int pin:{7,bake+1,bake+2,bake+3,actor+1,actor+3,tool.actor_moves_pin(),tool.local_move_pin()})pins.available[pin]=true;
+    pins.available[tool.actor_observation_pin()]=pins.available[tool.actor_observation_pin()+1]=true;
+    ToolTableObject object{};
+    object.field=[](void*,const char*,std::uint64_t* count,const char** storage)->void*{*count=0;*storage=nullptr;return nullptr;};
+    pins.send(bake,WalkOrder{1,{WalkOperation::place,{5.,WalkActor::eye_height,2.,1.}}});
+    pins.send(actor,WalkOrder{2,{WalkOperation::look,{.25,0.}}});
+    pins.send(actor+2,WalkOrder{3,{WalkOperation::look,{-.25,0.}}});
+    for(int i=0;i<4;++i)pins.run(tool,&object);
+    assert(pins.take<WalkReceipt>(bake+1).ticket==1);
+    assert(pins.take<WalkReceipt>(actor+1).ticket==2);
+    assert(pins.take<WalkReceipt>(actor+3).ticket==3);
+    const auto first_spawn=pins.take<ActorWalkObservation>(tool.actor_observation_pin());
+    const auto first_look=pins.take<ActorWalkObservation>(tool.actor_observation_pin());
+    const auto second_spawn=pins.take<ActorWalkObservation>(tool.actor_observation_pin()+1);
+    const auto second_look=pins.take<ActorWalkObservation>(tool.actor_observation_pin()+1);
+    assert(first_spawn.receipt.ticket==0&&first_look.receipt.ticket==2&&first_look.eye[0]==3.&&first_look.yaw>first_spawn.yaw);
+    assert(second_spawn.receipt.ticket==0&&second_look.receipt.ticket==3&&second_look.eye[0]==4.&&second_look.yaw<second_spawn.yaw);
+    const auto first=pins.take<studio::machines::MapOrder>(tool.actor_moves_pin());
+    const auto second=pins.take<studio::machines::MapOrder>(tool.actor_moves_pin());
+    assert(std::string(first.identity.data())=="NN-1" && first.feet[0]==3.);
+    assert(std::string(second.identity.data())=="NN-2" && second.feet[0]==4.);
+    const auto local=pins.take<MapOrder>(tool.local_move_pin());
+    assert(local.kind==MapOrder::occupant && local.a==0 && local.feet[0]==1. && local.feet[1]==0.);
+    assert(pins.outputs[tool.local_move_pin()].empty());
+    assert(pins.outputs[bake+3].size()==1); // unrelated actor turns cannot emit extra bake frames
+    for(int pin:{7,bake+3}) {
+        while(!pins.outputs[pin].empty()) {
+            const auto tensor=pins.take<std::uint64_t>(pin);
+            std::array<double,6> pose{};
+            assert(nodus_tensor_read(tensor,0,pose.data(),sizeof(pose))==sizeof(pose));
+            assert(pose[0]==(pin==7?1.:5.));
+            nodus_tensor_destroy(tensor);
+        }
+    }
+    pins.available[5]=true;
+    pins.send(4,WalkOrder{4,{WalkOperation::place,{2.,WalkActor::eye_height,2.,1.}}});
+    pins.run(tool,&object);
+    assert(pins.take<WalkReceipt>(5).ticket==4);
+    const auto moved=pins.take<MapOrder>(tool.local_move_pin());
+    assert(moved.a==0 && moved.feet[0]==2. && moved.feet[2]==2.);
+    assert(pins.outputs[bake+3].empty());
+    while(!pins.outputs[7].empty())nodus_tensor_destroy(pins.take<std::uint64_t>(7));
+    // An admitted remote ray is clipped by the actual live collider from the remote eye,
+    // with neither local nor bake walker being moved to generate it.
+    pins.available[tool.actor_use_pin()+1]=true;
+    const AdmittedUse use{7,{5.,1.65,2.},{1.,0.,0.}};
+    pins.send(tool.actor_use_pin(),use);pins.run(tool,&object);
+    const auto aimed=pins.take<ActorUseRay>(tool.actor_use_pin()+1);
+    assert(aimed.actor==7&&aimed.ray.eye==use.eye&&aimed.ray.blocked_pose==1&&std::abs(aimed.ray.reach-.9)<1e-5);
+    assert(pins.outputs[tool.local_move_pin()].empty()&&pins.outputs[bake+3].empty());
+    pins.available[tool.live_fire_pin()]=true;
+    pins.send(actor,WalkOrder{11,{WalkOperation::fire}});
+    pins.send(actor+2,WalkOrder{12,{WalkOperation::fire}});
+    signals::PlayerControl control{};control[6]=double(signals::player_fire);control[7]=1.;
+    pins.send(6,control);
+    for(int i=0;i<4;++i)pins.run(tool,&object);
+    bool local_fire=false,nn1=false,nn2=false;
+    while(!pins.outputs[tool.live_fire_pin()].empty()) {
+        const auto fire=pins.take<LiveFireIntent>(tool.live_fire_pin());
+        const std::string_view name(fire.identity.data());
+        if(name.empty()){local_fire=true;assert(fire.eye[0]==2.);}
+        if(name=="NN-1"){nn1=true;assert(fire.eye[0]==3.);}
+        if(name=="NN-2"){nn2=true;assert(fire.eye[0]==4.);}
+    }
+    assert(local_fire&&nn1&&nn2&&pins.outputs[bake+3].empty());
+}
+
+void local_map_occupant() {
+    auto map=std::unique_ptr<ITool>(make_house_map());
+    MemoryOutputArchive saved;
+    assert((HouseMapSettings{0,3,64,{{22,2,.5,AvatarHitGroup::limb}}}.serialize(saved)));
+    MemoryInputArchive input(saved.bytes);
+    assert(map->deserialize(input));
+    struct State {
+        std::map<std::string,std::vector<std::int64_t>> i64;
+        std::vector<double> feet=std::vector<double>(9);
+    } state;
+    for(const auto* name:{"at","revision","step_pending","occupant_count","occupant_selected","occupant_seek",
+         "monitor_floor","monitor_floors","monitor_zoom","monitor_pan_x","monitor_pan_y","monitor_follow",
+         "panel_command","panel_value"}) state.i64[name]={0};
+    state.i64["occupant_count"]={1};
+    state.i64["occupant_flags"]={0,0,0};
+    state.i64["occupant_room"]={0,0,0};
+    state.i64["occupant_identity"].resize(192);
+    const std::string local_identity="Player";
+    std::ranges::copy(local_identity,state.i64["occupant_identity"].begin());
+    ToolTableObject object{&state,nullptr,[](void* host,const char* name,std::uint64_t* count,const char** storage)->void* {
+        auto& s=*static_cast<State*>(host);
+        if(std::string_view(name)=="occupant_feet") {*count=s.feet.size();*storage="float64";return s.feet.data();}
+        auto it=s.i64.find(name);
+        if(it==s.i64.end())return nullptr;
+        *count=it->second.size();*storage="int64";return it->second.data();
+    }};
+    Ports pins;
+    const int local_pin=map_console::pins+7;
+    const int avatar_pin=map_console::pins+8;
+    const int network_pin=map_console::pins+9;
+    pins.available[avatar_pin]=pins.available[network_pin]=true;
+    auto projector=std::unique_ptr<ITool>(make_avatar_projector());
+    MemoryOutputArchive bodies;
+    assert((AvatarProjectorSettings{{10,11,12}}.serialize(bodies)));
+    MemoryInputArchive body_settings(bodies.bytes);
+    assert(projector->deserialize(body_settings));
+    Ports projection;
+    MapOrder moved{MapOrder::occupant,0,1};
+    moved.feet={4.,0.,3.};
+    pins.send(local_pin,moved);
+    pins.run(*map,&object);
+    assert(state.i64["occupant_room"][0]==1 && state.feet[0]==4. && state.feet[2]==3.);
+    assert(state.i64["occupant_count"][0]==1 && state.i64["occupant_identity"][0]=='P');
+    const auto avatar_state=pins.take<std::uint64_t>(avatar_pin),network_state=pins.take<std::uint64_t>(network_pin);
+    assert(avatar_state!=network_state);
+    NodusTensorDesc state_desc{};
+    assert(nodus_tensor_describe(network_state,&state_desc)==NODUS_OK && state_desc.dtype==NODUS_DTYPE_F64);
+    std::array<double,map_state::header+3*(map_state::slot_values+64)> snapshot{};
+    assert(nodus_tensor_read(network_state,0,snapshot.data(),sizeof(snapshot))==sizeof(snapshot));
+    assert(snapshot[map_state::count]==1. && snapshot[map_state::header+1]==1. && snapshot[map_state::header+2]==4.);
+    nodus_tensor_destroy(network_state);
+    projection.send(2,avatar_state);
+    projection.run(*projector); // backpressure retains both body changes
+    assert(projection.outputs[3].empty());
+    projection.available[3]=true;
+    projection.run(*projector);
+    const auto local_body=projection.take<WalkEdit>(3),empty_body=projection.take<WalkEdit>(3);
+    assert(local_body.index==10 && local_body.values[12]==4. && local_body.values[14]==3. && local_body.values[0]==1.);
+    assert(empty_body.index==11 && empty_body.values[0]==0. && empty_body.values[15]==1.);
+    assert(projection.take<WalkEdit>(3).index==12);
+    MapOrder web{MapOrder::occupant,0,0};
+    web.feet={1.,0.,2.};
+    std::ranges::copy(std::string_view("web-test"),web.identity.begin());
+    pins.send(map_console::pins+5,web);
+    pins.run(*map,&object);
+    assert(state.i64["occupant_count"][0]==2 && state.feet[3]==1. && state.feet[0]==4.);
+    nodus_tensor_destroy(pins.take<std::uint64_t>(network_pin));
+    projection.send(2,pins.take<std::uint64_t>(avatar_pin));
+    projection.run(*projector);
+    const auto web_body=projection.take<WalkEdit>(3);
+    assert(web_body.index==11 && web_body.values[12]==1. && web_body.values[14]==2. && web_body.values[0]==1.);
+    assert(projection.outputs[3].empty());
+    MapOrder second{MapOrder::occupant,0,0};second.feet={3.,0.,4.};
+    std::ranges::copy(std::string_view("web-second"),second.identity.begin());
+    pins.send(map_console::pins+5,second);pins.run(*map,&object);
+    nodus_tensor_destroy(pins.take<std::uint64_t>(network_pin));
+    projection.send(2,pins.take<std::uint64_t>(avatar_pin));projection.run(*projector);
+    assert(projection.take<WalkEdit>(3).index==12);
+    const int use_pin=map_console::pins+10,admit_pin=map_console::pins+11;
+    const MapUseCandidate request{web.identity,0,web.feet,{1.,WalkActor::eye_height,2.},{1.,0.,0.}};
+    pins.send(use_pin,MapPlaybackEvent{MapPlaybackEvent::use,request});pins.run(*map,&object);
+    assert(pins.outputs[admit_pin].empty()); // the admission wire is pressured
+    pins.available[admit_pin]=true;pins.run(*map,&object);
+    assert(pins.take<AdmittedUse>(admit_pin).actor==1);
+    auto other=request;other.identity=second.identity;other.feet=second.feet;other.eye={3.,WalkActor::eye_height,4.};
+    pins.send(use_pin,MapPlaybackEvent{MapPlaybackEvent::use,other});pins.run(*map,&object);
+    assert(pins.take<AdmittedUse>(admit_pin).actor==2);
+    other.eye[0]+=1.;pins.send(use_pin,MapPlaybackEvent{MapPlaybackEvent::use,other});pins.run(*map,&object);
+    assert(pins.outputs[admit_pin].empty());
+    // A later presentation in the same FIFO cannot overtake the preceding action admission.
+    auto intermediate=request;intermediate.feet[0]=2.;intermediate.eye[0]=2.;
+    pins.send(use_pin,MapPlaybackEvent{MapPlaybackEvent::present,intermediate});
+    pins.send(use_pin,MapPlaybackEvent{MapPlaybackEvent::use,intermediate});
+    pins.send(use_pin,MapPlaybackEvent{MapPlaybackEvent::present,request});
+    pins.run(*map,&object);
+    const auto ordered_use=pins.take<AdmittedUse>(admit_pin);
+    assert(ordered_use.actor==1&&ordered_use.eye==intermediate.eye&&state.feet[3]==request.feet[0]);
+    const int fire_pin=map_console::pins+12;
+    pins.send(use_pin,MapPlaybackEvent{MapPlaybackEvent::trigger,request});
+    pins.send(use_pin,MapPlaybackEvent{MapPlaybackEvent::present,intermediate});
+    pins.run(*map,&object);
+    assert(pins.outputs[fire_pin].empty()&&state.feet[3]==request.feet[0]);
+    pins.available[fire_pin]=true;pins.run(*map,&object);
+    const auto fire=pins.take<AdmittedFire>(fire_pin);
+    assert(fire.actor==1&&fire.eye==request.eye&&state.feet[3]==intermediate.feet[0]);
+    pins.send(use_pin,MapPlaybackEvent{MapPlaybackEvent::present,request});pins.run(*map,&object);
+    while(!pins.outputs[network_pin].empty())nodus_tensor_destroy(pins.take<std::uint64_t>(network_pin));
+    while(!pins.outputs[avatar_pin].empty()) {
+        projection.send(2,pins.take<std::uint64_t>(avatar_pin));projection.run(*projector);
+        while(!projection.outputs[3].empty())projection.take<WalkEdit>(3);
+    }
+    state.i64["occupant_flags"][1]=map_console::frozen;
+    pins.send(use_pin,MapPlaybackEvent{MapPlaybackEvent::use,request});pins.run(*map,&object);
+    assert(pins.outputs[admit_pin].empty());
+    pins.send(use_pin,MapPlaybackEvent{MapPlaybackEvent::trigger,request});pins.run(*map,&object);
+    assert(pins.outputs[fire_pin].empty());
+    state.i64["occupant_flags"][1]=map_console::banned;
+    pins.send(use_pin,MapPlaybackEvent{MapPlaybackEvent::use,request});pins.run(*map,&object);
+    assert(pins.outputs[admit_pin].empty());
+    while(!pins.outputs[network_pin].empty())nodus_tensor_destroy(pins.take<std::uint64_t>(network_pin));
+    while(!pins.outputs[avatar_pin].empty()) {
+        projection.send(2,pins.take<std::uint64_t>(avatar_pin));projection.run(*projector);
+    }
+    const auto banned_body=projection.take<WalkEdit>(3);
+    assert(banned_body.index==11&&banned_body.values[0]==0.&&projection.outputs[3].empty());
+    state.i64["occupant_flags"][0]=map_console::frozen;
+    moved.feet={6.,0.,5.};
+    pins.send(local_pin,moved);
+    pins.run(*map,&object);
+    assert(state.feet[0]==4. && state.feet[3]==1.);
+    nodus_tensor_destroy(pins.take<std::uint64_t>(network_pin));
+    projection.send(2,pins.take<std::uint64_t>(avatar_pin));
+    projection.run(*projector);
+    assert(projection.outputs[3].empty());
+    const int live_fire=map_console::pins+13;
+    LiveFireIntent local_intent{};local_intent.eye={4.,WalkActor::eye_height,3.};local_intent.direction={1.,0.,0.};
+    pins.send(live_fire,local_intent);pins.run(*map,&object); // frozen local actor cannot fire
+    assert(pins.outputs[fire_pin].empty());
+    state.i64["occupant_flags"][0]=0;
+    pins.send(live_fire,local_intent);pins.run(*map,&object);
+    assert(pins.take<AdmittedFire>(fire_pin).actor==0);
+    LiveFireIntent another{second.identity,{3.,WalkActor::eye_height,4.},{1.,0.,0.}};
+    pins.send(live_fire,another);pins.run(*map,&object);
+    assert(pins.take<AdmittedFire>(fire_pin).actor==2);
+    const int impact_pin=map_console::pins+14,feedback_pin=map_console::pins+15;
+    ConfirmedAvatarImpact impact{};
+    impact.actor=0;impact.item=4;impact.ordinal=1;impact.stop_actor=1;
+    impact.impact.request.state.ticket=7;impact.impact.request.state.shot=8;
+    impact.impact.request.traversal={7,8,22,0,{1.,2.,3.},{1.,2.,4.},{0.,0.,-1.},1.,2.};
+    impact.impact.values.energy_before_j=1.;
+    pins.send(impact_pin,impact);pins.run(*map,&object);
+    assert(pins.inputs[impact_pin].size()==1 && state.i64["occupant_flags"][2]==0);
+    pins.available[feedback_pin]=true;pins.run(*map,&object);
+    const auto hit=pins.take<AvatarHitFeedback>(feedback_pin);
+    assert(hit.shooter==0 && hit.victim==2 && hit.item==4 && hit.credited_hits==1 && hit.received_hits==1 &&
+           hit.ticket==7 && hit.shot==8 && hit.stopped && hit.zone_weight==.5);
+    assert(state.i64["occupant_flags"][2]&map_console::frozen);
+    pins.send(live_fire,another);pins.run(*map,&object);
+    assert(pins.outputs[fire_pin].empty());
+    impact.actor=2;impact.stop_actor=0;impact.ordinal=2;
+    pins.send(impact_pin,impact);pins.run(*map,&object);
+    const auto self_hit=pins.take<AvatarHitFeedback>(feedback_pin);
+    assert(self_hit.shooter==2 && self_hit.victim==2 && self_hit.credited_hits==0 && self_hit.received_hits==1);
+    impact.impact.request.traversal.instance=999;
+    pins.send(impact_pin,impact);pins.run(*map,&object);
+    assert(pins.outputs[feedback_pin].empty());
+    while(!pins.outputs[network_pin].empty())nodus_tensor_destroy(pins.take<std::uint64_t>(network_pin));
+    while(!pins.outputs[avatar_pin].empty())nodus_tensor_destroy(pins.take<std::uint64_t>(avatar_pin));
+    // Pressure-derived consciousness precedes movement and trigger admission.
+    MemoryOutputArchive circulation;
+    assert((HouseMapSettings{0,3,64,{{22,2,.5,AvatarHitGroup::limb}},{"web-second"},true}.serialize(circulation)));
+    MemoryInputArchive circulation_input(circulation.bytes);assert(map->deserialize(circulation_input));
+    state.i64["occupant_flags"]={0,0,0};
+    const int health_pin=map->row_port_count()-2,gate_pin=health_pin+1;
+    pins.available[gate_pin]=true;
+    pins.send(health_pin,AvatarCirculationHealth{0,.6,.3,1,0});
+    pins.send(local_pin,moved);pins.send(live_fire,local_intent);pins.run(*map,&object);
+    assert((state.i64["occupant_flags"][0]&map_console::unconscious)&&state.feet[0]==4.&&pins.outputs[fire_pin].empty());
+    auto gate=pins.take<WalkEdit>(gate_pin);assert(gate.kind==WalkEdit::actor_admission&&gate.index==-1&&gate.values[0]==1.);
+    gate=pins.take<WalkEdit>(gate_pin);assert(gate.index==0&&gate.values[0]==0.);
+    pins.send(health_pin,AvatarCirculationHealth{2,.6,.3,1,0});
+    pins.send(live_fire,another);pins.run(*map,&object);
+    assert((state.i64["occupant_flags"][2]&map_console::unconscious)&&pins.outputs[fire_pin].empty());
+    gate=pins.take<WalkEdit>(gate_pin);assert(gate.index==0&&gate.values[0]==1.);
+    pins.send(health_pin,AvatarCirculationHealth{0,.8,.7,0,0});
+    pins.send(live_fire,local_intent);pins.run(*map,&object);
+    assert(!(state.i64["occupant_flags"][0]&map_console::unconscious)&&pins.take<AdmittedFire>(fire_pin).actor==0);
+    gate=pins.take<WalkEdit>(gate_pin);assert(gate.index==-1&&gate.values[0]==0.);
+    while(!pins.outputs[network_pin].empty())nodus_tensor_destroy(pins.take<std::uint64_t>(network_pin));
+    while(!pins.outputs[avatar_pin].empty())nodus_tensor_destroy(pins.take<std::uint64_t>(avatar_pin));
+}
+void keyed_live_actor_controls(const char* receipt_path=nullptr) {
+    WalkCollideSettings walk;walk.player=true;walk.separate_bake=true;walk.keyed_live_actors=true;
+    walk.world.sensitivity=.01;walk.world.move_speed=3.;walk.world.poses={identity};
+    for(const auto* name:{"dt","position_x","position_y","position_z","velocity_y","minimum_y"}){walk.world.physics_in.emplace(name,walk.world.inputs.size());walk.world.inputs.push_back(0.);}
+    walk.world.minimum={5.,2.994,-15.};walk.world.maximum={25.,10.,5.};
+    walk.eye={15.71,4.644,-3.78};walk.target={15.71,4.644,-2.78};walk.local_room=0;
+    if(receipt_path){walk.eye={20.805625557212547,4.65,1.7202227968479065};walk.target={walk.eye[0],walk.eye[1],walk.eye[2]+1.};}
+    walk.places.push_back({"rear_path",{{{5.,2.994,-15.},{20.,0.,0.},{0.,0.,20.}}}});
+    MemoryOutputArchive walker_settings;assert(walk.serialize(walker_settings));MemoryInputArchive walker_input(walker_settings.bytes);
+    WalkCollideTool walker;assert(walker.deserialize(walker_input));
+    HouseMapSettings settings{0,4,64};settings.keyed_live_actors=true;settings.keyed_spawn_room=0;
+    settings.keyed_spawn_eye=walk.eye;settings.keyed_spawn_direction={0.,0.,1.};
+    MemoryOutputArchive map_settings;assert(settings.serialize(map_settings));MemoryInputArchive map_input(map_settings.bytes);
+    auto map=std::unique_ptr<ITool>(make_house_map());assert(map->deserialize(map_input));
+    struct State {std::map<std::string,std::vector<std::int64_t>> i64;std::vector<double> feet=std::vector<double>(12);} state;
+    for(const auto* name:{"at","revision","step_pending","occupant_count","occupant_selected","occupant_seek","monitor_floor","monitor_floors","monitor_zoom","monitor_pan_x","monitor_pan_y","monitor_follow","panel_command","panel_value","panel_result"})state.i64[name]={0};
+    state.i64["occupant_count"]={1};state.i64["occupant_flags"].resize(4);state.i64["occupant_room"].resize(4);state.i64["occupant_identity"].resize(256);
+    std::ranges::copy(std::string_view("Player"),state.i64["occupant_identity"].begin());
+    ToolTableObject object{&state,nullptr,[](void* host,const char* name,std::uint64_t* count,const char** storage)->void* {
+        auto& s=*static_cast<State*>(host);if(std::string_view(name)=="occupant_feet"){*count=s.feet.size();*storage="float64";return s.feet.data();}
+        const auto it=s.i64.find(name);if(it==s.i64.end()){*count=0;*storage=nullptr;return nullptr;}
+        *count=it->second.size();*storage="int64";return it->second.data();
+    }};
+    ToolTableObject collision{};collision.field=[](void*,const char*,std::uint64_t* count,const char** storage)->void*{*count=0;*storage=nullptr;return nullptr;};
+    Ports roster,body;
+    const int events=map_console::pins+10,edits=map->row_port_count()-3,camera=map->row_port_count()-2,anchor=map->row_port_count()-1;
+    const int network=map_console::pins+9,avatar=map_console::pins+8;
+    roster.available[edits]=roster.available[camera]=roster.available[anchor]=true;
+    roster.available[network]=roster.available[avatar]=true;
+    constexpr std::size_t prefix=map_state::header+4*(map_state::slot_values+64);
+    const auto latest_tensor=[&](int pin){
+        std::vector<double> result;
+        while(!roster.outputs[pin].empty()) {
+            const auto handle=roster.take<std::uint64_t>(pin);
+            NodusTensorDesc desc{};
+            assert(nodus_tensor_describe(handle,&desc)==NODUS_OK&&desc.rank==1&&desc.dtype==NODUS_DTYPE_F64);
+            result.resize(std::size_t(desc.element_count));
+            assert(nodus_tensor_read(handle,0,result.data(),desc.total_bytes)==std::int64_t(desc.total_bytes));
+            nodus_tensor_destroy(handle);
+        }
+        return result;
+    };
+    const auto cameras=[&](std::size_t count){
+        auto values=latest_tensor(network);
+        assert(values.size()==prefix+map_state::network_camera_header+count*map_state::network_camera_values);
+        assert(values[prefix]==double(map_state::network_camera_magic)&&values[prefix+1]==1.&&values[prefix+2]==double(count));
+        return values;
+    };
+    const auto camera_matches=[&](const std::vector<double>& values,const MapActorMovement& receipt,std::uint64_t session){
+        for(std::size_t offset=prefix+map_state::network_camera_header;offset<values.size();offset+=map_state::network_camera_values) {
+            if(values[offset]!=double(receipt.actor_slot))continue;
+            assert(values[offset+1]==double(std::uint32_t(session))&&values[offset+2]==double(std::uint32_t(session>>32)));
+            assert(values[offset+3]==1.&&std::equal(receipt.eye.begin(),receipt.eye.end(),values.begin()+offset+4));
+            assert(std::equal(receipt.direction.begin(),receipt.direction.end(),values.begin()+offset+7));
+            return true;
+        }
+        return false;
+    };
+    roster.run(*map,&object);
+    const auto empty=cameras(0),initial_avatar=latest_tensor(avatar);
+    assert(initial_avatar.size()==prefix&&std::equal(initial_avatar.begin(),initial_avatar.end(),empty.begin()));
+    body.available[walker.actor_moves_pin()]=body.available[walker.local_move_pin()]=body.available[walker.bake_pin()+3]=true;
+    double run_dt=.04;
+    const auto walk_tick=[&](){ToolStackContext context{};context.object=&collision;context.row_ports=&body.access;context.dt=run_dt;walker.execute_stack(context);assert(context.succeeded);};
+    const auto exchange=[&](){
+        roster.run(*map,&object);while(!roster.outputs[edits].empty())body.send(WalkCollideTool::edit_pin,roster.take<WalkEdit>(edits));
+        walk_tick();while(!body.outputs[walker.actor_moves_pin()].empty())roster.send(map_console::pins+6,body.take<MapActorMovement>(walker.actor_moves_pin()));
+        roster.run(*map,&object);
+    };
+    WalkActorIdentity a{},b{};std::ranges::copy(std::string_view("web-live-A"),a.begin());std::ranges::copy(std::string_view("web-live-B"),b.begin());
+    constexpr std::uint64_t session_a=0xfedcba9876543210ull;
+    roster.send(events,map_mode_event(MapPlaybackEvent::live_enter,MapLiveMode{a,-1,{},{},session_a}));
+    roster.send(events,map_mode_event(MapPlaybackEvent::live_enter,MapLiveMode{b,-1,{},{},202}));
+    exchange();exchange();
+    const auto first=roster.take<MapActorMovement>(camera),second=roster.take<MapActorMovement>(camera);
+    assert(first.order.identity==a&&first.actor_slot==1&&second.order.identity==b&&second.actor_slot==2);
+    assert(first.eye==settings.keyed_spawn_eye&&second.eye==settings.keyed_spawn_eye&&state.i64["occupant_count"][0]==3);
+    const auto started=cameras(2),started_avatar=latest_tensor(avatar);
+    assert(camera_matches(started,first,session_a)&&camera_matches(started,second,202));
+    assert(started_avatar.size()==prefix&&std::equal(started_avatar.begin(),started_avatar.end(),started.begin()));
+    KeyedActorControl control{a,{.8,0.,0.,0.,receipt_path?.3:3.141592653589793,receipt_path?0.:.25,0.,1.}};
+    roster.send(events,map_control_event(control,202));exchange();assert(roster.outputs[camera].empty());
+    roster.available[camera]=false;roster.send(events,map_control_event(control,session_a));exchange();
+    assert(state.feet[3]==first.order.feet[0]);roster.available[camera]=true;roster.run(*map,&object);
+    auto moved=roster.take<MapActorMovement>(camera);
+    assert(moved.order.identity==a&&moved.direction!=first.direction&&moved.eye!=first.eye);
+    assert(state.feet[3]==moved.order.feet[0]&&state.feet[6]==second.order.feet[0]);
+    const auto updated=cameras(2);
+    assert(camera_matches(updated,moved,session_a)&&camera_matches(updated,second,202));
+    latest_tensor(avatar);
+    if(receipt_path){std::ofstream file(receipt_path,std::ios::binary);file.write(reinterpret_cast<const char*>(&first),sizeof(first));file.write(reinterpret_cast<const char*>(&moved),sizeof(moved));assert(file);}
+    // A direction-only accepted movement must publish even when the base
+    // occupant tensor has no changes; a blocked network consumer gets it later.
+    auto turned=moved;
+    turned.direction=moved.direction==std::array<double,3>{0.,0.,1.}
+        ?std::array<double,3>{1.,0.,0.}:std::array<double,3>{0.,0.,1.};
+    roster.available[network]=false;
+    roster.send(map_console::pins+6,turned);roster.run(*map,&object);
+    assert(roster.take<MapActorMovement>(camera).direction==turned.direction);
+    assert(roster.outputs[network].empty()&&roster.outputs[avatar].empty());
+    roster.available[network]=true;roster.run(*map,&object);
+    const auto oriented=cameras(2);
+    assert(camera_matches(oriented,turned,session_a)&&camera_matches(oriented,second,202));
+    // Resume the walker's actual last observation for the remaining fixture.
+    roster.send(map_console::pins+6,moved);roster.run(*map,&object);
+    assert(roster.take<MapActorMovement>(camera).direction==moved.direction);
+    assert(camera_matches(cameras(2),moved,session_a));
+    // An obsolete cached presentation cannot relocate the now live actor.
+    MapPlaybackEvent stale{};stale.kind=MapPlaybackEvent::present;stale.frame.identity=a;stale.frame.room=0;stale.frame.feet={-8.,0.,-8.};
+    roster.send(events,stale);exchange();assert(state.feet[3]==moved.order.feet[0]);
+    state.i64["occupant_flags"][1]=map_console::frozen;
+    roster.send(events,map_control_event(control,session_a));exchange();assert(roster.outputs[camera].empty());
+    state.i64["occupant_flags"][1]=0;
+    roster.send(events,map_mode_event(MapPlaybackEvent::live_leave,MapLiveMode{a,-1,{},{},session_a,98765}));exchange();
+    const auto terminal=roster.take<MapActorMovement>(camera);assert(terminal.keyed==2&&terminal.actor_slot==1&&terminal.eye==moved.eye);
+    const auto remaining=cameras(1);
+    assert(!camera_matches(remaining,terminal,session_a)&&camera_matches(remaining,second,202));
+    latest_tensor(avatar);
+    const auto recorded=roster.take<RecordedModeAnchor>(anchor);assert(recorded.request.ticket==98765&&recorded.request.eye==terminal.eye&&recorded.request.room==terminal.order.a&&recorded.request.standalone==1&&recorded.direction==terminal.direction);
+    roster.send(events,map_control_event(control,session_a));exchange();assert(roster.outputs[camera].empty());
+    assert(body.outputs[walker.bake_pin()+3].empty()); // keyed live controls never order an archive camera
+    assert(state.feet[3]==moved.order.feet[0]);
+    // Everything waiting is taken in one tick: one move per actor carrying every look, and a leave keeps its place.
+    WalkActorIdentity c{};std::ranges::copy(std::string_view("web-live-C"),c.begin());
+    const auto edits_for=[&](const auto& event){
+        roster.send(events,event);roster.run(*map,&object);
+        std::vector<WalkEdit> result;
+        while(!roster.outputs[edits].empty())result.push_back(roster.take<WalkEdit>(edits));
+        assert(!result.empty());return result;
+    };
+    const auto give=[&](const std::vector<WalkEdit>& queued){for(const auto& edit:queued)body.send(WalkCollideTool::edit_pin,edit);};
+    const auto moves=[&](){
+        walk_tick();std::vector<MapActorMovement> result;
+        while(!body.outputs[walker.actor_moves_pin()].empty())result.push_back(body.take<MapActorMovement>(walker.actor_moves_pin()));
+        return result;
+    };
+    const auto turn=[](const MapActorMovement& from,const MapActorMovement& to){
+        return std::remainder(std::atan2(to.direction[2],to.direction[0])-std::atan2(from.direction[2],from.direction[0]),6.283185307179586);
+    };
+    const auto seat_c=edits_for(map_mode_event(MapPlaybackEvent::live_enter,MapLiveMode{c,-1,{},{},303}));
+    KeyedActorControl step{c,{0.,0.,10.,0.,0.,0.,0.,1.}};
+    const auto control_c=edits_for(map_control_event(step,303));
+    const auto ahead=edits_for(map_control_event(KeyedActorControl{c,{0.,1.,0.,0.,0.,0.,0.,1.}},303));
+    step.identity=b;
+    const auto control_b=edits_for(map_control_event(step,202));
+    const auto leave_c=edits_for(map_mode_event(MapPlaybackEvent::live_leave,MapLiveMode{c,-1,{},{},303,98766}));
+    give(seat_c);const auto seated=moves();assert(seated.size()==1&&seated[0].order.identity==c);
+    give(control_b);const auto b_before=moves();assert(b_before.size()==1&&b_before[0].order.identity==b);
+    give(control_c);const auto once=moves();assert(once.size()==1);
+    const double single=turn(seated[0],once[0]);assert(std::abs(single)>1e-3);
+    give(control_c);give(control_b);give(control_c);give(control_c);give(control_b);
+    const auto batch=moves();assert(batch.size()==2&&batch[0].order.identity==b&&batch[1].order.identity==c);
+    assert(std::abs(turn(b_before[0],batch[0])-2*single)<1e-9&&std::abs(turn(once[0],batch[1])-3*single)<1e-9);
+    give(control_c);give(leave_c);give(seat_c);give(control_c);
+    const auto left=moves();assert(left.size()==1&&left[0].keyed==2&&std::abs(turn(batch[1],left[0])-single)<1e-9);
+    const auto back=moves();assert(back.size()==1&&back[0].keyed==1&&std::abs(turn(seated[0],back[0])-single)<1e-9);
+    assert(moves().empty());
+    // A second of walking is as far however often the table runs: 25 runs and as many controls, or 500 with one in 20.
+    const auto walked=[&](double dt,int runs,int every) {
+        run_dt=.04;give(leave_c);moves();give(seat_c);
+        const auto start=moves().at(0).eye;auto end=start;run_dt=dt;
+        for(int i=1;i<=runs;++i) { if(i%every==0)give(ahead);for(const auto& move:moves())end=move.eye; }
+        return std::hypot(end[0]-start[0],end[2]-start[2]);
+    };
+    const double usual_way=walked(.04,25,1),often=walked(.002,500,20);
+    // All but the first control, which is worth the run it came in.
+    assert(usual_way>.5&&std::abs(often/usual_way-(24*.04+.002)/(25*.04))<.005);
+    // Standing still saves up no steps.
+    const auto rested=[&](int idle) { run_dt=.002;for(int i=0;i<idle;++i)moves();give(ahead);const auto at=moves().at(0).eye;give(ahead);const auto on=moves().at(0).eye;
+        return std::hypot(on[0]-at[0],on[2]-at[2]); };
+    assert(rested(400)<.02);
+}
+}
+
+int main(int argc,char** argv) {
+    input_press();
+    signs_toggle();
+    fire_input();
+    finder_input();
+    climb();
+    weather_ladder();
+    lift_contacts();
+    lift_doors();
+    doors();
+    journey();
+    independent_gate_walkers();
+    independent_walker_channels();
+    local_map_occupant();
+    keyed_live_actor_controls(argc==2?argv[1]:nullptr);
+}

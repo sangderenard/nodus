@@ -18,17 +18,28 @@
 
 // IN: the input devices once a frame, as the system reports them.
 inline constexpr char nodus_shell_input[] = "shell.input";
+// IN: the same device sample plus captured mouse-button press counts. The older input
+// record is retained for saved canvases whose fixed-width edge predates button events.
+inline constexpr char nodus_shell_input_v2[] = "shell.input.v2";
+// IN: signed vertical wheel motion in device notches, since the last accepted record.
+inline constexpr char nodus_shell_wheel[] = "shell.wheel";
 // IN: the window: its drawable size, whether it has focus and is visible, the display's refresh.
 inline constexpr char nodus_shell_display_info[] = "shell.display_info";
 // OUT: frames for the window, each the 8-byte handle of a U8 [height, width, 4] RGBA tensor (top row first). The shell
 // takes the handles off the port, shows the newest, and destroys every one it took: a handle it pulled is the shell's.
 inline constexpr char nodus_shell_display[] = "shell.display";
+// OUT: an optional centered display pointer. The graph supplies its color and opacity; the shell presents it
+// over the display while the system pointer is captured. The shell does not determine what the pointer is over.
+inline constexpr char nodus_shell_pointer[] = "shell.pointer";
 // OUT: sound for the sound card, each block the 8-byte handle of an F32 tensor [frames, 2] (interleaved left, right),
 // 48000 Hz, samples -1..1. The shell takes the handles off the port, plays them in order, and destroys every one it
 // took. It keeps the card's queue short by dropping what it cannot play soon, never by waiting on the graph.
 inline constexpr char nodus_shell_audio[] = "shell.audio";
 inline constexpr std::uint32_t nodus_shell_audio_rate_hz = 48000;
 inline constexpr std::uint32_t nodus_shell_audio_channels = 2;
+// OUT: when what the graph shows comes from another program: 1 while that program is connected, 0 while it is not (an
+// int32, sent when it changes). The shell keeps the last frame up, says so, and offers no input until it is back.
+inline constexpr char nodus_shell_link[] = "shell.link";
 // IN: the wall clock, once a frame.
 inline constexpr char nodus_shell_clock[] = "shell.clock";
 // IN: the graphics adapter the shell opened, once.
@@ -49,11 +60,19 @@ struct NodusShellInput {
     double mouse_dx, mouse_dy, mouse_captured;
     NodusShellPad pads[2];
 };
+struct NodusShellInputV2 {
+    NodusShellInput devices;
+    std::uint64_t mouse_presses[5]; // SDL mouse buttons 1..5 since the last accepted sample
+};
 
 struct NodusShellDisplayInfo {
     std::uint32_t width, height;   // drawable pixels
     std::uint32_t focused, visible;
     double refresh_hz;             // 0 when unknown
+};
+
+struct NodusShellPointer {
+    std::uint8_t rgba[4];
 };
 
 // A frame for the window: a texture of the shell's graphics device, its size, and the frame's own sequence.

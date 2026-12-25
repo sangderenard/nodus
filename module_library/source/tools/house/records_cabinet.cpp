@@ -1,7 +1,10 @@
 // The records cabinet's rows (house/records_cabinet.h): one duty each, on the drawers of their table.
 #include "records_cabinet.h"
+#include "field_mail.h"
 
 #include "row_settings.h"
+#include <iomanip>
+#include <sstream>
 
 namespace studio::machines {
 namespace {
@@ -183,15 +186,20 @@ private:
 class Load final : public CabinetRow {
 public:
     Load() : CabinetRow("cabinet_load", "Cabinet: first power-on load", "CLOD") {}
-    // Settings: the records the house starts with (magic 'CLOD', version 1; CabinetLoadSettings::serialize).
+    // Settings: the records the house starts with (magic 'CLOD', versions 1 and 2).
     bool serialize(OutputArchive& out) const override { return settings_.serialize(out); }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};
         std::uint64_t n{};
-        if (!house::open_settings(r, house::magic("CLOD"), 1) || !r(n).ok || n > house::Reader::kMaxCount) return false;
+        std::uint32_t tag{}, version{};
+        if (!r(tag)(version)(n).ok || tag != house::magic("CLOD") || (version != 1 && version != 2) ||
+            n > house::Reader::kMaxCount) return false;
         CabinetLoadSettings next;
         next.records.assign(std::size_t(n), CabinetRecord{});
-        for (auto& rec : next.records) r(rec);
+        for (auto& rec : next.records) {
+            if (version == 1) r(static_cast<CabinetRecordV1&>(rec));
+            else r(rec);
+        }
         if (!r.ok) return false;
         settings_ = std::move(next);
         return true;
@@ -210,16 +218,17 @@ class Intake final : public CabinetRow {
 public:
     Intake() : CabinetRow("cabinet_intake", "Cabinet: intake", "CINT") {}
     int32_t row_port_count() const override { return 1; }
-    ToolRowPort row_port(int32_t) const override { return {ToolPortKind::Argument, 0.f, .5f, "records in", sizeof(CabinetRecord)}; }
+    ToolRowPort row_port(int32_t) const override { return {ToolPortKind::Argument, 0.f, .5f, "records in", sizeof(CabinetRecordV1)}; }
 private:
     void work(Drawers& d, ToolStackContext& context) override {
         if (!context.row_ports) return;
         const auto& ports = *context.row_ports;
-        CabinetRecord r;
         std::size_t used{};
-        while (d.free_slots() > 0 && ports.consume(ports.host, 0, &r, sizeof(r), &used)) {
-            if (used != sizeof(r)) continue;
-            if (!cabinet_valid(r)) {
+        while (d.free_slots() > 0) {
+            CabinetRecord r{};
+            if (!ports.consume(ports.host, 0, &r, sizeof(r), &used)) break;
+            if (used != sizeof(CabinetRecord) && used != sizeof(CabinetRecordV1)) continue;
+            if (!cabinet_valid(r) || (d.legacy_slots() && r.stock.form_key[0])) {
                 ++d.h(h_malformed);
                 d.put_receipt({r.ticket, 2, r.serial, 0});
                 continue;
@@ -232,26 +241,51 @@ private:
 class MillCert final : public CabinetRow {
 public:
     MillCert() : CabinetRow("cabinet_mill_cert", "Cabinet: mill certificate", "MILL") {}
-    // Settings: the mill's materials (magic 'MILL', version 1; MillTable::serialize).
+    // Settings: the mill's materials and stock forms (magic 'MILL', versions 1 and 2).
     bool serialize(OutputArchive& out) const override { return mill_.serialize(out); }
     bool deserialize(InputArchive& in) override { return mill_.deserialize(in); }
-    int32_t row_port_count() const override { return 1; }
-    ToolRowPort row_port(int32_t) const override { return {ToolPortKind::Argument, 0.f, .5f, "stock arrivals in", sizeof(StockArrival)}; }
+    int32_t row_port_count() const override { return 2; }
+    ToolRowPort row_port(int32_t pin) const override {
+        if (pin == 0) return {ToolPortKind::Argument, 0.f, .3f, "stock arrivals in", sizeof(StockArrival)};
+        return {ToolPortKind::Argument, 0.f, .7f, "office stock arrivals", sizeof(FieldReport)};
+    }
 private:
+    void certificate(Drawers& d, const StockArrival& a) {
+        CabinetRecord r;
+        if (!mill_certificate(mill_, a, r) || !cabinet_valid(r) || (d.legacy_slots() && r.stock.form_key[0])) {
+            ++d.h(h_malformed);
+            d.put_receipt({a.ticket, 2, 0, 0});
+            return;
+        }
+        admit(d, r);
+    }
     void work(Drawers& d, ToolStackContext& context) override {
         if (!context.row_ports) return;
         const auto& ports = *context.row_ports;
-        StockArrival a;
         std::size_t used{};
-        while (d.free_slots() > 0 && ports.consume(ports.host, 0, &a, sizeof(a), &used)) {
-            if (used != sizeof(a)) continue;
-            CabinetRecord r;
-            if (!mill_certificate(mill_, a, r) || !cabinet_valid(r)) {
+        while (d.free_slots() > 0) {
+            StockArrival a{};
+            if (!ports.consume(ports.host, 0, &a, sizeof(a), &used)) break;
+            if (used != sizeof(a) && used != sizeof(StockArrivalV1)) continue;
+            certificate(d, a);
+        }
+        // One purchase mailbox message is one complete arrival, from the Fabricator Server card.
+        FieldReport report{};
+        while (d.free_slots() > 0 && ports.consume(ports.host, 1, &report, sizeof(report), &used)) {
+            if (used != sizeof(report) || report.kind != FieldReport::drained ||
+                std::string(report.field.data(), 14) != "stock_arrivals" || report.length > report.text.size()) continue;
+            std::istringstream line(std::string(report.text.data(), report.length));
+            StockArrival a{};
+            std::string material, heat, batch, form, object;
+            line >> a.ticket >> std::quoted(material) >> std::quoted(heat) >> std::quoted(batch) >> a.quantity >> a.received >>
+                std::quoted(form) >> std::quoted(object);
+            if (!line || !cabinet_put(a.material, material) || !cabinet_put(a.heat, heat) || !cabinet_put(a.batch, batch) ||
+                !cabinet_put(a.form_key, form) || !cabinet_put(a.object, object)) {
                 ++d.h(h_malformed);
                 d.put_receipt({a.ticket, 2, 0, 0});
                 continue;
             }
-            admit(d, r);
+            certificate(d, a);
         }
     }
     MillTable mill_;
@@ -333,12 +367,30 @@ private:
 class Query final : public CabinetRow {
 public:
     Query() : CabinetRow("cabinet_query", "Cabinet: query", "CQRY") {}
+    bool serialize(OutputArchive& out) const override {
+        house::Writer w{out};
+        return house::open_settings(w, tag32(), legacy_ ? 1 : 2);
+    }
+    bool deserialize(InputArchive& in) override {
+        house::Reader r{in};
+        std::uint32_t tag{}, version{};
+        if (!r(tag)(version).ok || tag != tag32() || (version != 1 && version != 2)) return false;
+        legacy_ = version == 1;
+        return true;
+    }
     int32_t row_port_count() const override { return 2; }
     ToolRowPort row_port(int32_t pin) const override {
         if (pin == 0) return {ToolPortKind::Argument, 0.f, .5f, "queries in", sizeof(CabinetQuery)};
-        return {ToolPortKind::Return, 1.f, .5f, "answers out", sizeof(CabinetAnswer)};
+        return {ToolPortKind::Return, 1.f, .5f, "answers out", std::uint32_t(legacy_ ? sizeof(CabinetAnswerV1) : sizeof(CabinetAnswer))};
     }
 private:
+    bool legacy_{false};
+    void answer(const ToolRowPortAccess& ports, const CabinetAnswer& a) const {
+        if (legacy_) {
+            CabinetAnswerV1 old{a.ticket, a.result, a.index, a.total, static_cast<const CabinetRecordV1&>(a.record)};
+            publish(ports, 1, old);
+        } else publish(ports, 1, a);
+    }
     void work(Drawers& d, ToolStackContext& context) override {
         if (!context.row_ports) return;
         const auto& ports = *context.row_ports;
@@ -358,7 +410,7 @@ private:
                     CabinetAnswer refused;
                     refused.ticket = q.ticket;
                     refused.result = 2;
-                    publish(ports, 1, refused);
+                    answer(ports, refused);
                     continue;
                 }
                 a.live = 1;
@@ -384,13 +436,13 @@ private:
                         answer.result = 0;
                         answer.index = a.emitted++;
                         answer.record = r;
-                        publish(ports, 1, answer);
+                        this->answer(ports, answer);
                     }
                 }
                 if (!found) {
                     answer.result = 1;
                     answer.index = a.emitted;
-                    publish(ports, 1, answer);
+                    this->answer(ports, answer);
                     a.live = 0;
                 }
             }

@@ -57,6 +57,59 @@ int main() {
             return 17;
     }
     if(library.resident_bytes(101,0)!=initial.size()*sizeof(double))return 18;
+    // Independent edits into the same persistent geometry allocation. A
+    // different device acquires only the range its work order names.
+    void* resident0{};
+    {
+        auto loan=library.lease_gpu(101,0);
+        if(!loan)return 21;
+        resident0=loan.handle();
+    }
+    const double patch_a=27.,patch_b=39.;
+    if(!library.write_region(101,16,&patch_a,sizeof(double)) ||
+       !library.write_region(101,32,&patch_b,sizeof(double)))return 22;
+    const auto before=library.stats().vram[0];
+    {
+        auto loan=library.lease_gpu_region(101,0,16,sizeof(double));
+        double observed{};
+        if(!loan || loan.handle()!=resident0 ||
+           !gpu0->copy_from_backend(loan.handle(),16,&observed,sizeof(observed)) || observed!=patch_a)return 23;
+    }
+    if(library.resident_bytes(101,0)!=initial.size()*sizeof(double) ||
+       library.stats().vram[0].resident_bytes!=before.resident_bytes)return 24;
+    {
+        auto loan=library.lease_gpu_region(101,1,32,sizeof(double));
+        double observed{};
+        if(!loan || !gpu1->copy_from_backend(loan.handle(),32,&observed,sizeof(observed)) || observed!=patch_b)return 25;
+    }
+    {
+        auto loan=library.lease_gpu(101,0);
+        double observed{};
+        if(!loan || loan.handle()!=resident0 || !gpu0->copy_from_backend(loan.handle(),32,&observed,sizeof(observed)) ||
+           observed!=patch_b)return 26;
+    }
+    {
+        auto a=library.lease_gpu_region(101,0,16,sizeof(double));
+        auto b=library.lease_gpu_region(101,1,32,sizeof(double));
+        const double patch_c=51.;
+        if(!a || !b || library.write_region(101,16,&patch_c,sizeof(double)) ||
+           !library.write_region(101,48,&patch_c,sizeof(double)))return 27;
+    }
+    const std::uint64_t scattered_indices[]{13,9,10,13};
+    const double scattered_values[]{71.,72.,73.,74.};
+    if(!library.scatter(101,scattered_indices,4,scattered_values,sizeof(double)))return 28;
+    {
+        auto loan=library.lease_gpu_region(101,0,9*sizeof(double),2*sizeof(double));
+        double observed[2]{};
+        if(!loan || loan.handle()!=resident0 ||
+           !gpu0->copy_from_backend(loan.handle(),9*sizeof(double),observed,sizeof(observed)) ||
+           observed[0]!=72. || observed[1]!=73.)return 29;
+    }
+    {
+        auto loan=library.lease_gpu_region(101,1,13*sizeof(double),sizeof(double));
+        double observed{};
+        if(!loan || !gpu1->copy_from_backend(loan.handle(),13*sizeof(double),&observed,sizeof(observed)) || observed!=74.)return 30;
+    }
     {
         auto lease=library.lease_gpu(101,1,true);
         if(!lease)return 19;

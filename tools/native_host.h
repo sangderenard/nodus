@@ -10,11 +10,32 @@
 //   --canvas PATH (host mode)  --rate F (60)  --ticks N  --acquire PREFIX:CAPACITY[:LOAN_TICKS]  (repeatable)
 //   --compile-host PREFIX:HOST_ID:JOBS_DIR  --compile-python EXE  --turing-root DIR  --module-library-root DIR
 //   --prebuilt-tools NODUSPKG  register a tools-only binary package before loading the canvas (repeatable)
+//   --port-shift N      moves every fixed port this instance listens on by N, so it can run beside another of the same canvas
+//   --row-library PATH  load a row library before the canvas, so its rows come from it (repeatable)
 //   --compile-adopt  --cron PREFIX:ENGINE_ID:JOBS_DIR  --link-host ID:PREFIX:PORT:KEYFILE  (repeatable)
 //   --console-port N  --console-token-file PATH   the canvas console on 127.0.0.1 (tools/native_console.h; 0: the system
 //                     picks the port, reported as console_port in the ready line)
 //   --offscreen   no window: no SDL video and no GL. The rasterizer draws only when something asks for a frame.
+//   --save-state-on-exit   save current canvas state on orderly host shutdown, even without a topology change.
 //   --nodus-root DIR   the Nodus checkout the compile host builds against (default: this build's source tree)
+//   --open-link ID:PREFIX:PORT:KEYFILE   a link declared in the canvas once it is loaded, unless the canvas has it already
+//   --open-routed-link ID:PREFIX:PORT:KEYFILE   the same, and its line is kept in the front's route map (--link-route-map)
+//   --keep-link ID:TRANSPORT:HOST:PORT:PREFIX:KEYFILE   a link this side dials and dials again whenever it closes; TRANSPORT
+//   is ws, wss, udp-host or udp-dialer (nodus_headless_open_link_dial)
+//   --hub-offer HUB:ID:TRANSPORT:HOST:PORT   the peer of link HUB may have link ID, dialed there; TRANSPORT is ws, wss or udp
+//   --hub-cable HUB:ID:OFFERED   opens link ID here as the one the peer of link HUB offers as OFFERED: no address, no key
+//   (nodus_headless_hub_offer, nodus_headless_hub_cable; both are saved with the canvas)
+//   --link-options ID:PACK:REPAIR:SEAL   what link ID does to what it carries (nodus_headless_set_link_options)
+//   --offer-worker ID:FILE.json   offers this machine's processors on link ID for the laws FILE lists: one program, or a
+//   list of them, each {id, library, entry, inputs, outputs[, concurrent]} with the library beside the file
+//   --offer-rows ID:FOLDER   lets the peer of link ID send rows as source, compiled here into FOLDER by the nodus_row_build
+//   beside this program, and run them (nodus_headless_offer_rows)
+//   --new-canvas   starts from an empty canvas when the --canvas file does not exist yet
+//   --fuse-itself CHECKOUT  gets the table that compiles it, from its first seconds on (nodus_headless_fuse_itself)
+//   --fuse-hold NAME        a table whose name begins so stands still while a group is timed; may be repeated
+//   --serve-graph PORT      serves this graph's page, and those of the instances it looks at, on 127.0.0.1 (nodus_headless_serve_graph)
+//   --share-graph ID   lets the peer of link ID look at this graph   --view-graph ID:PERIOD_MS:NAME   shows that peer's
+//   graph in this one's report under NAME (include/graph_peer.h); both are saved with the canvas
 //   --link-route-map PATH   the front's route map (RewriteMap txt:): a routed LINK_HOST of the canvas writes its line there
 // Links are declared in the canvas (LINK_HOST records, nodus_headless_abi.h) and restored as it loads; --link-host
 // registers one for this run only, as run_canvas did.
@@ -24,13 +45,17 @@
 
 #include "native_console.h"
 #include "nodus_headless_abi.h"
+#include "nodus_shell_contract.h"
+#include "kernel_vulkan_runner.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -66,7 +91,8 @@ inline std::mutex& raster_mutex() { static std::mutex m; return m; }
 struct Acquire { std::string prefix; int32_t capacity = 0; uint64_t loan = 0; };   // loan 0: the native default (60)
 struct CompileHost { std::string prefix; uint64_t id = 0; std::string jobs; };
 struct Cron { std::string prefix; uint64_t engine = 0; std::string jobs; };
-struct LinkHost { std::string id, prefix; uint16_t port = 0; std::string key_file; };
+struct LinkHost { std::string id, prefix; uint16_t port = 0; std::string key_file; bool routed = false; };
+struct LinkDial { std::string id, transport, host; uint16_t port = 0; std::string prefix, key_file; };
 
 struct Options {
     bool enabled = false;                 // --canvas given
@@ -76,14 +102,32 @@ struct Options {
     std::vector<Acquire> acquires;
     std::vector<CompileHost> compile_hosts;
     std::vector<Cron> crons;
-    std::vector<LinkHost> link_hosts;
+    std::vector<LinkHost> link_hosts, open_links;
+    std::vector<LinkDial> keep_links;
+    struct HubOffer { std::string hub, id, transport, host; uint16_t port = 0; };
+    struct HubCable { std::string hub, id, offered; };
+    struct LinkOptions { std::string id; int v[3]; };
+    std::vector<LinkOptions> link_options;
+    std::vector<HubOffer> hub_offers;
+    std::vector<HubCable> hub_cables;
+    std::vector<std::pair<std::string, std::string>> offer_rows;      // link id, the folder rows are built in
+    std::string beside;                                               // the folder this program stands in
+    std::vector<std::pair<std::string, std::string>> offer_workers;   // link id, the file naming the laws
+    std::vector<std::string> share_graphs;
+    std::string fuse_itself, fuse_hold;
+    int serve_graph = 0;
+    struct ViewGraph { std::string id, name; int period_ms; };
+    std::vector<ViewGraph> view_graphs;
     std::vector<std::string> prebuilt_tool_packages;
+    std::vector<std::string> row_libraries;
     std::string compile_python, turing_root, module_library_root, nodus_root = NODUS_REPO_ROOT;
     bool compile_adopt = false;
     std::string link_route_map;           // --link-route-map: the front's route map for routed links (LINK_HOST flag 1)
     long long console_port = -1;          // --console-port (0: the system picks); -1: no console
     std::string console_token_file;
     bool offscreen = false;
+    bool save_state_on_exit=false;
+    bool new_canvas = false;
 };
 
 namespace detail {
@@ -164,17 +208,21 @@ inline std::string json_string(const std::string& s) {
 // with run_canvas's message; the caller prints it and exits 2.
 inline bool parse(int argc, char** argv, Options& o) {
     static const std::set<std::string> kValued = {"--canvas", "--rate", "--ticks", "--acquire", "--compile-host", "--cron",
-        "--link-host", "--compile-python", "--turing-root", "--module-library-root", "--console-port", "--console-token-file",
-        "--nodus-root", "--link-route-map", "--prebuilt-tools"};
-    static const std::set<std::string> kFlags = {"--compile-adopt", "--offscreen"};
+        "--link-host", "--open-link", "--open-routed-link", "--keep-link", "--hub-offer", "--hub-cable", "--link-options", "--offer-worker", "--offer-rows", "--fuse-itself", "--fuse-hold", "--serve-graph", "--share-graph", "--view-graph", "--compile-python", "--turing-root", "--module-library-root", "--console-port", "--console-token-file",
+        "--nodus-root", "--link-route-map", "--prebuilt-tools", "--row-library", "--port-shift"};
+    static const std::set<std::string> kFlags = {"--compile-adopt", "--offscreen","--save-state-on-exit", "--new-canvas"};
     bool any = false;
+    if (argc > 0 && argv[0]) o.beside = std::filesystem::absolute(argv[0]).parent_path().string();
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i] ? argv[i] : "", value;
         const size_t eq = arg.find('=');
         std::string name = arg.substr(0, eq);
         if (kFlags.count(name)) {
             if (eq != std::string::npos) throw std::invalid_argument(name + " takes no value");
-            if (name == "--compile-adopt") o.compile_adopt = true; else o.offscreen = true;
+            if (name == "--compile-adopt") o.compile_adopt = true;
+            else if(name=="--save-state-on-exit")o.save_state_on_exit=true;
+            else if (name == "--new-canvas") o.new_canvas = true;
+            else o.offscreen = true;
             continue;
         }
         if (!kValued.count(name)) continue;   // the shell's own options are read by the shell
@@ -189,6 +237,52 @@ inline bool parse(int argc, char** argv, Options& o) {
         else if (name == "--compile-host") o.compile_hosts.push_back(detail::parse_engine<CompileHost>(value, "--compile-host", "HOST_ID"));
         else if (name == "--cron") o.crons.push_back(detail::parse_engine<Cron>(value, "--cron", "ENGINE_ID"));
         else if (name == "--link-host") o.link_hosts.push_back(detail::parse_link_host(value));
+        else if (name == "--open-link") o.open_links.push_back(detail::parse_link_host(value));
+        else if (name == "--open-routed-link") { o.open_links.push_back(detail::parse_link_host(value)); o.open_links.back().routed = true; }
+        else if (name == "--keep-link") {
+            const auto p = detail::split_first(value, 5);
+            if (p.size() != 6 || p[5].empty() || !detail::digits(p[3]) || std::stoull(p[3]) == 0 || std::stoull(p[3]) > 65535)
+                throw std::invalid_argument("--keep-link expects ID:TRANSPORT:HOST:PORT:PREFIX:KEYFILE, got '" + value + "'");
+            o.keep_links.push_back({p[0], p[1], p[2], uint16_t(std::stoull(p[3])), p[4], p[5]});
+        }
+        else if (name == "--hub-offer") {
+            const auto p = detail::split_first(value, 4);
+            if (p.size() != 5 || !detail::digits(p[4]) || std::stoull(p[4]) == 0 || std::stoull(p[4]) > 65535)
+                throw std::invalid_argument("--hub-offer expects HUB:ID:TRANSPORT:HOST:PORT, got '" + value + "'");
+            o.hub_offers.push_back({p[0], p[1], p[2], p[3], uint16_t(std::stoull(p[4]))});
+        }
+        else if (name == "--hub-cable") {
+            const auto p = detail::split_first(value, 2);
+            if (p.size() != 3) throw std::invalid_argument("--hub-cable expects HUB:ID:OFFERED, got '" + value + "'");
+            o.hub_cables.push_back({p[0], p[1], p[2]});
+        }
+        else if (name == "--link-options") {
+            const auto p = detail::split_first(value, 3);
+            Options::LinkOptions l;
+            if (p.size() != 4) throw std::invalid_argument("--link-options expects ID:PACK:REPAIR:SEAL, got '" + value + "'");
+            l.id = p[0];
+            for (int i = 0; i < 3; ++i) l.v[i] = std::stoi(p[size_t(i) + 1]);
+            o.link_options.push_back(l);
+        }
+        else if (name == "--offer-worker") {
+            const auto p = detail::split_first(value, 1);
+            if (p.size() != 2 || p[0].empty() || p[1].empty()) throw std::invalid_argument("--offer-worker expects ID:FILE, got '" + value + "'");
+            o.offer_workers.push_back({p[0], p[1]});
+        }
+        else if (name == "--offer-rows") {
+            const auto p = detail::split_first(value, 1);
+            if (p.size() != 2 || p[0].empty() || p[1].empty()) throw std::invalid_argument("--offer-rows expects ID:FOLDER, got '" + value + "'");
+            o.offer_rows.push_back({p[0], p[1]});
+        }
+        else if (name == "--fuse-itself") o.fuse_itself = value;
+        else if (name == "--serve-graph") o.serve_graph = std::stoi(value);
+        else if (name == "--fuse-hold") o.fuse_hold += value + "\n";
+        else if (name == "--share-graph") o.share_graphs.push_back(value);
+        else if (name == "--view-graph") {
+            const size_t a = value.find(':'), b = a == std::string::npos ? a : value.find(':', a + 1);
+            if (b == std::string::npos || !a || b + 1 == value.size()) throw std::invalid_argument("--view-graph expects ID:PERIOD_MS:NAME, got '" + value + "'");
+            o.view_graphs.push_back({value.substr(0, a), value.substr(b + 1), std::stoi(value.substr(a + 1, b - a - 1))});
+        }
         else if (name == "--compile-python") o.compile_python = value;
         else if (name == "--turing-root") o.turing_root = value;
         else if (name == "--module-library-root") o.module_library_root = value;
@@ -196,10 +290,18 @@ inline bool parse(int argc, char** argv, Options& o) {
         else if (name == "--console-port") o.console_port = std::stoll(value);
         else if (name == "--link-route-map") o.link_route_map = value;
         else if (name == "--prebuilt-tools") o.prebuilt_tool_packages.push_back(value);
+        else if (name == "--row-library") o.row_libraries.push_back(value);
+        else if (name == "--port-shift") {
+#if defined(_WIN32)
+            _putenv_s("NODUS_PORT_SHIFT", value.c_str());
+#else
+            setenv("NODUS_PORT_SHIFT", value.c_str(), 1);
+#endif
+        }
         else o.console_token_file = value;
     }
     if (!o.enabled) {
-        if (any || o.compile_adopt || o.offscreen) throw std::invalid_argument("host options need --canvas");
+        if (any || o.compile_adopt || o.offscreen || o.save_state_on_exit) throw std::invalid_argument("host options need --canvas");
         return false;
     }
     if (!(o.rate > 0.0)) throw std::invalid_argument("--rate must be positive");
@@ -270,10 +372,14 @@ public:
             if (!o_.link_route_map.empty()) nodus_headless_set_link_route_map(o_.link_route_map.c_str());   // before LINK_HOST loads
             g_ = nodus_headless_create();
             if (!g_) throw std::runtime_error("native graph creation failed");
+            if(const char* graph=std::getenv("HOUSE_RUN_GRAPH");graph&&*graph)
+                graph_report_=nodus_headless_graph_report_begin(g_,graph,std::getenv("HOUSE_RUN_ID"),std::getenv("HOUSE_RUN_LABEL"))!=0;
             for (const auto& package : o_.prebuilt_tool_packages) {
                 if (!nodus_headless_ingest_prebuilt_tools(g_, package.c_str()))
                     throw std::runtime_error("prebuilt tool package refused: " + package);
             }
+            for (const auto& library : o_.row_libraries)
+                if (!nodus_headless_load_row_library(library.c_str(), nullptr, 0)) throw std::runtime_error("row library refused: " + library);
             if (!nodus_headless_set_scheduler_mode(g_, 1)) throw std::runtime_error("native scheduler mode refused");
             for (const auto& a : o_.acquires) {
                 const int32_t ok = a.loan ? nodus_headless_acquire_contract_pair_with_loan(a.prefix.c_str(), a.capacity, a.loan)
@@ -289,7 +395,84 @@ public:
                 if (bound <= 0) throw std::runtime_error("native link host registration refused: " + l.id);
                 links_.push_back({l, bound});
             }
+            if (o_.new_canvas && !std::filesystem::exists(o_.canvas)) {
+                if (!nodus_headless_save_file(g_, o_.canvas.c_str())) throw std::runtime_error("the new canvas could not be written: " + o_.canvas);
+            }
             if (!nodus_headless_load_file(g_, o_.canvas.c_str())) throw std::runtime_error("native load failed: " + o_.canvas);
+            for (const auto& l : o_.open_links) {
+                int32_t state = 0;
+                uint64_t counts[16] = {};
+                if (nodus_headless_link_report(l.id.c_str(), &state, counts)) continue;   // recorded in the canvas
+                if (nodus_headless_open_link_host(g_, l.id.c_str(), l.prefix.c_str(), l.port, l.routed ? NODUS_LINK_ROUTE : 0, l.key_file.c_str()) <= 0)
+                    throw std::runtime_error("the link could not be opened: " + l.id);
+            }
+            for (const auto& l : o_.keep_links) {
+                int32_t state = 0;
+                uint64_t counts[16] = {};
+                if (nodus_headless_link_report(l.id.c_str(), &state, counts)) continue;   // recorded in the canvas
+                if (!nodus_headless_open_link_dial(g_, l.id.c_str(), l.transport.c_str(), l.host.c_str(), l.port, l.prefix.c_str(), l.key_file.c_str()))
+                    throw std::runtime_error("the link could not be opened: " + l.id);
+            }
+            for (const auto& h : o_.hub_offers)
+                if (!nodus_headless_hub_offer(g_, h.hub.c_str(), h.id.c_str(), h.transport.c_str(), h.host.c_str(), h.port))
+                    throw std::runtime_error("link " + h.id + " could not be offered on hub " + h.hub);
+            for (const auto& h : o_.hub_cables)
+                if (!nodus_headless_hub_cable(g_, h.hub.c_str(), h.id.c_str(), h.offered.c_str()))
+                    throw std::runtime_error("link " + h.id + " could not be opened over hub " + h.hub);
+            for (const auto& l : o_.link_options)
+                if (!nodus_headless_set_link_options(l.id.c_str(), l.v[0], l.v[1], l.v[2])) throw std::runtime_error("link " + l.id + " cannot take these options");
+            for (const auto& [link, file] : o_.offer_workers) {
+                std::ifstream in(file, std::ios::binary);
+                const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                nodus::console::Json laws;
+                if (!nodus::console::Parser(text).parse(laws)) throw std::runtime_error("no list of laws could be read from " + file);
+                if (laws.t != nodus::console::Json::T::Arr) { auto list = nodus::console::Json::array(); list.a.push_back(laws); laws = list; }
+                nodus::console::offer_worker(g_, link, nodus::console::Json::object().set("programs", laws),
+                                             std::filesystem::absolute(file).parent_path().string());
+            }
+            for (const auto& [link, folder] : o_.offer_rows) {
+#if defined(_WIN32)
+                const auto builder = std::filesystem::path(o_.beside) / "nodus_row_build.exe";
+#else
+                const auto builder = std::filesystem::path(o_.beside) / "nodus_row_build";
+#endif
+                if (!nodus_headless_offer_rows(g_, link.c_str(), folder.c_str(), builder.string().c_str(), 0))
+                    throw std::runtime_error("rows could not be offered on link " + link + " (is " + builder.string() + " there?)");
+            }
+            if (!o_.fuse_itself.empty()) {
+#if defined(_WIN32)
+                const auto builder = std::filesystem::path(o_.beside) / "nodus_row_build.exe";
+#else
+                const auto builder = std::filesystem::path(o_.beside) / "nodus_row_build";
+#endif
+                char why[512]{};
+                if (nodus_headless_fuse_itself(g_, o_.fuse_itself.c_str(), builder.generic_string().c_str(), o_.fuse_hold.c_str(), why, sizeof(why)) < 0)
+                    throw std::runtime_error(std::string("the canvas cannot fuse itself: ") + why);
+            }
+            if (o_.serve_graph) {
+                char why[512]{};
+                if (nodus_headless_serve_graph(g_, o_.serve_graph, why, sizeof(why)) < 0) throw std::runtime_error(std::string("the graph's page cannot be served: ") + why);
+            }
+            for (const auto& id : o_.share_graphs)
+                if (!nodus_headless_share_graph(g_, id.c_str())) throw std::runtime_error("the graph could not be shared on link " + id);
+            for (const auto& v : o_.view_graphs)
+                if (!nodus_headless_view_graph(g_, v.id.c_str(), v.name.c_str(), v.period_ms))
+                    throw std::runtime_error("the graph on link " + v.id + " could not be looked at");
+            clock_port_=nodus::shell::find_port(g_,nodus_shell_clock);
+            gpu_port_=nodus::shell::find_port(g_,nodus_shell_gpu);
+            if(gpu_port_) {
+                // The same physical adapter enumeration used by the native Vulkan backend.
+                // Merely report a device capability. The placed library still chooses work placement.
+                std::vector<nodus::kernels::VulkanDeviceInfo> devices;
+                if(nodus::kernels::enumerate_vulkan_devices(&devices,nullptr)) {
+                    const auto found=std::find_if(devices.begin(),devices.end(),[](const auto& d){return d.compute;});
+                    if(found!=devices.end()) {
+                        std::snprintf(gpu_.adapter,sizeof(gpu_.adapter),"%s",found->name.c_str());
+                        gpu_.vendor=found->vendor_id;gpu_.device=found->device_id;
+                    }
+                }
+                if(!gpu_.adapter[0])std::fprintf(stderr,"nodus: no native GPU adapter was enumerated for shell.gpu\n");
+            }
             check_edges();
             try {
                 for (const auto& c : o_.compile_hosts) {
@@ -326,6 +509,7 @@ public:
             ready_line(cron.str());
             return 0;
         } catch (const std::exception& e) {
+            if(graph_report_&&g_)nodus_headless_graph_report_finish(g_,0);
             std::fprintf(stderr, "nodus: %s\n", e.what());
             std::fflush(stderr);
             return 2;
@@ -337,8 +521,17 @@ public:
         const auto period = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(1.0 / o_.rate));
         const double dt = 1.0 / o_.rate;
         auto next = std::chrono::steady_clock::now();
+        const auto start=next;
         auto save_after = next;
         while (!stop_requested().load() && (o_.ticks < 0 || ticks_ < o_.ticks)) {
+            if(gpu_port_ && !gpu_sent_ && gpu_.adapter[0])
+                gpu_sent_=nodus_headless_canvas_port_publish(gpu_port_,nodus_shell_gpu,&gpu_,sizeof(gpu_))!=0;
+            if(clock_port_) {
+                NodusShellClock clock{};
+                clock.unix_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+                clock.monotonic_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count();
+                nodus_headless_canvas_port_publish(clock_port_,nodus_shell_clock,&clock,sizeof(clock));
+            }
             if (!nodus_headless_step(g_, dt)) { std::fprintf(stderr, "nodus: native graph step failed\n"); failed_ = true; break; }
             ++ticks_;
             if (console_) console_->service();   // the console's views and ACTIONs, between steps
@@ -359,7 +552,10 @@ public:
             if (!nodus_headless_detach_cron(prefix.c_str(), engine)) std::fprintf(stderr, "nodus: native cron detach refused: %s\n", prefix.c_str());
         for (const auto& [prefix, id] : attached_)
             if (!nodus_headless_detach_compile_host(prefix.c_str(), id)) std::fprintf(stderr, "nodus: native compile host detach refused: %s\n", prefix.c_str());
-        if (canvas_changed().load()) save();
+        if (canvas_changed().load() || o_.save_state_on_exit) {
+            if(!save()&&o_.save_state_on_exit)failed_=true;
+        }
+        if(graph_report_)nodus_headless_graph_report_finish(g_,failed_?0:1);
         nodus_headless_destroy(g_);
         g_ = nullptr;
         if (console_) console_->close();   // after the graph, as run_canvas closes its console
@@ -430,15 +626,22 @@ private:
         std::fprintf(out_, "%s\n", s.str().c_str());
         std::fflush(out_);
     }
-    void save() {
+    bool save() {
         canvas_changed().store(false);
-        if (!nodus_headless_save_file(g_, o_.canvas.c_str())) std::fprintf(stderr, "nodus: native save failed: %s\n", o_.canvas.c_str());
+        if(nodus_headless_save_file(g_,o_.canvas.c_str()))return true;
+        std::fprintf(stderr,"nodus: native save failed: %s\n",o_.canvas.c_str());
+        return false;
     }
 
     Options o_;
     std::unique_ptr<nodus::console::Server> console_;
     uint16_t console_port_ = 0;
     NodusHeadlessGraph* g_ = nullptr;
+    NodusHeadlessGraph* clock_port_=nullptr;
+    NodusHeadlessGraph* gpu_port_=nullptr;
+    NodusShellGpu gpu_{};
+    bool gpu_sent_=false;
+    bool graph_report_=false;
     FILE* out_ = nullptr;
     long long ticks_ = 0;
     bool failed_ = false;

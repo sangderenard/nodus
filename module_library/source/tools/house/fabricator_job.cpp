@@ -25,13 +25,22 @@ template <std::size_t N> void put(char (&text)[N], const std::string& value) {
 class FabricatorJobRow final : public ITool {
 public:
     const char* id_cstr() const noexcept override { return "fabricator_job"; }
-    // Settings: FabricatorJobSettings (magic 'FJOB', version 1).
-    bool serialize(OutputArchive& out) const override { return s_.serialize(out); }
+    // The field remains the machine's actual stock. Keep its most recent
+    // completed row balance with the exact jobs that have already drawn it.
+    bool serialize(OutputArchive& out) const override {
+        auto saved=s_;
+        saved.stock=stock_;saved.queued.assign(queue_.begin(),queue_.end());
+        saved.done.assign(done_.begin(),done_.end());saved.reports.assign(reports_.begin(),reports_.end());
+        if(running_){saved.running=1;saved.active=running_->order;saved.remaining=running_->remaining;}
+        else {saved.running=0;saved.active={};saved.remaining=0.;}
+        saved.clock=clock_;saved.have_clock=have_clock_;saved.finished=finished_;
+        return saved.serialize(out);
+    }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};
         FabricatorJobSettings s;
-        std::uint64_t n{};
-        if (!house::open_settings(r, house::magic("FJOB"), 1) || !r(s.stock_field)(s.lanes)(n).ok || n > 4096 || s.stock_field.empty() ||
+        std::uint64_t n{};std::uint32_t magic{},version{};
+        if (!r(magic)(version).ok||magic!=house::magic("FJOB")||version<1||version>2||!r(s.stock_field)(s.lanes)(n).ok || n > 4096 || s.stock_field.empty() ||
             s.lanes.size() > 4096)
             return false;
         for (std::uint64_t i = 0; i < n; ++i) {
@@ -60,6 +69,17 @@ public:
             for (const auto* list : {&recipe.requires_, &recipe.produces})
                 for (const auto& stock : *list)
                     if (!lane_known(stock.lane) || !std::isfinite(stock.count) || stock.count < 0.) return false;
+        }
+        if(version>=2) {
+            if(!r(s.stock)(s.queued)(s.done)(s.reports)(s.active)(s.remaining)(s.clock)(s.running)(s.have_clock)(s.finished).ok||
+                (!s.stock.empty()&&s.stock.size()!=s.lanes.size())||s.queued.size()>fabricator_job_queue_max||
+                s.done.size()>fabricator_job_queue_max||s.reports.size()>fabricator_job_report_max||s.running>1||s.have_clock>1||
+                !std::isfinite(s.remaining)||s.remaining<0.||!std::isfinite(s.clock))return false;
+            const auto known=[&](const FabricatorOrder& order) {
+                return std::any_of(s.recipes.begin(),s.recipes.end(),[&](const auto& recipe){return recipe.name==text_of(order.recipe);})&&
+                    order.count>=1&&order.count<=fabricator_batch_jobs_max&&std::isfinite(order.cost)&&order.cost>=0.&&std::isfinite(order.seconds);
+            };
+            if((s.running&&!known(s.active))||!std::ranges::all_of(s.queued,known))return false;
         }
         s_ = std::move(s);
         reset();
@@ -98,14 +118,23 @@ public:
         have_clock_ = have_clock;
 
         auto* stock = table_doubles(context, s_.stock_field.c_str(), s_.lanes.size());
+        if(restore_stock_) {
+            if(!stock){context.succeeded=false;return;}
+            std::ranges::copy(stock_,stock);restore_stock_=false;
+        }
+        // Reports and completions are held under their own FIFO pressure. A
+        // connected report wire is lossless, including refusal receipts.
+        const bool report_connected=!ports.connected||ports.connected(ports.host,3);
+        const auto report_room=[&](){return !report_connected||reports_.size()<fabricator_job_report_max;};
+        const auto report_job=[&](const FabricatorJobReport& report){if(report_connected)reports_.push_back(report);};
 
         // Orders.
-        for (FabricatorOrder order{}; ports.consume(ports.host, 0, &order, sizeof(order), &used);) {
+        for (FabricatorOrder order{}; report_room()&&ports.consume(ports.host, 0, &order, sizeof(order), &used);) {
             if (used != sizeof(order)) continue;
             order.recipe[sizeof(order.recipe) - 1] = 0;
             const auto recipe = std::find_if(s_.recipes.begin(), s_.recipes.end(), [&](const auto& r) { return r.name == order.recipe; });
             const char* refusal = recipe == s_.recipes.end() ? "unknown recipe" : queue_.size() >= fabricator_job_queue_max ? "queue full" :
-                                  (!std::isfinite(order.cost) || order.cost < 0. || order.count < 1 || order.count > fabricator_batch_jobs_max) ? "bad order" :
+                                  (!std::isfinite(order.cost) || order.cost < 0. || !std::isfinite(order.seconds) || order.count < 1 || order.count > fabricator_batch_jobs_max) ? "bad order" :
                                   (order.cost > 0. && recipe->cost_lane.empty()) ? "no cost lane" : nullptr;
             FabricatorJobReport report{};
             report.ticket = order.ticket;
@@ -117,38 +146,45 @@ public:
                 put(report.text, order.recipe);
                 queue_.push_back(order);
             }
-            reports_.push_back(report);
+            report_job(report);
         }
 
         // The running job, or the next one: it takes its stock when it starts.
-        while (!running_ && !queue_.empty()) {
+        while (!running_ && !queue_.empty()&&report_room()) {
             const auto order = queue_.front();
             queue_.pop_front();
             const auto& recipe = *std::find_if(s_.recipes.begin(), s_.recipes.end(), [&](const auto& r) { return r.name == text_of(order.recipe); });
+            const double duration=(order.seconds>=0.?order.seconds:recipe.seconds)*double(order.count);
             std::map<std::size_t, double> need;
             for (const auto& item : recipe.requires_) need[lane_of(item.lane)] += item.count * double(order.count);
             if (order.cost > 0.) need[lane_of(recipe.cost_lane)] += order.cost;
-            std::string short_lane;
+            std::string short_lane,invalid_lane;
             for (const auto& [lane, count] : need)
-                if (!stock || stock[lane] + 1e-9 < count) { short_lane = s_.lanes[lane]; break; }
+                if (!std::isfinite(count)||!stock||!std::isfinite(stock[lane])||stock[lane]<0.) {invalid_lane=s_.lanes[lane];break;}
+                else if(stock[lane]+1e-9<count) {short_lane=s_.lanes[lane];break;}
             FabricatorJobReport report{};
             report.ticket = order.ticket;
-            if (!short_lane.empty() || (!stock && !need.empty())) {
+            if (!std::isfinite(duration)||!short_lane.empty() || !invalid_lane.empty() || (!stock && !need.empty())) {
                 report.kind = FabricatorJobReport::refused;
-                put(report.text, short_lane.empty() ? "no stock field" : "short of " + short_lane);
-                reports_.push_back(report);
+                put(report.text,!std::isfinite(duration)?"invalid duration":!invalid_lane.empty()?"invalid stock "+invalid_lane:short_lane.empty()?"no stock field":"short of "+short_lane);
+                report_job(report);
                 continue;
             }
-            for (const auto& [lane, count] : need) stock[lane] -= count;
-            running_ = Running{order, &recipe, (order.seconds >= 0. ? order.seconds : recipe.seconds) * double(order.count)};
+            for (const auto& [lane, count] : need) stock[lane] = std::max(0.,stock[lane]-count);
+            running_ = Running{order, &recipe, duration};
         }
         if (running_) {
-            running_->remaining -= elapsed;
-            if (running_->remaining <= 0.) {
+            running_->remaining=std::max(0.,running_->remaining-elapsed);
+            if (running_->remaining == 0.&&report_room()&&done_.size()<fabricator_job_queue_max) {
                 const auto& order = running_->order;
                 const auto& recipe = *running_->recipe;
-                if (stock)
-                    for (const auto& item : recipe.produces) stock[lane_of(item.lane)] += item.count * double(order.count);
+                std::map<std::size_t,double> produced;
+                for(const auto& item:recipe.produces)produced[lane_of(item.lane)]+=item.count*double(order.count);
+                bool valid_stock=true;
+                for(const auto& [lane,count]:produced)
+                    if(!stock||!std::isfinite(stock[lane])||stock[lane]<0.||!std::isfinite(stock[lane]+count))valid_stock=false;
+                if(!valid_stock){if(stock)stock_.assign(stock,stock+s_.lanes.size());context.succeeded=false;return;}
+                for(const auto& [lane,count]:produced)stock[lane]+=count;
                 if (!recipe.product.empty()) {
                     FabricatorJobDone done{};
                     done.ticket = order.ticket;
@@ -165,7 +201,7 @@ public:
                 report.ticket = order.ticket;
                 report.kind = FabricatorJobReport::finished;
                 put(report.text, recipe.name);
-                reports_.push_back(report);
+                report_job(report);
                 running_.reset();
                 ++finished_;
             }
@@ -174,18 +210,23 @@ public:
             done_.pop_front();
         while (!reports_.empty() && ports.can_publish(ports.host, 3, 1) && ports.publish(ports.host, 3, &reports_.front(), sizeof(FabricatorJobReport)))
             reports_.pop_front();
-        // A report nobody takes is not kept past a bounded backlog.
-        while (reports_.size() > 256) reports_.pop_front();
+        if(stock)stock_.assign(stock,stock+s_.lanes.size());
     }
 
 private:
     struct Running { FabricatorOrder order; const JobRecipe* recipe{}; double remaining{}; };
     void reset() {
-        queue_.clear();
-        reports_.clear();
-        done_.clear();
+        queue_.assign(s_.queued.begin(),s_.queued.end());
+        reports_.assign(s_.reports.begin(),s_.reports.end());
+        done_.assign(s_.done.begin(),s_.done.end());
+        stock_=s_.stock;restore_stock_=!stock_.empty();
         running_.reset();
-        have_clock_ = false;
+        if(s_.running) {
+            const auto recipe=std::find_if(s_.recipes.begin(),s_.recipes.end(),[&](const auto& item){return item.name==text_of(s_.active.recipe);});
+            running_=Running{s_.active,&*recipe,s_.remaining};
+        }
+        clock_=s_.clock;have_clock_=s_.have_clock;finished_=s_.finished;
+        s_.stock.clear();s_.queued.clear();s_.done.clear();s_.reports.clear();s_.running=0;
     }
     std::size_t lane_of(const std::string& lane) const {
         return std::size_t(std::find(s_.lanes.begin(), s_.lanes.end(), lane) - s_.lanes.begin());
@@ -196,8 +237,9 @@ private:
     std::deque<FabricatorJobReport> reports_;
     std::deque<FabricatorJobDone> done_;
     std::optional<Running> running_;
+    std::vector<double> stock_;
     double clock_{};
-    bool have_clock_{};
+    bool have_clock_{},restore_stock_{};
     std::uint64_t finished_{};
 };
 } // namespace

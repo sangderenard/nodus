@@ -75,19 +75,19 @@ inline constexpr std::size_t cabinet_index_count = 7, cabinet_max_encoded = 768,
 enum class StockFamily : std::uint32_t { metal, wood, wafer, filament, wire, laminate, count };
 inline const char* cabinet_property_name(std::uint32_t family, std::size_t slot) {
     static const char* const names[std::size_t(StockFamily::count)][cabinet_props] = {
-        {"yield_mpa", "tensile_mpa", "elongation_pct", "hardness_hb", "grain_size_um", "density_kg_m3", "youngs_gpa", ""},
-        {"moisture_pct", "density_kg_m3", "rings_per_25mm", "youngs_long_gpa", "", "", "", ""},
+        {"yield_mpa", "tensile_mpa", "elongation_pct", "hardness_hb", "grain_size_um", "density_kg_m3", "youngs_gpa", "conductivity_w_m_k"},
+        {"moisture_pct", "density_kg_m3", "rings_per_25mm", "youngs_long_gpa", "youngs_radial_gpa", "youngs_tangential_gpa", "shear_rt_gpa", "cutting_energy_j_m3"},
         {"resistivity_ohm_cm", "thickness_um", "diameter_mm", "orientation_miller", "bow_um", "", "", ""},
-        {"diameter_mm", "density_kg_m3", "tensile_mpa", "melt_c", "moisture_ppm", "", "", ""},
-        {"conductor_diameter_mm", "resistance_ohm_per_m", "tensile_mpa", "elongation_pct", "conductivity_pct_iacs", "", "", ""},
-        {"thickness_mm", "dielectric_constant", "loss_tangent", "glass_transition_c", "copper_oz", "", "", ""}};
+        {"diameter_mm", "density_kg_m3", "tensile_mpa", "melt_c", "moisture_ppm", "bulk_youngs_gpa", "bulk_elongation_pct", "conductivity_w_m_k"},
+        {"conductor_diameter_mm", "resistance_ohm_per_m", "tensile_mpa", "elongation_pct", "conductivity_pct_iacs", "copper_bulk_density_kg_m3", "copper_bulk_youngs_gpa", ""},
+        {"thickness_mm", "dielectric_constant", "loss_tangent", "glass_transition_c", "copper_oz", "density_kg_m3", "youngs_gpa", "conductivity_w_m_k"}};
     return family < std::uint32_t(StockFamily::count) && slot < cabinet_props ? names[family][slot] : "";
 }
 
-// A unit or a stock item, as a record. Plain bytes: it travels on wires and is the settings of cabinet_load.
+// A unit or a stock item, as a record. This prefix is the original unit register wire and cabinet file layout.
 // A stock record: make the mill or supplier, model the material key, version its form (sheet, spool...), lot its heat,
 // batch the delivery, serial 0, made the game time it arrived, quantity how much; `descr` names species, polymer, ...
-struct CabinetRecord {
+struct CabinetRecordV1 {
     std::int64_t ticket{};
     std::uint32_t kind{};               // 1 unit, 2 stock
     std::uint32_t family{};             // stock: StockFamily
@@ -101,11 +101,24 @@ struct CabinetRecord {
     double fraction[cabinet_elements]{};
     double prop[cabinet_props]{};
 };
-struct StockArrival {
+enum class StockDimension : std::size_t { thickness, width, length, leg_a, leg_b, side, wall, diameter, mass_kg, count };
+inline constexpr std::size_t stock_dimensions = std::size_t(StockDimension::count);
+// Dimensions in metres, except mass_kg. Zero means the dimension is inapplicable or unknown.
+struct StockDetails {
+    char form_key[40]{}, unit[24]{}, grade[32]{}, marking[32]{};
+    std::array<double, stock_dimensions> dimensions{};
+};
+struct CabinetRecord : CabinetRecordV1 {
+    StockDetails stock{};
+};
+struct StockArrivalV1 {
     std::int64_t ticket{};
     double received{};                  // game time
     double quantity{};
     char material[32]{}, heat[24]{}, batch[24]{};
+};
+struct StockArrival : StockArrivalV1 {
+    char form_key[40]{}, object[256]{};
 };
 struct CabinetQuery {
     std::int64_t ticket{};
@@ -121,6 +134,11 @@ struct CabinetAnswer {
     std::int64_t ticket{}, result{};    // 0 a record, 1 the run ends, 2 the query is refused
     std::uint32_t index{}, total{};
     CabinetRecord record{};
+};
+struct CabinetAnswerV1 {
+    std::int64_t ticket{}, result{};
+    std::uint32_t index{}, total{};
+    CabinetRecordV1 record{};
 };
 struct CabinetReceipt {
     std::int64_t ticket{}, result{};
@@ -145,6 +163,23 @@ inline bool cabinet_token(const std::string& s) {
         return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == '+' || c == '-';
     });
 }
+inline bool cabinet_stock_key(const std::string& s) {
+    // A catalogue key can contain decimal measurements, for example a36-blank-1.2x600.
+    return !s.empty() && std::all_of(s.begin(), s.end(), [](unsigned char c) {
+        return c == '.' || cabinet_token(std::string(1, char(c)));
+    });
+}
+inline bool cabinet_stock_details_valid(const StockDetails& stock) {
+    if (!cabinet_stock_key(cabinet_text(stock.form_key)) ||
+        cabinet_text(stock.form_key).size() == sizeof(stock.form_key) ||
+        cabinet_text(stock.unit).empty() || cabinet_text(stock.unit).size() == sizeof(stock.unit) ||
+        cabinet_text(stock.grade).empty() || cabinet_text(stock.grade).size() == sizeof(stock.grade) ||
+        cabinet_text(stock.marking).empty() || cabinet_text(stock.marking).size() == sizeof(stock.marking))
+        return false;
+    return std::all_of(stock.dimensions.begin(), stock.dimensions.end(),
+                       [](double d) { return std::isfinite(d) && d >= 0.; }) &&
+           std::any_of(stock.dimensions.begin(), stock.dimensions.end(), [](double d) { return d > 0.; });
+}
 inline std::uint64_t cabinet_hash(const std::string& s) {      // FNV-1a, 64 bits
     std::uint64_t h = 1469598103934665603ull;
     for (unsigned char c : s) { h ^= c; h *= 1099511628211ull; }
@@ -167,7 +202,8 @@ inline bool cabinet_valid(const CabinetRecord& r) {
         !cabinet_token(cabinet_text(r.lot)) || !cabinet_token(cabinet_text(r.batch)) || !std::isfinite(r.made))
         return false;
     if (r.kind == cabinet_unit) return r.serial >= 1 && !cabinet_text(r.object).empty();
-    return r.serial == 0 && r.family < std::uint32_t(StockFamily::count) && std::isfinite(r.quantity);
+    return r.serial == 0 && r.family < std::uint32_t(StockFamily::count) && std::isfinite(r.quantity) && r.quantity >= 0. &&
+           (cabinet_text(r.stock.form_key).empty() || cabinet_stock_details_valid(r.stock));
 }
 
 // ---- the record encoding ------------------------------------------------------------------------------------------
@@ -189,6 +225,22 @@ inline std::size_t cabinet_encode(const CabinetRecord& r, std::uint8_t* out, std
         for (std::size_t i = 0; i < cabinet_elements; ++i) { put(r.element[i], 4); put(&r.fraction[i], 8); }
         put(&pr, 1);
         for (std::size_t i = 0; i < cabinet_props; ++i) put(&r.prop[i], 8);
+        // Stock-form extension, version 1. Older records end after the family properties.
+        if (r.stock.form_key[0]) {
+            const std::uint8_t version = 1;
+            put(&version, 1);
+            for (const auto& f : {cabinet_text(r.stock.form_key), cabinet_text(r.stock.unit),
+                                  cabinet_text(r.stock.grade), cabinet_text(r.stock.marking)}) {
+                const auto n = std::uint8_t(f.size());
+                put(&n, 1); put(f.data(), f.size());
+            }
+            std::uint16_t present{};
+            for (std::size_t i = 0; i < stock_dimensions; ++i)
+                if (r.stock.dimensions[i] > 0.) present |= std::uint16_t(1u << i);
+            put(&present, sizeof(present));
+            for (std::size_t i = 0; i < stock_dimensions; ++i)
+                if (present & (1u << i)) put(&r.stock.dimensions[i], sizeof(double));
+        }
     }
     return at > cap ? 0 : at;
 }
@@ -217,6 +269,26 @@ inline bool cabinet_decode(const std::uint8_t* in, std::size_t len, CabinetRecor
         get(&pr, 1);
         if (pr != cabinet_props) return false;
         for (std::size_t i = 0; i < cabinet_props; ++i) get(&r.prop[i], 8);
+        if (at < len) {
+            std::uint8_t version{};
+            get(&version, 1);
+            if (version != 1) return false;
+            char* const detail_fields[] = {r.stock.form_key, r.stock.unit, r.stock.grade, r.stock.marking};
+            const std::size_t detail_sizes[] = {sizeof(r.stock.form_key), sizeof(r.stock.unit),
+                                               sizeof(r.stock.grade), sizeof(r.stock.marking)};
+            for (std::size_t i = 0; i < 4; ++i) {
+                std::uint8_t n{};
+                get(&n, 1);
+                if (at > len || n >= detail_sizes[i] || at + n > len) return false;
+                get(detail_fields[i], n);
+            }
+            std::uint16_t present{};
+            get(&present, sizeof(present));
+            if (present >> stock_dimensions) return false;
+            for (std::size_t i = 0; i < stock_dimensions; ++i)
+                if (present & (1u << i)) get(&r.stock.dimensions[i], sizeof(double));
+            if (!cabinet_stock_details_valid(r.stock)) return false;
+        }
     }
     return at == len;
 }
@@ -231,16 +303,25 @@ struct MillMaterial {
     double composition_spread{0.05};                            // a fraction of each minor element's nominal
     std::array<double, cabinet_props> prop{}, spread{};         // nominal, and its fractional spread
 };
+struct MillForm {
+    std::string material, form;
+    StockDetails details{};
+};
 struct MillTable {
     std::vector<MillMaterial> materials;
+    std::vector<MillForm> forms;
     const MillMaterial* find(const std::string& key) const {
         for (const auto& m : materials) if (m.key == key) return &m;
         return nullptr;
     }
-    // The magic 'MILL', version 1: the materials with every field.
+    const MillForm* find_form(const std::string& key) const {
+        for (const auto& f : forms) if (cabinet_text(f.details.form_key) == key) return &f;
+        return nullptr;
+    }
+    // The magic 'MILL', version 2: the materials and their actual purchase forms.
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        if (!house::open_settings(w, house::magic("MILL"), 1)) return false;
+        if (!house::open_settings(w, house::magic("MILL"), 2)) return false;
         w(std::uint64_t(materials.size()));
         for (const auto& m : materials) {
             w(m.key)(m.form)(m.supplier)(m.descr)(m.family)(m.composition_spread);
@@ -248,12 +329,16 @@ struct MillTable {
             for (const auto& [symbol, fraction] : m.composition) w(symbol)(fraction);
             for (std::size_t i = 0; i < cabinet_props; ++i) w(m.prop[i])(m.spread[i]);
         }
+        w(std::uint64_t(forms.size()));
+        for (const auto& f : forms) w(f.material)(f.form)(f.details);
         return w.ok;
     }
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
         std::uint64_t n{};
-        if (!house::open_settings(r, house::magic("MILL"), 1) || !r(n).ok || n > 4096) return false;
+        std::uint32_t tag{}, version{};
+        if (!r(tag)(version)(n).ok || tag != house::magic("MILL") || (version != 1 && version != 2) || n > 4096)
+            return false;
         MillTable next;
         for (std::uint64_t i = 0; i < n; ++i) {
             MillMaterial m;
@@ -272,6 +357,16 @@ struct MillTable {
             if (!r.ok || next.find(m.key)) return false;
             next.materials.push_back(std::move(m));
         }
+        if (version == 2) {
+            if (!r(n).ok || n > 4096) return false;
+            for (std::uint64_t i = 0; i < n; ++i) {
+                MillForm f;
+                if (!r(f.material)(f.form)(f.details).ok || !next.find(f.material) || !cabinet_token(f.form) ||
+                    f.form.size() >= 16 || !cabinet_stock_details_valid(f.details) ||
+                    next.find_form(cabinet_text(f.details.form_key))) return false;
+                next.forms.push_back(std::move(f));
+            }
+        }
         *this = std::move(next);
         return true;
     }
@@ -288,16 +383,22 @@ inline std::uint64_t cabinet_mix(std::uint64_t z) {              // splitmix64's
 inline bool mill_certificate(const MillTable& mill, const StockArrival& a, CabinetRecord& out) {
     const std::string material = cabinet_text(a.material), heat = cabinet_text(a.heat), batch = cabinet_text(a.batch);
     const auto* m = mill.find(material);
-    if (!m || !cabinet_token(heat) || !cabinet_token(batch) || !(a.quantity >= 0) || !std::isfinite(a.received)) return false;
+    const std::string form_key = cabinet_text(a.form_key);
+    const auto* form = form_key.empty() ? nullptr : mill.find_form(form_key);
+    if (!m || !cabinet_token(heat) || !cabinet_token(batch) || !(a.quantity >= 0) || !std::isfinite(a.quantity) ||
+        !std::isfinite(a.received) || (!form_key.empty() && (!form || form->material != material))) return false;
     out = CabinetRecord{};
     out.ticket = a.ticket;
     out.kind = cabinet_stock;
     out.family = m->family;
     out.made = a.received;
     out.quantity = a.quantity;
-    bool ok = cabinet_put(out.make, m->supplier) && cabinet_put(out.model, m->key) && cabinet_put(out.version, m->form) &&
+    if (form) out.stock = form->details;
+    const auto object = cabinet_text(a.object);
+    bool ok = cabinet_put(out.make, m->supplier) && cabinet_put(out.model, m->key) &&
+              cabinet_put(out.version, form ? form->form : m->form) &&
               cabinet_put(out.lot, heat) && cabinet_put(out.batch, batch) && cabinet_put(out.descr, m->descr) &&
-              cabinet_put(out.object, "stock/" + material);
+              cabinet_put(out.object, object.empty() ? (form ? "stock/" + form_key + "/" + heat : "stock/" + material) : object);
     const std::uint64_t seed = cabinet_hash(heat) ^ (cabinet_hash(material) * 0x100000001B3ull);
     auto unit = [&](std::uint64_t k) { return double(cabinet_mix(seed + k) >> 11) / 9007199254740992.0 * 2.0 - 1.0; };
     double minors = 0;
@@ -310,6 +411,18 @@ inline bool mill_certificate(const MillTable& mill, const StockArrival& a, Cabin
     out.fraction[0] = std::max(0.0, 1.0 - minors);
     for (std::size_t i = 0; i < cabinet_props; ++i)
         out.prop[i] = std::max(0.0, m->prop[i] * (1.0 + m->spread[i] * unit(i)));
+    // The structural values for A36 are the declared grade minima in milspec.py.
+    // Sample their upper half, keeping the grade's minimum rather than certifying off-grade steel as A36.
+    if (material == "a36") {
+        for (std::size_t i : {0u, 1u})
+            out.prop[i] = m->prop[i] * (1.0 + m->spread[i] * (unit(i) + 1.0) / 2.0);
+    }
+    // The thickness of a specified purchased wafer or FR-4 blank is known.
+    if (form && out.stock.dimensions[std::size_t(StockDimension::thickness)] > 0.) {
+        const double thickness = out.stock.dimensions[std::size_t(StockDimension::thickness)];
+        if (m->family == std::uint32_t(StockFamily::wafer)) out.prop[1] = thickness * 1e6;
+        if (m->family == std::uint32_t(StockFamily::laminate)) out.prop[0] = thickness * 1e3;
+    }
     return ok;
 }
 
@@ -326,6 +439,13 @@ inline constexpr std::uint32_t cabinet_magic = 0x4E424143;   // "CABN"
 
 struct CabinetSlot {
     CabinetRecord rec;
+    std::uint32_t enc_len{}, pad{};
+    std::int64_t result{};
+    std::uint64_t rowid{};
+    std::uint8_t enc[cabinet_max_encoded]{};
+};
+struct CabinetSlotV1 {
+    CabinetRecordV1 rec;
     std::uint32_t enc_len{}, pad{};
     std::int64_t result{};
     std::uint64_t rowid{};
@@ -374,7 +494,14 @@ public:
             return false;
         head_ = reinterpret_cast<std::int64_t*>(hd);
         stage_ = reinterpret_cast<std::int64_t*>(st);
-        slot_count_ = slots_bytes_ / sizeof(CabinetSlot);
+        // Old canvases have the original table class and file, including the smaller slots.
+        // Select their exact layout before checking formatted(), which must not reformat a saved database.
+        legacy_slots_ = head_[h_magic] == cabinet_magic && head_[h_version] == 1
+                            ? slots_bytes_ == std::uint64_t(head_[h_slots]) * sizeof(CabinetSlotV1)
+                            : slots_bytes_ % sizeof(CabinetSlot) != 0 && slots_bytes_ % sizeof(CabinetSlotV1) == 0;
+        const auto width = legacy_slots_ ? sizeof(CabinetSlotV1) : sizeof(CabinetSlot);
+        if (slots_bytes_ % width) return false;
+        slot_count_ = slots_bytes_ / width;
         data_pages_ = data_bytes_ / cabinet_page_bytes;
         index_capacity_ = indexes_bytes_ / (cabinet_index_count * sizeof(IndexEntry));
         return slot_count_ >= 1 && data_pages_ >= 1 && index_capacity_ >= 1 && journal_bytes_ >= sizeof(CabinetSlot);
@@ -394,7 +521,7 @@ public:
         std::memset(active_, 0, sizeof(ActiveQuery));
         std::memset(data_, 0, data_bytes_);
         std::memset(slots_, 0, slots_bytes_);
-        head_[h_magic] = cabinet_magic; head_[h_version] = 1; head_[h_page_bytes] = cabinet_page_bytes;
+        head_[h_magic] = cabinet_magic; head_[h_version] = legacy_slots_ ? 1 : 2; head_[h_page_bytes] = cabinet_page_bytes;
         head_[h_data_pages] = std::int64_t(data_pages_); head_[h_index_capacity] = std::int64_t(index_capacity_);
         head_[h_slots] = std::int64_t(slot_count_); head_[h_journal_bytes] = std::int64_t(journal_bytes_);
         head_[h_formatted] = 1;
@@ -403,15 +530,30 @@ public:
     std::size_t index_capacity() const { return index_capacity_; }
     std::size_t data_pages() const { return data_pages_; }
     std::size_t journal_capacity() const { return journal_bytes_; }
+    bool legacy_slots() const { return legacy_slots_; }
 
     // -- slots
     CabinetSlot load_slot(std::int64_t n) const {
         CabinetSlot s;
-        std::memcpy(&s, slots_ + std::size_t(n % std::int64_t(slot_count_)) * sizeof(CabinetSlot), sizeof(s));
+        const auto at = std::size_t(n % std::int64_t(slot_count_));
+        if (legacy_slots_) {
+            CabinetSlotV1 old;
+            std::memcpy(&old, slots_ + at * sizeof(old), sizeof(old));
+            static_cast<CabinetRecordV1&>(s.rec) = old.rec;
+            s.enc_len = old.enc_len; s.pad = old.pad; s.result = old.result; s.rowid = old.rowid;
+            std::memcpy(s.enc, old.enc, sizeof(s.enc));
+        } else std::memcpy(&s, slots_ + at * sizeof(s), sizeof(s));
         return s;
     }
     void store_slot(std::int64_t n, const CabinetSlot& s) {
-        std::memcpy(slots_ + std::size_t(n % std::int64_t(slot_count_)) * sizeof(CabinetSlot), &s, sizeof(s));
+        const auto at = std::size_t(n % std::int64_t(slot_count_));
+        if (legacy_slots_) {
+            CabinetSlotV1 old;
+            old.rec = static_cast<const CabinetRecordV1&>(s.rec);
+            old.enc_len = s.enc_len; old.pad = s.pad; old.result = s.result; old.rowid = s.rowid;
+            std::memcpy(old.enc, s.enc, sizeof(old.enc));
+            std::memcpy(slots_ + at * sizeof(old), &old, sizeof(old));
+        } else std::memcpy(slots_ + at * sizeof(s), &s, sizeof(s));
     }
     std::int64_t free_slots() const { return std::int64_t(slot_count_) - (stage_[s_admitted] - stage_[s_indexed]); }
 
@@ -607,6 +749,7 @@ private:
     std::uint8_t *receipts_{}, *slots_{}, *journal_{}, *data_{}, *indexes_{}, *active_{};
     std::uint64_t receipts_bytes_{}, slots_bytes_{}, journal_bytes_{}, data_bytes_{}, indexes_bytes_{};
     std::size_t slot_count_{}, data_pages_{}, index_capacity_{};
+    bool legacy_slots_{};
 };
 
 // The bulk load's one pass: every record encoded, paged and indexed in one sorted build (the first power-on's way).
@@ -653,7 +796,8 @@ inline std::size_t cabinet_bulk_load(Drawers& d, const std::vector<CabinetRecord
 // nothing to configure.
 struct CabinetNoSettings {
     std::uint32_t tag;
-    bool serialize(OutputArchive& out) const { house::Writer w{out}; return house::open_settings(w, tag, 1); }
+    std::uint32_t version{1};
+    bool serialize(OutputArchive& out) const { house::Writer w{out}; return house::open_settings(w, tag, version); }
 };
 
 // The settings of cabinet_file, as the builder lays them: an empty file (magic 'CFIL', version 1, no fields).
@@ -667,10 +811,10 @@ struct CabinetFileSettings {
 // The settings of cabinet_load: the records the house starts with, in the order they are filed.
 struct CabinetLoadSettings {
     std::vector<CabinetRecord> records;
-    // The magic 'CLOD', version 1: the count, then each record's bytes.
+    // The magic 'CLOD', version 2: the count, then each extended record's bytes.
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        if (!house::open_settings(w, house::magic("CLOD"), 1)) return false;
+        if (!house::open_settings(w, house::magic("CLOD"), 2)) return false;
         w(std::uint64_t(records.size()));
         for (const auto& r : records) w(r);
         return w.ok;

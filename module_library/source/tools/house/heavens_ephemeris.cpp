@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <string_view>
 
 namespace studio::machines {
@@ -25,6 +26,7 @@ struct Fields {
     double *latitude{}, *longitude{}, *heading{}, *days{}, *ask{}, *cloud{}, *rain{};
     double *sun_x{}, *sun_y{}, *sun_z{}, *sun_elevation{}, *sun_azimuth{}, *sun_declination{};
     double *moon_x{}, *moon_y{}, *moon_z{}, *moon_elevation{}, *moon_azimuth{}, *moon_illuminated{}, *sidereal{};
+    double *clock_seconds{}, *clock_opportunity{};
     bool resolve(const ToolTableObject* object) {
         if (!object || !object->field) return false;
         const auto get = [&](const char* name, double*& out) {
@@ -34,6 +36,9 @@ struct Fields {
             if (!out || !storage || std::string_view(storage) != "float64" || count < 1) out = nullptr;
             return out != nullptr;
         };
+        // Versioned older canvases have no environment readback fields.
+        get("ephemeris_clock_seconds",clock_seconds);
+        get("ephemeris_clock_opportunity",clock_opportunity);
         return get("latitude_deg", latitude) & get("longitude_deg", longitude) & get("heading_deg", heading) &
                get("days", days) & get("sun_x", sun_x) & get("sun_y", sun_y) & get("sun_z", sun_z) &
                get("sun_elevation_deg", sun_elevation) & get("sun_azimuth_deg", sun_azimuth) &
@@ -62,24 +67,45 @@ public:
     void render(RenderContext&) override {}
     // Settings: the vane, the epoch until the shell clock speaks, the evaluation period and the rated sun (magic 'HEPH').
     bool serialize(OutputArchive& out) const override {
-        return setup_.serialize(out);
+        auto saved = setup_;
+        if (stage_ == EphemerisStage::in) {
+            saved.vane = vane_;
+            saved.epoch_days = epoch_;
+            saved.epoch_taken = epoch_taken_;
+            saved.seconds = seconds_;
+            saved.weather = weather_;
+            saved.opportunity = opportunity_;
+        }
+        return saved.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};
         EphemerisSetup s;
-        if (!house::open_settings(r, house::magic("HEPH"), 1) ||
+        std::uint32_t tag{}, version{};
+        if (!r(tag)(version).ok || tag != house::magic("HEPH") || version < 1 || version > 3 ||
             !r(s.vane)(s.epoch_days)(s.period_s)(s.rated_sun_sine).ok || !std::isfinite(s.vane.heading_deg) ||
             !std::isfinite(s.vane.latitude_deg) || !std::isfinite(s.vane.longitude_deg) ||
             !std::isfinite(s.epoch_days) || !std::isfinite(s.period_s) || s.period_s < 0. ||
             !std::isfinite(s.rated_sun_sine) || s.rated_sun_sine <= 0.)
             return false;
+        if (version >= 2 && (!r(s.epoch_taken)(s.seconds)(s.weather).ok || s.epoch_taken > 1 ||
+            !std::isfinite(s.seconds) || !std::isfinite(s.weather.cloud_cover) || !std::isfinite(s.weather.rain_mm_h)))
+            return false;
+        if (version >= 3 && (!r(s.opportunity).ok || !std::isfinite(s.opportunity)))return false;
         setup_ = s;
         vane_ = s.vane;
-        if (!epoch_taken_) epoch_ = s.epoch_days;
+        if (!epoch_taken_ || s.epoch_taken) epoch_ = s.epoch_days;
+        if (s.epoch_taken) {
+            epoch_taken_ = true;
+            seconds_ = s.seconds;
+            opportunity_ = s.opportunity;
+            weather_ = s.weather;
+            dirty_ = true;
+        }
         return true;
     }
     // in: 0 game clock, 1 vane, 2 shell clock, 3 weather. out: 0 sky, 1 sunlight, 2 vane heading, 3 sky to objects.
-    int32_t row_port_count() const override { return 4; }
+    int32_t row_port_count() const override { return stage_ == EphemerisStage::in ? 4 : 5; }
     ToolRowPort row_port(int32_t pin) const override {
         if (stage_ == EphemerisStage::in) {
             switch (pin) {
@@ -93,7 +119,8 @@ public:
         case 0: return {ToolPortKind::Return, 1.f, .2f, "sky", std::uint32_t(sizeof(SkyState))};
         case 1: return {ToolPortKind::Return, 1.f, .4f, "sunlight", std::uint32_t(sizeof(double))};
         case 2: return {ToolPortKind::Return, 1.f, .6f, "vane heading", std::uint32_t(sizeof(double))};
-        default: return {ToolPortKind::Return, 1.f, .8f, "sky to objects", 8};
+        case 3: return {ToolPortKind::Return, 1.f, .8f, "sky to objects", 8};
+        default: return {ToolPortKind::Return, 1.f, .9f, "environment state", sizeof(EnvironmentReading)};
         }
     }
     void execute_stack(ToolStackContext& context) override {
@@ -103,9 +130,12 @@ public:
         const auto& ports = *context.row_ports;
         if (stage_ == EphemerisStage::out) {
             // The law answered earlier in this very tick: the sky it worked out is published now.
-            if (*fields.ask == 0. || !ports.can_publish(ports.host, 0, 1)) return;
-            collect(ports, fields);
-            *fields.ask = 0.;
+            if (*fields.ask != 0. && ports.can_publish(ports.host, 0, 1)) {
+                collect(ports, fields);
+                *fields.ask = 0.;
+            }
+            if (reading_ && ports.can_publish(ports.host,4,1) && ports.publish(ports.host,4,&*reading_,sizeof(*reading_)))
+                reading_.reset();
             return;
         }
         std::size_t used{};
@@ -127,19 +157,26 @@ public:
             }
         bool timed = false;
         for (ClockSample sample{}; ports.consume(ports.host, 0, &sample, sizeof(sample), &used);)
-            if (used == sizeof(sample)) { seconds_ = sample.seconds; timed = true; }
-        *fields.cloud = weather_.cloud_cover;
-        *fields.rain = weather_.rain_mm_h;
+            if (used == sizeof(sample) && std::isfinite(sample.seconds) && std::isfinite(sample.opportunity)) {
+                seconds_ = sample.seconds; opportunity_ = sample.opportunity; timed = true;
+                if(setup_.period_s==0. && (seconds_!=last_ || opportunity_!=last_opportunity_))dirty_=true;
+                else if(seconds_!=last_ && std::abs(seconds_ - last_) >= setup_.period_s)dirty_=true;
+            }
         // A sky the out half could not yet publish is still held: the law runs again over the same inputs.
         if (*fields.ask != 0.) return;
         if (!timed && !dirty_) return;
-        if (!dirty_ && evaluated_ && seconds_ - last_ < setup_.period_s) return;
+        if (!dirty_ && evaluated_ && (seconds_ == last_ || std::abs(seconds_ - last_) < setup_.period_s)) return;
+        *fields.cloud = weather_.cloud_cover;
+        *fields.rain = weather_.rain_mm_h;
         *fields.latitude = vane_.latitude_deg;
         *fields.longitude = vane_.longitude_deg;
         *fields.heading = vane_.heading_deg;
         *fields.days = epoch_ + seconds_ / 86400.;
+        if(fields.clock_seconds)*fields.clock_seconds=seconds_;
+        if(fields.clock_opportunity)*fields.clock_opportunity=opportunity_;
         *fields.ask = 1.;
         last_ = seconds_;
+        last_opportunity_ = opportunity_;
         evaluated_ = true;
         dirty_ = false;
     }
@@ -175,6 +212,8 @@ private:
         sky.rain_mm_h = *f.rain;
         sky.revision = ++revision_;
         ports.publish(ports.host, 0, &sky, sizeof(sky));
+        if(f.clock_seconds && f.clock_opportunity && (!ports.connected || ports.connected(ports.host,4)))
+            reading_=EnvironmentReading{sky,{*f.clock_seconds,*f.clock_opportunity}};
         publish_record(ports, 3, &sky, sizeof(sky));
         if (sky.heading_deg != heading_sent_ && ports.can_publish(ports.host, 2, 1) &&
             ports.publish(ports.host, 2, &sky.heading_deg, sizeof(double)))
@@ -188,7 +227,8 @@ private:
     VaneSettings vane_{};
     SkyWeather weather_{};
     bool epoch_taken_{};
-    double epoch_{}, seconds_{}, last_{}, sunlight_{-1.}, revision_{}, heading_sent_{std::numeric_limits<double>::quiet_NaN()};
+    double epoch_{}, seconds_{}, opportunity_{}, last_{}, last_opportunity_{}, sunlight_{-1.}, revision_{}, heading_sent_{std::numeric_limits<double>::quiet_NaN()};
+    std::optional<EnvironmentReading> reading_;
     bool evaluated_{}, dirty_{};
 };
 }

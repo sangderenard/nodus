@@ -4,7 +4,10 @@
 // card) arrive as edits; the whole table leaves on its state wire whenever it changes.
 //  pin 0 orders in (InventoryOrder), 1 receipts out (InventoryReceipt), 2 edits in (InventoryEdit),
 //  3 load in (int64 tensor, the state layout below), 4 state out (int64 tensor), 5 the same state out for the part poses
-//  (a second copy; the inventory_poses row's pin 0).
+//  (a second copy with pickup visibility appended; the inventory_poses row's pin 0), 6 aimed pickup in,
+//  7 unclaimed use out (the same ray returned for doors and curtains), 8 lift key held by pickup actor (uint8),
+//  15 selected item out (int64: the item in the pickup actor's hand, from 1; 0 none), 16 unclaimed fire out
+//  (AdmittedFire: a pull of the pickup actor's that fired nothing, for the tool in the hand).
 // State layout: items, actors, width, then held_by, installed, output_released, tool, requires_tool, tool_wear
 // (one per item each), selected (one per actor), slots (actors × width), workbench (one).
 #include "row_settings.h"
@@ -34,20 +37,61 @@ struct InventoryEdit {
                          // the item then carries the unit code of the part it is (manufacture.py: make:model:...:SN<n>)
         revision,        // item `index` now carries revision `text`
         mount_revision,  // seat `index` now takes revision `text`
+        release,         // a manufactured unit for authored output profile `index`; same revision/unit text as append
     };
     Kind kind{set};
     InventoryField field{};
     std::int64_t index{}, value{};
     std::array<char,256> text{};
 };
+// The walker's eye and aimed ray at the moment the player asks to collect an output. The walker's colliders
+// and cabinet doors bound the ray's reach. The inventory chooses an available unit at an authored pickup profile.
+struct InventoryPickupRay {
+    std::array<double,3> eye{}, direction{};
+    double reach{};
+    std::int32_t blocked_pose{-1};
+};
+// The actor-aware native use wire preserves the old ray layout and explicitly carries the map's
+// admitted custody slot. The previous fixed-width local wires remain valid when loading older houses.
+struct ActorUseRay {
+    InventoryPickupRay ray{};
+    std::uint64_t actor{};
+};
+struct InventoryPickupTarget {
+    std::int32_t pose{-1};
+    std::array<double,3> center{}, normal{};
+    double radius{};
+};
 struct InventoryKnob { std::size_t board{}; int plate{-1}; bool requires_revised_plate{}; std::string revision; };
 struct InventoryMount { std::vector<std::size_t> boards; std::optional<std::size_t> plate; std::size_t variant_plate{}; };
+// Authored fictional game pickups. The inventory owns the loaded state of
+// each individual pistol, independently of its current custodian.
+struct InventoryGameItem {
+    std::string kind, mode;
+    std::uint8_t loaded{};
+};
+inline bool valid_game_item(const InventoryGameItem& item) {
+    const bool specific = item.kind == "pistol" || item.kind == "case" || item.kind == "slug";
+    return (specific || item.kind == "primer" || item.kind == "filler") &&
+        specific == !item.mode.empty() && item.mode.size() < 32 &&
+        item.mode.find('\0') == std::string::npos && item.loaded <= 1 &&
+        (!item.loaded || item.kind == "pistol");
+}
 struct InventoryConfig {
     std::size_t width{}, actors{};
     std::map<std::size_t,std::vector<std::size_t>> release, rack_mounts, harness_plates;
     std::map<std::size_t,std::size_t> bench_parent, cover_of_fastener, panel_cover;
     std::vector<std::string> revisions;
     std::vector<bool> output_items, workpieces, fixed_bins, portable;
+    std::map<std::size_t,InventoryPickupTarget> pickup_targets;
+    std::size_t pickup_actor{};
+    std::optional<std::size_t> lift_key;
+    std::map<std::size_t,InventoryGameItem> game_items;
+    std::uint64_t next_game_shot{1};
+    bool attributed_shots{true}; // old saved shot wires keep their original packet width
+    // The unit code and the authored pickup profile (index + 1, zero when none) for each manufactured item.
+    std::vector<std::string> unit_codes;
+    std::vector<std::size_t> pickup_profiles;
     std::map<std::size_t,InventoryMount> mounts;
     std::map<std::size_t,std::string> mount_revisions;
     std::map<std::size_t,InventoryKnob> knobs;
@@ -58,7 +102,7 @@ struct InventoryConfig {
     std::vector<std::vector<std::int64_t>> initial;
 };
 
-// The config's saved form (magic 'INVT', version 2): counts, then plain values, then the starting fields. The row's
+// The config's saved form (magic 'INVT', version 6): counts, then plain values, then the starting fields. The row's
 // own format, for whoever lays the row; the row reads it back in inventory.cpp.
 namespace inventory_format {
 using U64 = std::uint64_t;
@@ -76,13 +120,19 @@ inline void put(house::Writer& w, const InventoryMount& m) {
     put(w,m.plate);
     put(w,m.variant_plate);
 }
+inline void put(house::Writer& w, const InventoryPickupTarget& t) {
+    w(t.pose)(t.center)(t.normal)(t.radius);
+}
+inline void put(house::Writer& w, const InventoryGameItem& item) {
+    w(item.kind)(item.mode)(item.loaded);
+}
 template <class V> void put(house::Writer& w, const std::map<std::size_t,V>& m) {
     w(U64(m.size()));
     for (const auto& [k,v] : m) { put(w,k); put(w,v); }
 }
 inline bool save(const InventoryConfig& c, OutputArchive& out) {
     house::Writer w{out};
-    if (!house::open_settings(w, house::magic("INVT"), 2)) return false;
+    if (!house::open_settings(w, house::magic("INVT"), 6)) return false;
     put(w,c.width); put(w,c.actors);
     put(w,c.release); put(w,c.rack_mounts); put(w,c.harness_plates);
     put(w,c.bench_parent); put(w,c.cover_of_fastener); put(w,c.panel_cover);
@@ -92,6 +142,14 @@ inline bool save(const InventoryConfig& c, OutputArchive& out) {
     put(w,c.override_sockets); put(w,c.override_cards);
     w(U64(c.initial.size()));
     for (const auto& field : c.initial) w(field);
+    put(w,c.pickup_targets);
+    put(w,c.pickup_actor);
+    put(w,c.unit_codes);
+    put(w,c.pickup_profiles);
+    put(w,c.lift_key);
+    put(w,c.game_items);
+    w(c.next_game_shot);
+    w(std::uint8_t(c.attributed_shots));
     return w.ok;
 }
 } // namespace inventory_format

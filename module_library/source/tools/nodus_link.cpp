@@ -68,7 +68,10 @@ void LinkRow::execute_stack(ToolStackContext& context) {
     ep_->poll();
     bool accepted = true;
     if (sends()) send(*context.stack.raw, accepted);
-    else receive(*context.stack.raw);
+    else {
+        receive(*context.stack.raw);
+        if (bulk() && context.row_ports && context.row_ports->holds) context.row_ports->holds(context.row_ports->host, ep_->arrivals());
+    }
     context.succeeded = accepted;
 }
 

@@ -12,6 +12,8 @@
 //                                                   them (the order is house_power_core.cpp's opening comment)
 //   <board> machine     <board>                     generator card: power board | timing card | Python chip |
 //                                                   generator_link
+//   <board> machine     <board>                     dyno cell: power board | timing card | board_controls | Python chip |
+//                                                   dyno_readout
 //   <board> machine     <board>                     estate plant: power board | timing card | plant_coupling | chip
 //   <board> machine     <board>                     energy controller: power board | timing card | energy_link | chip
 //
@@ -606,10 +608,46 @@ void lay_house_power(HouseBuild& h, const Backbone& bb, const GeneratorSeat& gen
         if (!feeder.switched && !feeder.panel.empty() && can_of.contains(feeder.id)) own.push_back(feeder.id);
     const auto buildings = partition(whole, own);
 
+    // The sheet machines and panel-order server have mains-fed power boards. Their old power
+    // connection used their exact rack outlet when present, else the receptacle branch in their room.
+    std::vector<HousePowerDelivery> board_deliveries;
+    for (const char* key : {"map_sheet_motion","map_panel_order","map_freight_board","map_hal_panel","map_resident_rack","map_avatar_learning"})
+        for (auto& line : h.lines_of(key)) {
+            HousePowerDelivery delivery;
+            if (std::string_view(key)=="map_avatar_learning") quoted_word(line);   // the player's name, then its carrier
+            delivery.board=quoted_word(line);
+            const auto owner=delivery.board.substr(0,delivery.board.rfind('/'));
+            for (const auto& rack : whole.racks)
+                if (std::ranges::find(rack.outlets,owner,&Model::Rack::Outlet::owner)!=rack.outlets.end()) {
+                    delivery.branch=rack.branch;
+                    delivery.rack_owner=owner;
+                    break;
+                }
+            if (delivery.branch.empty()) {
+                const auto room=owner.substr(0,owner.find('/'));
+                const auto branch=std::ranges::find(whole.branches,room,&Model::Breaker::room);
+                if (branch==whole.branches.end()) throw std::runtime_error("No power receptacle for "+delivery.board);
+                delivery.branch=branch->id;
+            }
+            board_deliveries.push_back(std::move(delivery));
+        }
+    for (auto& line : h.lines_of("map_sodium_luminaire")) {
+        HousePowerDelivery delivery;
+        std::string profile;
+        line >> std::quoted(delivery.board) >> std::quoted(profile) >> std::quoted(delivery.branch);
+        if (!line || std::ranges::find(whole.branches,delivery.branch,&Model::Breaker::id)==whole.branches.end())
+            throw std::runtime_error("No luminaire supply for "+delivery.board);
+        board_deliveries.push_back(std::move(delivery));
+    }
+
     for (std::size_t k = 0; k < buildings.size(); ++k) {
         const auto& building = buildings[k];
         const bool is_house = k == 0;
         auto part = machine_of(whole, building, is_house);
+        std::vector<HousePowerDelivery> deliveries;
+        for (const auto& d : board_deliveries)
+            if (std::ranges::find(part.branches,d.branch,&Model::Breaker::id)!=part.branches.end()) deliveries.push_back(d);
+        if (deliveries.size()>GP_CANVAS_ROW_PORT_STRIDE-4) throw std::runtime_error(building.id+": too many power outputs");
         // What the machine starts from, as its rows read it (house_power_core.cpp, deserialize).
         part.state["contract_limit_a"] = part.service_rating;
         part.state["gen_rpm"] = 0.;
@@ -693,7 +731,12 @@ void lay_house_power(HouseBuild& h, const Backbone& bb, const GeneratorSeat& gen
         h.flow(canvas, table, "flow_end");   // power_step_due
         stage(PowerStage::probe_in);
         detect();
-        const int publish_row = stage(PowerStage::publish);
+        const int publish_row = h.row(canvas,table,house_power_layout::stage_names[int(PowerStage::publish)],
+                                      saved(HousePowerSettings{part,deliveries}));
+        // The powered boards are laid later. Their supply wires terminate at these named sockets
+        // on the power machine's canvas, and build_offices completes the cables to each latch.
+        for (std::size_t i=0;i<deliveries.size();++i)
+            expose(h,s,deliveries[i].port(),false,publish_row,4+int(i),sizeof(double),2,true);
 
         // The game's hands in: the machine's own port "orders", which the shell publishes to.
         expose(h, s, "orders", true, in_row, 2, sizeof(HousePowerOrder), 64, false);
@@ -718,9 +761,19 @@ void lay_house_power(HouseBuild& h, const Backbone& bb, const GeneratorSeat& gen
         if (is_house) {
             const std::string raster = h.raster_board();
             if (!raster.empty()) {
-                const std::string frames = "bytes 8 slots 2 type abstract-tensor dtype 16";
+                const std::string frames = "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip";
                 h.cable(at(s, publish_row, "transfer throws") + " > @" + raster + ".phong_raster:27", frames);
-                h.cable(at(s, publish_row, "light levels") + " > @" + raster + ".phong_raster:33", frames);
+                std::string light;
+                for (auto& row : h.lines_of("map_compute_board")) {
+                    std::string name,tool;
+                    if (row >> std::quoted(name) >> std::quoted(tool) && tool=="nodus.studio.light") light=name;
+                }
+                // The renderer or the light board draws by them, and a room's own dimmers (the studio's) work from them.
+                h.split("House power work", "house_power_publish", {"light levels"}, 8, true, true);
+                const std::string levels = "@House power work.house_power_publish:light levels";
+                if (!light.empty())
+                    h.cable(levels + " > @" + light + ".light_in:10", frames);
+                else h.cable(levels + " > @" + raster + ".phong_raster:33", frames);
             }
         }
     }
@@ -755,6 +808,31 @@ GeneratorSeat lay_generator_card(HouseBuild& h) {
     out.seat = s;
     out.present = true;
     return out;
+}
+
+// The garage's dyno cell (map_dyno_cell): Engine Sim on the desk console's own card. The console's controls are fields of
+// its table: lay_control_desk sends a press to its board_controls row, which holds the field for the chip's one turn.
+// The readout row draws the chip's readings; its picture leaves the machine on the port "screen".
+void lay_dyno_cell(HouseBuild& h) {
+    auto lines = h.lines_of("map_dyno_cell");
+    if (lines.empty()) return;
+    if (lines.size() != 1) throw std::runtime_error("The house declares more than one dyno cell");
+    const auto card = read_board(lines.front(), "dyno cell card placement");
+    // The card runs on the crystal fitted to it, as the machine tools' motion boards do.
+    const auto timing = crystal_timing_product(h);
+    const double crystal = board_crystal(h, card.board);
+    if (timing.empty() || !(crystal > 0.))
+        throw std::runtime_error(card.board + ": no timing-card product or fitted crystal");
+    auto cls = ClassText::parse(timed_class(h, timing, read_text(h.packaged(card.schema))), class_name(card.board));
+    cls.power_board();
+    auto s = seat(h, identity_of(card.board + " machine"), identity_of(card.board), cls);
+    h.power_board(s.canvas, s.table, latch_settings(3, 1., 0., 0), {});
+    lay_timing_card(h, s.canvas, s.table, timing, "period_s", crystal);
+    h.row(s.canvas, s.table, "board_controls");
+    python_chip(h, s.canvas, s.table, card.descriptor, card.board);
+    const int readout = h.row(s.canvas, s.table, "dyno_readout");
+    // Its monitor is drawn by the renderer when the package names one (panel_screen); a shell draws it otherwise.
+    if (!h.has("panel_screen")) expose(h, s, "screen", false, readout, 0, 8, 2, false);
 }
 
 // The estate plant: its card, the coupling and the engine chip on one board, on the plant's pad-mount boundary.
@@ -835,6 +913,7 @@ void lay_energy_controller(HouseBuild& h, const Backbone& bb, const PlantSeat& p
 void build_power(HouseBuild& h) {
     const auto backbone = lay_backbone(h);
     const auto generator = lay_generator_card(h);
+    lay_dyno_cell(h);
     lay_house_power(h, backbone, generator);
     const auto plant = lay_plant(h, backbone);
     lay_energy_controller(h, backbone, plant);

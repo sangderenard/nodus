@@ -635,6 +635,26 @@ extern "C" int gp_canvas_wait_for_thread_manager(GP_CanvasContext* ctx_) {
     return c->thread_mgr->wait_for_submitted_ticks() ? 1 : 0;
 }
 
+extern "C" int gp_canvas_free_workers_running(GP_CanvasContext* ctx_) {
+    auto* c = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    return c && c->thread_mgr && c->thread_mgr->free_workers_running() ? 1 : 0;
+}
+
+extern "C" int gp_canvas_suspend_workers(GP_CanvasContext* ctx_) {
+    auto* c = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!c || !c->thread_mgr || nodus_current_thread_runs_tables()) return 0;
+    if (!c->thread_mgr->wait_for_submitted_ticks()) return 0;
+    c->thread_mgr->stop();
+    return 1;
+}
+
+extern "C" int gp_canvas_resume_workers(GP_CanvasContext* ctx_) {
+    auto* c = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!c || !c->thread_mgr || nodus_current_thread_runs_tables()) return 0;
+    c->thread_mgr->start();
+    return 1;
+}
+
 extern "C" int64_t gp_canvas_ticks_in_flight(GP_CanvasContext* ctx_) {
     if (!ctx_) return -1;
     auto *c = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
@@ -1041,7 +1061,7 @@ static bool canvas_port_ref(const GP_CanvasContextImpl* c, const std::string& te
         for (int r = 0; r < rows; ++r) {
             ITool* tool = canvas_row_tool(c, module, r);
             if (!tool) continue;
-            const int ports = std::min(tool->row_port_count(), kModuleRowPortStride);
+            const int ports = gp_canvas_row_port_span(r, rows, tool->row_port_count());
             for (int p = 0; p < ports; ++p) {
                 const ToolRowPort rp = tool->row_port(p);
                 if (!rp.name || port_text != rp.name || (rp.kind == ToolPortKind::Return) != producer) continue;
@@ -1063,7 +1083,7 @@ static bool canvas_port_ref(const GP_CanvasContextImpl* c, const std::string& te
     ITool* tool = canvas_row_tool(c, module, row);
     if (!tool) { why = "table '" + table + "' has no tool row " + row_text; return false; }
     int port = -1;
-    const int ports = std::min(tool->row_port_count(), kModuleRowPortStride);
+    const int ports = gp_canvas_row_port_span(row, static_cast<int>(c->module_plugin_instances[static_cast<size_t>(module)].size()), tool->row_port_count());
     for (int p = 0; p < ports && port < 0; ++p) {
         const ToolRowPort rp = tool->row_port(p);
         if (rp.name && port_text == rp.name) port = p;
@@ -1095,9 +1115,10 @@ extern "C" int gp_canvas_resolve_port_ref(GP_CanvasContext* ctx_, const char* en
 extern "C" int gp_canvas_row_port_token_bytes(GP_CanvasContext* ctx_, int module, int contact) {
     if (!ctx_ || contact < kModuleRowPortContactBase) return 0;
     auto* c = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
-    const int at = contact - kModuleRowPortContactBase;
-    ITool* tool = canvas_row_tool(c, module, at / kModuleRowPortStride);
-    const int port = at % kModuleRowPortStride;
+    int row = 0, port = 0;
+    if (module < 0 || module >= static_cast<int>(c->module_plugin_instances.size()) ||
+        !gp_canvas_row_port_of(contact, static_cast<int>(c->module_plugin_instances[static_cast<size_t>(module)].size()), &row, &port)) return 0;
+    ITool* tool = canvas_row_tool(c, module, row);
     if (!tool || port >= tool->row_port_count()) return 0;
     return static_cast<int>(tool->row_port(port).token_bytes);
 }

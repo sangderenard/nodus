@@ -17,15 +17,26 @@
 #include "house_build.h"
 
 #include "house/board_controls.h"
+#include "nodus_shell_contract.h"
+#include "house/phong_board.h"
+#include "house/photo_desk.h"
+#include "house/photo_sync.h"
+#include "house/studio_lights.h"
+#include "house/hdr_board.h"
+#include "house/light_board.h"
+#include "house/camera_rack.h"
 #include "house/card_asker.h"
 #include "house/heavens_atmosphere.h"
 #include "house/heavens_clouds.h"
 #include "house/heavens_ephemeris.h"
 #include "house/house_map.h"
+#include "house/projectile_signals.h"
 #include "house/inventory.h"
 #include "house/inventory_poses.h"
 #include "house/object_store.h"
 #include "house/unit_register.h"
+#include "house/walk_signals.h"
+#include "house/vcr_capture.h"
 #include "house/walk_world.h"
 #include "machine_table.h"
 #include "table_object.h"
@@ -136,7 +147,7 @@ MapSeat map_seat(HouseBuild& h) {
     return seat;
 }
 
-const char* const kFrameContract = "bytes 8 slots 2 type abstract-tensor dtype 16";
+const char* const kFrameContract = "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip";
 
 // ---- the House Map's register ---------------------------------------------------------------------------------------
 constexpr const char* kConsolePins[12] = {"seek", "freeze", "mute", "ban", "teleport", "floor",
@@ -220,13 +231,165 @@ void lay_house_map(HouseBuild& h) {
     if (local < 0) throw std::runtime_error("No local player in the house's MapState");
 
     // The register's row on the map chip's table, and its wires: the console's controls and the orders in, the state out.
-    const int row = h.row(seat.canvas, seat.table, "house_map",
-                          saved(studio::machines::HouseMapSettings{local, capacity, identity_bytes}));
+    studio::machines::HouseMapSettings map_settings{local, capacity, identity_bytes};
+    for(auto& line:h.lines_of("map_avatar_learning")) {
+        std::string identity,owner,product;
+        line>>std::quoted(identity)>>std::quoted(owner)>>std::quoted(product);
+        if(!line||identity.empty()||owner.empty()||product.empty()||
+            std::ranges::none_of(occupants,[&](const auto& o){return !o.local&&o.identity==identity;}))
+            throw std::runtime_error("Invalid avatar learning occupant");
+        map_settings.learning_actors.push_back(identity);
+    }
+    for (auto& line:h.lines_of("map_avatar_hit_group")) {
+        studio::machines::AvatarHitGroup group;
+        std::string zone;
+        line >> group.instance >> group.actor >> std::quoted(zone) >> group.weight;
+        if (!line || (zone!="core" && zone!="limb")) throw std::runtime_error("Invalid avatar hit group");
+        group.zone=zone=="core"?studio::machines::AvatarHitGroup::core:studio::machines::AvatarHitGroup::limb;
+        map_settings.hit_groups.push_back(group);
+    }
+    map_settings.circulation_enabled=h.has("map_avatar_circulation_law");
+    std::string browser_source;
+    for(auto& rack:h.lines_of("map_compute_rack")) {
+        std::string name;NodusHeadlessGraph* graph=nullptr;
+        if(rack>>std::quoted(name)&&nodus_headless_find_place(h.top,("@"+name+"/Browser preview source").c_str(),&graph)>=0)browser_source=name+"/Browser preview source";
+    }
+    map_settings.keyed_live_actors=!browser_source.empty()&&h.has("map_avatar_pose")&&h.has("map_walk_board")&&h.has("map_joystick_reader")&&h.pather_installed();
+    if(map_settings.keyed_live_actors) {
+        const auto& spawn=occupants[local];map_settings.keyed_spawn_eye=spawn.eye;
+        std::int64_t room=0;
+        for(auto& place:h.lines_of("map_place")) {
+            std::string label;if(place>>std::quoted(label)&&label==spawn.room){map_settings.keyed_spawn_room=room;break;}++room;
+        }
+        auto cameras=h.lines_of("camera");studio::Vec from{},target{};
+        if(cameras.size()!=1||!(cameras.front()>>from[0]>>from[1]>>from[2]>>target[0]>>target[1]>>target[2])||map_settings.keyed_spawn_room<0)
+            throw std::runtime_error("Live browser actor needs the authored entrance camera");
+        map_settings.keyed_spawn_direction=studio::unit(studio::operator-(target,from));
+    }
+    const int row = h.row(seat.canvas, seat.table, "house_map", saved(map_settings));
+    if(h.has("map_projectile_trigger")) {
+        std::string circuit,board,chip,trigger;
+        auto map=h.lines_of("map_machine"),triggers=h.lines_of("map_projectile_trigger");
+        if(map.size()!=1||triggers.size()!=1||!(map.front()>>std::quoted(circuit)>>std::quoted(board)>>std::quoted(chip))||
+           !(triggers.front()>>std::quoted(trigger)))throw std::runtime_error("Projectile impact needs its actual map actor receiver");
+        h.cable("@"+trigger+" terminal.*:confirmed avatar impact > @"+circuit+"/"+chip+".house_map:confirmed avatar impact",
+                "bytes "+std::to_string(sizeof(studio::machines::ConfirmedAvatarImpact))+" slots 32");
+    }
+    if(h.has("map_avatar_circulation_law")) {
+        std::string circuit,board,chip;
+        auto map=h.lines_of("map_machine");
+        if(map.size()!=1 || !(map.front()>>std::quoted(circuit)>>std::quoted(board)>>std::quoted(chip)))
+            throw std::runtime_error("Invalid map for circulation health");
+        h.cable("@clinical_lab/avatar_rack/Circulation.avatar_circulation:health > @"+circuit+"/"+chip+".house_map:circulation health",
+                "bytes 32 slots 32 empty skip");
+        // The map's authored seat order must match the walk board's. This
+        // uses its existing edit FIFO rather than a new walker pin.
+        std::vector<std::string> seats;
+        for(const auto& occupant:occupants)if(!occupant.local&&occupant.identity!="Resident")seats.push_back(occupant.identity);
+        if(seats!=map_settings.learning_actors)throw std::runtime_error("Circulation admission does not match authored walker seats");
+        auto walkers=h.lines_of("map_walk_board");std::string walker;
+        if(walkers.size()!=1||!(walkers.front()>>std::quoted(walker)))throw std::runtime_error("Circulation requires native walker");
+        h.cable("@"+circuit+"/"+chip+".house_map:actor admission > @"+walker+".walk_collide:edits",
+                "bytes "+std::to_string(sizeof(studio::machines::WalkEdit))+" slots 32 empty skip");
+    }
+    if(map_settings.keyed_live_actors) {
+        std::string circuit,board,chip,walker;auto map=h.lines_of("map_machine"),walkers=h.lines_of("map_walk_board");
+        if(map.size()!=1||walkers.size()!=1||!(map.front()>>std::quoted(circuit)>>std::quoted(board)>>std::quoted(chip))||!(walkers.front()>>std::quoted(walker)))
+            throw std::runtime_error("Live browser actor needs native map and walker");
+        const auto source="@"+circuit+"/"+chip+".house_map:";
+        if(!map_settings.circulation_enabled)
+            h.cable(source+"actor admission > @"+walker+".walk_collide:edits","bytes "+std::to_string(sizeof(studio::machines::WalkEdit))+" slots 32 empty skip");
+        h.cable(source+"keyed actor camera > @"+browser_source+".browser_phong_preview_source:keyed actor camera",
+            "bytes "+std::to_string(sizeof(studio::machines::MapActorMovement))+" slots 8 empty skip");
+        auto recorders=h.lines_of("map_video_lab_vcr");std::string recorder;
+        if(recorders.size()!=1||!(recorders.front()>>std::quoted(recorder)))throw std::runtime_error("Live browser return needs its existing recorder");
+        h.cable(source+"recorded mode anchor > @"+recorder+"/Remote decision.remote_session:recorded mode anchor",
+            "bytes "+std::to_string(sizeof(studio::machines::RecordedModeAnchor))+" slots 4 empty skip");
+    }
     for (int pin = 0; pin < studio::machines::map_console::pins; ++pin)
         port_in(seat.canvas, kConsolePins[pin], seat.table, row, pin, packets(sizeof(std::int64_t), 2));
-    port_in(seat.canvas, "map_order", seat.table, row, studio::machines::map_console::pins,
+    if(auto dishes=h.lines_of("map_data_dish");!dishes.empty()){
+        std::string dish;
+        dishes.front()>>std::quoted(dish);
+        if(dishes.size()!=1 || dish.empty())throw std::runtime_error("Invalid map data dish");
+        std::string circuit,board,chip;
+        auto map=h.lines_of("map_machine");
+        if(map.size()!=1 || !(map.front()>>std::quoted(circuit)>>std::quoted(board)>>std::quoted(chip)))
+            throw std::runtime_error("Invalid map machine for data dish");
+        h.cable("@"+dish+".data_dish:map order out > @"+circuit+"/"+chip+".house_map:orders",
+                "bytes "+std::to_string(sizeof(studio::machines::MapOrder))+" slots 256 empty skip");
+    } else port_in(seat.canvas, "map_order", seat.table, row, studio::machines::map_console::pins,
             packets(static_cast<std::int32_t>(sizeof(studio::machines::MapOrder)), 256));
     port_out(seat.canvas, "map_state", seat.table, row, studio::machines::map_console::pins + 1, tensors(2, 2));
+    if(h.has("map_data_dish")) {
+        std::string circuit,board,chip;
+        auto map=h.lines_of("map_machine");
+        if(map.size()!=1 || !(map.front()>>std::quoted(circuit)>>std::quoted(board)>>std::quoted(chip)))
+            throw std::runtime_error("Invalid map machine for map state packets");
+        h.cable("@"+circuit+"/"+chip+".house_map:network state > @Map state packet.frame_tensor_packet:tensor in",
+                "bytes 8 slots 4 type abstract-tensor dtype 2 empty skip");
+    }
+    if (h.has("map_walk_board") && h.has("map_joystick_reader")) {
+        std::string walker,circuit,board,chip;
+        auto boards=h.lines_of("map_walk_board");
+        auto map=h.lines_of("map_machine");
+        if(boards.size()!=1 || !(boards.front()>>std::quoted(walker)) ||
+           map.size()!=1 || !(map.front()>>std::quoted(circuit)>>std::quoted(board)>>std::quoted(chip)))
+            throw std::runtime_error("Invalid local walker map machine");
+        h.cable("@"+walker+".walk_collide:local move > @"+circuit+"/"+chip+".house_map:local moves",
+                "bytes "+std::to_string(sizeof(studio::machines::MapOrder))+" slots 64 empty skip");
+    }
+    if (h.has("map_avatar_pose")) {
+        std::string walker,circuit,board,chip,resident,projector;
+        auto boards=h.lines_of("map_walk_board");
+        auto map=h.lines_of("map_machine");
+        auto rack=h.lines_of("map_resident_rack");
+        if(boards.size()!=1 || !(boards.front()>>std::quoted(walker)) ||
+           map.size()!=1 || !(map.front()>>std::quoted(circuit)>>std::quoted(board)>>std::quoted(chip)) ||
+           rack.size()!=1 || !(rack.front()>>std::quoted(resident)>>std::quoted(projector)))
+            throw std::runtime_error("Invalid avatar projector map machine");
+        h.cable("@"+circuit+"/"+chip+".house_map:avatar state > @Avatar Projector board.avatar_projector:occupants",
+                "bytes 8 slots 4 type abstract-tensor dtype 2 empty skip");
+        h.cable("@Avatar Projector board.avatar_projector:occupant poses > @"+walker+".walk_collide:edits",
+                "bytes "+std::to_string(sizeof(studio::machines::WalkEdit))+" slots 64 empty skip");
+    }
+    // The walker is laid earlier. Connect its independent actors when the
+    // receiving map register actually has its row and ports.
+    if (map_settings.keyed_live_actors || std::ranges::any_of(occupants,[](const Occupant& occupant) {
+            return !occupant.local && occupant.identity!="Resident";
+        })) {
+        std::string walker,circuit,board,chip;
+        auto boards=h.lines_of("map_walk_board");
+        auto map=h.lines_of("map_machine");
+        if(boards.size()!=1 || !(boards.front()>>std::quoted(walker)) ||
+           map.size()!=1 || !(map.front()>>std::quoted(circuit)>>std::quoted(board)>>std::quoted(chip)))
+            throw std::runtime_error("Invalid actor map machine");
+        h.cable("@"+walker+".walk_collide:actor moves > @"+circuit+"/"+chip+".house_map:actor moves",
+                "bytes "+std::to_string(map_settings.keyed_live_actors?sizeof(studio::machines::MapActorMovement):sizeof(studio::machines::MapOrder))+" slots 64 empty skip");
+        if(h.has("map_avatar_learning")||map_settings.keyed_live_actors) {
+            h.cable("@"+walker+".walk_collide:live actor use > @"+circuit+"/"+chip+".house_map:live actor use",
+                    "bytes "+std::to_string(sizeof(studio::machines::LiveUseIntent))+" slots 8 empty skip");
+            if(!(h.pather_installed()&&h.has("map_video_lab_vcr")))
+                h.cable("@"+circuit+"/"+chip+".house_map:admitted use > @"+walker+".walk_collide:admitted use",
+                        "bytes "+std::to_string(sizeof(studio::machines::AdmittedUse))+" slots 8 empty skip");
+        }
+    }
+    if (h.pather_installed() && h.has("map_video_lab_vcr")) {
+        std::string walker;
+        auto boards=h.lines_of("map_walk_board");
+        if (boards.size()!=1 || !(boards.front()>>std::quoted(walker))) throw std::runtime_error("Invalid playback walker");
+        const auto playback=walker.substr(0,walker.rfind('.'))+".playback_presented";
+        std::string circuit,board,chip;
+        auto map=h.lines_of("map_machine");
+        if (map.size()!=1 || !(map.front()>>std::quoted(circuit)>>std::quoted(board)>>std::quoted(chip)))
+            throw std::runtime_error("Invalid playback map machine");
+        h.cable("@"+playback+".playback_presented:occupant > @"+circuit+"/"+chip+".house_map:playback moves",
+                "bytes "+std::to_string(sizeof(studio::machines::MapOrder))+" slots 64 empty skip");
+        h.cable("@"+playback+".playback_presented:ordered map > @"+circuit+"/"+chip+".house_map:ordered playback",
+                "bytes "+std::to_string(sizeof(studio::machines::MapPlaybackEvent))+" slots 64 empty skip");
+        h.cable("@"+circuit+"/"+chip+".house_map:admitted use > @"+walker+".walk_collide:admitted use",
+                "bytes "+std::to_string(sizeof(studio::machines::AdmittedUse))+" slots 8 empty skip");
+    }
     lay_console_display(h, seat, row, local);
 
     // The occupants as the table starts: each in its slot, its room and its feet, the local player selected.
@@ -407,9 +570,15 @@ void lay_objects(HouseBuild& h) {
     for (const auto& cls : classes)
         h.cable("@" + h.identity(objects, cls.table) + ".*:changes > " + directory_at + ".*:class changes",
                 "bytes 8 slots 8 type abstract-tensor dtype 16 medium invisible");
-    // The store sends its changed cells on one wire to the Phong board's resolve chip (its "objects" pin, after the state
-    // inputs); the resolve chip stores them in the library for the raster row. Each handle is the receiver's to free.
-    for (auto& board : h.lines_of("map_compute_board")) {
+    // The authored cable owns the contract when present. Older property
+    // exports have no declaration, so lay their original default connection.
+    bool declared=false;
+    for (auto& cable:h.lines_of("map_cable")) {
+        std::string ends,contract;
+        if (cable>>std::quoted(ends)>>std::quoted(contract))
+            declared|=ends.starts_with(directory_at+".*:changes > @") && ends.ends_with(".*:objects");
+    }
+    if (!declared) for (auto& board : h.lines_of("map_compute_board")) {
         std::string phong, tool;
         if (!(board >> std::quoted(phong) >> std::quoted(tool)) || tool.find("phong") == std::string::npos) continue;
         h.cable(directory_at + ".*:changes > @" + phong + ".*:objects", "bytes 8 slots 8 type abstract-tensor dtype 16");
@@ -423,8 +592,13 @@ struct Part {
     std::string override_interface, fastening_tool;
     bool tool{}, requires_tool{}, lead{}, chassis{}, cover{}, workpiece{}, output_bin{}, output_item{}, rear_board{};
     bool plate_mount{}, override_socket{}, override_card{}, portable{};
+    std::optional<studio::machines::InventoryGameItem> game_item;
     int programmer_socket{};
     int pose{-1};   // the part's pose in the scene (the property's inventory_part pose)
+    std::array<double,3> center{}, normal{};
+    double radius{};
+    std::array<double,3> rest_origin{};
+    bool has_rest_origin{};
     std::vector<std::size_t> release;
     std::optional<std::size_t> bench_parent, panel_cover, pcb_plate, pickup_bin;
     struct MountVariant { std::size_t plate{}; int pose{}; std::string revision; };
@@ -449,6 +623,9 @@ std::vector<Part> read_parts(HouseBuild& h) {
         part.pose = pose;
         for (auto& x : v) row >> x;   // center, normal, radius
         if (!row || part.identity.empty() || part.label.empty() || v[6] <= 0) throw std::runtime_error("Invalid inventory part");
+        std::copy_n(v,3,part.center.begin());
+        std::copy_n(v+3,3,part.normal.begin());
+        part.radius=v[6];
         part.requires_tool = !part.tool;
         if (!row.eof()) row >> std::ws;
         if (!row.eof() && !(row >> part.requires_tool >> part.lead >> std::quoted(part.power_target)))
@@ -477,12 +654,30 @@ std::vector<Part> read_parts(HouseBuild& h) {
     for (auto& row : h.lines_of("inventory_workpiece")) {
         std::size_t index{};
         if (!(row >> index)) throw std::runtime_error("Invalid bench workpiece");
-        at(index).workpiece = true;
+        auto& part=at(index);
+        part.workpiece = true;
+        if (row >> std::ws && !row.eof()) {
+            for (double& v : part.rest_origin) row >> v;
+            if (!row) throw std::runtime_error("Invalid bench workpiece origin");
+            part.has_rest_origin=true;
+        }
     }
     for (auto& row : h.lines_of("inventory_portable")) {
         std::size_t index{};
         if (!(row >> index)) throw std::runtime_error("Invalid portable inventory item");
         at(index).portable = true;
+    }
+    for (auto& row : h.lines_of("inventory_game_item")) {
+        std::size_t index{};
+        studio::machines::InventoryGameItem item;
+        unsigned loaded{};
+        if (!(row >> index >> std::quoted(item.kind) >> std::quoted(item.mode) >> loaded) || loaded > 1)
+            throw std::runtime_error("Invalid authored game inventory item");
+        item.loaded=static_cast<std::uint8_t>(loaded);
+        auto& part=at(index);
+        if (!part.portable || part.game_item || !studio::machines::valid_game_item(item))
+            throw std::runtime_error("Invalid authored game inventory custody");
+        part.game_item=std::move(item);
     }
     for (auto& row : h.lines_of("inventory_output_bin")) {
         std::size_t index{};
@@ -529,6 +724,8 @@ std::vector<Part> read_parts(HouseBuild& h) {
         double face[5]{};
         for (auto& x : face) row >> x;   // rest origin (3), half (2)
         if (!row) throw std::runtime_error("Invalid chassis face");
+        std::copy_n(face,3,part.rest_origin.begin());
+        part.has_rest_origin=true;
         while (row >> needed) part.release.push_back(needed);
     }
     for (auto& row : h.lines_of("inventory_service")) {
@@ -617,7 +814,6 @@ std::vector<Part> read_parts(HouseBuild& h) {
 
 void lay_inventory(HouseBuild& h) {
     if (!h.has("map_inventory_board")) return;
-    const auto seat = map_seat(h);
     std::string board, tool;
     std::size_t items{}, width{}, actors{};
     {
@@ -641,6 +837,13 @@ void lay_inventory(HouseBuild& h) {
     config.workpieces.assign(items, false);
     config.fixed_bins.assign(items, false);
     config.portable.assign(items, false);
+    std::size_t occupant{};
+    for (auto& row : h.lines_of("map_occupant")) {
+        std::string identity, room;
+        bool local{};
+        if (row >> std::quoted(identity) >> std::quoted(room) >> local && local) config.pickup_actor = occupant;
+        ++occupant;
+    }
     std::map<std::size_t, std::string> mount_revisions;
     for (std::size_t i = 0; i < parts.size(); ++i) {
         const auto& part = parts[i];
@@ -649,9 +852,18 @@ void lay_inventory(HouseBuild& h) {
         if (part.override_socket) config.override_sockets.emplace(i, part.override_interface);
         if (part.override_card) config.override_cards.emplace(i, part.override_interface);
         config.output_items[i] = part.output_item;
+        if ((part.output_item || ((part.tool || part.portable) && !part.bench_parent)) && part.pose > 0)
+            config.pickup_targets.emplace(i, studio::machines::InventoryPickupTarget{
+                part.pose, part.center, part.normal, part.radius});
         config.workpieces[i] = part.workpiece;
         config.fixed_bins[i] = part.output_bin && !part.chassis;
         config.portable[i] = part.portable;
+        if (part.game_item) config.game_items.emplace(i,*part.game_item);
+        if (part.identity == "freight_hall/shell/freight-hall-shell.lift_key") {
+            if (!part.portable || !config.pickup_targets.contains(i) || config.lift_key)
+                throw std::runtime_error("Invalid freight lift key");
+            config.lift_key = i;
+        }
         if (part.knob_mount) {
             const auto& mount = *part.knob_mount;
             if (mount.board >= items || !parts[mount.board].panel_cover || parts[mount.board].rear_board ||
@@ -696,6 +908,7 @@ void lay_inventory(HouseBuild& h) {
                     parts[mount->plate].fabrication_key != mount->revision)
                     throw std::runtime_error("Invalid folded cover workpiece");
                 replacement = mount->plate;
+                mount_revisions.emplace(i,mount->revision);
             }
             config.covers.emplace(i, replacement);
             for (const auto screw : part.release)
@@ -749,33 +962,72 @@ void lay_inventory(HouseBuild& h) {
                       "\nfield requires_tool int64 " + std::to_string(items) + "\nfield held_by int64 " + std::to_string(items) +
                       "\nfield output_released int64 " + std::to_string(items) + "\nfield installed int64 " + std::to_string(items) +
                       "\nfield selected int64 " + std::to_string(actors) + "\nfield slots int64 " + std::to_string(width * actors) + "\n";
-    const int table = h.table(seat.canvas, board);
-    h.table_class(seat.canvas, table, text);
-    h.power_board(seat.canvas, table, always_on(), {});
+    auto* server=h.machine(h.house,board.substr(0,board.rfind('/')));
+    const int table = h.table(server, board);
+    h.table_class(server, table, text);
+    h.power_board(server, table, always_on(), {});
     Bytes settings;
     {
         MemoryOutputArchive out;
         if (!studio::machines::inventory_format::save(config, out)) throw std::runtime_error("The inventory settings did not write");
         settings = out.bytes;
     }
-    const int row = h.row(seat.canvas, table, "inventory", settings);
-    port_in(seat.canvas, "inventory_order", table, row, 0, packets(sizeof(studio::machines::InventoryOrder), 64));
-    port_out(seat.canvas, "inventory_receipt", table, row, 1, packets(sizeof(studio::machines::InventoryReceipt), 64));
+    const int row = h.row(server, table, "inventory", settings);
+    port_in(server, "inventory_order", table, row, 0, packets(sizeof(studio::machines::InventoryOrder), 64));
+    port_out(server, "inventory_receipt", table, row, 1, packets(sizeof(studio::machines::InventoryReceipt), 64));
     // The shell's changes to the table as edits, a whole restored table as a load; the table back on its state wire.
-    port_in(seat.canvas, "inventory_edit", table, row, 2, packets(sizeof(studio::machines::InventoryEdit), 256));
-    port_in(seat.canvas, "inventory_load", table, row, 3, tensors(4));
-    port_out(seat.canvas, "inventory_state", table, row, 4, tensors(2, 2));
+    port_in(server, "inventory_edit", table, row, 2, packets(sizeof(studio::machines::InventoryEdit), 256));
+    port_in(server, "inventory_load", table, row, 3, tensors(4));
+    port_out(server, "inventory_state", table, row, 4, tensors(2, 2));
+    for(auto& panel:h.lines_of("map_hal_panel")) {
+        std::string hal_board;
+        if(!(panel>>std::quoted(hal_board)) || hal_board.empty())throw std::runtime_error("Invalid HAL panel board");
+        h.cable("@"+board+".inventory:state for installed sockets > @"+hal_board+"/physical supply.hal_supply:installed sockets",
+                "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip");
+    }
+    if (config.lift_key) {
+        std::string walker;
+        if (auto lines = h.lines_of("map_walk_board"); !lines.empty()) lines.front() >> std::quoted(walker);
+        if (walker.empty()) throw std::runtime_error("A freight lift key needs a walker board");
+        h.cable("@"+board+".inventory:lift key > @"+walker+".walk_collide:lift key",
+                "bytes 1 slots 1 keep 1 empty skip");
+    }
     // The parts out of the room (in a hand, a cover off its seat): the pose extra for the raster (port 36), from the
     // inventory's second state pin.
     if (const auto raster = h.raster_board(); !raster.empty()) {
         studio::machines::InventoryPosesSettings poses;
-        for (const auto& part : parts) poses.parts.push_back({std::int32_t(part.pose), std::uint8_t(part.panel_cover ? 1 : 0)});
-        const int poses_table = h.table(seat.canvas, "Inventory poses");
-        h.table_class(seat.canvas, poses_table, std::string("nodus.table-class.v1\nclass InventoryPoses\n") + kPowerBoardFields);
-        h.power_board(seat.canvas, poses_table, always_on(), {});
-        const int poses_row = h.row(seat.canvas, poses_table, "inventory_poses", saved(poses));
-        wire(seat.canvas, {table, board_port(row, 5), poses_table, board_port(poses_row, 0)}, tensors(2, 2), "the inventory's parts");
-        h.cable("@Inventory poses.inventory_poses:1 > @" + raster + ".phong_raster:36", "bytes 8 slots 2 type abstract-tensor dtype 16");
+        for (std::size_t i=0;i<parts.size();++i) {
+            const auto& part=parts[i];
+            auto& placed=poses.parts.emplace_back();
+            placed.pose=part.pose;
+            placed.panel_cover=part.panel_cover.has_value() || part.cover || !part.chip_board.empty();
+            placed.output_item=part.output_item;
+            if (part.bench_parent) placed.parent=std::int64_t(*part.bench_parent);
+            placed.has_rest_origin=part.has_rest_origin;
+            placed.rest_origin=part.rest_origin;
+            if (part.mount_variant) {
+                placed.variant_pose=part.mount_variant->pose;
+                placed.variant_profile=std::int64_t(part.mount_variant->plate);
+                placed.variant_seat=std::int64_t(part.pcb_plate.value_or(i));
+            }
+        }
+        for (auto& line : h.lines_of("inventory_workbench")) {
+            for (double& value : poses.workbench) line >> value;
+            if (!line) throw std::runtime_error("Invalid inventory workbench");
+            poses.has_workbench=1;
+        }
+        const int poses_table = h.table(server, "Inventory poses");
+        h.table_class(server, poses_table, std::string("nodus.table-class.v1\nclass InventoryPoses\n") + kPowerBoardFields);
+        h.power_board(server, poses_table, always_on(), {});
+        const int poses_row = h.row(server, poses_table, "inventory_poses", saved(poses));
+        wire(server, {table, board_port(row, 5), poses_table, board_port(poses_row, 0)}, tensors(2, 2), "the inventory's parts");
+        h.cable("@Inventory poses.inventory_poses:1 > @" + raster + ".phong_raster:36", "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip");
+        for (auto& line : h.lines_of("map_view_rack")) {
+            std::string camera;
+            if (line >> std::quoted(camera) && !camera.empty())
+                h.cable("@Inventory poses.inventory_poses:2 > @"+camera+".*:inventory_poses",
+                        "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip");
+        }
     }
 }
 
@@ -800,17 +1052,414 @@ void find_controls(NodusHeadlessGraph* graph, const std::string& controls_id, st
     }
 }
 
+// The Bright Studio's photo desk (map_photo_desk): its server's board, wired to what it moves and to the renderer. What
+// it can photograph (photo_subject), the studio it does it in (photo_room, photo_lens) and the studio's movable units
+// (studio_set) are the package's. Its buttons and the control desk's copy of the moved stands are the control desk's
+// (lay_control_desk).
+std::string photo_desk_board(HouseBuild& h) {
+    std::string board;
+    if (auto lines = h.lines_of("map_photo_desk"); !lines.empty()) lines.front() >> std::quoted(board);
+    return board;
+}
+std::string photo_rack_board(HouseBuild& h) {
+    std::string board;
+    if (auto lines = h.lines_of("map_photo_rack"); !lines.empty()) lines.front() >> std::quoted(board);
+    return board;
+}
+// The photo rack's card: the row between the desk's shutter and the renderer, which also switches the studio's lamps.
+void lay_photo_rack(HouseBuild& h, const std::string& board) {
+    using namespace studio::machines;
+    PhotoSyncSettings sync;
+    std::int32_t outputs{};
+    for (auto& line : h.lines_of("photo_rack_lamp")) {
+        auto& l = sync.lamps.emplace_back();
+        if (!(line >> std::quoted(l.group) >> l.output) || l.output < 0 || l.output > 64) throw std::runtime_error("The photo rack's lamp " + l.group + " is invalid");
+        outputs = std::max(outputs, l.output);
+    }
+    sync.outputs.assign(std::size_t(outputs), 1);
+    const auto slash = board.rfind('/');
+    if (slash == std::string::npos) throw std::runtime_error(board + " names no machine");
+    auto* canvas = h.machine(h.place_parent(board.substr(0, slash)), board.substr(0, slash), nullptr);
+    const int table = h.table(canvas, board);
+    const auto timing = crystal_timing_product(h);
+    const double crystal = board_crystal(h, board);
+    if (timing.empty() || !(crystal > 0.)) throw std::runtime_error(board + ": no timing-card product or fitted crystal");
+    h.table_class(canvas, table, timed_class(h, timing, std::string("nodus.table-class.v1\nclass PhotoRack\n") + kPowerBoardFields));
+    h.power_board(canvas, table, always_on(), {});
+    lay_timing_card(h, canvas, table, timing, "dt", crystal);
+    h.row(canvas, table, "photo_sync", saved(sync));
+}
+void lay_photo_desk(HouseBuild& h) {
+    const auto board = photo_desk_board(h);
+    if (board.empty()) return;
+    using namespace studio::machines;
+    PhotoDeskSettings desk;
+    const auto invalid = [&](const std::string& what) { return std::runtime_error("The photo desk's " + what + " is missing or invalid"); };
+    for (auto& line : h.lines_of("photo_subject")) {
+        auto& s = desk.subjects.emplace_back();
+        std::size_t runs{};
+        line >> std::quoted(s.name) >> std::quoted(s.title) >> std::quoted(s.side) >> s.yaw;
+        for (auto* v : {&s.middle}) for (double& x : *v) line >> x;
+        for (double& x : s.half) line >> x;
+        for (auto* v : {&s.low, &s.high}) for (double& x : *v) line >> x;
+        if (!(line >> runs) || !runs || runs > 100000) throw invalid("subject " + s.name);
+        s.parts.resize(runs);
+        for (auto& [first, count] : s.parts) line >> first >> count;
+        if (!line) throw invalid("subject " + s.name);
+    }
+    for (auto& line : h.lines_of("studio_set")) {
+        auto& u = desk.units.emplace_back();
+        line >> std::quoted(u.name) >> u.pose;
+        for (double& x : u.at) line >> x;
+        if (!(line >> u.yaw) || u.pose <= 0) throw invalid("studio unit " + u.name);
+    }
+    const auto numbers = [&](const char* key, auto& values) {
+        auto lines = h.lines_of(key);
+        if (lines.size() != 1) throw invalid(key);
+        for (double& x : values) lines.front() >> x;
+        if (!lines.front()) throw invalid(key);
+    };
+    numbers("photo_room", desk.room);
+    numbers("photo_lens", desk.lens);
+    desk.head = -1;
+    if (std::ifstream input(h.package / "camera-heads.txt"); input) {
+        std::string owner, camera_board;
+        for (std::int32_t k = 0; input >> std::quoted(owner) >> std::quoted(camera_board); ++k) {
+            std::array<double, 6> pose{};
+            for (auto& value : pose) input >> value;
+            if (!input) throw invalid("camera head");
+            if (owner != "photo_studio/studio_camera") continue;
+            desk.head = k;
+            std::copy_n(pose.begin(), 3, desk.eye.begin());
+            std::copy_n(pose.begin() + 3, 3, desk.direction.begin());
+        }
+    }
+    if (desk.head < 0) throw invalid("studio camera");
+    if (desk.units.empty()) throw invalid("studio");
+    for (auto& line : h.lines_of("studio_cord")) {
+        auto& c = desk.cords.emplace_back();
+        line >> std::quoted(c.unit) >> c.poses[0] >> c.poses[1];
+        for (auto* v : {&c.anchor, &c.foot, &c.elbow}) for (double& x : *v) line >> x;
+        if (!line || c.poses[0] <= 0 || c.poses[1] <= 0) throw invalid("cord of " + c.unit);
+    }
+
+    const auto slash = board.rfind('/');
+    if (slash == std::string::npos) throw std::runtime_error(board + " names no machine");
+    auto* canvas = h.machine(h.place_parent(board.substr(0, slash)), board.substr(0, slash), nullptr);
+    const int table = h.table(canvas, board);
+    // The card runs on the crystal fitted to it, as the dyno desk's does.
+    const auto timing = crystal_timing_product(h);
+    const double crystal = board_crystal(h, board);
+    if (timing.empty() || !(crystal > 0.)) throw std::runtime_error(board + ": no timing-card product or fitted crystal");
+    h.table_class(canvas, table, timed_class(h, timing, std::string("nodus.table-class.v1\nclass PhotoDesk\n") + kPowerBoardFields));
+    h.power_board(canvas, table, always_on(), {});
+    lay_timing_card(h, canvas, table, timing, "dt", crystal);
+    h.row(canvas, table, "photo_desk", saved(desk));
+
+    std::string walker, camera;
+    const auto raster = h.raster_board();
+    if (auto lines = h.lines_of("map_walk_board"); !lines.empty()) lines.front() >> std::quoted(walker);
+    if (auto lines = h.lines_of("map_view_rack"); !lines.empty()) lines.front() >> std::quoted(camera);
+    if (walker.empty() || camera.empty() || raster.empty()) throw std::runtime_error("The photo desk needs the walk board, the view rack and the Phong renderer");
+    const auto at = "@" + board + ".photo_desk:";
+    // Where its stands go: the walker moves them, and the control desk presses the controls on them where they now are.
+    h.split(board, "photo_desk", {"stands"}, sizeof(WalkEdit), false, false);
+    const std::string tensors = "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip";
+    // The album is a table of its own in the same machine, run on its own: the disk keeps nobody waiting.
+    const int album = h.table(canvas, board + " album");
+    h.table_class(canvas, album, std::string("nodus.table-class.v1\nclass PhotoAlbum\n") + kPowerBoardFields);
+    h.power_board(canvas, album, always_on(), {});
+    const auto folder = (h.home / "photos").u8string();
+    h.row(canvas, album, "photo_album", saved(PhotoAlbumSettings{{folder.begin(), folder.end()}}));
+    if (!nodus_headless_set_module_exec_mode(canvas, album, 3)) throw std::runtime_error("Cannot run the photo album on its own");
+    h.cable(at + "print > @" + board + " album.photo_album:prints", "bytes " + std::to_string(sizeof(PhotoPrint)) + " slots 2 empty wait");
+    // Its second chip holds the lamps' dials: what each gives goes to the light board, from what its circuit delivers.
+    StudioLightsSettings lamps;
+    for (auto& line : h.lines_of("studio_lamp")) {
+        auto& l = lamps.lamps.emplace_back();
+        if (!(line >> std::quoted(l.group) >> std::quoted(l.profile) >> l.full >> l.level)) throw invalid("lamp " + l.group);
+    }
+    if (!lamps.lamps.empty()) {
+        h.row(canvas, table, "studio_lights", saved(lamps));
+        std::string light;
+        for (auto& line : h.lines_of("map_compute_board")) {
+            std::string name, chip;
+            if (line >> std::quoted(name) >> std::quoted(chip) && chip == "nodus.studio.light") light = name;
+        }
+        if (light.empty()) throw std::runtime_error("The studio's lamps need the light board");
+        const std::string text = "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip";
+        h.cable("@" + board + ".studio_lights:lamp levels > @" + light + ".light_in:11", text);
+        h.cable("@House power work.house_power_publish:light levels > @" + board + ".studio_lights:circuit levels", text);
+    }
+    h.cable(at + "stands > @" + walker + ".walk_collide:edits", "bytes " + std::to_string(sizeof(WalkEdit)) + " slots 64 empty skip");
+    h.cable(at + "camera head > @" + camera + ".rack_camera:4", tensors);
+    const std::string shutter = "@" + raster + ".phong_raster:" + std::to_string(raster_photo_order_pin),
+                      picture = "@" + raster + ".phong_raster:" + std::to_string(raster_photo_pin),
+                      photos = "bytes " + std::to_string(sizeof(PhotoTaken)) + " slots 4 empty skip";
+    if (const auto rack = photo_rack_board(h); !rack.empty() && !lamps.lamps.empty()) {
+        lay_photo_rack(h, rack);
+        const auto sync = "@" + rack + ".photo_sync:";
+        h.cable(at + "photo order > " + sync + "photo order", tensors);
+        h.cable(sync + "shutter > " + shutter, tensors);
+        h.cable(picture + " > " + sync + "photo", photos);
+        h.cable(sync + "photo taken > " + at + "photo", photos);
+        h.cable(sync + "lamp levels > @" + board + ".studio_lights:rack levels", tensors);
+    } else {
+        h.cable(at + "photo order > " + shutter, tensors);
+        h.cable(picture + " > " + at + "photo", photos);
+    }
+}
+
+// The monitors that show a row's own picture (panel_screen: the glass, its place and pixels, whose picture it is): the
+// row's newest picture to the renderer's port for that line.
+void lay_panel_screens(HouseBuild& h) {
+    const auto raster = h.raster_board();
+    std::string readout;
+    if (raster.empty()) return;
+    if (auto lines = h.lines_of("map_dyno_cell"); !lines.empty()) lines.front() >> std::quoted(readout);
+    const auto desk = photo_desk_board(h);
+    int port = studio::machines::raster_panel_pin;
+    for (auto& line : h.lines_of("panel_screen")) {
+        std::string glass, shows;
+        double skipped{};
+        line >> std::quoted(glass);
+        for (int i = 0; i < 13; ++i) line >> skipped;
+        line >> std::quoted(shows);
+        if (!line) throw std::runtime_error("Invalid monitor " + glass);
+        if (port == studio::machines::raster_panel_pin + studio::machines::raster_panel_count)
+            throw std::runtime_error("The renderer has no port for the monitor " + glass);
+        const std::string from = shows == "photo_desk" && !desk.empty() ? desk + ".photo_desk:screen"
+                               : shows == "EngineCycleSim" && !readout.empty() ? readout + ".dyno_readout:0" : "";
+        if (!from.empty())
+            h.cable("@" + from + " > @" + raster + ".phong_raster:" + std::to_string(port),
+                    "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip");
+        ++port;
+    }
+}
+
 void lay_control_desk(HouseBuild& h) {
     const auto controls_id = h.tool_id("board_controls");
     if (controls_id.empty()) throw std::runtime_error("The row board_controls did not build");
     std::vector<ControlTarget> targets;
     find_controls(h.top, controls_id, targets);
-    if (targets.empty()) return;
+    // One use ray has one receiver. When there are physical face controls, the control desk takes it first and
+    // passes unmatched rays to the inventory. Otherwise the inventory takes it directly.
+    std::string walker, inventory;
+    if (auto lines=h.lines_of("map_walk_board"); !lines.empty()) lines.front() >> std::quoted(walker);
+    if (auto lines=h.lines_of("map_inventory_board"); !lines.empty()) lines.front() >> std::quoted(inventory);
+    const auto ray_contract="bytes " + std::to_string(sizeof(studio::machines::InventoryPickupRay)) + " slots 8";
+    const auto from_walker="@"+walker+".walk_collide:pickup ray";
+    const auto to_inventory="@"+inventory+".inventory:aimed pickup";
+    const auto to_walker="@"+walker+".walk_collide:unclaimed use";
+    const bool actor_uses=((h.pather_installed()&&h.has("map_video_lab_vcr"))||h.has("map_avatar_learning"))&&h.has("map_occupancy")&&!walker.empty();
+    const auto actor_contract="bytes "+std::to_string(sizeof(studio::machines::ActorUseRay))+" slots 8 empty skip";
+    const auto actor_from="@"+walker+".walk_collide:actor use ray";
+    const auto actor_inventory="@"+inventory+".inventory:actor pickup";
+    const auto actor_return="@"+walker+".walk_collide:actor unclaimed use";
+    // The ground is the hand's last taker before the walker's doors: with the shovel held, a use aimed at soil, at
+    // turf or at the pond's liner is the ground's, and any other goes on. The inventory tells it what is held, and
+    // passes it a pull of the trigger that fired nothing (the shovel's trigger fills).
+    NodusHeadlessGraph* ground_canvas = nullptr;
+    const bool ground = !walker.empty() && !inventory.empty() &&
+                        nodus_headless_find_place(h.top, "@Pond ground", &ground_canvas) >= 0;
+    if (ground) {
+        h.cable("@"+inventory+".inventory:unclaimed use > @Pond ground.pond_ground:use ray",ray_contract+" empty skip");
+        h.cable("@Pond ground.pond_ground:unclaimed use > "+to_walker,ray_contract);
+        h.cable("@"+inventory+".inventory:selected item > @Pond ground.pond_ground:hand item","bytes 8 slots 1 keep 1 empty skip");
+        h.cable("@"+inventory+".inventory:unclaimed fire > @Pond ground.pond_ground:trigger",
+                "bytes "+std::to_string(sizeof(studio::machines::AdmittedFire))+" slots 8 empty skip");
+    } else if (!walker.empty() && !inventory.empty())
+        h.cable("@"+inventory+".inventory:unclaimed use > "+to_walker,ray_contract);
+    if(actor_uses&&!inventory.empty())
+        h.cable("@"+inventory+".inventory:actor unclaimed use > "+actor_return,actor_contract);
+    if(!inventory.empty()&&h.has("map_projectile_trigger")) {
+        auto triggers=h.lines_of("map_projectile_trigger");
+        std::string destination;
+        if(triggers.size()!=1||!(triggers.front()>>std::quoted(destination))||destination.empty())
+            throw std::runtime_error("Invalid projectile trigger board");
+        h.cable("@"+inventory+".inventory:shot request > @"+destination+".projectile_trigger:actor shot request",
+                "bytes "+std::to_string(sizeof(studio::machines::ActorShotRequest))+" slots 64 empty skip");
+        if(h.has("map_occupancy")&&!walker.empty()) {
+            std::string circuit,board,chip;
+            auto map=h.lines_of("map_machine");
+            if(map.size()!=1||!(map.front()>>std::quoted(circuit)>>std::quoted(board)>>std::quoted(chip)))
+                throw std::runtime_error("Invalid fire admission map machine");
+            h.cable("@"+circuit+"/"+chip+".house_map:admitted fire > @"+inventory+".inventory:admitted fire",
+                    "bytes "+std::to_string(sizeof(studio::machines::AdmittedFire))+" slots 8 empty skip");
+            h.cable("@"+walker+".walk_collide:live fire > @"+circuit+"/"+chip+".house_map:live fire",
+                    "bytes "+std::to_string(sizeof(studio::machines::LiveFireIntent))+" slots 8 empty skip");
+        }
+    }
+    if (targets.empty()) {
+        if (!walker.empty() && !inventory.empty()) h.cable(from_walker+" > "+to_inventory,ray_contract);
+        if(actor_uses&&!inventory.empty())h.cable(actor_from+" > "+actor_inventory,actor_contract);
+        return;
+    }
+    studio::machines::ControlDeskSettings desk{static_cast<int>(targets.size())};
+    std::uint64_t occupant{};
+    for (auto& line:h.lines_of("map_occupant")) {
+        std::string identity, room;
+        bool local{};
+        if (line>>std::quoted(identity)>>std::quoted(room)>>local && local) desk.local_actor=occupant;
+        ++occupant;
+    }
+    // The sheet machines' own momentary buttons are face_control records on their physical panel.
+    std::map<std::string,int> sheet_boards;
+    for (auto& line : h.lines_of("map_sheet_motion")) {
+        std::string board;
+        line >> std::quoted(board);
+        const auto it=std::ranges::find_if(targets,[&](const auto& t){return t.name==board;});
+        if (it!=targets.end()) sheet_boards.emplace(board.substr(0,board.rfind('/')),int(it-targets.begin()));
+    }
+    // The dyno console's controls are pulsed fields of its card's table, as the sheet machines' buttons are.
+    int dyno_board=-1;
+    for (auto& line : h.lines_of("map_dyno_cell")) {
+        std::string board;
+        line >> std::quoted(board);
+        const auto it=std::ranges::find_if(targets,[&](const auto& t){return t.name==board;});
+        if (it==targets.end()) throw std::runtime_error("The dyno cell's card "+board+" has no controls row");
+        dyno_board=int(it-targets.begin());
+    }
+    using namespace studio::machines;
+    std::map<std::string,std::string> compute;
+    for (auto& line:h.lines_of("map_compute_board")) {
+        std::string board,chip;
+        if (line>>std::quoted(board)>>std::quoted(chip)) compute[chip]=board;
+    }
+    std::string camera,filter,blueprint,matrix,map_circuit,map_board,map_chip;
+    if (auto lines=h.lines_of("map_view_rack");!lines.empty()) lines.front()>>std::quoted(camera)>>std::quoted(filter);
+    if (auto lines=h.lines_of("map_blueprint");!lines.empty()) lines.front()>>std::quoted(blueprint);
+    if (auto lines=h.lines_of("map_video_matrix");!lines.empty()) lines.front()>>std::quoted(matrix);
+    std::vector<std::string> camera_heads;
+    if (std::ifstream input(h.package/"camera-heads.txt");input)
+        for (std::string owner,board;input>>std::quoted(owner)>>std::quoted(board);) {
+            std::array<double,6> pose{};
+            for(auto& value:pose) input>>value;
+            if(!input)throw std::runtime_error("Invalid placed camera head");
+            camera_heads.push_back(owner);
+        }
+    if (auto lines=h.lines_of("map_machine");!lines.empty()) lines.front()>>std::quoted(map_circuit)>>std::quoted(map_board)>>std::quoted(map_chip);
+    const auto photo_desk=photo_desk_board(h), photo_rack=photo_rack_board(h);
+    std::vector<std::string> native_targets;
+    const auto route=[&](ControlFace& face,const std::string& target,const auto& packet,bool tensor=false) {
+        const int size=tensor?-1:int(sizeof(packet));
+        const auto found=std::ranges::find(native_targets,target);
+        if (found==native_targets.end()) {
+            face.native_output=int(native_targets.size());
+            native_targets.push_back(target);
+            desk.native_outputs.push_back(size);
+        } else {
+            face.native_output=int(found-native_targets.begin());
+            if (desk.native_outputs[face.native_output]!=size)
+                throw std::runtime_error("Inconsistent native control packet at "+target);
+        }
+        const auto* bytes=reinterpret_cast<const std::uint8_t*>(&packet);
+        face.native_packet.assign(bytes,bytes+sizeof(packet));
+    };
+    const auto action_index=[](const auto& names,const std::string& action) {
+        const auto found=std::ranges::find(names,action);
+        return found==names.end()?-1:int(found-names.begin());
+    };
+    // In PhongAction order (phong_board.h).
+    const std::array<std::string,10> phong_actions{"coverage","aa","bounce","redraw","ev","softness","lane","shader","layers",
+                                                   "marks"};
+    const std::array<std::string,5> camera_actions{"lens","focus","iris","back","finder"};
+    const std::array<std::string,6> light_source_actions{"source_select","source_adjust","source_falloff","source_priority","source_group","source_all"};
+    const std::array<std::string,6> blueprint_actions{"map","reference","previous","next","publish","wall"};
+    for (auto& line : h.lines_of("face_control")) {
+        std::string owner,identity,label,machine,action;
+        bool drag{};
+        if (!(line >> std::quoted(owner) >> std::quoted(identity) >> std::quoted(label) >>
+              std::quoted(machine) >> std::quoted(action) >> drag)) continue;
+        const auto found=sheet_boards.find(owner);
+        ControlFace face;
+        face.field=action; face.board=-1;
+        if (found!=sheet_boards.end() && !drag && (action=="start" || action=="pause" || action=="select"))
+            face.board=found->second;
+        else if (machine=="dyno_cell_chip:dyno_cell" && dyno_board>=0)
+            face.board=dyno_board;
+        else if (machine=="nodus.studio.phong.panel" && compute.contains("nodus.studio.phong.raster")) {
+            const int code=action_index(phong_actions,action);
+            if(code<0)continue;
+            route(face,"@"+compute.at("nodus.studio.phong.raster")+".phong_panel:controls",PhongControl{code,0});
+        } else if (machine=="nodus.studio.hdr" && compute.contains("nodus.studio.hdr") && (action=="manual" || action=="trim_ev")) {
+            route(face,"@"+compute.at("nodus.studio.hdr")+".hdr_normalizer:controls",HdrControl{action=="manual"?HdrControl::manual:HdrControl::trim,0});
+        } else if (machine=="nodus.studio.geometry.camera" && !camera.empty()) {
+            const int code=action_index(camera_actions,action);
+            if(code<0)continue;
+            route(face,"@"+camera+".rack_camera:13",std::array<double,3>{double(camera_order::detent),double(code),0.},true);
+        } else if (machine=="nodus.studio.geometry.filter" && !camera.empty() && (action=="mesh_detail" || action=="sampled_visibility")) {
+            route(face,"@"+camera+".rack_camera:13",std::array<double,2>{double(action=="mesh_detail"?camera_order::detail:camera_order::sampled),0.},true);
+        } else if (machine=="nodus.studio.camera.head" && !camera.empty()) {
+            const int code=action_index(camera_heads,owner);
+            if(code<0)continue;
+            route(face,"@"+camera+".rack_camera:13",std::array<double,2>{double(camera_order::head),double(code)},true);
+        } else if (machine=="nodus.studio.video.matrix" && !matrix.empty()) {
+            const std::string pin=action=="shell_source"?"shell_selector":action=="projector_source"?"projector_selector":action=="tv_source"?"tv_selector":"";
+            if(pin.empty())continue;
+            route(face,"@"+matrix+"/Video matrix board.video_switch:"+pin,std::int64_t(0));
+        } else if (machine=="nodus.studio.light.panel" && compute.contains("nodus.studio.light.panel")) {
+            const int code=action_index(light_source_actions,action);
+            if(code<0)continue;
+            route(face,"@"+compute.at("nodus.studio.light.panel")+".light_panel_out:"+std::to_string(2+code),std::int64_t(1));
+        } else if (machine=="power") {
+            // A rear rocker: a press moves the contact on its machine's power board.
+            const auto board=rocker_board(h,owner);
+            if(board.empty() || drag)continue;
+            route(face,"@"+board+".power_switch:paddle",std::int32_t(1));
+        } else if (machine=="blueprint" && !blueprint.empty()) {
+            const int code=action_index(blueprint_actions,action);
+            if(code<0)continue;
+            route(face,"@"+blueprint+".blueprint_publish:presses",std::int64_t(code+1));
+        } else if (machine=="nodus.studio.light" && compute.contains("nodus.studio.light")) {
+            const auto address="@"+compute.at("nodus.studio.light")+".light_in:";
+            if(action=="light_limit" || action=="exposure_limit")route(face,address+"limits",LightLimitControl{action=="light_limit"?0:1,0});
+            else if(action=="hold" || action=="link")route(face,address+action,std::uint8_t(1));
+            else continue;
+        } else if (machine=="photo_desk" && !photo_desk.empty() && !drag && action.size()<sizeof(PhotoCommand)) {
+            PhotoCommand words{};
+            std::ranges::copy(action,words.text.begin());
+            route(face,"@"+photo_desk+".photo_desk:commands",words);
+        } else if (machine=="photo_rack" && !photo_rack.empty() && !drag) {
+            const auto number=action.rfind('_')==std::string::npos?0:std::atoi(action.c_str()+action.rfind('_')+1);
+            PhotoRackPress press{PhotoRackPress::test,0};
+            if (action.starts_with("lamp_")) press={PhotoRackPress::lamp,number-1};
+            else if (action.starts_with("out_")) press={PhotoRackPress::output,number-1};
+            else if (action!="test") throw std::runtime_error("The photo rack has no control "+action);
+            route(face,"@"+photo_rack+".photo_sync:controls",press);
+        } else if (machine=="studio_lights" && !photo_desk.empty()) {
+            int lamp=0;
+            bool known=false;
+            for (auto& entry : h.lines_of("studio_lamp")) {
+                std::string group;
+                if ((known=bool(entry>>std::quoted(group)) && group==action)) break;
+                ++lamp;
+            }
+            if (!known) throw std::runtime_error("The dial of no studio lamp: "+action);
+            face.field="lamp "+std::to_string(lamp);
+            route(face,"@"+photo_desk+".studio_lights:dials",StudioLampOrder{lamp,0});
+        } else if (machine=="game" && action=="reload" && !inventory.empty() && !drag) {
+            route(face,"@"+inventory+".inventory:reload",std::uint64_t{});
+            face.actor_offset=0;
+        } else if (machine=="nodus.studio.map_console" && !map_circuit.empty() && !map_chip.empty()) {
+            const auto pin=std::find_if(std::begin(kConsolePins),std::end(kConsolePins),[&](const char* name){return action==name;});
+            if(pin==std::end(kConsolePins))continue;
+            route(face,"@"+map_circuit+"/"+map_chip+".house_map:"+std::to_string(pin-std::begin(kConsolePins)),std::int64_t(0));
+        } else continue;
+        for (auto* axis : {&face.center,&face.right,&face.up,&face.normal})
+            for (double& value : *axis) line >> value;
+        for (double& value : face.half) line >> value;
+        line >> face.pose;
+        if (!line || face.pose<0 || face.half[0]<=0. || face.half[1]<=0.) throw std::runtime_error("Invalid sheet machine button "+identity);
+        desk.faces.push_back(std::move(face));
+    }
+    if (!desk.faces.empty() && desk.boards+8+int(native_targets.size())>GP_CANVAS_ROW_PORT_STRIDE)
+        throw std::runtime_error("The control desk has insufficient contacts for its aimed controls");
     const int table = h.table(h.house, "Control desk");
     h.table_class(h.house, table, std::string("nodus.table-class.v1\nclass ControlDesk\n") + kPowerBoardFields);
     h.power_board(h.house, table, always_on(), {});
     const int row = h.row(h.house, table, "control_desk",
-                          saved(studio::machines::ControlDeskSettings{static_cast<int>(targets.size())}));
+                          saved(desk));
     port_in(h.house, "board_controls", table, row, 0,
             packets(static_cast<std::int32_t>(sizeof(studio::machines::BoardControlOrder)), 256));
     const auto controls = packets(static_cast<std::int32_t>(sizeof(studio::machines::BoardControl)), 32);
@@ -821,6 +1470,37 @@ void lay_control_desk(HouseBuild& h) {
                                           board_port(target.row, 0), ("controls_" + target.name).c_str(), &controls,
                                           error, sizeof(error)) < 0)
             throw std::runtime_error(target.name + ": cannot wire its controls: " + error);
+    }
+    for (std::size_t k=0;k<native_targets.size();++k) {
+        const int size=desk.native_outputs[k];
+        const auto wire=size<0 ? "bytes 8 slots 8 type abstract-tensor dtype 16" : "bytes "+std::to_string(size)+" slots 8";
+        h.cable("@Control desk.control_desk:"+std::to_string(desk.boards+3+int(k))+" > "+native_targets[k],wire);
+    }
+    if (!walker.empty()) {
+        if (!desk.faces.empty()) {
+            h.cable(from_walker+" > @Control desk.control_desk:aimed controls",ray_contract);
+            if(actor_uses) {
+                h.cable(actor_from+" > @Control desk.control_desk:actor controls",actor_contract);
+                h.cable("@Control desk.control_desk:actor pickup ray > "+(inventory.empty()?actor_return:actor_inventory),actor_contract);
+            }
+            h.split(walker,"walk_collide",{"control aim"},sizeof(studio::machines::InventoryPickupRay),false,true);
+            h.cable("@"+walker+".walk_collide:control aim > @Control desk.control_desk:control aim",ray_contract);
+            if(h.has("map_native_head_peer"))
+                h.cable("@Control desk.control_desk:display pointer > @Native head pointer.tcp_byte_stream:send",
+                        "bytes "+std::to_string(sizeof(NodusShellPointer))+" slots 2 empty skip");
+            else port_out(h.house,nodus_shell_pointer,table,row,desk.boards+4+int(native_targets.size()),
+                          packets(sizeof(NodusShellPointer),2));
+            // A control on a stand that the photo desk moves is pressed where the stand now is.
+            if (!photo_desk.empty() && std::ranges::any_of(desk.faces,[](const auto& face) { return face.pose>0; }))
+                h.cable("@"+photo_desk+".photo_desk:stands > @Control desk.control_desk:moved parts",
+                        "bytes "+std::to_string(sizeof(WalkEdit))+" slots 64 empty skip");
+            if (!inventory.empty())
+                h.cable("@Control desk.control_desk:pickup ray > "+to_inventory,ray_contract);
+            else h.cable("@Control desk.control_desk:pickup ray > "+to_walker,ray_contract);
+        } else if (!inventory.empty()) {
+            h.cable(from_walker+" > "+to_inventory,ray_contract);
+            if(actor_uses)h.cable(actor_from+" > "+actor_inventory,actor_contract);
+        }
     }
 }
 
@@ -873,10 +1553,79 @@ void lay_edit_asker(HouseBuild& h) {
 
 }  // namespace
 
+void restore_raster_job_rows(HouseBuild& h) {
+    // Checkpoint restores have the saved GPU work rows but no in-process
+    // job_rows index. Recover the raster's catalogue job from its row state.
+    if (const auto raster=h.raster_board(); !raster.empty()) {
+        NodusHeadlessGraph* canvas=nullptr;
+        const int table=nodus_headless_find_place(h.top,("@"+raster).c_str(),&canvas);
+        if (table>=0 && canvas && !h.job_rows.contains({canvas,table,"phong_raster"})) {
+            for (int row=0;row<nodus_headless_get_module_row_count(canvas,table);++row) {
+                GP_CanvasModuleRowInfo info{};
+                char id[512]{};
+                if (!nodus_headless_get_module_row(canvas,table,row,&info,id,sizeof(id)) ||
+                    !std::string_view(id).starts_with("nodus.volunteer.work")) continue;
+                size_t size{};
+                nodus_headless_get_row_state(canvas,table,row,nullptr,0,&size);
+                if (size<sizeof(std::uint32_t)+5*sizeof(std::uint64_t)) continue;
+                std::vector<std::uint8_t> state(size);
+                if (!nodus_headless_get_row_state(canvas,table,row,state.data(),state.size(),&size)) continue;
+                MemoryInputArchive input(state);
+                std::uint32_t version{};
+                std::array<std::uint64_t,4> settings{};
+                std::uint64_t length{};
+                if (!input.read(&version,sizeof(version)) || version!=1 ||
+                    !input.read(settings.data(),sizeof(settings)) || !input.read(&length,sizeof(length)) ||
+                    length!=std::string_view("phong_raster").size()) continue;
+                std::string job(length,'\0');
+                if (input.read(job.data(),job.size()) && job=="phong_raster") {
+                    h.job_rows[{canvas,table,job}]=row;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+void cable_avatar_learning(HouseBuild& h) {
+    auto declarations = h.lines_of("map_avatar_learning");
+    if (declarations.empty()) return;
+    auto walkers = h.lines_of("map_walk_board"), maps = h.lines_of("map_machine");
+    if (walkers.size() != 1 || maps.size() != 1)
+        throw std::runtime_error("Avatar learning needs the native walker and map");
+    std::string walker, map, map_board, map_chip;
+    walkers.front() >> std::quoted(walker);
+    maps.front() >> std::quoted(map) >> std::quoted(map_board) >> std::quoted(map_chip);
+    const auto walk = "@" + walker + ".walk_collide:";
+    for (auto& declaration : declarations) {
+        std::string identity, owner, product;
+        declaration >> std::quoted(identity) >> std::quoted(owner) >> std::quoted(product);
+        if (!declaration || identity.empty() || owner.empty() || product.empty())
+            throw std::runtime_error("Invalid avatar learning carrier");
+        const auto control = "@" + owner + "/game controls.avatar_policy:";
+        const auto register_port = "@" + map + "/" + map_chip + ".house_map:" + identity;
+        // Each keeps its newest: a player that is switched off takes nothing, and must not hold up the map's hits.
+        h.cable(register_port + " map observation > " + control + "map observation",
+                "bytes 8 slots 4 keep 4 type abstract-tensor dtype 2 empty skip");
+        h.cable(register_port + " hit feedback > " + control + "avatar hit feedback",
+                "bytes " + std::to_string(sizeof(studio::machines::AvatarHitFeedback)) + " slots 8 keep 8 empty skip");
+        h.cable(walk + identity + " observation > " + control + "walker observation",
+                "bytes " + std::to_string(sizeof(studio::ActorWalkObservation)) + " slots 2 keep 2 empty skip");
+        h.cable(control + "actor order > " + walk + identity + " order",
+                "bytes " + std::to_string(sizeof(studio::WalkOrder)) + " slots 1 empty skip");
+        h.cable(walk + identity + " receipt > " + control + "actor receipt",
+                "bytes " + std::to_string(sizeof(studio::WalkReceipt)) + " slots 1 empty skip");
+    }
+}
+
 void build_objects(HouseBuild& h) {
+    restore_raster_job_rows(h);
     lay_house_map(h);
+    cable_avatar_learning(h);
     lay_objects(h);
     lay_inventory(h);
+    lay_photo_desk(h);
+    lay_panel_screens(h);
     lay_control_desk(h);
     lay_edit_asker(h);
 }

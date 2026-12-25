@@ -7,6 +7,8 @@
 #include "house/row_settings.h"
 
 #include <array>
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -16,6 +18,20 @@ struct ITool;
 namespace studio::machines {
 
 inline constexpr int hdr_monitor_width = 640, hdr_monitor_height = 360;
+
+namespace hdr_display {
+inline double scale(double exposure,double trim,double peak,bool manual) {
+    return std::exp2(exposure+trim)/(manual ? 1. : std::max(1.,peak));
+}
+inline std::uint8_t encode(double linear) {
+    const double srgb = linear < .0031308 ? linear*12.92 : 1.055*std::pow(linear,1./2.4)-.055;
+    return static_cast<std::uint8_t>(std::lround(255*std::clamp(srgb,0.,1.)));
+}
+inline std::uint8_t sample(float value,double scale) {
+    const double x = std::max(0.,value*scale);
+    return encode(std::clamp((x*(2.51*x+.03))/(x*(2.43*x+.59)+.14),0.,1.));
+}
+}
 
 // What the camera measured for the next scene-linear image on the linear pin (peak < 0: the board measures it).
 struct HdrExposure { double ev{}, peak{-1.}; };

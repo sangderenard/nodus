@@ -3,7 +3,12 @@
 // front panel and the crossing the map's compiled chip takes next. It keeps them in its own MapState table.
 //  pins [0, 12): the console's controls (int64 steps); 12: orders in (MapOrder); 13: state out (float64 tensor,
 //  layout below); 14: the Resident's place out (ResidentPlace, when it changes); 15: the Resident's moves in (MapOrder); 16: the console state out (a copy of 13's tensor, for the console display).
+//  17: presented playback moves (validated MapOrder::occupant from the native playback row), 18: independent actor
+//  moves, 19: the local walker's accepted moves (MapOrder::occupant with the identity implicit in the map's local slot),
+//  20: the Avatar Projector's own copy of the state (F64 tensor), 21: the data dish's own copy.
 #include "row_settings.h"
+#include "projectile_signals.h"
+#include "walk_signals.h"
 
 #include <array>
 #include <cstddef>
@@ -19,7 +24,7 @@ namespace map_console {
 enum Action : std::int64_t {
     seek = 1, freeze, mute, ban, teleport, floor, follow, zoom, pan_left, pan_right, pan_up, pan_down, select
 };
-enum Flag : std::int64_t { frozen = 1, muted = 2, banned = 4 };
+enum Flag : std::int64_t { frozen = 1, muted = 2, banned = 4, unconscious = 8 };
 inline constexpr int pins = 12;
 }
 struct MapOrder {
@@ -36,6 +41,67 @@ struct MapOrder {
     std::array<double,3> feet{};
     std::array<char,64> identity{};
 };
+// An independent actor's completed physical movement, with the exact camera
+// that observed it. The map supplies the admitted actor slot on its output.
+struct MapActorMovement {
+    MapOrder order{};
+    std::array<double,3> eye{},direction{};
+    std::uint64_t actor_slot{UINT64_MAX};
+    std::uint64_t keyed{}; // 0 authored, 1 active live actor, 2 terminal physical seat
+};
+static_assert(sizeof(MapActorMovement)==184);
+// A use request resolved from native playback, before the map grants actor custody.
+// It names the same accepted feet as the preceding occupant move. No client-provided eye enters this record.
+struct MapUseCandidate {
+    std::array<char,64> identity{};
+    std::int64_t room{-1};
+    std::array<double,3> feet{}, eye{}, direction{};
+};
+struct AdmittedUse {
+    std::uint64_t actor{};
+    std::array<double,3> eye{}, direction{};
+};
+// A map-authorized shot intent. The inventory, not the presentation client, decides
+// which held weapon/ammunition can actually fire, and issues the ordinary projectile request.
+struct AdmittedFire {
+    std::uint64_t actor{};
+    std::array<double,3> eye{}, direction{};
+};
+// A trigger pull from a native physical walker, rather than a recorded presentation.
+// An empty identity denotes the map's authored local control slot; an authored actor names its seat.
+struct LiveFireIntent {
+    std::array<char,64> identity{};
+    std::array<double,3> eye{}, direction{};
+};
+using LiveUseIntent=LiveFireIntent;
+struct MapPlaybackEvent {
+    enum Kind : std::uint64_t { present, use, trigger, live_enter, live_control, live_leave };
+    Kind kind{present};
+    MapUseCandidate frame{};
+};
+inline MapPlaybackEvent map_control_event(const KeyedActorControl& control,std::uint64_t session=0) {
+    MapPlaybackEvent event{};event.kind=MapPlaybackEvent::live_control;
+    static_assert(sizeof(KeyedActorControl)+sizeof(session)<=sizeof(MapUseCandidate));
+    auto* payload=reinterpret_cast<std::byte*>(&event.frame);
+    std::memcpy(payload,&control,sizeof(control));std::memcpy(payload+sizeof(control),&session,sizeof(session));return event;
+}
+inline KeyedActorControl map_control(const MapPlaybackEvent& event) {
+    KeyedActorControl control{};std::memcpy(&control,&event.frame,sizeof(control));return control;
+}
+inline std::uint64_t map_control_session(const MapPlaybackEvent& event) {
+    std::uint64_t session{};std::memcpy(&session,reinterpret_cast<const std::byte*>(&event.frame)+sizeof(KeyedActorControl),sizeof(session));return session;
+}
+struct MapLiveMode {
+    WalkActorIdentity identity{};
+    std::int64_t room{-1};
+    std::array<double,3> eye{},direction{};
+    std::uint64_t session{},return_ticket{};
+};
+inline MapPlaybackEvent map_mode_event(MapPlaybackEvent::Kind kind,const MapLiveMode& mode) {
+    MapPlaybackEvent event{};event.kind=kind;static_assert(sizeof(MapLiveMode)<=sizeof(MapUseCandidate));
+    std::memcpy(&event.frame,&mode,sizeof(mode));return event;
+}
+inline MapLiveMode map_mode(const MapPlaybackEvent& event){MapLiveMode mode{};std::memcpy(&mode,&event.frame,sizeof(mode));return mode;}
 // The Resident's entry: present, flags, room, feet, and the tag of the last move from Walk / Collide it applied.
 struct ResidentPlace {
     double present{}, flags{}, room{};
@@ -50,16 +116,37 @@ enum : int {
 };
 // Then for each slot: flags, room, feet x, y, z, then identity_bytes characters.
 inline constexpr int slot_values = 5;
+// Optional network-state-only trailer after all capacity slots: magic,
+// version, count, then one record of slot, session low/high 32-bit limbs,
+// keyed state, eye xyz and direction xyz. All fields are F64; the two
+// limbs preserve the full session identity exactly. Other state pins
+// retain the original tensor layout.
+inline constexpr std::uint32_t network_camera_magic=0x31434d48;
+inline constexpr int network_camera_header=3,network_camera_values=10;
 }
 // The row "house_map", made with no arguments: its settings are the local player's slot, the occupant capacity and
-// the identity bytes per occupant (row_settings.h). The settings in the row's own format (magic 'HMAP', version 1),
+// the identity bytes per occupant, authored avatar hit groups and learning subscribers (row_settings.h, 'HMAP' version 3),
 // for whoever lays the row.
+struct AvatarHitGroup {
+    enum Zone : std::uint32_t { core, limb };
+    std::uint64_t instance{}, actor{};
+    double weight{};
+    Zone zone{core};
+    std::uint32_t reserved{};
+};
 struct HouseMapSettings {
     std::int64_t local{0};
     std::uint64_t capacity{8}, identity_bytes{64};
+    std::vector<AvatarHitGroup> hit_groups;
+    std::vector<std::string> learning_actors;
+    bool circulation_enabled{};
+    bool keyed_live_actors{};
+    std::int64_t keyed_spawn_room{-1};
+    std::array<double,3> keyed_spawn_eye{},keyed_spawn_direction{};
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        return house::open_settings(w, house::magic("HMAP"), 1) && w(local)(capacity)(identity_bytes).ok;
+        if (!house::open_settings(w, house::magic("HMAP"), keyed_live_actors?5:4) || !w(local)(capacity)(identity_bytes).ok) return false;
+        return w(hit_groups)(learning_actors)(circulation_enabled).ok && (!keyed_live_actors || w(keyed_live_actors)(keyed_spawn_room)(keyed_spawn_eye)(keyed_spawn_direction).ok);
     }
 };
 ITool* make_house_map();

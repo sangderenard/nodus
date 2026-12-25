@@ -119,3 +119,63 @@ def test_product_kind_hashes_and_physical_bindings_are_authoritative(tmp_path):
     _rehash(manifest_path)
     with pytest.raises(SpirvProductError, match="binding/dtype disagrees"):
         load_spirv_product(manifest_path)
+
+
+@pytest.fixture(scope="module")
+def indexed_products(tmp_path_factory):
+    nodus_root = pathlib.Path(__file__).resolve().parent.parent
+    turing_root = nodus_root.parent / "turing"
+    root = tmp_path_factory.mktemp("indexed_shader_products")
+    environment = os.environ.copy()
+    environment["PYTHONPATH"] = str(turing_root) + os.pathsep + environment.get("PYTHONPATH", "")
+    subprocess.run([sys.executable, "-u", str(turing_root / "tools" / "flux_spring_row_continuation.py"),
+                    "gpu-slice", "--directory", str(root)], cwd=turing_root, env=environment, check=True)
+    return {operation: next((root / "gpu-slices" / f"flux_{operation}").glob("*.spirv.json"))
+            for operation in ("gather", "scatter")}
+
+
+def test_runtime_indexed_extent_sources_are_adopted(indexed_products, tmp_path):
+    from nodus_graph import graph_definition_from_spirv_product, write_spirv_row_source
+
+    for operation, path in indexed_products.items():
+        product = load_spirv_product(path)
+        plan = product.launch.indexed
+        assert plan.operation == operation
+        graph = graph_definition_from_spirv_product(product, stable_id=0x1357, abstract_tensor_type_id=12)
+        output = next(resource for resource in product.resources if resource.access == "read_write")
+        connector = graph.connectors[output.view.slot]
+        expected = ((plan.selector_slot, 0), (plan.source_slot, 1)) if operation == "gather" else (
+            (plan.source_slot, 0), (plan.source_slot, 1))
+        assert tuple((source.connector.ordinal, source.axis) for source in connector.tensor.shape_sources) == expected
+        source = write_spirv_row_source(product, tmp_path / f"{operation}.cpp").read_text(encoding="utf-8")
+        assert "indexed shader validation failed" in source and "port_counts" in source
+    source = (tmp_path / "scatter.cpp").read_text(encoding="utf-8")
+    assert "indexed update extent disagreement" in source
+
+
+@pytest.mark.parametrize("damage", ("axis", "control", "byte_extent", "instance", "count_rank", "value_id"))
+def test_indexed_adopter_refuses_crossed_port_authorities(indexed_products, tmp_path, damage):
+    original = indexed_products["gather"]
+    shutil.copytree(original.parent, tmp_path / damage)
+    path = tmp_path / damage / original.name
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    api_path = path.parent / manifest["api"]
+    api = yaml.safe_load(api_path.read_text(encoding="utf-8"))
+    deployment = api["metadata"]["shader_deployment"]
+    if damage == "axis":
+        axes = deployment["resources"][-1]["realizes"][0]["extents_from"]
+        axes[0]["slot"] = axes[1]["slot"]
+    elif damage == "control":
+        deployment["launch"]["controls"][3]["derivation"][0]["port_slot"] = 0
+    elif damage == "byte_extent":
+        deployment["resources"][1]["byte_extent"]["index"] = 0
+    elif damage == "instance":
+        deployment["resources"][0]["realizes"][0]["instance_shape"] = [2]
+    elif damage == "count_rank":
+        deployment["launch"]["element_count"]["rank"] = 1
+    else:
+        deployment["resources"][1]["realizes"][0]["value_id"] = 99
+    api_path.write_text(yaml.safe_dump(api, sort_keys=False), encoding="utf-8")
+    _rehash(path)
+    with pytest.raises(SpirvProductError):
+        load_spirv_product(path)

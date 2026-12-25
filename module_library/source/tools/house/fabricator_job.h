@@ -13,7 +13,7 @@
 // Time: the table's `clock_seconds` field when it has one, else the readings on pin 2; with neither, the tick the table was
 // given (the machine's own turn). A job takes the stock when it starts, one job at a time, in the order they came; an order
 // the stock cannot cover is refused with the lane it lacks. Restocking is a post to the table's field (field_mail).
-// The row "fabricator_job", made with no arguments; its settings (magic 'FJOB', version 1) are in FabricatorJobSettings.
+// The row "fabricator_job", made with no arguments; FJOB v2 retains the stock balance, ongoing job and held receipts.
 #include "fabricator_output.h"
 
 #include <cstdint>
@@ -46,21 +46,30 @@ struct JobRecipe {
     std::vector<JobStock> requires_, produces;
 };
 inline constexpr std::uint64_t fabricator_job_queue_max = 64;
+inline constexpr std::uint64_t fabricator_job_report_max = 256;
 
 struct FabricatorJobSettings {
     std::string stock_field = "stock";
     std::vector<std::string> lanes;
     std::vector<JobRecipe> recipes;
+    std::vector<double> stock;
+    std::vector<FabricatorOrder> queued;
+    std::vector<FabricatorJobDone> done;
+    std::vector<FabricatorJobReport> reports;
+    FabricatorOrder active{};
+    double remaining{},clock{};
+    std::uint8_t running{},have_clock{};
+    std::uint64_t finished{};
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        if (!house::open_settings(w, house::magic("FJOB"), 1) || !w(stock_field)(lanes)(std::uint64_t(recipes.size())).ok) return false;
+        if (!house::open_settings(w, house::magic("FJOB"), 2) || !w(stock_field)(lanes)(std::uint64_t(recipes.size())).ok) return false;
         for (const auto& r : recipes) {
             w(r.name)(r.product)(r.cost_lane)(r.seconds)(std::uint64_t(r.requires_.size()));
             for (const auto& s : r.requires_) w(s.lane)(s.count);
             w(std::uint64_t(r.produces.size()));
             for (const auto& s : r.produces) w(s.lane)(s.count);
         }
-        return w.ok;
+        return w(stock)(queued)(done)(reports)(active)(remaining)(clock)(running)(have_clock)(finished).ok;
     }
 };
 ITool* make_fabricator_job();

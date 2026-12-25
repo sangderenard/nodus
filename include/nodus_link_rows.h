@@ -17,11 +17,15 @@
 #include "nodus_link.h"
 #include "nodus_link_wss.h"
 #include "nodus_link_udp.h"
+#include "nodus_link_seal.h"
 #include "tool_registry.h"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace nodus::link {
 
@@ -40,6 +44,14 @@ struct LinkDialConfig {
     bool udp = false;               // rendezvous at a broker, then direct UDP (nodus_link_udp.h); `target`, `wss_target`
     UdpTarget udp_target;           // and the tickets are unused
     TicketBytes control_ticket{}, bulk_ticket{};
+    // With the link's own 32-byte key (wss and udp), the tickets are unused: this side signs what it needs for each dial
+    // and dials again whenever the link closes, after 1 s, then twice as long each time up to 30 s. For UDP the key is the
+    // broker's. Tensors waiting to be sent wait for the next connection.
+    bool keyed = false;
+    Key key{};
+    // With `offered`, nothing else is needed: this link is the cable the peer of link `hub` offers under that name. Where
+    // to dial and what opens it come over that hub, again for each connection (module_library/source/tools/link_hub.cpp).
+    std::string hub, offered;
     uint64_t maximum_bulk_bytes = uint64_t(256) << 20;
 };
 
@@ -108,7 +120,39 @@ struct EndpointReport {
     uint64_t control_refused = 0;           // inputs restored: not linked, not one packet, FIFO full
     uint64_t bulk_dropped = 0;              // arrivals that could not become a tensor (descriptor, create, size)
     uint64_t peers_refused = 0;             // a second peer while one is linked
+    uint64_t buffer_out = uint64_t(64) << 20, buffer_in = uint64_t(64) << 20;   // the link's own buffer, bytes each way
+    uint64_t held_out = 0, held_in = 0;     // what it holds of them now
+    uint64_t pauses_sent = 0, pauses_received = 0;
+    // Tensor bytes before packing and as sent, time spent packing in us; the same for what arrived. Then Stream::traffic.
+    uint64_t raw_out = 0, wire_out = 0, pack_us = 0, raw_in = 0, wire_in = 0, unpack_us = 0;
+    std::array<uint64_t, 4> traffic{};
     std::string reason;                     // why a wss dial failed (WinHTTP, TLS, pin), when it did
+};
+
+// What a link does to what it carries, each on its own and on every transport. -1 does as the peer does.
+struct LinkOptions {
+    int32_t pack = -1;                      // tensors go lossless and smaller where that is worth it (nodus_link_pack.h): 1, 0
+    int32_t repair = -1;                    // one repair datagram for every so many, 1..64; 0 none. Only UDP can lose any:
+                                            // TCP, under a web socket, sends again by itself and never shows a loss
+    int32_t seal = 0;                       // 1: a web socket is sealed from end to end (nodus_link_seal.h) from its next
+                                            // connection on. Both ends say so, or the side that offers it over a hub does
+};
+
+// What one side of a hub gives the other so that it can open a cable: where to dial, and what lets it in, once.
+struct LinkIntroduction {
+    uint8_t kind = 0;                       // 0 ws, 1 wss, 2 udp (a broker at host:port)
+    std::string host, prefix;
+    uint16_t port = 0;
+    uint64_t expires_at = 0;
+    LinkId link_id{};                       // udp
+    Key key{};                              // udp: this rendezvous's key, not the broker's
+    TicketBytes control{}, bulk{};          // ws, wss
+    bool sealed = false;                    // ws, wss: `key` is then this connection's seal key
+};
+// How a cable stands at one end: bytes held out and in, pauses sent and received, tensors sent, received, refused, dropped.
+struct LinkPeerState {
+    EndpointState state = EndpointState::Waiting;
+    std::array<uint64_t, 8> counts{};
 };
 
 // The 16 counters of nodus_headless_link_report, in its order (one definition: the report and the metrics row use it).
@@ -130,13 +174,36 @@ bool register_link_route(ToolRegistry& registry, const std::string& id, const st
                          std::string* error = nullptr);
 // State and counters of a registered endpoint (by the id given at registration).
 bool link_endpoint_report(const std::string& id, EndpointReport* out);
+// The most bytes of tensors a link holds each way (EndpointReport::buffer_out, buffer_in), while it runs.
+bool set_link_buffer(const std::string& id, uint64_t out, uint64_t in);
+bool set_link_options(const std::string& id, const LinkOptions& options);
+bool link_options(const std::string& id, LinkOptions* out);
 // Renew a closed or failed ticket dialer on its original transport, peer and prefix.
 bool renew_link_dialer(const std::string& id, const TicketBytes& control, const TicketBytes& bulk);
+// The same for a link opened with a bare UDP rendezvous: its next one, at the same broker, prefix and role.
+bool renew_link_udp_dialer(const std::string& id, const LinkId& link_id, uint64_t expires_at, const Key& key);
+// Hubs. A hosted link, or one kept at a UDP broker as the host, may be offered over the hub of link `hub`, dialed at kind
+// host:port; no other link is ever introduced there.
+bool offer_link(const std::string& id, const std::string& hub, uint8_t kind, const std::string& host, uint16_t port);
+bool link_introduction(const std::string& hub, const std::string& id, LinkIntroduction* out);   // a fresh one, if offered
+std::vector<std::string> links_wanted(const std::string& hub);     // names to ask the peer for now
+void introduce_link(const std::string& hub, const std::string& name, const LinkIntroduction& to);
+void link_refused(const std::string& hub, const std::string& name);
+std::vector<std::pair<std::string, LinkPeerState>> hub_links(const std::string& hub);   // by the name both sides know
+void set_link_peer_state(const std::string& hub, const std::string& name, const LinkPeerState& state);
+bool link_peer_state(const std::string& id, LinkPeerState* out);   // what the other end last said of this cable
 // The meta-edge channel group the NEXT "<id>.metrics" row created for this link starts with (0 = none, the default):
 // the row then appends the meta-edge observations of that channel to its samples (module_library/source/tools/link_metrics.cpp).
 // A row already created keeps its own (saved state); a canvas-loaded copy takes it from its saved state.
 void set_link_metrics_channel(const std::string& id, int32_t channel);
 // Forget the endpoint and unregister both rows; live rows keep their endpoint until they are destroyed.
 void unregister_link(ToolRegistry& registry, const std::string& id);
+// Ends link `id` for good and forgets it: its connection closed, its listener or dialler gone, its offer withdrawn from
+// its hub, its rows' tools unregistered. Rows already in tables go on holding the ended endpoint, and do nothing. False
+// if there is no such link.
+bool close_link(ToolRegistry& registry, const std::string& id);
+// The rows that belong to no one link (returns, trash, graph records, workers, work shift, kit planter, bytes as tensors): registered with the
+// first link, and by whoever lays one of them where no link has been opened.
+void register_shared_rows(ToolRegistry& registry);
 
 }  // namespace nodus::link

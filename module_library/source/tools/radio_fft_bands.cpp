@@ -19,13 +19,15 @@ public:
     void render(RenderContext&) override {}
     void execute_stack(ToolStackContext& ctx) override {
         ctx.succeeded = false;
-        if (!shared_ || !ctx.stack.raw || !shared_->current_frame || !shared_->fft_states) return;
+        if (!shared_ || !ctx.stack.raw || !shared_->fft_states) return;
         nodus::tensors::AbstractTensorHandle token{};
         if (!raw_stack_pop_abstract_tensor(*ctx.stack.raw, token)) return;
         std::array<uint64_t, nodus::gpu::FftFreeTool::kReceiptWords> receipt{};
         const bool valid = nodus_tensor_read(token.id, 0, receipt.data(), sizeof(receipt)) == sizeof(receipt);
         nodus_tensor_destroy(token.id);
-        auto& frame = *shared_->current_frame;
+        nodus::tensors::AbstractTensorHandle frame_token{};
+        RadioFrame frame;
+        if (!raw_stack_pop_abstract_tensor(*ctx.stack.raw, frame_token) || !radio_frame_read(frame_token.id, frame)) return;
         const size_t n = shared_->config.fft_size;
         const size_t bins = n / 2 + 1;
         if (!valid || receipt[0] != 0 || receipt[1] != frame.captured_frames ||
@@ -65,9 +67,7 @@ public:
         }
         frame.band_count = shared_->config.bands;
         magnitude = {};
-        void* pointer = &frame;
-        const auto type = ValueTypeRegistry::global().builtin(VT_VOID_PTR);
-        ctx.succeeded = raw_stack_push_typed(*ctx.stack.raw, &pointer, type);
+        ctx.succeeded = radio_frame_write(frame_token.id, frame) && raw_stack_push_abstract_tensor(*ctx.stack.raw, frame_token);
     }
 private:
     std::shared_ptr<Shared> shared_;

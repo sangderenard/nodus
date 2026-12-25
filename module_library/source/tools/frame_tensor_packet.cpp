@@ -33,19 +33,24 @@ std::uint64_t read_u64(const std::uint8_t*& p) {
 }
 // Saved state: the row's settings (magic "FTP1", version 1, color encoding, origin, packet byte limit).
 namespace {
-constexpr std::uint32_t kPacketSettingsMagic=0x31505446,kPacketSettingsVersion=1;
+constexpr std::uint32_t kPacketSettingsMagic=0x31505446,kPacketSettingsVersion=2;
 }
 bool FrameTensorPacketTool::serialize(OutputArchive& out) const{
     const std::uint32_t head[4]={kPacketSettingsMagic,kPacketSettingsVersion,color_encoding_,origin_};
     const std::uint64_t value=max_bytes_;
-    return out.write(head,sizeof(head))&&out.write(&value,sizeof(value));
+    const auto mode=static_cast<std::uint32_t>(mode_);
+    return out.write(head,sizeof(head))&&out.write(&value,sizeof(value))&&out.write(&mode,sizeof(mode));
 }
 bool FrameTensorPacketTool::deserialize(InputArchive& in){
     std::uint32_t head[4]={};
     std::uint64_t value=0;
-    if(!in.read(head,sizeof(head))||head[0]!=kPacketSettingsMagic||head[1]!=kPacketSettingsVersion||
+    if(!in.read(head,sizeof(head))||head[0]!=kPacketSettingsMagic||(head[1]!=1&&head[1]!=kPacketSettingsVersion)||
        head[2]>2||head[3]>1||!in.read(&value,sizeof(value)))return false;
+    std::uint32_t mode{};
+    if(head[1]>=2&&(!in.read(&mode,sizeof(mode))||mode>2))return false;
+    shutdown();
     configure(head[2],head[3],value);
+    mode_=static_cast<Mode>(mode);
     return true;
 }
 void FrameTensorPacketTool::initialize(const ToolInitContext& ctx){
@@ -54,43 +59,72 @@ void FrameTensorPacketTool::initialize(const ToolInitContext& ctx){
         if(in.ok())deserialize(in);
     }
 }
-void FrameTensorPacketTool::execute_stack(ToolStackContext& context) {
-    if(!context.stack.raw)return;
-    auto& stack=*context.stack.raw;
-    nodus::tensors::AbstractTensorHandle source{};
-    if(!raw_stack_pop_abstract_tensor(stack,source))return;
-    auto refuse=[&] {raw_stack_push_abstract_tensor(stack,source);context.succeeded=false;};
+void FrameTensorPacketTool::shutdown() {
+    if(pending_)nodus_tensor_destroy(pending_);
+    pending_=0;
+}
+std::uint64_t FrameTensorPacketTool::encode(std::uint64_t source) const {
     NodusTensorDesc desc{};
-    if(color_encoding_>2||origin_>1||source.id==0||
-       nodus_tensor_describe(source.id,&desc)!=NODUS_OK||
+    if(color_encoding_>2||origin_>1||source==0||
+       nodus_tensor_describe(source,&desc)!=NODUS_OK||
        !desc.rank||desc.rank>NODUS_TENSOR_MAX_RANK||
        desc.layout!=0||
        desc.total_bytes>std::numeric_limits<std::uint64_t>::max()-(32+8ull*desc.rank)) {
-        refuse();return;
+        return 0;
     }
     // Fixed header: magic, dtype, rank, color, origin, byte count, then dims.
     const std::uint64_t header=32+8ull*desc.rank;
     const std::uint64_t total=header+desc.total_bytes;
     if(!max_bytes_||total>max_bytes_||
-       total>std::numeric_limits<std::size_t>::max()) {refuse();return;}
+       total>std::numeric_limits<std::size_t>::max()) return 0;
     const std::uint64_t shape[1]={total};
     const auto packed=nodus_tensor_create(NODUS_DTYPE_U8,1,shape);
-    if(!packed){refuse();return;}
+    if(!packed)return 0;
     std::vector<std::uint8_t> bytes;
     try {bytes.resize(static_cast<std::size_t>(total));}
-    catch (...) {nodus_tensor_destroy(packed);refuse();return;}
+    catch (...) {nodus_tensor_destroy(packed);return 0;}
     auto* p=bytes.data();
     std::memcpy(p,kMagic.data(),kMagic.size());p+=kMagic.size();
     write_u32(p,desc.dtype);write_u32(p,desc.rank);
     write_u32(p,color_encoding_);write_u32(p,origin_);
     write_u64(p,desc.total_bytes);
     for(std::uint32_t i=0;i<desc.rank;++i)write_u64(p,desc.shape[i]);
-    if(nodus_tensor_read(source.id,0,p,desc.total_bytes)!=
+    if(nodus_tensor_read(source,0,p,desc.total_bytes)!=
        static_cast<std::int64_t>(desc.total_bytes) ||
        nodus_tensor_write(packed,0,bytes.data(),total)!=
-       static_cast<std::int64_t>(total) ||
-       !raw_stack_push_abstract_tensor(stack,{packed})) {
-        nodus_tensor_destroy(packed);refuse();return;
+       static_cast<std::int64_t>(total)) {
+        nodus_tensor_destroy(packed);return 0;
+    }
+    return packed;
+}
+void FrameTensorPacketTool::execute_stack(ToolStackContext& context) {
+    if(mode_!=Mode::stack) {
+        context.succeeded=true;
+        if(!context.row_ports)return;
+        const auto& p=*context.row_ports;
+        if(!p.can_publish(p.host,1,1))return;
+        if(!pending_) {
+            std::size_t used{};
+            if(!p.consume(p.host,0,&pending_,sizeof(pending_),&used))return;
+            if(used!=sizeof(pending_)){pending_=0;context.succeeded=false;return;}
+        }
+        FrameTensorPacketMetadata metadata{};
+        const auto result=mode_==Mode::encode?encode(pending_):decode_frame_tensor_packet(pending_,&metadata);
+        if(!result){context.succeeded=false;return;}
+        if(p.publish(p.host,1,&result,sizeof(result))) {
+            nodus_tensor_destroy(pending_);pending_=0;
+        } else nodus_tensor_destroy(result);
+        return;
+    }
+    if(!context.stack.raw)return;
+    auto& stack=*context.stack.raw;
+    nodus::tensors::AbstractTensorHandle source{};
+    if(!raw_stack_pop_abstract_tensor(stack,source))return;
+    const auto packed=encode(source.id);
+    if(!packed || !raw_stack_push_abstract_tensor(stack,{packed})) {
+        if(packed)nodus_tensor_destroy(packed);
+        raw_stack_push_abstract_tensor(stack,source);
+        context.succeeded=false;
     }
 }
 

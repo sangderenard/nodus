@@ -135,6 +135,14 @@ struct GP_TableContext {
     std::vector<std::unordered_map<uint64_t,int>> ring_subscriber_slots; // per-ring subscriber -> slot
     struct GP_MetaGroupInternal;
     std::vector<std::unique_ptr<GP_MetaGroupInternal>> meta_groups;
+    // The edge meter's tensor byte counters (table_abi.h gp_table_meter_edges), one per edge. A Free worker may be
+    // publishing while the meter is switched, so an array once published stays until the table goes.
+    struct PayloadMeter {
+        explicit PayloadMeter(size_t n) : bytes(n) {}
+        std::vector<std::atomic<uint64_t>> bytes;
+    };
+    std::atomic<PayloadMeter*> payload_meter{nullptr};
+    std::vector<std::unique_ptr<PayloadMeter>> payload_meters;
     // Pending operations enqueued by UI threads to be applied by the manager.
     enum PendingOpType {
         PENDING_OP_ADD_EDGE = 1,
@@ -286,6 +294,11 @@ struct GP_MetaGroup {
     size_t members_built_for = static_cast<size_t>(-1);   // vertices.size() when `members` was last derived
     uint64_t feed_last_ns = 0;          // steady-clock ns of the previous feed of this group
     uint64_t feed_refused = 0;          // records the group FIFO refused (it never blocks the feed or a member edge)
+    bool meter = false;                 // the edge meter: every edge by index, totals only, never saved
+    std::vector<GP_EdgeMeterTotals> totals;
+    uint64_t meter_own_ns = 0;          // time spent listening
+    struct MeterMark { uint64_t head = 0, read = 0, refused = 0, dropped = 0; const void* fifo = nullptr; };
+    std::vector<MeterMark> marks;       // each edge's counters at the last feed
 };
 
 // Thin adaptor type used to store meta-groups in the context vector.
@@ -706,13 +719,16 @@ extern "C" int32_t gp_table_meta_get_vertex_count(GP_TableContext* ctx, GP_MetaG
 
 extern "C" int32_t gp_table_get_meta_group_count(const GP_TableContext* ctx) {
     if (!ctx) return 0;
-    return static_cast<int32_t>(ctx->meta_groups.size());
+    // The edge meter is not one of the table's groups: a save, a drawing or a count does not see it.
+    return static_cast<int32_t>(std::count_if(ctx->meta_groups.begin(), ctx->meta_groups.end(), [](const auto& mg) { return !mg || !mg->meter; }));
 }
 
 extern "C" GP_MetaGroup* gp_table_get_meta_group(GP_TableContext* ctx, int32_t idx) {
     if (!ctx) return nullptr;
-    if (idx < 0 || static_cast<size_t>(idx) >= ctx->meta_groups.size()) return nullptr;
-    return ctx->meta_groups[static_cast<size_t>(idx)].get();
+    if (idx < 0) return nullptr;
+    for (const auto& mg : ctx->meta_groups)
+        if ((!mg || !mg->meter) && idx-- == 0) return mg.get();
+    return nullptr;
 }
 
 extern "C" int32_t gp_table_meta_get_vertex(const GP_TableContext* ctx, GP_MetaGroup* mg, int32_t idx, int32_t* out_rope_idx, int32_t* out_vertex_idx) {

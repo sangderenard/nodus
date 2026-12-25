@@ -2,12 +2,14 @@
 // See house_build.h.
 #include "house_build.h"
 #include "machine_table.h"
+#include "port_split.h"
 #include "../../tests/headless_rows.h"
 #include "exec_row_registry.h"
 #include "tool_registry.h"
 #include "house/hdr_board.h"
 #include "cpu_fabric_dispatch_tool.h"
 #include <functional>
+#include <regex>
 #include <set>
 #include <map>
 #include <filesystem>
@@ -45,6 +47,14 @@ std::vector<std::istringstream> HouseBuild::lines_of(const std::string& key) con
     return out;
 }
 
+bool HouseBuild::pather_installed() const {
+    for (auto& line : lines_of("map_chip")) {
+        std::string kind,source;
+        if (line>>std::quoted(kind)>>std::quoted(source) && kind=="nodus" && source=="pather") return true;
+    }
+    return false;
+}
+
 std::string HouseBuild::raster_board() const {
     std::string raster;
     bool phong = false;
@@ -55,6 +65,82 @@ std::string HouseBuild::raster_board() const {
         if (raster.empty() && tool == "nodus.volunteer.work") raster = name;
     }
     return phong ? raster : std::string{};
+}
+
+void HouseBuild::read_places() {
+    for (auto& line : lines_of("map_machine")) line >> std::quoted(map_identity);
+    for (auto& line : lines_of("map_place")) {
+        std::string name;
+        if (!(line >> std::quoted(name)) || name.empty() || !placement_rooms.emplace(name,name).second)
+            throw std::runtime_error("Invalid or duplicate map place " + name);
+    }
+    // Geometry groups carry the exported home of placements like the fabricator rack.
+    // Only inherit an owner's room when its placed groups agree.
+    std::ifstream groups(packaged("blueprint-geometry-rooms.txt"));
+    std::string group, room;
+    std::map<std::string,std::string> owners;
+    while (groups >> std::quoted(group) >> std::quoted(room)) {
+        if (room=="photo_studio" && placement_rooms.contains("bright_studio")) room="bright_studio";
+        const auto owner=group.substr(0,group.find('/'));
+        auto [it,added]=owners.emplace(owner,room);
+        if (!added && it->second!=room) it->second.clear();
+    }
+    for (const auto& [owner,home] : owners)
+        if (placement_rooms.contains(home) && placement_rooms.at(home)==home) placement_rooms.emplace(owner,home);
+}
+
+void HouseBuild::bind_place(NodusHeadlessGraph* canvas, int module, const std::string& place) {
+    GP_CanvasModuleDesc desc{};
+    const auto id=map_identity+"/place/"+place;
+    if (!nodus_headless_get_module_desc(canvas,module,&desc) ||
+        (std::string(desc.label)!=place+" (house-place)" && std::string(desc.label)!=place) ||
+        !nodus_headless_set_module_identity(canvas,module,id.c_str()) ||
+        !nodus_headless_set_module_stack_contract(canvas,module,1))
+        throw std::runtime_error("Traversal place does not match " + place);
+    const int r=row(canvas,module,kCanvasRow,nested_canvas(kEmptyCanvas));
+    if (!nodus_headless_row_canvas(canvas,module,r)) throw std::runtime_error("No canvas for " + id);
+}
+
+std::string HouseBuild::room_of(const std::string& name) const {
+    const auto it=placement_rooms.find(name.substr(0,name.find('/')));
+    return it==placement_rooms.end() ? std::string{} : it->second;
+}
+
+NodusHeadlessGraph* HouseBuild::place_parent(const std::string& placement) const {
+    const auto room=room_of(placement);
+    if (room.empty()) return house; // house-wide infrastructure has no map placement
+    NodusHeadlessGraph* map=nullptr;
+    const auto id="@"+map_identity+"/place/"+room;
+    const int t=nodus_headless_find_place(top,id.c_str(),&map);
+    // The traversal already has its crossing input/output rows before the holder.
+    if (map && t>=0)
+        for (int r=0;r<nodus_headless_get_module_row_count(map,t);++r)
+            if (auto* child=nodus_headless_row_canvas(map,t,r)) return child;
+    throw std::runtime_error("Missing map place " + room + " for " + placement);
+}
+
+void HouseBuild::check_places() const {
+    if (map_identity.empty()) return;
+    const auto check=[&](auto&& self,NodusHeadlessGraph* g,const std::string& enclosing)->void {
+        for (int t=0;t<nodus_headless_get_module_count(g);++t) {
+            char id[1024]{};
+            nodus_headless_module_identity(g,t,id,sizeof(id));
+            const std::string name=id, prefix=map_identity+"/place/";
+            // Object class tables are schemas in the register, not placements.
+            GP_CanvasModuleRowInfo info{};
+            char tool[512]{};
+            const bool schema=nodus_headless_get_module_row(g,t,0,&info,tool,sizeof(tool)) &&
+                              std::string_view(tool).starts_with("object_class");
+            const auto room=schema?std::string{}:room_of(name);
+            if (!room.empty() && room!=enclosing)
+                throw std::runtime_error("Misplaced " + name + ": expected " + room + ", found " + enclosing);
+            const auto next=name.starts_with(prefix)?name.substr(prefix.size()):enclosing;
+            for (int r=0;r<nodus_headless_get_module_row_count(g,t);++r)
+                if (auto* child=nodus_headless_row_canvas(g,t,r)) self(self,child,next);
+        }
+    };
+    for (const auto& [owner,room]:placement_rooms) if (owner==room) place_parent(owner);
+    check(check,top,{});
 }
 
 int HouseBuild::table(NodusHeadlessGraph* canvas, const std::string& name) {
@@ -97,6 +183,7 @@ NodusHeadlessGraph* HouseBuild::machine(NodusHeadlessGraph* parent, const std::s
             throw std::runtime_error("The table " + name + " is laid already and is not a machine");
         }
     }
+    if (parent==house) parent=place_parent(name);
     const int holder = table(parent, name);
     const int r = row(parent, holder, kCanvasRow, nested_canvas(canvas_text.empty() ? kEmptyCanvas : canvas_text));
     auto* child = nodus_headless_row_canvas(parent, holder, r);
@@ -235,12 +322,57 @@ template <class T> void put(Bytes& b, const T& v) {
 }
 }  // namespace
 
-Bytes latch_settings(std::uint32_t mode, double on_volts, double off_volts, std::uint32_t good_turns) {
+Bytes latch_settings(std::uint32_t mode, double on_volts, double off_volts, std::uint32_t good_turns, bool was_on) {
     if (mode > 3 || !(on_volts > off_volts) || off_volts < 0) throw std::runtime_error("Invalid power latch settings");
     Bytes b;   // power_latch.cpp: 'NPWL' v1, mode, on, off, good turns, latched, was on, good count, supply
     put(b, 0x4C57504Eu); put(b, 1u); put(b, mode); put(b, on_volts); put(b, off_volts); put(b, good_turns);
-    put(b, 0u); put(b, 0u); put(b, 0u); put(b, 0.0);
+    put(b, 0u); put(b, was_on ? 1u : 0u); put(b, 0u); put(b, 0.0);
     return b;
+}
+
+Bytes on_mains() { return latch_settings(0, 85., 60., 2); }
+// A power switch row's settings (power_switch.cpp: 'NPSW' v1): the rocker's position, and no volts yet.
+Bytes switch_settings(bool closed) {
+    Bytes b;
+    const auto put = [&](const auto& v) {
+        const auto* p = reinterpret_cast<const std::uint8_t*>(&v);
+        b.insert(b.end(), p, p + sizeof(v));
+    };
+    put(std::uint32_t(0x5753504Eu)); put(std::uint32_t(1)); put(std::uint32_t(closed)); put(0.);
+    return b;
+}
+
+std::optional<bool> rear_rocker(const HouseBuild& h, const std::string& owner) {
+    std::optional<bool> on;
+    for (auto& line : h.lines_of("face_control")) {
+        std::string placement, identity, label, machine, action;
+        if (!(line >> std::quoted(placement) >> std::quoted(identity) >> std::quoted(label) >> std::quoted(machine) >>
+              std::quoted(action)) || machine != "power" || placement != owner)
+            continue;
+        if (action != "on" && action != "off") throw std::runtime_error("Invalid rear rocker position on " + identity);
+        on = on.value_or(true) && action == "on";   // a machine with two rockers is on only with both
+    }
+    return on;
+}
+
+std::string rocker_board(const HouseBuild& h, const std::string& owner) {
+    // The lines whose first word is a mains-fed board that build_offices lays as a table of that same identity, and the
+    // Resident, whose supply feeds its receiver's table.
+    for (const char* key : {"map_sheet_motion", "map_panel_order", "map_freight_board", "map_hal_panel", "map_resident_rack"})
+        for (auto& line : h.lines_of(key)) {
+            std::string board;
+            if (!(line >> std::quoted(board))) continue;
+            const auto slash = board.rfind('/');
+            if (slash != std::string::npos && board.compare(0, slash, owner) == 0 && slash == owner.size())
+                return std::string_view(key) == "map_resident_rack" ? board + ".nn_input" : board;
+        }
+    // A network player's rocker is on the board that plays: without it the network has nothing to answer.
+    for (auto& line : h.lines_of("map_avatar_learning")) {
+        std::string identity, carrier;
+        if (line >> std::quoted(identity) >> std::quoted(carrier) && carrier.substr(0, carrier.rfind('/')) == owner)
+            return carrier + "/game controls";
+    }
+    return {};
 }
 
 int HouseBuild::flow(NodusHeadlessGraph* canvas, int t, const std::string& kind, const std::string& condition,
@@ -305,18 +437,80 @@ void HouseBuild::cable(const std::string& pair, const std::string& contract) {
     char error[512] = {};
     std::string laid = pair;
     const auto split = pair.find(" > ");
+    if (split != std::string::npos && pair.starts_with('@')) {
+        // Out of a port that is split: from the split's next output instead.
+        const auto colon = pair.rfind(':', split);
+        const auto dot = colon == std::string::npos ? colon : pair.rfind('.', colon);
+        if (dot != std::string::npos) {
+            const auto place = pair.substr(1, dot - 1), row = pair.substr(dot + 1, colon - dot - 1), port = pair.substr(colon + 1, split - colon - 1);
+            for (auto [at, end] = splits.equal_range(place); at != end; ++at) {
+                auto& s = at->second;
+                if ((row != "*" && row != s.row) || !s.names.contains(port)) continue;
+                if (s.used == 8) throw std::runtime_error("The split of " + pair.substr(0, split) + " has no output left");
+                return cable("@" + s.table + ".port_split:" + std::to_string(++s.used) + pair.substr(split), contract);
+            }
+        }
+    }
     if (split != std::string::npos)
         laid = numbered_end(top, *this, pair.substr(0, split)) + " > " + numbered_end(top, *this, pair.substr(split + 3));
     if (nodus_headless_lay_cable(top, laid.c_str(), contract.c_str(), &kind, error, sizeof(error)) < 0 && kind != 2)
         throw std::runtime_error("Cannot lay the cable " + pair + ": " + error);
 }
 
+constexpr std::uint32_t split_outputs = 8;
+void HouseBuild::split_table(NodusHeadlessGraph* canvas, const std::string& name, std::uint32_t bytes, bool tensors, bool newest) {
+    const int t = table(canvas, name);
+    row(canvas, t, "port_split", saved(PortSplitSettings{bytes, split_outputs, tensors, newest}));
+    if (!nodus_headless_set_module_empty_input(canvas, t, 1)) throw std::runtime_error("Cannot clock " + name);
+}
+void HouseBuild::split(const std::string& place, const std::string& row, const std::vector<std::string>& names, std::uint32_t bytes,
+                       bool tensors, bool newest) {
+    for (auto [at, end] = splits.equal_range(place); at != end; ++at)
+        if (at->second.row == row && !names.empty() && at->second.names.contains(names.front())) return;
+    NodusHeadlessGraph* canvas = nullptr;
+    if (names.empty() || nodus_headless_find_place(top, ("@" + place).c_str(), &canvas) < 0 || !canvas)
+        throw std::runtime_error("No table " + place + " to split a port of");
+    const auto name = place + "/split " + row + " " + names.front();
+    split_table(canvas, name, bytes, tensors, newest);
+    cable("@" + place + "." + row + ":" + names.front() + " > @" + name + ".port_split:0",
+          "bytes " + std::to_string(bytes) + (newest ? " slots 2" : " slots 64") + (tensors ? " type abstract-tensor dtype 16" : "") + " empty skip");
+    splits.emplace(place, Split{row, name, {names.begin(), names.end()}, 0});
+}
+
+void HouseBuild::report_doubled_cables() const {
+    std::map<std::tuple<NodusHeadlessGraph*, int, int>, int> cables;
+    const std::function<void(NodusHeadlessGraph*)> look = [&](NodusHeadlessGraph* g) {
+        for (int e = 0; e < nodus_headless_get_edge_count(g); ++e) {
+            GP_CanvasEdgeDesc d{};
+            int32_t type = 0;
+            if (nodus_headless_get_edge(g, e, &d, &type) && d.a_module >= 0) ++cables[{g, d.a_module, d.a_contact_idx}];
+        }
+        for (int m = 0; m < nodus_headless_get_module_count(g); ++m)
+            for (int r = 0; r < nodus_headless_get_module_row_count(g, m); ++r)
+                if (auto* child = nodus_headless_row_canvas(g, m, r)) look(child);
+    };
+    look(top);
+    for (int w = 0; w < nodus_headless_wire_count(top); ++w) {
+        NodusHeadlessGraph *a = nullptr, *b = nullptr;
+        int32_t am = -1, ac = -1, bm = -1, bc = -1;
+        if (nodus_headless_wire_ends(top, w, &a, &am, &ac, &b, &bm, &bc)) ++cables[{a, am, ac}];
+    }
+    for (const auto& [from, count] : cables) {
+        const auto& [g, m, contact] = from;
+        if (count < 2 || contact < GP_CANVAS_ROW_PORT_CONTACT_BASE) continue;
+        char place[512]{};
+        nodus_headless_place_of(g, m, place, sizeof(place));
+        std::cerr << "house build: DOUBLED " << place << " contact " << contact << " has " << count
+                  << " cables and only the first carries anything (HouseBuild::split)\n";
+    }
+}
+
 }  // namespace house_build
 
 int main(int argc, char** argv) {
     using namespace house_build;
-    if (argc != 5) {
-        std::fprintf(stderr, "usage: nodus_house_build <scene file> <package folder> <module library root> <out canvas>\n");
+    if (argc != 5 && !(argc == 6 && std::string_view(argv[5])=="--network-head")) {
+        std::fprintf(stderr, "usage: nodus_house_build <scene file> <package folder> <module library root> <out canvas> [--network-head]\n");
         return 2;
     }
     try {
@@ -337,6 +531,12 @@ int main(int argc, char** argv) {
             h.lines.emplace(key, rest);
             h.ordered.emplace_back(key, rest);
         }
+        if(argc==6)h.lines.emplace("map_native_head_peer", "");
+        const bool network_head=h.has("map_native_head_peer");
+        auto peer_file=std::filesystem::path(argv[4]);
+        peer_file.replace_extension(".head.canvas");
+        // The device-only graph has its own shell service files and saved state.
+        peer_file=peer_file.parent_path()/"native-head"/peer_file.filename();
         // The system calls the house's rows name are the host's exec rows (NODUS_EXEC_ROWS); the builder declares
         // them the way the game shell does, so the rows that name them can be laid. The still save's program is the
         // nodus_still_save beside this builder; the shell declares its own copy when it loads the canvas.
@@ -385,6 +585,8 @@ int main(int argc, char** argv) {
                 key ^= 0xff; key *= 1099511628211ull;
             };
             mix(read_all(argv[1]));
+            if(network_head)mix("network-head");
+            mix(read_all(h.packaged("blueprint-geometry-rooms.txt")));
             mix(read_all(sources / "house_build.h"));
             mix(read_all(sources / "house_build.cpp"));
             for (std::size_t k = 0; k < count; ++k) {
@@ -393,6 +595,22 @@ int main(int argc, char** argv) {
                 std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(key));
                 keys[k] = hex;
             }
+        }
+        h.read_places();
+        // The rows the stages name (each by a string that is a row's file) are built first, all beside each other.
+        {
+            const fs::path rows = fs::path(NODUS_REPO_ROOT) / "module_library" / "source" / "tools";
+            static const std::regex word("\"([A-Za-z0-9_]+)\"");
+            std::set<std::string> found;
+            for (const auto& file : fs::directory_iterator(sources)) {
+                const auto text = read_all(file.path());
+                for (std::sregex_iterator m(text.begin(), text.end(), word), end; m != end; ++m)
+                    if (const auto row = rows / ((*m)[1].str() + ".cpp"); fs::is_regular_file(row)) found.insert(row.string());
+            }
+            std::vector<const char*> names;
+            for (const auto& f : found) names.push_back(f.c_str());
+            std::printf("house build: %d of %zu rows built\n", nodus_headless_prepare_plugin_sources(names.data(), int32_t(names.size()), NODUS_REPO_ROOT), names.size());
+            std::fflush(stdout);
         }
         const fs::path checkpoints = fs::path(std::string(argv[4]) + ".checkpoints");
         fs::create_directories(checkpoints);
@@ -406,7 +624,8 @@ int main(int argc, char** argv) {
         };
         // The saved house carries the key of everything it was laid from (<house>.key): the same key, nothing to lay.
         const fs::path house_key = fs::path(std::string(argv[4]) + ".key");
-        if (fs::is_regular_file(argv[4]) && read_all(house_key) == keys[count - 1]) {
+        if (fs::is_regular_file(argv[4]) && read_all(house_key) == keys[count - 1] &&
+            (!network_head || fs::is_regular_file(peer_file))) {
             std::printf("house unchanged: %s\n", argv[4]);
             return 0;
         }
@@ -453,6 +672,10 @@ int main(int argc, char** argv) {
         }
         report_non_chips(h);
         if (!nodus_headless_save_file(h.top, argv[4])) throw std::runtime_error(std::string("Cannot save ") + argv[4]);
+        if(network_head) {
+            fs::create_directories(peer_file.parent_path());
+            build_device_peer(h,peer_file);
+        }
         std::ofstream(house_key, std::ios::binary | std::ios::trunc) << keys[count - 1];
         nodus_headless_destroy(h.top);
         std::printf("house laid and saved: %s\n", argv[4]);

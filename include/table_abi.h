@@ -440,6 +440,23 @@ typedef struct GP_TableEdgeBatchMetadata {
 // of typed tensor spec. Callers must provide `elem_size` and `type_id`.
 int32_t gp_table_edge_set_tensor_spec(GP_TableContext* ctx, int32_t edge_idx, const GP_TableEdgeTensorSpecTyped* spec);
 int32_t gp_table_edge_get_tensor_spec(GP_TableContext* ctx, int32_t edge_idx, GP_TableEdgeTensorSpecTyped* out_spec);
+// Change the retention policy in place at a quiescent graph boundary.
+// No samples, reader positions, or shared FIFO bindings are replaced.
+int32_t gp_table_edge_set_keep(GP_TableContext* ctx, int32_t edge_idx, int32_t keep);
+// The queue's length (its slots) on a running graph, at a quiescent boundary: nothing unread is lost, and a queue made
+// shorter than what it holds refuses writes until it has drained. 0 below what it keeps, or for a device's ring.
+int32_t gp_table_edge_set_length(GP_TableContext* ctx, int32_t edge_idx, int32_t length);
+// Refuse every write (1) or take them again (0); returns the packets still unread, or -1 for no such queue. Its reader goes
+// on, so a pinched queue drains and stays empty. Not saved.
+int32_t gp_table_edge_pinch(GP_TableContext* ctx, int32_t edge_idx, int32_t pinched);
+int32_t gp_table_edge_waiting(GP_TableContext* ctx, int32_t edge_idx);
+// Whether that cable is pinched, and how many cables of the process are (0, nearly always: then no table need ask).
+int32_t gp_table_edge_pinched(GP_TableContext* ctx, int32_t edge_idx);
+int32_t gp_table_pinched_total();
+// Around one run of a table's rows on this thread, so the edge meter counts packets by the table's own runs. A table may
+// step another inside its run: begin answers the run it interrupts, for end.
+unsigned long long gp_table_run_begin(void);
+void gp_table_run_end(unsigned long long outer);
 
 // Enable or disable simulator stepping for this table. When disabled the
 // table's `RopeSim` will not be advanced by table-side ticks. Defaults to enabled (1).
@@ -476,6 +493,15 @@ int32_t gp_table_edge_subscribe_ex(GP_TableContext* ctx, int32_t edge_idx, unsig
 // Edge `edge_idx` of `ctx` holds the very FIFO of edge `from_edge` of `from` (another table, in any canvas): one ring,
 // written at one end and read at the other. Returns 1, or 0 on a bad index.
 int32_t gp_table_edge_share(GP_TableContext* ctx, int32_t edge_idx, GP_TableContext* from, int32_t from_edge);
+// Edge `edge_idx` lets go of a FIFO it shared and holds a new one of its own, empty and not yet configured. 1, or 0.
+int32_t gp_table_edge_unshare(GP_TableContext* ctx, int32_t edge_idx);
+// One reader's place handed to another, which goes on exactly where the first was: nothing waiting is lost and nothing is
+// read twice. The two edges may be one, or two that hold one FIFO (a shared edge) in two tables. 1 if `from_key` read there.
+int32_t gp_table_edge_pass_reader(GP_TableContext* from, int32_t from_edge, unsigned long long from_key,
+                                  GP_TableContext* to, int32_t to_edge, unsigned long long to_key);
+// A FIFO takes its first writer as its only one. This forgets it, so that the next to publish is its writer: for
+// handing a cable's writing end to another table. What waits in the FIFO is kept.
+int32_t gp_table_edge_release_writer(GP_TableContext* ctx, int32_t edge_idx);
 int32_t gp_table_edge_unsubscribe(GP_TableContext* ctx, int32_t edge_idx, unsigned long long subscriber_key);
 // Typed byte-oriented FIFO APIs. Samples are passed as raw bytes and lengths
 // are in bytes. Callers must ensure the provided byte length matches the
@@ -768,6 +794,30 @@ int32_t gp_table_meta_get_latest_records(GP_TableContext* ctx, GP_MetaGroup* mg,
 // Records from the group FIFO with sequence >= from_seq that are still in the ring, oldest first; *out_write_seq = next sequence.
 int32_t gp_table_meta_read_records(GP_TableContext* ctx, GP_MetaGroup* mg, uint64_t from_seq, uint64_t* out_words, int32_t max_records, uint64_t* out_write_seq);
 int32_t gp_table_meta_snapshot_u64(GP_TableContext* ctx, GP_MetaGroup* mg, uint64_t* out_words, int32_t capacity);
+// ---- The edge meter: one meta group listening to every edge of a table, for looking at a running graph ------------
+// Temporary: it is never written by gp_table_serialize, belongs to no channel, and keeps running totals per edge in
+// place of a record FIFO. Off, a publish pays one relaxed load. Turn it on, off and read it at a quiescent boundary.
+typedef struct GP_EdgeMeterTotals {
+    uint64_t feeds;          // scheduler ticks observed; this and every total below count from when metering began
+    uint64_t writes, reads;  // tokens written, and the slowest reader's advance
+    uint64_t bytes;          // token bytes written; on an edge of tensor handles, the tensors' own bytes
+    uint64_t refused, dropped;
+    uint64_t occupancy_sum;  // slots in use, summed over feeds
+    uint64_t full_ticks;     // feeds that found it full
+    uint32_t occupancy, slots;
+    uint32_t flags;          // GP_MetaRecordFlag, GP_EDGE_METER_TENSOR
+    uint32_t most;           // the most packets one run of the reading table took
+    // By the reading table's own runs: those that took from here; of these, those that found several packets waiting, and
+    // those that left some of what they had found; the packets found and taken, summed over the runs that took.
+    uint64_t turns, several, left, found, taken;
+} GP_EdgeMeterTotals;
+enum { GP_EDGE_METER_TENSOR = 16 };
+// on != 0 listens to every edge the table has now (again after edges were added); 0 stops. Returns edges listened to.
+int32_t gp_table_meter_edges(GP_TableContext* ctx, int32_t on);
+// Totals by table edge index; returns entries written, 0 when the meter is off.
+int32_t gp_table_meter_read(GP_TableContext* ctx, GP_EdgeMeterTotals* out, int32_t capacity);
+// Nanoseconds the meter's own listening has taken on this table since it was turned on.
+uint64_t gp_table_meter_own_ns(GP_TableContext* ctx);
 // A replica's records: another node's records of its members, appended as they were (latest per member, and the FIFO).
 int32_t gp_table_meta_append_records(GP_TableContext* ctx, GP_MetaGroup* mg, const uint64_t* words, int32_t count);
 // Enable/disable edge-springs for a meta-group. Springs connect consecutive

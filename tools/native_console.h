@@ -15,13 +15,16 @@
 // Links (stage C): link_host opens a link declared in the canvas (nodus_headless_open_link_host: a LINK_HOST record the
 // next save writes; port 0 lets the system pick; "route": true adds the front route row); link_dial and link_udp open a
 // dialed link and compose its tables (nodus_headless_compose_link_tables: the four rows in their own tables); link_send
-// pushes a tensor into the declared port <id>.send. run_canvas.py placed <id>.bulk and <id>.control, rows that no longer
+// pushes a tensor into the declared port <id>.send. graph_share lets the link's peer look at this graph; graph_view shows
+// the peer's in this one's report (include/graph_peer.h). link_buffer sizes a link's own buffer; cross_cable joins a table's
+// contact to a link of its own; worker_offer lets a link's peer run the named laws on this machine (include/law_worker.h). run_canvas.py placed <id>.bulk and <id>.control, rows that no longer
 // exist since the four-row split.
 #pragma once
 
 #include "contract_listener.h"   // ensure_sockets, SOCKET and the socket includes (contract_socket.h)
 #include "nodus_link.h"          // nodus::link::sha256
 #include "nodus_headless_abi.h"
+#include "law_worker.h"
 
 #include <algorithm>
 #include <atomic>
@@ -405,6 +408,61 @@ inline const char* contract_name(int32_t v) {   // native.py _contract_from_nati
         case 2: return "opaque";
         default: throw RuntimeError("unknown native module stack contract " + std::to_string(v));
     }
+}
+
+// Offers this instance's processors on link `id` for the laws `request` names, and no others: programs [{id, library,
+// entry, inputs, outputs[, concurrent][, levels]}][, threads, pending]. A relative library is looked for in `folder`.
+// levels [{entry, inputs, outputs}]: the law stripped for speed, least first (law_worker.h LawLevel); a level's inputs and
+// outputs are places in the program's own lists, from 0.
+inline void offer_worker(NodusHeadlessGraph* g, const std::string& id, const Json& request, const std::string& folder = {}) {
+    const auto number = [&](const char* k, long long d) { const Json* v = request.get(k); return v ? *v : Json::integer(d); };
+    const char* takes = "worker_offer takes op, expected_revision, id, programs [{id, library, entry, inputs, outputs[, concurrent][, levels]}][, threads, pending]; a buffer is [dtype, [shape]]; a level is {entry, inputs [place], outputs [place]}";
+    const Json* programs = request.get("programs");
+    const Json threads = number("threads", 0), pending = number("pending", 64);
+    if (!programs || programs->t != Json::T::Arr || threads.t != Json::T::Int || threads.i < 0 || threads.i > nodus::work::LawWorkerSettings::kMostThreads ||
+        pending.t != Json::T::Int || pending.i < 1 || pending.i > 65536)
+        throw ValueError(takes);
+    const auto buffers = [&](const Json* given) {
+        if (!given || given->t != Json::T::Arr) throw ValueError(takes);
+        std::vector<nodus::work::LawBuffer> all;
+        for (const auto& b : given->a) {
+            if (b.t != Json::T::Arr || b.a.size() != 2 || b.a[0].t != Json::T::Int || b.a[1].t != Json::T::Arr) throw ValueError(takes);
+            nodus::work::LawBuffer one;
+            one.dtype = int32_t(b.a[0].i);
+            for (const auto& n : b.a[1].a) { if (n.t != Json::T::Int || n.i < 1) throw ValueError(takes); one.shape.push_back(uint64_t(n.i)); }
+            all.push_back(std::move(one));
+        }
+        return all;
+    };
+    const auto places = [&](const Json* given) {
+        if (!given || given->t != Json::T::Arr) throw ValueError(takes);
+        std::vector<uint32_t> all;
+        for (const auto& n : given->a) { if (n.t != Json::T::Int || n.i < 0) throw ValueError(takes); all.push_back(uint32_t(n.i)); }
+        return all;
+    };
+    nodus::work::LawWorkerSettings settings;
+    settings.threads = uint32_t(threads.i);
+    settings.pending = uint32_t(pending.i);
+    for (const auto& p : programs->a) {
+        const Json *pid = p.t == Json::T::Obj ? p.get("id") : nullptr, *library = pid ? p.get("library") : nullptr, *entry = pid ? p.get("entry") : nullptr;
+        if (!pid || !pid->is_int() || !library || library->t != Json::T::Str || !entry || entry->t != Json::T::Str) throw ValueError(takes);
+        const Json* together = p.get("concurrent");
+        settings.programs.push_back({pid->t == Json::T::UInt ? pid->u : uint64_t(pid->i), std::filesystem::path(library->s).is_relative() && !folder.empty() ? (std::filesystem::path(folder) / library->s).string() : library->s, entry->s, buffers(p.get("inputs")),
+                                     buffers(p.get("outputs")), together && together->t == Json::T::Bool && together->b});
+        if (const Json* levels = p.get("levels")) {
+            if (levels->t != Json::T::Arr) throw ValueError(takes);
+            for (const auto& l : levels->a) {
+                const Json* name = l.t == Json::T::Obj ? l.get("entry") : nullptr;
+                if (!name || name->t != Json::T::Str || name->s.empty()) throw ValueError(takes);
+                nodus::work::LawLevel level{name->s, places(l.get("inputs")), places(l.get("outputs"))};
+                if (!level.fits(settings.programs.back().inputs.size(), settings.programs.back().outputs.size())) throw ValueError(takes);
+                settings.programs.back().levels.push_back(std::move(level));
+            }
+        }
+    }
+    MemoryOutputArchive bytes;
+    if (!settings.serialize(bytes) || !nodus_headless_offer_worker(g, id.c_str(), bytes.bytes.data(), bytes.bytes.size()))
+        throw RuntimeError("the worker could not be offered on link " + id);
 }
 
 // What the stepping thread knows besides the graph (run_canvas's ConsoleServer fields).
@@ -1221,6 +1279,85 @@ private:
             }
             return true;
         }
+        if (op == "graph_share") {
+            if (!subset({"op", "expected_revision", "id"})) throw ValueError("graph_share takes op, expected_revision, id");
+            if (!nodus_headless_share_graph(c_.g, id.c_str())) throw RuntimeError("the graph could not be shared on link " + id);
+            return true;
+        }
+        if (op == "graph_view") {
+            const Json* name = request.get("name");
+            const Json period = value_or("period_ms", Json::integer(2000));
+            if (!name || name->t != Json::T::Str || period.t != Json::T::Int || period.i < 500 || period.i > 600000 ||
+                !subset({"op", "expected_revision", "id", "name", "period_ms"}))
+                throw ValueError("graph_view takes op, expected_revision, id, name[, period_ms 500-600000]");
+            if (!nodus_headless_view_graph(c_.g, id.c_str(), name->s.c_str(), int32_t(period.i))) throw RuntimeError("the graph on link " + id + " could not be looked at");
+            return true;
+        }
+        if (op == "link_options") {   // what the link does to what it carries
+            const Json pack = value_or("pack", Json::integer(-1)), repair = value_or("repair", Json::integer(-1)), seal = value_or("seal", Json::integer(0));
+            for (const auto* v : {&pack, &repair, &seal})
+                if (v->t != Json::T::Int || v->i < -1 || v->i > 64 || !subset({"op", "expected_revision", "id", "pack", "repair", "seal"}))
+                    throw ValueError("link_options takes op, expected_revision, id[, pack -1..1, repair -1..64, seal 0..1]");
+            if (!nodus_headless_set_link_options(id.c_str(), int32_t(pack.i), int32_t(repair.i), int32_t(seal.i))) throw RuntimeError("no such link, or it cannot take these options: " + id);
+            return true;
+        }
+        if (op == "link_buffer") {   // the link's own buffer, bytes each way
+            const Json *out = request.get("out"), *in = request.get("in");
+            if (!out || !in || out->t != Json::T::Int || in->t != Json::T::Int || out->i < 0 || in->i < 0 || !subset({"op", "expected_revision", "id", "out", "in"}))
+                throw ValueError("link_buffer takes op, expected_revision, id, out, in (bytes, 64 KiB to 16 GiB)");
+            if (!nodus_headless_set_link_buffer(id.c_str(), uint64_t(out->i), uint64_t(in->i))) throw RuntimeError("no such link, or a size out of range: " + id);
+            return true;
+        }
+        if (op == "cross_cable") {   // a cable that leaves this instance on the link of its own
+            const Json *module = request.get("module"), *contact = request.get("contact"), *outward = request.get("outward");
+            const Json slots = value_or("slots", Json::integer(64));
+            if (!module || !contact || !outward || module->t != Json::T::Int || contact->t != Json::T::Int || outward->t != Json::T::Bool ||
+                slots.t != Json::T::Int || module->i < 0 || module->i > INT32_MAX || contact->i < 0 || contact->i > INT32_MAX || slots.i < 1 || slots.i > 65536 ||
+                !subset({"op", "expected_revision", "id", "module", "contact", "outward", "slots"}))
+                throw ValueError("cross_cable takes op, expected_revision, id, module, contact, outward[, slots 1-65536]");
+            if (!nodus_headless_cross_cable(c_.g, id.c_str(), int32_t(module->i), int32_t(contact->i), outward->b, int32_t(slots.i)))
+                throw RuntimeError("the cable could not be laid to link " + id);
+            return true;
+        }
+        if (op == "hub_offer") {   // the peer of link `id` may have link `cable`, dialed at transport host:port
+            const Json *cable = request.get("cable"), *transport = request.get("transport"), *host = request.get("host"), *port = request.get("port");
+            if (!cable || !transport || !host || !port || cable->t != Json::T::Str || transport->t != Json::T::Str || host->t != Json::T::Str ||
+                port->t != Json::T::Int || port->i < 1 || port->i > 65535 || !subset({"op", "expected_revision", "id", "cable", "transport", "host", "port"}))
+                throw ValueError("hub_offer takes op, expected_revision, id, cable, transport (ws, wss, udp), host, port");
+            if (!nodus_headless_hub_offer(c_.g, id.c_str(), cable->s.c_str(), transport->s.c_str(), host->s.c_str(), uint16_t(port->i)))
+                throw RuntimeError("link " + cable->s + " could not be offered on hub " + id);
+            return true;
+        }
+        if (op == "hub_cable") {   // link `cable` here is the one the peer of link `id` offers as `offered`
+            const Json *cable = request.get("cable"), *offered = request.get("offered");
+            if (!cable || !offered || cable->t != Json::T::Str || offered->t != Json::T::Str || !subset({"op", "expected_revision", "id", "cable", "offered"}))
+                throw ValueError("hub_cable takes op, expected_revision, id, cable, offered");
+            if (!nodus_headless_hub_cable(c_.g, id.c_str(), cable->s.c_str(), offered->s.c_str()))
+                throw RuntimeError("link " + cable->s + " could not be opened over hub " + id);
+            return true;
+        }
+        if (op == "worker_offer") {   // this instance's processors, for the laws named here and no others
+            if (!subset({"op", "expected_revision", "id", "programs", "threads", "pending"})) throw ValueError("worker_offer takes op, expected_revision, id, programs[, threads, pending]");
+            offer_worker(c_.g, id, request);
+            return true;
+        }
+        if (op == "rows_offer") {   // this instance's processors, for rows the peer sends as source: the peer's code runs here
+            const Json *folder = request.get("folder"), *builder = request.get("builder");
+            const Json threads = value_or("threads", Json::integer(0));
+            if (!folder || !builder || folder->t != Json::T::Str || builder->t != Json::T::Str || threads.t != Json::T::Int || threads.i < 0 || threads.i > 256 ||
+                !subset({"op", "expected_revision", "id", "folder", "builder", "threads"}))
+                throw ValueError("rows_offer takes op, expected_revision, id, folder, builder[, threads]");
+            if (!nodus_headless_offer_rows(c_.g, id.c_str(), folder->s.c_str(), builder->s.c_str(), int32_t(threads.i))) throw RuntimeError("rows could not be offered on link " + id);
+            return true;
+        }
+        if (op == "table_shift") {   // a table's rows handed bit by bit to the row worker at the far end of link `id`
+            const Json *module = request.get("module"), *repo = request.get("repo");
+            if (!module || !repo || module->t != Json::T::Int || module->i < 0 || module->i > INT32_MAX || repo->t != Json::T::Str || !subset({"op", "expected_revision", "id", "module", "repo"}))
+                throw ValueError("table_shift takes op, expected_revision, id, module, repo");
+            char why[400] = {};
+            if (nodus_headless_shift_table(c_.g, int32_t(module->i), id.c_str(), repo->s.c_str(), why, int32_t(sizeof(why))) < 0) throw RuntimeError(std::string("the table was not handed over: ") + why);
+            return true;
+        }
         if (op == "link_udp") {
             static const std::set<std::string> keys = {"op", "expected_revision", "id", "broker_host", "broker_port", "prefix", "role", "link_id", "key", "expires_at"};
             for (const auto& k : keys) if (!request.get(k)) throw ValueError("link_udp takes op, expected_revision, id, broker_host, broker_port, prefix, role, link_id, key, expires_at[, account, metrics, metrics_channel]");
@@ -1264,6 +1401,16 @@ private:
             const int flags = metrics_options() | (route.b ? NODUS_LINK_ROUTE : 0);
             if (nodus_headless_open_link_host(c_.g, id.c_str(), prefix.s.c_str(), uint16_t(port.i), flags, key_file.s.c_str()) <= 0)
                 throw RuntimeError("native link host registration refused: " + id);
+            return true;
+        }
+        if (op == "link_keep") {   // dialed with the link's own key, and dialed again whenever it closes
+            const char* takes = "link_keep takes op, expected_revision, id, transport (ws, wss, udp-host, udp-dialer), host, port, prefix, key_file";
+            if (!subset({"op", "expected_revision", "id", "transport", "host", "port", "prefix", "key_file"})) throw ValueError(takes);
+            const Json transport = value_or("transport", Json::null()), at = value_or("host", Json::null()), key_file = value_or("key_file", Json::null());
+            if (transport.t != Json::T::Str || at.t != Json::T::Str || key_file.t != Json::T::Str || port.t != Json::T::Int || port.i <= 0 || port.i > 65535)
+                throw ValueError(takes);
+            if (!nodus_headless_open_link_dial(c_.g, id.c_str(), transport.s.c_str(), at.s.c_str(), uint16_t(port.i), prefix.s.c_str(), key_file.s.c_str()))
+                throw RuntimeError("the link was refused: " + id);
             return true;
         }
         if (op != "link_dial") throw ValueError("unknown canvas UI action");
@@ -1343,7 +1490,8 @@ private:
             const int32_t r = nodus_headless_ui_key(c_.g, int32_t(values[0].i), int32_t(values[1].i), int32_t(values[2].i), int32_t(values[3].i));
             if (r < 0) throw RuntimeError("native canvas UI key could not synchronize edges");
             handled = r != 0;
-        } else if (op == "link_host" || op == "link_dial" || op == "link_udp" || op == "link_send" || op == "link_report" || op == "link_renew") {
+        } else if (op == "link_host" || op == "link_dial" || op == "link_udp" || op == "link_send" || op == "link_report" || op == "link_renew" ||
+                   op == "link_keep" || op == "graph_share" || op == "graph_view" || op == "link_buffer" || op == "link_options" || op == "cross_cable" || op == "worker_offer" || op == "rows_offer" || op == "table_shift" || op == "hub_offer" || op == "hub_cable") {
             const Json* idv = request.get("id");
             static const auto valid = [](const std::string& s) {
                 if (s.empty() || s.size() > 60) return false;
@@ -1352,9 +1500,21 @@ private:
             };
             if (!idv || idv->t != Json::T::Str || !valid(idv->s)) throw ValueError("link id: 1-60 of A-Z a-z 0-9 . _ -");
             const std::string id = idv->s;
+            if (op == "link_renew" && exactly({"op", "expected_revision", "id", "link_id", "key", "expires_at"})) {   // a UDP rendezvous
+                const Json &lid = *request.get("link_id"), &k = *request.get("key"), &expires = *request.get("expires_at");
+                std::string link_id, key;
+                if (lid.t != Json::T::Str || k.t != Json::T::Str || expires.t != Json::T::Int || expires.i < 0 || !decode_hex(lid.s, link_id) ||
+                    !decode_hex(k.s, key) || link_id.size() != 16 || key.size() != 32)
+                    throw ValueError("a rendezvous is a link id of 16 bytes and a key of 32, both hex, and an integer expiry");
+                if (!nodus_headless_renew_link_udp_dialer(c_.g, id.c_str(), reinterpret_cast<const uint8_t*>(link_id.data()),
+                                                          uint64_t(expires.i), reinterpret_cast<const uint8_t*>(key.data())))
+                    throw ValueError("renewal requires a closed or failed link on this canvas that was opened with a UDP rendezvous");
+                return Json::object().set("handled", Json::boolean(true)).set("revision", Json::integer(revision_))
+                    .set("canvas", Json::string(c_.canvas_name)).set("link", link_report(id));
+            }
             if (op == "link_renew") {
                 if (!exactly({"op", "expected_revision", "id", "control_ticket", "bulk_ticket"}))
-                    throw ValueError("link_renew takes op, expected_revision, id, control_ticket, bulk_ticket");
+                    throw ValueError("link_renew takes op, expected_revision, id, and control_ticket, bulk_ticket or link_id, key, expires_at");
                 const Json& ct = *request.get("control_ticket");
                 const Json& bt = *request.get("bulk_ticket");
                 std::string control, bulk;

@@ -2,8 +2,11 @@
 #include "common/tensors/abstraction/tensor_abi.h"
 #include "contract_socket.h"
 #include "tool_registry.h"
+#include "house_row_test_ports.h"
 
 #include <array>
+#include <chrono>
+#include <thread>
 #undef NDEBUG
 #include <cassert>
 #include <cstdint>
@@ -102,6 +105,71 @@ int main(){
     nodus::contracts::WireSocket::close_socket(peer);
     tool->shutdown();
     free_frame(frame);
+    // The same transport on native typed row ports, with a saved wire contract.
+    nodus::net::TcpByteStreamConfig record_config;
+    record_config.id="nodus.tcp.record.proof";
+    record_config.maximum_frame_bytes=16;
+    record_config.pending_frames=4;
+    record_config.send_bytes=5;
+    record_config.receive_bytes=4;
+    MemoryOutputArchive saved;
+    assert(record_config.serialize(saved));
+    MemoryInputArchive state(saved.bytes);
+    nodus::net::TcpByteStreamTool record;
+    assert(record.deserialize(state));
+    record.initialize({});
+    assert(record.row_port_count()==2);
+    house_test::Ports record_ports;
+    record_ports.available[1]=true;
+    record_ports.send(0,outbound);
+    record_ports.run(record);
+    assert(record_ports.inputs[0].size()==1);
+    peer=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);
+    assert(peer!=INVALID_SOCKET);
+    assert(setsockopt(peer,SOL_SOCKET,SO_RCVTIMEO,reinterpret_cast<const char*>(&receive_timeout_ms),sizeof(receive_timeout_ms))==0);
+    address.sin_port=htons(record.listen_port());
+    assert(connect(peer,reinterpret_cast<sockaddr*>(&address),sizeof(address))==0);
+    assert(send_all(peer,hello_frame.data(),hello_frame.size()));
+    for(int i=0;i<100;++i)record_ports.run(record);
+    assert(receive_all(peer,received.data(),received.size()));
+    assert(std::memcmp(received.data()+8,outbound.data(),outbound.size())==0);
+    assert(send_all(peer,wire.data(),wire.size()));
+    for(int i=0;i<100 && record_ports.outputs[1].empty();++i)record_ports.run(record);
+    assert((record_ports.take<std::array<std::uint8_t,4>>(1)==inbound));
+    // One visit moves everything that waits, both ways.
+    std::array<std::uint8_t,36> burst{};
+    for(int i=0;i<3;++i){
+        std::memcpy(burst.data()+12*i,wire.data(),wire.size());
+        record_ports.send(0,outbound);
+    }
+    assert(send_all(peer,burst.data(),burst.size()));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    record_ports.run(record);
+    assert(record_ports.inputs[0].empty()&&record_ports.outputs[1].size()==3);
+    for(int i=0;i<3;++i)assert(receive_all(peer,received.data(),received.size()));
+    record_ports.outputs[1].clear();
+    nodus::contracts::WireSocket::close_socket(peer);
+    record.shutdown();
+    // Native peers dial the same loopback transport and use the same raw FIFO records.
+    record_config.send_bytes=0;record_config.reconnectable=true;record_config.zero_on_disconnect=true;
+    nodus::net::TcpByteStreamTool listener(record_config);
+    listener.initialize({});
+    auto peer_config=record_config;
+    peer_config.port=listener.listen_port();peer_config.dial=true;peer_config.zero_on_disconnect=false;
+    peer_config.send_bytes=4;peer_config.receive_bytes=0;
+    nodus::net::TcpByteStreamTool dialer(peer_config);
+    dialer.initialize({});
+    house_test::Ports listener_ports,dialer_ports;
+    listener_ports.available[1]=true;dialer_ports.send(0,inbound);
+    for(int i=0;i<1000&&listener_ports.outputs[1].empty();++i){dialer_ports.run(dialer);listener_ports.run(listener);}
+    assert((listener_ports.take<std::array<std::uint8_t,4>>(1)==inbound));
+    dialer.shutdown();
+    for(int i=0;i<1000&&listener_ports.outputs[1].empty();++i)listener_ports.run(listener);
+    assert((listener_ports.take<std::array<std::uint8_t,4>>(1)==std::array<std::uint8_t,4>{}));
+    dialer.initialize({});dialer_ports.send(0,inbound);
+    for(int i=0;i<1000&&listener_ports.outputs[1].empty();++i){dialer_ports.run(dialer);listener_ports.run(listener);}
+    assert((listener_ports.take<std::array<std::uint8_t,4>>(1)==inbound));
+    dialer.shutdown();listener.shutdown();
     nodus::net::TcpByteStreamConfig broadcast_config;
     broadcast_config.id="nodus.tcp.broadcast.proof";
     broadcast_config.maximum_frame_bytes=1024;
