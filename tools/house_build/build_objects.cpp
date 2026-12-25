@@ -1238,10 +1238,11 @@ void lay_control_desk(HouseBuild& h) {
         for (auto* axis : {&face.center,&face.right,&face.up,&face.normal})
             for (double& value : *axis) line >> value;
         for (double& value : face.half) line >> value;
-        if (!line || face.half[0]<=0. || face.half[1]<=0.) throw std::runtime_error("Invalid sheet machine button "+identity);
+        line >> face.pose;
+        if (!line || face.pose<0 || face.half[0]<=0. || face.half[1]<=0.) throw std::runtime_error("Invalid sheet machine button "+identity);
         desk.faces.push_back(std::move(face));
     }
-    if (!desk.faces.empty() && desk.boards+7+int(native_targets.size())>GP_CANVAS_ROW_PORT_STRIDE)
+    if (!desk.faces.empty() && desk.boards+8+int(native_targets.size())>GP_CANVAS_ROW_PORT_STRIDE)
         throw std::runtime_error("The control desk has insufficient contacts for its aimed controls");
     const int table = h.table(h.house, "Control desk");
     h.table_class(h.house, table, std::string("nodus.table-class.v1\nclass ControlDesk\n") + kPowerBoardFields);

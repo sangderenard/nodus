@@ -40,6 +40,7 @@ struct ControlFace {
     int native_output{-1};
     std::vector<std::uint8_t> native_packet;
     int actor_offset{-1}; // byte offset of the native actor slot in a raw control record
+    int pose{};           // the moving part it is on (0: one that stays); its place above is the part's as built
 };
 // A typed control wire carries the machine's own existing port record.
 // The value -1 denotes a tensor of F64 values on the wire.
@@ -51,7 +52,8 @@ struct ControlDeskSettings {
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
         if (faces.empty()) return house::open_settings(w, house::magic("HCDK"), 1) && w(boards).ok;
-        const auto version=std::any_of(faces.begin(),faces.end(),[](const auto& f){return f.actor_offset>=0;})?4u:
+        const auto version=std::any_of(faces.begin(),faces.end(),[](const auto& f){return f.pose>0;})?5u:
+                           std::any_of(faces.begin(),faces.end(),[](const auto& f){return f.actor_offset>=0;})?4u:
                            native_outputs.empty()?2u:3u;
         if (!house::open_settings(w, house::magic("HCDK"), version) || !w(boards)(std::uint64_t(faces.size())).ok)
             return false;
@@ -59,6 +61,7 @@ struct ControlDeskSettings {
             w(face.board)(face.field)(face.center)(face.right)(face.up)(face.normal)(face.half);
             if (version>=3) w(face.native_output)(face.native_packet);
             if (version>=4) w(face.actor_offset);
+            if (version>=5) w(face.pose);
         }
         if (version>=3) w(native_outputs);
         if (version>=4) w(local_actor);
@@ -67,7 +70,8 @@ struct ControlDeskSettings {
 };
 // The house's control desk. Pin 0: orders in (BoardControlOrder); pins 1..boards: each board's controls out.
 // A desk with placed face controls also accepts the walker's aimed use ray and passes a ray that hits no control
-// to the inventory, so a press triggers either a control or a pickup.
+// to the inventory, so a press triggers either a control or a pickup. "moved parts" takes the walker's own pose
+// orders (WalkEdit::pose), so a control on a part that is moved is pressed where it now is.
 ITool* make_control_desk();
 
 // A board's work gate: the chip runs only on a turn after a work request has arrived (any int32 on pin 0); each
