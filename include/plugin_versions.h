@@ -11,6 +11,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -110,7 +111,7 @@ inline std::string record(const fs::path& repo, const std::vector<fs::path>& fil
     const auto fail = [&](const char* why) { error = why; return std::string(); };
     if (files.empty()) return fail("no source");
     const std::string stem = files.front().stem().string(), ref = ref_of(stem), git = "git -C \"" + repo.generic_string() + "\" ";
-    static unsigned serial = 0;
+    static std::atomic<unsigned> serial{0};               // several are recorded at once
     const fs::path scratch = fs::temp_directory_path() / ("nodus_version_" + stem + "_" + std::to_string(std::random_device{}()) + "_" + std::to_string(serial++));
     std::error_code e;
     fs::create_directories(scratch, e);

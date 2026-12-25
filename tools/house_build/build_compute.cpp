@@ -1901,6 +1901,9 @@ ViewSetup read_view_setup(HouseBuild& h, bool has_phong) {
             int pose{},surface{};
             if(row>>pose>>surface && pose>0&&!surface)poses.insert(std::uint32_t(pose));
         }
+        // A cell of the pond's ground is written as a floor and stands in the way as a box (build_walk's ground_soil).
+        for(auto& row:h.lines_of("pond_terrain_cell"))
+            if(int pose{};row>>pose && pose>0)poses.insert(std::uint32_t(pose));
         for(auto& row:h.lines_of("inventory_part")) {
             (void)q(row);(void)q(row);int pose{},tool{};
             if(row>>pose>>tool && pose>0&&!tool)poses.insert(std::uint32_t(pose));

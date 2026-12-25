@@ -300,6 +300,20 @@ void RowPlan::settle() {
     cached = uses.parent_path() / (name + "-" + row_key(all) + plugin_mgr_platform::shared_library_extension());
 }
 
+// Records a build of the row, with everything it read, as its next version, and leaves the mark beside `library`.
+static void record_row(RowPlan& row, const std::filesystem::path& library) {
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(row.read_files(), ec))
+        for (auto& f : nodus::plugin_versions::unlisted(row.read_files(), row.repo, row.sources)) {
+            std::cerr << ("row build: " + row.name + " also reads " + f.generic_string() + "\n");
+            row.sources.push_back(std::move(f));
+        }
+    std::string why;
+    const char* said = std::getenv("NODUS_ROW_NOTE");
+    if (nodus::plugin_versions::record_library(row.repo, row.sources, library, said && *said ? said : "built", why).empty())
+        std::cerr << ("row build: " + row.name + " has no version record: " + why + "\n");
+}
+
 static RowPlan plan_row(const std::filesystem::path& src, const char* repo_root) {
     namespace fs = std::filesystem;
     // By its one real name, as every folder below: a checkout reached through a link as well would give a compiler each
@@ -542,7 +556,18 @@ int gp_plugin_prepare_modules(const char* const* module_srcs, int count, const c
                 if (auto row = plan_row(module_srcs[i], repo_root); names.insert(row.name).second) rows.push_back(std::move(row));
         std::vector<RowPlan*> all;
         for (auto& r : rows) all.push_back(&r);
-        return build_rows(all);
+        const int built = build_rows(all);
+        // Their versions too, several at a time: a record is half a dozen runs of Git, most of it spent waiting.
+        std::atomic<std::size_t> next{0};
+        std::vector<std::jthread> hands;
+        for (unsigned i = 0; i < std::max(2u, std::thread::hardware_concurrency()); ++i)
+            hands.emplace_back([&] {
+                for (std::size_t at; (at = next++) < rows.size();) try {
+                    if (rows[at].built() && nodus::plugin_versions::version_of(rows[at].cached).empty()) record_row(rows[at], rows[at].cached);
+                } catch (...) {}                      // the row's own load tries again, and says why
+            });
+        hands.clear();
+        return built;
     } catch (...) {
         return 0;
     }
@@ -579,15 +604,8 @@ int gp_plugin_build_module_and_load(const char* module_src,
         // Every version of a row is recorded with all of its source (plugin_versions.h). A row that cannot be recorded
         // (no Git here) is still built, and says so.
         if (nodus::plugin_versions::version_of(keyed).empty()) {
-            if (fs::is_regular_file(row.read_files(), ec))
-                for (auto& f : nodus::plugin_versions::unlisted(row.read_files(), row.repo, row.sources)) {
-                    std::cerr << "row build: " << row.name << " also reads " << f.generic_string() << "\n";
-                    row.sources.push_back(std::move(f));
-                }
-            std::string why;
-            const char* said = std::getenv("NODUS_ROW_NOTE");
-            if (nodus::plugin_versions::record_library(row.repo, row.sources, keyed, said && *said ? said : "built", why).empty())
-                std::cerr << "row build: " << row.name << " has no version record: " << why << "\n";
+            if (nodus::plugin_versions::version_of(row.cached).empty()) record_row(row, keyed);
+            else fs::copy_file(nodus::plugin_versions::mark_of(row.cached), nodus::plugin_versions::mark_of(keyed), fs::copy_options::overwrite_existing, ec);
         }
         (void)tool_registry_global().set_source_path(id, normalize_source_path_for_registry(row.source.generic_string()));
         int copy_len = static_cast<int>(std::min<size_t>(id.size(), static_cast<size_t>(out_id_capacity - 1)));
