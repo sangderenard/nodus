@@ -309,7 +309,10 @@ std::vector<std::uint8_t> pack_ground_model(const GroundModel& m) {
     Bytes bytes;
     house::Writer w{bytes};
     house::open_settings(w, kModelMagic, 2);
-    w(m.geometry)(std::int32_t(m.leaf_side))(m.regions);
+    w(m.geometry)(std::int32_t(m.leaf_side))(std::uint64_t(m.regions.size()));
+    static_assert(sizeof(GroundModel::Region) == 32 + sizeof(TerrainGeometry));
+    for (const auto& region : m.regions)      // the record's own layout, its gaps as zeros
+        w(region.base)(std::uint32_t(0))(std::uint64_t(region.first))(region.packet)(std::uint8_t(region.dirty))(std::array<std::uint8_t,7>{});
     w(std::vector<std::uint64_t>(m.frontier.begin(), m.frontier.end()));
     w(std::uint64_t(m.publish_cursor))(std::uint64_t(m.water_cursor))(std::uint64_t(m.soil_cursor))
         (std::int32_t(m.spill_steps))(m.center)(m.clocks);
@@ -324,7 +327,9 @@ std::vector<std::uint8_t> pack_ground_model(const GroundModel& m) {
     put_optional(w, m.ground_utilization);
     put_optional(w, m.shell_utilization);
     w(std::uint8_t(m.open))(std::uint8_t(m.pending))(std::uint8_t(m.cut));
-    w(m.kept)(m.strata)(m.lot)(m.lowest)(std::vector<std::array<int,2>>(m.cuts.begin(), m.cuts.end()))(m.yield);
+    w(m.kept);
+    write_strata(w, m.strata);
+    w(m.lot)(m.lowest)(std::vector<std::array<int,2>>(m.cuts.begin(), m.cuts.end()))(m.yield);
     return std::move(bytes.data);
 }
 
