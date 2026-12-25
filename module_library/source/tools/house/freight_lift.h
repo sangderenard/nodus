@@ -43,15 +43,19 @@ inline int press(const Layout& l,const State& s,Vec eye,Vec dir,double reach,boo
     if (!aboard && aim(l.upper,eye,dir,reach)) return s.direction ? stop : s.top ? down : up;
     return none;
 }
-// A landing edge bars entry to the shaft whenever the car is absent.
+// A landing edge bars entry to the shaft whenever the car is absent. In the garden the shut doors are floor, so the
+// opening there is barred on all four sides from the moment the bow iron parts them until the car has arrived.
 // Guards are walk contacts. They never enter the triangle or lighting lists.
-inline constexpr size_t guard_count=6;
+inline constexpr size_t guard_count=9;
 inline void fit_guards(WalkWorld& w,const Layout& l,const State& s) {
     const auto first=w.colliders.size()-guard_count;
     const auto barrier=[&](size_t index,Vec lo,Vec hi,bool open=false) {
         auto& b=w.colliders.at(first+index);
         b.surface=open;
         b.walk_support=false;
+        // An open guard lies flat a metre under its landing: standing, it would still be a ceiling to a step up
+        // (WalkWorld::horizontal), and the shut doors are a step of 2 cm.
+        if (open) hi[1]=lo[1]-=1.;
         b.minimum=l.base+lo;
         b.maximum=l.base+hi;
         b.center=(b.minimum+b.maximum)*.5;
@@ -60,7 +64,11 @@ inline void fit_guards(WalkWorld& w,const Layout& l,const State& s) {
     };
     const bool bottom=s.bottom && s.gate>=1., top=s.top && s.gate>=1.;
     barrier(0,{-1.3,0,1.80},{1.3,2.15,1.84},bottom);
-    barrier(1,{-1.3,l.travel,1.80},{1.3,l.travel+2.15,1.84},top);
+    const bool shut=s.leaves<=0.;
+    barrier(1,{-1.3,l.travel,1.80},{1.3,l.travel+2.15,1.84},top || shut);
+    barrier(6,{-1.3,l.travel,-2.05},{1.3,l.travel+2.15,-2.01},shut);
+    barrier(7,{-1.30,l.travel,-2.05},{-1.26,l.travel+2.15,1.84},shut);
+    barrier(8,{1.26,l.travel,-2.05},{1.30,l.travel+2.15,1.84},shut);
     // The cage moves between the two fixed landing barriers.
     const double y=s.height;
     barrier(2,{-1.24,y,-1.84},{-1.20,y+2.15,1.84});

@@ -194,6 +194,57 @@ void lift_contacts() {
     freight::apply(w,l,top,moving);
     assert(w.position[1]==y && !w.colliders[1].surface);
 }
+// In the garden: the shut doors hold whoever crosses them; from when the bow iron parts them until the car has arrived
+// nobody gets into the opening from any side, and what stands over the shaft then comes down on the car.
+void lift_doors() {
+    const auto world=[](WalkWorld& w,const freight::Layout& l,const freight::State& s) {
+        w.poses.assign(5,identity);
+        w.colliders.clear();
+        for (int side:{-1,1}) {
+            Collider leaf{};
+            leaf.pose=side<0?l.west:l.east;
+            leaf.center=Vec{side*.65,l.travel+.01,-.05};
+            leaf.radius={.65,.01,2.};
+            leaf.axes={Vec{1,0,0},Vec{0,1,0},Vec{0,0,1}};
+            w.colliders.push_back(leaf);
+        }
+        w.colliders.resize(w.colliders.size()+freight::guard_count);
+        w.minimum={-9,-1,-9}; w.maximum={9,12,9};
+        w.move_speed=2.;
+        w.grounded=true;
+        freight::apply(w,l,{},s);
+    };
+    freight::Layout l{1,2,3,4}; l.travel=7.4;
+    freight::State below{}, parting{}, rising{}, up{};
+    below.bottom=true; below.gate=1.;
+    parting.height=3.2; parting.leaves=.05; parting.direction=1;
+    rising.height=6.; rising.leaves=1.; rising.direction=1;
+    up.height=l.travel; up.leaves=1.; up.top=true; up.gate=1.;
+    struct Side { Vec from; double yaw; };
+    const double half=std::numbers::pi/2;
+    const std::array<Side,4> sides{{{{0,0,3.},-half},{{0,0,-3.4},half},{{-2.6,0,0},0.},{{2.6,0,0},2*half}}};
+    const auto over=[](const WalkWorld& w) {
+        return std::abs(w.position[0])<1.3 && w.position[2]>-2.05 && w.position[2]<1.8;
+    };
+    for (const auto& side:sides)
+        for (const auto& [state,enters]:{std::pair{&below,true},{&parting,false},{&rising,false},{&up,side.yaw==-half}}) {
+            WalkWorld w;
+            for (auto name:{"dt","position_x","position_y","position_z","velocity_y","minimum_y"})
+                w.physics_in[name]=w.inputs.size(),w.inputs.push_back(0.);
+            world(w,l,*state);
+            w.position=side.from+Vec{0,l.travel+WalkActor::eye_height,0};
+            w.yaw=side.yaw;
+            bool entered=false;
+            for (int i=0;i<30;++i) {
+                w.apply({WalkOperation::walk,{.08,1,0,0}});
+                w.grounded=true;
+                entered=entered || over(w);
+            }
+            assert(entered==enters);
+            // on the shut doors the walker's feet are on the plate, not in it
+            if (state==&below) assert(w.position[1]-WalkActor::eye_height>=l.travel+.02-1e-9);
+        }
+}
 void doors() {
     WalkWorld world;
     world.poses.assign(3,identity);
@@ -771,6 +822,7 @@ int main(int argc,char** argv) {
     climb();
     weather_ladder();
     lift_contacts();
+    lift_doors();
     doors();
     journey();
     independent_gate_walkers();
