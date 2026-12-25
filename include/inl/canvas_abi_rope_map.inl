@@ -919,6 +919,7 @@ static void canvas_clear_workspace(GP_CanvasContextImpl* ctx) {
     ctx->graph->module_free_clock.clear();
     ctx->graph->module_guard.clear();
     ctx->graph->module_batch.clear();
+    ctx->graph->module_stress.clear();
     ctx->graph->module_object.clear();
     ctx->module_table_rows.clear();
     ctx->module_frame_leds.clear();
@@ -1070,6 +1071,7 @@ static int canvas_clone_module(GP_CanvasContextImpl* ctx, int module_idx) {
     if (gp_canvas_get_module_guard(reinterpret_cast<GP_CanvasContext*>(ctx), module_idx, &guard, nullptr) && guard) gp_canvas_set_module_guard(reinterpret_cast<GP_CanvasContext*>(ctx), new_idx, guard);
     int batch = 0;
     if (gp_canvas_get_module_batch(reinterpret_cast<GP_CanvasContext*>(ctx), module_idx, &batch) && batch) gp_canvas_set_module_batch(reinterpret_cast<GP_CanvasContext*>(ctx), new_idx, batch);
+    if (int level = 0, budget = 0; gp_canvas_get_module_stress(reinterpret_cast<GP_CanvasContext*>(ctx), module_idx, &level, &budget) && (level || budget)) gp_canvas_set_module_stress(reinterpret_cast<GP_CanvasContext*>(ctx), new_idx, level, budget);
     // The clone carries each row's saved state (ITool::serialize), so a cloned table is configured as its source is:
     // parallel expansion of tables (owner, 2026-12-04) copies a working table, not a blank one.
     if (module_idx < static_cast<int>(ctx->module_plugin_instances.size()) &&
@@ -1201,6 +1203,7 @@ static void canvas_destroy_module(GP_CanvasContextImpl* ctx, int module_idx) {
     erase_at(ctx->graph->module_free_clock);
     erase_at(ctx->graph->module_guard);
     erase_at(ctx->graph->module_batch);
+    erase_at(ctx->graph->module_stress);
     erase_at(ctx->graph->module_object);
     erase_at(ctx->module_table_rows);
     erase_at(ctx->module_frame_leds);
@@ -6624,6 +6627,27 @@ extern "C" int gp_canvas_get_module_batch(GP_CanvasContext* ctx_, int module_idx
     if (!ctx || !ctx->graph || !out_batch || module_idx < 0 || module_idx >= static_cast<int>(ctx->modules.size())) return 0;
     const auto& all = ctx->graph->module_batch;
     *out_batch = module_idx < static_cast<int>(all.size()) && all[static_cast<size_t>(module_idx)] ? all[static_cast<size_t>(module_idx)]->most : 0;
+    return 1;
+}
+
+extern "C" int gp_canvas_set_module_stress(GP_CanvasContext* ctx_, int module_idx, int level, int budget) {
+    auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!ctx || !ctx->graph || level < 0 || level > 64 || budget < 0 || budget > 2000000000 || module_idx < 0 || module_idx >= static_cast<int>(ctx->modules.size())) return 0;
+    auto& all = ctx->graph->module_stress;
+    if (module_idx >= static_cast<int>(all.size())) {
+        if (!level && !budget) return 1;
+        all.resize(static_cast<size_t>(module_idx) + 1);
+    }
+    all[static_cast<size_t>(module_idx)] = {level, budget};
+    return 1;
+}
+
+extern "C" int gp_canvas_get_module_stress(GP_CanvasContext* ctx_, int module_idx, int* out_level, int* out_budget) {
+    auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!ctx || !ctx->graph || !out_level || !out_budget || module_idx < 0 || module_idx >= static_cast<int>(ctx->modules.size())) return 0;
+    const auto& all = ctx->graph->module_stress;
+    const auto now = module_idx < static_cast<int>(all.size()) ? all[static_cast<size_t>(module_idx)] : std::pair<int32_t, int32_t>{};
+    *out_level = now.first; *out_budget = now.second;
     return 1;
 }
 

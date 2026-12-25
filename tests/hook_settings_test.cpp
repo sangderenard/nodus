@@ -99,7 +99,9 @@ void graph_policy(NodusHeadlessGraph* g, int target, int edge) {
     CHECK(is(r) == range && r.record == 1 && same(now()));
     p.paths.clear(); p.tables[0].mode = 7;
     CHECK(is(call(g, p).receipt) == range && same(now()));
-    p.tables[0].mode = 1; p.tables.push_back({0, target, 2});
+    p.tables[0].mode = 1; p.tables[0].level = 65;
+    CHECK(is(call(g, p).receipt) == range && same(now()));
+    p.tables[0].level = 0; p.tables.push_back({0, target, 2});
     CHECK(is(call(g, p).receipt) == conflict && same(now()));
     p.head.topology ^= 1;
     r = call(g, p).receipt;
@@ -107,7 +109,7 @@ void graph_policy(NodusHeadlessGraph* g, int target, int edge) {
 
     // A change on trial, not confirmed: undone at its tick, every setting as it was.
     p = make(gp::Command::apply, topology, 4);
-    p.tables.push_back({0, target, was_t.mode == 1 ? 0 : 1, 3, 1, 16667});
+    p.tables.push_back({0, target, was_t.mode == 1 ? 0 : 1, 3, 1, 16667, gp::kLeave, gp::kLeave, 2, 5000});   // its jobs stripped two levels, back within 5 ms
     p.paths.push_back({0, edge, was_e.keep == 2 ? 3 : 2, was_e.on_change ? 0 : 1, 2, gp::kLeave});
     r = call(g, p).receipt;
     CHECK(is(r) == done && r.tables_changed == 1 && r.paths_changed == 1 && r.trial_ticks_left == 4 && !same(now()));

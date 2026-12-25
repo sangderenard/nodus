@@ -170,6 +170,7 @@ public:
             std::shared_ptr<nodus::StackAddressing> addressing;  // row addressing, null = off (stack_address.h)
             std::shared_ptr<nodus::StackLoopbackState> loopback;  // loopback options, null = plain (stack_loopback.h)
             std::shared_ptr<nodus::RowGuard> guard;               // null = none (row_guard.h)
+            std::pair<int32_t, int32_t> stress;                   // level and budget of the jobs it hands out (graph_policy.h Table)
             std::shared_ptr<nodus::RowBatch> batch;               // null = as its rows are built (row_batch.h)
             std::shared_ptr<nodus::PortEmptyState> port_empty;    // per port empty settings, null = the table's (port_empty.h)
         };

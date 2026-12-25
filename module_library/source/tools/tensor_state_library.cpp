@@ -828,8 +828,7 @@ std::uint64_t TensorStateLibraryTool::order_level_locked(const WorkPacket& packe
     if(!deepest)return 0;
     auto now=level_now_.find(packet[6]);
     if(now==level_now_.end())now=level_now_.find(0);
-    if(now==level_now_.end())return 0;
-    return std::min(now->second,deepest);
+    return std::min(std::max(now==level_now_.end()?0:now->second,table_level_),deepest);   // or as its table is set, if that is further
 }
 bool TensorStateLibraryTool::set_budget_locked(std::uint64_t program,std::uint64_t ns) {
     if((program && !has_levels_locked(program)) || ns>kLongestBudgetNs)return false;
@@ -859,7 +858,9 @@ void TensorStateLibraryTool::budget_level_locked(const WorkPacket& packet,std::u
     const auto deepest=deepest_level_locked(packet);
     auto budget=budget_ns_.find(packet[6]);
     if(budget==budget_ns_.end())budget=budget_ns_.find(0);
-    if(!deepest || budget==budget_ns_.end())return;
+    auto within=budget==budget_ns_.end()?0:budget->second;             // and the table's own, if that is shorter
+    if(table_budget_ns_&&(!within||table_budget_ns_<within))within=table_budget_ns_;
+    if(!deepest || !within)return;
     while(level<deepest && target && law_target(target)==laws_.contains(packet[6])) {
         const std::pair<std::uint64_t,std::uint64_t> whole_key{target,packet[6]};
         if(whole_only_.contains(whole_key))return;
@@ -871,7 +872,7 @@ void TensorStateLibraryTool::budget_level_locked(const WorkPacket& packet,std::u
         const auto at=target;
         const auto out=static_cast<std::uint64_t>(std::count_if(sent_at_.begin(),sent_at_.end(),
             [at](const auto& work){return work.second.target==at;}));
-        if(law_wait_locked(target,packet[6],level,out,packet[2]).ns<=budget->second)return;
+        if(law_wait_locked(target,packet[6],level,out,packet[2]).ns<=within)return;
         ++level;
         if(!packet[5])target=choose_target_locked(packet[6],packet[2],level);
     }
@@ -1359,6 +1360,11 @@ bool TensorStateLibraryTool::cycle_step(ToolStackContext& context) {
     std::lock_guard<std::mutex> lock(cycle_mutex_);
     // The order ports, in port order, before the stack: what arrives on them is taken as from the Input row.
     std::deque<std::tuple<int,std::uint64_t,int32_t>> ordered;
+    {   // what the table is set to counts beside the numbers the requests set: the deeper level, the shorter budget
+        std::int32_t level=0,budget_us=0;
+        if(context.row_ports&&context.row_ports->stress)context.row_ports->stress(context.row_ports->host,&level,&budget_us);
+        table_level_=std::uint64_t(level);table_budget_ns_=std::uint64_t(budget_us)*1000;
+    }
     if(context.row_ports&&context.row_ports->consume)
         for(std::size_t i=0;i<order_ports_.size();++i){
             const auto port=static_cast<int32_t>(settled_pin()+1+i);

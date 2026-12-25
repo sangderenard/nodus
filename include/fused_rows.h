@@ -506,6 +506,7 @@ private:
             return c && !(x.row->p_.cables[c->front()].does & kUnplugged);
         };
         access.carries = [](void* h, int32_t port, int32_t output) -> int32_t { auto& x = *static_cast<Host*>(h); const auto* c = x.row->cables(x.which, port, output != 0); return c ? x.row->p_.cables[c->front()].carries : 0; };
+        access.stress = [](void* h, int32_t* level, int32_t* budget) -> int32_t { const auto* o = static_cast<Host*>(h)->row->outer_; return o->stress ? o->stress(o->host, level, budget) : 0; };
         access.batch = [](void* h, int32_t usual) -> int32_t { const auto* o = static_cast<Host*>(h)->row->outer_; return o->batch ? o->batch(o->host, usual) : usual; };
         access.holds = [](void* h, int32_t n) { const auto* o = static_cast<Host*>(h)->row->outer_; if (o->holds) o->holds(o->host, n); };
         ToolStackContext c = given;

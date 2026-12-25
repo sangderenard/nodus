@@ -334,6 +334,8 @@ extern "C" int gp_canvas_step(GP_CanvasContext* ctx_, float dt) {
                     else if (chosen_mode == 3) mod.exec_mode = ThreadManager::ExecMode::Free;
                 if (mi < static_cast<int>(c->graph->module_guard.size()))
                     mod.guard = c->graph->module_guard[static_cast<size_t>(mi)];
+                if (mi < static_cast<int>(c->graph->module_stress.size()))
+                    mod.stress = c->graph->module_stress[static_cast<size_t>(mi)];
                 if (mi < static_cast<int>(c->graph->module_batch.size()))
                     mod.batch = c->graph->module_batch[static_cast<size_t>(mi)];
                 if (mi < static_cast<int>(c->graph->module_free_clock.size()))

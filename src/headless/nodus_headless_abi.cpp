@@ -185,7 +185,7 @@ struct NodusHeadlessGraph {
     // The last graph policy change (graph_policy.h), at the top of a tree: what each changed setting was, while the
     // change is on trial, and the tick the trial ends.
     struct PolicySetting {
-        enum Kind : int32_t { keep, on_change, empty, skip, clock, mode, paused, plugged, length, guard, batch };
+        enum Kind : int32_t { keep, on_change, empty, skip, clock, mode, paused, plugged, length, guard, batch, level, budget };
         Kind kind;
         NodusHeadlessGraph* canvas;   // null: a tree wire's own setting, `a` its index
         NodusHeadlessGraph *from, *to;   // the canvases whose tables the setting reaches
@@ -1663,6 +1663,7 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
     std::vector<std::pair<int32_t, int32_t>> trailer_empty_inputs;  // MODULE_EMPTY_INPUT module policy
     std::vector<std::pair<int32_t, int32_t>> trailer_guards;        // MODULE_GUARD module guard
     std::vector<std::pair<int32_t, int32_t>> trailer_batches;       // MODULE_BATCH module most
+    std::vector<std::array<int32_t, 3>> trailer_stress;             // MODULE_STRESS module level budget
     std::vector<std::pair<int32_t, int32_t>> trailer_apart;         // ROW_APART module row
     std::vector<std::pair<int32_t, int32_t>> trailer_free_clocks;   // MODULE_FREE_CLOCK module clock
     struct EdgeDelay { GP_CanvasEdgeDesc desc; int32_t frames; };
@@ -1772,6 +1773,14 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
                     return 0;
                 }
                 trailer_batches.emplace_back(module + base, most);
+            } else if (tag == "MODULE_STRESS") {
+                std::array<int32_t, 3> at{};
+                if (!(ss >> at[0] >> at[1] >> at[2]) || at[0] < 0) {
+                    std::fprintf(stderr, "nodus_headless_load_file: malformed record: %s\n", line.c_str());
+                    return 0;
+                }
+                at[0] += base;
+                trailer_stress.push_back(at);
             } else if (tag == "ROW_APART") {
                 int32_t module = -1, row = -1;
                 if (!(ss >> module >> row) || module < 0 || row < 0) {
@@ -1818,7 +1827,7 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
                 int32_t kind = -1, from_contact = -1, to_contact = -1, value = 0;
                 std::string from, to;
                 if (!(ss >> kind >> std::quoted(from) >> from_contact >> std::quoted(to) >> to_contact >> value) || kind < 0 ||
-                    kind > NodusHeadlessGraph::PolicySetting::batch) {
+                    kind > NodusHeadlessGraph::PolicySetting::budget) {
                     std::fprintf(stderr, "nodus_headless_load_file: malformed record: %s\n", line.c_str());
                     return 0;
                 }
@@ -1893,6 +1902,11 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
     for (const auto& [module, most] : trailer_batches)
         if (!gp_canvas_set_module_batch(g->ctx, module, most)) {
             std::fprintf(stderr, "nodus_headless_load_file: the batch of module %d cannot be set\n", module);
+            return 0;
+        }
+    for (const auto& [module, level, budget] : trailer_stress)
+        if (!gp_canvas_set_module_stress(g->ctx, module, level, budget)) {
+            std::fprintf(stderr, "nodus_headless_load_file: the level and budget of module %d cannot be set\n", module);
             return 0;
         }
     for (const auto& [module, row] : trailer_apart) {   // one that cannot be moved out again runs here, and the graph still loads
@@ -2135,6 +2149,7 @@ extern "C" int32_t nodus_headless_save_file(NodusHeadlessGraph* g, const char* p
         int32_t guard = 0, free_clock = 0;
         if (gp_canvas_get_module_guard(g->ctx, module, &guard, nullptr) && guard) trailer << "MODULE_GUARD " << module << " " << guard << "\n";
         if (int32_t batch = 0; gp_canvas_get_module_batch(g->ctx, module, &batch) && batch) trailer << "MODULE_BATCH " << module << " " << batch << "\n";
+        if (int32_t level = 0, budget = 0; gp_canvas_get_module_stress(g->ctx, module, &level, &budget) && (level || budget)) trailer << "MODULE_STRESS " << module << " " << level << " " << budget << "\n";
         for (int32_t row = 0, rows = nodus_headless_get_module_row_count(g, module); row < rows; ++row)
             if (gp_canvas_module_row_apart(g->ctx, module, row)) trailer << "ROW_APART " << module << " " << row << "\n";
         if (!nodus_headless_get_module_free_clock(g, module, &free_clock)) return 0;
@@ -4785,6 +4800,12 @@ bool set_policy(NodusHeadlessGraph* top, const PolicySetting& s, int32_t value) 
     case PolicySetting::clock: return nodus_headless_set_module_free_clock(s.canvas, s.a, value) != 0;
     case PolicySetting::guard: return gp_canvas_set_module_guard(s.canvas->ctx, s.a, value) != 0;
     case PolicySetting::batch: return gp_canvas_set_module_batch(s.canvas->ctx, s.a, value) != 0;
+    case PolicySetting::level: case PolicySetting::budget: {        // one setting of the table's, two of the policy's
+        int level = 0, budget = 0;
+        if (!gp_canvas_get_module_stress(s.canvas->ctx, s.a, &level, &budget)) return false;
+        (s.kind == PolicySetting::level ? level : budget) = value;
+        return gp_canvas_set_module_stress(s.canvas->ctx, s.a, level, budget) != 0;
+    }
     case PolicySetting::mode: return nodus_headless_set_module_exec_mode(s.canvas, s.a, value) != 0;
     case PolicySetting::paused: return nodus_headless_set_module_paused(s.canvas, s.a, value) != 0;
     case PolicySetting::plugged: return nodus_headless_set_wire_plugged(top, s.a, value) != 0;
@@ -4872,7 +4893,7 @@ void built_policy(NodusHeadlessGraph* top, const PolicyTopology& topology, nodus
             const auto found = tables.find({from, fm});
             if (found == tables.end()) continue;
             auto& t = p.tables[found->second];
-            (kind == PolicySetting::mode ? t.mode : kind == PolicySetting::skip ? t.skip : kind == PolicySetting::clock ? t.clock : kind == PolicySetting::batch ? t.batch : kind == PolicySetting::guard ? t.guard : t.paused) = value;
+            (kind == PolicySetting::mode ? t.mode : kind == PolicySetting::skip ? t.skip : kind == PolicySetting::clock ? t.clock : kind == PolicySetting::batch ? t.batch : kind == PolicySetting::level ? t.level : kind == PolicySetting::budget ? t.budget : kind == PolicySetting::guard ? t.guard : t.paused) = value;
         } else {
             const auto [first, last] = paths.equal_range(std::make_pair(At{from, fm, from_contact}, At{to, tm, to_contact}));
             for (auto i = first; i != last; ++i) {
@@ -4961,6 +4982,7 @@ nodus::graph_policy::Receipt run_graph_policy(NodusHeadlessGraph* top, const uin
                 nodus_headless_get_module_free_clock(g, m, &t.clock);
                 gp_canvas_get_module_guard(g->ctx, m, &t.guard, nullptr);
                 gp_canvas_get_module_batch(g->ctx, m, &t.batch);
+                gp_canvas_get_module_stress(g->ctx, m, &t.level, &t.budget);
                 current->tables.push_back(t);
             }
         }
@@ -5013,16 +5035,19 @@ nodus::graph_policy::Receipt run_graph_policy(NodusHeadlessGraph* top, const uin
     };
     for (size_t i = 0; i < policy.tables.size(); ++i) {
         const auto& t = policy.tables[i];
-        int32_t mode = 0, skip = 0, paused = 0, clock = 0, guard = 0, batch = 0;
+        int32_t mode = 0, skip = 0, paused = 0, clock = 0, guard = 0, batch = 0, level = 0, budget = 0;
         if (!valid(t) || t.canvas < 0 || size_t(t.canvas) >= topology.canvases.size()) return finish(Status::out_of_range, i);
         auto* g = topology.canvases[size_t(t.canvas)];
         if (t.module < 0 || t.module >= nodus_headless_get_module_count(g) || !nodus_headless_get_module_exec_mode(g, t.module, &mode) ||
             !nodus_headless_get_module_exec_skip_count(g, t.module, &skip) ||
             !nodus_headless_get_module_paused(g, t.module, &paused) ||
             !nodus_headless_get_module_free_clock(g, t.module, &clock) || !gp_canvas_get_module_guard(g->ctx, t.module, &guard, nullptr) || !gp_canvas_get_module_batch(g->ctx, t.module, &batch) ||
+            !gp_canvas_get_module_stress(g->ctx, t.module, &level, &budget) ||
             t.guard >= nodus::kGuardRow + nodus_headless_get_module_row_count(g, t.module)) return finish(Status::out_of_range, i);
         want(PolicySetting::guard, g, g, g, t.module, 0, nullptr, 0, t.guard, guard, i);
         want(PolicySetting::batch, g, g, g, t.module, 0, nullptr, 0, t.batch, batch, i);
+        want(PolicySetting::level, g, g, g, t.module, 0, nullptr, 0, t.level, level, i);
+        want(PolicySetting::budget, g, g, g, t.module, 0, nullptr, 0, t.budget, budget, i);
         want(PolicySetting::skip, g, g, g, t.module, 0, nullptr, 0, t.skip, skip, i);
         want(PolicySetting::clock, g, g, g, t.module, 0, nullptr, 0, t.clock, clock, i);
         want(PolicySetting::mode, g, g, g, t.module, 0, nullptr, 0, t.mode, mode, i);

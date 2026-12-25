@@ -414,6 +414,12 @@ static int32_t row_port_batch(void* host, int32_t usual) {
     batch->by_row.store(true, std::memory_order_relaxed);
     return batch->most;
 }
+static int32_t row_port_stress(void* host, int32_t* level, int32_t* budget) {
+    auto* b = static_cast<RowPortBinding*>(host);
+    if (!b || !b->req || b->mod_idx < 0 || !level || !budget) return 0;
+    std::tie(*level, *budget) = b->req->modules[static_cast<size_t>(b->mod_idx)].stress;
+    return *level || *budget ? 1 : 0;
+}
 static void row_port_holds(void* host, int32_t count) {
     auto* b = static_cast<RowPortBinding*>(host);
     if (!b || !b->req || b->mod_idx < 0 || count <= 0) return;
@@ -1906,6 +1912,7 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                             row_port_access.carries = &row_port_carries;
                             row_port_access.batch = &row_port_batch;
                             row_port_access.holds = &row_port_holds;
+                            row_port_access.stress = &row_port_stress;
                             tctx.row_ports = &row_port_access;
                         }
                         ToolInputState tinp;

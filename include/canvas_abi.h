@@ -719,6 +719,10 @@ int gp_canvas_get_module_guard(GP_CanvasContext* ctx, int module_idx, int* out_g
 // How much of what waits the table may take in one run (row_batch.h): 0 as its rows are built, else up to that. Saved.
 int gp_canvas_set_module_batch(GP_CanvasContext* ctx, int module_idx, int batch);
 int gp_canvas_get_module_batch(GP_CanvasContext* ctx, int module_idx, int* out_batch);
+// How the jobs a table hands out may be cut under stress: the level they are stripped to (0 whole, up to 64) and the time in
+// us one should be back in (0 none, up to 2000000000). Its rows ask for both (ToolRowPortAccess::stress). Saved.
+int gp_canvas_set_module_stress(GP_CanvasContext* ctx, int module_idx, int level, int budget);
+int gp_canvas_get_module_stress(GP_CanvasContext* ctx, int module_idx, int* out_level, int* out_budget);
 // A paused table does no work at all on any tick (the table's pause button: its module skip flag). Saved.
 int gp_canvas_set_module_paused(GP_CanvasContext* ctx, int module_idx, int paused);
 int gp_canvas_get_module_paused(GP_CanvasContext* ctx, int module_idx, int* out_paused);
