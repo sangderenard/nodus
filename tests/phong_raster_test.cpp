@@ -297,19 +297,22 @@ int main(int argc, char** argv) {
         }
     }
     // phong_raster_test <package> <unused> --panoramas <width>: places one after another on one raster, which keeps the
-    // lamps' shadow maps between them. Each picture must be the one a raster of its own makes, also after things moved.
+    // lamps' shadow maps between them. Each picture must be the one a raster of its own makes, also after a caster or a
+    // lamp moved, a lamp was dimmed or switched, and other lamps are lit.
     if (argc > 4 && std::string_view(argv[3]) == "--panoramas") {
         using namespace studio::machines;
         using Clock = std::chrono::steady_clock;
         const int w = std::atoi(argv[4]);
         const auto geometry = std::make_shared<StudioGeometryState>(parse_scene(scene.property,package.string()));
         const std::array<V3,4> places{{{15.71,4.644,-3.78},{15.88,4.65,-1.32},{16.52,4.65,-2.73},{15.12,4.65,-23.02}}};
+        std::map<std::string,double> levels;   // the light groups' levels, as house power gives them
         const auto fresh = [&](const V3& eye) {
             Raster raster;
             std::string why;
             if (!raster.open("",why)) throw std::runtime_error(why);
             raster.load_studio(package.string(),scene,geometry);
             raster.studio()->sync_geometry();
+            raster.studio()->inputs().light_levels = levels;
             return capture_panorama(raster,eye,w,w/2,0.);
         };
         Raster raster;
@@ -319,6 +322,7 @@ int main(int argc, char** argv) {
             raster.load_studio(package.string(),scene,geometry);
             raster.studio()->sync_geometry();
             const auto timed = [&](const V3& eye, const char* what) {
+                if (!raster.current()) throw std::runtime_error("The raster's context cannot be made current");
                 const auto began = Clock::now();
                 auto pixels = capture_panorama(raster,eye,w,w/2,0.);
                 std::printf("     panorama %d x %d, %s: %.0f ms\n",w,w/2,what,
@@ -326,25 +330,68 @@ int main(int argc, char** argv) {
                 return pixels;
             };
             timed(places[0],"shadows drawn");
-            std::vector<std::vector<std::uint8_t>> kept;
-            for (std::size_t i = 1; i < places.size(); ++i) kept.push_back(timed(places[i],"shadows kept"));
-            const bool same = kept[0] == fresh(places[1]);
-            // Things move: every pose that is no occupant's rises half a metre.
+            for (std::size_t i = 2; i < places.size(); ++i) timed(places[i],"shadows kept");
+            const auto& eye = places[1];
+            auto last = timed(eye,"shadows kept");
+            bool ok = last == fresh(eye);
+            std::printf("%s kept shadows: %s\n",ok ? "ok  " : "FAIL",ok ? "the same picture" : "ANOTHER PICTURE");
+            // Each change must show in the picture, and the picture must be a fresh raster's.
+            const auto check = [&](const char* what) {
+                raster.current();   // the fresh raster took the thread's context
+                raster.studio()->sync_geometry();
+                raster.studio()->inputs().light_levels = levels;
+                auto now = timed(eye,what);
+                const bool same = now == fresh(eye), differs = now != last;
+                std::printf("%s %s: %s, %s\n",same && differs ? "ok  " : "FAIL",what,same ? "the same picture" : "ANOTHER PICTURE",
+                            differs ? "changed from the last" : "NOT CHANGED from the last");
+                ok = ok && same && differs;
+                last = std::move(now);
+            };
+            // Every opaque thing with a pose of its own within four metres of the eye (doors, furniture's moving parts),
+            // and the lamp nearest it.
+            const auto away = [&](const V3& at) {
+                return std::hypot(at[0]-eye[0],at[1]-eye[1],at[2]-eye[2]);
+            };
+            std::set<int> casters;
+            const auto placed = [](const auto& m, const V3& at) {
+                V3 out{};
+                for (std::size_t i = 0; i < 3; ++i) out[i] = m[i]*at[0]+m[4+i]*at[1]+m[8+i]*at[2]+m[12+i];
+                return out;
+            };
+            for (const auto& p : geometry->scene.placements)
+                if (p.pose > 0 && p.opaque && !geometry->scene.avatar_poses.contains(p.pose) &&
+                    away(placed(geometry->base_poses[std::size_t(p.pose)],placed(p.transform,p.center))) < 4.)
+                    casters.insert(p.pose);
+            auto& lights = geometry->scene.lights;
+            StudioLight* lamp{};
+            for (std::size_t i = 2; i < lights.size(); ++i)
+                if (lights[i].intensity > 0. && (!lamp || away(lights[i].position) < away(lamp->position))) lamp = &lights[i];
+            if (casters.empty() || !lamp) throw std::runtime_error("No posed caster or no lamp near the eye");
             std::vector<PoseChange> moved;
-            for (std::size_t p = 1; p < geometry->base_poses.size(); ++p) {
-                if (geometry->scene.avatar_poses.contains(int(p))) continue;
-                auto matrix = geometry->base_poses[p];
-                matrix[13] += .5f;
-                moved.push_back({std::uint32_t(p),pose_replace,matrix});
+            for (const int pose : casters) {
+                auto matrix = geometry->base_poses[std::size_t(pose)];
+                matrix[12] += .4f;
+                moved.push_back({std::uint32_t(pose),pose_replace,matrix});
             }
+            std::printf("     %zu casters near the eye move\n",casters.size());
             geometry->set_pose_changes(0,moved);
-            raster.studio()->sync_geometry();
-            const auto after = timed(places[1],"after things moved");
-            const bool same_after = after == fresh(places[1]), differs = after != kept[0];
-            std::printf("%s panoramas: kept shadows %s, after %zu poses moved %s and the picture %s\n",
-                        same && same_after && differs ? "ok  " : "FAIL",same ? "give the same picture" : "CHANGE THE PICTURE",
-                        moved.size(),same_after ? "the same" : "STALE",differs ? "changed" : "DID NOT CHANGE");
-            return same && same_after && differs ? 0 : 1;
+            check("casters moved");
+            geometry->set_pose_changes(0,{});
+            check("the casters moved back");
+            lamp->position[0] += .5;
+            check("a lamp moved");
+            levels[lamp->group] = .3;
+            check("a lamp dimmed");
+            levels[lamp->group] = 0.;
+            check("a lamp switched off");
+            std::set<std::string> groups;
+            for (std::size_t i = 2; i < lights.size(); ++i) groups.insert(lights[i].group);
+            std::size_t k{};
+            for (const auto& group : groups) levels[group] = k++%2 ? 1. : 0.;
+            check("every other lamp group lit");
+            levels.clear();
+            check("every lamp lit again");
+            return ok ? 0 : 1;
         } catch (const std::exception& error) {
             std::printf("FAIL panoramas: %s\n",error.what());
             return 1;
