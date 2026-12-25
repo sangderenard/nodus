@@ -675,6 +675,27 @@ def test_a_python_row_submits_one_function_that_calls_its_callable_and_admits_wh
         driver.RowToolRequest.from_mapping(python_row_request(tmp_path, [*ports, ("total", "output", "float64")]))
 
 
+def test_a_python_row_names_every_file_of_the_compiler_that_took_part(tmp_path, monkeypatch):
+    import sys
+    from tools import turing_row_tool_compiler as driver
+
+    turing = tmp_path / "turing root"
+    pieces = SimpleNamespace(__file__=str(turing / "src" / "compiler" / "native_law_kernels.py"),
+                             route_compiler_record=lambda: SimpleNamespace(modules=(("src.compiler.a", "src/compiler/a.py", "ab" * 32),)))
+    monkeypatch.setitem(sys.modules, "src", SimpleNamespace(__path__=[]))
+    monkeypatch.setitem(sys.modules, "src.compiler", SimpleNamespace(__path__=[], native_law_kernels=pieces))
+    monkeypatch.setitem(sys.modules, "src.compiler.native_law_kernels", pieces)
+    sheet = tmp_path / "sheet.yaml"
+    sheet.write_text("rules: []\n", encoding="utf-8")
+    driver._write_python_row_compiler(sheet, tmp_path)
+    here = Path(driver.__file__).resolve()
+    assert (tmp_path / "python-row-compiler.txt").read_text(encoding="utf-8").splitlines() == [
+        f"{'ab' * 32} src.compiler.a {turing.resolve().as_posix()}/src/compiler/a.py",
+        f"{driver._sha256(sheet)} sheet.yaml {sheet.as_posix()}",
+        f"{driver._sha256(here)} {here.name} {here.as_posix()}",
+    ]
+
+
 def test_a_python_row_keeps_its_ports_where_the_program_has_other_dtypes_or_no_buffer(tmp_path):
     from tools import turing_row_tool_compiler as driver
 

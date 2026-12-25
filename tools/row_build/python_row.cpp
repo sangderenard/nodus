@@ -278,14 +278,14 @@ int build_python_row(const PythonRowBuild& b) {
     result.verdict = "python";
     result.row = rows::row_hash(d);
     result.turing = fs::absolute(b.turing).lexically_normal().generic_string();
-    result.compiler = rows::compiler_version(b.turing, b.repo);
-    if (result.compiler.empty()) { std::fprintf(stderr, "No Turing checkout at %s\n", result.turing.c_str()); return 1; }
+    if (!fs::is_directory(b.turing / "src" / "compiler")) { std::fprintf(stderr, "No Turing checkout at %s\n", result.turing.c_str()); return 1; }
     result.sources = {{rows::file_hash(d.source_path), fs::absolute(d.source_path).generic_string()}};
     const auto when = std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
     const fs::path home = rows::results_library(b.repo) / "products" / rows::row_name(d), contract = b.turing / "extraction_contracts" / "program_extraction.yaml";
     fs::path keep = home / (when + "-python");
     const auto bytes = [](const rows::Port& p) { return p.type == PrimitiveType::Bytes; };
-    if (std::any_of(d.inputs.begin(), d.inputs.end(), bytes) || std::any_of(d.outputs.begin(), d.outputs.end(), bytes))
+    const bool tried = std::none_of(d.inputs.begin(), d.inputs.end(), bytes) && std::none_of(d.outputs.begin(), d.outputs.end(), bytes);
+    if (!tried)
         result.notes.push_back("not tried: a row with a bytes port has no compiled form a table can run");
     else
         for (const auto& [name, call_outs] : {std::pair<std::string, std::string>{"native", "none"}, {"call-outs", "leaving"}, {"call-outs", "direct"}}) {
@@ -313,6 +313,9 @@ int build_python_row(const PythonRowBuild& b) {
                 std::vector<std::pair<std::string, std::string>> read;
                 for (std::string path; std::getline(sources, path);) read.emplace_back(rows::file_hash(path), path);
                 if (!read.empty()) result.sources = std::move(read);
+                // Of every try: another compiler may bring a row whole that needed call-outs with this one.
+                for (auto& m : rows::read_compiler(product / "python-row-compiler.txt"))
+                    if (std::none_of(result.compiler.begin(), result.compiler.end(), [&](const auto& had) { return had.path == m.path && had.sha256 == m.sha256; })) result.compiler.push_back(std::move(m));
             }
             if (done != 1) {
                 std::string failure = text_of(product / "failure.txt");
@@ -347,6 +350,11 @@ int build_python_row(const PythonRowBuild& b) {
             result.wrapper.clear();
             result.compared.clear();
         }
+    if (tried && result.compiler.empty()) {                 // nothing is known of the row: a record would hold for good
+        for (const auto& n : result.notes) std::fprintf(stderr, "%s\n", n.c_str());
+        std::fprintf(stderr, "The compiler did not start; nothing is kept\n");
+        return 1;
+    }
     if (!rows::write_result(keep, result)) { std::fprintf(stderr, "Cannot keep the result in %s\n", keep.string().c_str()); return 1; }
     say(result);
     return 0;

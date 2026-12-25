@@ -305,6 +305,20 @@ def _python_row_sources(module: str, source: Path) -> list[tuple[str, Path]]:
     return list(found.items())
 
 
+def _write_python_row_compiler(sheet: Path, output: Path) -> None:
+    """The compiler this process is, one ``<sha256> <module> <path>`` a line: Turing's own record of a build
+    (``native_law_kernels.route_compiler_record``: every ``src`` module loaded so far), then what takes part outside its
+    ``src``: the contract, this driver and the call-out finder."""
+    from src.compiler import native_law_kernels as pieces
+    root = Path(pieces.__file__).resolve().parents[2]
+    lines = [f"{digest} {name} {(root / relative).as_posix()}\n"
+             for name, relative, digest in pieces.route_compiler_record().modules]
+    finder = getattr(sys.modules.get("row_order"), "__file__", None)
+    for path in filter(None, (sheet, Path(__file__).resolve(), finder and Path(finder).resolve())):
+        lines.append(f"{_sha256(path)} {path.name} {path.as_posix()}\n")
+    _write_text(output / "python-row-compiler.txt", "".join(lines))
+
+
 def _python_row_text(request: RowToolRequest) -> str:
     ports = ", ".join(column.name for column in request.columns if column.role == "input")
     return (f"from {request.python_row['module']} import {request.row_entry}\n\n"
@@ -1340,6 +1354,8 @@ def _compile_row_tool(
         lower_options["tensor_ssa_reference"] = None
         # Until the end: the compiler imports the row's module by name to see what the submitted function calls.
         sys.path[:0] = [str(compiler.root), str(row_sources[0][1].parent)]
+        # For a try that is stopped before its end; main writes it again with what was imported on the way.
+        _write_python_row_compiler(extraction_source, output)
         lower_options["extraction_contract"] = _python_row_contract(request, extraction_source, row_sources, output)
     if request.ssa_composition_directory is not None:
         composition_directory = request.ssa_composition_directory.resolve()
@@ -1560,6 +1576,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         if request_data.get("python_row"):
             _write_text(Path(request_data["output_dir"]) / "failure.txt", f"{type(error).__name__}: {error}\n")
         return 1
+    finally:
+        output = Path(request_data["output_dir"]).resolve()
+        if request_data.get("python_row") and (output / "python-row-compiler.txt").is_file():
+            _write_python_row_compiler(Path(request_data["extraction_contract"]).resolve(), output)
     print((Path(request_data["output_dir"]).resolve() / "nodus-row-tool-product.json"))
     if manifest.get("unstable_source_only"):
         return 0 if manifest["state"] == "emitted-not-built" else 1
