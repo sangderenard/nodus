@@ -2,6 +2,7 @@
 // Drawing code that used to run on the shell's OpenGL worker threads lives here; the shell keeps no part of it.
 #include "house/video_profile.h"
 #include "phong_raster.h"
+#include "photo_order.h"
 #include "pather_signals.h"
 #if defined(STUDIO_ARCHIVE_PHONG_BOUND)
 #include "archive_phong_renderer.h"
@@ -47,6 +48,7 @@
 #include <iterator>
 #include <memory>
 #include <optional>
+#include <deque>
 #include <span>
 #include <sstream>
 #include <tuple>
@@ -405,6 +407,7 @@ struct StudioScene {
     V3 light_center{};
     double light_radius{1.};
     std::optional<MonitorScreen> monitor;
+    std::vector<ScreenSurface> panels;                       // the panel_screen lines, in order
     std::optional<MaterialScreen> light_profile, lab_tv, projection;   // projection: the Blueprint's wall display
     std::array<std::optional<ScreenSurface>,2> hdr_monitors;           // linear, hdr
     int hdr_monitor_material{-1};
@@ -541,6 +544,19 @@ StudioScene parse_scene(const std::string& text, const std::string& folder,bool 
             auto& panel = scene.light_profile.emplace();
             row >> panel.material;
             read_surface(row,panel);
+        } else if (key == "panel_screen") {
+            // "<glass>", its middle, right and up (unit vectors), half its width and height, its pixels.
+            auto& panel = scene.panels.emplace_back();
+            std::string glass;
+            std::array<double,2> half{};
+            row >> std::quoted(glass);
+            for (auto* v : {&panel.center,&panel.right,&panel.up}) for (double& x : *v) row >> x;
+            row >> half[0] >> half[1] >> panel.width >> panel.height;
+            if (!row || !(half[0]>0.) || !(half[1]>0.) || panel.width<1 || panel.height<1)
+                throw std::runtime_error("Invalid panel screen "+glass);
+            panel.normal = cross_of(panel.right,panel.up);
+            for (double& x : panel.right) x /= 2.*half[0];
+            for (double& x : panel.up) x /= 2.*half[1];
         } else if (key == "curtain" && !scene.placements.empty()) {
             const auto& placement = scene.placements.back();
             auto& track = scene.curtains.emplace_back();
@@ -1030,6 +1046,7 @@ struct DrawRequest {
     int shader{};                 // a PhongShader a direct view asks for (phong_raster_draw_one); a feed's is its lane's
     int marks{};                  // and a position of phong_mark_mixes, likewise
     std::uint64_t level{};        // a live feed's: how many of phong_level_drops it leaves out
+    std::optional<std::array<V3,2>> lamp_room;   // a still's: the light of the lamps in this box only (PhotoOrder::studio)
 };
 
 // Process-wide diagnostic settings, read once on the raster lane. They never
@@ -1125,6 +1142,25 @@ struct StudioGeometryState {
     }
 };
 
+// Where a photo subject's part goes: subject * pose * its as-built transform. Nothing for a hidden pose.
+std::optional<M4> subject_transform(const std::array<double,16>& subject,const GeometryPose& pose,const M4& transform) {
+    bool shown=false;
+    for (const int i : {0,1,2,4,5,6,8,9,10}) shown = shown || pose[std::size_t(i)]!=0.f;
+    if (!shown) return std::nullopt;
+    M4 to{};
+    for (std::size_t i = 0; i < 16; ++i) to[i] = float(subject[i]);
+    return multiply(to,multiply(pose,transform));
+}
+// The shutter waits until every stand the order names stands where it says.
+bool stands_reached(std::span<const GeometryPose> poses,const PhotoOrder& order) {
+    for (const auto& [number,wanted] : order.stands) {
+        if (number < 0 || std::size_t(number) >= poses.size()) return false;
+        for (std::size_t i = 0; i < 16; ++i)
+            if (!(std::abs(double(poses[std::size_t(number)][i])-wanted[i]) <= 1.e-4)) return false;
+    }
+    return true;
+}
+
 class Studio {
 public:
     Studio(Gl& gl, const std::string& vertex, const std::string& fragment, std::shared_ptr<StudioGeometryState> geometry,
@@ -1188,6 +1224,7 @@ public:
             instances.push_back({p.transform,p.material,p.pose,p.phong_segment,p.light_surface});
         }
         instances_ = instances;
+        instance_room_ = instances.size();
         for (const auto* lights : {&scene_.lights,&scene_.grouped})
             for (const auto& light : *lights) if (!light.profile.empty()) sources_.emplace_back(light.profile,light.group);
         std::sort(sources_.begin(),sources_.end());
@@ -1302,6 +1339,8 @@ public:
                 integer(phong_,"uMonitorLabel",13);
             }
         }
+        for (std::size_t i = 0; i < std::min(scene_.panels.size(),panels_.size()); ++i)
+            make_screen(panels_[i],live_picture_unit,scene_.panels[i].width,scene_.panels[i].height);
         if (const auto& panel = scene_.light_profile) {
             make_screen(Screen::light_profile,light_profile_unit,panel->width,panel->height);
             integer(phong_,"uLightProfileFrame",light_profile_unit);
@@ -1399,7 +1438,7 @@ public:
     ~Studio() {
         if (sign_texture_) gl_.DeleteTextures(1,&sign_texture_);
         if (queries_[0]) gl_.DeleteQueries(GLsizei(queries_.size()),queries_.data());
-        for (const GLuint buffer : {instances_buffer_,draws_,visible_draws_,glass_draws_,shadow_draws_})
+        for (const GLuint buffer : {instances_buffer_,draws_,visible_draws_,glass_draws_,shadow_draws_,subject_draws_})
             if (buffer) gl_.DeleteBuffers(1,&buffer);
         if(!bound_geometry_) {
             if(mesh_buffer_)gl_.DeleteBuffers(1,&mesh_buffer_);
@@ -1506,6 +1545,80 @@ public:
         }
         return true;
     }
+    std::span<const GeometryPose> pose_table() const {
+        return bound_cpu_poses_.empty() ? std::span<const GeometryPose>(scene_.poses) : bound_cpu_poses_;
+    }
+    // A second copy of a machine, where the order puts it: instances after the package's own, with their own draw
+    // lists. The copy takes what the real instances show now. An order with no parts removes it.
+    void set_subject(const PhotoOrder& order) {
+        apply_effects();
+        const auto package = scene_.placements.size();
+        std::vector<std::size_t> placement_of(buffer_of_source_.size(),package);
+        for (std::size_t i = 0; i < package; ++i) placement_of[scene_.placements[i].source] = i;
+        const auto poses = pose_table();
+        std::vector<Instance> copies;
+        std::vector<Draw> opaque;
+        std::vector<std::pair<Draw,V3>> glass;
+        std::vector<std::size_t> asked;
+        for (const auto& [first,count] : order.parts)
+            for (std::size_t source = first; source < std::min(std::size_t(first)+count,placement_of.size()); ++source)
+                if (placement_of[source] != package) asked.push_back(placement_of[source]);
+        // The placements are sorted by mesh, so in their order one draw covers a shape's copies, as the package's do.
+        std::sort(asked.begin(),asked.end());
+        asked.erase(std::unique(asked.begin(),asked.end()),asked.end());
+        for (const auto at : asked) {
+            const auto& p = scene_.placements[at];
+            if (std::size_t(p.pose) >= poses.size()) continue;
+            Instance copy = shown_instance(buffer_of_source_[p.source]);
+            const auto placed = subject_transform(order.subject,poses[std::size_t(p.pose)],copy.transform);
+            if (!placed) continue;
+            copy.transform = *placed;
+            copy.pose = 0;
+            const Draw command{p.count,1,p.first,GLuint(package+copies.size())};
+            if (!p.opaque) glass.emplace_back(command,point_of(*placed,p.center));
+            else if (!opaque.empty() && opaque.back().first == command.first && opaque.back().count == command.count &&
+                     opaque.back().instance+opaque.back().instances == command.instance) ++opaque.back().instances;
+            else opaque.push_back(command);
+            copies.push_back(copy);
+        }
+        // Two parts can share an instance record and differ in mesh, so the draws are compared too.
+        const auto same_glass = [](const auto& a, const auto& b) {
+            return !std::memcmp(&a.first,&b.first,sizeof(Draw)) && a.second == b.second;
+        };
+        const auto same_draw = [](const Draw& a, const Draw& b) { return !std::memcmp(&a,&b,sizeof(Draw)); };
+        if (copies.size() == instances_.size()-package && std::ranges::equal(opaque,subject_opaque_,same_draw) &&
+            std::ranges::equal(glass,subject_glass_,same_glass) &&
+            (copies.empty() || !std::memcmp(copies.data(),instances_.data()+package,copies.size()*sizeof(Instance)))) return;
+        instances_.resize(package);
+        instances_.insert(instances_.end(),copies.begin(),copies.end());
+        gl_.BindBuffer(GL_ARRAY_BUFFER,instances_buffer_);
+        if (instances_.size() > instance_room_) {
+            std::vector<Instance> all;
+            all.reserve(instances_.size());
+            for (std::size_t at = 0; at < instances_.size(); ++at) all.push_back(shown_instance(at));
+            instance_room_ = all.size();
+            gl_.BufferData(GL_ARRAY_BUFFER,GLsizeiptr(all.size()*sizeof(Instance)),all.data(),GL_DYNAMIC_DRAW);
+        } else if (!copies.empty())
+            gl_.BufferSubData(GL_ARRAY_BUFFER,GLintptr(package*sizeof(Instance)),GLsizeiptr(copies.size()*sizeof(Instance)),copies.data());
+        subject_opaque_ = std::move(opaque);
+        subject_glass_ = std::move(glass);
+        if (!subject_draws_) gl_.GenBuffers(1,&subject_draws_);
+        gl_.BindBuffer(GL_DRAW_INDIRECT_BUFFER,subject_draws_);
+        gl_.BufferData(GL_DRAW_INDIRECT_BUFFER,GLsizeiptr(subject_opaque_.size()*sizeof(Draw)),subject_opaque_.data(),GL_DYNAMIC_DRAW);
+        dirty_ = true;  // other casters: the next draw makes the shadows again, once
+    }
+    // An instance as the buffer shows it: the transfer blades and key lamps are written there, not in instances_.
+    Instance shown_instance(std::size_t at) const {
+        Instance out = instances_[at];
+        for (const auto& blade : throws_) if (blade.instance == at) out.transform[13] = blade.center+float(blade.last)*.026f;
+        for (const auto& lamp : key_lamps_) if (lamp.instance == at && lamp.last >= 0) out.material = lamp.last;
+        return out;
+    }
+    void draw_subject() {
+        if (subject_opaque_.empty()) return;
+        gl_.BindBuffer(GL_DRAW_INDIRECT_BUFFER,subject_draws_);
+        gl_.MultiDrawArraysIndirect(GL_TRIANGLES,nullptr,GLsizei(subject_opaque_.size()),0);
+    }
     // What each instance is made of (the material library's pairs: instance, render record), into the instance buffer.
     // An instance keeps its pass (opaque or glass) as the scene sorted it.
     void set_instance_materials(const std::uint32_t* pairs, std::size_t count) {
@@ -1529,6 +1642,12 @@ public:
     // A screen's picture, 8-bit RGBA with its top row first. A screen the house did not declare is ignored. The video
     // screens (projector, Lab TV, the exposure rack's monitors) take frames as the render targets hold them, bottom row
     // first and raw; the drawn surfaces (console, blueprint, light profile) keep their top row first and sRGB.
+    void set_panel(std::size_t which, const std::uint8_t* rgba, int width, int height) {
+        auto& s = panels_[which];
+        if (!s.id || width < 1 || height < 1) return;
+        upload(s,rgba,width,height,false,GL_SRGB8_ALPHA8);
+        s.uploaded = true;
+    }
     void set_screen(Screen which, const std::uint8_t* rgba, int width, int height) {
         auto& s = screens_[std::size_t(which)];
         if (!s.id || width < 1 || height < 1) return;
@@ -1818,7 +1937,8 @@ void main() {
         gl_.DepthFunc(GL_LESS);
         gl_.DepthMask(GL_TRUE);
 
-        const bool sky_light=in_.sky_texture && in_.sky;
+        const auto& lamp_room=views.front().lamp_room;
+        const bool sky_light=in_.sky_texture && in_.sky && !lamp_room;
         if (sky_light) {
             if (!sky_shadow_) {
                 gl_.GenTextures(1,&sky_shadow_);
@@ -1830,7 +1950,8 @@ void main() {
         }
         const auto& lights=scene_.lights;
         const std::size_t fixed=std::min(lights.size(),std::size_t(wall_?2:1));
-        const auto fixed_lights=std::span(lights).first(fixed);
+        std::vector<StudioLight> fixed_lights(lights.begin(),lights.begin()+std::ptrdiff_t(fixed));
+        if (lamp_room) for (auto& light : fixed_lights) light.intensity=0.;
         std::vector<StudioLight> points;
         for (std::size_t i=fixed;i<lights.size();++i) {
             const auto& light=lights[i];
@@ -1839,8 +1960,13 @@ void main() {
             if (light.intensity*light.intensity_gain*mix.intensity<=0. ||
                 (level!=in_.light_levels.end() && level->second<=0.) ||
                 std::ranges::all_of(light.color,[](double c){return c==0.;})) continue;
+            if (lamp_room && !std::ranges::all_of(std::array{0,1,2},[&](int k) {
+                    return light.position[k]>=(*lamp_room)[0][k] && light.position[k]<=(*lamp_room)[1][k];
+                })) continue;
             points.push_back(light);
         }
+        // Few lamps can each have a sharper shadow in the memory many of them take.
+        const int point_shadow_size=points.size()<=16 ? 1024 : points.size()<=48 ? 512 : mesh_shadow_size;
         const auto point_lights=std::span(points);
         const bool projector=wall_ && screens_[std::size_t(Screen::projector)].uploaded;
         struct Atlases {
@@ -1850,8 +1976,8 @@ void main() {
         } atlas{gl_};
         gl_.GenTextures(1,&atlas.fixed);
         shadow_atlas(atlas.fixed,23,fixed_shadow_size,int(std::max<std::size_t>(1,fixed)));
-        if (fixed) shadow_pass(sun_,0,{},atlas.fixed);
-        if (fixed>1) shadow_pass(*wall_,1,{},atlas.fixed);
+        if (fixed && !lamp_room) shadow_pass(sun_,0,{},atlas.fixed);
+        if (fixed>1 && !lamp_room) shadow_pass(*wall_,1,{},atlas.fixed);
         gl_.GenTextures(1,&atlas.point);
         const auto capture_far=point_shadow_far();
         struct Restore {
@@ -1880,7 +2006,7 @@ void main() {
         gl_.UniformMatrix4fv(loc(phong_,"uCaptureShadowMatrices[0]"),1,GL_FALSE,sun_.data());
         if (wall_) gl_.UniformMatrix4fv(loc(phong_,"uCaptureShadowMatrices[1]"),1,GL_FALSE,wall_->data());
         gl_.Uniform2f(loc(phong_,"uCaptureShadowPlanes"),float(point_near),float(capture_far));
-        gl_.Uniform2f(loc(phong_,"uCaptureShadowTexel"),1.f/fixed_shadow_size,1.f/mesh_shadow_size);
+        gl_.Uniform2f(loc(phong_,"uCaptureShadowTexel"),1.f/fixed_shadow_size,1.f/point_shadow_size);
         gl_.ActiveTexture(GL_TEXTURE0+23);
         gl_.BindTexture(GL_TEXTURE_2D_ARRAY,atlas.fixed);
 
@@ -1911,6 +2037,7 @@ void main() {
                 upload_lights(view,projector,fixed_lights,batch);
                 if (first<0 && sky_light) set_sky_irradiance(view);
                 else integer(phong_,"uSkyLight",0);
+                if (first<0) panel_view_ = PanelView{mvp,camera.eye,1.f,true};
                 draw_materials(plan,prepare_glass(plan,camera.eye,camera.direction));
                 if (first<0 && request.signs && request.signs->count)
                     draw_signs(*request.signs,mvp,width,height);
@@ -1932,12 +2059,12 @@ void main() {
         for (std::size_t begin=0;begin<point_lights.size() || begin==0;begin+=capacity) {
             const auto batch=point_lights.subspan(begin,std::min(capacity,point_lights.size()-begin));
             if (!batch.empty()) {
-                shadow_atlas(atlas.point,24,mesh_shadow_size,int(batch.size()*6));
+                shadow_atlas(atlas.point,24,point_shadow_size,int(batch.size()*6));
                 std::vector<M4> matrices;
                 append_point_shadow_views(matrices,batch);
                 const auto masks=shadow_masks(matrices);
                 for (std::size_t i=0;i<matrices.size();++i)
-                    shadow_pass(matrices[i],int(i),caster_mask(masks,i),atlas.point,mesh_shadow_size);
+                    shadow_pass(matrices[i],int(i),caster_mask(masks,i),atlas.point,point_shadow_size);
             }
             gl_.ActiveTexture(GL_TEXTURE0+24);
             gl_.BindTexture(GL_TEXTURE_2D_ARRAY,batch.empty()?atlas.fixed:atlas.point);
@@ -2172,7 +2299,9 @@ private:
     }
     // A screen's texture: linear filtered, empty until its picture arrives.
     void make_screen(Screen which, int unit, int width, int height) {
-        auto& s = screens_[std::size_t(which)];
+        make_screen(screens_[std::size_t(which)],unit,width,height);
+    }
+    void make_screen(ScreenTexture& s, int unit, int width, int height) {
         texture(unit,GL_TEXTURE_2D);
         gl_.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
         gl_.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
@@ -2317,7 +2446,7 @@ private:
     }
     // The lamps by the poses this draw's geometry has: the archive's borrowed table, else the scene's.
     void sync_lights() {
-        pose_lights(scene_,bound_cpu_poses_.empty() ? std::span<const GeometryPose>(scene_.poses) : bound_cpu_poses_);
+        pose_lights(scene_,pose_table());
     }
     double point_shadow_far() const {
         const V3 extent{scene_.maximum[0]-scene_.minimum[0],scene_.maximum[1]-scene_.minimum[1],scene_.maximum[2]-scene_.minimum[2]};
@@ -2634,6 +2763,7 @@ private:
         gl_.Enable(GL_POLYGON_OFFSET_FILL);
         gl_.PolygonOffset(2.f,4.f);
         if (count) gl_.MultiDrawArraysIndirect(GL_TRIANGLES,nullptr,count,0);
+        draw_subject();
         gl_.Disable(GL_POLYGON_OFFSET_FILL);
     }
     // The blades of the transfer switches and the key lamps' materials follow their cables' state (the old upload_poses).
@@ -2753,6 +2883,8 @@ private:
             const auto center = point_of(pose,point_of(p.transform,p.center));
             keyed.emplace_back((center[0]-eye[0])*forward[0]+(center[1]-eye[1])*forward[1]+(center[2]-eye[2])*forward[2],command);
         }
+        for (const auto& [command,center] : subject_glass_)
+            keyed.emplace_back((center[0]-eye[0])*forward[0]+(center[1]-eye[1])*forward[1]+(center[2]-eye[2])*forward[2],command);
         std::stable_sort(keyed.begin(),keyed.end(),[](const auto& a, const auto& b) { return a.first > b.first; });
         std::vector<Draw> sorted;
         sorted.reserve(keyed.size());
@@ -2779,7 +2911,14 @@ private:
         gl_.BindBuffer(GL_DRAW_INDIRECT_BUFFER,filtered_draws(plan) ? visible_draws_ : draws_);
         integer(phong_,"uEnableEmissionDirect",passes_.emission);
         if (!color_draws.empty()) gl_.MultiDrawArraysIndirect(GL_TRIANGLES,nullptr,GLsizei(color_draws.size()),0);
+        draw_subject();
         integer(phong_,"uEnableEmissionDirect",0);
+        if (panel_view_) {
+            const auto at = *panel_view_;
+            panel_view_.reset();
+            draw_panels(at.mvp,at.eye,at.exposure,at.linear);
+            gl_.UseProgram(phong_);
+        }
         if (!glass_count) return;
         gl_.BindBuffer(GL_DRAW_INDIRECT_BUFFER,glass_draws_);
         gl_.Enable(GL_BLEND);
@@ -2952,6 +3091,7 @@ void main(){
         upload_lights(view,project_wall,all.first(fixed),all.subspan(fixed));
         if (!passes.direct) integer(phong_,"uNumLights",0);
         if (sky_light && (sky_shadow_ready_ || !passes.shadows)) set_sky_irradiance(view);
+        panel_view_ = PanelView{mvp,camera.eye,float(std::exp2(camera.exposure)),optical || linear};
         draw_materials(plan,passes.glass ? prepare_glass(plan,camera.eye,camera.direction) : 0);
         if (signs && signs->count) draw_signs(*signs,mvp,width,height);
         integer(phong_,"uSkyLight",0);
@@ -3226,6 +3366,29 @@ void main(){
         gl_.Uniform4f(program.location("uPictureRect"),0.f,rows_up ? 1.f : 0.f,1.f,rows_up ? -1.f : 1.f);
         gl_.DrawArrays(GL_TRIANGLE_STRIP,0,4);
     }
+    // The monitors that show a row's own picture (panel_screen), over their glass: the light each picture gives.
+    void draw_panels(const M4& mvp, const V3& eye, float exposure, bool linear) {
+        if (!live_ || std::ranges::none_of(panels_,[](const auto& s) { return s.uploaded; })) return;
+        gl_.Enable(GL_POLYGON_OFFSET_FILL);
+        gl_.PolygonOffset(-2.f,-4.f);
+        gl_.DepthFunc(GL_LEQUAL);
+        gl_.DepthMask(0);
+        const Prog& program = live_->screen_linear;
+        gl_.UseProgram(program.id);
+        gl_.ActiveTexture(GL_TEXTURE0+unsigned(live_picture_unit));
+        program.integer("uPicture",live_picture_unit);
+        program.scalar("uPictureGain",exposure);
+        program.integer("uLinearOutput",linear);
+        program.integer("uDecode",0);
+        for (std::size_t i = 0; i < panels_.size(); ++i) {
+            if (!panels_[i].uploaded) continue;
+            gl_.BindTexture(GL_TEXTURE_2D,panels_[i].id);
+            live_quad(program,mvp,eye,scene_.panels[i],false);
+        }
+        gl_.DepthMask(GL_TRUE);
+        gl_.DepthFunc(GL_LESS);
+        gl_.Disable(GL_POLYGON_OFFSET_FILL);
+    }
     // The house's screens, after the solid surfaces. Each picture is the light its face gives off, as Marble Studio
     // Phong's emission terms read it: the Lab TV's video decoded (value ^ 2.2) and held bottom row first, the others as
     // their textures give them. The exposure is the scene's; under a lens (`linear`) the light goes out unexposed and
@@ -3278,6 +3441,7 @@ void main(){
         gl_.DepthMask(GL_TRUE);
         gl_.DepthFunc(GL_LESS);
         gl_.Disable(GL_POLYGON_OFFSET_FILL);
+        draw_panels(mvp,eye,exposure,linear);
     }
     // A frame by the base or the cartoon shader, into the feed's target. It reads the sun's depth picture and the sky's as
     // draw_frame left them, and takes the same passes (the LAYERS switch and the process's own).
@@ -3404,6 +3568,7 @@ void main(){
         gl_.BindBuffer(GL_DRAW_INDIRECT_BUFFER,filtered_draws(plan) ? visible_draws_ : draws_);
         gl_.Enable(GL_CULL_FACE);
         if (!solids.empty()) gl_.MultiDrawArraysIndirect(GL_TRIANGLES,nullptr,GLsizei(solids.size()),0);
+        draw_subject();
         gl_.Disable(GL_CULL_FACE);
         if (cel) gl_.DrawBuffers(2,paint_only);    // what follows paints over the picture and leaves the cells alone
         // The screens, each its own quad: its picture is the light its face gives off, exposed with the scene, or
@@ -3793,9 +3958,16 @@ void main() {
     std::array<float,3> lamp_radiance_{};
     std::vector<Instance> instances_;                       // the instance buffer's own copy (materials change in it)
     std::vector<std::size_t> buffer_of_source_;             // an instance line's place in the instance buffer
+    std::size_t instance_room_{};                           // instances the instance buffer holds
+    std::vector<Draw> subject_opaque_;                      // the photo subject's draws; its instances end instances_
+    std::vector<std::pair<Draw,V3>> subject_glass_;         // and each glass one's centre
+    GLuint subject_draws_{};
     std::array<GLuint,4> material_textures_{};
     std::array<std::size_t,4> material_floats_{};
     std::array<ScreenTexture,std::size_t(Screen::count)> screens_{};
+    std::array<ScreenTexture,raster_panel_count> panels_{};
+    struct PanelView { M4 mvp; V3 eye; float exposure; bool linear; };
+    std::optional<PanelView> panel_view_;                    // where the next draw_materials shows them from
     std::map<unsigned,std::uint64_t> mesh_revisions_;
     M4 sun_{}, sky_matrix_{};
     std::optional<M4> wall_;
@@ -4273,6 +4445,36 @@ std::map<std::string,int> read_catalogue(const std::vector<std::uint8_t>& text) 
     return catalogue;
 }
 
+// Scene-linear RGBA with its bottom row first, to sRGB bytes with the top row first, channels 3 or 4 (alpha 255).
+std::vector<std::uint8_t> exposed_bytes(std::span<const float> linear,int width,int height,double exposure,int channels) {
+    // Marble Studio's automatic white (marble_photo.py) is the 99th
+    // percentile of positive linear luminance. Rack-face photos additionally
+    // use a fresh viewer eye and -0.5 stops (blueprint_reference.py).
+    // Establish that one exposure before encoding the entire surround.
+    std::vector<float> luminance;
+    luminance.reserve(linear.size()/4);
+    for(std::size_t i=0;i<linear.size();i+=4){
+        const float y=.2126f*linear[i]+.7152f*linear[i+1]+.0722f*linear[i+2];
+        if(std::isfinite(y) && y>0.f)luminance.push_back(y);
+    }
+    double white=1.e-6;
+    if(!luminance.empty()){
+        const double position=.99*double(luminance.size()-1);
+        const auto lower=std::size_t(position);
+        std::nth_element(luminance.begin(),luminance.begin()+lower,luminance.end());
+        const auto upper=lower+1<luminance.size()?*std::min_element(luminance.begin()+lower+1,luminance.end()):luminance[lower];
+        white=std::max(white,std::lerp(double(luminance[lower]),double(upper),position-lower));
+    }
+    const double scale=std::exp2(exposure-.5)/white;
+    std::vector<std::uint8_t> pixels(std::size_t(width)*height*channels,255);
+    for (int y=0;y<height;++y) for (int x=0;x<width;++x) {
+        const auto source=(std::size_t(height-1-y)*width+x)*4;
+        const auto target=(std::size_t(y)*width+x)*channels;
+        for (int c=0;c<3;++c) pixels[target+c]=hdr_display::sample(linear[source+c],scale);
+    }
+    return pixels;
+}
+
 std::vector<std::uint8_t> capture_panorama(Raster& raster,const V3& eye,int width,int height,double exposure,bool preview=false,bool live=false) {
     if (!raster.studio() || width<2 || width>8192 || height<1 || width!=2*height ||
         !std::ranges::all_of(eye,[](double x){return std::isfinite(x);}))
@@ -4311,34 +4513,30 @@ std::vector<std::uint8_t> capture_panorama(Raster& raster,const V3& eye,int widt
         auto captures=raster.studio()->capture_hdr(views);
         std::move(captures.begin(),captures.end(),faces.begin());
     }
-    const auto sphere=panorama::stitch(faces,side,width,height);
-    // Marble Studio's automatic white (marble_photo.py) is the 99th
-    // percentile of positive linear luminance. Rack-face photos additionally
-    // use a fresh viewer eye and -0.5 stops (blueprint_reference.py).
-    // Establish that one exposure before encoding the entire surround.
-    std::vector<float> luminance;
-    luminance.reserve(sphere.size()/4);
-    for(std::size_t i=0;i<sphere.size();i+=4){
-        const float y=.2126f*sphere[i]+.7152f*sphere[i+1]+.0722f*sphere[i+2];
-        if(std::isfinite(y) && y>0.f)luminance.push_back(y);
-    }
-    double white=1.e-6;
-    if(!luminance.empty()){
-        const double position=.99*double(luminance.size()-1);
-        const auto lower=std::size_t(position);
-        std::nth_element(luminance.begin(),luminance.begin()+lower,luminance.end());
-        const auto upper=lower+1<luminance.size()?*std::min_element(luminance.begin()+lower+1,luminance.end()):luminance[lower];
-        white=std::max(white,std::lerp(double(luminance[lower]),double(upper),position-lower));
-    }
-    const double scale=std::exp2(exposure-.5)/white;
-    std::vector<std::uint8_t> pixels(sphere.size());
-    for (int y=0;y<height;++y) for (int x=0;x<width;++x) {
-        const auto source=(std::size_t(height-1-y)*width+x)*4;
-        const auto target=(std::size_t(y)*width+x)*4;
-        for (int c=0;c<3;++c) pixels[target+c]=hdr_display::sample(sphere[source+c],scale);
-        pixels[target+3]=255;
-    }
-    return pixels;
+    return exposed_bytes(panorama::stitch(faces,side,width,height),width,height,exposure,4);
+}
+
+// A photo order's picture: one view, square on, no people, no lens blur. RGB, top row first.
+std::vector<std::uint8_t> capture_photo(Raster& raster,const PhotoOrder& order) {
+    DrawRequest view;
+    view.eye=order.eye;
+    view.direction=order.direction;
+    view.up=order.up;
+    const auto side=cross_of(view.up,view.direction);
+    if (!raster.studio() || order.width<1 || order.height<1 || !(side[0]*side[0]+side[1]*side[1]+side[2]*side[2]>1.e-12))
+        throw std::runtime_error("Invalid photo view");
+    view.fov=order.vertical_fov;    // DrawRequest::fov is the vertical field, degrees (camera_projection)
+    view.ev=order.ev;
+    view.linear=true;
+    view.static_background=true;
+    view.blur=false;
+    view.changed=true;
+    if (const auto& s=order.studio; s!=std::array<double,6>{}) view.lamp_room={V3{s[0],s[1],s[2]},V3{s[3],s[4],s[5]}};
+    view.width=order.width;
+    view.height=order.height;
+    view.target=&raster.prepare(raster.still_target(),order.width,order.height,GL_RGBA32F);
+    const auto captured=raster.studio()->capture_hdr(std::span<const DrawRequest>(&view,1));
+    return exposed_bytes(captured.front(),order.width,order.height,order.ev,3);
 }
 
 #if defined(STUDIO_ARCHIVE_PHONG_BOUND)
@@ -4640,8 +4838,9 @@ public:
     // 18 console overlay, 19 console roster, 20 console view, 21 map player, 22 blueprint, 23 light profile, 24 linear
     // monitor, 25 HDR monitor, 26 key lamps, 27 transfer throws, 28 mesh updates, 29 curtain samples, ... 40 instance
     // materials (the material library's).
-    static_assert(raster_profile_pin == raster_bake_video_pin+1);
-    int32_t row_port_count() const override { return raster_profile_pin+1; }
+    static_assert(raster_profile_pin == raster_bake_video_pin+1 && raster_photo_order_pin == raster_profile_pin+1 &&
+                  raster_photo_pin == raster_photo_order_pin+1 && raster_panel_pin == raster_photo_pin+1);
+    int32_t row_port_count() const override { return raster_panel_pin+raster_panel_count; }
     ToolRowPort row_port(int32_t i) const override {
         static constexpr const char* names[]{"player video","studio video","map video","slime video"};
         static constexpr const char* tables[]{"pbr","phong","enamel","texstack","inventory materials"};
@@ -4671,6 +4870,12 @@ public:
             std::uint32_t(s_.record_environment==2?sizeof(RecordedGeometryExposure):s_.record_environment?sizeof(RecordedExposure):sizeof(RecordedCameraPose))};
         if (i == raster_sent_pin) return {ToolPortKind::Return,1.f,.99f,"camera sent",sizeof(CameraFrames)};
         if (i == raster_profile_pin) return {ToolPortKind::Return,1.f,.93f,"profile",sizeof(PhongProfile)};
+        if (i == raster_photo_order_pin) return {ToolPortKind::Argument,0.f,.95f,"photo order",sizeof(std::uint64_t)};
+        if (i == raster_photo_pin) return {ToolPortKind::Return,1.f,.95f,"photo",sizeof(PhotoTaken)};
+        if (i >= raster_panel_pin && i < raster_panel_pin+raster_panel_count) {
+            static constexpr const char* panels[raster_panel_count]{"panel 1","panel 2","panel 3","panel 4","panel 5","panel 6","panel 7","panel 8"};
+            return {ToolPortKind::Argument,0.f,.96f+.004f*float(i-raster_panel_pin),panels[i-raster_panel_pin],8};
+        }
         if (i == 40) return {ToolPortKind::Argument,0.f,.42f+.033f*float(i-13),"instance materials",8};
         return {};
     }
@@ -4691,6 +4896,8 @@ public:
         struct OrdersOut { PhongRasterRowImpl* self; ToolStackContext& context; ~OrdersOut() { self->send_orders(context); } } orders_out{this,context};
         nodus::tensors::AbstractTensorHandle input{};
         if (!raw_stack_pop_abstract_tensor(*context.stack.raw,input)) {
+            // A work row runs this pass at every run of its table, so a photo needs no ticket.
+            take_photo(context);
             send_geometry(context);context.succeeded=true;return;
         }
         NodusTensorDesc desc{};
@@ -4719,6 +4926,19 @@ private:
                 signs_=next;
                 mark_render_input(navigation::raster_signs);
             }
+        // Only the newest photo order waits; one it replaces is answered with no picture.
+        drain(port,raster_photo_order_pin,[&](std::uint64_t handle) {
+            const auto b = any_bytes(handle);    // an F64 tensor; bytes_of reads byte tensors
+            std::vector<double> words(b.size()%sizeof(double) ? 0 : b.size()/sizeof(double));
+            if (!words.empty()) std::memcpy(words.data(),b.data(),b.size());
+            auto order = decode_photo_order(words);
+            if (!order) {
+                std::fprintf(stderr,"[phong_raster] a photo order did not decode (%zu bytes)\n",b.size());
+                return;
+            }
+            if (photo_order_) photo_answers_.push_back({photo_order_->ticket,0});
+            photo_order_ = std::move(order);
+        });
         const auto& a = s_.phong.addresses;
         for (std::uint64_t handle{}; port->consume(port->host,5,&handle,sizeof(handle),&bytes);) {
             if (bytes != sizeof(handle)) continue;
@@ -4838,6 +5058,8 @@ private:
         });
         static constexpr Screen later[]{Screen::blueprint,Screen::light_profile,Screen::hdr_linear,Screen::hdr_display};
         for (int k = 0; k < 4; ++k) drain(port,22+k,[&](std::uint64_t handle) { take_picture(handle,later[k]); });
+        for (int k = 0; k < raster_panel_count; ++k)
+            drain(port,raster_panel_pin+k,[&](std::uint64_t handle) { take_picture(handle,panel_pictures_[std::size_t(k)]); });
         drain(port,26,[&](std::uint64_t handle) {
             const auto b = bytes_of(handle,true);
             std::istringstream lines(std::string(b.begin(),b.end()));
@@ -4976,19 +5198,25 @@ private:
     }
     // A frame: U8 [height, width, 4] (RGBA) or [height, width, 3] (RGB, as the exposure rack's monitors carry it).
     void take_picture(std::uint64_t handle, Screen which) {
+        const auto [dimensions_changed,pixels_changed] = take_picture(handle,pictures_[std::size_t(which)]);
+        if(dimensions_changed)mark_render_input(render_screen_size_channel+std::size_t(which));
+        if(pixels_changed)mark_render_input(render_screen_pixels_channel+std::size_t(which));
+    }
+    // Whether its size and its pixels are new. A panel's picture is not in the archive's recordings.
+    struct Picture;
+    std::pair<bool,bool> take_picture(std::uint64_t handle, Picture& picture) {
         NodusTensorDesc desc{};
         if (!handle || nodus_tensor_describe(handle,&desc) != NODUS_OK || desc.dtype != NODUS_DTYPE_U8 || desc.rank != 3 ||
             (desc.shape[2] != 4 && desc.shape[2] != 3) || desc.shape[0] < 1 || desc.shape[1] < 1 ||
             desc.total_bytes > (std::uint64_t(1)<<28)) {
             if (handle) nodus_tensor_destroy(handle);
-            return;
+            return {};
         }
-        auto& picture = pictures_[std::size_t(which)];
         const auto channels = std::size_t(desc.shape[2]);
         std::vector<std::uint8_t> raw(std::size_t(desc.total_bytes));
         const bool read = nodus_tensor_read(handle,0,raw.data(),raw.size()) == std::int64_t(raw.size());
         nodus_tensor_destroy(handle);
-        if (!read) return;
+        if (!read) return {};
         const int width=int(desc.shape[1]),height=int(desc.shape[0]);
         if(channels==3) {
             std::vector<std::uint8_t> rgba(std::size_t(width)*height*4,255);
@@ -4998,14 +5226,13 @@ private:
         }
         const bool dimensions_changed=picture.width!=width || picture.height!=height;
         const bool pixels_changed=picture.rgba!=raw;
-        if(!dimensions_changed && !pixels_changed)return;
+        if(!dimensions_changed && !pixels_changed)return {};
         picture.width=width;
         picture.height=height;
         picture.rgba=std::move(raw);
         picture.dirty=true;
         picture.archive_size={width,height};
-        if(dimensions_changed)mark_render_input(render_screen_size_channel+std::size_t(which));
-        if(pixels_changed)mark_render_input(render_screen_pixels_channel+std::size_t(which));
+        return {dimensions_changed,pixels_changed};
     }
     RecordedSky recorded_environment() const {
         return {sky_.value_or(SkyState{}),sky_texture_?sky_texture_->revision:0.,clouds_?clouds_->revision:0.};
@@ -5064,6 +5291,11 @@ private:
             studio.set_screen(Screen(k),picture.rgba.data(),picture.width,picture.height);
             picture.dirty = false;
         }
+        for (std::size_t k = 0; k < panel_pictures_.size(); ++k) {
+            auto& picture = panel_pictures_[k];
+            if (picture.dirty) studio.set_panel(k,picture.rgba.data(),picture.width,picture.height);
+            picture.dirty = false;
+        }
         if (!shadow_reply_.empty()) in.shadow_reply = std::move(shadow_reply_);
         if (!light_reply_.empty()) in.light_reply = std::move(light_reply_);
         shadow_reply_.clear();
@@ -5108,8 +5340,10 @@ private:
         if (scene_dirty_ && scene_complete()) {
             scene_dirty_ = false;
             raster_.load_studio(s_.shaders,scene_,geometry_owner_);
+            subject_scene_ = nullptr;
             instance_materials_dirty_ = !instance_materials_.empty();
             for (auto& picture : pictures_) picture.dirty = !picture.rgba.empty();
+            for (auto& picture : panel_pictures_) picture.dirty = !picture.rgba.empty();
 
         }
         if (scene_dirty_) materials_dirty_ = false;
@@ -5117,6 +5351,7 @@ private:
             materials_dirty_ = false;
             if (!raster_.studio()->set_material_tables(scene_.materials) && scene_complete()) {
                 raster_.load_studio(s_.shaders,scene_,geometry_owner_);
+                subject_scene_ = nullptr;
                 instance_materials_dirty_ = !instance_materials_.empty();
             }
         }
@@ -5125,6 +5360,9 @@ private:
             raster_.studio()->set_instance_materials(instance_materials_.data(),instance_materials_.size()/2);
         }
         if (raster_.studio()) apply_inputs(*raster_.studio());
+        // A scene loaded again takes the subject again, once its poses are in.
+        if (raster_.studio() && subject_ && subject_scene_ != raster_.studio()) raster_.studio()->set_subject(*subject_);
+        subject_scene_ = raster_.studio();
         return {};
     }
     template<class T> static std::span<const std::uint8_t> render_object(const T& value) {
@@ -5648,6 +5886,55 @@ private:
 
     // Take every perspective from the same live raster and scene snapshot.
     // The linear faces use one exposure calculation after stitching.
+    // The shutter. The order waits, without blocking, for the scene, for room on the photo port and for its stands.
+    void take_photo(ToolStackContext& context) {
+        send_photo_answers(context);
+        const auto* port = context.row_ports;
+        if (!photo_order_ || !port || !port->can_publish || !port->publish) return;
+        if (photo_order_->width && !port->can_publish(port->host,raster_photo_pin,1)) return;
+        if (!raster_.studio() && !scene_complete()) return;
+        PhotoTaken taken{photo_order_->ticket,0};
+        try {
+            const auto fail = open();
+            if (!fail.empty()) throw std::runtime_error(fail);
+            auto* studio = raster_.studio();
+            if (!studio || !stands_reached(studio->pose_table(),*photo_order_)) return;
+            const auto order = std::move(*photo_order_);
+            photo_order_.reset();
+            studio->set_subject(order);
+            subject_ = order;
+            if (order.width) {
+                const auto pixels = capture_photo(raster_,order);
+                const std::uint64_t shape[3]{std::uint64_t(order.height),std::uint64_t(order.width),3};
+                const auto image = nodus_tensor_create(NODUS_DTYPE_U8,3,shape);
+                if (!image || nodus_tensor_write(image,0,pixels.data(),pixels.size()) != std::int64_t(pixels.size())) {
+                    if (image) nodus_tensor_destroy(image);
+                    throw std::runtime_error("Cannot make the photo's tensor");
+                }
+                taken.image = image;
+            }
+        } catch (const std::exception& error) {
+            std::fprintf(stderr,"[phong_raster] photo %llu: %s\n",static_cast<unsigned long long>(taken.ticket),error.what());
+            photo_order_.reset();
+        }
+        photo_answers_.push_back(taken);
+        send_photo_answers(context);
+    }
+    // An answer the port does not take loses its picture and goes again, with image 0, on a later run.
+    void send_photo_answers(ToolStackContext& context) {
+        const auto* port = context.row_ports;
+        while (!photo_answers_.empty()) {
+            auto& taken = photo_answers_.front();
+            if (port && port->can_publish && port->publish && port->can_publish(port->host,raster_photo_pin,1) &&
+                port->publish(port->host,raster_photo_pin,&taken,sizeof(taken))) {
+                photo_answers_.pop_front();
+                continue;
+            }
+            if (taken.image) { nodus_tensor_destroy(taken.image); taken.image = 0; }
+            return;
+        }
+    }
+
     bool panorama_job(ToolStackContext& context) {
         const auto* held=input(s_.phong.addresses.panorama);
         const auto* ports=context.row_ports;
@@ -5786,6 +6073,10 @@ private:
     PhongRasterScene scene_;
     std::shared_ptr<StudioGeometryState> geometry_owner_;
     bool geometry_source_dirty_{true};
+    std::optional<PhotoOrder> photo_order_;    // the one order waiting for the shutter
+    std::optional<PhotoOrder> subject_;        // the last one taken: what a scene loaded again shows
+    const Studio* subject_scene_{};
+    std::deque<PhotoTaken> photo_answers_;
     std::map<std::uint64_t,std::vector<std::uint8_t>> inputs_;
     struct Picture { std::vector<std::uint8_t> rgba; int width{}, height{}; bool dirty{}; std::array<int,2> archive_size{}; };
     struct MeshUpdate { std::uint32_t first{}, vertices{}; std::uint64_t revision{}; std::vector<float> data; };
@@ -5793,6 +6084,7 @@ private:
     std::shared_ptr<CloudTexture> clouds_;
     std::optional<SkyState> sky_;
     std::array<Picture,std::size_t(Screen::count)> pictures_{};
+    std::array<Picture,raster_panel_count> panel_pictures_{};
     std::array<double,6> console_view_{0.,0.,1.,1.,1.,1.};
     std::array<double,2> player_pixel_{};
     std::map<std::string,std::array<double,4>> lamps_;

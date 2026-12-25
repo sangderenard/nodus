@@ -228,6 +228,7 @@ private:
             order.height = std::max(16, int(std::lround(tall * density)));
         }
         order.eye = set.camera.at;
+        order.studio = {room.left, room.floor, room.back, room.right, room.ceiling, room.front};
         order.vertical_fov = 2. * std::atan(.5 * tall / set.distance) / studio_set::degrees;
         order.subject = studio_set::pose_between({who.middle, who.yaw}, set.machine);
         order.parts = who.parts;

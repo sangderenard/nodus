@@ -63,6 +63,7 @@ int geometry_only(const std::filesystem::path& package,const std::filesystem::pa
     return 0;
 }
 int main(int argc, char** argv) {
+    std::setvbuf(stdout,nullptr,_IONBF,0);   // a killed or hung run keeps the lines it reached
     if(argc==4&&std::string_view(argv[1])=="--geometry-only")return geometry_only(argv[2],argv[3]);
     {
         // A lamp on a posed part follows the part's pose, from where it was built, in both lists; no other lamp moves.
@@ -96,6 +97,48 @@ int main(int argc, char** argv) {
         scene.poses[2]=fixed.poses[2];
         if(!check(pose_lights(scene,scene.poses) && scene.lights[1].position==V3{1.,0.,0.},"back as built"))return 1;
         std::puts("ok   phong_raster posed lamps");
+    }
+    {
+        // Photo orders (house/photo_order.h) and the subject's arithmetic, without GL.
+        using namespace studio::machines;
+        const auto check=[](bool good,const char* what) {
+            if(!good)std::fprintf(stderr,"FAIL photo order: %s\n",what);
+            return good;
+        };
+        const std::array<double,16> one{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+        PhotoOrder order;
+        order.ticket=7;order.width=64;order.height=32;order.eye={1.,2.,3.};order.direction={1.,0.,0.};order.vertical_fov=40.;order.ev=-.25;order.studio={1.,2.,3.,4.,5.,6.};
+        order.subject=one;order.subject[12]=5.;order.parts={{3,2},{9,1}};order.stands={{2,one}};
+        const auto words=encode_photo_order(order);
+        const auto back=decode_photo_order(words);
+        if(!check(back && back->ticket==7 && back->width==64 && back->height==32 && back->eye==order.eye &&
+                  back->direction==order.direction && back->up==order.up && back->vertical_fov==40. && back->ev==-.25 && back->studio==order.studio &&
+                  back->subject==order.subject && back->parts==order.parts && back->stands==order.stands,"round trip"))return 1;
+        const auto refused=[&](std::size_t at,double value) {
+            auto bad=words;bad[at]=value;
+            return !decode_photo_order(bad);
+        };
+        if(!check(refused(0,0.) && refused(1,-1.) && refused(2,0.) && refused(2,1.5) && refused(3,photo_largest+1) &&
+                  refused(13,0.) && refused(13,180.) && refused(4,std::nan("")) && refused(38,3.) &&
+                  !decode_photo_order(std::span<const double>(words).first(words.size()-1)) && !decode_photo_order({}),"refusals"))return 1;
+        const M4 identity{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+        M4 at=identity;at[12]=1.f;
+        M4 pose=identity;pose[13]=2.f;
+        const auto placed=subject_transform(order.subject,pose,at);
+        if(!check(placed && (*placed)[12]==6.f && (*placed)[13]==2.f && (*placed)[14]==0.f,"subject * pose * part"))return 1;
+        if(!check(!subject_transform(order.subject,pose_hidden(),at),"a hidden part is left out"))return 1;
+        const std::array<GeometryPose,3> poses{identity,identity,identity};
+        if(!check(stands_reached(poses,order),"stands in place"))return 1;
+        order.stands[0].second[12]=5.e-5;
+        if(!check(stands_reached(poses,order),"stands within 1e-4"))return 1;
+        order.stands[0].second[12]=2.e-4;
+        if(!check(!stands_reached(poses,order),"a stand not yet there"))return 1;
+        order.stands[0]={3,one};
+        if(!check(!stands_reached(poses,order),"a pose the raster does not have"))return 1;
+        const std::array<float,8> two{0.f,0.f,0.f,0.f, 1.f,1.f,1.f,1.f};   // one column, bottom row first
+        const auto rgb=exposed_bytes(two,1,2,0.,3), rgba=exposed_bytes(two,1,2,0.,4);
+        if(!check(rgb.size()==6 && rgba.size()==8 && rgb[0]>rgb[3] && rgba[3]==255 && rgba[4]==rgb[3],"top row first"))return 1;
+        std::puts("ok   phong_raster photo order and subject arithmetic");
     }
     {
         // The projection must preserve every viewing direction, including
@@ -309,6 +352,39 @@ int main(int argc, char** argv) {
                     int(at.full_shadows),ms);
         return 0;
     }
+    // A photo order's picture of the packaged house: <package> <out.ppm> --photo ex ey ez dx dy dz fov ev width height
+    // [the closed studio: least x y z, greatest x y z].
+    if ((argc == 14 || argc == 20) && std::string_view(argv[3]) == "--photo") {
+        using namespace studio::machines;
+        Raster raster;
+        std::string why;
+        if (!raster.open("",why)) { std::printf("SKIP photo: %s\n",why.c_str()); return 77; }
+        try {
+            const auto text = reinterpret_cast<const char* (*)(unsigned)>(proc("glGetString"));
+            std::printf("photo on %s\n",text ? text(0x1F01) : "an unnamed card");
+            raster.load_studio(package.string(),scene);
+            PhotoOrder order;
+            for (std::size_t i = 0; i < 3; ++i) { order.eye[i] = std::atof(argv[4+i]); order.direction[i] = std::atof(argv[7+i]); }
+            order.vertical_fov = std::atof(argv[10]);
+            order.ev = std::atof(argv[11]);
+            order.width = std::atoi(argv[12]);
+            order.height = std::atoi(argv[13]);
+            for (int i = 14; i < argc; ++i) order.studio[std::size_t(i-14)] = std::atof(argv[i]);
+            for (int run = 0; run < 2; ++run) {
+                const auto begun = std::chrono::steady_clock::now();
+                const auto pixels = capture_photo(raster,order);
+                std::printf("ok   photo %dx%d of the house in %.0f ms\n",order.width,order.height,
+                            std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begun).count());
+                std::ofstream out(argv[2],std::ios::binary);
+                out << "P6 " << order.width << ' ' << order.height << " 255\n";
+                out.write(reinterpret_cast<const char*>(pixels.data()),std::streamsize(pixels.size()));
+            }
+            return 0;
+        } catch (const std::exception& error) {
+            std::printf("FAIL photo: %s\n",error.what());
+            return 1;
+        }
+    }
     if (argc > 3 && std::string_view(argv[3]) == "--panorama") {
         using namespace studio::machines;
         Raster raster;
@@ -383,6 +459,167 @@ int main(int argc, char** argv) {
             if (!good) return 1;
         }
     } else std::puts("SKIP live shaders: the package does not carry them");
+
+    // A photo ordered on the row's port, with and without a second copy of the property as its subject.
+    {
+        using namespace studio::machines;
+        // A small scene with the package's shaders and tables: a floor, a box and a glass box. The whole house takes
+        // long enough per photograph for Windows to reset an integrated GPU.
+        PhongRasterScene small;
+        small.materials=scene.materials;
+        {
+            std::vector<float> cube;
+            for (int axis = 0; axis < 3; ++axis) for (const float side : {-.5f,.5f}) {
+                const int u=(axis+1)%3, v=(axis+2)%3;
+                const float corners[4][2]{{-.5f,-.5f},{.5f,-.5f},{.5f,.5f},{-.5f,.5f}};
+                for (const int k : {0,1,2,0,2,3}) {
+                    const int c=side>0.f ? k : (4-k)%4;     // wound so the face turns outward
+                    float vertex[6]{};
+                    vertex[axis]=side;vertex[u]=corners[c][0];vertex[v]=corners[c][1];vertex[3+axis]=2.f*side;
+                    cube.insert(cube.end(),vertex,vertex+6);
+                }
+            }
+            const auto* bytes=reinterpret_cast<const std::uint8_t*>(cube.data());
+            small.mesh.assign(bytes,bytes+cube.size()*sizeof(float));
+        }
+        const std::string text=
+            "nodus.machine-studio-property.v1\nsun 0 -1 -.3 1 1 1\nvertices 36\nminimum -6 -1 -6\nmaximum 6 6 6\n"
+            "emissive_light 2 4 3 1 1 1 20 \"P\" \"hall\"\n"
+            "panel_screen \"glass\" 0 3 2 1 0 0 0 1 0 1 .5 4 2\n"
+            "instance 0 36 0 0 1 0 0 0 0 -.1 0 10 0 0 0 .2 0 0 0 10\n"
+            "instance 0 36 0 0 1 0 0 0 -1.5 .5 0 1 0 0 0 1 0 0 0 1\n"
+            "instance 0 36 0 0 0 0 0 0 -.2 .5 1 .5 0 0 0 .5 0 0 0 .5\n";
+        small.property.assign(text.begin(),text.end());
+        {   // the tables' sizes, as the package declares them
+            std::istringstream lines(std::string(property.begin(),property.end()));
+            for (std::string line; std::getline(lines,line);)
+                if (line.starts_with("material ")) small.property+=line+"\n";
+        }
+        PhongRasterSettings config;
+        config.shaders=package.generic_string();
+        config.phong.addresses.card=1;config.phong.addresses.state=100;config.phong.addresses.view=200;
+        MemoryOutputArchive saved;
+        if(!config.serialize(saved))return 1;
+        MemoryInputArchive loaded(saved.bytes);
+        PhongRasterRowImpl row;
+        if(!row.deserialize(loaded))return 1;
+        house_test::Ports pins;
+        pins.available[raster_photo_pin]=true;
+        pins.access.connected=[](void*,int) -> int32_t { return 0; };   // no geometry feed to wait on
+        const auto packet=[&](int pin,const std::vector<std::uint8_t>& bytes) {
+            const std::uint64_t shape[]{bytes.size()};
+            const auto token=nodus_tensor_create(NODUS_DTYPE_U8,1,shape);
+            if(token && nodus_tensor_write(token,0,bytes.data(),bytes.size())==std::int64_t(bytes.size()))pins.send(pin,token);
+        };
+        packet(6,std::vector<std::uint8_t>(small.property.begin(),small.property.end()));packet(7,small.mesh);packet(8,small.materials["pbr"]);packet(9,small.materials["phong"]);
+        packet(10,small.materials["enamel"]);packet(11,small.materials["texstack"]);
+        const auto send=[&](const std::vector<double>& words) {
+            const std::uint64_t shape[]{words.size()};
+            const auto token=nodus_tensor_create(NODUS_DTYPE_F64,1,shape);
+            if(token && nodus_tensor_write(token,0,words.data(),words.size()*sizeof(double))==std::int64_t(words.size()*sizeof(double)))
+                pins.send(raster_photo_order_pin,token);
+        };
+        const auto tick=[&]() {
+            RawStackFrame frame{};raw_stack_init_frame(frame,4096);
+            ToolStackContext context{};context.stack.raw=&frame;context.row_ports=&pins.access;
+            row.execute_stack(context);
+            raw_stack_free_mask(frame);if(frame.backend)gp_mem_backend_release(frame.backend);
+        };
+        const std::array<double,16> one{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+        PhotoOrder order;
+        order.width=320;order.height=180;order.eye={0.,4.,9.};
+        const double length=std::sqrt(1.+.35*.35);
+        order.direction={0.,-.35/length,-1./length};order.vertical_fov=55.;order.subject=one;
+        const auto answered=[&](std::uint64_t ticket,std::vector<std::uint8_t>* picture) {
+            if(pins.outputs[raster_photo_pin].empty())return false;
+            const auto taken=pins.take<PhotoTaken>(raster_photo_pin);
+            if(taken.ticket!=ticket)return false;
+            if(!picture)return taken.image==0;
+            NodusTensorDesc desc{};
+            if(!taken.image || nodus_tensor_describe(taken.image,&desc)!=NODUS_OK || desc.dtype!=NODUS_DTYPE_U8 || desc.rank!=3 ||
+               desc.shape[2]!=3)return false;
+            picture->resize(std::size_t(desc.total_bytes));
+            const bool read=nodus_tensor_read(taken.image,0,picture->data(),picture->size())==std::int64_t(picture->size());
+            nodus_tensor_destroy(taken.image);
+            return read;
+        };
+        const auto check=[](bool good,const char* what) {
+            if(!good)std::printf("FAIL phong_raster photo: %s\n",what);
+            return good;
+        };
+        order.ticket=1;order.stands={{0,one}};order.stands[0].second[12]=1.;
+        send(encode_photo_order(order));tick();
+        if(!check(pins.outputs[raster_photo_pin].empty(),"taken before its stands were there"))return 1;
+        order.ticket=2;order.stands={{0,one}};
+        send(encode_photo_order(order));tick();
+        std::vector<std::uint8_t> plain,with,again,large;
+        if(!check(answered(1,nullptr),"the replaced order is not answered") || !check(answered(2,&plain),"no picture"))return 1;
+        order.ticket=3;order.parts={{1,2}};order.subject[12]=3.;order.subject[13]=1.;
+        send(encode_photo_order(order));tick();
+        if(!check(answered(3,&with),"no picture with a subject") || !check(with!=plain,"the subject is not in the picture"))return 1;
+        order.ticket=4;order.parts.clear();
+        send(encode_photo_order(order));tick();
+        if(!check(answered(4,&again),"no picture after removal") || !check(again==plain,"the removed subject left its mark"))return 1;
+        order.ticket=5;order.width=order.height=0;
+        send(encode_photo_order(order));tick();
+        if(!check(answered(5,nullptr),"a set-up-only order"))return 1;
+        send(std::vector<double>(4,1.));tick();
+        if(!check(pins.outputs[raster_photo_pin].empty(),"a bad order was answered"))return 1;
+        const std::uint64_t panel_shape[]{2,4,4};
+        std::vector<std::uint8_t> panel(32,255);
+        for (std::size_t i = 0; i < 4; ++i) panel[i*4+1]=panel[i*4+2]=0;       // its top half red, its lower half white
+        const auto panel_token=nodus_tensor_create(NODUS_DTYPE_U8,3,panel_shape);
+        nodus_tensor_write(panel_token,0,panel.data(),panel.size());
+        pins.send(raster_panel_pin,panel_token);
+        order.ticket=6;order.width=320;order.height=180;
+        send(encode_photo_order(order));tick();
+        std::vector<std::uint8_t> lit;
+        if(!check(answered(6,&lit),"no picture of a panel"))return 1;
+        if (argc > 2) {
+            std::ofstream dump(std::string(argv[2])+".panel.ppm",std::ios::binary);
+            dump << "P6 320 180 255\n";
+            dump.write(reinterpret_cast<const char*>(lit.data()),std::streamsize(lit.size()));
+        }
+        std::array<int,2> red{},white{};                                        // how many pixels, and the sum of their rows
+        for (int y = 0; y < 180; ++y) for (int x = 0; x < 320; ++x) {
+            const auto* p=&lit[std::size_t(y*320+x)*3];
+            if(!std::memcmp(p,&plain[std::size_t(y*320+x)*3],3))continue;
+            if(p[0]>150 && p[1]<60) { ++red[0];red[1]+=y; } else if(p[0]>150 && p[1]>150) { ++white[0];white[1]+=y; }
+        }
+        if(!check(red[0]>100 && white[0]>100 && red[1]/red[0]<white[1]/white[0],"the panel's picture is not on its glass"))return 1;
+        order.ticket=7;order.width=2048;order.height=1024;
+        const auto begun=std::chrono::steady_clock::now();
+        send(encode_photo_order(order));tick();
+        const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begun).count();
+        if(!check(answered(7,&large),"no large picture"))return 1;
+        std::printf("ok   phong_raster photo: subject in and out, 2048x1024 of the small scene in %.0f ms\n",ms);
+
+        // The live draw: with the subject it differs, and after it is removed it is the draw from before.
+        Raster live;
+        std::string why;
+        if(!live.open("",why)) { std::printf("FAIL live subject: %s\n",why.c_str()); return 1; }
+        live.load_studio(package.string(),small);
+        auto& target=live.prepare(live.feed_target(0,1),320,180,GL_RGBA8);
+        DrawRequest request;
+        request.target=&target;request.width=320;request.height=180;request.eye=order.eye;request.direction=order.direction;
+        request.fov=55.;request.feed=0;request.changed=true;request.fallback_samples=4;
+        const auto drawn=[&]() {
+            live.studio()->draw(request);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));   // live point shadows wait for casters to settle
+            live.studio()->draw(request);
+            return live.read8(target);
+        };
+        const auto before=drawn();
+        request.changed=false;
+        PhotoOrder subject=order;
+        subject.parts={{1,2}};
+        live.studio()->set_subject(subject);
+        const auto shown=drawn();
+        live.studio()->set_subject(order);
+        const auto removed=drawn();
+        if(!check(shown!=before,"the live draw lacks the subject") || !check(removed==before,"the live draw after removal differs"))return 1;
+        std::puts("ok   phong_raster live subject");
+    }
 
     // Everything the row's ports bring, on the same package: the sky and clouds, the lens, live point shadows, the wall
     // projector, the screens, the key lamps and the mesh updates. Each must draw without an OpenGL error, and the sky

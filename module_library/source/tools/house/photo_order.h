@@ -23,6 +23,9 @@ struct PhotoOrder {
     std::array<double, 3> eye{}, direction{0., 0., -1.}, up{0., 1., 0.};
     double vertical_fov{};                                        // degrees
     double ev{};
+    // The closed studio: only the lamps inside this box (its least corner, its greatest) light the picture, as with the
+    // curtain drawn. All zeros: every lamp of the house, the sun and the sky.
+    std::array<double, 6> studio{};
     std::array<double, 16> subject{};                             // column order, like WalkEdit's
     std::vector<std::pair<std::uint32_t, std::uint32_t>> parts;   // runs of the property's instance records: first, count
     std::vector<std::pair<int, std::array<double, 16>>> stands;   // pose number, matrix
@@ -32,16 +35,20 @@ struct PhotoOrder {
 struct PhotoTaken { std::uint64_t ticket{}, image{}; };
 static_assert(sizeof(PhotoTaken) == 16);
 
-inline constexpr double photo_order_mark = 1346914639.;           // "PHOO", version 1
+inline constexpr double photo_order_mark = 1346914640.;           // "PHOO" + 1, version 2
 inline constexpr int photo_largest = 8192;
 inline constexpr int raster_photo_order_pin = 49;  // the Phong raster's ports: the orders in, PhotoTaken out
 inline constexpr int raster_photo_pin = 50;
-inline constexpr std::size_t photo_head = 33;
+// Then the monitors: port raster_panel_pin + k takes the picture of the package's k-th panel_screen line (a pixel frame,
+// U8 [h, w, 4], top row first).
+inline constexpr int raster_panel_pin = 51, raster_panel_count = 8;
+inline constexpr std::size_t photo_head = 39;
 
 inline std::vector<double> encode_photo_order(const PhotoOrder& o) {
     std::vector<double> out{photo_order_mark, double(o.ticket), double(o.width), double(o.height)};
     for (const auto* v : {&o.eye, &o.direction, &o.up}) out.insert(out.end(), v->begin(), v->end());
     out.insert(out.end(), {o.vertical_fov, o.ev});
+    out.insert(out.end(), o.studio.begin(), o.studio.end());
     out.insert(out.end(), o.subject.begin(), o.subject.end());
     out.insert(out.end(), {double(o.parts.size()), double(o.stands.size())});
     for (const auto& [first, count] : o.parts) out.insert(out.end(), {double(first), double(count)});
@@ -62,6 +69,7 @@ inline std::optional<PhotoOrder> decode_photo_order(std::span<const double> in) 
     std::size_t at = 4;
     for (auto* v : {&o.eye, &o.direction, &o.up}) for (double& x : *v) x = in[at++];
     o.vertical_fov = in[at++]; o.ev = in[at++];
+    for (double& x : o.studio) x = in[at++];
     for (double& x : o.subject) x = in[at++];
     if (o.width && !(o.vertical_fov > 0. && o.vertical_fov < 175.)) return {};
     if (!whole(in[at], 1e6) || !whole(in[at + 1], 1e4)) return {};
