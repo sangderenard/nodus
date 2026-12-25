@@ -1223,7 +1223,7 @@ std::string owner_of(const std::string& identity) {
     return at == std::string::npos ? identity : identity.substr(0, at);
 }
 
-// A Python chip from its NODUSPYROW descriptor (nodus_headless_deploy_python_row, target "cpython"): its tool id, which a
+// A Python chip from its NODUSPYROW descriptor (nodus_headless_deploy_python_row, target "best"): its tool id, which a
 // table binds like any row. A deployed chip is a loaded tool already, so the table's laying never builds it from the
 // catalogue.
 std::string deploy_chip(HouseBuild& h, const std::filesystem::path& descriptor, const std::filesystem::path& library,
@@ -1233,7 +1233,7 @@ std::string deploy_chip(HouseBuild& h, const std::filesystem::path& descriptor, 
     if (!id.empty()) return id;
     GP_PythonRowDeploymentReport report{};
     char tool[1024]{};
-    if (!nodus_headless_deploy_python_row(descriptor.string().c_str(), "cpython", nullptr, nullptr, nullptr, nullptr,
+    if (!nodus_headless_deploy_python_row(descriptor.string().c_str(), "best", nullptr, nullptr, nullptr, nullptr,
                                           NODUS_REPO_ROOT, library.string().c_str(), &report, tool, sizeof(tool), nullptr, 0,
                                           nullptr, 0))
         throw std::runtime_error("Cannot deploy the Python chip of " + what + " from " + descriptor.string());

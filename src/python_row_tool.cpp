@@ -866,10 +866,6 @@ bool Interpreter::execute(RawStackFrame& stack, std::string* error) {
         }
         output_bytes += value_type->size;
     }
-    if (output_bytes > stack.byte_capacity - cursor) {
-        set_error(error, "Python row outputs cannot fit after consuming declared inputs");
-        return false;
-    }
     for (size_t reverse = 0; reverse < input_count; ++reverse) {
         const Port& port = impl_->descriptor.inputs[input_count - 1 - reverse];
         const ValueTypeId tid = registered_type(port.type);
@@ -887,6 +883,10 @@ bool Interpreter::execute(RawStackFrame& stack, std::string* error) {
             }
         }
         cursor = start;
+    }
+    if (output_bytes > stack.byte_capacity - cursor) {
+        set_error(error, "Python row outputs cannot fit after consuming declared inputs");
+        return false;
     }
     size_t popped = 0;
     for (size_t reverse = 0; reverse < input_count; ++reverse) {

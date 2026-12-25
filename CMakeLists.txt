@@ -879,11 +879,12 @@ if(WIN32)
 endif()
 
 # One row built and recorded as a version, apart from the graph that will run it (tools/row_build/row_build.cpp).
-add_executable(nodus_row_build tools/row_build/row_build.cpp)
+add_executable(nodus_row_build tools/row_build/row_build.cpp tools/row_build/python_row.cpp)
 target_include_directories(nodus_row_build PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(nodus_row_build PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
 target_compile_features(nodus_row_build PUBLIC cxx_std_20)
-target_compile_definitions(nodus_row_build PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
+target_compile_definitions(nodus_row_build PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX
+  NODUS_TURING_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/../turing" NODUS_PYTHON="${NODUS_PYTHON_EXECUTABLE}")
 
 # Which graphics card a program's OpenGL uses (tools/host/high_performance_gl.cpp): the fastest, or with this off the
 # primary monitor's.
@@ -1948,6 +1949,16 @@ add_test(NAME python_row_plugin_integration_test
 )
 if(WIN32)
   set_tests_properties(python_row_plugin_integration_test PROPERTIES
+    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:nodus_python_row>"
+  )
+endif()
+add_executable(python_row_results_test tests/python_row_results_test.cpp)
+target_link_libraries(python_row_results_test PRIVATE canvas_tables_static nodus_python_row)
+target_compile_definitions(python_row_results_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" TURING_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/../turing")
+target_compile_features(python_row_results_test PRIVATE cxx_std_20)
+add_test(NAME python_row_results_test COMMAND python_row_results_test)
+if(WIN32)
+  set_tests_properties(python_row_results_test PROPERTIES
     ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:nodus_python_row>"
   )
 endif()
