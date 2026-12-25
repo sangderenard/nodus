@@ -342,14 +342,15 @@ std::optional<bool> rear_rocker(const HouseBuild& h, const std::string& owner) {
 }
 
 std::string rocker_board(const HouseBuild& h, const std::string& owner) {
-    // The lines whose first word is a mains-fed board that build_offices lays as a table of that same identity (the
-    // Resident's supply feeds a table of another name, so its rocker has no board here).
-    for (const char* key : {"map_sheet_motion", "map_panel_order", "map_freight_board", "map_hal_panel"})
+    // The lines whose first word is a mains-fed board that build_offices lays as a table of that same identity, and the
+    // Resident, whose supply feeds its receiver's table.
+    for (const char* key : {"map_sheet_motion", "map_panel_order", "map_freight_board", "map_hal_panel", "map_resident_rack"})
         for (auto& line : h.lines_of(key)) {
             std::string board;
             if (!(line >> std::quoted(board))) continue;
             const auto slash = board.rfind('/');
-            if (slash != std::string::npos && board.compare(0, slash, owner) == 0 && slash == owner.size()) return board;
+            if (slash != std::string::npos && board.compare(0, slash, owner) == 0 && slash == owner.size())
+                return std::string_view(key) == "map_resident_rack" ? board + ".nn_input" : board;
         }
     return {};
 }

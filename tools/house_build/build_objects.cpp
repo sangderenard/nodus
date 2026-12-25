@@ -1123,6 +1123,15 @@ void lay_control_desk(HouseBuild& h) {
         const auto it=std::ranges::find_if(targets,[&](const auto& t){return t.name==board;});
         if (it!=targets.end()) sheet_boards.emplace(board.substr(0,board.rfind('/')),int(it-targets.begin()));
     }
+    // The dyno console's controls are pulsed fields of its card's table, as the sheet machines' buttons are.
+    int dyno_board=-1;
+    for (auto& line : h.lines_of("map_dyno_cell")) {
+        std::string board;
+        line >> std::quoted(board);
+        const auto it=std::ranges::find_if(targets,[&](const auto& t){return t.name==board;});
+        if (it==targets.end()) throw std::runtime_error("The dyno cell's card "+board+" has no controls row");
+        dyno_board=int(it-targets.begin());
+    }
     using namespace studio::machines;
     std::map<std::string,std::string> compute;
     for (auto& line:h.lines_of("map_compute_board")) {
@@ -1178,6 +1187,8 @@ void lay_control_desk(HouseBuild& h) {
         face.field=action; face.board=-1;
         if (found!=sheet_boards.end() && !drag && (action=="start" || action=="pause" || action=="select"))
             face.board=found->second;
+        else if (machine=="dyno_cell_chip:dyno_cell" && dyno_board>=0)
+            face.board=dyno_board;
         else if (machine=="nodus.studio.phong.panel" && compute.contains("nodus.studio.phong.raster")) {
             const int code=action_index(phong_actions,action);
             if(code<0)continue;
@@ -1203,10 +1214,10 @@ void lay_control_desk(HouseBuild& h) {
             if(code<0)continue;
             route(face,"@"+compute.at("nodus.studio.light.panel")+".light_panel_out:"+std::to_string(2+code),std::int64_t(1));
         } else if (machine=="power") {
-            // A rear rocker: a press is a packet to its machine's power board, the latch's switch pin.
+            // A rear rocker: a press moves the contact on its machine's power board.
             const auto board=rocker_board(h,owner);
             if(board.empty() || drag)continue;
-            route(face,"@"+board+".power_latch:switch",std::int32_t(1));
+            route(face,"@"+board+".power_switch:paddle",std::int32_t(1));
         } else if (machine=="blueprint" && !blueprint.empty()) {
             const int code=action_index(blueprint_actions,action);
             if(code<0)continue;
