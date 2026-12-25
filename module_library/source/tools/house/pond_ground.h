@@ -149,6 +149,14 @@ struct GroundSurvey {
 };
 GroundModel survey_model(const GroundSurvey& survey);
 
+// Strata as saved: field by field, the gap after the two materials as zeros. Written whole, the gap would carry
+// whatever memory held, and the same ground would save to different bytes. The layout is the record's own.
+template <class W> void write_strata(W& w, const std::vector<GroundModel::Stratum>& strata) {
+    w(std::uint64_t(strata.size()));
+    for (const auto& s : strata) w(s.depth)(s.material)(s.vein)(std::array<std::uint8_t,6>{})(s.vein_fraction);
+}
+static_assert(sizeof(GroundModel::Stratum) == 24);
+
 // How the ground is seen and stood on: boxes of Walk / Collide's world, each placed by its pose.
 struct GroundFace {
     struct Slab { int pose{}, grass{}; GroundModel::Point center{}, half{}; };
@@ -226,7 +234,9 @@ struct GroundSetup {
         const auto& s = survey;
         w(std::uint8_t(s.present))(s.site)(s.origin)(s.center)(s.dimensions)(s.spacing)(s.intake_radius)(s.porosity)(
             s.strength)(s.pond_area)(std::int32_t(s.leaf_side))(std::int32_t(s.spill_steps))(std::int32_t(s.shores))(
-            s.clocks)(s.kept)(s.strata)(s.lot)(s.lowest);
+            s.clocks)(s.kept);
+        write_strata(w, s.strata);
+        w(s.lot)(s.lowest);
         w(std::uint8_t(s.aquarium.has_value()));
         if (s.aquarium) {
             const auto& a = *s.aquarium;

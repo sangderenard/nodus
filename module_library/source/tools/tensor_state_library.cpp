@@ -94,18 +94,20 @@ void TensorStateLibraryTool::configure(std::uint64_t ram_budget_bytes,
 // Saved state: the row's settings (magic "TSL1", version 3, RAM budget, include_gpu, device budget count, device budgets,
 // then its worker targets and its order port names: the ports a canvas cables, so a loaded library has them again).
 // Version 1 (budgets only) still loads. Version 6 adds each law's levels and the level, routing and time budget numbers;
-// a library that has none of them is written as the version it was before.
+// a library that has none of them is written as the version it was before. Version 7 adds the look-again number, where it is
+// not the usual one. Version 8 adds the levels of the programs that travel in batches, where any has them.
 namespace {
-constexpr std::uint32_t kTensorLibrarySettingsMagic=0x314c5354,kTensorLibrarySettingsVersion=6;
+constexpr std::uint32_t kTensorLibrarySettingsMagic=0x314c5354,kTensorLibrarySettingsVersion=8;
 constexpr std::uint64_t kLongestBudgetNs=3600ull*1000000000ull;   // an hour
 }
 bool TensorStateLibraryTool::serialize(OutputArchive& out) const {
+    std::lock_guard cycle(cycle_mutex_);   // the laws and their numbers; taken before mutex_, as the cycle itself takes them
     std::lock_guard<std::mutex> lock(mutex_);
     auto u32=[&](std::uint32_t v){return out.write(&v,sizeof(v));};
     auto u64=[&](std::uint64_t v){return out.write(&v,sizeof(v));};
     const bool levelled=!level_now_.empty() || law_trial_!=1 || !lean_.empty() || !budget_ns_.empty() ||
         std::ranges::any_of(laws_,[](const auto& law){return !law.second.levels.empty();});
-    const auto version=levelled?kTensorLibrarySettingsVersion:!laws_.empty()?5u:order_replies_.empty()?3u:4u;
+    const auto version=!batch_levels_.empty()?kTensorLibrarySettingsVersion:look_again_!=kLookAgain?7u:levelled?6u:!laws_.empty()?5u:order_replies_.empty()?3u:4u;
     if(!u32(kTensorLibrarySettingsMagic)||!u32(version)||
        !u64(ram_budget_)||!u64(include_gpu_?1:0)||!u64(device_budget_bytes_.size()))return false;
     for(const auto budget:device_budget_bytes_)if(!u64(budget))return false;
@@ -153,6 +155,11 @@ bool TensorStateLibraryTool::serialize(OutputArchive& out) const {
         for(const auto& [target,lean]:lean_)if(!u64(target) || !u32(lean))return false;
         if(!u64(budget_ns_.size()))return false;
         for(const auto& [program,ns]:budget_ns_)if(!u64(program) || !u64(ns))return false;
+    }
+    if(version>=7 && !u32(look_again_))return false;
+    if(version>=8) {
+        if(!u64(batch_levels_.size()))return false;
+        for(const auto& [program,levels]:batch_levels_)if(!u64(program) || !u64(levels))return false;
     }
     return true;
 }
@@ -267,16 +274,29 @@ bool TensorStateLibraryTool::deserialize(InputArchive& in) {
             back_in[program]=ns;
         }
     }
+    std::uint32_t look=kLookAgain;
+    if(version>=7 && (!u32(look) || look>65536))return false;
+    std::map<std::uint64_t,std::uint64_t> batch_levels;
+    if(version>=8) {
+        std::uint64_t held=0;
+        if(!u64(held) || held>1024)return false;
+        for(std::uint64_t i=0;i<held;++i) {
+            std::uint64_t program=0,levels=0;
+            if(!u64(program) || !u64(levels))return false;
+            batch_levels[program]=levels;
+        }
+    }
     configure(ram,std::move(budgets),gpu!=0);
     if(version>=2){
         configure_worker_ports(std::move(targets));
         configure_order_ports(std::move(orders));
     }
     configure_program_targets(std::move(programs));
-    if(!configure_laws(std::move(laws),at_once,patience) || !configure_order_replies(std::move(replies)))return false;
+    if(!configure_laws(std::move(laws),at_once,patience) || !configure_program_levels(std::move(batch_levels)) ||
+       !configure_order_replies(std::move(replies)))return false;
     std::lock_guard lock(cycle_mutex_);
     if(!trial || trial>65536)return false;
-    law_trial_=trial;level_now_=std::move(stripped);lean_=std::move(leans);budget_ns_=std::move(back_in);
+    law_trial_=trial;level_now_=std::move(stripped);lean_=std::move(leans);budget_ns_=std::move(back_in);look_again_=look;
     return true;
 }
 
@@ -321,6 +341,11 @@ void TensorStateLibraryTool::initialize(const ToolInitContext& ctx) {
 }
 
 void TensorStateLibraryTool::shutdown() {
+    {   // Batches still in hand are this row's own: the last one back stays until the next step returns it to the mint.
+        std::lock_guard<std::mutex> cycle(cycle_mutex_);
+        for(const auto batch:batches_)nodus_tensor_destroy(batch);
+        batches_.clear();
+    }
     std::lock_guard<std::mutex> lock(mutex_);
     if(!library_)return;
     if(inflight_gpu_loans_){
@@ -354,6 +379,30 @@ void TensorStateLibraryTool::record_completion(
     window.count=std::min(window.count+1,window.total.size());
 }
 
+namespace {
+// The line through answers that each left with `ahead` orders before it and were away `total`: `alone` is the time with
+// none ahead (the trip and the work), `each` what every order ahead adds. A worker with many threads adds little, one that
+// takes them one by one adds its whole time. Where the answers cannot tell the two apart (all left with the same number
+// ahead), every order ahead is read as costing a whole one.
+struct WaitLine {long double alone=0,each=0;};
+WaitLine wait_line(const std::array<std::uint64_t,8>& aheads,const std::array<std::uint64_t,8>& totals,std::size_t count) {
+    if(!count)return {};
+    long double ahead=0,total=0,spread=0,together=0;
+    for(std::size_t i=0;i<count;++i) {
+        ahead+=static_cast<long double>(aheads[i]);
+        total+=static_cast<long double>(totals[i]);
+    }
+    ahead/=static_cast<long double>(count);total/=static_cast<long double>(count);
+    for(std::size_t i=0;i<count;++i) {
+        const long double from=static_cast<long double>(aheads[i])-ahead;
+        spread+=from*from;
+        together+=from*(static_cast<long double>(totals[i])-total);
+    }
+    long double each=spread>0?together/spread:total/(ahead+1);
+    each=std::min(std::max(each,static_cast<long double>(0)),total);
+    return {std::max(total-each*ahead,static_cast<long double>(0)),each};
+}
+}
 std::optional<TensorStateLibraryTool::DevicePerformance>
 TensorStateLibraryTool::device_performance(std::size_t device) const {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -377,12 +426,12 @@ TensorStateLibraryTool::device_performance(std::size_t device) const {
 void TensorStateLibraryTool::record_work_completion(
     ExecutionApi api,std::size_t device,std::uint64_t program,
     std::uint64_t lanes,std::uint64_t lease_ns,
-    std::uint64_t dispatch_ns,std::uint64_t total_ns){
+    std::uint64_t dispatch_ns,std::uint64_t total_ns,std::uint64_t ahead,bool fresh,std::uint64_t level){
     if(!program||!lanes)return;
     std::lock_guard<std::mutex> lock(mutex_);
     if(!library_||
        (api==ExecutionApi::Vulkan&&device>=library_->device_count()))return;
-    const WorkKey key{api,device,program,lanes};
+    const WorkKey key{api,device,program,lanes,level};
     if(!work_windows_.contains(key)&&work_windows_.size()>=1024){
         auto oldest=std::min_element(work_windows_.begin(),work_windows_.end(),
             [](const auto& a,const auto& b){
@@ -391,6 +440,8 @@ void TensorStateLibraryTool::record_work_completion(
         work_windows_.erase(oldest);
     }
     auto& window=work_windows_[key];
+    if(fresh)window={};   // what was known here is old
+    window.ahead[window.next]=ahead;
     window.lease[window.next]=lease_ns;
     window.dispatch[window.next]=dispatch_ns;
     window.total[window.next]=total_ns;
@@ -403,12 +454,15 @@ void TensorStateLibraryTool::record_work_completion(
 
 std::optional<TensorStateLibraryTool::WorkPerformance>
 TensorStateLibraryTool::work_performance(ExecutionApi api,std::size_t device,
-    std::uint64_t program,std::uint64_t lanes) const {
+    std::uint64_t program,std::uint64_t lanes,std::uint64_t level) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    const auto found=work_windows_.find({api,device,program,lanes});
+    const auto found=work_windows_.find({api,device,program,lanes,level});
     if(found==work_windows_.end())return {};
     const auto& window=found->second;
     WorkPerformance result{};result.samples=window.count;
+    const auto line=wait_line(window.ahead,window.total,window.count);
+    result.alone_ns=static_cast<std::uint64_t>(line.alone);
+    result.each_ns=static_cast<std::uint64_t>(line.each);
     for(std::size_t i=0;i<window.count;i++){
         result.average_lease_ns+=window.lease[i]/window.count;
         result.average_dispatch_ns+=window.dispatch[i]/window.count;
@@ -696,9 +750,18 @@ bool TensorStateLibraryTool::configure_laws(std::vector<Law> laws,std::uint32_t 
     }
     std::lock_guard lock(cycle_mutex_);
     laws_=std::move(named);law_at_once_=at_once;law_patience_ms_=patience_ms;
-    law_timings_.clear();whole_only_.clear();
-    std::erase_if(level_now_,[&](const auto& entry){return entry.first && !laws_.contains(entry.first);});
-    std::erase_if(budget_ns_,[&](const auto& entry){return entry.first && !laws_.contains(entry.first);});
+    law_timings_.clear();whole_only_.clear();cut_since_.clear();passed_.clear();
+    std::erase_if(level_now_,[&](const auto& entry){return entry.first && !has_levels_locked(entry.first);});
+    std::erase_if(budget_ns_,[&](const auto& entry){return entry.first && !has_levels_locked(entry.first);});
+    return true;
+}
+bool TensorStateLibraryTool::configure_program_levels(std::map<std::uint64_t,std::uint64_t> levels) {
+    std::lock_guard lock(cycle_mutex_);
+    if(std::ranges::any_of(levels,[&](const auto& entry){return !entry.first || !entry.second || entry.second>work::LawLevel::kMost ||
+           laws_.contains(entry.first);}))return false;   // a law's levels are its record's
+    batch_levels_=std::move(levels);
+    std::erase_if(level_now_,[&](const auto& entry){return entry.first && !has_levels_locked(entry.first);});
+    std::erase_if(budget_ns_,[&](const auto& entry){return entry.first && !has_levels_locked(entry.first);});
     return true;
 }
 bool TensorStateLibraryTool::law_only(std::uint64_t program) const {
@@ -708,7 +771,7 @@ bool TensorStateLibraryTool::law_only(std::uint64_t program) const {
 
 // ---- Levels and routing numbers ------------------------------------------------------------------------------------
 bool TensorStateLibraryTool::set_level_locked(std::uint64_t program,std::uint64_t level) {
-    if((program && !laws_.contains(program)) || level>work::LawLevel::kMost)return false;
+    if((program && !has_levels_locked(program)) || level>work::LawLevel::kMost)return false;
     if(level)level_now_[program]=level;
     else level_now_.erase(program);
     return true;
@@ -735,11 +798,14 @@ bool TensorStateLibraryTool::set_route_locked(std::uint64_t target,std::uint64_t
         if(target || !value || value>3600000)return false;
         law_patience_ms_=std::uint32_t(value);return true;
     case RouteNumber::Lean:
-        if(!law_target(target) || !value || value>1000000 ||
+        if(!value || value>1000000 ||
            std::find(worker_targets_.begin(),worker_targets_.end(),target)==worker_targets_.end())return false;
         if(value==1000)lean_.erase(target);
         else lean_[target]=std::uint32_t(value);
         return true;
+    case RouteNumber::LookAgain:
+        if(target || value>65536)return false;
+        look_again_=std::uint32_t(value);return true;
     }
     return false;
 }
@@ -747,18 +813,26 @@ bool TensorStateLibraryTool::set_route(std::uint64_t target,RouteNumber which,st
     std::lock_guard lock(cycle_mutex_);
     return set_route_locked(target,static_cast<std::uint64_t>(which),value);
 }
-// The level an order of a law leaves at: as far as its program is stripped now (the program's own number, else the one
-// for every law), no further than the order's own work packet allows or the law's record lists.
+// The furthest an order can be stripped: what its own work packet allows, and what the law's record lists or the program
+// was declared to have.
+std::uint64_t TensorStateLibraryTool::deepest_level_locked(const WorkPacket& packet) const {
+    if(!packet[7])return 0;
+    if(const auto law=laws_.find(packet[6]);law!=laws_.end())return std::min(packet[7],std::uint64_t(law->second.levels.size()));
+    const auto batch=batch_levels_.find(packet[6]);
+    return batch==batch_levels_.end()?0:std::min(packet[7],batch->second);
+}
+// The level an order leaves at: as far as its program is stripped now (the program's own number, else the one for every
+// program), no further than it can be.
 std::uint64_t TensorStateLibraryTool::order_level_locked(const WorkPacket& packet) const {
-    const auto law=laws_.find(packet[6]);
-    if(law==laws_.end() || !packet[7] || law->second.levels.empty())return 0;
+    const auto deepest=deepest_level_locked(packet);
+    if(!deepest)return 0;
     auto now=level_now_.find(packet[6]);
     if(now==level_now_.end())now=level_now_.find(0);
     if(now==level_now_.end())return 0;
-    return std::min({now->second,packet[7],std::uint64_t(law->second.levels.size())});
+    return std::min(now->second,deepest);
 }
 bool TensorStateLibraryTool::set_budget_locked(std::uint64_t program,std::uint64_t ns) {
-    if((program && !laws_.contains(program)) || ns>kLongestBudgetNs)return false;
+    if((program && !has_levels_locked(program)) || ns>kLongestBudgetNs)return false;
     if(ns)budget_ns_[program]=ns;
     else budget_ns_.erase(program);
     return true;
@@ -776,39 +850,92 @@ std::uint64_t TensorStateLibraryTool::budget_now(std::uint64_t program) const {
 // Under a budget an order leaves at the least stripped level its worker is expected to give it back in time. `level`
 // and `target` come in as the Level number and the choice of worker at that level leave them. While that worker's own
 // answers at the level say one more order would be back later than the budget, the order is cut one level further, as
-// far as its work packet allows and its law lists, and the worker is chosen again for that level. A level the worker
+// far as deepest_level_locked says, and the worker is chosen again for that level. A level the worker
 // has not yet answered is where this stops: it is tried before anything is cut further, so nothing is cut on no
-// knowledge. A worker that runs this program whole only is left as it is. Nothing is remembered: the next order is
-// weighed afresh, so orders leave whole again as soon as the worker is expected back in time.
+// knowledge. A worker that runs this program whole only is left as it is. The next order is weighed afresh, so orders
+// cut because many were out leave whole again as those come back. Orders cut because the worker itself was slow leave no
+// new answers at the level they were cut from: look_again_locked is what finds out that it is quick again.
 void TensorStateLibraryTool::budget_level_locked(const WorkPacket& packet,std::uint64_t& level,std::uint64_t& target) {
-    const auto law=laws_.find(packet[6]);
+    const auto deepest=deepest_level_locked(packet);
     auto budget=budget_ns_.find(packet[6]);
     if(budget==budget_ns_.end())budget=budget_ns_.find(0);
-    if(law==laws_.end() || budget==budget_ns_.end())return;
-    const auto deepest=std::min(packet[7],std::uint64_t(law->second.levels.size()));
-    while(level<deepest && law_target(target)) {
+    if(!deepest || budget==budget_ns_.end())return;
+    while(level<deepest && target && law_target(target)==laws_.contains(packet[6])) {
         const std::pair<std::uint64_t,std::uint64_t> whole_key{target,packet[6]};
         if(whole_only_.contains(whole_key))return;
-        const LawKey key{target,packet[6],level};
-        const auto own=law_timings_.find(key);
-        if(own==law_timings_.end() || !own->second.count)return;
+        if(law_target(target)) {
+            const LawKey key{target,packet[6],level};
+            const auto own=law_timings_.find(key);
+            if(own==law_timings_.end() || !own->second.count)return;
+        } else if(!work_performance(ExecutionApi::Volunteer,target==kCpuTarget?kCpuTarget:target-1,packet[6],packet[2],level))return;
         const auto at=target;
         const auto out=static_cast<std::uint64_t>(std::count_if(sent_at_.begin(),sent_at_.end(),
             [at](const auto& work){return work.second.target==at;}));
-        if(law_wait_locked(target,packet[6],level,out).ns<=budget->second)return;
+        if(law_wait_locked(target,packet[6],level,out,packet[2]).ns<=budget->second)return;
         ++level;
         if(!packet[5])target=choose_target_locked(packet[6],packet[2],level);
     }
 }
-// What the answers of one law worker say of one more order sent to it now. Each answer kept is how many orders were out
-// at that worker ahead of it when it left, and how long it was away. The line through them gives `alone`, the time with
-// none ahead (the trip and the work), and `each`, what every order ahead adds: a worker with many threads adds little,
-// one that takes them one by one adds its whole time. Where the answers cannot tell the two apart (all left with the
-// same number ahead), every order ahead is read as costing a whole one, as the rule read before. A level not yet
-// answered is read as the nearest level stripped less that has been: stripping does not make work slower.
+// What is measured only by sending work grows old where no work goes. Once `look_again_` orders in a row have passed over
+// a worker, the next one goes to it; once as many in a row have been cut for the budget at a worker, the next one leaves
+// it one level less cut. The answer replaces what was known there, so one look is enough to
+// change the choice, and a worker that is still slow costs one order in so many. `least` is the level the Level number
+// alone gives: a look never undoes that. 0 never looks.
+bool TensorStateLibraryTool::look_again_locked(const WorkPacket& packet,std::uint64_t least,std::uint64_t& level,std::uint64_t& target) const {
+    if(!look_again_ || !target)return false;
+    if(const auto other=passed_over_locked(packet,target)) {
+        target=other;
+        return true;
+    }
+    const std::pair<std::uint64_t,std::uint64_t> key{target,packet[6]};
+    const auto cut=cut_since_.find(key);
+    if(level<=least || cut==cut_since_.end() || cut->second<look_again_)return false;
+    --level;
+    return true;
+}
+// The worker an order is to go to in place of `target` because so many orders in a row passed it over, or 0. Law workers
+// are weighed against law workers, and the workers a batch goes to against each other.
+std::uint64_t TensorStateLibraryTool::passed_over_locked(const WorkPacket& packet,std::uint64_t target) const {
+    const auto allowed=program_targets_.find(packet[6]);
+    if(!look_again_ || !target || packet[5] || allowed==program_targets_.end())return 0;
+    for(const auto other:allowed->second) {
+        const std::pair<std::uint64_t,std::uint64_t> key{other,packet[6]};
+        const auto passed=passed_.find(key);
+        if(other==target || law_target(other)!=law_target(target) || passed==passed_.end() || passed->second<look_again_ ||
+           law_full_.contains(other) || (remote_target(other) && !ready_remote_workers_.contains(other)) ||
+           (other!=kCpuTarget && !remote_target(other) && !law_target(other) && other>device_count()) ||
+           std::find(worker_targets_.begin(),worker_targets_.end(),other)==worker_targets_.end() ||
+           std::ranges::any_of(sent_at_,[other](const auto& work){return work.second.target==other;}))continue;
+        if(const auto silent=law_silent_.find(other);silent!=law_silent_.end() && std::chrono::steady_clock::now()<silent->second)continue;
+        return other;
+    }
+    return 0;
+}
+// An order the library chose a worker for has gone to `target`: the others it could have gone to were passed over.
+void TensorStateLibraryTool::pass_over_locked(const WorkPacket& packet,std::uint64_t target) {
+    if(const auto allowed=program_targets_.find(packet[6]);!packet[5] && allowed!=program_targets_.end())
+        for(const auto other:allowed->second)
+            if(other!=target && law_target(other)==law_target(target))++passed_[{other,packet[6]}];
+    passed_.erase({target,packet[6]});
+}
+// What the answers of one worker say of one more order sent to it now (wait_line). A level not yet answered is read
+// as the nearest level stripped less that has been: stripping does not make work slower.
 TensorStateLibraryTool::LawWait TensorStateLibraryTool::law_wait_locked(
-        std::uint64_t target,std::uint64_t program,std::uint64_t level,std::uint64_t out) const {
+        std::uint64_t target,std::uint64_t program,std::uint64_t level,std::uint64_t out,std::uint64_t lanes) const {
     LawWait wait;
+    if(!law_target(target)) {   // the receipts of a worker that takes batches are kept per lane count
+        const auto device=target==kCpuTarget?kCpuTarget:target-1;
+        for(std::uint64_t at=level+1;at--;) {
+            const auto work=work_performance(ExecutionApi::Volunteer,device,program,lanes,at);
+            if(!work || !work->samples)continue;
+            wait.samples=work->samples;wait.alone_ns=work->alone_ns;wait.each_ns=work->each_ns;
+            wait.work_ns=work->average_dispatch_ns;
+            wait.ns=static_cast<std::uint64_t>(static_cast<long double>(work->alone_ns)+
+                static_cast<long double>(work->each_ns)*static_cast<long double>(out));
+            break;
+        }
+        return wait;
+    }
     auto found=law_timings_.end();
     for(std::uint64_t at=level+1;at-- && found==law_timings_.end();) {
         const LawKey key{target,program,at};
@@ -816,23 +943,10 @@ TensorStateLibraryTool::LawWait TensorStateLibraryTool::law_wait_locked(
     }
     if(found==law_timings_.end())return wait;
     const auto& timing=found->second;
-    const auto count=static_cast<long double>(timing.count);
-    long double ahead=0,total=0,work=0;
-    for(std::size_t i=0;i<timing.count;++i) {
-        ahead+=static_cast<long double>(timing.ahead[i]);
-        total+=static_cast<long double>(timing.total[i]);
-        work+=static_cast<long double>(timing.work[i]);
-    }
-    ahead/=count;total/=count;work/=count;
-    long double spread=0,together=0;
-    for(std::size_t i=0;i<timing.count;++i) {
-        const long double from=static_cast<long double>(timing.ahead[i])-ahead;
-        spread+=from*from;
-        together+=from*(static_cast<long double>(timing.total[i])-total);
-    }
-    long double each=spread>0?together/spread:total/(ahead+1);
-    each=std::min(std::max(each,static_cast<long double>(0)),total);
-    const long double alone=std::max(total-each*ahead,static_cast<long double>(0));
+    long double work=0;
+    for(std::size_t i=0;i<timing.count;++i)work+=static_cast<long double>(timing.work[i]);
+    work/=static_cast<long double>(timing.count);
+    const auto [alone,each]=wait_line(timing.ahead,timing.total,timing.count);
     wait.samples=timing.count;
     wait.alone_ns=static_cast<std::uint64_t>(alone);
     wait.each_ns=static_cast<std::uint64_t>(each);
@@ -840,12 +954,12 @@ TensorStateLibraryTool::LawWait TensorStateLibraryTool::law_wait_locked(
     wait.ns=static_cast<std::uint64_t>(alone+each*static_cast<long double>(out));
     return wait;
 }
-void TensorStateLibraryTool::tell_locked(std::uint64_t target,std::uint64_t program,std::uint64_t level) {
+void TensorStateLibraryTool::tell_locked(std::uint64_t target,std::uint64_t program,std::uint64_t level,std::uint64_t lanes) {
     WorkerState state;
     state.target=target;state.program=program;state.level=level;
     state.out=static_cast<std::uint64_t>(std::count_if(sent_at_.begin(),sent_at_.end(),
         [target](const auto& work){return work.second.target==target;}));
-    const auto wait=law_wait_locked(target,program,level,state.out);
+    const auto wait=law_wait_locked(target,program,level,state.out,lanes);
     state.samples=wait.samples;state.alone_ns=wait.alone_ns;state.each_ns=wait.each_ns;
     state.work_ns=wait.work_ns;state.wait_ns=wait.ns;
     auto now=level_now_.find(program);
@@ -883,7 +997,9 @@ void TensorStateLibraryTool::send_laws_locked(ToolStackContext& context) {
         const auto law=laws_.find(packet[6]);
         std::uint64_t stripped=order_level_locked(packet);
         std::uint64_t target=law==laws_.end()?0:packet[5]?packet[5]:choose_target_locked(packet[6],packet[2],stripped);
+        const auto least=stripped;
         budget_level_locked(packet,stripped,target);   // further, where a time budget asks it
+        const bool look=look_again_locked(packet,least,stripped,target);
         const auto port=std::find(worker_targets_.begin(),worker_targets_.end(),target);
         if(!law_target(target) || port==worker_targets_.end() || law_full_.contains(target)){++at;continue;}
         // The level it leaves at, and with it which of the law's inputs go and which of its outputs come back.
@@ -925,7 +1041,11 @@ void TensorStateLibraryTool::send_laws_locked(ToolStackContext& context) {
         outstanding_[packet[3]]=packet;
         const auto ahead=static_cast<std::uint64_t>(std::count_if(sent_at_.begin(),sent_at_.end(),
             [target](const auto& work){return work.second.target==target;}));
-        sent_at_[packet[3]]={now,target,level,ahead};
+        sent_at_[packet[3]]={now,target,level,ahead,look};
+        if(look)cut_since_[whole_key]=0;
+        else if(stripped>least)++cut_since_[whole_key];
+        else cut_since_.erase(whole_key);
+        pass_over_locked(packet,target);
         at=work_queue_.erase(at);
     }
 }
@@ -982,6 +1102,7 @@ void TensorStateLibraryTool::take_law_answer_locked(std::uint64_t token) {
             record_work_completion(ExecutionApi::Volunteer,target-1,packet[6],packet[2],0,std::uint64_t(answer.ms*1e6),total);
             const LawKey key{target,packet[6],level};
             auto& timing=law_timings_[key];
+            if(sent->second.look)timing={};   // sent to look again: what was known here is old
             timing.ahead[timing.next]=sent->second.ahead;
             timing.total[timing.next]=total;
             timing.work[timing.next]=std::uint64_t(answer.ms*1e6);
@@ -996,7 +1117,7 @@ void TensorStateLibraryTool::take_law_answer_locked(std::uint64_t token) {
     law_again_.erase(answer.id);said_late_.erase(answer.id);
     sent_at_.erase(sent);
     outstanding_.erase(answer.id);
-    if(measured)tell_locked(target,packet[6],level);
+    if(measured)tell_locked(target,packet[6],level,packet[2]);
 }
 
 std::string TensorStateLibraryTool::device_name(std::size_t device) const {
@@ -1007,15 +1128,13 @@ std::string TensorStateLibraryTool::device_name(std::size_t device) const {
     return status.device.name;
 }
 
-// Rule 1, by the library's metrics: the device whose measured completions of this program at this lane count are
-// fastest (work_performance, which the job rows record), else its device-level measure, weighted by the work already
-// sent to it; an unmeasured device counts as fast, so it is measured. Returns device + 1, or 0 with no device.
-//
-// A law worker is weighed by when one more order sent to it now is expected back (law_wait_locked), in the same ns:
-// the order goes where it is done soonest, so a worker a long trip away gets work only once those nearer are deep
-// enough in their own. One that has not yet answered this work is tried first, with `law_trial_` orders: until it
-// answers, nothing says it is not the slowest, so beyond those it is taken only when no measured worker can take the
-// order. `level` is the level the order would leave at.
+// Rule 1, by the library's metrics: every worker is weighed by when one more order sent to it now is expected back, in ns,
+// and the order goes where it is done soonest, so a worker a long trip away gets work only once those nearer are deep
+// enough in their own. For a law worker that is law_wait_locked; for a device, the CPU or a remote lane its completions of
+// this program at this lane count (work_performance: its receipts, else what the job rows record, else the device's own).
+// One that has not yet answered this work is tried first, with `law_trial_` orders: until it answers, nothing says it is
+// not the slowest, so beyond those it is taken only when no measured worker can take the order. `lean_` scales what is
+// expected of a worker. `level` is the level the order would leave at. Returns the target, or 0 with none.
 std::uint64_t TensorStateLibraryTool::choose_target_locked(std::uint64_t program,std::uint64_t lanes,std::uint64_t level) {
     const std::size_t devices=device_count();
     if(inflight_by_device_.size()<devices)inflight_by_device_.resize(devices,0);
@@ -1038,30 +1157,29 @@ std::uint64_t TensorStateLibraryTool::choose_target_locked(std::uint64_t program
         // A transport lane offers one native loan at a time.
         if(remote && queued)continue;
         if(law && queued>=law_at_once_)continue;
-        long double score=0;
+        std::optional<long double> expected;   // ns until one more order is back, where anything is known of it
+        const auto line=[&](std::uint64_t alone,std::uint64_t each) {
+            expected=static_cast<long double>(alone)+static_cast<long double>(each)*static_cast<long double>(queued);
+        };
         if(law) {
             const std::pair<std::uint64_t,std::uint64_t> whole_key{target,program};
-            const auto wait=law_wait_locked(target,program,whole_only_.contains(whole_key)?0:level,queued);
-            if(wait.samples) {
-                const auto lean=lean_.find(target);
-                score=static_cast<long double>(wait.ns)*(lean==lean_.end()?1000:lean->second)/1000+1;
-            } else if(queued<law_trial_)score=static_cast<long double>(queued)+1;
-            else score=1e15L+static_cast<long double>(queued);   // its trial is out: after every measured worker
+            const auto wait=law_wait_locked(target,program,whole_only_.contains(whole_key)?0:level,queued,lanes);
+            if(wait.samples)expected=static_cast<long double>(wait.ns);
         } else {
-            // An exact completion measures end-to-end turnaround (including device
-            // queue wait); the number already assigned estimates the extra wait.
-            // Explore an unmeasured idle eligible target before preferring a measured one.
-            std::uint64_t average=0;
-            if(const auto work=program?work_performance(ExecutionApi::Volunteer,device,program,lanes):std::nullopt;
-               work&&work->samples)average=work->average_total_ns;
+            if(const auto wait=program?law_wait_locked(target,program,level,queued,lanes):LawWait{};
+               wait.samples)expected=static_cast<long double>(wait.ns);
             else if(!cpu && !remote){
                 if(const auto work=program?work_performance(ExecutionApi::Vulkan,device,program,lanes):std::nullopt;
-                   work&&work->samples)average=work->average_total_ns;
-                else if(const auto perf=device_performance(device);perf&&perf->samples)average=perf->average_total_ns;
+                   work&&work->samples)line(work->alone_ns,work->each_ns);
+                else if(const auto perf=device_performance(device);perf&&perf->samples)line(perf->average_total_ns,perf->average_total_ns);
             }
-            // An unmeasured busy lane must yield to an unmeasured idle lane.
-            score=(static_cast<long double>(queued)+1)*(static_cast<long double>(average)+1);
         }
+        long double score=0;
+        if(expected) {
+            const auto lean=lean_.find(target);
+            score=*expected*(lean==lean_.end()?1000:lean->second)/1000+1;
+        } else if(queued<law_trial_)score=static_cast<long double>(queued)+1;
+        else score=1e15L+static_cast<long double>(queued);   // its trial is out: after every measured worker
         // A worker that let work go unanswered is the last choice until its silence is over or it answers.
         if(const auto silent=law_silent_.find(target);silent!=law_silent_.end() && std::chrono::steady_clock::now()<silent->second)
             score=(score+1)*1e12L;
@@ -1081,12 +1199,16 @@ void TensorStateLibraryTool::fill_and_settle_locked(std::vector<std::uint64_t>& 
     for(std::size_t s=0;s<slots;++s){
         std::uint64_t* slot=&words[s*kSlotWords];
         if(slot[0]!=kSlotReceipt)continue;
-        const std::uint64_t* receipt=slot+1;  // the job row's U64[9]: status, device, ..., work id at 4, ok at 8
+        const std::uint64_t* receipt=slot+1;  // the job row's U64[9]: status, device, ..., work id at 4, ok at 8; then the level
         const auto found=outstanding_.find(receipt[4]);
         if(found!=outstanding_.end()){
             const auto sent=sent_at_.find(receipt[4]);
             const auto target=sent!=sent_at_.end()?sent->second.target:found->second[5];
             const auto device=target==kCpuTarget?kCpuTarget:target-1;
+            // Its time is kept under the level it ran at, which is the worker's to say, not under the one it left at.
+            const auto ran=std::min(receipt[9],sent==sent_at_.end()?0:sent->second.level);
+            const auto packet=found->second;
+            bool measured=false;
             if(remote_target(target) && (receipt[1]!=device || receipt[2]!=found->second[2] || receipt[5]!=found->second[1])) {
                 std::fill(slot,slot+kSlotWords,0);continue;
             }
@@ -1102,7 +1224,9 @@ void TensorStateLibraryTool::fill_and_settle_locked(std::vector<std::uint64_t>& 
                     static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                         std::chrono::steady_clock::now()-sent->second.when).count());
                 record_work_completion(ExecutionApi::Volunteer,device,found->second[6],found->second[2],
-                                       receipt[6],receipt[7],remote_target(target)?observed:std::max(receipt[3],observed));
+                                       receipt[6],receipt[7],remote_target(target)?observed:std::max(receipt[3],observed),
+                                       sent==sent_at_.end()?0:sent->second.ahead,sent!=sent_at_.end() && sent->second.look,ran);
+                measured=batch_levels_.contains(packet[6]);
             }
             else if (receipt[0] == kTerminalWorkFailure) ++failed_;
             else{++retried_;work_queue_.push_front(found->second);}
@@ -1118,6 +1242,7 @@ void TensorStateLibraryTool::fill_and_settle_locked(std::vector<std::uint64_t>& 
                              static_cast<unsigned long long>(receipt[4]),static_cast<unsigned long long>(receipt[0]));
             sent_at_.erase(receipt[4]);
             outstanding_.erase(found);
+            if(measured)tell_locked(target,packet[6],ran,packet[2]);
         }
         std::fill(slot,slot+kSlotWords,0);
     }
@@ -1125,7 +1250,8 @@ void TensorStateLibraryTool::fill_and_settle_locked(std::vector<std::uint64_t>& 
         std::uint64_t* slot=&words[s*kSlotWords];
         if(slot[0]!=kSlotNull)continue;
         auto selected=work_queue_.begin();
-        std::uint64_t target{};
+        std::uint64_t target{},level=0,least=0;
+        bool look=false;
         for(;selected!=work_queue_.end();++selected) {
             const auto& candidate=*selected;
             if(law_only(candidate[6]) || law_target(candidate[5]))continue;   // these leave with their tensors, not in a batch
@@ -1133,8 +1259,13 @@ void TensorStateLibraryTool::fill_and_settle_locked(std::vector<std::uint64_t>& 
             // program whose lane has departed or is busy must not block an
             // unrelated locally executable program behind its pending work.
             if(std::find_if(work_queue_.begin(),selected,[&](const auto& earlier){return earlier[6]==candidate[6];})!=selected)continue;
-            target=candidate[5]?candidate[5]:choose_target_locked(candidate[6],candidate[2]);
+            // The level it is to run at: as law orders are cut (send_laws_locked), for a program that has levels here.
+            const bool cuts=batch_levels_.contains(candidate[6]);
+            level=least=cuts?order_level_locked(candidate):0;
+            target=candidate[5]?candidate[5]:choose_target_locked(candidate[6],candidate[2],level);
             if(law_target(target)){target=0;continue;}
+            if(cuts)budget_level_locked(candidate,level,target);
+            look=look_again_locked(candidate,least,level,target);
             if(target && (!remote_target(target) || (ready_remote_workers_.contains(target) &&
                std::none_of(sent_at_.begin(),sent_at_.end(),[target](const auto& work){return work.second.target==target;}))))break;
             target=0;
@@ -1150,13 +1281,22 @@ void TensorStateLibraryTool::fill_and_settle_locked(std::vector<std::uint64_t>& 
         slot[7]=packet[6];  // the program
         // The selected compacted context supplies the actual physical adapter.
         std::fill(slot+VolunteerSlots::kLevel,slot+kSlotWords,0);
+        slot[VolunteerSlots::kLevel]=level;
         if(target!=kCpuTarget && target<=device_identities_.size() && device_identities_[target-1]) {
             const auto& identity=*device_identities_[target-1];
             std::memcpy(&slot[VolunteerSlots::kAdapter],identity.adapter.data(),identity.adapter.size());
             slot[VolunteerSlots::kAdapter+1]=identity.node_mask;
         }
         outstanding_[packet[3]]=packet;
-        sent_at_[packet[3]]={std::chrono::steady_clock::now(),target};
+        const auto ahead=static_cast<std::uint64_t>(std::count_if(sent_at_.begin(),sent_at_.end(),
+            [target](const auto& work){return work.second.target==target;}));
+        sent_at_[packet[3]]={std::chrono::steady_clock::now(),target,level,ahead,look};
+        if(const std::pair<std::uint64_t,std::uint64_t> key{target,packet[6]};batch_levels_.contains(packet[6])) {
+            if(look)cut_since_[key]=0;
+            else if(level>least)++cut_since_[key];
+            else cut_since_.erase(key);
+        }
+        pass_over_locked(packet,target);
         if(target!=kCpuTarget && !remote_target(target)){
             if(inflight_by_device_.size()<target)inflight_by_device_.resize(target,0);
             ++inflight_by_device_[target-1];
@@ -1417,7 +1557,7 @@ bool TensorStateLibraryTool::cycle_step(ToolStackContext& context) {
             ++pin;
         }
     }    if(settled_.size()>4096)settled_.erase(settled_.begin(),settled_.end()-4096);  // nobody is listening
-    // What the answers of this run changed in the library's knowledge of its law workers, for whoever reads it.
+    // What the answers of this run changed in the library's knowledge of its workers, for whoever reads it.
     if(context.row_ports && context.row_ports->publish && workers_pin()>=0)
         while(!told_.empty() && context.row_ports->publish(context.row_ports->host,workers_pin(),&told_.front(),sizeof(WorkerState)))
             told_.pop_front();

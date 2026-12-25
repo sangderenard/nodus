@@ -382,15 +382,17 @@ class GraphInspector:
             return (self.body if linked else self.own), str(self.seen)
 
 
-def may_edit(handler, inspector):
-    """This machine's own browser at the loopback address, never a request the public proxy passed on."""
-    headers = handler.headers
+def at_home(headers):
+    """This machine's own programs and pages at the loopback address, never a request the public proxy passed on."""
     host = (headers.get("Host") or "").rsplit(":", 1)[0]
     origin = headers.get("Origin")
-    if origin is not None and origin.split("://", 1)[-1] != headers.get("Host") and not inspector.edit_anywhere:
+    if origin is not None and origin.split("://", 1)[-1] != headers.get("Host"):
         return False
-    here = host in ("127.0.0.1", "localhost") and not any(headers.get(name) for name in ("X-Forwarded-For", "X-Forwarded-Host", "Forwarded", "Via"))
-    return here or inspector.edit_anywhere
+    return host in ("127.0.0.1", "localhost") and not any(headers.get(name) for name in ("X-Forwarded-For", "X-Forwarded-Host", "Forwarded", "Via"))
+
+
+def may_edit(handler, inspector):
+    return inspector.edit_anywhere or at_home(handler.headers)
 
 
 def change(handler, inspector):

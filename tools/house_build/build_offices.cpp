@@ -26,7 +26,10 @@
 #include "house/rest_rows.h"
 #include "house/signal_relays.h"
 #include "house/house_map.h"
+#include "house/heavens_clouds.h"
+#include "house/heavens_atmosphere.h"
 #include "house/heavens_ephemeris.h"
+#include "house/phong_board.h"
 #include "house/vcr_capture.h"
 #include "house/playback_signals.h"
 #include "house/data_dish.h"
@@ -117,17 +120,6 @@ std::string classed(const std::string& name, const std::string& fields = {}) {
 // A machine with no power model of its own (the network, the Blueprint, the I/O boards): always on. A machine with a
 // supply the house wires to its latch: on at 85 V, off below 60 V, after two turns of good supply.
 Bytes always_on() { return latch_settings(3, 85., 60., 1); }
-Bytes on_mains() { return latch_settings(0, 85., 60., 2); }
-// A power switch row's settings (power_switch.cpp: 'NPSW' v1): the rocker's position, and no volts yet.
-Bytes switch_settings(bool closed) {
-    Bytes b;
-    const auto put = [&](const auto& v) {
-        const auto* p = reinterpret_cast<const std::uint8_t*>(&v);
-        b.insert(b.end(), p, p + sizeof(v));
-    };
-    put(std::uint32_t(0x5753504Eu)); put(std::uint32_t(1)); put(std::uint32_t(closed)); put(0.);
-    return b;
-}
 
 // A machine in a parent canvas, found by its identity when another subsystem laid it, else made.
 struct Machine {
@@ -185,21 +177,35 @@ std::optional<std::string> mains_source(HouseBuild& h,NodusHeadlessGraph* graph,
             }
     return {};
 }
+// The mains of `board`'s machine to the power board of the table `name`: to its switch when it has one, and from there to
+// its latch; else to the latch.
+void wire_mains(HouseBuild& h, const std::string& board, const std::string& name, bool rocker) {
+    const auto port=studio::machines::HousePowerDelivery::port_for(board);
+    const auto source=mains_source(h,h.top,port);
+    if (!source) throw std::runtime_error(board+": no placed mains supply");
+    const auto place="@"+name;
+    const std::string volts="bytes "+std::to_string(sizeof(double))+" slots 2 keep 2";
+    h.cable("@"+*source+".*:"+port+" > "+place+(rocker?".power_switch:line":".power_latch:supply"),volts);
+    if (rocker) h.cable(place+".power_switch:load > "+place+".power_latch:supply",volts+" empty skip");
+}
 // The power board of `table` on the mains of `board`'s machine. That machine's rear rocker, when it has one, is a contact
 // in series on this board: the mains come in on the switch and the latch has its supply past it. A machine with no
 // rocker has its latch on the mains. `table` is `board` unless the machine's supply feeds a table of another name.
 void mains_board(HouseBuild& h, NodusHeadlessGraph* canvas, int table, const std::string& board,
                  const std::vector<std::pair<std::string, Bytes>>& bios, const std::string& name = {}) {
-    const auto port=studio::machines::HousePowerDelivery::port_for(board);
-    const auto source=mains_source(h,h.top,port);
-    if (!source) throw std::runtime_error(board+": no placed mains supply");
-    const auto place="@"+(name.empty()?board:name);
     const auto rocker=rear_rocker(h,owner_of(board));
     if (rocker) h.row(canvas,table,"power_switch",switch_settings(*rocker));
     h.power_board(canvas,table,on_mains(),bios);
-    const std::string volts="bytes "+std::to_string(sizeof(double))+" slots 2 keep 2";
-    h.cable("@"+*source+".*:"+port+" > "+place+(rocker?".power_switch:line":".power_latch:supply"),volts);
-    if (rocker) h.cable(place+".power_switch:load > "+place+".power_latch:supply",volts+" empty skip");
+    wire_mains(h,board,name.empty()?board:name,rocker.has_value());
+}
+// The network players' boards are laid with their switches (build_compute) before the house has its power, so their mains
+// are run here, once the power machines stand.
+void wire_avatar_mains(HouseBuild& h) {
+    for (auto& line : h.lines_of("map_avatar_learning")) {
+        std::string identity, carrier;
+        line >> std::quoted(identity) >> std::quoted(carrier);
+        if (rear_rocker(h,owner_of(carrier))) wire_mains(h,carrier,carrier+"/game controls",true);
+    }
 }
 
 void edge(NodusHeadlessGraph* canvas, int from, int from_contact, int to, int to_contact, const NodusHeadlessFifoConfig& config,
@@ -1462,6 +1468,19 @@ void lay_data_dish(HouseBuild& h) {
     }
     if(h.has("map_avatar_circulation_law"))
         lane("avatar_health",32,32,true,"@clinical_lab/avatar_rack/Circulation.avatar_circulation:health observation",32);
+    // The sky's picture and the clouds', for the live page's sky and the light it gives; each the newest.
+    if(h.has("map_heavens") && h.has("map_heavens_atmosphere")) {
+        lane("sky_texture",sizeof(SkyTexture),1,true,"@Heavens atmosphere.heavens_atmosphere_out:1",1);
+        if(h.has("map_heavens_clouds"))
+            lane("cloud_texture",sizeof(CloudTexture),1,true,"@Heavens clouds.heavens_clouds_out:1",1);
+    }
+    // The Phong machine's switches, for the live page to draw with the shader the house has chosen; the newest.
+    for(auto& line:h.lines_of("map_compute_board")) {
+        std::string board,chip;
+        line>>std::quoted(board)>>std::quoted(chip);
+        if(chip=="nodus.studio.phong.raster")
+            lane("phong_panel",sizeof(PhongPanelState),1,true,"@"+board+".phong_panel:panel",1);
+    }
     // The port's capacity is checked independently for each service by its row.
     // A periodic geometry keyframe is a normal graph turn, even if no input moved.
     for(int pin=0;pin<16;++pin)
@@ -1540,6 +1559,7 @@ void build_offices(HouseBuild& h) {
     lay_wifi(h, read_wifi(h, "map_printer_wifi", "map_printer_wifi_board", {}), "Fabricator switch printer peer");
     lay_wifi(h, read_wifi(h, "map_paper_wifi", "map_paper_wifi_board", "map_paper_laser"), "Fabricator switch office printer peer");
     lay_hal(h);
+    wire_avatar_mains(h);
     lay_freight(h);
     lay_game_events(h);
     lay_player_controls(h);

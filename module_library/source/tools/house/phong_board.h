@@ -177,6 +177,12 @@ inline constexpr int phong_auto_window = 64;   // the most frames the median can
 inline constexpr const char* phong_layer_names[]{"","direct","shadows","specular","skylight","background","sky","blur",
                                                  "optics","glass","emission","lighting"};
 inline constexpr int phong_layer_count = int(sizeof(phong_layer_names)/sizeof(*phong_layer_names));
+// A frame order's levels: what level k drops for speed on top of the levels before it, by the raster row's own pass
+// names. The first drops samples and the lens's blur and keeps the exposure; the next the lamps' and the sun's
+// highlights; the last every shadow, so light then passes through walls. The picture's size is no part of a level. Only a
+// live feed's own draw is stripped: a recorded exposure, a panorama, a still and a view wider than a lens are whole.
+inline constexpr const char* phong_level_drops[]{"msaa,blur","specular","shadows"};
+inline constexpr std::uint64_t phong_levels = sizeof(phong_level_drops)/sizeof(*phong_level_drops);
 // The MARKS switch's positions: what the cartoon shader draws its shade with. `mix` is how much of each of its eight
 // marks (pen strokes, dots, big dots, leopard, cheetah, zebra, tiger, giraffe: spectral-analyzer live_cel.frag.glsl);
 // `by_part` gives each part one mark drawn from the mix, otherwise they lie together; `strength` is how dark they are.
@@ -225,6 +231,8 @@ struct PhongPanelState {
     std::array<double,10> knobs{};
     std::int64_t shader{}, layers{}, marks{};           // the selected lane's
 };
+// The gateway reads this record off its data lane (tools/house_remote.py PHONG_PANEL).
+static_assert(sizeof(PhongPanelState) == 84*sizeof(double));
 inline constexpr double phong_ev_limit = 6., phong_filter_limit = 3.;
 // The LAMP BOUNCE knob: the share of a room's lamp light the live shaders give every facing, as light off the room's
 // own surfaces (Marble Studio Phong has none and does not read it). Where it starts, its top, and one click.

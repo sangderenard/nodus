@@ -38,7 +38,7 @@
 </head>
 <body data-public-game="false">
 <header><h1>Marble Studio</h1><span id="room">Connecting</span></header>
-<div id="browser-live-controls" hidden><button id="browser-live-toggle">Play live (browser shader)</button><label>Shader <select id="browser-live-shader"><option value="studio">Studio Phong</option><option value="base">Base (fast)</option><option value="cartoon">Cartoon</option></select></label><button id="browser-live-return" hidden>Return to recorded</button><span id="browser-live-status" role="status"></span><p id="browser-live-hint" hidden>WASD to move, click the live image to look, E to interact.</p></div>
+<div id="browser-live-controls" hidden><button id="browser-live-toggle">Play live (browser shader)</button><label>Shader <select id="browser-live-shader"><option value="">The house’s</option><option value="studio">Studio Phong</option><option value="base">Base (fast)</option><option value="cartoon">Cartoon</option></select></label><button id="browser-live-return" hidden>Return to recorded</button><span id="browser-live-status" role="status"></span><p id="browser-live-hint" hidden>WASD to move, click the live image to look, E to interact.</p></div>
 <canvas width="1280" height="720" id="view" aria-label="Recorded game transition"></canvas>
 <video id="transition" playsinline muted hidden aria-label="Recorded game transition"></video>
 <div id="panorama-stage"><canvas id="panorama-view" hidden aria-label="Look around the recorded location"></canvas><div id="portal-actions" aria-label="Travel portals" hidden></div></div>
@@ -113,12 +113,16 @@
   const sharedMap=document.querySelector("#shared-map"), mapView=document.querySelector("#map-view");
   const browserPreview=document.querySelector("#browser-preview"), browserPreviewButton=document.querySelector("#browser-preview-toggle");
   let browserPreviewMounted=false,previewStop=null,liveMode=false, liveSession=null, liveStop=null, liveSending=false, liveTimer=null, liveMouse=[0,0], liveActions=0;
-  let liveStateTimer=null, liveRenderer=null, livePose=null, liveFov=62;
+  let liveStateTimer=null, liveRenderer=null, livePose=null, liveFov=62, livePanel=null;
   // One socket carries the live player: controls up, the admitted camera and geometry deltas pushed down.
   // Without it the page keeps the request-per-control path.
   let liveSocket=null, livePlayer=null, livePackets=[], livePacketWaiter=null, liveGeometryAfter=null, liveInputFrame=0;
   function receiveLive(event) {
-    if(typeof event.data==="string")return;
+    if(typeof event.data==="string") {
+      const message=JSON.parse(event.data);
+      if(message.panel){livePanel=message.panel;liveRenderer?.setPanel(livePanel);}
+      return;
+    }
     const view=new DataView(event.data),magic=view.getUint32(0,true);
     if(magic===0x314d4143) {
       if(!liveSession)return;
@@ -263,6 +267,7 @@
     }catch(error){liveStatus.textContent=error.message;}
     finally{if(liveSession===session)liveStateTimer=setTimeout(()=>pollLiveState(session),50);}
   }
+  document.querySelector("#browser-live-shader").addEventListener("change",event=>liveRenderer?.setShader(event.target.value));
   liveButton.addEventListener("click",async event=>{
     previewStop?.();browserPreview.open=false;
     event.stopImmediatePropagation();if(busy||liveMode){liveStatus.textContent="Wait for the current recorded transition to finish before entering live mode.";return;}
@@ -280,6 +285,7 @@
       liveRenderer=await createStudioPhongLiveRenderer({canvas:liveView,request:liveRequest,shader:document.querySelector("#browser-live-shader").value,status:message=>{liveStatus.textContent=message;},onError:error=>{
         disconnectLive();liveStop?.();liveStatus.textContent=error.message;
       }});
+      if(livePanel)liveRenderer.setPanel(livePanel);
       const admission=await request("/api/live/join",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(join)}).then(r=>r.json());
       liveSession=admission.session;
       liveStop=()=>{clearInterval(liveTimer);clearTimeout(liveStateTimer);closeLiveSocket();liveRenderer?.close();liveRenderer=null;livePose=null;liveSession=null;clearLiveInput();liveReturn.hidden=liveTouch.hidden=liveHint.hidden=true;liveMode=false;liveButton.disabled=false;};
