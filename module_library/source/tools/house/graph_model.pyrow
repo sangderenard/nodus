@@ -1,0 +1,9 @@
+NODUSPYROW 2
+MODE INTERPRETED
+TOOL_ID "nodus.graph.model"
+TOOL_NAME "Model of a graph"
+SOURCE "C:/dev/Powershell/nodus/module_library/source/tools/house/graph_model.py"
+MODULE "_nodus_graph_model"
+CALLABLE "think"
+INPUT "record" bytes
+OUTPUT "suggestion" bytes

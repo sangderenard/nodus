@@ -5,7 +5,9 @@
 //   3 a peer cannot ask for anything else: a hook request sent over the link changes nothing and is not answered
 //   4 other tensors still pass over the same link, both ways of looking work at once, and no tensor is left behind
 //   5 sharing and viewing are saved with the canvas
+//   8 what an instance looks at it passes on with its own graph, one step and no further, and never back to whom it shows
 //   6 an instance that restarts from its saved canvas and dials again is looked at again, with no row or cable doubled
+//   7 the page row serves both graphs over HTTP from memory, only shows, and lets the meter go when nobody looks
 #include "nodus_link.h"          // first: winsock2.h before windows.h
 #include "graph_peer.h"
 #include "nodus_headless_abi.h"
@@ -15,6 +17,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -25,6 +28,20 @@ static int failures = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %d %s\n", __LINE__, #c); ++failures; } } while (0)
 
 static std::string text(const fs::path& p) { std::ifstream in(p, std::ios::binary); std::stringstream s; s << in.rdbuf(); return s.str(); }
+// One HTTP exchange, on a thread of its own: status line, headers and body.
+static std::string visit(int port, const std::string& request) {
+    const SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in a{}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = htons(uint16_t(port));
+    std::string got;
+    if (connect(s, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0) {
+        const std::string all = request + " HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        ::send(s, all.data(), int(all.size()), 0);
+        char b[4096];
+        for (int n; (n = ::recv(s, b, sizeof b, 0)) > 0;) got.append(b, size_t(n));
+    }
+    nodus::contracts::platform::close_socket(s);
+    return got;
+}
 static int live_tensors() {
     int n = 0;
     for (uint64_t id = 1; id <= (1u << 16); ++id) { NodusTensorDesc d{}; if (nodus_tensor_describe(id, &d) == NODUS_OK) ++n; }
@@ -105,6 +122,37 @@ int main(int argc, char** argv) {
     std::printf("tensors alive %d, 8 s on %d\n", alive, later);
     CHECK(later <= alive + 6);
 
+    // C, seen by B only, and D, seen by C only: A hears of C and not of D, and B not of itself.
+    {
+        const auto look_at = [&](NodusHeadlessGraph* from, const std::string& id, const char* name, NodusHeadlessGraph* to, const std::string& host_id) {
+            const int32_t p = nodus_headless_open_link_host(to, host_id.c_str(), host_id.c_str(), 0, 0, (work / "link.key").string().c_str());
+            const auto l = nodus::link::new_link_id();
+            const auto t = [&](nodus::link::Channel c) {
+                return nodus::link::sign_ticket(nodus::link::make_ticket(c, nodus::link::Role::Dialer, l, host_id.c_str(), 7, uint64_t(std::time(nullptr)), life), key);
+            };
+            const auto c = t(nodus::link::Channel::Control), k = t(nodus::link::Channel::Bulk);
+            return p > 0 && nodus_headless_register_link_dialer(from, id.c_str(), "127.0.0.1", uint16_t(p), host_id.c_str(), c.data(), k.data(), 5000, 0) &&
+                   nodus_headless_compose_link_tables(from, id.c_str(), 0) && nodus_headless_view_graph(from, id.c_str(), name, 500) && nodus_headless_share_graph(to, host_id.c_str());
+        };
+        NodusHeadlessGraph *c = nodus_headless_create(), *d = nodus_headless_create();
+        const fs::path page_c = work / "c.html", page_d = work / "d.html";
+        CHECK(nodus_headless_graph_report_begin(c, page_c.string().c_str(), "run-c", "C") && nodus_headless_graph_report_begin(d, page_d.string().c_str(), "run-d", "D"));
+        CHECK(table(c, "a table of C") >= 0 && table(d, "a table of D") >= 0);
+        CHECK(look_at(b, "to_c", "Third", c, "c_up") && look_at(c, "to_d", "Fourth", d, "d_up"));
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(25);
+        const auto all = [&](int n) { for (int i = 0; i < n; ++i) { nodus_headless_step(c, 1. / 60.); nodus_headless_step(d, 1. / 60.); run(0.001, never); } };
+        while (std::chrono::steady_clock::now() < end && (text(page).find("a table of C") == std::string::npos || text(page_c).find("a table of D") == std::string::npos)) all(10);
+        for (const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(4); std::chrono::steady_clock::now() < until;) all(10);
+        const auto latest = [&](const fs::path& p) { const auto s = text(p); const auto at = s.rfind("PAGES.push({\"id\""); return at == std::string::npos ? s : s.substr(at, s.find("\n", at) - at); };
+        const std::string of_a = latest(page), of_b = latest(page_b);
+        CHECK(of_a.find("\"via\":\"Second\"") != std::string::npos && of_a.find("{\"name\":\"Third\"") > of_a.find("{\"name\":\"Second\"") && of_a.find("a table of C") != std::string::npos);
+        CHECK(of_a.find("a table of D") == std::string::npos && of_a.find("\"name\":\"First\"") == std::string::npos);
+        CHECK(text(page_c).find("a table of D") != std::string::npos && of_b.find("a table of C") != std::string::npos && of_b.find("a table of D") != std::string::npos);
+        CHECK(of_b.find("{\"name\":\"Second\"") == std::string::npos);
+        nodus_headless_destroy(c);
+        nodus_headless_destroy(d);
+    }
+
     const int32_t cables = nodus_headless_get_edge_count(a), tables = nodus_headless_get_module_count(a);
     CHECK(nodus_headless_save_file(a, (work / "a.nodus.txt").string().c_str()));
     nodus_headless_destroy(a);
@@ -118,8 +166,26 @@ int main(int argc, char** argv) {
     CHECK(nodus_headless_register_link_dialer(a, "down", "127.0.0.1", uint16_t(port), "plain", ct2.data(), bt2.data(), 5000, 0));
     CHECK(nodus_headless_compose_link_tables(a, "down", 0) && nodus_headless_share_graph(a, "down"));
     CHECK(nodus_headless_get_edge_count(a) == cables && nodus_headless_get_module_count(a) == tables);
+    char why[256]{};
+    constexpr int page_port = 47931;
+    CHECK(nodus_headless_serve_graph(a, page_port, why, sizeof why) == tables && nodus_headless_serve_graph(a, page_port, why, sizeof why) == tables);   // again: the same table
     uint64_t counts[16]{};
     CHECK(run(20, [&] { int32_t state = 0; return nodus_headless_link_report("down", &state, counts) && counts[6] >= 3; }));   // answers, not only questions
+    const auto ask = [&](const std::string& request) {
+        auto reply = std::async(std::launch::async, visit, page_port, request);
+        run(10, [&] { return reply.wait_for(std::chrono::seconds(0)) == std::future_status::ready; });
+        return reply.get();
+    };
+    const auto shell = ask("GET /anywhere/graph");
+    CHECK(shell.rfind("HTTP/1.1 200", 0) == 0 && shell.find("const LIVE='api/graph'") != std::string::npos && shell.find("</html>") != std::string::npos);
+    std::string reading;
+    CHECK(run(1, never) || run(20, [&] { reading = ask("GET /api/graph?every=1"); return reading.find("\"peers\":[{\"name\":\"Second\"") != std::string::npos; }));
+    if (reading.find("\"peers\"") == std::string::npos) std::printf("the last reading: %s\n", reading.substr(0, 3000).c_str());
+    CHECK(reading.find("a table of B") != std::string::npos && reading.find("a table of A") != std::string::npos && reading.find("X-Graph-Edit: 0") != std::string::npos);
+    CHECK(ask("GET /api/graph?every=0").rfind("HTTP/1.1 400", 0) == 0 && ask("POST /api/graph").rfind("HTTP/1.1 405", 0) == 0 && ask("GET /etc").rfind("HTTP/1.1 404", 0) == 0);
+    const auto newest = ask("GET /api/graph");
+    const auto from = newest.find("X-Graph-Version: ") + 17;
+    CHECK(from > 17 && ask("GET /api/graph?have=" + newest.substr(from, newest.find("\r", from) - from)).rfind("HTTP/1.1 20", 0) == 0);
 
     CHECK(nodus_headless_save_file(b, (work / "b.nodus.txt").string().c_str()));
     const std::string saved = text(work / "b.nodus.txt");

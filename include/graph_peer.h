@@ -7,6 +7,8 @@
 //   nodus.graph.share   in the send table of the instance looked at: a Look in, the snapshot out. No other request can
 //                       be made through it: it writes the hook requests itself and never passes on a peer's bytes.
 //                       An instance without this row shares nothing
+//                       After its own snapshot it passes on those of the instances this one looks at over links of its
+//                       own, one step and no further, so no graph goes round
 //   nodus.graph.view    in the send table of the instance that looks: sends the Looks, hands the answers to its report
 #include "canvas_timing_snapshot.h"
 #include "common/tensors/abstraction/tensor_abi.h"
@@ -28,6 +30,7 @@ inline constexpr uint32_t kMostSeconds = 600;
 struct Link {
     int32_t here = -1;
     std::array<uint64_t, 9> counts{};
+    std::string via;            // the peer that looks at it and passed it on, whose end and counters these are; empty: this instance
 };
 
 struct Look {
@@ -38,7 +41,7 @@ struct Look {
 };
 static_assert(sizeof(Look) == 24);
 
-enum class Kind { other, look, answer };
+enum class Kind { other, look, answer, passed };
 
 // What an arrived tensor is, by its first bytes. Its contents are checked by whoever reads it.
 inline Kind kind_of(uint64_t handle) {
@@ -48,7 +51,8 @@ inline Kind kind_of(uint64_t handle) {
         d.total_bytes < sizeof(Look) || nodus_tensor_read(handle, 0, head, sizeof(head)) != int64_t(sizeof(head)))
         return Kind::other;
     if (head[0] == kLookMagic && d.total_bytes == sizeof(Look)) return Kind::look;
-    return head[0] == canvas_hook::kResultMagic && head[1] == uint32_t(canvas_hook::Op::TimingSnapshot) ? Kind::answer : Kind::other;
+    if (head[0] != canvas_hook::kResultMagic) return Kind::other;
+    return head[1] == uint32_t(canvas_hook::Op::TimingSnapshot) ? Kind::answer : head[1] == uint32_t(canvas_hook::Op::PeerGraph) ? Kind::passed : Kind::other;
 }
 
 inline bool read_look(uint64_t handle, Look& look) {
@@ -66,6 +70,7 @@ inline uint64_t tensor_of(const void* bytes, size_t size) {
 
 // A peer's newest snapshot as this instance's own hook port gives it (Op::PeerGraph, a = -2, row = which one): a result
 // whose value is how many peers there are, then, when there is that one, its name, the link and its snapshot as it came.
+// The same record goes over a link when it is passed on.
 struct Peer {
     std::string name;
     Link link;
@@ -80,18 +85,24 @@ inline bool encode_peer(const canvas_hook::Result& result, const Peer& peer, std
     if (!canvas_hook::encode_timing_snapshot(inner, peer.snapshot, body)) return false;
     out.clear();
     const auto put = [&](const void* p, size_t n) { const auto* b = static_cast<const uint8_t*>(p); out.insert(out.end(), b, b + n); };
-    const uint32_t name = uint32_t(peer.name.size());
+    const uint32_t name = uint32_t(peer.name.size()), via = uint32_t(peer.link.via.size());
     put(&result, sizeof(result)); put(&name, 4); put(&peer.link.here, 4); put(peer.link.counts.data(), sizeof(peer.link.counts));
+    put(&via, 4); put(peer.link.via.data(), via);
     put(peer.name.data(), name); put(body.data(), body.size());
     return true;
 }
 inline bool decode_peer(const uint8_t* bytes, size_t length, Peer& peer) {
     size_t at = sizeof(canvas_hook::Result);
-    uint32_t name = 0;
-    if (length < at + 8 + sizeof(peer.link.counts)) return false;
+    uint32_t name = 0, via = 0;
+    if (length < at + 12 + sizeof(peer.link.counts)) return false;
     std::memcpy(&name, bytes + at, 4); std::memcpy(&peer.link.here, bytes + at + 4, 4);
     std::memcpy(peer.link.counts.data(), bytes + at + 8, sizeof(peer.link.counts));
     at += 8 + sizeof(peer.link.counts);
+    std::memcpy(&via, bytes + at, 4);
+    at += 4;
+    if (via > length - at) return false;
+    peer.link.via.assign(reinterpret_cast<const char*>(bytes + at), via);
+    at += via;
     if (name > length - at) return false;
     peer.name.assign(reinterpret_cast<const char*>(bytes + at), name);
     canvas_hook::Result inner;

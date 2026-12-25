@@ -1,7 +1,7 @@
 // graph_share: lets the peer of a link look at this graph (graph_peer.h), and do nothing else. It stands above the
 // link's bulk send row. Ports: "looks" in, "ask" out to the canvas's hook port, "answers" in from it. A Look becomes at
 // most two requests this row writes itself: listen to the paths for a while, and one TimingSnapshot. The snapshot goes on
-// the stack, for the send row. Looks that arrive while one is being answered are answered by it: the newest is enough.
+// the stack, for the send row, and after it, one at a time, those of the instances this one looks at itself. Looks that arrive while one is being answered are answered by it: the newest is enough.
 #include "graph_peer.h"
 #include "tool_api.h"
 #include "value_types.h"
@@ -44,7 +44,9 @@ public:
             nodus_tensor_destroy(h);
         }
         // One snapshot at a time, and two places free, so a request is never half made.
-        if (wanted_ && !asked_ && ports->can_publish(ports->host, 1, 2)) {
+        if (passing_ >= 0 && !asked_ && ports->can_publish(ports->host, 1, 1))
+            asked_ = ask(ports, hook::request(hook::Op::PeerGraph, look_.tag, -1, passing_, -3, -1, "", nullptr, 0));
+        if (wanted_ && passing_ < 0 && !asked_ && ports->can_publish(ports->host, 1, 2)) {
             if (look_.seconds)   // unnamed: it lengthens whatever listening is on and never restarts another viewer's
                 ask(ports, hook::request(hook::Op::MeterEdges, 0, -1, -1, int32_t(look_.seconds * 60), -1, "", nullptr, 0));
             asked_ = ask(ports, hook::timing_request(look_.tag, true, look_.seconds != 0, true));
@@ -60,8 +62,13 @@ public:
             hook::Result head;
             const bool read = nodus_tensor_read(h, 0, &head, sizeof(head)) == int64_t(sizeof(head));
             const bool snapshot = read && head.op == uint32_t(hook::Op::TimingSnapshot);
-            if (snapshot) asked_ = false;
-            if (snapshot && head.status == 1 && raw_stack_push_abstract_tensor(stack, {h})) return;
+            const bool passed = read && head.op == uint32_t(hook::Op::PeerGraph) && passing_ >= 0;
+            NodusTensorDesc d{};
+            const bool full = passed && nodus_tensor_describe(h, &d) == NODUS_OK && d.total_bytes > sizeof(head);
+            if (snapshot || passed) asked_ = false;
+            if (snapshot) passing_ = 0;
+            else if (passed) passing_ = head.status == 1 && passing_ + 1 < head.value ? passing_ + 1 : -1;
+            if ((snapshot || full) && head.status == 1 && raw_stack_push_abstract_tensor(stack, {h})) return;
             nodus_tensor_destroy(h);
         }
     }
@@ -75,6 +82,7 @@ private:
     const char* id_;
     peer::Look look_{};
     bool wanted_ = false, asked_ = false;
+    int32_t passing_ = -1;                                      // which of the others is next; -1: none
 };
 
 }  // namespace

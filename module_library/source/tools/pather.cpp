@@ -28,6 +28,7 @@ class Pather final : public ITool {
     bool resident_journey_{};
     bool shown_=false, dirty_=true;
     int total_{};
+    int unready_{};                                     // runs in a row with journeys held back
 public:
     const char* id_cstr() const noexcept override { return "pather"; }
     const char* name_cstr() const noexcept override { return "PATHER"; }
@@ -47,7 +48,15 @@ public:
     }
     void tick(double,HostAPI&) override {}
     void render(RenderContext&) override {}
-    bool serialize(OutputArchive& out) const override { return routes_.card.serialize(out); }
+    // The card, then what has come in as changes only: whoever sends the poses does not send them all again, so a row
+    // made from this one's state (fused, swapped, or cloned) has to be given them.
+    bool serialize(OutputArchive& out) const override {
+        if(!routes_.card.serialize(out))return false;
+        house::Writer w{out};
+        w(house::magic("LIVE"))(door_openings_)(std::uint64_t(live_poses_.size()));
+        for(const auto& [pose,matrix]:live_poses_)w(pose)(matrix);
+        return w.ok;
+    }
     bool deserialize(InputArchive& in) override {
         Card config;
         if (!config.deserialize(in)) return false;
@@ -56,6 +65,18 @@ public:
         total_=routes_.remaining();
         shutdown();
         if(routes_.card.live_pose_backup)required_poses_=routes_.card.navigation_pose_ids();
+        house::Reader r{in};
+        std::uint32_t live{};std::uint64_t count{};
+        if(r(live).ok) {                                // a card saved before there was any ends at the card
+            std::vector<double> openings;
+            if(live!=house::magic("LIVE")||!r(openings)(count).ok||count>house::Reader::kMaxCount)return false;
+            if(openings.size()==routes_.card.door_opening_count)door_openings_=std::move(openings);
+            for(int pose{};count--;) {
+                Mat matrix{};
+                if(!r(pose)(matrix).ok)return false;
+                if(required_poses_.contains(pose))live_poses_[pose]=matrix;
+            }
+        }
         active_.reset(); reply_.reset(); shown_=false; dirty_=true;
         return true;
     }
@@ -170,7 +191,14 @@ public:
         }
         for (uint8_t show{};p.consume(p.host,1,&show,1,&bytes);)
             if (bytes==1 && shown_!=bool(show)) { shown_=show!=0; dirty_=true; }
-        if (!journey_ && !journey_reply_ && door_openings_.size()==routes_.card.door_opening_count && live_poses_.size()==required_poses_.size()) {
+        const bool ready=door_openings_.size()==routes_.card.door_opening_count && live_poses_.size()==required_poses_.size();
+        if(ready)unready_=0;
+        else if(++unready_==600) {
+            const auto missing=std::ranges::find_if(required_poses_,[&](int pose){return !live_poses_.contains(pose);});
+            std::fprintf(stderr,"[pather] no journey can start: %zu of %zu poses have come (first without one: %d), %zu of %u doors\n",
+                live_poses_.size(),required_poses_.size(),missing==required_poses_.end()?0:*missing,door_openings_.size(),routes_.card.door_opening_count);
+        }
+        if (!journey_ && !journey_reply_ && ready) {
             JourneyRequest request{};
             if(p.consume(p.host,12,&request,sizeof(request),&bytes) && bytes==sizeof(request)) {
                 resident_journey_=true;
@@ -186,7 +214,11 @@ public:
                 ObjectJourneyRequest clicked{};
                 if(p.consume(p.host,10,&clicked,sizeof(clicked),&bytes) && bytes==sizeof(clicked)) {
                     journey_=JourneyHeader{clicked.ticket,clicked.room,-1};
-                    if(!routes_.card.object_archive.empty() && clicked.source_node) {
+                    if(clicked.object>=0) {
+                        auto obstacles=routes_.card.live_obstacles(door_openings_,-1,live_pose);
+                        journey_=routes_.begin_named_journey(clicked,journey_search_,live_pose,
+                            std::move(obstacles.dynamic),std::move(obstacles.replaced));
+                    } else if(!routes_.card.object_archive.empty() && clicked.source_node) {
                         const auto root=std::filesystem::u8path(routes_.card.object_archive);
                         const auto source=studio::machines::object_journey_source(root,clicked);
                         if(source) {

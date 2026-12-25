@@ -311,6 +311,7 @@ struct RowPortBinding {
     GP_TableContext* fifo_table = nullptr;
     int mod_idx = -1;
     int row = -1;
+    int ports = 0;                                // it has contacts for this many (gp_canvas_row_port_span)
     bool owner = false;
     const char* trace = nullptr;
 };
@@ -349,7 +350,7 @@ static bool refused_has_room(const ThreadManager::TickRequest& req, int mod_idx)
 }
 static int32_t row_port_publish(void* host, int32_t port, const void* bytes, size_t len) {
     auto* b = static_cast<RowPortBinding*>(host);
-    if (!b || !b->req || !b->fifo_table || !bytes || port < 0 || port >= GP_CANVAS_ROW_PORT_STRIDE) return 0;
+    if (!b || !b->req || !b->fifo_table || !bytes || port < 0 || port >= b->ports) return 0;
     const int contact = row_port_contact(b->row, port);
     // A direct Owner port hands ownership over on success. Unlike a stack
     // Input, its peer only sees delivered handles. Equal samples suppressed
@@ -380,7 +381,7 @@ static int32_t row_port_publish(void* host, int32_t port, const void* bytes, siz
 }
 static int32_t row_port_can_publish(void* host, int32_t port, int32_t count) {
     auto* b = static_cast<RowPortBinding*>(host);
-    if (!b || !b->req || !b->fifo_table || port < 0 || port >= GP_CANVAS_ROW_PORT_STRIDE || count < 0) return 0;
+    if (!b || !b->req || !b->fifo_table || port < 0 || port >= b->ports || count < 0) return 0;
     const int contact = row_port_contact(b->row, port);
     for (const auto& e : b->req->edges) {
         if (e.a_module != b->mod_idx || e.a_contact_idx != contact) continue;
@@ -399,7 +400,7 @@ static int32_t row_port_can_publish(void* host, int32_t port, int32_t count) {
 }
 static int32_t row_port_connected(void* host, int32_t port) {
     auto* b = static_cast<RowPortBinding*>(host);
-    if (!b || !b->req || port < 0 || port >= GP_CANVAS_ROW_PORT_STRIDE) return 0;
+    if (!b || !b->req || port < 0 || port >= b->ports) return 0;
     const int contact = row_port_contact(b->row, port);
     for (const auto& e : b->req->edges)
         if (e.a_module == b->mod_idx && e.a_contact_idx == contact) return 1;
@@ -413,6 +414,12 @@ static int32_t row_port_batch(void* host, int32_t usual) {
     batch->by_row.store(true, std::memory_order_relaxed);
     return batch->most;
 }
+static int32_t row_port_stress(void* host, int32_t* level, int32_t* budget) {
+    auto* b = static_cast<RowPortBinding*>(host);
+    if (!b || !b->req || b->mod_idx < 0 || !level || !budget) return 0;
+    std::tie(*level, *budget) = b->req->modules[static_cast<size_t>(b->mod_idx)].stress;
+    return *level || *budget ? 1 : 0;
+}
 static void row_port_holds(void* host, int32_t count) {
     auto* b = static_cast<RowPortBinding*>(host);
     if (!b || !b->req || b->mod_idx < 0 || count <= 0) return;
@@ -420,7 +427,7 @@ static void row_port_holds(void* host, int32_t count) {
 }
 static int32_t row_port_carries(void* host, int32_t port, int32_t output) {
     auto* b = static_cast<RowPortBinding*>(host);
-    if (!b || !b->req || !b->fifo_table || port < 0 || port >= GP_CANVAS_ROW_PORT_STRIDE) return 0;
+    if (!b || !b->req || !b->fifo_table || port < 0 || port >= b->ports) return 0;
     const int contact = row_port_contact(b->row, port);
     const auto of = [](GP_TableContext* table, int edge) {
         static const ValueTypeId tensor = ValueTypeRegistry::global().builtin(VT_ABSTRACT_TENSOR);
@@ -439,7 +446,7 @@ static int32_t row_port_carries(void* host, int32_t port, int32_t output) {
 static int32_t row_port_consume(void* host, int32_t port, void* out, size_t capacity, size_t* written) {
     auto* b = static_cast<RowPortBinding*>(host);
     if (written) *written = 0;
-    if (!b || !b->req || !b->fifo_table || !out || port < 0 || port >= GP_CANVAS_ROW_PORT_STRIDE) return 0;
+    if (!b || !b->req || !b->fifo_table || !out || port < 0 || port >= b->ports) return 0;
     const int contact = row_port_contact(b->row, port);
     // An input port may have several edges ending at it (a mint's "returned" taking every table's returns): the next
     // waiting token of any of them, an empty edge passing to the next one.
@@ -756,7 +763,7 @@ bool ThreadManager::free_request_matches(const TickRequest& req) const {
         if (a.module_idx != b.module_idx || a.table != b.table || a.in_count != b.in_count ||
             a.out_count != b.out_count || a.sim_enabled != b.sim_enabled ||
             a.module_skip != b.module_skip || a.exec_skip_count != b.exec_skip_count ||
-            a.exec_mode != b.exec_mode || a.free_clock != b.free_clock || a.guard != b.guard || a.stack_contract != b.stack_contract || a.object != b.object) return false;
+            a.exec_mode != b.exec_mode || a.free_clock != b.free_clock || a.clock_source != b.clock_source || a.guard != b.guard || a.stack_contract != b.stack_contract || a.object != b.object) return false;
     }
     for (size_t i = 0; i < req.edges.size(); ++i) {
         const auto& a = old.edges[i];
@@ -784,6 +791,7 @@ bool ThreadManager::free_tables_have_pending_ops(const TickRequest& req) const {
 }
 
 bool gp_table_watch_fifo(GP_TableContext*, int, bool, const std::shared_ptr<std::atomic<uint64_t>>&);
+bool gp_table_fifo_written(GP_TableContext*, int, uint64_t&);
 
 void ThreadManager::stop_free_workers() {
     free_running_.store(false, std::memory_order_release);
@@ -794,7 +802,6 @@ void ThreadManager::stop_free_workers() {
     if (free_period_stop_) free_period_stop_->stop();
     for (auto& worker : free_workers_) if (worker.joinable()) worker.join();
     free_period_stop_.reset();
-    free_frame_wakes_.clear();
     free_wakes_.clear();
     free_workers_.clear();
     free_request_.reset();
@@ -807,15 +814,32 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
         if (mod.exec_mode == ExecMode::Free && mod.table && !mod.module_skip)
             indices.push_back(static_cast<int>(i));
     }
-    // A frame-clocked table keeps the frame time it was given across a restart of the workers; one that was not on the
-    // frame clock until now starts from this frame.
+    // A table that follows a clock keeps what it was given of it across a restart of the workers; one that did not follow
+    // that clock until now starts from here.
     {
-        std::vector<double> served(req.modules.size(), -1.0);
-        for (int i : indices)
-            if (req.modules[static_cast<size_t>(i)].free_clock == 1)
-                served[static_cast<size_t>(i)] = static_cast<size_t>(i) < free_served_.size() && free_served_[static_cast<size_t>(i)] >= 0.0
-                    ? free_served_[static_cast<size_t>(i)] : free_frame_time_.load(std::memory_order_relaxed);
+        std::vector<FreeServed> served(req.modules.size());
+        for (int i : indices) {
+            const auto& mod = req.modules[static_cast<size_t>(i)];
+            if (mod.free_clock != 1 && mod.free_clock >= 0) continue;
+            auto& now = served[static_cast<size_t>(i)];
+            if (mod.free_clock < 0 && mod.clock_source) now.source = *mod.clock_source;
+            else now.source.ticks = frames_;
+            if (static_cast<size_t>(i) < free_served_.size() && free_served_[static_cast<size_t>(i)].source == now.source) {
+                now = free_served_[static_cast<size_t>(i)];
+                continue;
+            }
+            now.at = std::chrono::steady_clock::now();
+            if (now.source.ticks) { now.count = now.source.ticks->count.load(); now.time = now.source.ticks->time.load(); }
+            else gp_table_fifo_written(now.source.table, now.source.edge, now.count);
+        }
         free_served_ = std::move(served);
+        // So does a table with a period of its own: workers that are stopped for a moment more often than its period would
+        // otherwise never let it run.
+        std::vector<FreePeriod> periods(req.modules.size());
+        for (int i : indices)
+            if (req.modules[static_cast<size_t>(i)].free_clock > 1 && static_cast<size_t>(i) < free_periods_.size())
+                periods[static_cast<size_t>(i)] = free_periods_[static_cast<size_t>(i)];
+        free_periods_ = std::move(periods);
     }
     if (indices.empty()) return;
     free_request_ = std::make_shared<TickRequest>(req);
@@ -896,7 +920,7 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
         if (canvas && set.table) {
             const int rows = gp_canvas_get_module_row_count(canvas, idx);
             for (int r = 0; r < rows; ++r)
-                for (int port = 0; port < GP_CANVAS_ROW_PORT_STRIDE; ++port) {
+                for (int port = 0, ports = gp_canvas_row_port_span(r, rows, std::max(GP_CANVAS_ROW_PORT_STRIDE, gp_canvas_module_row_port_count(canvas, idx, r))); port < ports; ++port) {
                     const int contact = row_port_contact(r, port);
                     const uint64_t reader = canvas_contact_key(canvas, idx, contact);
                     const bool waits = waits_of(idx, contact), any = any_of(idx, contact);
@@ -957,7 +981,11 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
         for (const auto& o:set.row_outputs) subscribed &= gp_table_watch_fifo(o.first,o.second,true,wake);
         for (const auto& o:set.relief) subscribed &= gp_table_watch_fifo(o.first,o.second,true,wake);
         const int32_t clock = req.modules[static_cast<size_t>(set.module)].free_clock;
-        if (clock == 1) free_frame_wakes_.push_back(wake);
+        if (clock == 1 || clock < 0) {
+            const auto& source = free_served_[static_cast<size_t>(set.module)].source;
+            if (source.ticks) source.ticks->follow(wake);
+            else subscribed &= gp_table_watch_fifo(source.table, source.edge, false, wake);
+        }
         if (clock > 1 && !free_period_stop_) free_period_stop_ = std::make_shared<FreePeriodStop>();
         free_workers_.emplace_back([this, wake, subscribed, clock, period_stop = free_period_stop_, set = std::move(set), snapshot = free_request_]() {
             tl_table_worker = true;
@@ -993,32 +1021,40 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
                 }
                 return !any_ports || any_holds || refused_has_room(local, set.module);
             };
-            if (clock == 1) {
-                // Once per frame, with the time of every frame since its last run. It sleeps on its wake counter, which
-                // a frame, a port it waits on, or a stop changes.
-                double& served = free_served_[static_cast<size_t>(set.module)];
-                uint64_t frame = 0;
+            if (clock == 1 || clock < 0) {
+                // Once for every tick of the canvas it follows, or packet of the FIFO, or every few of them, with all
+                // the time since its last run: what came meanwhile is in the next dt, not in extra runs. It sleeps on
+                // its wake counter, which its clock, a port it waits on, or a stop changes.
+                auto& served = free_served_[static_cast<size_t>(set.module)];
+                const auto every = uint64_t(1) + uint64_t(std::max(0, std::exchange(local.modules[static_cast<size_t>(set.module)].exec_skip_count, 0)));   // counted here, so no time is lost with a run passed over
                 while (free_running_.load(std::memory_order_acquire)) {
                     const auto observed = wake->load(std::memory_order_acquire);
-                    const auto frames = free_frames_.load(std::memory_order_acquire);
-                    const double time = free_frame_time_.load(std::memory_order_acquire);
-                    if (frames != frame && time > served && channels_ready()) {
-                        frame = frames;
-                        local.dt = time - served;
-                        served = time;
+                    uint64_t count = served.count;
+                    double time = 0.0;
+                    if (served.source.ticks) {
+                        count = served.source.ticks->count.load(std::memory_order_acquire);
+                        time = served.source.ticks->time.load(std::memory_order_acquire);
+                    } else gp_table_fifo_written(served.source.table, served.source.edge, count);
+                    if (count < served.count) served.count = count;      // a FIFO that began again
+                    if (count - served.count >= every && (!served.source.ticks || time > served.time) && channels_ready()) {
+                        const auto now = std::chrono::steady_clock::now();
+                        local.dt = served.source.ticks ? time - served.time : std::chrono::duration<double>(now - served.at).count();
+                        served.count = count; served.time = time; served.at = now;
                         ++local.tick_id;
                         execute_module_iteration(local, set.module, true);
                         continue;
                     }
-                    wake->wait(observed, std::memory_order_acquire);
+                    if (subscribed) wake->wait(observed, std::memory_order_acquire);
+                    else std::this_thread::yield();
                 }
                 return;
             }
             if (clock > 1) {
                 const auto period = std::chrono::microseconds(clock);
                 FreePeriodStop::Timer timer;
-                auto last = FreePeriodStop::Clock::now();
-                auto next = last + period;
+                auto& [last, next] = free_periods_[static_cast<size_t>(set.module)];
+                if (last == FreePeriodStop::Clock::time_point{}) { last = FreePeriodStop::Clock::now(); next = last + period; }
+                next = std::min(next, FreePeriodStop::Clock::now() + period);      // a shorter period set since
                 while (timer.sleep_until(*period_stop, next)) {
                     if (channels_ready()) {
                         const auto now = FreePeriodStop::Clock::now();
@@ -1078,12 +1114,7 @@ void ThreadManager::run_loop() {
 
         const bool preserve_free = free_request_matches(req) && !free_tables_have_pending_ops(req);
         if (!preserve_free) stop_free_workers();
-        free_frame_time_.store(free_frame_time_.load(std::memory_order_relaxed) + req.dt, std::memory_order_release);
-        free_frames_.fetch_add(1, std::memory_order_release);
-        for (const auto& wake : free_frame_wakes_) {
-            wake->fetch_add(1, std::memory_order_release);
-            wake->notify_one();
-        }
+        frames_->add(req.dt);
         // The house clock measures elapsed time each tick. Recreating Free workers on
         // that change destroys thread-owned resources, including the raster's window.
         free_dt_.store(req.dt, std::memory_order_release);
@@ -1881,6 +1912,7 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                             row_port_binding.fifo_table = req.root_table ? req.root_table : mod.table;
                             row_port_binding.mod_idx = mod_idx;
                             row_port_binding.row = row;
+                            row_port_binding.ports = gp_canvas_row_port_span(row, gp_canvas_get_module_row_count(tick_canvas(req), mod_idx), 65536);
                             row_port_binding.owner = inst->tensor_role() == ToolTensorRole::Owner;
                             static const std::string trace_filter = [] {
                                 const char* pattern = std::getenv("NODUS_TRACE_ROW_PORTS");
@@ -1896,6 +1928,7 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                             row_port_access.carries = &row_port_carries;
                             row_port_access.batch = &row_port_batch;
                             row_port_access.holds = &row_port_holds;
+                            row_port_access.stress = &row_port_stress;
                             tctx.row_ports = &row_port_access;
                         }
                         ToolInputState tinp;

@@ -60,6 +60,7 @@ struct Card {
     std::vector<StairTread> stair_treads;
     std::string object_archive;
     std::vector<ObjectFace> object_faces;
+    std::vector<ObjectFace> named_objects;     // the house's object list; room -1 for one that is worked from no room
     std::vector<Collider> object_occluders;
     std::uint32_t door_opening_count{};
     std::vector<MovingDoorLeaf> moving_leaves;
@@ -161,6 +162,40 @@ struct Card {
         }
         return true;
     }
+    // Where a walker stands to look at a face: out along it, nearest first, on a floor below it, the body clear and
+    // the face in view. `hidden` says whether something stands between: from, unit ray, reach, the face's own pose.
+    using Hidden=std::function<bool(const Vec&,const Vec&,double,int)>;
+    std::vector<Vec> standing_places(int room,const ObjectFace& face,double eye_height,const Hidden& hidden,
+                                     std::span<const Collider> dynamic={},const std::set<int>& replaced={}) const {
+        std::vector<Vec> targets;
+        Vec horizontal{face.normal[0],0.,face.normal[2]};
+        const double normal_length=std::hypot(horizontal[0],horizontal[2]);
+        if(normal_length<.2)return targets;
+        horizontal=horizontal*(1./normal_length);
+        for(double distance:{.65,.8,1.,1.25,1.5}) {
+            auto candidate=face.center+horizontal*distance;
+            for(const auto& floor:rooms[room].floor) {
+                if(floor.origin[1]>face.center[1]+.05 || face.center[1]-floor.origin[1]>2.5 ||
+                   !floor.contains(candidate[0],candidate[2]) || on_stair(room,candidate[0],candidate[2],WalkState::radius*.5))
+                    continue;
+                candidate[1]=floor.origin[1];
+                const auto blocked_by=[&](const Collider& box) {
+                    return box.maximum[1]>candidate[1]+WalkState::step_height &&
+                           box.minimum[1]<candidate[1]+WalkActor::eye_height+WalkState::radius &&
+                           WalkState::overlaps(box,candidate[0],candidate[2]);
+                };
+                const bool blocked=std::ranges::any_of(solids,[&](const Collider& box) {
+                    return !replaced.contains(box.pose)&&blocked_by(box);
+                })||std::ranges::any_of(dynamic,blocked_by);
+                const Vec final_eye=candidate+Vec{0.,eye_height,0.};
+                const auto look=face.center-final_eye;
+                const double reach=std::sqrt(dot(look,look));
+                if(blocked || reach<=.02 || hidden(final_eye,look*(1./reach),std::max(.02,reach-.02),face.pose))continue;
+                targets.push_back(candidate);
+            }
+        }
+        return targets;
+    }
     Vec approach(int room,int id,std::span<const Collider> dynamic={},const std::set<int>& replaced={}) const {
         if (id>=int(doors.size())) return buttons.at(id-doors.size()).approach;
         const auto& portal=doors[id];
@@ -198,7 +233,7 @@ struct Card {
     }
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        const unsigned version=live_pose_backup?8:door_opening_count?7:object_archive.empty()?5:6;
+        const unsigned version=live_pose_backup?9:door_opening_count?7:object_archive.empty()?5:6;
         house::open_settings(w,house::magic("PATH"),version);
         w(spawn)(std::uint64_t(rooms.size()));
         for (const auto& r:rooms) w(r.name)(r.floor);
@@ -207,6 +242,10 @@ struct Card {
             w(object_archive)(object_occluders)(std::uint64_t(object_faces.size()));
             for(const auto& face:object_faces)
                 w(face.identity)(face.owner)(face.room)(face.pose)(face.center)(face.normal)(face.radius);
+        }
+        if(version>=9) {
+            w(std::uint64_t(named_objects.size()));
+            for(const auto& object:named_objects)w(object.identity)(object.room)(object.center)(object.normal);
         }
         if(version>=7) {
             w(door_opening_count)(std::uint64_t(moving_leaves.size()));
@@ -221,7 +260,7 @@ struct Card {
         house::Reader r{in};
         std::uint64_t count{};
         std::uint32_t magic{},version{};
-        if (!r(magic)(version).ok || magic!=house::magic("PATH") || version<3 || version>8 || !r(spawn)(count).ok ||
+        if (!r(magic)(version).ok || magic!=house::magic("PATH") || version<3 || version>9 || !r(spawn)(count).ok ||
             !count || count>4096 || spawn<0 || spawn>=int(count)) return false;
         rooms.resize(size_t(count));
         for (auto& room:rooms) if (!r(room.name)(room.floor).ok || room.name.empty()) return false;
@@ -241,6 +280,17 @@ struct Card {
                    !std::ranges::all_of(face.normal,[](double v){return std::isfinite(v);}) ||
                    std::abs(dot(face.normal,face.normal)-1.)>1e-5)return false;
             }
+        }
+        named_objects.clear();
+        if(version>=9) {
+            std::uint64_t objects{};
+            if(!r(objects).ok || objects>100000)return false;
+            named_objects.resize(static_cast<std::size_t>(objects));
+            for(auto& object:named_objects)
+                if(!r(object.identity)(object.room)(object.center)(object.normal).ok || object.identity.empty() ||
+                   object.identity.size()>=128 || object.room<-1 || object.room>=int(count) ||
+                   !std::ranges::all_of(object.center,[](double v){return std::isfinite(v);}) ||
+                   std::abs(dot(object.normal,object.normal)-1.)>1e-5 || std::abs(object.normal[1])>1e-6)return false;
         }
         door_opening_count=0;moving_leaves.clear();
         if(version>=7) {
@@ -273,7 +323,7 @@ struct Card {
 // One frontier per active search. No search drives the graph or moves the walker.
 // Cells sample the very same supports and body clearance as Walk / Collide.
 class RoomSearch {
-    static constexpr double pitch=WalkState::radius/2.;
+    double pitch=WalkState::radius/2.;
     static constexpr double inf=std::numeric_limits<double>::infinity();
     using Item=std::pair<double,int>;
     std::priority_queue<Item,std::vector<Item>,std::greater<Item>> frontier_;
@@ -289,6 +339,7 @@ class RoomSearch {
     int phase_{};
     bool actor_start_{};
     bool object_end_{};
+    size_t settled_{};
     double x(int cell) const { return x0_+(cell%width_+.5)*pitch; }
     double z(int cell) const { return z0_+(cell/width_+.5)*pitch; }
     bool clear(int a,int b) const {
@@ -313,11 +364,36 @@ class RoomSearch {
         }
         return true;
     }
+    // An exact place's cell: the nearest standable one no farther than the body's radius and one step up or down.
+    void settle(size_t i) {
+        const auto p=locations_[i];
+        const int reach=int(std::ceil(WalkState::radius/pitch))+1;
+        const int i0=int(std::floor((p[0]-x0_)/pitch)), j0=int(std::floor((p[2]-z0_)/pitch));
+        for (int j=std::max(0,j0-reach);j<=std::min(height_-1,j0+reach);++j)
+            for (int k=std::max(0,i0-reach);k<=std::min(width_-1,i0+reach);++k) {
+                const int c=j*width_+k;
+                if (!std::isfinite(floor_[c])) continue;
+                const double planar=std::hypot(x(c)-p[0],z(c)-p[2]);
+                const double d=std::hypot(planar,floor_[c]-p[1]);
+                if (planar<=WalkState::radius && std::abs(floor_[c]-p[1])<=WalkState::step_height && d<offsets_[i]) {
+                    offsets_[i]=d;
+                    ends_[i]=c;
+                }
+            }
+    }
 public:
     int room=-1;
     std::vector<int> portals;
-    void begin(const Card& card,int r,std::vector<int> ids,int first) {
+    double cell() const { return pitch; }
+    int width() const { return width_; }
+    int height() const { return height_; }
+    double x0() const { return x0_; }
+    double z0() const { return z0_; }
+    // The floor under each cell, infinite where a walker cannot stand.
+    std::span<const double> floors() const { return floor_; }
+    void begin(const Card& card,int r,std::vector<int> ids,int first,double cell=WalkState::radius/2.) {
         *this=RoomSearch{};
+        pitch=cell;
         room=r; portals=std::move(ids);
         for (int id : portals) locations_.push_back(card.point(room,id));
         source_=first;
@@ -353,8 +429,8 @@ public:
         offsets_.assign(2,inf);
     }
     void begin_to(const Card& card,int r,const Vec& feet,std::vector<Vec> destinations,
-                  std::vector<Collider> dynamic={},std::set<int> replaced={}) {
-        begin(card,r,{},0);
+                  std::vector<Collider> dynamic={},std::set<int> replaced={},double cell=WalkState::radius/2.) {
+        begin(card,r,{},0,cell);
         dynamic_=std::move(dynamic);
         replaced_poses_=std::move(replaced);
         actor_start_=object_end_=true;
@@ -435,17 +511,21 @@ public:
                     else ceiling_[cell]=std::min(ceiling_[cell],b.minimum[1]);
                 }
             } else if (phase_==2) {
-                if (cursor_==size) { start(source_); continue; }
+                if (cursor_==size) {
+                    if (object_end_ && settled_<locations_.size()) settle(settled_++);
+                    else start(source_);
+                    continue;
+                }
                 const int c=cursor_++;
                 floor_[c]=std::max(floor_[c],step_[c]);
                 if (floor_[c]+WalkActor::eye_height+WalkState::radius>ceiling_[c]+1e-5) floor_[c]=inf;
-                if (!std::isfinite(floor_[c])) continue;
+                if (!std::isfinite(floor_[c]) || object_end_) continue;
                 for (size_t i=0;i<locations_.size();++i) {
                     const auto p=locations_[i];
                     const double planar=std::hypot(x(c)-p[0],z(c)-p[2]);
                     // A named stair or lift portal may join different storeys.
                     const double d=std::hypot(planar,floor_[c]-p[1]);
-                    const bool exact=actor_start_ && (i==0 || object_end_);
+                    const bool exact=actor_start_ && i==0;
                     const double limit=exact ? WalkState::radius : 1.;
                     if (planar<=limit && (!exact ||
                         std::abs(floor_[c]-p[1])<=WalkState::step_height) && d<offsets_[i]) {
@@ -766,10 +846,6 @@ public:
             search.begin_to(card,q.room,{player_.x,player_.y-player_.height,player_.z},std::vector<Vec>{selected->center},std::move(dynamic),std::move(replaced_poses));
             return result;
         }
-        Vec horizontal{selected->normal[0],0.,selected->normal[2]};
-        const double normal_length=std::hypot(horizontal[0],horizontal[2]);
-        if(normal_length<.2)return result;
-        horizontal=horizontal*(1./normal_length);
         const auto live_obstruction=[&](const Vec& from,const Vec& ray,double reach,int target_pose) {
             if(!live_pose_at)return obstruction(from,ray,reach,target_pose);
             for(const auto& box:card.object_occluders) {
@@ -783,36 +859,41 @@ public:
             }
             return false;
         };
-        std::vector<Vec> targets;
-        for(double distance:{.65,.8,1.,1.25,1.5}) {
-            auto candidate=selected->center+horizontal*distance;
-            for(const auto& floor:card.rooms[q.room].floor) {
-                if(floor.origin[1]>selected->center[1]+.05 || selected->center[1]-floor.origin[1]>2.5 ||
-                   !floor.contains(candidate[0],candidate[2]) || card.on_stair(q.room,candidate[0],candidate[2],WalkState::radius*.5))
-                    continue;
-                candidate[1]=floor.origin[1];
-                const auto blocked_by=[&](const Collider& box) {
-                    return box.maximum[1]>candidate[1]+WalkState::step_height &&
-                           box.minimum[1]<candidate[1]+WalkActor::eye_height+WalkState::radius &&
-                           WalkState::overlaps(box,candidate[0],candidate[2]);
-                };
-                const bool blocked=std::ranges::any_of(card.solids,[&](const Collider& box) {
-                    return !replaced_poses.contains(box.pose)&&blocked_by(box);
-                })||std::ranges::any_of(dynamic,blocked_by);
-                const Vec final_eye=candidate+Vec{0.,player_.height,0.};
-                const auto look=selected->center-final_eye;
-                const double reach=std::sqrt(dot(look,look));
-                if(blocked || reach<=.02 || live_obstruction(final_eye,look*(1./reach),std::max(.02,reach-.02),selected->pose))continue;
-                targets.push_back(candidate);
+        return approach_face(result,*selected,departure,search,live_obstruction,std::move(dynamic),std::move(replaced_poses));
+    }
+    // To a machine of the object list, in the room the player is in, where things stand now.
+    JourneyHeader begin_named_journey(const ObjectJourneyRequest& q,RoomSearch& search,const PoseLookup& pose_at,
+                                      std::vector<Collider> dynamic={},std::set<int> replaced_poses={}) const {
+        JourneyHeader result{q.ticket,q.room,-1};
+        if(!player_seen_ || q.room!=current_ || q.object<0 || std::size_t(q.object)>=card.named_objects.size())return result;
+        const auto& face=card.named_objects[std::size_t(q.object)];
+        if(face.room!=q.room)return result;
+        const auto obstruction=[&](const Vec& from,const Vec& ray,double reach,int) {
+            for(const auto& box:card.object_occluders) {
+                const auto pose=pose_at?pose_at(box.pose):std::optional<Mat>{identity};
+                if(!pose)return true;
+                const bool hidden=std::ranges::all_of(box.axes,[&](const Vec& axis){
+                    const auto moved=studio::direction(*pose,axis);return dot(moved,moved)<1e-12;
+                });
+                if(!hidden&&box.ray_hit(*pose,from,ray,reach))return true;
             }
-        }
+            return false;
+        };
+        return approach_face(result,face,{player_.x,player_.y,player_.z},search,obstruction,std::move(dynamic),std::move(replaced_poses));
+    }
+    // Where to stand to face it: before it, on this room's floor, with nothing in the way of standing or of seeing it.
+    template<class Obstruction>
+    JourneyHeader approach_face(JourneyHeader result,const ObjectFace& face,const Vec& departure,RoomSearch& search,
+                                const Obstruction& live_obstruction,std::vector<Collider> dynamic,std::set<int> replaced_poses) const {
+        const auto* selected=&face;
+        auto targets=card.standing_places(result.room,face,player_.height,live_obstruction,dynamic,replaced_poses);
         if(targets.empty())return result;
         result.action=JourneyAction::approach_object;
-        result.destination_room=q.room;
+        result.destination_room=result.room;
         result.threshold=selected->center;
         result.departure_eye=departure;
         std::snprintf(result.object,sizeof(result.object),"%s",selected->identity.c_str());
-        search.begin_to(card,q.room,{player_.x,player_.y-player_.height,player_.z},std::move(targets),std::move(dynamic),std::move(replaced_poses));
+        search.begin_to(card,result.room,{player_.x,player_.y-player_.height,player_.z},std::move(targets),std::move(dynamic),std::move(replaced_poses));
         return result;
     }
     std::vector<Vec> complete_journey(const JourneyHeader& plan,const RoomSearch& search) const {

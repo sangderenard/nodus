@@ -96,7 +96,12 @@ public:
                    p.publish(p.host,6,&image.geometry,sizeof(image.geometry)))
                     panorama_geometry_=GeometryKeeper::kept(image.geometry);
                 panorama_directory_=take_;
-                if(image.frame.request.standalone==1) {
+                if(image.frame.request.standalone==panorama_place) {
+                    if(!open_place(image.frame)) {
+                        if(image.frame.pixels)nodus_tensor_destroy(image.frame.pixels);
+                        finish_panorama_receipt(image.frame.request,false);return;
+                    }
+                } else if(image.frame.request.standalone==1) {
                     panorama_directory_=std::filesystem::u8path(settings_.directory)/("take-"+std::to_string(image.frame.request.ticket));
                     std::error_code error;
                     if(!image.frame.request.ticket||!std::filesystem::create_directory(panorama_directory_,error)||error) {
@@ -239,6 +244,27 @@ private:
             failed_|=bool(error) || !geometry_frames_;
         }
     }
+    // This encoder's known files in a folder it made alone, then the folder.
+    static void clear_unfinished(const std::filesystem::path& directory) {
+        std::error_code error;
+        for(const char* name:{"panorama.webp.part","panorama.webp","panorama.json.part","panorama.json",
+                "panorama.pose.part","panorama.pose","panorama.environment.part","panorama.environment",
+                "panorama.geometry.part","panorama.geometry","variant.native"})
+            std::filesystem::remove(directory/name,error);
+        std::filesystem::remove(directory,error);
+    }
+    // The folder for one place of the map. A finished picture is kept as it is; what a stopped run left unfinished is
+    // cleared and taken again. `panorama.pose` is written after the picture.
+    bool open_place(const PanoramaFrame& image) {
+        if(!image.request.ticket || !image.pixels)return false;
+        const auto places=std::filesystem::u8path(settings_.directory)/"places";
+        panorama_directory_=places/panorama_place_name(image.request.ticket);
+        std::error_code error;
+        std::filesystem::create_directories(places,error);
+        if(error || std::filesystem::exists(panorama_directory_/"panorama.pose",error) || error)return false;
+        clear_unfinished(panorama_directory_);
+        return std::filesystem::create_directory(panorama_directory_,error) && !error;
+    }
     void finish_panorama_receipt(const PanoramaRequest& request,bool success) {
         if(!panorama_variant_) {
             panorama_receipt_=PanoramaReceipt{request.ticket,success?1u:0u};
@@ -259,11 +285,7 @@ private:
         if(!success) {
             // Only this encoder's known files in its exclusively created stage
             // directory are removed. The coarse take and prior variants stay.
-            for(const char* name:{"panorama.webp.part","panorama.webp","panorama.json.part","panorama.json",
-                    "panorama.pose.part","panorama.pose","panorama.environment.part","panorama.environment",
-                    "panorama.geometry.part","panorama.geometry","variant.native"})
-                std::filesystem::remove(panorama_directory_/name,error);
-            std::filesystem::remove(panorama_directory_,error);
+            clear_unfinished(panorama_directory_);
         }
         receipt.status=success?1u:0u;
         variant_receipt_=receipt;
@@ -324,7 +346,7 @@ private:
         } pixels{frame.pixels};
         const auto& request=frame.request;
         NodusTensorDesc desc{};
-        if (!request.ticket || request.standalone>1 || (!panorama_variant_ && !request.standalone && (request.ticket!=state_.ticket || !state_.status)) || settings_.ffmpeg.empty() ||
+        if (!request.ticket || request.standalone>panorama_place || (!panorama_variant_ && !request.standalone && (request.ticket!=state_.ticket || !state_.status)) || settings_.ffmpeg.empty() ||
             !pixels.handle || nodus_tensor_describe(pixels.handle,&desc)!=NODUS_OK || desc.dtype!=NODUS_DTYPE_U8 ||
             desc.rank!=3 || desc.shape[2]!=4 || desc.shape[0]!=request.height || desc.shape[1]!=request.width ||
             !request.height || request.width!=2*request.height || request.width>8192) {

@@ -500,6 +500,28 @@ std::string timing_product(const HouseBuild& h) {
     quoted(s); quoted(s); quoted(s);
     return quoted(s);
 }
+std::string crystal_timing_product(const HouseBuild& h) {
+    if (auto product = timing_product(h); !product.empty()) return product;
+    auto lines = h.lines_of("map_render_timing");
+    if (lines.empty()) return {};
+    quoted(lines.front());
+    return quoted(lines.front());
+}
+double board_crystal(const HouseBuild& h, const std::string& board) {
+    for (auto& line : h.lines_of("timing_crystal")) {
+        const auto fitted = quoted(line);
+        quoted(line);   // its reference on the board
+        std::istringstream frequency(quoted(line));
+        double hz{};
+        std::string unit;
+        if (fitted != board || !(frequency >> hz >> unit)) continue;
+        if (unit == "MHz") hz *= 1e6;
+        else if (unit == "kHz") hz *= 1e3;
+        else if (unit != "Hz") continue;
+        if (std::isfinite(hz) && hz > 0.) return hz;
+    }
+    return 0.;
+}
 std::string timing_law_prefix(const HouseBuild& h) {
     const auto product = timing_product(h);
     return product.empty() ? std::string() : "nodus.machine." + read_design(h, product, "timing card").machine + ".";

@@ -2,12 +2,14 @@
 // See house_build.h.
 #include "house_build.h"
 #include "machine_table.h"
+#include "port_split.h"
 #include "../../tests/headless_rows.h"
 #include "exec_row_registry.h"
 #include "tool_registry.h"
 #include "house/hdr_board.h"
 #include "cpu_fabric_dispatch_tool.h"
 #include <functional>
+#include <regex>
 #include <set>
 #include <map>
 #include <filesystem>
@@ -435,10 +437,72 @@ void HouseBuild::cable(const std::string& pair, const std::string& contract) {
     char error[512] = {};
     std::string laid = pair;
     const auto split = pair.find(" > ");
+    if (split != std::string::npos && pair.starts_with('@')) {
+        // Out of a port that is split: from the split's next output instead.
+        const auto colon = pair.rfind(':', split);
+        const auto dot = colon == std::string::npos ? colon : pair.rfind('.', colon);
+        if (dot != std::string::npos) {
+            const auto place = pair.substr(1, dot - 1), row = pair.substr(dot + 1, colon - dot - 1), port = pair.substr(colon + 1, split - colon - 1);
+            for (auto [at, end] = splits.equal_range(place); at != end; ++at) {
+                auto& s = at->second;
+                if ((row != "*" && row != s.row) || !s.names.contains(port)) continue;
+                if (s.used == 8) throw std::runtime_error("The split of " + pair.substr(0, split) + " has no output left");
+                return cable("@" + s.table + ".port_split:" + std::to_string(++s.used) + pair.substr(split), contract);
+            }
+        }
+    }
     if (split != std::string::npos)
         laid = numbered_end(top, *this, pair.substr(0, split)) + " > " + numbered_end(top, *this, pair.substr(split + 3));
     if (nodus_headless_lay_cable(top, laid.c_str(), contract.c_str(), &kind, error, sizeof(error)) < 0 && kind != 2)
         throw std::runtime_error("Cannot lay the cable " + pair + ": " + error);
+}
+
+constexpr std::uint32_t split_outputs = 8;
+void HouseBuild::split_table(NodusHeadlessGraph* canvas, const std::string& name, std::uint32_t bytes, bool tensors, bool newest) {
+    const int t = table(canvas, name);
+    row(canvas, t, "port_split", saved(PortSplitSettings{bytes, split_outputs, tensors, newest}));
+    if (!nodus_headless_set_module_empty_input(canvas, t, 1)) throw std::runtime_error("Cannot clock " + name);
+}
+void HouseBuild::split(const std::string& place, const std::string& row, const std::vector<std::string>& names, std::uint32_t bytes,
+                       bool tensors, bool newest) {
+    for (auto [at, end] = splits.equal_range(place); at != end; ++at)
+        if (at->second.row == row && !names.empty() && at->second.names.contains(names.front())) return;
+    NodusHeadlessGraph* canvas = nullptr;
+    if (names.empty() || nodus_headless_find_place(top, ("@" + place).c_str(), &canvas) < 0 || !canvas)
+        throw std::runtime_error("No table " + place + " to split a port of");
+    const auto name = place + "/split " + row + " " + names.front();
+    split_table(canvas, name, bytes, tensors, newest);
+    cable("@" + place + "." + row + ":" + names.front() + " > @" + name + ".port_split:0",
+          "bytes " + std::to_string(bytes) + (newest ? " slots 2" : " slots 64") + (tensors ? " type abstract-tensor dtype 16" : "") + " empty skip");
+    splits.emplace(place, Split{row, name, {names.begin(), names.end()}, 0});
+}
+
+void HouseBuild::report_doubled_cables() const {
+    std::map<std::tuple<NodusHeadlessGraph*, int, int>, int> cables;
+    const std::function<void(NodusHeadlessGraph*)> look = [&](NodusHeadlessGraph* g) {
+        for (int e = 0; e < nodus_headless_get_edge_count(g); ++e) {
+            GP_CanvasEdgeDesc d{};
+            int32_t type = 0;
+            if (nodus_headless_get_edge(g, e, &d, &type) && d.a_module >= 0) ++cables[{g, d.a_module, d.a_contact_idx}];
+        }
+        for (int m = 0; m < nodus_headless_get_module_count(g); ++m)
+            for (int r = 0; r < nodus_headless_get_module_row_count(g, m); ++r)
+                if (auto* child = nodus_headless_row_canvas(g, m, r)) look(child);
+    };
+    look(top);
+    for (int w = 0; w < nodus_headless_wire_count(top); ++w) {
+        NodusHeadlessGraph *a = nullptr, *b = nullptr;
+        int32_t am = -1, ac = -1, bm = -1, bc = -1;
+        if (nodus_headless_wire_ends(top, w, &a, &am, &ac, &b, &bm, &bc)) ++cables[{a, am, ac}];
+    }
+    for (const auto& [from, count] : cables) {
+        const auto& [g, m, contact] = from;
+        if (count < 2 || contact < GP_CANVAS_ROW_PORT_CONTACT_BASE) continue;
+        char place[512]{};
+        nodus_headless_place_of(g, m, place, sizeof(place));
+        std::cerr << "house build: DOUBLED " << place << " contact " << contact << " has " << count
+                  << " cables and only the first carries anything (HouseBuild::split)\n";
+    }
 }
 
 }  // namespace house_build
@@ -533,6 +597,21 @@ int main(int argc, char** argv) {
             }
         }
         h.read_places();
+        // The rows the stages name (each by a string that is a row's file) are built first, all beside each other.
+        {
+            const fs::path rows = fs::path(NODUS_REPO_ROOT) / "module_library" / "source" / "tools";
+            static const std::regex word("\"([A-Za-z0-9_]+)\"");
+            std::set<std::string> found;
+            for (const auto& file : fs::directory_iterator(sources)) {
+                const auto text = read_all(file.path());
+                for (std::sregex_iterator m(text.begin(), text.end(), word), end; m != end; ++m)
+                    if (const auto row = rows / ((*m)[1].str() + ".cpp"); fs::is_regular_file(row)) found.insert(row.string());
+            }
+            std::vector<const char*> names;
+            for (const auto& f : found) names.push_back(f.c_str());
+            std::printf("house build: %d of %zu rows built\n", nodus_headless_prepare_plugin_sources(names.data(), int32_t(names.size()), NODUS_REPO_ROOT), names.size());
+            std::fflush(stdout);
+        }
         const fs::path checkpoints = fs::path(std::string(argv[4]) + ".checkpoints");
         fs::create_directories(checkpoints);
         const auto checkpoint = [&](std::size_t k, const char* ext) {

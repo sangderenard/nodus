@@ -453,6 +453,7 @@ private:
     void tell_locked(std::uint64_t target,std::uint64_t program,std::uint64_t level,std::uint64_t lanes);
     std::map<std::uint64_t,std::uint64_t> batch_levels_;   // program that travels in batches -> how many levels it has
     std::map<std::uint64_t,std::uint64_t> level_now_;   // program (0: every law) -> the level its orders are stripped to now
+    std::uint64_t table_level_=0,table_budget_ns_=0;    // the table's own setting (graph_policy.h), read each cycle
     std::map<std::uint64_t,std::uint64_t> budget_ns_;   // program (0: every law) -> the time its orders should be back in
     std::uint32_t law_trial_=1;
     static constexpr std::uint32_t kLookAgain=64;        // the usual look-again number

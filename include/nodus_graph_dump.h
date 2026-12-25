@@ -173,11 +173,11 @@ struct GraphDump {
 
     // The live runtime provides a copied, immutable TimingSnapshot. The diagnostic writer never
     // receives a graph pointer and performs the JSON conversion and disk operations on its own thread.
-    static bool write_snapshot(const char* path, const std::string& id, const std::string& label, bool complete,
+    static std::string snapshot_entry(const std::string& id, const std::string& label, bool complete,
                                double run_seconds, uint64_t ticks, const nodus::canvas_hook::TimingSnapshot& snapshot,
                                const std::vector<GraphPeer>& peers = {}) {
         Parts own;
-        if (!parts(snapshot, own)) return false;
+        if (!parts(snapshot, own)) return {};
         std::string joined;
         for (const auto& peer : peers) {
             Parts p;
@@ -188,9 +188,10 @@ struct GraphDump {
             for (const auto n : peer.link.counts) counts += (counts.empty() ? "" : ",") + std::to_string(n);
             joined += (joined.empty() ? "" : ",") + std::string("{\"name\":") + json_text(peer.name) + ",\"run\":" + seconds + ",\"ticks\":" + std::to_string(peer.ticks) +
                       ",\"here\":" + std::to_string(peer.link.here) + ",\"there\":" + std::to_string(peer.snapshot.asked_by) + ",\"link\":[" + counts + "]" +
+                      (peer.link.via.empty() ? "" : ",\"via\":" + json_text(peer.link.via)) +
                       ",\"canvases\":[" + p.canvases + "],\"wires\":[" + p.wires + "]," + p.looking + "}";
         }
-        return write_page(path, id, label, complete ? "complete" : "partial", run_seconds, ticks, own.canvases, own.wires,
+        return entry(id, label, complete ? "complete" : "partial", run_seconds, ticks, own.canvases, own.wires,
                           (snapshot.header.flags & nodus::canvas_hook::timing_topology_partial) != 0,
                           own.looking + (joined.empty() ? "" : ",\"peers\":[" + joined + "]"));
     }
@@ -283,6 +284,23 @@ struct GraphDump {
             std::snprintf(moving, sizeof moving, ",%.3f", g.moving);
             add(groups, "[" + std::to_string(g.canvas) + ",[" + members + "]," + numbers + "," + json_text(g.to) + moving + "]");
         }
+        // The tables compiled into one row that stand for others (canvas_timing_snapshot.h TimingUnit), across canvases too:
+        // [[canvas, table], the tables inside, the canvas rows stopped with them, its cables: [contact, which table inside, out]].
+        std::string units;
+        for (const auto& u : snapshot.units) {
+            std::string lists[3];
+            for (const auto& t : u.members) add(lists[0], "[" + std::to_string(t.canvas) + "," + std::to_string(t.module) + "]");
+            for (const auto& t : u.holders) add(lists[1], "[" + std::to_string(t.canvas) + "," + std::to_string(t.module) + "]");
+            for (const auto& p : u.ports) add(lists[2], "[" + std::to_string(p.contact) + "," + std::to_string(p.member) + "," + std::to_string(p.output) + "]");
+            add(units, "[[" + std::to_string(u.table.canvas) + "," + std::to_string(u.table.module) + "],[" + lists[0] + "],[" + lists[1] + "],[" + lists[2] + "]]");
+        }
+        // The graph compiling itself (TimingFusing): what is being done, for how long, and to which tables.
+        std::string fusing;
+        if (!snapshot.fusing.now.empty()) {
+            std::string members;
+            for (const auto& t : snapshot.fusing.members) add(members, "[" + std::to_string(t.canvas) + "," + std::to_string(t.module) + "]");
+            fusing = ",\"fusing\":{\"stage\":" + std::to_string(snapshot.fusing.stage) + ",\"for\":" + std::to_string(snapshot.fusing.seconds) + ",\"now\":" + json_text(snapshot.fusing.now) + ",\"tables\":[" + members + "]}";
+        }
         // This instance's kits (kit_records.h), as far as each has really got: the group, then a port each: [its table, out,
         // root linked, tensors across]. A kit of this instance also says "local" and its own table, in the group's canvas.
         std::string kits;
@@ -301,7 +319,7 @@ struct GraphDump {
         for (const auto& c : snapshot.copies)
             add(copies, "{\"name\":" + json_text(c.name) + ",\"stage\":" + std::to_string(c.stage) + ",\"rows\":" + std::to_string(c.libraries) + ",\"done\":" + std::to_string(c.done) +
                             ",\"built\":" + std::to_string(c.built) + ",\"child\":" + std::to_string(c.child) + ",\"pid\":" + std::to_string(c.pid) + ",\"said\":" + json_text(c.said) + "}");
-        out = {std::move(list), std::move(wires), looking + std::string(",\"groups\":[") + groups + "],\"kits\":[" + kits + "],\"copies\":[" + copies + "],\"joinable\":" +
+        out = {std::move(list), std::move(wires), looking + std::string(",\"groups\":[") + groups + "],\"units\":[" + units + "]" + fusing + ",\"kits\":[" + kits + "],\"copies\":[" + copies + "],\"joinable\":" +
                std::to_string(std::count_if(snapshot.tables.begin(), snapshot.tables.end(), [](const auto& t) { return (t.head.flags & timing_table_joinable) != 0; }))};
         return true;
     }
@@ -311,14 +329,24 @@ struct GraphDump {
     static bool write_page(const char* path, const std::string& id, const std::string& label, const char* status,
                            double run_seconds, uint64_t ticks, const std::string& list, const std::string& wires,
                            bool partial_topology, const std::string& extra = "") {
-        if (!path || !*path || !std::isfinite(run_seconds) || run_seconds < 0.) return false;
+        const std::string reading = entry(id, label, status, run_seconds, ticks, list, wires, partial_topology, extra);
+        return !reading.empty() && write_entry(path, id, reading);
+    }
+    // One run's data as the page holds it: a JSON object, or nothing for a run that has no time.
+    static std::string entry(const std::string& id, const std::string& label, const char* status, double run_seconds, uint64_t ticks,
+                             const std::string& list, const std::string& wires, bool partial_topology, const std::string& extra = "") {
+        if (!std::isfinite(run_seconds) || run_seconds < 0.) return {};
         char seconds[48];
         std::snprintf(seconds, sizeof seconds, "%.3f", run_seconds);
-        const std::string prefix = "PAGES.push({\"id\":" + json_text(id) + ",";
-        const std::string page = (id.empty() ? "PAGES.push({" : prefix) +
+        return (id.empty() ? "{" : "{\"id\":" + json_text(id) + ",") +
             "\"label\":" + json_text(label) + ",\"status\":" + json_text(status) + ",\"checkpoint\":" + json_text(graph_report_time()) +
             ",\"ticks\":" + std::to_string(ticks) + ",\"partial_topology\":" + (partial_topology ? "true" : "false") +
-            ",\"run\":" + seconds + ",\"canvases\":[" + list + "],\"wires\":[" + wires + "]" + (extra.empty() ? "" : "," + extra) + "});\n";
+            ",\"run\":" + seconds + ",\"canvases\":[" + list + "],\"wires\":[" + wires + "]" + (extra.empty() ? "" : "," + extra) + "}";
+    }
+    static bool write_entry(const char* path, const std::string& id, const std::string& reading) {
+        if (!path || !*path) return false;
+        const std::string prefix = "PAGES.push({\"id\":" + json_text(id) + ",";
+        const std::string page = "PAGES.push(" + reading + ");\n";
         const std::filesystem::path target(path);
         GraphPageLock lock(target);
         if (!lock.held()) return false;
@@ -477,8 +505,8 @@ function summary(p){ return p.all.length+' tables, '+p.canvases.length+' canvase
   (p.checkpoint?' at '+p.checkpoint:'')+(p.ticks?' — '+p.ticks+' ticks':'')+
   (p.partial_topology?' — some topology unavailable':'')+lookingText(p); }
 // The cost of the measuring, already taken out of every table's time.
-function lookingText(p){ const l=p.looking; if(!l||!p.ticks) return '';
-  return ' — measuring took '+(1e6*l.s/p.ticks).toFixed(0)+' us a tick ('+(p.run>0?100*l.s/p.run:0).toFixed(2)+'% of the time), not counted in the tables, and '+(1e3*l.observe).toFixed(1)+' ms a reading, between ticks'; }
+function lookingText(p){ const l=p.looking, f=p.fusing, doing=f?' · FUSING ITSELF: '+fusingName(f):''; if(!l||!p.ticks) return doing;
+  return doing+' — measuring took '+(1e6*l.s/p.ticks).toFixed(0)+' us a tick ('+(p.run>0?100*l.s/p.run:0).toFixed(2)+'% of the time), not counted in the tables, and '+(1e3*l.observe).toFixed(1)+' ms a reading, between ticks'; }
 // Served by a running house's gateway: its readings, over and over. What the house gives counts from when the looking
 // began, so each picture is one sample less an earlier one: the last, or the one an average's length ago.
 function between(a,b){ const p=structuredClone(b); deduct(p,a);
@@ -495,6 +523,7 @@ function live(){ const legend=document.getElementById('legend'), hold=document.c
   const choice=(name,values,text)=>{ const l=document.createElement('label'), s=document.createElement('select'); l.append(name+' ',s); bar.insertBefore(l,legend); values.forEach(v=>s.add(new Option(text(v),v)));
     try{ const kept=localStorage.getItem('graph '+name); if(values.includes(+kept)&&kept!==null) s.value=kept; }catch(e){} s.addEventListener('change',()=>{ try{ localStorage.setItem('graph '+name,s.value); }catch(e){} clearTimeout(timer); look(); }); return s; };
   const long=v=>v<60?v+' s':v/60+' min', every=choice('Update every',[2,5,10,30,60,300],long), over=choice('Average over',[0,10,30,60,300,900],v=>v?'the last '+long(v):'each update');
+  nameSwitches(bar,legend);
   // The samples an average may start from, about a fifteenth of its length apart. The newest one old enough is the start;
   // until there is one, the average is over what there is.
   const step=p=>{ const w=+over.value; if(past.length&&(p.id!==past[0].id||p.ticks<past[past.length-1].ticks)) past=[];

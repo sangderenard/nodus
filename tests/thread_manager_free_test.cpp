@@ -280,8 +280,41 @@ static void check_direct_wire_flow() {
     graph.thread_mgr->stop();
 }
 
+// A table with a period of its own runs at it, however often the workers are stopped and started in between.
+static void check_period_kept() {
+    GraphRuntime graph;
+    graph.module_io_rows.resize(2);
+    graph.module_plugin_instances.resize(2);
+    std::atomic<uint64_t> counts[2]{};
+    std::unique_ptr<GP_TableContext, decltype(&gp_table_destroy)> tables[] = {{gp_table_create(nullptr), gp_table_destroy}, {gp_table_create(nullptr), gp_table_destroy}};
+    ThreadManager::TickRequest req{};
+    for (int i = 0; i < 2; ++i) {
+        gp_table_set_sim_enabled(tables[i].get(), 0);
+        ThreadManager::ModuleContract mod{};
+        mod.module_idx = i; mod.table = tables[i].get(); mod.sim_enabled = 0;
+        mod.exec_mode = i ? ThreadManager::ExecMode::Sequential : ThreadManager::ExecMode::Free;
+        mod.free_clock = i ? 0 : 50000;
+        req.modules.push_back(mod);
+        ModuleIORow row{};
+        row.tool_origin = ModuleToolOrigin::Plugin;
+        graph.module_io_rows[i].push_back(row);
+        graph.module_plugin_instances[i].emplace_back(new CountingTool(counts[i], std::chrono::microseconds(0)), [](ITool* p) { delete p; });
+    }
+    auto& manager = *graph.thread_mgr;
+    manager.start();
+    const auto began = std::chrono::steady_clock::now();
+    for (int turn = 0; std::chrono::steady_clock::now() - began < std::chrono::milliseconds(500); ++turn) {
+        req.modules[1].exec_skip_count = turn & 1;       // another request each time: the workers start again
+        manager.submit_tick(req, true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    manager.stop();
+    expect(counts[0].load() >= 6 && counts[0].load() <= 11);
+}
+
 int main() {
     check_direct_wire_flow();
+    check_period_kept();
     check_scheduled_ports();
     check_owned_wheel();
     GraphRuntime graph;

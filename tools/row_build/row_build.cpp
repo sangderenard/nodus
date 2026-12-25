@@ -4,29 +4,79 @@
 //   nodus_row_build <source.cpp> [--note=<text>]     build and record; prints "row <id>", "library <file>", "version <commit>"
 //   nodus_row_build <source.cpp> --repo=<folder>     against that folder's include/ instead of this build's checkout: a row
 //                                                    that came from another instance with its own files (row_worker.cpp)
+//   nodus_row_build <source.cpp> --fits              a fused row (include/fused_rows.h) whose rows' sources do not all go
+//                                                    together: those that do not are listed to be called as built, "as built
+//                                                    <how many>" is printed, and its source is to be written again
+//   nodus_row_build <source.cpp> --quiet             at a lower priority than what runs beside it
 //   nodus_row_build <source.cpp> --sources           the files the row is made from, the main one first
 //   nodus_row_build <source.cpp> --adopt=<library>   begin the history of a row built before rows were recorded: its source
 //                                                    as found, which may be newer than that library
 #include "nodus_headless_abi.h"
+#include "fuse_source.h"
 #include "plugin_versions.h"
 #include "tool_registry.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
+#include <regex>
 #include <string>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
+namespace {
+// Everything it starts is as quiet: the graph whose row this is goes on running beside it.
+void run_quietly() {
+#ifdef _WIN32
+    SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+#else
+    (void)!nice(10);
+#endif
+}
+// The rows of a fused source whose own source does not go with the others': those the compiler's errors are in, or that
+// take in the file they are in.
+std::vector<std::string> rows_at_fault(const std::string& said, const std::string& fused, const std::filesystem::path& repo) {
+    static const std::regex msvc("([^\\s\"'][^\"'\\n]*?\\.(?:cpp|h|inl))\\(\\d+(?:,\\d+)?\\)\\s*:\\s*(?:fatal )?error"), gnu("([^\\s\"'][^\"'\\n]*?\\.(?:cpp|h|inl)):\\d+:\\d+:\\s*(?:fatal )?error");
+    std::set<std::string> files, rows;
+    const std::string tools = "module_library/source/tools/";
+    for (const auto* form : {&msvc, &gnu})
+        for (std::sregex_iterator m(said.begin(), said.end(), *form), end; m != end; ++m) {
+            std::string f = (*m)[1].str();
+            std::replace(f.begin(), f.end(), '\\', '/');
+            if (const auto at = f.find(tools); at != std::string::npos) files.insert(f.substr(at));
+        }
+    std::istringstream in(fused);
+    for (std::string l; std::getline(in, l);) {
+        if (l.rfind("// ---- " + tools, 0) != 0) continue;
+        const std::string row = l.substr(8);
+        if (files.count(row)) { rows.insert(row); continue; }
+        const std::string text = nodus::plugin_versions::text_of(repo / row);
+        for (const auto& f : files) if (text.find("\"" + f.substr(tools.size()) + "\"") != std::string::npos) rows.insert(row);
+    }
+    return {rows.begin(), rows.end()};
+}
+}  // namespace
 
 int main(int argc, char** argv) {
     namespace fs = std::filesystem;
     namespace versions = nodus::plugin_versions;
     std::string source, note, adopt, root = NODUS_REPO_ROOT;
-    bool list = false;
+    bool list = false, fits = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a.rfind("--note=", 0) == 0) note = a.substr(7);
         else if (a.rfind("--adopt=", 0) == 0) adopt = a.substr(8);
         else if (a.rfind("--repo=", 0) == 0) root = a.substr(7);
         else if (a == "--sources") list = true;
+        else if (a == "--fits") fits = true;
+        else if (a == "--quiet") run_quietly();
         else source = a;
     }
     std::error_code e;
@@ -38,6 +88,24 @@ int main(int argc, char** argv) {
     if (list) {
         for (const auto& f : versions::sources_of(main, repo)) std::printf("%s\n", f.generic_string().c_str());
         return 0;
+    }
+    if (fits) {
+        std::string said, command = "\"" + fs::absolute(argv[0]).string() + "\" \"" + main.string() + "\" \"--repo=" + repo.string() + "\" \"--note=" + note + "\" 2>&1";
+        const bool good = versions::run(command, &said);
+        std::erase(said, '\r');                             // printed again as text
+        std::printf("%s\n", said.c_str());
+        if (good) return 0;
+        const auto rows = rows_at_fault(said, versions::text_of(main), repo);
+        if (rows.empty()) return 1;
+        const fs::path list_file = repo / "module_library" / "source" / "fused" / "as_built.txt";
+        std::map<std::string, std::string> kept;
+        std::istringstream in(versions::text_of(list_file));
+        for (std::string hash, path; in >> hash >> std::ws && std::getline(in, path);) { while (!path.empty() && path.back() == '\r') path.pop_back(); kept[path] = hash; }
+        for (const auto& r : rows) kept[r] = nodus::fused::text_hash(versions::text_of(repo / r));
+        std::ofstream out(list_file, std::ios::binary);
+        for (const auto& [path, hash] : kept) out << hash << " " << path << "\n";
+        std::printf("as built %zu\n", rows.size());
+        return 3;
     }
     if (!adopt.empty()) {
         std::string version = versions::version_of(adopt), why;

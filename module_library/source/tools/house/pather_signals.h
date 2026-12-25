@@ -23,16 +23,19 @@ struct Answer { std::uint64_t ticket; double metres; }; // negative if unreachab
 // float64 foot positions. A caller executes the route through Walk / Collide.
 struct JourneyRequest { std::uint64_t ticket; int room, portal; std::uint64_t source_node{}; };
 // A separate native order for a scene click from a trusted panorama node.
-// The pather resolves the ray to an authored face; the client supplies no destination.
+// The pather resolves the ray to an authored face; the client supplies no destination. An order may instead name a machine
+// of the house's object list (the package's photo_subject lines, in their order): `object` is its place there.
 enum class ObjectSide : std::uint32_t { selected, opposite };
 struct ObjectJourneyRequest {
     std::uint64_t ticket{},source_node{};
     std::int32_t room{-1};
     ObjectSide side{ObjectSide::selected};
     std::array<double,3> direction{};
+    std::int32_t object{-1};
+    std::uint32_t reserved{};
     bool operator==(const ObjectJourneyRequest&) const = default;
 };
-static_assert(sizeof(ObjectJourneyRequest)==48);
+static_assert(sizeof(ObjectJourneyRequest)==56);
 enum class JourneyAction : std::int32_t { blocked, approach_portal, approach_button, cancelled, approach_object, stationary_node };
 struct JourneyHeader {
     std::uint64_t ticket{};

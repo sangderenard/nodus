@@ -1,4 +1,6 @@
 // Focused tests for the placed sheet boards' existing timing card, face buttons and prepared job memory.
+#include "house/studio_set.h"
+#include "house/walk_signals.h"
 #include "module_library/source/tools/house/board_timing_card.h"
 #include "module_library/source/tools/house/board_controls.h"
 #include "common/tensors/abstraction/tensor_abi.h"
@@ -135,6 +137,22 @@ void controls() {
     input.available[7]=true;input.run(*desk);
     const auto remote_miss=input.take<ActorUseRay>(7);
     assert(remote_miss.actor==3&&remote_miss.ray.reach==blocked.reach);
+
+    // A button on a lamp stand that is turned a quarter and carried off is pressed where it now is, and there only.
+    {
+        auto moved=std::unique_ptr<ITool>(make_control_desk());
+        auto knob=face; knob.pose=7;
+        load(*moved,ControlDeskSettings{1,{knob}});
+        const studio_set::Place built{{1.5,-1.,0.},-90.},now{{4.,-.5,3.},0.};
+        const auto pose=studio_set::pose_between(built,now);
+        Ports p; p.available[1]=p.available[3]=true;
+        p.send(8,WalkEdit{WalkEdit::pose,7,0,pose}); p.send(8,WalkEdit{WalkEdit::pose,6,0,{}});
+        p.send(2,ray); p.run(*moved);
+        assert(p.outputs[1].empty() && p.take<InventoryPickupRay>(3).eye==ray.eye);
+        const auto at=studio_set::moved(pose,face.center);
+        p.send(2,InventoryPickupRay{{at[0],at[1],at[2]+1.},{0.,0.,-1.},1.65,-1}); p.run(*moved);
+        assert(p.take<BoardControl>(1).op==BoardControl::pulse && p.outputs[3].empty());
+    }
 
     // Existing machine port records use the same aimed surface and backpressure.
     auto mixed=std::unique_ptr<ITool>(make_control_desk());

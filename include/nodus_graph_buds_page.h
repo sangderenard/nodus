@@ -9,6 +9,9 @@
 // A copy of the whole instance (kit_records.h CopyStage) is a bud of the whole sphere: the shell of another sphere, a
 // meridian for each row library built again from its source, closed when its canvas is written, tied to this one by the
 // link hosted for it; once its graph is seen, the shell is round that instance's own sphere.
+// A unit of many tables, or across canvases, is no bud: a gold shell round just the part of the sphere its tables are on,
+// closed but for one opening for each cable it really has, that cable running from there. Inside it the tables and their
+// cables are drawn in toward the middle and dim: stopped, and whole, so they can take over again at any time.
 // Page source; the head's twin is module_library/source/tools/house/graph_view_buds.h.
 #pragma once
 namespace house_load {
@@ -23,7 +26,14 @@ const unitOf=v=>{ const l=len(v); return v.map(x=>x/l); }, plus=(a,b,s=1)=>a.map
 // The groups of a reading as tables of its own: [{tables, inside, across, cables, unit, to, key}], units first.
 function groupsOf(p){ if(p.budding) return p.budding; const out=[], take=(list,at,inst)=>(list||[]).forEach(g=>{ const c=p.canvases[g[0]+at], ts=c?g[1].map(m=>c.tables[m]):[]; if(!ts.length||ts.some(t=>!t)) return;
     out.push({tables:ts,inside:g[2],across:g[3],cables:g[4],unit:g[5]>=0?c.tables[g[5]]:null,to:g[6],moving:g[7]||0,inst,key:ts.map(t=>t.key).sort().join('|')}); });
-  take(p.groups,0,null); (p.peers||[]).forEach((q,i)=>{ if(p.instances&&p.instances[i]) take(q.groups,p.instances[i].at,p.instances[i].inst); }); return p.budding=out; }
+  // The units a reading lists itself: [its table, the tables inside, the canvas rows stopped with them, its cables].
+  const units=(list,at,inst)=>(list||[]).forEach(([u,ms,hs,ports])=>{ const of=x=>{ const c=p.canvases[x[0]+at]; return c&&c.tables[x[1]]; }, unit=of(u), ts=ms.map(of), holders=hs.map(of).filter(Boolean); if(!unit||ts.some(t=>!t)) return;
+    const shell=ts.length>24||ts.some(t=>t.canvas!==ts[0].canvas); out.push({tables:ts,holders,ports:ports.map(([c,m,o])=>({contact:c,t:ts[m],out:!!o})),shell,inside:0,across:0,cables:ports.length,unit,to:'',moving:0,inst,key:shell?'unit:'+unit.key:ts.map(t=>t.key).sort().join('|')}); });
+  units(p.units,0,null); (p.instances||[]).forEach(i=>units(i.inst.q.units,i.at,i.inst));
+  // The tables being compiled into one row, as far as that has really got: a shell that is not closed yet, round tables that still run.
+  const forming=(f,at,inst)=>{ if(!f||!f.tables.length) return; const ts=f.tables.map(([c,m])=>{ const x=p.canvases[c+at]; return x&&x.tables[m]; }); if(ts.every(Boolean)) out.push({tables:ts,holders:[],ports:[],forming:f,inside:0,across:0,cables:0,unit:null,to:'',moving:0,inst,key:'forming:'+(inst?inst.name:'')}); };
+  forming(p.fusing,0,null); (p.instances||[]).forEach(i=>forming(i.inst.q.fusing,i.at,i.inst));
+  take(p.groups,0,null); (p.instances||[]).forEach(i=>take(i.inst.q.groups,i.at,i.inst)); return p.budding=out; }
 // This instance's kits, each with the tables it clones and its ports: [table here, out, root linked, tensors across, root].
 // A root is one link between the two instances; it carries one input to the kit, one output back, or both.
 function rootsOf(ends){ return [...new Set(ends.map(e=>e.root))].sort((a,b)=>a-b).map(r=>{ const of=ends.filter(e=>e.root===r); return {up:of.every(e=>e.up),into:of.some(e=>!e.out),away:of.some(e=>e.out)}; }); }
@@ -39,7 +49,32 @@ const kitName=(k,n)=>{ const to=k.to||'the other instance', up=k.ends.filter(e=>
 // A kit of this instance (k.local) has its own table beside the group, in the same canvas: where it is, once it is laid.
 const localAt=(g,p,lay)=>{ const k=g.kit, c=k&&k.local&&k.table>=0?p.canvases[k.canvas]:null, t=c&&c.tables[k.table], f=t&&lay.leaf.get(t.key); return f?f.p:null; };
 // Tables one unit stands for, and the unit; and a kit's tables once another instance runs them: what gold bands mark.
-const goldOf=p=>{ const s=new Set(); groupsOf(p).forEach(g=>{ if(g.unit){ s.add(g.unit); g.tables.forEach(t=>s.add(t)); } }); kitsOf(p).forEach(g=>{ if(g.kit.handed) g.tables.forEach(t=>s.add(t)); }); return s; };
+// Inside a shell nothing is banded, being asleep: the shell and its own cables are.
+const asleepOf=p=>{ if(p.asleep) return p.asleep; const s=new Set(); groupsOf(p).forEach(g=>{ if(g.shell){ g.tables.forEach(t=>s.add(t)); g.holders.forEach(t=>s.add(t)); } }); return p.asleep=s; };
+// Where a unit's cable goes through its shell: over the table whose cable it was. A contact with no table inside has none.
+const SHELL_OFF=.1;
+function openingOf(p,lay,t,contact){ if(!p.openings){ p.openings=new Map(); groupsOf(p).forEach(g=>{ if(g.shell) g.ports.forEach(o=>p.openings.set(g.unit.key+'#'+o.contact,o)); }); }
+  const o=p.openings.get(t.key+'#'+contact), leaf=o&&lay.leaf.get(o.t.key); if(!leaf) return null; const c=(leaf.on||ORIGIN).c; return {leaf,out:o.out,p:leaf.p.map((v,d)=>c[d]+(v-c[d])*(1+SHELL_OFF))}; }
+const goldOf=p=>{ const s=new Set(); groupsOf(p).forEach(g=>{ if(g.unit){ s.add(g.unit); if(!g.shell) g.tables.forEach(t=>s.add(t)); } }); kitsOf(p).forEach(g=>{ if(g.kit.handed) g.tables.forEach(t=>s.add(t)); }); return s; };
+// A unit's shell. The sphere's band is taken as a grid; the cells its tables lie on are the part it covers. Its rim is
+// where those end, and lighter ribs go over them, round and across.
+function shellOf(g,p,lay,ball){ const strips=[], NL=180, NB=12, L0=-Math.PI/2, dl=2*Math.PI/NL, db=2*BAND/NB, on=new Uint8Array(NL*NB), R=ball.r*(1+SHELL_OFF), put=(l,b,r=R)=>plus(ball.c,[Math.cos(b)*Math.cos(l),Math.cos(b)*Math.sin(l),Math.sin(b)],r);
+  const cell=(l,b)=>Math.max(0,Math.min(NL-1,Math.floor((l-L0)/dl)))*NB+Math.max(0,Math.min(NB-1,Math.floor((b+BAND)/db)));
+  g.tables.concat(g.holders).forEach(t=>{ const x=lay.leaf.get(t.key), [l0,l1,b0,b1]=x.box; on[cell((l0+l1)/2,(b0+b1)/2)]=1;
+    for(let i=Math.ceil((l0-L0)/dl-.5);L0+(i+.5)*dl<l1&&i<NL;i++) for(let j=Math.ceil((b0+BAND)/db-.5);-BAND+(j+.5)*db<b1&&j<NB;j++) if(i>=0&&j>=0) on[i*NB+j]=1; });
+  const has=(i,j)=>j>=0&&j<NB&&on[((i+NL)%NL)*NB+j]===1, line=(pts,f0,f1,col,w)=>strips.push({pts,b0:.05+.8*f0,b1:.05+.8*f1,col,w0:w,w1:w}), DIM=GOLD.map(v=>v*.72);
+  // `kind`: 0 nothing here, 1 a rib, 2 the rim. Runs of one kind are one strip.
+  const runs=(n,kind,at,f)=>{ for(let i=0;i<n;){ const k=kind(i); if(!k){ i++; continue; } let e=i+1; while(e<n&&kind(e)===k&&e-i<30) e++; const pts=[]; for(let q=i;q<=e;q++) pts.push(at(q)); if(pts.length<3) pts.splice(1,0,pts[0].map((v,d)=>(v+pts[1][d])/2)); line(pts,f(i),f(e),k===2?GOLD:DIM,k===2?2.6:1); i=e; } };
+  for(let j=0;j<=NB;j++) runs(NL,i=>has(i,j-1)!==has(i,j)?2:has(i,j)&&j%3===0?1:0,i=>put(L0+i*dl,-BAND+j*db),i=>i/NL);
+  for(let i=0;i<NL;i++) runs(NB,j=>has(i-1,j)!==has(i,j)?2:has(i,j)&&i%5===0?1:0,j=>put(L0+i*dl,-BAND+j*db),()=>i/NL);
+  // Its openings, one a cable: into it, out of it.
+  g.ports.forEach(o=>{ const at=openingOf(p,lay,g.unit,o.contact); if(!at) return; const d=unitOf(plus(at.p,ball.c,-1)), side=unitOf(cross(d,Math.abs(d[2])<.9?[0,0,1]:[1,0,0])), up=cross(d,side), pts=[]; for(let k=0;k<=8;k++) pts.push(plus(plus(at.p,side,ball.r*.012*Math.cos(k*Math.PI/4)),up,ball.r*.012*Math.sin(k*Math.PI/4))); line(pts,1.02,1.18,o.out?AWAY:INTO,1.8); });
+  // The one table that runs, tied to the shell where that is nearest.
+  const u=g.unit?lay.leaf.get(g.unit.key).p:plus(ball.c,[0,0,1],ball.r), du=unitOf(plus(u,ball.c,-1)); let best=-2, near=null; for(let i=0;i<NL;i++) for(let j=0;j<NB;j++) if(on[i*NB+j]){ const q=put(L0+(i+.5)*dl,-BAND+(j+.5)*db), c=unitOf(plus(q,ball.c,-1)), dot=c[0]*du[0]+c[1]*du[1]+c[2]*du[2]; if(dot>best){ best=dot; near=q; } }
+  if(near&&g.unit){ const lift=plus(ball.c,du,R*1.02), pts=[]; for(let k=0;k<=BUDSTEPS;k++) pts.push(bend(u,lift,lift,near,k/BUDSTEPS)); line(pts,.95,1.18,GOLD,2.2); }
+  const mid=near?plus(ball.c,unitOf(plus(near,ball.c,-1)),R*1.03):plus(ball.c,du,R);
+  return {g,strips,dots:[],mid,seat:mid,ink:GOLD,called:g.tables.length,name:g.forming?fusingName(g.forming):g.tables.length+' tables run as one row, asleep inside'}; }
+const fusingFor=s=>s<60?s+' s':Math.floor(s/60)+' min '+s%60+' s', fusingName=f=>f.now+', '+fusingFor(f.for);
 // One bud's strips. `ball` is the sphere it grows on, `bed` the one it roots in or null.
 function budOf(g,p,lay,ball,bed){ let n=g.tables.length, called=n; const strips=[], at=(d,h)=>plus(ball.c,d,ball.r*(1+h)), ink=g.unit||g.kit&&g.kit.handed?GOLD:g.kit&&g.kit.stage===5?[150,150,160]:MINT;
   const strip=(a,b,c,d,b0,b1,col,w0,w1=w0,m=BUDSTEPS)=>{ const pts=[]; for(let i=0;i<=m;i++) pts.push(bend(a,b,c,d,i/m)); strips.push({pts,b0,b1,col,w0,w1}); };
@@ -78,13 +113,47 @@ function budOf(g,p,lay,ball,bed){ let n=g.tables.length, called=n; const strips=
   if(g.unit){ const u=lay.leaf.get(g.unit.key).p, k=at(unitOf(plus(u,ball.c,-1)),.1); strip(u,k,plus(seat,plus(k,seat,-1),.5),seat,2,2,GOLD,1.2); }   // the table that stands for them, tied to it
   return {g,strips,dots,mid,seat,ink,called,name:g.kit?kitName(g.kit,called):n+(g.to?' handed to '+g.to:' tables as one')}; }
 )JS"
-R"JS(// The spheres the instances sit on, this one first; each kit's bud, rooting in the sphere of the instance it is for, at its own
+R"JS(// The middle of each instance's sphere: a clear ball for all of it at once. Size: the time its tables take in a game tick.
+// Red: how many of its moving paths are full or refusing. Green: how near it is to 60 ticks a second. Blue: bytes a second.
+// How solid: how many of its tables are awake. The comets are drawn over it, so they show on their way through.
+const ballsOf=lay=>{ const own=lay.root.own; return own&&own.length>1?own.map(x=>({...x.ball})):[{c:[0,0,0],r:1}]; };
+)JS"
+R"JS(// The work stacked on an instance's tick: the time its top canvas's tables hold the tick for, those on their own clock left
+// out, followed down through the canvases they hold to the tables that take it. Tables of one canvas that ran at the same time
+// share the time their holder took.
+const TICK=1e3/60;
+function stackOf(p,inst){ const inner=new Set(p.all.flatMap(t=>t.kids)), took=new Map(), onTick=ts=>ts.filter(t=>t.mode!==3&&perTick(p,t)>0);
+  const down=(t,ms)=>{ const kids=onTick(t.kids.flatMap(k=>p.canvases[k]?p.canvases[k].tables:[])), sum=kids.reduce((a,k)=>a+perTick(p,k),0), scale=sum>ms?ms/sum:1; took.set(t,ms-sum*scale); kids.forEach(k=>down(k,perTick(p,k)*scale)); };
+  const top=onTick(p.canvases.filter(c=>!inner.has(c.id)).flatMap(c=>c.tables).filter(t=>t.inst===inst)), all=top.reduce((a,t)=>a+perTick(p,t),0); top.forEach(t=>down(t,perTick(p,t)));
+  const free=p.all.filter(t=>t.inst===inst&&t.mode===3).reduce((a,t)=>a+perTick(p,t),0), most=[...took].sort((a,b)=>b[1]-a[1]), short=t=>t.name.split('/').pop().slice(0,24);
+  return {all,most:most.slice(0,12).map(x=>x[1]),name:'on the tick '+ms(all)+' of '+ms(TICK)+(most.length?': '+most.slice(0,2).map(([t,v])=>short(t)+' '+ms(v)).join(', '):'')+(free>.005?'; off it '+ms(free):'')}; }
+// Its ring: once round is a 60th of a second, the tables that take the most first, the rest as one. What is over goes round
+// again outside, in red.
+function tickRing(o,core,q,r,turn,alpha){ if(!(core.stack.all>0)||r<5) return 0; const wide=Math.max(2,r*.09), from=-Math.PI/2, full=2*Math.PI, unit=Math.min(1,turn), arc=(a,b,rr,col)=>{ if(b<=a) return; o.strokeStyle=col; o.beginPath(); o.arc(q[0],q[1],rr,from+a*full,from+b*full); o.stroke(); };
+  o.lineWidth=wide; arc(0,1,r,'rgba(130,130,160,'+.2*alpha+')'); const warm=k=>'hsla('+(140-140*Math.max(0,Math.min(1,(turn-.5)/.5))).toFixed(0)+',75%,'+k+'%,'+alpha+')', gap=.8/r/full*2;
+  let at=0; core.stack.most.concat(core.stack.all).forEach((v,i,l)=>{ const b=i===l.length-1?turn:at+v/core.stack.all*turn; arc(at,Math.min(unit,Math.max(at,b-gap)),r,warm(i===l.length-1?38:i%2?52:64)); at=b; });
+  if(turn>1) arc(0,Math.min(1,turn-1),r+wide*1.5,'rgba(255,60,50,'+alpha+')'); return r+wide*(turn>1?2:.5); }
+// What a Free table's clock can follow besides (graph_policy.h follow_tick, follow_path): the ticks of any canvas, the packets
+// of its own cables or of the cable last looked at.
+const followTick=c=>-16-c, followPath=(c,i)=>-(2**24)-(c+1)*32768-i, cableName=e=>e.a.name.split('/').pop()+' \u2192 '+e.b.name.split('/').pop();
+function followable(p,t,many,cable){ const mine=pathsOf(p).filter(e=>!e.link&&!e.a.inst&&!e.b.inst&&((!many&&(e.a===t||e.b===t))||cable&&e.canvas===cable[0]&&e.index===cable[1]));
+  const holds=p.all.filter(x=>!x.inst&&x.kids.length&&!x.kids.includes(t.canvas)).sort((a,b)=>a.name.length-b.name.length);
+  return mine.map(e=>['each packet of '+cableName(e)+' ('+metric(e.pps||0)+'/s)',followPath(e.canvas,e.index)]).concat(t.canvas?[['each tick of the whole house',followTick(0)]]:[],holds.flatMap(x=>x.kids.map(k=>['each tick of '+x.name,followTick(k)]))); }
+function followed(p,v){ if(v>-(2**24)){ const h=p.all.find(x=>!x.inst&&x.kids.includes(-16-v)); return 'each tick of '+(h?h.name:'the whole house'); }
+  const n=-(2**24)-v, c=Math.floor(n/32768)-1, e=pathsOf(p).find(e=>!e.link&&!e.a.inst&&e.canvas===c&&e.index===n%32768); return 'each packet of '+(e?cableName(e):'a cable'); }
+function coresOf(p,lay){ const asleep=asleepOf(p), moving=pathsOf(p).filter(e=>e.on&&e.pps>0), unit=v=>Math.max(0,Math.min(1,v));
+  return ballsOf(lay).map((ball,i)=>{ const inst=i?p.instances[i-1].inst:undefined, clock=inst||p, ts=p.all.filter(t=>t.inst===inst&&!t.kids.length), of=moving.filter(e=>!e.link&&e.a.inst===inst), up=ts.filter(t=>!asleep.has(t)).length;
+    const time=ts.reduce((a,t)=>a+perTick(p,t),0), rate=clock.run>0?clock.ticks/clock.run:0, bytes=of.reduce((a,e)=>a+e.bps,0), full=of.length?of.filter(e=>e.alert).length/of.length:0, awake=ts.length?up/ts.length:0;
+    const stack=stackOf(p,inst); return {key:inst?inst.name:'',c:ball.c,r:ball.r,stack,look:[ball.r*(.06+.18*unit(Math.sqrt(time/50))),unit(Math.sqrt(full)),unit(rate/60),unit(Math.log10(1+bytes)/9),awake,stack.all/TICK],
+      name:ms(time)+' a tick, '+rate.toFixed(0)+' ticks/s, '+(100*full).toFixed(full&&full<.1?1:0)+'% full, '+metric(bytes)+'B/s, '+up+' of '+ts.length+' tables awake'}; }); }
+// The spheres the instances sit on, this one first; each kit's bud, rooting in the sphere of the instance it is for, at its own
 // table there once that is laid; each unit's; and for a group that could become a kit, its label.
-function budsOf(p,lay){ const own=lay.root.own, balls=own&&own.length>1?own.map(x=>({...x.ball})):[{c:[0,0,0],r:1}], out=[], had=new Set();
+function budsOf(p,lay){ const balls=ballsOf(lay), out=[], had=new Set();
   const instOf=g=>g.inst?1+p.instances.findIndex(i=>i.inst===g.inst):0, named=to=>p.instances&&to?1+p.instances.findIndex(i=>i.inst.link===to||i.inst.name.toLowerCase()===String(to).toLowerCase()):0;
   const there=(i,test)=>{ const x=p.instances&&p.instances[i-1], t=x&&p.all.find(t=>t.inst===x.inst&&test(t)); return t?lay.leaf.get(t.key).p:null; }, worker=i=>there(i,t=>t.rows.some(r=>r.startsWith('nodus.row.worker')));
   kitsOf(p).forEach(g=>{ had.add(g.key); const i=named(g.kit.peer), to=i>0&&balls[i]?there(i,t=>t.name.endsWith('kit '+g.kit.name))||worker(i):null; g.kit.to=i>0?p.instances[i-1].inst.name:''; out.push(budOf(g,p,lay,balls[0],to?{...balls[i],to}:null)); });
   groupsOf(p).forEach(g=>{ if(had.has(g.key)) return; const ball=balls[Math.min(instOf(g),balls.length-1)];
+    if(g.shell||g.forming){ out.push(shellOf(g,p,lay,ball)); return; }
     if(g.unit){ const i=named(g.to), to=i>0&&balls[i]&&balls[i]!==ball?worker(i):null; out.push(budOf(g,p,lay,ball,to?{...balls[i],to}:null)); return; }
     const d=unitOf(g.tables.reduce((s,t)=>plus(s,unitOf(plus(lay.leaf.get(t.key).p,ball.c,-1))),[0,0,0])), mid=plus(ball.c,d,ball.r*1.07);
     out.push({g,strips:[],dots:[],mid,seat:mid,hint:true,ink:MINT,name:g.tables.length+(g.moving>0?' tables would do as one':' tables could be one, idle now')}); });
@@ -120,10 +189,10 @@ function budScene(gl,build){ const prog=gl.createProgram(); gl.attachShader(prog
       gl.bindBuffer(gl.ARRAY_BUFFER,vb); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ib); [[3,0],[3,3],[2,6],[4,8]].forEach(([n,o],i)=>{ gl.enableVertexAttribArray(at[i]); gl.vertexAttribPointer(at[i],n,gl.FLOAT,false,48,o*4); });
       runs.forEach(([from,n,b])=>{ if(!n) return; gl.uniform3fv(uni.stage,stage(b)); gl.uniform4fv(uni.flow,b.flow||[0,0,0,0]); gl.uniform3fv(uni.mid,b.mid); gl.uniform3fv(uni.seat,b.seat); gl.drawElements(gl.TRIANGLES,n,gl.UNSIGNED_INT,from*4); }); } }; }
 // How far a bud is drawn: as far as its kit has really got, and a step there shows here as growth. A unit is whole, then small.
-const settle=u=>{ u=Math.max(0,Math.min(1,u)); return u*u*(3-2*u); }, budWant=b=>b.g.copy?copyWant(b.g.copy):b.g.kit?(k=>k.stage===4?1:k.parts?(k.parts[1]<k.parts[0]?.04+.58*k.parts[1]/k.parts[0]:.7+.26*k.parts[2]/k.parts[0]):k.stage===3?.88:k.stage===2?.79:.7)(b.g.kit):b.g.unit?1:0;
-function budStage(b,now,calm){ const s=kept.buds.get(b.g.key), want=budWant(b); if(!s||calm) return [want,b.g.unit?1:0];
-  const dt=Math.max(0,Math.min(.25,(now-s.at)/1000)); s.at=now; s.shown+=Math.max(-dt*.4,Math.min(dt*.11,want-s.shown)); if(b.g.unit&&s.shown>=1&&!s.unit) s.unit=now; return [s.shown,b.g.unit&&s.unit?settle((now-s.unit)/2500):0]; }
-const budMoving=(b,now,calm)=>{ const [g,u]=budStage(b,now,calm); return Math.abs(g-budWant(b))>1e-3||!!b.g.unit&&u<1; };
+const settle=u=>{ u=Math.max(0,Math.min(1,u)); return u*u*(3-2*u); }, budWant=b=>b.g.copy?copyWant(b.g.copy):b.g.kit?(k=>k.stage===4?1:k.parts?(k.parts[1]<k.parts[0]?.04+.58*k.parts[1]/k.parts[0]:.7+.26*k.parts[2]/k.parts[0]):k.stage===3?.88:k.stage===2?.79:.7)(b.g.kit):b.g.forming?(b.g.forming.stage>=3?.8:b.g.forming.stage===2?.5:.2):b.g.unit?1:0;
+function budStage(b,now,calm){ const s=kept.buds.get(b.g.key), want=budWant(b); if(!s||calm) return [want,b.g.unit&&!b.g.shell?1:0];
+  const dt=Math.max(0,Math.min(.25,(now-s.at)/1000)); s.at=now; s.shown+=Math.max(-dt*.4,Math.min(dt*.11,want-s.shown)); if(b.g.unit&&!b.g.shell&&s.shown>=1&&!s.unit) s.unit=now; return [s.shown,b.g.unit&&s.unit?settle((now-s.unit)/2500):0]; }
+const budMoving=(b,now,calm)=>{ const [g,u]=budStage(b,now,calm); return Math.abs(g-budWant(b))>1e-3||!!b.g.unit&&!b.g.shell&&u<1; };
 function budsSeen(buds,now){ const next=new Map(); buds.forEach(({g})=>next.set(g.key,kept.buds.get(g.key)||{shown:0,at:now,unit:0})); kept.buds=next; }
 // What crosses a handed-over kit's roots runs along its bud: out to it and back, each as fast as it really goes.
 const budPhase=new Map();

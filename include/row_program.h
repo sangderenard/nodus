@@ -120,14 +120,6 @@ inline RowParcel parcel_of_version(const std::filesystem::path& repo, const std:
     return p;
 }
 
-// ---- platform region: how this machine's shell takes a quoted command ----
-#if defined(_WIN32)
-inline std::string quoted_command(const std::string& c) { return "\"" + c + "\""; }   // cmd takes the outermost pair away
-#else
-inline std::string quoted_command(const std::string& c) { return c; }
-#endif
-// ---- end platform region ----
-
 // A parcel's files written under `folder`/<its key> and built there by the row builder (nodus_row_build), as a row
 // worker builds one: the library it made, or "" with what was said last.
 inline std::string build_parcel(const RowParcel& parcel, const std::filesystem::path& folder, const std::string& builder, std::string& said) {
@@ -144,7 +136,7 @@ inline std::string build_parcel(const RowParcel& parcel, const std::filesystem::
         out << text;
         if (!out) { said = "its source could not be written"; return {}; }
     }
-    const bool good = plugin_versions::run(quoted_command("\"" + builder + "\" \"" + (root / parcel.main).generic_string() + "\" \"--repo=" + root.generic_string() + "\" 2>&1"), &said);
+    const bool good = plugin_versions::run("\"" + builder + "\" \"" + (root / parcel.main).generic_string() + "\" \"--repo=" + root.generic_string() + "\" 2>&1", &said);
     const size_t at = said.rfind("\nlibrary ");
     if (!good || at == std::string::npos) {
         if (said.size() > 6000) said = said.substr(said.size() - 6000);

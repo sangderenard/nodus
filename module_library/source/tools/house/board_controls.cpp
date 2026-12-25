@@ -1,6 +1,7 @@
 // A board's controls and the house's control desk. Machine code: compiled with STUDIO_MACHINE_ROW.
 #include "board_controls.h"
 #include "inventory.h"
+#include "walk_signals.h"
 
 #include "row_settings.h"
 #include "tool_api.h"
@@ -110,7 +111,7 @@ public:
         house::Reader r{in};
         int boards{};
         std::uint32_t magic{}, version{};
-        if (!r(magic)(version)(boards).ok || magic != house::magic("HCDK") || (version < 1 || version > 4) ||
+        if (!r(magic)(version)(boards).ok || magic != house::magic("HCDK") || (version < 1 || version > 5) ||
             boards < 1 || boards > 256) return false;
         std::vector<ControlFace> faces;
         std::vector<int> native_outputs;
@@ -123,6 +124,7 @@ public:
                 r(face.board)(face.field)(face.center)(face.right)(face.up)(face.normal)(face.half);
                 if (version>=3) r(face.native_output)(face.native_packet);
                 if (version>=4) r(face.actor_offset);
+                if (version>=5) r(face.pose);
             }
             if (version>=3) r(native_outputs);
             if (version>=4) r(local_actor);
@@ -144,6 +146,7 @@ public:
         boards_ = boards;
         local_actor_=local_actor;
         faces_=std::move(faces);
+        placed_=faces_;
         waiting_.assign(std::size_t(boards_), {});
         unmatched_.clear();
         actor_unmatched_.clear();
@@ -154,7 +157,7 @@ public:
         return true;
     }
     int32_t aim_pin() const { return boards_+3+int(native_outputs_.size()); }
-    int32_t row_port_count() const override { return faces_.empty()?1+boards_:aim_pin()+4; }
+    int32_t row_port_count() const override { return faces_.empty()?1+boards_:aim_pin()+5; }
     ToolRowPort row_port(int32_t pin) const override {
         if (pin == 0) return {ToolPortKind::Argument, 0.f, .1f, "orders", sizeof(BoardControlOrder)};
         if (!faces_.empty() && pin==boards_+1) return {ToolPortKind::Argument,0.f,.45f,"aimed controls",sizeof(InventoryPickupRay)};
@@ -163,6 +166,7 @@ public:
         if (!faces_.empty() && pin==aim_pin()+1) return {ToolPortKind::Return,1.f,.9f,"display pointer",sizeof(NodusShellPointer)};
         if(!faces_.empty()&&pin==aim_pin()+2)return {ToolPortKind::Argument,0.f,.95f,"actor controls",sizeof(ActorUseRay)};
         if(!faces_.empty()&&pin==aim_pin()+3)return {ToolPortKind::Return,1.f,.95f,"actor pickup ray",sizeof(ActorUseRay)};
+        if(!faces_.empty()&&pin==aim_pin()+4)return {ToolPortKind::Argument,0.f,.97f,"moved parts",sizeof(WalkEdit)};
         if (pin>=boards_+3 && std::size_t(pin-boards_-3)<native_outputs_.size()) {
             const auto size=native_outputs_[pin-boards_-3];
             return {ToolPortKind::Return,1.f,.8f,"native control",std::uint32_t(size<0?8:size)};
@@ -177,6 +181,9 @@ public:
         for (BoardControlOrder o{}; ports.consume(ports.host, 0, &o, sizeof(o), &used);)
             if (used == sizeof(o) && o.board >= 0 && o.board < boards_) waiting_[std::size_t(o.board)].push_back(o.control);
         if (!faces_.empty()) {
+            for (WalkEdit moved{}; ports.consume(ports.host,aim_pin()+4,&moved,sizeof(moved),&used);)
+                if (used==sizeof(moved) && moved.kind==WalkEdit::pose && moved.index>0 && std::ranges::all_of(moved.values,[](double v){return std::isfinite(v);}))
+                    for (std::size_t i=0;i<faces_.size();++i) if (faces_[i].pose==moved.index) placed_[i]=placed(faces_[i],moved.values);
             // A hover ray is observation only. It uses precisely the same face selector as a press.
             for (InventoryPickupRay ray{}; ports.consume(ports.host,aim_pin(),&ray,sizeof(ray),&used);) {
                 if (used!=sizeof(ray)) continue;
@@ -247,6 +254,16 @@ private:
         }
         return true;
     }
+    static ControlFace placed(ControlFace face,const std::array<double,16>& m) {
+        const auto turned=[&](const std::array<double,3>& v,double w) {
+            std::array<double,3> out{};
+            for (int i=0;i<3;++i) out[i]=m[i]*v[0]+m[4+i]*v[1]+m[8+i]*v[2]+m[12+i]*w;
+            return out;
+        };
+        face.center=turned(face.center,1.);
+        for (auto* axis : {&face.right,&face.up,&face.normal}) *axis=turned(*axis,0.);
+        return face;
+    }
     const ControlFace* aimed(const InventoryPickupRay& ray) const {
         const auto dot=[](const auto& a,const auto& b) { return a[0]*b[0]+a[1]*b[1]+a[2]*b[2]; };
         if (!std::isfinite(ray.reach) || ray.reach<0. ||
@@ -254,7 +271,7 @@ private:
             return nullptr;
         double nearest=std::min(1.65,ray.reach+.006);
         const ControlFace* selected=nullptr;
-        for (const auto& face : faces_) {
+        for (const auto& face : placed_) {
             const auto toward=dot(ray.direction,face.normal);
             if (toward>=-.07) continue;
             const std::array<double,3> from{face.center[0]-ray.eye[0],face.center[1]-ray.eye[1],face.center[2]-ray.eye[2]};
@@ -270,7 +287,7 @@ private:
     int boards_{1};
     std::uint64_t local_actor_{};
     std::vector<std::deque<BoardControl>> waiting_;
-    std::vector<ControlFace> faces_;
+    std::vector<ControlFace> faces_,placed_;   // as built, and where each is now
     std::deque<InventoryPickupRay> unmatched_;
     std::deque<ActorUseRay> actor_unmatched_;
     std::vector<int> native_outputs_;

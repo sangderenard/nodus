@@ -38,6 +38,7 @@
 #include "nodus_shell_contract.h"
 #include "python_row_workflow.h"
 #include "house/freight_lift.h"
+#include "house/work_view.h"
 #include "stack_fan_settings.h"
 #include "tcp_byte_stream_tool.h"
 #include "policy_port.h"
@@ -717,26 +718,7 @@ void lay_sheet_motion(HouseBuild& h) {
     };
     // The motion boards use the same standard timing law as the render card. Their own fitted crystals
     // receive the graph's game-time reference instead of the render gate's wall-time reference.
-    auto timing=timing_product(h);
-    if (timing.empty()) {
-        if (auto lines=h.lines_of("map_render_timing"); !lines.empty()) {
-            word(lines.front(),"render timing placement");
-            timing=word(lines.front(),"standard timing-card product");
-        }
-    }
-    std::map<std::string,double> crystals;
-    for (auto& line : h.lines_of("timing_crystal")) {
-        const auto board=word(line,"timing crystal board");
-        word(line,"timing crystal reference");
-        std::istringstream frequency(word(line,"timing crystal frequency"));
-        double hz{};
-        std::string unit;
-        if (!(frequency >> hz >> unit)) continue;
-        if (unit=="MHz") hz*=1e6;
-        else if (unit=="kHz") hz*=1e3;
-        else if (unit!="Hz") continue;
-        if (std::isfinite(hz) && hz>0.) crystals.emplace(board,hz);
-    }
+    const auto timing=crystal_timing_product(h);
     for (const auto& board : order) {
         auto& card = cards.at(board);
         if (card.jobs.empty() || (!card.source.empty() && (card.source == board || !cards.contains(card.source))))
@@ -757,8 +739,8 @@ void lay_sheet_motion(HouseBuild& h) {
         const auto machine = machine_of(h, h.house, owner_of(board));
         auto* canvas = machine.canvas;
         const int table = h.table(canvas, board);
-        const auto crystal=crystals.find(board);
-        if (timing.empty() || crystal==crystals.end()) throw std::runtime_error(board+": no timing-card product or fitted crystal");
+        const double crystal=board_crystal(h,board);
+        if (timing.empty() || !(crystal>0.)) throw std::runtime_error(board+": no timing-card product or fitted crystal");
         h.table_class(canvas, table, timed_class(h,timing,with_power(read_bytes(h.packaged(card.schema)))));
         // Loaded at start: the first job's tapes and origin, and the stock and material counts.
         FieldInitSettings start;
@@ -773,7 +755,7 @@ void lay_sheet_motion(HouseBuild& h) {
             start.set("available", stock);
         }
         mains_board(h, canvas, table, board, {{"field_init", saved(start)}});
-        lay_timing_card(h,canvas,table,timing,"period_s",crystal->second);
+        lay_timing_card(h,canvas,table,timing,"period_s",crystal);
         h.row(canvas,table,"board_controls");
         // The selector on the motion chip changes the job-memory address. Lay the corresponding programs on
         // its memory chip; the single-job brake already has its program loaded by the BIOS.
@@ -1250,7 +1232,7 @@ void lay_player_controls(HouseBuild& h) {
 // Local native device peers retain the same system port records. Video and audio use the
 // existing tensor packet codec so neither a tensor handle nor a process address crosses the wire.
 constexpr std::uint16_t head_input_port=18810,head_display_info_port=18811,head_display_port=18812,
-                        head_pointer_port=18813,head_audio_port=18814,head_wheel_port=18815;
+                        head_pointer_port=18813,head_audio_port=18814,head_wheel_port=18815,head_aim_port=18817;
 constexpr std::uint64_t head_packet_limit=64u*1024u*1024u;
 
 struct HeadRow {int table, row;};
@@ -1259,7 +1241,8 @@ HeadRow head_stream(HouseBuild& h,NodusHeadlessGraph* canvas,const std::string& 
     nodus::net::TcpByteStreamConfig config;
     config.id="tcp_byte_stream";config.port=port;config.dial=dial;config.reconnectable=true;
     config.maximum_frame_bytes=bytes<0?head_packet_limit:std::uint64_t(bytes);
-    config.pending_frames=2;config.broadcast_readers=broadcast?4:0;
+    config.pending_frames=!outgoing&&bytes>0?16:2;   // small records from the head: a late tick catches up at once
+    config.broadcast_readers=broadcast?4:0;
     config.zero_on_disconnect=release;
     if(outgoing)config.send_bytes=bytes;else config.receive_bytes=bytes;
     const int table=h.table(canvas,name);
@@ -1287,7 +1270,7 @@ void lay_head_transport(HouseBuild& h,NodusHeadlessGraph* canvas) {
     const auto av=word(dishes.empty()?masts.front():dishes.front(),"A/V antenna");
     head_stream(h,canvas,"Native head input",head_input_port,sizeof(NodusShellInputV2),false,false,false,true);
     h.cable("@Native head input.tcp_byte_stream:receive > @"+av+"/receiver.sdl_input:shell input v2",
-            cable_text(sizeof(NodusShellInputV2),2)+" empty wait");
+            cable_text(sizeof(NodusShellInputV2),16)+" empty wait");
     head_stream(h,canvas,"Native head display info",head_display_info_port,sizeof(NodusShellDisplayInfo),false,false,false,true);
     auto cameras=h.lines_of("map_view_rack");
     if(cameras.empty())throw std::runtime_error("Native device peer needs a camera");
@@ -1301,6 +1284,14 @@ void lay_head_transport(HouseBuild& h,NodusHeadlessGraph* canvas) {
         h.cable("@Native head wheel.tcp_byte_stream:receive > @"+io+".game_controller:wheel",cable_text(sizeof(double),8)+" empty skip");
     }
     head_stream(h,canvas,"Native head pointer",head_pointer_port,sizeof(NodusShellPointer),true,false,true);
+    // Where the player stands and looks, for the head's work view; the newest.
+    if(auto walkers=h.lines_of("map_walk_board");!walkers.empty()) {
+        const auto walker=word(walkers.front(),"walk board");
+        h.split(walker,"walk_collide",{"control aim"},sizeof(studio::machines::InventoryPickupRay),false,true);
+        head_stream(h,canvas,"Native head aim",head_aim_port,sizeof(studio::machines::InventoryPickupRay),true,false,true);
+        h.cable("@"+walker+".walk_collide:control aim > @Native head aim.tcp_byte_stream:send",
+                "bytes "+std::to_string(sizeof(studio::machines::InventoryPickupRay))+" slots 1 keep 1 empty skip");
+    }
     const char* tensor="bytes 8 slots 2 type abstract-tensor";
     head_codec(h,canvas,"Native head display packet",false,true);
     head_stream(h,canvas,"Native head display",head_display_port,-1,true,false,true);
@@ -1390,9 +1381,12 @@ void lay_data_dish(HouseBuild& h) {
         lane("data_map_frame",-1,2,true,"@Map image packet.frame_tensor_packet:tensor out");
     }
     if(h.has("map_heavens")) {
-        lane("environment_clock",sizeof(ClockSample),4,false,"@Heavens.heavens_ephemeris_in:0");
+        const auto clocks=name+"/network/environment_clock split";
+        h.split_table(canvas,clocks,sizeof(ClockSample),false,false);
+        lane("environment_clock",sizeof(ClockSample),4,false,"@"+clocks+".port_split:0");
+        h.cable("@"+clocks+".port_split:1 > @Heavens.heavens_ephemeris_in:0","bytes "+std::to_string(sizeof(ClockSample))+" slots 4 empty skip");
         if(h.has("map_heavens_clouds") && h.has("map_heavens_atmosphere"))
-            h.cable("@"+name+"/network/environment_clock.tcp_byte_stream:receive > @Heavens clouds.heavens_clouds_in:3",
+            h.cable("@"+clocks+".port_split:2 > @Heavens clouds.heavens_clouds_in:3",
                     "bytes "+std::to_string(sizeof(ClockSample))+" slots 4 empty skip");
         lane("environment_state",sizeof(EnvironmentReading),1,true,"@Heavens.heavens_ephemeris_out:environment state",1);
     }
@@ -1440,7 +1434,10 @@ void lay_data_dish(HouseBuild& h) {
         }
     }
     if(const auto raster=h.raster_board();!raster.empty()){
-        lane("data_geometry",-1,4,true,dish+"11");
+        // The gateway can be closed or stuck. This wire then keeps its newest packets instead of refusing more: refusing
+        // would reach back through the dish and the raster to the Phong board and stop the player's picture
+        // (tests/phong_stuck_reader_test.cpp). The gateway starts again at the dish's next keyframe, within five seconds.
+        lane("data_geometry",-1,64,true,dish+"11",64);
         h.cable("@"+raster+".phong_raster:geometry feed > @"+name+".data_dish:geometry in",
                 "bytes 8 slots 4 type abstract-tensor dtype 16 empty skip");
         if(h.has("map_video_lab_vcr"))
@@ -1508,6 +1505,43 @@ void lay_data_dish(HouseBuild& h) {
     }
 }
 
+// The head's work view, its shelf of photographs, and the stream that says where the player stands (house/work_view.h).
+void lay_work_view(HouseBuild& house,HouseBuild& peer,NodusHeadlessGraph* canvas) {
+    using namespace studio::machines;
+    const auto tool=peer.tool_id("work_view"),shelf_tool=peer.tool_id("photo_shelf");
+    if(tool.empty()||shelf_tool.empty()||!house.has("map_walk_board"))return;
+    WorkViewSettings settings;
+    for(auto& line:house.lines_of("controls")) {
+        double move{},run{},jump{},look{};
+        if(line>>move>>run>>jump>>look&&look>0)settings.sensitivity=look;
+    }
+    for(auto& line:house.lines_of("face_control")) {
+        WorkControl c;
+        std::string identity,machine,action;
+        bool drag{};
+        std::array<double,6> plane{};
+        if(!(line>>std::quoted(c.machine)>>std::quoted(identity)>>std::quoted(c.label)>>std::quoted(machine)>>std::quoted(action)>>drag))continue;
+        for(auto& v:c.center)line>>v;
+        for(auto& v:plane)line>>v;
+        for(auto& v:c.normal)line>>v;
+        for(auto& v:c.half)line>>v;
+        if(!line)continue;
+        if(c.label.empty())c.label=identity;
+        settings.controls.push_back(std::move(c));
+    }
+    const auto aim=head_stream(peer,canvas,"Device aim",head_aim_port,sizeof(InventoryPickupRay),false,true);
+    const auto [view,row]=lay_row(canvas,"Work view",tool.c_str(),saved(settings));
+    const auto folder=(house.home/"photos").u8string();
+    const auto [shelf,reader]=lay_row(canvas,"Photo shelf",shelf_tool.c_str(),saved(PhotoAlbumSettings{{folder.begin(),folder.end()}}));
+    lay_view_between(canvas,view,row);
+    lay_cable(canvas,{aim.table,contact(aim.row,1),view,row_contact(row,5)},fifo(sizeof(InventoryPickupRay),2));
+    lay_cable(canvas,{view,row_contact(row,11),shelf,row_contact(reader,0)},fifo(sizeof(PhotoAsk),2));
+    lay_cable(canvas,{shelf,row_contact(reader,1),view,row_contact(row,12)},fifo(sizeof(PhotoPrint),2));
+    if(!nodus_headless_set_port_empty(canvas,view,row_contact(row,12),nodus::kPortEmptySkip)||
+       !nodus_headless_set_module_empty_input(canvas,shelf,1)||!nodus_headless_set_module_exec_mode(canvas,shelf,3))
+        throw std::runtime_error("Cannot clock the work view");
+}
+
 }  // namespace
 
 void build_device_peer(HouseBuild& house,const std::filesystem::path& file) {
@@ -1538,6 +1572,7 @@ void build_device_peer(HouseBuild& house,const std::filesystem::path& file) {
             port_out(canvas,nodus_shell_audio,unpack.table,contact(unpack.row,1),tensors);
         }
         lay_shell_link(canvas);
+        lay_work_view(house,peer,canvas);
         if(const auto view=peer.tool_id("graph_view");!view.empty())lay_graph_view(canvas,view.c_str(),peer.tool_id("tcp_byte_stream").c_str());
         if(!nodus_headless_save_file(canvas,file.string().c_str()))throw std::runtime_error("Cannot save the device peer canvas");
         nodus_headless_destroy(peer.top);

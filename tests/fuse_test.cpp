@@ -18,7 +18,9 @@ static int failures = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %d %s\n", __LINE__, #c); ++failures; } } while (0)
 using Clock = std::chrono::steady_clock;
 
-int main() {
+// Each part by its name, or all of them: line, nested, cases, wide, boards, finder.
+int main(int argc, char** argv) {
+    const auto part = [&](const char* name) { return argc < 2 || !std::strcmp(argv[1], name); };
     const std::string repo = NODUS_REPO_ROOT;
     auto* g = nodus_headless_create();
     const auto build = [&](const char* name) {
@@ -103,10 +105,11 @@ int main() {
         std::printf("%-22s %7.1f us a tick at one item a tick, %d ticks from in to out, %d items\n", what, us, ticks, came - before);
         return us;
     };
+    char why[600] = {};
+    if (part("line")) {
     const int before = tensors();
     const double apart = measure("apart");
     CHECK(came == sent && !wrong);
-    char why[600] = {};
     const auto fuse = [&](std::vector<int32_t> m) { why[0] = 0; return nodus_headless_fuse_tables(g, m.data(), int32_t(m.size()), repo.c_str(), nullptr, why, sizeof(why)); };
 
     const int32_t tables = nodus_headless_get_module_count(g);
@@ -130,8 +133,9 @@ int main() {
         CHECK(came == sent && !wrong);
     }
     CHECK(tensors() == before);
+    }
     nodus_headless_destroy(g);
-    {   // Cables that cross nested canvases (owner, 2026-12-23: "make sure fusing handles cross nested fifo").
+    if (part("nested")) {   // Cables that cross nested canvases (owner, 2026-12-23: "make sure fusing handles cross nested fifo").
         // given -> widen 0 -> narrow 0 -> widen 1 -> (wire) -> [narrow 1 -> widen 2] -> (wire) -> narrow 2 -> widen 3 -> narrow 3 -> made,
         // the bracketed pair in a canvas that a canvas row holds. Three groups are fused one after another: one whose cables
         // in and out are both wires, one with a wire out, one with a wire in. Then they are taken apart again.
@@ -196,7 +200,175 @@ int main() {
         CHECK(tensors() == held_before);
         nodus_headless_destroy(top);
     }
-    {   // Tables as boards are: flow rows steering the turn by fields of the table's own object (owner, 2026-12-23: the flow
+    if (part("cases")) {   // Whole graphs, and what tables and cables do beyond carrying (owner, 2026-12-24: "all of those sound
+        // solvable by just articulating those cases in the procedure for stitching the code together").
+        // given -> widen A -> (wire) -> [abs -> narrow A] -> (wire) -> widen B -> narrow B -> made. abs is a row the program
+        // brings itself, with no source and no library; narrow B keeps its stack between runs; widen B runs every other tick.
+        g = nodus_headless_create();
+        NodusHeadlessGraph* top = g;
+        sent = came = wrong = 0;
+        added = 2 * .075;
+        char holder_row[1024] = {};
+        CHECK(nodus_headless_build_plugin_source((repo + "/module_library/source/tools/canvas_row.cpp").c_str(), repo.c_str(), (repo + "/module_library").c_str(), holder_row, sizeof(holder_row)));
+        const std::string frame_text = "CANVAS V4\n1280 720 48\nOFFSET 0 0\n";
+        std::vector<uint8_t> frame(16 + frame_text.size());
+        const uint32_t head[2] = {0x3152434E, 1};
+        const uint64_t frame_size = frame_text.size();
+        std::memcpy(frame.data(), head, 8); std::memcpy(frame.data() + 8, &frame_size, 8); std::memcpy(frame.data() + 16, frame_text.data(), frame_text.size());
+        const int32_t given = nodus_headless_declare_canvas_port(top, "given", GP_CANVAS_PORT_IN, 0), made = nodus_headless_declare_canvas_port(top, "made", GP_CANVAS_PORT_OUT, 0);
+        const int32_t base = nodus_headless_canvas_root_module(top);
+        const int32_t wa = table("widen A", widen, false);
+        GP_CanvasModuleDesc hd{};
+        hd.w = 260; hd.h = 120;
+        std::snprintf(hd.label, sizeof(hd.label), "nested pair");
+        const int32_t holder = nodus_headless_add_module(top, &hd);
+        const GP_CanvasModuleRowDesc held[] = {{1, 0, 0, 1, holder_row}};
+        CHECK(holder >= 0 && nodus_headless_set_module_rows(top, holder, held, 1) && nodus_headless_set_module_stack_contract(top, holder, 1) &&
+              nodus_headless_set_row_state(top, holder, 0, frame.data(), frame.size()));
+        NodusHeadlessGraph* inner = nodus_headless_row_canvas(top, holder, 0);
+        CHECK(inner && inner != top);
+        g = inner;
+        const int32_t ab = table("abs", "abstract_tensor.abs", false), na = table("narrow A", narrow, false);
+        lay(ab, 1, na, 0);
+        g = top;
+        const int32_t wb = table("widen B", widen, false), nb = table("narrow B", narrow, false);
+        CHECK(nodus_headless_set_module_stack_loopback(top, nb, 1) && nodus_headless_set_module_exec_skip_count(top, wb, 1));
+        lay(base, given, wa, 0);
+        const NodusHeadlessFifoConfig wire{8, 64, 0, type, 2, 0, 0};
+        CHECK(nodus_headless_connect_across(top, wa, 1, inner, ab, 0, "", &wire, why, sizeof(why)) >= 0 && nodus_headless_connect_across(inner, na, 1, top, wb, 0, "", &wire, why, sizeof(why)) >= 0);
+        lay(wb, 1, nb, 0); lay(nb, 1, base, made);
+        const int held_before = tensors();
+        const auto backlog = [&](const char* what) { for (int i = 0; i < 20; ++i) give(); for (int i = 0; i < 4; ++i) nodus_headless_step(g, 1. / 60.); std::printf("case %s: %d on their way\n", what, sent - came); };
+        const auto all_through = [&](const char* what) { const int before = sent; for (int i = 0; i < 200; ++i) { if (i % 2) give(); step(); } drain(); const bool good = came == sent && !wrong && sent > before; std::printf("case %s: %d sent, %d came, %d wrong, %d tensors more than at first\n", what, sent, came, wrong, tensors() - held_before); return good; };
+        CHECK(all_through("apart"));
+
+        // Everything that can be, with packets on their way in every cable; widen B runs by other settings and is left out.
+        char said[4000] = {};
+        const auto everything = [&](int32_t flags) { said[0] = 0; const int32_t t = nodus_headless_fuse_group(g, nullptr, nullptr, 0, repo.c_str(), nullptr, flags, said, sizeof(said)); std::printf("case everything, flags %d: fused as table %d %s\n", flags, t, said); return t; };
+        backlog("before fusing");
+        int32_t one = everything(2);
+        CHECK(one >= 0);
+        int32_t paused = 0;
+        CHECK(nodus_headless_get_module_paused(top, holder, &paused) && paused);     // nothing in it is left to run
+        CHECK(nodus_headless_get_module_paused(top, wb, &paused) && !paused);
+        CHECK(all_through("everything that can be"));
+        // Saved fused, and loaded: the wires are laid at their own ends and handed over again.
+        const std::string file = "fused.canvas";
+        CHECK(nodus_headless_save_file(top, file.c_str()));
+        {
+            auto* was = g;
+            const int s0 = sent, c0 = came;
+            g = nodus_headless_create();
+            sent = came = 0;
+            CHECK(nodus_headless_load_file(g, file.c_str()));
+            CHECK(all_through("loaded from a file, fused"));
+            CHECK(nodus_headless_unfuse_tables(g, one));
+            CHECK(all_through("loaded from a file, taken apart"));
+            nodus_headless_destroy(g);
+            g = was; sent = s0; came = c0;
+        }
+        // Taken apart with packets on their way: none are lost and they keep their order.
+        for (int i = 0; i < 100; ++i) { give(); nodus_headless_step(g, 1. / 60.); }
+        CHECK(one >= 0 && nodus_headless_unfuse_tables(top, one));
+        CHECK(nodus_headless_get_module_paused(top, holder, &paused) && !paused);
+        drain();
+        std::printf("case taken apart full: %d sent, %d came, %d wrong\n", sent, came, wrong);
+        CHECK(came == sent && !wrong);
+        CHECK(all_through("apart again"));
+
+        // Forced: widen B with them, run as the one row runs.
+        backlog("before forcing");
+        one = everything(3);
+        CHECK(one >= 0 && nodus_headless_get_module_paused(top, wb, &paused) && paused);
+        CHECK(all_through("everything, forced"));
+        CHECK(one >= 0 && nodus_headless_unfuse_tables(top, one));
+        CHECK(all_through("apart after forcing"));
+
+        // Part of a canvas below: abs goes, narrow A stays, so their own cable is held from the canvas above.
+        NodusHeadlessGraph* where[2] = {top, inner};
+        const int32_t which[2] = {wa, ab};
+        backlog("before the part");
+        one = nodus_headless_fuse_group(top, where, which, 2, repo.c_str(), nullptr, 0, said, sizeof(said));
+        std::printf("case part of a canvas below: fused as table %d %s\n", one, said);
+        CHECK(one >= 0 && nodus_headless_get_module_paused(top, holder, &paused) && !paused);
+        CHECK(all_through("part of a canvas below"));
+        for (int i = 0; i < 40; ++i) { give(); nodus_headless_step(g, 1. / 60.); }
+        CHECK(one >= 0 && nodus_headless_unfuse_tables(top, one));
+        CHECK(all_through("and apart"));
+        // This graph has nothing that takes back what abs was given: one tensor an item stays, fused or apart; no more, no fewer.
+        CHECK(tensors() == held_before + sent + 200);
+        nodus_headless_destroy(top);
+    }
+    added = pairs * .075;
+    if (part("wide")) {   // One row with more ports than a row before a table's last has numbers for: forty tables, each with its own way in and out.
+        g = nodus_headless_create();
+        constexpr int ways = 40;
+        for (int k = 0; k < ways; ++k) {
+            const int32_t in_k = nodus_headless_declare_canvas_port(g, ("in_" + std::to_string(k)).c_str(), GP_CANVAS_PORT_IN, 0);
+            const int32_t out_k = nodus_headless_declare_canvas_port(g, ("out_" + std::to_string(k)).c_str(), GP_CANVAS_PORT_OUT, 0);
+            const int32_t t = table(("way " + std::to_string(k)).c_str(), keep, true), base = nodus_headless_canvas_root_module(g);
+            lay(base, in_k, t, row_port); lay(t, row_port + 1, base, out_k);
+        }
+        const auto through = [&] {
+            int good = 0;
+            for (int k = 0; k < ways; ++k) {
+                const uint64_t shape[1] = {1};
+                const uint64_t h = nodus_tensor_create(NODUS_DTYPE_F64, 1, shape);
+                const double v = 100 + k;
+                nodus_tensor_write(h, 0, &v, 8);
+                CHECK(nodus_headless_canvas_port_publish(g, ("in_" + std::to_string(k)).c_str(), &h, sizeof(h)));
+            }
+            for (int i = 0; i < 20; ++i) nodus_headless_step(g, 1. / 60.);
+            for (int k = 0; k < ways; ++k) {
+                uint64_t h = 0;
+                size_t n = 0;
+                double v = 0;
+                if (!nodus_headless_canvas_port_consume(g, ("out_" + std::to_string(k)).c_str(), &h, sizeof(h), &n) || !h) continue;
+                good += nodus_tensor_read(h, 0, &v, 8) == 8 && v == 100 + k;
+                nodus_tensor_destroy(h);
+            }
+            return good;
+        };
+        const int apart = through();
+        char said[4000] = {};
+        // The next commonest run setting after the last there is: no group, and told so.
+        char source[4096] = {};
+        CHECK(nodus_headless_fuse_group_source(g, nullptr, nullptr, 0, repo.c_str(), 2 | 200 << 8, source, sizeof(source), said, sizeof(said)) == 0 && !std::strcmp(said, "no more groups"));
+        const int32_t one = nodus_headless_fuse_group(g, nullptr, nullptr, 0, repo.c_str(), nullptr, 2, said, sizeof(said));
+        const int fused = through();
+        // What a row holds and does not save goes over with it: way 0's output is full, so its row keeps the newest it was
+        // given; taken apart, and as one again, the last to come out must be the last that went in.
+        const auto kept = [&](bool apart_first) {
+            double last = 0, v = 0;
+            for (int i = 0; i < 100; ++i) {
+                const uint64_t shape[1] = {1};
+                const uint64_t h = nodus_tensor_create(NODUS_DTYPE_F64, 1, shape);
+                v = 1000 + i;
+                nodus_tensor_write(h, 0, &v, 8);
+                if (nodus_headless_canvas_port_publish(g, "in_0", &h, sizeof(h))) last = v; else nodus_tensor_destroy(h);
+                nodus_headless_step(g, 1. / 60.);
+            }
+            const bool changed = apart_first ? nodus_headless_unfuse_tables(g, one) != 0
+                                             : nodus_headless_fuse_group(g, nullptr, nullptr, 0, repo.c_str(), nullptr, 2, said, sizeof(said)) == one;
+            double came_last = 0;
+            for (int i = 0; i < 200; ++i) {
+                nodus_headless_step(g, 1. / 60.);
+                uint64_t h = 0;
+                size_t n = 0;
+                if (nodus_headless_canvas_port_consume(g, "out_0", &h, sizeof(h), &n) && h) { nodus_tensor_read(h, 0, &came_last, 8); nodus_tensor_destroy(h); }
+            }
+            std::printf("wide: kept across %s: %.0f of %.0f\n", apart_first ? "taking apart" : "fusing", came_last, last);
+            return changed && last > 0 && came_last == last;
+        };
+        CHECK(one >= 0 && kept(true));
+        const int again = through();
+        CHECK(kept(false));
+        CHECK(through() == ways && nodus_headless_unfuse_tables(g, one) && through() == ways);
+        std::printf("wide: %d of %d ways carry apart, %d as one row of %d ports, %d apart again %s\n", apart, ways, fused, 2 * ways, again, said);
+        CHECK(apart == ways && fused == ways && again == ways);
+        nodus_headless_destroy(g);
+    }
+    if (part("boards")) {   // Tables as boards are: flow rows steering the turn by fields of the table's own object (owner, 2026-12-23: the flow
         // operators are no obstacle). given -> gate -> round -> made.
         //   gate:  Input, If(powered), widen, narrow, End, count, Output     class: powered, seen
         //   round: Input, Loop, count, Break(done), End, Output              class: seen, done   (three counts a turn)
@@ -254,7 +426,7 @@ int main() {
             const int at_fuse = sent;
             const double boards_one = measure("boards as one row");
             CHECK(came == sent && !wrong && sent > at_fuse);
-            CHECK(*field(gate, "seen") == at_fuse);      // the tables' own objects stand still: the one row has its own
+            CHECK(*field(gate, "seen") == sent);         // the one row works on the tables' own objects, where they are
             std::printf("%.1f times the speed\n", boards_apart / boards_one);
             CHECK(nodus_headless_unfuse_tables(g, one));
             // Apart again they go on from what the one row counted, and from its power state.
@@ -266,7 +438,7 @@ int main() {
         nodus_headless_destroy(g);
         added = pairs * .075;
     }
-    {   // The group finder, on readings made by hand: a busy chain 0>1>2 with a quiet cable on to 3, which costs no more cut cables
+    if (part("finder")) {   // The group finder, on readings made by hand: a busy chain 0>1>2 with a quiet cable on to 3, which costs no more cut cables
         // to take in, and 4 that cannot join.
         using namespace nodus::canvas_hook;
         TimingSnapshot t;

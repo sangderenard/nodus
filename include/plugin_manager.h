@@ -47,6 +47,10 @@ int gp_plugin_build_and_load_with_host(const char* build_dir,
 // library. `module_src` should be an absolute path to the module source (.cpp).
 // `repo_root` is used as an include directory for the scratch CMake project and may
 // be null. Returns 1 on success and writes the registered id to out_id.
+// Builds the rows among these that are not kept yet, all in one project beside each other, so that each one's own
+// gp_plugin_build_module_and_load finds its build made. How many were built; one that does not compile says so when it is asked for.
+int gp_plugin_prepare_modules(const char* const* module_srcs, int count, const char* repo_root);
+
 int gp_plugin_build_module_and_load(const char* module_src,
 									const char* repo_root,
 									const char* dest_dir,

@@ -190,6 +190,11 @@ NODUS_HEADLESS_API int32_t nodus_headless_register_link_dialer(
 // Renew a terminal dialer already owned by this graph. Rows and target stay bound.
 NODUS_HEADLESS_API int32_t nodus_headless_renew_link_dialer(
     NodusHeadlessGraph* g, const char* tool_id, const uint8_t* control_ticket128, const uint8_t* bulk_ticket128);
+// The same for a link registered with a UDP rendezvous (nodus_headless_register_link_udp_dialer): the next rendezvous,
+// issued for the same prefix and role. 0 while the link still waits or is linked, for a link that renews itself (one kept
+// with a key, one a hub introduced), and for one this graph does not own.
+NODUS_HEADLESS_API int32_t nodus_headless_renew_link_udp_dialer(
+    NodusHeadlessGraph* g, const char* tool_id, const uint8_t* link_id16, uint64_t expires_at, const uint8_t* key32);
 // Dialer through WinHTTP (stage 4): `host` is a name or an address, `path_base` the public path before the prefix
 // (null = "/ws/link/"), secure 1 = wss:// (0 = ws://). pin32: SHA-256 of the server certificate's DER, or null for
 // Windows certificate validation. Nothing blocks; the rows advance the dial. 1 on success.
@@ -305,14 +310,33 @@ NODUS_HEADLESS_API int32_t nodus_headless_set_shift_route(NodusHeadlessGraph* g,
 // the cables that leave the group move to the new table's ports, contracts and all. The old tables are paused and kept, so
 // nodus_headless_unfuse_tables puts everything back. `library`: null builds it here, which takes as long as a compile; or
 // a library of the same group built beforehand, from the source nodus_headless_fuse_source wrote.
-// A group that would not behave the same is refused with why: rows that hold a canvas, steer the table's flow, or use the
-// table's object, cables among them that wait, thin out or drop, tables of different run settings, a source that is no
-// longer what the running row was built from.
+// What a table or a cable does beyond carrying is stitched into the one row. A group that would not behave the same is
+// refused with why: a row that holds a canvas or runs in a process of its own, a cable that thins out by a rule the one
+// row has no words for, tables of different run settings, a source that is no longer what the running row was built from.
 NODUS_HEADLESS_API int32_t nodus_headless_fuse_source(NodusHeadlessGraph* g, const int32_t* modules, int32_t count, const char* repo,
                                                       char* out_source, int32_t capacity, char* error, int32_t error_capacity);
 NODUS_HEADLESS_API int32_t nodus_headless_fuse_tables(NodusHeadlessGraph* g, const int32_t* modules, int32_t count, const char* repo,
                                                       const char* library, char* error, int32_t error_capacity);
 NODUS_HEADLESS_API int32_t nodus_headless_unfuse_tables(NodusHeadlessGraph* g, int32_t fused);
+// The same for tables of `g` and of the canvases its rows hold: modules[i] of canvases[i] (canvases null: all of `g`), or,
+// with count 0, every table from `g` down. The canvases' tables stand still while it is done, and what waits in the cables
+// goes with them, in and, when they are taken apart, out again. flags: 1 force, tables whose run settings, guards or
+// thinned-out cables differ are taken as the one row runs them; 2 fit, a table that cannot be in one is left out and runs
+// on, and `said` names each and why, a line each. A canvas row all of whose tables went is stopped with them. One row runs
+// by one run setting, the commonest; flags >> 8 (0 to 255) asks for the next commonest, and so on.
+// fuse_group_source: how many tables are in the source it wrote, 0 with why. fuse_group: the new table's index, -1 with why.
+NODUS_HEADLESS_API int32_t nodus_headless_fuse_group_source(NodusHeadlessGraph* g, NodusHeadlessGraph* const* canvases, const int32_t* modules,
+                                                            int32_t count, const char* repo, int32_t flags, char* out_source, int32_t capacity,
+                                                            char* said, int32_t said_capacity);
+NODUS_HEADLESS_API int32_t nodus_headless_fuse_group(NodusHeadlessGraph* g, NodusHeadlessGraph* const* canvases, const int32_t* modules, int32_t count,
+                                                     const char* repo, const char* library, int32_t flags, char* error, int32_t error_capacity);
+// The canvas serves its graph's page, with every linked instance it looks at, on `port` of this machine, view only
+// (module_library/source/tools/graph_page.cpp): the table's index, -1 with why. Before its clock starts.
+NODUS_HEADLESS_API int32_t nodus_headless_serve_graph(NodusHeadlessGraph* g, int32_t port, char* error, int32_t error_capacity);
+// The canvas compiles itself and rests as few rows (module_library/source/tools/fuse_keeper.cpp): lays the table that does it,
+// or leaves the one that is there as it was saved. The table's index, -1 with why.
+// `hold`: a line for each kind of table that stands still while it times a group, by how its name begins; null for none.
+NODUS_HEADLESS_API int32_t nodus_headless_fuse_itself(NodusHeadlessGraph* g, const char* repo, const char* builder, const char* hold, char* error, int32_t error_capacity);
 // Kits (include/kit_records.h): a group of tables of one canvas, compiled as one row as above, that the instance at the far
 // end of `link_id` lays and runs as a table of its own. `link_id` is a link this instance offers over a hub, whose far end
 // is cabled to a row worker (nodus_headless_offer_rows): the kit's source travels there and is built for that processor.
@@ -352,6 +376,8 @@ NODUS_HEADLESS_API int32_t nodus_headless_kit_count(NodusHeadlessGraph* g, const
 // whose key is in its folder, and its graph is looked at under `name`.
 // child = 1: `host_program` is started with those arguments as a child of this process, and ends with it.
 // child = 0: nothing is started; whoever runs a host program with start.args has an independent process that dials in.
+// child + 2: the libraries are used as they are built here, none built again (the same computer only).
+// The fixed ports its rows listen on are moved by 1000 for the first copy, 2000 for the second (the host's --port-shift).
 // `host_arguments`: more arguments for the host, one a line ("--rate\n200"). Returns at once: 1, or 0 with why.
 // nodus_headless_copy_state fills name and 8 numbers: stage, libraries, libraries done, libraries built from source,
 // child, its process id (a child's, once it has said it), the link's port here, graph seen. `said`: why it was refused.
@@ -743,6 +769,9 @@ NODUS_HEADLESS_API int32_t nodus_headless_deploy_python_row(
     char* out_staged_wrapper, int32_t out_staged_wrapper_cap);
 NODUS_HEADLESS_API int32_t nodus_headless_unload_plugin(const char* tool_id);
 // Build and load one already-generated ordinary Nodus plugin source.  This is
+// Builds those of these row sources that no build is kept of, all beside each other (gp_plugin_prepare_modules): whoever
+// will ask for many rows one after another says so first. How many were built.
+NODUS_HEADLESS_API int32_t nodus_headless_prepare_plugin_sources(const char* const* source_paths, int32_t count, const char* nodus_root);
 // the narrow native half used by strict product adopters: product validation
 // and source generation happen before this call; registration still goes
 // through the same PluginLoader/ToolRegistry authority as every other row.

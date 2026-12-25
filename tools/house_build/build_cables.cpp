@@ -215,7 +215,7 @@ void interactive_tables(HouseBuild& h, NodusHeadlessGraph* g) {
 void recording_path_policy(HouseBuild& h) {
     if (!h.has("map_video_lab_vcr") || !h.has("map_video_matrix")) return;
     using Table = std::pair<NodusHeadlessGraph*,int>;
-    std::set<Table> scheduled, polling, decision;
+    std::set<Table> scheduled, polling, decision, own;   // `own`: runs Free, since in the tick a picture on the card would hold the whole house
     std::vector<NodusHeadlessGraph*> canvases;
     const auto raster=h.raster_board();
     const auto visit=[&](auto&& self,NodusHeadlessGraph* g)->void {
@@ -223,7 +223,7 @@ void recording_path_policy(HouseBuild& h) {
         for(int m=0;m<nodus_headless_get_module_count(g);++m) {
             char identity[1024]{};
             nodus_headless_module_identity(g,m,identity,sizeof(identity));
-            if(!raster.empty() && raster==identity)scheduled.emplace(g,m);
+            if(!raster.empty() && raster==identity){scheduled.emplace(g,m);own.emplace(g,m);}
             for(int r=0;r<nodus_headless_get_module_row_count(g,m);++r) {
                 GP_CanvasModuleRowInfo info{};char id[512]{};
                 if(nodus_headless_get_module_row(g,m,r,&info,id,sizeof(id))) {
@@ -231,9 +231,15 @@ void recording_path_policy(HouseBuild& h) {
                     if(const auto at=tool.find("_ver_");at!=std::string::npos)tool.resize(at);
                     const bool capture=tool=="vcr_capture", session=tool=="remote_session", tap=tool=="vcr_tap";
                     const bool archive=tool=="archive_workspace" || tool=="archive_replay" ||
-                        tool=="archive_gl_replay_dispatch" || tool=="archive_refinement_candidates";
+                        tool=="archive_gl_replay_dispatch" || tool=="archive_refinement_candidates" ||
+                        tool=="panorama_places";
                     if(capture || session || tap || archive || tool=="render_timing_card" || tool=="rack_camera" || tool=="walk_collide")polling.emplace(g,m);
                     if(session)decision.emplace(g,m);
+                    // In the tick each of these would add a tick to every picture: the plan, its poses and the board that orders it.
+                    if(tool=="nodus.tensor.state.library" || tool=="archive_library_session" || tool=="rack_filter" || tool=="rack_pose" || tool=="phong_resolve") {
+                        own.emplace(g,m);
+                        if(!nodus_headless_set_module_exec_mode(g,m,3))throw std::runtime_error("Cannot run a step of the picture Free");
+                    }
                     if(capture || session || tap || archive || tool=="render_timing_card" || tool=="walk_collide" ||
                        tool=="rack_camera" || tool=="rack_pose" || tool=="rack_filter" ||
                        tool=="nodus.studio.geometry.sampled_visibility" || tool=="phong_resolve" ||
@@ -263,7 +269,7 @@ void recording_path_policy(HouseBuild& h) {
             // be available. Other work is polled on that existing clock.
             if(!decision.contains(to) || existing!=nodus::kPortEmptyWait)input=nodus::kPortEmptySkip;
         }
-        path.push_back({owner,index,wire,source&&target?0:-1,input,source?0:-2,target?0:-2});
+        path.push_back({owner,index,wire,source&&target?0:-1,input,source&&!own.contains(from)?0:-2,target&&!own.contains(to)?0:-2});
     };
     for(auto* g:canvases)for(int e=0;e<nodus_headless_get_edge_count(g);++e) {
         GP_CanvasEdgeDesc edge{};int type{};
@@ -275,6 +281,29 @@ void recording_path_policy(HouseBuild& h) {
     }
     if(path.empty() || !nodus_headless_apply_path_policy(h.top,path.data(),int32_t(path.size())))
         throw std::runtime_error("Cannot apply the recording path policy");
+    // The recorder's machine runs once a frame on a thread of its own, whether a frame came or not: it waits for encoders, and
+    // it goes on to the next of the map's places when one has finished.
+    for (auto& line : h.lines_of("map_video_lab_vcr")) {
+        std::string name;
+        line >> std::quoted(name);
+        const auto slash = name.rfind('/');
+        NodusHeadlessGraph* g = nullptr;
+        const int m = slash == std::string::npos ? -1 : nodus_headless_find_place(h.top, ("@" + name).c_str(), &g);
+        if (m < 0 || !g) throw std::runtime_error("The recorder " + name + " is not laid");
+        const auto skip = [&](int contact) {
+            if (!nodus_headless_set_port_empty(g, m, contact, nodus::kPortEmptySkip)) throw std::runtime_error("Cannot let the recorder run without input");
+        };
+        for (int e = 0; e < nodus_headless_get_edge_count(g); ++e) {
+            GP_CanvasEdgeDesc edge{}; int type{};
+            if (nodus_headless_get_edge(g, e, &edge, &type) && edge.b_module == m) skip(edge.b_contact_idx);
+        }
+        for (int w = 0; w < nodus_headless_wire_count(h.top); ++w) {
+            NodusHeadlessGraph *a = nullptr, *b = nullptr; int am{}, ac{}, bm{}, bc{};
+            if (nodus_headless_wire_ends(h.top, w, &a, &am, &ac, &b, &bm, &bc) && b == g && bm == m) skip(bc);
+        }
+        if (!nodus_headless_set_module_exec_mode(g, m, 3) || !nodus_headless_set_module_free_clock(g, m, 1))
+            throw std::runtime_error("Cannot give the recorder its clock");
+    }
 }
 
 void check_crossings(HouseBuild& h) {
@@ -331,6 +360,39 @@ void check_crossings(HouseBuild& h) {
 }  // namespace
 
 void restore_raster_job_rows(HouseBuild& h);
+
+// A card with Inputs none of which has a cable, now that every cable is laid, has nothing to work on: it would work out the
+// same answer from nothing at every tick, for nobody. It is laid switched off, and named, for whoever wires it to see
+// (owner, 2026-12-24: "a lot of packets for something i bet doesnt need to be running constant updates").
+void rest_unfed_cards(HouseBuild& h) {
+    for (auto& s : h.lines_of("map_socketed_board")) {
+        std::string identity;
+        NodusHeadlessGraph* g = nullptr;
+        if (!(s >> std::quoted(identity))) continue;
+        const int table = nodus_headless_find_place(h.top, ("@" + identity).c_str(), &g);
+        if (table < 0 || !g) continue;
+        std::set<int> inputs;
+        for (int r = 0, n = nodus_headless_get_module_row_count(g, table); r < n; ++r) {
+            GP_CanvasModuleRowInfo row{};
+            char id[512] = {};
+            if (gp_canvas_get_declared_module_row(nodus_headless_canvas_context(g), table, r, &row, id, sizeof(id)) >= 0 && row.kind == 0) inputs.insert(row.contact_idx);
+        }
+        bool fed = inputs.empty();
+        for (int e = 0, n = nodus_headless_get_edge_count(g); e < n && !fed; ++e) {
+            GP_CanvasEdgeDesc d{};
+            int32_t type = 0;
+            fed = nodus_headless_get_edge(g, e, &d, &type) && d.b_module == table && inputs.count(d.b_contact_idx);
+        }
+        for (int w = 0; w < nodus_headless_wire_count(h.top) && !fed; ++w) {
+            NodusHeadlessGraph *a = nullptr, *b = nullptr;
+            int32_t am = -1, ac = -1, bm = -1, bc = -1;
+            fed = nodus_headless_wire_ends(h.top, w, &a, &am, &ac, &b, &bm, &bc) && b == g && bm == table && inputs.count(bc);
+        }
+        if (fed) continue;
+        if (!nodus_headless_set_module_paused(g, table, 1)) throw std::runtime_error(identity + ": cannot be switched off");
+        std::fprintf(stderr, "house build: %s is laid switched off: none of its inputs has a cable\n", identity.c_str());
+    }
+}
 
 void build_cables(HouseBuild& h) {
     restore_raster_job_rows(h);
@@ -416,6 +478,8 @@ void build_cables(HouseBuild& h) {
                 throw std::runtime_error("Cannot finalize the Geometry Filter input contract");
         }
     }
+    h.report_doubled_cables();
+    rest_unfed_cards(h);
     interactive_tables(h,h.top);
     recording_path_policy(h);
     if (!refused.empty()) {

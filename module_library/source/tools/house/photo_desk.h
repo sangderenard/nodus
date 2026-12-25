@@ -1,0 +1,120 @@
+#pragma once
+// The Bright Studio's photo desk ("photo_desk"): the server on its small desk. Someone picks a machine of the house there
+// and it sets the studio for a square-on photograph of it (studio_set.h): the machine's second drawing on the table or the
+// floor, the camera before it, a key light on each side, the table out of the way of a machine too large for it. Then it
+// orders the picture from the Phong raster (photo_order.h), which waits until the stands are where they were sent.
+//
+// Everything it does is asked for in words on its command pin; the desk's buttons send the same words:
+//   next | prev | rack (the next rack) | side (another side of the same machine) | find <words of its name or title>
+//   place (set it up) | shoot (set it up and take the picture) | all (shoot every machine from here on) | clear
+// `find`, `place` and `shoot` may name the machine: "shoot compute_rack rear".
+// Pins: 0 commands in (PhotoCommand), 1 stands out (WalkEdit poses: the walker's "edits" and the control desk's "moved
+// parts"), 2 camera head out (F64 [7]: eye, direction, head; the camera rack's head pose), 3 photo order out, 4 photo in
+// (PhotoTaken), 5 screen out (a pixel frame, 960 x 600), 6 print out (PhotoPrint: the finished picture, to the album).
+#include "photo_order.h"
+#include "row_settings.h"
+#include "studio_set.h"
+
+#include <array>
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+
+struct ITool;
+
+namespace studio::machines {
+
+struct PhotoCommand { std::array<char, 128> text{}; };
+
+// A finished picture and what it is of. Its middle is the middle of the machine's side, and every pixel is `scale` metres
+// of that side, seen from `distance` in front of it, so any control of the machine is at a known place in it. The image is the receiver's to destroy.
+struct PhotoPrint {
+    std::array<char, 192> name{}, title{};
+    std::array<char, 16> side{};
+    std::array<double, 3> middle{};
+    double yaw{}, scale{}, distance{};
+    std::uint64_t image{};                            // U8 [h, w, 3], top row first
+};
+
+// One side of a machine, or of a rack (the package's photo_subject lines).
+struct PhotoSubject {
+    std::string name, title, side;
+    double yaw{};
+    std::array<double, 3> middle{};
+    std::array<double, 2> half{};
+    std::array<double, 3> low{}, high{};
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> parts;
+};
+// A movable unit of the studio (studio_set lines): its pose number and where it was built.
+struct PhotoUnit {
+    std::string name;
+    std::int32_t pose{};
+    std::array<double, 3> at{};
+    double yaw{};
+};
+// The floor cord of one of those units (studio_cord lines): the pose numbers of its two runs, and how it was laid.
+struct PhotoCord {
+    std::string unit;
+    std::array<std::int32_t, 2> poses{};
+    std::array<double, 3> anchor{}, foot{}, elbow{};
+};
+struct PhotoDeskSettings {
+    std::vector<PhotoSubject> subjects;
+    std::vector<PhotoUnit> units;
+    std::vector<PhotoCord> cords;
+    std::array<double, 13> room{};                    // photo_room: floor, ceiling, left, right, back, front, stage x z, table height width depth, aside x z
+    std::array<double, 5> lens{};                     // photo_lens: shortest, longest, gate width, gate height, nearest
+    std::int32_t head{};                              // the studio camera among the camera rack's heads
+    std::array<double, 3> eye{}, direction{0., 0., -1.};   // and where that camera was built
+
+    static constexpr std::uint32_t kMagic = house::magic("HPHD");
+    bool serialize(OutputArchive& out) const {
+        house::Writer w{out};
+        if (!house::open_settings(w, kMagic, 2) || !w(std::uint64_t(subjects.size())).ok) return false;
+        for (const auto& s : subjects) {
+            w(s.name)(s.title)(s.side)(s.yaw)(s.middle)(s.half)(s.low)(s.high)(std::uint64_t(s.parts.size()));
+            for (const auto& [first, count] : s.parts) w(first)(count);
+        }
+        w(std::uint64_t(units.size()));
+        for (const auto& u : units) w(u.name)(u.pose)(u.at)(u.yaw);
+        w(std::uint64_t(cords.size()));
+        for (const auto& c : cords) w(c.unit)(c.poses)(c.anchor)(c.foot)(c.elbow);
+        return w(room)(lens)(head)(eye)(direction).ok;
+    }
+    bool deserialize(InputArchive& in) {
+        house::Reader r{in};
+        PhotoDeskSettings s;
+        std::uint64_t count{};
+        if (!house::open_settings(r, kMagic, 2) || !r(count).ok || count > house::Reader::kMaxCount) return false;
+        s.subjects.resize(std::size_t(count));
+        for (auto& x : s.subjects) {
+            std::uint64_t runs{};
+            if (!r(x.name)(x.title)(x.side)(x.yaw)(x.middle)(x.half)(x.low)(x.high)(runs).ok || runs > house::Reader::kMaxCount) return false;
+            x.parts.resize(std::size_t(runs));
+            for (auto& [first, n] : x.parts) r(first)(n);
+        }
+        if (!r(count).ok || count > house::Reader::kMaxCount) return false;
+        s.units.resize(std::size_t(count));
+        for (auto& u : s.units) r(u.name)(u.pose)(u.at)(u.yaw);
+        if (!r(count).ok || count > house::Reader::kMaxCount) return false;
+        s.cords.resize(std::size_t(count));
+        for (auto& c : s.cords) r(c.unit)(c.poses)(c.anchor)(c.foot)(c.elbow);
+        if (!r(s.room)(s.lens)(s.head)(s.eye)(s.direction).ok) return false;
+        *this = std::move(s);
+        return true;
+    }
+};
+ITool* make_photo_desk();   // the row "photo_desk": settings = PhotoDeskSettings
+
+// The album ("photo_album"): each print becomes a PNG file in the settings' folder,
+// named after its machine and side, with what PhotoPrint says as the file's own text. A machine photographed again
+// replaces its picture. Pin 0: prints in. Its table runs on its own (Free): the disk keeps nobody waiting.
+struct PhotoAlbumSettings {
+    std::string folder;
+    static constexpr std::uint32_t kMagic = house::magic("HPHA");
+    bool serialize(OutputArchive& out) const { house::Writer w{out}; return house::open_settings(w, kMagic, 1) && w(folder).ok; }
+    bool deserialize(InputArchive& in) { house::Reader r{in}; return house::open_settings(r, kMagic, 1) && r(folder).ok; }
+};
+ITool* make_photo_album();
+}  // namespace studio::machines

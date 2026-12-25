@@ -19,6 +19,9 @@
 #define NODUS_PLUGIN_DESTROY_NAME canvas_row_test_destroy
 #define NODUS_PLUGIN_SOURCE_NAME canvas_row_test_source
 #include "../module_library/source/tools/canvas_row.cpp"
+#include "graph_policy.h"
+#include <array>
+#include <thread>
 
 #include <algorithm>
 #include <array>
@@ -1127,6 +1130,82 @@ void stack_tree_wire_case(const char* canvas_id, const std::filesystem::path& di
     std::printf("stack tree wire: single delivery in both copy orders, idle wait, trash returned\n");
 }
 
+nodus::graph_policy::Policy policy_make(nodus::graph_policy::Command c, uint64_t topology) {
+    nodus::graph_policy::Policy p;
+    p.head.command = uint32_t(c); p.head.topology = topology;
+    return p;
+}
+struct PolicyAnswer { nodus::graph_policy::Receipt receipt; nodus::graph_policy::Policy policy; };
+PolicyAnswer policy_call(NodusHeadlessGraph* g, const nodus::graph_policy::Policy& p) {
+    namespace gp = nodus::graph_policy;
+    const auto bytes = gp::encode(p);
+    std::vector<uint8_t> out(1 << 20);
+    const int64_t n = nodus_headless_graph_policy(g, bytes.data(), int64_t(bytes.size()), out.data(), int64_t(out.size()));
+    PolicyAnswer a{};
+    CHECK(n >= int64_t(sizeof(a.receipt)) && n <= int64_t(out.size()));
+    std::memcpy(&a.receipt, out.data(), sizeof(a.receipt));
+    if (n > int64_t(sizeof(a.receipt))) CHECK(gp::decode(out.data() + sizeof(a.receipt), size_t(n) - sizeof(a.receipt), a.policy));
+    return a;
+}
+// A Free table's clock linked to another canvas's ticks, and to every third packet of a path; kept by a save.
+void linked_clock_case(const char* tool_id, const std::filesystem::path& dir) {
+    namespace gp = nodus::graph_policy;
+    auto* g = nodus_headless_create();
+    CHECK(g);
+    const int sender = pass_table(g, "sender"), reader = pass_table(g, "reader"), by_path = pass_table(g, "by path"), by_tick = pass_table(g, "by tick"), holder = add_module(g, "holder");
+    const auto state = child_canvas_state(dir, -1);
+    const int32_t row = nodus_headless_bind_plugin_tool(g, holder, tool_id);
+    CHECK(row >= 0 && nodus_headless_set_row_state(g, holder, row, state.data(), state.size()));
+    CHECK(nodus_headless_set_module_exec_skip_count(g, holder, 1));       // the canvas in it ticks every second tick
+    const auto fifo = float_fifo();
+    const int data = nodus_headless_declare_canvas_port(g, "data", kCanvasPortIn, 0), root = nodus_headless_canvas_root_module(g);
+    const GP_CanvasEdgeDesc in{root, data, sender, 0}, over{sender, 1, reader, 0};
+    const int a = nodus_headless_add_edge(g, &in, 0), path = nodus_headless_add_edge(g, &over, 0);
+    CHECK(a >= 0 && path >= 0 && nodus_headless_configure_edge_fifo(g, a, &fifo) && nodus_headless_configure_edge_fifo(g, path, &fifo));
+    nodus_headless_set_module_timing_enabled(g, 1);
+    nodus_headless_step(g, 1.0 / 60.0);
+
+    const auto seen = policy_call(g, policy_make(gp::Command::current, 0));
+    int32_t inner = -1;
+    for (const auto& t : seen.policy.tables) inner = std::max(inner, t.canvas);
+    CHECK(inner == 1);
+    auto p = policy_make(gp::Command::apply, seen.receipt.topology);
+    for (const auto& [module, clock, skip] : {std::array{by_path, gp::follow_path(0, path), 2}, std::array{by_tick, gp::follow_tick(inner), 0}}) {
+        gp::Table t;
+        t.canvas = 0; t.module = module; t.mode = 3; t.clock = clock; t.skip = skip;
+        p.tables.push_back(t);
+    }
+    CHECK(policy_call(g, p).receipt.status == 1);
+    const auto check = [&](NodusHeadlessGraph* of, const char* when) {
+        const auto now = policy_call(of, policy_make(gp::Command::current, 0)).policy;
+        for (const auto& t : now.tables) if (t.canvas == 0) {
+            if (t.module == by_path) CHECK(t.clock == gp::follow_path(0, path));
+            if (t.module == by_tick) CHECK(t.clock == gp::follow_tick(inner));
+        }
+        const auto runs = [&](int m) { uint64_t n = 0; double s = 0; nodus_headless_get_module_timing(of, m, &n, &s); return n; };
+        const auto turn = [&](int n) {
+            while (n--) { nodus_headless_step(of, 1.0 / 60.0); std::this_thread::sleep_for(std::chrono::milliseconds(4)); }
+        };
+        turn(4);
+        const uint64_t p0 = runs(by_path), t0 = runs(by_tick);
+        turn(30);                                             // the sender's Output row sends one packet a tick
+        const uint64_t p1 = runs(by_path) - p0, t1 = runs(by_tick) - t0;
+        std::printf("linked clocks, %s: %llu runs by every third of 30 packets, %llu by 30 ticks of a canvas that takes every second\n", when,
+                    (unsigned long long)p1, (unsigned long long)t1);
+        CHECK(p1 >= 9 && p1 <= 11 && t1 >= 14 && t1 <= 16);
+    };
+    check(g, "as set");
+    const auto file = (dir / "clock-links.canvas").string();
+    CHECK(nodus_headless_save_file(g, file.c_str()));
+    auto* again = nodus_headless_create();
+    CHECK(again && nodus_headless_load_file(again, file.c_str()));
+    nodus_headless_set_module_timing_enabled(again, 1);
+    nodus_headless_step(again, 1.0 / 60.0);
+    check(again, "loaded");
+    nodus_headless_destroy(again);
+    nodus_headless_destroy(g);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1153,6 +1232,7 @@ int main(int argc, char** argv) {
     across_case(tool_id, dir);
     declared_case(tool_id, dir);
     clock_case(tool_id, dir);
+    linked_clock_case(tool_id, dir);
     pause_case(tool_id, dir);
     stack_tree_wire_case(tool_id, dir);
 

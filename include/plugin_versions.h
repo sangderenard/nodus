@@ -11,6 +11,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -81,7 +82,7 @@ inline std::vector<fs::path> unlisted(const fs::path& report, const fs::path& re
 
 inline bool run(const std::string& command, std::string* out = nullptr) {
 #ifdef _WIN32
-    FILE* pipe = _popen(command.c_str(), "rb");
+    FILE* pipe = _popen(("\"" + command + "\"").c_str(), "rb");      // cmd takes the outermost quotes off
 #else
     FILE* pipe = popen(command.c_str(), "r");
 #endif
@@ -110,7 +111,7 @@ inline std::string record(const fs::path& repo, const std::vector<fs::path>& fil
     const auto fail = [&](const char* why) { error = why; return std::string(); };
     if (files.empty()) return fail("no source");
     const std::string stem = files.front().stem().string(), ref = ref_of(stem), git = "git -C \"" + repo.generic_string() + "\" ";
-    static unsigned serial = 0;
+    static std::atomic<unsigned> serial{0};               // several are recorded at once
     const fs::path scratch = fs::temp_directory_path() / ("nodus_version_" + stem + "_" + std::to_string(std::random_device{}()) + "_" + std::to_string(serial++));
     std::error_code e;
     fs::create_directories(scratch, e);
@@ -127,6 +128,10 @@ inline std::string record(const fs::path& repo, const std::vector<fs::path>& fil
         if (!std::getline(lines, hash)) return fail("Git stored fewer files than were given");
         if (!hash.empty() && hash.back() == '\r') hash.pop_back();
         std::string at = f.lexically_relative(fs::absolute(repo).lexically_normal()).generic_string();
+        // The same checkout by another name (a link to its folder).
+        std::error_code e;
+        if (at.empty() || at.rfind("..", 0) == 0 || fs::path(at).is_absolute())
+            if (const auto same = fs::canonical(f, e).lexically_relative(fs::canonical(repo, e)).generic_string(); !e && !same.empty() && same.rfind("..", 0) != 0 && !fs::path(same).is_absolute()) at = same;
         if (at.empty() || at.rfind("..", 0) == 0 || f.is_absolute() && fs::path(at).is_absolute()) {   // from another checkout
             at = "outside/" + f.generic_string();
             std::erase(at, ':');

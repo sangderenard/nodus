@@ -19,6 +19,21 @@ builder in between, outside the house's ticks. From the house's own machine only
                                                                           stands stopped there. None: all of it does.
                          {"do": "settle", "kit": "<16 hex>", "link": id}   once the other instance has answered, the tables it
                                                                           runs are stopped here; "settled": false until then
+                         {"do": "copy", "name": "..", "child": true, "as_built": true}   a copy of the whole house as a process of its
+                                                                          own beside it (nodus_headless_copy_instance), its
+                                                                          fixed ports moved; not a child: only written, with
+                                                                          what starts it in its folder
+                         {"do": "copies"}                                  how far each copy has got
+                         {"do": "fuse"[, "tables": [[canvas, table], ..]][, "force": true][, "fit": true]}   those tables, or every one there
+                                                                          is, compiled into one row and put in their place;
+                                                                          table -1: all from that canvas down. "fit" leaves out
+                                                                          what cannot be in it, "force" takes tables whose run
+                                                                          settings differ
+                         {"do": "unfuse", "table": [canvas, table]}        taken apart again
+                         {"do": "fused"}                                   the tables that stand for others now
+                         {"do": "itself"[, "on": true | false]}            the house fuses itself, all it can and one group after
+                                                                          another, and keeps what is cheaper (fuse_keeper.cpp);
+                                                                          without "on" only how that stands
                          {"do": "state"}                                   the build in hand
 """
 from __future__ import annotations
@@ -32,7 +47,8 @@ import threading
 import house_graph
 import house_rows
 
-KIT = 21                      # canvas_hook.h Op::Kit
+KIT, COPY, FUSE = 21, 23, 24  # canvas_hook.h Op::Kit, Op::CopyInstance, Op::FuseGroup
+COPIES = house_rows.REPO.parent / "studio-game" / "copies"
 LINK = re.compile(r"[A-Za-z0-9_.\-]{1,64}")
 NAME = re.compile(r"[0-9a-f]{16}")
 Refused = house_rows.Refused
@@ -122,15 +138,11 @@ class Kits:
                 if status != 1:
                     end["why"] = source or "The house would not write these tables as one row"
                     return
-                done = subprocess.run([str(self.builder), source, "--note=kit for " + (link or "this instance")], capture_output=True, text=True, encoding="utf-8",
-                                      errors="replace", cwd=self.repo, timeout=1200, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                said = dict(line.split(" ", 1) for line in done.stdout.splitlines() if " " in line and line.split(" ", 1)[0] in ("row", "library", "version"))
-                if done.returncode or not said.get("library"):
-                    lines = (done.stdout + "\n" + done.stderr).splitlines()
-                    errors = list(dict.fromkeys(line.strip() for line in lines if re.search(r"\berror\b", line, re.I)))
-                    end["why"] = "\n".join((errors or lines[-20:])[:40])[:8000] or "The build gave no reason"
+                library, why = self.compile(source, "kit for " + (link or "this instance"))
+                if not library:
+                    end["why"] = why
                     return
-                status, _, name = self.ask(1, "\n".join((str(self.repo), said["library"], link)), data, canvas)
+                status, _, name = self.ask(1, "\n".join((str(self.repo), library, link)), data, canvas)
                 end = {"state": "planted", "kit": name, "link": link} if status >= 0 and NAME.fullmatch(name) else {"state": "failed", "why": name or "The house would not plant it"}
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 end["why"] = str(error)
@@ -138,6 +150,103 @@ class Kits:
                 self.job = end
         threading.Thread(target=work, daemon=True).start()
         return job
+
+    def fuse(self, tables, force, fit):
+        """Tables compiled into one row where they are. The house writes the source, the builder compiles it outside the
+        house's ticks, and the house puts the row in their place with everything standing still for that one moment."""
+        if not isinstance(tables, list) or len(tables) > 8000 or any(
+                not isinstance(t, list) or len(t) != 2 or any(type(v) is not int or v < -1 for v in t) or t[0] < 0 for t in tables):
+            raise Refused(400, "Name the tables as [canvas, table] pairs, or none for every one")
+        with self.lock:
+            if self.job["state"] == "building":
+                raise Refused(409, "Another kit is being built")
+            self.job = job = {"state": "building", "form": "fused", "tables": len(tables)}
+        data, flags = b"".join(struct.pack("<ii", *t) for t in tables), (1 if force else 0) | (2 if fit else 0)
+
+        def ask(step, text):
+            with self.port() as house:
+                if getattr(house, "connection", None):
+                    house.connection.settimeout(300)        # its sources are compared with their history: Git takes a while
+                status, value, said = house.ask(FUSE, text.encode(), data, a=flags, b=step)
+            return status, value, said.decode("utf-8", "replace")
+
+        def work():
+            end = {"state": "failed", "form": "fused", "why": "The builder stopped"}
+            try:
+                status, count, said_ = ask(0, str(self.repo))
+                if status != 1:
+                    end["why"] = said_ or "The house would not write these tables as one row"
+                    return
+                source, what, *left = said_.split("\n")
+                self.job = dict(job, tables=count, what=what, left=left)
+                library, why = self.compile(source, "tables fused in place", "--fits")
+                while not library and why.startswith("as built "):      # rows whose source does not go with the rest are called as built
+                    status, count, said_ = ask(0, str(self.repo))
+                    if status != 1:
+                        break
+                    source, what, *left = said_.split("\n")
+                    self.job = dict(job, tables=count, what=what, left=left)
+                    library, why = self.compile(source, "tables fused in place", "--fits")
+                if not library:
+                    end = dict(end, why=why, what=what, left=left)
+                    return
+                status, table, said_ = ask(1, "\n".join((str(self.repo), library)))
+                if status != 1:
+                    end = dict(end, why=said_ or "The house would not lay it", what=what, left=left)
+                    return
+                canvas, _, done = said_.partition("\n")
+                end = {"state": "fused", "form": "fused", "table": [int(canvas), table], "tables": count, "what": what, "left": left, "said": done}
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                end["why"] = str(error)
+            finally:
+                self.job = end
+        threading.Thread(target=work, daemon=True).start()
+        return job
+
+    def compile(self, source, note, *how):
+        """(library, why): one is empty."""
+        done = subprocess.run([str(self.builder), source, "--note=" + note, *how], capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", cwd=self.repo, timeout=3600, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        said = dict(line.split(" ", 1) for line in done.stdout.splitlines() if " " in line and line.split(" ", 1)[0] in ("row", "library", "version"))
+        if not done.returncode and said.get("library"):
+            return said["library"], ""
+        lines = (done.stdout + "\n" + done.stderr).splitlines()
+        if done.returncode == 3 and (said_ := [line for line in lines if line.startswith("as built ")]):
+            return "", said_[-1]
+        errors = list(dict.fromkeys(line.strip() for line in lines if re.search(r"\berror\b", line, re.I)))
+        return "", "\n".join((errors or lines[-20:])[:40])[:8000] or "The build gave no reason"
+
+    def itself(self, on=None):
+        # Turned on again it keeps what it was set to, and which groups were no gain.
+        text = ""
+        if on:
+            before = self.itself()["settings"]
+            text = "nodus fuse keeper 1\n" + "".join(f"{k} {v}\n" for k, v in before if k not in ("repo", "builder", "now")) + \
+                f"repo {self.repo.as_posix()}\nbuilder {self.builder.as_posix()}\n"
+        with self.port() as house:
+            status, value, said = house.ask(FUSE, text.encode(), a=-1 if on is None else int(on), b=5)
+        said = said.decode("utf-8", "replace")
+        if status != 1:
+            raise Refused(409, said or "The house refused")
+        settings = [tuple(line.split(" ", 1)) for line in said.splitlines()[1:] if " " in line]
+        return {"on": value == 1, "now": dict(settings).get("now", ""), "settings": settings}
+
+    def unfuse(self, table):
+        if not isinstance(table, list) or len(table) != 2 or any(type(v) is not int or v < 0 for v in table):
+            raise Refused(400, "Name the table as [canvas, table]")
+        with self.port() as house:
+            status, _, said = house.ask(FUSE, b"", struct.pack("<ii", *table), b=2)
+        if status != 1:
+            raise Refused(409, said.decode("utf-8", "replace") or "The house refused")
+        return {"done": "unfuse", "table": table}
+
+    def fused(self):
+        with self.port() as house:
+            status, _, said = house.ask(FUSE, b"", b=3)
+        if status < 0:
+            raise Refused(502, "The house could not say")
+        rows = [line.split(" ", 3) for line in said.decode("utf-8", "replace").splitlines()]
+        return {"fused": [{"table": [int(r[0]), int(r[1])], "tables": int(r[2]), "name": r[3]} for r in rows]}
 
     def hand(self, what, link, kit, stay=False):
         if not isinstance(kit, str) or not NAME.fullmatch(kit) or (link and (not isinstance(link, str) or not LINK.fullmatch(link))):
@@ -154,6 +263,26 @@ class Kits:
             if said != "no such kit":
                 break
         raise Refused(409, said or "The house refused")
+
+    def copy(self, name, child, as_built):
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_\-]{1,40}", name):
+            raise Refused(400, "Give the copy a name of letters, digits, - and _")
+        host = self.builder.with_name(self.builder.name.replace("nodus_row_build", "frontend_shell"))
+        text = "\n".join((name, (COPIES / name).as_posix(), str(self.repo), str(self.builder), str(host)))
+        with self.port() as house:
+            status, _, said = house.ask(COPY, text.encode(), a=1 if child else 0, b=1 if as_built else 0)
+        if status != 1:
+            raise Refused(409, said.decode("utf-8", "replace") or "The house refused")
+        return {"done": "copy", "name": name, "folder": (COPIES / name).as_posix()}
+
+    def copies(self):
+        with self.port() as house:
+            status, _, said = house.ask(COPY, b"", a=-1, b=0)
+        if status < 0:
+            raise Refused(502, "The house could not say")
+        keys = ("name", "stage", "libraries", "done", "built", "child", "pid", "port", "seen", "why")
+        rows = [line.split(" ", 9) for line in said.decode("utf-8", "replace").splitlines()]
+        return {"copies": [{k: v if k in ("name", "why") else int(v) for k, v in zip(keys, row)} for row in rows]}
 
     def duty(self, link, kit, tables):
         if not isinstance(kit, str) or not NAME.fullmatch(kit) or not isinstance(link, str) or not LINK.fullmatch(link):
@@ -185,6 +314,20 @@ class Kits:
             return self.make(body.get("canvas"), body.get("tables"), body.get("link"))
         if what in ("hand", "back", "lift", "forget", "clear"):
             return self.hand(what, body.get("link"), body.get("kit"), body.get("stay") is True)
+        if what == "copy":
+            return self.copy(body.get("name"), body.get("child") is True, body.get("as_built") is True)
+        if what == "fuse":
+            return self.fuse(body.get("tables", []), body.get("force") is True, body.get("fit") is True)
+        if what == "itself":
+            if body.get("on") not in (None, True, False):
+                raise Refused(400, "On, off, or neither to ask")
+            return self.itself(body.get("on"))
+        if what == "unfuse":
+            return self.unfuse(body.get("table"))
+        if what == "fused":
+            return self.fused()
+        if what == "copies":
+            return self.copies()
         if what == "duty":
             return self.duty(body.get("link"), body.get("kit"), body.get("tables"))
         if what == "settle":

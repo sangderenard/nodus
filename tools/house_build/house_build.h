@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <set>
 #include <optional>
 #include <tuple>
 #include <sstream>
@@ -105,6 +106,18 @@ struct HouseBuild {
              std::uint32_t expect = 1);
     // A cable: "<place>.<row>:<port> > <place>.<row>:<port>" with its contract text (nodus_headless_lay_cable).
     void cable(const std::string& pair, const std::string& contract);
+    // A row port has one cable. A port several rows read is split first: a table of its own beside the source's holds a
+    // port_split row, and every cable laid from that port afterwards leaves from the split's next output. `names` are the
+    // port's number and name, as cables give it. newest: a reader that is behind gets only the newest packet.
+    // Asking again for a port that is split already is harmless.
+    void split(const std::string& place, const std::string& row, const std::vector<std::string>& names, std::uint32_t bytes,
+               bool tensors, bool newest);
+    // The table alone: in at port 0, out at 1 and on.
+    void split_table(NodusHeadlessGraph* canvas, const std::string& name, std::uint32_t bytes, bool tensors, bool newest);
+    struct Split { std::string row, table; std::set<std::string> names; std::uint32_t used{}; };
+    std::multimap<std::string, Split> splits;                 // by the source table's identity
+    // Says which row ports have more than one cable: only the first of them carries anything.
+    void report_doubled_cables() const;
 };
 
 // A row found in the tree: its canvas, table and row.
@@ -142,6 +155,10 @@ Bytes flow_state(const std::string& condition, std::uint32_t expect);
 // The table then carries clock_seconds and the clock pin is the House Clock's to cable (never wired here). `timing_product`
 // is the packaged timing card of the house's map_room_timing line, "" when the house has none (a table is then not timed).
 std::string timing_product(const HouseBuild& h);
+// The standard timing card for a board with a crystal of its own: the house's, or else the render card's (the same law).
+std::string crystal_timing_product(const HouseBuild& h);
+// The frequency (Hz) of the crystal fitted on a board (timing_crystal), 0 when it has none.
+double board_crystal(const HouseBuild& h, const std::string& board);
 // The law id every timing card's law row carries ("nodus.machine.<the card's machine>."), "" when the house has none.
 std::string timing_law_prefix(const HouseBuild& h);
 // Programming exists only on a chip, and a chip runs only on a powered board (owner, 2026-12-19): after the house is

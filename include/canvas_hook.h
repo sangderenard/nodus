@@ -76,6 +76,8 @@ enum class Op : uint32_t {
     // Root hook. text = the name this instance gives a linked one; data = that one's whole TimingSnapshot result
     // (graph_peer.h). The graph report shows it beside this graph until it is 30 s old. a = -1 with no data takes it away.
     // a = -2 reads back peer `row` as the report holds it (graph_peer::encode_peer), value = how many there are.
+    // a = -3 is the same over those to pass on: looked at over a link of this instance's own, and not the asking table's.
+    // a = 1 takes one a peer passed on, data = that record, text = that peer.
     // It changes nothing in either graph. value = its tables.
     PeerGraph = 18,
     // Kits (kit_records.h). LayKit and LiftKit are a row worker's, asked on its own hook port "<link>.kits":
@@ -107,6 +109,39 @@ enum class Op : uint32_t {
     // The tables of that kit that run in this canvas; the rest of it stands stopped. value = how many run; -2: the kit
     // does not stand here. After the result, UTF-8 text: how it stands, or why it was refused.
     StandKit = 22,
+    // Root hook: a copy of this whole instance as a process of its own (nodus_headless_copy_instance). text = lines: its
+    // name, its folder, the checkout, the row builder, the host program (may be empty when a = 0), then arguments for the
+    // host, one a line. a = 1 starts it as a child, 0 only writes it; b = 1 uses the libraries as they are built here, 0
+    // builds each again from its recorded source. value = 1. a = -1 changes nothing: value = how many copies there are.
+    // After the result, UTF-8 text: why it was refused; for a = -1 a line a copy: name, stage, libraries, done, built
+    // from source, child, process id, link port, graph seen, and why it was refused.
+    CopyInstance = 23,
+    // Root hook: tables compiled into one row where they are, and back (nodus_headless_fuse_group). data = (int32 canvas,
+    // int32 table) pairs, a canvas its place in a TimingSnapshot; table -1: every table of that canvas and those below it;
+    // none: every table there is. The one row is laid in the deepest canvas that holds them all.
+    //   b = 0 text: the checkout; a = nodus_headless_fuse_group's flags. value = how many tables its source has; the text
+    //         after: the source's path on the first line, then what is in it, then each table left out and why, a line each.
+    //         Compile it with nodus_row_build, outside the house's ticks.
+    //   b = 1 text: the checkout and the built library, a line each; a = the same flags: laid, cabled in, the tables
+    //         stopped. value = the new table; the text after: its canvas's place, then what was done.
+    //   b = 2 data = one pair: that table is taken apart again. value 1.
+    //   b = 3 changes nothing: value = how many such tables run. The text after, a line each: canvas, table, how many
+    //         tables it stands for, its name.
+    //   b = 4 how the graph runs, and changes nothing: the text after: its ticks, a clock in nanoseconds, the processor
+    //         time this process has used in nanoseconds, and a number that is another one after a change to the graph.
+    //   b = 5 the graph fuses itself (fuse_keeper.cpp): a = 1 on, text = the keeper's settings; 0 off, what is fused
+    //         stays; -1 asks. value = 1 on, 0 off. The text after: its settings, and on the last line how it stands.
+    //   b = 6 text: the checkout. value = how many rows' sources were not compared with their libraries yet; the text
+    //         after: library|source, a line each. Planning (b = 0) compares them itself, which takes Git a while.
+    // A table that stands in a fused one is changed by taking that apart first: a SetGraphPolicy that names it is answered
+    // stale and can be asked again, ReplaceRows and the table requests go on at once.
+    // After a refusal, UTF-8 text: why.
+    FuseGroup = 24,
+    // Root hook. The graph report's latest reading, for the row that serves its page (module_library/source/tools/
+    // graph_page.cpp). a = milliseconds between the readings its viewers want (500 to 600000); asking keeps the edge meter
+    // on for a while, as MeterEdges does. data = the version it has, 8 bytes. value = 1 with a newer one after: its version,
+    // 8 bytes, and the entry as JSON; 0 when there is none newer.
+    GraphPage = 25,
 };
 // In table requests, module -1 is the table whose edge carried the request to the hook port: a row asks about its own
 // table without knowing its index. A TimingSnapshot request is independent of this field.

@@ -110,7 +110,7 @@ public:
         BindBuffer(index_buffer, buffers_[6]);
         BufferData(index_buffer, std::ptrdiff_t(index.size() * 4), index.data(), static_draw);
     }
-    // `gold`: for each path, whether a unit stands for a table at its end.
+    // `gold`: for each path, 1 when a unit stands for a table at its end; 2, 3, 4 when it is asleep inside one (nodus_graph_edges_vs.inc).
     void shape(const Shape& s, const std::vector<char>& gold) {
         std::vector<float> v;
         std::vector<std::uint32_t> index;
@@ -123,7 +123,7 @@ public:
                 const V at = c[std::size_t(k)], d = c[std::size_t(std::min(steps, k + 1))] - c[std::size_t(std::max(0, k - 1))];
                 const float l = length(d);
                 if (k) { const V e = at - c[std::size_t(k - 1)]; along += std::sqrt(e[0] * e[0] + e[1] * e[1] + e[2] * e[2]); }
-                for (float side : {-1.f, 1.f}) v.insert(v.end(), {at[0], at[1], at[2], d[0] / l, d[1] / l, d[2] / l, side, along, i < gold.size() && gold[i] ? 1.f : 0.f});
+                for (float side : {-1.f, 1.f}) v.insert(v.end(), {at[0], at[1], at[2], d[0] / l, d[1] / l, d[2] / l, side, along, i < gold.size() ? float(gold[i]) : 0.f});
                 if (k < steps) {
                     const auto b = std::uint32_t((i * (steps + 1) + std::size_t(k)) * 2);
                     index.insert(index.end(), {b, b + 1, b + 2, b + 2, b + 1, b + 3});
@@ -149,6 +149,31 @@ public:
     static void line(std::vector<Ink>& to, float ax, float ay, float bx, float by, float wide, Color c) {
         const float l = std::max(1e-3f, std::hypot(bx - ax, by - ay)), nx = -(by - ay) / l * wide / 2, ny = (bx - ax) / l * wide / 2;
         quad(to, {ax + nx, ay + ny, bx + nx, by + ny, bx - nx, by - ny, ax - nx, ay - ny}, c);
+    }
+    // A clear ball under the curves, more solid toward its rim (the page's coresOf).
+    void ball(float x, float y, float r, Color c) {
+        constexpr int n = 40;
+        static constexpr float ring[][2]{{0, .2f}, {.55f, .26f}, {.82f, .5f}, {.95f, 1}, {1, 0}};
+        const auto at = [&](int i, int k) {
+            const float a = 6.2831853f * float(i) / n, d = ring[k][0], off = .12f * (1 - d);
+            Color ink = c;
+            ink[3] *= ring[k][1];
+            return Ink{x + r * (d * std::cos(a) - off), y + r * (d * std::sin(a) - off * 1.15f), -1, -1, ink};
+        };
+        for (int k = 0; k + 1 < int(std::size(ring)); ++k) for (int i = 0; i < n; ++i) {
+            const Ink a = at(i, k), b = at(i + 1, k), e = at(i + 1, k + 1), f = at(i, k + 1);
+            back.insert(back.end(), {a, b, e, a, e, f});
+        }
+    }
+    // Part of a ring, in turns from its top.
+    void arc(float x, float y, float r, float wide, float from, float to, Color c) {
+        const int n = std::max(1, int(std::ceil((to - from) * 72)));
+        const auto at = [&](float turn, float rr) { const float a = 6.2831853f * (turn - .25f); return std::array<float, 2>{x + rr * std::cos(a), y + rr * std::sin(a)}; };
+        if (to > from) for (int i = 0; i < n; ++i) {
+            const float s = from + (to - from) * float(i) / float(n), e = from + (to - from) * float(i + 1) / float(n);
+            const auto a = at(s, r - wide / 2), b = at(e, r - wide / 2), f = at(e, r + wide / 2), g = at(s, r + wide / 2);
+            quad(back, {a[0], a[1], b[0], b[1], f[0], f[1], g[0], g[1]}, c);
+        }
     }
     void disc(float x, float y, float r, Color c) {
         constexpr int n = 12;
@@ -178,7 +203,7 @@ public:
     }
 
     // The whole picture, as the display's tensor; 0 when it could not be made. Takes what was put in `back` and `front`.
-    std::uint64_t draw(int w, int h, const std::array<float, 9>& turn, float cx, float cy, float radius, float zoom, const std::array<float, 3>& tween) {
+    std::uint64_t draw(int w, int h, const std::array<float, 9>& turn, float cx, float cy, float radius, float zoom, const std::array<float, 3>& tween, const std::array<float, 4>& rest) {
         if (w != wide_ || h != high_) {
             for (int i = 0; i < 2; ++i) {
                 BindRenderbuffer(renderbuffer, stores_[i]);
@@ -202,6 +227,7 @@ public:
             Uniform4f(GetUniformLocation(curves_, "view"), cx, cy, radius, zoom);
             Uniform2f(GetUniformLocation(curves_, "size"), float(w), float(h));
             Uniform3f(GetUniformLocation(curves_, "tween"), tween[0], tween[1], tween[2]);
+            Uniform4f(GetUniformLocation(curves_, "rest"), rest[0], rest[1], rest[2], rest[3]);
             point(0, {{0, 3, 0}, {1, 3, 3}, {2, 3, 6}}, 9);
             point(1, {{3, 4, 0}, {4, 4, 4}, {5, 3, 8}, {6, 4, 11}}, flow_size);
             point(2, {{7, 1, 0}}, 1);

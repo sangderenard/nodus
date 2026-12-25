@@ -39,7 +39,7 @@ LEAVE = -2
 CURRENT, APPLY, CONFIRM, REVERT, BUILT = range(5)
 TRIAL_TICKS = 900      # about 15 s: an edit nobody keeps is undone by the house
 FIELDS = {"keep": (0, 1 << 20), "on_change": (0, 1), "empty": (0, 5), "plugged": (0, 1), "length": (1, 65536)}
-TABLE_FIELDS = {"mode": (-1, 3), "skip": (0, 1_000_000), "paused": (0, 1), "clock": (0, 10_000_000), "guard": (0, 1 << 20), "batch": (0, 1 << 20)}   # graph_policy.h Table
+TABLE_FIELDS = {"mode": (-1, 3), "skip": (0, 1_000_000), "paused": (0, 1), "clock": (-(1 << 31), 10_000_000), "guard": (0, 1 << 20), "batch": (0, 1 << 20), "level": (0, 64), "budget": (0, 2_000_000_000)}   # graph_policy.h Table
 REFUSALS = {0: "malformed", -1: "the graph has changed; look again", -2: "out of range", -3: "conflicts with another setting",
             -4: "another edit is on trial", -5: "nothing is on trial any more", -6: "the house could not apply it"}
 
@@ -102,16 +102,16 @@ class PolicyPort:
     def policy(self, command, topology=0, paths=(), trial=0, tables=()):
         """A graph_policy.h request: (status, topology). `current` and `built` also refresh `tables`, {(canvas, module):
         settings}, and `paths`, {(canvas, index): settings}."""
-        record = struct.pack("<IIIIQII", 0x3150474E, 4, command, trial, topology, len(tables), len(paths))
-        record += b"".join(struct.pack("<8i", *each) for each in tables) + b"".join(struct.pack("<7i", *each) for each in paths)
+        record = struct.pack("<IIIIQII", 0x3150474E, 5, command, trial, topology, len(tables), len(paths))
+        record += b"".join(struct.pack("<10i", *each) for each in tables) + b"".join(struct.pack("<7i", *each) for each in paths)
         _, _, rest = self.ask(SET_GRAPH_POLICY, data=record)
         if len(rest) < 64:
             raise ConnectionError("the house gave no receipt")
         receipt = struct.unpack_from("<IIiiQ", rest)
         if command in (CURRENT, BUILT) and len(rest) >= 96:
             tables, paths = struct.unpack_from("<II", rest, 88)
-            end = 96 + 32 * tables
-            self.tables = {(c, m): dict(zip(TABLE_FIELDS, values)) for c, m, *values in struct.iter_unpack("<8i", rest[96:end])}
+            end = 96 + 40 * tables
+            self.tables = {(c, m): dict(zip(TABLE_FIELDS, values)) for c, m, *values in struct.iter_unpack("<10i", rest[96:end])}
             self.paths = {(c, i): dict(zip(FIELDS, values)) for c, i, *values in struct.iter_unpack("<7i", rest[end:end + 28 * paths])}
         return receipt[2], receipt[4]
 
@@ -136,7 +136,7 @@ def settings_of(change, fields):
     for name, value in change.items():
         if name not in fields or type(value) is not int or not fields[name][0] <= value <= fields[name][1]:
             return None
-    if 1 < change.get("clock", 0) < 100:   # a table's own period is at least 100 us
+    if -16 < change.get("clock", 0) < 0 or 1 < change.get("clock", 0) < 100:   # -16 down: linked (graph_policy.h); its own period is at least 100 us
         return None
     return [change.get(name, LEAVE) for name in fields]
 
@@ -213,7 +213,7 @@ def edit_group(entry, body, port):
     if not tables and not paths:
         return 400, {"error": "It has no such paths"}
     with port() as house:
-        status, _ = house.policy(APPLY, house.topology, paths, TRIAL_TICKS, tables)
+        status, _ = apply(house, paths, tables)
     return (200, {"state": "trial", "group": True, "tables": len(tables), "paths": len(paths)}) if status == 1 else refused(status)
 
 
@@ -243,8 +243,19 @@ def load_defaults(entry, body, port):
             path_changes = [each for each in path_changes if each[:2] == (body.get("canvas"), body.get("index"))]
         if not table_changes and not path_changes:
             return 200, {"state": "same"}
-        status, _ = house.policy(APPLY, house.topology, path_changes, TRIAL_TICKS, table_changes)
+        status, _ = apply(house, path_changes, table_changes)
     return (200, {"state": "trial", "tables": len(table_changes), "paths": len(path_changes)}) if status == 1 else refused(status)
+
+
+def apply(house, paths, tables):
+    """A change put on trial. When a table it names stands in a fused one, the house takes that apart and answers stale. Its
+    tables are where they were, so a change to tables alone is asked once more; cables may have other numbers now, so for a
+    cable the viewer looks again."""
+    status, value = house.policy(APPLY, house.topology, paths, TRIAL_TICKS, tables)
+    if status == -1 and not paths:
+        house.status, house.topology = house.policy(CURRENT)
+        status, value = house.policy(APPLY, house.topology, paths, TRIAL_TICKS, tables)
+    return status, value
 
 
 def edit_contract(entry, body, port=PolicyPort):
@@ -295,7 +306,7 @@ def edit_contract(entry, body, port=PolicyPort):
     if not paths and not tables:
         return 400, {"error": "Name a path or a table"}
     with port() as house:
-        status, _ = house.policy(APPLY, house.topology, paths, TRIAL_TICKS, tables)
+        status, _ = apply(house, paths, tables)
     return (200, {"state": "trial", "ticks": TRIAL_TICKS}) if status == 1 else refused(status)
 
 

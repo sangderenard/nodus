@@ -334,10 +334,14 @@ extern "C" int gp_canvas_step(GP_CanvasContext* ctx_, float dt) {
                     else if (chosen_mode == 3) mod.exec_mode = ThreadManager::ExecMode::Free;
                 if (mi < static_cast<int>(c->graph->module_guard.size()))
                     mod.guard = c->graph->module_guard[static_cast<size_t>(mi)];
+                if (mi < static_cast<int>(c->graph->module_stress.size()))
+                    mod.stress = c->graph->module_stress[static_cast<size_t>(mi)];
                 if (mi < static_cast<int>(c->graph->module_batch.size()))
                     mod.batch = c->graph->module_batch[static_cast<size_t>(mi)];
                 if (mi < static_cast<int>(c->graph->module_free_clock.size()))
                     mod.free_clock = c->graph->module_free_clock[static_cast<size_t>(mi)];
+                if (mod.free_clock < 0 && mi < static_cast<int>(c->graph->module_clock_source.size()))
+                    mod.clock_source = c->graph->module_clock_source[static_cast<size_t>(mi)];
                 req.modules.push_back(mod);
             }
             // Update global sim frame-skip count so table stepping decisions

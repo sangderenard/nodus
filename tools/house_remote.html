@@ -31,14 +31,25 @@
   button { background: #17373a; border: 1px solid #365d5d; color: #e2eeed; padding: 13px; text-align: left; font: inherit; border-radius: 4px; cursor: pointer }
   button:not(:disabled):hover { background: #245054 }
   button:disabled { opacity: .4; cursor: default }
+  #text-line { width:min(640px,70vw) }
+  #text-said { white-space:pre-wrap; margin:10px 0; max-height:50vh; overflow-y:auto }
+  #text-said button { padding:4px 10px; margin:2px 4px 2px 0 }
   button:focus-visible { outline: 2px solid #e6ba73; outline-offset: 2px }
   input { font: inherit; padding: 8px; width: min(280px,60vw); background: #131e23; color: inherit; border: 1px solid #405154 }
+  #work-view { position:fixed; inset:0; z-index:40; overflow-y:auto; background:#0b1013f2; padding:0 8px 60vh }
+  #work-view header { position:sticky; top:0; z-index:2; background:#0b1013; padding:8px 4px; align-items:center }
+  #work-view figure { position:relative; margin:0 auto 4px; max-width:1100px }
+  #work-view img { display:block; width:100% }
+  #work-view figure button { position:absolute; transform:translate(-50%,-50%); min-width:18px; min-height:18px; padding:0; background:transparent; border:1px solid transparent; border-radius:3px }
+  #work-view figure button:hover, #work-view figure button:focus-visible { background:#e6ba7333; border-color:#e6ba73 }
+  #work-view figure button:hover::after, #work-view figure button:focus-visible::after { content:attr(aria-label); position:absolute; left:50%; bottom:calc(100% + 4px); transform:translateX(-50%); white-space:nowrap; background:#10161b; padding:2px 8px; border-radius:3px; font-size:14px }
+  #work-view figcaption { max-width:1100px; margin:auto; padding:4px 0; color:#92b9b4 }
   [hidden] { display:none!important }
 </style>
 </head>
 <body data-public-game="false">
 <header><h1>Marble Studio</h1><span id="room">Connecting</span></header>
-<div id="browser-live-controls" hidden><button id="browser-live-toggle">Play live (browser shader)</button><label>Shader <select id="browser-live-shader"><option value="">The house’s</option><option value="studio">Studio Phong</option><option value="base">Base (fast)</option><option value="cartoon">Cartoon</option></select></label><button id="browser-live-return" hidden>Return to recorded</button><span id="browser-live-status" role="status"></span><p id="browser-live-hint" hidden>WASD to move, click the live image to look, E to interact.</p></div>
+<div id="browser-live-controls" hidden><button id="browser-live-toggle">Play live (browser shader)</button><label>Shader <select id="browser-live-shader"><option value="">The house’s</option><option value="studio">Studio Phong</option><option value="base">Base (fast)</option><option value="cartoon">Cartoon</option></select></label><button id="browser-live-camera" hidden aria-pressed="false">Camera (V)</button><span id="browser-live-lens" hidden><label>Lens <select data-dial="0"></select></label> <label>Aperture <select data-dial="2"></select></label> <label>Focus <select data-dial="1"></select></label></span><button id="browser-live-return" hidden>Return to recorded</button><button id="browser-live-work" hidden>Work view (R)</button><span id="browser-live-status" role="status"></span><p id="browser-live-hint" hidden>WASD to move, click the live image to look, E to interact. V looks through the camera and V leaves it; there the wheel changes the lens, [ and ] the focus, comma and period the aperture.</p></div>
 <canvas width="1280" height="720" id="view" aria-label="Recorded game transition"></canvas>
 <video id="transition" playsinline muted hidden aria-label="Recorded game transition"></video>
 <div id="panorama-stage"><canvas id="panorama-view" hidden aria-label="Look around the recorded location"></canvas><div id="portal-actions" aria-label="Travel portals" hidden></div></div>
@@ -52,9 +63,14 @@
   <button data-live-key="w">Forward</button><button data-live-key="s">Back</button><button data-live-key="a">Left</button><button data-live-key="d">Right</button>
   <button data-live-key=" ">Jump</button><button data-live-key="c">Crouch</button><button data-live-action="16">Use</button><button data-live-action="32">Fire</button>
 </div>
+<div id="work-view" role="dialog" aria-label="Work view" hidden><header><strong id="work-title"></strong><span id="work-status" role="status"></span><button id="work-close">Close (R)</button></header><div id="work-photos"></div></div>
 <div id="house-down" role="alert" hidden style="position:fixed;top:10px;left:50%;transform:translateX(-50%);z-index:50;padding:8px 18px;border-radius:6px;background:#a3182a;color:#fff;font-weight:600;box-shadow:0 2px 12px #000a"></div>
 <div id="status" role="status">Waiting for the house</div>
 <div id="exits" aria-label="Available destinations"></div>
+<details id="text-play" hidden><summary>Play by text, or go to a machine</summary>
+<form id="text-form"><label>Say <input id="text-line" autocomplete="off" maxlength="120" list="text-names" placeholder="look · go &lt;room or machine&gt; · examine &lt;machine&gt; · list &lt;words&gt;"></label> <button>Do it</button><datalist id="text-names"></datalist></form>
+<div id="text-said" role="log"></div>
+</details>
 <button id="respawn" hidden>Respawn at the starting point</button>
 <details id="shared-map" hidden><summary>Shared house map</summary><p id="map-status" role="status"></p><canvas id="map-view" hidden aria-label="Native house map"></canvas><ul id="map-occupants" aria-label="Current map occupants"></ul></details>
 <details id="inspect-system" hidden><summary>Inspect the running system</summary>
@@ -114,6 +130,7 @@
   const browserPreview=document.querySelector("#browser-preview"), browserPreviewButton=document.querySelector("#browser-preview-toggle");
   let browserPreviewMounted=false,previewStop=null,liveMode=false, liveSession=null, liveStop=null, liveSending=false, liveTimer=null, liveMouse=[0,0], liveActions=0;
   let liveStateTimer=null, liveRenderer=null, livePose=null, liveFov=62, livePanel=null;
+  let liveLenses=null, liveFinder=false, liveDials=[0,0,0,0];
   // One socket carries the live player: controls up, the admitted camera and geometry deltas pushed down.
   // Without it the page keeps the request-per-control path.
   let liveSocket=null, livePlayer=null, livePackets=[], livePacketWaiter=null, liveGeometryAfter=null, liveInputFrame=0;
@@ -200,9 +217,72 @@
     catch(error){liveStatus.textContent=error.message;liveMouse[0]+=control[2];liveMouse[1]+=control[3];liveActions|=flags&48;}
     finally{liveSending=false;}
   }
-  document.addEventListener("keydown",event=>{if(!liveSession||!liveMode)return;const key=event.key.toLowerCase();if(["w","a","s","d","arrowup","arrowdown","arrowleft","arrowright","shift"," ","c","e"].includes(key)){event.preventDefault();liveKeys.add(key);if(key==="e"&&!event.repeat)liveActions|=16;if(!event.repeat)sendLiveSoon();}});
+  document.addEventListener("keydown",event=>{if(!liveSession||!liveMode||event.target.matches?.("input,select"))return;const key=event.key.toLowerCase();if(["w","a","s","d","arrowup","arrowdown","arrowleft","arrowright","shift"," ","c","e"].includes(key)){event.preventDefault();liveKeys.add(key);if(key==="e"&&!event.repeat)liveActions|=16;if(!event.repeat)sendLiveSoon();}});
   document.addEventListener("keyup",event=>{if(liveKeys.delete(event.key.toLowerCase()))sendLiveSoon();});
   window.addEventListener("blur",clearLiveInput);
+  // The work view: the photographs of the machines in front of the player, one above the other as they stand, to scroll
+  // through. A control in a picture is pressed by the player's own hand: look at its place in the house and use it, in
+  // one input, so the house decides about reach and what is in the way exactly as it does for a walk-up press.
+  const work={view:document.querySelector("#work-view"),photos:document.querySelector("#work-photos"),title:document.querySelector("#work-title"),status:document.querySelector("#work-status"),open:document.querySelector("#browser-live-work")};
+  const workReach=2.5;
+  function pressAt(center) {
+    if(!liveSession||!livePose)return false;
+    const to=center.map((x,i)=>x-livePose.eye[i]),length=Math.hypot(...to),d=livePose.direction;
+    if(!(length>1e-6))return false;
+    const bearing=v=>Math.atan2(v[0],-v[2]),turn=bearing(to)-bearing(d);
+    const aim=[Math.atan2(Math.sin(turn),Math.cos(turn)),Math.asin(Math.max(-1,Math.min(1,d[1])))-Math.asin(to[1]/length)];
+    const control=[0,0,0,0,...aim,16,1];
+    if(liveSocket&&livePlayer) {
+      if(liveSocket.readyState!==WebSocket.OPEN)return false;
+      liveSocket.send(new Float64Array(control));return true;
+    }
+    void request("/api/live/control",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({identity:avatarIdentity,credential:avatarCredential,session:liveSession,control}),background:true}).catch(error=>{work.status.textContent=error.message;});
+    return true;
+  }
+  function workPhotos(photos) {
+    const eye=livePose.eye,facing=[];
+    for(const photo of photos) {
+      const yaw=photo.yaw*Math.PI/180,out=[Math.sin(yaw),0,Math.cos(yaw)],right=[Math.cos(yaw),0,-Math.sin(yaw)];
+      const away=eye.map((x,i)=>x-photo.middle[i]),front=away[0]*out[0]+away[2]*out[2],aside=Math.abs(away[0]*right[0]+away[2]*right[2]);
+      if(front>0&&front<workReach&&aside<photo.width*photo.scale/2+.4)facing.push({photo,front});
+    }
+    if(!facing.length)return [];
+    // The side the player looks at most squarely; a rack's one elevation only when none of its machines has its own picture.
+    const d=livePose.direction,square=p=>-(d[0]*Math.sin(p.yaw*Math.PI/180)+d[2]*Math.cos(p.yaw*Math.PI/180));
+    const yaw=facing.reduce((best,p)=>square(p.photo)>square(best.photo)?p:best).photo.yaw;
+    const chosen=facing.map(p=>p.photo).filter(p=>p.yaw===yaw);
+    const single=chosen.filter(p=>!chosen.some(q=>q.name.startsWith(p.name+"/")));
+    return single.sort((a,b)=>b.middle[1]-a.middle[1]);
+  }
+  function closeWork() { work.view.hidden=true;work.photos.replaceChildren(); }
+  async function openWork() {
+    if(!liveSession||!livePose)return;
+    clearLiveInput();document.exitPointerLock?.();
+    work.view.hidden=false;work.title.textContent="Work view";work.status.textContent="Looking for pictures of what is in front of you…";
+    let photos;
+    try{photos=workPhotos((await request("/api/photos",{background:true}).then(r=>r.json())).photos);}
+    catch(error){work.status.textContent=error.message;return;}
+    if(!photos.length){work.status.textContent="Nothing in front of you has been photographed. Stand before a rack, closer than 2.5 m.";return;}
+    work.status.textContent="Scroll through the rack; click a control to use it.";
+    work.photos.replaceChildren(...photos.map(photo=>{
+      const block=document.createElement("div"),caption=document.createElement("figcaption"),figure=document.createElement("figure"),image=new Image();
+      caption.textContent=photo.title;image.src=`api/photos/${photo.file}?${photo.version}`;image.width=photo.width;image.height=photo.height;image.style.height="auto";image.alt=`${photo.title}, ${photo.side}`;image.loading="lazy";
+      figure.append(image,...photo.controls.map(control=>{
+        const button=document.createElement("button"),[x,y,w,h]=control.at;
+        button.style.cssText=`left:${x*100}%;top:${y*100}%;width:${w*200}%;height:${h*200}%`;button.setAttribute("aria-label",control.label||control.id);
+        button.addEventListener("click",()=>{work.status.textContent=pressAt(control.center)?`Pressed ${control.label||control.id}`:"The live connection is not open";});
+        return button;
+      }));
+      block.append(caption,figure);return block;
+    }));
+  }
+  work.open.addEventListener("click",()=>void openWork());
+  document.querySelector("#work-close").addEventListener("click",closeWork);
+  document.addEventListener("keydown",event=>{
+    if(!liveSession||!liveMode||event.target.matches?.("input,select")||event.repeat||event.ctrlKey||event.altKey||event.metaKey)return;
+    if(event.key.toLowerCase()==="r"){event.preventDefault();if(work.view.hidden)void openWork();else closeWork();}
+    else if(event.key==="Escape"&&!work.view.hidden)closeWork();
+  });
   for(const button of liveTouch.querySelectorAll("button")) {
     const release=event=>{
       const key=touchPointers.get(event.pointerId);touchPointers.delete(event.pointerId);
@@ -235,7 +315,8 @@
   document.addEventListener("mousemove",event=>{if(liveSession&&document.pointerLockElement===liveView){liveMouse[0]+=event.movementX;liveMouse[1]+=event.movementY;sendLiveSoon();}});
   liveView.addEventListener("wheel",event=>{
     if(!liveSession||!livePose)return;
-    event.preventDefault();liveFov=Math.max(20,Math.min(100,liveFov+Math.sign(event.deltaY)*3));
+    event.preventDefault();if(liveFinder){turnDial(0,-Math.sign(event.deltaY));return;}
+    liveFov=Math.max(20,Math.min(100,liveFov+Math.sign(event.deltaY)*3));
     liveRenderer?.setView({...livePose,fov:liveFov});
   },{passive:false});
   // Whether the house itself is there: its server can answer for it, or not answer either.
@@ -268,12 +349,42 @@
     finally{if(liveSession===session)liveStateTimer=setTimeout(()=>pollLiveState(session),50);}
   }
   document.querySelector("#browser-live-shader").addEventListener("change",event=>liveRenderer?.setShader(event.target.value));
+  // The visitor's own finder, on the Player Camera's lens table: lens, focus, iris and back, a dial each.
+  const cameraButton=document.querySelector("#browser-live-camera"),lensPanel=document.querySelector("#browser-live-lens");
+  const dialMarks=[row=>`${row.focal_mm} mm`,row=>`${row.focus_m} m`,row=>`f/${row.f_number}`];
+  function showFinder() {
+    if(!liveLenses)return;
+    cameraButton.textContent=liveFinder?"Leave the camera (V)":"Camera (V)";cameraButton.setAttribute("aria-pressed",String(liveFinder));
+    lensPanel.hidden=!liveFinder;
+    for(const select of lensPanel.querySelectorAll("select")) {
+      // A lens that opens no wider, or focuses no nearer, says the same for several stops: they are one choice.
+      const dial=Number(select.dataset.dial),marks=new Map();
+      for(let stop=0;stop<liveLenses.counts[dial];stop++){const at=[...liveDials];at[dial]=stop;marks.set(dialMarks[dial](liveLenses.at(at)),stop);}
+      select.replaceChildren(...[...marks].map(([mark,stop])=>new Option(mark,stop)));
+      select.value=String(marks.get(dialMarks[dial](liveLenses.at(liveDials))));
+    }
+    void liveRenderer?.setFinder(liveFinder?liveLenses.at(liveDials):null).catch(error=>{liveStatus.textContent=error.message;});
+  }
+  function turnDial(dial,steps) {
+    const mark=()=>dialMarks[dial](liveLenses.at(liveDials)),was=mark();
+    for(let next=liveDials[dial]+steps;next>=0&&next<liveLenses.counts[dial]&&mark()===was;next+=steps)liveDials[dial]=next;
+    showFinder();
+  }
+  const toggleFinder=()=>{if(liveSession&&liveLenses){liveFinder=!liveFinder;showFinder();}};
+  cameraButton.addEventListener("click",toggleFinder);
+  lensPanel.addEventListener("change",event=>{liveDials[Number(event.target.dataset.dial)]=Number(event.target.value);showFinder();});
+  document.addEventListener("keydown",event=>{
+    if(!liveSession||!liveMode||event.ctrlKey||event.metaKey||event.altKey||event.target.closest?.("input,textarea"))return;
+    const turn={BracketLeft:[1,-1],BracketRight:[1,1],Comma:[2,-1],Period:[2,1]}[event.code];
+    if(event.code==="KeyV"){event.preventDefault();if(!event.repeat)toggleFinder();}
+    else if(turn&&liveFinder){event.preventDefault();turnDial(...turn);}
+  });
   liveButton.addEventListener("click",async event=>{
     previewStop?.();browserPreview.open=false;
     event.stopImmediatePropagation();if(busy||liveMode){liveStatus.textContent="Wait for the current recorded transition to finish before entering live mode.";return;}
     liveMode=true;liveButton.disabled=true;liveStatus.textContent="Loading the browser shader…";
     try {
-      const {createStudioPhongLiveRenderer}=await import("./assets/render-client/studio_phong_preview_worker.js");
+      const {createStudioPhongLiveRenderer,studioLensTable}=await import("./assets/render-client/studio_phong_preview_worker.js");
       const join={identity:avatarIdentity,credential:avatarCredential};
       if(cameraPose?.recording && panoramaViewer && !panorama.hidden && !sessionStorage.getItem("marbleLiveActive")) {
         const direction=panoramaViewer.viewDirection();
@@ -286,11 +397,14 @@
         disconnectLive();liveStop?.();liveStatus.textContent=error.message;
       }});
       if(livePanel)liveRenderer.setPanel(livePanel);
+      // A house with no lens table has no camera to look through.
+      liveLenses??=await request("/api/render/assets/camera-optics.txt",{background:true}).then(r=>r.text()).then(studioLensTable).catch(()=>null);
+      if(liveLenses)liveDials=liveLenses.counts.map((stops,dial)=>dial%2?Math.floor(stops/2):0);   // as the house's camera starts
       const admission=await request("/api/live/join",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(join)}).then(r=>r.json());
       liveSession=admission.session;
-      liveStop=()=>{clearInterval(liveTimer);clearTimeout(liveStateTimer);closeLiveSocket();liveRenderer?.close();liveRenderer=null;livePose=null;liveSession=null;clearLiveInput();liveReturn.hidden=liveTouch.hidden=liveHint.hidden=true;liveMode=false;liveButton.disabled=false;};
+      liveStop=()=>{clearInterval(liveTimer);clearTimeout(liveStateTimer);closeLiveSocket();liveRenderer?.close();liveRenderer=null;livePose=null;liveSession=null;clearLiveInput();liveReturn.hidden=liveTouch.hidden=liveHint.hidden=cameraButton.hidden=lensPanel.hidden=work.open.hidden=true;closeWork();liveFinder=false;liveMode=false;liveButton.disabled=false;};
       sessionStorage.setItem("marbleLiveActive","1");closePanorama();canvas.hidden=video.hidden=true;liveView.hidden=false;liveReturn.hidden=false;liveTouch.hidden=false;exits.hidden=respawnButton.hidden=interactionControls.hidden=true;
-      liveHint.hidden=false;liveTimer=setInterval(liveControl,1000/60);
+      liveHint.hidden=work.open.hidden=false;cameraButton.hidden=!liveLenses;showFinder();liveTimer=setInterval(liveControl,1000/60);
       if(liveSocket){livePlayer={identity:avatarIdentity,credential:avatarCredential,session:liveSession};liveSocket.send(JSON.stringify(livePlayer));}
       else void pollLiveState(liveSession);
     }catch(error){closeLiveSocket();liveRenderer?.close();liveRenderer=null;liveMode=false;liveButton.disabled=false;liveStatus.textContent=error.message;}
@@ -953,6 +1067,119 @@
       try{await readDecisions();await readRecordings();}catch(error){status.textContent=error.message;}
     }
   }
+  // The house's object list, and a text line that uses it. Its verbs are the Dungeon Master's: look, go, examine.
+  const textPlay=document.querySelector("#text-play"),textLine=document.querySelector("#text-line"),textSaid=document.querySelector("#text-said");
+  let house={rooms:[],doors:[],objects:[]},travel=0;
+  const plain=text=>text.toLowerCase().replace(/[^a-z0-9]+/g," ").trim();
+  const objectName=o=>`${o.title}${o.of&&o.of!==o.title?` (${o.of})`:""}${o.side==="front"?"":`, ${o.side}`}`;
+  function say(text,choices=[]) {
+    const entry=document.createElement("div");entry.textContent=text+(choices.length?"\n":"");
+    for(const o of choices){const button=document.createElement("button");button.textContent=objectName(o);button.addEventListener("click",()=>void goToObject(o));entry.append(button);}
+    textSaid.append(entry);while(textSaid.children.length>40)textSaid.firstChild.remove();
+    textSaid.scrollTop=textSaid.scrollHeight;
+  }
+  // The objects these words mean: every word is in its name, its rack's or its room's. An exact title wins, then this room.
+  function objectsNamed(text,objects,here,rooms) {
+    const words=plain(text).split(" ").filter(Boolean);
+    if(!words.length)return [];
+    let found=objects.filter(o=>{const all=plain(`${o.title} ${o.of} ${o.side} ${rooms[o.room]} ${o.name}`).split(" ");return words.every(w=>all.some(a=>a.startsWith(w)));});
+    for(const better of [o=>plain(o.title)===words.join(" "),o=>o.room===here,o=>o.side==="front"]) {
+      const kept=found.filter(better);if(kept.length)found=kept;
+    }
+    return found;
+  }
+  // The room to walk into next on the shortest way through doors from one room to another; `shut` has pairs found closed.
+  function nextRoom(from,to,doors,shut) {
+    const before=new Map([[to,to]]);
+    for(const room of before.keys()) {
+      if(room===from)return before.get(from);
+      for(const [a,b] of doors) {
+        const other=a===room?b:b===room?a:-1;
+        if(other>=0&&!before.has(other)&&!shut.has(`${other} ${room}`))before.set(other,room);
+      }
+    }
+    return -1;
+  }
+  async function goToRoom(to,trip) {
+    const shut=new Set();
+    while(page.room!==to) {
+      const here=page.room,next=nextRoom(here,to,house.doors,shut);
+      if(next<0){say(`There is no open way to the ${title(house.rooms[to])} from the ${title(page.name)}.`);return false;}
+      const exit=page.exits.find(e=>e.available&&e.destination===next);
+      if(!exit){shut.add(`${here} ${next}`);continue;}
+      await choose(exit.portal);
+      if(trip!==travel)return false;
+      if(page.room===here){say(status.textContent);return false;}
+      say(`You are in the ${title(page.name)}.`);
+    }
+    return true;
+  }
+  async function goToObject(o) {
+    if(busy||liveMode){say(liveMode?"Return to recorded play first.":"Still walking.");return;}
+    const trip=++travel;
+    if(!await goToRoom(o.room,trip))return;
+    busy=true;respawnButton.disabled=true;
+    for(const button of exits.children)button.disabled=true;
+    const ticket=Date.now()*1000+crypto.getRandomValues(new Uint32Array(1))[0]%1000,source_node=page.current_node??0,name=`${o.name}.${o.side}`.slice(0,127);
+    status.textContent=`Walking to the ${objectName(o)}`;
+    try {
+      const cached=recordingsList.filter(item=>item.archive_compatible!==false&&item.reached&&item.panorama&&item.object_index!==undefined&&
+        item.object===name&&(item.source_node??0)===source_node).sort((a,b)=>b.ticket-a.ticket)[0];
+      if(cached){await replayArrival(cached);status.textContent="Choose your next destination";}
+      else {
+        await request("/api/object_decisions",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({ticket,source_node,room:page.room,object:o.object})});
+        sessionStorage.setItem("nodusPendingDecision",String(ticket));
+        await finishDecision(ticket);
+      }
+      say(`You stand before the ${objectName(o)}.`);
+    } catch(error) {status.textContent=error.message;say(error.message);}
+    finally {
+      busy=false;
+      try{await readDecisions();await readRecordings();}catch(error){status.textContent=error.message;}
+    }
+  }
+  async function examine(o) {
+    const {photos}=await request("/api/photos",{background:true}).then(r=>r.json());
+    const photo=photos.find(p=>p.name===o.name&&p.side===o.side);
+    if(!photo){say(`The ${objectName(o)} is in the ${title(house.rooms[o.room])}. It has not been photographed yet.`);return;}
+    say(`The ${objectName(o)}, in the ${title(house.rooms[o.room])}. ${photo.controls.length?`Its controls: ${photo.controls.map(c=>c.label||c.id).join(", ")}.`:"It has no controls on this side."}`);
+    const image=new Image();image.src=`api/photos/${photo.file}?${photo.version}`;image.alt=objectName(o);image.style.cssText="display:block;max-width:100%";
+    textSaid.lastChild.append(image);
+  }
+  async function hear(line) {
+    const [verb,...rest]=line.trim().split(/\s+/),what=rest.join(" ").replace(/^(to|at|the)\s+/i,"").replace(/^the\s+/i,"");
+    say(`> ${line}`);
+    const kept=o=>o.side==="front"||!house.objects.some(p=>p.name===o.name&&p.side==="front");
+    if(/^l(ook)?$/i.test(verb)&&!what) {
+      const here=house.objects.filter(o=>o.room===page.room&&kept(o));
+      say(`You are in the ${title(page.name)}. You can go to: ${page.exits.map(e=>title(e.name)+(e.available?"":" (closed)")).join(", ")||"nowhere"}.${here.length?" Here are:":""}`,here);
+      return;
+    }
+    if(/^(list|objects)$/i.test(verb)) {
+      const found=what?objectsNamed(what,house.objects,-1,house.rooms):house.objects.filter(kept);
+      if(!found.length)say("There is nothing of that name.");
+      for(const room of new Set(found.map(o=>o.room)))say(`${title(house.rooms[room])}:`,found.filter(o=>o.room===room));
+      return;
+    }
+    if(!/^(go|examine|x|look)$/i.test(verb)||!what){say("Say look, go and a room or machine, examine and a machine, or list and any words.");return;}
+    if(/^go$/i.test(verb)) {
+      const room=house.rooms.findIndex(name=>plain(name)===plain(what));
+      if(room>=0){if(busy||liveMode){say("Not while you are walking or live.");return;}if(await goToRoom(room,++travel))say(`You are in the ${title(page.name)}.`);return;}
+    }
+    const found=objectsNamed(what,house.objects,page.room,house.rooms);
+    if(!found.length)say("There is nothing of that name.");
+    else if(found.length>1)say(`Which one? There are ${found.length}.`,found.slice(0,24));
+    else if(/^go$/i.test(verb))await goToObject(found[0]);
+    else await examine(found[0]);
+  }
+  document.querySelector("#text-form").addEventListener("submit",event=>{
+    event.preventDefault();const line=textLine.value;if(!line.trim()||!page)return;
+    textLine.value="";void hear(line).catch(error=>say(error.message));
+  });
+  void request("/api/objects",{background:true}).then(r=>r.json()).then(list=>{
+    house=list;textPlay.hidden=!house.objects.length;
+    document.querySelector("#text-names").replaceChildren(...[...new Set([...house.rooms.map(title),...house.objects.map(o=>o.title)])].map(name=>{const option=document.createElement("option");option.value=`go ${name}`;return option;}));
+  }).catch(()=>{});
   async function respawn() {
     if (liveMode || busy || !page) return;
     busy = true;

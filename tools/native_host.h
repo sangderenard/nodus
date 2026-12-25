@@ -10,6 +10,7 @@
 //   --canvas PATH (host mode)  --rate F (60)  --ticks N  --acquire PREFIX:CAPACITY[:LOAN_TICKS]  (repeatable)
 //   --compile-host PREFIX:HOST_ID:JOBS_DIR  --compile-python EXE  --turing-root DIR  --module-library-root DIR
 //   --prebuilt-tools NODUSPKG  register a tools-only binary package before loading the canvas (repeatable)
+//   --port-shift N      moves every fixed port this instance listens on by N, so it can run beside another of the same canvas
 //   --row-library PATH  load a row library before the canvas, so its rows come from it (repeatable)
 //   --compile-adopt  --cron PREFIX:ENGINE_ID:JOBS_DIR  --link-host ID:PREFIX:PORT:KEYFILE  (repeatable)
 //   --console-port N  --console-token-file PATH   the canvas console on 127.0.0.1 (tools/native_console.h; 0: the system
@@ -30,6 +31,9 @@
 //   --offer-rows ID:FOLDER   lets the peer of link ID send rows as source, compiled here into FOLDER by the nodus_row_build
 //   beside this program, and run them (nodus_headless_offer_rows)
 //   --new-canvas   starts from an empty canvas when the --canvas file does not exist yet
+//   --fuse-itself CHECKOUT  gets the table that compiles it, from its first seconds on (nodus_headless_fuse_itself)
+//   --fuse-hold NAME        a table whose name begins so stands still while a group is timed; may be repeated
+//   --serve-graph PORT      serves this graph's page, and those of the instances it looks at, on 127.0.0.1 (nodus_headless_serve_graph)
 //   --share-graph ID   lets the peer of link ID look at this graph   --view-graph ID:PERIOD_MS:NAME   shows that peer's
 //   graph in this one's report under NAME (include/graph_peer.h); both are saved with the canvas
 //   --link-route-map PATH   the front's route map (RewriteMap txt:): a routed LINK_HOST of the canvas writes its line there
@@ -110,6 +114,8 @@ struct Options {
     std::string beside;                                               // the folder this program stands in
     std::vector<std::pair<std::string, std::string>> offer_workers;   // link id, the file naming the laws
     std::vector<std::string> share_graphs;
+    std::string fuse_itself, fuse_hold;
+    int serve_graph = 0;
     struct ViewGraph { std::string id, name; int period_ms; };
     std::vector<ViewGraph> view_graphs;
     std::vector<std::string> prebuilt_tool_packages;
@@ -202,8 +208,8 @@ inline std::string json_string(const std::string& s) {
 // with run_canvas's message; the caller prints it and exits 2.
 inline bool parse(int argc, char** argv, Options& o) {
     static const std::set<std::string> kValued = {"--canvas", "--rate", "--ticks", "--acquire", "--compile-host", "--cron",
-        "--link-host", "--open-link", "--open-routed-link", "--keep-link", "--hub-offer", "--hub-cable", "--link-options", "--offer-worker", "--offer-rows", "--share-graph", "--view-graph", "--compile-python", "--turing-root", "--module-library-root", "--console-port", "--console-token-file",
-        "--nodus-root", "--link-route-map", "--prebuilt-tools", "--row-library"};
+        "--link-host", "--open-link", "--open-routed-link", "--keep-link", "--hub-offer", "--hub-cable", "--link-options", "--offer-worker", "--offer-rows", "--fuse-itself", "--fuse-hold", "--serve-graph", "--share-graph", "--view-graph", "--compile-python", "--turing-root", "--module-library-root", "--console-port", "--console-token-file",
+        "--nodus-root", "--link-route-map", "--prebuilt-tools", "--row-library", "--port-shift"};
     static const std::set<std::string> kFlags = {"--compile-adopt", "--offscreen","--save-state-on-exit", "--new-canvas"};
     bool any = false;
     if (argc > 0 && argv[0]) o.beside = std::filesystem::absolute(argv[0]).parent_path().string();
@@ -268,6 +274,9 @@ inline bool parse(int argc, char** argv, Options& o) {
             if (p.size() != 2 || p[0].empty() || p[1].empty()) throw std::invalid_argument("--offer-rows expects ID:FOLDER, got '" + value + "'");
             o.offer_rows.push_back({p[0], p[1]});
         }
+        else if (name == "--fuse-itself") o.fuse_itself = value;
+        else if (name == "--serve-graph") o.serve_graph = std::stoi(value);
+        else if (name == "--fuse-hold") o.fuse_hold += value + "\n";
         else if (name == "--share-graph") o.share_graphs.push_back(value);
         else if (name == "--view-graph") {
             const size_t a = value.find(':'), b = a == std::string::npos ? a : value.find(':', a + 1);
@@ -282,6 +291,13 @@ inline bool parse(int argc, char** argv, Options& o) {
         else if (name == "--link-route-map") o.link_route_map = value;
         else if (name == "--prebuilt-tools") o.prebuilt_tool_packages.push_back(value);
         else if (name == "--row-library") o.row_libraries.push_back(value);
+        else if (name == "--port-shift") {
+#if defined(_WIN32)
+            _putenv_s("NODUS_PORT_SHIFT", value.c_str());
+#else
+            setenv("NODUS_PORT_SHIFT", value.c_str(), 1);
+#endif
+        }
         else o.console_token_file = value;
     }
     if (!o.enabled) {
@@ -422,6 +438,20 @@ public:
 #endif
                 if (!nodus_headless_offer_rows(g_, link.c_str(), folder.c_str(), builder.string().c_str(), 0))
                     throw std::runtime_error("rows could not be offered on link " + link + " (is " + builder.string() + " there?)");
+            }
+            if (!o_.fuse_itself.empty()) {
+#if defined(_WIN32)
+                const auto builder = std::filesystem::path(o_.beside) / "nodus_row_build.exe";
+#else
+                const auto builder = std::filesystem::path(o_.beside) / "nodus_row_build";
+#endif
+                char why[512]{};
+                if (nodus_headless_fuse_itself(g_, o_.fuse_itself.c_str(), builder.generic_string().c_str(), o_.fuse_hold.c_str(), why, sizeof(why)) < 0)
+                    throw std::runtime_error(std::string("the canvas cannot fuse itself: ") + why);
+            }
+            if (o_.serve_graph) {
+                char why[512]{};
+                if (nodus_headless_serve_graph(g_, o_.serve_graph, why, sizeof(why)) < 0) throw std::runtime_error(std::string("the graph's page cannot be served: ") + why);
             }
             for (const auto& id : o_.share_graphs)
                 if (!nodus_headless_share_graph(g_, id.c_str())) throw std::runtime_error("the graph could not be shared on link " + id);

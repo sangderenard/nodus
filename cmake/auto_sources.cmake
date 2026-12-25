@@ -17,6 +17,8 @@ if(NODUS_CANVAS_SOURCES)
   # Optional inventory-to-row registration links the native protected provider
   # as its own target; do not fold it back into the canvas dependency layer.
   list(FILTER NODUS_CANVAS_SOURCES EXCLUDE REGEX "[/\\\\]src[/\\\\]gpu_inventory_rows\\.cpp$")
+  # Row sources that src/fabric_spring_state_tool.cpp includes, each a plugin of its own besides.
+  list(FILTER NODUS_CANVAS_SOURCES EXCLUDE REGEX "[/\\\\]src[/\\\\]fabric_spring_host_sta(ge|te)\\.cpp$")
   # Runtime-only ABI sources have their own dependency-minimal targets and
   # must not be pulled back into the canvas amalgam by the broad legacy glob.
   list(FILTER NODUS_CANVAS_SOURCES EXCLUDE REGEX "[/\\\\]src[/\\\\]runtime[/\\\\]")

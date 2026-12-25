@@ -718,6 +718,7 @@ extern "C" int32_t nodus_headless_plant_canvas_kit(NodusHeadlessGraph* g, int32_
         kit.ends.push_back(end); kit.plan.ports.push_back(port);
     }
     nodus_headless_get_module_exec_mode(g, module, &kit.plan.mode); nodus_headless_get_module_free_clock(g, module, &kit.plan.clock); nodus_headless_get_module_exec_skip_count(g, module, &kit.plan.skip);
+    if (kit.plan.clock < 0) kit.plan.clock = 1;      // what a linked clock follows stays here
 
     int32_t planter = planter_of(top, link);
     if (const std::string taker = link_taker(top, link, planter); !taker.empty()) return fail("link " + link + " already answers to \"" + taker + "\"");
@@ -758,7 +759,7 @@ extern "C" int32_t nodus_headless_plant_kit(NodusHeadlessGraph* g, const int32_t
     if (!local && !kit_link(top, link, how, why)) return fail(why);
 
     FusePlan plan;
-    if (fuse_text(g, modules, count, repo, Look::settings, plan, id, why).empty()) return fail(why);
+    if (fuse_text(g, modules, count, repo, Look::whole, plan, id, why).empty()) return fail(why);
     if (!tool_registry_global().find(tool_registry_global().resolve(id))) {
         char made[1024] = {};
         if (!gp_plugin_load_from_path(library, made, sizeof(made))) return fail(std::string("cannot load ") + library);
@@ -789,7 +790,7 @@ extern "C" int32_t nodus_headless_plant_kit(NodusHeadlessGraph* g, const int32_t
     if (!held.ok) return fail("the canvas's workers did not stop");
     if (local) {     // its table, laid beside the group, cabled to nothing: the group runs as it did
         const std::string label = "kit " + nodus::work::kit_name(kit.key);
-        if (module_by_label(g, label) < 0 && lay_group_table(g, plan, id, label, why) < 0) return fail(why);
+        if (module_by_label(g, label) < 0 && lay_group_table(g, plan, id, label, false, why) < 0) return fail(why);
     }
     if ((planter = lay_planter(top, link, local, why)) < 0) return fail(why);
     char place[2048] = {};
@@ -810,7 +811,8 @@ extern "C" int32_t nodus_headless_plant_kit(NodusHeadlessGraph* g, const int32_t
         kit.ends.push_back(end);
         kit.plan.ports.push_back({o.output, root_link(kit.key, o.output ? outs++ : ins++), 64});
     }
-    kit.plan.state = plan.state; kit.plan.mode = plan.mode; kit.plan.clock = plan.clock; kit.plan.skip = plan.skip;
+    kit.plan.state = plan.state; kit.plan.mode = plan.mode; kit.plan.clock = plan.clock < 0 ? 1 : plan.clock;   // what a linked clock follows stays here
+    kit.plan.skip = plan.skip;
     const auto undone = [&](const std::string& text) { if (!local) close_roots(g, kit.key, std::max(ins, outs)); return fail(text); };
     if (!local && !open_roots(g, top, kit.key, std::max(ins, outs), how, why)) return undone(why);
     held_kits.kits.push_back(kit);

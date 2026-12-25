@@ -8,7 +8,10 @@
 //   7 a cable that packs and seals: every tensor whole, fewer bytes sent; the options come back with the file; a side that
 //     does not hold the seal gets nothing
 //   6 given a broker, a UDP cable: the two sides meet there with a key that came over the hub, then talk directly
+//   8 given a broker, a side that holds one rendezvous and no key: it is not renewed while it is linked; when the other side
+//     goes and comes back, its next rendezvous links the same tables again, and a cable its hub introduced comes back too
 #include "nodus_work_records.h"   // first: winsock2.h before windows.h
+#include "nodus_link_udp.h"
 #include "nodus_headless_abi.h"
 
 #include <chrono>
@@ -187,6 +190,49 @@ int main(int argc, char** argv) {
         CHECK(carries(hosts, "direct.send", asks, "fast.received", large));
         std::printf("8 MiB over it, back in %.2f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - sends).count());
         CHECK(carries(asks, "fast.send", hosts, "direct.received", std::vector<uint8_t>(1000, 9)));
+
+        Key secret{};
+        { std::ifstream k(argv[4], std::ios::binary); k.read(reinterpret_cast<char*>(secret.data()), std::streamsize(secret.size())); CHECK(k.gcount() == 32); }
+        struct Meeting { LinkId id; uint64_t expires; Key key; };
+        const auto issue = [&] {
+            Meeting m{new_link_id(), uint64_t(std::time(nullptr)) + 240, {}};
+            m.key = rendezvous_key(secret, m.id, Role::Dialer, m.expires, "given");
+            return m;
+        };
+        const auto renew = [&](NodusHeadlessGraph* g, const char* id, const Meeting& m) {
+            return nodus_headless_renew_link_udp_dialer(g, id, m.id.data(), m.expires, m.key.data()) != 0;
+        };
+        const auto opens = [&] {
+            CHECK(nodus_headless_open_link_dial(hosts, "given.here", "udp-host", argv[2], broker, "given", argv[4]));
+            CHECK(nodus_headless_open_link_dial(hosts, "more", "udp-host", argv[2], broker, "more", argv[4]));
+            CHECK(nodus_headless_hub_offer(hosts, "given.here", "more", "udp", argv[2], broker));
+        };
+        opens();
+        const auto first = issue();
+        CHECK(nodus_headless_register_link_udp_dialer(asks, "given.there", argv[2], broker, "given", int32_t(Role::Dialer), first.id.data(),
+                                                      first.expires, first.key.data(), 0, 0, 0));
+        CHECK(nodus_headless_compose_link_tables(asks, "given.there", 0));
+        CHECK(!renew(asks, "given.there", issue()));                                                    // still waiting
+        CHECK(nodus_headless_hub_cable(asks, "given.there", "extra", "more"));
+        CHECK(until([] { return state_of("given.there") == 1 && state_of("extra") == 1 && state_of("more") == 1; }, 60));
+        CHECK(carries(asks, "given.there.send", hosts, "given.here.received", std::vector<uint8_t>(5000, 11)));
+        CHECK(!renew(asks, "given.there", issue()) && !renew(asks, "extra", issue()));                  // linked
+        CHECK(!renew(hosts, "given.there", issue()) && !renew(asks, "nowhere", issue()));               // not this graph's; none
+        const int32_t tables = nodus_headless_get_module_count(asks);
+        nodus_headless_destroy(hosts);                                                                  // the far side goes
+        hosts = nodus_headless_create();
+        CHECK(until([] { return state_of("given.there") >= 2; }, 60));
+        CHECK(!renew(asks, "extra", issue()));                                                          // its hub introduces it
+        opens();                                                                                        // and comes back
+        const auto again = std::chrono::steady_clock::now();
+        CHECK(renew(asks, "given.there", issue()) && state_of("given.there") == 0);
+        CHECK(until([] { return state_of("given.there") == 1 && state_of("extra") == 1 && state_of("more") == 1; }, 90));
+        std::printf("renewed with its next rendezvous: the link and the cable on it back in %.2f s\n",
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - again).count());
+        CHECK(nodus_headless_get_module_count(asks) == tables);
+        CHECK(carries(asks, "given.there.send", hosts, "given.here.received", std::vector<uint8_t>(5000, 12)));
+        CHECK(carries(hosts, "given.here.send", asks, "given.there.received", std::vector<uint8_t>(5000, 13)));
+        CHECK(carries(hosts, "more.send", asks, "extra.received", std::vector<uint8_t>(5000, 14)));
     }
     nodus_headless_destroy(asks); nodus_headless_destroy(hosts);
     std::printf("link_hub_test: %d failures\n", failures);

@@ -10,7 +10,9 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
+#include <utility>
 
 namespace nodus::diagnostics {
 
@@ -90,6 +92,8 @@ public:
     bool offer_peer(const std::string& name, Snapshot snapshot, house_load::GraphPeerLink link) {
         const auto at = peers_.find(name);
         if (at == peers_.end() && peers_.size() >= most_peers) return false;
+        // One this instance sees for itself, or already hears of from another, is not taken from here too.
+        if (at != peers_.end() && !link.via.empty() && at->second.link.via != link.via && Clock::now() - at->second.came <= quiet) return true;
         auto& peer = peers_[name];
         if (!peer.first || !follows(*peer.first, snapshot) || (peer.last && !follows(*peer.last, snapshot)))
             peer.first = std::make_shared<const Snapshot>(snapshot), peer.link_first = link;
@@ -100,13 +104,26 @@ public:
     }
     void drop_peer(const std::string& name) { peers_.erase(name); }
     // How many peers there are now; the one at `which`, in name order, is put in `out`.
-    int32_t peer(int32_t which, nodus::graph_peer::Peer& out) {
+    // Those another passed on come after all this instance sees for itself. `except`: only the latter, and not the one whose
+    // link's table here is that.
+    int32_t peer(int32_t which, nodus::graph_peer::Peer& out, std::optional<int32_t> except = {}) {
         std::erase_if(peers_, [&](const auto& p) { return Clock::now() - p.second.came > quiet; });
-        if (which >= 0 && size_t(which) < peers_.size()) {
-            const auto& [name, held] = *std::next(peers_.begin(), which);
-            out = {name, held.link, *held.last};
+        int32_t n = 0;
+        for (const bool passed : {false, true}) {
+            if (passed && except) break;
+            for (const auto& [name, held] : peers_) {
+                if (held.link.via.empty() == passed || (except && held.link.here == *except)) continue;
+                if (n++ == which) out = {name, held.link, *held.last};
+            }
         }
-        return int32_t(peers_.size());
+        return n;
+    }
+
+    // The latest reading as the page's data (nodus_graph_dump.h entry), with a number that is another for each; {0, null}
+    // before the first. A report without a file is this alone.
+    std::pair<uint64_t, std::shared_ptr<const std::string>> reading() const {
+        std::lock_guard<std::mutex> lock(read_);
+        return {version_, reading_};
     }
 
     // Only after the normal clock stop. This joins a diagnostic writer, never a graph scheduler.
@@ -185,6 +202,9 @@ private:
     std::mutex wait_;
     std::condition_variable wake_;
     std::thread writer_;
+    mutable std::mutex read_;
+    uint64_t version_{uint64_t(std::chrono::system_clock::now().time_since_epoch().count())};   // of another run, never the same
+    std::shared_ptr<const std::string> reading_;
 
     void write_loop() noexcept {
         std::shared_ptr<const Sample> last;
@@ -198,11 +218,15 @@ private:
                 bool written = false;
                 try {
                     std::vector<house_load::GraphPeer> peers;
-                    for (const auto& [name, peer] : last->peers) peers.push_back(since(name, peer));
-                    written = house_load::GraphDump::write_snapshot(path_.c_str(),
-                        last->window.empty() ? id_ : id_ + "/" + last->window,
+                    for (const bool passed : {false, true})     // whoever passed one on is there before it
+                        for (const auto& [name, peer] : last->peers) if (peer.link.via.empty() != passed) peers.push_back(since(name, peer));
+                    const std::string id = last->window.empty() ? id_ : id_ + "/" + last->window;
+                    auto entry = std::make_shared<const std::string>(house_load::GraphDump::snapshot_entry(id,
                         last->window.empty() ? label_ : last->window, finished == 2 || !last->window.empty(),
-                                                                     last->seconds, last->ticks, last->snapshot, peers);
+                                                                     last->seconds, last->ticks, last->snapshot, peers));
+                    if (!entry->empty() && !path_.empty()) written = house_load::GraphDump::write_entry(path_.c_str(), id, *entry);
+                    else written = !entry->empty();
+                    if (!entry->empty()) { std::lock_guard<std::mutex> lock(read_); ++version_; reading_ = std::move(entry); }
                 } catch (...) { /* Reporting cannot bring the graph down. */ }
                 if (!written && !warned) {
                     std::fprintf(stderr, "Nodus graph report: cannot update %s; preserving previous checkpoint\n", path_.c_str());

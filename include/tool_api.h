@@ -155,6 +155,9 @@ struct ToolRowPortAccess {
     // A row whose input comes from outside the canvas (a link's arrivals) says how many more it holds, so a table set to
     // take many is run again for them as it is for what waits on its cables (row_batch.h). Trailing.
     void (*holds)(void* host, int32_t count) = nullptr;
+    // How far the jobs this row hands out are to be stripped for speed (0 whole), and the time in us one should be back in
+    // (0 none): the table's setting (graph_policy.h Table). 1 when it has either. Trailing.
+    int32_t (*stress)(void* host, int32_t* level, int32_t* budget) = nullptr;
 };
 
 // The table's object (include/table_object.h), for a table given a representative class: every row of the table reads

@@ -260,17 +260,29 @@ private:
         float rate[2]{}, phase[2]{};
     };
     std::map<std::string, Shown> bud_seen_;
+    // What is asleep inside a unit's shell: 0 not, 2 already, 3 on its way in, 4 on its way out, by table; and since when.
+    std::vector<char> deep_;
+    std::set<std::string> asleep_;
+    bool slept_before_{};
+    Clock::time_point slept_{};
+    float slept() const { const float u = std::clamp(std::chrono::duration<float>(Clock::now() - slept_).count() / 2.2f, 0.f, 1.f); return u * u * (3 - 2 * u); }
+    std::array<float, 4> rest() const { const V c = shape_ ? shape_->balls[0].c : V{}; return {c[0], c[1], c[2], slept()}; }
+    V placed(int t) const {                          // where a table is drawn now
+        const auto& x = shape_->nodes[std::size_t(shape_->leaf[std::size_t(t)])];
+        const int d = std::size_t(t) < deep_.size() ? deep_[std::size_t(t)] : 0;
+        return d ? shape_->inward(x, d == 2 ? 1.f : d == 3 ? slept() : 1 - slept()) : x.p;
+    }
     // How far a bud is drawn: as far as its kit has really got, a step there showing here as growth. A unit is whole, then
     // in two and a half seconds small.
     std::array<float, 2> bud_stage(const Bud& b) {
         const auto at = bud_seen_.find(b.key);
-        if (at == bud_seen_.end()) return {b.want, b.unit ? 1.f : 0.f};
+        if (at == bud_seen_.end()) return {b.want, b.unit && !b.shell ? 1.f : 0.f};
         auto& s = at->second;
         const auto now = Clock::now();
         const float dt = std::clamp(std::chrono::duration<float>(now - s.at).count(), 0.f, .25f);
         s.at = now;
         s.shown += std::clamp(b.want - s.shown, -dt * .4f, dt * .11f);
-        if (b.unit && s.shown >= 1 && s.unit == Clock::time_point{}) s.unit = now;
+        if (b.unit && !b.shell && s.shown >= 1 && s.unit == Clock::time_point{}) s.unit = now;
         if (!b.unit || s.unit == Clock::time_point{}) return {s.shown, 0.f};
         const float u = std::clamp(std::chrono::duration<float>(now - s.unit).count() / 2.5f, 0.f, 1.f);
         return {s.shown, u * u * (3 - 2 * u)};
@@ -375,7 +387,7 @@ private:
         if (!shape_ || !main() || mx_ >= list_x_) return hit;
         float best = 9;
         for (std::size_t t = 0; t < shape_->leaf.size(); ++t) {
-            const V q = seen(shape_->nodes[std::size_t(shape_->leaf[t])].p);
+            const V q = seen(placed(int(t)));
             if (const float d = std::hypot(q[0] - mx_, q[1] - my_) - q[2] * 2; d < best) { best = d; hit = {int(t), -1}; }
         }
         if (hit.first >= 0) return hit;
@@ -437,7 +449,7 @@ private:
     struct Setting { std::string name; Options options; int now{}, chosen{}, part{}, field{}; };
     std::vector<Setting> draft_;
     std::vector<int> ends_;
-    static constexpr std::int32_t policy::Table::* table_fields[6]{&policy::Table::mode, &policy::Table::skip, &policy::Table::paused, &policy::Table::clock, &policy::Table::guard, &policy::Table::batch};
+    static constexpr std::int32_t policy::Table::* table_fields[8]{&policy::Table::mode, &policy::Table::skip, &policy::Table::paused, &policy::Table::clock, &policy::Table::guard, &policy::Table::batch, &policy::Table::level, &policy::Table::budget};
     static constexpr std::int32_t policy::Path::* path_fields[5]{&policy::Path::keep, &policy::Path::on_change, &policy::Path::empty, &policy::Path::plugged, &policy::Path::length};
     static Options lengths() { Options o; for (int n : {1, 2, 4, 8, 16, 32, 64, 128, 256, 1024}) o.emplace_back(std::to_string(n), n); return o; }
     void offer(std::string name, Options options, int now, int part, int field) {
@@ -470,10 +482,28 @@ private:
                 offer("Change", {{"only this table", 0}, {"with all " + std::to_string((inside_ ? ends_.size() : all) - 1) + " inside", 1}}, inside_, -1, 0);
             }
             each("Run mode", runs, t->mode, 0);
-            each("When Free", {{"as its ports allow", 0}, {"once a frame", 1}, {"every 10 ms", 10000}, {"every 100 ms", 100000}, {"every second", 1000000}}, t->clock, 3);
-            each("Runs", {{"every tick", 0}, {"every 2nd tick", 1}, {"every 4th tick", 3}, {"every 8th tick", 7}, {"every 60th tick", 59}}, t->skip, 1);
+            // Besides, the packets of its own cables, the ticks of the canvases it stands in, and of those beside it.
+            Options clocks{{"as its ports allow", 0}, {"each tick of its canvas", 1}, {"every 10 ms", 10000}, {"every 100 ms", 100000}, {"every second", 1000000}};
+            const auto last = [&](int table) { const auto& n = g.tables[std::size_t(table)].name; return n.substr(n.rfind('/') + 1).substr(0, 22); };
+            if (!inside_) for (const auto& p : g.paths) if (!p.inst && !p.link && (p.a == table_ || p.b == table_)) clocks.emplace_back("each packet " + (p.b == table_ ? "from " + last(p.a) : "to " + last(p.b)) + " (" + metric(g.pps(p)) + "/s)", policy::follow_path(p.canvas, p.index));
+            const int stands = g.tables[std::size_t(table_)].canvas;
+            if (stands > 0) clocks.emplace_back("each tick of the house", policy::follow_tick(0));
+            for (std::size_t h = 0; h < g.tables.size(); ++h) if (const auto& x = g.tables[h]; !x.inst && int(h) != table_ && (x.canvas == stands || x.canvas == 0))
+                for (int k : x.kids) if (k != stands) clocks.emplace_back("each tick of " + last(int(h)), policy::follow_tick(k));
+            if (policy::follows_tick(t->clock) || policy::follows_path(t->clock)) if (std::none_of(clocks.begin(), clocks.end(), [&](const auto& o) { return o.second == t->clock; })) {
+                std::string name = policy::follows_path(t->clock) ? "each packet of a cable" : "each tick of a canvas";
+                for (std::size_t h = 0; h < g.tables.size(); ++h) if (!g.tables[h].inst && policy::follows_tick(t->clock)) for (int k : g.tables[h].kids) if (k == policy::followed_canvas(t->clock)) name = "each tick of " + last(int(h));
+                for (const auto& p : g.paths) if (!p.inst && policy::follows_path(t->clock) && p.canvas == policy::followed_canvas(t->clock) && p.index == policy::followed_index(t->clock)) name = "each packet " + last(p.a) + " to " + last(p.b);
+                clocks.emplace_back(name, t->clock);
+            }
+            each("When Free", std::move(clocks), t->clock, 3);
+            each("Runs", {{"every time", 0}, {"every 2nd time", 1}, {"every 4th time", 3}, {"every 8th time", 7}, {"every 60th time", 59}}, t->skip, 1);
             each("State", {{"running", 0}, {"paused", 1}}, t->paused, 2);
             each("Takes in one run", {{"as built", 0}, {"1", 1}, {"2", 2}, {"4", 4}, {"8", 8}, {"16", 16}, {"64", 64}, {"all that waits", 1 << 20}}, t->batch, 5);
+            if (const auto& held = main()->tables[std::size_t(table_)]; !held.kids.empty() || held.rows.find("tensor.state.library") != std::string::npos) {   // what hands out jobs, or holds it
+                each("Jobs stripped for speed", {{"not", 0}, {"one level", 1}, {"two levels", 2}, {"three levels", 3}}, t->level, 6);
+                each("A job back within", {{"any time", 0}, {"2 ms", 2000}, {"4 ms", 4000}, {"8 ms", 8000}, {"16 ms", 16000}, {"33 ms", 33000}}, t->budget, 7);
+            }
             each("If a row fails", {{"as it is", 0}, {"pause the table", 1}}, t->guard, 4);
             offer("Paths", {{"inputs", 0}, {"outputs", 1}, {"inputs and outputs", 2}}, side_, -1, 1);
             auto longer = lengths();
@@ -573,6 +603,7 @@ private:
     }
 
     // ---- the picture -------------------------------------------------------------------------------------------------
+    std::array<bool, 4> names_{true, true, true, true};   // which names are written: tables, canvases, instances and links, kits and units
     static constexpr Color white{1, 1, 1, 1}, soft{.78f, .78f, .82f, 1}, dim{.55f, .55f, .6f, 1}, green{.37f, .88f, .54f, 1}, amber{1, .77f, .42f, 1},
                            red{.92f, .22f, .24f, 1};
     float button(float x, float y, const std::string& text, Color ink, std::function<void(int)> act) {
@@ -667,7 +698,7 @@ private:
             else if (!scene_->current()) throw std::runtime_error("The graph view lost its context");
             const int w = std::clamp(width_, 640, 2560), h = std::clamp(height_, 400, 1440);
             compose(w, h);
-            const auto made = scene_->draw(w, h, turn_, cx_, cy_, radius_, zoom_, tween());
+            const auto made = scene_->draw(w, h, turn_, cx_, cy_, radius_, zoom_, tween(), rest());
             if (made && !put(out_picture, made)) nodus_tensor_destroy(made);
             scene_->leave();
         } catch (const std::exception& e) {
@@ -701,7 +732,7 @@ private:
             draft_.clear();
         }
         std::string buds_now;
-        for (const auto& u : g->groups) buds_now += u.key() + (u.unit >= 0 ? "!" : "") + "\n";
+        for (const auto& u : g->groups) buds_now += u.key() + (u.unit >= 0 ? "!" : "") + (u.forming ? std::to_string(u.forming) + ":" + std::to_string(u.tables.size()) + ":" + std::to_string(u.seconds) : "") + "\n";
         for (const auto& k : g->kits) {
             buds_now += "#" + k.name + char('0' + k.stage) + (k.handed ? "h" : "") + (k.lifted ? "l" : "");
             for (const auto& e : k.ends) buds_now += e.up ? '1' : '0';
@@ -711,9 +742,22 @@ private:
         if (buds_now != bud_key_) {
             bud_key_ = buds_now;
             buds_ = buds_of(*g, *shape_);
-            const auto on = g->gold();
+            const auto on = g->gold(), asleep = g->asleep();
+            std::set<std::string> names;
+            for (std::size_t t = 0; t < asleep.size(); ++t) if (asleep[t]) names.insert(g->tables[t].name);
+            if (names != asleep_ || deep_.size() != asleep.size()) {
+                deep_.assign(asleep.size(), 0);
+                for (std::size_t t = 0; t < asleep.size(); ++t) {
+                    const bool then = slept_before_ ? asleep_.count(g->tables[t].name) != 0 : asleep[t] != 0;
+                    deep_[t] = asleep[t] ? (then ? 2 : 3) : then ? 4 : 0;
+                }
+                asleep_ = std::move(names); slept_ = Clock::now(); slept_before_ = true;
+            }
             std::vector<char> gold;
-            for (const auto& p : g->paths) gold.push_back(on[std::size_t(p.a)] || on[std::size_t(p.b)]);
+            for (const auto& p : g->paths) {
+                const char a = deep_[std::size_t(p.a)], b = deep_[std::size_t(p.b)];
+                gold.push_back(a && b && !p.inst ? std::max(a, b) : char(on[std::size_t(p.a)] || on[std::size_t(p.b)]));
+            }
             s.shape(*shape_, gold);
             s.buds(buds_);
             const auto now = Clock::now();
@@ -740,6 +784,45 @@ private:
             for (int k : n.kids) if (k >= 0) { const V to = seen(shape_->nodes[std::size_t(k)].p); Scene::line(s.back, from[0], from[1], to[0], to[1], 1, ink); }
         }
         const bool focused = table_ >= 0 || path_ >= 0 || !find_.empty();
+        const auto whole = g->whole();
+        std::vector<std::pair<V, std::string>> totals;
+        for (std::size_t i = 0; i < whole.size() && i < shape_->balls.size(); ++i) {
+            const auto& o = whole[i];
+            const auto unit = [](double v) { return float(std::clamp(v, 0., 1.)); };
+            const V q = seen(shape_->balls[i].c);
+            const float r = shape_->balls[i].r * (.06f + .18f * unit(std::sqrt(o.ms / 50))) * radius_ * 3.4f / (3.4f - q[2]);
+            const auto shade = [](float v) { return (36 + 219 * v) / 255; };
+            s.ball(q[0], q[1], r, {shade(unit(std::sqrt(o.full))), shade(unit(o.pace / 60)), shade(unit(std::log10(1 + o.bytes) / 9)),
+                                   (.1f + .55f * float(o.awake) / float(std::max(1, o.tables))) * (focused ? .5f : 1.f)});
+            // The tick's ring (the page's tickRing): once round is a 60th of a second, what is over goes round again outside.
+            float rim = r;
+            if (o.on_tick > 0) {
+                const float ring = shape_->balls[i].r * .3f * radius_ * 3.4f / (3.4f - q[2]), wide = std::max(2.f, ring * .09f), turn = float(o.on_tick / Reading::tick_ms), alpha = focused ? .35f : 1.f;
+                const float late = std::clamp((turn - .5f) / .5f, 0.f, 1.f), gap = .25f / std::max(1.f, ring);
+                const auto warm = [&](float k) { return Color{k * std::min(1.f, .35f + 1.3f * late), k * std::min(1.f, 1.6f - 1.35f * late), k * .35f, alpha}; };
+                s.arc(q[0], q[1], ring, wide, 0, 1, {.51f, .51f, .63f, .2f * alpha});
+                float at = 0;
+                for (std::size_t k = 0; k <= std::min<std::size_t>(12, o.stack.size()); ++k) {
+                    const bool rest = k == std::min<std::size_t>(12, o.stack.size());
+                    const float to = rest ? turn : at + float(o.stack[k].first / Reading::tick_ms);
+                    s.arc(q[0], q[1], ring, wide, at, std::min(1.f, std::max(at, to - gap)), warm(rest ? .6f : k % 2 ? .8f : 1.f));
+                    at = to;
+                }
+                if (turn > 1) s.arc(q[0], q[1], ring + wide * 1.5f, wide, 0, std::min(1.f, turn - 1), {1, .24f, .2f, alpha});
+                rim = std::max(r, ring + wide * (turn > 1 ? 2.f : .5f));
+            }
+            totals.emplace_back(V{q[0], q[1] + rim, 0}, time_text(o.ms) + " a tick, " + number(o.pace, "%.0f ticks/s, ") + number(100 * o.full, o.full > 0 && o.full < .1 ? "%.1f" : "%.0f") + "% full, " +
+                                metric(o.bytes) + "B/s, " + std::to_string(o.awake) + " of " + std::to_string(o.tables) + " tables awake");
+            if (o.on_tick > 0) {
+                std::string on = "on the tick " + time_text(o.on_tick) + " of " + time_text(Reading::tick_ms);
+                for (std::size_t k = 0; k < std::min<std::size_t>(2, o.stack.size()); ++k) {
+                    const auto& n = g->tables[std::size_t(o.stack[k].second)].name;
+                    on += (k ? ", " : ": ") + n.substr(n.rfind('/') + 1).substr(0, 24) + " " + time_text(o.stack[k].first);
+                }
+                if (o.off_tick > .005) on += "; off it " + time_text(o.off_tick);
+                totals.emplace_back(V{q[0], q[1] + rim + 19, 0}, std::move(on));
+            }
+        }
         std::set<int> near_to;
         if (focused) for (std::size_t i = 0; i < g->paths.size(); ++i) if (in_focus(int(i))) { near_to.insert(g->paths[i].a); near_to.insert(g->paths[i].b); }
         if (table_ >= 0) near_to.insert(table_);
@@ -758,12 +841,13 @@ private:
             s.text(x, y, text, ink);
         };
         std::vector<std::pair<V, int>> dots;
-        for (std::size_t t = 0; t < g->tables.size(); ++t) dots.emplace_back(seen(shape_->nodes[std::size_t(shape_->leaf[t])].p), int(t));
+        for (std::size_t t = 0; t < g->tables.size(); ++t) dots.emplace_back(seen(placed(int(t))), int(t));
         for (const auto& [q, t] : dots) {
             const auto& v = dots_[std::size_t(t)];
             s.disc(q[0], q[1], std::min(2.4f, .7f + room * .03f) + 5 * (v[1] + (v[3] - v[1]) * share),
-                   cost_ink(v[0] + (v[2] - v[0]) * share, focused && !near_to.count(t) ? .14f : std::clamp(.62f + .5f * q[2], .22f, 1.f)));
+                   cost_ink(v[0] + (v[2] - v[0]) * share, focused && !near_to.count(t) ? .14f : (deep_[std::size_t(t)] ? .5f : 1.f) * std::clamp(.62f + .5f * q[2], .22f, 1.f)));
         }
+        if (!focused && names_[2] && radius_ > 150) for (const auto& [q, text] : totals) label(text, q[0] - s.width(text) / 2, q[1] + 20, white);
         // Mirrored tables, and each bud's own words.
         for (std::size_t i = 0; i < buds_.size(); ++i) {
             const auto& b = buds_[i];
@@ -771,20 +855,29 @@ private:
             if (s.stages[i][2] < 1) continue;
             const Color ink{b.ink[0], b.ink[1], b.ink[2], 1};
             for (const auto& [p, born] : b.dots) if (born <= grown) { const V q = seen(p + (b.seat + (p - b.mid) * .26f - p) * shrunk); s.disc(q[0], q[1], 2.4f - 1.2f * shrunk, ink); }
-            if ((b.hint || grown >= .62f) && (b.unit || b.kit || b.copy || focused || buds_.size() <= 4)) { const V q = seen(b.unit ? b.seat : b.mid); label(b.name, q[0] - s.width(b.name) / 2, q[1] - 14, white); }
+            if (names_[3] && (b.hint || grown >= .62f || b.key.starts_with("forming:")) && (b.unit || b.kit || b.copy || focused || buds_.size() <= 4)) { const V q = seen(b.unit ? b.seat : b.mid); label(b.name, q[0] - s.width(b.name) / 2, q[1] - 14, white); }
         }
         if (!focused) {
             std::vector<const Node*> heads;
             for (const auto& n : shape_->nodes) if (n.holder >= 0 || n.instance >= 0) heads.push_back(&n);
             std::stable_sort(heads.begin(), heads.end(), [](const Node* x, const Node* y) { return std::pair(x->instance >= 0, x->size) > std::pair(y->instance >= 0, y->size); });
-            for (const auto* n : heads) if (n->instance >= 0 || std::sqrt(float(n->size)) * room >= 70) {
+            for (const auto* n : heads) if (n->instance >= 0 ? names_[2] : names_[1] && std::sqrt(float(n->size)) * room >= 70) {
                 const V q = seen(n->p);
                 const auto text = n->instance == 0 ? std::string("This instance") : n->instance > 0 ? g->joined[std::size_t(n->instance - 1)].name : tail(g->tables[std::size_t(n->holder)].name, 28);
                 label(text, q[0] - s.width(text) / 2, q[1], white, n->instance >= 0);
             }
+            // Each link once, by its own name, where it is half way.
+            std::set<int> told;
+            if (names_[2]) for (std::size_t i = 0; i < g->paths.size() && i < shape_->curves.size(); ++i) if (g->paths[i].link) {
+                const int to = std::max(g->tables[std::size_t(g->paths[i].a)].inst, g->tables[std::size_t(g->paths[i].b)].inst);
+                if (to <= 0 || !told.insert(to).second) continue;
+                const V q = seen(shape_->curves[i][steps / 2]);
+                const auto text = "link " + g->joined[std::size_t(to - 1)].link;
+                label(text, q[0] - s.width(text) / 2, q[1] - 10, soft);
+            }
         }
         std::stable_sort(dots.begin(), dots.end(), [](const auto& x, const auto& y) { return x.first[2] > y.first[2]; });
-        for (const auto& [q, t] : dots)
+        if (names_[0]) for (const auto& [q, t] : dots)
             if ((near_to.count(t) && near_to.size() <= 80) || (!focused && room > 46 && q[2] > -.2f)) label(tail(g->tables[std::size_t(t)].name, 34), q[0] + 7, q[1], soft);
         bar(*g, old, w);
         if (side > 0) list(*g, w, h);
@@ -837,6 +930,8 @@ private:
         x = button(x, 6, "Every " + span(spacings[every_]), white, [this](int way) { every_ = cycle(every_, way, int(std::size(spacings))); });
         x = button(x, 6, "Average: " + (widths[over_] ? "last " + span(widths[over_]) : std::string("each update")), white,
                    [this](int way) { over_ = cycle(over_, way, int(std::size(widths))); });
+        static constexpr const char* kinds[]{"leaves", "branches", "roots", "buds"};
+        for (std::size_t k = 0; k < names_.size(); ++k) x = button(x, 6, kinds[k], names_[k] ? green : dim, [this, k](int) { names_[k] = !names_[k]; });
         s.text(x + 4, 8, s.fit("F9 back   Shift+mouse or arrows turn   wheel zooms   type to find", float(w) - x - 12), dim);
         std::string first, second;
         if (path_ >= 0) {

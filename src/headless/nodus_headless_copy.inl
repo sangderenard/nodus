@@ -7,8 +7,9 @@
 // line), and whoever runs the host program with those has an independent process that dials in here.
 //
 // This instance's links, hub offers and contract ports are its own and are not in the copy's canvas
-// (nodus_headless_save_file leaves them out while a copy is written). A row that listens on a fixed port, or holds an
-// absolute path in its own state, takes that with it: such rows are the copy's to be given other settings.
+// (nodus_headless_save_file leaves them out while a copy is written). The fixed ports its rows listen on are moved for it
+// (--port-shift, contract_listener.h), so it runs beside this one. A row that holds an absolute path in its own state
+// takes that with it: such rows are the copy's to be given other settings.
 //
 // Request now, read later: the call records the copy and returns. The rows are built on a thread of their own, the
 // canvas is written at the first boundary after they are, and nodus_headless_copy_state says how far it has really got.
@@ -17,6 +18,7 @@ struct InstanceCopy {
     std::string name, folder, host, repo, builder, link, key_file, extra;
     bool child = false;
     int32_t port = 0;
+    int32_t shift = 0;                                      // what its fixed ports are moved by
     std::vector<std::string> libraries;                     // each library this instance's rows come from
     std::atomic<int32_t> stage{nodus::work::kCopyBuilding}, rows{0}, done{0}, built{0}, pid{0};
     std::atomic<bool> rows_ready{false}, seen{false};
@@ -64,6 +66,8 @@ void build_copy_rows(std::shared_ptr<InstanceCopy> c) {
 std::vector<std::string> copy_arguments(const InstanceCopy& c) {
     std::vector<std::string> a{"--canvas", (std::filesystem::path(c.folder) / "copy.canvas").generic_string(), "--offscreen"};
     for (const auto& library : c.made) { a.push_back("--row-library"); a.push_back(library); }
+    a.push_back("--port-shift");
+    a.push_back(std::to_string(c.shift));
     a.push_back("--keep-link");
     a.push_back("home:ws:127.0.0.1:" + std::to_string(c.port) + ":" + c.link + ":" + c.key_file);
     a.push_back("--share-graph");
@@ -179,7 +183,7 @@ extern "C" int32_t nodus_headless_copy_instance(NodusHeadlessGraph* g, const cha
     if (!g || !g->ctx || !name || !folder || !*folder || !repo || !row_builder) return fail("an instance, a name, a folder, the checkout its rows' versions are in, and the row builder");
     if (g->parent) return fail("a copy is of the whole instance: ask its top canvas");
     if (!link_name_ok(name, 40)) return fail("the copy has no usable name");
-    if (child && (!host_program || !*host_program)) return fail("a child needs the host program to start");
+    if ((child & 1) && (!host_program || !*host_program)) return fail("a child needs the host program to start");
     if (copy_named(g, name)) return fail("there is a copy of that name already");
     auto c = std::make_shared<InstanceCopy>();
     c->name = name;
@@ -189,7 +193,8 @@ extern "C" int32_t nodus_headless_copy_instance(NodusHeadlessGraph* g, const cha
     c->host = whole(host_program);
     c->repo = whole(repo);
     c->builder = whole(row_builder);
-    c->child = child != 0;
+    c->child = (child & 1) != 0;
+    c->shift = 1000 * int32_t(g->copies.size() + 1);
     c->extra = host_arguments ? host_arguments : "";
     c->link = std::string("copy.") + name;
     std::error_code e;
@@ -224,9 +229,13 @@ extern "C" int32_t nodus_headless_copy_instance(NodusHeadlessGraph* g, const cha
         c->rows = int32_t(c->libraries.size());
     }
     g->copies.push_back(c);
-    c->building = std::async(std::launch::async, build_copy_rows, c);
-    std::fprintf(stderr, "[copy] %s: %d libraries to build from source into %s; its link is %s on 127.0.0.1:%d\n", name, c->rows.load(),
-                 c->folder.c_str(), c->link.c_str(), c->port);
+    if (child & 2) {       // the same computer and the same libraries: nothing to build again
+        c->done = c->rows.load();
+        c->rows_ready = true;
+    }
+    else c->building = std::async(std::launch::async, build_copy_rows, c);
+    std::fprintf(stderr, "[copy] %s: %d libraries %s, in %s; its link is %s on 127.0.0.1:%d\n", name, c->rows.load(),
+                 child & 2 ? "as they are built here" : "to build from source", c->folder.c_str(), c->link.c_str(), c->port);
     return 1;
 }
 
@@ -247,6 +256,34 @@ extern "C" int32_t nodus_headless_copy_state(NodusHeadlessGraph* g, int32_t inde
     }
     return 1;
 }
+
+namespace {
+// Hook CopyInstance: the answer's value, and what there is to say.
+int32_t run_copy_request(NodusHeadlessGraph* g, const nodus::canvas_hook::RequestHead& h, const std::string& text, std::string& said) {
+    if (g->parent) { said = "a copy is of the whole instance: ask its top canvas"; return -1; }
+    if (h.a == -1) {
+        for (int32_t i = 0; i < nodus_headless_copy_count(g); ++i) {
+            char name[64] = {}, why[512] = {};
+            int32_t s[8] = {};
+            nodus_headless_copy_state(g, i, name, sizeof(name), s, why, sizeof(why));
+            said += name;
+            for (const int32_t v : s) said += " " + std::to_string(v);
+            said += std::string(" ") + why + "\n";
+        }
+        return nodus_headless_copy_count(g);
+    }
+    std::vector<std::string> line;
+    std::string rest;
+    std::istringstream in(text);
+    for (std::string l; std::getline(in, l);) if (line.size() < 5) line.push_back(l); else rest += l + "\n";
+    if (line.size() < 5 || h.data_bytes) { said = "a name, a folder, the checkout, the row builder and the host program, a line each"; return -1; }
+    char why[1024] = {};
+    if (nodus_headless_copy_instance(g, line[0].c_str(), line[1].c_str(), line[4].c_str(), line[2].c_str(), line[3].c_str(),
+                                     (h.a == 1 ? 1 : 0) | (h.b == 1 ? 2 : 0), rest.c_str(), why, sizeof(why))) return 1;
+    said = why;
+    return -1;
+}
+}  // namespace
 
 extern "C" int32_t nodus_headless_load_row_library(const char* path, char* out_id, int32_t out_id_capacity) {
     char made[1024] = {};

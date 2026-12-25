@@ -427,7 +427,7 @@ class RemoteTransportTest(unittest.TestCase):
             # The retained-map admission is exercised by its own native
             # packet fixture; this test begins with a verified source node.
             transport.recording_route=lambda ticket:(ticket==71,None)
-            sender=DataPort(dict(port=18770,bytes=48,slots=4,outgoing=False))
+            sender=DataPort(dict(port=18770,bytes=56,slots=4,outgoing=False))
             receiver=DataPort(dict(port=18771,bytes=4,slots=1,outgoing=True))
             sender.socket=receiver.socket=object()
             receiver.received_this_connection=True
@@ -442,20 +442,31 @@ class RemoteTransportTest(unittest.TestCase):
                 response=connection.getresponse()
                 self.assertEqual(response.status,202)
                 response.read()
-                self.assertEqual(bytes(sender.pending[0])[8:],OBJECT_REQUEST.pack(91,71,3,1,0.,0.,1.))
+                self.assertEqual(bytes(sender.pending[0])[8:],OBJECT_REQUEST.pack(91,71,3,1,0.,0.,1.,-1,0))
                 self.assertEqual(transport.requests[91],(3,-1,71,1,(0.,0.,1.)))
                 body["side"]=0
                 connection.request("POST","/api/object_decisions",json.dumps(body))
                 response=connection.getresponse()
                 self.assertEqual(response.status,409)
                 response.read()
+                named={"ticket":93,"source_node":0,"room":3,"object":7}
+                connection.request("POST","/api/object_decisions",json.dumps(named))
+                response=connection.getresponse()
+                self.assertEqual(response.status,202)
+                response.read()
+                self.assertEqual(transport.requests[93],(3,-1,0,"object",7))
+                for bad in ({"object":-1},{"object":True},{"object":None,"side":0,"direction":[0.,0.,1.]}):
+                    connection.request("POST","/api/object_decisions",json.dumps({**named,"ticket":94,**bad}))
+                    response=connection.getresponse()
+                    self.assertEqual(response.status,400)
+                    response.read()
                 body["ticket"]=92
                 body["direction"]=[0.,0.,2.]
                 connection.request("POST","/api/object_decisions",json.dumps(body))
                 response=connection.getresponse()
                 self.assertEqual(response.status,400)
                 response.read()
-                self.assertEqual(len(sender.pending),1)
+                self.assertEqual(len(sender.pending),2)
             finally:
                 connection.close()
                 server.shutdown()
@@ -629,6 +640,11 @@ class RemoteTransportTest(unittest.TestCase):
                 response = connection.getresponse()
                 self.assertEqual(response.status, 416)
                 response.read()
+                # The page's own finder reads the Player Camera's lens table.
+                (root / "camera-optics.txt").write_text("studio-camera-optics-v1", encoding="utf-8")
+                connection.request("GET", "/api/render/assets/camera-optics.txt")
+                response = connection.getresponse()
+                self.assertEqual((response.status, response.read()), (200, b"studio-camera-optics-v1"))
                 connection.request("GET", "/api/render/assets/studio-property.sdl.txt", headers={
                     "Authorization": "Bearer fixture-token"})
                 response = connection.getresponse()
