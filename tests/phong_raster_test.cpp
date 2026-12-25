@@ -440,7 +440,72 @@ int main(int argc, char** argv) {
         const bool full = sky_top > std::size_t(w)/2 && changed > before.size()/10;
         std::printf("%s phong_raster full: sky replaces the clear colour on %zu of %d top pixels, %zu bytes differ with sky, lens, shadows, screens\n",
                     full ? "ok  " : "FAIL",sky_top,w,changed);
-        return full ? 0 : 1;
+        if (!full) return 1;
+
+        // The frame's levels (phong_level_drops), at the size a feed has: how long each draws, and what of the picture it
+        // changes. A stripped frame must be quicker at the last level, the whole one after it must be the picture it was,
+        // and the sun's shadow of what moved while shadows were dropped must be in the next whole frame.
+        {
+            constexpr int lw = 1280, lh = 720, rounds = 24;
+            auto& wide = raster.prepare(raster.feed_target(0,3),lw,lh,GL_RGBA8);
+            request.target = &wide; request.width = lw; request.height = lh; request.changed = false;
+            std::array<std::vector<double>,phong_levels+1> ms;
+            std::array<std::vector<std::uint8_t>,phong_levels+1> shown;
+            const auto at_level = [&](std::uint64_t level) {
+                request.level = level;
+                const auto begun = std::chrono::steady_clock::now();
+                studio->draw(request);   // it waits for the card
+                return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begun).count();
+            };
+            // What settles after a change (the lamps' shadow pictures wait 150 ms) settles first.
+            for (const auto until = std::chrono::steady_clock::now()+std::chrono::seconds(1); std::chrono::steady_clock::now() < until;)
+                for (std::uint64_t k = 0; k <= phong_levels; ++k) at_level(k);
+            for (int round = 0; round < rounds; ++round)
+                for (std::uint64_t k = 0; k <= phong_levels; ++k) {
+                    ms[k].push_back(at_level(k));
+                    if (!round) shown[k] = raster.read8(wide);
+                }
+            bool good = true;
+            for (std::uint64_t k = 0; k <= phong_levels; ++k) {
+                std::ranges::sort(ms[k]);
+                std::size_t other = 0, worst = 0;
+                double apart = 0.;
+                for (std::size_t i = 0; i < shown[k].size(); i += 4) {
+                    std::size_t most = 0;
+                    for (int c = 0; c < 3; ++c) {
+                        const auto d = std::size_t(std::abs(int(shown[k][i+std::size_t(c)])-int(shown[0][i+std::size_t(c)])));
+                        most = std::max(most,d);
+                        apart += double(d);
+                    }
+                    other += most > 2;
+                    worst = std::max(worst,most);
+                }
+                std::printf("     phong_raster level %d (drops %s%s): median %.3f ms of %d draws, least %.3f; %.2f%% of pixels differ from "
+                            "the whole frame by more than 2 of 255, mean %.3f, most %zu\n",int(k),k > 1 ? "also " : "",
+                            k ? phong_level_drops[k-1] : "nothing",ms[k][ms[k].size()/2],rounds,ms[k].front(),
+                            100.*double(other)/double(lw*lh),apart/double(3*lw*lh),worst);
+                if (argc > 2) {
+                    const auto bmp = bmp_of8(shown[k],lw,lh);
+                    std::ofstream picture_file(std::string(argv[2])+".level"+std::to_string(k)+".bmp",std::ios::binary);
+                    picture_file.write(reinterpret_cast<const char*>(bmp.data()),std::streamsize(bmp.size()));
+                }
+                if (k && !other) { std::printf("FAIL phong_raster level %d changed nothing: it drops nothing\n",int(k)); good = false; }
+            }
+            if (!(ms[phong_levels][rounds/2] < ms[0][rounds/2])) { std::puts("FAIL phong_raster: the last level is no quicker than the whole frame"); good = false; }
+            at_level(0);
+            if (raster.read8(wide) != shown[0]) { std::puts("FAIL phong_raster: a whole frame after stripped ones is not the picture it was"); good = false; }
+            // The sun turns while shadows are dropped.
+            in.sky->light[0] = .5; in.sky->light[2] = .3;
+            at_level(phong_levels);
+            at_level(0);
+            const auto owed = raster.read8(wide);
+            request.changed = true;   // everything drawn afresh
+            at_level(0);
+            if (raster.read8(wide) != owed) { std::puts("FAIL phong_raster: a shadow dropped with a stripped frame was not drawn in the next whole one"); good = false; }
+            std::printf("%s phong_raster levels: %d of them\n",good ? "ok  " : "FAIL",int(phong_levels));
+            if (!good) return 1;
+        }
+        return 0;
     } catch (const std::exception& e) {
         std::printf("FAIL full draw: %s\n",e.what());
         return 1;
