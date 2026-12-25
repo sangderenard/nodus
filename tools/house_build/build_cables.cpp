@@ -231,7 +231,8 @@ void recording_path_policy(HouseBuild& h) {
                     if(const auto at=tool.find("_ver_");at!=std::string::npos)tool.resize(at);
                     const bool capture=tool=="vcr_capture", session=tool=="remote_session", tap=tool=="vcr_tap";
                     const bool archive=tool=="archive_workspace" || tool=="archive_replay" ||
-                        tool=="archive_gl_replay_dispatch" || tool=="archive_refinement_candidates";
+                        tool=="archive_gl_replay_dispatch" || tool=="archive_refinement_candidates" ||
+                        tool=="panorama_places";
                     if(capture || session || tap || archive || tool=="render_timing_card" || tool=="rack_camera" || tool=="walk_collide")polling.emplace(g,m);
                     if(session)decision.emplace(g,m);
                     if(capture || session || tap || archive || tool=="render_timing_card" || tool=="walk_collide" ||

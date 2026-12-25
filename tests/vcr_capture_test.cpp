@@ -176,6 +176,32 @@ int main(int argc,char** argv) {
         for(int i=0;i<5000 && pins.outputs[3].empty();++i){pins.run(*vcr);std::this_thread::sleep_for(std::chrono::milliseconds(1));}
         const auto stationary=pins.take<PanoramaReceipt>(3);assert(stationary.ticket==2601&&stationary.status==1);
         assert(std::filesystem::file_size(root/"take-2601"/"panorama.webp")>0&&!std::filesystem::exists(root/"take-2601"/"frames.mkv"));
+        // A place of the map is kept beside the takes. One without a picture is refused and leaves nothing, a folder a
+        // stopped run left is taken again, and a finished one is never written over.
+        const auto kept_place=root/"places"/panorama_place_name(3101);
+        const auto ask_place=[&](bool drawn) {
+            std::uint64_t token{};
+            if(drawn) {
+                token=nodus_tensor_create(NODUS_DTYPE_U8,3,shape);
+                assert(token&&nodus_tensor_write(token,0,pixels.data(),pixels.size())==pixels.size());
+            }
+            const PanoramaFrame place{PanoramaRequest{3101,{2.,3.,4.},9,4,2,panorama_place},token,9};
+            if(geometry)pins.send(2,PanoramaGeometryFrame{place,sky,{}});
+            else if(environment)pins.send(2,PanoramaExposureFrame{place,sky});else pins.send(2,place);
+            for(int i=0;i<5000 && pins.outputs[3].empty();++i){pins.run(*vcr);std::this_thread::sleep_for(std::chrono::milliseconds(1));}
+            const auto receipt=pins.take<PanoramaReceipt>(3);
+            assert(receipt.ticket==3101);
+            return receipt.status==1;
+        };
+        assert(!ask_place(false) && !std::filesystem::exists(kept_place));
+        std::filesystem::create_directories(kept_place);
+        std::ofstream(kept_place/"panorama.webp.part")<<"stopped";
+        assert(ask_place(true) && std::filesystem::file_size(kept_place/"panorama.webp")>0 &&
+               std::filesystem::exists(kept_place/"panorama.pose") && !std::filesystem::exists(root/"take-3101"));
+        const auto written=std::filesystem::last_write_time(kept_place/"panorama.webp");
+        assert(!ask_place(true) && std::filesystem::last_write_time(kept_place/"panorama.webp")==written);
+        for(const auto& file:std::filesystem::directory_iterator(kept_place))std::filesystem::remove(file.path());
+        std::filesystem::remove(kept_place);std::filesystem::remove(root/"places");
         if(environment) {
             std::ifstream metadata(root/"take-25"/"panorama.json");
             std::string line;

@@ -4319,6 +4319,42 @@ std::vector<std::uint8_t> capture_panorama(Raster& raster,const V3& eye,int widt
     return pixels;
 }
 
+// The base shader's sphere: six direct views, already displayed at the exposure the live base view has, so the faces are
+// only stitched. No people, as in the still panorama above.
+std::vector<std::uint8_t> capture_base_panorama(Raster& raster,const V3& eye,int width,int height,double exposure) {
+    if (!raster.studio() || width<4 || width>8192 || height<2 || width!=2*height ||
+        !std::ranges::all_of(eye,[](double x){return std::isfinite(x);}))
+        throw std::runtime_error("Invalid base panorama capture");
+    const int side=width/4;
+    auto& target=raster.prepare(raster.still_target(),side,side,GL_RGBA32F);
+    DrawRequest view;
+    view.target=&target;
+    view.width=view.height=side;
+    view.eye=eye;
+    view.fov=panorama::field_of_view;
+    view.ev=exposure;
+    view.shader=int(phong_shader_base);
+    view.static_background=true;
+    view.blur=false;
+    view.fallback_samples=4;
+    std::array<std::vector<float>,6> faces;
+    for (std::size_t face=0;face<faces.size();++face) {
+        view.direction=panorama::faces[face].forward;
+        view.up=panorama::faces[face].up;
+        view.changed=face==0;
+        raster.studio()->draw(view);
+        faces[face]=raster.read(target);
+    }
+    const auto sphere=panorama::stitch(faces,side,width,height);
+    std::vector<std::uint8_t> pixels(sphere.size());
+    for (int y=0;y<height;++y) for (int x=0;x<width;++x) {
+        const auto source=(std::size_t(height-1-y)*width+x)*4, target_at=(std::size_t(y)*width+x)*4;
+        for (int c=0;c<3;++c) pixels[target_at+c]=std::uint8_t(std::clamp(sphere[source+c],0.f,1.f)*255.f+.5f);
+        pixels[target_at+3]=255;
+    }
+    return pixels;
+}
+
 #if defined(STUDIO_ARCHIVE_PHONG_BOUND)
 class BoundArchivePhong final : public ArchivePhongRenderer {
 public:
@@ -5639,16 +5675,23 @@ private:
             const std::uint32_t slot=ports->connected && ports->connected(ports->host,raster_bake_video_pin) ? phong_bake_feed+1 : 1;
             const auto view=read_view(s_.phong.addresses.view+slot,raster_.studio()->scene().placements.size());
             const auto exposure=view?view->plan.exposure:0.;
-            const bool preview=s_.preview_panorama && result.request.width<=1024;
-            if(s_.record_environment==2) {
+            const bool place=result.request.standalone==panorama_place;
+            const bool preview=!place && s_.preview_panorama && result.request.width<=1024;
+            // A place is only a picture, never drawn again from the archive, so it needs no keyframe of the geometry.
+            if(!place && s_.record_environment==2) {
                 const ArchivedRenderExposure selected{view?view->frame_order:0,view?slot:0,
                     ArchivedExposureKind::arrival,exposure,std::uint32_t(preview),0};
                 remember_render_input(render_selected_exposure_channel,render_object(selected));
                 send_geometry(context,true);
                 if(!current_geometry_.sequence)return false;
             }
-            const auto pixels=capture_panorama(raster_,result.request.eye,int(result.request.width),int(result.request.height),exposure,preview);
-            result.pixels=make_frame(pixels,result.request.width,result.request.height);
+            // Before the heavens arrive a place goes back without a picture, and its row asks again after the others.
+            if(!place || !s_.record_environment || recorded_environment().sky.revision>0.) {
+                const int width=int(result.request.width),height=int(result.request.height);
+                const auto pixels=place?capture_base_panorama(raster_,result.request.eye,width,height,exposure):
+                    capture_panorama(raster_,result.request.eye,width,height,exposure,preview);
+                result.pixels=make_frame(pixels,result.request.width,result.request.height);
+            }
         } catch (const std::exception& error) {
             std::fprintf(stderr,"[phong_raster] panorama %llu: %s\n",static_cast<unsigned long long>(result.request.ticket),error.what());
         }

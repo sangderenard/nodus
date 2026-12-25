@@ -130,8 +130,13 @@ struct PanoramaRequest {
     std::array<double,3> eye{};
     std::int32_t room{-1};
     std::uint32_t width{4096}, height{2048};
-    std::uint32_t standalone{}; // an explicitly requested stationary node, without traversal frames
+    std::uint32_t standalone{}; // 1: an explicitly requested stationary node, without traversal frames; 2: panorama_place
 };
+// A place of the walkable map, pictured with the base shader at the live view's exposure. The recorder keeps it as
+// places/place-<ticket>, beside the takes: it is not a journey's node, so it is neither rolled away with old takes nor
+// drawn again by the archive refinement.
+inline constexpr std::uint32_t panorama_place=2;
+inline std::string panorama_place_name(std::uint64_t ticket) { return "place-"+std::to_string(ticket); }
 static_assert(sizeof(PanoramaRequest)==48);
 struct RecordedModeAnchor {PanoramaRequest request{};std::array<double,3> direction{};};
 static_assert(sizeof(RecordedModeAnchor)==72);

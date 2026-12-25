@@ -163,6 +163,20 @@ int main() {
     const auto settled=stationary_pins.take<RemoteDecisionResult>(5);assert(settled.recording.frames==0&&settled.recording.status&&settled.recording.width==1024&&settled.journey.action==JourneyAction::stationary_node);
     assert(std::filesystem::exists(root/"take-92"/"decision.json"));
     std::filesystem::remove(root/"take-92"/"decision.json");std::filesystem::remove(root/"take-92");
+    // A place waits for the journeys, goes to the raster alone, and answers its own row only.
+    auto placing=std::unique_ptr<ITool>(make_remote_session());MemoryInputArchive placing_input(saved.bytes);assert(placing->deserialize(placing_input));
+    house_test::Ports place_pins;for(int pin:{4,5,8,13,17,20})place_pins.available[pin]=true;
+    place_pins.access.connected=[](void*,int pin)->int32_t{return pin!=14;};
+    const PanoramaRequest place{3101,{1.,2.,3.},4,2048,1024,panorama_place};
+    place_pins.send(19,place);place_pins.send(11,JourneyRequest{93,4,9});place_pins.run(*placing);
+    assert(place_pins.take<JourneyRequest>(4).ticket==93&&place_pins.outputs[8].empty()&&place_pins.inputs[19].size()==1);
+    placing=std::unique_ptr<ITool>(make_remote_session());MemoryInputArchive again_input(saved.bytes);assert(placing->deserialize(again_input));
+    place_pins.run(*placing);
+    const auto drawn=place_pins.take<PanoramaRequest>(8);assert(drawn.ticket==3101&&drawn.standalone==panorama_place&&drawn.width==2048&&drawn.eye==place.eye);
+    place_pins.send(0,JourneyRequest{94,4,9});place_pins.send(9,PanoramaReceipt{3101,1});place_pins.run(*placing);
+    const auto kept=place_pins.take<PanoramaReceipt>(20);assert(kept.ticket==3101&&kept.status==1&&place_pins.outputs[5].empty());
+    place_pins.run(*placing);assert(place_pins.take<JourneyRequest>(4).ticket==94);
+    assert(!std::filesystem::exists(root/"take-3101"));
     manifest.close();
     std::filesystem::remove(root/"take-71"/"decision.json");
     std::filesystem::remove(root/"take-71");

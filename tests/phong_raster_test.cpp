@@ -335,6 +335,25 @@ int main(int argc, char** argv) {
             auto last = timed(eye,"shadows kept");
             bool ok = last == fresh(eye);
             std::printf("%s kept shadows: %s\n",ok ? "ok  " : "FAIL",ok ? "the same picture" : "ANOTHER PICTURE");
+            // The base sphere is its own picture, the same each time, and leaves the full one as it was.
+            raster.current();
+            const auto base_timed = [&] {
+                const auto began = Clock::now();
+                auto pixels = capture_base_panorama(raster,eye,w,w/2,0.);
+                std::printf("     base panorama %d x %d: %.0f ms\n",w,w/2,
+                            std::chrono::duration<double,std::milli>(Clock::now()-began).count());
+                return pixels;
+            };
+            const auto base = base_timed();
+            std::size_t bright{};
+            for (std::size_t i = 0; i < base.size(); i += 4) bright += base[i]+base[i+1]+base[i+2] > 30;
+            const bool seen = bright*2 > base.size()/4, repeats = base == base_timed(), other = base != last;
+            const bool kept = timed(eye,"after the base panoramas") == last;
+            std::printf("%s base panorama: %zu of %zu points lit, %s, %s, the full picture %s\n",
+                        seen && repeats && other && kept ? "ok  " : "FAIL",bright,base.size()/4,
+                        repeats ? "the same twice" : "NOT THE SAME TWICE",other ? "not the full picture" : "THE FULL PICTURE",
+                        kept ? "unchanged after it" : "CHANGED AFTER IT");
+            ok = ok && seen && repeats && other && kept;
             // Each change must show in the picture, and the picture must be a fresh raster's.
             const auto check = [&](const char* what) {
                 raster.current();   // the fresh raster took the thread's context

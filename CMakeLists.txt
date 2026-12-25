@@ -1137,7 +1137,7 @@ target_link_libraries(projectile_geometry_test PRIVATE nodus_tensor_core ${NODUS
 target_compile_features(projectile_geometry_test PRIVATE cxx_std_20)
 target_compile_definitions(projectile_geometry_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
 add_test(NAME projectile_geometry_test COMMAND projectile_geometry_test)
-foreach(remote_test IN ITEMS vcr_tap remote_session)
+foreach(remote_test IN ITEMS vcr_tap remote_session panorama_places)
   add_executable(${remote_test}_test tests/${remote_test}_test.cpp module_library/source/tools/${remote_test}.cpp)
   target_include_directories(${remote_test}_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
   target_link_libraries(${remote_test}_test PRIVATE nodus_tensor_core)

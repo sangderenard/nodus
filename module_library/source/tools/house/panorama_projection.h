@@ -6,6 +6,7 @@
 #include <numbers>
 #include <optional>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 namespace studio::machines::panorama {
@@ -75,7 +76,9 @@ inline std::vector<float> stitch(const std::array<std::vector<float>,6>& images,
         throw std::runtime_error("Invalid panorama faces");
     std::vector<float> result(std::size_t(width)*height*4);
     const double tangent=std::tan(field_of_view*std::numbers::pi/360.);
-    for (int y=0;y<height;++y) for (int x=0;x<width;++x) {
+    // Each line of the sphere is its own: they are shared among a few cores, so the raster is held for less.
+    const auto lines=[&](int first,int step) {
+      for (int y=first;y<height;y+=step) for (int x=0;x<width;++x) {
         const auto direction=ray(x,y,width,height);
         std::size_t selected=0;
         for (std::size_t i=1;i<faces.size();++i)
@@ -92,6 +95,13 @@ inline std::vector<float> stitch(const std::array<std::vector<float>,6>& images,
             const double upper=std::lerp(pixel(x0,y1,c),pixel(x1,y1,c),u-x0);
             result[(std::size_t(y)*width+x)*4+c]=float(std::lerp(lower,upper,v-y0));
         }
+      }
+    };
+    const int shares=std::clamp(int(std::thread::hardware_concurrency())/2,1,6);
+    {
+        std::vector<std::jthread> others;
+        for (int share=1;share<shares;++share) others.emplace_back(lines,share,shares);
+        lines(0,shares);
     }
     return result;
 }

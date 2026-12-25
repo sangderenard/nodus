@@ -13,7 +13,7 @@ namespace studio::machines {
 // The remote decision machine sequences requests over FIFOs. It never calls
 // the graph scheduler, moves a player or reads pixels itself.
 class RemoteSession final : public ITool {
-    enum class State { idle, relocating, planning, starting, walking, replanning, stopping, stationary };
+    enum class State { idle, relocating, planning, starting, walking, replanning, stopping, stationary, place };
     State state_{State::idle};
     navigation::JourneyRequest request_{};
     navigation::JourneyResult result_{};
@@ -45,7 +45,7 @@ public:
         archive_=std::move(settings);
         return true;
     }
-    int32_t row_port_count() const override { return 19; }
+    int32_t row_port_count() const override { return 21; }
     ToolRowPort row_port(int32_t p) const override {
         switch (p) {
             case 0:return {ToolPortKind::Argument,0.f,.2f,"decision request",sizeof(navigation::JourneyRequest)};
@@ -67,6 +67,8 @@ public:
             case 16:return {ToolPortKind::Argument,0.f,.99f,"object decision request",sizeof(navigation::ObjectJourneyRequest)};
             case 17:return {ToolPortKind::Return,1.f,.99f,"object journey request",sizeof(navigation::ObjectJourneyRequest)};
             case 18:return {ToolPortKind::Argument,0.f,.99f,"recorded mode anchor",sizeof(RecordedModeAnchor)};
+            case 19:return {ToolPortKind::Argument,0.f,.995f,"place request",sizeof(PanoramaRequest)};
+            case 20:return {ToolPortKind::Return,1.f,.995f,"place receipt",sizeof(PanoramaReceipt)};
             default:return {};
         }
     }
@@ -144,7 +146,17 @@ public:
                         object_request_=clicked;background_=false;
                     }
                     else if(take(11,request_))background_=true;
-                    else break;
+                    else {
+                        // A picture of one place comes after every journey, and holds the next for that one picture.
+                        PanoramaRequest place{};
+                        if(p.can_publish(p.host,8,1)&&p.can_publish(p.host,20,1)&&take(19,place)) {
+                            if(place.standalone==panorama_place&&place.ticket&&std::ranges::all_of(place.eye,[](double v){return std::isfinite(v);})) {
+                                request_={place.ticket,place.room,-1,0};background_=false;
+                                send(8,place);state_=State::place;
+                            } else send(20,PanoramaReceipt{place.ticket,0});
+                        }
+                        break;
+                    }
                     if(object_request_) {
                         request_={object_request_->ticket,object_request_->room,-1,object_request_->source_node};
                         if(!object_request_->source_node || !request_ready()) {
@@ -278,6 +290,11 @@ public:
                 const RemoteDecisionResult completed{{result_.ticket,result_.room,result_.portal,receipt.status,result_.action},
                     {request_.ticket,0,stationary_->request.width,stationary_->request.height,VcrOperation::finish,receipt.status}};
                 archive(completed);send(5,completed);stationary_.reset();state_=State::idle;break;
+            }
+            case State::place: {
+                PanoramaReceipt receipt{};
+                if(!p.can_publish(p.host,20,1)||!take(9,receipt)||receipt.ticket!=request_.ticket)break;
+                send(20,receipt);state_=State::idle;break;
             }
             case State::stopping: {
                 PanoramaReceipt panorama{};
