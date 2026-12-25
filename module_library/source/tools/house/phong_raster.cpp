@@ -790,7 +790,9 @@ public:
         height_ = height;
         return target_;
     }
-    void expose(GLuint output, const CameraOptics& optics, double fov, double ev, bool blur, bool linear) {
+    // `painted`: the target holds a finished picture in display values and this is its depth picture. The lens then only
+    // blurs it (in light, as it does a scene's) and gives display values back, with no exposure of its own.
+    void expose(GLuint output, const CameraOptics& optics, double fov, double ev, bool blur, bool linear, GLuint painted = 0) {
         gl_.BindFramebuffer(GL_FRAMEBUFFER,output);
         gl_.Viewport(0,0,width_,height_);
         gl_.Disable(GL_DEPTH_TEST);
@@ -800,10 +802,10 @@ public:
         gl_.ActiveTexture(GL_TEXTURE0+21);
         gl_.BindTexture(GL_TEXTURE_2D,textures_[0]);
         gl_.ActiveTexture(GL_TEXTURE0+22);
-        gl_.BindTexture(GL_TEXTURE_2D,textures_[1]);
+        gl_.BindTexture(GL_TEXTURE_2D,painted ? painted : textures_[1]);
         program_.integer("uColor",21);
         program_.integer("uDepth",22);
-        program_.integer("uSceneLinear",1);
+        program_.integer("uSceneLinear",!painted);
         program_.integer("uLinearFilm",linear);
         gl_.Uniform2f(program_.location("uSize"),float(width_),float(height_));
         gl_.Uniform2f(program_.location("uOutputOrigin"),0.f,0.f);
@@ -814,7 +816,7 @@ public:
         gl_.Uniform4f(program_.location("uOptics"),1.f,float(optics.focus_m),blur ? float(pupil_pixels) : 0.f,64.f);
         gl_.Uniform4f(program_.location("uPlane"),0.f,0.f,float(tangent*width_/height_),float(tangent));
         gl_.Uniform2f(program_.location("uShift"),0.f,0.f);
-        program_.scalar("uGain",float(optics.film_irradiance));
+        program_.scalar("uGain",painted ? 1.f : float(optics.film_irradiance));
         program_.scalar("uExposure",float(std::exp2(ev)));
         gl_.DrawArrays(GL_TRIANGLES,0,3);
         gl_.DepthMask(GL_TRUE);
@@ -3218,8 +3220,12 @@ void main(){
         const GLenum both[2]{GL_COLOR_ATTACHMENT0,GL_COLOR_ATTACHMENT1}, paint_only[2]{GL_COLOR_ATTACHMENT0,GL_NONE};
         if (!sky_shadow_ready_) draw_sky_shadow();
         live_fill_lamps();
-        // The lens pass takes the base shader's light as it takes Studio Phong's; the cartoon has no lens.
-        const bool optical = !cel && passes.optics && lens_ && plan.has_optics;
+        // The lens pass takes the base shader's light as it takes Studio Phong's. The cartoon's picture is paint, not
+        // light: the lens blurs it before the ink goes on, and when nothing is to blur it is not asked.
+        const bool lens = passes.optics && lens_ && plan.has_optics;
+        const bool optical = !cel && lens, cel_blur = cel && lens && blur && passes.blur;
+        const CameraOptics optics{plan.optics[0],plan.optics[1],plan.optics[2],plan.optics[3],plan.optics[4],plan.optics[5],
+                                  plan.optics[6],plan.optics[7]};
         const int samples = passes.msaa ? panel_.samples : 0;
         const auto view = eye_view(camera.eye,camera.direction,camera.up);
         const auto mvp = multiply(camera_projection(camera.aspect,camera.fov),view);
@@ -3231,7 +3237,9 @@ void main(){
         gl_.DepthFunc(GL_LESS);
         gl_.DepthMask(GL_TRUE);
         gl_.Disable(GL_BLEND);
-        gl_.ClearColor(.035f,.075f,.12f,1.f);
+        // The cartoon's paint starts empty: the ink pass paints its sky where nothing was drawn.
+        if (cel) gl_.ClearColor(0.f,0.f,0.f,0.f);
+        else gl_.ClearColor(.035f,.075f,.12f,1.f);
         gl_.Clear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
         if (!cel && passes.sky && passes.background) draw_sky(camera,optical);   // the cartoon's ink pass paints its own sky
         stamp(3);
@@ -3364,8 +3372,9 @@ void main(){
                 gl_.DrawBuffers(2,both);
             }
             stamp(5);
-            // The ink pass: the paint with lines on outlines, creases and part boundaries, into the feed's target.
-            gl_.BindFramebuffer(GL_FRAMEBUFFER,target.fbo);
+            // The ink pass: the paint with lines on outlines, creases and part boundaries, into the feed's target. With
+            // a blur, the paint and sky go to the lens first and the lines are drawn over what it gives back.
+            gl_.BindFramebuffer(GL_FRAMEBUFFER,cel_blur ? lens_->target(width,height) : target.fbo);
             gl_.Viewport(0,0,width,height);
             gl_.Disable(GL_DEPTH_TEST);
             gl_.DepthMask(0);
@@ -3387,15 +3396,24 @@ void main(){
             xyz(live.ink,"uInk",V3{.06,.05,.10});
             xyz(live.ink,"uSkyLow",V3{.74,.88,.98});
             xyz(live.ink,"uSkyHigh",V3{.22,.52,.95});
+            live.ink.integer("uPart",cel_blur ? 1 : 0);
             gl_.DrawArrays(GL_TRIANGLES,0,3);
+            if (cel_blur) {
+                lens_->expose(target.fbo,optics,camera.fov,0.,true,false,live.cel_textures[2]);
+                gl_.UseProgram(live.ink.id);
+                live.ink.integer("uPart",2);
+                gl_.DepthMask(0);
+                gl_.Enable(GL_BLEND);
+                gl_.BlendFunc(GL_ONE,GL_ONE_MINUS_SRC_ALPHA);
+                gl_.DrawArrays(GL_TRIANGLES,0,3);
+                gl_.Disable(GL_BLEND);
+            }
             gl_.DepthMask(GL_TRUE);
             gl_.Enable(GL_DEPTH_TEST);
         } else {
             msaa_.resolve(color_target,width,height,optical);
             stamp(5);
             if (optical) {
-                const CameraOptics optics{plan.optics[0],plan.optics[1],plan.optics[2],plan.optics[3],plan.optics[4],plan.optics[5],
-                                          plan.optics[6],plan.optics[7]};
                 lens_->expose(target.fbo,optics,camera.fov,camera.exposure,blur && passes.blur,false);
                 gl_.Enable(GL_DEPTH_TEST);
             }

@@ -605,6 +605,14 @@ class RemoteTransportTest(unittest.TestCase):
                 response = connection.getresponse()
                 self.assertEqual(response.status, 200)
                 self.assertEqual(response.read(), shader.read_bytes())
+                # The live shaders ride beside Studio Phong's; nothing else in the folder is served.
+                (root / "live_cel_ink.frag.glsl").write_text("live", encoding="utf-8")
+                (root / "other.frag.glsl").write_text("other", encoding="utf-8")
+                for name, status in (("live_cel_ink.frag.glsl", 200), ("live_missing.vert.glsl", 404), ("other.frag.glsl", 404)):
+                    connection.request("GET", "/api/render/shaders/" + name, headers={"Authorization": "Bearer fixture-token"})
+                    response = connection.getresponse()
+                    self.assertEqual(response.status, status, name)
+                    response.read()
                 connection.request("GET", "/api/render/assets/geometry.f32", headers={
                     "Authorization": "Bearer fixture-token", "Range": "bytes=12-23"})
                 response = connection.getresponse()
