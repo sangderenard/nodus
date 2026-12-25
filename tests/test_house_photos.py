@@ -67,6 +67,26 @@ class Photos(unittest.TestCase):
             self.assertEqual((house["rooms"], house["doors"]), (["lab", "hall"], [[0, 1]]))
             self.assertEqual([(o["object"], o["title"], o["of"], o["side"], o["room"]) for o in house["objects"]],
                              [(0, "Rack A", "", "front", 0), (2, "amp", "Rack A", "front", 0)])
+            self.walked(house_objects.living_map(house))
+
+    def walked(self, house):
+        """The house's map, walked by the reader the Dungeon Master and the Living Data cursor use."""
+        reader = Path(__file__).resolve().parents[2] / "turing/examples/meowdoku"
+        if not (reader / "living_data_query.py").is_file():
+            self.skipTest("no Turing checkout beside this one")
+        sys.path.insert(0, str(reader))
+        try:
+            from living_data_query import GraphView
+        finally:
+            sys.path.remove(str(reader))
+        for layer in ("layout", "world"):
+            view = GraphView(house, layer)
+            links = {(e["source"], e["target"], e["relationship"]) for e in view.edges}
+            self.assertEqual(links, {("house:room:lab", "house:room:hall", "door"), ("house:room:hall", "house:room:lab", "door"),
+                                     ("house:machine:lab/rack", "house:room:lab", "stands in"),
+                                     ("house:machine:lab/rack/amp", "house:machine:lab/rack", "stands in")})
+            self.assertTrue(all(view.node(i)["known"] for i in view.nodes))
+        self.assertEqual(view.nodes["house:machine:lab/rack/amp"]["sides"], [{"object": 2, "side": "front", "middle": [0., 0., 0.], "yaw": 0.}])
 
 
 if __name__ == "__main__":

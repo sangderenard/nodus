@@ -1271,6 +1271,8 @@ def handler_for(transport, recordings, public_game=False, inspector=None, map_pa
                 return house_graph.serve(self, inspector) if inspector else self.json(404, {"error": "No graph report here"})
             if self.path == "/api/objects":
                 return self.json(200, objects)
+            if self.path == "/api/objects/map":
+                return self.json(200, {"map": house_objects.living_map(objects)})
             if self.path.split("?", 1)[0] == "/api/photos" or self.path.startswith("/api/photos/"):
                 return photos.serve(self)
             if self.path == "/":
