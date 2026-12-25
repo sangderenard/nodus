@@ -29,11 +29,11 @@ function groupsOf(p){ if(p.budding) return p.budding; const out=[], take=(list,a
   // The units a reading lists itself: [its table, the tables inside, the canvas rows stopped with them, its cables].
   const units=(list,at,inst)=>(list||[]).forEach(([u,ms,hs,ports])=>{ const of=x=>{ const c=p.canvases[x[0]+at]; return c&&c.tables[x[1]]; }, unit=of(u), ts=ms.map(of), holders=hs.map(of).filter(Boolean); if(!unit||ts.some(t=>!t)) return;
     const shell=ts.length>24||ts.some(t=>t.canvas!==ts[0].canvas); out.push({tables:ts,holders,ports:ports.map(([c,m,o])=>({contact:c,t:ts[m],out:!!o})),shell,inside:0,across:0,cables:ports.length,unit,to:'',moving:0,inst,key:shell?'unit:'+unit.key:ts.map(t=>t.key).sort().join('|')}); });
-  units(p.units,0,null); (p.peers||[]).forEach((q,i)=>{ if(p.instances&&p.instances[i]) units(q.units,p.instances[i].at,p.instances[i].inst); });
+  units(p.units,0,null); (p.instances||[]).forEach(i=>units(i.inst.q.units,i.at,i.inst));
   // The tables being compiled into one row, as far as that has really got: a shell that is not closed yet, round tables that still run.
   const forming=(f,at,inst)=>{ if(!f||!f.tables.length) return; const ts=f.tables.map(([c,m])=>{ const x=p.canvases[c+at]; return x&&x.tables[m]; }); if(ts.every(Boolean)) out.push({tables:ts,holders:[],ports:[],forming:f,inside:0,across:0,cables:0,unit:null,to:'',moving:0,inst,key:'forming:'+(inst?inst.name:'')}); };
-  forming(p.fusing,0,null); (p.peers||[]).forEach((q,i)=>{ if(p.instances&&p.instances[i]) forming(q.fusing,p.instances[i].at,p.instances[i].inst); });
-  take(p.groups,0,null); (p.peers||[]).forEach((q,i)=>{ if(p.instances&&p.instances[i]) take(q.groups,p.instances[i].at,p.instances[i].inst); }); return p.budding=out; }
+  forming(p.fusing,0,null); (p.instances||[]).forEach(i=>forming(i.inst.q.fusing,i.at,i.inst));
+  take(p.groups,0,null); (p.instances||[]).forEach(i=>take(i.inst.q.groups,i.at,i.inst)); return p.budding=out; }
 // This instance's kits, each with the tables it clones and its ports: [table here, out, root linked, tensors across, root].
 // A root is one link between the two instances; it carries one input to the kit, one output back, or both.
 function rootsOf(ends){ return [...new Set(ends.map(e=>e.root))].sort((a,b)=>a-b).map(r=>{ const of=ends.filter(e=>e.root===r); return {up:of.every(e=>e.up),into:of.some(e=>!e.out),away:of.some(e=>e.out)}; }); }

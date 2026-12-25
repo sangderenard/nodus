@@ -4788,8 +4788,15 @@ int32_t request_edge_meter(NodusHeadlessGraph* top, int32_t ticks, const std::st
 
 // A linked instance's snapshot, for the report only. The decoder checks every count and index of the peer's bytes.
 int32_t take_peer_graph(NodusHeadlessGraph* top, const nodus::canvas_hook::RequestHead& h, const std::string& name, const uint8_t* data) {
-    if (!top->parent) copy_seen(top, name);
+    if (!top->parent && h.a != 1) copy_seen(top, name);
     if (top->parent || !top->graph_report || name.empty() || name.size() > 200) return -1;
+    if (h.a == 1) {     // passed on by the peer `name`: its own name for that one, and its own end of the link between them
+        nodus::graph_peer::Peer passed;
+        if (!nodus::graph_peer::decode_peer(data, h.data_bytes, passed) || passed.name.empty() || passed.name.size() > 200 || !passed.link.via.empty()) return -1;
+        passed.link.via = name;
+        const auto tables = int32_t(passed.snapshot.tables.size());
+        return top->graph_report->offer_peer(passed.name, std::move(passed.snapshot), passed.link) ? tables : -1;
+    }
     if (h.a == -1 && !h.data_bytes) { top->graph_report->drop_peer(name); return 0; }
     nodus::canvas_hook::Result result;
     nodus::canvas_hook::TimingSnapshot snapshot;
@@ -5694,10 +5701,10 @@ void answer_hook_request(NodusHeadlessGraph* g, const char* name, const std::vec
         } else if (h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::ReplaceRows)) {
             result.value = h.data_bytes ? -1 : begin_replacement(g, text, h.a, h.b);
             result.status = result.value >= 0 ? 1 : 0;
-        } else if (h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::PeerGraph) && h.a == -2) {
+        } else if (h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::PeerGraph) && (h.a == -2 || h.a == -3)) {
             if (!g->parent && !h.data_bytes) {
                 nodus::graph_peer::Peer peer;
-                result.value = g->graph_report ? g->graph_report->peer(h.row, peer) : 0;
+                result.value = g->graph_report ? g->graph_report->peer(h.row, peer, h.a == -3 ? std::optional<int32_t>(h.module) : std::nullopt) : 0;
                 result.status = 1;
                 if (h.row >= 0 && h.row < result.value && !nodus::graph_peer::encode_peer(result, peer, payload)) payload.clear();
             }
@@ -5815,6 +5822,8 @@ void serve_hook_ports(NodusHeadlessGraph* g) {
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::SetPathPolicy) &&
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::SetGraphPolicy) &&
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::MeterEdges) &&
+                h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::PeerGraph) &&
+                h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::GraphPage) &&
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::ReplaceRows) &&
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::RowVersion) &&
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::LayKit) && h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::LiftKit) &&

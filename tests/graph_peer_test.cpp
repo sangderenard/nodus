@@ -5,6 +5,7 @@
 //   3 a peer cannot ask for anything else: a hook request sent over the link changes nothing and is not answered
 //   4 other tensors still pass over the same link, both ways of looking work at once, and no tensor is left behind
 //   5 sharing and viewing are saved with the canvas
+//   8 what an instance looks at it passes on with its own graph, one step and no further, and never back to whom it shows
 //   6 an instance that restarts from its saved canvas and dials again is looked at again, with no row or cable doubled
 //   7 the page row serves both graphs over HTTP from memory, only shows, and lets the meter go when nobody looks
 #include "nodus_link.h"          // first: winsock2.h before windows.h
@@ -120,6 +121,37 @@ int main(int argc, char** argv) {
     const int later = live_tensors();
     std::printf("tensors alive %d, 8 s on %d\n", alive, later);
     CHECK(later <= alive + 6);
+
+    // C, seen by B only, and D, seen by C only: A hears of C and not of D, and B not of itself.
+    {
+        const auto look_at = [&](NodusHeadlessGraph* from, const std::string& id, const char* name, NodusHeadlessGraph* to, const std::string& host_id) {
+            const int32_t p = nodus_headless_open_link_host(to, host_id.c_str(), host_id.c_str(), 0, 0, (work / "link.key").string().c_str());
+            const auto l = nodus::link::new_link_id();
+            const auto t = [&](nodus::link::Channel c) {
+                return nodus::link::sign_ticket(nodus::link::make_ticket(c, nodus::link::Role::Dialer, l, host_id.c_str(), 7, uint64_t(std::time(nullptr)), life), key);
+            };
+            const auto c = t(nodus::link::Channel::Control), k = t(nodus::link::Channel::Bulk);
+            return p > 0 && nodus_headless_register_link_dialer(from, id.c_str(), "127.0.0.1", uint16_t(p), host_id.c_str(), c.data(), k.data(), 5000, 0) &&
+                   nodus_headless_compose_link_tables(from, id.c_str(), 0) && nodus_headless_view_graph(from, id.c_str(), name, 500) && nodus_headless_share_graph(to, host_id.c_str());
+        };
+        NodusHeadlessGraph *c = nodus_headless_create(), *d = nodus_headless_create();
+        const fs::path page_c = work / "c.html", page_d = work / "d.html";
+        CHECK(nodus_headless_graph_report_begin(c, page_c.string().c_str(), "run-c", "C") && nodus_headless_graph_report_begin(d, page_d.string().c_str(), "run-d", "D"));
+        CHECK(table(c, "a table of C") >= 0 && table(d, "a table of D") >= 0);
+        CHECK(look_at(b, "to_c", "Third", c, "c_up") && look_at(c, "to_d", "Fourth", d, "d_up"));
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(25);
+        const auto all = [&](int n) { for (int i = 0; i < n; ++i) { nodus_headless_step(c, 1. / 60.); nodus_headless_step(d, 1. / 60.); run(0.001, never); } };
+        while (std::chrono::steady_clock::now() < end && (text(page).find("a table of C") == std::string::npos || text(page_c).find("a table of D") == std::string::npos)) all(10);
+        for (const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(4); std::chrono::steady_clock::now() < until;) all(10);
+        const auto latest = [&](const fs::path& p) { const auto s = text(p); const auto at = s.rfind("PAGES.push({\"id\""); return at == std::string::npos ? s : s.substr(at, s.find("\n", at) - at); };
+        const std::string of_a = latest(page), of_b = latest(page_b);
+        CHECK(of_a.find("\"via\":\"Second\"") != std::string::npos && of_a.find("{\"name\":\"Third\"") > of_a.find("{\"name\":\"Second\"") && of_a.find("a table of C") != std::string::npos);
+        CHECK(of_a.find("a table of D") == std::string::npos && of_a.find("\"name\":\"First\"") == std::string::npos);
+        CHECK(text(page_c).find("a table of D") != std::string::npos && of_b.find("a table of C") != std::string::npos && of_b.find("a table of D") != std::string::npos);
+        CHECK(of_b.find("{\"name\":\"Second\"") == std::string::npos);
+        nodus_headless_destroy(c);
+        nodus_headless_destroy(d);
+    }
 
     const int32_t cables = nodus_headless_get_edge_count(a), tables = nodus_headless_get_module_count(a);
     CHECK(nodus_headless_save_file(a, (work / "a.nodus.txt").string().c_str()));

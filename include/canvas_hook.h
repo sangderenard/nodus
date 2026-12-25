@@ -76,6 +76,8 @@ enum class Op : uint32_t {
     // Root hook. text = the name this instance gives a linked one; data = that one's whole TimingSnapshot result
     // (graph_peer.h). The graph report shows it beside this graph until it is 30 s old. a = -1 with no data takes it away.
     // a = -2 reads back peer `row` as the report holds it (graph_peer::encode_peer), value = how many there are.
+    // a = -3 is the same over those to pass on: looked at over a link of this instance's own, and not the asking table's.
+    // a = 1 takes one a peer passed on, data = that record, text = that peer.
     // It changes nothing in either graph. value = its tables.
     PeerGraph = 18,
     // Kits (kit_records.h). LayKit and LiftKit are a row worker's, asked on its own hook port "<link>.kits":

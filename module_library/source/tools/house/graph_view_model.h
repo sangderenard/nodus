@@ -269,8 +269,12 @@ inline Reading read(const nodus::canvas_hook::TimingSnapshot& s) {
     return out;
 }
 
-// A linked instance's reading joins after this one's tables and canvases, whose numbers stay as they are.
+// A linked instance's reading joins after this one's tables and canvases, whose numbers stay as they are. One that another
+// passed on is joined to that other, which came before it.
 inline void join(Reading& to, const nodus::graph_peer::Peer& peer) {
+    const auto by = std::find_if(to.joined.begin(), to.joined.end(), [&](const auto& j) { return j.name == peer.link.via; });
+    if (!peer.link.via.empty() && by == to.joined.end()) return;
+    const std::size_t home = peer.link.via.empty() ? 0 : std::size_t(by->canvas);
     auto from = read(peer.snapshot);
     const int tables = int(to.tables.size()), canvases = int(to.canvases.size()), inst = int(to.joined.size()) + 1;
     to.joined.push_back({peer.name, from.run, double(peer.snapshot.ticks), canvases});
@@ -308,18 +312,19 @@ inline void join(Reading& to, const nodus::graph_peer::Peer& peer) {
         if (!id.empty()) for (int t = first; t < last; ++t) { const auto of = rows(t); for (std::size_t r = 0; r < of.size(); ++r) if (of[r] == id + kind) return {t, int(r)}; }
         return {-1, 0};
     };
-    const int own = to.canvases.size() > 1 && canvases > 1 ? to.canvases[1] : tables;
+    const int first = to.canvases.empty() ? 0 : to.canvases[home], own = int(home) + 1 < canvases ? to.canvases[home + 1] : tables;
     // The link it is seen over, as this instance names it: what a kit planted for it says.
-    if (peer.link.here >= 0 && peer.link.here < own) {
-        const auto& all = to.tables[std::size_t(peer.link.here)].rows;
+    if (peer.link.here >= 0 && first + peer.link.here < own) {
+        const auto& all = to.tables[std::size_t(first + peer.link.here)].rows;
         if (const auto end = all.find(".bulk.send"); end != std::string::npos) { const auto from_at = all.rfind(" | ", end); to.joined.back().link = all.substr(from_at == std::string::npos ? 0 : from_at + 3, end - (from_at == std::string::npos ? 0 : from_at + 3)); }
+        if (!peer.link.via.empty()) to.joined.back().link = peer.link.via + "/" + to.joined.back().link;
     }
     const int theirs = from.canvases.size() > 1 ? from.canvases[1] + tables : int(to.tables.size());
     const auto& n = peer.link.counts;
     const auto lay = [&](bool out, const char* kind, std::uint64_t packets, std::uint64_t bytes, std::uint64_t refused, std::uint64_t dropped) {
         const std::string send = std::string(kind) + ".send", receive = std::string(kind) + ".receive";
-        const auto a = out ? ends(0, own, peer.link.here, send.c_str()) : ends(tables, theirs, peer.snapshot.asked_by, send.c_str());
-        const auto b = out ? ends(tables, theirs, peer.snapshot.asked_by, receive.c_str()) : ends(0, own, peer.link.here, receive.c_str());
+        const auto a = out ? ends(first, own, peer.link.here, send.c_str()) : ends(tables, theirs, peer.snapshot.asked_by, send.c_str());
+        const auto b = out ? ends(tables, theirs, peer.snapshot.asked_by, receive.c_str()) : ends(first, own, peer.link.here, receive.c_str());
         if (a.first < 0 || b.first < 0) return;
         Path p{a.first, b.first, a.second, b.second, -2, int(to.paths.size()), true, {}, inst, true};
         p.r.feeds = 1; p.r.slots = 1; p.r.metered = true; p.r.writes = p.r.reads = packets; p.r.bytes = bytes; p.r.refused = refused; p.r.dropped = dropped;

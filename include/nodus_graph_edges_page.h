@@ -46,14 +46,15 @@ const queueText=e=>!e.turns?(e.mean>0?'no run took from it, though packets wait'
 const passed=e=>Math.max(0,e.found-e.taken);   // packets found waiting and left, summed over runs
 const metered=p=>!!p&&pathsOf(p).some(e=>e.on);
 // Linked instances (nodus_graph_report.h) join the page after this one's canvases, so this one's numbers stay as they are.
-// The ends of the link between them are the tables its rows stand in: here `here`, there the one that answered.
+// The ends of the link between them are the tables its rows stand in: here `here`, there the one that answered. One that
+// another passed on is joined to that other, which is before it in the list.
 function join(p){ if(p.instances||!p.peers||!p.peers.length) return; p.instances=[]; p.crossing=[];
-  p.peers.forEach(q=>{ const at=p.canvases.length, hub=((p.canvases[0].tables[q.here]||{rows:[]}).rows.find(r=>r.endsWith('.bulk.send'))||'').slice(0,-10), inst={name:q.name,run:q.run,ticks:q.ticks,link:hub};
+  p.peers.forEach(q=>{ const by=q.via&&p.instances.find(i=>i.inst.name===q.via); if(q.via&&!by) return; const home=p.canvases[by?by.at:0], at=p.canvases.length, hub=((home.tables[q.here]||{rows:[]}).rows.find(r=>r.endsWith('.bulk.send'))||'').slice(0,-10), inst={name:q.name,run:q.run,ticks:q.ticks,link:by?q.via+'/'+hub:hub,q};
     q.canvases.forEach(c=>{ c.id+=at; c.tables.forEach(t=>{ t.inst=inst; t.name=q.name+'/'+t.name; t.kids=t.kids.map(k=>k+at); }); p.canvases.push(c); });
     q.wires.forEach(w=>{ w[0]+=at; w[2]+=at; p.wires.push(w); }); p.instances.push({at,inst});
     const ends=(c,m)=>{ const t=c&&c.tables[m], row=t&&t.rows.find(r=>r.endsWith('.bulk.send')); if(!row) return ()=>null; const id=row.slice(0,-10);
       return kind=>{ for(const x of c.tables){ const r=x.rows.indexOf(id+kind); if(r>=0) return [x,r]; } return null; }; };
-    const mine=ends(p.canvases[0],q.here), its=ends(p.canvases[at],q.there), l=q.link||[], n=i=>l[i]||0;
+    const mine=ends(home,q.here), its=ends(p.canvases[at],q.there), l=q.link||[], n=i=>l[i]||0;
     const lay=(from,to,packets,bytes,refused,dropped)=>{ if(from&&to) p.crossing.push([from[0],to[0],from[1],to[1],[3,1,packets,packets,bytes,refused,dropped,0,0,0,0,0,0,0,0]]); };
     lay(mine('.bulk.send'),its('.bulk.receive'),n(4),n(2),n(7),0); lay(its('.bulk.send'),mine('.bulk.receive'),n(5),n(3),0,n(8));
     lay(mine('.control.send'),its('.control.receive'),n(0),256*n(0),n(6),0); lay(its('.control.send'),mine('.control.receive'),n(1),256*n(1),0,0); }); }

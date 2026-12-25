@@ -65,10 +65,11 @@ public:
         while (ports->consume(ports->host, 2, &h, sizeof(h), &got) && got == sizeof(h)) nodus_tensor_destroy(h);
         while (ports->can_publish(ports->host, 1, 1) && ports->consume(ports->host, 0, &h, sizeof(h), &got) && got == sizeof(h)) {
             NodusTensorDesc d{};
-            if (peer::kind_of(h) == peer::Kind::answer && nodus_tensor_describe(h, &d) == NODUS_OK && d.total_bytes <= kMostBytes) {
+            const auto kind = peer::kind_of(h);
+            if ((kind == peer::Kind::answer || kind == peer::Kind::passed) && nodus_tensor_describe(h, &d) == NODUS_OK && d.total_bytes <= kMostBytes) {
                 std::vector<uint8_t> bytes(size_t(d.total_bytes));
                 if (nodus_tensor_read(h, 0, bytes.data(), bytes.size()) == int64_t(bytes.size())) {
-                    const auto request = hook::request(hook::Op::PeerGraph, 0, -1, -1, 0, -1, name_, bytes.data(), bytes.size());
+                    const auto request = hook::request(hook::Op::PeerGraph, 0, -1, -1, kind == peer::Kind::passed ? 1 : 0, -1, name_, bytes.data(), bytes.size());
                     const uint64_t t = peer::tensor_of(request.data(), request.size());
                     if (t && !ports->publish(ports->host, 1, &t, sizeof(t))) nodus_tensor_destroy(t);
                 }

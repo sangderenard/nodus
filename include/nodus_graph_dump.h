@@ -188,6 +188,7 @@ struct GraphDump {
             for (const auto n : peer.link.counts) counts += (counts.empty() ? "" : ",") + std::to_string(n);
             joined += (joined.empty() ? "" : ",") + std::string("{\"name\":") + json_text(peer.name) + ",\"run\":" + seconds + ",\"ticks\":" + std::to_string(peer.ticks) +
                       ",\"here\":" + std::to_string(peer.link.here) + ",\"there\":" + std::to_string(peer.snapshot.asked_by) + ",\"link\":[" + counts + "]" +
+                      (peer.link.via.empty() ? "" : ",\"via\":" + json_text(peer.link.via)) +
                       ",\"canvases\":[" + p.canvases + "],\"wires\":[" + p.wires + "]," + p.looking + "}";
         }
         return entry(id, label, complete ? "complete" : "partial", run_seconds, ticks, own.canvases, own.wires,
