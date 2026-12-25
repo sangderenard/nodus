@@ -169,12 +169,15 @@ def _machine() -> dict:
 
 
 @app.function(cpu=4, memory=8192, timeout=2700)
-def run_tests(kit_seconds: int, broker: dict[str, bytes]) -> dict:
-    """`broker`: the UDP broker's own Python files, or none; it runs here, behind the router, with a key made here."""
+def run_test(name: str, kit_seconds: int, broker: dict[str, bytes]) -> dict:
+    """One test, in a container of its own. `broker`: the UDP broker's own Python files, or none; for the hub test it runs
+    here, behind the router, with a key made here."""
     work = pathlib.Path(ROOT, "test")
     work.mkdir(parents=True, exist_ok=True)
-    out = {**_machine(), "link_udp_test": _said([f"{BUILD}/link_udp_test"], 600),
-           "link_canvas_test": _said([f"{BUILD}/link_canvas_test", str(work)], 200)}
+    out = _machine()
+    if name != "link_hub_test":
+        rest = {"link_udp_test": [], "link_canvas_test": [str(work)], "kit_test": [str(work), f"{BUILD}/nodus_row_build"]}[name]
+        return {**out, name: _said([f"{BUILD}/{name}", *rest], min(kit_seconds, 1100) if name == "kit_test" else 600)}
     hub, serving = [f"{BUILD}/link_hub_test", str(work)], []
     if broker:
         for name, data in broker.items():
@@ -195,8 +198,6 @@ def run_tests(kit_seconds: int, broker: dict[str, bytes]) -> dict:
     out["link_hub_test"] = _said(hub, 500)
     for one in serving:
         one.terminate()
-    if kit_seconds:
-        out["kit_test"] = _said([f"{BUILD}/kit_test", str(work), f"{BUILD}/nodus_row_build"], min(kit_seconds, 1100))
     return out
 
 
@@ -415,7 +416,10 @@ def tests(kit_seconds: int = 1100, turing_root: str = "") -> None:
     broker = {name: (package / name).read_bytes() for name in names} if (package / names[0]).exists() else {}
     if not broker:
         print(f"no broker at {package}: link_hub_test runs without its UDP part")
-    result = run_tests.remote(kit_seconds, broker)
+    wanted = ["link_udp_test", "link_canvas_test", "link_hub_test"] + (["kit_test"] if kit_seconds else [])
+    result = {}                                      # side by side: none needs another
+    for one in run_test.starmap([(name, kit_seconds, broker) for name in wanted]):
+        result.update(one)
     _show(result)
     wrong = [name for name, value in result.items() if isinstance(value, dict) and value.get("exit") != 0]
     if wrong or result.get("broker_running") is False:
