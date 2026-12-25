@@ -38,7 +38,7 @@
 </head>
 <body data-public-game="false">
 <header><h1>Marble Studio</h1><span id="room">Connecting</span></header>
-<div id="browser-live-controls" hidden><button id="browser-live-toggle">Play live (browser shader)</button><label>Shader <select id="browser-live-shader"><option value="">The house’s</option><option value="studio">Studio Phong</option><option value="base">Base (fast)</option><option value="cartoon">Cartoon</option></select></label><button id="browser-live-return" hidden>Return to recorded</button><span id="browser-live-status" role="status"></span><p id="browser-live-hint" hidden>WASD to move, click the live image to look, E to interact.</p></div>
+<div id="browser-live-controls" hidden><button id="browser-live-toggle">Play live (browser shader)</button><label>Shader <select id="browser-live-shader"><option value="">The house’s</option><option value="studio">Studio Phong</option><option value="base">Base (fast)</option><option value="cartoon">Cartoon</option></select></label><button id="browser-live-camera" hidden aria-pressed="false">Camera (V)</button><span id="browser-live-lens" hidden><label>Lens <select data-dial="0"></select></label> <label>Aperture <select data-dial="2"></select></label> <label>Focus <select data-dial="1"></select></label></span><button id="browser-live-return" hidden>Return to recorded</button><span id="browser-live-status" role="status"></span><p id="browser-live-hint" hidden>WASD to move, click the live image to look, E to interact. V looks through the camera and V leaves it; there the wheel changes the lens, [ and ] the focus, comma and period the aperture.</p></div>
 <canvas width="1280" height="720" id="view" aria-label="Recorded game transition"></canvas>
 <video id="transition" playsinline muted hidden aria-label="Recorded game transition"></video>
 <div id="panorama-stage"><canvas id="panorama-view" hidden aria-label="Look around the recorded location"></canvas><div id="portal-actions" aria-label="Travel portals" hidden></div></div>
@@ -114,6 +114,7 @@
   const browserPreview=document.querySelector("#browser-preview"), browserPreviewButton=document.querySelector("#browser-preview-toggle");
   let browserPreviewMounted=false,previewStop=null,liveMode=false, liveSession=null, liveStop=null, liveSending=false, liveTimer=null, liveMouse=[0,0], liveActions=0;
   let liveStateTimer=null, liveRenderer=null, livePose=null, liveFov=62, livePanel=null;
+  let liveLenses=null, liveFinder=false, liveDials=[0,0,0,0];
   // One socket carries the live player: controls up, the admitted camera and geometry deltas pushed down.
   // Without it the page keeps the request-per-control path.
   let liveSocket=null, livePlayer=null, livePackets=[], livePacketWaiter=null, liveGeometryAfter=null, liveInputFrame=0;
@@ -235,7 +236,8 @@
   document.addEventListener("mousemove",event=>{if(liveSession&&document.pointerLockElement===liveView){liveMouse[0]+=event.movementX;liveMouse[1]+=event.movementY;sendLiveSoon();}});
   liveView.addEventListener("wheel",event=>{
     if(!liveSession||!livePose)return;
-    event.preventDefault();liveFov=Math.max(20,Math.min(100,liveFov+Math.sign(event.deltaY)*3));
+    event.preventDefault();if(liveFinder){turnDial(0,-Math.sign(event.deltaY));return;}
+    liveFov=Math.max(20,Math.min(100,liveFov+Math.sign(event.deltaY)*3));
     liveRenderer?.setView({...livePose,fov:liveFov});
   },{passive:false});
   // Whether the house itself is there: its server can answer for it, or not answer either.
@@ -268,12 +270,42 @@
     finally{if(liveSession===session)liveStateTimer=setTimeout(()=>pollLiveState(session),50);}
   }
   document.querySelector("#browser-live-shader").addEventListener("change",event=>liveRenderer?.setShader(event.target.value));
+  // The visitor's own finder, on the Player Camera's lens table: lens, focus, iris and back, a dial each.
+  const cameraButton=document.querySelector("#browser-live-camera"),lensPanel=document.querySelector("#browser-live-lens");
+  const dialMarks=[row=>`${row.focal_mm} mm`,row=>`${row.focus_m} m`,row=>`f/${row.f_number}`];
+  function showFinder() {
+    if(!liveLenses)return;
+    cameraButton.textContent=liveFinder?"Leave the camera (V)":"Camera (V)";cameraButton.setAttribute("aria-pressed",String(liveFinder));
+    lensPanel.hidden=!liveFinder;
+    for(const select of lensPanel.querySelectorAll("select")) {
+      // A lens that opens no wider, or focuses no nearer, says the same for several stops: they are one choice.
+      const dial=Number(select.dataset.dial),marks=new Map();
+      for(let stop=0;stop<liveLenses.counts[dial];stop++){const at=[...liveDials];at[dial]=stop;marks.set(dialMarks[dial](liveLenses.at(at)),stop);}
+      select.replaceChildren(...[...marks].map(([mark,stop])=>new Option(mark,stop)));
+      select.value=String(marks.get(dialMarks[dial](liveLenses.at(liveDials))));
+    }
+    void liveRenderer?.setFinder(liveFinder?liveLenses.at(liveDials):null).catch(error=>{liveStatus.textContent=error.message;});
+  }
+  function turnDial(dial,steps) {
+    const mark=()=>dialMarks[dial](liveLenses.at(liveDials)),was=mark();
+    for(let next=liveDials[dial]+steps;next>=0&&next<liveLenses.counts[dial]&&mark()===was;next+=steps)liveDials[dial]=next;
+    showFinder();
+  }
+  const toggleFinder=()=>{if(liveSession&&liveLenses){liveFinder=!liveFinder;showFinder();}};
+  cameraButton.addEventListener("click",toggleFinder);
+  lensPanel.addEventListener("change",event=>{liveDials[Number(event.target.dataset.dial)]=Number(event.target.value);showFinder();});
+  document.addEventListener("keydown",event=>{
+    if(!liveSession||!liveMode||event.ctrlKey||event.metaKey||event.altKey||event.target.closest?.("input,textarea"))return;
+    const turn={BracketLeft:[1,-1],BracketRight:[1,1],Comma:[2,-1],Period:[2,1]}[event.code];
+    if(event.code==="KeyV"){event.preventDefault();if(!event.repeat)toggleFinder();}
+    else if(turn&&liveFinder){event.preventDefault();turnDial(...turn);}
+  });
   liveButton.addEventListener("click",async event=>{
     previewStop?.();browserPreview.open=false;
     event.stopImmediatePropagation();if(busy||liveMode){liveStatus.textContent="Wait for the current recorded transition to finish before entering live mode.";return;}
     liveMode=true;liveButton.disabled=true;liveStatus.textContent="Loading the browser shader…";
     try {
-      const {createStudioPhongLiveRenderer}=await import("./assets/render-client/studio_phong_preview_worker.js");
+      const {createStudioPhongLiveRenderer,studioLensTable}=await import("./assets/render-client/studio_phong_preview_worker.js");
       const join={identity:avatarIdentity,credential:avatarCredential};
       if(cameraPose?.recording && panoramaViewer && !panorama.hidden && !sessionStorage.getItem("marbleLiveActive")) {
         const direction=panoramaViewer.viewDirection();
@@ -286,11 +318,14 @@
         disconnectLive();liveStop?.();liveStatus.textContent=error.message;
       }});
       if(livePanel)liveRenderer.setPanel(livePanel);
+      // A house with no lens table has no camera to look through.
+      liveLenses??=await request("/api/render/assets/camera-optics.txt",{background:true}).then(r=>r.text()).then(studioLensTable).catch(()=>null);
+      if(liveLenses)liveDials=liveLenses.counts.map((stops,dial)=>dial%2?Math.floor(stops/2):0);   // as the house's camera starts
       const admission=await request("/api/live/join",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(join)}).then(r=>r.json());
       liveSession=admission.session;
-      liveStop=()=>{clearInterval(liveTimer);clearTimeout(liveStateTimer);closeLiveSocket();liveRenderer?.close();liveRenderer=null;livePose=null;liveSession=null;clearLiveInput();liveReturn.hidden=liveTouch.hidden=liveHint.hidden=true;liveMode=false;liveButton.disabled=false;};
+      liveStop=()=>{clearInterval(liveTimer);clearTimeout(liveStateTimer);closeLiveSocket();liveRenderer?.close();liveRenderer=null;livePose=null;liveSession=null;clearLiveInput();liveReturn.hidden=liveTouch.hidden=liveHint.hidden=cameraButton.hidden=lensPanel.hidden=true;liveFinder=false;liveMode=false;liveButton.disabled=false;};
       sessionStorage.setItem("marbleLiveActive","1");closePanorama();canvas.hidden=video.hidden=true;liveView.hidden=false;liveReturn.hidden=false;liveTouch.hidden=false;exits.hidden=respawnButton.hidden=interactionControls.hidden=true;
-      liveHint.hidden=false;liveTimer=setInterval(liveControl,1000/60);
+      liveHint.hidden=false;cameraButton.hidden=!liveLenses;showFinder();liveTimer=setInterval(liveControl,1000/60);
       if(liveSocket){livePlayer={identity:avatarIdentity,credential:avatarCredential,session:liveSession};liveSocket.send(JSON.stringify(livePlayer));}
       else void pollLiveState(liveSession);
     }catch(error){closeLiveSocket();liveRenderer?.close();liveRenderer=null;liveMode=false;liveButton.disabled=false;liveStatus.textContent=error.message;}

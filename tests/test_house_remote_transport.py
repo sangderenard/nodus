@@ -629,6 +629,11 @@ class RemoteTransportTest(unittest.TestCase):
                 response = connection.getresponse()
                 self.assertEqual(response.status, 416)
                 response.read()
+                # The page's own finder reads the Player Camera's lens table.
+                (root / "camera-optics.txt").write_text("studio-camera-optics-v1", encoding="utf-8")
+                connection.request("GET", "/api/render/assets/camera-optics.txt")
+                response = connection.getresponse()
+                self.assertEqual((response.status, response.read()), (200, b"studio-camera-optics-v1"))
                 connection.request("GET", "/api/render/assets/studio-property.sdl.txt", headers={
                     "Authorization": "Bearer fixture-token"})
                 response = connection.getresponse()

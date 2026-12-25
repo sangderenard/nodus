@@ -198,6 +198,9 @@ public:
             const bool trigger=state[0]!=0.&&state[6]>.5;
             if(trigger&&!trigger_)++pending_fire_;
             trigger_=trigger;
+            const bool finder=state[0]!=0. && ((int64_t(state[7])>>signals::pad_button_right_stick)&1)!=0;
+            if(finder&&!finder_)pending_finder_=true;
+            finder_=finder;
         };
         std::size_t used{};
         for (int pin=0;pin<2;++pin)
@@ -213,9 +216,9 @@ public:
         const bool jump=south && !south_;
         south_=south;
         if (pad) capture_use(*pad);
-        else west_=trigger_=false;
+        else west_=trigger_=finder_=false;
         if (!pad || (*pad)[0]==0.) {
-            pending_collect_=false;
+            pending_collect_=pending_finder_=false;
             const signals::PlayerControl released{0.,0.,0.,0.,0.,0.,double(signals::player_fire),1.};
             if(pending_fire_&&ports.can_publish(ports.host,2,1)&&ports.publish(ports.host,2,&released,sizeof(released)))--pending_fire_;
             return;
@@ -226,19 +229,20 @@ public:
         };
         const double turn=std::max(context.dt,0.)*stick_look_rate;
         const auto flags=(button(signals::pad_button_left_stick)?signals::player_sprint:0)|(jump?signals::player_jump:0)|
-                         (pending_collect_?signals::player_pickup:0)|(pending_fire_?signals::player_fire:0);
+                         (pending_collect_?signals::player_pickup:0)|(pending_fire_?signals::player_fire:0)|
+                         (pending_finder_?signals::player_finder:0);
         const signals::PlayerControl control{-axis(signals::pad_left_y),axis(signals::pad_left_x),0.,0.,
                                              axis(signals::pad_right_x)*turn,axis(signals::pad_right_y)*turn,
                                              double(flags),1.};
         if (ports.can_publish(ports.host,2,1) && ports.publish(ports.host,2,&control,sizeof(control))) {
-            pending_collect_=false;
+            pending_collect_=pending_finder_=false;
             if(pending_fire_)--pending_fire_;
         }
     }
 private:
     std::array<signals::PadState,2> pads_{};
     bool south_{}, west_{}, pending_collect_{};
-    bool trigger_{};
+    bool trigger_{}, finder_{}, pending_finder_{};
     std::uint64_t pending_fire_{};
 };
 
@@ -277,9 +281,15 @@ public:
                 signs_=!signs_;
                 signs_changed_=true;
             }
-            if(signals::key_held(keys,signals::key_p) && !signals::key_held(keys_,signals::key_p)) {
-                lens_.projection_steps+=1.;lens_pending_=true;
-            }
+            const auto pressed=[&](int code) { return signals::key_held(keys,code) && !signals::key_held(keys_,code)?1.:0.; };
+            const signals::LensAdjustment hand{0.,pressed(signals::key_p),
+                pressed(signals::key_rightbracket)-pressed(signals::key_leftbracket),
+                pressed(signals::key_period)-pressed(signals::key_comma),pressed(signals::key_v)};
+            lens_.projection_steps+=hand.projection_steps;
+            lens_.focus_steps+=hand.focus_steps;
+            lens_.iris_steps+=hand.iris_steps;
+            lens_.finder_presses+=hand.finder_presses;
+            if(hand.projection_steps||hand.focus_steps||hand.iris_steps||hand.finder_presses)lens_pending_=true;
             keys_=keys;
             const bool collect=signals::key_held(keys_,signals::key_e);
             if (collect && !collect_) pending_collect_=true;
@@ -289,8 +299,6 @@ public:
             signs_changed_=false;
         for(double wheel{};ports.consume(ports.host,5,&wheel,sizeof(wheel),&used);)
             if(used==sizeof(wheel)&&std::isfinite(wheel)) {lens_.focal_steps+=wheel;lens_pending_=true;}
-        if(lens_pending_ && ports.connected && ports.connected(ports.host,6) && ports.can_publish(ports.host,6,1) &&
-            ports.publish(ports.host,6,&lens_,sizeof(lens_))) {lens_={};lens_pending_=false;}
         double dx{}, dy{};
         for (signals::MouseHand hand{}; ports.consume(ports.host,1,&hand,sizeof(hand),&used);) {
             if (used!=sizeof(hand)) throw std::runtime_error("Invalid Game I/O mouse input");
@@ -309,9 +317,12 @@ public:
         signals::PlayerControl pad{};
         for (signals::PlayerControl frame{}; ports.consume(ports.host,2,&frame,sizeof(frame),&used);) {
             if (used!=sizeof(frame)) throw std::runtime_error("Invalid Joystick Reader input");
+            if(int64_t(frame[6])&signals::player_finder) {lens_.finder_presses+=1.;lens_pending_=true;}
             if(int64_t(frame[6])&signals::player_fire)++pending_fire_;
             pad=signals::merge_control(pad,frame);
         }
+        if(lens_pending_ && ports.connected && ports.connected(ports.host,6) && ports.can_publish(ports.host,6,1) &&
+            ports.publish(ports.host,6,&lens_,sizeof(lens_))) {lens_={};lens_pending_=false;}
         pending_dx_+=dx;pending_dy_+=dy;pending_pad_x_+=pad[4];pending_pad_y_+=pad[5];
         const auto key=[this](int code) { return signals::key_held(keys_,code)?1.:0.; };
         const bool space=key(signals::key_space)!=0.;
@@ -330,7 +341,7 @@ public:
             }
             return;
         }
-        auto flags=int64_t(pad[6])&~signals::player_fire;
+        auto flags=int64_t(pad[6])&~(signals::player_fire|signals::player_finder);
         if (flags & signals::player_pickup) pending_collect_=true;
         if (key(signals::key_lshift) || key(signals::key_rshift)) flags|=signals::player_sprint;
         if (jump) flags|=signals::player_jump;
