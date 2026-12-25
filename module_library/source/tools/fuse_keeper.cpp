@@ -3,7 +3,7 @@
 // is the worse for it by more than the slack; else the tables go back as they were, and that group waits. (Owner,
 // 2026-12-25: "systems should try to achieve and rest in a fused state".)
 // What stays is then tried off the tick, on its own thread once for each tick, and stays there if the ticks come faster for
-// it. (Owner, 2026-12-25: "we don't have to put compiled work on system tick either".)
+// it, by at least what more of the processor it takes. (Owner, 2026-12-25: "we don't have to put compiled work on system tick either".)
 // Then the next group, until none is left. Every figure is an average over a moving stretch, not a last sample: a timing
 // goes on until its average has settled. At rest it keeps such an average too, and when that has moved from what the
 // groups were judged at, whatever was turned down is tried again: no group is out for good, the largest least of all. A group too small to be worth the gain it must show is not compiled.
@@ -261,7 +261,8 @@ private:
             if (wall < settings_.patience && (std::abs(late - cost) > cost * kSettled || std::abs(late_pace - pace) > pace * kSettled)) return;
             char line[256];
             if (step_ == Step::off_after) {
-                const bool stays = cost <= cost_ * (100 + settings_.slack) / 100 && pace >= pace_ * (100 + settings_.faster) / 100;
+                // Off the tick it is there to make the ticks come faster: it may cost a tick as much more as they do.
+                const bool stays = pace >= pace_ * (100 + settings_.faster) / 100 && cost <= cost_ * std::max(1., pace / pace_) * (100 + settings_.slack) / 100;
                 std::snprintf(line, sizeof(line), "%s off the tick: %.1f ticks a second, was %.1f; %.2f ms of processor a tick, was %.2f: %s", what_.c_str(), pace, pace_, cost, cost_, stays ? "kept there" : "back on the tick");
                 past_ = 0;
                 return go(stays ? Step::sources : Step::on, line);
