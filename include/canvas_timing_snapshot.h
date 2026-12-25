@@ -18,6 +18,7 @@ enum TimingSnapshotFlag : uint32_t {
     timing_clock = 8, // the graph's own tick count and the table that asked follow everything else (a request with row = 1)
     timing_kits = 16, // this instance's kits follow everything else (TimingKit)
     timing_copies = 32, // the copies of this whole instance follow the kits (TimingCopy)
+    timing_units = 64, // the tables that stand for others, compiled into one row, follow the copies (TimingUnit)
     timing_readings = 4, // the edge meter's readings follow the wires (a request with b = 1, while the meter runs)
 };
 enum TimingTableFlag : uint32_t {
@@ -134,6 +135,17 @@ struct TimingCopy {
     std::string name, said;                                   // its graph is looked at under `name`; why it was refused
 };
 
+// A table that stands for others, which are stopped: several compiled into one row (nodus_headless_fuse.inl), across canvases
+// too. They are kept as they were, so they can go on by themselves at any time.
+struct TimingUnit {
+    struct At { int32_t canvas = 0, module = 0; };
+    // One of its own cables: its contact, and the table inside whose cable that was.
+    struct Port { int32_t contact = 0, member = 0, output = 0; };
+    At table;
+    std::vector<At> members, holders;      // holders: canvas rows stopped with them, nothing being left in them to run
+    std::vector<Port> ports;
+};
+
 struct TimingSnapshot {
     TimingHeader header;
     std::vector<TimingCanvas> canvases;
@@ -149,6 +161,7 @@ struct TimingSnapshot {
     double tensor_ns = 0., clock_ns = 0.;
     std::vector<TimingKit> kits;   // with timing_kits, after everything else; the flag follows whether there are any
     std::vector<TimingCopy> copies;   // with timing_copies, after the kits; the flag follows whether there are any
+    std::vector<TimingUnit> units;    // with timing_units, after the copies; the flag follows whether there are any
     uint64_t ticks = 0;        // with timing_clock: this graph's ticks, and the root table whose request this answers
     int32_t asked_by = -1;
 };
@@ -273,6 +286,7 @@ inline bool encode_timing_snapshot(const Result& result, const TimingSnapshot& s
     h.magic = kTimingMagic; h.version = kTimingVersion;
     h.flags = snapshot.kits.empty() ? h.flags & ~uint32_t(timing_kits) : h.flags | timing_kits;
     h.flags = snapshot.copies.empty() ? h.flags & ~uint32_t(timing_copies) : h.flags | timing_copies;
+    h.flags = snapshot.units.empty() ? h.flags & ~uint32_t(timing_units) : h.flags | timing_units;
     h.canvases = uint32_t(snapshot.canvases.size()); h.tables = uint32_t(snapshot.tables.size());
     h.rows = uint32_t(snapshot.rows.size()); h.edges = uint32_t(snapshot.edges.size());
     h.wires = uint32_t(snapshot.wires.size());
@@ -320,6 +334,15 @@ inline bool encode_timing_snapshot(const Result& result, const TimingSnapshot& s
             append(encoded, c.name); append(encoded, c.said);
         }
     }
+    if (h.flags & timing_units) {
+        append(encoded, uint32_t(snapshot.units.size()));
+        for (const auto& u : snapshot.units) {
+            append(encoded, u.table);
+            for (const size_t n : {u.members.size(), u.holders.size(), u.ports.size()}) append(encoded, uint32_t(n));
+            for (const auto* list : {&u.members, &u.holders}) for (const auto& t : *list) append(encoded, t);
+            for (const auto& p : u.ports) append(encoded, p);
+        }
+    }
     bytes = std::move(encoded);
     return true;
 }
@@ -349,7 +372,7 @@ inline bool decode_timing_snapshot(const uint8_t* bytes, size_t length, Result& 
     const size_t clock = h.flags & timing_clock ? 16 : 0;
     if (h.flags & timing_readings) {
         const size_t needed = (next.edges.size() + next.wires.size()) * sizeof(PathRecord) + next.canvases.size() * 8 + 32 + clock;
-        if (h.flags & (timing_kits | timing_copies) ? r.remaining() < needed : r.remaining() != needed) return false;
+        if (h.flags & (timing_kits | timing_copies | timing_units) ? r.remaining() < needed : r.remaining() != needed) return false;
         for (size_t i = 0; i < next.edges.size() + next.wires.size(); ++i) {
             PathRecord record;
             if (!r.read(record)) return false;
@@ -397,6 +420,20 @@ inline bool decode_timing_snapshot(const uint8_t* bytes, size_t length, Result& 
             c.stage = head[0]; c.libraries = head[1]; c.done = head[2]; c.built = head[3]; c.child = uint8_t(head[4]); c.pid = int32_t(head[5]);
             if (!r.text(c.name, head[6]) || !r.text(c.said, head[7])) return false;
             next.copies.push_back(std::move(c));
+        }
+    }
+    if (h.flags & timing_units) {
+        uint32_t count = 0;
+        if (!r.read(count) || count > 4096) return false;
+        const auto there = [&](const TimingUnit::At& t) { return t.canvas >= 0 && uint32_t(t.canvas) < h.canvases && t.module >= 0 && uint32_t(t.module) < next.canvases[size_t(t.canvas)].module_count; };
+        for (uint32_t i = 0; i < count; ++i) {
+            TimingUnit u;
+            uint32_t n[3] = {};
+            if (!r.read(u.table) || !r.read(n) || !there(u.table) || !n[0] || n[0] > h.tables || n[1] > h.tables || n[2] > 65536) return false;
+            u.members.resize(n[0]); u.holders.resize(n[1]); u.ports.resize(n[2]);
+            for (auto* list : {&u.members, &u.holders}) for (auto& t : *list) if (!r.read(t) || !there(t)) return false;
+            for (auto& p : u.ports) if (!r.read(p) || p.member < 0 || size_t(p.member) >= u.members.size()) return false;
+            next.units.push_back(std::move(u));
         }
     }
     if (r.remaining() || !valid_timing_topology(next)) return false;

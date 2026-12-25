@@ -407,6 +407,8 @@ private:
     // Per module, the frame time a frame-clocked table has been given; negative: not on the frame clock. A worker
     // writes its own slot, the manager reads them with the workers joined.
     std::vector<double> free_served_;
+    struct FreePeriod { std::chrono::steady_clock::time_point last{}, next{}; };
+    std::vector<FreePeriod> free_periods_;           // each table with a period of its own: when it last ran and is next due, kept across a restart of the workers
     // Ends the sleep of the tables on a period of their own.
     std::shared_ptr<class FreePeriodStop> free_period_stop_;
     std::atomic<bool> free_running_{false};

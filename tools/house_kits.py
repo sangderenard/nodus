@@ -31,6 +31,9 @@ builder in between, outside the house's ticks. From the house's own machine only
                                                                           settings differ
                          {"do": "unfuse", "table": [canvas, table]}        taken apart again
                          {"do": "fused"}                                   the tables that stand for others now
+                         {"do": "itself"[, "on": true | false]}            the house fuses itself, all it can and one group after
+                                                                          another, and keeps what is cheaper (fuse_keeper.cpp);
+                                                                          without "on" only how that stands
                          {"do": "state"}                                   the build in hand
 """
 from __future__ import annotations
@@ -176,7 +179,14 @@ class Kits:
                     return
                 source, what, *left = said_.split("\n")
                 self.job = dict(job, tables=count, what=what, left=left)
-                library, why = self.compile(source, "tables fused in place")
+                library, why = self.compile(source, "tables fused in place", "--fits")
+                while not library and why.startswith("as built "):      # rows whose source does not go with the rest are called as built
+                    status, count, said_ = ask(0, str(self.repo))
+                    if status != 1:
+                        break
+                    source, what, *left = said_.split("\n")
+                    self.job = dict(job, tables=count, what=what, left=left)
+                    library, why = self.compile(source, "tables fused in place", "--fits")
                 if not library:
                     end = dict(end, why=why, what=what, left=left)
                     return
@@ -193,16 +203,33 @@ class Kits:
         threading.Thread(target=work, daemon=True).start()
         return job
 
-    def compile(self, source, note):
+    def compile(self, source, note, *how):
         """(library, why): one is empty."""
-        done = subprocess.run([str(self.builder), source, "--note=" + note], capture_output=True, text=True, encoding="utf-8",
+        done = subprocess.run([str(self.builder), source, "--note=" + note, *how], capture_output=True, text=True, encoding="utf-8",
                               errors="replace", cwd=self.repo, timeout=3600, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         said = dict(line.split(" ", 1) for line in done.stdout.splitlines() if " " in line and line.split(" ", 1)[0] in ("row", "library", "version"))
         if not done.returncode and said.get("library"):
             return said["library"], ""
         lines = (done.stdout + "\n" + done.stderr).splitlines()
+        if done.returncode == 3 and (said_ := [line for line in lines if line.startswith("as built ")]):
+            return "", said_[-1]
         errors = list(dict.fromkeys(line.strip() for line in lines if re.search(r"\berror\b", line, re.I)))
         return "", "\n".join((errors or lines[-20:])[:40])[:8000] or "The build gave no reason"
+
+    def itself(self, on=None):
+        # Turned on again it keeps what it was set to, and which groups were no gain.
+        text = ""
+        if on:
+            before = self.itself()["settings"]
+            text = "nodus fuse keeper 1\n" + "".join(f"{k} {v}\n" for k, v in before if k not in ("repo", "builder", "now")) + \
+                f"repo {self.repo.as_posix()}\nbuilder {self.builder.as_posix()}\n"
+        with self.port() as house:
+            status, value, said = house.ask(FUSE, text.encode(), a=-1 if on is None else int(on), b=5)
+        said = said.decode("utf-8", "replace")
+        if status != 1:
+            raise Refused(409, said or "The house refused")
+        settings = [tuple(line.split(" ", 1)) for line in said.splitlines()[1:] if " " in line]
+        return {"on": value == 1, "now": dict(settings).get("now", ""), "settings": settings}
 
     def unfuse(self, table):
         if not isinstance(table, list) or len(table) != 2 or any(type(v) is not int or v < 0 for v in table):
@@ -291,6 +318,10 @@ class Kits:
             return self.copy(body.get("name"), body.get("child") is True, body.get("as_built") is True)
         if what == "fuse":
             return self.fuse(body.get("tables", []), body.get("force") is True, body.get("fit") is True)
+        if what == "itself":
+            if body.get("on") not in (None, True, False):
+                raise Refused(400, "On, off, or neither to ask")
+            return self.itself(body.get("on"))
         if what == "unfuse":
             return self.unfuse(body.get("table"))
         if what == "fused":

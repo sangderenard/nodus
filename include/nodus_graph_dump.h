@@ -283,6 +283,16 @@ struct GraphDump {
             std::snprintf(moving, sizeof moving, ",%.3f", g.moving);
             add(groups, "[" + std::to_string(g.canvas) + ",[" + members + "]," + numbers + "," + json_text(g.to) + moving + "]");
         }
+        // The tables compiled into one row that stand for others (canvas_timing_snapshot.h TimingUnit), across canvases too:
+        // [[canvas, table], the tables inside, the canvas rows stopped with them, its cables: [contact, which table inside, out]].
+        std::string units;
+        for (const auto& u : snapshot.units) {
+            std::string lists[3];
+            for (const auto& t : u.members) add(lists[0], "[" + std::to_string(t.canvas) + "," + std::to_string(t.module) + "]");
+            for (const auto& t : u.holders) add(lists[1], "[" + std::to_string(t.canvas) + "," + std::to_string(t.module) + "]");
+            for (const auto& p : u.ports) add(lists[2], "[" + std::to_string(p.contact) + "," + std::to_string(p.member) + "," + std::to_string(p.output) + "]");
+            add(units, "[[" + std::to_string(u.table.canvas) + "," + std::to_string(u.table.module) + "],[" + lists[0] + "],[" + lists[1] + "],[" + lists[2] + "]]");
+        }
         // This instance's kits (kit_records.h), as far as each has really got: the group, then a port each: [its table, out,
         // root linked, tensors across]. A kit of this instance also says "local" and its own table, in the group's canvas.
         std::string kits;
@@ -301,7 +311,7 @@ struct GraphDump {
         for (const auto& c : snapshot.copies)
             add(copies, "{\"name\":" + json_text(c.name) + ",\"stage\":" + std::to_string(c.stage) + ",\"rows\":" + std::to_string(c.libraries) + ",\"done\":" + std::to_string(c.done) +
                             ",\"built\":" + std::to_string(c.built) + ",\"child\":" + std::to_string(c.child) + ",\"pid\":" + std::to_string(c.pid) + ",\"said\":" + json_text(c.said) + "}");
-        out = {std::move(list), std::move(wires), looking + std::string(",\"groups\":[") + groups + "],\"kits\":[" + kits + "],\"copies\":[" + copies + "],\"joinable\":" +
+        out = {std::move(list), std::move(wires), looking + std::string(",\"groups\":[") + groups + "],\"units\":[" + units + "],\"kits\":[" + kits + "],\"copies\":[" + copies + "],\"joinable\":" +
                std::to_string(std::count_if(snapshot.tables.begin(), snapshot.tables.end(), [](const auto& t) { return (t.head.flags & timing_table_joinable) != 0; }))};
         return true;
     }

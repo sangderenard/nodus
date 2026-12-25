@@ -40,6 +40,8 @@
 #include "row_program.h"
 #include "exec_pipe.h"
 #include "fuse_source.h"
+#include "fuse_checks.h"
+#include "process_cost.h"
 #include "kit_records.h"
 #include "plugin_versions.h"
 #include "row_chain.h"
@@ -200,6 +202,10 @@ struct NodusHeadlessGraph {
     std::map<BuiltPlace, int32_t> policy_built;
     std::chrono::steady_clock::time_point policy_until{};   // and the time it ends, should the ticks themselves slow down
     uint64_t policy_deadline = 0, policy_generation = 0, policy_expired = 0;
+    uint64_t units_laid = 0;             // how often a table was fused or taken apart
+    std::array<uint64_t, 3> units_seen{};      // what `units` was read at
+    std::vector<nodus::canvas_hook::TimingUnit> units;         // the fused tables as a reading gives them (see_units)
+    uint64_t fuse_epoch = 0;             // how often its tables, rows or cables were changed, by whoever asked (FuseGroup b = 4)
     bool policy_trial = false;
     // At the top of a tree: rows being replaced by another version (canvas_hook.h ReplaceRows), and how the last went.
     struct Replacement {
@@ -4365,6 +4371,7 @@ struct Joinable {
 
 void see_kits(NodusHeadlessGraph* top, const std::map<NodusHeadlessGraph*, int32_t>& ordinals, nodus::canvas_hook::TimingSnapshot& s);   // nodus_headless_kits.inl
 void see_copies(NodusHeadlessGraph* top, nodus::canvas_hook::TimingSnapshot& s);   // nodus_headless_copy.inl
+void see_units(NodusHeadlessGraph* top, const std::map<NodusHeadlessGraph*, int32_t>& ordinals, nodus::canvas_hook::TimingSnapshot& s);   // nodus_headless_fuse.inl
 int32_t run_copy_request(NodusHeadlessGraph* g, const nodus::canvas_hook::RequestHead& h, const std::string& text, std::string& said);
 struct TimingObservation {
     nodus::canvas_hook::TimingSnapshot snapshot;
@@ -4569,6 +4576,7 @@ void report_graph_checkpoint(NodusHeadlessGraph* g, std::chrono::steady_clock::t
         observed.snapshot.header.monotonic_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
             now.time_since_epoch()).count());
         observed.canvas(g);
+        see_units(g, observed.ordinals, observed.snapshot);
         see_kits(g, observed.ordinals, observed.snapshot);
         see_copies(g, observed.snapshot);
         observed.wires(g);
@@ -4954,6 +4962,13 @@ nodus::graph_policy::Receipt run_graph_policy(NodusHeadlessGraph* top, const uin
     }
     // One change is judged at a time: undoing the first must not undo half of the second.
     if (top->policy_trial) return finish(Status::trial_open);
+    // A table that stands in a fused one, or a cable inside it: that is taken apart, and whoever asked looks again.
+    {
+        std::vector<FusePlace> touched;
+        for (const auto& t : policy.tables) if (t.canvas >= 0 && size_t(t.canvas) < topology.canvases.size()) touched.push_back({topology.canvases[size_t(t.canvas)], t.module});
+        for (const auto& p : policy.paths) if (PolicyPath at; policy_path(top, topology, p.canvas, p.index, at)) touched.push_back({at.from, at.from_module});
+        if (open_units(top, touched)) return finish(Status::stale);
+    }
 
     // Every record is checked before anything is set.
     std::vector<PolicySetting> settings;
@@ -5213,6 +5228,10 @@ int32_t begin_replacement(NodusHeadlessGraph* top, const std::string& text, int3
     const auto rows = held.ok ? rows_of(topology, text.substr(0, at)) : std::vector<RowPlace>{};
     constexpr size_t kMostApart = 32;   // processes for one change
     if (rows.empty() || ((how & 4) && rows.size() > kMostApart)) return -1;
+    std::vector<FusePlace> tables;
+    for (const auto& at : rows) tables.push_back({at.canvas, at.module});
+    open_units(top, tables);
+    ++top->fuse_epoch;
     auto& r = top->replacement = {};
     r.base = text.substr(0, at); r.library = library.string(); r.state = "waiting"; r.waiting = true;
     r.rows = int32_t(rows.size()); r.must_drain = (how & 1) != 0; r.apart = (how & 4) != 0; r.guard = r.apart || (how & 2) != 0;   // one apart is always guarded: its table stops when its process does
@@ -5326,6 +5345,12 @@ int32_t run_hook_request(NodusHeadlessGraph* g, const nodus::canvas_hook::Reques
     if (h.module < 0 || h.module >= modules) return -1;
     int32_t mode = -1;
     if (nodus_headless_get_module_exec_mode(g, h.module, &mode) && mode == 3) return -1;   // free-running: parked first
+    if (const auto op = static_cast<Op>(h.op); op == Op::PushRow || op == Op::InsertRow || op == Op::RemoveRow || op == Op::AddEdge || op == Op::ModuleAction) {
+        auto* top = g;
+        while (top->parent) top = top->parent;
+        open_units(top, op == Op::AddEdge ? std::vector<FusePlace>{{g, h.module}, {g, h.a}} : std::vector<FusePlace>{{g, h.module}});
+        ++top->fuse_epoch;
+    }
     switch (static_cast<Op>(h.op)) {
     case Op::PushRow: {
         const int32_t row = text.empty() ? -1 : nodus_headless_push_plugin_row(g, h.module, text.c_str());
@@ -5426,6 +5451,7 @@ void answer_hook_request(NodusHeadlessGraph* g, const char* name, const std::vec
                 observed.snapshot.header.monotonic_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now().time_since_epoch()).count());
                 observed.canvas(g);
+                see_units(g, observed.ordinals, observed.snapshot);
                 see_kits(g, observed.ordinals, observed.snapshot);
                 see_copies(g, observed.snapshot);
                 observed.wires(g);
@@ -5480,7 +5506,7 @@ void answer_hook_request(NodusHeadlessGraph* g, const char* name, const std::vec
                    h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::CopyInstance) || h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::FuseGroup)) {
             std::string said;
             std::vector<NodusHeadlessGraph*> tree;
-            if (h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::FuseGroup)) { PolicySuspension held; tree = PolicyTopology(g, held).canvases; }
+            if (h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::FuseGroup) && h.b != 4) { PolicySuspension held; tree = PolicyTopology(g, held).canvases; }
             result.value = h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::FuseGroup) ? run_fuse_request(g, tree, h, text, data, said) :
                            h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::CopyInstance) ? run_copy_request(g, h, text, said) : run_kit_request(g, name, h, text, data, said);
             result.status = result.value >= 0 ? 1 : 0;

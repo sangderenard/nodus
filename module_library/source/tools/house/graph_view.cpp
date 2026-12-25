@@ -260,17 +260,29 @@ private:
         float rate[2]{}, phase[2]{};
     };
     std::map<std::string, Shown> bud_seen_;
+    // What is asleep inside a unit's shell: 0 not, 2 already, 3 on its way in, 4 on its way out, by table; and since when.
+    std::vector<char> deep_;
+    std::set<std::string> asleep_;
+    bool slept_before_{};
+    Clock::time_point slept_{};
+    float slept() const { const float u = std::clamp(std::chrono::duration<float>(Clock::now() - slept_).count() / 2.2f, 0.f, 1.f); return u * u * (3 - 2 * u); }
+    std::array<float, 4> rest() const { const V c = shape_ ? shape_->balls[0].c : V{}; return {c[0], c[1], c[2], slept()}; }
+    V placed(int t) const {                          // where a table is drawn now
+        const auto& x = shape_->nodes[std::size_t(shape_->leaf[std::size_t(t)])];
+        const int d = std::size_t(t) < deep_.size() ? deep_[std::size_t(t)] : 0;
+        return d ? shape_->inward(x, d == 2 ? 1.f : d == 3 ? slept() : 1 - slept()) : x.p;
+    }
     // How far a bud is drawn: as far as its kit has really got, a step there showing here as growth. A unit is whole, then
     // in two and a half seconds small.
     std::array<float, 2> bud_stage(const Bud& b) {
         const auto at = bud_seen_.find(b.key);
-        if (at == bud_seen_.end()) return {b.want, b.unit ? 1.f : 0.f};
+        if (at == bud_seen_.end()) return {b.want, b.unit && !b.shell ? 1.f : 0.f};
         auto& s = at->second;
         const auto now = Clock::now();
         const float dt = std::clamp(std::chrono::duration<float>(now - s.at).count(), 0.f, .25f);
         s.at = now;
         s.shown += std::clamp(b.want - s.shown, -dt * .4f, dt * .11f);
-        if (b.unit && s.shown >= 1 && s.unit == Clock::time_point{}) s.unit = now;
+        if (b.unit && !b.shell && s.shown >= 1 && s.unit == Clock::time_point{}) s.unit = now;
         if (!b.unit || s.unit == Clock::time_point{}) return {s.shown, 0.f};
         const float u = std::clamp(std::chrono::duration<float>(now - s.unit).count() / 2.5f, 0.f, 1.f);
         return {s.shown, u * u * (3 - 2 * u)};
@@ -375,7 +387,7 @@ private:
         if (!shape_ || !main() || mx_ >= list_x_) return hit;
         float best = 9;
         for (std::size_t t = 0; t < shape_->leaf.size(); ++t) {
-            const V q = seen(shape_->nodes[std::size_t(shape_->leaf[t])].p);
+            const V q = seen(placed(int(t)));
             if (const float d = std::hypot(q[0] - mx_, q[1] - my_) - q[2] * 2; d < best) { best = d; hit = {int(t), -1}; }
         }
         if (hit.first >= 0) return hit;
@@ -667,7 +679,7 @@ private:
             else if (!scene_->current()) throw std::runtime_error("The graph view lost its context");
             const int w = std::clamp(width_, 640, 2560), h = std::clamp(height_, 400, 1440);
             compose(w, h);
-            const auto made = scene_->draw(w, h, turn_, cx_, cy_, radius_, zoom_, tween());
+            const auto made = scene_->draw(w, h, turn_, cx_, cy_, radius_, zoom_, tween(), rest());
             if (made && !put(out_picture, made)) nodus_tensor_destroy(made);
             scene_->leave();
         } catch (const std::exception& e) {
@@ -711,9 +723,22 @@ private:
         if (buds_now != bud_key_) {
             bud_key_ = buds_now;
             buds_ = buds_of(*g, *shape_);
-            const auto on = g->gold();
+            const auto on = g->gold(), asleep = g->asleep();
+            std::set<std::string> names;
+            for (std::size_t t = 0; t < asleep.size(); ++t) if (asleep[t]) names.insert(g->tables[t].name);
+            if (names != asleep_ || deep_.size() != asleep.size()) {
+                deep_.assign(asleep.size(), 0);
+                for (std::size_t t = 0; t < asleep.size(); ++t) {
+                    const bool then = slept_before_ ? asleep_.count(g->tables[t].name) != 0 : asleep[t] != 0;
+                    deep_[t] = asleep[t] ? (then ? 2 : 3) : then ? 4 : 0;
+                }
+                asleep_ = std::move(names); slept_ = Clock::now(); slept_before_ = true;
+            }
             std::vector<char> gold;
-            for (const auto& p : g->paths) gold.push_back(on[std::size_t(p.a)] || on[std::size_t(p.b)]);
+            for (const auto& p : g->paths) {
+                const char a = deep_[std::size_t(p.a)], b = deep_[std::size_t(p.b)];
+                gold.push_back(a && b && !p.inst ? std::max(a, b) : char(on[std::size_t(p.a)] || on[std::size_t(p.b)]));
+            }
             s.shape(*shape_, gold);
             s.buds(buds_);
             const auto now = Clock::now();
@@ -758,11 +783,11 @@ private:
             s.text(x, y, text, ink);
         };
         std::vector<std::pair<V, int>> dots;
-        for (std::size_t t = 0; t < g->tables.size(); ++t) dots.emplace_back(seen(shape_->nodes[std::size_t(shape_->leaf[t])].p), int(t));
+        for (std::size_t t = 0; t < g->tables.size(); ++t) dots.emplace_back(seen(placed(int(t))), int(t));
         for (const auto& [q, t] : dots) {
             const auto& v = dots_[std::size_t(t)];
             s.disc(q[0], q[1], std::min(2.4f, .7f + room * .03f) + 5 * (v[1] + (v[3] - v[1]) * share),
-                   cost_ink(v[0] + (v[2] - v[0]) * share, focused && !near_to.count(t) ? .14f : std::clamp(.62f + .5f * q[2], .22f, 1.f)));
+                   cost_ink(v[0] + (v[2] - v[0]) * share, focused && !near_to.count(t) ? .14f : (deep_[std::size_t(t)] ? .5f : 1.f) * std::clamp(.62f + .5f * q[2], .22f, 1.f)));
         }
         // Mirrored tables, and each bud's own words.
         for (std::size_t i = 0; i < buds_.size(); ++i) {

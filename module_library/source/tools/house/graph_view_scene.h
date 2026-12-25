@@ -110,7 +110,7 @@ public:
         BindBuffer(index_buffer, buffers_[6]);
         BufferData(index_buffer, std::ptrdiff_t(index.size() * 4), index.data(), static_draw);
     }
-    // `gold`: for each path, whether a unit stands for a table at its end.
+    // `gold`: for each path, 1 when a unit stands for a table at its end; 2, 3, 4 when it is asleep inside one (nodus_graph_edges_vs.inc).
     void shape(const Shape& s, const std::vector<char>& gold) {
         std::vector<float> v;
         std::vector<std::uint32_t> index;
@@ -123,7 +123,7 @@ public:
                 const V at = c[std::size_t(k)], d = c[std::size_t(std::min(steps, k + 1))] - c[std::size_t(std::max(0, k - 1))];
                 const float l = length(d);
                 if (k) { const V e = at - c[std::size_t(k - 1)]; along += std::sqrt(e[0] * e[0] + e[1] * e[1] + e[2] * e[2]); }
-                for (float side : {-1.f, 1.f}) v.insert(v.end(), {at[0], at[1], at[2], d[0] / l, d[1] / l, d[2] / l, side, along, i < gold.size() && gold[i] ? 1.f : 0.f});
+                for (float side : {-1.f, 1.f}) v.insert(v.end(), {at[0], at[1], at[2], d[0] / l, d[1] / l, d[2] / l, side, along, i < gold.size() ? float(gold[i]) : 0.f});
                 if (k < steps) {
                     const auto b = std::uint32_t((i * (steps + 1) + std::size_t(k)) * 2);
                     index.insert(index.end(), {b, b + 1, b + 2, b + 2, b + 1, b + 3});
@@ -178,7 +178,7 @@ public:
     }
 
     // The whole picture, as the display's tensor; 0 when it could not be made. Takes what was put in `back` and `front`.
-    std::uint64_t draw(int w, int h, const std::array<float, 9>& turn, float cx, float cy, float radius, float zoom, const std::array<float, 3>& tween) {
+    std::uint64_t draw(int w, int h, const std::array<float, 9>& turn, float cx, float cy, float radius, float zoom, const std::array<float, 3>& tween, const std::array<float, 4>& rest) {
         if (w != wide_ || h != high_) {
             for (int i = 0; i < 2; ++i) {
                 BindRenderbuffer(renderbuffer, stores_[i]);
@@ -202,6 +202,7 @@ public:
             Uniform4f(GetUniformLocation(curves_, "view"), cx, cy, radius, zoom);
             Uniform2f(GetUniformLocation(curves_, "size"), float(w), float(h));
             Uniform3f(GetUniformLocation(curves_, "tween"), tween[0], tween[1], tween[2]);
+            Uniform4f(GetUniformLocation(curves_, "rest"), rest[0], rest[1], rest[2], rest[3]);
             point(0, {{0, 3, 0}, {1, 3, 3}, {2, 3, 6}}, 9);
             point(1, {{3, 4, 0}, {4, 4, 4}, {5, 3, 8}, {6, 4, 11}}, flow_size);
             point(2, {{7, 1, 0}}, 1);

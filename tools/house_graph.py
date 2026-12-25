@@ -213,7 +213,7 @@ def edit_group(entry, body, port):
     if not tables and not paths:
         return 400, {"error": "It has no such paths"}
     with port() as house:
-        status, _ = house.policy(APPLY, house.topology, paths, TRIAL_TICKS, tables)
+        status, _ = apply(house, paths, tables)
     return (200, {"state": "trial", "group": True, "tables": len(tables), "paths": len(paths)}) if status == 1 else refused(status)
 
 
@@ -243,8 +243,19 @@ def load_defaults(entry, body, port):
             path_changes = [each for each in path_changes if each[:2] == (body.get("canvas"), body.get("index"))]
         if not table_changes and not path_changes:
             return 200, {"state": "same"}
-        status, _ = house.policy(APPLY, house.topology, path_changes, TRIAL_TICKS, table_changes)
+        status, _ = apply(house, path_changes, table_changes)
     return (200, {"state": "trial", "tables": len(table_changes), "paths": len(path_changes)}) if status == 1 else refused(status)
+
+
+def apply(house, paths, tables):
+    """A change put on trial. When a table it names stands in a fused one, the house takes that apart and answers stale. Its
+    tables are where they were, so a change to tables alone is asked once more; cables may have other numbers now, so for a
+    cable the viewer looks again."""
+    status, value = house.policy(APPLY, house.topology, paths, TRIAL_TICKS, tables)
+    if status == -1 and not paths:
+        house.status, house.topology = house.policy(CURRENT)
+        status, value = house.policy(APPLY, house.topology, paths, TRIAL_TICKS, tables)
+    return status, value
 
 
 def edit_contract(entry, body, port=PolicyPort):
@@ -295,7 +306,7 @@ def edit_contract(entry, body, port=PolicyPort):
     if not paths and not tables:
         return 400, {"error": "Name a path or a table"}
     with port() as house:
-        status, _ = house.policy(APPLY, house.topology, paths, TRIAL_TICKS, tables)
+        status, _ = apply(house, paths, tables)
     return (200, {"state": "trial", "ticks": TRIAL_TICKS}) if status == 1 else refused(status)
 
 

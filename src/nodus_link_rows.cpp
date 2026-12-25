@@ -105,6 +105,13 @@
 #undef NODUS_PLUGIN_FACTORY_NAME
 #undef NODUS_PLUGIN_DESTROY_NAME
 #undef NODUS_PLUGIN_SOURCE_NAME
+#define NODUS_PLUGIN_FACTORY_NAME nodus_fuse_keeper_create
+#define NODUS_PLUGIN_DESTROY_NAME nodus_fuse_keeper_destroy
+#define NODUS_PLUGIN_SOURCE_NAME nodus_fuse_keeper_source
+#include "../module_library/source/tools/fuse_keeper.cpp"
+#undef NODUS_PLUGIN_FACTORY_NAME
+#undef NODUS_PLUGIN_DESTROY_NAME
+#undef NODUS_PLUGIN_SOURCE_NAME
 #define NODUS_PLUGIN_FACTORY_NAME nodus_bytes_as_tensor_create
 #define NODUS_PLUGIN_DESTROY_NAME nodus_bytes_as_tensor_destroy
 #define NODUS_PLUGIN_SOURCE_NAME nodus_bytes_as_tensor_source
@@ -182,6 +189,8 @@ void shared_rows(ToolRegistry& registry) {
               []() -> ITool* { return nodus_kit_plant_create(); }, [](ITool* t) { nodus_kit_plant_destroy(t); });
     graph_row("nodus.kit.pack", "Kit packer", nodus_kit_pack_source(),
               []() -> ITool* { return nodus_kit_pack_create(); }, [](ITool* t) { nodus_kit_pack_destroy(t); });
+    graph_row("nodus.fuse.keeper", "Fuses its canvas", nodus_fuse_keeper_source(),
+              []() -> ITool* { return nodus_fuse_keeper_create(); }, [](ITool* t) { nodus_fuse_keeper_destroy(t); });
     graph_row("nodus.bytes.as_tensor", "Bytes as tensors", nodus_bytes_as_tensor_source(),
               []() -> ITool* { return nodus_bytes_as_tensor_create(); }, [](ITool* t) { nodus_bytes_as_tensor_destroy(t); });
 }

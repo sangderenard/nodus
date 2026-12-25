@@ -1575,8 +1575,10 @@ def main():
     parser.add_argument("--public-game", action="store_true", help="Serve the page as the public game")
     parser.add_argument("--graph", type=Path, help="The house's graph report (HOUSE_RUN_GRAPH), to look at from the page")
     parser.add_argument("--public-peer", action="append", default=[], metavar="NAME", help="Let the public see this linked instance's graph too, read only; all: every one")
+    parser.add_argument("--port-shift", type=int, default=0, metavar="N", help="The house is a copy whose fixed ports are moved by N (the host's --port-shift)")
     parser.add_argument("--graph-edit", action="store_true", help="Let anyone who can open the page change path contracts, not only this machine")
     args = parser.parse_args()
+    house_graph.POLICY_PORT += args.port_shift      # its graph and its rows are the copy's, never the first house's
     transport = GraphTransport(args.canvas.resolve(), args.ports or args.canvas.resolve().parent / "data-ports.json", args.map)
     server = ThreadingHTTPServer((args.bind, args.port),
                                  handler_for(transport, args.canvas.resolve().parent / "vcr", args.public_game,

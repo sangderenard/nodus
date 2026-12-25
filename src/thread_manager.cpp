@@ -817,6 +817,13 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
                 served[static_cast<size_t>(i)] = static_cast<size_t>(i) < free_served_.size() && free_served_[static_cast<size_t>(i)] >= 0.0
                     ? free_served_[static_cast<size_t>(i)] : free_frame_time_.load(std::memory_order_relaxed);
         free_served_ = std::move(served);
+        // So does a table with a period of its own: workers that are stopped for a moment more often than its period would
+        // otherwise never let it run.
+        std::vector<FreePeriod> periods(req.modules.size());
+        for (int i : indices)
+            if (req.modules[static_cast<size_t>(i)].free_clock > 1 && static_cast<size_t>(i) < free_periods_.size())
+                periods[static_cast<size_t>(i)] = free_periods_[static_cast<size_t>(i)];
+        free_periods_ = std::move(periods);
     }
     if (indices.empty()) return;
     free_request_ = std::make_shared<TickRequest>(req);
@@ -1018,8 +1025,9 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
             if (clock > 1) {
                 const auto period = std::chrono::microseconds(clock);
                 FreePeriodStop::Timer timer;
-                auto last = FreePeriodStop::Clock::now();
-                auto next = last + period;
+                auto& [last, next] = free_periods_[static_cast<size_t>(set.module)];
+                if (last == FreePeriodStop::Clock::time_point{}) { last = FreePeriodStop::Clock::now(); next = last + period; }
+                next = std::min(next, FreePeriodStop::Clock::now() + period);      // a shorter period set since
                 while (timer.sleep_until(*period_stop, next)) {
                     if (channels_ready()) {
                         const auto now = FreePeriodStop::Clock::now();

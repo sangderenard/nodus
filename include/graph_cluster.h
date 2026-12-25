@@ -113,6 +113,7 @@ inline std::vector<int32_t> stands_for(const std::string& name, const std::strin
 inline std::vector<Found> found_in(const canvas_hook::TimingSnapshot& s, const Limits& limits = {14, 48, .5, 10, 0}) {
     using namespace canvas_hook;
     std::vector<Found> units, groups;
+    const auto listed = [&](int32_t c, int32_t m) { return std::any_of(s.units.begin(), s.units.end(), [&](const auto& u) { return u.table.canvas == c && u.table.module == m; }); };
     if (s.edge_readings.size() != s.edges.size() || s.wire_readings.size() != s.wires.size()) return units;
     std::vector<int32_t> first{0};
     for (const auto& c : s.canvases) first.push_back(first.back() + int32_t(c.module_count));
@@ -149,7 +150,7 @@ inline std::vector<Found> found_in(const canvas_hook::TimingSnapshot& s, const L
         }
         for (int32_t m = 0; m < n; ++m) {
             const auto& t = s.tables[size_t(at + m)];
-            if (t.head.flags & timing_table_paused) continue;
+            if ((t.head.flags & timing_table_paused) || listed(int32_t(c), m)) continue;      // the reading says itself what those stand for
             Found f;
             for (size_t r = row[size_t(at + m)]; r < row[size_t(at + m) + 1] && f.tables.empty(); ++r) f.tables = stands_for(t.name, s.rows[r].name, f.to);
             if (f.tables.empty() || std::any_of(f.tables.begin(), f.tables.end(), [&](int32_t x) { return x >= n; })) continue;

@@ -81,7 +81,7 @@ inline std::vector<fs::path> unlisted(const fs::path& report, const fs::path& re
 
 inline bool run(const std::string& command, std::string* out = nullptr) {
 #ifdef _WIN32
-    FILE* pipe = _popen(command.c_str(), "rb");
+    FILE* pipe = _popen(("\"" + command + "\"").c_str(), "rb");      // cmd takes the outermost quotes off
 #else
     FILE* pipe = popen(command.c_str(), "r");
 #endif

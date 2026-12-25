@@ -4,7 +4,8 @@
 // has really got: its mirrored branches and one stem once compiled here, the stem over to the other sphere as its source
 // travels and is built there, in through that surface once laid, a root for each link that is really open, gold once
 // handed over; a kit of this instance curls back into its own sphere and ends at its table beside the group. A group that could become a kit has a label and no bud. A unit that stands for its tables here is a whole
-// bud made small, in a gold sphere. A copy of the whole instance is a bud of the whole sphere: the shell of another, a
+// bud made small, in a gold sphere; one of many tables, or across canvases, is a gold shell over the part of the sphere its
+// tables are on, open where each of its cables goes through, the tables asleep inside. A copy of the whole instance is a bud of the whole sphere: the shell of another, a
 // meridian for each row library done, closed when its canvas is written, tied by the link hosted for it, and round that
 // instance's own sphere once its graph is seen.
 #include "graph_view_model.h"
@@ -30,7 +31,7 @@ struct Bud {
     std::vector<std::pair<V, float>> dots;  // the mirrored tables, and when in the growth each comes
     V mid{}, seat{};                        // the middle of the full-sized bud; where it sits once small
     std::string name, key;
-    bool unit{};
+    bool unit{}, shell{};
 };
 
 inline V unit_of(V a) { return a * (1.f / length(a)); }
@@ -229,6 +230,68 @@ inline Bud copy_bud(const Reading::Copy& c, const Ball& ball, const Ball* bed, V
     return out;
 }
 
+// A unit's shell. The sphere's band is taken as a grid; the cells its tables lie on are the part it covers. Its rim is where
+// those end, and lighter ribs go over them, round and across.
+inline Bud shell_of(const Shape& shape, const Reading::Unit& group, const Ball& ball) {
+    constexpr int nl = 180, nb = 12;
+    constexpr float l0 = -1.5707963f, dl = 6.2831853f / nl, db = 2 * band / nb;
+    Bud out;
+    out.tables = group.tables; out.unit_table = group.unit; out.unit = out.shell = true; out.key = group.key(); out.ink = gold_ink;
+    out.name = std::to_string(group.tables.size()) + " tables run as one row, asleep inside";
+    const float R = ball.r * (1 + shell_out);
+    const auto put = [&](float l, float b) { return ball.c + V{std::cos(b) * std::cos(l), std::cos(b) * std::sin(l), std::sin(b)} * R; };
+    std::vector<char> on(nl * nb, 0);
+    for (const auto* list : {&group.tables, &group.holders}) for (const int t : *list) {
+        const auto& x = shape.nodes[std::size_t(shape.leaf[std::size_t(t)])].box;
+        const auto cell = [](float at, float from, float size, int n) { return std::clamp(int(std::floor((at - from) / size)), 0, n - 1); };
+        on[std::size_t(cell((x[0] + x[1]) / 2, l0, dl, nl) * nb + cell((x[2] + x[3]) / 2, -band, db, nb))] = 1;
+        for (int i = std::max(0, int(std::ceil((x[0] - l0) / dl - .5f))); l0 + (float(i) + .5f) * dl < x[1] && i < nl; ++i)
+            for (int j = std::max(0, int(std::ceil((x[2] + band) / db - .5f))); -band + (float(j) + .5f) * db < x[3] && j < nb; ++j) on[std::size_t(i * nb + j)] = 1;
+    }
+    const auto has = [&](int i, int j) { return j >= 0 && j < nb && on[std::size_t(((i + nl) % nl) * nb + j)]; };
+    const auto line = [&](std::vector<V> pts, float f0, float f1, Ink3 ink, float w) { out.strips.push_back({std::move(pts), .05f + .8f * f0, .05f + .8f * f1, ink, w, w}); };
+    const Ink3 dim{gold_ink[0] * .72f, gold_ink[1] * .72f, gold_ink[2] * .72f};
+    // kind: 0 nothing here, 1 a rib, 2 the rim. Runs of one kind are one strip.
+    const auto runs = [&](int n, const auto& kind, const auto& at, const auto& f) {
+        for (int i = 0; i < n;) {
+            const int k = kind(i);
+            if (!k) { ++i; continue; }
+            int e = i + 1;
+            while (e < n && kind(e) == k && e - i < 30) ++e;
+            std::vector<V> pts;
+            for (int q = i; q <= e; ++q) pts.push_back(at(q));
+            if (pts.size() < 3) pts.insert(pts.begin() + 1, (pts[0] + pts[1]) * .5f);
+            line(std::move(pts), f(i), f(e), k == 2 ? gold_ink : dim, k == 2 ? 2.6f : 1.f);
+            i = e;
+        }
+    };
+    for (int j = 0; j <= nb; ++j)
+        runs(nl, [&](int i) { return has(i, j - 1) != has(i, j) ? 2 : has(i, j) && j % 3 == 0 ? 1 : 0; }, [&](int i) { return put(l0 + float(i) * dl, -band + float(j) * db); }, [](int i) { return float(i) / nl; });
+    for (int i = 0; i < nl; ++i)
+        runs(nb, [&](int j) { return has(i - 1, j) != has(i, j) ? 2 : has(i, j) && i % 5 == 0 ? 1 : 0; }, [&](int j) { return put(l0 + float(i) * dl, -band + float(j) * db); }, [&](int) { return float(i) / nl; });
+    // Its openings, one a cable: into it, out of it.
+    for (const auto& p : group.ports) {
+        const V at = shape.opening(p.table), d = unit_of(at - ball.c), side = unit_of(cross(d, std::fabs(d[2]) < .9f ? V{0, 0, 1} : V{1, 0, 0})), up = cross(d, side);
+        std::vector<V> pts;
+        for (int k = 0; k <= 8; ++k) pts.push_back(at + side * (ball.r * .012f * std::cos(float(k) * .7853982f)) + up * (ball.r * .012f * std::sin(float(k) * .7853982f)));
+        line(std::move(pts), 1.02f, 1.18f, p.out ? away_ink : into_ink, 1.8f);
+    }
+    // The one table that runs, tied to the shell where that is nearest.
+    const V u = shape.nodes[std::size_t(shape.leaf[std::size_t(group.unit)])].p, du = unit_of(u - ball.c);
+    V near_at = ball.c + du * R;
+    float best = -2;
+    for (int i = 0; i < nl; ++i) for (int j = 0; j < nb; ++j) if (on[std::size_t(i * nb + j)]) {
+        const V q = put(l0 + (float(i) + .5f) * dl, -band + (float(j) + .5f) * db), c = unit_of(q - ball.c);
+        if (const float dot = c[0] * du[0] + c[1] * du[1] + c[2] * du[2]; dot > best) { best = dot; near_at = q; }
+    }
+    const V lift = ball.c + du * (R * 1.02f);
+    std::vector<V> tie;
+    for (int k = 0; k <= bud_steps; ++k) tie.push_back(bend(u, lift, lift, near_at, float(k) / bud_steps));
+    line(std::move(tie), .95f, 1.18f, gold_ink, 2.2f);
+    out.mid = out.seat = ball.c + unit_of(near_at - ball.c) * (R * 1.03f);
+    return out;
+}
+
 // Each kit's bud, rooting in the sphere of the instance it is for, at its own table there once that is laid; each unit's;
 // and for a group that could become a kit, its label.
 inline std::vector<Bud> buds_of(const Reading& g, const Shape& shape) {
@@ -265,6 +328,7 @@ inline std::vector<Bud> buds_of(const Reading& g, const Shape& shape) {
     for (const auto& group : g.groups) {
         if (std::find(had.begin(), had.end(), group.key()) != had.end()) continue;
         const std::size_t at = std::min(std::size_t(group.inst), balls.size() - 1);
+        if (group.shell) { out.push_back(shell_of(shape, group, balls[at])); continue; }
         if (group.unit >= 0) {
             const std::size_t i = named(group.to);
             out.push_back(bud_of(g, shape, group, nullptr, balls[at], i && i < balls.size() && i != at && balls[i].worker ? &balls[i] : nullptr, {}));

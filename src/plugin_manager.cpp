@@ -266,11 +266,14 @@ int gp_plugin_build_module_and_load(const char* module_src,
         std::ostringstream cm; 
         cm << "cmake_minimum_required(VERSION 3.15)\n";
         cm << "project(" << module_name << " LANGUAGES CXX)\n";
-        std::filesystem::path abs_src = std::filesystem::absolute(src);
+        // By its one real name, as every folder below: a checkout reached through a link as well would give a compiler each
+        // header twice, once by either name.
+        const auto real = [](const std::filesystem::path& p) { std::error_code none; auto r = std::filesystem::canonical(p, none); return none ? std::filesystem::absolute(p) : r; };
+        std::filesystem::path abs_src = real(src);
         std::string abs_src_str = abs_src.generic_string();
         cm << "add_library(" << module_name << " SHARED \"" << abs_src_str << "\")\n";
         {
-            std::filesystem::path abs_rr = resolve_repo_root(abs_src);
+            std::filesystem::path abs_rr = real(resolve_repo_root(abs_src));
             std::filesystem::path abs_inc = abs_rr / "include";
             // The source's own folder too: a header in a folder below it that names another by the path from here
             // ("house/pose_change.h" inside house/data_dish.h) is found by MSVC through the including source's folder,

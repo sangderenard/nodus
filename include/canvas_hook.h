@@ -125,6 +125,14 @@ enum class Op : uint32_t {
     //   b = 2 data = one pair: that table is taken apart again. value 1.
     //   b = 3 changes nothing: value = how many such tables run. The text after, a line each: canvas, table, how many
     //         tables it stands for, its name.
+    //   b = 4 how the graph runs, and changes nothing: the text after: its ticks, a clock in nanoseconds, the processor
+    //         time this process has used in nanoseconds, and a number that is another one after a change to the graph.
+    //   b = 5 the graph fuses itself (fuse_keeper.cpp): a = 1 on, text = the keeper's settings; 0 off, what is fused
+    //         stays; -1 asks. value = 1 on, 0 off. The text after: its settings, and on the last line how it stands.
+    //   b = 6 text: the checkout. value = how many rows' sources were not compared with their libraries yet; the text
+    //         after: library|source, a line each. Planning (b = 0) compares them itself, which takes Git a while.
+    // A table that stands in a fused one is changed by taking that apart first: a SetGraphPolicy that names it is answered
+    // stale and can be asked again, ReplaceRows and the table requests go on at once.
     // After a refusal, UTF-8 text: why.
     FuseGroup = 24,
 };
