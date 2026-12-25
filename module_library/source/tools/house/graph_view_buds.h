@@ -238,6 +238,10 @@ inline Bud shell_of(const Shape& shape, const Reading::Unit& group, const Ball& 
     Bud out;
     out.tables = group.tables; out.unit_table = group.unit; out.unit = out.shell = true; out.key = group.key(); out.ink = gold_ink;
     out.name = std::to_string(group.tables.size()) + " tables run as one row, asleep inside";
+    if (group.forming) {
+        out.want = group.forming >= 3 ? .8f : group.forming == 2 ? .5f : .2f;
+        out.name = group.now + ", " + (group.seconds < 60 ? std::to_string(group.seconds) + " s" : std::to_string(group.seconds / 60) + " min " + std::to_string(group.seconds % 60) + " s");
+    }
     const float R = ball.r * (1 + shell_out);
     const auto put = [&](float l, float b) { return ball.c + V{std::cos(b) * std::cos(l), std::cos(b) * std::sin(l), std::sin(b)} * R; };
     std::vector<char> on(nl * nb, 0);
@@ -277,7 +281,7 @@ inline Bud shell_of(const Shape& shape, const Reading::Unit& group, const Ball& 
         line(std::move(pts), 1.02f, 1.18f, p.out ? away_ink : into_ink, 1.8f);
     }
     // The one table that runs, tied to the shell where that is nearest.
-    const V u = shape.nodes[std::size_t(shape.leaf[std::size_t(group.unit)])].p, du = unit_of(u - ball.c);
+    const V u = group.unit < 0 ? ball.c + V{0, 0, ball.r} : shape.nodes[std::size_t(shape.leaf[std::size_t(group.unit)])].p, du = unit_of(u - ball.c);
     V near_at = ball.c + du * R;
     float best = -2;
     for (int i = 0; i < nl; ++i) for (int j = 0; j < nb; ++j) if (on[std::size_t(i * nb + j)]) {
@@ -287,7 +291,7 @@ inline Bud shell_of(const Shape& shape, const Reading::Unit& group, const Ball& 
     const V lift = ball.c + du * (R * 1.02f);
     std::vector<V> tie;
     for (int k = 0; k <= bud_steps; ++k) tie.push_back(bend(u, lift, lift, near_at, float(k) / bud_steps));
-    line(std::move(tie), .95f, 1.18f, gold_ink, 2.2f);
+    if (group.unit >= 0) line(std::move(tie), .95f, 1.18f, gold_ink, 2.2f);
     out.mid = out.seat = ball.c + unit_of(near_at - ball.c) * (R * 1.03f);
     return out;
 }
@@ -328,7 +332,7 @@ inline std::vector<Bud> buds_of(const Reading& g, const Shape& shape) {
     for (const auto& group : g.groups) {
         if (std::find(had.begin(), had.end(), group.key()) != had.end()) continue;
         const std::size_t at = std::min(std::size_t(group.inst), balls.size() - 1);
-        if (group.shell) { out.push_back(shell_of(shape, group, balls[at])); continue; }
+        if (group.shell || group.forming) { out.push_back(shell_of(shape, group, balls[at])); continue; }
         if (group.unit >= 0) {
             const std::size_t i = named(group.to);
             out.push_back(bud_of(g, shape, group, nullptr, balls[at], i && i < balls.size() && i != at && balls[i].worker ? &balls[i] : nullptr, {}));

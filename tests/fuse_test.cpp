@@ -331,6 +331,9 @@ int main(int argc, char** argv) {
         };
         const int apart = through();
         char said[4000] = {};
+        // The next commonest run setting after the last there is: no group, and told so.
+        char source[4096] = {};
+        CHECK(nodus_headless_fuse_group_source(g, nullptr, nullptr, 0, repo.c_str(), 2 | 200 << 8, source, sizeof(source), said, sizeof(said)) == 0 && !std::strcmp(said, "no more groups"));
         const int32_t one = nodus_headless_fuse_group(g, nullptr, nullptr, 0, repo.c_str(), nullptr, 2, said, sizeof(said));
         const int fused = through();
         // What a row holds and does not save goes over with it: way 0's output is full, so its row keeps the newest it was

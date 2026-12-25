@@ -72,14 +72,13 @@ public:
             if(used!=sizeof(input))throw std::runtime_error("Invalid shell input record");
             accept(input);
         }
-        if(!sampled_input_||!fresh_[1]) {
-            NodusShellInputV2 sample{};
-            if(ports.consume(ports.host,5,&sample,sizeof(sample),&used)) {
-                if(used!=sizeof(sample))throw std::runtime_error("Invalid shell input sample");
-                accept(sample.devices);
-                sampled_input_=true;
-                for(std::size_t i=0;i<presses_.size();++i)presses_[i]+=sample.mouse_presses[i];
-            }
+        // Every sample that waits is taken, whatever is still unsent: motion and presses add up, a key or a trigger that
+        // changed keeps its edge, and all else is what it is now. A sample left waiting would be play that arrives late.
+        for(NodusShellInputV2 sample{};ports.consume(ports.host,5,&sample,sizeof(sample),&used);) {
+            if(used!=sizeof(sample))throw std::runtime_error("Invalid shell input sample");
+            accept(sample.devices);
+            sampled_input_=true;
+            for(std::size_t i=0;i<presses_.size();++i)presses_[i]+=sample.mouse_presses[i];
         }
         const auto send=[&](int pin,const void* data,std::size_t bytes) {
             return ports.can_publish(ports.host,pin,1) && ports.publish(ports.host,pin,data,bytes);

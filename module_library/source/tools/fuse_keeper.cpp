@@ -93,6 +93,7 @@ public:
         if (!in.read(&n, sizeof(n)) || n > (1u << 20)) return false;
         std::string all(size_t(n), '\0');
         if (!in.read(all.data(), all.size()) || !settings_.read(all)) return false;
+        finished_ = ~0ull; past_ = 0;                // told again: what it had given up on is looked at again
         go(Step::rest, "waits for the graph to be quiet");
         return true;
     }
@@ -153,10 +154,12 @@ private:
         case Step::rest: case Step::before: case Step::after:
             if (step_ == Step::rest && first_ && Clock::now() - looked_ < std::chrono::seconds(10)) return;
             looked_ = Clock::now();
-            ask(4); return;
+            // What it is at goes with the question, for whoever looks at the graph.
+            if (step_ == Step::rest) ask(4); else ask(4, now_, 1);
+            return;
         case Step::sources: ask(6, settings_.repo); return;
-        case Step::plan: ask(0, settings_.repo, kFit); return;
-        case Step::lay: ask(1, settings_.repo + "\n" + library_, kFit); return;
+        case Step::plan: ask(0, settings_.repo, kFit | past_ << 8); return;
+        case Step::lay: ask(1, settings_.repo + "\n" + library_, kFit | past_ << 8); return;
         case Step::undo: ask(2, {}, 0, table_); return;
         case Step::checking:
             if (side_ && side_->done) go(Step::sources, "looks which tables can be one row");
@@ -177,7 +180,7 @@ private:
             // Quiet: the same graph for a while, and not the one that was found finished.
             const auto r = reading(said);
             if (!first_ || first_->epoch != r.epoch) { const auto was = now_; go(Step::rest, first_ ? "waits for the graph to be quiet" : was); first_ = std::make_unique<Reading>(r); return; }
-            if (r.epoch != finished_ && seconds() >= settings_.quiet) { epoch_ = r.epoch; changed_ = false; go(Step::sources, "looks which tables can be one row"); }
+            if (r.epoch != finished_ && seconds() >= (begun_ ? settings_.quiet : 3)) { epoch_ = r.epoch; changed_ = false; begun_ = true; past_ = 0; go(Step::sources, "looks which tables can be one row"); }
             return;
         }
         case Step::sources: {
@@ -193,27 +196,17 @@ private:
         case Step::plan: {
             std::istringstream in(said);
             std::getline(in, source_); std::getline(in, what_);
+            // This group is no gain, or too few: the tables that run by the next setting may be one. None left: it rests.
+            if (value < 0 || past_ >= 255) { finished_ = epoch_; past_ = 0; return go(Step::rest, "is done: " + said.substr(0, said.find('\n'))); }
             if (value < settings_.least || settings_.tried.count(source_name())) {
-                finished_ = epoch_;
-                return go(Step::rest, value < 0 ? "is done: " + said.substr(0, said.find('\n')) : "is done: " + std::to_string(value) + " tables more could be one row, " + (value < settings_.least ? "too few" : "and it was no gain"));
+                ++past_;
+                return go(Step::plan, now_);
             }
             what_ = std::to_string(value) + " tables";
             go(Step::building, "compiles " + what_);
-            aside([source = source_, command = quoted(settings_.builder) + " " + quoted(source_) + " " + quoted("--repo=" + settings_.repo) + " --fits --quiet \"--note=" + what_ + " as one row, by the canvas itself\""](Side& s) {
-                std::string out;
-                const bool ok = plugin_versions::run(command, &out);
-                std::istringstream in(out);
-                std::string last, error;
-                for (std::string l; std::getline(in, l);) {
-                    while (!l.empty() && l.back() == '\r') l.pop_back();
-                    if (l.rfind("library ", 0) == 0) { s.said = l.substr(8); s.good = ok; }
-                    else if (l.rfind("as built ", 0) == 0) { s.again = true; s.said = l; }
-                    if (error.empty() && l.find("error") != std::string::npos) error = l;
-                    if (l.find_first_not_of(" \t") != std::string::npos) last = l;
-                }
-                if (s.good || s.again) return;
-                s.said = (error.empty() ? last : error).substr(0, 300);
-                std::ofstream(source + ".txt", std::ios::binary) << out;                // all the compiler said
+            aside([source = source_, builder = settings_.builder, repo = settings_.repo, what = what_](Side& s) {
+                const auto built = fused::build_row(builder, source, repo, what);
+                s.good = built.good; s.again = built.again; s.said = built.said;
             });
             return;
         }
@@ -232,7 +225,7 @@ private:
             if (step_ == Step::before) { pace_ = pace; cost_ = cost; return go(Step::lay, "lays " + what_); }
             const bool keep = cost <= cost_ * (100 - settings_.gain) / 100 && pace >= pace_ * (100 - settings_.slack) / 100;
             std::snprintf(line, sizeof(line), "%s as one row: %.2f ms of processor a tick, was %.2f; %.1f ticks a second, was %.1f: %s", what_.c_str(), cost, cost_, pace, pace_, keep ? "kept" : "taken apart again");
-            if (keep) return go(Step::sources, line);
+            if (keep) { past_ = 0; return go(Step::sources, line); }
             settings_.tried.insert(source_name());
             return go(Step::undo, line);
         }
@@ -251,10 +244,10 @@ private:
         std::istringstream(said) >> r.ticks >> r.wall >> r.cpu >> r.epoch;
         return r;
     }
-    static std::string quoted(const std::string& s) { return "\"" + s + "\""; }
 
     FuseKeeperSettings settings_;
     Step step_ = Step::rest;
+    int32_t past_ = 0;                               // run settings passed over: nodus_headless_fuse_group's flags >> 8
     std::string now_ = "waits for the graph to be quiet", source_, what_, library_;
     std::vector<int32_t> table_;
     std::unique_ptr<Reading> first_;
@@ -263,6 +256,7 @@ private:
     double pace_ = 0, cost_ = 0;
     uint64_t held_ = 0, tag_ = 0, epoch_ = 0, finished_ = ~0ull;
     bool asked_ = false, changed_ = false;
+    bool begun_ = false;                             // since the start: the first look waits for nobody
 };
 
 }  // namespace nodus::work

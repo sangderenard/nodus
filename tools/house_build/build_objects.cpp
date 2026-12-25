@@ -1141,7 +1141,7 @@ void lay_photo_desk(HouseBuild& h) {
     const auto folder = (h.home / "photos").u8string();
     h.row(canvas, album, "photo_album", saved(PhotoAlbumSettings{{folder.begin(), folder.end()}}));
     if (!nodus_headless_set_module_exec_mode(canvas, album, 3)) throw std::runtime_error("Cannot run the photo album on its own");
-    h.cable(at + "print > @" + board + " album.photo_album:prints", "bytes " + std::to_string(sizeof(PhotoPrint)) + " slots 2 empty skip");
+    h.cable(at + "print > @" + board + " album.photo_album:prints", "bytes " + std::to_string(sizeof(PhotoPrint)) + " slots 2 empty wait");
     // Its second chip holds the lamps' dials: what each gives goes to the light board, from what its circuit delivers.
     StudioLightsSettings lamps;
     for (auto& line : h.lines_of("studio_lamp")) {

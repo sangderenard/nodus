@@ -6,8 +6,11 @@
 #include "fuse_source.h"
 #include "row_program.h"
 
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <utility>
 
@@ -38,6 +41,30 @@ inline std::string source_differs(const std::filesystem::path& repo, const std::
     std::lock_guard lock(c.mutex);
     c.known.emplace(key, said);
     return said;
+}
+
+// One row's source built by nodus_row_build. `again`: rows whose names clash when written into one source were marked to be
+// called as built, so the group is to be planned again. What the compiler said of a failure is left beside the source.
+struct RowBuild { bool good = false, again = false; std::string said; };
+inline RowBuild build_row(const std::string& builder, const std::string& source, const std::string& repo, const std::string& what) {
+    const auto q = [](const std::string& s) { return "\"" + s + "\""; };
+    RowBuild r;
+    std::string out;
+    const bool ok = plugin_versions::run(q(builder) + " " + q(source) + " " + q("--repo=" + repo) + " --fits --quiet " + q("--note=" + what + " as one row, by the canvas itself"), &out);
+    std::istringstream in(out);
+    std::string last, error;
+    for (std::string l; std::getline(in, l);) {
+        while (!l.empty() && l.back() == '\r') l.pop_back();
+        if (l.rfind("library ", 0) == 0) { r.said = l.substr(8); r.good = ok; }
+        else if (l.rfind("as built ", 0) == 0) { r.again = true; r.said = l; }
+        if (error.empty() && l.find("error") != std::string::npos) error = l;
+        if (l.find_first_not_of(" \t") != std::string::npos) last = l;
+    }
+    std::error_code e;
+    if (r.good || r.again) { std::filesystem::remove(source + ".txt", e); return r; }
+    r.said = (error.empty() ? last : error).substr(0, 300);
+    std::ofstream(source + ".txt", std::ios::binary) << out;
+    return r;
 }
 
 }  // namespace nodus::fused

@@ -1241,7 +1241,8 @@ HeadRow head_stream(HouseBuild& h,NodusHeadlessGraph* canvas,const std::string& 
     nodus::net::TcpByteStreamConfig config;
     config.id="tcp_byte_stream";config.port=port;config.dial=dial;config.reconnectable=true;
     config.maximum_frame_bytes=bytes<0?head_packet_limit:std::uint64_t(bytes);
-    config.pending_frames=2;config.broadcast_readers=broadcast?4:0;
+    config.pending_frames=!outgoing&&bytes>0?16:2;   // small records from the head: a late tick catches up at once
+    config.broadcast_readers=broadcast?4:0;
     config.zero_on_disconnect=release;
     if(outgoing)config.send_bytes=bytes;else config.receive_bytes=bytes;
     const int table=h.table(canvas,name);
@@ -1269,7 +1270,7 @@ void lay_head_transport(HouseBuild& h,NodusHeadlessGraph* canvas) {
     const auto av=word(dishes.empty()?masts.front():dishes.front(),"A/V antenna");
     head_stream(h,canvas,"Native head input",head_input_port,sizeof(NodusShellInputV2),false,false,false,true);
     h.cable("@Native head input.tcp_byte_stream:receive > @"+av+"/receiver.sdl_input:shell input v2",
-            cable_text(sizeof(NodusShellInputV2),2)+" empty wait");
+            cable_text(sizeof(NodusShellInputV2),16)+" empty wait");
     head_stream(h,canvas,"Native head display info",head_display_info_port,sizeof(NodusShellDisplayInfo),false,false,false,true);
     auto cameras=h.lines_of("map_view_rack");
     if(cameras.empty())throw std::runtime_error("Native device peer needs a camera");

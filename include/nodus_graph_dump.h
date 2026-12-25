@@ -293,6 +293,13 @@ struct GraphDump {
             for (const auto& p : u.ports) add(lists[2], "[" + std::to_string(p.contact) + "," + std::to_string(p.member) + "," + std::to_string(p.output) + "]");
             add(units, "[[" + std::to_string(u.table.canvas) + "," + std::to_string(u.table.module) + "],[" + lists[0] + "],[" + lists[1] + "],[" + lists[2] + "]]");
         }
+        // The graph compiling itself (TimingFusing): what is being done, for how long, and to which tables.
+        std::string fusing;
+        if (!snapshot.fusing.now.empty()) {
+            std::string members;
+            for (const auto& t : snapshot.fusing.members) add(members, "[" + std::to_string(t.canvas) + "," + std::to_string(t.module) + "]");
+            fusing = ",\"fusing\":{\"stage\":" + std::to_string(snapshot.fusing.stage) + ",\"for\":" + std::to_string(snapshot.fusing.seconds) + ",\"now\":" + json_text(snapshot.fusing.now) + ",\"tables\":[" + members + "]}";
+        }
         // This instance's kits (kit_records.h), as far as each has really got: the group, then a port each: [its table, out,
         // root linked, tensors across]. A kit of this instance also says "local" and its own table, in the group's canvas.
         std::string kits;
@@ -311,7 +318,7 @@ struct GraphDump {
         for (const auto& c : snapshot.copies)
             add(copies, "{\"name\":" + json_text(c.name) + ",\"stage\":" + std::to_string(c.stage) + ",\"rows\":" + std::to_string(c.libraries) + ",\"done\":" + std::to_string(c.done) +
                             ",\"built\":" + std::to_string(c.built) + ",\"child\":" + std::to_string(c.child) + ",\"pid\":" + std::to_string(c.pid) + ",\"said\":" + json_text(c.said) + "}");
-        out = {std::move(list), std::move(wires), looking + std::string(",\"groups\":[") + groups + "],\"units\":[" + units + "],\"kits\":[" + kits + "],\"copies\":[" + copies + "],\"joinable\":" +
+        out = {std::move(list), std::move(wires), looking + std::string(",\"groups\":[") + groups + "],\"units\":[" + units + "]" + fusing + ",\"kits\":[" + kits + "],\"copies\":[" + copies + "],\"joinable\":" +
                std::to_string(std::count_if(snapshot.tables.begin(), snapshot.tables.end(), [](const auto& t) { return (t.head.flags & timing_table_joinable) != 0; }))};
         return true;
     }
@@ -487,8 +494,8 @@ function summary(p){ return p.all.length+' tables, '+p.canvases.length+' canvase
   (p.checkpoint?' at '+p.checkpoint:'')+(p.ticks?' — '+p.ticks+' ticks':'')+
   (p.partial_topology?' — some topology unavailable':'')+lookingText(p); }
 // The cost of the measuring, already taken out of every table's time.
-function lookingText(p){ const l=p.looking; if(!l||!p.ticks) return '';
-  return ' — measuring took '+(1e6*l.s/p.ticks).toFixed(0)+' us a tick ('+(p.run>0?100*l.s/p.run:0).toFixed(2)+'% of the time), not counted in the tables, and '+(1e3*l.observe).toFixed(1)+' ms a reading, between ticks'; }
+function lookingText(p){ const l=p.looking, f=p.fusing, doing=f?' · FUSING ITSELF: '+fusingName(f):''; if(!l||!p.ticks) return doing;
+  return doing+' — measuring took '+(1e6*l.s/p.ticks).toFixed(0)+' us a tick ('+(p.run>0?100*l.s/p.run:0).toFixed(2)+'% of the time), not counted in the tables, and '+(1e3*l.observe).toFixed(1)+' ms a reading, between ticks'; }
 // Served by a running house's gateway: its readings, over and over. What the house gives counts from when the looking
 // began, so each picture is one sample less an earlier one: the last, or the one an average's length ago.
 function between(a,b){ const p=structuredClone(b); deduct(p,a);

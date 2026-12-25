@@ -30,6 +30,9 @@ function groupsOf(p){ if(p.budding) return p.budding; const out=[], take=(list,a
   const units=(list,at,inst)=>(list||[]).forEach(([u,ms,hs,ports])=>{ const of=x=>{ const c=p.canvases[x[0]+at]; return c&&c.tables[x[1]]; }, unit=of(u), ts=ms.map(of), holders=hs.map(of).filter(Boolean); if(!unit||ts.some(t=>!t)) return;
     const shell=ts.length>24||ts.some(t=>t.canvas!==ts[0].canvas); out.push({tables:ts,holders,ports:ports.map(([c,m,o])=>({contact:c,t:ts[m],out:!!o})),shell,inside:0,across:0,cables:ports.length,unit,to:'',moving:0,inst,key:shell?'unit:'+unit.key:ts.map(t=>t.key).sort().join('|')}); });
   units(p.units,0,null); (p.peers||[]).forEach((q,i)=>{ if(p.instances&&p.instances[i]) units(q.units,p.instances[i].at,p.instances[i].inst); });
+  // The tables being compiled into one row, as far as that has really got: a shell that is not closed yet, round tables that still run.
+  const forming=(f,at,inst)=>{ if(!f||!f.tables.length) return; const ts=f.tables.map(([c,m])=>{ const x=p.canvases[c+at]; return x&&x.tables[m]; }); if(ts.every(Boolean)) out.push({tables:ts,holders:[],ports:[],forming:f,inside:0,across:0,cables:0,unit:null,to:'',moving:0,inst,key:'forming:'+(inst?inst.name:'')}); };
+  forming(p.fusing,0,null); (p.peers||[]).forEach((q,i)=>{ if(p.instances&&p.instances[i]) forming(q.fusing,p.instances[i].at,p.instances[i].inst); });
   take(p.groups,0,null); (p.peers||[]).forEach((q,i)=>{ if(p.instances&&p.instances[i]) take(q.groups,p.instances[i].at,p.instances[i].inst); }); return p.budding=out; }
 // This instance's kits, each with the tables it clones and its ports: [table here, out, root linked, tensors across, root].
 // A root is one link between the two instances; it carries one input to the kit, one output back, or both.
@@ -67,10 +70,11 @@ function shellOf(g,p,lay,ball){ const strips=[], NL=180, NB=12, L0=-Math.PI/2, d
   // Its openings, one a cable: into it, out of it.
   g.ports.forEach(o=>{ const at=openingOf(p,lay,g.unit,o.contact); if(!at) return; const d=unitOf(plus(at.p,ball.c,-1)), side=unitOf(cross(d,Math.abs(d[2])<.9?[0,0,1]:[1,0,0])), up=cross(d,side), pts=[]; for(let k=0;k<=8;k++) pts.push(plus(plus(at.p,side,ball.r*.012*Math.cos(k*Math.PI/4)),up,ball.r*.012*Math.sin(k*Math.PI/4))); line(pts,1.02,1.18,o.out?AWAY:INTO,1.8); });
   // The one table that runs, tied to the shell where that is nearest.
-  const u=lay.leaf.get(g.unit.key).p, du=unitOf(plus(u,ball.c,-1)); let best=-2, near=null; for(let i=0;i<NL;i++) for(let j=0;j<NB;j++) if(on[i*NB+j]){ const q=put(L0+(i+.5)*dl,-BAND+(j+.5)*db), c=unitOf(plus(q,ball.c,-1)), dot=c[0]*du[0]+c[1]*du[1]+c[2]*du[2]; if(dot>best){ best=dot; near=q; } }
-  if(near){ const lift=plus(ball.c,du,R*1.02), pts=[]; for(let k=0;k<=BUDSTEPS;k++) pts.push(bend(u,lift,lift,near,k/BUDSTEPS)); line(pts,.95,1.18,GOLD,2.2); }
+  const u=g.unit?lay.leaf.get(g.unit.key).p:plus(ball.c,[0,0,1],ball.r), du=unitOf(plus(u,ball.c,-1)); let best=-2, near=null; for(let i=0;i<NL;i++) for(let j=0;j<NB;j++) if(on[i*NB+j]){ const q=put(L0+(i+.5)*dl,-BAND+(j+.5)*db), c=unitOf(plus(q,ball.c,-1)), dot=c[0]*du[0]+c[1]*du[1]+c[2]*du[2]; if(dot>best){ best=dot; near=q; } }
+  if(near&&g.unit){ const lift=plus(ball.c,du,R*1.02), pts=[]; for(let k=0;k<=BUDSTEPS;k++) pts.push(bend(u,lift,lift,near,k/BUDSTEPS)); line(pts,.95,1.18,GOLD,2.2); }
   const mid=near?plus(ball.c,unitOf(plus(near,ball.c,-1)),R*1.03):plus(ball.c,du,R);
-  return {g,strips,dots:[],mid,seat:mid,ink:GOLD,called:g.tables.length,name:g.tables.length+' tables run as one row, asleep inside'}; }
+  return {g,strips,dots:[],mid,seat:mid,ink:GOLD,called:g.tables.length,name:g.forming?fusingName(g.forming):g.tables.length+' tables run as one row, asleep inside'}; }
+const fusingFor=s=>s<60?s+' s':Math.floor(s/60)+' min '+s%60+' s', fusingName=f=>f.now+', '+fusingFor(f.for);
 // One bud's strips. `ball` is the sphere it grows on, `bed` the one it roots in or null.
 function budOf(g,p,lay,ball,bed){ let n=g.tables.length, called=n; const strips=[], at=(d,h)=>plus(ball.c,d,ball.r*(1+h)), ink=g.unit||g.kit&&g.kit.handed?GOLD:g.kit&&g.kit.stage===5?[150,150,160]:MINT;
   const strip=(a,b,c,d,b0,b1,col,w0,w1=w0,m=BUDSTEPS)=>{ const pts=[]; for(let i=0;i<=m;i++) pts.push(bend(a,b,c,d,i/m)); strips.push({pts,b0,b1,col,w0,w1}); };
@@ -116,7 +120,7 @@ function budsOf(p,lay){ const own=lay.root.own, balls=own&&own.length>1?own.map(
   const there=(i,test)=>{ const x=p.instances&&p.instances[i-1], t=x&&p.all.find(t=>t.inst===x.inst&&test(t)); return t?lay.leaf.get(t.key).p:null; }, worker=i=>there(i,t=>t.rows.some(r=>r.startsWith('nodus.row.worker')));
   kitsOf(p).forEach(g=>{ had.add(g.key); const i=named(g.kit.peer), to=i>0&&balls[i]?there(i,t=>t.name.endsWith('kit '+g.kit.name))||worker(i):null; g.kit.to=i>0?p.instances[i-1].inst.name:''; out.push(budOf(g,p,lay,balls[0],to?{...balls[i],to}:null)); });
   groupsOf(p).forEach(g=>{ if(had.has(g.key)) return; const ball=balls[Math.min(instOf(g),balls.length-1)];
-    if(g.shell){ out.push(shellOf(g,p,lay,ball)); return; }
+    if(g.shell||g.forming){ out.push(shellOf(g,p,lay,ball)); return; }
     if(g.unit){ const i=named(g.to), to=i>0&&balls[i]&&balls[i]!==ball?worker(i):null; out.push(budOf(g,p,lay,ball,to?{...balls[i],to}:null)); return; }
     const d=unitOf(g.tables.reduce((s,t)=>plus(s,unitOf(plus(lay.leaf.get(t.key).p,ball.c,-1))),[0,0,0])), mid=plus(ball.c,d,ball.r*1.07);
     out.push({g,strips:[],dots:[],mid,seat:mid,hint:true,ink:MINT,name:g.tables.length+(g.moving>0?' tables would do as one':' tables could be one, idle now')}); });
@@ -152,7 +156,7 @@ function budScene(gl,build){ const prog=gl.createProgram(); gl.attachShader(prog
       gl.bindBuffer(gl.ARRAY_BUFFER,vb); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ib); [[3,0],[3,3],[2,6],[4,8]].forEach(([n,o],i)=>{ gl.enableVertexAttribArray(at[i]); gl.vertexAttribPointer(at[i],n,gl.FLOAT,false,48,o*4); });
       runs.forEach(([from,n,b])=>{ if(!n) return; gl.uniform3fv(uni.stage,stage(b)); gl.uniform4fv(uni.flow,b.flow||[0,0,0,0]); gl.uniform3fv(uni.mid,b.mid); gl.uniform3fv(uni.seat,b.seat); gl.drawElements(gl.TRIANGLES,n,gl.UNSIGNED_INT,from*4); }); } }; }
 // How far a bud is drawn: as far as its kit has really got, and a step there shows here as growth. A unit is whole, then small.
-const settle=u=>{ u=Math.max(0,Math.min(1,u)); return u*u*(3-2*u); }, budWant=b=>b.g.copy?copyWant(b.g.copy):b.g.kit?(k=>k.stage===4?1:k.parts?(k.parts[1]<k.parts[0]?.04+.58*k.parts[1]/k.parts[0]:.7+.26*k.parts[2]/k.parts[0]):k.stage===3?.88:k.stage===2?.79:.7)(b.g.kit):b.g.unit?1:0;
+const settle=u=>{ u=Math.max(0,Math.min(1,u)); return u*u*(3-2*u); }, budWant=b=>b.g.copy?copyWant(b.g.copy):b.g.kit?(k=>k.stage===4?1:k.parts?(k.parts[1]<k.parts[0]?.04+.58*k.parts[1]/k.parts[0]:.7+.26*k.parts[2]/k.parts[0]):k.stage===3?.88:k.stage===2?.79:.7)(b.g.kit):b.g.forming?(b.g.forming.stage>=3?.8:b.g.forming.stage===2?.5:.2):b.g.unit?1:0;
 function budStage(b,now,calm){ const s=kept.buds.get(b.g.key), want=budWant(b); if(!s||calm) return [want,b.g.unit&&!b.g.shell?1:0];
   const dt=Math.max(0,Math.min(.25,(now-s.at)/1000)); s.at=now; s.shown+=Math.max(-dt*.4,Math.min(dt*.11,want-s.shown)); if(b.g.unit&&!b.g.shell&&s.shown>=1&&!s.unit) s.unit=now; return [s.shown,b.g.unit&&s.unit?settle((now-s.unit)/2500):0]; }
 const budMoving=(b,now,calm)=>{ const [g,u]=budStage(b,now,calm); return Math.abs(g-budWant(b))>1e-3||!!b.g.unit&&!b.g.shell&&u<1; };

@@ -10,6 +10,22 @@
 // nothing waits (port_empty.h), a row port the table waits on, a stack kept from run to run, a Returns row, several cables
 // on one port, and a cable that keeps its newest, sends only what changed or is unplugged. A row that exists only as built
 // code, with no source here, is called where it is: its place in the plan names it and the tool registry makes it.
+#if defined(_WIN32)
+// Rows that never include <windows.h> stand here behind rows that do. It comes once, first, and gives back the plain words
+// it takes: min, max, near, far, small.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <windows.h>
+#undef near
+#undef far
+#undef small
+#undef NEAR
+#undef FAR
+#define NEAR
+#define FAR
+#endif
 #include "tool_api.h"
 #include "port_empty.h"
 #include "table_flow.h"

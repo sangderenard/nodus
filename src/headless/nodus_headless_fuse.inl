@@ -15,7 +15,7 @@ std::string label_of(NodusHeadlessGraph* g, int32_t m) {
     return nodus_headless_get_module_desc(g, m, &d) ? std::string(d.label, strnlen(d.label, sizeof(d.label))) : std::string();
 }
 constexpr int32_t kRowPorts = GP_CANVAS_ROW_PORT_CONTACT_BASE, kRowStride = GP_CANVAS_ROW_PORT_STRIDE;
-constexpr int32_t kFuseForce = 1, kFuseFit = 2;                          // nodus_headless_fuse_group's flags
+constexpr int32_t kFuseForce = 1, kFuseFit = 2, kFusePastShift = 8;      // nodus_headless_fuse_group's flags
 struct FusePlace { NodusHeadlessGraph* canvas; int32_t module; bool operator==(const FusePlace&) const = default; };
 struct FusePlan {
     nodus::fused::Group group;
@@ -158,7 +158,8 @@ std::string read_fuse_table(const FusePlace& p, const std::filesystem::path& rep
             if (const auto& cannot = row_cannot(entry->library_path); !cannot.empty()) return ": " + std::string(id) + cannot;
         // Its source, if it is here and is what the running row was built from. Else the row is called as built.
         const auto source = own_source(*entry, repo);
-        if (!source.empty() && !as_built.count(source.lexically_relative(repo).generic_string())) row.source = source;
+        const bool cpp = source.extension() == ".cpp" || source.extension() == ".cc" || source.extension() == ".cxx";   // a Python row's source is no C++
+        if (cpp && !as_built.count(source.lexically_relative(repo).generic_string())) row.source = source;
         if (!row.source.empty() && look != Look::shape) {
             auto known = checked.find(entry->library_path);
             if (known == checked.end()) known = checked.emplace(entry->library_path, nodus::fused::source_differs(repo, entry->library_path, source)).first;
@@ -242,7 +243,12 @@ bool plan_fuse(NodusHeadlessGraph* home, const std::vector<FusePlace>& asked, co
         std::map<std::tuple<int32_t, int32_t, int32_t>, int32_t> votes;
         for (const auto& t : tables) ++votes[{t.mode, t.clock, t.skip}];
         if (votes.empty()) return no("none of the tables can be in one row");
-        const auto most = std::max_element(votes.begin(), votes.end(), [](const auto& a, const auto& b) { return a.second < b.second; })->first;
+        // `flags` may ask for the next setting after it, and so on: a graph that gained nothing from its largest group has others.
+        const int32_t past = (flags >> kFusePastShift) & 0xff;
+        if (past >= int32_t(votes.size())) return no("no more groups");
+        std::vector<std::pair<std::tuple<int32_t, int32_t, int32_t>, int32_t>> ranked(votes.begin(), votes.end());
+        std::stable_sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+        const auto most = ranked[size_t(past)].first;
         std::tie(plan.mode, plan.clock, plan.skip) = most;
         places.clear();
         std::vector<FuseTable> kept;
@@ -737,6 +743,20 @@ void see_units(NodusHeadlessGraph* top, const std::map<NodusHeadlessGraph*, int3
         }
     }
     s.units = top->units;
+    s.fusing = {};
+    if (top->fusing.now.empty()) return;
+    s.fusing.stage = top->fusing.stage; s.fusing.now = top->fusing.now;
+    s.fusing.seconds = uint32_t(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - top->fusing.since).count());
+    for (const auto& [canvas, module] : top->fusing.places)              // a canvas that is gone since is not asked
+        if (const auto at = ordinals.find(canvas); at != ordinals.end() && module < nodus_headless_get_module_count(canvas)) s.fusing.members.push_back({at->second, module});
+}
+// What the keeper is at, for whoever looks at the graph.
+void say_fusing(NodusHeadlessGraph* top, uint32_t stage, const std::string& now, const std::vector<FusePlace>* places = nullptr) {
+    auto& f = top->fusing;
+    if (f.now != now) f.since = std::chrono::steady_clock::now();
+    f.stage = stage; f.now = now;
+    if (places) { f.places.clear(); for (const auto& p : *places) f.places.emplace_back(p.canvas, p.module); }
+    else if (stage == nodus::canvas_hook::TimingFusing::none) f.places.clear();
 }
 
 // The canvas rows of `home`'s tree whose every table is stopped once `places` are: nothing is left in them to run. One with
@@ -783,8 +803,8 @@ int32_t say(char* out, int32_t capacity, const std::string& text, int32_t value)
 }
 }  // namespace
 
-extern "C" int32_t nodus_headless_fuse_group_source(NodusHeadlessGraph* g, NodusHeadlessGraph* const* canvases, const int32_t* modules, int32_t count,
-                                                    const char* repo, int32_t flags, char* out_source, int32_t capacity, char* said, int32_t said_capacity) {
+static int32_t write_group_source(NodusHeadlessGraph* g, NodusHeadlessGraph* const* canvases, const int32_t* modules, int32_t count, const char* repo, int32_t flags,
+                                  char* out_source, int32_t capacity, char* said, int32_t said_capacity, std::vector<FusePlace>* members) {
     FusePlan plan;
     std::string id, why;
     const std::string text = fuse_text(g, places_of(g, canvases, modules, count), repo, Look::whole, flags, plan, id, why);
@@ -800,7 +820,12 @@ extern "C" int32_t nodus_headless_fuse_group_source(NodusHeadlessGraph* g, Nodus
     why = std::to_string(plan.places.size()) + " tables, " + std::to_string(plan.group.rows.size()) + " rows of " + std::to_string(plan.group.sources.size()) + " sources, " + std::to_string(plan.called) + " called as built, " +
           std::to_string(plan.inside.size()) + " cables inside, " + std::to_string(plan.outer.size()) + " ports, " + std::to_string(plan.left.size()) + " left out";
     for (const auto& l : plan.left) why += "\n" + l.second;
+    if (members) *members = plan.places;
     return say(said, said_capacity, why, int32_t(plan.places.size()));
+}
+extern "C" int32_t nodus_headless_fuse_group_source(NodusHeadlessGraph* g, NodusHeadlessGraph* const* canvases, const int32_t* modules, int32_t count,
+                                                    const char* repo, int32_t flags, char* out_source, int32_t capacity, char* said, int32_t said_capacity) {
+    return write_group_source(g, canvases, modules, count, repo, flags, out_source, capacity, said, said_capacity, nullptr);
 }
 extern "C" int32_t nodus_headless_fuse_source(NodusHeadlessGraph* g, const int32_t* modules, int32_t count, const char* repo,
                                               char* out_source, int32_t capacity, char* error, int32_t error_capacity) {
@@ -1024,7 +1049,9 @@ int32_t lay_keeper(NodusHeadlessGraph* top, const std::string& settings, std::st
 int32_t run_fuse_request(NodusHeadlessGraph* g, const std::vector<NodusHeadlessGraph*>& tree, const nodus::canvas_hook::RequestHead& h,
                          const std::string& text, const uint8_t* data, std::string& said) {
     if (g->parent) { said = "ask the top canvas"; return -1; }
+    using Fusing = nodus::canvas_hook::TimingFusing;
     if (h.b == 4) {
+        if (!text.empty() || !g->fusing.now.empty()) say_fusing(g, h.a > 0 ? Fusing::built : Fusing::none, h.a > 0 ? text : std::string());   // a rest is nothing being done
         said = std::to_string(g->tick_id) + " " + std::to_string(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()) + " " +
                std::to_string(nodus::process_cpu_ns()) + " " + std::to_string((g->fuse_epoch << 32) + g->policy_generation);
         return 1;
@@ -1039,6 +1066,7 @@ int32_t run_fuse_request(NodusHeadlessGraph* g, const std::vector<NodusHeadlessG
     }
     if (h.b == 6) {
         if (text.empty()) { said = "which checkout"; return -1; }
+        say_fusing(g, Fusing::planned, "looks which tables can be one row");
         const auto rows = unchecked_sources(g, std::filesystem::absolute(text).lexically_normal());
         for (const auto& [library, source] : rows) said += library + "|" + source + "\n";
         return int32_t(rows.size());
@@ -1086,7 +1114,9 @@ int32_t run_fuse_request(NodusHeadlessGraph* g, const std::vector<NodusHeadlessG
     std::vector<char> why(1 << 18);
     if (h.b == 0 && !line.empty()) {
         char source[4096] = {};
-        const int32_t n = nodus_headless_fuse_group_source(home, canvases.data(), modules.data(), int32_t(modules.size()), line[0].c_str(), h.a, source, sizeof(source), why.data(), int32_t(why.size()));
+        std::vector<FusePlace> members;
+        const int32_t n = write_group_source(home, canvases.data(), modules.data(), int32_t(modules.size()), line[0].c_str(), h.a, source, sizeof(source), why.data(), int32_t(why.size()), &members);
+        if (n > 0) say_fusing(g, Fusing::compiling, "compiles " + std::to_string(n) + " tables into one row", &members);
         said = n > 0 ? std::string(source) + "\n" + why.data() : why.data();
         return n > 0 ? n : -1;
     }
@@ -1094,6 +1124,7 @@ int32_t run_fuse_request(NodusHeadlessGraph* g, const std::vector<NodusHeadlessG
     if (h.b == 1 && line.size() > 1) {
         const int32_t table = nodus_headless_fuse_group(home, canvases.data(), modules.data(), int32_t(modules.size()), line[0].c_str(), line[1].c_str(), h.a, why.data(), int32_t(why.size()));
         said = why.data();
+        if (table >= 0) g->fusing.places.clear();                      // they are a unit now
         if (table >= 0) said = std::to_string(std::find(tree.begin(), tree.end(), home) - tree.begin()) + "\n" + said;
         return table;
     }
@@ -1101,3 +1132,13 @@ int32_t run_fuse_request(NodusHeadlessGraph* g, const std::vector<NodusHeadlessG
     return -1;
 }
 }  // namespace
+
+extern "C" int32_t nodus_headless_fuse_itself(NodusHeadlessGraph* g, const char* repo, const char* builder, char* error, int32_t error_capacity) {
+    if (!g || !g->ctx || g->parent) return say(error, error_capacity, "a top canvas fuses itself", -1);
+    if (!repo || !*repo || !builder || !*builder) return say(error, error_capacity, "which checkout, and which row builder", -1);
+    // One that is there stays as it was saved: switched off, it stays off.
+    if (const int32_t table = module_by_label(g, kKeeperTable); table >= 0) return table;
+    std::string why;
+    const int32_t table = lay_keeper(g, std::string("nodus fuse keeper 1\nrepo ") + repo + "\nbuilder " + builder + "\n", why);
+    return table >= 0 ? table : say(error, error_capacity, why, -1);
+}

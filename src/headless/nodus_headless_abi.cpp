@@ -202,6 +202,7 @@ struct NodusHeadlessGraph {
     std::map<BuiltPlace, int32_t> policy_built;
     std::chrono::steady_clock::time_point policy_until{};   // and the time it ends, should the ticks themselves slow down
     uint64_t policy_deadline = 0, policy_generation = 0, policy_expired = 0;
+    struct { uint32_t stage = 0; std::string now; std::vector<std::pair<NodusHeadlessGraph*, int32_t>> places; std::chrono::steady_clock::time_point since{}; } fusing;   // what the keeper is at, for a reading (see_units)
     uint64_t units_laid = 0;             // how often a table was fused or taken apart
     std::array<uint64_t, 3> units_seen{};      // what `units` was read at
     std::vector<nodus::canvas_hook::TimingUnit> units;         // the fused tables as a reading gives them (see_units)

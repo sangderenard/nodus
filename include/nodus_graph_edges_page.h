@@ -194,7 +194,8 @@ function shapeOf(p,paths,scene){ const gold=goldOf(p), asleep=asleepOf(p), key=p
       if(s<STEPS){ const b=(i*N+s)*2; index.set([b,b+1,b+2,b+2,b+1,b+3],q); q+=6; } }); });
   scene.shape(v,index); return kept.shape={key,lay,curves,sleepers,deep,budKey:null,buds:[]}; }
 // The buds, made again when the groups change; one that was there goes on from where it was.
-function budding(p,scene,now){ const s=kept.shape, key=groupsOf(p).map(g=>g.key+(g.unit?'!':'')).join('\n')+'#'+kitsOf(p).map(g=>g.key+':'+g.kit.stage+g.kit.handed+g.kit.lifted+g.kit.ends.map(e=>e[2]).join('')).join('\n')+'#'+(p.copies||[]).map(c=>c.name+':'+c.stage+':'+c.done+':'+c.pid).join(','); // A kit's counts change with every reading, its shape does not: the bud keeps its strips and takes the new counts and words.
+function budding(p,scene,now){ const s=kept.shape, key=groupsOf(p).map(g=>g.key+(g.unit?'!':'')+(g.forming?g.tables.length+':'+g.forming.stage:'')).join('\n')+'#'+kitsOf(p).map(g=>g.key+':'+g.kit.stage+g.kit.handed+g.kit.lifted+g.kit.ends.map(e=>e[2]).join('')).join('\n')+'#'+(p.copies||[]).map(c=>c.name+':'+c.stage+':'+c.done+':'+c.pid).join(','); // A kit's counts change with every reading, its shape does not: the bud keeps its strips and takes the new counts and words.
+  if(s.budKey===key) groupsOf(p).filter(g=>g.forming).forEach(g=>{ const b=s.buds.find(x=>x.g.key===g.key); if(b){ b.g=g; b.name=fusingName(g.forming); } });
   if(s.budKey===key) kitsOf(p).forEach(g=>{ const b=s.buds.find(x=>x.g.kit&&x.g.key===g.key); if(b){ b.g.kit=g.kit; b.name=kitName(g.kit,b.called); } });
   if(s.budKey!==key){ s.budKey=key; s.buds=budsOf(p,s.lay); budsSeen(s.buds,now); scene.buds.shape(s.buds); } return s.buds; }
 // `peer`: the run this one is compared with, or null.
@@ -245,7 +246,7 @@ R"JS(  function overlay(){ stale=false; [o2,n2].forEach(g=>{ g.setTransform(dpr,
       n2.fillStyle='rgba('+mix(v[0]+(v[2]-v[0])*share,COST).map(Math.round).join(',')+','+(focus&&!near.has(t)?.14:(kept.shape.deep(t)?.5:1)*Math.max(.22,Math.min(1,.62+.5*q[2]))).toFixed(2)+')'; n2.beginPath(); n2.arc(q[0],q[1],r,0,7); n2.fill(); });
     // Mirrored tables, and each bud's own words.
     buds.forEach(b=>{ const [g,s]=budStage(b,overlay.now||performance.now(),calm), at=q=>q.map((v,i)=>v+(b.seat[i]+(v-b.mid[i])*.26-v)*s), hot=!focus||focus.table&&(b.g.unit===focus.table||b.g.tables.includes(focus.table)); if(!hot) return;
-      n2.fillStyle=css(b.ink||MINT); b.dots.forEach(d=>{ if(d.born>g) return; const q=seen(at(d.p)); n2.beginPath(); n2.arc(q[0],q[1],2.4-1.2*s,0,7); n2.fill(); }); if((b.hint||g>=.62)&&(b.g.unit||b.g.kit||b.g.copy||focus||buds.length<=4)){ const q=seen(b.g.unit?b.seat:b.dots.length?b.mid:b.seat); label(b.name,q[0],q[1]-14,true,false); } });
+      n2.fillStyle=css(b.ink||MINT); b.dots.forEach(d=>{ if(d.born>g) return; const q=seen(at(d.p)); n2.beginPath(); n2.arc(q[0],q[1],2.4-1.2*s,0,7); n2.fill(); }); if((b.hint||b.g.forming||g>=.62)&&(b.g.unit||b.g.kit||b.g.copy||b.g.forming||focus||buds.length<=4)){ const q=seen(b.g.unit?b.seat:b.dots.length?b.mid:b.seat); label(b.name,q[0],q[1]-14,true,false); } });
     // The canvases' own names where their branches begin, the larger first; then the tables' where there is room.
     if(!focus){ const heads=[]; (function find(x){ if(x.kids){ if(x.holder) heads.push(x); x.kids.forEach(find); } })(root);
       heads.sort((a,b)=>!!b.slice-!!a.slice||b.size-a.size).forEach(x=>{ const q=seen(x.p); if(x.slice||Math.sqrt(x.size)*room>=70) label(x.holder.name.split('/').pop().slice(0,28),q[0],q[1],true,x.slice); }); }
@@ -346,7 +347,7 @@ R"JS(  // What is held can be changed: a table's running, or a path's contract w
     const sources=ts=>{ if(!kept.mayEdit) return; const ids=[...new Set(ts.flatMap(t=>t.rows).filter(r=>!['IN','OUT','row'].includes(r)).map(r=>r.replace(/_ver_[^]*$/,'')))]; if(!ids.length) return; const l=add('span','Source '); ids.forEach(r=>{ const a=document.createElement('a'); a.textContent=r; a.href='/graph/row?id='+encodeURIComponent(r); a.target='_blank'; a.style.cssText='color:#8cf;margin-right:8px'; l.append(a); }); };
     const place=t=>({canvas:t.canvas,module:t.index,name:t.name}), group=t=>({...place(t),inside:kept.inside,ends:kept.side});
     // A kit (kit_records.h): the group this table is in, made one row for a linked instance, planted, handed over, taken back.
-    const kitTools=t=>{ const mine=kitsOf(p).find(k=>k.tables.includes(t)), could=!mine&&groupsOf(p).find(g=>!g.inst&&!g.unit&&g.tables.includes(t)); if(!mine&&!could) return;
+    const kitTools=t=>{ const mine=kitsOf(p).find(k=>k.tables.includes(t)), could=!mine&&groupsOf(p).find(g=>!g.inst&&!g.unit&&!g.forming&&g.tables.includes(t)); if(!mine&&!could) return;
       const l=add('span',mine?'Kit '+mine.kit.name.slice(0,8)+': ':'Its group of '+could.tables.length+': '), say=x=>again(x.error||(x.waiting?x.waiting:'')); l.style.color=mine&&mine.kit.handed?'#ffc43e':'#b0f0cc';
       if(mine){ const k=mine.kit, act=(text,what)=>{ add('button',text).onclick=async()=>say(await kitPost({do:what,link:k.worker||kept.kitLink||'',kit:k.name})); };
         if(k.stage===4&&!k.handed) act('Hand it over','hand'); if(k.handed) act('Take it back','back'); if(!k.lifted) act('Take back and lift','lift'); return; }

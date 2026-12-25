@@ -65,7 +65,11 @@ struct Reading {
         std::vector<int> holders;
         std::vector<Port> ports;
         bool shell{};
+        // Tables being compiled into one row, as far as that has really got (TimingFusing): they still run.
+        int forming{}, seconds{};
+        std::string now;
         std::string key() const {
+            if (forming) return "forming:" + std::to_string(inst);
             if (shell) return "unit:" + std::to_string(unit);
             auto sorted = tables;
             std::sort(sorted.begin(), sorted.end());
@@ -186,6 +190,12 @@ inline Reading read(const nodus::canvas_hook::TimingSnapshot& s) {
         is.shell = is.tables.size() > 24 || std::any_of(u.members.begin(), u.members.end(), [&](const auto& t) { return t.canvas != u.members[0].canvas; });
         is.unit = at(u.table.canvas, u.table.module); is.cables = int(u.ports.size());
         out.groups.push_back(std::move(is));
+    }
+    if (!s.fusing.members.empty()) {
+        Reading::Unit u;
+        for (const auto& t : s.fusing.members) u.tables.push_back(at(t.canvas, t.module));
+        u.forming = int(s.fusing.stage); u.seconds = int(s.fusing.seconds); u.now = s.fusing.now;
+        out.groups.push_back(std::move(u));
     }
     for (const auto& f : nodus::graph_cluster::found_in(s)) {
         Reading::Unit u;

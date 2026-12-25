@@ -317,13 +317,17 @@ NODUS_HEADLESS_API int32_t nodus_headless_unfuse_tables(NodusHeadlessGraph* g, i
 // with count 0, every table from `g` down. The canvases' tables stand still while it is done, and what waits in the cables
 // goes with them, in and, when they are taken apart, out again. flags: 1 force, tables whose run settings, guards or
 // thinned-out cables differ are taken as the one row runs them; 2 fit, a table that cannot be in one is left out and runs
-// on, and `said` names each and why, a line each. A canvas row all of whose tables went is stopped with them.
+// on, and `said` names each and why, a line each. A canvas row all of whose tables went is stopped with them. One row runs
+// by one run setting, the commonest; flags >> 8 (0 to 255) asks for the next commonest, and so on.
 // fuse_group_source: how many tables are in the source it wrote, 0 with why. fuse_group: the new table's index, -1 with why.
 NODUS_HEADLESS_API int32_t nodus_headless_fuse_group_source(NodusHeadlessGraph* g, NodusHeadlessGraph* const* canvases, const int32_t* modules,
                                                             int32_t count, const char* repo, int32_t flags, char* out_source, int32_t capacity,
                                                             char* said, int32_t said_capacity);
 NODUS_HEADLESS_API int32_t nodus_headless_fuse_group(NodusHeadlessGraph* g, NodusHeadlessGraph* const* canvases, const int32_t* modules, int32_t count,
                                                      const char* repo, const char* library, int32_t flags, char* error, int32_t error_capacity);
+// The canvas compiles itself and rests as few rows (module_library/source/tools/fuse_keeper.cpp): lays the table that does it,
+// or leaves the one that is there as it was saved. The table's index, -1 with why.
+NODUS_HEADLESS_API int32_t nodus_headless_fuse_itself(NodusHeadlessGraph* g, const char* repo, const char* builder, char* error, int32_t error_capacity);
 // Kits (include/kit_records.h): a group of tables of one canvas, compiled as one row as above, that the instance at the far
 // end of `link_id` lays and runs as a table of its own. `link_id` is a link this instance offers over a hub, whose far end
 // is cabled to a row worker (nodus_headless_offer_rows): the kit's source travels there and is built for that processor.
