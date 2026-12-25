@@ -53,9 +53,17 @@ struct PhotoUnit {
     std::array<double, 3> at{};
     double yaw{};
 };
+// The floor cord of one of those units (studio_cord lines): the pose numbers of its two links, and how it was built.
+struct PhotoCord {
+    std::string unit;
+    std::array<std::int32_t, 2> poses{};
+    std::array<double, 3> anchor{}, foot{}, elbow{};
+    double length{};
+};
 struct PhotoDeskSettings {
     std::vector<PhotoSubject> subjects;
     std::vector<PhotoUnit> units;
+    std::vector<PhotoCord> cords;
     std::array<double, 13> room{};                    // photo_room: floor, ceiling, left, right, back, front, stage x z, table height width depth, aside x z
     std::array<double, 5> lens{};                     // photo_lens: shortest, longest, gate width, gate height, nearest
     std::int32_t head{};                              // the studio camera among the camera rack's heads
@@ -64,20 +72,22 @@ struct PhotoDeskSettings {
     static constexpr std::uint32_t kMagic = house::magic("HPHD");
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        if (!house::open_settings(w, kMagic, 1) || !w(std::uint64_t(subjects.size())).ok) return false;
+        if (!house::open_settings(w, kMagic, 2) || !w(std::uint64_t(subjects.size())).ok) return false;
         for (const auto& s : subjects) {
             w(s.name)(s.title)(s.side)(s.yaw)(s.middle)(s.half)(s.low)(s.high)(std::uint64_t(s.parts.size()));
             for (const auto& [first, count] : s.parts) w(first)(count);
         }
         w(std::uint64_t(units.size()));
         for (const auto& u : units) w(u.name)(u.pose)(u.at)(u.yaw);
+        w(std::uint64_t(cords.size()));
+        for (const auto& c : cords) w(c.unit)(c.poses)(c.anchor)(c.foot)(c.elbow)(c.length);
         return w(room)(lens)(head)(eye)(direction).ok;
     }
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
         PhotoDeskSettings s;
         std::uint64_t count{};
-        if (!house::open_settings(r, kMagic, 1) || !r(count).ok || count > house::Reader::kMaxCount) return false;
+        if (!house::open_settings(r, kMagic, 2) || !r(count).ok || count > house::Reader::kMaxCount) return false;
         s.subjects.resize(std::size_t(count));
         for (auto& x : s.subjects) {
             std::uint64_t runs{};
@@ -88,6 +98,9 @@ struct PhotoDeskSettings {
         if (!r(count).ok || count > house::Reader::kMaxCount) return false;
         s.units.resize(std::size_t(count));
         for (auto& u : s.units) r(u.name)(u.pose)(u.at)(u.yaw);
+        if (!r(count).ok || count > house::Reader::kMaxCount) return false;
+        s.cords.resize(std::size_t(count));
+        for (auto& c : s.cords) r(c.unit)(c.poses)(c.anchor)(c.foot)(c.elbow)(c.length);
         if (!r(s.room)(s.lens)(s.head)(s.eye)(s.direction).ok) return false;
         *this = std::move(s);
         return true;

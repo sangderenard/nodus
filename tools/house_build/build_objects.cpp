@@ -1107,6 +1107,12 @@ void lay_photo_desk(HouseBuild& h) {
     }
     if (desk.head < 0) throw invalid("studio camera");
     if (desk.units.empty()) throw invalid("studio");
+    for (auto& line : h.lines_of("studio_cord")) {
+        auto& c = desk.cords.emplace_back();
+        line >> std::quoted(c.unit) >> c.poses[0] >> c.poses[1];
+        for (auto* v : {&c.anchor, &c.foot, &c.elbow}) for (double& x : *v) line >> x;
+        if (!(line >> c.length) || !(c.length > 0.) || c.poses[0] <= 0 || c.poses[1] <= 0) throw invalid("cord of " + c.unit);
+    }
 
     const auto slash = board.rfind('/');
     if (slash == std::string::npos) throw std::runtime_error(board + " names no machine");

@@ -51,6 +51,7 @@ public:
         drop();
         stands_.clear();
         for (const auto& u : s_.units) if (u.pose > 0) stands_[u.pose] = kAsBuilt;
+        for (const auto& c : s_.cords) for (const int pose : c.poses) stands_[pose] = kAsBuilt;
         chosen_ = 0;
         series_ = waiting_ = false;
         picture_ = {};
@@ -184,6 +185,17 @@ private:
         for (const auto& u : s_.units) if (u.name == name) return &u;
         return nullptr;
     }
+    // Each floor cord bends to where its stand's foot went.
+    void trail_cords() {
+        for (const auto& c : s_.cords) {
+            const auto* u = unit(c.unit);
+            const auto at = u ? stands_.find(u->pose) : stands_.end();
+            if (at == stands_.end() || at->second == kAsBuilt) continue;
+            const auto poses = studio_set::cord_poses({c.anchor, c.foot, c.elbow, c.length}, studio_set::moved(at->second, c.foot),
+                                                      {s_.room[2], s_.room[4]}, {s_.room[3], s_.room[5]});
+            for (std::size_t i = 0; i < 2; ++i) stands_[c.poses[i]] = poses[i];
+        }
+    }
     // Sends every unit its place; one that is there already is sent nothing.
     void send_stands(const std::map<int, Pose>& before) {
         for (const auto& [pose, matrix] : stands_)
@@ -216,6 +228,7 @@ private:
         move_stand("camera", studio_set::pose_between({s_.eye, built_yaw}, set.camera));
         for (const auto& [name, to] : {std::pair{"key_left", set.lamp_left}, std::pair{"key_right", set.lamp_right}})
             if (const auto* head = unit(std::string(name) + "_head")) move_stand(name, studio_set::pose_between({head->at, head->yaw}, to));
+        trail_cords();
         send_stands(before);
         camera_ = {set.camera.at[0], set.camera.at[1], set.camera.at[2], 0., 0., -1., double(s_.head)};
 

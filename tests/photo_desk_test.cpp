@@ -290,9 +290,29 @@ void lamps() {
     StudioLightsSettings kept;
     assert(kept.deserialize(in) && kept.lamps[0].level == 0. && kept.lamps[1].level == .125);
 }
+
+// A floor cord's links stay joined, at its outlet, at the elbow and at the foot, wherever the stand goes.
+void cords() {
+    using namespace studio_set;
+    const auto elbow_at = [](const Vec3& a, const Vec3& b, double l) {
+        const double x = b[0] - a[0], z = b[2] - a[2], d = std::hypot(x, z), out = std::sqrt(l * l - .25 * d * d);
+        return Vec3{a[0] + .5 * x - z / d * out, a[1], a[2] + .5 * z + x / d * out};
+    };
+    Cord c{{1., 0., 1.}, {4., 0., 2.}, {}, 2.5};
+    c.elbow = elbow_at(c.anchor, c.foot, c.length);
+    const auto same = [](const Vec3& a, const Vec3& b) { return std::hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]) < 1e-9; };
+    for (const Vec3 foot : {c.foot, Vec3{2., 0., 4.}, Vec3{5., 0., -1.5}, Vec3{1.2, 0., 1.}}) {
+        const auto [a, b] = cord_poses(c, foot, {-9., -9.}, {9., 9.});
+        assert(same(moved(a, c.anchor), c.anchor) && same(moved(a, c.elbow), moved(b, c.elbow)) && same(moved(b, c.foot), foot));
+    }
+    // With no room on the side it was built on, the elbow is on the other.
+    const auto [a, b] = cord_poses(c, c.foot, {-9., -9.}, {9., c.elbow[2] - .1});
+    assert(moved(a, c.elbow)[2] < c.elbow[2] - .1 && same(moved(a, c.elbow), moved(b, c.elbow)) && same(moved(b, c.foot), c.foot));
+}
 }  // namespace
 
 int main() {
+    cords();
     lamps();
     pictures();
     one_picture();
