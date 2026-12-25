@@ -1,5 +1,11 @@
 # Timing is on loan
 
+**QUARANTINED, unbuilt.** Owner, 2026-12-25: "graph timing is a mess i want it quarantined until it proves something". This
+stays on `claude/timing-withdraws`: not merged, not pushed, not in the house or a clone of it. What follows says what it is
+meant to do; none of it has been shown. The proof asked for, in one table with the misses in it (`tests/edge_meter_test.cpp`):
+counts that add up where the true numbers are known (taken, overwritten, waiting, no reader), and the cost with timing off, on
+and off again, the two off runs matching.
+
 Owner, 2026-12-25: the timing system is not to be on all the time, nor to change the timing of what it looks at; it is to
 withdraw completely, and its looks are to be spaced out.
 
