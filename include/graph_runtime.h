@@ -24,6 +24,7 @@
 // MouseListener/KeyboardListener/StackDisplay tool kinds -- meaningful only
 // with a live canvas, not a graph-execution concern in the headless sense).
 
+#include "clock_source.h"
 #include "row_guard.h"
 #include "row_batch.h"
 #include "row_process.h"
@@ -88,7 +89,8 @@ public:
     std::vector<int> module_skip;
     std::vector<int> module_exec_skip_count;
     std::vector<int> module_exec_mode;
-    std::vector<int> module_free_clock;   // when a Free table runs: 0 as its ports allow, 1 each frame, else a period in us
+    std::vector<int> module_free_clock;   // when a Free table runs: 0 as its ports allow, 1 each frame, a period in us, or linked when negative
+    std::vector<std::shared_ptr<const nodus::ClockSource>> module_clock_source;   // what a linked one follows now; null: its own canvas's frames
     // Explicit row-stack/FIFO transfer policy. FIFO type metadata never
     // selects this policy implicitly.
     std::vector<ModuleStackContract> module_stack_contract;

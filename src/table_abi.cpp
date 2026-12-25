@@ -62,3 +62,12 @@ bool gp_table_watch_fifo(GP_TableContext* table, int edge, bool writer,
     fifo.impl->watch(writer,wake);
     return true;
 }
+
+// The packets ever written to a FIFO.
+bool gp_table_fifo_written(GP_TableContext* table, int edge, uint64_t& out) {
+    if (!table || edge<0 || size_t(edge)>=table->edge_fifos.size()) return false;
+    const auto& fifo=table->edge_fifos[size_t(edge)];
+    if (!fifo.impl || !fifo.impl->configured) return false;
+    out=fifo.impl->write_seq.load(std::memory_order_acquire);
+    return true;
+}

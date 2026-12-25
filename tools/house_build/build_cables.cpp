@@ -215,7 +215,7 @@ void interactive_tables(HouseBuild& h, NodusHeadlessGraph* g) {
 void recording_path_policy(HouseBuild& h) {
     if (!h.has("map_video_lab_vcr") || !h.has("map_video_matrix")) return;
     using Table = std::pair<NodusHeadlessGraph*,int>;
-    std::set<Table> scheduled, polling, decision;
+    std::set<Table> scheduled, polling, decision, own;   // `own`: runs Free as it was laid, since in the tick a picture on the card would hold the whole house
     std::vector<NodusHeadlessGraph*> canvases;
     const auto raster=h.raster_board();
     const auto visit=[&](auto&& self,NodusHeadlessGraph* g)->void {
@@ -223,7 +223,7 @@ void recording_path_policy(HouseBuild& h) {
         for(int m=0;m<nodus_headless_get_module_count(g);++m) {
             char identity[1024]{};
             nodus_headless_module_identity(g,m,identity,sizeof(identity));
-            if(!raster.empty() && raster==identity)scheduled.emplace(g,m);
+            if(!raster.empty() && raster==identity){scheduled.emplace(g,m);own.emplace(g,m);}
             for(int r=0;r<nodus_headless_get_module_row_count(g,m);++r) {
                 GP_CanvasModuleRowInfo info{};char id[512]{};
                 if(nodus_headless_get_module_row(g,m,r,&info,id,sizeof(id))) {
@@ -235,6 +235,8 @@ void recording_path_policy(HouseBuild& h) {
                         tool=="panorama_places";
                     if(capture || session || tap || archive || tool=="render_timing_card" || tool=="rack_camera" || tool=="walk_collide")polling.emplace(g,m);
                     if(session)decision.emplace(g,m);
+                    // In the tick each of these would add a tick to every picture: the plan, its poses and the board that orders it.
+                    if(tool=="nodus.tensor.state.library" || tool=="archive_library_session" || tool=="rack_filter" || tool=="rack_pose" || tool=="phong_resolve")own.emplace(g,m);
                     if(capture || session || tap || archive || tool=="render_timing_card" || tool=="walk_collide" ||
                        tool=="rack_camera" || tool=="rack_pose" || tool=="rack_filter" ||
                        tool=="nodus.studio.geometry.sampled_visibility" || tool=="phong_resolve" ||
@@ -264,7 +266,7 @@ void recording_path_policy(HouseBuild& h) {
             // be available. Other work is polled on that existing clock.
             if(!decision.contains(to) || existing!=nodus::kPortEmptyWait)input=nodus::kPortEmptySkip;
         }
-        path.push_back({owner,index,wire,source&&target?0:-1,input,source?0:-2,target?0:-2});
+        path.push_back({owner,index,wire,source&&target?0:-1,input,source&&!own.contains(from)?0:-2,target&&!own.contains(to)?0:-2});
     };
     for(auto* g:canvases)for(int e=0;e<nodus_headless_get_edge_count(g);++e) {
         GP_CanvasEdgeDesc edge{};int type{};

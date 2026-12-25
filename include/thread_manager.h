@@ -1,5 +1,6 @@
 #pragma once
 
+#include "clock_source.h"
 #include "row_guard.h"
 #include "row_batch.h"
 #include <atomic>
@@ -136,6 +137,7 @@ inline ToolStackSpec module_tool_stack_spec(ModuleToolKind tool) {
 
 class ThreadManager {
 public:
+    const std::shared_ptr<nodus::TickPulse>& frames() const { return frames_; }
     enum class Mode : int32_t {
         FreeSpinning = 0,
         Scheduled = 1,
@@ -163,6 +165,7 @@ public:
             int32_t exec_skip_count = 0; // number of frames to skip between executions (0 = every frame)
             ExecMode exec_mode = ExecMode::Pooled;
             int32_t free_clock = 0;      // a Free table's clock (canvas_abi.h gp_canvas_set_module_free_clock)
+            std::shared_ptr<const nodus::ClockSource> clock_source;   // what a linked clock follows
             ModuleStackContract stack_contract = ModuleStackContract::Opaque;
             uint8_t stack_loopback = 0;  // 1 = the table keeps its stack from tick to tick (GraphRuntime)
             uint8_t empty_input = 0;     // scheduled tick, an empty input edge: 0 = reads zero, 1 = the table waits
@@ -400,14 +403,17 @@ private:
     std::shared_ptr<TickRequest> free_request_;
     // A new time slice does not change a Free lane's wiring or thread ownership.
     std::atomic<double> free_dt_{0.0};
-    // Frames for the Free tables on the frame clock: how many ticks, and the sum of their dt. Written by the manager
-    // thread each tick, only while such a table runs; the tables sleep between frames.
-    std::atomic<uint64_t> free_frames_{0};
-    std::atomic<double> free_frame_time_{0.0};
-    std::vector<std::shared_ptr<std::atomic<uint64_t>>> free_frame_wakes_;
-    // Per module, the frame time a frame-clocked table has been given; negative: not on the frame clock. A worker
-    // writes its own slot, the manager reads them with the workers joined.
-    std::vector<double> free_served_;
+    // This canvas's ticks, for the Free tables that follow them, here or in another canvas.
+    std::shared_ptr<nodus::TickPulse> frames_ = std::make_shared<nodus::TickPulse>();
+    // Per module, what a table that follows a clock has been given of it. A worker writes its own slot, the manager
+    // reads them with the workers joined.
+    struct FreeServed {
+        nodus::ClockSource source;
+        uint64_t count = 0;
+        double time = 0.0;
+        std::chrono::steady_clock::time_point at{};
+    };
+    std::vector<FreeServed> free_served_;
     struct FreePeriod { std::chrono::steady_clock::time_point last{}, next{}; };
     std::vector<FreePeriod> free_periods_;           // each table with a period of its own: when it last ran and is next due, kept across a restart of the workers
     // Ends the sleep of the tables on a period of their own.

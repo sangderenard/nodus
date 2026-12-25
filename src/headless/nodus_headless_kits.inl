@@ -718,6 +718,7 @@ extern "C" int32_t nodus_headless_plant_canvas_kit(NodusHeadlessGraph* g, int32_
         kit.ends.push_back(end); kit.plan.ports.push_back(port);
     }
     nodus_headless_get_module_exec_mode(g, module, &kit.plan.mode); nodus_headless_get_module_free_clock(g, module, &kit.plan.clock); nodus_headless_get_module_exec_skip_count(g, module, &kit.plan.skip);
+    if (kit.plan.clock < 0) kit.plan.clock = 1;      // what a linked clock follows stays here
 
     int32_t planter = planter_of(top, link);
     if (const std::string taker = link_taker(top, link, planter); !taker.empty()) return fail("link " + link + " already answers to \"" + taker + "\"");
@@ -810,7 +811,8 @@ extern "C" int32_t nodus_headless_plant_kit(NodusHeadlessGraph* g, const int32_t
         kit.ends.push_back(end);
         kit.plan.ports.push_back({o.output, root_link(kit.key, o.output ? outs++ : ins++), 64});
     }
-    kit.plan.state = plan.state; kit.plan.mode = plan.mode; kit.plan.clock = plan.clock; kit.plan.skip = plan.skip;
+    kit.plan.state = plan.state; kit.plan.mode = plan.mode; kit.plan.clock = plan.clock < 0 ? 1 : plan.clock;   // what a linked clock follows stays here
+    kit.plan.skip = plan.skip;
     const auto undone = [&](const std::string& text) { if (!local) close_roots(g, kit.key, std::max(ins, outs)); return fail(text); };
     if (!local && !open_roots(g, top, kit.key, std::max(ins, outs), how, why)) return undone(why);
     held_kits.kits.push_back(kit);

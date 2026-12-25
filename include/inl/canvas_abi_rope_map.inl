@@ -1201,6 +1201,7 @@ static void canvas_destroy_module(GP_CanvasContextImpl* ctx, int module_idx) {
     erase_at(ctx->graph->module_empty_input);
     erase_at(ctx->module_exec_skip_count);
     erase_at(ctx->graph->module_free_clock);
+    erase_at(ctx->graph->module_clock_source);
     erase_at(ctx->graph->module_guard);
     erase_at(ctx->graph->module_batch);
     erase_at(ctx->graph->module_stress);
@@ -6593,11 +6594,26 @@ extern "C" int gp_canvas_get_module_exec_mode(GP_CanvasContext* ctx_, int module
 extern "C" int gp_canvas_set_module_free_clock(GP_CanvasContext* ctx_, int module_idx, int clock) {
     auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
     if (!ctx || !ctx->graph || module_idx < 0 || module_idx >= static_cast<int>(ctx->modules.size()) ||
-        (clock != 0 && clock != 1 && (clock < 100 || clock > 10000000))) return 0;
+        (clock > 1 && (clock < 100 || clock > 10000000))) return 0;
     auto& clocks = ctx->graph->module_free_clock;
     if (module_idx >= static_cast<int>(clocks.size())) clocks.resize(static_cast<size_t>(module_idx) + 1, 0);
     clocks[static_cast<size_t>(module_idx)] = clock;
     return 1;
+}
+
+bool gp_canvas_set_clock_source(GP_CanvasContext* ctx_, int module_idx, const nodus::ClockSource* source) {
+    auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!ctx || !ctx->graph || module_idx < 0 || module_idx >= static_cast<int>(ctx->modules.size())) return false;
+    auto& all = ctx->graph->module_clock_source;
+    if (module_idx >= static_cast<int>(all.size())) all.resize(static_cast<size_t>(module_idx) + 1);
+    auto& now = all[static_cast<size_t>(module_idx)];
+    if (source ? !now || *now != *source : now != nullptr) now = source ? std::make_shared<const nodus::ClockSource>(*source) : nullptr;
+    return true;
+}
+
+std::shared_ptr<nodus::TickPulse> gp_canvas_ticks(GP_CanvasContext* ctx_) {
+    auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    return ctx && ctx->thread_mgr ? ctx->thread_mgr->frames() : nullptr;
 }
 
 extern "C" int gp_canvas_get_module_free_clock(GP_CanvasContext* ctx_, int module_idx, int* out_clock) {

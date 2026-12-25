@@ -706,7 +706,9 @@ int gp_canvas_get_module_exec_mode(GP_CanvasContext* ctx, int module_idx, int* o
 // Number of execution opportunities skipped between runs of this table. Zero runs every time.
 // A Free table's clock. 0 (the default): it runs as its ports allow, with the last tick's dt. 1: once per frame (tick)
 // of the canvas once its ports allow, with the time of every frame since its last run, so no frame's dt is lost or
-// counted twice. 100..10000000: its own period in microseconds, with the time passed since its last run. A clocked
+// counted twice. 100..10000000: its own period in microseconds, with the time passed since its last run. Negative: it is
+// linked, and follows what gp_canvas_set_clock_source last gave it (clock_source.h): another canvas's ticks, or the
+// packets of a FIFO. Its skip count makes it every few of them. A clocked
 // table sleeps between runs. No effect in the other modes.
 int gp_canvas_set_module_free_clock(GP_CanvasContext* ctx, int module_idx, int clock);
 int gp_canvas_get_module_free_clock(GP_CanvasContext* ctx, int module_idx, int* out_clock);

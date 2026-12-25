@@ -1,4 +1,5 @@
 // Winsock headers must precede anything that may pull in <windows.h>.
+#include "clock_source.h"
 #include "contract_port_canvas.h"
 #include "contract_negotiator_registry.h"
 #include "canvas_file_records.h"
@@ -199,6 +200,14 @@ struct NodusHeadlessGraph {
     // At the top of a tree: what each setting a policy has changed was when the graph was built, by the setting's kind
     // and its place, which hold across a save and an edit of the graph. A setting that is back is not here.
     using BuiltPlace = std::tuple<int32_t, std::string, int32_t, std::string, int32_t>;
+    // What linked clocks follow, by place, so it holds across a save and an edit of the graph. A table's clock is
+    // -(kClockLink + its number here): the table holding a canvas for that canvas's ticks (contact -1; none: the top's
+    // own), or a table and its contact for the FIFO that ends or begins there.
+    struct ClockLink { std::string place; int32_t contact = -1; bool operator==(const ClockLink&) const = default; };
+    static constexpr int32_t kClockLink = 16;
+    std::vector<ClockLink> clock_links;
+    std::vector<std::pair<NodusHeadlessGraph*, int32_t>> linked_clocks;    // the tables that have one now
+    uint64_t linked_epoch = ~0ull;
     std::map<BuiltPlace, int32_t> policy_built;
     std::chrono::steady_clock::time_point policy_until{};   // and the time it ends, should the ticks themselves slow down
     uint64_t policy_deadline = 0, policy_generation = 0, policy_expired = 0;
@@ -1396,6 +1405,9 @@ extern "C" int32_t nodus_headless_unshift_table(NodusHeadlessGraph* g, int32_t s
     return 1;
 }
 
+static NodusHeadlessGraph* held_canvas(NodusHeadlessGraph* g, int32_t module);
+bool gp_canvas_set_clock_source(GP_CanvasContext* ctx, int module_idx, const nodus::ClockSource* source);
+std::shared_ptr<nodus::TickPulse> gp_canvas_ticks(GP_CanvasContext* ctx);
 #include "nodus_headless_fuse.inl"
 
 extern "C" int32_t nodus_headless_share_graph(NodusHeadlessGraph* g, const char* link_id) {
@@ -1796,7 +1808,7 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
                     std::fprintf(stderr, "nodus_headless_load_file: malformed record: %s\n", line.c_str());
                     return 0;
                 }
-                trailer_free_clocks.emplace_back(module + base, clock);
+                trailer_free_clocks.emplace_back(module + base, base && clock < 0 ? 1 : clock);   // a link is one of the file's own
             } else if (tag == "EDGE_DELAY") {
                 EdgeDelay d{};
                 if (!(ss >> d.desc.a_module >> d.desc.a_contact_idx >> d.desc.b_module >> d.desc.b_contact_idx >>
@@ -1825,6 +1837,13 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
                 c.desc.a_module += base;
                 c.desc.b_module += base;
                 trailer_edge_contracts.push_back(std::move(c));
+            } else if (tag == "CLOCK_LINK") {
+                NodusHeadlessGraph::ClockLink link;
+                if (!(ss >> std::quoted(link.place) >> link.contact)) {
+                    std::fprintf(stderr, "nodus_headless_load_file: malformed record: %s\n", line.c_str());
+                    return 0;
+                }
+                if (!base) g->clock_links.push_back(std::move(link));
             } else if (tag == "BUILT_SETTING") {
                 int32_t kind = -1, from_contact = -1, to_contact = -1, value = 0;
                 std::string from, to;
@@ -2245,6 +2264,7 @@ extern "C" int32_t nodus_headless_save_file(NodusHeadlessGraph* g, const char* p
             trailer << "TREE_WIRE " << std::quoted(std::string(from_place)) << " " << fc << " "
                     << std::quoted(std::string(to_place)) << " " << tc << " " << text << "\n";
         }
+        for (const auto& link : g->clock_links) trailer << "CLOCK_LINK " << std::quoted(link.place) << " " << link.contact << "\n";
         for (const auto& [at, value] : g->policy_built)
             trailer << "BUILT_SETTING " << std::get<0>(at) << " " << std::quoted(std::get<1>(at)) << " " << std::get<2>(at) << " "
                     << std::quoted(std::get<3>(at)) << " " << std::get<4>(at) << " " << value << "\n";
@@ -2435,6 +2455,7 @@ extern "C" int32_t nodus_headless_get_module_empty_input(NodusHeadlessGraph* g, 
 }
 
 extern "C" int32_t nodus_headless_set_module_free_clock(NodusHeadlessGraph* g, int32_t module_idx, int32_t clock) {
+    if (g && clock < 0) { auto* top = g; while (top->parent) top = top->parent; top->linked_epoch = ~0ull; }
     return g && g->ctx ? gp_canvas_set_module_free_clock(g->ctx, module_idx, clock) : 0;
 }
 
@@ -4863,6 +4884,15 @@ bool policy_path(NodusHeadlessGraph* top, const PolicyTopology& t, int32_t canva
     return true;
 }
 
+// The port of the fused table `unit` of `c` that stands for a contact of a table it was made of.
+bool fused_port_of(NodusHeadlessGraph* c, int32_t unit, NodusHeadlessGraph* g, int32_t module, int32_t contact, int32_t& port) {
+    int32_t paused = 1;
+    FusedTable was;
+    if (!nodus_headless_get_module_paused(c, unit, &paused) || paused || !read_fused(c, unit, false, was)) return false;
+    for (size_t p = 0; p < was.ends.size(); ++p)
+        if (const auto& e = was.ends[p]; (e.canvas ? e.canvas : c) == g && e.module == module && e.contact == contact) { port = kRowPorts + int32_t(p); return true; }
+    return false;
+}
 std::string place_text(NodusHeadlessGraph* g, int32_t module) {
     char place[1024] = {};
     return g && nodus_headless_place_of(g, module, place, sizeof(place)) >= 0 ? place : "";
@@ -4876,6 +4906,88 @@ void remember_built(NodusHeadlessGraph* top, const PolicySetting& s, int32_t was
     else at = {s.kind, place_text(s.canvas, s.a), 0, "", 0};
     const auto [found, fresh] = top->policy_built.emplace(std::move(at), was);
     if (!fresh && found->second == now) top->policy_built.erase(found);
+}
+
+bool clock_followed(NodusHeadlessGraph* top, const std::vector<NodusHeadlessGraph*>& all, int32_t clock, nodus::ClockSource& out) {
+    const auto at = size_t(-clock - NodusHeadlessGraph::kClockLink);
+    if (at >= top->clock_links.size()) return false;
+    const auto& link = top->clock_links[at];
+    NodusHeadlessGraph* g = top;
+    const int32_t module = link.place.empty() ? -1 : nodus_headless_find_place(top, link.place.c_str(), &g);
+    if (module < 0 && !link.place.empty()) return false;
+    if (link.contact < 0) {
+        auto* held = link.place.empty() ? top : held_canvas(g, module);
+        out.ticks = held ? gp_canvas_ticks(held->ctx) : nullptr;
+        return out.ticks != nullptr;
+    }
+    const auto cable = [&](NodusHeadlessGraph* c, int32_t table, int32_t contact) {
+        for (const auto& e : c->edges)
+            if ((e.desc.b_module == table && e.desc.b_contact_idx == contact) || (e.desc.a_module == table && e.desc.a_contact_idx == contact)) {
+                out.table = c->table; out.edge = e.table_edge_idx;
+                return true;
+            }
+        for (const auto& w : top->tree_wire_ends)
+            if ((w.to == c && w.to_module == table && w.to_contact == contact) || (w.from == c && w.from_module == table && w.from_contact == contact)) {
+                int32_t slot = -1;
+                out.table = wire_fifo(top, w, &slot); out.edge = slot;
+                return out.table != nullptr && slot >= 0;
+            }
+        return false;
+    };
+    if (cable(g, module, link.contact)) return true;
+    // The table stands in a fused one: its cable is on that one's port.
+    for (auto* c : all) for (int32_t m = 0, n = nodus_headless_get_module_count(c); m < n; ++m) {
+        int32_t port = -1;
+        if (fused_port_of(c, m, g, module, link.contact, port) && cable(c, m, port)) return true;
+    }
+    return false;
+}
+
+// A linked clock's number (NodusHeadlessGraph::ClockLink) as a policy says it, or the frames of its own canvas when what it
+// follows is not there now; and the other way round, 0 for no such canvas or path.
+int32_t clock_as_policy(NodusHeadlessGraph* top, const PolicyTopology& topology, int32_t clock) {
+    using namespace nodus::graph_policy;
+    const auto at = size_t(-clock - NodusHeadlessGraph::kClockLink);
+    if (at >= top->clock_links.size()) return 1;
+    const auto& link = top->clock_links[at];
+    NodusHeadlessGraph* g = top;
+    const int32_t module = link.place.empty() ? -1 : nodus_headless_find_place(top, link.place.c_str(), &g);
+    if (module < 0 && !link.place.empty()) return 1;
+    if (link.contact < 0) {
+        const auto* held = link.place.empty() ? top : held_canvas(g, module);
+        for (size_t c = 0; c < topology.canvases.size(); ++c) if (topology.canvases[c] == held) return follow_tick(int32_t(c));
+        return 1;
+    }
+    for (size_t c = 0; c < topology.canvases.size(); ++c) if (topology.canvases[c] == g)
+        for (size_t e = 0; e < g->edges.size(); ++e) {
+            const auto& d = g->edges[e].desc;
+            if ((d.b_module == module && d.b_contact_idx == link.contact) || (d.a_module == module && d.a_contact_idx == link.contact)) return follow_path(int32_t(c), int32_t(e));
+        }
+    for (size_t w = 0; w < top->tree_wire_ends.size(); ++w) {
+        const auto& e = top->tree_wire_ends[w];
+        if ((e.to == g && e.to_module == module && e.to_contact == link.contact) || (e.from == g && e.from_module == module && e.from_contact == link.contact)) return follow_path(-1, int32_t(w));
+    }
+    return 1;
+}
+int32_t clock_from_policy(NodusHeadlessGraph* top, const PolicyTopology& topology, int32_t clock) {
+    using namespace nodus::graph_policy;
+    NodusHeadlessGraph::ClockLink link;
+    const int32_t canvas = followed_canvas(clock);
+    if (follows_path(clock)) {
+        PolicyPath at;
+        if (!policy_path(top, topology, canvas, followed_index(clock), at)) return 0;
+        // The reading end, since one sender may feed several; its table is the one both names of a joined FIFO share.
+        link = {place_text(at.to, at.end_module), at.end_contact};
+        if (link.place.empty()) return 0;
+    } else {
+        if (canvas < 0 || size_t(canvas) >= topology.canvases.size()) return 0;
+        auto* g = topology.canvases[size_t(canvas)];
+        if (g != top && (link.place = place_text(g->parent, g->parent_module)).empty()) return 0;
+    }
+    auto& all = top->clock_links;
+    auto found = std::find(all.begin(), all.end(), link);
+    if (found == all.end()) found = all.insert(all.end(), std::move(link));
+    return -(NodusHeadlessGraph::kClockLink + int32_t(found - all.begin()));
 }
 
 // The settings as the graph was built, over the present ones in `p`.
@@ -4904,6 +5016,7 @@ void built_policy(NodusHeadlessGraph* top, const PolicyTopology& topology, nodus
             const auto found = tables.find({from, fm});
             if (found == tables.end()) continue;
             auto& t = p.tables[found->second];
+            if (kind == PolicySetting::clock && value < 0) { t.clock = clock_as_policy(top, topology, value); continue; }
             (kind == PolicySetting::mode ? t.mode : kind == PolicySetting::skip ? t.skip : kind == PolicySetting::clock ? t.clock : kind == PolicySetting::batch ? t.batch : kind == PolicySetting::level ? t.level : kind == PolicySetting::budget ? t.budget : kind == PolicySetting::guard ? t.guard : t.paused) = value;
         } else {
             const auto [first, last] = paths.equal_range(std::make_pair(At{from, fm, from_contact}, At{to, tm, to_contact}));
@@ -4991,6 +5104,7 @@ nodus::graph_policy::Receipt run_graph_policy(NodusHeadlessGraph* top, const uin
                 nodus_headless_get_module_exec_skip_count(g, m, &t.skip);
                 nodus_headless_get_module_paused(g, m, &t.paused);
                 nodus_headless_get_module_free_clock(g, m, &t.clock);
+                if (t.clock < 0) t.clock = clock_as_policy(top, topology, t.clock);
                 gp_canvas_get_module_guard(g->ctx, m, &t.guard, nullptr);
                 gp_canvas_get_module_batch(g->ctx, m, &t.batch);
                 gp_canvas_get_module_stress(g->ctx, m, &t.level, &t.budget);
@@ -5060,7 +5174,9 @@ nodus::graph_policy::Receipt run_graph_policy(NodusHeadlessGraph* top, const uin
         want(PolicySetting::level, g, g, g, t.module, 0, nullptr, 0, t.level, level, i);
         want(PolicySetting::budget, g, g, g, t.module, 0, nullptr, 0, t.budget, budget, i);
         want(PolicySetting::skip, g, g, g, t.module, 0, nullptr, 0, t.skip, skip, i);
-        want(PolicySetting::clock, g, g, g, t.module, 0, nullptr, 0, t.clock, clock, i);
+        int32_t follow = t.clock;
+        if (follow <= kFollowTick && !(follow = clock_from_policy(top, topology, follow))) return finish(Status::out_of_range, i);
+        want(PolicySetting::clock, g, g, g, t.module, 0, nullptr, 0, follow, clock, i);
         want(PolicySetting::mode, g, g, g, t.module, 0, nullptr, 0, t.mode, mode, i);
         want(PolicySetting::paused, g, g, g, t.module, 0, nullptr, 0, t.paused, paused, i);
     }
@@ -5592,8 +5708,28 @@ void answer_hook_request(NodusHeadlessGraph* g, const char* name, const std::vec
         nodus_tensor_destroy(out);
 }
 
+// Gives each linked clock what it follows as the graph stands now. One whose canvas or cable is not there goes by the frames
+// of its own canvas until it is.
+void serve_linked_clocks(NodusHeadlessGraph* top) {
+    if (top->parent || top->clock_links.empty()) return;
+    const uint64_t epoch = (top->fuse_epoch + top->units_laid) * 1000003ull + top->policy_generation * 31ull + top->clock_links.size() + gp_canvas_tree_wire_revision(top->ctx) * 7919ull;
+    if (epoch == top->linked_epoch) return;
+    top->linked_epoch = epoch;
+    std::vector<NodusHeadlessGraph*> all;
+    canvases_of(top, all);
+    for (auto* c : all) for (int32_t m = 0, n = nodus_headless_get_module_count(c); m < n; ++m) {
+        int32_t clock = 0;
+        if (!nodus_headless_get_module_free_clock(c, m, &clock) || clock >= 0) continue;
+        nodus::ClockSource source;
+        const bool there = clock_followed(top, all, clock, source);
+        gp_canvas_set_clock_source(c->ctx, m, there ? &source : nullptr);
+        if (!there) std::fprintf(stderr, "[clock] %s: what it follows is not there; it goes by its own canvas's ticks\n", place_text(c, m).c_str());
+    }
+}
+
 void serve_hook_ports(NodusHeadlessGraph* g) {
     if (g->policy_trial) expire_policy_trial(g);
+    serve_linked_clocks(g);
     serve_edge_meter(g);
     serve_guards(g);
     serve_replacement(g);
