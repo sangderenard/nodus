@@ -717,26 +717,7 @@ void lay_sheet_motion(HouseBuild& h) {
     };
     // The motion boards use the same standard timing law as the render card. Their own fitted crystals
     // receive the graph's game-time reference instead of the render gate's wall-time reference.
-    auto timing=timing_product(h);
-    if (timing.empty()) {
-        if (auto lines=h.lines_of("map_render_timing"); !lines.empty()) {
-            word(lines.front(),"render timing placement");
-            timing=word(lines.front(),"standard timing-card product");
-        }
-    }
-    std::map<std::string,double> crystals;
-    for (auto& line : h.lines_of("timing_crystal")) {
-        const auto board=word(line,"timing crystal board");
-        word(line,"timing crystal reference");
-        std::istringstream frequency(word(line,"timing crystal frequency"));
-        double hz{};
-        std::string unit;
-        if (!(frequency >> hz >> unit)) continue;
-        if (unit=="MHz") hz*=1e6;
-        else if (unit=="kHz") hz*=1e3;
-        else if (unit!="Hz") continue;
-        if (std::isfinite(hz) && hz>0.) crystals.emplace(board,hz);
-    }
+    const auto timing=crystal_timing_product(h);
     for (const auto& board : order) {
         auto& card = cards.at(board);
         if (card.jobs.empty() || (!card.source.empty() && (card.source == board || !cards.contains(card.source))))
@@ -757,8 +738,8 @@ void lay_sheet_motion(HouseBuild& h) {
         const auto machine = machine_of(h, h.house, owner_of(board));
         auto* canvas = machine.canvas;
         const int table = h.table(canvas, board);
-        const auto crystal=crystals.find(board);
-        if (timing.empty() || crystal==crystals.end()) throw std::runtime_error(board+": no timing-card product or fitted crystal");
+        const double crystal=board_crystal(h,board);
+        if (timing.empty() || !(crystal>0.)) throw std::runtime_error(board+": no timing-card product or fitted crystal");
         h.table_class(canvas, table, timed_class(h,timing,with_power(read_bytes(h.packaged(card.schema)))));
         // Loaded at start: the first job's tapes and origin, and the stock and material counts.
         FieldInitSettings start;
@@ -773,7 +754,7 @@ void lay_sheet_motion(HouseBuild& h) {
             start.set("available", stock);
         }
         mains_board(h, canvas, table, board, {{"field_init", saved(start)}});
-        lay_timing_card(h,canvas,table,timing,"period_s",crystal->second);
+        lay_timing_card(h,canvas,table,timing,"period_s",crystal);
         h.row(canvas,table,"board_controls");
         // The selector on the motion chip changes the job-memory address. Lay the corresponding programs on
         // its memory chip; the single-job brake already has its program loaded by the BIOS.
