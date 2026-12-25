@@ -341,6 +341,11 @@ void TensorStateLibraryTool::initialize(const ToolInitContext& ctx) {
 }
 
 void TensorStateLibraryTool::shutdown() {
+    {   // Batches still in hand are this row's own: the last one back stays until the next step returns it to the mint.
+        std::lock_guard<std::mutex> cycle(cycle_mutex_);
+        for(const auto batch:batches_)nodus_tensor_destroy(batch);
+        batches_.clear();
+    }
     std::lock_guard<std::mutex> lock(mutex_);
     if(!library_)return;
     if(inflight_gpu_loans_){
