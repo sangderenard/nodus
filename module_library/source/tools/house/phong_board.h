@@ -106,9 +106,10 @@ inline constexpr int phong_panorama_pin=phong_delivery_pin+6;
 inline constexpr int phong_refinement_pin=phong_panorama_pin+1;
 inline constexpr int phong_refinement_source_pin=phong_refinement_pin+3;
 inline constexpr int raster_sent_pin = 41;
-// The raster row's last pin: the player feed's frame time as a PhongProfile (milliseconds from the start of its draw
-// to its picture's publication, then the draw alone; the other four unset), one a frame, for the panel chip's
-// profile pin.
+// The raster row's last pin: a drawn feed's frame time as a PhongProfile, one a frame, for the panel chip's profile
+// pin. First the milliseconds from the start of the feed's draw to its picture's publication; the draw waits for the
+// graphics card to finish and the picture is read back inside that time, so it is what the picture took. Then the draw
+// alone, three unset, and last the feed's number. A recorded frame's exposures are not sent.
 inline constexpr int raster_profile_pin = 48;
 // The video matrix's routing as the draw needs it: which feeds an output takes, which cables are seated, and the
 // frames the matrix and the VCR still hold.
@@ -156,12 +157,19 @@ enum PhongAction : std::int32_t { phong_coverage, phong_aa, phong_bounce, phong_
 // them (engine_toy house_compute PHONG_SHADERS is the same list).
 enum PhongShader : std::int64_t { phong_shader_studio, phong_shader_base, phong_shader_cartoon, phong_shader_auto,
                                   phong_shader_count };
-// AUTO is the panel chip's alone: Marble Studio Phong until the player feed's frames are slow, the Base shader until
-// they are quick again. What the chip publishes for a lane is the shader to draw with, never AUTO. The rule's four
-// numbers are the board's auto_rule column and these are what it starts with: how many frames the median is taken
-// over, the median (ms) above which AUTO turns to Base, the median below which it may turn back, and how many
-// seconds of such drawing it takes to turn back.
-inline constexpr double phong_auto_rule[4]{30.,33.,12.,3.};
+// AUTO is the panel chip's alone, and each lane's own: Marble Studio Phong until that lane's feed is slow, the Base
+// shader until it is quick again. A lane whose feed is not drawn has no frames and does not turn. What the chip
+// publishes for a lane is the shader to draw with, never AUTO. The rule's five numbers are the board's auto_rule
+// column and these are what it starts with:
+//   how many frames the median is taken over;
+//   the median (ms) above which a lane turns to Base;
+//   the median (ms) below which it may turn back;
+//   the seconds of such drawing it takes to turn back, which are also the seconds after any turn before the next;
+//   the least seconds on Base, so a view that stays heavy for Studio is not tried again every few seconds.
+inline constexpr double phong_auto_rule[5]{30.,33.,12.,3.,10.};
+// A lane in the auto_state column: frames held, the ring's next place, seconds of quick drawing, seconds still to
+// wait before a turn, seconds since its last frame.
+inline constexpr int phong_auto_fields = 5;
 inline constexpr int phong_auto_window = 64;   // the most frames the median can be taken over
 // The LAYERS switch's positions: the layer each turns off, by the name the raster row's own switches have; the first
 // turns none off and the last leaves the surfaces' colour alone (engine_toy house_compute PHONG_LAYERS is the same

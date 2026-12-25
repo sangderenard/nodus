@@ -5469,11 +5469,12 @@ private:
             const auto rendered = Clock::now();
             ++sequence_;
             const bool sent = publish_frame(context,feed,*shown,paired,captured);
-            // The player feed's frame time, for the Phong board's panel chip (its display and the SHADER switch's AUTO).
-            if (!feed && sent && context.row_ports && context.row_ports->connected &&
+            // The feed's frame time, for the Phong board's panel chip (its display and the SHADER switch's AUTO). The
+            // draw ends by waiting for the graphics card, so this is not submission time.
+            if (feed < phong_lanes && sent && !recorded && context.row_ports && context.row_ports->connected &&
                 context.row_ports->connected(context.row_ports->host,raster_profile_pin)) {
                 const auto ms = [](auto d) { return std::chrono::duration<double,std::milli>(d).count(); };
-                const PhongProfile sample{ms(Clock::now()-before),ms(rendered-before),-1.,-1.,-1.,-1.};
+                const PhongProfile sample{ms(Clock::now()-before),ms(rendered-before),-1.,-1.,-1.,double(feed)};
                 context.row_ports->publish(context.row_ports->host,raster_profile_pin,sample.data(),sizeof(sample));
             }
             if (paired) {
