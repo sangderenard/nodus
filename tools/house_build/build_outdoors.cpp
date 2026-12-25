@@ -275,7 +275,9 @@ void lay_heavens(HouseBuild& h) {
         heavens.atmosphere_out = h.row(house, t, "heavens_atmosphere_out", saved(atmosphere));
         edge(house, sky_from_table, sky_from_contact, t, port(heavens.atmosphere_in, 0), sky_bytes, 2, true,
              "the sky to the atmosphere");
-        boundary_out(house, "heavens_sky", t, port(heavens.atmosphere_out, 1), sizeof(SkyTexture), 2, true);
+        // The sky's picture: to every lamp that watches it and to the live page; its frames to the renderer and the sky's dome.
+        h.split("Heavens atmosphere", "heavens_atmosphere_out", {"1"}, sizeof(SkyTexture), false, true);
+        h.split("Heavens atmosphere", "heavens_atmosphere_out", {"3", "texture to objects"}, 8, true, true);
         sky_from_table = t;
         sky_from_contact = port(heavens.atmosphere_out, 0);
     }
@@ -302,7 +304,8 @@ void lay_heavens(HouseBuild& h) {
         heavens.clouds_out = h.row(house, t, "heavens_clouds_out", saved(clouds));
         edge(house, sky_from_table, sky_from_contact, t, port(heavens.clouds_in, 0), sky_bytes, 2, true,
              "the sky to the clouds");
-        boundary_out(house, "heavens_clouds", t, port(heavens.clouds_out, 1), sizeof(CloudTexture), 2, true);
+        h.split("Heavens clouds", "heavens_clouds_out", {"1"}, sizeof(CloudTexture), false, true);
+        h.split("Heavens clouds", "heavens_clouds_out", {"3", "texture to objects"}, 8, true, true);
         // The weather the clouds let through goes back to the ephemeris (the loop closes: a feedback edge).
         edge(house, t, port(heavens.clouds_out, 0), heavens.ephemeris, port(heavens.ephemeris_in, 3), sizeof(SkyWeather),
              2, true, "the weather to the ephemeris");
@@ -310,7 +313,8 @@ void lay_heavens(HouseBuild& h) {
         sky_from_table = t;
         sky_from_contact = port(heavens.clouds_in, 4);
     }
-    boundary_out(house, "heavens_state", sky_from_table, sky_from_contact, sizeof(SkyState), 2, true);
+    if (heavens.clouds >= 0) h.split("Heavens clouds", "heavens_clouds_in", {"4"}, sizeof(SkyState), false, true);
+    else if (heavens.atmosphere >= 0) h.split("Heavens atmosphere", "heavens_atmosphere_out", {"0"}, sizeof(SkyState), false, true);
     // The sky, its texture and the clouds reach the Phong board on the house's cables (map_cable); the sunlight to
     // the house power and the heading to the weather vane are cables to machines laid elsewhere.
 }

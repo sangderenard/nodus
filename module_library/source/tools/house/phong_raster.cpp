@@ -1101,7 +1101,8 @@ struct StudioGeometryState {
     explicit StudioGeometryState(StudioScene parsed):scene(std::move(parsed)),base_poses(scene.poses){}
     StudioScene scene;
     std::vector<GeometryPose> base_poses;
-    std::array<std::vector<PoseChange>,4> pose_changes;
+    std::array<std::vector<PoseChange>,5> pose_changes;    // the raster's four pose-extras ports, then a photo's stands
+    static constexpr std::size_t photo_stands=4;
     GeometryMeshes meshes;
     std::set<unsigned> live_meshes;
     std::uint64_t mesh_order{};
@@ -1151,14 +1152,17 @@ std::optional<M4> subject_transform(const std::array<double,16>& subject,const G
     for (std::size_t i = 0; i < 16; ++i) to[i] = float(subject[i]);
     return multiply(to,multiply(pose,transform));
 }
-// The shutter waits until every stand the order names stands where it says.
-bool stands_reached(std::span<const GeometryPose> poses,const PhotoOrder& order) {
+// The stands of a photo, where its order puts them, whatever the walker has said of them so far: while no window is open
+// and no journey is recorded, the renderer is sent no poses at all.
+std::vector<PoseChange> photo_stands(std::span<const GeometryPose> poses,const PhotoOrder& order) {
+    std::vector<PoseChange> out;
     for (const auto& [number,wanted] : order.stands) {
-        if (number < 0 || std::size_t(number) >= poses.size()) return false;
-        for (std::size_t i = 0; i < 16; ++i)
-            if (!(std::abs(double(poses[std::size_t(number)][i])-wanted[i]) <= 1.e-4)) return false;
+        if (number < 0 || std::size_t(number) >= poses.size()) throw std::runtime_error("A photo's stand has no pose in the scene");
+        auto& change = out.emplace_back();
+        change.pose = std::uint32_t(number);
+        for (std::size_t i = 0; i < 16; ++i) change.matrix[i] = float(wanted[i]);
     }
-    return true;
+    return out;
 }
 
 class Studio {
@@ -5961,7 +5965,7 @@ private:
 
     // Take every perspective from the same live raster and scene snapshot.
     // The linear faces use one exposure calculation after stitching.
-    // The shutter. The order waits, without blocking, for the scene, for room on the photo port and for its stands.
+    // The shutter. The order waits, without blocking, for the scene and for room on the photo port.
     void take_photo(ToolStackContext& context) {
         send_photo_answers(context);
         const auto* port = context.row_ports;
@@ -5973,12 +5977,18 @@ private:
             const auto fail = open();
             if (!fail.empty()) throw std::runtime_error(fail);
             auto* studio = raster_.studio();
-            if (!studio || !stands_reached(studio->pose_table(),*photo_order_)) return;
+            if (!studio) return;
             const auto order = std::move(*photo_order_);
             photo_order_.reset();
             studio->set_subject(order);
             subject_ = order;
             if (order.width) {
+                struct Stands {
+                    StudioGeometryState& state; Studio& studio;
+                    ~Stands() { state.set_pose_changes(StudioGeometryState::photo_stands,{}); studio.sync_geometry(); }
+                } stands{*geometry_owner_,*studio};
+                geometry_owner_->set_pose_changes(StudioGeometryState::photo_stands,photo_stands(studio->pose_table(),order));
+                studio->sync_geometry();
                 const auto pixels = capture_photo(raster_,order);
                 const std::uint64_t shape[3]{std::uint64_t(order.height),std::uint64_t(order.width),3};
                 const auto image = nodus_tensor_create(NODUS_DTYPE_U8,3,shape);

@@ -1133,6 +1133,8 @@ void lay_photo_desk(HouseBuild& h) {
     if (auto lines = h.lines_of("map_view_rack"); !lines.empty()) lines.front() >> std::quoted(camera);
     if (walker.empty() || camera.empty() || raster.empty()) throw std::runtime_error("The photo desk needs the walk board, the view rack and the Phong renderer");
     const auto at = "@" + board + ".photo_desk:";
+    // Where its stands go: the walker moves them, and the control desk presses the controls on them where they now are.
+    h.split(board, "photo_desk", {"stands"}, sizeof(WalkEdit), false, false);
     const std::string tensors = "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip";
     // The album is a table of its own in the same machine, run on its own: the disk keeps nobody waiting.
     const int album = h.table(canvas, board + " album");
@@ -1433,6 +1435,7 @@ void lay_control_desk(HouseBuild& h) {
                 h.cable(actor_from+" > @Control desk.control_desk:actor controls",actor_contract);
                 h.cable("@Control desk.control_desk:actor pickup ray > "+(inventory.empty()?actor_return:actor_inventory),actor_contract);
             }
+            h.split(walker,"walk_collide",{"control aim"},sizeof(studio::machines::InventoryPickupRay),false,true);
             h.cable("@"+walker+".walk_collide:control aim > @Control desk.control_desk:control aim",ray_contract);
             if(h.has("map_native_head_peer"))
                 h.cable("@Control desk.control_desk:display pointer > @Native head pointer.tcp_byte_stream:send",

@@ -875,7 +875,7 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             port_in(R, nodus_shell_gpu, t, pin(resolve, 8), bytes_fifo(sizeof(NodusShellGpu), 2));
             port_out(R, t, pin(resolve, 10), "phong_work_state", bytes_fifo(sizeof(PhongWorkState), 1, true));
             port_in(R, "phong_controls", t, pin(panel, 1), bytes_fifo(sizeof(PhongControl), 16));
-            port_out(R, t, pin(panel, 2), "phong_panel", bytes_fifo(sizeof(PhongPanelState), 1, true));
+            if (!h.has("map_data_dish")) port_out(R, t, pin(panel, 2), "phong_panel", bytes_fifo(sizeof(PhongPanelState), 1, true));
             port_out(R, t, pin(scene, 3), "phong_importance", bytes_fifo(8, 4));
             const NodusHeadlessFifoConfig trace{8, 4, 0, nodus_headless_abstract_tensor_type_id(), 2, 16, 0};
             edge(R, t, pin(scene, 2), t, pin(shade, 0), trace);

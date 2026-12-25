@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <set>
 #include <optional>
 #include <tuple>
 #include <sstream>
@@ -105,6 +106,18 @@ struct HouseBuild {
              std::uint32_t expect = 1);
     // A cable: "<place>.<row>:<port> > <place>.<row>:<port>" with its contract text (nodus_headless_lay_cable).
     void cable(const std::string& pair, const std::string& contract);
+    // A row port has one cable. A port several rows read is split first: a table of its own beside the source's holds a
+    // port_split row, and every cable laid from that port afterwards leaves from the split's next output. `names` are the
+    // port's number and name, as cables give it. newest: a reader that is behind gets only the newest packet.
+    // Asking again for a port that is split already is harmless.
+    void split(const std::string& place, const std::string& row, const std::vector<std::string>& names, std::uint32_t bytes,
+               bool tensors, bool newest);
+    // The table alone: in at port 0, out at 1 and on.
+    void split_table(NodusHeadlessGraph* canvas, const std::string& name, std::uint32_t bytes, bool tensors, bool newest);
+    struct Split { std::string row, table; std::set<std::string> names; std::uint32_t used{}; };
+    std::multimap<std::string, Split> splits;                 // by the source table's identity
+    // Says which row ports have more than one cable: only the first of them carries anything.
+    void report_doubled_cables() const;
 };
 
 // A row found in the tree: its canvas, table and row.

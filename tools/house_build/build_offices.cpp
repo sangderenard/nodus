@@ -1287,6 +1287,7 @@ void lay_head_transport(HouseBuild& h,NodusHeadlessGraph* canvas) {
     // Where the player stands and looks, for the head's work view; the newest.
     if(auto walkers=h.lines_of("map_walk_board");!walkers.empty()) {
         const auto walker=word(walkers.front(),"walk board");
+        h.split(walker,"walk_collide",{"control aim"},sizeof(studio::machines::InventoryPickupRay),false,true);
         head_stream(h,canvas,"Native head aim",head_aim_port,sizeof(studio::machines::InventoryPickupRay),true,false,true);
         h.cable("@"+walker+".walk_collide:control aim > @Native head aim.tcp_byte_stream:send",
                 "bytes "+std::to_string(sizeof(studio::machines::InventoryPickupRay))+" slots 1 keep 1 empty skip");
@@ -1380,9 +1381,12 @@ void lay_data_dish(HouseBuild& h) {
         lane("data_map_frame",-1,2,true,"@Map image packet.frame_tensor_packet:tensor out");
     }
     if(h.has("map_heavens")) {
-        lane("environment_clock",sizeof(ClockSample),4,false,"@Heavens.heavens_ephemeris_in:0");
+        const auto clocks=name+"/network/environment_clock split";
+        h.split_table(canvas,clocks,sizeof(ClockSample),false,false);
+        lane("environment_clock",sizeof(ClockSample),4,false,"@"+clocks+".port_split:0");
+        h.cable("@"+clocks+".port_split:1 > @Heavens.heavens_ephemeris_in:0","bytes "+std::to_string(sizeof(ClockSample))+" slots 4 empty skip");
         if(h.has("map_heavens_clouds") && h.has("map_heavens_atmosphere"))
-            h.cable("@"+name+"/network/environment_clock.tcp_byte_stream:receive > @Heavens clouds.heavens_clouds_in:3",
+            h.cable("@"+clocks+".port_split:2 > @Heavens clouds.heavens_clouds_in:3",
                     "bytes "+std::to_string(sizeof(ClockSample))+" slots 4 empty skip");
         lane("environment_state",sizeof(EnvironmentReading),1,true,"@Heavens.heavens_ephemeris_out:environment state",1);
     }

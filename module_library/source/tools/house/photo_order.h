@@ -5,8 +5,8 @@
 //
 // The machine is a second drawing of the placements in `parts`, each where its own pose has it now and then carried by
 // `subject`; the machine itself stays in its rack. It is drawn, and casts, until another order names other parts or none.
-// The stands are the house's own moving parts: the raster holds the order until its poses are those in `stands`, so a
-// picture is never taken of a set still on its way.
+// The stands are the house's own moving parts: the picture is drawn with each where `stands` puts it, so it is never of a
+// set still on its way.
 #include <array>
 #include <cmath>
 #include <cstdint>

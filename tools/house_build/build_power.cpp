@@ -768,9 +768,12 @@ void lay_house_power(HouseBuild& h, const Backbone& bb, const GeneratorSeat& gen
                     std::string name,tool;
                     if (row >> std::quoted(name) >> std::quoted(tool) && tool=="nodus.studio.light") light=name;
                 }
+                // The renderer or the light board draws by them, and a room's own dimmers (the studio's) work from them.
+                h.split("House power work", "house_power_publish", {"light levels"}, 8, true, true);
+                const std::string levels = "@House power work.house_power_publish:light levels";
                 if (!light.empty())
-                    h.cable(at(s, publish_row, "light levels") + " > @" + light + ".light_in:10", frames);
-                else h.cable(at(s, publish_row, "light levels") + " > @" + raster + ".phong_raster:33", frames);
+                    h.cable(levels + " > @" + light + ".light_in:10", frames);
+                else h.cable(levels + " > @" + raster + ".phong_raster:33", frames);
             }
         }
     }
@@ -828,7 +831,8 @@ void lay_dyno_cell(HouseBuild& h) {
     h.row(s.canvas, s.table, "board_controls");
     python_chip(h, s.canvas, s.table, card.descriptor, card.board);
     const int readout = h.row(s.canvas, s.table, "dyno_readout");
-    expose(h, s, "screen", false, readout, 0, 8, 2, false);
+    // Its monitor is drawn by the renderer when the package names one (panel_screen); a shell draws it otherwise.
+    if (!h.has("panel_screen")) expose(h, s, "screen", false, readout, 0, 8, 2, false);
 }
 
 // The estate plant: its card, the coupling and the engine chip on one board, on the plant's pad-mount boundary.

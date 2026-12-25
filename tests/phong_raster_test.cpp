@@ -128,13 +128,13 @@ int main(int argc, char** argv) {
         if(!check(placed && (*placed)[12]==6.f && (*placed)[13]==2.f && (*placed)[14]==0.f,"subject * pose * part"))return 1;
         if(!check(!subject_transform(order.subject,pose_hidden(),at),"a hidden part is left out"))return 1;
         const std::array<GeometryPose,3> poses{identity,identity,identity};
-        if(!check(stands_reached(poses,order),"stands in place"))return 1;
-        order.stands[0].second[12]=5.e-5;
-        if(!check(stands_reached(poses,order),"stands within 1e-4"))return 1;
-        order.stands[0].second[12]=2.e-4;
-        if(!check(!stands_reached(poses,order),"a stand not yet there"))return 1;
+        order.stands[0].second[12]=2.5;
+        const auto moved=photo_stands(poses,order);
+        if(!check(moved.size()==1 && moved[0].pose==2 && moved[0].mode==pose_replace && moved[0].matrix[12]==2.5f && moved[0].matrix[0]==1.f,"stands where the order puts them"))return 1;
         order.stands[0]={3,one};
-        if(!check(!stands_reached(poses,order),"a pose the raster does not have"))return 1;
+        bool threw=false;
+        try { photo_stands(poses,order); } catch (const std::exception&) { threw=true; }
+        if(!check(threw,"a pose the raster does not have"))return 1;
         const std::array<float,8> two{0.f,0.f,0.f,0.f, 1.f,1.f,1.f,1.f};   // one column, bottom row first
         const auto rgb=exposed_bytes(two,1,2,0.,3), rgba=exposed_bytes(two,1,2,0.,4);
         if(!check(rgb.size()==6 && rgba.size()==8 && rgb[0]>rgb[3] && rgba[3]==255 && rgba[4]==rgb[3],"top row first"))return 1;
@@ -667,13 +667,18 @@ int main(int argc, char** argv) {
             if(!good)std::printf("FAIL phong_raster photo: %s\n",what);
             return good;
         };
+        std::vector<std::uint8_t> plain,with,again,large,moved;
+        // A stand elsewhere than the walker has it: drawn where the order puts it, and back again after.
         order.ticket=1;order.stands={{0,one}};order.stands[0].second[12]=1.;
         send(encode_photo_order(order));tick();
-        if(!check(pins.outputs[raster_photo_pin].empty(),"taken before its stands were there"))return 1;
+        if(!check(answered(1,&moved),"no picture with a stand moved"))return 1;
         order.ticket=2;order.stands={{0,one}};
         send(encode_photo_order(order));tick();
-        std::vector<std::uint8_t> plain,with,again,large;
-        if(!check(answered(1,nullptr),"the replaced order is not answered") || !check(answered(2,&plain),"no picture"))return 1;
+        if(!check(answered(2,&plain),"no picture") || !check(plain!=moved,"the stand is not where the order puts it"))return 1;
+        order.ticket=8;order.stands={{9999,one}};
+        send(encode_photo_order(order));tick();
+        if(!check(answered(8,nullptr),"a stand the scene does not have"))return 1;
+        order.stands.clear();
         order.ticket=3;order.parts={{1,2}};order.subject[12]=3.;order.subject[13]=1.;
         send(encode_photo_order(order));tick();
         if(!check(answered(3,&with),"no picture with a subject") || !check(with!=plain,"the subject is not in the picture"))return 1;
