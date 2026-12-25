@@ -89,6 +89,17 @@ inline std::vector<Network> networks() {
         n.answer = Answer::leave;
         all.push_back(std::move(n));
     }
+    // These two were laid after the search was last changed, and it was not changed for them.
+    all.push_back({"two lines", "two lines that have nothing to do with one another: late in one is not later in both",
+        {{"left in", source_of(frame)}, {"left", work_of(900, .4f)}, {"left out", sink_of()}, {"right in", source_of(frame)}, {"right", work_of(200)}, {"right out", sink_of()}},
+        {{0, 0, 1, 0}, {1, 0, 2, 0}, {3, 0, 4, 0}, {4, 0, 5, 0}}});
+    {
+        Network n{"long chain", "eight equal stations: no one of them is the slowest, and each hand-over adds its own wait", {{"source", source_of(frame)}}, {}};
+        for (int k = 0; k < 8; ++k) { n.stations.push_back({"step " + std::to_string(k + 1), work_of(150)}); n.cables.push_back({k, 0, k + 1, 0}); }
+        n.stations.push_back({"end", sink_of()});
+        n.cables.push_back({8, 0, 9, 0});
+        all.push_back(std::move(n));
+    }
     std::uint64_t seed = 11;
     for (auto& n : all) for (auto& s : n.stations) s.settings.seed = seed += 7919;
     return all;

@@ -173,6 +173,15 @@ int main() {
     CHECK(!judge(less, u, {}).sound);
     less = r; less.paths[2].r.occupancy_sum = 1200;              // each packet two ticks later
     CHECK(judge(less, u, {}).sound && std::fabs(judge(less, u, {}).cost - 12) < 1e-9);
+    less.paths[1].r.occupancy_sum = 600;                          // and one before it: the two follow one another
+    CHECK(std::fabs(judge(less, u, {}).cost - 12.5) < 1e-9);
+    auto beside = r;                                             // the same two side by side: only the longer counts
+    beside.paths[2].a = 2; beside.paths[2].b = 1;
+    const auto was_beside = usual(std::vector{beside});
+    beside.paths[1].r.occupancy_sum = 600; beside.paths[2].r.occupancy_sum = 1200;
+    CHECK(std::fabs(judge(beside, was_beside, {}).cost - 12) < 1e-9);
+    const auto first = first_to_try(r, c);
+    CHECK((!first.empty() && first[0] == State{{2, {3, 0, 4000}}}));
     // The players' route, with what is handed round on the way and the tables that hold it.
     CHECK((route(r, "controls", "display") == std::vector<int>{0, 1, 2, 3}) && route(r, "controls", "nothing").empty());
     CHECK((candidates(r, {3})[3].may_slow == false) && candidates(r, {3})[3].weight > c[3].weight);

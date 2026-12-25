@@ -377,7 +377,8 @@ Verdict tune(const mock::Network& n, const mock::Rows& rows, const std::string& 
     v.unlike = differs(here, usual.all);
     v.bursts = clone.bursts;
     if (!v.unlike.empty()) { v.right = n.answer == mock::Answer::refuse; return v; }
-    solve::Search search(solve::candidates(usual.all), 5);
+    const auto may = solve::candidates(usual.all);
+    solve::Search search(may, 5, solve::first_to_try(usual.all, may));
     for (int k = 0; !search.done(); ++k) {
         if (k == tries) search.finish();
         if (search.done()) break;

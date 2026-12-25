@@ -94,6 +94,29 @@ template<class Windows> Usual usual(const Windows& windows) {
     }
     return u;
 }
+// The most that waits along one way through the graph add up to. Lines side by side are late together, not one after the
+// other. A loop is gone round once.
+inline double longest(const Reading& r, const std::vector<double>& waits) {
+    std::vector<std::vector<std::size_t>> out(r.tables.size());
+    for (std::size_t i = 0; i < r.paths.size(); ++i) out[std::size_t(r.paths[i].a)].push_back(i);
+    std::vector<double> far(r.tables.size());
+    std::vector<char> seen(r.tables.size());                // 1: on the way being walked, 2: known
+    double most = 0;
+    for (std::size_t start = 0; start < out.size(); ++start) {
+        std::vector<std::pair<std::size_t, std::size_t>> way;
+        if (!seen[start]) { seen[start] = 1; way.push_back({start, 0}); }
+        while (!way.empty()) {
+            auto& [t, next] = way.back();
+            if (next == out[t].size()) { seen[t] = 2; most = std::max(most, far[t]); way.pop_back(); continue; }
+            const auto i = out[t][next];
+            const auto to = std::size_t(r.paths[i].b);
+            if (!seen[to]) { seen[to] = 1; way.push_back({to, 0}); continue; }   // and this path again after it
+            far[t] = std::max(far[t], waits[i] + (seen[to] == 2 ? far[to] : 0));
+            ++next;
+        }
+    }
+    return most;
+}
 inline Measure judge(const Reading& now, const Usual& before, const State& state) {
     Measure m;
     if (now.ticks <= 0 || before.all.ticks <= 0 || !now.same_graph(before.all)) { m.sound = false; m.why = "no ticks"; return m; }
@@ -104,6 +127,7 @@ inline Measure judge(const Reading& now, const Usual& before, const State& state
     // Some of what a graph does goes by its ticks and some by the time: a state that ticks faster owes no more a second.
     const double owed = std::min(now.ticks, now.run * before.all.ticks / before.all.run);
     double few = 0, few_due = 0;
+    std::vector<double> later(now.paths.size());
     const auto miss = [&](const std::string& what) { if (m.sound) m.why = what; m.sound = false; };
     for (std::size_t i = 0; i < now.paths.size(); ++i) {
         const auto& p = now.paths[i].r;
@@ -111,7 +135,7 @@ inline Measure judge(const Reading& now, const Usual& before, const State& state
         const auto name = [&] { return now.tables[std::size_t(now.paths[i].a)].name + " -> " + now.tables[std::size_t(now.paths[i].b)].name; };
         if (due >= enough) {
             if (double(p.reads) < least_share * due) miss("fewer packets on " + name());
-            m.cost += wait_charge * std::clamp(waited(p) - before.waits[i], 0., 20.);
+            later[i] = std::clamp(waited(p) - before.waits[i], 0., 20.);
         } else {
             const double mean = double(before.all.paths[i].r.reads) / before.all.ticks * owed;
             few += std::min(double(p.reads), mean); few_due += mean;
@@ -121,6 +145,7 @@ inline Measure judge(const Reading& now, const Usual& before, const State& state
         const auto worse = [&](double a, double most) { return most < .5 && a > enough / 4 && a > 1.5 * most * now.ticks + 4; };
         if (worse(double(p.refused), before.refused[i]) || (!p.keep && worse(double(p.dropped), before.dropped[i]))) miss("packets refused on " + name());
     }
+    m.cost += wait_charge * longest(now, later);
     if (few_due >= enough && few < .3 * few_due) miss("fewer of the rare packets");
     // A table whose paths were judged may run less often and still deliver. (Owner, 2026-12-23: "it doesn't necessarily matter
     // if some nodes are visited less often".)
@@ -239,6 +264,27 @@ inline std::vector<Candidate> candidates(const Reading& r, const std::vector<int
             }
     }
     for (const int t : on_route) if (out[std::size_t(t)].weight > 0) { out[std::size_t(t)].weight += .25; out[std::size_t(t)].may_slow = false; }
+    return out;
+}
+// What a stopwatch says to try first: the stations that do most of the work off the tick, the heaviest alone, then those
+// that do four fifths and nineteen twentieths of it; each looking 250 times a second, or woken by what comes in.
+inline std::vector<State> first_to_try(const Reading& r, const std::vector<Candidate>& tables) {
+    std::vector<int> order;
+    double all = 0;
+    for (std::size_t t = 0; t < tables.size(); ++t) if (tables[t].weight > 0 && r.tables[t].kids.empty()) { order.push_back(int(t)); all += r.tables[t].seconds; }
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return r.tables[std::size_t(a)].seconds > r.tables[std::size_t(b)].seconds; });
+    std::vector<State> out;
+    for (const double share : {0., .8, .95}) for (const bool woken : {false, true}) {
+        State s;
+        double got = 0;
+        for (const int t : order) {
+            if (!s.empty() && got >= share * all) break;
+            got += r.tables[std::size_t(t)].seconds;
+            const int feed = tables[std::size_t(t)].feed;
+            s[t] = {3, 0, woken && feed ? feed : 4000};
+        }
+        if (!s.empty() && std::find(out.begin(), out.end(), s) == out.end()) out.push_back(std::move(s));
+    }
     return out;
 }
 
