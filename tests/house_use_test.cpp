@@ -178,7 +178,7 @@ void lift_contacts() {
     freight::Layout l{1,2,3,4}; l.travel=7.4;
     freight::State bottom{}, moving{}, top{};
     bottom.gate=1.; bottom.bottom=true;
-    moving.height=3.5; moving.direction=1;
+    moving.height=3.5; moving.direction=1; moving.leaves=.4;
     top.height=l.travel; top.top=true; top.gate=1.;
     freight::apply(w,l,bottom,moving);
     assert(l.aboard(w,moving) && std::abs(w.position[1]-WalkActor::eye_height-3.5)<1e-9);
