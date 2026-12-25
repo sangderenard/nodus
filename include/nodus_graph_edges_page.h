@@ -328,7 +328,13 @@ R"JS(  // What is held can be changed: a table's running, or a path's contract w
     // Back to the settings the house was built with: `what` is held, or nothing for the whole graph.
     const defaults=(t,what)=>{ add('button',t).onclick=async()=>{ const d=await post({do:'defaults',...(typeof what==='function'?what():what)}); if(d.error||d.state!=='trial') return again(d.error||'Already as the house was built.');
         kept.trial={text:'defaults for '+d.tables+' tables and '+d.paths+' paths',until:performance.now()+15000}; again(); }; };
-    if(!held){ defaults('Load all defaults',{}); add('span',kept.note||'Select a table or path to change it.').style.color='#aaa'; kept.note=''; return; }
+    const kitPost=async body=>{ try{ const r=await fetch(LIVE+'/kit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}), d=await r.json(); return r.ok?d:{error:d.error||'refused'}; } catch(_){ return {error:'The house did not answer'}; } };
+    // The house fusing itself (fuse_keeper.cpp): on or off, what it is doing, and each unit to be taken apart by hand.
+    const itself=()=>{ const l=add('label','Fuses itself '), c=document.createElement('input'), now=add('span'); c.type='checkbox'; c.disabled=true; l.append(c); now.style.color='#aaa';
+      const show=d=>{ if(box.dataset.of!==of) return; if(d.error){ now.textContent=d.error; return; } c.disabled=false; c.checked=d.on===true; now.textContent=d.on?d.now:''; }; kitPost({do:'itself'}).then(show);
+      c.onchange=async()=>{ c.disabled=true; show(await kitPost({do:'itself',on:c.checked})); };
+      (p.units||[]).forEach(u=>{ add('button','Take '+u[1].length+' tables apart').onclick=async()=>{ const d=await kitPost({do:'unfuse',table:u[0]}); again(d.error||'Taken apart.'); }; }); };
+    if(!held){ defaults('Load all defaults',{}); itself(); add('span',kept.note||'Select a table or path to change it.').style.color='#aaa'; kept.note=''; return; }
     const theirs=[held.table,held.path&&held.path.a,held.path&&held.path.b].find(t=>t&&t.inst); if(theirs){ add('span',(held.path&&held.path.link?'The link to ':'')+theirs.inst.name+(held.path&&held.path.link?'':' is a linked instance')+': only looked at from here.').style.color='#aaa'; return; }
     const parts=[], choose=(into,k,name,options,now,odd)=>{ const l=add('label',name+' '), s=add('select'); options.forEach(([t,v])=>s.add(new Option(t,v))); if(!options.some(o=>o[1]===now)) s.add(new Option(odd?odd(now):now,now));
       s.value=now; l.append(s); parts.push(()=>{ const v=+s.value; if(v===now) return null; into[k]=v; return name.toLowerCase()+' '+s.selectedOptions[0].text; }); };
@@ -340,7 +346,6 @@ R"JS(  // What is held can be changed: a table's running, or a path's contract w
     const sources=ts=>{ if(!kept.mayEdit) return; const ids=[...new Set(ts.flatMap(t=>t.rows).filter(r=>!['IN','OUT','row'].includes(r)).map(r=>r.replace(/_ver_[^]*$/,'')))]; if(!ids.length) return; const l=add('span','Source '); ids.forEach(r=>{ const a=document.createElement('a'); a.textContent=r; a.href='/graph/row?id='+encodeURIComponent(r); a.target='_blank'; a.style.cssText='color:#8cf;margin-right:8px'; l.append(a); }); };
     const place=t=>({canvas:t.canvas,module:t.index,name:t.name}), group=t=>({...place(t),inside:kept.inside,ends:kept.side});
     // A kit (kit_records.h): the group this table is in, made one row for a linked instance, planted, handed over, taken back.
-    const kitPost=async body=>{ try{ const r=await fetch(LIVE+'/kit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}), d=await r.json(); return r.ok?d:{error:d.error||'refused'}; } catch(_){ return {error:'The house did not answer'}; } };
     const kitTools=t=>{ const mine=kitsOf(p).find(k=>k.tables.includes(t)), could=!mine&&groupsOf(p).find(g=>!g.inst&&!g.unit&&g.tables.includes(t)); if(!mine&&!could) return;
       const l=add('span',mine?'Kit '+mine.kit.name.slice(0,8)+': ':'Its group of '+could.tables.length+': '), say=x=>again(x.error||(x.waiting?x.waiting:'')); l.style.color=mine&&mine.kit.handed?'#ffc43e':'#b0f0cc';
       if(mine){ const k=mine.kit, act=(text,what)=>{ add('button',text).onclick=async()=>say(await kitPost({do:what,link:k.worker||kept.kitLink||'',kit:k.name})); };

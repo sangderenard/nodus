@@ -2287,10 +2287,17 @@ extern "C" int32_t nodus_headless_save_file(NodusHeadlessGraph* g, const char* p
         ofs.flush();
         if (!ofs) return give_up("its trailer could not be written");
     }
+    // A virus scanner opens a file just written, or the one before it, for a moment: that is waited out. What is
+    // written is whole, so if it never gets its place it stays beside the old one.
     std::error_code moved;
-    std::filesystem::rename(writing, path, moved);
-    if (moved) return give_up(("the new file could not take its place (" + moved.message() + ")").c_str());
-    return 1;
+    for (int tries = 0; tries < 100; ++tries) {
+        std::filesystem::rename(writing, path, moved);
+        if (!moved) return 1;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    std::fprintf(stderr, "nodus_headless_save_file: the new file could not take its place (%s); %s is left as it was, and the new one is %s\n",
+                 moved.message().c_str(), path, writing.c_str());
+    return 0;
 }
 
 extern "C" int32_t nodus_headless_export_module_to_root(
