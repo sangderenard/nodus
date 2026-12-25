@@ -12,6 +12,8 @@
 //     version they were; no tensor is left
 //   6 a time budget is a number set by a request packet: an order its worker's answers say would be back later leaves
 //     one level further stripped, never further than its work packet allows; with time enough it leaves whole again
+//   7 a worker that was slow and is quick again is found by looking again: under the same budget its orders leave whole
+//     again, and one passed over for another gets orders again; without looking neither happens
 #include "nodus_work_records.h"   // first: winsock2.h before windows.h
 #include "law_worker.h"
 #include "tensor_state_library_tool.h"
@@ -375,6 +377,59 @@ int main(int argc, char** argv) {
         CHECK(version == 6 && reopened.deserialize(in) && reopened.serialize(again) && again.bytes == saved.bytes &&
               reopened.budget_now(kProgram) == kHour);
         CHECK(ask(rig, request(14, kProgram, {}, 0)) == 0 && !rig.library.budget_now(kProgram));
+        close_rig(rig);
+    }
+    {
+        // 7: looking again at a level. Orders take 100 ms to the near worker; they should be back in 50 ms.
+        Rig rig;
+        CHECK(make(rig, law, true, Clock::duration::zero()));
+        CHECK(ask(rig, request(8, kBase, bytes_of(a))) == 0 && ask(rig, request(8, kBase + 1, bytes_of(b))) == 0 &&
+              ask(rig, request(8, kBase + 2, bytes_of(three))) == 0);
+        uint64_t id = 60;
+        const auto one_by_one = [&](int count, uint64_t target, uint64_t may) {
+            for (int k = 0; k < count; ++k) {
+                rig.settled.clear();
+                turn(rig, {order(id++, target, may)});
+                CHECK(until(rig, 1) && rig.settled.front()[3] == 0);
+            }
+            rig.settled.clear();
+        };
+        CHECK(ask(rig, request(14, kProgram, {}, 50000000)) == 0 && ask(rig, request(13, 7, {}, 5, 4)) == uint64_t(Library::Result::Invalid) &&
+              ask(rig, request(13, 0, {}, 5, 65537)) == uint64_t(Library::Result::Invalid) && ask(rig, request(13, 0, {}, 5, 4)) == 0);
+        rig.way[0].trip = std::chrono::milliseconds(100);
+        one_by_one(1, kNear, 1);
+        CHECK(rig.way[0].whole == 1 && !rig.way[0].cut);
+        one_by_one(6, kNear, 1);   // four cut, one whole to look, and it is still slow: cut again
+        CHECK(rig.way[0].whole == 2 && rig.way[0].cut == 5);
+        rig.way[0].trip = Clock::duration::zero();   // the worker is quick from here on; the budget is the same throughout
+        CHECK(ask(rig, request(13, 0, {}, 5, 0)) == 0);
+        one_by_one(6, kNear, 1);   // never looking, nothing says so
+        CHECK(rig.way[0].whole == 2 && rig.way[0].cut == 11);
+        CHECK(ask(rig, request(13, 0, {}, 5, 4)) == 0);
+        one_by_one(4, kNear, 1);   // the first looks, and its answer is enough: whole from there on
+        CHECK(rig.way[0].whole == 6 && rig.way[0].cut == 11);
+        CHECK(held(rig, kBase + 3, each(a, b, 3, 0)) && held(rig, kBase + 4, each(a, b, 3, 1)));
+        MemoryOutputArchive saved, again;
+        uint32_t version = 0;
+        CHECK(rig.library.serialize(saved) && saved.bytes.size() >= 8);
+        if (saved.bytes.size() >= 8) std::memcpy(&version, saved.bytes.data() + 4, sizeof(version));
+        Library reopened;
+        MemoryInputArchive in(saved.bytes);
+        CHECK(version == 7 && reopened.deserialize(in) && reopened.serialize(again) && again.bytes == saved.bytes);
+        CHECK(ask(rig, request(14, kProgram, {}, 0)) == 0);
+
+        // The choice: the far worker is measured at 100 ms, then is quick while the near one takes 60 ms.
+        CHECK(ask(rig, request(13, 0, {}, 5, 0)) == 0);
+        rig.way[1].trip = std::chrono::milliseconds(100);
+        one_by_one(1, kFar, 0);
+        rig.way[1].trip = Clock::duration::zero();
+        rig.way[0].trip = std::chrono::milliseconds(60);
+        const int near_before = rig.way[0].whole;
+        one_by_one(4, 0, 0);   // never looking, the far one stays as it was measured
+        CHECK(rig.way[1].whole == 1 && rig.way[0].whole == near_before + 4);
+        CHECK(ask(rig, request(13, 0, {}, 5, 4)) == 0);
+        one_by_one(3, 0, 0);   // the first looks there, and the rest follow it
+        CHECK(rig.way[1].whole == 4 && rig.way[0].whole == near_before + 4);
         close_rig(rig);
     }
     {

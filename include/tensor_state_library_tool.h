@@ -96,11 +96,14 @@ public:
     //   Level  request[3] a law's program (0: every law), request[4] the level its orders are stripped to now (0: whole).
     //          An order is stripped no further than its own work packet allows or its law's record lists.
     //   Route  request[4] names the number and request[5] is its value (RouteNumber): 1 trial, 2 at once, 3 patience in
-    //          ms, all with request[3] 0; 4 lean, with request[3] the law worker's target.
+    //          ms, all with request[3] 0; 4 lean, with request[3] the law worker's target; 5 look again, with request[3]
+    //          0: after this many orders in a row that passed a worker over, or were cut for the budget, one goes the
+    //          other way to measure it afresh (0: never).
     //   Budget request[3] a law's program (0: every law), request[4] the time in ns an order of it should be back in
     //          (0: none). Under a budget the library strips by itself: an order whose worker's answers say it would be
     //          back later is cut one level further, and so on, within what Level, its work packet and its law allow.
-    //          When the worker is quick enough again its orders leave whole again.
+    //          When the worker is quick enough again its orders leave whole again; if it was the worker that was slow, not
+    //          the number out, that is found by looking again (Route 5).
     // Each settles as {card, request[3], 0, Ok or Invalid}.
     const char* id_cstr() const noexcept override {return "nodus.tensor.state.library";}
     const char* name_cstr() const noexcept override {return "Tensor state library";}
@@ -164,7 +167,7 @@ public:
     //   PatienceMs  an order not answered in this long is sent again (configure_laws' patience_ms)
     //   Lean        per law worker, the weight on its expected wait when workers are compared, per mille (1000): below
     //               1000 it is preferred, above it avoided
-    enum class RouteNumber : std::uint64_t { Trial=1, AtOnce=2, PatienceMs=3, Lean=4 };
+    enum class RouteNumber : std::uint64_t { Trial=1, AtOnce=2, PatienceMs=3, Lean=4, LookAgain=5 };
     bool set_level(std::uint64_t program,std::uint64_t level);
     std::uint64_t level_now(std::uint64_t program) const;
     bool set_route(std::uint64_t target,RouteNumber which,std::uint64_t value);
@@ -401,8 +404,9 @@ private:
     std::unordered_map<std::uint64_t,int32_t> work_reply_order_;
     std::deque<WorkPacket> work_queue_;
     std::unordered_map<std::uint64_t,WorkPacket> outstanding_;  // work id -> the packet as queued
-    // `level` and `ahead` are a law order's: the level it left at, and how many orders were out at its worker before it.
-    struct SentWork {std::chrono::steady_clock::time_point when;std::uint64_t target;std::uint64_t level=0,ahead=0;};
+    // `level`, `ahead` and `look` are a law order's: the level it left at, how many orders were out at its worker before
+    // it, and whether it was sent to look again.
+    struct SentWork {std::chrono::steady_clock::time_point when;std::uint64_t target;std::uint64_t level=0,ahead=0;bool look=false;};
     std::unordered_map<std::uint64_t,SentWork> sent_at_;  // work id -> library's assigned device and send time
     std::unordered_set<std::uint64_t> said_late_;               // work ids already said to be late
     std::vector<std::uint64_t> inflight_by_device_;
@@ -439,6 +443,11 @@ private:
     std::map<std::uint64_t,std::uint64_t> level_now_;   // program (0: every law) -> the level its orders are stripped to now
     std::map<std::uint64_t,std::uint64_t> budget_ns_;   // program (0: every law) -> the time its orders should be back in
     std::uint32_t law_trial_=1;
+    static constexpr std::uint32_t kLookAgain=64;        // the usual look-again number
+    std::uint32_t look_again_=kLookAgain;
+    bool look_again_locked(const WorkPacket& packet,std::uint64_t least,std::uint64_t& level,std::uint64_t& target) const;
+    // (target, program): orders in a row cut there for the budget, and orders in a row that went to another worker.
+    std::map<std::pair<std::uint64_t,std::uint64_t>,std::uint64_t> cut_since_,passed_;
     std::map<std::uint64_t,std::uint32_t> lean_;         // law target -> per mille, where it is not 1000
     // (target, program): that worker answered that it has not the level an order was cut to, so it is sent this program whole.
     std::set<std::pair<std::uint64_t,std::uint64_t>> whole_only_;
