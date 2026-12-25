@@ -33,6 +33,7 @@ public:
         if (!s_.read(in)) return false;
         woke_us_ = now_us();            // what was sent before says nothing about the time from here on
         due_us_ = 0;
+        since_ = 0;
         return true;
     }
     void execute_stack(ToolStackContext& context) override {
@@ -48,7 +49,7 @@ public:
 private:
     mutable std::mutex mutex_;
     mock::State s_;
-    std::uint64_t woke_us_ = now_us(), due_us_ = 0;
+    std::uint64_t woke_us_ = now_us(), due_us_ = 0, since_ = 0;      // since_: jobs since it was loaded
 
     double chance() {
         s_.random = mock::spin(1, s_.random ? s_.random : s_.settings.seed | 1);
@@ -110,19 +111,20 @@ private:
         const auto& set = s_.settings;
         std::uint64_t born = ~0ull;
         bool all = true, some = false;
-        const bool seeded = s_.counts.jobs < set.seeds;
+        const bool seeded = (set.reseeds ? since_ : s_.counts.jobs) < set.seeds;
         for (std::size_t i = 0; i < set.inputs; ++i) {
             if (seeded && i + 1 == set.inputs) continue;
             if (set.any && some) break;
             const bool has = take(ports, i);
             all = all && has;
             some = some || has;
-            if (has) born = std::min(born, s_.held[i]);
+            if (has && (set.any || !i)) born = s_.held[i];      // a joined job's age is its first input's: what comes round a loop is older each time
         }
         if (set.any ? !some : !all) return false;
         if (!room(ports)) { ++s_.counts.blocked; return false; }
         s_.has = {};
         ++s_.counts.jobs;
+        ++since_;
         toil();
         if (set.role == mock::sink) {
             const auto now = now_us();

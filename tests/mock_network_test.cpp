@@ -25,6 +25,9 @@
 #include <mutex>
 #include <set>
 #include <thread>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace {
 namespace fs = std::filesystem;
@@ -76,8 +79,9 @@ struct Graph {
         throw std::runtime_error("no answer from the hook port");
     }
     void listen(int ticks, const std::function<void()>& at_boundary = {}) { ask(hook::request(hook::Op::MeterEdges, 1, -1, -1, ticks, -1, "mock", nullptr, 0), at_boundary); }
-    hook::TimingSnapshot look(const std::function<void()>& at_boundary = {}) {
-        const auto bytes = ask(hook::timing_request(2, false, true), at_boundary);
+    std::vector<std::uint8_t> look_bytes() { return ask(hook::timing_request(2, false, true)); }
+    hook::TimingSnapshot look(const std::function<void()>& at_boundary = {}) { return snapshot(ask(hook::timing_request(2, false, true), at_boundary)); }
+    static hook::TimingSnapshot snapshot(const std::vector<std::uint8_t>& bytes) {
         hook::Result head;
         hook::TimingSnapshot s;
         mock::must(hook::decode_timing_snapshot(bytes.data(), bytes.size(), head, s), "the reading does not decode");
@@ -91,20 +95,29 @@ struct Graph {
         std::memcpy(&r, out.data(), sizeof(r));
         return r;
     }
-    gp::Receipt put(const solve::State& state, const view::Reading& of, std::uint32_t trial) {
-        gp::Policy p;
-        p.head.topology = policy(p).topology;
+    gp::Receipt put(gp::Policy p, std::uint32_t trial) {
+        p.head.topology = policy({}).topology;
         p.head.command = std::uint32_t(gp::Command::apply);
         p.head.trial_ticks = trial;
+        return policy(p);
+    }
+    static gp::Policy as_policy(const solve::State& state, const view::Reading& of) {
+        gp::Policy p;
         for (const auto& [t, s] : state) {
             gp::Table r;
             r.canvas = of.tables[std::size_t(t)].canvas; r.module = of.tables[std::size_t(t)].module;
             r.mode = s.mode; r.skip = s.skip; r.clock = s.clock;
             p.tables.push_back(r);
         }
-        return policy(p);
+        return p;
     }
-    void revert() { gp::Policy p; p.head.command = std::uint32_t(gp::Command::revert); policy(p); }
+    void revert() {
+        gp::Policy p;
+        p.head.topology = policy(p).topology;
+        p.head.command = std::uint32_t(gp::Command::revert);
+        const auto r = policy(p);
+        mock::must(r.status == int(gp::Status::done) || r.status == int(gp::Status::no_trial), "the trial was not undone, " + std::to_string(r.status));
+    }
 };
 
 // ---- counts ------------------------------------------------------------------------------------------------------------
@@ -220,7 +233,7 @@ public:
                 {
                     std::unique_lock lock(mu_);
                     if (over_) return;
-                    if (auto work = std::move(work_)) { work_ = {}; lock.unlock(); work(g_); lock.lock(); done_ = true; cv_.notify_all(); }
+                    if (auto work = std::move(work_)) { work_ = {}; lock.unlock(); try { work(g_); } catch (...) { failed_ = std::current_exception(); } lock.lock(); done_ = true; cv_.notify_all(); }
                 }
                 g_.step();
             }
@@ -231,6 +244,7 @@ public:
         std::unique_lock lock(mu_);
         done_ = false; work_ = std::move(work);
         cv_.wait(lock, [&] { return done_; });
+        if (auto failed = std::exchange(failed_, nullptr)) std::rethrow_exception(failed);
     }
     std::vector<double> ticks() { std::lock_guard lock(mu_); return std::exchange(ticks_, {}); }
     std::pair<std::vector<double>, std::vector<double>> beside_and_alone() { std::lock_guard lock(mu_); return {beside_, alone_}; }
@@ -239,32 +253,56 @@ private:
     std::mutex mu_;
     std::condition_variable cv_;
     std::function<void(Graph&)> work_;
+    std::exception_ptr failed_;
     bool done_{}, over_{};
     std::vector<double> ticks_, beside_, alone_;
     std::thread thread_;
 };
 
-// The clone: a state in a file. A burst loads it, runs it, measures it and is gone; then as long a rest as keeps the clone
-// to its share of the time.
+std::vector<std::uint8_t> file_bytes(const fs::path& p) { return mock::file_bytes(p.string()); }
+void to_file(const fs::path& p, const std::vector<std::uint8_t>& bytes) { std::ofstream(p, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size())); }
+
+// One burst, in a process of its own that runs only where nobody else wants the machine: it loads the state, runs it with
+// the settings it was given, measures `ticks` of it, and is gone.
+void burst(const fs::path& job, int warm, int ticks) {
+#ifdef _WIN32
+    SetPriorityClass(GetCurrentProcess(), IDLE_PRIORITY_CLASS);
+#endif
+    Graph g;
+    g.top = nodus_headless_create();
+    mock::must(nodus_headless_load_file(g.top, (job / "clone.canvas").string().c_str()), "the clone does not load");
+    if (const auto bytes = file_bytes(job / "policy.bin"); !bytes.empty()) {
+        gp::Policy p;
+        mock::must(gp::decode(bytes.data(), bytes.size(), p) && g.put(p, 0).status == int(gp::Status::done), "the clone refused a state");
+    }
+    for (int k = 0; k < warm; ++k) g.step();
+    g.listen(600);
+    const auto first = g.look_bytes();
+    for (int k = 0; k < ticks; ++k) g.step();
+    const auto last = g.look_bytes();
+    nodus_headless_destroy(g.top);
+    to_file(job / "first.bin", first);
+    to_file(job / "last.bin", last);
+}
+
+// The clone: a state in a file, and between two bursts nothing at all, for as long as keeps it to its share of the time.
 struct Clone {
-    std::string file;
+    std::string file, program, library;
     std::atomic<bool>& busy;
     double share = 1. / 3, worked = 0;
     int bursts = 0;
     view::Reading burst(const solve::State& state, const view::Reading& of, int warm = 8, int ticks = 36) {
         const auto began = Clock::now();
+        const auto job = fs::path(file).parent_path();
+        to_file(job / "policy.bin", state.empty() ? std::vector<std::uint8_t>{} : gp::encode(Graph::as_policy(state, of)));
+        fs::remove(job / "last.bin");
         busy = true;
-        Graph g;
-        g.top = nodus_headless_create();
-        mock::must(nodus_headless_load_file(g.top, file.c_str()), "the clone does not load");
-        if (!state.empty()) mock::must(g.put(state, of, 0).status == int(gp::Status::done), "the clone refused a state");
-        for (int k = 0; k < warm; ++k) g.step();
-        g.listen(600);
-        const auto first = view::read(g.look());
-        for (int k = 0; k < ticks; ++k) g.step();
-        auto window = view::between(first, view::read(g.look()));
-        nodus_headless_destroy(g.top);
+        const auto quoted = [](const std::string& s) { return '"' + s + '"'; };
+        const int ended = std::system(quoted(quoted(program) + " " + quoted(library) + " burst " + quoted(job.string()) + " " + std::to_string(warm) + " " + std::to_string(ticks) +
+                                             " > " + quoted((job / "burst.log").string()) + " 2>&1").c_str());
         busy = false;
+        mock::must(!ended && fs::exists(job / "last.bin"), "a burst ended with " + std::to_string(ended));
+        auto window = view::between(view::read(Graph::snapshot(file_bytes(job / "first.bin"))), view::read(Graph::snapshot(file_bytes(job / "last.bin"))));
         ++bursts;
         const double took = ms_since(began);
         worked += took;
@@ -287,24 +325,48 @@ struct Verdict {
     double clone_gain = 0, clone_doubt = 0, live_gain = 0, live_doubt = 0, delivered = 1, later = 0, beside = 0;
     int pairs_better = 0, pairs = 0, bursts = 0;
     bool attractive = false, right = false;
+    std::string unlike;
 };
-Verdict tune(const mock::Network& n, const mock::Rows& rows, const std::string& folder, int tries) {
+// Whether the untouched clone does what the running graph does: every path carries about as many packets a tick. If it does
+// not, nothing it shows is worth anything here.
+std::string differs(const view::Reading& live, const view::Reading& clone) {
+    if (!live.same_graph(clone)) return "another graph";
+    for (std::size_t i = 0; i < live.paths.size(); ++i) {
+        const double a = double(live.paths[i].r.reads), b = double(clone.paths[i].r.reads) / clone.ticks * live.ticks;
+        if (std::max(a, b) >= solve::enough && std::min(a, b) < solve::least_share * std::max(a, b))
+            return live.tables[std::size_t(live.paths[i].a)].name + " -> " + live.tables[std::size_t(live.paths[i].b)].name + " carries " + std::to_string(int(a)) + " live and " + std::to_string(int(b)) + " in the copy";
+    }
+    return {};
+}
+Verdict tune(const mock::Network& n, const mock::Rows& rows, const std::string& folder, int tries, const std::string& program, const std::string& library) {
     Verdict v;
     v.network = n.name;
     std::atomic<bool> busy{false};
     Live live(mock::build(n, rows, folder), busy);
     std::this_thread::sleep_for(std::chrono::seconds(2));
-    Clone clone{folder + "/clone.canvas", busy};
+    Clone clone{folder + "/clone.canvas", program, library, busy};
     live.between_ticks([&](Graph& g) { mock::must(nodus_headless_save_file(g.top, clone.file.c_str()), "the live graph's state is not copied"); });
     std::vector<view::Reading> plain;
     for (int k = 0; k < 5; ++k) plain.push_back(clone.burst({}, {}));
     const auto usual = solve::usual(plain);
+    // The running graph is looked at once, for two seconds, and is then left as it was.
+    view::Reading here;
+    live.between_ticks([&](Graph& g) { g.listen(600); here = view::read(g.look()); });
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    live.between_ticks([&](Graph& g) { here = view::between(here, view::read(g.look())); g.ask(hook::request(hook::Op::MeterEdges, 1, -1, -1, 0, -1, "", nullptr, 0)); });
+    v.unlike = differs(here, usual.all);
+    v.bursts = clone.bursts;
+    if (!v.unlike.empty()) { v.right = n.answer == mock::Answer::refuse; return v; }
     solve::Search search(solve::candidates(usual.all), 5);
     for (int k = 0; !search.done(); ++k) {
         if (k == tries) search.finish();
         if (search.done()) break;
         const auto state = search.next();
-        search.measured(solve::judge(clone.burst(state, usual.all), usual, state));
+        const bool against = search.on_reference();
+        const auto m = solve::judge(clone.burst(state, usual.all), usual, state);
+        search.measured(m);
+        std::printf("try %d | %s | cost %.3f, a tick %.3f ms | %s | tried %d, kept %d, noise %.3f%s%s | %s\n", k + 1, against ? "best so far" : "candidate  ", m.cost, m.tick, m.sound ? "sound" : m.why.c_str(),
+                    search.tried(), search.kept(), search.noise(), search.finishing() ? ", finishing" : "", search.done() ? ", done" : "", told(state, usual.all).c_str());
     }
     const auto best = search.best();
     v.state = told(best, usual.all);
@@ -316,7 +378,7 @@ Verdict tune(const mock::Network& n, const mock::Rows& rows, const std::string& 
     // On the live graph, in turns. A trial undoes itself, so whatever happens to this program it has its own settings back.
     struct Turn { double tick = 0, delivered = 0, age = 0; };
     const auto turn = [&](bool changed) {
-        if (changed) live.between_ticks([&](Graph& g) { mock::must(g.put(best, usual.all, 600).status == int(gp::Status::done), "the live graph refused the state"); });
+        if (changed) live.between_ticks([&](Graph& g) { const auto r = g.put(Graph::as_policy(best, usual.all), 600); mock::must(r.status == int(gp::Status::done), "the live graph refused the state, " + std::to_string(r.status)); });
         std::this_thread::sleep_for(std::chrono::milliseconds(400));
         std::vector<mock::Counts> a, b;
         live.between_ticks([&](Graph& g) { a = mock::truth(mock::inside(g.top), n); });
@@ -345,7 +407,7 @@ Verdict tune(const mock::Network& n, const mock::Rows& rows, const std::string& 
         }
         v.live_gain = mean(gains); v.live_doubt = error_of(gains); v.delivered = mean(shares); v.later = mean(later);
     }
-    v.right = n.nothing_to_gain ? !v.attractive : v.attractive ? v.pairs_better == v.pairs && v.live_gain >= .05 && v.delivered >= .95 : true;
+    v.right = n.answer == mock::Answer::leave ? !v.attractive : n.answer == mock::Answer::gain && v.attractive && v.pairs_better == v.pairs && v.live_gain >= .05 && v.delivered >= .95;
     return v;
 }
 // The two rows, from one library for a work folder: Nodus compiles them once, and several networks can be tried side by side.
@@ -359,12 +421,15 @@ mock::Rows rows_of(const fs::path& folder) {
 int main(int argc, char** argv) {
     if (argc < 3) { std::printf("usage: mock_network_test <work folder> rows|counts|hurry|tune [network]...\n"); return 2; }
     const auto work = fs::path(argv[1]) / ("mock_" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count()));
-    fs::create_directories(work);
-    const std::string what = argv[2];
+    std::string what = argv[2];
+    int tries = 90;                                    // "tune:12" tries twelve states
+    if (const auto at = what.find(':'); at != std::string::npos) { tries = std::max(1, std::atoi(what.c_str() + at + 1)); what.resize(at); }
+    if (what != "burst") fs::create_directories(work);
     const std::set<std::string> only(argv + 3, argv + argc);
     try {
         const mock::Rows rows = rows_of(argv[1]);
         if (what == "rows") return 0;
+        if (what == "burst") { burst(argv[3], std::atoi(argv[4]), std::atoi(argv[5])); return 0; }
         std::printf("%u cores, %.0f rounds a microsecond\n", std::thread::hardware_concurrency(), mock::rounds_a_microsecond());
         for (const auto& n : mock::networks()) {
             if (!only.empty() && !only.count(n.name)) continue;
@@ -380,10 +445,10 @@ int main(int argc, char** argv) {
                                 r.gone ? "yes" : "NO", r.off, r.on, r.again, r.dearer, r.doubt, r.left, r.unsure, matches ? "" : " DIFFER", r.first.empty() ? "" : " | ", r.first.c_str());
                     std::fflush(stdout);
                 } else {
-                    const auto v = tune(n, rows, work.string(), 90);
+                    const auto v = tune(n, rows, work.string(), tries, fs::absolute(argv[0]).string(), fs::absolute(argv[1]).string());
                     failures += !v.right;
                     std::printf("proof | %-15s | %s | clone %.1f %% +- %.1f in %d bursts | %s | live %.1f %% +- %.1f, better in %d of %d, delivered %.0f %%, later by %.2f ms | a live tick beside the clone %+.1f %% | %s\n",
-                                v.network.c_str(), v.right ? "ok  " : "MISS", 100 * v.clone_gain, 100 * v.clone_doubt, v.bursts, v.attractive ? "tried" : "left alone", 100 * v.live_gain, 100 * v.live_doubt,
+                                v.network.c_str(), v.right ? "ok  " : "MISS", 100 * v.clone_gain, 100 * v.clone_doubt, v.bursts, !v.unlike.empty() ? ("copy refused: " + v.unlike).c_str() : v.attractive ? "tried" : "left alone", 100 * v.live_gain, 100 * v.live_doubt,
                                 v.pairs_better, v.pairs, 100 * v.delivered, v.later, 100 * v.beside, v.state.c_str());
                     std::fflush(stdout);
                 }

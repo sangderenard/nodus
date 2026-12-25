@@ -17,6 +17,8 @@ struct Settings {
     std::uint32_t takes = 1;           // the most jobs in one run
     std::uint32_t insists = 0;         // 1: it sends whether there is room or not; 0: a job waits for room
     std::uint32_t seeds = 0;           // the jobs that begin without their last input, so that a loop starts
+    std::uint32_t reseeds = 0;         // 1: so many again each time it is loaded. A saved canvas has nothing of its cables'
+                                       // packets: a loop that was running stands still in a copy unless somebody does this
     std::uint32_t burst = 1;           // a source: packets each time
     float mean_us = 0, spread = 0;     // the work of a job; spread 0 always that, 1 as uneven as chance arrivals
     float period_us = 0;               // a source: between times; 0 each run

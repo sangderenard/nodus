@@ -313,6 +313,12 @@ public:
     // it is no slower without them. Then it is measured against the untouched graph, `pairs` times.
     void finish() {
         if (ending_) return;
+        // A state that is ahead and only waits to be sure of it is settled first: that is a few pairs, not a search.
+        if (double m = 0, e = 0; job_ == Job::breed && !differences_.empty()) {
+            mean(differences_, m, e);
+            if (m < -2 * noise()) { wanted_ = true; return; }
+        }
+        wanted_ = false;
         ending_ = true;
         drop();
         std::map<Setting, std::vector<int>> alike;
@@ -326,7 +332,7 @@ public:
             }
         shed();
     }
-    bool finishing() const { return ending_; }
+    bool finishing() const { return ending_ || wanted_; }
     bool done() const { return done_; }
     const State& best() const { return best_; }
     double gain() const { return gain_; }           // the share of the untouched graph's cost saved, once done
@@ -364,6 +370,7 @@ private:
     Job job_ = Job::breed;
     Now now_ = Now::reference;
     bool open_{}, done_{}, ending_{};
+    bool wanted_{};          // the end was asked for while a state was ahead
     std::deque<std::vector<int>> shed_;
     int shed_until_{};
     double last_{}, trial_cost_{}, gain_{}, doubt_{};
@@ -514,6 +521,7 @@ private:
         // The best's own reading still stands when the best has not changed.
         last_ = stands;
         now_ = stands > 0 ? Now::candidate : Now::reference;
+        if (wanted_) finish();
     }
     void shed() {
         if (!shed_until_) shed_until_ = windows_ + sheds;

@@ -68,6 +68,11 @@
 #include <unordered_set>
 #include <tuple>
 #include <vector>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -6304,6 +6309,14 @@ bool mint_edge_leaves(NodusHeadlessGraph* g, int32_t module, int32_t contact) {
     return false;
 }
 
+int process_number() {
+#ifdef _WIN32
+    return _getpid();
+#else
+    return static_cast<int>(getpid());
+#endif
+}
+
 // The nested canvas's frame, made in a graph of its own and handed to the canvas row as its saved state ("NCR1" v1: the
 // canvas file), the way any canvas row receives a canvas: the class tables (tensor-handle stack, stack loopback) and the
 // "returned" port. Its rows are pushed afterwards, live, by the Plugin-menu operator (nodus_headless_canvas_mint).
@@ -6323,7 +6336,7 @@ bool mint_canvas_state(std::vector<uint8_t>& state) {
     ok = ok && nodus_headless_declare_canvas_port(child, kReturnedPort, 1, 1) >= 0;
     std::error_code ec;
     const auto path = std::filesystem::temp_directory_path(ec) /
-                      ("nodus_canvas_mint_" + std::to_string(reinterpret_cast<uintptr_t>(child)) + ".nodus.txt");
+                      ("nodus_canvas_mint_" + std::to_string(process_number()) + "_" + std::to_string(reinterpret_cast<uintptr_t>(child)) + ".nodus.txt");
     ok = ok && !ec && nodus_headless_save_file(child, path.string().c_str());
     nodus_headless_destroy(child);
     std::vector<uint8_t> canvas;

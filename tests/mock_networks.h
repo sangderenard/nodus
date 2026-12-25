@@ -18,11 +18,14 @@
 namespace mock {
 struct Station { std::string name; Settings settings; };
 struct Cable { int a, out, b, in, slots = 8, keep = 0; };
+// What whoever tunes a copy of it should come to: there is something to gain; nothing is, leave it alone; or the copy is
+// not like the running graph, and nothing learnt from it counts.
+enum class Answer { gain, leave, refuse };
 struct Network {
     std::string name, trick;
     std::vector<Station> stations;
     std::vector<Cable> cables;
-    bool nothing_to_gain = false;       // the right answer is to leave it alone
+    Answer answer = Answer::gain;
 };
 
 inline Settings source_of(float period_us, std::uint32_t burst = 1, float mean = 0) { Settings s; s.role = source; s.inputs = 0; s.period_us = period_us; s.burst = burst; s.mean_us = mean; return s; }
@@ -45,9 +48,15 @@ inline std::vector<Network> networks() {
     all.push_back({"late join", "the join waits for the slow branch, and the quick one's full queue looks like the trouble",
         {{"source", source_of(frame)}, {"quick", work_of(100)}, {"slow", work_of(1400, .6f)}, {"slower", work_of(700)}, {"join", work_of(100, 0, 2)}, {"end", sink_of()}},
         {{0, 0, 1, 0}, {0, 1, 2, 0}, {2, 0, 3, 0}, {1, 0, 4, 0, 12}, {3, 0, 4, 1, 12}, {4, 0, 5, 0}}});
-    all.push_back({"loop", "a loop with two packets in it: a station that skips ticks starves the whole of it",
-        {{"mix", seeded(work_of(500, 0, 2), 2)}, {"test", work_of(500)}, {"end", sink_of()}, {"source", source_of(frame)}},
-        {{3, 0, 0, 0}, {0, 0, 1, 0}, {1, 0, 0, 1}, {0, 1, 2, 0}}});
+    for (const bool again : {true, false}) {
+        auto mix = seeded(work_of(500, 0, 2), 2);
+        mix.reseeds = again;
+        all.push_back({again ? "loop" : "lost packets", again ? "a loop with two packets in it: a station that skips ticks starves the whole of it" :
+                       "the same, but a saved copy has not the two packets: its loop stands still, and looks wonderfully cheap",
+            {{"mix", mix}, {"test", work_of(500)}, {"end", sink_of()}, {"source", source_of(frame)}},
+            {{3, 0, 0, 0}, {0, 0, 1, 0}, {1, 0, 0, 1}, {0, 1, 2, 0}}});
+        if (!again) all.back().answer = Answer::refuse;
+    }
     all.push_back({"newest only", "a quick sensor overwrites what a slow reader did not take: a loss that is meant",
         {{"sensor", insists(source_of(4000, 3))}, {"filter", work_of(900)}, {"end", sink_of()}},
         {{0, 0, 1, 0, 4, 2}, {1, 0, 2, 0}}});
@@ -77,7 +86,7 @@ inline std::vector<Network> networks() {
         Network n{"nothing to gain", "every station does next to nothing: whatever looks better is chance", 
             {{"source", source_of(frame)}, {"one", work_of(2)}, {"two", work_of(2)}, {"three", work_of(2)}, {"end", sink_of()}},
             {{0, 0, 1, 0}, {1, 0, 2, 0}, {2, 0, 3, 0}, {3, 0, 4, 0}}};
-        n.nothing_to_gain = true;
+        n.answer = Answer::leave;
         all.push_back(std::move(n));
     }
     std::uint64_t seed = 11;
