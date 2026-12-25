@@ -1421,7 +1421,10 @@ void lay_data_dish(HouseBuild& h) {
         }
     }
     if(const auto raster=h.raster_board();!raster.empty()){
-        lane("data_geometry",-1,4,true,dish+"11");
+        // The gateway can be closed or stuck. This wire then keeps its newest packets instead of refusing more: refusing
+        // would reach back through the dish and the raster to the Phong board and stop the player's picture
+        // (tests/phong_stuck_reader_test.cpp). The gateway starts again at the dish's next keyframe, within five seconds.
+        lane("data_geometry",-1,64,true,dish+"11",64);
         h.cable("@"+raster+".phong_raster:geometry feed > @"+name+".data_dish:geometry in",
                 "bytes 8 slots 4 type abstract-tensor dtype 16 empty skip");
         if(h.has("map_video_lab_vcr"))
