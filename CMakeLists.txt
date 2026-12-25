@@ -1107,7 +1107,8 @@ target_compile_definitions(inventory_pickup_test PRIVATE NOMINMAX STUDIO_MACHINE
 add_test(NAME inventory_pickup_test COMMAND inventory_pickup_test)
 
 # The ground dug, filled, saved and loaded again (module_library/source/tools/house/pond_ground.cpp).
-add_executable(pond_ground_dig_test tests/pond_ground_dig_test.cpp module_library/source/tools/house/pond_ground.cpp)
+add_executable(pond_ground_dig_test tests/pond_ground_dig_test.cpp module_library/source/tools/house/pond_ground.cpp
+  module_library/source/tools/house/wall_press.cpp)
 target_include_directories(pond_ground_dig_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
   ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
 target_link_libraries(pond_ground_dig_test PRIVATE nodus_tensor_core)
