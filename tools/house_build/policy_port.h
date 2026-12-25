@@ -81,17 +81,14 @@ inline std::pair<int, int> lay_policy_stream(NodusHeadlessGraph* canvas, const P
     return lay_row(canvas, link.table, tool, settings.bytes);
 }
 
-inline constexpr const char* graph_view_table_name = "Graph view";
-// The head's graph view (house/graph_view.cpp) between a device peer canvas's shell ports and the tables they went to,
-// with its own link to the house.
-inline void lay_graph_view(NodusHeadlessGraph* canvas, const char* view_tool, const char* stream_tool) {
-    const auto [view, row] = lay_row(canvas, graph_view_table_name, view_tool, {});
-    const auto [link, stream] = lay_policy_stream(canvas, head_policy, stream_tool, true);
-    const auto contact = [](int r, int pin) { return GP_CANVAS_ROW_PORT_CONTACT_BASE + r * GP_CANVAS_ROW_PORT_STRIDE + pin; };
-    const auto cable = [&](GP_CanvasEdgeDesc desc, const NodusHeadlessFifoConfig& fifo) {
-        const auto edge = nodus_headless_add_edge(canvas, &desc, 0);
-        if (edge < 0 || !nodus_headless_configure_edge_fifo(canvas, edge, &fifo)) throw std::runtime_error("Cannot cable the graph view");
-    };
+inline int row_contact(int row, int pin) { return GP_CANVAS_ROW_PORT_CONTACT_BASE + row * GP_CANVAS_ROW_PORT_STRIDE + pin; }
+inline void lay_cable(NodusHeadlessGraph* canvas, const GP_CanvasEdgeDesc& desc, const NodusHeadlessFifoConfig& fifo) {
+    const auto edge = nodus_headless_add_edge(canvas, &desc, 0);
+    if (edge < 0 || !nodus_headless_configure_edge_fifo(canvas, edge, &fifo)) throw std::runtime_error("Cannot cable a view of the head");
+}
+// Puts a view between a device peer canvas's shell ports and what they went to. Its row's pins: input, display info, wheel,
+// picture and pointer in from 0, and the same out from 6.
+inline void lay_view_between(NodusHeadlessGraph* canvas, int view, int row) {
     const int root = nodus_headless_canvas_root_module(canvas);
     struct Pass { const char* port; int in, out; bool from_shell; };
     for (const Pass& pass : {Pass{nodus_shell_input_v2, 0, 6, true}, Pass{nodus_shell_display_info, 1, 7, true}, Pass{nodus_shell_wheel, 2, 8, true},
@@ -110,19 +107,27 @@ inline void lay_graph_view(NodusHeadlessGraph* canvas, const char* view_tool, co
             if (!nodus_headless_get_edge(canvas, e, &old, &type)) continue;
             if (pass.from_shell ? old.a_module != root || old.a_contact_idx != at : old.b_module != root || old.b_contact_idx != at) continue;
             if (!nodus_headless_get_edge_fifo_config(canvas, e, &fifo) || !nodus_headless_remove_edge(canvas, e)) break;
-            cable({old.a_module, old.a_contact_idx, view, contact(row, pass.in)}, fifo);
-            cable({view, contact(row, pass.out), old.b_module, old.b_contact_idx}, fifo);
+            lay_cable(canvas, {old.a_module, old.a_contact_idx, view, row_contact(row, pass.in)}, fifo);
+            lay_cable(canvas, {view, row_contact(row, pass.out), old.b_module, old.b_contact_idx}, fifo);
             moved = true;
         }
         if (!moved) throw std::runtime_error(std::string("The device peer has no cable at ") + pass.port);
     }
-    const NodusHeadlessFifoConfig tensors{8, 4, 0, nodus_headless_abstract_tensor_type_id(), 2, 0, 0};
-    cable({view, contact(row, 11), link, contact(stream, 0)}, tensors);
-    cable({link, contact(stream, 1), view, contact(row, 5)}, tensors);
     for (int pin = 0; pin < 6; ++pin)
-        if (!nodus_headless_set_port_empty(canvas, view, contact(row, pin), nodus::kPortEmptySkip)) throw std::runtime_error("Cannot clock the graph view");
-    if (!nodus_headless_set_port_empty(canvas, link, contact(stream, 0), nodus::kPortEmptySkip) ||
-        !nodus_headless_set_module_empty_input(canvas, view, 1) || !nodus_headless_set_module_empty_input(canvas, link, 1))
+        if (!nodus_headless_set_port_empty(canvas, view, row_contact(row, pin), nodus::kPortEmptySkip)) throw std::runtime_error("Cannot clock a view of the head");
+    if (!nodus_headless_set_module_empty_input(canvas, view, 1)) throw std::runtime_error("Cannot clock a view of the head");
+}
+
+inline constexpr const char* graph_view_table_name = "Graph view";
+// The head's graph view (house/graph_view.cpp), with its own link to the house.
+inline void lay_graph_view(NodusHeadlessGraph* canvas, const char* view_tool, const char* stream_tool) {
+    const auto [view, row] = lay_row(canvas, graph_view_table_name, view_tool, {});
+    const auto [link, stream] = lay_policy_stream(canvas, head_policy, stream_tool, true);
+    lay_view_between(canvas, view, row);
+    const NodusHeadlessFifoConfig tensors{8, 4, 0, nodus_headless_abstract_tensor_type_id(), 2, 0, 0};
+    lay_cable(canvas, {view, row_contact(row, 11), link, row_contact(stream, 0)}, tensors);
+    lay_cable(canvas, {link, row_contact(stream, 1), view, row_contact(row, 5)}, tensors);
+    if (!nodus_headless_set_port_empty(canvas, link, row_contact(stream, 0), nodus::kPortEmptySkip) || !nodus_headless_set_module_empty_input(canvas, link, 1))
         throw std::runtime_error("Cannot clock the graph view");
 }
 

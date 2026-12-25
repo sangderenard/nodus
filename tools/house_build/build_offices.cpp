@@ -38,6 +38,7 @@
 #include "nodus_shell_contract.h"
 #include "python_row_workflow.h"
 #include "house/freight_lift.h"
+#include "house/work_view.h"
 #include "stack_fan_settings.h"
 #include "tcp_byte_stream_tool.h"
 #include "policy_port.h"
@@ -1231,7 +1232,7 @@ void lay_player_controls(HouseBuild& h) {
 // Local native device peers retain the same system port records. Video and audio use the
 // existing tensor packet codec so neither a tensor handle nor a process address crosses the wire.
 constexpr std::uint16_t head_input_port=18810,head_display_info_port=18811,head_display_port=18812,
-                        head_pointer_port=18813,head_audio_port=18814,head_wheel_port=18815;
+                        head_pointer_port=18813,head_audio_port=18814,head_wheel_port=18815,head_aim_port=18817;
 constexpr std::uint64_t head_packet_limit=64u*1024u*1024u;
 
 struct HeadRow {int table, row;};
@@ -1282,6 +1283,13 @@ void lay_head_transport(HouseBuild& h,NodusHeadlessGraph* canvas) {
         h.cable("@Native head wheel.tcp_byte_stream:receive > @"+io+".game_controller:wheel",cable_text(sizeof(double),8)+" empty skip");
     }
     head_stream(h,canvas,"Native head pointer",head_pointer_port,sizeof(NodusShellPointer),true,false,true);
+    // Where the player stands and looks, for the head's work view; the newest.
+    if(auto walkers=h.lines_of("map_walk_board");!walkers.empty()) {
+        const auto walker=word(walkers.front(),"walk board");
+        head_stream(h,canvas,"Native head aim",head_aim_port,sizeof(studio::machines::InventoryPickupRay),true,false,true);
+        h.cable("@"+walker+".walk_collide:control aim > @Native head aim.tcp_byte_stream:send",
+                "bytes "+std::to_string(sizeof(studio::machines::InventoryPickupRay))+" slots 1 keep 1 empty skip");
+    }
     const char* tensor="bytes 8 slots 2 type abstract-tensor";
     head_codec(h,canvas,"Native head display packet",false,true);
     head_stream(h,canvas,"Native head display",head_display_port,-1,true,false,true);
@@ -1492,6 +1500,43 @@ void lay_data_dish(HouseBuild& h) {
     }
 }
 
+// The head's work view, its shelf of photographs, and the stream that says where the player stands (house/work_view.h).
+void lay_work_view(HouseBuild& house,HouseBuild& peer,NodusHeadlessGraph* canvas) {
+    using namespace studio::machines;
+    const auto tool=peer.tool_id("work_view"),shelf_tool=peer.tool_id("photo_shelf");
+    if(tool.empty()||shelf_tool.empty()||!house.has("map_walk_board"))return;
+    WorkViewSettings settings;
+    for(auto& line:house.lines_of("controls")) {
+        double move{},run{},jump{},look{};
+        if(line>>move>>run>>jump>>look&&look>0)settings.sensitivity=look;
+    }
+    for(auto& line:house.lines_of("face_control")) {
+        WorkControl c;
+        std::string identity,machine,action;
+        bool drag{};
+        std::array<double,6> plane{};
+        if(!(line>>std::quoted(c.machine)>>std::quoted(identity)>>std::quoted(c.label)>>std::quoted(machine)>>std::quoted(action)>>drag))continue;
+        for(auto& v:c.center)line>>v;
+        for(auto& v:plane)line>>v;
+        for(auto& v:c.normal)line>>v;
+        for(auto& v:c.half)line>>v;
+        if(!line)continue;
+        if(c.label.empty())c.label=identity;
+        settings.controls.push_back(std::move(c));
+    }
+    const auto aim=head_stream(peer,canvas,"Device aim",head_aim_port,sizeof(InventoryPickupRay),false,true);
+    const auto [view,row]=lay_row(canvas,"Work view",tool.c_str(),saved(settings));
+    const auto folder=(house.home/"photos").u8string();
+    const auto [shelf,reader]=lay_row(canvas,"Photo shelf",shelf_tool.c_str(),saved(PhotoAlbumSettings{{folder.begin(),folder.end()}}));
+    lay_view_between(canvas,view,row);
+    lay_cable(canvas,{aim.table,contact(aim.row,1),view,row_contact(row,5)},fifo(sizeof(InventoryPickupRay),2));
+    lay_cable(canvas,{view,row_contact(row,11),shelf,row_contact(reader,0)},fifo(sizeof(PhotoAsk),2));
+    lay_cable(canvas,{shelf,row_contact(reader,1),view,row_contact(row,12)},fifo(sizeof(PhotoPrint),2));
+    if(!nodus_headless_set_port_empty(canvas,view,row_contact(row,12),nodus::kPortEmptySkip)||
+       !nodus_headless_set_module_empty_input(canvas,shelf,1)||!nodus_headless_set_module_exec_mode(canvas,shelf,3))
+        throw std::runtime_error("Cannot clock the work view");
+}
+
 }  // namespace
 
 void build_device_peer(HouseBuild& house,const std::filesystem::path& file) {
@@ -1522,6 +1567,7 @@ void build_device_peer(HouseBuild& house,const std::filesystem::path& file) {
             port_out(canvas,nodus_shell_audio,unpack.table,contact(unpack.row,1),tensors);
         }
         lay_shell_link(canvas);
+        lay_work_view(house,peer,canvas);
         if(const auto view=peer.tool_id("graph_view");!view.empty())lay_graph_view(canvas,view.c_str(),peer.tool_id("tcp_byte_stream").c_str());
         if(!nodus_headless_save_file(canvas,file.string().c_str()))throw std::runtime_error("Cannot save the device peer canvas");
         nodus_headless_destroy(peer.top);
