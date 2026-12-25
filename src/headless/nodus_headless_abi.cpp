@@ -4727,13 +4727,16 @@ void TimingObservation::put(const CanvasLook& look, int32_t parent, int32_t owne
 }
 
 void TimingObservation::nested(NodusHeadlessGraph* g, NodusHeadlessGraph* child, int32_t parent, int32_t module, int32_t row, size_t holder) {
+    std::shared_ptr<const CanvasLook> look;
     if (std::unique_lock<std::mutex> between(child->stepping, std::try_to_lock); between) {
         nodus_headless_row_canvas(g, module, row);          // so that it knows whose loan it follows
-        canvas(child, parent, module, row);
-        return;
+        if (snapshot.tables[holder].head.mode != 3 && !gp_canvas_free_workers_running(g->ctx)) return canvas(child, parent, module, row);
+        // Free workers step it at any time, so the next look may find it busy: it keeps this one, to be given then.
+        leave_look(child, asked_ns);
+        { std::lock_guard<std::mutex> lock(child->look_mu); look = child->look; }
+        if (look && look->meter == meter && look->taken_ns) return put(*look, parent, module, row);
     }
     still = false;
-    std::shared_ptr<const CanvasLook> look;
     { std::lock_guard<std::mutex> lock(child->look_mu); look = child->look; }
     const bool counts = look && look->meter == meter;       // another loan's counts are not these
     if (!counts || look->taken_ns < asked_ns) {
@@ -4980,6 +4983,9 @@ void serve_edge_meter(NodusHeadlessGraph* top) {
     if (top->timing_ticks.load(std::memory_order_relaxed) > 0 && top->timing_ticks.fetch_sub(1, std::memory_order_acq_rel) == 1) follow_loan(top);
     if (!top->meter_until) return;
     if (top->tick_id >= top->meter_until) { request_edge_meter(top, 0, ""); return; }
+    // The last reading waits for nobody, so a canvas that is always busy is asked for its own a little before.
+    if (top->graph_report && top->tick_id + kLookTries == top->meter_until)
+        report_graph_checkpoint(top, std::chrono::steady_clock::now(), false, true);
     if (top->tree_wires) gp_table_meta_feed_tick(top->tree_wires, top->tick_id);
 }
 

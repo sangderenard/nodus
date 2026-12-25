@@ -975,12 +975,11 @@ public:
     // Before a wheel moves its readers up to target_min: the tensor handles in the slots no reader has taken yet (every
     // reader's next sequence at or below the slot) go to the overwritten list. A slot some reader already took belongs
     // to that reader. Only an edge of tensor handles has any; every other edge's samples are plain values.
-    // The reader must finish taking ownership before the writer can decide
-    // that nobody took the same slot. Only tensor wheels need this lock.
+    // The reader must finish taking a packet before the writer can decide that nobody took it: a wheel's writer moves its
+    // readers on, and without this one that is just then taking a packet would be put back behind where it was moved to,
+    // and its packet counted both taken and overwritten. Only a wheel's writer moves readers; a queue takes no lock.
     std::unique_lock<std::mutex> wheel_ownership() {
-        static const auto type = ValueTypeRegistry::global().builtin(VT_ABSTRACT_TENSOR);
-        if (impl->top_k && impl->type_id == type)
-            return std::unique_lock<std::mutex>(impl->overwritten_mu);
+        if (impl->top_k) return std::unique_lock<std::mutex>(impl->overwritten_mu);
         return {};
     }
     void collect_overwritten_handles(uint64_t target_min) {
@@ -1348,6 +1347,7 @@ public:
         ReaderEntry* r = find_reader(reader_id);
         if (!r) return false;
 
+        auto ownership = wheel_ownership();
         uint64_t rseq = r->seq.load(std::memory_order_relaxed);
         size_t slot = static_cast<size_t>(rseq % static_cast<uint64_t>(impl->slots));
         uint64_t observed = impl->slot_seq[slot].load(std::memory_order_acquire);
