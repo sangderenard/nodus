@@ -1111,8 +1111,13 @@ void lay_photo_desk(HouseBuild& h) {
     if (slash == std::string::npos) throw std::runtime_error(board + " names no machine");
     auto* canvas = h.machine(h.place_parent(board.substr(0, slash)), board.substr(0, slash), nullptr);
     const int table = h.table(canvas, board);
-    h.table_class(canvas, table, std::string("nodus.table-class.v1\nclass PhotoDesk\n") + kPowerBoardFields);
+    // The card runs on the crystal fitted to it, as the dyno desk's does.
+    const auto timing = crystal_timing_product(h);
+    const double crystal = board_crystal(h, board);
+    if (timing.empty() || !(crystal > 0.)) throw std::runtime_error(board + ": no timing-card product or fitted crystal");
+    h.table_class(canvas, table, timed_class(h, timing, std::string("nodus.table-class.v1\nclass PhotoDesk\n") + kPowerBoardFields));
     h.power_board(canvas, table, always_on(), {});
+    lay_timing_card(h, canvas, table, timing, "dt", crystal);
     h.row(canvas, table, "photo_desk", saved(desk));
 
     std::string walker, camera, raster;
