@@ -889,11 +889,11 @@ public:
         auto targets=card.standing_places(result.room,face,player_.height,live_obstruction,dynamic,replaced_poses);
         if(targets.empty())return result;
         result.action=JourneyAction::approach_object;
-        result.destination_room=room;
+        result.destination_room=result.room;
         result.threshold=selected->center;
         result.departure_eye=departure;
         std::snprintf(result.object,sizeof(result.object),"%s",selected->identity.c_str());
-        search.begin_to(card,room,{player_.x,player_.y-player_.height,player_.z},std::move(targets),std::move(dynamic),std::move(replaced_poses));
+        search.begin_to(card,result.room,{player_.x,player_.y-player_.height,player_.z},std::move(targets),std::move(dynamic),std::move(replaced_poses));
         return result;
     }
     std::vector<Vec> complete_journey(const JourneyHeader& plan,const RoomSearch& search) const {
