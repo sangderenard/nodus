@@ -38,6 +38,12 @@ namespace view = studio::graph_view;
 using Clock = std::chrono::steady_clock;
 constexpr double frame = 1. / 60;
 int failures = 0;
+// Nodus's own graph page (HOUSE_RUN_GRAPH's) of whatever runs here, one entry a graph, when MOCK_PAGE names a file.
+bool on_a_page() { const char* p = std::getenv("MOCK_PAGE"); return p && *p; }
+void page(NodusHeadlessGraph* top, const std::string& label) {
+    if (on_a_page() && !nodus_headless_graph_report_begin(top, std::getenv("MOCK_PAGE"), label.c_str(), label.c_str())) std::printf("%s has no page\n", label.c_str());
+}
+void off_the_page(NodusHeadlessGraph* top) { nodus_headless_graph_report_finish(top, 1); }
 
 // Said since the counts were corrected; a build from before does not say it, and can be put to the same test.
 template <class R> bool unread(const R& r) { if constexpr (requires { r.unread; }) return r.unread; else return false; }
@@ -78,7 +84,8 @@ struct Graph {
         }
         throw std::runtime_error("no answer from the hook port");
     }
-    void listen(int ticks, const std::function<void()>& at_boundary = {}) { ask(hook::request(hook::Op::MeterEdges, 1, -1, -1, ticks, -1, "mock", nullptr, 0), at_boundary); }
+    void listen(int ticks, const std::function<void()>& at_boundary = {}) { ask(hook::request(hook::Op::MeterEdges, 1, -1, -1, ticks, -1, window.c_str(), nullptr, 0), at_boundary); }
+    std::string window = "mock";                       // what a lent window is called on the page
     std::vector<std::uint8_t> look_bytes() { return ask(hook::timing_request(2, false, true)); }
     hook::TimingSnapshot look(const std::function<void()>& at_boundary = {}) { return snapshot(ask(hook::timing_request(2, false, true), at_boundary)); }
     static hook::TimingSnapshot snapshot(const std::vector<std::uint8_t>& bytes) {
@@ -127,6 +134,7 @@ Row counts(const mock::Network& n, const mock::Rows& rows, const std::string& fo
     Row out{n.name, free ? "Free" : "on the tick"};
     Graph g;
     g.top = mock::build(n, rows, folder);
+    page(g.top, n.name + ", counts " + out.mode);
     auto* net = mock::inside(g.top);
     if (free) for (int m = 0; m < int(n.stations.size()); ++m) mock::must(nodus_headless_set_module_exec_mode(net, m, 3) && nodus_headless_set_module_free_clock(net, m, 1), "not Free");
     for (int k = 0; k < 30; ++k) g.step();
@@ -198,6 +206,7 @@ Row counts(const mock::Network& n, const mock::Rows& rows, const std::string& fo
     // Pair by pair, so that what drifts over the minute falls out. 3.1 standard errors: 99 in 100 for twelve pairs.
     out.off = middle(off); out.on = middle(on); out.again = middle(again);
     out.dearer = mean(dearer); out.doubt = 3.1 * error_of(dearer); out.left = mean(left); out.unsure = 3.1 * error_of(left);
+    off_the_page(g.top);
     nodus_headless_destroy(g.top);
     return out;
 }
@@ -207,6 +216,7 @@ Row counts(const mock::Network& n, const mock::Rows& rows, const std::string& fo
 int hurry(const mock::Network& n, const mock::Rows& rows, const std::string& folder, double seconds) {
     Graph g;
     g.top = mock::build(n, rows, folder);
+    page(g.top, n.name + ", hurry");
     auto* net = mock::inside(g.top);
     for (int m = 0; m < int(n.stations.size()); ++m) mock::must(nodus_headless_set_module_exec_mode(net, m, 3) && nodus_headless_set_module_free_clock(net, m, m % 2), "not Free");
     g.hurried = true;
@@ -217,6 +227,7 @@ int hurry(const mock::Network& n, const mock::Rows& rows, const std::string& fol
         g.ask(hook::request(hook::Op::MeterEdges, 1, -1, -1, 0, -1, "", nullptr, 0));
         if (loans % 5 == 0) g.step();
     }
+    off_the_page(g.top);
     nodus_headless_destroy(g.top);
     return loans;
 }
@@ -225,11 +236,15 @@ int hurry(const mock::Network& n, const mock::Rows& rows, const std::string& fol
 // The running graph, on a thread of its own at its own pace. What is asked of it is done between two of its ticks.
 class Live {
 public:
-    Live(NodusHeadlessGraph* top, std::atomic<bool>& clone_busy) {
+    Live(NodusHeadlessGraph* top, std::atomic<bool>& clone_busy, const std::string& name) {
         g_.top = top;
+        page(top, name + ", live");
+        g_.window = name + ", live, first look";
         g_.stepped = [&](double ms) { std::lock_guard lock(mu_); ticks_.push_back(ms); (clone_busy ? beside_ : alone_).push_back(ms); };
-        thread_ = std::thread([this] {
-            for (;;) {
+        thread_ = std::thread([this, name] {
+            for (std::uint64_t k = 0;; ++k) {
+                // The page's times: ten seconds lent, over and over, in both halves of every comparison alike.
+                if (on_a_page() && k % 660 == 0) nodus_headless_meter_edges(g_.top, 600, (name + ", live, last ten seconds").c_str());
                 {
                     std::unique_lock lock(mu_);
                     if (over_) return;
@@ -239,7 +254,7 @@ public:
             }
         });
     }
-    ~Live() { { std::lock_guard lock(mu_); over_ = true; } thread_.join(); nodus_headless_destroy(g_.top); }
+    ~Live() { { std::lock_guard lock(mu_); over_ = true; } thread_.join(); off_the_page(g_.top); nodus_headless_destroy(g_.top); }
     void between_ticks(std::function<void(Graph&)> work) {
         std::unique_lock lock(mu_);
         done_ = false; work_ = std::move(work);
@@ -275,11 +290,13 @@ void burst(const fs::path& job, int warm, int ticks) {
         gp::Policy p;
         mock::must(gp::decode(bytes.data(), bytes.size(), p) && g.put(p, 0).status == int(gp::Status::done), "the clone refused a state");
     }
+    if (const char* name = std::getenv("MOCK_NAME")) { page(g.top, std::string(name) + ", clone"); g.window = std::string(name) + ", clone, measured"; }
     for (int k = 0; k < warm; ++k) g.step();
     g.listen(600);
     const auto first = g.look_bytes();
     for (int k = 0; k < ticks; ++k) g.step();
     const auto last = g.look_bytes();
+    off_the_page(g.top);
     nodus_headless_destroy(g.top);
     to_file(job / "first.bin", first);
     to_file(job / "last.bin", last);
@@ -341,8 +358,11 @@ std::string differs(const view::Reading& live, const view::Reading& clone) {
 Verdict tune(const mock::Network& n, const mock::Rows& rows, const std::string& folder, int tries, const std::string& program, const std::string& library) {
     Verdict v;
     v.network = n.name;
+#ifdef _WIN32
+    _putenv_s("MOCK_NAME", n.name.c_str());            // for the bursts' processes
+#endif
     std::atomic<bool> busy{false};
-    Live live(mock::build(n, rows, folder), busy);
+    Live live(mock::build(n, rows, folder), busy, n.name);
     std::this_thread::sleep_for(std::chrono::seconds(2));
     Clone clone{folder + "/clone.canvas", program, library, busy};
     live.between_ticks([&](Graph& g) { mock::must(nodus_headless_save_file(g.top, clone.file.c_str()), "the live graph's state is not copied"); });

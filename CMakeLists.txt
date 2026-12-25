@@ -1012,6 +1012,12 @@ target_include_directories(mock_network_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
 target_link_libraries(mock_network_test PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
 target_compile_features(mock_network_test PUBLIC cxx_std_20)
 target_compile_definitions(mock_network_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
+add_executable(mock_network_watch tests/mock_network_watch.cpp)
+target_include_directories(mock_network_watch PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/tests
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
+target_link_libraries(mock_network_watch PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
+target_compile_features(mock_network_watch PUBLIC cxx_std_20)
+target_compile_definitions(mock_network_watch PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
 add_executable(graph_run_report_test tests/graph_run_report_test.cpp)
 target_include_directories(graph_run_report_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_features(graph_run_report_test PUBLIC cxx_std_20)
