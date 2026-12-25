@@ -296,6 +296,60 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+    // phong_raster_test <package> <unused> --panoramas <width>: places one after another on one raster, which keeps the
+    // lamps' shadow maps between them. Each picture must be the one a raster of its own makes, also after things moved.
+    if (argc > 4 && std::string_view(argv[3]) == "--panoramas") {
+        using namespace studio::machines;
+        using Clock = std::chrono::steady_clock;
+        const int w = std::atoi(argv[4]);
+        const auto geometry = std::make_shared<StudioGeometryState>(parse_scene(scene.property,package.string()));
+        const std::array<V3,4> places{{{15.71,4.644,-3.78},{15.88,4.65,-1.32},{16.52,4.65,-2.73},{15.12,4.65,-23.02}}};
+        const auto fresh = [&](const V3& eye) {
+            Raster raster;
+            std::string why;
+            if (!raster.open("",why)) throw std::runtime_error(why);
+            raster.load_studio(package.string(),scene,geometry);
+            raster.studio()->sync_geometry();
+            return capture_panorama(raster,eye,w,w/2,0.);
+        };
+        Raster raster;
+        std::string why;
+        if (!raster.open("",why)) { std::printf("SKIP panoramas: %s\n",why.c_str()); return 77; }
+        try {
+            raster.load_studio(package.string(),scene,geometry);
+            raster.studio()->sync_geometry();
+            const auto timed = [&](const V3& eye, const char* what) {
+                const auto began = Clock::now();
+                auto pixels = capture_panorama(raster,eye,w,w/2,0.);
+                std::printf("     panorama %d x %d, %s: %.0f ms\n",w,w/2,what,
+                            std::chrono::duration<double,std::milli>(Clock::now()-began).count());
+                return pixels;
+            };
+            timed(places[0],"shadows drawn");
+            std::vector<std::vector<std::uint8_t>> kept;
+            for (std::size_t i = 1; i < places.size(); ++i) kept.push_back(timed(places[i],"shadows kept"));
+            const bool same = kept[0] == fresh(places[1]);
+            // Things move: every pose that is no occupant's rises half a metre.
+            std::vector<PoseChange> moved;
+            for (std::size_t p = 1; p < geometry->base_poses.size(); ++p) {
+                if (geometry->scene.avatar_poses.contains(int(p))) continue;
+                auto matrix = geometry->base_poses[p];
+                matrix[13] += .5f;
+                moved.push_back({std::uint32_t(p),pose_replace,matrix});
+            }
+            geometry->set_pose_changes(0,moved);
+            raster.studio()->sync_geometry();
+            const auto after = timed(places[1],"after things moved");
+            const bool same_after = after == fresh(places[1]), differs = after != kept[0];
+            std::printf("%s panoramas: kept shadows %s, after %zu poses moved %s and the picture %s\n",
+                        same && same_after && differs ? "ok  " : "FAIL",same ? "give the same picture" : "CHANGE THE PICTURE",
+                        moved.size(),same_after ? "the same" : "STALE",differs ? "changed" : "DID NOT CHANGE");
+            return same && same_after && differs ? 0 : 1;
+        } catch (const std::exception& error) {
+            std::printf("FAIL panoramas: %s\n",error.what());
+            return 1;
+        }
+    }
     studio::machines::PhongRasterSettings studio_settings;
     studio_settings.shaders = package.string();
     studio::machines::PhongRasterView eye;
