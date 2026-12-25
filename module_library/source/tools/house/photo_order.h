@@ -1,0 +1,83 @@
+#pragma once
+// A photograph ordered from the Phong raster: which machine stands in the studio, from where it is seen, and what must
+// already stand in its place before the shutter opens. Crosses as one F64 tensor (encode/decode); the picture returns as
+// a PhotoTaken with the order's ticket.
+//
+// The machine is a second drawing of the placements in `parts`, each where its own pose has it now and then carried by
+// `subject`; the machine itself stays in its rack. It is drawn, and casts, until another order names other parts or none.
+// The stands are the house's own moving parts: the raster holds the order until its poses are those in `stands`, so a
+// picture is never taken of a set still on its way.
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <utility>
+#include <vector>
+
+namespace studio::machines {
+
+struct PhotoOrder {
+    std::uint64_t ticket{};
+    int width{}, height{};                                        // both 0: set the machine up, take no picture
+    std::array<double, 3> eye{}, direction{0., 0., -1.}, up{0., 1., 0.};
+    double vertical_fov{};                                        // degrees
+    double ev{};
+    std::array<double, 16> subject{};                             // column order, like WalkEdit's
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> parts;   // runs of the property's instance records: first, count
+    std::vector<std::pair<int, std::array<double, 16>>> stands;   // pose number, matrix
+};
+
+// The picture: U8 [height, width, 3], top row first, sRGB; no tensor when it could not be taken.
+struct PhotoTaken { std::uint64_t ticket{}, image{}; };
+static_assert(sizeof(PhotoTaken) == 16);
+
+inline constexpr double photo_order_mark = 1346914639.;           // "PHOO", version 1
+inline constexpr int photo_largest = 8192;
+inline constexpr int raster_photo_order_pin = 49;  // the Phong raster's ports: the orders in, PhotoTaken out
+inline constexpr int raster_photo_pin = 50;
+inline constexpr std::size_t photo_head = 33;
+
+inline std::vector<double> encode_photo_order(const PhotoOrder& o) {
+    std::vector<double> out{photo_order_mark, double(o.ticket), double(o.width), double(o.height)};
+    for (const auto* v : {&o.eye, &o.direction, &o.up}) out.insert(out.end(), v->begin(), v->end());
+    out.insert(out.end(), {o.vertical_fov, o.ev});
+    out.insert(out.end(), o.subject.begin(), o.subject.end());
+    out.insert(out.end(), {double(o.parts.size()), double(o.stands.size())});
+    for (const auto& [first, count] : o.parts) out.insert(out.end(), {double(first), double(count)});
+    for (const auto& [pose, matrix] : o.stands) {
+        out.push_back(double(pose));
+        out.insert(out.end(), matrix.begin(), matrix.end());
+    }
+    return out;
+}
+
+inline std::optional<PhotoOrder> decode_photo_order(std::span<const double> in) {
+    if (in.size() < photo_head || in[0] != photo_order_mark) return {};
+    for (const double v : in) if (!std::isfinite(v)) return {};
+    const auto whole = [](double v, double most) { return v >= 0. && v <= most && v == std::floor(v); };
+    PhotoOrder o;
+    if (!whole(in[1], 9e15) || !whole(in[2], photo_largest) || !whole(in[3], photo_largest) || (in[2] == 0.) != (in[3] == 0.)) return {};
+    o.ticket = std::uint64_t(in[1]); o.width = int(in[2]); o.height = int(in[3]);
+    std::size_t at = 4;
+    for (auto* v : {&o.eye, &o.direction, &o.up}) for (double& x : *v) x = in[at++];
+    o.vertical_fov = in[at++]; o.ev = in[at++];
+    for (double& x : o.subject) x = in[at++];
+    if (o.width && !(o.vertical_fov > 0. && o.vertical_fov < 175.)) return {};
+    if (!whole(in[at], 1e6) || !whole(in[at + 1], 1e4)) return {};
+    const auto parts = std::size_t(in[at]), stands = std::size_t(in[at + 1]);
+    at += 2;
+    if (in.size() != at + 2 * parts + 17 * stands) return {};
+    for (std::size_t i = 0; i < parts; ++i, at += 2) {
+        if (!whole(in[at], 4e9) || !whole(in[at + 1], 4e9) || in[at + 1] == 0.) return {};
+        o.parts.emplace_back(std::uint32_t(in[at]), std::uint32_t(in[at + 1]));
+    }
+    for (std::size_t i = 0; i < stands; ++i) {
+        if (!whole(in[at], 1e9)) return {};
+        auto& stand = o.stands.emplace_back(int(in[at++]), std::array<double, 16>{});
+        for (double& x : stand.second) x = in[at++];
+    }
+    return o;
+}
+
+}  // namespace studio::machines

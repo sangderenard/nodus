@@ -1,0 +1,87 @@
+#pragma once
+// The Bright Studio's photo desk ("photo_desk"): the server on its small desk. Someone picks a machine of the house there
+// and it sets the studio for a square-on photograph of it (studio_set.h): the machine's second drawing on the table or the
+// floor, the camera before it, a key light on each side, the table out of the way of a machine too large for it. Then it
+// orders the picture from the Phong raster (photo_order.h), which waits until the stands are where they were sent.
+//
+// Everything it does is asked for in words on its command pin; the desk's buttons send the same words:
+//   next | prev | rack (the next rack) | side (another side of the same machine) | find <words of its name or title>
+//   place (set it up) | shoot (set it up and take the picture) | all (shoot every machine from here on) | clear
+// `find`, `place` and `shoot` may name the machine: "shoot compute_rack rear".
+// Pins: 0 commands in (PhotoCommand), 1 stands out (WalkEdit poses: the walker's "edits" and the control desk's "moved
+// parts"), 2 camera head out (F64 [7]: eye, direction, head; the camera rack's head pose), 3 photo order out, 4 photo in
+// (PhotoTaken), 5 screen out (a pixel frame, 960 x 600).
+#include "photo_order.h"
+#include "row_settings.h"
+#include "studio_set.h"
+
+#include <array>
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+
+struct ITool;
+
+namespace studio::machines {
+
+struct PhotoCommand { std::array<char, 128> text{}; };
+
+// One side of a machine, or of a rack (the package's photo_subject lines).
+struct PhotoSubject {
+    std::string name, title, side;
+    double yaw{};
+    std::array<double, 3> middle{};
+    std::array<double, 2> half{};
+    std::array<double, 3> low{}, high{};
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> parts;
+};
+// A movable unit of the studio (studio_set lines): its pose number and where it was built.
+struct PhotoUnit {
+    std::string name;
+    std::int32_t pose{};
+    std::array<double, 3> at{};
+    double yaw{};
+};
+struct PhotoDeskSettings {
+    std::vector<PhotoSubject> subjects;
+    std::vector<PhotoUnit> units;
+    std::array<double, 13> room{};                    // photo_room: floor, ceiling, left, right, back, front, stage x z, table height width depth, aside x z
+    std::array<double, 5> lens{};                     // photo_lens: shortest, longest, gate width, gate height, nearest
+    std::int32_t head{};                              // the studio camera among the camera rack's heads
+    std::array<double, 3> eye{}, direction{0., 0., -1.};   // and where that camera was built
+
+    static constexpr std::uint32_t kMagic = house::magic("HPHD");
+    bool serialize(OutputArchive& out) const {
+        house::Writer w{out};
+        if (!house::open_settings(w, kMagic, 1) || !w(std::uint64_t(subjects.size())).ok) return false;
+        for (const auto& s : subjects) {
+            w(s.name)(s.title)(s.side)(s.yaw)(s.middle)(s.half)(s.low)(s.high)(std::uint64_t(s.parts.size()));
+            for (const auto& [first, count] : s.parts) w(first)(count);
+        }
+        w(std::uint64_t(units.size()));
+        for (const auto& u : units) w(u.name)(u.pose)(u.at)(u.yaw);
+        return w(room)(lens)(head)(eye)(direction).ok;
+    }
+    bool deserialize(InputArchive& in) {
+        house::Reader r{in};
+        PhotoDeskSettings s;
+        std::uint64_t count{};
+        if (!house::open_settings(r, kMagic, 1) || !r(count).ok || count > house::Reader::kMaxCount) return false;
+        s.subjects.resize(std::size_t(count));
+        for (auto& x : s.subjects) {
+            std::uint64_t runs{};
+            if (!r(x.name)(x.title)(x.side)(x.yaw)(x.middle)(x.half)(x.low)(x.high)(runs).ok || runs > house::Reader::kMaxCount) return false;
+            x.parts.resize(std::size_t(runs));
+            for (auto& [first, n] : x.parts) r(first)(n);
+        }
+        if (!r(count).ok || count > house::Reader::kMaxCount) return false;
+        s.units.resize(std::size_t(count));
+        for (auto& u : s.units) r(u.name)(u.pose)(u.at)(u.yaw);
+        if (!r(s.room)(s.lens)(s.head)(s.eye)(s.direction).ok) return false;
+        *this = std::move(s);
+        return true;
+    }
+};
+ITool* make_photo_desk();   // the row "photo_desk": settings = PhotoDeskSettings
+}  // namespace studio::machines

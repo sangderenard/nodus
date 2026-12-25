@@ -1041,6 +1041,14 @@ add_executable(studio_set_test tests/studio_set_test.cpp)
 target_include_directories(studio_set_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
 target_compile_features(studio_set_test PUBLIC cxx_std_20)
 
+# The photo desk between its buttons, the walker, the camera rack and the renderer, all played by this test.
+add_executable(photo_desk_test tests/photo_desk_test.cpp)
+target_include_directories(photo_desk_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools/house)
+target_link_libraries(photo_desk_test PRIVATE nodus_tensor_core)
+target_compile_features(photo_desk_test PUBLIC cxx_std_20)
+target_compile_definitions(photo_desk_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
+
 add_executable(graph_view_row_test tests/graph_view_row_test.cpp)
 target_include_directories(graph_view_row_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
   ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools/house)

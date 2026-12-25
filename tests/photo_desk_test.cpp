@@ -1,0 +1,189 @@
+// The photo desk's row: words in, the studio's stands and the camera sent to their places, the picture ordered and shown.
+#include "house/photo_desk.cpp"
+#include "house_row_test_ports.h"
+
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include <cassert>
+#include <fstream>
+#include <memory>
+
+using namespace studio::machines;
+using house_test::Ports;
+
+namespace {
+PhotoDeskSettings studio() {
+    PhotoDeskSettings s;
+    const auto subject = [](std::string name, std::string side, double yaw, std::array<double, 3> middle, std::array<double, 2> half,
+                            std::array<double, 3> low, std::array<double, 3> high, std::uint32_t first) {
+        return PhotoSubject{name, name.substr(name.rfind('/') + 1), side, yaw, middle, half, low, high, {{first, 10}, {first + 20, 2}}};
+    };
+    s.subjects = {subject("lab/rack_a/amp", "front", 0., {28., 1., 12.}, {.24, .045}, {27.76, .95, 11.4}, {28.24, 1.05, 12.}, 100),
+                  subject("lab/rack_a/amp", "rear", 180., {28., 1., 11.4}, {.24, .045}, {27.76, .95, 11.4}, {28.24, 1.05, 12.}, 100),
+                  subject("garage/hoist", "front", 90., {40., 5., 0.}, {6., 5.}, {38., 0., -6.}, {40., 10., 6.}, 500),
+                  subject("lab/rack_a", "front", 0., {28., 1.42, 12.}, {.29, 1.42}, {27.71, 0., 11.2}, {28.29, 2.84, 12.}, 90)};
+    s.units = {{"stage", 1, {5.55, 3., .9}, 0.},
+               {"camera", 2, {5.55, 3., 4.4}, 180.}, {"camera_head", 3, {5.55, 4.4, 4.27}, 180.},
+               {"key_left", 4, {3.8, 3., 3.7}, 155.}, {"key_left_head", 5, {3.9, 5.1, 3.5}, 155.},
+               {"key_right", 6, {7.3, 3., 3.7}, -155.}, {"key_right_head", 7, {7.2, 5.1, 3.5}, -155.},
+               {"fill", 8, {3.5, 3., 3.}, 137.}};
+    s.room = {3., 6.14, 2.43, 9.39, -3.56, 6.83, 5.55, .77, .9, .9, .9, 8.6, 5.};
+    s.lens = {24., 200., 36., 24., .6};
+    s.head = 0;
+    s.eye = {5.55, 4.397, 4.273};
+    return s;
+}
+PhotoCommand words(const char* text) {
+    PhotoCommand c{};
+    std::strncpy(c.text.data(), text, c.text.size() - 1);
+    return c;
+}
+std::vector<double> doubles(Ports& p, int pin) {
+    const auto tensor = p.take<std::uint64_t>(pin);
+    NodusTensorDesc d{};
+    assert(nodus_tensor_describe(tensor, &d) == NODUS_OK && d.dtype == NODUS_DTYPE_F64 && d.rank == 1);
+    std::vector<double> values(std::size_t(d.shape[0]));
+    assert(nodus_tensor_read(tensor, 0, values.data(), values.size() * 8) == std::int64_t(values.size() * 8));
+    nodus_tensor_destroy(tensor);
+    return values;
+}
+std::map<int, Pose> stands(Ports& p) {
+    std::map<int, Pose> out;
+    while (!p.outputs[1].empty()) {
+        const auto e = p.take<WalkEdit>(1);
+        assert(e.kind == WalkEdit::pose);
+        out[e.index] = e.values;
+    }
+    return out;
+}
+void clear_screen(Ports& p) { while (!p.outputs[5].empty()) nodus_tensor_destroy(p.take<std::uint64_t>(5)); }
+std::uint64_t picture(int width, int height) {
+    const std::uint64_t shape[]{std::uint64_t(height), std::uint64_t(width), 3};
+    const auto t = nodus_tensor_create(NODUS_DTYPE_U8, 3, shape);
+    std::vector<std::uint8_t> rgb(std::size_t(width * height * 3));
+    for (int y = 0; y < height; ++y) for (int x = 0; x < width; ++x) rgb[std::size_t((y * width + x) * 3)] = std::uint8_t(255 * x / width), rgb[std::size_t((y * width + x) * 3 + 1)] = std::uint8_t(255 * y / height);
+    nodus_tensor_write(t, 0, rgb.data(), rgb.size());
+    return t;
+}
+bool near(double a, double b, double within = 1e-9) { return std::abs(a - b) <= within; }
+
+void one_picture() {
+    auto row = std::unique_ptr<ITool>(make_photo_desk());
+    MemoryOutputArchive saved;
+    assert(studio().serialize(saved));
+    MemoryInputArchive in(saved.bytes);
+    assert(row->deserialize(in));
+    MemoryOutputArchive again;
+    assert(row->serialize(again) && again.bytes == saved.bytes);
+
+    Ports p;
+    for (int pin : {1, 2, 5}) p.available[pin] = true;
+    p.run(*row);
+    assert(p.outputs[5].size() == 1 && p.outputs[1].empty() && p.outputs[2].empty());   // nothing is moved until it is asked
+    clear_screen(p);
+
+    p.send(0, words("shoot"));
+    p.run(*row);
+    const auto sent = stands(p);
+    assert(!sent.contains(8));                 // the fill light is not part of this
+    assert(sent.contains(2) && sent.contains(3) && sent.contains(5) && sent.contains(7));
+    assert(!sent.contains(1));                 // the table stays for a machine that stands on it
+    for (const int legs : {2, 4, 6}) assert(sent.at(legs)[13] == 0. && sent.at(legs)[0] == sent.at(legs + 1)[0]);
+    const auto head = doubles(p, 2);
+    assert(head.size() == 7 && head[5] == -1. && head[6] == 0.);
+    const auto eye = studio_set::moved(sent.at(3), studio().eye);
+    for (std::size_t i = 0; i < 3; ++i) assert(near(eye[i], head[i]));   // the camera that is seen stands where the picture is taken
+
+    // The order waits for its cable, and is then the picture of this machine.
+    assert(p.outputs[3].empty());
+    p.available[3] = true;
+    p.run(*row);
+    const auto order = decode_photo_order(doubles(p, 3));
+    assert(order && order->ticket == 1 && order->stands.size() == 8 && order->parts == studio().subjects[0].parts);
+    assert(order->width == 2150 && near(double(order->width) / order->height, .48 / .09, .01));
+    const auto middle = studio_set::moved(order->subject, studio().subjects[0].middle);
+    assert(near(middle[0], 5.55) && near(middle[0], order->eye[0]) && near(middle[1], order->eye[1]));
+    assert(middle[2] < order->eye[2] && near(middle[1], 3.9 + .05));     // its foot is on the table
+    const double tall = 2. * (order->eye[2] - middle[2]) * std::tan(.5 * order->vertical_fov * studio_set::degrees);
+    assert(near(tall, .09 * 1.12, 1e-6));      // the face and its margin fill the frame
+
+    // Another order's picture is not this one's.
+    clear_screen(p);
+    p.send(4, PhotoTaken{7, 0});
+    p.run(*row);
+    assert(p.outputs[5].empty());
+    p.send(4, PhotoTaken{1, picture(2150, 403)});
+    p.run(*row);
+    assert(p.outputs[5].size() == 1);
+    const auto screen = p.take<std::uint64_t>(5);
+    std::vector<std::uint8_t> rgba(960 * 600 * 4);
+    assert(nodus_tensor_read(screen, 0, rgba.data(), rgba.size()) == std::int64_t(rgba.size()));
+    nodus_tensor_destroy(screen);
+    const auto at = [&](int x, int y) { return &rgba[std::size_t((y * 960 + x) * 4)]; };
+    assert(at(900, 354)[0] > 200 && at(440, 354)[0] < 40);
+    std::ofstream("photo-desk-screen.rgba", std::ios::binary).write(reinterpret_cast<const char*>(rgba.data()), std::streamsize(rgba.size()));
+
+    // The back of the same machine is turned to the camera.
+    p.send(0, words("side"));
+    p.send(0, words("place"));
+    p.run(*row);
+    const auto back = decode_photo_order(doubles(p, 3));
+    assert(back && back->width == 0 && back->height == 0 && near(back->subject[0], -1.));
+    nodus_tensor_destroy(p.take<std::uint64_t>(2));
+    stands(p);
+
+    // The rack stands on the floor: the table goes aside, and everything comes back to where it was built.
+    p.send(0, words("shoot rack_a front rack"));
+    p.send(0, words("find nowhere"));
+    p.run(*row);
+    p.send(0, words("find rack a"));
+    p.send(0, words("rack"));
+    p.send(0, words("shoot"));
+    p.run(*row);
+    stands(p);
+    while (!p.outputs[2].empty()) nodus_tensor_destroy(p.take<std::uint64_t>(2));
+    std::optional<PhotoOrder> rack;
+    while (!p.outputs[3].empty()) rack = decode_photo_order(doubles(p, 3));
+    assert(rack && rack->height == 4096 && rack->parts == studio().subjects[3].parts);
+    assert(near(rack->stands.front().second[12], 8.6 - 5.55) && near(rack->stands.front().second[14], 5. - .77));
+    assert(near(studio_set::moved(rack->subject, {28., 0., 12.})[1], 3.));
+    p.send(0, words("clear"));
+    p.run(*row);
+    for (const auto& [pose, matrix] : stands(p)) assert(matrix == kAsBuilt);
+    assert(near(doubles(p, 2)[2], 4.273));
+    const auto empty = decode_photo_order(doubles(p, 3));
+    assert(empty && empty->parts.empty() && !empty->width);
+    clear_screen(p);
+}
+
+void every_machine() {
+    auto row = std::unique_ptr<ITool>(make_photo_desk());
+    MemoryOutputArchive saved;
+    assert(studio().serialize(saved));
+    MemoryInputArchive in(saved.bytes);
+    assert(row->deserialize(in));
+    Ports p;
+    for (int pin : {1, 2, 3, 5}) p.available[pin] = true;
+    p.send(0, words("all"));
+    int shot = 0;
+    for (int turn = 0; turn < 12; ++turn) {
+        p.run(*row);
+        stands(p);
+        clear_screen(p);
+        while (!p.outputs[2].empty()) nodus_tensor_destroy(p.take<std::uint64_t>(2));
+        if (p.outputs[3].empty()) continue;
+        const auto order = decode_photo_order(doubles(p, 3));
+        assert(order && order->width);
+        ++shot;
+        p.send(4, PhotoTaken{order->ticket, picture(64, 32)});
+    }
+    assert(shot == 3);                          // the hoist does not fit the studio and is passed over
+}
+}  // namespace
+
+int main() {
+    one_picture();
+    every_machine();
+    std::puts("photo desk ok");
+}
