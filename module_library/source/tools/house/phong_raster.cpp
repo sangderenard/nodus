@@ -367,6 +367,8 @@ struct StudioLight {
     double cone[2]{};
     std::string profile, group;
     double intensity_gain{1.}, priority{}, falloff{2.};
+    int pose{};                          // the posed part the lamp is on (0: fixed)
+    V3 built_position{}, built_axis{};   // as built; a posed lamp's position and axis are its pose's of these
 };
 struct StudioPlacement {
     unsigned first{}, count{}, detail_first{}, detail_count{};
@@ -394,6 +396,7 @@ struct StudioScene {
     std::vector<StudioLight> lights;     // the sun, the wall projector's lamp, then the emissive lamps
     std::vector<StudioLight> grouped;    // the same with the declared groups consolidated (empty: none declared)
     std::vector<std::array<float,16>> poses;
+    std::uint64_t light_revision{};         // counts the times pose_lights moved a lamp
     std::set<int> avatar_poses;             // all dynamic occupant bodies, including the Resident
     int local_avatar_pose{-1};             // the first-person viewer's own body
     V3 minimum{}, maximum{};             // the walking bounds: the sun's shadow map covers them
@@ -422,6 +425,7 @@ StudioScene parse_scene(const std::string& text, const std::string& folder,bool 
     if (!std::getline(file,line) || line.substr(0,line.find_last_not_of("\r\n")+1) != "nodus.machine-studio-property.v1")
         throw std::runtime_error("Invalid Studio property text");
     std::vector<StudioLight> lamps, grouped_lamps;
+    std::map<std::string,int> light_poses;   // light group -> pose
     StudioLight sun{};
     bool has_sun = false;
     while (std::getline(file,line)) {
@@ -442,6 +446,10 @@ StudioScene parse_scene(const std::string& text, const std::string& folder,bool 
             row >> std::ws;
             if (!row.eof()) row >> std::quoted(light.profile) >> std::quoted(light.group);
             (key == "emissive_light" ? lamps : grouped_lamps).push_back(light);
+        } else if (key == "light_pose") {
+            int pose{};
+            if (!(row >> std::quoted(name) >> pose) || pose < 0) throw std::runtime_error("Invalid light pose");
+            light_poses[name] = pose;
         } else if (key == "material") {
             std::size_t count{};
             row >> name >> count;
@@ -567,6 +575,14 @@ StudioScene parse_scene(const std::string& text, const std::string& folder,bool 
         if(pose>=poses)throw std::runtime_error("Avatar body has no mesh pose");
         scene.poses[std::size_t(pose)]=pose_hidden();
     }
+    for (auto* list : {&lamps,&grouped_lamps}) for (auto& light : *list) {
+        const auto found = light_poses.find(light.group);
+        if (found == light_poses.end() || !found->second) continue;
+        if (found->second >= poses) throw std::runtime_error("Light pose has no mesh pose");
+        light.pose = found->second;
+        light.built_position = light.position;
+        light.built_axis = light.axis;
+    }
     scene.lights.push_back(sun);
     if (scene.wall) {
         StudioLight projector;
@@ -582,6 +598,22 @@ StudioScene parse_scene(const std::string& text, const std::string& folder,bool 
     }
     scene.lights.insert(scene.lights.end(),lamps.begin(),lamps.end());
     return scene;
+}
+// Carries each posed lamp with its part: its position and axis are its pose's of the as-built ones (never of the last
+// posed ones), in both lists, so every reader takes them as they stand. True when a lamp moved.
+bool pose_lights(StudioScene& scene, std::span<const std::array<float,16>> poses) {
+    bool moved = false;
+    for (auto* list : {&scene.lights,&scene.grouped}) for (auto& light : *list) {
+        if (!light.pose || std::size_t(light.pose) >= poses.size()) continue;
+        const auto& m = poses[std::size_t(light.pose)];
+        const auto position = point_of(m,light.built_position), axis = direction_of(m,light.built_axis);
+        if (position == light.position && axis == light.axis) continue;
+        light.position = position;
+        light.axis = axis;
+        moved = true;
+    }
+    if (moved) ++scene.light_revision;
+    return moved;
 }
 
 // What the Phong panel's switches and dials mean to the draw (the old PhongPanelSettings).
@@ -1672,6 +1704,7 @@ void main() {
         gl_.DepthMask(GL_TRUE);
         const auto& plan = request.plan;
         apply_sky_to_sun();
+        sync_lights();
         sync_geometry_groups();
         select_avatar_visibility(request);
         panel_ = in_.have_lanes ? in_.lanes[std::size_t(std::clamp(request.feed,0,phong_lanes-1))]
@@ -1771,6 +1804,7 @@ void main() {
         timed_=false;
         panel_={0.,1.,true,4,false};
         apply_sky_to_sun();
+        sync_lights();
         sync_geometry_groups();
         select_avatar_visibility(views.front());
         select_mesh_detail(true);
@@ -2281,6 +2315,10 @@ private:
         gl_.UniformMatrix4fv(loc(phong_,"uShadowMatrices[0]"),1,GL_FALSE,sun_.data());
         return true;
     }
+    // The lamps by the poses this draw's geometry has: the archive's borrowed table, else the scene's.
+    void sync_lights() {
+        pose_lights(scene_,bound_cpu_poses_.empty() ? std::span<const GeometryPose>(scene_.poses) : bound_cpu_poses_);
+    }
     double point_shadow_far() const {
         const V3 extent{scene_.maximum[0]-scene_.minimum[0],scene_.maximum[1]-scene_.minimum[1],scene_.maximum[2]-scene_.minimum[2]};
         return std::sqrt(extent[0]*extent[0]+extent[1]*extent[1]+extent[2]*extent[2])+1.;
@@ -2349,8 +2387,9 @@ private:
                                        (preview_lights_.front().intensity != candidates.front().intensity ||
                                         preview_lights_.front().color != candidates.front().color);
         if (preview_mix_revision_ != revision || preview_light_limit_ != limit || preview_emissive_order_ != importance ||
-            sun_power_changed || preview_empty_ || preview_passes_!=plan.passes ||
+            sun_power_changed || preview_empty_ || preview_passes_!=plan.passes || preview_pose_revision_!=scene_.light_revision ||
             !std::ranges::equal(preview_influence_mask_,influence)) {
+            preview_pose_revision_=scene_.light_revision;
             preview_passes_=plan.passes;
             preview_empty_ = false;
             preview_mix_revision_ = revision;
@@ -2368,6 +2407,8 @@ private:
                         const auto point=index++;
                         if (!influence.empty() && influence[point]==0.) return true;
                         if (plan.passes.empty()) return false;
+                        // The Camera board judged the lamps where they were built: a moved one stays.
+                        if (lamp.pose && lamp.position!=lamp.built_position) return false;
                         if (&candidates==&scene_.lights)
                             return !std::ranges::binary_search(plan.passes,point+fixed);
                         return std::ranges::none_of(plan.passes,[&](auto id) {
@@ -2394,10 +2435,14 @@ private:
                 return order(a.group) < order(b.group);
             });
             if (selected.size() > limit) selected.resize(limit);
-            // Only an actual change to the point-light positions invalidates the shadow layers.
+            // Only another choice of lamps invalidates all the shadow layers; a lamp that its pose moved owes its own six.
             if (!std::equal(selected.begin(),selected.end(),preview_lights_.begin(),preview_lights_.end(),
-                            [](const StudioLight& a, const StudioLight& b) { return a.position == b.position; }))
+                            [](const StudioLight& a, const StudioLight& b) {
+                                return a.pose == b.pose && (a.pose ? a.built_position == b.built_position : a.position == b.position);
+                            }))
                 live_sources_valid_ = false;
+            else for (std::size_t i = fixed; i < selected.size(); ++i)
+                if (selected[i].position != preview_lights_[i].position) live_moved_.insert(i-fixed);
             preview_lights_ = std::move(selected);
         }
         frame.lights = &preview_lights_;
@@ -2458,7 +2503,11 @@ private:
         }
         if (key!=lane.key) {
             constexpr std::size_t header=10;
-            if (key.size()!=lane.key.size() || !std::equal(key.begin()+header,key.end(),lane.key.begin()+header)) {
+            // The mask stands while only posed lamps' places change (the first three of a lamp's nine words).
+            bool other = key.size()!=lane.key.size();
+            for (std::size_t j=header; !other && j<key.size(); ++j)
+                other = key[j]!=lane.key[j] && !((j-header)%9<3 && sources[(j-header)/9].pose);
+            if (other) {
                 lane.mask.clear();
                 lane.first=lane.serial+1;
             }
@@ -2522,7 +2571,15 @@ private:
                 for (std::size_t i = first_view; i < frame.views.size(); ++i)
                     shadow_pass(frame.views[i],int(i-first_view),caster_mask(frame.masks,i),live_shadow_texture_,mesh_shadow_size);
                 live_dirty_ = false;
+            } else for (const auto lamp : live_moved_) {
+                // Only the lamps that moved, every caster, while the rest keep their pictures.
+                if (lamp >= points.size()) continue;
+                std::vector<M4> views;
+                append_point_shadow_views(views,points.subspan(lamp,1));
+                for (std::size_t face = 0; face < views.size(); ++face)
+                    shadow_pass(views[face],int(6*lamp+face),{},live_shadow_texture_,mesh_shadow_size);
             }
+            live_moved_.clear();
             gl_.UseProgram(phong_);
             integer(phong_,"uLiveFirstPoint",int(first));
             scalar(phong_,"uLiveShadowTexel",1.f/mesh_shadow_size);
@@ -3765,6 +3822,8 @@ void main() {
     std::vector<StudioLight> preview_lights_;
     std::vector<std::size_t> preview_emissive_order_;
     std::vector<std::size_t> preview_passes_;
+    std::set<std::size_t> live_moved_;       // point lights (places after the fixed ones) whose shadow layers are owed
+    std::uint64_t preview_pose_revision_{};
     std::vector<double> preview_influence_mask_, shadow_key_, shadow_words_;
     struct Reach { std::vector<double> key,mask; std::uint64_t serial{},first{},received{}; bool pending{}; };
     std::array<Reach,3> reach_{};

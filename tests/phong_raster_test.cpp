@@ -65,6 +65,39 @@ int geometry_only(const std::filesystem::path& package,const std::filesystem::pa
 int main(int argc, char** argv) {
     if(argc==4&&std::string_view(argv[1])=="--geometry-only")return geometry_only(argv[2],argv[3]);
     {
+        // A lamp on a posed part follows the part's pose, from where it was built, in both lists; no other lamp moves.
+        using namespace studio::machines;
+        const std::string text=
+            "nodus.machine-studio-property.v1\nsun 0 -1 0 1 1 1\nvertices 3\n"
+            "instance 0 3 0 2 1 0 0 0 0 0 0 1 0 0 0 1 0 0 0 1\n"
+            "emissive_light 1 0 0 1 1 1 5 \"P\" \"studio/head\"\n"
+            "emissive_light 0 2 0 1 1 1 5 \"P\" \"hall\"\n"
+            "grouped_emissive_light 1 0 0 1 1 1 5 \"P\" \"studio/head\"\n";
+        const auto check=[](bool good,const char* what) {
+            if(!good)std::fprintf(stderr,"FAIL posed lamps: %s\n",what);
+            return good;
+        };
+        const auto fixed=parse_scene(text,"",false);
+        auto scene=parse_scene(text+"light_pose \"studio/head\" 2\n","",false);
+        if(!check(fixed.lights[1].pose==0 && scene.lights[1].pose==2 && scene.lights[2].pose==0 && scene.grouped[1].pose==2,
+                  "pose numbers"))return 1;
+        if(!check(!pose_lights(scene,scene.poses) && !scene.light_revision && scene.lights[1].position==V3{1.,0.,0.},
+                  "identity moves nothing"))return 1;
+        scene.lights[1].built_axis={0.,0.,1.};
+        scene.poses[2]=studio::machines::pose_rigid({0.,1.,0.},std::numbers::pi/2.,{0.,0.,0.},{10.,0.,0.});
+        const auto close_to=[](const V3& a,const V3& b) {
+            return std::abs(a[0]-b[0])<1e-5 && std::abs(a[1]-b[1])<1e-5 && std::abs(a[2]-b[2])<1e-5;
+        };
+        if(!check(pose_lights(scene,scene.poses) && scene.light_revision==1 && close_to(scene.lights[1].position,{10.,0.,-1.}) &&
+                  close_to(scene.lights[1].axis,{1.,0.,0.}) && close_to(scene.grouped[1].position,{10.,0.,-1.}) &&
+                  scene.lights[2].position==V3{0.,2.,0.},"a turned and moved head"))return 1;
+        if(!check(!pose_lights(scene,scene.poses) && scene.light_revision==1 && close_to(scene.lights[1].position,{10.,0.,-1.}),
+                  "the same pose twice"))return 1;
+        scene.poses[2]=fixed.poses[2];
+        if(!check(pose_lights(scene,scene.poses) && scene.lights[1].position==V3{1.,0.,0.},"back as built"))return 1;
+        std::puts("ok   phong_raster posed lamps");
+    }
+    {
         // The projection must preserve every viewing direction, including
         // both poles and the wrap around the south seam.
         using namespace studio::machines::panorama;
