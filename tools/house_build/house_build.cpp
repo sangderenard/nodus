@@ -328,6 +328,18 @@ Bytes latch_settings(std::uint32_t mode, double on_volts, double off_volts, std:
     return b;
 }
 
+Bytes on_mains() { return latch_settings(0, 85., 60., 2); }
+// A power switch row's settings (power_switch.cpp: 'NPSW' v1): the rocker's position, and no volts yet.
+Bytes switch_settings(bool closed) {
+    Bytes b;
+    const auto put = [&](const auto& v) {
+        const auto* p = reinterpret_cast<const std::uint8_t*>(&v);
+        b.insert(b.end(), p, p + sizeof(v));
+    };
+    put(std::uint32_t(0x5753504Eu)); put(std::uint32_t(1)); put(std::uint32_t(closed)); put(0.);
+    return b;
+}
+
 std::optional<bool> rear_rocker(const HouseBuild& h, const std::string& owner) {
     std::optional<bool> on;
     for (auto& line : h.lines_of("face_control")) {
@@ -342,15 +354,22 @@ std::optional<bool> rear_rocker(const HouseBuild& h, const std::string& owner) {
 }
 
 std::string rocker_board(const HouseBuild& h, const std::string& owner) {
-    // The lines whose first word is a mains-fed board that build_offices lays as a table of that same identity (the
-    // Resident's supply feeds a table of another name, so its rocker has no board here).
-    for (const char* key : {"map_sheet_motion", "map_panel_order", "map_freight_board", "map_hal_panel"})
+    // The lines whose first word is a mains-fed board that build_offices lays as a table of that same identity, and the
+    // Resident, whose supply feeds its receiver's table.
+    for (const char* key : {"map_sheet_motion", "map_panel_order", "map_freight_board", "map_hal_panel", "map_resident_rack"})
         for (auto& line : h.lines_of(key)) {
             std::string board;
             if (!(line >> std::quoted(board))) continue;
             const auto slash = board.rfind('/');
-            if (slash != std::string::npos && board.compare(0, slash, owner) == 0 && slash == owner.size()) return board;
+            if (slash != std::string::npos && board.compare(0, slash, owner) == 0 && slash == owner.size())
+                return std::string_view(key) == "map_resident_rack" ? board + ".nn_input" : board;
         }
+    // A network player's rocker is on the board that plays: without it the network has nothing to answer.
+    for (auto& line : h.lines_of("map_avatar_learning")) {
+        std::string identity, carrier;
+        if (line >> std::quoted(identity) >> std::quoted(carrier) && carrier.substr(0, carrier.rfind('/')) == owner)
+            return carrier + "/game controls";
+    }
     return {};
 }
 

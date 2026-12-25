@@ -1074,6 +1074,15 @@ target_compile_features(inventory_pickup_test PUBLIC cxx_std_20)
 target_compile_definitions(inventory_pickup_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
 add_test(NAME inventory_pickup_test COMMAND inventory_pickup_test)
 
+# The ground dug, filled, saved and loaded again (module_library/source/tools/house/pond_ground.cpp).
+add_executable(pond_ground_dig_test tests/pond_ground_dig_test.cpp module_library/source/tools/house/pond_ground.cpp)
+target_include_directories(pond_ground_dig_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
+target_link_libraries(pond_ground_dig_test PRIVATE nodus_tensor_core)
+target_compile_features(pond_ground_dig_test PUBLIC cxx_std_20)
+target_compile_definitions(pond_ground_dig_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
+add_test(NAME pond_ground_dig_test COMMAND pond_ground_dig_test)
+
 add_executable(house_use_test tests/house_use_test.cpp
   module_library/source/tools/house/game_io_rows.cpp module_library/source/tools/house/walk_world.cpp
   module_library/source/tools/house/house_map.cpp module_library/source/tools/house/avatar_projector.cpp)

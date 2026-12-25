@@ -120,15 +120,6 @@ std::string classed(const std::string& name, const std::string& fields = {}) {
 // A machine with no power model of its own (the network, the Blueprint, the I/O boards): always on. A machine with a
 // supply the house wires to its latch: on at 85 V, off below 60 V, after two turns of good supply.
 Bytes always_on() { return latch_settings(3, 85., 60., 1); }
-Bytes on_mains() { return latch_settings(0, 85., 60., 2); }
-// The same supply behind the machine's rear rocker, which is on its power board: the latch is switched (mode 2,
-// restore). A rocker that starts ON brings the board on with its first good supply; one that starts OFF keeps it off
-// until the rocker is pressed (the control desk sends the press to this latch's switch pin). A machine with no rocker
-// is on its mains alone.
-Bytes mains_latch(const HouseBuild& h, const std::string& board) {
-    const auto rocker = rear_rocker(h, owner_of(board));
-    return rocker ? latch_settings(2, 85., 60., 2, *rocker) : on_mains();
-}
 
 // A machine in a parent canvas, found by its identity when another subsystem laid it, else made.
 struct Machine {
@@ -186,12 +177,35 @@ std::optional<std::string> mains_source(HouseBuild& h,NodusHeadlessGraph* graph,
             }
     return {};
 }
-void wire_mains(HouseBuild& h,const std::string& board) {
+// The mains of `board`'s machine to the power board of the table `name`: to its switch when it has one, and from there to
+// its latch; else to the latch.
+void wire_mains(HouseBuild& h, const std::string& board, const std::string& name, bool rocker) {
     const auto port=studio::machines::HousePowerDelivery::port_for(board);
     const auto source=mains_source(h,h.top,port);
     if (!source) throw std::runtime_error(board+": no placed mains supply");
-    h.cable("@"+*source+".*:"+port+" > @"+board+".power_latch:supply",
-            "bytes "+std::to_string(sizeof(double))+" slots 2 keep 2");
+    const auto place="@"+name;
+    const std::string volts="bytes "+std::to_string(sizeof(double))+" slots 2 keep 2";
+    h.cable("@"+*source+".*:"+port+" > "+place+(rocker?".power_switch:line":".power_latch:supply"),volts);
+    if (rocker) h.cable(place+".power_switch:load > "+place+".power_latch:supply",volts+" empty skip");
+}
+// The power board of `table` on the mains of `board`'s machine. That machine's rear rocker, when it has one, is a contact
+// in series on this board: the mains come in on the switch and the latch has its supply past it. A machine with no
+// rocker has its latch on the mains. `table` is `board` unless the machine's supply feeds a table of another name.
+void mains_board(HouseBuild& h, NodusHeadlessGraph* canvas, int table, const std::string& board,
+                 const std::vector<std::pair<std::string, Bytes>>& bios, const std::string& name = {}) {
+    const auto rocker=rear_rocker(h,owner_of(board));
+    if (rocker) h.row(canvas,table,"power_switch",switch_settings(*rocker));
+    h.power_board(canvas,table,on_mains(),bios);
+    wire_mains(h,board,name.empty()?board:name,rocker.has_value());
+}
+// The network players' boards are laid with their switches (build_compute) before the house has its power, so their mains
+// are run here, once the power machines stand.
+void wire_avatar_mains(HouseBuild& h) {
+    for (auto& line : h.lines_of("map_avatar_learning")) {
+        std::string identity, carrier;
+        line >> std::quoted(identity) >> std::quoted(carrier);
+        if (rear_rocker(h,owner_of(carrier))) wire_mains(h,carrier,carrier+"/game controls",true);
+    }
 }
 
 void edge(NodusHeadlessGraph* canvas, int from, int from_contact, int to, int to_contact, const NodusHeadlessFifoConfig& config,
@@ -616,8 +630,7 @@ void lay_panel_order(HouseBuild& h) {
     h.table_class(canvas, table, class_text);
     FieldInitSettings start;
     start.set_bytes("manifest", read_bytes(h.packaged(manifest)), 0, true);
-    h.power_board(canvas, table, mains_latch(h, board), {{"field_init", saved(start)}});
-    wire_mains(h,board);
+    mains_board(h, canvas, table, board, {{"field_init", saved(start)}});
     chip_row(canvas, table, python_chip(h, descriptor));
     // Its mail slot, a row after the server: posts and pickup marks in, the reply mailboxes out.
     const int mail = h.row(canvas, table, "field_mail", saved(studio::machines::FieldMailSettings{{"reply", "stock_reply"}, {}}));
@@ -759,8 +772,7 @@ void lay_sheet_motion(HouseBuild& h) {
         } else {
             start.set("available", stock);
         }
-        h.power_board(canvas, table, mains_latch(h, board), {{"field_init", saved(start)}});
-        wire_mains(h,board);
+        mains_board(h, canvas, table, board, {{"field_init", saved(start)}});
         lay_timing_card(h,canvas,table,timing,"period_s",crystal->second);
         h.row(canvas,table,"board_controls");
         // The selector on the motion chip changes the job-memory address. Lay the corresponding programs on
@@ -942,17 +954,12 @@ void lay_hal(HouseBuild& h) {
     if (!rear_rocker(h, owner_of(board)))
         throw std::runtime_error("HAL's machine " + owner_of(board) +
                                  " has no rear rocker in the package (a face_control of machine \"power\")");
-    h.power_board(panel_canvas, sender, mains_latch(h, board), {});   // HAL's rocker starts OFF: no supply, no model
-    wire_mains(h,board);
+    mains_board(h, panel_canvas, sender, board, {});   // HAL's rocker starts OFF: no supply, no model
     const int frame_mux = h.row(panel_canvas, sender, "hal_mux", saved(mux));
     nodus_headless_set_module_empty_input(panel_canvas, sender, 1);
     const int target = h.table(resident_canvas, resident + ".nn_input");
     h.table_class(resident_canvas, target, classed("HalNnInput"));
-    h.power_board(resident_canvas, target, on_mains(), {});
-    const auto resident_mains=studio::machines::HousePowerDelivery::port_for(resident);
-    const auto resident_source=mains_source(h,h.top,resident_mains);
-    if(!resident_source)throw std::runtime_error(resident+": no placed mains supply");
-    h.cable("@"+*resident_source+".*:"+resident_mains+" > @"+resident+".nn_input.power_latch:supply","bytes 8 slots 2 keep 2");
+    mains_board(h, resident_canvas, target, resident, {}, resident + ".nn_input");
     const int receiver = h.row(resident_canvas, target, "hal_receiver");
     nodus_headless_set_module_empty_input(resident_canvas, target, 1);
 
@@ -1079,8 +1086,7 @@ void lay_freight(HouseBuild& h) {
     auto cls=with_power(read_bytes(h.packaged("freight-lift/controller.class.txt")));
     cls+="\nfield cycle float64 1\nfield initialized float64 1\nfield order float64 1\nfield gate float64 1\n";
     h.table_class(canvas,table,cls);
-    h.power_board(canvas,table,mains_latch(h,board),{});
-    wire_mains(h,board);
+    mains_board(h,canvas,table,board,{});
     h.row(canvas,table,"freight_control_in");
     h.flow(canvas,table,"flow_if","cycle",1);
     chip_row(canvas,table,python_chip(h,"freight-lift/controller.pyrow"));
@@ -1556,6 +1562,7 @@ void build_offices(HouseBuild& h) {
     lay_wifi(h, read_wifi(h, "map_printer_wifi", "map_printer_wifi_board", {}), "Fabricator switch printer peer");
     lay_wifi(h, read_wifi(h, "map_paper_wifi", "map_paper_wifi_board", "map_paper_laser"), "Fabricator switch office printer peer");
     lay_hal(h);
+    wire_avatar_mains(h);
     lay_freight(h);
     lay_game_events(h);
     lay_player_controls(h);

@@ -12,6 +12,8 @@
 //                                                   them (the order is house_power_core.cpp's opening comment)
 //   <board> machine     <board>                     generator card: power board | timing card | Python chip |
 //                                                   generator_link
+//   <board> machine     <board>                     dyno cell: power board | timing card | board_controls | Python chip |
+//                                                   dyno_readout
 //   <board> machine     <board>                     estate plant: power board | timing card | plant_coupling | chip
 //   <board> machine     <board>                     energy controller: power board | timing card | energy_link | chip
 //
@@ -609,9 +611,10 @@ void lay_house_power(HouseBuild& h, const Backbone& bb, const GeneratorSeat& gen
     // The sheet machines and panel-order server have mains-fed power boards. Their old power
     // connection used their exact rack outlet when present, else the receptacle branch in their room.
     std::vector<HousePowerDelivery> board_deliveries;
-    for (const char* key : {"map_sheet_motion","map_panel_order","map_freight_board","map_hal_panel","map_resident_rack"})
+    for (const char* key : {"map_sheet_motion","map_panel_order","map_freight_board","map_hal_panel","map_resident_rack","map_avatar_learning"})
         for (auto& line : h.lines_of(key)) {
             HousePowerDelivery delivery;
+            if (std::string_view(key)=="map_avatar_learning") quoted_word(line);   // the player's name, then its carrier
             delivery.board=quoted_word(line);
             const auto owner=delivery.board.substr(0,delivery.board.rfind('/'));
             for (const auto& rack : whole.racks)
@@ -804,6 +807,27 @@ GeneratorSeat lay_generator_card(HouseBuild& h) {
     return out;
 }
 
+// The garage's dyno cell (map_dyno_cell): Engine Sim on the desk console's own card. The console's controls are fields of
+// its table: lay_control_desk sends a press to its board_controls row, which holds the field for the chip's one turn.
+// The readout row draws the chip's readings; its picture leaves the machine on the port "screen".
+void lay_dyno_cell(HouseBuild& h) {
+    auto lines = h.lines_of("map_dyno_cell");
+    if (lines.empty()) return;
+    if (lines.size() != 1) throw std::runtime_error("The house declares more than one dyno cell");
+    const auto card = read_board(lines.front(), "dyno cell card placement");
+    auto cls = ClassText::parse(read_text(h.packaged(card.schema)), class_name(card.board));
+    cls.power_board();
+    std::vector<std::pair<std::string, Bytes>> bios;
+    prepare_card(h, cls, bios);
+    auto s = seat(h, identity_of(card.board + " machine"), identity_of(card.board), cls);
+    h.power_board(s.canvas, s.table, latch_settings(3, 1., 0., 0), bios);
+    lay_card(h, s.canvas, s.table, identity_of(card.board), "period_s");
+    h.row(s.canvas, s.table, "board_controls");
+    python_chip(h, s.canvas, s.table, card.descriptor, card.board);
+    const int readout = h.row(s.canvas, s.table, "dyno_readout");
+    expose(h, s, "screen", false, readout, 0, 8, 2, false);
+}
+
 // The estate plant: its card, the coupling and the engine chip on one board, on the plant's pad-mount boundary.
 struct PlantSeat {
     bool present = false;
@@ -882,6 +906,7 @@ void lay_energy_controller(HouseBuild& h, const Backbone& bb, const PlantSeat& p
 void build_power(HouseBuild& h) {
     const auto backbone = lay_backbone(h);
     const auto generator = lay_generator_card(h);
+    lay_dyno_cell(h);
     lay_house_power(h, backbone, generator);
     const auto plant = lay_plant(h, backbone);
     lay_energy_controller(h, backbone, plant);

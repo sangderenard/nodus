@@ -18,7 +18,7 @@ static int failures = 0;
 #define CHECK(x) do { if (!(x)) { ++failures; std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #x); } } while (0)
 
 namespace {
-std::string latch_id, break_id, if_id, end_id, tally_id, canvas_row_id;
+std::string switch_id, latch_id, break_id, if_id, end_id, tally_id, canvas_row_id;
 constexpr char kEmptyCanvas[] = "CANVAS V4\n1280 720 48\nOFFSET 0 0\n";
 int row_port(int row, int port) { return GP_CANVAS_ROW_PORT_CONTACT_BASE + row * GP_CANVAS_ROW_PORT_STRIDE + port; }
 NodusHeadlessFifoConfig bytes_fifo(int bytes) { return NodusHeadlessFifoConfig{bytes, 64, 0, 0, 0, 0, 0}; }
@@ -41,6 +41,12 @@ std::vector<uint8_t> latch_state(uint32_t mode, double on, double off, uint32_t 
     return b;
 }
 
+std::vector<uint8_t> switch_state(uint32_t closed) {
+    std::vector<uint8_t> b;
+    put(b, 0x5753504Eu); put(b, 1u); put(b, closed); put(b, 0.0);
+    return b;
+}
+
 // The machine: a canvas row on the top canvas, its canvas holding the power board. Stepping the top canvas ticks it.
 struct Board { NodusHeadlessGraph* top = nullptr; NodusHeadlessGraph* g = nullptr; int table = -1; };
 std::vector<uint8_t> canvas_state(const std::string& canvas) {
@@ -49,7 +55,9 @@ std::vector<uint8_t> canvas_state(const std::string& canvas) {
     b.insert(b.end(), canvas.begin(), canvas.end());
     return b;
 }
-Board board(uint32_t mode, uint32_t good_turns) {
+// `rocker` 0 or 1: a power_switch row above the latch, open or closed, in series with the supply; -1: none.
+Board board(uint32_t mode, uint32_t good_turns, int rocker = -1) {
+    const int at = rocker < 0 ? 0 : 1;   // the latch's row
     Board b;
     b.top = nodus_headless_create();
     nodus_headless_set_scheduler_mode(b.top, 1);
@@ -67,30 +75,35 @@ Board board(uint32_t mode, uint32_t good_turns) {
     desc.w = 420; desc.h = 320;
     std::snprintf(desc.label, sizeof(desc.label), "power board");
     b.table = nodus_headless_add_module(b.g, &desc);
-    const GP_CanvasModuleRowDesc rows[6] = {{1, 0, 0, 1, latch_id.c_str()}, {1, 0, 0, 1, break_id.c_str()},
+    const GP_CanvasModuleRowDesc rows[7] = {{1, 0, 0, 1, switch_id.c_str()}, {1, 0, 0, 1, latch_id.c_str()}, {1, 0, 0, 1, break_id.c_str()},
                                             {1, 0, 0, 1, if_id.c_str()},    {1, 0, 0, 1, tally_id.c_str()},
                                             {1, 0, 0, 1, end_id.c_str()},   {1, 0, 0, 1, tally_id.c_str()}};
-    CHECK(b.table >= 0 && nodus_headless_set_module_rows(b.g, b.table, rows, 6) &&
+    CHECK(b.table >= 0 && nodus_headless_set_module_rows(b.g, b.table, rows + 1 - at, 6 + at) &&
           nodus_headless_set_module_stack_contract(b.g, b.table, 1));
     CHECK(nodus_headless_set_module_class(b.g, b.table,
         "nodus.table-class.v1\nclass PowerBoard\nfield powered int64 1\nfield boot int64 1\n"));
     const auto latch = latch_state(mode, 100.0, 90.0, good_turns);
     const auto brk = flow_state("powered", 0), cond = flow_state("boot", 1), end = flow_state("", 1);
-    CHECK(nodus_headless_set_row_state(b.g, b.table, 0, latch.data(), latch.size()));
-    CHECK(nodus_headless_set_row_state(b.g, b.table, 1, brk.data(), brk.size()));
-    CHECK(nodus_headless_set_row_state(b.g, b.table, 2, cond.data(), cond.size()));
-    CHECK(nodus_headless_set_row_state(b.g, b.table, 4, end.data(), end.size()));
+    CHECK(nodus_headless_set_row_state(b.g, b.table, at, latch.data(), latch.size()));
+    CHECK(nodus_headless_set_row_state(b.g, b.table, at + 1, brk.data(), brk.size()));
+    CHECK(nodus_headless_set_row_state(b.g, b.table, at + 2, cond.data(), cond.size()));
+    CHECK(nodus_headless_set_row_state(b.g, b.table, at + 4, end.data(), end.size()));
+    if (at) {
+        const auto contact = switch_state(uint32_t(rocker));
+        CHECK(nodus_headless_set_row_state(b.g, b.table, 0, contact.data(), contact.size()));
+    }
     const int supply = nodus_headless_declare_canvas_port(b.g, "supply", 1, 0);
     const int sw = nodus_headless_declare_canvas_port(b.g, "switch", 1, 0);
     const int bios = nodus_headless_declare_canvas_port(b.g, "bios", 0, 0);
     const int work = nodus_headless_declare_canvas_port(b.g, "work", 0, 0);
     const int good = nodus_headless_declare_canvas_port(b.g, "good", 0, 0);
     const int root = nodus_headless_canvas_root_module(b.g);  // made by the first port
-    const GP_CanvasEdgeDesc edges[5] = {{root, supply, b.table, row_port(0, 0)}, {root, sw, b.table, row_port(0, 1)},
-                                        {b.table, row_port(3, 0), root, bios}, {b.table, row_port(5, 0), root, work},
-                                        {b.table, row_port(0, 2), root, good}};
-    const int sizes[5] = {8, 4, 4, 4, 4};
-    for (int k = 0; k < 5; ++k) {
+    const GP_CanvasEdgeDesc edges[6] = {{root, supply, b.table, row_port(0, 0)}, {root, sw, b.table, row_port(0, 1)},
+                                        {b.table, row_port(at + 3, 0), root, bios}, {b.table, row_port(at + 5, 0), root, work},
+                                        {b.table, row_port(at, 2), root, good},
+                                        {b.table, row_port(0, 2), b.table, row_port(at, 0)}};
+    const int sizes[6] = {8, 4, 4, 4, 4, 8};
+    for (int k = 0; k < 5 + at; ++k) {
         const int e = nodus_headless_add_edge(b.g, &edges[k], 0);
         const auto fifo = bytes_fifo(sizes[k]);
         CHECK(e >= 0 && nodus_headless_configure_edge_fifo(b.g, e, &fifo));
@@ -117,15 +130,36 @@ int main(int argc, char** argv) {
     const fs::path lib = fs::path(argv[1]) /
         ("power_latch_test_" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count() / 1000000)) /
         "module_library";
+    switch_id = headless_rows::build_named("power_switch", lib);
     latch_id = headless_rows::build_named("power_latch", lib);
     break_id = headless_rows::build_named("flow_break", lib);
     if_id = headless_rows::build_named("flow_if", lib);
     end_id = headless_rows::build_named("flow_end", lib);
     canvas_row_id = headless_rows::build_named("canvas_row", lib);
     tally_id = headless_rows::build(fs::path(NODUS_REPO_ROOT) / "tests" / "rows" / "run_tally_row.cpp", lib);
-    if (latch_id.empty() || break_id.empty() || if_id.empty() || end_id.empty() || tally_id.empty() || canvas_row_id.empty()) {
+    if (switch_id.empty() || latch_id.empty() || break_id.empty() || if_id.empty() || end_id.empty() || tally_id.empty() || canvas_row_id.empty()) {
         std::printf("FAIL a row did not build\n");
         return 1;
+    }
+    for (const int start : {0, 1}) {   // a rear rocker in series: open, no supply reaches the latch; each press moves it
+        Board b = board(0, 1, start);
+        supply(b, 120.0);
+        step(b, 20);
+        CHECK((drain(b.g, "work") > 0) == (start == 1));
+        CHECK(drain(b.g, "bios") == start);
+        press(b);
+        step(b, 20);
+        drain(b.g, "work");
+        step(b, 20);
+        CHECK((drain(b.g, "work") > 0) == (start == 0));
+        CHECK(drain(b.g, "bios") == 1 - start);
+        press(b);
+        step(b, 20);
+        drain(b.g, "work");
+        step(b, 20);
+        CHECK((drain(b.g, "work") > 0) == (start == 1));
+        CHECK(drain(b.g, "bios") == start);
+        nodus_headless_destroy(b.top);
     }
     {   // auto: on with the supply, the BIOS once per power-on
         Board b = board(0, 1);
