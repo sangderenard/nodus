@@ -31,6 +31,7 @@ PhotoDeskSettings studio() {
                {"key_left", 4, {3.8, 3., 3.7}, 155.}, {"key_left_head", 5, {3.9, 5.1, 3.5}, 155.},
                {"key_right", 6, {7.3, 3., 3.7}, -155.}, {"key_right_head", 7, {7.2, 5.1, 3.5}, -155.},
                {"fill", 8, {3.5, 3., 3.}, 137.}};
+    s.cords = {{"key_left", {9, 10}, {2.6, 3., .4}, {3.7, 3., 3.9}, {3., 3., 2.2}}};
     s.room = {3., 6.14, 2.43, 9.39, -3.56, 6.83, 5.55, .77, .9, .9, .9, 8.6, 5.};
     s.lens = {24., 200., 36., 24., .6};
     s.head = 0;
@@ -130,6 +131,13 @@ void one_picture() {
     assert(sent.contains(2) && sent.contains(3) && sent.contains(5) && sent.contains(7));
     assert(!sent.contains(1));                 // the table stays for a machine that stands on it
     for (const int legs : {2, 4, 6}) assert(sent.at(legs)[13] == 0. && sent.at(legs)[0] == sent.at(legs + 1)[0]);
+    // Its cord has gone with the lamp it hangs from, and is still in the strip.
+    const auto cord = studio().cords[0];
+    assert(near(studio_set::moved(sent.at(9), cord.anchor)[0], cord.anchor[0]) && near(studio_set::moved(sent.at(9), cord.anchor)[2], cord.anchor[2]));
+    for (std::size_t i = 0; i < 3; ++i) {
+        assert(near(studio_set::moved(sent.at(10), cord.foot)[i], studio_set::moved(sent.at(5), cord.foot)[i]));
+        assert(near(studio_set::moved(sent.at(9), cord.elbow)[i], studio_set::moved(sent.at(10), cord.elbow)[i]));
+    }
     const auto head = doubles(p, 2);
     assert(head.size() == 7 && head[5] == -1. && head[6] == 0.);
     const auto eye = studio_set::moved(sent.at(3), studio().eye);
@@ -140,7 +148,7 @@ void one_picture() {
     p.available[3] = true;
     p.run(*row);
     const auto order = decode_photo_order(doubles(p, 3));
-    assert(order && order->ticket == 1 && order->stands.size() == 8 && order->parts == studio().subjects[0].parts);
+    assert(order && order->ticket == 1 && order->stands.size() == 10 && order->parts == studio().subjects[0].parts);
     assert(order->width == 2150 && near(double(order->width) / order->height, .48 / .09, .01));
     const auto middle = studio_set::moved(order->subject, studio().subjects[0].middle);
     assert(near(middle[0], 5.55) && near(middle[0], order->eye[0]) && near(middle[1], order->eye[1]));
@@ -291,23 +299,24 @@ void lamps() {
     assert(kept.deserialize(in) && kept.lamps[0].level == 0. && kept.lamps[1].level == .125);
 }
 
-// A floor cord's links stay joined, at its outlet, at the elbow and at the foot, wherever the stand goes.
+// A floor cord's runs stay joined, at its outlet, at the elbow and at the foot, wherever the stand goes, and as thick.
 void cords() {
     using namespace studio_set;
-    const auto elbow_at = [](const Vec3& a, const Vec3& b, double l) {
-        const double x = b[0] - a[0], z = b[2] - a[2], d = std::hypot(x, z), out = std::sqrt(l * l - .25 * d * d);
-        return Vec3{a[0] + .5 * x - z / d * out, a[1], a[2] + .5 * z + x / d * out};
-    };
-    Cord c{{1., 0., 1.}, {4., 0., 2.}, {}, 2.5};
-    c.elbow = elbow_at(c.anchor, c.foot, c.length);
+    const Cord c{{1., 0., 1.}, {4., 0., 2.}, {2.4, 0., 1.8}};
     const auto same = [](const Vec3& a, const Vec3& b) { return std::hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]) < 1e-9; };
+    const auto apart = [](const Vec3& a, const Vec3& b) { return std::hypot(a[0] - b[0], a[2] - b[2]); };
     for (const Vec3 foot : {c.foot, Vec3{2., 0., 4.}, Vec3{5., 0., -1.5}, Vec3{1.2, 0., 1.}}) {
         const auto [a, b] = cord_poses(c, foot, {-9., -9.}, {9., 9.});
-        assert(same(moved(a, c.anchor), c.anchor) && same(moved(a, c.elbow), moved(b, c.elbow)) && same(moved(b, c.foot), foot));
+        const auto elbow = moved(a, c.elbow);
+        assert(same(moved(a, c.anchor), c.anchor) && same(elbow, moved(b, c.elbow)) && same(moved(b, c.foot), foot));
+        assert(std::abs(apart(c.anchor, elbow) / apart(c.anchor, foot) - apart(c.anchor, c.elbow) / apart(c.anchor, c.foot)) < 1e-9);
+        const double x = c.elbow[0] - c.anchor[0], z = c.elbow[2] - c.anchor[2], l = std::hypot(x, z);
+        const Vec3 edge{c.elbow[0] - .01 * z / l, .01, c.elbow[2] + .01 * x / l};
+        assert(std::abs(apart(moved(a, edge), elbow) - .01) < 1e-9 && moved(a, edge)[1] == .01);
     }
-    // With no room on the side it was built on, the elbow is on the other.
-    const auto [a, b] = cord_poses(c, c.foot, {-9., -9.}, {9., c.elbow[2] - .1});
-    assert(moved(a, c.elbow)[2] < c.elbow[2] - .1 && same(moved(a, c.elbow), moved(b, c.elbow)) && same(moved(b, c.foot), c.foot));
+    // With no room on the side it was laid on, the elbow is on the other.
+    const auto [a, b] = cord_poses(c, c.foot, {-9., -9.}, {9., 1.7});
+    assert(moved(a, c.elbow)[2] < 1.7 && same(moved(a, c.elbow), moved(b, c.elbow)) && same(moved(b, c.foot), c.foot));
 }
 }  // namespace
 

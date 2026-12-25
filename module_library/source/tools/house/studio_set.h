@@ -35,22 +35,30 @@ inline Vec3 moved(const Pose& m, const Vec3& p) {
     return out;
 }
 
-// A stand's mains cord on the floor: two equal straight links from its outlet to the stand's foot, meeting at an elbow.
-struct Cord { Vec3 anchor{}, foot{}, elbow{}; double length{}; };     // as built
-// The poses of the two links once the foot has gone to `foot`. The elbow stays on the side it was built on while that is
+// A stand's mains cord on the floor, as built: from its outlet to the stand's foot in two straight runs that meet at an
+// elbow. It pays out from the strip, so it keeps the shape it was laid in and only its size and bearing change.
+struct Cord { Vec3 anchor{}, foot{}, elbow{}; };
+// The pose that lays the run a..b on the run to_a..to_b: turned about the vertical and drawn out along itself, no thicker.
+inline Pose run_between(const Vec3& a, const Vec3& b, const Vec3& to_a, const Vec3& to_b) {
+    const double x = b[0] - a[0], z = b[2] - a[2], tx = to_b[0] - to_a[0], tz = to_b[2] - to_a[2];
+    const double was = std::max(std::hypot(x, z), 1e-9), is = std::max(std::hypot(tx, tz), 1e-9), k = is / was;
+    const double ux = x / was, uz = z / was, vx = tx / is, vz = tz / is;
+    const double xx = k * vx * ux + vz * uz, xz = k * vx * uz - vz * ux, zx = k * vz * ux - vx * uz, zz = k * vz * uz + vx * ux;
+    return {xx, 0., zx, 0., 0., 1., 0., 0., xz, 0., zz, 0.,
+            to_a[0] - xx * a[0] - xz * a[2], to_a[1] - a[1], to_a[2] - zx * a[0] - zz * a[2], 1.};
+}
+// The poses of the two runs once the foot has gone to `foot`. The elbow stays on the side it was built on while that is
 // inside `low`..`high` (x, z), else it is on the other side.
 inline std::array<Pose, 2> cord_poses(const Cord& c, const Vec3& foot, const std::array<double, 2>& low, const std::array<double, 2>& high) {
-    const double x = foot[0] - c.anchor[0], z = foot[2] - c.anchor[2], reach = std::hypot(x, z), half = std::min(.5 * reach, c.length);
-    const double out = std::sqrt(std::max(0., c.length * c.length - half * half)), ux = reach > 1e-9 ? x / reach : 1., uz = reach > 1e-9 ? z / reach : 0.;
-    const double built = (c.elbow[0] - c.anchor[0]) * (c.foot[2] - c.anchor[2]) - (c.elbow[2] - c.anchor[2]) * (c.foot[0] - c.anchor[0]);
+    const double x = c.foot[0] - c.anchor[0], z = c.foot[2] - c.anchor[2], reach = std::max(x * x + z * z, 1e-12);
+    const double ex = c.elbow[0] - c.anchor[0], ez = c.elbow[2] - c.anchor[2], tx = foot[0] - c.anchor[0], tz = foot[2] - c.anchor[2];
+    const double along = (ex * x + ez * z) / reach, aside = (ez * x - ex * z) / reach;      // in shares of the whole run
     Vec3 elbow{};
-    for (const double side : {built < 0. ? -1. : 1., built < 0. ? 1. : -1.}) {
-        elbow = {c.anchor[0] + ux * half + side * uz * out, c.elbow[1], c.anchor[2] + uz * half - side * ux * out};
+    for (const double side : {aside, -aside}) {
+        elbow = {c.anchor[0] + along * tx - side * tz, c.elbow[1], c.anchor[2] + along * tz + side * tx};
         if (elbow[0] >= low[0] && elbow[0] <= high[0] && elbow[2] >= low[1] && elbow[2] <= high[1]) break;
     }
-    const auto bearing = [](const Vec3& a, const Vec3& b) { return std::atan2(b[0] - a[0], b[2] - a[2]) / degrees; };
-    return {pose_between({c.anchor, bearing(c.anchor, c.elbow)}, {c.anchor, bearing(c.anchor, elbow)}),
-            pose_between({c.elbow, bearing(c.elbow, c.foot)}, {elbow, bearing(elbow, foot)})};
+    return {run_between(c.anchor, c.elbow, c.anchor, elbow), run_between(c.elbow, c.foot, elbow, foot)};
 }
 
 // The studio: its floor, the middle of the paper, how far each way a unit may stand, and the table.

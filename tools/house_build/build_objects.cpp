@@ -1111,7 +1111,7 @@ void lay_photo_desk(HouseBuild& h) {
         auto& c = desk.cords.emplace_back();
         line >> std::quoted(c.unit) >> c.poses[0] >> c.poses[1];
         for (auto* v : {&c.anchor, &c.foot, &c.elbow}) for (double& x : *v) line >> x;
-        if (!(line >> c.length) || !(c.length > 0.) || c.poses[0] <= 0 || c.poses[1] <= 0) throw invalid("cord of " + c.unit);
+        if (!line || c.poses[0] <= 0 || c.poses[1] <= 0) throw invalid("cord of " + c.unit);
     }
 
     const auto slash = board.rfind('/');

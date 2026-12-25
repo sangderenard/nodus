@@ -53,12 +53,11 @@ struct PhotoUnit {
     std::array<double, 3> at{};
     double yaw{};
 };
-// The floor cord of one of those units (studio_cord lines): the pose numbers of its two links, and how it was built.
+// The floor cord of one of those units (studio_cord lines): the pose numbers of its two runs, and how it was laid.
 struct PhotoCord {
     std::string unit;
     std::array<std::int32_t, 2> poses{};
     std::array<double, 3> anchor{}, foot{}, elbow{};
-    double length{};
 };
 struct PhotoDeskSettings {
     std::vector<PhotoSubject> subjects;
@@ -80,7 +79,7 @@ struct PhotoDeskSettings {
         w(std::uint64_t(units.size()));
         for (const auto& u : units) w(u.name)(u.pose)(u.at)(u.yaw);
         w(std::uint64_t(cords.size()));
-        for (const auto& c : cords) w(c.unit)(c.poses)(c.anchor)(c.foot)(c.elbow)(c.length);
+        for (const auto& c : cords) w(c.unit)(c.poses)(c.anchor)(c.foot)(c.elbow);
         return w(room)(lens)(head)(eye)(direction).ok;
     }
     bool deserialize(InputArchive& in) {
@@ -100,7 +99,7 @@ struct PhotoDeskSettings {
         for (auto& u : s.units) r(u.name)(u.pose)(u.at)(u.yaw);
         if (!r(count).ok || count > house::Reader::kMaxCount) return false;
         s.cords.resize(std::size_t(count));
-        for (auto& c : s.cords) r(c.unit)(c.poses)(c.anchor)(c.foot)(c.elbow)(c.length);
+        for (auto& c : s.cords) r(c.unit)(c.poses)(c.anchor)(c.foot)(c.elbow);
         if (!r(s.room)(s.lens)(s.head)(s.eye)(s.direction).ok) return false;
         *this = std::move(s);
         return true;

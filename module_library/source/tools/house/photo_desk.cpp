@@ -185,13 +185,14 @@ private:
         for (const auto& u : s_.units) if (u.name == name) return &u;
         return nullptr;
     }
-    // Each floor cord bends to where its stand's foot went.
+    // Each floor cord is laid to where its stand's cord comes down; that one hangs from the lamp, so it turns with the head.
     void trail_cords() {
         for (const auto& c : s_.cords) {
-            const auto* u = unit(c.unit);
+            const auto* head = unit(c.unit + "_head");
+            const auto* u = head ? head : unit(c.unit);
             const auto at = u ? stands_.find(u->pose) : stands_.end();
             if (at == stands_.end() || at->second == kAsBuilt) continue;
-            const auto poses = studio_set::cord_poses({c.anchor, c.foot, c.elbow, c.length}, studio_set::moved(at->second, c.foot),
+            const auto poses = studio_set::cord_poses({c.anchor, c.foot, c.elbow}, studio_set::moved(at->second, c.foot),
                                                       {s_.room[2], s_.room[4]}, {s_.room[3], s_.room[5]});
             for (std::size_t i = 0; i < 2; ++i) stands_[c.poses[i]] = poses[i];
         }
