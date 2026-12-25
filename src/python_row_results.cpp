@@ -120,7 +120,7 @@ std::optional<Result> current_result(const Descriptor& descriptor, const fs::pat
         const auto changed = std::find_if(r->sources.begin(), r->sources.end(), [](const auto& s) { return s.first.empty() || file_hash(s.second) != s.first; });
         if (r->row != row) not_it("its source or ports changed since it was compiled");
         else if (changed != r->sources.end()) not_it(changed->second + " changed since it was compiled");
-        else if (r->verdict != "python" && r->compiler.empty()) not_it("its record does not name the compiler modules that built it");
+        else if (r->compiler.empty()) not_it("its record does not name the compiler modules that built it");
         else if (const auto m = std::find_if_not(r->compiler.begin(), r->compiler.end(), same_as_built); m != r->compiler.end())
             not_it("the compiler's " + m->name + " changed since it was compiled");
         else if (r->verdict != "python" && r->compared.empty()) not_it("its compiled row was not compared with the Python");

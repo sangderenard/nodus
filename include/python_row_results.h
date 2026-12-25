@@ -45,8 +45,8 @@ std::string file_hash(const std::filesystem::path& file);
 std::vector<Module> read_compiler(const std::filesystem::path& file);
 
 bool write_result(const std::filesystem::path& folder, const Result& result);
-// None: `why` says what is not as it was. A result that is not "python" is returned only when it names its compiler, was
-// compared and has its library.
+// None: `why` says what is not as it was. A result is returned only when it names its compiler, and one that is not "python"
+// only when it was compared and has its library.
 std::optional<Result> current_result(const Descriptor& descriptor, const std::filesystem::path& nodus_root, std::string* why = nullptr);
 
 }  // namespace nodus::python_row

@@ -208,15 +208,16 @@ class RowToolRequest:
                 raise ValueError("python_row requires a module name and its source_path")
             if python_row["call_outs"] not in {"none", "leaving", "direct"}:
                 raise ValueError(f"unsupported call_outs {python_row['call_outs']!r}")
-            if any(column.role == "inout" or column.shape != () for column in columns):
-                raise ValueError("python_row columns are the row's scalar input and output ports")
+            if any(column.role == "inout" or (column.shape, column.rank) != ((None, 1) if column.dtype == "bytes" else ((), 0))
+                   for column in columns):
+                raise ValueError("python_row columns are the row's number and bytes ports")
         for names in ([column.name for column in columns if column.role in roles] for roles in (
                 ({"input"}, {"output"}) if python_row else (_COLUMN_ROLES,))):
             if len(names) != len(set(names)):
                 raise ValueError("column names must be unique")
         columns_by_name = {column.name: column for column in columns}
         for column in columns:
-            if column.shape is None and column.role in {"output", "inout"}:
+            if column.shape is None and column.role in {"output", "inout"} and not python_row:
                 if column.shape_from is None and column.role == "output":
                     raise ValueError(
                         f"dynamic output column {column.name!r} requires shape_from"
@@ -319,10 +320,20 @@ def _write_python_row_compiler(sheet: Path, output: Path) -> None:
     _write_text(output / "python-row-compiler.txt", "".join(lines))
 
 
+def _python_type(column: Column) -> str:
+    return "bytes" if column.dtype == "bytes" else "float" if column.dtype.startswith("float") else "int"
+
+
 def _python_row_text(request: RowToolRequest) -> str:
-    ports = ", ".join(column.name for column in request.columns if column.role == "input")
+    inputs = [column for column in request.columns if column.role == "input"]
+    given, gives = ", ".join(column.name for column in inputs), ""
+    ports = given
+    if any(column.dtype == "bytes" for column in request.columns):       # Turing gives out bytes only where they are declared
+        ports = ", ".join(f"{column.name}: {_python_type(column)}" for column in inputs)
+        outputs = [_python_type(column) for column in request.columns if column.role == "output"]
+        gives = " -> " + (outputs[0] if len(outputs) == 1 else f"tuple[{', '.join(outputs)}]" if outputs else "None")
     return (f"from {request.python_row['module']} import {request.row_entry}\n\n"
-            f"def {_PYTHON_ROW_ENTRY}({ports}):\n    return {request.row_entry}({ports})\n")
+            f"def {_PYTHON_ROW_ENTRY}({ports}){gives}:\n    return {request.row_entry}({given})\n")
 
 
 _PYTHON_ROW_ENTRY = "row"
@@ -345,8 +356,9 @@ def _python_row_contract(request: RowToolRequest, sheet: Path, sources: list[tup
             sheet = finder.call_out_sheet(found, output, "call-outs")
         finally:
             sys.path[:] = saved
-    values = [{"function": _PYTHON_ROW_ENTRY, "parameter": column.name, "storage": "scalar", "dtype": column.dtype, "rank": 0,
-               "python_type": "builtins.float" if column.dtype.startswith("float") else "builtins.int"}
+    values = [{"function": _PYTHON_ROW_ENTRY, "parameter": column.name, "python_type": f"builtins.{_python_type(column)}"}
+              | ({"storage": "span", "dtype": "int64", "rank": 1} if column.dtype == "bytes"        # an int64 for each byte
+                 else {"storage": "scalar", "dtype": column.dtype, "rank": 0})
               for column in request.columns if column.role == "input"]
     return ExtractionContract(sheet).with_sources(sources).with_program_abi({"records": {}, "bindings": [], "values": values})
 
@@ -636,7 +648,7 @@ def _nodus_dtype(dtype: Any) -> str:
         "int32": "i32", "i32": "i32", "int64": "i64", "i64": "i64",
         "uint8": "u8", "u8": "u8", "uint16": "u16", "u16": "u16",
         "uint32": "u32", "u32": "u32", "uint64": "u64", "u64": "u64",
-        "bool": "bool", "i1": "bool",
+        "bool": "bool", "i1": "bool", "uintp": "u64",
     }
     try:
         return aliases[spelling]
@@ -646,6 +658,37 @@ def _nodus_dtype(dtype: Any) -> str:
 
 def _quoted(value: Any) -> str:
     return json.dumps("" if value is None else str(value), ensure_ascii=False)
+
+
+def _bytes_buffer(index: int, value_id: int, role: str, name: str, dtype: str, shape: list[int], artifact: Any,
+                  argument_ids: list[int]) -> dict[str, Any]:
+    """The buffer of a bytes port, an int64 for each byte: an input's is as long as what the row is given; a result's has the
+    room of an input and a cell that says how much of it is used, or is memory of the program's own, or has a fixed length."""
+    if dtype != "i64":
+        raise ProductError(f"bytes column {name!r} has a program buffer of {dtype!r}")
+    spelled = lambda other: _quoted(_ssa_spelling(int(other)))
+    sources, sized_by, extent = [None], [], None
+    if role != "input":
+        owned = {int(ports[0]): ports[1:] for ports in getattr(artifact, "output_heap_sequences", ()) or ()}.get(value_id)
+        length = dict(getattr(artifact, "output_length_sources", ()) or ()).get(value_id)
+        room = dict((*(getattr(artifact, "output_extent_sources", ()) or ()),
+                     *(getattr(artifact, "output_capacity_sources", ()) or ()))).get(value_id)
+        if owned:
+            if str(owned[3]) != "int64":
+                raise ProductError(f"bytes column {name!r} is program memory of {owned[3]!r}")
+            sized_by = [("OWNED", f"LENGTH {spelled(owned[0])} CAPACITY {spelled(owned[1])}")]
+        elif room is not None:
+            if int(room) not in argument_ids:
+                raise ProductError(f"bytes column {name!r} takes its room from no input of the row")
+            sources = [{"ssa_value_id": int(room), "axis": 0}]
+        elif len(shape) == 1 and shape[0] > 0:
+            extent = shape[0]
+        else:
+            raise ProductError(f"bytes column {name!r} has no length the program states")
+        if length is not None and not owned:
+            sized_by = [("LENGTH", f"FROM {spelled(length)}")]
+    return {"position": index, "ssa_value_id": value_id, "role": role, "column": name, "dtype": dtype, "rank": 1,
+            "shape": [extent], "shape_sources": sources, "sized_by": sized_by}
 
 
 def _buffer_abi(
@@ -664,6 +707,21 @@ def _buffer_abi(
         _value_id(value) for value in tuple(getattr(function, "args", ()) or ())
         if _TURING_IS_FRAME_WORKSPACE is None or not _TURING_IS_FRAME_WORKSPACE(value)
     ]
+    input_columns = [column for column in request.columns if column.role in {"input", "inout"}]
+    unused: list[Column] = []
+    names = dict((getattr(function, "metadata", None) or {}).get("parameter_names") or ()) if request.python_row else {}
+    if names:
+        # Turing drops a formal its program does not read, and gives a bytes one its length and capacity cells, which are
+        # the program's to fill. Every formal is one of these, or the row cannot give it.
+        unused = [column for column in input_columns if column.name not in names]
+        input_columns = [column for column in input_columns if column.name in names]
+        named = [int(names[column.name]) for column in input_columns]
+        accounts = {_value_id(value): dict(getattr(value, "accounting", None) or {}) for value in function.args}
+        other = [value_id for value_id in argument_ids
+                 if value_id not in named and accounts[value_id].get("program_abi_parameter") not in names]
+        if other:
+            raise ProductError(f"the program has inputs that are no port of the row: {other!r}")
+        argument_ids = named
     output_ids = [_value_id(value) for value in _published_outputs(outputs, root)]
     published = list(output_ids)
     if request.python_row:                      # an output the program already holds has no buffer of its own
@@ -675,7 +733,6 @@ def _buffer_abi(
             "buffer ABI cannot classify values that are both inputs and outputs: "
             + repr(sorted(overlap))
         )
-    input_columns = [column for column in request.columns if column.role in {"input", "inout"}]
     output_columns = [column for column in request.columns if column.role in {"output", "inout"}]
     if len(input_columns) != len(argument_ids):
         raise ProductError(
@@ -696,7 +753,7 @@ def _buffer_abi(
         value_id: output_columns[published.index(value_id)].name
         for value_id in output_ids
     }
-    columns_by_name = {column.name: column for column in request.columns}
+    columns_by_name = {column.name: column for column in input_columns}
     output_columns_by_name = {column.name: column for column in output_columns}
     input_ids_by_name = {
         input_columns[index].name: value_id
@@ -709,6 +766,9 @@ def _buffer_abi(
     dtypes = element_dtypes or tuple(getattr(artifact, "buffer_dtypes", ()) or ())
     shapes = tuple(getattr(artifact, "buffer_shapes", ()) or ())
     if len(dtypes) not in {0, len(order)} or len(shapes) not in {0, len(order)}:
+        raise ProductError("backend buffer metadata does not match buffer_order")
+    ranks = tuple(getattr(artifact, "buffer_ranks", ()) or ())
+    if len(ranks) not in {0, len(order)}:
         raise ProductError("backend buffer metadata does not match buffer_order")
     if len(order) != len(set(order)):
         raise ProductError("backend buffer_order contains duplicate identities")
@@ -729,6 +789,13 @@ def _buffer_abi(
         column_name = output_names.get(value_id, input_names.get(value_id))
         column = (output_columns_by_name if value_id in output_names else columns_by_name).get(column_name) if column_name else None
         dtype = _nodus_dtype(dtypes[index] if dtypes else "float64")
+        if column is None and request.python_row and ranks and ranks[index] != len(artifact_shape):
+            raise ProductError(f"workspace buffer {value_id} has no size the row can give it")
+        if column is not None and column.dtype == "bytes":
+            if role == "output" and value_id in {int(ports[0]) for ports in getattr(artifact, "output_heap_sequences", ()) or ()}:
+                dtype = "i64"                   # the buffer is the address of the program's memory; its elements are the bytes
+            buffers.append(_bytes_buffer(index, value_id, role, column.name, dtype, artifact_shape, artifact, argument_ids))
+            continue
         if column is not None and dtype != _nodus_dtype(column.dtype) and not (request.python_row and role == "output"):
             raise ProductError(
                 f"backend dtype {dtype!r} disagrees with column "
@@ -868,10 +935,20 @@ def _buffer_abi(
     carried: list[str] = []
     listed = buffers
     if request.python_row:
+        columns_by_role = {(column.role, column.name): column for column in request.columns}
         by_id = {buffer["ssa_value_id"]: buffer for buffer in buffers}
-        listed = [by_id[value_id] for value_id in argument_ids] + [b for b in buffers if b["role"] == "workspace"]
+        at_name = {column.name: by_id[value_id] for column, value_id in zip(input_columns, argument_ids)}
+        for column in unused:
+            size = [None] if column.dtype == "bytes" else []
+            at_name[column.name] = {"role": "input", "spelling": f"unused.{column.name}", "column": column.name, "rank": len(size),
+                                    "shape": size, "dtype": "i64" if size else _nodus_dtype(column.dtype)}
+            carried.append(f"UNUSED {_quoted(at_name[column.name]['spelling'])}")
+        inputs = [at_name[column.name] for column in request.columns if column.role == "input"]
+        carried += [f"PORT {_quoted(buffer.get('spelling') or _ssa_spelling(buffer['ssa_value_id']))} \"bytes\""
+                    for buffer in inputs if columns_by_role["input", buffer["column"]].dtype == "bytes"]
+        listed = inputs + [b for b in buffers if b["role"] == "workspace"]
         for at, (value_id, column) in enumerate(zip(published, output_columns)):
-            buffer, port = by_id[value_id], _nodus_dtype(column.dtype)
+            buffer, port = by_id[value_id], "bytes" if column.dtype == "bytes" else _nodus_dtype(column.dtype)
             spelling = _ssa_spelling(value_id)
             if value_id in argument_ids or value_id in published[:at]:
                 spelling += f".{at}"
@@ -881,6 +958,10 @@ def _buffer_abi(
                 listed.append(buffer)
             if buffer["dtype"] != port:
                 carried.append(f"PORT {_quoted(spelling)} {_quoted(port)}")
+            if value_id not in argument_ids and value_id not in published[:at]:
+                carried += [f"{record} {_quoted(spelling)} {rest}" for record, rest in buffer.get("sized_by", ())]
+        if getattr(artifact, "output_heap_sequences", ()):
+            carried.append(f"RELEASE {_quoted(artifact.release_entry_name)}")
     for buffer in listed:
         shape = buffer["shape"]
         lines.append(
