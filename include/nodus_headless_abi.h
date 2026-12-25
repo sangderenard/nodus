@@ -190,6 +190,11 @@ NODUS_HEADLESS_API int32_t nodus_headless_register_link_dialer(
 // Renew a terminal dialer already owned by this graph. Rows and target stay bound.
 NODUS_HEADLESS_API int32_t nodus_headless_renew_link_dialer(
     NodusHeadlessGraph* g, const char* tool_id, const uint8_t* control_ticket128, const uint8_t* bulk_ticket128);
+// The same for a link registered with a UDP rendezvous (nodus_headless_register_link_udp_dialer): the next rendezvous,
+// issued for the same prefix and role. 0 while the link still waits or is linked, for a link that renews itself (one kept
+// with a key, one a hub introduced), and for one this graph does not own.
+NODUS_HEADLESS_API int32_t nodus_headless_renew_link_udp_dialer(
+    NodusHeadlessGraph* g, const char* tool_id, const uint8_t* link_id16, uint64_t expires_at, const uint8_t* key32);
 // Dialer through WinHTTP (stage 4): `host` is a name or an address, `path_base` the public path before the prefix
 // (null = "/ws/link/"), secure 1 = wss:// (0 = ws://). pin32: SHA-256 of the server certificate's DER, or null for
 // Windows certificate validation. Nothing blocks; the rows advance the dial. 1 on success.

@@ -297,6 +297,13 @@ bool renew_link_dialer(const std::string& id, const TicketBytes& control, const 
     return ep->renew(control, bulk);
 }
 
+bool renew_link_udp_dialer(const std::string& id, const LinkId& link_id, uint64_t expires_at, const Key& key) {
+    auto ep = find_endpoint(id);
+    if (!ep) return false;
+    std::lock_guard<std::mutex> g(ep->mutex());
+    return ep->renew(link_id, expires_at, key);
+}
+
 bool link_endpoint_report(const std::string& id, EndpointReport* out) {
     auto ep = find_endpoint(id);
     if (!ep) return false;

@@ -74,13 +74,19 @@ public:
         if (dialer_) dialer_ = std::make_unique<LinkDialer>(target_, control, bulk);
         else if (wss_) wss_ = std::make_unique<WssDialer>(wss_target_, control, bulk);
         else return false;
-        link_.reset();
-        drop_partials();
-        out_.clear();
-        report_.held_out = 0;
-        report_.state = EndpointState::Waiting;
-        report_.account = 0;
-        report_.reason.clear();
+        renewed();
+        return true;
+    }
+    // The same for a side that meets its peer at a UDP broker with a rendezvous it was given: the next rendezvous, for the
+    // same broker, prefix and role. A side that holds the broker's key, or that a hub introduced, gets its own.
+    bool renew(const LinkId& id, uint64_t expires_at, const Key& key) {
+        if (report_.state != EndpointState::Closed && report_.state != EndpointState::Failed) return false;
+        if (!udp_ || keyed_ || !offered_.empty()) return false;
+        UdpTarget next = udp_target_;
+        next.link_id = id; next.expires_at = expires_at; next.key = key;
+        udp_ = std::make_unique<UdpDialer>(next);
+        udp_target_ = std::move(next);
+        renewed();
         return true;
     }
     ~LinkEndpoint() {
@@ -274,6 +280,15 @@ private:
         return good;
     }
 
+    void renewed() {                                         // a new dial has begun: nothing of the old connection is kept
+        link_.reset();
+        drop_partials();
+        out_.clear();
+        report_.held_out = 0;
+        report_.state = EndpointState::Waiting;
+        report_.account = 0;
+        report_.reason.clear();
+    }
     void dial_keyed() {
         link_.reset(); wss_.reset(); udp_.reset(); drop_partials();
         const auto id = new_link_id();

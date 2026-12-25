@@ -690,6 +690,22 @@ extern "C" int32_t nodus_headless_renew_link_dialer(
     }
 }
 
+extern "C" int32_t nodus_headless_renew_link_udp_dialer(
+    NodusHeadlessGraph* g, const char* tool_id, const uint8_t* link_id16, uint64_t expires_at, const uint8_t* key32) {
+    if (!g || !g->ctx || !tool_id || !link_id16 || !key32 ||
+        std::find(g->registered_links.begin(), g->registered_links.end(), tool_id) == g->registered_links.end()) return 0;
+    nodus::link::LinkId id{};
+    nodus::link::Key key{};
+    std::memcpy(id.data(), link_id16, id.size());
+    std::memcpy(key.data(), key32, key.size());
+    try {
+        return nodus::link::renew_link_udp_dialer(tool_id, id, expires_at, key) ? 1 : 0;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "nodus_headless_renew_link_udp_dialer: %s: %s\n", tool_id, error.what());
+        return 0;
+    }
+}
+
 extern "C" int32_t nodus_headless_register_link_wss_dialer(
     NodusHeadlessGraph* g, const char* tool_id, const char* host, uint16_t port, const char* path_base,
     const char* prefix, int32_t secure, const uint8_t* pin32, const uint8_t* control_ticket128,
