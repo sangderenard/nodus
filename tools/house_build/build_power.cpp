@@ -815,13 +815,16 @@ void lay_dyno_cell(HouseBuild& h) {
     if (lines.empty()) return;
     if (lines.size() != 1) throw std::runtime_error("The house declares more than one dyno cell");
     const auto card = read_board(lines.front(), "dyno cell card placement");
-    auto cls = ClassText::parse(read_text(h.packaged(card.schema)), class_name(card.board));
+    // The card runs on the crystal fitted to it, as the machine tools' motion boards do.
+    const auto timing = crystal_timing_product(h);
+    const double crystal = board_crystal(h, card.board);
+    if (timing.empty() || !(crystal > 0.))
+        throw std::runtime_error(card.board + ": no timing-card product or fitted crystal");
+    auto cls = ClassText::parse(timed_class(h, timing, read_text(h.packaged(card.schema))), class_name(card.board));
     cls.power_board();
-    std::vector<std::pair<std::string, Bytes>> bios;
-    prepare_card(h, cls, bios);
     auto s = seat(h, identity_of(card.board + " machine"), identity_of(card.board), cls);
-    h.power_board(s.canvas, s.table, latch_settings(3, 1., 0., 0), bios);
-    lay_card(h, s.canvas, s.table, identity_of(card.board), "period_s");
+    h.power_board(s.canvas, s.table, latch_settings(3, 1., 0., 0), {});
+    lay_timing_card(h, s.canvas, s.table, timing, "period_s", crystal);
     h.row(s.canvas, s.table, "board_controls");
     python_chip(h, s.canvas, s.table, card.descriptor, card.board);
     const int readout = h.row(s.canvas, s.table, "dyno_readout");

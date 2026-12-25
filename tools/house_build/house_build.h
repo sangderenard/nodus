@@ -142,6 +142,10 @@ Bytes flow_state(const std::string& condition, std::uint32_t expect);
 // The table then carries clock_seconds and the clock pin is the House Clock's to cable (never wired here). `timing_product`
 // is the packaged timing card of the house's map_room_timing line, "" when the house has none (a table is then not timed).
 std::string timing_product(const HouseBuild& h);
+// The standard timing card for a board with a crystal of its own: the house's, or else the render card's (the same law).
+std::string crystal_timing_product(const HouseBuild& h);
+// The frequency (Hz) of the crystal fitted on a board (timing_crystal), 0 when it has none.
+double board_crystal(const HouseBuild& h, const std::string& board);
 // The law id every timing card's law row carries ("nodus.machine.<the card's machine>."), "" when the house has none.
 std::string timing_law_prefix(const HouseBuild& h);
 // Programming exists only on a chip, and a chip runs only on a powered board (owner, 2026-12-19): after the house is
