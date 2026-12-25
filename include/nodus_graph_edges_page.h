@@ -118,7 +118,7 @@ function curve(a,b,lane){ const S=STEPS, pts=[];
     for(let i=0;i<=S;i++){ const q=i/S*2*Math.PI; pts.push(u.map((v,k)=>v*(1+r*(1-Math.cos(q)))+c[k]/l*r*Math.sin(q))); } return pts; }
   const up=[],down=[]; let x=a,y=b; while(x.depth>y.depth){ up.push(x); x=x.up; } while(y.depth>x.depth){ down.push(y); y=y.up; }
   while(x!==y){ up.push(x); down.push(y); x=x.up; y=y.up; }
-  const c=(up.length+down.length>3?up:up.concat([x])).concat(down.reverse()), m=c.length, k=.9;
+  const c=(up.length+down.length>3?up:up.concat([x])).concat(down.reverse()).filter(v=>!v.apart), m=c.length, k=.9;   // sphere to sphere: straight, not by the nodes that join them
   const g=c.map((v,i)=>{ const f=m>1?i/(m-1):0; return v.p.map((q,d)=>k*q+(1-k)*(a.p[d]+(b.p[d]-a.p[d])*f)); });
   const at=i=>g[Math.max(0,Math.min(m-1,i))];
   for(let s=0;s<=S;s++){ const u=s/S*(m+1)-1, i=Math.min(Math.floor(u),m-1), t=u-i, w=[(1-t)**3/6,(3*t**3-6*t*t+4)/6,(-3*t**3+3*t*t+3*t+1)/6,t**3/6];

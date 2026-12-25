@@ -563,6 +563,7 @@ private:
         while (x != y) { up.push_back(x); down.push_back(y); x = n[std::size_t(x)].up; y = n[std::size_t(y)].up; }
         if (up.size() + down.size() <= 3) up.push_back(x);
         up.insert(up.end(), down.rbegin(), down.rend());
+        std::erase_if(up, [&](int i) { return n[std::size_t(i)].apart; });   // sphere to sphere: straight, not by the nodes that join them
         const int m = int(up.size());
         std::vector<V> g;
         for (int i = 0; i < m; ++i) {
