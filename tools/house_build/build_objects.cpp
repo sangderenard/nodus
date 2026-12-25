@@ -1131,6 +1131,14 @@ void lay_photo_desk(HouseBuild& h) {
     if (walker.empty() || camera.empty() || raster.empty()) throw std::runtime_error("The photo desk needs the walk board, the view rack and the Phong renderer");
     const auto at = "@" + board + ".photo_desk:";
     const std::string tensors = "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip";
+    // The album is a table of its own in the same machine, run on its own: the disk keeps nobody waiting.
+    const int album = h.table(canvas, board + " album");
+    h.table_class(canvas, album, std::string("nodus.table-class.v1\nclass PhotoAlbum\n") + kPowerBoardFields);
+    h.power_board(canvas, album, always_on(), {});
+    const auto folder = (h.home / "photos").u8string();
+    h.row(canvas, album, "photo_album", saved(PhotoAlbumSettings{{folder.begin(), folder.end()}}));
+    if (!nodus_headless_set_module_exec_mode(canvas, album, 3)) throw std::runtime_error("Cannot run the photo album on its own");
+    h.cable(at + "print > @" + board + " album.photo_album:prints", "bytes " + std::to_string(sizeof(PhotoPrint)) + " slots 2 empty skip");
     // Its second chip holds the lamps' dials: what each gives goes to the light board, from what its circuit delivers.
     StudioLightsSettings lamps;
     for (auto& line : h.lines_of("studio_lamp")) {

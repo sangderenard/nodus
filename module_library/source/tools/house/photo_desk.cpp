@@ -57,7 +57,7 @@ public:
         say(s_.subjects.empty() ? "The house lists no machine to photograph" : "Ready");
         return true;
     }
-    int32_t row_port_count() const override { return 6; }
+    int32_t row_port_count() const override { return 7; }
     ToolRowPort row_port(int32_t pin) const override {
         switch (pin) {
         case 0: return {ToolPortKind::Argument, 0.f, .1f, "commands", sizeof(PhotoCommand)};
@@ -65,7 +65,8 @@ public:
         case 2: return {ToolPortKind::Return, 1.f, .4f, "camera head", 8};
         case 3: return {ToolPortKind::Return, 1.f, .6f, "photo order", 8};
         case 4: return {ToolPortKind::Argument, 0.f, .6f, "photo", sizeof(PhotoTaken)};
-        default: return {ToolPortKind::Return, 1.f, .8f, "screen", 8};
+        case 5: return {ToolPortKind::Return, 1.f, .8f, "screen", 8};
+        default: return {ToolPortKind::Return, 1.f, .95f, "print", sizeof(PhotoPrint)};
         }
     }
     void execute_stack(ToolStackContext& context) override {
@@ -82,13 +83,21 @@ public:
         send(ports, 2, camera_);
         // The order goes last: the raster holds it until the stands it names have arrived.
         if (moves_.empty()) send(ports, 3, order_);
+        if (print_.image && ports.connected && !ports.connected(ports.host, 6)) drop_print();
+        if (print_.image && ports.can_publish(ports.host, 6, 1) && ports.publish(ports.host, 6, &print_, sizeof(print_))) print_ = {};
+        if (print_next_ && !print_.image) next_of_series();
         if (ports.connected && !ports.connected(ports.host, 5)) return;
         if (stale_ && !screen_) { screen_ = draw(); stale_ = false; }
         if (screen_ && ports.can_publish(ports.host, 5, 1) && ports.publish(ports.host, 5, &screen_, sizeof(screen_))) screen_ = 0;
     }
 
 private:
+    void drop_print() {
+        if (print_.image) nodus_tensor_destroy(print_.image);
+        print_ = {};
+    }
     void drop() {
+        drop_print();
         if (screen_) nodus_tensor_destroy(screen_);
         screen_ = 0;
         moves_.clear(); camera_.clear(); order_.clear();
@@ -226,6 +235,14 @@ private:
         order_ = encode_photo_order(order);
         waiting_ = true;
         shooting_ = shoot;
+        what_ = {};
+        const auto name = [](auto& to, const std::string& from) { std::ranges::copy_n(from.begin(), std::ptrdiff_t(std::min(from.size(), to.size() - 1)), to.begin()); };
+        name(what_.name, who.name);
+        name(what_.title, who.title);
+        name(what_.side, who.side);
+        what_.middle = who.middle;
+        what_.yaw = who.yaw;
+        what_.scale = order.height ? tall / order.height : 0.;
         set_ = std::string(set.on_table ? "on the table" : "on the floor") + ", " + number(set.focal_mm, 0) + " mm at " + number(set.distance, 2) + " m";
         say(shoot ? "Setting up, then taking the picture" : "Setting up");
         return true;
@@ -243,6 +260,7 @@ private:
         say("The studio is as it was built");
     }
     bool next_of_series() {
+        print_next_ = false;
         if (!series_) return false;
         const auto next = (chosen_ + 1) % s_.subjects.size();
         if (next == end_) {
@@ -261,16 +279,22 @@ private:
             if (mine && nodus_tensor_describe(taken.image, &d) == NODUS_OK && d.dtype == NODUS_DTYPE_U8 && d.rank == 3 && d.shape[2] == 3 &&
                 d.shape[0] <= photo_largest && d.shape[1] <= photo_largest) {
                 Picture p{int(d.shape[1]), int(d.shape[0]), std::vector<std::uint8_t>(std::size_t(d.shape[0] * d.shape[1] * 3)), chosen_};
-                if (nodus_tensor_read(taken.image, 0, p.rgb.data(), p.rgb.size()) == std::int64_t(p.rgb.size())) picture_ = std::move(p);
+                if (nodus_tensor_read(taken.image, 0, p.rgb.data(), p.rgb.size()) == std::int64_t(p.rgb.size())) {
+                    picture_ = std::move(p);
+                    drop_print();
+                    print_ = what_;
+                    print_.image = taken.image;
+                }
             }
-            nodus_tensor_destroy(taken.image);
+            if (print_.image != taken.image) nodus_tensor_destroy(taken.image);
         }
         if (!mine) return;
         if (!shooting_) { say("Set up"); return; }
         if (!taken.image) { series_ = false; say("The renderer could not take the picture"); return; }
         ++shot_;
         say("Picture taken, " + std::to_string(picture_.width) + " x " + std::to_string(picture_.height));
-        next_of_series();
+        // The next of a series is set up once this one has left for the album.
+        print_next_ = series_;
     }
 
     std::uint64_t draw() const {
@@ -324,7 +348,8 @@ private:
     std::deque<WalkEdit> moves_;
     std::vector<double> camera_, order_;        // to be sent, when not empty; a newer one takes its place
     std::uint64_t ticket_{}, screen_{};
-    bool waiting_{}, shooting_{}, series_{}, stale_{true};
+    bool waiting_{}, shooting_{}, series_{}, print_next_{}, stale_{true};
+    PhotoPrint what_, print_;                   // the picture being taken, and the one waiting to leave
     int shot_{}, refused_{};
     std::string status_{"Ready"}, set_;
     Picture picture_;

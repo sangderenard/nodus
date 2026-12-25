@@ -1,12 +1,14 @@
 // The photo desk's row: words in, the studio's stands and the camera sent to their places, the picture ordered and shown.
 #include "house/photo_desk.cpp"
 #include "house/studio_lights.cpp"
+#include "house/photo_album.cpp"
 #include "house_row_test_ports.h"
 
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
 #include <cassert>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 
@@ -69,6 +71,43 @@ std::uint64_t picture(int width, int height) {
 }
 bool near(double a, double b, double within = 1e-9) { return std::abs(a - b) <= within; }
 
+void album(const PhotoPrint& print) {
+    const std::filesystem::path folder = "photo-album-test";
+    std::filesystem::remove_all(folder);
+    auto row = std::unique_ptr<ITool>(make_photo_album());
+    MemoryOutputArchive saved;
+    assert(PhotoAlbumSettings{folder.string()}.serialize(saved));
+    MemoryInputArchive in(saved.bytes);
+    assert(row->deserialize(in));
+    Ports p;
+    p.send(0, print);
+    p.run(*row);
+    std::ifstream file(folder / "lab.rack_a.amp.front.png", std::ios::binary);
+    const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(file)), {});
+    const auto image = studio::png::read(bytes);
+    assert(image && image->width == 2150 && image->height == 403 && bytes.size() < 2150u * 403u);
+    assert(image->rgb[(200 * 2150 + 1075) * 3] == 255 * 1075 / 2150 && image->rgb[(402 * 2150 + 7) * 3 + 1] == 255 * 402 / 403);
+    assert(image->text[0] == std::pair(std::string("name"), std::string("lab/rack_a/amp")));
+    assert(std::distance(std::filesystem::directory_iterator(folder), {}) == 1);
+}
+// What the PNG writer packs, its reader gives back: noise, flat colour, a page of repeats, the smallest picture.
+void pictures() {
+    unsigned state = 7;
+    for (const auto& [w, h, kind] : {std::array{1, 1, 0}, std::array{97, 61, 0}, std::array{300, 200, 1}, std::array{513, 90, 2}}) {
+        studio::png::Image image{w, h, std::vector<std::uint8_t>(std::size_t(w * h * 3)), {{"side", "front"}}};
+        for (std::size_t i = 0; i < image.rgb.size(); ++i) {
+            state = state * 1103515245u + 12345u;
+            image.rgb[i] = kind == 0 ? std::uint8_t(state >> 16) : kind == 1 ? 90 : std::uint8_t(i / 3 % 64 * 3);
+        }
+        auto bytes = studio::png::write(image);
+        const auto back = studio::png::read(bytes);
+        assert(back && back->width == w && back->rgb == image.rgb && back->text == image.text);
+        assert(!studio::png::read(bytes, false)->rgb.size());
+        bytes[bytes.size() / 2] ^= 1;
+        assert(!studio::png::read(bytes));
+    }
+}
+
 void one_picture() {
     auto row = std::unique_ptr<ITool>(make_photo_desk());
     MemoryOutputArchive saved;
@@ -125,6 +164,14 @@ void one_picture() {
     assert(at(900, 354)[0] > 200 && at(440, 354)[0] < 40);
     std::ofstream("photo-desk-screen.rgba", std::ios::binary).write(reinterpret_cast<const char*>(rgba.data()), std::streamsize(rgba.size()));
 
+    // The print waits for its cable, says where each of its pixels is on the machine, and the album keeps it as a file.
+    p.available[6] = true;
+    p.run(*row);
+    const auto print = p.take<PhotoPrint>(6);
+    assert(std::string(print.name.data()) == "lab/rack_a/amp" && std::string(print.side.data()) == "front");
+    assert(near(print.scale * 2150., .48 * 1.0 + .48 * .12, 2e-4) && print.middle == studio().subjects[0].middle);
+    album(print);
+
     // The back of the same machine is turned to the camera.
     p.send(0, words("side"));
     p.send(0, words("place"));
@@ -165,7 +212,7 @@ void every_machine() {
     MemoryInputArchive in(saved.bytes);
     assert(row->deserialize(in));
     Ports p;
-    for (int pin : {1, 2, 3, 5}) p.available[pin] = true;
+    for (int pin : {1, 2, 3, 5, 6}) p.available[pin] = true;
     p.send(0, words("all"));
     int shot = 0;
     for (int turn = 0; turn < 12; ++turn) {
@@ -173,6 +220,7 @@ void every_machine() {
         stands(p);
         clear_screen(p);
         while (!p.outputs[2].empty()) nodus_tensor_destroy(p.take<std::uint64_t>(2));
+        while (!p.outputs[6].empty()) nodus_tensor_destroy(p.take<PhotoPrint>(6).image);
         if (p.outputs[3].empty()) continue;
         const auto order = decode_photo_order(doubles(p, 3));
         assert(order && order->width);
@@ -246,6 +294,7 @@ void lamps() {
 
 int main() {
     lamps();
+    pictures();
     one_picture();
     every_machine();
     std::puts("photo desk ok");

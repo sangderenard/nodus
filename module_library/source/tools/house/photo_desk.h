@@ -10,7 +10,7 @@
 // `find`, `place` and `shoot` may name the machine: "shoot compute_rack rear".
 // Pins: 0 commands in (PhotoCommand), 1 stands out (WalkEdit poses: the walker's "edits" and the control desk's "moved
 // parts"), 2 camera head out (F64 [7]: eye, direction, head; the camera rack's head pose), 3 photo order out, 4 photo in
-// (PhotoTaken), 5 screen out (a pixel frame, 960 x 600).
+// (PhotoTaken), 5 screen out (a pixel frame, 960 x 600), 6 print out (PhotoPrint: the finished picture, to the album).
 #include "photo_order.h"
 #include "row_settings.h"
 #include "studio_set.h"
@@ -26,6 +26,16 @@ struct ITool;
 namespace studio::machines {
 
 struct PhotoCommand { std::array<char, 128> text{}; };
+
+// A finished picture and what it is of. Its middle is the middle of the machine's side, and every pixel is `scale` metres
+// of that side, so any control of the machine is at a known place in it. The image is the receiver's to destroy.
+struct PhotoPrint {
+    std::array<char, 192> name{}, title{};
+    std::array<char, 16> side{};
+    std::array<double, 3> middle{};
+    double yaw{}, scale{};
+    std::uint64_t image{};                            // U8 [h, w, 3], top row first
+};
 
 // One side of a machine, or of a rack (the package's photo_subject lines).
 struct PhotoSubject {
@@ -84,4 +94,15 @@ struct PhotoDeskSettings {
     }
 };
 ITool* make_photo_desk();   // the row "photo_desk": settings = PhotoDeskSettings
+
+// The album ("photo_album"): each print becomes a PNG file in the settings' folder,
+// named after its machine and side, with what PhotoPrint says as the file's own text. A machine photographed again
+// replaces its picture. Pin 0: prints in. Its table runs on its own (Free): the disk keeps nobody waiting.
+struct PhotoAlbumSettings {
+    std::string folder;
+    static constexpr std::uint32_t kMagic = house::magic("HPHA");
+    bool serialize(OutputArchive& out) const { house::Writer w{out}; return house::open_settings(w, kMagic, 1) && w(folder).ok; }
+    bool deserialize(InputArchive& in) { house::Reader r{in}; return house::open_settings(r, kMagic, 1) && r(folder).ok; }
+};
+ITool* make_photo_album();
 }  // namespace studio::machines
