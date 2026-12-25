@@ -12,13 +12,19 @@ struct GP_PythonRowDeploymentReport {
     int32_t compiler_invoked = 0;
     int32_t wrapper_staged = 0;
     int32_t plugin_loaded = 0;
+    int32_t built_ahead = 0;     // target "best": the compiled row was loaded, not the Python one
 };
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-// target is exactly one of: "cpython", "c", "llvm", "fortran".
+// target is exactly one of: "best", "cpython", "c", "llvm", "fortran".
+//
+// "best" is the lay's: the row nodus_row_build compiled ahead and compared with
+// its Python (python_row_results.h), while its source and the compiler are what
+// they were, and the live CPython row otherwise.  It never starts Turing and
+// takes the same arguments as "cpython".
 //
 // The descriptor is a NODUSPYROW V1 file.  For cpython, compiler-specific
 // arguments may be null.  Native targets require python_executable,
