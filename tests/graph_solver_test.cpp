@@ -149,6 +149,16 @@ int main() {
     path(1, 2, 0); path(2, 3, 600); path(3, 1, 600);
     const auto c = candidates(r);
     CHECK(c[0].weight == 0 && c[1].weight > 0 && !c[2].may_slow && c[3].may_slow);
+    CHECK(c[3].feed == nodus::graph_policy::follow_path(1, 0) && !c[2].feed);
+    auto asleep = r; asleep.tables[2].runs = 0;
+    CHECK(candidates(asleep)[2].weight == 0);
+    Search told(c, 1);
+    told.suggest({{1, {3, 0, 1}}, {77, {3, 0, 1}}});            // from a model: it takes its turn, and only what is there
+    Measure plain;
+    plain.cost = 10;
+    bool came = false;
+    for (int n = 0; n < 12 && !came; ++n) { came = !told.on_reference() && told.next() == State{{1, {3, 0, 1}}}; told.measured(plain); }
+    CHECK(came);
     const auto u = usual(std::vector{r});
     CHECK(judge(r, u, {}).sound && std::fabs(judge(r, u, {}).tick - 10) < 1e-9 && std::fabs(judge(r, u, {}).cost - 11) < 1e-9);
     auto less = r;
@@ -156,7 +166,9 @@ int main() {
     CHECK(!judge(less, u, {}).sound);
     CHECK(judge(less, usual(std::vector{r, less}), {}).sound);   // it does that untouched, too
     less = r; less.tables[3].runs = 300;
-    CHECK(!judge(less, u, {}).sound && judge(less, u, {{3, {leave, 1, leave}}}).sound);
+    CHECK(judge(less, u, {}).sound);                             // visited less often, and it still delivers
+    less = r; less.tables[1].runs = 300;
+    CHECK(!judge(less, u, {}).sound && judge(less, u, {{1, {leave, 1, leave}}}).sound);   // nothing says what this one delivers
     less = r; less.paths[2].r.refused = 50;
     CHECK(!judge(less, u, {}).sound);
     less = r; less.paths[2].r.occupancy_sum = 1200;              // each packet two ticks later
