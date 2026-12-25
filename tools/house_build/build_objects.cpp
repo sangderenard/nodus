@@ -19,6 +19,7 @@
 #include "house/board_controls.h"
 #include "nodus_shell_contract.h"
 #include "house/phong_board.h"
+#include "house/photo_desk.h"
 #include "house/hdr_board.h"
 #include "house/light_board.h"
 #include "house/camera_rack.h"
@@ -1049,6 +1050,88 @@ void find_controls(NodusHeadlessGraph* graph, const std::string& controls_id, st
     }
 }
 
+// The Bright Studio's photo desk (map_photo_desk): its server's board, wired to what it moves and to the renderer. What
+// it can photograph (photo_subject), the studio it does it in (photo_room, photo_lens) and the studio's movable units
+// (studio_set) are the package's. Its buttons and the control desk's copy of the moved stands are the control desk's
+// (lay_control_desk).
+std::string photo_desk_board(HouseBuild& h) {
+    std::string board;
+    if (auto lines = h.lines_of("map_photo_desk"); !lines.empty()) lines.front() >> std::quoted(board);
+    return board;
+}
+void lay_photo_desk(HouseBuild& h) {
+    const auto board = photo_desk_board(h);
+    if (board.empty()) return;
+    using namespace studio::machines;
+    PhotoDeskSettings desk;
+    const auto invalid = [&](const std::string& what) { return std::runtime_error("The photo desk's " + what + " is missing or invalid"); };
+    for (auto& line : h.lines_of("photo_subject")) {
+        auto& s = desk.subjects.emplace_back();
+        std::size_t runs{};
+        line >> std::quoted(s.name) >> std::quoted(s.title) >> std::quoted(s.side) >> s.yaw;
+        for (auto* v : {&s.middle}) for (double& x : *v) line >> x;
+        for (double& x : s.half) line >> x;
+        for (auto* v : {&s.low, &s.high}) for (double& x : *v) line >> x;
+        if (!(line >> runs) || !runs || runs > 100000) throw invalid("subject " + s.name);
+        s.parts.resize(runs);
+        for (auto& [first, count] : s.parts) line >> first >> count;
+        if (!line) throw invalid("subject " + s.name);
+    }
+    for (auto& line : h.lines_of("studio_set")) {
+        auto& u = desk.units.emplace_back();
+        line >> std::quoted(u.name) >> u.pose;
+        for (double& x : u.at) line >> x;
+        if (!(line >> u.yaw) || u.pose <= 0) throw invalid("studio unit " + u.name);
+    }
+    const auto numbers = [&](const char* key, auto& values) {
+        auto lines = h.lines_of(key);
+        if (lines.size() != 1) throw invalid(key);
+        for (double& x : values) lines.front() >> x;
+        if (!lines.front()) throw invalid(key);
+    };
+    numbers("photo_room", desk.room);
+    numbers("photo_lens", desk.lens);
+    desk.head = -1;
+    if (std::ifstream input(h.package / "camera-heads.txt"); input) {
+        std::string owner, camera_board;
+        for (std::int32_t k = 0; input >> std::quoted(owner) >> std::quoted(camera_board); ++k) {
+            std::array<double, 6> pose{};
+            for (auto& value : pose) input >> value;
+            if (!input) throw invalid("camera head");
+            if (owner != "photo_studio/studio_camera") continue;
+            desk.head = k;
+            std::copy_n(pose.begin(), 3, desk.eye.begin());
+            std::copy_n(pose.begin() + 3, 3, desk.direction.begin());
+        }
+    }
+    if (desk.head < 0) throw invalid("studio camera");
+    if (desk.units.empty()) throw invalid("studio");
+
+    const auto slash = board.rfind('/');
+    if (slash == std::string::npos) throw std::runtime_error(board + " names no machine");
+    auto* canvas = h.machine(h.place_parent(board.substr(0, slash)), board.substr(0, slash), nullptr);
+    const int table = h.table(canvas, board);
+    h.table_class(canvas, table, std::string("nodus.table-class.v1\nclass PhotoDesk\n") + kPowerBoardFields);
+    h.power_board(canvas, table, always_on(), {});
+    h.row(canvas, table, "photo_desk", saved(desk));
+
+    std::string walker, camera, raster;
+    if (auto lines = h.lines_of("map_walk_board"); !lines.empty()) lines.front() >> std::quoted(walker);
+    if (auto lines = h.lines_of("map_view_rack"); !lines.empty()) lines.front() >> std::quoted(camera);
+    for (auto& line : h.lines_of("map_compute_board")) {
+        std::string at, chip;
+        if (line >> std::quoted(at) >> std::quoted(chip) && chip == "nodus.studio.phong.raster") raster = at;
+    }
+    if (walker.empty() || camera.empty() || raster.empty()) throw std::runtime_error("The photo desk needs the walk board, the view rack and the Phong renderer");
+    const auto at = "@" + board + ".photo_desk:";
+    const std::string tensors = "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip";
+    h.cable(at + "stands > @" + walker + ".walk_collide:edits", "bytes " + std::to_string(sizeof(WalkEdit)) + " slots 64 empty skip");
+    h.cable(at + "camera head > @" + camera + ".rack_camera:4", tensors);
+    h.cable(at + "photo order > @" + raster + ".phong_raster:" + std::to_string(raster_photo_order_pin), tensors);
+    h.cable("@" + raster + ".phong_raster:" + std::to_string(raster_photo_pin) + " > " + at + "photo",
+            "bytes " + std::to_string(sizeof(PhotoTaken)) + " slots 4 empty skip");
+}
+
 void lay_control_desk(HouseBuild& h) {
     const auto controls_id = h.tool_id("board_controls");
     if (controls_id.empty()) throw std::runtime_error("The row board_controls did not build");
@@ -1151,6 +1234,7 @@ void lay_control_desk(HouseBuild& h) {
             camera_heads.push_back(owner);
         }
     if (auto lines=h.lines_of("map_machine");!lines.empty()) lines.front()>>std::quoted(map_circuit)>>std::quoted(map_board)>>std::quoted(map_chip);
+    const auto photo_desk=photo_desk_board(h);
     std::vector<std::string> native_targets;
     const auto route=[&](ControlFace& face,const std::string& target,const auto& packet,bool tensor=false) {
         const int size=tensor?-1:int(sizeof(packet));
@@ -1227,6 +1311,10 @@ void lay_control_desk(HouseBuild& h) {
             if(action=="light_limit" || action=="exposure_limit")route(face,address+"limits",LightLimitControl{action=="light_limit"?0:1,0});
             else if(action=="hold" || action=="link")route(face,address+action,std::uint8_t(1));
             else continue;
+        } else if (machine=="photo_desk" && !photo_desk.empty() && !drag && action.size()<sizeof(PhotoCommand)) {
+            PhotoCommand words{};
+            std::ranges::copy(action,words.text.begin());
+            route(face,"@"+photo_desk+".photo_desk:commands",words);
         } else if (machine=="game" && action=="reload" && !inventory.empty() && !drag) {
             route(face,"@"+inventory+".inventory:reload",std::uint64_t{});
             face.actor_offset=0;
@@ -1278,6 +1366,10 @@ void lay_control_desk(HouseBuild& h) {
                         "bytes "+std::to_string(sizeof(NodusShellPointer))+" slots 2 empty skip");
             else port_out(h.house,nodus_shell_pointer,table,row,desk.boards+4+int(native_targets.size()),
                           packets(sizeof(NodusShellPointer),2));
+            // A control on a stand that the photo desk moves is pressed where the stand now is.
+            if (!photo_desk.empty() && std::ranges::any_of(desk.faces,[](const auto& face) { return face.pose>0; }))
+                h.cable("@"+photo_desk+".photo_desk:stands > @Control desk.control_desk:moved parts",
+                        "bytes "+std::to_string(sizeof(WalkEdit))+" slots 64 empty skip");
             if (!inventory.empty())
                 h.cable("@Control desk.control_desk:pickup ray > "+to_inventory,ray_contract);
             else h.cable("@Control desk.control_desk:pickup ray > "+to_walker,ray_contract);
@@ -1408,6 +1500,7 @@ void build_objects(HouseBuild& h) {
     cable_avatar_learning(h);
     lay_objects(h);
     lay_inventory(h);
+    lay_photo_desk(h);
     lay_control_desk(h);
     lay_edit_asker(h);
 }
