@@ -900,6 +900,11 @@ def handler_for(transport, recordings, public_game=False, inspector=None):
             if failure:
                 self.json(503, {"error": failure})
                 return False
+            # Visitors look and play. The clock, the recorded journeys' background work and HAL are this machine's own.
+            if (self.path in ("/api/backbone","/api/environment/clock","/mcp/hal") or
+                    self.path.startswith("/api/hal/")) and not house_graph.at_home(self.headers):
+                self.json(403, {"error": "Only the house's own machine may do this"})
+                return False
             return True
 
         def file_range(self, path, size, content_type, description):

@@ -78,10 +78,10 @@ class RemoteTransportTest(unittest.TestCase):
                 self.assertTrue(json.loads(reply.read())["avatar_health"])
             finally:
                 connection.close();server.shutdown();server.server_close();thread.join()
-    def test_public_game_needs_no_token_but_hal_and_admin_do(self):
+    def test_public_game_needs_no_token_and_leaves_hal_and_admin_to_the_house(self):
         fixture=TransportFixture({"room":3,"exits":[]},decode_result(RESULT.pack(71,3,9,1,1,71,2,2,1,3,1)))
         with tempfile.TemporaryDirectory() as folder:
-            server=ThreadingHTTPServer(("127.0.0.1",0),handler_for(fixture,Path(folder),"admin-token",True))
+            server=ThreadingHTTPServer(("127.0.0.1",0),handler_for(fixture,Path(folder),True))
             thread=threading.Thread(target=server.serve_forever,daemon=True)
             thread.start()
             connection=http.client.HTTPConnection("127.0.0.1",server.server_port)
@@ -104,17 +104,21 @@ class RemoteTransportTest(unittest.TestCase):
                 reply=connection.getresponse()
                 self.assertEqual(reply.status,202)
                 reply.read()
-                for method,path in (("POST","/api/backbone"),("POST","/api/environment/clock"),
-                                    ("POST","/mcp/hal"),("GET","/api/hal/navigation/71")):
-                    connection.request(method,path,body="{}" if method=="POST" else None)
+                before=list(fixture.requests)
+                for method,path in (("POST","/api/backbone"),("POST","/api/environment/clock"),("POST","/mcp/hal"),
+                                    ("POST","/api/hal/navigation"),("GET","/api/hal/navigation/71")):
+                    for passed_on in ({"X-Forwarded-For":"203.0.113.9"},{"Host":"house.example"},
+                                      {"Origin":"https://elsewhere.example"}):
+                        connection.request(method,path,body="{}" if method=="POST" else None,headers=passed_on)
+                        reply=connection.getresponse()
+                        self.assertEqual(reply.status,403,(path,passed_on))
+                        reply.read()
+                    if method=="GET":continue  # this fixture keeps no HAL replies to read
+                    connection.request(method,path,body="{}")
                     reply=connection.getresponse()
-                    self.assertEqual(reply.status,401)
+                    self.assertNotEqual(reply.status,403,path)  # this machine's own call gets past the door
                     reply.read()
-                connection.request("POST","/api/hal/navigation",body="{}",
-                                   headers={"Authorization":"Bearer admin-token"})
-                reply=connection.getresponse()
-                self.assertEqual(reply.status,404)  # authorized, native fixture has no HAL
-                reply.read()
+                self.assertEqual(fixture.requests,before)
             finally:
                 connection.close()
                 server.shutdown()
