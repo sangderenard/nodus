@@ -685,6 +685,9 @@ void lay_walker(HouseBuild& h) {
             }
             boundary_in(canvas,"path_job",orders,port(0,0),fifo(sizeof(paths::Job),4));
             boundary_in(canvas,"path_places",orders,port(0,1),tensor_fifo(4,0));
+            // A table on its own clock waits for every port that does not say otherwise: these two only ever bring extra work.
+            for(const int pin:{0,1})
+                if(!nodus_headless_set_port_empty(canvas,orders,port(0,pin),nodus::kPortEmptySkip))throw std::runtime_error("Cannot let the path orders run without a request");
         }
         auto recorders=h.lines_of("map_video_lab_vcr");
         if (recorders.empty()) {
