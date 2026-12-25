@@ -100,6 +100,19 @@ BROWSER_LIVE_JOIN = struct.Struct("<QQ64sQ")
 BROWSER_LIVE_CONTROL = struct.Struct("<II64s8dQ")
 BROWSER_PREVIEW_GRANT = struct.Struct("<QQII128s128s")
 BROWSER_PREVIEW_PROGRAM = str(0x535450524556)
+# The Phong machine's PhongPanelState (phong_board.h): its own switches, its digits, its four feeds' settings, its knobs.
+PHONG_PANEL = struct.Struct("<3qdq2d30qQq" + "3q2d3q" * 4 + "10d3q")
+# The live page's sky: the environment's record, the sky's picture and the clouds' (heavens_atmosphere.h, heavens_clouds.h).
+SKY_RECORDS = {"environment_state": 232, "sky_texture": 24632, "cloud_texture": 65552}
+
+
+def phong_panel(packet):
+    """What the Phong machine's switches say of the player's own picture: its shader is the one to draw with, AUTO's
+    choice included."""
+    values = PHONG_PANEL.unpack(packet)
+    full_shadows, _, _, _, _, shader, layers, marks = values[39:47]
+    return {"powered": bool(values[0]), "shader": shader, "layers": layers, "marks": marks,
+            "full_shadows": bool(full_shadows), "bounce": values[3] if math.isfinite(values[3]) else 0.}
 
 
 def native_live_available(ports, map_packet=None):
@@ -124,6 +137,7 @@ BROWSER_RENDER_MODULES = (
     "marble_relief.js", "marble_material_labels.js", "studio_phong_lights.js", "marble_studio_shadow.js",
     "studio_live_shaders.js",
 )
+PAGE_PHONG = "shaders/base_material.webgl.shadow.frag.glsl"
 
 def decode_browser_preview_grant(packet):
     request_id,account,port,status,control,bulk=BROWSER_PREVIEW_GRANT.unpack(packet)
@@ -458,6 +472,8 @@ class GraphTransport:
         self.map_state_packet = None
         self.map_frame_packet = None
         self.environment_state_packet = None
+        self.phong_panel = None
+        self.sky_pictures, self.sky_serial = {}, 0
         self.avatar_health = {}
         self.browser_preview_grants = {}
         self.browser_actor_sessions = {}
@@ -604,6 +620,11 @@ class GraphTransport:
                 while (packet:=self.consume("data_geometry")) is not None:
                     self.geometry_delivery.accept(packet)
                     fresh=True
+                while (packet:=self.consume("phong_panel",PHONG_PANEL.size)) is not None:
+                    panel=phong_panel(packet)
+                    if panel!=self.phong_panel:
+                        self.phong_panel=panel
+                        fresh=True
                 map_state=None
                 while (packet:=self.consume("data_map_state")) is not None:
                     self.map_state_packet=map_state=packet
@@ -630,6 +651,11 @@ class GraphTransport:
                     self.browser_preview_frame=packet
                 while (packet:=self.consume("environment_state",232)) is not None:
                     self.environment_state_packet=packet
+                    self.sky_serial+=1
+                for key in ("sky_texture","cloud_texture"):
+                    while (packet:=self.consume(key,SKY_RECORDS[key])) is not None:
+                        self.sky_pictures[key]=packet
+                        self.sky_serial+=1
                 while self.consume("data_bake_camera",64) is not None:
                     pass
                 while (page := self.consume("journey_decisions", PAGE_SIZE)) is not None:
@@ -1212,13 +1238,15 @@ def handler_for(transport, recordings, public_game=False, inspector=None):
                 "/assets/viewer_eye.js": Path(__file__).resolve().parents[2] / "turing/examples/meowdoku/web/viewer_eye.js",
             }
             scripts.update({f"/assets/render-client/{name}":Path(__file__).resolve().parents[2]/"turing/examples/meowdoku/web"/name for name in BROWSER_RENDER_MODULES})
+            # The page's own Studio Phong text, beside the module that reads it: this address has no site root to ask.
+            scripts["/assets/render-client/"+PAGE_PHONG] = Path(__file__).resolve().parents[2]/"turing/build/meowdoku/web"/PAGE_PHONG
             if self.path in scripts:
                 try:
                     body = scripts[self.path].read_bytes()
                 except OSError:
                     return self.json(404, {"error": "Projection module unavailable"})
                 self.send_response(200)
-                self.send_header("Content-Type", "text/javascript; charset=utf-8")
+                self.send_header("Content-Type", ("text/javascript" if self.path.endswith(".js") else "text/plain") + "; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 return self.wfile.write(body)
@@ -1278,6 +1306,29 @@ def handler_for(transport, recordings, public_game=False, inspector=None):
                     self.send_header("Content-Length",str(len(body)))
                 self.end_headers()
                 if body is not None:self.wfile.write(body)
+                return
+            if self.path=="/api/render/panel":
+                if "phong_panel" not in getattr(transport,"ports",{}):
+                    return self.json(404,{"error":"Native Phong machine unavailable"})
+                with transport.lock:
+                    panel=transport.phong_panel
+                return self.json(200,{"panel":panel})
+            if match:=re.fullmatch(r"/api/render/sky/(\d{1,16})",self.path):
+                if not {"environment_state","sky_texture"} <= set(getattr(transport,"ports",{})):
+                    return self.json(404,{"error":"Native sky picture unavailable"})
+                with transport.lock:
+                    serial,state=transport.sky_serial,transport.environment_state_packet
+                    pictures=dict(transport.sky_pictures)
+                # One body: its serial, the environment's record, the sky's picture and, when the house has clouds, theirs.
+                parts=[state,pictures.get("sky_texture"),pictures.get("cloud_texture",b"")]
+                body=b"" if None in parts or serial==int(match[1]) else struct.pack("<Q",serial)+b"".join(parts)
+                self.send_response(200 if body else 204)
+                self.send_header("Cache-Control","no-store")
+                if body:
+                    self.send_header("Content-Type","application/octet-stream")
+                    self.send_header("Content-Length",str(len(body)))
+                self.end_headers()
+                if body:self.wfile.write(body)
                 return
             if self.path=="/api/map/health":
                 if "avatar_health" not in getattr(transport,"ports",{}):

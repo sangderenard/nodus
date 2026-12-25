@@ -26,7 +26,10 @@
 #include "house/rest_rows.h"
 #include "house/signal_relays.h"
 #include "house/house_map.h"
+#include "house/heavens_clouds.h"
+#include "house/heavens_atmosphere.h"
 #include "house/heavens_ephemeris.h"
+#include "house/phong_board.h"
 #include "house/vcr_capture.h"
 #include "house/playback_signals.h"
 #include "house/data_dish.h"
@@ -1462,6 +1465,19 @@ void lay_data_dish(HouseBuild& h) {
     }
     if(h.has("map_avatar_circulation_law"))
         lane("avatar_health",32,32,true,"@clinical_lab/avatar_rack/Circulation.avatar_circulation:health observation",32);
+    // The sky's picture and the clouds', for the live page's sky and the light it gives; each the newest.
+    if(h.has("map_heavens") && h.has("map_heavens_atmosphere")) {
+        lane("sky_texture",sizeof(SkyTexture),1,true,"@Heavens atmosphere.heavens_atmosphere_out:1",1);
+        if(h.has("map_heavens_clouds"))
+            lane("cloud_texture",sizeof(CloudTexture),1,true,"@Heavens clouds.heavens_clouds_out:1",1);
+    }
+    // The Phong machine's switches, for the live page to draw with the shader the house has chosen; the newest.
+    for(auto& line:h.lines_of("map_compute_board")) {
+        std::string board,chip;
+        line>>std::quoted(board)>>std::quoted(chip);
+        if(chip=="nodus.studio.phong.raster")
+            lane("phong_panel",sizeof(PhongPanelState),1,true,"@"+board+".phong_panel:panel",1);
+    }
     // The port's capacity is checked independently for each service by its row.
     // A periodic geometry keyframe is a normal graph turn, even if no input moved.
     for(int pin=0;pin<16;++pin)
