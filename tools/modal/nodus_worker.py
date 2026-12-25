@@ -8,7 +8,8 @@ copy that holds that one commit and no history (a row build records each row's v
 Nothing is deployed. `modal run` builds the image when it is new, runs one function and stops the app and its container:
 
     modal run tools/modal/nodus_worker.py::tests
-        link_udp_test and kit_test inside the container.
+        link_udp_test, link_canvas_test, link_hub_test and kit_test inside the container. [--turing-root DIR] is where the
+        UDP broker is; the hub test meets at one that runs in the container with a key made there. --kit-seconds 0: no kits.
     modal run tools/modal/nodus_worker.py::join --broker HOST:PORT --prefix NAME --key-file FILE [--rows-cable NAME]
                                                 [--jobs-cable NAME] [--view NAME] [--seconds 120] [--gpu]
                                                 [--turing-root DIR]
@@ -29,8 +30,9 @@ Nothing is deployed. `modal run` builds the image when it is new, runs one funct
 The broker's key never leaves this machine. `join` reads it here and issues one rendezvous with it (turing
 examples/meowdoku/link_broker.py `rendezvous`, what POST /api/link/rendezvous/<prefix> answers): a link id and a key
 that open one meeting and expire in at most five minutes. Only that goes to the container, which opens its link with it
-through its own console (ACTION link_udp). Such a link is not dialed again: when it closes the worker stops, and a new
-`join` starts another. Cables asked for over the hub need no key at all.
+through its own console (ACTION link_udp). When that link closes the worker asks for the next one, `join` issues it here,
+and the worker renews the same link with it (ACTION link_renew): the canvas, its tables and what was laid on them stay.
+So a worker stays joined for as long as its `join` runs. Cables asked for over the hub need no key at all.
 """
 from __future__ import annotations
 
@@ -51,9 +53,11 @@ BUILD = SOURCE + "/build-linux"
 SETUP = "/opt/nodus-setup"
 VCPKG_CACHE = "/opt/nodus-vcpkg-cache"
 LAWS = ROOT + "/laws"                   # built laws and their program records, when the image was given any
-TARGETS = ("frontend_shell", "nodus_row_build", "nodus_row_host", "kit_test", "link_udp_test")
+TARGETS = ("frontend_shell", "nodus_row_build", "nodus_row_host", "kit_test", "link_udp_test", "link_canvas_test", "link_hub_test")
+ROUTER = SOURCE + "/tools/udp_router"
 BUILD_CPUS = 8
 GPU = "T4"
+BROKER_PACKAGE = "meowdoku"             # where the broker lives, under turing/examples
 
 
 def _git(repo: pathlib.Path, *args: str, at: pathlib.Path | None = None) -> bytes:
@@ -69,6 +73,9 @@ def _build() -> None:
                     "-DCMAKE_TOOLCHAIN_FILE=/opt/vcpkg/scripts/buildsystems/vcpkg.cmake", f"-DVCPKG_TARGET_TRIPLET={triplet}",
                     "-DNODUS_ENABLE_TORCH=OFF", "-DPython3_EXECUTABLE=/usr/bin/python3"], check=True)
     subprocess.run(["cmake", "--build", BUILD, "-j", str(BUILD_CPUS), "--target", *TARGETS], check=True)
+    # The UDP router is a project of its own (its CMakeLists.txt); the hub test meets at a broker behind it.
+    subprocess.run(["cmake", "-S", ROUTER, "-B", f"{ROOT}/router", "-DCMAKE_BUILD_TYPE=Release"], check=True)
+    subprocess.run(["cmake", "--build", f"{ROOT}/router"], check=True)
 
 
 def _image() -> modal.Image:
@@ -117,6 +124,7 @@ def _image() -> modal.Image:
         .run_commands(f"/opt/vcpkg/vcpkg install --x-manifest-root={SETUP}/manifest --x-install-root=/tmp/nodus-vcpkg-warm"
                       f" --triplet \"$(cat /etc/nodus/triplet)\" && rm -rf /tmp/nodus-vcpkg-warm /opt/vcpkg/buildtrees")
         .apt_install("vulkan-tools", "mesa-utils")        # vulkaninfo and eglinfo, for the gpu report only
+        .pip_install("cryptography")                      # the broker's one package, for the hub test
         .add_local_file(str(source), f"{SETUP}/nodus.git.tar", copy=True)
         .run_commands(f"tar -xf {SETUP}/nodus.git.tar -C {SETUP} && mkdir -p {ROOT}"
                       f" && git clone -q file://{SETUP}/nodus.git {SOURCE} && echo {commit} > {ROOT}/COMMIT")
@@ -160,13 +168,36 @@ def _machine() -> dict:
             "compiler": subprocess.run(["g++", "--version"], stdout=subprocess.PIPE, text=True).stdout.splitlines()[0]}
 
 
-@app.function(cpu=4, memory=8192, timeout=1800)
-def run_tests(kit_seconds: int) -> dict:
+@app.function(cpu=4, memory=8192, timeout=2700)
+def run_tests(kit_seconds: int, broker: dict[str, bytes]) -> dict:
+    """`broker`: the UDP broker's own Python files, or none; it runs here, behind the router, with a key made here."""
     work = pathlib.Path(ROOT, "test")
     work.mkdir(parents=True, exist_ok=True)
-    return {**_machine(),
-            "link_udp_test": _said([f"{BUILD}/link_udp_test"], 600),
-            "kit_test": _said([f"{BUILD}/kit_test", str(work), f"{BUILD}/nodus_row_build"], min(kit_seconds, 1100))}
+    out = {**_machine(), "link_udp_test": _said([f"{BUILD}/link_udp_test"], 600),
+           "link_canvas_test": _said([f"{BUILD}/link_canvas_test", str(work)], 200)}
+    hub, serving = [f"{BUILD}/link_hub_test", str(work)], []
+    if broker:
+        for name, data in broker.items():
+            at = pathlib.Path(ROOT, "broker", BROKER_PACKAGE, name)
+            at.parent.mkdir(parents=True, exist_ok=True)
+            at.write_bytes(data)
+        sys.path.insert(0, f"{ROOT}/broker")
+        from meowdoku import link_tickets
+        state = pathlib.Path(ROOT, "broker-state")
+        key = link_tickets.create_key(state / "secrets")
+        serving.append(subprocess.Popen([f"{ROOT}/router/udp_router", "127.0.0.1", "47699"]))
+        time.sleep(1.0)
+        serving.append(subprocess.Popen([sys.executable, f"{ROOT}/broker/{BROKER_PACKAGE}/link_broker.py", "--state-dir", str(state),
+                                         "--port", "47702"]))
+        time.sleep(2.0)
+        out["broker_running"] = all(one.poll() is None for one in serving)
+        hub += ["127.0.0.1", "47702", str(key)]
+    out["link_hub_test"] = _said(hub, 500)
+    for one in serving:
+        one.terminate()
+    if kit_seconds:
+        out["kit_test"] = _said([f"{BUILD}/kit_test", str(work), f"{BUILD}/nodus_row_build"], min(kit_seconds, 1100))
+    return out
 
 
 def _gpu_report() -> dict:
@@ -222,8 +253,9 @@ def _peers_seen(report: pathlib.Path) -> list:
              "tables": sum(count(c.get("tables")) for c in p.get("canvases", []))} for p in peers]
 
 
-def _work(meeting: dict, rows_cable: str, seconds: int, jobs_cable: str = "", view: str = "") -> dict:
-    """A worker for as long as its hub link lives, at most `seconds`. `meeting`: the broker and one rendezvous at it."""
+def _work(meeting: dict, rows_cable: str, seconds: int, jobs_cable: str = "", view: str = "", more=None) -> dict:
+    """A worker for `seconds`. `meeting`: the broker and one rendezvous at it. When its hub link closes it asks on the queue
+    `more` for the next rendezvous and renews the link with it: same canvas, same tables, and the hub's cables follow."""
     import collections
     import secrets
     import threading
@@ -322,8 +354,19 @@ def _work(meeting: dict, rows_cable: str, seconds: int, jobs_cable: str = "", vi
             if any(reading[link] != last.get(link) for link in cables):
                 out["readings"].append(reading)
                 out["readings"] = out["readings"][:4] + out["readings"][4:][-40:]
-            if state in ("closed", "failed"):    # a link opened with a rendezvous is not dialed again
-                break
+            if state in ("closed", "failed"):    # over, until it is given its next rendezvous
+                if more is None:
+                    break
+                more.put(meeting["prefix"], partition="asked")
+                given = more.get(timeout=60, partition="given")
+                if not given:
+                    out["error"] = "no rendezvous came to renew the link with"
+                    break
+                answer = console.action(op="link_renew", id="home", link_id=given["link_id"], key=given["key"], expires_at=given["expires_at"])
+                out.setdefault("renewals", []).append({"at_s": round(time.monotonic() - began, 1), "after": reading["home"].get("reason", state),
+                                                       "answer": answer.get("refused") or bool(answer.get("handled"))})
+            elif state == "linked" and out.get("renewals") and "linked_again_s" not in out["renewals"][-1]:
+                out["renewals"][-1]["linked_again_s"] = reading["at_s"]
             time.sleep(2.0)
         out["cables"] = ever
         out["linked"] = ever["home"]
@@ -333,13 +376,13 @@ def _work(meeting: dict, rows_cable: str, seconds: int, jobs_cable: str = "", vi
 
 
 @app.function(cpu=2, memory=4096, timeout=3600, max_containers=1)
-def worker(meeting: dict, rows_cable: str, seconds: int, jobs_cable: str = "", view: str = "") -> dict:
-    return _work(meeting, rows_cable, min(seconds, 3300), jobs_cable, view)
+def worker(meeting: dict, rows_cable: str, seconds: int, jobs_cable: str = "", view: str = "", more=None) -> dict:
+    return _work(meeting, rows_cable, min(seconds, 3300), jobs_cable, view, more)
 
 
 @app.function(cpu=2, memory=4096, timeout=3600, max_containers=1, gpu=GPU)
-def worker_gpu(meeting: dict, rows_cable: str, seconds: int, jobs_cable: str = "", view: str = "") -> dict:
-    return {"gpu": _gpu_report(), **_work(meeting, rows_cable, min(seconds, 3300), jobs_cable, view)}
+def worker_gpu(meeting: dict, rows_cable: str, seconds: int, jobs_cable: str = "", view: str = "", more=None) -> dict:
+    return {"gpu": _gpu_report(), **_work(meeting, rows_cable, min(seconds, 3300), jobs_cable, view, more)}
 
 
 @app.function(cpu=2, memory=4096, timeout=900)
@@ -361,12 +404,22 @@ def _show(result: dict) -> None:
             print(f"{key}: {json.dumps(value) if isinstance(value, (dict, list)) else value}")
 
 
+def _examples(turing_root: str) -> pathlib.Path:
+    return pathlib.Path(turing_root or pathlib.Path(__file__).resolve().parents[3] / "turing") / "examples"
+
+
 @app.local_entrypoint()
-def tests(kit_seconds: int = 1100) -> None:
-    result = run_tests.remote(kit_seconds)
+def tests(kit_seconds: int = 1100, turing_root: str = "") -> None:
+    package = _examples(turing_root) / BROKER_PACKAGE
+    names = ("link_broker.py", "link_tickets.py", "relay.py")
+    broker = {name: (package / name).read_bytes() for name in names} if (package / names[0]).exists() else {}
+    if not broker:
+        print(f"no broker at {package}: link_hub_test runs without its UDP part")
+    result = run_tests.remote(kit_seconds, broker)
     _show(result)
-    if result["link_udp_test"]["exit"] != 0 or result["kit_test"]["exit"] != 0:
-        raise SystemExit(1)
+    wrong = [name for name, value in result.items() if isinstance(value, dict) and value.get("exit") != 0]
+    if wrong or result.get("broker_running") is False:
+        raise SystemExit("failed: " + ", ".join(wrong or ["the broker did not stay up"]))
 
 
 @app.local_entrypoint()
@@ -389,13 +442,22 @@ def join(broker: str, prefix: str, key_file: str, rows_cable: str = "", seconds:
     key = pathlib.Path(key_file).read_bytes()
     if len(key) != 32 or not host or not port.isdigit():
         raise SystemExit("--broker is HOST:PORT and --key-file holds the broker's 32 bytes")
-    examples = pathlib.Path(turing_root or pathlib.Path(__file__).resolve().parents[3] / "turing") / "examples"
-    sys.path.insert(0, str(examples))
+    sys.path.insert(0, str(_examples(turing_root)))
     from meowdoku import link_broker                 # the broker's own issuer; the key stays in this process
     meeting = link_broker.rendezvous(key, prefix, "engine")     # the dialer's side: the other instance is udp-host
     meeting.update(broker_host=host, broker_port=int(port))
     function = worker_gpu if gpu else worker
-    result = function.remote(meeting, rows_cable, seconds, jobs_cable, view)
+    with modal.Queue.ephemeral() as more:            # a closed link's next rendezvous is issued here, for as long as this runs
+        call = function.spawn(meeting, rows_cable, seconds, jobs_cable, view, more)
+        while True:
+            try:
+                result = call.get(timeout=2)
+                break
+            except (TimeoutError, modal.exception.TimeoutError):
+                pass
+            if more.get(block=False, partition="asked"):
+                more.put(link_broker.rendezvous(key, prefix, "engine"), partition="given")
+                print("the link closed; its next rendezvous was issued", flush=True)
     host_said = result.pop("host_said", "")
     _show(result)
     print("--- what the worker wrote\n" + host_said.rstrip())
