@@ -135,7 +135,8 @@ void one_picture() {
     const auto cord = studio().cords[0];
     assert(near(studio_set::moved(sent.at(9), cord.anchor)[0], cord.anchor[0]) && near(studio_set::moved(sent.at(9), cord.anchor)[2], cord.anchor[2]));
     for (std::size_t i = 0; i < 3; ++i) {
-        assert(near(studio_set::moved(sent.at(10), cord.foot)[i], studio_set::moved(sent.at(5), cord.foot)[i]));
+        const double hangs = studio_set::moved(sent.at(5), cord.foot)[i];
+        assert(near(studio_set::moved(sent.at(10), cord.foot)[i], i == 1 ? std::max(hangs, cord.foot[1]) : hangs));
         assert(near(studio_set::moved(sent.at(9), cord.elbow)[i], studio_set::moved(sent.at(10), cord.elbow)[i]));
     }
     const auto head = doubles(p, 2);
@@ -305,7 +306,7 @@ void cords() {
     const Cord c{{1., 0., 1.}, {4., 0., 2.}, {2.4, 0., 1.8}};
     const auto same = [](const Vec3& a, const Vec3& b) { return std::hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]) < 1e-9; };
     const auto apart = [](const Vec3& a, const Vec3& b) { return std::hypot(a[0] - b[0], a[2] - b[2]); };
-    for (const Vec3 foot : {c.foot, Vec3{2., 0., 4.}, Vec3{5., 0., -1.5}, Vec3{1.2, 0., 1.}}) {
+    for (const Vec3 foot : {c.foot, Vec3{2., 0., 4.}, Vec3{5., 0., -1.5}, Vec3{1.2, 0., 1.}, Vec3{3., .4, 3.}}) {
         const auto [a, b] = cord_poses(c, foot, {-9., -9.}, {9., 9.});
         const auto elbow = moved(a, c.elbow);
         assert(same(moved(a, c.anchor), c.anchor) && same(elbow, moved(b, c.elbow)) && same(moved(b, c.foot), foot));
@@ -314,6 +315,7 @@ void cords() {
         const Vec3 edge{c.elbow[0] - .01 * z / l, .01, c.elbow[2] + .01 * x / l};
         assert(std::abs(apart(moved(a, edge), elbow) - .01) < 1e-9 && moved(a, edge)[1] == .01);
     }
+    assert(moved(cord_poses(c, {3., -.4, 3.}, {-9., -9.}, {9., 9.})[1], c.foot)[1] == 0.);
     // With no room on the side it was laid on, the elbow is on the other.
     const auto [a, b] = cord_poses(c, c.foot, {-9., -9.}, {9., 1.7});
     assert(moved(a, c.elbow)[2] < 1.7 && same(moved(a, c.elbow), moved(b, c.elbow)) && same(moved(b, c.foot), c.foot));

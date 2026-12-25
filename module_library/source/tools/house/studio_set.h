@@ -38,21 +38,24 @@ inline Vec3 moved(const Pose& m, const Vec3& p) {
 // A stand's mains cord on the floor, as built: from its outlet to the stand's foot in two straight runs that meet at an
 // elbow. It pays out from the strip, so it keeps the shape it was laid in and only its size and bearing change.
 struct Cord { Vec3 anchor{}, foot{}, elbow{}; };
-// The pose that lays the run a..b on the run to_a..to_b: turned about the vertical and drawn out along itself, no thicker.
+// The pose that lays the run a..b on the run to_a..to_b: turned about the vertical, drawn out along itself
+// (no thicker) and as steep.
 inline Pose run_between(const Vec3& a, const Vec3& b, const Vec3& to_a, const Vec3& to_b) {
     const double x = b[0] - a[0], z = b[2] - a[2], tx = to_b[0] - to_a[0], tz = to_b[2] - to_a[2];
     const double was = std::max(std::hypot(x, z), 1e-9), is = std::max(std::hypot(tx, tz), 1e-9), k = is / was;
     const double ux = x / was, uz = z / was, vx = tx / is, vz = tz / is;
     const double xx = k * vx * ux + vz * uz, xz = k * vx * uz - vz * ux, zx = k * vz * ux - vx * uz, zz = k * vz * uz + vx * ux;
-    return {xx, 0., zx, 0., 0., 1., 0., 0., xz, 0., zz, 0.,
-            to_a[0] - xx * a[0] - xz * a[2], to_a[1] - a[1], to_a[2] - zx * a[0] - zz * a[2], 1.};
+    const double rise = ((to_b[1] - to_a[1]) - (b[1] - a[1])) / was, yx = rise * ux, yz = rise * uz;
+    return {xx, yx, zx, 0., 0., 1., 0., 0., xz, yz, zz, 0.,
+            to_a[0] - xx * a[0] - xz * a[2], to_a[1] - a[1] - yx * a[0] - yz * a[2], to_a[2] - zx * a[0] - zz * a[2], 1.};
 }
 // The poses of the two runs once the foot has gone to `foot`. The elbow stays on the side it was built on while that is
-// inside `low`..`high` (x, z), else it is on the other side.
-inline std::array<Pose, 2> cord_poses(const Cord& c, const Vec3& foot, const std::array<double, 2>& low, const std::array<double, 2>& high) {
+// inside `low`..`high` (x, z), else it is on the other side. The second run rises to a foot that hangs, and never sinks.
+inline std::array<Pose, 2> cord_poses(const Cord& c, Vec3 foot, const std::array<double, 2>& low, const std::array<double, 2>& high) {
     const double x = c.foot[0] - c.anchor[0], z = c.foot[2] - c.anchor[2], reach = std::max(x * x + z * z, 1e-12);
     const double ex = c.elbow[0] - c.anchor[0], ez = c.elbow[2] - c.anchor[2], tx = foot[0] - c.anchor[0], tz = foot[2] - c.anchor[2];
     const double along = (ex * x + ez * z) / reach, aside = (ez * x - ex * z) / reach;      // in shares of the whole run
+    foot[1] = std::max(foot[1], c.foot[1]);
     Vec3 elbow{};
     for (const double side : {aside, -aside}) {
         elbow = {c.anchor[0] + along * tx - side * tz, c.elbow[1], c.anchor[2] + along * tz + side * tx};
