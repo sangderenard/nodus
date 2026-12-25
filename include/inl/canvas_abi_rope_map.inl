@@ -2458,7 +2458,7 @@ static void canvas_row_surfaces(const GP_CanvasContextImpl* ctx, int module_idx,
         if (table_w > 0) { s.x0 = std::max(0, s.x0); s.x1 = std::min(s.x1, table_w); }   // the cells may run past the table
         if (!any || s.x1 <= s.x0 || s.y1 <= s.y0) continue;
         const float w = static_cast<float>(s.x1 - s.x0), h = static_cast<float>(s.y1 - s.y0);
-        const int ports = std::min(tool->row_port_count(), kModuleRowPortStride);
+        const int ports = gp_canvas_row_port_span(s.logical_row, static_cast<int>(ctx->module_plugin_instances[static_cast<size_t>(module_idx)].size()), tool->row_port_count());
         for (int p = 0; p < ports; ++p) {
             const ToolRowPort port = tool->row_port(p);
             const int cx = s.x0 + static_cast<int>(std::lround(std::clamp(port.x, 0.0f, 1.0f) * w));
@@ -5882,6 +5882,9 @@ extern "C" int gp_canvas_module_action(GP_CanvasContext* ctx_, int module_idx, i
 }
 
 extern "C" int gp_canvas_module_push_plugin_row(GP_CanvasContext* ctx_, int module_idx, const char* plugin_id) {
+    // The ports of a last row with more than a block of them are numbered where another row's would be.
+    if (const int rows = gp_canvas_get_module_row_count(ctx_, module_idx);
+        rows > 0 && gp_canvas_module_row_port_count(ctx_, module_idx, rows - 1) > kModuleRowPortStride) return -1;
     auto* c = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
     if (!c || !plugin_id || !plugin_id[0] || module_idx < 0 || module_idx >= static_cast<int>(c->modules.size())) return -1;
     c->focused_module = module_idx;
@@ -6054,6 +6057,11 @@ extern "C" int gp_canvas_remove_last_module(GP_CanvasContext* ctx_) {
     return 1;
 }
 
+extern "C" int gp_canvas_module_row_port_count(GP_CanvasContext* ctx_, int module_idx, int row) {
+    ITool* tool = canvas_row_tool(reinterpret_cast<GP_CanvasContextImpl*>(ctx_), module_idx, row);
+    return tool ? std::max(0, tool->row_port_count()) : 0;
+}
+
 extern "C" int gp_canvas_module_row_apart(GP_CanvasContext* ctx_, int module_idx, int row) {
     auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
     if (!ctx || module_idx < 0 || row < 0 || module_idx >= static_cast<int>(ctx->module_plugin_instances.size())) return 0;
@@ -6125,6 +6133,58 @@ extern "C" int gp_canvas_replace_module_row(GP_CanvasContext* ctx_, int module_i
     if (out_fresh) *out_fresh = saved ? 0 : 1;
     sync_module_table_io_layout(ctx, module_idx);
     return 1;
+}
+
+// The plugin row at a place that is the row alone: no canvas in it, no process of its own.
+static std::unique_ptr<ITool, std::function<void(ITool*)>>* canvas_lone_plugin_row(GP_CanvasContext* ctx_, int module_idx, int row) {
+    auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    ITool* tool = canvas_row_tool(ctx, module_idx, row);
+    if (!tool || tool->nested_canvas() || nodus::is_row_apart(tool)) return nullptr;
+    const auto& rows = ctx->module_io_rows[static_cast<size_t>(module_idx)];
+    if (row >= static_cast<int>(rows.size()) || rows[static_cast<size_t>(row)].tool_origin != ModuleToolOrigin::Plugin) return nullptr;
+    return &ctx->module_plugin_instances[static_cast<size_t>(module_idx)][static_cast<size_t>(row)];
+}
+
+extern "C" int gp_canvas_take_module_row(GP_CanvasContext* ctx_, int module_idx, int row, void* other) {
+    auto* at = canvas_lone_plugin_row(ctx_, module_idx, row);
+    if (!at || !other) return 0;
+    std::remove_reference_t<decltype(*at)> made;
+    std::string why;
+    try {
+        if (!nodus::guarded([&] {
+                made = tool_registry_global().create(reinterpret_cast<GP_CanvasContextImpl*>(ctx_)->module_io_rows[static_cast<size_t>(module_idx)][static_cast<size_t>(row)].plugin_id);
+                if (!made) return;
+                ToolInitContext tctx{};
+                tctx.user = reinterpret_cast<void*>(static_cast<intptr_t>(module_idx));
+                made->initialize(tctx);
+                MemoryOutputArchive state;
+                if ((*at)->serialize(state)) { MemoryInputArchive in(state.bytes); (void)made->deserialize(in); }
+                made->shutdown();
+            }, why)) made.reset();
+    } catch (const std::exception& e) { why = e.what(); made.reset(); } catch (...) { made.reset(); }
+    if (!made) { fprintf(stderr, "[table %d] row %d: no second of it could be made: %s\n", module_idx, row, why.c_str()); return 0; }
+    std::swap(*at, made);
+    *static_cast<std::remove_reference_t<decltype(*at)>*>(other) = std::move(made);
+    return 1;
+}
+
+extern "C" int gp_canvas_give_module_row(GP_CanvasContext* ctx_, int module_idx, int row, void* other) {
+    auto* at = canvas_lone_plugin_row(ctx_, module_idx, row);
+    auto* given = static_cast<std::remove_reference_t<decltype(*at)>*>(other);
+    if (!at || !given || !*given) return 0;
+    std::swap(*at, *given);
+    given->reset();
+    return 1;
+}
+
+extern "C" void* gp_canvas_module_row_tool(GP_CanvasContext* ctx_, int module_idx, int row) {
+    return canvas_row_tool(reinterpret_cast<GP_CanvasContextImpl*>(ctx_), module_idx, row);
+}
+
+extern "C" void gp_canvas_rest_module_rows(GP_CanvasContext* ctx_, int module_idx) {
+    std::string why;
+    for (int r = 0, n = gp_canvas_get_module_row_count(ctx_, module_idx); r < n; ++r)
+        if (auto* at = canvas_lone_plugin_row(ctx_, module_idx, r)) try { (void)nodus::guarded([&] { (*at)->shutdown(); }, why); } catch (...) {}
 }
 
 extern "C" int gp_canvas_set_module_rows(GP_CanvasContext* ctx_, int module_idx,

@@ -1061,7 +1061,7 @@ static bool canvas_port_ref(const GP_CanvasContextImpl* c, const std::string& te
         for (int r = 0; r < rows; ++r) {
             ITool* tool = canvas_row_tool(c, module, r);
             if (!tool) continue;
-            const int ports = std::min(tool->row_port_count(), kModuleRowPortStride);
+            const int ports = gp_canvas_row_port_span(r, rows, tool->row_port_count());
             for (int p = 0; p < ports; ++p) {
                 const ToolRowPort rp = tool->row_port(p);
                 if (!rp.name || port_text != rp.name || (rp.kind == ToolPortKind::Return) != producer) continue;
@@ -1083,7 +1083,7 @@ static bool canvas_port_ref(const GP_CanvasContextImpl* c, const std::string& te
     ITool* tool = canvas_row_tool(c, module, row);
     if (!tool) { why = "table '" + table + "' has no tool row " + row_text; return false; }
     int port = -1;
-    const int ports = std::min(tool->row_port_count(), kModuleRowPortStride);
+    const int ports = gp_canvas_row_port_span(row, static_cast<int>(c->module_plugin_instances[static_cast<size_t>(module)].size()), tool->row_port_count());
     for (int p = 0; p < ports && port < 0; ++p) {
         const ToolRowPort rp = tool->row_port(p);
         if (rp.name && port_text == rp.name) port = p;
@@ -1115,9 +1115,10 @@ extern "C" int gp_canvas_resolve_port_ref(GP_CanvasContext* ctx_, const char* en
 extern "C" int gp_canvas_row_port_token_bytes(GP_CanvasContext* ctx_, int module, int contact) {
     if (!ctx_ || contact < kModuleRowPortContactBase) return 0;
     auto* c = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
-    const int at = contact - kModuleRowPortContactBase;
-    ITool* tool = canvas_row_tool(c, module, at / kModuleRowPortStride);
-    const int port = at % kModuleRowPortStride;
+    int row = 0, port = 0;
+    if (module < 0 || module >= static_cast<int>(c->module_plugin_instances.size()) ||
+        !gp_canvas_row_port_of(contact, static_cast<int>(c->module_plugin_instances[static_cast<size_t>(module)].size()), &row, &port)) return 0;
+    ITool* tool = canvas_row_tool(c, module, row);
     if (!tool || port >= tool->row_port_count()) return 0;
     return static_cast<int>(tool->row_port(port).token_bytes);
 }

@@ -2421,13 +2421,10 @@ static int32_t move_row_impl(NodusHeadlessGraph* g, int32_t module, int32_t from
         return row;
     };
     auto shifted = [&](int contact, int* row, int* port) {
-        if (contact < GP_CANVAS_ROW_PORT_CONTACT_BASE) return false;
-        const int at = contact - GP_CANVAS_ROW_PORT_CONTACT_BASE;
-        *row = at / GP_CANVAS_ROW_PORT_STRIDE;
-        *port = at % GP_CANVAS_ROW_PORT_STRIDE;
-        return *row >= lo && *row <= hi;
+        return gp_canvas_row_port_of(contact, rows, row, port) && *row >= lo && *row <= hi;
     };
     int row = 0, port = 0;
+    if (hi + 1 == rows && gp_canvas_module_row_port_count(g->ctx, module, hi) > GP_CANVAS_ROW_PORT_STRIDE) return fail("the last row has more ports than a row before the last may have");
     for (int r = lo; r <= hi; ++r)
         for (int p = 0; p < GP_CANVAS_ROW_PORT_STRIDE; ++p)
             for (int writer : {0, 1})
@@ -2504,11 +2501,7 @@ extern "C" int32_t nodus_headless_remove_row(NodusHeadlessGraph* g, int32_t modu
     if (row < 0 || row >= rows) return fail("no such row");
     // A contact on a row port of this table at or after `row`: its row and port.
     auto at = [&](int contact, int* r, int* p) {
-        if (contact < GP_CANVAS_ROW_PORT_CONTACT_BASE) return false;
-        const int i = contact - GP_CANVAS_ROW_PORT_CONTACT_BASE;
-        *r = i / GP_CANVAS_ROW_PORT_STRIDE;
-        *p = i % GP_CANVAS_ROW_PORT_STRIDE;
-        return *r >= row;
+        return gp_canvas_row_port_of(contact, rows, r, p) && *r >= row;
     };
     auto up = [&](int contact) {
         int r = 0, p = 0;
@@ -2519,7 +2512,7 @@ extern "C" int32_t nodus_headless_remove_row(NodusHeadlessGraph* g, int32_t modu
     struct Wire { int contact; int writer; GP_TableContext* table; int edge; };
     std::vector<Wire> wires;
     for (int r = row; r < rows; ++r)
-        for (int p = 0; p < GP_CANVAS_ROW_PORT_STRIDE; ++p)
+        for (int p = 0, ports = std::max(GP_CANVAS_ROW_PORT_STRIDE, gp_canvas_module_row_port_count(g->ctx, module, r)); p < ports; ++p)
             for (int writer : {0, 1}) {
                 const int contact = GP_CANVAS_ROW_PORT_CONTACT_BASE + r * GP_CANVAS_ROW_PORT_STRIDE + p;
                 GP_TableContext* table = nullptr;

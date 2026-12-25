@@ -57,7 +57,9 @@ inline std::string code_of(const std::string& t, bool strings_too) {
     return out;
 }
 
-struct Outside { std::string includes; std::set<std::string> macros, spaces; };
+// units: the implementation files the row takes in, as `house/camera_rack.cpp` behind its several rows. They define what a
+// header declares, so they stand outside every namespace, and once for all the rows that take them in.
+struct Outside { std::string includes; std::set<std::string> macros, spaces; std::vector<std::string> units; };
 // What of a row's source belongs outside its namespace: its includes, with the conditions and macros they stand under. A
 // quoted file that has no include guard is part of the row's own text, and is looked through as such.
 inline bool look_outside(const fs::path& file, const fs::path& repo, Outside& out, std::string& why, int depth = 0) {
@@ -77,8 +79,12 @@ inline bool look_outside(const fs::path& file, const fs::path& repo, Outside& ou
             if (found.empty()) { out.includes += line + "\n"; continue; }
             const std::string head = code_of(plugin_versions::text_of(found), true);
             static const std::regex guard("^\\s*#\\s*(pragma\\s+once|ifndef\\s+(\\w+)\\s*\\n\\s*#\\s*define\\s+\\2)");
-            if (!std::regex_search(head, guard, std::regex_constants::match_continuous)) { if (!look_outside(found, repo, out, why, depth + 1)) return false; continue; }
             const auto at = found.lexically_relative(repo).generic_string();
+            if (!std::regex_search(head, guard, std::regex_constants::match_continuous)) {
+                if (!depth && found.extension() == ".cpp" && out.macros.empty() && !at.empty() && at.rfind("..", 0) != 0) { out.units.push_back(at); continue; }
+                if (!look_outside(found, repo, out, why, depth + 1)) return false;
+                continue;
+            }
             out.includes += "#include \"" + (at.empty() || at.rfind("..", 0) == 0 ? found.generic_string() : at) + "\"\n";
         } else if (std::regex_search(line, m, kept)) {
             std::smatch d;
@@ -98,7 +104,11 @@ inline bool look_outside(const fs::path& file, const fs::path& repo, Outside& ou
             const std::string name = std::regex_search(since, m, opening) ? m[1].str() : std::string();
             std::string whole;
             for (const auto& o : open) if (!o.empty()) whole += o + "::";
-            if (!name.empty()) out.spaces.insert(whole + name);
+            if (!name.empty()) {                                         // and each one above it: a::b sees what is in a
+                const std::string full = whole + name;
+                for (size_t at = full.find("::"); at != std::string::npos; at = full.find("::", at + 2)) out.spaces.insert(full.substr(0, at));
+                out.spaces.insert(full);
+            }
             open.push_back(name); since.clear();
         } else if (c == '}') { if (!open.empty()) open.pop_back(); since.clear(); }
         else if (c == ';') since.clear();
@@ -108,12 +118,43 @@ inline bool look_outside(const fs::path& file, const fs::path& repo, Outside& ou
     return true;
 }
 
+// A row's text with its includes taken out, for one whose includes all stand outside.
+inline std::string without_includes(const std::string& text) {
+    static const std::regex include("^\\s*#\\s*include\\b");
+    std::istringstream lines(text);
+    std::string out;
+    for (std::string line; std::getline(lines, line);) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        out += (std::regex_search(line, include) ? std::string() : line) + "\n";
+    }
+    return out;
+}
+// Sources that were tried and do not compile inside another file: "<hash> <path in the checkout>", a line each, in
+// module_library/source/fused/as_built.txt. Such a row is called as built. One that was changed since is tried again.
+inline std::string text_hash(const std::string& text) {
+    uint64_t h = 14695981039346656037ull;
+    for (const unsigned char c : text) if (c != '\r') { h ^= c; h *= 1099511628211ull; }
+    char b[17];
+    std::snprintf(b, sizeof(b), "%016llx", static_cast<unsigned long long>(h));
+    return b;
+}
+inline std::set<std::string> kept_as_built(const fs::path& repo) {
+    std::set<std::string> out;
+    std::istringstream in(plugin_versions::text_of(repo / "module_library/source/fused/as_built.txt"));
+    for (std::string hash, path; in >> hash >> std::ws && std::getline(in, path);) {
+        if (!path.empty() && path.back() == '\r') path.pop_back();
+        if (text_hash(plugin_versions::text_of(repo / path)) == hash) out.insert(path);
+    }
+    return out;
+}
+
 inline std::string quoted(const std::string& s) { std::string o = "\""; for (const char c : s) { if (c == '"' || c == '\\') o += '\\'; if (c >= ' ') o += c; } return o + "\""; }
 
 // The whole source, or "" with why. The same group gives the same text, and the same id, wherever it is written.
 inline std::string source_of(const Group& g, const fs::path& repo, std::string& id, std::string& why) {
     std::ostringstream o;
     o << "// Several tables as one row (include/fused_rows.h). Written by nodus_headless_fuse_tables; made again, not edited.\n#include \"fused_rows.h\"\n\n";
+    std::set<std::string> units;
     static const char* const renamed[] = {"create_tool", "destroy_tool", "plugin_source_path", "register_types", "plugin_init", "plugin_shutdown", "nodus_autobind_mouse_ports", "nodus_autobind_keyboard_ports"};
     for (size_t i = 0; i < g.sources.size(); ++i) {
         Outside out;
@@ -122,13 +163,15 @@ inline std::string source_of(const Group& g, const fs::path& repo, std::string& 
         const std::string at = file.lexically_relative(repo).generic_string(), n = std::to_string(i);
         if (at.empty() || at.rfind("..", 0) == 0) { why = file.generic_string() + " is outside the checkout"; return {}; }
         o << "// ---- " << at << "\n" << out.includes;
+        for (const auto& u : out.units) if (units.insert(u).second) o << "#include \"" << u << "\"\n";
         const auto forget = [&] { for (const auto& m : out.macros) o << "#undef " << m << "\n"; };
         forget();
         for (const auto& s : out.spaces) o << "namespace " << s << " {}\n";
         o << "namespace row_" << n << " {\n";
         for (const auto& s : out.spaces) o << "namespace " << s << " { using namespace ::" << s << "; }\n";
         for (const char* r : renamed) o << "#undef " << r << "\n#define " << r << " " << r << "_" << n << "\n";
-        o << "#include \"" << at << "\"\n";
+        if (out.units.empty()) o << "#include \"" << at << "\"\n";
+        else o << "#line 1 \"" << at << "\"\n" << without_includes(plugin_versions::text_of(file)) << "\n#line 1 \"the stitching\"\n";
         for (const char* r : renamed) o << "#undef " << r << "\n";
         o << "}\n";
         forget();
@@ -194,6 +237,8 @@ inline std::string source_of(const Group& g, const fs::path& repo, std::string& 
       << ", kPins, " << g.pins.size() << ", kPorts, " << g.ports.size() << ", " << g.tables << ", kObjects, kGates, " << g.gates.size() << ", kKeeps};\n}  // namespace\n"
       << "extern \"C\" NODUS_PLUGIN_EXPORT ITool* create_tool() { return new nodus::fused::FusedRow(kPlan); }\n"
       << "extern \"C\" NODUS_PLUGIN_EXPORT void destroy_tool(ITool* t) { delete t; }\n"
+      << "extern \"C\" NODUS_PLUGIN_EXPORT void nodus_fused_exchange(ITool* t, int32_t row, void* other) { static_cast<nodus::fused::FusedRow*>(t)->exchange(row, *static_cast<std::unique_ptr<ITool, std::function<void(ITool*)>>*>(other)); }\n"
+      << "extern \"C\" NODUS_PLUGIN_EXPORT void nodus_fused_lend_object(ITool* t, int32_t table, void* at) { static_cast<nodus::fused::FusedRow*>(t)->lend_object(table, at); }\n"
       << "extern \"C\" NODUS_PLUGIN_EXPORT const char* plugin_source_path() { return __FILE__; }\n";
     return body + e.str();
 }

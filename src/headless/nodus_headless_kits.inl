@@ -758,7 +758,7 @@ extern "C" int32_t nodus_headless_plant_kit(NodusHeadlessGraph* g, const int32_t
     if (!local && !kit_link(top, link, how, why)) return fail(why);
 
     FusePlan plan;
-    if (fuse_text(g, modules, count, repo, Look::settings, plan, id, why).empty()) return fail(why);
+    if (fuse_text(g, modules, count, repo, Look::whole, plan, id, why).empty()) return fail(why);
     if (!tool_registry_global().find(tool_registry_global().resolve(id))) {
         char made[1024] = {};
         if (!gp_plugin_load_from_path(library, made, sizeof(made))) return fail(std::string("cannot load ") + library);
@@ -789,7 +789,7 @@ extern "C" int32_t nodus_headless_plant_kit(NodusHeadlessGraph* g, const int32_t
     if (!held.ok) return fail("the canvas's workers did not stop");
     if (local) {     // its table, laid beside the group, cabled to nothing: the group runs as it did
         const std::string label = "kit " + nodus::work::kit_name(kit.key);
-        if (module_by_label(g, label) < 0 && lay_group_table(g, plan, id, label, why) < 0) return fail(why);
+        if (module_by_label(g, label) < 0 && lay_group_table(g, plan, id, label, false, why) < 0) return fail(why);
     }
     if ((planter = lay_planter(top, link, local, why)) < 0) return fail(why);
     char place[2048] = {};

@@ -311,6 +311,7 @@ struct RowPortBinding {
     GP_TableContext* fifo_table = nullptr;
     int mod_idx = -1;
     int row = -1;
+    int ports = 0;                                // it has contacts for this many (gp_canvas_row_port_span)
     bool owner = false;
     const char* trace = nullptr;
 };
@@ -349,7 +350,7 @@ static bool refused_has_room(const ThreadManager::TickRequest& req, int mod_idx)
 }
 static int32_t row_port_publish(void* host, int32_t port, const void* bytes, size_t len) {
     auto* b = static_cast<RowPortBinding*>(host);
-    if (!b || !b->req || !b->fifo_table || !bytes || port < 0 || port >= GP_CANVAS_ROW_PORT_STRIDE) return 0;
+    if (!b || !b->req || !b->fifo_table || !bytes || port < 0 || port >= b->ports) return 0;
     const int contact = row_port_contact(b->row, port);
     // A direct Owner port hands ownership over on success. Unlike a stack
     // Input, its peer only sees delivered handles. Equal samples suppressed
@@ -380,7 +381,7 @@ static int32_t row_port_publish(void* host, int32_t port, const void* bytes, siz
 }
 static int32_t row_port_can_publish(void* host, int32_t port, int32_t count) {
     auto* b = static_cast<RowPortBinding*>(host);
-    if (!b || !b->req || !b->fifo_table || port < 0 || port >= GP_CANVAS_ROW_PORT_STRIDE || count < 0) return 0;
+    if (!b || !b->req || !b->fifo_table || port < 0 || port >= b->ports || count < 0) return 0;
     const int contact = row_port_contact(b->row, port);
     for (const auto& e : b->req->edges) {
         if (e.a_module != b->mod_idx || e.a_contact_idx != contact) continue;
@@ -399,7 +400,7 @@ static int32_t row_port_can_publish(void* host, int32_t port, int32_t count) {
 }
 static int32_t row_port_connected(void* host, int32_t port) {
     auto* b = static_cast<RowPortBinding*>(host);
-    if (!b || !b->req || port < 0 || port >= GP_CANVAS_ROW_PORT_STRIDE) return 0;
+    if (!b || !b->req || port < 0 || port >= b->ports) return 0;
     const int contact = row_port_contact(b->row, port);
     for (const auto& e : b->req->edges)
         if (e.a_module == b->mod_idx && e.a_contact_idx == contact) return 1;
@@ -420,7 +421,7 @@ static void row_port_holds(void* host, int32_t count) {
 }
 static int32_t row_port_carries(void* host, int32_t port, int32_t output) {
     auto* b = static_cast<RowPortBinding*>(host);
-    if (!b || !b->req || !b->fifo_table || port < 0 || port >= GP_CANVAS_ROW_PORT_STRIDE) return 0;
+    if (!b || !b->req || !b->fifo_table || port < 0 || port >= b->ports) return 0;
     const int contact = row_port_contact(b->row, port);
     const auto of = [](GP_TableContext* table, int edge) {
         static const ValueTypeId tensor = ValueTypeRegistry::global().builtin(VT_ABSTRACT_TENSOR);
@@ -439,7 +440,7 @@ static int32_t row_port_carries(void* host, int32_t port, int32_t output) {
 static int32_t row_port_consume(void* host, int32_t port, void* out, size_t capacity, size_t* written) {
     auto* b = static_cast<RowPortBinding*>(host);
     if (written) *written = 0;
-    if (!b || !b->req || !b->fifo_table || !out || port < 0 || port >= GP_CANVAS_ROW_PORT_STRIDE) return 0;
+    if (!b || !b->req || !b->fifo_table || !out || port < 0 || port >= b->ports) return 0;
     const int contact = row_port_contact(b->row, port);
     // An input port may have several edges ending at it (a mint's "returned" taking every table's returns): the next
     // waiting token of any of them, an empty edge passing to the next one.
@@ -896,7 +897,7 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
         if (canvas && set.table) {
             const int rows = gp_canvas_get_module_row_count(canvas, idx);
             for (int r = 0; r < rows; ++r)
-                for (int port = 0; port < GP_CANVAS_ROW_PORT_STRIDE; ++port) {
+                for (int port = 0, ports = gp_canvas_row_port_span(r, rows, std::max(GP_CANVAS_ROW_PORT_STRIDE, gp_canvas_module_row_port_count(canvas, idx, r))); port < ports; ++port) {
                     const int contact = row_port_contact(r, port);
                     const uint64_t reader = canvas_contact_key(canvas, idx, contact);
                     const bool waits = waits_of(idx, contact), any = any_of(idx, contact);
@@ -1881,6 +1882,7 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                             row_port_binding.fifo_table = req.root_table ? req.root_table : mod.table;
                             row_port_binding.mod_idx = mod_idx;
                             row_port_binding.row = row;
+                            row_port_binding.ports = gp_canvas_row_port_span(row, gp_canvas_get_module_row_count(tick_canvas(req), mod_idx), 65536);
                             row_port_binding.owner = inst->tensor_role() == ToolTensorRole::Owner;
                             static const std::string trace_filter = [] {
                                 const char* pattern = std::getenv("NODUS_TRACE_ROW_PORTS");

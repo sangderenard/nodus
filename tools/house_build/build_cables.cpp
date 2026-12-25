@@ -332,6 +332,39 @@ void check_crossings(HouseBuild& h) {
 
 void restore_raster_job_rows(HouseBuild& h);
 
+// A card with Inputs none of which has a cable, now that every cable is laid, has nothing to work on: it would work out the
+// same answer from nothing at every tick, for nobody. It is laid switched off, and named, for whoever wires it to see
+// (owner, 2026-12-24: "a lot of packets for something i bet doesnt need to be running constant updates").
+void rest_unfed_cards(HouseBuild& h) {
+    for (auto& s : h.lines_of("map_socketed_board")) {
+        std::string identity;
+        NodusHeadlessGraph* g = nullptr;
+        if (!(s >> std::quoted(identity))) continue;
+        const int table = nodus_headless_find_place(h.top, ("@" + identity).c_str(), &g);
+        if (table < 0 || !g) continue;
+        std::set<int> inputs;
+        for (int r = 0, n = nodus_headless_get_module_row_count(g, table); r < n; ++r) {
+            GP_CanvasModuleRowInfo row{};
+            char id[512] = {};
+            if (gp_canvas_get_declared_module_row(nodus_headless_canvas_context(g), table, r, &row, id, sizeof(id)) >= 0 && row.kind == 0) inputs.insert(row.contact_idx);
+        }
+        bool fed = inputs.empty();
+        for (int e = 0, n = nodus_headless_get_edge_count(g); e < n && !fed; ++e) {
+            GP_CanvasEdgeDesc d{};
+            int32_t type = 0;
+            fed = nodus_headless_get_edge(g, e, &d, &type) && d.b_module == table && inputs.count(d.b_contact_idx);
+        }
+        for (int w = 0; w < nodus_headless_wire_count(h.top) && !fed; ++w) {
+            NodusHeadlessGraph *a = nullptr, *b = nullptr;
+            int32_t am = -1, ac = -1, bm = -1, bc = -1;
+            fed = nodus_headless_wire_ends(h.top, w, &a, &am, &ac, &b, &bm, &bc) && b == g && bm == table && inputs.count(bc);
+        }
+        if (fed) continue;
+        if (!nodus_headless_set_module_paused(g, table, 1)) throw std::runtime_error(identity + ": cannot be switched off");
+        std::fprintf(stderr, "house build: %s is laid switched off: none of its inputs has a cable\n", identity.c_str());
+    }
+}
+
 void build_cables(HouseBuild& h) {
     restore_raster_job_rows(h);
     check_crossings(h);
@@ -416,6 +449,7 @@ void build_cables(HouseBuild& h) {
                 throw std::runtime_error("Cannot finalize the Geometry Filter input contract");
         }
     }
+    rest_unfed_cards(h);
     interactive_tables(h,h.top);
     recording_path_policy(h);
     if (!refused.empty()) {

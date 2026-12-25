@@ -275,7 +275,10 @@ int gp_plugin_build_module_and_load(const char* module_src,
             // The source's own folder too: a header in a folder below it that names another by the path from here
             // ("house/pose_change.h" inside house/data_dish.h) is found by MSVC through the including source's folder,
             // and by no other compiler unless it is said.
-            cm << "target_include_directories(" << module_name << " PRIVATE \"" << abs_src.parent_path().generic_string() << "\" \"" << abs_rr.generic_string() << "\" \"" << abs_inc.generic_string() << "\")\n";
+            // Several tables made one row (fuse_source.h) stand in a folder of their own, beside the rows' folder they are made from.
+            std::string made_from;
+            if (const auto rows = abs_src.parent_path().parent_path() / "tools"; abs_src.parent_path().filename() == "fused" && std::filesystem::is_directory(rows)) made_from = " \"" + rows.generic_string() + "\"";
+            cm << "target_include_directories(" << module_name << " PRIVATE \"" << abs_src.parent_path().generic_string() << "\"" << made_from << " \"" << abs_rr.generic_string() << "\" \"" << abs_inc.generic_string() << "\")\n";
             // The row links the tensor core (and canvas tables) THIS process runs with: the directory of the loaded
             // nodus_tensor_core module. A row linked against any other copy would hold tensor handles the host
             // cannot resolve (cmake/auto_sources.cmake). <repo>/build/Release is the fallback when it is unknown.
@@ -451,7 +454,7 @@ int gp_plugin_build_module_and_load(const char* module_src,
         }
         // The compiler reports every file it read, so the record lacks none (it is no part of the key).
         const fs::path read_files = scratch / "read.json";
-        cm << "if(MSVC)\n  target_compile_options(" << module_name << " PRIVATE \"SHELL:/sourceDependencies \\\"" << read_files.generic_string() << "\\\"\")\nendif()\n";
+        cm << "if(MSVC)\n  target_compile_options(" << module_name << " PRIVATE /bigobj \"SHELL:/sourceDependencies \\\"" << read_files.generic_string() << "\\\"\")\nendif()\n";
 
         fs::path cmake_file = scratch / "CMakeLists.txt";
         {

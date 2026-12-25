@@ -72,21 +72,9 @@ public:
     const char* name_cstr() const noexcept override { return p_.name; }
     void initialize(const ToolInitContext& ctx) override {
         if (!rows_.empty()) return;
-        ToolInitContext inner = ctx;
-        inner.serialized_path = nullptr;
-        for (int32_t i = 0; i < p_.row_count; ++i) {
-            const Row& r = p_.rows[i];
-            std::unique_ptr<ITool, std::function<void(ITool*)>> made(nullptr, [](ITool*) {});
-            if (r.make) made = {r.make(), r.end};
-            else {
-                auto& tools = tool_registry_global();
-                made = tools.create(tools.resolve(r.tool));
-                if (made) made->initialize(inner);
-                else std::fprintf(stderr, "[fused row] %s: no built row %s here; its table does not run\n", p_.name, r.tool);
-            }
-            if (r.make) made->initialize(inner);
-            rows_.push_back(std::move(made));
-        }
+        (void)ctx;
+        rows_.resize(size_t(p_.row_count));
+        given_.assign(size_t(p_.row_count), 0);
         pins_.assign(size_t(p_.row_count), {});
         reader_.assign(size_t(p_.cable_count), -1);
         for (int32_t i = 0; i < p_.pin_count; ++i) {
@@ -104,9 +92,6 @@ public:
             if (s.what == Do::In && s.a >= 0) reader_[size_t(s.a)] = s.table;
             if (s.what != Do::Run) continue;
             table_of_[size_t(s.a)] = s.table;
-            const ITool* row = rows_[size_t(s.a)].get();
-            if (!row) whole_[size_t(s.table)] = 0;
-            else if (row->tensor_role() == ToolTensorRole::Returns) has_returns_[size_t(s.table)] = 1;
         }
         for (int32_t i = 0; i < p_.pin_count; ++i) if (!p_.pins[i].output) reader_[size_t(p_.pins[i].cable)] = table_of_[size_t(p_.pins[i].row)];
         gates_.assign(size_t(p_.table_count), {});
@@ -139,6 +124,24 @@ public:
         }
         flows_.clear();
     }
+    // A group fused while it runs brings its rows with it: they change places with what is here, and go on as they were, with
+    // all they hold and have open; and the tables bring the memory their objects are in. Rows are made here only for want
+    // of those: when a graph starts with the group fused.
+    void exchange(int32_t i, std::unique_ptr<ITool, std::function<void(ITool*)>>& other) {
+        if (i < 0 || size_t(i) >= rows_.size()) return;
+        if (!other) make_row(i);                                            // whoever takes one wants one
+        std::swap(rows_[size_t(i)], other);
+        given_[size_t(i)] = rows_[size_t(i)] != nullptr;
+        flows_.clear(); settled_ = false;
+    }
+    void lend_object(int32_t t, void* at) {
+        if (t < 0 || size_t(t) >= objects_.size() || !objects_[size_t(t)].at) return;
+        auto& o = objects_[size_t(t)];
+        if (!o.lent) ::operator delete(o.at, std::align_val_t(64));
+        o.lent = at != nullptr;
+        o.at = at ? static_cast<uint8_t*>(at) : static_cast<uint8_t*>(::operator new(size_t(o.of->bytes), std::align_val_t(64)));
+        if (!at) std::memset(o.at, 0, size_t(o.of->bytes));
+    }
     void shutdown() override {
         for (size_t c = 0; c < queues_.size(); ++c)
             for (auto& q = queues_[c]; q.held; pop(q, p_.cables[c]))
@@ -146,8 +149,8 @@ public:
         for (auto& r : rows_) if (r) { r->shutdown(); r.reset(); }
         for (auto& f : frames_) { drop(f, -1); raw_stack_free_mask(f); if (f.backend) gp_mem_backend_release(f.backend); }
         for (auto& r : returns_) for (const uint64_t id : r) nodus_tensor_destroy(id);
-        for (auto& o : objects_) if (o.at) ::operator delete(o.at, std::align_val_t(64));
-        rows_.clear(); queues_.clear(); frames_.clear(); objects_.clear(); flows_.clear(); returns_.clear();
+        for (auto& o : objects_) if (o.at && !o.lent) ::operator delete(o.at, std::align_val_t(64));
+        rows_.clear(); given_.clear(); settled_ = false; queues_.clear(); frames_.clear(); objects_.clear(); flows_.clear(); returns_.clear();
     }
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
@@ -192,14 +195,16 @@ public:
         if (!in.read(head, sizeof(head))) return false;
         if (head[0] == kHandOverMagic) { hand_over_ = true; return true; }
         if (head[0] != kStateMagic || head[1] != rows_.size()) return false;
-        for (auto& r : rows_) {
+        for (size_t i = 0; i < rows_.size(); ++i) {
             uint64_t n = 0;
             if (!in.read(&n, sizeof(n)) || n > (uint64_t(1) << 30)) return false;
             std::vector<uint8_t> bytes(static_cast<size_t>(n));
             if (!n) continue;
             if (!in.read(bytes.data(), bytes.size())) return false;
+            if (given_[i]) continue;                                    // it is what it is
+            make_row(int32_t(i));
             MemoryInputArchive one(bytes);
-            if (r && !r->deserialize(one)) return false;
+            if (rows_[i] && !rows_[i]->deserialize(one)) return false;
         }
         flows_.clear();      // a flow row's settings say how its block runs: paired again at the next run
         uint64_t tail[2] = {};
@@ -208,7 +213,8 @@ public:
         for (auto& o : objects_) {
             uint64_t n = 0;
             if (!in.read(&n, sizeof(n)) || (n && (!o.at || n != o.of->bytes))) return false;
-            if (n && !in.read(o.at, size_t(n))) return false;
+            if (o.lent) { std::vector<uint8_t> same(static_cast<size_t>(n)); if (!in.read(same.data(), same.size())) return false; }
+            else if (n && !in.read(o.at, size_t(n))) return false;
         }
         uint64_t next[2] = {};
         if (!in.read(next, sizeof(next))) return true;
@@ -231,6 +237,7 @@ public:
         ctx.succeeded = true;
         outer_ = ctx.row_ports;
         if (!outer_ || !outer_->consume || !outer_->publish || rows_.empty()) return;
+        settle();
         if (flows_.empty() && !pair_flows()) { ctx.succeeded = false; outer_ = nullptr; return; }
         for (int32_t at = 0; at < p_.step_count;) {
             int32_t end = at;
@@ -246,6 +253,29 @@ public:
     }
 
 private:
+    void make_row(int32_t i) {
+        const Row& r = p_.rows[i];
+        auto& made = rows_[size_t(i)];
+        if (made) return;
+        if (r.make) made = {r.make(), r.end};
+        else {
+            auto& tools = tool_registry_global();
+            made = tools.create(tools.resolve(r.tool));
+            if (!made) std::fprintf(stderr, "[fused row] %s: no built row %s here; its table does not run\n", p_.name, r.tool);
+        }
+        if (made) made->initialize({});
+    }
+    void settle() {
+        if (settled_) return;
+        settled_ = true;
+        std::fill(whole_.begin(), whole_.end(), 1); std::fill(has_returns_.begin(), has_returns_.end(), 0);
+        for (int32_t i = 0; i < p_.row_count; ++i) {
+            make_row(i);
+            const ITool* row = rows_[size_t(i)].get();
+            if (!row) whole_[size_t(table_of_[size_t(i)])] = 0;
+            else if (row->tensor_role() == ToolTensorRole::Returns) has_returns_[size_t(table_of_[size_t(i)])] = 1;
+        }
+    }
     static constexpr int32_t kTurns = 4096;                       // of one table in one run: a ring of tables cannot spin here
     // `at` holds `room` packets, as many as have been needed so far and at most the cable's slots.
     struct Queue { std::vector<uint8_t> at; uint32_t first = 0, held = 0, room = 0; std::vector<uint8_t> waiting, last; bool has = false; };
@@ -512,6 +542,8 @@ private:
     struct Pins { Ports way[2]; Ports& operator[](int i) { return way[i]; } const Ports& operator[](int i) const { return way[i]; } };
     const Plan& p_;
     std::vector<std::unique_ptr<ITool, std::function<void(ITool*)>>> rows_;
+    std::vector<uint8_t> given_;                                          // by row: it came with its table, live
+    bool settled_ = false;                                                // every row that can be is here
     std::vector<Pins> pins_;
     mutable std::vector<Queue> queues_;                                   // emptied by a hand-over
     mutable bool hand_over_ = false;
@@ -521,7 +553,7 @@ private:
     std::vector<std::vector<uint64_t>> returns_;                          // by table: tensors its rows used up, for its Returns row
     std::vector<std::vector<const Gate*>> gates_;
     std::vector<RawStackFrame> frames_;
-    struct Held { const Object* of = nullptr; uint8_t* at = nullptr; ToolTableObject access{}; };
+    struct Held { const Object* of = nullptr; uint8_t* at = nullptr; ToolTableObject access{}; bool lent = false; };
     std::vector<Held> objects_;       // never resized after initialize: `access.host` points into it
     std::vector<TableFlow> flows_;    // empty until the first run after the rows are set
     std::vector<int32_t> inputs_;
