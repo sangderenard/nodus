@@ -1157,6 +1157,16 @@ target_sources(video_routing_test PRIVATE module_library/source/tools/house/phon
   module_library/source/tools/house/file_source.cpp
   module_library/source/tools/archive_refinement_candidates.cpp)
 
+# The Phong panel chip's AUTO shader rule, on frame times fed to its profile pin.
+add_executable(phong_auto_shader_test tests/phong_auto_shader_test.cpp module_library/source/tools/house/phong_board.cpp
+  module_library/source/tools/archive_refinement_candidates.cpp)
+target_include_directories(phong_auto_shader_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
+target_link_libraries(phong_auto_shader_test PRIVATE nodus_tensor_core ${NODUS_LINK_LIBS})
+target_compile_features(phong_auto_shader_test PRIVATE cxx_std_20)
+target_compile_definitions(phong_auto_shader_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
+add_test(NAME phong_auto_shader_test COMMAND phong_auto_shader_test)
+
 add_executable(sheet_motion_controls_test tests/sheet_motion_controls_test.cpp
   module_library/source/tools/house/board_timing_card.cpp module_library/source/tools/house/board_controls.cpp
   module_library/source/tools/house/sheet_job_memory.cpp)

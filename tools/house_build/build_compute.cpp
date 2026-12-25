@@ -438,8 +438,9 @@ const std::string phong_class = cls("PhongStack",
     "field camera_revision int64 1\nfield frames int64 1\nfield view float64 9\n"
     "field profile float64 6\nfield digit_mask int64 30\n"
     "field ev float64 1\nfield coverage int64 1\nfield softness float64 1\nfield aa int64 1\n"
-    "field renderer int64 1\nfield redraw int64 1\nfield lane int64 1\nfield lanes float64 32\nfield knobs float64 10\n"
-    "field shader int64 1\nfield layers int64 1\nfield marks int64 1\n");
+    "field bounce float64 1\nfield redraw int64 1\nfield lane int64 1\nfield lanes float64 32\nfield knobs float64 10\n"
+    "field shader int64 1\nfield layers int64 1\nfield marks int64 1\n"
+    "field auto_rule float64 5\nfield auto_frames float64 256\nfield auto_state float64 20\nfield auto_fast int64 4\n");
 
 // The law's field for a Light thermal input name.
 std::string thermal_field(const std::string& name) {
@@ -867,7 +868,6 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             // The shell's adapter report picks the board's worker; the panel's and the resolve chip's ports.
             port_in(R, nodus_shell_gpu, t, pin(resolve, 8), bytes_fifo(sizeof(NodusShellGpu), 2));
             port_out(R, t, pin(resolve, 10), "phong_work_state", bytes_fifo(sizeof(PhongWorkState), 1, true));
-            port_in(R, "phong_profile", t, pin(panel, 0), bytes_fifo(sizeof(PhongProfile), 8));
             port_in(R, "phong_controls", t, pin(panel, 1), bytes_fifo(sizeof(PhongControl), 16));
             port_out(R, t, pin(panel, 2), "phong_panel", bytes_fifo(sizeof(PhongPanelState), 1, true));
             port_out(R, t, pin(scene, 3), "phong_importance", bytes_fifo(8, 4));
@@ -952,6 +952,10 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
     };
     if (rack.raster >= 0 && rack.phong >= 0) {
         edge(R, rack.phong, pin(rack.phong_resolve, phong_mirror_pin), rack.raster, pin(rack.raster_row, 5), tensor_fifo(512));
+        // The feeds' frame times, raster row to the panel chip (the row after the resolve chip): its display and
+        // the SHADER switch's AUTO.
+        edge(R, rack.raster, pin(rack.raster_row, raster_profile_pin), rack.phong, pin(rack.phong_resolve + 1, 0),
+             bytes_fifo(sizeof(PhongProfile), 16, true));   // the newest: a board that is not turning holds no frame back
         lay_scene_files("Phong scene files", rack.raster, rack.raster_row);
     }
     for (std::size_t k = 0; k < still_rasters.size(); ++k)
@@ -1154,10 +1158,10 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             if (!(light_connected && i == 2)) expose("order_" + std::to_string(i), i);
     }
 
-    // The stock tensor mint lends the U64[8,10] containers of the volunteer cycle, sized by its own saved size.
+    // The stock tensor mint lends the U64[8,12] containers of the volunteer cycle, sized by its own saved size.
     if (rack.library >= 0 && (spring || ray)) {
         Layout mint_rows;
-        MintSettings mint{14, 2, {8, 10, 0, 0}, 4};
+        MintSettings mint{14, 2, {8, 12, 0, 0}, 4};
         mint_rows.inputs = 6;
         mint_rows.work.push_back(row_of("tensor_mint", mint));
         int mint_first = 0;
@@ -1166,7 +1170,7 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
         join(mint_table, pin(mint_first, 2), rack.library, pin(rack.library_row, 0));        // blank0 > blank
         join(rack.library, pin(rack.library_row, 1), mint_table, pin(mint_first, 0));        // spent > returned
         note("Tensor mint: the old boot pushed its six size numbers on the rack's ports; here the mint row's saved size "
-             "(U64[8,10], depth 4) is that size");
+             "(U64[8,12], depth 4) is that size");
         rack.table["Tensor mint"] = mint_table;
     }
     // The library and its workers run Free. What makes each ready is its ports' empty settings (port_empty.h), the

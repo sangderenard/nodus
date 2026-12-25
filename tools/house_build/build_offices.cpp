@@ -934,6 +934,11 @@ void lay_hal(HouseBuild& h) {
     auto* resident_canvas=resident_machine.canvas;
     const int sender = h.table(panel_canvas, board);
     h.table_class(panel_canvas, sender, classed("HalPanel"));
+    // HAL's rear rocker decides whether its model service has power (the owner: the llama server is off by default,
+    // by the rocker starting OFF). A package whose HAL has no rocker would lay it on its mains, silently on: refuse it.
+    if (!rear_rocker(h, owner_of(board)))
+        throw std::runtime_error("HAL's machine " + owner_of(board) +
+                                 " has no rear rocker in the package (a face_control of machine \"power\")");
     h.power_board(panel_canvas, sender, mains_latch(h, board), {});   // HAL's rocker starts OFF: no supply, no model
     wire_mains(h,board);
     const int frame_mux = h.row(panel_canvas, sender, "hal_mux", saved(mux));

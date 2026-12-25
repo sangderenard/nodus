@@ -15,6 +15,10 @@
 #include <memory>
 using namespace studio::machines;
 
+// Whether anything is on the far end of the board's mirror wire: a cell of the test's ports that no pin uses.
+constexpr int mirror_wire=62;
+static_assert(phong_refinement_source_pin<mirror_wire);
+
 // A missing input, a blocked notification and a blocked window are
 // independent reasons to wait. None requires another camera request.
 static void startup_and_backpressure() {
@@ -47,6 +51,10 @@ static void startup_and_backpressure() {
     MemoryInputArchive read_setup(setup.bytes);
     assert(board->deserialize(read_setup));
     house_test::Ports p;
+    p.access.connected=[](void* host,int pin)->int32_t {
+        return pin!=phong_mirror_pin || static_cast<house_test::Ports*>(host)->available[mirror_wire];
+    };
+    p.available[mirror_wire]=true;
     std::int64_t powered=1;
     ToolTableObject table{&powered,nullptr,[](void* host,const char*,std::uint64_t* n,const char** type)->void* {
         *n=1; *type="int64"; return host;
@@ -67,7 +75,8 @@ static void startup_and_backpressure() {
         assert(header[3]!=cfg.addresses.frame);
         nodus_tensor_destroy(packet);
     }
-    p.available[phong_mirror_pin]=false;
+    // A board with no raster on its mirror wire goes on ordering.
+    p.available[phong_mirror_pin]=p.available[mirror_wire]=false;
     p.send(3,PhongRequest{1280,720,1,0,41});
     p.run(*board,&table);
     p.run(*board,&table);
@@ -116,6 +125,42 @@ static void startup_and_backpressure() {
     p.run(*board,&table);
     auto following=p.take<PhongWorkState>(10);
     assert(following.issued==44 && following.generation==4);
+
+    // A raster on the wire is owed every packet: while its mirror is full the board holds, taking neither the
+    // settlement nor the next request, and carries on from both once there is room.
+    const auto mirrored=[&](double sequence) {
+        const auto packet=p.take<std::uint64_t>(phong_mirror_pin);
+        std::array<std::uint64_t,12> header{};
+        PhongRequest request{};
+        assert(nodus_tensor_read(packet,0,header.data(),sizeof(header))==sizeof(header));
+        assert(header[0]==8 && header[3]==cfg.addresses.frame);
+        assert(nodus_tensor_read(packet,sizeof(header),request.data(),sizeof(request))==sizeof(request));
+        assert(request[4]==sequence);
+        nodus_tensor_destroy(packet);
+    };
+    p.available[phong_mirror_pin]=p.available[mirror_wire]=true;
+    p.run(*board,&table);
+    assert(p.outputs[10].empty());
+    while(!p.outputs[phong_mirror_pin].empty())nodus_tensor_destroy(p.take<std::uint64_t>(phong_mirror_pin));
+    p.available[phong_mirror_pin]=false;
+    p.send(9,PhongSettled{1,2,4,0});
+    p.send(3,PhongRequest{1280,720,0,0,45});
+    p.run(*board,&table);
+    const auto last=p.take<PhongWorkState>(10);
+    assert(last.issued==45 && last.generation==5);
+    p.send(9,PhongSettled{1,2,5,0});
+    p.send(3,PhongRequest{1280,720,0,0,46});
+    p.run(*board,&table);
+    p.run(*board,&table);
+    assert(p.outputs[10].empty() && p.outputs[phong_mirror_pin].empty());
+    assert(p.inputs[9].size()==1 && p.inputs[3].size()==1);
+    p.available[phong_mirror_pin]=true;
+    p.run(*board,&table);
+    const auto carried=p.take<PhongWorkState>(10);
+    assert(carried.issued==46 && carried.generation==6 && carried.finished==5);
+    mirrored(45.);
+    mirrored(46.);
+    assert(p.outputs[phong_mirror_pin].empty());
 }
 
 // Real PhongResolve accepts archived source orders only when its normal path
@@ -158,8 +203,10 @@ static void deferred_refinement_priority() {
     house_test::Ports p;
     // A separate cell in the test fixture represents physical connectivity.
     p.access.connected=[](void* host,int pin)->int32_t {
-        return pin!=phong_refinement_source_pin || static_cast<house_test::Ports*>(host)->available[63];
+        const auto& cells=static_cast<house_test::Ports*>(host)->available;
+        return pin==phong_mirror_pin ? cells[mirror_wire] : pin!=phong_refinement_source_pin || cells[63];
     };
+    p.available[mirror_wire]=true;
     p.available[0]=p.available[10]=p.available[phong_mirror_pin]=true;
     p.available[phong_refinement_source_pin]=true;
     std::int64_t powered=1;
@@ -242,8 +289,8 @@ static void deferred_refinement_priority() {
     // Existing arrival and current frame are ordered before any deferred work.
     p.send(8,NodusShellGpu{});
     for(int i=0;i<3;++i)p.send(phong_delivery_pin+i,std::uint8_t{1});
-    // A live raster can have an idle scene mirror waiting for its next draw.
-    p.available[phong_mirror_pin]=false;
+    // The archive's order does not need a raster on the mirror wire.
+    p.available[phong_mirror_pin]=p.available[mirror_wire]=false;
     p.send(phong_panorama_pin,panorama);
     p.send(3,PhongRequest{1280,720,1,0,41});
     run();
@@ -267,7 +314,7 @@ static void deferred_refinement_priority() {
     assert(selected_slice.request.variant.quality==1 && selected_slice.eye==camera.eye);
     run();
     assert(p.outputs[phong_refinement_source_pin].empty());
-    p.available[phong_mirror_pin]=true;
+    p.available[phong_mirror_pin]=p.available[mirror_wire]=true;
     run();
     std::filesystem::remove_all(home);
 }
