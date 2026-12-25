@@ -27,11 +27,19 @@
 //     passes on a pull that fired nothing). A use that is not the ground's goes on to its next taker;
 //   - it shows itself and is stood on through the boxes Walk / Collide holds for it (GroundFace): each exposed cell
 //     takes a box of the pool, placed by a pose edit on a wire to the walker, and the turf is laid around the cuts.
+//
+// The soil is one continuous material held in cells: each cell keeps its solid soil and one packing number, the solid that
+// stands in a given room against the same soil as it lay in the ground (1). A cell's height is solid / packing. Soil dug
+// out and put down, fallen, or filled in beside a basement wall is loose (below 1) and stands higher than it did. A
+// wheel or a moving wall packs it, by a law (engine_toy excavation_water.soil_press), and it does not spring back; what a
+// wall cannot pack goes on to the next cell and at last out onto the spoil. Water is counted by itself: what the
+// pores no longer hold stands on the ground.
 #include "terrain.h"
 #include "pond_fountain.h"
 #include "inventory.h"
 #include "walk_signals.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <map>
@@ -52,11 +60,21 @@ struct GroundModel {
     static constexpr std::size_t absent = std::size_t(-1);
     static constexpr std::array<Address,6> directions{{{0,-1,0},{-1,0,0},{1,0,0},{0,0,-1},{0,0,1},{0,1,0}}};
     struct Cell {
-        double mass{1.}, height{1.}, pore{}, standing{};
+        double mass{1.}, packing{1.}, pore{}, standing{};   // solid, in cells of undisturbed ground; its packing; litres
+        double space{1.};                 // the cell's share no moved wall has taken (from `walls`, not saved)
         Address at{};
         std::size_t region{};
         std::uint8_t material{};          // what the cell is made of: an index into the strata's materials
+        double volume() const { return mass / packing; }    // the room its soil takes, in cells
+        double height() const { return space > 1e-9 ? std::min(1., volume() / space) : 0.; }
     };
+    // A material's numbers (engine_toy excavation_water.ground_soil): density as it lies, void ratio as it lies,
+    // compression index (0: it does not pack), the pressure it has carried, void ratio at its densest, friction angle,
+    // cohesion, and its packing put down loose.
+    struct Soil { double density{1600.}, void_ratio{}, index{}, past{1.}, densest{}, friction{}, cohesion{}, loose{1.}; };
+    // Loose fill, one cell of it against every kept volume whose floor is at least `least_depth` under the ground's top;
+    // what does not pack (stone) was filled with `material`. A depth of 0: none.
+    struct Backfill { double least_depth{}; std::int32_t material{}; };
     // A volume of the house (a room, a shaft, a stair): no soil stands in it, and nothing crosses its faces.
     struct Keep { Point low{}, high{}; };
     // The ground by depth: from `depth` metres below the survey's top down to the next stratum, the cells are
@@ -105,6 +123,9 @@ struct GroundModel {
     std::vector<Shore> shores;
     std::vector<Keep> kept;
     std::vector<Stratum> strata;          // shallowest first; none: every cell is material 0
+    std::vector<Soil> soils;              // by material; a material without numbers does not pack or swell
+    Backfill backfill;
+    std::vector<Keep> walls;              // what moved walls have taken, on the cells' lines but at the wall's face
     std::array<double,4> lot{};           // x low, z low, x high, z high: no leaf stands outside it (no area: no end)
     double lowest{-1e30};                 // and none below this height
     std::set<std::array<int,2>> cuts;     // the columns (x, z) whose turf has been cut
@@ -128,7 +149,14 @@ struct GroundModel {
     bool kept_out(const Point& center, double half) const;
     bool within(const Address& at) const;
     std::uint8_t material_at(const Address& at) const;
+    Cell first(const Address& at, bool& closed) const;   // the cell as it is before anything is done to it
     void start_cell(std::size_t i);       // a new cell's material, and its place in the house or the aquarium
+    Soil soil(std::uint8_t material) const;
+    double space_left(const Address& at) const;
+    double cell_litres() const { return 1000. * geometry.spacing * geometry.spacing * geometry.spacing; }
+    double pores(const Cell& cell) const;                // litres its soil can hold between the grains
+    double open_litres(const Cell& cell) const { return std::max(0., cell.space - cell.volume()) * cell_litres(); }
+    std::array<Point,2> span(std::size_t i) const;       // the cell's box, short of the walls that moved into it
 };
 
 // The ground as it is first: the surveyed region and what the lot's ground is made of. The row's model is this until
@@ -144,6 +172,8 @@ struct GroundSurvey {
     std::optional<GroundModel::Aquarium> aquarium;
     std::vector<GroundModel::Keep> kept;
     std::vector<GroundModel::Stratum> strata;
+    std::vector<GroundModel::Soil> soils;
+    GroundModel::Backfill backfill;
     std::array<double,4> lot{};
     double lowest{-1e30};
 };
@@ -168,7 +198,7 @@ struct GroundFace {
     std::int64_t dig_item{-1};                    // the inventory item (from 0) that digs and fills; -1: none
 };
 
-// The grid's row width: mass, height, pore, standing, x, y, z, region, material.
+// The grid's row width: mass, packing (the height, before the model's version 3), pore, standing, x, y, z, region, material.
 inline constexpr std::size_t kGroundCellValues = 9;
 std::vector<double> pack_ground_cells(const GroundModel& model);
 std::vector<std::uint8_t> pack_ground_model(const GroundModel& model);
@@ -187,10 +217,14 @@ struct GroundState {
 };
 
 struct GroundOrder {
-    enum Kind : int { restore, open_liner, dig, spill, clock, piston, shore, cut, fitted, aquarium_check, fill };
+    enum Kind : int { restore, open_liner, dig, spill, clock, piston, shore, cut, fitted, aquarium_check, fill, press_wall,
+                      press };
     // restore: adopt the cell grid and the model waiting on pins 15 and 16; dig: cell; spill: steps; clock: which, interval, step;
     // piston: target; shore: which, foot, span; cut: on; fitted: card, on; aquarium_check: the five inputs;
-    // fill: cell (soil from the spoil into an empty or slumped cell, as far as the spoil goes).
+    // fill: cell (soil from the spoil into an empty or slumped cell, as far as the spoil goes);
+    // press_wall: which (the way the wall faces: 0 +x, 1 -x, 2 +z, 3 -z), and its face before and after, its two sides
+    // and its foot's height (behind its old face, the wall gives the room back); press: a wheel's contact patch, its x, y
+    // (the ground's surface there), z, pressure in pascals and radius.
     int kind{}, which{}, steps{};
     std::array<int,3> foot{};
     std::array<double,5> value{};
@@ -210,6 +244,8 @@ struct WalkerPlace { double x{}, y{}, z{}, height{}; };
 // its next call's inputs, raises that law's ask flag and "pond_ground_busy" (all float64, 1). When the queue of steps
 // is empty (or a step is abandoned) busy and the ask flags go to 0 and the break leaves the loop: no call, and no step,
 // waits for another tick. A table without a law's fields has no step.
+//   A fourth law row, behind pond_ground_press_ask, packs soil: `press_lanes` cells a call, every field that wide. A press
+// order runs through it in the tick it arrives, before the ground's step; without its fields press orders do nothing.
 struct GroundLaw {
     std::vector<std::string> inputs, outputs;           // the law's column names, in the call's value order
 };
@@ -218,16 +254,20 @@ struct GroundSetup {
     bool gated_turns{};                                 // the desk's timers send the structure turns
     double walker_radius{};
     std::array<GroundLaw,3> laws;                       // pore exchange (7 in, 4 out), slump (9, 3), airlock flow (8, 2)
+    GroundLaw press;                                    // packing (kPressInputs in, kPressOutputs out)
+    std::int32_t press_lanes{64};
+    static constexpr std::size_t kPressInputs = 20, kPressOutputs = 7;
     std::string busy = "pond_ground_busy";              // 1 while a step awaits a law's answer
     GroundSurvey survey;                                // the ground as it is first
     GroundFace face;                                    // the boxes it is seen and stood on through
     std::vector<double> saved_cells;                    // the ground as last saved (pack_ground_cells, _model);
     std::vector<std::uint8_t> saved_model;              // empty: the survey
     // The row's settings as it saves them (magic 'PGRD'): the one definition, used by the row and by the house build.
-    // Version 1 ends after the laws; version 2 adds the survey, the face and the saved ground.
+    // Version 1 ends after the laws; version 2 adds the survey, the face and the saved ground; version 3 the soils, the
+    // backfill and the packing law.
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        if (!house::open_settings(w, house::magic("PGRD"), 2)) return false;
+        if (!house::open_settings(w, house::magic("PGRD"), 3)) return false;
         w(std::int32_t(card_inputs[0]))(std::int32_t(card_inputs[1]))(std::int32_t(card_outputs[0]))(
             std::int32_t(card_outputs[1]))(std::uint8_t(gated_turns))(walker_radius)(busy);
         for (const auto& law : laws) w(law.inputs)(law.outputs);
@@ -245,13 +285,14 @@ struct GroundSetup {
             if (a.stack) w(*a.stack);
         }
         w(std::int32_t(face.floor_pose))(face.cells)(face.slabs)(face.pieces)(face.reach)(face.dig_item);
+        w(s.soils)(s.backfill.least_depth)(s.backfill.material)(press.inputs)(press.outputs)(press_lanes);
         w(saved_cells)(saved_model);
         return w.ok;
     }
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
         std::uint32_t tag{}, version{};
-        if (!r(tag)(version).ok || tag != house::magic("PGRD") || (version != 1 && version != 2)) return false;
+        if (!r(tag)(version).ok || tag != house::magic("PGRD") || version < 1 || version > 3) return false;
         std::int32_t card_in[2]{}, card_out[2]{};
         std::uint8_t gated{};
         r(card_in[0])(card_in[1])(card_out[0])(card_out[1])(gated)(walker_radius)(busy);
@@ -284,6 +325,8 @@ struct GroundSetup {
         }
         r(floor_pose)(face.cells)(face.slabs)(face.pieces)(face.reach)(face.dig_item);
         face.floor_pose = floor_pose;
+        if (version >= 3)
+            r(s.soils)(s.backfill.least_depth)(s.backfill.material)(press.inputs)(press.outputs)(press_lanes);
         r(saved_cells)(saved_model);
         return r.ok;
     }
@@ -293,8 +336,8 @@ struct GroundSetup {
 // Pins: 0 room clock, 1 orders, 2 state (GroundState), 3 pond level (GroundLevel), 4 pond draw
 // (double litres, negative taken), 5 walker (WalkerPlace), 6 door openings (f64 tensor), 7 geometry out, 8 pond
 // receiver, 9 soil receiver (TerrainGeometry), 10 integrity turn, 11 breakage turn (uint8), 12 hatch (int32 door to
-// open), 13 cells out (f64 tensor [N,8]: mass, height, pore, standing, x, y, z, region: the ground's grid, for a
-// tensor library feed), 14 model out (u8 tensor: everything else of the model), 15 cells in, 16 model in (the same two,
+// open), 13 cells out (f64 tensor [N,9]: mass, packing, pore, standing, x, y, z, region, material: the ground's
+// grid, for a tensor library feed), 14 model out (u8 tensor: everything else of the model), 15 cells in, 16 model in (the same two,
 // for a restore order), 17 changed cells out (u64 tensor of cell indices), then per structure card its inputs out and
 // its results in (one-value f64 tensors), then the hand and the face: use ray in (InventoryPickupRay), unclaimed use out
 // (the same ray, when it was not the ground's), hand item in (int64: the item in the hand, from 1; 0 none), walker
