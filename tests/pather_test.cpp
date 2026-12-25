@@ -416,6 +416,24 @@ int main(int argc,char** argv) {
         CHECK(!hidden.ray_hit(studio::machines::pose_hidden(),source,click.direction,10.));
         const auto poses=[](int pose)->std::optional<Mat>{return pose==3?studio::machines::pose_hidden():identity;};
         RoomSearch search;
+        {
+            // By its number in the house's list instead of by a click: from behind the rack, to its front.
+            auto listed=object_card;listed.live_pose_backup=true;listed.object_archive="archive";
+            listed.named_objects={{"lab/rack.nowhere","",-1,0,{3,1.,3.5},{0,0,1},0.},{"lab/rack.front","",0,0,{3,1.,3.5},{0,0,1},0.}};
+            MemoryOutputArchive bytes;
+            Card kept;
+            CHECK(listed.serialize(bytes));MemoryInputArchive back_in(bytes.bytes);CHECK(kept.deserialize(back_in) && kept.named_objects.size()==2 && kept.named_objects[1].center==listed.named_objects[1].center);
+            Routes by_name;by_name.install(kept);by_name.observe({3,WalkActor::eye_height,.5,WalkActor::eye_height});
+            ObjectJourneyRequest named{98,17,0};named.object=1;
+            RoomSearch way;
+            auto plan=by_name.begin_named_journey(named,way,poses);
+            CHECK(plan.action==JourneyAction::approach_object && std::string(plan.object)=="lab/rack.front" && plan.destination_room==0);
+            while(!way.step(by_name.card,4096)){}
+            const auto points=by_name.complete_journey(plan,way);
+            CHECK(!points.empty() && points.back()[2]>4. && std::abs(points.back()[0]-3.)<.2);
+            for(const int number:{-1,0,2}){named.object=number;CHECK(by_name.begin_named_journey(named,way,poses).action==JourneyAction::blocked);}
+            named.object=1;named.room=1;CHECK(by_name.begin_named_journey(named,way,poses).action==JourneyAction::blocked);
+        }
         const auto front=object_routes.begin_object_journey(click,search,source,poses);
         CHECK(front.action==JourneyAction::approach_object && std::string(front.object)=="lab/rack.front_panel");
         while(!search.step(object_card,4096)){}

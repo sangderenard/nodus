@@ -337,7 +337,9 @@ private:
             <<",\"width\":"<<recording.width<<",\"height\":"<<recording.height
             <<",\"codec\":\""<<(journey.action==navigation::JourneyAction::stationary_node?"webp":std::filesystem::is_regular_file(take/"frames.mkv")?"ffv1":"rgba")<<"\"";
         if(stationary_)file<<std::setprecision(17)<<",\"arrival_direction\":["<<stationary_->direction[0]<<','<<stationary_->direction[1]<<','<<stationary_->direction[2]<<']';
-        if(object_request_)file<<",\"object\":"<<std::quoted(object_name_)<<",\"object_side\":"
+        if(object_request_&&object_request_->object>=0)
+            file<<",\"object\":"<<std::quoted(object_name_)<<",\"object_index\":"<<object_request_->object;
+        else if(object_request_)file<<",\"object\":"<<std::quoted(object_name_)<<",\"object_side\":"
             <<static_cast<std::uint32_t>(object_request_->side)<<",\"object_ray\":["
             <<object_request_->direction[0]<<','<<object_request_->direction[1]<<','<<object_request_->direction[2]<<']';
         file<<"}\n";

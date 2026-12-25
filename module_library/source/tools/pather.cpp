@@ -186,7 +186,11 @@ public:
                 ObjectJourneyRequest clicked{};
                 if(p.consume(p.host,10,&clicked,sizeof(clicked),&bytes) && bytes==sizeof(clicked)) {
                     journey_=JourneyHeader{clicked.ticket,clicked.room,-1};
-                    if(!routes_.card.object_archive.empty() && clicked.source_node) {
+                    if(clicked.object>=0) {
+                        auto obstacles=routes_.card.live_obstacles(door_openings_,-1,live_pose);
+                        journey_=routes_.begin_named_journey(clicked,journey_search_,live_pose,
+                            std::move(obstacles.dynamic),std::move(obstacles.replaced));
+                    } else if(!routes_.card.object_archive.empty() && clicked.source_node) {
                         const auto root=std::filesystem::u8path(routes_.card.object_archive);
                         const auto source=studio::machines::object_journey_source(root,clicked);
                         if(source) {

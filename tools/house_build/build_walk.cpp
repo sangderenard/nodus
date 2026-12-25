@@ -46,6 +46,7 @@
 #include "house/pose_change.h"
 #include "port_empty.h"
 
+#include <numbers>
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -501,6 +502,24 @@ void lay_walker(HouseBuild& h) {
             face.normal=studio::unit(face.normal);
             nav.object_faces.push_back(std::move(face));
         }
+        for(auto& line:h.lines_of("photo_subject")) {
+            auto& object=nav.named_objects.emplace_back();
+            std::string name,title,side,room;
+            double yaw{},skipped{};
+            std::size_t runs{};
+            line>>std::quoted(name)>>std::quoted(title)>>std::quoted(side)>>yaw;
+            for(auto& x:object.center)line>>x;
+            for(int i=0;i<8;++i)line>>skipped;
+            line>>runs;
+            for(std::size_t i=0;line&&i<2*runs;++i)line>>skipped;
+            if(!line)throw std::runtime_error("Invalid photo subject "+name);
+            line>>std::quoted(room);
+            const auto place=places.find(room);
+            object.room=place==places.end()?-1:place->second;
+            object.identity=(name+"."+side).substr(0,127);
+            const double bearing=yaw*std::numbers::pi/180.;
+            object.normal={std::sin(bearing),0.,std::cos(bearing)};
+        }
     }
     if (h.has("map_freight_lift")) {
         auto lines=h.lines_of("map_freight_lift");
@@ -675,6 +694,7 @@ void lay_walker(HouseBuild& h) {
                 playback.navigation=nav;
                 playback.navigation.solids.clear(); // room resolution only, no routing search
                 playback.navigation.object_faces.clear();
+                playback.navigation.named_objects.clear();
                 playback.navigation.object_occluders.clear();
                 playback.navigation.object_archive.clear();
                 const auto playback_board=walk_board.substr(0,walk_board.rfind('.'))+".playback_presented";
