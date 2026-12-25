@@ -438,8 +438,9 @@ const std::string phong_class = cls("PhongStack",
     "field camera_revision int64 1\nfield frames int64 1\nfield view float64 9\n"
     "field profile float64 6\nfield digit_mask int64 30\n"
     "field ev float64 1\nfield coverage int64 1\nfield softness float64 1\nfield aa int64 1\n"
-    "field renderer int64 1\nfield redraw int64 1\nfield lane int64 1\nfield lanes float64 32\nfield knobs float64 10\n"
-    "field shader int64 1\nfield layers int64 1\nfield marks int64 1\n");
+    "field bounce float64 1\nfield redraw int64 1\nfield lane int64 1\nfield lanes float64 32\nfield knobs float64 10\n"
+    "field shader int64 1\nfield layers int64 1\nfield marks int64 1\n"
+    "field auto_rule float64 4\nfield auto_frames float64 64\nfield auto_state float64 3\nfield auto_fast int64 1\n");
 
 // The law's field for a Light thermal input name.
 std::string thermal_field(const std::string& name) {
@@ -867,7 +868,6 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             // The shell's adapter report picks the board's worker; the panel's and the resolve chip's ports.
             port_in(R, nodus_shell_gpu, t, pin(resolve, 8), bytes_fifo(sizeof(NodusShellGpu), 2));
             port_out(R, t, pin(resolve, 10), "phong_work_state", bytes_fifo(sizeof(PhongWorkState), 1, true));
-            port_in(R, "phong_profile", t, pin(panel, 0), bytes_fifo(sizeof(PhongProfile), 8));
             port_in(R, "phong_controls", t, pin(panel, 1), bytes_fifo(sizeof(PhongControl), 16));
             port_out(R, t, pin(panel, 2), "phong_panel", bytes_fifo(sizeof(PhongPanelState), 1, true));
             port_out(R, t, pin(scene, 3), "phong_importance", bytes_fifo(8, 4));
@@ -952,6 +952,10 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
     };
     if (rack.raster >= 0 && rack.phong >= 0) {
         edge(R, rack.phong, pin(rack.phong_resolve, phong_mirror_pin), rack.raster, pin(rack.raster_row, 5), tensor_fifo(512));
+        // The player feed's frame times, raster row to the panel chip (the row after the resolve chip): its display and
+        // the SHADER switch's AUTO.
+        edge(R, rack.raster, pin(rack.raster_row, raster_profile_pin), rack.phong, pin(rack.phong_resolve + 1, 0),
+             bytes_fifo(sizeof(PhongProfile), 8, true));   // the newest eight: a board that is not turning holds no frame back
         lay_scene_files("Phong scene files", rack.raster, rack.raster_row);
     }
     for (std::size_t k = 0; k < still_rasters.size(); ++k)
