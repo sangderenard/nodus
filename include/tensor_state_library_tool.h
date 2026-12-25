@@ -91,16 +91,21 @@ public:
     // sending its states on the same wire as its work has them applied in the order it sent them, before the work
     // that reads them. A packet's result leaves on the "settled" pin as {card, address, 0, result}.
     //
-    // Level, Route and Budget are taken as request packets only, and need no card. They set the numbers that law orders
-    // are cut and routed by, on the running row, and are saved with it:
+    // Level, Route and Budget are taken as request packets only, and need no card. They set the numbers that orders are
+    // cut and routed by, on the running row, and are saved with it. They hold for a law and for a program that travels in
+    // batches and has levels (configure_program_levels); "a law" below is either:
     //   Level  request[3] a law's program (0: every law), request[4] the level its orders are stripped to now (0: whole).
     //          An order is stripped no further than its own work packet allows or its law's record lists.
     //   Route  request[4] names the number and request[5] is its value (RouteNumber): 1 trial, 2 at once, 3 patience in
-    //          ms, all with request[3] 0; 4 lean, with request[3] the law worker's target.
+    //          ms, all with request[3] 0; 4 lean, with request[3] the worker's target; 5 look again, with request[3]
+    //          0: after this many orders in a row that passed a worker over, or were cut for the budget, one goes the
+    //          other way to measure it afresh (0: never). Trial, lean and look again hold for every worker the library
+    //          chooses among; at once and patience for law workers.
     //   Budget request[3] a law's program (0: every law), request[4] the time in ns an order of it should be back in
     //          (0: none). Under a budget the library strips by itself: an order whose worker's answers say it would be
     //          back later is cut one level further, and so on, within what Level, its work packet and its law allow.
-    //          When the worker is quick enough again its orders leave whole again.
+    //          When the worker is quick enough again its orders leave whole again; if it was the worker that was slow, not
+    //          the number out, that is found by looking again (Route 5).
     // Each settles as {card, request[3], 0, Ok or Invalid}.
     const char* id_cstr() const noexcept override {return "nodus.tensor.state.library";}
     const char* name_cstr() const noexcept override {return "Tensor state library";}
@@ -121,7 +126,7 @@ public:
     // and inputs state returns from the work". Besides its U64[12] requests the row takes, on its table's Input row:
     //   U64[8] work packet {card, base, invocations, work id, Y invocations, target, program, level}: queued (rule 3);
     //   U64[7] (no level word) is level 0: the work is never stripped. The level word is the deepest level the work may
-    //   be stripped to for speed; how far it is stripped is the Level number above. Law orders honour it;
+    //   be stripped to for speed; how far it is stripped is the Level number above;
     //   U64[6] (no program word) is program 0, any job on the target device;
     //   U64[N,12] batch (gpu_work_row_tool.h VolunteerSlots): each receipt slot finishes its work, or re-queues it
     //   when it failed (rule 2: retry, no re-checking); each null slot is filled with queued work, its target kept
@@ -157,6 +162,10 @@ public:
         std::vector<work::LawLevel> levels;
     };
     bool configure_laws(std::vector<Law> laws,std::uint32_t at_once=64,std::uint32_t patience_ms=10000);
+    // The programs that travel in batches and can be run stripped: program -> how many levels its workers have. The batch
+    // slot carries the level an order is to run at and its receipt the one it ran at, which is what its time is kept
+    // under: a worker that cannot strip an order runs more of it and says so. What a level drops is the worker's to say.
+    bool configure_program_levels(std::map<std::uint64_t,std::uint64_t> levels);
     // The numbers a Level or Route request sets, for a builder to set and anyone to read back.
     //   Trial       orders out at once at a law worker that has not yet answered this work (1): it is measured before it
     //               is trusted. Beyond them it gets an order only when no measured worker can take it
@@ -164,15 +173,15 @@ public:
     //   PatienceMs  an order not answered in this long is sent again (configure_laws' patience_ms)
     //   Lean        per law worker, the weight on its expected wait when workers are compared, per mille (1000): below
     //               1000 it is preferred, above it avoided
-    enum class RouteNumber : std::uint64_t { Trial=1, AtOnce=2, PatienceMs=3, Lean=4 };
+    enum class RouteNumber : std::uint64_t { Trial=1, AtOnce=2, PatienceMs=3, Lean=4, LookAgain=5 };
     bool set_level(std::uint64_t program,std::uint64_t level);
     std::uint64_t level_now(std::uint64_t program) const;
     bool set_route(std::uint64_t target,RouteNumber which,std::uint64_t value);
     bool set_budget(std::uint64_t program,std::uint64_t ns);
     std::uint64_t budget_now(std::uint64_t program) const;
-    // What the library knows of one law worker for one program at one level: the numbers the choice of worker is made
-    // from. Said on the "workers" port (a library with laws has it, after its other ports) each time an answer changes
-    // them; what nobody takes is dropped.
+    // What the library knows of one worker for one law, or one program with levels, at one level: the numbers the choice of
+    // worker is made from. Said on the "workers" port (a library with either has it, after its other ports) each time an
+    // answer changes them; what nobody takes is dropped.
     struct WorkerState {
         std::uint64_t target=0,program=0,level=0;
         std::uint64_t out=0;        // orders out at that worker now
@@ -192,10 +201,10 @@ public:
     using Settled = std::array<std::uint64_t,4>;
     int32_t settled_pin() const {return 2+static_cast<int32_t>(worker_ports_.size());}
     int32_t workers_pin() const {
-        return laws_.empty()?-1:3+static_cast<int32_t>(worker_ports_.size()+order_ports_.size()+order_replies_.size());
+        return laws_.empty() && batch_levels_.empty()?-1:3+static_cast<int32_t>(worker_ports_.size()+order_ports_.size()+order_replies_.size());
     }
     int32_t row_port_count() const override {
-        return 3+static_cast<int32_t>(worker_ports_.size()+order_ports_.size()+order_replies_.size())+(laws_.empty()?0:1);
+        return 3+static_cast<int32_t>(worker_ports_.size()+order_ports_.size()+order_replies_.size())+(laws_.empty() && batch_levels_.empty()?0:1);
     }
     ToolRowPort row_port(int32_t index) const override {
         if(index==0)return ToolRowPort{ToolPortKind::Argument,0.0f,0.5f,"blank",8};
@@ -337,15 +346,18 @@ public:
     struct WorkPerformance {
         std::uint64_t samples=0,average_lease_ns=0,
                       average_dispatch_ns=0,average_total_ns=0;
+        // What one more is expected to take: alone_ns with none ahead of it, and each_ns for every one that is.
+        std::uint64_t alone_ns=0,each_ns=0;
     };
-    // Exact program and lane shape, with API kept distinct even if two
-    // runtimes select the same physical adapter. No cross-shape averages.
+    // Exact program, lane shape and level it ran at, with API kept distinct even if two
+    // runtimes select the same physical adapter. No cross-shape averages. `ahead` is how many were out there before it
+    // when it left; `fresh` forgets what was known there first.
     void record_work_completion(ExecutionApi api,std::size_t device,
         std::uint64_t program,std::uint64_t lanes,
         std::uint64_t lease_ns,std::uint64_t dispatch_ns,
-        std::uint64_t total_ns);
+        std::uint64_t total_ns,std::uint64_t ahead=0,bool fresh=false,std::uint64_t level=0);
     std::optional<WorkPerformance> work_performance(ExecutionApi api,
-        std::size_t device,std::uint64_t program,std::uint64_t lanes) const;
+        std::size_t device,std::uint64_t program,std::uint64_t lanes,std::uint64_t level=0) const;
     std::size_t device_count() const;
     // A work target counts the actual compacted library contexts from one.
     // Never infer its physical adapter from an enumeration ordinal.
@@ -380,12 +392,12 @@ private:
     bool include_gpu_ = true;
     std::uint64_t inflight_gpu_loans_=0;
     struct CompletionWindow {
-        std::array<std::uint64_t,8> lease{},dispatch{},total{};
+        std::array<std::uint64_t,8> lease{},dispatch{},total{},ahead{};
         std::size_t count=0,next=0;
         std::uint64_t last_update_ns=0;
     };
     std::vector<CompletionWindow> completion_windows_;
-    using WorkKey=std::tuple<ExecutionApi,std::size_t,std::uint64_t,std::uint64_t>;
+    using WorkKey=std::tuple<ExecutionApi,std::size_t,std::uint64_t,std::uint64_t,std::uint64_t>;   // the last is the level
     std::map<WorkKey,CompletionWindow> work_windows_;
 
     // The volunteer cycle's state, under its own lock (device_performance takes mutex_).
@@ -401,8 +413,9 @@ private:
     std::unordered_map<std::uint64_t,int32_t> work_reply_order_;
     std::deque<WorkPacket> work_queue_;
     std::unordered_map<std::uint64_t,WorkPacket> outstanding_;  // work id -> the packet as queued
-    // `level` and `ahead` are a law order's: the level it left at, and how many orders were out at its worker before it.
-    struct SentWork {std::chrono::steady_clock::time_point when;std::uint64_t target;std::uint64_t level=0,ahead=0;};
+    // `level` is the level it left at. `ahead` is how many orders were out at its worker before it, and
+    // `look` whether it was sent to look again.
+    struct SentWork {std::chrono::steady_clock::time_point when;std::uint64_t target;std::uint64_t level=0,ahead=0;bool look=false;};
     std::unordered_map<std::uint64_t,SentWork> sent_at_;  // work id -> library's assigned device and send time
     std::unordered_set<std::uint64_t> said_late_;               // work ids already said to be late
     std::vector<std::uint64_t> inflight_by_device_;
@@ -430,16 +443,26 @@ private:
     // Levels, and the choice among law workers.
     bool set_level_locked(std::uint64_t program,std::uint64_t level);
     bool set_route_locked(std::uint64_t target,std::uint64_t which,std::uint64_t value);
+    bool has_levels_locked(std::uint64_t program) const {return laws_.contains(program) || batch_levels_.contains(program);}
+    std::uint64_t deepest_level_locked(const WorkPacket& packet) const;
     std::uint64_t order_level_locked(const WorkPacket& packet) const;
     bool set_budget_locked(std::uint64_t program,std::uint64_t ns);
     void budget_level_locked(const WorkPacket& packet,std::uint64_t& level,std::uint64_t& target);
     struct LawWait {std::uint64_t samples=0,alone_ns=0,each_ns=0,work_ns=0,ns=0;};
-    LawWait law_wait_locked(std::uint64_t target,std::uint64_t program,std::uint64_t level,std::uint64_t out) const;
-    void tell_locked(std::uint64_t target,std::uint64_t program,std::uint64_t level);
+    LawWait law_wait_locked(std::uint64_t target,std::uint64_t program,std::uint64_t level,std::uint64_t out,std::uint64_t lanes) const;
+    void tell_locked(std::uint64_t target,std::uint64_t program,std::uint64_t level,std::uint64_t lanes);
+    std::map<std::uint64_t,std::uint64_t> batch_levels_;   // program that travels in batches -> how many levels it has
     std::map<std::uint64_t,std::uint64_t> level_now_;   // program (0: every law) -> the level its orders are stripped to now
     std::map<std::uint64_t,std::uint64_t> budget_ns_;   // program (0: every law) -> the time its orders should be back in
     std::uint32_t law_trial_=1;
-    std::map<std::uint64_t,std::uint32_t> lean_;         // law target -> per mille, where it is not 1000
+    static constexpr std::uint32_t kLookAgain=64;        // the usual look-again number
+    std::uint32_t look_again_=kLookAgain;
+    bool look_again_locked(const WorkPacket& packet,std::uint64_t least,std::uint64_t& level,std::uint64_t& target) const;
+    std::uint64_t passed_over_locked(const WorkPacket& packet,std::uint64_t target) const;
+    void pass_over_locked(const WorkPacket& packet,std::uint64_t target);
+    // (target, program): orders in a row cut there for the budget, and orders in a row that went to another worker.
+    std::map<std::pair<std::uint64_t,std::uint64_t>,std::uint64_t> cut_since_,passed_;
+    std::map<std::uint64_t,std::uint32_t> lean_;         // target -> per mille, where it is not 1000
     // (target, program): that worker answered that it has not the level an order was cut to, so it is sent this program whole.
     std::set<std::pair<std::uint64_t,std::uint64_t>> whole_only_;
     // A law worker's newest eight answers for one program at one level: how many orders were out there ahead of each

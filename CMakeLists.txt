@@ -1074,6 +1074,15 @@ target_compile_features(inventory_pickup_test PUBLIC cxx_std_20)
 target_compile_definitions(inventory_pickup_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
 add_test(NAME inventory_pickup_test COMMAND inventory_pickup_test)
 
+# The ground dug, filled, saved and loaded again (module_library/source/tools/house/pond_ground.cpp).
+add_executable(pond_ground_dig_test tests/pond_ground_dig_test.cpp module_library/source/tools/house/pond_ground.cpp)
+target_include_directories(pond_ground_dig_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
+target_link_libraries(pond_ground_dig_test PRIVATE nodus_tensor_core)
+target_compile_features(pond_ground_dig_test PUBLIC cxx_std_20)
+target_compile_definitions(pond_ground_dig_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
+add_test(NAME pond_ground_dig_test COMMAND pond_ground_dig_test)
+
 add_executable(house_use_test tests/house_use_test.cpp
   module_library/source/tools/house/game_io_rows.cpp module_library/source/tools/house/walk_world.cpp
   module_library/source/tools/house/house_map.cpp module_library/source/tools/house/avatar_projector.cpp)
@@ -1166,6 +1175,16 @@ target_link_libraries(phong_auto_shader_test PRIVATE nodus_tensor_core ${NODUS_L
 target_compile_features(phong_auto_shader_test PRIVATE cxx_std_20)
 target_compile_definitions(phong_auto_shader_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
 add_test(NAME phong_auto_shader_test COMMAND phong_auto_shader_test)
+
+# What a stopped geometry reader does to the player's picture: the Phong board and the raster row on their mirror wire.
+add_executable(phong_stuck_reader_test tests/phong_stuck_reader_test.cpp module_library/source/tools/house/phong_board.cpp
+  module_library/source/tools/archive_refinement_candidates.cpp)
+target_include_directories(phong_stuck_reader_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
+target_link_libraries(phong_stuck_reader_test PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
+target_compile_features(phong_stuck_reader_test PRIVATE cxx_std_20)
+target_compile_definitions(phong_stuck_reader_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN STUDIO_MACHINE_ROW)
+add_test(NAME phong_stuck_reader_test COMMAND phong_stuck_reader_test)
 
 add_executable(sheet_motion_controls_test tests/sheet_motion_controls_test.cpp
   module_library/source/tools/house/board_timing_card.cpp module_library/source/tools/house/board_controls.cpp

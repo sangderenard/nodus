@@ -305,6 +305,11 @@ int gp_plugin_build_module_and_load(const char* module_src,
                 (release_dir / "libcanvas_tables.dylib").generic_string()
             };
             for (const auto& lib_path : candidate_libs) {
+                // A Windows import library names a DLL. A link of canvas_tables that failed leaves the .lib without
+                // it, and a row linked to that compiles and then cannot load: the static library below serves instead.
+                const std::filesystem::path lib(lib_path);
+                if (lib.extension() == ".lib" && !std::filesystem::exists(std::filesystem::path(lib).replace_extension(".dll")))
+                    continue;
                 if (std::filesystem::exists(lib_path)) {
                     cm << "target_link_libraries(" << module_name << " PRIVATE \"" << lib_path << "\")\n";
                     break;
