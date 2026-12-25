@@ -1387,12 +1387,13 @@ void cable_avatar_learning(HouseBuild& h) {
             throw std::runtime_error("Invalid avatar learning carrier");
         const auto control = "@" + owner + "/game controls.avatar_policy:";
         const auto register_port = "@" + map + "/" + map_chip + ".house_map:" + identity;
+        // Each keeps its newest: a player that is switched off takes nothing, and must not hold up the map's hits.
         h.cable(register_port + " map observation > " + control + "map observation",
-                "bytes 8 slots 4 type abstract-tensor dtype 2 empty skip");
+                "bytes 8 slots 4 keep 4 type abstract-tensor dtype 2 empty skip");
         h.cable(register_port + " hit feedback > " + control + "avatar hit feedback",
-                "bytes " + std::to_string(sizeof(studio::machines::AvatarHitFeedback)) + " slots 8 empty skip");
+                "bytes " + std::to_string(sizeof(studio::machines::AvatarHitFeedback)) + " slots 8 keep 8 empty skip");
         h.cable(walk + identity + " observation > " + control + "walker observation",
-                "bytes " + std::to_string(sizeof(studio::ActorWalkObservation)) + " slots 2 empty skip");
+                "bytes " + std::to_string(sizeof(studio::ActorWalkObservation)) + " slots 2 keep 2 empty skip");
         h.cable(control + "actor order > " + walk + identity + " order",
                 "bytes " + std::to_string(sizeof(studio::WalkOrder)) + " slots 1 empty skip");
         h.cable(walk + identity + " receipt > " + control + "actor receipt",

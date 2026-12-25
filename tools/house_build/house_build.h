@@ -125,6 +125,8 @@ inline constexpr char kPowerBoardFields[] = "field powered int64 1\nfield boot i
 // was_on: the latch starts as one that was on when its supply was lost, so in mode 2 it comes on by itself once the
 // supply is good; without it a mode 1 or 2 latch stays off until its switch is pressed.
 Bytes latch_settings(std::uint32_t mode, double on_volts, double off_volts, std::uint32_t good_turns, bool was_on = false);
+Bytes on_mains();                      // a latch with a supply: on at 85 V, off below 60 V, after two turns of good supply
+Bytes switch_settings(bool closed);    // a rear rocker's contact on the power board, above the latch (power_switch.cpp)
 // A machine's rear rocker: the face_control records of machine "power" on the placement `owner`, whose action is the
 // position the rocker starts in ("on" or "off"). Nothing when the machine has no rocker; else whether it starts ON.
 std::optional<bool> rear_rocker(const HouseBuild&, const std::string& owner);

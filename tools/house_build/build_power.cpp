@@ -611,9 +611,10 @@ void lay_house_power(HouseBuild& h, const Backbone& bb, const GeneratorSeat& gen
     // The sheet machines and panel-order server have mains-fed power boards. Their old power
     // connection used their exact rack outlet when present, else the receptacle branch in their room.
     std::vector<HousePowerDelivery> board_deliveries;
-    for (const char* key : {"map_sheet_motion","map_panel_order","map_freight_board","map_hal_panel","map_resident_rack"})
+    for (const char* key : {"map_sheet_motion","map_panel_order","map_freight_board","map_hal_panel","map_resident_rack","map_avatar_learning"})
         for (auto& line : h.lines_of(key)) {
             HousePowerDelivery delivery;
+            if (std::string_view(key)=="map_avatar_learning") quoted_word(line);   // the player's name, then its carrier
             delivery.board=quoted_word(line);
             const auto owner=delivery.board.substr(0,delivery.board.rfind('/'));
             for (const auto& rack : whole.racks)

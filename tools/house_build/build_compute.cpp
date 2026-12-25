@@ -194,6 +194,7 @@ struct Row {
 struct Layout {
     int inputs = 0, outputs = 0;      // an Input row of `inputs` contacts first, an Output row of `outputs` last
     std::vector<Row> bios, work;
+    std::optional<bool> rocker;       // on the mains behind a rear rocker, which starts closed or open; none: always on
 };
 // The power latch of a compute board: always on (the rack's boards are fed from the rack itself).
 Bytes board_latch() { return latch_settings(3, 1., 0., 1); }
@@ -227,7 +228,8 @@ template <class T> Row row_of(const std::string& tool, const T& settings) { retu
 // index of the first work row (where the machine's own rows begin: row ports are pin(row, p) from it).
 int lay(HouseBuild& h, NodusHeadlessGraph* g, int table, const Layout& spec) {
     std::vector<Row> rows;
-    rows.push_back({"power_latch", board_latch()});
+    if (spec.rocker) rows.push_back({"power_switch", switch_settings(*spec.rocker)});
+    rows.push_back({"power_latch", spec.rocker ? on_mains() : board_latch()});
     rows.push_back(flow(h, "flow_break", "powered", 0));
     rows.push_back(flow(h, "flow_if", "boot", 1));
     for (const auto& r : spec.bios) rows.push_back(r);
@@ -251,7 +253,7 @@ int lay(HouseBuild& h, NodusHeadlessGraph* g, int table, const Layout& spec) {
         if (!rows[i].settings.empty() &&
             !nodus_headless_set_row_state(g, table, base + static_cast<int>(i), rows[i].settings.data(), rows[i].settings.size()))
             throw std::runtime_error("The row " + rows[i].tool + " refused its settings");
-    return base + 4 + static_cast<int>(spec.bios.size());
+    return base + (spec.rocker ? 5 : 4) + static_cast<int>(spec.bios.size());
 }
 
 // A table (class, rows) on a canvas.
@@ -2641,6 +2643,7 @@ void lay_avatar_learning(HouseBuild& h,Kinds& kinds) {
         const std::string policy=owner+"/game controls";
         AvatarPolicySettings policy_settings{identity};policy_settings.training=reward_kernel.has_value();
         Layout spec;spec.work.push_back(row_of("avatar_policy",policy_settings));
+        spec.rocker=rear_rocker(h,owner_of(owner));
         int first{};
         const int adapter=board(h,canvas,policy,cls("AvatarPolicy"),spec,&first);
         const int inference=nodus::machine::machine_contact(design,"inference_observation");
