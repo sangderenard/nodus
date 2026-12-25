@@ -121,18 +121,18 @@ void assigned_work_ticket() {
         [](ITool* row){delete row;});};
     check(registry.register_tool(std::move(entry)),"register the native ticket fixture");
     const auto execute=[&](GpuWorkRowTool& worker,std::uint64_t adapter,std::uint64_t mask) {
-        const std::uint64_t shape[]{1,10};
+        const std::uint64_t shape[]{1,nodus::gpu::VolunteerSlots::kWords};
         const auto batch=nodus_tensor_create(NODUS_DTYPE_U64,2,shape);
-        const std::array<std::uint64_t,10> work{7,31,4001,1,99,0,1,42,adapter,mask};
+        const std::array<std::uint64_t,nodus::gpu::VolunteerSlots::kWords> work{nodus::gpu::VolunteerSlots::kWork,31,4001,1,99,0,1,42,0,adapter,mask};
         nodus_tensor_write(batch,0,work.data(),sizeof(work));
         RawStackFrame frame{};
         raw_stack_init_frame(frame,4096);
         raw_stack_push_abstract_tensor(frame,{batch});
         ToolStackContext context{};context.stack.raw=&frame;
         worker.execute_stack(context);
-        std::array<std::uint64_t,10> receipt{};
+        std::array<std::uint64_t,nodus::gpu::VolunteerSlots::kWords> receipt{};
         nodus_tensor_read(batch,0,receipt.data(),sizeof(receipt));
-        check(context.succeeded && receipt[0]==9 && receipt[5]==99,"assigned work preserves the original receipt slot");
+        check(context.succeeded && receipt[0]==nodus::gpu::VolunteerSlots::kReceipt && receipt[5]==99,"assigned work preserves the original receipt slot");
         nodus::tensors::AbstractTensorHandle handle{};
         raw_stack_pop_abstract_tensor(frame,handle);
         nodus_tensor_destroy(batch);
@@ -223,7 +223,7 @@ void linked_volunteer() {
         tool.execute_stack(context);
         raw_stack_free_mask(frame);if(frame.backend)gp_mem_backend_release(frame.backend);
     };
-    const std::uint64_t batch_shape[]{1,10},ticket_shape[]{7};
+    const std::uint64_t batch_shape[]{1,nodus::gpu::VolunteerSlots::kWords},ticket_shape[]{7};
     pins.waiting[0].push_back(nodus_tensor_create(NODUS_DTYPE_U64,2,batch_shape));
     const auto ticket=nodus_tensor_create(NODUS_DTYPE_U64,1,ticket_shape);
     const std::array<std::uint64_t,7> order{kCard,kAddress,1,work_id,0,0,program};
@@ -264,9 +264,9 @@ void linked_volunteer() {
     check(pins.work.size()==1 && library.cycle_counts().queued==1,"departed remote program does not block independent local work");
     if(!pins.work.empty()) {
         const auto batch=pins.work.front();pins.work.pop_front();
-        std::array<std::uint64_t,10> words{};nodus_tensor_read(batch,0,words.data(),sizeof(words));
-        check(words[0]==7 && words[4]==work_id+2 && words[6]==Library::kCpuTarget,"local work keeps its eligible program and target");
-        words={9,0,Library::kCpuTarget,1,100,work_id+2,kAddress,0,100,1};
+        std::array<std::uint64_t,nodus::gpu::VolunteerSlots::kWords> words{};nodus_tensor_read(batch,0,words.data(),sizeof(words));
+        check(words[0]==nodus::gpu::VolunteerSlots::kWork && words[4]==work_id+2 && words[6]==Library::kCpuTarget,"local work keeps its eligible program and target");
+        words={nodus::gpu::VolunteerSlots::kReceipt,0,Library::kCpuTarget,1,100,work_id+2,kAddress,0,100,1};
         nodus_tensor_write(batch,0,words.data(),sizeof(words));run(library,batch,true);
         check(pins.settled.size()==1 && pins.settled.front()[2]==work_id+2 && library.cycle_counts().queued==1,
               "local receipt settles while remote work remains retained");
@@ -539,7 +539,7 @@ int main() {
         library->configure_program_targets({{program,{Library::kCpuTarget}}});
         pins.settled_pin=library->settled_pin();
         pins.worker_pin=2;
-        const std::uint64_t batch_shape[]{1,10};
+        const std::uint64_t batch_shape[]{1,nodus::gpu::VolunteerSlots::kWords};
         pins.waiting[0].push_back(nodus_tensor_create(NODUS_DTYPE_U64,2,batch_shape));
         const std::uint64_t ticket_shape[]{7};
         const auto ticket=nodus_tensor_create(NODUS_DTYPE_U64,1,ticket_shape);
@@ -549,16 +549,16 @@ int main() {
         check(pins.work.size()==1,"library selects the placed CPU worker for its program");
         if(!pins.work.empty()){
             const auto batch=pins.work.front();pins.work.pop_front();
-            std::array<std::uint64_t,10> words{};
+            std::array<std::uint64_t,nodus::gpu::VolunteerSlots::kWords> words{};
             nodus_tensor_read(batch,0,words.data(),sizeof(words));
             auto loan=library->borrow_cpu_region(kCard,kAddress,3,2);
             const std::uint8_t expected[]{17,18};
-            check(words[0]==7 && words[4]==work_id && words[6]==Library::kCpuTarget &&
-                  words[7]==program && !words[8] && !words[9] && loan && loan.bytes()==2 &&
+            check(words[0]==nodus::gpu::VolunteerSlots::kWork && words[4]==work_id && words[6]==Library::kCpuTarget &&
+                  words[7]==program && !words[8] && !words[9] && !words[10] && loan && loan.bytes()==2 &&
                   std::memcmp(loan.data(),expected,sizeof(expected))==0,
                   "the dispatched eligible work reads exactly the preceding slice");
             loan=Library::CpuLoan{};
-            words={9,0,Library::kCpuTarget,1,100,work_id,kAddress,10,90,1};
+            words={nodus::gpu::VolunteerSlots::kReceipt,0,Library::kCpuTarget,1,100,work_id,kAddress,10,90,1};
             nodus_tensor_write(batch,0,words.data(),sizeof(words));
             run({batch});
             const auto observed=library->work_performance(Library::ExecutionApi::Volunteer,
@@ -576,7 +576,7 @@ int main() {
         library->configure_program_targets({{program,{remote}}});
         pins.settled_pin=library->settled_pin();pins.worker_pin=2;
         pins.settled.clear();
-        const std::uint64_t batch_shape[]{1,10};
+        const std::uint64_t batch_shape[]{1,nodus::gpu::VolunteerSlots::kWords};
         const std::uint64_t ticket_shape[]{7};
         pins.waiting[0].push_back(nodus_tensor_create(NODUS_DTYPE_U64,2,batch_shape));
         const auto ticket=nodus_tensor_create(NODUS_DTYPE_U64,1,ticket_shape);
@@ -590,18 +590,18 @@ int main() {
         check(pins.work.size()==1,"enrolled remote volunteer takes an ordinary library batch");
         if(!pins.work.empty()) {
             const auto batch=pins.work.front();pins.work.pop_front();
-            std::array<std::uint64_t,10> words{};
+            std::array<std::uint64_t,nodus::gpu::VolunteerSlots::kWords> words{};
             nodus_tensor_read(batch,0,words.data(),sizeof(words));
-            check(words[0]==7 && words[4]==work_id && words[6]==remote && words[7]==program && !words[8] && !words[9],
+            check(words[0]==nodus::gpu::VolunteerSlots::kWork && words[4]==work_id && words[6]==remote && words[7]==program && !words[8] && !words[9] && !words[10],
                   "remote batch carries exact program and no local adapter declaration");
-            words={9,0,remote-1,1,UINT64_MAX,work_id,kAddress+1,0,0,1};
+            words={nodus::gpu::VolunteerSlots::kReceipt,0,remote-1,1,UINT64_MAX,work_id,kAddress+1,0,0,1};
             nodus_tensor_write(batch,0,words.data(),sizeof(words));
             run({batch});
             check(pins.settled.empty() && library->cycle_counts().outstanding==1,
                   "unrelated remote result cannot settle the assigned address");
             if(!pins.work.empty()) {
                 const auto next=pins.work.front();pins.work.pop_front();
-                words={9,0,remote-1,1,UINT64_MAX,work_id,kAddress,0,0,1};
+                words={nodus::gpu::VolunteerSlots::kReceipt,0,remote-1,1,UINT64_MAX,work_id,kAddress,0,0,1};
                 nodus_tensor_write(next,0,words.data(),sizeof(words));
                 run({next});
                 const auto observed=library->work_performance(Library::ExecutionApi::Volunteer,remote-1,program,1);

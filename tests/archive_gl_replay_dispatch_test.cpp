@@ -1,6 +1,7 @@
 #include "house/archive_gl_replay_dispatch.h"
 #include "house/archive_variant_result.h"
 #include "tensor_state_library_tool.h"
+#include "gpu_work_row_tool.h"
 #include "value_types.h"
 #ifdef NDEBUG
 #undef NDEBUG
@@ -114,16 +115,16 @@ int main() {
         assert(ticket[0]==card && ticket[1]==address && ticket[3]==generation && !ticket[5] && ticket[6]==program);
         pins.run(*dispatch);
         assert(pins.outputs[1].empty() && pins.outputs[3].empty());
-        const std::uint64_t shape[]{1,10};
+        const std::uint64_t shape[]{1,nodus::gpu::VolunteerSlots::kWords};
         native.send(0,nodus_tensor_create(NODUS_DTYPE_U64,2,shape));
         library_run(work);
         const auto batch=native.take<std::uint64_t>(2);
-        std::array<std::uint64_t,10> slot{};
+        std::array<std::uint64_t,nodus::gpu::VolunteerSlots::kWords> slot{};
         assert(nodus_tensor_read(batch,0,slot.data(),sizeof(slot))==sizeof(slot));
-        assert(slot[0]==7 && slot[4]==generation && slot[6]==Library::kCpuTarget && slot[7]==program);
+        assert(slot[0]==nodus::gpu::VolunteerSlots::kWork && slot[4]==generation && slot[6]==Library::kCpuTarget && slot[7]==program);
         if(before_receipt)before_receipt();
         // CPU fixture supplies a regular worker receipt, not a real GL identity.
-        slot={9,status,Library::kCpuTarget,1,10,generation,address,0,10,status?0ull:1ull};
+        slot={nodus::gpu::VolunteerSlots::kReceipt,status,Library::kCpuTarget,1,10,generation,address,0,10,status?0ull:1ull};
         assert(nodus_tensor_write(batch,0,slot.data(),sizeof(slot))==sizeof(slot));
         library_run(batch);
         const auto done=native.take<Library::Settled>(archive_pin);
