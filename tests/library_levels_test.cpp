@@ -16,6 +16,10 @@
 //     again, and one passed over for another gets orders again; without looking neither happens
 //   8 the workers a batch goes to are chosen the same way: one not yet measured is tried with one order while a measured
 //     one has room, waiting behind others is not counted twice, and one passed over is looked at again
+//   9 a program that travels in batches and has levels is cut by the same numbers: the level goes out in the slot, its
+//     time is kept under the level the receipt says it ran at, a budget cuts it and looking again brings it back whole
+//  10 the work row hands its job the level and says in the receipt what the job answered; a job that knows no levels
+//     is said to have run the order whole
 #include "nodus_work_records.h"   // first: winsock2.h before windows.h
 #include "law_worker.h"
 #include "gpu_work_row_tool.h"
@@ -198,9 +202,18 @@ struct Batches {
     Library library;
     std::deque<uint64_t> out;     // batches that left for a worker
     int settled = 0;
+    std::array<uint64_t, 4> takes{1, 1, 1, 1};   // ns the played worker says an order took it, by the level it ran at
+    bool strips = true;                          // false: it runs everything whole and says so
+    std::vector<uint64_t> levels;                // the level each order left at
+    std::vector<Library::WorkerState> said;      // what left on the workers port
     static int32_t publish(void* host, int32_t pin, const void* data, size_t bytes) {
         auto& me = *static_cast<Batches*>(host);
         if (pin == me.library.settled_pin()) { ++me.settled; return 1; }
+        if (pin == me.library.workers_pin()) {
+            me.said.emplace_back();
+            std::memcpy(&me.said.back(), data, sizeof(Library::WorkerState));
+            return bytes == sizeof(Library::WorkerState);
+        }
         if (bytes != sizeof(uint64_t) || pin < 1 || pin > 3) return 0;
         uint64_t token = 0;
         std::memcpy(&token, data, bytes);
@@ -228,10 +241,10 @@ struct Batches {
         if (frame.backend) gp_mem_backend_release(frame.backend);
     }
     // `count` orders of `program` given at once and all answered at once: the worker each went to.
-    std::vector<uint64_t> give(uint64_t first, int count, uint64_t target, uint64_t program) {
+    std::vector<uint64_t> give(uint64_t first, int count, uint64_t target, uint64_t program, uint64_t allowed = 0) {
         std::vector<uint64_t> orders, went;
         for (int k = 0; k < count; ++k) {
-            const uint64_t shape[1] = {8}, words[8] = {kCard, kBase, 1, first + uint64_t(k), 0, target, program, 0};
+            const uint64_t shape[1] = {8}, words[8] = {kCard, kBase, 1, first + uint64_t(k), 0, target, program, allowed};
             orders.push_back(nodus_tensor_create(NODUS_DTYPE_U64, 1, shape));
             nodus_tensor_write(orders.back(), 0, words, sizeof(words));
         }
@@ -245,7 +258,9 @@ struct Batches {
                 if (words[s] != Slots::kWork) continue;
                 const uint64_t to = words[s + 6], id = words[s + 4];
                 went.push_back(to);
-                const std::array<uint64_t, Slots::kWords> receipt{Slots::kReceipt, 0, to == kCpu ? kCpu : to - 1, 1, 1, id, kBase, 0, 0, 1};
+                levels.push_back(words[s + Slots::kLevel]);
+                const uint64_t ran = strips ? levels.back() : 0;
+                const std::array<uint64_t, Slots::kWords> receipt{Slots::kReceipt, 0, to == kCpu ? kCpu : to - 1, 1, takes[ran & 3], id, kBase, 0, takes[ran & 3], 1, ran};
                 std::copy(receipt.begin(), receipt.end(), words.begin() + std::ptrdiff_t(s));
             }
             nodus_tensor_write(batch, 0, words.data(), sizeof(words));
@@ -540,6 +555,124 @@ int main(int argc, char** argv) {
         CHECK(rig.give(50, 1, 0, kOld) == Went{kLane});
         CHECK(!rig.library.cycle_counts().queued && !rig.library.cycle_counts().outstanding && !rig.library.cycle_counts().failed && rig.out.empty());
         rig.library.shutdown();
+    }
+    {
+        // 9: levels of a program that travels in batches.
+        constexpr uint64_t kStrip = 0x91, kTimed = 0x92, kStubborn = 0x93, kPlain = 0x94, kMs = 1000000;
+        using Api = Library::ExecutionApi;
+        using Levels = std::vector<uint64_t>;
+        Batches rig;
+        rig.library.configure(64ull << 20, {}, false);
+        rig.library.configure_worker_ports({kCpu, kLane});
+        rig.library.configure_program_targets({{kStrip, {kCpu}}, {kTimed, {kCpu}}, {kStubborn, {kCpu}}, {kPlain, {kCpu}}});
+        CHECK(!rig.library.configure_program_levels({{kStrip, 65}}) && !rig.library.configure_program_levels({{0, 2}}) &&
+              rig.library.workers_pin() < 0 && !rig.library.set_level(kStrip, 1));
+        const int32_t ports = rig.library.row_port_count();
+        CHECK(rig.library.configure_program_levels({{kStrip, 2}, {kTimed, 2}, {kStubborn, 2}}));
+        CHECK(rig.library.workers_pin() == ports && rig.library.row_port_count() == ports + 1);
+        rig.library.initialize({});
+        uint64_t next = 1;
+        const auto send = [&](int count, uint64_t program, uint64_t allowed) {
+            rig.levels.clear();
+            for (int k = 0; k < count; ++k) CHECK(rig.give(next++, 1, 0, program, allowed).size() == 1);
+            return rig.levels;
+        };
+        // The Level number: no further than the order allows or the program has; a program with no levels is never cut.
+        CHECK(send(1, kStrip, 2) == Levels{0});
+        CHECK(rig.library.set_level(kStrip, 1) && send(1, kStrip, 2) == Levels{1} && send(1, kStrip, 0) == Levels{0});
+        CHECK(rig.library.set_level(kStrip, 9) && send(1, kStrip, 9) == Levels{2} && send(1, kStrip, 1) == Levels{1});
+        CHECK(!rig.library.set_level(kPlain, 1) && !rig.library.set_budget(kPlain, kMs) && send(1, kPlain, 2) == Levels{0});
+        CHECK(rig.said.size() == 5 && rig.said[3].target == kCpu && rig.said[3].program == kStrip && rig.said[3].level == 2 &&
+              rig.said[3].samples == 1 && rig.said[3].level_now == 9);
+
+        // A budget: whole takes 50 ms, level 1 30 and level 2 10, and 20 are allowed. Each level is tried before the next.
+        CHECK(rig.library.set_route(0, Library::RouteNumber::LookAgain, 0) && rig.library.set_budget(kTimed, 20 * kMs));
+        rig.takes = {50 * kMs, 30 * kMs, 10 * kMs, 10 * kMs};
+        CHECK(send(6, kTimed, 2) == (Levels{0, 1, 2, 2, 2, 2}) && send(2, kTimed, 1) == (Levels{1, 1}) && send(1, kTimed, 0) == Levels{0});
+        const auto whole = rig.library.work_performance(Api::Volunteer, kCpu, kTimed, 1);
+        const auto deep = rig.library.work_performance(Api::Volunteer, kCpu, kTimed, 1, 2);
+        CHECK(whole && whole->samples == 2 && whole->alone_ns >= 50 * kMs && deep && deep->samples == 4 && deep->alone_ns < 20 * kMs);
+        // It is quick again: found by looking, one level at a time, and then its orders leave whole.
+        rig.takes = {1, 1, 1, 1};
+        CHECK(send(6, kTimed, 2) == (Levels{2, 2, 2, 2, 2, 2}));
+        CHECK(rig.library.set_route(0, Library::RouteNumber::LookAgain, 4));
+        CHECK(send(8, kTimed, 2) == (Levels{1, 1, 1, 1, 1, 0, 0, 0}));
+
+        // A worker that cannot strip says it ran them whole, and that is where their time is kept.
+        rig.strips = false;
+        rig.takes = {50 * kMs, 1, 1, 1};
+        CHECK(rig.library.set_route(0, Library::RouteNumber::LookAgain, 0) && rig.library.set_budget(kStubborn, 20 * kMs));
+        CHECK(send(4, kStubborn, 2) == (Levels{0, 1, 1, 1}));
+        const auto stubborn = rig.library.work_performance(Api::Volunteer, kCpu, kStubborn, 1);
+        CHECK(stubborn && stubborn->samples == 4 && !rig.library.work_performance(Api::Volunteer, kCpu, kStubborn, 1, 1));
+
+        // The levels are saved with the row.
+        MemoryOutputArchive saved, again;
+        uint32_t version = 0;
+        CHECK(rig.library.serialize(saved) && saved.bytes.size() >= 8);
+        if (saved.bytes.size() >= 8) std::memcpy(&version, saved.bytes.data() + 4, sizeof(version));
+        Library reopened;
+        MemoryInputArchive in(saved.bytes);
+        CHECK(version == 8 && reopened.deserialize(in) && reopened.serialize(again) && again.bytes == saved.bytes &&
+              reopened.level_now(kStrip) == 9 && reopened.budget_now(kTimed) == 20 * kMs && reopened.workers_pin() == ports);
+        CHECK(!rig.library.cycle_counts().queued && !rig.library.cycle_counts().outstanding && !rig.library.cycle_counts().failed && rig.out.empty());
+        rig.library.shutdown();
+    }
+    {
+        // 10: the work row, with a job that has a port of its own and so runs in this pass.
+        using Slots = nodus::gpu::VolunteerSlots;
+        struct Job final : ITool {
+            std::vector<uint64_t> ticket;
+            bool knows = true;
+            const char* id_cstr() const noexcept override { return "level_job"; }
+            const char* name_cstr() const noexcept override { return "level job"; }
+            ToolCaps caps() const override { return ToolCaps::None; }
+            int32_t port_count() const override { return 0; }
+            ToolPortSpec port_spec(int32_t) const override { return {}; }
+            int32_t row_port_count() const override { return 1; }
+            void initialize(const ToolInitContext&) override {}
+            void shutdown() override {}
+            void tick(double, HostAPI&) override {}
+            void render(RenderContext&) override {}
+            void execute_stack(ToolStackContext& context) override {
+                context.succeeded = true;
+                nodus::tensors::AbstractTensorHandle in{};
+                if (!raw_stack_pop_abstract_tensor(*context.stack.raw, in)) return;
+                NodusTensorDesc desc{};
+                nodus_tensor_describe(in.id, &desc);
+                ticket.assign(size_t(desc.shape[0]), 0);
+                nodus_tensor_read(in.id, 0, ticket.data(), ticket.size() * sizeof(uint64_t));
+                const uint64_t asked = ticket.size() == 8 ? ticket[7] : 0;
+                const uint64_t receipt[10] = {0, 0, 1, 5, ticket[3], ticket[1], 0, 5, 1, asked}, shape[1] = {knows && asked ? 10ull : 9ull};
+                const uint64_t out = nodus_tensor_create(NODUS_DTYPE_U64, 1, shape);
+                nodus_tensor_write(out, 0, receipt, shape[0] * sizeof(uint64_t));
+                raw_stack_push_abstract_tensor(*context.stack.raw, {out});
+            }
+        } job;
+        nodus::gpu::GpuWorkRowTool row("level_work", nodus::gpu::GpuWorkRowTool::JobRow(&job, [](ITool*) {}), 1, 7, 4);
+        row.initialize({});
+        const auto pass = [&](uint64_t level) {
+            std::array<uint64_t, 2 * Slots::kWords> words{Slots::kWork, kCard, kBase, 1, 11, 0, 1, 7, level, 0xabc, 1};
+            const uint64_t shape[2] = {2, Slots::kWords}, batch = nodus_tensor_create(NODUS_DTYPE_U64, 2, shape);
+            nodus_tensor_write(batch, 0, words.data(), sizeof(words));
+            RawStackFrame frame{};
+            raw_stack_init_frame(frame, 4096);
+            raw_stack_push_abstract_tensor(frame, {batch});
+            ToolStackContext context{};
+            context.stack.raw = &frame;
+            row.execute_stack(context);
+            nodus_tensor_read(batch, 0, words.data(), sizeof(words));
+            nodus_tensor_destroy(batch);
+            raw_stack_free_mask(frame);
+            if (frame.backend) gp_mem_backend_release(frame.backend);
+            CHECK(words[0] == Slots::kReceipt && words[5] == 11 && words[9] == 1);
+            return words[10];
+        };
+        CHECK(pass(0) == 0 && job.ticket == (std::vector<uint64_t>{kCard, kBase, 1, 11}));
+        CHECK(pass(2) == 2 && job.ticket == (std::vector<uint64_t>{kCard, kBase, 1, 11, 0, 0, 0, 2}));
+        job.knows = false;
+        CHECK(pass(2) == 0);
+        row.shutdown();
     }
     {
         // 5: a library whose laws list no level and whose numbers are as built is saved as the version it was.
