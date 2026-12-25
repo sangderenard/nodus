@@ -147,7 +147,7 @@ public:
                     else break;
                     if(object_request_) {
                         request_={object_request_->ticket,object_request_->room,-1,object_request_->source_node};
-                        if(!object_request_->source_node || !request_ready()) {
+                        if((!object_request_->source_node&&object_request_->object<0) || !request_ready()) {
                             send(5,blocked_result());
                             break;
                         }

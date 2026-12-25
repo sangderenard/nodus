@@ -427,7 +427,7 @@ class RemoteTransportTest(unittest.TestCase):
             # The retained-map admission is exercised by its own native
             # packet fixture; this test begins with a verified source node.
             transport.recording_route=lambda ticket:(ticket==71,None)
-            sender=DataPort(dict(port=18770,bytes=48,slots=4,outgoing=False))
+            sender=DataPort(dict(port=18770,bytes=56,slots=4,outgoing=False))
             receiver=DataPort(dict(port=18771,bytes=4,slots=1,outgoing=True))
             sender.socket=receiver.socket=object()
             receiver.received_this_connection=True
@@ -449,13 +449,24 @@ class RemoteTransportTest(unittest.TestCase):
                 response=connection.getresponse()
                 self.assertEqual(response.status,409)
                 response.read()
+                named={"ticket":93,"source_node":0,"room":3,"object":7}
+                connection.request("POST","/api/object_decisions",json.dumps(named))
+                response=connection.getresponse()
+                self.assertEqual(response.status,202)
+                response.read()
+                self.assertEqual(transport.requests[93],(3,-1,0,"object",7))
+                for bad in ({"object":-1},{"object":True},{"object":None,"side":0,"direction":[0.,0.,1.]}):
+                    connection.request("POST","/api/object_decisions",json.dumps({**named,"ticket":94,**bad}))
+                    response=connection.getresponse()
+                    self.assertEqual(response.status,400)
+                    response.read()
                 body["ticket"]=92
                 body["direction"]=[0.,0.,2.]
                 connection.request("POST","/api/object_decisions",json.dumps(body))
                 response=connection.getresponse()
                 self.assertEqual(response.status,400)
                 response.read()
-                self.assertEqual(len(sender.pending),1)
+                self.assertEqual(len(sender.pending),2)
             finally:
                 connection.close()
                 server.shutdown()

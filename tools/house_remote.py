@@ -29,6 +29,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import house_graph
+import house_objects
 import house_photos
 import house_kits
 import house_rows
@@ -147,7 +148,7 @@ def decode_browser_preview_grant(packet):
         "control_path":"/ws/link/studio-preview/control","bulk_path":"/ws/link/studio-preview/bulk",
         "control_ticket":base64.b64encode(control).decode("ascii") if accepted else "",
         "bulk_ticket":base64.b64encode(bulk).decode("ascii") if accepted else ""}
-OBJECT_REQUEST = struct.Struct("<QQiI3d")
+OBJECT_REQUEST = struct.Struct("<QQiI3diI")       # ... direction of a click, or the number of a listed object (else -1)
 RESULT = struct.Struct("<QiiIiQQIIII")
 WALK_ORDER = struct.Struct("<qq4d")
 WALK_RECEIPT = struct.Struct("<qq")
@@ -552,7 +553,9 @@ class GraphTransport:
                 result["video"] = f"/api/video/{ticket}"
                 result["frame_url"] = f"/api/frames/{ticket}/"
                 request = (result["request_room"], result["request_portal"],result.get("source_node",0))
-                if result.get("object_ray") is not None:
+                if result.get("object_index") is not None:
+                    request+= ("object",result["object_index"])
+                elif result.get("object_ray") is not None:
                     request+= (result["object_side"],tuple(result["object_ray"]))
                 self.results[ticket] = result
                 self.requests[ticket] = request
@@ -720,12 +723,12 @@ class GraphTransport:
             self.room_answers[ticket]=None
             return True
 
-    def submit_object(self,ticket,room,source,side,direction):
+    def submit_object(self,ticket,room,source,side,direction,listed=None):
         with self.lock:
-            request=(room,-1,source,side,tuple(direction))
+            request=(room,-1,source,side,tuple(direction)) if listed is None else (room,-1,source,"object",listed)
             prior=self.requests.get(ticket)
             if prior is not None:return 202 if prior==request else 409
-            if not self.publish("object_decision",OBJECT_REQUEST.pack(ticket,source,room,side,*direction)):
+            if not self.publish("object_decision",OBJECT_REQUEST.pack(ticket,source,room,side,*direction,-1 if listed is None else listed,0)):
                 return 503
             self.requests[ticket]=request
             self.results[ticket]=None
@@ -782,6 +785,7 @@ def handler_for(transport, recordings, public_game=False, inspector=None, map_pa
     decode_lock = threading.Lock()
 
     photos = house_photos.Album(recordings.parent / "photos", map_path)
+    objects = house_objects.read(map_path)
 
     def recording_route(ticket):
         lookup = getattr(transport, "recording_route", None)
@@ -876,7 +880,7 @@ def handler_for(transport, recordings, public_game=False, inspector=None, map_pa
         manifest=path.parent/"decision.json"
         if manifest.is_file():
             receipt=json.loads(manifest.read_text())
-            result={**result,**{key:receipt[key] for key in ("source_node","object","object_side","object_ray","arrival_direction") if key in receipt}}
+            result={**result,**{key:receipt[key] for key in ("source_node","object","object_index","object_side","object_ray","arrival_direction") if key in receipt}}
             compatible, recorded_labels = recording_route(result["ticket"])
             result={**result,"archive_compatible":compatible}
             if not compatible:
@@ -1081,16 +1085,20 @@ def handler_for(transport, recordings, public_game=False, inspector=None, map_pa
                     length=int(self.headers.get("Content-Length","0"))
                     if not 0<length<=1024:raise ValueError()
                     body=json.loads(self.rfile.read(length))
-                    ticket,source,room,side,direction=body["ticket"],body["source_node"],body["room"],body["side"],body["direction"]
-                    if (type(ticket)!=int or not 0<ticket<2**53 or type(source)!=int or not 0<source<2**53 or
+                    ticket,source,room=body["ticket"],body["source_node"],body["room"]
+                    listed=body.get("object")       # a machine of the object list needs no click, nor a recorded node to click in
+                    if listed is None:side,direction=body["side"],body["direction"]
+                    elif type(listed)==int and 0<=listed<2**31:side,direction=0,(0.,0.,1.)
+                    else:raise ValueError()
+                    if (type(ticket)!=int or not 0<ticket<2**53 or type(source)!=int or not (listed is None)<=source<2**53 or
                         type(room)!=int or not 0<=room<2**31 or type(side)!=int or side not in (0,1) or
                         len(direction)!=3 or any(type(x) not in (float,int) or not math.isfinite(x) for x in direction) or
                         abs(math.hypot(*direction)-1.)>1e-6):raise ValueError()
                 except (ValueError,KeyError,TypeError,OverflowError):
                     return self.json(400,{"error":"Expected a recorded node, room, object side and unit direction"})
-                if not recording_route(source)[0]:
+                if source and not recording_route(source)[0]:
                     return self.json(409,{"error":"Recorded route belongs to a different map layout"})
-                accepted=transport.submit_object(ticket,room,source,side,direction)
+                accepted=transport.submit_object(ticket,room,source,side,direction,listed)
                 if accepted!=202:return self.json(accepted,{"error":"Object request unavailable or conflicting ticket"})
                 return self.json(202,{"ticket":ticket,"result":f"/api/results/{ticket}"})
             if self.path == "/api/environment/clock":
@@ -1261,6 +1269,8 @@ def handler_for(transport, recordings, public_game=False, inspector=None, map_pa
                 return house_rows.serve(self, inspector) if inspector else self.json(404, {"error": "No graph report here"})
             if self.path.split("?", 1)[0] in ("/graph", "/api/graph"):
                 return house_graph.serve(self, inspector) if inspector else self.json(404, {"error": "No graph report here"})
+            if self.path == "/api/objects":
+                return self.json(200, objects)
             if self.path.split("?", 1)[0] == "/api/photos" or self.path.startswith("/api/photos/"):
                 return photos.serve(self)
             if self.path == "/":

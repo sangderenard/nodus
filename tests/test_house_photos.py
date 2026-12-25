@@ -54,6 +54,20 @@ class Photos(unittest.TestCase):
     def test_no_album_yet(self):
         self.assertEqual(house_photos.Album(Path("nowhere-at-all")).photos(), [])
 
+    def test_the_object_list(self):
+        import house_objects
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "map.txt"
+            box = " ".join(["0"] * 12)
+            path.write_text('map_place "lab"\nmap_surface 0 0 0\nmap_place "hall"\nmap_edge "lab_hall" "lab" "hall" 1 2 3\n'
+                            f'photo_subject "lab/rack" "Rack A" "front" {box} 1 5 6 "lab"\n'
+                            f'photo_subject "lab/rack/amp" "amp" "rear" {box} 2 5 6 9 1 ""\n'
+                            f'photo_subject "lab/rack/amp" "amp" "front" {box} 2 5 6 9 1 "lab"\n', encoding="utf-8")
+            house = house_objects.read(path)
+            self.assertEqual((house["rooms"], house["doors"]), (["lab", "hall"], [[0, 1]]))
+            self.assertEqual([(o["object"], o["title"], o["of"], o["side"], o["room"]) for o in house["objects"]],
+                             [(0, "Rack A", "", "front", 0), (2, "amp", "Rack A", "front", 0)])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -45,6 +45,21 @@ class WorkView(unittest.TestCase):
         self.assertEqual(out["photos"], ["r/high", "r/low"])     # top first; the machines instead of the whole rack
         self.assertEqual(out["behind"], ["r"])
 
+    def test_text_finds_machines_and_the_way(self):
+        page = PAGE.read_text(encoding="utf-8")
+        functions = "\n".join(re.search(rf"^  function {name}\(.*?^  }}$", page, re.S | re.M).group(0)
+                              for name in ("objectsNamed", "nextRoom"))
+        plain = re.search(r"^  const plain=.*$", page, re.M).group(0)
+        run = subprocess.run(["node", "-"], capture_output=True, text=True, encoding="utf-8", input=plain + functions + """
+const rooms=['lab','equipment','hall'],o=(object,title,of,room,side='front')=>({object,title,of,room,side,name:`${of}/${title}`});
+const list=[o(0,'server','Rack A',0),o(1,'server','Rack A',0,'rear'),o(2,'server','Rack B',1),o(3,'server clock','Rack B',1),o(4,'Rack A','',0)];
+const said=(text,here)=>objectsNamed(text,list,here,rooms).map(x=>x.object);
+console.log(JSON.stringify({a:said('server',0),b:said('server',2),c:said('Server CLOCK',0),d:said('server rear',0),e:said('rack b clock',0),f:said('teapot',0),g:said('rack a',1),
+ way:[nextRoom(0,3,[[0,1],[1,2],[2,3],[0,4],[4,3]],new Set()),nextRoom(0,3,[[0,1],[1,2],[2,3],[0,4],[4,3]],new Set(['0 4'])),nextRoom(0,3,[[0,1]],new Set()),nextRoom(3,0,[[0,1],[1,3]],new Set())]}));""")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(json.loads(run.stdout), {"a": [0], "b": [0, 2], "c": [3], "d": [1], "e": [3], "f": [], "g": [4],
+                                                  "way": [4, 1, -1, 1]})
+
 
 if __name__ == "__main__":
     unittest.main()
