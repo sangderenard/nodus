@@ -31,8 +31,9 @@ builder in between, outside the house's ticks. From the house's own machine only
                                                                           settings differ
                          {"do": "unfuse", "table": [canvas, table]}        taken apart again
                          {"do": "fused"}                                   the tables that stand for others now
-                         {"do": "itself"[, "on": true | false]}            the house fuses itself, all it can and one group after
-                                                                          another, and keeps what is cheaper (fuse_keeper.cpp);
+                         {"do": "itself"[, "on": true | false[, "set": {"slack": 5}]]}   the house fuses itself, all it can and one
+                                                                          group after another, and keeps what is no worse
+                                                                          (fuse_keeper.cpp, whose numbers "set" changes);
                                                                           without "on" only how that stands
                          {"do": "state"}                                   the build in hand
 """
@@ -216,11 +217,15 @@ class Kits:
         errors = list(dict.fromkeys(line.strip() for line in lines if re.search(r"\berror\b", line, re.I)))
         return "", "\n".join((errors or lines[-20:])[:40])[:8000] or "The build gave no reason"
 
-    def itself(self, on=None):
+    def itself(self, on=None, change=None):
         # Turned on again it keeps what it was set to, and which groups were no gain.
         text = ""
         if on:
             before = self.itself()["settings"]
+            change = {str(k): int(v) for k, v in (change or {}).items()}
+            if unknown := [k for k in change if k not in dict(before) or not dict(before)[k].lstrip("-").isdigit()]:
+                raise Refused(400, f"It has no number called {unknown[0]}")
+            before = [(k, change.get(k, v)) for k, v in before]
             text = "nodus fuse keeper 1\n" + "".join(f"{k} {v}\n" for k, v in before if k not in ("repo", "builder", "now")) + \
                 f"repo {self.repo.as_posix()}\nbuilder {self.builder.as_posix()}\n"
         with self.port() as house:
@@ -321,7 +326,7 @@ class Kits:
         if what == "itself":
             if body.get("on") not in (None, True, False):
                 raise Refused(400, "On, off, or neither to ask")
-            return self.itself(body.get("on"))
+            return self.itself(body.get("on"), body.get("set"))
         if what == "unfuse":
             return self.unfuse(body.get("table"))
         if what == "fused":
