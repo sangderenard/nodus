@@ -442,7 +442,7 @@ class RemoteTransportTest(unittest.TestCase):
                 response=connection.getresponse()
                 self.assertEqual(response.status,202)
                 response.read()
-                self.assertEqual(bytes(sender.pending[0])[8:],OBJECT_REQUEST.pack(91,71,3,1,0.,0.,1.))
+                self.assertEqual(bytes(sender.pending[0])[8:],OBJECT_REQUEST.pack(91,71,3,1,0.,0.,1.,-1,0))
                 self.assertEqual(transport.requests[91],(3,-1,71,1,(0.,0.,1.)))
                 body["side"]=0
                 connection.request("POST","/api/object_decisions",json.dumps(body))
