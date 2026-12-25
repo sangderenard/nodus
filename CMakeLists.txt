@@ -1037,6 +1037,10 @@ target_compile_features(house_rows_test PUBLIC cxx_std_20)
 target_compile_definitions(house_rows_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
 
 # The head's graph view row between a shell and a house that this test plays.
+add_executable(studio_set_test tests/studio_set_test.cpp)
+target_include_directories(studio_set_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
+target_compile_features(studio_set_test PUBLIC cxx_std_20)
+
 add_executable(graph_view_row_test tests/graph_view_row_test.cpp)
 target_include_directories(graph_view_row_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
   ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools/house)
