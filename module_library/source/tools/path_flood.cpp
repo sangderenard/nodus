@@ -1,4 +1,5 @@
 #include "house/path_work.h"
+#include "platform_thread.h"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -37,6 +38,7 @@ class PathFlood final : public ITool {
         return paths::byte_tensor(nodus::link::encode_outputs(out));
     }
     void run() {
+        nodus::platform::yield_to_the_rest();
         for(std::unique_lock lock(mutex_);;) {
             wake_.wait(lock,[&]{return stop_||!pending_.empty();});
             if(stop_)return;

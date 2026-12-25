@@ -4,13 +4,16 @@
 //   3 a second job starts the sums again; a whole job comes back from the row's saved settings; listed places are walked,
 //     from the pin or from a list, and drawn once
 //   4 an order that is not one is answered, not run
-// With a file of the pather row's settings it runs that map instead: path_work_test <settings> <grid> <threads> <out>.
+//   5 a map's own job is walked when its pictures are not held, and not when they are; places come from them, spaced by how
+//     much is walked, never on the rack, the same ones each time, no more than allowed; they are marked in the drawing
+// With a file of the pather row's settings it runs that map instead: path_work_test <settings> <grid> <threads> <folder to draw in>.
 #include "house/path_work.h"
 #undef HOUSE_ROW_PLUGIN
 #define HOUSE_ROW_PLUGIN(row)
 #include "module_library/source/tools/path_orders.cpp"
 #include "module_library/source/tools/path_flood.cpp"
 #include "module_library/source/tools/path_sum.cpp"
+#include "module_library/source/tools/path_places.cpp"
 #include "module_library/source/tools/path_picture.cpp"
 #include "house_row_test_ports.h"
 #include <fstream>
@@ -57,6 +60,26 @@ struct Line3 {
         return all;
     }
 };
+static std::vector<studio::MapPlace> places_of(const std::map<int,paths::Picture>& all,paths::PathPlacesSettings set={},const std::string& drawn={}) {
+    PathPlaces row;MemoryOutputArchive b;CHECK(set.serialize(b));
+    MemoryInputArchive in(b.bytes);CHECK(row.deserialize(in));
+    house_test::Ports wire;wire.available[1]=wire.available[2]=true;
+    const auto send=[&](house_test::Ports& to){for(auto entry:all){entry.second.head.rooms=int(all.size());to.send(0,paths::byte_tensor(paths::bytes_of(entry.second)));}};
+    send(wire);
+    wire.run(row);wire.run(row);
+    CHECK(wire.outputs[1].size()==1&&wire.outputs[2].size()==1);
+    const auto bytes=paths::take_bytes(wire.take<std::uint64_t>(1));
+    std::vector<studio::MapPlace> out(bytes.size()/sizeof(studio::MapPlace));
+    std::memcpy(out.data(),bytes.data(),bytes.size());
+    if(drawn.empty())paths::take_bytes(wire.take<std::uint64_t>(2));
+    else {
+        PathPicture picture;MemoryOutputArchive s;CHECK(paths::PathPictureSettings{drawn}.serialize(s));
+        MemoryInputArchive from(s.bytes);CHECK(picture.deserialize(from));
+        house_test::Ports pin;send(pin);pin.run(picture);pin.run(picture);
+        pin.send(1,wire.take<std::uint64_t>(2));pin.run(picture);picture.shutdown();
+    }
+    return out;
+}
 static double apart(const paths::Picture& a,const paths::Picture& b) {
     if(a.metres.size()!=b.metres.size())return 1e30;
     double worst=0.;for(std::size_t i=0;i<a.metres.size();++i)worst=std::max(worst,double(std::abs(a.metres[i]-b.metres[i])));
@@ -73,7 +96,9 @@ static int real_map(int argc,char** argv) {
     line.a.send(0,job);
     const auto all=line.run(std::size_t(rooms),3000.);
     std::printf("%zu rooms in %.1f s, longest visit of the orders row %.1f ms\n",all.size(),std::chrono::duration<double>(std::chrono::steady_clock::now()-began).count(),line.longest);
-    if(argc>4){std::ofstream out(argv[4],std::ios::binary);for(const auto& entry:all){const auto b=paths::bytes_of(entry.second);const std::uint64_t n=b.size();out.write((const char*)&n,8);out.write((const char*)b.data(),std::streamsize(n));}}
+    const auto placing=std::chrono::steady_clock::now();
+    const auto places=places_of(all,{},argc>4?argv[4]:"");
+    std::printf("%zu places in %.1f s\n",places.size(),std::chrono::duration<double>(std::chrono::steady_clock::now()-placing).count());
     return failures!=0;
 }
 int main(int argc,char** argv) {
@@ -142,6 +167,9 @@ int main(int argc,char** argv) {
         house_test::Ports wire;
         for(const auto& entry:drawn)wire.send(0,paths::byte_tensor(paths::bytes_of(entry.second)));
         for(const auto& entry:first)if(auto p=entry.second;entry.first==0){p.head.ticket=9;wire.send(0,paths::byte_tensor(paths::bytes_of(p)));}
+        const studio::MapPlace mark{studio::map_place_mark|1,1,0,{7.,1.6,1.}};
+        std::vector<std::uint8_t> marks(sizeof(mark));std::memcpy(marks.data(),&mark,sizeof(mark));
+        wire.send(1,paths::byte_tensor(marks));
         wire.run(picture);wire.run(picture);picture.shutdown();
         std::ifstream bmp(home/"walks"/"walks-9-0.bmp",std::ios::binary);
         const std::vector<char> bytes((std::istreambuf_iterator<char>(bmp)),{});
@@ -158,6 +186,42 @@ int main(int argc,char** argv) {
     for(int i=0;i<20;++i)wrong.a.run(wrong.orders);
     CHECK(wrong.a.outputs[2].empty()&&wrong.a.outputs[3].empty());
     std::filesystem::remove_all(home);
+
+    // The map's own job.
+    {
+        const auto own=[&](const std::vector<std::uint8_t>* held) {
+            auto line=std::make_unique<Line3>(card,4);
+            paths::PathOrdersSettings set{"","",card,{0,.45,paths::map_nodes|paths::object_sides|paths::floor_grid}};
+            MemoryOutputArchive b;CHECK(set.serialize(b));MemoryInputArchive in(b.bytes);CHECK(line->orders.deserialize(in));
+            if(held){MemoryInputArchive s(*held);CHECK(line->sum.deserialize(s));}
+            line->c.available[3]=true;line->c.run(line->sum);line->carry(line->c,3,line->a,4);
+            return line;
+        };
+        auto fresh=own(nullptr);
+        const auto all=fresh->run(2);
+        CHECK(all.size()==2&&apart(all.at(0),lab)<1e-5&&all.at(0).head.rooms==2&&all.at(0).head.ticket&1);
+        MemoryOutputArchive kept_sum;CHECK(fresh->sum.serialize(kept_sum));
+        auto again_line=own(&kept_sum.bytes);
+        CHECK(again_line->run(2).size()==2);                       // out of the settings
+        for(int i=0;i<20;++i)again_line->a.run(again_line->orders);
+        CHECK(again_line->a.outputs[2].empty());                   // and nothing is walked for them
+
+        const auto places=places_of(all),same_places=places_of(all);
+        CHECK(places.size()>8&&places.size()<=400&&same_places.size()==places.size()&&!std::memcmp(places.data(),same_places.data(),places.size()*sizeof(studio::MapPlace)));
+        std::set<std::uint64_t> names;
+        double least=1e30,early=0.,late=0.;
+        for(std::size_t i=0;i<places.size();++i) {
+            const auto& p=places[i];
+            names.insert(p.ticket);
+            CHECK((p.ticket&studio::map_place_mark)&&std::abs(p.eye[1]-WalkActor::eye_height)<1e-9&&!WalkState::overlaps(rack,p.eye[0],p.eye[2]));
+            double nearest=1e30;
+            for(std::size_t k=0;k<places.size();++k)if(k!=i&&places[k].room==p.room)nearest=std::min(nearest,std::hypot(places[k].eye[0]-p.eye[0],places[k].eye[2]-p.eye[2]));
+            least=std::min(least,nearest);(i<places.size()/2?early:late)+=nearest;
+        }
+        CHECK(names.size()==places.size()&&least>=1.-1e-9&&late>early);
+        paths::PathPlacesSettings few;few.most=6;
+        CHECK(places_of(all,few).size()<=6&&!places_of(all,few).empty());
+    }
 
     // Not an order.
     nodus::link::WorkItem w;w.id=5;w.definition=1234;

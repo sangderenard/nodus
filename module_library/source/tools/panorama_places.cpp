@@ -1,5 +1,7 @@
 #include "house/panorama_places.h"
 #include "house/archive_node.h"
+#include "house/map_places.h"
+#include "common/tensors/abstraction/tensor_abi.h"
 #include <cstdio>
 #include <deque>
 #include <set>
@@ -24,16 +26,23 @@ public:
         load();
         return true;
     }
-    int32_t row_port_count() const override { return 2; }
+    int32_t row_port_count() const override { return 3; }
     ToolRowPort row_port(int32_t pin) const override {
         if (!pin) return {ToolPortKind::Return,1.f,.5f,"place request",sizeof(PanoramaRequest)};
         if (pin==1) return {ToolPortKind::Argument,0.f,.5f,"place receipt",sizeof(PanoramaReceipt)};
+        if (pin==2) return {ToolPortKind::Argument,0.f,.8f,"map places",sizeof(std::uint64_t)};
         return {};
     }
     void execute_stack(ToolStackContext& context) override {
         context.succeeded=true;
-        if (!context.row_ports || places_.empty()) return;
+        if (!context.row_ports) return;
         const auto& p=*context.row_ports;
+        if (!asked_) {                       // a picture under way is waited for first
+            std::uint64_t set{};
+            std::size_t bytes{};
+            while (p.consume(p.host,2,&set,sizeof(set),&bytes)) take_set(set);
+        }
+        if (places_.empty()) return;
         if (asked_) {
             PanoramaReceipt receipt{};
             std::size_t bytes{};
@@ -57,6 +66,38 @@ public:
         if (p.can_publish(p.host,0,1) && p.publish(p.host,0,&places_.front(),sizeof(PanoramaRequest))) asked_=true;
     }
 private:
+    void take_set(std::uint64_t tensor) {
+        NodusTensorDesc d{};
+        std::vector<MapPlace> set;
+        if (nodus_tensor_describe(tensor,&d)==NODUS_OK && d.dtype==NODUS_DTYPE_U8 && d.rank==1 && d.total_bytes%sizeof(MapPlace)==0) {
+            set.resize(std::size_t(d.total_bytes/sizeof(MapPlace)));
+            if (nodus_tensor_read(tensor,0,set.data(),d.total_bytes)!=std::int64_t(d.total_bytes)) set.clear();
+        }
+        if (tensor) nodus_tensor_destroy(tensor);
+        if (set.empty()) throw std::runtime_error("Invalid set of map places");
+        places_.clear();
+        taken_=refused_=0;
+        const auto kept=std::filesystem::u8path(settings_.directory)/"places";
+        std::set<std::string> names;
+        std::size_t finished{},gone{};
+        for (const auto& m:set) {
+            PanoramaRequest place;
+            place.ticket=m.ticket;place.room=m.room;place.eye=m.eye;
+            place.width=settings_.width;place.height=settings_.width/2;place.standalone=panorama_place;
+            if (!(m.ticket&map_place_mark) || m.room<0 || !archive_node_detail::finite(m.eye)) throw std::runtime_error("Invalid map place");
+            if (!names.insert(panorama_place_name(m.ticket)).second) continue;
+            const auto pose=archive_node_detail::panorama(kept/panorama_place_name(m.ticket),m.ticket);
+            if (pose && pose->request.width==place.width) ++finished;
+            else places_.push_back(place);
+        }
+        std::error_code error;
+        for (const auto& entry:std::filesystem::directory_iterator(kept,error)) {
+            const auto name=entry.path().filename().string();
+            if (!name.starts_with("place-") || names.contains(name)) continue;
+            if (std::strtoull(name.c_str()+6,nullptr,10)&map_place_mark) gone+=std::filesystem::remove_all(entry.path(),error)>0;
+        }
+        std::fprintf(stderr,"[panorama places] the map's own: %zu to take, %zu already kept, %zu of an earlier map gone\n",places_.size(),finished,gone);
+    }
     // The list, less the places whose pictures are already kept: a stopped set goes on where it was.
     void load() {
         places_.clear();

@@ -5,6 +5,9 @@
 //   place <ticket> <room> <x> <y> <z>
 // The point is the eye, in world metres, and the ticket names the picture's folder, places/place-<ticket>, in the
 // recorder's directory. Blank lines and lines starting with # are passed over. With no list there is nothing to take.
+//
+// A set may also come on a pin (map_places.h): the map's own choice. It replaces the set before it, and the pictures of
+// places an earlier map chose for itself, which nothing names any more, go: there is one set of those, never two.
 #include "vcr_capture.h"
 #include "row_settings.h"
 
@@ -23,6 +26,6 @@ struct PanoramaPlacesSettings {
             !list.empty() && !directory.empty() && width>=4 && width<=8192 && width%4==0;
     }
 };
-// Pin 0 asks for one place at a time (PanoramaRequest); pin 1 takes its receipt (PanoramaReceipt).
+// Pin 0 asks for one place at a time (PanoramaRequest); pin 1 takes its receipt (PanoramaReceipt); pin 2 takes a set.
 ITool* make_panorama_places();
 }

@@ -14,13 +14,17 @@ struct PathOrdersSettings {
     std::string list;                 // UTF-8 path of the list; empty: jobs come on the pin only
     std::string pictures;             // the folder path_picture draws in
     Card card;
+    // What this map is always to have been walked for, at `standing.grid`; its ticket is the map's own, made as the row loads.
+    // It is walked when path_sum says that it holds another job's pictures, or none. what 0: nothing is.
+    Job standing{0,.25,0};
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        return house::open_settings(w,house::magic("PORD"),1)&&w(list)(pictures).ok&&card.serialize(out);
+        return house::open_settings(w,house::magic("PORD"),2)&&w(list)(pictures)(standing.grid)(standing.what).ok&&card.serialize(out);
     }
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
-        return house::open_settings(r,house::magic("PORD"),1)&&r(list)(pictures).ok&&card.deserialize(in);
+        return house::open_settings(r,house::magic("PORD"),2)&&r(list)(pictures)(standing.grid)(standing.what).ok&&
+            standing.grid>=.1&&standing.grid<=10.&&card.deserialize(in);
     }
 };
 struct PathFloodSettings {
@@ -33,6 +37,15 @@ struct PathSumSettings {              // followed by that many pictures
     std::uint32_t pictures{};
     bool serialize(OutputArchive& out) const {house::Writer w{out};return house::open_settings(w,house::magic("PSUM"),1)&&w(ticket)(pictures).ok;}
     bool deserialize(InputArchive& in) {house::Reader r{in};return house::open_settings(r,house::magic("PSUM"),1)&&r(ticket)(pictures).ok&&pictures<=4096;}
+};
+struct PathPlacesSettings {
+    double near_{1.},far_{3.},soften{.25};      // metres
+    std::uint32_t most{400};
+    bool serialize(OutputArchive& out) const {house::Writer w{out};return house::open_settings(w,house::magic("PPLC"),1)&&w(near_)(far_)(soften)(most).ok;}
+    bool deserialize(InputArchive& in) {
+        house::Reader r{in};
+        return house::open_settings(r,house::magic("PPLC"),1)&&r(near_)(far_)(soften)(most).ok&&near_>=.2&&far_>=near_&&far_<=50.&&soften>=.05&&soften<=5.&&most;
+    }
 };
 struct PathPictureSettings {
     std::string folder;               // UTF-8

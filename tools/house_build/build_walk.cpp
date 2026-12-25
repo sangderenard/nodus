@@ -652,26 +652,37 @@ void lay_walker(HouseBuild& h) {
             boundary_out(canvas,"room_decision_answer",pt,port(chip,9),fifo(sizeof(navigation::DecisionAnswer),8));
         }
         // Walking everywhere (house/path_work.h): the pather's map and rules as written work, carried out by threads of its
-        // own. The list paths/paths.txt beside the canvas says what to walk; with none, and nothing on the ports, all four
-        // rest. The tables hold nothing but their row, so nodus_headless_fuse_tables can make them one.
+        // own. Everywhere is walked once for each map, as the house starts; the list paths/paths.txt beside the canvas can say
+        // more. From the pictures come the places the recorder photographs, and then all five rest. The tables hold nothing but their row, so nodus_headless_fuse_tables can make them one.
         {
             namespace paths=navigation::paths;
             const auto home=(h.home/"paths").generic_string();
             const auto lay=[&](const char* name,const char* row,const Bytes& settings) {
                 const int t=h.table(canvas,name);
                 h.row(canvas,t,row,settings);
-                if(!nodus_headless_set_module_empty_input(canvas,t,1))throw std::runtime_error(std::string("Cannot clock ")+name);
+                // On a clock of its own, two hundred looks a second: none of this is the game's, and no tick waits for it.
+                if(!nodus_headless_set_module_empty_input(canvas,t,1)||!nodus_headless_set_module_exec_mode(canvas,t,3)||
+                   !nodus_headless_set_module_free_clock(canvas,t,5000))throw std::runtime_error(std::string("Cannot clock ")+name);
                 return t;
             };
-            const int orders=lay("Path orders","path_orders",saved(paths::PathOrdersSettings{home+"/paths.txt",home,nav}));
+            const int orders=lay("Path orders","path_orders",saved(paths::PathOrdersSettings{home+"/paths.txt",home,nav,
+                {0,.25,paths::map_nodes|paths::object_sides|paths::floor_grid}}));
             lay("Path flood","path_flood",saved(paths::PathFloodSettings{}));
             lay("Path sum","path_sum",saved(paths::PathSumSettings{}));
+            lay("Path places","path_places",saved(paths::PathPlacesSettings{}));
             lay("Path picture","path_picture",saved(paths::PathPictureSettings{home}));
             const std::string tensors=" type abstract-tensor dtype 16 empty skip";
             h.cable("@Path orders.path_orders:orders > @Path flood.path_flood:orders","bytes 8 slots 4"+tensors);
             h.cable("@Path flood.path_flood:results > @Path sum.path_sum:results","bytes 8 slots 16"+tensors);
             h.cable("@Path orders.path_orders:written > @Path sum.path_sum:written","bytes "+std::to_string(sizeof(paths::Written))+" slots 2 empty skip");
-            h.cable("@Path sum.path_sum:pictures > @Path picture.path_picture:pictures","bytes 8 slots 8"+tensors);
+            h.cable("@Path sum.path_sum:held > @Path orders.path_orders:held","bytes 8 slots 1 empty skip");
+            h.cable("@Path sum.path_sum:pictures > @Path places.path_places:pictures","bytes 8 slots 8"+tensors);
+            h.cable("@Path sum.path_sum:drawn pictures > @Path picture.path_picture:pictures","bytes 8 slots 8"+tensors);
+            h.cable("@Path places.path_places:marks > @Path picture.path_picture:marks","bytes 8 slots 2"+tensors);
+            if(auto shot=h.lines_of("map_video_lab_vcr");!shot.empty()) {
+                std::string recorder;shot.front()>>std::quoted(recorder);
+                h.cable("@Path places.path_places:places > @"+recorder+"/Places.panorama_places:map places","bytes 8 slots 2"+tensors);
+            }
             boundary_in(canvas,"path_job",orders,port(0,0),fifo(sizeof(paths::Job),4));
             boundary_in(canvas,"path_places",orders,port(0,1),tensor_fifo(4,0));
         }

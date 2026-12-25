@@ -7,13 +7,15 @@
 //   path_flood    takes orders on threads of its own. One search a starting place (navigation::RoomSearch), each route
 //                 bent into a walking line and laid into the room's picture. It holds no map: the order brings it.
 //   path_sum      adds the pictures up, a room at a time, keeps them, and gives each out when the job is whole.
-//   path_picture  draws them, a storey a file.
+//   path_places   picks places from the whole job's pictures, close together where the walking is dense.
+//   path_picture  draws them, a storey a file, with those places marked.
 //
 // A job comes on a pin, or from a list read as path_orders loads (PathOrdersSettings::list):
 //   job <ticket> <grid, metres> [nodes] [objects] [grid]
 //   place <x> <floor height> <z>
 // Any number of places; they are walked from and to. Blank lines and lines starting with # are passed over. With no list
 // there is no job, and a job whose pictures are there is not walked again: a new ticket walks anew.
+// A map may also have a job of its own (PathOrdersSettings::standing), walked once for every map there is.
 //
 // Every rule of where a walker can stand, step and look is pather.h's. Nothing here knows how a map is laid out in bytes.
 #include "walk_world.cpp"   // here, once, however many of the rows are compiled as one
@@ -39,8 +41,9 @@ struct PictureHead {
     double x0{},z0{},cell{},floor{};
     std::uint64_t lines{},unreachable{};
     double metres{};
+    std::int32_t rooms{},reserved{};        // how many rooms' pictures the whole job has, once path_sum has it
 };
-static_assert(sizeof(PictureHead)==80);
+static_assert(sizeof(PictureHead)==88);
 struct Picture { PictureHead head{};std::vector<float> metres; };
 inline std::vector<std::uint8_t> bytes_of(const Picture& p) {
     std::vector<std::uint8_t> b(sizeof(PictureHead)+p.metres.size()*4);

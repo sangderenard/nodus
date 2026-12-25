@@ -29,7 +29,7 @@ class PathOrders final : public ITool {
     std::vector<Collider> occluders_,leaves_;
     std::size_t face_{},sent_{};
     std::vector<Vec> starts_,destinations_;
-    std::uint64_t order_{};
+    std::uint64_t order_{},own_{};          // own_: the ticket of the map's standing job; 0 once it is seen to
     void add_start(const Vec& p) {
         for(const auto& q:starts_)if(std::abs(q[1]-p[1])<.5&&std::hypot(q[0]-p[0],q[2]-p[2])<.2)return;
         starts_.push_back(p);
@@ -149,17 +149,25 @@ public:
         for(auto& b:set.card.solids)b.update(identity);
         for(auto& b:set.card.object_occluders)b.update(identity);
         set_=std::move(set);
-        listed_.assign(card_.rooms.size(),{});jobs_.clear();job_.reset();open_=false;
+        listed_.assign(card_.rooms.size(),{});jobs_.clear();job_.reset();open_=false;own_=0;
+        if(set_.standing.what) {
+            own_=14695981039346656037ull;
+            const auto name=[&](const void* p,std::size_t n){for(auto* b=static_cast<const std::uint8_t*>(p);n--;++b)own_=(own_^*b)*1099511628211ull;};
+            const auto map=paths::map_bytes(card_);
+            name(map.data(),map.size());name(&set_.standing.grid,sizeof(double));name(&set_.standing.what,4);
+            own_|=1;
+        }
         load();
         return true;
     }
-    int32_t row_port_count() const override { return 4; }
+    int32_t row_port_count() const override { return 5; }
     ToolRowPort row_port(int32_t p) const override {
         switch(p) {
         case 0:return {ToolPortKind::Argument,0.f,.3f,"job",sizeof(paths::Job)};
         case 1:return {ToolPortKind::Argument,0.f,.7f,"listed places",sizeof(std::uint64_t)};
         case 2:return {ToolPortKind::Return,1.f,.3f,"orders",sizeof(std::uint64_t)};
         case 3:return {ToolPortKind::Return,1.f,.7f,"written",sizeof(paths::Written)};
+        case 4:return {ToolPortKind::Argument,0.f,.9f,"held",sizeof(std::uint64_t)};
         }
         return {};
     }
@@ -183,6 +191,10 @@ public:
         for(paths::Job job;p.consume(p.host,0,&job,sizeof(job),&bytes);) {
             if(bytes!=sizeof(job)||!job.ticket||!(job.grid>=.1)||!(job.grid<=10.)||!job.what)throw std::runtime_error("Invalid path job");
             jobs_.push_back(job);
+        }
+        for(std::uint64_t held{};p.consume(p.host,4,&held,sizeof(held),&bytes);) {
+            if(own_&&held!=own_)jobs_.push_back({own_,set_.standing.grid,set_.standing.what});
+            own_=0;
         }
         if(!job_&&!jobs_.empty()){job_=jobs_.front();jobs_.pop_front();written_={job_->ticket};room_=0;open_=false;}
         for(const auto began=Clock::now();job_&&work(p)&&Clock::now()-began<std::chrono::milliseconds(4););

@@ -10,11 +10,12 @@ class PathSum final : public ITool {
     std::map<int,paths::Picture> rooms_;
     std::uint64_t ticket_{},answered_{},failed_{};
     std::optional<paths::Written> written_;
-    std::deque<int> leaving_;
+    std::deque<int> leaving_,drawing_;       // for whoever counts with them, and for whoever draws them
+    bool told_{};                            // which job's pictures it loaded with, once
     bool whole() const {return written_&&answered_>=written_->orders;}
     void begin(std::uint64_t ticket) {
         if(ticket==ticket_)return;
-        rooms_.clear();leaving_.clear();written_.reset();answered_=failed_=0;ticket_=ticket;
+        rooms_.clear();leaving_.clear();drawing_.clear();written_.reset();answered_=failed_=0;ticket_=ticket;
     }
     void add(std::uint64_t handle) {
         nodus::link::WorkOutputs w;
@@ -58,15 +59,17 @@ public:
             if(!in.read(b.data(),b.size())||!paths::read_picture(b,p))return false;
             rooms.emplace(p.head.room,std::move(p));
         }
-        rooms_=std::move(rooms);ticket_=ticket;answered_=failed_=0;written_.reset();leaving_.clear();
-        if(!rooms_.empty()){written_=paths::Written{ticket};for(const auto& entry:rooms_)leaving_.push_back(entry.first);}
+        told_=false;rooms_=std::move(rooms);ticket_=ticket;answered_=failed_=0;written_.reset();leaving_.clear();drawing_.clear();
+        if(!rooms_.empty()){written_=paths::Written{ticket};for(const auto& entry:rooms_)leaving_.push_back(entry.first);drawing_=leaving_;}
         return true;
     }
-    int32_t row_port_count() const override { return 3; }
+    int32_t row_port_count() const override { return 5; }
     ToolRowPort row_port(int32_t p) const override {
         if(!p)return {ToolPortKind::Argument,0.f,.3f,"results",sizeof(std::uint64_t)};
         if(p==1)return {ToolPortKind::Argument,0.f,.7f,"written",sizeof(paths::Written)};
         if(p==2)return {ToolPortKind::Return,1.f,.5f,"pictures",sizeof(std::uint64_t)};
+        if(p==3)return {ToolPortKind::Return,1.f,.9f,"held",sizeof(std::uint64_t)};
+        if(p==4)return {ToolPortKind::Return,1.f,.7f,"drawn pictures",sizeof(std::uint64_t)};
         return {};
     }
     void execute_stack(ToolStackContext& ctx) override {
@@ -75,20 +78,22 @@ public:
         const auto& p=*ctx.row_ports;
         std::size_t bytes{};
         const auto had=whole()?ticket_:0;
+        if(!told_)told_=p.publish(p.host,3,&had,sizeof(had));
         for(std::uint64_t h{};p.consume(p.host,0,&h,sizeof(h),&bytes);)add(h);
         // The count comes after the job's last order, but may overtake its answers; it waits for an earlier job's.
         if(paths::Written w;(!written_||whole())&&p.consume(p.host,1,&w,sizeof(w),&bytes)){begin(w.ticket);written_=w;}
         if(whole()&&ticket_!=had) {
             std::uint64_t lines=0,unreachable=0;double metres=0.;
-            for(const auto& [room,q]:rooms_){leaving_.push_back(room);lines+=q.head.lines;unreachable+=q.head.unreachable;metres+=q.head.metres;}
+            for(const auto& [room,q]:rooms_){leaving_.push_back(room);drawing_.push_back(room);lines+=q.head.lines;unreachable+=q.head.unreachable;metres+=q.head.metres;}
             std::fprintf(stderr,"[path sum] job %llu: %llu walks, %.0f km, %llu pairs with no way, %llu orders failed, %zu rooms\n",(unsigned long long)ticket_,
                          (unsigned long long)lines,metres/1000.,(unsigned long long)unreachable,(unsigned long long)failed_,rooms_.size());
         }
-        while(!leaving_.empty()&&p.can_publish(p.host,2,1)) {
-            const auto t=paths::byte_tensor(paths::bytes_of(rooms_.at(leaving_.front())));
+        for(const int pin:{2,4})for(auto& leaving=pin==2?leaving_:drawing_;!leaving.empty()&&p.can_publish(p.host,pin,1);leaving.pop_front()) {
+            auto& picture=rooms_.at(leaving.front());
+            picture.head.rooms=int(rooms_.size());
+            const auto t=paths::byte_tensor(paths::bytes_of(picture));
             if(!t)throw std::runtime_error("Cannot write a path picture");
-            if(!p.publish(p.host,2,&t,sizeof(t))){nodus_tensor_destroy(t);break;}
-            leaving_.pop_front();
+            if(!p.publish(p.host,pin,&t,sizeof(t))){nodus_tensor_destroy(t);break;}
         }
     }
 };
