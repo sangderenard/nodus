@@ -1127,13 +1127,10 @@ void lay_photo_desk(HouseBuild& h) {
     lay_timing_card(h, canvas, table, timing, "dt", crystal);
     h.row(canvas, table, "photo_desk", saved(desk));
 
-    std::string walker, camera, raster;
+    std::string walker, camera;
+    const auto raster = h.raster_board();
     if (auto lines = h.lines_of("map_walk_board"); !lines.empty()) lines.front() >> std::quoted(walker);
     if (auto lines = h.lines_of("map_view_rack"); !lines.empty()) lines.front() >> std::quoted(camera);
-    for (auto& line : h.lines_of("map_compute_board")) {
-        std::string at, chip;
-        if (line >> std::quoted(at) >> std::quoted(chip) && chip == "nodus.studio.phong.raster") raster = at;
-    }
     if (walker.empty() || camera.empty() || raster.empty()) throw std::runtime_error("The photo desk needs the walk board, the view rack and the Phong renderer");
     const auto at = "@" + board + ".photo_desk:";
     const std::string tensors = "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip";
@@ -1161,7 +1158,7 @@ void lay_photo_desk(HouseBuild& h) {
         if (light.empty()) throw std::runtime_error("The studio's lamps need the light board");
         const std::string text = "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip";
         h.cable("@" + board + ".studio_lights:lamp levels > @" + light + ".light_in:11", text);
-        h.cable("@House power.*:light levels > @" + board + ".studio_lights:circuit levels", text);
+        h.cable("@House power work.house_power_publish:light levels > @" + board + ".studio_lights:circuit levels", text);
     }
     h.cable(at + "stands > @" + walker + ".walk_collide:edits", "bytes " + std::to_string(sizeof(WalkEdit)) + " slots 64 empty skip");
     h.cable(at + "camera head > @" + camera + ".rack_camera:4", tensors);
@@ -1173,11 +1170,8 @@ void lay_photo_desk(HouseBuild& h) {
 // The monitors that show a row's own picture (panel_screen: the glass, its place and pixels, whose picture it is): the
 // row's newest picture to the renderer's port for that line.
 void lay_panel_screens(HouseBuild& h) {
-    std::string raster, readout;
-    for (auto& line : h.lines_of("map_compute_board")) {
-        std::string at, chip;
-        if (line >> std::quoted(at) >> std::quoted(chip) && chip == "nodus.studio.phong.raster") raster = at;
-    }
+    const auto raster = h.raster_board();
+    std::string readout;
     if (raster.empty()) return;
     if (auto lines = h.lines_of("map_dyno_cell"); !lines.empty()) lines.front() >> std::quoted(readout);
     const auto desk = photo_desk_board(h);
@@ -1392,6 +1386,7 @@ void lay_control_desk(HouseBuild& h) {
                 ++lamp;
             }
             if (!known) throw std::runtime_error("The dial of no studio lamp: "+action);
+            face.field="lamp "+std::to_string(lamp);
             route(face,"@"+photo_desk+".studio_lights:dials",StudioLampOrder{lamp,0});
         } else if (machine=="game" && action=="reload" && !inventory.empty() && !drag) {
             route(face,"@"+inventory+".inventory:reload",std::uint64_t{});
