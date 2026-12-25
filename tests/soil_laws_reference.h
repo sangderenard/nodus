@@ -39,20 +39,21 @@ inline void press(const double* in, double* out) {
     const double t3 = (t2 + 1)/(1 - t2);
     const double t4 = std::sqrt(t3);
     const double t5 = std::max<double>(settle, std::min<double>(1, std::max<double>(0, 1.0/2.0 + (-distance_m + rise_m*t4)/cell_m)));
-    const double t6 = std::max<double>(1, std::max<double>(past_pa, resting_pa));
+    const double t6 = 1.0/std::log(10.);
     const double t7 = settle*(contact_pa*(-std::pow(depth_m, 3)/std::pow(std::pow(contact_radius_m, 2) + std::pow(depth_m, 2), 3.0/2.0) + 1) + resting_pa) + (1 - settle)*(2*cohesion_pa*t4 + resting_pa*t3);
-    const double t8 = 1.0/std::max<double>(1, resting_pa);
-    const double t9 = t0/(-t1 - t5*std::max<double>(0, -t1 - std::max<double>(densest_void_ratio, -compression_index*std::log(std::max<double>(1, t7/t6))/std::log(10.) + void_ratio + (-t0 + t0/loose_packing)*std::max<double>(0, -std::log(std::max<double>(1, t7*t8))/std::max<double>(1.0/1000000000000.0, std::log(t6*t8)) + 1)) - 1));
-    const double t10 = std::min<double>(solid, room*t9);
-    const double t11 = std::max<double>(packing, std::min<double>(t9, std::max<double>(t9*std::min<double>(1, settle), t10/std::max<double>(1.0/1000000000000.0, room))));
-    const double t12 = 1.0/t11;
-    const double t13 = std::min<double>(t10*water_l/std::max<double>(1.0/1000000000000.0, solid), cell_l*t10*(t0*t12 - 1)/t0);
-    out[0] = t10;
-    out[1] = t11;
-    out[2] = solid - t10;
-    out[3] = t13;
-    out[4] = -t13 + water_l;
-    out[5] = t10*t12;
+    const double t8 = -compression_index*t6*std::log(std::max<double>(1, t7/std::max<double>(1, std::max<double>(past_pa, resting_pa))));
+    const double t9 = 1.0/loose_packing;
+    const double t10 = t0/(-t1 - t5*std::max<double>(0, -t1 - std::max<double>(densest_void_ratio, t8 + void_ratio + std::max<double>(0, t0*t9 - t0 - t6*(compression_index + (3.0/10.0)*t0*t9 - 3.0/10.0*void_ratio - 3.0/10.0)*std::log(std::max<double>(1, t7/std::max<double>(1, resting_pa))) - t8)*std::min<double>(1, std::max<double>(0, 1000000 - 1000000*packing))) - 1));
+    const double t11 = std::min<double>(solid, room*t10);
+    const double t12 = std::max<double>(packing, std::min<double>(t10, std::max<double>(t10*std::min<double>(1, settle), t11/std::max<double>(1.0/1000000000000.0, room))));
+    const double t13 = 1.0/t12;
+    const double t14 = std::min<double>(t11*water_l/std::max<double>(1.0/1000000000000.0, solid), cell_l*t11*(t0*t13 - 1)/t0);
+    out[0] = t11;
+    out[1] = t12;
+    out[2] = solid - t11;
+    out[3] = t14;
+    out[4] = -t14 + water_l;
+    out[5] = t11*t13;
     out[6] = t5;
 }
 }  // namespace soil_laws
