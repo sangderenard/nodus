@@ -1101,6 +1101,14 @@ target_link_libraries(pather_test PRIVATE nodus_tensor_core)
 target_compile_features(pather_test PUBLIC cxx_std_20)
 target_compile_definitions(pather_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
 add_test(NAME pather_test COMMAND pather_test)
+
+add_executable(path_work_test tests/path_work_test.cpp)
+target_include_directories(path_work_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
+target_link_libraries(path_work_test PRIVATE nodus_tensor_core)
+target_compile_features(path_work_test PUBLIC cxx_std_20)
+target_compile_definitions(path_work_test PRIVATE NOMINMAX)
+add_test(NAME path_work_test COMMAND path_work_test)
 add_executable(hal_navigation_test tests/hal_navigation_test.cpp
   module_library/source/tools/house/hal_navigation.cpp
   module_library/source/tools/pather.cpp)

@@ -42,6 +42,7 @@
 #include "house/signal_relays.h"
 #include "house/walk_collide.h"
 #include "house/pather.h"
+#include "house/path_job.h"
 #include "house/playback_presented.h"
 #include "house/pose_change.h"
 #include "port_empty.h"
@@ -630,6 +631,30 @@ void lay_walker(HouseBuild& h) {
             boundary_out(canvas,"journey_decisions",pt,port(chip,7),fifo(sizeof(navigation::Decisions),1,1));
             boundary_in(canvas,"room_decision_query",pt,port(chip,8),fifo(sizeof(navigation::DecisionQuery),8));
             boundary_out(canvas,"room_decision_answer",pt,port(chip,9),fifo(sizeof(navigation::DecisionAnswer),8));
+        }
+        // Walking everywhere (house/path_work.h): the pather's map and rules as written work, carried out by threads of its
+        // own. The list paths/paths.txt beside the canvas says what to walk; with none, and nothing on the ports, all four
+        // rest. The tables hold nothing but their row, so nodus_headless_fuse_tables can make them one.
+        {
+            namespace paths=navigation::paths;
+            const auto home=(h.home/"paths").generic_string();
+            const auto lay=[&](const char* name,const char* row,const Bytes& settings) {
+                const int t=h.table(canvas,name);
+                h.row(canvas,t,row,settings);
+                if(!nodus_headless_set_module_empty_input(canvas,t,1))throw std::runtime_error(std::string("Cannot clock ")+name);
+                return t;
+            };
+            const int orders=lay("Path orders","path_orders",saved(paths::PathOrdersSettings{home+"/paths.txt",home,nav}));
+            lay("Path flood","path_flood",saved(paths::PathFloodSettings{}));
+            lay("Path sum","path_sum",saved(paths::PathSumSettings{}));
+            lay("Path picture","path_picture",saved(paths::PathPictureSettings{home}));
+            const std::string tensors=" type abstract-tensor dtype 16 empty skip";
+            h.cable("@Path orders.path_orders:orders > @Path flood.path_flood:orders","bytes 8 slots 4"+tensors);
+            h.cable("@Path flood.path_flood:results > @Path sum.path_sum:results","bytes 8 slots 16"+tensors);
+            h.cable("@Path orders.path_orders:written > @Path sum.path_sum:written","bytes "+std::to_string(sizeof(paths::Written))+" slots 2 empty skip");
+            h.cable("@Path sum.path_sum:pictures > @Path picture.path_picture:pictures","bytes 8 slots 8"+tensors);
+            boundary_in(canvas,"path_job",orders,port(0,0),fifo(sizeof(paths::Job),4));
+            boundary_in(canvas,"path_places",orders,port(0,1),tensor_fifo(4,0));
         }
         auto recorders=h.lines_of("map_video_lab_vcr");
         if (recorders.empty()) {
