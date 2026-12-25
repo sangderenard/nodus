@@ -150,6 +150,21 @@ public:
         const float l = std::max(1e-3f, std::hypot(bx - ax, by - ay)), nx = -(by - ay) / l * wide / 2, ny = (bx - ax) / l * wide / 2;
         quad(to, {ax + nx, ay + ny, bx + nx, by + ny, bx - nx, by - ny, ax - nx, ay - ny}, c);
     }
+    // A clear ball under the curves, more solid toward its rim (the page's coresOf).
+    void ball(float x, float y, float r, Color c) {
+        constexpr int n = 40;
+        static constexpr float ring[][2]{{0, .2f}, {.55f, .26f}, {.82f, .5f}, {.95f, 1}, {1, 0}};
+        const auto at = [&](int i, int k) {
+            const float a = 6.2831853f * float(i) / n, d = ring[k][0], off = .12f * (1 - d);
+            Color ink = c;
+            ink[3] *= ring[k][1];
+            return Ink{x + r * (d * std::cos(a) - off), y + r * (d * std::sin(a) - off * 1.15f), -1, -1, ink};
+        };
+        for (int k = 0; k + 1 < int(std::size(ring)); ++k) for (int i = 0; i < n; ++i) {
+            const Ink a = at(i, k), b = at(i + 1, k), e = at(i + 1, k + 1), f = at(i, k + 1);
+            back.insert(back.end(), {a, b, e, a, e, f});
+        }
+    }
     void disc(float x, float y, float r, Color c) {
         constexpr int n = 12;
         for (int i = 0; i < n; ++i) {

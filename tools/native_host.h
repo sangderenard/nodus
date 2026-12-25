@@ -32,6 +32,7 @@
 //   beside this program, and run them (nodus_headless_offer_rows)
 //   --new-canvas   starts from an empty canvas when the --canvas file does not exist yet
 //   --fuse-itself CHECKOUT  gets the table that compiles it, from its first seconds on (nodus_headless_fuse_itself)
+//   --fuse-hold NAME        a table whose name begins so stands still while a group is timed; may be repeated
 //   --share-graph ID   lets the peer of link ID look at this graph   --view-graph ID:PERIOD_MS:NAME   shows that peer's
 //   graph in this one's report under NAME (include/graph_peer.h); both are saved with the canvas
 //   --link-route-map PATH   the front's route map (RewriteMap txt:): a routed LINK_HOST of the canvas writes its line there
@@ -112,7 +113,7 @@ struct Options {
     std::string beside;                                               // the folder this program stands in
     std::vector<std::pair<std::string, std::string>> offer_workers;   // link id, the file naming the laws
     std::vector<std::string> share_graphs;
-    std::string fuse_itself;
+    std::string fuse_itself, fuse_hold;
     struct ViewGraph { std::string id, name; int period_ms; };
     std::vector<ViewGraph> view_graphs;
     std::vector<std::string> prebuilt_tool_packages;
@@ -205,7 +206,7 @@ inline std::string json_string(const std::string& s) {
 // with run_canvas's message; the caller prints it and exits 2.
 inline bool parse(int argc, char** argv, Options& o) {
     static const std::set<std::string> kValued = {"--canvas", "--rate", "--ticks", "--acquire", "--compile-host", "--cron",
-        "--link-host", "--open-link", "--open-routed-link", "--keep-link", "--hub-offer", "--hub-cable", "--link-options", "--offer-worker", "--offer-rows", "--fuse-itself", "--share-graph", "--view-graph", "--compile-python", "--turing-root", "--module-library-root", "--console-port", "--console-token-file",
+        "--link-host", "--open-link", "--open-routed-link", "--keep-link", "--hub-offer", "--hub-cable", "--link-options", "--offer-worker", "--offer-rows", "--fuse-itself", "--fuse-hold", "--share-graph", "--view-graph", "--compile-python", "--turing-root", "--module-library-root", "--console-port", "--console-token-file",
         "--nodus-root", "--link-route-map", "--prebuilt-tools", "--row-library", "--port-shift"};
     static const std::set<std::string> kFlags = {"--compile-adopt", "--offscreen","--save-state-on-exit", "--new-canvas"};
     bool any = false;
@@ -272,6 +273,7 @@ inline bool parse(int argc, char** argv, Options& o) {
             o.offer_rows.push_back({p[0], p[1]});
         }
         else if (name == "--fuse-itself") o.fuse_itself = value;
+        else if (name == "--fuse-hold") o.fuse_hold += value + "\n";
         else if (name == "--share-graph") o.share_graphs.push_back(value);
         else if (name == "--view-graph") {
             const size_t a = value.find(':'), b = a == std::string::npos ? a : value.find(':', a + 1);
@@ -441,7 +443,7 @@ public:
                 const auto builder = std::filesystem::path(o_.beside) / "nodus_row_build";
 #endif
                 char why[512]{};
-                if (nodus_headless_fuse_itself(g_, o_.fuse_itself.c_str(), builder.generic_string().c_str(), why, sizeof(why)) < 0)
+                if (nodus_headless_fuse_itself(g_, o_.fuse_itself.c_str(), builder.generic_string().c_str(), o_.fuse_hold.c_str(), why, sizeof(why)) < 0)
                     throw std::runtime_error(std::string("the canvas cannot fuse itself: ") + why);
             }
             for (const auto& id : o_.share_graphs)

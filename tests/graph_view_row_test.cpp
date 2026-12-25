@@ -228,8 +228,8 @@ int main(int argc, char** argv) {
         click();
         until([&] { return asked.size() > held_at; });
         for (int i = 0; i < 5; ++i) step(*row, key(0));
-        const auto setting = [&](int k, int times) { move(300, float(high - 40 - 360 + 8 + 26 * k + 10)); while (times--) { click(); step(*row, key(0)); } };
-        setting(0, 1); setting(1, 5); setting(7, 1); setting(9, 2);
+        const auto setting = [&](int k, int times) { move(300, float(high - 40 - 412 + 8 + 26 * k + 10)); while (times--) { click(); step(*row, key(0)); } };
+        setting(0, 1); setting(1, 5); setting(9, 1); setting(11, 2);
         for (int i = 0; i < 5; ++i) step(*row, key(0));
         save(argc > 7 ? argv[7] : nullptr);
         move(60, float(high - 60)); click();

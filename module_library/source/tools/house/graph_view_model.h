@@ -104,6 +104,28 @@ struct Reading {
         return on;
     }
     // The tables asleep inside a shell.
+    // An instance as a whole, for the clear ball in the middle of its sphere (the page's coresOf): ms a tick, ticks a second,
+    // the share of its moving paths full or refusing, bytes a second, and its tables awake and in all.
+    struct Whole { double ms{}, pace{}, full{}, bytes{}; int awake{}, tables{}; };
+    std::vector<Whole> whole() const {
+        std::vector<Whole> out(joined.size() + 1);
+        const auto sleeps = asleep();
+        for (std::size_t t = 0; t < tables.size(); ++t) if (tables[t].kids.empty()) {
+            auto& o = out[std::size_t(tables[t].inst)];
+            o.ms += per_tick(tables[t]); ++o.tables; o.awake += !sleeps[t];
+        }
+        std::vector<std::array<double, 2>> moving(out.size());
+        for (const auto& p : paths) if (!p.link && pps(p) > 0) {
+            const auto i = std::size_t(tables[std::size_t(p.a)].inst);
+            out[i].bytes += bps(p); ++moving[i][0]; moving[i][1] += alert(p);
+        }
+        for (std::size_t i = 0; i < out.size(); ++i) {
+            const double run = run_of(int(i));
+            out[i].pace = run > 0 ? ticks_of(int(i)) / run : 0;
+            out[i].full = moving[i][0] > 0 ? moving[i][1] / moving[i][0] : 0;
+        }
+        return out;
+    }
     std::vector<char> asleep() const {
         std::vector<char> on(tables.size(), 0);
         for (const auto& g : groups) if (g.shell) for (const auto* list : {&g.tables, &g.holders}) for (int t : *list) on[std::size_t(t)] = 1;

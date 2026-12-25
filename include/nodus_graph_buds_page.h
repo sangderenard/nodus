@@ -113,9 +113,18 @@ function budOf(g,p,lay,ball,bed){ let n=g.tables.length, called=n; const strips=
   if(g.unit){ const u=lay.leaf.get(g.unit.key).p, k=at(unitOf(plus(u,ball.c,-1)),.1); strip(u,k,plus(seat,plus(k,seat,-1),.5),seat,2,2,GOLD,1.2); }   // the table that stands for them, tied to it
   return {g,strips,dots,mid,seat,ink,called,name:g.kit?kitName(g.kit,called):n+(g.to?' handed to '+g.to:' tables as one')}; }
 )JS"
-R"JS(// The spheres the instances sit on, this one first; each kit's bud, rooting in the sphere of the instance it is for, at its own
+R"JS(// The middle of each instance's sphere: a clear ball for all of it at once. Size: the time its tables take in a game tick.
+// Red: how many of its moving paths are full or refusing. Green: how near it is to 60 ticks a second. Blue: bytes a second.
+// How solid: how many of its tables are awake. The comets are drawn over it, so they show on their way through.
+const ballsOf=lay=>{ const own=lay.root.own; return own&&own.length>1?own.map(x=>({...x.ball})):[{c:[0,0,0],r:1}]; };
+function coresOf(p,lay){ const asleep=asleepOf(p), moving=pathsOf(p).filter(e=>e.on&&e.pps>0), unit=v=>Math.max(0,Math.min(1,v));
+  return ballsOf(lay).map((ball,i)=>{ const inst=i?p.instances[i-1].inst:undefined, clock=inst||p, ts=p.all.filter(t=>t.inst===inst&&!t.kids.length), of=moving.filter(e=>!e.link&&e.a.inst===inst), up=ts.filter(t=>!asleep.has(t)).length;
+    const time=ts.reduce((a,t)=>a+perTick(p,t),0), rate=clock.run>0?clock.ticks/clock.run:0, bytes=of.reduce((a,e)=>a+e.bps,0), full=of.length?of.filter(e=>e.alert).length/of.length:0, awake=ts.length?up/ts.length:0;
+    return {key:inst?inst.name:'',c:ball.c,look:[ball.r*(.06+.18*unit(Math.sqrt(time/50))),unit(Math.sqrt(full)),unit(rate/60),unit(Math.log10(1+bytes)/9),awake],
+      name:ms(time)+' a tick, '+rate.toFixed(0)+' ticks/s, '+(100*full).toFixed(full&&full<.1?1:0)+'% full, '+metric(bytes)+'B/s, '+up+' of '+ts.length+' tables awake'}; }); }
+// The spheres the instances sit on, this one first; each kit's bud, rooting in the sphere of the instance it is for, at its own
 // table there once that is laid; each unit's; and for a group that could become a kit, its label.
-function budsOf(p,lay){ const own=lay.root.own, balls=own&&own.length>1?own.map(x=>({...x.ball})):[{c:[0,0,0],r:1}], out=[], had=new Set();
+function budsOf(p,lay){ const balls=ballsOf(lay), out=[], had=new Set();
   const instOf=g=>g.inst?1+p.instances.findIndex(i=>i.inst===g.inst):0, named=to=>p.instances&&to?1+p.instances.findIndex(i=>i.inst.link===to||i.inst.name.toLowerCase()===String(to).toLowerCase()):0;
   const there=(i,test)=>{ const x=p.instances&&p.instances[i-1], t=x&&p.all.find(t=>t.inst===x.inst&&test(t)); return t?lay.leaf.get(t.key).p:null; }, worker=i=>there(i,t=>t.rows.some(r=>r.startsWith('nodus.row.worker')));
   kitsOf(p).forEach(g=>{ had.add(g.key); const i=named(g.kit.peer), to=i>0&&balls[i]?there(i,t=>t.name.endsWith('kit '+g.kit.name))||worker(i):null; g.kit.to=i>0?p.instances[i-1].inst.name:''; out.push(budOf(g,p,lay,balls[0],to?{...balls[i],to}:null)); });

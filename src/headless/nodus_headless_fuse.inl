@@ -9,6 +9,8 @@ static NodusHeadlessGraph* tree_top(NodusHeadlessGraph* g);
 static int32_t joined_edge(const NodusHeadlessGraph::TreeWireEnds& w, bool from);
 static GP_TableContext* wire_fifo(NodusHeadlessGraph* top, const NodusHeadlessGraph::TreeWireEnds& ends, int32_t* edge);
 static bool wire_end_to(NodusHeadlessGraph* top, NodusHeadlessGraph* canvas, int32_t table, int32_t contact, int32_t wire, bool output, bool hand, uint32_t slots);
+static void let_go(NodusHeadlessGraph* g);
+
 namespace {
 std::string label_of(NodusHeadlessGraph* g, int32_t m) {
     GP_CanvasModuleDesc d{};
@@ -1056,6 +1058,20 @@ int32_t run_fuse_request(NodusHeadlessGraph* g, const std::vector<NodusHeadlessG
                std::to_string(nodus::process_cpu_ns()) + " " + std::to_string((g->fuse_epoch << 32) + g->policy_generation);
         return 1;
     }
+    // The tables whose names begin as one of these lines stand still (h.a = 1), or those that did go on. One that was
+    // stopped already is not touched, then or after.
+    if (h.b == 7) {
+        let_go(g);
+        if (h.a <= 0) return 0;
+        std::istringstream in(text);
+        for (std::string name; std::getline(in, name);) for (auto* c : tree)
+            for (int32_t m = 0, count = name.empty() ? 0 : nodus_headless_get_module_count(c); m < count; ++m) {
+                int32_t paused = 1;
+                if (label_of(c, m).rfind(name, 0) == 0 && nodus_headless_get_module_paused(c, m, &paused) && !paused && nodus_headless_set_module_paused(c, m, 1))
+                    g->held_still.push_back({c, m, label_of(c, m)});
+            }
+        return int32_t(g->held_still.size());
+    }
     if (h.b == 5) {
         const int32_t table = module_by_label(g, kKeeperTable);
         int32_t paused = 1;
@@ -1133,12 +1149,24 @@ int32_t run_fuse_request(NodusHeadlessGraph* g, const std::vector<NodusHeadlessG
 }
 }  // namespace
 
-extern "C" int32_t nodus_headless_fuse_itself(NodusHeadlessGraph* g, const char* repo, const char* builder, char* error, int32_t error_capacity) {
+extern "C" int32_t nodus_headless_fuse_itself(NodusHeadlessGraph* g, const char* repo, const char* builder, const char* hold, char* error, int32_t error_capacity) {
     if (!g || !g->ctx || g->parent) return say(error, error_capacity, "a top canvas fuses itself", -1);
     if (!repo || !*repo || !builder || !*builder) return say(error, error_capacity, "which checkout, and which row builder", -1);
-    // One that is there stays as it was saved: switched off, it stays off.
-    if (const int32_t table = module_by_label(g, kKeeperTable); table >= 0) return table;
-    std::string why;
-    const int32_t table = lay_keeper(g, std::string("nodus fuse keeper 1\nrepo ") + repo + "\nbuilder " + builder + "\n", why);
+    std::string why, holds;
+    std::istringstream names(hold ? hold : "");
+    for (std::string name; std::getline(names, name);) if (!name.empty()) holds += "hold " + name + "\n";
+    // One that is there stays as it was saved, switched off if it was; what stands still is this start's to say.
+    if (const int32_t table = module_by_label(g, kKeeperTable); table >= 0) {
+        std::istringstream was(keeper_says(g, table));
+        std::string settings, held;
+        for (std::string l; std::getline(was, l);) if (l.rfind("hold ", 0) == 0) held += l + "\n"; else if (l.rfind("now ", 0) != 0) settings += l + "\n";
+        if (held == holds) return table;
+        int32_t paused = 0;
+        nodus_headless_get_module_paused(g, table, &paused);
+        if (lay_keeper(g, settings + holds, why) < 0) return say(error, error_capacity, why, -1);
+        if (paused) nodus_headless_set_module_paused(g, table, 1);
+        return table;
+    }
+    const int32_t table = lay_keeper(g, std::string("nodus fuse keeper 1\nrepo ") + repo + "\nbuilder " + builder + "\n" + holds, why);
     return table >= 0 ? table : say(error, error_capacity, why, -1);
 }

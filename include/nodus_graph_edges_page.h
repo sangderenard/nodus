@@ -166,7 +166,7 @@ R"JS(let edgeFrame=0;
       if(on&&d.requestFullscreen) d.requestFullscreen().catch(()=>{}); if(!on&&document.fullscreenElement) document.exitFullscreen(); set(on); };
     document.addEventListener('fullscreenchange',()=>{ if(!document.fullscreenElement&&document.body.classList.contains('full')) set(false); }); } }
 // What stays while the readings change under it: the elements, the curves, and what the viewer chose.
-const kept={view:{k:1,x:0,y:0,yaw:0,pitch:.62},ui:null,shape:null,focus:null,held:false,drag:null,over:false,mayEdit:false,canEdit:false,trial:null,inside:false,side:'both',flow:new Map(),dots:new Map(),buds:new Map(),changed:performance.now()};
+const kept={view:{k:1,x:0,y:0,yaw:0,pitch:.62},ui:null,shape:null,focus:null,held:false,drag:null,over:false,mayEdit:false,canEdit:false,trial:null,inside:false,side:'both',flow:new Map(),dots:new Map(),cores:new Map(),buds:new Map(),changed:performance.now()};
 function stopEdges(){ cancelAnimationFrame(edgeFrame); edgeFrame=0; }
 function edgeElements(){ const make=(tag,css,into)=>{ const e=document.createElement(tag); e.style.cssText=css; if(into) into.appendChild(e); return e; };
   const u={holder:make('div','position:relative;display:flex;width:100%')}; u.stage=make('div','position:relative;background:#0b0b10;cursor:grab;touch-action:none',u.holder);
@@ -177,6 +177,12 @@ function edgeElements(){ const make=(tag,css,into)=>{ const e=document.createEle
   u.edit=make('div','position:absolute;left:10px;bottom:10px;display:none;gap:10px;align-items:center;flex-wrap:wrap;max-width:calc(100% - 40px);background:rgba(27,27,33,.94);border:1px solid #555;padding:8px 10px;font:12px system-ui;cursor:default',u.stage);
   ['pointerdown','pointerup','pointermove','wheel'].forEach(k=>u.edit.addEventListener(k,v=>v.stopPropagation()));
   const gl=u.paths.getContext('webgl',{alpha:true,premultipliedAlpha:true,antialias:true}); u.scene=gl&&edgeScene(gl); u.gl=gl; return u; }
+// Which names are written on the picture, each on or off by itself and remembered: the tables (leaves), the canvases that
+// hold them (branches), the instances with the links between them (roots), and the kits and units (buds).
+const NAMES=(()=>{ const on={leaves:true,branches:true,roots:true,buds:true}; for(const k in on) try{ if(localStorage.getItem('graph names '+k)==='off') on[k]=false; }catch(e){} return on; })();
+function nameSwitches(bar,before){ const box=document.createElement('span'); box.append('Names: '); const about={leaves:'tables',branches:'the canvases that hold them',roots:'instances, and the links between them',buds:'kits and units'};
+  Object.keys(NAMES).forEach(k=>{ const l=document.createElement('label'), c=document.createElement('input'); c.type='checkbox'; c.checked=NAMES[k]; l.title=about[k]; l.style.marginRight='8px'; l.append(c,' '+k); box.append(l);
+    c.addEventListener('change',()=>{ NAMES[k]=c.checked; try{ localStorage.setItem('graph names '+k,c.checked?'on':'off'); }catch(e){} show(); }); }); bar.insertBefore(box,before); }
 // The curves of this graph: made once, and again only when its tables or cables change.
 // Which tables and cables are asleep inside a unit, and which have only just gone in or come out, is kept from one shape to
 // the next, so those move and the rest stay where they are.
@@ -231,11 +237,14 @@ function renderEdges(p,peer,W,H){ stopEdges(); const info=document.getElementByI
   const o2=ui.back.getContext('2d'), n2=ui.names.getContext('2d'), own=Math.max(1e-9,...p.all.filter(t=>!t.kids.length).map(t=>t.s));
   // A table's dot eases the same way: its cost's shade and its size, before and after.
   const dotsTo=new Map(); p.all.forEach(t=>{ const o=kept.dots.get(t.key), to=[costShade(perTick(p,t)),Math.sqrt((t.kids.length?0:t.s)/own)], m=k=>o?o[k]+(o[k+2]-o[k])*before[0]:to[k]; dotsTo.set(t.key,[m(0),m(1),...to]); }); kept.dots=dotsTo;
+  const cores=coresOf(p,lay), coresTo=new Map(); cores.forEach(o=>{ const w0=kept.cores.get(o.key), m=o.look.map((v,k)=>w0?w0[k]+(w0[k+5]-w0[k])*before[0]:v); coresTo.set(o.key,[...m,...o.look]); }); kept.cores=coresTo;
   let share=0;
 )JS"
 R"JS(  function overlay(){ stale=false; [o2,n2].forEach(g=>{ g.setTransform(dpr,0,0,dpr,0,0); g.clearRect(0,0,w,H); });
     const strands=[new Path2D(),new Path2D()]; (function branch(x,a){ if(!x.kids) return; x.kids.forEach(c=>{ const b=seen(c.p), g=strands[x.canvas||x.holder?1:0]; g.moveTo(a[0],a[1]); g.lineTo(b[0],b[1]); branch(c,b); }); })(root,seen(root.p));
     o2.lineWidth=1; o2.strokeStyle='rgba(120,120,150,.13)'; o2.stroke(strands[0]); o2.strokeStyle='rgba(150,150,190,.28)'; o2.stroke(strands[1]);
+    cores.forEach(o=>{ const v=coresTo.get(o.key), at=k=>v[k]+(v[k+5]-v[k])*share, q=seen(o.c), r=at(0)*cam.r*EYE/(EYE-q[2]), a=(.1+.55*at(4))*(focus?.5:1), ink=[1,2,3].map(k=>Math.round(36+219*at(k))).join(','), g=o2.createRadialGradient(q[0]-r*.12,q[1]-r*.14,0,q[0],q[1],r);
+      [[0,.2],[.55,.26],[.82,.5],[.95,1],[1,0]].forEach(([d,f])=>g.addColorStop(d,'rgba('+ink+','+(a*f).toFixed(3)+')')); o2.fillStyle=g; o2.beginPath(); o2.arc(q[0],q[1],r,0,7); o2.fill(); o.seen=[q[0],q[1]+r]; });
     const near=new Set(); if(focus) paths.forEach(e=>{ if(inFocus(e)){ near.add(e.a); near.add(e.b); } }); if(focus&&focus.table) near.add(focus.table);
     const room=Math.sqrt(4*Math.PI*Math.sin(BAND)/lay.n)*cam.r, used=[], dots=[];
     const label=(text,x,y,strong,keep)=>{ n2.font=(strong?'600 12px':'11px')+' system-ui,sans-serif'; const tw=n2.measureText(text).width; x=Math.max(3,Math.min(w-tw-3,strong?x-tw/2:x));
@@ -244,13 +253,16 @@ R"JS(  function overlay(){ stale=false; [o2,n2].forEach(g=>{ g.setTransform(dpr,
     n2.textBaseline='middle'; p.all.forEach(t=>{ const x=lay.leaf.get(t.key), q=x&&seen(placed(t,x)); if(q&&q[0]>-40&&q[1]>-40&&q[0]<w+40&&q[1]<H+40) dots.push([t,q]); });
     dots.sort((a,b)=>a[1][2]-b[1][2]).forEach(([t,q])=>{ const v=dotsTo.get(t.key), r=Math.min(2.4,.7+room*.03)+5*(v[1]+(v[3]-v[1])*share);
       n2.fillStyle='rgba('+mix(v[0]+(v[2]-v[0])*share,COST).map(Math.round).join(',')+','+(focus&&!near.has(t)?.14:(kept.shape.deep(t)?.5:1)*Math.max(.22,Math.min(1,.62+.5*q[2]))).toFixed(2)+')'; n2.beginPath(); n2.arc(q[0],q[1],r,0,7); n2.fill(); });
+    if(!focus&&NAMES.roots) cores.forEach(o=>{ if(cam.r>150) label(o.name,o.seen[0],o.seen[1]+12,true,false); });
     // Mirrored tables, and each bud's own words.
     buds.forEach(b=>{ const [g,s]=budStage(b,overlay.now||performance.now(),calm), at=q=>q.map((v,i)=>v+(b.seat[i]+(v-b.mid[i])*.26-v)*s), hot=!focus||focus.table&&(b.g.unit===focus.table||b.g.tables.includes(focus.table)); if(!hot) return;
-      n2.fillStyle=css(b.ink||MINT); b.dots.forEach(d=>{ if(d.born>g) return; const q=seen(at(d.p)); n2.beginPath(); n2.arc(q[0],q[1],2.4-1.2*s,0,7); n2.fill(); }); if((b.hint||b.g.forming||g>=.62)&&(b.g.unit||b.g.kit||b.g.copy||b.g.forming||focus||buds.length<=4)){ const q=seen(b.g.unit?b.seat:b.dots.length?b.mid:b.seat); label(b.name,q[0],q[1]-14,true,false); } });
+      n2.fillStyle=css(b.ink||MINT); b.dots.forEach(d=>{ if(d.born>g) return; const q=seen(at(d.p)); n2.beginPath(); n2.arc(q[0],q[1],2.4-1.2*s,0,7); n2.fill(); }); if(NAMES.buds&&(b.hint||b.g.forming||g>=.62)&&(b.g.unit||b.g.kit||b.g.copy||b.g.forming||focus||buds.length<=4)){ const q=seen(b.g.unit?b.seat:b.dots.length?b.mid:b.seat); label(b.name,q[0],q[1]-14,true,false); } });
     // The canvases' own names where their branches begin, the larger first; then the tables' where there is room.
     if(!focus){ const heads=[]; (function find(x){ if(x.kids){ if(x.holder) heads.push(x); x.kids.forEach(find); } })(root);
-      heads.sort((a,b)=>!!b.slice-!!a.slice||b.size-a.size).forEach(x=>{ const q=seen(x.p); if(x.slice||Math.sqrt(x.size)*room>=70) label(x.holder.name.split('/').pop().slice(0,28),q[0],q[1],true,x.slice); }); }
-    if(room>46||near.size&&near.size<=80) dots.reverse().forEach(([t,q])=>{ if(near.has(t)||!focus&&room>46&&q[2]>-.2) label(t.name.split('/').pop().slice(0,34),q[0]+7,q[1],false); }); }
+      heads.sort((a,b)=>!!b.slice-!!a.slice||b.size-a.size).forEach(x=>{ const q=seen(x.p); if(x.slice?NAMES.roots:NAMES.branches&&Math.sqrt(x.size)*room>=70) label(x.holder.name.split('/').pop().slice(0,28),q[0],q[1],true,x.slice); }); }
+    // Each link once, by its own name, where it is half way.
+    if(NAMES.roots&&!focus){ const told=new Set(); paths.forEach((e,i)=>{ if(!e.link) return; const to=(e.b.inst||e.a.inst), id=to.link+'|'+to.name; if(told.has(id)) return; told.add(id); const q=seen(curves[i][STEPS>>1]); label('link '+to.link,q[0],q[1]-10,false); }); }
+    if(NAMES.leaves&&(room>46||near.size&&near.size<=80)) dots.reverse().forEach(([t,q])=>{ if(near.has(t)||!focus&&room>46&&q[2]>-.2) label(t.name.split('/').pop().slice(0,34),q[0]+7,q[1],false); }); }
   const settings=e=>e.link?'a link between two instances':'queue '+e.slots+(e.keep?', keeps the latest '+e.keep:', keeps all')+(e.change?', delta-only':'')+(e.delay?', delay '+e.delay:'')+', when empty: '+(EMPTY[e.empty]||e.empty);
   const reading=(e,tag)=>!e?tag+': no such path':!e.on?tag+': not metered   '+settings(e):tag+': '+metric(e.pps)+' packets/s   '+metric(e.bps)+' B/s'+(e.writes?' ('+metric(e.bytes/e.writes)+' B each)':'')+
     '   waiting '+e.mean.toFixed(1)+' of '+e.slots+' on average, full '+(100*e.fullShare).toFixed(1)+'% of ticks   refused '+e.refused+'   dropped '+e.dropped+'\n'+(tag==='now'?'':tag+': ')+(e.link?'':queueText(e))+'   ['+settings(e)+']';
@@ -384,6 +396,6 @@ R"JS(  // What is held can be changed: a table's running, or a path's contract w
 function edgeLegend(p,peer){ const e=pathsOf(p).filter(x=>x.on), live=e.filter(x=>x.pps>0), swatch=(stops)=>'<span style="display:inline-block;width:90px;height:9px;vertical-align:middle;background:linear-gradient(90deg,'+stops.map(s=>css(s[1])+' '+100*s[0]+'%').join(',')+')"></span>';
   const total=live.reduce((a,x)=>a+x.bps,0);
   return live.length+' of '+e.length+' metered paths moving, '+metric(total)+' B/s. '+(peer?'Bytes/s, less '+swatch(CHANGE)+' more (10x at the ends), violet only in B':'Packets/s, few '+swatch(TRAFFIC)+' many')+
-    '. Width: bytes/s. Comets run from writer to reader. <span style="color:'+css(ALERT)+'">\u26a0 Red stripes</span>: full or refusing. Dots: tables, by their time a game tick, little '+swatch(COST)+' 10 ms.'+(groupsOf(p).length?' <span style="color:'+css(MINT)+'">Buds</span>: kits, groups of tables compiled as one row for another instance, drawn as far as each has really got; a label alone is a group that could become one'+(p.joinable?' ('+p.joinable+' of '+p.all.length+' tables could join one)':'')+'. <span style="color:'+css(GOLD)+'">Gold bands</span>: one unit stands for them; a <span style="color:'+css(GOLD)+'">gold shell</span>: the tables under it are compiled into one row, which runs, and lie asleep inside, ready to go on by themselves; its openings are the cables it really has.':'')+lookingText(p); }
+    '. Width: bytes/s. Comets run from writer to reader. <span style="color:'+css(ALERT)+'">\u26a0 Red stripes</span>: full or refusing. Dots: tables, by their time a game tick, little '+swatch(COST)+' 10 ms. The clear ball in the middle is the whole instance: its size the time it takes in a tick, <span style="color:#f66">red</span> how much of it is full or refusing, <span style="color:#6e6">green</span> how near it is to 60 ticks a second, <span style="color:#69f">blue</span> its bytes a second, and more solid the more of its tables are awake.'+(groupsOf(p).length?' <span style="color:'+css(MINT)+'">Buds</span>: kits, groups of tables compiled as one row for another instance, drawn as far as each has really got; a label alone is a group that could become one'+(p.joinable?' ('+p.joinable+' of '+p.all.length+' tables could join one)':'')+'. <span style="color:'+css(GOLD)+'">Gold bands</span>: one unit stands for them; a <span style="color:'+css(GOLD)+'">gold shell</span>: the tables under it are compiled into one row, which runs, and lie asleep inside, ready to go on by themselves; its openings are the cables it really has.':'')+lookingText(p); }
 )JS";
 }  // namespace house_load

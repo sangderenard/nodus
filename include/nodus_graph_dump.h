@@ -512,6 +512,7 @@ function live(){ const legend=document.getElementById('legend'), hold=document.c
   const choice=(name,values,text)=>{ const l=document.createElement('label'), s=document.createElement('select'); l.append(name+' ',s); bar.insertBefore(l,legend); values.forEach(v=>s.add(new Option(text(v),v)));
     try{ const kept=localStorage.getItem('graph '+name); if(values.includes(+kept)&&kept!==null) s.value=kept; }catch(e){} s.addEventListener('change',()=>{ try{ localStorage.setItem('graph '+name,s.value); }catch(e){} clearTimeout(timer); look(); }); return s; };
   const long=v=>v<60?v+' s':v/60+' min', every=choice('Update every',[2,5,10,30,60,300],long), over=choice('Average over',[0,10,30,60,300,900],v=>v?'the last '+long(v):'each update');
+  nameSwitches(bar,legend);
   // The samples an average may start from, about a fifteenth of its length apart. The newest one old enough is the start;
   // until there is one, the average is over what there is.
   const step=p=>{ const w=+over.value; if(past.length&&(p.id!==past[0].id||p.ticks<past[past.length-1].ticks)) past=[];

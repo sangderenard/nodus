@@ -206,6 +206,8 @@ struct NodusHeadlessGraph {
     uint64_t units_laid = 0;             // how often a table was fused or taken apart
     std::array<uint64_t, 3> units_seen{};      // what `units` was read at
     std::vector<nodus::canvas_hook::TimingUnit> units;         // the fused tables as a reading gives them (see_units)
+    struct Still { NodusHeadlessGraph* canvas; int32_t module; std::string label; };
+    std::vector<Still> held_still;       // tables standing still while the keeper times (FuseGroup b = 7): let go before a save
     uint64_t fuse_epoch = 0;             // how often its tables, rows or cables were changed, by whoever asked (FuseGroup b = 4)
     bool policy_trial = false;
     // At the top of a tree: rows being replaced by another version (canvas_hook.h ReplaceRows), and how the last went.
@@ -2093,8 +2095,17 @@ extern "C" int32_t nodus_headless_union_file(NodusHeadlessGraph* g, const char* 
 
 namespace { bool end_policy_trial(NodusHeadlessGraph* g); }
 
+// Tables that stood still while the canvas timed itself go on. One whose place another table has now is left alone.
+static void let_go(NodusHeadlessGraph* g) {
+    for (const auto& s : std::exchange(g->held_still, {})) {
+        GP_CanvasModuleDesc d{};
+        if (nodus_headless_get_module_desc(s.canvas, s.module, &d) && s.label == d.label) nodus_headless_set_module_paused(s.canvas, s.module, 0);
+    }
+}
+
 extern "C" int32_t nodus_headless_save_file(NodusHeadlessGraph* g, const char* path) {
     if (!g || !g->ctx || !path) return 0;
+    let_go(g);
     if (g->policy_trial && !end_policy_trial(g)) return 0;   // a change nobody kept is not saved
     // Collect trailer state first so a refusal leaves no file behind.
     struct OutPort { const std::string* name; const PortBinding* pb; int32_t is_output; };
