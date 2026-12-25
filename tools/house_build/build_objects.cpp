@@ -20,6 +20,7 @@
 #include "nodus_shell_contract.h"
 #include "house/phong_board.h"
 #include "house/photo_desk.h"
+#include "house/studio_lights.h"
 #include "house/hdr_board.h"
 #include "house/light_board.h"
 #include "house/camera_rack.h"
@@ -1130,6 +1131,24 @@ void lay_photo_desk(HouseBuild& h) {
     if (walker.empty() || camera.empty() || raster.empty()) throw std::runtime_error("The photo desk needs the walk board, the view rack and the Phong renderer");
     const auto at = "@" + board + ".photo_desk:";
     const std::string tensors = "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip";
+    // Its second chip holds the lamps' dials: what each gives goes to the light board, from what its circuit delivers.
+    StudioLightsSettings lamps;
+    for (auto& line : h.lines_of("studio_lamp")) {
+        auto& l = lamps.lamps.emplace_back();
+        if (!(line >> std::quoted(l.group) >> std::quoted(l.profile) >> l.full >> l.level)) throw invalid("lamp " + l.group);
+    }
+    if (!lamps.lamps.empty()) {
+        h.row(canvas, table, "studio_lights", saved(lamps));
+        std::string light;
+        for (auto& line : h.lines_of("map_compute_board")) {
+            std::string name, chip;
+            if (line >> std::quoted(name) >> std::quoted(chip) && chip == "nodus.studio.light") light = name;
+        }
+        if (light.empty()) throw std::runtime_error("The studio's lamps need the light board");
+        const std::string text = "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip";
+        h.cable("@" + board + ".studio_lights:lamp levels > @" + light + ".light_in:11", text);
+        h.cable("@House power.*:light levels > @" + board + ".studio_lights:circuit levels", text);
+    }
     h.cable(at + "stands > @" + walker + ".walk_collide:edits", "bytes " + std::to_string(sizeof(WalkEdit)) + " slots 64 empty skip");
     h.cable(at + "camera head > @" + camera + ".rack_camera:4", tensors);
     h.cable(at + "photo order > @" + raster + ".phong_raster:" + std::to_string(raster_photo_order_pin), tensors);
@@ -1320,6 +1339,16 @@ void lay_control_desk(HouseBuild& h) {
             PhotoCommand words{};
             std::ranges::copy(action,words.text.begin());
             route(face,"@"+photo_desk+".photo_desk:commands",words);
+        } else if (machine=="studio_lights" && !photo_desk.empty()) {
+            int lamp=0;
+            bool known=false;
+            for (auto& entry : h.lines_of("studio_lamp")) {
+                std::string group;
+                if ((known=bool(entry>>std::quoted(group)) && group==action)) break;
+                ++lamp;
+            }
+            if (!known) throw std::runtime_error("The dial of no studio lamp: "+action);
+            route(face,"@"+photo_desk+".studio_lights:dials",StudioLampOrder{lamp,0});
         } else if (machine=="game" && action=="reload" && !inventory.empty() && !drag) {
             route(face,"@"+inventory+".inventory:reload",std::uint64_t{});
             face.actor_offset=0;

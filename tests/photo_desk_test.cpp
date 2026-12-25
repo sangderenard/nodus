@@ -1,5 +1,6 @@
 // The photo desk's row: words in, the studio's stands and the camera sent to their places, the picture ordered and shown.
 #include "house/photo_desk.cpp"
+#include "house/studio_lights.cpp"
 #include "house_row_test_ports.h"
 
 #ifdef NDEBUG
@@ -180,9 +181,71 @@ void every_machine() {
     }
     assert(shot == 3);                          // the hoist does not fit the studio and is passed over
 }
+std::map<std::string, double> levels(Ports& p) {
+    std::map<std::string, double> out;
+    const auto tensor = p.take<std::uint64_t>(2);
+    NodusTensorDesc d{};
+    assert(nodus_tensor_describe(tensor, &d) == NODUS_OK && d.dtype == NODUS_DTYPE_U8 && d.rank == 1);
+    std::string text(std::size_t(d.total_bytes), ' ');
+    assert(nodus_tensor_read(tensor, 0, text.data(), text.size()) == std::int64_t(text.size()));
+    nodus_tensor_destroy(tensor);
+    std::istringstream lines(text);
+    std::string group, profile;
+    for (double gain{}; lines >> std::quoted(group) >> std::quoted(profile) >> gain;) out[group] = gain;
+    return out;
+}
+void lamps() {
+    StudioLightsSettings s;
+    s.lamps = {{"studio/key left", "tungsten_3200k", 16., .5}, {"studio/fill", "lambertian_diffuser", 1.2, .25}};
+    const auto fresh = [](const StudioLightsSettings& settings) {
+        auto row = std::unique_ptr<ITool>(make_studio_lights());
+        MemoryOutputArchive saved;
+        assert(settings.serialize(saved));
+        MemoryInputArchive in(saved.bytes);
+        assert(row->deserialize(in));
+        return row;
+    };
+    auto row = fresh(s);
+    Ports p;
+    p.available[2] = true;
+    p.run(*row);
+    assert(levels(p) == (std::map<std::string, double>{{"studio/key left", 8.}, {"studio/fill", .3}}));
+    p.run(*row);
+    assert(p.outputs[2].empty());                       // nothing new, nothing sent
+    p.send(0, StudioLampOrder{0, 0});                   // a press: full, and the next one off
+    p.run(*row);
+    assert(levels(p)["studio/key left"] == 16.);
+    p.send(0, StudioLampOrder{0, 0});
+    p.send(0, StudioLampOrder{1, -1});
+    p.send(0, StudioLampOrder{7, 1});
+    p.run(*row);
+    const auto off = levels(p);
+    assert(off.at("studio/key left") == 0. && std::abs(off.at("studio/fill") - .15) < 1e-12);
+    // The circuit's breaker: no light, whatever the dial says; then as it was.
+    const auto circuit = [&](const std::string& text) {
+        const std::uint64_t n = text.size();
+        const auto t = nodus_tensor_create(NODUS_DTYPE_U8, 1, &n);
+        nodus_tensor_write(t, 0, text.data(), text.size());
+        p.send(1, t);
+        p.run(*row);
+    };
+    circuit("\"studio/fill\" 0\n\"kitchen\" 0\n");
+    assert(levels(p)["studio/fill"] == 0.);
+    circuit("\"studio/fill\" 1\n");
+    assert(std::abs(levels(p)["studio/fill"] - .15) < 1e-12);
+    circuit("\"studio/fill\" 1\n");
+    assert(p.outputs[2].empty());
+    // The dials are where they were after a save.
+    MemoryOutputArchive saved;
+    assert(row->serialize(saved));
+    MemoryInputArchive in(saved.bytes);
+    StudioLightsSettings kept;
+    assert(kept.deserialize(in) && kept.lamps[0].level == 0. && kept.lamps[1].level == .125);
+}
 }  // namespace
 
 int main() {
+    lamps();
     one_picture();
     every_machine();
     std::puts("photo desk ok");
