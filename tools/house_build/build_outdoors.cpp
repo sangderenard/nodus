@@ -583,7 +583,7 @@ constexpr int kGroundDepthBands = 8;
 // and subsoil slabs and the pieces they are cut into (grade_slab, grade_piece), the timbers' count (tunnel_lumber),
 // the aquarium (pond_aquarium, aquarium_stack), the shovel (garden_soil names its part among the inventory's), the
 // lot's bounds (minimum, maximum), the strata (ground_stratum), and the house's volumes below the ground's top
-// (surface: a floor laid in the world, not on a pose, keeps the air over it up to the ground's top out of the soil).
+// (surface: a floor laid in the world, or the freight car's, keeps the air over it up to the ground's top out of the soil).
 void read_ground(const HouseBuild& h, GroundSetup& setup) {
     auto& s = setup.survey;
     auto& f = setup.face;
@@ -706,12 +706,18 @@ void read_ground(const HouseBuild& h, GroundSetup& setup) {
         stratum.vein = std::uint8_t(vein);
         s.strata.push_back(stratum);
     }
+    // The freight car is the one floor on a pose that has a room of its own: it is written at its lower landing and
+    // goes up from there, so its shaft stays open from that floor to the ground's top. Its pose is the lift's first.
+    int car{};
+    for (auto& row : h.lines_of("map_freight_lift"))
+        if (!(row >> car) || car <= 0) throw std::runtime_error("Invalid freight car pose");
     for (auto& row : h.lines_of("surface")) {
         std::array<std::array<double, 3>, 3> corner{};
         for (auto& point : corner) for (auto& v : point) row >> v;
         if (!row) throw std::runtime_error("Invalid walk surface");
         int pose{};
-        if (row >> pose && pose != 0) continue;   // a floor on a pose moves with its part: not a room's floor
+        // Any other floor on a pose moves with its part: not a room's floor.
+        if (row >> pose && pose != 0 && pose != car) continue;
         const double y = corner[0][1];
         if (std::abs(corner[1][1] - y) > 1e-6 || std::abs(corner[2][1] - y) > 1e-6 || y >= top - 1e-6) continue;
         GroundModel::Keep keep;

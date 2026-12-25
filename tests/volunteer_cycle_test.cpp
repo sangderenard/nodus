@@ -1,6 +1,6 @@
 // The volunteer cycle end to end (case a11b5c9b1be74c9b9fb684790f7fd5a3): one cycle, two tables, and the mint.
 //
-//   tensor mint:        Input(6) | tensor_mint (U64[8,10] batches)
+//   tensor mint:        Input(6) | tensor_mint (U64[8,12] batches)
 //   volunteer library:  Input(2) | nodus.volunteer.library | Output(1)   (Input 0: queued work; Input 1: from work)
 //   volunteer work:     Input(1) | one work row per GPU | Output(1)
 //   edges:   library Output -> work Input, work Output -> library Input 1 (lossless tensor FIFOs);
@@ -189,7 +189,7 @@ int main(int argc, char** argv) {
     for (int k = 0; k < 6; ++k)
         if (!nodus_headless_declare_input_port_ex(graph, params[k], mint, k, &scalar)) return fail("mint ports");
     if (!nodus_headless_declare_input_port_ex(graph, "work", lib, 0, &lossless)) return fail("work port");
-    const float mint_settings[6] = {14.0f, 8.0f, 10.0f, 0.0f, 0.0f, 4.0f};  // U64[8,10], keep 4
+    const float mint_settings[6] = {14.0f, 8.0f, 12.0f, 0.0f, 0.0f, 4.0f};  // U64[8,12], keep 4
     for (int k = 0; k < 6; ++k) nodus_headless_push_token(graph, params[k], &mint_settings[k], sizeof(float));
 
     // The work: half the targets left to the library, half set ahead of time (device + 1).

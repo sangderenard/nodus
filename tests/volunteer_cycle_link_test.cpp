@@ -2,7 +2,7 @@
 // work on a volunteer process, the cycle's two lossless edges carried by the link's bulk stream.
 //
 // Server (this process; a LinkListener on 127.0.0.1, it never dials):
-//   tensor mint:        Input(6) | tensor_mint | Input(6) | tensor_mint      (U64[8,10] batches)
+//   tensor mint:        Input(6) | tensor_mint | Input(6) | tensor_mint      (U64[8,12] batches)
 //   volunteer library:  Input(2) | nodus.volunteer.library | Output(1)       (Input 0: queued work; 1: from the link)
 //   server link:        intake | intake | intake | cycle.server.bulk.send | tensor_returns | Input(3) | tensor_filter_send
 //   server receive:     cycle.server.bulk.receive | Output(1)                (arrivals onto its stack, then out)
@@ -131,7 +131,7 @@ struct Canvas {
     }
     // A mint row's six parameters (dtype d0 d1 d2 d3 depth) on Input `contact0`.. of table `mint`.
     bool mint_settings(int mint, int contact0, const char* prefix) {
-        const float values[6] = {14.0f, 8.0f, 10.0f, 0.0f, 0.0f, 4.0f};  // U64[8,10], keep 4
+        const float values[6] = {14.0f, 8.0f, 12.0f, 0.0f, 0.0f, 4.0f};  // U64[8,12], keep 4
         for (int k = 0; k < 6; ++k) {
             const std::string name = std::string(prefix) + std::to_string(k);
             if (!nodus_headless_declare_input_port_ex(graph, name.c_str(), mint, contact0 + k, &scalar)) return false;
@@ -150,7 +150,7 @@ struct Canvas {
                                      std::to_string(2 - i) + ":loop";
             if (!pair(text.c_str())) return false;
         }
-        const float sizes[3] = {640.0f, 0.0f, 0.0f};  // the batch, U64[8,10]
+        const float sizes[3] = {768.0f, 0.0f, 0.0f};  // the batch, U64[8,12]
         for (int k = 0; k < 3; ++k) {
             const std::string name = std::string(prefix) + std::to_string(k);
             if (!nodus_headless_declare_input_port_ex(graph, name.c_str(), t, k, &scalar)) return false;

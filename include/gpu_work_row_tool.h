@@ -17,17 +17,20 @@
 
 namespace nodus::gpu {
 
-// The cycle's batch: U64[N,10], one slot per row. Word 0 of a slot is its kind (the payload's size); the other nine
-// words are the payload. The kinds (owner-agreed 2026-11-18):
+// The cycle's batch: U64[N,12], one slot per row. Word 0 of a slot is its kind (the payload's size); the other eleven
+// words are the payload and spare words, which are 0. The kinds (owner-agreed 2026-11-18; 12 words 2026-12-24):
 //   0  null sentinel (an empty slot)
-//   7  work packet: card, base, invocations, work id, Y invocations (0 = one-dimensional), target, program
-//   9  receipt: the job row's receipt U64[9], unchanged
+//   8  work packet: card, base, invocations, work id, Y invocations (0 = one-dimensional), target, program, level
+//      (0 = the whole program); then at kAdapter the chosen device's adapter and its node mask (0 = not declared)
+//  10  receipt: the job row's receipt U64[9], unchanged, and the level the work ran at
+// No batch worker strips a program yet: the library writes level 0 and a receipt's level is 0.
 // A target names a Vulkan device as device + 1, UINT64_MAX for CPU, or 0 for library choice. The program is the job contract's
 // program_id (owner, 2026-11-19: "Yes, add it"), so one device takes mixed jobs; 0 = any program on that device.
 // The batch is a tensor the tensor mint lends; it travels library -> work -> library on two lossless edges.
 struct VolunteerSlots {
-    static constexpr std::size_t kWords = 10;
-    static constexpr std::uint64_t kNull = 0, kWork = 7, kReceipt = 9;
+    static constexpr std::size_t kWords = 12;
+    static constexpr std::uint64_t kNull = 0, kWork = 8, kReceipt = 10;
+    static constexpr std::size_t kLevel = 8, kAdapter = 9;  // words of a work slot; the node mask follows the adapter
 };
 
 // One GPU's work row for one program. It wraps that device's job row (a registered shader job row

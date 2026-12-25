@@ -67,7 +67,7 @@ int main(int argc,char** argv) {
             const auto token=producer.take<std::uint64_t>(1);
             NodusTensorDesc desc{};
             if(nodus_tensor_describe(token,&desc)==NODUS_OK && desc.dtype==NODUS_DTYPE_U64 && desc.rank==1 && desc.shape[0]==7) {
-                const std::uint64_t shape[]{1,10};native.send(0,nodus_tensor_create(NODUS_DTYPE_U64,2,shape));
+                const std::uint64_t shape[]{1,nodus::gpu::VolunteerSlots::kWords};native.send(0,nodus_tensor_create(NODUS_DTYPE_U64,2,shape));
             }
             native.send(library.settled_pin()+1,token);run(library,native);
         }

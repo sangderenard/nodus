@@ -123,7 +123,7 @@ public:
     //   U64[7] (no level word) is level 0: the work is never stripped. The level word is the deepest level the work may
     //   be stripped to for speed; how far it is stripped is the Level number above. Law orders honour it;
     //   U64[6] (no program word) is program 0, any job on the target device;
-    //   U64[N,10] batch (gpu_work_row_tool.h VolunteerSlots): each receipt slot finishes its work, or re-queues it
+    //   U64[N,12] batch (gpu_work_row_tool.h VolunteerSlots): each receipt slot finishes its work, or re-queues it
     //   when it failed (rule 2: retry, no re-checking); each null slot is filled with queued work, its target kept
     //   when set ahead of time and otherwise chosen by the library's metrics (rule 1).
     // Empty batches come from the tensor mint on the row's own port "blank"; a batch with nothing left to carry goes

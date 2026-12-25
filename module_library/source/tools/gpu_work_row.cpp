@@ -244,7 +244,8 @@ void GpuWorkRowTool::execute_inline(ToolStackContext& context) {
     for (std::size_t s = 0; s < slots; ++s) {
         std::uint64_t* slot = &words[s * VolunteerSlots::kWords];
         if (!takes(slot)) continue;
-        const Packet packet{slot[1], slot[2], slot[3], slot[4], slot[5], slot[6], slot[7], slot[8], slot[9]};
+        const Packet packet{slot[1], slot[2], slot[3], slot[4], slot[5], slot[6], slot[7],
+                            slot[VolunteerSlots::kAdapter], slot[VolunteerSlots::kAdapter + 1]};
         std::fill(slot, slot + VolunteerSlots::kWords, 0);
         const Receipt receipt = dispatch(packet, context.row_ports);
         std::lock_guard<std::mutex> lock(mutex_);
@@ -294,7 +295,8 @@ void GpuWorkRowTool::execute_stack(ToolStackContext& context) {
             std::uint64_t* slot = &words[s * VolunteerSlots::kWords];
             if (!takes(slot)) continue;  // another device's, or another program's work on this device: its own row's
             if (!job_ || pending_.size() + running_ >= capacity_) break;  // no room: the slot stays for a later pass
-            pending_.push_back({slot[1], slot[2], slot[3], slot[4], slot[5], slot[6], slot[7], slot[8], slot[9]});
+            pending_.push_back({slot[1], slot[2], slot[3], slot[4], slot[5], slot[6], slot[7],
+                                slot[VolunteerSlots::kAdapter], slot[VolunteerSlots::kAdapter + 1]});
             std::fill(slot, slot + VolunteerSlots::kWords, 0);
             ++counts_.taken;
             changed = true;

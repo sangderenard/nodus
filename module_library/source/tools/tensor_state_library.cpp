@@ -5,6 +5,7 @@
 #include "house/video_profile.h"
 #include "nodus_work_records.h"   // winsock2.h before windows.h
 #include "tensor_state_library_tool.h"
+#include "gpu_work_row_tool.h"    // VolunteerSlots: the batch slot's form
 #include "kernel_vulkan_runner.h"
 
 #include <algorithm>
@@ -618,8 +619,8 @@ bool TensorStateLibraryTool::pin_gpu(std::uint64_t card,std::uint64_t address,
 // ---- The volunteer cycle (case a11b5c9b1be74c9b9fb684790f7fd5a3) -------------------------------------------------
 // Slot kinds and layout: include/gpu_work_row_tool.h (VolunteerSlots). A target is device + 1; 0 = choose.
 namespace {
-constexpr std::size_t kSlotWords=10;
-constexpr std::uint64_t kSlotNull=0,kSlotWork=7,kSlotReceipt=9;
+constexpr std::size_t kSlotWords=VolunteerSlots::kWords;
+constexpr std::uint64_t kSlotNull=VolunteerSlots::kNull,kSlotWork=VolunteerSlots::kWork,kSlotReceipt=VolunteerSlots::kReceipt;
 }
 
 TensorStateLibraryTool::CycleCounts TensorStateLibraryTool::cycle_counts() const {
@@ -1147,13 +1148,12 @@ void TensorStateLibraryTool::fill_and_settle_locked(std::vector<std::uint64_t>& 
         std::copy(packet.begin(),packet.begin()+5,slot+1);
         slot[6]=target;
         slot[7]=packet[6];  // the program
-        // Spare words of a work slot (receipts use their original nine).
         // The selected compacted context supplies the actual physical adapter.
-        slot[8]=slot[9]=0;
+        std::fill(slot+VolunteerSlots::kLevel,slot+kSlotWords,0);
         if(target!=kCpuTarget && target<=device_identities_.size() && device_identities_[target-1]) {
             const auto& identity=*device_identities_[target-1];
-            std::memcpy(&slot[8],identity.adapter.data(),identity.adapter.size());
-            slot[9]=identity.node_mask;
+            std::memcpy(&slot[VolunteerSlots::kAdapter],identity.adapter.data(),identity.adapter.size());
+            slot[VolunteerSlots::kAdapter+1]=identity.node_mask;
         }
         outstanding_[packet[3]]=packet;
         sent_at_[packet[3]]={std::chrono::steady_clock::now(),target};

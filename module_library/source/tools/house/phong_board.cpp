@@ -586,12 +586,15 @@ private:
         auto* lanes = columns<double>(table,"lanes",phong_lane_fields*phong_lanes);
         auto* knobs = columns<double>(table,"knobs",10);
         auto* profile = columns<double>(table,"profile",6);
-        // AUTO: the rule, the last frame times (a ring), {frames held, the next place, seconds of quick drawing}, and
-        // whether AUTO has turned to the Base shader.
-        auto* rule = columns<double>(table,"auto_rule",4);
-        auto* frames = columns<double>(table,"auto_frames",phong_auto_window);
-        auto* tally = columns<double>(table,"auto_state",3);
-        auto& fast = *columns<std::int64_t>(table,"auto_fast");
+        // AUTO: the rule; and each lane's last frame times (a ring), its phong_auto_fields, and whether it has turned
+        // to the Base shader.
+        auto* rule = columns<double>(table,"auto_rule",5);
+        auto* frames = columns<double>(table,"auto_frames",phong_auto_window*phong_lanes);
+        auto* tally = columns<double>(table,"auto_state",phong_auto_fields*phong_lanes);
+        auto* fast = columns<std::int64_t>(table,"auto_fast",phong_lanes);
+        const auto on_auto = [&](int k) {
+            return std::llround(lanes[phong_lane_fields*k+5]) == std::int64_t(phong_shader_auto);
+        };
         auto* digits = columns<std::int64_t>(table,"digit_mask",30);
         if (!started_) {
             powered = 1;
@@ -599,32 +602,33 @@ private:
             lane = 0;
             for (int k = 0; k < phong_lanes; ++k) {
                 const PhongLane d{};
-                // The player's lane starts on AUTO.
                 const double init[phong_lane_fields]{double(d.coverage),double(d.aa),double(d.redraw),d.ev,d.softness,
-                                                     double(k ? d.shader : std::int64_t(phong_shader_auto)),
-                                                     double(d.layers),double(d.marks)};
+                                                     double(d.shader),double(d.layers),double(d.marks)};
                 std::copy_n(init,phong_lane_fields,lanes+phong_lane_fields*k);
             }
             std::fill_n(profile,6,-1.);
-            if (!(rule[0] > 0.)) std::copy_n(phong_auto_rule,4,rule);   // a rule set in the table is kept
-            std::fill_n(tally,3,0.);
-            fast = 0;
+            if (!(rule[0] > 0.)) std::copy_n(phong_auto_rule,5,rule);   // a rule set in the table is kept
+            std::fill_n(tally,phong_auto_fields*phong_lanes,0.);
+            std::fill_n(fast,phong_lanes,std::int64_t{});
             started_ = paint_ = true;
         }
         std::size_t bytes{};
-        double drawn_ms = 0.;   // this turn's new frames, their times together
-        int newest = -1;        // where the ring holds the newest of them
+        std::array<double,phong_lanes> drawn_ms{};   // each lane's new frames this turn, their times together
         for (PhongProfile samples{}; port.consume(port.host,0,samples.data(),sizeof(samples),&bytes);) {
             if (bytes != sizeof(samples)) continue;
-            for (int i = 0; i < 6; ++i) if (samples[i] >= 0.) profile[i] = samples[i];
-            paint_ = true;
-            // The first number is the player feed's frame time, ms: kept for AUTO.
-            if (!std::isfinite(samples[0]) || samples[0] < 0.) continue;
-            newest = std::clamp(int(tally[1]),0,phong_auto_window-1);
-            frames[newest] = samples[0];
-            tally[1] = double((newest+1)%phong_auto_window);
-            tally[0] = std::min(tally[0]+1.,double(phong_auto_window));
-            drawn_ms += samples[0];
+            const int from = samples[5] > 0. ? int(std::min(samples[5],double(phong_lanes-1))) : 0;
+            // The machine shows the player feed's numbers.
+            if (!from) {
+                for (int i = 0; i < 5; ++i) if (samples[i] >= 0.) profile[i] = samples[i];
+                paint_ = true;
+            }
+            if (!on_auto(from) || !std::isfinite(samples[0]) || !(samples[0] > 0.)) continue;
+            auto* state = tally+phong_auto_fields*from;
+            const int at = std::clamp(int(state[1]),0,phong_auto_window-1);
+            frames[phong_auto_window*from+at] = samples[0];
+            state[1] = double((at+1)%phong_auto_window);
+            state[0] = std::min(state[0]+1.,double(phong_auto_window));
+            drawn_ms[std::size_t(from)] += samples[0];
         }
         // The servos' time: the room clock's game seconds since the last turn.
         double dt = 0.;
@@ -634,24 +638,39 @@ private:
             clock_ = sample.seconds;
             clock_seen_ = true;
         }
-        // AUTO goes by the median of the player feed's last frames, and only on a turn that brought new ones: over
-        // the slow mark it turns to the Base shader; under the quick mark for long enough it turns back to Studio and
-        // waits for a whole new set of frames. The time is the room clock's, and never less than the frames' own.
-        if (const int window = int(std::clamp<std::int64_t>(std::llround(rule[0]),1,phong_auto_window));
-            newest >= 0 && int(tally[0]) >= window) {
+        // AUTO, lane by lane, by the median of the lane's own last frames and only on a turn that brought new ones. The
+        // time is the room clock's, and never less than the frames' own. After a turn a whole new set of frames is
+        // taken, so frames of the other shader do not count.
+        const int window = int(std::clamp<std::int64_t>(std::llround(rule[0]),1,phong_auto_window));
+        for (int k = 0; k < phong_lanes; ++k) {
+            auto* state = tally+phong_auto_fields*k;
+            if (!on_auto(k)) {
+                std::fill_n(state,phong_auto_fields,0.);
+                fast[k] = 0;
+                continue;
+            }
+            const double drawn = drawn_ms[std::size_t(k)]*.001, spent = std::max(dt,drawn);
+            double &held = state[0], &quick = state[2], &wait = state[3], &gap = state[4];
+            wait = std::max(0.,wait-spent);
+            gap += spent;
+            if (!(drawn > 0.)) continue;
+            // A feed that stood still for longer than a slow frame was not being drawn quickly all that while.
+            const double since = std::min(gap,std::max(drawn,rule[1]*.001));
+            gap = 0.;
+            if (int(held) < window) continue;
             double last[phong_auto_window];
-            for (int k = 0; k < window; ++k) last[k] = frames[(newest+phong_auto_window-k)%phong_auto_window];
+            const int next = std::clamp(int(state[1]),0,phong_auto_window-1);
+            for (int j = 0; j < window; ++j)
+                last[j] = frames[phong_auto_window*k+(next+phong_auto_window-1-j)%phong_auto_window];
             std::nth_element(last,last+window/2,last+window);
             const double median = last[window/2];
-            const auto was = fast;
-            if (!fast) {
-                if (median > rule[1]) fast = 1, tally[2] = 0.;
-            } else if (median < rule[2]) {
-                tally[2] += std::max(dt,drawn_ms*.001);
-                if (tally[2] >= rule[3]) fast = 0, tally[0] = 0., tally[2] = 0.;
-            } else tally[2] = 0.;
-            if (fast != was)
-                nodus::video_profile::mark("auto_shader",std::uint64_t(fast),std::uint64_t(std::llround(median*1000.)));
+            quick = fast[k] && median < rule[2] ? quick+since : 0.;
+            if (wait > 0. || !(fast[k] ? quick >= rule[3] : median > rule[1])) continue;
+            fast[k] = !fast[k];
+            wait = fast[k] ? std::max(rule[3],rule[4]) : rule[3];
+            held = quick = 0.;
+            nodus::video_profile::mark(fast[k] ? "auto_base" : "auto_studio",std::uint64_t(k),
+                                       std::uint64_t(std::llround(median*1000.)));
         }
         for (PhongControl control{}; port.consume(port.host,1,&control,sizeof(control),&bytes);) {
             if (bytes != sizeof(control) || !powered) continue;
@@ -694,15 +713,11 @@ private:
             default: break;
             }
         }
-        // What a lane draws with: its switch's shader, or on AUTO the one the frame times chose. With no lane on AUTO
-        // nothing is chosen. The display's last number is the player lane's (0 Studio, 1 Base, 2 Cartoon).
-        bool automatic = false;
-        for (int k = 0; k < phong_lanes; ++k)
-            automatic |= std::llround(lanes[phong_lane_fields*k+5]) == std::int64_t(phong_shader_auto);
-        if (!automatic) fast = 0, tally[2] = 0.;
+        // What a lane draws with: its switch's shader, or on AUTO the one its frame times chose. The display's last
+        // number is the player lane's (0 Studio, 1 Base, 2 Cartoon).
         const auto drawn = [&](int k) {
-            const auto set = std::clamp<std::int64_t>(std::llround(lanes[phong_lane_fields*k+5]),0,phong_shader_count-1);
-            return set == phong_shader_auto ? std::int64_t(fast ? phong_shader_base : phong_shader_studio) : set;
+            if (on_auto(k)) return std::int64_t(fast[k] ? phong_shader_base : phong_shader_studio);
+            return std::clamp<std::int64_t>(std::llround(lanes[phong_lane_fields*k+5]),0,phong_shader_auto-1);
         };
         if (const double shown = double(drawn(0)); profile[5] != shown) profile[5] = shown, paint_ = true;
         // The selected lane is what the knobs read and the fields hold.
