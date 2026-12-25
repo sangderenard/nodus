@@ -885,8 +885,18 @@ target_link_libraries(nodus_row_build PRIVATE nodus_headless nodus_tensor_core c
 target_compile_features(nodus_row_build PUBLIC cxx_std_20)
 target_compile_definitions(nodus_row_build PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
 
+# Which graphics card a program's OpenGL uses (tools/host/high_performance_gl.cpp): the fastest, or with this off the
+# primary monitor's.
+option(NODUS_FAST_GL "Programs that run rows ask Windows for the fastest graphics card" ON)
+function(nodus_fast_gl target)
+  if(WIN32 AND NODUS_FAST_GL)
+    target_sources(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools/host/high_performance_gl.cpp)
+  endif()
+endfunction()
+
 # The process of a row that runs apart from its graph (include/row_process.h); beside nodus_tensor_core.
 add_executable(nodus_row_host tools/row_host/row_host.cpp)
+nodus_fast_gl(nodus_row_host)
 target_include_directories(nodus_row_host PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(nodus_row_host PRIVATE nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
 target_compile_features(nodus_row_host PUBLIC cxx_std_20)
@@ -1024,6 +1034,7 @@ target_compile_definitions(rack_ring_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRE
 # The house rows in the catalogue: each builds, is made with no arguments, and its settings load back as saved.
 # The Phong raster row draws one frame headless on a context of its own (tests/phong_raster_test.cpp).
 add_executable(phong_raster_test tests/phong_raster_test.cpp module_library/source/tools/house/camera_rack.cpp)
+nodus_fast_gl(phong_raster_test)
 target_include_directories(phong_raster_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
   ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
 target_link_libraries(phong_raster_test PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
@@ -1406,6 +1417,7 @@ if(TRUE)
   # into this image, so the host loads and saves every canvas-file record and attaches cron, compile hosts and links
   # exactly as the headless library does, on the one copy of the engine below.
   add_executable(frontend_shell tools/frontend_shell.cpp ${NODUS_HEADLESS_SOURCES})
+  nodus_fast_gl(frontend_shell)
   target_include_directories(frontend_shell PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_compile_definitions(frontend_shell PRIVATE NODUS_HEADLESS_STATIC=1 NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
   if(NODUS_MESH_CRYPTO)
