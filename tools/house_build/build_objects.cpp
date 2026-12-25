@@ -1164,6 +1164,36 @@ void lay_photo_desk(HouseBuild& h) {
             "bytes " + std::to_string(sizeof(PhotoTaken)) + " slots 4 empty skip");
 }
 
+// The monitors that show a row's own picture (panel_screen: the glass, its place and pixels, whose picture it is): the
+// row's newest picture to the renderer's port for that line.
+void lay_panel_screens(HouseBuild& h) {
+    std::string raster, readout;
+    for (auto& line : h.lines_of("map_compute_board")) {
+        std::string at, chip;
+        if (line >> std::quoted(at) >> std::quoted(chip) && chip == "nodus.studio.phong.raster") raster = at;
+    }
+    if (raster.empty()) return;
+    if (auto lines = h.lines_of("map_dyno_cell"); !lines.empty()) lines.front() >> std::quoted(readout);
+    const auto desk = photo_desk_board(h);
+    int port = studio::machines::raster_panel_pin;
+    for (auto& line : h.lines_of("panel_screen")) {
+        std::string glass, shows;
+        double skipped{};
+        line >> std::quoted(glass);
+        for (int i = 0; i < 13; ++i) line >> skipped;
+        line >> std::quoted(shows);
+        if (!line) throw std::runtime_error("Invalid monitor " + glass);
+        if (port == studio::machines::raster_panel_pin + studio::machines::raster_panel_count)
+            throw std::runtime_error("The renderer has no port for the monitor " + glass);
+        const std::string from = shows == "photo_desk" && !desk.empty() ? desk + ".photo_desk:screen"
+                               : shows == "EngineCycleSim" && !readout.empty() ? readout + ".dyno_readout:0" : "";
+        if (!from.empty())
+            h.cable("@" + from + " > @" + raster + ".phong_raster:" + std::to_string(port),
+                    "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip");
+        ++port;
+    }
+}
+
 void lay_control_desk(HouseBuild& h) {
     const auto controls_id = h.tool_id("board_controls");
     if (controls_id.empty()) throw std::runtime_error("The row board_controls did not build");
@@ -1543,6 +1573,7 @@ void build_objects(HouseBuild& h) {
     lay_objects(h);
     lay_inventory(h);
     lay_photo_desk(h);
+    lay_panel_screens(h);
     lay_control_desk(h);
     lay_edit_asker(h);
 }

@@ -40,7 +40,7 @@ inline constexpr int photo_largest = 8192;
 inline constexpr int raster_photo_order_pin = 49;  // the Phong raster's ports: the orders in, PhotoTaken out
 inline constexpr int raster_photo_pin = 50;
 // Then the monitors: port raster_panel_pin + k takes the picture of the package's k-th panel_screen line (a pixel frame,
-// U8 [h, w, 4], top row first).
+// U8 [h, w, 4], top row first). The line ends with whose picture it is, for the house builder's cables.
 inline constexpr int raster_panel_pin = 51, raster_panel_count = 8;
 inline constexpr std::size_t photo_head = 39;
 
