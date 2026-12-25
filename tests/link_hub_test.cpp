@@ -219,10 +219,11 @@ int main(int argc, char** argv) {
         CHECK(!renew(asks, "given.there", issue()) && !renew(asks, "extra", issue()));                  // linked
         CHECK(!renew(hosts, "given.there", issue()) && !renew(asks, "nowhere", issue()));               // not this graph's; none
         const int32_t tables = nodus_headless_get_module_count(asks);
-        CHECK(nodus_headless_close_link(hosts, "more") && nodus_headless_close_link(hosts, "given.here"));
+        nodus_headless_destroy(hosts);                                                                  // the far side goes
+        hosts = nodus_headless_create();
         CHECK(until([] { return state_of("given.there") >= 2; }, 60));
         CHECK(!renew(asks, "extra", issue()));                                                          // its hub introduces it
-        opens();
+        opens();                                                                                        // and comes back
         const auto again = std::chrono::steady_clock::now();
         CHECK(renew(asks, "given.there", issue()) && state_of("given.there") == 0);
         CHECK(until([] { return state_of("given.there") == 1 && state_of("extra") == 1 && state_of("more") == 1; }, 90));
