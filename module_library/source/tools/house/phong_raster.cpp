@@ -997,6 +997,7 @@ struct DrawRequest {
     bool static_background{};     // an archive exposure excludes current occupants
     int shader{};                 // a PhongShader a direct view asks for (phong_raster_draw_one); a feed's is its lane's
     int marks{};                  // and a position of phong_mark_mixes, likewise
+    std::uint64_t level{};        // a live feed's: how many of phong_level_drops it leaves out
 };
 
 // Process-wide diagnostic settings, read once on the raster lane. They never
@@ -1029,10 +1030,13 @@ struct PhongDiagnostics {
         else return false;
         return true;
     }
-    void disable(const char* disabled) {
-        std::istringstream tokens(disabled);
+    void off_all(const char* names) {
+        std::istringstream tokens(names);
         for (std::string name; std::getline(tokens,name,',');)
             if (!off(name)) std::fprintf(stderr,"[phong_raster] unknown disabled pass '%s'\n",name.c_str());
+    }
+    void disable(const char* disabled) {
+        off_all(disabled);
         if (!sweep) std::fprintf(stderr,"[phong_raster] disabled passes %s\n",disabled);
     }
 };
@@ -1630,6 +1634,9 @@ void main() {
         gl_.BindBuffer(GL_DRAW_INDIRECT_BUFFER,visible_draws_);
         gl_.BufferData(GL_DRAW_INDIRECT_BUFFER,GLsizeiptr(visible_.size()*sizeof(Draw)),visible_.data(),GL_DYNAMIC_DRAW);
     }
+    static bool strips(const DrawRequest& request) {
+        return request.level && request.feed >= 0 && !request.panorama && !request.linear;
+    }
     void draw(const DrawRequest& request) {
         if(bound_geometry_ && bound_cpu_poses_.empty())
             throw std::runtime_error("Archive draw requires its exact borrowed pose and mesh metadata");
@@ -1682,6 +1689,8 @@ void main() {
         // AUTO is settled by the panel chip; a record that still says it draws with Marble Studio Phong.
         if (panel_.shader >= int(phong_shader_auto)) panel_.shader = int(phong_shader_studio);
         if (panel_.layers > 0) passes_.off(phong_layer_names[panel_.layers]);
+        if (strips(request))
+            for (std::uint64_t k = 0; k < std::min(request.level,phong_levels); ++k) passes_.off_all(phong_level_drops[k]);
         double ev = request.ev;
         if (plan.present) ev = plan.exposure; else if (in_.have_lanes) ev += panel_.exposure_trim;
         if (request.feed != last_feed_) { last_feed_ = request.feed; filter_revision_ = -1.; }
@@ -2313,7 +2322,9 @@ private:
         const bool hull_changed = upload_light();
         const bool density_changed = std::exchange(mesh_changed_,false);
         const bool direction_changed = sync_sun();
-        frame.sun = changed || hull_changed || density_changed || direction_changed;
+        // A frame drawn without shadows leaves the sun's map as it was; the next one with them draws it again.
+        frame.sun = changed || hull_changed || density_changed || direction_changed || sun_owed_;
+        sun_owed_ = frame.sun && !passes_.shadows;
         // What casts changed (the sun turning is not that): the lamp block's shadow pictures are of the casters.
         if (changed || hull_changed || density_changed) ++caster_revision_, caster_changed_ = std::chrono::steady_clock::now();
         whole_at_once_ = feed < 0;
@@ -2396,6 +2407,7 @@ private:
                 passes_.shadows && panel_.full_shadows && loc(phong_,"uLiveFirstPoint")>=0 && preview_lights_.size()>fixed ?
                     6*(preview_lights_.size()-fixed):size_t(0));
         if (!passes_.shadows) {
+            if (density_changed) live_sources_valid_ = false;
             frame.sun = frame.wall = false;
             return frame;
         }
@@ -3763,7 +3775,7 @@ void main() {
     AvatarVisibility avatar_visibility_{AvatarVisibility::all};
     std::chrono::steady_clock::time_point live_shadow_dirty_{};
     bool dirty_{true}, mesh_changed_{}, high_detail_{}, preview_empty_{true}, live_sources_valid_{},
-         live_dirty_{}, sky_shadow_ready_{}, wall_shadow_ready_{};
+         live_dirty_{}, sky_shadow_ready_{}, wall_shadow_ready_{}, sun_owed_{};
     bool slime_ready_{};
     std::array<GLuint,2> slime_vaos_{};
     std::array<GLuint,4> slime_buffers_{};
@@ -5168,11 +5180,14 @@ private:
 
     // ---- a work ticket: the draw the Phong board ordered, its inputs the ones its mirror carried.
     bool ticket(ToolStackContext& context, std::uint64_t handle, const NodusTensorDesc& desc) {
-        std::array<std::uint64_t,7> t{};
-        if (desc.dtype != NODUS_DTYPE_U64 || desc.rank != 1 || (desc.shape[0]!=4 && desc.shape[0]!=7)) return false;
+        // Four words, seven with the assigned device's identity, or eight with a level (gpu_work_row_tool.h).
+        std::array<std::uint64_t,8> t{};
+        if (desc.dtype != NODUS_DTYPE_U64 || desc.rank != 1 || (desc.shape[0]!=4 && desc.shape[0]!=7 && desc.shape[0]!=8)) return false;
         const auto bytes=desc.shape[0]*sizeof(std::uint64_t);
         if(nodus_tensor_read(handle,0,t.data(),bytes)!=bytes)return false;
-        const bool assigned=desc.shape[0]==7;
+        const bool assigned=desc.shape[0]==7 || (desc.shape[0]==8 && t[4]);
+        level_=t[1]==s_.phong.addresses.frame ? std::min(t[7],phong_levels) : 0;
+        ran_level_=level_;
         const auto started = std::chrono::steady_clock::now();
         generation_=t[3]; // ticket words are card, address, count, generation
         if (diagnostics().profile) {
@@ -5226,10 +5241,12 @@ private:
             std::chrono::steady_clock::now()-started).count());
         const std::uint64_t device = assigned&&t[4] ? t[4]-1 :
             s_.phong.addresses.devices.empty() ? 0ull : s_.phong.addresses.devices.front().first-1;
-        const std::array<std::uint64_t,9> receipt{status,device,t[2],elapsed,t[3],t[1],0,elapsed,status || !completed ? 0ull : 1ull};
-        const std::uint64_t shape[1]{9};
+        // The tenth word, the level it was drawn at, goes only to a work row that asked for one.
+        const std::array<std::uint64_t,10> receipt{status,device,t[2],elapsed,t[3],t[1],0,elapsed,status || !completed ? 0ull : 1ull,ran_level_};
+        const std::uint64_t shape[1]{desc.shape[0]==8 ? 10ull : 9ull};
+        const auto receipt_bytes = std::int64_t(shape[0]*sizeof(std::uint64_t));
         const auto out = nodus_tensor_create(NODUS_DTYPE_U64,1,shape);
-        if (!out || nodus_tensor_write(out,0,receipt.data(),sizeof(receipt)) != sizeof(receipt) ||
+        if (!out || nodus_tensor_write(out,0,receipt.data(),std::uint64_t(receipt_bytes)) != receipt_bytes ||
             !raw_stack_push_abstract_tensor(*context.stack.raw,{out})) {
             if (out) nodus_tensor_destroy(out);
             return false;
@@ -5437,6 +5454,14 @@ private:
             draw->feed = feed;
             draw->changed = request[2] != 0.;
             draw->fallback_samples = int(s_.samples);
+            draw->level = level_;
+            // Its own draw is stripped; every other path below draws the whole frame, and then so did this order.
+            const auto own_draw = [&] {
+                studio->draw(*draw);
+                return Studio::strips(*draw);
+            };
+            bool stripped = false;
+            if (spherical) ran_level_ = 0;
             using Clock = std::chrono::steady_clock;
             const auto before = Clock::now();
             if (!feed) nodus::video_profile::mark("draw",generation_);
@@ -5478,11 +5503,12 @@ private:
                     const auto surround=capture_panorama(raster_,draw->eye,surround_width,surround_height,draw->ev,true,true);
                     captured=player_lens_map_.project_sphere(surround,*draw,surround_width,surround_height);
                 } else {
-                    studio->draw(*draw);
+                    stripped = own_draw();
                     player_lens_map_.update(*draw);
                     shown=&raster_.bend(target,player_lens_map_.map,player_lens_map_.revision);
                 }
-            } else studio->draw(*draw);
+            } else stripped = own_draw();
+            if (!stripped) ran_level_ = 0;
             if (!feed) nodus::video_profile::mark("rendered",generation_);
             const auto rendered = Clock::now();
             ++sequence_;
@@ -5731,6 +5757,7 @@ private:
     CameraFrames sent_{};
     navigation::Signs signs_{};
     std::uint64_t generation_{};
+    std::uint64_t level_{}, ran_level_{};   // the frame order's level, and the one all its feeds were drawn at
     std::uint64_t paired_generation_{};
     unsigned paired_required_{}, paired_sent_{};
     std::array<std::uint64_t,phong_bake_feed+1> pending_pixels_{};

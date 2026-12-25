@@ -23,7 +23,10 @@ namespace nodus::gpu {
 //   8  work packet: card, base, invocations, work id, Y invocations (0 = one-dimensional), target, program, level
 //      (0 = the whole program); then at kAdapter the chosen device's adapter and its node mask (0 = not declared)
 //  10  receipt: the job row's receipt U64[9], unchanged, and the level the work ran at
-// No batch worker strips a program yet: the library writes level 0 and a receipt's level is 0.
+// A level is how much of its program an order runs: 0 all of it, each higher one less, for speed. A job row is told it
+// only when it is not 0, on a ticket of its own form, U64[8]: card, base, invocations, work id, worker, adapter, node
+// mask (these three 0 unless the row was configured with assigned_identity), level. It answers U64[10], its nine words
+// and the level it ran at; one that answers nine ran it whole. Work with Y invocations is always run whole.
 // A target names a Vulkan device as device + 1, UINT64_MAX for CPU, or 0 for library choice. The program is the job contract's
 // program_id (owner, 2026-11-19: "Yes, add it"), so one device takes mixed jobs; 0 = any program on that device.
 // The batch is a tensor the tensor mint lends; it travels library -> work -> library on two lossless edges.
@@ -76,8 +79,8 @@ public:
     Counts counts() const;
 
 private:
-    using Packet = std::array<std::uint64_t, 9>;
-    using Receipt = std::array<std::uint64_t, 9>;
+    using Packet = std::array<std::uint64_t, 10>;
+    using Receipt = std::array<std::uint64_t, 10>;   // the job row's nine words and the level it ran at
     void run();
     Receipt dispatch(const Packet& packet, const ToolRowPortAccess* ports = nullptr);
     bool takes(const std::uint64_t* slot) const;

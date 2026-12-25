@@ -629,6 +629,9 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             if(rack.archive && rack.archive->browser)
                 targets.emplace(rack.archive->browser->program,std::vector<std::uint64_t>{rack.archive->browser->target});
             library.configure_program_targets(std::move(targets));
+            // The Phong frame can be drawn stripped (phong_level_drops); its slime, images and panoramas cannot.
+            if (has_phong && !library.configure_program_levels({{phong_program+phong_job_frame,phong_levels}}))
+                throw std::runtime_error("The library refused the Phong frame's levels");
             // Its order ports (order_0 ..): every order waiting on one is taken each pass, before the stack.
             std::vector<std::string> orders;
             for (int i = 0; i < c.order_ports; ++i) orders.push_back("order_" + std::to_string(i));
