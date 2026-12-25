@@ -767,13 +767,13 @@ enum GP_MetaRecordWord {
     GP_META_REC_WRITE_SEQ = 6,     // member FIFO write sequence (64-bit, next to write)
     GP_META_REC_WRITE_DELTA = 7,   // writes since the previous record (0 on a member's first record)
     GP_META_REC_READ_SEQ = 8,      // slowest reader sequence (= write sequence when nobody reads)
-    GP_META_REC_READ_DELTA = 9,    // slowest reader's advance since the previous record
+    GP_META_REC_READ_DELTA = 9,    // packets the slowest reader took since the previous record; 0 when nobody reads
     GP_META_REC_OCCUPANCY = 10,    // slots in use: write sequence - slowest reader, at most slots
     GP_META_REC_SLOTS = 11,        // member FIFO capacity in slots
     GP_META_REC_REFUSED_TOTAL = 12,// writes the member FIFO has refused because it was full (cumulative)
     GP_META_REC_REFUSED_DELTA = 13,// refusals since the previous record
     GP_META_REC_BYTES_DELTA = 14,  // WRITE_DELTA * token bytes
-    GP_META_REC_FLAGS = 15,        // bits 0..7 GP_MetaRecordFlag; bits 8..63 drop-oldest events since the previous record
+    GP_META_REC_FLAGS = 15,        // bits 0..7 GP_MetaRecordFlag; bits 8..63 packets overwritten unread since the previous record
     GP_META_RECORD_WORDS = 16
 };
 enum GP_MetaRecordFlag { GP_META_FLAG_FULL = 1, GP_META_FLAG_CONFIGURED = 2, GP_META_FLAG_READERS = 4, GP_META_FLAG_LOST = 8 };
@@ -799,13 +799,13 @@ int32_t gp_table_meta_snapshot_u64(GP_TableContext* ctx, GP_MetaGroup* mg, uint6
 // place of a record FIFO. Off, a publish pays one relaxed load. Turn it on, off and read it at a quiescent boundary.
 typedef struct GP_EdgeMeterTotals {
     uint64_t feeds;          // scheduler ticks observed; this and every total below count from when metering began
-    uint64_t writes, reads;  // tokens written, and the slowest reader's advance
+    uint64_t writes, reads;  // tokens written, and those the slowest reader took: not the ones overwritten before it did
     uint64_t bytes;          // token bytes written; on an edge of tensor handles, the tensors' own bytes
-    uint64_t refused, dropped;
+    uint64_t refused, dropped;   // writes refused, and tokens overwritten unread. writes = reads + dropped + those waiting
     uint64_t occupancy_sum;  // slots in use, summed over feeds
     uint64_t full_ticks;     // feeds that found it full
     uint32_t occupancy, slots;
-    uint32_t flags;          // GP_MetaRecordFlag, GP_EDGE_METER_TENSOR
+    uint32_t flags;          // GP_MetaRecordFlag (without READERS nobody reads it: nothing is taken, nothing waits), GP_EDGE_METER_TENSOR
     uint32_t most;           // the most packets one run of the reading table took
     // By the reading table's own runs: those that took from here; of these, those that found several packets waiting, and
     // those that left some of what they had found; the packets found and taken, summed over the runs that took.

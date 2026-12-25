@@ -76,6 +76,15 @@ bool meta_read_ring_record(EdgeTensorFifo& f, uint64_t seq, uint64_t* out) {
     return f.impl->slot_seq[slot].load(std::memory_order_acquire) == seq + 1;   // not overwritten while reading
 }
 
+// How far a reader got between two looks: what it was moved past, overwritten unread, it did not take. One that was not
+// there at the last look may stand anywhere, so only what it is ahead by counts.
+uint64_t meta_taken(bool reads, bool read_before, uint64_t was, uint64_t now, uint64_t dropped) {
+    if (!reads) return 0;
+    const uint64_t ahead = now >= was ? now - was : 0;
+    // The writer moves the reader first and counts the drop after, so one look may see only the first: the next evens it.
+    return read_before ? ahead - dropped : ahead - std::min(ahead, dropped);
+}
+
 // Counting what the reading table's runs take, from zero, or no longer.
 void count_runs(EdgeTensorFifo::Impl& i, bool on) {
     auto& r = i.runs;
@@ -86,6 +95,14 @@ void count_runs(EdgeTensorFifo::Impl& i, bool on) {
         r.run = r.held = r.got = 0;
     }
     r.on.store(on, std::memory_order_release);
+}
+
+void meter_mark_runs(GP_MetaGroup::MeterMark& mark, const EdgeTensorFifo::Impl& i) {
+    mark.turns = i.runs.turns.load(std::memory_order_relaxed);
+    mark.several = i.runs.several.load(std::memory_order_relaxed);
+    mark.left = i.runs.left.load(std::memory_order_relaxed);
+    mark.found = i.runs.found.load(std::memory_order_relaxed);
+    mark.taken = i.runs.taken.load(std::memory_order_relaxed);
 }
 
 // One tick of the edge meter (caller holds feed_mu): the same FIFO header a member's record reads, kept as totals.
@@ -107,23 +124,38 @@ void edge_meter_feed(GP_TableContext* ctx, GP_MetaGroup* mg) {
         t.slots = static_cast<uint32_t>(i.limit);
         const uint64_t refused = i.refused_pushes.load(std::memory_order_relaxed);
         const uint64_t dropped = i.dropped_pushes.load(std::memory_order_relaxed);
+        // A reseated wire is another FIFO, its counters from zero: the totals go on from what the old one had. One that is
+        // listened to already is another table's too, and counts here from now on.
+        const bool fresh = was.fifo != &i, counting = i.runs.on.load(std::memory_order_relaxed);
+        if (fresh) {
+            was = {};
+            if (counting) { was.head = was.read = head; was.refused = refused; was.dropped = dropped; }
+        }
+        if (fresh || !counting) {
+            count_runs(i, true);
+            meter_mark_runs(was, i);
+        }
         // The readers' table is walked only where something moved or is waiting: a quiet, drained edge costs a few loads.
-        const uint64_t read = head == was.head && was.read == head ? head : std::min(head, f.min_reader_seq(head));
-        // A reseated wire or a new contract is a fresh FIFO: its counters start again below the old ones.
-        const auto since = [](uint64_t now, uint64_t before) { return now >= before ? now - before : now; };
-        const uint64_t written = since(head, was.head);
+        uint64_t read = head;
+        const bool readers = (!fresh && was.readers && head == was.head && was.read == head) || f.slowest_reader(head, read);
+        // A new contract starts the same FIFO's packets again from zero, and keeps what it refused and dropped.
+        const bool again = head < was.head;
+        const uint64_t written = again ? head : head - was.head, lost = dropped - was.dropped;
         t.writes += written;
-        t.reads += since(read, was.read);
-        t.refused += since(refused, was.refused);
-        t.dropped += since(dropped, was.dropped);
-        if (was.fifo != &i) count_runs(i, true);   // a reseated wire's
-        was = {head, read, refused, dropped, &i};
-        t.turns = i.runs.turns.load(std::memory_order_relaxed);
-        t.several = i.runs.several.load(std::memory_order_relaxed);
-        t.left = i.runs.left.load(std::memory_order_relaxed);
-        t.found = i.runs.found.load(std::memory_order_relaxed);
-        t.taken = i.runs.taken.load(std::memory_order_relaxed);
-        t.most = i.runs.most.load(std::memory_order_relaxed);
+        t.reads += meta_taken(readers, was.readers && !again, again ? 0 : was.read, read, lost);
+        t.refused += refused - was.refused;
+        t.dropped += lost;
+        const auto runs_before = was;
+        meter_mark_runs(was, i);
+        t.turns += was.turns - runs_before.turns;
+        t.several += was.several - runs_before.several;
+        t.left += was.left - runs_before.left;   // may go down by one: a run seen half way
+        t.found += was.found - runs_before.found;
+        t.taken += was.taken - runs_before.taken;
+        t.most = std::max(t.most, i.runs.most.load(std::memory_order_relaxed));
+        was.head = head; was.read = read; was.refused = refused; was.dropped = dropped;
+        was.fifo = &i; was.readers = readers;
+        if (readers) t.flags |= GP_META_FLAG_READERS;
         t.occupancy = static_cast<uint32_t>(std::min<uint64_t>(head - read, i.slots));
         t.occupancy_sum += t.occupancy;
         if (t.occupancy >= t.slots) { ++t.full_ticks; t.flags |= GP_META_FLAG_FULL; }
@@ -163,7 +195,11 @@ extern "C" int32_t gp_table_meter_edges(GP_TableContext* ctx, int32_t on) {
     }
     std::lock_guard<std::mutex> lk(mg->feed_mu);
     // Edges added since keep the others' totals; the tensor counters continue from what was counted.
-    auto counters = std::make_unique<GP_TableContext::PayloadMeter>(edges);
+    // Listened to again after a while, the last ones begin from zero: a loan leaves nothing behind.
+    if (!ctx->payload_meter.load(std::memory_order_acquire) && !ctx->payload_meters.empty() && ctx->payload_meters.back()->bytes.size() == edges)
+        for (auto& bytes : ctx->payload_meters.back()->bytes) bytes.store(0, std::memory_order_relaxed);
+    else ctx->payload_meters.push_back(std::make_unique<GP_TableContext::PayloadMeter>(edges));
+    auto* counters = ctx->payload_meters.back().get();
     if (const auto* old = ctx->payload_meter.load(std::memory_order_acquire))
         for (size_t e = 0; e < std::min(edges, old->bytes.size()); ++e)
             counters->bytes[e].store(old->bytes[e].load(std::memory_order_relaxed), std::memory_order_relaxed);
@@ -171,16 +207,16 @@ extern "C" int32_t gp_table_meter_edges(GP_TableContext* ctx, int32_t on) {
     for (size_t e = mg->marks.size(); e < edges; ++e) {   // counted from here on
         GP_MetaGroup::MeterMark mark;
         if (const auto& f = ctx->edge_fifos[e]; f.impl && f.impl->configured) {
-            mark.head = f.impl->write_seq.load(std::memory_order_acquire);
-            mark.read = std::min(mark.head, f.min_reader_seq(mark.head));
+            mark.head = mark.read = f.impl->write_seq.load(std::memory_order_acquire);
             mark.refused = f.impl->refused_pushes.load(std::memory_order_relaxed);
             mark.dropped = f.impl->dropped_pushes.load(std::memory_order_relaxed);
+            mark.readers = f.slowest_reader(mark.head, mark.read);
             mark.fifo = f.impl.get();
             count_runs(*f.impl, true);
+            meter_mark_runs(mark, *f.impl);
         }
         mg->marks.push_back(mark);
     }
-    ctx->payload_meters.push_back(std::move(counters));
     ctx->payload_meter.store(ctx->payload_meters.back().get(), std::memory_order_release);
     return static_cast<int32_t>(edges);
 }
@@ -239,19 +275,18 @@ extern "C" int32_t gp_table_meta_feed_tick(GP_TableContext* ctx, uint64_t tick_i
             } else if (ef->impl->configured) {
                 auto* impl = ef->impl.get();
                 flags |= GP_META_FLAG_CONFIGURED;
-                const uint64_t head = impl->write_seq.load(std::memory_order_acquire);
-                const uint64_t tail = ef->min_reader_seq(head);
-                const uint64_t slots = static_cast<uint64_t>(impl->limit);
-                const uint64_t occupancy = std::min<uint64_t>(head >= tail ? head - tail : 0, slots);
                 const uint64_t refused = impl->refused_pushes.load(std::memory_order_relaxed);
                 const uint64_t dropped = impl->dropped_pushes.load(std::memory_order_relaxed);
-                bool readers = false;
-                for (size_t i = 0; i < EdgeTensorFifo::kMaxReaders; ++i)
-                    if (impl->readers[i].key.load(std::memory_order_relaxed) != 0) { readers = true; break; }
+                const uint64_t head = impl->write_seq.load(std::memory_order_acquire);
+                uint64_t tail = head;
+                const bool readers = ef->slowest_reader(head, tail);
+                const uint64_t slots = static_cast<uint64_t>(impl->limit);
+                const uint64_t occupancy = std::min<uint64_t>(head >= tail ? head - tail : 0, slots);
                 if (readers) flags |= GP_META_FLAG_READERS;
                 if (occupancy >= slots) flags |= GP_META_FLAG_FULL;
                 const uint64_t wd = m.primed ? head - std::min(head, m.last_write_seq) : 0;
-                const uint64_t rd = m.primed ? tail - std::min(tail, m.last_read_seq) : 0;
+                dropped_delta = m.primed ? dropped - std::min(dropped, m.last_dropped) : 0;
+                uint64_t rd = m.primed ? meta_taken(readers, false, m.last_read_seq, tail, dropped_delta) : 0;
                 rec[GP_META_REC_WRITE_SEQ] = head;
                 rec[GP_META_REC_WRITE_DELTA] = wd;
                 rec[GP_META_REC_READ_SEQ] = tail;
@@ -261,7 +296,6 @@ extern "C" int32_t gp_table_meta_feed_tick(GP_TableContext* ctx, uint64_t tick_i
                 rec[GP_META_REC_REFUSED_TOTAL] = refused;
                 rec[GP_META_REC_REFUSED_DELTA] = m.primed ? refused - std::min(refused, m.last_refused) : 0;
                 rec[GP_META_REC_BYTES_DELTA] = wd * static_cast<uint64_t>(impl->stride) * static_cast<uint64_t>(impl->elem_size);
-                dropped_delta = m.primed ? dropped - std::min(dropped, m.last_dropped) : 0;
                 m.last_write_seq = head; m.last_read_seq = tail; m.last_refused = refused; m.last_dropped = dropped;
                 m.primed = true;
             }

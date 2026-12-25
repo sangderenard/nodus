@@ -28,7 +28,7 @@ function port(t,c){ const row=c>=20000?Math.floor((c-20000)/64):c, pin=c>=20000?
 function pathsOf(p){ if(p.paths) return p.paths; const out=[], count={};
   const add=(a,b,ca,cb,r,wire,canvas,index,plugged=1,link=false)=>{ if(!a||!b||!r) return; const run=(a.inst||b.inst||p).run||0, per=v=>run>0?v/run:0;
     let key=a.key+'|'+ca+'>'+b.key+'|'+cb; count[key]=(count[key]||0)+1; if(count[key]>1) key+='#'+count[key];
-    out.push({a,b,ca,cb,wire,link,key,canvas,index,plugged,on:!!(r[0]&1),tensor:!!(r[0]&2),joined:!!(r[0]&4),feeds:r[1],writes:r[2],reads:r[3],bytes:r[4],refused:r[5],
+    out.push({a,b,ca,cb,wire,link,key,canvas,index,plugged,on:!!(r[0]&1),tensor:!!(r[0]&2),joined:!!(r[0]&4),unread:!!(r[0]&8),feeds:r[1],writes:r[2],reads:r[3],bytes:r[4],refused:r[5],
       dropped:r[6],mean:r[7],full:r[8],now:r[9],slots:r[10],keep:r[11],change:r[12],empty:r[13],delay:r[14],
       turns:r[15]||0,several:r[16]||0,left:r[17]||0,found:r[18]||0,taken:r[19]||0,most:r[20]||0,
       pps:per(r[2]),bps:per(r[4]),
@@ -41,7 +41,7 @@ function pathsOf(p){ if(p.paths) return p.paths; const out=[], count={};
 // How a table takes its queue, by its own runs and not by the house's tick: a run that finds several packets waiting and
 // takes them all is greedy; one that leaves some, run after run, works through them serially.
 const habit=e=>!e.turns?'':e.several<8?'rarely more than one waiting':e.left<=.05*e.several?'greedy':e.most===1?'one at a time':e.left>=.5*e.several?'takes some, leaves some':'mostly greedy';
-const queueText=e=>!e.turns?(e.mean>0?'no run took from it, though packets wait':'no run took from it'):(e.found/e.turns).toFixed(1)+' waiting at a run, takes '+(e.taken/e.turns).toFixed(1)+' (most '+e.most+')'+
+const queueText=e=>e.unread?'nobody reads it':!e.turns?(e.mean>0?'no run took from it, though packets wait':'no run took from it'):(e.found/e.turns).toFixed(1)+' waiting at a run, takes '+(e.taken/e.turns).toFixed(1)+' (most '+e.most+')'+
   (e.several?', leaves some '+(100*e.left/e.several).toFixed(0)+'% of the times several wait':'')+': '+habit(e);
 const passed=e=>Math.max(0,e.found-e.taken);   // packets found waiting and left, summed over runs
 const metered=p=>!!p&&pathsOf(p).some(e=>e.on);
@@ -266,7 +266,7 @@ R"JS(  function overlay(){ stale=false; [o2,n2].forEach(g=>{ g.setTransform(dpr,
     if(NAMES.leaves&&(room>46||near.size&&near.size<=80)) dots.reverse().forEach(([t,q])=>{ if(near.has(t)||!focus&&room>46&&q[2]>-.2) label(t.name.split('/').pop().slice(0,34),q[0]+7,q[1],false); }); }
   const settings=e=>e.link?'a link between two instances':'queue '+e.slots+(e.keep?', keeps the latest '+e.keep:', keeps all')+(e.change?', delta-only':'')+(e.delay?', delay '+e.delay:'')+', when empty: '+(EMPTY[e.empty]||e.empty);
   const reading=(e,tag)=>!e?tag+': no such path':!e.on?tag+': not metered   '+settings(e):tag+': '+metric(e.pps)+' packets/s   '+metric(e.bps)+' B/s'+(e.writes?' ('+metric(e.bytes/e.writes)+' B each)':'')+
-    '   waiting '+e.mean.toFixed(1)+' of '+e.slots+' on average, full '+(100*e.fullShare).toFixed(1)+'% of ticks   refused '+e.refused+'   dropped '+e.dropped+'\n'+(tag==='now'?'':tag+': ')+(e.link?'':queueText(e))+'   ['+settings(e)+']';
+    '   waiting '+e.mean.toFixed(1)+' of '+e.slots+' on average, full '+(100*e.fullShare).toFixed(1)+'% of ticks   refused '+e.refused+'   overwritten unread '+e.dropped+'\n'+(tag==='now'?'':tag+': ')+(e.link?'':queueText(e))+'   ['+settings(e)+']';
   function tell(){ const f=focus; if(!f){ info.textContent='Drag turns the sphere, wheel zooms, right-drag moves. Hover a path or a table; click to hold it, Escape lets go.'; return; }
     if(f.path){ const e=f.path; info.textContent=e.a.name+' '+port(e.a,e.ca)+'  ->  '+e.b.name+' '+port(e.b,e.cb)+(e.link?'  (link)':e.wire?(!e.plugged?'  (wire, pulled out)':e.joined?'  (joined wire)':'  (wire between canvases)'):'')+'\n'+
       reading(e,peer?'B':'now')+(peer?'\n'+reading(was(e),'A'):''); return; }

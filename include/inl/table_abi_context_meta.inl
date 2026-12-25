@@ -297,7 +297,12 @@ struct GP_MetaGroup {
     bool meter = false;                 // the edge meter: every edge by index, totals only, never saved
     std::vector<GP_EdgeMeterTotals> totals;
     uint64_t meter_own_ns = 0;          // time spent listening
-    struct MeterMark { uint64_t head = 0, read = 0, refused = 0, dropped = 0; const void* fifo = nullptr; };
+    struct MeterMark {
+        uint64_t head = 0, read = 0, refused = 0, dropped = 0;
+        uint64_t turns = 0, several = 0, left = 0, found = 0, taken = 0;
+        const void* fifo = nullptr;
+        bool readers = false;
+    };
     std::vector<MeterMark> marks;       // each edge's counters at the last feed
 };
 

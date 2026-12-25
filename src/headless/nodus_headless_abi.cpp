@@ -98,6 +98,7 @@ struct EdgeBinding {
 } // namespace
 
 struct InstanceCopy;                                                // nodus_headless_copy.inl
+struct CanvasLook;                                                  // what a canvas last said of itself, below
 static void copy_seen(struct NodusHeadlessGraph* top, const std::string& name);
 
 struct NodusHeadlessGraph {
@@ -261,6 +262,28 @@ struct NodusHeadlessGraph {
     uint64_t meter_until = 0;
     std::string meter_name;
     double meter_tensor_ns = 0.;     // what sizing one tensor at a publish costs here, timed when the meter begins
+    // Timing is on loan (docs/TIMING_ON_LOAN.md): on only while somebody looks, and then taken away whole. At the top: the
+    // meter's loan, another number for each (0: none), how many ticks the tables' timing is still lent for without it, and
+    // the loans so far. Each canvas joins and leaves at the start of a tick of its own (follow_loan), so none is stopped.
+    std::atomic<uint64_t> meter_loan{0};
+    std::atomic<int32_t> timing_ticks{0};
+    uint64_t loans = 0;
+    // Each canvas: the meter's loan it listens for, whether its tables are timed for a loan, and whether they are by a call
+    // of their own (nodus_headless_set_module_timing_enabled), which no loan ends. The paths of it and those below it.
+    uint64_t meter_on = 0;
+    bool timing_on = false, timing_asked = false;
+    std::atomic<int32_t> paths_below{0};
+    // Held by a nested canvas through each of its ticks, and by whoever reads it between two of them, who never waits for
+    // it: a canvas in the middle of a tick is asked for a reading (`look_wanted`) and leaves it here at that tick's end.
+    std::mutex stepping;
+    std::atomic<uint64_t> look_wanted{0};      // when it was asked for, 0: it is not
+    std::mutex look_mu;
+    std::shared_ptr<const CanvasLook> look;
+    // Requests for a reading that some canvas was too busy for: answered at one of the next boundaries.
+    struct LookWaiting { std::string port; std::vector<uint8_t> bytes; uint64_t asked_ns = 0; int32_t tries = 0; };
+    std::vector<LookWaiting> looks_waiting;
+    uint64_t report_asked_ns = 0;    // the same for the graph report's reading, 0: none is waiting
+    int32_t report_tries = 0;
 };
 
 namespace {
@@ -1417,6 +1440,7 @@ extern "C" int32_t nodus_headless_unshift_table(NodusHeadlessGraph* g, int32_t s
 static NodusHeadlessGraph* held_canvas(NodusHeadlessGraph* g, int32_t module);
 bool gp_canvas_set_clock_source(GP_CanvasContext* ctx, int module_idx, const nodus::ClockSource* source);
 std::shared_ptr<nodus::TickPulse> gp_canvas_ticks(GP_CanvasContext* ctx);
+static std::shared_ptr<void> hold_tree(NodusHeadlessGraph* top, std::vector<NodusHeadlessGraph*>& canvases);
 #include "nodus_headless_fuse.inl"
 
 extern "C" int32_t nodus_headless_share_graph(NodusHeadlessGraph* g, const char* link_id) {
@@ -3324,7 +3348,9 @@ extern "C" int32_t nodus_headless_get_scheduler_mode(
 }
 
 extern "C" int32_t nodus_headless_set_module_timing_enabled(NodusHeadlessGraph* g, int32_t enabled) {
-    return g && gp_canvas_set_module_timing_enabled(g->ctx,enabled);
+    if (!g || !gp_canvas_set_module_timing_enabled(g->ctx, enabled != 0 || g->timing_on)) return 0;
+    g->timing_asked = enabled != 0;
+    return 1;
 }
 
 extern "C" int32_t nodus_headless_get_module_timing(NodusHeadlessGraph* g, int32_t module,
@@ -4455,8 +4481,30 @@ struct Joinable {
 
 void see_kits(NodusHeadlessGraph* top, const std::map<NodusHeadlessGraph*, int32_t>& ordinals, nodus::canvas_hook::TimingSnapshot& s);   // nodus_headless_kits.inl
 void see_copies(NodusHeadlessGraph* top, nodus::canvas_hook::TimingSnapshot& s);   // nodus_headless_copy.inl
-void see_units(NodusHeadlessGraph* top, const std::map<NodusHeadlessGraph*, int32_t>& ordinals, nodus::canvas_hook::TimingSnapshot& s);   // nodus_headless_fuse.inl
+void see_units(NodusHeadlessGraph* top, const std::map<NodusHeadlessGraph*, int32_t>& ordinals, nodus::canvas_hook::TimingSnapshot& s, bool still);   // nodus_headless_fuse.inl
+constexpr int32_t kLookTries = 8;       // boundaries a reading waits for canvases in the middle of a tick
+constexpr int32_t kTimingLent = 900;    // ticks the tables are timed for after somebody asked for their times
 int32_t run_copy_request(NodusHeadlessGraph* g, const nodus::canvas_hook::RequestHead& h, const std::string& text, std::string& said);
+// A canvas joins the loan of its tree, or leaves it, between two of its own ticks: the caller has it (`stepping`), or it is
+// the top at its boundary. With no loan nothing of the timing system is on in it.
+void follow_loan(NodusHeadlessGraph* g) {
+    auto* top = tree_top(g);
+    const uint64_t meter = top->meter_loan.load(std::memory_order_acquire);
+    const bool timing = meter || top->timing_ticks.load(std::memory_order_acquire) > 0;
+    if (timing != g->timing_on) {
+        g->timing_on = timing;
+        gp_canvas_set_module_timing_enabled(g->ctx, timing || g->timing_asked);
+    }
+    if (meter == g->meter_on) return;
+    if (g->meter_on) gp_table_meter_edges(g->table, 0);     // another loan counts from zero
+    if (meter) gp_table_meter_edges(g->table, 1);
+    g->meter_on = meter;
+}
+
+uint64_t steady_ns() {
+    return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
 struct TimingObservation {
     nodus::canvas_hook::TimingSnapshot snapshot;
     Joinable joinable;
@@ -4479,10 +4527,12 @@ struct TimingObservation {
         }
         return tools > 0;
     }
-    PolicySuspension held;      // while the meter is on, a canvas under a Free table is read too: its stepping waits
     std::map<NodusHeadlessGraph*, int32_t> ordinals;   // temporary host-only map used to number wire endpoints
-    bool enable = false;
-    bool meter = false;         // the edge meter is on: copy each path's readings and settings
+    uint64_t meter = 0;         // the edge meter's loan: copy each path's readings and settings. 0: it is off
+    uint64_t asked_ns = 0;      // a canvas's own look from then on is as good as one taken now
+    int32_t busy = 0;           // canvases in the middle of a tick: read as they last were, or not at all
+    bool still = true;          // every canvas was read here and now
+    std::map<GP_TableContext*, std::vector<GP_EdgeMeterTotals>> metered;   // each table's meter, read once
 
     static nodus::canvas_hook::PathReading reading(const std::vector<GP_EdgeMeterTotals>& totals, int32_t slot,
                                                    const NodusCableContract& now) {
@@ -4491,12 +4541,13 @@ struct TimingObservation {
         r.slots = uint32_t(now.fifo.slots);
         if (slot < 0 || size_t(slot) >= totals.size()) return r;
         const auto& t = totals[size_t(slot)];
-        if (!t.feeds || !(t.flags & GP_META_FLAG_CONFIGURED)) return r;
+        if (!t.feeds || !(t.flags & GP_META_FLAG_CONFIGURED)) return r;     // not listened to yet
         r.feeds = t.feeds; r.writes = t.writes; r.reads = t.reads; r.bytes = t.bytes; r.refused = t.refused;
         r.dropped = t.dropped; r.occupancy_sum = t.occupancy_sum; r.full_ticks = t.full_ticks;
         r.occupancy = t.occupancy; r.slots = t.slots;
         r.turns = t.turns; r.several = t.several; r.left = t.left; r.found = t.found; r.taken = t.taken; r.most = t.most;
         r.metered = true; r.tensor = (t.flags & GP_EDGE_METER_TENSOR) != 0;
+        r.unread = !(t.flags & GP_META_FLAG_READERS);
         return r;
     }
     static std::vector<GP_EdgeMeterTotals> totals(GP_TableContext* table) {
@@ -4514,6 +4565,13 @@ struct TimingObservation {
         return base == nodus::canvas_row::kCanvasRowToolId;
     }
 
+    // What a canvas said of itself and those below it, put in here where it hangs.
+    inline void put(const CanvasLook& look, int32_t parent, int32_t owner, int32_t owner_row);
+    // A canvas inside: read now if it stands between two ticks. One in the middle of a tick is not waited for: it is asked
+    // to leave a reading at that tick's end, and is given as it last was, with the time it was so.
+    inline void nested(NodusHeadlessGraph* g, NodusHeadlessGraph* child, int32_t parent, int32_t module, int32_t row, size_t holder);
+
+    // The caller has `g` between two of its ticks.
     void canvas(NodusHeadlessGraph* g, int32_t parent = -1, int32_t owner = -1, int32_t owner_row = -1) {
         using namespace nodus::canvas_hook;
         if (!g || !g->ctx || ordinals.count(g) || ordinals.size() >= size_t(INT32_MAX)) { partial(); return; }
@@ -4521,10 +4579,9 @@ struct TimingObservation {
         if (modules < 0) { partial(); return; }
         const int32_t index = static_cast<int32_t>(snapshot.canvases.size());
         ordinals.emplace(g, index);
-        const auto sample_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count());
-        snapshot.canvases.push_back({parent, owner, owner_row, uint32_t(modules), sample_ns});
-        if (enable) nodus_headless_set_module_timing_enabled(g, 1);
+        snapshot.canvases.push_back({parent, owner, owner_row, uint32_t(modules), steady_ns()});
+        follow_loan(g);
+        const size_t first_table = snapshot.tables.size();
         struct Child { NodusHeadlessGraph* graph; int32_t module, row; };
         std::vector<Child> children;
         for (int32_t m = 0; m < modules; ++m) {
@@ -4557,14 +4614,7 @@ struct TimingObservation {
                     row.name.resize(size_t(needed));
                 }
                 if (canvas_holder(row.name)) {
-                    // A Free holder may be passing its tick to the child right now. For a viewer its workers wait
-                    // for the reading; otherwise its own ledger is safe to read, but its live row and the child's
-                    // topology are not touched, and the omission is reported.
-                    if (t.mode == 3 && meter) held.hold(g);
-                    if (t.mode == 3 && (!meter || !held.ok)) {
-                        t.flags |= timing_table_nested_unavailable;
-                        partial();
-                    } else if (auto* nested = static_cast<NodusHeadlessGraph*>(gp_canvas_row_nested_canvas(g->ctx, m, r))) {
+                    if (auto* nested = static_cast<NodusHeadlessGraph*>(gp_canvas_row_nested_canvas(g->ctx, m, r))) {
                         children.push_back({nested, m, r});
                     }
                 }
@@ -4573,7 +4623,8 @@ struct TimingObservation {
             }
             snapshot.tables.push_back(std::move(table));
         }
-        const auto metered = meter ? totals(g->table) : std::vector<GP_EdgeMeterTotals>{};
+        static const std::vector<GP_EdgeMeterTotals> none;
+        const auto& mine = meter ? metered.emplace(g->table, totals(g->table)).first->second : none;
         if (meter) {
             snapshot.canvas_meter_ns.resize(snapshot.canvases.size());
             snapshot.canvas_meter_ns[size_t(index)] = gp_table_meter_own_ns(g->table);
@@ -4589,9 +4640,9 @@ struct TimingObservation {
             if (!meter) continue;
             NodusCableContract now{};
             nodus_headless_get_edge_contract(g, e, &now);
-            snapshot.edge_readings.push_back(reading(metered, g->edges[size_t(e)].table_edge_idx, now));
+            snapshot.edge_readings.push_back(reading(mine, g->edges[size_t(e)].table_edge_idx, now));
         }
-        for (const auto& child : children) canvas(child.graph, index, child.module, child.row);
+        for (const auto& child : children) nested(g, child.graph, index, child.module, child.row, first_table + size_t(child.module));
     }
 
     void wires(NodusHeadlessGraph* g) {
@@ -4600,7 +4651,6 @@ struct TimingObservation {
             return at == ordinals.end() ? int32_t{-1} : at->second;
         };
         auto* top = tree_top(g);
-        std::map<GP_TableContext*, std::vector<GP_EdgeMeterTotals>> metered;
         for (int32_t w = 0, count = nodus_headless_wire_count(g); w < count; ++w) {
             NodusHeadlessGraph *from = nullptr, *to = nullptr;
             int32_t fm = -1, fc = -1, tm = -1, tc = -1;
@@ -4614,14 +4664,86 @@ struct TimingObservation {
             int32_t slot = -1;
             const auto& ends = top->tree_wire_ends[size_t(w)];
             GP_TableContext* fifo = wire_fifo(top, ends, &slot);
-            // A joined wire's store is in its writing canvas's table, metered with that canvas if it was reached.
+            // A joined wire's store is in its writing canvas's table, read with that canvas if it was reached.
             auto at = metered.find(fifo);
-            if (at == metered.end()) at = metered.emplace(fifo, ends.joined && fi < 0 ? std::vector<GP_EdgeMeterTotals>{} : totals(fifo)).first;
+            if (at == metered.end()) at = metered.emplace(fifo, ends.joined ? std::vector<GP_EdgeMeterTotals>{} : totals(fifo)).first;
             snapshot.wire_readings.push_back(reading(at->second, slot, now));
             snapshot.wire_readings.back().joined = ends.joined;
         }
     }
 };
+
+}  // namespace
+
+// What a canvas last said of itself and those below it, numbered from 0. `graphs` only names them.
+struct CanvasLook {
+    uint64_t taken_ns = 0, meter = 0;
+    nodus::canvas_hook::TimingSnapshot snapshot;
+    std::vector<NodusHeadlessGraph*> graphs;
+    std::map<GP_TableContext*, std::vector<GP_EdgeMeterTotals>> metered;
+};
+
+namespace {
+
+// By the canvas itself, between two of its ticks.
+void leave_look(NodusHeadlessGraph* g, uint64_t asked_ns) noexcept try {
+    const uint64_t now = steady_ns();
+    TimingObservation own;
+    own.asked_ns = asked_ns;
+    own.meter = tree_top(g)->meter_loan.load(std::memory_order_acquire);
+    own.canvas(g);
+    auto look = std::make_shared<CanvasLook>();
+    look->taken_ns = own.busy ? 0 : now;        // one below was busy itself: this will do, but a later one is better
+    look->meter = own.meter;
+    look->graphs.resize(own.snapshot.canvases.size());
+    for (const auto& [graph, at] : own.ordinals) look->graphs[size_t(at)] = graph;
+    look->snapshot = std::move(own.snapshot);
+    look->metered = std::move(own.metered);
+    std::lock_guard<std::mutex> lock(g->look_mu);
+    g->look = std::move(look);
+} catch (...) {}    // looking cannot fault the scheduler: the last one stays
+
+void TimingObservation::put(const CanvasLook& look, int32_t parent, int32_t owner, int32_t owner_row) {
+    const auto& from = look.snapshot;
+    const int32_t base = int32_t(snapshot.canvases.size());
+    for (const auto* graph : look.graphs) if (ordinals.count(const_cast<NodusHeadlessGraph*>(graph))) { partial(); return; }
+    snapshot.header.flags |= from.header.flags & nodus::canvas_hook::timing_topology_partial;
+    for (size_t i = 0; i < from.canvases.size(); ++i) {
+        auto c = from.canvases[i];
+        if (i) c.parent_canvas += base;
+        else { c.parent_canvas = parent; c.parent_module = owner; c.parent_row = owner_row; }
+        snapshot.canvases.push_back(c);
+        ordinals.emplace(look.graphs[i], base + int32_t(i));
+    }
+    for (auto t : from.tables) { t.head.canvas += base; snapshot.tables.push_back(std::move(t)); }
+    for (auto r : from.rows) { r.head.canvas += base; snapshot.rows.push_back(std::move(r)); }
+    for (auto e : from.edges) { e.canvas += base; snapshot.edges.push_back(e); }
+    snapshot.edge_readings.insert(snapshot.edge_readings.end(), from.edge_readings.begin(), from.edge_readings.end());
+    if (meter) {
+        snapshot.canvas_meter_ns.resize(snapshot.canvases.size());
+        std::copy(from.canvas_meter_ns.begin(), from.canvas_meter_ns.end(), snapshot.canvas_meter_ns.begin() + base);
+    }
+    for (const auto& [table, read] : look.metered) metered.emplace(table, read);
+}
+
+void TimingObservation::nested(NodusHeadlessGraph* g, NodusHeadlessGraph* child, int32_t parent, int32_t module, int32_t row, size_t holder) {
+    if (std::unique_lock<std::mutex> between(child->stepping, std::try_to_lock); between) {
+        nodus_headless_row_canvas(g, module, row);          // so that it knows whose loan it follows
+        canvas(child, parent, module, row);
+        return;
+    }
+    still = false;
+    std::shared_ptr<const CanvasLook> look;
+    { std::lock_guard<std::mutex> lock(child->look_mu); look = child->look; }
+    const bool counts = look && look->meter == meter;       // another loan's counts are not these
+    if (!counts || look->taken_ns < asked_ns) {
+        ++busy;
+        child->look_wanted.store(asked_ns, std::memory_order_release);
+    }
+    if (counts) return put(*look, parent, module, row);
+    snapshot.tables[holder].head.flags |= nodus::canvas_hook::timing_table_nested_unavailable;
+    partial();
+}
 
 // What one call costs here: the quickest of a few short rounds, so a pause of the machine is not counted.
 template<class Work> double nanoseconds_each(const Work& work) {
@@ -4646,21 +4768,26 @@ void observe_costs(NodusHeadlessGraph* g, TimingObservation& observed, std::chro
         std::chrono::steady_clock::now() - began).count());
 }
 
+// `force`: now, busy canvases as they last were. `begin`: from now on, as soon as all of them have been read.
 void report_graph_checkpoint(NodusHeadlessGraph* g, std::chrono::steady_clock::time_point now,
-                             bool force = false) noexcept {
+                             bool force = false, bool begin = false) noexcept {
     auto* report = g->graph_report.get();
-    if (!report || !report->due(now, force)) return;
+    if (begin) { g->report_asked_ns = steady_ns(); g->report_tries = 0; }
+    if (!report || !report->due(now, force || g->report_asked_ns)) return;
     const auto began = std::chrono::steady_clock::now();
     try {
+        // The report turns nothing on: it has the tables' times and the paths' counts while somebody has them lent.
         TimingObservation observed;
-        // A new canvas added since the last sample needs measurement enabled as well.
-        observed.enable = true;
-        observed.meter = g->meter_until != 0;
-        observed.snapshot.header.flags |= nodus::canvas_hook::timing_measurement_enabled;
+        if (force || !g->report_asked_ns) g->report_asked_ns = steady_ns();
+        observed.asked_ns = g->report_asked_ns;
+        observed.meter = g->meter_loan.load(std::memory_order_acquire);
         observed.snapshot.header.monotonic_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
             now.time_since_epoch()).count());
         observed.canvas(g);
-        see_units(g, observed.ordinals, observed.snapshot);
+        if (observed.busy && !force && ++g->report_tries < kLookTries) return;     // at one of the next boundaries
+        g->report_asked_ns = 0; g->report_tries = 0;
+        if (g->timing_on || g->timing_asked) observed.snapshot.header.flags |= nodus::canvas_hook::timing_measurement_enabled;
+        see_units(g, observed.ordinals, observed.snapshot, observed.still);
         see_kits(g, observed.ordinals, observed.snapshot);
         see_copies(g, observed.snapshot);
         observed.wires(g);
@@ -4670,6 +4797,7 @@ void report_graph_checkpoint(NodusHeadlessGraph* g, std::chrono::steady_clock::t
     } catch (...) {
         // Optional diagnostics cannot fault the scheduler. The writer's last complete
         // checkpoint remains readable if this observation could not be copied.
+        g->report_asked_ns = 0; g->report_tries = 0;
     }
 }
 
@@ -4744,33 +4872,59 @@ struct PolicyTopology {
     }
 };
 
-// The edge meter over the whole tree, on or off, at the top's boundary. A Free table holding a canvas may be stepping
-// it, so PolicyTopology holds its worker while the canvas's group is made or taken away. Returns the paths listened to,
-// or -1 if a worker could not be held (nothing changed).
-int32_t meter_tree(NodusHeadlessGraph* top, bool on) {
+struct HeldTree {
     PolicySuspension held;
-    const PolicyTopology tree(top, held);
-    if (!held.ok) return -1;
-    int64_t paths = 0;
-    for (auto* g : tree.canvases) paths += gp_table_meter_edges(g->table, on ? 1 : 0);
-    if (top->tree_wires) paths += gp_table_meter_edges(top->tree_wires, on ? 1 : 0);
-    return int32_t(std::min<int64_t>(paths, INT32_MAX));
+    PolicyTopology tree;
+    explicit HeldTree(NodusHeadlessGraph* top) : tree(top, held) {}
+};
+// The whole tree between two ticks for as long as what is returned is kept, and its canvases; null if one could not be held.
+}  // namespace
+static std::shared_ptr<void> hold_tree(NodusHeadlessGraph* top, std::vector<NodusHeadlessGraph*>& canvases) {
+    auto all = std::make_shared<HeldTree>(top);
+    if (!all->held.ok) return nullptr;
+    canvases = all->tree.canvases;
+    return all;
 }
+namespace {
+
+// The meter's loan begins, at the top's boundary, in every canvas that stands between two ticks; one in the middle of a tick
+// joins by itself before its next, and counts here with the paths it last had. Returns the paths of `g` and those below it.
+int32_t join_loan(NodusHeadlessGraph* g) {
+    follow_loan(g);
+    int64_t paths = int64_t(g->edges.size());
+    for (int32_t m = 0, modules = nodus_headless_get_module_count(g); m < modules; ++m)
+        for (int32_t r = 0, rows = nodus_headless_get_module_row_count(g, m); r < rows; ++r) {
+            GP_CanvasModuleRowInfo info{};
+            char name[256] = {};
+            if (gp_canvas_get_declared_module_row(g->ctx, m, r, &info, name, sizeof(name)) <= 0 || !TimingObservation::canvas_holder(name)) continue;
+            auto* child = static_cast<NodusHeadlessGraph*>(gp_canvas_row_nested_canvas(g->ctx, m, r));
+            if (!child || child == g) continue;
+            std::unique_lock<std::mutex> between(child->stepping, std::try_to_lock);
+            if (between) nodus_headless_row_canvas(g, m, r);
+            paths += between ? join_loan(child) : child->paths_below.load(std::memory_order_relaxed);
+        }
+    g->paths_below.store(int32_t(std::min<int64_t>(paths, INT32_MAX)), std::memory_order_relaxed);
+    return g->paths_below.load(std::memory_order_relaxed);
+}
+int32_t wire_paths(NodusHeadlessGraph* top, bool on) { return top->tree_wires ? gp_table_meter_edges(top->tree_wires, on ? 1 : 0) : 0; }
 
 // a tick count of 0 stops. A new name starts the readings and the page's window again from zero.
 int32_t request_edge_meter(NodusHeadlessGraph* top, int32_t ticks, const std::string& name, int32_t every_ms = -1) {
     if (top->parent || ticks < 0 || name.size() > 200 || (every_ms != -1 && (every_ms < 500 || every_ms > 600000))) return -1;
     if (top->meter_until && (!ticks || (!name.empty() && name != top->meter_name))) {
         report_graph_checkpoint(top, std::chrono::steady_clock::now(), true);   // the window's last readings
-        if (meter_tree(top, false) < 0) return -1;
         top->meter_until = 0;
+        top->meter_loan.store(0, std::memory_order_release);
+        follow_loan(top);                // the others before their next tick
+        wire_paths(top, false);
         if (top->graph_report) top->graph_report->end_window();
     }
     if (!ticks) return 0;
     const bool fresh = !top->meter_until;
     const uint64_t already = fresh ? 0 : top->meter_until;
-    const int32_t paths = meter_tree(top, true);
-    if (paths < 0) return -1;
+    if (fresh) top->meter_loan.store(++top->loans, std::memory_order_release);
+    // Asked again, nothing is gone through: a canvas added since joins by itself.
+    const int32_t paths = (fresh ? join_loan(top) : top->paths_below.load(std::memory_order_relaxed)) + wire_paths(top, true);
     top->meter_until = std::max(name.empty() ? already : 0, top->tick_id + uint64_t(ticks));
     if (fresh) {
         const uint64_t shape[1] = {1};
@@ -4780,7 +4934,7 @@ int32_t request_edge_meter(NodusHeadlessGraph* top, int32_t ticks, const std::st
         if (sample) nodus_tensor_destroy(sample);
         top->meter_name = name;
         if (top->graph_report) top->graph_report->begin_window(name.empty() ? "edges" : name);
-        report_graph_checkpoint(top, std::chrono::steady_clock::now(), true);   // where the window's times start
+        report_graph_checkpoint(top, std::chrono::steady_clock::now(), false, true);   // where the window's times start
     }
     if (every_ms > 0 && top->graph_report) top->graph_report->window_every(std::chrono::milliseconds(every_ms));
     return paths;
@@ -4819,8 +4973,11 @@ int32_t take_peer_graph(NodusHeadlessGraph* top, const nodus::canvas_hook::Reque
     return top->graph_report->offer_peer(name, std::move(snapshot), link) ? tables : -1;
 }
 
-// Each boundary of a metered tree: the wires between canvases are in a table no scheduler steps, so it is fed here.
+// Each boundary of a tree with a loan: it runs out here, and the wires between canvases, in a table no scheduler steps,
+// are fed.
 void serve_edge_meter(NodusHeadlessGraph* top) {
+    if (top->parent) return;
+    if (top->timing_ticks.load(std::memory_order_relaxed) > 0 && top->timing_ticks.fetch_sub(1, std::memory_order_acq_rel) == 1) follow_loan(top);
     if (!top->meter_until) return;
     if (top->tick_id >= top->meter_until) { request_edge_meter(top, 0, ""); return; }
     if (top->tree_wires) gp_table_meta_feed_tick(top->tree_wires, top->tick_id);
@@ -5630,7 +5787,9 @@ int32_t run_hook_request(NodusHeadlessGraph* g, const nodus::canvas_hook::Reques
 }
 
 // One request's bytes run on the canvas and its result put on the hook port's result edge (destroyed if refused).
-void answer_hook_request(NodusHeadlessGraph* g, const char* name, const std::vector<uint8_t>& bytes) {
+// `waited`: a request for a reading that has waited for a busy canvas already.
+void answer_hook_request(NodusHeadlessGraph* g, const char* name, const std::vector<uint8_t>& bytes,
+                         const NodusHeadlessGraph::LookWaiting* waited = nullptr) {
     nodus::canvas_hook::Result result;
     nodus::canvas_hook::RequestHead h;
     std::string text;
@@ -5643,13 +5802,21 @@ void answer_hook_request(NodusHeadlessGraph* g, const char* name, const std::vec
             if (nodus::canvas_hook::valid_timing_request(h)) {
                 const auto began = std::chrono::steady_clock::now();
                 TimingObservation observed;
-                observed.enable = h.a == 1;
-                observed.meter = h.b == 1 && !g->parent && g->meter_until != 0;
-                if (observed.enable) observed.snapshot.header.flags |= nodus::canvas_hook::timing_measurement_enabled;
+                auto* top = tree_top(g);
+                if (h.a == 1) {          // lent until some while after the last who asked
+                    for (int32_t now = top->timing_ticks.load(); now < kTimingLent && !top->timing_ticks.compare_exchange_weak(now, kTimingLent);) {}
+                    observed.snapshot.header.flags |= nodus::canvas_hook::timing_measurement_enabled;
+                }
+                observed.asked_ns = waited ? waited->asked_ns : steady_ns();
+                observed.meter = h.b == 1 && !g->parent ? g->meter_loan.load(std::memory_order_acquire) : 0;
                 observed.snapshot.header.monotonic_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now().time_since_epoch()).count());
                 observed.canvas(g);
-                see_units(g, observed.ordinals, observed.snapshot);
+                if (observed.busy && (!waited || waited->tries < kLookTries)) {     // request now, read later
+                    g->looks_waiting.push_back({name, bytes, observed.asked_ns, waited ? waited->tries + 1 : 1});
+                    return;
+                }
+                see_units(g, observed.ordinals, observed.snapshot, observed.still);
                 see_kits(g, observed.ordinals, observed.snapshot);
                 see_copies(g, observed.snapshot);
                 observed.wires(g);
@@ -5777,6 +5944,11 @@ void serve_hook_ports(NodusHeadlessGraph* g) {
         });
     serve_kits(g);
     serve_copies(g);
+    if (!g->looks_waiting.empty()) {
+        const auto waiting = std::move(g->looks_waiting);
+        g->looks_waiting.clear();
+        for (const auto& w : waiting) answer_hook_request(g, w.port.c_str(), w.bytes, &w);
+    }
     // The requests parked for tables that were Free: those tables ran this tick Sequential, so they are quiescent now.
     if (!g->hook_parked.empty()) {
         auto parked = std::move(g->hook_parked);
@@ -5885,7 +6057,8 @@ extern "C" int32_t nodus_headless_step(NodusHeadlessGraph* g, double dt) {
     g_step_calls.fetch_add(1, std::memory_order_relaxed);
     { double cur = g_step_dt.load(std::memory_order_relaxed);
       while (!g_step_dt.compare_exchange_weak(cur, cur + dt, std::memory_order_relaxed)) {} }
-    if (nodus_current_thread_runs_tables() && !nodus_current_thread_forwards_tick(g,dt)) {
+    const bool in_row = nodus_current_thread_runs_tables(), forwarded = in_row && nodus_current_thread_forwards_tick(g,dt);
+    if (in_row && !forwarded) {
         const uint64_t n = g_step_in_rows.fetch_add(1, std::memory_order_relaxed) + 1;
         const int level = step_guard_level();
         if (level >= 1 && (n <= 8 || (n & (n - 1)) == 0))
@@ -5894,6 +6067,11 @@ extern "C" int32_t nodus_headless_step(NodusHeadlessGraph* g, double dt) {
         if (level >= 2) std::abort();
     }
     if (g->clock_running.load(std::memory_order_acquire)) return 0;   // the graph's own clock advances it
+    std::unique_lock<std::mutex> stepping;
+    if (g->parent || forwarded) {              // a nested canvas: whoever looks at it finds it busy until this has run
+        stepping = std::unique_lock<std::mutex>(g->stepping);
+        follow_loan(g);
+    }
     if (g->graph_report) {
         const auto now = std::chrono::steady_clock::now();
         if (g->graph_report->start_clock(now, g->tick_id))
@@ -5909,6 +6087,8 @@ extern "C" int32_t nodus_headless_step(NodusHeadlessGraph* g, double dt) {
     if (rc) serve_hook_ports(g);      // the quiescent boundary: the tick has run, the next has not begun
     g->contract_ports.post_step();
     if (rc && g->graph_report) report_graph_checkpoint(g, std::chrono::steady_clock::now());
+    if (stepping.owns_lock())
+        if (const uint64_t asked = g->look_wanted.exchange(0, std::memory_order_acq_rel)) leave_look(g, asked);
     return rc;
 }
 

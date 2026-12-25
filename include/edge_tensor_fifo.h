@@ -60,7 +60,8 @@ struct EdgeTensorFifo {
         std::atomic<float> read_phase{0.0f};
         std::atomic<int32_t> friction_regions{8};
         // Observability counters (meta edges read them; nothing in the FIFO's own behavior depends on them):
-        // writes refused because the ring was full, and writes that made room by dropping the oldest unread slots.
+        // writes refused because the ring was full, and the packets a wheel overwrote before its slowest reader took them:
+        // with a reader, every packet written was taken, was dropped, or still waits.
         std::atomic<bool> pinched{false};   // every write is refused, whatever the room: the reader empties it
         std::atomic<uint64_t> refused_pushes{0};
         std::atomic<uint64_t> dropped_pushes{0};
@@ -851,7 +852,12 @@ public:
     }
 
     uint64_t min_reader_seq(uint64_t head) const {
-        if (!impl) return head;
+        uint64_t seq = head;
+        return slowest_reader(head, seq) ? seq : head;
+    }
+    // Whether anyone reads from here, and where the slowest of them is (never past `head`).
+    bool slowest_reader(uint64_t head, uint64_t& seq) const {
+        if (!impl) return false;
         uint64_t m = head;
         bool any = false;
         for (size_t i = 0; i < kMaxReaders; ++i) {
@@ -860,7 +866,8 @@ public:
             m = std::min<uint64_t>(m, s);
             any = true;
         }
-        return any ? m : head;
+        if (any) seq = m;
+        return any;
     }
 
     static float atomic_add(std::atomic<float>& v, float delta) {
@@ -1021,13 +1028,15 @@ public:
         if (target_min <= min_seq) { impl->refused_pushes.fetch_add(1, std::memory_order_relaxed); return false; }
         auto ownership = wheel_ownership();
         collect_overwritten_handles(target_min);
+        uint64_t slowest = target_min;
         for (size_t i = 0; i < kMaxReaders; ++i) {
             if (impl->readers[i].key.load(std::memory_order_relaxed) == 0) continue;
             uint64_t s = impl->readers[i].seq.load(std::memory_order_relaxed);
+            slowest = std::min(slowest, s);
             if (s < target_min) impl->readers[i].seq.store(target_min, std::memory_order_relaxed);
         }
         if (out_dropped) *out_dropped = true;
-        impl->dropped_pushes.fetch_add(1, std::memory_order_relaxed);
+        impl->dropped_pushes.fetch_add(target_min - slowest, std::memory_order_relaxed);
         min_seq = min_reader_seq(head);
         used = (seq >= min_seq) ? (seq - min_seq) : 0;
         if (used >= static_cast<uint64_t>(impl->limit)) { impl->refused_pushes.fetch_add(1, std::memory_order_relaxed); return false; }

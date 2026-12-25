@@ -66,7 +66,8 @@ struct Usual {
     Reading all;                                            // the windows taken together
     std::vector<double> reads, refused, dropped, waits, runs;   // a tick: the least reads and runs, the most of the rest
 };
-inline double waited(const nodus::canvas_hook::PathReading& r) { return r.reads ? double(r.occupancy_sum) / double(r.reads) : 0; }   // ticks a packet lay there
+// Ticks a packet lay there, whether it was taken or overwritten: both leave the queue.
+inline double waited(const nodus::canvas_hook::PathReading& r) { return r.reads + r.dropped ? double(r.occupancy_sum) / double(r.reads + r.dropped) : 0; }
 template<class Windows> Usual usual(const Windows& windows) {
     Usual u;
     for (const Reading& w : windows) {

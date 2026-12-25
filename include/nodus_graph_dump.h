@@ -237,7 +237,7 @@ struct GraphDump {
         const auto reading = [&](const PathReading& r, int32_t from, int32_t to) {
             char text[640]{};
             std::snprintf(text, sizeof text, ",%d,%d,[%d,%llu,%llu,%llu,%llu,%llu,%llu,%.3f,%llu,%u,%u,%d,%d,%d,%d,%llu,%llu,%llu,%llu,%llu,%u]", from, to,
-                (r.metered ? 1 : 0) | (r.tensor ? 2 : 0) | (r.joined ? 4 : 0), (unsigned long long)r.feeds,
+                (r.metered ? 1 : 0) | (r.tensor ? 2 : 0) | (r.joined ? 4 : 0) | (r.unread ? 8 : 0), (unsigned long long)r.feeds,
                 (unsigned long long)r.writes, (unsigned long long)r.reads, (unsigned long long)r.bytes,
                 (unsigned long long)r.refused, (unsigned long long)r.dropped,
                 r.feeds ? double(r.occupancy_sum) / double(r.feeds) : 0., (unsigned long long)r.full_ticks,

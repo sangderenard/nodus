@@ -43,8 +43,9 @@ enum class Op : uint32_t {
     // real settings").
     SetSkipCount = 8,     // module, a = the ticks the table skips between runs (0 = every tick). value = 1.
     SetPaused = 9,        // module, a = 1 paused (the table does no work), 0 running. value = 1.
-    TimingSnapshot = 10, // this canvas and its descendants; a = 1 enables timing measurement, 0 only observes.
-                         // No table is parked or changed. The result's value is the number of copied table records.
+    TimingSnapshot = 10, // this canvas and its descendants; a = 1 has the tables timed for the next 900 ticks, 0 only observes.
+                         // No table is parked, stopped or changed: a canvas in the middle of a tick leaves its reading at
+                         // that tick's end, and the answer comes at the boundary after it. The result's value is the number of copied table records.
     // Root hook. Each text line contains a quoted table place identifying
     // the owning canvas ("" for root), edge/wire index, wire flag, keep,
     // input empty setting, source execution mode, target execution mode.

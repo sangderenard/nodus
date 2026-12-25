@@ -619,10 +619,10 @@ private:
     static std::string told(const Reading& g, const Path& p) {
         static constexpr const char* empties[]{"as the table", "zero", "wait", "hold", "skip", "any"};
         const auto& r = p.r;
-        const auto queue = r.turns ? "   a run finds " + number(Reading::found(p), "%.1f") + ", takes " + number(Reading::taken(p), "%.1f") + " (most " + std::to_string(r.most) + "): " + Reading::habit(p) : std::string();
+        const auto queue = r.unread ? std::string("   nobody reads it") : r.turns ? "   a run finds " + number(Reading::found(p), "%.1f") + ", takes " + number(Reading::taken(p), "%.1f") + " (most " + std::to_string(r.most) + "): " + Reading::habit(p) : std::string();
         return metric(g.pps(p)) + " packets/s   " + metric(g.bps(p)) + " B/s" + (r.writes ? " (" + metric(double(r.bytes) / double(r.writes)) + " B each)" : "") +
                "   waiting " + number(r.feeds ? double(r.occupancy_sum) / double(r.feeds) : 0., "%.1f") + " of " + std::to_string(r.slots) + ", full " +
-               number(100 * Reading::full(p), "%.1f") + "%" + queue + "   refused " + std::to_string(r.refused) + "   dropped " + std::to_string(r.dropped) + "   [" +
+               number(100 * Reading::full(p), "%.1f") + "%" + queue + "   refused " + std::to_string(r.refused) + "   overwritten unread " + std::to_string(r.dropped) + "   [" +
                (r.keep ? "latest " + std::to_string(r.keep) : std::string("keeps all")) + (r.on_change ? ", delta-only" : "") + ", empty: " +
                empties[std::clamp(int(r.empty), 0, 5)] + "]";
     }
