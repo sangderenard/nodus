@@ -369,7 +369,7 @@ int gp_plugin_build_module_and_load(const char* module_src,
         // over: the same key is the same file, already loaded or loaded as is.
         const std::string description = cm.str();
         const fs::path cache_dir = fs::temp_directory_path() / "nodus_row_cache";
-        const fs::path repo = resolve_repo_root(abs_src);
+        const fs::path repo = real(resolve_repo_root(abs_src));
         fs::path cached, keyed;
         char hex[32] = {};
         // Every version of a row is recorded with all of its source (plugin_versions.h). A row that cannot be recorded

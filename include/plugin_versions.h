@@ -127,6 +127,10 @@ inline std::string record(const fs::path& repo, const std::vector<fs::path>& fil
         if (!std::getline(lines, hash)) return fail("Git stored fewer files than were given");
         if (!hash.empty() && hash.back() == '\r') hash.pop_back();
         std::string at = f.lexically_relative(fs::absolute(repo).lexically_normal()).generic_string();
+        // The same checkout by another name (a link to its folder).
+        std::error_code e;
+        if (at.empty() || at.rfind("..", 0) == 0 || fs::path(at).is_absolute())
+            if (const auto same = fs::canonical(f, e).lexically_relative(fs::canonical(repo, e)).generic_string(); !e && !same.empty() && same.rfind("..", 0) != 0 && !fs::path(same).is_absolute()) at = same;
         if (at.empty() || at.rfind("..", 0) == 0 || f.is_absolute() && fs::path(at).is_absolute()) {   // from another checkout
             at = "outside/" + f.generic_string();
             std::erase(at, ':');

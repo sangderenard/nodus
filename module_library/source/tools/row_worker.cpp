@@ -25,16 +25,13 @@
 
 namespace nodus::work {
 
-// ---- platform region: what this machine calls itself, and how its shell takes a quoted command ----
+// ---- platform region: what this machine calls itself ----
 #if defined(_WIN32)
 inline const char* this_system() { return "windows"; }
-inline std::string shell_command(const std::string& c) { return "\"" + c + "\""; }   // cmd takes the outermost pair away
 #elif defined(__APPLE__)
 inline const char* this_system() { return "macos"; }
-inline std::string shell_command(const std::string& c) { return c; }
 #else
 inline const char* this_system() { return "linux"; }
-inline std::string shell_command(const std::string& c) { return c; }
 #endif
 #if defined(__aarch64__) || defined(_M_ARM64)
 inline const char* this_processor() { return "aarch64"; }
@@ -236,8 +233,8 @@ private:
             if (!file) return kRowNotBuilt;
         }
         std::string said;
-        const bool good = plugin_versions::run(shell_command("\"" + settings_.builder + "\" \"" + (root / parcel.main).generic_string() +
-                                                             "\" \"--repo=" + root.generic_string() + "\" 2>&1"), &said);
+        const bool good = plugin_versions::run("\"" + settings_.builder + "\" \"" + (root / parcel.main).generic_string() +
+                                                             "\" \"--repo=" + root.generic_string() + "\" 2>&1", &said);
         const size_t at = said.rfind("\nlibrary ");
         if (!good || at == std::string::npos) {
             // What the compiler said, not the build's last lines: the lines that name an error, as many as fit.
