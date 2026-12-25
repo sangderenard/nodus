@@ -352,6 +352,8 @@ NODUS_HEADLESS_API int32_t nodus_headless_kit_count(NodusHeadlessGraph* g, const
 // whose key is in its folder, and its graph is looked at under `name`.
 // child = 1: `host_program` is started with those arguments as a child of this process, and ends with it.
 // child = 0: nothing is started; whoever runs a host program with start.args has an independent process that dials in.
+// child + 2: the libraries are used as they are built here, none built again (the same computer only).
+// The fixed ports its rows listen on are moved by 1000 for the first copy, 2000 for the second (the host's --port-shift).
 // `host_arguments`: more arguments for the host, one a line ("--rate\n200"). Returns at once: 1, or 0 with why.
 // nodus_headless_copy_state fills name and 8 numbers: stage, libraries, libraries done, libraries built from source,
 // child, its process id (a child's, once it has said it), the link's port here, graph seen. `said`: why it was refused.

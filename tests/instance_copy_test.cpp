@@ -6,9 +6,12 @@
 //   3 an independent copy: the same is written and nothing is started; started by someone else with start.args (here,
 //     the test itself), it is a process this instance holds no handle of, and it dials in and is seen the same way
 //   4 the copy's canvas names none of this instance's links
+//   6 a fixed port one instance listens on is refused to a second, and is the second's own when its ports are moved;
+//     a copy that uses the libraries as they are built here builds none, and starts with its ports moved
 //   5 with a page: the graph report shows each copy as far as it had got at each reading
 #include "row_program.h"   // first: winsock2.h before windows.h
 #include "exec_pipe.h"
+#include "contract_listener.h"
 #include "nodus_headless_abi.h"
 #include "kit_records.h"
 
@@ -22,9 +25,11 @@
 #if defined(_WIN32)
 #include <process.h>
 static int own_pid() { return _getpid(); }
+static void shift_ports(const char* by) { _putenv_s("NODUS_PORT_SHIFT", by); }
 #else
 #include <unistd.h>
 static int own_pid() { return int(getpid()); }
+static void shift_ports(const char* by) { if (*by) setenv("NODUS_PORT_SHIFT", by, 1); else unsetenv("NODUS_PORT_SHIFT"); }
 #endif
 // ---- end platform region ----
 
@@ -163,6 +168,31 @@ int main(int argc, char** argv) {
     CHECK(free_seen && state[4] == 0 && state[5] == 0 && state[7] == 1);
     std::printf("the independent copy: dialled in on 127.0.0.1:%d and seen\n", state[6]);
     reading("the independent copy has dialled in", 5);
+    drain(4000);
+    CHECK(came == sent && !wrong);
+
+    // 6
+    {
+        nodus::contracts::ContractListener any(0);
+        const uint16_t fixed = any.port();
+        bool refused = false;
+        try { nodus::contracts::ContractListener second(fixed); } catch (const std::exception&) { refused = true; }
+        CHECK(refused);
+        const int by = fixed > 60000 ? -1000 : 1000;
+        shift_ports(std::to_string(by).c_str());
+        try { nodus::contracts::ContractListener second(fixed); CHECK(second.port() == fixed + by); }
+        catch (const std::exception& e) { std::printf("not moved: %s\n", e.what()); ++failures; }
+        CHECK(nodus::contracts::ContractListener(0).port() != 0);
+        shift_ports("");
+    }
+    CHECK(nodus_headless_copy_instance(home, "quick", (at / "quick").string().c_str(), host.c_str(), repo.c_str(), builder.c_str(), 1 | 2, "--rate\n200", why, sizeof(why)));
+    CHECK(until(2, nodus::work::kCopySeen, 120, "as built") && state[1] == 2 && state[2] == 2 && state[3] == 0 && state[4] == 1);
+    std::printf("the copy as built here: process %d\n", state[5]);
+    {
+        std::ifstream start(at / "quick" / "start.args", std::ios::binary);
+        const std::string args((std::istreambuf_iterator<char>(start)), std::istreambuf_iterator<char>());
+        CHECK(args.find("--port-shift\n3000\n") != std::string::npos);
+    }
     drain(4000);
     CHECK(came == sent && !wrong);
 

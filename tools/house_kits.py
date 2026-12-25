@@ -19,6 +19,11 @@ builder in between, outside the house's ticks. From the house's own machine only
                                                                           stands stopped there. None: all of it does.
                          {"do": "settle", "kit": "<16 hex>", "link": id}   once the other instance has answered, the tables it
                                                                           runs are stopped here; "settled": false until then
+                         {"do": "copy", "name": "..", "child": true, "as_built": true}   a copy of the whole house as a process of its
+                                                                          own beside it (nodus_headless_copy_instance), its
+                                                                          fixed ports moved; not a child: only written, with
+                                                                          what starts it in its folder
+                         {"do": "copies"}                                  how far each copy has got
                          {"do": "state"}                                   the build in hand
 """
 from __future__ import annotations
@@ -32,7 +37,8 @@ import threading
 import house_graph
 import house_rows
 
-KIT = 21                      # canvas_hook.h Op::Kit
+KIT, COPY = 21, 23            # canvas_hook.h Op::Kit, Op::CopyInstance
+COPIES = house_rows.REPO.parent / "studio-game" / "copies"
 LINK = re.compile(r"[A-Za-z0-9_.\-]{1,64}")
 NAME = re.compile(r"[0-9a-f]{16}")
 Refused = house_rows.Refused
@@ -155,6 +161,26 @@ class Kits:
                 break
         raise Refused(409, said or "The house refused")
 
+    def copy(self, name, child, as_built):
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_\-]{1,40}", name):
+            raise Refused(400, "Give the copy a name of letters, digits, - and _")
+        host = self.builder.with_name(self.builder.name.replace("nodus_row_build", "frontend_shell"))
+        text = "\n".join((name, (COPIES / name).as_posix(), str(self.repo), str(self.builder), str(host)))
+        with self.port() as house:
+            status, _, said = house.ask(COPY, text.encode(), a=1 if child else 0, b=1 if as_built else 0)
+        if status != 1:
+            raise Refused(409, said.decode("utf-8", "replace") or "The house refused")
+        return {"done": "copy", "name": name, "folder": (COPIES / name).as_posix()}
+
+    def copies(self):
+        with self.port() as house:
+            status, _, said = house.ask(COPY, b"", a=-1, b=0)
+        if status < 0:
+            raise Refused(502, "The house could not say")
+        keys = ("name", "stage", "libraries", "done", "built", "child", "pid", "port", "seen", "why")
+        rows = [line.split(" ", 9) for line in said.decode("utf-8", "replace").splitlines()]
+        return {"copies": [{k: v if k in ("name", "why") else int(v) for k, v in zip(keys, row)} for row in rows]}
+
     def duty(self, link, kit, tables):
         if not isinstance(kit, str) or not NAME.fullmatch(kit) or not isinstance(link, str) or not LINK.fullmatch(link):
             raise Refused(400, "Name the kit and its link")
@@ -185,6 +211,10 @@ class Kits:
             return self.make(body.get("canvas"), body.get("tables"), body.get("link"))
         if what in ("hand", "back", "lift", "forget", "clear"):
             return self.hand(what, body.get("link"), body.get("kit"), body.get("stay") is True)
+        if what == "copy":
+            return self.copy(body.get("name"), body.get("child") is True, body.get("as_built") is True)
+        if what == "copies":
+            return self.copies()
         if what == "duty":
             return self.duty(body.get("link"), body.get("kit"), body.get("tables"))
         if what == "settle":

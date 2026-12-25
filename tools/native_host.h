@@ -10,6 +10,7 @@
 //   --canvas PATH (host mode)  --rate F (60)  --ticks N  --acquire PREFIX:CAPACITY[:LOAN_TICKS]  (repeatable)
 //   --compile-host PREFIX:HOST_ID:JOBS_DIR  --compile-python EXE  --turing-root DIR  --module-library-root DIR
 //   --prebuilt-tools NODUSPKG  register a tools-only binary package before loading the canvas (repeatable)
+//   --port-shift N      moves every fixed port this instance listens on by N, so it can run beside another of the same canvas
 //   --row-library PATH  load a row library before the canvas, so its rows come from it (repeatable)
 //   --compile-adopt  --cron PREFIX:ENGINE_ID:JOBS_DIR  --link-host ID:PREFIX:PORT:KEYFILE  (repeatable)
 //   --console-port N  --console-token-file PATH   the canvas console on 127.0.0.1 (tools/native_console.h; 0: the system
@@ -203,7 +204,7 @@ inline std::string json_string(const std::string& s) {
 inline bool parse(int argc, char** argv, Options& o) {
     static const std::set<std::string> kValued = {"--canvas", "--rate", "--ticks", "--acquire", "--compile-host", "--cron",
         "--link-host", "--open-link", "--open-routed-link", "--keep-link", "--hub-offer", "--hub-cable", "--link-options", "--offer-worker", "--offer-rows", "--share-graph", "--view-graph", "--compile-python", "--turing-root", "--module-library-root", "--console-port", "--console-token-file",
-        "--nodus-root", "--link-route-map", "--prebuilt-tools", "--row-library"};
+        "--nodus-root", "--link-route-map", "--prebuilt-tools", "--row-library", "--port-shift"};
     static const std::set<std::string> kFlags = {"--compile-adopt", "--offscreen","--save-state-on-exit", "--new-canvas"};
     bool any = false;
     if (argc > 0 && argv[0]) o.beside = std::filesystem::absolute(argv[0]).parent_path().string();
@@ -282,6 +283,13 @@ inline bool parse(int argc, char** argv, Options& o) {
         else if (name == "--link-route-map") o.link_route_map = value;
         else if (name == "--prebuilt-tools") o.prebuilt_tool_packages.push_back(value);
         else if (name == "--row-library") o.row_libraries.push_back(value);
+        else if (name == "--port-shift") {
+#if defined(_WIN32)
+            _putenv_s("NODUS_PORT_SHIFT", value.c_str());
+#else
+            setenv("NODUS_PORT_SHIFT", value.c_str(), 1);
+#endif
+        }
         else o.console_token_file = value;
     }
     if (!o.enabled) {

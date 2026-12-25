@@ -4746,6 +4746,7 @@ struct Joinable {
 
 void see_kits(NodusHeadlessGraph* top, const std::map<NodusHeadlessGraph*, int32_t>& ordinals, nodus::canvas_hook::TimingSnapshot& s);   // nodus_headless_kits.inl
 void see_copies(NodusHeadlessGraph* top, nodus::canvas_hook::TimingSnapshot& s);   // nodus_headless_copy.inl
+int32_t run_copy_request(NodusHeadlessGraph* g, const nodus::canvas_hook::RequestHead& h, const std::string& text, std::string& said);
 struct TimingObservation {
     nodus::canvas_hook::TimingSnapshot snapshot;
     Joinable joinable;
@@ -5777,6 +5778,7 @@ int32_t run_hook_request(NodusHeadlessGraph* g, const nodus::canvas_hook::Reques
     case Op::LiftKit:
     case Op::StandKit:
     case Op::Kit:
+    case Op::CopyInstance:
         return -1;   // answered with what there is to say by answer_hook_request
     case Op::MeterEdges:
         return h.data_bytes ? -1 : request_edge_meter(g, h.a, text, h.b);
@@ -5854,9 +5856,10 @@ void answer_hook_request(NodusHeadlessGraph* g, const char* name, const std::vec
             std::memcpy(payload.data(), &result, sizeof(result));
             if (!said.empty()) std::memcpy(payload.data() + sizeof(result), said.data(), said.size());
         } else if (h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::LayKit) || h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::LiftKit) ||
-                   h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::StandKit) || h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::Kit)) {
+                   h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::StandKit) || h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::Kit) ||
+                   h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::CopyInstance)) {
             std::string said;
-            result.value = run_kit_request(g, name, h, text, data, said);
+            result.value = h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::CopyInstance) ? run_copy_request(g, h, text, said) : run_kit_request(g, name, h, text, data, said);
             result.status = result.value >= 0 ? 1 : 0;
             payload.resize(sizeof(result) + said.size());
             std::memcpy(payload.data(), &result, sizeof(result));
@@ -5940,7 +5943,7 @@ void serve_hook_ports(NodusHeadlessGraph* g) {
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::RowVersion) &&
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::LayKit) && h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::LiftKit) &&
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::StandKit) &&
-                h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::Kit) && h.module >= 0 &&
+                h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::Kit) && h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::CopyInstance) && h.module >= 0 &&
                 h.module < nodus_headless_get_module_count(g) && nodus_headless_get_module_exec_mode(g, h.module, &mode) &&
                 mode == 3) {
                 nodus_headless_set_module_exec_mode(g, h.module, 0);

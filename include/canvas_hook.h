@@ -107,6 +107,13 @@ enum class Op : uint32_t {
     // The tables of that kit that run in this canvas; the rest of it stands stopped. value = how many run; -2: the kit
     // does not stand here. After the result, UTF-8 text: how it stands, or why it was refused.
     StandKit = 22,
+    // Root hook: a copy of this whole instance as a process of its own (nodus_headless_copy_instance). text = lines: its
+    // name, its folder, the checkout, the row builder, the host program (may be empty when a = 0), then arguments for the
+    // host, one a line. a = 1 starts it as a child, 0 only writes it; b = 1 uses the libraries as they are built here, 0
+    // builds each again from its recorded source. value = 1. a = -1 changes nothing: value = how many copies there are.
+    // After the result, UTF-8 text: why it was refused; for a = -1 a line a copy: name, stage, libraries, done, built
+    // from source, child, process id, link port, graph seen, and why it was refused.
+    CopyInstance = 23,
 };
 // In table requests, module -1 is the table whose edge carried the request to the hook port: a row asks about its own
 // table without knowing its index. A TimingSnapshot request is independent of this field.
