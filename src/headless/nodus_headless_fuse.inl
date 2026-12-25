@@ -1124,6 +1124,16 @@ int32_t run_fuse_request(NodusHeadlessGraph* g, const std::vector<NodusHeadlessG
         said = "it is no table made of others, or it could not be taken apart";
         return -1;
     }
+    // One table off the tick: on its own thread, once for each tick of its canvas. With `text`, back to the mode and clock it
+    // names. Answers with what it had.
+    if (h.b == 8) {
+        int32_t mode = -1, clock = 0;
+        if (pairs.size() != 2 || !nodus_headless_get_module_exec_mode(home, pairs[1], &mode) || !nodus_headless_get_module_free_clock(home, pairs[1], &clock)) { said = "no such table"; return -1; }
+        said = std::to_string(mode) + " " + std::to_string(clock);
+        mode = 3; clock = 1;
+        if (!text.empty() && !(std::istringstream(text) >> mode >> clock)) { said = "a mode and a clock"; return -1; }
+        return nodus_headless_set_module_free_clock(home, pairs[1], clock) && nodus_headless_set_module_exec_mode(home, pairs[1], mode) ? 1 : -1;
+    }
     std::vector<std::string> line;
     std::istringstream in(text);
     for (std::string l; std::getline(in, l);) line.push_back(l);

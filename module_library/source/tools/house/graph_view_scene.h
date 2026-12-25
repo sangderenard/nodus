@@ -165,6 +165,16 @@ public:
             back.insert(back.end(), {a, b, e, a, e, f});
         }
     }
+    // Part of a ring, in turns from its top.
+    void arc(float x, float y, float r, float wide, float from, float to, Color c) {
+        const int n = std::max(1, int(std::ceil((to - from) * 72)));
+        const auto at = [&](float turn, float rr) { const float a = 6.2831853f * (turn - .25f); return std::array<float, 2>{x + rr * std::cos(a), y + rr * std::sin(a)}; };
+        if (to > from) for (int i = 0; i < n; ++i) {
+            const float s = from + (to - from) * float(i) / float(n), e = from + (to - from) * float(i + 1) / float(n);
+            const auto a = at(s, r - wide / 2), b = at(e, r - wide / 2), f = at(e, r + wide / 2), g = at(s, r + wide / 2);
+            quad(back, {a[0], a[1], b[0], b[1], f[0], f[1], g[0], g[1]}, c);
+        }
+    }
     void disc(float x, float y, float r, Color c) {
         constexpr int n = 12;
         for (int i = 0; i < n; ++i) {

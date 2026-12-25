@@ -106,7 +106,10 @@ struct Reading {
     // The tables asleep inside a shell.
     // An instance as a whole, for the clear ball in the middle of its sphere (the page's coresOf): ms a tick, ticks a second,
     // the share of its moving paths full or refusing, bytes a second, and its tables awake and in all.
-    struct Whole { double ms{}, pace{}, full{}, bytes{}; int awake{}, tables{}; };
+    // And the work stacked on its tick (the page's stackOf): the time its top canvas's tables hold the tick for, those on their
+    // own clock left out, and the tables below that take it, the most first.
+    static constexpr double tick_ms = 1e3 / 60;
+    struct Whole { double ms{}, pace{}, full{}, bytes{}; int awake{}, tables{}; double on_tick{}, off_tick{}; std::vector<std::pair<double, int>> stack; };
     std::vector<Whole> whole() const {
         std::vector<Whole> out(joined.size() + 1);
         const auto sleeps = asleep();
@@ -124,6 +127,29 @@ struct Reading {
             out[i].pace = run > 0 ? ticks_of(int(i)) / run : 0;
             out[i].full = moving[i][0] > 0 ? moving[i][1] / moving[i][0] : 0;
         }
+        std::vector<std::vector<int>> on(1);
+        std::vector<char> held;
+        const auto room = [](auto& v, int at) { if (at >= int(v.size())) v.resize(std::size_t(at) + 1); };
+        for (const auto& t : tables) for (int k : t.kids) { room(held, k); held[std::size_t(k)] = 1; }
+        for (std::size_t t = 0; t < tables.size(); ++t) {
+            const auto& at = tables[t];
+            if (at.mode == 3) out[std::size_t(at.inst)].off_tick += per_tick(at);
+            if (at.canvas < 0 || at.mode == 3 || per_tick(at) <= 0) continue;
+            room(on, at.canvas);
+            on[std::size_t(at.canvas)].push_back(int(t));
+        }
+        const auto down = [&](auto& self, int t, double ms) -> void {
+            double sum = 0;
+            for (int k : tables[std::size_t(t)].kids) if (k < int(on.size())) for (int in : on[std::size_t(k)]) sum += per_tick(tables[std::size_t(in)]);
+            const double scale = sum > ms ? ms / sum : 1;
+            out[std::size_t(tables[std::size_t(t)].inst)].stack.emplace_back(ms - sum * scale, t);
+            for (int k : tables[std::size_t(t)].kids) if (k < int(on.size())) for (int in : on[std::size_t(k)]) self(self, in, per_tick(tables[std::size_t(in)]) * scale);
+        };
+        for (std::size_t c = 0; c < on.size(); ++c) if (c >= held.size() || !held[c]) for (int t : on[c]) {
+            out[std::size_t(tables[std::size_t(t)].inst)].on_tick += per_tick(tables[std::size_t(t)]);
+            down(down, t, per_tick(tables[std::size_t(t)]));
+        }
+        for (auto& o : out) std::sort(o.stack.rbegin(), o.stack.rend());
         return out;
     }
     std::vector<char> asleep() const {

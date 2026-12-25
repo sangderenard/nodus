@@ -1,6 +1,8 @@
 // fuse_keeper: the canvas compiles itself. This row asks its canvas (canvas_hook.h FuseGroup) which tables can be one row,
 // builds that row, has it laid while the graph runs, and times the graph before and after. It stays if the graph is the
 // cheaper for it and no slower; else the tables go back as they were, and that group waits.
+// What stays is then tried off the tick, on its own thread once for each tick, and stays there if the ticks come faster for
+// it. (Owner, 2026-12-25: "we don't have to put compiled work on system tick either".)
 // Then the next group, until none is left. Every figure is an average over a moving stretch, not a last sample: a timing
 // goes on until its average has settled. At rest it keeps such an average too, and when that has moved from what the
 // groups were judged at, whatever was turned down is tried again: no group is out for good, the largest least of all. A group too small to be worth the gain it must show is not compiled.
@@ -42,13 +44,15 @@ struct FuseKeeperSettings {
     int32_t patience = 90, rest = 120, shift = 15;   // seconds a timing takes at the most; the stretch averaged at rest, and the percent it has to move
     int32_t gain = 2, slack = 2;                     // percent of processor time a tick it must save; of pace it may lose
     int32_t least = 3;                               // the fewest tables worth one row
+    int32_t own = 1;                                 // whether one row is tried off the tick; and the percent faster the ticks must come for that
+    int32_t faster = 1;
     std::vector<std::string> hold;                   // tables that stand still while it times: how their names begin
     std::set<std::string> tried;                     // since the balance last moved: groups that were no gain, or that do not build, by their source's name
 
     std::string text() const {
         std::ostringstream o;
         o << "nodus fuse keeper 1\nrepo " << repo << "\nbuilder " << builder << "\nquiet " << quiet << "\nlook " << look << "\npatience " << patience << "\nrest " << rest << "\nshift " << shift << "\ngain " << gain
-          << "\nslack " << slack << "\nleast " << least << "\n";
+          << "\nslack " << slack << "\nleast " << least << "\nown " << own << "\nfaster " << faster << "\n";
         for (const auto& t : hold) o << "hold " << t << "\n";
         return o.str();
     }
@@ -72,6 +76,8 @@ struct FuseKeeperSettings {
             else if (name == "gain") n.gain = number(0, 100);
             else if (name == "slack") n.slack = number(0, 100);
             else if (name == "least") n.least = number(2, 4096);
+            else if (name == "own") n.own = number(0, 1);
+            else if (name == "faster") n.faster = number(0, 100);
             else if (name == "hold") n.hold.push_back(value);
         }
         *this = std::move(n);
@@ -81,7 +87,7 @@ struct FuseKeeperSettings {
 
 class FuseKeeperTool final : public ITool {
     using Clock = std::chrono::steady_clock;
-    enum class Step { rest, sources, checking, plan, building, before, lay, after, undo };
+    enum class Step { rest, sources, checking, plan, building, before, lay, after, undo, off, off_after, on };
     struct Reading { uint64_t ticks = 0, wall = 0, cpu = 0, epoch = 0; };
     // What the thread is doing. It outlives a row that goes away while it works: nothing waits for a compiler.
     struct Side { std::atomic<bool> done{false}; std::string said; bool good = false, again = false; };
@@ -165,14 +171,14 @@ private:
 
     // Nothing is asked for: what comes next.
     void turn() {
-        if (const bool quiet = opening_ && (step_ == Step::before || step_ == Step::after); !settings_.hold.empty() && quiet != holding_) {
+        if (const bool quiet = opening_ && (step_ == Step::before || step_ == Step::after || step_ == Step::off_after); !settings_.hold.empty() && quiet != holding_) {
             std::string names;
             for (const auto& t : settings_.hold) names += t + "\n";
             holding_ = quiet; told_hold_ = true;
             return ask(7, names, quiet);
         }
         switch (step_) {
-        case Step::rest: case Step::before: case Step::after:
+        case Step::rest: case Step::before: case Step::after: case Step::off_after:
             if (step_ == Step::rest && first_ && Clock::now() - looked_ < std::chrono::seconds(10)) return;
             looked_ = Clock::now();
             // What it is at goes with the question, for whoever looks at the graph.
@@ -182,6 +188,8 @@ private:
         case Step::plan: ask(0, settings_.repo, kFit | past_ << 8); return;
         case Step::lay: ask(1, settings_.repo + "\n" + library_, kFit | past_ << 8); return;
         case Step::undo: ask(2, {}, 0, table_); return;
+        case Step::off: ask(8, {}, 0, table_); return;
+        case Step::on: ask(8, had_, 0, table_); return;
         case Step::checking:
             if (side_ && side_->done) go(Step::sources, "looks which tables can be one row");
             return;
@@ -235,11 +243,11 @@ private:
             });
             return;
         }
-        case Step::before: case Step::after: {
+        case Step::before: case Step::after: case Step::off_after: {
             const auto r = reading(said);
             if (r.epoch != epoch_) {                                         // what it was timed against is gone
                 changed_ = true;
-                return go(step_ == Step::after ? Step::undo : Step::rest, "the graph was changed; waits for it to be quiet");
+                return go(step_ == Step::after ? Step::undo : step_ == Step::off_after ? Step::on : Step::rest, "the graph was changed; waits for it to be quiet");
             }
             if (seconds() < 3) return;                                       // the first moments are the change's own
             stretch_.push_back(r);
@@ -251,10 +259,16 @@ private:
             if (!cost) return;
             if (wall < settings_.patience && (std::abs(late - cost) > cost * kSettled || std::abs(late_pace - pace) > pace * kSettled)) return;
             char line[256];
+            if (step_ == Step::off_after) {
+                const bool stays = cost <= cost_ * (100 + settings_.slack) / 100 && pace >= pace_ * (100 + settings_.faster) / 100;
+                std::snprintf(line, sizeof(line), "%s off the tick: %.1f ticks a second, was %.1f; %.2f ms of processor a tick, was %.2f: %s", what_.c_str(), pace, pace_, cost, cost_, stays ? "kept there" : "back on the tick");
+                past_ = 0;
+                return go(stays ? Step::sources : Step::on, line);
+            }
             if (step_ == Step::before) { pace_ = pace; cost_ = cost; return go(Step::lay, "lays " + what_); }
             const bool keep = cost <= cost_ * (100 - settings_.gain) / 100 && pace >= pace_ * (100 - settings_.slack) / 100;
             std::snprintf(line, sizeof(line), "%s as one row: %.2f ms of processor a tick, was %.2f; %.1f ticks a second, was %.1f: %s", what_.c_str(), cost, cost_, pace, pace_, keep ? "kept" : "taken apart again");
-            if (keep) { past_ = 0; return go(Step::sources, line); }
+            if (keep) { past_ = 0; pace_ = pace; cost_ = cost; return go(settings_.own ? Step::off : Step::sources, line); }
             settings_.tried.insert(source_name());
             return go(Step::undo, line);
         }
@@ -262,6 +276,12 @@ private:
             if (value < 0) { settings_.tried.insert(source_name()); return go(Step::plan, what_ + " could not be laid: " + said); }
             table_ = {int32_t(std::strtol(said.c_str(), nullptr, 10)), value};
             return go(Step::after, "times the graph with " + what_ + " as one row");
+        case Step::off:
+            if (value < 0) return go(Step::sources, what_ + " could not go off the tick: " + said);
+            had_ = said;
+            return go(Step::off_after, "times the graph with " + what_ + " off the tick");
+        case Step::on:
+            return go(changed_ ? Step::rest : Step::sources, value < 0 ? "could not put " + what_ + " back on the tick: " + said : now_);
         case Step::undo:
             if (value < 0 || changed_) return go(Step::rest, changed_ ? "the graph was changed; waits for it to be quiet" : "could not take " + what_ + " apart: " + said);
             return go(Step::plan, "took " + what_ + " apart");
@@ -296,7 +316,7 @@ private:
     FuseKeeperSettings settings_;
     Step step_ = Step::rest;
     int32_t past_ = 0;                               // run settings passed over: nodus_headless_fuse_group's flags >> 8
-    std::string now_ = "waits for the graph to be quiet", source_, what_, library_;
+    std::string now_ = "waits for the graph to be quiet", source_, what_, library_, had_;   // had_: the mode and clock of the table on trial off the tick
     std::vector<int32_t> table_;
     std::unique_ptr<Reading> first_;
     std::deque<Reading> stretch_;                    // the readings its average is over

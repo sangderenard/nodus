@@ -86,7 +86,7 @@ class GraphTest(unittest.TestCase):
         self.assertEqual(sent[1], (graph.APPLY, 77, [(0, 1, -2, 1, -2, -2, -2)], graph.TRIAL_TICKS, (0, 1, -1, -2, -2, -2, -2, -2, -2, -2)))
         sent.clear()
         for bad, status in (({**table, "name": "a", "set": {"mode": 3}}, 409), ({**table, "module": 7, "set": {"mode": 3}}, 409),
-                            ({**table, "set": {"mode": 4}}, 400), ({**table, "set": {"clock": 50}}, 400), (table, 400)):
+                            ({**table, "set": {"mode": 4}}, 400), ({**table, "set": {"clock": 50}}, 400), ({**table, "set": {"clock": -3}}, 400), (table, 400)):
             self.assertEqual(graph.edit_contract(ENTRY, {"tables": [bad]}, Port)[0], status, bad)
         self.assertEqual(sent, [])
         wire = {"canvas": -1, "index": 0, "from": "b", "to": "a", "set": {"plugged": 0}}

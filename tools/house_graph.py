@@ -39,7 +39,7 @@ LEAVE = -2
 CURRENT, APPLY, CONFIRM, REVERT, BUILT = range(5)
 TRIAL_TICKS = 900      # about 15 s: an edit nobody keeps is undone by the house
 FIELDS = {"keep": (0, 1 << 20), "on_change": (0, 1), "empty": (0, 5), "plugged": (0, 1), "length": (1, 65536)}
-TABLE_FIELDS = {"mode": (-1, 3), "skip": (0, 1_000_000), "paused": (0, 1), "clock": (0, 10_000_000), "guard": (0, 1 << 20), "batch": (0, 1 << 20), "level": (0, 64), "budget": (0, 2_000_000_000)}   # graph_policy.h Table
+TABLE_FIELDS = {"mode": (-1, 3), "skip": (0, 1_000_000), "paused": (0, 1), "clock": (-(1 << 31), 10_000_000), "guard": (0, 1 << 20), "batch": (0, 1 << 20), "level": (0, 64), "budget": (0, 2_000_000_000)}   # graph_policy.h Table
 REFUSALS = {0: "malformed", -1: "the graph has changed; look again", -2: "out of range", -3: "conflicts with another setting",
             -4: "another edit is on trial", -5: "nothing is on trial any more", -6: "the house could not apply it"}
 
@@ -136,7 +136,7 @@ def settings_of(change, fields):
     for name, value in change.items():
         if name not in fields or type(value) is not int or not fields[name][0] <= value <= fields[name][1]:
             return None
-    if 1 < change.get("clock", 0) < 100:   # a table's own period is at least 100 us
+    if -16 < change.get("clock", 0) < 0 or 1 < change.get("clock", 0) < 100:   # -16 down: linked (graph_policy.h); its own period is at least 100 us
         return None
     return [change.get(name, LEAVE) for name in fields]
 

@@ -215,7 +215,7 @@ void interactive_tables(HouseBuild& h, NodusHeadlessGraph* g) {
 void recording_path_policy(HouseBuild& h) {
     if (!h.has("map_video_lab_vcr") || !h.has("map_video_matrix")) return;
     using Table = std::pair<NodusHeadlessGraph*,int>;
-    std::set<Table> scheduled, polling, decision, own;   // `own`: runs Free as it was laid, since in the tick a picture on the card would hold the whole house
+    std::set<Table> scheduled, polling, decision, own;   // `own`: runs Free, since in the tick a picture on the card would hold the whole house
     std::vector<NodusHeadlessGraph*> canvases;
     const auto raster=h.raster_board();
     const auto visit=[&](auto&& self,NodusHeadlessGraph* g)->void {
@@ -236,7 +236,10 @@ void recording_path_policy(HouseBuild& h) {
                     if(capture || session || tap || archive || tool=="render_timing_card" || tool=="rack_camera" || tool=="walk_collide")polling.emplace(g,m);
                     if(session)decision.emplace(g,m);
                     // In the tick each of these would add a tick to every picture: the plan, its poses and the board that orders it.
-                    if(tool=="nodus.tensor.state.library" || tool=="archive_library_session" || tool=="rack_filter" || tool=="rack_pose" || tool=="phong_resolve")own.emplace(g,m);
+                    if(tool=="nodus.tensor.state.library" || tool=="archive_library_session" || tool=="rack_filter" || tool=="rack_pose" || tool=="phong_resolve") {
+                        own.emplace(g,m);
+                        if(!nodus_headless_set_module_exec_mode(g,m,3))throw std::runtime_error("Cannot run a step of the picture Free");
+                    }
                     if(capture || session || tap || archive || tool=="render_timing_card" || tool=="walk_collide" ||
                        tool=="rack_camera" || tool=="rack_pose" || tool=="rack_filter" ||
                        tool=="nodus.studio.geometry.sampled_visibility" || tool=="phong_resolve" ||

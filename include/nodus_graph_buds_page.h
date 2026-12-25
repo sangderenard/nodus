@@ -117,10 +117,34 @@ R"JS(// The middle of each instance's sphere: a clear ball for all of it at once
 // Red: how many of its moving paths are full or refusing. Green: how near it is to 60 ticks a second. Blue: bytes a second.
 // How solid: how many of its tables are awake. The comets are drawn over it, so they show on their way through.
 const ballsOf=lay=>{ const own=lay.root.own; return own&&own.length>1?own.map(x=>({...x.ball})):[{c:[0,0,0],r:1}]; };
+)JS"
+R"JS(// The work stacked on an instance's tick: the time its top canvas's tables hold the tick for, those on their own clock left
+// out, followed down through the canvases they hold to the tables that take it. Tables of one canvas that ran at the same time
+// share the time their holder took.
+const TICK=1e3/60;
+function stackOf(p,inst){ const inner=new Set(p.all.flatMap(t=>t.kids)), took=new Map(), onTick=ts=>ts.filter(t=>t.mode!==3&&perTick(p,t)>0);
+  const down=(t,ms)=>{ const kids=onTick(t.kids.flatMap(k=>p.canvases[k]?p.canvases[k].tables:[])), sum=kids.reduce((a,k)=>a+perTick(p,k),0), scale=sum>ms?ms/sum:1; took.set(t,ms-sum*scale); kids.forEach(k=>down(k,perTick(p,k)*scale)); };
+  const top=onTick(p.canvases.filter(c=>!inner.has(c.id)).flatMap(c=>c.tables).filter(t=>t.inst===inst)), all=top.reduce((a,t)=>a+perTick(p,t),0); top.forEach(t=>down(t,perTick(p,t)));
+  const free=p.all.filter(t=>t.inst===inst&&t.mode===3).reduce((a,t)=>a+perTick(p,t),0), most=[...took].sort((a,b)=>b[1]-a[1]), short=t=>t.name.split('/').pop().slice(0,24);
+  return {all,most:most.slice(0,12).map(x=>x[1]),name:'on the tick '+ms(all)+' of '+ms(TICK)+(most.length?': '+most.slice(0,2).map(([t,v])=>short(t)+' '+ms(v)).join(', '):'')+(free>.005?'; off it '+ms(free):'')}; }
+// Its ring: once round is a 60th of a second, the tables that take the most first, the rest as one. What is over goes round
+// again outside, in red.
+function tickRing(o,core,q,r,turn,alpha){ if(!(core.stack.all>0)||r<5) return 0; const wide=Math.max(2,r*.09), from=-Math.PI/2, full=2*Math.PI, unit=Math.min(1,turn), arc=(a,b,rr,col)=>{ if(b<=a) return; o.strokeStyle=col; o.beginPath(); o.arc(q[0],q[1],rr,from+a*full,from+b*full); o.stroke(); };
+  o.lineWidth=wide; arc(0,1,r,'rgba(130,130,160,'+.2*alpha+')'); const warm=k=>'hsla('+(140-140*Math.max(0,Math.min(1,(turn-.5)/.5))).toFixed(0)+',75%,'+k+'%,'+alpha+')', gap=.8/r/full*2;
+  let at=0; core.stack.most.concat(core.stack.all).forEach((v,i,l)=>{ const b=i===l.length-1?turn:at+v/core.stack.all*turn; arc(at,Math.min(unit,Math.max(at,b-gap)),r,warm(i===l.length-1?38:i%2?52:64)); at=b; });
+  if(turn>1) arc(0,Math.min(1,turn-1),r+wide*1.5,'rgba(255,60,50,'+alpha+')'); return r+wide*(turn>1?2:.5); }
+// What a Free table's clock can follow besides (graph_policy.h follow_tick, follow_path): the ticks of any canvas, the packets
+// of its own cables or of the cable last looked at.
+const followTick=c=>-16-c, followPath=(c,i)=>-(2**24)-(c+1)*32768-i, cableName=e=>e.a.name.split('/').pop()+' \u2192 '+e.b.name.split('/').pop();
+function followable(p,t,many,cable){ const mine=pathsOf(p).filter(e=>!e.link&&!e.a.inst&&!e.b.inst&&((!many&&(e.a===t||e.b===t))||cable&&e.canvas===cable[0]&&e.index===cable[1]));
+  const holds=p.all.filter(x=>!x.inst&&x.kids.length&&!x.kids.includes(t.canvas)).sort((a,b)=>a.name.length-b.name.length);
+  return mine.map(e=>['each packet of '+cableName(e)+' ('+metric(e.pps||0)+'/s)',followPath(e.canvas,e.index)]).concat(t.canvas?[['each tick of the whole house',followTick(0)]]:[],holds.flatMap(x=>x.kids.map(k=>['each tick of '+x.name,followTick(k)]))); }
+function followed(p,v){ if(v>-(2**24)){ const h=p.all.find(x=>!x.inst&&x.kids.includes(-16-v)); return 'each tick of '+(h?h.name:'the whole house'); }
+  const n=-(2**24)-v, c=Math.floor(n/32768)-1, e=pathsOf(p).find(e=>!e.link&&!e.a.inst&&e.canvas===c&&e.index===n%32768); return 'each packet of '+(e?cableName(e):'a cable'); }
 function coresOf(p,lay){ const asleep=asleepOf(p), moving=pathsOf(p).filter(e=>e.on&&e.pps>0), unit=v=>Math.max(0,Math.min(1,v));
   return ballsOf(lay).map((ball,i)=>{ const inst=i?p.instances[i-1].inst:undefined, clock=inst||p, ts=p.all.filter(t=>t.inst===inst&&!t.kids.length), of=moving.filter(e=>!e.link&&e.a.inst===inst), up=ts.filter(t=>!asleep.has(t)).length;
     const time=ts.reduce((a,t)=>a+perTick(p,t),0), rate=clock.run>0?clock.ticks/clock.run:0, bytes=of.reduce((a,e)=>a+e.bps,0), full=of.length?of.filter(e=>e.alert).length/of.length:0, awake=ts.length?up/ts.length:0;
-    return {key:inst?inst.name:'',c:ball.c,look:[ball.r*(.06+.18*unit(Math.sqrt(time/50))),unit(Math.sqrt(full)),unit(rate/60),unit(Math.log10(1+bytes)/9),awake],
+    const stack=stackOf(p,inst); return {key:inst?inst.name:'',c:ball.c,r:ball.r,stack,look:[ball.r*(.06+.18*unit(Math.sqrt(time/50))),unit(Math.sqrt(full)),unit(rate/60),unit(Math.log10(1+bytes)/9),awake,stack.all/TICK],
       name:ms(time)+' a tick, '+rate.toFixed(0)+' ticks/s, '+(100*full).toFixed(full&&full<.1?1:0)+'% full, '+metric(bytes)+'B/s, '+up+' of '+ts.length+' tables awake'}; }); }
 // The spheres the instances sit on, this one first; each kit's bud, rooting in the sphere of the instance it is for, at its own
 // table there once that is laid; each unit's; and for a group that could become a kit, its label.
