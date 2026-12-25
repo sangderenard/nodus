@@ -135,6 +135,11 @@ enum class Op : uint32_t {
     // stale and can be asked again, ReplaceRows and the table requests go on at once.
     // After a refusal, UTF-8 text: why.
     FuseGroup = 24,
+    // Root hook. The graph report's latest reading, for the row that serves its page (module_library/source/tools/
+    // graph_page.cpp). a = milliseconds between the readings its viewers want (500 to 600000); asking keeps the edge meter
+    // on for a while, as MeterEdges does. data = the version it has, 8 bytes. value = 1 with a newer one after: its version,
+    // 8 bytes, and the entry as JSON; 0 when there is none newer.
+    GraphPage = 25,
 };
 // In table requests, module -1 is the table whose edge carried the request to the hook port: a row asks about its own
 // table without knowing its index. A TimingSnapshot request is independent of this field.

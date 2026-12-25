@@ -831,7 +831,7 @@ std::vector<GP_CanvasModuleRowDesc> rows_with(NodusHeadlessGraph* g, int32_t m, 
 
 // One link table: found by its label or made, given these rows, the tensor-handle stack contract and stack loopback.
 // A saved table may hold more rows than these, with cables on them (a shared graph's): it keeps them all, and its rows
-// are set again as they are, so those the load found no tool for bind now.
+// are set again as they are, with the settings each had, so those the load found no tool for bind now.
 int32_t link_table(NodusHeadlessGraph* g, const std::string& label, const std::vector<GP_CanvasModuleRowDesc>& rows, int32_t x, int32_t y) {
     int32_t m = module_by_label(g, label);
     if (m < 0) {
@@ -844,8 +844,17 @@ int32_t link_table(NodusHeadlessGraph* g, const std::string& label, const std::v
     std::vector<std::string> ids;
     const auto kept = rows_with(g, m, rows, ids);
     const auto& use = kept.empty() ? rows : kept;
+    std::vector<std::vector<uint8_t>> settings(kept.size());
+    for (size_t r = 0; r < kept.size(); ++r) {
+        size_t n = 0;
+        nodus_headless_get_row_state(g, m, static_cast<int32_t>(r), nullptr, 0, &n);
+        settings[r].resize(n);
+        if (n && !nodus_headless_get_row_state(g, m, static_cast<int32_t>(r), settings[r].data(), n, &n)) settings[r].clear();
+    }
     if (!nodus_headless_set_module_rows(g, m, use.data(), static_cast<int32_t>(use.size())) ||
         !nodus_headless_set_module_stack_contract(g, m, 1) || !nodus_headless_set_module_stack_loopback(g, m, 1)) return -1;
+    for (size_t r = 0; r < settings.size(); ++r)
+        if (!settings[r].empty()) nodus_headless_set_row_state(g, m, static_cast<int32_t>(r), settings[r].data(), settings[r].size());
     return m;
 }
 
@@ -5605,6 +5614,8 @@ int32_t run_hook_request(NodusHeadlessGraph* g, const nodus::canvas_hook::Reques
     case Op::CopyInstance:
     case Op::FuseGroup:
         return -1;   // answered with what there is to say by answer_hook_request
+    case Op::GraphPage:
+        return -1;   // answered with the reading by answer_hook_request
     case Op::MeterEdges:
         return h.data_bytes ? -1 : request_edge_meter(g, h.a, text, h.b);
     }
@@ -5650,6 +5661,22 @@ void answer_hook_request(NodusHeadlessGraph* g, const char* name, const std::vec
                     if (!nodus::canvas_hook::encode_timing_snapshot(result, observed.snapshot, payload)) {
                         result.status = 0; result.value = -1;
                     }
+                }
+            }
+        } else if (h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::GraphPage)) {
+            uint64_t has = 0;
+            if (!g->parent && g->graph_report && h.data_bytes == sizeof(has) && h.a >= 500 && h.a <= 600000) {
+                std::memcpy(&has, data, sizeof(has));
+                // Lent for as long as a viewer's next question may take, at 60 ticks a second.
+                request_edge_meter(g, 900 + int32_t(int64_t(h.a) * 60 * 2 / 1000), "live page", h.a);
+                const auto [version, entry] = g->graph_report->reading();
+                result.status = 1;
+                result.value = entry && version != has;
+                payload.resize(sizeof(result) + (result.value ? sizeof(version) + entry->size() : 0));
+                std::memcpy(payload.data(), &result, sizeof(result));
+                if (result.value) {
+                    std::memcpy(payload.data() + sizeof(result), &version, sizeof(version));
+                    std::memcpy(payload.data() + sizeof(result) + sizeof(version), entry->data(), entry->size());
                 }
             }
         } else if (h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::SetGraphPolicy)) {

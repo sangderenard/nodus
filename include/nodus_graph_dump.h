@@ -173,11 +173,11 @@ struct GraphDump {
 
     // The live runtime provides a copied, immutable TimingSnapshot. The diagnostic writer never
     // receives a graph pointer and performs the JSON conversion and disk operations on its own thread.
-    static bool write_snapshot(const char* path, const std::string& id, const std::string& label, bool complete,
+    static std::string snapshot_entry(const std::string& id, const std::string& label, bool complete,
                                double run_seconds, uint64_t ticks, const nodus::canvas_hook::TimingSnapshot& snapshot,
                                const std::vector<GraphPeer>& peers = {}) {
         Parts own;
-        if (!parts(snapshot, own)) return false;
+        if (!parts(snapshot, own)) return {};
         std::string joined;
         for (const auto& peer : peers) {
             Parts p;
@@ -190,7 +190,7 @@ struct GraphDump {
                       ",\"here\":" + std::to_string(peer.link.here) + ",\"there\":" + std::to_string(peer.snapshot.asked_by) + ",\"link\":[" + counts + "]" +
                       ",\"canvases\":[" + p.canvases + "],\"wires\":[" + p.wires + "]," + p.looking + "}";
         }
-        return write_page(path, id, label, complete ? "complete" : "partial", run_seconds, ticks, own.canvases, own.wires,
+        return entry(id, label, complete ? "complete" : "partial", run_seconds, ticks, own.canvases, own.wires,
                           (snapshot.header.flags & nodus::canvas_hook::timing_topology_partial) != 0,
                           own.looking + (joined.empty() ? "" : ",\"peers\":[" + joined + "]"));
     }
@@ -328,14 +328,24 @@ struct GraphDump {
     static bool write_page(const char* path, const std::string& id, const std::string& label, const char* status,
                            double run_seconds, uint64_t ticks, const std::string& list, const std::string& wires,
                            bool partial_topology, const std::string& extra = "") {
-        if (!path || !*path || !std::isfinite(run_seconds) || run_seconds < 0.) return false;
+        const std::string reading = entry(id, label, status, run_seconds, ticks, list, wires, partial_topology, extra);
+        return !reading.empty() && write_entry(path, id, reading);
+    }
+    // One run's data as the page holds it: a JSON object, or nothing for a run that has no time.
+    static std::string entry(const std::string& id, const std::string& label, const char* status, double run_seconds, uint64_t ticks,
+                             const std::string& list, const std::string& wires, bool partial_topology, const std::string& extra = "") {
+        if (!std::isfinite(run_seconds) || run_seconds < 0.) return {};
         char seconds[48];
         std::snprintf(seconds, sizeof seconds, "%.3f", run_seconds);
-        const std::string prefix = "PAGES.push({\"id\":" + json_text(id) + ",";
-        const std::string page = (id.empty() ? "PAGES.push({" : prefix) +
+        return (id.empty() ? "{" : "{\"id\":" + json_text(id) + ",") +
             "\"label\":" + json_text(label) + ",\"status\":" + json_text(status) + ",\"checkpoint\":" + json_text(graph_report_time()) +
             ",\"ticks\":" + std::to_string(ticks) + ",\"partial_topology\":" + (partial_topology ? "true" : "false") +
-            ",\"run\":" + seconds + ",\"canvases\":[" + list + "],\"wires\":[" + wires + "]" + (extra.empty() ? "" : "," + extra) + "});\n";
+            ",\"run\":" + seconds + ",\"canvases\":[" + list + "],\"wires\":[" + wires + "]" + (extra.empty() ? "" : "," + extra) + "}";
+    }
+    static bool write_entry(const char* path, const std::string& id, const std::string& reading) {
+        if (!path || !*path) return false;
+        const std::string prefix = "PAGES.push({\"id\":" + json_text(id) + ",";
+        const std::string page = "PAGES.push(" + reading + ");\n";
         const std::filesystem::path target(path);
         GraphPageLock lock(target);
         if (!lock.held()) return false;

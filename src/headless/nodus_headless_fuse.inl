@@ -1159,6 +1159,47 @@ int32_t run_fuse_request(NodusHeadlessGraph* g, const std::vector<NodusHeadlessG
 }
 }  // namespace
 
+// The table that serves the graph's page (graph_page.cpp), on `port` of this machine. A graph without a report has one from
+// here on, in memory only.
+extern "C" int32_t nodus_headless_serve_graph(NodusHeadlessGraph* g, int32_t port, char* error, int32_t error_capacity) {
+    constexpr const char* name = "graph page";
+    if (!g || !g->ctx || g->parent) return say(error, error_capacity, "a top canvas serves its graph", -1);
+    if (port < 1 || port > 65535) return say(error, error_capacity, "which port", -1);
+    if (!g->graph_report) {
+        if (g->clock_running.load(std::memory_order_acquire)) return say(error, error_capacity, "its report starts before its clock", -1);
+        const auto now = std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
+        g->graph_report = std::make_unique<nodus::diagnostics::GraphRunReport>("", "served-" + now, "Served by this instance");
+    }
+    const std::string settings = "nodus graph page 1\nport " + std::to_string(port) + "\n";
+    std::vector<uint8_t> state(8 + settings.size());
+    const uint64_t n = settings.size();
+    std::memcpy(state.data(), &n, 8);
+    std::memcpy(state.data() + 8, settings.data(), settings.size());
+    int32_t table = module_by_label(g, name);
+    WorkersStand still(g);
+    if (table < 0) {
+        nodus::link::register_shared_rows(tool_registry_global());
+        GP_CanvasModuleDesc d{};
+        d.x = 40; d.y = 220 + 180 * (nodus_headless_get_module_count(g) / 6); d.w = 220; d.h = 80;
+        std::snprintf(d.label, sizeof(d.label), "%s", name);
+        const int32_t hook = nodus_headless_declare_canvas_port(g, "graph_page", GP_CANVAS_PORT_HOOK, 0), root = nodus_headless_canvas_root_module(g);
+        table = nodus_headless_add_module(g, &d);
+        const GP_CanvasModuleRowDesc row{1, 0, 0, 1, "nodus.graph.page"};
+        if (table < 0 || hook < 0 || !nodus_headless_set_module_rows(g, table, &row, 1)) return say(error, error_capacity, "its table could not be laid", -1);
+        NodusHeadlessFifoConfig fifo{};
+        fifo.token_bytes = 8; fifo.slots = 4; fifo.type_id = nodus_headless_abstract_tensor_type_id(); fifo.layout = 2; fifo.dtype = 16;
+        for (const GP_CanvasEdgeDesc cable : {GP_CanvasEdgeDesc{table, kRowPorts + 1, root, hook}, GP_CanvasEdgeDesc{root, hook, table, kRowPorts}}) {
+            const int32_t edge = nodus_headless_add_edge(g, &cable, 0);
+            if (edge < 0 || !nodus_headless_configure_edge_fifo(g, edge, &fifo)) return say(error, error_capacity, "it could not be cabled to its canvas", -1);
+        }
+        nodus_headless_set_port_empty(g, table, kRowPorts, nodus::kPortEmptySkip);
+        nodus_headless_set_module_free_clock(g, table, 10000);           // a hundred looks a second for a visitor, and none on the tick
+    }
+    if (!nodus_headless_set_row_state(g, table, 0, state.data(), state.size())) return say(error, error_capacity, "it did not take its port", -1);
+    nodus_headless_set_module_exec_mode(g, table, 3);
+    return table;
+}
+
 extern "C" int32_t nodus_headless_fuse_itself(NodusHeadlessGraph* g, const char* repo, const char* builder, const char* hold, char* error, int32_t error_capacity) {
     if (!g || !g->ctx || g->parent) return say(error, error_capacity, "a top canvas fuses itself", -1);
     if (!repo || !*repo || !builder || !*builder) return say(error, error_capacity, "which checkout, and which row builder", -1);

@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <utility>
 
 namespace nodus::diagnostics {
 
@@ -109,6 +110,13 @@ public:
         return int32_t(peers_.size());
     }
 
+    // The latest reading as the page's data (nodus_graph_dump.h entry), with a number that is another for each; {0, null}
+    // before the first. A report without a file is this alone.
+    std::pair<uint64_t, std::shared_ptr<const std::string>> reading() const {
+        std::lock_guard<std::mutex> lock(read_);
+        return {version_, reading_};
+    }
+
     // Only after the normal clock stop. This joins a diagnostic writer, never a graph scheduler.
     // If the process dies before finish, the last successfully replaced page says partial.
     void finish(bool complete) {
@@ -185,6 +193,9 @@ private:
     std::mutex wait_;
     std::condition_variable wake_;
     std::thread writer_;
+    mutable std::mutex read_;
+    uint64_t version_{uint64_t(std::chrono::system_clock::now().time_since_epoch().count())};   // of another run, never the same
+    std::shared_ptr<const std::string> reading_;
 
     void write_loop() noexcept {
         std::shared_ptr<const Sample> last;
@@ -199,10 +210,13 @@ private:
                 try {
                     std::vector<house_load::GraphPeer> peers;
                     for (const auto& [name, peer] : last->peers) peers.push_back(since(name, peer));
-                    written = house_load::GraphDump::write_snapshot(path_.c_str(),
-                        last->window.empty() ? id_ : id_ + "/" + last->window,
+                    const std::string id = last->window.empty() ? id_ : id_ + "/" + last->window;
+                    auto entry = std::make_shared<const std::string>(house_load::GraphDump::snapshot_entry(id,
                         last->window.empty() ? label_ : last->window, finished == 2 || !last->window.empty(),
-                                                                     last->seconds, last->ticks, last->snapshot, peers);
+                                                                     last->seconds, last->ticks, last->snapshot, peers));
+                    if (!entry->empty() && !path_.empty()) written = house_load::GraphDump::write_entry(path_.c_str(), id, *entry);
+                    else written = !entry->empty();
+                    if (!entry->empty()) { std::lock_guard<std::mutex> lock(read_); ++version_; reading_ = std::move(entry); }
                 } catch (...) { /* Reporting cannot bring the graph down. */ }
                 if (!written && !warned) {
                     std::fprintf(stderr, "Nodus graph report: cannot update %s; preserving previous checkpoint\n", path_.c_str());

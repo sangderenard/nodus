@@ -6,6 +6,7 @@
 //   4 other tensors still pass over the same link, both ways of looking work at once, and no tensor is left behind
 //   5 sharing and viewing are saved with the canvas
 //   6 an instance that restarts from its saved canvas and dials again is looked at again, with no row or cable doubled
+//   7 the page row serves both graphs over HTTP from memory, only shows, and lets the meter go when nobody looks
 #include "nodus_link.h"          // first: winsock2.h before windows.h
 #include "graph_peer.h"
 #include "nodus_headless_abi.h"
@@ -15,6 +16,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -25,6 +27,20 @@ static int failures = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %d %s\n", __LINE__, #c); ++failures; } } while (0)
 
 static std::string text(const fs::path& p) { std::ifstream in(p, std::ios::binary); std::stringstream s; s << in.rdbuf(); return s.str(); }
+// One HTTP exchange, on a thread of its own: status line, headers and body.
+static std::string visit(int port, const std::string& request) {
+    const SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in a{}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = htons(uint16_t(port));
+    std::string got;
+    if (connect(s, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0) {
+        const std::string all = request + " HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        ::send(s, all.data(), int(all.size()), 0);
+        char b[4096];
+        for (int n; (n = ::recv(s, b, sizeof b, 0)) > 0;) got.append(b, size_t(n));
+    }
+    nodus::contracts::platform::close_socket(s);
+    return got;
+}
 static int live_tensors() {
     int n = 0;
     for (uint64_t id = 1; id <= (1u << 16); ++id) { NodusTensorDesc d{}; if (nodus_tensor_describe(id, &d) == NODUS_OK) ++n; }
@@ -118,8 +134,26 @@ int main(int argc, char** argv) {
     CHECK(nodus_headless_register_link_dialer(a, "down", "127.0.0.1", uint16_t(port), "plain", ct2.data(), bt2.data(), 5000, 0));
     CHECK(nodus_headless_compose_link_tables(a, "down", 0) && nodus_headless_share_graph(a, "down"));
     CHECK(nodus_headless_get_edge_count(a) == cables && nodus_headless_get_module_count(a) == tables);
+    char why[256]{};
+    constexpr int page_port = 47931;
+    CHECK(nodus_headless_serve_graph(a, page_port, why, sizeof why) == tables && nodus_headless_serve_graph(a, page_port, why, sizeof why) == tables);   // again: the same table
     uint64_t counts[16]{};
     CHECK(run(20, [&] { int32_t state = 0; return nodus_headless_link_report("down", &state, counts) && counts[6] >= 3; }));   // answers, not only questions
+    const auto ask = [&](const std::string& request) {
+        auto reply = std::async(std::launch::async, visit, page_port, request);
+        run(10, [&] { return reply.wait_for(std::chrono::seconds(0)) == std::future_status::ready; });
+        return reply.get();
+    };
+    const auto shell = ask("GET /anywhere/graph");
+    CHECK(shell.rfind("HTTP/1.1 200", 0) == 0 && shell.find("const LIVE='api/graph'") != std::string::npos && shell.find("</html>") != std::string::npos);
+    std::string reading;
+    CHECK(run(1, never) || run(20, [&] { reading = ask("GET /api/graph?every=1"); return reading.find("\"peers\":[{\"name\":\"Second\"") != std::string::npos; }));
+    if (reading.find("\"peers\"") == std::string::npos) std::printf("the last reading: %s\n", reading.substr(0, 3000).c_str());
+    CHECK(reading.find("a table of B") != std::string::npos && reading.find("a table of A") != std::string::npos && reading.find("X-Graph-Edit: 0") != std::string::npos);
+    CHECK(ask("GET /api/graph?every=0").rfind("HTTP/1.1 400", 0) == 0 && ask("POST /api/graph").rfind("HTTP/1.1 405", 0) == 0 && ask("GET /etc").rfind("HTTP/1.1 404", 0) == 0);
+    const auto newest = ask("GET /api/graph");
+    const auto from = newest.find("X-Graph-Version: ") + 17;
+    CHECK(from > 17 && ask("GET /api/graph?have=" + newest.substr(from, newest.find("\r", from) - from)).rfind("HTTP/1.1 20", 0) == 0);
 
     CHECK(nodus_headless_save_file(b, (work / "b.nodus.txt").string().c_str()));
     const std::string saved = text(work / "b.nodus.txt");

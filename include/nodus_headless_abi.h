@@ -330,6 +330,9 @@ NODUS_HEADLESS_API int32_t nodus_headless_fuse_group_source(NodusHeadlessGraph* 
                                                             char* said, int32_t said_capacity);
 NODUS_HEADLESS_API int32_t nodus_headless_fuse_group(NodusHeadlessGraph* g, NodusHeadlessGraph* const* canvases, const int32_t* modules, int32_t count,
                                                      const char* repo, const char* library, int32_t flags, char* error, int32_t error_capacity);
+// The canvas serves its graph's page, with every linked instance it looks at, on `port` of this machine, view only
+// (module_library/source/tools/graph_page.cpp): the table's index, -1 with why. Before its clock starts.
+NODUS_HEADLESS_API int32_t nodus_headless_serve_graph(NodusHeadlessGraph* g, int32_t port, char* error, int32_t error_capacity);
 // The canvas compiles itself and rests as few rows (module_library/source/tools/fuse_keeper.cpp): lays the table that does it,
 // or leaves the one that is there as it was saved. The table's index, -1 with why.
 // `hold`: a line for each kind of table that stands still while it times a group, by how its name begins; null for none.
