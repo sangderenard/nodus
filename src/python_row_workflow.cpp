@@ -202,7 +202,8 @@ extern "C" int gp_python_row_deploy_and_load(
              out_retained_python_cap);
 
     if (selected == "best") {
-        const auto built = nodus::python_row::current_result(descriptor, nodus_root);
+        std::string why;
+        const auto built = nodus::python_row::current_result(descriptor, nodus_root, &why);
         char loaded_id[1024] = {};
         if (built && built->verdict != "python" &&
             gp_plugin_build_module_and_load(built->wrapper.c_str(), nodus_root,
@@ -214,6 +215,8 @@ extern "C" int gp_python_row_deploy_and_load(
             if (report) *report = local;
             return 1;
         }
+        if (built) why = built->verdict == "python" ? "compiling it came to nothing better (its result.txt says what stopped each try)" : "its compiled row does not load";
+        std::cerr << "python_row_workflow: " << descriptor.tool_id << " runs as Python: " << why << '\n';
     }
 
     if (selected == "cpython" || selected == "best") {

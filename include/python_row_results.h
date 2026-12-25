@@ -22,6 +22,8 @@ struct Result {
     std::string row;                                            // row_hash: ports, names and the source's own text
     std::string turing, compiler;                               // the Turing checkout and compiler_version of it
     std::string wrapper;                                        // the staged wrapper source of the compiled row
+    std::string library;                                        // the compiled library it calls
+    std::string compared;                                       // what was compared with the Python row; empty: nothing was
     std::vector<std::pair<std::string, std::string>> sources;   // text hash, path: every module it was compiled from
     std::vector<std::string> notes;                             // what each try came to, what was compared, the times
 };
@@ -31,11 +33,13 @@ std::filesystem::path results_library(const std::filesystem::path& nodus_root);
 std::string row_name(const Descriptor& descriptor);
 std::string row_hash(const Descriptor& descriptor);
 std::string file_hash(const std::filesystem::path& file);
-// The compiler's own text, not its commit: a commit that touches neither Turing's src nor its extraction contracts, nor the
-// driver, leaves every result current. Empty when that checkout is not there. Asked of Git once in a process.
+// The Turing checkout's commit, with a hash of what is changed in its src and extraction contracts without being committed and
+// of the driver. Empty when that checkout is not there. Asked of Git once in a process.
 std::string compiler_version(const std::filesystem::path& turing_root, const std::filesystem::path& nodus_root);
 
 bool write_result(const std::filesystem::path& folder, const Result& result);
-std::optional<Result> current_result(const Descriptor& descriptor, const std::filesystem::path& nodus_root);
+// None: `why` says what is not as it was. A result that is not "python" is returned only when it was compared and its
+// library is there.
+std::optional<Result> current_result(const Descriptor& descriptor, const std::filesystem::path& nodus_root, std::string* why = nullptr);
 
 }  // namespace nodus::python_row

@@ -45,11 +45,11 @@ std::string compiler_version(const fs::path& turing_root, const fs::path& nodus_
     std::lock_guard lock(one);
     if (const auto it = known.find(root); it != known.end()) return it->second;
     const std::string git = "git -c safe.directory=* -C \"" + root + "\" ";
-    std::string trees, changed, version;
+    std::string commit, changed, version;
     std::error_code e;
-    if (fs::is_directory(root, e) && plugin_versions::run(git + "rev-parse HEAD:src HEAD:extraction_contracts", &trees) &&
+    if (fs::is_directory(root, e) && plugin_versions::run(git + "rev-parse HEAD", &commit) &&
         plugin_versions::run(git + "diff HEAD -- src extraction_contracts", &changed))
-        version = fused::text_hash(trees + "\n" + changed + "\n" + plugin_versions::text_of(nodus_root / "tools" / "turing_row_tool_compiler.py"));
+        version = commit + "+" + fused::text_hash(changed + "\n" + plugin_versions::text_of(nodus_root / "tools" / "turing_row_tool_compiler.py"));
     return known[root] = version;
 }
 
@@ -59,6 +59,8 @@ bool write_result(const fs::path& folder, const Result& r) {
     std::ofstream out(folder / "result.txt", std::ios::binary | std::ios::trunc);
     out << "NODUS PYTHON ROW RESULT V1\nVERDICT " << r.verdict << "\nROW " << r.row << "\nCOMPILER " << r.compiler << ' ' << std::quoted(r.turing) << '\n';
     if (!r.wrapper.empty()) out << "WRAPPER " << std::quoted(r.wrapper) << '\n';
+    if (!r.library.empty()) out << "LIBRARY " << std::quoted(r.library) << '\n';
+    if (!r.compared.empty()) out << "COMPARED " << std::quoted(r.compared) << '\n';
     for (const auto& [hash, path] : r.sources) out << "SOURCE " << hash << ' ' << std::quoted(path) << '\n';
     for (std::string note : r.notes) {
         std::replace(note.begin(), note.end(), '\n', ' ');
@@ -82,6 +84,8 @@ std::optional<Result> read_result(const fs::path& file) {
         else if (tag == "ROW") row >> r.row;
         else if (tag == "COMPILER") row >> r.compiler >> std::quoted(r.turing);
         else if (tag == "WRAPPER") row >> std::quoted(r.wrapper);
+        else if (tag == "LIBRARY") row >> std::quoted(r.library);
+        else if (tag == "COMPARED") row >> std::quoted(r.compared);
         else if (tag == "SOURCE") { auto& s = r.sources.emplace_back(); row >> s.first >> std::quoted(s.second); }
         else if (tag == "NOTE") r.notes.push_back(line.substr(5));
         else return std::nullopt;
@@ -91,7 +95,9 @@ std::optional<Result> read_result(const fs::path& file) {
 }
 }  // namespace
 
-std::optional<Result> current_result(const Descriptor& descriptor, const fs::path& nodus_root) {
+std::optional<Result> current_result(const Descriptor& descriptor, const fs::path& nodus_root, std::string* why) {
+    std::string first;                                                // of the newest record: the older ones are history
+    const auto not_it = [&](const std::string& reason) { if (first.empty()) first = reason; };
     std::error_code e;
     std::vector<fs::path> folders;
     for (fs::directory_iterator it(results_library(nodus_root) / "products" / row_name(descriptor), e), end; !e && it != end; it.increment(e)) folders.push_back(it->path());
@@ -99,12 +105,16 @@ std::optional<Result> current_result(const Descriptor& descriptor, const fs::pat
     const std::string row = row_hash(descriptor);
     for (const auto& folder : folders) {
         auto r = read_result(folder / "result.txt");
-        if (!r || r->row != row || r->compiler.empty()) continue;
-        if (std::any_of(r->sources.begin(), r->sources.end(), [](const auto& s) { return s.first.empty() || file_hash(s.second) != s.first; })) continue;
-        if (r->compiler != compiler_version(r->turing, nodus_root)) continue;
-        if (r->verdict != "python" && !fs::is_regular_file(r->wrapper, e)) continue;
-        return r;
+        if (!r) continue;                                             // a build that has not finished
+        const auto changed = std::find_if(r->sources.begin(), r->sources.end(), [](const auto& s) { return s.first.empty() || file_hash(s.second) != s.first; });
+        if (r->row != row) not_it("its source or ports changed since it was compiled");
+        else if (changed != r->sources.end()) not_it(changed->second + " changed since it was compiled");
+        else if (r->compiler.empty() || r->compiler != compiler_version(r->turing, nodus_root)) not_it("the Turing in " + r->turing + " is not the one that compiled it");
+        else if (r->verdict != "python" && r->compared.empty()) not_it("its compiled row was not compared with the Python");
+        else if (r->verdict != "python" && !(fs::is_regular_file(r->wrapper, e) && fs::is_regular_file(r->library, e))) not_it("its compiled row's files are gone");
+        else return r;
     }
+    if (why) *why = first.empty() ? "it was not compiled ahead (nodus_row_build)" : first;
     return std::nullopt;
 }
 

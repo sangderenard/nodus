@@ -250,6 +250,7 @@ int compare_python_row(const fs::path& descriptor, const fs::path& receipt, cons
     const bool same = single.apart + ticks.apart == 0 && answered * 2 >= turns, quicker = built_us <= python_us;
     std::ofstream out(receipt.parent_path() / "compared.txt", std::ios::binary | std::ios::trunc);
     out << "WRAPPER " << wrapper << "\nKEEP " << (same && quicker) << "\n"
+        << "COMPARED " << turns << " turns, " << single.values + ticks.values << " values, " << single.apart + ticks.apart << " turns apart\n"
         << "NOTE " << counted("turns on the stack", single) << "\nNOTE " << counted("turns on a table's fields, their state handed on", ticks) << "\n"
         << "NOTE " << counted("turns with infinities, not-a-numbers and numbers at the ends of the range (stated, not a condition)", odd) << "\n";
     const auto each = [](double seconds, const Tally& t) { return 1e6 * seconds / static_cast<double>(t.turns); };
@@ -329,13 +330,22 @@ int build_python_row(const PythonRowBuild& b) {
             std::vector<std::string> notes;
             for (std::string line; std::getline(compared, line);) {
                 if (line.rfind("WRAPPER ", 0) == 0) result.wrapper = line.substr(8);
+                else if (line.rfind("COMPARED ", 0) == 0) result.compared = line.substr(9);
                 else if (line == "KEEP 1") same = true;
                 else if (line.rfind("NOTE ", 0) == 0) notes.push_back(line.substr(5));
             }
             result.notes.push_back(took.str() + (!ran ? "built, but the comparison did not finish: " + (said.size() > 400 ? said.substr(said.size() - 400) : said) : same ? "built, and kept" : "built, and not kept"));
             result.notes.insert(result.notes.end(), notes.begin(), notes.end());
-            if (ran && same) { result.verdict = name; keep = product; break; }
+            if (ran && same) {
+                result.verdict = name;
+                keep = product;
+                std::istringstream lines(text_of(receipt));
+                for (std::string line; std::getline(lines, line);)
+                    if (std::string file; line.rfind("BINARY ", 0) == 0 && std::istringstream(line.substr(7)) >> std::quoted(file)) result.library = (product / file).generic_string();
+                break;
+            }
             result.wrapper.clear();
+            result.compared.clear();
         }
     if (!rows::write_result(keep, result)) { std::fprintf(stderr, "Cannot keep the result in %s\n", keep.string().c_str()); return 1; }
     say(result);

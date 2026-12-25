@@ -90,6 +90,8 @@ int main() {
     const fs::path other = root / "beside.py", home = rows::results_library(nodus) / "products" / rows::row_name(as_python);
     write(other, "LIMIT = 3\n");
     kept.verdict = "native";
+    kept.compared = "8000 turns";
+    kept.library = other.generic_string();                 // any file that is there: this kept row calls none
     kept.row = rows::row_hash(as_python);
     kept.turing = turing.generic_string();
     kept.compiler = rows::compiler_version(turing, nodus);
@@ -110,6 +112,14 @@ int main() {
     r.verdict = "python";
     keep(r);
     expect("compared, and left Python", deploy(as_python, "best"), 9.5);
+    r = kept;
+    r.compared.clear();
+    keep(r);
+    expect("never compared", deploy(as_python, "best"), 9.5);
+    r = kept;
+    r.library += ".gone";
+    keep(r);
+    expect("its library is gone", deploy(as_python, "best"), 9.5);
     r = kept;
     r.wrapper += ".gone";
     keep(r);
