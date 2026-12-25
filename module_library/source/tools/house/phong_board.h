@@ -106,6 +106,11 @@ inline constexpr int phong_panorama_pin=phong_delivery_pin+6;
 inline constexpr int phong_refinement_pin=phong_panorama_pin+1;
 inline constexpr int phong_refinement_source_pin=phong_refinement_pin+3;
 inline constexpr int raster_sent_pin = 41;
+// The raster row's last pin: a drawn feed's frame time as a PhongProfile, one a frame, for the panel chip's profile
+// pin. First the milliseconds from the start of the feed's draw to its picture's publication; the draw waits for the
+// graphics card to finish and the picture is read back inside that time, so it is what the picture took. Then the draw
+// alone, three unset, and last the feed's number. A recorded frame's exposures are not sent.
+inline constexpr int raster_profile_pin = 48;
 // The video matrix's routing as the draw needs it: which feeds an output takes, which cables are seated, and the
 // frames the matrix and the VCR still hold.
 struct PhongRouting {
@@ -145,12 +150,27 @@ struct PhongWorkState {
     std::uint64_t revision{};
 };
 
-enum PhongAction : std::int32_t { phong_coverage, phong_aa, phong_renderer, phong_redraw, phong_ev, phong_softness,
+enum PhongAction : std::int32_t { phong_coverage, phong_aa, phong_bounce, phong_redraw, phong_ev, phong_softness,
                                   phong_lane, phong_shader, phong_layers, phong_marks };
 // The SHADER switch: which scene shader draws a feed, and so which buffers its frame needs. Studio is Marble Studio
 // Phong; Base and Cartoon are the live shaders (spectral-analyzer live_*.glsl), drawn only when the package carries
 // them (engine_toy house_compute PHONG_SHADERS is the same list).
-enum PhongShader : std::int64_t { phong_shader_studio, phong_shader_base, phong_shader_cartoon, phong_shader_count };
+enum PhongShader : std::int64_t { phong_shader_studio, phong_shader_base, phong_shader_cartoon, phong_shader_auto,
+                                  phong_shader_count };
+// AUTO is the panel chip's alone, and each lane's own: Marble Studio Phong until that lane's feed is slow, the Base
+// shader until it is quick again. A lane whose feed is not drawn has no frames and does not turn. What the chip
+// publishes for a lane is the shader to draw with, never AUTO. The rule's five numbers are the board's auto_rule
+// column and these are what it starts with:
+//   how many frames the median is taken over;
+//   the median (ms) above which a lane turns to Base;
+//   the median (ms) below which it may turn back;
+//   the seconds of such drawing it takes to turn back, which are also the seconds after any turn before the next;
+//   the least seconds on Base, so a view that stays heavy for Studio is not tried again every few seconds.
+inline constexpr double phong_auto_rule[5]{30.,33.,12.,3.,10.};
+// A lane in the auto_state column: frames held, the ring's next place, seconds of quick drawing, seconds still to
+// wait before a turn, seconds since its last frame.
+inline constexpr int phong_auto_fields = 5;
+inline constexpr int phong_auto_window = 64;   // the most frames the median can be taken over
 // The LAYERS switch's positions: the layer each turns off, by the name the raster row's own switches have; the first
 // turns none off and the last leaves the surfaces' colour alone (engine_toy house_compute PHONG_LAYERS is the same
 // list).
@@ -193,7 +213,9 @@ struct PhongControl { std::int32_t action{}, steps{}; };
 using PhongProfile = std::array<double,6>;
 // The front panel: its switches and dials and the digits it shows.
 struct PhongPanelState {
-    std::int64_t powered{}, coverage{}, aa{}, renderer{}, redraw{};   // the selected lane's (renderer: the board's)
+    std::int64_t powered{}, coverage{}, aa{};   // coverage, aa, redraw, ev and softness: the selected lane's
+    double bounce{};                            // the LAMP BOUNCE knob, the board's (phong_bounce_*)
+    std::int64_t redraw{};
     double ev{}, softness{};
     std::array<std::int64_t,30> digits{};
     std::uint64_t revision{};
@@ -204,6 +226,9 @@ struct PhongPanelState {
     std::int64_t shader{}, layers{}, marks{};           // the selected lane's
 };
 inline constexpr double phong_ev_limit = 6., phong_filter_limit = 3.;
+// The LAMP BOUNCE knob: the share of a room's lamp light the live shaders give every facing, as light off the room's
+// own surfaces (Marble Studio Phong has none and does not read it). Where it starts, its top, and one click.
+inline constexpr double phong_bounce_start = .2, phong_bounce_limit = .5, phong_bounce_step = .05;
 
 // Chip pins.
 //  scene   (0): 0 view in, 1 importance in, 2 context out (to shade), 3 importance out (F64 tensor of group ids),

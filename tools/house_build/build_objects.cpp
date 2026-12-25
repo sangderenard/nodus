@@ -1172,7 +1172,7 @@ void lay_control_desk(HouseBuild& h) {
         return found==names.end()?-1:int(found-names.begin());
     };
     // In PhongAction order (phong_board.h).
-    const std::array<std::string,10> phong_actions{"coverage","aa","renderer","redraw","ev","softness","lane","shader","layers",
+    const std::array<std::string,10> phong_actions{"coverage","aa","bounce","redraw","ev","softness","lane","shader","layers",
                                                    "marks"};
     const std::array<std::string,5> camera_actions{"lens","focus","iris","back","finder"};
     const std::array<std::string,6> light_source_actions{"source_select","source_adjust","source_falloff","source_priority","source_group","source_all"};

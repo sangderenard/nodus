@@ -122,6 +122,7 @@ BROWSER_RENDER_MODULES = (
     "marble_materials.js", "marble_light_strengths.js", "marble_field_categories.js",
     "marble_response_lineage.js", "marble_glass_preview.js", "marble_studio_table.js",
     "marble_relief.js", "marble_material_labels.js", "studio_phong_lights.js", "marble_studio_shadow.js",
+    "studio_live_shaders.js",
 )
 
 def decode_browser_preview_grant(packet):
@@ -1331,7 +1332,7 @@ def handler_for(transport, recordings, public_game=False, inspector=None):
                     return self.json(404, {"error": "Render asset unavailable"})
                 content_type = "text/plain; charset=utf-8" if path.suffix == ".txt" else "application/octet-stream"
                 return self.file_range(path, path.stat().st_size, content_type, "render asset")
-            if match := re.fullmatch(r"/api/render/shaders/(studio\.(?:vert|frag)\.glsl(?:\.json)?)", self.path):
+            if match := re.fullmatch(r"/api/render/shaders/((?:studio|live_[a-z_]+)\.(?:vert|frag)\.glsl(?:\.json)?)", self.path):
                 directory = getattr(transport, "render_shaders", None)
                 if directory is None:
                     return self.json(404, {"error": "Shader product unavailable"})

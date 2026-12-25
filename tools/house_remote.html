@@ -38,7 +38,7 @@
 </head>
 <body data-public-game="false">
 <header><h1>Marble Studio</h1><span id="room">Connecting</span></header>
-<div id="browser-live-controls" hidden><button id="browser-live-toggle">Play live (browser shader)</button><button id="browser-live-return" hidden>Return to recorded</button><span id="browser-live-status" role="status"></span><p id="browser-live-hint" hidden>WASD to move, click the live image to look, E to interact.</p></div>
+<div id="browser-live-controls" hidden><button id="browser-live-toggle">Play live (browser shader)</button><label>Shader <select id="browser-live-shader"><option value="studio">Studio Phong</option><option value="base">Base (fast)</option><option value="cartoon">Cartoon</option></select></label><button id="browser-live-return" hidden>Return to recorded</button><span id="browser-live-status" role="status"></span><p id="browser-live-hint" hidden>WASD to move, click the live image to look, E to interact.</p></div>
 <canvas width="1280" height="720" id="view" aria-label="Recorded game transition"></canvas>
 <video id="transition" playsinline muted hidden aria-label="Recorded game transition"></video>
 <div id="panorama-stage"><canvas id="panorama-view" hidden aria-label="Look around the recorded location"></canvas><div id="portal-actions" aria-label="Travel portals" hidden></div></div>
@@ -277,7 +277,7 @@
         Object.assign(join,{ticket:cameraPose.recording,ordinal:cameraPose.frame??null,direction});
       }
       liveSocket=await openLiveSocket();
-      liveRenderer=await createStudioPhongLiveRenderer({canvas:liveView,request:liveRequest,status:message=>{liveStatus.textContent=message;},onError:error=>{
+      liveRenderer=await createStudioPhongLiveRenderer({canvas:liveView,request:liveRequest,shader:document.querySelector("#browser-live-shader").value,status:message=>{liveStatus.textContent=message;},onError:error=>{
         disconnectLive();liveStop?.();liveStatus.textContent=error.message;
       }});
       const admission=await request("/api/live/join",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(join)}).then(r=>r.json());
