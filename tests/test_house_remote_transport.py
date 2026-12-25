@@ -18,6 +18,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from house_remote import DECISION, PAGE_SIZE, RESULT, PLAYBACK_PRESENTED, PLAYBACK_TRIGGER, PLAYBACK_EVENT, OBJECT_REQUEST, HAL_ORDER, HAL_REPLY, GEOMETRY_HEADER, BROWSER_PREVIEW_JOIN, BROWSER_PREVIEW_GRANT, BROWSER_PREVIEW_PROGRAM, decode_browser_preview_grant, GeometryDelivery, GraphTransport, DataPort, decode_page, decode_result, handler_for, map_identities, archived_route, native_map_state
+import house_remote
 from portal_catalog import load_portal_catalog
 from http.server import ThreadingHTTPServer
 
@@ -231,7 +232,7 @@ class RemoteTransportTest(unittest.TestCase):
             try:
                 join_body=json.dumps({"identity":"web-fixture"})
                 connection.request("POST","/api/render/volunteer",body=join_body)
-                reply=connection.getresponse();self.assertEqual(reply.status,401);reply.read()
+                reply=connection.getresponse();self.assertEqual(reply.status,404);reply.read()   # no token asked; no volunteer port yet
                 self.assertFalse(fixture.published)
                 connection.request("GET","/api/decisions",headers=auth)
                 reply=connection.getresponse();self.assertEqual(reply.status,200);self.assertFalse(json.loads(reply.read())["browser_preview"])
@@ -396,7 +397,7 @@ class RemoteTransportTest(unittest.TestCase):
                 response=connection.getresponse()
                 return response.status,json.loads(response.read())
             try:
-                self.assertEqual(call("tools/list",{},False)[0],401)
+                self.assertEqual(call("tools/list",{},False)[0],200)   # the gateway asks for no token
                 status,hello=call("initialize",{"protocolVersion":"2025-06-18"})
                 self.assertEqual(status,200)
                 self.assertEqual(hello["result"]["serverInfo"]["name"],"Marble Studio HAL")
@@ -599,7 +600,7 @@ class RemoteTransportTest(unittest.TestCase):
                 path = "/api/render/shaders/studio.vert.glsl"
                 connection.request("GET", path)
                 response = connection.getresponse()
-                self.assertEqual(response.status, 401)
+                self.assertEqual(response.status, 200)   # the gateway asks for no token
                 response.read()
                 connection.request("GET", path, headers={"Authorization": "Bearer fixture-token"})
                 response = connection.getresponse()
@@ -629,6 +630,72 @@ class RemoteTransportTest(unittest.TestCase):
                 response = connection.getresponse()
                 self.assertEqual(response.status, 404)
                 response.read()
+            finally:
+                connection.close()
+                server.shutdown()
+                server.server_close()
+                thread.join()
+
+    def test_public_address_edits_nothing(self):
+        from house_graph import GraphInspector
+        with tempfile.TemporaryDirectory() as folder:
+            server=ThreadingHTTPServer(("127.0.0.1",0),handler_for(TransportFixture({}, {}),Path(folder),
+                                       inspector=GraphInspector(Path(folder)/"missing.html")))
+            thread=threading.Thread(target=server.serve_forever,daemon=True)
+            thread.start()
+            connection=http.client.HTTPConnection("127.0.0.1",server.server_port)
+            try:
+                for path in ("/api/graph/contract","/api/graph/row","/api/graph/kit"):
+                    for headers in ({"X-Forwarded-For":"203.0.113.9"},{"Host":"house.example"}):
+                        connection.request("POST",path,"{",headers={"Content-Type":"application/json",**headers})
+                        response=connection.getresponse()
+                        self.assertEqual(response.status,403,(path,headers))
+                        response.read()
+                    # The same request from this machine is let in, and refused only for what it says.
+                    connection.request("POST",path,"{",headers={"Content-Type":"application/json"})
+                    response=connection.getresponse()
+                    self.assertEqual(response.status,400,path)
+                    response.read()
+            finally:
+                connection.close()
+                server.shutdown()
+                server.server_close()
+                thread.join()
+
+    def test_live_page_switches_and_sky(self):
+        with tempfile.TemporaryDirectory() as folder:
+            transport=TransportFixture({}, {})
+            transport.phong_panel=None
+            server=ThreadingHTTPServer(("127.0.0.1",0),handler_for(transport,Path(folder)))
+            thread=threading.Thread(target=server.serve_forever,daemon=True)
+            thread.start()
+            connection=http.client.HTTPConnection("127.0.0.1",server.server_port)
+            def get(path):
+                connection.request("GET",path)
+                response=connection.getresponse()
+                return response.status,response.read()
+            try:
+                # A house laid before these lanes has neither.
+                self.assertEqual(get("/api/render/panel")[0],404)
+                self.assertEqual(get("/api/render/sky/0")[0],404)
+                transport.ports.update(phong_panel=None,environment_state=None,sky_texture=None,cloud_texture=None)
+                state=[1,3,4,.25,0,0.,1.]+[8]*30+[5,1]+[1,2,0,0.,1.,1,3,9]+[0,2,0,0.,1.,2,0,0]*3+[0.]*10+[3,0,0]
+                self.assertEqual(house_remote.PHONG_PANEL.size,84*8)
+                transport.phong_panel=house_remote.phong_panel(house_remote.PHONG_PANEL.pack(*state))
+                status,body=get("/api/render/panel")
+                self.assertEqual((status,json.loads(body)["panel"]),
+                                 (200,{"powered":True,"shader":1,"layers":3,"marks":9,"full_shadows":True,"bounce":.25}))
+                transport.environment_state_packet=None
+                transport.sky_pictures,transport.sky_serial={},0
+                self.assertEqual(get("/api/render/sky/0")[0],204)   # nothing has come yet
+                transport.environment_state_packet=bytes([1])*232
+                transport.sky_pictures["sky_texture"]=bytes([2])*24632
+                transport.sky_serial=7
+                status,body=get("/api/render/sky/0")
+                self.assertEqual((status,body),(200,struct.pack("<Q",7)+bytes([1])*232+bytes([2])*24632))
+                transport.sky_pictures["cloud_texture"]=bytes([3])*65552
+                self.assertEqual(len(get("/api/render/sky/3")[1]),8+232+24632+65552)
+                self.assertEqual(get("/api/render/sky/7"),(204,b""))
             finally:
                 connection.close()
                 server.shutdown()
@@ -740,7 +807,7 @@ map_heavens "sky" 22.5 40 -75
             try:
                 connection.request("GET", "/api/decisions")
                 response = connection.getresponse()
-                self.assertEqual(response.status, 401)
+                self.assertEqual(response.status, 200)   # the gateway asks for no token
                 response.read()
                 connection.request("GET", "/api/decisions", headers=headers)
                 response = connection.getresponse()

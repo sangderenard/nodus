@@ -10,6 +10,7 @@ page to house
 house to page
     binary ``CAM1``, u32 actor slot, six f64         the admitted eye and direction, newest only
     binary ``SGD1`` ...                              the native geometry packets, in order
+    text ``{"panel": {...}}``                        the Phong machine's switches, when they change
 
 Each connection has its own reader and writer, so a slow page delays no other page. The camera is
 dropped to the newest; geometry packets keep the delivery's order and restart from its keyframe.
@@ -76,7 +77,7 @@ def serve(handler, transport, camera_of, control_packet):
             connection.sendall(realtime.frame(opcode, payload))
 
     def push():
-        seen, camera_sent = -1, None
+        seen, camera_sent, panel_sent = -1, None, None
         try:
             while not closed.is_set():
                 with transport.lock:
@@ -84,6 +85,10 @@ def serve(handler, transport, camera_of, control_packet):
                     seen = transport.generation
                     camera = camera_of(player["session"], player["identity"]) if player else None
                     after, epoch = geometry["after"], geometry["epoch"]
+                    panel = getattr(transport, "phong_panel", None)
+                if panel != panel_sent:
+                    send(TEXT, json.dumps({"panel": panel}).encode())
+                    panel_sent = panel
                 if camera is not None:
                     packet = CAMERA.pack(b"CAM1", camera["actor_slot"], *camera["eye"], *camera["direction"])
                     if packet != camera_sent:

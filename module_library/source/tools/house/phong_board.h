@@ -225,6 +225,8 @@ struct PhongPanelState {
     std::array<double,10> knobs{};
     std::int64_t shader{}, layers{}, marks{};           // the selected lane's
 };
+// The gateway reads this record off its data lane (tools/house_remote.py PHONG_PANEL).
+static_assert(sizeof(PhongPanelState) == 84*sizeof(double));
 inline constexpr double phong_ev_limit = 6., phong_filter_limit = 3.;
 // The LAMP BOUNCE knob: the share of a room's lamp light the live shaders give every facing, as light off the room's
 // own surfaces (Marble Studio Phong has none and does not read it). Where it starts, its top, and one click.
