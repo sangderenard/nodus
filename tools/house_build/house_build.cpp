@@ -320,12 +320,38 @@ template <class T> void put(Bytes& b, const T& v) {
 }
 }  // namespace
 
-Bytes latch_settings(std::uint32_t mode, double on_volts, double off_volts, std::uint32_t good_turns) {
+Bytes latch_settings(std::uint32_t mode, double on_volts, double off_volts, std::uint32_t good_turns, bool was_on) {
     if (mode > 3 || !(on_volts > off_volts) || off_volts < 0) throw std::runtime_error("Invalid power latch settings");
     Bytes b;   // power_latch.cpp: 'NPWL' v1, mode, on, off, good turns, latched, was on, good count, supply
     put(b, 0x4C57504Eu); put(b, 1u); put(b, mode); put(b, on_volts); put(b, off_volts); put(b, good_turns);
-    put(b, 0u); put(b, 0u); put(b, 0u); put(b, 0.0);
+    put(b, 0u); put(b, was_on ? 1u : 0u); put(b, 0u); put(b, 0.0);
     return b;
+}
+
+std::optional<bool> rear_rocker(const HouseBuild& h, const std::string& owner) {
+    std::optional<bool> on;
+    for (auto& line : h.lines_of("face_control")) {
+        std::string placement, identity, label, machine, action;
+        if (!(line >> std::quoted(placement) >> std::quoted(identity) >> std::quoted(label) >> std::quoted(machine) >>
+              std::quoted(action)) || machine != "power" || placement != owner)
+            continue;
+        if (action != "on" && action != "off") throw std::runtime_error("Invalid rear rocker position on " + identity);
+        on = on.value_or(true) && action == "on";   // a machine with two rockers is on only with both
+    }
+    return on;
+}
+
+std::string rocker_board(const HouseBuild& h, const std::string& owner) {
+    // The lines whose first word is a mains-fed board that build_offices lays as a table of that same identity (the
+    // Resident's supply feeds a table of another name, so its rocker has no board here).
+    for (const char* key : {"map_sheet_motion", "map_panel_order", "map_freight_board", "map_hal_panel"})
+        for (auto& line : h.lines_of(key)) {
+            std::string board;
+            if (!(line >> std::quoted(board))) continue;
+            const auto slash = board.rfind('/');
+            if (slash != std::string::npos && board.compare(0, slash, owner) == 0 && slash == owner.size()) return board;
+        }
+    return {};
 }
 
 int HouseBuild::flow(NodusHeadlessGraph* canvas, int t, const std::string& kind, const std::string& condition,

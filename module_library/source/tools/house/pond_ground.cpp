@@ -1,6 +1,7 @@
 // The ground under the pond. Machine code: compiled with STUDIO_MACHINE_ROW, so no shell header opens here.
 #include "pond_ground.h"
 #include "board_timing_card.h"
+#include "house_map.h"
 #include "row_settings.h"
 
 #include "tool_api.h"
@@ -24,10 +25,6 @@ namespace studio::machines {
 
 using Address = GroundModel::Address;
 using Point = GroundModel::Point;
-
-double GroundModel::Stack::area() const { return std::numbers::pi * tank * tank; }
-double GroundModel::Stack::displacement() const { return std::numbers::pi * piston * piston * extension; }
-double GroundModel::Stack::capacity() const { return 1000. * area() * depth; }
 
 bool GroundModel::Aquarium::intersects(const Point& center, double half) const {
     if (stack && center[1] - half < anchor[1] - stack->collar && center[1] + half > anchor[1] - stack->collar - stack->depth) {
@@ -65,7 +62,7 @@ std::size_t GroundModel::find(Address at) const {
 
 std::size_t GroundModel::ensure(Address at) {
     const auto known = find(at);
-    if (known != absent || at[1] >= int(geometry.dimensions[1])) return known;
+    if (known != absent || at[1] >= int(geometry.dimensions[1]) || !within(at)) return known;
     const auto base = leaf_base(at);
     const int side = leaf_side ? leaf_side : int(geometry.dimensions[0]);
     const auto page = regions.size();
@@ -85,12 +82,92 @@ std::size_t GroundModel::ensure(Address at) {
         auto& cell = cells[i];
         cell.at = {base[0] + x, base[1] + y, base[2] + z};
         cell.region = page;
-        if (aquarium && aquarium->installed && shell_damage < 1. && aquarium->intersects(cell_center(i), geometry.spacing * .5)) {
-            cell.mass = cell.height = 0.;
-            TerrainGeometry::set(frame.sealed, i - region.first);
-        }
+        start_cell(i);
     }
     return find(at);
+}
+
+bool GroundModel::kept_out(const Point& center, double half) const {
+    for (const auto& k : kept) {
+        bool overlap = true;
+        for (int axis = 0; axis < 3 && overlap; ++axis)
+            overlap = center[axis] + half > k.low[axis] + 1e-9 && center[axis] - half < k.high[axis] - 1e-9;
+        if (overlap) return true;
+    }
+    return false;
+}
+
+bool GroundModel::within(const Address& at) const {
+    const double side = geometry.spacing;
+    if (geometry.origin[1] + (at[1] + 1) * side <= lowest) return false;
+    if (!(lot[0] < lot[2] && lot[1] < lot[3])) return true;
+    const double x = geometry.origin[0] + at[0] * side, z = geometry.origin[2] + at[2] * side;
+    return x + side > lot[0] && x < lot[2] && z + side > lot[1] && z < lot[3];
+}
+
+std::uint8_t GroundModel::material_at(const Address& at) const {
+    if (strata.empty()) return 0;
+    const double depth = (double(geometry.dimensions[1]) - (at[1] + .5)) * geometry.spacing;
+    const Stratum* layer = &strata.front();
+    for (const auto& s : strata) if (s.depth <= depth) layer = &s;
+    if (!(layer->vein_fraction > 0.)) return layer->material;
+    // A vein is a pocket two cells wide, the same every time the ground is made: the pocket's own address decides.
+    const auto part = [](int v) { return std::uint64_t(std::uint32_t(v >> 1)); };
+    std::uint64_t h = part(at[0]) * 0x9E3779B97F4A7C15ull ^ part(at[1]) * 0xC2B2AE3D27D4EB4Full ^
+                      part(at[2]) * 0x165667B19E3779F9ull;
+    h ^= h >> 29;
+    h *= 0xBF58476D1CE4E5B9ull;
+    h ^= h >> 32;
+    return double(h >> 11) / 9007199254740992. < layer->vein_fraction ? layer->vein : layer->material;
+}
+
+// A new cell: what it is made of, and whether it is ground at all. A cell in a room of the house, or in the installed
+// aquarium, is empty and sealed. A cell past the lot's edge or below its lowest level is solid and sealed: it stands,
+// and nothing is taken from it.
+void GroundModel::start_cell(std::size_t i) {
+    auto& cell = cells[i];
+    auto& region = regions[cell.region];
+    cell.material = material_at(cell.at);
+    const auto center = cell_center(i);
+    const double half = geometry.spacing * .5;
+    const bool tank = aquarium && aquarium->installed && shell_damage < 1. && aquarium->intersects(center, half);
+    if (tank || kept_out(center, half)) {
+        cell.mass = cell.height = 0.;
+        TerrainGeometry::set(region.packet.sealed, i - region.first);
+    } else if (!within(cell.at)) TerrainGeometry::set(region.packet.sealed, i - region.first);
+}
+
+GroundModel survey_model(const GroundSurvey& s) {
+    GroundModel m;
+    m.geometry.site = s.site;
+    m.geometry.origin = s.origin;
+    m.geometry.spacing = s.spacing;
+    m.geometry.dimensions = s.dimensions;
+    m.leaf_side = s.leaf_side;
+    m.center = s.center;
+    m.intake_radius = s.intake_radius;
+    m.porosity = s.porosity;
+    m.strength = s.strength;
+    m.pond_area = s.pond_area;
+    m.spill_steps = s.spill_steps;
+    m.clocks = s.clocks;
+    m.aquarium = s.aquarium;
+    m.shores.resize(std::size_t(std::max(0, s.shores)));
+    m.kept = s.kept;
+    m.strata = s.strata;
+    m.lot = s.lot;
+    m.lowest = s.lowest;
+    // The survey is the first region, whole; the leaves added around and under it are the survey's quadrants' size.
+    m.regions.push_back({{}, 0, m.geometry});
+    m.cells.resize(m.geometry.cells());
+    const auto [nx, ny, nz] = m.geometry.dimensions;
+    for (std::uint32_t x = 0; x < nx; ++x) for (std::uint32_t z = 0; z < nz; ++z) for (std::uint32_t y = 0; y < ny; ++y) {
+        const auto i = m.index(x, y, z);
+        m.cells[i].at = {int(x), int(y), int(z)};
+        m.cells[i].region = 0;
+        m.start_cell(i);
+    }
+    return m;
 }
 
 std::size_t GroundModel::neighbor(std::size_t i, int face) const {
@@ -207,29 +284,31 @@ struct Bytes final : OutputArchive, InputArchive {
 };
 
 constexpr std::uint32_t kModelMagic = house::magic("PGMD");
-constexpr std::size_t kCellValues = 8;
 
 template<class W, class T> void put_optional(W& w, const std::optional<T>& v) {
     w(std::uint8_t(v.has_value()));
     if (v) w(*v);
 }
 
-// The cell grid [N,8] and the rest of the model as bytes.
-std::vector<double> pack_cells(const GroundModel& m) {
-    std::vector<double> grid(m.cells.size() * kCellValues);
+}  // namespace
+
+// The cell grid [N,9] and the rest of the model as bytes. The model's first version had eight values a cell (no
+// material) and none of the lot, the kept volumes, the strata, the cuts or the yield; it is still read.
+std::vector<double> pack_ground_cells(const GroundModel& m) {
+    std::vector<double> grid(m.cells.size() * kGroundCellValues);
     for (std::size_t i = 0; i < m.cells.size(); ++i) {
         const auto& c = m.cells[i];
-        const double row[kCellValues]{c.mass, c.height, c.pore, c.standing, double(c.at[0]), double(c.at[1]),
-                                      double(c.at[2]), double(c.region)};
-        std::memcpy(grid.data() + i * kCellValues, row, sizeof(row));
+        const double row[kGroundCellValues]{c.mass, c.height, c.pore, c.standing, double(c.at[0]), double(c.at[1]),
+                                            double(c.at[2]), double(c.region), double(c.material)};
+        std::memcpy(grid.data() + i * kGroundCellValues, row, sizeof(row));
     }
     return grid;
 }
 
-std::vector<std::uint8_t> pack_model(const GroundModel& m) {
+std::vector<std::uint8_t> pack_ground_model(const GroundModel& m) {
     Bytes bytes;
     house::Writer w{bytes};
-    house::open_settings(w, kModelMagic, 1);
+    house::open_settings(w, kModelMagic, 2);
     w(m.geometry)(std::int32_t(m.leaf_side))(m.regions);
     w(std::vector<std::uint64_t>(m.frontier.begin(), m.frontier.end()));
     w(std::uint64_t(m.publish_cursor))(std::uint64_t(m.water_cursor))(std::uint64_t(m.soil_cursor))
@@ -245,15 +324,18 @@ std::vector<std::uint8_t> pack_model(const GroundModel& m) {
     put_optional(w, m.ground_utilization);
     put_optional(w, m.shell_utilization);
     w(std::uint8_t(m.open))(std::uint8_t(m.pending))(std::uint8_t(m.cut));
+    w(m.kept)(m.strata)(m.lot)(m.lowest)(std::vector<std::array<int,2>>(m.cuts.begin(), m.cuts.end()))(m.yield);
     return std::move(bytes.data);
 }
 
-bool unpack_model(const std::vector<double>& grid, const std::vector<std::uint8_t>& blob, GroundModel& out) {
-    if (grid.size() % kCellValues) return false;
+bool unpack_ground_model(const std::vector<double>& grid, const std::vector<std::uint8_t>& blob, GroundModel& out) {
     Bytes bytes;
     bytes.data = blob;
     house::Reader r{bytes};
-    if (!house::open_settings(r, kModelMagic, 1)) return false;
+    std::uint32_t tag{}, version{};
+    if (!r(tag)(version).ok || tag != kModelMagic || (version != 1 && version != 2)) return false;
+    const std::size_t stride = version >= 2 ? kGroundCellValues : kGroundCellValues - 1;
+    if (grid.size() % stride) return false;
     GroundModel m;
     std::int32_t leaf_side{}, spill_steps{}, hatch_door{};
     std::vector<std::uint64_t> frontier;
@@ -277,6 +359,11 @@ bool unpack_model(const std::vector<double>& grid, const std::vector<std::uint8_
     }
     std::uint8_t open{}, pending{}, cut{};
     r(open)(pending)(cut);
+    if (version >= 2) {
+        std::vector<std::array<int,2>> cuts;
+        r(m.kept)(m.strata)(m.lot)(m.lowest)(cuts)(m.yield);
+        m.cuts.insert(cuts.begin(), cuts.end());
+    }
     if (!r.ok || bytes.at != blob.size()) return false;
     m.leaf_side = leaf_side;
     m.spill_steps = spill_steps;
@@ -286,15 +373,19 @@ bool unpack_model(const std::vector<double>& grid, const std::vector<std::uint8_
     m.open = open != 0;
     m.pending = pending != 0;
     m.cut = cut != 0;
-    const std::size_t count = grid.size() / kCellValues;
+    const std::size_t count = grid.size() / stride;
     m.cells.resize(count);
     for (std::size_t i = 0; i < count; ++i) {
-        const double* row = grid.data() + i * kCellValues;
+        const double* row = grid.data() + i * stride;
         auto& c = m.cells[i];
         c.mass = row[0]; c.height = row[1]; c.pore = row[2]; c.standing = row[3];
         c.at = {int(row[4]), int(row[5]), int(row[6])};
         if (!(row[7] >= 0.) || std::size_t(row[7]) >= m.regions.size()) return false;
         c.region = std::size_t(row[7]);
+        if (stride > 8) {
+            if (!(row[8] >= 0. && row[8] <= 255.)) return false;
+            c.material = std::uint8_t(row[8]);
+        }
     }
     for (std::size_t page = 0; page < m.regions.size(); ++page) {
         const auto& region = m.regions[page];
@@ -308,6 +399,8 @@ bool unpack_model(const std::vector<double>& grid, const std::vector<std::uint8_
     out = std::move(m);
     return true;
 }
+
+namespace {
 
 constexpr int kFixedPins = 18;
 enum Ask : int { ask_ground, ask_shell, ask_check };
@@ -331,32 +424,57 @@ public:
             first_[c] = pin;
             pin += setup_.card_inputs[c] + setup_.card_outputs[c];
         }
-        pins_ = pin;
+        // The hand and the face, after the cards: use ray in, unclaimed use out, hand item in, walker edits out,
+        // trigger in.
+        hand_ = pin;
+        pins_ = pin + 5;
     }
-    static constexpr std::uint32_t kMagic = house::magic("PGRD");
+    // The ground saves itself with its settings: the model as it stands, beside the survey it began as.
     bool serialize(OutputArchive& out) const override {
-        return setup_.serialize(out);
+        if (!have_model_) return setup_.serialize(out);
+        GroundSetup saved = setup_;
+        saved.saved_cells = pack_ground_cells(model_);
+        saved.saved_model = pack_ground_model(model_);
+        return saved.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
-        house::Reader r{in};
-        if (!house::open_settings(r, kMagic, 1)) return false;
         GroundSetup next;
-        std::int32_t card_in[2]{}, card_out[2]{};
-        std::uint8_t gated{};
-        r(card_in[0])(card_in[1])(card_out[0])(card_out[1])(gated)(next.walker_radius)(next.busy);
-        for (auto& law : next.laws) r(law.inputs)(law.outputs);
-        if (!r.ok || !std::isfinite(next.walker_radius) || next.walker_radius < 0.) return false;
+        if (!next.deserialize(in) || !std::isfinite(next.walker_radius) || next.walker_radius < 0.) return false;
         constexpr std::size_t in_count[3]{7, 9, 8}, out_count[3]{4, 3, 2};
         for (std::size_t k = 0; k < 3; ++k)
             if (next.laws[k].inputs.size() != in_count[k] || next.laws[k].outputs.size() != out_count[k]) return false;
-        for (int c = 0; c < 2; ++c) {
-            if (card_in[c] < 0 || card_in[c] > 16 || card_out[c] < 0 || card_out[c] > 16) return false;
-            next.card_inputs[c] = card_in[c];
-            next.card_outputs[c] = card_out[c];
+        const auto& survey = next.survey;
+        if (survey.present &&
+            (!(survey.spacing >= .1 && survey.spacing <= 2.) ||
+             !std::ranges::all_of(survey.dimensions, [](auto n) { return n > 0 && n <= TerrainGeometry::max_cells; }) ||
+             std::size_t(survey.dimensions[0]) * survey.dimensions[1] * survey.dimensions[2] > TerrainGeometry::max_cells ||
+             survey.leaf_side < 0 || std::size_t(survey.leaf_side) * survey.leaf_side * survey.dimensions[1] >
+                 TerrainGeometry::max_cells || !(survey.porosity > 0. && survey.porosity < 1.) || !(survey.strength > 0.)))
+            return false;
+        // The ground as it was saved, or else as it was surveyed. Settings with neither leave the ground to a
+        // restore order, as before.
+        GroundModel model;
+        bool have = false;
+        if (!next.saved_model.empty()) have = unpack_ground_model(next.saved_cells, next.saved_model, model);
+        if (!have && survey.present) {
+            model = survey_model(survey);
+            have = true;
         }
-        next.gated_turns = gated != 0;
+        next.saved_cells.clear();
+        next.saved_model.clear();
         setup_ = std::move(next);
         layout();
+        if (have) {
+            step_.reset();
+            running_ = false;
+            request_ = nullptr;
+            steps_.clear();
+            model_ = std::move(model);
+            have_model_ = true;
+            received_[0].clear();
+            received_[1].clear();
+        }
+        face_new_ = true;
         return true;
     }
     const char* id_cstr() const noexcept override { return "pond_ground"; }
@@ -400,6 +518,11 @@ public:
             if (k < 0 || k >= setup_.card_inputs[c] + setup_.card_outputs[c]) continue;
             return k < setup_.card_inputs[c] ? out("card input", sizeof(std::uint64_t)) : in("card result", sizeof(std::uint64_t));
         }
+        if (pin == hand_) return in("use ray", sizeof(InventoryPickupRay));
+        if (pin == hand_ + 1) return out("unclaimed use", sizeof(InventoryPickupRay));
+        if (pin == hand_ + 2) return in("hand item", sizeof(std::int64_t));
+        if (pin == hand_ + 3) return out("walker edits", sizeof(WalkEdit));
+        if (pin == hand_ + 4) return in("trigger", sizeof(AdmittedFire));
         return in("unused", 8);
     }
     ~PondGround() override = default;
@@ -424,6 +547,21 @@ public:
         }
         for (WalkerPlace place{}; ports.consume(ports.host, 5, &place, sizeof(place), &used);)
             if (used == sizeof(place)) walker_ = place;
+        // The hand: the item in it, then each use aimed while it was held. A use that is not the ground's goes on.
+        for (std::int64_t item{}; ports.consume(ports.host, hand_ + 2, &item, sizeof(item), &used);)
+            if (used == sizeof(item)) hand_item_ = item;
+        if (!running_)
+            for (InventoryPickupRay ray{}; ports.consume(ports.host, hand_, &ray, sizeof(ray), &used);) {
+                if (used != sizeof(ray)) continue;
+                if (use(ray)) changed_state = true;
+                else if (!ports.connected || ports.connected(ports.host, hand_ + 1)) unclaimed_.push_back(ray);
+            }
+        if (!running_)
+            for (AdmittedFire pull{}; ports.consume(ports.host, hand_ + 4, &pull, sizeof(pull), &used);)
+                if (used == sizeof(pull) && fill(pull.eye, pull.direction)) changed_state = true;
+        while (!unclaimed_.empty() && ports.can_publish(ports.host, hand_ + 1, 1) &&
+               ports.publish(ports.host, hand_ + 1, &unclaimed_.front(), sizeof(InventoryPickupRay)))
+            unclaimed_.pop_front();
         for (std::uint64_t packet{}; ports.consume(ports.host, 6, &packet, sizeof(packet), &used);) {
             if (used != sizeof(packet) || !packet) continue;
             NodusTensorDesc d{};
@@ -462,6 +600,12 @@ public:
                 context.succeeded = false;
             }
         } else for (ClockSample sample{}; ports.consume(ports.host, 0, &sample, sizeof(sample), &used);) {}
+        if (have_model_ && !running_) show();
+        // The boxes' poses go to the walker as its wire takes them; with no wire there is no face to keep.
+        if (ports.connected && !ports.connected(ports.host, hand_ + 3)) edits_.clear();
+        while (!edits_.empty() && ports.can_publish(ports.host, hand_ + 3, 1) &&
+               ports.publish(ports.host, hand_ + 3, &edits_.front(), sizeof(WalkEdit)))
+            edits_.pop_front();
         if (changed_state || events_) publish_state();
     }
 
@@ -476,18 +620,47 @@ private:
             m.open = true;
             m.pending = true;
             save_ = true;
+            face_dirty_ = true;
             break;
         case GroundOrder::dig:
-            if (order.cell < m.cells.size()) {
+            // A sealed cell is the house's, the aquarium's or past the lot's edge: it is not dug.
+            if (order.cell < m.cells.size() && !m.sealed(order.cell)) {
                 auto& cell = m.cells[order.cell];
                 m.spoil += cell.mass;
+                if (m.yield.size() <= cell.material) m.yield.resize(std::size_t(cell.material) + 1);
+                m.yield[cell.material] += cell.mass;
                 cell.standing += std::exchange(cell.pore, 0.);
                 cell.mass = cell.height = 0.;
                 m.regions[cell.region].dirty = true;
                 m.expose(order.cell);
-                visibility_ = true;
-                changed_.insert(order.cell);
+                visibility_ = face_dirty_ = true;
+                touch(order.cell);
                 save_ = true;
+            }
+            break;
+        case GroundOrder::fill:
+            // Soil from the spoil into an empty or slumped cell, as far as the spoil goes. Standing water is not
+            // buried, and a cell the walker stands in is not filled.
+            if (order.cell < m.cells.size() && !m.sealed(order.cell)) {
+                auto& cell = m.cells[order.cell];
+                const double put = std::min(1. - cell.mass, m.spoil);
+                if (put > 1e-9 && cell.standing <= 1e-6 && !walker_in(order.cell)) {
+                    m.spoil -= put;
+                    cell.mass += put;
+                    cell.height = std::min(1., cell.height + put);
+                    if (cell.mass >= 1. - 1e-9) cell.mass = cell.height = 1.;
+                    m.regions[cell.region].dirty = true;
+                    m.mark(order.cell);
+                    // A top cell made whole takes its turf back.
+                    if (cell.mass >= 1. && cell.at[1] == int(m.geometry.dimensions[1]) - 1 &&
+                        m.cuts.erase(std::array<int,2>{cell.at[0], cell.at[2]})) {
+                        m.cut = !m.cuts.empty();
+                        grade_dirty_ = true;
+                    }
+                    visibility_ = face_dirty_ = true;
+                    touch(order.cell);
+                    save_ = true;
+                }
             }
             break;
         case GroundOrder::spill:
@@ -534,6 +707,364 @@ private:
         default:
             break;
         }
+    }
+
+    // A cell whose soil or water changed: for the state wire, and for the box that shows it.
+    void touch(std::size_t i) {
+        changed_.insert(i);
+        face_cells_.insert(i);
+    }
+
+    bool walker_in(std::size_t i) const {
+        const auto c = model_.cell_center(i);
+        const double side = model_.geometry.spacing;
+        const double dx = walker_.x - c[0], dy = walker_.y - c[1], dz = walker_.z - c[2];
+        return std::abs(dx) < side * .5 + setup_.walker_radius && std::abs(dz) < side * .5 + setup_.walker_radius &&
+               dy > -side * .5 && dy < side * .5 + walker_.height;
+    }
+
+    // ---- the hand ---------------------------------------------------------------------------------------------
+    // A use aimed by the walker. Walk / Collide has already bounded the ray by its colliders and named the box that
+    // stopped it, and the ground's boxes are its colliders: the box says which cell, turf or liner was aimed at.
+    // True when the use was the ground's (whether or not anything could be done), false to pass it on.
+    bool use(const InventoryPickupRay& ray) {
+        auto& t = model_;
+        const auto& f = setup_.face;
+        const bool digs = f.dig_item >= 0 && hand_item_ == f.dig_item + 1;
+        if (!have_model_ || !digs || ray.blocked_pose <= 0 || !(ray.reach > 0. && ray.reach <= f.reach + .1))
+            return false;
+        const auto& grid = t.geometry;
+        const double side = grid.spacing;
+        const auto along = [&](double distance) {
+            Point p{};
+            for (int axis = 0; axis < 3; ++axis) p[axis] = ray.eye[axis] + ray.direction[axis] * distance;
+            return p;
+        };
+        const auto address = [&](const Point& p) {
+            Address at{};
+            for (int axis = 0; axis < 3; ++axis) at[axis] = int(std::floor((p[axis] - grid.origin[axis]) / side));
+            return at;
+        };
+        GroundOrder order{};
+        if (const auto found = soil_of_.find(ray.blocked_pose); found != soil_of_.end()) {
+            order.kind = GroundOrder::dig;
+            order.cell = found->second;
+            obey(order);
+            return true;
+        }
+        if (grass_.contains(ray.blocked_pose)) {
+            // Cutting the turf: the column under the aimed point is opened, and its top cell shows.
+            const auto at = address(along(ray.reach + 1e-4));
+            const Address top{at[0], int(grid.dimensions[1]) - 1, at[2]};
+            if (t.cuts.contains(std::array<int,2>{top[0], top[2]})) return true;
+            const auto i = t.ensure(top);
+            if (i == t.absent || t.sealed(i)) return true;   // the house stands there, or the lot ends
+            t.cuts.insert(std::array<int,2>{top[0], top[2]});
+            t.cut = true;
+            visibility_ = face_dirty_ = grade_dirty_ = save_ = true;
+            return true;
+        }
+        if (ray.blocked_pose == f.floor_pose && !t.open) {
+            order.kind = GroundOrder::open_liner;
+            obey(order);
+            return true;
+        }
+        return false;
+    }
+
+    // The trigger pulled with the digging item in the hand: soil from the spoil into the empty cell in front of the
+    // aimed soil face. The pull carries no reach, so the ray is met with the shown soil itself: the nearest shown
+    // cell's soil within the hand's reach. The cell filled is where the ray was just before that soil.
+    bool fill(const std::array<double,3>& eye, const std::array<double,3>& direction) {
+        auto& t = model_;
+        const auto& f = setup_.face;
+        if (!have_model_ || f.dig_item < 0 || hand_item_ != f.dig_item + 1) return false;
+        const double side = t.geometry.spacing;
+        double nearest = f.reach;
+        bool hit = false;
+        for (const auto& [i, slot] : shown_) {
+            const auto& cell = t.cells[i];
+            if (cell.height <= 1e-6) continue;
+            auto center = t.cell_center(i);
+            center[1] += (cell.height - 1.) * side * .5;
+            const Point half{side * .5, cell.height * side * .5, side * .5};
+            double enter = .02, leave = nearest;
+            for (int axis = 0; axis < 3 && enter <= leave; ++axis) {
+                const double offset = eye[axis] - center[axis];
+                if (std::abs(direction[axis]) < 1e-8) {
+                    if (std::abs(offset) > half[axis]) leave = -1.;
+                    continue;
+                }
+                const auto [first, last] = std::minmax({(-half[axis] - offset) / direction[axis],
+                                                        (half[axis] - offset) / direction[axis]});
+                enter = std::max(enter, first);
+                leave = std::min(leave, last);
+            }
+            if (enter <= leave && enter < nearest) {
+                nearest = enter;
+                hit = true;
+            }
+        }
+        if (!hit) return false;
+        Address at{};
+        for (int axis = 0; axis < 3; ++axis)
+            at[axis] = int(std::floor((eye[axis] + direction[axis] * (nearest - .02) - t.geometry.origin[axis]) / side));
+        const auto i = t.find(at);
+        if (i == t.absent) return false;
+        GroundOrder order{};
+        order.kind = GroundOrder::fill;
+        order.cell = i;
+        obey(order);
+        return true;
+    }
+
+    // ---- the face ---------------------------------------------------------------------------------------------
+    using Pose = std::array<double,16>;
+    static Pose box(const Point& center, const Point& size) {
+        Pose m{};
+        for (int axis = 0; axis < 3; ++axis) {
+            m[std::size_t(axis) * 5] = size[axis];
+            m[std::size_t(12 + axis)] = center[axis];
+        }
+        m[15] = 1.;
+        return m;
+    }
+    static Pose whole() { return box({}, {1., 1., 1.}); }
+    // A box out of the world: where it stands, high above the lot, nothing meets it.
+    static Pose buried() { return box({0., 1024., 0.}, {1., 1., 1.}); }
+    void place(int pose, const Pose& matrix) {
+        if (pose <= 0) return;
+        const auto found = placed_.find(pose);
+        if (found != placed_.end() && found->second == matrix) return;
+        placed_[pose] = matrix;
+        WalkEdit edit{};
+        edit.kind = WalkEdit::pose;
+        edit.index = pose;
+        edit.values = matrix;
+        edits_.push_back(edit);
+    }
+
+    // What changed since the last pass goes to the boxes: which cells show, each shown cell's soil and water, the
+    // turf around the cuts.
+    void show() {
+        const auto& f = setup_.face;
+        auto& t = model_;
+        if (face_new_) {
+            face_new_ = false;
+            shown_.clear();
+            soil_of_.clear();
+            placed_.clear();
+            edits_.clear();
+            free_.clear();
+            for (std::size_t slot = f.cells.size(); slot-- > 0;) {
+                free_.push_back(slot);
+                for (int pose : f.cells[slot]) place(pose, buried());
+            }
+            grass_.clear();
+            for (const auto& slab : f.slabs) if (slab.grass) grass_.insert(slab.pose);
+            for (const auto& piece : f.pieces) grass_.insert(piece[0]);
+            bottom_sent_ = std::numeric_limits<double>::infinity();
+            face_cells_.clear();
+            face_dirty_ = grade_dirty_ = true;
+        }
+        // While more shows than there are boxes, the boxes follow the walker.
+        const Point here{walker_.x, walker_.y, walker_.z};
+        const auto moved = [&](const Point& from) {
+            double d2{};
+            for (int axis = 0; axis < 3; ++axis) d2 += (here[axis] - from[axis]) * (here[axis] - from[axis]);
+            return d2 > 1.44;
+        };
+        if (clipped_ && moved(focus_)) face_dirty_ = true;
+        if (grade_clipped_ && moved(grade_focus_)) grade_dirty_ = true;
+        if (face_dirty_) {
+            face_dirty_ = false;
+            show_cells(here);
+        }
+        for (const auto i : face_cells_) show_cell(i);
+        face_cells_.clear();
+        if (grade_dirty_) {
+            grade_dirty_ = false;
+            lay_grade(here);
+        }
+        if (t.open) place(f.floor_pose, buried());
+    }
+
+    // Which cells show: the top cells under the cuts and round the pond, each exposed cell that holds soil or water,
+    // and the soil faces round each exposed cell. Each takes a box of the pool; the nearest when there are too few.
+    void show_cells(const Point& focus) {
+        auto& t = model_;
+        const auto& f = setup_.face;
+        const auto& grid = t.geometry;
+        if (f.cells.empty() || t.regions.empty()) return;
+        const int top = int(grid.dimensions[1]) - 1;
+        std::set<std::size_t> visible;
+        for (const auto& xz : t.cuts) {
+            const auto i = t.find({xz[0], top, xz[1]});
+            if (i != t.absent) visible.insert(i);
+        }
+        for (std::size_t x = 0; x < grid.dimensions[0]; ++x) for (std::size_t z = 0; z < grid.dimensions[2]; ++z) {
+            const auto i = t.index(x, std::size_t(top), z);
+            const auto c = t.cell_center(i);
+            const double dx = c[0] - t.center[0], dz = c[2] - t.center[2];
+            if (dx * dx + dz * dz <= std::pow(t.intake_radius + grid.spacing, 2.)) visible.insert(i);
+        }
+        for (const auto i : t.frontier) {
+            const auto& cell = t.cells[i];
+            if (cell.height > 1e-6 || cell.standing > 1e-6) visible.insert(i);
+            for (int face = 0; face < 6; ++face) {
+                const auto j = t.neighbor(i, face);
+                if (j != t.absent && t.cells[j].height > 1e-6) visible.insert(j);
+            }
+        }
+        const auto capacity = f.cells.size();
+        clipped_ = visible.size() > capacity;
+        if (clipped_) {
+            std::vector<std::pair<double,std::size_t>> nearest;
+            for (const auto i : visible) {
+                const auto c = t.cell_center(i);
+                double d2{};
+                for (int axis = 0; axis < 3; ++axis) d2 += (c[axis] - focus[axis]) * (c[axis] - focus[axis]);
+                nearest.emplace_back(d2, i);
+            }
+            std::nth_element(nearest.begin(), nearest.begin() + std::ptrdiff_t(capacity), nearest.end());
+            visible.clear();
+            for (std::size_t n = 0; n < capacity; ++n) visible.insert(nearest[n].second);
+        }
+        focus_ = focus;
+        for (auto shown = shown_.begin(); shown != shown_.end();) {
+            if (visible.contains(shown->first)) { ++shown; continue; }
+            const auto slot = shown->second;
+            for (int pose : f.cells[slot]) place(pose, buried());
+            soil_of_.erase(f.cells[slot][0]);
+            free_.push_back(slot);
+            shown = shown_.erase(shown);
+        }
+        for (const auto i : visible) {
+            if (shown_.contains(i) || free_.empty()) continue;
+            const auto slot = free_.back();
+            free_.pop_back();
+            shown_[i] = slot;
+            soil_of_[f.cells[slot][0]] = i;
+            show_cell(i);
+        }
+        // The walker's world goes as deep as the ground does.
+        double bottom = grid.origin[1];
+        for (const auto& region : t.regions) bottom = std::min(bottom, region.packet.origin[1]);
+        if (bottom - grid.spacing < bottom_sent_) {
+            bottom_sent_ = bottom - grid.spacing;
+            WalkEdit edit{};
+            edit.kind = WalkEdit::terrain_bottom;
+            edit.values[0] = bottom_sent_;
+            edits_.push_back(edit);
+        }
+    }
+
+    // A shown cell's boxes: its soil from its floor up, its standing water on the soil.
+    void show_cell(std::size_t i) {
+        const auto found = shown_.find(i);
+        if (found == shown_.end()) return;
+        const auto& t = model_;
+        const auto& pair = setup_.face.cells[found->second];
+        const auto& cell = t.cells[i];
+        const double side = t.geometry.spacing;
+        const auto center = t.cell_center(i);
+        const double bottom = center[1] - side * .5;
+        const double soil = cell.height * side;
+        const double water = std::min(side - soil, cell.standing / (1000. * side * side));
+        place(pair[0], soil > 1e-6 ? box({center[0], bottom + soil * .5, center[2]}, {side, soil, side}) : buried());
+        place(pair[1], water > 1e-5 ? box({center[0], bottom + soil + water * .5, center[2]}, {side, water, side}) : buried());
+    }
+
+    // The turf and the subsoil under it, laid round the cuts: a slab no cut touches stays whole; a touched slab is
+    // taken away and what is left of it is laid from the pieces. Cuts side by side are one hole. With too few pieces
+    // the nearest cuts are shown.
+    void lay_grade(const Point& focus) {
+        const auto& t = model_;
+        const auto& f = setup_.face;
+        const auto& grid = t.geometry;
+        const double side = grid.spacing;
+        if (f.slabs.empty()) return;
+        struct Patch { double x, u, z, v; };
+        std::vector<std::pair<double,std::array<int,2>>> cuts;
+        for (const auto& at : t.cuts) {
+            const double dx = grid.origin[0] + (at[0] + .5) * side - focus[0];
+            const double dz = grid.origin[2] + (at[1] + .5) * side - focus[2];
+            cuts.emplace_back(dx * dx + dz * dz, at);
+        }
+        std::vector<std::pair<int,Pose>> updates;
+        std::array<std::size_t,2> used{};
+        const auto fit = [&](std::size_t count) {
+            updates.clear();
+            used = {};
+            std::map<int,std::vector<int>> rows;
+            for (std::size_t i = 0; i < count; ++i) rows[cuts[i].second[1]].push_back(cuts[i].second[0]);
+            std::vector<Patch> holes;
+            std::map<std::pair<int,int>,std::size_t> previous;
+            for (auto& [z, xs] : rows) {
+                std::ranges::sort(xs);
+                std::map<std::pair<int,int>,std::size_t> next;
+                for (std::size_t i = 0; i < xs.size();) {
+                    int x = xs[i++], u = x + 1;
+                    while (i < xs.size() && xs[i] == u) { ++i; ++u; }
+                    const auto id = std::pair{x, u};
+                    const auto last = previous.find(id);
+                    const double near_z = grid.origin[2] + z * side, far_z = grid.origin[2] + (z + 1) * side;
+                    if (last != previous.end() && holes[last->second].v == near_z) {
+                        holes[last->second].v = far_z;
+                        next[id] = last->second;
+                    } else {
+                        next[id] = holes.size();
+                        holes.push_back({grid.origin[0] + x * side, grid.origin[0] + u * side, near_z, far_z});
+                    }
+                }
+                previous.swap(next);
+            }
+            for (const auto& slab : f.slabs) {
+                const Point lo{slab.center[0] - slab.half[0], slab.center[1] - slab.half[1], slab.center[2] - slab.half[2]};
+                const Point hi{slab.center[0] + slab.half[0], slab.center[1] + slab.half[1], slab.center[2] + slab.half[2]};
+                std::vector<Patch> patches{{lo[0], hi[0], lo[2], hi[2]}};
+                bool touched = false;
+                for (const auto& hole : holes) {
+                    if (hole.x >= hi[0] || hole.u <= lo[0] || hole.z >= hi[2] || hole.v <= lo[2]) continue;
+                    touched = true;
+                    std::vector<Patch> next;
+                    for (const auto& p : patches) {
+                        const double left = std::max(p.x, hole.x), right = std::min(p.u, hole.u);
+                        const double back = std::max(p.z, hole.z), front = std::min(p.v, hole.v);
+                        if (right <= left || front <= back) { next.push_back(p); continue; }
+                        if (p.x < left) next.push_back({p.x, left, p.z, p.v});
+                        if (p.u > right) next.push_back({right, p.u, p.z, p.v});
+                        if (p.z < back) next.push_back({left, right, p.z, back});
+                        if (p.v > front) next.push_back({left, right, front, p.v});
+                    }
+                    patches.swap(next);
+                }
+                updates.emplace_back(slab.pose, touched ? buried() : whole());
+                if (!touched) continue;
+                const std::size_t lane = slab.grass ? 0 : 1;
+                for (const auto& p : patches) {
+                    if (p.u - p.x < 1e-6 || p.v - p.z < 1e-6) continue;
+                    if (used[lane] >= f.pieces.size()) return false;
+                    updates.emplace_back(f.pieces[used[lane]++][lane],
+                                         box({(p.x + p.u) * .5, slab.center[1], (p.z + p.v) * .5},
+                                             {p.u - p.x, slab.half[1] * 2., p.v - p.z}));
+                }
+            }
+            return true;
+        };
+        std::size_t count = cuts.size();
+        if (!fit(count)) {
+            std::ranges::sort(cuts);
+            do {
+                count /= 2;
+            } while (count && !fit(count));
+            if (!count) fit(0);
+        }
+        grade_focus_ = focus;
+        grade_clipped_ = count < cuts.size();
+        for (std::size_t lane = 0; lane < 2; ++lane)
+            for (auto n = used[lane]; n < f.pieces.size(); ++n) updates.emplace_back(f.pieces[n][lane], buried());
+        for (const auto& [pose, matrix] : updates) place(pose, matrix);
     }
 
     // A question to a structure card: its values on its input cables, its kind remembered for the answer.
@@ -596,8 +1127,14 @@ private:
         else if (kind == ask_shell && m.aquarium && m.shell_damage < 1.) {
             m.shell_damage = std::clamp(answer[0], m.shell_damage, 1.);
             if (m.shell_damage >= 1.) {
+                // The failed tank seals nothing; the house's rooms and the lot's edge still do.
                 m.geometry.sealed = {};
                 for (auto& r : m.regions) { r.packet.sealed = {}; r.dirty = true; }
+                for (std::size_t i = 0; i < m.cells.size(); ++i) {
+                    const auto& region = m.regions[m.cells[i].region];
+                    if (m.kept_out(m.cell_center(i), m.geometry.spacing * .5) || !m.within(m.cells[i].at))
+                        TerrainGeometry::set(m.regions[m.cells[i].region].packet.sealed, i - region.first);
+                }
                 const std::int32_t door = m.aquarium->hatch_door;
                 if (door >= 0) ports_->publish(ports_->host, 12, &door, sizeof(door));
                 hatch_failed_ = true;
@@ -704,7 +1241,7 @@ private:
                     -co_await flow(cell.standing, capacity - s.lock_l, -head, side * side, lateral, 1.);
                 cell.standing += spill;
                 s.lock_l -= spill;
-                if (spill != 0.) changed_.insert(seat);
+                if (spill != 0.) touch(seat);
             }
         }
         if (before == std::array{s.tank_l, s.lock_l, s.extension}) co_return false;
@@ -743,8 +1280,8 @@ private:
             for (auto i : changed) {
                 const bool before = terrain.frontier.contains(i);
                 terrain.expose(i);
-                visibility_ |= before != terrain.frontier.contains(i);
-                changed_.insert(i);
+                if (before != terrain.frontier.contains(i)) visibility_ = face_dirty_ = true;
+                touch(i);
             }
         };
         const auto accept = [&](std::size_t i, double incoming) -> Task<double> {
@@ -927,11 +1464,12 @@ private:
         restore_cells_ = restore_model_ = 0;
         restore_due_ = false;
         GroundModel model;
-        if (!unpack_model(grid, blob, model)) return false;
+        if (!unpack_ground_model(grid, blob, model)) return false;
         model_ = std::move(model);
         have_model_ = true;
         received_[0].clear();
         received_[1].clear();
+        face_new_ = true;
         return true;
     }
 
@@ -949,8 +1487,8 @@ private:
         if (!ports.can_publish(ports.host, 2, 1) || !ports.can_publish(ports.host, 13, 1) ||
             !ports.can_publish(ports.host, 14, 1) || !ports.can_publish(ports.host, 17, 1)) return;
         // The model leaves as tensors for a library feed: the cell grid, the rest of the model, the changed cells.
-        auto cells = make_tensor(NODUS_DTYPE_F64, pack_cells(model_));
-        auto model = make_tensor(NODUS_DTYPE_U8, pack_model(model_));
+        auto cells = make_tensor(NODUS_DTYPE_F64, pack_ground_cells(model_));
+        auto model = make_tensor(NODUS_DTYPE_U8, pack_ground_model(model_));
         auto changed = make_tensor(NODUS_DTYPE_U64, std::vector<std::uint64_t>(changed_.begin(), changed_.end()));
         const auto release = [&] { for (auto handle : {cells, model, changed}) if (handle) nodus_tensor_destroy(handle); };
         if (!cells || !model || !changed) { release(); return; }
@@ -1087,6 +1625,20 @@ private:
     bool have_clock_{};
     std::set<std::size_t> changed_;
     bool visibility_{}, airlock_{}, caved_{}, hatch_failed_{}, save_{}, events_{};
+    // The hand and the face.
+    int hand_{kFixedPins};                            // the first of their four pins
+    std::int64_t hand_item_{};                        // the item in the hand, from 1; 0 none
+    std::deque<InventoryPickupRay> unclaimed_;
+    std::deque<WalkEdit> edits_;                      // pose edits the walker's wire has not taken yet
+    std::map<std::size_t,std::size_t> shown_;         // a shown cell -> its box of the pool
+    std::vector<std::size_t> free_;                   // the pool's boxes that show nothing
+    std::map<int,std::size_t> soil_of_;               // a soil box's pose -> the cell it shows
+    std::set<int> grass_;                             // the poses of the turf: its slabs and its pieces
+    std::map<int,Pose> placed_;                       // each box's pose as last sent
+    std::set<std::size_t> face_cells_;                // cells whose soil or water changed since the boxes last followed
+    bool face_new_{true}, face_dirty_{true}, grade_dirty_{true}, clipped_{}, grade_clipped_{};
+    Point focus_{}, grade_focus_{};
+    double bottom_sent_{std::numeric_limits<double>::infinity()};
     std::pair<std::uint64_t,double> aquarium_check_{};
     std::uint64_t answered_{};
 };

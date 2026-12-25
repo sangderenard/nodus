@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <tuple>
 #include <sstream>
 #include <stdexcept>
@@ -121,7 +122,15 @@ inline bool same_tool(const std::string& a, const std::string& b) {
 // The fields every machine's table class carries for its power board (append the machine's own fields after).
 inline constexpr char kPowerBoardFields[] = "field powered int64 1\nfield boot int64 1\n";
 // A power latch's settings: mode 0 auto, 1 push-on, 2 restore, 3 always-on; on and off volts; turns of good supply.
-Bytes latch_settings(std::uint32_t mode, double on_volts, double off_volts, std::uint32_t good_turns);
+// was_on: the latch starts as one that was on when its supply was lost, so in mode 2 it comes on by itself once the
+// supply is good; without it a mode 1 or 2 latch stays off until its switch is pressed.
+Bytes latch_settings(std::uint32_t mode, double on_volts, double off_volts, std::uint32_t good_turns, bool was_on = false);
+// A machine's rear rocker: the face_control records of machine "power" on the placement `owner`, whose action is the
+// position the rocker starts in ("on" or "off"). Nothing when the machine has no rocker; else whether it starts ON.
+std::optional<bool> rear_rocker(const HouseBuild&, const std::string& owner);
+// The board of `owner`'s machine whose power board the rocker is on: a mains-fed board laid under its own identity
+// (build_offices), "" when the machine has none. A press of the rocker is a packet to that board's power_latch:switch.
+std::string rocker_board(const HouseBuild&, const std::string& owner);
 // A flow row's settings (flow_row.h 'NFLW' v1) on a table-object field, as HouseBuild::flow lays them.
 Bytes flow_state(const std::string& condition, std::uint32_t expect);
 

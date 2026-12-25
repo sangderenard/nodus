@@ -593,6 +593,7 @@ struct PanelSettings {
     int shader{};     // a PhongShader: which scene shader draws the feed
     int layers{};     // a position of phong_layer_names: the layer the LAYERS switch turns off (0: none)
     int marks{};      // a position of phong_mark_mixes: what the cartoon shader draws its shade with
+    double bounce{phong_bounce_start};   // the LAMP BOUNCE knob: the live shaders' share of lamp light off the room
 };
 PanelSettings lane_settings(const PhongPanelState& panel, int lane) {
     if (!panel.revision) return {0.,1.,false,phong_sample_counts[2],false};   // the board's own starting positions
@@ -600,7 +601,8 @@ PanelSettings lane_settings(const PhongPanelState& panel, int lane) {
     return {l.ev,l.softness,l.coverage != 0,phong_sample_counts[std::clamp<std::int64_t>(l.aa,0,3)],l.redraw != 0,
             int(std::clamp<std::int64_t>(l.shader,0,phong_shader_count-1)),
             int(std::clamp<std::int64_t>(l.layers,0,phong_layer_count-1)),
-            int(std::clamp<std::int64_t>(l.marks,0,phong_mark_count-1))};
+            int(std::clamp<std::int64_t>(l.marks,0,phong_mark_count-1)),
+            std::clamp(panel.bounce,0.,phong_bounce_limit)};
 }
 
 // What Light says (the old LightReading): its state and source mix, read against its sources.
@@ -788,7 +790,9 @@ public:
         height_ = height;
         return target_;
     }
-    void expose(GLuint output, const CameraOptics& optics, double fov, double ev, bool blur, bool linear) {
+    // `painted`: the target holds a finished picture in display values and this is its depth picture. The lens then only
+    // blurs it (in light, as it does a scene's) and gives display values back, with no exposure of its own.
+    void expose(GLuint output, const CameraOptics& optics, double fov, double ev, bool blur, bool linear, GLuint painted = 0) {
         gl_.BindFramebuffer(GL_FRAMEBUFFER,output);
         gl_.Viewport(0,0,width_,height_);
         gl_.Disable(GL_DEPTH_TEST);
@@ -798,10 +802,10 @@ public:
         gl_.ActiveTexture(GL_TEXTURE0+21);
         gl_.BindTexture(GL_TEXTURE_2D,textures_[0]);
         gl_.ActiveTexture(GL_TEXTURE0+22);
-        gl_.BindTexture(GL_TEXTURE_2D,textures_[1]);
+        gl_.BindTexture(GL_TEXTURE_2D,painted ? painted : textures_[1]);
         program_.integer("uColor",21);
         program_.integer("uDepth",22);
-        program_.integer("uSceneLinear",1);
+        program_.integer("uSceneLinear",!painted);
         program_.integer("uLinearFilm",linear);
         gl_.Uniform2f(program_.location("uSize"),float(width_),float(height_));
         gl_.Uniform2f(program_.location("uOutputOrigin"),0.f,0.f);
@@ -812,7 +816,7 @@ public:
         gl_.Uniform4f(program_.location("uOptics"),1.f,float(optics.focus_m),blur ? float(pupil_pixels) : 0.f,64.f);
         gl_.Uniform4f(program_.location("uPlane"),0.f,0.f,float(tangent*width_/height_),float(tangent));
         gl_.Uniform2f(program_.location("uShift"),0.f,0.f);
-        program_.scalar("uGain",float(optics.film_irradiance));
+        program_.scalar("uGain",painted ? 1.f : float(optics.film_irradiance));
         program_.scalar("uExposure",float(std::exp2(ev)));
         gl_.DrawArrays(GL_TRIANGLES,0,3);
         gl_.DepthMask(GL_TRUE);
@@ -1670,11 +1674,13 @@ void main() {
         // the whole of Marble Studio Phong.
         if (request.feed < 0 || request.panorama || request.linear) panel_.shader = panel_.layers = panel_.marks = 0;
         if (request.feed < 0 && !request.panorama && !request.linear) {
-            panel_.shader = std::clamp(request.shader,0,int(phong_shader_count)-1);
+            panel_.shader = std::clamp(request.shader,0,int(phong_shader_auto)-1);
             panel_.marks = std::clamp(request.marks,0,phong_mark_count-1);
         }
         // A direct view may ask for the SHADOWS switch's FULL itself; otherwise it has its lane's.
         if (request.feed < 0 && request.full_shadows) panel_.full_shadows = true;
+        // AUTO is settled by the panel chip; a record that still says it draws with Marble Studio Phong.
+        if (panel_.shader >= int(phong_shader_auto)) panel_.shader = int(phong_shader_studio);
         if (panel_.layers > 0) passes_.off(phong_layer_names[panel_.layers]);
         double ev = request.ev;
         if (plan.present) ev = plan.exposure; else if (in_.have_lanes) ev += panel_.exposure_trim;
@@ -2399,8 +2405,12 @@ private:
         if (frame.sun) live_shadow_dirty_ = now, live_dirty_ = true;
         const auto first = std::size_t(wall_ ? 2 : 1);
         const auto points = preview_lights_.size() > first ? std::span(preview_lights_).subspan(first) : std::span<const StudioLight>{};
+        // Marble Studio Phong reads these pictures and a live shader does not: while one draws the feed they are not
+        // drawn, and what would have redrawn them is kept for the next Studio frame.
+        const bool studio_draws = !live_ || panel_.shader == phong_shader_studio;
+        if (!studio_draws && density_changed) live_sources_valid_ = false;
         // Keep the complete map during motion and refresh it when casters settle.
-        if (panel_.full_shadows && !points.empty() && loc(phong_,"uLiveFirstPoint") >= 0 &&
+        if (studio_draws && panel_.full_shadows && !points.empty() && loc(phong_,"uLiveFirstPoint") >= 0 &&
             (!live_sources_valid_ || density_changed ||
              (live_dirty_ && now-live_shadow_dirty_ >= std::chrono::milliseconds(150))))
             append_point_shadow_views(frame.views,points);
@@ -2838,9 +2848,10 @@ void main(){
         }
         const auto& live_lights = *shadows.lights;
         const auto fixed = std::min<std::size_t>(wall_ ? 2 : 1,live_lights.size());
-        if (passes.shadows) update_live_shadows(shadows,first_view);
+        const bool live_draws = live_ && panel_.shader != phong_shader_studio;
+        if (passes.shadows && !live_draws) update_live_shadows(shadows,first_view);
         stamp(2);
-        if (live_ && panel_.shader != phong_shader_studio) {
+        if (live_draws) {
             draw_live(target,width,height,plan,camera,blur,signs,project_wall);
             return;
         }
@@ -3209,8 +3220,12 @@ void main(){
         const GLenum both[2]{GL_COLOR_ATTACHMENT0,GL_COLOR_ATTACHMENT1}, paint_only[2]{GL_COLOR_ATTACHMENT0,GL_NONE};
         if (!sky_shadow_ready_) draw_sky_shadow();
         live_fill_lamps();
-        // The lens pass takes the base shader's light as it takes Studio Phong's; the cartoon has no lens.
-        const bool optical = !cel && passes.optics && lens_ && plan.has_optics;
+        // The lens pass takes the base shader's light as it takes Studio Phong's. The cartoon's picture is paint, not
+        // light: the lens blurs it before the ink goes on, and when nothing is to blur it is not asked.
+        const bool lens = passes.optics && lens_ && plan.has_optics;
+        const bool optical = !cel && lens, cel_blur = cel && lens && blur && passes.blur;
+        const CameraOptics optics{plan.optics[0],plan.optics[1],plan.optics[2],plan.optics[3],plan.optics[4],plan.optics[5],
+                                  plan.optics[6],plan.optics[7]};
         const int samples = passes.msaa ? panel_.samples : 0;
         const auto view = eye_view(camera.eye,camera.direction,camera.up);
         const auto mvp = multiply(camera_projection(camera.aspect,camera.fov),view);
@@ -3222,7 +3237,9 @@ void main(){
         gl_.DepthFunc(GL_LESS);
         gl_.DepthMask(GL_TRUE);
         gl_.Disable(GL_BLEND);
-        gl_.ClearColor(.035f,.075f,.12f,1.f);
+        // The cartoon's paint starts empty: the ink pass paints its sky where nothing was drawn.
+        if (cel) gl_.ClearColor(0.f,0.f,0.f,0.f);
+        else gl_.ClearColor(.035f,.075f,.12f,1.f);
         gl_.Clear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
         if (!cel && passes.sky && passes.background) draw_sky(camera,optical);   // the cartoon's ink pass paints its own sky
         stamp(3);
@@ -3274,7 +3291,7 @@ void main(){
         scene.scalar("uExposure",float(std::exp2(camera.exposure)));
         scene.scalar("uSunShadowLayer",0.f);
         scene.scalar("uShadowBias",.0005f);
-        scene.scalar("uLampBounce",.2f);
+        scene.scalar("uLampBounce",float(panel_.bounce));
         scene.integer("uShadowEnabled",passes.shadows);
         scene.integer("uEnableSpecular",passes.specular);
         scene.integer("uSkyLight",sky_light);
@@ -3355,8 +3372,9 @@ void main(){
                 gl_.DrawBuffers(2,both);
             }
             stamp(5);
-            // The ink pass: the paint with lines on outlines, creases and part boundaries, into the feed's target.
-            gl_.BindFramebuffer(GL_FRAMEBUFFER,target.fbo);
+            // The ink pass: the paint with lines on outlines, creases and part boundaries, into the feed's target. With
+            // a blur, the paint and sky go to the lens first and the lines are drawn over what it gives back.
+            gl_.BindFramebuffer(GL_FRAMEBUFFER,cel_blur ? lens_->target(width,height) : target.fbo);
             gl_.Viewport(0,0,width,height);
             gl_.Disable(GL_DEPTH_TEST);
             gl_.DepthMask(0);
@@ -3378,15 +3396,24 @@ void main(){
             xyz(live.ink,"uInk",V3{.06,.05,.10});
             xyz(live.ink,"uSkyLow",V3{.74,.88,.98});
             xyz(live.ink,"uSkyHigh",V3{.22,.52,.95});
+            live.ink.integer("uPart",cel_blur ? 1 : 0);
             gl_.DrawArrays(GL_TRIANGLES,0,3);
+            if (cel_blur) {
+                lens_->expose(target.fbo,optics,camera.fov,0.,true,false,live.cel_textures[2]);
+                gl_.UseProgram(live.ink.id);
+                live.ink.integer("uPart",2);
+                gl_.DepthMask(0);
+                gl_.Enable(GL_BLEND);
+                gl_.BlendFunc(GL_ONE,GL_ONE_MINUS_SRC_ALPHA);
+                gl_.DrawArrays(GL_TRIANGLES,0,3);
+                gl_.Disable(GL_BLEND);
+            }
             gl_.DepthMask(GL_TRUE);
             gl_.Enable(GL_DEPTH_TEST);
         } else {
             msaa_.resolve(color_target,width,height,optical);
             stamp(5);
             if (optical) {
-                const CameraOptics optics{plan.optics[0],plan.optics[1],plan.optics[2],plan.optics[3],plan.optics[4],plan.optics[5],
-                                          plan.optics[6],plan.optics[7]};
                 lens_->expose(target.fbo,optics,camera.fov,camera.exposure,blur && passes.blur,false);
                 gl_.Enable(GL_DEPTH_TEST);
             }
@@ -4542,7 +4569,8 @@ public:
     // 18 console overlay, 19 console roster, 20 console view, 21 map player, 22 blueprint, 23 light profile, 24 linear
     // monitor, 25 HDR monitor, 26 key lamps, 27 transfer throws, 28 mesh updates, 29 curtain samples, ... 40 instance
     // materials (the material library's).
-    int32_t row_port_count() const override { return raster_bake_video_pin+1; }
+    static_assert(raster_profile_pin == raster_bake_video_pin+1);
+    int32_t row_port_count() const override { return raster_profile_pin+1; }
     ToolRowPort row_port(int32_t i) const override {
         static constexpr const char* names[]{"player video","studio video","map video","slime video"};
         static constexpr const char* tables[]{"pbr","phong","enamel","texstack","inventory materials"};
@@ -4571,6 +4599,7 @@ public:
         if (i == raster_recorded_pose_pin) return {ToolPortKind::Return,1.f,.95f,"recorded camera pose",
             std::uint32_t(s_.record_environment==2?sizeof(RecordedGeometryExposure):s_.record_environment?sizeof(RecordedExposure):sizeof(RecordedCameraPose))};
         if (i == raster_sent_pin) return {ToolPortKind::Return,1.f,.99f,"camera sent",sizeof(CameraFrames)};
+        if (i == raster_profile_pin) return {ToolPortKind::Return,1.f,.93f,"profile",sizeof(PhongProfile)};
         if (i == 40) return {ToolPortKind::Argument,0.f,.42f+.033f*float(i-13),"instance materials",8};
         return {};
     }
@@ -5409,7 +5438,7 @@ private:
             draw->changed = request[2] != 0.;
             draw->fallback_samples = int(s_.samples);
             using Clock = std::chrono::steady_clock;
-            const auto before = diagnostics().profile ? Clock::now() : Clock::time_point{};
+            const auto before = Clock::now();
             if (!feed) nodus::video_profile::mark("draw",generation_);
             if (!feed) draw->signs=&signs_;
             std::vector<std::uint8_t> captured;
@@ -5455,9 +5484,17 @@ private:
                 }
             } else studio->draw(*draw);
             if (!feed) nodus::video_profile::mark("rendered",generation_);
-            const auto rendered = diagnostics().profile ? Clock::now() : Clock::time_point{};
+            const auto rendered = Clock::now();
             ++sequence_;
             const bool sent = publish_frame(context,feed,*shown,paired,captured);
+            // The feed's frame time, for the Phong board's panel chip (its display and the SHADER switch's AUTO). The
+            // draw ends by waiting for the graphics card, so this is not submission time.
+            if (feed < phong_lanes && sent && !recorded && context.row_ports && context.row_ports->connected &&
+                context.row_ports->connected(context.row_ports->host,raster_profile_pin)) {
+                const auto ms = [](auto d) { return std::chrono::duration<double,std::milli>(d).count(); };
+                const PhongProfile sample{ms(Clock::now()-before),ms(rendered-before),-1.,-1.,-1.,double(feed)};
+                context.row_ports->publish(context.row_ports->host,raster_profile_pin,sample.data(),sizeof(sample));
+            }
             if (paired) {
                 if (!sent) return false;
                 paired_sent_|=bit;

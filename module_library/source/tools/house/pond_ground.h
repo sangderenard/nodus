@@ -15,8 +15,22 @@
 //   - the structure cards are cabled sockets, asked on one cable per value and answered on one per result, the
 //     answer applied when it arrives;
 //   - the hand's digs, settings and the saved ground arrive as orders; everything it knows goes out as one state.
+//
+// The ground is the whole lot's, not only the pond's: it starts as the survey its settings carry (GroundSurvey), its
+// leaves are added on demand anywhere inside the lot and down to its lowest level, and the house's own volumes are
+// kept out of it (no soil stands in a room; the soil ends at the room's walls). It needs nobody's restore order to
+// exist, and it saves itself with its settings.
+//   - the hand is in the canvas: the use ray Walk / Collide aims arrives on a wire (after the control desk and the
+//     inventory have had it), with the item in the hand from the inventory. With the digging item (the shovel) in
+//     the hand a use takes the aimed soil cell out, or cuts the turf it is aimed at, and the trigger puts soil from
+//     the spoil into the empty cell in front of the aimed soil face (the trigger arrives from the inventory, which
+//     passes on a pull that fired nothing). A use that is not the ground's goes on to its next taker;
+//   - it shows itself and is stood on through the boxes Walk / Collide holds for it (GroundFace): each exposed cell
+//     takes a box of the pool, placed by a pose edit on a wire to the walker, and the turf is laid around the cuts.
 #include "terrain.h"
 #include "pond_fountain.h"
+#include "inventory.h"
+#include "walk_signals.h"
 
 #include <array>
 #include <cstdint>
@@ -41,6 +55,16 @@ struct GroundModel {
         double mass{1.}, height{1.}, pore{}, standing{};
         Address at{};
         std::size_t region{};
+        std::uint8_t material{};          // what the cell is made of: an index into the strata's materials
+    };
+    // A volume of the house (a room, a shaft, a stair): no soil stands in it, and nothing crosses its faces.
+    struct Keep { Point low{}, high{}; };
+    // The ground by depth: from `depth` metres below the survey's top down to the next stratum, the cells are
+    // `material`, but for a fraction `vein_fraction` of them, scattered, which are `vein` (an ore, a pocket).
+    struct Stratum {
+        double depth{};
+        std::uint8_t material{}, vein{};
+        double vein_fraction{};
     };
     struct Region {
         Address base{};
@@ -52,9 +76,10 @@ struct GroundModel {
         double radius{}, height{}, tank{}, depth{}, collar{}, piston{}, stroke{}, aperture{}, seal{}, grate{};
         std::array<int,2> doors{-1,-1};   // the walker's door indices of the top and bottom gates
         double lock_l{}, tank_l{}, extension{}, target{};
-        double area() const;
-        double displacement() const;
-        double capacity() const;
+        // Defined here, not in the row: the house builder sizes the tank from them and does not link the row.
+        double area() const { return 3.14159265358979323846 * tank * tank; }
+        double displacement() const { return 3.14159265358979323846 * piston * piston * extension; }
+        double capacity() const { return 1000. * area() * depth; }
     };
     struct Aquarium {
         bool installed{};
@@ -78,6 +103,12 @@ struct GroundModel {
     std::array<TerrainClock,2> clocks;
     std::optional<Aquarium> aquarium;
     std::vector<Shore> shores;
+    std::vector<Keep> kept;
+    std::vector<Stratum> strata;          // shallowest first; none: every cell is material 0
+    std::array<double,4> lot{};           // x low, z low, x high, z high: no leaf stands outside it (no area: no end)
+    double lowest{-1e30};                 // and none below this height
+    std::set<std::array<int,2>> cuts;     // the columns (x, z) whose turf has been cut
+    std::vector<double> yield;            // per material, the cells' worth dug out so far
     double intake_radius{}, porosity{}, strength{}, spoil{}, damage{}, shell_damage{}, structural_elapsed{};
     double pond_area{1.};
     std::optional<double> ground_utilization, shell_utilization;
@@ -94,7 +125,46 @@ struct GroundModel {
     Point cell_center(std::size_t i) const;
     bool bearing(const Shore& frame) const;
     bool supported(const Address& at) const;
+    bool kept_out(const Point& center, double half) const;
+    bool within(const Address& at) const;
+    std::uint8_t material_at(const Address& at) const;
+    void start_cell(std::size_t i);       // a new cell's material, and its place in the house or the aquarium
 };
+
+// The ground as it is first: the surveyed region and what the lot's ground is made of. The row's model is this until
+// it has been dug, filled or wetted; then it is the model the row saves with its settings.
+struct GroundSurvey {
+    bool present{};
+    std::uint64_t site{};
+    GroundModel::Point origin{}, center{};
+    std::array<std::uint32_t,3> dimensions{};
+    double spacing{}, intake_radius{}, porosity{}, strength{}, pond_area{1.};
+    int leaf_side{}, spill_steps{}, shores{};
+    std::array<TerrainClock,2> clocks;
+    std::optional<GroundModel::Aquarium> aquarium;
+    std::vector<GroundModel::Keep> kept;
+    std::vector<GroundModel::Stratum> strata;
+    std::array<double,4> lot{};
+    double lowest{-1e30};
+};
+GroundModel survey_model(const GroundSurvey& survey);
+
+// How the ground is seen and stood on: boxes of Walk / Collide's world, each placed by its pose.
+struct GroundFace {
+    struct Slab { int pose{}, grass{}; GroundModel::Point center{}, half{}; };
+    int floor_pose{};                             // the pond's liner floor, taken away when the liner is opened
+    std::vector<std::array<int,2>> cells;         // the pool: a soil box and a water box for one shown cell
+    std::vector<Slab> slabs;                      // the lot's turf and the subsoil under it
+    std::vector<std::array<int,2>> pieces;        // the pool the cut turf and subsoil are laid from
+    double reach{2.7};
+    std::int64_t dig_item{-1};                    // the inventory item (from 0) that digs and fills; -1: none
+};
+
+// The grid's row width: mass, height, pore, standing, x, y, z, region, material.
+inline constexpr std::size_t kGroundCellValues = 9;
+std::vector<double> pack_ground_cells(const GroundModel& model);
+std::vector<std::uint8_t> pack_ground_model(const GroundModel& model);
+bool unpack_ground_model(const std::vector<double>& grid, const std::vector<std::uint8_t>& blob, GroundModel& out);
 
 // The ground's state wire: what happened since the last state. The cells and the model themselves leave as tensors
 // (see the pins): the cell grid, and the rest of the model.
@@ -109,9 +179,10 @@ struct GroundState {
 };
 
 struct GroundOrder {
-    enum Kind : int { restore, open_liner, dig, spill, clock, piston, shore, cut, fitted, aquarium_check };
+    enum Kind : int { restore, open_liner, dig, spill, clock, piston, shore, cut, fitted, aquarium_check, fill };
     // restore: adopt the cell grid and the model waiting on pins 15 and 16; dig: cell; spill: steps; clock: which, interval, step;
-    // piston: target; shore: which, foot, span; cut: on; fitted: card, on; aquarium_check: the five inputs.
+    // piston: target; shore: which, foot, span; cut: on; fitted: card, on; aquarium_check: the five inputs;
+    // fill: cell (soil from the spoil into an empty or slumped cell, as far as the spoil goes).
     int kind{}, which{}, steps{};
     std::array<int,3> foot{};
     std::array<double,5> value{};
@@ -140,14 +211,71 @@ struct GroundSetup {
     double walker_radius{};
     std::array<GroundLaw,3> laws;                       // pore exchange (7 in, 4 out), slump (9, 3), airlock flow (8, 2)
     std::string busy = "pond_ground_busy";              // 1 while a step awaits a law's answer
+    GroundSurvey survey;                                // the ground as it is first
+    GroundFace face;                                    // the boxes it is seen and stood on through
+    std::vector<double> saved_cells;                    // the ground as last saved (pack_ground_cells, _model);
+    std::vector<std::uint8_t> saved_model;              // empty: the survey
     // The row's settings as it saves them (magic 'PGRD'): the one definition, used by the row and by the house build.
+    // Version 1 ends after the laws; version 2 adds the survey, the face and the saved ground.
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        if (!house::open_settings(w, house::magic("PGRD"), 1)) return false;
+        if (!house::open_settings(w, house::magic("PGRD"), 2)) return false;
         w(std::int32_t(card_inputs[0]))(std::int32_t(card_inputs[1]))(std::int32_t(card_outputs[0]))(
             std::int32_t(card_outputs[1]))(std::uint8_t(gated_turns))(walker_radius)(busy);
         for (const auto& law : laws) w(law.inputs)(law.outputs);
+        const auto& s = survey;
+        w(std::uint8_t(s.present))(s.site)(s.origin)(s.center)(s.dimensions)(s.spacing)(s.intake_radius)(s.porosity)(
+            s.strength)(s.pond_area)(std::int32_t(s.leaf_side))(std::int32_t(s.spill_steps))(std::int32_t(s.shores))(
+            s.clocks)(s.kept)(s.strata)(s.lot)(s.lowest);
+        w(std::uint8_t(s.aquarium.has_value()));
+        if (s.aquarium) {
+            const auto& a = *s.aquarium;
+            w(std::uint8_t(a.installed))(a.allowable)(a.clearance_y)(a.anchor)(std::int32_t(a.hatch_door));
+            w(std::uint8_t(a.stack.has_value()));
+            if (a.stack) w(*a.stack);
+        }
+        w(std::int32_t(face.floor_pose))(face.cells)(face.slabs)(face.pieces)(face.reach)(face.dig_item);
+        w(saved_cells)(saved_model);
         return w.ok;
+    }
+    bool deserialize(InputArchive& in) {
+        house::Reader r{in};
+        std::uint32_t tag{}, version{};
+        if (!r(tag)(version).ok || tag != house::magic("PGRD") || (version != 1 && version != 2)) return false;
+        std::int32_t card_in[2]{}, card_out[2]{};
+        std::uint8_t gated{};
+        r(card_in[0])(card_in[1])(card_out[0])(card_out[1])(gated)(walker_radius)(busy);
+        for (auto& law : laws) r(law.inputs)(law.outputs);
+        for (int c = 0; c < 2; ++c) {
+            if (card_in[c] < 0 || card_in[c] > 16 || card_out[c] < 0 || card_out[c] > 16) return false;
+            card_inputs[c] = card_in[c];
+            card_outputs[c] = card_out[c];
+        }
+        gated_turns = gated != 0;
+        if (version < 2) return r.ok;
+        auto& s = survey;
+        std::uint8_t present{}, has_aquarium{};
+        std::int32_t leaf_side{}, spill_steps{}, shores{}, floor_pose{};
+        r(present)(s.site)(s.origin)(s.center)(s.dimensions)(s.spacing)(s.intake_radius)(s.porosity)(s.strength)(
+            s.pond_area)(leaf_side)(spill_steps)(shores)(s.clocks)(s.kept)(s.strata)(s.lot)(s.lowest);
+        s.present = present != 0;
+        s.leaf_side = leaf_side;
+        s.spill_steps = spill_steps;
+        s.shores = shores;
+        r(has_aquarium);
+        if (has_aquarium) {
+            auto& a = s.aquarium.emplace();
+            std::uint8_t installed{}, has_stack{};
+            std::int32_t hatch_door{};
+            r(installed)(a.allowable)(a.clearance_y)(a.anchor)(hatch_door)(has_stack);
+            a.installed = installed != 0;
+            a.hatch_door = hatch_door;
+            if (has_stack) r(a.stack.emplace());
+        }
+        r(floor_pose)(face.cells)(face.slabs)(face.pieces)(face.reach)(face.dig_item);
+        face.floor_pose = floor_pose;
+        r(saved_cells)(saved_model);
+        return r.ok;
     }
 };
 
@@ -158,7 +286,10 @@ struct GroundSetup {
 // open), 13 cells out (f64 tensor [N,8]: mass, height, pore, standing, x, y, z, region: the ground's grid, for a
 // tensor library feed), 14 model out (u8 tensor: everything else of the model), 15 cells in, 16 model in (the same two,
 // for a restore order), 17 changed cells out (u64 tensor of cell indices), then per structure card its inputs out and
-// its results in (one-value f64 tensors).
+// its results in (one-value f64 tensors), then the hand and the face: use ray in (InventoryPickupRay), unclaimed use out
+// (the same ray, when it was not the ground's), hand item in (int64: the item in the hand, from 1; 0 none), walker
+// edits out (WalkEdit: the poses of the ground's boxes, and the ground's lowest level), trigger in (AdmittedFire: a
+// pull that fired nothing).
 ITool* make_pond_ground();
 
 }

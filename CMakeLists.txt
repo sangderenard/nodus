@@ -1157,6 +1157,16 @@ target_sources(video_routing_test PRIVATE module_library/source/tools/house/phon
   module_library/source/tools/house/file_source.cpp
   module_library/source/tools/archive_refinement_candidates.cpp)
 
+# The Phong panel chip's AUTO shader rule, on frame times fed to its profile pin.
+add_executable(phong_auto_shader_test tests/phong_auto_shader_test.cpp module_library/source/tools/house/phong_board.cpp
+  module_library/source/tools/archive_refinement_candidates.cpp)
+target_include_directories(phong_auto_shader_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
+target_link_libraries(phong_auto_shader_test PRIVATE nodus_tensor_core ${NODUS_LINK_LIBS})
+target_compile_features(phong_auto_shader_test PRIVATE cxx_std_20)
+target_compile_definitions(phong_auto_shader_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
+add_test(NAME phong_auto_shader_test COMMAND phong_auto_shader_test)
+
 add_executable(sheet_motion_controls_test tests/sheet_motion_controls_test.cpp
   module_library/source/tools/house/board_timing_card.cpp module_library/source/tools/house/board_controls.cpp
   module_library/source/tools/house/sheet_job_memory.cpp)
@@ -2353,6 +2363,15 @@ target_compile_definitions(test_tensor_state_library_packets PRIVATE NODUS_HEADL
 target_link_libraries(test_tensor_state_library_packets PRIVATE canvas_tables_static nodus_runtime)
 target_compile_features(test_tensor_state_library_packets PRIVATE cxx_std_20)
 target_link_libraries(test_tensor_state_library_packets PRIVATE ${NODUS_LINK_LIBS})
+# The library's levels and its choice among law workers, on the rows themselves. Run it with the level_law library.
+add_library(level_law MODULE tests/fixtures/level_law.cpp)
+set_target_properties(level_law PROPERTIES PREFIX "")
+add_executable(library_levels_test tests/library_levels_test.cpp src/headless/nodus_headless_abi.cpp)
+target_compile_definitions(library_levels_test PRIVATE NODUS_HEADLESS_BUILD=1 NOMINMAX)
+target_link_libraries(library_levels_test PRIVATE canvas_tables_static nodus_runtime ${NODUS_LINK_LIBS})
+target_compile_features(library_levels_test PRIVATE cxx_std_20)
+add_dependencies(library_levels_test level_law)
+add_test(NAME library_levels_test COMMAND library_levels_test $<TARGET_FILE:level_law>)
 # Archive replay issues the same bounded library request and settlement packets.
 add_executable(archive_replay_test tests/archive_replay_test.cpp module_library/source/tools/archive_replay.cpp)
 target_include_directories(archive_replay_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
