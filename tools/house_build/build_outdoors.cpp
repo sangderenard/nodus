@@ -13,7 +13,7 @@
 //     Heavens clouds      power | clouds_in | if cloud_request | law | end | clouds_out
 //     Garden irrigation   power | garden_irrigation
 //     Pond fountain       power | loop | pond_fountain | break(step done) | (if ask, law, end) x stages | end
-//     Pond ground         power | loop | pond_ground | break(not busy) | (if ask, law, end) x 3 | end
+//     Pond ground         power | loop | pond_ground | break(not busy) | (if ask, law, end) x 4 | end
 //     Terrain Geometry fibers (canvas): one table per board, each a power board and a terrain_relay
 //
 // BIOS: none. Each machine's start (the vane and epoch, the fountain's water, the irrigation's model, the cards'
@@ -47,6 +47,7 @@
 #include <cstdint>
 #include <iomanip>
 #include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -710,6 +711,20 @@ void read_ground(const HouseBuild& h, GroundSetup& setup) {
         stratum.vein = std::uint8_t(vein);
         s.strata.push_back(stratum);
     }
+    // The soil each material is (excavation_water.ground_soil), by the materials' numbers, and the loose fill beside the
+    // basement walls (ground_backfill: its material, and the least depth of a floor it was dug out for).
+    for (auto& row : h.lines_of("ground_soil")) {
+        std::size_t material{};
+        GroundModel::Soil soil;
+        if (!(row >> material >> soil.density >> soil.void_ratio >> soil.index >> soil.past >> soil.densest >>
+              soil.friction >> soil.cohesion >> soil.loose) || material != s.soils.size())
+            throw std::runtime_error("Invalid ground soil");
+        s.soils.push_back(soil);
+    }
+    for (auto& row : h.lines_of("ground_backfill"))
+        if (!(row >> s.backfill.material >> s.backfill.least_depth) || s.backfill.material < 0 ||
+            std::size_t(s.backfill.material) >= s.soils.size() || !(s.backfill.least_depth > 0.))
+            throw std::runtime_error("Invalid ground backfill");
     // The freight car is the one floor on a pose that has a room of its own: it is written at its lower landing and
     // goes up from there, so its shaft stays open from that floor to the ground's top. Its pose is the lift's first.
     int car{};
@@ -792,6 +807,34 @@ void lay_ground(HouseBuild& h) {
         for (const auto& name : law.outputs) cls.add(name);
         cls.add(std::string("pond_ground_") + names[k] + "_ask");
     }
+    // The packing law (ground_press_law: its library, entry and cells a call, then the kernel's buffer of each value). A
+    // package without it lays the ground without one: soil dug, filled and fallen is loose, and nothing packs it.
+    std::optional<CpuLawSettings> press_law;
+    for (auto& row : h.lines_of("ground_press_law")) {
+        std::string library, entry;
+        row >> std::quoted(library) >> std::quoted(entry) >> setup.press_lanes;
+        std::array<std::vector<std::string>, 2> buffers;
+        auto& press = setup.press;
+        press.inputs.clear();
+        press.outputs.clear();
+        for (std::size_t i = 0; i < GroundSetup::kPressInputs; ++i) press.inputs.push_back("pond_ground_press_in" + std::to_string(i));
+        for (std::size_t i = 0; i < GroundSetup::kPressOutputs; ++i) press.outputs.push_back("pond_ground_press_out" + std::to_string(i));
+        for (std::size_t side = 0; side < 2; ++side) {
+            const auto& names = side ? press.outputs : press.inputs;
+            buffers[side].resize(names.size());
+            for (const auto& name : names) {
+                std::size_t pin{};
+                if (!(row >> pin) || pin >= names.size() || !buffers[side][pin].empty() || setup.press_lanes < 1)
+                    throw std::runtime_error("Invalid ground packing law");
+                buffers[side][pin] = name;
+                cls.add(name, std::uint64_t(setup.press_lanes));
+            }
+        }
+        press_law = kernel_of(h, library, entry, "nodus.house.pond.ground.press", buffers[0], buffers[1]);
+        press_law->batch = std::uint64_t(setup.press_lanes);
+        cls.add("pond_ground_press_ask");
+    }
+    if (!press_law) setup.press = {};
     cls.add(setup.busy);
     auto* house = h.house;
     const auto t = h.table(house, "Pond ground");
@@ -803,6 +846,7 @@ void lay_ground(HouseBuild& h) {
     h.flow(house, t, "flow_break", setup.busy, 0);
     for (std::size_t k = 0; k < 3; ++k)
         if (present[k]) gated_law(h, house, t, std::string("pond_ground_") + names[k] + "_ask", laws[k]);
+    if (press_law) gated_law(h, house, t, "pond_ground_press_ask", *press_law);
     h.flow(house, t, "flow_end");
     boundary_in(house, "ground_order", t, port(ground_row, 1), sizeof(GroundOrder), 256, false);
     boundary_out(house, "ground_state", t, port(ground_row, 2), sizeof(GroundState), 64, false);

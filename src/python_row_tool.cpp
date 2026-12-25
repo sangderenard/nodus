@@ -1154,9 +1154,12 @@ Interpreter::TableResult Interpreter::execute_table(const ToolTableObject& objec
         if (!data) return {};
         ++found;
         if (is_bytes(port.type)) {
-            if (!storage || std::strcmp(storage,"uint8") || count > std::numeric_limits<Py_ssize_t>::max())
-                return {};
-            return {data,static_cast<size_t>(count)};
+            // A bytes port takes the field's whole memory, whatever numbers another row reads there.
+            PrimitiveType kind{};
+            const size_t width = !storage ? 0 : !std::strcmp(storage,"uint8") ? 1
+                : parse_primitive_type(storage,kind) && !is_bytes(kind) ? primitive_bytes(kind) : 0;
+            if (!width || count > static_cast<uint64_t>(std::numeric_limits<Py_ssize_t>::max())/width) return {};
+            return {data,static_cast<size_t>(count)*width};
         }
         if (!storage || std::strcmp(storage,primitive_type_name(port.type)) || count != 1) return {};
         return {data,primitive_bytes(port.type)};

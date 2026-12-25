@@ -10,8 +10,10 @@
 #include <cstring>
 #include <fstream>
 #include <iomanip>
+#include <chrono>
 #include <cmath>
 #include <optional>
+#include <thread>
 
 namespace studio::machines {
 class VcrCapture final : public ITool {
@@ -225,24 +227,34 @@ private:
     void finish_camera_index(std::error_code& error) {
         if (camera_output_.is_open()) {
             camera_output_.close();
-            if (!failed_ && !error && camera_output_) std::filesystem::rename(take_/"camera.jsonl.part",take_/"camera.jsonl",error);
+            if (!failed_ && !error && camera_output_) give_name(take_/"camera.jsonl.part",take_/"camera.jsonl",error);
             failed_ |= bool(error) || !camera_output_;
         }
         if (camera_frames_.is_open()) {
             camera_frames_.close();
-            if (!failed_ && !error && camera_frames_) std::filesystem::rename(take_/"camera.frames.part",take_/"camera.frames",error);
+            if (!failed_ && !error && camera_frames_) give_name(take_/"camera.frames.part",take_/"camera.frames",error);
             failed_ |= bool(error) || !camera_frames_;
         }
         if(environment_frames_.is_open()) {
             environment_frames_.close();
-            if(!failed_ && !error && environment_frames_)std::filesystem::rename(take_/"environment.frames.part",take_/"environment.frames",error);
+            if(!failed_ && !error && environment_frames_)give_name(take_/"environment.frames.part",take_/"environment.frames",error);
             failed_|=bool(error) || !environment_frames_;
         }
         if(geometry_frames_.is_open()) {
             geometry_frames_.close();
-            if(!failed_ && !error && geometry_frames_)std::filesystem::rename(take_/"geometry.frames.part",take_/"geometry.frames",error);
+            if(!failed_ && !error && geometry_frames_)give_name(take_/"geometry.frames.part",take_/"geometry.frames",error);
             failed_|=bool(error) || !geometry_frames_;
         }
+    }
+    // A finished file's own name. Windows refuses it while something else has the file open, as a virus scanner has one
+    // that was closed just now: then it is tried again for up to a second. This row's table has a thread of its own.
+    static void give_name(const std::filesystem::path& from, const std::filesystem::path& to, std::error_code& error) {
+        for (int tries=0;;++tries) {
+            std::filesystem::rename(from,to,error);
+            if (!error || error==std::errc::no_such_file_or_directory || tries==200) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        if (error) std::fprintf(stderr,"[VCR] %s cannot be named: %s\n",from.string().c_str(),error.message().c_str());
     }
     // This encoder's known files in a folder it made alone, then the folder.
     static void clear_unfinished(const std::filesystem::path& directory) {
@@ -278,7 +290,7 @@ private:
             meta.write(reinterpret_cast<const char*>(&recorded),sizeof(recorded));
             meta.close();
             if(meta && !std::filesystem::exists(variant_destination_,error) && !error)
-                std::filesystem::rename(panorama_directory_,variant_destination_,error);
+                give_name(panorama_directory_,variant_destination_,error);
             else error=std::make_error_code(std::errc::file_exists);
             success=bool(meta) && !error;
         }
@@ -390,7 +402,7 @@ private:
         if (success) {
             const auto size=std::filesystem::file_size(panorama_directory_/"panorama.webp.part",error);
             success=!error && size>0;
-            if (success) std::filesystem::rename(panorama_directory_/"panorama.webp.part",panorama_directory_/"panorama.webp",error);
+            if (success) give_name(panorama_directory_/"panorama.webp.part",panorama_directory_/"panorama.webp",error);
             success=success && !error;
         }
         if (success) {
@@ -405,7 +417,7 @@ private:
             if(settings_.record_environment==2)write_geometry(file,panorama_geometry_);
             file<<"}\n";
             file.close();
-            if (file) std::filesystem::rename(partial,panorama_directory_/"panorama.json",error);
+            if (file) give_name(partial,panorama_directory_/"panorama.json",error);
             success=bool(file) && !error;
             if (success) {
                 const RecordedPanoramaPose pose{house::magic("VCPP"),1,request,panorama_->render_generation};
@@ -413,7 +425,7 @@ private:
                 std::ofstream native(native_partial,std::ios::binary);
                 native.write(reinterpret_cast<const char*>(&pose),sizeof(pose));
                 native.close();
-                if (native) std::filesystem::rename(native_partial,panorama_directory_/"panorama.pose",error);
+                if (native) give_name(native_partial,panorama_directory_/"panorama.pose",error);
                 success=bool(native) && !error;
             }
             if(success && settings_.record_environment) {
@@ -423,7 +435,7 @@ private:
                 std::ofstream native(native_partial,std::ios::binary);
                 native.write(reinterpret_cast<const char*>(&environment),sizeof(environment));
                 native.close();
-                if(native)std::filesystem::rename(native_partial,panorama_directory_/"panorama.environment",error);
+                if(native)give_name(native_partial,panorama_directory_/"panorama.environment",error);
                 success=bool(native) && !error;
             }
             if(success && settings_.record_environment==2) {
@@ -433,7 +445,7 @@ private:
                 std::ofstream native(native_partial,std::ios::binary);
                 native.write(reinterpret_cast<const char*>(&geometry),sizeof(geometry));
                 native.close();
-                if(native)std::filesystem::rename(native_partial,panorama_directory_/"panorama.geometry",error);
+                if(native)give_name(native_partial,panorama_directory_/"panorama.geometry",error);
                 success=bool(native) && !error;
             }
         }
@@ -450,7 +462,7 @@ private:
             std::error_code error;
             const auto size=std::filesystem::file_size(take_/"playback.mp4.part",error);
             if (!error && size && encoder_.exit_code()==0)
-                std::filesystem::rename(take_/"playback.mp4.part",take_/"playback.mp4",error);
+                give_name(take_/"playback.mp4.part",take_/"playback.mp4",error);
             if (error || !size || encoder_.exit_code()!=0)
                 std::fprintf(stderr,"[VCR] Browser delivery encode failed for %llu\n",static_cast<unsigned long long>(state_.ticket));
             encoder_.stop();
@@ -465,7 +477,7 @@ private:
         failed_=failed_ || !state_.frames || !finishing_ || encoder_.exit_code()!=0;
         if (!failed_) {
             const auto size=std::filesystem::file_size(take_/"frames.mkv.part",error);
-            if (!error && size) std::filesystem::rename(take_/"frames.mkv.part",take_/"frames.mkv",error);
+            if (!error && size) give_name(take_/"frames.mkv.part",take_/"frames.mkv",error);
             else failed_=true;
         }
         finish_camera_index(error);
@@ -663,7 +675,7 @@ private:
         output_.close();
         std::error_code error;
         failed_=failed_ || !output_ || !state_.frames;
-        if (!failed_) std::filesystem::rename(take_/"frames.rgba.part",take_/"frames.rgba",error);
+        if (!failed_) give_name(take_/"frames.rgba.part",take_/"frames.rgba",error);
         finish_camera_index(error);
         state_.operation=VcrOperation::finish;
         state_.status=!failed_ && !error;
