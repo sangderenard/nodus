@@ -533,7 +533,7 @@ private:
         head_poses_.assign(s_.heads.size(),{});
         head_detents_.assign(s_.heads.size(),{});
         if (!s_.optics_profiles.empty()) {
-            detents_ = {0,s_.optics_shape[1]/2,0,s_.optics_shape[3]/2,0};
+            detents_ = {s_.optics_shape[0]/2,s_.optics_shape[1]/2,s_.optics_shape[2]/2,s_.optics_shape[3]/2,0};
             for (auto& d : head_detents_) std::copy_n(detents_.begin(),4,d.begin());
         }
         refresh_groups();
@@ -729,7 +729,8 @@ private:
         auto& value = detent(index);
         const int stops = index < s_.optics_shape.size() ? s_.optics_shape[index] : 2;
         if (index == 4 && !steps) value = !value;
-        else value = std::clamp<std::int64_t>(value+(steps ? steps : 1),0,stops-1);
+        // A press goes to the next stop, and from the last one round to the first; turning stops at the ends.
+        else value = steps ? std::clamp<std::int64_t>(value+steps,0,stops-1) : (value+1)%stops;
         if (index == 4 && !value) {
             selected_.reset();
             head_pose_.clear();
@@ -759,6 +760,8 @@ private:
         auto o = still ? still->optics : optics();
         if (still) fov = still->fov;
         if (o) fov = o->field(aspect);
+        // At a finder the camera meters: its shutter makes up for its aperture, which then chooses only what is sharp.
+        if (selected_ && o) exposure -= std::log2(o->film_irradiance);
         const bool player_lens=player_lens_enabled_ && (feed==0||feed==-1);
         const auto projection=static_cast<panorama::Projection>(player_projection_);
         const auto field=player_lens?panorama::perspective_field(projection,player_focal_mm_,aspect):std::optional<double>{};
@@ -855,7 +858,16 @@ private:
         for (std::vector<double> o; receive(p,13,o);) order(o);
         std::size_t lens_bytes{};
         for(signals::LensAdjustment lens{};p.consume(p.host,27,&lens,sizeof(lens),&lens_bytes);) {
-            if(lens_bytes!=sizeof(lens)||!std::isfinite(lens.focal_steps)||!std::isfinite(lens.projection_steps))continue;
+            if(lens_bytes!=sizeof(lens)||!std::isfinite(lens.focal_steps)||!std::isfinite(lens.projection_steps)||
+               !std::isfinite(lens.iris_steps)||!std::isfinite(lens.focus_steps))continue;
+            if(selected_) {
+                // At a finder it is the camera's lens that is set, one stop at a time.
+                for(const auto& [control,steps]:{std::pair{0,lens.focal_steps},std::pair{1,lens.focus_steps},std::pair{2,lens.iris_steps}})
+                    if(const int by=int(std::clamp(steps>0.?std::ceil(steps):std::floor(steps),-32.,32.))) adjust(std::size_t(control),by);
+                live_view_pending_=true;
+                continue;
+            }
+            if(lens.focal_steps==0.&&lens.projection_steps==0.)continue;
             player_lens_enabled_=true;
             player_focal_mm_=std::clamp(player_focal_mm_+lens.focal_steps,panorama::player_focal_min_mm,panorama::player_focal_max_mm);
             player_projection_=((player_projection_+int(std::fmod(lens.projection_steps,5.)))%5+5)%5;

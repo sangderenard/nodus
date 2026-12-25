@@ -290,8 +290,9 @@ void finder_way_out() {
     CameraRackSetup settings;
     settings.instances=1;settings.group_members={0};settings.group_defaults={true};
     settings.lens_fov=55.;settings.has_phong=true;
-    settings.optics_shape={1,1,1,1};
-    settings.optics_profiles={{50.,2.,2.,.036,.024,.05128,.0125,1.}};
+    settings.optics_shape={3,2,2,1};
+    for (const double focal : {35.,50.,135.}) for (const double focus : {1.,3.}) for (const double stop : {1.4,8.})
+        settings.optics_profiles.push_back({focal,focus,stop,.036,.024,1./(1000./focal-1./focus),.0005*focal/stop,1./(stop*stop)});
     settings.heads={{5.,1.,5.,0.,0.,-1.}};
     load(*camera,settings);
     Ports c;
@@ -311,7 +312,15 @@ void finder_way_out() {
     press();
     assert(look(0.,0.).eye[0]==5.);
     const auto turned=look(.1,1.);
-    assert(turned.eye[0]==5. && turned.optics);
+    assert(turned.eye[0]==5. && turned.optics && turned.optics->focal_mm==50. && turned.optics->focus_m==3. && turned.optics->f_number==8.);
+    c.input(27,studio::signals::LensAdjustment{.4,0.,-1.,0.});     // the wheel up a little, the aperture opened
+    const auto open=look(.1,1.);
+    assert(std::abs(turned.exposure-6.)<1e-9 && std::abs(open.exposure-2.*std::log2(1.4))<1e-9);   // metered: 1/64 and 1/1.96
+    assert(open.optics->focal_mm==135. && open.optics->f_number==1.4 && open.fov<turned.fov);
+    c.input(27,studio::signals::LensAdjustment{5.,0.,0.,-3.});     // each stops at its end
+    assert(look(.1,1.).optics->focal_mm==135. && look(.1,1.).optics->focus_m==1.);
+    c.tensor(13,{double(camera_order::detent),0.,0.});             // a press on the lens knob goes round
+    assert(look(.1,1.).optics->focal_mm==35.);
     const auto away=look(.6,1.);
     assert(away.eye[0]==.6 && !away.optics && away.fov==55.);
     press();                                   // from here, and out again by the button

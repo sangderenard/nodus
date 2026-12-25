@@ -23,8 +23,10 @@ inline bool key_held(const KeySet& keys, int code) {
 // The scancode and gamepad numbering the shell's input record carries (USB HID scancodes, SDL's pad order).
 inline constexpr int key_a=4, key_c=6, key_d=7, key_e=8, key_n=17, key_s=22, key_w=26, key_space=44,
                      key_lctrl=224, key_lshift=225, key_rctrl=228, key_rshift=229;
-inline constexpr int key_p=19;
-struct LensAdjustment {double focal_steps{},projection_steps{};};
+inline constexpr int key_i=12, key_o=18, key_p=19;
+// The lens a player looks through: their own (focal length, projection) or, at a camera's finder, that camera's
+// (focal length, aperture, focus).
+struct LensAdjustment {double focal_steps{},projection_steps{},iris_steps{},focus_steps{};};
 inline constexpr int pad_left_x=1, pad_left_y=2, pad_right_x=3, pad_right_y=4;   // index in PadState
 inline constexpr int pad_button_south=0, pad_button_west=2, pad_button_left_stick=7;
 // Action flags; sprint and jump as Walk / Collide's walk reads them, crouch and bend as its posture codes.

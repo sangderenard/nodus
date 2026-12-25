@@ -280,6 +280,9 @@ public:
             if(signals::key_held(keys,signals::key_p) && !signals::key_held(keys_,signals::key_p)) {
                 lens_.projection_steps+=1.;lens_pending_=true;
             }
+            const double way=signals::key_held(keys,signals::key_lshift)||signals::key_held(keys,signals::key_rshift)?-1.:1.;
+            for(const auto& [key,steps]:{std::pair{signals::key_i,&lens_.iris_steps},std::pair{signals::key_o,&lens_.focus_steps}})
+                if(signals::key_held(keys,key) && !signals::key_held(keys_,key)) {*steps+=way;lens_pending_=true;}
             keys_=keys;
             const bool collect=signals::key_held(keys_,signals::key_e);
             if (collect && !collect_) pending_collect_=true;
