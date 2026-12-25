@@ -16,12 +16,15 @@ struct FieldText { std::string name, storage; uint64_t count, itemsize, offset; 
 struct ObjectText { std::string identity; std::vector<FieldText> fields; uint64_t bytes = 0; };   // no identity: no class
 struct Group {                                // what is to be fused; indices as in Plan
     std::vector<fs::path> sources;            // the different rows
-    std::vector<int32_t> rows;                // each row's source
+    std::vector<int32_t> rows;                // each row's source; -1: it is called as built, by its name in `built`
+    std::vector<std::string> built;
     std::vector<Cable> cables;
     std::vector<Step> steps;
     std::vector<Pin> pins;
     std::vector<PortText> ports;
     std::vector<ObjectText> objects;          // one per table, in the order the steps name them
+    std::vector<Gate> gates;
+    std::vector<int32_t> keeps;               // one per table
     int32_t tables = 0;
     std::string label;
 };
@@ -133,11 +136,24 @@ inline std::string source_of(const Group& g, const fs::path& repo, std::string& 
     }
     std::ostringstream p;
     p << "namespace {\nusing namespace nodus::fused;\nconst Row kRows[] = {";
-    for (const int32_t r : g.rows) p << "{row_" << r << "::create_tool_" << r << ", row_" << r << "::destroy_tool_" << r << "}, ";
+    for (size_t i = 0; i < g.rows.size(); ++i) {
+        const int32_t r = g.rows[i];
+        if (r < 0) p << "{nullptr, nullptr, " << quoted(g.built[i]) << "}, ";
+        else p << "{row_" << r << "::create_tool_" << r << ", row_" << r << "::destroy_tool_" << r << "}, ";
+    }
     p << "};\nconst Cable kCables[] = {";
-    for (const auto& c : g.cables) p << "{" << c.port << ", " << c.bytes << "u, " << c.slots << "u, " << c.carries << "}, ";
+    for (const auto& c : g.cables) {
+        p << "{" << c.port << ", " << c.bytes << "u, " << c.slots << "u, " << c.carries;
+        if (c.keep || c.does) p << ", " << c.keep << "u, " << c.does;
+        p << "}, ";
+    }
+    if (g.cables.empty()) p << "{}";
     p << "};\nconst Step kSteps[] = {";
-    for (const auto& s : g.steps) p << "{" << s.table << ", Do(" << int(s.what) << "), " << s.a << "}, ";
+    for (const auto& s : g.steps) {
+        p << "{" << s.table << ", Do(" << int(s.what) << "), " << s.a;
+        if (s.what == Do::In) p << ", " << s.empty;
+        p << "}, ";
+    }
     p << "};\nconst Pin kPins[] = {";
     for (const auto& x : g.pins) p << "{" << x.row << ", " << x.port << ", " << x.cable << ", " << (x.output ? "true" : "false") << "}, ";
     if (g.pins.empty()) p << "{}";
@@ -161,6 +177,11 @@ inline std::string source_of(const Group& g, const fs::path& repo, std::string& 
         else p << "{" << quoted(x.identity) << ", kFields + " << first << ", " << x.fields.size() << ", " << x.bytes << "u}, ";
         first += x.fields.size();
     }
+    p << "};\nconst Gate kGates[] = {";
+    for (const auto& x : g.gates) p << "{" << x.table << ", " << x.row << ", " << x.port << ", " << x.empty << "}, ";
+    if (g.gates.empty()) p << "{}";
+    p << "};\nconst int32_t kKeeps[] = {";
+    for (int32_t t = 0; t < g.tables; ++t) p << (size_t(t) < g.keeps.size() ? g.keeps[size_t(t)] : 0) << ", ";
     p << "};\n";
     const std::string body = o.str() + p.str();
     // The name follows from what is inside: FNV-1a over the text.
@@ -170,7 +191,7 @@ inline std::string source_of(const Group& g, const fs::path& repo, std::string& 
     id = std::string("nodus.fused.") + hex;
     std::ostringstream e;
     e << "const Plan kPlan{" << quoted(id) << ", " << quoted(g.label) << ", kRows, " << g.rows.size() << ", kCables, " << g.cables.size() << ", kSteps, " << g.steps.size()
-      << ", kPins, " << g.pins.size() << ", kPorts, " << g.ports.size() << ", " << g.tables << ", kObjects};\n}  // namespace\n"
+      << ", kPins, " << g.pins.size() << ", kPorts, " << g.ports.size() << ", " << g.tables << ", kObjects, kGates, " << g.gates.size() << ", kKeeps};\n}  // namespace\n"
       << "extern \"C\" NODUS_PLUGIN_EXPORT ITool* create_tool() { return new nodus::fused::FusedRow(kPlan); }\n"
       << "extern \"C\" NODUS_PLUGIN_EXPORT void destroy_tool(ITool* t) { delete t; }\n"
       << "extern \"C\" NODUS_PLUGIN_EXPORT const char* plugin_source_path() { return __FILE__; }\n";
@@ -187,19 +208,58 @@ inline bool write_states(const std::vector<std::vector<uint8_t>>& all, const std
     for (const auto& one : objects) { const uint64_t n = one.size(); good = good && out.write(&n, sizeof(n)) && (!n || out.write(one.data(), one.size())); }
     return good;
 }
+// The two parts after them: which tables these were, as the caller wrote it, and what waits in each inside cable, packets
+// end to end.
+inline bool write_members(const std::vector<uint8_t>& members, const std::vector<std::vector<uint8_t>>& waiting, const std::vector<Cable>& cables, OutputArchive& out) {
+    if (waiting.size() != cables.size()) return false;
+    const uint64_t head[2] = {kMembersMagic, members.size()}, next[2] = {kWaitingMagic, waiting.size()};
+    bool good = out.write(head, sizeof(head)) && (members.empty() || out.write(members.data(), members.size())) && out.write(next, sizeof(next));
+    for (size_t c = 0; c < waiting.size(); ++c) {
+        const uint64_t n = cables[c].bytes ? waiting[c].size() / cables[c].bytes : 0;
+        good = good && out.write(&n, sizeof(n)) && (!n || out.write(waiting[c].data(), size_t(n) * cables[c].bytes));
+    }
+    return good;
+}
 // The same read back: what each row and each table's object is set to now. False when the bytes are not that.
-inline bool read_states(const uint8_t* at, size_t size, std::vector<std::vector<uint8_t>>& all, std::vector<std::vector<uint8_t>>& objects) {
+// `members`: which tables these were, when that is asked for and is there.
+inline bool read_states(const uint8_t* at, size_t size, std::vector<std::vector<uint8_t>>& all, std::vector<std::vector<uint8_t>>& objects,
+                        std::vector<uint8_t>* members = nullptr) {
     size_t i = 0;
     const auto u64 = [&](uint64_t& v) { if (size - i < 8) return false; std::memcpy(&v, at + i, 8); i += 8; return true; };
     const auto list = [&](uint64_t magic, std::vector<std::vector<uint8_t>>& out) {
         uint64_t m = 0, n = 0;
-        if (!u64(m) || m != magic || !u64(n) || n > 4096) return false;
+        if (!u64(m) || m != magic || !u64(n) || n > 65536) return false;
         out.resize(size_t(n));
         for (auto& one : out) { uint64_t b = 0; if (!u64(b) || b > size - i) return false; one.assign(at + i, at + i + b); i += size_t(b); }
         return true;
     };
     all.clear(); objects.clear();
     if (!at || !list(kStateMagic, all)) return false;
-    return i == size || list(kObjectsMagic, objects);
+    if (i == size) return true;
+    if (!list(kObjectsMagic, objects)) return false;
+    uint64_t magic = 0, n = 0;
+    if (i == size || !members) return true;
+    if (!u64(magic) || magic != kMembersMagic || !u64(n) || n > size - i) return false;
+    members->assign(at + i, at + i + n);
+    i += size_t(n);
+    return true;
+}
+// What waits, of a state that has its members: each inside cable's packets end to end. The packet sizes are the plan's.
+inline bool read_waiting(const uint8_t* at, size_t size, const std::vector<Cable>& cables, std::vector<std::vector<uint8_t>>& waiting) {
+    std::vector<std::vector<uint8_t>> rows, objects;
+    std::vector<uint8_t> members;
+    MemoryOutputArchive before;
+    if (!read_states(at, size, rows, objects, &members) || !write_states(rows, objects, before)) return false;
+    size_t i = before.bytes.size() + 16 + members.size();
+    const auto u64 = [&](uint64_t& v) { if (i > size || size - i < 8) return false; std::memcpy(&v, at + i, 8); i += 8; return true; };
+    uint64_t magic = 0, n = 0;
+    if (!u64(magic) || magic != kWaitingMagic || !u64(n) || n != cables.size()) return false;
+    waiting.assign(cables.size(), {});
+    for (size_t c = 0; c < cables.size(); ++c) {
+        if (!u64(n) || n > cables[c].slots || n * cables[c].bytes > size - i) return false;
+        waiting[c].assign(at + i, at + i + size_t(n) * cables[c].bytes);
+        i += size_t(n) * cables[c].bytes;
+    }
+    return true;
 }
 }  // namespace nodus::fused

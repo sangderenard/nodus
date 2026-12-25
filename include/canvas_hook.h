@@ -114,6 +114,19 @@ enum class Op : uint32_t {
     // After the result, UTF-8 text: why it was refused; for a = -1 a line a copy: name, stage, libraries, done, built
     // from source, child, process id, link port, graph seen, and why it was refused.
     CopyInstance = 23,
+    // Root hook: tables compiled into one row where they are, and back (nodus_headless_fuse_group). data = (int32 canvas,
+    // int32 table) pairs, a canvas its place in a TimingSnapshot; table -1: every table of that canvas and those below it;
+    // none: every table there is. The one row is laid in the deepest canvas that holds them all.
+    //   b = 0 text: the checkout; a = nodus_headless_fuse_group's flags. value = how many tables its source has; the text
+    //         after: the source's path on the first line, then what is in it, then each table left out and why, a line each.
+    //         Compile it with nodus_row_build, outside the house's ticks.
+    //   b = 1 text: the checkout and the built library, a line each; a = the same flags: laid, cabled in, the tables
+    //         stopped. value = the new table; the text after: its canvas's place, then what was done.
+    //   b = 2 data = one pair: that table is taken apart again. value 1.
+    //   b = 3 changes nothing: value = how many such tables run. The text after, a line each: canvas, table, how many
+    //         tables it stands for, its name.
+    // After a refusal, UTF-8 text: why.
+    FuseGroup = 24,
 };
 // In table requests, module -1 is the table whose edge carried the request to the hook port: a row asks about its own
 // table without knowing its index. A TimingSnapshot request is independent of this field.

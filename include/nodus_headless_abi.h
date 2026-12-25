@@ -305,14 +305,25 @@ NODUS_HEADLESS_API int32_t nodus_headless_set_shift_route(NodusHeadlessGraph* g,
 // the cables that leave the group move to the new table's ports, contracts and all. The old tables are paused and kept, so
 // nodus_headless_unfuse_tables puts everything back. `library`: null builds it here, which takes as long as a compile; or
 // a library of the same group built beforehand, from the source nodus_headless_fuse_source wrote.
-// A group that would not behave the same is refused with why: rows that hold a canvas, steer the table's flow, or use the
-// table's object, cables among them that wait, thin out or drop, tables of different run settings, a source that is no
-// longer what the running row was built from.
+// What a table or a cable does beyond carrying is stitched into the one row. A group that would not behave the same is
+// refused with why: a row that holds a canvas or runs in a process of its own, a cable that thins out by a rule the one
+// row has no words for, tables of different run settings, a source that is no longer what the running row was built from.
 NODUS_HEADLESS_API int32_t nodus_headless_fuse_source(NodusHeadlessGraph* g, const int32_t* modules, int32_t count, const char* repo,
                                                       char* out_source, int32_t capacity, char* error, int32_t error_capacity);
 NODUS_HEADLESS_API int32_t nodus_headless_fuse_tables(NodusHeadlessGraph* g, const int32_t* modules, int32_t count, const char* repo,
                                                       const char* library, char* error, int32_t error_capacity);
 NODUS_HEADLESS_API int32_t nodus_headless_unfuse_tables(NodusHeadlessGraph* g, int32_t fused);
+// The same for tables of `g` and of the canvases its rows hold: modules[i] of canvases[i] (canvases null: all of `g`), or,
+// with count 0, every table from `g` down. The canvases' tables stand still while it is done, and what waits in the cables
+// goes with them, in and, when they are taken apart, out again. flags: 1 force, tables whose run settings, guards or
+// thinned-out cables differ are taken as the one row runs them; 2 fit, a table that cannot be in one is left out and runs
+// on, and `said` names each and why, a line each. A canvas row all of whose tables went is stopped with them.
+// fuse_group_source: how many tables are in the source it wrote, 0 with why. fuse_group: the new table's index, -1 with why.
+NODUS_HEADLESS_API int32_t nodus_headless_fuse_group_source(NodusHeadlessGraph* g, NodusHeadlessGraph* const* canvases, const int32_t* modules,
+                                                            int32_t count, const char* repo, int32_t flags, char* out_source, int32_t capacity,
+                                                            char* said, int32_t said_capacity);
+NODUS_HEADLESS_API int32_t nodus_headless_fuse_group(NodusHeadlessGraph* g, NodusHeadlessGraph* const* canvases, const int32_t* modules, int32_t count,
+                                                     const char* repo, const char* library, int32_t flags, char* error, int32_t error_capacity);
 // Kits (include/kit_records.h): a group of tables of one canvas, compiled as one row as above, that the instance at the far
 // end of `link_id` lays and runs as a table of its own. `link_id` is a link this instance offers over a hub, whose far end
 // is cabled to a row worker (nodus_headless_offer_rows): the kit's source travels there and is built for that processor.
