@@ -46,6 +46,7 @@ constexpr double view_with_light_packet = -7.;
 constexpr double clear_override_packet = -9.;
 constexpr double light_influence_threshold = 1e-5;
 constexpr std::size_t light_view_header = 10;
+constexpr double finder_step = .35;          // metres from it that leave a finder
 constexpr std::size_t camera_controls = 5;   // lens, focus, iris, back, finder
 constexpr int live_view_flag = 16;          // interactive feeds can carry sparse light indices
 constexpr int posed_view_flag = 8;           // the pose fiber also carries the rendered matrices for this request
@@ -973,6 +974,10 @@ private:
         if (display_live_ && walker_ && (!s_.independent_bake || live_view_pending_) && lens_fov_ > 0 && !frame_due_ && phong_views_.empty()) {
             const auto [eye,heading] = *walker_;
             const auto [width,height,exposure] = display_;
+            // Whoever looks through a camera's finder has left it when they step away from where they did so.
+            if (!selected_) finder_from_.reset();
+            else if (!finder_from_) finder_from_ = eye;
+            else if (std::hypot(eye[0]-(*finder_from_)[0],eye[2]-(*finder_from_)[2]) > finder_step) adjust(4,-1);
             const double aspect = width/height;
             const auto poses = s_.sampled_visibility && sampled_on_ ? std::span<const RackMat>(walker_poses_)
                                                                      : std::span<const RackMat>{};
@@ -1235,6 +1240,7 @@ private:
     std::vector<std::array<std::int64_t,4>> head_detents_;
     std::vector<std::vector<double>> head_poses_;
     std::optional<std::size_t> selected_;
+    std::optional<Vec> finder_from_;                 // where the walker stood when they put their eye to that head's finder
     std::vector<double> head_pose_;
     double lens_fov_{};
     double player_focal_mm_=panorama::player_focal_mm;

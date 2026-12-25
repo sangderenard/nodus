@@ -283,6 +283,43 @@ void native_player_lens() {
     assert(decoded && decoded->plan.player_focal_mm==21. && decoded->plan.player_projection==view.plan.player_projection);
 }
 
+// A camera's finder is looked through until its button is pressed again or whoever looks steps away from it. Turning on
+// the spot stays in it, so its lens can be set; the camera's lens is not the walker's.
+void finder_way_out() {
+    auto camera=std::unique_ptr<ITool>(make_rack_camera());
+    CameraRackSetup settings;
+    settings.instances=1;settings.group_members={0};settings.group_defaults={true};
+    settings.lens_fov=55.;settings.has_phong=true;
+    settings.optics_shape={1,1,1,1};
+    settings.optics_profiles={{50.,2.,2.,.036,.024,.05128,.0125,1.}};
+    settings.heads={{5.,1.,5.,0.,0.,-1.}};
+    load(*camera,settings);
+    Ports c;
+    c.available[3]=c.available[14]=c.available[18]=true;
+    c.tensor(13,{double(camera_order::guidance),0.});
+    c.input(10,NodusShellDisplayInfo{1280,720,1,1,60.});
+    c.tensor(4,{5.,1.,5.,0.,0.,-1.,0.});
+    const auto look=[&](double x,double heading) {
+        c.tensor(11,{x,0.,0.,std::sin(heading),0.,std::cos(heading)});
+        c.run(*camera);
+        c.run(*camera);
+        while (!c.outputs[18].empty()) c.take<FrameOrder>(18);
+        return latest(c,3).plan;
+    };
+    const auto press=[&] { c.tensor(13,{double(camera_order::head),0.}); };
+    assert(look(0.,0.).eye[0]==0.);
+    press();
+    assert(look(0.,0.).eye[0]==5.);
+    const auto turned=look(.1,1.);
+    assert(turned.eye[0]==5. && turned.optics);
+    const auto away=look(.6,1.);
+    assert(away.eye[0]==.6 && !away.optics && away.fov==55.);
+    press();                                   // from here, and out again by the button
+    assert(look(.6,1.).eye[0]==5.);
+    press();
+    assert(look(.6,1.).eye[0]==.6);
+}
+
 void navigation_geometry_backup() {
     auto camera=std::unique_ptr<ITool>(make_rack_camera());
     CameraRackSetup settings;settings.instances=1;settings.group_members={0};settings.group_defaults={true};settings.navigation_pose_ids={1,3};
@@ -313,6 +350,7 @@ void navigation_geometry_backup() {
 int main() {
     inventory_camera();
     native_player_lens();
+    finder_way_out();
     navigation_geometry_backup();
     cable_visibility();
     joined_faces();
