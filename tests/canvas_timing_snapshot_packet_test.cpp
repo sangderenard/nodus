@@ -105,6 +105,13 @@ int main() {
           told.edge_readings[0].tensor && !told.edge_readings[0].joined && told.edge_readings[0].empty == 4);
     CHECK(told.wire_readings.size() == 1 && told.wire_readings[0].joined && told.canvas_meter_ns[0] == 77 && told.tensor_ns == 21.5);
     for (size_t n = 0; n < bytes.size(); ++n) CHECK(!decode_timing_snapshot(bytes.data(), n, answered, told));
+    // Which loan the readings are of ends the record, for whoever asks.
+    const auto of_loan = timing_request(6, true, true, false, true);
+    CHECK(parse(of_loan.data(), of_loan.size(), h, text, data) && h.row == 2 && valid_timing_request(h));
+    plain.header.flags |= timing_loan; plain.loan = 3;
+    CHECK(encode_timing_snapshot({kResultMagic, uint32_t(Op::TimingSnapshot), 1, 1, 1}, plain, bytes));
+    CHECK(decode_timing_snapshot(bytes.data(), bytes.size(), answered, told) && told.loan == 3);
+    for (size_t n = 0; n < bytes.size(); ++n) CHECK(!decode_timing_snapshot(bytes.data(), n, answered, told));
     std::puts("TimingSnapshot packet round-trip and rejection checks passed");
     return 0;
 }

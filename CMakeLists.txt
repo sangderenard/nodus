@@ -850,6 +850,12 @@ add_executable(graph_peer_test tests/graph_peer_test.cpp)
 target_include_directories(graph_peer_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(graph_peer_test PRIVATE nodus_headless nodus_tensor_core ${NODUS_LINK_LIBS})
 target_compile_features(graph_peer_test PUBLIC cxx_std_20)
+# What a graph lets the tuner at the other end of a link do (include/graph_tuning.h).
+add_executable(graph_tuning_test tests/graph_tuning_test.cpp)
+target_include_directories(graph_tuning_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(graph_tuning_test PRIVATE nodus_headless nodus_tensor_core ${NODUS_LINK_LIBS})
+target_compile_features(graph_tuning_test PUBLIC cxx_std_20)
+add_test(NAME graph_tuning_test COMMAND graph_tuning_test ${CMAKE_CURRENT_BINARY_DIR}/graph-tuning-test)
 # A worker at the far end of a cable that is a link of its own (nodus_headless_cross_cable, nodus_headless_offer_worker).
 add_library(scale_law MODULE tests/fixtures/scale_law.cpp)
 set_target_properties(scale_law PROPERTIES PREFIX "")
@@ -1208,7 +1214,7 @@ add_test(NAME graph_solver_test COMMAND graph_solver_test)
 # The graph solver's own canvas, linked to the running house (tools/graph_solve/graph_solve.cpp).
 add_executable(nodus_graph_solve tools/graph_solve/graph_solve.cpp)
 target_include_directories(nodus_graph_solve PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
-target_link_libraries(nodus_graph_solve PRIVATE nodus_headless nodus_tensor_core canvas_tables_static)
+target_link_libraries(nodus_graph_solve PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
 target_compile_features(nodus_graph_solve PUBLIC cxx_std_20)
 target_compile_definitions(nodus_graph_solve PRIVATE NOMINMAX)
 

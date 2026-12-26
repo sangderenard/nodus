@@ -103,6 +103,7 @@ struct EdgeBinding {
 } // namespace
 
 struct InstanceCopy;                                                // nodus_headless_copy.inl
+struct InstanceKit;                                                 // nodus_headless_tuning.inl
 struct CanvasLook;                                                  // what a canvas last said of itself, below
 static void copy_seen(struct NodusHeadlessGraph* top, const std::string& name);
 
@@ -223,6 +224,9 @@ struct NodusHeadlessGraph {
     std::vector<nodus::canvas_hook::TimingUnit> units;         // the fused tables as a reading gives them (see_units)
     struct Still { NodusHeadlessGraph* canvas; int32_t module; std::string label; };
     std::vector<Still> held_still;       // tables standing still while the keeper times (FuseGroup b = 7): let go before a save
+    std::vector<Still> held_for_tuning;  // tables standing still while another instance tunes a copy of this graph (nodus_headless_tuning.inl)
+    std::chrono::steady_clock::time_point tuning_hold_until{};
+    std::shared_ptr<InstanceKit> instance_kit;      // the full kit another instance asked for, while it takes it
     uint64_t fuse_epoch = 0;             // how often its tables, rows or cables were changed, by whoever asked (FuseGroup b = 4)
     bool policy_trial = false;
     // At the top of a tree: rows being replaced by another version (canvas_hook.h ReplaceRows), and how the last went.
@@ -2157,7 +2161,7 @@ extern "C" int32_t nodus_headless_union_file(NodusHeadlessGraph* g, const char* 
     return headless_load_impl(g, path, true);
 }
 
-namespace { bool end_policy_trial(NodusHeadlessGraph* g); }
+namespace { bool end_policy_trial(NodusHeadlessGraph* g); void end_tuning_hold(NodusHeadlessGraph* g); }
 
 // Tables that stood still while the canvas timed itself go on. One whose place another table has now is left alone.
 static void let_go(NodusHeadlessGraph* g) {
@@ -2170,6 +2174,7 @@ static void let_go(NodusHeadlessGraph* g) {
 extern "C" int32_t nodus_headless_save_file(NodusHeadlessGraph* g, const char* path) {
     if (!g || !g->ctx || !path) return 0;
     let_go(g);
+    end_tuning_hold(g);                                      // asked for again a few seconds later, if it is still wanted
     if (g->policy_trial && !end_policy_trial(g)) return 0;   // a change nobody kept is not saved
     // Collect trailer state first so a refusal leaves no file behind.
     struct OutPort { const std::string* name; const PortBinding* pb; int32_t is_output; };
@@ -5703,6 +5708,7 @@ extern "C" int32_t nodus_headless_set_shift_route(NodusHeadlessGraph* g, int32_t
 
 #include "nodus_headless_kits.inl"
 #include "nodus_headless_copy.inl"
+#include "nodus_headless_tuning.inl"
 namespace {
 
 int32_t run_hook_request(NodusHeadlessGraph* g, const nodus::canvas_hook::RequestHead& h, const std::string& text,
@@ -5810,6 +5816,11 @@ int32_t run_hook_request(NodusHeadlessGraph* g, const nodus::canvas_hook::Reques
     case Op::CopyInstance:
     case Op::FuseGroup:
         return -1;   // answered with what there is to say by answer_hook_request
+    case Op::InstanceKit:
+    case Op::Hold:
+        return -1;   // answered with what there is to say by answer_hook_request
+    case Op::Findings:
+        return -1;   // for the row that offers the tuning (tune_offer.cpp), not for the canvas
     case Op::GraphPage:
         return -1;   // answered with the reading by answer_hook_request
     case Op::MeterEdges:
@@ -5819,9 +5830,10 @@ int32_t run_hook_request(NodusHeadlessGraph* g, const nodus::canvas_hook::Reques
 }
 
 // One request's bytes run on the canvas and its result put on the hook port's result edge (destroyed if refused).
-// `waited`: a request for a reading that has waited for a busy canvas already.
+// `waited`: a request for a reading that has waited for a busy canvas already. `here`: the answer goes there instead, and
+// stays empty while a canvas is busy.
 void answer_hook_request(NodusHeadlessGraph* g, const char* name, const std::vector<uint8_t>& bytes,
-                         const NodusHeadlessGraph::LookWaiting* waited = nullptr) {
+                         const NodusHeadlessGraph::LookWaiting* waited = nullptr, std::vector<uint8_t>* here = nullptr) {
     nodus::canvas_hook::Result result;
     nodus::canvas_hook::RequestHead h;
     std::string text;
@@ -5844,6 +5856,7 @@ void answer_hook_request(NodusHeadlessGraph* g, const char* name, const std::vec
                 observed.snapshot.header.monotonic_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now().time_since_epoch()).count());
                 observed.canvas(g);
+                if (observed.busy && here) return;
                 if (observed.busy && (!waited || waited->tries < kLookTries)) {     // request now, read later
                     g->looks_waiting.push_back({name, bytes, observed.asked_ns, waited ? waited->tries + 1 : 1});
                     return;
@@ -5860,6 +5873,10 @@ void answer_hook_request(NodusHeadlessGraph* g, const char* name, const std::vec
                     observed.snapshot.header.flags |= nodus::canvas_hook::timing_clock;
                     observed.snapshot.ticks = g->tick_id;
                     observed.snapshot.asked_by = h.module;   // the table whose request this was (serve_hook_ports)
+                }
+                if (h.row == 2 && observed.meter) {
+                    observed.snapshot.header.flags |= nodus::canvas_hook::timing_loan;
+                    observed.snapshot.loan = observed.meter;
                 }
                 if (observed.snapshot.tables.size() <= size_t(INT32_MAX)) {
                     result.status = 1;
@@ -5907,6 +5924,13 @@ void answer_hook_request(NodusHeadlessGraph* g, const char* name, const std::vec
                 result.status = 1;
                 if (h.row >= 0 && h.row < result.value && !nodus::graph_peer::encode_peer(result, peer, payload)) payload.clear();
             }
+        } else if (h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::InstanceKit) || h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::Hold)) {
+            std::string said;
+            result.value = h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::Hold) ? run_hold_request(g, h, text, said) : run_instance_kit_request(g, h, text, said);
+            result.status = result.value >= 0 ? 1 : 0;
+            payload.resize(sizeof(result) + said.size());
+            std::memcpy(payload.data(), &result, sizeof(result));
+            if (!said.empty()) std::memcpy(payload.data() + sizeof(result), said.data(), said.size());
         } else if (h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::RowVersion)) {
             std::string said;
             result.value = row_version(g, text, std::max(h.a, 0), said);
@@ -5933,6 +5957,11 @@ void answer_hook_request(NodusHeadlessGraph* g, const char* name, const std::vec
     }
     const void* output_bytes = payload.empty() ? static_cast<const void*>(&result) : payload.data();
     const uint64_t output_size = payload.empty() ? sizeof(result) : payload.size();
+    if (here) {
+        const auto* first = static_cast<const uint8_t*>(output_bytes);
+        here->assign(first, first + output_size);
+        return;
+    }
     const uint64_t shape[1] = {output_size};
     const uint64_t out = nodus_tensor_create(NODUS_DTYPE_U8, 1, shape);
     if (!out) return;
@@ -5976,6 +6005,7 @@ void serve_hook_ports(NodusHeadlessGraph* g) {
         });
     serve_kits(g);
     serve_copies(g);
+    serve_tuning_hold(g);
     if (!g->looks_waiting.empty()) {
         const auto waiting = std::move(g->looks_waiting);
         g->looks_waiting.clear();
@@ -6073,6 +6103,15 @@ extern "C" int64_t nodus_headless_graph_policy(NodusHeadlessGraph* tree, const v
     const auto size = int64_t(sizeof(receipt) + settings.size());
     if (size <= capacity) std::memcpy(static_cast<uint8_t*>(out) + sizeof(receipt), settings.data(), settings.size());
     return size;
+}
+
+extern "C" int64_t nodus_headless_timing_reading(NodusHeadlessGraph* top, void* out, int64_t capacity) {
+    if (!top || !top->ctx || top->parent || capacity < 0 || (capacity && !out) || nodus_current_thread_runs_tables() ||
+        top->clock_running.load(std::memory_order_acquire) || !gp_canvas_wait_for_thread_manager(top->ctx)) return 0;
+    std::vector<uint8_t> bytes;
+    answer_hook_request(top, "", nodus::canvas_hook::timing_request(1, false, true), nullptr, &bytes);
+    if (!bytes.empty()) std::memcpy(out, bytes.data(), size_t(std::min<int64_t>(capacity, int64_t(bytes.size()))));
+    return int64_t(bytes.size());
 }
 
 extern "C" void nodus_headless_step_census(NodusHeadlessStepCensus* out) {

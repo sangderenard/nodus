@@ -1,21 +1,59 @@
 # The graph tuner
 
-A Nodus instance that makes another Nodus graph cheaper to run. It copies the graph's state, tries settings on the copy,
-and takes one to the running graph only when it is clearly better there, as a trial that undoes itself. The copy is the
-petri dish, the running graph the patient. It changes how a graph runs, never what its rows compute.
+A Nodus canvas instance whose whole work is to make another Nodus graph cheaper to run. It dials that graph, or is dialled by
+it, asks for its full kit, lays the kit in a child instance of its own, tunes the child, sends its findings back and shuts the
+child down. It changes how a graph runs, never what its rows compute.
 
-On the default branch since 2026-12-25 (owner: "I do want the tuner material folded in now it's doing very well"). It has not yet
-been near the house or a copy of it.
+The owner, 2026-12-25: "the tuner is a nodus canvas instance, and it can connect or be connected to, and when it connects it asks
+for the full kit, assembles the thing in a child instance of itself, and then optimizes that, and sends findings back to the
+optimizee and shuts down the test"; and "the tuning should also technically ask the tunee to pause for a while, which we should
+allow the game to let itself hold for optimization".
+
+On the default branch since that day ("I do want the tuner material folded in now it's doing very well"). It has not yet been near
+the house.
+
+## Letting a graph be tuned
+
+One row on one link (`nodus.tune.offer`, laid by `nodus_headless_offer_tuning`; the contract is `include/graph_tuning.h`). Without
+it nothing is let in. A native host does it when it is started, one of the first two and the third:
+
+    --open-link tuner:tuning:<port>:<key file>            it is dialled by the tuner
+    --keep-link tuner:<ws, wss or udp-dialer>:<host>:<port>:tuning:<key file>            it dials the tuner
+    --offer-tuning tuner:<never, asked or program>:<keep or report>:<longest hold, seconds>:<folder>
+
+- **Holding still.** While the child works the graph may stand still, so that the two do not measure one another. `never`: it is
+  not made to, and the child works a third of the time at most. `asked`: whenever the tuner asks. `program`: when the program in the
+  graph says so, U8 1 or 0 on the canvas port `tuner.may_hold`; a game gives its word when nobody is playing, and takes it back when
+  somebody comes. `tuner.held` says when it stands and when it goes on. A hold lasts a few seconds and is asked for again: a tuner
+  that dies leaves nothing standing. Links go on, so does whatever has the word. A save lets the graph go on first.
+- **Keeping.** With `report` what is found is only told. With `keep` a setting that proved better stays, if the tuner was started
+  with `--keep` too.
+- **The findings** come out of the canvas port `tuner.findings` as text and stay with the row, also in the saved canvas
+  (`nodus_headless_tuning_findings`): the answer, what it is worth on the graph and in the child, and the settings by table.
+- What the tuner cannot do is anything else. Every request is looked at: readings, settings of how tables run and only on trial,
+  the kit, the hold, the findings. The kit carries the graph's state and its built rows: the link's key goes only to a tuner that may
+  have them.
+
+## Running the tuner
+
+    nodus_graph_solve --nodus-root=<checkout> --module-library-root=<library> --out=<folder> --keep
+                      --keep-link=<ws, wss or udp-dialer>:<host>:<port>:tuning:<key file>       or --open-link=tuning:<port>:<key file>
+
+`--save=<canvas>` writes the tuner itself as a canvas for the native host; `--stand` keeps it searching again when a tick comes to cost
+something else; `--no-hold` does not ask the graph to stand still. It exits 0 when it has an answer, also when that is to leave the
+graph alone. Row libraries stay in `<folder>/child/rows` under their hash, so a second visit only fetches what changed. A graph on
+another processor or system is refused: its rows would not run here, and other timings would say nothing about it. The kit's
+rows are programs and the child runs them: tune graphs you would run yourself.
 
 ## A round
 
-1. **Copy.** Between two ticks the running graph writes its file with its state. That is all the graph is asked for, besides
-   one two-second look at its cables.
-2. **Is the copy like it?** Every cable has to carry as many packets on the untouched copy as on the graph. If one does not,
-   the copy is refused and nothing more is tried: what it shows would not hold.
-3. **Bursts.** A candidate is one short run of the copy: a process of its own at idle priority wakes the saved state, sets
-   the candidate, runs 8 ticks to settle and 36 that are measured, and ends. Between bursts nothing runs, for twice as long
-   as the burst took: a third of the time at most.
+1. **A look, then the kit.** One two-second look at the running graph's cables and tables. Then the kit: the state, written between
+   two ticks, and the row libraries, a megabyte at a time.
+2. **Is the child like it?** Every cable has to carry as many packets in the untouched child as in the graph. If one does not,
+   the child is refused and nothing more is tried: what it shows would not hold.
+3. **Bursts.** A candidate is one short run of the child, a process of its own at idle priority: it wakes the saved state, sets
+   the candidate, runs 8 ticks to settle and 36 that are measured, and stands still. The rest after a burst is twice its length,
+   or a tenth of it while the graph is held.
 4. **Search.** Every candidate is measured between two readings of the best so far. A state is the new best after at least
    three pairs, well clear of the readings' own noise. Four groups of states are bred apart; worse ones are let in now and
    then (temperature), what was learnt long ago counts for less (decay), and a group that gets nowhere starts again. When
@@ -24,7 +62,7 @@ been near the house or a copy of it.
 6. **Eight more pairs** against the untouched graph say what it is worth, sixteen when eight cannot settle it. Under 5 %, or under three times its own doubt,
    the graph is left alone.
 7. **Is the result as good?** A graph whose answers depend on time brings a check of its own. The sound network is listened
-   to on the copy, with and without the change.
+   to on the copy, with and without the change. This is done by the test programs; the instance has no such check yet.
 8. **The patient.** Four turns without and with the change on the running graph. A trial undoes itself after so many ticks
    even if the tuner is gone. It has to be better in all four and as good by the same check.
 
@@ -40,7 +78,7 @@ Cost = (milliseconds a tick + a tenth of the milliseconds of table work, on any 
 
 ## What it can turn
 
-| setting | on the copy | the standing row on a running graph |
+| setting | in a child | with `--direct` |
 |---|---|---|
 | a table's run mode: with the tick, on one thread, on its own | yes | yes |
 | how often a table on its own runs, or what it follows | yes | yes |
@@ -59,11 +97,13 @@ tick loses of it: 1 is a table the whole graph waits for, 0 one that nobody does
 ## Where its parts are
 
 - The search and the score: `module_library/source/tools/house/graph_solver.h`. No threads, files or clocks in it.
-- The standing instance: `tools/graph_solve` lays the solver row and its link as a small canvas; `--stand` keeps it searching
-  again when a tick comes to cost something else, `--yield` makes it wait for traffic, `--save` writes the canvas for the
-  native host. It works **on the running graph itself**.
-- The petri dish: `tests/clone_tuner.h` (copy, bursts, refusal, self-undoing turns). **It is in the test programs, not yet in
-  the instance.**
+- The tuner: `module_library/source/tools/house/graph_solver.cpp` is its row, with the round; `tools/graph_solve` lays that row and
+  its link as a small canvas, and is its child too (`--child`). `--direct` is the older way, every state tried on the running graph
+  over its policy port; the players' waits and the model still need it.
+- The graph's side: `module_library/source/tools/tune_offer.cpp` (what is let in), `src/headless/nodus_headless_tuning.inl` (the
+  kit and the hold), `tests/graph_tuning_test.cpp` (that it holds).
+- The trials: `tests/mock_network_test.cpp`; `solve:<nodus_graph_solve>` starts the real program beside a live graph.
+  `tests/clone_tuner.h` is the same round inside one test program, with checks of a graph's own results.
 - Settings go in as one change with one undo: `include/graph_policy.h`.
 
 ## What it cannot say

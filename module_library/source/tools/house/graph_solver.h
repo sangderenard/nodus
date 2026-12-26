@@ -9,6 +9,7 @@
 #include "row_batch.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <deque>
@@ -345,6 +346,29 @@ inline std::string broken(const Usual& before, const Usual& now) {
         if (double(p.r.refused) / now.all.ticks > 1.5 * before.refused[i] + .2)
             return now.all.tables[std::size_t(p.a)].name + " -> " + now.all.tables[std::size_t(p.b)].name;
     }
+    return {};
+}
+
+// Why a copy is no copy, or nothing: it has to have the graph's own tables, and every path of the graph's own has to carry about
+// as many packets a tick there. What is learnt on one that does not is worth nothing here. Links to other instances are not in a
+// copy: a path the graph has and the copy has not matters by what it carries.
+inline std::string unlike(const Reading& graph, const Reading& copy) {
+    if (graph.ticks <= 0 || copy.ticks <= 0) return "no ticks";
+    const auto own = [](const Reading& r) { std::size_t n = 0; while (n < r.tables.size() && !r.tables[n].inst) ++n; return n; };
+    if (own(graph) != own(copy)) return "it has " + std::to_string(own(copy)) + " tables and not " + std::to_string(own(graph));
+    for (std::size_t t = 0; t < own(graph); ++t)
+        if (graph.tables[t].name != copy.tables[t].name || graph.tables[t].canvas != copy.tables[t].canvas || graph.tables[t].module != copy.tables[t].module)
+            return "it has " + copy.tables[t].name + " for " + graph.tables[t].name;
+    const auto of_link = [](const Reading& r, int t) { return r.tables[std::size_t(t)].name.rfind("link ", 0) == 0; };     // such as the one this very reading came over
+    using Ends = std::array<int, 5>;
+    std::map<Ends, std::pair<double, double>> carried;      // by its ends, in the graph and in as many ticks of the copy
+    const auto each = [&](const Reading& r, const auto& count) { for (const auto& p : r.paths) if (!p.inst && !p.link && !of_link(r, p.a) && !of_link(r, p.b)) count(carried[Ends{p.canvas, p.a, p.from, p.b, p.to}], double(p.r.reads)); };
+    each(graph, [](auto& c, double n) { c.first += n; });
+    each(copy, [&](auto& c, double n) { c.second += n / copy.ticks * graph.ticks; });
+    for (const auto& [ends, n] : carried)
+        if (std::max(n.first, n.second) >= enough && std::min(n.first, n.second) < least_share * std::max(n.first, n.second))
+            return graph.tables[std::size_t(ends[1])].name + " -> " + graph.tables[std::size_t(ends[3])].name + " carries " + std::to_string(int(n.first)) +
+                   " packets, and " + std::to_string(int(n.second)) + " in the copy";
     return {};
 }
 
