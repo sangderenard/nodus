@@ -140,7 +140,27 @@ int main(int argc, char** argv) {
     run(.3, [] { return false; });
     const auto original = ask(hook::Op::FuseGroup, -1, 10, tuning::kOriginalTables);
     CHECK(original.r.status == 1 && original.r.value == 10 && !paused(one) && paused(still));
+    gp::Policy trial;
+    const auto current = ask(hook::Op::SetGraphPolicy, -1, -1, -1, "", gp::encode(trial));
+    gp::Receipt current_policy;
+    CHECK(current.r.status == 1 && current.said.size() >= sizeof(current_policy));
+    if (current.said.size() >= sizeof(current_policy))
+        std::memcpy(&current_policy, current.said.data(), sizeof(current_policy));
+    trial.head.command = uint32_t(gp::Command::apply);
+    trial.head.topology = current_policy.topology;
+    trial.head.trial_ticks = tuning::kLongestTrial;
+    gp::Table setting;
+    setting.canvas = 0; setting.module = one; setting.skip = 1;
+    trial.tables = {setting};
+    CHECK(ask(hook::Op::SetGraphPolicy, -1, -1, -1, "", gp::encode(trial)).r.status == 1);
+    const auto renewed = ask(hook::Op::FuseGroup, -1, 20, tuning::kOriginalTables);
+    CHECK(renewed.r.status == 1 && renewed.r.value == 20);
     CHECK(ask(hook::Op::FuseGroup, -1, 0, tuning::kOriginalTables).r.status == 1);
+    CHECK(ask(hook::Op::FuseGroup, -1, 10, tuning::kOriginalTables).r.status != 1);
+    gp::Policy revert;
+    revert.head.command = uint32_t(gp::Command::revert);
+    revert.head.topology = current_policy.topology;
+    CHECK(ask(hook::Op::SetGraphPolicy, -1, -1, -1, "", gp::encode(revert)).r.status == 1);
     held();
     const auto yes = ask(hook::Op::Hold, -1, 1000);
     CHECK(yes.r.status == 1 && yes.r.value == tuning::kLongestLease && paused(one) && paused(two));

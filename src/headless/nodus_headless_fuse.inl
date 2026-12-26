@@ -1154,7 +1154,8 @@ int32_t run_fuse_request(NodusHeadlessGraph* g, const std::vector<NodusHeadlessG
             g->tuning_original_link.clear();
             return 0;
         }
-        if (g->policy_trial || g->replacement.waiting) {
+        // Renewing a live lease leaves the tables alone, even during a policy trial.
+        if ((!tuning && g->policy_trial) || g->replacement.waiting) {
             said = "a change is on trial, or rows are being replaced";
             return -1;
         }
