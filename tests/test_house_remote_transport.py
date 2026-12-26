@@ -177,6 +177,12 @@ class RemoteTransportTest(unittest.TestCase):
                 self.assertEqual(post("/api/live/control",body)[0],202)
                 port,packet=fixture.published.pop();self.assertEqual(port,"playback_events")
                 self.assertEqual(struct.unpack("<II64s8dQ",packet)[-1],request_id)
+                # A slot of the inventory, 1 to 10, travels above the action flags; the finder's flag and a slot 11 do not.
+                self.assertEqual(post("/api/live/control",dict(body,control=[0.,0.,0.,0.,0.,0.,10*128+32.,1.]))[0],202)
+                self.assertEqual(struct.unpack("<II64s8dQ",fixture.published.pop()[1])[9],10*128+32.)
+                for flags in (64.,11*128.,128.5,-1.):
+                    self.assertEqual(post("/api/live/control",dict(body,control=[0.,0.,0.,0.,0.,0.,flags,1.]))[0],400)
+                self.assertFalse(fixture.published)
                 self.live_socket(fixture,server.server_port,dict(identity=identity,credential=credential,session=result["session"]),
                                  request_id,map_packet(request_id))
                 self.assertEqual(post("/api/live/leave",dict(body,ticket=123))[0],202)
@@ -210,7 +216,7 @@ class RemoteTransportTest(unittest.TestCase):
             opcode,camera=receive()
             self.assertEqual((opcode,camera[:4]),(2,b"CAM1"))
             self.assertEqual(struct.unpack("<4sI6d",camera)[1:],(1,7.,1.65,8.,0.,0.,1.))
-            send(2,struct.pack("<8d",1.,0.,3.,0.,0.,0.,0.,1.))
+            send(2,struct.pack("<8d",1.,0.,3.,0.,0.,0.,2*128.,1.))
             keyframe=struct.pack("<4sIIIQQQQQ",b"SGD1",1,1,0,5,0,0,0,0)
             with fixture.lock:
                 fixture.geometry_delivery.accept(keyframe);fixture.generation+=1;fixture.changed.notify_all()
@@ -220,7 +226,7 @@ class RemoteTransportTest(unittest.TestCase):
             while not fixture.published and time.monotonic()<deadline:time.sleep(.01)
             name,packet=fixture.published.pop()
             self.assertEqual(name,"playback_events")
-            self.assertEqual(struct.unpack("<II64s8dQ",packet)[3:],(1.,0.,3.,0.,0.,0.,0.,1.,session))
+            self.assertEqual(struct.unpack("<II64s8dQ",packet)[3:],(1.,0.,3.,0.,0.,0.,2*128.,1.,session))
             send(8,b"")
 
     def test_browser_volunteer_relays_only_native_grant_and_frame(self):

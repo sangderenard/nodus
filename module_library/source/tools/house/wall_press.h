@@ -1,7 +1,7 @@
 #pragma once
 // The wall press ("wall_press"): what the Room editor tool does with a wall of the house. With the tool in the hand, a pull
 // of the trigger aimed at a wall within reach starts it outward, and a use starts it back in; either one while a wall moves
-// stops it, and so does putting the tool away. Where the wall may go is the Room edit card's answer, asked through the card's
+// stops it, and so does putting the tool away. Whoever holds the tool may be at this house's window or in a browser. Where the wall may go is the Room edit card's answer, asked through the card's
 // asker (card_asker.h), one question at a time. The row moves the wall's parts (WalkEdit poses, to the walker) and tells the
 // ground what the wall's outer face pressed (GroundOrder::press_wall), when the house has a ground.
 //
@@ -9,9 +9,10 @@
 // the parts are sent their places again.
 //
 // Pins: 0 use ray in (InventoryPickupRay), 1 unclaimed use out (the same ray, when it was not for a wall), 2 trigger in
-// (AdmittedFire), 3 unclaimed fire out, 4 hand item in (int64: the item in the hand, from 1; 0 none), 5 aim in
-// (InventoryPickupRay: where the player looks from, and what is in the way), 6 ask out (CardAsk), 7 answer in (CardAnswer),
-// 8 walker edits out (WalkEdit), 9 ground order out (GroundOrder).
+// (AdmittedFire), 3 unclaimed fire out, 4 hands in (ActorHand: what each actor has in the hand), 5 aim in
+// (InventoryPickupRay: where the player here looks from, and what is in the way), 6 ask out (CardAsk), 7 answer in (CardAnswer),
+// 8 walker edits out (WalkEdit), 9 ground order out (GroundOrder), 10 actor use in (ActorUseRay: a use of any other
+// player's), 11 actor unclaimed use out, 12 occupants in (the House Map's state: a wall waits for whoever is in its way).
 #include "row_settings.h"
 
 #include <array>

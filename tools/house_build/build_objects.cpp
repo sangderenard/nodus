@@ -204,6 +204,32 @@ void lay_console_display(HouseBuild& h, const MapSeat& seat, int map_row, std::i
     }
 }
 
+// The map's register, to cable from; empty without one.
+std::string map_register(HouseBuild& h) {
+    if (!h.has("map_occupancy")) return {};
+    std::string circuit, board, chip;
+    auto map = h.lines_of("map_machine");
+    if (map.size() != 1 || !(map.front() >> std::quoted(circuit) >> std::quoted(board) >> std::quoted(chip)))
+        throw std::runtime_error("Invalid map machine");
+    return circuit + "/" + chip;
+}
+// The board the browser players' picture comes from; empty in a house that admits no live ones.
+std::string live_browser_source(HouseBuild& h) {
+    std::string source;
+    for (auto& rack : h.lines_of("map_compute_rack")) {
+        std::string name;
+        NodusHeadlessGraph* graph = nullptr;
+        if (rack >> std::quoted(name) && nodus_headless_find_place(h.top, ("@" + name + "/Browser preview source").c_str(), &graph) >= 0)
+            source = name + "/Browser preview source";
+    }
+    return h.has("map_avatar_pose") && h.has("map_walk_board") && h.has("map_joystick_reader") && h.pather_installed() ? source : "";
+}
+// Where everybody in the house stands, to a machine that must not move anything onto a player.
+void cable_occupants(HouseBuild& h, const std::string& to) {
+    if (const auto map = map_register(h); !map.empty() && h.has("map_avatar_pose"))
+        h.cable("@" + map + ".house_map:avatar state > " + to, "bytes 8 slots 4 type abstract-tensor dtype 2 empty skip");
+}
+
 void lay_house_map(HouseBuild& h) {
     if (!h.has("map_occupancy")) return;
     const auto seat = map_seat(h);
@@ -252,12 +278,8 @@ void lay_house_map(HouseBuild& h) {
         map_settings.hit_groups.push_back(group);
     }
     map_settings.circulation_enabled=h.has("map_avatar_circulation_law");
-    std::string browser_source;
-    for(auto& rack:h.lines_of("map_compute_rack")) {
-        std::string name;NodusHeadlessGraph* graph=nullptr;
-        if(rack>>std::quoted(name)&&nodus_headless_find_place(h.top,("@"+name+"/Browser preview source").c_str(),&graph)>=0)browser_source=name+"/Browser preview source";
-    }
-    map_settings.keyed_live_actors=!browser_source.empty()&&h.has("map_avatar_pose")&&h.has("map_walk_board")&&h.has("map_joystick_reader")&&h.pather_installed();
+    const auto browser_source=live_browser_source(h);
+    map_settings.keyed_live_actors=!browser_source.empty();
     if(map_settings.keyed_live_actors) {
         const auto& spawn=occupants[local];map_settings.keyed_spawn_eye=spawn.eye;
         std::int64_t room=0;
@@ -351,6 +373,7 @@ void lay_house_map(HouseBuild& h) {
            map.size()!=1 || !(map.front()>>std::quoted(circuit)>>std::quoted(board)>>std::quoted(chip)) ||
            rack.size()!=1 || !(rack.front()>>std::quoted(resident)>>std::quoted(projector)))
             throw std::runtime_error("Invalid avatar projector map machine");
+        h.split(circuit+"/"+chip,"house_map",{"avatar state"},8,true,true);
         h.cable("@"+circuit+"/"+chip+".house_map:avatar state > @Avatar Projector board.avatar_projector:occupants",
                 "bytes 8 slots 4 type abstract-tensor dtype 2 empty skip");
         h.cable("@Avatar Projector board.avatar_projector:occupant poses > @"+walker+".walk_collide:edits",
@@ -985,6 +1008,10 @@ void lay_inventory(HouseBuild& h) {
         h.cable("@" + io + ".game_controller:inventory order > @" + board + ".inventory:inventory_order",
                 "bytes " + std::to_string(sizeof(studio::machines::InventoryOrder)) + " slots 8 empty skip");
     }
+    // A browser player's: the map, which admits them, says which slot they chose, and when they have left.
+    if (const auto map = map_register(h); !map.empty() && !live_browser_source(h).empty())
+        h.cable("@" + map + ".house_map:inventory order > @" + board + ".inventory:inventory_order",
+                "bytes " + std::to_string(sizeof(studio::machines::InventoryOrder)) + " slots 32 empty skip");
     // The head's hotbar, on its stream (build_offices, laid before): whose slots it watches in, those slots out.
     if (h.has("map_native_head_peer")) {
         h.cable("@Native head hotbar.tcp_byte_stream:receive > @" + board + ".inventory:slots watched", "bytes 8 slots 4 empty skip");
@@ -1329,6 +1356,7 @@ void lay_wall_press(HouseBuild& h) {
     h.split(walker, "walk_collide", {"control aim"}, sizeof(InventoryPickupRay), false, true);
     h.cable("@" + walker + ".walk_collide:control aim > " + at + "aim", "bytes " + std::to_string(sizeof(InventoryPickupRay)) + " slots 8 empty skip");
     h.cable(at + "walker edits > @" + walker + ".walk_collide:edits", "bytes " + std::to_string(sizeof(WalkEdit)) + " slots 64 empty skip");
+    cable_occupants(h, at + "occupants");
     NodusHeadlessGraph* ground = nullptr;
     if (nodus_headless_find_place(h.top, "@Pond ground", &ground) >= 0)
         h.cable(at + "ground order > @Pond ground.pond_ground:orders", "bytes " + std::to_string(sizeof(GroundOrder)) + " slots 64 empty skip");
@@ -1354,31 +1382,37 @@ void lay_control_desk(HouseBuild& h) {
     const auto actor_inventory="@"+inventory+".inventory:actor pickup";
     const auto actor_return="@"+walker+".walk_collide:actor unclaimed use";
     // The ground is the hand's last taker before the walker's doors: with the shovel held, a use aimed at soil, at
-    // turf or at the pond's liner is the ground's, and any other goes on. The inventory tells it what is held, and
-    // passes it a pull of the trigger that fired nothing (the shovel's trigger fills).
+    // turf or at the pond's liner is the ground's, and any other goes on. The inventory tells it what each player holds,
+    // and passes it a pull of the trigger that fired nothing (the shovel's trigger fills). A use of a browser player's
+    // goes the same way on its own cable, which says whose it is.
     NodusHeadlessGraph* ground_canvas = nullptr;
     const bool ground = !walker.empty() && !inventory.empty() &&
                         nodus_headless_find_place(h.top, "@Pond ground", &ground_canvas) >= 0;
     // The wall press comes before it: with the Room editor held, a use or a pull aimed at a wall is the wall's.
     const auto fire_contract="bytes "+std::to_string(sizeof(studio::machines::AdmittedFire))+" slots 8 empty skip";
+    const auto hands_contract="bytes "+std::to_string(sizeof(studio::machines::ActorHand))+" slots 64 empty skip";
     std::string hand="@"+inventory+".inventory:";
     if (lays_wall_press(h)) {
         const std::string press=std::string("@")+kWallPress+".wall_press:";
-        if (ground) h.split(inventory,"inventory",{"selected item"},sizeof(std::int64_t),false,true);
-        h.cable(hand+"selected item > "+press+"hand item","bytes 8 slots 1 keep 1 empty skip");
+        if (ground) h.split(inventory,"inventory",{"hands"},sizeof(studio::machines::ActorHand),false,false);
+        h.cable(hand+"hands > "+press+"hands",hands_contract);
         h.cable(hand+"unclaimed use > "+press+"use ray",ray_contract+" empty skip");
         h.cable(hand+"unclaimed fire > "+press+"trigger",fire_contract);
+        if(actor_uses)h.cable(hand+"actor unclaimed use > "+press+"actor use ray",actor_contract);
         hand=press;
     }
     if (ground) {
         h.cable(hand+"unclaimed use > @Pond ground.pond_ground:use ray",ray_contract+" empty skip");
         h.cable("@Pond ground.pond_ground:unclaimed use > "+to_walker,ray_contract);
-        h.cable("@"+inventory+".inventory:selected item > @Pond ground.pond_ground:hand item","bytes 8 slots 1 keep 1 empty skip");
+        h.cable("@"+inventory+".inventory:hands > @Pond ground.pond_ground:hands",hands_contract);
         h.cable(hand+"unclaimed fire > @Pond ground.pond_ground:trigger",fire_contract);
+        if(actor_uses)h.cable(hand+"actor unclaimed use > @Pond ground.pond_ground:actor use ray",actor_contract);
+        cable_occupants(h,"@Pond ground.pond_ground:occupants");
+        hand="@Pond ground.pond_ground:";
     } else if (!walker.empty() && !inventory.empty())
         h.cable(hand+"unclaimed use > "+to_walker,ray_contract);
     if(actor_uses&&!inventory.empty())
-        h.cable("@"+inventory+".inventory:actor unclaimed use > "+actor_return,actor_contract);
+        h.cable(hand+"actor unclaimed use > "+actor_return,actor_contract);
     if(!inventory.empty()&&h.has("map_projectile_trigger")) {
         auto triggers=h.lines_of("map_projectile_trigger");
         std::string destination;

@@ -6,6 +6,8 @@
 #include "walk_world.h"
 #include "walk_signals.h"
 #include "vcr_capture.h"
+#include "inventory.h"
+#include "machine_signals.h"
 #include "tool_api.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 
@@ -67,7 +69,7 @@ public:
     int32_t learning_hit_pin() const {return live_use_pin()+1;}
     int32_t circulation_health_pin() const {return learning_hit_pin()+int32_t(learning_actors_.size());}
     int32_t keyed_pin() const {return circulation_health_pin()+((circulation_enabled_||keyed_live_actors_)?2:0);}
-    int32_t row_port_count() const override { return keyed_pin()+(keyed_live_actors_?2:0); }
+    int32_t row_port_count() const override { return keyed_pin()+(keyed_live_actors_?3:0); }
     ToolRowPort row_port(int32_t pin) const override {
         if (pin < pins) return {ToolPortKind::Argument,0.f,.5f,console_pins[pin],sizeof(std::int64_t)};
         if (pin == pins) return {ToolPortKind::Argument,0.f,.8f,"orders",sizeof(MapOrder)};
@@ -86,6 +88,7 @@ public:
         if(pin==pins+13)return {ToolPortKind::Argument,0.f,.95f,"live fire",sizeof(LiveFireIntent)};
         if(pin==pins+14)return {ToolPortKind::Argument,0.f,.96f,"confirmed avatar impact",sizeof(ConfirmedAvatarImpact)};
         if(pin==pins+15)return {ToolPortKind::Return,1.f,.96f,"avatar hit feedback",sizeof(AvatarHitFeedback)};
+        if(keyed_live_actors_&&pin==keyed_pin()+2)return {ToolPortKind::Return,1.f,.995f,"inventory order",sizeof(InventoryOrder)};
         if(keyed_live_actors_&&pin==keyed_pin()+1)return {ToolPortKind::Return,1.f,.99f,"recorded mode anchor",sizeof(RecordedModeAnchor)};
         if(keyed_live_actors_&&pin==keyed_pin())return {ToolPortKind::Return,1.f,.99f,"keyed actor camera",sizeof(MapActorMovement)};
         if(pin==live_use_pin())return {ToolPortKind::Argument,0.f,.97f,"live actor use",sizeof(LiveUseIntent)};
@@ -133,7 +136,8 @@ public:
                 }
                 const auto leaving=departing_actors_.find(order.identity);
                 const auto anchor=movement.keyed==2&&leaving!=departing_actors_.end()?leaving->second:0;
-                if(!ports.can_publish(ports.host,keyed_pin(),1)||(anchor&&!ports.can_publish(ports.host,keyed_pin()+1,1)))break;
+                if(!ports.can_publish(ports.host,keyed_pin(),1)||(anchor&&!ports.can_publish(ports.host,keyed_pin()+1,1))||
+                    (movement.keyed==2&&!order_room(ports)))break;
                 // The walker is returning a previously admitted action. Its
                 // physical endpoint precedes any later freeze or mode change.
                 column<std::int64_t>(o,"occupant_room")[slot]=order.a;
@@ -145,6 +149,7 @@ public:
                         const RecordedModeAnchor request{{anchor,movement.eye,int(order.a),1024,512,1},movement.direction};
                         if(!ports.publish(ports.host,keyed_pin()+1,&request,sizeof(request)))throw std::runtime_error("Cannot publish the accepted recorded-mode anchor");
                     }
+                    order_inventory(ports,slot,inventory_put_back);   // a tool goes back to where it is kept
                     keyed_actors_.erase(order.identity);departing_actors_.erase(order.identity);network_cameras_.erase(order.identity);
                 } else network_cameras_[order.identity]=movement;
                 movement_pending_.reset();
@@ -256,6 +261,16 @@ private:
     bool send_keyed(const ToolRowPortAccess& ports,const WalkEdit& edit) {
         return ports.publish(ports.host,circulation_health_pin()+1,&edit,sizeof(edit));
     }
+    // The inventory's orders: only this row knows which actor a browser player is.
+    bool order_room(const ToolRowPortAccess& ports) const {
+        const int pin=keyed_pin()+2;
+        return (ports.connected&&!ports.connected(ports.host,pin))||ports.can_publish(ports.host,pin,1);
+    }
+    void order_inventory(const ToolRowPortAccess& ports,std::int64_t actor,std::int64_t action,std::int64_t target=0) const {
+        const int pin=keyed_pin()+2;
+        const InventoryOrder order{0,actor,action,target};
+        if(!ports.connected||ports.connected(ports.host,pin))ports.publish(ports.host,pin,&order,sizeof(order));
+    }
     bool apply_keyed_event(const ToolTableObject& o,const ToolRowPortAccess& ports,const MapPlaybackEvent& event) {
         if(!ports.can_publish(ports.host,circulation_health_pin()+1,1))return false;
         if(event.kind==MapPlaybackEvent::live_leave) {
@@ -291,11 +306,18 @@ private:
             if(!send_keyed(ports,keyed_edit(WalkEdit::keyed_seat,seat)))return false;
             keyed_actors_.emplace(seat.identity,session);network_cameras_.erase(seat.identity);return true;
         }
-        const auto control=map_control(event);
-        if(!keyed_slot(o,control.identity)||keyed_actors_.at(control.identity)!=map_control_session(event))return true;
-        const auto& frame=control.control;
+        auto control=map_control(event);
+        const auto actor=keyed_slot(o,control.identity);
+        if(!actor||keyed_actors_.at(control.identity)!=map_control_session(event))return true;
+        auto& frame=control.control;
         if(!std::ranges::all_of(frame,[](double x){return std::isfinite(x);})||std::hypot(frame[0],frame[1])>1.000001||frame[7]!=1.||
-           frame[6]<0.||frame[6]>63.||std::floor(frame[6])!=frame[6])return true;
+           frame[6]<0.||frame[6]>=double((signals::player_slots+1)<<signals::player_slot_shift)||std::floor(frame[6])!=frame[6]||
+           (std::int64_t(frame[6])&signals::player_finder))return true;
+        if(const auto slot=std::int64_t(frame[6])>>signals::player_slot_shift) {
+            if(!order_room(ports))return false;
+            order_inventory(ports,std::int64_t(*actor),inventory_choose,slot-1);
+            frame[6]=double(std::int64_t(frame[6])&((std::int64_t{1}<<signals::player_slot_shift)-1));
+        }
         return send_keyed(ports,keyed_edit(WalkEdit::keyed_control,control));
     }
     std::optional<AdmittedUse> admit(const ToolTableObject& o,const MapUseCandidate& request) const {

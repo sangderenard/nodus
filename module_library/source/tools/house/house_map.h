@@ -6,6 +6,8 @@
 //  17: presented playback moves (validated MapOrder::occupant from the native playback row), 18: independent actor
 //  moves, 19: the local walker's accepted moves (MapOrder::occupant with the identity implicit in the map's local slot),
 //  20: the Avatar Projector's own copy of the state (F64 tensor), 21: the data dish's own copy.
+//  With live browser players, the last: the inventory orders of theirs (InventoryOrder: the slot a player chose, and what
+//  a player who leaves carries put back).
 #include "row_settings.h"
 #include "projectile_signals.h"
 #include "walk_signals.h"

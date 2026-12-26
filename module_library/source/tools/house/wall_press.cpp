@@ -4,6 +4,7 @@
 #include "card_asker.h"
 #include "house_map.h"
 #include "inventory.h"
+#include "occupant_places.h"
 #include "pond_ground.h"
 #include "tool_api.h"
 #include "walk_signals.h"
@@ -28,7 +29,8 @@ constexpr double kTolerance = 1e-7;
 constexpr double kAway = 1024.;         // the height of a part that is put away
 constexpr int kAcross = 8, kDeep = 6;   // the tiles of the raised soil
 
-enum Pin : int { use_in, use_out, fire_in, fire_out, hand_in, aim_in, ask_out, answer_in, edits_out, ground_out, pins };
+enum Pin : int { use_in, use_out, fire_in, fire_out, hand_in, aim_in, ask_out, answer_in, edits_out, ground_out,
+                actor_use_in, actor_use_out, occupants_in, pins };
 using Pose = std::array<double, 16>;
 constexpr Pose kAsBuilt{1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.};
 
@@ -62,11 +64,14 @@ public:
         case use_out: return {ToolPortKind::Return, 1.f, .1f, "unclaimed use", sizeof(InventoryPickupRay)};
         case fire_in: return {ToolPortKind::Argument, 0.f, .3f, "trigger", sizeof(AdmittedFire)};
         case fire_out: return {ToolPortKind::Return, 1.f, .3f, "unclaimed fire", sizeof(AdmittedFire)};
-        case hand_in: return {ToolPortKind::Argument, 0.f, .5f, "hand item", sizeof(std::int64_t)};
+        case hand_in: return {ToolPortKind::Argument, 0.f, .5f, "hands", sizeof(ActorHand)};
         case aim_in: return {ToolPortKind::Argument, 0.f, .7f, "aim", sizeof(InventoryPickupRay)};
         case ask_out: return {ToolPortKind::Return, 1.f, .5f, "ask", sizeof(CardAsk)};
         case answer_in: return {ToolPortKind::Argument, 0.f, .9f, "answer", sizeof(CardAnswer)};
         case edits_out: return {ToolPortKind::Return, 1.f, .7f, "walker edits", sizeof(WalkEdit)};
+        case actor_use_in: return {ToolPortKind::Argument, 0.f, .2f, "actor use ray", sizeof(ActorUseRay)};
+        case actor_use_out: return {ToolPortKind::Return, 1.f, .2f, "actor unclaimed use", sizeof(ActorUseRay)};
+        case occupants_in: return {ToolPortKind::Argument, 0.f, .8f, "occupants", sizeof(std::uint64_t)};
         default: return {ToolPortKind::Return, 1.f, .9f, "ground order", sizeof(GroundOrder)};
         }
     }
@@ -80,16 +85,23 @@ public:
             for (std::size_t w = 0; w < s_.walls.size(); ++w) if (s_.walls[w].heave > 0.) place(w);
         }
         std::size_t used{};
-        for (std::int64_t item{}; ports.consume(ports.host, hand_in, &item, sizeof(item), &used);)
-            if (used == sizeof(item)) hand_ = item;
+        for (ActorHand hand{}; ports.consume(ports.host, hand_in, &hand, sizeof(hand), &used);)
+            if (used == sizeof(hand)) hands_.hear(hand);
+        for (std::uint64_t state{}; ports.consume(ports.host, occupants_in, &state, sizeof(state), &used);) {
+            if (used != sizeof(state)) continue;
+            if (auto places = occupant_places(state)) places_ = std::move(*places);
+            if (state) nodus_tensor_destroy(state);
+        }
         for (InventoryPickupRay aim{}; ports.consume(ports.host, aim_in, &aim, sizeof(aim), &used);)
             if (used == sizeof(aim)) aim_ = aim;
-        const bool held = s_.tool >= 0 && hand_ == s_.tool + 1;
-        if (!held) direction_ = 0;
+        const auto holds = [&](std::optional<std::uint64_t> actor) { return actor && s_.tool >= 0 && hands_.of(*actor) == s_.tool + 1; };
+        if (!holds(driver_)) direction_ = 0;
         // What is not a wall's goes on, whole and in order; while the next taker is full it waits on its cable here.
-        pass<InventoryPickupRay>(ports, use_in, use_out, [&](const auto& ray) { return held && pull(ray, -1); });
+        pass<InventoryPickupRay>(ports, use_in, use_out, [&](const auto& ray) { return holds(hands_.here()) && pull(ray, -1, hands_.here()); });
+        pass<ActorUseRay>(ports, actor_use_in, actor_use_out, [&](const auto& use) { return holds(use.actor) && pull(use.ray, -1, use.actor); });
         pass<AdmittedFire>(ports, fire_in, fire_out, [&](const auto& fire) {
-            return held && pull({fire.eye, fire.direction, aim_ ? aim_->reach : kReach, -1}, 1);
+            const bool here = hands_.here() == fire.actor;
+            return holds(fire.actor) && pull({fire.eye, fire.direction, here && aim_ ? aim_->reach : kReach, -1}, 1, fire.actor);
         });
         for (CardAnswer answer{}; ports.consume(ports.host, answer_in, &answer, sizeof(answer), &used);)
             if (used == sizeof(answer) && asked_ && asked_->ticket == answer.ticket) {
@@ -124,11 +136,12 @@ private:
     }
 
     // The tool was used on what `ray` meets: true when that was for a wall.
-    bool pull(const InventoryPickupRay& ray, int direction) {
+    bool pull(const InventoryPickupRay& ray, int direction, std::optional<std::uint64_t> actor) {
         if (direction_) { direction_ = 0; return true; }
         const auto wall = aimed(ray);
         if (!wall) return false;
         wall_ = *wall;
+        driver_ = actor;
         direction_ = direction;
         elapsed_ = 0.;
         return true;
@@ -157,13 +170,18 @@ private:
         return found;
     }
 
-    // The player stands where the wall is about to go.
+    // Somebody stands where the wall is about to go: the player here, by the newest aim, or any occupant of the map.
     bool in_the_way() const {
-        if (!aim_) return false;
+        return (aim_ && in_the_way(aim_->eye)) || std::ranges::any_of(places_, [&](std::array<double, 3> at) {
+            at[1] += WalkActor::eye_height;
+            return in_the_way(at);
+        });
+    }
+    bool in_the_way(const std::array<double, 3>& eye) const {
         const auto& wall = s_.walls[wall_];
         const auto a = std::size_t(wall.axis), across = 2 - a;
-        const double gap = (aim_->eye[a] - (wall.plane + wall.sign * wall.moved)) * direction_ * wall.sign;
-        const auto beside = [&](std::size_t k) { return aim_->eye[k] >= wall.low[k] - .25 && aim_->eye[k] <= wall.high[k] + .25; };
+        const double gap = (eye[a] - (wall.plane + wall.sign * wall.moved)) * direction_ * wall.sign;
+        const auto beside = [&](std::size_t k) { return eye[k] >= wall.low[k] - .25 && eye[k] <= wall.high[k] + .25; };
         return gap > 0. && gap <= kClearance && beside(1) && beside(across);
     }
 
@@ -291,7 +309,9 @@ private:
     std::map<int, std::vector<std::size_t>> walls_of_;   // by pose, the walls it goes with
     std::map<int, Pose> poses_;                          // what each moved part was last given
     std::set<int> due_;                                  // the parts whose place is still to be sent
-    std::int64_t hand_{};
+    ActorHands hands_;
+    std::vector<std::array<double, 3>> places_;          // the feet of everybody in the house
+    std::optional<std::uint64_t> driver_;                // who set the wall moving
     std::optional<InventoryPickupRay> aim_;
     int direction_{};                                    // 1 outward, -1 inward, 0 no wall moves
     std::size_t wall_{};                                 // the wall that moves
