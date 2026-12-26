@@ -31,8 +31,10 @@
 #include "../house_build/policy_port.h"
 #include "house/row_settings.h"
 #include "graph_policy.h"
+#include "nodus_shell_contract.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -98,10 +100,19 @@ bool burst(const std::string& canvas, const std::vector<std::uint8_t>& settings,
     const auto apart = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1 / rate));
     auto due = Clock::now();
     bool good = true;
+    // This is the copy's host, so it gives it what a host gives: the time, here as the copy's own ticks make it.
+    auto* clock = nodus::shell::find_port(g, nodus_shell_clock);
+    const std::int64_t began = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    std::uint64_t ran = 0;
+    const auto tick = [&] {
+        nodus::shell::give_clock(clock, began + std::int64_t(ran), ran);
+        ran += std::uint64_t(1e9 / rate);
+        good &= nodus_headless_step(g, 1 / rate) != 0;
+    };
     const auto step = [&] {
         std::this_thread::sleep_until(due);
         due = std::max(due + apart, Clock::now());
-        good &= nodus_headless_step(g, 1 / rate) != 0;
+        tick();
     };
     const auto look = [&] {
         std::vector<std::uint8_t> bytes(std::size_t(1) << 20);
@@ -113,7 +124,10 @@ bool burst(const std::string& canvas, const std::vector<std::uint8_t>& settings,
         good = false;
         return std::vector<std::uint8_t>{};
     };
-    for (int k = 0; k < settling; ++k) step();
+    // A long settling is run through as fast as it goes, and only its end at the graph's own pace.
+    for (int k = 0; k + 8 < settling; ++k) tick();
+    due = Clock::now();
+    for (int k = 0; k < std::min(settling, 8); ++k) step();
     good &= nodus_headless_meter_edges(g, ticks + 600, (label + ", child, measured").c_str()) >= 0;
     step();
     first = look();

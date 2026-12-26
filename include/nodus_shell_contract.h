@@ -123,4 +123,11 @@ inline NodusHeadlessGraph* find_port(NodusHeadlessGraph* tree, const char* name)
     return nullptr;
 }
 
+// What every host of a graph gives it before a step: the time. `ran` is how long this host has run it.
+inline void give_clock(NodusHeadlessGraph* port, std::int64_t unix_ns, std::uint64_t ran_ns) {
+    if (!port) return;
+    const NodusShellClock clock{unix_ns, ran_ns};
+    nodus_headless_canvas_port_publish(port, nodus_shell_clock, &clock, sizeof(clock));
+}
+
 }  // namespace nodus::shell

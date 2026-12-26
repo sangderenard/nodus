@@ -594,12 +594,9 @@ public:
         while (!stop_requested().load() && (o_.ticks < 0 || ticks_ < o_.ticks)) {
             if(gpu_port_ && !gpu_sent_ && gpu_.adapter[0])
                 gpu_sent_=nodus_headless_canvas_port_publish(gpu_port_,nodus_shell_gpu,&gpu_,sizeof(gpu_))!=0;
-            if(clock_port_) {
-                NodusShellClock clock{};
-                clock.unix_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-                clock.monotonic_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count();
-                nodus_headless_canvas_port_publish(clock_port_,nodus_shell_clock,&clock,sizeof(clock));
-            }
+            nodus::shell::give_clock(clock_port_,
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count(),
+                std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count()));
             if (!nodus_headless_step(g_, dt)) { std::fprintf(stderr, "nodus: native graph step failed\n"); failed_ = true; break; }
             ++ticks_;
             if (tuner_) see_tuner();

@@ -16,6 +16,7 @@
 #include <map>
 #include <random>
 #include <set>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -353,8 +354,12 @@ inline std::string broken(const Usual& before, const Usual& now) {
 // Why a copy is no copy, or nothing: it has to have the graph's own tables, and every path of the graph's own has to carry about
 // as many packets a tick there. What is learnt on one that does not is worth nothing here. Links to other instances are not in a
 // copy: a path the graph has and the copy has not matters by what it carries.
-inline std::string unlike(const Reading& graph, const Reading& copy) {
-    if (graph.ticks <= 0 || copy.ticks <= 0) return "no ticks";
+// `looks`: the graph read a few times. What a path carries there swings by itself, so the copy has to be within what was seen.
+inline std::string unlike(std::span<const Reading> looks, const Reading& copy) {
+    if (looks.empty()) return "nothing was seen of it";
+    const Reading& graph = looks.back();
+    for (const auto& l : looks) if (l.ticks <= 0) return "no ticks";
+    if (copy.ticks <= 0) return "no ticks";
     const auto own = [](const Reading& r) { std::size_t n = 0; while (n < r.tables.size() && !r.tables[n].inst) ++n; return n; };
     if (own(graph) != own(copy)) return "it has " + std::to_string(own(copy)) + " tables and not " + std::to_string(own(graph));
     for (std::size_t t = 0; t < own(graph); ++t)
@@ -362,16 +367,26 @@ inline std::string unlike(const Reading& graph, const Reading& copy) {
             return "it has " + copy.tables[t].name + " for " + graph.tables[t].name;
     const auto of_link = [](const Reading& r, int t) { return r.tables[std::size_t(t)].name.rfind("link ", 0) == 0; };     // such as the one this very reading came over
     using Ends = std::array<int, 5>;
-    std::map<Ends, std::pair<double, double>> carried;      // by its ends, in the graph and in as many ticks of the copy
-    const auto each = [&](const Reading& r, const auto& count) { for (const auto& p : r.paths) if (!p.inst && !p.link && !of_link(r, p.a) && !of_link(r, p.b)) count(carried[Ends{p.canvas, p.a, p.from, p.b, p.to}], double(p.r.reads)); };
-    each(graph, [](auto& c, double n) { c.first += n; });
-    each(copy, [&](auto& c, double n) { c.second += n / copy.ticks * graph.ticks; });
-    for (const auto& [ends, n] : carried)
-        if (std::max(n.first, n.second) >= enough && std::min(n.first, n.second) < least_share * std::max(n.first, n.second))
-            return graph.tables[std::size_t(ends[1])].name + " -> " + graph.tables[std::size_t(ends[3])].name + " carries " + std::to_string(int(n.first)) +
-                   " packets, and " + std::to_string(int(n.second)) + " in the copy";
+    std::map<Ends, std::vector<double>> carried;            // by its ends: in each look, and in the copy last, all in as many ticks as the newest look had
+    const auto each = [&](const Reading& r, std::size_t k) {
+        for (const auto& p : r.paths) if (!p.inst && !p.link && !of_link(r, p.a) && !of_link(r, p.b)) {
+            auto& c = carried[Ends{p.canvas, p.a, p.from, p.b, p.to}];
+            c.resize(looks.size() + 1);
+            c[k] += double(p.r.reads) / r.ticks * graph.ticks;
+        }
+    };
+    for (std::size_t k = 0; k < looks.size(); ++k) if (own(looks[k]) == own(graph)) each(looks[k], k);
+    each(copy, looks.size());
+    for (const auto& [ends, n] : carried) {
+        const auto [least, most] = std::minmax_element(n.begin(), n.end() - 1);
+        const double there = n.back();
+        if (std::max(*most, there) >= enough && (there < least_share * *least || there * least_share > *most))
+            return graph.tables[std::size_t(ends[1])].name + " -> " + graph.tables[std::size_t(ends[3])].name + " carries " + std::to_string(int(*least)) + " to " +
+                   std::to_string(int(*most)) + " packets, and " + std::to_string(int(there)) + " in the copy";
+    }
     return {};
 }
+inline std::string unlike(const Reading& graph, const Reading& copy) { return unlike(std::span<const Reading>(&graph, 1), copy); }
 
 // ---- the search --------------------------------------------------------------------------------------------------------
 // Settings in different places act on one another, so the best state is not reached by keeping whatever helped by itself.

@@ -218,7 +218,9 @@ private:
     int mending_{};                         // looks at a graph that still refuses what it did not before
     Usual first_usual_;                     // before any trial
     int fresh_{};                           // taken since the baseline began
-    int unsettled_{};                       // how often the copy was read again because it was still starting
+    std::vector<Reading> seen_;             // the newest looks at the graph, before it was copied,
+    int looks_{};                           // and how many it took
+    int settling_ = settles;                // ticks a burst of the copy runs before it is read
     int same_{};                            // trials in a row that failed over the same thing,
     std::string failed_;                    // and what it was
     std::vector<graph_view::Table> tables_; // the graph's, from its first reading
@@ -243,7 +245,7 @@ private:
         send(kind, policy::request(tag_, change));
     }
     // ---- the child ---------------------------------------------------------------------------------------------------
-    static constexpr int settling = 8, burst_ticks = 36, copies_usual = 5, settlings = 4, pairs = 4, spoilt = 3;
+    static constexpr int settles = 8, settles_most = 512, looks_least = 3, looks_most = 24, burst_ticks = 36, copies_usual = 5, pairs = 4, spoilt = 3;
     static constexpr double worth = .05, rests_for = 2;     // the least gain that is put on the running graph; a burst's rest, in its own lengths,
     static constexpr double matters = .01;                  // and the least part of the time a tick has: a graph with next to nothing to do is left alone
     static constexpr double held_rests_for = .1;            // and while the graph stands still
@@ -332,7 +334,7 @@ private:
         case Step::list: return kit(1, Kind::pieces);
         case Step::take: return kit(2, Kind::part, int(piece_), part_);
         case Step::thank: return kit(3, Kind::taken);
-        case Step::lay: phase_ = Phase::baseline; fresh_ = unsettled_ = 0; before_.clear(); hold_next_ = {}; return;
+        case Step::lay: phase_ = Phase::baseline; fresh_ = 0; settling_ = settles; before_.clear(); hold_next_ = {}; return;
         }
     }
     void assembled(Kind kind, const hook::Result& result, const std::vector<std::uint8_t>& b) {
@@ -341,8 +343,9 @@ private:
         if (kind == Kind::taken) { step_ = Step::lay; return; }
         if (result.status != 1) {
             // The last kit may still be on its way out over there.
-            if (kind == Kind::kit && ++refused_ < 20) { not_before_ = in(1); return; }
-            end("no kit: " + text);
+            if (kind == Kind::kit && ++refused_ < 90) { not_before_ = in(1); return; }
+            end("no kit: " + (text.empty() ? "step " + std::to_string(int(step_)) + ", piece " + std::to_string(piece_) + " part " + std::to_string(part_) + " was refused with " +
+                std::to_string(result.status) + " after " + std::to_string(refused_) + " tries: op " + std::to_string(result.op) + " value " + std::to_string(result.value) + " tag " + std::to_string(result.tag) + " of " + std::to_string(tag_) + ", " + std::to_string(b.size()) + " bytes" : text));
             return;
         }
         if (kind == Kind::kit) { step_ = Step::list; not_before_ = in(.1); return; }
@@ -438,7 +441,7 @@ private:
             nodus::exec::Program p;
             p.path = program_;
             p.working_dir = folder_;
-            p.arguments = {"--child=" + folder_ + "/copy.canvas", "--rows=" + folder_ + "/rows.list", "--settling=" + std::to_string(settling), "--ticks=" + std::to_string(burst_ticks), "--rate=" + std::to_string(rate_)};
+            p.arguments = {"--child=" + folder_ + "/copy.canvas", "--rows=" + folder_ + "/rows.list", "--settling=" + std::to_string(settling_), "--ticks=" + std::to_string(burst_ticks), "--rate=" + std::to_string(rate_)};
             if (!page_.empty()) { p.arguments.push_back("--page=" + page_); p.arguments.push_back("--label=" + label_); }
             std::string why;
             if (!child_.start(p, why)) { end("no child: " + why); return; }
@@ -486,16 +489,20 @@ private:
             note(judge(r, usual(std::array{r}), {}), &r);
             wanted_.reset();
             before_.push_back(r);
-            if (++fresh_ < copies_usual) return;
+            ++fresh_;
             usual_ = usual(before_);
-            if (const auto why = unlike(here_, usual_.all); !why.empty()) {
-                // A copy begins with what its rows tell each other once at a start: it may settle and be read again, a few times.
-                if (++unsettled_ > settlings) { end("the copy is not like the graph: " + why); return; }
-                say("{\"kind\":\"settling\"}");
+            if (const auto why = unlike(seen_, usual_.all); !why.empty()) {
+                // Every burst begins with what its rows tell each other once at a start, such as a whole ground. So the copy
+                // is given longer before it is read, from now on in every burst.
+                if (settling_ >= settles_most) { end("the copy is not like the graph: " + why); return; }
+                settling_ *= 4;
+                say("{\"kind\":\"settling\",\"ticks\":" + std::to_string(settling_) + ",\"why\":\"" + why + "\"}");
+                shut_child();
                 before_.clear();
                 fresh_ = 0;
                 return;
             }
+            if (fresh_ < copies_usual) return;
             const auto may = candidates(usual_.all);
             auto from = starts();
             for (auto& s : first_to_try(usual_.all, may)) from.push_back(std::move(s));
@@ -714,7 +721,8 @@ private:
         hook::Result result;
         if (b.size() < sizeof(result)) return;
         std::memcpy(&result, b.data(), sizeof(result));
-        if (!out_ || result.tag != tag_) return;
+        // The graph looks at whoever is linked to it (graph_peer.h Look), on this same cable and with tags of its own.
+        if (result.magic != hook::kResultMagic || !out_ || result.tag != tag_) return;
         const Kind kind = *out_;
         out_.reset();
         if (kind == Kind::findings) { told(); return; }
@@ -805,7 +813,19 @@ private:
             if (moved_ >= (copying_ ? 3 : 6)) again("a tick costs something else now");
             return;
         }
-        if (phase_ == Phase::look) { note(judge(r, usual(std::array{r}), {}), &r); wanted_.reset(); here_ = r; step_ = Step::ask; refused_ = 0; phase_ = Phase::copy; return; }
+        if (phase_ == Phase::look) {
+            note(judge(r, usual(std::array{r}), {}), &r);
+            wanted_.reset();
+            // A graph called upon as it starts is still telling its own tables where they are, and its paths swing by themselves:
+            // it is looked at until a look shows nothing the few before it did not, or often enough.
+            const bool steady = seen_.size() >= looks_least && unlike(seen_, r).empty();
+            if (seen_.size() >= looks_least) seen_.erase(seen_.begin());
+            seen_.push_back(r);
+            if (!steady && ++looks_ < looks_most) { not_before_ = in(2); return; }
+            looks_ = 0;
+            here_ = r; step_ = Step::ask; refused_ = 0; phase_ = Phase::copy;
+            return;
+        }
         if (phase_ == Phase::turns) { turn(r); return; }
         if (phase_ == Phase::baseline) {
             auto m = judge(r, usual(std::array{r}), {});

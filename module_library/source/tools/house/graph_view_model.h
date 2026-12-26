@@ -265,8 +265,10 @@ inline Reading read(const nodus::canvas_hook::TimingSnapshot& s) {
     double all = double(s.wires_meter_ns) + (s.canvas_meter_ns.empty() ? 0. : double(s.canvas_meter_ns[0]));
     for (std::size_t t = 0; t < s.tables.size() && s.tables[t].head.canvas == 0; ++t) {
         all += measuring[t] + double(s.tables[t].head.runs) * s.clock_ns;
-        out.ticks = std::max(out.ticks, double(s.tables[t].head.runs));
+        // A table on a clock of its own runs as often as that says; one on the tick runs once a tick at the most.
+        if (s.tables[t].head.mode != 3) out.ticks = std::max(out.ticks, double(s.tables[t].head.runs));
     }
+    if (s.header.flags & nodus::canvas_hook::timing_clock) out.ticks = double(s.ticks);     // the graph's own count
     out.looking = all * 1e-9;
     return out;
 }
