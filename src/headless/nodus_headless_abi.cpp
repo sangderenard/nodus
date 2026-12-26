@@ -6224,6 +6224,7 @@ extern "C" int32_t nodus_headless_step(NodusHeadlessGraph* g, double dt) {
             report_graph_checkpoint(g, now, true);
     }
     g->contract_ports.pre_step();
+    if (!g->parent && g->meter_until && g->tree_wires) gp_table_meter_begin_tick(g->tree_wires);   // the wires between canvases; each table feeds its own
     int32_t rc = gp_canvas_step(g->ctx, static_cast<float>(dt));
     // gp_canvas_step intentionally remains asynchronous for the interactive
     // UI.  A headless step is an observation boundary: Python/native callers
@@ -6311,6 +6312,7 @@ extern "C" int32_t nodus_headless_clock_start(NodusHeadlessGraph* g, double peri
                 const double dt = std::min(std::chrono::duration<double>(now - last).count(), max_dt_s);
                 last = now;
                 g->contract_ports.pre_step();
+                if (g->meter_until && g->tree_wires) gp_table_meter_begin_tick(g->tree_wires);
                 submitted = gp_canvas_step(g->ctx, static_cast<float>(dt)) != 0;
                 if (!submitted) g->contract_ports.post_step();
             }

@@ -789,6 +789,9 @@ int32_t gp_table_meta_get_member_count(GP_TableContext* ctx, GP_MetaGroup* mg);
 int32_t gp_table_meta_get_member(GP_TableContext* ctx, GP_MetaGroup* mg, int32_t ordinal, int32_t* out_edge_idx, uint64_t* out_rope_id);
 // The feed: called by the scheduler once per tick on the manager thread. Returns the groups fed.
 int32_t gp_table_meta_feed_tick(GP_TableContext* ctx, uint64_t tick_id);
+// The start of a tick, before anything of it runs: what came between two ticks and still lies there has waited too. A table
+// that runs on its own writes after its tick's end, where the feed above has just looked. Only the edge meter listens here.
+void gp_table_meter_begin_tick(GP_TableContext* ctx);
 // Each member's most recent record, member order; returns records written.
 int32_t gp_table_meta_get_latest_records(GP_TableContext* ctx, GP_MetaGroup* mg, uint64_t* out_words, int32_t max_records);
 // Records from the group FIFO with sequence >= from_seq that are still in the ring, oldest first; *out_write_seq = next sequence.
@@ -802,7 +805,7 @@ typedef struct GP_EdgeMeterTotals {
     uint64_t writes, reads;  // tokens written, and those the slowest reader took: not the ones overwritten before it did
     uint64_t bytes;          // token bytes written; on an edge of tensor handles, the tensors' own bytes
     uint64_t refused, dropped;   // writes refused, and tokens overwritten unread. writes = reads + dropped + those waiting
-    uint64_t occupancy_sum;  // slots in use, summed over feeds
+    uint64_t occupancy_sum;  // slots in use, summed over feeds: at a tick's end or at the next one's start, whichever is more
     uint64_t full_ticks;     // feeds that found it full
     uint32_t occupancy, slots;
     uint32_t flags;          // GP_MetaRecordFlag (without READERS nobody reads it: nothing is taken, nothing waits), GP_EDGE_METER_TENSOR

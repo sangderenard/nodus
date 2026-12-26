@@ -267,6 +267,9 @@ private:
     int lost_{};                                            // bursts in a row that came to nothing
     Reading here_;                                          // the running graph, in the one window it was looked at
     Phase after_ = Phase::look;                             // where it goes on when the graph is left alone again
+    std::vector<double> calm_;                              // what lay on each path before any trial, in ticks
+    bool draining_{}, drain_{}, leaving_{};                 // a trial's backlog is being taken; is to be; nothing more is tried
+    int drained_{};
     std::vector<Reading> plain_;                            // on the running graph, its own settings: one before each trial
     std::vector<double> gains_, saves_;                     // shorter by, of the tick itself and of the time from one tick to the next
     int better_{}, spoiled_{};
@@ -503,16 +506,27 @@ private:
     // On the running graph: a window of its own settings, then one of the state on trial, `pairs` times. What it delivers is
     // judged against its own windows, so a pair spoilt by a lull is taken again, a few times.
     void turn(const Reading& r) {
-        if (wanted_->empty()) { note(judge(r, usual(std::array{r}), {}), &r); wanted_.reset(); plain_.push_back(r); return; }
-        const auto m = judge(r, usual(plain_), *wanted_);
+        if (draining_) { note(judge(r, usual(std::array{r}), *wanted_), &r); wanted_.reset(); draining_ = false; return; }
+        if (wanted_->empty()) {
+            note(judge(r, usual(std::array{r}), {}), &r);
+            wanted_.reset();
+            if (calm_.empty()) calm_ = usual(here_.same_graph(r) ? std::vector{here_, r} : std::vector{r}).waits;
+            else if (backed_up(r) && drained_ < drains) { ++drained_; drain_ = true; return; }
+            if (leaving_) { end(""); return; }
+            plain_.push_back(r);
+            return;
+        }
+        auto as_was = usual(plain_);
+        as_was.waits = calm_;             // a trial can leave packets lying: what came later for them is no yardstick
+        const auto m = judge(r, as_was, *wanted_);
         note(m, &r);
         wanted_.reset();
         if (!m.sound) {
             plain_.pop_back();
-            if (++spoiled_ > spoilt) proved(false, m.why);
+            if (++spoiled_ > spoilt) { spoiled_ = 0; proved(false, m.why); }
             return;
         }
-        gains_.push_back(1 - m.tick / std::max(tick_ms(plain_.back()), 1e-9));
+        gains_.push_back(1 - m.cost / std::max(judge(plain_.back(), usual(std::array{plain_.back()}), {}).cost, 1e-9));
         better_ += gains_.back() > 0;
         saves_.push_back((tick_ms(plain_.back()) - m.tick) / std::max(1e3 * plain_.back().run / plain_.back().ticks, 1e-9));
         if (int(gains_.size()) < pairs) return;
@@ -522,6 +536,7 @@ private:
         proved(better_ == pairs && mean >= worth && saved >= matters, better_ < pairs ? "not better every time" : mean < worth ? "it gains too little" :
                                                                       saved < matters ? "it saves too little of the time a tick has" : "");
     }
+    void fresh_turns() { calm_.clear(); draining_ = drain_ = leaving_ = false; drained_ = 0; }
     void proved(bool yes, const std::string& why) {
         double mean = 0, wide = 0;
         for (const double g : gains_) mean += g / double(gains_.size());
@@ -532,7 +547,20 @@ private:
         say(b + quoted(why) + "}");
         if (yes && keep_) { phase_ = Phase::keep; return; }
         verdict_ = yes ? "better" : "not better on the running graph" + (why.empty() ? "" : ": " + why);
-        end("");
+        if (leaving_ || calm_.empty()) { end(""); return; }
+        leaving_ = true;                  // one more look at the graph as it was: nothing a trial left lying stays there
+    }
+    // A table that takes one packet a run never catches up with what a trial made wait: it would stay late for good.
+    static constexpr int drains = 6;
+    bool backed_up(const Reading& r) const {
+        for (std::size_t i = 0; i < r.paths.size() && i < calm_.size(); ++i)
+            if (double(r.paths[i].r.reads) >= enough && waited(r.paths[i].r) > calm_[i] + .5) return true;
+        return false;
+    }
+    State all_at_once() const {           // every table takes what waits for it, for one window
+        State s;
+        for (std::size_t t = 0; t < tables_.size(); ++t) if (tables_[t].canvas != 0 && !tables_[t].inst && tables_[t].kids.empty()) s[int(t)].batch = nodus::kBatchAll;
+        return s;
     }
     // ---- standing by -------------------------------------------------------------------------------------------------
     static constexpr double look = 10, hush = 45, shift = .15;   // seconds between looks; seconds of quiet before a trial; the share the cost has to move
@@ -589,6 +617,7 @@ private:
         looked_.reset();
         plain_.clear(); gains_.clear(); saves_.clear();
         better_ = spoiled_ = lost_ = 0;
+        fresh_turns();
         say("{\"kind\":\"again\",\"why\":" + quoted(why) + "}");
         search_.reset(); tables_.clear(); before_.clear(); way_.clear(); usual_paces_.clear();
         first_.reset(); wanted_.reset();
@@ -641,7 +670,8 @@ private:
                 if (std::chrono::duration<double>(Clock::now() - began_).count() > seconds_) search_->finish();
                 if (search_->done()) { conclude(); return; }
                 wanted_ = search_->next();
-            } else wanted_ = phase_ == Phase::turns && plain_.size() > gains_.size() ? search_->best() : State{};
+            } else if (phase_ == Phase::turns && drain_) { drain_ = false; draining_ = true; wanted_ = all_at_once(); }
+            else wanted_ = phase_ == Phase::turns && !leaving_ && plain_.size() > gains_.size() ? search_->best() : State{};
             first_.reset();
         }
         const bool ends_soon = trial_ && trial_end_ < in(settle_ + window_ + 1.5);
@@ -669,7 +699,8 @@ private:
         m.sound = false; m.why = why;
         if (phase_ == Phase::search) { note(m, nullptr); if (!search_->on_reference() || search_->finishing()) search_->measured(m); }
         wanted_.reset();
-        if (phase_ == Phase::turns && ++spoiled_ > spoilt) proved(false, why);
+        draining_ = false;
+        if (phase_ == Phase::turns && ++spoiled_ > spoilt) { if (leaving_) end(""); else { spoiled_ = 0; proved(false, why); } }
     }
     void answer(const std::vector<std::uint8_t>& b) {
         hook::Result result;
@@ -720,11 +751,12 @@ private:
             else if (phase_ == Phase::keep || phase_ == Phase::turns) end("the best state was refused");
             else fail("refused");
         } else if (kind == Kind::confirm) {
-            trial_ = false;
+            trial_ = !done;                // what is not kept is still on trial: it is taken back now, and not when its time is up
             const auto line = std::string("{\"kind\":\"kept\",\"done\":") + (done ? "true}" : "false}");
-            if (!copying_) { say(line); rests(); return; }
+            if (!copying_) { say(line); if (trial_) { ++tag_; order(Kind::undo); trial_ = false; } rests(); return; }
             verdict_ = done ? "kept" : read ? "better, and could not be kept" : "better, and this graph keeps nothing it is shown";
-            finish(done || read ? line : std::string("{\"kind\":\"end\",\"why\":\"\"}"));
+            if (!done) { leaving_ = true; phase_ = Phase::turns; wanted_.reset(); first_.reset(); return; }
+            finish(line);
             rests();
         }
     }
@@ -748,7 +780,7 @@ private:
             wanted_.reset();
             // What was usual may not be any more: it is looked at again before the search goes on.
             if (std::chrono::duration<double>(Clock::now() - heard_).count() > hush) {
-                if (copying_) { phase_ = after_; plain_.clear(); gains_.clear(); saves_.clear(); better_ = spoiled_ = 0; }
+                if (copying_) { phase_ = after_; plain_.clear(); gains_.clear(); saves_.clear(); better_ = spoiled_ = 0; fresh_turns(); }
                 else { phase_ = Phase::baseline; fresh_ = search_ ? untouched / 2 : 0; }
             }
             else not_before_ = in(look);
@@ -905,6 +937,7 @@ private:
             if (search_->best().empty() || search_->gain() < worth || search_->gain() < 3 * search_->doubt()) { end(""); return; }
             plain_.clear(); gains_.clear(); saves_.clear();
             better_ = spoiled_ = 0;
+            fresh_turns();
             wanted_.reset(); first_.reset();
             phase_ = Phase::turns;
             return;

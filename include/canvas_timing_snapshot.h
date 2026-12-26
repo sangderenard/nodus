@@ -82,7 +82,7 @@ static_assert(sizeof(TimingWire) == 28);
 // NHT1's bytes carry them after the wires when its header says timing_readings: for each edge, then each wire, a
 // PathRecord; then each canvas's meter time (u64), the wires', the observation's (u64), one tensor's and one clock read's (f64).
 // Of what was written, `reads` were taken by the slowest reader and `dropped` were overwritten before it took them; the rest
-// waits. Where nobody reads (`unread`) nothing is taken and nothing waits. `occupancy_sum` over reads + dropped is how many
+// waits, looked at as a tick ends and as the next one starts. Where nobody reads (`unread`) nothing is taken and nothing waits. `occupancy_sum` over reads + dropped is how many
 // ticks a packet lay there, whichever way it left.
 struct PathReading {
     uint64_t feeds = 0, writes = 0, reads = 0, bytes = 0, refused = 0, dropped = 0, occupancy_sum = 0, full_ticks = 0;

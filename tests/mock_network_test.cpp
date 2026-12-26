@@ -323,7 +323,8 @@ Verdict solved(const mock::Network& n, const mock::Rows& rows, const std::string
     v.state += std::string(" | ") + (dials ? "dials" : "is dialled") + (hold ? hold == 1 ? ", held when asked" : ", held by its own word" : ", never held") + (reports ? ", only told" : "") +
                (said.find("the graph stands still") != std::string::npos ? ", stood still" : "") + (still ? ", LEFT STANDING" : "") + " | told: " + told.substr(0, 90);
     const bool in_order = !told.empty() && !still && (!hold || refused || said.find("the graph stands still") != std::string::npos);
-    v.right = in_order && (reports && n.answer == mock::Answer::gain ? !ended && !kept && !touched && told.find("keeps nothing") != std::string::npos :
+    if (!kept && (v.delivered < .9 || v.delivered > 1.1)) { v.state += ", NOT AS IT WAS"; still = 1; }
+    v.right = in_order && !(still && !kept) && (reports && n.answer == mock::Answer::gain ? !ended && !kept && !touched && told.find("keeps nothing") != std::string::npos :
               n.answer == mock::Answer::leave ? !ended && !kept && !touched : n.answer == mock::Answer::refuse ? ended && refused && !touched :
               !ended && kept && touched && v.live_gain >= .05 && v.delivered >= .95);
     return v;

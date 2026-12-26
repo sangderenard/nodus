@@ -108,7 +108,7 @@ template<class Windows> Usual usual(const Windows& windows) {
 // side by side are late together, not one after the other. A loop is gone round once.
 inline std::vector<double> lateness(const Reading& r, const std::vector<double>& waits) {
     std::vector<std::vector<std::size_t>> in(r.tables.size());
-    for (std::size_t i = 0; i < r.paths.size(); ++i) in[std::size_t(r.paths[i].b)].push_back(i);
+    for (std::size_t i = 0; i < r.paths.size(); ++i) if (r.paths[i].r.reads) in[std::size_t(r.paths[i].b)].push_back(i);   // nothing comes late over a path that carried nothing
     std::vector<double> far(r.tables.size());
     std::vector<char> seen(r.tables.size());                // 1: on the way being walked, 2: known
     for (std::size_t start = 0; start < in.size(); ++start) {
@@ -129,7 +129,8 @@ inline std::vector<double> lateness(const Reading& r, const std::vector<double>&
 // How fresh what the graph's ends get is, as a share: 1 while it comes within its due date, and the due date over the
 // lateness past that. An end is a table nothing leaves from. Its due date is the one given for it, else the time between
 // two of its packets: what is less late than that is still the newest there is when it is used. Ends count alike, so a
-// branch nobody waits for says so by a longer due date and not by being left out.
+// branch nobody waits for says so by a longer due date and not by being left out. One that got fewer than `enough` packets
+// counts by the share it got, unless it has a date of its own: a link that carried two answers is no witness that all is on time.
 //
 // Ticks are ticks and time is time, and each is a contract of its own (the owner, 2026-12-25). In ticks `late_tick`,
 // `due_tick` and `behind` stay as they are. In time a tick of lateness is as long as a tick now is, one that is due as
@@ -143,17 +144,17 @@ inline double freshness(const Reading& r, const std::vector<double>& waits, cons
         if (p.r.reads) leaves[std::size_t(p.a)] = 1;
         most[std::size_t(p.b)] = std::max(most[std::size_t(p.b)], double(p.r.reads));
     }
-    double sum = 0;
-    int ends = 0;
+    double sum = 0, ends = 0;
     for (std::size_t t = 0; t < r.tables.size(); ++t) {
         if (leaves[t] || most[t] <= 0) continue;
         const auto given = due.find(int(t));
         const double within = given != due.end() ? given->second : due_tick * std::max(1., r.ticks / most[t]);
         const double is = late_tick * late[t] + behind;
-        sum += is <= within ? 1 : within / is;
-        ++ends;
+        const double counts = given != due.end() ? 1 : std::min(1., most[t] / enough);
+        sum += counts * (is <= within ? 1 : within / is);
+        ends += counts;
     }
-    return ends ? sum / ends : 1;
+    return ends > 0 ? sum / ends : 1;
 }
 inline Measure judge(const Reading& now, const Usual& before, const State& state) {
     Measure m;
@@ -751,7 +752,10 @@ private:
         if (at.skip > 0) { at.skip = std::clamp(int(std::lround((at.skip + 1) * std::exp(by))) - 1, 0, 60); return; }
         const double now = at.mode == 3 && at.clock > 1 ? at.clock : Setting::frame;
         const auto workers = at.workers;
-        at = {3, 0, std::int32_t(std::clamp(now * std::exp(by), least_delay, slow ? most_delay : double(Setting::frame)))};
+        double to = std::clamp(now * std::exp(by), least_delay, slow ? most_delay : double(Setting::frame));
+        // A little slower than what comes in saves next to nothing and fills the queue, too slowly for a short window to see.
+        if (to > Setting::frame && to * least_share < Setting::frame) to = Setting::frame;
+        at = {3, 0, std::int32_t(to)};
         at.workers = workers;
     }
     void choose() {

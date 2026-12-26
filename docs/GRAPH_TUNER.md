@@ -9,7 +9,7 @@ for the full kit, assembles the thing in a child instance of itself, and then op
 optimizee and shuts down the test"; and "the tuning should also technically ask the tunee to pause for a while, which we should
 allow the game to let itself hold for optimization".
 
-On the default branch since that day ("I do want the tuner material folded in now it's doing very well"). It has not yet been near
+Merged that day ("I do want the tuner material folded in now it's doing very well"). It has not yet been near
 the house.
 
 ## Letting a graph be tuned
@@ -64,7 +64,9 @@ rows are programs and the child runs them: tune graphs you would run yourself.
 7. **Is the result as good?** A graph whose answers depend on time brings a check of its own. The sound network is listened
    to on the copy, with and without the change. This is done by the test programs; the instance has no such check yet.
 8. **The patient.** Four turns without and with the change on the running graph. A trial undoes itself after so many ticks
-   even if the tuner is gone. It has to be better in all four and as good by the same check.
+   even if the tuner is gone. It has to be better in all four, by at least 5 % of its cost, and to save at least a hundredth of the
+   time from one tick to the next: a graph with next to nothing to do is left alone. A window in which somebody else had the edge
+   meter begin again counts only a part of the packets, and is thrown away.
 
 ## What it goes by
 

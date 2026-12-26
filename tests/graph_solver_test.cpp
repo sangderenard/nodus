@@ -208,6 +208,11 @@ int main() {
     const auto was_beside = usual(std::vector{beside});
     beside.paths[1].r.occupancy_sum = 600; beside.paths[2].r.occupancy_sum = 1200;
     CHECK(judge(beside, was_beside, {}).fresh == .75);
+    auto told_too = beside;                                      // a third that got two packets, on time, hardly tells
+    told_too.tables[0].canvas = 0;
+    { auto p = beside.paths[1]; p.b = 0; p.r.reads = p.r.writes = 2; p.r.occupancy_sum = 0; told_too.paths.push_back(p); }
+    CHECK(judge(told_too, usual(std::vector{told_too}), {}).fresh == 1);
+    CHECK(freshness(told_too, {0, 1, 2, 0}) < .78 && freshness(told_too, {0, 1, 2, 0}, {{0, 5}}) > .83);
     less = r; less.run *= 1.1;                                   // as many ticks, each a tenth too long: behind the clock by a second
     const auto slow = judge(less, u, {});                         // at the end and half of one in the middle, a tick being due
     CHECK(slow.sound && slow.fresh_ticks == 1 && std::fabs(slow.fresh_time - 1 / 30.) < 1e-6 && slow.fresh == slow.fresh_time);
