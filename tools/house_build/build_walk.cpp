@@ -90,15 +90,15 @@ void edge(NodusHeadlessGraph* canvas, int from, int from_contact, int to, int to
 // A named port of the canvas's own boundary, wired to (in) or from (out) a table's contact.
 void boundary_in(NodusHeadlessGraph* canvas, const std::string& name, int table, int contact,
                  const NodusHeadlessFifoConfig& config) {
-    const auto root = nodus_headless_canvas_root_module(canvas);
     const auto p = nodus_headless_declare_canvas_port(canvas, name.c_str(), GP_CANVAS_PORT_IN, 1);
+    const auto root = nodus_headless_canvas_root_module(canvas);
     if (root < 0 || p < 0) throw std::runtime_error("Cannot expose the port " + name);
     edge(canvas, root, p, table, contact, config, name);
 }
 void boundary_out(NodusHeadlessGraph* canvas, const std::string& name, int table, int contact,
                   const NodusHeadlessFifoConfig& config) {
-    const auto root = nodus_headless_canvas_root_module(canvas);
     const auto p = nodus_headless_declare_canvas_port(canvas, name.c_str(), GP_CANVAS_PORT_OUT, 1);
+    const auto root = nodus_headless_canvas_root_module(canvas);
     if (root < 0 || p < 0) throw std::runtime_error("Cannot expose the port " + name);
     edge(canvas, table, contact, root, p, config, name);
 }
@@ -767,6 +767,12 @@ void lay_walker(HouseBuild& h) {
 
     // The weather vane's heading, the pond ground's three wires, the heavens' sunlight to the house power.
     const std::string at = "@" + walk_board + ".walk_collide:";
+    for (auto& declaration : h.lines_of("map_chicken_flock")) {
+        std::string carrier;
+        if (!(declaration >> std::quoted(carrier))) throw std::runtime_error("Invalid chicken flock carrier");
+        h.cable("@" + carrier + "/flock controls.chicken_flock_out:hen poses > " + at + "edits",
+                "bytes " + std::to_string(sizeof(studio::machines::WalkEdit)) + " slots 256 empty skip");
+    }
     // The curtains' pose track samples are the Phong raster row's port 29 (the row on the first GPU worker board).
     if (!settings.world.curtains.empty()) {
         const std::string raster = h.raster_board();

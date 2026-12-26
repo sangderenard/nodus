@@ -1240,6 +1240,15 @@ static_assert(distinct_ports({head_carried_port,head_input_port,head_display_inf
                               head_wheel_port,head_aim_port,head_hotbar_port,page_policy.port,head_policy.port,solver_policy.port}),
               "the carried page's stream has another's port");
 
+std::uint16_t device_port(HouseBuild& h, std::uint16_t port) {
+    auto lines = h.lines_of("map_native_head_peer");
+    if (lines.empty() || !more(lines.front())) return port;
+    const int first = number<int>(lines.front(), "native device base port");
+    if (first < 1024 || first > 65535 - (head_carried_port - head_input_port) || more(lines.front()))
+        throw std::runtime_error("Invalid native device base port");
+    return static_cast<std::uint16_t>(first + (port - head_input_port));
+}
+
 struct HeadRow {int table, row;};
 HeadRow head_stream(HouseBuild& h,NodusHeadlessGraph* canvas,const std::string& name,std::uint16_t port,
                     int bytes,bool outgoing,bool dial,bool broadcast=false,bool release=false,int back=0) {   // back: bytes of a record the other way
@@ -1273,10 +1282,10 @@ void lay_head_transport(HouseBuild& h,NodusHeadlessGraph* canvas) {
     auto masts=h.lines_of("map_antenna_driver");
     if(dishes.empty() && masts.empty())throw std::runtime_error("Native device peer needs an A/V antenna");
     const auto av=word(dishes.empty()?masts.front():dishes.front(),"A/V antenna");
-    head_stream(h,canvas,"Native head input",head_input_port,sizeof(NodusShellInputV2),false,false,false,true);
+    head_stream(h,canvas,"Native head input",device_port(h,head_input_port),sizeof(NodusShellInputV2),false,false,false,true);
     h.cable("@Native head input.tcp_byte_stream:receive > @"+av+"/receiver.sdl_input:shell input v2",
             cable_text(sizeof(NodusShellInputV2),16)+" empty wait");
-    head_stream(h,canvas,"Native head display info",head_display_info_port,sizeof(NodusShellDisplayInfo),false,false,false,true);
+    head_stream(h,canvas,"Native head display info",device_port(h,head_display_info_port),sizeof(NodusShellDisplayInfo),false,false,false,true);
     auto cameras=h.lines_of("map_view_rack");
     if(cameras.empty())throw std::runtime_error("Native device peer needs a camera");
     h.cable("@Native head display info.tcp_byte_stream:receive > @"+word(cameras.front(),"camera")+".rack_camera:10",
@@ -1285,38 +1294,38 @@ void lay_head_transport(HouseBuild& h,NodusHeadlessGraph* canvas) {
     if(!readers.empty()) {
         word(readers.front(),"Joystick Reader board");
         const auto io=word(readers.front(),"Game I/O board");
-        head_stream(h,canvas,"Native head wheel",head_wheel_port,sizeof(double),false,false);
+        head_stream(h,canvas,"Native head wheel",device_port(h,head_wheel_port),sizeof(double),false,false);
         h.cable("@Native head wheel.tcp_byte_stream:receive > @"+io+".game_controller:wheel",cable_text(sizeof(double),8)+" empty skip");
     }
-    head_stream(h,canvas,"Native head pointer",head_pointer_port,sizeof(NodusShellPointer),true,false,true);
+    head_stream(h,canvas,"Native head pointer",device_port(h,head_pointer_port),sizeof(NodusShellPointer),true,false,true);
     // Where the player stands and looks, for the head's work view; the newest.
     if(auto walkers=h.lines_of("map_walk_board");!walkers.empty()) {
         const auto walker=word(walkers.front(),"walk board");
         h.split(walker,"walk_collide",{"control aim"},sizeof(studio::machines::InventoryPickupRay),false,true);
-        head_stream(h,canvas,"Native head aim",head_aim_port,sizeof(studio::machines::InventoryPickupRay),true,false,true);
+        head_stream(h,canvas,"Native head aim",device_port(h,head_aim_port),sizeof(studio::machines::InventoryPickupRay),true,false,true);
         h.cable("@"+walker+".walk_collide:control aim > @Native head aim.tcp_byte_stream:send",
                 "bytes "+std::to_string(sizeof(studio::machines::InventoryPickupRay))+" slots 1 keep 1 empty skip");
     }
     // The head's hotbar (house/hotbar.h) says whose slots it watches, and gets them; a head that goes watches nobody (0).
     // The inventory, laid later, cables it (build_objects).
     if(h.has("map_inventory_board"))
-        head_stream(h,canvas,"Native head hotbar",head_hotbar_port,sizeof(studio::machines::HotbarSlots),true,false,false,true,sizeof(std::int64_t));
+        head_stream(h,canvas,"Native head hotbar",device_port(h,head_hotbar_port),sizeof(studio::machines::HotbarSlots),true,false,false,true,sizeof(std::int64_t));
     // The head's page of what the player carries (house/carried_view.h): the belongings out, its orders in; cabled there too.
     if(h.has("map_inventory_board")) {
         head_codec(h,canvas,"Native head carried packet",false,false);
-        head_stream(h,canvas,"Native head carried",head_carried_port,-1,true,false,false,false,sizeof(studio::machines::InventoryOrder));
+        head_stream(h,canvas,"Native head carried",device_port(h,head_carried_port),-1,true,false,false,false,sizeof(studio::machines::InventoryOrder));
         h.cable("@Native head carried packet.frame_tensor_packet:tensor out > @Native head carried.tcp_byte_stream:send",
                 "bytes 8 slots 1 keep 1 type abstract-tensor empty skip");
     }
     const char* tensor="bytes 8 slots 2 type abstract-tensor";
     head_codec(h,canvas,"Native head display packet",false,true);
-    head_stream(h,canvas,"Native head display",head_display_port,-1,true,false,true);
+    head_stream(h,canvas,"Native head display",device_port(h,head_display_port),-1,true,false,true);
     h.cable("@"+av+"/transmitter.sdl_transmitter:sdl video > @Native head display packet.frame_tensor_packet:tensor in",tensor);
     h.cable("@Native head display packet.frame_tensor_packet:tensor out > @Native head display.tcp_byte_stream:send",tensor);
     NodusHeadlessGraph* audio_canvas=nullptr;
     if(nodus_headless_find_place(h.top,"@Game audio out board",&audio_canvas)>=0) {
         head_codec(h,canvas,"Native head audio packet",false,false);
-        head_stream(h,canvas,"Native head audio",head_audio_port,-1,true,false,true);
+        head_stream(h,canvas,"Native head audio",device_port(h,head_audio_port),-1,true,false,true);
         h.cable("@Game audio out board.game_audio_out:shell audio > @Native head audio packet.frame_tensor_packet:tensor in",tensor);
         h.cable("@Native head audio packet.frame_tensor_packet:tensor out > @Native head audio.tcp_byte_stream:send",tensor);
     }
@@ -1405,7 +1414,15 @@ void lay_data_dish(HouseBuild& h) {
         if(h.has("map_heavens_clouds") && h.has("map_heavens_atmosphere"))
             h.cable("@"+clocks+".port_split:2 > @Heavens clouds.heavens_clouds_in:3",
                     "bytes "+std::to_string(sizeof(ClockSample))+" slots 4 empty skip");
-        lane("environment_state",sizeof(EnvironmentReading),1,true,"@Heavens.heavens_ephemeris_out:environment state",1);
+        const std::string weather="@Heavens.heavens_ephemeris_out:environment state";
+        for(auto& declaration:h.lines_of("map_chicken_flock")) {
+            std::string carrier;
+            if(!(declaration>>std::quoted(carrier)))throw std::runtime_error("Invalid chicken flock carrier");
+            h.split("Heavens","heavens_ephemeris_out",{"environment state"},sizeof(EnvironmentReading),false,true);
+            h.cable(weather+" > @"+carrier+"/flock controls.chicken_flock_in:environment",
+                    "bytes "+std::to_string(sizeof(EnvironmentReading))+" slots 2 keep 1 empty skip");
+        }
+        lane("environment_state",sizeof(EnvironmentReading),1,true,weather,1);
     }
     if(h.has("map_video_lab_vcr")){
         lane("remote_decision",sizeof(studio::navigation::JourneyRequest),4,false,dish+"2");
@@ -1535,7 +1552,7 @@ void lay_hotbar(HouseBuild& house,HouseBuild& peer,NodusHeadlessGraph* canvas) {
     using namespace studio::machines;
     const auto tool=peer.tool_id("hotbar");
     if(tool.empty()||!house.has("map_inventory_board"))return;
-    const auto link=head_stream(peer,canvas,"Device hotbar",head_hotbar_port,sizeof(HotbarSlots),false,true,false,false,sizeof(std::int64_t));
+    const auto link=head_stream(peer,canvas,"Device hotbar",device_port(house,head_hotbar_port),sizeof(HotbarSlots),false,true,false,false,sizeof(std::int64_t));
     const auto [bar,row]=lay_row(canvas,"Hotbar",tool.c_str(),saved(hotbar_settings(house)));
     lay_between(canvas,bar,row,{{nodus_shell_display,0,3,false}});
     lay_cable(canvas,{link.table,contact(link.row,1),bar,row_contact(row,1)},fifo(sizeof(HotbarSlots),2));
@@ -1552,7 +1569,7 @@ void lay_carried_view(HouseBuild& house,HouseBuild& peer,NodusHeadlessGraph* can
     using namespace studio::machines;
     const auto tool=peer.tool_id("carried_view");
     if(tool.empty()||!house.has("map_inventory_board"))return;
-    const auto link=head_stream(peer,canvas,"Device carried",head_carried_port,-1,false,true,false,false,sizeof(InventoryOrder));
+    const auto link=head_stream(peer,canvas,"Device carried",device_port(house,head_carried_port),-1,false,true,false,false,sizeof(InventoryOrder));
     const auto decode=head_codec(peer,canvas,"Device carried packet",true,false);
     const NodusHeadlessFifoConfig tensors{8,2,0,nodus_headless_abstract_tensor_type_id(),2,0,0};
     edge(canvas,link.table,contact(link.row,1),decode.table,contact(decode.row,0),tensors,"carried packet");
@@ -1590,7 +1607,7 @@ void lay_work_view(HouseBuild& house,HouseBuild& peer,NodusHeadlessGraph* canvas
         if(c.label.empty())c.label=identity;
         settings.controls.push_back(std::move(c));
     }
-    const auto aim=head_stream(peer,canvas,"Device aim",head_aim_port,sizeof(InventoryPickupRay),false,true);
+    const auto aim=head_stream(peer,canvas,"Device aim",device_port(house,head_aim_port),sizeof(InventoryPickupRay),false,true);
     const auto [view,row]=lay_row(canvas,"Work view",tool.c_str(),saved(settings));
     const auto folder=(house.home/"photos").u8string();
     const auto [shelf,reader]=lay_row(canvas,"Photo shelf",shelf_tool.c_str(),saved(PhotoAlbumSettings{{folder.begin(),folder.end()}}));
@@ -1605,6 +1622,11 @@ void lay_work_view(HouseBuild& house,HouseBuild& peer,NodusHeadlessGraph* canvas
 
 }  // namespace
 
+void build_play_boundary(HouseBuild& h) {
+    lay_player_controls(h);
+    lay_head_transport(h,h.top);
+}
+
 void build_device_peer(HouseBuild& house,const std::filesystem::path& file) {
     HouseBuild peer;
     peer.library=house.library;peer.package=house.package;peer.home=file.parent_path();
@@ -1612,22 +1634,22 @@ void build_device_peer(HouseBuild& house,const std::filesystem::path& file) {
     if(!peer.top)throw std::runtime_error("Cannot create the device peer canvas");
     try {
         auto* canvas=peer.top;
-        const auto input=head_stream(peer,canvas,"Device input",head_input_port,sizeof(NodusShellInputV2),true,true);
+        const auto input=head_stream(peer,canvas,"Device input",device_port(house,head_input_port),sizeof(NodusShellInputV2),true,true);
         port_in(canvas,nodus_shell_input_v2,input.table,contact(input.row,0),fifo(sizeof(NodusShellInputV2),2));
-        const auto info=head_stream(peer,canvas,"Device display info",head_display_info_port,sizeof(NodusShellDisplayInfo),true,true);
+        const auto info=head_stream(peer,canvas,"Device display info",device_port(house,head_display_info_port),sizeof(NodusShellDisplayInfo),true,true);
         port_in(canvas,nodus_shell_display_info,info.table,contact(info.row,0),fifo(sizeof(NodusShellDisplayInfo),2));
-        const auto wheel=head_stream(peer,canvas,"Device wheel",head_wheel_port,sizeof(double),true,true);
+        const auto wheel=head_stream(peer,canvas,"Device wheel",device_port(house,head_wheel_port),sizeof(double),true,true);
         port_in(canvas,nodus_shell_wheel,wheel.table,contact(wheel.row,0),fifo(sizeof(double),8));
-        const auto pointer=head_stream(peer,canvas,"Device pointer",head_pointer_port,sizeof(NodusShellPointer),false,true);
+        const auto pointer=head_stream(peer,canvas,"Device pointer",device_port(house,head_pointer_port),sizeof(NodusShellPointer),false,true);
         port_out(canvas,nodus_shell_pointer,pointer.table,contact(pointer.row,1),fifo(sizeof(NodusShellPointer),2));
         const NodusHeadlessFifoConfig tensors{8,2,0,nodus_headless_abstract_tensor_type_id(),2,16,0};
-        const auto pictures=head_stream(peer,canvas,"Device display",head_display_port,-1,false,true);
+        const auto pictures=head_stream(peer,canvas,"Device display",device_port(house,head_display_port),-1,false,true);
         const auto decode=head_codec(peer,canvas,"Device display packet",true,true);
         edge(canvas,pictures.table,contact(pictures.row,1),decode.table,contact(decode.row,0),tensors,"display packet");
         port_out(canvas,nodus_shell_display,decode.table,contact(decode.row,1),tensors);
         NodusHeadlessGraph* audio_canvas=nullptr;
         if(nodus_headless_find_place(house.top,"@Game audio out board",&audio_canvas)>=0) {
-            const auto sounds=head_stream(peer,canvas,"Device audio",head_audio_port,-1,false,true);
+            const auto sounds=head_stream(peer,canvas,"Device audio",device_port(house,head_audio_port),-1,false,true);
             const auto unpack=head_codec(peer,canvas,"Device audio packet",true,false);
             edge(canvas,sounds.table,contact(sounds.row,1),unpack.table,contact(unpack.row,0),tensors,"audio packet");
             port_out(canvas,nodus_shell_audio,unpack.table,contact(unpack.row,1),tensors);
@@ -1636,7 +1658,8 @@ void build_device_peer(HouseBuild& house,const std::filesystem::path& file) {
         lay_hotbar(house,peer,canvas);
         lay_work_view(house,peer,canvas);
         lay_carried_view(house,peer,canvas);
-        if(const auto view=peer.tool_id("graph_view");!view.empty())lay_graph_view(canvas,view.c_str(),peer.tool_id("tcp_byte_stream").c_str());
+        if(house.has("map_data_dish"))
+            if(const auto view=peer.tool_id("graph_view");!view.empty())lay_graph_view(canvas,view.c_str(),peer.tool_id("tcp_byte_stream").c_str());
         if(!nodus_headless_save_file(canvas,file.string().c_str()))throw std::runtime_error("Cannot save the device peer canvas");
         nodus_headless_destroy(peer.top);
     } catch(...) {

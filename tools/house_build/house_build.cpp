@@ -7,6 +7,7 @@
 #include "exec_row_registry.h"
 #include "tool_registry.h"
 #include "house/hdr_board.h"
+#include "house/chicken_flock.h"
 #include "house/house_power_core.h"
 #include "cpu_fabric_dispatch_tool.h"
 #include "plugin_versions.h"
@@ -21,6 +22,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <chrono>
 #include <iostream>
 #include <iomanip>
@@ -601,10 +603,92 @@ void HouseBuild::report_doubled_cables() const {
 
 }  // namespace house_build
 
+namespace {
+
+void place_flock(house_build::HouseBuild& build) {
+    for (auto& placement : build.lines_of("map_flock_placement")) {
+        std::string table;
+        std::array<double, 3> origin{};
+        if (!(placement >> std::quoted(table) >> origin[0] >> origin[1] >> origin[2]))
+            throw std::runtime_error("Invalid mounted flock placement");
+        NodusHeadlessGraph* canvas = nullptr;
+        const int module = nodus_headless_find_place(build.top, ("@" + table).c_str(), &canvas);
+        if (module < 0 || !canvas) throw std::runtime_error("Cannot find the mounted flock " + table);
+        for (const char* tool : {"chicken_flock_in", "chicken_flock_out"}) {
+            std::vector<house_build::FoundRow> rows;
+            house_build::find_tool_rows(canvas, tool, rows);
+            if (rows.size() != 1 || rows.front().graph != canvas || rows.front().table != module)
+                throw std::runtime_error("Cannot find the mounted flock's " + std::string(tool));
+            const auto row = rows.front().row;
+            std::size_t size = 0;
+            nodus_headless_get_row_state(canvas, module, row, nullptr, 0, &size);
+            std::vector<std::uint8_t> bytes(size);
+            if (!nodus_headless_get_row_state(canvas, module, row, bytes.data(), bytes.size(), &size))
+                throw std::runtime_error("Cannot read the mounted flock placement");
+            MemoryInputArchive data(bytes);
+            studio::machines::ChickenFlockSettings settings;
+            if (!settings.deserialize(data)) throw std::runtime_error("Invalid mounted flock settings");
+            settings.origin = origin;
+            const auto state = house_build::saved(settings);
+            if (!nodus_headless_set_row_state(canvas, module, row, state.data(), state.size()))
+                throw std::runtime_error("Cannot place the mounted flock");
+        }
+    }
+}
+
+void save_blank_map(house_build::HouseBuild& build, const char* destination) {
+    // A map starts from the existing walker, with just the declarations this mode uses.
+    static const std::set<std::string> keys{
+        "map_machine", "map_walk_board", "physics", "input", "output", "surface",
+        "poses", "minimum", "maximum", "camera", "controls", "box", "map_mount_canvas",
+        "map_flock_placement", "map_native_head_peer", "map_blueprint", "map_view_rack", "map_compute_rack",
+        "map_compute_board", "map_compute_worker", "map_compute_orders", "map_compute_fiber",
+        "map_cable", "map_joystick_reader", "map_av_dish", "map_video_matrix", "sun",
+    };
+    for (const auto& [key, value] : build.ordered)
+        if (!keys.contains(key)) throw std::runtime_error("Unexpected blank map declaration " + key);
+    if (build.lines.count("surface") != 1 || build.lines.count("map_machine") != 1 ||
+        build.lines.count("map_walk_board") != 1)
+        throw std::runtime_error("A blank map needs one support surface and one Walk / Collide board");
+
+    const std::unique_ptr<NodusHeadlessGraph, decltype(&nodus_headless_destroy)>
+        root(nodus_headless_create(), nodus_headless_destroy);
+    if (!root) throw std::runtime_error("Cannot create the blank map canvas");
+    build.top = build.house = root.get();
+    const bool playable = build.has("map_native_head_peer");
+    if (playable) house_build::build_compute(build);
+    house_build::build_walk(build);
+
+    for (auto& mount : build.lines_of("map_mount_canvas")) {
+        std::string name, file;
+        if (!(mount >> std::quoted(name) >> std::quoted(file)) || name.empty() || file.empty())
+            throw std::runtime_error("A mounted canvas needs a name and a saved file");
+        if (nodus_headless_find_place(root.get(), ("@" + name).c_str(), nullptr) >= 0)
+            throw std::runtime_error("Duplicate blank map machine " + name);
+        const auto source = build.packaged(file);
+        auto* child = build.machine(root.get(), name);
+        if (!nodus_headless_load_file(child, source.string().c_str()))
+            throw std::runtime_error("Cannot mount " + source.string());
+    }
+    place_flock(build);
+    if (playable) {
+        house_build::build_play_boundary(build);
+        house_build::build_cables(build);
+        auto peer = std::filesystem::path(destination);
+        peer.replace_extension(".head.canvas");
+        house_build::build_device_peer(build, peer);
+    }
+    if (!nodus_headless_save_file(root.get(), destination))
+        throw std::runtime_error(std::string("Cannot save blank map ") + destination);
+}
+
+}  // namespace
+
 int main(int argc, char** argv) {
     using namespace house_build;
-    if (argc != 5 && !(argc == 6 && std::string_view(argv[5])=="--network-head")) {
-        std::fprintf(stderr, "usage: nodus_house_build <scene file> <package folder> <module library root> <out canvas> [--network-head]\n");
+    const std::string_view mode = argc == 6 ? argv[5] : "";
+    if (argc != 5 && !(argc == 6 && (mode == "--network-head" || mode == "--blank-map"))) {
+        std::fprintf(stderr, "usage: nodus_house_build <scene file> <package folder> <module library root> <out canvas> [--network-head | --blank-map]\n");
         return 2;
     }
     try {
@@ -612,20 +696,25 @@ int main(int argc, char** argv) {
         h.package = argv[2];
         h.library = argv[3];
         h.home = std::filesystem::absolute(std::filesystem::path(argv[4])).parent_path();
-        // The machine tables' row products are built under the module library too, not in the package.
-        nodus::machine::set_adoption_library((h.library / "products" / "house" / "machine-tables").string());
         std::ifstream scene(argv[1]);
         if (!scene) throw std::runtime_error(std::string("Cannot read ") + argv[1]);
         for (std::string line; std::getline(scene, line);) {
             std::istringstream s(line);
             std::string key;
-            if (!(s >> key)) continue;
+            if (!(s >> key) || (mode == "--blank-map" && key.starts_with('#'))) continue;
             std::string rest;
             std::getline(s >> std::ws, rest);
             h.lines.emplace(key, rest);
             h.ordered.emplace_back(key, rest);
         }
-        if(argc==6)h.lines.emplace("map_native_head_peer", "");
+        if (mode == "--blank-map") {
+            save_blank_map(h, argv[4]);
+            std::printf("blank map saved: %s\n", argv[4]);
+            return 0;
+        }
+        // The machine tables' row products are built under the module library too, not in the package.
+        nodus::machine::set_adoption_library((h.library / "products" / "house" / "machine-tables").string());
+        if(mode=="--network-head")h.lines.emplace("map_native_head_peer", "");
         const bool network_head=h.has("map_native_head_peer");
         auto peer_file=std::filesystem::path(argv[4]);
         peer_file.replace_extension(".head.canvas");

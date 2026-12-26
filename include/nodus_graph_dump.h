@@ -430,6 +430,16 @@ const prepare=p=>{ join(p); p.all=[]; p.byKey={}; const seen={};
   p.total=p.all.reduce((a,t)=>a+t.s,0); };
 PAGES.forEach(prepare);
 const selA=document.getElementById('a'), selB=document.getElementById('b'), selV=document.getElementById('view');
+let feeds=new Map();
+function selected(id){
+  const feed=feeds.get(id);
+  if(!feed) return PAGES[Number(id)];
+  if(!feed.page){
+    feed.page={...structuredClone(feed.reading),label:feed.title,live:true};
+    prepare(feed.page);
+  }
+  return feed.page;
+}
 PAGES.forEach((p,i)=>{ const text=(i+1)+'. '+p.label+' ('+p.run.toFixed(1)+' s)'+(p.status==='partial'?' [partial checkpoint]':'');
   selA.add(new Option(text,i)); selB.add(new Option(text,i)); });
 selA.value=Math.max(0,PAGES.length-2); selB.value=PAGES.length-1;
@@ -509,7 +519,7 @@ function summary(p){ return p.all.length+' tables, '+p.canvases.length+' canvase
 // The cost of the measuring, already taken out of every table's time.
 function lookingText(p){ const l=p.looking, f=p.fusing, doing=f?' · FUSING ITSELF: '+fusingName(f):''; if(!l||!p.ticks) return doing;
   return doing+' — measuring took '+(1e6*l.s/p.ticks).toFixed(0)+' us a tick ('+(p.run>0?100*l.s/p.run:0).toFixed(2)+'% of the time), not counted in the tables, and '+(1e3*l.observe).toFixed(1)+' ms a reading, between ticks'; }
-// Served by a running house's gateway: its readings, over and over. What the house gives counts from when the looking
+// Served by a graph host: its readings, over and over. What the host gives counts from when the looking
 // began, so each picture is one sample less an earlier one: the last, or the one an average's length ago.
 function between(a,b){ const p=structuredClone(b); deduct(p,a);
   // A linked instance counts from its own beginning; one that began again since is left as it is.
@@ -520,7 +530,9 @@ function deduct(p,a){ const b=p, less=(v,w)=>Math.max(0,v-w);
   const path=(e,o,at)=>{ const r=e[at],q=o&&o[at]; if(!r||!q||r[1]<q[1]) return; const mean=r[7]*r[1]-q[7]*q[1]; [1,2,3,4,5,6,8,15,16,17,18,19].forEach(i=>r[i]=less(r[i],q[i])); r[7]=r[1]?Math.max(0,mean/r[1]):0; };
   p.canvases.forEach((c,i)=>{ const o=a.canvases[i]; if(!o) return; c.tables.forEach((t,m)=>{ const u=o.tables[m]; if(u&&u.name===t.name){ t.s=less(t.s,u.s); t.o=less(t.o||0,u.o||0); t.runs=less(t.runs,u.runs); } });
     c.edges.forEach((e,k)=>path(e,o.edges[k],4)); }); p.wires.forEach((w,k)=>path(w,a.wires[k],6)); }
-// A and B are each the live house or a reading held from it; the live one is always the first in both lists.
+)HTML"
+R"HTML(
+// A and B can select the combined graph, one live feed, or a held reading.
 function live(){ const legend=document.getElementById('legend'), hold=document.createElement('button'), bar=document.getElementById('bar'); let past=[], version='', timer=0, turn=0;
   const choice=(name,values,text)=>{ const l=document.createElement('label'), s=document.createElement('select'); l.append(name+' ',s); bar.insertBefore(l,legend); values.forEach(v=>s.add(new Option(text(v),v)));
     try{ const kept=localStorage.getItem('graph '+name); if(values.includes(+kept)&&kept!==null) s.value=kept; }catch(e){} s.addEventListener('change',()=>{ try{ localStorage.setItem('graph '+name,s.value); }catch(e){} clearTimeout(timer); look(); }); return s; };
@@ -531,32 +543,65 @@ function live(){ const legend=document.getElementById('legend'), hold=document.c
   const step=p=>{ const w=+over.value; if(past.length&&(p.id!==past[0].id||p.ticks<past[past.length-1].ticks)) past=[];
     while(past.length>1&&p.run-past[1].run>=w) past.shift(); const from=past[0];
     if(past.length>1&&past[past.length-1].run-past[past.length-2].run<w/15) past.pop(); past.push(p); return from&&p.ticks>from.ticks?between(from,p):structuredClone(p); };
-  const list=(a,b)=>[selA,selB].forEach((s,i)=>{ s.length=0; PAGES.forEach((p,k)=>s.add(new Option(k?p.label:'\u25cf Live now',k))); s.value=[a,b][i]; });
-  // Held: A becomes this moment and B the live house, compared. Nine are kept; the oldest one not being looked at goes.
-  hold.textContent='Hold this reading as A'; hold.disabled=true; bar.insertBefore(hold,legend); legend.textContent='Asking the house for its readings...';
-  hold.onclick=()=>{ PAGES.push({...PAGES[0],label:'Held '+new Date().toLocaleTimeString()}); if(PAGES.length>10) PAGES.splice(1,1); list(PAGES.length-1,0); selV.value='edgediff'; show(); };
-  // The house can stop while its last reading is on the screen: say so over it, until it answers again.
+  const list=(a,b)=>[selA,selB].forEach((s,i)=>{
+    s.length=0;
+    for(const [id,feed] of feeds) s.add(new Option('\u25cf '+feed.title,id));
+    PAGES.forEach((p,k)=>s.add(new Option(p.label,k)));
+    const wanted=[a,b][i];
+    s.value=Array.from(s.options).some(o=>o.value===wanted)?wanted:'live';
+  });
+  const roster=live=>JSON.stringify(Array.from(live,([id,feed])=>[id,feed.title]));
+  function updateFeeds(reading){
+    const {peers,...local}=reading;
+    const next=new Map([['live',{title:'All live feeds',reading}]]);
+    if(peers?.length){
+      next.set('home',{title:'This instance',reading:local});
+      for(const peer of peers){
+        const id='peer:'+JSON.stringify([peer.via||'',peer.name]);
+        next.set(id,{title:peer.name,reading:peer});
+      }
+    }
+    const changed=roster(next)!==roster(feeds);
+    feeds=next;
+    if(changed) list(selA.value,selB.value);
+  }
+  // Hold the selected live feed as A and keep watching that same feed as B.
+  hold.textContent='Hold this reading as A'; hold.disabled=true; bar.insertBefore(hold,legend); legend.textContent='Waiting for live graph readings...';
+  hold.onclick=()=>{
+    const source=feeds.has(selA.value)?selA.value:feeds.has(selB.value)?selB.value:'live';
+    const page=selected(source);
+    PAGES.push({...page,live:false,label:'Held '+page.label+' · '+new Date().toLocaleTimeString()});
+    if(PAGES.length>9) PAGES.shift();
+    list(String(PAGES.length-1),source); selV.value='edgediff'; show();
+  };
+  // The host can stop while its last reading is on the screen: say so over it, until it answers again.
   const gone=document.createElement('div'); gone.style.cssText='position:fixed;top:64px;left:50%;transform:translateX(-50%);z-index:9;padding:8px 18px;border-radius:6px;background:#a3182a;color:#fff;font:600 15px system-ui;box-shadow:0 2px 12px #000a'; gone.hidden=true; gone.setAttribute('role','alert'); document.body.append(gone);
-  let since=0; const away=(down,why)=>{ if(!down){ if(away.on){ away.on=false; gone.hidden=true; since=0; if(PAGES.length) show(); } return; } if(!since) since=Date.now()-1000*(down===true?0:+down);
-    const s=Math.round((Date.now()-since)/1000); gone.textContent=why+' for '+(s<90?s+' s':Math.round(s/60)+' min')+(PAGES.length?'. This is its last reading.':'.'); gone.hidden=false; if(!away.on){ away.on=true; if(PAGES.length) show(); } }; live.away=away;
+  let since=0; const away=(down,why)=>{ if(!down){ if(away.on){ away.on=false; gone.hidden=true; since=0; if(feeds.size) show(); } return; } if(!since) since=Date.now()-1000*(down===true?0:+down);
+    const s=Math.round((Date.now()-since)/1000); gone.textContent=why+' for '+(s<90?s+' s':Math.round(s/60)+' min')+(feeds.size?'. This is its last reading.':'.'); gone.hidden=false; if(!away.on){ away.on=true; if(feeds.size) show(); } }; live.away=away;
   async function look(){ const mine=++turn; try{ if(!document.hidden){ const r=await fetch(LIVE+'?every='+every.value+'&have='+version,{cache:'no-store'});
         if(mine!==turn) return;
-        if(r.status===202){ const told=await r.json(); away(told.down===null||told.down===undefined?false:String(told.down),'The house has been down'); } else away(r.headers.get('X-Graph-Down')||(r.status>=500),'The house has been down');
+        if(r.status===202){ const told=await r.json(); away(told.down===null||told.down===undefined?false:String(told.down),'The graph host has been down'); } else away(r.headers.get('X-Graph-Down')||(r.status>=500),'The graph host has been down');
         if(r.status===200){ const shell=r.headers.get('X-Graph-Shell'); if(shell&&typeof SHELL!=='undefined'&&shell!==SHELL){ location.reload(); return; }
           version=r.headers.get('X-Graph-Version'); kept.mayEdit=r.headers.get('X-Graph-Edit')==='1'; const p=await r.json();
-          const next=step(p); if(next.ticks){ prepare(next); next.label='Live'; const first=!PAGES.length; PAGES[0]=next; if(first){ list(0,0); hold.disabled=false; } if(shown().includes(next)) show(); } }
-        else if(r.status!==204&&!PAGES.length) legend.textContent=r.status===202?'The house is starting to listen to its edges...':'The house is not giving readings just now.'; } }
+          const next=step(p); if(next.ticks){ updateFeeds(next); hold.disabled=false; if(shown().some(page=>page?.live)) show(); } }
+        else if(r.status!==204&&!feeds.size) legend.textContent=r.status===202?'The host is collecting graph readings...':'No live graph readings available.'; } }
     catch(e){ away(true,'The server has not answered'); }
     if(mine===turn) timer=setTimeout(look,document.hidden?3000:1500); }
-  PAGES.length=0; list(0,0); selV.value='edgesa'; look(); }
+  PAGES.length=0; list('live','live'); selV.value='edgesa'; look(); }
 // The runs the chosen view draws, the one it is laid out by first.
-function shown(){ const A=PAGES[+selA.value], B=PAGES[+selB.value]; return {a:[A],edgesa:[A],edgeworka:[A],b:[B],edges:[B],edgework:[B]}[selV.value]||(selV.value==='ab'?[A,B]:[B,A]); }
-const tagged=(name,p)=>typeof LIVE==='undefined'?'':'<b style="color:'+(p===PAGES[0]?(live.away&&live.away.on?'#ff7a7a':'#5fe08a'):'#ffc46b')+'">'+name+': '+(p===PAGES[0]?(live.away&&live.away.on?'LAST READING, house down':'\u25cf LIVE'):p.label)+'</b> over '+(p.run<10?p.run.toFixed(1):p.run.toFixed(0))+' s  ';
+function shown(){ const A=selected(selA.value), B=selected(selB.value); return {a:[A],edgesa:[A],edgeworka:[A],b:[B],edges:[B],edgework:[B]}[selV.value]||(selV.value==='ab'?[A,B]:[B,A]); }
+const escapeText=text=>text.replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'})[c]);
+function tagged(name,p){
+  if(typeof LIVE==='undefined') return '';
+  const down=p.live&&live.away?.on, colour=p.live?(down?'#ff7a7a':'#5fe08a'):'#ffc46b';
+  const status=p.live?(down?'LAST READING · ':'\u25cf LIVE · '):'';
+  return '<b style="color:'+colour+'">'+name+': '+status+escapeText(p.label)+'</b> over '+p.run.toFixed(p.run<10?1:0)+' s  ';
+}
 function show(){ stopEdges(); const maps=document.getElementById('maps');
-  const A=PAGES[+selA.value], B=PAGES[+selB.value], v=selV.value, W=window.innerWidth, H=window.innerHeight-(document.body.classList.contains('full')?0:100);
+  const A=selected(selA.value), B=selected(selB.value), v=selV.value, W=window.innerWidth, H=window.innerHeight-(document.body.classList.contains('full')?0:100);
   const legend=document.getElementById('legend');
   if(!A || !B) { legend.textContent='No graph runs recorded.'; return; }
-  kept.canEdit=kept.mayEdit&&shown()[0]===PAGES[0]; const both=tagged('A',A)+tagged('B',B);
+  kept.canEdit=kept.mayEdit&&shown()[0]===feeds.get('live')?.page; const both=tagged('A',A)+tagged('B',B);
   if(/^edge/.test(v)){ const ofA=v==='edgesa'||v==='edgeworka', main=ofA?A:B, other=v==='edgediff'?A:null, grad=/^edgework/.test(v)&&metered(main)?graded(main):null; legend.innerHTML=(other?both:tagged(ofA?'A':'B',main))+(grad?gradLegend(main):edgeLegend(main,other));
     const made=renderEdges(main,other,document.documentElement.clientWidth,Math.max(320,window.innerHeight-maps.getBoundingClientRect().top-2),grad);
     if(maps.firstChild!==made||maps.childNodes.length>1) maps.replaceChildren(made); return; }

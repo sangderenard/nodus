@@ -25,6 +25,7 @@
 #include "house/avatar_projector.h"
 #include "house/avatar_circulation.h"
 #include "house/avatar_policy.h"
+#include "house/chicken_flock.h"
 #include "house/walk_world.h"
 #include "house/camera_rack.h"
 #include "house/field_init.h"
@@ -635,7 +636,7 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             if(rack.archive && rack.archive->browser)
                 targets.emplace(rack.archive->browser->program,std::vector<std::uint64_t>{rack.archive->browser->target});
             library.configure_program_targets(std::move(targets));
-            // The Phong frame can be drawn stripped (phong_level_steps); its slime, images and panoramas cannot.
+            // The Phong frame can be drawn stripped (phong_level_drops); its slime, images and panoramas cannot.
             if (has_phong && !library.configure_program_levels({{phong_program+phong_job_frame,phong_levels}}))
                 throw std::runtime_error("The library refused the Phong frame's levels");
             // Its order ports (order_0 ..): every order waiting on one is taken each pass, before the stack.
@@ -1168,7 +1169,7 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
     }
 
     // The stock tensor mint lends the U64[8,12] containers of the volunteer cycle, sized by its own saved size.
-    if (rack.library >= 0 && (spring || ray)) {
+    if (rack.library >= 0 && (spring || ray || rack.raster >= 0)) {
         Layout mint_rows;
         MintSettings mint{14, 2, {8, 12, 0, 0}, 4};
         mint_rows.inputs = 6;
@@ -2710,6 +2711,70 @@ void lay_avatar_learning(HouseBuild& h,Kinds& kinds) {
     }
 }
 
+void lay_chicken_flock(HouseBuild& h, Kinds& kinds) {
+    auto declarations=h.lines_of("map_chicken_flock");
+    if (declarations.empty()) return;
+    auto poses=h.lines_of("map_chicken_pose");
+    ChickenFlockSettings settings;
+    if (declarations.size()!=1 || poses.empty() || !h.has("map_walk_board"))
+        throw std::runtime_error("The chicken run needs one carrier, its hen poses and the walker");
+    auto& row=declarations.front();
+    const auto owner=q(row), product=q(row), python=q(row), schema=q(row);
+    int range_open{};
+    row>>settings.interval>>range_open>>settings.agents>>settings.origin[0]>>settings.origin[1]>>settings.origin[2];
+    if (!row || owner.empty() || product.empty() || python.empty() || schema.empty())
+        throw std::runtime_error("Invalid chicken flock declaration");
+    settings.pose.resize(poses.size());
+    settings.spawn.resize(poses.size());
+    for (std::size_t i=0;i<poses.size();++i) {
+        poses[i]>>settings.pose[i]>>settings.spawn[i][0]>>settings.spawn[i][1];
+        if (!poses[i]) throw std::runtime_error("Invalid hen pose binding");
+    }
+    if (!settings.valid() || (range_open!=0 && range_open!=1)) throw std::runtime_error("Invalid chicken flock settings");
+    auto design=design_of(h,kinds,product,owner);
+    std::erase_if(design.inputs,[](const auto& socket){return !socket.first.starts_with("inference_");});
+    std::erase_if(design.outputs,[](const auto& socket){return socket.first!="prediction";});
+    design.values["learning"]=0.;
+    if (design.inputs.size()!=settings.columns.size() || design.outputs.size()!=1)
+        throw std::runtime_error("The flock carrier does not expose its observation and topology sockets");
+    for (std::size_t i=0;i<settings.columns.size();++i) {
+        const auto shape=settings.shape(int(i));
+        const auto field="inference_"+std::string(settings.columns[i]);
+        if (class_field_width(design.class_text,field)!=shape[0]*shape[1])
+            throw std::runtime_error(owner+": batch width does not match "+field);
+    }
+    if (class_field_width(design.class_text,"prediction")!=settings.agents*3)
+        throw std::runtime_error(owner+": action batch does not match the coop population");
+    register_kind(kinds,product,design,owner);
+    auto* canvas=h.machine(h.place_parent(owner),owner_of(owner));
+    const int carrier=add_table_machine(h.top,canvas,design,owner);
+    const auto descriptor=h.packaged(python);
+    const auto controller=deploy_chip(h,descriptor,h.built(descriptor.parent_path())/"module_library",owner);
+    Layout spec;
+    FieldInitSettings gate;
+    gate.set_one("range_open",double(range_open));
+    gate.set_one("hen_count",double(poses.size()));
+    gate.set("sky",std::vector<double>{20.,0.});
+    spec.bios.push_back(row_of("field_init",gate));
+    spec.work={row_of("chicken_flock_in",settings),flow(h,"flow_if","flock_cycle",1),
+               {controller,{}},flow(h,"flow_end"),row_of("chicken_flock_out",settings)};
+    const auto name=owner+"/flock controls";
+    int first{};
+    const auto fields=with_power(read_text(h.packaged(schema)))+"\nfield flock_cycle float64 1\n"
+        "field flock_send_cursor float64 1\nfield flock_elapsed float64 1\n";
+    const int flock=board(h,canvas,name,fields,spec,&first);
+    if (!nodus_headless_set_module_empty_input(canvas,flock,1) ||
+        !nodus_headless_set_port_empty(canvas,flock,pin(first,1),nodus::kPortEmptySkip))
+        throw std::runtime_error("Cannot clock the flock while the carrier loads");
+    edge(canvas,carrier,nodus::machine::machine_contact(design,"prediction"),flock,pin(first,0),tensor_fifo(1));
+    for (std::size_t i=0;i<settings.columns.size();++i) {
+        const int input=nodus::machine::machine_contact(design,"inference_"+std::string(settings.columns[i]));
+        if (input<0 || !nodus_headless_set_port_empty(canvas,carrier,input,nodus::kPortEmptyWait))
+            throw std::runtime_error("Cannot seat a flock inference socket");
+        edge(canvas,flock,pin(first+4,int(i)),carrier,input,tensor_fifo(1));
+    }
+}
+
 void lay_learning(HouseBuild& h, Kinds& kinds) {
     std::string owner, product;
     for (auto& s : h.lines_of("map_learning")) {
@@ -2921,6 +2986,7 @@ void build_compute(HouseBuild& h) {
     Kinds kinds;
     lay_learning(h, kinds);
     lay_avatar_learning(h,kinds);
+    lay_chicken_flock(h,kinds);
     lay_tones(h, kinds);
     lay_resident(h);
 }
