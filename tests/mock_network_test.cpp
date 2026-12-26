@@ -156,6 +156,12 @@ Verdict tune(const mock::Network& n, const mock::Rows& rows, const std::string& 
     std::vector<view::Reading> plain;
     for (int k = 0; k < 5; ++k) plain.push_back(clone.burst({}, {}));
     const auto usual = solve::usual(plain);
+    if (tries == 0) {   // "tune:0": only which tables the graph waits for, by holding each up on the clone
+        for (const auto& p : pulls(clone, {}, usual, 10, 6000))
+            std::printf("held up | %s | %-10s works %.2f ms, a tick loses %.2f +- %.2f of what it is held up by\n", n.name.c_str(), usual.all.tables[std::size_t(p.table)].name.c_str(), p.ms, p.pull, p.doubt);
+        std::fflush(stdout);
+        std::_Exit(0);
+    }
     // The running graph is looked at once, for two seconds, and is then left as it was.
     view::Reading here;
     live.between_ticks([&](Graph& g) { g.listen(600); here = view::read(g.look()); });
@@ -231,7 +237,7 @@ int main(int argc, char** argv) {
     const auto work = fs::path(argv[1]) / ("mock_" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count()));
     std::string what = argv[2];
     int tries = 90;                                    // "tune:12" tries twelve states
-    if (const auto at = what.find(':'); at != std::string::npos) { tries = std::max(1, std::atoi(what.c_str() + at + 1)); what.resize(at); }
+    if (const auto at = what.find(':'); at != std::string::npos) { tries = std::max(0, std::atoi(what.c_str() + at + 1)); what.resize(at); }
     if (what != "burst") fs::create_directories(work);
     const std::set<std::string> only(argv + 3, argv + argc);
     try {

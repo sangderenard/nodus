@@ -1,0 +1,73 @@
+# The graph tuner
+
+A Nodus instance that makes another Nodus graph cheaper to run. It copies the graph's state, tries settings on the copy,
+and takes one to the running graph only when it is clearly better there, as a trial that undoes itself. The copy is the
+petri dish, the running graph the patient. It changes how a graph runs, never what its rows compute.
+
+Quarantined on `claude/timing-withdraws` (owner, 2026-12-25). It has not been near the house or a copy of it.
+
+## A round
+
+1. **Copy.** Between two ticks the running graph writes its file with its state. That is all the graph is asked for, besides
+   one two-second look at its cables.
+2. **Is the copy like it?** Every cable has to carry as many packets on the untouched copy as on the graph. If one does not,
+   the copy is refused and nothing more is tried: what it shows would not hold.
+3. **Bursts.** A candidate is one short run of the copy: a process of its own at idle priority wakes the saved state, sets
+   the candidate, runs 8 ticks to settle and 36 that are measured, and ends. Between bursts nothing runs, for twice as long
+   as the burst took: a third of the time at most.
+4. **Search.** Every candidate is measured between two readings of the best so far. A state is the new best after at least
+   three pairs, well clear of the readings' own noise. Four groups of states are bred apart; worse ones are let in now and
+   then (temperature), what was learnt long ago counts for less (decay), and a group that gets nowhere starts again. When
+   the two readings around a candidate differ more than twofold the machine stood still, and that pair is measured again.
+5. **Shed.** What the best state does not need is taken back out of it, in a quarter of the search's time at most.
+6. **Eight more pairs** against the untouched graph say what it is worth, sixteen when eight cannot settle it. Under 5 %, or under three times its own doubt,
+   the graph is left alone.
+7. **Is the result as good?** A graph whose answers depend on time brings a check of its own. The sound network is listened
+   to on the copy, with and without the change.
+8. **The patient.** Four turns without and with the change on the running graph. A trial undoes itself after so many ticks
+   even if the tuner is gone. It has to be better in all four and as good by the same check.
+
+## What it goes by
+
+Cost = (milliseconds a tick + a tenth of the milliseconds of table work, on any thread) / freshness.
+
+- **Freshness** of an end of the graph is 1 while its results are no later than is due, then what was due over how late they
+  are. It has **two contracts**, one in ticks and one in milliseconds, each kept or broken by itself; the worse one counts.
+  Unless one is given, a result is due by the time the next one comes.
+- A graph that no longer keeps its clock stays fresh in ticks and goes stale in time.
+- A cable that carries fewer packets, refuses or overwrites more, or a table that starves: the state is out, whatever it saves.
+
+## What it can turn
+
+| setting | on the copy | the standing row on a running graph |
+|---|---|---|
+| a table's run mode: with the tick, on one thread, on its own | yes | yes |
+| how often a table on its own runs, or what it follows | yes | yes |
+| ticks a table skips | yes | yes |
+| packets a table takes in one run | yes | no, its record does not name it |
+| threads that share a canvas's tick | yes | no, the same |
+| copies of a table that keeps nothing | not built | not built |
+| which way a packet goes at a junction | not built | not built |
+| rows fused into one | the house's own fuser, apart from this | the same |
+
+## Which table the graph waits for
+
+`pulls` in `tests/clone_tuner.h` holds one table at a time up on the copy, by a known time in every run, and says what the
+tick loses of it: 1 is a table the whole graph waits for, 0 one that nobody does. How busy a table is does not say that.
+
+## Where its parts are
+
+- The search and the score: `module_library/source/tools/house/graph_solver.h`. No threads, files or clocks in it.
+- The standing instance: `tools/graph_solve` lays the solver row and its link as a small canvas; `--stand` keeps it searching
+  again when a tick comes to cost something else, `--yield` makes it wait for traffic, `--save` writes the canvas for the
+  native host. It works **on the running graph itself**.
+- The petri dish: `tests/clone_tuner.h` (copy, bursts, refusal, self-undoing turns). **It is in the test programs, not yet in
+  the instance.**
+- Settings go in as one change with one undo: `include/graph_policy.h`.
+
+## What it cannot say
+
+- A gain on the copy is a sign and not a promise: the copy runs beside the graph, at idle priority, in short bursts.
+- It does not know what a graph is for. Without a check of its own, a graph's results are only known to be as many and as
+  fresh, not as good.
+- A state holds for the machine and the load it was found on.

@@ -15,6 +15,8 @@ struct Made {
     std::vector<double> ms;
     std::vector<bool> breaks_free;
     double pooled = .6, off = .1, fixed = 4, noise = .05;
+    double stalls = 0;       // how often the machine stands still over a reading, or over the next two
+    int stalled = 0;
     // Two joined tables: Free one at a time costs more, both together saves; and Pooled, which helps each alone, is
     // the choice in the way.
     struct Pair { int a, b; double alone, both; };
@@ -43,6 +45,8 @@ struct Made {
         Measure m;
         m.cost = exact(s, m.sound) * (1 + noise * std::normal_distribution<double>()(random));
         if (chance() < .03) m.cost *= 1.6;   // a hiccup of the machine
+        if (stalls > 0 && !stalled && chance() < stalls) stalled = chance() < .5 ? 1 : 2;
+        if (stalled) { --stalled; m.cost *= 100; }   // late in time: the freshness it lost is in the cost
         return m;
     }
     double chance() { return std::uniform_real_distribution<double>(0, 1)(random); }
@@ -113,6 +117,12 @@ int main() {
     for (int t = 30; t < 60; t += 3) if (!timed.breaks_free[std::size_t(t)]) timed.timed.push_back(t);
     trials("timed", timed, 1500, .5, .75);
 
+    // Where the machine stands still now and then: one such reading is not the end of a good state.
+    Made stalling = made;
+    stalling.stalls = .02;
+    trials("stalling", stalling, 1500, .5, .75);
+    trials("stalling, a short search", stalling, 400, .3, .55);
+
     // Where no setting helps, nothing is claimed.
     Made flat = made;
     flat.pooled = 1.02; flat.off = 1.05;
@@ -124,6 +134,18 @@ int main() {
         claimed += !search.best().empty() && search.gain() > 2.6 * search.doubt();
     }
     std::printf("no gain to find: claimed in %d of 20\n", claimed);
+    CHECK(claimed <= 2);
+    // Nor by more pairs, on a machine that stands still now and then.
+    flat.stalls = .02;
+    claimed = 0;
+    for (int seed = 1; seed <= 100; ++seed) {
+        flat.random.seed(std::uint64_t(seed) * 79);
+        flat.stalled = 0;
+        Search search(all_of(flat), std::uint64_t(seed));
+        run(search, flat, 300);
+        claimed += !search.best().empty() && search.gain() >= .05 && search.gain() >= 3 * search.doubt();
+    }
+    std::printf("no gain to find, stalling: claimed in %d of 100\n", claimed);
     CHECK(claimed <= 2);
 
     // An earlier best is where a new search starts.

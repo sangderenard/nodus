@@ -400,7 +400,15 @@ public:
             const double before = last_;
             last_ = m.cost;
             if (before > 0) { drift_.push_back(std::fabs(m.cost - before) / m.cost); if (drift_.size() > 40) drift_.pop_front(); }
-            if (open_) pair((trial_cost_ - (before > 0 ? (before + m.cost) / 2 : m.cost)) / m.cost);
+            // Two readings of one state that differ this much are the machine standing still, whatever was tried between
+            // them: that pair is measured again. It goes by the readings of the reference alone, so no candidate gains by it.
+            if (open_ && before > 0 && std::max(before, m.cost) > (2 + 6 * noise()) * std::min(before, m.cost) && again_ < 3) {
+                ++again_; ++spoiled_;
+                open_ = false;
+            } else again_ = 0;
+            // The most a pair can gain is all of the cost, so the most it can lose is as much: one reading that stalled
+            // does not outweigh all the others.
+            if (open_) pair(std::min(1., (trial_cost_ - (before > 0 ? (before + m.cost) / 2 : m.cost)) / m.cost));
             if (!done_) now_ = Now::candidate;
             return;
         }
@@ -445,6 +453,7 @@ public:
     int kept() const { return kept_; }              // times the best was replaced
     int restarts() const { return restarts_; }      // times an island was settled again
     int windows() const { return windows_; }
+    int spoiled() const { return spoiled_; }        // pairs measured again because the machine stood still
     const std::string& why() const { return why_; }
     double noise() const {                          // of one reading, as a share of it
         if (drift_.size() < 4) return .04;
@@ -483,7 +492,7 @@ private:
     std::vector<double> differences_;
     std::deque<double> drift_;
     double wins_[kinds]{}, tries_[kinds]{};
-    int tried_{}, kept_{}, windows_{}, restarts_{}, lulls_{};
+    int tried_{}, kept_{}, windows_{}, restarts_{}, lulls_{}, again_{}, spoiled_{};
     std::string why_;
 
     // How much worse than an island's worst a state may be and still get in, one time in e: as much as two readings of the
@@ -557,7 +566,8 @@ private:
         const int n = int(differences_.size());
         if (job_ == Job::finish) {
             gain_ = -m; doubt_ = e;
-            done_ = n >= pairs;
+            // A gain these pairs show and cannot settle gets as many again, once.
+            done_ = n >= 2 * pairs || (n >= pairs && (-m < .05 || -m >= 3 * e));
             return;
         }
         if (job_ == Job::shed) {
