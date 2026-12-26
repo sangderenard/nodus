@@ -44,6 +44,28 @@ graph alone. Row libraries stay in `<folder>/child/rows` under their hash, so a 
 another processor or system is refused: its rows would not run here, and other timings would say nothing about it. The kit's
 rows are programs and the child runs them: tune graphs you would run yourself.
 
+- A graph that runs flat out, with no clock of its own, is refused: the child carries fewer packets a second than it does. Give
+  both sides a rate (`--rate` here is the graph's ticks a second).
+- The rows of the tuner are compiled at its first run in a new library folder. It says nothing meanwhile; 90 seconds were seen.
+- The program needs the core's `.lib` files beside it, not only its DLLs, to compile them.
+
+## Tuning as a graph starts
+
+For a start-up that has the graph tuned before its tables are fused and compiled:
+
+1. Start the graph with `--offer-tuning tuner:asked:keep:<seconds>:<folder>`. Which side opens the link is free. If the graph
+   opens it, start the graph first; the tuner then dials.
+2. Start `nodus_graph_solve ... --keep --minutes=<search> --within=<whole visit>` from whatever starts the graph.
+3. **Wait for the tuner's process to end.** That is the one sign that always comes: 0 it came to an answer, 1 it did not. The port
+   `tuner.findings` says what the answer was, but says nothing when the tuner could not start or was cut off.
+4. Go on in either case. After 0 the graph has what was kept. After 1 it has the settings it started with: at once, or, if
+   it was cut off in a live turn, when that trial runs out, which is after 1200 ticks at most. Fusing is refused until then.
+
+`--minutes` bounds the search, not the rest: the kit, the first look, the check and the live turns come to it. `--within` bounds all of
+it. Tried: with nobody to link to and `--within=0.3` it ended with 1 after 30 seconds; cut off after 1.2 minutes in the middle
+of its search, the graph had its own settings, delivered as before, and no child was left. A whole visit with `--minutes=5` took
+3 to 4 minutes on most of the mock networks. The house has not been measured.
+
 ## A round
 
 1. **A look, then the kit.** One two-second look at the running graph's cables and tables. Then the kit: the state, written between

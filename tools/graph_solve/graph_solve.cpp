@@ -14,7 +14,7 @@
 //                     --keep-link=<ws, wss, udp-host or udp-dialer>:<host>:<port>:<name>:<key file>   or
 //                     --open-link=<name>:<port>:<key file>   (both are the native host's, tools/native_host.h, without the link's id: it is "tunee")
 //                     [--no-hold] [--rate=<the graph's ticks a second, 60>] [--page=<a Nodus graph page>] [--label=<name>]
-//                     [--minutes=20] [--window=2] [--settle=0.4] [--seed=1] [--start=<best.txt>]... [--keep]
+//                     [--within=<minutes for the whole visit>] [--minutes=20] [--window=2] [--settle=0.4] [--seed=1] [--start=<best.txt>]... [--keep]
 //                     [--direct] [--players] [--from=<table>] [--to=<table>] [--policy-port=<the graph's solver port, 18831>]
 //                     [--stand] [--model] [--yield=<from|to|packets a second>]... [--save=<canvas>]
 // --model lays the row that learns from the record beside the solver (graph_model.py) and gives it the solver's suggestions
@@ -27,7 +27,7 @@
 // The folder gets record.jsonl (every reading) and best.txt (the best state so far: canvas module mode skip clock [b=batch] [w=threads] name).
 // --page puts the solver's own canvas and each burst of the copy on that page (HOUSE_RUN_GRAPH's).
 // It ends with 0 when it came to an answer, "leave it as it is" among them, and 1 when it did not, a copy that is not like the graph
-// among those.
+// among those, or when --within ran out: linked or not, it leaves then, and what was on trial undoes itself.
 #include "../house_build/policy_port.h"
 #include "house/row_settings.h"
 #include "graph_policy.h"
@@ -176,6 +176,7 @@ int main(int argc, char** argv) {
     bool keep = false, players = false, good = true, direct = false;
     double rate = 60;
     bool hold = true;
+    double within = 0;                                                       // minutes for the whole visit, 0 no limit
     std::string page, label = "graph solver", copy, rows, dial, listen;      // `copy`: the child's canvas
     int settling = 8, ticks = 36;
     for (int i = 1; i < argc; ++i) {
@@ -202,6 +203,7 @@ int main(int argc, char** argv) {
         else if (name == "--page") page = v;
         else if (name == "--label") label = v;
         else if (name == "--no-hold") hold = false;
+        else if (name == "--within") within = std::atof(v.c_str());
         else if (name == "--keep-link") dial = v;
         else if (name == "--open-link") listen = v;
         else if (name == "--child") copy = v;
@@ -399,6 +401,8 @@ int main(int argc, char** argv) {
         }
         // With a child its lines are as far apart as its bursts, and one of those is given 15 minutes. It waits as long to be linked.
         if (now - heard > std::chrono::seconds(direct ? 90 : 3600)) { std::fprintf(stderr, "graph solve: nothing heard from the house for 90 s\n"); over = true; }
+        // Called in by something that waits for it to be over: linked or not, it leaves in time. A change on trial and a hold end by themselves.
+        if (!over && within > 0 && at > within * 60) { std::fprintf(stderr, "graph solve: no answer within %g minutes\n", within); over = true; }
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(500));   // the last undo goes out
