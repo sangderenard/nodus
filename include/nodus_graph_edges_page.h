@@ -424,7 +424,8 @@ R"JS(  // What is held can be changed: a table's running, or a path's contract w
     scene.buds.draw(w,H,cam,b=>[...budStage(b,now,calm),!focus||focus.table&&(b.g.unit===focus.table||b.g.tables.includes(focus.table))?1:.1]); if(typeof realDraw==='function') realDraw({gl:ui.gl,p,paths,curves,cam,w,h:H,inFocus,calm}); edgeFrame=requestAnimationFrame(frame); })(performance.now());
   return ui.holder; }
 const gradeBy=()=>{ let by='even'; try{ by=localStorage.getItem('graph gradient')||by; }catch(e){} return by==='time'?'time':'even'; };
-// On a live page a table's place in the rainbow goes on from where it was, a sixth of the way each reading: one reading's luck
+)JS"
+R"JS(// On a live page a table's place in the rainbow goes on from where it was, a sixth of the way each reading: one reading's luck
 // does not recolour the graph. Its milliseconds are this reading's own.
 const PLACES=new Map();
 const graded=p=>{ const g=gradient(p), by=gradeBy(); g.of.forEach((v,t)=>{ if(typeof LIVE==='undefined'||!p.live){ v.x=v[by]; return; } if(v.held===by) return;
