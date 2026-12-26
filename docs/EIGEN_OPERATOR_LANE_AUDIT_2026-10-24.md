@@ -562,3 +562,22 @@ machine it runs on and runs 13 tensor tests, for ARM in particular. All pass on
 x64 (GCC 13.3, AVX-512), and the comparison also with the core built with fused
 multiply-add, which GCC uses unasked on ARM. **Not yet run on ARM.** It leaves
 out `test_vocab_tool_dll`, which skips itself on Linux.
+
+**Taken in, 2026-12-25 (the owner's word):** `e2b307c`'s `in_memory_backend.cpp`.
+Looking a tensor up, mapping and unmapping it share the store's lock; making,
+destroying, moving or changing one still holds it alone. Merged line before and
+after, median of 3 alternating passes, ns a call:
+
+| call | threads | before | after |
+|---|---|---|---|
+| add, 3 x 257 | 1 | 1292 | 1296 |
+| add, 3 x 257 | 4 | 4221 | 2909 |
+| add, 3 x 257 | 12 | 66.5k | 11.6k |
+| add, 3 x 257 | 23 | 151k | 24.4k |
+| add with its output made and destroyed | 12 | 183k | 98.8k |
+| add with its output made and destroyed | 23 | 329k | 189k |
+| product, 3 x 512 x 257 | 23 | 150k | 36.1k |
+
+The answers are the same to the bit. 22 threads reading, adding, replacing and
+destroying the same tensors for 7 s, also in a store so small that it had to grow:
+nothing read wrong and nothing left over.

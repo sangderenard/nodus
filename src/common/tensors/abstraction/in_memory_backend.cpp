@@ -33,6 +33,7 @@
 #endif
 // ---- end platform region ----
 #include <mutex>
+#include <shared_mutex>
 #include <condition_variable>
 #include <thread>
 #include <chrono>
@@ -70,7 +71,7 @@ struct TensorRecord {
     bool owns_lease = false;
     std::atomic<uint32_t> lease_refs{0};
     std::atomic<uint32_t> map_refs{0};
-    uint32_t record_maps = 0;
+    std::atomic<uint32_t> record_maps{0};   // counted under the shared lock
     bool destroy_pending = false;
     std::atomic<bool> alive{false};
     std::atomic<uint64_t> next_free_id{0};
@@ -157,7 +158,12 @@ static Arena* g_active_arena = nullptr;
 
 // Record publication, map registration, and arena replacement use the same
 // lock. Payload access after map() is pinned by the owner's map_refs.
-static std::mutex g_lifecycle_mu;
+// What only reads a record or counts a map of it holds the lock shared
+// (describe, map, unmap of a tensor nobody destroyed): one operation does that
+// nine times, and holding every other thread out for each made 23 threads
+// together slower than one. Whatever publishes, changes or frees a record
+// holds it alone.
+static std::shared_mutex g_lifecycle_mu;
 static std::atomic<InMemoryBackend::ArenaBackingPolicy> g_arena_backing_policy{InMemoryBackend::ArenaBackingPolicy::VirtualOnly};
 static std::atomic<uint64_t> g_arena_reserve_bytes{10ull * 1024ull * 1024ull * 1024ull};
 static std::atomic<uint64_t> g_arena_min_commit_bytes{256ull * 1024ull * 1024ull};
@@ -1786,7 +1792,7 @@ const char* InMemoryBackend::name() const {
 }
 
 AbstractTensorHandle InMemoryBackend::create(const TensorDesc& desc) {
-    std::lock_guard<std::mutex> lifecycle(g_lifecycle_mu);
+    std::lock_guard<std::shared_mutex> lifecycle(g_lifecycle_mu);
     AbstractTensorHandle handle{};
     const uint64_t elements = desc.shape.element_count();
     const size_t element_bytes = tensor_dtype_size_bytes(desc.dtype);
@@ -1860,7 +1866,7 @@ AbstractTensorHandle InMemoryBackend::create(const TensorDesc& desc) {
 }
 
 void InMemoryBackend::destroy(AbstractTensorHandle handle) {
-    std::lock_guard<std::mutex> lifecycle(g_lifecycle_mu);
+    std::lock_guard<std::shared_mutex> lifecycle(g_lifecycle_mu);
     if (!abstract_tensor_handle_is_valid(handle)) return;
     TensorRecord* rec = find_record(handle.id);
     if (!rec || !rec->alive.load(std::memory_order_acquire) || rec->destroy_pending) return;
@@ -1874,7 +1880,7 @@ void InMemoryBackend::destroy(AbstractTensorHandle handle) {
 }
 
 bool InMemoryBackend::describe(AbstractTensorHandle handle, TensorDesc* out) const {
-    std::lock_guard<std::mutex> lifecycle(g_lifecycle_mu);
+    std::shared_lock<std::shared_mutex> lifecycle(g_lifecycle_mu);
     if (!out || !abstract_tensor_handle_is_valid(handle)) return false;
     TensorRecord* rec = find_record(handle.id);
     if (!rec || !rec->alive.load(std::memory_order_acquire) || rec->destroy_pending) return false;
@@ -1886,7 +1892,7 @@ bool InMemoryBackend::get_item(AbstractTensorHandle handle,
                                const TensorIndexSpec& index,
                                AbstractTensorHandle* out_handle,
                                TensorDesc* out_desc) {
-    std::lock_guard<std::mutex> lifecycle(g_lifecycle_mu);
+    std::lock_guard<std::shared_mutex> lifecycle(g_lifecycle_mu);
     if (!out_handle || !out_desc || !abstract_tensor_handle_is_valid(handle)) return false;
     TensorRecord* rec = find_record(handle.id);
     if (!check_record_alive(rec) || rec->destroy_pending) return false;
@@ -1962,7 +1968,7 @@ bool InMemoryBackend::get_item(AbstractTensorHandle handle,
 bool InMemoryBackend::set_item(AbstractTensorHandle handle,
                                const TensorIndexSpec& index,
                                AbstractTensorHandle value) {
-    std::lock_guard<std::mutex> lifecycle(g_lifecycle_mu);
+    std::lock_guard<std::shared_mutex> lifecycle(g_lifecycle_mu);
     if (!abstract_tensor_handle_is_valid(handle) || !abstract_tensor_handle_is_valid(value)) return false;
     TensorRecord* rec = find_record(handle.id);
     TensorRecord* val = find_record(value.id);
@@ -2122,7 +2128,7 @@ bool InMemoryBackend::set_item(AbstractTensorHandle handle,
 }
 
 bool InMemoryBackend::get_allocation_info(AbstractTensorHandle handle, AllocationInfo* out) const {
-    std::lock_guard<std::mutex> lifecycle(g_lifecycle_mu);
+    std::lock_guard<std::shared_mutex> lifecycle(g_lifecycle_mu);
     if (!out || !abstract_tensor_handle_is_valid(handle)) return false;
     TensorRecord* rec = find_record(handle.id);
     if (!rec) return false;
@@ -2134,7 +2140,7 @@ bool InMemoryBackend::get_allocation_info(AbstractTensorHandle handle, Allocatio
 }
 
 bool InMemoryBackend::get_arena_stats(ArenaStats* out) const {
-    std::lock_guard<std::mutex> lifecycle(g_lifecycle_mu);
+    std::lock_guard<std::shared_mutex> lifecycle(g_lifecycle_mu);
     if (!out) return false;
     if (!arena_ensure_initialized()) return false;
     std::lock_guard<std::mutex> lock(g_arena.lease_mu);
@@ -2156,7 +2162,7 @@ bool InMemoryBackend::get_arena_stats(ArenaStats* out) const {
 }
 
 bool InMemoryBackend::map(AbstractTensorHandle handle, void** out_data, size_t* out_bytes) const {
-    std::lock_guard<std::mutex> lifecycle(g_lifecycle_mu);
+    std::shared_lock<std::shared_mutex> lifecycle(g_lifecycle_mu);
     if (!out_data || !out_bytes || !abstract_tensor_handle_is_valid(handle)) return false;
     TensorRecord* rec = find_record(handle.id);
     if (!rec || !rec->alive.load(std::memory_order_acquire) || rec->destroy_pending) return false;
@@ -2171,8 +2177,22 @@ bool InMemoryBackend::map(AbstractTensorHandle handle, void** out_data, size_t* 
 }
 
 void InMemoryBackend::unmap(AbstractTensorHandle handle) const {
-    std::lock_guard<std::mutex> lifecycle(g_lifecycle_mu);
     if (!abstract_tensor_handle_is_valid(handle)) return;
+    {
+        // Not destroyed: nothing is freed here, and a destroy after this sees
+        // the counts as they are left.
+        std::shared_lock<std::shared_mutex> lifecycle(g_lifecycle_mu);
+        TensorRecord* rec = find_record(handle.id);
+        if (!rec || !rec->record_maps) return;
+        TensorRecord* owner = rec->owns_lease ? rec : find_record(rec->lease_owner_id);
+        if (!owner) return;
+        if (!rec->destroy_pending) {
+            owner->map_refs.fetch_sub(1, std::memory_order_acq_rel);
+            --rec->record_maps;
+            return;
+        }
+    }
+    std::lock_guard<std::shared_mutex> lifecycle(g_lifecycle_mu);
     TensorRecord* rec = find_record(handle.id);
     if (!rec || !rec->record_maps) return;
     TensorRecord* owner = rec->owns_lease ? rec : find_record(rec->lease_owner_id);
@@ -2190,7 +2210,7 @@ bool InMemoryBackend::ensure_zeroed(AbstractTensorHandle handle,
                                     bool keep_in_place,
                                     uint64_t byte_offset,
                                     uint64_t byte_count) {
-    std::lock_guard<std::mutex> lifecycle(g_lifecycle_mu);
+    std::lock_guard<std::shared_mutex> lifecycle(g_lifecycle_mu);
     if (!abstract_tensor_handle_is_valid(handle)) return false;
     TensorRecord* rec = find_record(handle.id);
     if (!check_record_alive(rec) || rec->destroy_pending) return false;
@@ -2256,7 +2276,7 @@ void InMemoryBackend::set_arena_span_nodes(uint64_t nodes) {
 }
 
 void InMemoryBackend::reset_arena_for_testing() {
-    std::lock_guard<std::mutex> lifecycle(g_lifecycle_mu);
+    std::lock_guard<std::shared_mutex> lifecycle(g_lifecycle_mu);
     for (auto& arena_ptr : g_arena_books) {
         Arena* arena = arena_ptr.get();
         if (!arena) continue;
