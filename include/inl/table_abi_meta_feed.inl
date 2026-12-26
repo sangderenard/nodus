@@ -259,6 +259,27 @@ extern "C" int32_t gp_table_meter_read(GP_TableContext* ctx, GP_EdgeMeterTotals*
     return static_cast<int32_t>(n);
 }
 
+extern "C" void gp_table_meter_begin_tick(GP_TableContext* ctx) {
+    GP_MetaGroup* mg = ctx && !ctx->meta_groups.empty() && ctx->payload_meter.load(std::memory_order_acquire) ? edge_meter_group(ctx) : nullptr;
+    if (!mg) return;
+    std::lock_guard<std::mutex> lk(mg->feed_mu);
+    const auto began = std::chrono::steady_clock::now();
+    const size_t count = std::min(mg->totals.size(), ctx->edge_fifos.size());
+    for (size_t e = 0; e < count; ++e) {
+        auto& t = mg->totals[e];
+        const auto& was = mg->marks[e];
+        const auto& f = ctx->edge_fifos[e];
+        if (!t.feeds || !was.readers || !f.impl || f.impl.get() != was.fifo) continue;
+        const uint64_t head = f.impl->write_seq.load(std::memory_order_acquire);
+        if (head == was.head) continue;                 // nothing came since: counted at the tick's end
+        uint64_t read = head;
+        if (!f.slowest_reader(head, read)) continue;
+        const uint64_t lying = std::min<uint64_t>(head - read, f.impl->slots);
+        if (lying > t.occupancy) { t.occupancy_sum += lying - t.occupancy; t.occupancy = static_cast<uint32_t>(lying); }
+    }
+    mg->meter_own_ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - began).count());
+}
+
 extern "C" int32_t gp_table_meta_feed_tick(GP_TableContext* ctx, uint64_t tick_id) {
     if (!ctx || ctx->meta_groups.empty()) return 0;   // no groups: the scheduler pays one branch
     const uint64_t now = meta_steady_ns();

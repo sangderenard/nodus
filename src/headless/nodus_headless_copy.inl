@@ -11,12 +11,17 @@
 // (--port-shift, contract_listener.h), so it runs beside this one. A row that holds an absolute path in its own state
 // takes that with it: such rows are the copy's to be given other settings.
 //
+// A copy may be of the state alone: the canvas and start.args are written and that is all. No link is hosted for it, no
+// key is made and nothing is started; asked for again under the same name, it is written anew (the graph solver, which runs
+// it a few ticks at a time).
+//
 // Request now, read later: the call records the copy and returns. The rows are built on a thread of their own, the
 // canvas is written at the first boundary after they are, and nodus_headless_copy_state says how far it has really got.
 
 struct InstanceCopy {
     std::string name, folder, host, repo, builder, link, key_file, extra;
     bool child = false;
+    bool state_only = false;
     int32_t port = 0;
     int32_t shift = 0;                                      // what its fixed ports are moved by
     std::vector<std::string> libraries;                     // each library this instance's rows come from
@@ -68,10 +73,12 @@ std::vector<std::string> copy_arguments(const InstanceCopy& c) {
     for (const auto& library : c.made) { a.push_back("--row-library"); a.push_back(library); }
     a.push_back("--port-shift");
     a.push_back(std::to_string(c.shift));
-    a.push_back("--keep-link");
-    a.push_back("home:ws:127.0.0.1:" + std::to_string(c.port) + ":" + c.link + ":" + c.key_file);
-    a.push_back("--share-graph");
-    a.push_back("home");
+    if (!c.state_only) {
+        a.push_back("--keep-link");
+        a.push_back("home:ws:127.0.0.1:" + std::to_string(c.port) + ":" + c.link + ":" + c.key_file);
+        a.push_back("--share-graph");
+        a.push_back("home");
+    }
     std::istringstream extra(c.extra);
     for (std::string line; std::getline(extra, line);) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -102,7 +109,8 @@ void write_copy(NodusHeadlessGraph* top, InstanceCopy& c) {
     }
     if (!c.child) {
         c.stage = nodus::work::kCopyWritten;
-        std::fprintf(stderr, "[copy] %s written: %d of %d libraries built from source; it dials 127.0.0.1:%d when it is started\n",
+        if (c.state_only) std::fprintf(stderr, "[copy] %s: the state is written\n", c.name.c_str());
+        else std::fprintf(stderr, "[copy] %s written: %d of %d libraries built from source; it dials 127.0.0.1:%d when it is started\n",
                      c.name.c_str(), c.built.load(), c.rows.load(), c.port);
         return;
     }
@@ -184,7 +192,12 @@ extern "C" int32_t nodus_headless_copy_instance(NodusHeadlessGraph* g, const cha
     if (g->parent) return fail("a copy is of the whole instance: ask its top canvas");
     if (!link_name_ok(name, 40)) return fail("the copy has no usable name");
     if ((child & 1) && (!host_program || !*host_program)) return fail("a child needs the host program to start");
-    if (copy_named(g, name)) return fail("there is a copy of that name already");
+    const bool state_only = (child & 4) != 0;
+    if (state_only && (child & 1)) return fail("a copy of the state alone starts nothing");
+    if (const auto old = copy_named(g, name)) {
+        if (!state_only || !old->state_only || old->stage == nodus::work::kCopyBuilding) return fail("there is a copy of that name already");
+        std::erase(g->copies, old);
+    }
     auto c = std::make_shared<InstanceCopy>();
     c->name = name;
     c->folder = fs::absolute(fs::path(folder)).generic_string();
@@ -194,6 +207,7 @@ extern "C" int32_t nodus_headless_copy_instance(NodusHeadlessGraph* g, const cha
     c->repo = whole(repo);
     c->builder = whole(row_builder);
     c->child = (child & 1) != 0;
+    c->state_only = state_only;
     c->shift = 1000 * int32_t(g->copies.size() + 1);
     c->extra = host_arguments ? host_arguments : "";
     c->link = std::string("copy.") + name;
@@ -201,17 +215,18 @@ extern "C" int32_t nodus_headless_copy_instance(NodusHeadlessGraph* g, const cha
     fs::create_directories(fs::path(c->folder) / "rows", e);
     if (!fs::is_directory(fs::path(c->folder) / "rows", e)) return fail("its folder could not be made");
     // The way back here: a link of the copy's own, hosted on loopback, its key in a file only the two of them are told of.
-    c->key_file = (fs::path(c->folder) / "link.key").generic_string();
-    {
+    if (!state_only) {
+        c->key_file = (fs::path(c->folder) / "link.key").generic_string();
         uint8_t key[32];
         nodus::link::random_bytes(key, sizeof(key));
         std::ofstream out(c->key_file, std::ios::binary);
         out.write(reinterpret_cast<const char*>(key), sizeof(key));
         if (!out) return fail("its link's key could not be written");
+        out.close();
+        c->port = nodus_headless_open_link_host(g, c->link.c_str(), c->link.c_str(), 0, 0, c->key_file.c_str());
+        if (c->port <= 0) return fail("no link could be hosted for it");
+        nodus_headless_view_graph(g, c->link.c_str(), name, 500);      // its graph, when it has joined
     }
-    c->port = nodus_headless_open_link_host(g, c->link.c_str(), c->link.c_str(), 0, 0, c->key_file.c_str());
-    if (c->port <= 0) return fail("no link could be hosted for it");
-    nodus_headless_view_graph(g, c->link.c_str(), name, 500);      // its graph, when it has joined
     {   // every library a row of any canvas of the tree comes from
         PolicySuspension held;
         const PolicyTopology tree(g, held);
@@ -279,7 +294,7 @@ int32_t run_copy_request(NodusHeadlessGraph* g, const nodus::canvas_hook::Reques
     if (line.size() < 5 || h.data_bytes) { said = "a name, a folder, the checkout, the row builder and the host program, a line each"; return -1; }
     char why[1024] = {};
     if (nodus_headless_copy_instance(g, line[0].c_str(), line[1].c_str(), line[4].c_str(), line[2].c_str(), line[3].c_str(),
-                                     (h.a == 1 ? 1 : 0) | (h.b == 1 ? 2 : 0), rest.c_str(), why, sizeof(why))) return 1;
+                                     (h.a == 1 ? 1 : 0) | (h.b == 1 || h.b == 2 ? 2 : 0) | (h.b == 2 ? 4 : 0), rest.c_str(), why, sizeof(why))) return 1;
     said = why;
     return -1;
 }

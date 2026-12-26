@@ -10,6 +10,15 @@
 //                                                         stops and rests, for each thing it tries. What it finds is put on
 //                                                         the live graph in turns with what it had, each time undoing itself,
 //                                                         and judged there by the stations' own counts and a stopwatch.
+//   mock_network_test <work folder> solve:<nodus_graph_solve>[:minutes] [network]...   the same with the program that is deployed: it
+//                                                         is started beside the live graph and told to keep what it proves. The graph
+//                                                         has a link for it, on which it offers itself for tuning; some dial the tuner
+//                                                         and some are dialled. Before and after are judged here.
+//   mock_network_test <work folder> direct:<nodus_graph_solve>[:minutes] [network]...   the same with --direct: no child, over a policy port
+#include "../tools/house_build/policy_port.h"   // first: winsock2.h before windows.h
+#include "nodus_link.h"
+#undef near
+#undef far
 #include "clone_tuner.h"
 
 #include <algorithm>
@@ -167,7 +176,7 @@ Verdict tune(const mock::Network& n, const mock::Rows& rows, const std::string& 
     live.between_ticks([&](Graph& g) { g.listen(600); here = view::read(g.look()); });
     std::this_thread::sleep_for(std::chrono::seconds(2));
     live.between_ticks([&](Graph& g) { here = view::between(here, view::read(g.look())); g.ask(hook::request(hook::Op::MeterEdges, 1, -1, -1, 0, -1, "", nullptr, 0)); });
-    v.unlike = differs(here, usual.all);
+    v.unlike = solve::unlike(here, usual.all);
     v.bursts = clone.bursts;
     if (!v.unlike.empty()) { v.right = n.answer == mock::Answer::refuse; return v; }
     const auto may = solve::candidates(usual.all);
@@ -224,6 +233,102 @@ Verdict tune(const mock::Network& n, const mock::Rows& rows, const std::string& 
     v.right = n.answer == mock::Answer::leave ? !v.attractive : n.answer == mock::Answer::gain && v.attractive && v.pairs_better == v.pairs && v.live_gain >= .05 && v.delivered >= .95;
     return v;
 }
+Verdict solved(const mock::Network& n, const mock::Rows& rows, const std::string& stream, const fs::path& folder, const std::string& solver, double minutes, int port) {
+    Verdict v;
+    v.network = n.name;
+    fs::create_directories(folder);
+    auto* top = mock::build(n, rows, folder.string());
+    // Odd ones dial the tuner, even ones are dialled by it; a third may not be held, a third when asked, a third when the program in it says so.
+    const bool dials = (port / 10) % 2, reports = stream.empty() && (port / 10) % 5 == 0;   // every fifth only wants to be told
+    const int hold = (port / 10) % 3;
+    const auto key = (folder / "link.key").generic_string();
+    { nodus::link::Key k{}; nodus::link::random_bytes(k.data(), k.size()); std::ofstream(key, std::ios::binary).write(reinterpret_cast<const char*>(k.data()), std::streamsize(k.size())); }
+    if (!stream.empty()) {                             // the old way: only a policy port, and every state on this very graph
+        auto link = house_build::solver_policy;
+        link.port = std::uint16_t(port);
+        const auto [table, row] = house_build::lay_policy_stream(top, link, stream.c_str(), false);
+        house_build::connect_policy_port(top, table, row, link);
+    } else {
+    mock::must(dials ? nodus_headless_open_link_dial(top, "tuner", "ws", "127.0.0.1", std::uint16_t(port), "tuning", key.c_str()) :
+                       nodus_headless_open_link_host(top, "tuner", "tuning", std::uint16_t(port), 0, key.c_str()) == port, "no link");
+    mock::must(nodus_headless_offer_tuning(top, "tuner", (folder / "kit").string().c_str(), hold, !reports, 600), "tuning is not offered");
+    if (hold == 2) {
+        const std::uint64_t one[1] = {1};
+        const std::uint8_t yes = 1;
+        const auto word = nodus_tensor_create(NODUS_DTYPE_U8, 1, one);
+        nodus_tensor_write(word, 0, &yes, 1);
+        mock::must(nodus_headless_canvas_port_publish(top, "tuner.may_hold", &word, sizeof word), "the graph's word on being held");
+    }
+    }
+    std::atomic<bool> none{false};
+    Live live(top, none, n.name);
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    struct Seen { double tick = 0, delivered = 0, age = 0; std::vector<std::array<int, 6>> set; };
+    const auto look = [&] {
+        Seen s;
+        std::vector<mock::Counts> a, b;
+        live.between_ticks([&](Graph& g) { a = mock::truth(mock::inside(g.top), n); });
+        live.ticks();
+        std::this_thread::sleep_for(std::chrono::seconds(6));
+        s.tick = mean(live.ticks());
+        live.between_ticks([&](Graph& g) {
+            b = mock::truth(mock::inside(g.top), n);
+            std::vector<std::uint8_t> out(1 << 20);
+            const auto ask = gp::encode(gp::Policy{});
+            const auto size = nodus_headless_graph_policy(g.top, ask.data(), std::int64_t(ask.size()), out.data(), std::int64_t(out.size()));
+            gp::Policy now;
+            mock::must(size > std::int64_t(sizeof(gp::Receipt)) && gp::decode(out.data() + sizeof(gp::Receipt), std::size_t(size) - sizeof(gp::Receipt), now), "the settings are not read");
+            for (const auto& t : now.tables) s.set.push_back({t.module, t.mode, t.skip, t.clock, t.batch, t.workers});
+        });
+        double ages = 0, us = 0;
+        for (std::size_t m = 0; m < n.stations.size(); ++m) if (n.stations[m].settings.role == mock::sink) {
+            s.delivered += double(b[m].jobs - a[m].jobs); ages += double(b[m].ages - a[m].ages); us += double(b[m].age_us - a[m].age_us);
+        }
+        s.age = us / std::max(ages, 1.) / 1000;
+        return s;
+    };
+    const auto was = look();
+    const auto quoted = [](const std::string& s) { return '"' + s + '"'; };
+    const auto log = folder / "solve.log";
+    std::string command = quoted(solver) + " --nodus-root=" + quoted(NODUS_REPO_ROOT) + " --module-library-root=" + quoted(NODUS_REPO_ROOT "/module_library") + " --out=" + quoted((folder / "solve").string()) +
+                          " --keep --minutes=" + std::to_string(minutes) +
+                          (!stream.empty() ? " --direct --policy-port=" + std::to_string(port) : dials ? " --open-link=tuning:" + std::to_string(port) + ":" + key : " --keep-link=ws:127.0.0.1:" + std::to_string(port) + ":tuning:" + key) + " --label=" + quoted(n.name + ", solved");
+    if (on_a_page()) command += " --page=" + quoted(std::getenv("MOCK_PAGE"));
+#ifdef _WIN32
+    command = quoted(command + " > " + quoted(log.string()) + " 2>&1");
+#else
+    command += " > " + quoted(log.string()) + " 2>&1";
+#endif
+    const int ended = std::system(command.c_str());
+    std::ifstream said_by(log);
+    const std::string said{std::istreambuf_iterator<char>(said_by), {}};
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    const auto is = look();
+    const bool kept = said.find("\"kept\",\"done\":true") != std::string::npos, refused = said.find("not like the graph") != std::string::npos, touched = was.set != is.set;
+    v.live_gain = 1 - is.tick / std::max(was.tick, 1e-9);
+    v.delivered = is.delivered / std::max(was.delivered, 1.);
+    v.later = is.age - was.age;
+    v.attractive = kept;
+    const auto from = said.rfind("on the running graph:");
+    v.state = std::string(kept ? "kept" : refused ? "copy refused" : ended ? "NO ANSWER" : "left alone") + (from == std::string::npos ? "" : " | " + said.substr(from, said.find('\n', from) - from));
+    // What was found has to have reached the graph it is about, and nothing may be left standing still.
+    std::string told;
+    int still = 0;
+    live.between_ticks([&](Graph& g) {
+        std::vector<char> b(1 << 16);
+        if (nodus_headless_tuning_findings(g.top, "tuner", b.data(), std::int64_t(b.size())) > 0) told = b.data();
+        for (int m = 0; m < nodus_headless_get_module_count(g.top); ++m) { std::int32_t p = 0; still += nodus_headless_get_module_paused(g.top, m, &p) && p; }
+    });
+    if (!stream.empty()) { v.right = !still && !ended && (n.answer == mock::Answer::gain ? touched && v.live_gain >= .05 && v.delivered >= .95 : v.delivered >= .95); return v; }
+    v.state += std::string(" | ") + (dials ? "dials" : "is dialled") + (hold ? hold == 1 ? ", held when asked" : ", held by its own word" : ", never held") + (reports ? ", only told" : "") +
+               (said.find("the graph stands still") != std::string::npos ? ", stood still" : "") + (still ? ", LEFT STANDING" : "") + " | told: " + told.substr(0, 90);
+    const bool in_order = !told.empty() && !still && (!hold || refused || said.find("the graph stands still") != std::string::npos);
+    if (!kept && (v.delivered < .9 || v.delivered > 1.1)) { v.state += ", NOT AS IT WAS"; still = 1; }
+    v.right = in_order && !(still && !kept) && (reports && n.answer == mock::Answer::gain ? !ended && !kept && !touched && told.find("keeps nothing") != std::string::npos :
+              n.answer == mock::Answer::leave ? !ended && !kept && !touched : n.answer == mock::Answer::refuse ? ended && refused && !touched :
+              !ended && kept && touched && v.live_gain >= .05 && v.delivered >= .95);
+    return v;
+}
 // The two rows, from one library for a work folder: Nodus compiles them once, and several networks can be tried side by side.
 mock::Rows rows_of(const fs::path& folder) {
     const mock::Rows rows{headless_rows::build_named("mock_station", folder / "module_library"), headless_rows::build_named("canvas_row", folder / "module_library")};
@@ -237,6 +342,14 @@ int main(int argc, char** argv) {
     const auto work = fs::path(argv[1]) / ("mock_" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count()));
     std::string what = argv[2];
     int tries = 90;                                    // "tune:12" tries twelve states
+    std::string solver;
+    double minutes = 6;
+    if (what.starts_with("solve:") || what.starts_with("direct:")) {
+        const auto kind = what.substr(0, what.find(':'));
+        solver = what.substr(kind.size() + 1);
+        if (const auto at = solver.rfind(':'); at != std::string::npos && at > 1) { minutes = std::atof(solver.c_str() + at + 1); solver.resize(at); }
+        what = kind;
+    }
     if (const auto at = what.find(':'); at != std::string::npos) { tries = std::max(0, std::atoi(what.c_str() + at + 1)); what.resize(at); }
     if (what != "burst") fs::create_directories(work);
     const std::set<std::string> only(argv + 3, argv + argc);
@@ -245,10 +358,18 @@ int main(int argc, char** argv) {
         if (what == "rows") return 0;
         if (what == "burst") { burst(argv[3], std::atoi(argv[4]), std::atoi(argv[5])); return 0; }
         std::printf("%u cores, %.0f rounds a microsecond\n", std::thread::hardware_concurrency(), mock::rounds_a_microsecond());
+        const auto stream = what == "direct" ? headless_rows::build_named("tcp_byte_stream", fs::path(argv[1]) / "module_library") : std::string();
+        int nth = 0;
         for (const auto& n : mock::networks()) {
+            ++nth;
             if (!only.empty() && !only.count(n.name)) continue;
             try {
-                if (what == "hurry") {
+                if (what == "solve" || what == "direct") {
+                    const auto v = solved(n, rows, stream, work / std::to_string(nth), solver, minutes, 21000 + 10 * nth);
+                    failures += !v.right;
+                    std::printf("proof | %-15s | %s | live tick %.1f %% shorter, delivered %.0f %%, later by %.2f ms | %s\n", v.network.c_str(), v.right ? "ok  " : "MISS", 100 * v.live_gain, 100 * v.delivered, v.later, v.state.c_str());
+                    std::fflush(stdout);
+                } else if (what == "hurry") {
                     std::printf("proof | %-15s | %d loans given and taken back in 20 s\n", n.name.c_str(), hurry(n, rows, work.string(), 20));
                     std::fflush(stdout);
                 } else if (what == "counts") for (const bool free : {false, true}) {

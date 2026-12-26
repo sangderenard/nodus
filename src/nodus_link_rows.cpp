@@ -130,6 +130,13 @@
 #define NODUS_PLUGIN_DESTROY_NAME nodus_bytes_as_tensor_destroy
 #define NODUS_PLUGIN_SOURCE_NAME nodus_bytes_as_tensor_source
 #include "../module_library/source/tools/bytes_as_tensor.cpp"
+#undef NODUS_PLUGIN_FACTORY_NAME
+#undef NODUS_PLUGIN_DESTROY_NAME
+#undef NODUS_PLUGIN_SOURCE_NAME
+#define NODUS_PLUGIN_FACTORY_NAME nodus_tune_offer_create
+#define NODUS_PLUGIN_DESTROY_NAME nodus_tune_offer_destroy
+#define NODUS_PLUGIN_SOURCE_NAME nodus_tune_offer_source
+#include "../module_library/source/tools/tune_offer.cpp"
 // The hub's two rows (module_library/source/tools/link_hub.cpp, registered per link as <id>.hub, and link_hub_sort.cpp), likewise.
 #undef NODUS_PLUGIN_FACTORY_NAME
 #undef NODUS_PLUGIN_DESTROY_NAME
@@ -207,6 +214,8 @@ void shared_rows(ToolRegistry& registry) {
               []() -> ITool* { return nodus_fuse_keeper_create(); }, [](ITool* t) { nodus_fuse_keeper_destroy(t); });
     graph_row("nodus.graph.page", "Graph page", nodus_graph_page_source(),
               []() -> ITool* { return nodus_graph_page_create(); }, [](ITool* t) { nodus_graph_page_destroy(t); });
+    graph_row("nodus.tune.offer", "May be tuned", nodus_tune_offer_source(),
+              []() -> ITool* { return nodus_tune_offer_create(); }, [](ITool* t) { nodus_tune_offer_destroy(t); });
     graph_row("nodus.graph.rest", "Rests until watched", nodus_graph_rest_source(),
               []() -> ITool* { return nodus_graph_rest_create(); }, [](ITool* t) { nodus_graph_rest_destroy(t); });
     graph_row("nodus.bytes.as_tensor", "Bytes as tensors", nodus_bytes_as_tensor_source(),

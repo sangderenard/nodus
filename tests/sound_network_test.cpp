@@ -108,7 +108,7 @@ int tune(NodusHeadlessGraph* top, const std::string& folder, int tries, const st
     live.between_ticks([&](Graph& g) { g.listen(600); here = view::read(g.look()); });
     std::this_thread::sleep_for(std::chrono::seconds(2));
     live.between_ticks([&](Graph& g) { here = view::between(here, view::read(g.look())); g.ask(hook::request(hook::Op::MeterEdges, 1, -1, -1, 0, -1, "", nullptr, 0)); });
-    if (const auto unlike = differs(here, usual.all); !unlike.empty()) { std::printf("proof | open space | copy refused: %s\n", unlike.c_str()); return 1; }
+    if (const auto unlike = solve::unlike(here, usual.all); !unlike.empty()) { std::printf("proof | open space | copy refused: %s\n", unlike.c_str()); return 1; }
     const auto waits_for = [&](const char* when, const solve::State& state) {
         for (const auto& p : pulls(clone, state, usual, 10, 6000))
             std::printf("held up | %s | %-10s works %.2f ms, a tick loses %.2f +- %.2f of what it is held up by\n", when, usual.all.tables[std::size_t(p.table)].name.c_str(), p.ms, p.pull, p.doubt);

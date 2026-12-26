@@ -52,6 +52,7 @@ struct Reading {
     std::vector<Table> tables;
     std::vector<Path> paths;
     double looking{}, observe{}, ticks{};
+    std::uint64_t loan{};            // which of the edge meter's loans counted this, where it was asked for
     std::vector<Instance> joined;    // instance 1 and on
     // Tables that would do well as one, or that a unit stands for already (graph_cluster.h), by this reading's numbers.
     struct Unit {
@@ -194,6 +195,7 @@ inline Reading read(const nodus::canvas_hook::TimingSnapshot& s) {
     Reading out;
     out.run = double(s.header.monotonic_ns) * 1e-9;
     out.observe = double(s.observe_ns) * 1e-9;
+    out.loan = s.loan;
     const auto measuring = measuring_ns(s);
     std::size_t row = 0;
     for (const auto& t : s.tables) {

@@ -37,6 +37,8 @@
 //   and the host then steps it at most 20 times a second; it all goes on when somebody looks; repeatable   --watched-by TABLE   packets that table sends (a game window's input) count as somebody
 //   --watched-display PLACE=WxH   a camera's display-info input (@table.row:port), told of a display that size while somebody looks but the window is closed
 //   --serve-graph PORT      serves this graph's page, and those of the instances it looks at, on 127.0.0.1 (nodus_headless_serve_graph)
+//   --offer-tuning ID:HOLD:KEEP:SECONDS:FOLDER   lets the peer of link ID tune this graph (nodus_headless_offer_tuning). HOLD: never,
+//   asked or program; KEEP: keep or report; SECONDS: the longest it stands still; FOLDER: for its state on the way there
 //   --share-samples ID   the same as --share-graph, and lets it see what the cables carry, which slows this graph while it looks
 //   --share-graph ID   lets the peer of link ID look at this graph   --view-graph ID:PERIOD_MS:NAME   shows that peer's
 //   graph in this one's report under NAME (include/graph_peer.h); both are saved with the canvas
@@ -117,6 +119,8 @@ struct Options {
     std::vector<std::pair<std::string, std::string>> offer_rows;      // link id, the folder rows are built in
     std::string beside;                                               // the folder this program stands in
     std::vector<std::pair<std::string, std::string>> offer_workers;   // link id, the file naming the laws
+    struct Tuning { std::string id, folder; int may_hold = 0, keep = 0, most = 0; };
+    std::vector<Tuning> offer_tunings;
     std::vector<std::string> share_graphs, share_samples;
     std::string fuse_itself, fuse_hold;
     int serve_graph = 0;
@@ -215,7 +219,7 @@ inline std::string json_string(const std::string& s) {
 // with run_canvas's message; the caller prints it and exits 2.
 inline bool parse(int argc, char** argv, Options& o) {
     static const std::set<std::string> kValued = {"--canvas", "--rate", "--ticks", "--acquire", "--compile-host", "--cron",
-        "--link-host", "--open-link", "--open-routed-link", "--keep-link", "--hub-offer", "--hub-cable", "--link-options", "--offer-worker", "--offer-rows", "--fuse-itself", "--fuse-hold", "--rest-unwatched", "--watched-by", "--watched-display", "--serve-graph", "--share-graph", "--share-samples", "--view-graph", "--compile-python", "--turing-root", "--module-library-root", "--console-port", "--console-token-file",
+        "--link-host", "--open-link", "--open-routed-link", "--keep-link", "--hub-offer", "--hub-cable", "--link-options", "--offer-worker", "--offer-rows", "--offer-tuning", "--fuse-itself", "--fuse-hold", "--rest-unwatched", "--watched-by", "--watched-display", "--serve-graph", "--share-graph", "--share-samples", "--view-graph", "--compile-python", "--turing-root", "--module-library-root", "--console-port", "--console-token-file",
         "--nodus-root", "--link-route-map", "--prebuilt-tools", "--row-library", "--port-shift"};
     static const std::set<std::string> kFlags = {"--compile-adopt", "--offscreen","--save-state-on-exit", "--new-canvas"};
     bool any = false;
@@ -280,6 +284,13 @@ inline bool parse(int argc, char** argv, Options& o) {
             const auto p = detail::split_first(value, 1);
             if (p.size() != 2 || p[0].empty() || p[1].empty()) throw std::invalid_argument("--offer-rows expects ID:FOLDER, got '" + value + "'");
             o.offer_rows.push_back({p[0], p[1]});
+        }
+        else if (name == "--offer-tuning") {
+            const auto p = detail::split_first(value, 4);
+            const int hold = p.size() != 5 ? -1 : p[1] == "never" ? 0 : p[1] == "asked" ? 1 : p[1] == "program" ? 2 : -1;
+            if (hold < 0 || p[0].empty() || p[4].empty() || (p[2] != "keep" && p[2] != "report"))
+                throw std::invalid_argument("--offer-tuning expects ID:never|asked|program:keep|report:SECONDS:FOLDER, got '" + value + "'");
+            o.offer_tunings.push_back({p[0], p[4], hold, p[2] == "keep", std::stoi(p[3])});
         }
         else if (name == "--fuse-itself") o.fuse_itself = value;
         else if (name == "--rest-unwatched") o.rest_unwatched += value + "\n";
@@ -469,6 +480,9 @@ public:
                 char why[512]{};
                 if (nodus_headless_serve_graph(g_, o_.serve_graph, why, sizeof(why)) < 0) throw std::runtime_error(std::string("the graph's page cannot be served: ") + why);
             }
+            for (const auto& t : o_.offer_tunings)
+                if (!nodus_headless_offer_tuning(g_, t.id.c_str(), t.folder.c_str(), t.may_hold, t.keep, t.most))
+                    throw std::runtime_error("tuning could not be offered on link " + t.id);
             if (!o_.rest_unwatched.empty()) {
                 char why[512]{};
                 if (nodus_headless_rest_unwatched(g_, o_.rest_unwatched.c_str(), o_.watched_by.c_str(), why, sizeof(why)) < 0) throw std::runtime_error(std::string("nothing can rest until it is watched: ") + why);

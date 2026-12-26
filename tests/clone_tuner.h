@@ -269,15 +269,4 @@ inline std::string told(const solve::State& s, const view::Reading& of) {
     }
     return out.empty() ? "nothing" : out;
 }
-// Whether the untouched clone does what the running graph does: every path carries about as many packets a tick. If it does
-// not, nothing it shows is worth anything here.
-inline std::string differs(const view::Reading& live, const view::Reading& clone) {
-    if (!live.same_graph(clone)) return "another graph";
-    for (std::size_t i = 0; i < live.paths.size(); ++i) {
-        const double a = double(live.paths[i].r.reads), b = double(clone.paths[i].r.reads) / clone.ticks * live.ticks;
-        if (std::max(a, b) >= solve::enough && std::min(a, b) < solve::least_share * std::max(a, b))
-            return live.tables[std::size_t(live.paths[i].a)].name + " -> " + live.tables[std::size_t(live.paths[i].b)].name + " carries " + std::to_string(int(a)) + " live and " + std::to_string(int(b)) + " in the copy";
-    }
-    return {};
-}
 }  // namespace clone_tuner
