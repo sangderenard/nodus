@@ -26,6 +26,7 @@
 #include "house/avatar_circulation.h"
 #include "house/avatar_policy.h"
 #include "house/chicken_flock.h"
+#include "house/plants.h"
 #include "house/walk_world.h"
 #include "house/camera_rack.h"
 #include "house/field_init.h"
@@ -275,12 +276,12 @@ int board(HouseBuild& h, NodusHeadlessGraph* g, const std::string& name, const s
 // An object-mode CPU law row: inputs then outputs are the table's fields `columns`; the sampled buffers hold steps*batch.
 Row law_row(const std::string& id, const std::string& dll, const std::string& entry, std::uint32_t steps,
             const std::vector<std::string>& input_fields, const std::vector<bool>& input_sampled,
-            const std::vector<std::string>& output_fields) {
+            const std::vector<std::string>& output_fields, std::uint64_t batch = 1) {
     gpu::CpuLawSettings law;
     law.id = id;
     law.dll = dll;
     law.entry = entry;
-    law.batch = 1;
+    law.batch = batch;
     law.steps = steps;
     law.program_id = 1;
     law.layout = {};
@@ -2997,6 +2998,66 @@ void build_compute(HouseBuild& h) {
     lay_chicken_flock(h,kinds);
     lay_tones(h, kinds);
     lay_resident(h);
+}
+
+// Each planting (map_plants) is an object table whose lanes are its plants' segments: gather, the compiled law, bodies. It stands
+// beside the table whose stock its plants follow, or on the map's own canvas.
+void build_plants(HouseBuild& h) {
+    std::string dll, entry, walker;
+    std::vector<std::string> inputs, outputs;
+    for (auto& line : h.lines_of("map_plant_law")) {
+        std::size_t in{}, out{};
+        line >> std::quoted(dll) >> std::quoted(entry) >> in >> out;
+        for (std::string name; inputs.size() + outputs.size() < in + out && line >> std::quoted(name);) (inputs.size() < in ? inputs : outputs).push_back(name);
+        if (!line || inputs.size() != in || outputs.size() != out) throw std::runtime_error("Invalid plant law");
+    }
+    for (auto& line : h.lines_of("map_walk_board")) line >> std::quoted(walker);
+    std::map<std::string, PlantSettings> plantings;
+    for (auto& line : h.lines_of("map_plant_segment")) {
+        // <planting> <plant> <agent>, then the segment: <parent> <stem pose> <leaf pose> <base> <tip> <droop> <vigor> <stem> <leaf>
+        std::string owner;
+        std::uint64_t plant{};
+        std::int64_t agent{};
+        PlantSettings::Segment s;
+        line >> std::quoted(owner) >> plant >> agent >> s.parent >> s.stem_pose >> s.leaf_pose;
+        for (auto* v : {&s.base, &s.tip, &s.droop}) for (double& x : *v) line >> x;
+        line >> s.vigor >> s.stem >> s.leaf;
+        auto& to = plantings[owner];
+        if (line && plant == to.plants.size()) to.plants.push_back({to.segments.size(), 0, agent});
+        if (!line || plant + 1 != to.plants.size()) throw std::runtime_error("Invalid plant segment of " + owner);
+        ++to.plants.back().count;
+        to.segments.push_back(s);
+    }
+    for (auto& line : h.lines_of("map_plants")) {
+        std::string owner, stock;
+        line >> std::quoted(owner);
+        auto& settings = plantings[owner];
+        line >> settings.interval >> settings.days_per_second >> settings.shade >> settings.tended >> std::quoted(stock) >> settings.world >>
+            settings.grown >> settings.least >> settings.buried >> settings.yard_z >> settings.yard_drop;
+        for (double& x : settings.origin) line >> x;
+        if (!line || !settings.valid() || stock.empty() != (settings.world == 0) || dll.empty() || walker.empty())
+            throw std::runtime_error("Invalid planting " + owner);
+        NodusHeadlessGraph* canvas = h.house;
+        if (!stock.empty() && nodus_headless_find_place(h.top, ("@" + stock.substr(0, stock.rfind('.'))).c_str(), &canvas) < 0)
+            throw std::runtime_error(owner + ": no stock at " + stock);
+        const int table = h.table(canvas, owner);
+        h.table_class(canvas, table, "nodus.table-class.v1\nclass Plants\n" + settings.fields());
+        h.row(canvas, table, "plant_in", saved(settings));
+        h.flow(canvas, table, "flow_if", "plant_cycle", 1);
+        const auto law = law_row("nodus.machine.plant_segment", h.packaged(dll).string(), entry, std::uint32_t(settings.size() / PlantSettings::lanes),
+                                 inputs, [&] { std::vector<bool> own; for (const auto& n : inputs) own.push_back(n != "dt" && n != "light" && n != "warmth"); return own; }(),
+                                 outputs, PlantSettings::lanes);
+        h.row(canvas, table, law.tool, law.settings);
+        h.flow(canvas, table, "flow_end");
+        h.row(canvas, table, "plant_out", saved(settings));
+        if (!nodus_headless_set_module_empty_input(canvas, table, 1)) throw std::runtime_error("Cannot clock " + owner);
+        if (!stock.empty()) h.cable("@" + stock + " > @" + owner + ".plant_in:world", "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip");
+        if (h.has("map_heavens"))
+            h.cable("@Heavens.heavens_ephemeris_out:environment state > @" + owner + ".plant_in:environment",
+                    "bytes " + std::to_string(sizeof(EnvironmentReading)) + " slots 2 keep 1 empty skip");
+        h.cable("@" + owner + ".plant_out:plant poses > @" + walker + ".walk_collide:edits",
+                "bytes " + std::to_string(sizeof(WalkEdit)) + " slots 256 empty skip");
+    }
 }
 
 }  // namespace house_build

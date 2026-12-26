@@ -112,13 +112,14 @@ public:
     void render(RenderContext&) override {}
     bool serialize(OutputArchive& out) const override { return settings_.serialize(out); }
     bool deserialize(InputArchive& in) override { return settings_.deserialize(in); }
-    int32_t row_port_count() const override { return Input ? 2 : 4; }
+    int32_t row_port_count() const override { return Input ? 2 : 5; }
     ToolRowPort row_port(int32_t pin) const override {
         if constexpr (Input) {
             if (pin == 1) return {ToolPortKind::Argument,0.f,.75f,"environment",sizeof(EnvironmentReading)};
             return {ToolPortKind::Argument,0.f,.5f,"prediction",sizeof(std::uint64_t)};
         }
         if (pin==3) return {ToolPortKind::Return,1.f,.8f,"hen poses",sizeof(WalkEdit)};
+        if (pin==4) return {ToolPortKind::Return,1.f,.95f,"world",sizeof(std::uint64_t)};   // the first rows of the world: every agent's own
         return {ToolPortKind::Return,1.f,.2f*float(pin+1),settings_.columns.at(pin),sizeof(std::uint64_t)};
     }
 
@@ -196,6 +197,13 @@ public:
                     const auto agent=std::size_t(cursor)-4;
                     const auto edit=settings_.body(agent-hens,std::span<const double,7>{world.data()+7*agent,7});
                     if (!ports.publish(ports.host,3,&edit,sizeof(edit))) return;
+                }
+                if (ports.can_publish(ports.host,4,1)) {
+                    const std::array<std::uint64_t,2> shape{agents,7};
+                    const auto bytes=std::int64_t(agents*7*sizeof(double));
+                    const auto tensor=nodus_tensor_create(NODUS_DTYPE_F64,2,shape.data());
+                    if (tensor && (nodus_tensor_write(tensor,0,world.data(),bytes)!=bytes || !ports.publish(ports.host,4,&tensor,sizeof(tensor))))
+                        nodus_tensor_destroy(tensor);
                 }
             }
             cursor=0.;

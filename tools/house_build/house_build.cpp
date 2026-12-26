@@ -679,7 +679,7 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination) {
         "poses", "minimum", "maximum", "camera", "controls", "box", "map_mount_canvas",
         "map_flock_placement", "map_flock_bodies", "map_native_head_peer", "map_blueprint", "map_view_rack", "map_compute_rack",
         "map_compute_board", "map_compute_worker", "map_compute_orders", "map_compute_fiber",
-        "map_cable", "map_joystick_reader", "map_av_dish", "map_video_matrix", "sun", "map_creature_view", "map_living",
+        "map_cable", "map_joystick_reader", "map_av_dish", "map_video_matrix", "sun", "map_creature_view", "map_living", "map_plants", "map_plant_law", "map_plant_segment",
         "face_control", "door", "hinge", "cabinet_leaf",
     };
     for (const auto& [key, value] : build.ordered)
@@ -708,6 +708,7 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination) {
             throw std::runtime_error("Cannot mount " + source.string());
     }
     place_flock(build);
+    house_build::build_plants(build);
     if (playable) {
         house_build::build_play_boundary(build);
         house_build::build_creature_view(build);
@@ -791,6 +792,7 @@ int main(int argc, char** argv) {
             {"timing", build_timing, "build_timing.cpp"},         {"walk", build_walk, "build_walk.cpp"},
             {"offices", build_offices, "build_offices.cpp"},      {"objects", build_objects, "build_objects.cpp"},
             {"fabricators", build_fabricators, "build_fabricators.cpp"}, {"records", build_records, "build_records.cpp"},
+            {"plants", build_plants, "build_compute.cpp"},
             {"outdoor cards", build_outdoors_cards, "build_outdoors.cpp"}, {"cables", build_cables, "build_cables.cpp"},
         };
         constexpr std::size_t count = std::size(stages);
