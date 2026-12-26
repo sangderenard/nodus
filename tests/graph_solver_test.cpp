@@ -59,10 +59,14 @@ struct Made {
         return all;
     }
 };
-void run(Search& search, Made& made, int windows) {
+double run(Search& search, Made& made, int windows) {
     for (int w = 0; w < windows; ++w) search.measured(made.measure(search.next()));
+    bool sound = true;
+    const double before_finish = made.exact(search.best(), sound);
+    CHECK(sound);
     search.finish();
     for (int w = 0; w < 240 && !search.done(); ++w) search.measured(made.measure(search.next()));
+    return before_finish;
 }
 std::vector<Candidate> all_of(const Made& m) {
     std::vector<Candidate> c(m.ms.size());
@@ -77,7 +81,7 @@ std::vector<Candidate> all_of(const Made& m) {
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--scale") {
-        std::puts("tables,paired_tables,windows,mean_share_of_known_gain,min_share,max_share,mean_offers");
+        std::puts("tables,paired_tables,windows,mean_share_of_known_gain,min_share,max_share,mean_offers,mean_share_before_finish");
         for (const int size : {32, 256, 1024}) for (const bool coupled : {false, true})
             for (const int windows : {400, 1500}) {
                 Made made;
@@ -87,21 +91,23 @@ int main(int argc, char** argv) {
                 if (coupled) for (int i = 0; i < size; i += 2)
                     made.joined.push_back({i, i + 1, 1.2 * unit, .6 * unit});
                 std::array<double, 5> shares{};
-                double offers = 0;
+                double offers = 0, before_finish = 0;
                 for (std::size_t i = 0; i < shares.size(); ++i) {
                     made.random.seed((i + 1) * 101);
                     Search search(all_of(made), i + 1);
-                    run(search, made, windows);
+                    const double searched = run(search, made, windows);
                     bool sound = true;
                     const double start = made.exact({}, sound), found = made.exact(search.best(), sound);
                     CHECK(search.done() && sound);
-                    shares[i] = (start - found) / (start - made.best());
+                    const double available = start - made.best();
+                    shares[i] = (start - found) / available;
+                    before_finish += (start - searched) / available;
                     offers += search.tried();
                 }
                 const auto [low, high] = std::minmax_element(shares.begin(), shares.end());
-                std::printf("%d,%d,%d,%.3f,%.3f,%.3f,%.1f\n", size, coupled ? size : 0, windows,
+                std::printf("%d,%d,%d,%.3f,%.3f,%.3f,%.1f,%.3f\n", size, coupled ? size : 0, windows,
                             std::accumulate(shares.begin(), shares.end(), 0.) / shares.size(),
-                            *low, *high, offers / shares.size());
+                            *low, *high, offers / shares.size(), before_finish / shares.size());
             }
         return failures ? 1 : 0;
     }
