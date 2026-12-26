@@ -386,7 +386,7 @@ Verdict tune(const mock::Network& n, const mock::Rows& rows, const std::string& 
         const bool against = search.on_reference();
         const auto m = solve::judge(clone.burst(state, usual.all), usual, state);
         search.measured(m);
-        std::printf("try %d | %s | cost %.3f, a tick %.3f ms | %s | tried %d, kept %d, noise %.3f%s%s | %s\n", k + 1, against ? "best so far" : "candidate  ", m.cost, m.tick, m.sound ? "sound" : m.why.c_str(),
+        std::printf("try %d | %s | cost %.3f, a tick %.3f ms, fresh %.2f | %s | tried %d, kept %d, noise %.3f%s%s | %s\n", k + 1, against ? "best so far" : "candidate  ", m.cost, m.tick, m.fresh, m.sound ? "sound" : m.why.c_str(),
                     search.tried(), search.kept(), search.noise(), search.finishing() ? ", finishing" : "", search.done() ? ", done" : "", told(state, usual.all).c_str());
     }
     const auto best = search.best();

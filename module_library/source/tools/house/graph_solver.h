@@ -43,6 +43,7 @@ struct Candidate {
 struct Measure {
     double cost = 0;        // milliseconds a tick, with the charge for work off the tick
     double tick = 0;        // milliseconds a tick
+    double fresh = 1;       // the share of freshness the ends still have (freshness below): the cost is for fresh results
     double response = 0;    // milliseconds from a player's input to the camera that shows it, when players are on
     double frame = 0;       // milliseconds between the frames they are given
     double pace = 0;        // metres a second they got, walking
@@ -52,7 +53,6 @@ struct Measure {
 
 // ---- the score ---------------------------------------------------------------------------------------------------------
 constexpr double cpu_charge = .1;       // of a millisecond of table work anywhere: work moved off the tick is not free
-constexpr double wait_charge = .5;      // milliseconds for each tick longer a path's packets lie in it: later is slower too
 constexpr double least_share = .85;     // of the least a path carried, or a table ran, a tick before
 constexpr double enough = 20;           // packets or runs in a window, for one path or table to be judged by itself
 
@@ -65,6 +65,7 @@ inline double tick_ms(const Reading& r) {
 struct Usual {
     Reading all;                                            // the windows taken together
     std::vector<double> reads, refused, dropped, waits, runs;   // a tick: the least reads and runs, the most of the rest
+    std::map<int, double> due;                              // ticks an end's results may be later, where one is given
 };
 // Ticks a packet lay there, whether it was taken or overwritten: both leave the queue.
 inline double waited(const nodus::canvas_hook::PathReading& r) { return r.reads + r.dropped ? double(r.occupancy_sum) / double(r.reads + r.dropped) : 0; }
@@ -94,28 +95,50 @@ template<class Windows> Usual usual(const Windows& windows) {
     }
     return u;
 }
-// The most that waits along one way through the graph add up to. Lines side by side are late together, not one after the
-// other. A loop is gone round once.
-inline double longest(const Reading& r, const std::vector<double>& waits) {
-    std::vector<std::vector<std::size_t>> out(r.tables.size());
-    for (std::size_t i = 0; i < r.paths.size(); ++i) out[std::size_t(r.paths[i].a)].push_back(i);
+// How much later what each table gets is than it was, in ticks: the most that `waits` along one way to it add up to. Lines
+// side by side are late together, not one after the other. A loop is gone round once.
+inline std::vector<double> lateness(const Reading& r, const std::vector<double>& waits) {
+    std::vector<std::vector<std::size_t>> in(r.tables.size());
+    for (std::size_t i = 0; i < r.paths.size(); ++i) in[std::size_t(r.paths[i].b)].push_back(i);
     std::vector<double> far(r.tables.size());
     std::vector<char> seen(r.tables.size());                // 1: on the way being walked, 2: known
-    double most = 0;
-    for (std::size_t start = 0; start < out.size(); ++start) {
+    for (std::size_t start = 0; start < in.size(); ++start) {
         std::vector<std::pair<std::size_t, std::size_t>> way;
         if (!seen[start]) { seen[start] = 1; way.push_back({start, 0}); }
         while (!way.empty()) {
             auto& [t, next] = way.back();
-            if (next == out[t].size()) { seen[t] = 2; most = std::max(most, far[t]); way.pop_back(); continue; }
-            const auto i = out[t][next];
-            const auto to = std::size_t(r.paths[i].b);
-            if (!seen[to]) { seen[to] = 1; way.push_back({to, 0}); continue; }   // and this path again after it
-            far[t] = std::max(far[t], waits[i] + (seen[to] == 2 ? far[to] : 0));
+            if (next == in[t].size()) { seen[t] = 2; way.pop_back(); continue; }
+            const auto i = in[t][next];
+            const auto from = std::size_t(r.paths[i].a);
+            if (!seen[from]) { seen[from] = 1; way.push_back({from, 0}); continue; }   // and this path again after it
+            far[t] = std::max(far[t], waits[i] + (seen[from] == 2 ? far[from] : 0));
             ++next;
         }
     }
-    return most;
+    return far;
+}
+// How fresh what the graph's ends get is, as a share: 1 while it comes within its due date, and the due date over the
+// lateness past that. An end is a table nothing leaves from. Its due date is the one given for it, else the time between
+// two of its packets: what is less late than that is still the newest there is when it is used. Ends count alike, so a
+// branch nobody waits for says so by a longer due date and not by being left out.
+inline double freshness(const Reading& r, const std::vector<double>& waits, const std::map<int, double>& due = {}) {
+    const auto late = lateness(r, waits);
+    std::vector<char> leaves(r.tables.size());
+    std::vector<double> most(r.tables.size());
+    for (const auto& p : r.paths) if (p.a != p.b) {
+        if (p.r.reads) leaves[std::size_t(p.a)] = 1;
+        most[std::size_t(p.b)] = std::max(most[std::size_t(p.b)], double(p.r.reads));
+    }
+    double sum = 0;
+    int ends = 0;
+    for (std::size_t t = 0; t < r.tables.size(); ++t) {
+        if (leaves[t] || most[t] <= 0) continue;
+        const auto given = due.find(int(t));
+        const double within = given != due.end() ? given->second : std::max(1., r.ticks / most[t]);
+        sum += late[t] <= within ? 1 : within / late[t];
+        ++ends;
+    }
+    return ends ? sum / ends : 1;
 }
 inline Measure judge(const Reading& now, const Usual& before, const State& state) {
     Measure m;
@@ -145,7 +168,8 @@ inline Measure judge(const Reading& now, const Usual& before, const State& state
         const auto worse = [&](double a, double most) { return most < .5 && a > enough / 4 && a > 1.5 * most * now.ticks + 4; };
         if (worse(double(p.refused), before.refused[i]) || (!p.keep && worse(double(p.dropped), before.dropped[i]))) miss("packets refused on " + name());
     }
-    m.cost += wait_charge * longest(now, later);
+    m.fresh = freshness(now, later, before.due);
+    m.cost /= m.fresh;
     if (few_due >= enough && few < .3 * few_due) miss("fewer of the rare packets");
     // A table whose paths were judged may run less often and still deliver. (Owner, 2026-12-23: "it doesn't necessarily matter
     // if some nodes are visited less often".)
@@ -399,9 +423,10 @@ private:
     enum class Now { reference, candidate };
     enum class Job { breed, shed, finish };
     struct Move { State state; int kind; std::vector<int> on; };
-    struct One { State state; double fit; int looks; };     // fit: the logarithm of its cost over the best's
+    struct One { State state; double fit; double looks; };  // fit: the logarithm of its cost over the best's; looks fade
     struct Island { std::vector<One> members; std::deque<Move> queue; std::deque<State> arrivals; int idle = 0; };
     static constexpr int pairs = 8, looks = 7, patience = 60, sheds = 160;
+    static constexpr double fades = .95;                    // what a reading still counts for after each turn of its island
     std::vector<Candidate> tables_;
     std::vector<int> order_;
     std::mt19937_64 random_;
@@ -426,6 +451,9 @@ private:
     int tried_{}, kept_{}, windows_{}, restarts_{}, lulls_{};
     std::string why_;
 
+    // How much worse than an island's worst a state may be and still get in, one time in e: as much as two readings of the
+    // same state differ, more while the search is young. It never gets to nothing, so the search stays able to move.
+    double heat() const { return noise() * (1 + 3. / (1 + tried_ / 20.)); }
     double chance() { return std::uniform_real_distribution<double>(0, 1)(random_); }
     const State& against() const { return job_ == Job::finish ? base_ : best_; }
     void heaviest(std::vector<int>& of) const {
@@ -537,6 +565,7 @@ private:
             return;
         }
         auto& i = island_[at_];
+        for (auto& x : i.members) x.looks *= fades;
         const double fit = std::log1p(std::max(m, -.95));
         if (seen || yes) {
             if (!arrived_) { tries_[trying_.kind] += 1; wins_[trying_.kind] += fit < parent_ - .5 * noise(); }
@@ -544,8 +573,8 @@ private:
             const auto worst = std::max_element(i.members.begin(), i.members.end(), [](const One& a, const One& b) { return a.fit < b.fit; });
             const bool ahead = std::all_of(i.members.begin(), i.members.end(), [&](const One& x) { return fit < x.fit; });
             if (same != i.members.end()) { same->fit = (same->fit * same->looks + fit * seen) / (same->looks + seen); same->looks += seen; }
-            else if (int(i.members.size()) < crowd) i.members.push_back({trying_.state, fit, seen});
-            else if (fit < worst->fit) *worst = {trying_.state, fit, seen};
+            else if (int(i.members.size()) < crowd) i.members.push_back({trying_.state, fit, double(seen)});
+            else if (fit < worst->fit || chance() < std::exp((worst->fit - fit) / heat())) *worst = {trying_.state, fit, double(seen)};
             i.idle = ahead ? 0 : i.idle + 1;
         } else if (!arrived_) { tries_[trying_.kind] += 1; ++i.idle; }
         // A group that did not help as a whole may hold some that do.
@@ -570,7 +599,7 @@ private:
         if (wanted_) finish();
     }
     void shed() {
-        if (!shed_until_) shed_until_ = windows_ + sheds;
+        if (!shed_until_) shed_until_ = windows_ + std::clamp(windows_ / 4, 12, sheds);   // a quarter of what the search took
         while (!shed_.empty() && windows_ < shed_until_) {
             Move m{best_, 0, std::move(shed_.front())};
             shed_.pop_front();
@@ -624,7 +653,7 @@ private:
     // One of an island's, the fitter the likelier; one seen once has to look better for it.
     const One& parent(const Island& i) {
         const One* chosen = nullptr;
-        const auto worth = [&](const One& x) { return x.fit + .7 * noise() / std::sqrt(double(std::max(x.looks, 1))); };
+        const auto worth = [&](const One& x) { return x.fit + .7 * noise() / std::sqrt(std::max(x.looks, .1)); };
         for (int n = 0; n < 3; ++n) {
             const auto& x = i.members[std::size_t(chance() * double(i.members.size()))];
             if (!chosen || worth(x) < worth(*chosen)) chosen = &x;
