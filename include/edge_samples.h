@@ -107,11 +107,11 @@ inline void thin_pictures(Feed& feed) {
         auto& h = s.head;
         if (!is_picture(h) || std::exchange(first, false)) continue;
         const uint32_t rows = std::min(h.rows, kGrid), cols = std::min(h.columns, kGrid);
-        std::vector<uint8_t> small(size_t(rows) * cols * 3);
+        std::vector<uint8_t> grid(size_t(rows) * cols * 3);
         for (uint32_t r = 0; r < rows; ++r) for (uint32_t c = 0; c < cols; ++c)
-            std::memcpy(&small[(size_t(r) * cols + c) * 3], &s.bytes[(size_t(h.rows * r / rows) * h.columns + h.columns * c / cols) * 3], 3);
-        h.rows = rows; h.columns = cols; h.bytes = uint32_t(small.size());
-        s.bytes = std::move(small);
+            std::memcpy(&grid[(size_t(r) * cols + c) * 3], &s.bytes[(size_t(h.rows * r / rows) * h.columns + h.columns * c / cols) * 3], 3);
+        h.rows = rows; h.columns = cols; h.bytes = uint32_t(grid.size());
+        s.bytes = std::move(grid);
     }
 }
 
