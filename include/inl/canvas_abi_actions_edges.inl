@@ -51,11 +51,16 @@ extern "C" uint64_t gp_canvas_get_tool_row_id(GP_CanvasContext* ctx_, int module
     if (!ctx_ || module_idx < 0 || contact_idx < 0) return 0ull;
     auto *c = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
     uint64_t map_key = (static_cast<uint64_t>(static_cast<uint32_t>(module_idx)) << 32) | static_cast<uint64_t>(static_cast<uint32_t>(contact_idx));
-    auto it = c->module_binding_id_map.find(map_key);
-    if (it != c->module_binding_id_map.end()) return it->second;
-    uint64_t nid = gp_canvas_generate_id(ctx_, 0ull);
-    if (nid == 0ull) return 0ull;
-    c->module_binding_id_map[map_key] = nid;
+    auto& ids = c->module_binding_id_map;
+    {
+        std::shared_lock look(c->graph->module_binding_mu);
+        if (const auto it = ids.find(map_key); it != ids.end()) return it->second;
+    }
+    // Any table's worker may be the first to ask. Whoever adds it, everybody gets that one id.
+    std::unique_lock add(c->graph->module_binding_mu);
+    if (const auto it = ids.find(map_key); it != ids.end()) return it->second;
+    const uint64_t nid = gp_canvas_generate_id(ctx_, 0ull);
+    if (nid) ids.emplace(map_key, nid);
     return nid;
 }
 
@@ -127,9 +132,6 @@ extern "C" int gp_canvas_bind_action_ptr_to_module_port(GP_CanvasContext* ctx_, 
                 if (gp_table_edge_index_for_key(root, ka, &idx) && idx >= 0) {
                     ab.root_edge_idx = idx;
                     ab.writer_key = ka;
-                    // record binding id mapping so manager can discover it without touching port UUIDs
-                    uint64_t map_key = (static_cast<uint64_t>(static_cast<uint32_t>(module_idx)) << 32) | static_cast<uint64_t>(static_cast<uint32_t>(contact_idx));
-                    c->module_binding_id_map[map_key] = binding_id;
                     fprintf(stderr, "[DBG] bind module=%d row=%d led=%d action=%d root_edge=%d writer_key=%llu\n", module_idx, row, led_idx, aid, ab.root_edge_idx, (unsigned long long)ab.writer_key);
                 }
             } else {

@@ -31,6 +31,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -69,7 +70,9 @@ public:
     // Stable per-(module,contact) binding id map, backing the FIFO
     // reader/writer key resolution used on essentially every edge
     // publish/consume during a tick.
+    // The first of it by any table's worker writes, so every use takes the lock: shared to look, whole to add.
     std::unordered_map<uint64_t, uint64_t> module_binding_id_map;
+    std::shared_mutex module_binding_mu;
 
     // Event payloads stashed mid-delivery to a module frame port. Keyed by
     // (module_idx<<32)|led_idx.

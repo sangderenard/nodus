@@ -4,6 +4,7 @@
 #include "table_abi.h"
 
 #include <atomic>
+#include <vector>
 #include <chrono>
 #include <cstdlib>
 #include <memory>
@@ -312,7 +313,28 @@ static void check_period_kept() {
     expect(counts[0].load() >= 6 && counts[0].load() <= 11);
 }
 
+// A row's id is made when it is first asked for, by whichever worker asks: all of them get the same one, and the map holds.
+static void ids_from_many_workers() {
+    for (int round = 0; round < 20; ++round) {
+        GP_CanvasContext* canvas = gp_canvas_create(64, 64);
+        constexpr int workers = 8, modules = 40, rows = 50;
+        std::vector<std::vector<uint64_t>> got(workers);
+        std::atomic<int> ready{0};
+        std::vector<std::thread> threads;
+        for (int w = 0; w < workers; ++w) threads.emplace_back([&, w] {
+            ++ready;
+            while (ready.load() < workers) std::this_thread::yield();
+            for (int m = 0; m < modules; ++m) for (int r = 0; r < rows; ++r) got[w].push_back(gp_canvas_get_tool_row_id(canvas, m, r));
+        });
+        for (auto& t : threads) t.join();
+        for (int w = 1; w < workers; ++w) expect(got[w] == got[0]);
+        for (const uint64_t id : got[0]) expect(id != 0);
+        gp_canvas_destroy(canvas);
+    }
+}
+
 int main() {
+    ids_from_many_workers();
     check_direct_wire_flow();
     check_period_kept();
     check_scheduled_ports();

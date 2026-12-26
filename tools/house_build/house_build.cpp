@@ -837,6 +837,12 @@ int main(int argc, char** argv) {
             mix(read_all(argv[1]));
             if(network_head)mix("network-head");
             mix(read_all(h.packaged("blueprint-geometry-rooms.txt")));
+            // The chips compiled for the sockets are put into the package by themselves: one more or another one is another house.
+            if (const fs::path chips = h.packaged("workbench/chips"); fs::is_directory(chips)) {
+                std::set<fs::path> fitted;
+                for (const auto& f : fs::recursive_directory_iterator(chips)) if (f.is_regular_file()) fitted.insert(f.path());
+                for (const auto& f : fitted) { mix(fs::relative(f, chips).generic_string()); mix(read_all(f)); }
+            }
             for (const char* shared : {"house_build.h", "house_build.cpp", "item_pictures.h", "policy_port.h"}) mix_code(read_all(sources / shared));
             for (std::size_t k = 0; k < count; ++k) {
                 mix_code(read_all(sources / stages[k].source));
