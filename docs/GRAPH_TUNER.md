@@ -101,7 +101,17 @@ The copy's column is the whole cost, the live one the tick alone, so the two are
 
 **Misses on the way there.** The round before, crowd was missed: 23 % and better in three turns of four. A stall of the
 machine had outweighed every other pair. After the first repair one run in three was still left alone, undecided; more
-pairs settle that. The repairs were made on crowd and tried on crowd, so a network neither has seen is the next fair test.
+pairs settle that. The repairs were made on crowd and tried on crowd.
+
+**Networks it had not met.** Three more, committed before any search ran on them, three runs each, the tuner unchanged. Nine
+of nine, better in every live turn: wild (one station as uneven as chance) 75, 91, 78 %, later by 2 to 6 ms; two speeds (a
+quick and a slow line that meet) 81, 82, 82 %, later by 5 to 12 ms; loop in a loop 86, 87, 88 %, not later. They were made by
+the same hand as the others, of the same stations: a graph somebody else made is a harder test.
+
+**What it cannot do yet was worth more.** The sound network's 165 tables are few programs laid many times over, for each output,
+pair and microphone, with nothing causal between them. Stacked by hand into the rows of one tensor they are 68 tables and 174
+cables, the voices as clean: 7.16 to 2.10 ms a tick (means of three). On that the tuner found 4 threads again, live 2.01 to
+1.77 ms (11.9 % +- 2.5). To find what can be stacked by itself would be its first move that changes the graph.
 
 **What the shorter ticks are.** In the mock networks mostly work moved off the tick, not work saved. The sound network's is
 work saved.
