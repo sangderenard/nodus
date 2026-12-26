@@ -1412,6 +1412,41 @@ bool tensor_elementwise_scalar(nodus::ops::CanonicalOp op,
                                bool scalar_on_left,
                                AbstractTensor* output);
 
+// Which arithmetic an elementwise call or a matrix product runs on. Both
+// engines take the same tensors by the same shape, stride and broadcast rules,
+// and answer as Python's AbstractTensor does. What the functions above run is
+// Default: Eigen for F32 and F64, BuiltIn for the integers, which Eigen's lane
+// does not have, and on a processor older than Eigen's kernels were built for
+// (NODUS_TENSOR_CPU in CMakeLists.txt). Eigen's approximated functions round
+// differently from the C library's, as may a matrix product:
+// tests/tensor_engine_compare_test.cpp has by how much.
+enum class TensorMathEngine : uint8_t { BuiltIn = 0, Eigen = 1, Default = 2 };
+// What Default is for an element type: BuiltIn or Eigen.
+TensorMathEngine tensor_math_default_engine(TensorDType dtype);
+bool tensor_elementwise_unary_on(TensorMathEngine engine,
+                                 nodus::ops::CanonicalOp op,
+                                 const AbstractTensor& input,
+                                 AbstractTensor* output);
+bool tensor_elementwise_binary_on(TensorMathEngine engine,
+                                  nodus::ops::CanonicalOp op,
+                                  const AbstractTensor& left,
+                                  const AbstractTensor& right,
+                                  AbstractTensor* output);
+bool tensor_elementwise_scalar_on(TensorMathEngine engine,
+                                  nodus::ops::CanonicalOp op,
+                                  const AbstractTensor& tensor,
+                                  double scalar,
+                                  bool scalar_on_left,
+                                  AbstractTensor* output);
+// a b by the built-in product: F32 or F64, rank 2, dense. An empty tensor:
+// refused. tensor_matmul_f32 and tensor_matmul_f64 run the default engine.
+AbstractTensor tensor_matmul_builtin(const AbstractTensor& a, const AbstractTensor& b);
+// out = a b by Eigen: F32 or F64, rank 2, any strides. False: refused, and out
+// is untouched.
+bool tensor_matmul_eigen_into(const AbstractTensor& a,
+                              const AbstractTensor& b,
+                              AbstractTensor* out);
+
 bool tensor_pack_rgba_from_film_f32(const AbstractTensor& film,
                                      AbstractTensor* rgba,
                                      uint32_t check_shift);

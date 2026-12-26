@@ -1,6 +1,7 @@
 #include "vocabulary_actualizer.h"
 
 #include "canonical_ops.h"
+#include "common/tensors/abstraction/tensor_math_eigen.h"
 
 #include <filesystem>
 #include <fstream>
@@ -8,7 +9,6 @@
 #include <random>
 #include <sstream>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -64,82 +64,18 @@ std::string sanitize_identifier(const std::string& id) {
 }
 
 // ---------------------------------------------------------------------------
-// Eigen expression catalog
-//
-// One expression per canonical operation, phrased over:
-//   a, b : Eigen::Map<const Eigen::ArrayXf>   (b only for binary ops)
-// assigned to r (Eigen::Map<Eigen::ArrayXf>). Anything Eigen's Array API does
-// not provide natively goes through unaryExpr/binaryExpr with the <cmath>
-// function, so semantics stay legible. The vocab checker diffs this group
-// against the inmemory group per op, so a semantic divergence here is caught
-// by test, not by review alone.
-// ---------------------------------------------------------------------------
-
-const std::unordered_map<std::string, std::string>& eigen_unary_exprs() {
-    static const std::unordered_map<std::string, std::string> table = {
-        {"sqrt",        "a.sqrt()"},
-        {"exp",         "a.exp()"},
-        {"log",         "a.log()"},
-        {"neg",         "-a"},
-        {"abs",         "a.abs()"},
-        {"round",       "a.round()"},
-        {"trunc",       "a.unaryExpr([](float v) { return std::trunc(v); })"},
-        {"floor",       "a.floor()"},
-        {"ceil",        "a.ceil()"},
-        {"isfinite",    "a.isFinite().cast<float>()"},
-        {"isnan",       "a.isNaN().cast<float>()"},
-        {"isinf",       "a.isInf().cast<float>()"},
-        {"logical_not", "(a == 0.0f).cast<float>()"},
-        {"sin",         "a.sin()"},
-        {"cos",         "a.cos()"},
-        {"tan",         "a.tan()"},
-        {"asin",        "a.asin()"},
-        {"acos",        "a.acos()"},
-        {"atan",        "a.atan()"},
-        {"sinh",        "a.sinh()"},
-        {"cosh",        "a.cosh()"},
-        {"tanh",        "a.tanh()"},
-        {"asinh",       "a.unaryExpr([](float v) { return std::asinh(v); })"},
-        {"acosh",       "a.unaryExpr([](float v) { return std::acosh(v); })"},
-        {"atanh",       "a.unaryExpr([](float v) { return std::atanh(v); })"},
-    };
-    return table;
-}
-
-const std::unordered_map<std::string, std::string>& eigen_binary_exprs() {
-    static const std::unordered_map<std::string, std::string> table = {
-        {"add",           "a + b"},
-        {"sub",           "a - b"},
-        {"mul",           "a * b"},
-        {"truediv",       "a / b"},
-        {"pow",           "a.binaryExpr(b, [](float x, float y) { return std::pow(x, y); })"},
-        {"mod",           "a.binaryExpr(b, [](float x, float y) { return std::fmod(x, y); })"},
-        {"floordiv",      "a.binaryExpr(b, [](float x, float y) { return std::floor(x / y); })"},
-        {"less",          "(a < b).cast<float>()"},
-        {"less_equal",    "(a <= b).cast<float>()"},
-        {"greater",       "(a > b).cast<float>()"},
-        {"greater_equal", "(a >= b).cast<float>()"},
-        {"equal",         "(a == b).cast<float>()"},
-        {"not_equal",     "(a != b).cast<float>()"},
-        {"maximum",       "a.max(b)"},
-        {"minimum",       "a.min(b)"},
-    };
-    return table;
-}
-
-// ---------------------------------------------------------------------------
 // Per-op source generation
 //
 // Generated tools speak the cross-image-safe currency end to end:
 //   - stack values are AbstractTensorHandle (VT_ABSTRACT_TENSOR) -- an 8-byte
 //     POD id, never a C++ object pointer, so a tool loaded from a standalone
 //     DLL agrees with in-process tools about what is on the stack;
-//   - all allocation, description, payload access, and (for the inmemory
-//     group) computation go through the nodus_tensor_* C ABI (tensor_abi.h),
-//     which is the transport layer this repo built for exactly this crossing.
-// The eigen group maps payloads through the same ABI and runs Eigen
-// expressions locally -- Eigen is header-only, so the compute lives inside
-// the generated tool while data access stays on the sanctioned boundary.
+//   - all allocation, description, payload access and computation go through
+//     the nodus_tensor_* C ABI (tensor_abi.h), which is the transport layer
+//     this repo built for exactly this crossing.
+// The two groups are the same row on another engine: the eigen group names
+// NODUS_TENSOR_ENGINE_EIGEN in the call. So shapes, strides, broadcasts and
+// refusals are the core's own for both, and no row carries operator math.
 //
 // Operand contract mirrors register_abstract_tensor_tool_ir: operands popped
 // right-then-left, everything restored untouched on failure, one output
@@ -198,63 +134,46 @@ void emit_stack_epilogue(std::ostringstream& ss) {
     ss << "        if (!raw_stack_push_abstract_tensor(frame, output)) { fail(); return; }\n";
 }
 
-std::string generate_inmemory_body(const nodus::ops::OpDesc& op) {
+// The call of one operation on one engine, `on` being that engine's enumerator
+// or null for the calls that name none.
+std::string generate_elementwise_body(const nodus::ops::OpDesc& op, const char* on) {
     std::ostringstream ss;
     emit_stack_prologue(ss, op.arity);
-    if (op.arity == 1) {
-        ss << "        if (nodus_tensor_unary(" << op.canonical_id
-           << " /* " << op.name << " */, left.id, output.id) != NODUS_OK) {\n";
-    } else {
-        ss << "        if (nodus_tensor_binary(" << op.canonical_id
-           << " /* " << op.name << " */, left.id, right.id, output.id) != NODUS_OK) {\n";
-    }
+    ss << "        if (nodus_tensor_" << (op.arity == 1 ? "unary" : "binary");
+    if (on) ss << "_on(" << on << ", "; else ss << "(";
+    ss << op.canonical_id << " /* " << op.name << " */, left.id, "
+       << (op.arity == 1 ? "" : "right.id, ") << "output.id) != NODUS_OK) {\n";
     ss << "            fail(); return;\n";
     ss << "        }\n";
     emit_stack_epilogue(ss);
     return ss.str();
 }
 
-std::string generate_eigen_body(const nodus::ops::OpDesc& op, const std::string& expr) {
+// The matrix product's output has a shape of its own, so its row does too. It
+// is the row abstract_tensor.matmul of abstract_tensor_graph_ir.cpp.
+std::string generate_matmul_body(const char* on) {
     std::ostringstream ss;
-    emit_stack_prologue(ss, op.arity);
-    // Eigen engine boundary: float32 payloads only for now. Anything else is
-    // restored untouched -- the same honest-boundary policy as tensor_math.h's
-    // dense helpers (prove semantics on the native path first, widen later).
-    ss << "        const bool engine_ok =\n";
-    ss << "            left_desc.dtype == NODUS_DTYPE_F32";
-    if (op.arity == 2) {
-        ss << " &&\n            right_desc.dtype == NODUS_DTYPE_F32 &&\n";
-        ss << "            right_desc.element_count == left_desc.element_count";
-    }
-    ss << ";\n";
-    ss << "        if (!engine_ok || left_desc.element_count == 0) { fail(); return; }\n";
-    ss << "        const auto n = static_cast<Eigen::Index>(left_desc.element_count);\n";
-    ss << "        void* left_data = nullptr; uint64_t left_bytes = 0;\n";
-    ss << "        void* out_data = nullptr; uint64_t out_bytes = 0;\n";
-    if (op.arity == 2) {
-        ss << "        void* right_data = nullptr; uint64_t right_bytes = 0;\n";
-    }
-    ss << "        const bool mapped =\n";
-    ss << "            nodus_tensor_map(left.id, &left_data, &left_bytes) == NODUS_OK &&\n";
-    if (op.arity == 2) {
-        ss << "            nodus_tensor_map(right.id, &right_data, &right_bytes) == NODUS_OK &&\n";
-    }
-    ss << "            nodus_tensor_map(output.id, &out_data, &out_bytes) == NODUS_OK;\n";
-    ss << "        if (mapped) {\n";
-    ss << "            Eigen::Map<const Eigen::ArrayXf> a(static_cast<const float*>(left_data), n);\n";
-    if (op.arity == 2) {
-        ss << "            Eigen::Map<const Eigen::ArrayXf> b(static_cast<const float*>(right_data), n);\n";
-    }
-    ss << "            Eigen::Map<Eigen::ArrayXf> r(static_cast<float*>(out_data), n);\n";
-    ss << "            r = " << expr << ";\n";
+    ss << "        if (!ctx.stack.raw) return;\n";
+    ss << "        RawStackFrame& frame = *ctx.stack.raw;\n";
+    ss << "        nodus::tensors::AbstractTensorHandle right{}, left{}, output{};\n";
+    ss << "        if (!raw_stack_pop_abstract_tensor(frame, right)) return;\n";
+    ss << "        if (!raw_stack_pop_abstract_tensor(frame, left)) {\n";
+    ss << "            raw_stack_push_abstract_tensor(frame, right);\n";
+    ss << "            return;\n";
     ss << "        }\n";
-    ss << "        if (left_data) nodus_tensor_unmap(left.id);\n";
-    if (op.arity == 2) {
-        ss << "        if (right_data) nodus_tensor_unmap(right.id);\n";
-    }
-    ss << "        if (out_data) nodus_tensor_unmap(output.id);\n";
-    ss << "        if (!mapped) { fail(); return; }\n";
-    emit_stack_epilogue(ss);
+    ss << "        NodusTensorDesc a{}, b{};\n";
+    ss << "        if (nodus_tensor_describe(left.id, &a) == NODUS_OK &&\n";
+    ss << "            nodus_tensor_describe(right.id, &b) == NODUS_OK && a.rank == 2 && b.rank == 2) {\n";
+    ss << "            const uint64_t shape[2] = {a.shape[0], b.shape[1]};\n";
+    ss << "            output.id = nodus_tensor_create(a.dtype, 2, shape);\n";
+    ss << "        }\n";
+    ss << "        if (output.id &&\n            nodus_tensor_matmul";
+    if (on) ss << "_on(" << on << ", "; else ss << "(";
+    ss << "left.id, right.id, output.id) == NODUS_OK &&\n";
+    ss << "            raw_stack_push_abstract_tensor(frame, output)) return;\n";
+    ss << "        if (output.id) nodus_tensor_destroy(output.id);\n";
+    ss << "        raw_stack_push_abstract_tensor(frame, left);\n";
+    ss << "        raw_stack_push_abstract_tensor(frame, right);\n";
     return ss.str();
 }
 
@@ -263,7 +182,6 @@ std::string generate_op_source(const nodus::ops::OpDesc& op,
                                const std::string& tool_id,
                                const std::string& body) {
     const std::string sym = sanitize_identifier(tool_id);
-    const bool is_eigen = std::string(group.group_tag) == "eigen";
     std::ostringstream ss;
     ss << "// Generated by vocabulary_actualizer -- DO NOT EDIT.\n";
     ss << "// Catalog authority: ops/canonical_ops.json (via include/canonical_ops.h).\n";
@@ -274,10 +192,6 @@ std::string generate_op_source(const nodus::ops::OpDesc& op,
     ss << "#include \"value_types.h\"\n";
     ss << "#include \"common/tensors/abstraction/abstract_tensor_handle.h\"\n";
     ss << "#include \"common/tensors/abstraction/tensor_abi.h\"\n";
-    if (is_eigen) {
-        ss << "#include <Eigen/Dense>\n";
-    }
-    ss << "#include <cmath>\n";
     ss << "\n";
     ss << "namespace {\n";
     ss << "class VocabTool_" << sym << " final : public ITool {\n";
@@ -345,25 +259,26 @@ extern "C" int gp_vocabulary_actualize_tools(const char* output_root,
         // Same filter as register_abstract_tensor_tool_ir and the canvas
         // bridge -- widening it ahead of the evaluator mints tools that
         // compute wrong, so it must stay in lockstep with them.
-        if (op.ct_value < 0 || (op.arity != 1 && op.arity != 2)) continue;
+        // The matrix product is the one operation let in by name: it has no
+        // elementwise code, and nodus_tensor_matmul carries it.
+        const bool product =
+            op.canonical_id == static_cast<uint16_t>(nodus::ops::CanonicalOp::MATMUL);
+        if (!product && (op.ct_value < 0 || (op.arity != 1 && op.arity != 2))) continue;
         ++local.ops_eligible;
 
         for (const auto& group : groups) {
             const std::string name(op.name);
-            std::string body;
-            if (std::string(group.group_tag) == "inmemory") {
-                body = generate_inmemory_body(op);
-            } else { // eigen
-                const auto& table = (op.arity == 1) ? eigen_unary_exprs() : eigen_binary_exprs();
-                auto it = table.find(name);
-                if (it == table.end()) {
-                    std::cerr << "vocabulary_actualizer: shortfall: op '" << name
-                              << "' has no eigen expression registered; source withheld\n";
-                    ++local.shortfalls;
-                    continue;
-                }
-                body = generate_eigen_body(op, it->second);
+            const bool eigen = std::string(group.group_tag) == "eigen";
+            if (eigen && !product &&
+                !nodus::tensors::eigen_math::has(static_cast<nodus::ops::CanonicalOp>(op.canonical_id))) {
+                std::cerr << "vocabulary_actualizer: shortfall: op '" << name
+                          << "' is not in the eigen lane; source withheld\n";
+                ++local.shortfalls;
+                continue;
             }
+            const char* const on = eigen ? "NODUS_TENSOR_ENGINE_EIGEN" : nullptr;
+            const std::string body =
+                product ? generate_matmul_body(on) : generate_elementwise_body(op, on);
 
             const std::string tool_id = group.id_qualified
                 ? (std::string(group.group_tag) + ".abstract_tensor." + name)
