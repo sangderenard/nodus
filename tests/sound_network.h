@@ -65,7 +65,11 @@ class Layer {
 public:
     Layer(NodusHeadlessGraph* g, const Rows& rows) : g_(g), rows_(rows) {}
 
-    void constant(const std::string& name, std::uint64_t r, std::uint64_t c, const std::function<double(std::uint64_t, std::uint64_t)>& f) { constants_[name] = tensor(r, c, f); }
+    // In a program a constant's name has _ where it has a space.
+    void constant(std::string name, std::uint64_t r, std::uint64_t c, const std::function<double(std::uint64_t, std::uint64_t)>& f) {
+        std::replace(name.begin(), name.end(), ' ', '_');
+        constants_[name] = tensor(r, c, f);
+    }
     static HeldTensor tensor(std::uint64_t r, std::uint64_t c, const std::function<double(std::uint64_t, std::uint64_t)>& f) {
         HeldTensor t{{r, c}, {}};
         for (std::uint64_t a = 0; a < r; ++a) for (std::uint64_t b = 0; b < c; ++b) t.values.push_back(float(f(a, b)));
@@ -201,9 +205,79 @@ private:
     }
 };
 
+// The same program with what runs over outputs j and k, microphones n and m stacked into the rows of one tensor: nothing of
+// one waits for another within a frame, so that a call does all of them. W has rows (k, m), V (j, n, m), S (p, m), where
+// p is one of the six pairs of outputs (j, k). A constant of ones and noughts takes rows to where they are wanted, or adds.
+inline void stacked(Layer& l, int K, int B, double fresh) {
+    using at = std::uint64_t;
+    const at k3 = at(K), pairs = k3 * (k3 - 1);
+    const auto own = [=](at p) { return p / (k3 - 1); };
+    const auto other = [=](at p) { return (p / (k3 - 1) + 1 + p % (k3 - 1)) % k3; };
+    const auto takes = [&](const std::string& name, at rows, at of, const std::function<at(at)>& from) { l.constant(name, rows, of, [from](at r, at c) { return from(r) == c ? 1. : 0.; }); };
+    const auto adds = [&](const std::string& name, at rows, at of, const std::function<at(at)>& to) { l.constant(name, rows, of, [to](at r, at c) { return to(c) == r ? 1. : 0.; }); };
+    takes("mic of km", k3 * k3, k3, [=](at r) { return r % k3; });
+    takes("first of km", k3 * k3, k3, [=](at r) { return r / k3; });
+    takes("nm of jnm", k3 * k3 * k3, k3 * k3, [=](at r) { return r % (k3 * k3); });
+    takes("j of jnm", k3 * k3 * k3, k3, [=](at r) { return r / (k3 * k3); });
+    takes("V of pnm", pairs * k3 * k3, k3 * k3 * k3, [=](at r) { return own(r / (k3 * k3)) * k3 * k3 + r % (k3 * k3); });
+    takes("Wk of pnm", pairs * k3 * k3, k3 * k3, [=](at r) { return other(r / (k3 * k3)) * k3 + r / k3 % k3; });
+    takes("Wk of pm", pairs * k3, k3 * k3, [=](at r) { return other(r / k3) * k3 + r % k3; });
+    takes("Wj of pm", pairs * k3, k3 * k3, [=](at r) { return own(r / k3) * k3 + r % k3; });
+    takes("p of pm", pairs * k3, pairs, [=](at r) { return r / k3; });
+    takes("mic 1", k3, k3, [](at) { return at(0); });
+    adds("sum km", k3, k3 * k3, [=](at c) { return c / k3; });
+    adds("sum pnm", pairs * k3, pairs * k3 * k3, [=](at c) { return c / (k3 * k3) * k3 + c % k3; });
+    adds("sum pm", pairs, pairs * k3, [=](at c) { return c / k3; });
+    adds("sum p", k3 * k3, pairs * k3, [=](at c) { return own(c / k3) * k3 + c % k3; });
+    l.constant("news", k3, 1, [fresh](at, at) { return fresh; });
+    const at b = at(B);
+    for (const std::string part : {"r", "i"}) {
+        const bool real = part == "r";
+        l.hold("W" + part, "W" + part + " next", Layer::tensor(k3 * k3, b, [=](at r, at) { return real && r / k3 == r % k3 ? 1. : 0.; }));
+        l.hold("V" + part, "V" + part + " next", Layer::tensor(k3 * k3 * k3, b, [=](at r, at) { return real && r / k3 % k3 == r % k3 ? 1e-2 : 0.; }));
+        l.hold("A" + part, "A" + part + " next", Layer::tensor(k3, b, [](at, at) { return 0.; }));
+    }
+    l.hold("P", "P next", Layer::tensor(k3, b, [](at, at) { return 1e-3; }));
+    const auto both = [&](const std::string& name, const std::string& program) {   // the real part and the imaginary one
+        for (const char part : {'r', 'i'}) {
+            auto n = name, t = program;
+            for (auto* s : {&n, &t}) std::replace(s->begin(), s->end(), '&', part);
+            l.table(n, t);
+        }
+    };
+    both("Xm&", "#mic_of_km X& @");
+    both("Xn&", "#first_of_km X& @");
+    both("X1&", "#mic_1 X& @");
+    l.table("Yr", "#sum_km Wr Xmr * Wi Xmi * - @");
+    l.table("Yi", "#sum_km Wr Xmi * Wi Xmr * + @");
+    l.table("Q", "Yr d * Yi d * +");
+    l.table("F", "#news Q #mean @ #quiet + sqrt /");
+    l.table("Fj", "#j_of_jnm F @");
+    l.table("XXr", "Xmr Xnr * Xmi Xni * +");
+    l.table("XXi", "Xmi Xnr * Xmr Xni * -");
+    both("V& next", "V&! #keep * #nm_of_jnm XX& @ Fj * +");
+    both("Vp&", "#V_of_pnm V& @");
+    both("Wp&", "#Wk_of_pnm W& @");
+    both("Wk&", "#Wk_of_pm W& @");
+    both("Wj&", "#Wj_of_pm W& @");
+    l.table("Sr", "#sum_pnm Vpr Wpr * Vpi Wpi * + @");
+    l.table("Si", "#sum_pnm Vpi Wpr * Vpr Wpi * - @");
+    l.table("D", "#sum_pm Wkr Sr * Wki Si * - @ #little +");
+    l.table("vr", "#p_of_pm #sum_pm Wjr Sr * Wji Si * - @ D / @");
+    l.table("vi", "#p_of_pm #sum_pm Wjr Si * Wji Sr * + @ D / @");
+    l.table("Wr next", "Wr! #sum_p Wkr vr * Wki vi * - @ #step * -");
+    l.table("Wi next", "Wi! #sum_p Wki vr * Wkr vi * + @ #step * -");
+    l.table("Ar next", "Ar! #keep * X1r Yr * X1i Yi * + #new * +");
+    l.table("Ai next", "Ai! #keep * X1i Yr * X1r Yi * - #new * +");
+    l.table("P next", "P! #keep * Q #new * +");
+    l.table("z", "Yr Ar * Yi Ai * - P / #cosback @ Yr Ai * Yi Ar * + P / #sinback @ +");
+    for (int k = 1; k <= K; ++k) l.table("z" + std::to_string(k), "#pick" + std::to_string(k) + " z @");
+}
+
 struct Setting {
     double step = .4;           // how much of what is found of one output in another is taken away with one frame
     double keep = .99;          // the running averages' share of what they were
+    bool stacked = false;       // the outputs, their pairs and the microphones as rows of one tensor, not tables of their own
     std::string folder;         // where the listener keeps the sound; empty: nowhere
 };
 // The inside canvas. Table "listener", row 0, has the scores.
@@ -250,7 +324,7 @@ inline NodusHeadlessGraph* lay(const Rows& rows, const Setting& set = {}) {
 
     const auto flat = [&](double v) { return Layer::tensor(1, B, [v](auto, auto) { return v; }); };
     const auto T = [](int n) { return std::to_string(n); };
-    for (int k = 1; k <= K; ++k) {
+    if (!set.stacked) for (int k = 1; k <= K; ++k) {
         for (const std::string part : {"r", "i"}) {
             const bool real = part == "r";
             l.hold("W" + part + T(k), "W" + part + T(k) + " next", Layer::tensor(K, B, [k, real](auto m, auto) { return real && m + 1 == std::uint64_t(k) ? 1. : 0.; }));
@@ -272,6 +346,8 @@ inline NodusHeadlessGraph* lay(const Rows& rows, const Setting& set = {}) {
     const auto grid = [&](const std::string& name, const std::string& program, bool same) {
         for (int k = 1; k <= K; ++k) for (int n = 1; n <= K; ++n) if (same || k != n) l.table(fill(name, T(k), T(n)), fill(program, T(k), T(n)));
     };
+    if (set.stacked) stacked(l, K, B, 1 - set.keep);
+    else {
     each("X&r", "#pick& Xr @");
     each("X&i", "#pick& Xi @");
     each("XX&r", "Xr X&r * Xi X&i * +");                                   // X conj(X_n), one column of X X^H
@@ -299,6 +375,7 @@ inline NodusHeadlessGraph* lay(const Rows& rows, const Setting& set = {}) {
     each("Ai& next", "Ai&! #keep * X1i Yr& * X1r Yi& * - #new * +");
     each("P& next", "P&! #keep * Q& #new * +");
     each("z&", "Yr& Ar& * Yi& Ai& * - P& / #cosback @ Yr& Ai& * Yi& Ar& * + P& / #sinback @ +");
+    }
     for (int k = 0; k < K; ++k) {
         speaker[std::size_t(k)] = l.single("speaker " + std::to_string(k + 1), "space_speaker", {});
         l.takes("z" + std::to_string(k + 1), speaker[std::size_t(k)], mock::contact(0, 0));

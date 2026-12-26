@@ -191,11 +191,13 @@ int main(int argc, char** argv) {
         if (what == "tune") {
             sound::Setting set;
             set.folder = work.generic_string();
+            set.stacked = std::getenv("SOUND_STACKED") != nullptr;
             return tune(mock::held(sound::lay(rows, set), rows.id.at("canvas_row"), work.string()), work.string(), argc > 3 ? std::atoi(argv[3]) : 60,
                         fs::absolute(argv[0]).string(), fs::absolute(folder).string());
         }
         sound::Setting set;
         set.folder = work.generic_string();
+        set.stacked = std::getenv("SOUND_STACKED") != nullptr;   // the same program in fewer, deeper calls
         if (argc > 3) set.step = std::atof(argv[3]);
         auto* top = mock::held(sound::lay(rows, set), rows.id.at("canvas_row"), work.string());
         auto* net = mock::inside(top);
