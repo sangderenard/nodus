@@ -625,6 +625,12 @@ add_executable(tensor_engine_compare_test tests/tensor_engine_compare_test.cpp)
 target_link_libraries(tensor_engine_compare_test PRIVATE nodus_tensor_core)
 add_test(NAME tensor_engine_compare_test COMMAND tensor_engine_compare_test)
 
+# A whole picture's screen bytes through the shared math, against the curve for one value.
+add_executable(display_curve_test tests/display_curve_test.cpp)
+target_include_directories(display_curve_test PRIVATE include module_library/source/tools module_library/source/tools/house)
+target_link_libraries(display_curve_test PRIVATE nodus_tensor_core)
+add_test(NAME display_curve_test COMMAND display_curve_test)
+
 add_executable(tensor_calculator_bridge_test
   tests/tensor_calculator_bridge_test.cpp
 )

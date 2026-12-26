@@ -1,5 +1,6 @@
 // The exposure rack's HDR boards. Machine code: compiled with STUDIO_MACHINE_ROW, so no shell header opens here.
 #include "hdr_board.h"
+#include "display_curve.h"
 #include "row_settings.h"
 
 #include "tool_api.h"
@@ -144,9 +145,12 @@ private:
     void publish_preview(int layer, double scale) {
         if (pending_[layer]) nodus_tensor_destroy(std::exchange(pending_[layer],0));
         std::vector<std::uint8_t> pixels(monitor_samples);
-        std::transform(preview_.begin(),preview_.end(),pixels.begin(),[layer,scale](float sample) {
-            return layer ? hdr_display::sample(sample,scale) : hdr_display::encode(std::clamp(sample,0.f,1.f));
-        });
+        if (layer) hdr_display::sample_all(preview_,scale,pixels);
+        else {
+            std::vector<float> light(preview_);
+            for (float& v : light) v = std::clamp(v,0.f,1.f);
+            hdr_display::encode_all(light,pixels);
+        }
         const std::uint64_t shape[]{hdr_monitor_height,hdr_monitor_width,3};
         pending_[layer] = nodus_tensor_create(NODUS_DTYPE_U8,3,shape);
         if (!pending_[layer] || nodus_tensor_write(pending_[layer],0,pixels.data(),pixels.size()) != pixels.size())
