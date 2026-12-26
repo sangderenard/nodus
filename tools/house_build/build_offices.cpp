@@ -31,6 +31,7 @@
 #include "house/heavens_atmosphere.h"
 #include "house/heavens_ephemeris.h"
 #include "house/phong_board.h"
+#include "house/photo_order.h"
 #include "house/vcr_capture.h"
 #include "house/playback_signals.h"
 #include "house/data_dish.h"
@@ -1330,7 +1331,8 @@ static_assert(distinct_ports({head_input_port,head_display_info_port,head_displa
               "two of the head's streams share a port");
 constexpr std::uint64_t head_packet_limit=64u*1024u*1024u;
 constexpr std::uint16_t head_carried_port=18819;
-static_assert(distinct_ports({head_carried_port,head_input_port,head_display_info_port,head_display_port,head_pointer_port,head_audio_port,
+constexpr std::uint16_t head_camera_menu_port=18820;
+static_assert(distinct_ports({head_carried_port,head_camera_menu_port,head_input_port,head_display_info_port,head_display_port,head_pointer_port,head_audio_port,
                               head_wheel_port,head_aim_port,head_hotbar_port,page_policy.port,head_policy.port,solver_policy.port}),
               "the carried page's stream has another's port");
 
@@ -1338,7 +1340,7 @@ std::uint16_t device_port(HouseBuild& h, std::uint16_t port) {
     auto lines = h.lines_of("map_native_head_peer");
     if (lines.empty() || !more(lines.front())) return port;
     const int first = number<int>(lines.front(), "native device base port");
-    if (first < 1024 || first > 65535 - (head_carried_port - head_input_port) || more(lines.front()))
+    if (first < 1024 || first > 65535 - (head_camera_menu_port - head_input_port) || more(lines.front()))
         throw std::runtime_error("Invalid native device base port");
     return static_cast<std::uint16_t>(first + (port - head_input_port));
 }
@@ -1377,6 +1379,9 @@ void lay_head_transport(HouseBuild& h,NodusHeadlessGraph* canvas) {
     if(dishes.empty() && masts.empty())throw std::runtime_error("Native device peer needs an A/V antenna");
     const auto av=word(dishes.empty()?masts.front():dishes.front(),"A/V antenna");
     head_stream(h,canvas,"Native head input",device_port(h,head_input_port),sizeof(NodusShellInputV2),false,false,false,true);
+    if (h.has("map_inventory_camera") && h.has("map_studio_spectral_photo"))
+        head_stream(h,canvas,"Native head camera menu",device_port(h,head_camera_menu_port),
+                    sizeof(studio::machines::PlayerCameraMenu),true,false,false);
     h.cable("@Native head input.tcp_byte_stream:receive > @"+av+"/receiver.sdl_input:shell input v2",
             cable_text(sizeof(NodusShellInputV2),16)+" empty wait");
     head_stream(h,canvas,"Native head display info",device_port(h,head_display_info_port),sizeof(NodusShellDisplayInfo),false,false,false,true);
@@ -1655,6 +1660,13 @@ void lay_hotbar(HouseBuild& house,HouseBuild& peer,NodusHeadlessGraph* canvas) {
     lay_cable(canvas,{link.table,contact(link.row,1),bar,row_contact(row,1)},fifo(sizeof(HotbarSlots),2));
     lay_cable(canvas,{link.table,contact(link.row,2),bar,row_contact(row,2)},fifo(sizeof(std::int32_t),4));
     lay_cable(canvas,{bar,row_contact(row,4),link.table,contact(link.row,0)},fifo(sizeof(std::int64_t),2));
+    if (house.has("map_inventory_camera") && house.has("map_studio_spectral_photo")) {
+        const auto menu = head_stream(peer,canvas,"Device camera menu",device_port(house,head_camera_menu_port),
+                                      sizeof(PlayerCameraMenu),false,true);
+        lay_cable(canvas,{menu.table,contact(menu.row,1),bar,row_contact(row,5)},fifo(sizeof(PlayerCameraMenu),2));
+    }
+    if (!nodus_headless_set_port_empty(canvas,bar,row_contact(row,5),nodus::kPortEmptySkip))
+        throw std::runtime_error("Cannot clock the camera menu");
     for(int pin=0;pin<3;++pin)
         if(!nodus_headless_set_port_empty(canvas,bar,row_contact(row,pin),nodus::kPortEmptySkip))throw std::runtime_error("Cannot clock the hotbar");
     if(!nodus_headless_set_port_empty(canvas,link.table,contact(link.row,0),nodus::kPortEmptySkip)||!nodus_headless_set_module_empty_input(canvas,bar,1))

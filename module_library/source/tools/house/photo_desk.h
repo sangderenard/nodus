@@ -70,11 +70,12 @@ struct PhotoDeskSettings {
     std::array<double, 5> lens{};                     // photo_lens: shortest, longest, gate width, gate height, nearest
     std::int32_t head{};                              // the studio camera among the camera rack's heads
     std::array<double, 3> eye{}, direction{0., 0., -1.};   // and where that camera was built
+    std::int64_t handheld{};                         // carried camera item, from 1
 
     static constexpr std::uint32_t kMagic = house::magic("HPHD");
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        if (!house::open_settings(w, kMagic, 2) || !w(std::uint64_t(subjects.size())).ok) return false;
+        if (!house::open_settings(w, kMagic, handheld ? 3 : 2) || !w(std::uint64_t(subjects.size())).ok) return false;
         for (const auto& s : subjects) {
             w(s.name)(s.title)(s.side)(s.yaw)(s.middle)(s.half)(s.low)(s.high)(std::uint64_t(s.parts.size()));
             for (const auto& [first, count] : s.parts) w(first)(count);
@@ -83,13 +84,17 @@ struct PhotoDeskSettings {
         for (const auto& u : units) w(u.name)(u.pose)(u.at)(u.yaw);
         w(std::uint64_t(cords.size()));
         for (const auto& c : cords) w(c.unit)(c.poses)(c.anchor)(c.foot)(c.elbow);
-        return w(room)(lens)(head)(eye)(direction).ok;
+        w(room)(lens)(head)(eye)(direction);
+        if (handheld) w(handheld);
+        return w.ok;
     }
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
         PhotoDeskSettings s;
         std::uint64_t count{};
-        if (!house::open_settings(r, kMagic, 2) || !r(count).ok || count > house::Reader::kMaxCount) return false;
+        std::uint32_t magic{}, version{};
+        if (!r(magic)(version).ok || magic != kMagic || (version != 2 && version != 3) ||
+            !r(count).ok || count > house::Reader::kMaxCount) return false;
         s.subjects.resize(std::size_t(count));
         for (auto& x : s.subjects) {
             std::uint64_t runs{};
@@ -104,6 +109,7 @@ struct PhotoDeskSettings {
         s.cords.resize(std::size_t(count));
         for (auto& c : s.cords) r(c.unit)(c.poses)(c.anchor)(c.foot)(c.elbow);
         if (!r(s.room)(s.lens)(s.head)(s.eye)(s.direction).ok) return false;
+        if (version == 3 && (!r(s.handheld).ok || s.handheld <= 0)) return false;
         *this = std::move(s);
         return true;
     }

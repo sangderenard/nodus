@@ -27,6 +27,7 @@ inline constexpr int key_a=4, key_c=6, key_d=7, key_e=8, key_n=17, key_s=22, key
 inline constexpr int key_1=30, key_0=39;   // the number row in order: 1 to 9, then 0
 inline constexpr int key_p=19, key_v=25, key_leftbracket=47, key_rightbracket=48, key_comma=54, key_period=55;
 inline constexpr int key_f7=64;
+inline constexpr int key_minus=45, key_equals=46;
 // What the player's hand did to the camera since the last packet: the wheel, P, the focus and iris keys, and how often
 // the finder was pressed. With the finder open the steps turn the Player Camera's own dials.
 struct LensAdjustment {double focal_steps{},projection_steps{},focus_steps{},iris_steps{},finder_presses{};};

@@ -1,6 +1,7 @@
 // The hotbar over the head's picture (hotbar.h). Machine code: compiled with STUDIO_MACHINE_ROW.
 #include "hotbar.h"
 #include "item_tile.h"
+#include "photo_order.h"
 #include "pixel_canvas.h"
 #include "pixel_frame.h"
 
@@ -11,7 +12,7 @@ namespace {
 
 class Hotbar final : public ITool {
 public:
-    enum Pin { in_picture, in_slots, in_link, out_picture, out_watched, pins };
+    enum Pin { in_picture, in_slots, in_link, out_picture, out_watched, in_camera, pins };
     const char* id_cstr() const noexcept override { return "hotbar"; }
     const char* name_cstr() const noexcept override { return "Hotbar"; }
     void initialize(const ToolInitContext&) override {}
@@ -22,11 +23,12 @@ public:
     bool deserialize(InputArchive& in) override { strip_ = {}; return s_.deserialize(in); }
     int32_t row_port_count() const override { return pins; }
     ToolRowPort row_port(int32_t pin) const override {
-        static constexpr const char* names[pins]{"picture", "slots", "link up", "picture out", "slots watched"};
-        static constexpr std::uint32_t sizes[pins]{8, sizeof(HotbarSlots), 4, 8, 8};
+        static constexpr const char* names[pins]{"picture", "slots", "link up", "picture out", "slots watched", "camera menu"};
+        static constexpr std::uint32_t sizes[pins]{8, sizeof(HotbarSlots), 4, 8, 8, sizeof(PlayerCameraMenu)};
         if (pin < 0 || pin >= pins) return {};
-        const bool out = pin >= out_picture;
-        return {out ? ToolPortKind::Return : ToolPortKind::Argument, out ? 1.f : 0.f, .2f + .3f * float(out ? pin - out_picture : pin), names[pin], sizes[pin]};
+        const bool out = pin == out_picture || pin == out_watched;
+        return {out ? ToolPortKind::Return : ToolPortKind::Argument, out ? 1.f : 0.f,
+                pin == in_camera ? .95f : .2f + .3f * float(out ? pin - out_picture : pin), names[pin], sizes[pin]};
     }
     void execute_stack(ToolStackContext& context) override {
         context.succeeded = true;
@@ -34,17 +36,39 @@ public:
         const auto& ports = *context.row_ports;
         const auto take = [&](int pin, auto& v) { std::size_t n = 0; return ports.consume(ports.host, pin, &v, sizeof(v), &n) && n == sizeof(v); };
         const auto can = [&](int pin) { return ports.can_publish(ports.host, pin, 1) != 0; };
-        for (std::int32_t up = 0; take(in_link, up);) { ask_ = up != 0; if (!up) { known_ = false; strip_ = {}; } }
+        for (std::int32_t up = 0; take(in_link, up);) { ask_ = up != 0; if (!up) { known_ = false; strip_ = {}; camera_ = {}; } }
         if (ask_ && can(out_watched) && ports.publish(ports.host, out_watched, &s_.actor, sizeof(s_.actor))) ask_ = false;
         for (HotbarSlots s; take(in_slots, s);)
             if (s.actor == s_.actor && (!known_ || !(s == slots_))) { slots_ = s; known_ = true; strip_ = {}; }
+        for (PlayerCameraMenu menu; take(in_camera, menu);) camera_ = menu;
         for (std::uint64_t picture = 0; can(out_picture) && take(in_picture, picture);) {
             if (known_) draw_over(picture);
+            if (camera_.open || camera_.busy) draw_camera(picture);
             if (!ports.publish(ports.host, out_picture, &picture, sizeof(picture))) nodus_tensor_destroy(picture);
         }
     }
 
 private:
+    void draw_camera(std::uint64_t picture) const {
+        if (!pixel_frame_valid(picture)) return;
+        NodusTensorDesc d{};
+        nodus_tensor_describe(picture, &d);
+        const int w = int(d.shape[1]), h = int(d.shape[0]);
+        if (w < 330 || h < 125) return;
+        const PixelColor dark{14, 22, 27, 255}, gold{230, 186, 115, 255}, pale{214, 226, 224, 255};
+        PixelCanvas menu(304, camera_.open ? 102 : 32);
+        menu.clear(dark);
+        menu.text(12, 9, camera_.busy ? "Camera exposure in progress" : "Spectral camera", 2.f, gold);
+        if (camera_.open) {
+            menu.text(12, 32, "-  Standard  768 / 45 s", 2.f, camera_.quality == 1 ? gold : pale);
+            menu.text(12, 50, "=  Detail   1024 / 90 s", 2.f, camera_.quality == 2 ? gold : pale);
+            menu.text(12, 77, "F7 close   Click to expose", 2.f, pale);
+        }
+        for (int y = 0; y < menu.height; ++y) {
+            const auto offset = (std::uint64_t(y + 12) * w + w - menu.width - 12) * 4;
+            nodus_tensor_write(picture, offset, &menu.rgba[std::size_t(y * menu.width) * 4], std::size_t(menu.width) * 4);
+        }
+    }
     void draw_over(std::uint64_t picture) {
         if (!pixel_frame_valid(picture)) return;
         NodusTensorDesc d{};
@@ -87,6 +111,7 @@ private:
 
     HotbarSettings s_;
     HotbarSlots slots_{};
+    PlayerCameraMenu camera_{};
     PixelCanvas strip_;                               // as drawn last; empty when it must be drawn again
     int wide_{}, high_{};
     bool ask_{}, known_{};

@@ -1185,6 +1185,15 @@ void lay_photo_desk(HouseBuild& h) {
     };
     numbers("photo_room", desk.room);
     numbers("photo_lens", desk.lens);
+    if (auto cameras = h.lines_of("map_inventory_camera"); !cameras.empty()) {
+        std::string identity;
+        if (cameras.size() != 1 || !(cameras.front() >> std::quoted(identity)) || identity.empty())
+            throw invalid("handheld camera");
+        const auto parts = read_parts(h);
+        const auto item = std::ranges::find(parts, identity, &Part::identity);
+        if (item == parts.end() || !item->tool) throw invalid("handheld camera inventory tool");
+        desk.handheld = item - parts.begin() + 1;
+    }
     desk.head = -1;
     std::string firing_head;
     if (std::ifstream input(h.package / "camera-heads.txt"); input) {
@@ -1272,12 +1281,19 @@ void lay_photo_desk(HouseBuild& h) {
     } else {
         h.cable("@" + camera + ".rack_camera:29 > " + at + "player pose",
                 "bytes " + std::to_string(sizeof(PlayerPhotoPose)) + " slots 1 empty skip");
-        if (auto readers = h.lines_of("map_joystick_reader"); !readers.empty()) {
+        if (auto readers = h.lines_of("map_joystick_reader"); desk.handheld && !readers.empty()) {
             std::string reader, controller;
             if (!(readers.front() >> std::quoted(reader) >> std::quoted(controller)) || controller.empty())
                 throw invalid("player shutter controller");
-            h.cable("@" + controller + ".game_controller:player shutter > " + at + "commands",
+            h.cable("@" + controller + ".game_controller:camera controls > " + at + "commands",
                     "bytes " + std::to_string(sizeof(PhotoCommand)) + " slots 4 empty skip");
+        }
+        if (desk.handheld) {
+            const auto menu = "bytes " + std::to_string(sizeof(PlayerCameraMenu)) + " slots 1 keep 1 empty skip";
+            if (h.has("map_native_head_peer"))
+                h.cable(at + "camera menu > @Native head camera menu.tcp_byte_stream:send", menu);
+            else
+                port_out(canvas, "house.player_camera_menu", table, desk_row, 10, packets(sizeof(PlayerCameraMenu), 1));
         }
         std::string descriptor, retouch_descriptor, filament_descriptor;
         if (spectral.size() != 1 || !(spectral.front() >> std::quoted(descriptor)) || lamps.lamps.empty())
@@ -1528,9 +1544,20 @@ void lay_control_desk(HouseBuild& h) {
     const auto fire_contract="bytes "+std::to_string(sizeof(studio::machines::AdmittedFire))+" slots 8 empty skip";
     const auto hands_contract="bytes "+std::to_string(sizeof(studio::machines::ActorHand))+" slots 64 empty skip";
     std::string hand="@"+inventory+".inventory:";
-    if (lays_wall_press(h)) {
+    const bool wall_press = lays_wall_press(h);
+    const bool handheld = !inventory.empty() && h.has("map_inventory_camera") &&
+                          h.has("map_studio_spectral_photo") && !photo_desk_board(h).empty();
+    if ((wall_press && ground) || (handheld && (wall_press || ground)))
+        h.split(inventory,"inventory",{"hands"},sizeof(studio::machines::ActorHand),false,false);
+    if (handheld) {
+        if (wall_press || ground)
+            h.split(inventory,"inventory",{"unclaimed fire"},sizeof(studio::machines::AdmittedFire),false,false);
+        const auto desk = "@" + photo_desk_board(h) + ".photo_desk:";
+        h.cable(hand+"hands > "+desk+"player hands",hands_contract);
+        h.cable(hand+"unclaimed fire > "+desk+"camera use",fire_contract);
+    }
+    if (wall_press) {
         const std::string press=std::string("@")+kWallPress+".wall_press:";
-        if (ground) h.split(inventory,"inventory",{"hands"},sizeof(studio::machines::ActorHand),false,false);
         h.cable(hand+"hands > "+press+"hands",hands_contract);
         h.cable(hand+"unclaimed use > "+press+"use ray",ray_contract+" empty skip");
         h.cable(hand+"unclaimed fire > "+press+"trigger",fire_contract);

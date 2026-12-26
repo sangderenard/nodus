@@ -1,6 +1,8 @@
 // The Bright Studio's photo desk (photo_desk.h). Machine code: compiled with STUDIO_MACHINE_ROW.
 #include "photo_desk.h"
 
+#include "house_map.h"
+#include "inventory.h"
 #include "pixel_canvas.h"
 #include "tool_api.h"
 #include "walk_signals.h"
@@ -55,11 +57,14 @@ public:
         chosen_ = 0;
         series_ = waiting_ = false;
         player_pose_.reset();
+        hands_ = {};
+        menu_ = {};
+        sent_menu_.reset();
         picture_ = {};
         say(s_.subjects.empty() ? "The house lists no machine to photograph" : "Ready");
         return true;
     }
-    int32_t row_port_count() const override { return 8; }
+    int32_t row_port_count() const override { return 11; }
     ToolRowPort row_port(int32_t pin) const override {
         switch (pin) {
         case 0: return {ToolPortKind::Argument, 0.f, .1f, "commands", sizeof(PhotoCommand)};
@@ -69,6 +74,9 @@ public:
         case 4: return {ToolPortKind::Argument, 0.f, .6f, "photo", sizeof(PhotoTaken)};
         case 5: return {ToolPortKind::Return, 1.f, .8f, "screen", 8};
         case 7: return {ToolPortKind::Argument, 0.f, .8f, "player pose", sizeof(PlayerPhotoPose)};
+        case 8: return {ToolPortKind::Argument, 0.f, .88f, "player hands", sizeof(ActorHand)};
+        case 9: return {ToolPortKind::Argument, 0.f, .96f, "camera use", sizeof(AdmittedFire)};
+        case 10: return {ToolPortKind::Return, 1.f, .99f, "camera menu", sizeof(PlayerCameraMenu)};
         default: return {ToolPortKind::Return, 1.f, .95f, "print", sizeof(PhotoPrint)};
         }
     }
@@ -85,8 +93,23 @@ public:
                 std::ranges::all_of(pose.eye, [](double v) { return std::isfinite(v); }) &&
                 std::abs(std::hypot(pose.direction[0], pose.direction[1], pose.direction[2]) - 1.) < .001)
                 player_pose_ = pose;
+        for (ActorHand hand{}; ports.consume(ports.host, 8, &hand, sizeof(hand), &used);)
+            if (used == sizeof(hand)) hands_.hear(hand);
+        if (!holding_camera()) menu_.open = false;
         for (PhotoCommand c{}; ports.consume(ports.host, 0, &c, sizeof(c), &used);)
             if (used == sizeof(c)) { c.text.back() = 0; command(c.text.data()); }
+        for (AdmittedFire use{}; ports.consume(ports.host, 9, &use, sizeof(use), &used);) {
+            if (used != sizeof(use) || !holding_camera() || hands_.here() != use.actor || menu_.open || !player_pose_)
+                continue;
+            auto pose = *player_pose_;
+            pose.eye = use.eye;
+            pose.direction = use.direction;
+            shoot_here(pose, menu_.quality);
+        }
+        menu_.busy = waiting_ && std::string_view(what_.name.data()) == "player-camera";
+        if (menu_ != sent_menu_ && ports.connected && ports.connected(ports.host, 10) &&
+            ports.can_publish(ports.host, 10, 1) && ports.publish(ports.host, 10, &menu_, sizeof(menu_)))
+            sent_menu_ = menu_;
         while (!moves_.empty() && ports.can_publish(ports.host, 1, 1) && ports.publish(ports.host, 1, &moves_.front(), sizeof(WalkEdit)))
             moves_.pop_front();
         send(ports, 2, camera_);
@@ -167,7 +190,19 @@ private:
         in >> word;
         std::getline(in >> std::ws, words);
         if (word == "clear") { clear(); return; }
-        if (word == "shoot-here") { shoot_here(); return; }
+        if (word == "shoot-here") {
+            if (player_pose_) shoot_here(*player_pose_);
+            else say("Waiting for the player's camera pose");
+            return;
+        }
+        if (word == "camera-menu") {
+            if (holding_camera()) menu_.open = !menu_.open;
+            return;
+        }
+        if (word == "camera-standard" || word == "camera-detail") {
+            if (menu_.open && holding_camera()) menu_.quality = word == "camera-detail" ? 2 : 1;
+            return;
+        }
         if (s_.subjects.empty()) { say("The house lists no machine to photograph"); return; }
         series_ = false;
         if (word == "next" || word == "prev") {
@@ -195,10 +230,10 @@ private:
         } else say("I do not know the word " + word);
     }
 
-    void shoot_here() {
+    bool holding_camera() const { return s_.handheld > 0 && hands_.mine() == s_.handheld; }
+
+    void shoot_here(const PlayerPhotoPose& pose, int quality = 0) {
         if (waiting_) { say("Exposure already in progress"); return; }
-        if (!player_pose_) { say("Waiting for the player's camera pose"); return; }
-        const auto& pose = *player_pose_;
         PhotoOrder order;
         order.ticket = ++ticket_;
         order.eye = pose.eye;
@@ -207,6 +242,7 @@ private:
         order.width = int(std::lround(kLongest * std::min(1., pose.aspect)));
         order.height = int(std::lround(kLongest * std::min(1., 1. / pose.aspect)));
         order.player_view = true;
+        order.player_quality = quality;
         order.subject = kAsBuilt;
         order_ = encode_photo_order(order);
         series_ = false;
@@ -427,6 +463,9 @@ private:
     std::size_t chosen_{}, end_{};
     std::map<int, Pose> stands_;                // where each unit was last sent
     std::optional<PlayerPhotoPose> player_pose_;
+    ActorHands hands_;
+    PlayerCameraMenu menu_;
+    std::optional<PlayerCameraMenu> sent_menu_;
     std::deque<WalkEdit> moves_;
     std::vector<double> camera_, order_;        // to be sent, when not empty; a newer one takes its place
     std::uint64_t ticket_{}, screen_{};

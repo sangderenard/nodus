@@ -24,6 +24,7 @@ constexpr double stick_dead_zone=.12, stick_look_rate=2.4;   // look rate in rad
 
 // Preserve every transition of the use, camera and hotbar keys.
 constexpr std::uint64_t press_keys=std::uint64_t(1)<<signals::key_e|std::uint64_t(1)<<signals::key_n|std::uint64_t(1)<<signals::key_p|
+                                   std::uint64_t(1)<<signals::key_minus|std::uint64_t(1)<<signals::key_equals|
                                    std::uint64_t(1023)<<signals::key_1;
 
 // The SDL Input node: its one input is the SDL dump on the house's boundary; it takes each dump apart onto its four
@@ -264,7 +265,7 @@ public:
     void render(RenderContext&) override {}
     int32_t row_port_count() const override { return 10; }
     ToolRowPort row_port(int32_t pin) const override {
-        if (pin==9) return {ToolPortKind::Return,1.f,.98f,"player shutter",sizeof(PhotoCommand)};
+        if (pin==9) return {ToolPortKind::Return,1.f,.98f,"camera controls",sizeof(PhotoCommand)};
         if(pin==8)return {ToolPortKind::Return,1.f,.95f,"inventory order",sizeof(InventoryOrder)};
         if(pin==7)return {ToolPortKind::Argument,0.f,.95f,"mouse sample",sizeof(signals::MouseSample)};
         if(pin==5)return {ToolPortKind::Argument,0.f,.85f,"wheel",sizeof(double)};
@@ -287,7 +288,16 @@ public:
                 signs_changed_=true;
             }
             const auto pressed=[&](int code) { return signals::key_held(keys,code) && !signals::key_held(keys_,code)?1.:0.; };
-            if (pressed(signals::key_f7)) shutter_pending_=true;
+            const auto camera_control = [&](int key, const char* command) {
+                if (pressed(key) && ports.connected && ports.connected(ports.host,9)) {
+                    PhotoCommand photo;
+                    std::copy_n(command, std::char_traits<char>::length(command), photo.text.begin());
+                    camera_pending_.push_back(photo);
+                }
+            };
+            camera_control(signals::key_f7, "camera-menu");
+            camera_control(signals::key_minus, "camera-standard");
+            camera_control(signals::key_equals, "camera-detail");
             const signals::LensAdjustment hand{0.,pressed(signals::key_p),
                 pressed(signals::key_rightbracket)-pressed(signals::key_leftbracket),
                 pressed(signals::key_period)-pressed(signals::key_comma),pressed(signals::key_v)};
@@ -304,10 +314,9 @@ public:
         }
         if (signs_changed_ && ports.can_publish(ports.host,4,1) && ports.publish(ports.host,4,&signs_,1))
             signs_changed_=false;
-        if (shutter_pending_ && ports.connected && ports.connected(ports.host,9) && ports.can_publish(ports.host,9,1)) {
-            constexpr PhotoCommand shutter{{'s','h','o','o','t','-','h','e','r','e'}};
-            if (ports.publish(ports.host,9,&shutter,sizeof(shutter))) shutter_pending_=false;
-        }
+        while (!camera_pending_.empty() && ports.can_publish(ports.host,9,1) &&
+               ports.publish(ports.host,9,&camera_pending_.front(),sizeof(PhotoCommand)))
+            camera_pending_.pop_front();
         for(double wheel{};ports.consume(ports.host,5,&wheel,sizeof(wheel),&used);)
             if(used==sizeof(wheel)&&std::isfinite(wheel)) {lens_.focal_steps+=wheel;lens_pending_=true;}
         double dx{}, dy{};
@@ -379,7 +388,7 @@ private:
     bool play_{}, space_{}, collect_{}, pending_collect_{}, signs_changed_{};
     signals::LensAdjustment lens_{};
     bool lens_pending_=true;
-    bool shutter_pending_{};
+    std::deque<PhotoCommand> camera_pending_;
     std::uint64_t pending_fire_{};
     double pending_dx_{},pending_dy_{},pending_pad_x_{},pending_pad_y_{};
     GameControllerSettings settings_;

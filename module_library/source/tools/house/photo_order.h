@@ -31,6 +31,7 @@ struct PhotoOrder {
     std::vector<std::pair<int, std::array<double, 16>>> stands;   // pose number, matrix
     bool underlight_off{};                                      // optional end word, on the requested floor shot
     bool player_view{};
+    int player_quality{};                                      // 0 uses the commissioned test settings
 };
 
 struct PlayerPhotoPose {
@@ -38,6 +39,12 @@ struct PlayerPhotoPose {
     double vertical_fov{}, aspect{};
     bool operator==(const PlayerPhotoPose&) const = default;
 };
+
+struct PlayerCameraMenu {
+    std::uint8_t open{}, quality{1}, busy{}, reserved{};
+    bool operator==(const PlayerCameraMenu&) const = default;
+};
+static_assert(sizeof(PlayerCameraMenu) == 4);
 
 // The picture: U8 [height, width, 3], top row first, sRGB; no tensor when it could not be taken.
 struct PhotoTaken { std::uint64_t ticket{}, image{}; };
@@ -64,7 +71,7 @@ inline std::vector<double> encode_photo_order(const PhotoOrder& o) {
         out.push_back(double(pose));
         out.insert(out.end(), matrix.begin(), matrix.end());
     }
-    if (o.player_view) out.push_back(2.);
+    if (o.player_view) out.push_back(2. + o.player_quality);
     else if (o.underlight_off) out.push_back(1.);
     return out;
 }
@@ -86,9 +93,10 @@ inline std::optional<PhotoOrder> decode_photo_order(std::span<const double> in) 
     const auto parts = std::size_t(in[at]), stands = std::size_t(in[at + 1]);
     at += 2;
     const auto end = at + 2 * parts + 17 * stands;
-    if (in.size() != end && !(in.size() == end + 1 && (in.back() == 1. || in.back() == 2.))) return {};
+    if (in.size() != end && !(in.size() == end + 1 && whole(in.back(), 4.) && in.back() >= 1.)) return {};
     o.underlight_off = in.size() != end && in.back() == 1.;
-    o.player_view = in.size() != end && in.back() == 2.;
+    o.player_view = in.size() != end && in.back() >= 2.;
+    if (o.player_view) o.player_quality = int(in.back()) - 2;
     for (std::size_t i = 0; i < parts; ++i, at += 2) {
         if (!whole(in[at], 4e9) || !whole(in[at + 1], 4e9) || in[at + 1] == 0.) return {};
         o.parts.emplace_back(std::uint32_t(in[at]), std::uint32_t(in[at + 1]));
