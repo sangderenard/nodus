@@ -150,18 +150,22 @@ public:
             auto& accrued=field("flock_elapsed",1)[0];
             if (std::isfinite(ctx.dt) && ctx.dt>0.) accrued=std::min(settings_.interval,accrued+ctx.dt);
             if (accrued<settings_.interval) return;
+            // Prepare both destinations before taking the only queued reply.
+            const auto prediction=field("prediction",settings_.agents*3);
+            auto& dt=field("dt_s",1)[0];
+            std::vector<double> reply(prediction.size());
             std::uint64_t tensor{};std::size_t size{};
             if (!ports.consume(ports.host,0,&tensor,sizeof(tensor),&size)) return;
-            const auto prediction=field("prediction",settings_.agents*3);
             NodusTensorDesc desc{};
             const auto bytes=static_cast<std::int64_t>(prediction.size_bytes());
             const bool valid=size==sizeof(tensor) && tensor && nodus_tensor_describe(tensor,&desc)==NODUS_OK &&
                 desc.dtype==NODUS_DTYPE_F64 && desc.total_bytes==prediction.size_bytes() &&
-                nodus_tensor_read(tensor,0,prediction.data(),bytes)==bytes &&
-                std::ranges::all_of(prediction,[](double x){return std::isfinite(x);});
+                nodus_tensor_read(tensor,0,reply.data(),bytes)==bytes &&
+                std::ranges::all_of(reply,[](double x){return std::isfinite(x);});
             if (tensor) nodus_tensor_destroy(tensor);
             if (!valid) {cursor=1.;return;}  // request the same observation again
-            field("dt_s",1)[0]=settings_.interval;
+            std::ranges::copy(reply,prediction.begin());
+            dt=settings_.interval;
             accrued=0.;
             cycle=1.;
         } else {
