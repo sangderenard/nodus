@@ -1107,7 +1107,8 @@ target_compile_definitions(inventory_pickup_test PRIVATE NOMINMAX STUDIO_MACHINE
 add_test(NAME inventory_pickup_test COMMAND inventory_pickup_test)
 
 # The ground dug, filled, saved and loaded again (module_library/source/tools/house/pond_ground.cpp).
-add_executable(pond_ground_dig_test tests/pond_ground_dig_test.cpp module_library/source/tools/house/pond_ground.cpp)
+add_executable(pond_ground_dig_test tests/pond_ground_dig_test.cpp module_library/source/tools/house/pond_ground.cpp
+  module_library/source/tools/house/wall_press.cpp)
 target_include_directories(pond_ground_dig_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
   ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
 target_link_libraries(pond_ground_dig_test PRIVATE nodus_tensor_core)
@@ -1806,6 +1807,10 @@ add_executable(test_thread_manager_affinity tests/thread_manager_affinity_test.c
 target_link_libraries(test_thread_manager_affinity PRIVATE canvas_tables_static)
 target_compile_features(test_thread_manager_affinity PRIVATE cxx_std_20)
 add_test(NAME thread_manager_affinity_test COMMAND test_thread_manager_affinity)
+add_executable(kept_threads_test tests/kept_threads_test.cpp)
+target_include_directories(kept_threads_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_features(kept_threads_test PRIVATE cxx_std_20)
+add_test(NAME kept_threads_test COMMAND kept_threads_test)
 add_executable(test_thread_manager_free tests/thread_manager_free_test.cpp)
 target_link_libraries(test_thread_manager_free PRIVATE canvas_tables_static)
 target_compile_features(test_thread_manager_free PRIVATE cxx_std_20)
@@ -1954,7 +1959,7 @@ if(WIN32)
 endif()
 add_executable(python_row_results_test tests/python_row_results_test.cpp)
 target_link_libraries(python_row_results_test PRIVATE canvas_tables_static nodus_python_row)
-target_compile_definitions(python_row_results_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" TURING_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/../turing")
+target_compile_definitions(python_row_results_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(python_row_results_test PRIVATE cxx_std_20)
 add_test(NAME python_row_results_test COMMAND python_row_results_test)
 if(WIN32)

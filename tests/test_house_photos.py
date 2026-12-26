@@ -51,6 +51,20 @@ class Photos(unittest.TestCase):
         c = {"machine": "m", "center": [0., 1.25, -.25], "normal": [1., 0., 0.], "half": [.05, .05]}
         self.assertEqual(house_photos.place(photo, c), [.75, .25, .05, .05])
 
+    def test_the_cameras_one_can_look_through(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            (folder / "map.txt").write_text(
+                control("studio/camera", "studio/camera/studio-camera.button_finder", (5., 1., 4.), (0, 0, 1)) +
+                control("studio/camera", "studio/camera/other", (5., 2., 4.), (0, 0, 1)), encoding="utf-8")
+            (folder / "camera-heads.txt").write_text(
+                '"studio/camera" "studio/camera/head" 5 1 3.8 0 0 -1\n"studio/gone" "studio/gone/head" 1 1 1 0 0 1\n', encoding="utf-8")
+            controls = house_photos.read_controls(folder / "map.txt")
+            camera, = house_photos.standing_cameras(folder / "camera-heads.txt", controls)   # one without a button is not offered
+            self.assertEqual((camera["name"], camera["eye"], camera["direction"]), ("studio/camera", [5., 1., 3.8], [0., 0., -1.]))
+            self.assertEqual((camera["press"]["center"], camera["press"]["normal"]), ([5., 1., 4.], [0., 0., 1.]))
+            self.assertEqual(house_photos.standing_cameras(folder / "none.txt", controls), [])
+
     def test_no_album_yet(self):
         self.assertEqual(house_photos.Album(Path("nowhere-at-all")).photos(), [])
 
