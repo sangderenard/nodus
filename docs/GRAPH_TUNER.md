@@ -9,8 +9,7 @@ for the full kit, assembles the thing in a child instance of itself, and then op
 optimizee and shuts down the test"; and "the tuning should also technically ask the tunee to pause for a while, which we should
 allow the game to let itself hold for optimization".
 
-Merged that day ("I do want the tuner material folded in now it's doing very well"). It has not yet been near
-the house.
+Merged the night after ("I do want the tuner material folded in now it's doing very well"). It has not yet been near the house.
 
 ## Letting a graph be tuned
 
@@ -66,15 +65,20 @@ rows are programs and the child runs them: tune graphs you would run yourself.
 8. **The patient.** Four turns without and with the change on the running graph. A trial undoes itself after so many ticks
    even if the tuner is gone. It has to be better in all four, by at least 5 % of its cost, and to save at least a hundredth of the
    time from one tick to the next: a graph with next to nothing to do is left alone. A window in which somebody else had the edge
-   meter begin again counts only a part of the packets, and is thrown away.
+   meter begin again counts only a part of the packets, and is thrown away. How late results are is judged against the graph
+   before any trial. A trial can leave packets lying that a table taking one a run never catches up with; when that is seen,
+   every table takes all that waits for it for one window, and the tuner looks once more before it leaves. One that is
+   killed in the middle of a trial cannot do that.
 
 ## What it goes by
 
 Cost = (milliseconds a tick + a tenth of the milliseconds of table work, on any thread) / freshness.
 
+- **How long a packet waits** is looked at as a tick ends and as the next one starts: a table that runs on its own often writes
+  just after the tick's end, and what it writes lies there until the next.
 - **Freshness** of an end of the graph is 1 while its results are no later than is due, then what was due over how late they
   are. It has **two contracts**, one in ticks and one in milliseconds, each kept or broken by itself; the worse one counts.
-  Unless one is given, a result is due by the time the next one comes.
+  Unless one is given, a result is due by the time the next one comes. An end that got only a few packets counts little.
 - A graph that no longer keeps its clock stays fresh in ticks and goes stale in time.
 - A cable that carries fewer packets, refuses or overwrites more, or a table that starves: the state is out, whatever it saves.
 
@@ -115,34 +119,54 @@ tick loses of it: 1 is a table the whole graph waits for, 0 one that nobody does
   fresh, not as good.
 - A state holds for the machine and the load it was found on.
 
-## What it has done so far (2026-12-25, one computer of 24 processors, built on `0bcee92`)
+## What it has done so far (2026-12-25, one computer of 24 processors)
 
-**A real job.** Three voices in open space, three microphones, demixed by tensor rows: 165 tables, 657 cables. In 416 s and
-82 bursts it found one setting, 4 threads to a tick where every processor shared it. On the running graph, four turns: a
-tick 6.91 to 4.61 ms (33.2 % +- 1.2), 82 % less table work on the copy, the voices as clean, no gaps, no later. An earlier
-search, before threads were a thing it could turn, found nothing and left the graph alone.
+**Mock networks, each made to mislead it,** through the real program over a real link: some dial it and some are dialled, some
+hold still and some may not. Live, four turns each, four networks side by side, two minutes to search; crowd by itself, four minutes.
 
-**Mock networks, each made to mislead it.** Live, four turns each; the twelve small ones side by side, crowd by itself.
+| network | child | tick shorter, live | results later by | delivered | what came of it |
+|---|---|---|---|---|---|
+| line | 82 % | 80.2 % | 7.71 ms | 100 % | kept |
+| decoy | 84 % | 87.1 % | 5.19 ms | 100 % | kept |
+| late join | 38 % | 69.0 % | 31.22 ms | 100 % | kept |
+| loop | 81 % | 73.5 % | -9.48 ms | 100 % | kept |
+| newest only | 67 % | 60.1 % | 15.81 ms | 102 % | kept |
+| nobody reads | 78 % | 73.8 % | -0.01 ms | 100 % | kept |
+| rare control | 71 % | 61.1 % | 6.19 ms | 100 % | kept |
+| bursts | 57 % | 70.0 % | -0.73 ms | 99 % | kept |
+| two lines | 72 % | 64.7 % | 5.67 ms | 100 % | kept |
+| long chain | 65 % | 75.7 % | -0.07 ms | 100 % | kept |
+| loop in a loop | 80 % | 88.3 % | -10.15 ms | 100 % | kept |
+| wild | 83 % | 91.8 % | 10.33 ms | 100 % | kept |
+| two speeds |  |  |  |  | only told, as asked |
+| crowd |  |  |  |  | only told, as asked |
+| nothing to gain |  |  |  |  | left alone |
+| lost packets |  |  |  |  | child refused |
 
-| network | cost saved, copy | tick shorter, live | results later by |
-|---|---|---|---|
-| line | 76 % | 90 % | 2.0 ms |
-| decoy | 80 % | 90 % | 8.9 ms |
-| late join | 81 % | 90 % | 1.9 ms |
-| loop | 78 % | 81 % | 0.3 ms |
-| newest only | 72 % | 78 % | 15.4 ms |
-| nobody reads | 65 % | 84 % | 7.8 ms |
-| rare control | 61 % | 70 % | 3.6 ms |
-| bursts | 36 % | 34 % | 0.1 ms |
-| two lines | 60 % | 79 % | 3.7 ms |
-| long chain | 48 % | 82 % | 36.1 ms |
-| crowd, three runs | 34, 36, 30 % | 63, 61, 49 % | 4.9, 4.4, 8.7 ms |
-| nothing to gain | left alone | | |
-| lost packets | copy refused | | |
+The child's column is the whole cost, the live one the tick alone, so the two are not the same measure. Crowd ran in the round before
+the last one, which was the same but for how a change that may not be kept is taken back.
 
-The copy's column is the whole cost, the live one the tick alone, so the two are not the same measure.
+"Two speeds" and crowd were of those that only want to be told: proved in four live turns, told, and left as they were.
 
-**Misses on the way there.** The round before, crowd was missed: 23 % and better in three turns of four. A stall of the
+**What is left to luck.** A table that runs once for every packet never catches up with packets that waited as it was switched:
+in several rounds of the same code the long chain came out 0 to 50 ms later, late join 11 to 31. The tuner measures that and
+counts it, and still keeps what is cheaper all the same. Where results have to come sooner, give the end a due date.
+
+"Nothing to gain" was tuned in earlier rounds: about 0.1 ms of a 16.7 ms tick. The rule that a hundredth of the time has to be saved
+was made after that was seen, so it is no proof of it.
+
+**Its end.** Killed in the middle of its work, it left a graph that ran on unharmed and no child behind. Saved as a canvas and
+started in the native host, it did the same work. `--direct` works too: bursts, 43 % shorter, 1.4 ms later.
+
+**A real job, by the round before this one** and not yet by the tuner as it is now (`tests/clone_tuner.h`). Three voices in open space, three microphones, demixed by
+tensor rows: 165 tables, 657 cables. In 416 s and 82 bursts it found one setting, 4 threads to a tick where every processor shared
+it. On the running graph, four turns: a tick 6.91 to 4.61 ms (33.2 % +- 1.2), 82 % less table work on the copy, the voices as
+clean, no gaps, no later.
+
+**Misses on the way there.** The edge meter looked only as a tick ended, so the long chain's results came 132 ms later and the
+tuner believed 40. The tuner's own link counted as an end that was always on time, and the live turns went by the tick alone,
+against windows a trial had already spoilt: "nobody reads" was kept 137 ms late. All three are mended, and both networks
+were run again after it. A round earlier, crowd was missed: 23 % and better in three turns of four. A stall of the
 machine had outweighed every other pair. After the first repair one run in three was still left alone, undecided; more
 pairs settle that. The repairs were made on crowd and tried on crowd.
 

@@ -29,6 +29,7 @@ public:
         writer_ = std::thread([this] { write_loop(); });
     }
     ~GraphRunReport() { finish(false); }
+    bool has_file() const { return !path_.empty(); }
     GraphRunReport(const GraphRunReport&) = delete;
     GraphRunReport& operator=(const GraphRunReport&) = delete;
 

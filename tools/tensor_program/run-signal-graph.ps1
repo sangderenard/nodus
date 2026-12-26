@@ -1,9 +1,9 @@
 # Spectral's complex signal solver as Nodus tensor rows: written by Turing, laid as a canvas, run by an instance of its own.
-#   -Lay    write the rows and the canvas again first      -Stop   end it
+#   -Lay    write the rows and the canvas again first      -Stop   end it      -Always  run whether anybody looks or not
 # It serves its own graph page on this machine (http://127.0.0.1:47656/graph) and dials Meowdoku's Nodus, which shows it as the feed
 # "Signal graph" once that hosts the link (turing/examples/meowdoku/deploy/instances.json). Whoever hosts it may look at the graph
 # and at what its cables carry (--share-samples); nothing can be changed from there.
-param([switch]$Lay, [switch]$Stop, [int]$Samples = 512, [double]$Rate = 100000)
+param([switch]$Lay, [switch]$Stop, [switch]$Always, [int]$Samples = 512, [double]$Rate = 100000)
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path "$PSScriptRoot\..\..\..").Path
 $bin = "$root\studio-game\build-next\Release"; $home_ = "$root\studio-game\artifacts\signal-graph"
@@ -29,6 +29,8 @@ if (-not (Test-Path $key)) {
 }
 $arguments = @('--canvas', $canvas, '--offscreen', '--rate', $Rate, '--serve-graph', 47656,
                '--keep-link', "signal:ws:127.0.0.1:47659:signal:$($key.Replace('\','/'))", '--share-samples', 'signal')
+# Its three sources rest until somebody has this feed on a page; what follows them has nothing to do then, and goes on where it stopped.
+if (-not $Always) { foreach ($t in 'radio_turn', 'voice_turn', 'oscillator_turn') { $arguments += '--rest-unwatched', $t } }
 $p = Start-Process "$bin\frontend_shell.exe" -ArgumentList $arguments -WindowStyle Hidden -PassThru -WorkingDirectory $home_ `
      -RedirectStandardOutput "$home_\out.log" -RedirectStandardError "$home_\err.log"
 [IO.File]::WriteAllText($pidFile, [string]$p.Id)

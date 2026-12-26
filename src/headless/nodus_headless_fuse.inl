@@ -1207,6 +1207,82 @@ extern "C" int32_t nodus_headless_serve_graph(NodusHeadlessGraph* g, int32_t por
     return table;
 }
 
+// A table that has others of the top canvas rest while nobody looks at this graph (graph_rest.cpp). `tables` rest; packets from those
+// in `by` count as somebody looking (a line each; `by` may be empty).
+extern "C" int32_t nodus_headless_rest_unwatched(NodusHeadlessGraph* g, const char* tables, const char* by, char* error, int32_t error_capacity) {
+    constexpr const char* name = "rests until watched";
+    if (!g || !g->ctx || g->parent) return say(error, error_capacity, "a top canvas rests its tables", -1);
+    std::string settings = "nodus graph rest 1\n";
+    int32_t count = 0;
+    for (const auto& [word, list] : {std::pair{"rest ", tables}, std::pair{"by ", by}}) {
+        std::istringstream in(list ? list : "");
+        for (std::string l; std::getline(in, l);) {
+            if (l.empty()) continue;
+            if (module_by_label(g, l) < 0) return say(error, error_capacity, "no table is called \"" + l + "\"", -1);
+            settings += word + l + "\n";
+            count += word[0] == 'r';
+        }
+    }
+    if (!count) return say(error, error_capacity, "which tables", -1);
+    int32_t table = module_by_label(g, name);
+    WorkersStand still(g);
+    if (table < 0) {
+        nodus::link::register_shared_rows(tool_registry_global());
+        GP_CanvasModuleDesc d{};
+        d.x = 40; d.y = 220 + 180 * (nodus_headless_get_module_count(g) / 6); d.w = 220; d.h = 80;
+        std::snprintf(d.label, sizeof(d.label), "%s", name);
+        const int32_t hook = nodus_headless_declare_canvas_port(g, "graph_rest", GP_CANVAS_PORT_HOOK, 0), root = nodus_headless_canvas_root_module(g);
+        table = nodus_headless_add_module(g, &d);
+        const GP_CanvasModuleRowDesc row{1, 0, 0, 1, "nodus.graph.rest"};
+        if (table < 0 || hook < 0 || !nodus_headless_set_module_rows(g, table, &row, 1)) return say(error, error_capacity, "its table could not be laid", -1);
+        NodusHeadlessFifoConfig fifo{};
+        fifo.token_bytes = 8; fifo.slots = 4; fifo.type_id = nodus_headless_abstract_tensor_type_id(); fifo.layout = 2; fifo.dtype = 16;
+        for (const GP_CanvasEdgeDesc cable : {GP_CanvasEdgeDesc{table, kRowPorts + 1, root, hook}, GP_CanvasEdgeDesc{root, hook, table, kRowPorts}}) {
+            const int32_t edge = nodus_headless_add_edge(g, &cable, 0);
+            if (edge < 0 || !nodus_headless_configure_edge_fifo(g, edge, &fifo)) return say(error, error_capacity, "it could not be cabled to its canvas", -1);
+        }
+        nodus_headless_set_port_empty(g, table, kRowPorts, nodus::kPortEmptySkip);
+        nodus_headless_set_module_free_clock(g, table, 100000);          // ten times a second, and never on the tick
+    }
+    const uint64_t n = settings.size();
+    std::vector<uint8_t> state(8 + settings.size());
+    std::memcpy(state.data(), &n, 8);
+    std::memcpy(state.data() + 8, settings.data(), settings.size());
+    if (!nodus_headless_set_row_state(g, table, 0, state.data(), state.size())) return say(error, error_capacity, "it did not take its settings", -1);
+    nodus_headless_set_module_exec_mode(g, table, 3);
+    return table;
+}
+
+extern "C" int32_t nodus_headless_resting(NodusHeadlessGraph* g) { return g && g->resting.load(std::memory_order_relaxed) ? 1 : 0; }
+
+extern "C" int32_t nodus_headless_tell_viewer(NodusHeadlessGraph* g, const char* place, const void* come, const void* gone, int32_t bytes,
+                                              char* error, int32_t error_capacity) {
+    const int32_t table = g && !g->parent ? module_by_label(g, "rests until watched") : -1;
+    if (table < 0 || !place || !come || !gone || bytes < 1 || bytes > 4096) return say(error, error_capacity, "a table that rests until watched tells of a viewer", 0);
+    WorkersStand still(g);
+    size_t n = 0;
+    nodus_headless_get_row_state(g, table, 0, nullptr, 0, &n);
+    std::vector<uint8_t> state(n);
+    if (n < 8 || !nodus_headless_get_row_state(g, table, 0, state.data(), n, &n)) return say(error, error_capacity, "its settings cannot be read", 0);
+    std::string all(reinterpret_cast<const char*>(state.data()) + 8, state.size() - 8);
+    const bool laid = all.find("\ncome ") != std::string::npos;                // saved with its cable
+    const auto line = [&](const char* word, const void* from) {
+        all += word;
+        for (int32_t i = 0; i < bytes; ++i) { char hex[4]; std::snprintf(hex, sizeof(hex), "%02x", unsigned(static_cast<const uint8_t*>(from)[i])); all += hex; }
+        all += '\n';
+    };
+    if (laid) return 1;
+    line("come ", come); line("gone ", gone);
+    const uint64_t length = all.size();
+    state.resize(8 + all.size());
+    std::memcpy(state.data(), &length, 8);
+    std::memcpy(state.data() + 8, all.data(), all.size());
+    if (!nodus_headless_set_row_state(g, table, 0, state.data(), state.size())) return say(error, error_capacity, "it did not take its settings", 0);
+    int32_t kind = 0;
+    const std::string pair = "rests until watched.*:viewer > " + std::string(place), fifo = "bytes " + std::to_string(bytes) + " slots 2";
+    return nodus_headless_lay_cable(g, pair.c_str(), fifo.c_str(), &kind, error, error_capacity) >= 0 ? 1 : 0;
+}
+
 extern "C" int32_t nodus_headless_fuse_itself(NodusHeadlessGraph* g, const char* repo, const char* builder, const char* hold, char* error, int32_t error_capacity) {
     if (!g || !g->ctx || g->parent) return say(error, error_capacity, "a top canvas fuses itself", -1);
     if (!repo || !*repo || !builder || !*builder) return say(error, error_capacity, "which checkout, and which row builder", -1);

@@ -332,6 +332,16 @@ NODUS_HEADLESS_API int32_t nodus_headless_fuse_group(NodusHeadlessGraph* g, Nodu
                                                      const char* repo, const char* library, int32_t flags, char* error, int32_t error_capacity);
 // The canvas serves its graph's page, with every linked instance it looks at, on `port` of this machine, view only
 // (module_library/source/tools/graph_page.cpp): the table's index, -1 with why. Before its clock starts.
+// Tables of the top canvas (their names, a line each) that rest while nobody looks at this graph, on its page or over a link, and go
+// on when somebody does (module_library/source/tools/graph_rest.cpp). Packets from the tables in `by` count as somebody; `by` may
+// be null. Its table's index, -1 with why.
+// nodus_headless_resting: 1 while such tables rest; whoever steps the graph may then step it slowly.
+NODUS_HEADLESS_API int32_t nodus_headless_resting(NodusHeadlessGraph* top);
+// nodus_headless_tell_viewer: `place`, an input port as a cable names one, is told of a viewer on the page or a link: `come` when
+// one is there and those tables send nothing, `gone` when nobody looks any more. After rest_unwatched. 1, or 0 with why.
+NODUS_HEADLESS_API int32_t nodus_headless_tell_viewer(NodusHeadlessGraph* top, const char* place, const void* come, const void* gone, int32_t bytes,
+                                                      char* error, int32_t error_capacity);
+NODUS_HEADLESS_API int32_t nodus_headless_rest_unwatched(NodusHeadlessGraph* top, const char* tables, const char* by, char* error, int32_t error_capacity);
 NODUS_HEADLESS_API int32_t nodus_headless_serve_graph(NodusHeadlessGraph* g, int32_t port, char* error, int32_t error_capacity);
 // The canvas compiles itself and rests as few rows (module_library/source/tools/fuse_keeper.cpp): lays the table that does it,
 // or leaves the one that is there as it was saved. The table's index, -1 with why.

@@ -1,7 +1,8 @@
 // graph_view_peer: looks at the graph of the instance at the other end of a link (graph_peer.h). It stands above the
 // link's bulk send row. Ports: "answers" in, "report" out to the canvas's hook port, "receipts" in from it. It
 // sends one Look a period; each snapshot goes, unread, to the report under this row's
-// name for the peer. Saved state: the name and the period.
+// name for the peer. While nobody has the peer on the page here (canvas_hook.h Watched) a Look asks for no readings, so
+// what rests over there until it is watched (graph_rest.cpp) goes on resting. Saved state: the name and the period.
 #include "graph_peer.h"
 #include "tool_api.h"
 #include "value_types.h"
@@ -65,6 +66,11 @@ public:
         while (ports->consume(ports->host, 2, &h, sizeof(h), &got) && got == sizeof(h)) {
             hook::Result r;     // whether somebody here wants to see what that one's cables carry
             if (nodus_tensor_read(h, 0, &r, sizeof(r)) == int64_t(sizeof(r)) && r.op == uint32_t(hook::Op::EdgeSamples)) columns_ = r.status == 1 ? r.value : 0;
+            else if (nodus_tensor_read(h, 0, &r, sizeof(r)) == int64_t(sizeof(r)) && r.op == uint32_t(hook::Op::Watched)) {
+                const bool was = watched_;
+                watched_ = r.status == 1 && r.value > 0;
+                if (watched_ && !was) next_ = {};                       // somebody came: not after the rest of the period
+            }
             nodus_tensor_destroy(h);
         }
         while (ports->can_publish(ports->host, 1, 2) && ports->consume(ports->host, 0, &h, sizeof(h), &got) && got == sizeof(h)) {
@@ -85,6 +91,10 @@ public:
             nodus_tensor_destroy(h);
         }
         const auto now = Clock::now();
+        if (now >= wondered_ + kWonder && ports->can_publish(ports->host, 1, 3)) {
+            wondered_ = now;
+            tell(ports, hook::request(hook::Op::Watched, 0, -1, -1, 0, 1, "feed " + name_, nullptr, 0));
+        }
         // One look at the samples at a time, some time apart; one that is not answered is given up after a while.
         const bool samples = columns_ >= 16 && now - looked_ >= kApart && (sampled_ == Clock::time_point{} || now - sampled_ >= kGivenUp);
         if (now < next_ && !samples) return;
@@ -102,7 +112,7 @@ public:
             else if (t) nodus_tensor_destroy(t);
             return;
         }
-        look.seconds = std::min(peer::kMostSeconds, period_ms_ * 3 / 1000 + 2);   // two lost looks do not end the listening
+        look.seconds = watched_ ? std::min(peer::kMostSeconds, period_ms_ * 3 / 1000 + 2) : 0;   // two lost looks do not end the listening
         const uint64_t t = peer::tensor_of(&look, sizeof(look));
         if (t && !raw_stack_push_abstract_tensor(stack, {t})) nodus_tensor_destroy(t);
         next_ = now + std::chrono::milliseconds(period_ms_);
@@ -112,7 +122,9 @@ private:
         const uint64_t t = peer::tensor_of(request.data(), request.size());
         if (t && !ports->publish(ports->host, 1, &t, sizeof(t))) nodus_tensor_destroy(t);
     }
-    static constexpr auto kApart = std::chrono::milliseconds(200), kGivenUp = std::chrono::milliseconds(3000);
+    static constexpr auto kApart = std::chrono::milliseconds(200), kGivenUp = std::chrono::milliseconds(3000), kWonder = std::chrono::milliseconds(500);
+    bool watched_ = false;                                     // whether somebody has it on the page here
+    Clock::time_point wondered_{};
     int32_t columns_ = 0;                                      // wanted of that one's cables; 0: nobody here is looking
     Clock::time_point looked_{}, sampled_{};                   // the last look at them, and the one still unanswered
     static constexpr uint32_t kMagic = 0x3156474Eu;            // "NGV1"

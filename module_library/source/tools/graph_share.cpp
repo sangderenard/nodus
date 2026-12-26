@@ -64,8 +64,8 @@ public:
         if (passing_ >= 0 && !asked_ && ports->can_publish(ports->host, 1, 1))
             asked_ = ask(ports, hook::request(hook::Op::PeerGraph, look_.tag, -1, passing_, -3, -1, "", nullptr, 0));
         if (wanted_ && passing_ < 0 && !asked_ && ports->can_publish(ports->host, 1, 2)) {
-            if (look_.seconds)   // unnamed: it lengthens whatever listening is on and never restarts another viewer's
-                ask(ports, hook::request(hook::Op::MeterEdges, 0, -1, -1, int32_t(look_.seconds * 60), -1, "", nullptr, 0));
+            if (look_.seconds)   // row 1: for a linked instance; unnamed: it lengthens whatever listening is on and never restarts another viewer's
+                ask(ports, hook::request(hook::Op::MeterEdges, 0, -1, 1, int32_t(look_.seconds * 60), -1, "", nullptr, 0));
             asked_ = ask(ports, hook::timing_request(look_.tag, true, look_.seconds != 0, true));
             wanted_ = !asked_;
         }

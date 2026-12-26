@@ -8,7 +8,9 @@
 //
 // The bytes: Head, then its feeds. A feed is an instance's name ("" for this one), and its samples. A sample is a Sample and
 // its values as the publisher had them. A tensor of one or two rows gives the first `columns` of each, which for a signal is its
-// real waveform; one of more rows gives a small even grid of it, with up to four channels when that is its last dimension.
+// real waveform; one of more rows gives a small even grid of it, with up to four channels when that is its last dimension. A
+// picture (bytes, three or four channels) gives a grid as wide as asked for, without its fourth channel; as the same picture runs
+// over several cables, only the first of an instance's keeps that size in one answer (thin_pictures).
 #include "common/tensors/abstraction/tensor_abi.h"
 
 #include <algorithm>
@@ -19,6 +21,7 @@
 #include <limits>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace nodus::edge_samples {
@@ -26,7 +29,8 @@ namespace nodus::edge_samples {
 inline constexpr uint32_t kMagic = 0x3153454Eu;          // "NES1"
 inline constexpr int32_t kLeast = 16, kMost = 512;       // columns
 inline constexpr uint32_t kGrid = 24;                    // rows and columns of a grid
-inline constexpr uint32_t kMostBytes = 2 * 512 * 8 + 8;  // of one sample: two rows of the widest type; a grid is less
+inline constexpr uint32_t kPicture = 320;                // rows and columns of a picture
+inline constexpr uint32_t kMostBytes = kPicture * kPicture * 3;   // of one sample; two rows of the widest type are less
 inline constexpr size_t kMostAnswer = size_t(4) << 20;   // of one instance's samples; what does not fit is left out, and said
 
 struct Head { uint32_t magic = kMagic, feeds = 0; };
@@ -68,24 +72,47 @@ inline bool take_tensor(uint64_t tensor, uint32_t columns, Taken& out) {
     if (nodus_tensor_map(tensor, &base, &held) != NODUS_OK) return false;
     const bool whole = base && held >= d.element_count * each;
     if (whole) {
-        const bool grid = rows > 2;
+        const bool grid = rows > 2, picture = grid && channels >= 3 && each == 1;
         auto& h = out.head;
         h.dtype = d.dtype; h.channels = uint32_t(channels); h.all_rows = rows; h.all_columns = cols;
         h.rows = uint32_t(std::min<uint64_t>(rows, grid ? kGrid : 2));
         h.columns = uint32_t(std::min<uint64_t>(cols, grid || channels > 1 ? kGrid : columns));
-        h.bytes = uint32_t(uint64_t(h.rows) * h.columns * channels * each);
+        if (picture) {
+            const uint64_t widest = std::min<uint64_t>(columns, kPicture), most = std::max(rows, cols);
+            h.channels = 3;
+            h.rows = uint32_t(most <= widest ? rows : std::max<uint64_t>(1, rows * widest / most));
+            h.columns = uint32_t(most <= widest ? cols : std::max<uint64_t>(1, cols * widest / most));
+        }
+        h.bytes = uint32_t(uint64_t(h.rows) * h.columns * h.channels * each);
         out.bytes.resize(h.bytes);
         const auto* from = static_cast<const uint8_t*>(base);
         auto* to = out.bytes.data();
         const uint64_t cell = channels * each;
         for (uint32_t r = 0; r < h.rows; ++r) {
             const uint8_t* row = from + (rows * r / h.rows) * cols * cell;
-            if (h.columns == cols || (!grid && channels == 1)) { std::memcpy(to, row, h.columns * cell); to += h.columns * cell; }
+            if (picture) for (uint32_t c = 0; c < h.columns; ++c, to += 3) std::memcpy(to, row + (cols * c / h.columns) * cell, 3);
+            else if (h.columns == cols || (!grid && channels == 1)) { std::memcpy(to, row, h.columns * cell); to += h.columns * cell; }
             else for (uint32_t c = 0; c < h.columns; ++c, to += cell) std::memcpy(to, row + (cols * c / h.columns) * cell, cell);
         }
     }
     nodus_tensor_unmap(tensor);
     return whole;
+}
+
+inline bool is_picture(const Sample& h) { return h.channels == 3 && size_of(h.dtype) == 1 && h.rows > 2; }
+// Every picture after an instance's first becomes a small grid.
+inline void thin_pictures(Feed& feed) {
+    bool first = true;
+    for (auto& s : feed.samples) {
+        auto& h = s.head;
+        if (!is_picture(h) || std::exchange(first, false)) continue;
+        const uint32_t rows = std::min(h.rows, kGrid), cols = std::min(h.columns, kGrid);
+        std::vector<uint8_t> grid(size_t(rows) * cols * 3);
+        for (uint32_t r = 0; r < rows; ++r) for (uint32_t c = 0; c < cols; ++c)
+            std::memcpy(&grid[(size_t(r) * cols + c) * 3], &s.bytes[(size_t(h.rows * r / rows) * h.columns + h.columns * c / cols) * 3], 3);
+        h.rows = rows; h.columns = cols; h.bytes = uint32_t(grid.size());
+        s.bytes = std::move(grid);
+    }
 }
 
 inline void take_bytes(const void* packet, size_t length, Taken& out) {
@@ -127,7 +154,7 @@ inline bool decode(const uint8_t* bytes, size_t length, std::vector<Feed>& feeds
             if (!take(&s.head, sizeof(s.head))) return false;
             const auto& h = s.head;
             const uint32_t each = h.dtype ? size_of(h.dtype) : 1;
-            if (h.canvas < 0 || h.edge < 0 || !each || !h.rows || h.rows > kGrid || !h.columns || h.columns > uint32_t(kMost) || !h.channels || h.channels > 4 ||
+            if (h.canvas < 0 || h.edge < 0 || !each || !h.rows || h.rows > (h.channels == 3 && each == 1 ? kPicture : kGrid) || !h.columns || h.columns > uint32_t(kMost) || !h.channels || h.channels > 4 ||
                 h.bytes > kMostBytes || uint64_t(h.rows) * h.columns * h.channels * each != h.bytes) return false;
             s.bytes.resize(h.bytes);
             if (!take(s.bytes.data(), h.bytes)) return false;

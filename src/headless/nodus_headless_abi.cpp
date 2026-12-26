@@ -271,6 +271,13 @@ struct NodusHeadlessGraph {
     std::mutex kit_mu;
     // At the top of a tree: the edge meter's lease (canvas_hook.h MeterEdges). 0: off.
     uint64_t meter_until = 0;
+    // Until when somebody is looking (steady_ns; canvas_hook.h Watched): anybody, and those who look here themselves. The
+    // meter stays on as long, however fast this graph ticks.
+    // `watched_feeds`: each linked instance somebody has on the page here by itself; `watched_all_ns` is everything at once.
+    uint64_t watched_ns = 0, watched_here_ns = 0, watched_all_ns = 0;
+    std::map<std::string, uint64_t> watched_feeds;
+    std::atomic<bool> resting{false};        // tables of this one rest because nobody looks
+    uint64_t watched_last() const { uint64_t at = std::max({watched_ns, watched_here_ns, watched_all_ns}); for (const auto& [n, t] : watched_feeds) at = std::max(at, t); return at; }
     std::string meter_name;
     double meter_tensor_ns = 0.;     // what sizing one tensor at a publish costs here, timed when the meter begins
     // Timing is on loan (docs/TIMING_ON_LOAN.md): on only while somebody looks, and then taken away whole. At the top: the
@@ -5005,13 +5012,74 @@ int32_t take_peer_graph(NodusHeadlessGraph* top, const nodus::canvas_hook::Reque
     return top->graph_report->offer_peer(name, std::move(snapshot), link) ? tables : -1;
 }
 
+// Somebody looks for so many ticks of a sixtieth of a second; 0 ends it. `until` is one of the top's watched_... times.
+void see_watcher(uint64_t& until, int32_t ticks) {
+    until = ticks > 0 ? std::max(until, steady_ns() + uint64_t(ticks) * 1000000000ull / 60) : 0;
+}
+// The page's viewers, by what each has on it: lines "all", "here" and "feed <name>".
+void see_viewers(NodusHeadlessGraph* top, int32_t ticks, const std::string& text) {
+    std::istringstream in(text);
+    std::erase_if(top->watched_feeds, [now = steady_ns()](const auto& f) { return f.second < now; });
+    for (std::string l; std::getline(in, l);) {
+        if (l == "all") see_watcher(top->watched_all_ns, ticks);
+        else if (l == "here") see_watcher(top->watched_here_ns, ticks);
+        else if (l.rfind("feed ", 0) == 0 && l.size() <= 205 && top->watched_feeds.size() < 64) see_watcher(top->watched_feeds[l.substr(5)], ticks);
+    }
+}
+
+// Op::Watched: the milliseconds, and in `said` the lines canvas_hook.h describes; -1 when it was not asked rightly.
+int32_t run_watched(NodusHeadlessGraph* g, const nodus::canvas_hook::RequestHead& h, const std::string& text, const uint8_t* data, std::string& said) {
+    if (g->parent || h.a < 0 || h.a > 2 || h.b < 0 || h.b > 1) return -1;
+    const uint64_t now = steady_ns();
+    const auto left = [&](uint64_t until) { return until > now ? int32_t(std::min<uint64_t>((until - now) / 1000000 + 1, INT32_MAX)) : 0; };
+    if (h.b == 1) {
+        if (h.a || h.data_bytes || text.rfind("feed ", 0) != 0) return -1;
+        // A report that is written to a file is looked at by whoever opens it: that instance always looks at its linked ones.
+        if (g->graph_report && g->graph_report->has_file()) return 1000;
+        const auto at = g->watched_feeds.find(text.substr(5));
+        return left(std::max(g->watched_all_ns, at == g->watched_feeds.end() ? 0 : at->second));
+    }
+    const auto each = [](const std::string& s, auto&& f) { std::istringstream in(s); for (std::string l; std::getline(in, l);) if (!l.empty()) f(l); };
+    std::vector<std::string> rest, by, resting;
+    bool good = true;
+    each(text, [&](const std::string& l) { if (l.rfind("rest ", 0) == 0) rest.push_back(l.substr(5)); else if (l.rfind("by ", 0) == 0) by.push_back(l.substr(3)); else good = false; });
+    each(std::string(reinterpret_cast<const char*>(data), size_t(h.data_bytes)), [&](const std::string& l) {
+        const int32_t m = module_by_label(g, l);
+        int32_t paused = 0;
+        if (m < 0 || !nodus_headless_get_module_paused(g, m, &paused) || !paused) return;
+        if (h.a == 2) nodus_headless_set_module_paused(g, m, 0); else resting.push_back(l);
+    });
+    if (!good) return -1;
+    if (h.a == 1) for (const auto& l : rest) {
+        const int32_t m = module_by_label(g, l);
+        int32_t paused = 0;
+        if (m >= 0 && nodus_headless_get_module_paused(g, m, &paused) && !paused && nodus_headless_set_module_paused(g, m, 1)) resting.push_back(l);
+    }
+    uint64_t moved = 0;
+    for (const auto& l : by) if (const int32_t m = module_by_label(g, l); m >= 0)
+        for (int32_t e = 0, n = nodus_headless_get_edge_count(g); e < n; ++e) {
+            GP_CanvasEdgeDesc d{};
+            if (nodus_headless_get_edge(g, e, &d, nullptr) && d.a_module == m) moved += gp_table_edge_sent(g->table, g->edges[size_t(e)].table_edge_idx);
+        }
+    for (const auto& l : by) if (const int32_t m = module_by_label(g, l); m >= 0)
+        for (int32_t c = 0, n = nodus_headless_get_module_row_count(g, m) * GP_CANVAS_ROW_PORT_STRIDE; c < n; ++c) {
+            GP_TableContext* wire = nullptr;                                  // and its wires to other canvases
+            int at = -1;
+            for (int k = 0; gp_canvas_tree_wire_at(g->ctx, m, GP_CANVAS_ROW_PORT_CONTACT_BASE + c, 1, k, &wire, &at); ++k) moved += gp_table_edge_sent(wire, at);
+        }
+    g->resting.store(!resting.empty(), std::memory_order_relaxed);
+    said = "moved " + std::to_string(moved) + "\n";
+    for (const auto& l : resting) said += "resting " + l + "\n";
+    return left(std::max({g->watched_ns, g->watched_here_ns, g->watched_all_ns}));
+}
+
 // Each boundary of a tree with a loan: it runs out here, and the wires between canvases, in a table no scheduler steps,
 // are fed.
 void serve_edge_meter(NodusHeadlessGraph* top) {
     if (top->parent) return;
     if (top->timing_ticks.load(std::memory_order_relaxed) > 0 && top->timing_ticks.fetch_sub(1, std::memory_order_acq_rel) == 1) follow_loan(top);
     if (!top->meter_until) return;
-    if (top->tick_id >= top->meter_until) { request_edge_meter(top, 0, ""); return; }
+    if (top->tick_id >= top->meter_until && steady_ns() >= top->watched_last()) { request_edge_meter(top, 0, ""); return; }
     // The last reading waits for nobody, so a canvas that is always busy is asked for its own a little before.
     if (top->graph_report && top->tick_id + kLookTries == top->meter_until)
         report_graph_checkpoint(top, std::chrono::steady_clock::now(), false, true);
@@ -5832,8 +5900,13 @@ int32_t run_hook_request(NodusHeadlessGraph* g, const nodus::canvas_hook::Reques
     case Op::EdgeSamples:
     case Op::GraphPage:
         return -1;   // answered with the reading by answer_hook_request
-    case Op::MeterEdges:
-        return h.data_bytes ? -1 : request_edge_meter(g, h.a, text, h.b);
+    case Op::Watched:
+        return -1;   // answered with what it found by answer_hook_request
+    case Op::MeterEdges: {
+        const int32_t paths = h.data_bytes ? -1 : request_edge_meter(g, h.a, text, h.b);
+        if (paths >= 0) see_watcher(h.row == 1 ? g->watched_ns : g->watched_all_ns, h.a);
+        return paths;
+    }
     }
     return -1;
 }
@@ -5890,8 +5963,10 @@ int32_t run_edge_samples(NodusHeadlessGraph* g, const nodus::canvas_hook::Reques
     feeds.push_back(std::move(own));
     if (h.b == 1) {
         desk.want(h.a, now);
+        es::thin_pictures(feeds.back());
         for (auto& [peer, held] : desk.peers) if (now - held.came_ns < es::Desk::kStale) { cables += int32_t(held.feed.samples.size()); feeds.push_back(held.feed); }
     }
+    if (h.b == 0) es::thin_pictures(feeds.back());
     said = es::encode(feeds);
     return cables;
 }
@@ -5958,7 +6033,9 @@ void answer_hook_request(NodusHeadlessGraph* g, const char* name, const std::vec
             if (!g->parent && g->graph_report && h.data_bytes == sizeof(has) && h.a >= 500 && h.a <= 600000) {
                 std::memcpy(&has, data, sizeof(has));
                 // Lent for as long as a viewer's next question may take, at 60 ticks a second.
-                request_edge_meter(g, 900 + int32_t(int64_t(h.a) * 60 * 2 / 1000), "live page", h.a);
+                const int32_t ticks = 900 + int32_t(int64_t(h.a) * 60 * 2 / 1000);
+                request_edge_meter(g, ticks, "live page", h.a);
+                see_viewers(g, ticks, text);
                 const auto [version, entry] = g->graph_report->reading();
                 result.status = 1;
                 result.value = entry && version != has;
@@ -5972,6 +6049,13 @@ void answer_hook_request(NodusHeadlessGraph* g, const char* name, const std::vec
         } else if (h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::EdgeSamples)) {
             std::vector<uint8_t> said;
             result.value = run_edge_samples(g, h, text, data, said);
+            result.status = result.value >= 0 ? 1 : 0;
+            payload.resize(sizeof(result) + said.size());
+            std::memcpy(payload.data(), &result, sizeof(result));
+            if (!said.empty()) std::memcpy(payload.data() + sizeof(result), said.data(), said.size());
+        } else if (h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::Watched)) {
+            std::string said;
+            result.value = run_watched(g, h, text, data, said);
             result.status = result.value >= 0 ? 1 : 0;
             payload.resize(sizeof(result) + said.size());
             std::memcpy(payload.data(), &result, sizeof(result));
@@ -6133,6 +6217,7 @@ void serve_hook_ports(NodusHeadlessGraph* g) {
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::PeerGraph) &&
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::GraphPage) &&
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::EdgeSamples) &&
+                h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::Watched) &&
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::ReplaceRows) &&
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::RowVersion) &&
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::LayKit) && h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::LiftKit) &&

@@ -5,6 +5,8 @@
 //   GET /graph       the page. It is in this library, so it loads whatever the graph is doing.
 //   GET /api/graph   the graph's latest reading as JSON; ?every=<seconds> between readings, ?have=<version> gives 204 while
 //                    that is the latest. Any path before these two is ignored, so a front may put the page where it likes.
+//                    ?look=all, here or feed:<a linked instance's name> says what a viewer has on the page (204), every few
+//                    seconds: an instance that rests until it is watched goes on for its own viewers only (graph_rest.cpp).
 //   GET /graph-data  what the cables carry right now (edge_samples.h) as JSON; ?columns=<16 to 512>, ?have=<version> as above. This
 //                    slows the graph and shows its packets, so it is for this machine only: whatever a front passed on is
 //                    refused, and a front that checks who asks (Meowdoku, for signed-in people) asks for it itself.
@@ -115,6 +117,8 @@ private:
     bool refused_ = false;
     std::vector<Visit> visits_;
     std::map<int, Clock::time_point> wanted_;       // the seconds between readings each viewer asked for, and when last
+    std::map<std::string, Clock::time_point> on_page_;   // what viewers have on the page: "all", "here", "feed <name>"; when last said
+    Clock::time_point began_{};
     uint64_t version_ = 0, tag_ = 0, held_ = 0;
     bool asked_ = false;
     Clock::time_point asked_at_{}, answered_{};
@@ -159,13 +163,20 @@ private:
             reading_ = std::make_shared<const std::string>(given.bytes.begin() + sizeof(r) + sizeof(version_), given.bytes.end());
         }
     }
+    // A viewer that says nothing of it (an older page, a program) has everything on it; one that just came is about to say.
+    std::string looked_at(Clock::time_point now) {
+        std::erase_if(on_page_, [&](const auto& l) { return now - l.second > looking; });
+        std::string all;
+        for (const auto& [l, at] : on_page_) all += l + "\n";
+        return all.empty() && now - began_ > std::chrono::seconds(4) ? "all\n" : all;
+    }
     void ask(const ToolRowPortAccess& ports) {
         if (held_) { if (ports.publish(ports.host, 1, &held_, sizeof(held_))) held_ = 0; return; }
         const auto now = Clock::now();
         if (asked_ && now - asked_at_ < quiet) return;                       // one that was lost is asked again
         std::erase_if(wanted_, [&](const auto& w) { return now - w.second > std::max<Clock::duration>(looking, std::chrono::seconds(2 * w.first)); });
         if (wanted_.empty() || now - asked_at_ < std::chrono::milliseconds(250)) return;
-        const auto bytes = canvas_hook::request(canvas_hook::Op::GraphPage, ++tag_, -1, -1, wanted_.begin()->first * 1000, -1, {}, &version_, sizeof(version_));
+        const auto bytes = canvas_hook::request(canvas_hook::Op::GraphPage, ++tag_, -1, -1, wanted_.begin()->first * 1000, -1, looked_at(now), &version_, sizeof(version_));
         held_ = link::handle_of(bytes_tensor(bytes));
         asked_ = held_ != 0; asked_at_ = now;
         if (held_ && ports.publish(ports.host, 1, &held_, sizeof(held_))) held_ = 0;
@@ -261,6 +272,14 @@ private:
         if (ends("/graph") || target == "/") return say(v, "200 OK", "text/html; charset=utf-8", page_);
         say(v, "404 Not Found", "application/json", text("{\"error\":\"Not here\"}"));
     }
+    static std::string plain(const std::string& s) {                         // %20 and its like, and + for a space
+        std::string out;
+        for (size_t i = 0; i < s.size(); ++i) {
+            if (s[i] == '%' && i + 2 < s.size() && std::isxdigit(uint8_t(s[i + 1])) && std::isxdigit(uint8_t(s[i + 2]))) { out += char(std::stoi(s.substr(i + 1, 2), nullptr, 16)); i += 2; }
+            else out += s[i] == '+' ? ' ' : s[i];
+        }
+        return out;
+    }
     static std::string asked_for(const std::string& query, const char* name) {
         const auto at = query.find(std::string("&") + name + "=");
         if (at == std::string::npos) return {};
@@ -279,7 +298,7 @@ private:
         columns_ = columns_ ? std::max(columns_, columns) : columns;
         sampled_for_ = Clock::now();
         const auto now = sampled_for_;
-        if (wanted_.empty()) wanted_[2] = now;                               // the meter it is copied by goes on with a reader
+        if (wanted_.empty()) { wanted_[2] = now; began_ = now; }                               // the meter it is copied by goes on with a reader
         if (!samples_) return say(v, "202 Accepted", "application/json", text("{\"state\":\"starting\"}"));
         const auto version = std::to_string(sample_version_);
         if (asked_for(query, "have") == version) return say(v, "204 No Content", "", {});
@@ -293,6 +312,16 @@ private:
             return say(v, "400 Bad Request", "application/json", std::make_shared<const std::string>("{\"error\":\"Ask for readings 1 to 300 seconds apart\"}"));
         const auto now = Clock::now();
         const bool began = wanted_.empty();
+        if (const auto look = plain(asked("look")); !look.empty()) {
+            const std::string line = look.rfind("feed:", 0) == 0 ? "feed " + look.substr(5) : look;
+            const bool good = (look == "all" || look == "here" || (line.size() > 5 && line.size() <= 205 && line[4] == ' ')) && line.find('\n') == std::string::npos;
+            if (!good) return say(v, "400 Bad Request", "application/json", std::make_shared<const std::string>("{\"error\":\"Look at all, here or feed:<name>\"}"));
+            const bool fresh = !on_page_.count(line);
+            if (!fresh || on_page_.size() < 64) on_page_[line] = now;
+            if (fresh) asked_at_ = {};                                       // it is told at once
+            return say(v, "204 No Content", "", {});
+        }
+        if (began) began_ = now;
         wanted_[seconds] = now;
         if (began) answered_ = now;                                          // it was not listening: that silence is not the graph's
         std::string away;

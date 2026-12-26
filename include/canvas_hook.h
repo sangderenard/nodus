@@ -166,6 +166,12 @@ enum class Op : uint32_t {
     Hold = 28,
     // What a tuner found, text. For the row that offers the tuning (tune_offer.cpp), which answers it; the canvas refuses it.
     Findings = 29,
+    // Root hook. Is somebody looking at this graph? value = the milliseconds the last look still counts, 0 when nobody is.
+    // b = 1: does somebody who looks here themselves, not through a linked instance, look at the linked instance named by the
+    // text's one line "feed <name>"? b = 0: at this graph, whoever it is; and then text = lines "rest <table>" and "by <table>", tables of the top canvas. a = 1 pauses the first ones that run, 2 has those in
+    // data go on ("<table>" a line). After the result, UTF-8 lines: "moved <packets the second ones have sent so far>", and
+    // "resting <table>" for each that this pauses or found paused in data. Its row is graph_rest.cpp.
+    Watched = 30,
 };
 // In table requests, module -1 is the table whose edge carried the request to the hook port: a row asks about its own
 // table without knowing its index. A TimingSnapshot request is independent of this field.
