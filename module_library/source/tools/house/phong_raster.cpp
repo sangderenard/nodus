@@ -1,6 +1,7 @@
 // The Phong raster row (phong_raster.h): the PHONG_GL draw, as Nodus code. Machine code like the Phong board's chips.
 // Drawing code that used to run on the shell's OpenGL worker threads lives here; the shell keeps no part of it.
 #include "house/video_profile.h"
+#include "nodus_video_frame_key.h"
 #include "phong_raster.h"
 #include "photo_order.h"
 #include "pather_signals.h"
@@ -1846,7 +1847,7 @@ void main() {
         gl_.BindTexture(GL_TEXTURE_2D,GLuint(previous));
     }
     static bool strips(const DrawRequest& request) {
-        return request.level && request.feed >= 0 && !request.panorama && !request.linear;
+        return request.level && request.feed >= 0 && !request.linear;
     }
     // How many shadow pictures the live feeds' lamps have had drawn.
     std::uint64_t lamp_shadow_passes() const { return lamp_shadow_passes_; }
@@ -1895,10 +1896,9 @@ void main() {
         select_avatar_visibility(request);
         panel_ = in_.have_lanes ? in_.lanes[std::size_t(std::clamp(request.feed,0,phong_lanes-1))]
                                 : PanelSettings{0.,1.,false,request.fallback_samples,false};
-        if (request.panorama) panel_.full_shadows=!request.panorama_preview;
-        // The SHADER and LAYERS switches are a live feed's: a still, a panorama and a scene-linear exposure are always
-        // the whole of Marble Studio Phong.
-        if (request.feed < 0 || request.panorama || request.linear) panel_.shader = panel_.layers = panel_.marks = 0;
+        if (request.panorama && request.feed < 0) panel_.full_shadows=!request.panorama_preview;
+        // Scene-linear captures use Studio. Every live feed uses its own lane.
+        if (request.feed < 0 || request.linear) panel_.shader = panel_.layers = panel_.marks = 0;
         if (request.feed < 0 && !request.panorama && !request.linear) {
             panel_.shader = std::clamp(request.shader,0,int(phong_shader_auto)-1);
             panel_.marks = std::clamp(request.marks,0,phong_mark_count-1);
@@ -2594,7 +2594,8 @@ private:
         whole_at_once_ = feed < 0;
         frame.wall = frame.projector && (frame.sun || !wall_shadow_ready_);
         const auto& lit = in_.lighting;
-        const auto limit = std::min<std::size_t>(studio_light_slots,lit && !view.panorama ? std::size_t(lit->lights_limit()) : std::size_t(studio_light_slots));
+        const auto limit = std::min<std::size_t>(studio_light_slots,lit && (feed >= 0 || !view.panorama)
+            ? std::size_t(lit->lights_limit()) : std::size_t(studio_light_slots));
         const auto revision = lit ? lit->revision() : 0;
         const auto& candidates = scene_.lights.size() > limit && !scene_.grouped.empty() ? scene_.grouped : scene_.lights;
         const auto fixed = std::min(candidates.size(),std::size_t(wall_ ? 2 : 1));
@@ -4590,33 +4591,38 @@ std::vector<std::uint8_t> exposed_bytes(std::span<const float> linear,int width,
     return pixels;
 }
 
-std::vector<std::uint8_t> capture_panorama(Raster& raster,const V3& eye,int width,int height,double exposure,bool preview=false,bool live=false) {
+std::vector<std::uint8_t> capture_panorama(Raster& raster,const V3& eye,int width,int height,double exposure,
+                                           bool preview=false,const DrawRequest* live=nullptr) {
     if (!raster.studio() || width<2 || width>8192 || height<1 || width!=2*height ||
         !std::ranges::all_of(eye,[](double x){return std::isfinite(x);}))
         throw std::runtime_error("Invalid panorama capture");
-    DrawRequest view;
+    DrawRequest view = live ? *live : DrawRequest{};
     view.eye=eye;
     view.fov=panorama::field_of_view;
     view.ev=exposure;
-    view.linear=true;
+    view.linear=!live;
     view.panorama=true;
     view.static_background=!live;
-    if(live)view.feed=0;
-    view.panorama_preview=preview;
-    view.blur=false;
+    view.panorama_preview=preview && !live;
+    if (live) {
+        // The forward camera's visibility mask and light list only cover its own field.
+        std::ranges::fill(view.plan.visible,1.);
+        view.plan.passes.clear();
+        view.plan.filtered=view.plan.sampled=false;
+    } else view.blur=false;
     const int side=std::max(1,width/4);
-    auto& target=raster.prepare(raster.still_target(),side,side,GL_RGBA32F);
+    auto& target=raster.prepare(raster.still_target(),side,side,live ? GL_RGBA8 : GL_RGBA32F);
     view.target=&target;
     view.width=view.height=side;
     std::array<DrawRequest,6> views;
     for (std::size_t face=0;face<views.size();++face) {
         view.direction=panorama::faces[face].forward;
         view.up=panorama::faces[face].up;
-        view.changed=face==0;
+        view.changed=face==0 && (!live || live->changed);
         views[face]=view;
     }
     std::array<std::vector<float>,6> faces;
-    if(preview) {
+    if(live || preview) {
         // The coarse sphere uses the existing direct Phong draw and common
         // scene-linear eye/stitch path. The high-quality path still stacks
         // every individual light exposure with its shadows.
@@ -4628,7 +4634,16 @@ std::vector<std::uint8_t> capture_panorama(Raster& raster,const V3& eye,int widt
         auto captures=raster.studio()->capture_hdr(views);
         std::move(captures.begin(),captures.end(),faces.begin());
     }
-    return exposed_bytes(panorama::stitch(faces,side,width,height),width,height,exposure,4);
+    const auto surround=panorama::stitch(faces,side,width,height);
+    if (!live) return exposed_bytes(surround,width,height,exposure,4);
+    // The live draw has already applied the player's exposure and display transform.
+    std::vector<std::uint8_t> pixels(surround.size(),255);
+    for (int y=0;y<height;++y) for (int x=0;x<width;++x) {
+        const auto from=(std::size_t(height-1-y)*width+x)*4;
+        const auto to=(std::size_t(y)*width+x)*4;
+        for (int c=0;c<3;++c) pixels[to+c]=hdr_display::byte_of(surround[from+c]);
+    }
+    return pixels;
 }
 
 // A photo order's picture: one view, square on, no people, no lens blur. RGB, top row first.
@@ -5710,7 +5725,11 @@ private:
         if (!tensor) {
             const auto pixels = captured.empty() ? raster_.read8(target) : std::vector<std::uint8_t>{};
             if (!feed) nodus::video_profile::mark("readback",generation_);
-            tensor = make_frame(captured.empty() ? std::span<const std::uint8_t>(pixels) : captured,target.width,target.height);
+            const auto pixels_to_send = captured.empty() ? std::span<const std::uint8_t>(pixels) : captured;
+            if (!feed && nodus::video_profile::enabled())
+                nodus::video_profile::mark("player_frame",generation_,
+                    nodus::video_profile::frame_key(pixels_to_send,target.width,target.height));
+            tensor = make_frame(pixels_to_send,target.width,target.height);
             if (paired) pending_pixels_[feed]=tensor;
         }
         if (!tensor) throw std::runtime_error("Cannot make a video frame tensor");
@@ -5903,7 +5922,7 @@ private:
             draw->changed = request[2] != 0.;
             draw->fallback_samples = int(s_.samples);
             draw->level = level_;
-            // Its own draw is stripped; every other path below draws the whole frame, and then so did this order.
+            // Capture jobs draw at full quality. The live frame uses its ordered level across lens projections.
             const auto own_draw = [&] {
                 studio->draw(*draw);
                 return Studio::strips(*draw);
@@ -5947,8 +5966,9 @@ private:
                 const bool sphere=!panorama::perspective_field(draw->player_projection,draw->player_focal_mm,double(width)/height);
                 if(sphere) {
                     const auto surround_height=std::clamp(height,320,1024),surround_width=2*surround_height;
-                    const auto surround=capture_panorama(raster_,draw->eye,surround_width,surround_height,draw->ev,true,true);
+                    const auto surround=capture_panorama(raster_,draw->eye,surround_width,surround_height,draw->ev,false,&*draw);
                     captured=player_lens_map_.project_sphere(surround,*draw,surround_width,surround_height);
+                    stripped=Studio::strips(*draw);
                 } else {
                     stripped = own_draw();
                     player_lens_map_.update(*draw);

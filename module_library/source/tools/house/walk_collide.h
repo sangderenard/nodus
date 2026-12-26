@@ -14,6 +14,7 @@
 #include "walk_signals.h"
 #include "machine_signals.h"
 #include "house_map.h"
+#include "avatar_io_trace.h"
 #include "inventory.h"
 #include "hal_panel.h"
 #include "pond_ground.h"
@@ -373,7 +374,7 @@ public:
                 }
         }
         if(context.row_ports && settings_.keyed_live_actors)service_keyed_actors(*world,*context.row_ports,context.dt,first_pass);
-        if (context.row_ports && !actor_states_.empty()) service_actors(*world,*context.row_ports);
+        if (context.row_ports && !actor_states_.empty()) service_actors(*world,*context.row_ports,context.tick_id);
         if (first_pass) resident_stride_.pass(context.dt);
         if (resident_ && context.row_ports && !(blocked=blocked||world->vertical_pending())) {
             const auto& ports = *context.row_ports;
@@ -1295,13 +1296,16 @@ private:
     };
     struct ActorState { WalkActor actor; std::int64_t room; bool observed{},blocked{}; Stride stride{}; };
     struct ActorPending { std::size_t index; WalkReceipt receipt; bool moved{},observed{}; };
-    bool send_actor_observation(WalkWorld& world,const ToolRowPortAccess& ports,std::size_t index,WalkReceipt receipt) {
+    bool send_actor_observation(WalkWorld& world,const ToolRowPortAccess& ports,std::size_t index,WalkReceipt receipt,uint64_t tick) {
         const int pin=actor_observation_pin()+int(index);
         if(!ports.connected||!ports.connected(ports.host,pin))return true;
         const auto& state=actor_states_[index];
         const ActorWalkObservation observation{receipt,state.room,world.eye(state.actor),state.actor.yaw,state.actor.pitch,
             state.actor.height(),world.sensitivity,world.move_speed};
-        return ports.can_publish(ports.host,pin,1)&&ports.publish(ports.host,pin,&observation,sizeof(observation));
+        const bool sent = ports.can_publish(ports.host,pin,1)&&ports.publish(ports.host,pin,&observation,sizeof(observation));
+        const auto& identity = settings_.actors[index].identity;
+        if (sent && pose_trace_.first(identity, ports)) AvatarIoTrace::pose("send", identity.c_str(), tick, observation, true);
+        return sent;
     }
     bool publish_actor_move(WalkWorld& world,const ToolRowPortAccess& ports,const MapOrder& move,const WalkActor& actor,std::uint64_t keyed=0) {
         if(!ports.can_publish(ports.host,actor_moves_pin(),1))return false;
@@ -1368,7 +1372,7 @@ private:
         }
         for(const auto& edit:replay)apply(world,edit);
     }
-    void service_actors(WalkWorld& world,const ToolRowPortAccess& ports) {
+    void service_actors(WalkWorld& world,const ToolRowPortAccess& ports,uint64_t tick) {
         if(world.vertical_pending())return;
         if(actor_pending_) {
             auto& pending=*actor_pending_;
@@ -1383,7 +1387,7 @@ private:
                 pending.moved=true;
             }
             if(!pending.observed) {
-                if(!send_actor_observation(world,ports,pending.index,pending.receipt))return;
+                if(!send_actor_observation(world,ports,pending.index,pending.receipt,tick))return;
                 pending.observed=true;
                 state.observed=true;
             }
@@ -1395,7 +1399,7 @@ private:
             const auto index=(actor_cursor_+offset)%actor_states_.size();
             auto& state=actor_states_[index];
             if(!state.observed) {
-                if(!send_actor_observation(world,ports,index,{}))continue;
+                if(!send_actor_observation(world,ports,index,{},tick))continue;
                 state.observed=true;
             }
             const int pin=actor_pin()+2*int(index);
@@ -1458,6 +1462,7 @@ private:
     std::map<std::string,ActorState> keyed_actors_;
     std::map<std::string,KeyedPending> keyed_pending_;
     std::vector<ActorState> actor_states_;
+    AvatarIoTrace pose_trace_;
     std::optional<ActorPending> actor_pending_;
     std::size_t actor_cursor_{};
     std::int64_t actor_move_tag_{};

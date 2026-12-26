@@ -172,6 +172,9 @@ enum class Op : uint32_t {
     // data go on ("<table>" a line). After the result, UTF-8 lines: "moved <packets the second ones have sent so far>", and
     // "resting <table>" for each that this pauses or found paused in data. Its row is graph_rest.cpp.
     Watched = 30,
+    // Root hook. a selects the run-profile operation (graph_policy.h). It uses the same table settings,
+    // path settings, topology guard, and trial machinery as SetGraphPolicy.
+    RunProfile = 31,
 };
 // In table requests, module -1 is the table whose edge carried the request to the hook port: a row asks about its own
 // table without knowing its index. A TimingSnapshot request is independent of this field.

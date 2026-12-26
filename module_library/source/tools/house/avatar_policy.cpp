@@ -1,4 +1,5 @@
 #include "avatar_policy.h"
+#include "avatar_io_trace.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 
 #include <algorithm>
@@ -147,17 +148,32 @@ public:
         context.succeeded=true;if(!context.row_ports)return;
         const auto& ports=*context.row_ports;std::size_t used{};
         for(std::uint64_t handle{};ports.consume(ports.host,0,&handle,sizeof(handle),&used);) {
+            bool accepted = false;
             NodusTensorDesc desc{};
             if(used==sizeof(handle)&&handle&&nodus_tensor_describe(handle,&desc)==NODUS_OK&&desc.dtype==NODUS_DTYPE_F64&&desc.rank==1&&desc.total_bytes>=0&&
                 desc.total_bytes%sizeof(double)==0&&
                 desc.total_bytes<=std::int64_t((map_state::header+4096*4101)*sizeof(double))) {
                 std::vector<double> next(std::size_t(desc.total_bytes/sizeof(double)));
-                if(nodus_tensor_read(handle,0,next.data(),desc.total_bytes)==desc.total_bytes)map_=std::move(next);
+                if (nodus_tensor_read(handle,0,next.data(),desc.total_bytes)==desc.total_bytes) {
+                    map_ = std::move(next);
+                    accepted = true;
+                }
+            }
+            if (map_trace_.first(settings_.identity, ports)) {
+                const MapView map(map_);
+                const auto entry = accepted ? map.entry(map.actor(settings_.identity)) : std::nullopt;
+                AvatarIoTrace::map("receive", settings_.identity.c_str(), context.tick_id,
+                    accepted && map_.size() >= map_state::header ? map_[map_state::revision] : -1.,
+                    entry ? entry->flags : -1, entry ? entry->room : -1, accepted);
             }
             if(handle)nodus_tensor_destroy(handle);
         }
-        for(ActorWalkObservation p{};ports.consume(ports.host,1,&p,sizeof(p),&used);)
-            if(used==sizeof(p)&&valid_pose(p))pose_=p;
+        for (ActorWalkObservation p{};ports.consume(ports.host,1,&p,sizeof(p),&used);) {
+            const bool accepted = used==sizeof(p)&&valid_pose(p);
+            if (accepted) pose_=p;
+            if (pose_trace_.first(settings_.identity, ports))
+                AvatarIoTrace::pose("receive", settings_.identity.c_str(), context.tick_id, p, accepted);
+        }
         for(WalkReceipt receipt{};ports.consume(ports.host,5,&receipt,sizeof(receipt),&used);)
             if(used==sizeof(receipt)&&receipt.ticket==awaiting_)received_reply_=true;
         if(awaiting_&&received_reply_&&pose_&&pose_->receipt.ticket==awaiting_) {
@@ -349,6 +365,7 @@ private:
     AvatarPolicySettings settings_;
     std::vector<double> map_;
     std::optional<ActorWalkObservation> pose_;
+    AvatarIoTrace map_trace_, pose_trace_;
     std::array<AvatarCandidate,avatar_candidates> candidates_{};
     std::optional<std::array<double,avatar_candidates>> prediction_;
     std::optional<std::size_t> selection_;

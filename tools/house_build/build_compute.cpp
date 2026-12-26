@@ -638,9 +638,21 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             if(rack.archive && rack.archive->browser)
                 targets.emplace(rack.archive->browser->program,std::vector<std::uint64_t>{rack.archive->browser->target});
             library.configure_program_targets(std::move(targets));
-            // The Phong frame can be drawn stripped (phong_level_drops); its slime, images and panoramas cannot.
-            if (has_phong && !library.configure_program_levels({{phong_program+phong_job_frame,phong_levels}}))
-                throw std::runtime_error("The library refused the Phong frame's levels");
+            if (has_phong) {
+                // Both live projections use the frame program. Separate capture jobs use full quality.
+                const auto frame_program=phong_program+phong_job_frame;
+                if (!library.configure_program_levels({{frame_program,phong_levels}}))
+                    throw std::runtime_error("The library refused the Phong frame's levels");
+                auto target=h.lines_of("map_phong_target_fps");
+                double fps=30.;
+                if (!target.empty() && (target.size()!=1 || !(target.front()>>fps) ||
+                    !(target.front()>>std::ws).eof() || !std::isfinite(fps) || fps<0. ||
+                    (fps!=0. && (fps<1./3600. || fps>1.e9))))
+                    throw std::runtime_error("Expected one map_phong_target_fps in [1/3600, 1e9], or 0 to disable");
+                const auto deadline=fps==0. ? 0ull : std::uint64_t(std::llround(1.e9/fps));
+                if (!library.set_budget(frame_program,deadline))
+                    throw std::runtime_error("The library refused the Phong frame's deadline");
+            }
             // Its order ports (order_0 ..): every order waiting on one is taken each pass, before the stack.
             std::vector<std::string> orders;
             for (int i = 0; i < c.order_ports; ++i) orders.push_back("order_" + std::to_string(i));

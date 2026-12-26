@@ -23,6 +23,10 @@ withdraw completely, and its looks are to be spaced out.
 - **What is left when it is off:** one load for each table's run, one for each publish, and one of the loan for each
   canvas's tick.
 
+The host and graph can be active and shared throughout a timing loan. Other users and processes legitimately change
+the measurements. Optional host and Nodus resource statistics can explain some of that variation. They belong to a
+separate, switchable observation because collecting them has a cost of its own.
+
 ## The counts of a cable
 
 `writes = reads + dropped + those waiting`, wherever somebody reads.

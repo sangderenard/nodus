@@ -18,7 +18,7 @@ static int failures = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %d %s\n", __LINE__, #c); ++failures; } } while (0)
 using Clock = std::chrono::steady_clock;
 
-// Each part by its name, or all of them: line, nested, cases, wide, boards, finder.
+// Each part by its name, or all of them: line, rollback, nested, cases, wide, boards, finder.
 int main(int argc, char** argv) {
     const auto part = [&](const char* name) { return argc < 2 || !std::strcmp(argv[1], name); };
     const std::string repo = NODUS_REPO_ROOT;
@@ -135,6 +135,56 @@ int main(int argc, char** argv) {
     CHECK(tensors() == before);
     }
     nodus_headless_destroy(g);
+    if (part("rollback")) {
+        g = nodus_headless_create();
+        const int32_t input = nodus_headless_declare_canvas_port(g, "given", GP_CANVAS_PORT_IN, 0);
+        const int32_t output = nodus_headless_declare_canvas_port(g, "made", GP_CANVAS_PORT_OUT, 0);
+        const int32_t base = nodus_headless_canvas_root_module(g);
+        const int32_t group[] = {table("widen", widen, false), table("narrow", narrow, false)};
+        lay(base, input, group[0], 0);
+        const int32_t inside = lay(group[0], 1, group[1], 0);
+        // The canvas requires this explicit type at both endpoints. The generated row does not advertise it.
+        const int32_t edge_type = 71;
+        CHECK(nodus_headless_set_module_io_types(g, group[1], nullptr, 0, &edge_type, 1));
+        CHECK(nodus_headless_set_module_io_types(g, base, &edge_type, 1, nullptr, 0));
+        const GP_CanvasEdgeDesc outbound{group[1], 1, base, output};
+        const NodusHeadlessFifoConfig fifo{8, 64, 0, type, 2, 0, 0};
+        const int32_t typed = nodus_headless_add_edge(g, &outbound, edge_type);
+        CHECK(typed >= 0 && nodus_headless_configure_edge_fifo(g, typed, &fifo));
+        // One packet is already inside the group and another is waiting at its input when the handoff fails.
+        std::vector<double> values;
+        for (int i = 0; i < 16; ++i) for (int j = 0; j < 16; ++j) values.push_back(i * .01 + j * .01);
+        const uint64_t shape[] = {values.size()};
+        const uint64_t handle = nodus_tensor_create(NODUS_DTYPE_F64, 1, shape);
+        CHECK(nodus_tensor_write(handle, 0, values.data(), values.size() * sizeof(double)) == int64_t(values.size() * sizeof(double)));
+        NodusHeadlessPublishResult queued{};
+        CHECK(nodus_headless_publish_edge_token(g, inside, &handle, sizeof(handle), &queued) && queued.accepted);
+        sent = 1; came = wrong = 0; added = .075;
+        give();
+        const auto fuse = [&] { return nodus_headless_fuse_tables(g, group, 2, repo.c_str(), nullptr, why, sizeof(why)); };
+        CHECK(fuse() < 0 && std::string(why).find("original tables restored") != std::string::npos);
+        std::printf("planted cable refusal: %s\n", why);
+        CHECK(nodus_headless_fused_units(g) == 0);
+        drain();
+        CHECK(came == 2 && !wrong);
+        int32_t restored_edge = -1;
+        for (int32_t e = 0; e < nodus_headless_get_edge_count(g); ++e) {
+            GP_CanvasEdgeDesc d{};
+            int32_t edge_kind = 0;
+            if (nodus_headless_get_edge(g, e, &d, &edge_kind) && edge_kind == edge_type &&
+                d.a_module == outbound.a_module && d.a_contact_idx == outbound.a_contact_idx &&
+                d.b_module == outbound.b_module && d.b_contact_idx == outbound.b_contact_idx) restored_edge = e;
+        }
+        CHECK(restored_edge >= 0 && nodus_headless_remove_edge(g, restored_edge));
+        lay(group[1], 1, base, output);
+        const int32_t fused = fuse();
+        CHECK(fused >= 0);
+        give(); drain();
+        CHECK(came == 3 && !wrong);
+        CHECK(fused >= 0 && nodus_headless_unfuse_tables(g, fused));
+        nodus_headless_destroy(g);
+        added = pairs * .075;
+    }
     if (part("nested")) {   // Cables that cross nested canvases (owner, 2026-12-23: "make sure fusing handles cross nested fifo").
         // given -> widen 0 -> narrow 0 -> widen 1 -> (wire) -> [narrow 1 -> widen 2] -> (wire) -> narrow 2 -> widen 3 -> narrow 3 -> made,
         // the bracketed pair in a canvas that a canvas row holds. Three groups are fused one after another: one whose cables

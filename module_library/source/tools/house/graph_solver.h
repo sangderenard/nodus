@@ -14,10 +14,12 @@
 #include <cstdint>
 #include <deque>
 #include <map>
+#include <optional>
 #include <random>
 #include <set>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace studio::graph_solver {
@@ -36,6 +38,19 @@ struct Setting {
     static constexpr int frame = 16667;
 };
 using State = std::map<int, Setting>;   // by table; a table not named is as the graph had it
+
+// Explicitly asking for a value the graph already has is the same configuration as leaving it alone.
+inline State changes_from(const State& requested, std::span<const Setting> baseline) {
+    State changes;
+    const auto keep = [](int32_t value, int32_t was) { return value == was ? leave : value; };
+    for (const auto& [table, value] : requested) {
+        const Setting was = table >= 0 && size_t(table) < baseline.size() ? baseline[size_t(table)] : Setting{};
+        const Setting change{keep(value.mode, was.mode), keep(value.skip, was.skip), keep(value.clock, was.clock),
+                             keep(value.batch, was.batch), keep(value.workers, was.workers)};
+        if (change != Setting{}) changes.emplace(table, change);
+    }
+    return changes;
+}
 
 struct Candidate {
     double weight = 0;      // its share of the work, how often it is tried
@@ -58,6 +73,10 @@ struct Measure {
     double pace = 0;        // metres a second they got, walking
     bool sound = true;      // everything that was delivered still is
     std::string why;        // what was not
+    bool refused = false;   // the policy rejected this configuration before it ran
+    std::optional<std::size_t> failed_path;
+    std::optional<double> minimum_reads;
+    std::optional<double> scheduled_tick_ms, output_fps;
 };
 
 // ---- the score ---------------------------------------------------------------------------------------------------------
@@ -67,7 +86,7 @@ constexpr double enough = 20;           // packets or runs in a window, for one 
 
 inline double tick_ms(const Reading& r) {
     double all = 0;
-    for (const auto& t : r.tables) if (t.canvas == 0) all += t.seconds;
+    for (const auto& t : r.tables) if (!t.supply && t.canvas == 0) all += t.seconds;
     return r.ticks > 0 ? 1e3 * all / r.ticks : 0;
 }
 // What the untouched graph does, over several windows: traffic comes in bursts, so each path and table has a range.
@@ -105,11 +124,21 @@ template<class Windows> Usual usual(const Windows& windows) {
     }
     return u;
 }
+// Meowdoku's copy link sends a burst of topology when the child appears. Its traffic is not House work.
+inline void disregard_copy_view_packets(Reading& reading) {
+    const auto viewer = [&](int t) {
+        const auto& table = reading.tables[std::size_t(t)];
+        return table.canvas == 0 && table.name.starts_with("link copy.Tuning-copy ");
+    };
+    for (auto& path : reading.paths)
+        if (viewer(path.a) || viewer(path.b)) path.r = {};
+}
+
 // How much later what each table gets is than it was, in ticks: the most that `waits` along one way to it add up to. Lines
 // side by side are late together, not one after the other. A loop is gone round once.
 inline std::vector<double> lateness(const Reading& r, const std::vector<double>& waits) {
     std::vector<std::vector<std::size_t>> in(r.tables.size());
-    for (std::size_t i = 0; i < r.paths.size(); ++i) if (r.paths[i].r.reads) in[std::size_t(r.paths[i].b)].push_back(i);   // nothing comes late over a path that carried nothing
+    for (std::size_t i = 0; i < r.paths.size(); ++i) if (!r.paths[i].supply && !r.paths[i].pace_optional && r.paths[i].r.reads) in[std::size_t(r.paths[i].b)].push_back(i);   // nothing comes late over a path that carried nothing
     std::vector<double> far(r.tables.size());
     std::vector<char> seen(r.tables.size());                // 1: on the way being walked, 2: known
     for (std::size_t start = 0; start < in.size(); ++start) {
@@ -141,7 +170,7 @@ inline double freshness(const Reading& r, const std::vector<double>& waits, cons
     const auto late = lateness(r, waits);
     std::vector<char> leaves(r.tables.size());
     std::vector<double> most(r.tables.size());
-    for (const auto& p : r.paths) if (p.a != p.b) {
+    for (const auto& p : r.paths) if (!p.supply && !p.pace_optional && p.a != p.b) {
         if (p.r.reads) leaves[std::size_t(p.a)] = 1;
         most[std::size_t(p.b)] = std::max(most[std::size_t(p.b)], double(p.r.reads));
     }
@@ -161,7 +190,7 @@ inline Measure judge(const Reading& now, const Usual& before, const State& state
     Measure m;
     if (now.ticks <= 0 || before.all.ticks <= 0 || !now.same_graph(before.all)) { m.sound = false; m.why = "no ticks"; return m; }
     double work = 0;
-    for (const auto& t : now.tables) if (t.kids.empty()) work += t.seconds;
+    for (const auto& t : now.tables) if (!t.supply && t.kids.empty()) work += t.seconds;
     m.tick = tick_ms(now);
     m.work = 1e3 * work / now.ticks;
     m.cost = m.tick + cpu_charge * m.work;
@@ -171,20 +200,27 @@ inline Measure judge(const Reading& now, const Usual& before, const State& state
     std::vector<double> later(now.paths.size());
     const auto miss = [&](const std::string& what) { if (m.sound) m.why = what; m.sound = false; };
     for (std::size_t i = 0; i < now.paths.size(); ++i) {
+        if (now.paths[i].supply) continue;
         const auto& p = now.paths[i].r;
         const double due = before.reads[i] * owed;
         const auto name = [&] { return now.tables[std::size_t(now.paths[i].a)].name + " -> " + now.tables[std::size_t(now.paths[i].b)].name; };
-        if (due >= enough) {
-            if (double(p.reads) < least_share * due) miss("fewer packets on " + name());
+        if (!now.paths[i].pace_optional && due >= enough) {
+            if (double(p.reads) < least_share * due) {
+                if (m.sound) { m.failed_path = i; m.minimum_reads = least_share * due; }
+                miss("fewer packets on " + name());
+            }
             later[i] = std::clamp(waited(p) - before.waits[i], 0., 20.);
-        } else {
+        } else if (!now.paths[i].pace_optional) {
             const double mean = double(before.all.paths[i].r.reads) / before.all.ticks * owed;
             few += std::min(double(p.reads), mean); few_due += mean;
         }
         // Refusals and losses a path had already are its own; new ones are the change's. One whose writer met a full queue
         // most ticks before meets it as often as it tries, which is more often in a faster state.
         const auto worse = [&](double a, double most) { return most < .5 && a > enough / 4 && a > 1.5 * most * now.ticks + 4; };
-        if (worse(double(p.refused), before.refused[i]) || (!p.keep && worse(double(p.dropped), before.dropped[i]))) miss("packets refused on " + name());
+        if (worse(double(p.refused), before.refused[i]) || (!p.keep && worse(double(p.dropped), before.dropped[i]))) {
+            if (m.sound) m.failed_path = i;
+            miss("packets refused on " + name());
+        }
     }
     // A graph that had time to spare kept a clock, and falls behind it when its ticks no longer fit: by the window's middle,
     // half of what the window took too long. One that ran as fast as it could has no clock to be behind.
@@ -198,9 +234,9 @@ inline Measure judge(const Reading& now, const Usual& before, const State& state
     // A table whose paths were judged may run less often and still deliver. (Owner, 2026-12-23: "it doesn't necessarily matter
     // if some nodes are visited less often".)
     std::vector<char> delivers(now.tables.size());
-    for (std::size_t i = 0; i < now.paths.size(); ++i) if (before.reads[i] * owed >= enough) delivers[std::size_t(now.paths[i].a)] = 1;
+    for (std::size_t i = 0; i < now.paths.size(); ++i) if (!now.paths[i].supply && before.reads[i] * owed >= enough) delivers[std::size_t(now.paths[i].a)] = 1;
     for (std::size_t t = 0; t < now.tables.size(); ++t) {
-        if (delivers[t]) continue;
+        if (delivers[t] || now.tables[t].supply || now.tables[t].suppression_allowed) continue;
         const auto set = state.find(int(t));
         if (set != state.end() && set->second.slower()) continue;   // judged by what its paths carry
         const double due = std::min(before.runs[t], 1.) * owed;
@@ -287,6 +323,7 @@ inline std::vector<Candidate> candidates(const Reading& r, const std::vector<int
     std::vector<int> ins(r.tables.size()), idle(r.tables.size()), outs(r.tables.size());
     std::vector<std::uint64_t> busiest(r.tables.size());
     for (const auto& p : r.paths) {
+        if (p.supply) continue;
         ++ins[std::size_t(p.b)];
         if (!p.r.metered || !p.r.reads) ++idle[std::size_t(p.b)];
         if (p.r.reads) ++outs[std::size_t(p.a)];
@@ -297,17 +334,18 @@ inline std::vector<Candidate> candidates(const Reading& r, const std::vector<int
         if (p.a != p.b) { out[std::size_t(p.a)].near.push_back(p.b); out[std::size_t(p.b)].near.push_back(p.a); }
     }
     double all = 1e-12;
-    for (const auto& t : r.tables) if (t.kids.empty()) all += t.seconds;
+    for (const auto& t : r.tables) if (!t.supply && t.kids.empty()) all += t.seconds;
     for (std::size_t t = r.tables.size(); t-- > 0;) {
         const auto& of = r.tables[t];
         auto& c = out[t];
+        if (of.supply) continue;
         std::size_t inside = 0;
         for (const int kid : of.kids) for (std::size_t k = std::size_t(r.canvases[std::size_t(kid)]); k < r.tables.size() && r.tables[k].canvas == kid; ++k) ++inside;
         c.holds = inside > 2 && !of.inst;
         if (of.canvas == 0) continue;
         if (!of.runs) continue;   // asleep: a fused unit does its work, or it is paused
         c.weight = std::sqrt(of.seconds / all) + 1e-3;
-        c.may_slow = of.kids.empty() && ins[t] > 0 && !idle[t] && outs[t] > 0;
+        c.may_slow = of.kids.empty() && (of.suppression_allowed || (ins[t] > 0 && !idle[t] && outs[t] > 0));
         for (const int kid : of.kids)
             for (std::size_t k = std::size_t(r.canvases[std::size_t(kid)]); k < r.tables.size() && r.tables[k].canvas == kid; ++k) {
                 c.group.push_back(int(k));
@@ -345,48 +383,56 @@ inline std::string broken(const Usual& before, const Usual& now) {
     if (now.all.ticks <= 0 || !now.all.same_graph(before.all)) return {};
     for (std::size_t i = 0; i < now.all.paths.size(); ++i) {
         const auto& p = now.all.paths[i];
+        if (p.supply) continue;
         if (double(p.r.refused) / now.all.ticks > 1.5 * before.refused[i] + .2)
             return now.all.tables[std::size_t(p.a)].name + " -> " + now.all.tables[std::size_t(p.b)].name;
     }
     return {};
 }
 
-// Why a copy is no copy, or nothing: it has to have the graph's own tables, and every path of the graph's own has to carry about
-// as many packets a tick there. What is learnt on one that does not is worth nothing here. Links to other instances are not in a
-// copy: a path the graph has and the copy has not matters by what it carries.
-// `looks`: the graph read a few times. What a path carries there swings by itself, so the copy has to be within what was seen.
-inline std::string unlike(std::span<const Reading> looks, const Reading& copy) {
-    if (looks.empty()) return "nothing was seen of it";
-    const Reading& graph = looks.back();
-    for (const auto& l : looks) if (l.ticks <= 0) return "no ticks";
-    if (copy.ticks <= 0) return "no ticks";
+// A kit carries the graph's own tables and cables. External links belong to their owning instance.
+inline std::string copy_shape_difference(const Reading& graph, const Reading& copy) {
     const auto own = [](const Reading& r) { std::size_t n = 0; while (n < r.tables.size() && !r.tables[n].inst) ++n; return n; };
     if (own(graph) != own(copy)) return "it has " + std::to_string(own(copy)) + " tables and not " + std::to_string(own(graph));
     for (std::size_t t = 0; t < own(graph); ++t)
         if (graph.tables[t].name != copy.tables[t].name || graph.tables[t].canvas != copy.tables[t].canvas || graph.tables[t].module != copy.tables[t].module)
             return "it has " + copy.tables[t].name + " for " + graph.tables[t].name;
-    const auto of_link = [](const Reading& r, int t) { return r.tables[std::size_t(t)].name.rfind("link ", 0) == 0; };     // such as the one this very reading came over
-    using Ends = std::array<int, 5>;
-    std::map<Ends, std::vector<double>> carried;            // by its ends: in each look, and in the copy last, all in as many ticks as the newest look had
-    const auto each = [&](const Reading& r, std::size_t k) {
-        for (const auto& p : r.paths) if (!p.inst && !p.link && !of_link(r, p.a) && !of_link(r, p.b)) {
-            auto& c = carried[Ends{p.canvas, p.a, p.from, p.b, p.to}];
-            c.resize(looks.size() + 1);
-            c[k] += double(p.r.reads) / r.ticks * graph.ticks;
-        }
+    const auto connections = [](const Reading& r) {
+        std::multiset<std::array<int, 6>> paths;
+        for (const auto& p : r.paths)
+            if (!p.inst && !p.link && !r.tables[std::size_t(p.a)].name.starts_with("link ") && !r.tables[std::size_t(p.b)].name.starts_with("link "))
+                paths.insert({p.canvas, p.a, p.from, p.b, p.to, p.plugged});
+        return paths;
     };
-    for (std::size_t k = 0; k < looks.size(); ++k) if (own(looks[k]) == own(graph)) each(looks[k], k);
-    each(copy, looks.size());
-    for (const auto& [ends, n] : carried) {
-        const auto [least, most] = std::minmax_element(n.begin(), n.end() - 1);
-        const double there = n.back();
-        if (std::max(*most, there) >= enough && (there < least_share * *least || there * least_share > *most))
-            return graph.tables[std::size_t(ends[1])].name + " -> " + graph.tables[std::size_t(ends[3])].name + " carries " + std::to_string(int(*least)) + " to " +
-                   std::to_string(int(*most)) + " packets, and " + std::to_string(int(there)) + " in the copy";
-    }
-    return {};
+    return connections(graph) == connections(copy) ? "" : "its own cables differ from the graph";
 }
-inline std::string unlike(const Reading& graph, const Reading& copy) { return unlike(std::span<const Reading>(&graph, 1), copy); }
+
+// A saved kit can lose the packets that seed a closed feedback loop. Look for
+// a whole active lossless cycle that stayed silent throughout copy warm-up.
+// Outside that case the copy is free to run at its own traffic rates.
+inline bool missing_feedback(const Reading& graph, const Reading& copy) {
+    using Ends = std::array<int, 5>;
+    std::set<Ends> silent;
+    for (const auto& p : copy.paths)
+        if (!p.inst && !p.link && !p.supply && !p.r.keep && p.r.metered && p.r.feeds && !p.r.reads && !p.r.writes)
+            silent.insert({p.canvas,p.a,p.from,p.b,p.to});
+    std::vector<std::vector<int>> next(graph.tables.size());
+    for (const auto& p : graph.paths)
+        if (!p.inst && !p.link && !p.supply && !p.r.keep && p.r.reads >= enough &&
+            silent.contains({p.canvas,p.a,p.from,p.b,p.to}))
+            next[std::size_t(p.a)].push_back(p.b);
+    std::vector<unsigned char> seen(next.size());
+    const auto cycle = [&](auto&& visit, int at) -> bool {
+        auto& mark = seen[std::size_t(at)];
+        if (mark) return mark == 1;
+        mark = 1;
+        for (const auto end : next[std::size_t(at)]) if (visit(visit,end)) return true;
+        mark = 2;
+        return false;
+    };
+    for (std::size_t i = 0; i < next.size(); ++i) if (cycle(cycle,int(i))) return true;
+    return false;
+}
 
 // ---- the search --------------------------------------------------------------------------------------------------------
 // Settings in different places act on one another, so the best state is not reached by keeping whatever helped by itself.
@@ -409,11 +455,25 @@ public:
 
     // `batches`: how much a table takes in one run is tried too, and how many threads share a canvas's tick. The solver
     // row's record and saved states name neither.
-    Search(std::vector<Candidate> tables, std::uint64_t seed, std::vector<State> start = {}, bool batches = false) : tables_(std::move(tables)), batches_(batches), random_(seed) {
-        // More hands on a tick than it has work for only wait for one another: few threads are among the first things tried.
-        if (batches_) for (std::size_t t = 0; t < tables_.size(); ++t) if (tables_[t].holds) {
-            holders_.push_back(int(t));
-            for (const int n : {8, 2, 4}) { State s; s[int(t)].workers = n; start.insert(start.begin(), std::move(s)); }
+    Search(std::vector<Candidate> tables, std::uint64_t seed, std::vector<State> start = {}, bool batches = false,
+           bool cover_graph = false, std::span<const Setting> baseline = {})
+        : tables_(std::move(tables)), batches_(batches), random_(seed), cover_graph_(cover_graph), baseline_(baseline.begin(), baseline.end()) {
+        // Try both kinds of starting point early. A graph with many canvases can spend the whole visit on thread counts
+        // if every canvas goes before the first run-mode trial.
+        if (batches_) for (std::size_t t = 0; t < tables_.size(); ++t) if (tables_[t].holds) holders_.push_back(int(t));
+        if (!holders_.empty() && !cover_graph_) {
+            heaviest(holders_);
+            std::vector<State> mixed;
+            mixed.reserve(start.size() + 3 * holders_.size());
+            std::size_t next = 0;
+            for (const int t : holders_) for (const int n : {4, 2, 8}) {
+                if (next < start.size()) mixed.push_back(std::move(start[next++]));
+                State s;
+                s[t].workers = n;
+                mixed.push_back(std::move(s));
+            }
+            for (; next < start.size(); ++next) mixed.push_back(std::move(start[next]));
+            start = std::move(mixed);
         }
         for (std::size_t t = 0; t < tables_.size(); ++t) if (tables_[t].weight > 0) order_.push_back(int(t));
         heaviest(order_);
@@ -421,6 +481,7 @@ public:
         for (auto& i : island_) { i.members = {{{}, 0, 4}}; broad(i); }
         // Earlier searches' states have to prove themselves again.
         for (std::size_t n = 0; n < start.size(); ++n) island_[n % islands].arrivals.push_back(std::move(start[n]));
+        if (cover_graph_) begin_sweep();
         choose();
         now_ = Now::reference;
     }
@@ -432,8 +493,21 @@ public:
     }
     // The state to measure now.
     const State& next() const { return now_ == Now::reference ? against() : trying_.state; }
+    struct Decision {
+        int offer;
+        State state, reference;
+        const char* stage;
+        bool retained;
+        std::string why;
+        std::vector<double> differences;
+    };
+    int offer() const { return offer_; }
+    const std::optional<Decision>& decision() const { return decision_; }
     bool on_reference() const { return now_ == Now::reference; }
+    // A reference that lost work cannot complete the open comparison. Repeat it on an untouched copy.
+    void repeat_reference() { open_ = false; last_ = 0; again_ = 0; }
     void measured(const Measure& m) {
+        decision_.reset();
         ++windows_;
         if (done_) return;
         if (now_ == Now::reference) {
@@ -453,10 +527,25 @@ public:
             return;
         }
         // Traffic has its lulls: a state that looks much faster is not turned down for one of them.
-        if (!m.sound && m.cost > 0 && m.cost < .9 * last_ && lulls_++ < (job_ == Job::finish ? 2 : 1)) return;
-        if (!m.sound) { why_ = m.why; settle(false); return; }
+        const bool delivery_changed = m.failed_path || m.output_fps || !(m.cost > 0);
+        if (!m.sound && m.cost > 0 && m.cost < .9 * last_ && lulls_++ < (job_ == Job::finish ? 2 : 1)) {
+            if (delivery_changed) now_ = Now::reference;
+            return;
+        }
+        if (!m.sound) {
+            why_ = m.why;
+            if (cover_graph_ && trying_sweep_ && !m.refused && !(m.cost > 0) && ++lost_sweep_measurements_ < 3) return;
+            sweep_delivery_failed_ = trying_sweep_ && (m.refused || m.cost > 0);
+            settle(false, m.why.empty() ? "the window was not sound" : m.why);
+            if (!done_ && delivery_changed) now_ = Now::reference;
+            return;
+        }
         // Plainly worse than its parent: no second look.
-        if (job_ == Job::breed && differences_.empty() && !arrived_ && m.cost / last_ - 1 > std::expm1(parent_) + 2.5 * noise()) { why_ = "slower"; settle(false); return; }
+        if (job_ == Job::breed && differences_.empty() && !arrived_ && m.cost / last_ - 1 > std::expm1(parent_) + 2.5 * noise()) {
+            why_ = "slower";
+            settle(false, "slower than the parent in the first window");
+            return;
+        }
         trial_cost_ = m.cost;
         open_ = true;
         now_ = Now::reference;
@@ -494,6 +583,9 @@ public:
     int restarts() const { return restarts_; }      // times an island was settled again
     int windows() const { return windows_; }
     int spoiled() const { return spoiled_; }        // pairs measured again because the machine stood still
+    int sweep_passes() const { return sweep_passes_; }
+    std::size_t sweep_remaining() const { return sweep_.size() + (trying_sweep_ ? 1 : 0); }
+    int unmeasured_in_sweep() const { return unmeasured_in_sweep_; }
     const std::string& why() const { return why_; }
     double noise() const {                          // of one reading, as a share of it
         if (drift_.size() < 4) return .04;
@@ -514,6 +606,11 @@ private:
     std::vector<int> order_, holders_;
     bool batches_ = false;
     std::mt19937_64 random_;
+    bool cover_graph_ = false, trying_sweep_ = false, sweep_delivery_failed_ = false;
+    bool take_sweep_ = true;
+    int sweep_passes_ = 0, lost_sweep_measurements_ = 0, unmeasured_in_sweep_ = 0;
+    std::vector<Setting> baseline_;
+    std::deque<Move> sweep_;
     State base_, best_;
     Island island_[islands];
     int at_{};
@@ -534,6 +631,8 @@ private:
     double wins_[kinds]{}, tries_[kinds]{};
     int tried_{}, kept_{}, windows_{}, restarts_{}, lulls_{}, again_{}, spoiled_{};
     std::string why_;
+    int offer_ = 0;
+    std::optional<Decision> decision_;
 
     // How much worse than an island's worst a state may be and still get in, one time in e: as much as two readings of the
     // same state differ, more while the search is young. It never gets to nothing, so the search stays able to move.
@@ -559,6 +658,36 @@ private:
         if (o.batch != leave) at.batch = o.batch;
     }
     State with(State s, const std::vector<int>& on, int kind) const { for (const int t : on) put(s, t, kind); return s; }
+    void begin_sweep() {
+        ++sweep_passes_;
+        sweep_.clear();
+        for (int kind = 0; kind < kinds; ++kind) {
+            std::deque<std::vector<int>> groups;
+            if (kind == greedy) {
+                std::vector<int> on;
+                for (const int t : order_) if (!allowed({t}, kind).empty()) {
+                    if (on.size() == greedy_most) { groups.push_back(std::move(on)); on.clear(); }
+                    on.push_back(t);
+                }
+                if (!on.empty()) groups.push_back(std::move(on));
+            } else if (auto all = allowed(order_, kind); !all.empty()) groups.push_back(std::move(all));
+            while (!groups.empty()) {
+                auto on = std::move(groups.front());
+                groups.pop_front();
+                if (on.size() <= 32) sweep_.push_back({{}, kind, std::move(on)});
+                else {
+                    auto [one, other] = halves(on);
+                    groups.push_back(std::move(one));
+                    groups.push_back(std::move(other));
+                }
+            }
+        }
+        for (const int holder : holders_) for (const int workers : {4, 2, 8}) {
+            State state;
+            state[holder].workers = workers;
+            sweep_.push_back({std::move(state), -1, {}});
+        }
+    }
     // Every table at once for each kind, in an order of the island's own; one that fails goes on by halves.
     void broad(Island& i) {
         for (int k = 0; k < kinds; ++k) if (auto all = allowed(order_, k); !all.empty()) i.queue.push_back({{}, k, std::move(all)});
@@ -608,6 +737,11 @@ private:
             gain_ = -m; doubt_ = e;
             // A gain these pairs show and cannot settle gets as many again, once.
             done_ = n >= 2 * pairs || (n >= pairs && (-m < .05 || -m >= 3 * e));
+            if (done_) {
+                const bool passed = gain_ >= .05 && gain_ >= 3 * doubt_;
+                compared(passed, passed ? "confirmed against the original settings" :
+                         gain_ < .05 ? "gain below five percent" : "gain did not clear confirmation uncertainty");
+            }
             return;
         }
         if (job_ == Job::shed) {
@@ -628,13 +762,23 @@ private:
         settle(false);
     }
     void drop() { open_ = false; lulls_ = 0; differences_.clear(); last_ = 0; }
-    void settle(bool yes) {
+    void compared(bool retained, const std::string& reason) {
+        decision_ = Decision{offer_, trying_.state, against(),
+                             job_ == Job::finish ? "confirmation" : job_ == Job::shed ? "simplification" : "search",
+                             retained, reason, differences_};
+    }
+    void settle(bool yes, const std::string& failure = {}) {
+        compared(yes, !failure.empty() ? failure :
+                 job_ == Job::shed ? (yes ? "fewer settings with comparable cost" : "removing settings increased cost") :
+                 yes ? "paired gains cleared search uncertainty" : "paired gains did not clear search uncertainty");
         double m = 0, e = 0;
         if (!differences_.empty()) mean(differences_, m, e);
         const int seen = int(differences_.size());
         const auto job = job_;
         if (job == Job::finish) { why_ = why_.empty() ? "not sound" : why_; done_ = true; gain_ = 0; best_.clear(); return; }
         ++tried_;
+        const bool from_sweep = std::exchange(trying_sweep_, false);
+        if (from_sweep && lost_sweep_measurements_ >= 3) ++unmeasured_in_sweep_;
         lulls_ = 0;
         open_ = false;
         differences_.clear();
@@ -675,10 +819,16 @@ private:
             ++kept_;
             why_.clear();
             for (auto& any : island_) for (auto& x : any.members) x.fit -= fit;
+            if (cover_graph_) begin_sweep();
+        } else if (from_sweep && trying_.on.size() > 1 && sweep_delivery_failed_) {
+            auto [one, other] = halves(trying_.on);
+            sweep_.push_back({{}, trying_.kind, std::move(one)});
+            sweep_.push_back({{}, trying_.kind, std::move(other)});
         }
         at_ = (at_ + 1) % islands;
         const double stands = yes ? 0 : last_;
         choose();
+        if (ending_ || done_) return;
         // The best's own reading still stands when the best has not changed.
         last_ = stands;
         now_ = stands > 0 ? Now::candidate : Now::reference;
@@ -692,12 +842,14 @@ private:
             for (const int t : m.on) m.state.erase(t);
             if (m.state.empty() || m.state == best_) { if (m.on.size() > 1) { auto [one, other] = halves(m.on); shed_.push_back(std::move(one)); shed_.push_back(std::move(other)); } continue; }
             job_ = Job::shed;
+            ++offer_;
             trying_ = std::move(m);
             last_ = 0;
             now_ = Now::reference;
             return;
         }
         job_ = Job::finish;
+        ++offer_;
         drop();
         trying_ = {best_, 0, {}};
         now_ = Now::reference;
@@ -774,10 +926,34 @@ private:
         at.workers = workers;
     }
     void choose() {
+        ++offer_;
         now_ = Now::candidate;
         job_ = Job::breed;
         arrived_ = false;
         if (order_.empty()) { trying_ = {}; return; }
+        if (cover_graph_ && std::exchange(take_sweep_, !take_sweep_)) {
+            const auto current = changes_from(best_, baseline_);
+            while (!sweep_.empty()) {
+                auto move = std::move(sweep_.front());
+                sweep_.pop_front();
+                if (move.kind < 0) {
+                    auto workers = std::move(move.state);
+                    move.state = best_;
+                    for (const auto& [table, setting] : workers) move.state[table].workers = setting.workers;
+                    move.kind = 0;
+                } else move.state = with(best_, move.on, move.kind);
+                if (changes_from(move.state, baseline_) == current) continue;
+                trying_ = std::move(move);
+                trying_sweep_ = true;
+                lost_sweep_measurements_ = 0;
+                sweep_delivery_failed_ = false;
+                arrived_ = true;
+                parent_ = 1;
+                return;
+            }
+            finish();
+            return;
+        }
         auto& i = island_[at_];
         if (i.idle >= patience) restart(i);
         if (!i.arrivals.empty()) {

@@ -301,6 +301,33 @@ int main(int argc, char** argv) {
     scene.property.assign(property.begin(),property.end());
     scene.mesh = read("geometry.f32");
     for (const char* name : {"pbr","phong","enamel","texstack"}) scene.materials[name] = read((std::string(name)+".f32").c_str());
+    if (argc == 4 && std::string_view(argv[3]) == "--live-panorama") {
+        using namespace studio::machines;
+        Raster raster;
+        std::string why;
+        if (!raster.open("",why)) { std::printf("SKIP live panorama: %s\n",why.c_str()); return 77; }
+        raster.load_studio(package.string(),scene);
+        auto& inputs=raster.studio()->inputs();
+        inputs.have_lanes=true;
+        DrawRequest player;
+        player.eye={15.71,4.644,-3.78};
+        player.feed=0;
+        player.changed=true;
+        const auto draw=[&](int shader,std::uint64_t level,double ev) {
+            inputs.lanes[0].shader=shader;
+            player.level=level;
+            player.ev=ev;
+            return capture_panorama(raster,player.eye,640,320,ev,false,&player);
+        };
+        const auto studio=draw(phong_shader_studio,0,0.);
+        const auto base=draw(phong_shader_base,0,0.);
+        const auto cartoon=draw(phong_shader_cartoon,0,0.);
+        const auto coarse=draw(phong_shader_studio,phong_levels,0.);
+        const auto dim=draw(phong_shader_studio,0,-2.);
+        const bool good=studio!=base && studio!=cartoon && base!=cartoon && studio!=coarse && studio!=dim;
+        std::printf("%s live panorama follows the player's shader, frame level, and exposure\n",good ? "PASS" : "FAIL");
+        return good ? 0 : 1;
+    }
     if (argc > 3 && std::string_view(argv[3]) == "--traversal") {
         using namespace studio::machines;
         Raster raster;

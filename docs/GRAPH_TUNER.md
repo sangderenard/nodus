@@ -9,7 +9,7 @@ for the full kit, assembles the thing in a child instance of itself, and then op
 optimizee and shuts down the test"; and "the tuning should also technically ask the tunee to pause for a while, which we should
 allow the game to let itself hold for optimization".
 
-Merged the night after ("I do want the tuner material folded in now it's doing very well"). It has not yet been near the house.
+Merged the night after ("I do want the tuner material folded in now it's doing very well").
 
 ## Letting a graph be tuned
 
@@ -20,8 +20,8 @@ it nothing is let in. A native host does it when it is started, one of the first
     --keep-link tuner:<ws, wss or udp-dialer>:<host>:<port>:tuning:<key file>            it dials the tuner
     --offer-tuning tuner:<never, asked or program>:<keep or report>:<longest hold, seconds>:<folder>
 
-- **Holding still.** While the child works the graph may stand still, so that the two do not measure one another. `never`: it is
-  not made to, and the child works a third of the time at most. `asked`: whenever the tuner asks. `program`: when the program in the
+- **Holding still.** The graph runs alongside the tuner by default. For an explicitly requested hold, `never` declines,
+  `asked` lets the tuner request it, and `program` gives the decision to the program in the
   graph says so, U8 1 or 0 on the canvas port `tuner.may_hold`; a game gives its word when nobody is playing, and takes it back when
   somebody comes. `tuner.held` says when it stands and when it goes on. A hold lasts a few seconds and is asked for again: a tuner
   that dies leaves nothing standing. Links go on, so does whatever has the word. A save lets the graph go on first.
@@ -39,15 +39,154 @@ it nothing is let in. A native host does it when it is started, one of the first
                       --keep-link=<ws, wss or udp-dialer>:<host>:<port>:tuning:<key file>       or --open-link=tuning:<port>:<key file>
 
 `--save=<canvas>` writes the tuner itself as a canvas for the native host; `--stand` keeps it searching again when a tick comes to cost
-something else; `--no-hold` does not ask the graph to stand still. It exits 0 when it has an answer, also when that is to leave the
+something else. The tuner leaves the graph running by default. `--hold` asks a willing graph to stand still.
+It exits 0 when it has an answer, also when that is to leave the
 graph alone. Row libraries stay in `<folder>/child/rows` under their hash, so a second visit only fetches what changed. A graph on
 another processor or system is refused: its rows would not run here, and other timings would say nothing about it. The kit's
 rows are programs and the child runs them: tune graphs you would run yourself.
 
-- A graph that runs flat out, with no clock of its own, is refused: the child carries fewer packets a second than it does. Give
-  both sides a rate (`--rate` here is the graph's ticks a second).
+- `--rate` sets the copy host's scheduled ticks per second. House continues on its own clock.
 - The rows of the tuner are compiled at its first run in a new library folder. It says nothing meanwhile; 90 seconds were seen.
 - The program needs the core's `.lib` files beside it, not only its DLLs, to compile them.
+
+For a whole-graph search on one loaded copy, use `--detached-copy --minutes=0`. The tuner asks for the original tables
+and takes the kit once. It releases the hold and the original-tables lease before measuring the copy. Each trial and its
+reference run on the same child, with the trial settings restored after the measurement. The search continues until
+coverage and confirmation stop finding a reliable improvement. If it finds one, it asks for the original tables again
+and compares the winner with the original settings on the live graph before keeping anything.
+
+A native host started with `--tune-first 0:<port>:<folder>` uses this mode and runs its fuser after the tuning verdict.
+
+## House timing contract
+
+| Search metric | Measurement | Direction |
+| --- | --- | --- |
+| Control-to-video latency | Elapsed monotonic time from an accepted control at `Native head input` to the first delivered video frame that reflects that control | Lower |
+| Video frame rate | Frames delivered through `Native head display` per elapsed second. Count frames, including frames with unchanged content. Camera pose messages and table runs are different observations. | Higher |
+| Total tick time | Wall time from the start to the end of a scheduled House tick, including nested canvases and scheduled work. Time spent waiting to start the next tick is outside the measurement. | Lower |
+
+Use the same control and video boundaries for the original, tuned, and fused configurations. Use comparable input when
+ranking profiles. If a window has no correlated control and video sample, mark latency unmeasured. A window with no
+video delivery cannot establish frame rate under active use. Retain improvements on measured metrics as candidates
+until all three can be compared on the live House. The terrain relay's packet count is diagnostic and has no minimum
+rate in this contract.
+
+Pass `--contract=tools/graph_solve/house.contract` to a detached tuner. Each `suppress` line names an exact
+table or a named subtree. Its latest-state cables can carry fewer updates, and its eligible leaf tables can
+be tried at a lower scheduling rate. The rule preserves lossless cable demand and does not pause tables.
+A contract with no suppression entries applies no such relaxation.
+
+Each `supply` line names one table whose backpressure is part of supplying resources to the graph. Its own activity
+and its incident cables contribute no table work, delivery, freshness, or queue-delay metrics to the tuner. These
+declarations keep the supply table out of direct search changes. The whole-graph tick still measures elapsed time
+for the complete tick, including any effects of backpressure on the rest of the graph.
+
+The House contract calls out two native player-video workloads. The forward view draws once with the player lane's
+effective shader. The House kit checked for this contract sets lane 0 to Marble Studio Phong with AUTO off.
+The live wide-angle panorama uses the player lane's settings for six cubemap faces, then stitches and projects
+the displayed colors. Both projections use the level selected for the live frame order. Archived panorama captures
+use the scene-linear Studio pipeline. Compare matching workloads and shader choices for the three timing metrics. The current
+tuner records delivered frames without a render-path identifier, so its existing totals cannot establish separate
+coverage for the two workloads.
+
+The detached copy measures scheduled tick wall time as the elapsed time inside its graph ticks. It also records
+the frame count at the video transport boundary. An idle output provides no active-use rate. The tuner can report
+provisional offers with those measurements, but cannot keep a profile without a correlated control-to-video
+measurement. Camera-pose probes remain diagnostic.
+
+With the contract enabled, the copy's own measurement span follows `--window`. Its boot check verifies the
+same tables and cables. The search checks trial delivery against recent reference windows on that copy and
+refreshes its reference when that workload shifts. Each native device peer supplies its own samples, so packet
+counts can differ between House and the copy.
+
+## Tuning in an active system
+
+House, its users, its tuner and the tuning copy run concurrently on a shared system. Tuner code must expect varying
+input rates, frame rates, tick times, and load on shared CPUs, GPUs, memory, and storage. A faithful copy carries the
+canvas state, tables, rows, and cables in the kit. After launch its traffic and timing follow its own activity.
+Compare candidate configurations with recent, interleaved reference windows on the same copy. When the reference
+workload changes, refresh it and keep the search and its offer history going. A quiet machine is unnecessary.
+
+Meowdoku can offer host resource statistics. Nodus can report the system load it observes alongside its own process and
+graph resource use. Treat these readings as optional context for the search. Resource collection must be switchable,
+because observing the system consumes some of the same resources the tuner measures. Record when collection is on and
+include the observed cost when it is known. The tuner can continue learning with resource collection off.
+
+### Meowdoku and F9 graph parity
+
+The Meowdoku website and the head's F9 display must present the same graph with the same visuals. Read-only mode
+should be a configurable capability of that display. On December 26 the owner reported two parity regressions.
+The web display omits clone shells, and F9 omits the nucleus of home nodes.
+
+GPU dispatch can adapt render quality to load through the tensor state's job budget. A nonzero budget lets the library
+use worker completion times and outstanding orders to pick a faster level for programs that declare levels. A zero budget
+leaves level selection to the configured quality policy. House maps lay the live Phong frame with a 30 fps deadline by
+default. Set `map_phong_target_fps` in the map to change the target, or set it to 0 to disable deadline adaptation.
+Camera field of view determines the projection used by that frame order.
+
+For an interactive measurement, attach the native device peer to the copy. Read `--port-shift` in the copy's
+`child/start.args`, then use `nodus_house_load <native device peer.canvas> --device-port-shift=<shift>` with
+`--save=<copy device peer.canvas>`. Open the saved peer with the usual native shell. It connects as soon as the
+copy's display service is available. The copy host reports its real GPU through `shell.gpu` when the canvas asks
+for it, as the offscreen native host does.
+
+On older saved House canvases, a missing traversal input policy can prevent the canvas that holds the display
+service from running. `nodus_house_load <saved House.canvas> --restore-crossings=house-map-server` with
+`--save=<repaired House.canvas>` restores the lay's default for crossings with no explicit input setting.
+
+## Reviewing offers
+
+Every tuner visit writes an independent `offers/<visit>/evidence.jsonl` under its output folder. Restarting the tuner
+with the same folder leaves earlier offer journals available. The journal records the configuration and reference for
+each measured decision, the paired gains behind it, and its measurement windows. The windows include table and tick
+timing, delivery freshness, and the cable counts behind a delivery failure when there is one. Copy promotions, final
+comparisons against the original settings, and live decisions carry separate verdicts.
+
+Open a visit with `python tools/graph_solve/review_offers.py <out>/offers/<visit>/evidence.jsonl`. It shows the profiles
+that advanced, the highest measured paired gains among rejected offers, and why decisions were declined. Even when
+nothing was applied, the review includes the candidate settings. Observations from the current scoring routine stay
+distinct from unmeasured House contract metrics.
+Pass `--record <out>/record.jsonl` from the same visit to include observed update rates on allowlisted connections.
+
+## Run mode profiles
+
+A canvas can retain named run mode profiles alongside its active settings. Each profile contains the
+whole graph policy for the topology on which it was captured. Use names such as `Original`,
+`Original fused`, `Tuned`, and `Tuned fused`, or name a configuration for another workload.
+Saving and loading the canvas keeps the profiles under those names. Loading a canvas keeps its active
+configuration.
+
+Use the root `RunProfile` hook to list, capture, import, read, or activate a profile. Activation uses the usual graph
+policy transaction and can use a reversible trial. Restore the corresponding native fusion layout before
+applying a policy captured on another topology. The discriminator currently reports which profiles fit
+the running topology. A workload rule for choosing among those profiles can be added without changing
+what a canvas stores.
+
+### Comparing whole configurations on a copy
+
+A detached tuner can read one switch plan per child from the path in `NODUS_TUNER_SWITCH_PLAN`. Publish the
+completed plan atomically. The plan uses `video "table"` and any `supply "table"` lines from the active contract,
+then one `table profile canvas module "name" mode skip clock batch workers` line per changed table in each offer.
+A `segment phase profile ticks` line holds the named whole configuration for that many scheduled ticks.
+`original` is the copy's policy before the experiment. Changes in an offer are overlaid on the original policy,
+so changing profiles also restores settings present only in the outgoing offer. The child writes segment and
+edge measurements beside the plan as a TSV file, restores the original configuration, and resumes searching.
+
+Compare short and long shares at the same ratio and record policy application time separately from scheduled tick
+time. The segment wall time also includes the snapshots around each switch. Queue waits derived from sampled
+occupancy are estimates. Fixed configurations and both cadences need comparable use before comparing video rates.
+
+For the fusion comparison, run `unfused` and `fused` segments for the same profiles. Set
+`NODUS_TUNER_FUSION_ROOT` to the source checkout. The copy installs the native fit-fused group before measuring
+and takes it apart afterward. Each segment records monotonic measurement bounds.
+
+Enable `NODUS_VIDEO_PROFILE` in the tuner and the native display head to measure individual renders. The tuner
+records the child's trace in `child/render-path.log`. Save the head's stderr separately. Run
+`tools/house_load/video_profile.py <child trace> --windows <plan.tsv> --head <head trace>` to report the
+distributions for each configuration. The renderer's receipt sequence ties render queue and draw times to the
+same job. Presentation after the render is reported only for an unambiguous match between the rendered picture
+and the head's swap. Repeated pictures may leave presentation timing unmeasured. This is display timing,
+and control-to-video latency additionally needs a causal input marker.
 
 ## Tuning as a graph starts
 
@@ -64,21 +203,21 @@ For a start-up that has the graph tuned before its tables are fused and compiled
 `--minutes` bounds the search, not the rest: the kit, the first look, the check and the live turns come to it. `--within` bounds all of
 it. Tried: with nobody to link to and `--within=0.3` it ended with 1 after 30 seconds; cut off after 1.2 minutes in the middle
 of its search, the graph had its own settings, delivered as before, and no child was left. A whole visit with `--minutes=5` took
-3 to 4 minutes on most of the mock networks. The house has not been measured.
+3 to 4 minutes on most of the mock networks in that test.
 
 ## A round
 
 1. **A look, then the kit.** One two-second look at the running graph's cables and tables. Then the kit: the state, written between
    two ticks, and the row libraries, a megabyte at a time.
-2. **Is the child like it?** Every cable has to carry as many packets in the untouched child as in the graph. If one does not,
-   the child is refused and nothing more is tried: what it shows would not hold.
-3. **Bursts.** A candidate is one short run of the child, a process of its own at idle priority: it wakes the saved state, sets
-   the candidate, runs 8 ticks to settle and 36 that are measured, and stands still. The rest after a burst is twice its length,
-   or a tenth of it while the graph is held.
+2. **Check the copy.** Its own tables and cables must match the graph in the kit. The copy establishes its own performance
+   reference after launch.
+3. **Bursts.** A candidate is a measured run of the child, a process of its own at idle priority. The copy warms for eight ticks
+   and applies trial settings at a boundary. Detached mode keeps the same copy for the whole search. Each completed trial
+   restores the previous settings before another is applied.
 4. **Search.** Every candidate is measured between two readings of the best so far. A state is the new best after at least
    three pairs, well clear of the readings' own noise. Four groups of states are bred apart; worse ones are let in now and
    then (temperature), what was learnt long ago counts for less (decay), and a group that gets nowhere starts again. When
-   the two readings around a candidate differ more than twofold the machine stood still, and that pair is measured again.
+   the two readings around a candidate disagree enough to make the pair unreliable, the tuner measures it again.
 5. **Shed.** What the best state does not need is taken back out of it, in a quarter of the search's time at most.
 6. **Eight more pairs** against the untouched graph say what it is worth, sixteen when eight cannot settle it. Under 5 %, or under three times its own doubt,
    the graph is left alone.
@@ -102,7 +241,8 @@ Cost = (milliseconds a tick + a tenth of the milliseconds of table work, on any 
   are. It has **two contracts**, one in ticks and one in milliseconds, each kept or broken by itself; the worse one counts.
   Unless one is given, a result is due by the time the next one comes. An end that got only a few packets counts little.
 - A graph that no longer keeps its clock stays fresh in ticks and goes stale in time.
-- A cable that carries fewer packets, refuses or overwrites more, or a table that starves: the state is out, whatever it saves.
+- A trial that loses required delivery or adds refusals can be rejected. Use the contract allowlist to mark latest-state
+  connections whose demand may decrease. The offer record carries the measurements and the reason behind the decision.
 
 ## What it can turn
 
