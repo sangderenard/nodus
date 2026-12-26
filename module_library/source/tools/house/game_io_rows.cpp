@@ -3,6 +3,7 @@
 #include "house/video_profile.h"
 #include "nodus_shell_contract.h"
 #include "game_io_rows.h"
+#include "inventory.h"
 #include "row_settings.h"
 #include "machine_signals.h"
 #include "pixel_frame.h"
@@ -19,6 +20,10 @@
 namespace studio::machines {
 namespace {
 constexpr double stick_dead_zone=.12, stick_look_rate=2.4;   // look rate in radians a second at full stick
+
+// The keys whose every press counts, however short: E, N, P and the number row. All are in a key set's first word.
+constexpr std::uint64_t press_keys=std::uint64_t(1)<<signals::key_e|std::uint64_t(1)<<signals::key_n|std::uint64_t(1)<<signals::key_p|
+                                   std::uint64_t(1023)<<signals::key_1;
 
 // The SDL Input node: its one input is the SDL dump on the house's boundary; it takes each dump apart onto its four
 // wires. Keys and pads keep the latest state and every use-button transition. Mouse motion adds up until its wire takes it.
@@ -49,12 +54,9 @@ public:
         std::size_t used{};
         // The shell's input record (nodus_shell_contract.h), taken apart onto this node's wires.
         const auto accept=[&](const NodusShellInput& input) {
-            const bool previous=signals::key_held(keys_,signals::key_e);
-            const bool nav=signals::key_held(keys_,signals::key_n);
-            const bool projection=signals::key_held(keys_,signals::key_p);
+            const auto previous=keys_[0];
             std::copy(std::begin(input.keys),std::end(input.keys),keys_.begin());
-            if (previous!=signals::key_held(keys_,signals::key_e) || nav!=signals::key_held(keys_,signals::key_n) ||
-                projection!=signals::key_held(keys_,signals::key_p)) key_edges_.push_back(keys_);
+            if ((previous^keys_[0])&press_keys) key_edges_.push_back(keys_);
             for (std::size_t i=0;i<pads_.size();++i) {
                 const auto& pad=input.pads[i];
                 const bool previous=west(pads_[i]);
@@ -246,20 +248,20 @@ private:
 };
 
 // The Game I/O controller chip: input A is the keyboard and the mouse, input B the Joystick Reader. It adds them
-// into one control frame a tick.
+// into one control frame a tick. The number row chooses a slot of the player's hotbar: an order to the inventory.
 class GameControllerTool final : public ITool {
 public:
     const char* id_cstr() const noexcept override { return "game_controller"; }
-    // No settings (magic 'HGCT', version 1): the row is its ports.
-    bool serialize(OutputArchive& out) const override { house::Writer w{out}; return house::open_settings(w,house::magic("HGCT"),1); }
-    bool deserialize(InputArchive& in) override { house::Reader r{in}; return house::open_settings(r,house::magic("HGCT"),1); }
+    bool serialize(OutputArchive& out) const override { return settings_.serialize(out); }
+    bool deserialize(InputArchive& in) override { return settings_.deserialize(in); }
     const char* name_cstr() const noexcept override { return "Game I/O controllers"; }
     void initialize(const ToolInitContext&) override {}
     void shutdown() override {}
     void tick(double,HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 8; }
+    int32_t row_port_count() const override { return 9; }
     ToolRowPort row_port(int32_t pin) const override {
+        if(pin==8)return {ToolPortKind::Return,1.f,.95f,"inventory order",sizeof(InventoryOrder)};
         if(pin==7)return {ToolPortKind::Argument,0.f,.95f,"mouse sample",sizeof(signals::MouseSample)};
         if(pin==5)return {ToolPortKind::Argument,0.f,.85f,"wheel",sizeof(double)};
         if(pin==6)return {ToolPortKind::Return,1.f,.85f,"player lens",sizeof(signals::LensAdjustment)};
@@ -289,6 +291,7 @@ public:
             lens_.iris_steps+=hand.iris_steps;
             lens_.finder_presses+=hand.finder_presses;
             if(hand.projection_steps||hand.focus_steps||hand.iris_steps||hand.finder_presses)lens_pending_=true;
+            for(int slot=0;slot<10;++slot)if(pressed(signals::key_1+slot)!=0.)slot_=slot;
             keys_=keys;
             const bool collect=signals::key_held(keys_,signals::key_e);
             if (collect && !collect_) pending_collect_=true;
@@ -322,6 +325,11 @@ public:
         }
         if(lens_pending_ && ports.connected && ports.connected(ports.host,6) && ports.can_publish(ports.host,6,1) &&
             ports.publish(ports.host,6,&lens_,sizeof(lens_))) {lens_={};lens_pending_=false;}
+        if(!play_)slot_=-1;
+        if(slot_>=0 && ports.can_publish(ports.host,8,1)) {
+            const InventoryOrder choose{++ticket_,std::int64_t(settings_.player),2,slot_};
+            if(ports.publish(ports.host,8,&choose,sizeof(choose)))slot_=-1;
+        }
         pending_dx_+=dx;pending_dy_+=dy;pending_pad_x_+=pad[4];pending_pad_y_+=pad[5];
         const auto key=[this](int code) { return signals::key_held(keys_,code)?1.:0.; };
         const bool space=key(signals::key_space)!=0.;
@@ -364,6 +372,8 @@ private:
     bool lens_pending_=true;
     std::uint64_t pending_fire_{};
     double pending_dx_{},pending_dy_{},pending_pad_x_{},pending_pad_y_{};
+    GameControllerSettings settings_;
+    std::int64_t slot_=-1, ticket_{};
     std::uint8_t signs_=0;
 };
 }

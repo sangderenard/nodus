@@ -7,7 +7,9 @@
 //  (a second copy with pickup visibility appended; the inventory_poses row's pin 0), 6 aimed pickup in,
 //  7 unclaimed use out (the same ray returned for doors and curtains), 8 lift key held by pickup actor (uint8),
 //  15 selected item out (int64: the item in the pickup actor's hand, from 1; 0 none), 16 unclaimed fire out
-//  (AdmittedFire: a pull of the pickup actor's that fired nothing, for the tool in the hand).
+//  (AdmittedFire: a pull of the pickup actor's that fired nothing, for the tool in the hand),
+//  17 whose slots are watched in (int64: the actor from 1; 0 nobody), 18 those slots out (HotbarSlots: when asked for, and
+//  each time they change; nothing while nobody watches).
 // State layout: items, actors, width, then held_by, installed, output_released, tool, requires_tool, tool_wear
 // (one per item each), selected (one per actor), slots (actors × width), workbench (one).
 #include "row_settings.h"
@@ -25,6 +27,13 @@ struct ITool;
 namespace studio::machines {
 struct InventoryOrder { std::int64_t ticket{}, actor{}, action{}, target{}; };
 struct InventoryReceipt { std::int64_t ticket{}, result{}; };
+// One actor's slots, for a picture of them: the actor and the chosen slot from 1, and in each slot the authored item it
+// looks like, from 1 (a manufactured unit looks like the item it was made as); 0 nothing.
+struct HotbarSlots {
+    std::int64_t actor{}, selected{};
+    std::array<std::int64_t,10> shown{};
+    bool operator==(const HotbarSlots&) const = default;
+};
 enum class InventoryField : std::uint32_t {
     held_by, installed, output_released, tool, requires_tool, tool_wear, selected, slots, workbench, count
 };

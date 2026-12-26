@@ -86,13 +86,11 @@ inline void lay_cable(NodusHeadlessGraph* canvas, const GP_CanvasEdgeDesc& desc,
     const auto edge = nodus_headless_add_edge(canvas, &desc, 0);
     if (edge < 0 || !nodus_headless_configure_edge_fifo(canvas, edge, &fifo)) throw std::runtime_error("Cannot cable a view of the head");
 }
-// Puts a view between a device peer canvas's shell ports and what they went to. Its row's pins: input, display info, wheel,
-// picture and pointer in from 0, and the same out from 6.
-inline void lay_view_between(NodusHeadlessGraph* canvas, int view, int row) {
+// Puts a row between some of a device peer canvas's shell ports and what they went to: for each port, its pins in and out.
+struct Pass { const char* port; int in, out; bool from_shell; };
+inline void lay_between(NodusHeadlessGraph* canvas, int view, int row, std::initializer_list<Pass> passes) {
     const int root = nodus_headless_canvas_root_module(canvas);
-    struct Pass { const char* port; int in, out; bool from_shell; };
-    for (const Pass& pass : {Pass{nodus_shell_input_v2, 0, 6, true}, Pass{nodus_shell_display_info, 1, 7, true}, Pass{nodus_shell_wheel, 2, 8, true},
-                             Pass{nodus_shell_display, 3, 9, false}, Pass{nodus_shell_pointer, 4, 10, false}}) {
+    for (const Pass& pass : passes) {
         int at = -1;
         for (int i = 0; i < nodus_headless_canvas_port_count(canvas); ++i) {
             char name[128]{};
@@ -113,6 +111,12 @@ inline void lay_view_between(NodusHeadlessGraph* canvas, int view, int row) {
         }
         if (!moved) throw std::runtime_error(std::string("The device peer has no cable at ") + pass.port);
     }
+}
+// A view that takes the whole head. Its row's pins: input, display info, wheel, picture and pointer in from 0, and the same
+// out from 6.
+inline void lay_view_between(NodusHeadlessGraph* canvas, int view, int row) {
+    lay_between(canvas, view, row, {{nodus_shell_input_v2, 0, 6, true}, {nodus_shell_display_info, 1, 7, true}, {nodus_shell_wheel, 2, 8, true},
+                                    {nodus_shell_display, 3, 9, false}, {nodus_shell_pointer, 4, 10, false}});
     for (int pin = 0; pin < 6; ++pin)
         if (!nodus_headless_set_port_empty(canvas, view, row_contact(row, pin), nodus::kPortEmptySkip)) throw std::runtime_error("Cannot clock a view of the head");
     if (!nodus_headless_set_module_empty_input(canvas, view, 1)) throw std::runtime_error("Cannot clock a view of the head");
