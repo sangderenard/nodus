@@ -7,6 +7,7 @@
 #include "house_build.h"
 
 #include <algorithm>
+#include <iomanip>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -105,9 +106,12 @@ inline std::vector<std::uint8_t> draw(const std::vector<std::uint8_t>& pieces, c
 }  // namespace item_pictures
 
 // The hotbar's settings for this house: the actor whose window it is on, every item's name, and its picture. Items that
-// look the same share one.
-inline studio::machines::HotbarSettings hotbar_settings(HouseBuild& h) {
-    studio::machines::HotbarSettings s;
+// look the same share one. Drawn once a house: the head and the browser's page show the same.
+inline const studio::machines::HotbarSettings& hotbar_settings(HouseBuild& h) {
+    static std::map<std::filesystem::path, studio::machines::HotbarSettings> made;
+    const auto [found, first] = made.try_emplace(h.package);
+    auto& s = found->second;
+    if (!first) return s;
     s.width = 96; s.height = 72;
     std::int64_t occupant = 0;
     for (auto& line : h.lines_of("map_occupant")) {
@@ -135,5 +139,16 @@ inline studio::machines::HotbarSettings hotbar_settings(HouseBuild& h) {
         s.picture[item] = at->second;
     }
     return s;
+}
+
+// The same for the browser's page, beside data-ports.json: items.json (each item's name and picture) and items.rgba.
+inline void write_items(HouseBuild& h) {
+    const auto& s = hotbar_settings(h);
+    std::ofstream(h.home / "items.rgba", std::ios::binary | std::ios::trunc)
+        .write(reinterpret_cast<const char*>(s.rgba.data()), std::streamsize(s.rgba.size()));
+    std::ofstream out(h.home / "items.json", std::ios::trunc);
+    out << "{\"width\":" << s.width << ",\"height\":" << s.height << ",\"items\":[";
+    for (std::size_t i = 0; i < s.names.size(); ++i) out << (i ? "," : "") << '[' << std::quoted(s.names[i]) << ',' << s.picture[i] << ']';
+    if (!(out << "]}\n")) throw std::runtime_error("Cannot write the items' names");
 }
 }  // namespace house_build

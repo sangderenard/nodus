@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from house_remote import DECISION, PAGE_SIZE, RESULT, PLAYBACK_PRESENTED, PLAYBACK_TRIGGER, PLAYBACK_EVENT, OBJECT_REQUEST, HAL_ORDER, HAL_REPLY, GEOMETRY_HEADER, BROWSER_PREVIEW_JOIN, BROWSER_PREVIEW_GRANT, BROWSER_PREVIEW_PROGRAM, decode_browser_preview_grant, GeometryDelivery, GraphTransport, DataPort, decode_page, decode_result, handler_for, map_identities, archived_route, native_map_state
+from house_remote import DECISION, PAGE_SIZE, RESULT, PLAYBACK_PRESENTED, PLAYBACK_TRIGGER, PLAYBACK_EVENT, OBJECT_REQUEST, HAL_ORDER, HAL_REPLY, GEOMETRY_HEADER, BROWSER_PREVIEW_JOIN, BROWSER_PREVIEW_GRANT, BROWSER_PREVIEW_PROGRAM, decode_browser_preview_grant, GeometryDelivery, GraphTransport, DataPort, decode_page, decode_result, handler_for, map_identities, archived_route, native_belongings, native_map_state
 import house_remote
 from portal_catalog import load_portal_catalog
 from http.server import ThreadingHTTPServer
@@ -180,7 +180,10 @@ class RemoteTransportTest(unittest.TestCase):
                 # A slot of the inventory, 1 to 10, travels above the action flags; the finder's flag and a slot 11 do not.
                 self.assertEqual(post("/api/live/control",dict(body,control=[0.,0.,0.,0.,0.,0.,10*128+32.,1.]))[0],202)
                 self.assertEqual(struct.unpack("<II64s8dQ",fixture.published.pop()[1])[9],10*128+32.)
-                for flags in (64.,11*128.,128.5,-1.):
+                # So does a carried item, from 16 up.
+                self.assertEqual(post("/api/live/control",dict(body,control=[0.,0.,0.,0.,0.,0.,(16+388)*128.,1.]))[0],202)
+                self.assertEqual(struct.unpack("<II64s8dQ",fixture.published.pop()[1])[9],(16+388)*128.)
+                for flags in (64.,11*128.,15*128.,(16+2**20)*128.,128.5,-1.):
                     self.assertEqual(post("/api/live/control",dict(body,control=[0.,0.,0.,0.,0.,0.,flags,1.]))[0],400)
                 self.assertFalse(fixture.published)
                 self.live_socket(fixture,server.server_port,dict(identity=identity,credential=credential,session=result["session"]),
@@ -216,6 +219,14 @@ class RemoteTransportTest(unittest.TestCase):
             opcode,camera=receive()
             self.assertEqual((opcode,camera[:4]),(2,b"CAM1"))
             self.assertEqual(struct.unpack("<4sI6d",camera)[1:],(1,7.,1.65,8.,0.,0.,1.))
+            # What the players carry: this page hears its own player's and nobody else's.
+            v=[2,3,3, 1,2, 5,0,0, 0,9,0, 1,5,5, 2,9,7, 2,8,7]
+            packet=struct.pack("<8sIIIIQQ",b"NFRM001\0",6,1,0,0,len(v)*8,len(v))+struct.pack(f"<{len(v)}q",*v)
+            with fixture.lock:
+                fixture.belongings=native_belongings(packet);fixture.generation+=1;fixture.changed.notify_all()
+            opcode,told=receive()
+            self.assertEqual((opcode,json.loads(told)),(1,{"belongings":{"selected":2,"slots":[0,9,0],"carried":[[9,7],[8,7]]}}))
+            self.assertIsNone(native_belongings(packet[:-8]))
             send(2,struct.pack("<8d",1.,0.,3.,0.,0.,0.,2*128.,1.))
             keyframe=struct.pack("<4sIIIQQQQQ",b"SGD1",1,1,0,5,0,0,0,0)
             with fixture.lock:

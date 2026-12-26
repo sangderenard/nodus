@@ -1018,6 +1018,23 @@ void lay_inventory(HouseBuild& h) {
         h.cable("@" + board + ".inventory:slots > @Native head hotbar.tcp_byte_stream:send",
                 "bytes " + std::to_string(sizeof(studio::machines::HotbarSlots)) + " slots 1 keep 1 empty skip");
     }
+    // What everybody carries, to the live page by way of the data dish and to the head's own page (build_offices, laid
+    // before); each asks for it when it comes, and the head's says what to take in the hand.
+    auto dishes = h.lines_of("map_data_dish");
+    const bool page = !dishes.empty() && h.has("map_occupancy"), head = h.has("map_native_head_peer");
+    if (page && head) h.split(board, "inventory", {"belongings"}, 8, true, true);
+    const auto belongings = [&](const std::string& packet, const std::string& orders) {
+        h.cable("@" + board + ".inventory:belongings > @" + packet + ".frame_tensor_packet:tensor in",
+                "bytes 8 slots 1 keep 1 type abstract-tensor dtype 16 empty skip");
+        h.cable("@" + orders + ".tcp_byte_stream:receive > @" + board + ".inventory:inventory_order",
+                "bytes " + std::to_string(sizeof(studio::machines::InventoryOrder)) + " slots 8 empty skip");
+    };
+    if (page) {
+        std::string dish;
+        dishes.front() >> std::quoted(dish);
+        belongings("Belongings packet", dish + "/network/belongings_ask");
+    }
+    if (head) belongings("Native head carried packet", "Native head carried");
     // The newest receipt is kept: orders wait while a receipt has no room, and nobody has to read this port.
     port_out(server, "inventory_receipt", table, row, 1, {sizeof(studio::machines::InventoryReceipt), 1, 1, -1, 2, 0, 0});
     // The shell's changes to the table as edits, a whole restored table as a load; the table back on its state wire.

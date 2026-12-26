@@ -556,3 +556,9 @@ log differ by up to 2 steps of the last bit, sin and cos by 1, F32 tanh by 4.
 
 The running house uses none of this: no row of its canvas is a basic tensor
 operation and none of its package's 102 libraries calls the tensor math.
+
+`tools/linux/check_tensor_math.sh <build folder>` builds the core for the Linux
+machine it runs on and runs 13 tensor tests, for ARM in particular. All pass on
+x64 (GCC 13.3, AVX-512), and the comparison also with the core built with fused
+multiply-add, which GCC uses unasked on ARM. **Not yet run on ARM.** It leaves
+out `test_vocab_tool_dll`, which skips itself on Linux.

@@ -1,5 +1,5 @@
 // A row for tests/row_process_test.cpp: takes a byte tensor, adds one to its first byte where it is and hands it on, and
-// makes another of its own that says which process made it. A first byte of 250 touches bad memory, 251 never returns,
+// makes another of its own that says which process made it and the level and budget its table is set to. A first byte of 250 touches bad memory, 251 never returns,
 // and 240 takes as many more as its table may in one run (row_batch.h).
 #include "row_batch.h"
 #include "tool_api.h"
@@ -48,9 +48,11 @@ public:
         const char* kind = nullptr;
         if (c.object)   // a field its table shares, by name
             if (auto* total = static_cast<int64_t*>(c.object->field(c.object->host, "total", &count, &kind)); total && count == 3 && !std::strcmp(kind, "int64")) total[2] += 10;
-        const uint64_t shape[1] = {2};
+        const uint64_t shape[1] = {4};
         const uint64_t made = nodus_tensor_create(NODUS_DTYPE_I64, 1, shape);
-        const int64_t say[2] = {getpid(), runs_};
+        int32_t level = 0, budget = 0;
+        if (p.stress) p.stress(p.host, &level, &budget);
+        const int64_t say[4] = {getpid(), runs_, level, budget};
         nodus_tensor_write(made, 0, say, sizeof(say));
         if (!p.connected(p.host, 2) || !p.publish(p.host, 2, &made, sizeof(made))) nodus_tensor_destroy(made);
         if (!p.publish(p.host, 1, &id, sizeof(id))) nodus_tensor_destroy(id);

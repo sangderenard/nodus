@@ -73,7 +73,7 @@ int table(const char* label, const std::vector<GP_CanvasModuleRowDesc>& rows) {
     return m;
 }
 
-struct Said { bool came = false, same = false; int first = -1; int64_t pid = 0, runs = 0; };
+struct Said { bool came = false, same = false; int first = -1; int64_t pid = 0, runs = 0, level = 0, budget = 0; };
 void put(uint64_t t) { CHECK(nodus_headless_canvas_port_publish(g, "given", &t, sizeof(t))); }
 uint64_t tensor(int first, uint64_t bytes) {
     const uint64_t shape[1] = {bytes}, t = nodus_tensor_create(NODUS_DTYPE_U8, 1, shape);
@@ -98,9 +98,9 @@ Said through(uint64_t t, bool keep = false, int ticks = 12) {
         s.first = v;
         if (!keep) nodus_tensor_destroy(h);
         if (nodus_headless_canvas_port_consume(g, "made", &made, sizeof(made), &n)) {
-            int64_t say[2] = {};
+            int64_t say[4] = {};
             nodus_tensor_read(made, 0, say, sizeof(say));
-            s.pid = say[0]; s.runs = say[1];
+            s.pid = say[0]; s.runs = say[1]; s.level = say[2]; s.budget = say[3];
             nodus_tensor_destroy(made);
         }
     }
@@ -124,8 +124,8 @@ void cost(const char* where) {
     }
     std::printf("\n");
 }
-// How much the table takes in one run, set as the editors set it.
-void batch(int target, int most) {
+// The table's settings changed as the editors change them; what they are after.
+template <class F> nodus::graph_policy::Table set(int target, F&& change) {
     namespace gp = nodus::graph_policy;
     const auto call = [](const gp::Policy& p, std::vector<uint8_t>& out) {
         const auto bytes = gp::encode(p);
@@ -141,13 +141,24 @@ void batch(int target, int most) {
     p.head.topology = call(p, out).topology;
     p.head.command = uint32_t(gp::Command::apply);
     p.tables.push_back({0, target});
-    p.tables[0].batch = most;
+    change(p.tables[0]);
     call(p, out);
     call(gp::Policy{}, out);
     CHECK(gp::decode(out.data() + sizeof(gp::Receipt), out.size() - sizeof(gp::Receipt), now));
-    int32_t is = -1;
-    for (const auto& t : now.tables) if (t.canvas == 0 && t.module == target) is = t.batch;
-    CHECK(is == most);
+    for (const auto& t : now.tables) if (t.canvas == 0 && t.module == target) return t;
+    CHECK(!"the table");
+    return {};
+}
+// How much the table takes in one run.
+void batch(int target, int most) { CHECK(set(target, [&](auto& t) { t.batch = most; }).batch == most); }
+// How far the jobs a row of the table hands out are to be stripped, as the row is told it.
+void stress(int target) {
+    for (const auto& [level, budget] : {std::pair{3, 0}, {0, 5000}, {64, 2000000000}, {0, 0}}) {
+        const auto is = set(target, [&, level = level, budget = budget](auto& t) { t.level = level; t.budget = budget; });
+        CHECK(is.level == level && is.budget == budget);
+        const auto s = through(tensor(3, 64));
+        CHECK(s.came && s.level == level && s.budget == budget);
+    }
 }
 // How many of five waiting tensors one tick takes, each once and in order.
 int taken(int first) {
@@ -227,6 +238,7 @@ int main(int argc, char** argv) {
         std::printf("eight waiting, %s: %.1f us, %.1f ticks\n", how, us, ticks / 200.);
     }
     batch(target, 64);
+    stress(target);
     const int64_t all = total()[2];
     s = through(tensor(3, 64));
     CHECK(total()[2] == all + 10);
@@ -253,6 +265,7 @@ int main(int argc, char** argv) {
         CHECK(s.came && s.same && s.first == 31 && s.pid == pid);
     }
     cost("apart");
+    stress(target);
     CHECK(taken(10) == 5 && taken(240) == 5);
 
     NodusArenaStats was{}, now{};
