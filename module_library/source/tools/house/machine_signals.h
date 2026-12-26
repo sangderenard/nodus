@@ -34,6 +34,10 @@ inline constexpr int pad_button_south=0, pad_button_west=2, pad_button_left_stic
 // Action flags; sprint and jump as Walk / Collide's walk reads them, crouch and bend as its posture codes.
 inline constexpr int64_t player_sprint=1, player_jump=2, player_crouch=4, player_bend=8, player_pickup=16, player_fire=32,
                          player_finder=64;   // goes no further than the Game I/O chip
+// A browser player's choice of a slot, 1 to 10, above the action flags (0 none). It goes no further than the House Map,
+// which orders it of the inventory.
+inline constexpr int player_slot_shift=7;
+inline constexpr int64_t player_slots=10;
 
 // Two control frames on one input become one: the newest stick position, look summed, flags combined.
 inline PlayerControl merge_control(PlayerControl into, const PlayerControl& next) {

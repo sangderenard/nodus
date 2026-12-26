@@ -49,7 +49,7 @@
 </head>
 <body data-public-game="false">
 <header><h1>Marble Studio</h1><span id="room">Connecting</span></header>
-<div id="browser-live-controls" hidden><button id="browser-live-toggle">Play live (browser shader)</button><label>Shader <select id="browser-live-shader"><option value="">The house’s</option><option value="studio">Studio Phong</option><option value="base">Base (fast)</option><option value="cartoon">Cartoon</option></select></label><button id="browser-live-camera" hidden aria-pressed="false">Camera (V)</button><span id="browser-live-lens" hidden><label>Lens <select data-dial="0"></select></label> <label>Aperture <select data-dial="2"></select></label> <label>Focus <select data-dial="1"></select></label></span><button id="browser-live-return" hidden>Return to recorded</button><button id="browser-live-work" hidden>Work view (R)</button><span id="browser-live-status" role="status"></span><p id="browser-live-hint" hidden>WASD to move, click the live image to look, E to interact. V looks through the camera and V leaves it; there the wheel changes the lens, [ and ] the focus, comma and period the aperture.</p></div>
+<div id="browser-live-controls" hidden><button id="browser-live-toggle">Play live (browser shader)</button><label>Shader <select id="browser-live-shader"><option value="">The house’s</option><option value="studio">Studio Phong</option><option value="base">Base (fast)</option><option value="cartoon">Cartoon</option></select></label><button id="browser-live-camera" hidden aria-pressed="false">Camera (V)</button><span id="browser-live-lens" hidden><label>Lens <select data-dial="0"></select></label> <label>Aperture <select data-dial="2"></select></label> <label>Focus <select data-dial="1"></select></label></span><button id="browser-live-return" hidden>Return to recorded</button><button id="browser-live-work" hidden>Work view (R)</button><span id="browser-live-status" role="status"></span><p id="browser-live-hint" hidden>WASD to move, click the live image to look, E to interact. 1 to 9 and 0 choose what is in the hand, and a click then pulls its trigger: the shovel digs with E and fills with a click. V looks through the camera and V leaves it; there the wheel changes the lens, [ and ] the focus, comma and period the aperture.</p></div>
 <canvas width="1280" height="720" id="view" aria-label="Recorded game transition"></canvas>
 <video id="transition" playsinline muted hidden aria-label="Recorded game transition"></video>
 <div id="panorama-stage"><canvas id="panorama-view" hidden aria-label="Look around the recorded location"></canvas><div id="portal-actions" aria-label="Travel portals" hidden></div></div>
@@ -128,7 +128,7 @@
   let busy = false, page = null;
   const sharedMap=document.querySelector("#shared-map"), mapView=document.querySelector("#map-view");
   const browserPreview=document.querySelector("#browser-preview"), browserPreviewButton=document.querySelector("#browser-preview-toggle");
-  let browserPreviewMounted=false,previewStop=null,liveMode=false, liveSession=null, liveStop=null, liveSending=false, liveTimer=null, liveMouse=[0,0], liveActions=0;
+  let browserPreviewMounted=false,previewStop=null,liveMode=false, liveSession=null, liveStop=null, liveSending=false, liveTimer=null, liveMouse=[0,0], liveActions=0, liveSlot=0;
   let liveStateTimer=null, liveRenderer=null, livePose=null, liveFov=62, livePanel=null;
   let liveLenses=null, liveFinder=false, liveDials=[0,0,0,0];
   // One socket carries the live player: controls up, the admitted camera and geometry deltas pushed down.
@@ -199,25 +199,30 @@
   const liveTouch=document.querySelector("#live-touch-panel"),touchPointers=new Map();
   const liveHint=document.querySelector("#browser-live-hint");
   let lookPointer=null;
-  const clearLiveInput=()=>{liveKeys.clear();liveMouse=[0,0];liveActions=0;touchPointers.clear();lookPointer=null;};
+  const clearLiveInput=()=>{liveKeys.clear();liveMouse=[0,0];liveActions=0;liveSlot=0;touchPointers.clear();lookPointer=null;};
   async function liveControl() {
     if(!liveSession||liveSending)return;
     const axis=(positive,negative)=>Number(positive.some(key=>liveKeys.has(key)))-Number(negative.some(key=>liveKeys.has(key)));
-    const flags=(liveKeys.has("shift")?1:0)|(liveKeys.has(" ")?2:0)|(liveKeys.has("c")?4:0)|liveActions;
+    const flags=(liveKeys.has("shift")?1:0)|(liveKeys.has(" ")?2:0)|(liveKeys.has("c")?4:0)|liveActions|liveSlot<<7;
     const forward=axis(["w","arrowup"],["s","arrowdown"]),side=axis(["d","arrowright"],["a","arrowleft"]);
     const magnitude=Math.max(1,Math.hypot(forward,side));
     const control=[forward/magnitude,side/magnitude,...liveMouse,0,0,flags,1];
     if(liveSocket&&livePlayer) {
       // A backed-up socket keeps accumulating here instead of queueing stale frames.
       if(liveSocket.readyState!==WebSocket.OPEN||liveSocket.bufferedAmount>256)return;
-      liveMouse=[0,0];liveActions=0;liveSocket.send(new Float64Array(control));return;
+      liveMouse=[0,0];liveActions=0;liveSlot=0;liveSocket.send(new Float64Array(control));return;
     }
-    liveSending=true;liveMouse=[0,0];liveActions=0;
+    liveSending=true;liveMouse=[0,0];liveActions=0;liveSlot=0;
     try{await request("/api/live/control",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({identity:avatarIdentity,credential:avatarCredential,session:liveSession,control}),background:true});}
-    catch(error){liveStatus.textContent=error.message;liveMouse[0]+=control[2];liveMouse[1]+=control[3];liveActions|=flags&48;}
+    catch(error){liveStatus.textContent=error.message;liveMouse[0]+=control[2];liveMouse[1]+=control[3];liveActions|=flags&48;liveSlot||=flags>>7;}
     finally{liveSending=false;}
   }
   document.addEventListener("keydown",event=>{if(!liveSession||!liveMode||event.target.matches?.("input"))return;const key=event.key.toLowerCase(),menu=event.target.matches?.("select");if(menu&&!["w","a","s","d","e"].includes(key))return;if(menu)event.target.blur();if(["w","a","s","d","arrowup","arrowdown","arrowleft","arrowright","shift"," ","c","e"].includes(key)){event.preventDefault();liveKeys.add(key);if(key==="e"&&!event.repeat){liveActions|=16;pressCamera();}if(!event.repeat)sendLiveSoon();}});
+  // 1 to 9, then 0: what is in that place of the player's belt comes into the hand.
+  document.addEventListener("keydown",event=>{
+    if(!liveSession||!liveMode||event.repeat||event.ctrlKey||event.altKey||event.metaKey||!/^[0-9]$/.test(event.key)||event.target.matches?.("input,select"))return;
+    event.preventDefault();liveSlot=Number(event.key)||10;sendLiveSoon();
+  });
   document.addEventListener("keyup",event=>{if(liveKeys.delete(event.key.toLowerCase()))sendLiveSoon();});
   window.addEventListener("blur",clearLiveInput);
   // The work view: the photographs of the machines in front of the player, one above the other as they stand, to scroll

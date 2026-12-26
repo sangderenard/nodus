@@ -1045,7 +1045,7 @@ def handler_for(transport, recordings, public_game=False, inspector=None, map_pa
                     if self.path.endswith("/control"):
                         control=body["control"]
                         if len(control)!=8 or any(type(x) not in (int,float) or not math.isfinite(x) for x in control):raise ValueError()
-                        if any(abs(x)>1 for x in control[:2]) or not 0<=control[6]<=63 or int(control[6])!=control[6] or control[7]!=1:raise ValueError()
+                        if any(abs(x)>1 for x in control[:2]) or not house_live_socket.valid_flags(control[6]) or control[7]!=1:raise ValueError()
                         packet=BROWSER_LIVE_CONTROL.pack(4,0,identity,*control,session)
                         ticket=None
                     else:

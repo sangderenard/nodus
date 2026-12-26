@@ -340,9 +340,10 @@ struct GroundSetup {
 // grid, for a tensor library feed), 14 model out (u8 tensor: everything else of the model), 15 cells in, 16 model in (the same two,
 // for a restore order), 17 changed cells out (u64 tensor of cell indices), then per structure card its inputs out and
 // its results in (one-value f64 tensors), then the hand and the face: use ray in (InventoryPickupRay), unclaimed use out
-// (the same ray, when it was not the ground's), hand item in (int64: the item in the hand, from 1; 0 none), walker
-// edits out (WalkEdit: the poses of the ground's boxes, and the ground's lowest level), trigger in (AdmittedFire: a
-// pull that fired nothing).
+// (the same ray, when it was not the ground's), hands in (ActorHand: what each actor has in the hand), walker edits out
+// (WalkEdit: the poses of the ground's boxes, and the ground's lowest level), trigger in (AdmittedFire: a pull that fired
+// nothing), actor use ray in (ActorUseRay: a use of any other player's), actor unclaimed use out, occupants in (the House
+// Map's state: no soil is put on a player, whoever they are).
 ITool* make_pond_ground();
 
 }

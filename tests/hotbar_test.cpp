@@ -91,20 +91,25 @@ HotbarSlots slots() {
     const auto row = two_tools(3);
     Ports p;
     for (const int pin : {1, 15, 18}) p.available[pin] = true;
+    const auto hand = [&](std::uint64_t actor, std::int64_t item) {
+        const auto h = p.take<ActorHand>(15);
+        return h.actor == actor && h.item == item && h.here == (actor == 1);
+    };
     p.run(*row);
-    assert(p.outputs[18].empty() && p.take<std::int64_t>(15) == 0);      // nobody watches
+    assert(p.outputs[18].empty());                                      // nobody watches
+    assert(hand(0, 0) && hand(1, 0) && hand(2, 0));                     // every hand once, from the start
     p.send(17, std::int64_t(2));
     p.run(*row);
     assert((p.take<HotbarSlots>(18) == HotbarSlots{2, 1, {}}));
     p.send(0, InventoryOrder{1, 1, 1, 2});                              // take the third item: it is in the hand
     p.run(*row);
-    assert(p.take<std::int64_t>(15) == 3);
+    assert(hand(1, 3));
     assert((p.take<HotbarSlots>(18) == HotbarSlots{2, 1, {3}}));
     p.send(0, InventoryOrder{2, 1, 1, 0});
     p.send(0, InventoryOrder{3, 1, 2, 1});                              // and key 2 changes to the second one taken
     p.send(0, InventoryOrder{4, 0, 1, 1});                              // another actor's hand is not this one's
     p.run(*row);
-    assert(p.take<std::int64_t>(15) == 1);
+    assert(hand(0, 2) && hand(1, 1) && p.outputs[15].empty());
     const auto now = p.take<HotbarSlots>(18);
     assert((now == HotbarSlots{2, 2, {3, 1}}));
     p.run(*row);
@@ -113,6 +118,18 @@ HotbarSlots slots() {
     p.send(0, InventoryOrder{5, 1, 2, 0});
     p.run(*row);
     assert(p.outputs[18].empty());                                      // the watcher went
+    assert(hand(1, 3));
+    // Actor 0 leaves: what they carried is where it was kept, another may take it, and nobody else's is touched.
+    p.send(0, InventoryOrder{6, 0, inventory_choose, 4});
+    p.run(*row);
+    assert(hand(0, 0));                                                 // a slot with nothing in it
+    p.send(0, InventoryOrder{7, 0, inventory_put_back, 0});
+    p.send(0, InventoryOrder{8, 2, 1, 1});
+    p.run(*row);
+    assert(hand(2, 2) && p.outputs[15].empty());
+    p.send(17, std::int64_t(1));
+    p.run(*row);
+    assert((p.take<HotbarSlots>(18) == HotbarSlots{1, 1, {}}));         // and they come back as they first came
     return now;
 }
 
