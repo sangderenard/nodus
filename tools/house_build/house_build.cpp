@@ -404,7 +404,10 @@ std::vector<RockerCircuit> rocker_circuits(const HouseBuild& h) {
     if (h.has("map_av_dish")) boards("map_antenna_driver", itself);   // without a dish the mast is the player's own radio
     boards("map_photo_desk", [](const auto& b) { return std::vector{b, b + " album"}; });
     boards("map_photo_rack", itself);
-    // Not the recorder (map_video_lab_vcr): its tap is in the player's own picture and waits for its capture board.
+    boards("map_video_lab_vcr", [](const auto& b) {
+        return std::vector{b + " mains", b + "/DVI", b + "/Capture", b + "/Refinement",
+                           b + "/Remote decision", b + "/Places", b + "/Decision clock"};
+    });
     for (auto& line : h.lines_of("map_fabricator")) {
         std::string owner;
         if (line >> std::quoted(owner) && rocker_board(h, owner).empty())
