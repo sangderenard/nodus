@@ -17,17 +17,17 @@ function realOf(p,e){ if(!REAL.on||e.canvas<0||!(p.live||typeof feeds==='undefin
   (p.instances||[]).forEach(i=>{ if(e.canvas>=i.at){ name=i.inst.name; canvas=e.canvas-i.at; } }); const f=REAL.feeds.get(name); return f&&f.get(canvas+'.'+e.index)||null; }
 const realDim=(p,e)=>realOf(p,e)?.12:1;
 // Dark, then teal, then near white by size; below nothing it is amber.
-const realShade=(x,signed)=>{ const m=Math.min(1,Math.abs(x)), to=signed&&x<0?[255,176,84]:[88,226,214], k=Math.pow(m,.7), w=Math.max(0,(m-.75)/.25)*.6; return [26,28,40].map((d,i)=>{ const c=d+(to[i]-d)*k; return c+(255-c)*w; }); };
+const realShade=(x,signed)=>{ const m=Math.min(1,Math.abs(x)), to=signed&&x<0?[255,176,84]:[88,226,214], k=Math.pow(m,.7), w=Math.max(0,(m-.8)/.2)*.35; return [26,28,40].map((d,i)=>{ const c=d+(to[i]-d)*k; return c+(255-c)*w; }); };
 const REAL_VS=`attribute vec3 p,t; attribute vec4 way; attribute vec3 kind; uniform mat3 turn; uniform vec4 view; uniform vec2 size; uniform float slide; uniform sampler2D data; varying vec4 vAt; varying float vLit,vRow;
 vec2 seen(vec3 r){ return view.xy+r.xy*view.z*3.4/(3.4-r.z); }
-vec3 put(vec3 q,vec3 d,float u){ if(kind.x<.5) return q; vec3 a=normalize(cross(d,q)+vec3(1e-6)), b=normalize(cross(d,a)); vec2 s=texture2DLod(data,vec2(fract(u-slide),way.z),0.).rg*2.-1.; float ends=smoothstep(0.,.08,u)*smoothstep(0.,.08,1.-u); return q+(a*s.x+b*s.y)*.05*ends; }
+vec3 put(vec3 q,vec3 d,float u){ if(kind.x<.5) return q; vec3 a=normalize(cross(d,q)+vec3(1e-6)), b=normalize(cross(d,a)); vec2 s=texture2DLod(data,vec2(fract(u-slide),way.z),0.).rg*2.-1.; float ends=smoothstep(0.,.08,u)*smoothstep(0.,.08,1.-u); return q+(a*s.x+b*s.y)*.062*ends; }
 void main(){ vec3 r=turn*put(p,t,way.y); float e=1./256.; vec2 q=seen(r), d=seen(turn*put(p+t*kind.y*e,t,way.y+e))-seen(turn*put(p-t*kind.y*e,t,way.y-e)); float l=length(d); d=l>1e-5?d/l:vec2(1.,0.);
- float half_=(kind.x<.5?4.2:1.5)*clamp(sqrt(view.w),1.,2.6)+1.; vAt=vec4(way.x*half_,half_-1.,fract(way.y-slide),kind.z); vRow=way.z; vLit=way.w*mix(.35,1.,smoothstep(-1.,.6,r.z))*(kind.x<.5?1.:2.);
+ float half_=(kind.x<.5?2.3:1.05)*clamp(sqrt(view.w),1.,2.6)+1.; vAt=vec4(way.x*half_,half_-1.,fract(way.y-slide),kind.z); vRow=way.z; vLit=way.w*mix(.35,1.,smoothstep(-1.,.6,r.z))*(kind.x<.5?1.:2.);
  q+=vec2(-d.y,d.x)*way.x*half_; gl_Position=vec4(q.x/size.x*2.-1.,1.-q.y/size.y*2.,0.,1.); }`;
 const REAL_FS=`precision highp float; varying vec4 vAt; varying float vLit,vRow; uniform sampler2D data;
 void main(){ bool wave=vLit>1.; float lit=wave?vLit*.5:vLit, body=1.-smoothstep(vAt.y-.7,vAt.y+.6,abs(vAt.x)); vec4 s=texture2D(data,vec2((floor(vAt.z*256.)+.5)/256.,vRow));
  if(wave){ vec3 c=mix(vec3(.35,.89,.84),vec3(1.,.8,.45),clamp(s.g*2.-1.,0.,1.)); float a=body*lit*.95; gl_FragColor=vec4(c*a,a); return; }
- float cell=fract(vAt.z*vAt.w), gap=vAt.w<65.?smoothstep(0.,.08,cell)*smoothstep(0.,.08,1.-cell):1.; float a=body*lit*(.35+.65*gap); gl_FragColor=vec4(s.rgb*a,a); }`;
+ float cell=fract(vAt.z*vAt.w), gap=vAt.w<65.?smoothstep(0.,.08,cell)*smoothstep(0.,.08,1.-cell):1.; float a=body*lit*(.12+.58*gap); gl_FragColor=vec4(s.rgb*a,a); }`;
 const REAL_MOST=700, REAL_STEPS=128;
 function realProgram(gl){ if(REAL.prog&&REAL.prog.gl===gl) return REAL.prog; if(!gl.getParameter(gl.MAX_VERTEX_TEXTURE_IMAGE_UNITS)) return null;
   const make=(k,text)=>{ const s=gl.createShader(k); gl.shaderSource(s,text); gl.compileShader(s); if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; }, id=gl.createProgram();

@@ -972,7 +972,15 @@ int32_t gp_table_edge_publish_from_frame(GP_TableContext* ctx, int32_t edge_idx,
     if (edge_idx < 0 || edge_idx >= static_cast<int32_t>(ctx->edge_fifos.size())) return 0;
     EdgeTensorFifo &fifo = ctx->edge_fifos[static_cast<size_t>(edge_idx)];
     bool dropped = false;
+    // A tensor is still on the stack here, so it is counted and shown as one published by its handle is.
+    nodus::tensors::AbstractTensorHandle top{};
+    ValueTypeId top_type = kInvalidValueTypeId;
+    if (ctx->payload_meter.load(std::memory_order_acquire) &&
+        (!raw_stack_peek_type(*src_frame, top_type) || top_type != ValueTypeRegistry::global().builtin(VT_ABSTRACT_TENSOR) ||
+         !raw_stack_peek_abstract_tensor(*src_frame, top))) top = {};
+    EdgePayloadCount payload_count(ctx, edge_idx, fifo, &top.id, top.id ? static_cast<int32_t>(sizeof(top.id)) : 0);
     bool ok = fifo.push_from_frame(ctx->edge_ids[static_cast<size_t>(edge_idx)], writer_key, src_frame, type_id, &dropped);
+    if (ok) payload_count.pushed();
     if (out_dropped && dropped) *out_dropped = 1;
     return ok ? 1 : 0;
 }
