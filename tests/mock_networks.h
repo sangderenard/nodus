@@ -141,6 +141,7 @@ inline int lay(NodusHeadlessGraph* g, int a, int from, int b, int to, const Nodu
 }
 
 struct Rows { std::string station, canvas; };
+inline NodusHeadlessGraph* held(NodusHeadlessGraph* in, const std::string& canvas_row, const std::string& folder);
 // The network in a top canvas of its own, with "requests" (in) and "answers" (out) to and from the hook port.
 inline NodusHeadlessGraph* build(const Network& n, const Rows& rows, const std::string& folder) {
     auto* in = nodus_headless_create();
@@ -158,6 +159,10 @@ inline NodusHeadlessGraph* build(const Network& n, const Rows& rows, const std::
         lay(in, c.a, contact(0, kIns + c.out), c.b, contact(0, c.in), {8, c.slots, c.keep, 0, 0, 0, 0});
         must(nodus_headless_set_port_empty(in, c.b, contact(0, c.in), nodus::kPortEmptySkip), "no empty port");
     }
+    return held(in, rows.canvas, folder);
+}
+// Any canvas (it is taken, and gone after) held by the table "line" of a top canvas, as `build` says.
+inline NodusHeadlessGraph* held(NodusHeadlessGraph* in, const std::string& canvas_row, const std::string& folder) {
     const std::string path = folder + "/inside.canvas";
     must(nodus_headless_save_file(in, path.c_str()), "the network is not saved");
     nodus_headless_destroy(in);
@@ -170,7 +175,7 @@ inline NodusHeadlessGraph* build(const Network& n, const Rows& rows, const std::
     held.insert(held.end(), canvas.begin(), canvas.end());
 
     auto* top = nodus_headless_create();
-    const int line = lay_table(top, "line"), row = nodus_headless_bind_plugin_tool(top, line, rows.canvas.c_str());
+    const int line = lay_table(top, "line"), row = nodus_headless_bind_plugin_tool(top, line, canvas_row.c_str());
     must(row == 0 && nodus_headless_set_row_state(top, line, row, held.data(), held.size()), "the network is not held");
     const NodusHeadlessFifoConfig tensors{8, 4, 0, nodus_headless_abstract_tensor_type_id(), 2, 0, 0};
     const int hooks = nodus_headless_declare_canvas_port(top, "hooks", GP_CANVAS_PORT_HOOK, 0), requests = nodus_headless_declare_canvas_port(top, "requests", GP_CANVAS_PORT_IN, 0),

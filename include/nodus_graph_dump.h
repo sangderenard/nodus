@@ -437,6 +437,8 @@ if(PAGES.length>1 && PAGES[PAGES.length-1].all.length) selV.value='diff';
 else if(PAGES.length) selA.value=PAGES.length-1;
 // A run with edge readings opens on its edges, against the one before it if that has them too.
 if(metered(PAGES[PAGES.length-1])) selV.value=metered(PAGES[PAGES.length-2])?'edgediff':'edges';
+// The last run has no edge readings yet and an earlier one has: that one's edges, not squares.
+else for(let i=PAGES.length-2;i>=0;--i) if(metered(PAGES[i])){ selB.value=i; selV.value='edges'; break; }
 function ramp(x,stops){ x=Math.max(0,Math.min(1,x));
   for(let i=1;i<stops.length;i++) if(x<=stops[i][0]){const [a,ca]=stops[i-1],[b,cb]=stops[i],f=(x-a)/(b-a||1);
     return 'rgb('+ca.map((v,k)=>Math.round(v+(cb[k]-v)*f)).join(',')+')';}

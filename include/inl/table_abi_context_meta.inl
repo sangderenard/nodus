@@ -31,6 +31,7 @@ struct GP_TableContext {
     std::unordered_map<uint64_t, float> led_flow_glow_strength;
     std::vector<std::pair<uint64_t,uint64_t>> edges;
     EdgeFifoArray edge_fifos; // companion FIFO per rope edge, held by reference (include/edge_fifo_array.h)
+    int fifo_friction_told = -1; // the style's friction regions the FIFOs were last told (ensure_edge_fifos)
     std::vector<uint64_t> edge_last_write_seq;
     std::vector<float> edge_flow_phase;
     std::vector<GP_TableEdgeBatchMetadata> edge_batch_metadata;
