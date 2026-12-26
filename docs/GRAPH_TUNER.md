@@ -71,3 +71,37 @@ tick loses of it: 1 is a table the whole graph waits for, 0 one that nobody does
 - It does not know what a graph is for. Without a check of its own, a graph's results are only known to be as many and as
   fresh, not as good.
 - A state holds for the machine and the load it was found on.
+
+## What it has done so far (2026-12-25, one computer of 24 processors, built on `0bcee92`)
+
+**A real job.** Three voices in open space, three microphones, demixed by tensor rows: 165 tables, 657 cables. In 416 s and
+82 bursts it found one setting, 4 threads to a tick where every processor shared it. On the running graph, four turns: a
+tick 6.91 to 4.61 ms (33.2 % +- 1.2), 82 % less table work on the copy, the voices as clean, no gaps, no later. An earlier
+search, before threads were a thing it could turn, found nothing and left the graph alone.
+
+**Mock networks, each made to mislead it.** Live, four turns each; the twelve small ones side by side, crowd by itself.
+
+| network | cost saved, copy | tick shorter, live | results later by |
+|---|---|---|---|
+| line | 76 % | 90 % | 2.0 ms |
+| decoy | 80 % | 90 % | 8.9 ms |
+| late join | 81 % | 90 % | 1.9 ms |
+| loop | 78 % | 81 % | 0.3 ms |
+| newest only | 72 % | 78 % | 15.4 ms |
+| nobody reads | 65 % | 84 % | 7.8 ms |
+| rare control | 61 % | 70 % | 3.6 ms |
+| bursts | 36 % | 34 % | 0.1 ms |
+| two lines | 60 % | 79 % | 3.7 ms |
+| long chain | 48 % | 82 % | 36.1 ms |
+| crowd, three runs | 34, 36, 30 % | 63, 61, 49 % | 4.9, 4.4, 8.7 ms |
+| nothing to gain | left alone | | |
+| lost packets | copy refused | | |
+
+The copy's column is the whole cost, the live one the tick alone, so the two are not the same measure.
+
+**Misses on the way there.** The round before, crowd was missed: 23 % and better in three turns of four. A stall of the
+machine had outweighed every other pair. After the first repair one run in three was still left alone, undecided; more
+pairs settle that. The repairs were made on crowd and tried on crowd, so a network neither has seen is the next fair test.
+
+**What the shorter ticks are.** In the mock networks mostly work moved off the tick, not work saved. The sound network's is
+work saved.
