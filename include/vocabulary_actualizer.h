@@ -26,11 +26,9 @@
 // Backend groups differ only in the compute engine inside that contract:
 //   - "inmemory": dispatches through tensor_elementwise_unary/binary
 //     (tensor_math's plan executor) -- the semantic anchor.
-//   - "eigen": maps the in-memory payload via InMemoryBackend::map() into
-//     Eigen arrays and evaluates an op-specific Eigen expression.
-//     float32, in-memory-backed tensors only for now; anything else is
-//     restored untouched (mirrors tensor_math.h's deliberate
-//     in-memory-first policy).
+//   - "eigen": the same row and the same call, naming
+//     NODUS_TENSOR_ENGINE_EIGEN (tensor_abi.h). The operations are those the
+//     Eigen lane has (tensor_math_eigen.h); the others are shortfalls.
 // Groups whose engines are not implemented yet (torch, onnx, ...) are not
 // silently stubbed: requesting one yields per-op shortfall lines instead of
 // generated sources.
@@ -46,7 +44,7 @@ enum GP_VocabBackendGroup : uint32_t {
 
 struct GP_VocabActualizeReport {
     int32_t ops_considered = 0;   // catalog entries examined
-    int32_t ops_eligible = 0;     // passed the membrane gate (ct_value present, arity 1..2)
+    int32_t ops_eligible = 0;     // passed the membrane gate (ct_value present, arity 1..2; or matmul)
     int32_t sources_written = 0;  // per-(op,group) source files emitted
     int32_t shortfalls = 0;       // (op,group) pairs skipped with a reported reason
     int32_t manifest_entries = 0; // tool entries appended to the manifest file

@@ -2,9 +2,12 @@
 
 #include "common/tensors/abstraction/in_memory_backend.h"
 #include "common/tensors/abstraction/abstract_tensor_pool.h"
+#include "common/tensors/abstraction/cpu_vector_level.h"
 #include "common/tensors/abstraction/dyadic_bins.h"
 #include "common/tensors/abstraction/microkernels.h"
+#include "common/tensors/abstraction/rounding.h"
 #include "common/tensors/abstraction/tensor_types.h"
+#include "common/tensors/abstraction/tensor_math_eigen.h"
 #include "common/tensors/abstraction/tensor_tiling_strategy.h"
 #include "common/thread_pool.h"
 
@@ -1263,7 +1266,14 @@ struct TensorMathImpl {
         MappedDense amap = map_dense(a);
         MappedDense bmap = map_dense(b);
         MappedDense omap = map_dense_mut(out);
-        
+        // A view with steps has no dense mapping.
+        if (!amap.ok || !bmap.ok || !omap.ok) {
+            amap.unmap();
+            bmap.unmap();
+            omap.unmap();
+            return AbstractTensor{};
+        }
+
         const Scalar* A = amap.data;
         const Scalar* B = bmap.data;
         Scalar* C = omap.data;
@@ -7669,7 +7679,7 @@ struct TensorOpThreadOverrideGuard {
 }
 
 template <class Scalar>
-static Scalar canonical_unary_value(nodus::ops::CanonicalOp op, Scalar value) {
+static NODUS_FORCEINLINE Scalar canonical_unary_value(nodus::ops::CanonicalOp op, Scalar value) {
     using Op = nodus::ops::CanonicalOp;
     switch (op) {
         case Op::SQRT: return static_cast<Scalar>(std::sqrt(value));
@@ -7688,7 +7698,8 @@ static Scalar canonical_unary_value(nodus::ops::CanonicalOp op, Scalar value) {
             } else {
                 return static_cast<Scalar>(std::abs(value));
             }
-        case Op::ROUND: return static_cast<Scalar>(std::round(value));
+        // A half goes to the even neighbour, as in Python.
+        case Op::ROUND: return static_cast<Scalar>(std::nearbyint(value));
         case Op::TRUNC: return static_cast<Scalar>(std::trunc(value));
         case Op::FLOOR: return static_cast<Scalar>(std::floor(value));
         case Op::CEIL: return static_cast<Scalar>(std::ceil(value));
@@ -7713,7 +7724,7 @@ static Scalar canonical_unary_value(nodus::ops::CanonicalOp op, Scalar value) {
 }
 
 template <class Scalar>
-static Scalar canonical_binary_value(
+static NODUS_FORCEINLINE Scalar canonical_binary_value(
     nodus::ops::CanonicalOp op, Scalar left, Scalar right) {
     using Op = nodus::ops::CanonicalOp;
     switch (op) {
@@ -7738,7 +7749,9 @@ static Scalar canonical_binary_value(
                 }
                 return remainder;
             } else {
-                return left - std::floor(left / right) * right;
+                Scalar remainder;
+                python_floordiv(left, right, &remainder);
+                return remainder;
             }
         case Op::FLOORDIV:
             if constexpr (std::is_integral_v<Scalar>) {
@@ -7752,7 +7765,8 @@ static Scalar canonical_binary_value(
                 }
                 return quotient;
             } else {
-                return static_cast<Scalar>(std::floor(left / right));
+                Scalar remainder;
+                return python_floordiv(left, right, &remainder);
             }
         case Op::LESS: return static_cast<Scalar>(left < right);
         case Op::LESS_EQUAL: return static_cast<Scalar>(left <= right);
@@ -7760,8 +7774,9 @@ static Scalar canonical_binary_value(
         case Op::GREATER_EQUAL: return static_cast<Scalar>(left >= right);
         case Op::EQUAL: return static_cast<Scalar>(left == right);
         case Op::NOT_EQUAL: return static_cast<Scalar>(left != right);
-        case Op::MAXIMUM: return std::max(left, right);
-        case Op::MINIMUM: return std::min(left, right);
+        // A NaN on either side is the answer; of two equal zeros, the right one.
+        case Op::MAXIMUM: return left > right || left != left ? left : right;
+        case Op::MINIMUM: return left < right || left != left ? left : right;
         default: return std::numeric_limits<Scalar>::quiet_NaN();
     }
 }
@@ -7814,6 +7829,56 @@ static bool canonical_is_binary(nodus::ops::CanonicalOp op) {
            (op >= Op::LESS && op <= Op::MINIMUM);
 }
 
+// The Eigen lane's inner run at any strides: a contiguous or repeated operand
+// is read where it lies, any other is copied a piece at a time.
+template <class Scalar>
+static bool eigen_run_of(nodus::ops::CanonicalOp op, Scalar* out, uint64_t out_step,
+                         const Scalar* left, uint64_t left_step,
+                         const Scalar* right, uint64_t right_step, uint64_t n) {
+    if constexpr (std::is_floating_point_v<Scalar>) {
+        if ((out_step == 1 || n == 1) && left_step <= 1 && right_step <= 1)
+            return eigen_math::elementwise_run(op, out, left, left_step == 1, right, right_step == 1, n);
+        constexpr uint64_t kPiece = 256;
+        Scalar l[kPiece], r[kPiece], o[kPiece];
+        for (uint64_t at = 0; at < n; at += kPiece) {
+            const uint64_t count = std::min(kPiece, n - at);
+            for (uint64_t i = 0; i < count; ++i) l[i] = left[(at + i) * left_step];
+            if (right) for (uint64_t i = 0; i < count; ++i) r[i] = right[(at + i) * right_step];
+            if (!eigen_math::elementwise_run(op, o, l, true, right ? r : nullptr, right != nullptr, count)) return false;
+            for (uint64_t i = 0; i < count; ++i) out[(at + i) * out_step] = o[i];
+        }
+        return true;
+    } else {
+        return false;
+    }
+}
+
+// Join the last two dimensions for as long as every operand steps across them
+// evenly, so a dense tensor is one run however short its rows are.
+static void join_inner_dimensions(TensorOpPlan& plan, bool has_right_tensor) {
+    while (!plan.outer_shape.empty()) {
+        const size_t d = plan.outer_shape.size() - 1;
+        const auto even = [&](const auto& t) {
+            return t.byte_strides[d] == t.byte_strides[d + 1] * plan.inner_count;
+        };
+        if (!even(plan.a) || !even(plan.out) || (has_right_tensor && !even(plan.b))) return;
+        const auto drop = [&](auto& t) { t.byte_strides.erase(t.byte_strides.begin() + d); };
+        drop(plan.a);
+        drop(plan.out);
+        if (has_right_tensor) drop(plan.b);
+        plan.inner_count *= plan.outer_shape[d];
+        plan.outer_shape.pop_back();
+        plan.shape = plan.outer_shape;
+        plan.shape.push_back(plan.inner_count);
+        plan.outer_strides.assign(plan.outer_shape.size(), 1);
+        plan.outer_count = 1;
+        for (size_t i = plan.outer_shape.size(); i-- > 0;) {
+            plan.outer_strides[i] = plan.outer_count;
+            plan.outer_count *= plan.outer_shape[i];
+        }
+    }
+}
+
 template <class Scalar>
 static void elementwise_range(
     const TensorOpPlan& plan,
@@ -7822,7 +7887,8 @@ static void elementwise_range(
     Scalar right_scalar,
     bool scalar_on_left,
     uint64_t outer_begin,
-    uint64_t outer_end) {
+    uint64_t outer_end,
+    TensorMathEngine engine) {
     const uint64_t inner = plan.inner_count;
     const size_t rank = plan.shape.size();
     auto* left_base = static_cast<uint8_t*>(plan.a.base);
@@ -7860,6 +7926,13 @@ static void elementwise_range(
         const uint64_t output_step =
             rank == 0 ? 0 : plan.out.byte_strides.back() / sizeof(Scalar);
 
+        if (engine == TensorMathEngine::Eigen) {
+            const Scalar* const second = has_right_tensor ? right : canonical_is_unary(op) ? nullptr : &right_scalar;
+            if (scalar_on_left) eigen_run_of<Scalar>(op, output, output_step, second, right_step, left, left_step, inner);
+            else eigen_run_of<Scalar>(op, output, output_step, left, left_step, second, right_step, inner);
+            continue;
+        }
+
         uint64_t li = 0;
         uint64_t ri = 0;
         uint64_t oi = 0;
@@ -7885,7 +7958,8 @@ static bool execute_elementwise_plan(
     nodus::ops::CanonicalOp op,
     bool has_right_tensor,
     double right_scalar,
-    bool scalar_on_left) {
+    bool scalar_on_left,
+    TensorMathEngine engine) {
     if ((canonical_is_unary(op) && has_right_tensor) ||
         (!canonical_is_unary(op) && !canonical_is_binary(op)))
         return false;
@@ -7896,7 +7970,8 @@ static bool execute_elementwise_plan(
         static_cast<Scalar>(right_scalar),
         scalar_on_left,
         0,
-        plan.outer_count);
+        plan.outer_count,
+        engine);
     return true;
 }
 
@@ -7935,41 +8010,42 @@ static bool dispatch_elementwise_plan(
     nodus::ops::CanonicalOp op,
     bool has_right_tensor,
     double right_scalar,
-    bool scalar_on_left) {
+    bool scalar_on_left,
+    TensorMathEngine engine) {
     if (dtype_is_integral(dtype) && !canonical_is_integer_exact(op)) {
         return false;
     }
     switch (dtype) {
         case TensorDType::F32:
             return execute_elementwise_plan<float>(
-                plan, op, has_right_tensor, right_scalar, scalar_on_left);
+                plan, op, has_right_tensor, right_scalar, scalar_on_left, engine);
         case TensorDType::F64:
             return execute_elementwise_plan<double>(
-                plan, op, has_right_tensor, right_scalar, scalar_on_left);
+                plan, op, has_right_tensor, right_scalar, scalar_on_left, engine);
         case TensorDType::I8:
             return execute_elementwise_plan<int8_t>(
-                plan, op, has_right_tensor, right_scalar, scalar_on_left);
+                plan, op, has_right_tensor, right_scalar, scalar_on_left, engine);
         case TensorDType::I16:
             return execute_elementwise_plan<int16_t>(
-                plan, op, has_right_tensor, right_scalar, scalar_on_left);
+                plan, op, has_right_tensor, right_scalar, scalar_on_left, engine);
         case TensorDType::I32:
             return execute_elementwise_plan<int32_t>(
-                plan, op, has_right_tensor, right_scalar, scalar_on_left);
+                plan, op, has_right_tensor, right_scalar, scalar_on_left, engine);
         case TensorDType::I64:
             return execute_elementwise_plan<int64_t>(
-                plan, op, has_right_tensor, right_scalar, scalar_on_left);
+                plan, op, has_right_tensor, right_scalar, scalar_on_left, engine);
         case TensorDType::U8:
             return execute_elementwise_plan<uint8_t>(
-                plan, op, has_right_tensor, right_scalar, scalar_on_left);
+                plan, op, has_right_tensor, right_scalar, scalar_on_left, engine);
         case TensorDType::U16:
             return execute_elementwise_plan<uint16_t>(
-                plan, op, has_right_tensor, right_scalar, scalar_on_left);
+                plan, op, has_right_tensor, right_scalar, scalar_on_left, engine);
         case TensorDType::U32:
             return execute_elementwise_plan<uint32_t>(
-                plan, op, has_right_tensor, right_scalar, scalar_on_left);
+                plan, op, has_right_tensor, right_scalar, scalar_on_left, engine);
         case TensorDType::U64:
             return execute_elementwise_plan<uint64_t>(
-                plan, op, has_right_tensor, right_scalar, scalar_on_left);
+                plan, op, has_right_tensor, right_scalar, scalar_on_left, engine);
         default:
             return false;
     }
@@ -7983,21 +8059,97 @@ static bool same_elementwise_dtype(
            elementwise_dtype_is_supported(input.desc().dtype);
 }
 
-bool tensor_elementwise_unary(
+TensorMathEngine tensor_math_default_engine(TensorDType dtype) {
+    static const bool runs_here = cpu_vector_level() >= eigen_math::kBuiltFor;
+    return runs_here && (dtype == TensorDType::F32 || dtype == TensorDType::F64)
+        ? TensorMathEngine::Eigen : TensorMathEngine::BuiltIn;
+}
+
+// Settles Default, and says whether the engine has the element type.
+static bool engine_takes(TensorMathEngine& engine, const AbstractTensor& input) {
+    if (engine == TensorMathEngine::Default) engine = tensor_math_default_engine(input.desc().dtype);
+    return engine == TensorMathEngine::BuiltIn ||
+           (engine == TensorMathEngine::Eigen && !dtype_is_integral(input.desc().dtype));
+}
+// One input's output has its shape, but for leading ones it may leave out. (A
+// broadcast's output is checked where the plan is built.)
+static bool output_fits(const AbstractTensor& input, const AbstractTensor& output) {
+    const std::vector<uint32_t>& in = input.desc().shape.dims;
+    const std::vector<uint32_t>& out = output.desc().shape.dims;
+    if (out.size() > in.size()) return false;
+    const auto from = in.end() - static_cast<std::ptrdiff_t>(out.size());
+    return std::equal(out.begin(), out.end(), from) &&
+           std::all_of(in.begin(), from, [](uint32_t d) { return d == 1; });
+}
+
+bool tensor_elementwise_unary_on(
+    TensorMathEngine engine,
     nodus::ops::CanonicalOp op,
     const AbstractTensor& input,
     AbstractTensor* output) {
     if (!output || !same_elementwise_dtype(input, *output) ||
-        !canonical_is_unary(op))
+        !canonical_is_unary(op) || !engine_takes(engine, input) || !output_fits(input, *output))
         return false;
     TensorOpPlan plan{};
     if (!build_unary_plan(input, *output, plan)) return false;
+    if (engine == TensorMathEngine::Eigen) join_inner_dimensions(plan, false);
     const bool ok = dispatch_elementwise_plan(
-        input.desc().dtype, plan, op, false, 0.0, false);
+        input.desc().dtype, plan, op, false, 0.0, false, engine);
     auto* backend = dynamic_cast<InMemoryBackend*>(input.backend());
     backend->unmap(output->handle());
     backend->unmap(input.handle());
     return ok;
+}
+
+bool tensor_elementwise_binary_on(
+    TensorMathEngine engine,
+    nodus::ops::CanonicalOp op,
+    const AbstractTensor& left,
+    const AbstractTensor& right,
+    AbstractTensor* output) {
+    if (!output || !same_elementwise_dtype(left, *output) ||
+        !same_elementwise_dtype(right, *output) ||
+        left.backend() != right.backend() || !canonical_is_binary(op) ||
+        !engine_takes(engine, left))
+        return false;
+    TensorOpPlan plan{};
+    if (!build_axpby_plan(left, right, *output, plan)) return false;
+    if (engine == TensorMathEngine::Eigen) join_inner_dimensions(plan, true);
+    const bool ok = dispatch_elementwise_plan(
+        left.desc().dtype, plan, op, true, 0.0, false, engine);
+    auto* backend = dynamic_cast<InMemoryBackend*>(left.backend());
+    backend->unmap(output->handle());
+    backend->unmap(right.handle());
+    backend->unmap(left.handle());
+    return ok;
+}
+
+bool tensor_elementwise_scalar_on(
+    TensorMathEngine engine,
+    nodus::ops::CanonicalOp op,
+    const AbstractTensor& tensor,
+    double scalar,
+    bool scalar_on_left,
+    AbstractTensor* output) {
+    if (!output || !same_elementwise_dtype(tensor, *output) ||
+        !canonical_is_binary(op) || !engine_takes(engine, tensor) || !output_fits(tensor, *output))
+        return false;
+    TensorOpPlan plan{};
+    if (!build_unary_plan(tensor, *output, plan)) return false;
+    if (engine == TensorMathEngine::Eigen) join_inner_dimensions(plan, false);
+    const bool ok = dispatch_elementwise_plan(
+        tensor.desc().dtype, plan, op, false, scalar, scalar_on_left, engine);
+    auto* backend = dynamic_cast<InMemoryBackend*>(tensor.backend());
+    backend->unmap(output->handle());
+    backend->unmap(tensor.handle());
+    return ok;
+}
+
+bool tensor_elementwise_unary(
+    nodus::ops::CanonicalOp op,
+    const AbstractTensor& input,
+    AbstractTensor* output) {
+    return tensor_elementwise_unary_on(TensorMathEngine::Default, op, input, output);
 }
 
 bool tensor_elementwise_binary(
@@ -8005,19 +8157,7 @@ bool tensor_elementwise_binary(
     const AbstractTensor& left,
     const AbstractTensor& right,
     AbstractTensor* output) {
-    if (!output || !same_elementwise_dtype(left, *output) ||
-        !same_elementwise_dtype(right, *output) ||
-        left.backend() != right.backend() || !canonical_is_binary(op))
-        return false;
-    TensorOpPlan plan{};
-    if (!build_axpby_plan(left, right, *output, plan)) return false;
-    const bool ok = dispatch_elementwise_plan(
-        left.desc().dtype, plan, op, true, 0.0, false);
-    auto* backend = dynamic_cast<InMemoryBackend*>(left.backend());
-    backend->unmap(output->handle());
-    backend->unmap(right.handle());
-    backend->unmap(left.handle());
-    return ok;
+    return tensor_elementwise_binary_on(TensorMathEngine::Default, op, left, right, output);
 }
 
 bool tensor_elementwise_scalar(
@@ -8026,17 +8166,111 @@ bool tensor_elementwise_scalar(
     double scalar,
     bool scalar_on_left,
     AbstractTensor* output) {
-    if (!output || !same_elementwise_dtype(tensor, *output) ||
-        !canonical_is_binary(op))
+    return tensor_elementwise_scalar_on(
+        TensorMathEngine::Default, op, tensor, scalar, scalar_on_left, output);
+}
+
+// The Eigen lane's matrix product, written where the caller asked: the
+// built-in one makes a tensor of its own, which nodus_tensor_matmul copies.
+template <class Scalar>
+static bool eigen_matmul_into(const AbstractTensor& a, const AbstractTensor& b,
+                              AbstractTensor* out) {
+    const std::vector<uint32_t>& ad = a.desc().shape.dims;
+    const std::vector<uint32_t>& bd = b.desc().shape.dims;
+    const std::vector<uint32_t>& od = out->desc().shape.dims;
+    if (ad.size() != 2 || bd.size() != 2 || od.size() != 2 ||
+        ad[1] != bd[0] || od[0] != ad[0] || od[1] != bd[1])
         return false;
-    TensorOpPlan plan{};
-    if (!build_unary_plan(tensor, *output, plan)) return false;
-    const bool ok = dispatch_elementwise_plan(
-        tensor.desc().dtype, plan, op, false, scalar, scalar_on_left);
-    auto* backend = dynamic_cast<InMemoryBackend*>(tensor.backend());
-    backend->unmap(output->handle());
-    backend->unmap(tensor.handle());
-    return ok;
+    auto* backend = dynamic_cast<InMemoryBackend*>(a.backend());
+    if (!backend || b.backend() != backend || out->backend() != backend) return false;
+
+    struct Side {
+        Scalar* data = nullptr;
+        std::vector<uint64_t> steps;
+        // One past the last element, counted from data.
+        uint64_t reach = 0;
+    };
+    const auto map = [&](const AbstractTensor& t, Side& side) {
+        void* data = nullptr;
+        size_t bytes = 0;
+        if (!compute_strides_for_desc_u64(t.desc(), side.steps) ||
+            !backend->map(t.handle(), &data, &bytes))
+            return false;
+        side.data = static_cast<Scalar*>(data);
+        const std::vector<uint32_t>& d = t.desc().shape.dims;
+        side.reach = d[0] && d[1] ? (d[0] - 1) * side.steps[0] + (d[1] - 1) * side.steps[1] + 1 : 0;
+        return true;
+    };
+    Side as, bs, cs;
+    if (!map(a, as)) return false;
+    if (!map(b, bs)) { backend->unmap(a.handle()); return false; }
+    if (!map(*out, cs)) { backend->unmap(b.handle()); backend->unmap(a.handle()); return false; }
+
+    struct Job {
+        eigen_math::MatrixAt<const Scalar> a, b;
+        eigen_math::MatrixAt<Scalar> c;
+        int64_t n = 0, k = 0;
+    };
+    const auto at = [](const Side& side) {
+        return eigen_math::MatrixAt<const Scalar>{side.data, static_cast<int64_t>(side.steps[0]),
+                                                  static_cast<int64_t>(side.steps[1])};
+    };
+    Job job{at(as), at(bs),
+            {cs.data, static_cast<int64_t>(cs.steps[0]), static_cast<int64_t>(cs.steps[1])},
+            static_cast<int64_t>(ad[1]), static_cast<int64_t>(bd[1])};
+    // An output lying over an operand is computed aside first.
+    const auto over = [&](const Side& side) {
+        return std::less<>{}(cs.data, side.data + side.reach) && std::less<>{}(side.data, cs.data + cs.reach);
+    };
+    std::vector<Scalar> aside;
+    if (over(as) || over(bs)) {
+        aside.resize(static_cast<size_t>(od[0]) * od[1]);
+        job.c = {aside.data(), static_cast<int64_t>(od[1]), 1};
+    }
+    const auto rows = [](const void* context, uint32_t begin, uint32_t end) {
+        const Job& j = *static_cast<const Job*>(context);
+        eigen_math::matmul_rows(j.a, j.b, j.c, begin, end, j.n, j.k);
+    };
+    // The same threshold as the built-in product's.
+    if (static_cast<uint64_t>(ad[0]) * ad[1] * bd[1] < (1u << 20)) rows(&job, 0, ad[0]);
+    else submit_row_jobs(tensor_op_pool(), rows, &job, 0, ad[0]);
+    for (size_t i = 0; i < aside.size(); ++i)
+        cs.data[i / od[1] * cs.steps[0] + i % od[1] * cs.steps[1]] = aside[i];
+
+    backend->unmap(out->handle());
+    backend->unmap(b.handle());
+    backend->unmap(a.handle());
+    return true;
+}
+
+bool tensor_matmul_eigen_into(const AbstractTensor& a, const AbstractTensor& b,
+                              AbstractTensor* out) {
+    if (!out || !out->valid() || !a.valid() || !b.valid()) return false;
+    const TensorDType dtype = a.desc().dtype;
+    if (b.desc().dtype != dtype || out->desc().dtype != dtype) return false;
+    if (dtype == TensorDType::F32) return eigen_matmul_into<float>(a, b, out);
+    if (dtype == TensorDType::F64) return eigen_matmul_into<double>(a, b, out);
+    return false;
+}
+
+AbstractTensor tensor_matmul_builtin(const AbstractTensor& a, const AbstractTensor& b) {
+    if (!a.valid() || !b.valid() || a.desc().dtype != b.desc().dtype) return AbstractTensor{};
+    if (a.desc().dtype == TensorDType::F32) return TensorMathImpl<float, TensorDType::F32>::matmul(a, b);
+    if (a.desc().dtype == TensorDType::F64) return TensorMathImpl<double, TensorDType::F64>::matmul(a, b);
+    return AbstractTensor{};
+}
+
+static AbstractTensor matmul_by_default(TensorDType dtype, const AbstractTensor& a, const AbstractTensor& b) {
+    if (!a.valid() || !b.valid() || a.desc().dtype != dtype || b.desc().dtype != dtype) return AbstractTensor{};
+    if (tensor_math_default_engine(dtype) != TensorMathEngine::Eigen) return tensor_matmul_builtin(a, b);
+    if (a.desc().shape.dims.size() != 2 || b.desc().shape.dims.size() != 2) return AbstractTensor{};
+    TensorDesc desc{};
+    desc.dtype = dtype;
+    desc.layout = TensorLayout::Dense;
+    desc.shape.dims = {a.desc().shape.dims[0], b.desc().shape.dims[1]};
+    AbstractTensor out = AbstractTensor::create(desc, a.backend());
+    if (!tensor_matmul_eigen_into(a, b, &out)) return AbstractTensor{};
+    return out;
 }
 
 bool tensor_axpby_f32(const AbstractTensor& a,
@@ -8099,7 +8333,7 @@ NODUS_TENSOR_COPY_INTO_DEFINE(f64, TensorDType::F64)
 #define NODUS_TENSOR_MATH_DEFINE(SUFFIX, SCALAR, DTYPE) \
     AbstractTensor tensor_matmul_##SUFFIX(const AbstractTensor& a, \
                                           const AbstractTensor& b) { \
-        return TensorMathImpl<SCALAR, DTYPE>::matmul(a, b); \
+        return matmul_by_default(DTYPE, a, b); \
     } \
     AbstractTensor tensor_affine_identity_##SUFFIX(TensorBackend* backend) { \
         return TensorMathImpl<SCALAR, DTYPE>::affine_identity(backend); \

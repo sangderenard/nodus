@@ -174,6 +174,22 @@ int32_t nodus_tensor_reduce_mean_all(uint64_t input, uint64_t output);
 // NODUS_ERR_INVALID_ARG here rather than a silently empty output.
 int32_t nodus_tensor_matmul(uint64_t left, uint64_t right, uint64_t output);
 
+// The same calls on a named engine, over the same handles by the same shape,
+// stride and broadcast rules (TensorMathEngine in tensor_math.h). The calls
+// above run Eigen for F32 and F64 and the built-in math for the integers;
+// Eigen named here answers NODUS_ERR_UNSUPPORTED to any other type. Name it
+// only on a processor its kernels were built for: the calls above check.
+typedef enum NodusTensorEngine {
+    NODUS_TENSOR_ENGINE_BUILTIN = 0,
+    NODUS_TENSOR_ENGINE_EIGEN = 1
+} NodusTensorEngine;
+int32_t nodus_tensor_unary_on(int32_t engine, int32_t op, uint64_t input, uint64_t output);
+int32_t nodus_tensor_binary_on(int32_t engine, int32_t op, uint64_t left, uint64_t right,
+                               uint64_t output);
+int32_t nodus_tensor_scalar_on(int32_t engine, int32_t op, uint64_t tensor, double scalar,
+                               int32_t scalar_on_left, uint64_t output);
+int32_t nodus_tensor_matmul_on(int32_t engine, uint64_t left, uint64_t right, uint64_t output);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif
