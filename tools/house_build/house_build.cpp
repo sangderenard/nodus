@@ -892,6 +892,31 @@ int main(int argc, char** argv) {
             carry_outdoors(h, c, restore);
             carry_walk(h, c, restore);
             carry_paddles(h, c, restore);
+            if (restore) {
+                std::istringstream routes(c.text("split routes"));
+                for (std::string place; routes >> std::quoted(place);) {
+                    HouseBuild::Split route;
+                    std::size_t count{};
+                    if (!(routes >> std::quoted(route.row) >> std::quoted(route.table) >> route.used >> count))
+                        throw std::runtime_error("Invalid saved splitter route for " + place);
+                    for (std::size_t n = 0; n < count; ++n) {
+                        std::string port;
+                        if (!(routes >> std::quoted(port)))
+                            throw std::runtime_error("Missing saved splitter port for " + place);
+                        route.names.insert(std::move(port));
+                    }
+                    h.splits.emplace(std::move(place), std::move(route));
+                }
+            } else {
+                std::ostringstream routes;
+                for (const auto& [place, route] : h.splits) {
+                    routes << std::quoted(place) << ' ' << std::quoted(route.row) << ' '
+                           << std::quoted(route.table) << ' ' << route.used << ' ' << route.names.size();
+                    for (const auto& port : route.names) routes << ' ' << std::quoted(port);
+                    routes << '\n';
+                }
+                c.put("split routes", routes.str());
+            }
         };
         // The saved house carries the key of everything it was laid from (<house>.key): the same key, nothing to lay.
         const fs::path house_key = fs::path(std::string(argv[4]) + ".key");
