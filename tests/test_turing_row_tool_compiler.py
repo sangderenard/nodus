@@ -715,3 +715,86 @@ def test_a_python_row_keeps_its_ports_where_the_program_has_other_dtypes_or_no_b
         'PORT "%t3" "f64"', 'PASS "%t1.1" FROM "%t1"', 'PASS "%t3.2" FROM "%t3"', 'PORT "%t3.2" "u8"',
         'BUFFER "%t1"', 'BUFFER "%t2"', 'BUFFER "%t3"',
     ]
+
+
+def bytes_row(tmp_path, ports, names, **artifact):
+    """The descriptor's records, after its head, of a row whose program is described by ``names`` and ``artifact``."""
+    from tools import turing_row_tool_compiler as driver
+
+    data = python_row_request(tmp_path, ())
+    data["columns"] = [{"name": n, "role": r, "dtype": d} | ({"rank": 1, "shape": None} if d == "bytes" else {"shape": []})
+                       for n, r, d in ports]
+    values, outputs = artifact.pop("values"), artifact.pop("outputs")
+    function = FakeFunction("row", values, {})
+    function.metadata = {"parameter_names": names}
+    fields = {"name": "counter", "extent_order": ((names[0][1], "dim", 0),), "buffer_shapes": tuple(() for _ in artifact["buffer_order"])}
+    request = driver.RowToolRequest.from_mapping(data)
+    _manifest, text = driver._buffer_abi(request, SimpleNamespace(**fields | artifact), FakeModule({"row": function}), {"row": outputs}, "row")
+    return request, text.splitlines()[5:]
+
+
+def bytes_cell(value_id, name=None):
+    value = FakeValue(value_id, "int64")
+    value.accounting = {"program_abi_parameter": name}
+    return value
+
+
+def test_a_python_row_declares_its_bytes_and_gives_the_compiler_an_integer_for_each(tmp_path, monkeypatch):
+    import sys
+    from tools import turing_row_tool_compiler as driver
+
+    ports = [("state", "input", "bytes"), ("add", "input", "float32"), ("state", "output", "bytes"), ("size", "output", "uint8")]
+    data = python_row_request(tmp_path, ())
+    data["columns"] = [{"name": n, "role": r, "dtype": d} | ({"rank": 1, "shape": None} if d == "bytes" else {"shape": []}) for n, r, d in ports]
+    request = driver.RowToolRequest.from_mapping(data)
+    assert driver._submitted_source(request, "") == (
+        "from counter import count\n\ndef row(state: bytes, add: float) -> tuple[bytes, int]:\n    return count(state, add)\n")
+
+    class Contract:
+        def __init__(self, _sheet): pass
+        def with_sources(self, _sources): return self
+        def with_program_abi(self, abi): return abi
+    monkeypatch.setitem(sys.modules, "src", SimpleNamespace(__path__=[]))
+    monkeypatch.setitem(sys.modules, "src.compiler", SimpleNamespace(__path__=[]))
+    monkeypatch.setitem(sys.modules, "src.compiler.extraction_contract", SimpleNamespace(ExtractionContract=Contract))
+    assert driver._python_row_contract(request, tmp_path / "sheet.yaml", [], tmp_path)["values"] == [
+        {"function": "row", "parameter": "state", "python_type": "builtins.bytes", "storage": "span", "dtype": "int64", "rank": 1},
+        {"function": "row", "parameter": "add", "python_type": "builtins.float", "storage": "scalar", "dtype": "float32", "rank": 0}]
+    data["columns"][0]["shape"] = [4]
+    with pytest.raises(ValueError, match="number and bytes"):
+        driver.RowToolRequest.from_mapping(data)
+
+
+def test_a_bytes_result_in_the_programs_own_memory_is_owned_and_released(tmp_path):
+    # the program takes the number first: a port is found by its name, not by its place
+    ports = [("data", "input", "bytes"), ("by", "input", "int64"), ("out", "output", "bytes")]
+    result = FakeValue(5, "ptr")
+    _request, lines = bytes_row(
+        tmp_path, ports, (("data", 1), ("by", 0)), values=[bytes_cell(1, "data"), bytes_cell(0), bytes_cell(3, "data")], outputs=(result,),
+        buffer_order=(1, 0, 3, 5, 6, 7, 8), buffer_dtypes=("i64", "i64", "i64", "ptr", "i64", "i64", "ptr"),
+        buffer_element_dtypes=("int64", "int64", "int64", "uintp", "int64", "int64", "uintp"),
+        buffer_shapes=((), (), (1,), (), (1,), (), (1,)), buffer_ranks=(1, 0, 1, 1, 1, 0, 1),
+        output_heap_sequences=((5, 6, 7, 8, "int64"),), release_entry_name="counter_release_owned_results")
+    assert lines == [
+        'VALUE INPUT "%t1" "i64" 1 ?', 'VALUE INPUT "%t0" "i64" 0', 'VALUE WORKSPACE "%t3" "i64" 1 1', 'VALUE WORKSPACE "%t6" "i64" 1 1',
+        'VALUE WORKSPACE "%t7" "i64" 0', 'VALUE WORKSPACE "%t8" "u64" 1 1', 'VALUE OUTPUT "%t5" "i64" 1 ?',
+        'COLUMN "%t1" "data"', 'COLUMN "%t0" "by"', 'COLUMN "%t5" "out"',
+        'PORT "%t1" "bytes"', 'PORT "%t5" "bytes"', 'OWNED "%t5" LENGTH "%t6" CAPACITY "%t7"', 'RELEASE "counter_release_owned_results"',
+        *(f'BUFFER "%t{i}"' for i in (1, 0, 3, 5, 6, 7, 8)), 'EXTENT "%t1" 0']
+
+
+def test_a_bytes_result_has_the_room_of_an_input_and_says_how_much_it_uses(tmp_path):
+    ports = [("data", "input", "bytes"), ("spare", "input", "float64"), ("out", "output", "bytes"), ("data", "output", "bytes")]
+    given = dict(values=[bytes_cell(1, "data")], outputs=(FakeValue(5, "int64"), FakeValue(1, "int64")), buffer_order=(1, 5, 6),
+                 buffer_dtypes=("i64", "i64", "i64"), buffer_shapes=((), (), (1,)), buffer_ranks=(1, 1, 1))
+    _request, lines = bytes_row(tmp_path, ports, (("data", 1),), **given, output_capacity_sources=((5, 1),), output_length_sources=((5, 6),))
+    assert lines == [
+        'VALUE INPUT "%t1" "i64" 1 ?', 'VALUE INPUT "unused.spare" "f64" 0', 'VALUE WORKSPACE "%t6" "i64" 1 1', 'VALUE OUTPUT "%t5" "i64" 1 ?',
+        'VALUE OUTPUT "%t1.1" "i64" 1 ?',
+        'COLUMN "%t1" "data"', 'COLUMN "unused.spare" "spare"', 'COLUMN "%t5" "out"', 'COLUMN "%t1.1" "data"',
+        'UNUSED "unused.spare"', 'PORT "%t1" "bytes"', 'PORT "%t5" "bytes"', 'LENGTH "%t5" FROM "%t6"', 'PASS "%t1.1" FROM "%t1"', 'PORT "%t1.1" "bytes"',
+        'BUFFER "%t1"', 'BUFFER "%t5"', 'BUFFER "%t6"', 'EXTENT "%t1" 0', 'SHAPE "%t5" 0 FROM "%t1" 0']
+    with pytest.raises(ProductError, match="no length the program states"):
+        bytes_row(tmp_path, ports, (("data", 1),), **given)
+    with pytest.raises(ProductError, match="no port of the row"):       # an input of the program no port of the row can give
+        bytes_row(tmp_path, ports, (("data", 1),), **given | {"values": [bytes_cell(1, "data"), bytes_cell(9)]})

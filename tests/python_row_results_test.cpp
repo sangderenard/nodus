@@ -134,6 +134,9 @@ int main() {
     r.compiler.clear();
     keep(r);
     expect("its compiler is not named", deploy(as_python, "best"), 9.5);
+    r.verdict = "python";                                      // left Python by no compiler: it is to be tried
+    keep(r);
+    if (rows::current_result(as_python, nodus)) { std::cerr << "a row no compiler tried counts as done\n"; ++wrong; }
     keep(kept);
     write(elsewhere, "OTHER = 2\n");
     expect("an unrelated module of the compiler is another, not committed", deploy(as_python, "best"), 19.);
