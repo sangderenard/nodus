@@ -33,6 +33,9 @@
 //   --new-canvas   starts from an empty canvas when the --canvas file does not exist yet
 //   --fuse-itself CHECKOUT  gets the table that compiles it, from its first seconds on (nodus_headless_fuse_itself)
 //   --fuse-hold NAME        a table whose name begins so stands still while a group is timed; may be repeated
+//   --tune-first MINUTES:PORT:FOLDER   the start-up's order: the tuner beside this program (nodus_graph_solve, docs/GRAPH_TUNER.md)
+//   is called in as the graph starts, links over PORT, searches that long and keeps what is better; what fuses and compiles the
+//   graph (--fuse-itself) stands still until the tuner has ended, with an answer or without one
 //   --rest-unwatched TABLE   that table of the top canvas rests while nobody looks at this graph, on its page or over a link,
 //   and the host then steps it at most 20 times a second; it all goes on when somebody looks; repeatable   --watched-by TABLE   packets that table sends (a game window's input) count as somebody
 //   --watched-display PLACE=WxH   a camera's display-info input (@table.row:port), told of a display that size while somebody looks but the window is closed
@@ -50,6 +53,7 @@
 #pragma once
 
 #include "native_console.h"
+#include "exec_pipe.h"
 #include "nodus_headless_abi.h"
 #include "nodus_shell_contract.h"
 #include "kernel_vulkan_runner.h"
@@ -65,7 +69,9 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <memory>
 #include <mutex>
+#include <random>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -100,6 +106,8 @@ struct Cron { std::string prefix; uint64_t engine = 0; std::string jobs; };
 struct LinkHost { std::string id, prefix; uint16_t port = 0; std::string key_file; bool routed = false; };
 struct LinkDial { std::string id, transport, host; uint16_t port = 0; std::string prefix, key_file; };
 
+inline constexpr const char* kTunerLink = "tuner";   // the link the start-up's tuner comes in by (--tune-first)
+
 struct Options {
     bool enabled = false;                 // --canvas given
     std::string canvas;
@@ -120,6 +128,8 @@ struct Options {
     std::string beside;                                               // the folder this program stands in
     std::vector<std::pair<std::string, std::string>> offer_workers;   // link id, the file naming the laws
     struct Tuning { std::string id, folder; int may_hold = 0, keep = 0, most = 0; };
+    std::string tune_folder;            // --tune-first
+    int tune_minutes = 0, tune_port = 0;
     std::vector<Tuning> offer_tunings;
     std::vector<std::string> share_graphs, share_samples;
     std::string fuse_itself, fuse_hold;
@@ -219,7 +229,7 @@ inline std::string json_string(const std::string& s) {
 // with run_canvas's message; the caller prints it and exits 2.
 inline bool parse(int argc, char** argv, Options& o) {
     static const std::set<std::string> kValued = {"--canvas", "--rate", "--ticks", "--acquire", "--compile-host", "--cron",
-        "--link-host", "--open-link", "--open-routed-link", "--keep-link", "--hub-offer", "--hub-cable", "--link-options", "--offer-worker", "--offer-rows", "--offer-tuning", "--fuse-itself", "--fuse-hold", "--rest-unwatched", "--watched-by", "--watched-display", "--serve-graph", "--share-graph", "--share-samples", "--view-graph", "--compile-python", "--turing-root", "--module-library-root", "--console-port", "--console-token-file",
+        "--link-host", "--open-link", "--open-routed-link", "--keep-link", "--hub-offer", "--hub-cable", "--link-options", "--offer-worker", "--offer-rows", "--offer-tuning", "--tune-first", "--fuse-itself", "--fuse-hold", "--rest-unwatched", "--watched-by", "--watched-display", "--serve-graph", "--share-graph", "--share-samples", "--view-graph", "--compile-python", "--turing-root", "--module-library-root", "--console-port", "--console-token-file",
         "--nodus-root", "--link-route-map", "--prebuilt-tools", "--row-library", "--port-shift"};
     static const std::set<std::string> kFlags = {"--compile-adopt", "--offscreen","--save-state-on-exit", "--new-canvas"};
     bool any = false;
@@ -291,6 +301,15 @@ inline bool parse(int argc, char** argv, Options& o) {
             if (hold < 0 || p[0].empty() || p[4].empty() || (p[2] != "keep" && p[2] != "report"))
                 throw std::invalid_argument("--offer-tuning expects ID:never|asked|program:keep|report:SECONDS:FOLDER, got '" + value + "'");
             o.offer_tunings.push_back({p[0], p[4], hold, p[2] == "keep", std::stoi(p[3])});
+        }
+        else if (name == "--tune-first") {
+            const auto p = detail::split_first(value, 2);
+            if (p.size() != 3 || !detail::digits(p[0]) || !detail::digits(p[1]) || p[2].empty() || std::stoull(p[0]) < 1 || std::stoull(p[0]) > 120 || std::stoull(p[1]) < 1 ||
+                std::stoull(p[1]) > 65535) throw std::invalid_argument("--tune-first expects MINUTES:PORT:FOLDER, got '" + value + "'");
+            o.tune_minutes = std::stoi(p[0]); o.tune_port = std::stoi(p[1]);
+            o.tune_folder = std::filesystem::absolute(p[2]).generic_string();
+            o.open_links.push_back({kTunerLink, "tuning", uint16_t(o.tune_port), o.tune_folder + "/tuner.key"});
+            o.offer_tunings.push_back({kTunerLink, o.tune_folder + "/graph", 1, 1, 30});
         }
         else if (name == "--fuse-itself") o.fuse_itself = value;
         else if (name == "--rest-unwatched") o.rest_unwatched += value + "\n";
@@ -425,6 +444,7 @@ public:
             if (o_.new_canvas && !std::filesystem::exists(o_.canvas)) {
                 if (!nodus_headless_save_file(g_, o_.canvas.c_str())) throw std::runtime_error("the new canvas could not be written: " + o_.canvas);
             }
+            if (o_.tune_minutes) make_tuner_key();
             if (!nodus_headless_load_file(g_, o_.canvas.c_str())) throw std::runtime_error("native load failed: " + o_.canvas);
             for (const auto& l : o_.open_links) {
                 int32_t state = 0;
@@ -473,8 +493,15 @@ public:
                 const auto builder = std::filesystem::path(o_.beside) / "nodus_row_build";
 #endif
                 char why[512]{};
-                if (nodus_headless_fuse_itself(g_, o_.fuse_itself.c_str(), builder.generic_string().c_str(), o_.fuse_hold.c_str(), why, sizeof(why)) < 0)
+                const int32_t keeper = nodus_headless_fuse_itself(g_, o_.fuse_itself.c_str(), builder.generic_string().c_str(), o_.fuse_hold.c_str(), why, sizeof(why));
+                if (keeper < 0)
                     throw std::runtime_error(std::string("the canvas cannot fuse itself: ") + why);
+                int32_t off = 0;
+                char place[512]{};
+                if (o_.tune_minutes && nodus_headless_get_module_paused(g_, keeper, &off) && !off && nodus_headless_place_of(g_, keeper, place, sizeof(place)) > 0) {
+                    keeper_ = place;                     // one that was switched off stays off
+                    let_fuse(false);
+                }
             }
             if (o_.serve_graph) {
                 char why[512]{};
@@ -498,6 +525,7 @@ public:
             for (const auto& v : o_.view_graphs)
                 if (!nodus_headless_view_graph(g_, v.id.c_str(), v.name.c_str(), v.period_ms))
                     throw std::runtime_error("the graph on link " + v.id + " could not be looked at");
+            if (o_.tune_minutes) call_tuner();
             clock_port_=nodus::shell::find_port(g_,nodus_shell_clock);
             gpu_port_=nodus::shell::find_port(g_,nodus_shell_gpu);
             if(gpu_port_) {
@@ -574,6 +602,7 @@ public:
             }
             if (!nodus_headless_step(g_, dt)) { std::fprintf(stderr, "nodus: native graph step failed\n"); failed_ = true; break; }
             ++ticks_;
+            if (tuner_) see_tuner();
             if (console_) console_->service();   // the console's views and ACTIONs, between steps
             const auto now = std::chrono::steady_clock::now();
             if (canvas_changed().load() && now >= save_after) { save(); save_after = now + std::chrono::seconds(2); }
@@ -592,6 +621,7 @@ public:
             if (!nodus_headless_detach_cron(prefix.c_str(), engine)) std::fprintf(stderr, "nodus: native cron detach refused: %s\n", prefix.c_str());
         for (const auto& [prefix, id] : attached_)
             if (!nodus_headless_detach_compile_host(prefix.c_str(), id)) std::fprintf(stderr, "nodus: native compile host detach refused: %s\n", prefix.c_str());
+        if (tuner_) { tuner_.reset(); let_fuse(true); }  // still at work: it ends with this program, and what it tried undoes itself
         if (canvas_changed().load() || o_.save_state_on_exit) {
             if(!save()&&o_.save_state_on_exit)failed_=true;
         }
@@ -666,9 +696,61 @@ private:
         std::fprintf(out_, "%s\n", s.str().c_str());
         std::fflush(out_);
     }
+    // The start-up's order (--tune-first): tuned first, then fused and compiled. The tuner is a program of its own that dials
+    // in; its end is the one sign that always comes, so that is what the rest waits for.
+    void make_tuner_key() {
+        std::filesystem::create_directories(o_.tune_folder + "/graph");
+        const std::string file = o_.tune_folder + "/tuner.key";
+        if (std::filesystem::exists(file)) return;
+        std::random_device random;
+        std::ofstream out(file, std::ios::binary);
+        for (int i = 0; i < 8; ++i) { const uint32_t v = random(); out.write(reinterpret_cast<const char*>(&v), sizeof(v)); }
+        if (!out) throw std::runtime_error("no key could be written for the tuner: " + file);
+    }
+    void let_fuse(bool on) {
+        if (keeper_.empty()) return;
+        NodusHeadlessGraph* at = nullptr;
+        const int32_t table = nodus_headless_find_place(g_, keeper_.c_str(), &at);
+        if (table < 0 || !nodus_headless_set_module_paused(at, table, on ? 0 : 1))
+            std::fprintf(stderr, "nodus: start-up: what fuses the graph could not be %s\n", on ? "started" : "held");
+    }
+    void call_tuner() {
+#if defined(_WIN32)
+        const auto program = std::filesystem::path(o_.beside) / "nodus_graph_solve.exe";
+#else
+        const auto program = std::filesystem::path(o_.beside) / "nodus_graph_solve";
+#endif
+        tuner_since_ = std::chrono::steady_clock::now();
+        tuner_ = std::make_unique<nodus::exec::Child>();
+        std::string why;
+        const auto root = std::filesystem::absolute(o_.nodus_root).generic_string();
+        const bool there = std::filesystem::exists(program);
+        if (there && tuner_->start({program.string(), {"--nodus-root=" + root, "--module-library-root=" + root + "/module_library", "--out=" + o_.tune_folder, "--keep",
+                                     "--minutes=" + std::to_string(o_.tune_minutes), "--within=" + std::to_string(o_.tune_minutes * 2 + 2), "--rate=" + std::to_string(int(o_.rate)),
+                                     "--keep-link=ws:127.0.0.1:" + std::to_string(o_.tune_port) + ":tuning:" + o_.tune_folder + "/tuner.key"}, o_.tune_folder, {}, {}}, why, true)) {
+            std::fprintf(stderr, "nodus: start-up: the tuner is called in, for %d minutes of search and %d in all; fusing waits for it\n", o_.tune_minutes, o_.tune_minutes * 2 + 2);
+            return;
+        }
+        std::fprintf(stderr, "nodus: start-up: no tuner (%s); on with the start\n", there ? why.c_str() : (program.string() + " is not there").c_str());
+        tuner_.reset();
+        let_fuse(true);
+    }
+    void see_tuner() {
+        if (tuner_->running()) return;
+        const auto took = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - tuner_since_).count();
+        std::fprintf(stderr, "nodus: start-up: the tuner ended after %lld s %s; now fusing\n", static_cast<long long>(took),
+                     tuner_->exit_code() == 0 ? "with an answer" : "without one, and the graph has its own settings");
+        tuner_.reset();
+        let_fuse(true);
+    }
+
+    // What fuses the graph is saved as it is meant to be, not as the wait for the tuner has it.
     bool save() {
         canvas_changed().store(false);
-        if(nodus_headless_save_file(g_,o_.canvas.c_str()))return true;
+        if (tuner_) let_fuse(true);
+        const bool saved = nodus_headless_save_file(g_,o_.canvas.c_str()) != 0;
+        if (tuner_) let_fuse(false);
+        if (saved) return true;
         std::fprintf(stderr,"nodus: native save failed: %s\n",o_.canvas.c_str());
         return false;
     }
@@ -685,6 +767,9 @@ private:
     FILE* out_ = nullptr;
     long long ticks_ = 0;
     bool failed_ = false;
+    std::unique_ptr<nodus::exec::Child> tuner_;          // while it is here (--tune-first)
+    std::chrono::steady_clock::time_point tuner_since_{};
+    std::string keeper_;                                 // the place of the table that fuses the graph, held until the tuner has ended
     std::vector<std::pair<LinkHost, int32_t>> links_;
     std::vector<std::pair<std::string, uint64_t>> attached_, scheduled_;
 };
