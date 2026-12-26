@@ -353,6 +353,14 @@ std::string fitted_chip(HouseBuild& h, const std::string& identity, const std::s
 // output. It waits until every input holds a packet.
 void lay_cabled_socket(HouseBuild& h, NodusHeadlessGraph* canvas, const std::string& identity, const MachineTable& design,
                        const studio::machines::FieldValuesSettings& values, int trash_table, const std::string& chip) {
+    const auto circuit = rocker_circuit(h, identity);   // on its machine's rear rocker, else always on
+    if (circuit) {
+        const auto name = identity + " mains";
+        const int mains = h.table(canvas, name);
+        h.table_class(canvas, mains, std::string("nodus.table-class.v1\nclass BoardMains\n") + kPowerBoardFields);
+        h.machine_power_board(canvas, mains, name, on_mains(), {});
+        if (!nodus_headless_set_module_empty_input(canvas, mains, 1)) throw std::runtime_error(identity + ": cannot clock its mains");
+    }
     const int t = h.table(canvas, identity);
     h.table_class(canvas, t, with_fields(design.class_text, kPowerBoardFields));
     std::string write_id, read_id, values_id, latch_id, break_id, if_id, end_id, returns_id;
@@ -397,7 +405,9 @@ void lay_cabled_socket(HouseBuild& h, NodusHeadlessGraph* canvas, const std::str
         !nodus_headless_set_row_state(canvas, t, write_row, w.bytes.data(), w.bytes.size()) ||
         !nodus_headless_set_row_state(canvas, t, read_row, r.bytes.data(), r.bytes.size()))
         throw std::runtime_error(identity + ": the cabled socket's feed rows refused their settings");
-    const Bytes power[] = {latch_settings(3, 1.0, 0.0, 1), flow_state("powered", 0), flow_state("boot", 1), flow_state({}, 1)};
+    // The latch sees its supply only when the board is asked, so one good reading is enough. A question asked in the dark
+    // is lost, as it is by any board that is off.
+    const Bytes power[] = {circuit ? latch_settings(0, 85., 60., 1) : latch_settings(3, 1.0, 0.0, 1), flow_state("powered", 0), flow_state("boot", 1), flow_state({}, 1)};
     for (int k = 0; k < 3; ++k)
         if (!nodus_headless_set_row_state(canvas, t, latch_row + k, power[k].data(), power[k].size()))
             throw std::runtime_error(identity + ": the power board refused its settings");

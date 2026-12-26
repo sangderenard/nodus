@@ -195,6 +195,7 @@ struct Row {
 struct Layout {
     int inputs = 0, outputs = 0;      // an Input row of `inputs` contacts first, an Output row of `outputs` last
     std::vector<Row> bios, work;
+    std::vector<Row> dark;            // rows that run without power too, above the break: they read `powered` themselves
     std::optional<bool> rocker;       // on the mains behind a rear rocker, which starts closed or open; none: always on
 };
 // The power latch of a compute board: always on (the rack's boards are fed from the rack itself).
@@ -231,6 +232,7 @@ int lay(HouseBuild& h, NodusHeadlessGraph* g, int table, const Layout& spec) {
     std::vector<Row> rows;
     if (spec.rocker) rows.push_back({"power_switch", switch_settings(*spec.rocker)});
     rows.push_back({"power_latch", spec.rocker ? on_mains() : board_latch()});
+    for (const auto& r : spec.dark) rows.push_back(r);
     rows.push_back(flow(h, "flow_break", "powered", 0));
     rows.push_back(flow(h, "flow_if", "boot", 1));
     for (const auto& r : spec.bios) rows.push_back(r);
@@ -254,6 +256,7 @@ int lay(HouseBuild& h, NodusHeadlessGraph* g, int table, const Layout& spec) {
         if (!rows[i].settings.empty() &&
             !nodus_headless_set_row_state(g, table, base + static_cast<int>(i), rows[i].settings.data(), rows[i].settings.size()))
             throw std::runtime_error("The row " + rows[i].tool + " refused its settings");
+    if (!spec.dark.empty()) return base + (spec.rocker ? 2 : 1);   // the first of them
     return base + (spec.rocker ? 5 : 4) + static_cast<int>(spec.bios.size());
 }
 
@@ -1313,7 +1316,9 @@ Receiver lay_receiver(HouseBuild& h, NodusHeadlessGraph* parent, const std::stri
         return r;
     }
     Layout spec;
-    spec.work.push_back({"pixel_hold", {}});
+    // The panel is dark without power, so its row runs above the break: it shows black when the supply goes.
+    spec.dark.push_back({"pixel_hold", {}});
+    if (const auto circuit = rocker_circuit(h, name + " screen input")) spec.rocker = circuit->closed;
     int first = 0;
     const int table = board(h, canvas, name + " screen input", cls("ScreenInput"), spec, &first);
     port_in(canvas, "dvi_in", table, pin(first, 0), tensor_fifo(2));

@@ -163,31 +163,15 @@ void refresh(const Machine& m) {
     if (m.parent && m.holder >= 0) nodus_headless_row_canvas(m.parent, m.holder, 0);
 }
 
-// Find the named physical supply socket laid on this board's power machine by build_power.
-// The canvas port stays with the power machine when the house is saved or the builder resumes a stage.
-std::optional<std::string> mains_source(HouseBuild& h,NodusHeadlessGraph* graph,const std::string& port) {
-    for (int table=0;table<nodus_headless_get_module_count(graph);++table)
-        for (int row=0;row<nodus_headless_get_module_row_count(graph,table);++row)
-            if (auto* nested=nodus_headless_row_canvas(graph,table,row)) {
-                for (int k=0;k<nodus_headless_canvas_port_count(nested);++k) {
-                    char name[512]{};
-                    int direction{},contact{},up{};
-                    if (nodus_headless_canvas_port_at(nested,k,name,sizeof(name),&direction,&contact,&up) &&
-                        direction==GP_CANVAS_PORT_OUT && port==name) return h.identity(graph,table);
-                }
-                if (const auto source=mains_source(h,nested,port)) return source;
-            }
-    return {};
-}
 // The mains of `board`'s machine to the power board of the table `name`: to its switch when it has one, and from there to
 // its latch; else to the latch.
 void wire_mains(HouseBuild& h, const std::string& board, const std::string& name, bool rocker) {
     const auto port=studio::machines::HousePowerDelivery::port_for(board);
-    const auto source=mains_source(h,h.top,port);
-    if (!source) throw std::runtime_error(board+": no placed mains supply");
+    const auto source=mains_source(h,board);
+    if (source.empty()) throw std::runtime_error(board+": no placed mains supply");
     const auto place="@"+name;
     const std::string volts="bytes "+std::to_string(sizeof(double))+" slots 2 keep 2";
-    h.cable("@"+*source+".*:"+port+" > "+place+(rocker?".power_switch:line":".power_latch:supply"),volts);
+    h.cable("@"+source+".*:"+port+" > "+place+(rocker?".power_switch:line":".power_latch:supply"),volts);
     if (rocker) h.cable(place+".power_switch:load > "+place+".power_latch:supply",volts+" empty skip");
 }
 // The power board of `table` on the mains of `board`'s machine. That machine's rear rocker, when it has one, is a contact
@@ -1126,7 +1110,7 @@ void lay_player_controls(HouseBuild& h) {
         const auto transmitter=machine_of(h,h.house,owner_of(mast));
         const int table=h.table(transmitter.canvas,mast);
         h.table_class(transmitter.canvas,table,classed("RadioBroadcast"));
-        h.power_board(transmitter.canvas,table,always_on(),{});
+        h.machine_power_board(transmitter.canvas,table,mast,always_on(),{});
         const int row=h.row(transmitter.canvas,table,"radio_broadcast");
         if (!nodus_headless_set_port_empty(transmitter.canvas,table,contact(row,0),nodus::kPortEmptyWait) ||
             !nodus_headless_set_port_empty(transmitter.canvas,table,contact(row,1),nodus::kPortEmptyWait) ||

@@ -26,6 +26,7 @@ struct CardAnswer {
 
 // Pins: 0 asks in (CardAsk), 1 answers out (CardAnswer), then the card's inputs out and its results in
 // (one-value f64 tensors). One question is on the card at a time; the others wait in order.
+// Last the card's power good line (int32, optional): while it is 0 nothing is asked, and the question the card had is put again.
 // The row "card_asker", made with no arguments; its settings are the card's input and output counts (default 1, 1),
 // in the row's own format (magic 'HCAK', version 1) for whoever lays the row.
 struct CardAskerSettings {

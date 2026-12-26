@@ -1147,7 +1147,7 @@ void lay_photo_rack(HouseBuild& h, const std::string& board) {
     const double crystal = board_crystal(h, board);
     if (timing.empty() || !(crystal > 0.)) throw std::runtime_error(board + ": no timing-card product or fitted crystal");
     h.table_class(canvas, table, timed_class(h, timing, std::string("nodus.table-class.v1\nclass PhotoRack\n") + kPowerBoardFields));
-    h.power_board(canvas, table, always_on(), {});
+    h.machine_power_board(canvas, table, board, always_on(), {});
     lay_timing_card(h, canvas, table, timing, "dt", crystal);
     h.row(canvas, table, "photo_sync", saved(sync));
 }
@@ -1214,7 +1214,7 @@ void lay_photo_desk(HouseBuild& h) {
     const double crystal = board_crystal(h, board);
     if (timing.empty() || !(crystal > 0.)) throw std::runtime_error(board + ": no timing-card product or fitted crystal");
     h.table_class(canvas, table, timed_class(h, timing, std::string("nodus.table-class.v1\nclass PhotoDesk\n") + kPowerBoardFields));
-    h.power_board(canvas, table, always_on(), {});
+    h.machine_power_board(canvas, table, board, always_on(), {});
     lay_timing_card(h, canvas, table, timing, "dt", crystal);
     h.row(canvas, table, "photo_desk", saved(desk));
 
@@ -1230,7 +1230,7 @@ void lay_photo_desk(HouseBuild& h) {
     // The album is a table of its own in the same machine, run on its own: the disk keeps nobody waiting.
     const int album = h.table(canvas, board + " album");
     h.table_class(canvas, album, std::string("nodus.table-class.v1\nclass PhotoAlbum\n") + kPowerBoardFields);
-    h.power_board(canvas, album, always_on(), {});
+    h.machine_power_board(canvas, album, board + " album", always_on(), {});
     const auto folder = (h.home / "photos").u8string();
     h.row(canvas, album, "photo_album", saved(PhotoAlbumSettings{{folder.begin(), folder.end()}}));
     if (!nodus_headless_set_module_exec_mode(canvas, album, 3)) throw std::runtime_error("Cannot run the photo album on its own");
@@ -1515,6 +1515,7 @@ void lay_control_desk(HouseBuild& h) {
         const auto* bytes=reinterpret_cast<const std::uint8_t*>(&packet);
         face.native_packet.assign(bytes,bytes+sizeof(packet));
     };
+    const auto circuits=rocker_circuits(h);
     const auto action_index=[](const auto& names,const std::string& action) {
         const auto found=std::ranges::find(names,action);
         return found==names.end()?-1:int(found-names.begin());
@@ -1564,8 +1565,10 @@ void lay_control_desk(HouseBuild& h) {
         } else if (machine=="power") {
             // A rear rocker: a press moves the contact on its machine's power board.
             const auto board=rocker_board(h,owner);
-            if(board.empty() || drag)continue;
-            route(face,"@"+board+".power_switch:paddle",std::int32_t(1));
+            const bool circuit=std::ranges::find(circuits,owner,&RockerCircuit::owner)!=circuits.end();
+            if((board.empty() && !circuit) || drag)continue;
+            // Some boards of a circuit are laid later: wire_rocker_circuits runs its cable.
+            route(face,circuit ? "rocker "+owner : "@"+board+".power_switch:paddle",std::int32_t(1));
         } else if (machine=="blueprint" && !blueprint.empty()) {
             const int code=action_index(blueprint_actions,action);
             if(code<0)continue;
@@ -1632,8 +1635,10 @@ void lay_control_desk(HouseBuild& h) {
     }
     for (std::size_t k=0;k<native_targets.size();++k) {
         const int size=desk.native_outputs[k];
+        const auto output="@Control desk.control_desk:"+std::to_string(desk.boards+3+int(k));
+        if (native_targets[k].starts_with("rocker ")) { h.paddles[native_targets[k].substr(7)]=output; continue; }
         const auto wire=size<0 ? "bytes 8 slots 8 type abstract-tensor dtype 16" : "bytes "+std::to_string(size)+" slots 8";
-        h.cable("@Control desk.control_desk:"+std::to_string(desk.boards+3+int(k))+" > "+native_targets[k],wire);
+        h.cable(output+" > "+native_targets[k],wire);
     }
     if (!walker.empty()) {
         if (!desk.faces.empty()) {
@@ -1691,6 +1696,10 @@ void lay_edit_asker(HouseBuild& h) {
     h.table_class(h.house, table, std::string("nodus.table-class.v1\nclass RoomEditAsker\n") + kPowerBoardFields);
     h.power_board(h.house, table, always_on(), {});
     const int row = h.row(h.house, table, "card_asker", saved(studio::machines::CardAskerSettings{inputs, outputs}));
+    // A card on its machine's rear rocker tells the asker when it is on: a question waits for it, and is not lost.
+    if (rocker_circuit(h, clearance))
+        h.cable("@" + clearance + " mains.power_latch:power_good > @Room edit asker.card_asker:card power",
+                "bytes " + std::to_string(sizeof(std::int32_t)) + " slots 2 keep 2 empty skip");
     if (lays_wall_press(h)) {
         // The wall press asks it. Its numbers go to the card by place, so the card's contacts must be the ones it means.
         constexpr const char* asks[]{"previous", "direction", "speed", "elapsed", "inward", "forward", "soil_start", "cavity",

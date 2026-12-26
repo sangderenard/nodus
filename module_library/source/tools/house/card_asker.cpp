@@ -40,10 +40,11 @@ public:
         results_.assign(std::size_t(outputs_), {});
         return true;
     }
-    int32_t row_port_count() const override { return 2 + inputs_ + outputs_; }
+    int32_t row_port_count() const override { return 3 + inputs_ + outputs_; }
     ToolRowPort row_port(int32_t pin) const override {
         if (pin == 0) return {ToolPortKind::Argument, 0.f, .1f, "ask", sizeof(CardAsk)};
         if (pin == 1) return {ToolPortKind::Return, 1.f, .1f, "answer", sizeof(CardAnswer)};
+        if (pin == 2 + inputs_ + outputs_) return {ToolPortKind::Argument, 0.f, .95f, "card power", sizeof(std::int32_t)};
         const bool out = pin - 2 < inputs_;
         return {out ? ToolPortKind::Return : ToolPortKind::Argument, out ? 1.f : 0.f, .2f + .02f * float(pin),
                 out ? "card input" : "card result", sizeof(std::uint64_t)};
@@ -55,6 +56,13 @@ public:
         std::size_t used{};
         for (CardAsk ask{}; ports.consume(ports.host, 0, &ask, sizeof(ask), &used);)
             if (used == sizeof(ask)) waiting_.push_back(ask);
+        // The card's power good line, where it has one. A question the card was given and could not answer before it went
+        // off is put again when it is back.
+        for (std::int32_t good{}; ports.consume(ports.host, 2 + inputs_ + outputs_, &good, sizeof(good), &used);) {
+            if (used != sizeof(good)) continue;
+            powered_ = good != 0;
+            if (!powered_ && on_card_) { waiting_.push_front(*on_card_); on_card_.reset(); }
+        }
         for (int r = 0; r < outputs_; ++r)
             for (std::uint64_t packet{}; ports.consume(ports.host, 2 + inputs_ + r, &packet, sizeof(packet), &used);) {
                 if (used != sizeof(packet) || !packet) continue;
@@ -72,7 +80,7 @@ public:
             if (ports.can_publish(ports.host, 1, 1) && ports.publish(ports.host, 1, &answer, sizeof(answer)))
                 on_card_.reset();
         }
-        if (!on_card_ && !waiting_.empty()) {
+        if (!on_card_ && powered_ && !waiting_.empty()) {
             const auto ask = waiting_.front();
             for (int i = 0; i < inputs_; ++i) {
                 const std::uint64_t shape[1]{1};
@@ -94,6 +102,7 @@ private:
     int inputs_{1}, outputs_{1};
     std::deque<CardAsk> waiting_;
     std::optional<CardAsk> on_card_;
+    bool powered_{true};
     std::vector<std::deque<double>> results_;
 };
 
