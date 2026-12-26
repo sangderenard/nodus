@@ -218,12 +218,12 @@ of its search, the graph had its own settings, delivered as before, and no child
    three pairs, well clear of the readings' own noise. Four groups of states are bred apart; worse ones are let in now and
    then (temperature), what was learnt long ago counts for less (decay), and a group that gets nowhere starts again. When
    the two readings around a candidate disagree enough to make the pair unreliable, the tuner measures it again.
-5. **Shed.** What the best state does not need is taken back out of it, in a quarter of the search's time at most.
-6. **Eight more pairs** against the untouched graph say what it is worth, sixteen when eight cannot settle it. Under 5 %, or under three times its own doubt,
-   the graph is left alone.
-7. **Is the result as good?** A graph whose answers depend on time brings a check of its own. The sound network is listened
+5. **Confirmation.** Eight pairs measure the complete configuration selected by the search against the untouched
+   graph, with sixteen when eight cannot settle it. A gain must reach 5% and three times its uncertainty for the tuner
+   to take that configuration to the running graph.
+6. **Is the result as good?** A graph whose answers depend on time brings a check of its own. The sound network is listened
    to on the copy, with and without the change. This is done by the test programs; the instance has no such check yet.
-8. **The patient.** Four turns without and with the change on the running graph. A trial undoes itself after so many ticks
+7. **The patient.** Four turns without and with the change on the running graph. A trial undoes itself after so many ticks
    even if the tuner is gone. It has to be better in all four, by at least 5 % of its cost, and to save at least a hundredth of the
    time from one tick to the next: a graph with next to nothing to do is left alone. A window in which somebody else had the edge
    meter begin again counts only a part of the packets, and is thrown away. How late results are is judged against the graph

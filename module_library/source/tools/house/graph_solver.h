@@ -522,8 +522,9 @@ public:
             } else again_ = 0;
             // The most a pair can gain is all of the cost, so the most it can lose is as much: one reading that stalled
             // does not outweigh all the others.
+            const int measured_offer = offer_;
             if (open_) pair(std::min(1., (trial_cost_ - (before > 0 ? (before + m.cost) / 2 : m.cost)) / m.cost));
-            if (!done_) now_ = Now::candidate;
+            if (!done_ && measured_offer == offer_) now_ = Now::candidate;
             return;
         }
         // Traffic has its lulls: a state that looks much faster is not turned down for one of them.
@@ -550,8 +551,7 @@ public:
         open_ = true;
         now_ = Now::reference;
     }
-    // The time is up. The best first sheds what it does not need: groups of its settings are taken back, and stay so when
-    // it is no slower without them. Then it is measured against the untouched graph, `pairs` times.
+    // Confirm the exact best configuration from the search against the untouched graph.
     void finish() {
         if (ending_) return;
         // A state that is ahead and only waits to be sure of it is settled first: that is a few pairs, not a search.
@@ -561,17 +561,12 @@ public:
         }
         wanted_ = false;
         ending_ = true;
+        job_ = Job::finish;
+        ++offer_;
         drop();
-        std::map<Setting, std::vector<int>> alike;
-        for (const auto& [t, s] : best_) alike[s].push_back(t);
-        // The many light ones first, nine tenths at a time.
-        for (auto& [s, on] : alike)
-            for (heaviest(on); !on.empty();) {
-                const auto from = std::ptrdiff_t(on.size() / 10);
-                shed_.emplace_back(on.begin() + from, on.end());
-                on.resize(std::size_t(from));
-            }
-        shed();
+        trying_ = {best_, 0, {}};
+        now_ = Now::reference;
+        done_ = best_.empty();
     }
     bool finishing() const { return ending_ || wanted_; }
     bool done() const { return done_; }
@@ -596,11 +591,11 @@ public:
 
 private:
     enum class Now { reference, candidate };
-    enum class Job { breed, shed, finish };
+    enum class Job { breed, finish };
     struct Move { State state; int kind; std::vector<int> on; };
     struct One { State state; double fit; double looks; };  // fit: the logarithm of its cost over the best's; looks fade
     struct Island { std::vector<One> members; std::deque<Move> queue; std::deque<State> arrivals; int idle = 0; };
-    static constexpr int pairs = 8, looks = 7, patience = 60, sheds = 160;
+    static constexpr int pairs = 8, looks = 7, patience = 60;
     static constexpr double fades = .95;                    // what a reading still counts for after each turn of its island
     std::vector<Candidate> tables_;
     std::vector<int> order_, holders_;
@@ -623,8 +618,6 @@ private:
     Now now_ = Now::reference;
     bool open_{}, done_{}, ending_{};
     bool wanted_{};          // the end was asked for while a state was ahead
-    std::deque<std::vector<int>> shed_;
-    int shed_until_{};
     double last_{}, trial_cost_{}, gain_{}, doubt_{};
     std::vector<double> differences_;
     std::deque<double> drift_;
@@ -744,13 +737,6 @@ private:
             }
             return;
         }
-        if (job_ == Job::shed) {
-            // A hundredth slower is no slower, for one setting less to trust.
-            const double spread = std::max(n > 1 ? e : 0, noise() * 1.22 / std::sqrt(double(n)));
-            if (m > .01 + 2 * spread || n >= 6) settle(m < .01);
-            else if (n >= 3 && m < .01 - spread) settle(true);
-            return;
-        }
         // Few differences understate their own spread: it is never taken as less than the readings' noise.
         e = std::max(e > 1e8 ? 0 : e, noise() * 1.22 / std::sqrt(double(n)));
         // It may be the new best: that takes three differences at the least, and to be well clear of chance.
@@ -764,36 +750,22 @@ private:
     void drop() { open_ = false; lulls_ = 0; differences_.clear(); last_ = 0; }
     void compared(bool retained, const std::string& reason) {
         decision_ = Decision{offer_, trying_.state, against(),
-                             job_ == Job::finish ? "confirmation" : job_ == Job::shed ? "simplification" : "search",
+                             job_ == Job::finish ? "confirmation" : "search",
                              retained, reason, differences_};
     }
     void settle(bool yes, const std::string& failure = {}) {
         compared(yes, !failure.empty() ? failure :
-                 job_ == Job::shed ? (yes ? "fewer settings with comparable cost" : "removing settings increased cost") :
                  yes ? "paired gains cleared search uncertainty" : "paired gains did not clear search uncertainty");
         double m = 0, e = 0;
         if (!differences_.empty()) mean(differences_, m, e);
         const int seen = int(differences_.size());
-        const auto job = job_;
-        if (job == Job::finish) { why_ = why_.empty() ? "not sound" : why_; done_ = true; gain_ = 0; best_.clear(); return; }
+        if (job_ == Job::finish) { why_ = why_.empty() ? "not sound" : why_; done_ = true; gain_ = 0; best_.clear(); return; }
         ++tried_;
         const bool from_sweep = std::exchange(trying_sweep_, false);
         if (from_sweep && lost_sweep_measurements_ >= 3) ++unmeasured_in_sweep_;
         lulls_ = 0;
         open_ = false;
         differences_.clear();
-        if (job == Job::shed) {
-            if (yes) best_ = trying_.state;
-            else if (trying_.on.size() > 1) {
-                auto [one, other] = halves(trying_.on);
-                shed_.push_back(std::move(one));
-                shed_.push_back(std::move(other));
-            }
-            const double stands = yes ? 0 : last_;   // the best's own reading, when it is still the best
-            shed();
-            if (job_ == Job::shed && stands > 0) { last_ = stands; now_ = Now::candidate; }
-            return;
-        }
         auto& i = island_[at_];
         for (auto& x : i.members) x.looks *= fades;
         const double fit = std::log1p(std::max(m, -.95));
@@ -833,27 +805,6 @@ private:
         last_ = stands;
         now_ = stands > 0 ? Now::candidate : Now::reference;
         if (wanted_) finish();
-    }
-    void shed() {
-        if (!shed_until_) shed_until_ = windows_ + std::clamp(windows_ / 4, 12, sheds);   // a quarter of what the search took
-        while (!shed_.empty() && windows_ < shed_until_) {
-            Move m{best_, 0, std::move(shed_.front())};
-            shed_.pop_front();
-            for (const int t : m.on) m.state.erase(t);
-            if (m.state.empty() || m.state == best_) { if (m.on.size() > 1) { auto [one, other] = halves(m.on); shed_.push_back(std::move(one)); shed_.push_back(std::move(other)); } continue; }
-            job_ = Job::shed;
-            ++offer_;
-            trying_ = std::move(m);
-            last_ = 0;
-            now_ = Now::reference;
-            return;
-        }
-        job_ = Job::finish;
-        ++offer_;
-        drop();
-        trying_ = {best_, 0, {}};
-        now_ = Now::reference;
-        done_ = best_.empty();
     }
     int some(const std::vector<int>& of) {
         double all = 0;
