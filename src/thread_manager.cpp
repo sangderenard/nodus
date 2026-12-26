@@ -1126,6 +1126,7 @@ void ThreadManager::run_loop() {
 
         const bool preserve_free = free_request_matches(req) && !free_tables_have_pending_ops(req);
         if (!preserve_free) stop_free_workers();
+        if (req.root_table) gp_table_meter_begin_tick(req.root_table);   // before the clock's tick wakes anybody
         frames_->add(req.dt);
         // The house clock measures elapsed time each tick. Recreating Free workers on
         // that change destroys thread-owned resources, including the raster's window.

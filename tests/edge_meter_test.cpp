@@ -197,6 +197,16 @@ void what_became_of_them() {
     while (take(1)) {}
     look();
     CHECK(took >= 2 && m[1].reads <= took && m[1].reads >= 2 && (m[1].flags & GP_META_FLAG_READERS));
+    // A packet that comes after a tick's end and is taken as the next one starts has waited a tick; one that comes and goes
+    // within a tick has not.
+    while (take(0)) {}
+    look();
+    const auto lay = [&](bool between) { const auto was = m[0].occupancy_sum; if (between) CHECK(send(0)); gp_table_meter_begin_tick(t); if (!between) CHECK(send(0)); CHECK(take(0)); look(); return m[0].occupancy_sum - was; };
+    CHECK(lay(true) == 1 && lay(false) == 0 && lay(true) == 1 && !m[0].occupancy);
+    CHECK(send(0)); look();
+    const auto lying = m[0].occupancy_sum;
+    gp_table_meter_begin_tick(t);
+    CHECK(gp_table_meter_read(t, m, 2) == 2 && m[0].occupancy_sum == lying);      // counted at the end already
     CHECK(gp_table_meter_edges(t, 0) == 0 && gp_table_get_meta_group_count(t) == 0);
     send(0);
     CHECK(gp_table_meter_edges(t, 1) == 2);

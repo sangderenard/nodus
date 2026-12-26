@@ -113,7 +113,8 @@ enum class Op : uint32_t {
     // Root hook: a copy of this whole instance as a process of its own (nodus_headless_copy_instance). text = lines: its
     // name, its folder, the checkout, the row builder, the host program (may be empty when a = 0), then arguments for the
     // host, one a line. a = 1 starts it as a child, 0 only writes it; b = 1 uses the libraries as they are built here, 0
-    // builds each again from its recorded source. value = 1. a = -1 changes nothing: value = how many copies there are.
+    // builds each again from its recorded source; 2 is as 1, but of the state alone (a = 0): the folder gets copy.canvas and
+    // start.args, no link is hosted, and the same name may be asked for again. value = 1. a = -1 changes nothing: value = how many copies there are.
     // After the result, UTF-8 text: why it was refused; for a = -1 a line a copy: name, stage, libraries, done, built
     // from source, child, process id, link port, graph seen, and why it was refused.
     CopyInstance = 23,
@@ -151,6 +152,20 @@ enum class Op : uint32_t {
     // b = 2: text = the name this instance gives a linked one, data = that one's answer. b = 3: nothing but the result.
     // For both, value = the columns wanted of linked instances now, 0 when nobody is looking.
     EdgeSamples = 26,
+    // Root hook: this whole instance as a kit another one lays as a child of its own (graph_tuning.h).
+    //   a = 0  text: a folder of this instance's to write its state in on the way. value 1: it is being written.
+    //   a = 1  value = how many pieces it has, 0 while it is not ready. After the result, UTF-8 lines: the machine it is
+    //          for, then a line a piece: bytes, hash, name. The first is the state (its files, one after another), the others row libraries.
+    //   a = 2  row = the piece, b = the part of it (graph_tuning::kPartBytes). value = its parts; after the result, that part.
+    //   a = 3  the kit was taken: it is forgotten here. value 1.
+    // After a refusal, UTF-8 text: why.
+    InstanceKit = 27,
+    // Root hook. The graph stands still for a = seconds (graph_tuning::kLongestLease at most; 0 lets it go on now), but for its links and
+    // what has the word on it. text = the link whose tuning row asks (nodus_headless_offer_tuning); refused without one. Asked again it
+    // lasts from then on. A save lets it go on first. value = the seconds.
+    Hold = 28,
+    // What a tuner found, text. For the row that offers the tuning (tune_offer.cpp), which answers it; the canvas refuses it.
+    Findings = 29,
     // Root hook. Is somebody looking at this graph? value = the milliseconds the last look still counts, 0 when nobody is.
     // b = 1: does somebody who looks here themselves, not through a linked instance, look at the linked instance named by the
     // text's one line "feed <name>"? b = 0: at this graph, whoever it is; and then text = lines "rest <table>" and "by <table>", tables of the top canvas. a = 1 pauses the first ones that run, 2 has those in

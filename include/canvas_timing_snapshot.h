@@ -19,6 +19,7 @@ enum TimingSnapshotFlag : uint32_t {
     timing_kits = 16, // this instance's kits follow everything else (TimingKit)
     timing_copies = 32, // the copies of this whole instance follow the kits (TimingCopy)
     timing_units = 64, // the tables that stand for others, compiled into one row, follow the copies (TimingUnit)
+    timing_loan = 256,  // which of the meter's loans the readings belong to ends the record (a request with row = 2)
     timing_fusing = 128, // the tables being compiled into one row follow the units (TimingFusing)
     timing_readings = 4, // the edge meter's readings follow the wires (a request with b = 1, while the meter runs)
 };
@@ -81,7 +82,7 @@ static_assert(sizeof(TimingWire) == 28);
 // NHT1's bytes carry them after the wires when its header says timing_readings: for each edge, then each wire, a
 // PathRecord; then each canvas's meter time (u64), the wires', the observation's (u64), one tensor's and one clock read's (f64).
 // Of what was written, `reads` were taken by the slowest reader and `dropped` were overwritten before it took them; the rest
-// waits. Where nobody reads (`unread`) nothing is taken and nothing waits. `occupancy_sum` over reads + dropped is how many
+// waits, looked at as a tick ends and as the next one starts. Where nobody reads (`unread`) nothing is taken and nothing waits. `occupancy_sum` over reads + dropped is how many
 // ticks a packet lay there, whichever way it left.
 struct PathReading {
     uint64_t feeds = 0, writes = 0, reads = 0, bytes = 0, refused = 0, dropped = 0, occupancy_sum = 0, full_ticks = 0;
@@ -178,6 +179,7 @@ struct TimingSnapshot {
     TimingFusing fusing;              // with timing_fusing, after the units; the flag follows whether it says anything
     uint64_t ticks = 0;        // with timing_clock: this graph's ticks, and the root table whose request this answers
     int32_t asked_by = -1;
+    uint64_t loan = 0;         // with timing_loan: counts of two loans both begin at zero, so they are not each other's difference
 };
 
 // A table/row is addressed by the canvas ordinal and its local index. Check the record association
@@ -245,8 +247,8 @@ inline std::vector<double> measuring_ns(const TimingSnapshot& s) {
     return own;
 }
 
-inline std::vector<uint8_t> timing_request(uint64_t tag, bool enable_measurement = false, bool readings = false, bool clock = false) {
-    return request(Op::TimingSnapshot, tag, -1, clock ? 1 : -1, enable_measurement ? 1 : 0, readings ? 1 : -1, "", nullptr, 0);
+inline std::vector<uint8_t> timing_request(uint64_t tag, bool enable_measurement = false, bool readings = false, bool clock = false, bool loan = false) {
+    return request(Op::TimingSnapshot, tag, -1, clock ? 1 : loan ? 2 : -1, enable_measurement ? 1 : 0, readings ? 1 : -1, "", nullptr, 0);
 }
 
 inline bool is_timing_request(const RequestHead& head) {
@@ -364,6 +366,7 @@ inline bool encode_timing_snapshot(const Result& result, const TimingSnapshot& s
         for (const auto& t : f.members) append(encoded, t);
         append(encoded, f.now);
     }
+    if (h.flags & timing_loan) append(encoded, snapshot.loan);
     bytes = std::move(encoded);
     return true;
 }
@@ -393,7 +396,7 @@ inline bool decode_timing_snapshot(const uint8_t* bytes, size_t length, Result& 
     const size_t clock = h.flags & timing_clock ? 16 : 0;
     if (h.flags & timing_readings) {
         const size_t needed = (next.edges.size() + next.wires.size()) * sizeof(PathRecord) + next.canvases.size() * 8 + 32 + clock;
-        if (h.flags & (timing_kits | timing_copies | timing_units | timing_fusing) ? r.remaining() < needed : r.remaining() != needed) return false;
+        if (h.flags & (timing_kits | timing_copies | timing_units | timing_fusing | timing_loan) ? r.remaining() < needed : r.remaining() != needed) return false;
         for (size_t i = 0; i < next.edges.size() + next.wires.size(); ++i) {
             PathRecord record;
             if (!r.read(record)) return false;
@@ -466,6 +469,7 @@ inline bool decode_timing_snapshot(const uint8_t* bytes, size_t length, Result& 
             if (!r.read(t) || t.canvas < 0 || uint32_t(t.canvas) >= h.canvases || t.module < 0 || uint32_t(t.module) >= next.canvases[size_t(t.canvas)].module_count) return false;
         if (!r.text(f.now, bytes_now)) return false;
     }
+    if ((h.flags & timing_loan) && !r.read(next.loan)) return false;
     if (r.remaining() || !valid_timing_topology(next)) return false;
     result = reply;
     snapshot = std::move(next);

@@ -9,6 +9,7 @@
 #include "row_batch.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <deque>
@@ -107,7 +108,7 @@ template<class Windows> Usual usual(const Windows& windows) {
 // side by side are late together, not one after the other. A loop is gone round once.
 inline std::vector<double> lateness(const Reading& r, const std::vector<double>& waits) {
     std::vector<std::vector<std::size_t>> in(r.tables.size());
-    for (std::size_t i = 0; i < r.paths.size(); ++i) in[std::size_t(r.paths[i].b)].push_back(i);
+    for (std::size_t i = 0; i < r.paths.size(); ++i) if (r.paths[i].r.reads) in[std::size_t(r.paths[i].b)].push_back(i);   // nothing comes late over a path that carried nothing
     std::vector<double> far(r.tables.size());
     std::vector<char> seen(r.tables.size());                // 1: on the way being walked, 2: known
     for (std::size_t start = 0; start < in.size(); ++start) {
@@ -128,7 +129,8 @@ inline std::vector<double> lateness(const Reading& r, const std::vector<double>&
 // How fresh what the graph's ends get is, as a share: 1 while it comes within its due date, and the due date over the
 // lateness past that. An end is a table nothing leaves from. Its due date is the one given for it, else the time between
 // two of its packets: what is less late than that is still the newest there is when it is used. Ends count alike, so a
-// branch nobody waits for says so by a longer due date and not by being left out.
+// branch nobody waits for says so by a longer due date and not by being left out. One that got fewer than `enough` packets
+// counts by the share it got, unless it has a date of its own: a link that carried two answers is no witness that all is on time.
 //
 // Ticks are ticks and time is time, and each is a contract of its own (the owner, 2026-12-25). In ticks `late_tick`,
 // `due_tick` and `behind` stay as they are. In time a tick of lateness is as long as a tick now is, one that is due as
@@ -142,17 +144,17 @@ inline double freshness(const Reading& r, const std::vector<double>& waits, cons
         if (p.r.reads) leaves[std::size_t(p.a)] = 1;
         most[std::size_t(p.b)] = std::max(most[std::size_t(p.b)], double(p.r.reads));
     }
-    double sum = 0;
-    int ends = 0;
+    double sum = 0, ends = 0;
     for (std::size_t t = 0; t < r.tables.size(); ++t) {
         if (leaves[t] || most[t] <= 0) continue;
         const auto given = due.find(int(t));
         const double within = given != due.end() ? given->second : due_tick * std::max(1., r.ticks / most[t]);
         const double is = late_tick * late[t] + behind;
-        sum += is <= within ? 1 : within / is;
-        ++ends;
+        const double counts = given != due.end() ? 1 : std::min(1., most[t] / enough);
+        sum += counts * (is <= within ? 1 : within / is);
+        ends += counts;
     }
-    return ends ? sum / ends : 1;
+    return ends > 0 ? sum / ends : 1;
 }
 inline Measure judge(const Reading& now, const Usual& before, const State& state) {
     Measure m;
@@ -345,6 +347,29 @@ inline std::string broken(const Usual& before, const Usual& now) {
         if (double(p.r.refused) / now.all.ticks > 1.5 * before.refused[i] + .2)
             return now.all.tables[std::size_t(p.a)].name + " -> " + now.all.tables[std::size_t(p.b)].name;
     }
+    return {};
+}
+
+// Why a copy is no copy, or nothing: it has to have the graph's own tables, and every path of the graph's own has to carry about
+// as many packets a tick there. What is learnt on one that does not is worth nothing here. Links to other instances are not in a
+// copy: a path the graph has and the copy has not matters by what it carries.
+inline std::string unlike(const Reading& graph, const Reading& copy) {
+    if (graph.ticks <= 0 || copy.ticks <= 0) return "no ticks";
+    const auto own = [](const Reading& r) { std::size_t n = 0; while (n < r.tables.size() && !r.tables[n].inst) ++n; return n; };
+    if (own(graph) != own(copy)) return "it has " + std::to_string(own(copy)) + " tables and not " + std::to_string(own(graph));
+    for (std::size_t t = 0; t < own(graph); ++t)
+        if (graph.tables[t].name != copy.tables[t].name || graph.tables[t].canvas != copy.tables[t].canvas || graph.tables[t].module != copy.tables[t].module)
+            return "it has " + copy.tables[t].name + " for " + graph.tables[t].name;
+    const auto of_link = [](const Reading& r, int t) { return r.tables[std::size_t(t)].name.rfind("link ", 0) == 0; };     // such as the one this very reading came over
+    using Ends = std::array<int, 5>;
+    std::map<Ends, std::pair<double, double>> carried;      // by its ends, in the graph and in as many ticks of the copy
+    const auto each = [&](const Reading& r, const auto& count) { for (const auto& p : r.paths) if (!p.inst && !p.link && !of_link(r, p.a) && !of_link(r, p.b)) count(carried[Ends{p.canvas, p.a, p.from, p.b, p.to}], double(p.r.reads)); };
+    each(graph, [](auto& c, double n) { c.first += n; });
+    each(copy, [&](auto& c, double n) { c.second += n / copy.ticks * graph.ticks; });
+    for (const auto& [ends, n] : carried)
+        if (std::max(n.first, n.second) >= enough && std::min(n.first, n.second) < least_share * std::max(n.first, n.second))
+            return graph.tables[std::size_t(ends[1])].name + " -> " + graph.tables[std::size_t(ends[3])].name + " carries " + std::to_string(int(n.first)) +
+                   " packets, and " + std::to_string(int(n.second)) + " in the copy";
     return {};
 }
 
@@ -727,7 +752,10 @@ private:
         if (at.skip > 0) { at.skip = std::clamp(int(std::lround((at.skip + 1) * std::exp(by))) - 1, 0, 60); return; }
         const double now = at.mode == 3 && at.clock > 1 ? at.clock : Setting::frame;
         const auto workers = at.workers;
-        at = {3, 0, std::int32_t(std::clamp(now * std::exp(by), least_delay, slow ? most_delay : double(Setting::frame)))};
+        double to = std::clamp(now * std::exp(by), least_delay, slow ? most_delay : double(Setting::frame));
+        // A little slower than what comes in saves next to nothing and fills the queue, too slowly for a short window to see.
+        if (to > Setting::frame && to * least_share < Setting::frame) to = Setting::frame;
+        at = {3, 0, std::int32_t(to)};
         at.workers = workers;
     }
     void choose() {

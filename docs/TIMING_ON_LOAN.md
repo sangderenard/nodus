@@ -1,9 +1,7 @@
 # Timing is on loan
 
 **Folded in, built and tested, 2026-12-25** (owner: "I do want the tuner material folded in now it's doing very well"). Before that
-it was quarantined. Owner, 2026-12-25: "graph timing is a mess i want it quarantined until it proves something". This
-stays on `claude/timing-withdraws`: not merged, not pushed, not in the house or a clone of it. What follows says what it is
-meant to do; none of it has been shown. The proof asked for, in one table with the misses in it (`tests/edge_meter_test.cpp`):
+it was kept apart until it was shown. What follows says what it is meant to do. The proof asked for, in one table with the misses in it (`tests/edge_meter_test.cpp`):
 counts that add up where the true numbers are known (taken, overwritten, waiting, no reader), and the cost with timing off, on
 and off again, the two off runs matching.
 

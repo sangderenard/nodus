@@ -387,6 +387,8 @@ NODUS_HEADLESS_API int32_t nodus_headless_kit_count(NodusHeadlessGraph* g, const
 // child = 1: `host_program` is started with those arguments as a child of this process, and ends with it.
 // child = 0: nothing is started; whoever runs a host program with start.args has an independent process that dials in.
 // child + 2: the libraries are used as they are built here, none built again (the same computer only).
+// child = 6: of the state alone, with the libraries as they are here. No link and no key; asked for again under the same
+// name, it is written anew.
 // The fixed ports its rows listen on are moved by 1000 for the first copy, 2000 for the second (the host's --port-shift).
 // `host_arguments`: more arguments for the host, one a line ("--rate\n200"). Returns at once: 1, or 0 with why.
 // nodus_headless_copy_state fills name and 8 numbers: stage, libraries, libraries done, libraries built from source,
@@ -445,6 +447,16 @@ NODUS_HEADLESS_API int32_t nodus_headless_share_graph(NodusHeadlessGraph* g, con
 // copied while it looks. That slows this graph and shows its data, so sharing alone does not allow it.
 NODUS_HEADLESS_API int32_t nodus_headless_share_samples(NodusHeadlessGraph* g, const char* link_id, int32_t on);
 NODUS_HEADLESS_API int32_t nodus_headless_view_graph(NodusHeadlessGraph* g, const char* link_id, const char* name, int32_t period_ms);
+// Lets the peer of that link tune this graph (include/graph_tuning.h), on a link that is for this alone: one row on a table of its
+// own, "link <id> tuning", which hands on only what tuning needs. folder: where this instance writes its state on the way to the
+// tuner. may_hold: 0 the graph is never made to stand still, 1 whenever the tuner asks, 2 when the program in it says so: U8 1 or
+// 0 on the canvas port "<id>.may_hold" (with 1, a 0 there takes the word back). most_seconds: how long it stands still at most
+// before it has gone on for as long. "<id>.held" says when it does. keep: 1 lets what proved better stay; 0 only reports it.
+// The findings come out of "<id>.findings" and stay with the row: the second call reads them (their length, -1 for no such row).
+// Saved with the canvas; asking again sets it anew. 1, or 0 refused.
+NODUS_HEADLESS_API int32_t nodus_headless_offer_tuning(NodusHeadlessGraph* g, const char* link_id, const char* folder,
+                                                       int32_t may_hold, int32_t keep, int32_t most_seconds);
+NODUS_HEADLESS_API int64_t nodus_headless_tuning_findings(NodusHeadlessGraph* g, const char* link_id, char* out, int64_t capacity);
 // Why a link endpoint failed (empty while it has not); the reason's length, or -1 for an unknown id.
 NODUS_HEADLESS_API int32_t nodus_headless_link_reason(const char* tool_id, char* out, int32_t capacity);
 NODUS_HEADLESS_API int32_t nodus_headless_register_link_udp_dialer(
@@ -1110,6 +1122,10 @@ NODUS_HEADLESS_API int32_t nodus_headless_graph_report_finish(NodusHeadlessGraph
 // the readings as its own page entry, `name`. Off, it costs a publish one load and a tick nothing. At a quiescent
 // boundary of the top canvas. Returns the paths listened to, or -1.
 NODUS_HEADLESS_API int32_t nodus_headless_meter_edges(NodusHeadlessGraph* top, int32_t ticks, const char* name);
+// The bytes a timing request with readings (canvas_hook.h timing_request) is answered with, for whoever steps the top
+// canvas himself and needs no hook port of its own. At a quiescent boundary, never from a row. Returns their size, of which
+// at most `capacity` are written; 0 while a Free table is in the middle of a tick: ask again after the next.
+NODUS_HEADLESS_API int64_t nodus_headless_timing_reading(NodusHeadlessGraph* top, void* out, int64_t capacity);
 NODUS_HEADLESS_API int32_t nodus_headless_run_to_quiescence(NodusHeadlessGraph* g, double dt, int32_t max_ticks);
 
 // The graph's own clock. Only the top of a tree has one (a nested canvas runs on its holder row's ticks).
