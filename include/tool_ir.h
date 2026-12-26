@@ -9,6 +9,7 @@ struct ToolIR {
     std::string id;
     std::string name;
     ToolCaps caps = ToolCaps::None;
+    ToolTensorRole tensor_role = ToolTensorRole::Owner;
 
     // Optional lifecycle callbacks. If not set, no-op behavior is used.
     std::function<void(const ToolInitContext&)> initialize;
@@ -47,6 +48,7 @@ public:
     void render_led_cell(LEDRenderArgs& args) override { if (ir_ && ir_->render_led_cell) ir_->render_led_cell(args); }
     void render_text(TextRenderArgs& args) override { if (ir_ && ir_->render_text) ir_->render_text(args); }
 
+    ToolTensorRole tensor_role() const override { return ir_ ? ir_->tensor_role : ToolTensorRole::Owner; }
     int32_t port_count() const override { return (ir_ && ir_->port_count) ? ir_->port_count() : 0; }
     ToolPortSpec port_spec(int32_t idx) const override { return (ir_ && ir_->port_spec) ? ir_->port_spec(idx) : ToolPortSpec{}; }
 

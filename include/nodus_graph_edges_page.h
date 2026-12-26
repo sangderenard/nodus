@@ -28,7 +28,7 @@ function port(t,c){ const row=c>=20000?Math.floor((c-20000)/64):c, pin=c>=20000?
 function pathsOf(p){ if(p.paths) return p.paths; const out=[], count={};
   const add=(a,b,ca,cb,r,wire,canvas,index,plugged=1,link=false)=>{ if(!a||!b||!r) return; const run=(a.inst||b.inst||p).run||0, per=v=>run>0?v/run:0;
     let key=a.key+'|'+ca+'>'+b.key+'|'+cb; count[key]=(count[key]||0)+1; if(count[key]>1) key+='#'+count[key];
-    out.push({a,b,ca,cb,wire,link,key,canvas,index,plugged,on:!!(r[0]&1),tensor:!!(r[0]&2),joined:!!(r[0]&4),feeds:r[1],writes:r[2],reads:r[3],bytes:r[4],refused:r[5],
+    out.push({a,b,ca,cb,wire,link,key,canvas,index,plugged,on:!!(r[0]&1),tensor:!!(r[0]&2),joined:!!(r[0]&4),unread:!!(r[0]&8),feeds:r[1],writes:r[2],reads:r[3],bytes:r[4],refused:r[5],
       dropped:r[6],mean:r[7],full:r[8],now:r[9],slots:r[10],keep:r[11],change:r[12],empty:r[13],delay:r[14],
       turns:r[15]||0,several:r[16]||0,left:r[17]||0,found:r[18]||0,taken:r[19]||0,most:r[20]||0,
       pps:per(r[2]),bps:per(r[4]),
@@ -41,10 +41,34 @@ function pathsOf(p){ if(p.paths) return p.paths; const out=[], count={};
 // How a table takes its queue, by its own runs and not by the house's tick: a run that finds several packets waiting and
 // takes them all is greedy; one that leaves some, run after run, works through them serially.
 const habit=e=>!e.turns?'':e.several<8?'rarely more than one waiting':e.left<=.05*e.several?'greedy':e.most===1?'one at a time':e.left>=.5*e.several?'takes some, leaves some':'mostly greedy';
-const queueText=e=>!e.turns?(e.mean>0?'no run took from it, though packets wait':'no run took from it'):(e.found/e.turns).toFixed(1)+' waiting at a run, takes '+(e.taken/e.turns).toFixed(1)+' (most '+e.most+')'+
+const queueText=e=>e.unread?'nobody reads it':!e.turns?(e.mean>0?'no run took from it, though packets wait':'no run took from it'):(e.found/e.turns).toFixed(1)+' waiting at a run, takes '+(e.taken/e.turns).toFixed(1)+' (most '+e.most+')'+
   (e.several?', leaves some '+(100*e.left/e.several).toFixed(0)+'% of the times several wait':'')+': '+habit(e);
 const passed=e=>Math.max(0,e.found-e.taken);   // packets found waiting and left, summed over runs
 const metered=p=>!!p&&pathsOf(p).some(e=>e.on);
+)JS"
+R"JS(// The work gradient: how far each table is from the inputs, in milliseconds, by the graph's Laplacian. A cable pushes with
+// w = bytes a second x packets a root tick (`push`), and going along it takes d = the wait on it (packets waiting over
+// packets a second) and one run of its reader (`step`). The distances h are those that agree best with every cable by its
+// push, the least sum of w (h[reader] - h[writer] - d)^2, which is L h = div(w d), L the Laplacian weighted by w. Each part
+// of the graph joined by moving cables starts at 0 and has the whole rainbow. `fit`: the share of w d^2 the distances
+// account for; what is left is loops and ways of unlike length that meet.
+const RAINBOW=[[0,[128,70,240]],[.2,[45,125,255]],[.4,[20,205,195]],[.6,[115,220,70]],[.8,[255,190,40]],[1,[255,70,50]]];
+function gradient(p){ if(p.grad) return p.grad; const at=new Map(), E=[], id=t=>{ if(!at.has(t)) at.set(t,at.size); return at.get(t); };
+  pathsOf(p).forEach(e=>{ const c=clockOf(p,e.b); e.push=c.ticks?e.bps*e.writes/c.ticks:0; e.step=e.pps>0?1e3*e.mean/e.pps+(e.b.runs?1e3*e.b.s/e.b.runs:0):0; if(e.on&&e.push>0&&e.a!==e.b) E.push([id(e.a),id(e.b),e.push,e.step]); });
+  const n=at.size, part=Array.from({length:n},(_,i)=>i), root=i=>{ while(part[i]!==i) i=part[i]=part[part[i]]; return i; }; E.forEach(e=>{ part[root(e[0])]=root(e[1]); });
+  const most=new Float64Array(n), h=new Float64Array(n), r=new Float64Array(n), D=new Float64Array(n), q=new Float64Array(n), z=new Float64Array(n); E.forEach(e=>{ const k=root(e[0]); most[k]=Math.max(most[k],e[2]); });
+  E.forEach(e=>{ e[2]/=most[root(e[0])]; const f=e[2]*e[3]; r[e[0]]-=f; r[e[1]]+=f; D[e[0]]+=e[2]; D[e[1]]+=e[2]; });
+  // Conjugate gradients, each table scaled by what it pushes.
+  let rz=0, first=0; const d=new Float64Array(n); for(let i=0;i<n;i++){ z[i]=r[i]/D[i]; d[i]=z[i]; rz+=r[i]*z[i]; } first=rz; let turns=0;
+  for(;turns<20*n+50&&rz>1e-22*first;turns++){ q.fill(0); E.forEach(([a,b,w])=>{ const f=w*(d[b]-d[a]); q[b]+=f; q[a]-=f; }); let dq=0; for(let i=0;i<n;i++) dq+=d[i]*q[i]; if(!(dq>0)) break;
+    const s=rz/dq; let now=0; for(let i=0;i<n;i++){ h[i]+=s*d[i]; r[i]-=s*q[i]; z[i]=r[i]/D[i]; now+=r[i]*z[i]; } const k=now/rz; rz=now; for(let i=0;i<n;i++) d[i]=z[i]+k*d[i]; }
+  const lo=new Float64Array(n).fill(Infinity), hi=new Float64Array(n).fill(-Infinity); for(let i=0;i<n;i++){ const k=root(i); lo[k]=Math.min(lo[k],h[i]); hi[k]=Math.max(hi[k],h[i]); }
+  const of=new Map(), parts=new Map(); at.forEach((i,t)=>{ const k=root(i), span=hi[k]-lo[k], v={ms:h[i]-lo[k],span,x:0}; of.set(t,v); if(!parts.has(k)) parts.set(k,[]); parts.get(k).push(v); });
+  // Its place in the rainbow: true to time, where one long wait takes most of it, or spread evenly over the tables in their
+  // order, where every step of the way shows. Those as far from the inputs as each other keep one colour.
+  parts.forEach(l=>{ l.sort((a,b)=>a.ms-b.ms); const same=1e-6*l[0].span; let step=0; l.forEach((v,i)=>{ if(i&&v.ms-l[i-1].ms>same) step=i; v.order=step; }); l.forEach(v=>{ v.even=step?v.order/step:0; v.time=v.span>0?v.ms/v.span:0; }); });
+  let miss=0, all=0, back=0; E.forEach(([a,b,w,s])=>{ const v=w*most[root(a)]; miss+=v*(h[b]-h[a]-s)**2; all+=v*s*s; if(h[b]<h[a]) back++; });
+  return p.grad={of,span:Math.max(0,...[...of.values()].map(v=>v.span)),fit:all>0?1-miss/all:1,back,cables:E.length,parts:new Set(E.map(e=>root(e[0]))).size,turns}; }
 // Linked instances (nodus_graph_report.h) join the page after this one's canvases, so this one's numbers stay as they are.
 // The ends of the link between them are the tables its rows stand in: here `here`, there the one that answered. One that
 // another passed on is joined to that other, which is before it in the list.
@@ -205,8 +229,8 @@ function budding(p,scene,now){ const s=kept.shape, key=groupsOf(p).map(g=>g.key+
   if(s.budKey===key) groupsOf(p).filter(g=>g.forming).forEach(g=>{ const b=s.buds.find(x=>x.g.key===g.key); if(b){ b.g=g; b.name=fusingName(g.forming); } });
   if(s.budKey===key) kitsOf(p).forEach(g=>{ const b=s.buds.find(x=>x.g.kit&&x.g.key===g.key); if(b){ b.g.kit=g.kit; b.name=kitName(g.kit,b.called); } });
   if(s.budKey!==key){ s.budKey=key; s.buds=budsOf(p,s.lay); budsSeen(s.buds,now); scene.buds.shape(s.buds); } return s.buds; }
-// `peer`: the run this one is compared with, or null.
-function renderEdges(p,peer,W,H){ stopEdges(); const info=document.getElementById('info'), paths=pathsOf(p);
+// `peer`: the run this one is compared with, or null. `grad`: coloured by the work gradient instead of by traffic.
+function renderEdges(p,peer,W,H,grad=null){ stopEdges(); const info=document.getElementById('info'), paths=pathsOf(p);
   const say=text=>{ const d=document.createElement('div'); d.textContent=text; d.style.padding='12px'; return d; };
   if(!metered(p)) return say('This run has no edge readings. Turn the edge meter on in the running graph, then reload this page.');
   if(peer) pathsOf(peer);
@@ -225,7 +249,9 @@ function renderEdges(p,peer,W,H){ stopEdges(); const info=document.getElementByI
   // Each path goes on from how it looks at this moment, so its comets keep their places and its colour eases over.
   const began=performance.now(), before=calm?[1,0,0]:tweenAt((began-kept.changed)/1000), flow=new Map(), tweenNow=now=>calm?[1,0,0]:tweenAt(Math.max(0,now-began)/1000); kept.changed=began;
   paths.forEach((e,i)=>{ const c=colour(e), one=flowTo(kept.flow.get(e.key),before,[c[0]/255,c[1]/255,c[2]/255,e.bps>0?.8+5.2*Math.pow(log(e.bps,topB),1.6):.7],Math.log2(1+e.pps),e.pps>0?1:0,e.alert?1:0,(i*.618)%1); flow.set(e.key,one);
-    for(let k=0;k<per;k++) carried.set(one,(i*per+k)*FLOW); }); scene.carried(carried); kept.flow=flow;
+    for(let k=0;k<per;k++) carried.set(one,(i*per+k)*FLOW);
+    // Along a cable the rainbow goes on from its writer's place to its reader's.
+    const ga=grad&&grad.of.get(e.a), gb=grad&&grad.of.get(e.b); if(ga&&gb) for(let k=0;k<per;k++){ const s=(k>>1)/STEPS, c=mix(ga.x+(gb.x-ga.x)*s,RAINBOW).map(v=>v/255); carried.set(c,(i*per+k)*FLOW); carried.set(c,(i*per+k)*FLOW+4); } }); scene.carried(carried); kept.flow=flow;
   // The same projection as the shader's: the band's axis toward the viewer, turned about it, then tilted.
   let cam=null, flat=null, stale=true;
   function look3(){ const a=Math.cos(view.yaw),b=Math.sin(view.yaw),c=Math.cos(view.pitch),d=Math.sin(view.pitch);
@@ -253,7 +279,7 @@ R"JS(  function overlay(){ stale=false; [o2,n2].forEach(g=>{ g.setTransform(dpr,
       if(keep) for(let up=0;up<32&&taken();up++) y-=17; if(taken()) return; used.push([x,y,tw]); n2.fillStyle='rgba(11,11,16,.74)'; n2.fillRect(x-3,y-8,tw+6,16); n2.fillStyle=strong?'#fff':'#ddd'; n2.fillText(text,x,y); };
     n2.textBaseline='middle'; p.all.forEach(t=>{ const x=lay.leaf.get(t.key), q=x&&seen(placed(t,x)); if(q&&q[0]>-40&&q[1]>-40&&q[0]<w+40&&q[1]<H+40) dots.push([t,q]); });
     dots.sort((a,b)=>a[1][2]-b[1][2]).forEach(([t,q])=>{ const v=dotsTo.get(t.key), r=Math.min(2.4,.7+room*.03)+5*(v[1]+(v[3]-v[1])*share);
-      n2.fillStyle='rgba('+mix(v[0]+(v[2]-v[0])*share,COST).map(Math.round).join(',')+','+(focus&&!near.has(t)?.14:(kept.shape.deep(t)?.5:1)*Math.max(.22,Math.min(1,.62+.5*q[2]))).toFixed(2)+')'; n2.beginPath(); n2.arc(q[0],q[1],r,0,7); n2.fill(); });
+      n2.fillStyle='rgba('+(grad?grad.of.has(t)?mix(grad.of.get(t).x,RAINBOW):IDLE:mix(v[0]+(v[2]-v[0])*share,COST)).map(Math.round).join(',')+','+(focus&&!near.has(t)?.14:(kept.shape.deep(t)?.5:1)*Math.max(.22,Math.min(1,.62+.5*q[2]))).toFixed(2)+')'; n2.beginPath(); n2.arc(q[0],q[1],r,0,7); n2.fill(); });
     if(!focus&&NAMES.roots) cores.forEach(o=>{ if(cam.r>150) { label(o.name,o.seen[0],o.seen[1]+12,true,false); if(o.stack.all) label(o.stack.name,o.seen[0],o.seen[1]+29,true,false); } });
     // Mirrored tables, and each bud's own words.
     buds.forEach(b=>{ const [g,s]=budStage(b,overlay.now||performance.now(),calm), at=q=>q.map((v,i)=>v+(b.seat[i]+(v-b.mid[i])*.26-v)*s), hot=!focus||focus.table&&(b.g.unit===focus.table||b.g.tables.includes(focus.table)); if(!hot) return;
@@ -266,12 +292,12 @@ R"JS(  function overlay(){ stale=false; [o2,n2].forEach(g=>{ g.setTransform(dpr,
     if(NAMES.leaves&&(room>46||near.size&&near.size<=80)) dots.reverse().forEach(([t,q])=>{ if(near.has(t)||!focus&&room>46&&q[2]>-.2) label(t.name.split('/').pop().slice(0,34),q[0]+7,q[1],false); }); }
   const settings=e=>e.link?'a link between two instances':'queue '+e.slots+(e.keep?', keeps the latest '+e.keep:', keeps all')+(e.change?', delta-only':'')+(e.delay?', delay '+e.delay:'')+', when empty: '+(EMPTY[e.empty]||e.empty);
   const reading=(e,tag)=>!e?tag+': no such path':!e.on?tag+': not metered   '+settings(e):tag+': '+metric(e.pps)+' packets/s   '+metric(e.bps)+' B/s'+(e.writes?' ('+metric(e.bytes/e.writes)+' B each)':'')+
-    '   waiting '+e.mean.toFixed(1)+' of '+e.slots+' on average, full '+(100*e.fullShare).toFixed(1)+'% of ticks   refused '+e.refused+'   dropped '+e.dropped+'\n'+(tag==='now'?'':tag+': ')+(e.link?'':queueText(e))+'   ['+settings(e)+']';
+    '   waiting '+e.mean.toFixed(1)+' of '+e.slots+' on average, full '+(100*e.fullShare).toFixed(1)+'% of ticks   refused '+e.refused+'   overwritten unread '+e.dropped+'\n'+(tag==='now'?'':tag+': ')+(e.link?'':queueText(e))+'   ['+settings(e)+']';
   function tell(){ const f=focus; if(!f){ info.textContent='Drag turns the sphere, wheel zooms, right-drag moves. Hover a path or a table; click to hold it, Escape lets go.'; return; }
     if(f.path){ const e=f.path; info.textContent=e.a.name+' '+port(e.a,e.ca)+'  ->  '+e.b.name+' '+port(e.b,e.cb)+(e.link?'  (link)':e.wire?(!e.plugged?'  (wire, pulled out)':e.joined?'  (joined wire)':'  (wire between canvases)'):'')+'\n'+
-      reading(e,peer?'B':'now')+(peer?'\n'+reading(was(e),'A'):''); return; }
+      reading(e,peer?'B':'now')+(grad?'\npushes '+metric(e.push)+' bytes/s x packets/root tick   '+ms(e.step)+' along it (wait and one run of its reader)'+(grad.of.has(e.a)&&grad.of.has(e.b)?', '+ms(Math.abs(grad.of.get(e.b).ms-grad.of.get(e.a).ms))+(grad.of.get(e.b).ms<grad.of.get(e.a).ms?' back toward the inputs':' further from the inputs'):''):'')+(peer?'\n'+reading(was(e),'A'):''); return; }
     if(f.table){ const t=f.table, of=paths.filter(e=>e.a===t||e.b===t), sum=(k,d)=>of.filter(e=>e[d]===t).reduce((a,e)=>a+e[k],0);
-      info.textContent=t.name+'\nmode '+MODE[t.mode]+'   '+ms(perTick(p,t))+' a game tick'+(peer&&peer.byKey[t.key]?' (A: '+ms(perTick(peer,peer.byKey[t.key]))+')':'')+'   '+runsATick(p,t).toFixed(2)+' runs a game tick'+(t.runs?', '+(1e6*t.s/t.runs).toFixed(1)+' us each':'')+'   '+of.length+' paths   in '+metric(sum('pps','b'))+' packets/s '+metric(sum('bps','b'))+
+      info.textContent=t.name+(grad&&grad.of.has(t)?'   '+ms(grad.of.get(t).ms)+' from the inputs, of '+ms(grad.of.get(t).span):'')+'\nmode '+MODE[t.mode]+'   '+ms(perTick(p,t))+' a game tick'+(peer&&peer.byKey[t.key]?' (A: '+ms(perTick(peer,peer.byKey[t.key]))+')':'')+'   '+runsATick(p,t).toFixed(2)+' runs a game tick'+(t.runs?', '+(1e6*t.s/t.runs).toFixed(1)+' us each':'')+'   '+of.length+' paths   in '+metric(sum('pps','b'))+' packets/s '+metric(sum('bps','b'))+
         ' B/s   out '+metric(sum('pps','a'))+' packets/s '+metric(sum('bps','a'))+' B/s\n'+(()=>{ const q=of.filter(e=>e.b===t&&e.turns).sort((a,b)=>passed(b)-passed(a)), got=q.reduce((a,e)=>a+e.taken,0), out=of.filter(e=>e.a===t).reduce((a,e)=>a+e.writes,0);
         return (t.runs?'each run of its own: takes '+(got/t.runs).toFixed(2)+' packets, sends '+(out/t.runs).toFixed(2)+'   ':'')+(q.length?'worst queue: '+port(t,q[0].cb)+' '+queueText(q[0]):''); })()+'\nrows: '+t.rows.join(' | '); return; }
     info.textContent=f.set.size+' paths whose tables match'; }
@@ -376,6 +402,7 @@ R"JS(  // What is held can be changed: a table's running, or a path's contract w
         each('skip','Runs',[['every time',0],['every 2nd time',1],['every 4th time',3],['every 8th time',7],['every 60th time',59]],v=>'every '+(v+1)+' times'); each('paused','State',[['running',0],['paused',1]]);
         each('batch','Takes in one run',[['as built',0],['1',1],['2',2],['4',4],['8',8],['16',16],['64',64],['all that waits',1048576]],v=>'up to '+v);
         if(kept.inside||t.rows.some(r=>r.includes('tensor.state.library'))){ each('level','Jobs stripped for speed',[['not',0],['one level',1],['two levels',2],['three levels',3]],v=>v+' levels'); each('budget','A job back within',[['any time',0],['2 ms',2000],['4 ms',4000],['8 ms',8000],['16 ms',16000],['33 ms',33000]],v=>v+' us'); }
+        if(!kept.inside&&t.kids.length) each('workers','Threads that share its tick',[['every processor',0]].concat([1,2,3,4,6,8,12,16].map(n=>[n,n])));
         each('guard','If a row fails',[['as it is',0],['pause this table',1]].concat(kept.inside?[]:t.rows.map((r,i)=>['pause it for '+r.replace(/_ver_[^]*$/,'')+' only',i+2]).filter(o=>!/for (IN|OUT|row) only/.test(o[0]))),v=>'guarding row '+(v-2));
         pick('Paths',[['inputs','in'],['outputs','out'],['inputs and outputs','both']],kept.side,v=>{ kept.side=v; });
         choose(ways,'length','Queue length',leave.concat([[1,1],[2,2],[4,4],[8,8],[16,16],[32,32],[64,64],[128,128],[256,256],[1024,1024]]),-2); choose(ways,'keep','Keep',leave.concat([['all',0],['latest 1',1],['latest 2',2],['latest 4',4]]),-2); choose(ways,'on_change','Send',leave.concat([['every packet',0],['only changes',1]]),-2);
@@ -394,6 +421,11 @@ R"JS(  // What is held can be changed: a table's running, or a path's contract w
     const tween=tweenNow(now); if(tween[0]!==share){ share=tween[0]; stale=true; } if(!calm&&buds.some(b=>budMoving(b,now,calm))) stale=true; buds.forEach(b=>b.flow=calm?[0,0,0,0]:budFlow(b,now)); overlay.now=now; const inn=slept(now); if(inn!==kept.inn){ kept.inn=inn; stale=true; } if(stale) overlay(); scene.draw(w,H,dpr,cam,tween,[...centre,inn]);
     scene.buds.draw(w,H,cam,b=>[...budStage(b,now,calm),!focus||focus.table&&(b.g.unit===focus.table||b.g.tables.includes(focus.table))?1:.1]); edgeFrame=requestAnimationFrame(frame); })(performance.now());
   return ui.holder; }
+const gradeBy=()=>{ let by='even'; try{ by=localStorage.getItem('graph gradient')||by; }catch(e){} return by==='time'?'time':'even'; };
+const graded=p=>{ const g=gradient(p), by=gradeBy(); g.of.forEach(v=>v.x=v[by]); return g; };
+function otherGrade(){ try{ localStorage.setItem('graph gradient',gradeBy()==='time'?'even':'time'); }catch(e){} show(); }
+function gradLegend(p){ const g=gradient(p), even=gradeBy()==='even'; return 'Work gradient: inputs <span style="display:inline-block;width:160px;height:9px;vertical-align:middle;background:linear-gradient(90deg,'+RAINBOW.map(s=>css(s[1])+' '+100*s[0]+'%').join(',')+')"></span> outputs, '+ms(g.span)+
+  ' from end to end. <button onclick="otherGrade()" style="background:#26262c;color:#eee;border:1px solid #666;font:12px system-ui;padding:2px 7px;cursor:pointer">'+(even?'Colours spread evenly: show true to time':'Colours true to time: spread evenly')+'</button> A table\'s colour is its '+(even?'place in the order of ':'')+'distance from the inputs in waiting and work, solved from the graph Laplacian with every cable weighted by bytes/s x packets/root tick. '+(even?'Hover a cable or table for its milliseconds. ':'A sudden change of colour along a cable is a long wait or a slow reader. ')+g.back+' of '+g.cables+' cables run back toward the inputs (loops); the distances account for '+(100*g.fit).toFixed(0)+'% of what the cables say. Width: bytes/s. Grey: nothing moves.'; }
 function edgeLegend(p,peer){ const e=pathsOf(p).filter(x=>x.on), live=e.filter(x=>x.pps>0), swatch=(stops)=>'<span style="display:inline-block;width:90px;height:9px;vertical-align:middle;background:linear-gradient(90deg,'+stops.map(s=>css(s[1])+' '+100*s[0]+'%').join(',')+')"></span>';
   const total=live.reduce((a,x)=>a+x.bps,0);
   return live.length+' of '+e.length+' metered paths moving, '+metric(total)+' B/s. '+(peer?'Bytes/s, less '+swatch(CHANGE)+' more (10x at the ends), violet only in B':'Packets/s, few '+swatch(TRAFFIC)+' many')+

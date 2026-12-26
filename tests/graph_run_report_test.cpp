@@ -76,6 +76,41 @@ int main(int argc, char** argv) {
         CHECK(wait_for_text(path,"\"s\":0.123000000"));
         report.finish(true);
     }
+    {
+        // Nobody looks: the looks grow rarer. A window has them as often as it asks, unevenly, but never so often that they
+        // take a real share of the time.
+        GraphRunReport report("","gaps","gaps");
+        auto now=GraphRunReport::Clock::now();
+        CHECK(report.start_clock(now));
+        const auto gap=[&] { const auto from=now; do now+=10ms; while (!report.due(now)); return now-from; };
+        auto last=gap();
+        for (int k=0;k<8;++k) last=gap();
+        CHECK(last>=48s && last<=65s);
+        report.begin_window("w"); report.window_every(1s); report.due(now,true);
+        const auto a=gap(), b=gap();
+        CHECK(a<=1s && b<=1s && a>=700ms && b>=700ms && a!=b);
+        auto dear=sample(1.); dear.observe_ns=20000000;
+        report.offer(dear,now,1);
+        gap();
+        CHECK(gap()>=3s);
+        report.finish(true);
+    }
+    {
+        // A table first timed after the window opened begins there: what it counted under an earlier loan is not this one's.
+        GraphRunReport report(path.string(),"late","late");
+        const auto start=GraphRunReport::Clock::now();
+        CHECK(report.start_clock(start));
+        report.begin_window("w");
+        auto untimed=sample(0.); untimed.tables[0].head.flags=0; untimed.tables[0].head.runs=0;
+        report.offer(untimed,start,0);
+        report.offer(sample(5.),start+1s,60);
+        report.offer(sample(5.25),start+2s,120);
+        CHECK(wait_for_text(path,"\"s\":0.250000000"));
+        report.end_window();
+        report.offer(sample(6.),start+3s,180);      // the run's own entry has no times of one timed for a part of it
+        report.finish(true);
+        CHECK(!entry(read(path),"late").empty() && read(path).find("\"s\":6.000000000")==std::string::npos);
+    }
     const auto page=read(path), current=entry(page,"one");
     CHECK(!current.empty() && current.find("\"status\":\"complete\"")!=std::string::npos &&
           current.find("\"ticks\":37")!=std::string::npos && current.find("\"run\":4.000")!=std::string::npos);

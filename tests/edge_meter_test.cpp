@@ -7,6 +7,7 @@
 #include "table_abi.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -94,6 +95,8 @@ void cost(int edges) {
     std::printf("cost over %d edges (%d configured), us a tick: listening quiet %.1f, all written %.1f; publishing off %.1f, on %.1f\n",
                 edges, configured, quiet, both - push_on, push_off, push_on);
     CHECK(gp_table_meter_edges(t, 0) == 0 && gp_table_get_meta_group_count(t) == 0);
+    const double push_again = time([&](int) { publish(); });
+    std::printf("proof | ns a packet written | off %.2f | on %.2f | off again %.2f\n", push_off * 1000 / edges, push_on * 1000 / edges, push_again * 1000 / edges);
     gp_table_destroy(t);
 }
 
@@ -142,6 +145,66 @@ void runs_and_length() {
     std::printf("%s runs counted by the table's own, and no packet lost in %llu over three lengths\n", got == sent ? "ok  " : "FAIL", (unsigned long long)sent);
     gp_table_destroy(t);
 }
+
+// Every packet written was taken by the slowest reader, was overwritten before it, or still waits; where nobody reads,
+// nothing was taken. Listening again counts from zero.
+void what_became_of_them() {
+    const int before = failures;
+    GP_TableContext* t = gp_table_create(nullptr);
+    for (int e = 0; e < 2; ++e) gp_table_add_edge(t, 1000u + uint64_t(e), 2000u + uint64_t(e));
+    GP_TableEdgeTensorSpecTyped spec{};
+    spec.dims[0] = 2; spec.dim_count = 1; spec.slots = 4; spec.top_k = 2; spec.elem_size = 4; spec.type_id = -1;
+    CHECK(gp_table_edge_set_tensor_spec(t, 0, &spec) && gp_table_edge_set_tensor_spec(t, 1, &spec));
+    CHECK(gp_table_edge_subscribe(t, 0, 9));
+    uint64_t sent = 0, took = 0;
+    const auto send = [&](int e) { ++sent; return gp_table_edge_publish(t, e, 7, &sent, sizeof(sent), nullptr) != 0; };
+    const auto take = [&](int e) { uint64_t v = 0; int32_t n = 0; const bool ok = gp_table_edge_consume(t, e, 9, &v, sizeof(v), &n) && n; took += ok; return ok; };
+    GP_EdgeMeterTotals m[2]{};
+    const auto look = [&] { gp_table_meta_feed_tick(t, 1); CHECK(gp_table_meter_read(t, m, 2) == 2); };
+    for (int k = 0; k < 7; ++k) send(0);
+    while (take(0)) {}
+    took = 0;
+    CHECK(gp_table_meter_edges(t, 1) == 2);
+    look();
+    CHECK(!m[0].writes && !m[0].reads && !m[0].dropped);          // from here on
+    uint64_t wrote = 0;
+    for (int round = 0; round < 40; ++round) {
+        for (int k = 0; k < round % 6; ++k) wrote += send(0);
+        for (int k = 0; k < round % 3; ++k) take(0);
+        look();
+        CHECK(m[0].writes == wrote && m[0].reads == took && m[0].writes == m[0].reads + m[0].dropped + m[0].occupancy);
+    }
+    CHECK(m[0].dropped > 0 && took > 0 && (m[0].flags & GP_META_FLAG_READERS));
+    // The true numbers are the test's own: what it wrote and took, and what it can still take now.
+    const uint64_t taken = took;
+    const auto counted = m[0];
+    while (take(0)) {}
+    const uint64_t waiting = took - taken, over = wrote - taken - waiting;
+    CHECK(counted.occupancy == waiting && counted.dropped == over);
+    std::printf("proof | a reader     | true: written %llu, taken %llu, overwritten %llu, waiting %llu | counted: %llu, %llu, %llu, %u\n",
+                (unsigned long long)wrote, (unsigned long long)taken, (unsigned long long)over, (unsigned long long)waiting,
+                (unsigned long long)counted.writes, (unsigned long long)counted.reads, (unsigned long long)counted.dropped, counted.occupancy);
+    // Nobody reads the second. One that comes later is given what it takes, and no more.
+    for (int k = 0; k < 5; ++k) CHECK(send(1));
+    look();
+    CHECK(m[1].writes == 5 && !m[1].reads && !m[1].occupancy && !(m[1].flags & GP_META_FLAG_READERS));
+    std::printf("proof | nobody reads | true: written 5, taken 0 | counted: %llu, %llu\n", (unsigned long long)m[1].writes, (unsigned long long)m[1].reads);
+    CHECK(gp_table_edge_subscribe(t, 1, 9));
+    look();
+    CHECK(!m[1].reads);
+    took = 0;
+    for (int k = 0; k < 2; ++k) CHECK(send(1));
+    while (take(1)) {}
+    look();
+    CHECK(took >= 2 && m[1].reads <= took && m[1].reads >= 2 && (m[1].flags & GP_META_FLAG_READERS));
+    CHECK(gp_table_meter_edges(t, 0) == 0 && gp_table_get_meta_group_count(t) == 0);
+    send(0);
+    CHECK(gp_table_meter_edges(t, 1) == 2);
+    look();
+    CHECK(!m[0].writes && !m[1].writes);
+    std::printf("%s written = taken + overwritten + waiting, and nothing is taken where nobody reads\n", failures == before ? "ok  " : "FAIL");
+    gp_table_destroy(t);
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -151,6 +214,7 @@ int main(int argc, char** argv) {
     const fs::path page = argc > 2 ? fs::path(argv[2]) : work / "page.html";
     cost(1500);
     runs_and_length();
+    what_became_of_them();
     const std::string row = headless_rows::build_named("canvas_row", work / "module_library");
     if (row.empty()) { std::printf("FAIL the canvas row did not build\n"); return 1; }
 
@@ -193,7 +257,28 @@ int main(int argc, char** argv) {
         }
     };
     tick(3, 1000);
+    // Timing is on loan: off until somebody looks, on in every canvas while they do, and off again after.
+    const auto timed = [&](NodusHeadlessGraph* canvas, int m) { uint64_t runs = 0; double seconds = 0; return nodus_headless_get_module_timing(canvas, m, &runs, &seconds) != 0; };
+    CHECK(!timed(top, sender) && !timed(inside, 0));
+    // A tick of this small tree with timing off, on, and off again: the middle one of many, and how far they lie apart.
+    const auto ticks = [&](const char* what) {
+        std::vector<double> us;
+        for (int k = 0; k < 2000; ++k) {
+            const auto a = std::chrono::steady_clock::now();
+            CHECK(nodus_headless_step(top, 1.0 / 60.0));
+            us.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - a).count());
+        }
+        std::sort(us.begin(), us.end());
+        std::printf("proof | us a tick, timing %-9s | quarter %.1f | middle %.1f | three quarters %.1f\n", what, us[500], us[1000], us[1500]);
+    };
+    ticks("off");
+    CHECK(nodus_headless_meter_edges(top, 1000000, "cost") > 0);
+    ticks("on");
+    CHECK(nodus_headless_meter_edges(top, 0, "") == 0);
+    ticks("off again");
+    CHECK(!timed(top, sender) && !timed(inside, 0));
     const int paths = nodus_headless_meter_edges(top, 1000, "before");
+    CHECK(timed(top, sender) && timed(inside, 0));
     CHECK(paths >= 6);   // the entry, two in each of two machines, and the wire
     sent = 0;
     tick(30, 1000);
@@ -205,6 +290,14 @@ int main(int argc, char** argv) {
     CHECK(nodus_headless_save_file(top, plain_file.string().c_str()));
     const std::string with = read(metered_file), without = read(plain_file);
     CHECK(!with.empty() && with.size() == without.size());
+    tick(1, 1000);      // the canvas inside leaves before a tick of its own
+    const bool gone = !timed(top, sender) && !timed(inside, 0);
+    CHECK(gone);
+    std::printf("%s nothing is timed once nobody looks\n", gone ? "ok  " : "FAIL");
+    // Asked for by a call of its own, it stays on through a loan and after it.
+    CHECK(nodus_headless_set_module_timing_enabled(inside, 1) && nodus_headless_meter_edges(top, 2, "kept") == paths);
+    tick(5, 1000);
+    CHECK(timed(inside, 0) && !timed(top, sender) && nodus_headless_set_module_timing_enabled(inside, 0) && !timed(inside, 0));
     std::printf("%s nothing of the meter is saved\n", with.size() == without.size() ? "ok  " : "FAIL");
 
     // A second window under another name, with smaller tensors: its own entry, from zero, and it ends by itself.

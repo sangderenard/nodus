@@ -126,6 +126,9 @@ size_t register_abstract_tensor_tool_ir(ToolRegistry& registry) {
     ir->id = "abstract_tensor." + std::string(descriptor.name);
     ir->name = "AbstractTensor " + std::string(descriptor.name);
     ir->caps = ToolCaps::None;
+    // Every abstract_tensor.* row reads its operands and never keeps nor destroys them, so a table with a tensor_returns
+    // row hands them back once nothing on its stack names them.
+    ir->tensor_role = ToolTensorRole::Borrower;
     const uint8_t arity = descriptor.arity;
     const auto operation =
         static_cast<nodus::ops::CanonicalOp>(descriptor.canonical_id);
@@ -200,6 +203,7 @@ size_t register_abstract_tensor_tool_ir(ToolRegistry& registry) {
     ir->id = std::string("abstract_tensor.") + reduction.name;
     ir->name = std::string("AbstractTensor ") + reduction.name;
     ir->caps = ToolCaps::None;
+    ir->tensor_role = ToolTensorRole::Borrower;
     ir->port_count = [] { return 2; };
     ir->port_spec = [](int32_t index) {
       if (index == 0)
@@ -239,6 +243,44 @@ size_t register_abstract_tensor_tool_ir(ToolRegistry& registry) {
       }
       if (!raw_stack_push_abstract_tensor(frame, output))
         nodus_tensor_destroy(output.id);
+    };
+    if (registry.register_tool(tool_ir::make_registry_entry(std::move(ir))))
+      ++registered;
+  }
+
+  // The matrix product of two rank-2 operands of one float type: nodus_tensor_matmul, which refuses what does not fit.
+  {
+    auto ir = std::make_shared<ToolIR>();
+    ir->id = "abstract_tensor.matmul";
+    ir->name = "AbstractTensor matmul";
+    ir->tensor_role = ToolTensorRole::Borrower;
+    ir->port_count = [] { return 2; };
+    ir->port_spec = [](int32_t index) {
+      if (index == 0) return ToolPortSpec{ToolPortKind::Argument, 2};
+      if (index == 1) return ToolPortSpec{ToolPortKind::Return, 1};
+      return ToolPortSpec{};
+    };
+    ir->execute_stack = [](ToolStackContext& ctx) {
+      if (!ctx.stack.raw) return;
+      RawStackFrame& frame = *ctx.stack.raw;
+      AbstractTensorHandle right{}, left{}, output{};
+      if (!raw_stack_pop_abstract_tensor(frame, right)) return;
+      if (!raw_stack_pop_abstract_tensor(frame, left)) {
+        raw_stack_push_abstract_tensor(frame, right);
+        return;
+      }
+      NodusTensorDesc a{}, b{};
+      if (nodus_tensor_describe(left.id, &a) == NODUS_OK && nodus_tensor_describe(right.id, &b) == NODUS_OK &&
+          a.rank == 2 && b.rank == 2) {
+        const uint64_t shape[2] = {a.shape[0], b.shape[1]};
+        output.id = nodus_tensor_create(a.dtype, 2, shape);
+      }
+      if (output.id && nodus_tensor_matmul(left.id, right.id, output.id) == NODUS_OK &&
+          raw_stack_push_abstract_tensor(frame, output))
+        return;
+      if (output.id) nodus_tensor_destroy(output.id);
+      raw_stack_push_abstract_tensor(frame, left);
+      raw_stack_push_abstract_tensor(frame, right);
     };
     if (registry.register_tool(tool_ir::make_registry_entry(std::move(ir))))
       ++registered;

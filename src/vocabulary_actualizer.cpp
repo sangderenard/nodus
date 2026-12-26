@@ -204,6 +204,8 @@ std::string generate_op_source(const nodus::ops::OpDesc& op,
     ss << "    void shutdown() override {}\n";
     ss << "    void tick(double, HostAPI&) override {}\n";
     ss << "    void render(RenderContext&) override {}\n";
+    // Its operands are read, never kept nor destroyed: in a table with a tensor_returns row they go back to the mint.
+    ss << "    ToolTensorRole tensor_role() const override { return ToolTensorRole::Borrower; }\n";
     ss << "    int32_t port_count() const override { return 2; }\n";
     ss << "    ToolPortSpec port_spec(int32_t idx) const override {\n";
     ss << "        if (idx == 0) return ToolPortSpec{ToolPortKind::Argument, "

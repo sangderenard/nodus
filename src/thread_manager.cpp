@@ -314,6 +314,8 @@ struct RowPortBinding {
     int ports = 0;                                // it has contacts for this many (gp_canvas_row_port_span)
     bool owner = false;
     const char* trace = nullptr;
+    int took_port = -1;                           // the input port that last gave a token in this run, and its edge's
+    size_t took_edge = 0;                         // place in the request: a port with many edges goes on from there
 };
 // Opt-in FIFO diagnostics for live catalogue rows, including direct tree wires.
 // Inspect only the handle value supplied by the row, never read a second sample.
@@ -449,13 +451,21 @@ static int32_t row_port_consume(void* host, int32_t port, void* out, size_t capa
     if (!b || !b->req || !b->fifo_table || !out || port < 0 || port >= b->ports) return 0;
     const int contact = row_port_contact(b->row, port);
     // An input port may have several edges ending at it (a mint's "returned" taking every table's returns): the next
-    // waiting token of any of them, an empty edge passing to the next one.
-    for (const auto& e : b->req->edges) {
+    // waiting token of any of them, an empty edge passing to the next one. A row that drains such a port asks once per
+    // token, so the search goes on at the edge that gave the last one: from the start each time, a bin with many edges
+    // spent its run finding the same empty ones again. The order the tokens come in is the same.
+    const auto& edges = b->req->edges;
+    const size_t first = b->took_port == port && b->took_edge < edges.size() ? b->took_edge : 0;
+    for (size_t k = 0; k < edges.size(); ++k) {
+        const size_t at = first + k < edges.size() ? first + k : first + k - edges.size();
+        const auto& e = edges[at];
         if (e.b_module != b->mod_idx || e.b_contact_idx != contact) continue;
         const uint64_t reader = canvas_contact_key(tick_canvas(*b->req), b->mod_idx, contact);
         gp_table_edge_subscribe_ex(b->fifo_table, e.edge_idx, reader, /*start_at_head=*/1);
         int32_t got = 0;
         if (!gp_table_edge_consume(b->fifo_table, e.edge_idx, reader, out, static_cast<int32_t>(capacity), &got) || got <= 0) continue;
+        b->took_port = port;
+        b->took_edge = at;
         if (b->trace) trace_row_transfer(*b,port,"in",out,got);
         if (written) *written = static_cast<size_t>(got);
         return 1;
@@ -1294,6 +1304,8 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
             const unsigned long long outer = gp_table_run_begin();
             ~Run() { gp_table_run_end(outer); }
         } const run;
+        if (mod.drag > 0)
+            for (const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(mod.drag); std::chrono::steady_clock::now() < until;) {}
         // Handle per-module execution cadence (exec_skip_count): manager maintains a persistent
         // counter per module and only executes the module once every (exec_skip_count+1) frames.
         if (mod.module_idx >= 0) {

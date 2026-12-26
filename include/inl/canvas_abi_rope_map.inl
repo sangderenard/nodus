@@ -919,6 +919,7 @@ static void canvas_clear_workspace(GP_CanvasContextImpl* ctx) {
     ctx->graph->module_free_clock.clear();
     ctx->graph->module_guard.clear();
     ctx->graph->module_batch.clear();
+    ctx->graph->module_drag.clear();
     ctx->graph->module_stress.clear();
     ctx->graph->module_object.clear();
     ctx->module_table_rows.clear();
@@ -1204,6 +1205,7 @@ static void canvas_destroy_module(GP_CanvasContextImpl* ctx, int module_idx) {
     erase_at(ctx->graph->module_clock_source);
     erase_at(ctx->graph->module_guard);
     erase_at(ctx->graph->module_batch);
+    erase_at(ctx->graph->module_drag);
     erase_at(ctx->graph->module_stress);
     erase_at(ctx->graph->module_object);
     erase_at(ctx->module_table_rows);
@@ -6635,6 +6637,18 @@ extern "C" int gp_canvas_set_module_batch(GP_CanvasContext* ctx_, int module_idx
     }
     auto& b = all[static_cast<size_t>(module_idx)];
     if ((b ? b->most : 0) != batch) b = batch ? std::make_shared<nodus::RowBatch>(batch) : nullptr;
+    return 1;
+}
+
+extern "C" int gp_canvas_set_module_drag(GP_CanvasContext* ctx_, int module_idx, int us) {
+    auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    if (!ctx || !ctx->graph || us < 0 || us > 100000 || module_idx < 0 || module_idx >= static_cast<int>(ctx->modules.size())) return 0;
+    auto& all = ctx->graph->module_drag;
+    if (module_idx >= static_cast<int>(all.size())) {
+        if (!us) return 1;
+        all.resize(static_cast<size_t>(module_idx) + 1);
+    }
+    all[static_cast<size_t>(module_idx)] = us;
     return 1;
 }
 

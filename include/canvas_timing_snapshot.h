@@ -13,7 +13,7 @@ namespace nodus::canvas_hook {
 inline constexpr uint32_t kTimingMagic = 0x3154484Eu; // "NHT1"
 inline constexpr uint32_t kTimingVersion = 2;
 enum TimingSnapshotFlag : uint32_t {
-    timing_topology_partial = 1, // a nested Free holder was inaccessible or a declared topology record failed to copy
+    timing_topology_partial = 1, // a nested canvas was busy and had never been read, or a declared topology record failed to copy
     timing_measurement_enabled = 2, // measurement enablement was requested for the observed subtree
     timing_clock = 8, // the graph's own tick count and the table that asked follow everything else (a request with row = 1)
     timing_kits = 16, // this instance's kits follow everything else (TimingKit)
@@ -24,7 +24,7 @@ enum TimingSnapshotFlag : uint32_t {
 };
 enum TimingTableFlag : uint32_t {
     timing_table_measured = 1,   // the scheduler supplied the run and total-wall-time counters
-    timing_table_nested_unavailable = 2, // the table holds a canvas but it is running Free
+    timing_table_nested_unavailable = 2, // it holds a canvas that was in the middle of a tick and has no earlier reading
     timing_table_paused = 4,
     timing_table_joinable = 8,   // its rows, source at hand, can be compiled into one row with others (graph_cluster.h)
 };
@@ -40,7 +40,7 @@ static_assert(sizeof(TimingHeader) == 40);
 struct TimingCanvas {
     int32_t parent_canvas = -1, parent_module = -1, parent_row = -1;
     uint32_t module_count = 0;
-    uint64_t monotonic_ns = 0;     // this canvas's own observation start
+    uint64_t monotonic_ns = 0;     // when this canvas was read: one that was busy is given as it last was
 };
 static_assert(sizeof(TimingCanvas) == 24);
 
@@ -80,6 +80,9 @@ static_assert(sizeof(TimingWire) == 28);
 // One edge's or wire's readings while the edge meter runs (table_abi.h gp_table_meter_edges) and its settings now.
 // NHT1's bytes carry them after the wires when its header says timing_readings: for each edge, then each wire, a
 // PathRecord; then each canvas's meter time (u64), the wires', the observation's (u64), one tensor's and one clock read's (f64).
+// Of what was written, `reads` were taken by the slowest reader and `dropped` were overwritten before it took them; the rest
+// waits. Where nobody reads (`unread`) nothing is taken and nothing waits. `occupancy_sum` over reads + dropped is how many
+// ticks a packet lay there, whichever way it left.
 struct PathReading {
     uint64_t feeds = 0, writes = 0, reads = 0, bytes = 0, refused = 0, dropped = 0, occupancy_sum = 0, full_ticks = 0;
     uint32_t occupancy = 0, slots = 0;
@@ -89,23 +92,24 @@ struct PathReading {
     // several packets and those that left some of what they found, the packets found and taken, the most in one run.
     uint64_t turns = 0, several = 0, left = 0, found = 0, taken = 0;
     uint32_t most = 0;
+    bool unread = false;
 };
 
 struct PathRecord {
     uint64_t counts[13]{};
     uint32_t occupancy = 0, slots = 0;
     int32_t keep = 0, on_change = 0, empty = 0, delay = 0;
-    uint32_t flags = 0, most = 0;   // 1 metered, 2 tensor, 4 joined
+    uint32_t flags = 0, most = 0;   // 1 metered, 2 tensor, 4 joined, 8 nobody reads it
     PathRecord() = default;
     explicit PathRecord(const PathReading& r)
         : counts{r.feeds, r.writes, r.reads, r.bytes, r.refused, r.dropped, r.occupancy_sum, r.full_ticks,
                  r.turns, r.several, r.left, r.found, r.taken},
           occupancy(r.occupancy), slots(r.slots), keep(r.keep), on_change(r.on_change), empty(r.empty), delay(r.delay),
-          flags((r.metered ? 1u : 0u) | (r.tensor ? 2u : 0u) | (r.joined ? 4u : 0u)), most(r.most) {}
+          flags((r.metered ? 1u : 0u) | (r.tensor ? 2u : 0u) | (r.joined ? 4u : 0u) | (r.unread ? 8u : 0u)), most(r.most) {}
     PathReading reading() const {
         return {counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], counts[6], counts[7], occupancy, slots,
                 keep, on_change, empty, delay, (flags & 1u) != 0, (flags & 2u) != 0, (flags & 4u) != 0,
-                counts[8], counts[9], counts[10], counts[11], counts[12], most};
+                counts[8], counts[9], counts[10], counts[11], counts[12], most, (flags & 8u) != 0};
     }
 };
 static_assert(sizeof(PathRecord) == 136);

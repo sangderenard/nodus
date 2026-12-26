@@ -1075,6 +1075,30 @@ add_dependencies(nodus_kit_time nodus_row_build)
 add_test(NAME row_travel_test COMMAND row_travel_test ${CMAKE_CURRENT_BINARY_DIR}/row-travel $<TARGET_FILE:nodus_row_build>)
 
 # The edge meter: every edge and wire of a tree listened to, on the graph page, for its cost. Run it with a work folder.
+# Whether the graph timing can be believed, on graphs whose true numbers are known (docs/TIMING_ON_LOAN.md).
+add_executable(mock_network_test tests/mock_network_test.cpp)
+target_include_directories(mock_network_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/tests
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools/house)
+target_link_libraries(mock_network_test PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
+target_compile_features(mock_network_test PUBLIC cxx_std_20)
+target_compile_definitions(mock_network_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
+add_executable(mock_network_watch tests/mock_network_watch.cpp)
+target_include_directories(mock_network_watch PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/tests
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
+target_link_libraries(mock_network_watch PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
+target_compile_features(mock_network_watch PUBLIC cxx_std_20)
+target_compile_definitions(mock_network_watch PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
+# Three microphones, three sources in open space and the row program that finds the sources again; with its graph page.
+add_executable(sound_network_test tests/sound_network_test.cpp)
+target_include_directories(sound_network_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/tests
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools/house)
+target_link_libraries(sound_network_test PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
+target_compile_features(sound_network_test PUBLIC cxx_std_20)
+target_compile_definitions(sound_network_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
+add_executable(graph_run_report_test tests/graph_run_report_test.cpp)
+target_include_directories(graph_run_report_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_features(graph_run_report_test PUBLIC cxx_std_20)
+target_compile_definitions(graph_run_report_test PRIVATE NOMINMAX)
 add_executable(edge_meter_test tests/edge_meter_test.cpp)
 target_include_directories(edge_meter_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(edge_meter_test PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})

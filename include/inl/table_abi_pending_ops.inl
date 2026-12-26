@@ -305,8 +305,11 @@ static void ensure_edge_fifos(GP_TableContext* ctx) {
     if (ctx->edge_fifos.size() > ctx->edges.size()) {
         ctx->edge_fifos.resize(ctx->edges.size());
     }
-    for (auto &fifo : ctx->edge_fifos) {
-        fifo.set_friction_regions(ctx->st.cable_fifo_friction_regions);
+    // Every read and write of any edge comes through here, so what touches every FIFO is done only when the style has
+    // changed: done each time, a call cost more the more edges the canvas had, and the workers wrote one another's lines.
+    if (const int regions = ctx->st.cable_fifo_friction_regions; ctx->fifo_friction_told != regions) {
+        for (auto &fifo : ctx->edge_fifos) fifo.set_friction_regions(regions);
+        ctx->fifo_friction_told = regions;
     }
     while (ctx->edge_batch_metadata.size() < ctx->edges.size()) {
         ctx->edge_batch_metadata.emplace_back(GP_TableEdgeBatchMetadata{});

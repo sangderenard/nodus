@@ -305,7 +305,7 @@ private:
             if (t < 0 || std::size_t(t) >= tables_.size()) continue;
             policy::Table r;
             r.canvas = tables_[std::size_t(t)].canvas; r.module = tables_[std::size_t(t)].module;
-            r.mode = s.mode; r.skip = s.skip; r.clock = s.clock;
+            r.mode = s.mode; r.skip = s.skip; r.clock = s.clock; r.batch = s.batch; r.workers = s.workers;
             p.tables.push_back(r);
         }
         on_ = to;

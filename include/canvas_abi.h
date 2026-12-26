@@ -720,6 +720,9 @@ int gp_canvas_set_module_guard(GP_CanvasContext* ctx, int module_idx, int guard)
 int gp_canvas_get_module_guard(GP_CanvasContext* ctx, int module_idx, int* out_guard, int* out_failed_row);
 // How much of what waits the table may take in one run (row_batch.h): 0 as its rows are built, else up to that. Saved.
 int gp_canvas_set_module_batch(GP_CanvasContext* ctx, int module_idx, int batch);
+// A table held up on purpose, by `us` more in every run (0 none, up to 100000): what the graph loses by it says whether
+// the graph waits for that table. For a copy that is being measured; never saved and never copied.
+int gp_canvas_set_module_drag(GP_CanvasContext* ctx, int module_idx, int us);
 int gp_canvas_get_module_batch(GP_CanvasContext* ctx, int module_idx, int* out_batch);
 // How the jobs a table hands out may be cut under stress: the level they are stripped to (0 whole, up to 64) and the time in
 // us one should be back in (0 none, up to 2000000000). Its rows ask for both (ToolRowPortAccess::stress). Saved.

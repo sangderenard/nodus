@@ -723,13 +723,20 @@ bool read_fused(NodusHeadlessGraph* g, int32_t table, bool take, FusedTable& out
 }
 // The fused tables of this instance as a reading gives them, by the reading's own numbering. What each stands for is read
 // from its row once, and again only after a change.
-void see_units(NodusHeadlessGraph* top, const std::map<NodusHeadlessGraph*, int32_t>& ordinals, nodus::canvas_hook::TimingSnapshot& s) {
+// `still`: every canvas was read between two of its ticks. Where one was not, a changed graph's workers wait here, once for
+// each change: what is compiled into a row is asked of the row itself.
+void see_units(NodusHeadlessGraph* top, const std::map<NodusHeadlessGraph*, int32_t>& ordinals, nodus::canvas_hook::TimingSnapshot& s, bool still) {
     if (top->parent) return;
     const std::array<uint64_t, 3> now{top->units_laid, top->fuse_epoch, s.tables.size()};
-    if (now != top->units_seen) {
+    bool changed = now != top->units_seen;
+    for (const auto& t : s.tables) if (t.head.flags & nodus::canvas_hook::timing_table_nested_unavailable) changed = false;   // with the next reading
+    std::shared_ptr<void> held;
+    std::vector<NodusHeadlessGraph*> standing;
+    if (changed && !still) { held = hold_tree(top, standing); changed = bool(held); }
+    if (changed) {
         top->units_seen = now;
         top->units.clear();
-        for (const auto& [g, canvas] : ordinals) for (int32_t m = 0, n = nodus_headless_get_module_count(g); m < n; ++m) {
+        for (const auto& [g, canvas] : ordinals) for (int32_t m = 0, n = held && std::find(standing.begin(), standing.end(), g) == standing.end() ? 0 : nodus_headless_get_module_count(g); m < n; ++m) {
             GP_CanvasModuleRowInfo info{};
             char id[512] = {};
             int32_t paused = 0;

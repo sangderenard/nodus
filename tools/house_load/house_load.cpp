@@ -692,7 +692,8 @@ int main(int argc, char** argv) {
         fault_ports(top, faults);
         std::map<std::string, std::string> said;
         std::printf("house run: %zu fault ports\n", faults.size());
-        time_tables(top);
+        // For the printed reports of this run only. Whoever looks at a running house has its tables timed while they look.
+        if (std::getenv("HOUSE_RUN_MODES") || std::getenv("HOUSE_RUN_WATCH")) time_tables(top);
         if (!nodus_headless_run_start(top, 60.0)) { std::fprintf(stderr, "house run: the graph would not start its clock\n"); return 1; }
         const auto began = std::chrono::steady_clock::now();
         const auto since = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count(); };

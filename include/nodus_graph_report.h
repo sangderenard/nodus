@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <map>
 #include <memory>
@@ -47,13 +48,18 @@ public:
     bool due(Clock::time_point now, bool force = false) {
         boundary_ = now;
         if (!force && now < next_) return false;
-        next_ = now + every_;
+        // Looks are spaced unevenly, never later than asked for, so that they do not fall in step with the graph; and by as
+        // much as keeps them under a share of the time, whatever was asked for. With nobody looking they grow rarer.
+        phase_ += .6180339887; phase_ -= std::floor(phase_);
+        const auto gap = std::max(every_, std::min<Clock::duration>(std::chrono::nanoseconds(cost_ns_ * share), rarest));
+        next_ = now + std::chrono::duration_cast<Clock::duration>(gap * (.75 + .25 * phase_));
+        if (!window_ && !force) every_ = std::min<Clock::duration>(every_ * 2, rarest);
         return true;
     }
     // A named window over part of the run (the edge meter's): its own entry on the page, its table times and ticks
     // counted from its first sample. The same name in one run replaces its entry. While one is open the run's own
     // entry waits, so there is still one page write per sample.
-    void begin_window(std::string name) { window_ = std::make_shared<Window>(); window_->name = std::move(name); }
+    void begin_window(std::string name) { window_ = std::make_shared<Window>(); window_->name = std::move(name); every_ = usual; }
     void end_window() { window_.reset(); every_ = usual; }
     // How often a sample is taken while the window is open; a shorter wait begins at once.
     void window_every(Clock::duration every) {
@@ -63,20 +69,28 @@ public:
     void offer(Snapshot snapshot, Clock::time_point now, uint64_t ticks) {
         const double seconds = std::chrono::duration<double>(now - start_).count();
         const uint64_t run_ticks = ticks - start_ticks_;
-        if (window_ && !window_->opened) {
-            window_->opened = true;
-            window_->seconds = seconds; window_->ticks = run_ticks;
-            for (const auto& t : snapshot.tables)
-                window_->tables.emplace(std::make_pair(t.head.canvas, t.head.module), std::make_pair(t.head.runs, t.head.wall_seconds));
-            return;
+        cost_ns_ = std::min<uint64_t>(snapshot.observe_ns, 1000000000ull);
+        const bool opens = window_ && !window_->opened;
+        if (opens) { window_->opened = true; window_->seconds = seconds; window_->ticks = run_ticks; }
+        for (auto& t : snapshot.tables) {
+            const auto key = std::make_pair(t.head.canvas, t.head.module);
+            const bool timed = (t.head.flags & canvas_hook::timing_table_measured) != 0;
+            // Timing is lent and taken back, and counts on from where it was: the run's own entry has the times only of a
+            // table that was timed all along,
+            const auto all_along = timed_.try_emplace(key, timed).first;
+            all_along->second = all_along->second && timed;
+            if (!window_) {
+                if (!all_along->second) { t.head.flags &= ~uint32_t(canvas_hook::timing_table_measured); t.head.runs = 0; t.head.wall_seconds = 0.; }
+                continue;
+            }
+            // and a window's from the first sample that has this table timed.
+            if (!timed) continue;
+            const auto [was, first] = window_->tables.try_emplace(key, Began{t.head.uuid, t.head.runs, t.head.wall_seconds});
+            if (!first && was->second.uuid != t.head.uuid) was->second = {t.head.uuid, t.head.runs, t.head.wall_seconds};
+            t.head.runs -= std::min(t.head.runs, was->second.runs);
+            t.head.wall_seconds = std::max(0., t.head.wall_seconds - was->second.seconds);
         }
-        if (window_) {
-            for (auto& t : snapshot.tables)
-                if (const auto was = window_->tables.find({t.head.canvas, t.head.module}); was != window_->tables.end()) {
-                    t.head.runs -= std::min(t.head.runs, was->second.first);
-                    t.head.wall_seconds = std::max(0., t.head.wall_seconds - was->second.second);
-                }
-        }
+        if (opens) return;
         std::erase_if(peers_, [&](const auto& p) { return Clock::now() - p.second.came > quiet; });
         auto sample = std::make_shared<const Sample>(Sample{std::move(snapshot),
             seconds - (window_ ? window_->seconds : 0.), run_ticks - (window_ ? window_->ticks : 0), window_ ? window_->name : "", peers_});
@@ -183,18 +197,24 @@ private:
         less(now.wires_meter_ns, was.wires_meter_ns);
         return out;
     }
+    struct Began { decltype(canvas_hook::TimingTableHead{}.uuid) uuid{}; uint64_t runs{}; double seconds{}; };
     struct Window {
         std::string name;
         bool opened = false;
         double seconds{};
         uint64_t ticks{};
-        std::map<std::pair<int32_t, int32_t>, std::pair<uint64_t, double>> tables;   // runs and seconds at its start
+        std::map<std::pair<int32_t, int32_t>, Began> tables;   // at its start
     };
     std::shared_ptr<Window> window_;
     const std::string path_, id_, label_;
     Clock::time_point start_{}, next_{}, boundary_{};
     static constexpr Clock::duration usual = std::chrono::seconds(2);
+    static constexpr Clock::duration rarest = std::chrono::seconds(64);
+    static constexpr uint64_t share = 200;     // a look takes at most one part in this of the time
     Clock::duration every_ = usual;
+    uint64_t cost_ns_{};                        // what the last look took of the graph's own thread
+    double phase_{};
+    std::map<std::pair<int32_t, int32_t>, bool> timed_;     // in every sample of the run so far
     uint64_t start_ticks_{};
     bool started_{};
     std::atomic<std::shared_ptr<const Sample>> latest_{};

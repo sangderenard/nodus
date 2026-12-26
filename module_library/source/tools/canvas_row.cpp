@@ -16,6 +16,11 @@
 #include <string>
 #include <system_error>
 #include <vector>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace nodus::canvas_row {
 
@@ -32,14 +37,20 @@ constexpr uint64_t kCanvasRowMaxBytes = uint64_t(1) << 32;
 constexpr int32_t kMetaRecordWords = 16;            // GP_META_RECORD_WORDS
 constexpr int32_t kMetaRecordsKept = 1024;          // a group FIFO's ring (table_abi_meta_feed.inl)
 
-// The canvas file the headless graph reads and writes, in a private scratch name for this one call.
+// The canvas file the headless graph reads and writes, in a private scratch name for this one call: this process's too,
+// since a library stands at the same address in every process that has it.
 std::filesystem::path scratch_path() {
     static std::atomic<uint64_t> serial{0};
     std::error_code ec;
     auto dir = std::filesystem::temp_directory_path(ec);
     if (ec) dir = std::filesystem::current_path();
-    char name[96];
-    std::snprintf(name, sizeof(name), "nodus_canvas_row_%p_%llu.nodus.txt", static_cast<void*>(&serial),
+#ifdef _WIN32
+    const int process = _getpid();
+#else
+    const int process = static_cast<int>(getpid());
+#endif
+    char name[112];
+    std::snprintf(name, sizeof(name), "nodus_canvas_row_%d_%p_%llu.nodus.txt", process, static_cast<void*>(&serial),
                   static_cast<unsigned long long>(serial.fetch_add(1)));
     return dir / name;
 }

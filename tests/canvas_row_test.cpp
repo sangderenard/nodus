@@ -1169,6 +1169,7 @@ void linked_clock_case(const char* tool_id, const std::filesystem::path& dir) {
     int32_t inner = -1;
     for (const auto& t : seen.policy.tables) inner = std::max(inner, t.canvas);
     CHECK(inner == 1);
+    int32_t held_by = -1;
     auto p = policy_make(gp::Command::apply, seen.receipt.topology);
     for (const auto& [module, clock, skip] : {std::array{by_path, gp::follow_path(0, path), 2}, std::array{by_tick, gp::follow_tick(inner), 0}}) {
         gp::Table t;
@@ -1176,8 +1177,28 @@ void linked_clock_case(const char* tool_id, const std::filesystem::path& dir) {
         p.tables.push_back(t);
     }
     CHECK(policy_call(g, p).receipt.status == 1);
+    // How many threads share the inner canvas's tick, by the table that holds it: read back, undone, kept in the file.
+    {
+        gp::Table t;
+        for (const auto& x : seen.policy.tables) if (x.canvas == 0 && t.module < 0) {
+            auto q = policy_make(gp::Command::apply, seen.receipt.topology);
+            q.head.trial_ticks = 100;
+            t.canvas = 0; t.module = x.module; t.workers = 3;
+            q.tables = {t};
+            if (policy_call(g, q).receipt.status != 1) t.module = -1;   // it holds no canvas: refused, and nothing is on trial
+        }
+        CHECK(t.module >= 0);
+        const auto workers = [&](NodusHeadlessGraph* of) { for (const auto& x : policy_call(of, policy_make(gp::Command::current, 0)).policy.tables) if (x.canvas == 0 && x.module == t.module) return x.workers; return -9; };
+        CHECK(workers(g) == 3);
+        CHECK(policy_call(g, policy_make(gp::Command::revert, seen.receipt.topology)).receipt.status == 1 && workers(g) == 0);
+        auto q = policy_make(gp::Command::apply, seen.receipt.topology);
+        t.workers = 5; q.tables = {t};
+        CHECK(policy_call(g, q).receipt.status == 1 && workers(g) == 5);
+        held_by = t.module;
+    }
     const auto check = [&](NodusHeadlessGraph* of, const char* when) {
         const auto now = policy_call(of, policy_make(gp::Command::current, 0)).policy;
+        for (const auto& x : now.tables) if (x.canvas == 0 && x.module == held_by) CHECK(x.workers == 5);
         for (const auto& t : now.tables) if (t.canvas == 0) {
             if (t.module == by_path) CHECK(t.clock == gp::follow_path(0, path));
             if (t.module == by_tick) CHECK(t.clock == gp::follow_tick(inner));
