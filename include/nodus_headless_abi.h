@@ -346,6 +346,8 @@ NODUS_HEADLESS_API int32_t nodus_headless_serve_graph(NodusHeadlessGraph* g, int
 // The canvas compiles itself and rests as few rows (module_library/source/tools/fuse_keeper.cpp): lays the table that does it,
 // or leaves the one that is there as it was saved. The table's index, -1 with why.
 // `hold`: a line for each kind of table that stands still while it times a group, by how its name begins; null for none.
+// How many tables in this instance now run as one row in place of others (a save made after fusing starts with them).
+NODUS_HEADLESS_API int32_t nodus_headless_fused_units(NodusHeadlessGraph* g);
 NODUS_HEADLESS_API int32_t nodus_headless_fuse_itself(NodusHeadlessGraph* g, const char* repo, const char* builder, const char* hold, char* error, int32_t error_capacity);
 // Kits (include/kit_records.h): a group of tables of one canvas, compiled as one row as above, that the instance at the far
 // end of `link_id` lays and runs as a table of its own. `link_id` is a link this instance offers over a hub, whose far end

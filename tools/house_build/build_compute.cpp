@@ -2912,6 +2912,7 @@ void lay_bench(HouseBuild& h, const std::string& name, const std::string& file, 
     const NodusHeadlessFifoConfig fifo{8, 4, 0, nodus_headless_abstract_tensor_type_id(), 2, 16, 0};
     std::map<std::string, int> table;
     std::map<std::string, const MachineTable*> design;
+    std::vector<std::pair<int, int>> ending;    // what ends on the bench: every table's used-up blocks, every outlet with nothing in it
     for (const auto& m : bench.machines) {
         auto& kind = bench.kinds.at(m.kind);
         kind.class_text = with_power(kind.class_text);
@@ -2943,6 +2944,7 @@ void lay_bench(HouseBuild& h, const std::string& name, const std::string& file, 
                 throw std::runtime_error(identity + ": its power board's " + r.tool + ": " + why);
             ++at;
         }
+        ending.push_back({t, pin(h.row(canvas, t, "tensor_returns"), 0)});
         if (!nodus_headless_set_module_exec_mode(canvas, t, 3)) throw std::runtime_error(identity + ": cannot run on its own");
     }
     std::set<std::pair<std::string, std::string>> fed, led;    // sockets with a lead in them
@@ -3011,16 +3013,25 @@ void lay_bench(HouseBuild& h, const std::string& name, const std::string& file, 
             edge(canvas, table.at(instrument), contact, t, pin(row, k), fifo);
             led.insert({instrument, std::string("screen.") + PhosphorScreenSettings::landing[k]});
         }
-        port_out(canvas, t, pin(row, PhosphorScreenSettings::picture_pin), "screen", tensor_fifo(2, true));   // a face is seen as it is now
+        // A face is seen as it is now. A bench by itself has nobody behind it: its picture ends here, and is seen on its cable.
+        if (h.house != h.top) port_out(canvas, t, pin(row, PhosphorScreenSettings::picture_pin), "screen", tensor_fifo(2, true));
+        else ending.push_back({t, pin(row, PhosphorScreenSettings::picture_pin)});
     }
-    // An outlet with nothing in it still gives its signal: a port of the bench, the newest kept. (An Output row without a cable takes
-    // nothing, and the next outlet would send what was meant for it.)
+    // An outlet with nothing in it still gives its signal, so it has a terminator. (An Output row without a cable takes nothing, and
+    // the next outlet would send what was meant for it.)
     for (const auto& m : bench.machines)
         for (const auto& [socket, field] : design.at(m.placement)->outputs) {
             (void)field;
             if (!led.contains({m.placement, socket}))
-                port_out(canvas, table.at(m.placement), machine_contact(*design.at(m.placement), socket), m.placement + "/" + socket, tensor_fifo(2, true));
+                ending.push_back({table.at(m.placement), machine_contact(*design.at(m.placement), socket)});
         }
+    // The terminators: a mint without a size to each, which frees what it is given.
+    Layout ends;
+    for (std::size_t k = 0; k < ending.size(); ++k) ends.work.push_back({"tensor_mint", {}});
+    int end_row = 0;
+    const int end_table = board(h, canvas, name + "/terminators", cls("BenchTerminators"), ends, &end_row);
+    for (std::size_t k = 0; k < ending.size(); ++k)
+        edge(canvas, ending[k].first, ending[k].second, end_table, pin(end_row + int(k), 0), {8, 32, 0, nodus_headless_abstract_tensor_type_id(), 2, 16, 0});
 }
 
 // ---- the Resident rack and the SpeakToMe Bridge --------------------------------------------------------------------------------

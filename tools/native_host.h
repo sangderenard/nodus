@@ -715,6 +715,13 @@ private:
             std::fprintf(stderr, "nodus: start-up: what fuses the graph could not be %s\n", on ? "started" : "held");
     }
     void call_tuner() {
+        // Tuned first, then compiled: a graph saved with its tables already in one row was through this, and what is asleep in
+        // that row has no settings worth a search. A new lay is tuned.
+        if (const int32_t units = nodus_headless_fused_units(g_)) {
+            std::fprintf(stderr, "nodus: start-up: the graph was saved fused (%d units), so it was tuned before; on with the start\n", units);
+            let_fuse(true);
+            return;
+        }
 #if defined(_WIN32)
         const auto program = std::filesystem::path(o_.beside) / "nodus_graph_solve.exe";
 #else

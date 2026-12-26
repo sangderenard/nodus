@@ -1283,6 +1283,21 @@ extern "C" int32_t nodus_headless_tell_viewer(NodusHeadlessGraph* g, const char*
     return nodus_headless_lay_cable(g, pair.c_str(), fifo.c_str(), &kind, error, error_capacity) >= 0 ? 1 : 0;
 }
 
+extern "C" int32_t nodus_headless_fused_units(NodusHeadlessGraph* g) {
+    if (!g || !g->ctx) return 0;
+    while (g->parent) g = g->parent;
+    std::vector<NodusHeadlessGraph*> all;
+    canvases_of(g, all);
+    int32_t units = 0;
+    for (auto* c : all) for (int32_t m = 0, n = nodus_headless_get_module_count(c); m < n; ++m) {
+        GP_CanvasModuleRowInfo info{};
+        char id[512] = {};
+        int32_t paused = 0;
+        nodus_headless_get_module_paused(c, m, &paused);
+        units += !paused && gp_canvas_get_declared_module_row(c->ctx, m, 0, &info, id, sizeof(id)) >= 0 && std::string(id).rfind("nodus.fused.", 0) == 0;
+    }
+    return units;
+}
 extern "C" int32_t nodus_headless_fuse_itself(NodusHeadlessGraph* g, const char* repo, const char* builder, const char* hold, char* error, int32_t error_capacity) {
     if (!g || !g->ctx || g->parent) return say(error, error_capacity, "a top canvas fuses itself", -1);
     if (!repo || !*repo || !builder || !*builder) return say(error, error_capacity, "which checkout, and which row builder", -1);
