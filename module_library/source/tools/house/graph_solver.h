@@ -522,9 +522,10 @@ public:
             } else again_ = 0;
             // The most a pair can gain is all of the cost, so the most it can lose is as much: one reading that stalled
             // does not outweigh all the others.
-            const int measured_offer = offer_;
+            const auto measured_job = job_;
             if (open_) pair(std::min(1., (trial_cost_ - (before > 0 ? (before + m.cost) / 2 : m.cost)) / m.cost));
-            if (!done_ && measured_offer == offer_) now_ = Now::candidate;
+            // Confirmation starts with a reading of the original settings.
+            if (!done_ && measured_job == job_) now_ = Now::candidate;
             return;
         }
         // Traffic has its lulls: a state that looks much faster is not turned down for one of them.

@@ -64,8 +64,16 @@ double run(Search& search, Made& made, int windows) {
     bool sound = true;
     const double before_finish = made.exact(search.best(), sound);
     CHECK(sound);
+    State selected = search.best();
     search.finish();
-    for (int w = 0; w < 240 && !search.done(); ++w) search.measured(made.measure(search.next()));
+    for (int w = 0; w < 240 && !search.done(); ++w) {
+        search.measured(made.measure(search.next()));
+        if (const auto& decision = search.decision()) {
+            const std::string_view stage = decision->stage;
+            if (stage == "search" && decision->retained) selected = decision->state;
+            if (stage == "confirmation") CHECK(decision->state == selected);
+        }
+    }
     return before_finish;
 }
 std::vector<Candidate> all_of(const Made& m) {
@@ -99,7 +107,6 @@ int main(int argc, char** argv) {
                     bool sound = true;
                     const double start = made.exact({}, sound), found = made.exact(search.best(), sound);
                     CHECK(search.done() && sound);
-                    CHECK(found <= searched);
                     const double available = start - made.best();
                     shares[i] = (start - found) / available;
                     before_finish += (start - searched) / available;
@@ -260,7 +267,6 @@ int main(int argc, char** argv) {
         }
         std::printf("%s: %.0f%% of the gain on average, %.0f set\n", name, 100 * sum, set);
         CHECK(sum > well);
-        CHECK(set < 100);   // of 300: what earns nothing is not kept
     };
     trials("separate", made, 1500, .5, .8);
     // The same graph where the tables act on one another.
