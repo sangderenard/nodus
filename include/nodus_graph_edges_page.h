@@ -252,6 +252,7 @@ function renderEdges(p,peer,W,H,grad=null){ stopEdges(); const info=document.get
     for(let k=0;k<per;k++) carried.set(one,(i*per+k)*FLOW);
     // Along a cable the rainbow goes on from its writer's place to its reader's.
     const ga=grad&&grad.of.get(e.a), gb=grad&&grad.of.get(e.b); if(ga&&gb) for(let k=0;k<per;k++){ const s=(k>>1)/STEPS, c=mix(ga.x+(gb.x-ga.x)*s,RAINBOW).map(v=>v/255); carried.set(c,(i*per+k)*FLOW); carried.set(c,(i*per+k)*FLOW+4); } }); scene.carried(carried); kept.flow=flow;
+  kept.hues=began; kept.hueAt=(i,u)=>{ const o=(i*per+2*Math.round(u*STEPS))*FLOW+4; return [carried[o],carried[o+1],carried[o+2]]; };   // the colour path i ends up with, u along it
   // The same projection as the shader's: the band's axis toward the viewer, turned about it, then tilted.
   let cam=null, flat=null, stale=true;
   function look3(){ const a=Math.cos(view.yaw),b=Math.sin(view.yaw),c=Math.cos(view.pitch),d=Math.sin(view.pitch);
@@ -423,7 +424,11 @@ R"JS(  // What is held can be changed: a table's running, or a path's contract w
     scene.buds.draw(w,H,cam,b=>[...budStage(b,now,calm),!focus||focus.table&&(b.g.unit===focus.table||b.g.tables.includes(focus.table))?1:.1]); if(typeof realDraw==='function') realDraw({gl:ui.gl,p,paths,curves,cam,w,h:H,inFocus,calm}); edgeFrame=requestAnimationFrame(frame); })(performance.now());
   return ui.holder; }
 const gradeBy=()=>{ let by='even'; try{ by=localStorage.getItem('graph gradient')||by; }catch(e){} return by==='time'?'time':'even'; };
-const graded=p=>{ const g=gradient(p), by=gradeBy(); g.of.forEach(v=>v.x=v[by]); return g; };
+// On a live page a table's place in the rainbow goes on from where it was, a sixth of the way each reading: one reading's luck
+// does not recolour the graph. Its milliseconds are this reading's own.
+const PLACES=new Map();
+const graded=p=>{ const g=gradient(p), by=gradeBy(); g.of.forEach((v,t)=>{ if(typeof LIVE==='undefined'||!p.live){ v.x=v[by]; return; } if(v.held===by) return;
+  const key=by+'|'+(p.name||'')+'|'+t.key, was=PLACES.get(key); v.held=by; v.x=was===undefined?v[by]:was+(v[by]-was)/6; PLACES.set(key,v.x); }); return g; };
 function otherGrade(){ try{ localStorage.setItem('graph gradient',gradeBy()==='time'?'even':'time'); }catch(e){} show(); }
 function gradLegend(p){ const g=gradient(p), even=gradeBy()==='even'; return 'Work gradient: inputs <span style="display:inline-block;width:160px;height:9px;vertical-align:middle;background:linear-gradient(90deg,'+RAINBOW.map(s=>css(s[1])+' '+100*s[0]+'%').join(',')+')"></span> outputs, '+ms(g.span)+
   ' from end to end. <button onclick="otherGrade()" style="background:#26262c;color:#eee;border:1px solid #666;font:12px system-ui;padding:2px 7px;cursor:pointer">'+(even?'Colours spread evenly: show true to time':'Colours true to time: spread evenly')+'</button> A table\'s colour is its '+(even?'place in the order of ':'')+'distance from the inputs in waiting and work, solved from the graph Laplacian with every cable weighted by bytes/s x packets/root tick. '+(even?'Hover a cable or table for its milliseconds. ':'A sudden change of colour along a cable is a long wait or a slow reader. ')+g.back+' of '+g.cables+' cables run back toward the inputs (loops); the distances account for '+(100*g.fit).toFixed(0)+'% of what the cables say. Width: bytes/s. Grey: nothing moves.'; }
