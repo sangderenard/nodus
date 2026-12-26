@@ -1279,7 +1279,7 @@ extern "C" int32_t nodus_headless_tell_viewer(NodusHeadlessGraph* g, const char*
     std::memcpy(state.data() + 8, all.data(), all.size());
     if (!nodus_headless_set_row_state(g, table, 0, state.data(), state.size())) return say(error, error_capacity, "it did not take its settings", 0);
     int32_t kind = 0;
-    const std::string pair = "@rests until watched.nodus.graph.rest:viewer > " + std::string(place), fifo = "bytes " + std::to_string(bytes) + " slots 2";
+    const std::string pair = "@rests until watched.*:viewer > " + std::string(place), fifo = "bytes " + std::to_string(bytes) + " slots 2";
     return nodus_headless_lay_cable(g, pair.c_str(), fifo.c_str(), &kind, error, error_capacity) >= 0 ? 1 : 0;
 }
 
