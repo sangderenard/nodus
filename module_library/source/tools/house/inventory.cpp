@@ -165,7 +165,7 @@ public:
         case 12: return {ToolPortKind::Return,1.f,.95f,"shot request",
                          static_cast<std::uint32_t>(c_.attributed_shots?sizeof(ActorShotRequest):sizeof(ShotRequest))};
         case 13: return {ToolPortKind::Argument,0.f,.95f,"reload",sizeof(std::uint64_t)};
-        case 15: return {ToolPortKind::Return,1.f,.3f,"selected item",sizeof(std::int64_t)};
+        case 15: return {ToolPortKind::Return,1.f,.3f,"hands",sizeof(ActorHand)};
         case 16: return {ToolPortKind::Return,1.f,.97f,"unclaimed fire",sizeof(AdmittedFire)};
         case 17: return {ToolPortKind::Argument,0.f,.99f,"slots watched",sizeof(std::int64_t)};
         case 18: return {ToolPortKind::Return,1.f,.99f,"slots",sizeof(HotbarSlots)};
@@ -207,10 +207,11 @@ public:
         }
         // Authoritative single-shot custody: wait for the ordinary projectile
         // FIFO to accept the shot before consuming the equipped unit's state.
-        for (AdmittedFire fire{}; ports.can_publish(ports.host,12,1) &&
+        const bool shoots = !ports.connected || ports.connected(ports.host,12);   // a house may have no projectile board
+        for (AdmittedFire fire{}; (!shoots || ports.can_publish(ports.host,12,1)) &&
              ports.consume(ports.host,11,&fire,sizeof(fire),&size);) {
             if (size != sizeof(fire)) { context.succeeded=false; return; }
-            if (!fire_game_item(fire,ports)) { context.succeeded=false; return; }
+            if (!fire_game_item(fire,ports,shoots)) { context.succeeded=false; return; }
         }
         for (std::uint64_t actor{}; ports.consume(ports.host,13,&actor,sizeof(actor),&size);)
             if (size==sizeof(actor)) reload_game_item(actor);
@@ -223,11 +224,15 @@ public:
             field(Field::held_by)[*c_.lift_key] == std::int64_t(c_.pickup_actor+1);
         if ((!key_sent_ || *key_sent_ != key_held) && ports.can_publish(ports.host,8,1) &&
             ports.publish(ports.host,8,&key_held,sizeof(key_held))) key_sent_ = key_held;
-        // The item in the pickup actor's hand, for a machine that works by the tool held (the ground, by the shovel).
+        // The item in each hand, for a machine that works by the tool held (the ground, by the shovel).
         if (ports.connected && ports.connected(ports.host,15)) {
-            const std::int64_t held = selected_item(c_.pickup_actor);
-            if ((!item_sent_ || *item_sent_ != held) && ports.can_publish(ports.host,15,1) &&
-                ports.publish(ports.host,15,&held,sizeof(held))) item_sent_ = held;
+            hands_sent_.resize(c_.actors,-1);
+            for (std::size_t actor=0;actor<c_.actors;++actor) {
+                const ActorHand hand{actor,selected_item(actor),std::uint64_t(actor==c_.pickup_actor)};
+                if (hands_sent_[actor]==hand.item) continue;
+                if (!ports.can_publish(ports.host,15,1) || !ports.publish(ports.host,15,&hand,sizeof(hand))) break;
+                hands_sent_[actor]=hand.item;
+            }
         }
         for (std::int64_t watched{}; ports.consume(ports.host,17,&watched,sizeof(watched),&size);)
             if (size == sizeof(watched)) {
@@ -269,13 +274,13 @@ private:
             field(Field::held_by)[index]!=std::int64_t(actor+1)) return c_.game_items.end();
         return item;
     }
-    bool fire_game_item(const AdmittedFire& fire,const ToolRowPortAccess& ports) {
+    bool fire_game_item(const AdmittedFire& fire,const ToolRowPortAccess& ports,bool shoots) {
         const auto item=equipped_pistol(fire.actor);
-        // A pull of the pickup actor's with no pistol in the hand fires nothing here: it goes on to whatever works by
-        // the trigger of the tool held (the ground fills by the shovel's). A pull its wire cannot take is dropped.
-        if (item==c_.game_items.end() && fire.actor==c_.pickup_actor && ports.connected && ports.connected(ports.host,16) &&
+        // A pull with no pistol in the hand fires nothing here: it goes on to whatever works by the trigger of the tool
+        // held (the ground fills by the shovel's). A pull its wire cannot take is dropped.
+        if (item==c_.game_items.end() && ports.connected && ports.connected(ports.host,16) &&
             ports.can_publish(ports.host,16,1)) ports.publish(ports.host,16,&fire,sizeof(fire));
-        if (item==c_.game_items.end() || !item->second.loaded || !c_.next_game_shot ||
+        if (!shoots || item==c_.game_items.end() || !item->second.loaded || !c_.next_game_shot ||
             c_.next_game_shot==std::numeric_limits<std::uint64_t>::max()) return true;
         const auto finite=[](const auto& v) { return std::ranges::all_of(v,[](double x){return std::isfinite(x);}); };
         const auto norm=std::hypot(fire.direction[0],fire.direction[1],fire.direction[2]);
@@ -331,7 +336,7 @@ private:
         unclaimed_.clear();
         actor_unclaimed_.clear();
         key_sent_.reset();
-        item_sent_.reset();
+        hands_sent_.clear();
         mark_changed();
     }
     void mark_changed() { state_dirty_ = poses_dirty_ = sockets_dirty_ = true; }
@@ -521,6 +526,18 @@ private:
             if (static_cast<std::size_t>(target) >= c_.width) return;
             selected = target + 1;
             result = 1;
+            return;
+        }
+        if (action == inventory_put_back) {
+            // What is carried goes back to where it is kept; what is fitted or on the bench stays, and so does a made part.
+            for (std::size_t item=0; item<std::min(c_.portable.size(),items()); ++item) {
+                if (!c_.portable[item] || field(Field::held_by)[item]!=actor+1 || is_installed(item) ||
+                    field(Field::workbench)[0]==std::int64_t(item+1)) continue;
+                field(Field::held_by)[item]=0;
+                for (auto& slot:slots) if (slot==std::int64_t(item+1)) slot=0;
+                result=1;
+            }
+            selected=1;   // as every actor starts: the first tool taken is in the hand
             return;
         }
         const auto items = this->items();
@@ -775,7 +792,7 @@ private:
     std::deque<InventoryPickupRay> unclaimed_;
     std::deque<ActorUseRay> actor_unclaimed_;
     std::optional<std::uint8_t> key_sent_;
-    std::optional<std::int64_t> item_sent_;
+    std::vector<std::int64_t> hands_sent_;   // by actor, the item its hand was last said to have; -1 none yet
     std::int64_t watched_{};
     std::optional<HotbarSlots> slots_sent_;
     bool state_dirty_{true}, poses_dirty_{true}, sockets_dirty_{true};

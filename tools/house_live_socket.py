@@ -48,9 +48,14 @@ class _Bounded:
         return self.stream.read(size)
 
 
+def valid_flags(flags):
+    """The action flags (1 to 32), and from 128 up the inventory slot chosen, 1 to 10 (machine_signals.h)."""
+    return 0 <= flags < 11 * 128 and int(flags) == flags and not int(flags) & 64
+
+
 def valid_control(control):
     return (all(math.isfinite(x) for x in control) and all(abs(x) <= 1 for x in control[:2])
-            and 0 <= control[6] <= 63 and int(control[6]) == control[6] and control[7] == 1)
+            and valid_flags(control[6]) and control[7] == 1)
 
 
 def serve(handler, transport, camera_of, control_packet):

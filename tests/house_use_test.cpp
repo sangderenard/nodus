@@ -9,6 +9,7 @@
 #include "house/avatar_projector.h"
 #include "house/avatar_circulation.h"
 #include "house/vcr_capture.h"
+#include "house/inventory.h"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -708,9 +709,9 @@ void keyed_live_actor_controls(const char* receipt_path=nullptr) {
     }};
     ToolTableObject collision{};collision.field=[](void*,const char*,std::uint64_t* count,const char** storage)->void*{*count=0;*storage=nullptr;return nullptr;};
     Ports roster,body;
-    const int events=map_console::pins+10,edits=map->row_port_count()-3,camera=map->row_port_count()-2,anchor=map->row_port_count()-1;
+    const int events=map_console::pins+10,edits=map->row_port_count()-4,camera=map->row_port_count()-3,anchor=map->row_port_count()-2,orders=map->row_port_count()-1;
     const int network=map_console::pins+9,avatar=map_console::pins+8;
-    roster.available[edits]=roster.available[camera]=roster.available[anchor]=true;
+    roster.available[edits]=roster.available[camera]=roster.available[anchor]=roster.available[orders]=true;
     roster.available[network]=roster.available[avatar]=true;
     constexpr std::size_t prefix=map_state::header+4*(map_state::slot_values+64);
     const auto latest_tensor=[&](int pin){
@@ -795,9 +796,24 @@ void keyed_live_actor_controls(const char* receipt_path=nullptr) {
     roster.send(events,stale);exchange();assert(state.feet[3]==moved.order.feet[0]);
     state.i64["occupant_flags"][1]=map_console::frozen;
     roster.send(events,map_control_event(control,session_a));exchange();assert(roster.outputs[camera].empty());
+    // A slot chosen in the browser is an order for that player's own slots, and the walker never sees it. A frozen
+    // player chooses nothing, nor does a stale session, and an order waits for room with its control.
+    KeyedActorControl choose{a,{0.,0.,0.,0.,0.,0.,double((3<<signals::player_slot_shift)|signals::player_crouch),1.}};
+    const auto walker_told=[&](){const auto edit=roster.take<WalkEdit>(edits);KeyedActorControl told{};std::memcpy(&told,edit.values.data(),sizeof(told));return told;};
+    roster.send(events,map_control_event(choose,session_a));roster.run(*map,&object);assert(roster.outputs[orders].empty()&&roster.outputs[edits].empty());
+    state.i64["occupant_flags"][1]=0;
+    roster.send(events,map_control_event(choose,202));roster.run(*map,&object);assert(roster.outputs[orders].empty()&&roster.outputs[edits].empty());
+    roster.available[orders]=false;roster.send(events,map_control_event(choose,session_a));roster.run(*map,&object);assert(roster.outputs[edits].empty());
+    roster.available[orders]=true;roster.run(*map,&object);
+    const auto chosen=roster.take<InventoryOrder>(orders);assert(chosen.actor==1&&chosen.action==inventory_choose&&chosen.target==2);
+    assert(walker_told().control[6]==double(signals::player_crouch)&&roster.outputs[orders].empty()&&roster.outputs[edits].empty());
+    for(const auto refused:{double(signals::player_finder),double(11<<signals::player_slot_shift)}) {
+        choose.control[6]=refused;roster.send(events,map_control_event(choose,session_a));roster.run(*map,&object);assert(roster.outputs[orders].empty()&&roster.outputs[edits].empty());
+    }
     state.i64["occupant_flags"][1]=0;
     roster.send(events,map_mode_event(MapPlaybackEvent::live_leave,MapLiveMode{a,-1,{},{},session_a,98765}));exchange();
     const auto terminal=roster.take<MapActorMovement>(camera);assert(terminal.keyed==2&&terminal.actor_slot==1&&terminal.eye==moved.eye);
+    const auto put_back=roster.take<InventoryOrder>(orders);assert(put_back.actor==1&&put_back.action==inventory_put_back&&roster.outputs[orders].empty());
     const auto remaining=cameras(1);
     assert(!camera_matches(remaining,terminal,session_a)&&camera_matches(remaining,second,202));
     latest_tensor(avatar);

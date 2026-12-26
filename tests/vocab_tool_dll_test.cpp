@@ -60,6 +60,7 @@ struct VocabEntry {
 
 struct RefSpec {
     int arity = 1;
+    uint32_t rank = 1;
     double a = 0.6;
     double b = -0.3;
     std::function<double(double, double)> fn;
@@ -90,8 +91,12 @@ std::map<std::string, RefSpec> make_reference() {
     ref["mul"] = b2([](double x, double y) { return x * y; });
     ref["truediv"] = b2([](double x, double y) { return x / y; }, 7.0, 2.5);
     ref["pow"] = b2([](double x, double y) { return std::pow(x, y); }, 2.0, 3.0);
-    ref["mod"] = b2([](double x, double y) { return std::fmod(x, y); }, 7.0, 2.5);
-    ref["floordiv"] = b2([](double x, double y) { return std::floor(x / y); }, 7.0, 2.5);
+    // The remainder is the floored one, so a negative operand tells it from fmod.
+    ref["mod"] = b2([](double x, double y) { return x - std::floor(x / y) * y; }, -7.0, 2.5);
+    ref["floordiv"] = b2([](double x, double y) { return std::floor(x / y); }, -7.0, 2.5);
+    // Two 2 x 2 matrices, each of one value.
+    ref["matmul"] = b2([](double x, double y) { return 2.0 * x * y; });
+    ref["matmul"].rank = 2;
     ref["sqrt"] = u([](double x) { return std::sqrt(x); }, 2.25);
     ref["exp"] = u([](double x) { return std::exp(x); });
     ref["log"] = u([](double x) { return std::log(x); }, 2.5);
@@ -180,9 +185,9 @@ fs::path find_tensor_core_import_lib(const fs::path& build_dir) {
     return {};
 }
 
-uint64_t make_filled_tensor(double value, uint64_t n) {
-    const uint64_t shape[1] = {n};
-    uint64_t h = nodus_tensor_create(NODUS_DTYPE_F32, 1, shape);
+uint64_t make_filled_tensor(double value, uint64_t n, uint32_t rank) {
+    const uint64_t shape[2] = {rank == 2 ? n / 2 : n, 2};
+    uint64_t h = nodus_tensor_create(NODUS_DTYPE_F32, rank, shape);
     if (!h) return 0;
     std::vector<float> vals(static_cast<size_t>(n), static_cast<float>(value));
     if (nodus_tensor_write(h, 0, vals.data(), vals.size() * sizeof(float)) < 0) {
@@ -239,7 +244,6 @@ int main() {
         std::ostringstream cm;
         cm << "cmake_minimum_required(VERSION 3.15)\n";
         cm << "project(vocab_tools LANGUAGES CXX)\n";
-        cm << "find_package(Eigen3 REQUIRED)\n";
         cm << "set(CMAKE_RUNTIME_OUTPUT_DIRECTORY \"${CMAKE_BINARY_DIR}/out\")\n";
         cm << "set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE \"${CMAKE_BINARY_DIR}/out\")\n";
         for (const auto& e : entries) {
@@ -250,7 +254,6 @@ int main() {
                << (repo_root / "include").generic_string() << "\")\n";
             cm << "target_link_libraries(" << tgt << " PRIVATE \""
                << core_lib.generic_string() << "\"";
-            if (e.group == "eigen") cm << " Eigen3::Eigen";
             cm << ")\n";
             cm << "set_target_properties(" << tgt << " PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)\n";
         }
@@ -261,7 +264,7 @@ int main() {
     const std::string cfg_cmd = "cmake -S \"" + proj_dir.string() + "\" -B \"" +
                                 proj_build.string() + "\"";
     const std::string build_cmd = "cmake --build \"" + proj_build.string() +
-                                  "\" --config Release --parallel";
+                                  "\" --config Release --parallel 4";
     if (!run_command(cfg_cmd) || !run_command(build_cmd)) {
         std::cerr << "[VOCAB] FAILED: building generated tool DLLs\n";
         return 1;
@@ -326,8 +329,8 @@ int main() {
             ok = tool != nullptr;
             if (!ok) why = "create_tool returned null";
             if (ok) {
-                uint64_t left = make_filled_tensor(spec.a, kN);
-                uint64_t right = (spec.arity == 2) ? make_filled_tensor(spec.b, kN) : 0;
+                uint64_t left = make_filled_tensor(spec.a, kN, spec.rank);
+                uint64_t right = (spec.arity == 2) ? make_filled_tensor(spec.b, kN, spec.rank) : 0;
                 ok = left != 0 && (spec.arity == 1 || right != 0);
                 if (!ok) why = "tensor allocation failed";
                 if (ok) {

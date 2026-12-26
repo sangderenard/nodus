@@ -36,11 +36,12 @@ inline std::string text_of(const fs::path& p) {
 
 // The main source, then every project file it includes by quoted name, followed through, and every existing source file a
 // generated row names in a string (the Python it was made from, and the description beside it).
-inline std::vector<fs::path> sources_of(const fs::path& main, const fs::path& repo) {
+// `seen` goes from one call to the next where the files of several rows are wanted, each file once.
+inline std::vector<fs::path> sources_of(const fs::path& main, const fs::path& repo, std::set<std::string>& seen) {
     static const std::regex include_line("#\\s*include\\s*\"([^\"]+)\""), named("\"([A-Za-z]:[^\"\\n]+\\.py|/[^\"\\n]+\\.py)\"");
     const fs::path search[] = {repo / "include", repo, repo / "module_library" / "source" / "tools", repo / "module_library" / "source"};
-    std::vector<fs::path> out, pending{fs::absolute(main).lexically_normal()};
-    std::set<std::string> seen;
+    const fs::path first = fs::absolute(main).lexically_normal();
+    std::vector<fs::path> out, pending{first};
     std::error_code e;
     const auto add = [&](const fs::path& p) { if (fs::is_regular_file(p, e)) pending.push_back(fs::absolute(p).lexically_normal()); };
     while (!pending.empty()) {
@@ -50,7 +51,7 @@ inline std::vector<fs::path> sources_of(const fs::path& main, const fs::path& re
         out.push_back(p);
         if (p.extension() == ".py") continue;
         const std::string text = text_of(p);
-        if (out.size() == 1) {
+        if (p == first) {
             add(fs::path(p).replace_extension(".pyabi"));
             for (std::sregex_iterator m(text.begin(), text.end(), named), end; m != end; ++m) add((*m)[1].str());
         }
@@ -61,6 +62,10 @@ inline std::vector<fs::path> sources_of(const fs::path& main, const fs::path& re
         }
     }
     return out;
+}
+inline std::vector<fs::path> sources_of(const fs::path& main, const fs::path& repo) {
+    std::set<std::string> seen;
+    return sources_of(main, repo, seen);
 }
 
 // What the compiler itself says it read (MSVC /sourceDependencies): the files under `repo` that are not in `files` yet.

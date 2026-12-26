@@ -8,6 +8,7 @@
 #include "module_library/source/tools/house/card_asker.h"
 #include "module_library/source/tools/house/wall_press.h"
 #include "house_row_test_ports.h"
+#include "common/tensors/abstraction/tensor_abi.h"
 #include "soil_laws_reference.h"
 
 #include <algorithm>
@@ -25,9 +26,30 @@ int failures = 0;
 
 constexpr double side = .6;
 constexpr int top = 2;                              // the survey is 4 x 3 x 4 cells from the origin, its top at 1.8 m
-constexpr int use_pin = 18, passed_pin = 19, hand_pin = 20, edit_pin = 21, trigger_pin = 22;   // no structure cards
+constexpr int use_pin = 18, passed_pin = 19, hand_pin = 20, edit_pin = 21, trigger_pin = 22,
+              actor_use_pin = 23, actor_passed_pin = 24, people_pin = 25;   // no structure cards
 constexpr int first_box = 100;
 constexpr std::int64_t shovel = 5;                  // the inventory item; the hand's wire counts from 1
+
+// The hand of the player at the window, who is the map's actor 0 here.
+ActorHand mine(std::int64_t item) { return {0, item, 1}; }
+// The House Map's state with somebody's feet at each place; the last one is banned, so nobody sees them.
+std::uint64_t people(std::vector<std::array<double,3>> feet) {
+    namespace s = map_state;
+    feet.push_back({.9, 0., .9});
+    std::vector<double> v(s::header);
+    v[s::count] = double(feet.size());
+    v[s::capacity] = 8.;
+    v[s::identity_bytes] = 2.;
+    for (std::size_t i = 0; i < 8; ++i) {
+        const auto at = i < feet.size() ? feet[i] : std::array<double,3>{};
+        v.insert(v.end(), {i + 1 == feet.size() ? double(map_console::banned) : 0., 0., at[0], at[1], at[2], 0., 0.});
+    }
+    const std::uint64_t shape = v.size();
+    const auto t = nodus_tensor_create(NODUS_DTYPE_F64, 1, &shape);
+    CHECK(nodus_tensor_write(t, 0, v.data(), std::int64_t(v.size() * 8)) == std::int64_t(v.size() * 8));
+    return t;
+}
 
 GroundSetup ground() {
     GroundSetup s;
@@ -130,9 +152,9 @@ struct Ground {
         if (laws) table = std::make_unique<Table>(*laws);
         MemoryInputArchive in(saved);
         loaded = row->deserialize(in);
-        ports.available[passed_pin] = ports.available[edit_pin] = true;
+        ports.available[passed_pin] = ports.available[edit_pin] = ports.available[actor_passed_pin] = true;
         ports.send(5, WalkerPlace{-2., 1.8, -2., 1.8});
-        ports.send(hand_pin, std::int64_t(shovel + 1));
+        ports.send(hand_pin, mine(shovel + 1));
         run();
     }
     // One tick: the row, and the law it asks for, until it asks for none.
@@ -240,7 +262,7 @@ WallPressSettings room_wall() {
 // The wall press row with its wires: the Room edit card (engine_toy room_edit_rows) answers its questions by the next tick,
 // and its orders go to `ground`.
 struct Press {
-    enum { use_in, use_out, fire_in, fire_out, hand_in, aim_in, ask_out, answer_in, edits_out, ground_out };
+    enum { use_in, use_out, fire_in, fire_out, hand_in, aim_in, ask_out, answer_in, edits_out, ground_out, actor_use_in, actor_use_out, people_in };
     std::unique_ptr<ITool> row{make_wall_press()};
     house_test::Ports ports;
     std::map<int, std::array<double,16>> edits;
@@ -256,7 +278,7 @@ struct Press {
     void open(const std::vector<std::uint8_t>& saved, bool ground) {
         MemoryInputArchive in(saved);
         CHECK(row->deserialize(in));
-        for (const int pin : {use_out, fire_out, ask_out, edits_out}) ports.available[pin] = true;
+        for (const int pin : {use_out, fire_out, ask_out, edits_out, actor_use_out}) ports.available[pin] = true;
         ports.available[ground_out] = ground;
         ports.access.connected = [](void* host, int pin) -> int32_t { return static_cast<house_test::Ports*>(host)->available[pin]; };
     }
@@ -284,10 +306,11 @@ struct Press {
             edits[e.index] = e.values;
         }
     }
-    void hold(std::int64_t item) { ports.send(hand_in, item); run(0.); }
+    void hold(std::int64_t item, std::uint64_t actor = 0) { ports.send(hand_in, ActorHand{actor, item, actor == 0}); run(0.); }
     void look(double x) { ports.send(aim_in, InventoryPickupRay{{x, 1., .3}, {-1., 0., 0.}, 2.8, -1}); run(0.); }
     void use(std::array<double,3> eye, std::array<double,3> direction) { ports.send(use_in, InventoryPickupRay{eye, direction, 2.8, -1}); run(0.); }
-    void trigger() { ports.send(fire_in, AdmittedFire{0, {2.2, 1., .3}, {-1., 0., 0.}}); run(0.); }
+    void actor_use(std::uint64_t actor, std::array<double,3> eye, std::array<double,3> direction) { ports.send(actor_use_in, ActorUseRay{{eye, direction, 2.8, -1}, actor}); run(0.); }
+    void trigger(std::uint64_t actor = 0) { ports.send(fire_in, AdmittedFire{actor, {2.2, 1., .3}, {-1., 0., 0.}}); run(0.); }
     // Ticks of a sixtieth of a second; the number of questions the row asked the card in them.
     int ticks(int n, Ground* ground) {
         int asked = 0;
@@ -385,10 +408,10 @@ int main() {
         Ground g(start);
         const auto turf = g.boxes;
         CHECK(g.boxes[1][13] == 0. && g.box(1, top, 1) == 0);           // whole turf, no soil showing
-        g.ports.send(hand_pin, std::int64_t(1));                        // another item in the hand: the use goes on
+        g.ports.send(hand_pin, mine(1));                        // another item in the hand: the use goes on
         g.use(1, 1, 3.4, 1.5, 1);
         CHECK(g.passed() == 1 && g.model().cuts.empty());
-        g.ports.send(hand_pin, std::int64_t(shovel + 1));
+        g.ports.send(hand_pin, mine(shovel + 1));
         g.use(1, 1, 3.4, 1.5, 1);
         CHECK(g.passed() == 0 && g.model().cuts.size() == 1 && g.model().spoil == 0.);
         CHECK(g.boxes[1][13] > 1000.);                                  // the cut turf is laid from the pieces
@@ -695,6 +718,58 @@ int main() {
         CHECK(waits.ticks(60, nullptr) > 10);
         waits.hold(0);                                                  // the tool put away
         CHECK(waits.ticks(60, nullptr) <= 1);
+    }
+
+    {   // The Room editor in the hand of a player in a browser: the wall is theirs, and no other's pull or use is.
+        Press p(room_wall(), false);
+        p.look(2.6);
+        p.hold(p.tool, 3);
+        p.trigger();
+        p.trigger(2);
+        p.actor_use(2, {2.2, 1., .3}, {-1., 0., 0.});
+        p.use({2.2, 1., .3}, {-1., 0., 0.});
+        CHECK(p.ports.outputs[Press::fire_out].size() == 2 && p.ports.outputs[Press::use_out].size() == 1);
+        CHECK(p.ports.take<ActorUseRay>(Press::actor_use_out).actor == 2 && p.ticks(4, nullptr) == 0);
+        p.actor_use(3, {2.2, 1., .3}, {1., 0., 0.});                    // at no wall: on to the doors
+        CHECK(p.ports.outputs[Press::actor_use_out].size() == 1 && p.ticks(4, nullptr) == 0);
+        p.trigger(3);
+        CHECK(p.ports.outputs[Press::fire_out].size() == 2 && p.ticks(60, nullptr) > 10 && p.state().moved > .03);
+        p.hold(0, 0);                                                   // another hand's change is nothing to it
+        CHECK(p.ticks(10, nullptr) > 2);
+        p.hold(0, 3);                                                   // put away, or gone with the player who left
+        const double stopped = p.state().moved;
+        CHECK(p.ticks(60, nullptr) <= 1 && p.state().moved == stopped);
+        // Back in, by a use of theirs; it waits for whoever stands in the way, wherever they play from.
+        p.hold(p.tool, 3);
+        p.ports.send(Press::people_in, people({{5., 0., .3}, {1.9 + .2 - stopped, 0., .3}}));
+        p.actor_use(3, {2.2, 1., .3}, {-1., 0., 0.});
+        CHECK(p.ports.outputs[Press::actor_use_out].size() == 1 && p.ticks(60, nullptr) <= 1);
+        p.ports.send(Press::people_in, people({{5., 0., .3}, {3., 0., .3}}));
+        CHECK(p.ticks(60, nullptr) > 10 && p.state().moved < stopped);
+    }
+
+    {   // The shovel in the hand of a player in a browser digs and fills, and the window's player without it does neither.
+        Ground g(start);
+        const auto turf = InventoryPickupRay{{.9, 3.4, .9}, {0., -1., 0.}, 1.5, 1};
+        g.ports.send(hand_pin, mine(0));
+        g.ports.send(hand_pin, ActorHand{4, shovel + 1, 0});
+        g.use(1, 1, 3.4, 1.5, 1);
+        g.ports.send(actor_use_pin, ActorUseRay{turf, 2});
+        g.run();
+        CHECK(g.passed() == 1 && g.ports.take<ActorUseRay>(actor_passed_pin).actor == 2 && g.model().cuts.empty());
+        const auto dig = [&](int y) { g.ports.send(actor_use_pin, ActorUseRay{{{.9, (y + 1) * side + 1., .9}, {0., -1., 0.}, 1., g.box(1, y, 1)}, 4}); g.run(); };
+        g.ports.send(actor_use_pin, ActorUseRay{turf, 4});
+        g.run();
+        CHECK(g.model().cuts.size() == 1);
+        dig(top);
+        dig(top - 1);
+        CHECK(g.ports.outputs[actor_passed_pin].empty() && g.model().spoil == 2.);
+        const auto fill = [&](std::uint64_t actor) { g.ports.send(trigger_pin, AdmittedFire{actor, {.9, 2.4, .9}, {0., -1., 0.}}); g.run(); return g.model().spoil; };
+        CHECK(fill(0) == 2. && fill(2) == 2.);
+        g.ports.send(people_pin, people({{.9, side, .9}}));             // somebody stands in the hole: it is not filled
+        CHECK(fill(4) == 2.);
+        g.ports.send(people_pin, people({{3., 1.8, 3.}}));
+        CHECK(fill(4) == 1. && conserved(g.model()));
     }
 
     {   // A house without the ground: the wall moves all the same, no order waits, and its soil shows as a mound on the lawn.

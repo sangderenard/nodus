@@ -8,6 +8,7 @@
 #include "tool_registry.h"
 #include "house/hdr_board.h"
 #include "cpu_fabric_dispatch_tool.h"
+#include "plugin_versions.h"
 #include <functional>
 #include <regex>
 #include <set>
@@ -559,7 +560,8 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("The still save row was not registered: " + report);
         }
         // The stages, each with the source file that is its code. After each one the canvas and the carry are saved as
-        // a checkpoint keyed by the scene and the code of every stage so far; a build resumes after the last checkpoint
+        // a checkpoint keyed by the scene, the code of every stage so far and the sources of the rows that code names (a
+        // saved canvas holds the rows as they were built then); a build resumes after the last checkpoint
         // whose key still holds, so a refusal costs only its own stage and those after it.
         namespace fs = std::filesystem;
         struct Stage { const char* name; void (*run)(HouseBuild&); const char* source; };
@@ -577,6 +579,14 @@ int main(int argc, char** argv) {
             return std::string{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
         };
         const fs::path sources = fs::path(NODUS_REPO_ROOT) / "tools" / "house_build";
+        const auto rows_named = [&](const std::string& code, const std::function<void(const fs::path&)>& take) {
+            static const fs::path rows = fs::path(NODUS_REPO_ROOT) / "module_library" / "source" / "tools";
+            static const std::regex word("\"([A-Za-z0-9_]+)\"");
+            std::set<std::string> found;
+            for (std::sregex_iterator m(code.begin(), code.end(), word), end; m != end; ++m)
+                if (const auto row = rows / ((*m)[1].str() + ".cpp"); fs::is_regular_file(row)) found.insert(row.string());
+            for (const auto& row : found) take(row);
+        };
         std::vector<std::string> keys(count);
         {
             std::uint64_t key = 1469598103934665603ull;   // FNV-1a over the scene and the shared code, then each stage's
@@ -584,13 +594,19 @@ int main(int argc, char** argv) {
                 for (const char c : text) { key ^= static_cast<unsigned char>(c); key *= 1099511628211ull; }
                 key ^= 0xff; key *= 1099511628211ull;
             };
+            std::set<std::string> mixed;
+            const auto mix_code = [&](const std::string& code) {
+                mix(code);
+                rows_named(code, [&](const fs::path& row) {
+                    for (const auto& file : nodus::plugin_versions::sources_of(row, NODUS_REPO_ROOT, mixed)) mix(read_all(file));
+                });
+            };
             mix(read_all(argv[1]));
             if(network_head)mix("network-head");
             mix(read_all(h.packaged("blueprint-geometry-rooms.txt")));
-            mix(read_all(sources / "house_build.h"));
-            mix(read_all(sources / "house_build.cpp"));
+            for (const char* shared : {"house_build.h", "house_build.cpp", "item_pictures.h", "policy_port.h"}) mix_code(read_all(sources / shared));
             for (std::size_t k = 0; k < count; ++k) {
-                mix(read_all(sources / stages[k].source));
+                mix_code(read_all(sources / stages[k].source));
                 char hex[24];
                 std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(key));
                 keys[k] = hex;
@@ -599,14 +615,9 @@ int main(int argc, char** argv) {
         h.read_places();
         // The rows the stages name (each by a string that is a row's file) are built first, all beside each other.
         {
-            const fs::path rows = fs::path(NODUS_REPO_ROOT) / "module_library" / "source" / "tools";
-            static const std::regex word("\"([A-Za-z0-9_]+)\"");
             std::set<std::string> found;
-            for (const auto& file : fs::directory_iterator(sources)) {
-                const auto text = read_all(file.path());
-                for (std::sregex_iterator m(text.begin(), text.end(), word), end; m != end; ++m)
-                    if (const auto row = rows / ((*m)[1].str() + ".cpp"); fs::is_regular_file(row)) found.insert(row.string());
-            }
+            for (const auto& file : fs::directory_iterator(sources))
+                rows_named(read_all(file.path()), [&](const fs::path& row) { found.insert(row.string()); });
             std::vector<const char*> names;
             for (const auto& f : found) names.push_back(f.c_str());
             std::printf("house build: %d of %zu rows built\n", nodus_headless_prepare_plugin_sources(names.data(), int32_t(names.size()), NODUS_REPO_ROOT), names.size());

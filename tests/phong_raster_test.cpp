@@ -405,6 +405,129 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+    // phong_raster_test <package> <unused> --live w h ex ey ez dx dy dz: a player's feed. The lamps' shadow pictures are
+    // drawn again when a caster moves and at no other time (not when the sun turns or a photograph was drawn between), and
+    // the frame is then a raster's of its own. Then what a frame costs by the shader and by the SHADOWS switch.
+    if (argc == 12 && std::string_view(argv[3]) == "--live") {
+        using namespace studio::machines;
+        using Clock = std::chrono::steady_clock;
+        const int w = std::atoi(argv[4]), h = std::atoi(argv[5]);
+        const auto at = [&](int i) { return std::atof(argv[i]); };
+        const V3 eye{at(6),at(7),at(8)}, direction{at(9),at(10),at(11)};
+        const auto geometry = std::make_shared<StudioGeometryState>(parse_scene(scene.property,package.string()));
+        SkyState sky{};
+        sky.revision = 1.; sky.sun[0] = .3; sky.sun[1] = .8; sky.sun[2] = .5;
+        sky.light[0] = -.3; sky.light[1] = -.8; sky.light[2] = -.5; sky.light_intensity = 1.;
+        sky.light_color[0] = sky.light_color[1] = sky.light_color[2] = 1.;
+        sky.moon[1] = -1.;
+        struct Feed {
+            Raster raster;
+            DrawRequest request;
+            Studio& studio() { return *raster.studio(); }
+        };
+        const auto open = [&](Feed& feed) {
+            std::string why;
+            if (!feed.raster.open("",why)) throw std::runtime_error(why);
+            feed.raster.load_studio(package.string(),scene,geometry);
+            auto& r = feed.request;
+            r.target = &feed.raster.prepare(feed.raster.feed_target(0,3),w,h,GL_RGBA8);
+            r.width = w; r.height = h; r.eye = eye; r.direction = direction; r.fov = 60.; r.feed = 0;
+            auto& in = feed.studio().inputs();
+            in.have_lanes = true;
+            in.lanes[0] = {0.,1.,true,4,false};
+        };
+        const auto draw = [&](Feed& feed) {
+            feed.raster.current();
+            feed.studio().sync_geometry();
+            feed.studio().inputs().sky = sky;
+            const auto began = Clock::now();
+            feed.studio().draw(feed.request);   // it waits for the card
+            feed.request.changed = false;
+            return std::chrono::duration<double,std::milli>(Clock::now()-began).count();
+        };
+        // Draws until no lamp's shadow picture has been drawn for 400 ms; the longest frame.
+        const auto settle = [&](Feed& feed) {
+            double worst = 0.;
+            auto seen = feed.studio().lamp_shadow_passes();
+            for (auto still = Clock::now(); Clock::now()-still < std::chrono::milliseconds(400);) {
+                worst = std::max(worst,draw(feed));
+                if (std::exchange(seen,feed.studio().lamp_shadow_passes()) != feed.studio().lamp_shadow_passes()) still = Clock::now();
+            }
+            return worst;
+        };
+        const auto picture = [&](Feed& feed) { feed.raster.current(); return feed.raster.read8(*feed.request.target); };
+        const char* names[]{"Studio","Base","Cartoon"};
+        try {
+            Feed feed;
+            open(feed);
+            const auto fresh = [&](int shader) {
+                Feed other;
+                open(other);
+                other.studio().inputs().lanes[0].shader = shader;
+                settle(other);
+                return picture(other);
+            };
+            std::set<int> casters;
+            const auto placed = [](const auto& m, const V3& from) {
+                V3 out{};
+                for (std::size_t i = 0; i < 3; ++i) out[i] = m[i]*from[0]+m[4+i]*from[1]+m[8+i]*from[2]+m[12+i];
+                return out;
+            };
+            for (const auto& p : geometry->scene.placements) {
+                if (p.pose <= 0 || !p.opaque || geometry->scene.avatar_poses.contains(p.pose)) continue;
+                const auto to = placed(geometry->base_poses[std::size_t(p.pose)],placed(p.transform,p.center));
+                if (std::hypot(to[0]-eye[0],to[1]-eye[1],to[2]-eye[2]) < 5.) casters.insert(p.pose);
+            }
+            if (casters.empty()) throw std::runtime_error("No posed caster near the eye");
+            bool good = true;
+            for (int shader = 0; shader < 2; ++shader) {
+                geometry->set_pose_changes(0,{});
+                feed.studio().inputs().lanes[0].shader = shader;
+                settle(feed);
+                const auto drawn = [&] { return feed.studio().lamp_shadow_passes(); };
+                const auto check = [&](const char* what, bool redrawn) {
+                    const auto before = drawn();
+                    const auto worst = settle(feed);
+                    const auto count = drawn()-before;
+                    const bool same = picture(feed) == fresh(shader), right = (count != 0) == redrawn;
+                    std::printf("%s %s, %s: %llu lamp shadow pictures drawn, longest frame %.1f ms, %s\n",same && right ? "ok  " : "FAIL",
+                                names[shader],what,static_cast<unsigned long long>(count),worst,
+                                same ? "the same picture as a fresh raster's" : "ANOTHER PICTURE");
+                    good = good && same && right;
+                };
+                check("nothing changed",false);
+                sky.light[0] += .1; sky.revision += 1.;
+                check("the sun turned",false);
+                feed.request.changed = true;
+                check("a photograph was drawn between",false);
+                std::vector<PoseChange> moved;
+                for (const int pose : casters) {
+                    auto matrix = geometry->base_poses[std::size_t(pose)];
+                    matrix[12] += .4f;
+                    moved.push_back({std::uint32_t(pose),pose_replace,matrix});
+                }
+                geometry->set_pose_changes(0,moved);
+                check("casters moved",true);
+            }
+            geometry->set_pose_changes(0,{});
+            constexpr int rounds = 60;
+            for (const bool full : {false,true}) for (int shader = 0; shader < 3; ++shader) {
+                auto& lane = feed.studio().inputs().lanes[0];
+                lane.shader = shader;
+                lane.full_shadows = full;
+                settle(feed);
+                std::vector<double> ms;
+                for (int k = 0; k < rounds; ++k) ms.push_back(draw(feed));
+                std::ranges::sort(ms);
+                std::printf("     %s, shadows %s, %d x %d, 4 samples: median %.1f ms of %d frames, least %.1f, nine in ten under %.1f\n",
+                            names[shader],full ? "full" : "fast",w,h,ms[rounds/2],rounds,ms.front(),ms[rounds*9/10]);
+            }
+            return good ? 0 : 1;
+        } catch (const std::exception& e) {
+            std::printf("FAIL live: %s\n",e.what());
+            return 1;
+        }
+    }
     // phong_raster_test <package> <unused> --panoramas <width>: places one after another on one raster, which keeps the
     // lamps' shadow maps between them. Each picture must be the one a raster of its own makes, also after a caster or a
     // lamp moved, a lamp was dimmed or switched, and other lamps are lit.
