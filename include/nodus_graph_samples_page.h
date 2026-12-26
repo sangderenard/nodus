@@ -86,15 +86,17 @@ function realWindow(p,e){ if(!realOf(p,e)||REAL.panels.some(w=>w.key===e.key)) r
   const head=document.createElement('div'), name=document.createElement('span'), shut=document.createElement('button'), canvas=document.createElement('canvas'), foot=document.createElement('div');
   head.style.cssText='display:flex;gap:6px;align-items:center;padding:5px 6px 5px 9px;cursor:move;touch-action:none'; name.style.cssText='flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600'; name.textContent=name.title=realTitle(e);
   shut.textContent='\u00d7'; shut.title='Close this window'; shut.style.cssText='background:none;border:0;color:#bbb;font-size:16px;cursor:pointer;line-height:1;padding:2px 6px'; canvas.width=528; canvas.height=220; canvas.style.cssText='display:block;width:100%;height:110px'; foot.style.cssText='padding:5px 9px;color:#aaa;min-height:28px';
-  head.append(name,shut); box.append(head,canvas,foot); document.body.append(box); const w={key:e.key,box,canvas,foot,shown:null}; shut.onclick=()=>{ box.remove(); REAL.panels=REAL.panels.filter(x=>x!==w); };
+  head.append(name,shut); box.append(head,canvas,foot); document.body.append(box); const w={key:e.key,box,name,canvas,foot,shown:null}; shut.onclick=()=>{ box.remove(); REAL.panels=REAL.panels.filter(x=>x!==w); };
   let drag=null; head.onpointerdown=v=>{ if(v.target===shut) return; const r=box.getBoundingClientRect(); drag=[v.clientX-r.left,v.clientY-r.top]; head.setPointerCapture(v.pointerId); }; head.onpointerup=()=>drag=null;
   head.onpointermove=v=>{ if(drag){ box.style.left=Math.max(0,Math.min(innerWidth-60,v.clientX-drag[0]))+'px'; box.style.top=Math.max(0,Math.min(innerHeight-40,v.clientY-drag[1]))+'px'; box.style.right=box.style.bottom='auto'; } };
   REAL.panels.push(w); if(REAL.panels.length>6){ REAL.panels[0].box.remove(); REAL.panels.shift(); } realWindows(p); }
 function realWindows(p){ if(!p) return; REAL.panels.forEach(w=>{ const e=pathsOf(p)&&p.pathBy[w.key], s=e&&realOf(p,e); if(!s||s===w.shown) return; w.shown=s; realPaint(w,s);
   w.foot.textContent=(s.plain&&!s.dtype?s.allCols+' bytes a packet':(s.allRows>1||s.ch>1?s.allRows+' \u00d7 ':'')+s.allCols+(s.ch>1?' \u00d7 '+s.ch:'')+' '+(REAL_KIND[s.dtype]||'')+(s.cols<s.allCols||s.rows<s.allRows?(s.wave?', its first '+s.cols:', '+s.rows+' \u00d7 '+s.cols+' of it'):''))+'   '+(s.plain?'':realNumber(s.lo)+' to '+realNumber(s.hi))+(s.lost?'   '+s.lost+' not finite':'')+(s.wave&&s.rows>1?'   blue in phase, amber quadrature':''); }); }
-// A feed with a picture in it shows it without being asked, once; closed, it stays closed until real data is turned on again.
-function realPictures(p){ if(!p||!pathsOf(p)) return; REAL.shownFor=REAL.shownFor||new Set(); const e=Object.values(p.pathBy||{}).find(e=>{ const s=realOf(p,e); return s&&s.ch===3&&s.rows>24; }); const id=p.label;
-  if(!e||REAL.shownFor.has(id)) return; REAL.shownFor.add(id); realWindow(p,e); const w=REAL.panels.find(w=>w.key===e.key); if(!w) return; const s=realOf(p,e), wide=Math.min(innerWidth-24,480);
+// A feed with a picture in it shows it without being asked, once; closed, it stays closed until real data is turned on again. Of several
+// pictures it is the one that moves: what the feed's screen gets now, a player's eyes or, while nobody plays, a creature's.
+function realPictures(p){ if(!p||!pathsOf(p)) return; REAL.shownFor=REAL.shownFor||new Map(); const id=p.label, shown=Object.values(p.pathBy||{}).filter(e=>{ const s=realOf(p,e); return s&&s.ch===3&&s.rows>24; }).sort((a,b)=>b.pps-a.pps), e=shown[0]; if(!e) return;
+  let w=REAL.shownFor.get(id); if(w){ const now=p.pathBy[w.key]; if(REAL.panels.includes(w)&&e.key!==w.key&&e.pps>0&&!(now&&now.pps>0)){ w.key=e.key; w.shown=null; w.name.textContent=w.name.title=realTitle(e); } return; }
+  realWindow(p,e); w=REAL.panels.find(w=>w.key===e.key); if(!w) return; REAL.shownFor.set(id,w); const s=realOf(p,e), wide=Math.min(innerWidth-24,480);
   w.box.style.width=wide+'px'; w.canvas.width=Math.max(480,s.cols); w.canvas.height=Math.round(w.canvas.width*s.allRows/s.allCols); w.canvas.style.height=Math.round(wide*s.allRows/s.allCols)+'px'; w.shown=null; }
 // ---- on and off ----
 function realTold(text,bad){ REAL.note=text; const n=document.getElementById('real-note'); if(n){ n.textContent=text; n.style.color=bad?'#ff9a8a':'#aaa'; } }
