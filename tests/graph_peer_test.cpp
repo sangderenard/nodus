@@ -167,7 +167,7 @@ int main(int argc, char** argv) {
     CHECK(nodus_headless_compose_link_tables(a, "down", 0) && nodus_headless_share_graph(a, "down"));
     CHECK(nodus_headless_get_edge_count(a) == cables && nodus_headless_get_module_count(a) == tables);
     char why[256]{};
-    constexpr int page_port = 47931;
+    constexpr int page_port = 47991;
     CHECK(nodus_headless_serve_graph(a, page_port, why, sizeof why) == tables && nodus_headless_serve_graph(a, page_port, why, sizeof why) == tables);   // again: the same table
     uint64_t counts[16]{};
     CHECK(run(20, [&] { int32_t state = 0; return nodus_headless_link_report("down", &state, counts) && counts[6] >= 3; }));   // answers, not only questions
