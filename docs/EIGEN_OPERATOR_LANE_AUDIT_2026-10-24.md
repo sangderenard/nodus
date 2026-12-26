@@ -511,3 +511,48 @@ The transform itself, complex in and out:
 - Whole-tensor sum and mean do not go through Eigen.
 - The ten operations neither engine evaluates, the ONNX placeholder and
   `translation_matrix.h` are as they were.
+
+## 2026-12-25, evening: against the merged line's own math
+
+The sections above compare with a built-in engine that already had improvements.
+These compare this branch with the math of `57d1c18` as it is, one program run
+against both libraries, 4 alternating passes, best of each, ns a call, one thread,
+AVX-512 kernels.
+
+| operation | 3 x 257 | 128 x 512 | 1024 x 1024 |
+|---|---|---|---|
+| F32 add | 2547 / 1241 (2.1x) | 115.9k / 6088 (19x) | 1.81M / 97.7k (19x) |
+| F32 exp | 2911 / 1184 (2.5x) | 166.3k / 28.8k (5.8x) | 2.63M / 457k (5.7x) |
+| F32 round | 2666 / 891 (3.0x) | 279.5k / 5234 (53x) | 4.74M / 70.4k (67x) |
+| F64 exp | 3081 / 1759 (1.8x) | 189.2k / 78.3k (2.4x) | 3.04M / 1.24M (2.5x) |
+
+| matrix product | old | new |
+|---|---|---|
+| F32, 3 x 512 x 257 | 221k | 14.1k (16x) |
+| F32, 1024 cubed | 2.42 s | 18.7 ms (129x) |
+| F64, 1024 cubed | 2.55 s | 35.0 ms (73x) |
+
+Of the 80 operations and types, none is slower from 3 x 257 up. One-element
+tensors are up to 6 percent (50 ns) slower.
+
+**Many threads making small calls at once are slower with this branch alone**,
+because each returns sooner to a lock all of them share. `e2b307c`'s change to
+`in_memory_backend.cpp` (that file is otherwise the same on both lines) removes
+that. Median ns a call:
+
+| call | threads | old | this branch | with that file |
+|---|---|---|---|---|
+| add, 3 x 257 | 4 | 6356 | 6547 | 3264 |
+| add, 3 x 257 | 12 | 56.2k | 72.4k | 9.0k |
+| add, 3 x 257 | 23 | 111k | 124k | 17.7k |
+| add with its output made and destroyed | 23 | 227k | 246k | 145k |
+| product, 3 x 512 x 257 | 23 | 388k | 131k | 38.7k |
+
+Against NumPy, 5 shapes with infinities, NaNs and zeros of both signs, tensor
+and scalar operands, about 200,000 values an operation: round, maximum, minimum,
+mod and floordiv now equal NumPy in every value (the old math did not); so do
+add, sub, mul, truediv, neg, abs, sqrt, trunc, floor and ceil, as before. exp and
+log differ by up to 2 steps of the last bit, sin and cos by 1, F32 tanh by 4.
+
+The running house uses none of this: no row of its canvas is a basic tensor
+operation and none of its package's 102 libraries calls the tensor math.
